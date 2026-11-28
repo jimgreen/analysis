@@ -4018,7 +4018,13 @@ class HybridStateEstimator:
                 else 100.0
             )
             me_zi_max_e = float(np.max(target_me_weight[me_zi_local] * me_init_sq[me_zi_local]))
-            if (x0 is not None) and np.isfinite(me_zi_max_e) and me_zi_max_e <= 5000.0 * max(me_soft_ref_e, 100.0):
+            is_me_short_alm_polish = (
+                (x0 is not None)
+                and (_max_iter_cap is not None and int(_max_iter_cap) <= 6)
+                and (not _skip_terminal_alm)
+                and (_huber_irls_k is None)
+            )
+            if is_me_short_alm_polish or ((x0 is not None) and np.isfinite(me_zi_max_e) and me_zi_max_e <= 5000.0 * max(me_soft_ref_e, 100.0)):
                 weight = target_me_weight
                 me_zi_softened = False
             else:
@@ -4761,7 +4767,7 @@ class HybridStateEstimator:
             converged
             or (
                 _huber_irls_k is None
-                and iteration >= 8
+                and iteration >= min(8, eff_hyb_max_iter)
                 and np.isfinite(objective)
                 and scaled_correction <= 0.25
                 and np.all(np.isfinite(x))
@@ -4859,6 +4865,15 @@ class HybridStateEstimator:
                 me_non_zi_mask = np.ones(weight.size, dtype=bool)
                 me_non_zi_mask[alm_zi_rows] = False
                 me_real_obj_base = float(np.dot(saved_me_w[me_non_zi_mask], residual[me_non_zi_mask] * residual[me_non_zi_mask]))
+                n_real_me_alm = max(1, int(np.count_nonzero(real_me_w_mask)))
+                me_alm_real_obj_cap = max(
+                    me_real_obj_base * 4.0 + 10.0,
+                    me_real_obj_base
+                    + min(
+                        max(5.0e4, 40.0 * max_real_me_w, 15.0 * float(n_real_me_alm) * max(med_real_me_w, 1.0)),
+                        1.0e9,
+                    ),
+                )
                 weight = w_me_alm
                 uniform_weight = self._uniform_weight(weight)
                 weights_are_uniform = uniform_weight is not None
@@ -4934,7 +4949,7 @@ class HybridStateEstimator:
                             np.isfinite(new_me_zi)
                             and new_me_zi < best_me_zi
                             and np.isfinite(me_real_obj_cand)
-                            and me_real_obj_cand <= max(me_real_obj_base * 2.5 + 10.0, me_real_obj_base + 5.0e4)
+                            and me_real_obj_cand <= me_alm_real_obj_cap
                         ):
                             best_me_zi = new_me_zi
                             x = x_me_alm.copy()
@@ -5322,6 +5337,12 @@ class HybridStateEstimator:
             _skip_terminal_alm=(remove_limit > 0),
         )
         if (
+            current_observability is None
+            and getattr(result, "observability", None) is not None
+            and bool(result.observability.observable)
+        ):
+            current_observability = result.observability
+        if (
             not result.converged
             and remove_limit > 0
             and int(self.multi_energy_state_count) >= 64
@@ -5552,9 +5573,9 @@ class HybridStateEstimator:
                         continue
                     break
 
-                # 结构满秩前置拦截：中小规模执行精确二分图匹配，大规模交由试算回滚保护
+                # 结构满秩前置拦截：利用 O(nnz) 稀疏二分图最大匹配快速拦截临界测点与临界对，避免删点致奇异
                 trial_locals = list(safe_locals)
-                if result.H is not None and int(self.multi_energy_state_count) < 5000:
+                if result.H is not None and int(self.multi_energy_state_count) < 35000:
                     cur_w = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                     while trial_locals:
                         t_mask = np.ones(rows.size, dtype=bool)
@@ -5606,9 +5627,19 @@ class HybridStateEstimator:
                         )
                     use_warm = _warm_start_is_healthy(result.x)
                     hint_damp = float(getattr(result, "_final_lm_damping", 0.0)) if use_warm else 0.0
+                    rem_me_cands = len(cand_locals) - len(trial_locals)
+                    top_me_norm = float(normalized[cand_locals[0]]) if cand_locals else 0.0
                     mid_me_cap = (
-                        min(int(self.max_iter), 16)
-                        if (me_round_idx <= 8 and int(self.multi_energy_state_count) >= 5000 and (len(cand_locals) - len(trial_locals)) >= 32)
+                        min(int(self.max_iter), 16 if int(self.multi_energy_state_count) >= 5000 else 24)
+                        if (
+                            (me_round_idx <= 8 and int(self.multi_energy_state_count) >= 5000 and rem_me_cands >= 32)
+                            or (
+                                me_round_idx <= 24
+                                and int(self.multi_energy_state_count) >= 500
+                                and rem_me_cands >= 8
+                                and top_me_norm >= max(6.0, 1.5 * float(threshold))
+                            )
+                        )
                         else None
                     )
                     trial_res = self._estimate_multi_energy(
@@ -5716,7 +5747,7 @@ class HybridStateEstimator:
 
         if getattr(result, "_iter_capped", False) or getattr(result, "_alm_skipped", False):
             was_me_capped = bool(getattr(result, "_iter_capped", False))
-            final_me_cap = 3 if (result.converged and (not was_me_capped) and getattr(result, "_alm_skipped", False)) else None
+            final_me_cap = 4 if (result.converged and (not was_me_capped) and getattr(result, "_alm_skipped", False)) else None
             alm_me_res = self._estimate_multi_energy(
                 x0=result.x,
                 measurement_rows=rows,
@@ -15971,9 +16002,18 @@ class HybridStateEstimator:
                                 )
                                 else None
                             )
+                            rem_hyb_cands = len(valid_cands) - len(batch_rows)
                             mid_hyb_iter_cap = (
-                                min(int(self.max_iter), 10)
-                                if (round_idx <= 8 and self.n_state >= 5000 and (len(valid_cands) - len(batch_rows)) >= 32)
+                                min(int(self.max_iter), 10 if self.n_state >= 5000 else 22)
+                                if (
+                                    (round_idx <= 8 and self.n_state >= 5000 and rem_hyb_cands >= 32)
+                                    or (
+                                        round_idx <= 20
+                                        and self.n_state >= 500
+                                        and rem_hyb_cands >= 8
+                                        and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
+                                    )
+                                )
                                 else None
                             )
                             trial_result = self.estimate(

@@ -2793,7 +2793,46 @@ class FluidStateEstimator:
         H = self.jacobian_sparse(x)
         result = self._observability_result(H)
 
-        if (result.observable and weak_reg_cols.size == 0 and fragile_upwind_h_cols.size == 0) or not add_pseudo:
+        # 热网/蒸汽网水力势能防寄生锚定校验：屏蔽热力量测行对压力势能列的流向/温差依赖寄生导数，
+        # 防止初值点微弱逆流或温降导数掩盖无压测水力孤岛，导致迭代顺流或等压后压力列退化亏秩
+        unanchored_pot_cols = np.empty(0, dtype=np.int64)
+        if add_pseudo and max_add > 0 and (self.network.thermal or self.network.steam) and self.n_potential > 0 and H.nnz > 0:
+            thermal_mt_codes = [
+                int(MEAS_TYPE_CODES[k])
+                for k in ("TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO", "ENTHALPY", "H_FROM", "H_TO", "HEAT")
+                if k in MEAS_TYPE_CODES
+            ]
+            act_tbl_h = getattr(self.active_measurements, "table", None)
+            if (
+                act_tbl_h is not None
+                and int(act_tbl_h.idx.size) == H.shape[0]
+                and getattr(act_tbl_h, "meas_type_code", None) is not None
+            ):
+                mt_h = np.asarray(act_tbl_h.meas_type_code, dtype=np.int16)
+                is_th_row = np.isin(mt_h, thermal_mt_codes)
+            else:
+                th_names = {"TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO", "ENTHALPY", "H_FROM", "H_TO", "HEAT"}
+                is_th_row = np.asarray(
+                    [str(getattr(m_it, "meas_type", "")) in th_names for m_it in self.active_measurements],
+                    dtype=bool,
+                )
+            if bool(np.any(is_th_row)):
+                H_hyd = H.tocsr(copy=True)
+                row_nnz = np.diff(H_hyd.indptr)
+                row_of_entry = np.repeat(np.arange(H_hyd.shape[0], dtype=np.int64), row_nnz)
+                kill_parasitic = is_th_row[row_of_entry] & (H_hyd.indices < self.n_potential)
+                if bool(np.any(kill_parasitic)):
+                    H_hyd.data[kill_parasitic] = 0.0
+                    H_hyd.eliminate_zeros()
+                hyd_match_cols = maximum_bipartite_matching(H_hyd, perm_type="row")
+                unanchored_pot_cols = np.flatnonzero(hyd_match_cols[: self.n_potential] < 0).astype(np.int64)
+
+        if (
+            result.observable
+            and weak_reg_cols.size == 0
+            and fragile_upwind_h_cols.size == 0
+            and unanchored_pot_cols.size == 0
+        ) or not add_pseudo:
             self.observability = result
             return result
 
@@ -2803,8 +2842,9 @@ class FluidStateEstimator:
         H_nz.eliminate_zeros()
         match_cols = maximum_bipartite_matching(H_nz, perm_type="row")
         unmatched_cols = np.flatnonzero(match_cols < 0)
-        if weak_reg_cols.size > 0:
-            unmatched_cols = np.unique(np.concatenate((unmatched_cols, weak_reg_cols)))
+        extra_unmatched = [arr for arr in (weak_reg_cols, unanchored_pot_cols) if arr.size > 0]
+        if extra_unmatched:
+            unmatched_cols = np.unique(np.concatenate([unmatched_cols, *extra_unmatched]))
         primary_unmatched_set = set(unmatched_cols.tolist())
         fragile_only_cols = (
             np.asarray([c for c in fragile_upwind_h_cols.tolist() if c not in primary_unmatched_set], dtype=np.int64)
@@ -3187,8 +3227,14 @@ class FluidStateEstimator:
             )
             zi_init_sq = np.maximum(init_row_sq[zi_active_rows], 1e-12)
             zi_max_e = float(np.max(target_weight[zi_active_rows] * zi_init_sq))
-            if (x0 is not None) and np.isfinite(zi_max_e) and zi_max_e <= 5000.0 * max(soft_ref_e, 100.0):
-                # 外部热启动状态已拉开节点压差、不存在平启动零压差奇异导数，直接沿用目标权重避免限步重估放飞流量
+            is_short_alm_polish = (
+                (x0 is not None)
+                and (_max_iter_cap is not None and int(_max_iter_cap) <= 6)
+                and (not _skip_terminal_alm)
+                and (_huber_irls_k is None)
+            )
+            if is_short_alm_polish or ((x0 is not None) and np.isfinite(zi_max_e) and zi_max_e <= 5000.0 * max(soft_ref_e, 100.0)):
+                # 外部热启动状态已拉开节点压差或处于终末紧罚精修短步补跑阶段，直接沿用目标紧权重避免松弛已收敛状态
                 weight = target_weight
                 zi_softened = False
             else:
@@ -3999,11 +4045,13 @@ class FluidStateEstimator:
             if ("dx" in locals() and dx is not None and dx.size == self.state_count and np.all(np.isfinite(dx)))
             else np.inf
         )
+        if (not zi_softened) and (_huber_irls_k is None) and rel_corr_alm_f < self.tol:
+            converged = True
         fluid_alm_ready = (
             converged
             or (
                 _huber_irls_k is None
-                and iteration >= 8
+                and iteration >= min(8, eff_fluid_max_iter)
                 and np.all(np.isfinite(x))
                 and rel_corr_alm_f <= 0.25
             )
@@ -4045,6 +4093,15 @@ class FluidStateEstimator:
                     alm_max_w,
                 )
                 real_obj_base = float(np.dot(saved_f_w[real_alm_mask], res_chk[real_alm_mask] * res_chk[real_alm_mask]))
+                n_real_alm = max(1, int(np.count_nonzero(pos_real_alm)))
+                alm_real_obj_cap = max(
+                    real_obj_base * 4.0 + 10.0,
+                    real_obj_base
+                    + min(
+                        max(5.0e4, 40.0 * max_real_alm, 15.0 * float(n_real_alm) * max(med_real_alm, 1.0)),
+                        1.0e9,
+                    ),
+                )
                 x_alm = x.copy()
                 z_est_alm = z_est_chk.copy()
                 alm_shift = np.zeros(zi_active_rows.size, dtype=np.float64)
@@ -4084,7 +4141,7 @@ class FluidStateEstimator:
                                 break
                             step_alm = 1.0
                             pot_min_alm = (
-                                np.maximum(minimum, 0.25 * x_alm[: self.n_potential])
+                                np.maximum(minimum, 0.10 * x_alm[: self.n_potential])
                                 if self.n_potential > 0
                                 else np.empty(0, dtype=np.float64)
                             )
@@ -4116,7 +4173,7 @@ class FluidStateEstimator:
                             np.isfinite(new_zi_err)
                             and new_zi_err < best_zi_err
                             and np.isfinite(real_obj_cand)
-                            and real_obj_cand <= max(real_obj_base * 2.5 + 10.0, real_obj_base + 5.0e4)
+                            and real_obj_cand <= alm_real_obj_cap
                         ):
                             best_zi_err = new_zi_err
                             x = x_alm.copy()
@@ -4591,9 +4648,18 @@ class FluidStateEstimator:
                     t_weight = cur_weight.copy()
                     t_weight[trial_rows] = 0.0
                     hint_damp = float(getattr(res, "_final_lm_damping", 0.0))
+                    rem_f_cands = len(cand_rows) - len(trial_rows)
                     mid_batch_cap = (
-                        min(int(self.max_iter), 16)
-                        if (fluid_round_idx <= 8 and self.state_count >= 5000 and (len(cand_rows) - len(trial_rows)) >= 32)
+                        min(int(self.max_iter), 16 if self.state_count >= 5000 else 24)
+                        if (
+                            (fluid_round_idx <= 8 and self.state_count >= 5000 and rem_f_cands >= 32)
+                            or (
+                                fluid_round_idx <= 24
+                                and self.state_count >= 500
+                                and rem_f_cands >= 8
+                                and cand_norms[0] >= max(6.0, 1.5 * float(threshold_value))
+                            )
+                        )
                         else None
                     )
                     trial_res = self.estimate(
@@ -4716,7 +4782,7 @@ class FluidStateEstimator:
 
             if getattr(res, "_iter_capped", False) or getattr(res, "_alm_skipped", False):
                 was_f_capped = bool(getattr(res, "_iter_capped", False))
-                final_f_cap = 3 if (res.converged and (not was_f_capped) and getattr(res, "_alm_skipped", False)) else None
+                final_f_cap = 4 if (res.converged and (not was_f_capped) and getattr(res, "_alm_skipped", False)) else None
                 final_f_res = self.estimate(
                     x0=res.x,
                     observability=obs,

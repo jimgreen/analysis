@@ -11751,7 +11751,7 @@ class ACStateEstimator:
                             lam_ac_z = np.zeros(ac_zi_rows.size, dtype=np.float64)
                             alm_ac_solver = NormalEquationSolver(assume_fixed_pattern=False)
                             alm_ac_outer_lim = 3 if (self.n_state >= 10000 and not converged) else 4
-                            alm_ac_inner_lim = 2
+                            alm_ac_inner_lim = 3
                             for _ac_o in range(alm_ac_outer_lim):
                                 if float(np.max(np.abs(res_aa_true[ac_zi_rows]))) <= 1.0e-5:
                                     break
@@ -11763,7 +11763,7 @@ class ACStateEstimator:
                                     H_ac_a = self.jacobian_sparse(x_aa_z, measurement_plan_tables)
                                     g_ac_a, rhs_ac_a = build_normal_equations(H_ac_a, res_ac_s, w_ac_alm)
                                     dx_ac_a = None
-                                    for b_ac_a in (0.0, 1e-6, 1e-4):
+                                    for b_ac_a in (0.0, 1e-6, 1e-4, 1e-2):
                                         try:
                                             dx_t_ac, _ = alm_ac_solver.solve(g_ac_a, rhs_ac_a, return_factor_diag=False, damping=b_ac_a)
                                             if dx_t_ac is not None and dx_t_ac.size == x_aa_z.size and np.all(np.isfinite(dx_t_ac)):
@@ -11773,32 +11773,75 @@ class ACStateEstimator:
                                             continue
                                     if dx_ac_a is None or float(np.max(np.abs(dx_ac_a))) < 1.0e-12:
                                         break
-                                    raw_ac_c = x_aa_z + dx_ac_a
-                                    clip_ac_c = raw_ac_c.copy()
+                                    # 级联活跃边界集固定（Cascaded Active-Set Pinning）：循环消除次级越界母线截断对正定下降方向的破坏
+                                    pinned_ac_mask = np.zeros(x_aa_z.size, dtype=bool)
                                     if self.base_switch_re > self.n_angle:
-                                        clip_ac_c[self.n_angle : self.base_switch_re] = np.clip(
-                                            clip_ac_c[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
+                                        v_cur_a = x_aa_z[self.n_angle : self.base_switch_re]
+                                        dv_cur_a = dx_ac_a[self.n_angle : self.base_switch_re]
+                                        pinned_ac_mask[self.n_angle : self.base_switch_re] = (
+                                            ((v_cur_a <= v_min_bound + 1.0e-9) & (dv_cur_a < 0.0))
+                                            | ((v_cur_a >= v_max_bound - 1.0e-9) & (dv_cur_a > 0.0))
                                         )
                                     if self.n_angle > 0:
-                                        clip_ac_c[: self.n_angle] = np.clip(
-                                            clip_ac_c[: self.n_angle], a_min_bound, a_max_bound
+                                        a_cur_a = x_aa_z[: self.n_angle]
+                                        da_cur_a = dx_ac_a[: self.n_angle]
+                                        pinned_ac_mask[: self.n_angle] = (
+                                            ((a_cur_a <= a_min_bound + 1.0e-9) & (da_cur_a < 0.0))
+                                            | ((a_cur_a >= a_max_bound - 1.0e-9) & (da_cur_a > 0.0))
                                         )
-                                    hit_ac_cols = np.flatnonzero(np.abs(clip_ac_c - raw_ac_c) > 1.0e-12)
-                                    if hit_ac_cols.size > 0 and hit_ac_cols.size < x_aa_z.size:
+                                    H_csc_ac_base = None
+                                    for _pin_pass in range(4):
+                                        raw_ac_c = x_aa_z + dx_ac_a
+                                        clip_ac_c = raw_ac_c.copy()
+                                        if self.base_switch_re > self.n_angle:
+                                            clip_ac_c[self.n_angle : self.base_switch_re] = np.clip(
+                                                clip_ac_c[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
+                                            )
+                                        if self.n_angle > 0:
+                                            clip_ac_c[: self.n_angle] = np.clip(
+                                                clip_ac_c[: self.n_angle], a_min_bound, a_max_bound
+                                            )
+                                        new_hit_ac = np.flatnonzero((~pinned_ac_mask) & (np.abs(clip_ac_c - raw_ac_c) > 1.0e-12))
+                                        if new_hit_ac.size == 0 and (_pin_pass > 0 or not np.any(pinned_ac_mask)):
+                                            break
+                                        pinned_ac_mask[new_hit_ac] = True
+                                        hit_ac_cols = np.flatnonzero(pinned_ac_mask)
+                                        if hit_ac_cols.size == 0 or hit_ac_cols.size >= x_aa_z.size:
+                                            break
                                         try:
-                                            H_pin_ac = H_ac_a.tocsc(copy=True)
+                                            if H_csc_ac_base is None:
+                                                H_csc_ac_base = H_ac_a.tocsc(copy=False)
+                                            H_pin_ac = H_csc_ac_base.copy()
                                             for c_p in hit_ac_cols.tolist():
                                                 H_pin_ac.data[H_pin_ac.indptr[c_p] : H_pin_ac.indptr[c_p + 1]] = 0.0
                                             g_pin_ac, rhs_pin_ac = build_normal_equations(H_pin_ac, res_ac_s, w_ac_alm)
-                                            dx_p_ac, _ = alm_ac_solver.solve(g_pin_ac, rhs_pin_ac, return_factor_diag=False, damping=1e-6)
-                                            if dx_p_ac is not None and dx_p_ac.size == x_aa_z.size and np.all(np.isfinite(dx_p_ac)):
+                                            dx_p_ac = None
+                                            for b_pin in (1e-6, 1e-4, 1e-2):
+                                                try:
+                                                    dx_try_p, _ = alm_ac_solver.solve(
+                                                        g_pin_ac, rhs_pin_ac, return_factor_diag=False, damping=b_pin
+                                                    )
+                                                    if (
+                                                        dx_try_p is not None
+                                                        and dx_try_p.size == x_aa_z.size
+                                                        and np.all(np.isfinite(dx_try_p))
+                                                    ):
+                                                        dx_p_ac = dx_try_p
+                                                        break
+                                                except Exception:
+                                                    continue
+                                            if dx_p_ac is not None:
                                                 dx_p_ac[hit_ac_cols] = 0.0
                                                 dx_ac_a = dx_p_ac
+                                            else:
+                                                break
                                         except Exception:
-                                            pass
+                                            break
+                                    if float(np.max(np.abs(dx_ac_a))) < 1.0e-12:
+                                        break
                                     s_ac_a = 1.0
                                     ok_ac_a = False
-                                    for _ls_ac_a in range(10):
+                                    for _ls_ac_a in range(18):
                                         cand_ac_a = x_aa_z + s_ac_a * dx_ac_a
                                         if self.base_switch_re > self.n_angle:
                                             cand_ac_a[self.n_angle : self.base_switch_re] = np.clip(
@@ -12894,9 +12937,10 @@ class ACStateEstimator:
                 and getattr(cur_res, "_alm_skipped", False)
                 and (
                     cur_res.converged
-                    or (np.isfinite(cur_res.objective) and float(cur_res.max_correction) <= 1.0)
+                    or (np.isfinite(cur_res.objective) and float(cur_res.max_correction) <= 0.1)
                 )
             ):
+                fin_alm_cap = 4 if cur_res.converged else min(int(self.max_iter), 25)
                 alm_refined = self.estimate(
                     base_plan_tables,
                     x0=cur_res.x,
@@ -12907,9 +12951,10 @@ class ACStateEstimator:
                     _shared_aat_solver=shared_aat_solver,
                     _shared_aat_plan=shared_aat_plan,
                     _skip_terminal_alm=False,
-                    _max_iter_cap=3,
+                    _max_iter_cap=fin_alm_cap,
                 )
-                if alm_refined.converged or (not cur_res.converged and np.isfinite(alm_refined.objective)):
+                # 严禁以未收敛的短步紧罚 ALM 覆盖原解，仅在终末精修确认收敛后采纳
+                if alm_refined.converged:
                     alm_refined.iterations += int(cur_res.iterations)
                     cur_res = alm_refined
             if not need_slice_finalize:
@@ -13197,7 +13242,7 @@ class ACStateEstimator:
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
-                            _max_iter_cap=(18 if self.n_state >= 10000 else None),
+                            _max_iter_cap=(25 if self.n_state >= 10000 else None),
                         )
                         trial_obj = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
                         rejected = _removal_causes_singularity(trial_res, result) or (
@@ -13255,7 +13300,7 @@ class ACStateEstimator:
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
-                            _max_iter_cap=(18 if self.n_state >= 10000 else None),
+                            _max_iter_cap=(25 if self.n_state >= 10000 else None),
                         )
                         trial_obj = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
                         rejected = _removal_causes_singularity(trial_res, result) or (
@@ -13354,7 +13399,7 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=(18 if self.n_state >= 10000 else None),
+                _max_iter_cap=(25 if self.n_state >= 10000 else None),
             )
             result = trial_res
             fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
@@ -13369,10 +13414,10 @@ class ACStateEstimator:
             return True
 
         def _try_boundary_node_rescue() -> bool:
-            """单次贴边自救会话：最多连续推进 3 个子步直至收敛或全网无贴边，并刷新安全锚定初值 x0。"""
+            """单次贴边自救会话：最多连续推进 2~3 个子步直至收敛或全网无贴边，并刷新安全锚定初值 x0。"""
             nonlocal x0
             any_progressed = False
-            sub_lim = 1 if self.n_state >= 10000 else 3
+            sub_lim = 2 if self.n_state >= 10000 else 3
             for _sub in range(sub_lim):
                 if not _try_boundary_node_rescue_once():
                     break
@@ -13387,7 +13432,7 @@ class ACStateEstimator:
         warm_cont_tried = False
 
         def _try_warm_continuation() -> bool:
-            """若在当前活跃量测集上跑满 max_iter 仍未收敛但核心电压/相角健康，清洗逃逸辅助状态后清零阻尼续跑一次。"""
+            """若在当前活跃量测集上跑满 max_iter 仍未收敛，局部复位贴墙电压与逃逸辅助状态后清零阻尼续跑一次。"""
             nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
             nonlocal x0, warm_cont_tried, unconverged_stall_rounds, unconverged_total_rounds
             if (
@@ -13399,17 +13444,19 @@ class ACStateEstimator:
             xv = result.x
             if xv is None or xv.size == 0 or not np.all(np.isfinite(xv)) or not np.isfinite(float(result.objective)):
                 return False
-            if self.base_switch_re > self.n_angle:
-                vp = xv[self.n_angle : self.base_switch_re]
-                if float(vp.min()) < float(self.voltage_min) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
-                    return False
             if self.n_angle > 0:
                 ap = xv[: self.n_angle]
                 if float(ap.min()) < float(self.angle_min_rad) + 0.1 or float(ap.max()) > float(self.angle_max_rad) - 0.1:
                     return False
             cont_x0 = xv.copy()
+            if self.base_switch_re > self.n_angle:
+                vp = cont_x0[self.n_angle : self.base_switch_re]
+                pin_v_m = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
+                if np.any(pin_v_m):
+                    v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
+                    cont_x0[self.n_angle : self.base_switch_re][pin_v_m] = v_nom
             if self.n_state > self.base_switch_re and xv.size == x0.size:
-                esc_m = np.abs(cont_x0[self.base_switch_re :] - x0[self.base_switch_re :]) > 60.0
+                esc_m = np.abs(cont_x0[self.base_switch_re :] - x0[self.base_switch_re :]) > 20.0
                 if np.any(esc_m):
                     cont_x0[self.base_switch_re :][esc_m] = x0[self.base_switch_re :][esc_m]
             warm_cont_tried = True
@@ -13423,7 +13470,7 @@ class ACStateEstimator:
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
                 _hint_lm_damping=0.0,
-                _max_iter_cap=(14 if self.n_state >= 10000 else None),
+                _max_iter_cap=(30 if self.n_state >= 10000 else None),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
@@ -13935,9 +13982,18 @@ class ACStateEstimator:
                                 )
                                 else None
                             )
+                            rem_ac_cands = len(valid_cands) - len(batch_rows)
                             mid_ac_iter_cap = (
-                                min(int(self.max_iter), 10)
-                                if (round_idx <= 8 and self.n_state >= 5000 and (len(valid_cands) - len(batch_rows)) >= 32)
+                                min(int(self.max_iter), 10 if self.n_state >= 5000 else 22)
+                                if (
+                                    (round_idx <= 8 and self.n_state >= 5000 and rem_ac_cands >= 32)
+                                    or (
+                                        round_idx <= 20
+                                        and self.n_state >= 500
+                                        and rem_ac_cands >= 8
+                                        and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
+                                    )
+                                )
                                 else None
                             )
                             trial_result = self.estimate(
