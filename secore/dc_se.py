@@ -120,6 +120,7 @@ from secore.se_math import (
     _normal_equation_structural_pattern,
     build_normal_equations,
     check_active_structural_full_rank,
+    check_inexact_bdr_newton_stop,
     cholmod_lower_csc_available,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
@@ -136,6 +137,7 @@ from secore.se_math import (
     measurement_leverage_for_bad_data,
     observability_rank_details,
     observability_weak_direction,
+    run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
     screen_initial_bad_data_fast,
@@ -146,6 +148,7 @@ from secore.se_math import (
     sparse_structural_rank,
     targeted_redundancy_count,
     unanchored_voltage_island_state_indices,
+    unmask_pseudo_paired_gross_errors,
 )
 from secore.state_metadata import StateMeta, state_labels_from_metadata
 from secore.se_array_plan import (
@@ -7135,7 +7138,7 @@ class DCStateEstimator:
                     # 严禁为避开单个越界节点把全局步长压成贴墙微步空转：最多折半 3 次即尝试投影接入活跃集或切向 LM 阻尼
                     if oob_candidates >= 3:
                         if (
-                            boundary_proj_streak < 6
+                            boundary_proj_streak < 16
                             and self.n_voltage > 0
                         ):
                             proj_scales = (base_step_scale, step_scale) if base_step_scale > step_scale * 1.01 else (step_scale,)
@@ -7360,6 +7363,7 @@ class DCStateEstimator:
                     max_damping=10.0,
                     zero_cutoff=1e-3,
                     dx_growing=(max_correction > 1.2 * last_step_max_correction),
+                    rel_step_norm=max_correction,
                 )
                 force_lm_damping = new_d
                 if force_lm_damping <= 0.0:
@@ -7498,6 +7502,40 @@ class DCStateEstimator:
                     final_quantities_current = True
                 break
 
+            if (
+                _skip_terminal_alm
+                and not used_woodbury_step
+                and not _dc_state_out_of_bounds(x)
+                and H is not None
+            ):
+                dc_tbl_bdr = self._common_measurement_plan_table(measurement_plan_tables).table
+                dc_non_prot = (
+                    ~measurement_table_bad_data_protected_mask(dc_tbl_bdr)
+                    if (dc_tbl_bdr is not None and int(dc_tbl_bdr.idx.size) == n_meas)
+                    else None
+                )
+                if check_inexact_bdr_newton_stop(
+                    iteration,
+                    max_correction,
+                    prev_rms_correction,
+                    objective_change,
+                    objective,
+                    residual,
+                    weight,
+                    non_protected_mask=dc_non_prot,
+                    base_threshold=float(self.params.bad_threshold),
+                    min_iter=10,
+                ):
+                    dc_inexact_bdr_streak = locals().get("dc_inexact_bdr_streak", 0) + 1
+                    if dc_inexact_bdr_streak >= 2:
+                        dc_bdr_inexact_stopped = True
+                        final_quantities_current = bool(
+                            factor_is_current_weights and aat_solver is not None and aat_solver.last_cholmod_factor is not None
+                        )
+                        break
+                else:
+                    dc_inexact_bdr_streak = 0
+
         if not final_quantities_current and z_est_dirty:
             start = time.perf_counter() if self.profile_enabled else None
             self.evaluate(x, measurement_plan_tables, out=z_est)
@@ -7508,80 +7546,6 @@ class DCStateEstimator:
             objective = self._weighted_objective(weight, residual)
             if start is not None:
                 self._record_profile_time("solve.final_residual_objective", time.perf_counter() - start)
-        # 直流纯零注入母线终末增广拉格朗日（ALM）精修：不放大条件数即可消除混联低阻高权重粗差牵拉
-        if converged:
-            dc_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
-            if dc_tbl_alm is not None and int(dc_tbl_alm.idx.size) == n_meas:
-                dc_zi_rows = np.flatnonzero(
-                    (np.asarray(dc_tbl_alm.device_type_code, dtype=np.int16) == DEVICE_TYPE_DCPowerBalance)
-                    & (weight > 0.0)
-                )
-                if dc_zi_rows.size > 0:
-                    best_dc_zi = float(np.max(np.abs(residual[dc_zi_rows])))
-                    if np.isfinite(best_dc_zi) and best_dc_zi > 5.0e-5:
-                        x_da_z = x.copy()
-                        ze_da_z = z_est.copy()
-                        res_da_true = residual.copy()
-                        lam_dc_z = np.zeros(dc_zi_rows.size, dtype=np.float64)
-                        alm_dc_solver = NormalEquationSolver(assume_fixed_pattern=False)
-                        for _dc_o in range(3):
-                            if float(np.max(np.abs(res_da_true[dc_zi_rows]))) <= 1.0e-5:
-                                break
-                            lam_dc_z = lam_dc_z + res_da_true[dc_zi_rows]
-                            for _dc_i in range(2):
-                                res_dc_s = res_da_true.copy()
-                                res_dc_s[dc_zi_rows] += lam_dc_z
-                                obj_dc_s = self._weighted_objective(weight, res_dc_s)
-                                H_dc_a = self.jacobian_sparse(x_da_z, measurement_plan_tables)
-                                g_dc_a, rhs_dc_a = build_normal_equations(H_dc_a, res_dc_s, weight)
-                                dx_dc_a = None
-                                for b_dc_a in (0.0, 1e-6, 1e-4):
-                                    try:
-                                        dx_t_dc, _ = alm_dc_solver.solve(g_dc_a, rhs_dc_a, return_factor_diag=False, damping=b_dc_a)
-                                        if dx_t_dc is not None and dx_t_dc.size == x_da_z.size and np.all(np.isfinite(dx_t_dc)):
-                                            dx_dc_a = dx_t_dc
-                                            break
-                                    except Exception:
-                                        continue
-                                if dx_dc_a is None or float(np.max(np.abs(dx_dc_a))) < 1.0e-12:
-                                    break
-                                s_dc_a = 1.0
-                                ok_dc_a = False
-                                for _ls_dc_a in range(10):
-                                    cand_dc_a = x_da_z + s_dc_a * dx_dc_a
-                                    if _dc_state_out_of_bounds(cand_dc_a):
-                                        s_dc_a *= 0.5
-                                        continue
-                                    self.evaluate(cand_dc_a, measurement_plan_tables, out=cand_z_est)
-                                    self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
-                                    cr_dc_s = cand_residual.copy()
-                                    cr_dc_s[dc_zi_rows] += lam_dc_z
-                                    co_dc_s = self._weighted_objective(weight, cr_dc_s)
-                                    if np.isfinite(co_dc_s) and co_dc_s <= obj_dc_s * (1.0 + 1e-11) + 1e-12:
-                                        x_da_z = cand_dc_a
-                                        ze_da_z = cand_z_est.copy()
-                                        res_da_true = cand_residual.copy()
-                                        ok_dc_a = True
-                                        break
-                                    s_dc_a *= 0.5
-                                if not ok_dc_a:
-                                    break
-                            new_dc_zi = float(np.max(np.abs(res_da_true[dc_zi_rows])))
-                            if np.isfinite(new_dc_zi) and new_dc_zi < best_dc_zi:
-                                best_dc_zi = new_dc_zi
-                                x = x_da_z.copy()
-                                z_est[:] = ze_da_z
-                                residual[:] = res_da_true
-                                objective = self._weighted_objective(weight, residual)
-                                residual_inf = (
-                                    float(np.linalg.norm(residual[active_weight_mask], np.inf))
-                                    if active_weight_mask is not None
-                                    else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
-                                )
-                                final_quantities_current = False
-                                wb_solver = None
-                            else:
-                                break
         if box_pin_cache.get("solver") is not None:
             try:
                 box_pin_cache["solver"]._reset_pardiso()
@@ -7677,10 +7641,12 @@ class DCStateEstimator:
             gain = full_normal_equation_from_lower(gain)
             if start is not None:
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
+        dc_bdr_was_inexact = bool(locals().get("dc_bdr_inexact_stopped", False))
         # 有界约束 KKT 驻点核验：扣除紧贴 voltage_floor 下界或 voltage_max 上界且指向墙外的有效约束分量后，
         # 若全部核心电压归一化梯度均满足容差，确认已收敛至有界约束最优解
         if (
             (not converged)
+            and (not dc_bdr_was_inexact)
             and iteration >= 3
             and np.isfinite(objective)
             and max_correction <= 2e-2
@@ -7706,8 +7672,8 @@ class DCStateEstimator:
                         converged = True
         alm_was_skipped = False
         alm_did_update_x = False
-        # 直流全有效母线基尔霍夫功率守恒行终末增广拉格朗日（ALM）精修：闭合盲区软化后的连接母线残差
-        if converged:
+        # 直流全有效母线基尔霍夫功率守恒逐行刚度均衡增广拉格朗日守恒流形投影
+        if converged and not dc_bdr_was_inexact:
             dc_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
             if dc_tbl_alm is not None and int(dc_tbl_alm.idx.size) == n_meas:
                 dc_dt_alm = np.asarray(dc_tbl_alm.device_type_code, dtype=np.int16)
@@ -7723,96 +7689,47 @@ class DCStateEstimator:
                         if _skip_terminal_alm:
                             alm_was_skipped = True
                         else:
-                            w_dc_alm = weight.copy()
-                            non_bal_dc = dc_val_alm & (dc_dt_alm != DEVICE_TYPE_DCPowerBalance) & (weight > 0.0) & (weight <= 1.0e6)
-                            max_real_dc_w = float(np.max(weight[non_bal_dc])) if np.any(non_bal_dc) else 100.0
-                            H_dc_init = self.jacobian_sparse(x, measurement_plan_tables).tocsr()
-                            h_dc_sq = np.maximum(np.asarray(H_dc_init[dc_zi_rows].power(2).sum(axis=1)).ravel(), 1.0e-4)
-                            base_dc_rho = min(max(1.0e6, 500.0 * max_real_dc_w), 5.0e8)
-                            weak_dc_rho = np.clip(5.0e5 / h_dc_sq, 1.0e5, 5.0e8)
-                            w_dc_alm[dc_zi_rows] = np.maximum(w_dc_alm[dc_zi_rows], np.maximum(base_dc_rho, weak_dc_rho))
-                            x_da = x.copy()
-                            ze_da = z_est.copy()
-                            res_da_true = residual.copy()
-                            lam_dc_z = np.zeros(dc_zi_rows.size, dtype=np.float64)
-                            alm_dc_solver = NormalEquationSolver(assume_fixed_pattern=False)
-                            v_lo_dc = float(self.voltage_min)
+                            v_lo_dc = float(self.voltage_floor)
                             v_hi_dc = float(self.voltage_max)
-                            for _dc_o in range(4):
-                                if float(np.max(np.abs(res_da_true[dc_zi_rows]))) <= 1.0e-5:
-                                    break
-                                lam_dc_z = lam_dc_z + res_da_true[dc_zi_rows]
-                                for _dc_i in range(2):
-                                    res_dc_s = res_da_true.copy()
-                                    res_dc_s[dc_zi_rows] += lam_dc_z
-                                    obj_dc_s = self._weighted_objective(w_dc_alm, res_dc_s)
-                                    H_dc_a = self.jacobian_sparse(x_da, measurement_plan_tables)
-                                    g_dc_a, rhs_dc_a = build_normal_equations(H_dc_a, res_dc_s, w_dc_alm)
-                                    dx_dc_a = None
-                                    for b_dc_a in (0.0, 1e-6, 1e-4):
-                                        try:
-                                            dx_t_dc, _ = alm_dc_solver.solve(g_dc_a, rhs_dc_a, return_factor_diag=False, damping=b_dc_a)
-                                            if dx_t_dc is not None and dx_t_dc.size == x_da.size and np.all(np.isfinite(dx_t_dc)):
-                                                dx_dc_a = dx_t_dc
-                                                break
-                                        except Exception:
-                                            continue
-                                    if dx_dc_a is None or float(np.max(np.abs(dx_dc_a))) < 1.0e-12:
-                                        break
-                                    raw_dc_c = x_da + dx_dc_a
-                                    clip_dc_c = raw_dc_c.copy()
-                                    if self.n_voltage > 0:
-                                        clip_dc_c[: self.n_voltage] = np.clip(clip_dc_c[: self.n_voltage], v_lo_dc, v_hi_dc)
-                                    hit_dc_cols = np.flatnonzero(np.abs(clip_dc_c - raw_dc_c) > 1.0e-12)
-                                    if hit_dc_cols.size > 0 and hit_dc_cols.size < x_da.size:
-                                        try:
-                                            H_pin_dc = H_dc_a.tocsc(copy=True)
-                                            for c_p in hit_dc_cols.tolist():
-                                                H_pin_dc.data[H_pin_dc.indptr[c_p] : H_pin_dc.indptr[c_p + 1]] = 0.0
-                                            g_pin_dc, rhs_pin_dc = build_normal_equations(H_pin_dc, res_dc_s, w_dc_alm)
-                                            dx_p_dc, _ = alm_dc_solver.solve(g_pin_dc, rhs_pin_dc, return_factor_diag=False, damping=1e-6)
-                                            if dx_p_dc is not None and dx_p_dc.size == x_da.size and np.all(np.isfinite(dx_p_dc)):
-                                                dx_p_dc[hit_dc_cols] = 0.0
-                                                dx_dc_a = dx_p_dc
-                                        except Exception:
-                                            pass
-                                    s_dc_a = 1.0
-                                    ok_dc_a = False
-                                    for _ls_dc_a in range(10):
-                                        cand_dc_a = x_da + s_dc_a * dx_dc_a
-                                        if self.n_voltage > 0:
-                                            cand_dc_a[: self.n_voltage] = np.clip(cand_dc_a[: self.n_voltage], v_lo_dc, v_hi_dc)
-                                        if _dc_state_out_of_bounds(cand_dc_a):
-                                            s_dc_a *= 0.5
-                                            continue
-                                        self.evaluate(cand_dc_a, measurement_plan_tables, out=cand_z_est)
-                                        self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
-                                        cr_dc_s = cand_residual.copy()
-                                        cr_dc_s[dc_zi_rows] += lam_dc_z
-                                        co_dc_s = self._weighted_objective(w_dc_alm, cr_dc_s)
-                                        if np.isfinite(co_dc_s) and co_dc_s <= obj_dc_s * (1.0 + 1e-11) + 1e-12:
-                                            x_da = cand_dc_a
-                                            ze_da = cand_z_est.copy()
-                                            res_da_true = cand_residual.copy()
-                                            ok_dc_a = True
-                                            break
-                                        s_dc_a *= 0.5
-                                    if not ok_dc_a:
-                                        break
-                                new_dc_zi = float(np.max(np.abs(res_da_true[dc_zi_rows])))
-                                if np.isfinite(new_dc_zi) and new_dc_zi < best_dc_zi:
-                                    best_dc_zi = new_dc_zi
-                                    x = x_da.copy()
-                                    z_est[:] = ze_da
-                                    residual[:] = res_da_true
-                                    objective = self._weighted_objective(weight, residual)
-                                    H = self.jacobian_sparse(x, measurement_plan_tables)
-                                    gain = None
-                                    final_quantities_current = False
-                                    alm_did_update_x = True
-                                    wb_solver = None
-                                else:
-                                    break
+
+                            def _clip_dc_alm(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
+                                out_d = raw_d.copy()
+                                if self.n_voltage > 0:
+                                    out_d[: self.n_voltage] = np.clip(out_d[: self.n_voltage], v_lo_dc, v_hi_dc)
+                                return out_d
+
+                            def _eval_dc_alm(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                                ze_d = np.empty_like(z_est)
+                                res_d = np.empty_like(residual)
+                                self.evaluate(cand_d, measurement_plan_tables, out=ze_d)
+                                self._measurement_residual(z, ze_d, measurement_plan_tables, out=res_d)
+                                return ze_d, res_d
+
+                            x_dp, ze_dp, res_dp, did_dp, _ = run_equilibrated_alm_manifold_projection(
+                                x,
+                                z_est,
+                                residual,
+                                weight,
+                                dc_zi_rows,
+                                evaluate_fn=_eval_dc_alm,
+                                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
+                                clip_bounds_fn=_clip_dc_alm,
+                                valid_state_fn=lambda xv: not _dc_state_out_of_bounds(xv),
+                                tol_eq=1.0e-5,
+                                gamma=1.0e3,
+                                max_outer=4,
+                                max_inner=3,
+                            )
+                            if did_dp:
+                                x = x_dp
+                                z_est[:] = ze_dp
+                                residual[:] = res_dp
+                                objective = self._weighted_objective(weight, residual)
+                                H = self.jacobian_sparse(x, measurement_plan_tables)
+                                gain = None
+                                final_quantities_current = False
+                                alm_did_update_x = True
+                                wb_solver = None
         if observability is None:
             if converged and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
                 observability = ObservabilityResult(
@@ -7863,7 +7780,7 @@ class DCStateEstimator:
             estimate_result._factor_deferred = True
         if alm_was_skipped:
             estimate_result._alm_skipped = True
-        if _max_iter_cap is not None and not converged and iteration >= eff_dc_max_iter:
+        if dc_bdr_was_inexact or (_max_iter_cap is not None and not converged and iteration >= eff_dc_max_iter):
             estimate_result._iter_capped = True
         estimate_result._inplace_factor_modified = inplace_factor_modified
         if factor_deferred and wb_solver is not None:
@@ -7882,6 +7799,89 @@ class DCStateEstimator:
         self._last_estimate_linear_factor = (id(estimate_result), lin_fac_dc) if lin_fac_dc is not None else None
         self._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         return estimate_result
+
+    def _apply_dc_terminal_projection(
+        self,
+        cur_res: EstimateResult,
+        plan_tables,
+        weight_vec: np.ndarray,
+        value_override: Optional[np.ndarray] = None,
+    ) -> EstimateResult:
+        """独立作用于直流已收敛解的基尔霍夫功率守恒流形投影算子（保持原 converged 与迭代步数不丢失）。"""
+        if cur_res is None or cur_res.x is None or cur_res.x.size != self.n_state or not np.all(np.isfinite(cur_res.x)):
+            return cur_res
+        tbl = self._common_measurement_plan_table(plan_tables).table
+        if tbl is None or int(tbl.idx.size) != weight_vec.size:
+            cur_res._alm_skipped = False
+            return cur_res
+        dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
+        val_arr = np.asarray(tbl.valid, dtype=bool)
+        eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr & (weight_vec > 0.0))
+        if eq_rows.size == 0:
+            cur_res._alm_skipped = False
+            return cur_res
+
+        z_vec = (
+            np.asarray(value_override, dtype=np.float64)
+            if (value_override is not None and np.asarray(value_override).size == weight_vec.size)
+            else np.asarray(tbl.value, dtype=np.float64)
+        )
+        v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+
+        def _valid_dc(xv: np.ndarray) -> bool:
+            if not np.all(np.isfinite(xv)):
+                return False
+            if self.n_voltage > 0:
+                vp = xv[: self.n_voltage]
+                if float(np.min(vp)) < v_lo or float(np.max(vp)) > v_hi:
+                    return False
+            return True
+
+        def _clip_dc(_xb: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
+            out_d = raw_d.copy()
+            if self.n_voltage > 0:
+                out_d[: self.n_voltage] = np.clip(out_d[: self.n_voltage], v_lo, v_hi)
+            return out_d
+
+        def _eval_dc(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            ze_d = np.empty(z_vec.size, dtype=np.float64)
+            r_d = np.empty(z_vec.size, dtype=np.float64)
+            self.evaluate(cand_d, plan_tables, out=ze_d)
+            self._measurement_residual(z_vec, ze_d, plan_tables, out=r_d)
+            return ze_d, r_d
+
+        ze0 = cur_res.z_est if (cur_res.z_est is not None and cur_res.z_est.size == z_vec.size) else _eval_dc(cur_res.x)[0]
+        r0 = np.empty(z_vec.size, dtype=np.float64)
+        self._measurement_residual(z_vec, ze0, plan_tables, out=r0)
+
+        x_p, ze_p, r_p, did_p, _ = run_equilibrated_alm_manifold_projection(
+            cur_res.x,
+            ze0,
+            r0,
+            weight_vec,
+            eq_rows,
+            evaluate_fn=_eval_dc,
+            jacobian_fn=lambda xv: self.jacobian_sparse(xv, plan_tables),
+            clip_bounds_fn=_clip_dc,
+            valid_state_fn=_valid_dc,
+            tol_eq=1.0e-5,
+            gamma=1.0e3,
+            max_outer=4,
+            max_inner=3,
+        )
+        cur_res._alm_skipped = False
+        if did_p:
+            cur_res.x = x_p
+            cur_res.z_est = ze_p
+            cur_res.residual = r_p
+            cur_res.objective = self._weighted_objective(weight_vec, r_p)
+            act_m = weight_vec > 0.0
+            cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
+            cur_res.H = self.jacobian_sparse(x_p, plan_tables)
+            cur_res.gain = None
+            self._last_estimate_cholmod_factor = None
+            self._last_estimate_linear_factor = None
+        return cur_res
 
     def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
         """Compute largest normalized residuals after accounting for measurement leverage."""
@@ -7988,7 +7988,6 @@ class DCStateEstimator:
             leverage,
             is_pseudo=is_pseudo,
         )
-        from secore.se_math import unmask_pseudo_paired_gross_errors
         unmasked_pp = unmask_pseudo_paired_gross_errors(
             result.H,
             result.residual,
@@ -7997,6 +7996,7 @@ class DCStateEstimator:
             normalized,
             critical_mask,
             is_pseudo=is_pseudo,
+            z_values=np.asarray(measurement_table.value, dtype=np.float64),
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
         n_eff_nc = int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
@@ -8583,21 +8583,14 @@ class DCStateEstimator:
 
         def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
             if run_terminal_alm and cur_res.converged and getattr(cur_res, "_alm_skipped", False):
-                alm_refined = self.estimate(
+                eff_w_dc = masked_weights if need_slice_finalize else base_weights
+                cur_res = self._apply_dc_terminal_projection(
+                    cur_res,
                     base_plan_tables,
-                    x0=cur_res.x,
-                    verbose=verbose,
-                    _defer_observability=need_slice_finalize,
-                    _weight_override=masked_weights if need_slice_finalize else None,
-                    _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
-                    _skip_terminal_alm=False,
-                    _max_iter_cap=3,
+                    eff_w_dc,
+                    value_override=masked_values,
                 )
-                if alm_refined.converged:
-                    alm_refined.iterations += int(cur_res.iterations)
-                    cur_res = alm_refined
+                cur_fac = None
             if not need_slice_finalize:
                 return cur_res, norm_arr
             keep_rows = np.flatnonzero(active_mask)
@@ -9501,12 +9494,14 @@ class DCStateEstimator:
                     _skip_terminal_alm=True,
                 )
                 trial_obs = getattr(trial_result, "observability", None)
+                trial_single_capped = bool(getattr(trial_result, "_iter_capped", False))
                 prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                 cur_obj = float(trial_result.objective) if np.isfinite(trial_result.objective) else float("inf")
+                single_capped_ok = trial_single_capped and np.isfinite(cur_obj) and (cur_obj <= prev_obj * 1.02 + 1e-6)
                 single_conv_rejected = (
-                    (not trial_result.converged)
+                    (not trial_result.converged and not single_capped_ok)
                     if result.converged
-                    else ((not trial_result.converged) and (not _unconv_obj_improved(prev_obj, cur_obj)))
+                    else ((not trial_result.converged and not single_capped_ok) and (not _unconv_obj_improved(prev_obj, cur_obj)))
                 )
                 if _removal_causes_singularity(trial_result, result) or single_conv_rejected:
                     masked_weights[remove_pos] = effective_base_weights[remove_pos]

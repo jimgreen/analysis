@@ -57,14 +57,17 @@ from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
     check_active_structural_full_rank,
+    check_inexact_bdr_newton_stop,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
     filter_batch_preserving_column_coverage,
     measurement_leverage_for_bad_data,
+    run_equilibrated_alm_manifold_projection,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
+    unmask_pseudo_paired_gross_errors,
 )
 from secore.se_result import SEResult
 
@@ -3793,6 +3796,7 @@ class FluidStateEstimator:
                     dx_growing=(max_correction > 1.2 * prev_max_correction),
                     cliff_step=1e-2,
                     cliff_bump=10.0,
+                    rel_step_norm=rel_correction,
                 )
                 if lm_damping <= 0.0:
                     curvature_damping_active = False
@@ -4031,161 +4035,114 @@ class FluidStateEstimator:
                 converged = True
                 break
 
+            # Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停：外层 BDR 期间存在高信噪比强粗差且步长已入局部邻域时免除尾部磨步
+            if (
+                _skip_terminal_alm
+                and (_huber_irls_k is None)
+                and (not zi_softened)
+                and cached_residual is not None
+                and cached_objective is not None
+            ):
+                rel_rms_f = (
+                    float(np.sqrt(np.mean((dx / fixed_scale) ** 2)))
+                    if (dx is not None and dx.size > 0)
+                    else rel_correction
+                )
+                non_zi_bdr_m = np.ones(target_weight.size, dtype=bool)
+                if zi_active_rows.size > 0:
+                    non_zi_bdr_m[zi_active_rows] = False
+                if check_inexact_bdr_newton_stop(
+                    iteration,
+                    actual_rel_dx,
+                    rel_rms_f,
+                    obj_change,
+                    cached_objective,
+                    cached_residual,
+                    target_weight,
+                    non_protected_mask=non_zi_bdr_m,
+                    base_threshold=float(self.bad_threshold),
+                    min_iter=12,
+                ):
+                    bdr_inexact_streak = locals().get("bdr_inexact_streak", 0) + 1
+                    if bdr_inexact_streak >= 2:
+                        bdr_inexact_stopped = True
+                        break
+                else:
+                    bdr_inexact_streak = 0
+
         if zi_softened:
             weight = target_weight
             evaluated_at_final_x = False
             cached_z_est = cached_residual = cached_objective = None
             last_used_damping = max(last_used_damping, 1e-6)
 
-        # 增广拉格朗日乘子（ALM）零注入流量守恒精修：在终末阶段局部提升零注入紧罚刚度并叠加 1~4 轮乘子偏置更新，
-        # 既保持主迭代与 BDR 正规方程良态，又彻底消除高管导/强压力噪声对纯零注入节点的残余质量牵拉
+        # 逐行局部列刚度均衡增广拉格朗日守恒流形投影：保持主迭代良态的同时跨任意管导/权重量级闭合纯零注入守恒
         fluid_alm_skipped = False
+        bdr_was_inexact = bool(locals().get("bdr_inexact_stopped", False))
         rel_corr_alm_f = (
             float(np.max(np.abs(dx) / np.maximum(state_scales, 1.0)))
             if ("dx" in locals() and dx is not None and dx.size == self.state_count and np.all(np.isfinite(dx)))
             else np.inf
         )
-        if (not zi_softened) and (_huber_irls_k is None) and rel_corr_alm_f < self.tol:
+        if (not zi_softened) and (_huber_irls_k is None) and (not bdr_was_inexact) and rel_corr_alm_f < self.tol:
             converged = True
         fluid_alm_ready = (
-            converged
-            or (
-                _huber_irls_k is None
-                and iteration >= min(8, eff_fluid_max_iter)
-                and np.all(np.isfinite(x))
-                and rel_corr_alm_f <= 0.25
+            (not bdr_was_inexact)
+            and (
+                converged
+                or (
+                    _huber_irls_k is None
+                    and iteration >= min(8, eff_fluid_max_iter)
+                    and np.all(np.isfinite(x))
+                    and rel_corr_alm_f <= 0.25
+                )
             )
         )
         if fluid_alm_ready and zi_active_rows.size > 0:
             z_est_chk = cached_z_est if cached_z_est is not None else self.evaluate(x)
             res_chk = z - z_est_chk
             _, flow_chk, _ = self._flow_state_arrays(x, need_derivative=False)
-            f_ref_alm = max(float(np.max(np.abs(flow_chk))) if flow_chk.size else 1.0, 1.0)
+            f_ref_alm = max(float(np.median(np.abs(flow_chk))) if flow_chk.size else 1.0, 1.0)
             best_zi_err = float(np.max(np.abs(res_chk[zi_active_rows])))
-            if np.isfinite(best_zi_err) and best_zi_err > 1.0e-5 * f_ref_alm and _skip_terminal_alm:
+            if np.isfinite(best_zi_err) and best_zi_err > 1.0e-6 * f_ref_alm and _skip_terminal_alm:
                 fluid_alm_skipped = True
-            elif np.isfinite(best_zi_err) and best_zi_err > 1.0e-5 * f_ref_alm:
-                saved_f_w = weight
-                real_alm_mask = np.ones(weight.size, dtype=bool)
-                real_alm_mask[zi_active_rows] = False
-                pos_real_alm = weight[real_alm_mask & (weight > 0.0) & np.isfinite(weight)]
-                med_real_alm = float(np.median(pos_real_alm)) if pos_real_alm.size else 100.0
-                max_real_alm = float(np.max(pos_real_alm)) if pos_real_alm.size else 100.0
-                H_alm0 = self.jacobian_sparse(x)
-                H_alm0_pu = H_alm0.copy()
-                if H_alm0_pu.nnz > 0:
-                    H_alm0_pu.data = H_alm0.data * state_scales[H_alm0.indices]
-                alm_row_sq = np.asarray(H_alm0_pu.power(2).sum(axis=1)).reshape(-1)
-                real_alm_e = weight[real_alm_mask] * alm_row_sq[real_alm_mask]
-                valid_alm_e = real_alm_e[np.isfinite(real_alm_e) & (real_alm_e > 1e-12) & (real_alm_e < 1e14)]
-                ref_alm_e = (
-                    max(float(np.percentile(valid_alm_e, 85)), 0.25 * float(np.max(valid_alm_e)))
-                    if valid_alm_e.size
-                    else 100.0
+            elif np.isfinite(best_zi_err) and best_zi_err > 1.0e-6 * f_ref_alm:
+                def _clip_fluid_alm(x_base_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
+                    out_a = np.clip(raw_a, state_lo, state_hi)
+                    if self.n_potential > 0:
+                        p_min_a = np.maximum(minimum, 0.10 * x_base_a[: self.n_potential])
+                        out_a[: self.n_potential] = np.maximum(out_a[: self.n_potential], p_min_a)
+                    return out_a
+
+                def _eval_fluid_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                    ze_a = self.evaluate(cand_a)
+                    return ze_a, z - ze_a
+
+                x_proj, ze_proj, res_proj, did_proj, final_zi_rel = run_equilibrated_alm_manifold_projection(
+                    x,
+                    z_est_chk,
+                    res_chk,
+                    weight,
+                    zi_active_rows,
+                    evaluate_fn=_eval_fluid_alm,
+                    jacobian_fn=self.jacobian_sparse,
+                    eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
+                    state_scales=state_scales,
+                    clip_bounds_fn=_clip_fluid_alm,
+                    tol_eq=1.0e-6,
+                    gamma=1.0e3,
+                    max_outer=5,
+                    max_inner=3,
                 )
-                alm_eq_w = max(5.0e4 * ref_alm_e, 1.0e6) / np.maximum(alm_row_sq[zi_active_rows], 1.0e-8)
-                alm_flow_w = 2.5e5 * max(med_real_alm, 25.0) / max((0.1 * f_ref_alm) ** 2, 1.0e-2)
-                alm_max_w = min(max(2.5e8, 5.0e4 * max_real_alm), 2.5e9)
-                w_f_alm = weight.copy()
-                w_f_alm[zi_active_rows] = np.clip(
-                    np.maximum(weight[zi_active_rows] * 50.0, np.maximum(alm_eq_w, alm_flow_w)),
-                    1.0e5,
-                    alm_max_w,
-                )
-                real_obj_base = float(np.dot(saved_f_w[real_alm_mask], res_chk[real_alm_mask] * res_chk[real_alm_mask]))
-                n_real_alm = max(1, int(np.count_nonzero(pos_real_alm)))
-                alm_real_obj_cap = max(
-                    real_obj_base * 4.0 + 10.0,
-                    real_obj_base
-                    + min(
-                        max(5.0e4, 40.0 * max_real_alm, 15.0 * float(n_real_alm) * max(med_real_alm, 1.0)),
-                        1.0e9,
-                    ),
-                )
-                x_alm = x.copy()
-                z_est_alm = z_est_chk.copy()
-                alm_shift = np.zeros(zi_active_rows.size, dtype=np.float64)
-                last_alm_rel_dx = np.inf
-                weight = w_f_alm
-                try:
-                    for _alm_outer in range(4):
-                        true_zi_res = z[zi_active_rows] - z_est_alm[zi_active_rows]
-                        cur_zi_err = float(np.max(np.abs(true_zi_res)))
-                        if cur_zi_err <= 5.0e-6 * f_ref_alm:
-                            break
-                        if _alm_outer == 0:
-                            # 首轮刚将罚权重从温和主权重放大至紧刚度 w_f_alm，按 Hestenes-Powell 同乘子尺度换算偏置 lambda / rho_new
-                            alm_shift = (saved_f_w[zi_active_rows] / np.maximum(w_f_alm[zi_active_rows], 1.0)) * true_zi_res
-                        else:
-                            alm_shift = alm_shift + true_zi_res
-                        z_target_alm = z.copy()
-                        z_target_alm[zi_active_rows] = z[zi_active_rows] + alm_shift
-                        for _alm_inner in range(3):
-                            res_alm = z_target_alm - z_est_alm
-                            obj_alm = float(np.dot(weight, res_alm * res_alm))
-                            H_alm = self.jacobian_sparse(x_alm)
-                            dx_alm = None
-                            for beta_alm in (0.0, 1e-6, 1e-4, 1e-2):
-                                try:
-                                    dx_try, _, _, _ = _solve_step(H_alm, res_alm, beta_alm, x_alm)
-                                    if dx_try is not None and dx_try.size == self.state_count and np.all(np.isfinite(dx_try)):
-                                        dx_alm = dx_try
-                                        break
-                                except Exception:
-                                    continue
-                            if dx_alm is None:
-                                break
-                            cur_alm_rel_dx = float(np.max(np.abs(dx_alm) / np.maximum(state_scales, 1.0)))
-                            last_alm_rel_dx = cur_alm_rel_dx
-                            if cur_alm_rel_dx < 1.0e-12:
-                                break
-                            step_alm = 1.0
-                            pot_min_alm = (
-                                np.maximum(minimum, 0.10 * x_alm[: self.n_potential])
-                                if self.n_potential > 0
-                                else np.empty(0, dtype=np.float64)
-                            )
-                            step_ok = False
-                            for _ls_a in range(16):
-                                cand_alm = np.clip(x_alm + step_alm * dx_alm, state_lo, state_hi)
-                                if self.n_potential > 0:
-                                    cand_alm[: self.n_potential] = np.maximum(cand_alm[: self.n_potential], pot_min_alm)
-                                cand_ze = self.evaluate(cand_alm)
-                                if not np.all(np.isfinite(cand_ze)):
-                                    step_alm *= 0.5
-                                    continue
-                                cand_ra = z_target_alm - cand_ze
-                                cand_oa = float(np.dot(weight, cand_ra * cand_ra))
-                                if np.isfinite(cand_oa) and cand_oa <= obj_alm * (1.0 + 1e-11) + 1e-12:
-                                    x_alm = cand_alm
-                                    z_est_alm = cand_ze
-                                    step_ok = True
-                                    break
-                                step_alm *= 0.5
-                            if not step_ok:
-                                break
-                        cand_true_r = z - z_est_alm
-                        new_zi_err = float(np.max(np.abs(cand_true_r[zi_active_rows])))
-                        real_obj_cand = float(
-                            np.dot(saved_f_w[real_alm_mask], cand_true_r[real_alm_mask] * cand_true_r[real_alm_mask])
-                        )
-                        if (
-                            np.isfinite(new_zi_err)
-                            and new_zi_err < best_zi_err
-                            and np.isfinite(real_obj_cand)
-                            and real_obj_cand <= alm_real_obj_cap
-                        ):
-                            best_zi_err = new_zi_err
-                            x = x_alm.copy()
-                            cached_z_est = cached_residual = cached_objective = None
-                            evaluated_at_final_x = False
-                            last_used_damping = max(last_used_damping, 1e-6)
-                            if (not converged) and last_alm_rel_dx < self.tol and best_zi_err <= 1.0e-4 * f_ref_alm:
-                                converged = True
-                        else:
-                            break
-                finally:
-                    weight = saved_f_w
+                if did_proj:
+                    x = x_proj
+                    cached_z_est = ze_proj
+                    cached_residual = res_proj
+                    cached_objective = float(np.dot(weight, res_proj * res_proj))
+                    evaluated_at_final_x = False
+                    last_used_damping = max(last_used_damping, 1e-6)
+                    if (not converged) and final_zi_rel <= 1.0e-4:
+                        converged = True
 
         pin_cached_s = pin_solver_cache.get("solver")
         if pin_cached_s is not None and hasattr(pin_cached_s, "_reset_pardiso"):
@@ -4254,11 +4211,90 @@ class FluidStateEstimator:
         result._state_base_scales = state_scales
         if fluid_alm_skipped:
             result._alm_skipped = True
-        if _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap))):
+        if bdr_was_inexact or (
+            _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap)))
+        ):
             result._iter_capped = True
         self.result = result
         self._write_back_state(x)
         return result
+
+    def _apply_terminal_conservation_projection(
+        self,
+        res: EstimateResult,
+        *,
+        weight_override: Optional[np.ndarray] = None,
+    ) -> EstimateResult:
+        """独立作用于已收敛点的流体零注入守恒流形投影算子（严禁重入主循环以免丢失平稳态收敛标志）。"""
+        if res is None or res.x is None or res.x.size != self.state_count or not np.all(np.isfinite(res.x)):
+            return res
+        table = getattr(self.active_measurements, "table", None)
+        if table is not None and int(table.value.size) == len(self.active_measurements):
+            z = np.asarray(table.value, dtype=np.float64)
+            default_w = np.asarray(table.weight, dtype=np.float64)
+        else:
+            z = np.asarray([item.value for item in self.active_measurements], dtype=np.float64)
+            default_w = np.asarray([item.weight for item in self.active_measurements], dtype=np.float64)
+        w_cur = np.asarray(weight_override if weight_override is not None else default_w, dtype=np.float64)
+        if z.size != w_cur.size or z.size == 0:
+            res._alm_skipped = False
+            return res
+        zi_plan_rows = np.asarray(self._get_compiled_meas_plan(self.active_measurements).get("zi_rows", ()), dtype=np.int64)
+        zi_rows = zi_plan_rows[(zi_plan_rows >= 0) & (zi_plan_rows < w_cur.size) & (w_cur[zi_plan_rows] > 100.0)]
+        if zi_rows.size == 0:
+            res._alm_skipped = False
+            return res
+
+        state_scales = getattr(res, "_state_base_scales", None)
+        if state_scales is None or np.asarray(state_scales).size != self.state_count:
+            state_scales = self.state_base_scales()
+        state_lo, state_hi = self.state_bounds()
+        minimum = 1.0e-12
+        ze0 = res.z_est if (res.z_est is not None and res.z_est.size == z.size) else self.evaluate(res.x)
+        r0 = z - ze0
+        _, flow_chk, _ = self._flow_state_arrays(res.x, need_derivative=False)
+        f_ref = max(float(np.median(np.abs(flow_chk))) if flow_chk.size else 1.0, 1.0)
+
+        def _clip_fn(x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
+            out_p = np.clip(raw_p, state_lo, state_hi)
+            if self.n_potential > 0:
+                p_min = np.maximum(minimum, 0.10 * x_base_p[: self.n_potential])
+                out_p[: self.n_potential] = np.maximum(out_p[: self.n_potential], p_min)
+            return out_p
+
+        def _eval_fn(cand_p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            ze_p = self.evaluate(cand_p)
+            return ze_p, z - ze_p
+
+        x_p, ze_p, r_p, did_p, _ = run_equilibrated_alm_manifold_projection(
+            res.x,
+            ze0,
+            r0,
+            w_cur,
+            zi_rows,
+            evaluate_fn=_eval_fn,
+            jacobian_fn=self.jacobian_sparse,
+            eq_scales=np.full(zi_rows.size, f_ref, dtype=np.float64),
+            state_scales=state_scales,
+            clip_bounds_fn=_clip_fn,
+            tol_eq=1.0e-6,
+            gamma=5.0e3,
+            max_outer=6,
+            max_inner=4,
+        )
+        res._alm_skipped = False
+        if did_p:
+            res.x = x_p
+            res.z_est = ze_p
+            res.residual = r_p
+            res.objective = float(np.dot(w_cur, r_p * r_p))
+            res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
+            res.H = self.jacobian_sparse(x_p)
+            res.gain = (res.H.T @ (diags(w_cur) @ res.H)).tocsr() if self.state_count <= 5000 else None
+            self._last_aat_solver = None
+            self._last_linear_factor = None
+            self._write_back_state(x_p)
+        return res
 
     def identify_bad_data(
         self,
@@ -4343,7 +4379,11 @@ class FluidStateEstimator:
                 leverage,
                 is_pseudo=is_protected,
             )
-            from secore.se_math import unmask_pseudo_paired_gross_errors
+            z_vals_bdr = (
+                np.asarray(table.value, dtype=np.float64)
+                if (table is not None and int(table.value.size) == n_meas)
+                else np.asarray([item.value for item in result.measurements], dtype=np.float64)
+            )
             unmask_pseudo_paired_gross_errors(
                 result.H,
                 np.asarray(result.residual, dtype=np.float64),
@@ -4352,6 +4392,7 @@ class FluidStateEstimator:
                 normalized,
                 critical_mask,
                 is_pseudo=is_protected,
+                z_values=z_vals_bdr,
             )
             # 掩蔽权重为 0（已剔除）的行不再上报
             normalized = np.where(weights > 0.0, normalized, 0.0)
@@ -4482,20 +4523,43 @@ class FluidStateEstimator:
                 _max_iter_cap=init_f_cap,
                 _skip_terminal_alm=(total_cap > 0),
             )
-            if not res.converged and not self.params.flat_start and self.state_count < 5000:
+            init_was_capped = bool(getattr(res, "_iter_capped", False))
+            need_basin_check = (not res.converged) and (not init_was_capped)
+            if (not need_basin_check) and (not self.params.flat_start) and self.n_potential > 0 and np.all(np.isfinite(res.x)):
+                state_lo_init, state_hi_init = self.state_bounds()
+                pot_init = res.x[: self.n_potential]
+                hi_pot_init = state_hi_init[: self.n_potential]
+                finite_hi_m = np.isfinite(hi_pot_init) & (hi_pot_init > 0.0)
+                hit_art_bound = bool(
+                    (np.any(finite_hi_m) and np.any(pot_init[finite_hi_m] >= 0.85 * hi_pot_init[finite_hi_m]))
+                    or np.any(pot_init <= 1.0e-8)
+                )
+                if hit_art_bound:
+                    zi_init_rows = np.asarray(
+                        self._get_compiled_meas_plan(self.active_measurements).get("zi_rows", ()),
+                        dtype=np.int64,
+                    )
+                    zi_init_rows = zi_init_rows[(zi_init_rows >= 0) & (zi_init_rows < res.residual.size)]
+                    if zi_init_rows.size > 0 and float(np.max(np.abs(res.residual[zi_init_rows]))) > 0.1:
+                        need_basin_check = True
+            if need_basin_check and not self.params.flat_start and self.state_count < 12000:
                 flat_init_res = self.estimate(
                     x0=self.initial_state(flat_start=True),
                     observability=obs,
                     _weight_override=cur_weight,
                     _hint_lm_damping=0.0,
                     _max_iter_cap=init_f_cap,
+                    _skip_terminal_alm=(total_cap > 0),
                 )
-                if flat_init_res.converged or (
-                    np.isfinite(flat_init_res.objective)
-                    and (not np.isfinite(res.objective) or flat_init_res.objective < res.objective)
+                flat_init_ok = flat_init_res.converged or bool(getattr(flat_init_res, "_iter_capped", False))
+                if (not res.converged and flat_init_ok) or (
+                    (flat_init_ok or not res.converged)
+                    and np.isfinite(flat_init_res.objective)
+                    and (not np.isfinite(res.objective) or flat_init_res.objective < res.objective * 0.90)
                 ):
                     res = flat_init_res
-            if not res.converged and total_cap > 0 and self.state_count >= 64 and int(self.max_iter) >= 6:
+                    init_was_capped = bool(getattr(res, "_iter_capped", False))
+            if not res.converged and not init_was_capped and total_cap > 0 and self.state_count >= 64 and int(self.max_iter) >= 6:
                 hub_init_x = (
                     self.initial_state(flat_start=True)
                     if (not np.all(np.isfinite(res.x)))
@@ -4521,8 +4585,8 @@ class FluidStateEstimator:
                 self.identify_bad_data(res, threshold=threshold_value, weight_override=cur_weight)
                 return res, removed_items
 
-            unconverged_streak = 0 if res.converged else 1
-            unconverged_total_rounds = 0 if res.converged else 1
+            unconverged_streak = 0 if (res.converged or bool(getattr(res, "_iter_capped", False))) else 1
+            unconverged_total_rounds = 0 if (res.converged or bool(getattr(res, "_iter_capped", False))) else 1
             # 缓存当前状态下的坏数据识别与列覆盖度，跳过临界行或回滚重试时免去重复矩阵求逆
             need_identify = True
             bad_list: List[BadDataItem] = []
@@ -4555,12 +4619,18 @@ class FluidStateEstimator:
                     if extreme_only
                     else ext_norm_floor
                 )
+                f_status_codes = measurement_table_status_code(table) if (table is not None and int(table.idx.size) == n_meas) else None
                 cand_rows = [
                     int(it.row_pos)
                     for it in bad_list
                     if int(it.row_pos) not in removed_rows_set
                     and int(it.row_pos) not in blocked_rows_set
                     and not bool(is_protected[int(it.row_pos)])
+                    and not (
+                        self.state_count >= 500
+                        and f_status_codes is not None
+                        and int(f_status_codes[int(it.row_pos)]) == MEAS_STATUS_PSEUDO
+                    )
                     and (not extreme_only or float(it.normalized_residual) >= cur_fluid_ext_floor)
                 ]
                 if not cand_rows:
@@ -4685,6 +4755,7 @@ class FluidStateEstimator:
                             _weight_override=t_weight,
                             _hint_lm_damping=0.0,
                             _max_iter_cap=mid_batch_cap,
+                            _skip_terminal_alm=True,
                         )
                         if flat_res.converged or (
                             np.isfinite(flat_res.objective)
@@ -4774,36 +4845,42 @@ class FluidStateEstimator:
                     trial_rows = trial_rows[: max(1, len(trial_rows) // 2)]
 
                 if not accepted_trial:
-                    if not res.converged or len(blocked_rows_set) >= 16:
+                    if (not res.converged and not bool(getattr(res, "_iter_capped", False))) or len(blocked_rows_set) >= 16:
                         break
                     continue
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:
                     break
 
-            if getattr(res, "_iter_capped", False) or getattr(res, "_alm_skipped", False):
-                was_f_capped = bool(getattr(res, "_iter_capped", False))
-                final_f_cap = 4 if (res.converged and (not was_f_capped) and getattr(res, "_alm_skipped", False)) else None
+            if getattr(res, "_iter_capped", False):
                 final_f_res = self.estimate(
                     x0=res.x,
                     observability=obs,
                     _weight_override=cur_weight,
                     _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
-                    _max_iter_cap=final_f_cap,
+                    _max_iter_cap=None,
                     _skip_terminal_alm=False,
                 )
-                ref_final_f_obj = (
-                    max(float(res.objective), float(getattr(res, "_wls_init_obj", res.objective)))
-                    if bool(getattr(res, "_from_huber_warmup", False))
-                    else float(res.objective)
-                )
-                if final_f_res.converged or (
-                    (not res.converged)
-                    and np.isfinite(final_f_res.objective)
-                    and final_f_res.objective <= ref_final_f_obj * 1.05 + 1e-6
-                ):
-                    if res.converged and not was_f_capped:
-                        final_f_res.iterations += int(res.iterations)
+                if not final_f_res.converged:
+                    flat_f_res = self.estimate(
+                        x0=self.initial_state(flat_start=True),
+                        observability=obs,
+                        _weight_override=cur_weight,
+                        _hint_lm_damping=0.0,
+                        _max_iter_cap=None,
+                        _skip_terminal_alm=False,
+                    )
+                    if flat_f_res.converged or (
+                        np.isfinite(flat_f_res.objective)
+                        and (not np.isfinite(final_f_res.objective) or flat_f_res.objective < final_f_res.objective)
+                    ):
+                        final_f_res = flat_f_res
+                if final_f_res.converged or (not res.converged and np.isfinite(final_f_res.objective)):
                     res = final_f_res
+                    need_identify = True
+            if res.converged or (np.isfinite(res.objective) and np.all(np.isfinite(res.x))):
+                prev_x_proj = res.x
+                res = self._apply_terminal_conservation_projection(res, weight_override=cur_weight)
+                if res.x is not prev_x_proj:
                     need_identify = True
             self.bad_data = removed_items
             if need_identify:

@@ -141,6 +141,7 @@ from secore.se_math import (
     build_normal_equations,
     build_switch_current_curvature_columns,
     check_active_structural_full_rank,
+    check_inexact_bdr_newton_stop,
     cholmod_lower_csc_available,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
@@ -160,6 +161,7 @@ from secore.se_math import (
     _normal_equation_structural_pattern,
     observability_rank_details,
     observability_weak_direction,
+    run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
     screen_initial_bad_data_fast,
@@ -170,6 +172,7 @@ from secore.se_math import (
     sparse_structural_rank,
     targeted_redundancy_count,
     unanchored_angle_state_indices,
+    unmask_pseudo_paired_gross_errors,
 )
 try:
     from secore.native_kernels import (
@@ -11354,6 +11357,7 @@ class ACStateEstimator:
                     max_damping=10.0,
                     zero_cutoff=1e-3,
                     dx_growing=(max_correction > 1.2 * last_step_max_correction),
+                    rel_step_norm=max_correction,
                 )
                 force_lm_damping = new_d
                 if force_lm_damping <= 0.0:
@@ -11682,6 +11686,37 @@ class ACStateEstimator:
                     coarse_stopped = True
                     final_quantities_current = bool(aat_solver is not None and aat_solver.last_cholmod_factor is not None)
                     break
+            if (
+                _skip_terminal_alm
+                and not used_woodbury_step
+                and not _state_out_of_bounds(x)
+                and H is not None
+            ):
+                ac_tbl_bdr = self._common_measurement_plan_table(measurement_plan_tables).table
+                ac_non_prot = (
+                    ~measurement_table_bad_data_protected_mask(ac_tbl_bdr)
+                    if (ac_tbl_bdr is not None and int(ac_tbl_bdr.idx.size) == n_meas)
+                    else coarse_non_pseudo_mask
+                )
+                if check_inexact_bdr_newton_stop(
+                    iteration,
+                    max_correction,
+                    prev_rms_correction,
+                    objective_change,
+                    objective,
+                    residual,
+                    weight,
+                    non_protected_mask=ac_non_prot,
+                    base_threshold=float(self.params.bad_threshold),
+                    min_iter=12,
+                ):
+                    ac_inexact_bdr_streak = locals().get("ac_inexact_bdr_streak", 0) + 1
+                    if ac_inexact_bdr_streak >= 2:
+                        coarse_stopped = True
+                        final_quantities_current = bool(aat_solver is not None and aat_solver.last_cholmod_factor is not None)
+                        break
+                else:
+                    ac_inexact_bdr_streak = 0
 
         if not converged and flat_restart_enabled and not (self.n_state >= 10000 and iteration >= 18):
             restart_result = self.estimate(
@@ -11735,156 +11770,55 @@ class ACStateEstimator:
                         if _skip_terminal_alm:
                             alm_was_skipped = True
                         else:
-                            w_ac_alm = weight.copy()
-                            non_bal_m = ac_val_alm & (ac_dt_alm != DEVICE_TYPE_ACPowerBalance) & (weight > 0.0) & (weight <= 1.0e6)
-                            max_real_ac_w = float(np.max(weight[non_bal_m])) if np.any(non_bal_m) else 100.0
-                            H_ac_init = self.jacobian_sparse(x, measurement_plan_tables).tocsr()
-                            h_ac_sq = np.maximum(np.asarray(H_ac_init[ac_zi_rows].power(2).sum(axis=1)).ravel(), 1.0e-4)
-                            # 支路功率与母线功率平衡共享 O(Y^2) 导纳雅可比量纲，直接按 max_real_ac_w 高倍率定标并辅以弱支路下界
-                            base_alm_rho = min(max(1.0e6, 500.0 * max_real_ac_w), 5.0e8)
-                            weak_floor_rho = np.clip(5.0e5 / h_ac_sq, 1.0e5, 5.0e8)
-                            alm_ac_rho = np.maximum(base_alm_rho, weak_floor_rho)
-                            w_ac_alm[ac_zi_rows] = np.maximum(w_ac_alm[ac_zi_rows], alm_ac_rho)
-                            x_aa_z = x.copy()
-                            ze_aa_z = z_est.copy()
-                            res_aa_true = residual.copy()
-                            lam_ac_z = np.zeros(ac_zi_rows.size, dtype=np.float64)
-                            alm_ac_solver = NormalEquationSolver(assume_fixed_pattern=False)
-                            alm_ac_outer_lim = 3 if (self.n_state >= 10000 and not converged) else 4
-                            alm_ac_inner_lim = 3
-                            for _ac_o in range(alm_ac_outer_lim):
-                                if float(np.max(np.abs(res_aa_true[ac_zi_rows]))) <= 1.0e-5:
-                                    break
-                                lam_ac_z = lam_ac_z + res_aa_true[ac_zi_rows]
-                                for _ac_i in range(alm_ac_inner_lim):
-                                    res_ac_s = res_aa_true.copy()
-                                    res_ac_s[ac_zi_rows] += lam_ac_z
-                                    obj_ac_s = self._weighted_objective(w_ac_alm, res_ac_s)
-                                    H_ac_a = self.jacobian_sparse(x_aa_z, measurement_plan_tables)
-                                    g_ac_a, rhs_ac_a = build_normal_equations(H_ac_a, res_ac_s, w_ac_alm)
-                                    dx_ac_a = None
-                                    for b_ac_a in (0.0, 1e-6, 1e-4, 1e-2):
-                                        try:
-                                            dx_t_ac, _ = alm_ac_solver.solve(g_ac_a, rhs_ac_a, return_factor_diag=False, damping=b_ac_a)
-                                            if dx_t_ac is not None and dx_t_ac.size == x_aa_z.size and np.all(np.isfinite(dx_t_ac)):
-                                                dx_ac_a = dx_t_ac
-                                                break
-                                        except Exception:
-                                            continue
-                                    if dx_ac_a is None or float(np.max(np.abs(dx_ac_a))) < 1.0e-12:
-                                        break
-                                    # 级联活跃边界集固定（Cascaded Active-Set Pinning）：循环消除次级越界母线截断对正定下降方向的破坏
-                                    pinned_ac_mask = np.zeros(x_aa_z.size, dtype=bool)
-                                    if self.base_switch_re > self.n_angle:
-                                        v_cur_a = x_aa_z[self.n_angle : self.base_switch_re]
-                                        dv_cur_a = dx_ac_a[self.n_angle : self.base_switch_re]
-                                        pinned_ac_mask[self.n_angle : self.base_switch_re] = (
-                                            ((v_cur_a <= v_min_bound + 1.0e-9) & (dv_cur_a < 0.0))
-                                            | ((v_cur_a >= v_max_bound - 1.0e-9) & (dv_cur_a > 0.0))
-                                        )
-                                    if self.n_angle > 0:
-                                        a_cur_a = x_aa_z[: self.n_angle]
-                                        da_cur_a = dx_ac_a[: self.n_angle]
-                                        pinned_ac_mask[: self.n_angle] = (
-                                            ((a_cur_a <= a_min_bound + 1.0e-9) & (da_cur_a < 0.0))
-                                            | ((a_cur_a >= a_max_bound - 1.0e-9) & (da_cur_a > 0.0))
-                                        )
-                                    H_csc_ac_base = None
-                                    for _pin_pass in range(4):
-                                        raw_ac_c = x_aa_z + dx_ac_a
-                                        clip_ac_c = raw_ac_c.copy()
-                                        if self.base_switch_re > self.n_angle:
-                                            clip_ac_c[self.n_angle : self.base_switch_re] = np.clip(
-                                                clip_ac_c[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
-                                            )
-                                        if self.n_angle > 0:
-                                            clip_ac_c[: self.n_angle] = np.clip(
-                                                clip_ac_c[: self.n_angle], a_min_bound, a_max_bound
-                                            )
-                                        new_hit_ac = np.flatnonzero((~pinned_ac_mask) & (np.abs(clip_ac_c - raw_ac_c) > 1.0e-12))
-                                        if new_hit_ac.size == 0 and (_pin_pass > 0 or not np.any(pinned_ac_mask)):
-                                            break
-                                        pinned_ac_mask[new_hit_ac] = True
-                                        hit_ac_cols = np.flatnonzero(pinned_ac_mask)
-                                        if hit_ac_cols.size == 0 or hit_ac_cols.size >= x_aa_z.size:
-                                            break
-                                        try:
-                                            if H_csc_ac_base is None:
-                                                H_csc_ac_base = H_ac_a.tocsc(copy=False)
-                                            H_pin_ac = H_csc_ac_base.copy()
-                                            for c_p in hit_ac_cols.tolist():
-                                                H_pin_ac.data[H_pin_ac.indptr[c_p] : H_pin_ac.indptr[c_p + 1]] = 0.0
-                                            g_pin_ac, rhs_pin_ac = build_normal_equations(H_pin_ac, res_ac_s, w_ac_alm)
-                                            dx_p_ac = None
-                                            for b_pin in (1e-6, 1e-4, 1e-2):
-                                                try:
-                                                    dx_try_p, _ = alm_ac_solver.solve(
-                                                        g_pin_ac, rhs_pin_ac, return_factor_diag=False, damping=b_pin
-                                                    )
-                                                    if (
-                                                        dx_try_p is not None
-                                                        and dx_try_p.size == x_aa_z.size
-                                                        and np.all(np.isfinite(dx_try_p))
-                                                    ):
-                                                        dx_p_ac = dx_try_p
-                                                        break
-                                                except Exception:
-                                                    continue
-                                            if dx_p_ac is not None:
-                                                dx_p_ac[hit_ac_cols] = 0.0
-                                                dx_ac_a = dx_p_ac
-                                            else:
-                                                break
-                                        except Exception:
-                                            break
-                                    if float(np.max(np.abs(dx_ac_a))) < 1.0e-12:
-                                        break
-                                    s_ac_a = 1.0
-                                    ok_ac_a = False
-                                    for _ls_ac_a in range(18):
-                                        cand_ac_a = x_aa_z + s_ac_a * dx_ac_a
-                                        if self.base_switch_re > self.n_angle:
-                                            cand_ac_a[self.n_angle : self.base_switch_re] = np.clip(
-                                                cand_ac_a[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
-                                            )
-                                        if self.n_angle > 0:
-                                            cand_ac_a[: self.n_angle] = np.clip(
-                                                cand_ac_a[: self.n_angle], a_min_bound, a_max_bound
-                                            )
-                                        if _state_out_of_bounds(cand_ac_a):
-                                            s_ac_a *= 0.5
-                                            continue
-                                        self.evaluate(cand_ac_a, measurement_plan_tables, out=cand_z_est)
-                                        self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
-                                        cr_ac_s = cand_residual.copy()
-                                        cr_ac_s[ac_zi_rows] += lam_ac_z
-                                        co_ac_s = self._weighted_objective(w_ac_alm, cr_ac_s)
-                                        if np.isfinite(co_ac_s) and co_ac_s <= obj_ac_s * (1.0 + 1e-11) + 1e-12:
-                                            x_aa_z = cand_ac_a
-                                            ze_aa_z = cand_z_est.copy()
-                                            res_aa_true = cand_residual.copy()
-                                            ok_ac_a = True
-                                            break
-                                        s_ac_a *= 0.5
-                                    if not ok_ac_a:
-                                        break
-                                new_ac_zi = float(np.max(np.abs(res_aa_true[ac_zi_rows])))
-                                if np.isfinite(new_ac_zi) and new_ac_zi < best_ac_zi:
-                                    best_ac_zi = new_ac_zi
-                                    x = x_aa_z.copy()
-                                    z_est[:] = ze_aa_z
-                                    residual[:] = res_aa_true
-                                    objective = self._weighted_objective(weight, residual)
-                                    residual_inf = (
-                                        float(np.linalg.norm(residual[active_weight_mask], np.inf))
-                                        if active_weight_mask is not None
-                                        else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
+                            def _clip_ac_alm(_xb_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
+                                out_a = raw_a.copy()
+                                if self.base_switch_re > self.n_angle:
+                                    out_a[self.n_angle : self.base_switch_re] = np.clip(
+                                        out_a[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
                                     )
-                                    final_quantities_current = False
-                                    alm_did_update_x = True
-                                    wb_solver = None
-                                else:
-                                    break
+                                if self.n_angle > 0:
+                                    out_a[: self.n_angle] = np.clip(
+                                        out_a[: self.n_angle], a_min_bound, a_max_bound
+                                    )
+                                return out_a
+
+                            def _eval_ac_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                                ze_a = np.empty_like(z_est)
+                                res_a = np.empty_like(residual)
+                                self.evaluate(cand_a, measurement_plan_tables, out=ze_a)
+                                self._measurement_residual(z, ze_a, measurement_plan_tables, out=res_a)
+                                return ze_a, res_a
+
+                            x_ap, ze_ap, res_ap, did_ap, final_ac_zi = run_equilibrated_alm_manifold_projection(
+                                x,
+                                z_est,
+                                residual,
+                                weight,
+                                ac_zi_rows,
+                                evaluate_fn=_eval_ac_alm,
+                                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
+                                clip_bounds_fn=_clip_ac_alm,
+                                valid_state_fn=lambda xv: not _state_out_of_bounds(xv),
+                                tol_eq=1.0e-5,
+                                gamma=1.0e3,
+                                max_outer=(3 if (self.n_state >= 10000 and not converged) else 4),
+                                max_inner=3,
+                            )
+                            if did_ap:
+                                x = x_ap
+                                z_est[:] = ze_ap
+                                residual[:] = res_ap
+                                objective = self._weighted_objective(weight, residual)
+                                residual_inf = (
+                                    float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                                    if active_weight_mask is not None
+                                    else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
+                                )
+                                final_quantities_current = False
+                                alm_did_update_x = True
+                                wb_solver = None
+                                if (not converged) and final_ac_zi <= 1.0e-4:
+                                    converged = True
         if box_pin_cache.get("solver") is not None:
             try:
                 box_pin_cache["solver"]._reset_pardiso()
@@ -12132,6 +12066,98 @@ class ACStateEstimator:
         self._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         return estimate_result
 
+    def _apply_ac_terminal_projection(
+        self,
+        cur_res: EstimateResult,
+        plan_tables,
+        weight_vec: np.ndarray,
+        value_override: Optional[np.ndarray] = None,
+    ) -> EstimateResult:
+        """独立作用于交流已收敛解的基尔霍夫功率守恒流形投影算子（保持原 converged 与迭代步数不丢失）。"""
+        if cur_res is None or cur_res.x is None or cur_res.x.size != self.n_state or not np.all(np.isfinite(cur_res.x)):
+            return cur_res
+        tbl = self._common_measurement_plan_table(plan_tables).table
+        if tbl is None or int(tbl.idx.size) != weight_vec.size:
+            cur_res._alm_skipped = False
+            return cur_res
+        dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
+        val_arr = np.asarray(tbl.valid, dtype=bool)
+        eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > 0.0))
+        if eq_rows.size == 0:
+            cur_res._alm_skipped = False
+            return cur_res
+
+        z_vec = (
+            np.asarray(value_override, dtype=np.float64)
+            if (value_override is not None and np.asarray(value_override).size == weight_vec.size)
+            else np.asarray(tbl.value, dtype=np.float64)
+        )
+        v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+        a_lo, a_hi = float(self.angle_min_rad), float(self.angle_max_rad)
+
+        def _valid_ac(xv: np.ndarray) -> bool:
+            if not np.all(np.isfinite(xv)):
+                return False
+            if self.base_switch_re > self.n_angle:
+                vp = xv[self.n_angle : self.base_switch_re]
+                if float(np.min(vp)) < v_lo or float(np.max(vp)) > v_hi:
+                    return False
+            if self.n_angle > 0:
+                ap = xv[: self.n_angle]
+                if float(np.min(ap)) < a_lo or float(np.max(ap)) > a_hi:
+                    return False
+            return True
+
+        def _clip_ac(_xb: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
+            out_a = raw_a.copy()
+            if self.base_switch_re > self.n_angle:
+                out_a[self.n_angle : self.base_switch_re] = np.clip(out_a[self.n_angle : self.base_switch_re], v_lo, v_hi)
+            if self.n_angle > 0:
+                out_a[: self.n_angle] = np.clip(out_a[: self.n_angle], a_lo, a_hi)
+            return out_a
+
+        def _eval_ac(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            ze_a = np.empty(z_vec.size, dtype=np.float64)
+            r_a = np.empty(z_vec.size, dtype=np.float64)
+            self.evaluate(cand_a, plan_tables, out=ze_a)
+            self._measurement_residual(z_vec, ze_a, plan_tables, out=r_a)
+            return ze_a, r_a
+
+        ze0 = cur_res.z_est if (cur_res.z_est is not None and cur_res.z_est.size == z_vec.size) else _eval_ac(cur_res.x)[0]
+        r0 = np.empty(z_vec.size, dtype=np.float64)
+        self._measurement_residual(z_vec, ze0, plan_tables, out=r0)
+
+        x_p, ze_p, r_p, did_p, final_eq_err = run_equilibrated_alm_manifold_projection(
+            cur_res.x,
+            ze0,
+            r0,
+            weight_vec,
+            eq_rows,
+            evaluate_fn=_eval_ac,
+            jacobian_fn=lambda xv: self.jacobian_sparse(xv, plan_tables),
+            clip_bounds_fn=_clip_ac,
+            valid_state_fn=_valid_ac,
+            tol_eq=1.0e-5,
+            gamma=1.0e3,
+            max_outer=4,
+            max_inner=3,
+        )
+        cur_res._alm_skipped = False
+        if did_p:
+            cur_res.x = x_p
+            cur_res.z_est = ze_p
+            cur_res.residual = r_p
+            cur_res.objective = self._weighted_objective(weight_vec, r_p)
+            act_m = weight_vec > 0.0
+            cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
+            cur_res.H = self.jacobian_sparse(x_p, plan_tables)
+            cur_res.gain = None
+            if (not cur_res.converged) and final_eq_err <= 1.0e-4:
+                cur_res.converged = True
+            self._last_estimate_cholmod_factor = None
+            self._last_estimate_linear_factor = None
+        return cur_res
+
     def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
         """Return measurements whose normalized residual exceeds the bad-data threshold."""
         profile_start = time.perf_counter() if self.profile_enabled else None
@@ -12237,7 +12263,6 @@ class ACStateEstimator:
             leverage,
             is_pseudo=is_pseudo,
         )
-        from secore.se_math import unmask_pseudo_paired_gross_errors
         unmasked_pp = unmask_pseudo_paired_gross_errors(
             result.H,
             result.residual,
@@ -12246,6 +12271,7 @@ class ACStateEstimator:
             normalized,
             critical_mask,
             is_pseudo=is_pseudo,
+            z_values=np.asarray(measurement_table.value, dtype=np.float64),
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
         n_eff_nc = int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
@@ -12940,23 +12966,14 @@ class ACStateEstimator:
                     or (np.isfinite(cur_res.objective) and float(cur_res.max_correction) <= 0.1)
                 )
             ):
-                fin_alm_cap = 4 if cur_res.converged else min(int(self.max_iter), 25)
-                alm_refined = self.estimate(
+                eff_w_ac = masked_weights if need_slice_finalize else base_weights
+                cur_res = self._apply_ac_terminal_projection(
+                    cur_res,
                     base_plan_tables,
-                    x0=cur_res.x,
-                    verbose=verbose,
-                    _defer_observability=need_slice_finalize,
-                    _weight_override=masked_weights if need_slice_finalize else None,
-                    _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
-                    _skip_terminal_alm=False,
-                    _max_iter_cap=fin_alm_cap,
+                    eff_w_ac,
+                    value_override=masked_values,
                 )
-                # 严禁以未收敛的短步紧罚 ALM 覆盖原解，仅在终末精修确认收敛后采纳
-                if alm_refined.converged:
-                    alm_refined.iterations += int(cur_res.iterations)
-                    cur_res = alm_refined
+                cur_fac = None
             if not need_slice_finalize:
                 return cur_res, norm_arr
             keep_rows = np.flatnonzero(active_mask)

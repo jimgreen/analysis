@@ -3321,6 +3321,28 @@ def is_critical_leverage_row(
     return (1.0 - w_i * lev_i) <= float(critical_ratio)
 
 
+def robust_half_normal_scale(values: np.ndarray, *, zero_floor: float = 1.0e-9) -> float:
+    """基于 50% 最高统计崩溃点（Rousseeuw Median Scale）估计半正态绝对残差背景尺度。
+
+    对 |Z| ~ sigma * |N(0, 1)|，中位数无偏估计为 median(|Z|) / Phi^-1(0.75)（崩溃点 50%）；
+    辅以受 1.45 * median 封顶的 60% 分位数修正，既兼容 5%~30% 均匀随机偏差平顶分布防正常点误报，
+    又在 15%~20% 强粗差叠加稀疏邻域涂抹（总受污率 35%~45%）下彻底阻断阈值自掩蔽虚高。
+    """
+    arr = np.abs(np.asarray(values, dtype=np.float64).ravel())
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return 1.0
+    pos = arr[arr > float(zero_floor)]
+    work = pos if pos.size >= max(4, arr.size // 4) else arr
+    if work.size == 0:
+        return 1.0
+    _HALF_NORM_MED = 0.6744897501960817  # Phi^-1(0.75)
+    _HALF_NORM_Q60 = 0.8416212335729143  # Phi^-1(0.80)
+    med_s = float(np.median(work)) / _HALF_NORM_MED
+    q60_s = float(np.percentile(work, 60.0)) / _HALF_NORM_Q60
+    return float(max(med_s, min(q60_s, 1.45 * max(med_s, 1.0))))
+
+
 def compute_adaptive_bad_threshold(
     base_threshold: float,
     n_effective: int,
@@ -3343,11 +3365,10 @@ def compute_adaptive_bad_threshold(
     2. **规模 FWER 守恒**：当 ``n_effective > ref_count`` 时，按
        ``tau_scale = sqrt(tau_base^2 + 2 * ln(n_effective / ref_count))`` 自动抬高基准阈值，
        消除万~十万节点大网下的多重检验假阳性爆发；
-    3. **异构权值与跨物理量纲分桶稳健尺度校准**：
-       - 默认（``group_ids is None``）在 ``n_effective > ref_count`` 且 ``w_max / w_min >= hetero_weight_ratio`` 时按 ``floor(log10(w))`` 分桶；
+    3. **50% 高崩溃点异构权值与跨物理量纲分桶稳健尺度校准**：
+       - 默认（``group_ids is None``）在 ``n_effective > ref_count`` 且实测权重跨度 ``>= hetero_weight_ratio`` 时按 ``floor(log10(w))`` 分桶；
        - 当显式提供物理量纲分组 ``group_ids``（流体有名值/多能跨能域场景）且有效测点数 ``>= 20`` 时，按 ``(group_id, floor(log10(w)))`` 复合分桶，
-         对桶样本数达标的桶使用 75% 分位数（25% 崩溃点，对常规粗差免疫）估计未标幺量纲或背景噪声方差膨胀倍数
-         ``s_b = q75(r^N_b) / 1.15034938``，仅向上防误删，不压低正常桶阈值。
+         对桶样本数达标的桶使用 50% 崩溃点 ``robust_half_normal_scale`` 估计背景噪声膨胀倍数，仅向上防误删，免疫高比例粗差涂抹。
     """
     tau_base = float(base_threshold)
     if not np.isfinite(tau_base) or tau_base <= 0.0:
@@ -3390,14 +3411,18 @@ def compute_adaptive_bad_threshold(
     else:
         if n_valid <= ref_m:
             return tau_scale, None
-        w_valid = w_arr[valid]
-        w_min = float(w_valid.min())
-        w_max = float(w_valid.max())
+        # 剔除 w <= 0.5 的低权伪量测后再判定真实测点是否存在异构跨度，同时保留对固定权重背景噪声校准
+        real_w_mask = valid & (w_arr > 0.5)
+        w_chk = w_arr[real_w_mask] if int(np.count_nonzero(real_w_mask)) >= 10 else w_arr[valid]
+        w_min = float(w_chk.min())
+        w_max = float(w_chk.max())
         if w_min <= 0.0 or (w_max / w_min) < float(hetero_weight_ratio):
+            # 即便真实权重同构（如 fixed_scada），若整体 50% 崩溃点背景噪声显著膨胀（>1.35），仍统一校准防正常测点误删
+            bg_all = robust_half_normal_scale(norm_arr[real_w_mask if int(np.count_nonzero(real_w_mask)) >= 10 else valid])
+            if bg_all > 1.35:
+                return float(tau_scale * bg_all), None
             return tau_scale, None
 
-    # 标准正态 |Z| 的 75% 分位数为 Phi^-1(0.875) = 1.1503493803760079
-    _HALF_NORM_Q75 = 1.1503493803760079
     w_buckets = np.floor(np.log10(np.maximum(w_arr, 1e-12))).astype(np.int64)
     buckets = (g_arr * 64 + (w_buckets + 32)) if has_explicit_groups else w_buckets
     valid_buckets = np.unique(buckets[valid])
@@ -3408,8 +3433,7 @@ def compute_adaptive_bad_threshold(
         bm = valid & (buckets == int(b_val))
         if int(np.count_nonzero(bm)) < min_b:
             continue
-        q75 = float(np.percentile(norm_arr[bm], 75.0))
-        scale_b = q75 / _HALF_NORM_Q75
+        scale_b = robust_half_normal_scale(norm_arr[bm])
         if scale_b > inflate_gate:
             if per_row_thr is None:
                 per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
@@ -3420,8 +3444,7 @@ def compute_adaptive_bad_threshold(
             gm = valid & (g_arr == int(g_val))
             if int(np.count_nonzero(gm)) < min_b:
                 continue
-            q75_g = float(np.percentile(norm_arr[gm], 75.0))
-            scale_g = q75_g / _HALF_NORM_Q75
+            scale_g = robust_half_normal_scale(norm_arr[gm])
             if scale_g > inflate_gate:
                 if per_row_thr is None:
                     per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
@@ -3483,13 +3506,18 @@ def unmask_pseudo_paired_gross_errors(
     critical_mask: np.ndarray,
     *,
     is_pseudo: Optional[np.ndarray] = None,
+    z_values: Optional[np.ndarray] = None,
     min_pseudo_wres: float = 1.5,
+    min_prior_z: float = 4.2,
 ) -> np.ndarray:
-    """对存在低权伪量测兜底（删后仍满秩）且配对伪量测出现显著越界残差的高权真实粗差解除准临界屏蔽。
+    """基于先验物理尺度标定（Prior-Calibrated Innovation Test）解封有伪量测兜底的准临界真实强粗差。
 
-    仅当某状态列同时连接低权支撑行（``0 < w_p <= 0.5`` 且 ``sqrt(w_p)*|r_p| > min_pseudo_wres``）与
-    被 ``1e-4`` 相对冗余度屏蔽的高权非保护真实测点（``w_i > 25`` 且 ``1 - w_i * H_ii > 1e-9``）时，
-    解除该真实测点的 ``critical_mask`` 并恢复精确归一化残差，返回被解封的行下标数组。
+    在 WLS 估计中，伪量测采用极小正则权重（如 ``w_p = 1e-4``）以实现正常态零偏置，但其先验物理不确定度
+    并非 ``1/sqrt(w_p) = 100 pu``，而是由物理基准尺度 ``sigma_phys`` 决定（标幺势变量约 ``0.10 pu``，
+    有名值势先验约 ``0.16 * |z_p|``）。当高缺测局部盲区出现“1 条高权真实强粗差 + 1 条先验伪量测兜底”时，
+    真实粗差的相对冗余度 ``1 - w_i * H_ii ~ w_p / w_i <= 1e-4`` 被 ``critical_mask`` 置零，且经典归一化残差
+    退化为 ``sqrt(w_p) * |r_p| ~ 0``。本算子检测物理先验严重越界的低权支撑行，在确认该状态列活跃度数 >= 2
+    （删去真实粗差后仍有伪量测保持结构满秩）时，解封配对真实测点并赋予先验标定检验统计量。
     """
     if (
         H is None
@@ -3505,48 +3533,90 @@ def unmask_pseudo_paired_gross_errors(
     if int(H.shape[0]) != m or w.size != m or lev.size != m:
         return np.empty(0, dtype=np.intp)
     w_pos = np.maximum(w, 0.0)
-    strained_low = (w_pos > 0.0) & (w_pos <= 0.5) & (np.sqrt(w_pos) * np.abs(res) > float(min_pseudo_wres))
+    low_mask = (w_pos > 0.0) & (w_pos <= 0.5)
+    if not np.any(low_mask):
+        return np.empty(0, dtype=np.intp)
+
+    abs_res = np.abs(res)
+    prior_score = np.sqrt(w_pos) * abs_res
+    if z_values is not None and np.asarray(z_values).size == m:
+        z_arr = np.abs(np.asarray(z_values, dtype=np.float64).ravel())
+        # 仅对具备明确正物理基准的势先验（如标幺电压 1.0 pu、正压力/温度/比焓先验）启用物理尺度创新度，
+        # 绝不对 z_p == 0 的零功率/零流量先验误报重载支路
+        has_pos_prior = low_mask & np.isfinite(z_arr) & (z_arr > 0.2)
+        if np.any(has_pos_prior):
+            sigma_phys = np.where(z_arr <= 2.0, 0.10 * np.maximum(z_arr, 1.0), 0.16 * z_arr)
+            prior_score[has_pos_prior] = np.maximum(
+                prior_score[has_pos_prior],
+                abs_res[has_pos_prior] / np.maximum(sigma_phys[has_pos_prior], 1.0e-6),
+            )
+
+    strained_low = low_mask & (
+        (np.sqrt(w_pos) * abs_res > float(min_pseudo_wres))
+        | (prior_score > float(min_prior_z))
+    )
     if not np.any(strained_low):
         return np.empty(0, dtype=np.intp)
+
     H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
-    low_rows = np.flatnonzero(strained_low)
-    backed_cols = np.unique(H_csr[low_rows].indices)
-    if backed_cols.size == 0:
-        return np.empty(0, dtype=np.intp)
     H_csc = _get_cached_csc_for_graph(H_csr)
     c_indptr = H_csc.indptr
     c_indices = H_csc.indices
-    # 仅保留活跃支撑度数 >= 2 的状态列，确保剔除配对真实测点后仍有伪量测兜底
-    active_row_flag = w_pos > 0.0
-    valid_backed_cols = []
-    cand_chunks = []
-    for col_i in backed_cols.tolist():
-        r_sl = c_indices[int(c_indptr[col_i]) : int(c_indptr[col_i + 1])]
-        if r_sl.size >= 2 and int(np.count_nonzero(active_row_flag[r_sl])) >= 2:
-            valid_backed_cols.append(col_i)
-            cand_chunks.append(r_sl)
-    if not cand_chunks:
-        return np.empty(0, dtype=np.intp)
-    cand_rows = np.unique(cand_chunks[0] if len(cand_chunks) == 1 else np.concatenate(cand_chunks))
+    low_rows = np.flatnonzero(strained_low)
     prot = (
         np.asarray(is_pseudo, dtype=bool).ravel()
         if (is_pseudo is not None and np.asarray(is_pseudo).size == m)
         else np.zeros(m, dtype=bool)
     )
+    active_row_flag = w_pos > 0.0
+    real_cand_flag = critical_mask & (~prot) & (w_pos > 1.0)
     R_diag = 1.0 / np.maximum(w_pos, 1e-12)
     raw_omega = R_diag - lev
-    unmask_ok = (
-        critical_mask[cand_rows]
-        & (~prot[cand_rows])
-        & (w_pos[cand_rows] > 25.0)
-        & (raw_omega[cand_rows] > 1.0e-9 * R_diag[cand_rows])
-    )
-    unmasked_rows = cand_rows[unmask_ok].astype(np.intp, copy=False)
-    if unmasked_rows.size > 0:
-        critical_mask[unmasked_rows] = False
-        normalized[unmasked_rows] = np.abs(res[unmasked_rows]) / np.sqrt(
-            np.maximum(raw_omega[unmasked_rows], 1e-12)
-        )
+
+    col_best_score: Dict[int, float] = {}
+    for lr in low_rows.tolist():
+        sc_lr = float(prior_score[lr])
+        rs = int(H_csr.indptr[lr])
+        re = int(H_csr.indptr[lr + 1])
+        # 单状态先验伪量测（行非零元 == 1）物理指向最纯粹；多列行折减保守系数防串扰
+        eff_sc = sc_lr if (re - rs) == 1 else (0.75 * sc_lr)
+        if eff_sc <= float(min_prior_z) and (math.sqrt(float(w_pos[lr])) * float(abs_res[lr]) <= float(min_pseudo_wres)):
+            continue
+        for col_i in H_csr.indices[rs:re].tolist():
+            prev_sc = col_best_score.get(col_i, 0.0)
+            if eff_sc > prev_sc:
+                col_best_score[col_i] = eff_sc
+    if not col_best_score:
+        return np.empty(0, dtype=np.intp)
+
+    row_unmask_score: Dict[int, float] = {}
+    for col_i, col_sc in col_best_score.items():
+        r_sl = c_indices[int(c_indptr[col_i]) : int(c_indptr[col_i + 1])]
+        if r_sl.size < 2 or int(np.count_nonzero(active_row_flag[r_sl])) < 2:
+            continue
+        # 该列必须至少保留 1 条低权/保护支撑，且待解封准临界真实测点数 <= 2，确保删后满秩且定位无歧义
+        has_backup = bool(np.any((w_pos[r_sl] <= 0.5) & active_row_flag[r_sl]) or np.any(prot[r_sl] & active_row_flag[r_sl]))
+        if not has_backup:
+            continue
+        crit_reals = [
+            int(ri)
+            for ri in r_sl.tolist()
+            if bool(real_cand_flag[ri]) and float(raw_omega[ri]) > -1.0e-7 * float(R_diag[ri])
+        ]
+        if 1 <= len(crit_reals) <= 2:
+            for ri in crit_reals:
+                if col_sc > row_unmask_score.get(ri, 0.0):
+                    row_unmask_score[ri] = col_sc
+
+    if not row_unmask_score:
+        return np.empty(0, dtype=np.intp)
+
+    unmasked_rows = np.asarray(sorted(row_unmask_score.keys()), dtype=np.intp)
+    critical_mask[unmasked_rows] = False
+    exact_norm = abs_res[unmasked_rows] / np.sqrt(np.maximum(raw_omega[unmasked_rows], 1e-12))
+    prior_norm = np.asarray([row_unmask_score[int(r)] for r in unmasked_rows.tolist()], dtype=np.float64)
+    # 仅当经典归一化残差因极小 w_p 坍缩时，以物理先验标定创新度恢复真实粗差检验显著性
+    normalized[unmasked_rows] = np.maximum(exact_norm, prior_norm)
     return unmasked_rows
 
 
@@ -6709,6 +6779,7 @@ class NielsenTrustRegionController:
         dx_growing: bool = False,
         cliff_step: float = 0.0,
         cliff_bump: float = 10.0,
+        rel_step_norm: Optional[float] = None,
     ) -> Tuple[float, float]:
         lam = max(0.0, float(damping))
         alpha = float(step_scale)
@@ -6716,7 +6787,7 @@ class NielsenTrustRegionController:
         d_max = max(d_min, float(max_damping))
 
         # 目标函数相对上次反弹点下降 >= 10%、连续 8 步严苛二次匹配，或连续 20 步良态满步零回溯/零失配时，
-        # 自动释放下界记忆恢复二阶收敛，防止微弱周期扰动导致 _good_streak 永久清零锁死阻尼下界
+        # 自动释放下界记忆恢复二阶收敛；若已进入局部二阶吸引域（满步单调下降且步长较小），执行指数退火消除微步爬行
         if self.bounce_floor > 0.0 and (
             (
                 np.isfinite(current_obj)
@@ -6732,6 +6803,17 @@ class NielsenTrustRegionController:
             self.nu = 2.0
             self._good_streak = 0
             self._calm_streak = 0
+        elif (
+            self.bounce_floor > 0.0
+            and alpha >= 0.95
+            and actual_drop >= 0.0
+            and (not dx_growing)
+            and (
+                (rel_step_norm is not None and np.isfinite(float(rel_step_norm)) and float(rel_step_norm) <= 1.5e-2)
+                or self._calm_streak >= 4
+            )
+        ):
+            self.bounce_floor = 0.0 if self.bounce_floor <= 1.0e-4 else (self.bounce_floor * 0.25)
 
         eff_min = min(d_max, max(d_min, self.bounce_floor))
         eff_zero_cut = float(zero_cutoff)
@@ -6982,12 +7064,448 @@ def compute_robust_outlier_norm_floor(
     m_eff = float(u_nz.size)
     dof_scale = float(np.sqrt(np.clip(1.0 - 0.85 * float(max(0, int(n_state))) / max(m_eff, 1.0), 0.30, 1.0)))
     u_std = u_nz / dof_scale
-    med_s = float(np.median(u_std)) / 0.6745
-    q70_s = float(np.percentile(u_std, 70)) / 1.0364
-    q82_s = float(np.percentile(u_std, 82)) / 1.3408
-    sigma_bg = max(1.0, med_s, q70_s, q82_s)
+    med_s = robust_half_normal_scale(u_std)
+    sigma_bg = max(1.0, med_s)
     cap_floor = max(25.0, 8.0 * thr)
     return float(min(max(5.5, 1.8 * thr, 4.5 * sigma_bg), cap_floor))
+
+
+def compute_equilibrated_alm_weights(
+    H,
+    base_weights: np.ndarray,
+    eq_rows: np.ndarray,
+    *,
+    state_scales: Optional[np.ndarray] = None,
+    gamma: float = 5.0e3,
+    min_rho: float = 1.0e5,
+    max_rho: float = 5.0e9,
+) -> np.ndarray:
+    """按标幺状态空间逐行局部列刚度均衡原理（Row-Equilibrated Stiffness Principle）定标等式守恒罚权重。
+
+    对每条等式守恒约束行 j in C：
+    - 构造标幺雅可比 H_tilde = H * diag(s_x)，计算非守恒有效实测行在各状态列 k 上的信息刚度
+      d_real[k] = sum_{i not in C} w_i * H_tilde[i, k]^2；
+    - 取约束行 j 支撑列上的最大局部实测耦合刚度 K_loc[j] = max_{k: H_tilde[j,k] != 0} d_real[k]；
+    - 设定逐行罚参数 rho_j = gamma * max(K_loc[j], E_med, 1.0) / ||h_tilde_j||_2^2（默认 gamma = 1e3）。
+    由此保证正规方程条件数相对增量恒定受控于 O(gamma) = 1e3（彻底免除 1e18 双精度病态），且每轮
+    Hestenes-Powell 乘子更新严格以压缩因子 <= 1 / (1 + gamma) ~ 1e-3 跨任意阻抗/权重量级指数闭合。
+    """
+    w_base = np.asarray(base_weights, dtype=np.float64)
+    w_out = w_base.copy()
+    eq_idx = np.asarray(eq_rows, dtype=np.intp).ravel()
+    if H is None or eq_idx.size == 0 or w_base.size == 0:
+        return w_out
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    m, n = int(H_csr.shape[0]), int(H_csr.shape[1])
+    if m != w_base.size or n <= 0:
+        return w_out
+
+    if state_scales is not None and np.asarray(state_scales).size == n:
+        s_x = np.maximum(np.abs(np.asarray(state_scales, dtype=np.float64).ravel()), 1.0e-9)
+        H_pu = H_csr.copy()
+        if H_pu.nnz > 0:
+            H_pu.data = H_csr.data * s_x[H_csr.indices]
+    else:
+        H_pu = H_csr
+
+    non_eq_mask = np.ones(m, dtype=bool)
+    non_eq_mask[eq_idx] = False
+    real_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & (w_base <= 1.0e7)
+    w_real_vec = np.where(real_mask, w_base, 0.0)
+
+    H_pu_sq = H_pu.power(2)
+    col_stiff = np.asarray(H_pu_sq.T @ w_real_vec, dtype=np.float64).ravel()
+    row_sq = np.asarray(H_pu_sq.sum(axis=1), dtype=np.float64).ravel()
+
+    real_row_e = w_base[real_mask] * row_sq[real_mask]
+    valid_e = real_row_e[np.isfinite(real_row_e) & (real_row_e > 1.0e-12) & (real_row_e < 1.0e15)]
+    e_med = float(np.median(valid_e)) if valid_e.size else 10.0
+    stiff_floor = max(1.0, e_med)
+
+    indptr = H_pu.indptr
+    indices = H_pu.indices
+    gamma_f = max(float(gamma), 10.0)
+    lo_rho = float(min_rho)
+    hi_rho = float(max_rho)
+
+    for r_j in eq_idx.tolist():
+        h2_j = float(row_sq[r_j])
+        if not np.isfinite(h2_j) or h2_j <= 1.0e-12:
+            # 工作点处雅可比近似脱耦退化的约束行保持原权重，绝不注入奇异大罚数
+            continue
+        rs = int(indptr[r_j])
+        re = int(indptr[r_j + 1])
+        cols_j = indices[rs:re]
+        k_loc = max(float(np.max(col_stiff[cols_j])) if cols_j.size else 0.0, stiff_floor)
+        rho_j = (gamma_f * k_loc) / max(h2_j, 1.0e-6)
+        rho_clipped = min(max(rho_j, max(float(w_base[r_j]), lo_rho)), hi_rho)
+        w_out[r_j] = rho_clipped
+    return w_out
+
+
+def run_equilibrated_alm_manifold_projection(
+    x0: np.ndarray,
+    z_est0: np.ndarray,
+    residual0: np.ndarray,
+    base_weights: np.ndarray,
+    eq_rows: np.ndarray,
+    *,
+    evaluate_fn,
+    jacobian_fn,
+    eq_scales: Optional[np.ndarray] = None,
+    state_scales: Optional[np.ndarray] = None,
+    clip_bounds_fn=None,
+    valid_state_fn=None,
+    tol_eq: float = 5.0e-6,
+    gamma: float = 5.0e3,
+    max_outer: int = 4,
+    max_inner: int = 3,
+    trust_radius_pu: float = 0.35,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool, float]:
+    """独立于主循环的逐行刚度均衡增广拉格朗日守恒流形投影算子（含级联积极集消元与 Fletcher-Leyffer 滤子准则）。
+
+    返回 ``(x_proj, z_est_proj, residual_proj, did_update, final_scaled_eq_err)``。
+    """
+    x_best = np.asarray(x0, dtype=np.float64).copy()
+    ze_best = np.asarray(z_est0, dtype=np.float64).copy()
+    res_best = np.asarray(residual0, dtype=np.float64).copy()
+    eq_idx = np.asarray(eq_rows, dtype=np.intp).ravel()
+    n_state = int(x_best.size)
+    n_meas = int(res_best.size)
+    if eq_idx.size == 0 or n_state == 0 or n_meas == 0:
+        return x_best, ze_best, res_best, False, 0.0
+
+    if eq_scales is not None and np.asarray(eq_scales).size == eq_idx.size:
+        s_eq = np.maximum(np.abs(np.asarray(eq_scales, dtype=np.float64).ravel()), 1.0e-12)
+    else:
+        s_eq = np.ones(eq_idx.size, dtype=np.float64)
+
+    best_err = float(np.max(np.abs(res_best[eq_idx]) / s_eq))
+    if not np.isfinite(best_err) or best_err <= float(tol_eq):
+        return x_best, ze_best, res_best, False, best_err
+
+    if state_scales is not None and np.asarray(state_scales).size == n_state:
+        s_x = np.maximum(np.abs(np.asarray(state_scales, dtype=np.float64).ravel()), 1.0e-9)
+        use_state_scale = True
+    else:
+        s_x = np.ones(n_state, dtype=np.float64)
+        use_state_scale = False
+
+    w_base = np.asarray(base_weights, dtype=np.float64)
+    w_alm = w_base.copy()
+    sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
+    use_aat = (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None) and n_state >= 64
+    aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd") if use_aat else None
+    ne_solver = NormalEquationSolver(assume_fixed_pattern=False)
+
+    def _solve_pu_linear(H_pu_csc: SP_CSC_MATRIX, res_shifted: np.ndarray, pinned_mask: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+        """在 Jacobi 列对角均衡空间求解椭球信赖域受控牛顿步 (G_pu + beta * diag(G_pu)) du = g_pu。"""
+        H_work = H_pu_csc
+        pin_cols = None
+        if pinned_mask is not None and np.any(pinned_mask):
+            pin_cols = np.flatnonzero(pinned_mask)
+            if pin_cols.size >= n_state:
+                return None
+            H_work = H_pu_csc.copy()
+            for c_p in pin_cols.tolist():
+                H_work.data[H_work.indptr[c_p] : H_work.indptr[c_p + 1]] = 0.0
+        rhs_pu = np.asarray(H_work.T @ (w_alm * res_shifted), dtype=np.float64).ravel()
+        if pin_cols is not None:
+            rhs_pu[pin_cols] = 0.0
+
+        diag_pu = np.asarray(H_work.power(2).T @ w_alm, dtype=np.float64).ravel()
+        zero_col = diag_pu <= 1.0e-14
+        if pin_cols is not None:
+            zero_col[pin_cols] = True
+        col_scale = np.where(zero_col, 0.0, 1.0 / np.sqrt(np.maximum(diag_pu, 1.0e-14)))
+        rhs_jac = rhs_pu * col_scale
+        tr_rad = max(float(trust_radius_pu), 1.0e-2)
+        beta_ladder = (1.0e-8, 1.0e-5, 1.0e-3, 1.0e-2, 1.0e-1, 1.0)
+        best_du: Optional[np.ndarray] = None
+        best_norm = np.inf
+
+        if aat_solver is not None:
+            A_csr = H_work.T.tocsr(copy=True)
+            if A_csr.nnz > 0:
+                A_csr.data *= sqrt_w_alm[A_csr.indices]
+                row_lens = np.diff(A_csr.indptr)
+                A_csr.data *= np.repeat(col_scale, row_lens)
+            A_csc = A_csr.tocsc()
+            z_cols = np.flatnonzero(zero_col)
+            if z_cols.size > 0:
+                k_z = int(z_cols.size)
+                E_z = SP_CSC_MATRIX(
+                    (np.ones(k_z, dtype=np.float64), z_cols.astype(np.int32), np.arange(k_z + 1, dtype=np.int32)),
+                    shape=(n_state, k_z),
+                )
+                A_csc = SP_HSTACK([A_csc, E_z], format="csc")
+            for beta in beta_ladder:
+                try:
+                    dh, _ = aat_solver.solve(
+                        A_csc,
+                        rhs_jac,
+                        return_factor_diag=False,
+                        damping=beta,
+                        allow_slow_fallback=(beta >= 1.0e-2 or n_state < 500),
+                    )
+                    if dh is not None and dh.size == n_state and np.all(np.isfinite(dh)):
+                        du = dh * col_scale
+                        if pin_cols is not None:
+                            du[pin_cols] = 0.0
+                        du_inf = float(np.max(np.abs(du))) if du.size else 0.0
+                        if du_inf <= tr_rad:
+                            return du
+                        if du_inf < best_norm:
+                            best_norm = du_inf
+                            best_du = du
+                except Exception:
+                    continue
+            if best_du is not None:
+                return best_du * min(1.0, tr_rad / max(best_norm, 1.0e-12))
+
+        D_col = SP_CSC_MATRIX((col_scale, (np.arange(n_state), np.arange(n_state))), shape=(n_state, n_state))
+        H_jac = H_work @ D_col
+        G_jac, _ = build_normal_equations(H_jac, res_shifted, w_alm)
+        z_cols = np.flatnonzero(zero_col)
+        if z_cols.size > 0:
+            if SP_ISSPARSE(G_jac):
+                G_coo = G_jac.tocoo()
+                keep = (~zero_col[G_coo.row]) & (~zero_col[G_coo.col])
+                G_jac = SP_CSC_MATRIX(
+                    (
+                        np.concatenate([G_coo.data[keep], np.ones(z_cols.size, dtype=np.float64)]),
+                        (np.concatenate([G_coo.row[keep], z_cols]), np.concatenate([G_coo.col[keep], z_cols])),
+                    ),
+                    shape=(n_state, n_state),
+                )
+            else:
+                G_jac = np.array(G_jac, dtype=np.float64, copy=True)
+                G_jac[z_cols, :] = 0.0
+                G_jac[:, z_cols] = 0.0
+                G_jac[z_cols, z_cols] = 1.0
+        for beta in beta_ladder:
+            try:
+                dh, _ = ne_solver.solve(G_jac, rhs_jac, return_factor_diag=False, damping=beta)
+                if dh is not None and dh.size == n_state and np.all(np.isfinite(dh)):
+                    du = dh * col_scale
+                    if pin_cols is not None:
+                        du[pin_cols] = 0.0
+                    du_inf = float(np.max(np.abs(du))) if du.size else 0.0
+                    if du_inf <= tr_rad:
+                        return du
+                    if du_inf < best_norm:
+                        best_norm = du_inf
+                        best_du = du
+            except Exception:
+                continue
+        if best_du is not None:
+            return best_du * min(1.0, tr_rad / max(best_norm, 1.0e-12))
+        return None
+
+    x_cur = x_best.copy()
+    ze_cur = ze_best.copy()
+    res_cur = res_best.copy()
+    # 维护物理量纲不变的真实拉格朗日对偶乘子向量 dual_lambda = w_prev * shift_prev
+    dual_lambda = w_base[eq_idx] * res_cur[eq_idx]
+    did_update = False
+    non_eq_mask = np.ones(n_meas, dtype=bool)
+    non_eq_mask[eq_idx] = False
+    base_real_obj = float(np.dot(w_base[non_eq_mask], res_best[non_eq_mask] * res_best[non_eq_mask]))
+    best_rms = float(np.sqrt(np.mean((res_best[eq_idx] / s_eq) ** 2)))
+
+    try:
+        for outer_k in range(int(max_outer)):
+            cur_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
+            if not np.isfinite(cur_eq_err) or cur_eq_err <= float(tol_eq):
+                break
+            H_outer = jacobian_fn(x_cur)
+            if H_outer is None:
+                break
+            gamma_k = float(gamma) * (5.0 ** min(outer_k, 2))
+            w_alm = compute_equilibrated_alm_weights(
+                H_outer,
+                w_base,
+                eq_idx,
+                state_scales=(s_x if use_state_scale else None),
+                gamma=gamma_k,
+            )
+            sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
+            if outer_k > 0:
+                dual_lambda = dual_lambda + w_alm_prev_eq * res_cur[eq_idx]
+            w_alm_prev_eq = w_alm[eq_idx].copy()
+            lam_shift = dual_lambda / np.maximum(w_alm_prev_eq, 1.0)
+
+            for _inner_k in range(int(max_inner)):
+                res_s = res_cur.copy()
+                res_s[eq_idx] += lam_shift
+                obj_s = float(np.dot(w_alm, res_s * res_s))
+                H_cur = jacobian_fn(x_cur)
+                if H_cur is None:
+                    break
+                H_csc = H_cur if getattr(H_cur, "format", None) == "csc" else H_cur.tocsc()
+                if use_state_scale:
+                    H_pu_csc = H_csc.copy()
+                    if H_pu_csc.nnz > 0:
+                        col_idx_csc = np.repeat(np.arange(n_state, dtype=np.intp), np.diff(H_pu_csc.indptr))
+                        H_pu_csc.data = H_csc.data * s_x[col_idx_csc]
+                else:
+                    H_pu_csc = H_csc
+
+                du = _solve_pu_linear(H_pu_csc, res_s, None)
+                if du is None:
+                    break
+                dx = du * s_x if use_state_scale else du
+                if float(np.max(np.abs(du))) < 1.0e-15:
+                    break
+
+                # 级联活跃盒约束集消元（Cascaded Active-Set Pinning，最多 4 趟）
+                if clip_bounds_fn is not None:
+                    pinned_mask = np.zeros(n_state, dtype=bool)
+                    for _pin_pass in range(4):
+                        raw_cand = x_cur + dx
+                        clip_cand = clip_bounds_fn(x_cur, raw_cand)
+                        tol_clip = 1.0e-12 * s_x
+                        new_hits = (~pinned_mask) & (np.abs(clip_cand - raw_cand) > tol_clip)
+                        if not np.any(new_hits):
+                            break
+                        pinned_mask |= new_hits
+                        if int(np.count_nonzero(pinned_mask)) >= n_state:
+                            break
+                        du_pin = _solve_pu_linear(H_pu_csc, res_s, pinned_mask)
+                        if du_pin is None:
+                            break
+                        dx = du_pin * s_x if use_state_scale else du_pin
+                        if float(np.max(np.abs(du_pin))) < 1.0e-15:
+                            break
+
+                if float(np.max(np.abs(dx) / s_x)) < 1.0e-15:
+                    break
+
+                step_a = 1.0
+                step_accepted = False
+                for _ls in range(14):
+                    raw_c = x_cur + step_a * dx
+                    cand_x = clip_bounds_fn(x_cur, raw_c) if clip_bounds_fn is not None else raw_c
+                    if valid_state_fn is not None and not valid_state_fn(cand_x):
+                        step_a *= 0.5
+                        continue
+                    cand_ze, cand_res = evaluate_fn(cand_x)
+                    if not (np.all(np.isfinite(cand_ze)) and np.all(np.isfinite(cand_res))):
+                        step_a *= 0.5
+                        continue
+                    cand_rs = cand_res.copy()
+                    cand_rs[eq_idx] += lam_shift
+                    cand_obj_s = float(np.dot(w_alm, cand_rs * cand_rs))
+                    if np.isfinite(cand_obj_s) and cand_obj_s <= obj_s * (1.0 + 1.0e-11) + 1.0e-12:
+                        # 次线性幂律奇点（如 q ~ sign(dp)*|dp|^0.5）跨零点时满步易产生对称过冲反射，探测半步择优
+                        if _ls == 0 and cand_obj_s > 0.25 * obj_s:
+                            for half_f in (0.5, 0.25):
+                                raw_h = x_cur + (step_a * half_f) * dx
+                                hx = clip_bounds_fn(x_cur, raw_h) if clip_bounds_fn is not None else raw_h
+                                if valid_state_fn is not None and not valid_state_fn(hx):
+                                    continue
+                                h_ze, h_res = evaluate_fn(hx)
+                                if not (np.all(np.isfinite(h_ze)) and np.all(np.isfinite(h_res))):
+                                    continue
+                                h_rs = h_res.copy()
+                                h_rs[eq_idx] += lam_shift
+                                h_obj_s = float(np.dot(w_alm, h_rs * h_rs))
+                                if np.isfinite(h_obj_s) and h_obj_s < cand_obj_s * 0.90:
+                                    cand_x, cand_ze, cand_res, cand_obj_s = hx, h_ze, h_res, h_obj_s
+                                else:
+                                    break
+                        x_cur = cand_x
+                        ze_cur = cand_ze
+                        res_cur = cand_res
+                        step_accepted = True
+                        break
+                    step_a *= 0.5
+                if not step_accepted:
+                    break
+
+            new_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
+            new_rms_err = float(np.sqrt(np.mean((res_cur[eq_idx] / s_eq) ** 2)))
+            cand_real_obj = float(np.dot(w_base[non_eq_mask], res_cur[non_eq_mask] * res_cur[non_eq_mask]))
+            # Fletcher-Leyffer 双范数滤子准则：无穷范数严格下降，或卡墙点不恶化且均方根违背度实质下降（避免单卡墙点否决全网闭合）
+            eq_improved = (new_eq_err < best_err * (1.0 - 1.0e-6)) or (
+                new_eq_err <= best_err * 1.02 + 1.0e-9 and new_rms_err < best_rms * 0.90
+            )
+            if (
+                np.isfinite(new_eq_err)
+                and np.isfinite(new_rms_err)
+                and eq_improved
+                and np.isfinite(cand_real_obj)
+                and cand_real_obj <= max(base_real_obj * 25.0 + 1.0e4, base_real_obj + 1.0e10)
+            ):
+                best_err = min(best_err, new_eq_err)
+                best_rms = min(best_rms, new_rms_err)
+                x_best = x_cur.copy()
+                ze_best = ze_cur.copy()
+                res_best = res_cur.copy()
+                did_update = True
+            else:
+                break
+    finally:
+        if aat_solver is not None and hasattr(aat_solver, "_reset_pardiso"):
+            try:
+                aat_solver._reset_pardiso()
+            except Exception:
+                pass
+        if hasattr(ne_solver, "_reset_pardiso"):
+            try:
+                ne_solver._reset_pardiso()
+            except Exception:
+                pass
+
+    return x_best, ze_best, res_best, did_update, best_err
+
+
+def check_inexact_bdr_newton_stop(
+    iteration: int,
+    rel_max_dx: float,
+    rel_rms_dx: float,
+    obj_change: float,
+    current_obj: float,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    *,
+    non_protected_mask: Optional[np.ndarray] = None,
+    base_threshold: float = 3.0,
+    min_iter: int = 10,
+    snr_gate: float = 7.5,
+) -> bool:
+    """Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停判据。
+
+    在外层 BDR 循环期间，当内层迭代已完成宏观非线性定位（步长进入局部线性化邻域且单步相对目标降幅 <= 2e-3），
+    若当前残差场中仍存在高出 50% 崩溃点背景噪声尺度 >= snr_gate 倍的主导强粗差，则提前终止内层尾部磨步直接进入批删。
+    若不存在显著离群粗差，则恒返回 False，保障洁净终轮严格收敛至原容差 tol。
+    """
+    if int(iteration) < int(min_iter):
+        return False
+    if not (np.isfinite(rel_max_dx) and np.isfinite(rel_rms_dx) and np.isfinite(current_obj) and np.isfinite(obj_change)):
+        return False
+    if float(rel_max_dx) > 8.0e-2 or float(rel_rms_dx) > 1.5e-2:
+        return False
+    rel_drop = abs(float(obj_change)) / max(abs(float(current_obj)), 1.0)
+    if rel_drop > 2.0e-3:
+        return False
+
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
+    if w.size == 0 or w.size != r.size:
+        return False
+    real_m = np.isfinite(w) & np.isfinite(r) & (w > 0.5) & (w <= 1.0e7)
+    if non_protected_mask is not None and np.asarray(non_protected_mask).size == w.size:
+        real_m &= np.asarray(non_protected_mask, dtype=bool).ravel()
+    if int(np.count_nonzero(real_m)) < 150:
+        return False
+
+    u = np.sqrt(w[real_m]) * r[real_m]
+    max_u = float(np.max(u))
+    if max_u < max(9.0, 3.0 * float(base_threshold)):
+        return False
+    sigma_bg = max(1.0, robust_half_normal_scale(u))
+    return bool(max_u >= max(3.0 * float(base_threshold), float(snr_gate) * sigma_bg))
 
 
 

@@ -207,6 +207,7 @@ from secore.se_math import (
     build_normal_equations,
     build_switch_current_curvature_columns,
     check_active_structural_full_rank,
+    check_inexact_bdr_newton_stop,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_normalized_residuals_for_bad_data,
@@ -222,6 +223,7 @@ from secore.se_math import (
     measurement_leverage_for_bad_data,
     observability_rank_details,
     observability_weak_direction,
+    run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
     screen_initial_bad_data_fast,
@@ -231,6 +233,7 @@ from secore.se_math import (
     sparse_structural_rank,
     targeted_redundancy_count,
     unanchored_angle_state_indices,
+    unmask_pseudo_paired_gross_errors,
 )
 from secore.se_result import (
     SEResult,
@@ -4742,6 +4745,42 @@ class HybridStateEstimator:
             if verbose:
                 _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, False)
 
+            if (
+                _skip_terminal_alm
+                and (_huber_irls_k is None)
+                and (not me_zi_softened)
+                and z_est_valid
+            ):
+                rel_rms_me = (
+                    float(np.sqrt(np.mean((dx / np.maximum(me_state_scales, 1.0)) ** 2)))
+                    if (dx is not None and dx.size > 0)
+                    else scaled_correction
+                )
+                me_real_bdr_m = (
+                    (target_me_weight > 0.5)
+                    & (target_me_weight <= 1.0e7)
+                    & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
+                    & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+                )
+                if check_inexact_bdr_newton_stop(
+                    iteration,
+                    actual_scaled_dx,
+                    rel_rms_me,
+                    obj_change,
+                    objective,
+                    residual,
+                    target_me_weight,
+                    non_protected_mask=me_real_bdr_m,
+                    base_threshold=float(self.params.bad_threshold),
+                    min_iter=12,
+                ):
+                    me_bdr_inexact_streak = locals().get("me_bdr_inexact_streak", 0) + 1
+                    if me_bdr_inexact_streak >= 2:
+                        me_bdr_inexact_stopped = True
+                        break
+                else:
+                    me_bdr_inexact_streak = 0
+
         if me_zi_softened:
             weight = target_me_weight
             uniform_weight = self._uniform_weight(weight)
@@ -4759,18 +4798,22 @@ class HybridStateEstimator:
             )
             objective = self._weighted_objective(weight, residual)
             residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-        if scaled_correction < self.tol:
+        me_bdr_was_inexact = bool(locals().get("me_bdr_inexact_stopped", False))
+        if (not me_bdr_was_inexact) and scaled_correction < self.tol:
             converged = True
 
-        # 多能子系统（流体流量平衡 + 电侧纯联络零注入）增广拉格朗日（ALM）精修：终末局部升权并叠加乘子偏置消除噪声/粗差牵拉
+        # 多能子系统（流体流量平衡 + 电侧纯联络零注入）逐行刚度均衡增广拉格朗日守恒流形投影
         me_alm_ready = (
-            converged
-            or (
-                _huber_irls_k is None
-                and iteration >= min(8, eff_hyb_max_iter)
-                and np.isfinite(objective)
-                and scaled_correction <= 0.25
-                and np.all(np.isfinite(x))
+            (not me_bdr_was_inexact)
+            and (
+                converged
+                or (
+                    _huber_irls_k is None
+                    and iteration >= min(8, eff_hyb_max_iter)
+                    and np.isfinite(objective)
+                    and scaled_correction <= 0.25
+                    and np.all(np.isfinite(x))
+                )
             )
         )
         if me_alm_ready and (me_zi_local.size > 0 or me_elec_zi_local.size > 0):
@@ -4780,7 +4823,7 @@ class HybridStateEstimator:
                 if sl_a is not None:
                     _, fl_a, _ = fest_a._flow_state_arrays(x[sl_a], need_derivative=False)
                     if fl_a.size:
-                        f_ref_me = max(f_ref_me, float(np.max(np.abs(fl_a))))
+                        f_ref_me = max(f_ref_me, float(np.percentile(np.abs(fl_a), 80)))
             alm_zi_parts = []
             alm_zi_scales = []
             need_me_alm = False
@@ -4826,148 +4869,48 @@ class HybridStateEstimator:
                                 return False
                     return True
 
-                # 采用 Hestenes-Powell 乘子偏置向量 lambda_shift（满足 z_shifted = z + lambda_shift）
-                saved_me_w = weight
-                w_me_alm = weight.copy()
-                real_me_w_mask = (
-                    (weight > 0.0)
-                    & (weight <= 1.0e6)
-                    & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
-                    & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+                def _clip_me_alm(x_base_m: np.ndarray, raw_m: np.ndarray) -> np.ndarray:
+                    out_m = self._apply_multi_energy_state_bounds(raw_m)
+                    for fk_c, fest_c in self.fluid_estimators.items():
+                        sl_c = self.fluid_state_slices.get(fk_c)
+                        if sl_c is not None and fest_c.n_potential > 0:
+                            p_min_m = np.maximum(1.0e-12, 0.10 * x_base_m[sl_c][: fest_c.n_potential])
+                            out_m[sl_c][: fest_c.n_potential] = np.maximum(out_m[sl_c][: fest_c.n_potential], p_min_m)
+                    return out_m
+
+                def _eval_me_alm(cand_m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                    ze_m = self._evaluate_multi_energy(cand_m)[rows]
+                    res_m = np.empty_like(residual)
+                    self._multi_energy_measurement_residual(ze_m, measurement_rows=rows, out=res_m)
+                    return ze_m, res_m
+
+                x_mp, ze_mp, res_mp, did_mp, final_me_zi = run_equilibrated_alm_manifold_projection(
+                    x,
+                    z_est,
+                    residual,
+                    weight,
+                    alm_zi_rows,
+                    evaluate_fn=_eval_me_alm,
+                    jacobian_fn=lambda xv: self._multi_energy_jacobian_sparse(xv)[rows],
+                    eq_scales=alm_zi_ref,
+                    state_scales=me_state_scales,
+                    clip_bounds_fn=_clip_me_alm,
+                    valid_state_fn=_me_cand_valid,
+                    tol_eq=1.0e-6,
+                    gamma=1.0e3,
+                    max_outer=5,
+                    max_inner=3,
                 )
-                max_real_me_w = float(np.max(weight[real_me_w_mask])) if np.any(real_me_w_mask) else 100.0
-                med_real_me_w = float(np.median(weight[real_me_w_mask])) if np.any(real_me_w_mask) else 100.0
-                if me_elec_zi_local.size > 0:
-                    me_el_rho = min(max(1.0e6, 500.0 * max_real_me_w), 5.0e8)
-                    w_me_alm[me_elec_zi_local] = np.maximum(w_me_alm[me_elec_zi_local], me_el_rho)
-                if me_zi_local.size > 0:
-                    H_me_alm0 = self._multi_energy_jacobian_sparse(x)[rows]
-                    H_me_alm0_csr = H_me_alm0 if getattr(H_me_alm0, "format", None) == "csr" else H_me_alm0.tocsr()
-                    H_me_alm0_pu = H_me_alm0_csr.copy()
-                    if H_me_alm0_pu.nnz > 0:
-                        H_me_alm0_pu.data = H_me_alm0_csr.data * me_state_scales[H_me_alm0_csr.indices]
-                    me_alm_sq = np.asarray(H_me_alm0_pu.power(2).sum(axis=1)).reshape(-1)
-                    me_real_alm_e = weight[real_me_w_mask] * me_alm_sq[real_me_w_mask]
-                    me_valid_alm_e = me_real_alm_e[np.isfinite(me_real_alm_e) & (me_real_alm_e > 1e-12) & (me_real_alm_e < 1e14)]
-                    me_ref_alm_e = (
-                        max(float(np.percentile(me_valid_alm_e, 85)), 0.25 * float(np.max(me_valid_alm_e)))
-                        if me_valid_alm_e.size
-                        else 100.0
-                    )
-                    me_fl_eq = max(5.0e4 * me_ref_alm_e, 1.0e6) / np.maximum(me_alm_sq[me_zi_local], 1.0e-8)
-                    me_fl_tight = 2.5e5 * max(med_real_me_w, 25.0) / max((0.1 * f_ref_me) ** 2, 1.0e-2)
-                    me_fl_max_w = min(max(2.5e8, 5.0e4 * max_real_me_w), 2.5e9)
-                    w_me_alm[me_zi_local] = np.clip(
-                        np.maximum(weight[me_zi_local] * 50.0, np.maximum(me_fl_eq, me_fl_tight)),
-                        1.0e5,
-                        me_fl_max_w,
-                    )
-                me_non_zi_mask = np.ones(weight.size, dtype=bool)
-                me_non_zi_mask[alm_zi_rows] = False
-                me_real_obj_base = float(np.dot(saved_me_w[me_non_zi_mask], residual[me_non_zi_mask] * residual[me_non_zi_mask]))
-                n_real_me_alm = max(1, int(np.count_nonzero(real_me_w_mask)))
-                me_alm_real_obj_cap = max(
-                    me_real_obj_base * 4.0 + 10.0,
-                    me_real_obj_base
-                    + min(
-                        max(5.0e4, 40.0 * max_real_me_w, 15.0 * float(n_real_me_alm) * max(med_real_me_w, 1.0)),
-                        1.0e9,
-                    ),
-                )
-                weight = w_me_alm
-                uniform_weight = self._uniform_weight(weight)
-                weights_are_uniform = uniform_weight is not None
-                weighted_residual = None if weights_are_uniform else np.empty_like(weight)
-                x_me_alm = x.copy()
-                ze_me_alm = z_est.copy()
-                res_me_true = residual.copy()
-                lambda_shift = np.zeros(alm_zi_rows.size, dtype=np.float64)
-                cand_res_buf = np.empty_like(residual)
-                last_me_alm_dx = np.inf
-                try:
-                    for _alm_o in range(4):
-                        cur_zi_err = float(np.max(np.abs(res_me_true[alm_zi_rows]) / alm_zi_ref))
-                        if cur_zi_err <= 5.0e-6:
-                            break
-                        if _alm_o == 0:
-                            lambda_shift = (
-                                saved_me_w[alm_zi_rows] / np.maximum(w_me_alm[alm_zi_rows], 1.0)
-                            ) * res_me_true[alm_zi_rows]
-                        else:
-                            lambda_shift = lambda_shift + res_me_true[alm_zi_rows]
-                        for _alm_i in range(3):
-                            res_alm_me = res_me_true.copy()
-                            res_alm_me[alm_zi_rows] += lambda_shift
-                            obj_alm_me = self._weighted_objective(weight, res_alm_me)
-                            H_alm_me = self._multi_energy_jacobian_sparse(x_me_alm)[rows]
-                            dx_alm_me = None
-                            for beta_m in (0.0, 1e-6, 1e-4, 1e-2):
-                                try:
-                                    dx_try_m, _, _ = _solve_me_step(H_alm_me, res_alm_me, beta_m)
-                                    if dx_try_m is not None and dx_try_m.size == n_me_state and np.all(np.isfinite(dx_try_m)):
-                                        dx_alm_me = dx_try_m
-                                        break
-                                except Exception:
-                                    continue
-                            if dx_alm_me is None:
-                                break
-                            cur_me_alm_dx = float(
-                                np.max(np.abs(dx_alm_me) / np.maximum(np.maximum(me_state_scales, np.abs(x_me_alm)), 1.0))
-                            )
-                            last_me_alm_dx = cur_me_alm_dx
-                            if cur_me_alm_dx < 1.0e-12:
-                                break
-                            s_me = 1.0
-                            ok_me = False
-                            for _ls_m in range(10):
-                                cand_m = self._apply_multi_energy_state_bounds(x_me_alm + s_me * dx_alm_me)
-                                if not _me_cand_valid(cand_m):
-                                    s_me *= 0.5
-                                    continue
-                                cand_ze_m = self._evaluate_multi_energy(cand_m)[rows]
-                                if not np.all(np.isfinite(cand_ze_m)):
-                                    s_me *= 0.5
-                                    continue
-                                self._multi_energy_measurement_residual(cand_ze_m, measurement_rows=rows, out=cand_res_buf)
-                                cand_ra_m = cand_res_buf.copy()
-                                cand_ra_m[alm_zi_rows] += lambda_shift
-                                cand_oa_m = self._weighted_objective(weight, cand_ra_m)
-                                if np.isfinite(cand_oa_m) and cand_oa_m <= obj_alm_me * (1.0 + 1e-11) + 1e-12:
-                                    x_me_alm = cand_m
-                                    ze_me_alm = cand_ze_m
-                                    res_me_true = cand_res_buf.copy()
-                                    ok_me = True
-                                    break
-                                s_me *= 0.5
-                            if not ok_me:
-                                break
-                        new_me_zi = float(np.max(np.abs(res_me_true[alm_zi_rows]) / alm_zi_ref))
-                        me_real_obj_cand = float(
-                            np.dot(saved_me_w[me_non_zi_mask], res_me_true[me_non_zi_mask] * res_me_true[me_non_zi_mask])
-                        )
-                        if (
-                            np.isfinite(new_me_zi)
-                            and new_me_zi < best_me_zi
-                            and np.isfinite(me_real_obj_cand)
-                            and me_real_obj_cand <= me_alm_real_obj_cap
-                        ):
-                            best_me_zi = new_me_zi
-                            x = x_me_alm.copy()
-                            z_est[:] = ze_me_alm
-                            residual[:] = res_me_true
-                            objective = self._weighted_objective(saved_me_w, residual)
-                            residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                            evaluated_at_final_x = False
-                            last_used_damping = max(last_used_damping, 1e-6)
-                            if (not converged) and last_me_alm_dx < self.tol and best_me_zi <= 1.0e-4:
-                                converged = True
-                        else:
-                            break
-                finally:
-                    weight = saved_me_w
-                    uniform_weight = self._uniform_weight(weight)
-                    weights_are_uniform = uniform_weight is not None
-                    weighted_residual = None if weights_are_uniform else np.empty_like(weight)
+                if did_mp:
+                    x = x_mp
+                    z_est[:] = ze_mp
+                    residual[:] = res_mp
+                    objective = self._weighted_objective(weight, residual)
+                    residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                    evaluated_at_final_x = False
+                    last_used_damping = max(last_used_damping, 1e-6)
+                    if (not converged) and final_me_zi <= 1.0e-4:
+                        converged = True
 
         # 若未在最终点求雅可比且需要诊断，则在最终点补求 H 与 gain（无阻尼收敛时直接复用 aat 因子）
         if not evaluated_at_final_x:
@@ -5018,7 +4961,9 @@ class HybridStateEstimator:
         )
         if locals().get("me_alm_skipped", False):
             result._alm_skipped = True
-        if _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap))):
+        if me_bdr_was_inexact or (
+            _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap)))
+        ):
             result._iter_capped = True
         self._last_estimate_linear_factor = (id(result), lin_fac_me) if lin_fac_me is not None else None
         result.multi_energy_rows = rows.copy()
@@ -5026,6 +4971,119 @@ class HybridStateEstimator:
         result._state_base_scales = me_state_scales
         self.multi_energy_estimate_result = result
         return result
+
+    def _apply_multi_energy_terminal_projection(self, res: EstimateResult, rows: np.ndarray) -> EstimateResult:
+        """独立作用于多能已收敛解的守恒流形投影算子（同时闭合各流体流量平衡与电侧零注入，保持 converged 不丢失）。"""
+        n_me_st = int(self.multi_energy_state_count)
+        if res is None or res.x is None or res.x.size != n_me_st or not np.all(np.isfinite(res.x)):
+            return res
+        rows_arr = np.asarray(rows, dtype=np.int64)
+        w_cur = np.asarray(self._multi_energy_weight[rows_arr], dtype=np.float64)
+        tbl_slice = measurement_table_take(self._multi_energy_measurement_table, rows_arr)
+        mt_s = np.asarray(tbl_slice.meas_type_code, dtype=np.int16)
+        dt_s = np.asarray(tbl_slice.device_type_code, dtype=np.int16)
+        val_s = np.asarray(tbl_slice.valid, dtype=bool)
+        fl_zi = np.flatnonzero((mt_s == MEAS_TYPE_FLOW_BALANCE) & val_s & (w_cur > 100.0))
+        el_zi = np.flatnonzero(np.isin(dt_s, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)) & val_s & (w_cur > 0.0))
+        if fl_zi.size == 0 and el_zi.size == 0:
+            res._alm_skipped = False
+            return res
+
+        row_f_scale = np.ones(rows_arr.size, dtype=np.float64)
+        for fk_p, fest_p in self.fluid_estimators.items():
+            sl_p = self.fluid_state_slices.get(fk_p)
+            ms_p = self.fluid_measurement_slices.get(fk_p)
+            if sl_p is not None and ms_p is not None:
+                _, fl_v, _ = fest_p._flow_state_arrays(res.x[sl_p], need_derivative=False)
+                f_dom = max(float(np.median(np.abs(fl_v))) if fl_v.size else 1.0, 1.0e-2)
+                dom_m = (rows_arr >= ms_p.start) & (rows_arr < ms_p.stop)
+                row_f_scale[dom_m] = f_dom
+        parts, scales = [], []
+        if fl_zi.size > 0:
+            parts.append(fl_zi)
+            scales.append(row_f_scale[fl_zi])
+        if el_zi.size > 0:
+            parts.append(el_zi)
+            scales.append(np.ones(el_zi.size, dtype=np.float64))
+        eq_rows = np.concatenate(parts)
+        eq_sc = np.concatenate(scales)
+
+        me_scales = getattr(res, "_state_base_scales", None)
+        if me_scales is None or np.asarray(me_scales).size != n_me_st:
+            me_scales = np.ones(n_me_st, dtype=np.float64)
+            for fk_s, fest_s in self.fluid_estimators.items():
+                sl_s = self.fluid_state_slices.get(fk_s)
+                if sl_s is not None:
+                    me_scales[sl_s] = fest_s.state_base_scales()
+
+        me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", ()), dtype=np.int64)
+        me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", ()), dtype=np.int64)
+        v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+        a_lo, a_hi = float(self.angle_min_rad), float(self.angle_max_rad)
+
+        def _valid_fn(c_vec: np.ndarray) -> bool:
+            if not np.all(np.isfinite(c_vec)):
+                return False
+            if me_v_cols.size and (float(np.min(c_vec[me_v_cols])) < v_lo or float(np.max(c_vec[me_v_cols])) > v_hi):
+                return False
+            if me_a_cols.size and (float(np.min(c_vec[me_a_cols])) < a_lo or float(np.max(c_vec[me_a_cols])) > a_hi):
+                return False
+            for fk_c, fest_c in self.fluid_estimators.items():
+                sl_c = self.fluid_state_slices.get(fk_c)
+                if sl_c is not None and fest_c.n_potential > 0:
+                    if np.any(c_vec[sl_c][: fest_c.n_potential] < 1.0e-12):
+                        return False
+            return True
+
+        def _clip_fn(x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
+            out_p = self._apply_multi_energy_state_bounds(raw_p)
+            for fk_c, fest_c in self.fluid_estimators.items():
+                sl_c = self.fluid_state_slices.get(fk_c)
+                if sl_c is not None and fest_c.n_potential > 0:
+                    p_min = np.maximum(1.0e-12, 0.10 * x_base_p[sl_c][: fest_c.n_potential])
+                    out_p[sl_c][: fest_c.n_potential] = np.maximum(out_p[sl_c][: fest_c.n_potential], p_min)
+            return out_p
+
+        def _eval_fn(cand_p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            ze_p = self._evaluate_multi_energy(cand_p)[rows_arr]
+            r_p = np.empty(rows_arr.size, dtype=np.float64)
+            self._multi_energy_measurement_residual(ze_p, measurement_rows=rows_arr, out=r_p)
+            return ze_p, r_p
+
+        ze0 = res.z_est if (res.z_est is not None and res.z_est.size == rows_arr.size) else self._evaluate_multi_energy(res.x)[rows_arr]
+        r0 = np.empty(rows_arr.size, dtype=np.float64)
+        self._multi_energy_measurement_residual(ze0, measurement_rows=rows_arr, out=r0)
+
+        x_p, ze_p, r_p, did_p, _ = run_equilibrated_alm_manifold_projection(
+            res.x,
+            ze0,
+            r0,
+            w_cur,
+            eq_rows,
+            evaluate_fn=_eval_fn,
+            jacobian_fn=lambda xv: self._multi_energy_jacobian_sparse(xv)[rows_arr],
+            eq_scales=eq_sc,
+            state_scales=me_scales,
+            clip_bounds_fn=_clip_fn,
+            valid_state_fn=_valid_fn,
+            tol_eq=1.0e-6,
+            gamma=5.0e3,
+            max_outer=6,
+            max_inner=4,
+        )
+        res._alm_skipped = False
+        if did_p:
+            res.x = x_p
+            res.z_est = ze_p
+            res.residual = r_p
+            res.objective = float(self._weighted_objective(w_cur, r_p))
+            res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
+            res.H = self._multi_energy_jacobian_sparse(x_p)[rows_arr]
+            res.gain = None
+            self._last_estimate_cholmod_factor = None
+            self._last_estimate_linear_factor = None
+            self.multi_energy_estimate_result = res
+        return res
 
     @staticmethod
     def _local_observability_result(H, state_count: int, measurement_count: int) -> ObservabilityResult:
@@ -5344,6 +5402,7 @@ class HybridStateEstimator:
             current_observability = result.observability
         if (
             not result.converged
+            and not bool(getattr(result, "_iter_capped", False))
             and remove_limit > 0
             and int(self.multi_energy_state_count) >= 64
             and int(self.max_iter) >= 6
@@ -5377,8 +5436,8 @@ class HybridStateEstimator:
         normalized = np.empty(0, dtype=np.float64)
         col_degrees: Optional[np.ndarray] = None
         local_to_item: Dict[int, BadDataItem] = {}
-        unconverged_streak = 0 if result.converged else 1
-        unconverged_total_rounds = 0 if result.converged else 1
+        unconverged_streak = 0 if (result.converged or bool(getattr(result, "_iter_capped", False))) else 1
+        unconverged_total_rounds = 0 if (result.converged or bool(getattr(result, "_iter_capped", False))) else 1
         failed_trial_solves = 0
         me_rescue_rounds = 0
         v_cols_me = np.asarray(getattr(self, "_multi_energy_voltage_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
@@ -5731,7 +5790,11 @@ class HybridStateEstimator:
                     if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
                         me_rescue_rounds += 1
                         continue
-                    if not result.converged or len(blocked_global_rows) >= 16 or failed_trial_solves >= 4:
+                    if (
+                        (not result.converged and not bool(getattr(result, "_iter_capped", False)))
+                        or len(blocked_global_rows) >= 16
+                        or failed_trial_solves >= 4
+                    ):
                         break
                     continue
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:
@@ -5745,26 +5808,36 @@ class HybridStateEstimator:
             self._multi_energy_weight[:] = orig_me_weights
             self._multi_energy_z[:] = orig_me_z
 
-        if getattr(result, "_iter_capped", False) or getattr(result, "_alm_skipped", False):
-            was_me_capped = bool(getattr(result, "_iter_capped", False))
-            final_me_cap = 4 if (result.converged and (not was_me_capped) and getattr(result, "_alm_skipped", False)) else None
+        if getattr(result, "_iter_capped", False):
             alm_me_res = self._estimate_multi_energy(
                 x0=result.x,
                 measurement_rows=rows,
                 verbose=verbose,
                 final_diagnostics=True,
                 observability=current_observability,
-                _max_iter_cap=final_me_cap,
+                _max_iter_cap=None,
                 _skip_terminal_alm=False,
             )
-            if alm_me_res.converged or (
-                (not result.converged)
-                and np.isfinite(alm_me_res.objective)
-                and alm_me_res.objective <= result.objective * 1.05 + 1e-6
-            ):
-                if result.converged and not was_me_capped:
-                    alm_me_res.iterations += int(result.iterations)
+            if not alm_me_res.converged:
+                flat_me_fin = self._estimate_multi_energy(
+                    x0=None,
+                    measurement_rows=rows,
+                    verbose=verbose,
+                    final_diagnostics=True,
+                    observability=current_observability,
+                    _hint_lm_damping=0.0,
+                    _max_iter_cap=None,
+                    _skip_terminal_alm=False,
+                )
+                if flat_me_fin.converged or (
+                    np.isfinite(flat_me_fin.objective)
+                    and (not np.isfinite(alm_me_res.objective) or flat_me_fin.objective < alm_me_res.objective)
+                ):
+                    alm_me_res = flat_me_fin
+            if alm_me_res.converged or (not result.converged and np.isfinite(alm_me_res.objective)):
                 result = alm_me_res
+        if result.converged or (np.isfinite(result.objective) and np.all(np.isfinite(result.x))):
+            result = self._apply_multi_energy_terminal_projection(result, rows)
 
         populate_bad_data_device_names(removed, self.measurement_device_names)
         return result, removed
@@ -12927,6 +13000,7 @@ class HybridStateEstimator:
                     max_damping=10.0,
                     zero_cutoff=1e-3,
                     dx_growing=(max_correction > 1.2 * last_step_max_correction),
+                    rel_step_norm=max_correction,
                 )
                 force_lm_damping = new_d
                 if force_lm_damping <= 0.0:
@@ -13204,6 +13278,36 @@ class HybridStateEstimator:
                     coarse_stopped = True
                     final_quantities_current = not used_box_pin_step
                     break
+            if (
+                accepted
+                and _skip_terminal_alm
+                and not used_woodbury_step
+                and not _hybrid_state_out_of_bounds(x)
+                and H is not None
+            ):
+                hyb_tbl_bdr = getattr(measurements, "table", None)
+                hyb_non_prot = None
+                if hyb_tbl_bdr is not None and int(hyb_tbl_bdr.idx.size) == n_meas:
+                    hyb_non_prot = ~measurement_table_bad_data_protected_mask(hyb_tbl_bdr)
+                if check_inexact_bdr_newton_stop(
+                    iteration,
+                    max_correction,
+                    prev_rms_correction,
+                    objective_change,
+                    objective,
+                    residual,
+                    weight,
+                    non_protected_mask=hyb_non_prot,
+                    base_threshold=float(self.params.bad_threshold),
+                    min_iter=12,
+                ):
+                    hyb_inexact_bdr_streak = locals().get("hyb_inexact_bdr_streak", 0) + 1
+                    if hyb_inexact_bdr_streak >= 2:
+                        coarse_stopped = True
+                        final_quantities_current = not used_box_pin_step
+                        break
+                else:
+                    hyb_inexact_bdr_streak = 0
 
         if z_est_dirty:
             start = time.perf_counter() if self.profile_enabled else None
@@ -13285,104 +13389,51 @@ class HybridStateEstimator:
                     if _skip_terminal_alm:
                         alm_was_skipped = True
                     else:
-                        w_ha_alm = weight.copy()
-                        non_cons_m = hyb_val_arr & (~hyb_cons_mask) & (weight > 0.0) & (weight <= 1.0e6)
-                        max_real_hyb_w = float(np.max(weight[non_cons_m])) if np.any(non_cons_m) else 100.0
-                        H_ha_init = self.jacobian_sparse(x, measurements).tocsr()
-                        h_ha_sq = np.maximum(np.asarray(H_ha_init[hyb_zi_rows].power(2).sum(axis=1)).ravel(), 1.0e-4)
-                        base_hyb_rho = min(max(1.0e6, 500.0 * max_real_hyb_w), 5.0e8)
-                        weak_hyb_rho = np.clip(5.0e5 / h_ha_sq, 1.0e5, 5.0e8)
-                        alm_hyb_rho = np.maximum(base_hyb_rho, weak_hyb_rho)
-                        w_ha_alm[hyb_zi_rows] = np.maximum(w_ha_alm[hyb_zi_rows], alm_hyb_rho)
-                        x_ha = x.copy()
-                        ze_ha = z_est.copy()
-                        res_ha_true = residual.copy()
-                        lam_ha = np.zeros(hyb_zi_rows.size, dtype=np.float64)
-                        alm_hyb_solver = NormalEquationSolver(assume_fixed_pattern=False)
-                        alm_outer_lim = 3 if (self.n_state >= 10000 and not converged) else 4
-                        alm_inner_lim = 2
-                        for _ha_o in range(alm_outer_lim):
-                            if float(np.max(np.abs(res_ha_true[hyb_zi_rows]))) <= 1.0e-5:
-                                break
-                            lam_ha = lam_ha + res_ha_true[hyb_zi_rows]
-                            for _ha_i in range(alm_inner_lim):
-                                res_ha_s = res_ha_true.copy()
-                                res_ha_s[hyb_zi_rows] += lam_ha
-                                obj_ha_s = self._weighted_objective(w_ha_alm, res_ha_s)
-                                H_ha = self.jacobian_sparse(x_ha, measurements)
-                                g_ha, rhs_ha = build_normal_equations(H_ha, res_ha_s, w_ha_alm)
-                                dx_ha = None
-                                for b_ha in (0.0, 1e-6, 1e-4):
-                                    try:
-                                        dx_t_ha, _ = alm_hyb_solver.solve(g_ha, rhs_ha, return_factor_diag=False, damping=b_ha)
-                                        if dx_t_ha is not None and dx_t_ha.size == x_ha.size and np.all(np.isfinite(dx_t_ha)):
-                                            dx_ha = dx_t_ha
-                                            break
-                                    except Exception:
-                                        continue
-                                if dx_ha is None or float(np.max(np.abs(dx_ha))) < 1.0e-12:
-                                    break
-                                raw_ha_c = x_ha + dx_ha
-                                clip_ha_c = raw_ha_c.copy()
-                                if v_cols.size:
-                                    clip_ha_c[v_cols] = np.clip(clip_ha_c[v_cols], v_min_bound, v_max_bound)
-                                if a_cols.size:
-                                    clip_ha_c[a_cols] = np.clip(clip_ha_c[a_cols], a_min_bound, a_max_bound)
-                                hit_ha_cols = np.flatnonzero(np.abs(clip_ha_c - raw_ha_c) > 1.0e-12)
-                                if hit_ha_cols.size > 0 and hit_ha_cols.size < x_ha.size:
-                                    try:
-                                        H_pin_ha = H_ha.tocsc(copy=True)
-                                        for c_p in hit_ha_cols.tolist():
-                                            H_pin_ha.data[H_pin_ha.indptr[c_p] : H_pin_ha.indptr[c_p + 1]] = 0.0
-                                        g_pin_ha, rhs_pin_ha = build_normal_equations(H_pin_ha, res_ha_s, w_ha_alm)
-                                        dx_p_ha, _ = alm_hyb_solver.solve(g_pin_ha, rhs_pin_ha, return_factor_diag=False, damping=1e-6)
-                                        if dx_p_ha is not None and dx_p_ha.size == x_ha.size and np.all(np.isfinite(dx_p_ha)):
-                                            dx_p_ha[hit_ha_cols] = 0.0
-                                            dx_ha = dx_p_ha
-                                    except Exception:
-                                        pass
-                                s_ha = 1.0
-                                ok_ha = False
-                                for _ls_ha in range(10):
-                                    cand_ha = x_ha + s_ha * dx_ha
-                                    if v_cols.size:
-                                        cand_ha[v_cols] = np.clip(cand_ha[v_cols], v_min_bound, v_max_bound)
-                                    if a_cols.size:
-                                        cand_ha[a_cols] = np.clip(cand_ha[a_cols], a_min_bound, a_max_bound)
-                                    if _hybrid_state_out_of_bounds(cand_ha):
-                                        s_ha *= 0.5
-                                        continue
-                                    self.evaluate(cand_ha, measurements, out=cand_z_est)
-                                    self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
-                                    cr_ha_s = cand_residual.copy()
-                                    cr_ha_s[hyb_zi_rows] += lam_ha
-                                    co_ha_s = self._weighted_objective(w_ha_alm, cr_ha_s)
-                                    if np.isfinite(co_ha_s) and co_ha_s <= obj_ha_s * (1.0 + 1e-11) + 1e-12:
-                                        x_ha = cand_ha
-                                        ze_ha = cand_z_est.copy()
-                                        res_ha_true = cand_residual.copy()
-                                        ok_ha = True
-                                        break
-                                    s_ha *= 0.5
-                                if not ok_ha:
-                                    break
-                            new_hyb_zi = float(np.max(np.abs(res_ha_true[hyb_zi_rows])))
-                            if np.isfinite(new_hyb_zi) and new_hyb_zi < best_hyb_zi:
-                                best_hyb_zi = new_hyb_zi
-                                x = x_ha.copy()
-                                z_est[:] = ze_ha
-                                residual[:] = res_ha_true
-                                objective = self._weighted_objective(weight, residual)
-                                residual_inf = (
-                                    float(np.linalg.norm(residual[active_weight_mask], np.inf))
-                                    if active_weight_mask is not None
-                                    else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
-                                )
-                                final_quantities_current = False
-                                alm_did_update_x = True
-                                wb_solver = None
-                            else:
-                                break
+                        def _clip_hyb_alm(_x_base_h: np.ndarray, raw_h: np.ndarray) -> np.ndarray:
+                            out_h = raw_h.copy()
+                            if v_cols.size:
+                                out_h[v_cols] = np.clip(out_h[v_cols], v_min_bound, v_max_bound)
+                            if a_cols.size:
+                                out_h[a_cols] = np.clip(out_h[a_cols], a_min_bound, a_max_bound)
+                            return out_h
+
+                        def _eval_hyb_alm(cand_h: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                            ze_h = np.empty_like(z_est)
+                            res_h = np.empty_like(residual)
+                            self.evaluate(cand_h, measurements, out=ze_h)
+                            self._measurement_residual(z, ze_h, measurements, out=res_h)
+                            return ze_h, res_h
+
+                        x_hp, ze_hp, res_hp, did_hp, final_hyb_zi = run_equilibrated_alm_manifold_projection(
+                            x,
+                            z_est,
+                            residual,
+                            weight,
+                            hyb_zi_rows,
+                            evaluate_fn=_eval_hyb_alm,
+                            jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurements),
+                            clip_bounds_fn=_clip_hyb_alm,
+                            valid_state_fn=lambda xv: not _hybrid_state_out_of_bounds(xv),
+                            tol_eq=1.0e-5,
+                            gamma=1.0e3,
+                            max_outer=(3 if (self.n_state >= 10000 and not converged) else 4),
+                            max_inner=3,
+                        )
+                        if did_hp:
+                            x = x_hp
+                            z_est[:] = ze_hp
+                            residual[:] = res_hp
+                            objective = self._weighted_objective(weight, residual)
+                            residual_inf = (
+                                float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                                if active_weight_mask is not None
+                                else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
+                            )
+                            final_quantities_current = False
+                            alm_did_update_x = True
+                            wb_solver = None
+                            if (not converged) and final_hyb_zi <= 1.0e-4:
+                                converged = True
         if box_pin_cache.get("solver") is not None:
             try:
                 box_pin_cache["solver"]._reset_pardiso()
@@ -13571,6 +13622,100 @@ class HybridStateEstimator:
         self._last_estimate_linear_factor = (id(estimate_result), lin_fac_hyb) if lin_fac_hyb is not None else None
         return estimate_result
 
+    def _apply_hybrid_terminal_projection(
+        self,
+        cur_res: EstimateResult,
+        measurements,
+        weight_vec: np.ndarray,
+        value_override: Optional[np.ndarray] = None,
+    ) -> EstimateResult:
+        """独立作用于交直流混联已收敛解的守恒流形投影算子（保持原 converged 与迭代步数不越界）。"""
+        if cur_res is None or cur_res.x is None or cur_res.x.size != self.n_state or not np.all(np.isfinite(cur_res.x)):
+            return cur_res
+        tbl = getattr(measurements, "table", None)
+        if tbl is None or int(tbl.idx.size) != weight_vec.size:
+            cur_res._alm_skipped = False
+            return cur_res
+        dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
+        mt_arr = np.asarray(getattr(tbl, "meas_type_code", np.zeros(weight_vec.size, dtype=np.int16)), dtype=np.int16)
+        val_arr = np.asarray(tbl.valid, dtype=bool)
+        cons_mask = (
+            np.isin(dt_arr, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
+            | ((dt_arr == DEVICE_TYPE_DCACConverter) & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE))
+        )
+        eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 0.0))
+        if eq_rows.size == 0:
+            cur_res._alm_skipped = False
+            return cur_res
+
+        z_vec = (
+            np.asarray(value_override, dtype=np.float64)
+            if (value_override is not None and np.asarray(value_override).size == weight_vec.size)
+            else np.asarray(tbl.value, dtype=np.float64)
+        )
+        v_cols = np.asarray(getattr(self, "voltage_cols", ()), dtype=np.int32)
+        raw_ac_th = np.asarray(getattr(self, "ac_theta_state_col", ()), dtype=np.int32)
+        a_cols = raw_ac_th[raw_ac_th >= 0] if raw_ac_th.size else np.empty(0, dtype=np.int32)
+        v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+        a_lo, a_hi = float(self.angle_min_rad), float(self.angle_max_rad)
+
+        def _valid_h(xv: np.ndarray) -> bool:
+            if not np.all(np.isfinite(xv)):
+                return False
+            if v_cols.size and (float(np.min(xv[v_cols])) < v_lo or float(np.max(xv[v_cols])) > v_hi):
+                return False
+            if a_cols.size and (float(np.min(xv[a_cols])) < a_lo or float(np.max(xv[a_cols])) > a_hi):
+                return False
+            return True
+
+        def _clip_h(_xb: np.ndarray, raw_h: np.ndarray) -> np.ndarray:
+            out_h = raw_h.copy()
+            if v_cols.size:
+                out_h[v_cols] = np.clip(out_h[v_cols], v_lo, v_hi)
+            if a_cols.size:
+                out_h[a_cols] = np.clip(out_h[a_cols], a_lo, a_hi)
+            return out_h
+
+        def _eval_h(cand_h: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            ze_h = np.empty(z_vec.size, dtype=np.float64)
+            r_h = np.empty(z_vec.size, dtype=np.float64)
+            self.evaluate(cand_h, measurements, out=ze_h)
+            self._measurement_residual(z_vec, ze_h, measurements, out=r_h)
+            return ze_h, r_h
+
+        ze0 = cur_res.z_est if (cur_res.z_est is not None and cur_res.z_est.size == z_vec.size) else _eval_h(cur_res.x)[0]
+        r0 = np.empty(z_vec.size, dtype=np.float64)
+        self._measurement_residual(z_vec, ze0, measurements, out=r0)
+
+        x_p, ze_p, r_p, did_p, _ = run_equilibrated_alm_manifold_projection(
+            cur_res.x,
+            ze0,
+            r0,
+            weight_vec,
+            eq_rows,
+            evaluate_fn=_eval_h,
+            jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurements),
+            clip_bounds_fn=_clip_h,
+            valid_state_fn=_valid_h,
+            tol_eq=1.0e-5,
+            gamma=1.0e3,
+            max_outer=4,
+            max_inner=3,
+        )
+        cur_res._alm_skipped = False
+        if did_p:
+            cur_res.x = x_p
+            cur_res.z_est = ze_p
+            cur_res.residual = r_p
+            cur_res.objective = self._weighted_objective(weight_vec, r_p)
+            act_m = weight_vec > 0.0
+            cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
+            cur_res.H = self.jacobian_sparse(x_p, measurements)
+            cur_res.gain = None
+            self._last_estimate_cholmod_factor = None
+            self._last_estimate_linear_factor = None
+        return cur_res
+
     def identify_bad_data(
         self,
         result: EstimateResult,
@@ -13729,7 +13874,11 @@ class HybridStateEstimator:
             leverage,
             is_pseudo=is_pseudo,
         )
-        from secore.se_math import unmask_pseudo_paired_gross_errors
+        z_vals_hyb = (
+            np.asarray(measurement_table.value, dtype=np.float64)
+            if (measurement_table is not None and int(measurement_table.value.size) == result.residual.size)
+            else None
+        )
         unmasked_pp = unmask_pseudo_paired_gross_errors(
             H_lev if locals().get("H_lev") is not None else result.H,
             result.residual,
@@ -13738,6 +13887,7 @@ class HybridStateEstimator:
             normalized,
             critical_mask,
             is_pseudo=is_pseudo,
+            z_values=z_vals_hyb,
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
         n_eff_nc = (
@@ -14968,24 +15118,17 @@ class HybridStateEstimator:
                 and getattr(cur_res, "_alm_skipped", False)
                 and (
                     cur_res.converged
-                    or (np.isfinite(cur_res.objective) and float(cur_res.max_correction) <= 1.0)
+                    or (np.isfinite(cur_res.objective) and float(cur_res.max_correction) <= 0.1)
                 )
             ):
-                alm_refined = self.estimate(
-                    measurements=base_measurements,
-                    x0=cur_res.x,
-                    verbose=verbose,
-                    _defer_observability=need_slice_finalize,
-                    _weight_override=masked_weights if need_slice_finalize else None,
-                    _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
-                    _skip_terminal_alm=False,
-                    _max_iter_cap=3,
+                eff_w_fin = masked_weights if need_slice_finalize else base_weights
+                cur_res = self._apply_hybrid_terminal_projection(
+                    cur_res,
+                    base_measurements,
+                    eff_w_fin,
+                    value_override=masked_values,
                 )
-                if alm_refined.converged or (not cur_res.converged and np.isfinite(alm_refined.objective)):
-                    alm_refined.iterations += int(cur_res.iterations)
-                    cur_res = alm_refined
+                cur_fac = None
             if not need_slice_finalize:
                 return cur_res, norm_arr
             keep_rows = np.flatnonzero(active_mask).astype(np.int64, copy=False)
