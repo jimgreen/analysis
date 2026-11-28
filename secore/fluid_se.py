@@ -398,10 +398,12 @@ class FluidStateEstimator:
 
             bad_rows = np.flatnonzero(~active_mask)
             self._prefiltered_count_fast = int(bad_rows.size)
+            self._prefilter_reason_counts: Dict[str, int] = {}
             if bad_rows.size == 0:
                 self.prefiltered_measurements = []
             elif bad_rows.size <= 2048:
                 prefiltered = []
+                rc_cnt: Dict[str, int] = {}
                 for r in bad_rows.tolist():
                     if not bool(dt_ok[r]):
                         reason = "foreign network measurement"
@@ -417,13 +419,40 @@ class FluidStateEstimator:
                         reason = "invalid"
                     else:
                         reason = "zero weight"
+                    rc_cnt[reason] = rc_cnt.get(reason, 0) + 1
                     m_obj = measurement_from_table_row(raw_table, r)
                     m_obj.valid = False
                     prefiltered.append((m_obj, reason))
                 self.prefiltered_measurements = prefiltered
+                self._prefilter_reason_counts = rc_cnt
             else:
-                # 超大规模下跳过数十万条无效行的对象物化，防止 prepare() 退化
+                # 超大规模下跳过数十万条无效行的对象物化，纯向量化汇总拦截原因分类字典
                 self.prefiltered_measurements = []
+                b_dt_ok = dt_ok[bad_rows]
+                b_dead = is_dead_or_inactive[bad_rows]
+                b_dpos = device_pos[bad_rows]
+                b_mt_ok = mt_ok[bad_rows]
+                b_pfr = np.asarray(pf_reasons, dtype=object)[bad_rows]
+                b_val = raw_valid[bad_rows]
+                reasons_arr = np.where(
+                    ~b_dt_ok,
+                    "foreign network measurement",
+                    np.where(
+                        b_dead,
+                        np.where(b_pfr != "", b_pfr, "dead_island"),
+                        np.where(
+                            b_dpos < 0,
+                            "unknown device",
+                            np.where(
+                                ~b_mt_ok,
+                                "unsupported measurement type",
+                                np.where(b_pfr != "", b_pfr, np.where(~b_val, "invalid", "zero weight")),
+                            ),
+                        ),
+                    ),
+                )
+                u_keys, u_cnts = np.unique(reasons_arr.astype(str), return_counts=True)
+                self._prefilter_reason_counts = {str(k): int(c) for k, c in zip(u_keys.tolist(), u_cnts.tolist())}
             self._rebuild_measurement_groups()
             return
 
@@ -3187,8 +3216,10 @@ class FluidStateEstimator:
         if (not self.params.flat_start) and (x0 is None) and x.size == self.state_count:
             x_flat_f = np.clip(self.initial_state(flat_start=True), state_lo, state_hi)
             fl_warm_diff = float(np.max(np.abs(x - x_flat_f) / np.maximum(state_scales, 1.0))) if x.size else 0.0
-            if fl_warm_diff > 0.25:
-                real_fm = (target_weight > 0.0) & (target_weight <= 1.0e5)
+            if fl_warm_diff > 0.20:
+                real_fm = (target_weight > 0.0) & (target_weight <= 1.0e7)
+                if table is not None and int(table.idx.size) == target_weight.size:
+                    real_fm &= (measurement_table_status_code(table) != MEAS_STATUS_PSEUDO)
                 if zi_plan_rows.size > 0:
                     v_zi_f = zi_plan_rows[(zi_plan_rows >= 0) & (zi_plan_rows < real_fm.size)]
                     real_fm[v_zi_f] = False
@@ -3203,10 +3234,17 @@ class FluidStateEstimator:
                         med_ff = float(np.median(wr_ff))
                         q75_wf = float(np.percentile(wr_wf, 75))
                         q75_ff = float(np.percentile(wr_ff, 75))
+                        q85_wf = float(np.percentile(wr_wf, 85))
+                        q85_ff = float(np.percentile(wr_ff, 85))
+                        k85_f = max(1, int(0.85 * wr_wf.size))
+                        trim_wf = float(np.mean(np.partition(wr_wf, k85_f - 1)[:k85_f] ** 2))
+                        trim_ff = float(np.mean(np.partition(wr_ff, k85_f - 1)[:k85_f] ** 2))
                         if (
                             not np.all(np.isfinite(rw_f[real_fm]))
                             or (med_wf > 1.5 * max(med_ff, 1.0) and med_wf > 3.5)
                             or (q75_wf > 2.0 * max(q75_ff, 1.5) and q75_wf > 7.0)
+                            or (q85_wf > 2.2 * max(q85_ff, 2.0) and q85_wf > 12.0)
+                            or (trim_wf > 3.5 * max(trim_ff, 2.0) and trim_wf > 25.0)
                         ):
                             x = x_flat_f
         zi_active_rows = zi_plan_rows[(zi_plan_rows >= 0) & (zi_plan_rows < weight.size) & (target_weight[zi_plan_rows] > 100.0)]
@@ -4542,7 +4580,7 @@ class FluidStateEstimator:
                     zi_init_rows = zi_init_rows[(zi_init_rows >= 0) & (zi_init_rows < res.residual.size)]
                     if zi_init_rows.size > 0 and float(np.max(np.abs(res.residual[zi_init_rows]))) > 0.1:
                         need_basin_check = True
-            if need_basin_check and not self.params.flat_start and self.state_count < 12000:
+            if need_basin_check and not self.params.flat_start:
                 flat_init_res = self.estimate(
                     x0=self.initial_state(flat_start=True),
                     observability=obs,
@@ -4559,7 +4597,14 @@ class FluidStateEstimator:
                 ):
                     res = flat_init_res
                     init_was_capped = bool(getattr(res, "_iter_capped", False))
-            if not res.converged and not init_was_capped and total_cap > 0 and self.state_count >= 64 and int(self.max_iter) >= 6:
+            need_huber_init = not res.converged and not init_was_capped
+            if (not need_huber_init) and init_was_capped and not res.converged and res.residual is not None:
+                real_h_chk = (cur_weight > 0.0) & (~is_protected)
+                if np.any(real_h_chk):
+                    wr_h_chk = np.sqrt(cur_weight[real_h_chk]) * np.abs(res.residual[real_h_chk])
+                    if float(np.median(wr_h_chk)) > 8.0 or float(np.percentile(wr_h_chk, 85)) > 35.0:
+                        need_huber_init = True
+            if need_huber_init and total_cap > 0 and self.state_count >= 64 and int(self.max_iter) >= 6:
                 hub_init_x = (
                     self.initial_state(flat_start=True)
                     if (not np.all(np.isfinite(res.x)))
@@ -4679,9 +4724,9 @@ class FluidStateEstimator:
                 if not safe_rows:
                     break
 
-                # 结构满秩前置拦截：中小规模执行精确二分图匹配，超大规模依赖列覆盖守卫 + 试算回滚避免每轮跑 12 万阶匹配
+                # 结构满秩前置拦截：O(nnz) 二分图最大匹配（5 万维仅需 ~0.1s），杜绝跳过前置校验后触发连续百轮折半回滚
                 trial_rows = list(safe_rows)
-                if self.state_count < 5000:
+                if self.state_count < 80000:
                     while trial_rows:
                         t_mask = active_mask.copy()
                         t_w = cur_weight.copy()

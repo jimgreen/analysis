@@ -317,3 +317,97 @@ def test_sublinear_sqrt_singularity_projection_avoids_reflection():
     assert final_err <= 1.0e-6
     assert abs(float(rp[3])) <= 1.0e-6
 
+
+def test_explicit_group_threshold_does_not_contaminate_calibrated_subbuckets():
+    """显式物理分组下，高权微流膨胀桶不得通过组兜底循环覆盖已满足样本数的正常权值桶阈值。"""
+    rng = np.random.default_rng(20261130)
+    # 同属物理量组 group=2 (流量)：
+    # 子桶 A (w=10.0, 60 条): 50 条正常背景 (~1.1) + 10 条真实粗差 (norm = 18 ~ 35)
+    # 子桶 B (w=1e5,  50 条): 微流未收敛膨胀态 (norm ~ 8000 ~ 15000)
+    # 子桶 C (w=0.2,   4 条): 样本不足 min_bucket_size=8 的稀疏桶 -> 应走组兜底
+    norm_a = np.concatenate([np.abs(rng.normal(0.0, 1.05, size=50)), rng.uniform(18.0, 35.0, size=10)])
+    w_a = np.full(60, 10.0, dtype=np.float64)
+    norm_b = rng.uniform(8000.0, 15000.0, size=50)
+    w_b = np.full(50, 1.0e5, dtype=np.float64)
+    norm_c = np.array([2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+    w_c = np.full(4, 0.2, dtype=np.float64)
+
+    norms = np.concatenate([norm_a, norm_b, norm_c])
+    weights = np.concatenate([w_a, w_b, w_c])
+    groups = np.full(norms.size, 2, dtype=np.int64)
+
+    scalar_thr, row_thr = compute_adaptive_bad_threshold(
+        3.0,
+        norms.size,
+        normalized=norms,
+        weights=weights,
+        group_ids=groups,
+        min_bucket_size=8,
+    )
+    assert row_thr is not None
+    # 子桶 A 已独立满额校准，其阈值必须保持在合理标度 (< 8.0)，10 条真实粗差必须 100% 检出！
+    assert float(np.max(row_thr[:60])) < 8.0
+    assert int(np.count_nonzero(norms[50:60] > row_thr[50:60])) == 10
+    # 子桶 B 自身膨胀，阈值应上浮以抑制误删；稀疏子桶 C (<8) 走组兜底上浮
+    assert float(np.min(row_thr[60:110])) > 1000.0
+    assert float(np.min(row_thr[110:])) > scalar_thr
+
+
+def test_incremental_alm_projection_immune_to_huge_background_objective():
+    """当非等式量测背景目标高达 >1e11 时，逐元素增量拉格朗日判据仍能消除大数吃小数并精确闭合守恒。"""
+    # row 0: 高背景常数残差 r=1e4, w=5e4 -> J_bg = 5e12 (双精度 ulp ~ 1e-3)
+    # row 1, 2: x0, x1 轻先验
+    # row 3: 零注入守恒 10*(x0 - x1) = 0
+    z_target = np.array([1.0e4, 5.0, 4.98, 0.0], dtype=np.float64)
+    w_base = np.array([5.0e4, 1.0, 1.0, 100.0], dtype=np.float64)
+    eq_rows = np.array([3], dtype=np.intp)
+
+    def _eval_fn(xv: np.ndarray):
+        ze = np.array([0.0, xv[0], xv[1], 10.0 * (xv[0] - xv[1])], dtype=np.float64)
+        return ze, z_target - ze
+
+    def _jac_fn(_xv: np.ndarray):
+        data = np.array([1.0, 1.0, 10.0, -10.0], dtype=np.float64)
+        rows = np.array([1, 2, 3, 3], dtype=np.int32)
+        cols = np.array([0, 1, 0, 1], dtype=np.int32)
+        return csr_matrix((data, (rows, cols)), shape=(4, 2))
+
+    x0 = np.array([5.0, 4.98], dtype=np.float64)
+    ze0, r0 = _eval_fn(x0)
+    _xp, _zep, rp, did_up, final_err = run_equilibrated_alm_manifold_projection(
+        x0,
+        ze0,
+        r0,
+        w_base,
+        eq_rows,
+        evaluate_fn=_eval_fn,
+        jacobian_fn=_jac_fn,
+        tol_eq=1.0e-7,
+        gamma=5.0e3,
+    )
+    assert did_up is True
+    assert final_err <= 1.0e-7
+    assert abs(float(rp[3])) <= 1.0e-7
+
+
+def test_inexact_bdr_stop_supports_per_unit_high_weights():
+    """电力标幺制下真实电压测点权重达 2e7 (> 1e7) 时，非精确牛顿早停仍能正常识别强粗差信噪比。"""
+    rng = np.random.default_rng(99)
+    w = np.full(200, 2.0e7, dtype=np.float64)
+    r = rng.normal(0.0, 2.0e-4, size=200)  # sqrt(2e7)*2e-4 ~ 0.89
+    r[5] = 0.015  # sqrt(2e7)*0.015 ~ 67.1 >> 7.5 * sigma_bg
+    assert (
+        check_inexact_bdr_newton_stop(
+            14,
+            4.0e-3,
+            8.0e-4,
+            5.0e-4,
+            4500.0,
+            r,
+            w,
+            base_threshold=3.0,
+        )
+        is True
+    )
+
+

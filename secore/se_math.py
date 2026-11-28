@@ -3429,26 +3429,31 @@ def compute_adaptive_bad_threshold(
     per_row_thr: Optional[np.ndarray] = None
     min_b = max(8, int(min_bucket_size)) if has_explicit_groups else max(10, int(min_bucket_size))
     inflate_gate = 1.35 if has_explicit_groups else 1.15
+    calibrated_mask = np.zeros(norm_arr.size, dtype=bool)
     for b_val in valid_buckets.tolist():
         bm = valid & (buckets == int(b_val))
         if int(np.count_nonzero(bm)) < min_b:
             continue
+        calibrated_mask |= bm
         scale_b = robust_half_normal_scale(norm_arr[bm])
         if scale_b > inflate_gate:
             if per_row_thr is None:
                 per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
             per_row_thr[bm] = max(tau_scale, tau_scale * scale_b)
-    # 若显式分组下某物理量组因样本分散在多个权重档导致单档不足 min_b，按纯物理量组 g_arr 兜底校准
+    # 若显式分组下某物理量组因样本分散在多个权重档导致部分稀疏子桶不足 min_b，仅对未达标稀疏子桶按组尺度兜底校准
     if has_explicit_groups:
-        for g_val in np.unique(g_arr[valid]).tolist():
-            gm = valid & (g_arr == int(g_val))
-            if int(np.count_nonzero(gm)) < min_b:
-                continue
-            scale_g = robust_half_normal_scale(norm_arr[gm])
-            if scale_g > inflate_gate:
-                if per_row_thr is None:
-                    per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                per_row_thr[gm] = np.maximum(per_row_thr[gm], tau_scale * scale_g)
+        uncalibrated_valid = valid & (~calibrated_mask)
+        if np.any(uncalibrated_valid):
+            for g_val in np.unique(g_arr[uncalibrated_valid]).tolist():
+                gm_all = valid & (g_arr == int(g_val))
+                gm_sparse = uncalibrated_valid & (g_arr == int(g_val))
+                if int(np.count_nonzero(gm_all)) < min_b or not np.any(gm_sparse):
+                    continue
+                scale_g = robust_half_normal_scale(norm_arr[gm_all])
+                if scale_g > inflate_gate:
+                    if per_row_thr is None:
+                        per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
+                    per_row_thr[gm_sparse] = np.maximum(per_row_thr[gm_sparse], tau_scale * scale_g)
     return tau_scale, per_row_thr
 
 
@@ -7110,7 +7115,7 @@ def compute_equilibrated_alm_weights(
 
     non_eq_mask = np.ones(m, dtype=bool)
     non_eq_mask[eq_idx] = False
-    real_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & (w_base <= 1.0e7)
+    real_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & (w_base <= 1.0e9)
     w_real_vec = np.where(real_mask, w_base, 0.0)
 
     H_pu_sq = H_pu.power(2)
@@ -7381,6 +7386,15 @@ def run_equilibrated_alm_manifold_projection(
                 if float(np.max(np.abs(dx) / s_x)) < 1.0e-15:
                     break
 
+                def _alm_obj_delta(cand_rs_vec: np.ndarray) -> float:
+                    """逐元素平方差精确增量 sum_i w_i * (r_cand - r_cur) * (r_cand + r_cur)，消除超大背景常数双精度吞没。"""
+                    diff_r = cand_rs_vec - res_s
+                    sum_r = cand_rs_vec + res_s
+                    return float(np.dot(w_alm, diff_r * sum_r))
+
+                eq_norm_ref = float(np.dot(w_alm[eq_idx], res_s[eq_idx] * res_s[eq_idx]))
+                delta_tol = max(1.0e-12, 1.0e-11 * max(eq_norm_ref, 1.0))
+                cur_eq_inf = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
                 step_a = 1.0
                 step_accepted = False
                 for _ls in range(14):
@@ -7395,10 +7409,11 @@ def run_equilibrated_alm_manifold_projection(
                         continue
                     cand_rs = cand_res.copy()
                     cand_rs[eq_idx] += lam_shift
-                    cand_obj_s = float(np.dot(w_alm, cand_rs * cand_rs))
-                    if np.isfinite(cand_obj_s) and cand_obj_s <= obj_s * (1.0 + 1.0e-11) + 1.0e-12:
-                        # 次线性幂律奇点（如 q ~ sign(dp)*|dp|^0.5）跨零点时满步易产生对称过冲反射，探测半步择优
-                        if _ls == 0 and cand_obj_s > 0.25 * obj_s:
+                    d_obj = _alm_obj_delta(cand_rs)
+                    if np.isfinite(d_obj) and d_obj <= delta_tol:
+                        cand_eq_inf = float(np.max(np.abs(cand_res[eq_idx]) / s_eq))
+                        # 次线性幂律奇点（如 q ~ sign(dp)*|dp|^0.5）跨零点时大步易产生过冲反射，在前三档步长探测半步择优
+                        if _ls <= 2 and (d_obj > -0.75 * max(eq_norm_ref, 1.0e-12) or cand_eq_inf >= cur_eq_inf):
                             for half_f in (0.5, 0.25):
                                 raw_h = x_cur + (step_a * half_f) * dx
                                 hx = clip_bounds_fn(x_cur, raw_h) if clip_bounds_fn is not None else raw_h
@@ -7409,9 +7424,13 @@ def run_equilibrated_alm_manifold_projection(
                                     continue
                                 h_rs = h_res.copy()
                                 h_rs[eq_idx] += lam_shift
-                                h_obj_s = float(np.dot(w_alm, h_rs * h_rs))
-                                if np.isfinite(h_obj_s) and h_obj_s < cand_obj_s * 0.90:
-                                    cand_x, cand_ze, cand_res, cand_obj_s = hx, h_ze, h_res, h_obj_s
+                                h_d_obj = _alm_obj_delta(h_rs)
+                                h_eq_inf = float(np.max(np.abs(h_res[eq_idx]) / s_eq))
+                                if np.isfinite(h_d_obj) and (
+                                    h_d_obj < d_obj - max(1.0e-12, 0.05 * abs(d_obj))
+                                    or (h_d_obj <= delta_tol and h_eq_inf < cand_eq_inf * 0.85)
+                                ):
+                                    cand_x, cand_ze, cand_res, d_obj, cand_eq_inf = hx, h_ze, h_res, h_d_obj, h_eq_inf
                                 else:
                                     break
                         x_cur = cand_x
@@ -7494,7 +7513,7 @@ def check_inexact_bdr_newton_stop(
     r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
     if w.size == 0 or w.size != r.size:
         return False
-    real_m = np.isfinite(w) & np.isfinite(r) & (w > 0.5) & (w <= 1.0e7)
+    real_m = np.isfinite(w) & np.isfinite(r) & (w > 0.5) & (w <= 1.0e9)
     if non_protected_mask is not None and np.asarray(non_protected_mask).size == w.size:
         real_m &= np.asarray(non_protected_mask, dtype=bool).ravel()
     if int(np.count_nonzero(real_m)) < 150:

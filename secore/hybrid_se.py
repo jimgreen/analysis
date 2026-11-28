@@ -4758,7 +4758,7 @@ class HybridStateEstimator:
                 )
                 me_real_bdr_m = (
                     (target_me_weight > 0.5)
-                    & (target_me_weight <= 1.0e7)
+                    & (target_me_weight <= 1.0e9)
                     & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
                     & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
                 )
@@ -12108,9 +12108,13 @@ class HybridStateEstimator:
                     self._measurement_residual(z, z_est, measurements, out=residual)
                     self.evaluate(x_flat_h, measurements, out=cand_z_est)
                     self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
-                    real_hm = (weight > 0.0) & (weight < 5000.0)
-                    if not np.any(real_hm):
-                        real_hm = (weight > 0.0) & (weight <= 1.0e6)
+                    hyb_tbl_init = self._measurement_table(measurements)
+                    hyb_prot_init = (
+                        measurement_table_bad_data_protected_mask(hyb_tbl_init)
+                        if (hyb_tbl_init is not None and int(hyb_tbl_init.idx.size) == weight.size)
+                        else (weight >= 1.0e8)
+                    )
+                    real_hm = (~hyb_prot_init) & (weight > 0.0)
                     if np.any(real_hm):
                         w_hm = weight[real_hm]
                         obj_hw = float(np.dot(w_hm, residual[real_hm] * residual[real_hm]))
@@ -14679,9 +14683,9 @@ class HybridStateEstimator:
             if chk_hyb_warm:
                 x_flat_hyb0 = self.initial_state(flat=True)
                 real_hyb_m = (
-                    (~base_is_pseudo) & (base_weights > 0.0) & (base_weights < 5000.0)
+                    (~base_is_pseudo) & (base_weights > 0.0)
                     if base_is_pseudo is not None
-                    else (base_weights > 0.0) & (base_weights < 5000.0)
+                    else (base_weights > 0.0) & (base_weights < 1.0e8)
                 )
                 if np.any(real_hyb_m):
                     z_hyb0 = (
@@ -14759,9 +14763,29 @@ class HybridStateEstimator:
                 result = flat_init_res
                 x0 = x_flat_init.copy()
         huber_warmup_items: Optional[List[BadDataItem]] = None
+        hyb_severe_init_state = False
+        if (not result.converged) and self.n_state >= 8000 and result.x is not None and result.x.size == x0.size:
+            hyb_x0_already_flat = bool(self.flat_start) or np.allclose(
+                x0, self.initial_state(flat=True), atol=1e-12, rtol=0.0
+            )
+            v_chk_h = np.asarray(getattr(self, "voltage_cols", np.asarray([], dtype=np.int32)), dtype=np.intp)
+            raw_th_h = np.asarray(getattr(self, "ac_theta_state_col", np.asarray([], dtype=np.int32)), dtype=np.int32)
+            a_chk_h = raw_th_h[raw_th_h >= 0].astype(np.intp, copy=False) if raw_th_h.size else np.empty(0, dtype=np.intp)
+            if not np.all(np.isfinite(result.x)):
+                hyb_severe_init_state = True
+            elif not hyb_x0_already_flat:
+                if v_chk_h.size and (
+                    float(result.x[v_chk_h].min()) <= float(self.voltage_min) + 0.08
+                    or float(result.x[v_chk_h].max()) >= float(self.voltage_max) - 0.08
+                ):
+                    hyb_severe_init_state = True
+                if (not hyb_severe_init_state) and a_chk_h.size and float(np.max(np.abs(result.x[a_chk_h]))) >= 0.45:
+                    hyb_severe_init_state = True
+            elif a_chk_h.size and float(np.max(np.abs(result.x[a_chk_h]))) >= 1.20:
+                hyb_severe_init_state = True
         if (
             not result.converged
-            and not bool(getattr(result, "_coarse_stopped", False))
+            and (not bool(getattr(result, "_coarse_stopped", False)) or hyb_severe_init_state)
             and max_remove > 0
             and int(self.max_iter) >= 5
             and n_base > 0
@@ -14843,7 +14867,7 @@ class HybridStateEstimator:
                                 x0 = warm_res.x.copy()
                     elif hub_healthy:
                         x0 = x_hub.copy()
-                    if (hub_healthy or self.n_state >= 2000) and not result.converged and not bool(getattr(result, "_coarse_stopped", False)) and cand_h.size:
+                    if (hub_healthy or self.n_state >= 2000) and not result.converged and (not bool(getattr(result, "_coarse_stopped", False)) or hyb_severe_init_state) and cand_h.size:
                         eff_cand_h = (
                             cand_h
                             if hub_healthy
@@ -14876,6 +14900,7 @@ class HybridStateEstimator:
                             result.x = x_hub.copy()
                             result.z_est = z_hub.copy()
                             result.residual = r_hub.copy()
+                            result._coarse_stopped = False
         shared_runtime = getattr(self, "_last_estimate_aat_runtime", None)
         shared_aat_solver = shared_runtime[0] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
         shared_aat_plan = shared_runtime[1] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
@@ -16157,7 +16182,7 @@ class HybridStateEstimator:
                                         and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
                                     )
                                 )
-                                else None
+                                else (min(int(self.max_iter), 36) if self.n_state >= 8000 else None)
                             )
                             trial_result = self.estimate(
                                 measurements=base_measurements,
@@ -16285,6 +16310,7 @@ class HybridStateEstimator:
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
+                single_hyb_iter_cap = min(int(self.max_iter), 32) if self.n_state >= 8000 else None
                 trial_result = self.estimate(
                     measurements=base_measurements,
                     x0=trial_x0,
@@ -16301,16 +16327,24 @@ class HybridStateEstimator:
                     _woodbury_u_cache=anchor_u_cache,
                     _hint_lm_damping=0.0 if trial_sanitized else float(getattr(result, "_final_lm_damping", 0.0)),
                     _skip_terminal_alm=True,
+                    _max_iter_cap=single_hyb_iter_cap,
                 )
                 trial_obs = getattr(trial_result, "observability", None)
                 trial_coarse_stopped = bool(getattr(trial_result, "_coarse_stopped", False))
+                trial_iter_capped = bool(getattr(trial_result, "_iter_capped", False))
                 prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                 cur_obj = float(trial_result.objective) if np.isfinite(trial_result.objective) else float("inf")
+                single_capped_ok = (
+                    trial_iter_capped
+                    and np.isfinite(cur_obj)
+                    and (cur_obj <= prev_obj * 1.01 + 1e-6)
+                    and float(getattr(trial_result, "max_correction", float("inf"))) <= 5e-2
+                )
                 single_conv_rejected = (
-                    (not trial_result.converged and not trial_coarse_stopped)
+                    (not trial_result.converged and not trial_coarse_stopped and not single_capped_ok)
                     if result.converged
                     else (
-                        (not trial_result.converged and not trial_coarse_stopped)
+                        (not trial_result.converged and not trial_coarse_stopped and not single_capped_ok)
                         and (not _unconv_obj_improved(prev_obj, cur_obj))
                     )
                 )
@@ -16327,10 +16361,11 @@ class HybridStateEstimator:
                     if single_rejects >= 12:
                         break
                     continue
-                if trial_result.converged or trial_coarse_stopped:
+                if trial_result.converged or trial_coarse_stopped or trial_iter_capped:
                     unconverged_stall_rounds = 0
-                    unconverged_total_rounds = 0
-                    if trial_result.converged and _can_warm_start_from(trial_result):
+                    if trial_result.converged or trial_coarse_stopped:
+                        unconverged_total_rounds = 0
+                    if (trial_result.converged or trial_iter_capped) and _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 else:
                     unconverged_total_rounds += 1
@@ -16350,7 +16385,7 @@ class HybridStateEstimator:
                     prev_x,
                     prev_H,
                     prev_weights,
-                    trial_coarse_stopped,
+                    trial_coarse_stopped or trial_iter_capped,
                     wb_used_anc,
                     wb_rows,
                 )

@@ -6614,9 +6614,13 @@ class DCStateEstimator:
                     self._measurement_residual(z, z_est, measurement_plan_tables, out=residual)
                     self.evaluate(x_flat_dc, measurement_plan_tables, out=cand_z_est)
                     self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
-                    real_dcm = (weight > 0.0) & (weight < 5000.0)
-                    if not np.any(real_dcm):
-                        real_dcm = (weight > 0.0) & (weight <= 1.0e6)
+                    dc_tbl_init = self._common_measurement_plan_table(measurement_plan_tables).table
+                    dc_prot_init = (
+                        measurement_table_bad_data_protected_mask(dc_tbl_init)
+                        if (dc_tbl_init is not None and int(dc_tbl_init.idx.size) == weight.size)
+                        else (weight >= 1.0e8)
+                    )
+                    real_dcm = (~dc_prot_init) & (weight > 0.0)
                     if np.any(real_dcm):
                         w_dcm = weight[real_dcm]
                         obj_dw = float(np.dot(w_dcm, residual[real_dcm] * residual[real_dcm]))
