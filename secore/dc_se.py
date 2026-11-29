@@ -100,6 +100,7 @@ from algorithm_parameters import (
     resolve_auto_extreme_bad_data_caps,
     resolve_bad_data_limits,
     resolve_effective_pseudo_cap,
+    resolve_severe_bad_data_burst_caps,
 )
 from paths import measurement_file, model_file
 from secore.se_math import (
@@ -1115,6 +1116,12 @@ class DCStateEstimator:
         self._active_normal_pattern = None
         self._active_normal_assembly_plan = None
         self._active_lower_normal_plan = None
+        raw_tbl_dc0 = getattr(self.measurements, "table", None)
+        self._raw_input_max_idx = (
+            int(np.max(raw_tbl_dc0.idx))
+            if (raw_tbl_dc0 is not None and int(np.asarray(raw_tbl_dc0.idx).size) > 0)
+            else 0
+        )
         if prepare_active_measurements:
             stage_start = time.perf_counter()
             self._add_pseudo_power_measurements()
@@ -6599,11 +6606,11 @@ class DCStateEstimator:
             return max_dv > (0.35 if strict_step else 0.80)
 
         def _dc_state_out_of_bounds(state_vec: np.ndarray) -> bool:
-            """检查直流节点电压标幺值是否超出物理允许范围。"""
+            """检查直流节点电压标幺值是否超出物理允许范围（辅助开关电流不设硬墙以免阻塞零注入功率导流）。"""
+            if not np.all(np.isfinite(state_vec)):
+                return True
             if self.n_voltage > 0:
                 v_part = state_vec[: self.n_voltage]
-                if not np.all(np.isfinite(v_part)):
-                    return True
                 if float(v_part.min()) < v_min_bound or float(v_part.max()) > v_max_bound:
                     return True
             return False
@@ -7121,8 +7128,14 @@ class DCStateEstimator:
                 if (self.n_voltage > 0 and dx.size >= self.n_voltage and np.all(np.isfinite(dx[: self.n_voltage])))
                 else 0.0
             )
-            # 电压步长安全信赖域：避免病态一步将节点直接拍扁至 voltage_floor 落入非物理下支
+            # 电压与辅助开关电流/功率步长安全信赖域：避免病态单步拍扁电压或引发双线性 V*I_sw 过冲振荡
             step_scale = min(1.0, 0.35 / max_v_dx) if max_v_dx > 0.35 else 1.0
+            if self.n_state > self.n_voltage and dx.size > self.n_voltage:
+                aux_dx_slice = dx[self.n_voltage :]
+                if np.all(np.isfinite(aux_dx_slice)):
+                    max_aux_dx = float(np.max(np.abs(aux_dx_slice)))
+                    if max_aux_dx > 12.0:
+                        step_scale = min(step_scale, 12.0 / max_aux_dx)
             base_step_scale = step_scale
             accepted_step = None
             used_boundary_proj = False
@@ -7446,12 +7459,20 @@ class DCStateEstimator:
             elif max_correction >= 1e-3:
                 curv_stagnation_streak = 0
                 curv_stagnation_best_g = np.inf
-            # 支柱 3：统一 Projected KKT 一阶最优性早停（循环内外采用同一准则）
-            damped_obj_tol = max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
+            # 支柱 3：统一 Projected KKT 一阶最优性早停（循环内外采用同一准则，核心电压与辅助开关状态标度解耦）
+            v_end_bk = min(int(self.n_voltage), int(dx.size))
+            v_max_dx_bk = float(np.max(np.abs(dx[:v_end_bk]))) if v_end_bk > 0 else max_correction
+            aux_rel_dx_bk = (
+                float(np.max(np.abs(dx[v_end_bk:]) / np.maximum(np.abs(x[v_end_bk:]), 1.0)))
+                if dx.size > v_end_bk
+                else 0.0
+            )
+            damped_obj_tol = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
             if (
                 not damped_kkt_stagnation_ok
                 and not used_frozen_step
-                and max_correction <= 2e-2
+                and v_max_dx_bk <= 2e-2
+                and aux_rel_dx_bk <= 0.1
                 and objective_change <= damped_obj_tol
                 and rhs is not None
                 and rhs.size == x.size
@@ -7467,12 +7488,15 @@ class DCStateEstimator:
                     elif gain is not None:
                         diag_g_bk = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                     if diag_g_bk is not None and diag_g_bk.size == rhs.size:
-                        v_end_bk = min(int(self.n_voltage), int(rhs.size))
                         core_cols_bk = np.arange(v_end_bk, dtype=np.intp) if v_end_bk > 0 else None
                         v_g_bk, _ = projected_box_kkt_residual(
                             x, rhs, diag_g_bk, v_cols_box, float(v_min_bound), float(v_max_bound), core_cols=core_cols_bk
                         )
-                        if v_g_bk <= max(1e-4, 100.0 * self.tol):
+                        scaled_aux_ok = True
+                        if rhs.size > v_end_bk:
+                            scaled_aux_g = float(np.max(np.abs(rhs[v_end_bk:]) / np.maximum(diag_g_bk[v_end_bk:], 1.0)))
+                            scaled_aux_ok = scaled_aux_g <= max(5e-3, 5000.0 * self.tol)
+                        if v_g_bk <= max(1e-4, 100.0 * self.tol) and scaled_aux_ok:
                             damped_kkt_stagnation_ok = True
             else:
                 box_kkt_stagnation_streak = 0
@@ -7923,7 +7947,7 @@ class DCStateEstimator:
                 "bad-data identification",
             )
         weights = np.asarray(measurement_table.weight, dtype=np.float64)
-        is_pseudo = measurement_table_bad_data_protected_mask(measurement_table)
+        is_pseudo = self._bad_data_protected_mask(measurement_table)
         base_threshold = float(self.params.bad_threshold if threshold is None else threshold)
         n_eff_init = int(np.count_nonzero((~is_pseudo) & (weights > 0.0)))
         eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
@@ -8032,6 +8056,7 @@ class DCStateEstimator:
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
             normalized=normalized,
             weights=weights,
+            residual=result.residual,
             active_mask=(weights > 0.0),
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
@@ -8233,6 +8258,17 @@ class DCStateEstimator:
         finally:
             self._bdr_iter_accum = prev_acc
 
+    def _bad_data_protected_mask(self, table: MeasurementTable) -> np.ndarray:
+        """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
+        prot = measurement_table_bad_data_protected_mask(table)
+        max_raw = int(getattr(self, "_raw_input_max_idx", 0))
+        idx_arr = np.asarray(table.idx, dtype=np.int64)
+        if idx_arr.size == prot.size:
+            st_arr = measurement_table_status_code(table)
+            if st_arr.size == prot.size:
+                prot = prot | ((st_arr == MEAS_STATUS_PSEUDO) & (idx_arr > max_raw))
+        return prot
+
     def _estimate_with_bad_data_removal_impl(
         self,
         threshold: Optional[float] = None,
@@ -8245,7 +8281,7 @@ class DCStateEstimator:
         base_table = self._common_measurement_plan_table(base_plan_tables).table
         base_weights = np.asarray(base_table.weight, dtype=np.float64)
         effective_base_weights = base_weights.copy()
-        base_is_pseudo = measurement_table_bad_data_protected_mask(base_table)
+        base_is_pseudo = self._bad_data_protected_mask(base_table)
         n_base = int(base_weights.size)
         n_real_meas = int(np.count_nonzero((~base_is_pseudo) & (base_weights > 0.0)))
         base_elec_groups = build_electric_measurement_group_ids(
@@ -8286,6 +8322,7 @@ class DCStateEstimator:
                 int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
                 normalized=lb_vec,
                 weights=w_cur,
+                residual=res_obj.residual,
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
                 group_ids=base_elec_groups,
@@ -8321,6 +8358,13 @@ class DCStateEstimator:
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
         )
         ext_max_remove, ext_max_per_round = resolve_adaptive_bad_data_caps(
+            _meas_cap_base,
+            max_remove=_raw_max_remove,
+            max_remove_per_round=_raw_max_per_round,
+            param_max_remove=self.params.max_remove,
+            param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+        )
+        burst_max_remove, burst_max_per_round = resolve_severe_bad_data_burst_caps(
             _meas_cap_base,
             max_remove=_raw_max_remove,
             max_remove_per_round=_raw_max_per_round,
@@ -8800,10 +8844,12 @@ class DCStateEstimator:
                 vp = xv[: self.n_voltage]
                 if float(vp.min()) < float(self.voltage_min) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
                     return False
+            if xv.size > self.n_voltage and float(np.max(np.abs(xv[self.n_voltage :]))) > 20.0:
+                return False
             return True
 
         def _warm_start_x0(res_obj: EstimateResult, fallback_x0: np.ndarray) -> Tuple[np.ndarray, bool]:
-            """构造直流删坏后重算初值：若存在贴墙电压节点则仅将贴墙节点复位为标称 1.0，跳出低电压下支盆地。"""
+            """构造直流删坏后重算初值：若存在贴墙电压或逃逸闭合开关状态则局部复位，跳出病态盆地。"""
             if _can_warm_start_from(res_obj):
                 return res_obj.x, False
             xv = res_obj.x
@@ -8817,6 +8863,7 @@ class DCStateEstimator:
             is_capped = bool(getattr(res_obj, "_iter_capped", False))
             if not res_obj.converged and not is_capped and not (float(res_obj.max_correction) < 1e-2):
                 return fallback_x0, True
+            clean_x: Optional[np.ndarray] = None
             if self.n_voltage > 0:
                 vp = xv[: self.n_voltage]
                 pin_mask = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
@@ -8824,11 +8871,18 @@ class DCStateEstimator:
                     clean_x = xv.copy()
                     v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
                     clean_x[: self.n_voltage][pin_mask] = v_nom
-                    return clean_x, True
+            if xv.size > self.n_voltage and xv.size == fallback_x0.size:
+                esc_m = np.abs(xv[self.n_voltage :]) > 20.0
+                if np.any(esc_m):
+                    if clean_x is None:
+                        clean_x = xv.copy()
+                    clean_x[self.n_voltage :][esc_m] = fallback_x0[self.n_voltage :][esc_m]
+            if clean_x is not None:
+                return clean_x, True
             return fallback_x0, True
 
         def _try_dc_boundary_node_rescue_once() -> bool:
-            """当直流常规坏数据剔除结束仍未收敛且存在贴边盲节点时，对其自身电压伪量测局部抬升权重（×10，上限 10.0）重算。"""
+            """当直流常规坏数据剔除结束仍未收敛且存在贴边节点或逃逸开关列时，先剔除关联强功率粗差再局部提权自救。"""
             nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
             nonlocal need_slice_finalize, weight_boosted, masked_values
             nonlocal unconverged_stall_rounds, unconverged_total_rounds
@@ -8842,9 +8896,15 @@ class DCStateEstimator:
             ):
                 return False
             vx = result.x[: self.n_voltage]
-            ext_cols = np.flatnonzero(
+            ext_v_cols = np.flatnonzero(
                 (vx <= float(self.voltage_min) + 0.02) | (vx >= float(self.voltage_max) - 0.02)
             ).tolist()
+            esc_aux_cols = (
+                (np.flatnonzero(np.abs(result.x[self.n_voltage :]) > 20.0) + self.n_voltage).tolist()
+                if (result.x is not None and result.x.size > self.n_voltage)
+                else []
+            )
+            ext_cols = ext_v_cols + esc_aux_cols
             if not ext_cols:
                 return False
             if (
@@ -8854,13 +8914,98 @@ class DCStateEstimator:
                 and np.isfinite(float(result.objective))
             ):
                 rescue_x0 = result.x.copy()
-                rescue_x0[ext_cols] = 1.0
+                if ext_v_cols:
+                    rescue_x0[ext_v_cols] = 1.0
+                if esc_aux_cols:
+                    rescue_x0[esc_aux_cols] = x0[esc_aux_cols]
             else:
                 rescue_x0 = x0
+            H_csr = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
             H_csc = result.H.tocsc()
             mt_arr = np.asarray(base_table.meas_type_code, dtype=np.int16)
             st_arr = measurement_table_status_code(base_table)
             val_arr = np.asarray(base_table.value, dtype=np.float64)
+            if result.residual is not None and len(removed) < burst_max_remove:
+                col_deg_dc = compute_active_column_degrees(H_csr, active_mask, masked_weights)
+                cand_dc_map: Dict[int, Tuple[float, int]] = {}
+                for c_ext in ext_cols:
+                    for r in H_csc.indices[H_csc.indptr[c_ext] : H_csc.indptr[c_ext + 1]]:
+                        r_i = int(r)
+                        if (
+                            not active_mask[r_i]
+                            or bool(base_is_pseudo[r_i])
+                            or int(mt_arr[r_i]) in VOLTAGE_PSEUDO_MEAS_TYPE_CODES
+                        ):
+                            continue
+                        w_r = float(masked_weights[r_i])
+                        if w_r <= 1e-3:
+                            continue
+                        wr_val = abs(float(result.residual[r_i])) * math.sqrt(w_r)
+                        if wr_val > max(float(threshold), 3.0) or abs(float(val_arr[r_i])) > 5.0:
+                            score_dc = max(wr_val, abs(float(val_arr[r_i])))
+                            meas_dc = measurement_from_table_row(base_table, r_i)
+                            if (int(meas_dc.idx), str(meas_dc.name)) not in protected_keys:
+                                prev_dc = cand_dc_map.get(r_i)
+                                if prev_dc is None or score_dc > prev_dc[0]:
+                                    cand_dc_map[r_i] = (score_dc, r_i)
+                if cand_dc_map:
+                    prev_dc_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
+                    for _, r_i in sorted(cand_dc_map.values(), key=lambda t: t[0], reverse=True)[:4]:
+                        if int(np.count_nonzero(active_mask)) - 1 < self.n_state:
+                            continue
+                        safe_dc, _ = filter_batch_preserving_column_coverage(H_csr, [r_i], col_deg_dc)
+                        if not safe_dc:
+                            continue
+                        meas_dc = measurement_from_table_row(base_table, r_i)
+                        masked_weights[r_i] = 0.0
+                        active_mask[r_i] = False
+                        trial_dc_res = self.estimate(
+                            base_plan_tables,
+                            x0=rescue_x0,
+                            verbose=verbose,
+                            _defer_observability=True,
+                            _weight_override=masked_weights,
+                            _value_override=masked_values,
+                            _shared_aat_solver=shared_aat_solver,
+                            _shared_aat_plan=shared_aat_plan,
+                            _max_iter_cap=min(int(self.max_iter), 25),
+                        )
+                        t_obj = float(trial_dc_res.objective) if np.isfinite(trial_dc_res.objective) else float("inf")
+                        if _removal_causes_singularity(trial_dc_res, result) or (
+                            (not trial_dc_res.converged) and not (np.isfinite(t_obj) and t_obj < 0.9 * prev_dc_obj)
+                        ):
+                            masked_weights[r_i] = effective_base_weights[r_i]
+                            active_mask[r_i] = True
+                            protected_keys.add((int(meas_dc.idx), str(meas_dc.name)))
+                            continue
+                        w_i = float(effective_base_weights[r_i])
+                        r_val = float(result.residual[r_i])
+                        removed.append(
+                            BadDataItem(
+                                measurement=meas_dc,
+                                residual=r_val,
+                                normalized_residual=float(abs(r_val) * math.sqrt(max(w_i, 0.0))),
+                                estimated_value=float(result.z_est[r_i]),
+                                measured_value=float(val_arr[r_i]),
+                                row_pos=r_i,
+                            )
+                        )
+                        need_slice_finalize = True
+                        result = trial_dc_res
+                        fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
+                        cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
+                        cur_leverage = None
+                        _reset_anchor(result, cur_factor, None)
+                        bad_items = []
+                        normalized = None
+                        full_normalized_valid = False
+                        unconverged_stall_rounds = 0
+                        if result.converged:
+                            unconverged_total_rounds = 0
+                        return True
+            ext_cols = ext_v_cols
+            if not ext_cols:
+                return False
             v_lo_phys = float(self.voltage_min)
             v_hi_phys = float(self.voltage_max)
             boosted = False
@@ -8918,6 +9063,7 @@ class DCStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _max_iter_cap=min(int(self.max_iter), 25),
             )
             result = trial_res
             fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
@@ -8928,7 +9074,8 @@ class DCStateEstimator:
             normalized = None
             full_normalized_valid = False
             unconverged_stall_rounds = 0
-            unconverged_total_rounds = 0
+            if result.converged:
+                unconverged_total_rounds = 0
             return True
 
         def _try_dc_boundary_node_rescue() -> bool:
@@ -9003,7 +9150,7 @@ class DCStateEstimator:
             return [pair[1] for pair in chosen]
 
         while True:
-            if len(removed) >= ext_max_remove:
+            if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                     rescue_rounds += 1
                     continue
@@ -9086,6 +9233,7 @@ class DCStateEstimator:
                     break
 
             extreme_only_mode = len(removed) >= max_remove
+            severe_burst_only_dc = len(removed) >= ext_max_remove
             if extreme_only_mode:
                 cur_dc_ext_floor = compute_robust_outlier_norm_floor(
                     result.residual,
@@ -9094,15 +9242,12 @@ class DCStateEstimator:
                     protected_mask=base_is_pseudo,
                     n_state=self.n_state,
                 )
+                if severe_burst_only_dc:
+                    cur_dc_ext_floor = max(cur_dc_ext_floor, 10.0, 2.5 * float(threshold))
                 candidates = [
                     it
                     for it in candidates
-                    if float(it.normalized_residual)
-                    >= (
-                        min(cur_dc_ext_floor, max(float(threshold) * 1.35, 1.2 * float(cur_row_thr[int(it.row_pos)])))
-                        if (cur_row_thr is not None and 0 <= int(getattr(it, "row_pos", -1)) < cur_row_thr.size)
-                        else cur_dc_ext_floor
-                    )
+                    if float(it.normalized_residual) >= cur_dc_ext_floor
                 ]
                 if not candidates:
                     if getattr(result, "_iter_capped", False):
@@ -9365,11 +9510,20 @@ class DCStateEstimator:
                             candidates = _prioritize_unconverged_candidates(reordered_dc)
             auto_burst_dc = (
                 (_raw_max_remove is None and self.params.max_remove is None)
-                and ext_max_per_round > max_remove_per_round
+                and _meas_cap_base >= 300
+                and burst_max_per_round > max_remove_per_round
                 and sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor) > max_remove_per_round
             )
-            eff_total_cap = ext_max_remove if (extreme_only_mode or auto_burst_dc) else max_remove
-            eff_round_cap = ext_max_per_round if (extreme_only_mode or auto_burst_dc) else max_remove_per_round
+            eff_total_cap = (
+                burst_max_remove
+                if (severe_burst_only_dc or auto_burst_dc)
+                else (ext_max_remove if extreme_only_mode else max_remove)
+            )
+            eff_round_cap = (
+                burst_max_per_round
+                if auto_burst_dc
+                else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+            )
             remaining_quota = eff_total_cap - len(removed)
             cur_H_csr = (
                 (result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr())
@@ -9394,15 +9548,15 @@ class DCStateEstimator:
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
                     batch_min_norm = float(threshold)
-                    use_fast_hops_dc = auto_burst_dc or (
-                        _raw_max_remove is None and self.params.max_remove is None and self.n_state >= 2000
+                    use_fast_hops_dc = _meas_cap_base >= 300 and (
+                        auto_burst_dc or (_raw_max_remove is None and self.params.max_remove is None)
                     )
                     batch_hops = (
                         1
-                        if (use_fast_hops_dc and len(valid_cands) >= 64 and cands_norms[0] >= max(8.0, 2.0 * float(threshold)))
+                        if (use_fast_hops_dc and len(valid_cands) >= 32 and cands_norms[0] >= max(10.0, 2.5 * float(threshold)))
                         else (
                             2
-                            if (use_fast_hops_dc and len(valid_cands) >= 16 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
+                            if (use_fast_hops_dc and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
                             else 3
                         )
                     )
@@ -9418,6 +9572,7 @@ class DCStateEstimator:
                             min_batch_norm=batch_min_norm,
                             max_batch=batch_max,
                             min_hops=batch_hops,
+                            allow_quantile_gate=bool(result.converged),
                         )
                         if batch_max >= 2
                         else []

@@ -3799,7 +3799,14 @@ class HybridPowerFlowCalc:
             matrix_format=jacobian_format,
         )
 
-    def _build_newton_system(self, x: np.ndarray, *, return_jacobian=True, jacobian_format="csc"):
+    def _build_newton_system(
+        self,
+        x: np.ndarray,
+        *,
+        return_jacobian=True,
+        jacobian_format="csc",
+        thermal_only_jacobian: bool = False,
+    ):
         """Assemble every energy-domain block into one sparse Newton system."""
         if not self.fluid_calcs:
             return self._build_electric_newton_system(
@@ -3811,25 +3818,38 @@ class HybridPowerFlowCalc:
         residual_parts = []
         jacobian_blocks = []
         if self.electric_eq:
+            need_elec_j = bool(return_jacobian and not thermal_only_jacobian)
             electric_f, electric_j = self._build_electric_newton_system(
                 x[: self.electric_vars],
-                return_jacobian=return_jacobian,
+                return_jacobian=need_elec_j,
                 jacobian_format="csc",
             )
             residual_parts.append(np.asarray(electric_f, dtype=np.float64).copy())
             if return_jacobian:
-                jacobian_blocks.append(electric_j)
+                jacobian_blocks.append(
+                    electric_j
+                    if need_elec_j
+                    else csc_matrix((self.electric_eq, self.electric_vars), dtype=np.float64)
+                )
 
         for name, calc in self.fluid_calcs.items():
             state = x[self.fluid_state_slices[name]]
+            is_th_calc = bool(
+                getattr(calc.network, "steam", False) or getattr(calc.network, "thermal", False)
+            )
+            need_fl_j = bool(return_jacobian and (not thermal_only_jacobian or is_th_calc))
             residual, jacobian = calc._build_newton_system(
                 state,
-                return_jacobian=return_jacobian,
+                return_jacobian=need_fl_j,
                 jacobian_format="csc",
             )
             residual_parts.append(np.asarray(residual, dtype=np.float64))
             if return_jacobian:
-                jacobian_blocks.append(jacobian)
+                jacobian_blocks.append(
+                    jacobian
+                    if need_fl_j
+                    else csc_matrix((calc.total_eq, calc.total_vars), dtype=np.float64)
+                )
 
         coupling_count = len(self.energy_coupling_plans)
         if coupling_count:
@@ -4551,8 +4571,18 @@ class HybridPowerFlowCalc:
                 self._write_back()
                 return 0
 
-            # 发散 / 非有限残差提前终止，避免空跑后续迭代
-            if not np.isfinite(self.normF) or self.normF > self.params.divergence_threshold:
+            # 发散 / 非有限残差提前终止，避免空跑后续迭代。
+            # 注意：多能模式下蒸汽/热力能量方程采用有名值 kW（1 pu = 100 MW = 1e5 kW），
+            # 大管径蒸汽网初始不平衡量可达 1e6~1e7 kW（仅相当于电侧 10~100 pu），需按物理功率量纲对齐发散门限。
+            div_thr = float(self.params.divergence_threshold)
+            if self.fluid_calcs and div_thr >= 1.0:
+                ac_n, dc_n, fl_ns = sync_sub_norms(F)
+                elec_over = max(ac_n, dc_n) > div_thr
+                fluid_over = max(fl_ns.values(), default=0.0) > (div_thr * 1e5)
+                is_diverged = (not np.isfinite(self.normF)) or elec_over or fluid_over or (self.normF > div_thr * 1e5)
+            else:
+                is_diverged = (not np.isfinite(self.normF)) or (self.normF > div_thr)
+            if is_diverged:
                 sync_sub_norms(F)
                 self.failure_reason = f"第 {it + 1} 次迭代残差发散 (|F|={self.normF:.2e})"
                 if self.verbose:
@@ -4619,7 +4649,10 @@ class HybridPowerFlowCalc:
                 if (use_eq_merit and F.size)
                 else merit_norm
             )
-            has_steam_sub = any(getattr(c.network, "steam", False) for c in self.fluid_calcs.values())
+            has_thermal_sub = any(
+                getattr(c.network, "steam", False) or getattr(c.network, "thermal", False)
+                for c in self.fluid_calcs.values()
+            )
             accepted = False
             step = 1.0
             for _ls_idx in range(24):
@@ -4651,41 +4684,49 @@ class HybridPowerFlowCalc:
                         )
                     )
                 )
-                if (not merit_decreased) and _ls_idx <= 4 and has_steam_sub:
-                    # 针对微流量管道 q ~ 0 处双线性乘积 q*h 二阶交叉爆炸（dx_h ~ O(1/q)），
-                    # 在满步候选水力流量场上精确消去线性迎风比焓子系统 M(q)*h = b(q)，恢复满步二次收敛。
+                if (not merit_decreased) and _ls_idx <= 4 and has_thermal_sub:
+                    # 块三角双线性热力变量精确投影（Golub-Pereyra Variable Projection）：
+                    # 针对微流量管道 q ~ 0 处双线性乘积 q*h 或 q*cp*T 的二阶交叉过冲（dx_th ~ O(1/q)），
+                    # 在当前候选电侧与水力流量场上精确消去线性迎风比焓/温度及定功率热耦合出口温度子系统。
                     cand_proj = candidate.copy()
-                    proj_ok = True
-                    for s_name, s_calc in self.fluid_calcs.items():
-                        if not getattr(s_calc.network, "steam", False) or s_calc.total_vars == 0:
-                            continue
-                        s_sl = self.fluid_state_slices[s_name]
-                        sub_x = cand_proj[s_sl]
-                        hyd_x = sub_x[: s_calc.hydraulic_state_count]
-                        saved_jf = getattr(s_calc, "_joint_source_flow", None)
-                        try:
-                            _, _, pot_c, ef_c = s_calc._hydraulic_residual_and_jacobian(hyd_x, return_jacobian=False)
-                            sf_c, _ = s_calc._source_flows(hyd_x, ef_c)
-                            zero_ej = coo_matrix((ef_c.size, s_calc.hydraulic_state_count), dtype=np.float64).tocsr()
-                            zero_sj = coo_matrix((sf_c.size, s_calc.hydraulic_state_count), dtype=np.float64).tocsr()
-                            tr_res, _, tr_jac = s_calc._steam_transport_residual_and_jacobian(
-                                sub_x,
-                                ef_c,
-                                zero_ej,
-                                sf_c,
-                                zero_sj,
-                            )
-                            dh_exact = _scipy_spsolve(tr_jac, tr_res)
-                            if np.all(np.isfinite(dh_exact)):
-                                cand_proj[s_sl.start + s_calc.base_enthalpy : s_sl.stop] = (
-                                    sub_x[s_calc.base_enthalpy :] - dh_exact
+                    proj_ok = False
+                    try:
+                        th_rows_l = []
+                        th_cols_l = []
+                        for s_name, s_calc in self.fluid_calcs.items():
+                            if s_calc.total_vars <= s_calc.hydraulic_state_count:
+                                continue
+                            if not (getattr(s_calc.network, "steam", False) or getattr(s_calc.network, "thermal", False)):
+                                continue
+                            s_sl = self.fluid_state_slices[s_name]
+                            e_sl = self.fluid_eq_slices[s_name]
+                            n_hyd = int(s_calc.hydraulic_state_count)
+                            th_cols_l.append(np.arange(s_sl.start + n_hyd, s_sl.stop, dtype=np.int64))
+                            th_rows_l.append(np.arange(e_sl.start + n_hyd, e_sl.stop, dtype=np.int64))
+                        for plan in self.energy_coupling_plans:
+                            if (plan.electric_heat and plan.coupling.control_type == "P") or (
+                                plan.gas_heat and plan.coupling.control_type == "FLOW"
+                            ):
+                                th_cols_l.append(np.asarray([int(plan.state_col)], dtype=np.int64))
+                                th_rows_l.append(np.asarray([int(plan.eq_row)], dtype=np.int64))
+                        if th_rows_l:
+                            th_rows = np.concatenate(th_rows_l)
+                            th_cols = np.concatenate(th_cols_l)
+                            if th_rows.size == th_cols.size and th_rows.size > 0:
+                                f_full_p, j_full_p = self._build_newton_system(
+                                    cand_proj,
+                                    return_jacobian=True,
+                                    jacobian_format="csr",
+                                    thermal_only_jacobian=True,
                                 )
-                            else:
-                                proj_ok = False
-                        except Exception:
-                            proj_ok = False
-                        finally:
-                            s_calc._joint_source_flow = saved_jf
+                                j_csr_p = j_full_p if getattr(j_full_p, "format", None) == "csr" else j_full_p.tocsr()
+                                j_th_sub = j_csr_p[th_rows][:, th_cols].tocsc()
+                                d_th_exact = _scipy_spsolve(j_th_sub, f_full_p[th_rows])
+                                if np.all(np.isfinite(d_th_exact)):
+                                    cand_proj[th_cols] -= d_th_exact
+                                    proj_ok = True
+                    except Exception:
+                        proj_ok = False
                     if proj_ok:
                         cand_proj = bounded_candidate(cand_proj)
                         proj_f, _ = self._build_newton_system(cand_proj, return_jacobian=False)
@@ -4780,10 +4821,11 @@ class HybridPowerFlowCalc:
             if state_slice.start <= column < state_slice.stop:
                 calc = self.fluid_calcs[name]
                 local = column - state_slice.start
-                if local < calc.n_potential:
+                n_pot = int(calc.network.free_node_pos.size)
+                if local < n_pot:
                     return f"{name}_pressure_potential[{local}]"
                 if local < calc.base_temperature:
-                    return f"{name}_regulated_flow[{local - calc.n_potential}]"
+                    return f"{name}_regulated_flow[{local - n_pot}]"
                 if calc.network.thermal and local < calc.base_enthalpy:
                     return f"{name}_temperature[{local - calc.base_temperature}]"
                 if calc.network.steam:

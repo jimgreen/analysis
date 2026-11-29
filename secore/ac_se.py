@@ -103,6 +103,7 @@ from algorithm_parameters import (
     resolve_auto_extreme_bad_data_caps,
     resolve_bad_data_limits,
     resolve_effective_pseudo_cap,
+    resolve_severe_bad_data_burst_caps,
 )
 from paths import measurement_file, model_file
 from model.meas_model import (
@@ -151,6 +152,7 @@ from secore.se_math import (
     decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
     filter_batch_preserving_column_coverage,
+    filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
     inverse_gain_for_bad_data,
     is_critical_leverage_row,
@@ -163,6 +165,7 @@ from secore.se_math import (
     _normal_equation_structural_pattern,
     observability_rank_details,
     observability_weak_direction,
+    partition_single_degree_critical_rows,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
@@ -1435,6 +1438,12 @@ class ACStateEstimator:
         stage_start = time.perf_counter()
         self._seed_power_state_arrays_from_measurements()
         self._record_profile_time("init.seed_power_states", time.perf_counter() - stage_start)
+        raw_tbl_ac0 = getattr(self.measurements, "table", None)
+        self._raw_input_max_idx = (
+            int(np.max(raw_tbl_ac0.idx))
+            if (raw_tbl_ac0 is not None and int(np.asarray(raw_tbl_ac0.idx).size) > 0)
+            else 0
+        )
         if prepare_active_measurements:
             stage_start = time.perf_counter()
             self._add_pseudo_power_measurements()
@@ -10570,6 +10579,7 @@ class ACStateEstimator:
             if _max_iter_cap is not None
             else iteration_limit
         )
+        step_damping = 0.0
         for iteration in range(1, eff_iter_limit + 1):
             if _state_out_of_bounds(x):
                 final_quantities_current = False
@@ -11852,8 +11862,6 @@ class ACStateEstimator:
                                 final_quantities_current = False
                                 alm_did_update_x = True
                                 wb_solver = None
-                                if (not converged) and final_ac_zi <= 1.0e-4:
-                                    converged = True
         if box_pin_cache.get("solver") is not None:
             try:
                 box_pin_cache["solver"]._reset_pardiso()
@@ -11988,15 +11996,25 @@ class ACStateEstimator:
             gain = full_normal_equation_from_lower(gain)
             if start is not None:
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
-        # 有界约束 KKT 驻点核验：若迭代因高阻尼停滞退出但未越界且步长已很小，
-        # 扣除贴死 voltage_floor 且搜索方向继续指向墙外的有效不等式约束分量后，
-        # 若全部核心电压/相角归一化梯度均已满足容差，确认已收敛至有界约束最优解
+        # 有界约束 KKT 驻点核验：仅针对非限步截断退出且确有阻尼/贴墙停滞的驻点，
+        # 扣除贴死物理墙且搜索方向继续指向墙外的有效不等式约束分量后，核验核心与全状态归一化梯度均满足容差
+        hit_ac_iter_cap = bool(_max_iter_cap is not None and iteration >= eff_iter_limit)
+        vc_chk_pre = np.arange(self.n_angle, self.base_switch_re, dtype=np.int64)
+        has_ac_wall_pin = bool(
+            vc_chk_pre.size
+            and np.any(
+                (x[vc_chk_pre] <= float(self.voltage_floor) + 1e-3)
+                | (x[vc_chk_pre] >= float(self.voltage_max) - 1e-3)
+            )
+        )
         if (
             (not converged)
             and (not coarse_stopped)
+            and (not hit_ac_iter_cap)
+            and (curvature_damping_active or step_damping > 0.0 or has_ac_wall_pin)
             and iteration >= 3
             and np.isfinite(objective)
-            and max_correction <= 0.1
+            and max_correction <= (0.1 if has_ac_wall_pin else 5.0e-3)
             and H is not None
             and not _state_out_of_bounds(x)
         ):
@@ -12008,7 +12026,7 @@ class ACStateEstimator:
                 else:
                     dg_chk = np.asarray(np.sum((H * H) * w_chk[:, None], axis=0), dtype=np.float64).ravel()
                 if rhs_chk.size == x.size and dg_chk.size == x.size:
-                    vc_chk = np.arange(self.n_angle, self.base_switch_re, dtype=np.int64)
+                    vc_chk = vc_chk_pre
                     ac_chk = np.arange(self.n_angle, dtype=np.int64)
                     if vc_chk.size:
                         v_pin_lo = vc_chk[(x[vc_chk] <= float(self.voltage_floor) + 1e-4) & (rhs_chk[vc_chk] < 0.0)]
@@ -12023,7 +12041,8 @@ class ACStateEstimator:
                         va_g_chk = max(va_g_chk, float(np.max(sv_chk[vc_chk])))
                     if ac_chk.size:
                         va_g_chk = max(va_g_chk, float(np.max(sv_chk[ac_chk])))
-                    if va_g_chk <= max(1e-4, 100.0 * self.tol):
+                    all_g_chk = float(np.max(sv_chk)) if sv_chk.size else 0.0
+                    if va_g_chk <= max(1e-4, 100.0 * self.tol) and all_g_chk <= max(5e-4, 500.0 * self.tol):
                         converged = True
         if observability is None:
             if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
@@ -12227,7 +12246,7 @@ class ACStateEstimator:
             )
         base_threshold = float(self.params.bad_threshold if threshold is None else threshold)
         weights = np.asarray(measurement_table.weight, dtype=np.float64)
-        is_pseudo = measurement_table_bad_data_protected_mask(measurement_table)
+        is_pseudo = self._bad_data_protected_mask(measurement_table)
         n_eff_init = int(np.count_nonzero((~is_pseudo) & (weights > 0.0)))
         eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
         if result.residual.size and eff_threshold > 0.0:
@@ -12335,6 +12354,7 @@ class ACStateEstimator:
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
             normalized=normalized,
             weights=weights,
+            residual=result.residual,
             active_mask=(weights > 0.0),
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
@@ -12535,6 +12555,17 @@ class ACStateEstimator:
         finally:
             self._bdr_iter_accum = prev_acc
 
+    def _bad_data_protected_mask(self, table: MeasurementTable) -> np.ndarray:
+        """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
+        prot = measurement_table_bad_data_protected_mask(table)
+        max_raw = int(getattr(self, "_raw_input_max_idx", 0))
+        idx_arr = np.asarray(table.idx, dtype=np.int64)
+        if idx_arr.size == prot.size:
+            st_arr = measurement_table_status_code(table)
+            if st_arr.size == prot.size:
+                prot = prot | ((st_arr == MEAS_STATUS_PSEUDO) & (idx_arr > max_raw))
+        return prot
+
     def _estimate_with_bad_data_removal_impl(
         self,
         threshold: Optional[float] = None,
@@ -12547,7 +12578,7 @@ class ACStateEstimator:
         base_table = self._common_measurement_plan_table(base_plan_tables).table
         base_weights = np.asarray(base_table.weight, dtype=np.float64)
         effective_base_weights = base_weights.copy()
-        base_is_pseudo = measurement_table_bad_data_protected_mask(base_table)
+        base_is_pseudo = self._bad_data_protected_mask(base_table)
         n_base = int(base_weights.size)
         n_real_meas = int(np.count_nonzero((~base_is_pseudo) & (base_weights > 0.0)))
         base_elec_groups = build_electric_measurement_group_ids(
@@ -12588,6 +12619,7 @@ class ACStateEstimator:
                 int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
                 normalized=lb_vec,
                 weights=w_cur,
+                residual=res_obj.residual,
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
                 group_ids=base_elec_groups,
@@ -12623,6 +12655,13 @@ class ACStateEstimator:
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
         )
         ext_max_remove, ext_max_per_round = resolve_adaptive_bad_data_caps(
+            _meas_cap_base,
+            max_remove=_raw_max_remove,
+            max_remove_per_round=_raw_max_per_round,
+            param_max_remove=self.params.max_remove,
+            param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+        )
+        burst_max_remove, burst_max_per_round = resolve_severe_bad_data_burst_caps(
             _meas_cap_base,
             max_remove=_raw_max_remove,
             max_remove_per_round=_raw_max_per_round,
@@ -13382,7 +13421,7 @@ class ACStateEstimator:
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
-                            _max_iter_cap=(25 if self.n_state >= 10000 else None),
+                            _max_iter_cap=min(int(self.max_iter), 25),
                         )
                         trial_obj = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
                         rejected = _removal_causes_singularity(trial_res, result) or (
@@ -13412,7 +13451,8 @@ class ACStateEstimator:
                             normalized = None
                             full_normalized_valid = False
                             unconverged_stall_rounds = 0
-                            unconverged_total_rounds = 0
+                            if result.converged:
+                                unconverged_total_rounds = 0
                             return True
                         for r_i in b_rows:
                             masked_weights[r_i] = effective_base_weights[r_i]
@@ -13440,7 +13480,7 @@ class ACStateEstimator:
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
-                            _max_iter_cap=(25 if self.n_state >= 10000 else None),
+                            _max_iter_cap=min(int(self.max_iter), 25),
                         )
                         trial_obj = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
                         rejected = _removal_causes_singularity(trial_res, result) or (
@@ -13475,7 +13515,8 @@ class ACStateEstimator:
                         normalized = None
                         full_normalized_valid = False
                         unconverged_stall_rounds = 0
-                        unconverged_total_rounds = 0
+                        if result.converged:
+                            unconverged_total_rounds = 0
                         return True
 
             v_lo_phys = float(self.voltage_min)
@@ -13539,7 +13580,7 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=(25 if self.n_state >= 10000 else None),
+                _max_iter_cap=min(int(self.max_iter), 25),
             )
             result = trial_res
             fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
@@ -13550,7 +13591,8 @@ class ACStateEstimator:
             normalized = None
             full_normalized_valid = False
             unconverged_stall_rounds = 0
-            unconverged_total_rounds = 0
+            if result.converged:
+                unconverged_total_rounds = 0
             return True
 
         def _try_boundary_node_rescue() -> bool:
@@ -13687,7 +13729,7 @@ class ACStateEstimator:
             return [pair[1] for pair in chosen]
 
         while True:
-            if len(removed) >= ext_max_remove:
+            if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
                     rescue_rounds += 1
                     continue
@@ -13776,6 +13818,7 @@ class ACStateEstimator:
                     break
 
             extreme_only_mode = len(removed) >= max_remove
+            severe_burst_only = len(removed) >= ext_max_remove
             if extreme_only_mode:
                 cur_ext_floor = compute_robust_outlier_norm_floor(
                     result.residual,
@@ -13784,6 +13827,8 @@ class ACStateEstimator:
                     protected_mask=base_is_pseudo,
                     n_state=self.n_state,
                 )
+                if severe_burst_only:
+                    cur_ext_floor = max(cur_ext_floor, 10.0, 2.5 * float(threshold))
                 candidates = [
                     it
                     for it in candidates
@@ -14054,11 +14099,20 @@ class ACStateEstimator:
                             candidates = _prioritize_unconverged_candidates(reordered_ac)
             auto_burst_mode = (
                 (_raw_max_remove is None and self.params.max_remove is None)
-                and ext_max_per_round > max_remove_per_round
+                and _meas_cap_base >= 300
+                and burst_max_per_round > max_remove_per_round
                 and sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor) > max_remove_per_round
             )
-            eff_total_cap = ext_max_remove if (extreme_only_mode or auto_burst_mode) else max_remove
-            eff_round_cap = ext_max_per_round if (extreme_only_mode or auto_burst_mode) else max_remove_per_round
+            eff_total_cap = (
+                burst_max_remove
+                if (severe_burst_only or auto_burst_mode)
+                else (ext_max_remove if extreme_only_mode else max_remove)
+            )
+            eff_round_cap = (
+                burst_max_per_round
+                if auto_burst_mode
+                else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+            )
             remaining_quota = eff_total_cap - len(removed)
             cur_H_csr = (
                 (result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr())
@@ -14070,7 +14124,7 @@ class ACStateEstimator:
                 if cur_H_csr is not None
                 else None
             )
-            # 多处坏数据并存时，在单步上限内按标准化残差降序做拓扑隔离（>=3 跳）安全批量剔除
+            # 多处坏数据并存时，在单步上限内按标准化残差降序做拓扑隔离安全批量剔除
             if batch_cooldown > 0:
                 batch_cooldown -= 1
             elif len(candidates) >= 2 and remaining_quota >= 2 and eff_round_cap >= 2 and result.H is not None:
@@ -14081,18 +14135,28 @@ class ACStateEstimator:
                     and active_mask[int(getattr(item, "row_pos", -1))]
                     and not _is_critical_leverage_row(int(getattr(item, "row_pos", -1)))
                 ]
+                if cur_H_csr is not None and cur_col_degrees is not None and valid_cands:
+                    usable_ac_p, single_deg_ac_p = partition_single_degree_critical_rows(
+                        cur_H_csr,
+                        [int(it.row_pos) for it in valid_cands],
+                        cur_col_degrees,
+                    )
+                    for sp_i in single_deg_ac_p:
+                        m_sp = valid_cands[sp_i].measurement
+                        protected_keys.add((int(m_sp.idx), str(m_sp.name)))
+                    valid_cands = [valid_cands[up_i] for up_i in usable_ac_p]
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
                     batch_min_norm = float(threshold)
-                    use_fast_hops = auto_burst_mode or (
-                        _raw_max_remove is None and self.params.max_remove is None and self.n_state >= 2000
+                    use_fast_hops = _meas_cap_base >= 300 and (
+                        auto_burst_mode or (_raw_max_remove is None and self.params.max_remove is None)
                     )
                     batch_hops = (
                         1
-                        if (use_fast_hops and len(valid_cands) >= 64 and cands_norms[0] >= max(8.0, 2.0 * float(threshold)))
+                        if (use_fast_hops and len(valid_cands) >= 32 and cands_norms[0] >= max(10.0, 2.5 * float(threshold)))
                         else (
                             2
-                            if (use_fast_hops and len(valid_cands) >= 16 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
+                            if (use_fast_hops and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
                             else 3
                         )
                     )
@@ -14108,11 +14172,12 @@ class ACStateEstimator:
                             min_batch_norm=batch_min_norm,
                             max_batch=batch_max,
                             min_hops=batch_hops,
+                            allow_quantile_gate=bool(result.converged),
                         )
                         if batch_max >= 2
                         else []
                     )
-                    # 删前 O(nnz) 列覆盖防奇异筛选：剔除会令任一状态列失去全部量测支撑的冲突行
+                    # 删前 O(nnz) 列覆盖与横截拟阵结构满秩防奇异筛选
                     if len(batch_local) >= 2 and cur_H_csr is not None and cur_col_degrees is not None:
                         safe_pos, _ = filter_batch_preserving_column_coverage(
                             cur_H_csr,
@@ -14120,6 +14185,18 @@ class ACStateEstimator:
                             cur_col_degrees,
                         )
                         batch_local = [batch_local[p] for p in safe_pos]
+                    if len(batch_local) >= 2 and cur_H_csr is not None:
+                        rank_safe_p, perm_crit_p = filter_batch_preserving_structural_rank(
+                            cur_H_csr,
+                            active_mask,
+                            masked_weights,
+                            [int(valid_cands[i].row_pos) for i in batch_local],
+                            baseline_col_deg=cur_col_degrees,
+                        )
+                        for pc_i in perm_crit_p:
+                            m_pc = valid_cands[batch_local[pc_i]].measurement
+                            protected_keys.add((int(m_pc.idx), str(m_pc.name)))
+                        batch_local = [batch_local[ps_i] for ps_i in rank_safe_p]
                     if len(batch_local) >= 2 and (int(np.count_nonzero(active_mask)) - len(batch_local)) >= self.n_state:
                         orig_batch_items = [valid_cands[i] for i in batch_local]
                         trial_batch_items = orig_batch_items

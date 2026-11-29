@@ -16,6 +16,7 @@ from model.meas_type import (
     DEVICE_TYPE_DCZeroBranchConstraint,
     DEVICE_TYPE_NAMES,
     MEAS_TYPE_FLOW_BALANCE,
+    MEAS_TYPE_H_BALANCE,
     MEAS_TYPE_NAMES,
     MEAS_TYPE_P_AC,
     MEAS_TYPE_P_BALANCE,
@@ -35,6 +36,8 @@ from model.meas_type import (
     MEAS_TYPE_Q_LOAD,
     MEAS_TYPE_Q_THIRD,
     MEAS_TYPE_Q_TO,
+    MEAS_TYPE_TR_BALANCE,
+    MEAS_TYPE_TS_BALANCE,
     MEAS_TYPE_V,
     MEAS_TYPE_V_AC,
     MEAS_TYPE_V_DC,
@@ -492,6 +495,9 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
             | (mt_arr == MEAS_TYPE_Q_BALANCE)
             | (mt_arr == MEAS_TYPE_FLOW_BALANCE)
             | (mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
+            | (mt_arr == MEAS_TYPE_TS_BALANCE)
+            | (mt_arr == MEAS_TYPE_TR_BALANCE)
+            | (mt_arr == MEAS_TYPE_H_BALANCE)
         )
         if np.any(balance_mt_mask):
             protected = protected | balance_mt_mask

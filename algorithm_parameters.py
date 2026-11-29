@@ -144,6 +144,39 @@ def resolve_adaptive_bad_data_caps(
     return adapt_total, min(adapt_round, adapt_total)
 
 
+def resolve_severe_bad_data_burst_caps(
+    measurement_count: int,
+    max_remove: Optional[int] = None,
+    max_remove_per_round: Optional[int] = None,
+    *,
+    param_max_remove: Optional[int] = None,
+    param_max_remove_per_round: Optional[int] = None,
+) -> Tuple[int, int]:
+    """当鲁棒 MAD 检出超高置信度残余大粗差时，消除中小规模 12%/1.5% 断层，平滑覆盖至 24%/5% 突发清扫配额。
+
+    显式配置 ``max_remove`` 或 ``max_remove_per_round`` 时严格服从用户设置不予突破。
+    """
+    adapt_total, adapt_round = resolve_adaptive_bad_data_caps(
+        measurement_count,
+        max_remove=max_remove,
+        max_remove_per_round=max_remove_per_round,
+        param_max_remove=param_max_remove,
+        param_max_remove_per_round=param_max_remove_per_round,
+    )
+    if adapt_total <= 0:
+        return 0, 0
+    n_meas = max(0, int(measurement_count))
+    explicit_total = (max_remove is not None and int(max_remove) >= 0) or (
+        param_max_remove is not None and int(param_max_remove) >= 0
+    )
+    explicit_round = (max_remove_per_round is not None and int(max_remove_per_round) > 0) or (
+        param_max_remove_per_round is not None and int(param_max_remove_per_round) > 0
+    )
+    burst_total = adapt_total if explicit_total else max(adapt_total, min(60000, max(4, int(math.ceil(n_meas * 0.24)))))
+    burst_round = adapt_round if explicit_round else max(adapt_round, min(8192, max(8, int(math.ceil(n_meas * 0.05)))))
+    return burst_total, min(burst_round, burst_total)
+
+
 def resolve_effective_pseudo_cap(
     param_max: int,
     state_count: int,

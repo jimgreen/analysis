@@ -3399,10 +3399,14 @@ def compute_adaptive_bad_threshold(
     *,
     normalized: Optional[np.ndarray] = None,
     weights: Optional[np.ndarray] = None,
+    residual: Optional[np.ndarray] = None,
     active_mask: Optional[np.ndarray] = None,
     protected_mask: Optional[np.ndarray] = None,
     critical_mask: Optional[np.ndarray] = None,
     group_ids: Optional[np.ndarray] = None,
+    potential_group_ids: Sequence[int] = (
+        1, 3, 4, 11, 21, 23, 24, 31, 33, 34, 41, 43, 44, 51, 53, 54
+    ),
     ref_count: int = 200,
     min_bucket_size: int = 30,
     hetero_weight_ratio: float = 1e3,
@@ -3473,6 +3477,35 @@ def compute_adaptive_bad_threshold(
                 return float(tau_scale * bg_all), None
             return tau_scale, None
 
+    signed_norm: Optional[np.ndarray] = None
+    if residual is not None:
+        res_arr = np.asarray(residual, dtype=np.float64)
+        if res_arr.size == norm_arr.size:
+            signed_norm = np.where(res_arr < 0.0, -norm_arr, norm_arr)
+    pot_groups = {int(g) for g in potential_group_ids} if potential_group_ids else set()
+
+    def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int]) -> Optional[float]:
+        scale_raw = robust_half_normal_scale(norm_arr[mask_b])
+        if scale_raw <= inflate_gate:
+            return None
+        thr_val = max(tau_scale, tau_scale * scale_raw)
+        if (
+            signed_norm is not None
+            and has_explicit_groups
+            and g_code is not None
+            and int(g_code) in pot_groups
+            and int(np.count_nonzero(mask_b)) >= 24
+        ):
+            s_sub = signed_norm[mask_b]
+            med_s = float(np.median(s_sub))
+            scale_c = robust_half_normal_scale(np.abs(s_sub - med_s))
+            if abs(med_s) > 2.5 * max(1.0, scale_c):
+                # 共模平移不变上界：仅在大样本桶确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀，
+                # 同时以 |med_s| + tau_scale * max(1, 1.25 * scale_c) 严格保护平移带内的正常测点零误删
+                thr_cm = abs(med_s) + tau_scale * max(1.0, scale_c * 1.25)
+                thr_val = max(tau_scale, min(thr_val, thr_cm))
+        return thr_val
+
     w_buckets = np.floor(np.log10(np.maximum(w_arr, 1e-12))).astype(np.int64)
     buckets = (g_arr * 64 + (w_buckets + 32)) if has_explicit_groups else w_buckets
     valid_buckets = np.unique(buckets[valid])
@@ -3485,26 +3518,63 @@ def compute_adaptive_bad_threshold(
         if int(np.count_nonzero(bm)) < min_b:
             continue
         calibrated_mask |= bm
-        scale_b = robust_half_normal_scale(norm_arr[bm])
-        if scale_b > inflate_gate:
+        g_cur = int(g_arr[int(np.flatnonzero(bm)[0])]) if has_explicit_groups else None
+        thr_b = _bucket_threshold(bm, g_cur)
+        if thr_b is not None and thr_b > tau_scale:
             if per_row_thr is None:
                 per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-            per_row_thr[bm] = max(tau_scale, tau_scale * scale_b)
-    # 若显式分组下某物理量组因样本分散在多个权重档导致部分稀疏子桶不足 min_b，仅对未达标稀疏子桶按组尺度兜底校准
-    if has_explicit_groups:
-        uncalibrated_valid = valid & (~calibrated_mask)
-        if np.any(uncalibrated_valid):
+            per_row_thr[bm] = thr_b
+    # 对因异构权重跨越数个量级而样本不足 min_b 的稀疏子桶，按去权重的同物理量组残差尺度 norm/sqrt(w) 还原个体尺度，
+    # 防止用低权主体中位数低估高权稀疏桶的正常背景噪声而造成高权正常测点批量误删
+    uncalibrated_valid = valid & (~calibrated_mask)
+    if np.any(uncalibrated_valid):
+        sqrt_w_all = np.sqrt(np.maximum(w_arr, 1e-12))
+
+        def _apply_sparse_fallback(ref_mask: np.ndarray, sparse_mask: np.ndarray, g_code: Optional[int]) -> None:
+            nonlocal per_row_thr
+            if int(np.count_nonzero(ref_mask)) < min_b or not np.any(sparse_mask):
+                return
+            # 排除极低权伪量测(w<=0.5)干扰物理残差本底估计
+            real_ref = ref_mask & (w_arr > 0.5)
+            use_ref = real_ref if int(np.count_nonzero(real_ref)) >= max(6, min_b // 2) else ref_mask
+            phys_abs = norm_arr[use_ref] / sqrt_w_all[use_ref]
+            phys_scale = robust_half_normal_scale(phys_abs)
+            sp_sqrt_w = sqrt_w_all[sparse_mask]
+            sp_scale = phys_scale * sp_sqrt_w
+            thr_sp = np.maximum(tau_scale, tau_scale * sp_scale)
+            if (
+                signed_norm is not None
+                and has_explicit_groups
+                and g_code is not None
+                and int(g_code) in pot_groups
+                and int(np.count_nonzero(use_ref)) >= 24
+            ):
+                s_phys = signed_norm[use_ref] / sqrt_w_all[use_ref]
+                med_p = float(np.median(s_phys))
+                sc_p = robust_half_normal_scale(np.abs(s_phys - med_p))
+                if abs(med_p) > 2.5 * sc_p:
+                    thr_cm_sp = np.abs(med_p) * sp_sqrt_w + tau_scale * np.maximum(1.0, sc_p * sp_sqrt_w * 1.25)
+                    thr_sp = np.maximum(tau_scale, np.minimum(thr_sp, thr_cm_sp))
+            need_up = (sp_scale > inflate_gate) & (thr_sp > tau_scale)
+            if np.any(need_up):
+                if per_row_thr is None:
+                    per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
+                sp_idx = np.flatnonzero(sparse_mask)
+                per_row_thr[sp_idx[need_up]] = np.maximum(per_row_thr[sp_idx[need_up]], thr_sp[need_up])
+
+        if has_explicit_groups:
             for g_val in np.unique(g_arr[uncalibrated_valid]).tolist():
-                gm_all = valid & (g_arr == int(g_val))
-                gm_sparse = uncalibrated_valid & (g_arr == int(g_val))
-                if int(np.count_nonzero(gm_all)) < min_b or not np.any(gm_sparse):
-                    continue
-                scale_g = robust_half_normal_scale(norm_arr[gm_all])
-                if scale_g > inflate_gate:
-                    if per_row_thr is None:
-                        per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                    per_row_thr[gm_sparse] = np.maximum(per_row_thr[gm_sparse], tau_scale * scale_g)
+                _apply_sparse_fallback(
+                    valid & (g_arr == int(g_val)),
+                    uncalibrated_valid & (g_arr == int(g_val)),
+                    int(g_val),
+                )
+        else:
+            _apply_sparse_fallback(valid, uncalibrated_valid, None)
     return tau_scale, per_row_thr
+
+
+DEFAULT_RESIDUAL_SHRINKAGE_GAMMA = 0.02
 
 
 def compute_normalized_residuals_for_bad_data(
@@ -3514,14 +3584,22 @@ def compute_normalized_residuals_for_bad_data(
     *,
     is_pseudo: Optional[np.ndarray] = None,
     critical_ratio: float = DEFAULT_CRITICAL_REDUNDANCY_RATIO,
+    shrinkage_gamma: Optional[float] = None,
+    min_rel_redundancy: float = DEFAULT_RESIDUAL_SHRINKAGE_GAMMA,
     critical_noise_sigma: float = 1e-4,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """计算坏数据辨识归一化残差并返回临界量测掩码 ``(normalized, critical_mask)``。
+    """计算坏数据辨识平滑收缩正则化残差并返回临界量测掩码 ``(regularized_residual, critical_mask)``。
 
-    - 对于普通冗余量测，按 ``|r| / sqrt(max(R_ii - H_ii, 1e-12))`` 计算；
-    - 对于临界/准临界量测（相对冗余度 ``(R_ii - H_ii) / R_ii <= critical_ratio``，默认 ``1e-4``），
-      因删去必致不可观测或灵敏度放大超百倍引发虚假误报，直接将归一化残差置 ``0.0``；
-    - 对于受保护的硬物理等式约束（``is_pseudo`` 传入的保护掩码），归一化残差一律置 ``0.0``。
+    采用 Tikhonov / Ledoit-Wolf 后验残差协方差对角收缩准则：
+        Omega_reg,ii = (1 - gamma) * max(R_ii - H_ii, 0) + gamma * R_ii
+                     = R_ii * [(1 - gamma) * (1 - h_ii)_+ + gamma],
+        r_reg,i = |r_i| / sqrt(Omega_reg,ii).
+    数学性质：
+    - 高冗余区（1 - h_ii >> gamma）渐近逼近经典最大标准化残差 r_N，保持单源 GLRT 最优检验功效；
+    - 准临界弱冗余区（1 - h_ii -> 0+）在 (critical_ratio, 1] 上 C^inf 光滑单调饱和至 (1/sqrt(gamma))*sqrt(w_i)*|r_i|，
+      彻底消除非幂等正则估计器与异构失配权重下的分母坍缩假阳性爆炸及折角跳变；
+    - 恒满足双边严格不等式：sqrt(w_i)*|r_i| <= r_reg,i <= |r_i| / sqrt(gamma * R_ii)；
+    - 结构临界量测（(R_ii - H_ii)/R_ii <= critical_ratio）与硬物理保护行（is_pseudo）统一归零屏蔽。
     """
     res = np.asarray(residual, dtype=np.float64)
     w = np.asarray(weights, dtype=np.float64)
@@ -3541,15 +3619,26 @@ def compute_normalized_residuals_for_bad_data(
     lev = np.asarray(leverage, dtype=np.float64)
     raw_omega = R_diag - lev
     critical_mask = raw_omega <= (float(critical_ratio) * R_diag)
-    omega_diag = np.maximum(raw_omega, 1e-12)
+    gamma = float(
+        np.clip(
+            min_rel_redundancy if shrinkage_gamma is None else shrinkage_gamma,
+            0.0,
+            1.0,
+        )
+    )
+    omega_pos = np.maximum(raw_omega, 0.0)
+    omega_diag = np.maximum((1.0 - gamma) * omega_pos + gamma * R_diag, 1e-12)
     normalized = np.abs(res) / np.sqrt(omega_diag)
     if np.any(critical_mask):
-        # 临界/准临界量测不可辨识且删除会破坏可观测性，统一归零屏蔽防数值放大爆炸
+        # 结构临界量测不可删除（无伪量测备份时删去必致奇异），统一归零；配对伪量测强粗差由下游物理先验新息解封
         normalized[critical_mask] = 0.0
     if pseudo_arr is not None and np.any(pseudo_arr):
-        # 硬物理等式约束（零注入/功率平衡/开关零阻等式）绝不参与坏数据排除
+        # 硬物理等式约束与内部合成盲区伪量测绝不参与坏数据排除
         normalized[pseudo_arr] = 0.0
     return normalized, critical_mask
+
+
+compute_regularized_residuals_for_bad_data = compute_normalized_residuals_for_bad_data
 
 
 def unmask_pseudo_paired_gross_errors(
@@ -3633,8 +3722,10 @@ def unmask_pseudo_paired_gross_errors(
         sc_lr = float(prior_score[lr])
         rs = int(H_csr.indptr[lr])
         re = int(H_csr.indptr[lr + 1])
-        # 单状态先验伪量测（行非零元 == 1）物理指向最纯粹；多列行折减保守系数防串扰
-        eff_sc = sc_lr if (re - rs) == 1 else (0.75 * sc_lr)
+        # 仅单状态数值先验伪量测（行非零元 == 1）具备明确单点基准指向；多列平衡/支路方程绝不触发单点解封防跨列误报
+        if (re - rs) != 1:
+            continue
+        eff_sc = sc_lr
         if eff_sc <= float(min_prior_z) and (math.sqrt(float(w_pos[lr])) * float(abs_res[lr]) <= float(min_pseudo_wres)):
             continue
         for col_i in H_csr.indices[rs:re].tolist():
@@ -3668,10 +3759,12 @@ def unmask_pseudo_paired_gross_errors(
 
     unmasked_rows = np.asarray(sorted(row_unmask_score.keys()), dtype=np.intp)
     critical_mask[unmasked_rows] = False
-    exact_norm = abs_res[unmasked_rows] / np.sqrt(np.maximum(raw_omega[unmasked_rows], 1e-12))
+    gamma_u = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+    reg_om_u = np.maximum((1.0 - gamma_u) * np.maximum(raw_omega[unmasked_rows], 0.0) + gamma_u * R_diag[unmasked_rows], 1e-12)
+    reg_norm_u = abs_res[unmasked_rows] / np.sqrt(reg_om_u)
     prior_norm = np.asarray([row_unmask_score[int(r)] for r in unmasked_rows.tolist()], dtype=np.float64)
-    # 仅当经典归一化残差因极小 w_p 坍缩时，以物理先验标定创新度恢复真实粗差检验显著性
-    normalized[unmasked_rows] = np.maximum(exact_norm, prior_norm)
+    # 以平滑收缩正则化残差与物理先验标定创新度的较大值恢复被伪量测掩蔽的真实强粗差显著性
+    normalized[unmasked_rows] = np.maximum(reg_norm_u, prior_norm)
     return unmasked_rows
 
 
@@ -4150,8 +4243,9 @@ def decorrelate_bad_data_candidates_one_step(
         out_n = np.concatenate((exact_rn[k0 : k0 + 1], tail_norms)) if tail_norms.size else exact_rn[k0 : k0 + 1]
         return out_r, out_n
 
-    # 按精确标准化残差重排有效候选子集
-    ord_v = valid_idx[np.argsort(exact_rn[valid_idx])[::-1]]
+    # 按无量纲相对阈值显著性重排有效候选子集（同阈值下等价于精确标准化残差降序，跨物理量纲下消除有名值大基数通道抢位）
+    rel_sig_v = exact_rn[valid_idx] / np.maximum(thr_sub[valid_idx], 1.0e-12)
+    ord_v = valid_idx[np.argsort(rel_sig_v)[::-1]]
     p = int(ord_v.size)
     sub_r = r_sub[ord_v].copy()
     sub_w = w_sub[ord_v].copy()
@@ -4160,9 +4254,12 @@ def decorrelate_bad_data_candidates_one_step(
     sub_rows = head_rows[ord_v].copy()
 
     C_p = C_pred[np.ix_(ord_v, ord_v)]
-    Omega = -C_p
+    gamma_reg = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+    # 收缩正则化残差协方差矩阵 Omega_reg = R - (1 - gamma) * C_p = (1 - gamma) * (R - C_p) + gamma * R > 0，
+    # 与 compute_normalized_residuals_for_bad_data 对角元逐项恒等，且恒严格对称正定保证 Schur 补数值良态
+    Omega = -(1.0 - gamma_reg) * C_p
     Omega[np.diag_indices(p)] += 1.0 / sub_w
-    om_diag = np.maximum(np.diag(Omega), 1.0e-12 / sub_w)
+    om_diag = np.maximum(np.diag(Omega), gamma_reg / sub_w)
     inv_std = 1.0 / np.sqrt(om_diag)
     Rho = np.clip(Omega * (inv_std[:, None] * inv_std[None, :]), -1.0, 1.0)
     np.fill_diagonal(Rho, 1.0)
@@ -4281,6 +4378,7 @@ def select_independent_bad_data_batch(
     min_batch_norm: float = 5.0,
     max_batch: int = 32,
     min_hops: int = 3,
+    allow_quantile_gate: bool = True,
 ) -> List[int]:
     """基于雅可比稀疏二分图选择拓扑隔离（>= min_hops 跳，默认 3 跳）的高置信度坏数据批次。
 
@@ -4292,8 +4390,20 @@ def select_independent_bad_data_batch(
     if n_cand <= 1 or max_batch <= 1 or H is None or not is_sparse_matrix(H):
         return [0] if n_cand >= 1 else []
     norm_gate = max(float(threshold), float(min_batch_norm))
-    if float(candidate_norms[0]) < norm_gate:
+    lead_norm = float(candidate_norms[0])
+    if lead_norm < norm_gate:
         return [0]
+    if lead_norm >= max(25.0, 6.0 * float(threshold)):
+        # 主峰量级一致性护栏：存在极端巨幅粗差时，阻断二阶非线性交叉项诱发的中低幅伪残差被同批连坐误删；
+        # 仅在当前轮已收敛（状态已贴近物理流形）的超大规模高发粗差场景下采用前序候选集高分位数封顶孤峰门限，
+        # 既防止单点孤峰锁死全网独立分区的并发清扫，又严禁在未收敛半成品轮次放宽门限误删健康测点
+        if allow_quantile_gate and H is not None and is_sparse_matrix(H) and int(H.shape[1]) >= 2000 and n_cand >= 32:
+            top_slice = np.asarray(candidate_norms[: min(n_cand, max(64, 2 * int(max_batch)))], dtype=np.float64)
+            q80_norm = float(np.percentile(top_slice, 80.0))
+            large_cap_gate = max(10.0, 3.0 * float(threshold), 0.35 * q80_norm)
+            norm_gate = max(norm_gate, min(0.20 * lead_norm, large_cap_gate))
+        else:
+            norm_gate = max(norm_gate, 0.20 * lead_norm)
 
     H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
     H_csc = _get_cached_csc_for_graph(H_csr)
@@ -4732,7 +4842,8 @@ def _strict_upper_bound_bad_data_cert(
         return "fast_clean", np.empty(0, dtype=np.intp), np.zeros(res.size, dtype=np.float64)
     abs_r = np.abs(res)
     R_diag = 1.0 / np.maximum(w_arr, 1e-12)
-    ub = abs_r / np.sqrt(np.maximum(DEFAULT_CRITICAL_REDUNDANCY_RATIO * R_diag, 1e-12))
+    ub_floor_ratio = max(float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA), float(DEFAULT_CRITICAL_REDUNDANCY_RATIO))
+    ub = abs_r / np.sqrt(np.maximum(ub_floor_ratio * R_diag, 1e-12))
     possible_rows = np.flatnonzero(active_w & (ub > (eff_row_thr if eff_row_thr is not None else thr)))
     if possible_rows.size == 0:
         ub_out = np.where(active_w, ub, 0.0)
@@ -6843,6 +6954,283 @@ def filter_batch_preserving_column_coverage(
                 if 0 <= c < n_cols and int(col_degrees[c]) > 0:
                     pending_dec[c] = pending_dec.get(c, 0) + 1
     return safe_idx, blocked_idx
+
+
+def partition_single_degree_critical_rows(
+    H_csr,
+    candidate_rows: Sequence[int],
+    col_degrees: Optional[np.ndarray],
+) -> Tuple[List[int], List[int]]:
+    """O(nnz) 前置分离单度支撑临界行（单独删除该行即令某状态列活跃覆盖度归零）。
+
+    返回 ``(usable_local_indices, single_degree_local_indices)``，均为 ``candidate_rows`` 的局部下标。
+    由于坏数据剔除过程中列覆盖度单调不增，``single_degree_local_indices`` 对应的行在当前及后续轮次均不可删除，
+    必须在进入拓扑批选前隔离并记入保护集，防止其占据候选队首虚抬门限或封锁邻域。
+    """
+    n_cand = len(candidate_rows)
+    if n_cand == 0 or H_csr is None or col_degrees is None:
+        return list(range(n_cand)), []
+    indptr = H_csr.indptr
+    indices = H_csr.indices
+    n_rows = int(H_csr.shape[0])
+    n_cols = int(col_degrees.size)
+    usable_idx: List[int] = []
+    single_deg_idx: List[int] = []
+    for local_i, raw_row in enumerate(candidate_rows):
+        r = int(raw_row)
+        if not (0 <= r < n_rows):
+            usable_idx.append(local_i)
+            continue
+        cols = indices[indptr[r] : indptr[r + 1]]
+        if cols.size == 0:
+            usable_idx.append(local_i)
+            continue
+        if cols.size == 1:
+            c0 = int(cols[0])
+            if 0 <= c0 < n_cols and int(col_degrees[c0]) == 1:
+                single_deg_idx.append(local_i)
+            else:
+                usable_idx.append(local_i)
+            continue
+        in_cols = cols[(cols >= 0) & (cols < n_cols)]
+        if in_cols.size == 0:
+            usable_idx.append(local_i)
+            continue
+        degs = col_degrees[in_cols]
+        if np.any(degs == 1):
+            single_deg_idx.append(local_i)
+            continue
+        if int(np.min(degs)) <= in_cols.size:
+            uniq_c, cnt_c = np.unique(in_cols, return_counts=True)
+            if np.any((col_degrees[uniq_c] > 0) & (col_degrees[uniq_c] <= cnt_c)):
+                single_deg_idx.append(local_i)
+                continue
+        usable_idx.append(local_i)
+    return usable_idx, single_deg_idx
+
+
+def filter_batch_preserving_structural_rank(
+    H,
+    active_mask: np.ndarray,
+    weights: np.ndarray,
+    candidate_rows: Sequence[int],
+    *,
+    baseline_rank: Optional[int] = None,
+    baseline_col_deg: Optional[np.ndarray] = None,
+) -> Tuple[List[int], List[int]]:
+    """基于二分图最大匹配与横截拟阵（Transversal Matroid）基保持原理筛选极大满秩安全删除子批。
+
+    输入 ``candidate_rows`` 按剔除优先级降序排列（下标 ``0`` 最显著）。
+    算法先在保留行集 ``R \\ C`` 上执行 1 次 Cython 最大二分匹配，仅当存在秩缺口 ``d > 0`` 时，
+    按逆优先级（优先保留低幅候选、保护高幅真粗差）通过带 Hall 死集记忆化剪枝的交替增广路补齐满秩基，
+    单次 O(nnz) 扫描精准剔除混入批次的临界桥测点与临界对冲突，彻底消除盲目前缀折半导致的重复全图匹配与批次退化。
+
+    返回 ``(safe_local_indices, permanent_critical_local_indices)``，均为 ``candidate_rows`` 的局部下标；
+    其中 ``permanent_critical_local_indices`` 在删完本批安全行后的剩余图中已成唯一临界桥，后续轮次可永久保护跳过。
+    """
+    n_cand = len(candidate_rows)
+    if n_cand == 0 or H is None or not is_sparse_matrix(H):
+        return list(range(n_cand)), []
+    n_rows, n_cols = int(H.shape[0]), int(H.shape[1])
+    if n_cols == 0:
+        return list(range(n_cand)), []
+    mask_arr = np.asarray(active_mask, dtype=bool)
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if mask_arr.size != n_rows or w_arr.size != n_rows:
+        return list(range(n_cand)), []
+
+    act_bool = mask_arr & (w_arr > 0.0)
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    if baseline_rank is None:
+        all_act_rows = np.flatnonzero(act_bool)
+        if all_act_rows.size == 0:
+            return [], []
+        target_rank = int(SP_STRUCTURAL_RANK(H_csr[all_act_rows]))
+    else:
+        target_rank = int(baseline_rank)
+    if target_rank <= 0:
+        return list(range(n_cand)), []
+
+    # 预处理候选行（去重并记录首次出现下标）
+    keep_bool = act_bool.copy()
+    valid_cand_entries: List[Tuple[int, int]] = []
+    seen_rows: set = set()
+    duplicate_of: Dict[int, int] = {}
+    first_local_by_row: Dict[int, int] = {}
+    passive_safe_locals: set = set()
+    for local_i, raw_r in enumerate(candidate_rows):
+        r = int(raw_r)
+        if not (0 <= r < n_rows) or not act_bool[r]:
+            passive_safe_locals.add(local_i)
+            continue
+        if r in seen_rows:
+            duplicate_of[local_i] = first_local_by_row[r]
+            continue
+        seen_rows.add(r)
+        first_local_by_row[r] = local_i
+        keep_bool[r] = False
+        valid_cand_entries.append((local_i, r))
+
+    if not valid_cand_entries:
+        return list(range(n_cand)), []
+
+    keep_rows = np.flatnonzero(keep_bool)
+    if keep_rows.size > 0:
+        H_keep = H_csr[keep_rows]
+        col_to_keep_pos = np.asarray(SP_MAX_BIPARTITE_MATCHING(H_keep, perm_type="row"), dtype=np.int32)
+    else:
+        col_to_keep_pos = np.full(n_cols, -1, dtype=np.int32)
+
+    matched = int(np.count_nonzero(col_to_keep_pos >= 0))
+    if matched >= target_rank:
+        if baseline_col_deg is not None and np.asarray(baseline_col_deg).size == n_cols:
+            col_deg_after = np.bincount(H_csr[keep_rows].indices, minlength=n_cols) if keep_rows.size else np.zeros(n_cols, dtype=np.int64)
+            pos_base = np.asarray(baseline_col_deg) > 0
+            if not np.any(col_deg_after[pos_base] == 0):
+                return list(range(n_cand)), []
+        else:
+            return list(range(n_cand)), []
+
+    col_to_row = np.full(n_cols, -1, dtype=np.int32)
+    matched_c_mask = col_to_keep_pos >= 0
+    if np.any(matched_c_mask):
+        col_to_row[matched_c_mask] = keep_rows[col_to_keep_pos[matched_c_mask]].astype(np.int32, copy=False)
+
+    indptr = H_csr.indptr
+    indices = H_csr.indices
+    dead_col = np.zeros(n_cols, dtype=bool)
+    must_keep_locals: set = set()
+    must_keep_row_to_col: Dict[int, int] = {}
+
+    # 逆优先级增广：优先征用尾部低显著度候选填补满秩基，最大限度放行前部高显著度真坏数据
+    for local_i, r_start in reversed(valid_cand_entries):
+        if matched >= target_rank:
+            break
+        q_rows = [r_start]
+        col_parent_row: Dict[int, int] = {}
+        row_entry_col: Dict[int, int] = {}
+        visited_cols: List[int] = []
+        free_col_found = -1
+        q_head = 0
+        while q_head < len(q_rows):
+            r_cur = q_rows[q_head]
+            q_head += 1
+            rs = int(indptr[r_cur])
+            re = int(indptr[r_cur + 1])
+            for c_val in indices[rs:re]:
+                c = int(c_val)
+                if not (0 <= c < n_cols) or dead_col[c] or (c in col_parent_row):
+                    continue
+                col_parent_row[c] = r_cur
+                visited_cols.append(c)
+                r_matched = int(col_to_row[c])
+                if r_matched < 0:
+                    free_col_found = c
+                    break
+                row_entry_col[r_matched] = c
+                q_rows.append(r_matched)
+            if free_col_found >= 0:
+                break
+
+        if free_col_found >= 0:
+            cur_c = free_col_found
+            while True:
+                p_row = col_parent_row[cur_c]
+                prev_m_row = int(col_to_row[cur_c])
+                col_to_row[cur_c] = p_row
+                if p_row in must_keep_row_to_col or p_row == r_start:
+                    must_keep_row_to_col[p_row] = cur_c
+                if p_row == r_start:
+                    break
+                cur_c = row_entry_col[p_row]
+            matched += 1
+            must_keep_locals.add(local_i)
+        else:
+            for vc in visited_cols:
+                dead_col[vc] = True
+
+    if matched < target_rank:
+        return [], []
+
+    # 保障列覆盖度不归零（处理 baseline_col_deg 中有支撑但被动未入最大匹配基的极端退化列）
+    surviving_bool = keep_bool.copy()
+    for local_i, r_val in valid_cand_entries:
+        if local_i in must_keep_locals:
+            surviving_bool[r_val] = True
+    if baseline_col_deg is not None and np.asarray(baseline_col_deg).size == n_cols:
+        surv_rows = np.flatnonzero(surviving_bool)
+        col_deg_surv = np.bincount(H_csr[surv_rows].indices, minlength=n_cols) if surv_rows.size else np.zeros(n_cols, dtype=np.int64)
+        zeroed_cols = set(np.flatnonzero((np.asarray(baseline_col_deg) > 0) & (col_deg_surv == 0)).tolist())
+        if zeroed_cols:
+            for local_i, r_val in reversed(valid_cand_entries):
+                if not zeroed_cols:
+                    break
+                if local_i in must_keep_locals:
+                    continue
+                r_cols = indices[indptr[r_val] : indptr[r_val + 1]]
+                hit_z = [int(c) for c in r_cols if int(c) in zeroed_cols]
+                if hit_z:
+                    must_keep_locals.add(local_i)
+                    surviving_bool[r_val] = True
+                    for hc in hit_z:
+                        zeroed_cols.discard(hc)
+
+    # 在删完本批安全行后的剩余图 surviving_bool 上，单列反向 BFS 检定哪些保留候选已成不可替代永久临界桥
+    perm_critical: List[int] = []
+    if must_keep_locals and len(must_keep_locals) <= 64:
+        H_csc = _get_cached_csc_for_graph(H_csr)
+        csc_indptr = H_csc.indptr
+        csc_indices = H_csc.indices
+        row_to_col = np.full(n_rows, -1, dtype=np.int32)
+        valid_mc = np.flatnonzero(col_to_row >= 0)
+        row_to_col[col_to_row[valid_mc]] = valid_mc.astype(np.int32, copy=False)
+        free_surv_row = surviving_bool & (row_to_col < 0)
+        no_alt_col = np.zeros(n_cols, dtype=bool)
+        for local_i, r_b in valid_cand_entries:
+            if local_i not in must_keep_locals:
+                continue
+            c_b = int(row_to_col[r_b])
+            if c_b < 0:
+                continue
+            if no_alt_col[c_b]:
+                perm_critical.append(local_i)
+                continue
+            q_cols = [c_b]
+            seen_c = {c_b}
+            found_alt = False
+            qc_head = 0
+            while qc_head < len(q_cols):
+                c_cur = q_cols[qc_head]
+                qc_head += 1
+                cs = int(csc_indptr[c_cur])
+                ce = int(csc_indptr[c_cur + 1])
+                for r_val in csc_indices[cs:ce]:
+                    rn = int(r_val)
+                    if not surviving_bool[rn] or (c_cur == c_b and rn == r_b):
+                        continue
+                    if free_surv_row[rn]:
+                        found_alt = True
+                        break
+                    cn = int(row_to_col[rn])
+                    if cn >= 0 and cn not in seen_c:
+                        seen_c.add(cn)
+                        if no_alt_col[cn]:
+                            continue
+                        q_cols.append(cn)
+                if found_alt:
+                    break
+            if not found_alt:
+                for sc in seen_c:
+                    no_alt_col[sc] = True
+                perm_critical.append(local_i)
+
+    safe_locals: List[int] = []
+    for local_i in range(n_cand):
+        ref_i = duplicate_of.get(local_i, local_i)
+        if ref_i in passive_safe_locals or ref_i not in must_keep_locals:
+            safe_locals.append(local_i)
+    perm_critical.sort()
+    return safe_locals, perm_critical
 
 
 def check_active_structural_full_rank(
