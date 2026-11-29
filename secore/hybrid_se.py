@@ -205,6 +205,7 @@ from secore.se_math import (
     SparseJacobianBuilder,
     _normal_equation_structural_pattern,
     build_converter_current_curvature_columns,
+    build_electric_measurement_group_ids,
     build_normal_equations,
     build_switch_current_curvature_columns,
     check_active_structural_full_rank,
@@ -3859,6 +3860,36 @@ class HybridStateEstimator:
             & (target_me_weight > 0.0)
         )
         me_zi_softened = bool(me_zi_local.size > 0)
+        if me_zi_softened and x0 is not None and _huber_irls_k is None:
+            # 外部热启动（如 BDR 中间批删重估）若流体势场已拉开压差且零注入基本闭合，
+            # 严禁将全网数万个已闭合零注入一刀切降权 500 倍破坏守恒流形导致限步试算目标暴涨误拒
+            warm_pot_spread = True
+            warm_zi_ok = True
+            for fk_w, fest_w in self.fluid_estimators.items():
+                sl_w = self.fluid_state_slices.get(fk_w)
+                if sl_w is not None and fest_w.n_potential > 1:
+                    pot_w = x[sl_w][: fest_w.n_potential]
+                    if float(np.ptp(pot_w)) <= 1.0e-6 * max(float(np.median(np.abs(pot_w))), 1.0):
+                        warm_pot_spread = False
+                        break
+            if warm_pot_spread:
+                ze_w_chk = self._evaluate_multi_energy(x)[rows]
+                res_w_chk = np.empty(rows.size, dtype=np.float64)
+                self._multi_energy_measurement_residual(ze_w_chk, measurement_rows=rows, out=res_w_chk)
+                f_ref_w = 1.0
+                for fk_w, fest_w in self.fluid_estimators.items():
+                    sl_w = self.fluid_state_slices.get(fk_w)
+                    if sl_w is not None:
+                        _, fl_w_arr, _ = fest_w._flow_state_arrays(x[sl_w], need_derivative=False)
+                        if fl_w_arr.size:
+                            f_ref_w = max(f_ref_w, float(np.percentile(np.abs(fl_w_arr), 80)))
+                max_zi_w_rel = float(np.max(np.abs(res_w_chk[me_zi_local]))) / max(f_ref_w, 1.0)
+                if np.isfinite(max_zi_w_rel) and max_zi_w_rel <= 0.25:
+                    me_zi_softened = False
+                else:
+                    warm_zi_ok = False
+            if not warm_pot_spread or not warm_zi_ok:
+                me_zi_softened = True
         if me_zi_softened:
             weight = target_me_weight.copy()
             weight[me_zi_local] = np.minimum(
@@ -4941,7 +4972,7 @@ class HybridStateEstimator:
                     clip_bounds_fn=_clip_me_alm,
                     valid_state_fn=_me_cand_valid,
                     tol_eq=1.0e-6,
-                    gamma=1.0e3,
+                    gamma=5.0e3,
                     max_outer=5,
                     max_inner=3,
                 )
@@ -5033,7 +5064,14 @@ class HybridStateEstimator:
         dt_s = np.asarray(tbl_slice.device_type_code, dtype=np.int16)
         val_s = np.asarray(tbl_slice.valid, dtype=bool)
         fl_zi = np.flatnonzero((mt_s == MEAS_TYPE_FLOW_BALANCE) & val_s & (w_cur > 100.0))
-        el_zi = np.flatnonzero(np.isin(dt_s, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)) & val_s & (w_cur > 0.0))
+        el_zi = np.flatnonzero(
+            (
+                np.isin(dt_s, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
+                | ((dt_s == DEVICE_TYPE_DCACConverter) & (mt_s == MEAS_TYPE_P_LOSS_BALANCE))
+            )
+            & val_s
+            & (w_cur > 0.0)
+        )
         if fl_zi.size == 0 and el_zi.size == 0:
             res._alm_skipped = False
             return res
@@ -5713,6 +5751,22 @@ class HybridStateEstimator:
                     return False
             return True
 
+        def _sanitize_me_warm_start(state_vec: Optional[np.ndarray]) -> Tuple[Optional[np.ndarray], bool]:
+            """局部净化多能温启动向量：仅复位极少数受未删粗差拉偏越界的电母线电压，严禁丢弃二十万维全网已收敛态。"""
+            if state_vec is None or not state_vec.size or not np.all(np.isfinite(state_vec)):
+                return None, False
+            if v_cols_me.size:
+                vp = state_vec[v_cols_me]
+                bad_v = (vp < 0.5) | (vp > 1.5)
+                if np.any(bad_v):
+                    # 仅当越界母线比例极小（<10%）时执行局部复位保留主干温启动；若大面积崩溃仍回退平启动
+                    if int(np.count_nonzero(bad_v)) * 10 < int(vp.size):
+                        cleaned = state_vec.copy()
+                        cleaned[v_cols_me[bad_v]] = 1.0
+                        return cleaned, True
+                    return None, False
+            return state_vec, False
+
         def _try_me_boundary_node_rescue() -> bool:
             """多能耦合贴墙节点自救：对拉死电压至上/下界的极端离群真实 V 测点安全降权至 1e-4 并平启动重估。"""
             nonlocal result, need_identify, unconverged_streak, unconverged_total_rounds, failed_trial_solves
@@ -5788,8 +5842,23 @@ class HybridStateEstimator:
         cur_me_struct_rank: Optional[int] = None
         unlocked_me_full_solve = False
         me_round_idx = 0
+        auto_large_me_round_cap = (
+            25
+            if (
+                max_remove is None
+                and self.params.max_remove is None
+                and int(self.multi_energy_state_count) >= 20000
+            )
+            else 0
+        )
         try:
             while len(removed) < ext_remove_limit:
+                if (
+                    auto_large_me_round_cap > 0
+                    and me_round_idx >= auto_large_me_round_cap
+                    and (result.converged or bool(getattr(result, "_iter_capped", False)))
+                ):
+                    break
                 me_round_idx += 1
                 if need_identify:
                     bad_items, normalized = self.identify_bad_data(result, threshold)
@@ -5828,9 +5897,9 @@ class HybridStateEstimator:
                 )
                 cand_locals: List[int] = []
                 for item in bad_items:
+                    lpos = int(item.row_pos)
                     if extreme_only_me and float(item.normalized_residual) < cur_me_ext_floor:
                         continue
-                    lpos = int(item.row_pos)
                     if 0 <= lpos < rows.size:
                         grow = int(rows[lpos])
                         if (
@@ -6006,8 +6075,13 @@ class HybridStateEstimator:
                             singular_values=np.array([], dtype=np.float64),
                             weak_states=[],
                         )
-                    use_warm = _warm_start_is_healthy(result.x)
-                    hint_damp = float(getattr(result, "_final_lm_damping", 0.0)) if use_warm else 0.0
+                    warm_me_x0, warm_me_sanitized = _sanitize_me_warm_start(result.x)
+                    use_warm = warm_me_x0 is not None
+                    hint_damp = (
+                        0.0
+                        if (not use_warm or warm_me_sanitized)
+                        else float(getattr(result, "_final_lm_damping", 0.0))
+                    )
                     rem_me_cands = len(cand_locals) - len(trial_locals)
                     top_me_norm = float(normalized[cand_locals[0]]) if cand_locals else 0.0
                     mid_me_cap = (
@@ -6015,8 +6089,7 @@ class HybridStateEstimator:
                         if (
                             (me_round_idx <= 8 and int(self.multi_energy_state_count) >= 5000 and rem_me_cands >= 32)
                             or (
-                                me_round_idx <= 24
-                                and int(self.multi_energy_state_count) >= 500
+                                int(self.multi_energy_state_count) >= 500
                                 and rem_me_cands >= 8
                                 and top_me_norm >= max(6.0, 1.5 * float(threshold))
                             )
@@ -6024,7 +6097,7 @@ class HybridStateEstimator:
                         else None
                     )
                     trial_res = self._estimate_multi_energy(
-                        x0=result.x if use_warm else None,
+                        x0=warm_me_x0,
                         measurement_rows=trial_rows,
                         verbose=verbose,
                         final_diagnostics=True,
@@ -6123,7 +6196,7 @@ class HybridStateEstimator:
                         if bool(getattr(result, "_iter_capped", False)) and not unlocked_me_full_solve:
                             unlocked_me_full_solve = True
                             mid_me_unlock = self._estimate_multi_energy(
-                                x0=result.x if _warm_start_is_healthy(result.x) else None,
+                                x0=_sanitize_me_warm_start(result.x)[0],
                                 measurement_rows=rows,
                                 verbose=verbose,
                                 final_diagnostics=True,
@@ -14292,6 +14365,11 @@ class HybridStateEstimator:
                     dm = np.isin(dt_me, dom_codes)
                     if np.any(dm):
                         me_group_ids[dm] = dom_base + sub_k[dm]
+        elif not is_multi_energy_result:
+            me_group_ids = build_electric_measurement_group_ids(
+                measurement_table,
+                VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+            )
 
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
@@ -14990,7 +15068,51 @@ class HybridStateEstimator:
             base_threshold,
             n_real_meas if n_real_meas > 0 else n_base,
         )
+        base_hyb_groups = build_electric_measurement_group_ids(
+            base_table,
+            VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+        )
         cur_row_thr: Optional[np.ndarray] = None
+
+        def _extract_hyb_factor(res_obj: Optional[EstimateResult]):
+            if res_obj is None:
+                return None
+            fe = getattr(self, "_last_estimate_cholmod_factor", None)
+            if fe is not None and res_obj.H is not None and fe[0] == id(res_obj.H) and fe[1] is not None:
+                return fe[1]
+            lp = getattr(self, "_last_estimate_linear_factor", None)
+            if (
+                isinstance(lp, tuple)
+                and len(lp) == 2
+                and lp[0] == id(res_obj)
+                and lp[1] is not None
+                and not getattr(lp[1], "is_superlu_factor", False)
+            ):
+                return lp[1]
+            return None
+
+        def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
+            if cur_row_thr is not None:
+                return cur_row_thr
+            if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
+                return None
+            lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            n_act_eff = (
+                int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0)))
+                if base_is_pseudo is not None
+                else int(np.count_nonzero(act_cur & (w_cur > 0.0)))
+            )
+            _, r_thr = compute_adaptive_bad_threshold(
+                base_threshold,
+                n_act_eff,
+                normalized=lb_vec,
+                weights=w_cur,
+                active_mask=act_cur,
+                protected_mask=base_is_pseudo,
+                group_ids=base_hyb_groups,
+                min_bucket_size=12 if base_hyb_groups is not None else 30,
+            )
+            return r_thr
 
         def _filter_fast_bad_items(
             items_in: List[BadDataItem],
@@ -14998,25 +15120,10 @@ class HybridStateEstimator:
             w_cur: np.ndarray,
             act_cur: np.ndarray,
         ) -> List[BadDataItem]:
-            """在快速筛查路径上按异构权值分桶保守下界过滤失配高权桶假阳性。"""
+            """在快速筛查路径上按物理量纲与异构权值分桶保守下界过滤失配高权桶假阳性。"""
             if not items_in or base_threshold <= 0.0:
                 return items_in
-            row_thr_use = cur_row_thr
-            if row_thr_use is None and res_obj.residual.size == n_base:
-                lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
-                n_act_eff = (
-                    int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0)))
-                    if base_is_pseudo is not None
-                    else int(np.count_nonzero(act_cur & (w_cur > 0.0)))
-                )
-                _, row_thr_use = compute_adaptive_bad_threshold(
-                    base_threshold,
-                    n_act_eff,
-                    normalized=lb_vec,
-                    weights=w_cur,
-                    active_mask=act_cur,
-                    protected_mask=base_is_pseudo,
-                )
+            row_thr_use = _current_fast_row_thr(res_obj, w_cur, act_cur)
             if row_thr_use is None:
                 return items_in
             return [
@@ -15296,12 +15403,7 @@ class HybridStateEstimator:
         )
         wb_max_rank = rm_profile.woodbury_max_rank
 
-        fac_entry = getattr(self, "_last_estimate_cholmod_factor", None)
-        cur_factor = (
-            fac_entry[1]
-            if (fac_entry is not None and result.H is not None and fac_entry[0] == id(result.H))
-            else None
-        )
+        cur_factor = _extract_hyb_factor(result)
         anchor_factor = None
         anchor_H = None
         anchor_weights = None
@@ -15377,12 +15479,7 @@ class HybridStateEstimator:
                 _shared_aat_plan=shared_aat_plan,
             )
             result = refined
-            ref_fac_entry = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                ref_fac_entry[1]
-                if (ref_fac_entry is not None and result.H is not None and ref_fac_entry[0] == id(result.H))
-                else None
-            )
+            cur_factor = _extract_hyb_factor(result)
             return cur_factor is not None
 
         def _ensure_exact_result() -> bool:
@@ -15401,12 +15498,7 @@ class HybridStateEstimator:
                 _shared_aat_plan=shared_aat_plan,
             )
             result = refined
-            ref_fac_entry = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                ref_fac_entry[1]
-                if (ref_fac_entry is not None and result.H is not None and ref_fac_entry[0] == id(result.H))
-                else None
-            )
+            cur_factor = _extract_hyb_factor(result)
             cur_leverage = None
             normalized = None
             full_normalized_valid = False
@@ -15426,6 +15518,7 @@ class HybridStateEstimator:
             init_fast_done = True
         elif rm_profile.fast_init_screen_enabled and max_remove > 0 and cur_factor is not None and result.H is not None:
             init_screen_start = time.perf_counter() if self.profile_enabled else None
+            init_r_thr = _current_fast_row_thr(result, base_weights, active_mask)
             init_status, init_rows, init_norms = screen_initial_bad_data_fast(
                 result.residual,
                 result.H,
@@ -15433,6 +15526,7 @@ class HybridStateEstimator:
                 base_is_pseudo,
                 cur_factor,
                 threshold,
+                row_thresholds=init_r_thr,
             )
             if init_status == "fast_clean" and not getattr(result, "_coarse_stopped", False):
                 bad_items = []
@@ -16250,12 +16344,7 @@ class HybridStateEstimator:
                 """对已接受的批删/单删结果执行低成本筛查，并在延迟 Woodbury 遇终轮认证时自动刷新精确因子。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
                 nonlocal anchor_factor, anchor_H, anchor_weights, anchor_x, anchor_leverage, anchor_removed_rows
-                trial_fac_entry = getattr(self, "_last_estimate_cholmod_factor", None)
-                trial_factor = (
-                    trial_fac_entry[1]
-                    if (trial_fac_entry is not None and result.H is not None and trial_fac_entry[0] == id(result.H))
-                    else None
-                )
+                trial_factor = _extract_hyb_factor(result)
                 trial_deferred = (
                     bool(getattr(result, "_factor_deferred", False))
                     and not bool(getattr(result, "_inplace_factor_modified", True))
@@ -16285,6 +16374,7 @@ class HybridStateEstimator:
                     and anchor_x.size == result.x.size
                 )
                 screen_start = time.perf_counter() if self.profile_enabled else None
+                fast_r_thr = _current_fast_row_thr(result, masked_weights, active_mask)
                 if use_anc_direct_prop:
                     anc_dx_vec = result.x - anchor_x
                     anc_dx_inf = float(np.max(np.abs(anc_dx_vec))) if anc_dx_vec.size else 0.0
@@ -16304,6 +16394,7 @@ class HybridStateEstimator:
                         state_delta_inf=anc_dx_inf,
                         state_delta_vec=anc_dx_vec,
                         active_mask=active_mask,
+                        row_thresholds=fast_r_thr,
                         keep_shape=True,
                         allow_fast_final_verify=fast_final_verify,
                         u_col_cache=anchor_u_cache,
@@ -16324,6 +16415,7 @@ class HybridStateEstimator:
                         state_delta_inf=state_delta,
                         state_delta_vec=(result.x - prev_x_in) if prev_x_in.size else None,
                         active_mask=active_mask,
+                        row_thresholds=fast_r_thr,
                         keep_shape=True,
                         allow_fast_final_verify=fast_final_verify,
                     )

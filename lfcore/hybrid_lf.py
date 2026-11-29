@@ -4454,7 +4454,7 @@ class HybridPowerFlowCalc:
                         if calc.network.load_condensate_enthalpy.size
                         else -np.inf,
                     ) + 1.0e-6
-                    maximum_enthalpy = max(
+                    raw_max_h = max(
                         float(np.max(calc.network.source_enthalpy_set))
                         if calc.network.source_enthalpy_set.size
                         else -np.inf,
@@ -4462,6 +4462,8 @@ class HybridPowerFlowCalc:
                         if calc.network.node_enthalpy.size
                         else -np.inf,
                     )
+                    # 允许双线性质量-比焓联合牛顿过渡步存在合理上超调裕度，杜绝等温源场零裕度硬截断锁死线搜索步长
+                    maximum_enthalpy = max(raw_max_h + 500.0, minimum_enthalpy + 100.0)
                     candidate[enthalpy_start:enthalpy_stop] = np.clip(
                         candidate[enthalpy_start:enthalpy_stop],
                         minimum_enthalpy,
@@ -4499,6 +4501,7 @@ class HybridPowerFlowCalc:
             return ac_norm, dc_norm, fluid_norms
 
         F = np.empty(0, dtype=np.float64)
+        cached_row_inv_scale: Optional[np.ndarray] = None
         for it in range(self.max_iter):
             if it == 0:
                 F, J = self._build_newton_system(x)
@@ -4573,6 +4576,9 @@ class HybridPowerFlowCalc:
                     J = self._build_electric_jacobian_from_cached_state(x, jacobian_format="csc")
                 else:
                     _, J = self._build_newton_system(x, return_jacobian=True)
+            if self.fluid_calcs and J is not None and J.shape[0] == F.size:
+                j_row_sq = np.asarray(J.power(2).sum(axis=1)).ravel()
+                cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq, 0.0)), 1.0)
 
             try:
                 if reusable_factorizer is None:
@@ -4602,11 +4608,21 @@ class HybridPowerFlowCalc:
             if not self.fluid_calcs:
                 x -= delta
                 continue
-            # 方程定义为 F(x)=0，Newton 方向为 -J^{-1}F。流体势变量的
-            # 非线性比电压方程更强，因此在同一个全局方向上做残差下降线搜索。
+            # 方程定义为 F(x)=0，Newton 方向为 -J^{-1}F。针对多能耦合中蒸汽/热力热焓方程（10^3 kW 级）
+            # 与质量/标幺电功率方程（10^-2 级）并存的跨量纲失配，构建雅可比行二范数均衡价值函数做线搜索。
+            use_eq_merit = (
+                cached_row_inv_scale is not None
+                and cached_row_inv_scale.size == F.size
+            )
+            eq_merit_norm = (
+                float(np.linalg.norm(F * cached_row_inv_scale))
+                if (use_eq_merit and F.size)
+                else merit_norm
+            )
+            has_steam_sub = any(getattr(c.network, "steam", False) for c in self.fluid_calcs.values())
             accepted = False
             step = 1.0
-            for _ in range(24):
+            for _ls_idx in range(24):
                 candidate = bounded_candidate(x - step * delta)
                 candidate_f, _ = self._build_newton_system(
                     candidate,
@@ -4617,7 +4633,79 @@ class HybridPowerFlowCalc:
                     if candidate_f.size
                     else 0.0
                 )
-                if np.isfinite(candidate_merit) and candidate_merit < merit_norm:
+                cand_inf = float(np.linalg.norm(candidate_f, np.inf)) if candidate_f.size else 0.0
+                cand_eq_merit = (
+                    float(np.linalg.norm(candidate_f * cached_row_inv_scale))
+                    if (use_eq_merit and candidate_f.size)
+                    else candidate_merit
+                )
+                merit_decreased = (
+                    (np.isfinite(candidate_merit) and candidate_merit < merit_norm)
+                    or (
+                        use_eq_merit
+                        and np.isfinite(cand_eq_merit)
+                        and np.isfinite(cand_inf)
+                        and (
+                            cand_inf < self.tol
+                            or (cand_eq_merit < 0.995 * eq_merit_norm and cand_inf < 0.98 * self.normF)
+                        )
+                    )
+                )
+                if (not merit_decreased) and _ls_idx <= 4 and has_steam_sub:
+                    # 针对微流量管道 q ~ 0 处双线性乘积 q*h 二阶交叉爆炸（dx_h ~ O(1/q)），
+                    # 在满步候选水力流量场上精确消去线性迎风比焓子系统 M(q)*h = b(q)，恢复满步二次收敛。
+                    cand_proj = candidate.copy()
+                    proj_ok = True
+                    for s_name, s_calc in self.fluid_calcs.items():
+                        if not getattr(s_calc.network, "steam", False) or s_calc.total_vars == 0:
+                            continue
+                        s_sl = self.fluid_state_slices[s_name]
+                        sub_x = cand_proj[s_sl]
+                        hyd_x = sub_x[: s_calc.hydraulic_state_count]
+                        saved_jf = getattr(s_calc, "_joint_source_flow", None)
+                        try:
+                            _, _, pot_c, ef_c = s_calc._hydraulic_residual_and_jacobian(hyd_x, return_jacobian=False)
+                            sf_c, _ = s_calc._source_flows(hyd_x, ef_c)
+                            zero_ej = coo_matrix((ef_c.size, s_calc.hydraulic_state_count), dtype=np.float64).tocsr()
+                            zero_sj = coo_matrix((sf_c.size, s_calc.hydraulic_state_count), dtype=np.float64).tocsr()
+                            tr_res, _, tr_jac = s_calc._steam_transport_residual_and_jacobian(
+                                sub_x,
+                                ef_c,
+                                zero_ej,
+                                sf_c,
+                                zero_sj,
+                            )
+                            dh_exact = _scipy_spsolve(tr_jac, tr_res)
+                            if np.all(np.isfinite(dh_exact)):
+                                cand_proj[s_sl.start + s_calc.base_enthalpy : s_sl.stop] = (
+                                    sub_x[s_calc.base_enthalpy :] - dh_exact
+                                )
+                            else:
+                                proj_ok = False
+                        except Exception:
+                            proj_ok = False
+                        finally:
+                            s_calc._joint_source_flow = saved_jf
+                    if proj_ok:
+                        cand_proj = bounded_candidate(cand_proj)
+                        proj_f, _ = self._build_newton_system(cand_proj, return_jacobian=False)
+                        proj_merit = float(np.linalg.norm(proj_f)) if proj_f.size else 0.0
+                        proj_inf = float(np.linalg.norm(proj_f, np.inf)) if proj_f.size else 0.0
+                        proj_eq = (
+                            float(np.linalg.norm(proj_f * cached_row_inv_scale))
+                            if (use_eq_merit and proj_f.size)
+                            else proj_merit
+                        )
+                        if (np.isfinite(proj_merit) and proj_merit < merit_norm) or (
+                            use_eq_merit
+                            and np.isfinite(proj_eq)
+                            and np.isfinite(proj_inf)
+                            and (proj_inf < self.tol or (proj_eq < 0.995 * eq_merit_norm and proj_inf < 0.98 * self.normF))
+                        ):
+                            candidate = cand_proj
+                            candidate_f = proj_f
+                            merit_decreased = True
+                if merit_decreased:
                     x = candidate
                     cached_fluid_f = candidate_f
                     accepted = True

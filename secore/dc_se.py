@@ -118,6 +118,7 @@ from secore.se_math import (
     SEScaleProfile,
     SparseJacobianBuilder,
     _normal_equation_structural_pattern,
+    build_electric_measurement_group_ids,
     build_normal_equations,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
@@ -1351,6 +1352,7 @@ class DCStateEstimator:
             ),
             appended_view,
             source_row_start=source_row_start,
+            base_source_rows=getattr(self, "active_measurement_rows", None),
             table_builder=_measurement_table_from_array_view,
             materialize_measurements=False,
         )
@@ -8021,6 +8023,10 @@ class DCStateEstimator:
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
         n_eff_nc = int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
+        elec_group_ids = build_electric_measurement_group_ids(
+            measurement_table,
+            VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+        )
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
@@ -8029,6 +8035,8 @@ class DCStateEstimator:
             active_mask=(weights > 0.0),
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
+            group_ids=elec_group_ids,
+            min_bucket_size=12 if elec_group_ids is not None else 30,
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
 
@@ -8240,11 +8248,50 @@ class DCStateEstimator:
         base_is_pseudo = measurement_table_bad_data_protected_mask(base_table)
         n_base = int(base_weights.size)
         n_real_meas = int(np.count_nonzero((~base_is_pseudo) & (base_weights > 0.0)))
+        base_elec_groups = build_electric_measurement_group_ids(
+            base_table,
+            VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+        )
         threshold, _ = compute_adaptive_bad_threshold(
             base_threshold,
             n_real_meas if n_real_meas > 0 else n_base,
         )
         cur_row_thr: Optional[np.ndarray] = None
+
+        def _extract_dc_factor(res_obj: Optional[EstimateResult]):
+            if res_obj is None:
+                return None
+            fp = getattr(self, "_last_estimate_cholmod_factor", None)
+            if isinstance(fp, tuple) and len(fp) == 2 and fp[0] == id(res_obj) and fp[1] is not None:
+                return fp[1]
+            lp = getattr(self, "_last_estimate_linear_factor", None)
+            if (
+                isinstance(lp, tuple)
+                and len(lp) == 2
+                and lp[0] == id(res_obj)
+                and lp[1] is not None
+                and not getattr(lp[1], "is_superlu_factor", False)
+            ):
+                return lp[1]
+            return None
+
+        def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
+            if cur_row_thr is not None:
+                return cur_row_thr
+            if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
+                return None
+            lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            _, r_thr = compute_adaptive_bad_threshold(
+                base_threshold,
+                int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
+                normalized=lb_vec,
+                weights=w_cur,
+                active_mask=act_cur,
+                protected_mask=base_is_pseudo,
+                group_ids=base_elec_groups,
+                min_bucket_size=12 if base_elec_groups is not None else 30,
+            )
+            return r_thr
 
         def _filter_fast_bad_items(
             items_in: List[BadDataItem],
@@ -8252,20 +8299,10 @@ class DCStateEstimator:
             w_cur: np.ndarray,
             act_cur: np.ndarray,
         ) -> List[BadDataItem]:
-            """在快速筛查路径上按异构权值分桶保守下界过滤失配高权桶假阳性。"""
+            """在快速筛查路径上按物理量纲与异构权值分桶保守下界过滤失配高权桶假阳性。"""
             if not items_in or base_threshold <= 0.0:
                 return items_in
-            row_thr_use = cur_row_thr
-            if row_thr_use is None and res_obj.residual.size == n_base:
-                lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
-                _, row_thr_use = compute_adaptive_bad_threshold(
-                    base_threshold,
-                    int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
-                    normalized=lb_vec,
-                    weights=w_cur,
-                    active_mask=act_cur,
-                    protected_mask=base_is_pseudo,
-                )
+            row_thr_use = _current_fast_row_thr(res_obj, w_cur, act_cur)
             if row_thr_use is None:
                 return items_in
             return [
@@ -8446,8 +8483,7 @@ class DCStateEstimator:
         )
         wb_max_rank = rm_profile.woodbury_max_rank
 
-        fac_pair = getattr(self, "_last_estimate_cholmod_factor", None)
-        cur_factor = fac_pair[1] if (isinstance(fac_pair, tuple) and len(fac_pair) == 2 and fac_pair[0] == id(result)) else None
+        cur_factor = _extract_dc_factor(result)
         # 跨轮持久锚点：当每轮单删/小批删引起的位移很小时，跨多轮固定同一精确 CHOLMOD 因子，
         # 通过低秩 WoodburyRemovalSolver 零分解推进求解，仅在累计删行 >24、位移 >5e-2 或终轮认证时补做 1 次精确分解。
         anchor_factor = None
@@ -8525,12 +8561,7 @@ class DCStateEstimator:
                 _shared_aat_plan=shared_aat_plan,
             )
             result = refined
-            ref_fac_pair = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                ref_fac_pair[1]
-                if (isinstance(ref_fac_pair, tuple) and len(ref_fac_pair) == 2 and ref_fac_pair[0] == id(result))
-                else None
-            )
+            cur_factor = _extract_dc_factor(result)
             return cur_factor is not None
 
         need_slice_finalize = False
@@ -8546,6 +8577,7 @@ class DCStateEstimator:
             init_fast_done = True
         elif rm_profile.fast_init_screen_enabled and max_remove > 0 and cur_factor is not None and result.H is not None:
             init_screen_start = time.perf_counter() if self.profile_enabled else None
+            init_r_thr = _current_fast_row_thr(result, base_weights, active_mask)
             init_status, init_rows, init_norms = screen_initial_bad_data_fast(
                 result.residual,
                 result.H,
@@ -8553,6 +8585,7 @@ class DCStateEstimator:
                 base_is_pseudo,
                 cur_factor,
                 threshold,
+                row_thresholds=init_r_thr,
             )
             if init_status == "fast_clean":
                 bad_items = []
@@ -8704,12 +8737,7 @@ class DCStateEstimator:
                 _shared_aat_plan=shared_aat_plan,
             )
             result = refined
-            ref_fac_pair = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                ref_fac_pair[1]
-                if (isinstance(ref_fac_pair, tuple) and len(ref_fac_pair) == 2 and ref_fac_pair[0] == id(result))
-                else None
-            )
+            cur_factor = _extract_dc_factor(result)
             cur_leverage = None
             normalized = None
             full_normalized_valid = False
@@ -9102,12 +9130,7 @@ class DCStateEstimator:
                 """对已接受的批删/单删结果执行低成本筛查，并在延迟 Woodbury 遇终轮认证时自动刷新精确因子。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
                 nonlocal anchor_factor, anchor_H, anchor_weights, anchor_x, anchor_leverage, anchor_removed_rows
-                trial_fac_pair = getattr(self, "_last_estimate_cholmod_factor", None)
-                trial_factor = (
-                    trial_fac_pair[1]
-                    if (isinstance(trial_fac_pair, tuple) and len(trial_fac_pair) == 2 and trial_fac_pair[0] == id(result))
-                    else None
-                )
+                trial_factor = _extract_dc_factor(result)
                 trial_deferred = (
                     bool(getattr(result, "_factor_deferred", False))
                     and not bool(getattr(result, "_inplace_factor_modified", True))
@@ -9137,6 +9160,7 @@ class DCStateEstimator:
                     and anchor_x.size == result.x.size
                 )
                 screen_start = time.perf_counter() if self.profile_enabled else None
+                fast_r_thr = _current_fast_row_thr(result, masked_weights, active_mask)
                 if use_anc_direct_prop:
                     anc_dx_vec = result.x - anchor_x
                     anc_dx_inf = float(np.max(np.abs(anc_dx_vec))) if anc_dx_vec.size else 0.0
@@ -9156,6 +9180,7 @@ class DCStateEstimator:
                         state_delta_inf=anc_dx_inf,
                         state_delta_vec=anc_dx_vec,
                         active_mask=active_mask,
+                        row_thresholds=fast_r_thr,
                         keep_shape=True,
                         allow_fast_final_verify=fast_final_verify,
                         u_col_cache=anchor_u_cache,
@@ -9176,6 +9201,7 @@ class DCStateEstimator:
                         state_delta_inf=state_delta,
                         state_delta_vec=(result.x - prev_x_in) if prev_x_in.size else None,
                         active_mask=active_mask,
+                        row_thresholds=fast_r_thr,
                         keep_shape=True,
                         allow_fast_final_verify=fast_final_verify,
                     )

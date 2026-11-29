@@ -2355,6 +2355,245 @@ class FluidStateEstimator:
                 add("SteamNode", str(name), "ENTHALPY", net.node_enthalpy[pos], pos)
         return candidates
 
+    def _propagate_measured_node_priors(
+        self,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        """基于四分位粗差免疫实测种子与 O(N+E) 向量化拓扑波前 BFS 构造大管网盲区伪量测先验场。
+
+        仅在节点数 > 200 的大规模管网上启用，消除盲区伪量测死板回退失配静态初值（如偏置热初值）导致的真值系统偏差。
+        """
+        net = self.network
+        n_nodes = len(net.nodes)
+        if n_nodes <= 200:
+            return None, None, None, None
+        act_tbl = getattr(self.active_measurements, "table", None)
+        if (
+            act_tbl is None
+            or int(act_tbl.idx.size) != len(self.active_measurements)
+            or getattr(act_tbl, "device_pos", None) is None
+            or getattr(act_tbl, "meas_type_code", None) is None
+        ):
+            return None, None, None, None
+
+        ei = np.asarray(net.edge_i, dtype=np.int64)
+        ej = np.asarray(net.edge_j, dtype=np.int64)
+        ok_e = (ei >= 0) & (ei < n_nodes) & (ej >= 0) & (ej < n_nodes) & (ei != ej)
+        if not np.any(ok_e):
+            return None, None, None, None
+        ei_v = ei[ok_e]
+        ej_v = ej[ok_e]
+        adj_csr = csr_matrix(
+            (
+                np.ones(2 * ei_v.size, dtype=np.float64),
+                (np.concatenate((ei_v, ej_v)), np.concatenate((ej_v, ei_v))),
+            ),
+            shape=(n_nodes, n_nodes),
+        )
+        indptr = adj_csr.indptr
+        indices = adj_csr.indices
+
+        def _bfs_field(
+            s_nodes: np.ndarray,
+            s_vals: np.ndarray,
+            default_arr: np.ndarray,
+            lo_v: float,
+            hi_v: float,
+        ) -> np.ndarray:
+            out = np.asarray(default_arr, dtype=np.float64).copy()
+            valid_s = (
+                (s_nodes >= 0)
+                & (s_nodes < n_nodes)
+                & np.isfinite(s_vals)
+                & (s_vals >= lo_v)
+                & (s_vals <= hi_v)
+            )
+            if int(np.count_nonzero(valid_s)) < 4:
+                return out
+            sn = s_nodes[valid_s]
+            sv = s_vals[valid_s]
+            q25, q50, q75 = np.percentile(sv, (25.0, 50.0, 75.0))
+            iqr = max(float(q75 - q25), 0.04 * max(abs(float(q50)), 1.0))
+            inlier = (sv >= max(lo_v, float(q25) - 2.0 * iqr)) & (sv <= min(hi_v, float(q75) + 2.0 * iqr))
+            if int(np.count_nonzero(inlier)) < 2:
+                return out
+            sn_in = sn[inlier]
+            sv_in = sv[inlier]
+            u_nodes, inv_n = np.unique(sn_in, return_inverse=True)
+            cnt_n = np.bincount(inv_n)
+            sum_n = np.bincount(inv_n, weights=sv_in)
+            known = np.zeros(n_nodes, dtype=bool)
+            out[u_nodes] = sum_n / np.maximum(cnt_n, 1)
+            known[u_nodes] = True
+            frontier = u_nodes
+            while frontier.size > 0:
+                deg = indptr[frontier + 1] - indptr[frontier]
+                tot_e = int(deg.sum())
+                if tot_e == 0:
+                    break
+                src_rep = np.repeat(frontier, deg)
+                starts = indptr[frontier]
+                edge_off = np.arange(tot_e, dtype=np.int64) - np.repeat(np.cumsum(deg) - deg, deg) + np.repeat(starts, deg)
+                dst_all = indices[edge_off]
+                unk_m = ~known[dst_all]
+                if not np.any(unk_m):
+                    break
+                dst_u = dst_all[unk_m]
+                val_u = out[src_rep[unk_m]]
+                next_f, inv_u = np.unique(dst_u, return_inverse=True)
+                cnt_u = np.bincount(inv_u)
+                sum_u = np.bincount(inv_u, weights=val_u)
+                out[next_f] = sum_u / np.maximum(cnt_u, 1)
+                known[next_f] = True
+                frontier = next_f
+            # 若存在独立无实测连通子图且其静态标称值偏离实测中位数显著，向实测中位数温和收缩防整体偏置
+            unreached = ~known
+            if np.any(unreached) and u_nodes.size >= 8:
+                out[unreached] = np.clip(float(q50), lo_v, hi_v)
+            return out
+
+        dt_a = np.asarray(act_tbl.device_type_code, dtype=np.int16)
+        mt_a = np.asarray(act_tbl.meas_type_code, dtype=np.int16)
+        dp_a = np.asarray(act_tbl.device_pos, dtype=np.int64)
+        val_a = np.asarray(act_tbl.value, dtype=np.float64)
+        w_a = np.asarray(act_tbl.weight, dtype=np.float64)
+        st_a = measurement_table_status_code(act_tbl)
+        ok_r = (
+            np.asarray(act_tbl.valid, dtype=bool)
+            & np.isfinite(w_a)
+            & (w_a > 0.0)
+            & (st_a != MEAS_STATUS_PSEUDO)
+            & np.isfinite(val_a)
+            & (dp_a >= 0)
+        )
+
+        prefix = net.prefix
+        node_dtc = int(DEVICE_TYPE_CODES.get(f"{prefix}Node", -2))
+        src_dtc = int(DEVICE_TYPE_CODES.get(f"{prefix}Source", -2))
+        ld_dtc = int(DEVICE_TYPE_CODES.get(f"{prefix}Load", -2))
+        edge_dtcs = [
+            int(DEVICE_TYPE_CODES[k])
+            for k in (f"{prefix}Pipe", f"{prefix}Valve", self._controller_device_type())
+            if k in DEVICE_TYPE_CODES
+        ]
+
+        # 1. 节点压力场传播
+        p_sn_parts, p_sv_parts = [], []
+        mt_p = int(MEAS_TYPE_CODES.get("PRESSURE", -2))
+        mt_pf = int(MEAS_TYPE_CODES.get("PRESSURE_FROM", -2))
+        mt_pt = int(MEAS_TYPE_CODES.get("PRESSURE_TO", -2))
+        m_np = ok_r & (dt_a == node_dtc) & (mt_a == mt_p) & (dp_a < n_nodes)
+        if np.any(m_np):
+            p_sn_parts.append(dp_a[m_np])
+            p_sv_parts.append(val_a[m_np])
+        if edge_dtcs:
+            n_edges = len(net.edges)
+            is_ed = np.isin(dt_a, edge_dtcs) & (dp_a < n_edges)
+            m_epf = ok_r & is_ed & (mt_a == mt_pf)
+            if np.any(m_epf):
+                p_sn_parts.append(ei[dp_a[m_epf]])
+                p_sv_parts.append(val_a[m_epf])
+            m_ept = ok_r & is_ed & (mt_a == mt_pt)
+            if np.any(m_ept):
+                p_sn_parts.append(ej[dp_a[m_ept]])
+                p_sv_parts.append(val_a[m_ept])
+        p_prior = (
+            _bfs_field(
+                np.concatenate(p_sn_parts),
+                np.concatenate(p_sv_parts),
+                np.asarray(net.node_pressure, dtype=np.float64),
+                1.0e-3,
+                1.0e4,
+            )
+            if p_sn_parts
+            else None
+        )
+
+        # 2. 热网供/回水温度场传播
+        ts_prior: Optional[np.ndarray] = None
+        tr_prior: Optional[np.ndarray] = None
+        if net.thermal:
+            mt_ts = int(MEAS_TYPE_CODES.get("T_SUPPLY", -2))
+            mt_t = int(MEAS_TYPE_CODES.get("TEMPERATURE", -2))
+            mt_tr = int(MEAS_TYPE_CODES.get("T_RETURN", -2))
+            ts_n_p, ts_v_p = [], []
+            tr_n_p, tr_v_p = [], []
+            m_ts = ok_r & (dt_a == node_dtc) & np.isin(mt_a, [mt_ts, mt_t]) & (dp_a < n_nodes)
+            if np.any(m_ts):
+                ts_n_p.append(dp_a[m_ts])
+                ts_v_p.append(val_a[m_ts])
+            m_src_t = ok_r & (dt_a == src_dtc) & np.isin(mt_a, [mt_ts, mt_t]) & (dp_a < len(net.source_supply_node_pos))
+            if np.any(m_src_t):
+                ts_n_p.append(np.asarray(net.source_supply_node_pos, dtype=np.int64)[dp_a[m_src_t]])
+                ts_v_p.append(val_a[m_src_t])
+            m_tr = ok_r & (dt_a == node_dtc) & (mt_a == mt_tr) & (dp_a < n_nodes)
+            if np.any(m_tr):
+                tr_n_p.append(dp_a[m_tr])
+                tr_v_p.append(val_a[m_tr])
+            if ts_n_p:
+                def_ts = (
+                    np.asarray(net.node_temperature, dtype=np.float64)
+                    if np.all(net.node_explicit_return)
+                    else np.asarray(net.node_supply_temperature, dtype=np.float64)
+                )
+                ts_prior = _bfs_field(np.concatenate(ts_n_p), np.concatenate(ts_v_p), def_ts, -20.0, 350.0)
+            if tr_n_p:
+                tr_prior = _bfs_field(
+                    np.concatenate(tr_n_p),
+                    np.concatenate(tr_v_p),
+                    np.asarray(net.node_return_temperature, dtype=np.float64),
+                    -20.0,
+                    350.0,
+                )
+
+        # 3. 蒸汽比焓场传播
+        h_prior: Optional[np.ndarray] = None
+        if net.steam:
+            mt_h = int(MEAS_TYPE_CODES.get("ENTHALPY", -2))
+            mt_t_s = int(MEAS_TYPE_CODES.get("TEMPERATURE", -2))
+            cp_s = max(float(net.medium.heat_capacity), 1e-12)
+            t_ref_s = float(net.medium.reference_temperature)
+            h_ref_s = float(net.medium.reference_enthalpy)
+            h_n_p, h_v_p = [], []
+            m_nh = ok_r & (dt_a == node_dtc) & (mt_a == mt_h) & (dp_a < n_nodes)
+            if np.any(m_nh):
+                h_n_p.append(dp_a[m_nh])
+                h_v_p.append(val_a[m_nh])
+            m_nt = ok_r & (dt_a == node_dtc) & (mt_a == mt_t_s) & (dp_a < n_nodes)
+            if np.any(m_nt):
+                h_n_p.append(dp_a[m_nt])
+                h_v_p.append(h_ref_s + cp_s * (val_a[m_nt] - t_ref_s))
+            m_sh = ok_r & (dt_a == src_dtc) & (mt_a == mt_h) & (dp_a < len(net.source_supply_node_pos))
+            if np.any(m_sh):
+                h_n_p.append(np.asarray(net.source_supply_node_pos, dtype=np.int64)[dp_a[m_sh]])
+                h_v_p.append(val_a[m_sh])
+            m_lh = ok_r & (dt_a == ld_dtc) & (mt_a == mt_h) & (dp_a < len(net.load_supply_node_pos))
+            if np.any(m_lh):
+                h_n_p.append(np.asarray(net.load_supply_node_pos, dtype=np.int64)[dp_a[m_lh]])
+                h_v_p.append(val_a[m_lh])
+            mt_q_s = int(MEAS_TYPE_CODES.get("HEAT", -2))
+            m_lq = ok_r & (dt_a == ld_dtc) & (mt_a == mt_q_s) & (dp_a < len(net.load_supply_node_pos))
+            if np.any(m_lq):
+                lq_dp = dp_a[m_lq]
+                lf_s = np.asarray(net.load_flow_set, dtype=np.float64)[lq_dp]
+                valid_lf = np.abs(lf_s) > 1.0e-3
+                if np.any(valid_lf):
+                    lq_ok = lq_dp[valid_lf]
+                    hc_s = np.asarray(net.load_condensate_enthalpy, dtype=np.float64)[lq_ok]
+                    h_n_p.append(np.asarray(net.load_supply_node_pos, dtype=np.int64)[lq_ok])
+                    h_v_p.append(hc_s + val_a[m_lq][valid_lf] / lf_s[valid_lf])
+            if h_n_p:
+                lo_b, hi_b = self.state_bounds()
+                h_lo = float(lo_b[self.base_enthalpy]) if self.state_count > self.base_enthalpy else 100.0
+                h_hi = float(hi_b[self.base_enthalpy]) if self.state_count > self.base_enthalpy else 1.0e4
+                h_prior = _bfs_field(
+                    np.concatenate(h_n_p),
+                    np.concatenate(h_v_p),
+                    np.asarray(net.node_enthalpy, dtype=np.float64),
+                    h_lo,
+                    h_hi,
+                )
+        return p_prior, ts_prior, tr_prior, h_prior
+
     def _build_pseudo_measurement_for_state_col(
         self,
         col: int,
@@ -2362,6 +2601,8 @@ class FluidStateEstimator:
         existing: set,
         *,
         temp_state_to_spec: Optional[Dict[int, Tuple[str, int, float]]] = None,
+        pressure_priors: Optional[np.ndarray] = None,
+        enthalpy_priors: Optional[np.ndarray] = None,
     ) -> Optional[Measurement]:
         """O(1) 为指定亏秩状态列构造对应的定向伪量测。"""
         net = self.network
@@ -2373,6 +2614,11 @@ class FluidStateEstimator:
             mt = "PRESSURE"
             if (dt, dn, mt) in existing:
                 return None
+            p_val = (
+                float(pressure_priors[pos])
+                if (pressure_priors is not None and pos < pressure_priors.size)
+                else float(net.node_pressure[pos])
+            )
             return Measurement(
                 next_idx,
                 f"pseudo_{dn}_pressure",
@@ -2381,7 +2627,7 @@ class FluidStateEstimator:
                 mt,
                 self.params.pseudo_measurement_weight_pq,
                 True,
-                float(net.node_pressure[pos]),
+                p_val,
                 status=MEAS_STATUS_PSEUDO,
                 device_type_code=DEVICE_TYPE_CODES[dt],
                 meas_type_code=MEAS_TYPE_CODES[mt],
@@ -2443,6 +2689,11 @@ class FluidStateEstimator:
                 mt = "ENTHALPY"
                 if (dt, dn, mt) in existing:
                     return None
+                h_val = (
+                    float(enthalpy_priors[pos])
+                    if (enthalpy_priors is not None and pos < enthalpy_priors.size)
+                    else float(net.node_enthalpy[pos])
+                )
                 return Measurement(
                     next_idx,
                     f"pseudo_{dn}_enthalpy",
@@ -2451,7 +2702,7 @@ class FluidStateEstimator:
                     mt,
                     self.params.pseudo_measurement_weight_pq,
                     True,
-                    float(net.node_enthalpy[pos]),
+                    h_val,
                     status=MEAS_STATUS_PSEUDO,
                     device_type_code=DEVICE_TYPE_CODES[dt],
                     meas_type_code=MEAS_TYPE_CODES[mt],
@@ -2931,17 +3182,21 @@ class FluidStateEstimator:
                         next_idx = max(next_idx, int(self.measurements[tail_pos].idx) + 1)
             else:
                 next_idx = max((int(item.idx) for item in self.measurements), default=0) + 1
+            p_priors, ts_priors, tr_priors, h_priors = self._propagate_measured_node_priors()
             temp_state_to_spec: Optional[Dict[int, Tuple[str, int, float]]] = None
             if net.thermal:
                 temp_state_to_spec = {}
                 for pos in range(len(net.nodes)):
                     s_st = int(net.supply_temperature_state_by_node[pos])
                     if net.node_explicit_return[pos]:
-                        temp_state_to_spec.setdefault(s_st, ("TEMPERATURE", pos, float(net.node_temperature[pos])))
+                        t_v = float(ts_priors[pos]) if ts_priors is not None else float(net.node_temperature[pos])
+                        temp_state_to_spec.setdefault(s_st, ("TEMPERATURE", pos, t_v))
                     else:
-                        temp_state_to_spec.setdefault(s_st, ("T_SUPPLY", pos, float(net.node_supply_temperature[pos])))
+                        ts_v = float(ts_priors[pos]) if ts_priors is not None else float(net.node_supply_temperature[pos])
+                        tr_v = float(tr_priors[pos]) if tr_priors is not None else float(net.node_return_temperature[pos])
+                        temp_state_to_spec.setdefault(s_st, ("T_SUPPLY", pos, ts_v))
                         r_st = int(net.return_temperature_state_by_node[pos])
-                        temp_state_to_spec.setdefault(r_st, ("T_RETURN", pos, float(net.node_return_temperature[pos])))
+                        temp_state_to_spec.setdefault(r_st, ("T_RETURN", pos, tr_v))
 
             new_pseudos: List[Measurement] = []
             for col in unmatched_cols.tolist():
@@ -2952,6 +3207,8 @@ class FluidStateEstimator:
                     next_idx,
                     existing,
                     temp_state_to_spec=temp_state_to_spec,
+                    pressure_priors=p_priors,
+                    enthalpy_priors=h_priors,
                 )
                 if cand is None:
                     continue
@@ -2973,6 +3230,8 @@ class FluidStateEstimator:
                     next_idx,
                     existing,
                     temp_state_to_spec=temp_state_to_spec,
+                    pressure_priors=p_priors,
+                    enthalpy_priors=h_priors,
                 )
                 if cand is None:
                     continue
@@ -4209,7 +4468,7 @@ class FluidStateEstimator:
                     state_scales=state_scales,
                     clip_bounds_fn=_clip_fluid_alm,
                     tol_eq=1.0e-6,
-                    gamma=1.0e3,
+                    gamma=5.0e3,
                     max_outer=5,
                     max_inner=3,
                 )

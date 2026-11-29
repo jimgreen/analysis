@@ -500,6 +500,7 @@ def append_active_measurement_view(
     additions: Sequence[Measurement],
     *,
     source_row_start: Optional[int] = None,
+    base_source_rows: Optional[Sequence[int]] = None,
     table_builder: Optional[Callable[[Sequence[Measurement]], MeasurementTable]] = None,
     materialize_measurements: bool = True,
 ) -> ActiveMeasurementView:
@@ -511,6 +512,11 @@ def append_active_measurement_view(
     except AttributeError:
         pass
     source_start = int(len(view.source_table.idx) if source_row_start is None else source_row_start)
+    head_source_rows = (
+        np.asarray(base_source_rows, dtype=np.int64)
+        if (base_source_rows is not None and np.asarray(base_source_rows).size == int(view.table.idx.size))
+        else np.asarray(view.source_rows, dtype=np.int64)
+    )
     active_mask = np.asarray(additions_table.valid, dtype=bool) & (np.asarray(additions_table.weight, dtype=np.float64) > 0.0)
     active_rows_in_additions = np.flatnonzero(active_mask)
     source_table = concat_measurement_tables(view.source_table, additions_table)
@@ -529,7 +535,7 @@ def append_active_measurement_view(
             source_table=source_table,
             measurements=measurements,
             table=view.table,
-            source_rows=view.source_rows,
+            source_rows=head_source_rows,
             z=view.z,
             weight=view.weight,
             angle_mask=view.angle_mask,
@@ -548,7 +554,8 @@ def append_active_measurement_view(
             active_table,
             normalized=getattr(view.measurements, "normalized", False),
         )
-    source_rows = np.concatenate((view.source_rows, source_start + active_rows_in_additions.astype(np.int64, copy=False)))
+    source_rows = np.concatenate((head_source_rows, source_start + active_rows_in_additions.astype(np.int64, copy=False)))
+    total_source_count = max(int(source_table.idx.size), source_start + int(additions_table.idx.size))
     return ActiveMeasurementView(
         source_table=source_table,
         measurements=measurements,
@@ -557,7 +564,10 @@ def append_active_measurement_view(
         z=np.asarray(active_table.value, dtype=np.float64),
         weight=np.asarray(active_table.weight, dtype=np.float64),
         angle_mask=np.asarray(active_table.angle_mask, dtype=bool),
-        all_active=bool(source_rows.size == source_table.idx.size and np.all(source_rows == np.arange(source_rows.size))),
+        all_active=bool(
+            source_rows.size == total_source_count
+            and np.array_equal(source_rows, np.arange(source_rows.size, dtype=np.int64))
+        ),
         rows_by_device_type_code=rows_by_device_type_code(active_table),
     )
 
