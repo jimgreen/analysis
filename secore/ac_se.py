@@ -166,6 +166,7 @@ from secore.se_math import (
     observability_rank_details,
     observability_weak_direction,
     partition_single_degree_critical_rows,
+    robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
@@ -6080,11 +6081,12 @@ class ACStateEstimator:
                 max_stiff = float(np.max(real_stiff))
 
         ref_stiff = max(p90_stiff, 0.5 * max_stiff)
-        cond_stiff_cap = min(max(5.0e7 * min_stiff, 5.0e3 * max_stiff), 5.0e11)
+        cond_stiff_cap = min(max(5.0e7 * min_stiff, 5.0e3 * max_stiff), 1.0e11)
         target_stiff = min(max(1.0e4 * ref_stiff, 1.0e6), cond_stiff_cap)
         max_zi_w = min(max(1.5e7, 200.0 * max_w), 2.5e8)
-        min_zi_w = min(max(1.0e4, 10.0 * max_w), max_zi_w)
-        zi_node_w = np.clip(target_stiff / y_row_sq, min_zi_w, max_zi_w)
+        min_zi_w = min(max(1.0e5, 10.0 * med_w), max_zi_w)
+        zi_floor = np.where(y_row_sq > 1.0e4, 1.0e5, min_zi_w)
+        zi_node_w = np.clip(target_stiff / y_row_sq, zi_floor, max_zi_w)
         ext_node_w = float(np.clip(max(10.0, 2.0 * med_w), 10.0, 500.0))
         node_w = np.where(zi_bus_mask, zi_node_w, ext_node_w)
 
@@ -6115,11 +6117,13 @@ class ACStateEstimator:
                             s_pos = int(node_plan_pos[dp_i])
                             if 0 <= s_pos < node_count:
                                 mt_i = int(bmt[r_b])
+                                low_z_bus = bool(zi_bus_mask[s_pos]) and float(y_row_sq[s_pos]) > 1.0e4
+                                aligned_w = float(node_w[s_pos]) if low_z_bus else max(float(base_table.weight[r_b]), float(node_w[s_pos]))
                                 if mt_i == MEAS_TYPE_P_BALANCE:
-                                    base_table.weight[r_b] = max(float(base_table.weight[r_b]), float(node_w[s_pos]))
+                                    base_table.weight[r_b] = aligned_w
                                     need_p[s_pos] = False
                                 elif mt_i == MEAS_TYPE_Q_BALANCE:
-                                    base_table.weight[r_b] = max(float(base_table.weight[r_b]), float(node_w[s_pos]))
+                                    base_table.weight[r_b] = aligned_w
                                     need_q[s_pos] = False
 
         full_row_count = 2 * node_count
@@ -10357,6 +10361,7 @@ class ACStateEstimator:
         weighted_residual = None if (weights_are_uniform or (active_measurement_run and not weight_masked)) else np.empty_like(weight)
         converged = False
         max_correction = np.inf
+        va_max_correction = np.inf
         objective = np.inf
         iteration = 0
         H = None
@@ -10418,6 +10423,7 @@ class ACStateEstimator:
         frozen_steps = 0
         prev_max_correction = np.inf
         prev_rms_correction = np.inf
+        va_prev_rms_correction = np.inf
         prev_step_accepted = False
         last_factor_x_disp = 0.0
         woodbury_tried = False
@@ -10560,7 +10566,7 @@ class ACStateEstimator:
             np.flatnonzero(
                 (np.asarray(cur_tbl_nf.device_type_code, dtype=np.int16) == DEVICE_TYPE_ACPowerBalance)
                 & np.asarray(cur_tbl_nf.valid, dtype=bool)
-                & (weight > 0.0)
+                & (weight >= 1.0e4)
             )
             if (self.n_state >= 10000 and cur_tbl_nf is not None and int(cur_tbl_nf.idx.size) == n_meas)
             else np.empty(0, dtype=np.int64)
@@ -11071,6 +11077,8 @@ class ACStateEstimator:
                     final_quantities_current = False
                     break
                 max_correction = float(np.max(np.abs(dx))) if dx.size else 0.0
+                va_end_corr = min(int(self.base_switch_re), int(dx.size))
+                va_max_correction = float(np.max(np.abs(dx[:va_end_corr]))) if va_end_corr > 0 else max_correction
                 last_factor_x_disp = max_correction
 
             damped_kkt_ok = False
@@ -11261,7 +11269,7 @@ class ACStateEstimator:
                 # 确认已到达带约束局部极小驻点并优雅收敛
                 if (
                     not _state_out_of_bounds(x)
-                    and max_correction <= 5e-3
+                    and va_max_correction <= (0.1 if self.n_state > self.base_switch_re else 5e-3)
                     and rhs is not None
                     and rhs.size > 0
                 ):
@@ -11288,7 +11296,11 @@ class ACStateEstimator:
                         scaled_vec_st = np.abs(eff_rhs_st) / np.maximum(diag_g_st, 1.0)
                         va_end_st = min(int(self.base_switch_re), int(scaled_vec_st.size))
                         va_g_st = float(np.max(scaled_vec_st[:va_end_st])) if va_end_st > 0 else 0.0
-                        if va_g_st <= max(5e-4, 500.0 * self.tol):
+                        sw_g_st = float(np.max(scaled_vec_st[va_end_st:])) if va_end_st < int(scaled_vec_st.size) else 0.0
+                        if va_g_st <= max(1e-4, 100.0 * self.tol) and sw_g_st <= max(5e-3, 5000.0 * self.tol):
+                            converged = True
+                            max_correction = min(max_correction, max(va_g_st, sw_g_st))
+                        elif max_correction <= 5e-3 and va_g_st <= max(5e-4, 500.0 * self.tol):
                             converged = True
                 final_quantities_current = factor_is_current_weights
                 break
@@ -11307,6 +11319,12 @@ class ACStateEstimator:
             last_step_max_correction = prev_max_correction
             prev_max_correction = max_correction
             prev_rms_correction = float(np.sqrt(float(np.dot(dx, dx)) / dx.size)) if dx.size else 0.0
+            va_end_rms = min(int(self.base_switch_re), int(dx.size))
+            va_prev_rms_correction = (
+                float(np.sqrt(float(np.dot(dx[:va_end_rms], dx[:va_end_rms])) / va_end_rms))
+                if va_end_rms > 0
+                else prev_rms_correction
+            )
             objective_change = abs(previous_objective - objective)
             stagnation_tol = max(1e-14, 1e-10 * (abs(previous_objective) + 1.0))
             gn_actual_drop = previous_objective - objective
@@ -11662,7 +11680,7 @@ class ACStateEstimator:
                 rel_obj_chg = abs(float(objective_change)) / max(abs(float(objective)), 1.0)
                 zi_nf_ok = bool(nf_zi_rows.size == 0 or float(np.max(np.abs(residual[nf_zi_rows]))) <= 5.0e-3)
                 in_bdr_coarse_phase = bool(
-                    _skip_terminal_alm or coarse_lb_sq is not None or _max_iter_cap is not None
+                    _skip_terminal_alm or coarse_lb_sq is not None
                 )
                 if in_bdr_coarse_phase:
                     if rel_obj_chg <= 2.0e-4 and prev_rms_correction <= 2.5e-2 and zi_nf_ok:
@@ -11678,8 +11696,8 @@ class ACStateEstimator:
                 elif (
                     iteration >= 32
                     and rel_obj_chg <= 1.0e-7
-                    and prev_rms_correction <= 5.0e-4
-                    and max_correction <= 5.0e-3
+                    and va_prev_rms_correction <= 5.0e-4
+                    and va_max_correction <= 5.0e-3
                     and zi_nf_ok
                     and not _state_out_of_bounds(x)
                 ):
@@ -11804,10 +11822,11 @@ class ACStateEstimator:
             if ac_tbl_alm is not None and int(ac_tbl_alm.idx.size) == n_meas:
                 ac_dt_alm = np.asarray(ac_tbl_alm.device_type_code, dtype=np.int16)
                 ac_val_alm = np.asarray(ac_tbl_alm.valid, dtype=bool)
+                ac_alm_w_gate = 1.0e4 if (self.n_state >= 10000 and int(getattr(self, "n_load_power", 0)) == 0) else 0.0
                 ac_zi_rows = np.flatnonzero(
                     (ac_dt_alm == DEVICE_TYPE_ACPowerBalance)
                     & ac_val_alm
-                    & (weight > 0.0)
+                    & (weight > ac_alm_w_gate)
                 )
                 if ac_zi_rows.size > 0:
                     best_ac_zi = float(np.max(np.abs(residual[ac_zi_rows])))
@@ -12007,14 +12026,19 @@ class ACStateEstimator:
                 | (x[vc_chk_pre] >= float(self.voltage_max) - 1e-3)
             )
         )
+        has_sw_aux = bool(self.n_state > self.base_switch_re)
         if (
             (not converged)
             and (not coarse_stopped)
-            and (not hit_ac_iter_cap)
-            and (curvature_damping_active or step_damping > 0.0 or has_ac_wall_pin)
+            and ((not hit_ac_iter_cap) or (not _skip_terminal_alm and iteration >= 24))
+            and (curvature_damping_active or step_damping > 0.0 or has_ac_wall_pin or (not _skip_terminal_alm and iteration >= 24))
             and iteration >= 3
             and np.isfinite(objective)
-            and max_correction <= (0.1 if has_ac_wall_pin else 5.0e-3)
+            and (
+                va_max_correction <= (0.15 if (has_ac_wall_pin or has_sw_aux) else 5.0e-3)
+                or force_lm_damping >= 100.0
+                or (not _skip_terminal_alm and va_prev_rms_correction <= 5.0e-3)
+            )
             and H is not None
             and not _state_out_of_bounds(x)
         ):
@@ -12042,8 +12066,12 @@ class ACStateEstimator:
                     if ac_chk.size:
                         va_g_chk = max(va_g_chk, float(np.max(sv_chk[ac_chk])))
                     all_g_chk = float(np.max(sv_chk)) if sv_chk.size else 0.0
-                    if va_g_chk <= max(1e-4, 100.0 * self.tol) and all_g_chk <= max(5e-4, 500.0 * self.tol):
+                    sw_tol_chk = max(5e-3, 5000.0 * self.tol) if has_sw_aux else max(5e-4, 500.0 * self.tol)
+                    if va_g_chk <= max(1e-4, 100.0 * self.tol) and all_g_chk <= sw_tol_chk:
                         converged = True
+                        max_correction = min(max_correction, max(va_g_chk, all_g_chk))
+                        if _skip_terminal_alm:
+                            alm_was_skipped = True
         if observability is None:
             if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
                 observability = ObservabilityResult(
@@ -12140,7 +12168,8 @@ class ACStateEstimator:
             return cur_res
         dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
         val_arr = np.asarray(tbl.valid, dtype=bool)
-        eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > 0.0))
+        ac_proj_w_gate = 1.0e4 if (self.n_state >= 10000 and int(getattr(self, "n_load_power", 0)) == 0) else 0.0
+        eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > ac_proj_w_gate))
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -12349,6 +12378,7 @@ class ACStateEstimator:
             measurement_table,
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
         )
+        z_vals_ac = np.asarray(measurement_table.value, dtype=np.float64)
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
@@ -12359,6 +12389,9 @@ class ACStateEstimator:
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
             group_ids=elec_group_ids,
+            z_values=z_vals_ac,
+            z_est=result.z_est,
+            leverage=leverage,
             min_bucket_size=12 if elec_group_ids is not None else 30,
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
@@ -12384,7 +12417,14 @@ class ACStateEstimator:
                     row_pos=row_pos,
                 )
             )
-        bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
+        if per_row_thr is not None and len(bad_items) > 1:
+            bad_items.sort(
+                key=lambda item: float(item.normalized_residual)
+                / max(float(per_row_thr[int(item.row_pos)]), 1.0e-12),
+                reverse=True,
+            )
+        else:
+            bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
         populate_bad_data_device_names(bad_items, self.measurement_device_names)
         self._last_leverage_cache = (id(result), leverage, cached_factor)
         if profile_start is not None:
@@ -12614,6 +12654,11 @@ class ACStateEstimator:
             if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
                 return None
             lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            z_vals_fast_ac = (
+                (res_obj.z_est + res_obj.residual)
+                if (res_obj.z_est is not None and res_obj.z_est.size == n_base)
+                else None
+            )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
                 int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
@@ -12623,6 +12668,8 @@ class ACStateEstimator:
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
                 group_ids=base_elec_groups,
+                z_values=z_vals_fast_ac,
+                z_est=res_obj.z_est,
                 min_bucket_size=12 if base_elec_groups is not None else 30,
             )
             return r_thr
@@ -12736,7 +12783,8 @@ class ACStateEstimator:
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )
-        init_iter_cap = min(int(self.max_iter), 28) if (self.n_state >= 8000 and max_remove > 0) else None
+        _ac_init_cap = 28 if self.n_state >= 8000 else 36
+        init_iter_cap = _ac_init_cap if (self.n_state >= 200 and max_remove > 0 and _ac_init_cap < int(self.max_iter)) else None
         result = self.estimate(
             base_plan_tables,
             x0=x0,
@@ -12990,16 +13038,18 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _max_iter_cap=(36 if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
             )
             result = refined
             cur_factor = _extract_ac_factor(result)
             return cur_factor is not None
 
-        def _ensure_exact_result() -> bool:
+        def _ensure_exact_result(iter_cap: Optional[int] = None) -> bool:
             """若当前解来自前期粗收敛早停或中间批删步数截断，则立即按原 tol 严格精算，确保终轮零精度损失。"""
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
             if not (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)):
                 return False
+            _fin_cap = iter_cap if iter_cap is not None else (80 if 80 < int(self.max_iter) else None)
             refined = self.estimate(
                 base_plan_tables,
                 x0=result.x,
@@ -13009,6 +13059,7 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _max_iter_cap=_fin_cap,
             )
             result = refined
             cur_factor = _extract_ac_factor(result)
@@ -13078,7 +13129,7 @@ class ACStateEstimator:
             else:
                 bad_items, normalized = self.identify_bad_data(result, base_threshold)
                 if not bad_items:
-                    _ensure_exact_result()
+                    _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None))
                     bad_items, normalized = self.identify_bad_data(result, base_threshold)
             lev_pair = getattr(self, "_last_leverage_cache", None)
             cur_leverage = lev_pair[1] if (isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(result)) else None
@@ -13652,7 +13703,8 @@ class ACStateEstimator:
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
                 _hint_lm_damping=0.0,
-                _max_iter_cap=(30 if self.n_state >= 10000 else None),
+                _skip_terminal_alm=(self.n_state >= 5000),
+                _max_iter_cap=(30 if (self.n_state >= 200 and 30 < int(self.max_iter)) else None),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
@@ -13689,7 +13741,8 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=(40 if self.n_state >= 10000 else None),
+                _skip_terminal_alm=(self.n_state >= 5000),
+                _max_iter_cap=(36 if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
@@ -13749,9 +13802,14 @@ class ACStateEstimator:
                 continue
             if (
                 (not result.converged)
-                and (not bool(getattr(result, "_coarse_stopped", False)))
-                and (not bool(getattr(result, "_iter_capped", False)))
-                and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
+                and (
+                    (
+                        (not bool(getattr(result, "_coarse_stopped", False)))
+                        and (not bool(getattr(result, "_iter_capped", False)))
+                        and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
+                    )
+                    or (self.n_state >= 5000 and round_idx >= 24)
+                )
             ):
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
                     rescue_rounds += 1
@@ -13770,7 +13828,7 @@ class ACStateEstimator:
                 and not (0 <= int(getattr(item, "row_pos", -1)) < n_base and bool(base_is_pseudo[int(item.row_pos)]))
             ])
             if not candidates:
-                _ensure_exact_result()
+                _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None))
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
@@ -13836,7 +13894,7 @@ class ACStateEstimator:
                 ]
                 if not candidates:
                     if getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False):
-                        _ensure_exact_result()
+                        _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None))
                         bad_items = []
                         continue
                     if not full_normalized_valid:
@@ -14024,7 +14082,7 @@ class ACStateEstimator:
                 sliced_res, _ = _finalize_masked_result(result, trial_factor, None, run_terminal_alm=False)
                 bad_items, normalized_sliced = self.identify_bad_data(sliced_res, base_threshold)
                 if not bad_items and (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)):
-                    if _ensure_exact_result():
+                    if _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None)):
                         trial_factor = cur_factor
                         sliced_res, _ = _finalize_masked_result(result, trial_factor, None, run_terminal_alm=False)
                         bad_items, normalized_sliced = self.identify_bad_data(sliced_res, base_threshold)
@@ -14173,6 +14231,8 @@ class ACStateEstimator:
                             max_batch=batch_max,
                             min_hops=batch_hops,
                             allow_quantile_gate=bool(result.converged),
+                            row_thresholds=cur_row_thr,
+                            group_ids=base_elec_groups,
                         )
                         if batch_max >= 2
                         else []
@@ -14230,9 +14290,9 @@ class ACStateEstimator:
                             )
                             rem_ac_cands = len(valid_cands) - len(batch_rows)
                             mid_ac_iter_cap = (
-                                min(int(self.max_iter), 10 if self.n_state >= 5000 else 22)
+                                min(int(self.max_iter), 12 if self.n_state >= 5000 else 22)
                                 if (
-                                    (round_idx <= 8 and self.n_state >= 5000 and rem_ac_cands >= 32)
+                                    (round_idx <= 26 and self.n_state >= 5000 and rem_ac_cands >= 16)
                                     or (
                                         round_idx <= 20
                                         and self.n_state >= 500
@@ -14240,7 +14300,7 @@ class ACStateEstimator:
                                         and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
                                     )
                                 )
-                                else (min(int(self.max_iter), 36) if self.n_state >= 8000 else None)
+                                else (min(int(self.max_iter), 28) if self.n_state >= 8000 else None)
                             )
                             trial_result = self.estimate(
                                 base_plan_tables,
@@ -14474,12 +14534,55 @@ class ACStateEstimator:
                 if _try_flat_start_fallback():
                     continue
                 break
-        _ensure_exact_result()
+        fin_ac_cap = min(int(self.max_iter), 80) if self.n_state >= 5000 else None
+        _ensure_exact_result(iter_cap=fin_ac_cap)
         if not result.converged and _try_warm_continuation():
-            _ensure_exact_result()
+            _ensure_exact_result(iter_cap=fin_ac_cap)
         if not result.converged and _try_flat_start_fallback():
-            _ensure_exact_result()
-        if not full_normalized_valid:
+            _ensure_exact_result(iter_cap=fin_ac_cap)
+        # 残余离群定权 Cauchy-Lorentz 二次衰减割线凸化镇定：
+        # 针对超高粗差率（12%~20%）下局部单度保护留存的强离群/二阶高曲率电流测点，采用光滑平方衰减 w/(1+(u/c)^2)
+        # 彻底阻断残余强粗差在电流零压差奇点处的二阶反射极限环，并保持局部单度支路满秩二次收敛。
+        if not result.converged and result.x is not None and np.all(np.isfinite(result.x)) and result.residual is not None and result.residual.size == n_base:
+            dt_sec_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
+            real_sec_ac = active_mask & (~base_is_pseudo) & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance) & (masked_weights > 0.5) & (masked_weights <= 1.0e7)
+            if int(np.count_nonzero(real_sec_ac)) >= 16:
+                cur_x_sec = result.x
+                cur_res_sec = result.residual
+                w_work_sec = masked_weights.copy()
+                for c_mult_ac in (3.8, 2.5):
+                    u_sec_ac = np.sqrt(w_work_sec[real_sec_ac]) * np.abs(cur_res_sec[real_sec_ac])
+                    bg_sec_ac = max(1.0, robust_half_normal_scale(u_sec_ac))
+                    c_sec_ac = c_mult_ac * bg_sec_ac
+                    out_sec_ac = u_sec_ac > c_sec_ac
+                    if not np.any(out_sec_ac):
+                        break
+                    r_sec_ac = np.flatnonzero(real_sec_ac)[out_sec_ac]
+                    ratio_sq_ac = (u_sec_ac[out_sec_ac] / np.maximum(c_sec_ac, 1.0e-12)) ** 2
+                    w_work_sec[r_sec_ac] *= np.maximum(1.0 / (1.0 + ratio_sq_ac), 1.0e-4)
+                    sec_ac_res = self.estimate(
+                        base_plan_tables,
+                        x0=cur_x_sec,
+                        verbose=verbose,
+                        _defer_observability=True,
+                        _weight_override=w_work_sec,
+                        _value_override=masked_values,
+                        _shared_aat_solver=shared_aat_solver,
+                        _shared_aat_plan=shared_aat_plan,
+                        _hint_lm_damping=0.0,
+                        _skip_terminal_alm=False,
+                        _max_iter_cap=min(int(self.max_iter), 48),
+                    )
+                    if sec_ac_res.converged:
+                        sec_ac_res.objective = float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
+                        result = sec_ac_res
+                        cur_factor = _extract_ac_factor(result)
+                        full_normalized_valid = False
+                        break
+                    if sec_ac_res.x is not None and np.all(np.isfinite(sec_ac_res.x)) and sec_ac_res.residual is not None:
+                        cur_x_sec = sec_ac_res.x
+                        cur_res_sec = sec_ac_res.residual
+        if not full_normalized_valid and result.converged:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         self._last_bad_data_cache = (

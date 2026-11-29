@@ -4611,6 +4611,7 @@ class DCStateEstimator:
         min_stiff = 10.0
         p90_stiff = 100.0 * med_jac_sq
         max_stiff = p90_stiff
+        med_w = 100.0
         max_w = 100.0
         if base_count > 0:
             bw = np.asarray(base_table.weight, dtype=np.float64)
@@ -4624,6 +4625,7 @@ class DCStateEstimator:
             real_m = bv & (bst == MEAS_STATUS_NORMAL) & (bdt != balance_code) & np.isfinite(bw) & (bw > 0.0)
             if np.any(real_m):
                 rw = bw[real_m]
+                med_w = float(np.median(rw))
                 max_w = float(np.max(rw))
                 is_br_flow = (bdt[real_m] == DEVICE_TYPE_DCBranch) & (
                     ~np.isin(bmt[real_m], (MEAS_TYPE_V, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO))
@@ -4635,13 +4637,14 @@ class DCStateEstimator:
                 max_stiff = float(np.max(real_stiff))
 
         # 精确区分电压测点 (||H||^2=1) 与支路潮流/电流测点 (||H||^2~0.5*jac_sq) 的真实行刚度，
-        # 既消除低阻直流支路高电导压扁紧权重的缺陷，又严格控制正规方程相对条件数以保持机器精度选择逆
+        # 下界以中位数权重 med_w 定标并对超低阻母线放行至 1e5 安全地板，防止极端高精度 max_w 锁死法方程条件数
         ref_stiff = max(p90_stiff, 0.5 * max_stiff)
-        cond_stiff_cap = min(max(5.0e7 * min_stiff, 5.0e3 * max_stiff), 5.0e11)
+        cond_stiff_cap = min(max(5.0e7 * min_stiff, 5.0e3 * max_stiff), 1.0e11)
         target_stiff = min(max(1.0e4 * ref_stiff, 1.0e6), cond_stiff_cap)
         max_zi_w = min(max(1.5e7, 200.0 * max_w), 2.5e8)
-        min_zi_w = min(max(1.0e4, 10.0 * max_w), max_zi_w)
-        node_zi_w = np.clip(target_stiff / jac_sq, min_zi_w, max_zi_w)
+        min_zi_w = min(max(1.0e5, 10.0 * med_w), max_zi_w)
+        zi_floor = np.where(jac_sq > 1.0e4, 1.0e5, min_zi_w)
+        node_zi_w = np.clip(target_stiff / jac_sq, zi_floor, max_zi_w)
 
         if base_count > 0:
             bdt = np.asarray(base_table.device_type_code, dtype=np.int16)
@@ -4653,7 +4656,10 @@ class DCStateEstimator:
                     for r_b in existing_bal.tolist():
                         s_pos = int(bdp_arr[r_b])
                         if 0 <= s_pos < node_count and zi_mask[s_pos]:
-                            base_table.weight[r_b] = max(float(base_table.weight[r_b]), float(node_zi_w[s_pos]))
+                            if float(jac_sq[s_pos]) > 1.0e4:
+                                base_table.weight[r_b] = float(node_zi_w[s_pos])
+                            else:
+                                base_table.weight[r_b] = max(float(base_table.weight[r_b]), float(node_zi_w[s_pos]))
                             zi_mask[s_pos] = False
 
         zi_pos = np.flatnonzero(zi_mask).astype(np.int64)
@@ -8051,6 +8057,7 @@ class DCStateEstimator:
             measurement_table,
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
         )
+        z_vals_dc = np.asarray(measurement_table.value, dtype=np.float64)
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
@@ -8061,6 +8068,9 @@ class DCStateEstimator:
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
             group_ids=elec_group_ids,
+            z_values=z_vals_dc,
+            z_est=result.z_est,
+            leverage=leverage,
             min_bucket_size=12 if elec_group_ids is not None else 30,
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
@@ -8087,7 +8097,14 @@ class DCStateEstimator:
                     row_pos=row_pos,
                 )
             )
-        bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
+        if per_row_thr is not None and len(bad_items) > 1:
+            bad_items.sort(
+                key=lambda item: float(item.normalized_residual)
+                / max(float(per_row_thr[int(item.row_pos)]), 1.0e-12),
+                reverse=True,
+            )
+        else:
+            bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
         populate_bad_data_device_names(bad_items, self.measurement_device_names)
         self._last_leverage_cache = (id(result), leverage, cached_factor)
         if profile_start is not None:
@@ -8317,6 +8334,11 @@ class DCStateEstimator:
             if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
                 return None
             lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            z_vals_fast_dc = (
+                (res_obj.z_est + res_obj.residual)
+                if (res_obj.z_est is not None and res_obj.z_est.size == n_base)
+                else None
+            )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
                 int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
@@ -8326,6 +8348,8 @@ class DCStateEstimator:
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
                 group_ids=base_elec_groups,
+                z_values=z_vals_fast_dc,
+                z_est=res_obj.z_est,
                 min_bucket_size=12 if base_elec_groups is not None else 30,
             )
             return r_thr
@@ -8393,7 +8417,8 @@ class DCStateEstimator:
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )
-        init_dc_iter_cap = min(int(self.max_iter), 28) if (self.n_state >= 8000 and max_remove > 0) else None
+        _dc_init_cap = 28 if self.n_state >= 8000 else 36
+        init_dc_iter_cap = _dc_init_cap if (self.n_state >= 200 and max_remove > 0 and _dc_init_cap < int(self.max_iter)) else None
         result = self.estimate(
             base_plan_tables,
             x0=x0,
@@ -9573,6 +9598,8 @@ class DCStateEstimator:
                             max_batch=batch_max,
                             min_hops=batch_hops,
                             allow_quantile_gate=bool(result.converged),
+                            row_thresholds=cur_row_thr,
+                            group_ids=base_elec_groups,
                         )
                         if batch_max >= 2
                         else []

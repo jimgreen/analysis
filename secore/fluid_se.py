@@ -66,7 +66,9 @@ from secore.se_math import (
     compute_schweppe_gm_weights,
     decorrelate_bad_data_candidates_one_step,
     filter_batch_preserving_column_coverage,
+    filter_batch_preserving_structural_rank,
     measurement_leverage_for_bad_data,
+    robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
@@ -5229,7 +5231,7 @@ class FluidStateEstimator:
             zi_rows,
             evaluate_fn=_eval_fn,
             jacobian_fn=self.jacobian_sparse,
-            eq_scales=np.full(zi_rows.size, f_ref, dtype=np.float64),
+            eq_scales=np.full(zi_rows.size, min(f_ref, 10.0), dtype=np.float64),
             state_scales=state_scales,
             clip_bounds_fn=_clip_fn,
             tol_eq=1.0e-6,
@@ -5418,6 +5420,11 @@ class FluidStateEstimator:
                 fluid_group_ids[np.isin(mt_c, q_codes)] = 5
         else:
             fluid_group_ids = None
+        z_vals_f_id = (
+            np.asarray(table.value, dtype=np.float64)
+            if (table is not None and int(table.value.size) == n_meas)
+            else (result.z_est + result.residual if (result.z_est is not None and result.residual is not None) else None)
+        )
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             threshold_value,
             n_eff if n_eff > 0 else int(np.count_nonzero(weights > 0.0)),
@@ -5428,9 +5435,13 @@ class FluidStateEstimator:
             protected_mask=is_protected,
             critical_mask=critical_mask,
             group_ids=fluid_group_ids,
+            z_values=z_vals_f_id,
+            z_est=result.z_est,
+            leverage=leverage,
             min_bucket_size=8,
         )
         self._last_fluid_per_row_thr = per_row_thr
+        self._last_fluid_group_ids = fluid_group_ids
         hit_pos = (
             np.flatnonzero(normalized > per_row_thr)
             if per_row_thr is not None
@@ -5654,12 +5665,10 @@ class FluidStateEstimator:
                         weight_override=cur_weight,
                     )
                     col_degrees = compute_active_column_degrees(res.H, active_mask, cur_weight)
-                    if res.H is not None and self.state_count < 500_000:
+                    if cur_struct_rank is None and res.H is not None and self.state_count < 500_000:
                         act_r_base = np.flatnonzero(active_mask & (cur_weight > 0.0))
                         H_b_csr = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
                         cur_struct_rank = int(sparse_structural_rank(H_b_csr[act_r_base])) if act_r_base.size else 0
-                    else:
-                        cur_struct_rank = None
                     row_to_item = {int(it.row_pos): it for it in bad_list}
                     need_identify = False
                 if not bad_list:
@@ -5738,6 +5747,8 @@ class FluidStateEstimator:
                 use_fast_hops_f = n_real_valid >= 300 and (
                     auto_burst_f or (max_remove is None and self.params.max_remove is None)
                 )
+                f_row_thr_cur = getattr(self, "_last_fluid_per_row_thr", None)
+                f_grp_cur = getattr(self, "_last_fluid_group_ids", None)
                 selected_pos = select_independent_bad_data_batch(
                     res.H,
                     cand_rows,
@@ -5755,6 +5766,8 @@ class FluidStateEstimator:
                         )
                     ),
                     allow_quantile_gate=bool(res.converged),
+                    row_thresholds=f_row_thr_cur,
+                    group_ids=f_grp_cur,
                 )
                 selected = [cand_rows[k] for k in selected_pos] if selected_pos else [cand_rows[0]]
 
@@ -5769,27 +5782,20 @@ class FluidStateEstimator:
                 if not safe_rows:
                     break
 
-                # 结构满秩前置拦截：O(nnz) 二分图最大匹配（10 万维仅需 ~0.1s），杜绝跳过前置校验后触发连续百轮折半回滚
+                # 横截拟阵基保持批量满秩前置筛选：单次最大匹配精准剥离临界桥测点，消除大尺度热网重复全图匹配
                 trial_rows = list(safe_rows)
-                if self.state_count < 500_000:
-                    while trial_rows:
-                        t_mask = active_mask.copy()
-                        t_w = cur_weight.copy()
-                        t_mask[trial_rows] = False
-                        t_w[trial_rows] = 0.0
-                        if check_active_structural_full_rank(
-                            res.H,
-                            t_mask,
-                            t_w,
-                            baseline_rank=cur_struct_rank,
-                            baseline_col_deg=col_degrees,
-                        ):
-                            break
-                        if len(trial_rows) == 1:
-                            blocked_rows_set.add(trial_rows[0])
-                            trial_rows = []
-                            break
-                        trial_rows = trial_rows[: max(1, len(trial_rows) // 2)]
+                if self.state_count < 500_000 and res.H is not None and trial_rows:
+                    rank_safe_f, perm_crit_f = filter_batch_preserving_structural_rank(
+                        res.H,
+                        active_mask,
+                        cur_weight,
+                        trial_rows,
+                        baseline_rank=cur_struct_rank,
+                        baseline_col_deg=col_degrees,
+                    )
+                    for pc_f in perm_crit_f:
+                        blocked_rows_set.add(int(trial_rows[pc_f]))
+                    trial_rows = [trial_rows[ps_f] for ps_f in rank_safe_f]
                     if not trial_rows:
                         consecutive_rejected_rounds += 1
                         if len(blocked_rows_set) >= 16 or consecutive_rejected_rounds >= 3:
@@ -5845,7 +5851,7 @@ class FluidStateEstimator:
                                 and cand_norms[0] >= max(6.0, 1.5 * float(threshold_value))
                             )
                         )
-                        else None
+                        else (min(int(self.max_iter), 36) if self.state_count >= 500 else None)
                     )
                     trial_res = self.estimate(
                         x0=res.x,
@@ -5994,7 +6000,7 @@ class FluidStateEstimator:
                                 observability=obs,
                                 _weight_override=cur_weight,
                                 _hint_lm_damping=float(getattr(res, "_final_lm_damping", 0.0)),
-                                _max_iter_cap=None,
+                                _max_iter_cap=min(int(self.max_iter), 36),
                                 _skip_terminal_alm=True,
                             )
                             if mid_unlock_res.converged or np.isfinite(mid_unlock_res.objective):
@@ -6008,13 +6014,14 @@ class FluidStateEstimator:
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:
                     break
 
-            if getattr(res, "_iter_capped", False):
+            fin_f_cap = min(int(self.max_iter), 80) if self.state_count >= 5000 else None
+            if getattr(res, "_iter_capped", False) or (not res.converged and self.state_count >= 500):
                 final_f_res = self.estimate(
                     x0=res.x,
                     observability=obs,
                     _weight_override=cur_weight,
                     _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
-                    _max_iter_cap=None,
+                    _max_iter_cap=fin_f_cap,
                     _skip_terminal_alm=False,
                 )
                 if not final_f_res.converged:
@@ -6023,7 +6030,7 @@ class FluidStateEstimator:
                         observability=obs,
                         _weight_override=cur_weight,
                         _hint_lm_damping=0.0,
-                        _max_iter_cap=None,
+                        _max_iter_cap=fin_f_cap,
                         _skip_terminal_alm=False,
                     )
                     if flat_f_res.converged or (
@@ -6031,6 +6038,34 @@ class FluidStateEstimator:
                         and (not np.isfinite(final_f_res.objective) or flat_f_res.objective < final_f_res.objective)
                     ):
                         final_f_res = flat_f_res
+                if (
+                    not final_f_res.converged
+                    and final_f_res.x is not None
+                    and np.all(np.isfinite(final_f_res.x))
+                    and final_f_res.residual is not None
+                    and final_f_res.residual.size == cur_weight.size
+                ):
+                    real_sec_f = active_mask & (~protected_mask) & (cur_weight > 0.0) & (cur_weight <= 1.0e4)
+                    if int(np.count_nonzero(real_sec_f)) >= 12:
+                        u_sec_f = np.sqrt(cur_weight[real_sec_f]) * np.abs(final_f_res.residual[real_sec_f])
+                        bg_sec_f = max(1.0, robust_half_normal_scale(u_sec_f))
+                        c_sec_f = 4.5 * bg_sec_f
+                        out_sec_f = u_sec_f > c_sec_f
+                        if np.any(out_sec_f):
+                            w_sec_f = cur_weight.copy()
+                            r_sec_f = np.flatnonzero(real_sec_f)[out_sec_f]
+                            w_sec_f[r_sec_f] *= np.maximum(c_sec_f / np.maximum(u_sec_f[out_sec_f], 1.0e-12), 1.0e-3)
+                            sec_f_fin = self.estimate(
+                                x0=final_f_res.x,
+                                observability=obs,
+                                _weight_override=w_sec_f,
+                                _hint_lm_damping=0.0,
+                                _max_iter_cap=min(int(self.max_iter), 56),
+                                _skip_terminal_alm=True,
+                            )
+                            if sec_f_fin.converged:
+                                sec_f_fin.objective = float(np.dot(cur_weight, sec_f_fin.residual * sec_f_fin.residual))
+                                final_f_res = sec_f_fin
                 if final_f_res.converged or (not res.converged and np.isfinite(final_f_res.objective)):
                     res = final_f_res
                     need_identify = True

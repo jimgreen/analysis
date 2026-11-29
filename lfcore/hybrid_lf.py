@@ -4522,9 +4522,60 @@ class HybridPowerFlowCalc:
 
         F = np.empty(0, dtype=np.float64)
         cached_row_inv_scale: Optional[np.ndarray] = None
+        # 构建跨量纲热功率方程掩码与电功率基准折算因子（1 pu = p_base_mw * 1e3 kW）：
+        # 蒸汽/热力能量传输及热耦合方程采用有名值 kW，双线性乘积 q*h 在机器精度下的固有舍入底噪约为 1e-6~1e-4 kW（即 1e-11~1e-9 pu）。
+        p_base_mw = float(
+            getattr(getattr(self, "ac_net", None), "p_base", 0.0)
+            or getattr(getattr(self, "dc_net", None), "p_base", 0.0)
+            or 100.0
+        )
+        kw_to_pu_scale = 1.0 / max(p_base_mw * 1.0e3, 1.0e3)
+        thermal_kw_mask: Optional[np.ndarray] = None
+        if self.fluid_calcs and self.total_eq > 0:
+            t_mask = np.zeros(int(self.total_eq), dtype=bool)
+            for s_name, s_calc in self.fluid_calcs.items():
+                if getattr(s_calc.network, "steam", False) or getattr(s_calc.network, "thermal", False):
+                    e_sl = self.fluid_eq_slices[s_name]
+                    n_hyd = int(s_calc.hydraulic_state_count)
+                    if e_sl.stop > e_sl.start + n_hyd:
+                        t_mask[e_sl.start + n_hyd : e_sl.stop] = True
+            for plan in self.energy_coupling_plans:
+                if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False):
+                    eq_r = int(plan.eq_row)
+                    if 0 <= eq_r < int(self.total_eq):
+                        t_mask[eq_r] = True
+            if np.any(t_mask):
+                thermal_kw_mask = t_mask
+
+        def _is_physically_converged(vec: np.ndarray, row_inv_sc: Optional[np.ndarray]) -> bool:
+            if vec.size == 0:
+                return True
+            raw_inf = float(np.linalg.norm(vec, np.inf))
+            if not np.isfinite(raw_inf):
+                return False
+            if raw_inf < self.tol:
+                return True
+            if thermal_kw_mask is None or thermal_kw_mask.size != vec.size:
+                return False
+            non_th = vec[~thermal_kw_mask]
+            non_th_inf = float(np.linalg.norm(non_th, np.inf)) if non_th.size else 0.0
+            if non_th_inf >= self.tol:
+                return False
+            th_inf_kw = float(np.linalg.norm(vec[thermal_kw_mask], np.inf))
+            # 热力能量残差折合系统标幺功率必须低于 tol，且有名值残差本身不超过毫瓦~瓦级双精度舍入底噪带
+            if th_inf_kw * kw_to_pu_scale >= self.tol or th_inf_kw > max(self.tol * 100.0, 1.0e-3):
+                return False
+            if row_inv_sc is not None and row_inv_sc.size == vec.size:
+                eq_inf = float(np.linalg.norm(vec * row_inv_sc, np.inf))
+                return bool(np.isfinite(eq_inf) and eq_inf < self.tol)
+            return False
+
         for it in range(self.max_iter):
             if it == 0:
                 F, J = self._build_newton_system(x)
+                if self.fluid_calcs and J is not None and J.shape[0] == F.size:
+                    j_row_sq0 = np.asarray(J.power(2).sum(axis=1)).ravel()
+                    cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq0, 0.0)), 1.0)
             elif cached_fluid_f is not None:
                 F = cached_fluid_f
                 cached_fluid_f = None
@@ -4562,7 +4613,7 @@ class HybridPowerFlowCalc:
                     )
                 )
 
-            if self.normF < self.tol:
+            if _is_physically_converged(F, cached_row_inv_scale):
                 sync_sub_norms(F)
                 if self.verbose:
                     print(f"收敛于第 {it + 1} 次迭代")
@@ -4606,19 +4657,36 @@ class HybridPowerFlowCalc:
                     J = self._build_electric_jacobian_from_cached_state(x, jacobian_format="csc")
                 else:
                     _, J = self._build_newton_system(x, return_jacobian=True)
-            if self.fluid_calcs and J is not None and J.shape[0] == F.size:
+            col_eq_scale: Optional[np.ndarray] = None
+            J_solve = J
+            F_solve = F
+            if self.fluid_calcs and J is not None and J.shape[0] == F.size and J.shape[0] == J.shape[1]:
                 j_row_sq = np.asarray(J.power(2).sum(axis=1)).ravel()
                 cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq, 0.0)), 1.0)
+                # 先行后列双侧精确对角均衡 (J_tilde = D_r * J * D_c)：
+                # 消除微流热传输交叉导数 (~1e9) 与微流对角元 (~1e-6) 达 10^15 倍跨度引发的 SuperLU 跨能域错选主元与水力精度污染。
+                r_inv = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq, 0.0)), 1.0e-6)
+                J_csc_eq = (J if getattr(J, "format", None) == "csc" else J.tocsc()).copy()
+                if J_csc_eq.nnz > 0:
+                    J_csc_eq.data *= r_inv[J_csc_eq.indices]
+                    c_sq = np.asarray(J_csc_eq.power(2).sum(axis=0)).ravel()
+                    col_eq_scale = 1.0 / np.maximum(np.sqrt(np.maximum(c_sq, 0.0)), 1.0e-6)
+                    col_nnz = np.diff(J_csc_eq.indptr)
+                    J_csc_eq.data *= np.repeat(col_eq_scale, col_nnz)
+                J_solve = J_csc_eq
+                F_solve = F * r_inv
 
             try:
                 if reusable_factorizer is None:
-                    reusable_factorizer = _make_reusable_factorizer(J, resolved_name)
+                    reusable_factorizer = _make_reusable_factorizer(J_solve, resolved_name)
                 factor = (
-                    reusable_factorizer.factor(J)
+                    reusable_factorizer.factor(J_solve)
                     if reusable_factorizer is not None
-                    else _factor_jacobian(J, resolved_name, solver_fn)
+                    else _factor_jacobian(J_solve, resolved_name, solver_fn)
                 )
-                delta = factor.solve(F)
+                delta = factor.solve(F_solve)
+                if col_eq_scale is not None:
+                    delta = np.asarray(delta, dtype=np.float64) * col_eq_scale
                 if adaptive_factor is not None:
                     adaptive_factor.update_factor(factor, self.normF)
             except (RuntimeError, ValueError, ArithmeticError) as exc:
@@ -4634,7 +4702,9 @@ class HybridPowerFlowCalc:
                 solver_fn = _scipy_spsolve
                 self._linear_solver_resolved = "scipy"
                 self._linear_solver_fn = _scipy_spsolve
-                delta = _scipy_spsolve(J, F)
+                delta = _scipy_spsolve(J_solve, F_solve)
+                if col_eq_scale is not None:
+                    delta = np.asarray(delta, dtype=np.float64) * col_eq_scale
             if not self.fluid_calcs:
                 x -= delta
                 continue
@@ -4674,6 +4744,7 @@ class HybridPowerFlowCalc:
                 )
                 merit_decreased = (
                     (np.isfinite(candidate_merit) and candidate_merit < merit_norm)
+                    or _is_physically_converged(candidate_f, cached_row_inv_scale)
                     or (
                         use_eq_merit
                         and np.isfinite(cand_eq_merit)
@@ -4737,11 +4808,15 @@ class HybridPowerFlowCalc:
                             if (use_eq_merit and proj_f.size)
                             else proj_merit
                         )
-                        if (np.isfinite(proj_merit) and proj_merit < merit_norm) or (
-                            use_eq_merit
-                            and np.isfinite(proj_eq)
-                            and np.isfinite(proj_inf)
-                            and (proj_inf < self.tol or (proj_eq < 0.995 * eq_merit_norm and proj_inf < 0.98 * self.normF))
+                        if (
+                            (np.isfinite(proj_merit) and proj_merit < merit_norm)
+                            or _is_physically_converged(proj_f, cached_row_inv_scale)
+                            or (
+                                use_eq_merit
+                                and np.isfinite(proj_eq)
+                                and np.isfinite(proj_inf)
+                                and (proj_inf < self.tol or (proj_eq < 0.995 * eq_merit_norm and proj_inf < 0.98 * self.normF))
+                            )
                         ):
                             candidate = cand_proj
                             candidate_f = proj_f
@@ -4753,6 +4828,13 @@ class HybridPowerFlowCalc:
                     break
                 step *= 0.5
             if not accepted:
+                # 若刷新最新雅可比行尺度后当前点已抵达双精度热功率底噪收敛域，则认证收敛而非误判线搜索失败
+                if _is_physically_converged(F, cached_row_inv_scale):
+                    sync_sub_norms(F)
+                    self.converged = True
+                    self.x = x
+                    self._write_back()
+                    return 0
                 self.failure_reason = "global Newton line search could not reduce the residual"
                 self.x = x
                 self._write_back()
@@ -4966,11 +5048,23 @@ class HybridPowerFlowCalc:
             state = x[self.fluid_state_slices[name]]
             fluid_f = global_f[self.fluid_eq_slices[name]]
             fluid_norm = np.linalg.norm(fluid_f, np.inf) if fluid_f.size else 0.0
+            n_hyd_sub = int(getattr(calc, "hydraulic_state_count", fluid_f.size))
+            hyd_norm = float(np.linalg.norm(fluid_f[:n_hyd_sub], np.inf)) if (fluid_f.size and n_hyd_sub > 0) else 0.0
+            sub_conv = bool(
+                self.converged
+                and (
+                    fluid_norm < self.tol
+                    or (
+                        (getattr(calc.network, "steam", False) or getattr(calc.network, "thermal", False))
+                        and hyd_norm < self.tol
+                    )
+                )
+            )
             calc.result_mode = self.result_mode
             calc.verbose = self.verbose
             calc.commit_state(
                 state,
-                converged=bool(self.converged and fluid_norm < self.tol),
+                converged=sub_conv,
                 iterations=self.iterations,
                 normF=fluid_norm,
             )

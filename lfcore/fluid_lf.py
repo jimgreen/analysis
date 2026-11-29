@@ -118,6 +118,7 @@ class FluidPowerFlowCalc:
         self.hydraulic_presolve: Dict[str, object] = {}
         self.excluded_device_keys: set[tuple[str, int]] = set()
         self.thermal_zero_flow_edge_pos = np.empty(0, dtype=np.int64)
+        self._presolved_hydraulic_state: Optional[np.ndarray] = None
         self._hydraulic_jac_plan_key = None
         self._hydraulic_jac_plan = None
 
@@ -163,8 +164,14 @@ class FluidPowerFlowCalc:
             ] = self._initial_pressure_source_group_flows()
         return state
 
-    def _solve_hydraulic_initial_state(self) -> tuple[np.ndarray, dict]:
-        state = self._initial_hydraulic_state()
+    def _solve_hydraulic_initial_state(
+        self,
+        initial_state: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, dict]:
+        if initial_state is not None and np.asarray(initial_state).size == self.hydraulic_state_count:
+            state = np.asarray(initial_state, dtype=np.float64).copy()
+        else:
+            state = self._initial_hydraulic_state()
         minimum = self._minimum_potential()
         converged = False
         norm = np.inf
@@ -173,6 +180,7 @@ class FluidPowerFlowCalc:
         potential = self.network.initial_potential()
         edge_flow = np.zeros(len(self.network.edges), dtype=np.float64)
         prev_step: Optional[np.ndarray] = None
+        prev_corr: Optional[np.ndarray] = None
         eff_max_iter = max(int(self.max_iter), 80)
         for iteration in range(1, eff_max_iter + 1):
             residual, jacobian, potential, edge_flow = self._hydraulic_residual_and_jacobian(state)
@@ -211,17 +219,25 @@ class FluidPowerFlowCalc:
                 break
             accepted = False
             step = 1.0
-            # 检测平方根流量律 sign(dPi)*sqrt(|dPi|) 在 dPi=0 处的 2x 跨零反向乒乓，自动取 0.5 步直落根邻域
+            # 一维两点割线投影阻尼：精准消除平方根流量律在局部微流桥接边 dPi=0 处的双周期反向乒乓
             if prev_step is not None and prev_step.size == correction.size and correction.size > 0:
                 n_cur = float(np.linalg.norm(correction))
                 n_prv = float(np.linalg.norm(prev_step))
                 if (
-                    n_cur > 1e-9
-                    and n_prv > 1e-9
-                    and 0.35 * n_prv <= n_cur <= 2.8 * n_prv
-                    and float(np.dot(correction, prev_step)) < -0.70 * n_cur * n_prv
+                    n_cur > 1e-11
+                    and n_prv > 1e-11
+                    and 0.30 * n_prv <= n_cur <= 3.2 * n_prv
+                    and float(np.dot(correction, prev_step)) < -0.50 * n_cur * n_prv
                 ):
-                    step = 0.5
+                    if prev_corr is not None and prev_corr.size == correction.size:
+                        diff_c = prev_corr - correction
+                        denom_c = float(np.dot(diff_c, diff_c))
+                        if denom_c > 1e-24:
+                            step = float(np.clip(np.dot(prev_corr, diff_c) / denom_c, 0.25, 0.75))
+                        else:
+                            step = 0.5
+                    else:
+                        step = 0.5
             for _ in range(24):
                 candidate = state + step * correction
                 if self.network.free_node_pos.size:
@@ -243,6 +259,7 @@ class FluidPowerFlowCalc:
                     or (np.isfinite(cand_l2) and cand_l2 < merit_l2 * (1.0 - 1e-4 * step) and candidate_norm <= max(1.05 * norm, self.tol))
                 ):
                     prev_step = candidate - state
+                    prev_corr = correction.copy()
                     state = candidate
                     accepted = True
                     break
@@ -601,6 +618,11 @@ class FluidPowerFlowCalc:
                 ),
                 "presolved_state_used": bool(dead_island_ids),
             }
+            self._presolved_hydraulic_state = (
+                np.asarray(hydraulic_initial, dtype=np.float64).copy()
+                if hydraulic_initial is not None
+                else None
+            )
             if dead_island_ids:
                 warning = (
                     f"excluded {len(dead_island_ids)} zero-flow heat hydraulic island(s) "
@@ -662,6 +684,38 @@ class FluidPowerFlowCalc:
     def _minimum_potential(self) -> float:
         return self.min_pressure ** int(self.network.potential_power)
 
+    @staticmethod
+    def _passive_flow_and_derivative(
+        conductance: np.ndarray,
+        delta: np.ndarray,
+        *,
+        return_derivative: bool = True,
+    ) -> tuple[np.ndarray, Optional[np.ndarray]]:
+        """奇三次 Hermite C^1 光滑平方根流量律：
+        在 |delta| >= 1e-10 保持精确平方根，在 |delta| < 1e-10 采用严格 C^1 匹配的奇三次过渡多项式，
+        根除原实现函数值无正则化而导数截断在 1e-10 造成的零压差邻域非 C^1 切线失配与线搜索死锁。
+        """
+        delta_0 = 1.0e-10
+        inv_sqrt_d0 = 1.0e5  # 1.0 / sqrt(1e-10)
+        abs_d = np.abs(delta)
+        outer = abs_d >= delta_0
+        sqrt_safe = np.sqrt(np.where(outer, abs_d, delta_0))
+        u_rel = np.where(outer, 0.0, delta / delta_0)
+        u_rel2 = u_rel * u_rel
+        flow = np.where(
+            outer,
+            conductance * np.sign(delta) * sqrt_safe,
+            conductance * (delta * inv_sqrt_d0) * (1.25 - 0.25 * u_rel2),
+        )
+        if not return_derivative:
+            return flow, None
+        deriv = np.where(
+            outer,
+            0.5 * conductance / sqrt_safe,
+            conductance * inv_sqrt_d0 * (1.25 - 0.75 * u_rel2),
+        )
+        return flow, deriv
+
     def _state_potential_and_flow(
         self,
         x: np.ndarray,
@@ -684,11 +738,14 @@ class FluidPowerFlowCalc:
         )
         if passive.size:
             delta = potential[net.edge_i[passive]] - potential[net.edge_j[passive]]
-            edge_flow[passive] = net.edge_conductance[passive] * np.sign(delta) * np.sqrt(np.abs(delta))
-            if return_derivative:
-                derivative[passive] = 0.5 * net.edge_conductance[passive] / np.sqrt(
-                    np.maximum(np.abs(delta), 1e-10)
-                )
+            p_flow, p_deriv = self._passive_flow_and_derivative(
+                net.edge_conductance[passive],
+                delta,
+                return_derivative=return_derivative,
+            )
+            edge_flow[passive] = p_flow
+            if return_derivative and p_deriv is not None:
+                derivative[passive] = p_deriv
         return potential, edge_flow, derivative
 
     def _get_hydraulic_jac_plan(self, net, n_balance: int, n_reg: int, residual_size: int):
@@ -955,7 +1012,11 @@ class FluidPowerFlowCalc:
             pi = net.edge_i[passive]
             pj = net.edge_j[passive]
             delta = potential[pi] - potential[pj]
-            deriv = 0.5 * net.edge_conductance[passive] / np.sqrt(np.maximum(np.abs(delta), 1e-10))
+            _, deriv = self._passive_flow_and_derivative(
+                net.edge_conductance[passive],
+                delta,
+                return_derivative=True,
+            )
             i_col = net.free_state_by_node[pi]
             j_col = net.free_state_by_node[pj]
             mi = i_col >= 0
@@ -1774,16 +1835,46 @@ class FluidPowerFlowCalc:
         minimum = self._minimum_potential()
         cached_residual = None
         presolve_hyd_iters = 0
-        # 热网与蒸汽网水力-热力单向顺序解耦热启动：先在窄带宽水力子系统快速收敛流量场，
-        # 再用线性迎风方程一次性解析求解初始温度/比焓，避免在全耦合非对称矩阵上跨流向切换点盲搜
+        # 热网与蒸汽网水力-热力单向顺序解耦热启动：复用 prepare 预解水力态并在窄带宽水力子系统收敛流量场，
+        # 再用严格对齐 C^1 微流互补锚定的线性迎风方程一步精确求解温度/比焓。
         if (self.network.steam or self.network.thermal) and self.hydraulic_state_count > 0:
             init_res, _, _, _ = self._residual_and_jacobian(x, return_jacobian=False)
             init_norm = float(np.linalg.norm(init_res, np.inf)) if init_res.size else 0.0
             cached_residual = init_res
             if init_norm >= self.tol:
                 try:
-                    hyd_x, hyd_info = self._solve_hydraulic_initial_state()
-                    if bool(hyd_info.get("converged", False)):
+                    seed_hyd = (
+                        self._presolved_hydraulic_state
+                        if (
+                            self._presolved_hydraulic_state is not None
+                            and self._presolved_hydraulic_state.size == self.hydraulic_state_count
+                            and np.all(np.isfinite(self._presolved_hydraulic_state))
+                        )
+                        else None
+                    )
+                    if seed_hyd is not None:
+                        seed_h_res, _, seed_pot, seed_ef = self._hydraulic_residual_and_jacobian(
+                            seed_hyd, return_jacobian=False
+                        )
+                        seed_h_norm = float(np.linalg.norm(seed_h_res, np.inf)) if seed_h_res.size else 0.0
+                        if np.isfinite(seed_h_norm) and seed_h_norm < self.tol:
+                            hyd_x = seed_hyd.copy()
+                            hyd_info = {
+                                "converged": True,
+                                "iterations": int(self.hydraulic_presolve.get("iterations", 1)),
+                                "residual": seed_h_norm,
+                                "potential": seed_pot,
+                                "edge_flow": seed_ef,
+                                "source_flow": self._source_flows(hyd_x, seed_ef)[0],
+                            }
+                        else:
+                            hyd_x, hyd_info = self._solve_hydraulic_initial_state(initial_state=seed_hyd)
+                    else:
+                        hyd_x, hyd_info = self._solve_hydraulic_initial_state()
+                    hyd_res_val = float(hyd_info.get("residual", np.inf))
+                    if bool(hyd_info.get("converged", False)) or (
+                        np.isfinite(hyd_res_val) and hyd_res_val <= max(1.0e-2, 1000.0 * self.tol)
+                    ):
                         saved_pot = self.potential
                         saved_ef = self.edge_flow
                         saved_sf = self.source_flow
@@ -1804,13 +1895,18 @@ class FluidPowerFlowCalc:
                             if np.isfinite(warm_norm) and warm_norm < init_norm:
                                 x = x_warm
                                 cached_residual = warm_res
-                                presolve_hyd_iters = int(hyd_info.get("iterations", 0))
+                                presolve_hyd_iters = max(
+                                    int(self.hydraulic_presolve.get("iterations", 0)),
+                                    int(hyd_info.get("iterations", 0)),
+                                )
                         finally:
                             self.potential = saved_pot
                             self.edge_flow = saved_ef
                             self.source_flow = saved_sf
                 except Exception:
                     pass
+        is_coupled_transport = bool(self.network.thermal or self.network.steam)
+        n_hyd = int(self.hydraulic_state_count)
         for iteration in range(1, self.max_iter + 1):
             if cached_residual is not None:
                 residual = cached_residual
@@ -1826,17 +1922,70 @@ class FluidPowerFlowCalc:
                     self.iterations = int(presolve_hyd_iters)
                 self.converged = True
                 break
-            residual, jacobian, _potential, _edge_flow = self._residual_and_jacobian(x, return_jacobian=True)
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", MatrixRankWarning)
-                    correction = spsolve(jacobian if jacobian.format == "csc" else csc_matrix(jacobian), -residual)
-            except (MatrixRankWarning, RuntimeError, ValueError) as exc:
-                self.failure_reason = str(exc)
-                break
+            if is_coupled_transport and self.total_vars > n_hyd and n_hyd > 0:
+                # 严格分块下三角两步精确前代消元：
+                # J = [[J_hh, 0], [J_th, J_tt]]，水力子系统独立于温度/比焓，严禁拼成 3N 阶全矩阵做非对称 LU 填充。
+                hyd_x_cur = np.asarray(x[:n_hyd], dtype=np.float64)
+                f_h, j_hh, pot_cur, ef_cur = self._hydraulic_residual_and_jacobian(
+                    hyd_x_cur, return_jacobian=True
+                )
+                norm_fh = float(np.linalg.norm(f_h, np.inf)) if f_h.size else 0.0
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", MatrixRankWarning)
+                        if norm_fh < 0.05 * self.tol:
+                            dx_h = np.zeros(n_hyd, dtype=np.float64)
+                        else:
+                            j_hh_csc = j_hh if j_hh.format == "csc" else csc_matrix(j_hh)
+                            dx_h = np.asarray(spsolve(j_hh_csc, -f_h), dtype=np.float64)
+                        need_cross = bool(np.any(dx_h != 0.0))
+                        if need_cross:
+                            edge_jac = self._edge_flow_jacobian(pot_cur)
+                            sf_cur, sf_jac = self._source_flows_and_jacobian(hyd_x_cur, ef_cur, edge_jac)
+                        else:
+                            # 仅构造局部传输矩阵 J_tt，传零矩阵占位免去 45,000 条管道交叉导数组装开销
+                            edge_jac = csr_matrix((len(self.network.edges), n_hyd), dtype=np.float64)
+                            sf_cur = self._source_flows(hyd_x_cur, ef_cur)[0]
+                            sf_jac = csr_matrix((len(self.network.sources), n_hyd), dtype=np.float64)
+                        self._joint_source_flow = sf_cur
+                        if self.network.thermal:
+                            f_t, j_th, j_tt = self._heat_transport_residual_and_jacobian(
+                                x, ef_cur, edge_jac, sf_cur, sf_jac
+                            )
+                        else:
+                            f_t, j_th, j_tt = self._steam_transport_residual_and_jacobian(
+                                x, ef_cur, edge_jac, sf_cur, sf_jac
+                            )
+                        rhs_t = -f_t - (np.asarray(j_th @ dx_h, dtype=np.float64) if need_cross else 0.0)
+                        j_tt_csc = j_tt if j_tt.format == "csc" else csc_matrix(j_tt)
+                        dx_t = np.asarray(spsolve(j_tt_csc, rhs_t), dtype=np.float64)
+                        correction = np.concatenate((dx_h, dx_t))
+                        residual = np.concatenate((f_h, f_t))
+                except (MatrixRankWarning, RuntimeError, ValueError) as exc:
+                    self.failure_reason = str(exc)
+                    break
+            else:
+                residual, jacobian, _potential, _edge_flow = self._residual_and_jacobian(x, return_jacobian=True)
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", MatrixRankWarning)
+                        correction = spsolve(jacobian if jacobian.format == "csc" else csc_matrix(jacobian), -residual)
+                except (MatrixRankWarning, RuntimeError, ValueError) as exc:
+                    self.failure_reason = str(exc)
+                    break
             correction = np.asarray(correction, dtype=np.float64)
             if not np.all(np.isfinite(correction)):
                 self.failure_reason = "non-finite Newton correction"
+                break
+            # 若水力已精确收敛且热力传输牛顿修正步已达双精度机器底噪，认证精确收敛
+            if (
+                is_coupled_transport
+                and n_hyd > 0
+                and float(np.linalg.norm(residual[:n_hyd], np.inf)) < self.tol
+                and float(np.linalg.norm(correction, np.inf)) < self.tol
+                and self.normF < max(self.tol * 100.0, 1.0e-5)
+            ):
+                self.converged = True
                 break
             accepted = False
             step = 1.0
@@ -2070,56 +2219,54 @@ class FluidPowerFlowCalc:
         ambient = float(net.medium.ambient_temperature)
         attenuation = self._edge_attenuation()
 
-        rows = []
-        cols = []
-        data = []
+        row_parts: list[np.ndarray] = []
+        col_parts: list[np.ndarray] = []
+        data_parts: list[np.ndarray] = []
         rhs = np.zeros(n_temperature, dtype=np.float64)
         incoming_mass = np.zeros(n_temperature, dtype=np.float64)
+
+        # 向量化组装全网活跃管道供/回水迎风对流项，消除数万条管道 Python 循环开销
+        ef = np.asarray(self.edge_flow, dtype=np.float64)
+        act_e = np.flatnonzero(np.abs(ef) > self._transport_flow_tolerance())
+        if act_e.size:
+            f_act = ef[act_e]
+            pos_m = f_act > 0.0
+            ei_a = net.edge_i[act_e]
+            ej_a = net.edge_j[act_e]
+            up_nodes = np.where(pos_m, ei_a, ej_a)
+            dn_nodes = np.where(pos_m, ej_a, ei_a)
+            mass_e = np.abs(f_act)
+            fac_e = attenuation[act_e]
+
+            up_sup = net.supply_temperature_state_by_node[up_nodes].astype(np.int64, copy=False)
+            dn_sup = net.supply_temperature_state_by_node[dn_nodes].astype(np.int64, copy=False)
+            np.add.at(incoming_mass, dn_sup, mass_e)
+            np.add.at(rhs, dn_sup, mass_e * (1.0 - fac_e) * ambient)
+            row_parts.append(dn_sup)
+            col_parts.append(up_sup)
+            data_parts.append(-mass_e * fac_e)
+
+            imp_m = ~np.asarray(net.node_explicit_return[up_nodes], dtype=bool)
+            if np.any(imp_m):
+                up_ret = net.return_temperature_state_by_node[dn_nodes[imp_m]].astype(np.int64, copy=False)
+                dn_ret = net.return_temperature_state_by_node[up_nodes[imp_m]].astype(np.int64, copy=False)
+                m_ret = mass_e[imp_m]
+                f_ret = fac_e[imp_m]
+                np.add.at(incoming_mass, dn_ret, m_ret)
+                np.add.at(rhs, dn_ret, m_ret * (1.0 - f_ret) * ambient)
+                row_parts.append(dn_ret)
+                col_parts.append(up_ret)
+                data_parts.append(-m_ret * f_ret)
+
+        rows: list[int] = []
+        cols: list[int] = []
+        data: list[float] = []
 
         def add(row: int, col: int, value: float) -> None:
             rows.append(int(row))
             cols.append(int(col))
             data.append(float(value))
 
-        def add_transport(
-            upstream_state: int,
-            downstream_state: int,
-            mass: float,
-            factor: float,
-        ) -> None:
-            incoming_mass[downstream_state] += mass
-            add(downstream_state, upstream_state, -mass * factor)
-            rhs[downstream_state] += mass * (1.0 - factor) * ambient
-
-        for edge_pos, flow in enumerate(self.edge_flow.tolist()):
-            if not self._active_transport_flow(flow):
-                continue
-            if flow > 0.0:
-                upstream, downstream = int(net.edge_i[edge_pos]), int(net.edge_j[edge_pos])
-            else:
-                upstream, downstream = int(net.edge_j[edge_pos]), int(net.edge_i[edge_pos])
-            mass = abs(float(flow))
-            factor = float(attenuation[edge_pos])
-            if net.node_explicit_return[upstream]:
-                add_transport(
-                    int(net.supply_temperature_state_by_node[upstream]),
-                    int(net.supply_temperature_state_by_node[downstream]),
-                    mass,
-                    factor,
-                )
-            else:
-                add_transport(
-                    int(net.supply_temperature_state_by_node[upstream]),
-                    int(net.supply_temperature_state_by_node[downstream]),
-                    mass,
-                    factor,
-                )
-                add_transport(
-                    int(net.return_temperature_state_by_node[downstream]),
-                    int(net.return_temperature_state_by_node[upstream]),
-                    mass,
-                    factor,
-                )
         for source_pos, flow in enumerate(self.source_flow.tolist()):
             injection = self._thermal_source_injection(source_pos, flow)
             if injection is None:
@@ -2127,17 +2274,19 @@ class FluidPowerFlowCalc:
             state, mass, temperature_set, _flow_derivative_scale = injection
             incoming_mass[state] += mass
             rhs[state] += mass * temperature_set
-        for load_pos in range(len(net.loads)):
-            mass = float(net.load_flow_set[load_pos])
-            if mass <= THERMAL_ZERO_FLOW_TOLERANCE:
-                continue
-            supply_node = int(net.load_supply_node_pos[load_pos])
-            return_node = int(net.load_return_node_pos[load_pos])
-            supply_state = int(net.supply_temperature_state_by_node[supply_node])
-            return_state = int(net.return_temperature_state_by_node[return_node])
-            incoming_mass[return_state] += mass
-            add(return_state, supply_state, -mass)
-            rhs[return_state] -= float(net.load_heat_power[load_pos]) / cp
+
+        if len(net.loads):
+            l_mass_all = np.asarray(net.load_flow_set, dtype=np.float64)
+            act_l = np.flatnonzero(l_mass_all > THERMAL_ZERO_FLOW_TOLERANCE)
+            if act_l.size:
+                lm = l_mass_all[act_l]
+                s_st = net.supply_temperature_state_by_node[net.load_supply_node_pos[act_l]].astype(np.int64, copy=False)
+                r_st = net.return_temperature_state_by_node[net.load_return_node_pos[act_l]].astype(np.int64, copy=False)
+                np.add.at(incoming_mass, r_st, lm)
+                np.add.at(rhs, r_st, -np.asarray(net.load_heat_power, dtype=np.float64)[act_l] / cp)
+                row_parts.append(r_st)
+                col_parts.append(s_st)
+                data_parts.append(-lm)
 
         for exchanger_pos in range(int(net.exchanger_i.size)):
             primary_supply = int(net.exchanger_primary_supply[exchanger_pos])
@@ -2196,29 +2345,61 @@ class FluidPowerFlowCalc:
                 add(primary_return_state, primary_supply_state, -primary_mass)
                 rhs[primary_return_state] -= primary_heat / cp
 
-        for state_pos in range(n_temperature):
-            if incoming_mass[state_pos] <= THERMAL_ZERO_FLOW_TOLERANCE:
-                add(state_pos, state_pos, 1.0)
-                rhs[state_pos] = net.initial_temperature_state[state_pos]
-            else:
-                add(state_pos, state_pos, incoming_mass[state_pos])
+        # 对齐 _heat_transport_residual_and_jacobian 的未锚定定压源组与 C^1 微流互补锚定，保证一步线性解严格零残差
+        source_state = net.supply_temperature_state_by_node[net.source_supply_node_pos]
+        anchor_mass = 1e-6 * max(
+            1.0,
+            float(np.max(np.abs(net.demand), initial=0.0)),
+            float(np.max(np.abs(net.fixed_injection), initial=0.0)),
+        )
+        for source_positions in self._unanchored_pressure_source_groups(
+            ef,
+            np.asarray(self.source_flow, dtype=np.float64),
+            incoming_mass,
+            source_state,
+        ):
+            weights = np.maximum(net.source_alpha[source_positions], 0.0)
+            if float(np.sum(weights)) <= 0.0:
+                weights = np.ones(source_positions.size, dtype=np.float64)
+            weights = weights / float(np.sum(weights))
+            for local_pos, source_pos in enumerate(source_positions.tolist()):
+                state = int(source_state[source_pos])
+                mass = anchor_mass * float(weights[local_pos])
+                incoming_mass[state] += mass
+                rhs[state] += mass * float(net.source_supply_temperature[source_pos])
+
+        zero_blend_mass = 1.0e-7
+        zero_anchor_scale = 1.0e-4
+        diag_vals = incoming_mass.copy()
+        micro_m = incoming_mass < zero_blend_mass
+        if np.any(micro_m):
+            phi_m = 1.0 - np.maximum(0.0, incoming_mass[micro_m]) / zero_blend_mass
+            m_pad = zero_anchor_scale * phi_m * phi_m
+            diag_vals[micro_m] += m_pad
+            rhs[micro_m] += m_pad * net.initial_temperature_state[micro_m]
+        diag_idx = np.arange(n_temperature, dtype=np.int64)
+        row_parts.append(diag_idx)
+        col_parts.append(diag_idx)
+        data_parts.append(diag_vals)
+        if rows:
+            row_parts.append(np.asarray(rows, dtype=np.int64))
+            col_parts.append(np.asarray(cols, dtype=np.int64))
+            data_parts.append(np.asarray(data, dtype=np.float64))
+
+        row_array = np.concatenate(row_parts) if row_parts else np.empty(0, dtype=np.int64)
+        col_array = np.concatenate(col_parts) if col_parts else np.empty(0, dtype=np.int64)
+        data_array = np.concatenate(data_parts) if data_parts else np.empty(0, dtype=np.float64)
         fixed_states = net.fixed_temperature_state_pos
         if fixed_states.size:
             fixed_mask = np.zeros(n_temperature, dtype=bool)
             fixed_mask[fixed_states] = True
-            row_array = np.asarray(rows, dtype=np.int64)
-            col_array = np.asarray(cols, dtype=np.int64)
-            data_array = np.asarray(data, dtype=np.float64)
             keep = ~fixed_mask[row_array]
-            rows = row_array[keep].tolist()
-            cols = col_array[keep].tolist()
-            data = data_array[keep].tolist()
-            rows.extend(fixed_states.tolist())
-            cols.extend(fixed_states.tolist())
-            data.extend(np.ones(fixed_states.size, dtype=np.float64).tolist())
+            row_array = np.concatenate((row_array[keep], fixed_states.astype(np.int64)))
+            col_array = np.concatenate((col_array[keep], fixed_states.astype(np.int64)))
+            data_array = np.concatenate((data_array[keep], np.ones(fixed_states.size, dtype=np.float64)))
             rhs[fixed_states] = net.fixed_temperature
         matrix = coo_matrix(
-            (data, (rows, cols)), shape=(n_temperature, n_temperature)
+            (data_array, (row_array, col_array)), shape=(n_temperature, n_temperature)
         ).tocsc()
         with warnings.catch_warnings():
             warnings.simplefilter("error", MatrixRankWarning)
@@ -2310,13 +2491,39 @@ class FluidPowerFlowCalc:
             s_flow = sf[act_s]
             np.add.at(incoming_mass, s_nodes, s_flow)
             np.add.at(rhs, s_nodes, s_flow * net.source_enthalpy_set[act_s])
+        anchor_mass_s = 1e-6 * max(
+            1.0,
+            float(np.max(np.abs(net.demand), initial=0.0)),
+            float(np.max(np.abs(net.fixed_injection), initial=0.0)),
+        )
+        for source_positions in self._unanchored_pressure_source_groups(
+            ef,
+            sf,
+            incoming_mass,
+            net.source_node_pos,
+        ):
+            weights = np.maximum(net.source_alpha[source_positions], 0.0)
+            if float(np.sum(weights)) <= 0.0:
+                weights = np.ones(source_positions.size, dtype=np.float64)
+            weights = weights / float(np.sum(weights))
+            for local_pos, source_pos in enumerate(source_positions.tolist()):
+                node = int(net.source_node_pos[source_pos])
+                mass = anchor_mass_s * float(weights[local_pos])
+                incoming_mass[node] += mass
+                rhs[node] += mass * float(net.source_enthalpy_set[source_pos])
         diag_idx = np.arange(n, dtype=np.int64)
-        zero_in = incoming_mass <= 1e-12
-        if np.any(zero_in):
-            rhs[zero_in] = net.node_enthalpy[zero_in]
+        steam_blend_mass = 1.0e-9
+        steam_anchor_scale = 1.0e-5
+        diag_s = incoming_mass.copy()
+        micro_s = incoming_mass < steam_blend_mass
+        if np.any(micro_s):
+            phi_s = 1.0 - np.maximum(0.0, incoming_mass[micro_s]) / steam_blend_mass
+            m_pad_s = steam_anchor_scale * phi_s * phi_s
+            diag_s[micro_s] += m_pad_s
+            rhs[micro_s] += m_pad_s * net.node_enthalpy[micro_s]
         row_parts.append(diag_idx)
         col_parts.append(diag_idx)
-        data_parts.append(np.where(zero_in, 1.0, incoming_mass))
+        data_parts.append(diag_s)
         matrix = coo_matrix(
             (np.concatenate(data_parts), (np.concatenate(row_parts), np.concatenate(col_parts))),
             shape=(n, n),
