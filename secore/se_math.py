@@ -3084,6 +3084,29 @@ def _estimate_leverage_hybrid_superlu(
 
     fac = linear_factor
     if fac is None:
+        # 优先尝试多线程 MKL PARDISO 正定 A·A^T 分解（同时支持前代半边求解 phase=331），避免大网跌落单线程 SuperLU
+        if (
+            is_mkl_pardiso_available()
+            and get_linear_solver_preference() not in ("cholmod", "scipy")
+            and n >= _PARDISO_MIN_STATE_COUNT
+        ):
+            try:
+                w_pos_init = np.maximum(w_arr, 0.0)
+                if np.any(w_pos_init > 0.0):
+                    sqrt_w_init = np.sqrt(w_pos_init)
+                    A_csr_p = H_csr.T.tocsr(copy=True)
+                    if A_csr_p.nnz > 0:
+                        A_csr_p.data *= sqrt_w_init[A_csr_p.indices]
+                    A_csc_p = A_csr_p.tocsc()
+                    pardiso_ne = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
+                    if pardiso_ne.refresh_unregularized_factor(A_csc_p) or (
+                        pardiso_ne._should_use_pardiso(n, int(A_csc_p.nnz), A_csc_p)
+                        and pardiso_ne._solve_sparse_pardiso(A_csc_p, np.zeros(n, dtype=np.float64), damping=0.0) is not None
+                    ):
+                        fac = pardiso_ne.last_linear_factor
+            except Exception:
+                fac = None
+    if fac is None:
         if gain is None or not is_sparse_matrix(gain):
             return None
         gain_csc = gain if getattr(gain, "format", None) == "csc" else gain.tocsc()
@@ -3860,6 +3883,326 @@ def exact_leverage_for_candidate_rows(
         return None
 
 
+def exact_prediction_covariance_for_rows(
+    H,
+    candidate_rows: np.ndarray,
+    cholmod_factor,
+    *,
+    state_scales: Optional[np.ndarray] = None,
+    max_rows: int = 192,
+) -> Optional[np.ndarray]:
+    """基于稀疏半边因子 Y = L^-1 P H_sub^T 的内积恒等式计算候选子集精确预测协方差矩阵 C = H_sub G^-1 H_sub^T。
+
+    对角元 C_aa 为精确杠杆率 H_{r_a, r_a}，非对角元 -C_ab (a != b) 为精确残差交叉协方差 Omega_{r_a, r_b}。
+    支持 MKL PARDISO 半边前代、原生 CHOLMOD 半边前代、Woodbury 低秩修正算子及通用线性因子。
+    """
+    if H is None or cholmod_factor is None:
+        return None
+    rows = np.asarray(candidate_rows, dtype=np.intp).ravel()
+    k = int(rows.size)
+    if k == 0 or k > int(max_rows):
+        return None
+    try:
+        H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+        n = int(H_csr.shape[1])
+        if n == 0:
+            return np.zeros((k, k), dtype=np.float64)
+        H_sub = H_csr[rows].copy()
+        if state_scales is not None and np.asarray(state_scales).size == n and H_sub.nnz > 0:
+            s_vec = np.asarray(state_scales, dtype=np.float64).ravel()
+            H_sub.data = H_sub.data * s_vec[H_sub.indices]
+
+        # 路径 1：低秩 WoodburyRemovalSolver 恒等式 H (G_0^-1 + U M^-1 U^T) H^T = C_0 + V M^-1 V^T
+        if getattr(cholmod_factor, "is_woodbury_solver", False):
+            base_fac = getattr(cholmod_factor, "_factor", None)
+            wb_U = getattr(cholmod_factor, "_U", None)
+            if base_fac is not None and wb_U is not None:
+                C_base = exact_prediction_covariance_for_rows(
+                    H_sub,
+                    np.arange(k, dtype=np.intp),
+                    base_fac,
+                    state_scales=None,
+                    max_rows=max_rows,
+                )
+                if C_base is not None and C_base.shape == (k, k):
+                    if getattr(cholmod_factor, "_is_single", False):
+                        v_wb = np.asarray(H_sub @ wb_U, dtype=np.float64).ravel()
+                        C_wb = C_base + float(getattr(cholmod_factor, "_single_scale", 0.0)) * np.outer(v_wb, v_wb)
+                    else:
+                        m_chol_wb = getattr(cholmod_factor, "_m_chol", None)
+                        if m_chol_wb is None:
+                            return None
+                        V_wb = np.asarray(H_sub @ wb_U, dtype=np.float64)
+                        X_wb = CHO_SOLVE(m_chol_wb, V_wb.T, check_finite=False).T
+                        C_wb = C_base + (V_wb @ X_wb.T)
+                    if np.all(np.isfinite(C_wb)):
+                        return 0.5 * (C_wb + C_wb.T)
+
+        indptr = H_sub.indptr
+        indices = H_sub.indices
+        data = H_sub.data
+
+        # 路径 2A：多线程 MKL PARDISO 半边前代 Y = L^-1 P H_sub^T -> BLAS-3 Y^T Y
+        if getattr(cholmod_factor, "is_mkl_pardiso_factor", False):
+            if n * k <= 32_000_000:
+                rhs_f = np.zeros((n, k), dtype=np.float64, order="F")
+                for col in range(k):
+                    s, e = int(indptr[col]), int(indptr[col + 1])
+                    if e > s:
+                        rhs_f[indices[s:e], col] = data[s:e]
+                Y = np.asarray(cholmod_factor.solve_L_unpermuted(rhs_f), dtype=np.float64)
+                if Y.ndim == 1:
+                    Y = Y[:, None]
+                if Y.shape == (n, k) and np.all(np.isfinite(Y)):
+                    C_mat = Y.T @ Y
+                    return 0.5 * (C_mat + C_mat.T)
+
+        # 路径 2B：原生 CHOLMOD 稀疏/稠密半边前代 solve_L
+        if (
+            not getattr(cholmod_factor, "is_woodbury_solver", False)
+            and hasattr(cholmod_factor, "solve_L")
+            and hasattr(cholmod_factor, "P")
+        ):
+            P = np.asarray(cholmod_factor.P(), dtype=np.intp)
+            if P.size == n:
+                invP = np.empty(n, dtype=np.intp)
+                invP[P] = np.arange(n, dtype=np.intp)
+                Ht_coo = H_sub.T.tocoo()
+                B_perm = SP_CSC_MATRIX(
+                    (Ht_coo.data, (invP[Ht_coo.row], Ht_coo.col)),
+                    shape=(n, k),
+                    dtype=np.float64,
+                )
+                Y_sp = cholmod_factor.solve_L(B_perm, use_LDLt_decomposition=False)
+                if is_sparse_matrix(Y_sp):
+                    Y_csc = Y_sp if getattr(Y_sp, "format", None) == "csc" else Y_sp.tocsc()
+                    if Y_csc.shape == (n, k) and np.all(np.isfinite(Y_csc.data)):
+                        C_sp = (Y_csc.T @ Y_csc).toarray()
+                        return 0.5 * (C_sp + C_sp.T)
+                else:
+                    Y_arr = np.asarray(Y_sp, dtype=np.float64)
+                    if Y_arr.ndim == 1:
+                        Y_arr = Y_arr[:, None]
+                    if Y_arr.shape == (n, k) and np.all(np.isfinite(Y_arr)):
+                        C_mat = Y_arr.T @ Y_arr
+                        return 0.5 * (C_mat + C_mat.T)
+
+        # 路径 3：通用全回代 S = G^-1 H_sub^T -> C = H_sub S
+        if callable(cholmod_factor) and n * k <= 32_000_000:
+            rhs_full = np.zeros((n, k), dtype=np.float64, order="F")
+            for col in range(k):
+                s, e = int(indptr[col]), int(indptr[col + 1])
+                if e > s:
+                    rhs_full[indices[s:e], col] = data[s:e]
+            sol = np.asarray(cholmod_factor(rhs_full), dtype=np.float64)
+            if sol.ndim == 1:
+                sol = sol[:, None]
+            if sol.shape == (n, k) and np.all(np.isfinite(sol)):
+                C_mat = np.asarray(H_sub @ sol, dtype=np.float64)
+                return 0.5 * (C_mat + C_mat.T)
+        return None
+    except Exception:
+        return None
+
+
+def decorrelate_bad_data_candidates_one_step(
+    H,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    candidate_rows: Sequence[int],
+    candidate_norms: Sequence[float],
+    cholmod_factor,
+    threshold: float,
+    *,
+    is_pseudo: Optional[np.ndarray] = None,
+    state_scales: Optional[np.ndarray] = None,
+    row_thresholds: Optional[np.ndarray] = None,
+    preserve_exact_unmasked: bool = False,
+    max_decorrelate: int = 160,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """基于一步秩-1 Downdate 条件后验残差恒等式消除连带淹没假阳性（Swamping FP）并仲裁强耦合竞争对。
+
+    数学原理：
+    对残差协方差矩阵 Omega = W^-1 - H G^-1 H^T，若仅测点 a 存在粗差，则剔除 a 后任意测点 b 的
+    精确一步后验条件残差与条件方差为：
+        r_{b | -a} = r_b - (Omega_{ba} / Omega_{aa}) * r_a,
+        Omega_{bb | -a} = Omega_{bb} - Omega_{ba}^2 / Omega_{aa},
+        r_{N, b | -a} = |r_{b | -a}| / sqrt(Omega_{bb | -a}).
+    1. 见证簇竞争仲裁：当强耦合对 (a, b) 归一化残差接近且存在耦合见证候选簇 W 时，若剔除 b 对见证簇的
+       条件残差平方和消减显著优于剔除 a 且使 a 回落，则将根源点 b 提升至 a 之前；
+    2. 序贯去淹没豁免：若剔除已确认主峰 a 后，耦合邻居 b 的条件标准化残差回落至阈值内（或强峰下超 58%
+       残差由单源线性传播解释），本轮豁免 b 防止连坐误杀（若 b 自身亦含粗差，下一轮重估后将独立检出）。
+    """
+    rows_in = np.asarray(candidate_rows, dtype=np.intp).ravel()
+    norms_in = np.asarray(candidate_norms, dtype=np.float64).ravel()
+    n_total = int(rows_in.size)
+    if n_total <= 1 or cholmod_factor is None or H is None:
+        return rows_in, norms_in
+
+    n_state = int(H.shape[1]) if hasattr(H, "shape") else 0
+    eff_cap = min(int(max_decorrelate), 128 if n_state > 80_000 else int(max_decorrelate))
+    m = min(n_total, max(2, eff_cap))
+    head_rows = rows_in[:m]
+    tail_rows = rows_in[m:]
+    tail_norms = norms_in[m:]
+
+    C_pred = exact_prediction_covariance_for_rows(
+        H,
+        head_rows,
+        cholmod_factor,
+        state_scales=state_scales,
+        max_rows=eff_cap,
+    )
+    if C_pred is None or C_pred.shape != (m, m):
+        return rows_in, norms_in
+
+    res_vec = np.asarray(residual, dtype=np.float64).ravel()
+    w_vec = np.asarray(weights, dtype=np.float64).ravel()
+    r_sub = res_vec[head_rows]
+    w_sub = np.maximum(w_vec[head_rows], 1.0e-15)
+    lev_diag = np.maximum(np.diag(C_pred), 0.0)
+    redundancy = 1.0 - w_sub * lev_diag
+
+    # 精确标准化残差重评并过滤临界行与伪超阈行
+    prot_sub = (
+        np.asarray(is_pseudo, dtype=bool).ravel()[head_rows]
+        if (is_pseudo is not None and np.asarray(is_pseudo).size == res_vec.size)
+        else np.zeros(m, dtype=bool)
+    )
+    exact_rn, crit_sub = compute_normalized_residuals_for_bad_data(
+        r_sub,
+        w_sub,
+        lev_diag,
+        is_pseudo=prot_sub,
+    )
+    thr_base = float(threshold)
+    if row_thresholds is not None and np.asarray(row_thresholds).size == res_vec.size:
+        thr_sub = np.maximum(thr_base, np.asarray(row_thresholds, dtype=np.float64).ravel()[head_rows])
+    else:
+        thr_sub = np.full(m, thr_base, dtype=np.float64)
+
+    valid_mask = (~crit_sub) & (~prot_sub) & (redundancy > DEFAULT_CRITICAL_REDUNDANCY_RATIO) & (exact_rn > thr_sub)
+    if preserve_exact_unmasked and norms_in.size >= m:
+        unmasked_crit = crit_sub & (~prot_sub) & (norms_in[:m] > thr_sub)
+        if np.any(unmasked_crit):
+            exact_rn = exact_rn.copy()
+            exact_rn[unmasked_crit] = norms_in[:m][unmasked_crit]
+            valid_mask = valid_mask | unmasked_crit
+    valid_idx = np.flatnonzero(valid_mask)
+    if valid_idx.size == 0:
+        # 精确重算后前段无有效超阈行（若原输入仅靠粗略估计混入，至少兜底返回无尾或尾部）
+        return tail_rows, tail_norms
+    if valid_idx.size == 1:
+        k0 = int(valid_idx[0])
+        out_r = np.concatenate((head_rows[k0 : k0 + 1], tail_rows)) if tail_rows.size else head_rows[k0 : k0 + 1]
+        out_n = np.concatenate((exact_rn[k0 : k0 + 1], tail_norms)) if tail_norms.size else exact_rn[k0 : k0 + 1]
+        return out_r, out_n
+
+    # 按精确标准化残差重排有效候选子集
+    ord_v = valid_idx[np.argsort(exact_rn[valid_idx])[::-1]]
+    p = int(ord_v.size)
+    sub_r = r_sub[ord_v].copy()
+    sub_w = w_sub[ord_v].copy()
+    sub_rn = exact_rn[ord_v].copy()
+    sub_thr = thr_sub[ord_v].copy()
+    sub_rows = head_rows[ord_v].copy()
+
+    C_p = C_pred[np.ix_(ord_v, ord_v)]
+    Omega = -C_p
+    Omega[np.diag_indices(p)] += 1.0 / sub_w
+    om_diag = np.maximum(np.diag(Omega), 1.0e-12 / sub_w)
+    inv_std = 1.0 / np.sqrt(om_diag)
+    Rho = np.clip(Omega * (inv_std[:, None] * inv_std[None, :]), -1.0, 1.0)
+    np.fill_diagonal(Rho, 1.0)
+
+    # 阶段 1：局部强耦合竞争对见证簇能量仲裁（破解异构权重与局部低冗余导致的主次反转）
+    arb_limit = min(p, 48)
+    for a in range(arb_limit - 1):
+        # 在后续候选中寻找与 a 强相关且统计量相近的最强对手 b
+        rel_slice = np.abs(Rho[a, a + 1 : arb_limit])
+        cand_b_off = np.flatnonzero((rel_slice >= 0.45) & (sub_rn[a + 1 : arb_limit] >= 0.72 * sub_rn[a]))
+        if cand_b_off.size == 0:
+            continue
+        b = int(a + 1 + cand_b_off[0])
+        wit_mask = (np.maximum(np.abs(Rho[a]), np.abs(Rho[b])) >= 0.20)
+        wit_mask[a] = False
+        wit_mask[b] = False
+        wit_idx = np.flatnonzero(wit_mask)
+        if wit_idx.size == 0:
+            continue
+
+        # 计算删 a 后 b 与见证集 W 的条件残差平方和，对比删 b 后 a 与 W 的条件残差平方和
+        r_b_given_a = sub_r[b] - (Omega[b, a] / om_diag[a]) * sub_r[a]
+        om_b_given_a = max(float(om_diag[b] - (Omega[b, a] ** 2) / om_diag[a]), 1.0e-12 * float(om_diag[b]))
+        rn_b_given_a = abs(float(r_b_given_a)) / math.sqrt(om_b_given_a)
+
+        r_a_given_b = sub_r[a] - (Omega[a, b] / om_diag[b]) * sub_r[b]
+        om_a_given_b = max(float(om_diag[a] - (Omega[a, b] ** 2) / om_diag[b]), 1.0e-12 * float(om_diag[a]))
+        rn_a_given_b = abs(float(r_a_given_b)) / math.sqrt(om_a_given_b)
+
+        rw_a = sub_r[wit_idx] - (Omega[wit_idx, a] / om_diag[a]) * sub_r[a]
+        omw_a = np.maximum(om_diag[wit_idx] - (Omega[wit_idx, a] ** 2) / om_diag[a], 1.0e-12 * om_diag[wit_idx])
+        rnw_a_sq = np.minimum((rw_a * rw_a) / omw_a, sub_rn[wit_idx] ** 2)
+
+        rw_b = sub_r[wit_idx] - (Omega[wit_idx, b] / om_diag[b]) * sub_r[b]
+        omw_b = np.maximum(om_diag[wit_idx] - (Omega[wit_idx, b] ** 2) / om_diag[b], 1.0e-12 * om_diag[wit_idx])
+        rnw_b_sq = np.minimum((rw_b * rw_b) / omw_b, sub_rn[wit_idx] ** 2)
+
+        e_after_a = float(np.sum(rnw_a_sq))
+        e_after_b = float(np.sum(rnw_b_sq))
+        if (
+            e_after_b < 0.60 * max(e_after_a, 1.0e-9)
+            and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.45 * float(sub_rn[a]))
+            and rn_a_given_b < rn_b_given_a
+        ):
+            # 交换 a 与 b，使真正解释整片邻域异常的根源粗差排在首位
+            for arr in (sub_r, sub_w, sub_rn, sub_thr, sub_rows, om_diag):
+                arr[a], arr[b] = arr[b], arr[a]
+            Omega[[a, b], :] = Omega[[b, a], :]
+            Omega[:, [a, b]] = Omega[:, [b, a]]
+            Rho[[a, b], :] = Rho[[b, a], :]
+            Rho[:, [a, b]] = Rho[:, [b, a]]
+
+    # 阶段 2：序贯一步条件后验去相关豁免（消除单源粗差向耦合健康邻居传播引发的连带误删 Swamping）
+    swamped = np.zeros(p, dtype=bool)
+    for a in range(p):
+        if swamped[a]:
+            continue
+        ra = float(sub_r[a])
+        oma = float(om_diag[a])
+        rna = float(sub_rn[a])
+        b_start = a + 1
+        if b_start >= p:
+            break
+        rem_idx = np.flatnonzero((~swamped[b_start:]) & (np.abs(Rho[a, b_start:]) >= 0.22)) + b_start
+        if rem_idx.size == 0:
+            continue
+        om_ba = Omega[rem_idx, a]
+        r_cond = sub_r[rem_idx] - (om_ba / oma) * ra
+        om_cond = np.maximum(om_diag[rem_idx] - (om_ba * om_ba) / oma, 1.0e-12 * om_diag[rem_idx])
+        rn_cond = np.abs(r_cond) / np.sqrt(om_cond)
+
+        rho_abs = np.abs(Rho[a, rem_idx])
+        drop_below_thr = rn_cond <= sub_thr[rem_idx]
+        dominant_explained = (
+            (rho_abs >= 0.35)
+            & (rna >= 6.0)
+            & (rn_cond <= 0.42 * sub_rn[rem_idx])
+            & (rn_cond <= 1.25 * sub_thr[rem_idx])
+        )
+        newly_swamped = rem_idx[drop_below_thr | dominant_explained]
+        if newly_swamped.size > 0:
+            swamped[newly_swamped] = True
+
+    keep_p = ~swamped
+    kept_rows = sub_rows[keep_p]
+    kept_norms = sub_rn[keep_p]
+    if tail_rows.size > 0:
+        kept_rows = np.concatenate((kept_rows, tail_rows))
+        kept_norms = np.concatenate((kept_norms, tail_norms))
+    return kept_rows, kept_norms
+
+
 def _get_cached_csc_for_graph(H_csr):
     """复用同一稀疏 CSR 雅可比矩阵上的 CSC 视图，避免单轮坏数据筛查与批选重复转置。"""
     cached = getattr(H_csr, "_se_cached_csc_graph", None)
@@ -4364,7 +4707,22 @@ def _strict_upper_bound_bad_data_cert(
     hit_rows = possible_rows[hit_local]
     hit_norms = exact_norm[hit_local]
     order = np.argsort(hit_norms)[::-1]
-    return "candidates", hit_rows[order], hit_norms[order]
+    ord_rows = hit_rows[order]
+    ord_norms = hit_norms[order]
+    if ord_rows.size >= 2 and cur_cholmod_factor is not None:
+        ord_rows, ord_norms = decorrelate_bad_data_candidates_one_step(
+            cur_H,
+            res,
+            w_arr,
+            ord_rows,
+            ord_norms,
+            cur_cholmod_factor,
+            thr,
+            is_pseudo=cur_is_pseudo,
+        )
+        if ord_rows.size == 0:
+            return "skip", None, None
+    return "candidates", ord_rows, ord_norms
 
 
 def screen_bad_data_after_removal(
@@ -4692,7 +5050,22 @@ def screen_bad_data_after_removal(
     hit_rows = cand_rows[hit_local]
     hit_norms = exact_cand_norm[hit_local]
     order = np.argsort(hit_norms)[::-1]
-    return "candidates", prop_lev, hit_rows[order], hit_norms[order]
+    ord_rows = hit_rows[order]
+    ord_norms = hit_norms[order]
+    if ord_rows.size >= 2 and cur_cholmod_factor is not None:
+        ord_rows, ord_norms = decorrelate_bad_data_candidates_one_step(
+            cur_H,
+            res,
+            w_arr,
+            ord_rows,
+            ord_norms,
+            cur_cholmod_factor,
+            threshold,
+            is_pseudo=cur_is_pseudo,
+        )
+        if ord_rows.size == 0:
+            return "need_full", prop_lev, None, None
+    return "candidates", prop_lev, ord_rows, ord_norms
 
 
 def screen_initial_bad_data_fast(
@@ -4750,13 +5123,18 @@ def screen_initial_bad_data_fast(
         return "need_full", None, None
 
     active_w = np.maximum(w_arr, 0.0)
+    real_w_mask = active_w > 0.0
+    if cur_is_pseudo is not None:
+        real_w_mask &= ~np.asarray(cur_is_pseudo, dtype=bool)
+    if mask_arr is not None:
+        real_w_mask &= mask_arr
+    n_real_cur = int(np.count_nonzero(real_w_mask))
+    if n_real_cur == 0:
+        return "need_full", None, None
+
     lb_gate = thr if min_lower_bound is None else max(thr, float(min_lower_bound))
     lower_bound = np.abs(res) * np.sqrt(active_w)
-    cand_mask = (active_w > 0.0) & (lower_bound > lb_gate)
-    if cur_is_pseudo is not None:
-        cand_mask &= ~np.asarray(cur_is_pseudo, dtype=bool)
-    if mask_arr is not None:
-        cand_mask &= mask_arr
+    cand_mask = real_w_mask & (lower_bound > lb_gate)
     cand_rows = np.flatnonzero(cand_mask)
     if cand_rows.size == 0:
         return "need_full", None, None
@@ -4771,6 +5149,16 @@ def screen_initial_bad_data_fast(
     # 回代预算严格控制在全网选元求逆交叉点以下；若外部显式传入更小上限则尊重外部上限
     req_cap = max(int(max_candidates), 1)
     cap = min(req_cap, eff_verify_cap) if req_cap >= 128 else req_cap
+    # 异构权重防主次反转准则：保持全局局部峰值直通能力，但对高于中位权重 2 倍的高名义权重测点禁止免回代盲放，
+    # 强制连同其 1 跳竞争对手送入精确杠杆回代与一步条件后验去相关仲裁。
+    real_w_vals = active_w[real_w_mask]
+    is_hetero_weights = (
+        bool(float(real_w_vals.max()) > 2.0 * max(float(real_w_vals.min()), 1.0e-12))
+        if real_w_vals.size >= 2
+        else False
+    )
+    med_real_w = float(np.median(real_w_vals)) if real_w_vals.size > 0 else 1.0
+    high_w_direct_cap = 2.0 * med_real_w if is_hetero_weights else float("inf")
     direct_enabled = (
         scale_prof.direct_strong_peaks_enabled
         if allow_direct_strong_peaks is None
@@ -4902,7 +5290,13 @@ def screen_initial_bad_data_fast(
                             max_k = int(np.argmax(vr_lbs))
                             best_rival_lb = float(vr_lbs[max_k])
                             best_rival_row = int(r_rows[valid_r][max_k])
-                    if best_rival_lb <= rival_gate:
+                    has_lighter_rival = (
+                        is_hetero_weights
+                        and best_rival_row >= 0
+                        and best_rival_lb > thr
+                        and float(active_w[r_idx]) > 2.0 * max(float(active_w[best_rival_row]), 1.0e-12)
+                    )
+                    if best_rival_lb <= rival_gate and not has_lighter_rival:
                         direct_rows_list.append(r_idx)
                         direct_norms_list.append(lb_i)
                     else:
@@ -5018,7 +5412,22 @@ def screen_initial_bad_data_fast(
     hit_rows = hit_row_parts[0] if len(hit_row_parts) == 1 else np.concatenate(hit_row_parts)
     hit_norms = hit_norm_parts[0] if len(hit_norm_parts) == 1 else np.concatenate(hit_norm_parts)
     order = np.argsort(hit_norms)[::-1]
-    return "candidates", hit_rows[order], hit_norms[order]
+    ord_rows = hit_rows[order]
+    ord_norms = hit_norms[order]
+    if ord_rows.size >= 2 and cur_cholmod_factor is not None:
+        ord_rows, ord_norms = decorrelate_bad_data_candidates_one_step(
+            cur_H,
+            res,
+            w_arr,
+            ord_rows,
+            ord_norms,
+            cur_cholmod_factor,
+            thr,
+            is_pseudo=cur_is_pseudo,
+        )
+        if ord_rows.size == 0:
+            return "need_full", None, None
+    return "candidates", ord_rows, ord_norms
 
 
 def _rank_from_singular_values(singular_values: np.ndarray, shape: Tuple[int, int]) -> Tuple[int, float]:
@@ -6079,14 +6488,67 @@ def run_huber_irls_warmup(
     if not np.all(np.isfinite(res)):
         return None
 
-    def _huber_weights(r_vec: np.ndarray) -> np.ndarray:
-        s = sqrt_w * np.abs(r_vec)
-        big = (~prot) & (w_base > 0.0) & (s > huber_k)
-        if not np.any(big):
-            return w_base
-        w_eff = w_base.copy()
-        w_eff[big] = w_base[big] * (huber_k / s[big])
-        return w_eff
+def compute_schweppe_gm_weights(
+    H,
+    residual: np.ndarray,
+    base_weights: np.ndarray,
+    active_real_mask: np.ndarray,
+    huber_k: float,
+    *,
+    current_weights: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, bool]:
+    """计算杠杆感知的 Schweppe-GM (Generalized M-estimator) 预白化稳健权重。
+
+    利用 O(nnz) 列能量对角近似杠杆率 h_tilde_i = clip(sum_j w_i H_ij^2 / sum_r w_r H_rj^2, 0, 0.90)，
+    构造冗余度预白化尺度 psi_i = sqrt(1 - h_tilde_i)，对满足 sqrt(w_i)|r_i| / psi_i > huber_k 的
+    活跃真实量测按比例降权，有效克服普通 Huber IRLS 对高杠杆支路粗差失明的问题。
+    """
+    w_base = np.asarray(base_weights, dtype=np.float64)
+    w_out_src = w_base if current_weights is None else np.asarray(current_weights, dtype=np.float64)
+    r_vec = np.asarray(residual, dtype=np.float64)
+    real_m = np.asarray(active_real_mask, dtype=bool)
+    hk = float(huber_k)
+    if w_base.size == 0 or hk <= 0.0 or not np.any(real_m):
+        return w_out_src, False
+
+    w_pos = np.maximum(w_base, 0.0)
+    psi = np.ones(w_base.size, dtype=np.float64)
+    if H is not None and is_sparse_matrix(H) and int(H.shape[0]) == w_base.size and int(H.nnz) > 0:
+        try:
+            H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+            row_nnz = np.diff(H_csr.indptr)
+            multi_col_mask = real_m & (row_nnz >= 2)
+            if np.any(multi_col_mask):
+                # 截断紧约束零注入超高权重 (1e8)，仅对两端状态列均具备外部真实支撑 (ext_e >= 0.05 * med_w) 的冗余支路施加杠杆白化；
+                # 若某端节点仅靠极弱伪量测支撑 (ext_e << med_w，即通往盲区子树的唯一真实桥梁测点)，保持 psi_i=1 防止初值步切断盲区基准传递。
+                real_pos_w = w_pos[real_m & (w_pos > 0.0)]
+                med_w = float(np.median(real_pos_w)) if real_pos_w.size > 0 else 1.0
+                w_lev = np.minimum(w_pos, max(20.0 * med_w, 1.0))
+                H_sq = H_csr.power(2)
+                col_e = np.asarray(H_sq.T @ w_lev, dtype=np.float64).ravel()
+                inv_col_e = np.where(col_e > 1.0e-15, 1.0 / np.maximum(col_e, 1.0e-15), 0.0)
+                min_ext_gate = 0.05 * med_w
+                # 向量化校验每行非零元所在列的外部支撑能量 col_e[col] - w_lev[row] * H_ij^2 >= min_ext_gate
+                row_ids_nnz = np.repeat(np.arange(w_base.size, dtype=np.intp), row_nnz)
+                ext_nnz = col_e[H_csr.indices] - w_lev[row_ids_nnz] * H_sq.data
+                bad_bridge_rows = np.zeros(w_base.size, dtype=bool)
+                bad_nnz = ext_nnz < min_ext_gate
+                if np.any(bad_nnz):
+                    bad_bridge_rows[row_ids_nnz[bad_nnz]] = True
+                safe_gm_mask = multi_col_mask & (~bad_bridge_rows)
+                if np.any(safe_gm_mask):
+                    h_tilde = np.clip(np.asarray(H_sq @ inv_col_e, dtype=np.float64).ravel() * w_lev, 0.0, 0.85)
+                    psi[safe_gm_mask] = np.sqrt(1.0 - h_tilde[safe_gm_mask])
+        except Exception:
+            psi = np.ones(w_base.size, dtype=np.float64)
+
+    s_gm = (np.sqrt(w_pos) * np.abs(r_vec)) / np.maximum(psi, 0.35)
+    big = real_m & (w_pos > 0.0) & (s_gm > hk)
+    if not np.any(big):
+        return w_out_src, False
+    w_eff = w_out_src.copy()
+    w_eff[big] = w_base[big] * (hk / s_gm[big])
+    return w_eff, True
 
     use_aat = True
     aat_solver = (
@@ -6102,7 +6564,13 @@ def run_huber_irls_warmup(
         if _oob(x):
             break
         H = jacobian_fn(x)
-        w_cur = _huber_weights(res)
+        w_cur, _ = compute_schweppe_gm_weights(
+            H,
+            res,
+            w_base,
+            (~prot) & (w_base > 0.0),
+            huber_k,
+        )
         obj = float(np.dot(w_cur, res * res))
         if not np.isfinite(obj):
             break
@@ -6280,8 +6748,11 @@ def check_active_structural_full_rank(
     H,
     active_mask: np.ndarray,
     weights: np.ndarray,
+    *,
+    baseline_rank: Optional[int] = None,
+    baseline_col_deg: Optional[np.ndarray] = None,
 ) -> bool:
-    """检查剔除坏数据后的活跃雅可比子矩阵是否保持结构列满秩（防临界对/临界环致奇异）。"""
+    """检查剔除坏数据后的活跃雅可比子矩阵是否保持结构秩不降（防临界对/临界环致奇异，兼容含被动零导数列的耦合系统）。"""
     if H is None or not is_sparse_matrix(H):
         return True
     n_rows, n_cols = int(H.shape[0]), int(H.shape[1])
@@ -6291,15 +6762,22 @@ def check_active_structural_full_rank(
     w_arr = np.asarray(weights, dtype=np.float64)
     if mask_arr.size != n_rows or w_arr.size != n_rows:
         return True
+    target_rank = n_cols if baseline_rank is None else int(baseline_rank)
+    if target_rank <= 0:
+        return True
     act_rows = np.flatnonzero(mask_arr & (w_arr > 0.0))
-    if act_rows.size < n_cols:
+    if act_rows.size < target_rank:
         return False
     H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
     sub = H_csr[act_rows]
-    # 快速短路：任意列覆盖度为 0 则必然结构秩亏
-    if np.any(np.bincount(sub.indices, minlength=n_cols) == 0):
+    col_deg_after = np.bincount(sub.indices, minlength=n_cols)
+    if baseline_col_deg is not None and np.asarray(baseline_col_deg).size == n_cols:
+        pos_base = np.asarray(baseline_col_deg) > 0
+        if np.any(col_deg_after[pos_base] == 0):
+            return False
+    elif baseline_rank is None and np.any(col_deg_after == 0):
         return False
-    return int(sparse_structural_rank(sub)) >= n_cols
+    return int(sparse_structural_rank(sub)) >= target_rank
 
 
 def build_switch_current_curvature_columns(
@@ -7199,12 +7677,18 @@ def run_equilibrated_alm_manifold_projection(
     w_base = np.asarray(base_weights, dtype=np.float64)
     w_alm = w_base.copy()
     sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
-    use_aat = (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None) and n_state >= 64
+    use_aat = (
+        CHOLMOD_ANALYZE_AAT is not None
+        or CHOLMOD_CHOLESKY_AAT is not None
+        or is_mkl_pardiso_available()
+    ) and n_state >= 64
     aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd") if use_aat else None
     ne_solver = NormalEquationSolver(assume_fixed_pattern=False)
+    _alm_a_ver = 0
 
     def _solve_pu_linear(H_pu_csc: SP_CSC_MATRIX, res_shifted: np.ndarray, pinned_mask: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
         """在 Jacobi 列对角均衡空间求解椭球信赖域受控牛顿步 (G_pu + beta * diag(G_pu)) du = g_pu。"""
+        nonlocal _alm_a_ver
         H_work = H_pu_csc
         pin_cols = None
         if pinned_mask is not None and np.any(pinned_mask):
@@ -7244,6 +7728,11 @@ def run_equilibrated_alm_manifold_projection(
                     shape=(n_state, k_z),
                 )
                 A_csc = SP_HSTACK([A_csc, E_z], format="csc")
+            _alm_a_ver += 1
+            try:
+                A_csc._aat_assembly_version = _alm_a_ver
+            except Exception:
+                pass
             for beta in beta_ladder:
                 try:
                     dh, _ = aat_solver.solve(
@@ -7344,7 +7833,7 @@ def run_equilibrated_alm_manifold_projection(
                 res_s = res_cur.copy()
                 res_s[eq_idx] += lam_shift
                 obj_s = float(np.dot(w_alm, res_s * res_s))
-                H_cur = jacobian_fn(x_cur)
+                H_cur = H_outer if _inner_k == 0 else jacobian_fn(x_cur)
                 if H_cur is None:
                     break
                 H_csc = H_cur if getattr(H_cur, "format", None) == "csc" else H_cur.tocsc()

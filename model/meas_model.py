@@ -675,6 +675,14 @@ class EstimateResult:
     observability: ObservabilityResult
     measurement_plan_tables: Optional[object] = None
     measurement_table: Optional[MeasurementTable] = None
+    total_iterations: int = 0
+    bdr_rounds: int = 0
+
+    def __post_init__(self) -> None:
+        if int(self.total_iterations) <= 0:
+            self.total_iterations = int(self.iterations)
+        if int(self.bdr_rounds) <= 0:
+            self.bdr_rounds = 1 if (int(self.iterations) > 0 or bool(self.converged)) else 0
 
 
 @dataclass

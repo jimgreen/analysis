@@ -126,6 +126,7 @@ from secore.se_math import (
     compute_adaptive_bad_threshold,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
+    decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
     filter_batch_preserving_column_coverage,
     full_normal_equation_from_lower,
@@ -7802,6 +7803,10 @@ class DCStateEstimator:
         self._last_estimate_cholmod_factor = (id(estimate_result), cached_factor) if cached_factor is not None else None
         self._last_estimate_linear_factor = (id(estimate_result), lin_fac_dc) if lin_fac_dc is not None else None
         self._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
+        _bdr_acc = getattr(self, "_bdr_iter_accum", None)
+        if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
+            _bdr_acc[0] += int(iteration)
+            _bdr_acc[1] += 1
         return estimate_result
 
     def _apply_dc_terminal_projection(
@@ -7883,8 +7888,20 @@ class DCStateEstimator:
             cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
             cur_res.H = self.jacobian_sparse(x_p, plan_tables)
             cur_res.gain = None
-            self._last_estimate_cholmod_factor = None
-            self._last_estimate_linear_factor = None
+            refreshed_fac = None
+            rt_pair = getattr(self, "_last_estimate_aat_runtime", None)
+            if isinstance(rt_pair, tuple) and len(rt_pair) == 2 and rt_pair[0] is not None and cur_res.H is not None:
+                try:
+                    sqrt_w_p = np.sqrt(np.maximum(weight_vec, 0.0))
+                    A_csr_p = cur_res.H.T.tocsr(copy=True)
+                    if A_csr_p.nnz > 0:
+                        A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
+                    if rt_pair[0].refresh_unregularized_factor(A_csr_p.tocsc()):
+                        refreshed_fac = rt_pair[0].last_cholmod_factor
+                except Exception:
+                    refreshed_fac = None
+            self._last_estimate_cholmod_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
+            self._last_estimate_linear_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
         return cur_res
 
     def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
@@ -8185,6 +8202,30 @@ class DCStateEstimator:
         )
 
     def estimate_with_bad_data_removal(
+        self,
+        threshold: Optional[float] = None,
+        max_remove: Optional[int] = None,
+        max_remove_per_round: Optional[int] = None,
+        verbose: bool = False,
+    ) -> Tuple[EstimateResult, List[BadDataItem]]:
+        prev_acc = getattr(self, "_bdr_iter_accum", None)
+        acc = [0, 0]
+        self._bdr_iter_accum = acc
+        try:
+            res_out, rem_out = self._estimate_with_bad_data_removal_impl(
+                threshold=threshold,
+                max_remove=max_remove,
+                max_remove_per_round=max_remove_per_round,
+                verbose=verbose,
+            )
+            if res_out is not None:
+                res_out.total_iterations = max(int(res_out.iterations), int(acc[0]))
+                res_out.bdr_rounds = max(1, int(acc[1]))
+            return res_out, rem_out
+        finally:
+            self._bdr_iter_accum = prev_acc
+
+    def _estimate_with_bad_data_removal_impl(
         self,
         threshold: Optional[float] = None,
         max_remove: Optional[int] = None,
@@ -9260,6 +9301,42 @@ class DCStateEstimator:
                 return None
 
             accepted_removal = False
+            if (
+                full_normalized_valid
+                and len(candidates) >= 2
+                and cur_factor is not None
+                and result.H is not None
+                and int(result.H.shape[0]) == n_base
+            ):
+                dc_cand_map = {
+                    int(it.row_pos): it
+                    for it in candidates
+                    if 0 <= int(getattr(it, "row_pos", -1)) < n_base and active_mask[int(it.row_pos)]
+                }
+                if len(dc_cand_map) >= 2:
+                    dc_in_rows = [int(it.row_pos) for it in candidates if int(getattr(it, "row_pos", -1)) in dc_cand_map]
+                    dc_in_norms = [float(dc_cand_map[r].normalized_residual) for r in dc_in_rows]
+                    dec_rows_dc, dec_norms_dc = decorrelate_bad_data_candidates_one_step(
+                        result.H,
+                        result.residual,
+                        masked_weights,
+                        dc_in_rows,
+                        dc_in_norms,
+                        cur_factor,
+                        threshold,
+                        is_pseudo=base_is_pseudo,
+                        row_thresholds=cur_row_thr,
+                        preserve_exact_unmasked=True,
+                    )
+                    if dec_rows_dc.size > 0:
+                        reordered_dc: List[BadDataItem] = []
+                        for r_d, n_d in zip(dec_rows_dc.tolist(), dec_norms_dc.tolist()):
+                            it_d = dc_cand_map.get(int(r_d))
+                            if it_d is not None:
+                                it_d.normalized_residual = float(n_d)
+                                reordered_dc.append(it_d)
+                        if reordered_dc:
+                            candidates = _prioritize_unconverged_candidates(reordered_dc)
             auto_burst_dc = (
                 (_raw_max_remove is None and self.params.max_remove is None)
                 and ext_max_per_round > max_remove_per_round
@@ -9296,7 +9373,7 @@ class DCStateEstimator:
                     )
                     batch_hops = (
                         1
-                        if (use_fast_hops_dc and len(valid_cands) >= 64 and cands_norms[0] >= max(6.0, 1.5 * float(threshold)))
+                        if (use_fast_hops_dc and len(valid_cands) >= 64 and cands_norms[0] >= max(8.0, 2.0 * float(threshold)))
                         else (
                             2
                             if (use_fast_hops_dc and len(valid_cands) >= 16 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))

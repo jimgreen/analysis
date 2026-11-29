@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import sys
 
 import numpy as np
-from scipy.sparse import coo_matrix, csr_matrix, diags
+from scipy.sparse import coo_matrix, csr_matrix, diags, issparse
 from scipy.sparse.csgraph import maximum_bipartite_matching, structural_rank
 from scipy.sparse.linalg import MatrixRankWarning
 
@@ -62,11 +62,14 @@ from secore.se_math import (
     compute_adaptive_bad_threshold,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
+    compute_schweppe_gm_weights,
+    decorrelate_bad_data_candidates_one_step,
     filter_batch_preserving_column_coverage,
     measurement_leverage_for_bad_data,
     run_equilibrated_alm_manifold_projection,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
+    sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
 )
 from secore.se_result import SEResult
@@ -646,7 +649,15 @@ class FluidStateEstimator:
                 x[self.base_enthalpy :] = net.node_enthalpy
         return x
 
+    def _smooth_potential_delta(self) -> float:
+        """计算势差-流量双曲四次根光滑本构的微正则化尺度 delta = 1e-10（保持平启动首步刚度与机器精度渐近性）。"""
+        return 1.0e-10
+
     def _flow_state_arrays(self, x: np.ndarray, *, need_derivative: bool = True):
+        """基于全定义域 C^inf 双曲四次根光滑本构计算支路流量与严格自洽解析导数：
+        q_delta(Delta) = c * Delta / (Delta^2 + delta^2)^(1/4),
+        dq_delta / dDelta = c * 0.5 * (1 + (delta / r)^2) / sqrt(r), 其中 r = hypot(Delta, delta)。
+        """
         net = self.network
         potential = np.asarray(x[: self.n_potential], dtype=np.float64)
         flow = net.edge_flow_set.copy()
@@ -656,11 +667,14 @@ class FluidStateEstimator:
             pi = net.edge_i[passive]
             pj = net.edge_j[passive]
             delta = potential[pi] - potential[pj]
-            abs_delta = np.abs(delta)
             conductance = net.edge_conductance[passive]
-            flow[passive] = conductance * np.sign(delta) * np.sqrt(abs_delta)
+            delta_s = self._smooth_potential_delta()
+            r_hypot = np.hypot(delta, delta_s)
+            sqrt_r = np.sqrt(r_hypot)
+            flow[passive] = conductance * (delta / sqrt_r)
             if need_derivative:
-                passive_deriv = 0.5 * conductance / np.sqrt(np.maximum(abs_delta, 1e-10))
+                v_ratio = delta_s / r_hypot
+                passive_deriv = conductance * (0.5 * (1.0 + v_ratio * v_ratio)) / sqrt_r
         regulated = net.regulated_edge_pos
         if regulated.size:
             flow[regulated] = x[self.regulated_state_by_edge[regulated]]
@@ -3278,6 +3292,22 @@ class FluidStateEstimator:
                 # 外部热启动状态已拉开节点压差或处于终末紧罚精修短步补跑阶段，直接沿用目标紧权重避免松弛已收敛状态
                 weight = target_weight
                 zi_softened = False
+            elif x0 is not None:
+                # 外部热启动仅存在极个别局部近零压差支路导数尖峰时，仅对超阈奇异行做局部封顶软化，
+                # 严禁将全网数万个已闭合正常零注入节点一刀切降权破坏守恒流形导致限步目标暴涨
+                zi_row_e = target_weight[zi_active_rows] * zi_init_sq
+                spike_cap_e = 5000.0 * max(soft_ref_e, 100.0)
+                spike_m = zi_row_e > spike_cap_e
+                if np.any(spike_m):
+                    weight = target_weight.copy()
+                    sp_rows = zi_active_rows[spike_m]
+                    weight[sp_rows] = np.minimum(
+                        target_weight[sp_rows],
+                        np.maximum(1.0, (500.0 * max(soft_ref_e, 100.0)) / zi_init_sq[spike_m]),
+                    )
+                else:
+                    weight = target_weight
+                    zi_softened = False
             else:
                 soft_scale = 0.05 if lm_damping > 0.0 else 0.15
                 weight = target_weight.copy()
@@ -3512,6 +3542,7 @@ class FluidStateEstimator:
                 huber_real_mask[valid_zi] = False
 
         for iteration in range(1, eff_fluid_max_iter + 1):
+            H_step = None
             if cached_z_est is not None:
                 z_est = cached_z_est
                 residual = cached_residual
@@ -3522,15 +3553,25 @@ class FluidStateEstimator:
                 residual = z - z_est
                 if huber_base_weight is not None and huber_real_mask is not None:
                     hk_f = float(_huber_irls_k)
+                    H_step = self.jacobian_sparse(x)
+                    H_gm = H_step
+                    if issparse(H_step) and H_step.nnz > 0 and state_scales.size == int(H_step.shape[1]):
+                        H_csr_gm = H_step if getattr(H_step, "format", None) == "csr" else H_step.tocsr()
+                        H_gm = H_csr_gm.copy()
+                        H_gm.data = H_csr_gm.data * state_scales[H_csr_gm.indices]
                     base_cur_w = weight if zi_softened else huber_base_weight
-                    s_hub = np.sqrt(np.maximum(huber_base_weight, 0.0)) * np.abs(residual)
-                    big_h = huber_real_mask & (s_hub > hk_f)
-                    if np.any(big_h):
-                        w_hub = base_cur_w.copy()
-                        w_hub[big_h] = huber_base_weight[big_h] * (hk_f / s_hub[big_h])
-                        weight = w_hub
+                    w_gm_eff, w_gm_changed = compute_schweppe_gm_weights(
+                        H_gm,
+                        residual,
+                        huber_base_weight,
+                        huber_real_mask,
+                        hk_f,
+                        current_weights=base_cur_w,
+                    )
+                    if w_gm_changed:
+                        weight = w_gm_eff
                 objective = float(np.dot(weight, residual * residual))
-            H = self.jacobian_sparse(x)
+            H = H_step if H_step is not None else self.jacobian_sparse(x)
 
             dx = None
             rhs = None
@@ -4255,6 +4296,10 @@ class FluidStateEstimator:
             result._iter_capped = True
         self.result = result
         self._write_back_state(x)
+        _bdr_acc = getattr(self, "_bdr_iter_accum", None)
+        if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
+            _bdr_acc[0] += int(iteration)
+            _bdr_acc[1] += 1
         return result
 
     def _apply_terminal_conservation_projection(
@@ -4329,8 +4374,26 @@ class FluidStateEstimator:
             res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
             res.H = self.jacobian_sparse(x_p)
             res.gain = (res.H.T @ (diags(w_cur) @ res.H)).tocsr() if self.state_count <= 5000 else None
-            self._last_aat_solver = None
-            self._last_linear_factor = None
+            refreshed_ok = False
+            prev_aat_s = getattr(self, "_last_aat_solver", None)
+            if prev_aat_s is not None and res.H is not None:
+                try:
+                    H_csr_p = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
+                    H_pu_p = H_csr_p.copy()
+                    if H_pu_p.nnz > 0:
+                        H_pu_p.data = H_csr_p.data * state_scales[H_csr_p.indices]
+                    sqrt_w_p = np.sqrt(np.maximum(w_cur, 0.0))
+                    A_csr_p = H_pu_p.T.tocsr(copy=True)
+                    if A_csr_p.nnz > 0:
+                        A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
+                    if prev_aat_s.refresh_unregularized_factor(A_csr_p.tocsc()):
+                        self._last_linear_factor = prev_aat_s.last_linear_factor
+                        refreshed_ok = True
+                except Exception:
+                    refreshed_ok = False
+            if not refreshed_ok:
+                self._last_aat_solver = None
+                self._last_linear_factor = None
             self._write_back_state(x_p)
         return res
 
@@ -4473,6 +4536,7 @@ class FluidStateEstimator:
             group_ids=fluid_group_ids,
             min_bucket_size=8,
         )
+        self._last_fluid_per_row_thr = per_row_thr
         hit_pos = (
             np.flatnonzero(normalized > per_row_thr)
             if per_row_thr is not None
@@ -4500,6 +4564,31 @@ class FluidStateEstimator:
         return bad, normalized
 
     def estimate_with_bad_data_removal(
+        self,
+        *,
+        threshold: Optional[float] = None,
+        max_remove: Optional[int] = None,
+        max_remove_per_round: Optional[int] = None,
+        verbose: Optional[bool] = None,
+    ) -> Tuple[EstimateResult, List[BadDataItem]]:
+        prev_acc = getattr(self, "_bdr_iter_accum", None)
+        acc = [0, 0]
+        self._bdr_iter_accum = acc
+        try:
+            res_out, rem_out = self._estimate_with_bad_data_removal_impl(
+                threshold=threshold,
+                max_remove=max_remove,
+                max_remove_per_round=max_remove_per_round,
+                verbose=verbose,
+            )
+            if res_out is not None:
+                res_out.total_iterations = max(int(res_out.iterations), int(acc[0]))
+                res_out.bdr_rounds = max(1, int(acc[1]))
+            return res_out, rem_out
+        finally:
+            self._bdr_iter_accum = prev_acc
+
+    def _estimate_with_bad_data_removal_impl(
         self,
         *,
         threshold: Optional[float] = None,
@@ -4637,7 +4726,10 @@ class FluidStateEstimator:
             bad_list: List[BadDataItem] = []
             norm_res = np.empty(0, dtype=np.float64)
             col_degrees: Optional[np.ndarray] = None
+            cur_struct_rank: Optional[int] = None
             row_to_item: Dict[int, BadDataItem] = {}
+            consecutive_rejected_rounds = 0
+            unlocked_full_solve = False
             fluid_round_idx = 0
             while len(removed_items) < ext_total_cap:
                 fluid_round_idx += 1
@@ -4648,6 +4740,12 @@ class FluidStateEstimator:
                         weight_override=cur_weight,
                     )
                     col_degrees = compute_active_column_degrees(res.H, active_mask, cur_weight)
+                    if res.H is not None and self.state_count < 500_000:
+                        act_r_base = np.flatnonzero(active_mask & (cur_weight > 0.0))
+                        H_b_csr = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
+                        cur_struct_rank = int(sparse_structural_rank(H_b_csr[act_r_base])) if act_r_base.size else 0
+                    else:
+                        cur_struct_rank = None
                     row_to_item = {int(it.row_pos): it for it in bad_list}
                     need_identify = False
                 if not bad_list:
@@ -4681,6 +4779,32 @@ class FluidStateEstimator:
                 if not cand_rows:
                     break
                 cand_norms = [float(norm_res[r]) for r in cand_rows]
+                if len(cand_rows) >= 2 and res.H is not None and self.state_count > 0:
+                    f_solver_c = getattr(self, "_last_aat_solver", None)
+                    f_fac_c = f_solver_c.last_cholmod_factor if f_solver_c is not None else None
+                    f_lin_c = getattr(self, "_last_linear_factor", None) if res is self.result else f_fac_c
+                    if f_lin_c is None:
+                        f_lin_c = f_fac_c
+                    if f_lin_c is not None:
+                        f_scales = getattr(res, "_state_base_scales", None)
+                        if f_scales is None or np.asarray(f_scales).size != int(res.H.shape[1]):
+                            f_scales = self.state_base_scales()
+                        dec_r_f, dec_n_f = decorrelate_bad_data_candidates_one_step(
+                            res.H,
+                            res.residual,
+                            cur_weight,
+                            cand_rows,
+                            cand_norms,
+                            f_lin_c,
+                            threshold_value,
+                            is_pseudo=is_protected,
+                            state_scales=np.asarray(f_scales, dtype=np.float64),
+                            row_thresholds=getattr(self, "_last_fluid_per_row_thr", None),
+                            preserve_exact_unmasked=True,
+                        )
+                        if dec_r_f.size > 0:
+                            cand_rows = [int(r) for r in dec_r_f.tolist()]
+                            cand_norms = [float(v) for v in dec_n_f.tolist()]
                 auto_burst_f = (
                     (max_remove is None and self.params.max_remove is None)
                     and ext_round_cap > round_cap
@@ -4690,7 +4814,7 @@ class FluidStateEstimator:
                 eff_round = ext_round_cap if (extreme_only or auto_burst_f) else round_cap
                 remaining = eff_total - len(removed_items)
                 batch_limit = min(eff_round, remaining)
-                # 选择图上相互独立的坏数据子批，避免单条坏数据连带邻域引发误报
+                # 强相关邻居已由一步条件后验去相关先行豁免：突发强峰期允许 1 跳高效并行清扫，中后期收紧至 2~3 跳
                 use_fast_hops_f = auto_burst_f or (
                     max_remove is None and self.params.max_remove is None and self.state_count >= 2000
                 )
@@ -4703,7 +4827,7 @@ class FluidStateEstimator:
                     max_batch=batch_limit,
                     min_hops=(
                         1
-                        if (use_fast_hops_f and len(cand_rows) >= 64 and cand_norms[0] >= max(6.0, 1.5 * float(threshold_value)))
+                        if (use_fast_hops_f and len(cand_rows) >= 64 and cand_norms[0] >= max(8.0, 2.0 * float(threshold_value)))
                         else (
                             2
                             if (use_fast_hops_f and len(cand_rows) >= 16 and cand_norms[0] >= max(4.5, 1.2 * float(threshold_value)))
@@ -4724,15 +4848,21 @@ class FluidStateEstimator:
                 if not safe_rows:
                     break
 
-                # 结构满秩前置拦截：O(nnz) 二分图最大匹配（5 万维仅需 ~0.1s），杜绝跳过前置校验后触发连续百轮折半回滚
+                # 结构满秩前置拦截：O(nnz) 二分图最大匹配（10 万维仅需 ~0.1s），杜绝跳过前置校验后触发连续百轮折半回滚
                 trial_rows = list(safe_rows)
-                if self.state_count < 80000:
+                if self.state_count < 500_000:
                     while trial_rows:
                         t_mask = active_mask.copy()
                         t_w = cur_weight.copy()
                         t_mask[trial_rows] = False
                         t_w[trial_rows] = 0.0
-                        if check_active_structural_full_rank(res.H, t_mask, t_w):
+                        if check_active_structural_full_rank(
+                            res.H,
+                            t_mask,
+                            t_w,
+                            baseline_rank=cur_struct_rank,
+                            baseline_col_deg=col_degrees,
+                        ):
                             break
                         if len(trial_rows) == 1:
                             blocked_rows_set.add(trial_rows[0])
@@ -4740,26 +4870,45 @@ class FluidStateEstimator:
                             break
                         trial_rows = trial_rows[: max(1, len(trial_rows) // 2)]
                     if not trial_rows:
-                        if len(blocked_rows_set) >= 32:
+                        consecutive_rejected_rounds += 1
+                        if len(blocked_rows_set) >= 16 or consecutive_rejected_rounds >= 3:
                             break
                         continue
 
-                # 带回滚与折半退避的重估：防止误删隐式临界测点导致压力坍塌、单点压力爆炸或发散
+                # 带回滚与有界二分隔离的重估：区分纯 WLS 已收敛态与 Huber/限步清扫态，杜绝跨参考系单点极值误判与 7 级折半空转
                 pw = max(float(self.network.potential_power), 1e-12)
+                ref_is_clean_wls = (
+                    bool(res.converged)
+                    and not bool(getattr(res, "_from_huber_warmup", False))
+                    and not bool(getattr(res, "_iter_capped", False))
+                )
                 if self.n_potential > 0:
                     prev_pot = np.maximum(res.x[: self.n_potential], 1e-12)
                     prev_p = prev_pot ** (1.0 / pw)
                     prev_min_p = float(np.min(prev_p))
                     prev_max_p = float(np.max(prev_p))
                     prev_med_p = float(np.median(prev_p))
-                    prev_p05 = float(np.percentile(prev_p, 5))
+                    prev_p10 = float(np.percentile(prev_p, 10))
+                    prev_p90 = float(np.percentile(prev_p, 90))
                 else:
                     prev_min_p = 1.0
                     prev_max_p = 1.0
                     prev_med_p = 1.0
-                    prev_p05 = 1.0
+                    prev_p10 = 1.0
+                    prev_p90 = 1.0
+
+                orig_trial_rows = list(trial_rows)
+                candidate_batches: List[List[int]] = [orig_trial_rows]
+                if len(orig_trial_rows) >= 4:
+                    mid_f = len(orig_trial_rows) // 2
+                    candidate_batches.append(orig_trial_rows[:mid_f])
+                    candidate_batches.append(orig_trial_rows[mid_f:])
+                if len(orig_trial_rows) >= 2:
+                    candidate_batches.append([orig_trial_rows[0]])
+
                 accepted_trial = False
-                while trial_rows:
+                for batch_idx, cur_batch_rows in enumerate(candidate_batches):
+                    trial_rows = cur_batch_rows
                     t_weight = cur_weight.copy()
                     t_weight[trial_rows] = 0.0
                     hint_damp = float(getattr(res, "_final_lm_damping", 0.0))
@@ -4812,27 +4961,47 @@ class FluidStateEstimator:
                         trial_p = trial_pot ** (1.0 / pw)
                         trial_min_p = float(np.min(trial_p))
                         trial_max_p = float(np.max(trial_p))
-                        trial_p05 = float(np.percentile(trial_p, 5))
+                        trial_med_p = float(np.median(trial_p))
+                        trial_p10 = float(np.percentile(trial_p, 10))
+                        trial_p90 = float(np.percentile(trial_p, 90))
                     else:
                         trial_min_p = 1.0
                         trial_max_p = 1.0
-                        trial_p05 = 1.0
-                    low_p_collapse = (
-                        prev_min_p > 1e-3
+                        trial_med_p = 1.0
+                        trial_p10 = 1.0
+                        trial_p90 = 1.0
+                    # 主体分布守卫（适用于一切阶段）：禁止整片管网主体压力集体归零或爆炸
+                    bulk_collapse = (
+                        prev_med_p > 1e-3
                         and (
-                            trial_min_p < min(0.15 * prev_min_p, 0.08 * max(prev_med_p, 1e-3))
-                            or (prev_p05 > 1e-3 and trial_p05 < 0.25 * prev_p05)
+                            trial_med_p < 0.08 * prev_med_p
+                            or (prev_p10 > 1e-3 and trial_p10 < 0.05 * prev_p10)
+                            or trial_p90 > 20.0 * max(prev_p90, prev_med_p, 1.0)
                         )
                     )
-                    pressure_abnormal = (
-                        low_p_collapse
-                        or (prev_max_p > 1e-3 and trial_max_p > 3.0 * prev_max_p)
-                        or (
-                            prev_med_p > 1e-3
-                            and trial_max_p > 3.0 * prev_med_p
-                            and trial_max_p > 1.25 * prev_max_p
+                    # 单点极值爆炸/坍塌守卫仅在参考态并非 Huber 平滑热身态时启用：
+                    # - 纯二次 WLS 基线下误删叶节点压力导致的 3 倍单点反算压力爆炸（如 10 -> 41）严格拦截；
+                    # - Huber 热身切换至首轮纯 WLS 时（_from_huber_warmup=True）仅启用主体分布守卫，杜绝未删粗差一票否决。
+                    if not bool(getattr(res, "_from_huber_warmup", False)):
+                        low_p_collapse = (
+                            prev_min_p > 1e-3
+                            and (
+                                trial_min_p < min(0.15 * prev_min_p, 0.08 * max(prev_med_p, 1e-3))
+                                or (ref_is_clean_wls and prev_p10 > 1e-3 and trial_p10 < 0.20 * prev_p10)
+                            )
                         )
-                    )
+                        pressure_abnormal = (
+                            bulk_collapse
+                            or low_p_collapse
+                            or (prev_max_p > 1e-3 and trial_max_p > 3.0 * prev_max_p)
+                            or (
+                                prev_med_p > 1e-3
+                                and trial_max_p > 3.0 * prev_med_p
+                                and trial_max_p > 1.25 * prev_max_p
+                            )
+                        )
+                    else:
+                        pressure_abnormal = bulk_collapse
                     # 允许首轮未收敛后通过删坏恢复收敛；中间限步轮次只要目标下降且无压力坍塌则放行延续；终轮统一精算
                     trial_iter_capped = bool(getattr(trial_res, "_iter_capped", False))
                     ref_f_obj = (
@@ -4881,16 +5050,38 @@ class FluidStateEstimator:
                                 unconverged_streak = 0
                             else:
                                 unconverged_streak += 1
+                        consecutive_rejected_rounds = 0
                         need_identify = True
                         accepted_trial = True
                         break
-                    if len(trial_rows) == 1:
-                        blocked_rows_set.add(trial_rows[0])
-                        break
-                    trial_rows = trial_rows[: max(1, len(trial_rows) // 2)]
+                    # 若前半批与后半批均失败，仅再试一次 Top-1；仍失败则封锁首行并结束本轮
+                    if batch_idx == 2 and len(orig_trial_rows) >= 4:
+                        continue
 
                 if not accepted_trial:
-                    if (not res.converged and not bool(getattr(res, "_iter_capped", False))) or len(blocked_rows_set) >= 16:
+                    blocked_rows_set.add(orig_trial_rows[0])
+                    consecutive_rejected_rounds += 1
+                    if (
+                        (not res.converged and not bool(getattr(res, "_iter_capped", False)))
+                        or len(blocked_rows_set) >= 8
+                        or consecutive_rejected_rounds >= 2
+                    ):
+                        if bool(getattr(res, "_iter_capped", False)) and not unlocked_full_solve:
+                            unlocked_full_solve = True
+                            mid_unlock_res = self.estimate(
+                                x0=res.x,
+                                observability=obs,
+                                _weight_override=cur_weight,
+                                _hint_lm_damping=float(getattr(res, "_final_lm_damping", 0.0)),
+                                _max_iter_cap=None,
+                                _skip_terminal_alm=True,
+                            )
+                            if mid_unlock_res.converged or np.isfinite(mid_unlock_res.objective):
+                                res = mid_unlock_res
+                                blocked_rows_set.clear()
+                                consecutive_rejected_rounds = 0
+                                need_identify = True
+                                continue
                         break
                     continue
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:

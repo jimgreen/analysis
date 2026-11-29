@@ -8,6 +8,7 @@ import numpy as np
 from model.meas_model import (
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
+    MEAS_STATUS_REMOVED,
     BadDataItem,
     EstimateResult,
     Measurement,
@@ -79,6 +80,11 @@ def build_seresult_summary(
         pseudo_measurement_count=pseudo_count,
         bad_data_count=bad_count,
         normal_measurement_count=normal_count,
+        total_iterations=max(int(result.iterations), int(getattr(result, "total_iterations", result.iterations))),
+        bdr_rounds=max(
+            1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
+            int(getattr(result, "bdr_rounds", 0)),
+        ),
     )
     return se_result
 
@@ -391,6 +397,8 @@ class SEResult:
         pseudo_measurement_count: int = 0
         bad_data_count: int = 0
         normal_measurement_count: int = 0
+        total_iterations: int = 0
+        bdr_rounds: int = 0
 
     @dataclass(slots=True)
     class MeasurementRow:
@@ -628,6 +636,11 @@ class SEResult:
             pseudo_measurement_count=len(se_result.pseudo_measurements),
             bad_data_count=len(se_result.bad_data),
             normal_measurement_count=len(se_result.normal_measurements),
+            total_iterations=max(int(result.iterations), int(getattr(result, "total_iterations", result.iterations))),
+            bdr_rounds=max(
+                1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
+                int(getattr(result, "bdr_rounds", 0)),
+            ),
         )
         return se_result
 
@@ -1070,6 +1083,83 @@ def _resolve_table_prefilter_reasons(
     return out
 
 
+def _compute_prefiltered_rows_from_table(
+    all_measurement_table: MeasurementTable,
+    active_table: MeasurementTable,
+    active_source_rows: Optional[Sequence[int]],
+    bad_items: Optional[Sequence[BadDataItem]],
+    prefilter_reasons: Optional[Sequence[str]] = None,
+) -> np.ndarray:
+    """精确识别源量测表中被前置预过滤剔除的行索引，严格排除内部伪量测与 BDR 已删坏数据，同时保留外部异常 status 探针。"""
+    n_all = int(all_measurement_table.idx.size)
+    if n_all == 0:
+        return np.empty(0, dtype=np.intp)
+    n_act = int(active_table.idx.size)
+    if active_source_rows is not None:
+        active_mask = _active_source_mask(all_measurement_table, active_source_rows)
+    elif n_all == n_act:
+        active_mask = np.ones(n_all, dtype=bool)
+    elif n_act > 0:
+        active_mask = np.isin(
+            np.asarray(all_measurement_table.idx, dtype=np.int64),
+            np.asarray(active_table.idx, dtype=np.int64),
+        )
+    else:
+        active_mask = np.zeros(n_all, dtype=bool)
+
+    all_status = measurement_table_status_code(all_measurement_table)
+    all_valid = np.asarray(all_measurement_table.valid, dtype=bool)
+    all_weight = np.asarray(all_measurement_table.weight, dtype=np.float64)
+
+    source_reasons = (
+        prefilter_reasons
+        if prefilter_reasons is not None
+        else getattr(all_measurement_table, "prefilter_reason", None)
+    )
+    has_pf_reason = np.zeros(n_all, dtype=bool)
+    if source_reasons is not None:
+        reason_arr = np.asarray(source_reasons, dtype=object)
+        n_rsn = int(reason_arr.size)
+        if 0 < n_rsn <= n_all:
+            has_pf_reason[:n_rsn] = np.fromiter(
+                (bool(r) for r in reason_arr.tolist()),
+                dtype=bool,
+                count=n_rsn,
+            )
+
+    # 内部补全伪量测具有 MEAS_STATUS_PSEUDO 且无 prefilter_reason；外部异常 status=2/3 探针带有 prefilter_reason 不得排除
+    is_internal_pseudo = (all_status == MEAS_STATUS_PSEUDO) & (~has_pf_reason) & all_valid & (all_weight > 0.0)
+    # 多能合成表等纯活跃表（无 prefilter_reason 且全部伪量测来自内部补全）也排除 MEAS_STATUS_PSEUDO
+    if source_reasons is None:
+        is_internal_pseudo = is_internal_pseudo | (all_status == MEAS_STATUS_PSEUDO)
+
+    is_bdr_removed = (all_status == MEAS_STATUS_REMOVED) & (~has_pf_reason)
+    if bad_items:
+        bad_ids = [
+            int(item.measurement.idx)
+            for item in bad_items
+            if getattr(item, "measurement", None) is not None and getattr(item.measurement, "idx", None) is not None
+        ]
+        if bad_ids:
+            is_bdr_removed = is_bdr_removed | np.isin(
+                np.asarray(all_measurement_table.idx, dtype=np.int64),
+                np.asarray(bad_ids, dtype=np.int64),
+            )
+
+    excluded_non_pf = is_internal_pseudo | is_bdr_removed
+    prefiltered_mask = (
+        (~active_mask)
+        & (~excluded_non_pf)
+        & (
+            has_pf_reason
+            | (~all_valid)
+            | (all_weight <= 0.0)
+            | (all_status != MEAS_STATUS_NORMAL)
+        )
+    )
+    return np.flatnonzero(prefiltered_mask)
+
+
 def _seresult_statistics_from_table(
     result: EstimateResult,
     *,
@@ -1085,20 +1175,15 @@ def _seresult_statistics_from_table(
     normal_count = max(0, int(table.idx.size) - pseudo_count - bad_count)
     prefiltered_count = 0
     if all_measurement_table is not None:
-        if active_source_rows is None and int(all_measurement_table.idx.size) == int(table.idx.size):
-            active_mask = np.ones(int(all_measurement_table.idx.size), dtype=bool)
-        else:
-            active_mask = _active_source_mask(all_measurement_table, active_source_rows)
-        all_status = measurement_table_status_code(all_measurement_table)
-        prefiltered = (
-            (~active_mask)
-            & (
-                (~np.asarray(all_measurement_table.valid, dtype=bool))
-                | (np.asarray(all_measurement_table.weight, dtype=np.float64) <= 0.0)
-                | (all_status != MEAS_STATUS_NORMAL)
-            )
+        prefiltered_count = int(
+            _compute_prefiltered_rows_from_table(
+                all_measurement_table,
+                table,
+                active_source_rows,
+                bad_items,
+                prefilter_reasons=prefilter_reasons,
+            ).size
         )
-        prefiltered_count = int(np.count_nonzero(prefiltered))
     obs = result.observability
     return SEResult.StatisticsTable(
         converged=bool(result.converged),
@@ -1115,6 +1200,11 @@ def _seresult_statistics_from_table(
         pseudo_measurement_count=pseudo_count,
         bad_data_count=bad_count,
         normal_measurement_count=normal_count,
+        total_iterations=max(int(result.iterations), int(getattr(result, "total_iterations", result.iterations))),
+        bdr_rounds=max(
+            1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
+            int(getattr(result, "bdr_rounds", 0)),
+        ),
     )
 
 
@@ -1245,18 +1335,12 @@ def build_seresult_full_from_table(
 
     prefiltered_count = 0
     if all_measurement_table is not None:
-        if active_source_rows is None and int(all_measurement_table.idx.size) == n_active:
-            active_mask = np.ones(int(all_measurement_table.idx.size), dtype=bool)
-        else:
-            active_mask = _active_source_mask(all_measurement_table, active_source_rows)
-        all_status = measurement_table_status_code(all_measurement_table)
-        prefiltered = np.flatnonzero(
-            (~active_mask)
-            & (
-                (~np.asarray(all_measurement_table.valid, dtype=bool))
-                | (np.asarray(all_measurement_table.weight, dtype=np.float64) <= 0.0)
-                | (all_status != MEAS_STATUS_NORMAL)
-            )
+        prefiltered = _compute_prefiltered_rows_from_table(
+            all_measurement_table,
+            table,
+            active_source_rows,
+            bad_items,
+            prefilter_reasons=prefilter_reasons,
         )
         prefiltered_count = int(prefiltered.size)
         if prefiltered_count:
@@ -1339,5 +1423,10 @@ def build_seresult_full_from_table(
         pseudo_measurement_count=pseudo_count,
         bad_data_count=bad_count,
         normal_measurement_count=normal_count,
+        total_iterations=max(int(result.iterations), int(getattr(result, "total_iterations", result.iterations))),
+        bdr_rounds=max(
+            1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
+            int(getattr(result, "bdr_rounds", 0)),
+        ),
     )
     return se_result
