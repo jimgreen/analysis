@@ -3926,11 +3926,20 @@ def compute_adaptive_bad_threshold(
             if nu_s.size < 12:
                 return
             med_nu = float(np.median(nu_s))
-            q88_nu = float(np.percentile(nu_s, 88.0))
-            if med_nu <= 1.0e-12 or q88_nu < 2.5 * med_nu:
+            if med_nu <= 1.0e-12:
                 return
-            q75_nu = max(float(np.percentile(nu_s, 75.0)), 2.0 * med_nu)
-            high_j = stat_j & (nu_raw >= q75_nu)
+            q88_nu = float(np.percentile(nu_s, 88.0))
+            q95_nu = float(np.percentile(nu_s, 95.0))
+            tail_cluster_only = False
+            if q88_nu >= 2.5 * med_nu:
+                high_cut = max(float(np.percentile(nu_s, 75.0)), 2.0 * med_nu)
+            elif nu_s.size >= 40 and q95_nu >= 4.0 * med_nu:
+                # 大规模辐射/多级减压管网中局部高导纳微压差支路簇占比约 5%~10%（落在 Q90~Q96）
+                tail_cluster_only = True
+                high_cut = max(float(np.percentile(nu_s, 90.0)), 3.0 * med_nu)
+            else:
+                return
+            high_j = stat_j & (nu_raw >= high_cut)
             if int(np.count_nonzero(high_j)) < 6:
                 return
             # 限制单点奇异导数极端放大比，防止微压差零点单点自掩蔽
@@ -3961,6 +3970,8 @@ def compute_adaptive_bad_threshold(
             comb_scale = np.sqrt(base_cur * base_cur + ind_term * ind_term)
             thr_ind = tau_scale * comb_scale
             need_ind = (comb_scale > inflate_gate) & (thr_ind > tau_scale)
+            if tail_cluster_only:
+                need_ind &= nu_raw[idx_j] >= 2.5 * med_nu
             if np.any(need_ind):
                 if per_row_thr is None:
                     per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
@@ -9301,9 +9312,9 @@ def check_inexact_bdr_newton_stop(
     min_iter: int = 10,
     snr_gate: float = 7.5,
 ) -> bool:
-    """Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停判据。
+    """Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停判据（覆盖微中大规模全网）。
 
-    在外层 BDR 循环期间，当内层迭代已完成宏观非线性定位（步长进入局部线性化邻域且单步相对目标降幅 <= 2e-3），
+    在外层 BDR 循环期间，当内层迭代已完成宏观非线性定位（步长进入局部线性化邻域且单步相对目标降幅微弱），
     若当前残差场中仍存在高出 50% 崩溃点背景噪声尺度 >= snr_gate 倍的主导强粗差，则提前终止内层尾部磨步直接进入批删。
     若不存在显著离群粗差，则恒返回 False，保障洁净终轮严格收敛至原容差 tol。
     """
@@ -9321,18 +9332,121 @@ def check_inexact_bdr_newton_stop(
     r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
     if w.size == 0 or w.size != r.size:
         return False
-    real_m = np.isfinite(w) & np.isfinite(r) & (w > 0.5) & (w <= 1.0e9)
+    base_valid = np.isfinite(w) & np.isfinite(r) & (w > 2.0e-3) & (w <= 1.0e9)
     if non_protected_mask is not None and np.asarray(non_protected_mask).size == w.size:
-        real_m &= np.asarray(non_protected_mask, dtype=bool).ravel()
-    if int(np.count_nonzero(real_m)) < 150:
+        base_valid &= np.asarray(non_protected_mask, dtype=bool).ravel()
+    if int(np.count_nonzero(base_valid)) < 8:
         return False
 
-    u = np.sqrt(w[real_m]) * r[real_m]
-    max_u = float(np.max(u))
-    if max_u < max(9.0, 3.0 * float(base_threshold)):
+    hw_m = base_valid & (w > 0.5)
+    mw_m = base_valid & (w <= 0.5)
+    cand_masks = []
+    if int(np.count_nonzero(hw_m)) >= 8:
+        cand_masks.append(hw_m)
+    if int(np.count_nonzero(mw_m)) >= 8:
+        cand_masks.append(mw_m)
+    if not cand_masks:
+        cand_masks.append(base_valid)
+
+    for m_sub in cand_masks:
+        n_sub = int(np.count_nonzero(m_sub))
+        if n_sub < 150 and rel_drop > (2.0e-3 if int(iteration) >= int(min_iter) + 6 else 1.2e-3):
+            continue
+        u = np.sqrt(w[m_sub]) * r[m_sub]
+        max_u = float(np.max(u))
+        min_u_gate = max(9.0, 3.0 * float(base_threshold)) if n_sub >= 150 else max(10.5, 3.5 * float(base_threshold))
+        if max_u < min_u_gate:
+            continue
+        eff_snr = float(snr_gate) if n_sub >= 150 else max(float(snr_gate), 8.5 if n_sub >= 30 else 9.5)
+        sigma_bg = max(1.0, robust_half_normal_scale(u))
+        if max_u >= max(min_u_gate, eff_snr * sigma_bg):
+            return True
+    return False
+
+
+def check_residual_curvature_damping_stall(
+    iteration: int,
+    rel_max_dx: float,
+    tol: float,
+    step_damping: float,
+    accepted_step: float,
+    stall_streak: int,
+    window_rel_obj_drop: float,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    *,
+    tight_mask: Optional[np.ndarray] = None,
+    min_iter: int = 32,
+    min_streak: int = 8,
+    snr_gate: float = 7.0,
+    min_outlier_u: float = 11.0,
+    already_convexified_stage: bool = False,
+) -> bool:
+    """终轮纯二次 WLS 受保护残余强粗差二阶负曲率阻尼锁死检测判据。
+
+    在无硬编码迭代上限截断的前提下，识别因边界/割边受保护关键量测携带强粗差导致二阶曲率项
+    -sum(w_i * r_i * nabla^2 h_i) 局部不定、迫使信赖域阻尼或线搜索回溯长期激活的一阶线性慢爬状态。
+    一旦确认存在极端残余离群应力且纯二次迭代陷入多步阻尼停滞，返回 True 以优雅移交外层无截断
+    分桶 Cauchy-Lorentz 割线凸化同伦求解器快速收敛；对洁净良定网络恒返回 False。
+    """
+    if int(iteration) < int(min_iter):
         return False
-    sigma_bg = max(1.0, robust_half_normal_scale(u))
-    return bool(max_u >= max(3.0 * float(base_threshold), float(snr_gate) * sigma_bg))
+    if not (np.isfinite(rel_max_dx) and np.isfinite(window_rel_obj_drop)):
+        return False
+    if float(rel_max_dx) <= float(tol):
+        return False
+    under_damping_or_backtrack = (
+        float(step_damping) > 1.0e-9
+        or float(accepted_step) < 0.95
+        or int(stall_streak) >= int(min_streak) + 4
+    )
+    if not under_damping_or_backtrack:
+        return False
+
+    if already_convexified_stage:
+        # 已处于割线凸化中间同伦阶梯：衰减权重下 u_new < c 恒成立，若仍深陷微步回溯或窗口慢爬则推进下一阶梯
+        if float(accepted_step) < 0.05 and float(window_rel_obj_drop) <= 0.15:
+            return True
+        return bool(int(stall_streak) >= int(min_streak) and float(window_rel_obj_drop) <= 0.08)
+
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
+    if w.size == 0 or w.size != r.size:
+        return False
+    real_m = np.isfinite(w) & np.isfinite(r) & (w > 1.0e-3) & (w <= 1.0e9)
+    if tight_mask is not None and np.asarray(tight_mask).size == w.size:
+        real_m &= ~np.asarray(tight_mask, dtype=bool).ravel()
+    if int(np.count_nonzero(real_m)) < 6:
+        return False
+
+    u_all = np.sqrt(w[real_m]) * r[real_m]
+    max_u_all = float(np.max(u_all))
+    if max_u_all < float(min_outlier_u):
+        return False
+    # 存在 >= 120 sigma 的极端强粗差时，若 10 步滑动窗口累计目标降幅 <= 10%（平均单步 <= 1%）且受阻尼/回溯压制，直接移交割线凸化
+    if max_u_all >= 120.0 and float(window_rel_obj_drop) <= 0.10:
+        return True
+    if int(stall_streak) < int(min_streak) or float(window_rel_obj_drop) > 4.5e-2:
+        return False
+    if max_u_all >= 45.0:
+        return True
+
+    w_real = w[real_m]
+    b_ids = np.floor(np.log10(np.maximum(w_real, 1.0e-12)) / 2.0).astype(np.int64)
+    for b_id in np.unique(b_ids):
+        u_b = u_all[b_ids == b_id]
+        if u_b.size < 6:
+            continue
+        max_ub = float(np.max(u_b))
+        if max_ub < float(min_outlier_u):
+            continue
+        sig_b = max(1.0, robust_half_normal_scale(u_b))
+        if max_ub >= float(snr_gate) * sig_b:
+            return True
+
+    sig_all = max(1.0, robust_half_normal_scale(u_all))
+    return bool(max_u_all >= float(snr_gate) * sig_all)
+
 
 
 

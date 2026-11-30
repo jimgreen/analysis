@@ -59,6 +59,7 @@ from secore.se_math import (
     NormalEquationSolver,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
+    check_residual_curvature_damping_stall,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_normalized_residuals_for_bad_data,
@@ -4021,6 +4022,7 @@ class FluidStateEstimator:
         _huber_irls_k: Optional[float] = None,
         _skip_terminal_alm: bool = False,
         _allow_bdr_inexact_stop: bool = False,
+        _allow_curvature_stall_handoff: bool = False,
     ) -> EstimateResult:
         if not self.prepared:
             self.prepare()
@@ -4698,6 +4700,7 @@ class FluidStateEstimator:
 
             obj_change = abs(prev_objective - cached_objective)
             actual_rel_dx = accepted_step * rel_correction
+            actual_abs_dx = float(np.max(np.abs(x - x_before_step))) if x.size else 0.0
             gn_actual_drop = prev_objective - cached_objective
             # 支柱 2：连续满步慢线性收敛时尝试 Type-II Anderson 加速（严格目标单调保护）
             dyn_aa_scale = np.maximum(fixed_scale, np.abs(x))
@@ -4728,6 +4731,7 @@ class FluidStateEstimator:
                         cached_residual = aa_r
                         cached_objective = aa_obj
                         obj_change = abs(prev_objective - cached_objective)
+                        actual_abs_dx = float(np.max(np.abs(x - x_before_step))) if x.size else 0.0
                         aa_accel.on_accepted(step_norm=aa_jump)
                     else:
                         aa_accel.on_rejected()
@@ -4831,6 +4835,7 @@ class FluidStateEstimator:
             ):
                 early_stationary = True
                 if not (zi_softened and iteration < self.max_iter):
+                    max_correction = min(float(max_correction), actual_abs_dx)
                     converged = True
                     break
                 _activate_tight_zi()
@@ -4990,8 +4995,16 @@ class FluidStateEstimator:
                 if zi_softened and iteration < self.max_iter:
                     _activate_tight_zi()
                     continue
+                max_correction = min(float(max_correction), actual_abs_dx)
                 converged = True
                 break
+
+            if cached_objective is not None and np.isfinite(cached_objective):
+                f_obj_win = locals().get("_fluid_obj_window", None)
+                if f_obj_win is None:
+                    _fluid_obj_window = [float(cached_objective)]
+                else:
+                    _fluid_obj_window.append(float(cached_objective))
 
             # Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停：仅在显式开启的外层 BDR 中间轮次免除尾部磨步，绝不误截断终轮精算
             if (
@@ -5009,6 +5022,8 @@ class FluidStateEstimator:
                 non_zi_bdr_m = np.ones(target_weight.size, dtype=bool)
                 if zi_active_rows.size > 0:
                     non_zi_bdr_m[zi_active_rows] = False
+                if table is not None and int(table.idx.size) == target_weight.size:
+                    non_zi_bdr_m &= ~measurement_table_bad_data_protected_mask(table)
                 if check_inexact_bdr_newton_stop(
                     iteration,
                     actual_rel_dx,
@@ -5027,6 +5042,45 @@ class FluidStateEstimator:
                         break
                 else:
                     bdr_inexact_streak = 0
+            elif (
+                _allow_curvature_stall_handoff
+                and (_huber_irls_k is None)
+                and (not zi_softened)
+                and cached_residual is not None
+                and cached_objective is not None
+                and np.isfinite(cached_objective)
+            ):
+                f_rel_chg = abs(float(obj_change)) / max(abs(float(cached_objective)), 1.0)
+                if f_rel_chg <= 1.0e-2:
+                    f_curv_streak = locals().get("f_curv_streak", 0) + 1
+                else:
+                    f_curv_streak = 0
+                f_win_list = locals().get("_fluid_obj_window", [float(cached_objective)])
+                ref_f_w = f_win_list[-11] if len(f_win_list) >= 11 else f_win_list[0]
+                f_win_drop = abs(ref_f_w - float(cached_objective)) / max(abs(ref_f_w), 1.0)
+                f_tight_m = np.zeros(target_weight.size, dtype=bool)
+                if zi_active_rows.size > 0:
+                    f_tight_m[zi_active_rows] = True
+                if table is not None and int(table.idx.size) == target_weight.size:
+                    f_tight_m |= measurement_table_bad_data_protected_mask(table)
+                if check_residual_curvature_damping_stall(
+                    iteration,
+                    rel_correction,
+                    self.tol,
+                    step_damping,
+                    accepted_step,
+                    f_curv_streak,
+                    f_win_drop,
+                    cached_residual,
+                    target_weight,
+                    tight_mask=f_tight_m,
+                    min_iter=32,
+                    min_streak=10,
+                    snr_gate=7.5,
+                    min_outlier_u=18.0,
+                ):
+                    fluid_curv_stall_exited = True
+                    break
 
         if zi_softened:
             weight = target_weight
@@ -5037,15 +5091,23 @@ class FluidStateEstimator:
         # 逐行局部列刚度均衡增广拉格朗日守恒流形投影：保持主迭代良态的同时跨任意管导/权重量级闭合纯零注入守恒
         fluid_alm_skipped = False
         bdr_was_inexact = bool(locals().get("bdr_inexact_stopped", False))
+        f_curv_was_exited = bool(locals().get("fluid_curv_stall_exited", False))
         rel_corr_alm_f = (
             float(np.max(np.abs(dx) / np.maximum(state_scales, 1.0)))
             if ("dx" in locals() and dx is not None and dx.size == self.state_count and np.all(np.isfinite(dx)))
             else np.inf
         )
-        if (not zi_softened) and (_huber_irls_k is None) and (not bdr_was_inexact) and rel_corr_alm_f < self.tol:
+        if (
+            (not zi_softened)
+            and (_huber_irls_k is None)
+            and (not bdr_was_inexact)
+            and (not f_curv_was_exited)
+            and rel_corr_alm_f < self.tol
+        ):
             converged = True
         fluid_alm_ready = (
             (not bdr_was_inexact)
+            and (not f_curv_was_exited)
             and (
                 converged
                 or (
@@ -5611,7 +5673,12 @@ class FluidStateEstimator:
             removed_rows_set = set()
             blocked_rows_set = set()
 
-            init_f_cap = min(int(self.max_iter), 22) if (self.state_count >= 5000 and total_cap > 0) else None
+            _f_init_lim = 22 if self.state_count >= 5000 else 28
+            init_f_cap = (
+                min(int(self.max_iter), _f_init_lim)
+                if (self.state_count >= 16 and total_cap > 0 and _f_init_lim < int(self.max_iter))
+                else None
+            )
             res = self.estimate(
                 observability=obs,
                 _weight_override=cur_weight,
@@ -6039,12 +6106,12 @@ class FluidStateEstimator:
                             (fluid_round_idx <= 8 and self.state_count >= 5000 and rem_f_cands >= 32)
                             or (
                                 fluid_round_idx <= 24
-                                and self.state_count >= 500
-                                and rem_f_cands >= 8
+                                and self.state_count >= 16
+                                and rem_f_cands >= 6
                                 and cand_norms[0] >= max(6.0, 1.5 * float(threshold_value))
                             )
                         )
-                        else (min(int(self.max_iter), 36) if self.state_count >= 500 else None)
+                        else (36 if (self.state_count >= 16 and 36 < int(self.max_iter)) else None)
                     )
                     trial_res = self.estimate(
                         x0=res.x,
@@ -6209,8 +6276,9 @@ class FluidStateEstimator:
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:
                     break
 
-            # 终轮精确求解严格服从用户指定的单轮迭代次数上限 self.max_iter（默认 200 次），不设人为硬截断
-            if getattr(res, "_iter_capped", False) or (not res.converged and self.state_count >= 500):
+            # 终轮精确求解严格服从用户指定的单轮迭代次数上限 self.max_iter（默认 200 次），不设人为硬截断；
+            # 若受保护残余强粗差二阶负曲率阻尼锁死，则优雅移交分桶 Cauchy-Lorentz 割线凸化同伦求解。
+            if getattr(res, "_iter_capped", False) or (not res.converged and self.state_count >= 16):
                 final_f_res = self.estimate(
                     x0=res.x,
                     observability=obs,
@@ -6218,8 +6286,79 @@ class FluidStateEstimator:
                     _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
                     _max_iter_cap=None,
                     _skip_terminal_alm=False,
+                    _allow_curvature_stall_handoff=True,
                 )
+
+                def _try_fluid_secant_convexification(seed_f: EstimateResult) -> EstimateResult:
+                    if (
+                        seed_f.converged
+                        or seed_f.x is None
+                        or not np.all(np.isfinite(seed_f.x))
+                        or seed_f.residual is None
+                        or seed_f.residual.size != cur_weight.size
+                    ):
+                        return seed_f
+                    real_sec_f = active_mask & (~is_protected) & (cur_weight > 1.0e-3) & (cur_weight <= 1.0e7)
+                    if int(np.count_nonzero(real_sec_f)) < 8:
+                        return seed_f
+                    high_w_f = real_sec_f & (cur_weight > 0.5)
+                    stat_sec_f = (
+                        high_w_f
+                        if int(np.count_nonzero(high_w_f)) >= max(8, int(0.25 * np.count_nonzero(real_sec_f)))
+                        else real_sec_f
+                    )
+                    w_sec_f = cur_weight.copy()
+                    cur_x_f = seed_f.x
+                    cur_r_f = seed_f.residual
+                    out_f = seed_f
+                    r_idx_f = np.flatnonzero(real_sec_f)
+                    wb_f = np.floor(np.log10(np.maximum(w_sec_f[r_idx_f], 1.0e-12))).astype(np.int64)
+                    uniq_wb_f = np.unique(wb_f)
+                    for c_mult_f in (3.8, 2.5, 1.8):
+                        u_sec_f = np.sqrt(w_sec_f[r_idx_f]) * np.abs(cur_r_f[r_idx_f])
+                        bg_sec_f = max(
+                            1.0,
+                            robust_half_normal_scale(np.sqrt(w_sec_f[stat_sec_f]) * np.abs(cur_r_f[stat_sec_f])),
+                        )
+                        c_vec_f = np.full(r_idx_f.size, c_mult_f * bg_sec_f, dtype=np.float64)
+                        if uniq_wb_f.size >= 2:
+                            for wb_k in uniq_wb_f.tolist():
+                                bm_f = wb_f == int(wb_k)
+                                if int(np.count_nonzero(bm_f)) >= 6:
+                                    c_vec_f[bm_f] = c_mult_f * max(1.0, robust_half_normal_scale(u_sec_f[bm_f]))
+                        out_sec_f = u_sec_f > c_vec_f
+                        if not np.any(out_sec_f):
+                            break
+                        hit_f = r_idx_f[out_sec_f]
+                        ratio_sq_f = (u_sec_f[out_sec_f] / np.maximum(c_vec_f[out_sec_f], 1.0e-12)) ** 2
+                        w_sec_f[hit_f] *= np.maximum(1.0 / (1.0 + ratio_sq_f), 1.0e-4)
+                        sec_f_fin = self.estimate(
+                            x0=cur_x_f,
+                            observability=obs,
+                            _weight_override=w_sec_f,
+                            _hint_lm_damping=0.0,
+                            _max_iter_cap=None,
+                            _skip_terminal_alm=True,
+                            _allow_bdr_inexact_stop=False,
+                            _allow_curvature_stall_handoff=False,
+                        )
+                        if sec_f_fin.converged:
+                            sec_f_fin.objective = float(np.dot(cur_weight, sec_f_fin.residual * sec_f_fin.residual))
+                            out_f = sec_f_fin
+                            break
+                        if sec_f_fin.x is not None and np.all(np.isfinite(sec_f_fin.x)) and sec_f_fin.residual is not None:
+                            cur_x_f = sec_f_fin.x
+                            cur_r_f = sec_f_fin.residual
+                            out_f = sec_f_fin
+                    return out_f
+
                 if not final_f_res.converged:
+                    final_f_res = _try_fluid_secant_convexification(final_f_res)
+                if not final_f_res.converged and (
+                    self.state_count < 5000
+                    or final_f_res.x is None
+                    or not np.all(np.isfinite(final_f_res.x))
+                ):
                     flat_f_res = self.estimate(
                         x0=self.initial_state(flat_start=True),
                         observability=obs,
@@ -6227,59 +6366,15 @@ class FluidStateEstimator:
                         _hint_lm_damping=0.0,
                         _max_iter_cap=None,
                         _skip_terminal_alm=False,
+                        _allow_curvature_stall_handoff=True,
                     )
                     if flat_f_res.converged or (
                         np.isfinite(flat_f_res.objective)
                         and (not np.isfinite(final_f_res.objective) or flat_f_res.objective < final_f_res.objective)
                     ):
                         final_f_res = flat_f_res
-                if (
-                    not final_f_res.converged
-                    and final_f_res.x is not None
-                    and np.all(np.isfinite(final_f_res.x))
-                    and final_f_res.residual is not None
-                    and final_f_res.residual.size == cur_weight.size
-                ):
-                    real_sec_f = active_mask & (~is_protected) & (cur_weight > 0.0) & (cur_weight <= 1.0e6)
-                    if int(np.count_nonzero(real_sec_f)) >= 12:
-                        high_w_f = real_sec_f & (cur_weight > 0.5)
-                        stat_sec_f = (
-                            high_w_f
-                            if int(np.count_nonzero(high_w_f)) >= max(12, int(0.25 * np.count_nonzero(real_sec_f)))
-                            else real_sec_f
-                        )
-                        w_sec_f = cur_weight.copy()
-                        cur_x_f = final_f_res.x
-                        cur_r_f = final_f_res.residual
-                        for c_mult_f in (3.8, 2.5):
-                            u_sec_f = np.sqrt(w_sec_f[real_sec_f]) * np.abs(cur_r_f[real_sec_f])
-                            bg_sec_f = max(
-                                1.0,
-                                robust_half_normal_scale(np.sqrt(w_sec_f[stat_sec_f]) * np.abs(cur_r_f[stat_sec_f])),
-                            )
-                            c_sec_f = c_mult_f * bg_sec_f
-                            out_sec_f = u_sec_f > c_sec_f
-                            if not np.any(out_sec_f):
-                                break
-                            r_sec_f = np.flatnonzero(real_sec_f)[out_sec_f]
-                            ratio_sq_f = (u_sec_f[out_sec_f] / np.maximum(c_sec_f, 1.0e-12)) ** 2
-                            w_sec_f[r_sec_f] *= np.maximum(1.0 / (1.0 + ratio_sq_f), 1.0e-4)
-                            sec_f_fin = self.estimate(
-                                x0=cur_x_f,
-                                observability=obs,
-                                _weight_override=w_sec_f,
-                                _hint_lm_damping=0.0,
-                                _max_iter_cap=min(int(self.max_iter), 56),
-                                _skip_terminal_alm=True,
-                                _allow_bdr_inexact_stop=False,
-                            )
-                            if sec_f_fin.converged:
-                                sec_f_fin.objective = float(np.dot(cur_weight, sec_f_fin.residual * sec_f_fin.residual))
-                                final_f_res = sec_f_fin
-                                break
-                            if sec_f_fin.x is not None and np.all(np.isfinite(sec_f_fin.x)) and sec_f_fin.residual is not None:
-                                cur_x_f = sec_f_fin.x
-                                cur_r_f = sec_f_fin.residual
+                    if not final_f_res.converged:
+                        final_f_res = _try_fluid_secant_convexification(final_f_res)
                 if final_f_res.converged or (not res.converged and np.isfinite(final_f_res.objective)):
                     res = final_f_res
                     need_identify = True

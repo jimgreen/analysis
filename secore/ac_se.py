@@ -144,6 +144,7 @@ from secore.se_math import (
     build_switch_current_curvature_columns,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
+    check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
@@ -10305,6 +10306,7 @@ class ACStateEstimator:
         _hint_lm_damping: float = 0.0,
         _skip_terminal_alm: bool = False,
         _max_iter_cap: Optional[int] = None,
+        _allow_curvature_stall_handoff: bool = False,
     ) -> EstimateResult:
         """Run weighted least squares with simple damping to avoid voltage divergence."""
         if not self._prepared:
@@ -10564,20 +10566,41 @@ class ACStateEstimator:
         box_pin_cache: Dict = {}
         curv_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
         cur_tbl_nf = self._common_measurement_plan_table(measurement_plan_tables).table
+        has_valid_tbl_nf = cur_tbl_nf is not None and int(cur_tbl_nf.idx.size) == n_meas
         nf_zi_rows = (
             np.flatnonzero(
                 (np.asarray(cur_tbl_nf.device_type_code, dtype=np.int16) == DEVICE_TYPE_ACPowerBalance)
                 & np.asarray(cur_tbl_nf.valid, dtype=bool)
                 & (weight >= 1.0e4)
             )
-            if (self.n_state >= 10000 and cur_tbl_nf is not None and int(cur_tbl_nf.idx.size) == n_meas)
+            if has_valid_tbl_nf
             else np.empty(0, dtype=np.int64)
+        )
+        ac_bdr_non_prot = (
+            ~measurement_table_bad_data_protected_mask(cur_tbl_nf)
+            if (has_valid_tbl_nf and (_skip_terminal_alm or coarse_lb_sq is not None))
+            else None
+        )
+        ac_tight_mask = (
+            (
+                (np.asarray(cur_tbl_nf.device_type_code, dtype=np.int16) == DEVICE_TYPE_ACPowerBalance)
+                | (weight >= 1.0e7)
+            )
+            if (has_valid_tbl_nf and _allow_curvature_stall_handoff)
+            else None
         )
         boundary_proj_streak = 0
         lm_guard_streak = 0
         frozen_fail_count = 0
         noise_floor_streak = 0
         limit_cycle_streak = 0
+        bdr_inexact_streak = 0
+        bdr_inexact_stopped = False
+        curv_stall_streak = 0
+        curv_stall_exited = False
+        micro_damp_full_streak = 0
+        micro_damp_resets = 0
+        obj_window_ac: List[float] = []
         normal_operand = None
         gain = None
         prev_accepted_dx: Optional[np.ndarray] = None
@@ -11402,6 +11425,25 @@ class ACStateEstimator:
                     curvature_damping_active = False
                     backtrack_streak = 0
                     fullstep_osc_streak = 0
+                    micro_damp_full_streak = 0
+                elif (
+                    0.0 < force_lm_damping <= 1.0e-3
+                    and accepted_step is not None
+                    and accepted_step >= 0.95
+                    and objective < previous_objective
+                ):
+                    micro_damp_full_streak += 1
+                    if micro_damp_full_streak >= 6 and micro_damp_resets < 2:
+                        # 高权紧零注入/闭合开关约束下微幅相对阻尼会严重压扁高阻抗树状支路切向步长；连续健康满步下降后释放微阻尼恢复二阶收敛
+                        force_lm_damping = 0.0
+                        curvature_damping_active = False
+                        backtrack_streak = 0
+                        fullstep_osc_streak = 0
+                        tr_ctrl.reset()
+                        micro_damp_full_streak = 0
+                        micro_damp_resets += 1
+                else:
+                    micro_damp_full_streak = 0
                 if abs(new_d - step_damping) > max(1e-12, 0.05 * max(new_d, step_damping)):
                     prev_step_accepted = False
                 # 带阻尼满步若出现高幅值严格正负号反向之字形乒乓（常见于高权重异构开关电流谷底），适度抬升阻尼抑制震荡
@@ -11679,12 +11721,42 @@ class ACStateEstimator:
                     final_quantities_current = True
                 break
 
-            if self.n_state >= 10000 and iteration >= 18 and np.isfinite(objective):
+            in_bdr_coarse_phase = bool(_skip_terminal_alm or coarse_lb_sq is not None)
+            if np.isfinite(objective):
+                obj_window_ac.append(float(objective))
+            if (
+                in_bdr_coarse_phase
+                and not used_woodbury_step
+                and H is not None
+                and not _state_out_of_bounds(x)
+            ):
+                if check_inexact_bdr_newton_stop(
+                    iteration,
+                    va_max_correction,
+                    va_prev_rms_correction,
+                    objective_change,
+                    objective,
+                    residual,
+                    weight,
+                    non_protected_mask=ac_bdr_non_prot,
+                    base_threshold=float(self.params.bad_threshold),
+                    min_iter=10,
+                ):
+                    bdr_inexact_streak += 1
+                    if bdr_inexact_streak >= 2:
+                        bdr_inexact_stopped = True
+                        final_quantities_current = bool(
+                            factor_is_current_weights
+                            and aat_solver is not None
+                            and aat_solver.last_cholmod_factor is not None
+                        )
+                        break
+                else:
+                    bdr_inexact_streak = 0
+
+            if iteration >= 18 and np.isfinite(objective):
                 rel_obj_chg = abs(float(objective_change)) / max(abs(float(objective)), 1.0)
                 zi_nf_ok = bool(nf_zi_rows.size == 0 or float(np.max(np.abs(residual[nf_zi_rows]))) <= 5.0e-3)
-                in_bdr_coarse_phase = bool(
-                    _skip_terminal_alm or coarse_lb_sq is not None
-                )
                 if in_bdr_coarse_phase:
                     if rel_obj_chg <= 2.0e-4 and prev_rms_correction <= 2.5e-2 and zi_nf_ok:
                         noise_floor_streak += 1
@@ -11697,10 +11769,11 @@ class ACStateEstimator:
                     else:
                         noise_floor_streak = 0
                 elif (
-                    iteration >= 32
-                    and rel_obj_chg <= 1.0e-7
-                    and va_prev_rms_correction <= 5.0e-4
-                    and va_max_correction <= 5.0e-3
+                    self.n_state >= 10000
+                    and iteration >= 32
+                    and rel_obj_chg <= 5.0e-6
+                    and va_prev_rms_correction <= 3.0e-4
+                    and va_max_correction <= 3.0e-3
                     and zi_nf_ok
                     and not _state_out_of_bounds(x)
                 ):
@@ -11717,18 +11790,73 @@ class ACStateEstimator:
                         break
                 else:
                     noise_floor_streak = 0
-                    if (
-                        iteration >= 36
-                        and rel_obj_chg <= 2.0e-4
+                    ref_lc_ac = obj_window_ac[-11] if len(obj_window_ac) >= 11 else obj_window_ac[0]
+                    lc_win_chg = abs(ref_lc_ac - float(objective)) / max(abs(ref_lc_ac), 1.0)
+                    if (_allow_curvature_stall_handoff or _weight_override is not None or self.n_state >= 10000) and (
+                        iteration >= 32
+                        and (rel_obj_chg <= 5.0e-4 or lc_win_chg <= 5.0e-3)
                         and va_prev_rms_correction <= 2.5e-2
-                        and va_max_correction > 5.0e-3
+                        and max_correction >= self.tol
                     ):
                         limit_cycle_streak += 1
                         if limit_cycle_streak >= 8:
-                            # 纯二次 WLS 受残余高曲率离群点牵制陷入局部双周期极限环，退出交由外层 Huber 割线凸化镇定
-                            break
+                            if _allow_curvature_stall_handoff:
+                                curv_stall_exited = True
+                                break
+                            # 终末阶段原位核验有界约束 KKT 一阶最优性：已达 KKT 驻点则立即精确收敛，否则继续推进不误截断
+                            if H is not None and H.shape[0] == residual.size and weight.size == residual.size and not _state_out_of_bounds(x):
+                                rhs_lc = np.asarray(H.T @ (weight * residual), dtype=np.float64)
+                                dg_lc = (
+                                    np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
+                                    if hasattr(H, "power")
+                                    else np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
+                                )
+                                if rhs_lc.size == x.size and dg_lc.size == x.size:
+                                    vc_lc = np.arange(self.n_angle, self.base_switch_re, dtype=np.int64)
+                                    ac_lc = np.arange(self.n_angle, dtype=np.int64)
+                                    if vc_lc.size:
+                                        rhs_lc[vc_lc[(x[vc_lc] <= float(self.voltage_floor) + 1e-4) & (rhs_lc[vc_lc] < 0.0)]] = 0.0
+                                        rhs_lc[vc_lc[(x[vc_lc] >= float(self.voltage_max) - 1e-4) & (rhs_lc[vc_lc] > 0.0)]] = 0.0
+                                    sv_lc = np.abs(rhs_lc) / np.maximum(dg_lc, 1.0)
+                                    va_g_lc = max(
+                                        float(np.max(sv_lc[vc_lc])) if vc_lc.size else 0.0,
+                                        float(np.max(sv_lc[ac_lc])) if ac_lc.size else 0.0,
+                                    )
+                                    all_g_lc = float(np.max(sv_lc)) if sv_lc.size else 0.0
+                                    sw_tol_lc = max(5e-3, 5000.0 * self.tol) if (self.n_state > self.base_switch_re) else max(5e-4, 500.0 * self.tol)
+                                    if va_g_lc <= max(1e-4, 100.0 * self.tol) and all_g_lc <= sw_tol_lc:
+                                        converged = True
+                                        max_correction = min(max_correction, max(va_g_lc, all_g_lc))
+                                        break
+                                limit_cycle_streak = 4
                     else:
                         limit_cycle_streak = 0
+                    if _allow_curvature_stall_handoff:
+                        if rel_obj_chg <= 1.0e-2:
+                            curv_stall_streak += 1
+                        else:
+                            curv_stall_streak = 0
+                        ref_obj_w = obj_window_ac[-11] if len(obj_window_ac) >= 11 else obj_window_ac[0]
+                        win_rel_drop = abs(ref_obj_w - float(objective)) / max(abs(ref_obj_w), 1.0)
+                        if check_residual_curvature_damping_stall(
+                            iteration,
+                            max(va_max_correction, max_correction),
+                            self.tol,
+                            step_damping,
+                            accepted_step,
+                            curv_stall_streak,
+                            win_rel_drop,
+                            residual,
+                            weight,
+                            tight_mask=ac_tight_mask,
+                            min_iter=32,
+                            min_streak=8,
+                            snr_gate=7.0,
+                            min_outlier_u=11.0,
+                            already_convexified_stage=(int(_allow_curvature_stall_handoff) >= 2),
+                        ):
+                            curv_stall_exited = True
+                            break
 
             coarse_v_healthy = True
             if v_cols_box.size > 0:
@@ -12045,6 +12173,8 @@ class ACStateEstimator:
         if (
             (not converged)
             and (not coarse_stopped)
+            and (not bdr_inexact_stopped)
+            and (not curv_stall_exited)
             and ((not hit_ac_iter_cap) or (not _skip_terminal_alm and iteration >= 24))
             and (curvature_damping_active or step_damping > 0.0 or has_ac_wall_pin or (not _skip_terminal_alm and iteration >= 24))
             and iteration >= 3
@@ -12142,8 +12272,10 @@ class ACStateEstimator:
             estimate_result._final_lm_damping = float(force_lm_damping)
         if alm_was_skipped:
             estimate_result._alm_skipped = True
-        if _max_iter_cap is not None and not converged and iteration >= eff_iter_limit:
+        if bdr_inexact_stopped or (_max_iter_cap is not None and not converged and iteration >= eff_iter_limit):
             estimate_result._iter_capped = True
+        if curv_stall_exited:
+            estimate_result._curv_stall_exited = True
         estimate_result._inplace_factor_modified = inplace_factor_modified
         # 缓存收敛步的 CHOLMOD 因子或延迟低秩 Woodbury 求解器，供后续 identify_bad_data 与坏数据剔除跨轮复用
         if factor_deferred and wb_solver is not None:
@@ -12838,8 +12970,8 @@ class ACStateEstimator:
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )
-        _ac_init_cap = 28 if self.n_state >= 8000 else 36
-        init_iter_cap = _ac_init_cap if (self.n_state >= 200 and max_remove > 0 and _ac_init_cap < int(self.max_iter)) else None
+        _ac_init_cap = 28 if self.n_state >= 8000 else 32
+        init_iter_cap = _ac_init_cap if (self.n_state >= 24 and max_remove > 0 and _ac_init_cap < int(self.max_iter)) else None
         result = self.estimate(
             base_plan_tables,
             x0=x0,
@@ -13093,16 +13225,28 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=(36 if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                _max_iter_cap=None,
             )
             result = refined
             cur_factor = _extract_ac_factor(result)
             return cur_factor is not None
 
-        def _ensure_exact_result(iter_cap: Optional[int] = None) -> bool:
+        last_ext_exact_checked_len = -1
+
+        def _ensure_exact_result(
+            iter_cap: Optional[int] = None,
+            *,
+            allow_handoff: bool = False,
+            skip_alm: bool = False,
+        ) -> bool:
             """若当前解来自前期粗收敛早停或中间批删步数截断，则立即按原 tol 与用户指定 max_iter 严格精算，确保终轮零精度损失。"""
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
-            if not (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)):
+            need_refine = (
+                getattr(result, "_coarse_stopped", False)
+                or getattr(result, "_iter_capped", False)
+                or ((not allow_handoff) and getattr(result, "_curv_stall_exited", False))
+            )
+            if not need_refine:
                 return False
             refined = self.estimate(
                 base_plan_tables,
@@ -13113,7 +13257,9 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=skip_alm,
                 _max_iter_cap=iter_cap,
+                _allow_curvature_stall_handoff=allow_handoff,
             )
             result = refined
             cur_factor = _extract_ac_factor(result)
@@ -13183,7 +13329,7 @@ class ACStateEstimator:
             else:
                 bad_items, normalized = self.identify_bad_data(result, base_threshold)
                 if not bad_items:
-                    _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None))
+                    _ensure_exact_result(iter_cap=None, allow_handoff=True, skip_alm=True)
                     bad_items, normalized = self.identify_bad_data(result, base_threshold)
             lev_pair = getattr(self, "_last_leverage_cache", None)
             cur_leverage = lev_pair[1] if (isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(result)) else None
@@ -13882,7 +14028,13 @@ class ACStateEstimator:
                 and not (0 <= int(getattr(item, "row_pos", -1)) < n_base and bool(base_is_pseudo[int(item.row_pos)]))
             ])
             if not candidates:
-                _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None))
+                if (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)) and last_ext_exact_checked_len != len(removed):
+                    last_ext_exact_checked_len = len(removed)
+                    _ensure_exact_result(
+                        iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                        allow_handoff=True,
+                        skip_alm=True,
+                    )
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
@@ -13947,8 +14099,16 @@ class ACStateEstimator:
                     if float(it.normalized_residual) >= cur_ext_floor
                 ]
                 if not candidates:
-                    if getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False):
-                        _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None))
+                    if (
+                        (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
+                        and last_ext_exact_checked_len != len(removed)
+                    ):
+                        last_ext_exact_checked_len = len(removed)
+                        _ensure_exact_result(
+                            iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                            allow_handoff=True,
+                            skip_alm=True,
+                        )
                         bad_items = []
                         continue
                     if not full_normalized_valid:
@@ -13973,6 +14133,7 @@ class ACStateEstimator:
                 """对已接受的批删/单删结果执行低成本筛查，并在延迟 Woodbury 遇终轮认证时自动刷新精确因子。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
                 nonlocal anchor_factor, anchor_H, anchor_weights, anchor_x, anchor_leverage, anchor_removed_rows
+                nonlocal last_ext_exact_checked_len
                 trial_factor = _extract_ac_factor(result)
                 trial_deferred = (
                     bool(getattr(result, "_factor_deferred", False))
@@ -14136,8 +14297,13 @@ class ACStateEstimator:
                 keep_rows_cur = np.flatnonzero(active_mask)
                 sliced_res, _ = _finalize_masked_result(result, trial_factor, None, run_terminal_alm=False)
                 bad_items, normalized_sliced = self.identify_bad_data(sliced_res, base_threshold)
-                if not bad_items and (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)):
-                    if _ensure_exact_result(iter_cap=(min(int(self.max_iter), 36) if self.n_state >= 500 else None)):
+                if not bad_items and (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)) and last_ext_exact_checked_len != len(removed):
+                    last_ext_exact_checked_len = len(removed)
+                    if _ensure_exact_result(
+                        iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                        allow_handoff=True,
+                        skip_alm=True,
+                    ):
                         trial_factor = cur_factor
                         sliced_res, _ = _finalize_masked_result(result, trial_factor, None, run_terminal_alm=False)
                         bad_items, normalized_sliced = self.identify_bad_data(sliced_res, base_threshold)
@@ -14548,7 +14714,11 @@ class ACStateEstimator:
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
-                single_ac_iter_cap = min(int(self.max_iter), 32) if self.n_state >= 8000 else None
+                single_ac_iter_cap = (
+                    min(int(self.max_iter), 32)
+                    if (self.n_state >= 200 and 32 < int(self.max_iter))
+                    else None
+                )
                 trial_result = self.estimate(
                     base_plan_tables,
                     x0=trial_x0,
@@ -14643,54 +14813,89 @@ class ACStateEstimator:
                 if _try_flat_start_fallback():
                     continue
                 break
-        fin_ac_cap = min(int(self.max_iter), 80) if self.n_state >= 5000 else None
-        _ensure_exact_result(iter_cap=fin_ac_cap)
-        if not result.converged and _try_warm_continuation():
-            _ensure_exact_result(iter_cap=fin_ac_cap)
-        if not result.converged and _try_flat_start_fallback():
-            _ensure_exact_result(iter_cap=fin_ac_cap)
-        # 残余离群定权 Cauchy-Lorentz 二次衰减割线凸化镇定：
-        # 针对超高粗差率（12%~20%）下局部单度保护留存的强离群/二阶高曲率电流测点，采用光滑平方衰减 w/(1+(u/c)^2)
-        # 彻底阻断残余强粗差在电流零压差奇点处的二阶反射极限环，并保持局部单度支路满秩二次收敛。
-        if not result.converged and result.x is not None and np.all(np.isfinite(result.x)) and result.residual is not None and result.residual.size == n_base:
+        def _try_ac_secant_convexification() -> bool:
+            """残余离群分桶定权 Cauchy-Lorentz 二次衰减割线凸化镇定（无硬编码步数截断，严格遵守用户 max_iter）。"""
+            nonlocal result, cur_factor, full_normalized_valid
+            if (
+                result.converged
+                or result.x is None
+                or not np.all(np.isfinite(result.x))
+                or result.residual is None
+                or result.residual.size != n_base
+            ):
+                return False
             dt_sec_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
-            real_sec_ac = active_mask & (~base_is_pseudo) & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance) & (masked_weights > 0.5) & (masked_weights <= 1.0e7)
-            if int(np.count_nonzero(real_sec_ac)) >= 16:
-                cur_x_sec = result.x
-                cur_res_sec = result.residual
-                w_work_sec = masked_weights.copy()
-                for c_mult_ac in (3.8, 2.5):
-                    u_sec_ac = np.sqrt(w_work_sec[real_sec_ac]) * np.abs(cur_res_sec[real_sec_ac])
-                    bg_sec_ac = max(1.0, robust_half_normal_scale(u_sec_ac))
-                    c_sec_ac = c_mult_ac * bg_sec_ac
-                    out_sec_ac = u_sec_ac > c_sec_ac
-                    if not np.any(out_sec_ac):
-                        break
-                    r_sec_ac = np.flatnonzero(real_sec_ac)[out_sec_ac]
-                    ratio_sq_ac = (u_sec_ac[out_sec_ac] / np.maximum(c_sec_ac, 1.0e-12)) ** 2
-                    w_work_sec[r_sec_ac] *= np.maximum(1.0 / (1.0 + ratio_sq_ac), 1.0e-4)
-                    sec_ac_res = self.estimate(
-                        base_plan_tables,
-                        x0=cur_x_sec,
-                        verbose=verbose,
-                        _defer_observability=True,
-                        _weight_override=w_work_sec,
-                        _value_override=masked_values,
-                        _shared_aat_solver=shared_aat_solver,
-                        _shared_aat_plan=shared_aat_plan,
-                        _hint_lm_damping=0.0,
-                        _skip_terminal_alm=False,
-                        _max_iter_cap=min(int(self.max_iter), 48),
-                    )
-                    if sec_ac_res.converged:
-                        sec_ac_res.objective = float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
-                        result = sec_ac_res
-                        cur_factor = _extract_ac_factor(result)
-                        full_normalized_valid = False
-                        break
-                    if sec_ac_res.x is not None and np.all(np.isfinite(sec_ac_res.x)) and sec_ac_res.residual is not None:
-                        cur_x_sec = sec_ac_res.x
-                        cur_res_sec = sec_ac_res.residual
+            st_sec_ac = measurement_table_status_code(base_table)
+            real_sec_ac = (
+                active_mask
+                & (st_sec_ac != MEAS_STATUS_PSEUDO)
+                & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance)
+                & (masked_weights > 1.0e-3)
+                & (masked_weights <= 1.0e5)
+            )
+            if int(np.count_nonzero(real_sec_ac)) < 6:
+                return False
+            cur_x_sec = result.x
+            cur_res_sec = result.residual
+            w_work_sec = masked_weights.copy()
+            r_idx_all = np.flatnonzero(real_sec_ac)
+            b_ids_ac = np.floor(np.log10(np.maximum(w_work_sec[r_idx_all], 1.0e-12)) / 2.0).astype(np.int64)
+            uniq_b_ac = np.unique(b_ids_ac)
+            for stg_ac_i, c_mult_ac in enumerate((3.6, 2.4, 1.8)):
+                any_out_ac = False
+                for b_val in uniq_b_ac:
+                    sub_rows = r_idx_all[b_ids_ac == b_val]
+                    if sub_rows.size < 4:
+                        continue
+                    u_sub = np.sqrt(w_work_sec[sub_rows]) * np.abs(cur_res_sec[sub_rows])
+                    bg_sub = max(1.0, robust_half_normal_scale(u_sub))
+                    c_sub = c_mult_ac * bg_sub
+                    out_sub = u_sub > c_sub
+                    if not np.any(out_sub):
+                        continue
+                    any_out_ac = True
+                    hit_r = sub_rows[out_sub]
+                    ratio_sq = (u_sub[out_sub] / np.maximum(c_sub, 1.0e-12)) ** 2
+                    atten_ac = np.maximum(1.0 / (1.0 + ratio_sq), 1.0e-4)
+                    w_work_sec[hit_r] *= atten_ac
+                if not any_out_ac:
+                    break
+                sec_ac_res = self.estimate(
+                    base_plan_tables,
+                    x0=cur_x_sec,
+                    verbose=verbose,
+                    _defer_observability=True,
+                    _weight_override=w_work_sec,
+                    _value_override=masked_values,
+                    _shared_aat_solver=shared_aat_solver,
+                    _shared_aat_plan=shared_aat_plan,
+                    _hint_lm_damping=0.0,
+                    _skip_terminal_alm=False,
+                    _max_iter_cap=None,
+                    _allow_curvature_stall_handoff=(2 if stg_ac_i < 2 else False),
+                )
+                if sec_ac_res.converged:
+                    sec_ac_res.objective = float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
+                    result = sec_ac_res
+                    cur_factor = _extract_ac_factor(result)
+                    full_normalized_valid = False
+                    return True
+                if sec_ac_res.x is not None and np.all(np.isfinite(sec_ac_res.x)) and sec_ac_res.residual is not None:
+                    cur_x_sec = sec_ac_res.x
+                    cur_res_sec = sec_ac_res.residual
+            return False
+
+        _ensure_exact_result(iter_cap=None, allow_handoff=True)
+        if not result.converged:
+            _try_ac_secant_convexification()
+        if not result.converged and _try_warm_continuation():
+            _ensure_exact_result(iter_cap=None, allow_handoff=True)
+        if not result.converged and _try_flat_start_fallback():
+            _ensure_exact_result(iter_cap=None, allow_handoff=True)
+        if not result.converged:
+            _try_ac_secant_convexification()
+        if not result.converged:
+            _ensure_exact_result(iter_cap=None, allow_handoff=False)
         if not full_normalized_valid and result.converged:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)

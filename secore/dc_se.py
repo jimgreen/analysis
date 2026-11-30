@@ -123,6 +123,7 @@ from secore.se_math import (
     build_normal_equations,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
+    check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
@@ -143,6 +144,7 @@ from secore.se_math import (
     observability_rank_details,
     observability_weak_direction,
     partition_single_degree_critical_rows,
+    robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
@@ -6460,6 +6462,7 @@ class DCStateEstimator:
         _hint_lm_damping: float = 0.0,
         _skip_terminal_alm: bool = False,
         _max_iter_cap: Optional[int] = None,
+        _allow_curvature_stall_handoff: bool = False,
     ) -> EstimateResult:
         """Solve the weighted least-squares DC state estimate with damped Newton steps."""
         if not self._prepared:
@@ -7399,6 +7402,24 @@ class DCStateEstimator:
                 if force_lm_damping <= 0.0:
                     curvature_damping_active = False
                     backtrack_streak = 0
+                    dc_micro_damp_streak = 0
+                elif (
+                    0.0 < force_lm_damping <= 1.0e-3
+                    and accepted_step is not None
+                    and accepted_step >= 0.95
+                    and objective < previous_objective
+                ):
+                    dc_micro_damp_streak = locals().get("dc_micro_damp_streak", 0) + 1
+                    dc_micro_damp_resets = locals().get("dc_micro_damp_resets", 0)
+                    if dc_micro_damp_streak >= 6 and dc_micro_damp_resets < 2:
+                        force_lm_damping = 0.0
+                        curvature_damping_active = False
+                        backtrack_streak = 0
+                        tr_ctrl.reset()
+                        dc_micro_damp_streak = 0
+                        dc_micro_damp_resets += 1
+                else:
+                    dc_micro_damp_streak = 0
                 if abs(new_d - step_damping) > max(1e-12, 0.05 * max(new_d, step_damping)):
                     prev_step_accepted = False
             elif used_lm_guard_step and step_damping > 0.0:
@@ -7576,6 +7597,44 @@ class DCStateEstimator:
                         break
                 else:
                     dc_inexact_bdr_streak = 0
+            elif _allow_curvature_stall_handoff and np.isfinite(objective):
+                dc_win_list = locals().get("_dc_obj_window", None)
+                if dc_win_list is None:
+                    _dc_obj_window = [float(objective)]
+                else:
+                    _dc_obj_window.append(float(objective))
+                dc_rel_chg = abs(float(objective_change)) / max(abs(float(objective)), 1.0)
+                if dc_rel_chg <= 1.0e-2:
+                    dc_curv_streak = locals().get("dc_curv_streak", 0) + 1
+                else:
+                    dc_curv_streak = 0
+                ref_dc_w = _dc_obj_window[-11] if len(_dc_obj_window) >= 11 else _dc_obj_window[0]
+                dc_win_drop = abs(ref_dc_w - float(objective)) / max(abs(ref_dc_w), 1.0)
+                dc_tbl_c = self._common_measurement_plan_table(measurement_plan_tables).table
+                dc_tight_m = (
+                    (
+                        (np.asarray(dc_tbl_c.device_type_code, dtype=np.int16) == DEVICE_TYPE_DCPowerBalance)
+                        | (weight >= 1.0e7)
+                    )
+                    if (dc_tbl_c is not None and int(dc_tbl_c.idx.size) == n_meas)
+                    else None
+                )
+                if check_residual_curvature_damping_stall(
+                    iteration,
+                    max_correction,
+                    self.tol,
+                    step_damping,
+                    accepted_step,
+                    dc_curv_streak,
+                    dc_win_drop,
+                    residual,
+                    weight,
+                    tight_mask=dc_tight_m,
+                    min_iter=32,
+                    min_streak=10,
+                ):
+                    dc_curv_stall_exited = True
+                    break
 
         if not final_quantities_current and z_est_dirty:
             start = time.perf_counter() if self.profile_enabled else None
@@ -7683,11 +7742,13 @@ class DCStateEstimator:
             if start is not None:
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
         dc_bdr_was_inexact = bool(locals().get("dc_bdr_inexact_stopped", False))
+        dc_curv_was_exited = bool(locals().get("dc_curv_stall_exited", False))
         # 有界约束 KKT 驻点核验：扣除紧贴 voltage_floor 下界或 voltage_max 上界且指向墙外的有效约束分量后，
         # 若全部核心电压归一化梯度均满足容差，确认已收敛至有界约束最优解
         if (
             (not converged)
             and (not dc_bdr_was_inexact)
+            and (not dc_curv_was_exited)
             and iteration >= 3
             and np.isfinite(objective)
             and max_correction <= 2e-2
@@ -9967,6 +10028,66 @@ class DCStateEstimator:
         _ensure_dc_exact_result()
         if not result.converged and _try_dc_flat_start_fallback():
             _ensure_dc_exact_result()
+        if (
+            not result.converged
+            and result.x is not None
+            and np.all(np.isfinite(result.x))
+            and result.residual is not None
+            and result.residual.size == n_base
+        ):
+            dt_sec_dc = np.asarray(base_table.device_type_code, dtype=np.int16)
+            real_sec_dc = (
+                active_mask
+                & (~base_is_pseudo)
+                & (dt_sec_dc != DEVICE_TYPE_DCPowerBalance)
+                & (masked_weights > 1.0e-3)
+                & (masked_weights <= 1.0e8)
+            )
+            if int(np.count_nonzero(real_sec_dc)) >= 8:
+                cur_x_dc_sec = result.x
+                cur_r_dc_sec = result.residual
+                w_dc_sec = masked_weights.copy()
+                r_idx_dc = np.flatnonzero(real_sec_dc)
+                b_ids_dc = np.floor(np.log10(np.maximum(w_dc_sec[r_idx_dc], 1.0e-12)) / 2.0).astype(np.int64)
+                for c_mult_dc in (3.8, 2.5):
+                    any_out_dc = False
+                    for b_val in np.unique(b_ids_dc):
+                        sub_rows = r_idx_dc[b_ids_dc == b_val]
+                        if sub_rows.size < 6:
+                            continue
+                        u_sub = np.sqrt(w_dc_sec[sub_rows]) * np.abs(cur_r_dc_sec[sub_rows])
+                        bg_sub = max(1.0, robust_half_normal_scale(u_sub))
+                        c_sub = c_mult_dc * bg_sub
+                        out_sub = u_sub > c_sub
+                        if not np.any(out_sub):
+                            continue
+                        any_out_dc = True
+                        hit_r = sub_rows[out_sub]
+                        ratio_sq = (u_sub[out_sub] / np.maximum(c_sub, 1.0e-12)) ** 2
+                        w_dc_sec[hit_r] *= np.maximum(1.0 / (1.0 + ratio_sq), 1.0e-4)
+                    if not any_out_dc:
+                        break
+                    sec_dc_res = self.estimate(
+                        base_plan_tables,
+                        x0=cur_x_dc_sec,
+                        verbose=verbose,
+                        _defer_observability=True,
+                        _weight_override=w_dc_sec,
+                        _value_override=masked_values,
+                        _shared_aat_solver=shared_aat_solver,
+                        _shared_aat_plan=shared_aat_plan,
+                        _skip_terminal_alm=False,
+                        _max_iter_cap=None,
+                    )
+                    if sec_dc_res.converged:
+                        sec_dc_res.objective = float(np.dot(masked_weights, sec_dc_res.residual * sec_dc_res.residual))
+                        result = sec_dc_res
+                        cur_factor = _extract_dc_factor(result)
+                        full_normalized_valid = False
+                        break
+                    if sec_dc_res.x is not None and np.all(np.isfinite(sec_dc_res.x)) and sec_dc_res.residual is not None:
+                        cur_x_dc_sec = sec_dc_res.x
+                        cur_r_dc_sec = sec_dc_res.residual
         if not full_normalized_valid:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
