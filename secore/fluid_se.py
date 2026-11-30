@@ -5127,33 +5127,96 @@ class FluidStateEstimator:
             if np.isfinite(best_zi_err) and best_zi_err > 1.0e-6 * f_ref_alm and _skip_terminal_alm:
                 fluid_alm_skipped = True
             elif np.isfinite(best_zi_err) and best_zi_err > 1.0e-6 * f_ref_alm:
-                def _clip_fluid_alm(x_base_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
-                    out_a = np.clip(raw_a, state_lo, state_hi)
-                    if self.n_potential > 0:
-                        p_min_a = np.maximum(minimum, 0.10 * x_base_a[: self.n_potential])
-                        out_a[: self.n_potential] = np.maximum(out_a[: self.n_potential], p_min_a)
-                    return out_a
+                n_hyd_alm = int(self.base_supply_temperature)
+                if 0 < n_hyd_alm < int(self.state_count):
+                    # 水-热单向块下三角解耦流形投影（Block-Triangular Hydraulic Manifold Decoupling）：
+                    # 质量流量守恒 g_hyd(P, q_reg) = 0 在数学上严格不依赖温度/比焓状态，剥离高权 T_BALANCE/ENTHALPY 行法向对抗，
+                    # 在纯水力子空间 R^{n_hyd} 上独立闭合紧零注入（双层热网投影维数直降为 1/3）。
+                    H0_alm = self.jacobian_sparse(x)
+                    H0_csr_a = H0_alm if getattr(H0_alm, "format", None) == "csr" else H0_alm.tocsr()
+                    n_m_alm = int(H0_csr_a.shape[0])
+                    has_th_col = np.zeros(n_m_alm, dtype=bool)
+                    if H0_csr_a.nnz > 0:
+                        r_ids_a = np.repeat(np.arange(n_m_alm, dtype=np.intp), np.diff(H0_csr_a.indptr))
+                        th_nz = H0_csr_a.indices >= n_hyd_alm
+                        if np.any(th_nz):
+                            has_th_col[r_ids_a[th_nz]] = True
+                    hyd_row_mask = ~has_th_col
+                    if tbal_row_mask_est is not None and tbal_row_mask_est.size == n_m_alm:
+                        hyd_row_mask &= ~tbal_row_mask_est
+                    hyd_row_mask[zi_active_rows] = True
+                    hyd_rows = np.flatnonzero(hyd_row_mask)
+                    zi_hyd_local = np.searchsorted(hyd_rows, zi_active_rows)
+                    x_full_buf = x.copy()
+                    hyd_lo = state_lo[:n_hyd_alm]
+                    hyd_hi = state_hi[:n_hyd_alm]
+                    z_hyd = z[hyd_rows]
 
-                def _eval_fluid_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                    ze_a = self.evaluate(cand_a)
-                    return ze_a, z - ze_a
+                    def _clip_hyd_alm(_x_base_h: np.ndarray, raw_h: np.ndarray) -> np.ndarray:
+                        out_h = np.clip(raw_h, hyd_lo, hyd_hi)
+                        if self.n_potential > 0:
+                            out_h[: self.n_potential] = np.maximum(out_h[: self.n_potential], minimum)
+                        return out_h
 
-                x_proj, ze_proj, res_proj, did_proj, final_zi_rel = run_equilibrated_alm_manifold_projection(
-                    x,
-                    z_est_chk,
-                    res_chk,
-                    weight,
-                    zi_active_rows,
-                    evaluate_fn=_eval_fluid_alm,
-                    jacobian_fn=self.jacobian_sparse,
-                    eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
-                    state_scales=state_scales,
-                    clip_bounds_fn=_clip_fluid_alm,
-                    tol_eq=1.0e-6,
-                    gamma=5.0e3,
-                    max_outer=5,
-                    max_inner=3,
-                )
+                    def _eval_hyd_alm(cand_h: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                        x_full_buf[:n_hyd_alm] = cand_h
+                        ze_h = self.evaluate(x_full_buf)[hyd_rows]
+                        return ze_h, z_hyd - ze_h
+
+                    def _jac_hyd_alm(cand_h: np.ndarray):
+                        x_full_buf[:n_hyd_alm] = cand_h
+                        H_f = self.jacobian_sparse(x_full_buf)
+                        H_f_csr = H_f if getattr(H_f, "format", None) == "csr" else H_f.tocsr()
+                        return H_f_csr[hyd_rows][:, :n_hyd_alm].tocsr()
+
+                    x_hyd_p, _, _, did_proj, final_zi_rel = run_equilibrated_alm_manifold_projection(
+                        x[:n_hyd_alm],
+                        z_est_chk[hyd_rows],
+                        res_chk[hyd_rows],
+                        weight[hyd_rows],
+                        zi_hyd_local,
+                        evaluate_fn=_eval_hyd_alm,
+                        jacobian_fn=_jac_hyd_alm,
+                        eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
+                        state_scales=state_scales[:n_hyd_alm],
+                        clip_bounds_fn=_clip_hyd_alm,
+                        tol_eq=1.0e-6,
+                        gamma=5.0e3,
+                        max_outer=6,
+                        max_inner=4,
+                    )
+                    if did_proj:
+                        x_proj = x.copy()
+                        x_proj[:n_hyd_alm] = x_hyd_p
+                        ze_proj = self.evaluate(x_proj)
+                        res_proj = z - ze_proj
+                else:
+                    def _clip_fluid_alm(_x_base_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
+                        out_a = np.clip(raw_a, state_lo, state_hi)
+                        if self.n_potential > 0:
+                            out_a[: self.n_potential] = np.maximum(out_a[: self.n_potential], minimum)
+                        return out_a
+
+                    def _eval_fluid_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                        ze_a = self.evaluate(cand_a)
+                        return ze_a, z - ze_a
+
+                    x_proj, ze_proj, res_proj, did_proj, final_zi_rel = run_equilibrated_alm_manifold_projection(
+                        x,
+                        z_est_chk,
+                        res_chk,
+                        weight,
+                        zi_active_rows,
+                        evaluate_fn=_eval_fluid_alm,
+                        jacobian_fn=self.jacobian_sparse,
+                        eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
+                        state_scales=state_scales,
+                        clip_bounds_fn=_clip_fluid_alm,
+                        tol_eq=1.0e-6,
+                        gamma=5.0e3,
+                        max_outer=6,
+                        max_inner=4,
+                    )
                 if did_proj:
                     x = x_proj
                     cached_z_est = ze_proj
@@ -5276,34 +5339,99 @@ class FluidStateEstimator:
         r0 = z - ze0
         _, flow_chk, _ = self._flow_state_arrays(res.x, need_derivative=False)
         f_ref = max(float(np.median(np.abs(flow_chk))) if flow_chk.size else 1.0, 1.0)
+        eq_sc_vec = np.full(zi_rows.size, min(f_ref, 10.0), dtype=np.float64)
+        n_hyd_term = int(self.base_supply_temperature)
 
-        def _clip_fn(x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
-            out_p = np.clip(raw_p, state_lo, state_hi)
-            if self.n_potential > 0:
-                p_min = np.maximum(minimum, 0.10 * x_base_p[: self.n_potential])
-                out_p[: self.n_potential] = np.maximum(out_p[: self.n_potential], p_min)
-            return out_p
+        if 0 < n_hyd_term < int(self.state_count):
+            # 水-热单向块下三角解耦流形投影：剥离高权 T_BALANCE/ENTHALPY 法向对抗，将双层热网投影维数降为 1/3
+            H0_t = self.jacobian_sparse(res.x)
+            H0_t_csr = H0_t if getattr(H0_t, "format", None) == "csr" else H0_t.tocsr()
+            n_m_t = int(H0_t_csr.shape[0])
+            has_th_c_t = np.zeros(n_m_t, dtype=bool)
+            if H0_t_csr.nnz > 0:
+                r_id_t = np.repeat(np.arange(n_m_t, dtype=np.intp), np.diff(H0_t_csr.indptr))
+                th_nz_t = H0_t_csr.indices >= n_hyd_term
+                if np.any(th_nz_t):
+                    has_th_c_t[r_id_t[th_nz_t]] = True
+            hyd_m_t = ~has_th_c_t
+            tbal_plan_t = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
+            if tbal_plan_t is not None and "rows" in tbal_plan_t:
+                tb_r_t = np.asarray(tbal_plan_t["rows"], dtype=np.intp)
+                tb_r_t = tb_r_t[(tb_r_t >= 0) & (tb_r_t < n_m_t)]
+                hyd_m_t[tb_r_t] = False
+            hyd_m_t[zi_rows] = True
+            hyd_rows_t = np.flatnonzero(hyd_m_t)
+            zi_loc_t = np.searchsorted(hyd_rows_t, zi_rows)
+            x_buf_t = res.x.copy()
+            hyd_lo_t = state_lo[:n_hyd_term]
+            hyd_hi_t = state_hi[:n_hyd_term]
+            z_hyd_t = z[hyd_rows_t]
 
-        def _eval_fn(cand_p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-            ze_p = self.evaluate(cand_p)
-            return ze_p, z - ze_p
+            def _clip_hyd_t(_xb_t: np.ndarray, raw_t: np.ndarray) -> np.ndarray:
+                out_t = np.clip(raw_t, hyd_lo_t, hyd_hi_t)
+                if self.n_potential > 0:
+                    out_t[: self.n_potential] = np.maximum(out_t[: self.n_potential], minimum)
+                return out_t
 
-        x_p, ze_p, r_p, did_p, final_zi_p = run_equilibrated_alm_manifold_projection(
-            res.x,
-            ze0,
-            r0,
-            w_cur,
-            zi_rows,
-            evaluate_fn=_eval_fn,
-            jacobian_fn=self.jacobian_sparse,
-            eq_scales=np.full(zi_rows.size, min(f_ref, 10.0), dtype=np.float64),
-            state_scales=state_scales,
-            clip_bounds_fn=_clip_fn,
-            tol_eq=1.0e-6,
-            gamma=5.0e3,
-            max_outer=6,
-            max_inner=4,
-        )
+            def _eval_hyd_t(cand_t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                x_buf_t[:n_hyd_term] = cand_t
+                ze_t = self.evaluate(x_buf_t)[hyd_rows_t]
+                return ze_t, z_hyd_t - ze_t
+
+            def _jac_hyd_t(cand_t: np.ndarray):
+                x_buf_t[:n_hyd_term] = cand_t
+                H_ft = self.jacobian_sparse(x_buf_t)
+                H_ft_csr = H_ft if getattr(H_ft, "format", None) == "csr" else H_ft.tocsr()
+                return H_ft_csr[hyd_rows_t][:, :n_hyd_term].tocsr()
+
+            x_hyd_tp, _, _, did_p, final_zi_p = run_equilibrated_alm_manifold_projection(
+                res.x[:n_hyd_term],
+                ze0[hyd_rows_t],
+                r0[hyd_rows_t],
+                w_cur[hyd_rows_t],
+                zi_loc_t,
+                evaluate_fn=_eval_hyd_t,
+                jacobian_fn=_jac_hyd_t,
+                eq_scales=eq_sc_vec,
+                state_scales=state_scales[:n_hyd_term],
+                clip_bounds_fn=_clip_hyd_t,
+                tol_eq=1.0e-6,
+                gamma=5.0e3,
+                max_outer=6,
+                max_inner=4,
+            )
+            if did_p:
+                x_p = res.x.copy()
+                x_p[:n_hyd_term] = x_hyd_tp
+                ze_p = self.evaluate(x_p)
+                r_p = z - ze_p
+        else:
+            def _clip_fn(_x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
+                out_p = np.clip(raw_p, state_lo, state_hi)
+                if self.n_potential > 0:
+                    out_p[: self.n_potential] = np.maximum(out_p[: self.n_potential], minimum)
+                return out_p
+
+            def _eval_fn(cand_p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                ze_p = self.evaluate(cand_p)
+                return ze_p, z - ze_p
+
+            x_p, ze_p, r_p, did_p, final_zi_p = run_equilibrated_alm_manifold_projection(
+                res.x,
+                ze0,
+                r0,
+                w_cur,
+                zi_rows,
+                evaluate_fn=_eval_fn,
+                jacobian_fn=self.jacobian_sparse,
+                eq_scales=eq_sc_vec,
+                state_scales=state_scales,
+                clip_bounds_fn=_clip_fn,
+                tol_eq=1.0e-6,
+                gamma=5.0e3,
+                max_outer=6,
+                max_inner=4,
+            )
         res._alm_skipped = False
         if did_p:
             res.x = x_p
@@ -5891,20 +6019,33 @@ class FluidStateEstimator:
                 if severe_burst_only_f:
                     cur_fluid_ext_floor = max(cur_fluid_ext_floor, 10.0, 2.5 * float(threshold_value))
                 f_row_thr_pre = getattr(self, "_last_fluid_per_row_thr", None)
+                f_grp_pre = getattr(self, "_last_fluid_group_ids", None)
                 cand_rows = []
                 for it in bad_list:
                     r_p = int(it.row_pos)
                     if r_p in removed_rows_set or r_p in blocked_rows_set or bool(is_protected[r_p]):
                         continue
-                    eff_f_norm = float(it.normalized_residual)
-                    if (
-                        f_row_thr_pre is not None
-                        and 0 <= r_p < f_row_thr_pre.size
-                        and float(f_row_thr_pre[r_p]) > float(threshold_value)
-                    ):
-                        eff_f_norm = eff_f_norm * (float(threshold_value) / float(f_row_thr_pre[r_p]))
+                    raw_f_norm = float(it.normalized_residual)
+                    rt_f = (
+                        float(f_row_thr_pre[r_p])
+                        if (f_row_thr_pre is not None and 0 <= r_p < f_row_thr_pre.size)
+                        else float(threshold_value)
+                    )
+                    eff_f_norm = (
+                        raw_f_norm * (float(threshold_value) / rt_f)
+                        if rt_f > float(threshold_value)
+                        else raw_f_norm
+                    )
                     if extreme_only and eff_f_norm < cur_fluid_ext_floor:
-                        continue
+                        is_f_pot_hit = (
+                            (not severe_burst_only_f)
+                            and f_grp_pre is not None
+                            and 0 <= r_p < f_grp_pre.size
+                            and int(f_grp_pre[r_p]) in (3, 4, 6)
+                            and (raw_f_norm / max(rt_f, float(threshold_value), 1.0e-12)) >= 1.15
+                        )
+                        if not is_f_pot_hit:
+                            continue
                     cand_rows.append(r_p)
                 if not cand_rows:
                     break
@@ -6002,7 +6143,7 @@ class FluidStateEstimator:
                     cand_rows,
                     cand_norms,
                     threshold_value,
-                    min_batch_norm=max(threshold_value, 4.5),
+                    min_batch_norm=float(threshold_value),
                     max_batch=batch_limit,
                     min_hops=(
                         1

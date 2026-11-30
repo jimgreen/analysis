@@ -4522,8 +4522,11 @@ class HybridPowerFlowCalc:
 
         F = np.empty(0, dtype=np.float64)
         cached_row_inv_scale: Optional[np.ndarray] = None
-        # 构建跨量纲热功率方程掩码与电功率基准折算因子（1 pu = p_base_mw * 1e3 kW）：
-        # 蒸汽/热力能量传输及热耦合方程采用有名值 kW，双线性乘积 q*h 在机器精度下的固有舍入底噪约为 1e-6~1e-4 kW（即 1e-11~1e-9 pu）。
+        cached_row_fp_floor: Optional[np.ndarray] = None
+        self._last_row_fp_floor = None
+        # 构建跨量纲热功率方程掩码、流体水力方程掩码与电功率基准折算因子（1 pu = p_base_mw * 1e3 kW）：
+        # 1) 蒸汽/热力能量传输及热耦合方程采用有名值 kW，双线性乘积 q*h 在机器精度下的固有舍入底噪约为 1e-6~1e-4 kW；
+        # 2) 高压可压缩气网（u = P^2 ~ 10^13 Pa^2）等流体水力方程受 Higham 一阶向后误差条件数 |J|max(|x|,1)*eps 制约。
         p_base_mw = float(
             getattr(getattr(self, "ac_net", None), "p_base", 0.0)
             or getattr(getattr(self, "dc_net", None), "p_base", 0.0)
@@ -4531,23 +4534,52 @@ class HybridPowerFlowCalc:
         )
         kw_to_pu_scale = 1.0 / max(p_base_mw * 1.0e3, 1.0e3)
         thermal_kw_mask: Optional[np.ndarray] = None
+        fluid_hyd_mask: Optional[np.ndarray] = None
         if self.fluid_calcs and self.total_eq > 0:
             t_mask = np.zeros(int(self.total_eq), dtype=bool)
+            h_mask = np.zeros(int(self.total_eq), dtype=bool)
             for s_name, s_calc in self.fluid_calcs.items():
+                e_sl = self.fluid_eq_slices[s_name]
+                n_hyd = min(int(s_calc.hydraulic_state_count), max(0, int(e_sl.stop - e_sl.start)))
+                if n_hyd > 0:
+                    h_mask[e_sl.start : e_sl.start + n_hyd] = True
                 if getattr(s_calc.network, "steam", False) or getattr(s_calc.network, "thermal", False):
-                    e_sl = self.fluid_eq_slices[s_name]
-                    n_hyd = int(s_calc.hydraulic_state_count)
                     if e_sl.stop > e_sl.start + n_hyd:
                         t_mask[e_sl.start + n_hyd : e_sl.stop] = True
             for plan in self.energy_coupling_plans:
-                if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False):
-                    eq_r = int(plan.eq_row)
-                    if 0 <= eq_r < int(self.total_eq):
+                eq_r = int(plan.eq_row)
+                if 0 <= eq_r < int(self.total_eq):
+                    if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False):
                         t_mask[eq_r] = True
+                    elif getattr(plan, "gas_turbine", False) or getattr(plan, "p2g", False) or getattr(plan, "water_pump", False):
+                        h_mask[eq_r] = True
             if np.any(t_mask):
                 thermal_kw_mask = t_mask
+            if np.any(h_mask):
+                fluid_hyd_mask = h_mask
 
-        def _is_physically_converged(vec: np.ndarray, row_inv_sc: Optional[np.ndarray]) -> bool:
+        _ulp_unit = 16.0 * float(np.finfo(np.float64).eps)
+        _hyd_fp_cap = max(float(self.tol) * 50.0, 5.0e-5)
+
+        def _update_row_conditioning(J_mat, x_vec: np.ndarray) -> None:
+            nonlocal cached_row_inv_scale, cached_row_fp_floor
+            if not self.fluid_calcs or J_mat is None or J_mat.shape[0] != int(self.total_eq):
+                return
+            j_sq = np.asarray(J_mat.power(2).sum(axis=1)).ravel()
+            cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_sq, 0.0)), 1.0)
+            if fluid_hyd_mask is not None and J_mat.shape[1] == x_vec.size:
+                x_mag = np.maximum(np.abs(x_vec), 1.0)
+                cond_r = np.asarray(np.abs(J_mat) @ x_mag, dtype=np.float64).ravel()
+                fp_vec = np.zeros(int(self.total_eq), dtype=np.float64)
+                fp_vec[fluid_hyd_mask] = np.minimum(cond_r[fluid_hyd_mask] * _ulp_unit, _hyd_fp_cap)
+                cached_row_fp_floor = fp_vec
+                self._last_row_fp_floor = fp_vec
+
+        def _is_physically_converged(
+            vec: np.ndarray,
+            row_inv_sc: Optional[np.ndarray],
+            row_fp_fl: Optional[np.ndarray] = None,
+        ) -> bool:
             if vec.size == 0:
                 return True
             raw_inf = float(np.linalg.norm(vec, np.inf))
@@ -4555,27 +4587,33 @@ class HybridPowerFlowCalc:
                 return False
             if raw_inf < self.tol:
                 return True
-            if thermal_kw_mask is None or thermal_kw_mask.size != vec.size:
+            if not self.fluid_calcs or row_inv_sc is None or row_inv_sc.size != vec.size:
                 return False
-            non_th = vec[~thermal_kw_mask]
-            non_th_inf = float(np.linalg.norm(non_th, np.inf)) if non_th.size else 0.0
-            if non_th_inf >= self.tol:
-                return False
-            th_inf_kw = float(np.linalg.norm(vec[thermal_kw_mask], np.inf))
-            # 热力能量残差折合系统标幺功率必须低于 tol，且有名值残差本身不超过毫瓦~瓦级双精度舍入底噪带
-            if th_inf_kw * kw_to_pu_scale >= self.tol or th_inf_kw > max(self.tol * 100.0, 1.0e-3):
-                return False
-            if row_inv_sc is not None and row_inv_sc.size == vec.size:
-                eq_inf = float(np.linalg.norm(vec * row_inv_sc, np.inf))
-                return bool(np.isfinite(eq_inf) and eq_inf < self.tol)
-            return False
+            has_th = thermal_kw_mask is not None and thermal_kw_mask.size == vec.size
+            if has_th:
+                th_inf_kw = float(np.linalg.norm(vec[thermal_kw_mask], np.inf))
+                # 热力能量残差折合系统标幺功率必须低于 tol，且有名值残差本身不超过毫瓦~瓦级双精度舍入底噪带
+                if th_inf_kw * kw_to_pu_scale >= self.tol or th_inf_kw > max(self.tol * 100.0, 1.0e-3):
+                    return False
+                non_th_mask = ~thermal_kw_mask
+            else:
+                non_th_mask = np.ones(vec.size, dtype=bool)
+            if np.any(non_th_mask):
+                abs_non_th = np.abs(vec[non_th_mask])
+                if float(np.max(abs_non_th)) >= self.tol:
+                    if row_fp_fl is None or row_fp_fl.size != vec.size:
+                        return False
+                    row_allow = np.maximum(float(self.tol), row_fp_fl[non_th_mask])
+                    if bool(np.any(abs_non_th > row_allow)):
+                        return False
+            eq_inf = float(np.linalg.norm(vec * row_inv_sc, np.inf))
+            return bool(np.isfinite(eq_inf) and eq_inf < self.tol)
 
         for it in range(self.max_iter):
             if it == 0:
                 F, J = self._build_newton_system(x)
                 if self.fluid_calcs and J is not None and J.shape[0] == F.size:
-                    j_row_sq0 = np.asarray(J.power(2).sum(axis=1)).ravel()
-                    cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq0, 0.0)), 1.0)
+                    _update_row_conditioning(J, x)
             elif cached_fluid_f is not None:
                 F = cached_fluid_f
                 cached_fluid_f = None
@@ -4613,7 +4651,7 @@ class HybridPowerFlowCalc:
                     )
                 )
 
-            if _is_physically_converged(F, cached_row_inv_scale):
+            if _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor):
                 sync_sub_norms(F)
                 if self.verbose:
                     print(f"收敛于第 {it + 1} 次迭代")
@@ -4661,8 +4699,8 @@ class HybridPowerFlowCalc:
             J_solve = J
             F_solve = F
             if self.fluid_calcs and J is not None and J.shape[0] == F.size and J.shape[0] == J.shape[1]:
+                _update_row_conditioning(J, x)
                 j_row_sq = np.asarray(J.power(2).sum(axis=1)).ravel()
-                cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq, 0.0)), 1.0)
                 # 先行后列双侧精确对角均衡 (J_tilde = D_r * J * D_c)：
                 # 消除微流热传输交叉导数 (~1e9) 与微流对角元 (~1e-6) 达 10^15 倍跨度引发的 SuperLU 跨能域错选主元与水力精度污染。
                 r_inv = 1.0 / np.maximum(np.sqrt(np.maximum(j_row_sq, 0.0)), 1.0e-6)
@@ -4744,7 +4782,7 @@ class HybridPowerFlowCalc:
                 )
                 merit_decreased = (
                     (np.isfinite(candidate_merit) and candidate_merit < merit_norm)
-                    or _is_physically_converged(candidate_f, cached_row_inv_scale)
+                    or _is_physically_converged(candidate_f, cached_row_inv_scale, cached_row_fp_floor)
                     or (
                         use_eq_merit
                         and np.isfinite(cand_eq_merit)
@@ -4810,7 +4848,7 @@ class HybridPowerFlowCalc:
                         )
                         if (
                             (np.isfinite(proj_merit) and proj_merit < merit_norm)
-                            or _is_physically_converged(proj_f, cached_row_inv_scale)
+                            or _is_physically_converged(proj_f, cached_row_inv_scale, cached_row_fp_floor)
                             or (
                                 use_eq_merit
                                 and np.isfinite(proj_eq)
@@ -4828,8 +4866,8 @@ class HybridPowerFlowCalc:
                     break
                 step *= 0.5
             if not accepted:
-                # 若刷新最新雅可比行尺度后当前点已抵达双精度热功率底噪收敛域，则认证收敛而非误判线搜索失败
-                if _is_physically_converged(F, cached_row_inv_scale):
+                # 若刷新最新雅可比行条件数后当前点已抵达双精度向后误差底噪收敛域，则认证收敛而非误判线搜索失败
+                if _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor):
                     sync_sub_norms(F)
                     self.converged = True
                     self.x = x
@@ -5044,20 +5082,24 @@ class HybridPowerFlowCalc:
             dc_result = self.dc_calc.result
 
         global_f = self.get_f(x) if self.fluid_calcs else np.empty(0, dtype=np.float64)
+        fp_fl_wb = getattr(self, "_last_row_fp_floor", None)
         for name, calc in self.fluid_calcs.items():
             state = x[self.fluid_state_slices[name]]
-            fluid_f = global_f[self.fluid_eq_slices[name]]
+            eq_sl_wb = self.fluid_eq_slices[name]
+            fluid_f = global_f[eq_sl_wb]
             fluid_norm = np.linalg.norm(fluid_f, np.inf) if fluid_f.size else 0.0
-            n_hyd_sub = int(getattr(calc, "hydraulic_state_count", fluid_f.size))
+            n_hyd_sub = min(int(getattr(calc, "hydraulic_state_count", fluid_f.size)), fluid_f.size)
             hyd_norm = float(np.linalg.norm(fluid_f[:n_hyd_sub], np.inf)) if (fluid_f.size and n_hyd_sub > 0) else 0.0
+            hyd_fp_ok = hyd_norm < self.tol
+            if (not hyd_fp_ok) and n_hyd_sub > 0 and fp_fl_wb is not None and fp_fl_wb.size == global_f.size:
+                hyd_allow_wb = np.maximum(float(self.tol), fp_fl_wb[eq_sl_wb][:n_hyd_sub])
+                hyd_fp_ok = bool(np.all(np.abs(fluid_f[:n_hyd_sub]) <= hyd_allow_wb))
+            is_thermal_net = bool(getattr(calc.network, "steam", False) or getattr(calc.network, "thermal", False))
             sub_conv = bool(
                 self.converged
                 and (
                     fluid_norm < self.tol
-                    or (
-                        (getattr(calc.network, "steam", False) or getattr(calc.network, "thermal", False))
-                        and hyd_norm < self.tol
-                    )
+                    or (hyd_fp_ok and (is_thermal_net or n_hyd_sub == fluid_f.size))
                 )
             )
             calc.result_mode = self.result_mode

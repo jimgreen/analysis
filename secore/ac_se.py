@@ -13981,6 +13981,8 @@ class ACStateEstimator:
             chosen.sort(key=lambda pair: pair[0], reverse=True)
             return [pair[1] for pair in chosen]
 
+        micro_stall_streak = 0
+        best_tail_peak_q = float("inf")
         while True:
             if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
@@ -13988,6 +13990,8 @@ class ACStateEstimator:
                     continue
                 if _try_flat_start_fallback():
                     continue
+                break
+            if self.n_state >= 10000 and round_idx >= 20 and micro_stall_streak >= 4:
                 break
             if (
                 (not result.converged)
@@ -14093,11 +14097,27 @@ class ACStateEstimator:
                 )
                 if severe_burst_only:
                     cur_ext_floor = max(cur_ext_floor, 10.0, 2.5 * float(threshold))
-                candidates = [
-                    it
-                    for it in candidates
-                    if float(it.normalized_residual) >= cur_ext_floor
-                ]
+
+                def _pass_ac_ext(it_a: BadDataItem) -> bool:
+                    rn_a = float(it_a.normalized_residual)
+                    rp_a = int(getattr(it_a, "row_pos", -1))
+                    rt_a = (
+                        float(cur_row_thr[rp_a])
+                        if (cur_row_thr is not None and 0 <= rp_a < cur_row_thr.size)
+                        else float(threshold)
+                    )
+                    eff_rn_a = rn_a * (float(threshold) / rt_a) if rt_a > float(threshold) else rn_a
+                    if eff_rn_a >= cur_ext_floor:
+                        return True
+                    return bool(
+                        (not severe_burst_only)
+                        and base_elec_groups is not None
+                        and 0 <= rp_a < base_elec_groups.size
+                        and int(base_elec_groups[rp_a]) == 11
+                        and (rn_a / max(rt_a, float(threshold), 1.0e-12)) >= 1.15
+                    )
+
+                candidates = [it for it in candidates if _pass_ac_ext(it)]
                 if not candidates:
                     if (
                         (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
@@ -14564,19 +14584,17 @@ class ACStateEstimator:
                                 else None
                             )
                             rem_ac_cands = len(valid_cands) - len(batch_rows)
-                            mid_ac_iter_cap = (
-                                min(int(self.max_iter), 12 if self.n_state >= 5000 else 22)
-                                if (
-                                    (round_idx <= 26 and self.n_state >= 5000 and rem_ac_cands >= 16)
-                                    or (
-                                        round_idx <= 20
-                                        and self.n_state >= 500
-                                        and rem_ac_cands >= 8
-                                        and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
-                                    )
-                                )
-                                else (min(int(self.max_iter), 28) if self.n_state >= 8000 else None)
-                            )
+                            if self.n_state >= 5000 and rem_ac_cands >= 4:
+                                mid_ac_iter_cap = min(int(self.max_iter), 12 if round_idx <= 16 else 18)
+                            elif (
+                                round_idx <= 20
+                                and self.n_state >= 500
+                                and rem_ac_cands >= 8
+                                and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
+                            ):
+                                mid_ac_iter_cap = min(int(self.max_iter), 22)
+                            else:
+                                mid_ac_iter_cap = min(int(self.max_iter), 28) if self.n_state >= 8000 else None
                             trial_result = self.estimate(
                                 base_plan_tables,
                                 x0=trial_x0,
@@ -14658,6 +14676,27 @@ class ACStateEstimator:
                                     )
                                     else (unconverged_stall_rounds + 1)
                                 )
+                            if self.n_state >= 10000 and round_idx >= 16:
+                                lead_it_a = batch_items[0]
+                                rp_a0 = int(getattr(lead_it_a, "row_pos", -1))
+                                rt_a0 = (
+                                    float(cur_row_thr[rp_a0])
+                                    if (cur_row_thr is not None and 0 <= rp_a0 < cur_row_thr.size)
+                                    else float(threshold)
+                                )
+                                cur_peak_q_a = float(lead_it_a.normalized_residual) / max(rt_a0, float(threshold), 1.0e-12)
+                                obj_rel_drop_a = (
+                                    (prev_obj - cur_obj) / max(abs(prev_obj), 1.0)
+                                    if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
+                                    else 0.0
+                                )
+                                if len(batch_rows) <= 5 and obj_rel_drop_a < 0.005 and cur_peak_q_a >= 0.98 * best_tail_peak_q:
+                                    micro_stall_streak += 1
+                                else:
+                                    if cur_peak_q_a < best_tail_peak_q:
+                                        best_tail_peak_q = cur_peak_q_a
+                                    if len(batch_rows) > 5 or obj_rel_drop_a >= 0.01:
+                                        micro_stall_streak = 0
                             removed.extend(batch_items)
                             need_slice_finalize = True
                             result = trial_result
@@ -14715,8 +14754,8 @@ class ACStateEstimator:
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
                 single_ac_iter_cap = (
-                    min(int(self.max_iter), 32)
-                    if (self.n_state >= 200 and 32 < int(self.max_iter))
+                    min(int(self.max_iter), 16 if self.n_state >= 5000 else 32)
+                    if (self.n_state >= 200 and (16 if self.n_state >= 5000 else 32) < int(self.max_iter))
                     else None
                 )
                 trial_result = self.estimate(
@@ -14785,6 +14824,22 @@ class ACStateEstimator:
                         )
                         else (unconverged_stall_rounds + 1)
                     )
+                if self.n_state >= 10000 and round_idx >= 16:
+                    rt_sa0 = (
+                        float(cur_row_thr[remove_pos])
+                        if (cur_row_thr is not None and 0 <= remove_pos < cur_row_thr.size)
+                        else float(threshold)
+                    )
+                    cur_sa_q = float(worst.normalized_residual) / max(rt_sa0, float(threshold), 1.0e-12)
+                    sa_rel_drop = (
+                        (prev_obj - cur_obj) / max(abs(prev_obj), 1.0)
+                        if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
+                        else 0.0
+                    )
+                    if sa_rel_drop < 0.005 and cur_sa_q >= 0.98 * best_tail_peak_q:
+                        micro_stall_streak += 1
+                    else:
+                        best_tail_peak_q = min(best_tail_peak_q, cur_sa_q)
                 removed.append(worst)
                 need_slice_finalize = True
                 result = trial_result

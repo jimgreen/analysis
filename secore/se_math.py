@@ -3616,28 +3616,43 @@ def compute_adaptive_bad_threshold(
         vals_b = deatt_norm_arr[eff_b]
         scale_raw = robust_half_normal_scale(vals_b)
         sub_gauss_thr: Optional[float] = None
+        is_pot_group = bool(has_explicit_groups and g_code is not None and int(g_code) in pot_groups)
         if vals_b.size >= 32 and scale_raw > 1.55:
             p50_b = float(np.median(vals_b))
             if p50_b > 1.0e-6:
                 p75_b = float(np.percentile(vals_b, 75.0))
                 q75_50 = p75_b / p50_b
-                # 1) 单峰连续异方差重尾判据：正常多量级支路混合分布满足 1.72 < p75/p50 <= 6.0
-                if 1.72 < q75_50 <= 6.0 and scale_raw > 1.6:
+                # 1) 单峰连续异方差重尾判据（严格仅对非势变量的率/支路通道生效）：
+                #    势变量（标幺电压、流体压力、温度、比焓）属有界同量级势场，其 q75_50 > 1.72 源于 15%~20% 强粗差污染 P75
+                if (not is_pot_group) and 1.72 < q75_50 <= 6.0 and scale_raw > 1.6:
                     scale_q75 = p75_b / 1.150349380376008
                     scale_raw = max(scale_raw, min(scale_q75, 2.5 * scale_raw))
-                # 2) 幂等投影分解亚高斯平顶包络判据：大规模网络 (m_eff >= 1000) 且具备显式杠杆/冗余度信息的势变量桶
-                #    满足 1.15 <= p75/p50 <= 1.60 且 p80/p50 <= 1.85 时，确认为紧支集均匀随机偏差，消除高斯 FWER 长尾过度屏蔽
+                # 2) 高崩溃点幂等投影分解紧支集亚高斯包络判据：
+                #    利用均匀折叠分布低阶分位比恒等式 Q50/Q25 = Q60/Q30 = 2.0（崩溃点达 40%~50%，对 <=22% 强粗差完全免疫）
                 elif (
-                    m_eff >= 1000
+                    m_eff >= 500
                     and rel_red_c is not None
-                    and has_explicit_groups
-                    and g_code is not None
-                    and int(g_code) in pot_groups
-                    and 1.15 <= q75_50 <= 1.60
+                    and is_pot_group
                 ):
-                    p80_b = float(np.percentile(vals_b, 80.0))
-                    if (p80_b / p50_b) <= 1.85:
-                        m_half = max(2.0 * p50_b, p75_b / 0.75)
+                    m_half_est: Optional[float] = None
+                    if 1.15 <= q75_50 <= 1.60:
+                        p80_b = float(np.percentile(vals_b, 80.0))
+                        if (p80_b / p50_b) <= 1.85:
+                            m_half_est = max(2.0 * p50_b, p75_b / 0.75)
+                    elif 1.15 <= q75_50 <= 2.35 and vals_b.size >= 48:
+                        p25_b = float(np.percentile(vals_b, 25.0))
+                        p30_b = float(np.percentile(vals_b, 30.0))
+                        p60_b = float(np.percentile(vals_b, 60.0))
+                        p65_b = float(np.percentile(vals_b, 65.0))
+                        if (
+                            p25_b > 1.0e-6
+                            and p30_b > 1.0e-6
+                            and 1.50 <= (p50_b / p25_b) <= 2.18
+                            and 1.50 <= (p60_b / p30_b) <= 2.22
+                            and (p65_b / p50_b) <= 1.48
+                        ):
+                            m_half_est = 2.0 * p50_b
+                    if m_half_est is not None:
                         s_med_b = (
                             float(np.clip(np.median(rel_red_c[eff_b]), 0.25, 0.92))
                             if rel_red_c is not None
@@ -3647,7 +3662,7 @@ def compute_adaptive_bad_threshold(
                             1.65,
                             math.sqrt(s_med_b) + tau_scale * math.sqrt(max(0.0, 1.0 - s_med_b) / 3.0),
                         )
-                        sub_gauss_thr = max(tau_scale, mult_subg * m_half)
+                        sub_gauss_thr = max(tau_scale, mult_subg * m_half_est)
         eff_scale_b = _apply_scale_memory(int(b_key), scale_raw)
         if eff_scale_b <= inflate_gate:
             return None
@@ -3834,12 +3849,12 @@ def compute_adaptive_bad_threshold(
 
         def _calibrate_rate_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
-            hw_c = chan_mask & (w_arr > 0.5)
-            real_c = hw_c if int(np.count_nonzero(hw_c)) >= 16 else (chan_mask & (w_arr > 0.0))
-            n_c = int(np.count_nonzero(real_c))
-            if n_c < 16:
+            apply_c = chan_mask & (w_arr > 0.0)
+            if int(np.count_nonzero(apply_c)) < 16:
                 return
-            stat_c = _eff_scale_mask(real_c, min_req=16)
+            hw_c = apply_c & (w_arr > 0.5)
+            stat_base_c = hw_c if int(np.count_nonzero(hw_c)) >= 16 else apply_c
+            stat_c = _eff_scale_mask(stat_base_c, min_req=16)
             mu_c = mu_arr[stat_c]
             q50_mu = float(np.median(mu_c))
             q88_mu = float(np.percentile(mu_c, 88.0))
@@ -3868,7 +3883,8 @@ def compute_adaptive_bad_threshold(
                 return
             if bucket_scale_memory is not None and update_scale_memory:
                 bucket_scale_memory[het_mem_key] = max(bucket_scale_memory.get(het_mem_key, 0.0), alpha_eff)
-            idx_c = np.flatnonzero(real_c)
+            # 统计估计优先采用高权子集，但包络补偿覆盖率通道内全部真实有效测点（含异构权重 w <= 0.5 的真实重载测点）
+            idx_c = np.flatnonzero(apply_c)
             base_add = (
                 (per_row_thr[idx_c] / max(tau_scale, 1.0e-9))
                 if per_row_thr is not None
@@ -3917,33 +3933,45 @@ def compute_adaptive_bad_threshold(
 
         def _calibrate_jacobian_induced_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
-            hw_j = chan_mask & (w_arr > 0.5) & np.isfinite(nu_raw) & (nu_raw > 1.0e-12)
-            real_j = hw_j if int(np.count_nonzero(hw_j)) >= 16 else (chan_mask & (w_arr > 0.0) & np.isfinite(nu_raw) & (nu_raw > 1.0e-12))
-            if int(np.count_nonzero(real_j)) < 16:
+            apply_j = chan_mask & (w_arr > 0.0) & np.isfinite(nu_raw) & (nu_raw > 1.0e-12)
+            if int(np.count_nonzero(apply_j)) < 16:
                 return
-            stat_j = _eff_scale_mask(real_j, min_req=12)
+            hw_j = apply_j & (w_arr > 0.5)
+            stat_base_j = hw_j if int(np.count_nonzero(hw_j)) >= 16 else apply_j
+            stat_j = _eff_scale_mask(stat_base_j, min_req=12)
             nu_s = nu_raw[stat_j]
             if nu_s.size < 12:
                 return
             med_nu = float(np.median(nu_s))
             if med_nu <= 1.0e-12:
                 return
+            # 限制单点奇异导数极端放大比，防止微压差零点单点自掩蔽
+            nu_capped_all = np.minimum(nu_raw, 500.0 * med_nu)
+            sw_nu_s = sqrt_w_all[stat_j] * nu_capped_all[stat_j]
+            med_sw_nu = float(np.median(sw_nu_s)) if sw_nu_s.size else 0.0
+            q88_sw_nu = float(np.percentile(sw_nu_s, 88.0)) if sw_nu_s.size else 0.0
             q88_nu = float(np.percentile(nu_s, 88.0))
             q95_nu = float(np.percentile(nu_s, 95.0))
             tail_cluster_only = False
+            high_j: Optional[np.ndarray] = None
             if q88_nu >= 2.5 * med_nu:
                 high_cut = max(float(np.percentile(nu_s, 75.0)), 2.0 * med_nu)
-            elif nu_s.size >= 40 and q95_nu >= 4.0 * med_nu:
-                # 大规模辐射/多级减压管网中局部高导纳微压差支路簇占比约 5%~10%（落在 Q90~Q96）
-                tail_cluster_only = True
-                high_cut = max(float(np.percentile(nu_s, 90.0)), 3.0 * med_nu)
+                high_j = stat_j & (nu_raw >= high_cut)
             else:
+                # 异构权重 × 导纳乘积状态噪声判据：当权重跨度大导致无量纲诱导灵敏度 sqrt(w)*nu 显著异构 (>=3.0x)，
+                # 且高灵敏度子集 50% 崩溃点中位数残差已实质超标 (>2.5) 时，确认为全局状态噪声投影而非尾部微压差孤簇
+                if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 3.0 * med_sw_nu:
+                    sw_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
+                    cand_hj = stat_j & ((sqrt_w_all * nu_capped_all) >= sw_cut)
+                    if int(np.count_nonzero(cand_hj)) >= 12 and float(np.median(deatt_norm_arr[cand_hj])) > 2.5:
+                        high_j = cand_hj
+                if high_j is None and nu_s.size >= 40 and q95_nu >= 4.0 * med_nu:
+                    # 大规模辐射/多级减压管网中局部高导纳微压差支路簇占比约 5%~10%（落在 Q90~Q96）
+                    tail_cluster_only = True
+                    high_cut = max(float(np.percentile(nu_s, 90.0)), 3.0 * med_nu)
+                    high_j = stat_j & (nu_raw >= high_cut)
+            if high_j is None or int(np.count_nonzero(high_j)) < 6:
                 return
-            high_j = stat_j & (nu_raw >= high_cut)
-            if int(np.count_nonzero(high_j)) < 6:
-                return
-            # 限制单点奇异导数极端放大比，防止微压差零点单点自掩蔽
-            nu_capped_all = np.minimum(nu_raw, 500.0 * med_nu)
             sw_nu_h = sqrt_w_all[high_j] * nu_capped_all[high_j]
             norm_hj = deatt_norm_arr[high_j]
             if norm_hj.size >= 12 and float(np.percentile(norm_hj, 80.0)) > 1.8:
@@ -3952,26 +3980,54 @@ def compute_adaptive_bad_threshold(
                     norm_hj = norm_hj[pos_hj]
                     sw_nu_h = sw_nu_h[pos_hj]
             sigma_x_ind = robust_half_normal_scale(norm_hj / np.maximum(sw_nu_h, 1.0e-12))
+            sigma_x_body = 0.0
+            if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 2.5 * med_sw_nu:
+                sw_body_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
+                body_j = (
+                    stat_j
+                    & (nu_raw >= 0.4 * med_nu)
+                    & (nu_raw <= 4.0 * med_nu)
+                    & ((sqrt_w_all * nu_capped_all) >= sw_body_cut)
+                )
+                if int(np.count_nonzero(body_j)) >= 12 and float(np.median(deatt_norm_arr[body_j])) > 2.5:
+                    sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
+                    sigma_x_body = robust_half_normal_scale(deatt_norm_arr[body_j] / np.maximum(sw_nu_b, 1.0e-12))
             jac_mem_key = -40000 - int(g_key)
+            body_mem_key = -45000 - int(g_key)
             if bucket_scale_memory is not None and jac_mem_key in bucket_scale_memory:
                 sigma_x_ind = max(sigma_x_ind, 0.92 * float(bucket_scale_memory[jac_mem_key]))
-            if sigma_x_ind * float(np.median(sw_nu_h)) <= 1.65:
+            if bucket_scale_memory is not None and body_mem_key in bucket_scale_memory:
+                sigma_x_body = max(sigma_x_body, 0.92 * float(bucket_scale_memory[body_mem_key]))
+            has_ind_eff = sigma_x_ind * float(np.median(sw_nu_h)) > 1.65
+            has_body_eff = sigma_x_body * max(med_sw_nu, 1.0e-12) > 0.65
+            if not has_ind_eff and not has_body_eff:
                 return
             if bucket_scale_memory is not None and update_scale_memory:
-                bucket_scale_memory[jac_mem_key] = max(bucket_scale_memory.get(jac_mem_key, 0.0), sigma_x_ind)
-            idx_j = np.flatnonzero(real_j)
+                if has_ind_eff:
+                    bucket_scale_memory[jac_mem_key] = max(bucket_scale_memory.get(jac_mem_key, 0.0), sigma_x_ind)
+                if has_body_eff:
+                    bucket_scale_memory[body_mem_key] = max(bucket_scale_memory.get(body_mem_key, 0.0), sigma_x_body)
+            idx_j = np.flatnonzero(apply_j)
             base_cur = (
                 (per_row_thr[idx_j] / max(tau_scale, 1.0e-9))
                 if per_row_thr is not None
                 else np.ones(idx_j.size, dtype=np.float64)
             )
             base_cur = np.maximum(base_cur, 1.0)
-            ind_term = sigma_x_ind * sqrt_w_all[idx_j] * nu_capped_all[idx_j]
+            ind_term = (
+                sigma_x_ind * sqrt_w_all[idx_j] * nu_capped_all[idx_j]
+                if has_ind_eff
+                else np.zeros(idx_j.size, dtype=np.float64)
+            )
+            if tail_cluster_only:
+                ind_term = np.where(nu_raw[idx_j] >= 2.5 * med_nu, ind_term, 0.0)
+            if has_body_eff:
+                # 对主体常规导纳状态抖动项按 6*med_nu 去奇点封顶，既无偏覆盖普通高权轻载支路又不放大微压差奇点
+                nu_body_cap = np.minimum(nu_raw[idx_j], 6.0 * med_nu)
+                ind_term = np.maximum(ind_term, sigma_x_body * sqrt_w_all[idx_j] * nu_body_cap)
             comb_scale = np.sqrt(base_cur * base_cur + ind_term * ind_term)
             thr_ind = tau_scale * comb_scale
             need_ind = (comb_scale > inflate_gate) & (thr_ind > tau_scale)
-            if tail_cluster_only:
-                need_ind &= nu_raw[idx_j] >= 2.5 * med_nu
             if np.any(need_ind):
                 if per_row_thr is None:
                     per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
@@ -4833,7 +4889,8 @@ def select_independent_bad_data_batch(
 
     cand_r_arr = np.asarray(candidate_rows, dtype=np.intp)
     cand_n_arr = np.asarray(candidate_norms, dtype=np.float64)
-    if row_thresholds is not None and int(np.asarray(row_thresholds).size) == n_rows:
+    has_explicit_row_thr = row_thresholds is not None and int(np.asarray(row_thresholds).size) == n_rows
+    if has_explicit_row_thr:
         r_thr_vec = np.maximum(base_thr, np.asarray(row_thresholds, dtype=np.float64).ravel())
         valid_r = (cand_r_arr >= 0) & (cand_r_arr < n_rows)
         cand_thr_arr = np.where(valid_r, r_thr_vec[np.clip(cand_r_arr, 0, max(n_rows - 1, 0))], base_thr)
@@ -4841,11 +4898,12 @@ def select_independent_bad_data_batch(
         cand_thr_arr = np.full(n_cand, base_thr, dtype=np.float64)
     cand_q_arr = cand_n_arr / np.maximum(cand_thr_arr, 1.0e-12)
 
+    has_groups = group_ids is not None and int(np.asarray(group_ids).size) == n_rows
+    eff_min_ratio = 1.0 if (has_groups and has_explicit_row_thr) else min_ratio_gate
     lead_q = float(np.max(cand_q_arr)) if n_cand > 0 else 0.0
-    if lead_q < min_ratio_gate and float(candidate_norms[0]) < max(float(threshold), float(min_batch_norm)):
+    if lead_q < eff_min_ratio and float(candidate_norms[0]) < max(float(threshold), float(min_batch_norm)):
         return [0]
 
-    has_groups = group_ids is not None and int(np.asarray(group_ids).size) == n_rows
     if has_groups:
         g_full = np.asarray(group_ids, dtype=np.int64).ravel()
         cand_g_arr = np.where(
@@ -4864,7 +4922,7 @@ def select_independent_bad_data_batch(
             ord_sub = g_idx[np.argsort(-q_sub, kind="mergesort")]
             q_sorted = cand_q_arr[ord_sub]
             peak_g = float(q_sorted[0])
-            gate_g = min_ratio_gate
+            gate_g = eff_min_ratio
             if peak_g >= 6.0:
                 if allow_quantile_gate and n_cols >= 2000 and ord_sub.size >= 16:
                     q80_g = float(np.percentile(q_sorted[: min(ord_sub.size, max(32, int(max_batch)))], 80.0))
@@ -4914,8 +4972,6 @@ def select_independent_bad_data_batch(
     csc_indptr = H_csc.indptr
     csc_indices = H_csc.indices
 
-    blocked_cols = np.zeros(n_cols, dtype=bool)
-    selected: List[int] = []
     block_hops = max(0, int(min_hops) - 1)
     # 星型枢纽拓扑（Hub-Star）防全网广播阈值：常规变电站注入行/母线列度数远小于 128；
     # 大规模分区骨干网（n_cols >= 4000）中区域汇集母线度数常在 35~90，收紧至 32 避免单点跨区锁死整个 500 节点分区。
@@ -4926,7 +4982,6 @@ def select_independent_bad_data_batch(
         (n_rows > 0 and int(row_deg.max()) > _HUB_DEG_CAP)
         or (n_cols > 0 and int(col_deg.max()) > _HUB_DEG_CAP)
     )
-    blocked_super_rows = np.zeros(n_rows, dtype=bool) if has_super_hub else None
 
     def _gather_adj(indptr_arr: np.ndarray, indices_arr: np.ndarray, idx_arr: np.ndarray) -> np.ndarray:
         if idx_arr.size == 0:
@@ -4940,62 +4995,81 @@ def select_independent_bad_data_batch(
             return np.empty(0, dtype=indices_arr.dtype)
         return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
-    def _block_two_hop(row_idx: int) -> None:
-        rs = int(csr_indptr[row_idx])
-        re = int(csr_indptr[row_idx + 1])
-        if re <= rs:
-            return
-        frontier = csr_indices[rs:re]
-        blocked_cols[frontier] = True
-        for hop in range(block_hops):
-            exp_cols = frontier[col_deg[frontier] <= _HUB_DEG_CAP] if has_super_hub else frontier
-            if exp_cols.size == 0:
-                return
-            r_adj = _gather_adj(csc_indptr, csc_indices, exp_cols)
-            if r_adj.size == 0:
-                return
-            if r_adj.size > 1:
-                r_adj = np.unique(r_adj)
-            if has_super_hub:
-                super_mask = row_deg[r_adj] > _HUB_DEG_CAP
-                if np.any(super_mask):
-                    blocked_super_rows[r_adj[super_mask]] = True
-                    r_adj = r_adj[~super_mask]
-                    if r_adj.size == 0:
-                        return
-            c_all = _gather_adj(csr_indptr, csr_indices, r_adj)
-            if c_all.size == 0:
-                return
-            if hop + 1 < block_hops:
-                c_new = c_all[~blocked_cols[c_all]]
-                if c_new.size == 0:
-                    return
-                if c_new.size > 1:
-                    c_new = np.unique(c_new)
-                blocked_cols[c_new] = True
-                frontier = c_new
-            else:
-                blocked_cols[c_all] = True
+    def _select_with_block_hops(cur_block_hops: int) -> List[int]:
+        blocked_cols = np.zeros(n_cols, dtype=bool)
+        blocked_super_rows = np.zeros(n_rows, dtype=bool) if has_super_hub else None
+        sel_out: List[int] = []
 
-    for idx in visit_order:
-        if len(selected) >= int(max_batch):
-            break
-        if selected and not bool(per_cand_pass[idx]):
-            continue
-        r_pos = int(candidate_rows[idx])
-        if r_pos < 0 or r_pos >= n_rows:
-            if not selected:
-                selected.append(idx)
-            continue
-        if blocked_super_rows is not None and blocked_super_rows[r_pos]:
-            continue
-        rs = int(csr_indptr[r_pos])
-        re = int(csr_indptr[r_pos + 1])
-        row_cols = csr_indices[rs:re]
-        if selected and row_cols.size and np.any(blocked_cols[row_cols]):
-            continue
-        selected.append(idx)
-        _block_two_hop(r_pos)
+        def _block_n_hop(row_idx: int) -> None:
+            rs_i = int(csr_indptr[row_idx])
+            re_i = int(csr_indptr[row_idx + 1])
+            if re_i <= rs_i:
+                return
+            frontier = csr_indices[rs_i:re_i]
+            blocked_cols[frontier] = True
+            for hop in range(cur_block_hops):
+                exp_cols = frontier[col_deg[frontier] <= _HUB_DEG_CAP] if has_super_hub else frontier
+                if exp_cols.size == 0:
+                    return
+                r_adj = _gather_adj(csc_indptr, csc_indices, exp_cols)
+                if r_adj.size == 0:
+                    return
+                if r_adj.size > 1:
+                    r_adj = np.unique(r_adj)
+                if has_super_hub and blocked_super_rows is not None:
+                    super_mask = row_deg[r_adj] > _HUB_DEG_CAP
+                    if np.any(super_mask):
+                        blocked_super_rows[r_adj[super_mask]] = True
+                        r_adj = r_adj[~super_mask]
+                        if r_adj.size == 0:
+                            return
+                c_all = _gather_adj(csr_indptr, csr_indices, r_adj)
+                if c_all.size == 0:
+                    return
+                if hop + 1 < cur_block_hops:
+                    c_new = c_all[~blocked_cols[c_all]]
+                    if c_new.size == 0:
+                        return
+                    if c_new.size > 1:
+                        c_new = np.unique(c_new)
+                    blocked_cols[c_new] = True
+                    frontier = c_new
+                else:
+                    blocked_cols[c_all] = True
+
+        for idx in visit_order:
+            if len(sel_out) >= int(max_batch):
+                break
+            if sel_out and not bool(per_cand_pass[idx]):
+                continue
+            r_pos = int(candidate_rows[idx])
+            if r_pos < 0 or r_pos >= n_rows:
+                if not sel_out:
+                    sel_out.append(idx)
+                continue
+            if blocked_super_rows is not None and blocked_super_rows[r_pos]:
+                continue
+            rs = int(csr_indptr[r_pos])
+            re = int(csr_indptr[r_pos + 1])
+            row_cols = csr_indices[rs:re]
+            if sel_out and row_cols.size and np.any(blocked_cols[row_cols]):
+                continue
+            sel_out.append(idx)
+            _block_n_hop(r_pos)
+        return sel_out
+
+    selected = _select_with_block_hops(block_hops)
+    # 局部拥挤簇自适应 1-Hop 松弛：当高置信候选密集聚集于同一辐射/弱联分区导致 >=2-Hop 仅选出极少微批时，
+    # 自动放宽为 1-Hop 列互斥独立集（后续由列覆盖与横截拟阵结构满秩过滤器严格兜底可观测性）
+    if (
+        block_hops >= 1
+        and int(max_batch) >= 8
+        and int(np.count_nonzero(per_cand_pass)) >= 12
+        and len(selected) <= min(3, int(max_batch) // 4)
+    ):
+        sel_1hop = _select_with_block_hops(0)
+        if len(sel_1hop) > len(selected):
+            selected = sel_1hop
 
     return selected if selected else [0]
 
@@ -8805,7 +8879,7 @@ def run_equilibrated_alm_manifold_projection(
             u_out = u_init[out_local]
             c_out = np.maximum(huber_c_vec[out_local], 1.0e-12)
             ratio_sq_alm = (u_out / c_out) ** 2
-            w_proj_base[out_rows] = w_base[out_rows] * np.maximum(1.0 / (1.0 + ratio_sq_alm), 1.0e-4)
+            w_proj_base[out_rows] = w_base[out_rows] * np.maximum(1.0 / (1.0 + ratio_sq_alm), 1.0e-7)
             any_outlier_softened = True
 
     w_alm = w_proj_base.copy()

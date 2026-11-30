@@ -5624,13 +5624,12 @@ class HybridStateEstimator:
                         return False
             return True
 
-        def _clip_fn(x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
+        def _clip_fn(_x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
             out_p = self._apply_multi_energy_state_bounds(raw_p)
             for fk_c, fest_c in self.fluid_estimators.items():
                 sl_c = self.fluid_state_slices.get(fk_c)
                 if sl_c is not None and fest_c.n_potential > 0:
-                    p_min = np.maximum(1.0e-12, 0.10 * x_base_p[sl_c][: fest_c.n_potential])
-                    out_p[sl_c][: fest_c.n_potential] = np.maximum(out_p[sl_c][: fest_c.n_potential], p_min)
+                    out_p[sl_c][: fest_c.n_potential] = np.maximum(out_p[sl_c][: fest_c.n_potential], 1.0e-12)
             return out_p
 
         def _eval_fn(cand_p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -5726,37 +5725,101 @@ class HybridStateEstimator:
                         cur_x_blk, cur_ze_blk, cur_r_blk = x_el_p, ze_el_p, r_el_p
                         x_p, ze_p, r_p, did_p = x_el_p, ze_el_p, r_el_p, True
                         final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
-        # 逐流体子网块可分流形投影：消除单流体域局部边界卡墙或热耦合非对称滤子对其他独立流体子网紧流量守恒闭合的连坐否决
+        # 逐流体子网水-热块下三角解耦流形投影：
+        # 剥离异能域测量行与本域热力/比焓平衡行（T_BALANCE / ENTHALPY）对滤子的干扰，
+        # 仅在该流体子域纯水力状态切片与纯水力测量子集上独立闭合紧流量守恒。
         if fl_zi.size > 0 and len(self.fluid_estimators) >= 1:
-            for fk_b in self.fluid_estimators.keys():
+            for fk_b, fest_b in self.fluid_estimators.items():
                 ms_b = self.fluid_measurement_slices.get(fk_b)
-                if ms_b is None:
+                sl_b = self.fluid_state_slices.get(fk_b)
+                if ms_b is None or sl_b is None:
                     continue
                 dom_fl_zi = fl_zi[(rows_arr[fl_zi] >= ms_b.start) & (rows_arr[fl_zi] < ms_b.stop)]
-                if dom_fl_zi.size == 0 or (dom_fl_zi.size == eq_rows.size):
+                if dom_fl_zi.size == 0:
                     continue
                 dom_sc = np.maximum(row_f_scale[dom_fl_zi], 1.0e-12)
                 dom_err_cur = float(np.max(np.abs(cur_r_blk[dom_fl_zi]) / dom_sc))
                 if not np.isfinite(dom_err_cur) or dom_err_cur <= 1.0e-5:
                     continue
-                x_fl_p, ze_fl_p, r_fl_p, did_fl_p, fin_dom_zi = run_equilibrated_alm_manifold_projection(
-                    cur_x_blk,
-                    cur_ze_blk,
-                    cur_r_blk,
-                    w_cur,
-                    dom_fl_zi,
-                    evaluate_fn=_eval_fn,
-                    jacobian_fn=_jac_term_p,
+                n_hyd_b = min(
+                    int(getattr(fest_b, "base_supply_temperature", fest_b.n_potential)),
+                    max(0, int(sl_b.stop - sl_b.start)),
+                )
+                if n_hyd_b <= 0:
+                    continue
+                hyd_c0 = int(sl_b.start)
+                hyd_c1 = hyd_c0 + n_hyd_b
+                th_c1 = int(sl_b.stop)
+                H_blk_csr = _jac_term_p(cur_x_blk)
+                if getattr(H_blk_csr, "format", None) != "csr":
+                    H_blk_csr = H_blk_csr.tocsr()
+                n_r_blk = int(H_blk_csr.shape[0])
+                touches_hyd = np.zeros(n_r_blk, dtype=bool)
+                touches_th = np.zeros(n_r_blk, dtype=bool)
+                if H_blk_csr.nnz > 0:
+                    r_id_b = np.repeat(np.arange(n_r_blk, dtype=np.intp), np.diff(H_blk_csr.indptr))
+                    c_id_b = H_blk_csr.indices
+                    m_hyd_nz = (c_id_b >= hyd_c0) & (c_id_b < hyd_c1) & (np.abs(H_blk_csr.data) > 0.0)
+                    if np.any(m_hyd_nz):
+                        touches_hyd[r_id_b[m_hyd_nz]] = True
+                    if th_c1 > hyd_c1:
+                        m_th_nz = (c_id_b >= hyd_c1) & (c_id_b < th_c1) & (np.abs(H_blk_csr.data) > 0.0)
+                        if np.any(m_th_nz):
+                            touches_th[r_id_b[m_th_nz]] = True
+                loc_mask_b = touches_hyd & (~touches_th)
+                if sub_tbal_p is not None and sub_tbal_p.size == n_r_blk:
+                    loc_mask_b &= ~sub_tbal_p
+                loc_mask_b[dom_fl_zi] = True
+                loc_rows_b = np.flatnonzero(loc_mask_b)
+                dom_zi_loc = np.searchsorted(loc_rows_b, dom_fl_zi)
+                hyd_sl_b = slice(hyd_c0, hyd_c1)
+                x_buf_b = cur_x_blk.copy()
+                lo_b, hi_b = fest_b.state_bounds()
+                hyd_lo_b = lo_b[:n_hyd_b].copy()
+                hyd_hi_b = hi_b[:n_hyd_b].copy()
+                if fest_b.n_potential > 0:
+                    hyd_lo_b[: fest_b.n_potential] = np.maximum(hyd_lo_b[: fest_b.n_potential], 1.0e-12)
+                sub_global_rows_b = rows_arr[loc_rows_b]
+
+                def _clip_dom_hyd(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
+                    out_d = np.clip(raw_d, hyd_lo_b, hyd_hi_b)
+                    if fest_b.n_potential > 0:
+                        out_d[: fest_b.n_potential] = np.maximum(out_d[: fest_b.n_potential], 1.0e-12)
+                    return out_d
+
+                def _eval_dom_hyd(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                    x_buf_b[hyd_sl_b] = cand_d
+                    ze_d = self._evaluate_multi_energy(x_buf_b)[sub_global_rows_b]
+                    r_d = np.empty(sub_global_rows_b.size, dtype=np.float64)
+                    self._multi_energy_measurement_residual(ze_d, measurement_rows=sub_global_rows_b, out=r_d)
+                    return ze_d, r_d
+
+                def _jac_dom_hyd(cand_d: np.ndarray):
+                    x_buf_b[hyd_sl_b] = cand_d
+                    H_d = self._multi_energy_jacobian_sparse(x_buf_b)[sub_global_rows_b]
+                    H_d_csr = H_d if getattr(H_d, "format", None) == "csr" else H_d.tocsr()
+                    return H_d_csr[:, hyd_sl_b].tocsr()
+
+                x_hyd_res, _, _, did_fl_p, fin_dom_zi = run_equilibrated_alm_manifold_projection(
+                    cur_x_blk[hyd_sl_b],
+                    cur_ze_blk[loc_rows_b],
+                    cur_r_blk[loc_rows_b],
+                    w_cur[loc_rows_b],
+                    dom_zi_loc,
+                    evaluate_fn=_eval_dom_hyd,
+                    jacobian_fn=_jac_dom_hyd,
                     eq_scales=dom_sc,
-                    state_scales=me_scales,
-                    clip_bounds_fn=_clip_fn,
-                    valid_state_fn=_valid_fn,
+                    state_scales=me_scales[hyd_sl_b],
+                    clip_bounds_fn=_clip_dom_hyd,
                     tol_eq=1.0e-6,
                     gamma=5.0e3,
                     max_outer=6,
                     max_inner=4,
                 )
                 if did_fl_p and fin_dom_zi < dom_err_cur * 0.90:
+                    x_fl_p = cur_x_blk.copy()
+                    x_fl_p[hyd_sl_b] = x_hyd_res
+                    ze_fl_p, r_fl_p = _eval_fn(x_fl_p)
                     other_mask = ~np.isin(eq_rows, dom_fl_zi)
                     other_ok = True
                     if np.any(other_mask):
@@ -6689,18 +6752,38 @@ class HybridStateEstimator:
                     if (isinstance(me_thr_pair_cur, tuple) and len(me_thr_pair_cur) == 3 and me_thr_pair_cur[0] == id(result))
                     else None
                 )
+                me_grp_pair_cur = getattr(self, "_last_adaptive_bad_groups", None)
+                me_grp_vec_cur = (
+                    me_grp_pair_cur[1]
+                    if (isinstance(me_grp_pair_cur, tuple) and len(me_grp_pair_cur) == 2 and me_grp_pair_cur[0] == id(result))
+                    else None
+                )
+                _me_bounded_pot_groups = {11, 23, 33, 36, 43, 53, 54}
                 cand_locals: List[int] = []
                 for item in bad_items:
                     lpos = int(item.row_pos)
-                    eff_item_norm = float(item.normalized_residual)
-                    if (
-                        me_row_thr_cur is not None
-                        and 0 <= lpos < me_row_thr_cur.size
-                        and float(me_row_thr_cur[lpos]) > float(threshold)
-                    ):
-                        eff_item_norm = eff_item_norm * (float(threshold) / float(me_row_thr_cur[lpos]))
+                    raw_item_norm = float(item.normalized_residual)
+                    row_t_me = (
+                        float(me_row_thr_cur[lpos])
+                        if (me_row_thr_cur is not None and 0 <= lpos < me_row_thr_cur.size)
+                        else float(threshold)
+                    )
+                    eff_q_me = raw_item_norm / max(row_t_me, float(threshold), 1.0e-12)
+                    eff_item_norm = (
+                        raw_item_norm * (float(threshold) / row_t_me)
+                        if row_t_me > float(threshold)
+                        else raw_item_norm
+                    )
                     if extreme_only_me and eff_item_norm < cur_me_ext_floor:
-                        continue
+                        is_bounded_pot_hit = (
+                            (not severe_burst_only_me)
+                            and me_grp_vec_cur is not None
+                            and 0 <= lpos < me_grp_vec_cur.size
+                            and int(me_grp_vec_cur[lpos]) in _me_bounded_pot_groups
+                            and eff_q_me >= 1.15
+                        )
+                        if not is_bounded_pot_hit:
+                            continue
                     if 0 <= lpos < rows.size:
                         grow = int(rows[lpos])
                         if (
@@ -6890,7 +6973,7 @@ class HybridStateEstimator:
                         cand_locals,
                         raw_cand_norms,
                         threshold,
-                        min_batch_norm=max(float(threshold), 4.5),
+                        min_batch_norm=float(threshold),
                         max_batch=batch_limit,
                         min_hops=(
                             1
@@ -7194,7 +7277,7 @@ class HybridStateEstimator:
                         & (~np.isin(dt_rows_cur, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
                         & (mt_rows_cur != MEAS_TYPE_P_LOSS_BALANCE)
                     )
-                    real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 1.0e-3) & (w_rows_cur <= 4.0e4)
+                    real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 1.0e-3) & (w_rows_cur <= 1.0e7)
                     if int(np.count_nonzero(real_sec_me)) < 4:
                         return seed_res
                     high_w_me = real_sec_me & (w_rows_cur > 0.5)
@@ -7209,7 +7292,7 @@ class HybridStateEstimator:
                     cur_r_me = seed_res.residual
                     out_res_me = seed_res
                     try:
-                        for stg_me_i, c_mult_me in enumerate((3.8, 2.5)):
+                        for stg_me_i, c_mult_me in enumerate((3.8, 2.5, 1.8)):
                             sec_idx_me = np.flatnonzero(real_sec_me)
                             u_sec_me = np.sqrt(w_work_me[sec_idx_me]) * np.abs(cur_r_me[sec_idx_me])
                             bg_sec_global = max(
@@ -7231,7 +7314,7 @@ class HybridStateEstimator:
                                 break
                             loc_out_me = sec_idx_me[out_sec_me]
                             ratio_sq_me = (u_sec_me[out_sec_me] / np.maximum(c_sec_vec[out_sec_me], 1.0e-12)) ** 2
-                            atten_me = np.maximum(1.0 / (1.0 + ratio_sq_me), 1.0e-4)
+                            atten_me = np.maximum(1.0 / (1.0 + ratio_sq_me), 1.0e-6)
                             w_work_me[loc_out_me] *= atten_me
                             self._multi_energy_weight[rows] = w_work_me
                             sec_me_fin = self._estimate_multi_energy(
@@ -7286,8 +7369,10 @@ class HybridStateEstimator:
                     if not alm_me_res.converged:
                         alm_me_res = _try_me_secant_convexification(alm_me_res)
                 if not alm_me_res.converged:
-                    # 温启动纯二次与温启动割线凸化均已停滞时，优先以平启动软流形 Huber IRLS 脱离热-流耦合局部错误盆地
-                    for x0_hub_me in ([None, alm_me_res.x] if (alm_me_res.x is not None and np.all(np.isfinite(alm_me_res.x))) else [None]):
+                    # 优先从已净化温启动点启用 Huber IRLS，仅在温启动不健康或仍未收敛时回退平启动
+                    warm_hub_x0 = _sanitize_me_warm_start(alm_me_res.x)[0] if alm_me_res.x is not None else None
+                    hub_seeds_me = [warm_hub_x0, None] if warm_hub_x0 is not None else [None]
+                    for x0_hub_me in hub_seeds_me:
                         hub_me_fin = self._estimate_multi_energy(
                             x0=x0_hub_me,
                             measurement_rows=rows,
@@ -17680,6 +17765,8 @@ class HybridStateEstimator:
             chosen.sort(key=lambda pair: pair[0], reverse=True)
             return [pair[1] for pair in chosen]
 
+        micro_stall_streak = 0
+        best_tail_peak_q = float("inf")
         while True:
             if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
@@ -17687,6 +17774,8 @@ class HybridStateEstimator:
                     continue
                 if _try_flat_start_fallback():
                     continue
+                break
+            if self.n_state >= 10000 and round_idx >= 20 and micro_stall_streak >= 4:
                 break
             if (
                 (not result.converged)
@@ -17700,9 +17789,14 @@ class HybridStateEstimator:
                 continue
             if (
                 (not result.converged)
-                and (not bool(getattr(result, "_coarse_stopped", False)))
-                and (not bool(getattr(result, "_iter_capped", False)))
-                and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
+                and (
+                    (
+                        (not bool(getattr(result, "_coarse_stopped", False)))
+                        and (not bool(getattr(result, "_iter_capped", False)))
+                        and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
+                    )
+                    or (self.n_state >= 5000 and round_idx >= 28)
+                )
             ):
                 if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
                     rescue_rounds += 1
@@ -17789,11 +17883,27 @@ class HybridStateEstimator:
                 )
                 if severe_burst_only_hyb:
                     cur_hyb_ext_floor = max(cur_hyb_ext_floor, 10.0, 2.5 * float(threshold))
-                candidates = [
-                    it
-                    for it in candidates
-                    if float(it.normalized_residual) >= cur_hyb_ext_floor
-                ]
+
+                def _pass_hyb_ext(it_h: BadDataItem) -> bool:
+                    rn_h = float(it_h.normalized_residual)
+                    rp_h = int(getattr(it_h, "row_pos", -1))
+                    rt_h = (
+                        float(cur_row_thr[rp_h])
+                        if (cur_row_thr is not None and 0 <= rp_h < cur_row_thr.size)
+                        else float(threshold)
+                    )
+                    eff_rn_h = rn_h * (float(threshold) / rt_h) if rt_h > float(threshold) else rn_h
+                    if eff_rn_h >= cur_hyb_ext_floor:
+                        return True
+                    return bool(
+                        (not severe_burst_only_hyb)
+                        and base_hyb_groups is not None
+                        and 0 <= rp_h < base_hyb_groups.size
+                        and int(base_hyb_groups[rp_h]) == 11
+                        and (rn_h / max(rt_h, float(threshold), 1.0e-12)) >= 1.15
+                    )
+
+                candidates = [it for it in candidates if _pass_hyb_ext(it)]
                 if not candidates:
                     if (
                         (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
@@ -17939,6 +18049,7 @@ class HybridStateEstimator:
                                 state_delta_inf=anc_delta_inf,
                                 state_delta_vec=anc_delta_vec,
                                 active_mask=active_mask,
+                                row_thresholds=fast_r_thr,
                                 keep_shape=True,
                                 allow_fast_final_verify=fast_final_verify,
                             )
@@ -18260,19 +18371,17 @@ class HybridStateEstimator:
                                 else None
                             )
                             rem_hyb_cands = len(valid_cands) - len(batch_rows)
-                            mid_hyb_iter_cap = (
-                                min(int(self.max_iter), 10 if self.n_state >= 5000 else 22)
-                                if (
-                                    (round_idx <= 8 and self.n_state >= 5000 and rem_hyb_cands >= 32)
-                                    or (
-                                        round_idx <= 20
-                                        and self.n_state >= 500
-                                        and rem_hyb_cands >= 8
-                                        and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
-                                    )
-                                )
-                                else (min(int(self.max_iter), 32) if self.n_state >= 200 else None)
-                            )
+                            if self.n_state >= 5000 and rem_hyb_cands >= 4:
+                                mid_hyb_iter_cap = min(int(self.max_iter), 10 if round_idx <= 12 else 16)
+                            elif (
+                                round_idx <= 20
+                                and self.n_state >= 500
+                                and rem_hyb_cands >= 8
+                                and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
+                            ):
+                                mid_hyb_iter_cap = min(int(self.max_iter), 22)
+                            else:
+                                mid_hyb_iter_cap = min(int(self.max_iter), 32) if self.n_state >= 200 else None
                             trial_result = self.estimate(
                                 measurements=base_measurements,
                                 x0=trial_x0,
@@ -18353,6 +18462,27 @@ class HybridStateEstimator:
                                     )
                                     else (unconverged_stall_rounds + 1)
                                 )
+                            if self.n_state >= 10000 and round_idx >= 16:
+                                lead_it_b = batch_items[0]
+                                rp_b0 = int(getattr(lead_it_b, "row_pos", -1))
+                                rt_b0 = (
+                                    float(cur_row_thr[rp_b0])
+                                    if (cur_row_thr is not None and 0 <= rp_b0 < cur_row_thr.size)
+                                    else float(threshold)
+                                )
+                                cur_peak_q = float(lead_it_b.normalized_residual) / max(rt_b0, float(threshold), 1.0e-12)
+                                obj_rel_drop = (
+                                    (prev_obj - cur_obj) / max(abs(prev_obj), 1.0)
+                                    if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
+                                    else 0.0
+                                )
+                                if len(batch_rows) <= 5 and obj_rel_drop < 0.005 and cur_peak_q >= 0.98 * best_tail_peak_q:
+                                    micro_stall_streak += 1
+                                else:
+                                    if cur_peak_q < best_tail_peak_q:
+                                        best_tail_peak_q = cur_peak_q
+                                    if len(batch_rows) > 5 or obj_rel_drop >= 0.01:
+                                        micro_stall_streak = 0
                             removed.extend(batch_items)
                             need_slice_finalize = True
                             result = trial_result
@@ -18397,7 +18527,11 @@ class HybridStateEstimator:
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
-                single_hyb_iter_cap = min(int(self.max_iter), 28) if self.n_state >= 200 else None
+                single_hyb_iter_cap = (
+                    min(int(self.max_iter), 16 if self.n_state >= 5000 else 28)
+                    if self.n_state >= 200
+                    else None
+                )
                 trial_result = self.estimate(
                     measurements=base_measurements,
                     x0=trial_x0,
@@ -18464,6 +18598,22 @@ class HybridStateEstimator:
                         )
                         else (unconverged_stall_rounds + 1)
                     )
+                if self.n_state >= 10000 and round_idx >= 16:
+                    rt_s0 = (
+                        float(cur_row_thr[remove_pos])
+                        if (cur_row_thr is not None and 0 <= remove_pos < cur_row_thr.size)
+                        else float(threshold)
+                    )
+                    cur_s_q = float(worst.normalized_residual) / max(rt_s0, float(threshold), 1.0e-12)
+                    s_rel_drop = (
+                        (prev_obj - cur_obj) / max(abs(prev_obj), 1.0)
+                        if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
+                        else 0.0
+                    )
+                    if s_rel_drop < 0.005 and cur_s_q >= 0.98 * best_tail_peak_q:
+                        micro_stall_streak += 1
+                    else:
+                        best_tail_peak_q = min(best_tail_peak_q, cur_s_q)
                 removed.append(worst)
                 need_slice_finalize = True
                 result = trial_result
