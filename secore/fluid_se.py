@@ -57,6 +57,7 @@ from secore.se_math import (
     CholmodAAtNormalEquationPlan,
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
+    build_equilibrated_superlu_factor,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
@@ -5561,6 +5562,14 @@ class FluidStateEstimator:
                 base_g = result.gain if result.gain is not None else (H_csr.T @ (diags(weights) @ H_csr)).tocsr()
                 D_s = diags(state_scales, format="csc")
                 gain_pu = (D_s @ base_g.tocsc() @ D_s).tocsr()
+            # 无 CHOLMOD/PARDISO 且无缓存线性因子时（BDR 中间限步/Huber 轮次），构建对称 Jacobi 均衡 SuperLU 因子，
+            # 同时供精确杠杆率与一步条件后验去相关复用，避免跨量纲病态增益（对角跨度可达 1e26）分解奇异导致杠杆率整体失效。
+            self._last_bdr_equil_factor = None
+            if cached_lin_fac is None and cached_fac is None and gain_pu is not None and self.state_count > 256:
+                eq_fac = build_equilibrated_superlu_factor(gain_pu.tocsc())
+                if eq_fac is not None:
+                    cached_lin_fac = eq_fac
+                    self._last_bdr_equil_factor = (id(result), eq_fac)
             try:
                 leverage = measurement_leverage_for_bad_data(
                     H_pu,
@@ -6036,7 +6045,14 @@ class FluidStateEstimator:
                         if rt_f > float(threshold_value)
                         else raw_f_norm
                     )
-                    if extreme_only and eff_f_norm < cur_fluid_ext_floor:
+                    # 标定空间一致性：已按行异方差/有界支撑标定的残差 eff = tau * (norm / row_thr) 已扣除噪声膨胀，
+                    # 不得再与按全局原始残差尺度估计的极端门槛比较（否则噪声膨胀被双重计入，整类势变量粗差被永久屏蔽）
+                    floor_f_use = (
+                        min(cur_fluid_ext_floor, ext_norm_floor)
+                        if rt_f > float(threshold_value)
+                        else cur_fluid_ext_floor
+                    )
+                    if extreme_only and eff_f_norm < floor_f_use:
                         is_f_pot_hit = (
                             (not severe_burst_only_f)
                             and f_grp_pre is not None
@@ -6056,6 +6072,10 @@ class FluidStateEstimator:
                     f_lin_c = getattr(self, "_last_linear_factor", None) if res is self.result else f_fac_c
                     if f_lin_c is None:
                         f_lin_c = f_fac_c
+                    if f_lin_c is None:
+                        eq_pair_f = getattr(self, "_last_bdr_equil_factor", None)
+                        if isinstance(eq_pair_f, tuple) and len(eq_pair_f) == 2 and eq_pair_f[0] == id(res):
+                            f_lin_c = eq_pair_f[1]
                     if f_lin_c is not None:
                         f_scales = getattr(res, "_state_base_scales", None)
                         if f_scales is None or np.asarray(f_scales).size != int(res.H.shape[1]):

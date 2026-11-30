@@ -6774,7 +6774,9 @@ class HybridStateEstimator:
                         if row_t_me > float(threshold)
                         else raw_item_norm
                     )
-                    if extreme_only_me and eff_item_norm < cur_me_ext_floor:
+                    if extreme_only_me and eff_item_norm < (
+                        min(cur_me_ext_floor, ext_norm_floor) if row_t_me > float(threshold) else cur_me_ext_floor
+                    ):
                         is_bounded_pot_hit = (
                             (not severe_burst_only_me)
                             and me_grp_vec_cur is not None
@@ -17893,7 +17895,8 @@ class HybridStateEstimator:
                         else float(threshold)
                     )
                     eff_rn_h = rn_h * (float(threshold) / rt_h) if rt_h > float(threshold) else rn_h
-                    if eff_rn_h >= cur_hyb_ext_floor:
+                    floor_h_use = min(cur_hyb_ext_floor, ext_norm_floor) if rt_h > float(threshold) else cur_hyb_ext_floor
+                    if eff_rn_h >= floor_h_use:
                         return True
                     return bool(
                         (not severe_burst_only_hyb)

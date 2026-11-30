@@ -14107,7 +14107,8 @@ class ACStateEstimator:
                         else float(threshold)
                     )
                     eff_rn_a = rn_a * (float(threshold) / rt_a) if rt_a > float(threshold) else rn_a
-                    if eff_rn_a >= cur_ext_floor:
+                    floor_a_use = min(cur_ext_floor, ext_norm_floor) if rt_a > float(threshold) else cur_ext_floor
+                    if eff_rn_a >= floor_a_use:
                         return True
                     return bool(
                         (not severe_burst_only)

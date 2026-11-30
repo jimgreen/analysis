@@ -16,6 +16,7 @@ from scipy.linalg.lapack import dtrtri as DTRTRI
 from scipy.sparse import coo_matrix as SP_COO_MATRIX
 from scipy.sparse import csc_matrix as SP_CSC_MATRIX
 from scipy.sparse import csr_matrix as SP_CSR_MATRIX
+from scipy.sparse import diags as SP_DIAGS
 from scipy.sparse import eye as SP_EYE
 from scipy.sparse import hstack as SP_HSTACK
 from scipy.sparse import issparse as SP_ISSPARSE
@@ -3052,6 +3053,36 @@ def inverse_gain_for_bad_data(gain: np.ndarray, dense_state_limit: int = 5000):
         return np.linalg.pinv(gain)
 
 
+def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
+    """对称 Jacobi 均衡后构建 SuperLU 因子，返回可直接求解原增益系统 ``G x = b`` 的适配器。
+
+    数学原理：令 ``S = diag(G)^{-1/2}``，则 ``G_tilde = S G S`` 单位对角、条件数显著降低，且
+    ``G^{-1} = S G_tilde^{-1} S`` 严格成立。跨物理量纲多能/流体增益对角跨度可达 ``1e26``，
+    直接分解会因消元相消报 "exactly singular"；均衡后仍奇异时追加相对岭正则 ``ridge_rel * I`` 重试。
+    """
+    if gain_csc is None or not is_sparse_matrix(gain_csc):
+        return None
+    G = gain_csc if getattr(gain_csc, "format", None) == "csc" else gain_csc.tocsc()
+    n = int(G.shape[0])
+    if n == 0 or int(G.shape[1]) != n:
+        return None
+    diag_g = np.asarray(G.diagonal(), dtype=np.float64)
+    pos_d = diag_g[np.isfinite(diag_g) & (diag_g > 0.0)]
+    floor_d = float(np.min(pos_d)) * 1.0e-12 if pos_d.size else 1.0
+    s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > floor_d), diag_g, max(floor_d, 1.0e-300)))
+    S = SP_DIAGS(s_vec, format="csc")
+    G_eq = (S @ G @ S).tocsc()
+    for ridge in (0.0, float(ridge_rel), 1.0e3 * float(ridge_rel)):
+        G_try = G_eq if ridge == 0.0 else (G_eq + SP_DIAGS(np.full(n, ridge), format="csc")).tocsc()
+        for kw_lu in ({"diag_pivot_thresh": 0.0, "permc_spec": "MMD_AT_PLUS_A"}, {}):
+            try:
+                lu_obj = SP_SPLU(G_try, **kw_lu)
+                return _SuperLUFactorAdapter(lu_obj, n, sym_scale=s_vec)
+            except Exception:
+                continue
+    return None
+
+
 def _estimate_leverage_hybrid_superlu(
     H,
     gain,
@@ -3112,17 +3143,9 @@ def _estimate_leverage_hybrid_superlu(
         gain_csc = gain if getattr(gain, "format", None) == "csc" else gain.tocsc()
         if _is_strictly_lower_csc(gain_csc):
             gain_csc = full_normal_equation_from_lower(gain_csc)
-        lu_obj = None
-        try:
-            lu_obj = SP_SPLU(gain_csc, diag_pivot_thresh=0.0, permc_spec="MMD_AT_PLUS_A")
-        except Exception:
-            try:
-                lu_obj = SP_SPLU(gain_csc)
-            except Exception:
-                lu_obj = None
-        if lu_obj is None:
+        fac = build_equilibrated_superlu_factor(gain_csc)
+        if fac is None:
             return None
-        fac = _SuperLUFactorAdapter(lu_obj, n)
 
     try:
         q = max(16, int(n_projections))
@@ -6656,18 +6679,26 @@ def cholmod_lower_csc_available() -> bool:
 
 
 class _SuperLUFactorAdapter:
-    """将 SciPy SuperLU 稀疏分解对象封装为支持单/多右端批量回代的通用可调用因子。"""
+    """将 SciPy SuperLU 稀疏分解对象封装为支持单/多右端批量回代的通用可调用因子。
+
+    若提供对称 Jacobi 均衡向量 ``sym_scale = diag(G)^{-1/2}``，则内部分解的是均衡矩阵
+    ``G_tilde = S G S``，回代时按 ``G^{-1} b = S G_tilde^{-1} (S b)`` 严格还原原系统解。
+    """
 
     is_superlu_factor: bool = True
     is_woodbury_solver: bool = False
     is_mkl_pardiso_factor: bool = False
 
-    def __init__(self, lu_obj, n_state: int):
+    def __init__(self, lu_obj, n_state: int, sym_scale: Optional[np.ndarray] = None):
         self._lu = lu_obj
         self.shape = (int(n_state), int(n_state))
+        self._sym_scale = (
+            np.asarray(sym_scale, dtype=np.float64).ravel()
+            if (sym_scale is not None and int(np.asarray(sym_scale).size) == int(n_state))
+            else None
+        )
 
-    def solve(self, rhs: np.ndarray) -> np.ndarray:
-        arr = np.asarray(rhs, dtype=np.float64)
+    def _raw_solve(self, arr: np.ndarray) -> np.ndarray:
         if arr.ndim == 2:
             arr_f = arr if arr.flags.f_contiguous else np.asfortranarray(arr)
             try:
@@ -6675,9 +6706,18 @@ class _SuperLUFactorAdapter:
             except Exception:
                 out = np.empty_like(arr, dtype=np.float64)
                 for col_i in range(arr.shape[1]):
-                    out[:, col_i] = np.asarray(self._lu.solve(arr[:, col_i]), dtype=np.float64)
+                    out[:, col_i] = np.asarray(self._lu.solve(np.ascontiguousarray(arr[:, col_i])), dtype=np.float64)
                 return out
         return np.asarray(self._lu.solve(arr), dtype=np.float64)
+
+    def solve(self, rhs: np.ndarray) -> np.ndarray:
+        arr = np.asarray(rhs, dtype=np.float64)
+        sc = self._sym_scale
+        if sc is None:
+            return self._raw_solve(arr)
+        if arr.ndim == 2:
+            return sc[:, None] * self._raw_solve(sc[:, None] * arr)
+        return sc * self._raw_solve(sc * arr)
 
     def __call__(self, rhs: np.ndarray) -> np.ndarray:
         return self.solve(rhs)
