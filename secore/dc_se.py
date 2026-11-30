@@ -130,7 +130,9 @@ from secore.se_math import (
     compute_robust_outlier_norm_floor,
     decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
+    estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
+    filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
     is_critical_leverage_row,
     is_sparse_matrix,
@@ -140,10 +142,12 @@ from secore.se_math import (
     measurement_leverage_for_bad_data,
     observability_rank_details,
     observability_weak_direction,
+    partition_single_degree_critical_rows,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
     screen_initial_bad_data_fast,
+    select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     solve_box_pinned_normal_equations,
@@ -8058,6 +8062,11 @@ class DCStateEstimator:
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
         )
         z_vals_dc = np.asarray(measurement_table.value, dtype=np.float64)
+        jac_norms_dc: Optional[np.ndarray] = None
+        if result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == normalized.size:
+            H_id_dc = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+            if H_id_dc.nnz > 0:
+                jac_norms_dc = np.sqrt(np.asarray(H_id_dc.power(2).sum(axis=1)).ravel())
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
@@ -8071,6 +8080,9 @@ class DCStateEstimator:
             z_values=z_vals_dc,
             z_est=result.z_est,
             leverage=leverage,
+            jacobian_row_norms=jac_norms_dc,
+            bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
             min_bucket_size=12 if elec_group_ids is not None else 30,
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
@@ -8259,8 +8271,12 @@ class DCStateEstimator:
         verbose: bool = False,
     ) -> Tuple[EstimateResult, List[BadDataItem]]:
         prev_acc = getattr(self, "_bdr_iter_accum", None)
+        prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
+        prev_upd = getattr(self, "_bdr_update_scale_memory", False)
         acc = [0, 0]
         self._bdr_iter_accum = acc
+        self._bdr_bucket_scale_memory = {}
+        self._bdr_update_scale_memory = False
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -8274,6 +8290,8 @@ class DCStateEstimator:
             return res_out, rem_out
         finally:
             self._bdr_iter_accum = prev_acc
+            self._bdr_bucket_scale_memory = prev_mem
+            self._bdr_update_scale_memory = prev_upd
 
     def _bad_data_protected_mask(self, table: MeasurementTable) -> np.ndarray:
         """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
@@ -8329,29 +8347,55 @@ class DCStateEstimator:
             return None
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
+            nonlocal cur_row_thr
             if cur_row_thr is not None:
                 return cur_row_thr
             if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
                 return None
-            lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            fast_lev_dc = estimate_fast_jacobi_leverage(res_obj.H, w_cur, active_mask=act_cur)
+            if fast_lev_dc is not None and fast_lev_dc.size == n_base:
+                fast_norm_dc, fast_crit_dc = compute_normalized_residuals_for_bad_data(
+                    np.asarray(res_obj.residual, dtype=np.float64),
+                    w_cur,
+                    fast_lev_dc,
+                    is_pseudo=base_is_pseudo,
+                )
+            else:
+                fast_norm_dc = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+                fast_crit_dc = None
+            n_eff_fast_dc = int(
+                np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0) & (~fast_crit_dc if fast_crit_dc is not None else True))
+            )
             z_vals_fast_dc = (
                 (res_obj.z_est + res_obj.residual)
                 if (res_obj.z_est is not None and res_obj.z_est.size == n_base)
                 else None
             )
+            jac_norms_fast_dc: Optional[np.ndarray] = None
+            if res_obj.H is not None and is_sparse_matrix(res_obj.H) and int(res_obj.H.shape[0]) == n_base:
+                H_fast_dc = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
+                if H_fast_dc.nnz > 0:
+                    jac_norms_fast_dc = np.sqrt(np.asarray(H_fast_dc.power(2).sum(axis=1)).ravel())
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
-                int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
-                normalized=lb_vec,
+                n_eff_fast_dc if n_eff_fast_dc > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
+                normalized=fast_norm_dc,
                 weights=w_cur,
                 residual=res_obj.residual,
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
+                critical_mask=fast_crit_dc,
                 group_ids=base_elec_groups,
                 z_values=z_vals_fast_dc,
                 z_est=res_obj.z_est,
+                leverage=fast_lev_dc,
+                jacobian_row_norms=jac_norms_fast_dc,
+                bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
                 min_bucket_size=12 if base_elec_groups is not None else 30,
             )
+            if r_thr is not None:
+                cur_row_thr = r_thr
             return r_thr
 
         def _filter_fast_bad_items(
@@ -9570,6 +9614,70 @@ class DCStateEstimator:
                     and active_mask[int(getattr(item, "row_pos", -1))]
                     and not _is_critical_leverage_row(int(getattr(item, "row_pos", -1)))
                 ]
+                if cur_H_csr is not None and cur_col_degrees is not None and valid_cands:
+                    usable_dc_p, single_deg_dc_p = partition_single_degree_critical_rows(
+                        cur_H_csr,
+                        [int(it.row_pos) for it in valid_cands],
+                        cur_col_degrees,
+                    )
+                    if single_deg_dc_p:
+                        sd_rows_dc = [int(valid_cands[sp_i].row_pos) for sp_i in single_deg_dc_p]
+                        us_rows_dc = [int(valid_cands[up_i].row_pos) for up_i in usable_dc_p]
+                        for sp_i in single_deg_dc_p:
+                            m_sp = valid_cands[sp_i].measurement
+                            protected_keys.add((int(m_sp.idx), str(m_sp.name)))
+                        if not usable_dc_p:
+                            norm_vec_dc = np.zeros(n_base, dtype=np.float64)
+                            for it_c in valid_cands:
+                                rp_c = int(it_c.row_pos)
+                                if 0 <= rp_c < n_base:
+                                    norm_vec_dc[rp_c] = float(it_c.normalized_residual)
+                            re_dc = select_dominant_critical_outliers_for_reanchor(
+                                cur_H_csr,
+                                sd_rows_dc,
+                                us_rows_dc,
+                                norm_vec_dc,
+                                masked_weights,
+                                threshold,
+                                row_thresholds=cur_row_thr,
+                                protected_mask=base_is_pseudo,
+                            )
+                            if re_dc:
+                                prev_dc_obj = float(result.objective) if np.isfinite(result.objective) else np.inf
+                                prev_dc_w = [(rc_i, float(masked_weights[rc_i]), float(effective_base_weights[rc_i])) for rc_i, _ in re_dc]
+                                for rc_i, nw_i in re_dc:
+                                    masked_weights[rc_i] = nw_i
+                                    effective_base_weights[rc_i] = nw_i
+                                re_x0_d, _ = _warm_start_x0(result, x0)
+                                re_res_dc = self.estimate(
+                                    base_plan_tables,
+                                    x0=re_x0_d,
+                                    verbose=verbose,
+                                    _defer_observability=True,
+                                    _weight_override=masked_weights,
+                                    _value_override=masked_values,
+                                    _shared_aat_solver=shared_aat_solver,
+                                    _shared_aat_plan=shared_aat_plan,
+                                    _skip_terminal_alm=True,
+                                    _max_iter_cap=min(int(self.max_iter), 20),
+                                )
+                                if np.isfinite(re_res_dc.objective) and (
+                                    not np.isfinite(prev_dc_obj) or re_res_dc.objective < 0.80 * prev_dc_obj
+                                ):
+                                    result = re_res_dc
+                                    need_slice_finalize = True
+                                    fac_p_d = getattr(self, "_last_estimate_cholmod_factor", None)
+                                    cur_factor = fac_p_d[1] if (isinstance(fac_p_d, tuple) and len(fac_p_d) == 2 and fac_p_d[0] == id(result)) else None
+                                    cur_leverage = None
+                                    _reset_anchor(result, cur_factor, None)
+                                    bad_items = []
+                                    normalized = None
+                                    full_normalized_valid = False
+                                    continue
+                                for rc_i, ow_m, ow_e in prev_dc_w:
+                                    masked_weights[rc_i] = ow_m
+                                    effective_base_weights[rc_i] = ow_e
+                    valid_cands = [valid_cands[up_i] for up_i in usable_dc_p]
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
                     batch_min_norm = float(threshold)
@@ -9611,6 +9719,18 @@ class DCStateEstimator:
                             cur_col_degrees,
                         )
                         batch_local = [batch_local[p] for p in safe_pos]
+                    if len(batch_local) >= 2 and cur_H_csr is not None:
+                        rank_safe_d, perm_crit_d = filter_batch_preserving_structural_rank(
+                            cur_H_csr,
+                            active_mask,
+                            masked_weights,
+                            [int(valid_cands[i].row_pos) for i in batch_local],
+                            baseline_col_deg=cur_col_degrees,
+                        )
+                        for pc_i in perm_crit_d:
+                            m_pc = valid_cands[batch_local[pc_i]].measurement
+                            protected_keys.add((int(m_pc.idx), str(m_pc.name)))
+                        batch_local = [batch_local[ps_i] for ps_i in rank_safe_d]
                     if len(batch_local) >= 2 and (int(np.count_nonzero(active_mask)) - len(batch_local)) >= self.n_state:
                         orig_batch_items = [valid_cands[i] for i in batch_local]
                         trial_batch_items = orig_batch_items

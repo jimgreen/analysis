@@ -68,8 +68,10 @@ from secore.se_math import (
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     measurement_leverage_for_bad_data,
+    partition_single_degree_critical_rows,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
+    select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
@@ -2588,7 +2590,7 @@ class FluidStateEstimator:
 
     @staticmethod
     def _rank(H: csr_matrix) -> int:
-        if H.shape[1] == 0:
+        if H.shape[0] == 0 or H.shape[1] == 0 or int(getattr(H, "nnz", 1)) == 0:
             return 0
         if max(H.shape) <= 300:
             return int(np.linalg.matrix_rank(H.toarray()))
@@ -5447,6 +5449,16 @@ class FluidStateEstimator:
             if (table is not None and int(table.value.size) == n_meas)
             else (result.z_est + result.residual if (result.z_est is not None and result.residual is not None) else None)
         )
+        jac_row_norms_f: Optional[np.ndarray] = None
+        if result.H is not None and hasattr(result.H, "tocsr") and int(result.H.shape[0]) == n_meas:
+            f_sc_id = getattr(result, "_state_base_scales", None)
+            if f_sc_id is None or np.asarray(f_sc_id).size != int(result.H.shape[1]):
+                f_sc_id = self.state_base_scales()
+            H_id_csr = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+            if H_id_csr.nnz > 0:
+                H_id_pu = H_id_csr.copy()
+                H_id_pu.data = H_id_csr.data * np.asarray(f_sc_id, dtype=np.float64)[H_id_csr.indices]
+                jac_row_norms_f = np.sqrt(np.asarray(H_id_pu.power(2).sum(axis=1)).ravel())
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             threshold_value,
             n_eff if n_eff > 0 else int(np.count_nonzero(weights > 0.0)),
@@ -5460,6 +5472,7 @@ class FluidStateEstimator:
             z_values=z_vals_f_id,
             z_est=result.z_est,
             leverage=leverage,
+            jacobian_row_norms=jac_row_norms_f,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False)),
             min_bucket_size=8,
@@ -5685,6 +5698,8 @@ class FluidStateEstimator:
             col_degrees: Optional[np.ndarray] = None
             cur_struct_rank: Optional[int] = None
             row_to_item: Dict[int, BadDataItem] = {}
+            structural_crit_rows_set: set = set()
+            reanchored_crit_rows_set: set = set()
             consecutive_rejected_rounds = 0
             unlocked_full_solve = False
             fluid_round_idx = 0
@@ -5693,6 +5708,82 @@ class FluidStateEstimator:
                 if (max_remove is None and self.params.max_remove is None)
                 else 0
             )
+
+            def _try_reanchor_fluid_critical_outliers(usable_cands: Sequence[int]) -> bool:
+                """对不可硬删但经 1-hop 局部主导性认证为源头强粗差的拟阵临界行执行保秩软重锚，阻断邻域涂抹雪崩。"""
+                nonlocal cur_weight, res, need_identify, unconverged_streak, unconverged_total_rounds, consecutive_rejected_rounds
+                if not structural_crit_rows_set or res.H is None or norm_res.size != cur_weight.size:
+                    return False
+                re_pairs = select_dominant_critical_outliers_for_reanchor(
+                    res.H,
+                    sorted(structural_crit_rows_set),
+                    usable_cands,
+                    norm_res,
+                    cur_weight,
+                    threshold_value,
+                    row_thresholds=getattr(self, "_last_fluid_per_row_thr", None),
+                    protected_mask=is_protected,
+                    already_reanchored=reanchored_crit_rows_set,
+                )
+                if not re_pairs:
+                    return False
+                w_re = cur_weight.copy()
+                for rc_i, nw_i in re_pairs:
+                    w_re[rc_i] = nw_i
+                re_cap = min(int(self.max_iter), 24) if self.state_count >= 500 else None
+                re_res = self.estimate(
+                    x0=res.x,
+                    observability=obs,
+                    _weight_override=w_re,
+                    _hint_lm_damping=float(getattr(res, "_final_lm_damping", 0.0)),
+                    _max_iter_cap=re_cap,
+                    _skip_terminal_alm=True,
+                    _allow_bdr_inexact_stop=True,
+                )
+                if (not re_res.converged and not bool(getattr(re_res, "_iter_capped", False))) and self.state_count < 5000:
+                    re_flat = self.estimate(
+                        x0=self.initial_state(flat_start=True),
+                        observability=obs,
+                        _weight_override=w_re,
+                        _hint_lm_damping=0.0,
+                        _max_iter_cap=re_cap,
+                        _skip_terminal_alm=True,
+                        _allow_bdr_inexact_stop=True,
+                    )
+                    if re_flat.converged or (
+                        np.isfinite(re_flat.objective)
+                        and (not np.isfinite(re_res.objective) or re_flat.objective < re_res.objective)
+                    ):
+                        re_res = re_flat
+                prev_f_obj = float(res.objective) if np.isfinite(res.objective) else np.inf
+                if (
+                    not np.isfinite(re_res.objective)
+                    or re_res.x is None
+                    or not np.all(np.isfinite(re_res.x))
+                    or (np.isfinite(prev_f_obj) and re_res.objective >= 0.80 * prev_f_obj)
+                ):
+                    for rc_i, _ in re_pairs:
+                        reanchored_crit_rows_set.add(rc_i)
+                    return False
+                if self.n_potential > 0:
+                    pw_r = max(float(self.network.potential_power), 1e-12)
+                    p_prev_r = np.maximum(res.x[: self.n_potential], 1e-12) ** (1.0 / pw_r)
+                    p_new_r = np.maximum(re_res.x[: self.n_potential], 1e-12) ** (1.0 / pw_r)
+                    med_prev_r = float(np.median(p_prev_r))
+                    med_new_r = float(np.median(p_new_r))
+                    if med_prev_r > 1e-3 and (med_new_r < 0.08 * med_prev_r or float(np.percentile(p_new_r, 90)) > 20.0 * max(float(np.percentile(p_prev_r, 90)), med_prev_r, 1.0)):
+                        for rc_i, _ in re_pairs:
+                            reanchored_crit_rows_set.add(rc_i)
+                        return False
+                for rc_i, _ in re_pairs:
+                    reanchored_crit_rows_set.add(rc_i)
+                cur_weight = w_re
+                res = re_res
+                if res.converged or bool(getattr(res, "_iter_capped", False)):
+                    unconverged_streak = 0
+                consecutive_rejected_rounds = 0
+                need_identify = True
+                return True
             while len(removed_items) < burst_total_cap:
                 fluid_round_idx += 1
                 if need_identify:
@@ -5777,6 +5868,24 @@ class FluidStateEstimator:
                         if dec_r_f.size > 0:
                             cand_rows = [int(r) for r in dec_r_f.tolist()]
                             cand_norms = [float(v) for v in dec_n_f.tolist()]
+                # 前置剥离单度支撑临界行：防止不可删巨型粗差长期霸占队首扭曲批次分位门限，并对确认的源头临界强粗差先行保秩软重锚
+                if res.H is not None and col_degrees is not None and cand_rows:
+                    usable_f_p, single_deg_f_p = partition_single_degree_critical_rows(
+                        res.H,
+                        cand_rows,
+                        col_degrees,
+                    )
+                    if single_deg_f_p:
+                        for sp_i in single_deg_f_p:
+                            r_sd = int(cand_rows[sp_i])
+                            blocked_rows_set.add(r_sd)
+                            structural_crit_rows_set.add(r_sd)
+                        cand_rows = [cand_rows[up_i] for up_i in usable_f_p]
+                        cand_norms = [cand_norms[up_i] for up_i in usable_f_p]
+                if not cand_rows:
+                    if (structural_crit_rows_set - reanchored_crit_rows_set) and _try_reanchor_fluid_critical_outliers([]):
+                        continue
+                    break
                 f_row_thr_cur = getattr(self, "_last_fluid_per_row_thr", None)
                 if f_row_thr_cur is not None and f_row_thr_cur.size == norm_res.size:
                     cand_f_ratios = [
@@ -5844,14 +5953,22 @@ class FluidStateEstimator:
                 selected = [cand_rows[k] for k in selected_pos] if selected_pos else [cand_rows[0]]
 
                 # 严格保护状态列覆盖可观测性：不得把任意状态变量的全部支撑量测删空
-                safe_local, _skipped = filter_batch_preserving_column_coverage(res.H, selected, col_degrees)
+                safe_local, skipped_cov_f = filter_batch_preserving_column_coverage(res.H, selected, col_degrees)
+                for sk_i in skipped_cov_f:
+                    structural_crit_rows_set.add(int(selected[sk_i]))
                 safe_rows = [selected[k] for k in safe_local]
                 if not safe_rows:
                     probe_cands = cand_rows[: min(len(cand_rows), 20)]
-                    probe_local, _ = filter_batch_preserving_column_coverage(res.H, probe_cands, col_degrees)
+                    probe_local, probe_sk_f = filter_batch_preserving_column_coverage(res.H, probe_cands, col_degrees)
+                    for psk_i in probe_sk_f:
+                        r_psk = int(probe_cands[psk_i])
+                        blocked_rows_set.add(r_psk)
+                        structural_crit_rows_set.add(r_psk)
                     if probe_local:
                         safe_rows = [probe_cands[probe_local[0]]]
                 if not safe_rows:
+                    if _try_reanchor_fluid_critical_outliers([]):
+                        continue
                     break
 
                 # 横截拟阵基保持批量满秩前置筛选：单次最大匹配精准剥离临界桥测点，消除大尺度热网重复全图匹配
@@ -5866,9 +5983,13 @@ class FluidStateEstimator:
                         baseline_col_deg=col_degrees,
                     )
                     for pc_f in perm_crit_f:
-                        blocked_rows_set.add(int(trial_rows[pc_f]))
+                        r_pcf = int(trial_rows[pc_f])
+                        blocked_rows_set.add(r_pcf)
+                        structural_crit_rows_set.add(r_pcf)
                     trial_rows = [trial_rows[ps_f] for ps_f in rank_safe_f]
                     if not trial_rows:
+                        if _try_reanchor_fluid_critical_outliers([]):
+                            continue
                         consecutive_rejected_rounds += 1
                         if len(blocked_rows_set) >= 16 or consecutive_rejected_rounds >= 3:
                             break
@@ -6088,14 +6209,14 @@ class FluidStateEstimator:
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:
                     break
 
-            fin_f_cap = min(int(self.max_iter), 80) if self.state_count >= 5000 else None
+            # 终轮精确求解严格服从用户指定的单轮迭代次数上限 self.max_iter（默认 200 次），不设人为硬截断
             if getattr(res, "_iter_capped", False) or (not res.converged and self.state_count >= 500):
                 final_f_res = self.estimate(
                     x0=res.x,
                     observability=obs,
                     _weight_override=cur_weight,
                     _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
-                    _max_iter_cap=fin_f_cap,
+                    _max_iter_cap=None,
                     _skip_terminal_alm=False,
                 )
                 if not final_f_res.converged:
@@ -6104,7 +6225,7 @@ class FluidStateEstimator:
                         observability=obs,
                         _weight_override=cur_weight,
                         _hint_lm_damping=0.0,
-                        _max_iter_cap=fin_f_cap,
+                        _max_iter_cap=None,
                         _skip_terminal_alm=False,
                     )
                     if flat_f_res.converged or (

@@ -172,6 +172,7 @@ from secore.se_math import (
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
     screen_initial_bad_data_fast,
+    select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     solve_box_pinned_normal_equations,
@@ -10576,6 +10577,7 @@ class ACStateEstimator:
         lm_guard_streak = 0
         frozen_fail_count = 0
         noise_floor_streak = 0
+        limit_cycle_streak = 0
         normal_operand = None
         gain = None
         prev_accepted_dx: Optional[np.ndarray] = None
@@ -11715,6 +11717,18 @@ class ACStateEstimator:
                         break
                 else:
                     noise_floor_streak = 0
+                    if (
+                        iteration >= 36
+                        and rel_obj_chg <= 2.0e-4
+                        and va_prev_rms_correction <= 2.5e-2
+                        and va_max_correction > 5.0e-3
+                    ):
+                        limit_cycle_streak += 1
+                        if limit_cycle_streak >= 8:
+                            # 纯二次 WLS 受残余高曲率离群点牵制陷入局部双周期极限环，退出交由外层 Huber 割线凸化镇定
+                            break
+                    else:
+                        limit_cycle_streak = 0
 
             coarse_v_healthy = True
             if v_cols_box.size > 0:
@@ -12380,6 +12394,11 @@ class ACStateEstimator:
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
         )
         z_vals_ac = np.asarray(measurement_table.value, dtype=np.float64)
+        jac_norms_ac: Optional[np.ndarray] = None
+        if result.H is not None and issparse(result.H) and int(result.H.shape[0]) == normalized.size:
+            H_id_ac = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+            if H_id_ac.nnz > 0:
+                jac_norms_ac = np.sqrt(np.asarray(H_id_ac.power(2).sum(axis=1)).ravel())
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
@@ -12393,6 +12412,7 @@ class ACStateEstimator:
             z_values=z_vals_ac,
             z_est=result.z_est,
             leverage=leverage,
+            jacobian_row_norms=jac_norms_ac,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
             min_bucket_size=12 if elec_group_ids is not None else 30,
@@ -12682,6 +12702,11 @@ class ACStateEstimator:
                 if (res_obj.z_est is not None and res_obj.z_est.size == n_base)
                 else None
             )
+            jac_norms_fast_ac: Optional[np.ndarray] = None
+            if res_obj.H is not None and issparse(res_obj.H) and int(res_obj.H.shape[0]) == n_base:
+                H_fast_ac = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
+                if H_fast_ac.nnz > 0:
+                    jac_norms_fast_ac = np.sqrt(np.asarray(H_fast_ac.power(2).sum(axis=1)).ravel())
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
                 n_eff_fast_ac if n_eff_fast_ac > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
@@ -12695,6 +12720,7 @@ class ACStateEstimator:
                 z_values=z_vals_fast_ac,
                 z_est=res_obj.z_est,
                 leverage=fast_lev_ac,
+                jacobian_row_norms=jac_norms_fast_ac,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
                 min_bucket_size=12 if base_elec_groups is not None else 30,
@@ -13074,11 +13100,10 @@ class ACStateEstimator:
             return cur_factor is not None
 
         def _ensure_exact_result(iter_cap: Optional[int] = None) -> bool:
-            """若当前解来自前期粗收敛早停或中间批删步数截断，则立即按原 tol 严格精算，确保终轮零精度损失。"""
+            """若当前解来自前期粗收敛早停或中间批删步数截断，则立即按原 tol 与用户指定 max_iter 严格精算，确保终轮零精度损失。"""
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
             if not (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)):
                 return False
-            _fin_cap = iter_cap if iter_cap is not None else (80 if 80 < int(self.max_iter) else None)
             refined = self.estimate(
                 base_plan_tables,
                 x0=result.x,
@@ -13088,7 +13113,7 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=_fin_cap,
+                _max_iter_cap=iter_cap,
             )
             result = refined
             cur_factor = _extract_ac_factor(result)
@@ -14061,6 +14086,7 @@ class ACStateEstimator:
                                 state_delta_inf=anc_delta_inf,
                                 state_delta_vec=anc_delta_vec,
                                 active_mask=active_mask,
+                                row_thresholds=fast_r_thr,
                                 keep_shape=True,
                                 allow_fast_final_verify=fast_final_verify,
                             )
@@ -14228,9 +14254,63 @@ class ACStateEstimator:
                         [int(it.row_pos) for it in valid_cands],
                         cur_col_degrees,
                     )
-                    for sp_i in single_deg_ac_p:
-                        m_sp = valid_cands[sp_i].measurement
-                        protected_keys.add((int(m_sp.idx), str(m_sp.name)))
+                    if single_deg_ac_p:
+                        sd_rows_ac = [int(valid_cands[sp_i].row_pos) for sp_i in single_deg_ac_p]
+                        us_rows_ac = [int(valid_cands[up_i].row_pos) for up_i in usable_ac_p]
+                        for sp_i in single_deg_ac_p:
+                            m_sp = valid_cands[sp_i].measurement
+                            protected_keys.add((int(m_sp.idx), str(m_sp.name)))
+                        if not usable_ac_p:
+                            norm_vec_ac = np.zeros(n_base, dtype=np.float64)
+                            for it_c in valid_cands:
+                                rp_c = int(it_c.row_pos)
+                                if 0 <= rp_c < n_base:
+                                    norm_vec_ac[rp_c] = float(it_c.normalized_residual)
+                            re_ac = select_dominant_critical_outliers_for_reanchor(
+                                cur_H_csr,
+                                sd_rows_ac,
+                                us_rows_ac,
+                                norm_vec_ac,
+                                masked_weights,
+                                threshold,
+                                row_thresholds=cur_row_thr,
+                                protected_mask=base_is_pseudo,
+                            )
+                            if re_ac:
+                                prev_ac_obj = float(result.objective) if np.isfinite(result.objective) else np.inf
+                                prev_ac_w = [(rc_i, float(masked_weights[rc_i]), float(effective_base_weights[rc_i])) for rc_i, _ in re_ac]
+                                for rc_i, nw_i in re_ac:
+                                    masked_weights[rc_i] = nw_i
+                                    effective_base_weights[rc_i] = nw_i
+                                re_x0, _ = _warm_start_x0(result, x0)
+                                re_res_ac = self.estimate(
+                                    base_plan_tables,
+                                    x0=re_x0,
+                                    verbose=verbose,
+                                    _defer_observability=True,
+                                    _weight_override=masked_weights,
+                                    _value_override=masked_values,
+                                    _shared_aat_solver=shared_aat_solver,
+                                    _shared_aat_plan=shared_aat_plan,
+                                    _skip_terminal_alm=True,
+                                    _max_iter_cap=min(int(self.max_iter), 24),
+                                )
+                                if np.isfinite(re_res_ac.objective) and (
+                                    not np.isfinite(prev_ac_obj) or re_res_ac.objective < 0.80 * prev_ac_obj
+                                ):
+                                    result = re_res_ac
+                                    need_slice_finalize = True
+                                    fac_p_r = getattr(self, "_last_estimate_cholmod_factor", None)
+                                    cur_factor = fac_p_r[1] if (isinstance(fac_p_r, tuple) and len(fac_p_r) == 2 and fac_p_r[0] == id(result)) else None
+                                    cur_leverage = None
+                                    _reset_anchor(result, cur_factor, None)
+                                    bad_items = []
+                                    normalized = None
+                                    full_normalized_valid = False
+                                    continue
+                                for rc_i, ow_m, ow_e in prev_ac_w:
+                                    masked_weights[rc_i] = ow_m
+                                    effective_base_weights[rc_i] = ow_e
                     valid_cands = [valid_cands[up_i] for up_i in usable_ac_p]
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
