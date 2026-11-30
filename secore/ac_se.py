@@ -151,6 +151,7 @@ from secore.se_math import (
     compute_robust_outlier_norm_floor,
     decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
+    estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
@@ -12392,6 +12393,8 @@ class ACStateEstimator:
             z_values=z_vals_ac,
             z_est=result.z_est,
             leverage=leverage,
+            bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
             min_bucket_size=12 if elec_group_ids is not None else 30,
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
@@ -12579,8 +12582,12 @@ class ACStateEstimator:
         verbose: bool = False,
     ) -> Tuple[EstimateResult, List[BadDataItem]]:
         prev_acc = getattr(self, "_bdr_iter_accum", None)
+        prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
+        prev_upd = getattr(self, "_bdr_update_scale_memory", False)
         acc = [0, 0]
         self._bdr_iter_accum = acc
+        self._bdr_bucket_scale_memory = {}
+        self._bdr_update_scale_memory = True
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -12594,6 +12601,8 @@ class ACStateEstimator:
             return res_out, rem_out
         finally:
             self._bdr_iter_accum = prev_acc
+            self._bdr_bucket_scale_memory = prev_mem
+            self._bdr_update_scale_memory = prev_upd
 
     def _bad_data_protected_mask(self, table: MeasurementTable) -> np.ndarray:
         """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
@@ -12649,11 +12658,25 @@ class ACStateEstimator:
             return None
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
+            nonlocal cur_row_thr
             if cur_row_thr is not None:
                 return cur_row_thr
             if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
                 return None
-            lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            fast_lev_ac = estimate_fast_jacobi_leverage(res_obj.H, w_cur, active_mask=act_cur)
+            if fast_lev_ac is not None and fast_lev_ac.size == n_base:
+                fast_norm_ac, fast_crit_ac = compute_normalized_residuals_for_bad_data(
+                    np.asarray(res_obj.residual, dtype=np.float64),
+                    w_cur,
+                    fast_lev_ac,
+                    is_pseudo=base_is_pseudo,
+                )
+            else:
+                fast_norm_ac = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+                fast_crit_ac = None
+            n_eff_fast_ac = int(
+                np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0) & (~fast_crit_ac if fast_crit_ac is not None else True))
+            )
             z_vals_fast_ac = (
                 (res_obj.z_est + res_obj.residual)
                 if (res_obj.z_est is not None and res_obj.z_est.size == n_base)
@@ -12661,17 +12684,23 @@ class ACStateEstimator:
             )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
-                int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0))),
-                normalized=lb_vec,
+                n_eff_fast_ac if n_eff_fast_ac > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
+                normalized=fast_norm_ac,
                 weights=w_cur,
                 residual=res_obj.residual,
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
+                critical_mask=fast_crit_ac,
                 group_ids=base_elec_groups,
                 z_values=z_vals_fast_ac,
                 z_est=res_obj.z_est,
+                leverage=fast_lev_ac,
+                bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
                 min_bucket_size=12 if base_elec_groups is not None else 30,
             )
+            if r_thr is not None:
+                cur_row_thr = r_thr
             return r_thr
 
         def _filter_fast_bad_items(

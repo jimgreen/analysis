@@ -3141,10 +3141,14 @@ def _estimate_leverage_hybrid_superlu(
         raw_est_lev = np.einsum("ij,ij->i", V, V)
         if not np.all(np.isfinite(raw_est_lev)):
             return None
-        # 对未进入精确回代的背景行采用向全局平均杠杆率的收缩估计（上界 0.72），抑制随机投影涨落引发的假阳性
+        # 对未进入精确回代的背景行采用向全局平均杠杆率的收缩估计，并叠加严格 Cauchy-Schwarz 对角主导下界
+        # w_i * H_ii >= max_k (w_i * H_{ik}^2 / G_{kk})，精确识别准临界树枝测点、杜绝伪零残差稀释桶中位数
         avg_h = min(0.60, float(n) / max(float(m), 1.0))
         h_raw_dimless = np.minimum(w_pos * np.maximum(raw_est_lev, 0.0), 0.85)
         h_bg_dimless = np.minimum(0.45 * h_raw_dimless + 0.55 * avg_h, 0.72)
+        mu_dom, _ = _jacobi_diagonal_leverage_bounds(H_csr, w_pos)
+        if mu_dom.size == m:
+            h_bg_dimless = np.maximum(h_bg_dimless, mu_dom)
         est_lev = np.where(w_pos > 0.0, h_bg_dimless / np.maximum(w_pos, 1e-12), 0.0)
 
         if residual is not None:
@@ -3158,8 +3162,11 @@ def _estimate_leverage_hybrid_superlu(
                 real_active = (w_pos > 0.0) & (~prot)
                 cand_parts: List[np.ndarray] = []
 
-                # 通道 1：基线近似归一化残差显著候选行
-                approx_omega = np.maximum(1.0 / np.maximum(w_pos, 1e-12) - est_lev, 1e-12)
+                # 通道 1：平滑收缩近似归一化残差显著候选行（带 gamma=0.02 正则下界防树枝小残差行分母坍缩挤占精确回代名额）
+                _gam_cand = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+                r_diag_c = 1.0 / np.maximum(w_pos, 1e-12)
+                omega_pos_c = np.maximum(r_diag_c - est_lev, 0.0)
+                approx_omega = np.maximum((1.0 - _gam_cand) * omega_pos_c + _gam_cand * r_diag_c, 1e-12)
                 approx_norm = np.where(real_active, np.abs(res_arr) / np.sqrt(approx_omega), 0.0)
                 c1 = np.flatnonzero(approx_norm > 1.8)
                 if c1.size > 256:
@@ -3393,6 +3400,57 @@ def build_electric_measurement_group_ids(
     return groups
 
 
+def _jacobi_diagonal_leverage_bounds(H_csr, w_pos: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """O(nnz) 计算无量纲杠杆率的严格 Cauchy-Schwarz 下界 ``mu_dom`` 与 Jacobi 迹近似 ``h_trace``。
+
+    数学恒等式：对任意对称正定正规矩阵 ``G = H^T W H`` 及任意行 ``i``、列 ``k``，由 Cauchy-Schwarz 不等式恒有
+    ``H_{ik}^2 = (h_i^T e_k)^2 <= (h_i^T G^-1 h_i)(e_k^T G e_k) = H_{ii} * G_{kk}``，即
+    ``w_i * H_{ii} >= max_k (w_i * H_{ik}^2 / G_{kk}) = mu_dom[i]`` 无条件严格成立。
+    """
+    m, n = int(H_csr.shape[0]), int(H_csr.shape[1])
+    if m <= 0 or n <= 0 or int(H_csr.nnz) == 0:
+        z = np.zeros(max(0, m), dtype=np.float64)
+        return z, z.copy()
+    indptr = H_csr.indptr
+    indices = H_csr.indices
+    row_counts = np.diff(indptr)
+    entry_rows = np.repeat(np.arange(m, dtype=np.intp), row_counts)
+    h2 = np.asarray(H_csr.data, dtype=np.float64) ** 2
+    wh2 = w_pos[entry_rows] * h2
+    d_col = np.bincount(indices, weights=wh2, minlength=n).astype(np.float64, copy=False)
+    elem_ratio = wh2 / np.maximum(d_col[indices], 1.0e-30)
+    mu_dom = np.zeros(m, dtype=np.float64)
+    h_trace = np.zeros(m, dtype=np.float64)
+    non_empty = np.flatnonzero(row_counts > 0)
+    if non_empty.size > 0:
+        starts = indptr[non_empty]
+        mu_dom[non_empty] = np.minimum(np.maximum.reduceat(elem_ratio, starts), 0.99999999)
+        h_trace[non_empty] = np.minimum(np.add.reduceat(elem_ratio, starts), 0.99999999)
+    return mu_dom, h_trace
+
+
+def estimate_fast_jacobi_leverage(H, weights: np.ndarray, *, active_mask: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+    """O(nnz) 零分解快速对角杠杆率近似算子，用于快速初筛行阈值校准时的同尺度参考系对齐。"""
+    if H is None or not is_sparse_matrix(H):
+        return None
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    m, n = int(H_csr.shape[0]), int(H_csr.shape[1])
+    w_arr = np.asarray(weights, dtype=np.float64).ravel()
+    if m == 0 or n == 0 or w_arr.size != m:
+        return None
+    w_pos = np.maximum(w_arr, 0.0)
+    if active_mask is not None:
+        a_m = np.asarray(active_mask, dtype=bool).ravel()
+        if a_m.size == m:
+            w_pos = np.where(a_m, w_pos, 0.0)
+    m_act = max(1, int(np.count_nonzero(w_pos > 0.0)))
+    mu_dom, h_trace = _jacobi_diagonal_leverage_bounds(H_csr, w_pos)
+    avg_h = min(0.65, float(n) / float(m_act))
+    h_soft = np.minimum(0.65 * np.minimum(h_trace, 0.92) + 0.35 * avg_h, 0.80)
+    h_dimless = np.maximum(mu_dom, h_soft)
+    return np.where(w_pos > 0.0, h_dimless / np.maximum(w_pos, 1.0e-12), 0.0)
+
+
 def compute_adaptive_bad_threshold(
     base_threshold: float,
     n_effective: int,
@@ -3405,7 +3463,7 @@ def compute_adaptive_bad_threshold(
     critical_mask: Optional[np.ndarray] = None,
     group_ids: Optional[np.ndarray] = None,
     potential_group_ids: Sequence[int] = (
-        1, 3, 4, 11, 21, 23, 24, 31, 33, 34, 41, 43, 44, 51, 53, 54
+        1, 3, 4, 6, 11, 21, 23, 24, 31, 33, 34, 36, 41, 43, 44, 51, 53, 54
     ),
     rate_group_ids: Sequence[int] = (
         2, 5, 12, 22, 25, 32, 35, 42, 45, 52, 55
@@ -3413,6 +3471,8 @@ def compute_adaptive_bad_threshold(
     z_values: Optional[np.ndarray] = None,
     z_est: Optional[np.ndarray] = None,
     leverage: Optional[np.ndarray] = None,
+    bucket_scale_memory: Optional[Dict[int, float]] = None,
+    update_scale_memory: bool = False,
     ref_count: int = 200,
     min_bucket_size: int = 30,
     hetero_weight_ratio: float = 1e3,
@@ -3425,10 +3485,10 @@ def compute_adaptive_bad_threshold(
     2. **规模 FWER 守恒**：当 ``n_effective > ref_count`` 时，按
        ``tau_scale = sqrt(tau_base^2 + 2 * ln(n_effective / ref_count))`` 自动抬高基准阈值，
        消除万~十万节点大网下的多重检验假阳性爆发；
-    3. **50% 高崩溃点异构权值与跨物理量纲分桶稳健尺度校准**：
-       - 默认（``group_ids is None``）在 ``n_effective > ref_count`` 且实测权重跨度 ``>= hetero_weight_ratio`` 时按 ``floor(log10(w))`` 分桶；
-       - 当显式提供物理量纲分组 ``group_ids``（流体有名值/多能跨能域场景）且有效测点数 ``>= 20`` 时，按 ``(group_id, floor(log10(w)))`` 复合分桶，
-         对桶样本数达标的桶使用 50% 崩溃点 ``robust_half_normal_scale`` 估计背景噪声膨胀倍数，仅向上防误删，免疫高比例粗差涂抹。
+    3. **后验冗余去衰减、亚高斯包络与多轮尺度单调记忆**：
+       - 对收缩正则化残差按局部衰减因子 ``eta_i = sqrt(S_ii / ((1-gamma)S_ii + gamma))`` 还原无偏背景噪声膨胀率；
+       - 对大样本势变量桶基于分位比 ``Q75/Q50 <= 1.60`` 识别紧支集亚高斯均匀偏差，应用幂等投影分解紧致包络消除重尾虚高；
+       - 在多轮 BDR 循环中支持 ``bucket_scale_memory`` 非递减记忆下界，阻断“剥洋葱式”逐轮阈值坍缩。
     """
     tau_base = float(base_threshold)
     if not np.isfinite(tau_base) or tau_base <= 0.0:
@@ -3485,7 +3545,11 @@ def compute_adaptive_bad_threshold(
         if (w_min <= 0.0 or (w_max / w_min) < float(hetero_weight_ratio)) and not has_bi_mag:
             # 即便真实权重同构（如 fixed_scada），若整体 50% 崩溃点背景噪声显著膨胀（>1.35），仍统一校准防正常测点误删
             bg_all = robust_half_normal_scale(norm_arr[real_w_mask if int(np.count_nonzero(real_w_mask)) >= 10 else valid])
+            if bucket_scale_memory is not None and -99999 in bucket_scale_memory:
+                bg_all = max(bg_all, 0.92 * float(bucket_scale_memory[-99999]))
             if bg_all > 1.35:
+                if bucket_scale_memory is not None and update_scale_memory:
+                    bucket_scale_memory[-99999] = max(bucket_scale_memory.get(-99999, 0.0), min(bg_all, 25.0))
                 return float(tau_scale * bg_all), None
             return tau_scale, None
 
@@ -3495,45 +3559,101 @@ def compute_adaptive_bad_threshold(
         if res_arr.size == norm_arr.size:
             signed_norm = np.where(res_arr < 0.0, -norm_arr, norm_arr)
     pot_groups = {int(g) for g in potential_group_ids} if potential_group_ids else set()
-    # 准临界零残差防稀释掩码：异构权重网络中高权孤点相对冗余度 S_ii = 1 - w_i * H_ii << gamma(0.02)，
-    # 其收缩归一化残差被常数分母 sqrt(gamma) 压低 10~20 倍；统计桶尺度时优先采用 S_ii >= 0.08 的充分冗余子集消除中位数稀释误报。
+    # 后验相对冗余度去衰减与准临界零残差防稀释掩码：
+    # 收缩残差受局部衰减因子 eta_i = sqrt(S_ii / ((1-gamma)S_ii + gamma)) 调制；优先在 S_ii >= 0.20 的高冗余代表集上
+    # 按 norm_i / max(eta_i, 0.25) 无偏还原真实背景噪声膨胀倍数。
+    rel_red_c: Optional[np.ndarray] = None
+    high_redundant_mask: Optional[np.ndarray] = None
     well_redundant_mask: Optional[np.ndarray] = None
+    deatt_norm_arr = norm_arr
     if leverage is not None and int(np.asarray(leverage).size) == norm_arr.size:
         lev_arr_c = np.asarray(leverage, dtype=np.float64).ravel()
-        rel_red_c = 1.0 - w_arr * np.maximum(lev_arr_c, 0.0)
-        well_redundant_mask = np.isfinite(rel_red_c) & (rel_red_c >= 0.08)
+        raw_red_c = 1.0 - w_arr * np.maximum(lev_arr_c, 0.0)
+        high_redundant_mask = np.isfinite(raw_red_c) & (raw_red_c >= 0.20)
+        well_redundant_mask = np.isfinite(raw_red_c) & (raw_red_c >= 0.08)
+        rel_red_c = np.where(np.isfinite(raw_red_c), np.clip(raw_red_c, 0.0, 1.0), 0.5)
+        _gam_c = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+        eta_c = np.sqrt(rel_red_c / np.maximum((1.0 - _gam_c) * rel_red_c + _gam_c, 1.0e-12))
+        deatt_norm_arr = norm_arr / np.maximum(eta_c, 0.25)
 
     def _eff_scale_mask(m_in: np.ndarray, min_req: int = 6) -> np.ndarray:
         cur_m = m_in
-        if well_redundant_mask is not None:
-            m_red = cur_m & well_redundant_mask
-            if int(np.count_nonzero(m_red)) >= min_req:
-                cur_m = m_red
+        if high_redundant_mask is not None and int(np.count_nonzero(cur_m & high_redundant_mask)) >= min_req:
+            cur_m = cur_m & high_redundant_mask
+        elif well_redundant_mask is not None and int(np.count_nonzero(cur_m & well_redundant_mask)) >= min_req:
+            cur_m = cur_m & well_redundant_mask
         n_cur_m = int(np.count_nonzero(cur_m))
+        if n_cur_m >= 24:
+            # 准零自由度插值原子剥离（Quasi-Zero-DOF Atom Stripping）：
+            # 标准半正态落在 |Z| <= 0.025 的概率仅 2.0%；当桶内 >= 20% 样本挤压在 <= 0.025 死区且非死区主体中位数显著 (>= 0.45) 时，
+            # 确认为弱伪量测兜底/近似杠杆残余树枝插值点，予以剥离以保护真实背景尺度估计。
+            m_pos_q = cur_m & (norm_arr > 2.5e-2)
+            n_pos_q = int(np.count_nonzero(m_pos_q))
+            if (
+                (n_cur_m - n_pos_q) * 5 >= n_cur_m
+                and n_pos_q >= max(int(min_req), 16)
+                and float(np.median(norm_arr[m_pos_q])) >= 0.45
+            ):
+                return m_pos_q
         if n_cur_m >= 32:
-            # 零自由度精确插值原子质量剥离（Exact Zero-DOF Atom Stripping, norm <= 1e-4）：
             m_pos_dof = cur_m & (norm_arr > 1.0e-4)
             n_pos_dof = int(np.count_nonzero(m_pos_dof))
             if (n_cur_m - n_pos_dof) * 4 >= n_cur_m and n_pos_dof >= max(int(min_req), 24):
                 return m_pos_dof
         return cur_m
 
-    def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int]) -> Optional[float]:
+    def _apply_scale_memory(mem_key: int, cur_ratio: float) -> float:
+        eff_r = float(cur_ratio)
+        if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
+            eff_r = max(eff_r, 0.92 * float(bucket_scale_memory[mem_key]))
+        if bucket_scale_memory is not None and update_scale_memory and eff_r > inflate_gate:
+            bucket_scale_memory[mem_key] = max(bucket_scale_memory.get(mem_key, 0.0), min(eff_r, 25.0))
+        return eff_r
+
+    def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[float]:
         eff_b = _eff_scale_mask(mask_b, min_req=max(4, min_b // 2))
-        vals_b = norm_arr[eff_b]
+        vals_b = deatt_norm_arr[eff_b]
         scale_raw = robust_half_normal_scale(vals_b)
-        if vals_b.size >= 32 and scale_raw > 1.6:
+        sub_gauss_thr: Optional[float] = None
+        if vals_b.size >= 32 and scale_raw > 1.55:
             p50_b = float(np.median(vals_b))
             if p50_b > 1.0e-6:
                 p75_b = float(np.percentile(vals_b, 75.0))
-                # 单峰连续异方差重尾判据：正常多量级支路混合分布满足 1.72 < p75/p50 <= 6.0，
-                # 而高比例双峰极端粗差涂抹（如 38% 污染率 p75/p50 > 15）呈现断层跳变，严格拒绝膨胀守住 50% 崩溃点。
-                if 1.72 < (p75_b / p50_b) <= 6.0:
+                q75_50 = p75_b / p50_b
+                # 1) 单峰连续异方差重尾判据：正常多量级支路混合分布满足 1.72 < p75/p50 <= 6.0
+                if 1.72 < q75_50 <= 6.0 and scale_raw > 1.6:
                     scale_q75 = p75_b / 1.150349380376008
                     scale_raw = max(scale_raw, min(scale_q75, 2.5 * scale_raw))
-        if scale_raw <= inflate_gate:
+                # 2) 幂等投影分解亚高斯平顶包络判据：大规模网络 (m_eff >= 1000) 且具备显式杠杆/冗余度信息的势变量桶
+                #    满足 1.15 <= p75/p50 <= 1.60 且 p80/p50 <= 1.85 时，确认为紧支集均匀随机偏差，消除高斯 FWER 长尾过度屏蔽
+                elif (
+                    m_eff >= 1000
+                    and rel_red_c is not None
+                    and has_explicit_groups
+                    and g_code is not None
+                    and int(g_code) in pot_groups
+                    and 1.15 <= q75_50 <= 1.60
+                ):
+                    p80_b = float(np.percentile(vals_b, 80.0))
+                    if (p80_b / p50_b) <= 1.85:
+                        m_half = max(2.0 * p50_b, p75_b / 0.75)
+                        s_med_b = (
+                            float(np.clip(np.median(rel_red_c[eff_b]), 0.25, 0.92))
+                            if rel_red_c is not None
+                            else 0.65
+                        )
+                        mult_subg = max(
+                            1.65,
+                            math.sqrt(s_med_b) + tau_scale * math.sqrt(max(0.0, 1.0 - s_med_b) / 3.0),
+                        )
+                        sub_gauss_thr = max(tau_scale, mult_subg * m_half)
+        eff_scale_b = _apply_scale_memory(int(b_key), scale_raw)
+        if eff_scale_b <= inflate_gate:
             return None
-        thr_val = max(tau_scale, tau_scale * scale_raw)
+        thr_val = max(tau_scale, tau_scale * eff_scale_b)
+        if sub_gauss_thr is not None:
+            subg_ratio = _apply_scale_memory(int(b_key) + 1_000_000, sub_gauss_thr / max(tau_scale, 1.0e-9))
+            thr_val = max(tau_scale, min(thr_val, tau_scale * subg_ratio))
         if (
             signed_norm is not None
             and has_explicit_groups
@@ -3545,8 +3665,7 @@ def compute_adaptive_bad_threshold(
             med_s = float(np.median(s_sub))
             scale_c = robust_half_normal_scale(np.abs(s_sub - med_s))
             if abs(med_s) > 2.5 * max(1.0, scale_c):
-                # 共模平移不变上界：仅在大样本桶确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀，
-                # 同时以 |med_s| + tau_scale * max(1, 1.25 * scale_c) 严格保护平移带内的正常测点零误删
+                # 共模平移不变上界：仅在大样本桶确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀
                 thr_cm = abs(med_s) + tau_scale * max(1.0, scale_c * 1.25)
                 thr_val = max(tau_scale, min(thr_val, thr_cm))
         return thr_val
@@ -3568,7 +3687,7 @@ def compute_adaptive_bad_threshold(
             continue
         calibrated_mask |= bm
         g_cur = int(g_arr[int(np.flatnonzero(bm)[0])]) if has_explicit_groups else None
-        thr_b = _bucket_threshold(bm, g_cur)
+        thr_b = _bucket_threshold(bm, g_cur, int(b_val))
         if thr_b is not None and thr_b > tau_scale:
             if per_row_thr is None:
                 per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
@@ -3586,8 +3705,13 @@ def compute_adaptive_bad_threshold(
             # 排除极低权伪量测(w<=0.5)与准临界零残差稀释点干扰物理残差本底估计
             real_ref = _eff_scale_mask(ref_mask & (w_arr > 0.5), min_req=max(4, min_b // 2))
             use_ref = real_ref if int(np.count_nonzero(real_ref)) >= max(4, min_b // 2) else _eff_scale_mask(ref_mask, min_req=4)
-            phys_abs = norm_arr[use_ref] / sqrt_w_all[use_ref]
+            phys_abs = deatt_norm_arr[use_ref] / sqrt_w_all[use_ref]
             phys_scale = robust_half_normal_scale(phys_abs)
+            sp_mem_key = -10000 - int(g_code if g_code is not None else 0)
+            if bucket_scale_memory is not None and sp_mem_key in bucket_scale_memory:
+                phys_scale = max(phys_scale, 0.92 * float(bucket_scale_memory[sp_mem_key]))
+            if bucket_scale_memory is not None and update_scale_memory and phys_scale > 0.0:
+                bucket_scale_memory[sp_mem_key] = max(bucket_scale_memory.get(sp_mem_key, 0.0), phys_scale)
             sp_sqrt_w = sqrt_w_all[sparse_mask]
             sp_scale = phys_scale * sp_sqrt_w
             thr_sp = np.maximum(tau_scale, tau_scale * sp_scale)
@@ -3632,7 +3756,7 @@ def compute_adaptive_bad_threshold(
         mu_arr = np.where(same_sign, np.minimum(np.abs(zv_arr), np.abs(ze_arr)), 0.0)
         rate_set = {int(g) for g in rate_group_ids} if rate_group_ids else set()
 
-        def _calibrate_rate_hetero(chan_mask: np.ndarray) -> None:
+        def _calibrate_rate_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
             hw_c = chan_mask & (w_arr > 0.5)
             real_c = hw_c if int(np.count_nonzero(hw_c)) >= 16 else (chan_mask & (w_arr > 0.0))
@@ -3650,7 +3774,7 @@ def compute_adaptive_bad_threshold(
             if int(np.count_nonzero(heavy_m)) < 6:
                 return
             sw_mu_h = sqrt_w_all[heavy_m] * mu_arr[heavy_m]
-            norm_h = norm_arr[heavy_m]
+            norm_h = deatt_norm_arr[heavy_m]
             rel_h = norm_h / np.maximum(sw_mu_h, 1.0e-9)
             # 仅当重载集确实存在显著超标残差（P80 > 1.8）且混入大量准零自由度插值点（norm <= 0.02）时剥离零点稀释，
             # 确保纯小高斯噪声算例（P80 << 1.8）严格保持零膨胀退化性。
@@ -3660,9 +3784,14 @@ def compute_adaptive_bad_threshold(
                     rel_h = rel_h[pos_h_m]
                     sw_mu_h = sw_mu_h[pos_h_m]
             alpha_eff = min(robust_half_normal_scale(rel_h), 0.85)
+            het_mem_key = -20000 - int(g_key)
+            if bucket_scale_memory is not None and het_mem_key in bucket_scale_memory:
+                alpha_eff = max(alpha_eff, 0.92 * float(bucket_scale_memory[het_mem_key]))
             # 仅当重载集确实表现出显著超加性比例噪声（> 1.35）时激活异方差包络，保证纯高斯加性小噪声算例 100% 退化回原阈值
             if alpha_eff * float(np.median(sw_mu_h)) <= 1.35:
                 return
+            if bucket_scale_memory is not None and update_scale_memory:
+                bucket_scale_memory[het_mem_key] = max(bucket_scale_memory.get(het_mem_key, 0.0), alpha_eff)
             idx_c = np.flatnonzero(real_c)
             base_add = (
                 (per_row_thr[idx_c] / max(tau_scale, 1.0e-9))
@@ -3682,15 +3811,19 @@ def compute_adaptive_bad_threshold(
         if has_explicit_groups:
             for g_val in np.unique(g_arr[valid]).tolist():
                 if int(g_val) in rate_set:
-                    _calibrate_rate_hetero(valid & (g_arr == int(g_val)))
+                    _calibrate_rate_hetero(valid & (g_arr == int(g_val)), int(g_val))
         else:
-            _calibrate_rate_hetero(valid)
+            _calibrate_rate_hetero(valid, 0)
             if per_row_thr is None:
                 real_w_m2 = valid & (w_arr > 0.5)
                 bg_all2 = robust_half_normal_scale(
-                    norm_arr[real_w_m2 if int(np.count_nonzero(real_w_m2)) >= 10 else valid]
+                    deatt_norm_arr[real_w_m2 if int(np.count_nonzero(real_w_m2)) >= 10 else valid]
                 )
+                if bucket_scale_memory is not None and -99998 in bucket_scale_memory:
+                    bg_all2 = max(bg_all2, 0.92 * float(bucket_scale_memory[-99998]))
                 if bg_all2 > 1.35:
+                    if bucket_scale_memory is not None and update_scale_memory:
+                        bucket_scale_memory[-99998] = max(bucket_scale_memory.get(-99998, 0.0), min(bg_all2, 25.0))
                     return float(tau_scale * bg_all2), None
 
     return tau_scale, per_row_thr

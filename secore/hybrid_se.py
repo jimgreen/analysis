@@ -218,6 +218,7 @@ from secore.se_math import (
     compute_schweppe_gm_weights,
     decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
+    estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
@@ -3958,6 +3959,7 @@ class HybridStateEstimator:
         _max_iter_cap: Optional[int] = None,
         _huber_irls_k: Optional[float] = None,
         _skip_terminal_alm: bool = False,
+        _allow_bdr_inexact_stop: bool = False,
     ) -> EstimateResult:
         self._prepare_multi_energy_se_layout()
         x = self._multi_energy_initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
@@ -4896,7 +4898,7 @@ class HybridStateEstimator:
                     # 1) BDR 中间限步轮次 (_skip_terminal_alm 且 _max_iter_cap 非空) 若未达紧邻域，标为非精确截断移交外层清扫，杜绝未收敛态误开分位数批删；
                     # 2) 终轮完整精算 (_max_iter_cap 为空) 在经历高阻尼负梯度驻点后，若无阻尼二阶脱困连 2^-20 微步均无法下降，
                     #    证明已抵达平方根流量/迎风开关的分段光滑 Clarke 次微分局部极小驻点 (0 in partial_C f)，予以认证并交终末投影闭合守恒
-                    is_mid_bdr_capped = bool(_skip_terminal_alm and _max_iter_cap is not None)
+                    is_mid_bdr_capped = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
                     proj_probe_me = (
                         self._apply_multi_energy_state_bounds(x + dx, ref_x=x)
                         if (dx is not None and dx.size == x.size and np.all(np.isfinite(dx)))
@@ -4919,7 +4921,7 @@ class HybridStateEstimator:
                             max_correction = float(np.max(np.abs(proj_probe_me - x)))
                         evaluated_at_final_x = True
                         break
-                    if _skip_terminal_alm and is_mid_bdr_capped:
+                    if _allow_bdr_inexact_stop and is_mid_bdr_capped:
                         me_bdr_inexact_stopped = True
                         evaluated_at_final_x = True
                         break
@@ -5081,7 +5083,7 @@ class HybridStateEstimator:
                     obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
                     or (step_scale < 0.5 and obj_change <= max(1e-10, 5e-3 * (abs(previous_objective) + 1.0)))
                 ):
-                    is_mid_bdr_acc = bool(_skip_terminal_alm and _max_iter_cap is not None)
+                    is_mid_bdr_acc = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
                     undamped_escape_cycles += 1
                     proj_probe_acc = (
                         self._apply_multi_energy_state_bounds(x + dx, ref_x=x)
@@ -5105,7 +5107,7 @@ class HybridStateEstimator:
                         )
                     ):
                         stationary = True
-                    elif _skip_terminal_alm and is_mid_bdr_acc:
+                    elif _allow_bdr_inexact_stop and is_mid_bdr_acc:
                         me_bdr_inexact_stopped = True
                         break
                     else:
@@ -5192,7 +5194,7 @@ class HybridStateEstimator:
                 _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, False)
 
             if (
-                _skip_terminal_alm
+                _allow_bdr_inexact_stop
                 and (_huber_irls_k is None)
                 and (not me_zi_softened)
                 and z_est_valid
@@ -5715,17 +5717,22 @@ class HybridStateEstimator:
                 H_pu_m = H_csr_m.copy()
                 if H_pu_m.nnz > 0:
                     H_pu_m.data = H_csr_m.data * sc_m[H_csr_m.indices]
-                # 计算带等式约束流形上的真实拉格朗日 KKT 残差 g_L = H_neq^T W_neq r_neq + H_eq^T lambda*
+                # 计算带等式约束流形上的真实拉格朗日 KKT 残差 g_L = H_neq^T W_neq r_neq + H_eq^T lambda*：
+                # 求解稀疏正定正规对偶系统 (H_eq H_eq^T + delta * I) lambda* = -H_eq g_neq，消除 5,000 行截断以支撑十万维全能域流形认证
                 w_neq_m = w_kkt_m.copy()
                 w_neq_m[eq_rows] = 0.0
                 rhs_pu_m = np.asarray(H_pu_m.T @ (w_neq_m * r_chk_m), dtype=np.float64).ravel()
-                if eq_rows.size > 0 and eq_rows.size <= 5000:
+                if eq_rows.size > 0:
                     try:
-                        from scipy.sparse.linalg import lsqr as sp_lsqr
-
                         H_eq_pu = H_pu_m[eq_rows].tocsr()
                         if H_eq_pu.nnz > 0:
-                            lam_star = sp_lsqr(H_eq_pu.T, -rhs_pu_m, damp=1.0e-5, atol=1.0e-8, btol=1.0e-8, iter_lim=200)[0]
+                            rhs_eq_dual = -np.asarray(H_eq_pu @ rhs_pu_m, dtype=np.float64).ravel()
+                            G_dual = (H_eq_pu @ H_eq_pu.T).tocsc()
+                            reg_dual = np.maximum(1.0e-9 * np.asarray(G_dual.diagonal(), dtype=np.float64), 1.0e-10)
+                            G_dual = G_dual + diags(reg_dual, format="csc")
+                            lam_star, _ = NormalEquationSolver(assume_fixed_pattern=False).solve(
+                                G_dual, rhs_eq_dual, return_factor_diag=False
+                            )
                             if lam_star is not None and lam_star.size == eq_rows.size and np.all(np.isfinite(lam_star)):
                                 rhs_pu_m = rhs_pu_m + np.asarray(H_eq_pu.T @ lam_star, dtype=np.float64).ravel()
                     except Exception:
@@ -6203,8 +6210,12 @@ class HybridStateEstimator:
         observability: Optional[ObservabilityResult] = None,
     ) -> Tuple[EstimateResult, List[BadDataItem]]:
         prev_acc = getattr(self, "_bdr_iter_accum", None)
+        prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
+        prev_upd = getattr(self, "_bdr_update_scale_memory", False)
         acc = [0, 0]
         self._bdr_iter_accum = acc
+        self._bdr_bucket_scale_memory = {}
+        self._bdr_update_scale_memory = False
         try:
             res_me, rem_me = self._estimate_multi_energy_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -6219,6 +6230,8 @@ class HybridStateEstimator:
             return res_me, rem_me
         finally:
             self._bdr_iter_accum = prev_acc
+            self._bdr_bucket_scale_memory = prev_mem
+            self._bdr_update_scale_memory = prev_upd
 
     def _estimate_multi_energy_with_bad_data_removal_impl(
         self,
@@ -6273,6 +6286,7 @@ class HybridStateEstimator:
             observability=current_observability,
             _max_iter_cap=init_me_cap,
             _skip_terminal_alm=(remove_limit > 0),
+            _allow_bdr_inexact_stop=(remove_limit > 0),
         )
         if (
             current_observability is None
@@ -6447,6 +6461,13 @@ class HybridStateEstimator:
             while len(removed) < burst_remove_limit:
                 me_round_idx += 1
                 if need_identify:
+                    self._bdr_update_scale_memory = bool(
+                        result.converged
+                        or (
+                            not bool(getattr(result, "_from_huber_warmup", False))
+                            and (bool(getattr(result, "_iter_capped", False)) or me_round_idx >= 2)
+                        )
+                    )
                     bad_items, normalized = self.identify_bad_data(result, threshold)
                     cur_w = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                     cur_act = np.ones(rows.size, dtype=bool)
@@ -6752,6 +6773,7 @@ class HybridStateEstimator:
                         _hint_lm_damping=hint_damp,
                         _max_iter_cap=mid_me_cap,
                         _skip_terminal_alm=True,
+                        _allow_bdr_inexact_stop=True,
                     )
                     trial_me_capped = bool(getattr(trial_res, "_iter_capped", False))
                     # 大尺度多能管网仅在热启动目标恶化或最后清零冲刺时才追加平启动重试，杜绝每轮双倍全量分解
@@ -6771,6 +6793,7 @@ class HybridStateEstimator:
                             _hint_lm_damping=0.0,
                             _max_iter_cap=mid_me_cap,
                             _skip_terminal_alm=True,
+                            _allow_bdr_inexact_stop=True,
                         )
                         if flat_res.converged or (
                             np.isfinite(flat_res.objective)
@@ -15247,7 +15270,7 @@ class HybridStateEstimator:
             and int(np.asarray(measurement_table.device_type_code).size) == normalized.size
             and int(np.asarray(measurement_table.meas_type_code).size) == normalized.size
         ):
-            # 多能混合表跨能域 + 跨物理量纲分组：隔离电侧标幺值与各流体有名值（气压/流量/水温/蒸汽比焓 3000 kJ/kg）
+            # 多能混合表跨能域 + 跨物理量纲分组：隔离电侧标幺值与各流体有名值（气压/流量/供回水温双层/蒸汽比焓 3000 kJ/kg）
             dt_me = np.asarray(measurement_table.device_type_code, dtype=np.int16)
             mt_me = np.asarray(measurement_table.meas_type_code, dtype=np.int16)
             me_group_ids = np.full(normalized.size, 12, dtype=np.int64)
@@ -15256,6 +15279,7 @@ class HybridStateEstimator:
             f_c = tuple(int(MEAS_TYPE_CODES[k]) for k in ("FLOW", "FLOW_FROM", "FLOW_TO") if k in MEAS_TYPE_CODES)
             h_c = tuple(int(MEAS_TYPE_CODES[k]) for k in ("ENTHALPY", "H_FROM", "H_TO") if k in MEAS_TYPE_CODES)
             q_c = tuple(int(MEAS_TYPE_CODES[k]) for k in ("HEAT", "HEAT_PRIMARY", "HEAT_SECONDARY") if k in MEAS_TYPE_CODES)
+            tr_c = tuple(int(MEAS_TYPE_CODES[k]) for k in ("T_RETURN", "TR_FROM", "TR_TO") if k in MEAS_TYPE_CODES)
             sub_k = np.full(normalized.size, 3, dtype=np.int64)
             if p_c:
                 sub_k[np.isin(mt_me, p_c)] = 1
@@ -15265,6 +15289,8 @@ class HybridStateEstimator:
                 sub_k[np.isin(mt_me, h_c)] = 4
             if q_c:
                 sub_k[np.isin(mt_me, q_c)] = 5
+            if tr_c:
+                sub_k[np.isin(mt_me, tr_c)] = 6
             for dom_base, prefix_s in ((20, "Gas"), (30, "Heat"), (40, "Hydro"), (50, "Steam")):
                 dom_codes = [int(code) for name, code in DEVICE_TYPE_CODES.items() if name.startswith(prefix_s)]
                 if dom_codes:
@@ -15295,6 +15321,8 @@ class HybridStateEstimator:
             z_values=z_vals_id,
             z_est=result.z_est,
             leverage=leverage,
+            bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
             min_bucket_size=8 if me_group_ids is not None else 30,
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
@@ -15945,8 +15973,12 @@ class HybridStateEstimator:
                 verbose=verbose,
             )
         prev_acc = getattr(self, "_bdr_iter_accum", None)
+        prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
+        prev_upd = getattr(self, "_bdr_update_scale_memory", False)
         acc = [0, 0]
         self._bdr_iter_accum = acc
+        self._bdr_bucket_scale_memory = {}
+        self._bdr_update_scale_memory = True
         try:
             res_h, rem_h = self._estimate_hybrid_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -15960,6 +15992,8 @@ class HybridStateEstimator:
             return res_h, rem_h
         finally:
             self._bdr_iter_accum = prev_acc
+            self._bdr_bucket_scale_memory = prev_mem
+            self._bdr_update_scale_memory = prev_upd
 
     def _estimate_hybrid_with_bad_data_removal_impl(
         self,
@@ -16015,15 +16049,26 @@ class HybridStateEstimator:
             return None
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
+            nonlocal cur_row_thr
             if cur_row_thr is not None:
                 return cur_row_thr
             if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
                 return None
-            lb_vec = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+            fast_lev = estimate_fast_jacobi_leverage(res_obj.H, w_cur, active_mask=act_cur)
+            if fast_lev is not None and fast_lev.size == n_base:
+                fast_norm, fast_crit = compute_normalized_residuals_for_bad_data(
+                    np.asarray(res_obj.residual, dtype=np.float64),
+                    w_cur,
+                    fast_lev,
+                    is_pseudo=base_is_pseudo,
+                )
+            else:
+                fast_norm = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+                fast_crit = None
             n_act_eff = (
-                int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0)))
+                int(np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0) & (~fast_crit if fast_crit is not None else True)))
                 if base_is_pseudo is not None
-                else int(np.count_nonzero(act_cur & (w_cur > 0.0)))
+                else int(np.count_nonzero(act_cur & (w_cur > 0.0) & (~fast_crit if fast_crit is not None else True)))
             )
             z_vals_fast = (
                 np.asarray(base_table.value, dtype=np.float64)
@@ -16032,17 +16077,23 @@ class HybridStateEstimator:
             )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
-                n_act_eff,
-                normalized=lb_vec,
+                n_act_eff if n_act_eff > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
+                normalized=fast_norm,
                 weights=w_cur,
                 residual=res_obj.residual,
                 active_mask=act_cur,
                 protected_mask=base_is_pseudo,
+                critical_mask=fast_crit,
                 group_ids=base_hyb_groups,
                 z_values=z_vals_fast,
                 z_est=res_obj.z_est,
+                leverage=fast_lev,
+                bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
                 min_bucket_size=12 if base_hyb_groups is not None else 30,
             )
+            if r_thr is not None:
+                cur_row_thr = r_thr
             return r_thr
 
         def _filter_fast_bad_items(

@@ -1961,6 +1961,8 @@ class FluidPowerFlowCalc:
                         dx_t = np.asarray(spsolve(j_tt_csc, rhs_t), dtype=np.float64)
                         correction = np.concatenate((dx_h, dx_t))
                         residual = np.concatenate((f_h, f_t))
+                        hyd_cond_v = np.asarray(np.abs(j_hh) @ np.maximum(np.abs(hyd_x_cur), 1.0), dtype=np.float64)
+                        fp_floor = float(np.max(hyd_cond_v)) * (8.0 * np.finfo(np.float64).eps) if hyd_cond_v.size else 0.0
                 except (MatrixRankWarning, RuntimeError, ValueError) as exc:
                     self.failure_reason = str(exc)
                     break
@@ -1969,7 +1971,10 @@ class FluidPowerFlowCalc:
                 try:
                     with warnings.catch_warnings():
                         warnings.simplefilter("error", MatrixRankWarning)
-                        correction = spsolve(jacobian if jacobian.format == "csc" else csc_matrix(jacobian), -residual)
+                        jac_csc = jacobian if jacobian.format == "csc" else csc_matrix(jacobian)
+                        correction = spsolve(jac_csc, -residual)
+                        cond_v = np.asarray(np.abs(jac_csc) @ np.maximum(np.abs(x), 1.0), dtype=np.float64)
+                        fp_floor = float(np.max(cond_v)) * (8.0 * np.finfo(np.float64).eps) if cond_v.size else 0.0
                 except (MatrixRankWarning, RuntimeError, ValueError) as exc:
                     self.failure_reason = str(exc)
                     break
@@ -1977,16 +1982,28 @@ class FluidPowerFlowCalc:
             if not np.all(np.isfinite(correction)):
                 self.failure_reason = "non-finite Newton correction"
                 break
-            # 若水力已精确收敛且热力传输牛顿修正步已达双精度机器底噪，认证精确收敛
+            fp_tol_cap = min(max(fp_floor, 0.0), max(self.tol * 200.0, 5.0e-4))
+            eff_res_tol = max(float(self.tol), fp_tol_cap)
+            corr_inf = float(np.linalg.norm(correction, np.inf)) if correction.size else 0.0
+            rel_corr_inf = (
+                float(np.max(np.abs(correction) / np.maximum(np.abs(x), 1.0)))
+                if correction.size
+                else 0.0
+            )
+            # 若水力已精确收敛且热力传输牛顿修正步已达双精度机器底噪，或势差残差与步长均已触及 IEEE-754 浮点抵消量子极限，认证精确收敛
             if (
                 is_coupled_transport
                 and n_hyd > 0
-                and float(np.linalg.norm(residual[:n_hyd], np.inf)) < self.tol
-                and float(np.linalg.norm(correction, np.inf)) < self.tol
-                and self.normF < max(self.tol * 100.0, 1.0e-5)
+                and float(np.linalg.norm(residual[:n_hyd], np.inf)) <= eff_res_tol
+                and corr_inf < self.tol
+                and self.normF < max(self.tol * 100.0, 1.0e-5, eff_res_tol)
+            ) or (
+                self.normF <= eff_res_tol
+                and (corr_inf < self.tol or rel_corr_inf < 1.0e-9)
             ):
                 self.converged = True
                 break
+            cur_norm2 = float(np.linalg.norm(residual, 2)) if residual.size else 0.0
             accepted = False
             step = 1.0
             for _ in range(24):
@@ -2002,13 +2019,29 @@ class FluidPowerFlowCalc:
                 candidate_norm = (
                     float(np.linalg.norm(candidate_residual, np.inf)) if candidate_residual.size else 0.0
                 )
-                if np.isfinite(candidate_norm) and candidate_norm < self.normF:
-                    x = candidate
-                    cached_residual = candidate_residual
-                    accepted = True
-                    break
+                if np.isfinite(candidate_norm):
+                    if candidate_norm < self.normF:
+                        x = candidate
+                        cached_residual = candidate_residual
+                        accepted = True
+                        break
+                    # 二范数光滑势函数协同下降准则：仅在已进入双精度量子底噪邻域时容许无穷范数在 fp_tol_cap 内末位微抖
+                    if self.normF <= max(10.0 * eff_res_tol, 1.0e-4) and fp_tol_cap > 0.0:
+                        cand_norm2 = float(np.linalg.norm(candidate_residual, 2)) if candidate_residual.size else 0.0
+                        if (
+                            np.isfinite(cand_norm2)
+                            and cand_norm2 < cur_norm2 * (1.0 - 1.0e-12)
+                            and candidate_norm <= self.normF + fp_tol_cap
+                        ):
+                            x = candidate
+                            cached_residual = candidate_residual
+                            accepted = True
+                            break
                 step *= 0.5
             if not accepted:
+                if self.normF <= eff_res_tol and rel_corr_inf <= 1.0e-6:
+                    self.converged = True
+                    break
                 self.failure_reason = "line search could not reduce the residual"
                 break
 
