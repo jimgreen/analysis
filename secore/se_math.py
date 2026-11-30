@@ -1039,10 +1039,13 @@ def _expand_sparse_matrix_to_pattern(matrix, pattern):
     ):
         return matrix_csc
 
+    # 以对象 id 为键的缓存必须同时持有并校验模式对象本身：否则旧模式被回收后其 id 被新模式复用，
+    # 会把旧模式的目标位置套到新模式上（形状不匹配报错，或更危险地静默写错增益矩阵元素）
     pattern_key = id(pattern_csc)
     cache = _SPARSE_PATTERN_EXPANSION_CACHE.get(pattern_key)
     if (
         cache is not None
+        and cache.get("pattern") is pattern_csc
         and cache["shape"] == matrix_csc.shape
         and cache["nnz"] == int(matrix_csc.nnz)
         and np.array_equal(cache["indptr"], matrix_csc.indptr)
@@ -1052,14 +1055,15 @@ def _expand_sparse_matrix_to_pattern(matrix, pattern):
     else:
         n_rows = int(pattern_csc.shape[0])
         pattern_cache_key = (id(pattern_csc), pattern_csc.shape, int(pattern_csc.nnz))
-        pattern_linear = _SPARSE_PATTERN_LINEAR_INDEX_CACHE.get(pattern_cache_key)
+        lin_entry = _SPARSE_PATTERN_LINEAR_INDEX_CACHE.get(pattern_cache_key)
+        pattern_linear = lin_entry[1] if (lin_entry is not None and lin_entry[0] is pattern_csc) else None
         if pattern_linear is None:
             pattern_counts = np.diff(pattern_csc.indptr).astype(np.int64, copy=False)
             pattern_cols = np.repeat(np.arange(int(pattern_csc.shape[1]), dtype=np.int64), pattern_counts)
             pattern_linear = pattern_cols * n_rows + pattern_csc.indices.astype(np.int64, copy=False)
             if len(_SPARSE_PATTERN_LINEAR_INDEX_CACHE) > 16:
                 _SPARSE_PATTERN_LINEAR_INDEX_CACHE.clear()
-            _SPARSE_PATTERN_LINEAR_INDEX_CACHE[pattern_cache_key] = pattern_linear
+            _SPARSE_PATTERN_LINEAR_INDEX_CACHE[pattern_cache_key] = (pattern_csc, pattern_linear)
         matrix_counts = np.diff(matrix_csc.indptr).astype(np.int64, copy=False)
         matrix_cols = np.repeat(np.arange(int(matrix_csc.shape[1]), dtype=np.int64), matrix_counts)
         matrix_linear = matrix_cols * n_rows + matrix_csc.indices.astype(np.int64, copy=False)
@@ -1067,7 +1071,10 @@ def _expand_sparse_matrix_to_pattern(matrix, pattern):
             np.int64,
             copy=False,
         )
+        if len(_SPARSE_PATTERN_EXPANSION_CACHE) > 32:
+            _SPARSE_PATTERN_EXPANSION_CACHE.clear()
         _SPARSE_PATTERN_EXPANSION_CACHE[pattern_key] = {
+            "pattern": pattern_csc,
             "shape": matrix_csc.shape,
             "nnz": int(matrix_csc.nnz),
             "indptr": matrix_csc.indptr.copy(),

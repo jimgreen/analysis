@@ -693,10 +693,112 @@ class FluidStateEstimator:
             if need_derivative:
                 v_ratio = delta_s / r_hypot
                 passive_deriv = conductance * (0.5 * (1.0 + v_ratio * v_ratio)) / sqrt_r
+                de_mask, de_slope = self._dead_end_passive_linearization()
+                if de_mask is not None and de_mask.size == passive_deriv.size and bool(np.any(de_mask)):
+                    # 零注入悬空支路在约化模型中恒有 Δ ≡ 0、q ≡ 0（由 _apply_state_ties 精确保持），
+                    # 其奇点切线斜率 c/sqrt(δ) 不承载任何物理信息，代之以全尺度割线斜率维持叶子绑定行良态；
+                    # 仅在支路确处于绑定态（|Δ| <= 10δ）时替换，未绑定的任意试探点保持解析导数严格自洽
+                    tied_now = de_mask & (np.abs(delta) <= 10.0 * delta_s)
+                    if bool(np.any(tied_now)):
+                        passive_deriv = passive_deriv.copy()
+                        passive_deriv[tied_now] = de_slope[tied_now[de_mask]]
         regulated = net.regulated_edge_pos
         if regulated.size:
             flow[regulated] = x[self.regulated_state_by_edge[regulated]]
         return potential, flow, passive_deriv
+
+    def _dead_end_zero_injection_ties(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """识别零注入悬空子树并返回 ``(leaf_nodes, anchor_nodes, dead_end_edges)``。
+
+        数学原理（网络精确约化）：零注入节点若仅连接一条无源管段（无源 / 荷 / 储 / 换热 / 受控支路），
+        基尔霍夫流量守恒迫使该管段 q ≡ 0，故两端势差 Δ ≡ 0；向内递归剪枝，整棵零注入悬空子树
+        满足 x_leaf ≡ x_anchor（anchor 为子树所挂接的非悬空节点）。该约化不改变物理解，却消除了
+        精确解恰落在光滑本构奇点 Δ = 0 处、切线斜率 c/sqrt(δ) ~ 1e5·c 造成的线性化失真。
+        """
+        net = self.network
+        cached = getattr(self, "_cached_dead_end_ties", None)
+        if cached is not None and cached[0] == id(net):
+            return cached[1]
+        empty = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+        result = empty
+        try:
+            n_node = len(net.nodes)
+            n_edge = len(net.edges)
+            if n_node > 0 and n_edge > 0 and int(self.n_potential) == n_node and net.incidence.shape == (n_node, n_edge):
+                zi_set = set(int(v) for v in self._zero_injection_node_positions().tolist())
+                if zi_set:
+                    ei = np.asarray(net.edge_i, dtype=np.int64)
+                    ej = np.asarray(net.edge_j, dtype=np.int64)
+                    inc = net.incidence.tocsr()
+                    passive_set = set(int(v) for v in np.asarray(net.passive_edge_pos, dtype=np.int64).tolist())
+                    node_edges: List[set] = [set(inc.indices[inc.indptr[k] : inc.indptr[k + 1]].tolist()) for k in range(n_node)]
+                    parent: Dict[int, int] = {}
+                    removed_edges: List[int] = []
+                    stack = [k for k in zi_set if len(node_edges[k]) == 1]
+                    pruned = set()
+                    while stack:
+                        leaf = stack.pop()
+                        if leaf in pruned or len(node_edges[leaf]) != 1:
+                            continue
+                        e = next(iter(node_edges[leaf]))
+                        if e not in passive_set:
+                            continue
+                        nb = int(ej[e]) if int(ei[e]) == leaf else int(ei[e])
+                        if nb == leaf or not (0 <= nb < n_node):
+                            continue
+                        pruned.add(leaf)
+                        parent[leaf] = nb
+                        removed_edges.append(int(e))
+                        node_edges[leaf].discard(e)
+                        node_edges[nb].discard(e)
+                        if nb in zi_set and nb not in pruned and len(node_edges[nb]) == 1:
+                            stack.append(nb)
+                    if parent:
+                        leaves, anchors = [], []
+                        for leaf in parent:
+                            a = parent[leaf]
+                            guard = 0
+                            while a in parent and guard < n_node:
+                                a = parent[a]
+                                guard += 1
+                            leaves.append(leaf)
+                            anchors.append(a)
+                        result = (
+                            np.asarray(leaves, dtype=np.int64),
+                            np.asarray(anchors, dtype=np.int64),
+                            np.asarray(sorted(set(removed_edges)), dtype=np.int64),
+                        )
+        except Exception:
+            result = empty
+        self._cached_dead_end_ties = (id(net), result)
+        return result
+
+    def _dead_end_passive_linearization(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """返回悬空零注入支路在无源支路序列中的掩码与对应全尺度割线斜率 c / sqrt(π_base)。"""
+        net = self.network
+        cached = getattr(self, "_cached_dead_end_lin", None)
+        if cached is not None and cached[0] == id(net):
+            return cached[1]
+        out: Tuple[Optional[np.ndarray], Optional[np.ndarray]] = (None, None)
+        _, _, de_edges = self._dead_end_zero_injection_ties()
+        passive = np.asarray(net.passive_edge_pos, dtype=np.int64)
+        if de_edges.size and passive.size:
+            mask = np.isin(passive, de_edges)
+            if bool(np.any(mask)):
+                sc = np.asarray(self.state_base_scales(), dtype=np.float64)[: self.n_potential]
+                sc = sc[np.isfinite(sc) & (sc > 0.0)]
+                pot_base = float(np.median(sc)) if sc.size else 1.0
+                slope = np.asarray(net.edge_conductance, dtype=np.float64)[passive[mask]] / np.sqrt(max(pot_base, 1.0e-12))
+                out = (mask, slope)
+        self._cached_dead_end_lin = (id(net), out)
+        return out
+
+    def _apply_state_ties(self, x: np.ndarray) -> np.ndarray:
+        """就地施加零注入悬空子树势能精确绑定 x_leaf = x_anchor（接受完整状态或以势能开头的切片）。"""
+        leaves, anchors, _ = self._dead_end_zero_injection_ties()
+        if leaves.size and x is not None and x.size >= int(self.n_potential):
+            x[leaves] = x[anchors]
+        return x
 
     def _build_flow_derivative_csr(self, passive_deriv: Optional[np.ndarray]) -> csr_matrix:
         net = self.network
@@ -4009,8 +4111,97 @@ class FluidStateEstimator:
             lo[self.base_enthalpy :] = min_h
             hi[self.base_enthalpy :] = upper_h
 
+        # 5. 离散最大值原理物理可行域收紧（Discrete Maximum Principle Admissible Envelope）
+        envelope = self._maximum_principle_envelope()
+        phys_hi_mask = np.zeros(int(self.state_count), dtype=bool)
+        p_env = envelope.get("pressure_upper")
+        if p_env is not None and self.n_potential > 0:
+            pot_env = float(p_env) ** int(net.potential_power)
+            phys_hi_mask[: self.n_potential] = pot_env <= hi[: self.n_potential]
+            hi[: self.n_potential] = np.minimum(hi[: self.n_potential], pot_env)
+        self._physical_upper_bound_mask = (cache_key, phys_hi_mask)
+        t_env = envelope.get("temperature_upper")
+        if t_env is not None and net.thermal and self.base_enthalpy > self.base_temperature:
+            t_sl = slice(self.base_temperature, self.base_enthalpy)
+            hi[t_sl] = np.minimum(hi[t_sl], float(t_env))
+            lo[t_sl] = np.maximum(lo[t_sl], float(envelope.get("temperature_lower", -40.0)))
+        h_env = envelope.get("enthalpy_upper")
+        if h_env is not None and net.steam and self.state_count > self.base_enthalpy:
+            hi[self.base_enthalpy :] = np.minimum(hi[self.base_enthalpy :], float(h_env))
+        # 保证区间非空（极端数据下退回原上下界）
+        bad_iv = ~(hi > lo)
+        if np.any(bad_iv):
+            hi[bad_iv] = np.maximum(hi[bad_iv], lo[bad_iv] + 1.0e-9)
+
         self._cached_state_bounds = (cache_key, (lo, hi))
         return lo, hi
+
+    # 最大值原理包络的量测不确定度相对裕度（覆盖有界随机偏差，避免干净量测正噪声被截在边界上）
+    MAXIMUM_PRINCIPLE_PRESSURE_MARGIN = 0.30
+    MAXIMUM_PRINCIPLE_TEMPERATURE_MARGIN = 0.25
+    MAXIMUM_PRINCIPLE_ENTHALPY_MARGIN = 0.15
+    # 压力势能包络：依赖零注入悬空子树精确绑定（消除 Δ=0 本构奇点）与物理包络势能积极集（贴墙 KKT 正确）共同保证守恒投影闭合
+    MAXIMUM_PRINCIPLE_PRESSURE_ENABLED = True
+    # 双边积极集作用域：默认仅作用于有物理包络的热力 / 比焓状态（势能保持原下界 1e-12 积极集）
+    TWO_SIDED_ACTIVE_SET_ALL_STATES = False
+
+    def _maximum_principle_envelope(self) -> Dict[str, float]:
+        """基于离散最大值原理推导流体状态的物理可行包络。
+
+        数学原理：
+        - 无源管网（无泵 / 压缩机等增压控制器，全部源为压力控制）的流量律 q = f(Δπ) 关于势差单调，
+          节点流量守恒使势能满足离散最大值原理：任一非源节点势能不超过全部源节点势能的最大值；
+        - 热网 / 蒸汽网节点温度与比焓为上游流入的凸组合再扣除管道散热（换热器 / 储热以外无内热源），
+          故不超过最大源设定值；液态水温度不低于 0 °C；
+        - 在物理上界外叠加量测不确定度相对裕度，仅截断非物理漂移，不截断有界随机偏差。
+        返回字典可能包含 ``pressure_upper`` / ``temperature_upper`` / ``temperature_lower`` / ``enthalpy_upper``；
+        无法从模型设定值严格推导的项一律缺省（调用方退回原有防发散上下界）。
+        """
+        net = self.network
+        out: Dict[str, float] = {}
+
+        def _finite_max(arr) -> Optional[float]:
+            if arr is None:
+                return None
+            a = np.asarray(arr, dtype=np.float64).ravel()
+            a = a[np.isfinite(a)]
+            return float(np.max(a)) if a.size else None
+
+        n_ctrl = len(getattr(net, "controllers", None) or [])
+        n_hx = len(getattr(net, "heat_exchangers", None) or [])
+        n_sto = len(getattr(net, "storages", None) or [])
+        n_src = len(getattr(net, "sources", None) or [])
+        if n_src <= 0:
+            return out
+
+        if (
+            bool(getattr(self, "MAXIMUM_PRINCIPLE_PRESSURE_ENABLED", False))
+            and self.n_potential > 0
+            and n_ctrl == 0
+            and n_sto == 0
+        ):
+            spc = getattr(net, "source_is_pressure_controlled", None)
+            p_src = _finite_max(getattr(net, "source_pressure_set", None))
+            if (
+                spc is not None
+                and int(np.size(spc)) == n_src
+                and bool(np.all(np.asarray(spc, dtype=bool)))
+                and p_src is not None
+                and p_src > 0.0
+            ):
+                out["pressure_upper"] = p_src * (1.0 + float(self.MAXIMUM_PRINCIPLE_PRESSURE_MARGIN))
+
+        if net.thermal and n_hx == 0 and n_sto == 0:
+            t_src = _finite_max(getattr(net, "source_supply_temperature_set", None))
+            if t_src is not None and t_src > 0.0:
+                out["temperature_upper"] = t_src + max(5.0, float(self.MAXIMUM_PRINCIPLE_TEMPERATURE_MARGIN) * t_src)
+                out["temperature_lower"] = 0.0
+
+        if net.steam and n_sto == 0:
+            h_src = _finite_max(getattr(net, "source_enthalpy_set", None))
+            if h_src is not None and h_src > 0.0:
+                out["enthalpy_upper"] = h_src + max(30.0, float(self.MAXIMUM_PRINCIPLE_ENTHALPY_MARGIN) * h_src)
+        return out
 
     def estimate(
         self,
@@ -4085,11 +4276,47 @@ class FluidStateEstimator:
         self._last_weight_used = target_weight
         state_scales = self.state_base_scales()
         state_lo, state_hi = self.state_bounds()
+        # 双边积极集判定容差：与各状态物理基准同阶的相对容差（避免浮点边界抖动反复进出积极集）
+        box_tol_lo = 1.0e-9 + 1.0e-7 * np.maximum(np.abs(state_lo), np.maximum(state_scales, 1.0))
+        box_tol_hi = 1.0e-9 + 1.0e-7 * np.maximum(np.abs(state_hi), np.maximum(state_scales, 1.0))
+        finite_lo = np.isfinite(state_lo)
+        finite_hi = np.isfinite(state_hi)
+        two_sided_all_states = bool(getattr(self, "TWO_SIDED_ACTIVE_SET_ALL_STATES", False))
+        phys_pair = getattr(self, "_physical_upper_bound_mask", None)
+        phys_hi_pot = (
+            np.asarray(phys_pair[1], dtype=bool)
+            if (isinstance(phys_pair, tuple) and len(phys_pair) == 2 and np.asarray(phys_pair[1]).size == self.state_count)
+            else np.zeros(self.state_count, dtype=bool)
+        )
+
+        def _box_active_pinned(x_ref_b: np.ndarray, rhs_b: np.ndarray) -> np.ndarray:
+            """双边积极集（Two-Sided Active Set）：贴下界且下降方向向外 (rhs<0)、或贴上界且下降方向向外 (rhs>0) 的分量固定为 0。
+
+            对应盒约束 WLS 的 KKT 条件：被钉住分量的约化梯度指向可行域外，其拉格朗日乘子非负；
+            其余自由分量在子空间内求解精确牛顿步，消除投影截断造成的贴墙慢爬。
+            """
+            if x_ref_b.size != self.state_count or rhs_b.size != self.state_count:
+                return np.empty(0, dtype=np.intp)
+            at_lo = finite_lo & (x_ref_b <= state_lo + box_tol_lo) & (rhs_b < 0.0)
+            at_hi = finite_hi & (x_ref_b >= state_hi - box_tol_hi) & (rhs_b > 0.0)
+            if not two_sided_all_states:
+                # 势能 / 受控流量的宽松防发散上界仅为数值护栏而非物理约束，不作为积极集；
+                # 双边积极集作用于热力 / 比焓状态，以及由最大值原理物理包络收紧的势能上界
+                th0 = int(self.base_supply_temperature)
+                at_lo[:th0] = False
+                at_hi_phys = at_hi[:th0] & phys_hi_pot[:th0] if phys_hi_pot.size >= th0 else np.zeros(th0, dtype=bool)
+                at_hi[:th0] = at_hi_phys
+            if self.n_potential > 0:
+                at_lo[: self.n_potential] |= (x_ref_b[: self.n_potential] <= minimum + 1e-9) & (rhs_b[: self.n_potential] < 0.0)
+            pin_b = np.flatnonzero(at_lo | at_hi)
+            if pin_b.size >= self.state_count:
+                return np.empty(0, dtype=np.intp)
+            return pin_b
         if x.size == self.state_count:
-            x = np.clip(x, state_lo, state_hi)
+            x = self._apply_state_ties(np.clip(x, state_lo, state_hi))
         zi_plan_rows = np.asarray(self._get_compiled_meas_plan(self.active_measurements).get("zi_rows", ()), dtype=np.int64)
         if (not self.params.flat_start) and (x0 is None) and x.size == self.state_count:
-            x_flat_f = np.clip(self.initial_state(flat_start=True), state_lo, state_hi)
+            x_flat_f = self._apply_state_ties(np.clip(self.initial_state(flat_start=True), state_lo, state_hi))
             fl_warm_diff = float(np.max(np.abs(x - x_flat_f) / np.maximum(state_scales, 1.0))) if x.size else 0.0
             if fl_warm_diff > 0.20:
                 real_fm = (target_weight > 0.0) & (target_weight <= 1.0e7)
@@ -4286,11 +4513,7 @@ class FluidStateEstimator:
                     minlength=self.state_count,
                 )
                 diag_g = diag_pu / np.maximum(state_scales * state_scales, 1e-24)
-                pinned_pot = (
-                    np.flatnonzero((x_ref[: self.n_potential] <= minimum + 1e-9) & (rhs_vec[: self.n_potential] < 0.0))
-                    if self.n_potential > 0
-                    else np.empty(0, dtype=np.intp)
-                )
+                pinned_pot = _box_active_pinned(x_ref, rhs_vec)
                 eff_aat_damp = damping_val
                 if eff_aat_damp <= 0.0 and bool(np.any(diag_pu <= 1e-10)):
                     eff_aat_damp = 1e-4
@@ -4371,11 +4594,7 @@ class FluidStateEstimator:
             rhs_vec = rhs_pu / np.maximum(state_scales, 1e-12)
             diag_pu = np.asarray(gain_pu.diagonal(), dtype=np.float64)
             diag_g = diag_pu / np.maximum(state_scales * state_scales, 1e-24)
-            pinned_pot = (
-                np.flatnonzero((x_ref[: self.n_potential] <= minimum + 1e-9) & (rhs_vec[: self.n_potential] < 0.0))
-                if self.n_potential > 0
-                else np.empty(0, dtype=np.intp)
-            )
+            pinned_pot = _box_active_pinned(x_ref, rhs_vec)
             zero_diag_mask = diag_pu <= 1e-12
             if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
                 col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(diag_pu, 1e-12)))
@@ -4549,7 +4768,7 @@ class FluidStateEstimator:
                     if self.n_potential > 0
                     else minimum
                 )
-                cand_end = np.clip(x + dx, state_lo, state_hi)
+                cand_end = self._apply_state_ties(np.clip(x + dx, state_lo, state_hi))
                 if self.n_potential > 0:
                     cand_end[: self.n_potential] = np.maximum(cand_end[: self.n_potential], pf_end)
                 cz_end = self.evaluate(cand_end)
@@ -4622,7 +4841,7 @@ class FluidStateEstimator:
                 else minimum
             )
             for _ in range(20):
-                candidate = np.clip(x + step * dx, state_lo, state_hi)
+                candidate = self._apply_state_ties(np.clip(x + step * dx, state_lo, state_hi))
                 candidate[: self.n_potential] = np.maximum(candidate[: self.n_potential], pot_floor)
                 candidate_z_est = self.evaluate(candidate)
                 candidate_residual = z - candidate_z_est
@@ -4655,7 +4874,7 @@ class FluidStateEstimator:
                 if np.any(cross_mask):
                     clamp_step = 1.0
                     for _ in range(8):
-                        cand_c = np.clip(x + clamp_step * dx, state_lo, state_hi)
+                        cand_c = self._apply_state_ties(np.clip(x + clamp_step * dx, state_lo, state_hi))
                         cand_c[: self.n_potential] = np.maximum(cand_c[: self.n_potential], pot_floor)
                         reg_c = cand_c[reg_s:reg_e]
                         pos_cross = (x_reg >= 0.0) & (reg_c < 1e-4)
@@ -5154,7 +5373,7 @@ class FluidStateEstimator:
                     z_hyd = z[hyd_rows]
 
                     def _clip_hyd_alm(_x_base_h: np.ndarray, raw_h: np.ndarray) -> np.ndarray:
-                        out_h = np.clip(raw_h, hyd_lo, hyd_hi)
+                        out_h = self._apply_state_ties(np.clip(raw_h, hyd_lo, hyd_hi))
                         if self.n_potential > 0:
                             out_h[: self.n_potential] = np.maximum(out_h[: self.n_potential], minimum)
                         return out_h
@@ -5193,7 +5412,7 @@ class FluidStateEstimator:
                         res_proj = z - ze_proj
                 else:
                     def _clip_fluid_alm(_x_base_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
-                        out_a = np.clip(raw_a, state_lo, state_hi)
+                        out_a = self._apply_state_ties(np.clip(raw_a, state_lo, state_hi))
                         if self.n_potential > 0:
                             out_a[: self.n_potential] = np.maximum(out_a[: self.n_potential], minimum)
                         return out_a
@@ -5369,7 +5588,7 @@ class FluidStateEstimator:
             z_hyd_t = z[hyd_rows_t]
 
             def _clip_hyd_t(_xb_t: np.ndarray, raw_t: np.ndarray) -> np.ndarray:
-                out_t = np.clip(raw_t, hyd_lo_t, hyd_hi_t)
+                out_t = self._apply_state_ties(np.clip(raw_t, hyd_lo_t, hyd_hi_t))
                 if self.n_potential > 0:
                     out_t[: self.n_potential] = np.maximum(out_t[: self.n_potential], minimum)
                 return out_t
@@ -5408,7 +5627,7 @@ class FluidStateEstimator:
                 r_p = z - ze_p
         else:
             def _clip_fn(_x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
-                out_p = np.clip(raw_p, state_lo, state_hi)
+                out_p = self._apply_state_ties(np.clip(raw_p, state_lo, state_hi))
                 if self.n_potential > 0:
                     out_p[: self.n_potential] = np.maximum(out_p[: self.n_potential], minimum)
                 return out_p

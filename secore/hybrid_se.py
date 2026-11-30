@@ -3834,6 +3834,10 @@ class HybridStateEstimator:
                 lo_f, hi_f = bounds_fn()
                 if lo_f.size == (sl.stop - sl.start):
                     x[sl] = np.clip(x[sl], lo_f, hi_f)
+                    # 零注入悬空子树势能精确绑定（与流体单域求解器一致，消除 Δ=0 本构奇点处的线性化失真）
+                    tie_fn = getattr(estimator, "_apply_state_ties", None)
+                    if callable(tie_fn):
+                        x[sl] = tie_fn(x[sl])
         if self._multi_energy_fluid_potential_cols.size:
             x[self._multi_energy_fluid_potential_cols] = np.maximum(
                 x[self._multi_energy_fluid_potential_cols],
