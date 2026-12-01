@@ -3090,6 +3090,132 @@ def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
     return None
 
 
+def bound_infeasibility_certificate_rows(
+    H,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    x: np.ndarray,
+    lower: Optional[np.ndarray],
+    upper: Optional[np.ndarray],
+    *,
+    critical_mask: Optional[np.ndarray] = None,
+    protected_mask: Optional[np.ndarray] = None,
+    col_offset: int = 0,
+    tol_rel: float = 1.0e-7,
+) -> Tuple[List[int], np.ndarray]:
+    """临界量测的物理可行性（边界 KKT）证书：返回 ``(rows, strength)``。
+
+    数学原理：有界 WLS 驻点处，临界量测（无统计冗余、杠杆率 h_ii -> 1）的残差在内点恒为 0；
+    残差非零只可能源自其所支撑的状态贴住硬物理边界（势能下界 / 最大值原理包络），此时该边界的 KKT 乘子
+    ``lambda = H_i^T w_i r_i != 0``，等价于“该量测值在物理可行域内不可实现”。故对贴边界状态列上的
+    临界（或该列唯一非保护支撑）行，以 ``strength_i = sqrt(w_i) |r_i|`` 作为无需统计冗余的粗差证书强度。
+    ``col_offset`` 为 ``x`` / 边界向量在 ``H`` 列空间中的起始偏移（多能联合雅可比的流体切片）。
+    """
+    r = np.asarray(residual, dtype=np.float64).ravel()
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    strength = np.zeros(r.size, dtype=np.float64)
+    if H is None or not is_sparse_matrix(H) or r.size == 0 or w.size != r.size:
+        return [], strength
+    xv = np.asarray(x, dtype=np.float64).ravel()
+    n_x = xv.size
+    lo = np.full(n_x, -np.inf) if lower is None else np.asarray(lower, dtype=np.float64).ravel()[:n_x]
+    hi = np.full(n_x, np.inf) if upper is None else np.asarray(upper, dtype=np.float64).ravel()[:n_x]
+    if lo.size != n_x or hi.size != n_x:
+        return [], strength
+    fin_lo = np.isfinite(lo)
+    fin_hi = np.isfinite(hi)
+    tol_lo = 1.0e-12 + tol_rel * np.maximum(np.abs(np.where(fin_lo, lo, 0.0)), 1.0)
+    tol_hi = 1.0e-12 + tol_rel * np.maximum(np.abs(np.where(fin_hi, hi, 0.0)), 1.0)
+    active = np.zeros(n_x, dtype=bool)
+    active[fin_lo] |= xv[fin_lo] <= lo[fin_lo] + tol_lo[fin_lo]
+    active[fin_hi] |= xv[fin_hi] >= hi[fin_hi] - tol_hi[fin_hi]
+    if not np.any(active):
+        return [], strength
+    H_csc = H if getattr(H, "format", None) == "csc" else H.tocsc()
+    n_cols = int(H_csc.shape[1])
+    prot = (
+        np.asarray(protected_mask, dtype=bool).ravel()
+        if (protected_mask is not None and np.asarray(protected_mask).size == r.size)
+        else np.zeros(r.size, dtype=bool)
+    )
+    crit = (
+        np.asarray(critical_mask, dtype=bool).ravel()
+        if (critical_mask is not None and np.asarray(critical_mask).size == r.size)
+        else np.zeros(r.size, dtype=bool)
+    )
+    usable = (~prot) & np.isfinite(w) & (w > 0.0) & np.isfinite(r)
+    rows_out: List[int] = []
+    for loc in np.flatnonzero(active).tolist():
+        col = int(loc) + int(col_offset)
+        if not (0 <= col < n_cols):
+            continue
+        rr = H_csc.indices[H_csc.indptr[col] : H_csc.indptr[col + 1]]
+        vv = H_csc.data[H_csc.indptr[col] : H_csc.indptr[col + 1]]
+        sup = [int(q) for q, v in zip(rr.tolist(), vv.tolist()) if usable[int(q)] and v != 0.0]
+        if not sup:
+            continue
+        sole = len(sup) == 1
+        for q in sup:
+            if crit[q] or sole:
+                strength[q] = max(strength[q], float(np.sqrt(w[q]) * abs(r[q])))
+                rows_out.append(q)
+    rows_out = sorted(set(rows_out), key=lambda q: -strength[q])
+    return rows_out, strength
+
+
+def newton_lookahead_residual(
+    H_pu,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    *,
+    factor=None,
+    gain_pu=None,
+    max_rel_change: float = 50.0,
+) -> Optional[np.ndarray]:
+    """计算截断（非驻点）估计处的一步牛顿前瞻残差 ``r~ = r - H_pu du``，``du = G_pu^{-1} H_pu^T W r``。
+
+    数学原理：统计坏数据检验只在 WLS 驻点成立。截断迭代点 ``x_k`` 的残差 ``r_k = r* + (r_k - r*)`` 含暂态分量；
+    一步 Gauss-Newton 线性化给出 ``r~ = (I - H G^{-1} H^T W) r_k``，正是线性化模型下驻点残差的精确预测：
+    驻点处 ``H^T W r = 0`` 故 ``r~ == r``，截断处剥离未收敛暂态，使归一化残差重新服从其检验分布。
+    ``H_pu`` 为标幺状态空间雅可比（与 ``factor`` / ``gain_pu`` 同一空间）；求解失败或前瞻改变量异常（超过
+    ``max_rel_change`` 倍原残差范数，提示线性化失效）时返回 ``None``，调用方退回原残差。
+    """
+    if H_pu is None or not is_sparse_matrix(H_pu):
+        return None
+    r = np.asarray(residual, dtype=np.float64).ravel()
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    if r.size != int(H_pu.shape[0]) or w.size != r.size or r.size == 0:
+        return None
+    w_eff = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+    H_csr = H_pu if getattr(H_pu, "format", None) == "csr" else H_pu.tocsr()
+    g = np.asarray(H_csr.T @ (w_eff * r), dtype=np.float64).ravel()
+    du = None
+    solver = factor
+    if solver is None:
+        G = gain_pu
+        if G is None:
+            G = (H_csr.T @ (H_csr.multiply(w_eff[:, None]))).tocsc()
+        solver = build_equilibrated_superlu_factor(G if is_sparse_matrix(G) else SP_CSC_MATRIX(np.asarray(G)))
+    if solver is None:
+        return None
+    try:
+        du = np.asarray(solver(g), dtype=np.float64).ravel()
+    except Exception:
+        du = None
+    if du is None or du.size != int(H_csr.shape[1]) or not np.all(np.isfinite(du)):
+        return None
+    r_t = r - np.asarray(H_csr @ du, dtype=np.float64).ravel()
+    if not np.all(np.isfinite(r_t)):
+        return None
+    w_mask = w_eff > 0.0
+    if np.any(w_mask):
+        n0 = float(np.linalg.norm(np.sqrt(w_eff[w_mask]) * r[w_mask]))
+        n1 = float(np.linalg.norm(np.sqrt(w_eff[w_mask]) * (r_t[w_mask] - r[w_mask])))
+        if n0 > 0.0 and n1 > float(max_rel_change) * n0:
+            return None
+    return r_t
+
+
 def _estimate_leverage_hybrid_superlu(
     H,
     gain,

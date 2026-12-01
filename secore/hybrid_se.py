@@ -229,6 +229,8 @@ from secore.se_math import (
     matrix_is_empty,
     measurement_leverage,
     measurement_leverage_for_bad_data,
+    newton_lookahead_residual,
+    bound_infeasibility_certificate_rows,
     observability_rank_details,
     observability_weak_direction,
     partition_single_degree_critical_rows,
@@ -6703,6 +6705,155 @@ class HybridStateEstimator:
             )
             else 0
         )
+        def _try_me_feasibility_certificate() -> bool:
+            """边界 KKT 物理可行性证书：流体状态贴硬边界时，其上的临界强残差行交由保秩软重锚（不依赖已归零的归一化残差）。"""
+            nonlocal result, need_identify, unconverged_streak, consecutive_me_rejected, failed_trial_solves
+            if result is None or result.H is None or result.x is None or result.residual is None:
+                return False
+            if int(result.residual.size) != int(rows.size):
+                return False
+            n_me = int(self.multi_energy_state_count)
+            lo_me = np.full(n_me, -np.inf, dtype=np.float64)
+            hi_me = np.full(n_me, np.inf, dtype=np.float64)
+            for fk_c, fest_c in self.fluid_estimators.items():
+                sl_c = self.fluid_state_slices.get(fk_c)
+                bfn_c = getattr(fest_c, "state_bounds", None)
+                if sl_c is None or not callable(bfn_c):
+                    continue
+                lo_f_c, hi_f_c = bfn_c()
+                if lo_f_c.size != (sl_c.stop - sl_c.start):
+                    continue
+                lo_me[sl_c] = lo_f_c
+                hi_me[sl_c] = hi_f_c
+                if fest_c.n_potential > 0:
+                    pot_sl = slice(sl_c.start, sl_c.start + fest_c.n_potential)
+                    pot_sc_me = np.asarray(fest_c.state_base_scales(), dtype=np.float64)[: fest_c.n_potential]
+                    lo_me[pot_sl] = np.maximum(
+                        lo_me[pot_sl],
+                        np.maximum(1.0e-12, float(getattr(fest_c, "CERT_COLLAPSE_RATIO", 1.0e-4)) * pot_sc_me),
+                    )
+            if not (np.any(np.isfinite(lo_me)) or np.any(np.isfinite(hi_me))):
+                return False
+            cm_pair_me = getattr(self, "_last_me_critical_mask", None)
+            crit_me = cm_pair_me[1] if (isinstance(cm_pair_me, tuple) and len(cm_pair_me) == 2 and cm_pair_me[0] == id(result)) else None
+            cur_w_c = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+            rows_loc_c, strength_c = bound_infeasibility_certificate_rows(
+                result.H,
+                result.residual,
+                cur_w_c,
+                result.x,
+                lo_me,
+                hi_me,
+                critical_mask=crit_me,
+                protected_mask=me_is_pseudo[rows],
+            )
+            rows_loc_c = [
+                int(lc)
+                for lc in rows_loc_c
+                if int(rows[int(lc)]) < ctrl_start and int(rows[int(lc)]) not in reanchored_me_global_rows
+            ]
+            if not rows_loc_c:
+                return False
+            thr_pair_c = getattr(self, "_last_adaptive_bad_threshold", None)
+            row_thr_c = thr_pair_c[2] if (isinstance(thr_pair_c, tuple) and len(thr_pair_c) == 3 and thr_pair_c[0] == id(result)) else None
+            pairs_c = select_dominant_critical_outliers_for_reanchor(
+                result.H,
+                rows_loc_c,
+                [],
+                strength_c,
+                cur_w_c,
+                threshold,
+                row_thresholds=row_thr_c,
+                protected_mask=me_is_pseudo[rows],
+            )
+            if not pairs_c:
+                for lc in rows_loc_c:
+                    reanchored_me_global_rows.add(int(rows[lc]))
+                return False
+            prev_obj_c = float(result.objective) if np.isfinite(result.objective) else np.inf
+            prev_w_c = {int(rows[lp]): float(self._multi_energy_weight[int(rows[lp])]) for lp, _ in pairs_c}
+            prev_z_c = {int(rows[lp]): float(self._multi_energy_z[int(rows[lp])]) for lp, _ in pairs_c}
+            prev_pseudo_c = {int(rows[lp]): bool(me_is_pseudo[int(rows[lp])]) for lp, _ in pairs_c}
+            n_removed_before_c = len(removed)
+            # 证书后补伪量测（零压降先验）：度为 1 的塌陷叶子管段上的不可行临界流量量测，
+            # 以伪量测 q = 0（伪量测权重、受保护）替代，其唯一解 Δ = 0 使叶子压力回到所接节点，不借用任何真值 / 标称负荷
+            tbl_me_c = self._multi_energy_measurement_table
+            mt_all_c = np.asarray(tbl_me_c.meas_type_code, dtype=np.int16)
+            flow_codes_c = tuple(int(MEAS_TYPE_CODES[k]) for k in ("FLOW", "FLOW_FROM", "FLOW_TO") if k in MEAS_TYPE_CODES)
+            H_c_csr = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+            leaf_cols_c = set()
+            for fk_l, fest_l in self.fluid_estimators.items():
+                sl_l = self.fluid_state_slices.get(fk_l)
+                if sl_l is None or fest_l.n_potential <= 0:
+                    continue
+                try:
+                    deg_l = np.diff(fest_l.network.incidence.tocsr().indptr)
+                except Exception:
+                    continue
+                pot_l = result.x[sl_l.start : sl_l.start + fest_l.n_potential]
+                lo_l = lo_me[sl_l.start : sl_l.start + fest_l.n_potential]
+                coll_l = np.flatnonzero((deg_l[: pot_l.size] == 1) & (pot_l <= lo_l * (1.0 + 1.0e-9) + 1.0e-12))
+                leaf_cols_c.update(int(sl_l.start + c) for c in coll_l.tolist())
+            pseudo_w_c = float(getattr(self, "pseudo_measurement_weight_pq", 0.01))
+            for lp, nw in pairs_c:
+                gr = int(rows[lp])
+                reanchored_me_global_rows.add(gr)
+                row_cols_c = set(int(c) for c in H_c_csr.indices[H_c_csr.indptr[lp] : H_c_csr.indptr[lp + 1]].tolist())
+                if bool(getattr(self, "CERT_PSEUDO_PRIOR", True)) and flow_codes_c and int(mt_all_c[gr]) in flow_codes_c and (row_cols_c & leaf_cols_c):
+                    try:
+                        meas_obj_c = measurement_from_table_row(tbl_me_c, gr)
+                        removed.append(
+                            BadDataItem(
+                                measurement=meas_obj_c,
+                                residual=float(result.residual[lp]),
+                                normalized_residual=float(strength_c[lp]),
+                                estimated_value=float(result.z_est[lp]) if result.z_est is not None else float("nan"),
+                                measured_value=float(self._multi_energy_z[gr]),
+                                row_pos=int(lp),
+                            )
+                        )
+                    except Exception:
+                        pass
+                    self._multi_energy_z[gr] = 0.0
+                    self._multi_energy_weight[gr] = min(float(self._multi_energy_weight[gr]), pseudo_w_c)
+                    me_is_pseudo[gr] = True
+                else:
+                    self._multi_energy_weight[gr] = nw
+            x0_c, san_c = _sanitize_me_warm_start(result.x)
+            cap_c = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
+            res_c = self._estimate_multi_energy(
+                x0=x0_c,
+                measurement_rows=rows,
+                verbose=verbose,
+                final_diagnostics=True,
+                observability=current_observability,
+                _hint_lm_damping=0.0 if (x0_c is None or san_c) else float(getattr(result, "_final_lm_damping", 0.0)),
+                _max_iter_cap=cap_c,
+                _skip_terminal_alm=True,
+                _allow_bdr_inexact_stop=True,
+            )
+            if (
+                np.isfinite(res_c.objective)
+                and res_c.x is not None
+                and np.all(np.isfinite(res_c.x))
+                and (not np.isfinite(prev_obj_c) or res_c.objective < 0.80 * prev_obj_c)
+            ):
+                result = res_c
+                if result.converged or bool(getattr(result, "_iter_capped", False)):
+                    unconverged_streak = 0
+                consecutive_me_rejected = 0
+                failed_trial_solves = 0
+                need_identify = True
+                return True
+            for gr, old_w in prev_w_c.items():
+                self._multi_energy_weight[gr] = old_w
+            for gr, old_z in prev_z_c.items():
+                self._multi_energy_z[gr] = old_z
+            for gr, old_p in prev_pseudo_c.items():
+                me_is_pseudo[gr] = old_p
+            del removed[n_removed_before_c:]
+            return False
+
         try:
             while len(removed) < burst_remove_limit:
                 me_round_idx += 1
@@ -6732,6 +6883,8 @@ class HybridStateEstimator:
                 if not bad_items:
                     if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
                         me_rescue_rounds += 1
+                        continue
+                    if _try_me_feasibility_certificate():
                         continue
                     break
 
@@ -6803,6 +6956,8 @@ class HybridStateEstimator:
                     if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
                         me_rescue_rounds += 1
                         continue
+                    if _try_me_feasibility_certificate():
+                        continue
                     break
 
                 if len(cand_locals) >= 2 and result.H is not None and int(result.H.shape[1]) > 0:
@@ -6847,17 +7002,31 @@ class HybridStateEstimator:
                         if dec_r_me.size > 0:
                             cand_locals = [int(p) for p in dec_r_me.tolist()]
 
-                def _try_reanchor_me_critical_outliers(usable_loc_list: Sequence[int]) -> bool:
-                    """对多能耦合网中不可硬删但经 1-hop 局部主导性认证为源头强粗差的拟阵临界行执行保秩软重锚。"""
+                def _try_reanchor_me_critical_outliers(
+                    usable_loc_list: Sequence[int],
+                    crit_locs_override: Optional[Sequence[int]] = None,
+                    norm_override: Optional[np.ndarray] = None,
+                ) -> bool:
+                    """对多能耦合网中不可硬删但经 1-hop 局部主导性认证（或边界 KKT 物理可行性证书）为源头强粗差的临界行执行保秩软重锚。"""
                     nonlocal result, need_identify, unconverged_streak, consecutive_me_rejected, failed_trial_solves
-                    if not structural_protected_rows or result.H is None or normalized.size != rows.size:
+                    norm_use_me = normalized if norm_override is None else np.asarray(norm_override, dtype=np.float64)
+                    if result.H is None or norm_use_me.size != rows.size:
                         return False
-                    g_to_loc = {int(rows[idx_l]): idx_l for idx_l in range(rows.size)}
-                    crit_locs = [
-                        g_to_loc[gr]
-                        for gr in structural_protected_rows
-                        if gr in g_to_loc and gr < ctrl_start and gr not in reanchored_me_global_rows
-                    ]
+                    if crit_locs_override is not None:
+                        crit_locs = [
+                            int(lc)
+                            for lc in crit_locs_override
+                            if 0 <= int(lc) < rows.size and int(rows[int(lc)]) < ctrl_start and int(rows[int(lc)]) not in reanchored_me_global_rows
+                        ]
+                    else:
+                        if not structural_protected_rows:
+                            return False
+                        g_to_loc = {int(rows[idx_l]): idx_l for idx_l in range(rows.size)}
+                        crit_locs = [
+                            g_to_loc[gr]
+                            for gr in structural_protected_rows
+                            if gr in g_to_loc and gr < ctrl_start and gr not in reanchored_me_global_rows
+                        ]
                     if not crit_locs:
                         return False
                     cur_w_loc = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
@@ -6865,7 +7034,7 @@ class HybridStateEstimator:
                         result.H,
                         crit_locs,
                         usable_loc_list,
-                        normalized,
+                        norm_use_me,
                         cur_w_loc,
                         threshold,
                         row_thresholds=me_row_thr_cur,
@@ -6923,6 +7092,8 @@ class HybridStateEstimator:
                             continue
                         if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
                             me_rescue_rounds += 1
+                            continue
+                        if _try_me_feasibility_certificate():
                             continue
                         break
 
@@ -15754,12 +15925,38 @@ class HybridStateEstimator:
             )
         if gain_inverse_start is not None:
             self._record_profile_time("bad_data.gain_inverse", time.perf_counter() - gain_inverse_start)
+        # 截断（非驻点）多能估计：以一步牛顿前瞻残差进入统计检验，剥离未收敛暂态（驻点处二者恒等）
+        res_for_id = np.asarray(result.residual, dtype=np.float64)
+        me_lookahead_used = False
+        if (
+            is_multi_energy_result
+            and leverage is not None
+            and not bool(getattr(result, "converged", False))
+            and bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True))
+        ):
+            la_fac_me = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
+            try:
+                r_la_me = newton_lookahead_residual(H_lev, result.residual, lev_weights, factor=la_fac_me, gain_pu=gain_lev)
+            except Exception:
+                r_la_me = None
+            if r_la_me is not None and r_la_me.size == res_for_id.size:
+                res_for_id = r_la_me
+                me_lookahead_used = True
         normalized, critical_mask = compute_normalized_residuals_for_bad_data(
             result.residual,
             weights,
             leverage,
             is_pseudo=is_pseudo,
         )
+        if me_lookahead_used:
+            # 暂态稳健合取检验：当前残差与牛顿前瞻（预测驻点）残差同时显著才判为粗差
+            normalized_la_me, _crit_la_me = compute_normalized_residuals_for_bad_data(
+                res_for_id,
+                weights,
+                leverage,
+                is_pseudo=is_pseudo,
+            )
+            normalized = np.minimum(normalized, normalized_la_me)
         z_vals_hyb = (
             np.asarray(measurement_table.value, dtype=np.float64)
             if (measurement_table is not None and int(measurement_table.value.size) == result.residual.size)
@@ -15776,6 +15973,7 @@ class HybridStateEstimator:
             z_values=z_vals_hyb,
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
+        self._last_me_critical_mask = (id(result), np.asarray(critical_mask, dtype=bool).copy())
         n_eff_nc = (
             int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
             if is_pseudo is not None

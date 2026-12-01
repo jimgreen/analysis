@@ -58,6 +58,8 @@ from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
     build_equilibrated_superlu_factor,
+    newton_lookahead_residual,
+    bound_infeasibility_certificate_rows,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
@@ -4144,6 +4146,8 @@ class FluidStateEstimator:
     MAXIMUM_PRINCIPLE_PRESSURE_ENABLED = True
     # 双边积极集作用域：默认仅作用于有物理包络的热力 / 比焓状态（势能保持原下界 1e-12 积极集）
     TWO_SIDED_ACTIVE_SET_ALL_STATES = False
+    # 物理可行性证书的势能塌陷判据：势能低于物理基准的该比例视为贴住绝对压力正性硬边界
+    CERT_COLLAPSE_RATIO = 1.0e-4
 
     def _maximum_principle_envelope(self) -> Dict[str, float]:
         """基于离散最大值原理推导流体状态的物理可行包络。
@@ -5758,6 +5762,8 @@ class FluidStateEstimator:
 
         # 使用精确杠杆 h_ii = diag(H G^-1 H^T) = diag(H_pu G_pu^-1 H_pu^T) 在标幺良态空间计算标准化残差
         leverage = None
+        res_for_id = np.asarray(result.residual, dtype=np.float64)
+        self._last_bdr_lookahead_used = False
         if result.H is not None and result.H.shape[0] == n_meas and self.state_count > 0:
             cached_solver = getattr(self, "_last_aat_solver", None)
             cached_fac = cached_solver.last_cholmod_factor if cached_solver is not None else None
@@ -5805,6 +5811,21 @@ class FluidStateEstimator:
                 )
             except Exception:
                 leverage = None
+            # 截断（非驻点）估计：以一步牛顿前瞻残差替代当前残差进入统计检验，剥离未收敛暂态（驻点处二者恒等）
+            if (
+                leverage is not None
+                and not bool(getattr(result, "converged", False))
+                and bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True))
+            ):
+                la_fac = cached_lin_fac if cached_lin_fac is not None else (cached_fac if callable(cached_fac) else None)
+                r_la = None
+                try:
+                    r_la = newton_lookahead_residual(H_pu, result.residual, weights, factor=la_fac, gain_pu=gain_pu)
+                except Exception:
+                    r_la = None
+                if r_la is not None and r_la.size == n_meas:
+                    res_for_id = r_la
+                    self._last_bdr_lookahead_used = True
 
         if leverage is not None and leverage.size == n_meas:
             normalized, critical_mask = compute_normalized_residuals_for_bad_data(
@@ -5828,6 +5849,16 @@ class FluidStateEstimator:
                 is_pseudo=is_protected,
                 z_values=z_vals_bdr,
             )
+            if bool(getattr(self, "_last_bdr_lookahead_used", False)):
+                # 暂态稳健合取检验：仅当当前残差与牛顿前瞻（预测驻点）残差同时显著时才判为粗差，
+                # 剔除截断点上随收敛将消散的暂态大残差，同时不引入仅在线性外推下出现的新候选
+                normalized_la, _crit_la = compute_normalized_residuals_for_bad_data(
+                    res_for_id,
+                    weights,
+                    leverage,
+                    is_pseudo=is_protected,
+                )
+                normalized = np.minimum(normalized, normalized_la)
             # 掩蔽权重为 0（已剔除）的行不再上报
             normalized = np.where(weights > 0.0, normalized, 0.0)
         else:
@@ -5838,6 +5869,7 @@ class FluidStateEstimator:
                 0.0,
             )
 
+        self._last_fluid_critical_mask = (id(result), np.asarray(critical_mask, dtype=bool).copy())
         n_eff = int(np.count_nonzero((weights > 0.0) & (~is_protected) & (~critical_mask)))
         # 按流体物理量纲（压力/流量/供水温度/比焓/热功率/回水温度）构造分组标识：
         # 显式解耦热网供水温度（~95°C，组 3）与回水温度（~45°C，组 6），消除 2.2 倍比例噪声标准差混桶引发的供水温度误删
@@ -6132,16 +6164,22 @@ class FluidStateEstimator:
                 else 0
             )
 
-            def _try_reanchor_fluid_critical_outliers(usable_cands: Sequence[int]) -> bool:
-                """对不可硬删但经 1-hop 局部主导性认证为源头强粗差的拟阵临界行执行保秩软重锚，阻断邻域涂抹雪崩。"""
+            def _try_reanchor_fluid_critical_outliers(
+                usable_cands: Sequence[int],
+                crit_rows: Optional[Sequence[int]] = None,
+                norm_override: Optional[np.ndarray] = None,
+            ) -> bool:
+                """对不可硬删但经 1-hop 局部主导性认证（或边界 KKT 物理可行性证书）为源头强粗差的临界行执行保秩软重锚。"""
                 nonlocal cur_weight, res, need_identify, unconverged_streak, unconverged_total_rounds, consecutive_rejected_rounds
-                if not structural_crit_rows_set or res.H is None or norm_res.size != cur_weight.size:
+                crit_list = sorted(structural_crit_rows_set) if crit_rows is None else [int(c) for c in crit_rows]
+                norm_use = norm_res if norm_override is None else np.asarray(norm_override, dtype=np.float64)
+                if not crit_list or res.H is None or norm_use.size != cur_weight.size:
                     return False
                 re_pairs = select_dominant_critical_outliers_for_reanchor(
                     res.H,
-                    sorted(structural_crit_rows_set),
+                    crit_list,
                     usable_cands,
-                    norm_res,
+                    norm_use,
                     cur_weight,
                     threshold_value,
                     row_thresholds=getattr(self, "_last_fluid_per_row_thr", None),
@@ -6207,6 +6245,36 @@ class FluidStateEstimator:
                 consecutive_rejected_rounds = 0
                 need_identify = True
                 return True
+            def _try_feasibility_certificate() -> bool:
+                """边界 KKT 物理可行性证书：贴硬边界状态上的临界强残差行交由保秩软重锚（不依赖已归零的归一化残差）。"""
+                if res is None or res.H is None or res.x is None or res.residual is None:
+                    return False
+                cm_pair = getattr(self, "_last_fluid_critical_mask", None)
+                crit_c = cm_pair[1] if (isinstance(cm_pair, tuple) and len(cm_pair) == 2 and cm_pair[0] == id(res)) else None
+                lo_c, hi_c = self.state_bounds()
+                lo_eff = np.asarray(lo_c, dtype=np.float64).copy()
+                if self.n_potential > 0:
+                    # 物理塌陷判据：势能低于其物理基准的 CERT_COLLAPSE_RATIO 倍（绝对压力趋零）即视为贴住正性硬边界
+                    pot_sc_c = np.asarray(self.state_base_scales(), dtype=np.float64)[: self.n_potential]
+                    lo_eff[: self.n_potential] = np.maximum(
+                        lo_eff[: self.n_potential],
+                        np.maximum(1.0e-12, float(self.CERT_COLLAPSE_RATIO) * pot_sc_c),
+                    )
+                rows_c, strength_c = bound_infeasibility_certificate_rows(
+                    res.H,
+                    res.residual,
+                    cur_weight,
+                    res.x,
+                    lo_eff,
+                    hi_c,
+                    critical_mask=crit_c,
+                    protected_mask=is_protected,
+                )
+                rows_c = [rc for rc in rows_c if rc not in removed_rows_set and rc not in reanchored_crit_rows_set]
+                if not rows_c:
+                    return False
+                return _try_reanchor_fluid_critical_outliers([], crit_rows=rows_c, norm_override=strength_c)
+
             while len(removed_items) < burst_total_cap:
                 fluid_round_idx += 1
                 if need_identify:
@@ -6230,6 +6298,8 @@ class FluidStateEstimator:
                     row_to_item = {int(it.row_pos): it for it in bad_list}
                     need_identify = False
                 if not bad_list:
+                    if _try_feasibility_certificate():
+                        continue
                     break
                 extreme_only = len(removed_items) >= total_cap
                 severe_burst_only_f = len(removed_items) >= ext_total_cap
@@ -6283,6 +6353,8 @@ class FluidStateEstimator:
                             continue
                     cand_rows.append(r_p)
                 if not cand_rows:
+                    if _try_feasibility_certificate():
+                        continue
                     break
                 cand_norms = [float(norm_res[r]) for r in cand_rows]
                 if len(cand_rows) >= 2 and res.H is not None and self.state_count > 0:
@@ -6331,6 +6403,8 @@ class FluidStateEstimator:
                         cand_norms = [cand_norms[up_i] for up_i in usable_f_p]
                 if not cand_rows:
                     if (structural_crit_rows_set - reanchored_crit_rows_set) and _try_reanchor_fluid_critical_outliers([]):
+                        continue
+                    if _try_feasibility_certificate():
                         continue
                     break
                 f_row_thr_cur = getattr(self, "_last_fluid_per_row_thr", None)
