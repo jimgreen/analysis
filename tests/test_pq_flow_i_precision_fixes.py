@@ -1,0 +1,185 @@
+"""针对极端压测 PQ_Flow_I 通道精度优化的四维治本专项回归单元测试。"""
+
+from types import SimpleNamespace
+import numpy as np
+import pytest
+from scipy.sparse import csc_matrix, csr_matrix
+
+from model.meas_type import (
+    DEVICE_TYPE_ACBranch,
+    DEVICE_TYPE_ACNode,
+    DEVICE_TYPE_DCBranch,
+    DEVICE_TYPE_DCNode,
+    MEAS_TYPE_P_FROM,
+    MEAS_TYPE_V,
+)
+from secore.fluid_se import FluidStateEstimator
+from secore.se_math import (
+    apply_potential_to_rate_noise_envelope,
+    build_electric_measurement_group_ids,
+    decorrelate_bad_data_candidates_one_step,
+)
+
+
+def test_potential_to_rate_envelope_gates_and_zero_masking():
+    """验证势-率跨通道方差传播包络：
+    1) 无噪/常规 1σ 小噪（pot_bg_scale <= 1.50）严格休眠零改动；
+    2) 高势噪声下轻载正常测点（|z| < |z_est| <= 1.5 * sig）与同号主干测点被精准保护；
+    3) 爆冲粗差（|z| >> |z_est|）、反号粗差（z * z_est < 0）及重载掉零粗差（|z_est| >> sig, z≈0）零掩蔽。
+    """
+    n_rows = 6
+    rate_rows = np.arange(n_rows, dtype=np.intp)
+    sig_ind = np.full(n_rows, 20.0, dtype=np.float64)
+    w = np.full(n_rows, 100.0, dtype=np.float64)
+    lev = np.full(n_rows, 0.002, dtype=np.float64)  # w*h = 0.2
+    # 0: 轻载正常被势噪推高 est; 1: 同号主干正常偏差; 2: 爆冲粗差; 3: 反号粗差; 4: 重载掉零粗差; 5: 高杠杆爆冲粗差
+    z_vals = np.array([0.05, 650.0, 17.0, -5.0, 0.01, 17.0], dtype=np.float64)
+    z_est = np.array([6.50, 420.0, 2.0, 5.0, 80.0, 15.0], dtype=np.float64)
+    lev[5] = 0.009  # w*h = 0.9（高杠杆）
+
+    # 1) 门控休眠检验
+    thr_dormant = apply_potential_to_rate_noise_envelope(
+        None,
+        4.0,
+        n_rows,
+        rate_rows=rate_rows,
+        induced_1sigma=sig_ind,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+        pot_bg_scale=1.20,
+    )
+    assert thr_dormant is None
+
+    # 2) 高势噪声激活检验
+    thr_act = apply_potential_to_rate_noise_envelope(
+        None,
+        4.0,
+        n_rows,
+        rate_rows=rate_rows,
+        induced_1sigma=sig_ind,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+        pot_bg_scale=8.5,
+    )
+    assert thr_act is not None
+    # 0（轻载 FP）与 1（同号主干 FP）阈值显著抬升
+    assert thr_act[0] > 300.0
+    assert thr_act[1] > 180.0
+    # 2（爆冲）、3（反号）、4（重载掉零）、5（高杠杆爆冲）严格保持原基准阈值 4.0（零掩蔽）
+    assert thr_act[2] == pytest.approx(4.0)
+    assert thr_act[3] == pytest.approx(4.0)
+    assert thr_act[4] == pytest.approx(4.0)
+    assert thr_act[5] == pytest.approx(4.0)
+
+
+def test_build_electric_measurement_group_ids_separates_ac_and_dc():
+    """交直流混联表应将 DC 势/率解耦至 13/14，纯 AC 表保持 11/12 兼容。"""
+    n_each = 120
+    dt_hyb = np.concatenate([
+        np.full(n_each, DEVICE_TYPE_ACNode, dtype=np.int16),
+        np.full(n_each, DEVICE_TYPE_ACBranch, dtype=np.int16),
+        np.full(n_each, DEVICE_TYPE_DCNode, dtype=np.int16),
+        np.full(n_each, DEVICE_TYPE_DCBranch, dtype=np.int16),
+    ])
+    mt_hyb = np.concatenate([
+        np.full(n_each, MEAS_TYPE_V, dtype=np.int16),
+        np.full(n_each, MEAS_TYPE_P_FROM, dtype=np.int16),
+        np.full(n_each, MEAS_TYPE_V, dtype=np.int16),
+        np.full(n_each, MEAS_TYPE_P_FROM, dtype=np.int16),
+    ])
+    tbl_hyb = SimpleNamespace(device_type_code=dt_hyb, meas_type_code=mt_hyb)
+    g_hyb = build_electric_measurement_group_ids(tbl_hyb, (MEAS_TYPE_V,))
+    assert g_hyb is not None
+    assert np.all(g_hyb[:n_each] == 11)
+    assert np.all(g_hyb[n_each : 2 * n_each] == 12)
+    assert np.all(g_hyb[2 * n_each : 3 * n_each] == 13)
+    assert np.all(g_hyb[3 * n_each :] == 14)
+
+    # 纯 AC 表退化保持 11/12
+    tbl_ac = SimpleNamespace(
+        device_type_code=dt_hyb[: 2 * n_each],
+        meas_type_code=mt_hyb[: 2 * n_each],
+    )
+    g_ac = build_electric_measurement_group_ids(tbl_ac, (MEAS_TYPE_V,))
+    assert g_ac is not None
+    assert set(np.unique(g_ac).tolist()) == {11, 12}
+
+
+def test_decorrelate_unwitnessed_same_branch_hetero_weight_arbitration():
+    """无额外见证簇的同支路异构权重极强相关对：精确高权端不得被低权巨型坏端反杀。"""
+    # 构造 1 状态变量 q，3 条量测：
+    # row 0: 高权精确端 (w=2500, z=0.03)
+    # row 1: 低权巨型坏端 (w=200, z=-13.0)
+    # row 2: 弱参考伪量测 (w=1.0, z=0.03)
+    H = csr_matrix(np.array([[1.0], [1.0], [1.0]], dtype=np.float64))
+    w = np.array([2500.0, 200.0, 1.0], dtype=np.float64)
+    z = np.array([0.03, -13.0, 0.03], dtype=np.float64)
+    # WLS 闭式解：x_hat = sum(w*z)/sum(w)
+    x_hat = float(np.dot(w, z) / np.sum(w))
+    r = z - x_hat
+    G = float(np.sum(w))
+
+    class _ScalarFac:
+        def __call__(self, rhs):
+            return np.asarray(rhs, dtype=np.float64) / G
+
+        def solve(self, rhs):
+            return np.asarray(rhs, dtype=np.float64) / G
+
+    # 给 row 0 略低阈值使其初始相对显著度排在 row 1 之前，真刀真枪触发无见证异构权重对仲裁分支
+    dec_rows, _ = decorrelate_bad_data_candidates_one_step(
+        H,
+        r,
+        w,
+        candidate_rows=[0, 1],
+        candidate_norms=[100.0, 95.0],
+        cholmod_factor=_ScalarFac(),
+        threshold=3.0,
+        row_thresholds=np.array([3.0, 3.6, 3.0], dtype=np.float64),
+    )
+    assert dec_rows.size >= 1
+    # 仲裁后真坏端 row 1 必须排在首位（压过初始排首位的高权精确端 row 0）
+    assert int(dec_rows[0]) == 1
+
+
+def test_fluid_sanitize_vacuum_potential_state():
+    """验证流体局部真空奇点坑节点能按 1-hop 非真空邻接势能均值复位，且正常状态零触发。"""
+    n = 60
+    # 链状拓扑 0-1-2-...-59
+    edge_i = np.arange(n - 1, dtype=np.int64)
+    edge_j = np.arange(1, n, dtype=np.int64)
+    net = SimpleNamespace(
+        potential_power=2.0,
+        edge_i=edge_i,
+        edge_j=edge_j,
+        passive_edge_pos=np.arange(n - 1, dtype=np.int64),
+    )
+    est = object.__new__(FluidStateEstimator)
+    est.network = net
+    est.n_potential = n
+    est.n_passive_flow = 0
+    est.base_passive_flow = n
+    est.base_supply_temperature = n
+    est._mixed_active = lambda: False
+
+    # 1) 正常全网压力 ~30 bar（势能 900），零触发
+    x_clean = np.full(n, 900.0, dtype=np.float64)
+    out_c, mod_c = est.sanitize_vacuum_potential_state(x_clean)
+    assert mod_c is False
+    assert out_c is x_clean
+
+    # 2) 节点 10 与节点 30 跌入真空坑 p = 0.01 bar（势能 1e-4），应局部复位回 900.0
+    x_vac = x_clean.copy()
+    x_vac[10] = 1.0e-4
+    x_vac[30] = 1.0e-6
+    out_v, mod_v = est.sanitize_vacuum_potential_state(x_vac)
+    assert mod_v is True
+    assert out_v is not None
+    assert out_v[10] == pytest.approx(900.0, rel=1e-6)
+    assert out_v[30] == pytest.approx(900.0, rel=1e-6)
+    # 其余健康节点保持精确不变
+    assert out_v[0] == pytest.approx(900.0)

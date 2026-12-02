@@ -71,6 +71,7 @@ from secore.se_math import (
     check_residual_curvature_damping_stall,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
+    apply_potential_to_rate_noise_envelope,
     deleted_prediction_magnitude_proxy,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
@@ -7209,6 +7210,34 @@ class FluidStateEstimator:
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False)),
             min_bucket_size=8,
         )
+        # 势-流跨通道非线性方差传播包络：当本流体域压力背景噪声显著超标 (>1.5σ) 时，
+        # 按 q = c * sqrt(|Δπ|) 将两端压力噪声向无源管道流量测点精确传播，根除高导轻载管假阳性
+        if (
+            fluid_group_ids is not None
+            and table is not None
+            and z_vals_f_id is not None
+            and result.z_est is not None
+            and result.x is not None
+            and self.n_potential > 0
+        ):
+            per_row_thr = self.apply_fluid_potential_to_flow_envelope(
+                per_row_thr,
+                eff_threshold,
+                pot_x=np.asarray(result.x[: self.n_potential], dtype=np.float64),
+                pot_mask=(fluid_group_ids == 1) & (weights > 0.5) & (~is_protected) & (~critical_mask),
+                flow_mask=(fluid_group_ids == 2) & (weights > 0.0) & (~is_protected) & (~critical_mask),
+                device_type_codes=np.asarray(table.device_type_code, dtype=np.int16),
+                device_pos=np.asarray(table.device_pos, dtype=np.int64),
+                residual=np.asarray(result.residual, dtype=np.float64),
+                normalized=normalized,
+                weights=weights,
+                z_values=z_vals_f_id,
+                z_est=np.asarray(result.z_est, dtype=np.float64),
+                leverage=leverage,
+                bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False)),
+                mem_key_base=-50000,
+            )
         self._last_fluid_per_row_thr = per_row_thr
         self._last_fluid_group_ids = fluid_group_ids
         hit_pos = (
@@ -7240,6 +7269,158 @@ class FluidStateEstimator:
         self.bad_data = bad
         self.normalized_residual = normalized
         return bad, normalized
+
+    def sanitize_vacuum_potential_state(
+        self,
+        state_vec: Optional[np.ndarray],
+        *,
+        collapse_ratio: float = 0.08,
+        max_frac: float = 0.15,
+    ) -> Tuple[Optional[np.ndarray], bool]:
+        """局部净化流体温启动状态中的真空奇点坑节点（p < collapse_ratio * med_p）。
+
+        数学原理：当强坏流量在首轮将极少数相邻节点压力拉穿至 p -> 0+ 真空奇点时，
+        ∂(p^α)/∂p -> 0 导致雅可比奇异黑洞；删坏后若原样温启动，健康节点难以跳出黑洞并将周边
+        全部正常流量测点连带屠杀。本方法仅对占比 < max_frac 的极少数真空节点以 1-hop 正常邻接
+        势能均值复位（同步刷新受影响无源管道混合流量初值），理想无噪与正常工况零触发零改动。
+        """
+        if state_vec is None or self.n_potential < 32:
+            return state_vec, False
+        xv = np.asarray(state_vec, dtype=np.float64)
+        if xv.size < self.n_potential or not np.all(np.isfinite(xv)):
+            return state_vec, False
+        net = self.network
+        pw = max(float(net.potential_power), 1.0e-12)
+        pot = np.maximum(xv[: self.n_potential], 1.0e-12)
+        p_arr = pot ** (1.0 / pw)
+        med_p = float(np.median(p_arr))
+        if not np.isfinite(med_p) or med_p <= 1.0e-2:
+            return state_vec, False
+        vac_mask = p_arr < (float(collapse_ratio) * med_p)
+        n_vac = int(np.count_nonzero(vac_mask))
+        if n_vac <= 0 or n_vac >= int(max(1, int(float(max_frac) * self.n_potential))):
+            return state_vec, False
+
+        cleaned = xv.copy()
+        med_pot = float(med_p ** pw)
+        ei = np.asarray(net.edge_i, dtype=np.intp)
+        ej = np.asarray(net.edge_j, dtype=np.intp)
+        # 向量化统计每个真空节点 1-hop 非真空邻接节点的势能均值
+        nb_sum = np.zeros(self.n_potential, dtype=np.float64)
+        nb_cnt = np.zeros(self.n_potential, dtype=np.int64)
+        if ei.size > 0 and ej.size == ei.size:
+            vi_vac = vac_mask[ei] & (~vac_mask[ej])
+            if np.any(vi_vac):
+                np.add.at(nb_sum, ei[vi_vac], pot[ej[vi_vac]])
+                np.add.at(nb_cnt, ei[vi_vac], 1)
+            vj_vac = vac_mask[ej] & (~vac_mask[ei])
+            if np.any(vj_vac):
+                np.add.at(nb_sum, ej[vj_vac], pot[ei[vj_vac]])
+                np.add.at(nb_cnt, ej[vj_vac], 1)
+        vac_idx = np.flatnonzero(vac_mask)
+        repl_pot = np.where(nb_cnt[vac_idx] > 0, nb_sum[vac_idx] / np.maximum(nb_cnt[vac_idx], 1), med_pot)
+        cleaned[vac_idx] = np.maximum(repl_pot, 1.0e-12)
+        # 混合列式下同步刷新与被救出真空节点相连的无源管道流量状态，消除旧的数百倍虚流残留冲击
+        if self._mixed_active() and self.n_passive_flow > 0 and cleaned.size >= self.base_supply_temperature:
+            pe = np.asarray(net.passive_edge_pos, dtype=np.intp)
+            inc_vac = vac_mask[ei[pe]] | vac_mask[ej[pe]]
+            if np.any(inc_vac):
+                q_ref = self._classic_passive_flows(cleaned[: self.n_potential])
+                q_sl = cleaned[self.base_passive_flow : self.base_supply_temperature]
+                q_sl[inc_vac] = q_ref[inc_vac]
+        return cleaned, True
+
+    def apply_fluid_potential_to_flow_envelope(
+        self,
+        per_row_thr: Optional[np.ndarray],
+        base_thr: float,
+        *,
+        pot_x: np.ndarray,
+        pot_mask: np.ndarray,
+        flow_mask: np.ndarray,
+        device_type_codes: np.ndarray,
+        device_pos: np.ndarray,
+        residual: np.ndarray,
+        normalized: np.ndarray,
+        weights: np.ndarray,
+        z_values: np.ndarray,
+        z_est: np.ndarray,
+        leverage: Optional[np.ndarray] = None,
+        bucket_scale_memory: Optional[Dict[int, float]] = None,
+        update_scale_memory: bool = False,
+        mem_key_base: int = -50000,
+    ) -> Optional[np.ndarray]:
+        """按流体非线性阻力律 q = c * sign(Δπ) * sqrt(|Δπ|) 将势通道背景压力噪声传播至无源管道流量包络。"""
+        n_rows = int(weights.size)
+        if n_rows <= 0 or pot_x.size < self.n_potential or self.n_potential <= 0:
+            return per_row_thr
+        p_m = np.asarray(pot_mask, dtype=bool)
+        f_m = np.asarray(flow_mask, dtype=bool)
+        if int(np.count_nonzero(p_m)) < 8 or not np.any(f_m):
+            return per_row_thr
+        # 剥离准零死区后在势通道高冗余主体上估计无偏背景标准化膨胀率与物理压力标准差
+        p_pos = p_m & (normalized > 2.5e-2)
+        p_use = p_pos if int(np.count_nonzero(p_pos)) >= 8 else p_m
+        norm_p = np.asarray(normalized[p_use], dtype=np.float64)
+        if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+            s_p = np.clip(1.0 - weights[p_use] * np.maximum(np.asarray(leverage, dtype=np.float64)[p_use], 0.0), 0.0, 1.0)
+            gam = 0.02
+            eta_p = np.sqrt(s_p / np.maximum((1.0 - gam) * s_p + gam, 1.0e-12))
+            norm_p = norm_p / np.maximum(eta_p, 0.25)
+        pot_bg_scale = float(robust_half_normal_scale(norm_p))
+        sigma_p = float(robust_half_normal_scale(np.abs(residual[p_use])))
+        sc_key = int(mem_key_base) - 1
+        sp_key = int(mem_key_base) - 2
+        if bucket_scale_memory is not None:
+            if sc_key in bucket_scale_memory:
+                pot_bg_scale = max(pot_bg_scale, 0.92 * float(bucket_scale_memory[sc_key]))
+            if sp_key in bucket_scale_memory:
+                sigma_p = max(sigma_p, 0.92 * float(bucket_scale_memory[sp_key]))
+        if pot_bg_scale <= 1.50 or not np.isfinite(sigma_p) or sigma_p <= 1.0e-9:
+            return per_row_thr
+        if bucket_scale_memory is not None and update_scale_memory:
+            bucket_scale_memory[sc_key] = max(bucket_scale_memory.get(sc_key, 0.0), min(pot_bg_scale, 5000.0))
+            bucket_scale_memory[sp_key] = max(bucket_scale_memory.get(sp_key, 0.0), sigma_p)
+
+        pipe_codes = tuple(int(c) for n, c in DEVICE_TYPE_CODES.items() if str(n).endswith("Pipe"))
+        if not pipe_codes:
+            return per_row_thr
+        f_rows = np.flatnonzero(f_m & np.isin(device_type_codes, pipe_codes))
+        if f_rows.size == 0:
+            return per_row_thr
+        net = self.network
+        n_edges = int(net.edge_i.size)
+        epos = device_pos[f_rows]
+        valid_e = (epos >= 0) & (epos < n_edges)
+        if not np.any(valid_e):
+            return per_row_thr
+        f_rows = f_rows[valid_e]
+        epos = epos[valid_e]
+        c_e = np.asarray(net.edge_conductance, dtype=np.float64)[epos]
+        pos_c = np.isfinite(c_e) & (c_e > 1.0e-12)
+        if not np.any(pos_c):
+            return per_row_thr
+        f_rows = f_rows[pos_c]
+        epos = epos[pos_c]
+        c_e = c_e[pos_c]
+
+        pw = max(float(net.potential_power), 1.0e-12)
+        p_node = np.maximum(pot_x[: self.n_potential], 1.0e-12) ** (1.0 / pw)
+        sigma_pi = pw * (p_node ** (pw - 1.0)) * sigma_p
+        sig_dpi = np.hypot(sigma_pi[net.edge_i[epos]], sigma_pi[net.edge_j[epos]])
+        induced_1sigma = c_e * np.sqrt(np.maximum(sig_dpi, 0.0))
+        return apply_potential_to_rate_noise_envelope(
+            per_row_thr,
+            base_thr,
+            n_rows,
+            rate_rows=f_rows,
+            induced_1sigma=induced_1sigma,
+            weights=weights,
+            z_values=z_values,
+            z_est=z_est,
+            leverage=leverage,
+            pot_bg_scale=pot_bg_scale,
+        )
 
     def estimate_with_bad_data_removal(
         self,
@@ -7394,8 +7575,11 @@ class FluidStateEstimator:
                     res = flat_init_res
                     init_was_capped = bool(getattr(res, "_iter_capped", False))
             need_huber_init = not res.converged and not init_was_capped
-            # WLS 崩溃点为 0：是否需要稳健（Huber）初始化应由残差污染程度判定，而非初值是否收敛——
-            # 已收敛的 WLS 解同样可能被强粗差整体拖偏（如区域压力塌陷至下界），BDR 若从该点起步将误删正常量测
+            # WLS 崩溃点为 0：是否需要稳健（Huber）初始化应由残差污染程度或局部真空塌陷判定，而非初值是否收敛——
+            # 已收敛的 WLS 解同样可能被强粗差整体拖偏（或将局部节点压入 p->0+ 真空奇点），BDR 若从该点起步将连带误删正常量测
+            san_init_x, has_init_vacuum = self.sanitize_vacuum_potential_state(res.x)
+            if (not need_huber_init) and has_init_vacuum:
+                need_huber_init = True
             if (not need_huber_init) and res.residual is not None:
                 real_h_chk = (cur_weight > 0.0) & (~is_protected)
                 if np.any(real_h_chk):
@@ -7406,7 +7590,7 @@ class FluidStateEstimator:
                 hub_init_x = (
                     self.initial_state(flat_start=True)
                     if (not np.all(np.isfinite(res.x)))
-                    else res.x
+                    else (san_init_x if has_init_vacuum else res.x)
                 )
                 hub_res = self.estimate(
                     x0=hub_init_x,
@@ -7946,7 +8130,8 @@ class FluidStateEstimator:
                     trial_rows = cur_batch_rows
                     t_weight = cur_weight.copy()
                     t_weight[trial_rows] = 0.0
-                    hint_damp = float(getattr(res, "_final_lm_damping", 0.0))
+                    warm_f_x0, warm_f_san = self.sanitize_vacuum_potential_state(res.x)
+                    hint_damp = 0.0 if warm_f_san else float(getattr(res, "_final_lm_damping", 0.0))
                     rem_f_cands = len(cand_rows) - len(trial_rows)
                     mid_batch_cap = (
                         min(int(self.max_iter), 16 if self.state_count >= 5000 else 24)
@@ -7962,7 +8147,7 @@ class FluidStateEstimator:
                         else (36 if (self.state_count >= 16 and 36 < int(self.max_iter)) else None)
                     )
                     trial_res = self.estimate(
-                        x0=res.x,
+                        x0=warm_f_x0,
                         observability=obs,
                         _weight_override=t_weight,
                         _hint_lm_damping=hint_damp,

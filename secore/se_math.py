@@ -3549,12 +3549,14 @@ def build_electric_measurement_group_ids(
     *,
     min_rows: int = 200,
 ) -> Optional[np.ndarray]:
-    """构造电力系统观测流形物理量纲分组标识（11=标幺电压幅值势量纲, 12=有功/无功/电流潮流率量纲）。
+    """构造电力系统观测流形物理量纲分组标识（AC: 11=电压势/12=功率电流率；交直流混联时 DC 独立分桶: 13=直流电压势/14=直流功率电流率）。
 
-    数学原理：在比例随机量测误差下，标幺电压幅值（基准 ~1.0 pu，高名义权重）与支路/注入功率及电流
-    （基准 ~0.01~0.3 pu，中低名义权重）具有正交的背景加权残差信噪比尺度；显式分离两类物理量纲后，
-    可在各自子流形内独立执行 50% 崩溃点稳健尺度校准，既根除高底噪下健康电压测点的大面积误删，
-    又保持功率/电流粗差的高灵敏检出。小规模标准算例（行数 <= min_rows）返回 None 以保持精确标量基准阈值。
+    数学原理：
+    1. 标幺电压幅值（基准 ~1.0 pu，高名义权重）与支路/注入功率及电流（基准 ~0.01~0.3 pu，中低名义权重）
+       具有正交的背景加权残差信噪比尺度；
+    2. 交直流混联电网中，直流支路标幺电导 G = 1/R 常达 500~10000（比交流线路电纳高 1~2 个数量级），
+       显式将 DC 势/率子流形（13/14）从 AC（11/12）解耦后，既避免 AC 主体稀释低阻 DC 支路的异方差校准，
+       又保持纯 AC / 纯 DC 与小规模标准算例（行数 <= min_rows）的精确兼容退化。
     """
     if measurement_table is None:
         return None
@@ -3566,8 +3568,37 @@ def build_electric_measurement_group_ids(
         return None
     groups = np.full(mt_arr.size, 12, dtype=np.int64)
     v_codes = tuple(int(c) for c in voltage_type_codes)
+    is_v = np.isin(mt_arr, v_codes) if v_codes else np.zeros(mt_arr.size, dtype=bool)
     if v_codes:
-        groups[np.isin(mt_arr, v_codes)] = 11
+        groups[is_v] = 11
+    dt_raw = getattr(measurement_table, "device_type_code", None)
+    if dt_raw is not None:
+        dt_arr = np.asarray(dt_raw, dtype=np.int16).ravel()
+        if dt_arr.size == mt_arr.size:
+            try:
+                from model.meas_type import DEVICE_TYPE_CODES
+            except Exception:
+                DEVICE_TYPE_CODES = None
+            if DEVICE_TYPE_CODES:
+                ac_codes = tuple(int(c) for n, c in DEVICE_TYPE_CODES.items() if str(n).startswith("AC"))
+                dc_codes = tuple(
+                    int(c)
+                    for n, c in DEVICE_TYPE_CODES.items()
+                    if str(n).startswith("DC") and not str(n).startswith("DCAC")
+                )
+                if ac_codes and dc_codes:
+                    is_ac = np.isin(dt_arr, ac_codes)
+                    is_dc = np.isin(dt_arr, dc_codes)
+                    w_raw = getattr(measurement_table, "weight", None)
+                    if w_raw is not None and int(np.asarray(w_raw).size) == mt_arr.size:
+                        real_w_m = np.asarray(w_raw, dtype=np.float64).ravel() > 0.5
+                        n_ac_eff = int(np.count_nonzero(is_ac & real_w_m))
+                        n_dc_eff = int(np.count_nonzero(is_dc & real_w_m))
+                    else:
+                        n_ac_eff = int(np.count_nonzero(is_ac))
+                        n_dc_eff = int(np.count_nonzero(is_dc))
+                    if n_ac_eff >= 48 and n_dc_eff >= 48:
+                        groups[is_dc] = np.where(is_v[is_dc], 13, 14)
     return groups
 
 
@@ -3668,10 +3699,10 @@ def compute_adaptive_bad_threshold(
     critical_mask: Optional[np.ndarray] = None,
     group_ids: Optional[np.ndarray] = None,
     potential_group_ids: Sequence[int] = (
-        1, 3, 4, 6, 11, 21, 23, 24, 31, 33, 34, 36, 41, 43, 44, 51, 53, 54
+        1, 3, 4, 6, 11, 13, 21, 23, 24, 31, 33, 34, 36, 41, 43, 44, 51, 53, 54
     ),
     rate_group_ids: Sequence[int] = (
-        2, 5, 12, 22, 25, 32, 35, 42, 45, 52, 55
+        2, 5, 12, 14, 22, 25, 32, 35, 42, 45, 52, 55
     ),
     z_values: Optional[np.ndarray] = None,
     z_est: Optional[np.ndarray] = None,
@@ -4289,6 +4320,139 @@ def compute_adaptive_bad_threshold(
             _calibrate_jacobian_induced_hetero(valid, 0)
 
     return tau_scale, per_row_thr
+
+
+def apply_potential_to_rate_noise_envelope(
+    per_row_thr: Optional[np.ndarray],
+    base_thr: float,
+    n_rows: int,
+    *,
+    rate_rows: np.ndarray,
+    induced_1sigma: np.ndarray,
+    weights: np.ndarray,
+    z_values: np.ndarray,
+    z_est: np.ndarray,
+    leverage: Optional[np.ndarray] = None,
+    pot_bg_scale: float = 0.0,
+    pot_scale_gate: float = 1.50,
+    beta_light: float = 0.45,
+    beta_same_sign: float = 0.25,
+    light_est_mult: float = 1.50,
+    same_sign_ratio_cap: float = 2.50,
+) -> Optional[np.ndarray]:
+    """跨通道势-率方差传播包络校准（Cross-Channel Potential-to-Rate Variance Propagation Envelope）。
+
+    数学原理：
+    当势通道（节点压力/直流电压）存在显著超标背景噪声（``pot_bg_scale > pot_scale_gate``）时，
+    两端势变量状态估计抖动会通过高管导流体阻力律 ``q = c * sign(Δπ) * sqrt(|Δπ|)`` 或低阻直流支路
+    ``P = V_i * (V_i - V_j) / R`` 向正常率测点诱导出量级为 ``induced_1sigma`` 的物理表观残差，
+    而率通道主体中位数因多数支路未受两端强噪夹击而无法察觉。
+    反掩蔽安全设计：
+    1. 严格门控：无噪与常规 1σ 高斯小噪算例（``pot_bg_scale <= 1.50``）100% 休眠零改动；
+    2. 轻载诱导保护：仅当 ``|z| < |z_est|`` 且 ``|z_est| <= 1.5 * induced_1sigma``（估计流完全落在端点势噪声诱导包络内、
+       表计自身读数更温和）时应用 ``beta_light`` 正交合成，对真实大流量表掉零粗差与爆冲粗差严格零掩蔽；
+    3. 同号主干保护：仅当 ``z * z_est > 0`` 且量级比 ``<= 2.5`` 时应用温和 ``beta_same_sign`` 正交合成，
+       对反号与倍增爆冲粗差严格零掩蔽。
+    """
+    tau = float(base_thr)
+    if (
+        not np.isfinite(tau)
+        or tau <= 0.0
+        or not np.isfinite(float(pot_bg_scale))
+        or float(pot_bg_scale) <= float(pot_scale_gate)
+        or n_rows <= 0
+    ):
+        return per_row_thr
+    r_idx = np.asarray(rate_rows, dtype=np.intp).ravel()
+    sig_ind = np.asarray(induced_1sigma, dtype=np.float64).ravel()
+    if r_idx.size == 0 or sig_ind.size != r_idx.size:
+        return per_row_thr
+    w_arr = np.asarray(weights, dtype=np.float64).ravel()
+    zv_arr = np.asarray(z_values, dtype=np.float64).ravel()
+    ze_arr = np.asarray(z_est, dtype=np.float64).ravel()
+    if w_arr.size != n_rows or zv_arr.size != n_rows or ze_arr.size != n_rows:
+        return per_row_thr
+
+    valid_r = (
+        (r_idx >= 0)
+        & (r_idx < n_rows)
+        & np.isfinite(sig_ind)
+        & (sig_ind > 1.0e-12)
+    )
+    if not np.any(valid_r):
+        return per_row_thr
+    r_idx = r_idx[valid_r]
+    sig_ind = sig_ind[valid_r]
+
+    w_r = w_arr[r_idx]
+    z_r = zv_arr[r_idx]
+    ze_r = ze_arr[r_idx]
+    ok_v = np.isfinite(w_r) & (w_r > 0.0) & np.isfinite(z_r) & np.isfinite(ze_r)
+    if not np.any(ok_v):
+        return per_row_thr
+    r_idx = r_idx[ok_v]
+    sig_ind = sig_ind[ok_v]
+    w_r = w_r[ok_v]
+    z_r = z_r[ok_v]
+    ze_r = ze_r[ok_v]
+
+    abs_z = np.abs(z_r)
+    abs_ze = np.abs(ze_r)
+    # 情形 A：轻载正常表计被两端势噪声拉高估计值（严格排除 |z| >= |z_est| 的爆冲粗差及 |z_est| >> sig_ind 的重载掉零粗差）
+    is_light_induced = (abs_z < abs_ze) & (abs_ze <= float(light_est_mult) * sig_ind)
+    # 情形 B：同号且量级一致的主干支路因势噪声引起的估计偏差（严格排除反号与 >2.5x 倍增粗差）
+    # 使用留一预测幅值代理替代裸 z_est，杜绝高杠杆爆冲粗差把 z_est 拉向自身而伪装成同号量级一致
+    if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+        lev_r_all = np.asarray(leverage, dtype=np.float64).ravel()[r_idx]
+        ze_b = deleted_prediction_magnitude_proxy(z_r, ze_r, z_r - ze_r, w_r, lev_r_all)
+    else:
+        ze_b = ze_r
+    same_sign = (z_r * ze_b) > 0.0
+    abs_ze_b = np.abs(ze_b)
+    min_mag = np.minimum(abs_z, abs_ze_b)
+    max_mag = np.maximum(abs_z, abs_ze_b)
+    is_same_mag = same_sign & (min_mag > 1.0e-12) & (max_mag <= float(same_sign_ratio_cap) * min_mag)
+
+    beta = np.zeros(r_idx.size, dtype=np.float64)
+    if np.any(is_same_mag):
+        beta = np.where(is_same_mag, float(beta_same_sign), beta)
+    if np.any(is_light_induced):
+        beta = np.where(is_light_induced, np.maximum(beta, float(beta_light)), beta)
+    active = beta > 0.0
+    if not np.any(active):
+        return per_row_thr
+
+    r_act = r_idx[active]
+    sig_act = sig_ind[active]
+    w_act = w_r[active]
+    beta_act = beta[active]
+
+    gam = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+    if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+        lev_act = np.maximum(np.asarray(leverage, dtype=np.float64).ravel()[r_act], 0.0)
+        s_red = np.where(np.isfinite(lev_act), np.clip(1.0 - w_act * lev_act, 0.0, 1.0), 0.5)
+        denom = np.sqrt(np.maximum((1.0 - gam) * s_red + gam, gam))
+    else:
+        denom = 1.0
+    kappa_ind = (np.sqrt(w_act) * sig_act) / denom
+    ind_thr = tau * beta_act * kappa_ind
+
+    out_thr = per_row_thr if per_row_thr is not None else None
+    cur_base = (
+        np.maximum(out_thr[r_act], tau)
+        if out_thr is not None
+        else np.full(r_act.size, tau, dtype=np.float64)
+    )
+    comb_thr = np.hypot(cur_base, ind_thr)
+    need_up = np.isfinite(comb_thr) & (comb_thr > cur_base)
+    if not np.any(need_up):
+        return per_row_thr
+    if out_thr is None:
+        out_thr = np.full(n_rows, tau, dtype=np.float64)
+    else:
+        out_thr = out_thr.copy()
+    out_thr[r_act[need_up]] = comb_thr[need_up]
+    return out_thr
 
 
 DEFAULT_RESIDUAL_SHRINKAGE_GAMMA = 0.02
@@ -5002,9 +5166,13 @@ def decorrelate_bad_data_candidates_one_step(
     # 阶段 1：局部强耦合竞争对见证簇能量仲裁（破解异构权重与局部低冗余导致的主次反转）
     arb_limit = min(p, 48)
     for a in range(arb_limit - 1):
-        # 在后续候选中寻找与 a 强相关且统计量相近的最强对手 b
+        # 在后续候选中寻找与 a 强相关且统计量相近的最强对手 b（极强相关同支路异构权对放宽至 0.45 倍以防高权杠杆压制）
         rel_slice = np.abs(Rho[a, a + 1 : arb_limit])
-        cand_b_off = np.flatnonzero((rel_slice >= 0.45) & (sub_rn[a + 1 : arb_limit] >= 0.72 * sub_rn[a]))
+        rn_slice = sub_rn[a + 1 : arb_limit]
+        cand_b_off = np.flatnonzero(
+            ((rel_slice >= 0.45) & (rn_slice >= 0.72 * sub_rn[a]))
+            | ((rel_slice >= 0.85) & (rn_slice >= 0.45 * sub_rn[a]))
+        )
         if cand_b_off.size == 0:
             continue
         b = int(a + 1 + cand_b_off[0])
@@ -5012,10 +5180,8 @@ def decorrelate_bad_data_candidates_one_step(
         wit_mask[a] = False
         wit_mask[b] = False
         wit_idx = np.flatnonzero(wit_mask)
-        if wit_idx.size == 0:
-            continue
 
-        # 计算删 a 后 b 与见证集 W 的条件残差平方和，对比删 b 后 a 与 W 的条件残差平方和
+        # 计算删 a 后 b 与删 b 后 a 的一步条件标准化残差
         r_b_given_a = sub_r[b] - (Omega[b, a] / om_diag[a]) * sub_r[a]
         om_b_given_a = max(float(om_diag[b] - (Omega[b, a] ** 2) / om_diag[a]), 1.0e-12 * float(om_diag[b]))
         rn_b_given_a = abs(float(r_b_given_a)) / math.sqrt(om_b_given_a)
@@ -5024,21 +5190,36 @@ def decorrelate_bad_data_candidates_one_step(
         om_a_given_b = max(float(om_diag[a] - (Omega[a, b] ** 2) / om_diag[b]), 1.0e-12 * float(om_diag[a]))
         rn_a_given_b = abs(float(r_a_given_b)) / math.sqrt(om_a_given_b)
 
-        rw_a = sub_r[wit_idx] - (Omega[wit_idx, a] / om_diag[a]) * sub_r[a]
-        omw_a = np.maximum(om_diag[wit_idx] - (Omega[wit_idx, a] ** 2) / om_diag[a], 1.0e-12 * om_diag[wit_idx])
-        rnw_a_sq = np.minimum((rw_a * rw_a) / omw_a, sub_rn[wit_idx] ** 2)
+        should_swap = False
+        if wit_idx.size > 0:
+            rw_a = sub_r[wit_idx] - (Omega[wit_idx, a] / om_diag[a]) * sub_r[a]
+            omw_a = np.maximum(om_diag[wit_idx] - (Omega[wit_idx, a] ** 2) / om_diag[a], 1.0e-12 * om_diag[wit_idx])
+            rnw_a_sq = np.minimum((rw_a * rw_a) / omw_a, sub_rn[wit_idx] ** 2)
 
-        rw_b = sub_r[wit_idx] - (Omega[wit_idx, b] / om_diag[b]) * sub_r[b]
-        omw_b = np.maximum(om_diag[wit_idx] - (Omega[wit_idx, b] ** 2) / om_diag[b], 1.0e-12 * om_diag[wit_idx])
-        rnw_b_sq = np.minimum((rw_b * rw_b) / omw_b, sub_rn[wit_idx] ** 2)
+            rw_b = sub_r[wit_idx] - (Omega[wit_idx, b] / om_diag[b]) * sub_r[b]
+            omw_b = np.maximum(om_diag[wit_idx] - (Omega[wit_idx, b] ** 2) / om_diag[b], 1.0e-12 * om_diag[wit_idx])
+            rnw_b_sq = np.minimum((rw_b * rw_b) / omw_b, sub_rn[wit_idx] ** 2)
 
-        e_after_a = float(np.sum(rnw_a_sq))
-        e_after_b = float(np.sum(rnw_b_sq))
-        if (
-            e_after_b < 0.60 * max(e_after_a, 1.0e-9)
-            and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.45 * float(sub_rn[a]))
-            and rn_a_given_b < rn_b_given_a
+            e_after_a = float(np.sum(rnw_a_sq))
+            e_after_b = float(np.sum(rnw_b_sq))
+            if (
+                e_after_b < 0.60 * max(e_after_a, 1.0e-9)
+                and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.45 * float(sub_rn[a]))
+                and rn_a_given_b < rn_b_given_a
+            ):
+                should_swap = True
+        elif (
+            abs(float(Rho[a, b])) >= 0.85
+            and float(sub_w[a]) >= 2.0 * float(sub_w[b])
+            and abs(float(sub_r[b])) >= 2.5 * max(abs(float(sub_r[a])), 1.0e-12)
+            and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.40 * float(sub_rn[a]))
+            and rn_a_given_b <= rn_b_given_a + 0.5
         ):
+            # 无额外见证簇的同支路/极强相关异构权重对仲裁：
+            # 当高权端 a 物理偏离极小而低权端 b 巨幅偏离且删去 b 可使 a 完整回落时，防高权杠杆反杀精确端
+            should_swap = True
+
+        if should_swap:
             # 交换 a 与 b，使真正解释整片邻域异常的根源粗差排在首位
             for arr in (sub_r, sub_w, sub_rn, sub_thr, sub_rows, om_diag):
                 arr[a], arr[b] = arr[b], arr[a]
