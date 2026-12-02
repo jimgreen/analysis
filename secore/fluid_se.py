@@ -142,6 +142,14 @@ class FluidStateEstimator:
     PIPE_LAW_RESTORE_RATIO = 1.0e-2
     # 自适应恢复的标幺刚度上限：d_pu = (∂q/∂Δπ)·π_base/f_base 超过该值的支路保留为自由流量状态
     PIPE_LAW_RESTORE_MAX_STIFFNESS_PU = 1.0e4
+    # 本构撕裂防跳崖单向锁相对容差：非零流混合支路若 |q_st - q_cl| 超过该比例，禁止步内/步间硬切经典模式引发 C^-1 悬崖
+    PIPE_LAW_CLIFF_GUARD_REL_TOL = 0.25
+    # 节点热混合/比焓守恒 C^1 正交解耦参数：
+    # 1) 迎风混合权重与零流平滑失活门控保持 (eps_q=1e-5, eps_gate=1e-6)，确保含噪死端微流屏蔽稳定性；
+    # 2) 管段热损指数分母独立采用真实正向质量流量 q_pos 的 C^1 正则化 (m_reg=1e-6)，在 q >= 1e-6 时与潮流 exp(-loss/q) 16 位精确一致。
+    TBAL_EPS_Q = 1.0e-5
+    TBAL_EPS_GATE = 1.0e-6
+    TBAL_M_REG = 1.0e-6
     # 约束感知 Marquardt 阻尼度量（阻尼对角只计真实量测行）
     CONSTRAINT_AWARE_DAMPING = True
     # 管道导纳工程不确定度引起的 Δπ 相对不确定度 ε（导纳 ±5% → Δπ ±10%）
@@ -317,26 +325,79 @@ class FluidStateEstimator:
         return float(self.PIPE_LAW_RESTORE_RATIO) * f_typ
 
     def _pipe_law_restore_mask(self, q_cl: np.ndarray, d_cl: np.ndarray) -> np.ndarray:
-        """自适应恢复掩码：若已冻结（主循环结束后）则返回冻结掩码，否则按当前势能实时判定。"""
+        """自适应恢复掩码：终端冻结态直接返回冻结掩码，主循环内按实时判定并叠加本构撕裂防跳崖单向锁。"""
         frozen = getattr(self, "_frozen_restore_mask", None)
         if frozen is not None and int(frozen.size) == int(np.asarray(q_cl).size):
             return frozen
-        return self._pipe_law_restore_mask_raw(q_cl, d_cl)
+        raw = self._pipe_law_restore_mask_raw(q_cl, d_cl)
+        guard = getattr(self, "_pipe_law_cliff_guard", None)
+        if guard is not None and int(guard.size) == int(raw.size) and bool(np.any(guard)):
+            return raw & (~guard)
+        return raw
 
-    def _freeze_pipe_law_restore_mask(self, x: Optional[np.ndarray]) -> None:
-        """在给定状态处冻结自适应恢复掩码。
+    def _update_pipe_law_restore_mask(
+        self,
+        x: Optional[np.ndarray],
+        *,
+        allow_unclosed_enter: bool = False,
+    ) -> bool:
+        """刷新本构撕裂单向防跳崖锁（One-Sided Cliff Guard），返回锁状态是否变化。
 
-        数学原理：掩码切换时流量取值在 q 与 f(π) 间跳变（本构未严格满足时二者不等），模型函数不连续；
-        冻结后 h(x) 在终端守恒投影、残差 / 雅可比与杠杆统计中为同一光滑函数，避免线搜索落在不连续面上。
+        数学原理：
+        - 所有平启动零流支路（|q_st| < thr）及普通本构近似一致支路均不加锁，保持经典二次收敛与零 FP 精度；
+        - 仅对已处于非零流混合模式（~raw 或已在锁内）且本构显著未闭合（|q_st - q_cl| > tol * max(|q_cl|, f_typ)）
+          的极少数高刚度边缘支路施加单向锁，禁止其在线搜索或步间跨越 d_pu = max_stiff 刀刃硬切为经典模式，
+          同时根除步内 C^-1 阶跃悬崖（step=0 锁死）与步间目标核爆；待本构自然收窄至容差内后自动解锁无缝切回。
         """
-        self._frozen_restore_mask = None
         if x is None or not self._mixed_active():
-            return
+            changed = getattr(self, "_pipe_law_cliff_guard", None) is not None
+            self._pipe_law_cliff_guard = None
+            return changed
+        xv = np.asarray(x, dtype=np.float64)
+        if xv.size < int(self.base_supply_temperature) or not np.all(np.isfinite(xv[: self.base_supply_temperature])):
+            return False
+        q_cl, d_cl = self._classic_passive_flow_and_deriv(xv[: self.n_potential])
+        if q_cl.size == 0:
+            self._pipe_law_cliff_guard = None
+            return False
+        raw = self._pipe_law_restore_mask_raw(q_cl, d_cl)
+        thr = self._pipe_law_restore_threshold()
+        _pi_b, q_s = self._pipe_law_parameters()
+        f_typ = max(q_s / max(float(self.PIPE_LAW_FLOW_SMOOTH_RATIO), 1.0e-12), 1.0e-9)
+        q_st = xv[self.base_passive_flow : self.base_supply_temperature]
+        guard_tol = float(self.PIPE_LAW_CLIFF_GUARD_REL_TOL)
+        unclosed = (np.abs(q_st) >= thr) & (np.abs(q_st - q_cl) > guard_tol * np.maximum(np.abs(q_cl), f_typ))
+        prev = getattr(self, "_pipe_law_cliff_guard", None)
+        if prev is not None and int(prev.size) == int(q_cl.size):
+            new_guard = ((~raw) | prev) & unclosed
+            changed = not bool(np.array_equal(prev, new_guard))
+        else:
+            new_guard = (~raw) & unclosed
+            changed = bool(np.any(new_guard))
+        self._pipe_law_cliff_guard = new_guard if bool(np.any(new_guard)) else None
+        return changed
+
+    def _freeze_pipe_law_restore_mask(self, x: Optional[np.ndarray], *, preserve_existing: bool = True) -> bool:
+        """在给定状态处冻结自适应恢复掩码（遵循本构撕裂防跳崖锁），返回掩码是否发生变化。"""
+        if x is None or not self._mixed_active():
+            changed = getattr(self, "_frozen_restore_mask", None) is not None
+            self._frozen_restore_mask = None
+            return changed
         xv = np.asarray(x, dtype=np.float64)
         if xv.size < int(self.n_potential) or not np.all(np.isfinite(xv[: self.n_potential])):
-            return
+            return False
+        prev = getattr(self, "_frozen_restore_mask", None)
+        if preserve_existing and prev is not None and int(prev.size) == int(self.n_passive_flow):
+            return False
+        # 冻结前先更新防跳崖锁，严禁将本构尚未闭合的高刚度支路在终端强翻为经典模式制造零注入撕裂
+        self._update_pipe_law_restore_mask(xv)
         q_cl, d_cl = self._classic_passive_flow_and_deriv(xv[: self.n_potential])
-        self._frozen_restore_mask = self._pipe_law_restore_mask_raw(q_cl, d_cl).copy()
+        raw = self._pipe_law_restore_mask_raw(q_cl, d_cl)
+        guard = getattr(self, "_pipe_law_cliff_guard", None)
+        new_mask = (raw & (~guard)) if (guard is not None and int(guard.size) == int(raw.size)) else raw
+        changed = prev is None or int(prev.size) != int(new_mask.size) or (not bool(np.array_equal(prev, new_mask)))
+        self._frozen_restore_mask = new_mask.copy()
+        return changed
 
     def _pipe_law_restore_mask_raw(self, q_cl: np.ndarray, d_cl: np.ndarray) -> np.ndarray:
         """自适应恢复掩码（实时判定）：|f(π)| ≥ 阈值且标幺刚度 ≤ 上限。"""
@@ -2788,9 +2849,9 @@ class FluidStateEstimator:
         """单侧 C^1 保正迎风 + 零流平滑失活门控 + expm1 无相消热混合守恒残差函数。"""
         K = int(tbal_plan["rows"].size)
         he_k = tbal_plan["he_k"]
-        eps_q = 1.0e-5
-        eps_gate = 1.0e-6
-        m_reg = 1.0e-4
+        eps_q = float(FluidStateEstimator.TBAL_EPS_Q)
+        eps_gate = float(FluidStateEstimator.TBAL_EPS_GATE)
+        m_reg = float(FluidStateEstimator.TBAL_M_REG)
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         w_up = np.where(
             q_in <= 0.0,
@@ -2807,10 +2868,11 @@ class FluidStateEstimator:
         W_node = W_up + eps_gate
         u_self_he = x[tbal_plan["self_col"]][he_k]
         u_other = x[tbal_plan["he_other_col"]]
+        q_pos = np.maximum(q_in, 0.0)
         m_tilde = np.where(
-            w_up >= m_reg,
-            w_up,
-            0.5 * m_reg * (1.0 + (w_up * w_up) / (m_reg * m_reg)),
+            q_pos >= m_reg,
+            q_pos,
+            0.5 * m_reg * (1.0 + (q_pos * q_pos) / (m_reg * m_reg)),
         )
         em1 = np.expm1(-tbal_plan["he_loss"] / m_tilde)
         # 差值无相消恒等式：u_i - u_arr_l == (u_i - u_l) - expm1(-loss / m_tilde) * (u_l - u_amb)
@@ -2832,9 +2894,9 @@ class FluidStateEstimator:
         K = int(rows_k.size)
         he_k = tbal_plan["he_k"]
         he_row = tbal_plan["he_row"]
-        eps_q = 1.0e-5
-        eps_gate = 1.0e-6
-        m_reg = 1.0e-4
+        eps_q = float(FluidStateEstimator.TBAL_EPS_Q)
+        eps_gate = float(FluidStateEstimator.TBAL_EPS_GATE)
+        m_reg = float(FluidStateEstimator.TBAL_M_REG)
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         w_up = np.where(
             q_in <= 0.0,
@@ -2858,12 +2920,17 @@ class FluidStateEstimator:
         W_node = W_up + eps_gate
         u_self_he = x[tbal_plan["self_col"]][he_k]
         u_other = x[tbal_plan["he_other_col"]]
+        q_pos = np.maximum(q_in, 0.0)
         m_tilde = np.where(
-            w_up >= m_reg,
-            w_up,
-            0.5 * m_reg * (1.0 + (w_up * w_up) / (m_reg * m_reg)),
+            q_pos >= m_reg,
+            q_pos,
+            0.5 * m_reg * (1.0 + (q_pos * q_pos) / (m_reg * m_reg)),
         )
-        dm_dw = np.where(w_up >= m_reg, 1.0, w_up / m_reg)
+        dm_dqin = np.where(
+            q_in <= 0.0,
+            0.0,
+            np.where(q_in >= m_reg, 1.0, q_in / m_reg),
+        )
         em1 = np.expm1(-tbal_plan["he_loss"] / m_tilde)
         alpha = 1.0 + em1
         delta_he = (u_self_he - u_other) - em1 * (u_other - tbal_plan["he_amb"])
@@ -2874,17 +2941,16 @@ class FluidStateEstimator:
         c_parts: List[np.ndarray] = [tbal_plan["self_col"], tbal_plan["he_other_col"]]
         d_parts: List[np.ndarray] = [W_up / W_node, -(w_up / W_sub) * alpha]
 
-        w_du_dw = (
+        w_du_dqin = (
             w_up
             * alpha
             * tbal_plan["he_loss"]
-            * (dm_dw / (m_tilde * m_tilde))
+            * (dm_dqin / (m_tilde * m_tilde))
             * (u_other - tbal_plan["he_amb"])
         )
         df_dq = (
             tbal_plan["he_inflow_sign"]
-            * dw_dqin
-            * (delta_he - f_node[he_k] - w_du_dw)
+            * (dw_dqin * (delta_he - f_node[he_k]) - w_du_dqin)
             / W_sub
         )
         sig_m = np.abs(df_dq) > 1.0e-14
@@ -5261,6 +5327,7 @@ class FluidStateEstimator:
             self.analyze_observability(add_pseudo=True)
         # 自适应恢复掩码在主迭代内实时判定（二阶校正式恢复），仅在主循环结束后冻结
         self._frozen_restore_mask = None
+        self._pipe_law_cliff_guard = None
         x = self.initial_state() if x0 is None else self._lift_state_to_layout(np.asarray(x0, dtype=np.float64).copy())
         if self._mixed_active():
             # 本构不确定度按估计起点刷新，同一次迭代内冻结
@@ -6569,7 +6636,9 @@ class FluidStateEstimator:
         if self._mixed_active():
             # 主循环结束：冻结自适应恢复掩码，后续守恒投影与结果统计在同一光滑模型上进行
             self._cur_solve_iter = 99
-            self._freeze_pipe_law_restore_mask(x)
+            if self._freeze_pipe_law_restore_mask(x):
+                cached_z_est = cached_residual = cached_objective = None
+                evaluated_at_final_x = False
         # 逐行局部列刚度均衡增广拉格朗日守恒流形投影：保持主迭代良态的同时跨任意管导/权重量级闭合纯零注入守恒
         fluid_alm_skipped = False
         bdr_was_inexact = bool(locals().get("bdr_inexact_stopped", False))
@@ -6797,8 +6866,10 @@ class FluidStateEstimator:
         """独立作用于已收敛点的流体零注入守恒流形投影算子（严禁重入主循环以免丢失平稳态收敛标志）。"""
         if res is None or res.x is None or res.x.size != self.state_count or not np.all(np.isfinite(res.x)):
             return res
+        mixed_frozen_t = False
         if self._mixed_active():
             self._freeze_pipe_law_restore_mask(res.x)
+            mixed_frozen_t = True
         table = getattr(self.active_measurements, "table", None)
         if table is not None and int(table.value.size) == len(self.active_measurements):
             z = np.asarray(table.value, dtype=np.float64)
@@ -6831,7 +6902,12 @@ class FluidStateEstimator:
             state_scales = self.state_base_scales()
         state_lo, state_hi = self.state_bounds()
         minimum = 1.0e-12
-        ze0 = res.z_est if (res.z_est is not None and res.z_est.size == z.size) else self.evaluate(res.x)
+        # 冻结混合列式恢复掩码后按当前冻结模型重算基线 ze0，确保与 ALM 评估函数严格自洽
+        ze0 = (
+            self.evaluate(res.x)
+            if (mixed_frozen_t or res.z_est is None or res.z_est.size != z.size)
+            else res.z_est
+        )
         r0 = z - ze0
         _, flow_chk, _ = self._flow_state_arrays(res.x, need_derivative=False)
         f_ref = max(float(np.median(np.abs(flow_chk))) if flow_chk.size else 1.0, 1.0)

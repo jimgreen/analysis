@@ -3840,6 +3840,8 @@ class HybridStateEstimator:
         self,
         x: np.ndarray,
         ref_x: Optional[np.ndarray] = None,
+        *,
+        restore_pipe_law: bool = True,
     ) -> np.ndarray:
         if self._multi_energy_voltage_cols.size:
             x[self._multi_energy_voltage_cols] = np.clip(
@@ -3868,7 +3870,7 @@ class HybridStateEstimator:
                     # 零注入悬空子树势能精确绑定（与流体单域求解器一致，消除 Δ=0 本构奇点处的线性化失真）
                     tie_fn = getattr(estimator, "_apply_state_ties", None)
                     if callable(tie_fn):
-                        x[sl] = tie_fn(x[sl])
+                        x[sl] = tie_fn(x[sl], restore_pipe_law=restore_pipe_law)
         if self._multi_energy_fluid_potential_cols.size:
             x[self._multi_energy_fluid_potential_cols] = np.maximum(
                 x[self._multi_energy_fluid_potential_cols],
@@ -4252,6 +4254,7 @@ class HybridStateEstimator:
 
         for _fk_m0, _fest_m0 in self.fluid_estimators.items():
             _fest_m0._frozen_restore_mask = None
+            _fest_m0._pipe_law_cliff_guard = None
             _fest_m0._cur_solve_iter = 1
             _fsl_m0 = self.fluid_state_slices.get(_fk_m0)
             if _fsl_m0 is not None and _fest_m0._mixed_active():
@@ -5446,7 +5449,19 @@ class HybridStateEstimator:
                             and obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
                         )
                     ):
-                        if _allow_curvature_stall_handoff and int(_allow_curvature_stall_handoff) <= 2 and undamped_escape_cycles == 1 and proj_scaled_acc > max(5e-3, 500.0 * self.tol):
+                        if (
+                            _allow_curvature_stall_handoff
+                            and int(_allow_curvature_stall_handoff) <= 2
+                            and (
+                                (undamped_escape_cycles == 1 and proj_scaled_acc > max(5e-3, 500.0 * self.tol))
+                                or (
+                                    int(_allow_curvature_stall_handoff) == 1
+                                    and iteration <= 12
+                                    and proj_scaled_acc > 1.0
+                                    and kkt_inf > 1.0
+                                )
+                            )
+                        ):
                             me_curv_stall_exited = True
                             break
                         stationary = True
@@ -5712,7 +5727,7 @@ class HybridStateEstimator:
                     return True
 
                 def _clip_me_alm(x_base_m: np.ndarray, raw_m: np.ndarray) -> np.ndarray:
-                    out_m = self._apply_multi_energy_state_bounds(raw_m)
+                    out_m = self._apply_multi_energy_state_bounds(raw_m, restore_pipe_law=False)
                     for fk_c, fest_c in self.fluid_estimators.items():
                         sl_c = self.fluid_state_slices.get(fk_c)
                         if sl_c is not None and fest_c.n_potential > 0:
@@ -5885,12 +5900,14 @@ class HybridStateEstimator:
             return res
 
         row_f_scale = np.ones(rows_arr.size, dtype=np.float64)
+        any_mixed_frozen = False
         for fk_p, fest_p in self.fluid_estimators.items():
             fest_p._cur_solve_iter = 99
             sl_p = self.fluid_state_slices.get(fk_p)
             ms_p = self.fluid_measurement_slices.get(fk_p)
             if sl_p is not None and fest_p._mixed_active():
                 fest_p._freeze_pipe_law_restore_mask(res.x[sl_p])
+                any_mixed_frozen = True
             if sl_p is not None and ms_p is not None:
                 _, fl_v, _ = fest_p._flow_state_arrays(res.x[sl_p], need_derivative=False)
                 f_dom = min(max(float(np.median(np.abs(fl_v))) if fl_v.size else 1.0, 1.0e-2), 10.0)
@@ -5934,7 +5951,7 @@ class HybridStateEstimator:
             return True
 
         def _clip_fn(_x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
-            out_p = self._apply_multi_energy_state_bounds(raw_p)
+            out_p = self._apply_multi_energy_state_bounds(raw_p, restore_pipe_law=False)
             for fk_c, fest_c in self.fluid_estimators.items():
                 sl_c = self.fluid_state_slices.get(fk_c)
                 if sl_c is not None and fest_c.n_potential > 0:
@@ -5947,7 +5964,12 @@ class HybridStateEstimator:
             self._multi_energy_measurement_residual(ze_p, measurement_rows=rows_arr, out=r_p)
             return ze_p, r_p
 
-        ze0 = res.z_est if (res.z_est is not None and res.z_est.size == rows_arr.size) else self._evaluate_multi_energy(res.x)[rows_arr]
+        # 冻结混合列式恢复掩码后必须按同一冻结模型重算基线 ze0，严禁复用旧掩码缓存导致 ALM 线搜索失配
+        ze0 = (
+            self._evaluate_multi_energy(res.x)[rows_arr]
+            if (any_mixed_frozen or res.z_est is None or res.z_est.size != rows_arr.size)
+            else res.z_est
+        )
         r0 = np.empty(rows_arr.size, dtype=np.float64)
         self._multi_energy_measurement_residual(ze0, measurement_rows=rows_arr, out=r0)
 

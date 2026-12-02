@@ -9645,6 +9645,7 @@ def run_equilibrated_alm_manifold_projection(
                                 return_factor_diag=False,
                                 damping=beta_s,
                                 allow_slow_fallback=(beta_s >= 1.0e-2 or n_free < 500),
+                                auto_scale=False,
                             )
                             if dh_s is not None and dh_s.size == n_free and np.all(np.isfinite(dh_s)):
                                 du_s = dh_s * c_sc_sub
@@ -9750,6 +9751,7 @@ def run_equilibrated_alm_manifold_projection(
                         return_factor_diag=False,
                         damping=beta,
                         allow_slow_fallback=(beta >= 1.0e-2 or n_state < 500),
+                        auto_scale=False,
                     )
                     if dh is not None and dh.size == n_state and np.all(np.isfinite(dh)):
                         du = dh * col_scale
@@ -9813,7 +9815,11 @@ def run_equilibrated_alm_manifold_projection(
     # 若未发生离群软化，按 min(w_base, w_alm) 限幅继承，防止行平衡罚权低于主求解器罚权时产生百倍反向过冲。
     dual_lambda = np.zeros(eq_idx.size, dtype=np.float64)
     did_update = False
-    base_real_obj = float(np.dot(w_proj_base[non_eq_mask], res_best[non_eq_mask] * res_best[non_eq_mask]))
+    # 滤子真实量测目标仅统计真实物理量测行（w_base <= 1e7），排除混合列式名义权重 1e8 的 PIPE_LAW 软约束虚拟行误杀有效守恒投影
+    real_obj_mask = non_eq_mask & np.isfinite(w_base) & (w_base <= 1.0e7)
+    if not bool(np.any(real_obj_mask)):
+        real_obj_mask = non_eq_mask
+    base_real_obj = float(np.dot(w_proj_base[real_obj_mask], res_best[real_obj_mask] * res_best[real_obj_mask]))
     best_rms = float(np.sqrt(np.mean((res_best[eq_idx] / s_eq) ** 2)))
     prev_outer_err = best_err
     prev_outer_rms = best_rms
@@ -9951,7 +9957,7 @@ def run_equilibrated_alm_manifold_projection(
 
             new_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
             new_rms_err = float(np.sqrt(np.mean((res_cur[eq_idx] / s_eq) ** 2)))
-            cand_real_obj = float(np.dot(w_proj_base[non_eq_mask], res_cur[non_eq_mask] * res_cur[non_eq_mask]))
+            cand_real_obj = float(np.dot(w_proj_base[real_obj_mask], res_cur[real_obj_mask] * res_cur[real_obj_mask]))
             # Fletcher-Leyffer 双范数滤子准则：无穷范数严格下降，或卡墙点不恶化且均方根违背度实质下降（避免单卡墙点否决全网闭合）
             eq_improved = (new_eq_err < best_err * (1.0 - 1.0e-6)) or (
                 new_eq_err <= best_err * 1.05 + 1.0e-9 and new_rms_err < best_rms * 0.88
