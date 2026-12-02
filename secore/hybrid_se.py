@@ -2493,7 +2493,9 @@ class HybridStateEstimator:
                             str(coupling.table_name),
                             str(coupling.name),
                             "COUPLING_STATE_PRIOR",
-                            self.multi_energy_coupling_prior_weight,
+                            # control_col 已由精确能量守恒方程 ENERGY_BALANCE 唯一决定，
+                            # 静态初值先验仅保留极微保秩权重，杜绝高权静态假初值反拉真实温度/功率传感器
+                            min(float(self.multi_energy_coupling_prior_weight), 1.0e-7),
                             True,
                             float(dependent_setpoint),
                             status=MEAS_STATUS_PSEUDO,
@@ -2651,7 +2653,9 @@ class HybridStateEstimator:
                             str(coupling.table_name),
                             str(coupling.name),
                             "COUPLING_STATE_PRIOR",
-                            self.multi_energy_coupling_prior_weight,
+                            # control_col 已由精确能量守恒方程 ENERGY_BALANCE 唯一决定，
+                            # 静态初值先验仅保留极微保秩权重，杜绝高权静态假初值反拉真实温度/功率传感器
+                            min(float(self.multi_energy_coupling_prior_weight), 1.0e-7),
                             True,
                             float(dependent_setpoint),
                             status=MEAS_STATUS_PSEUDO,
@@ -4267,11 +4271,27 @@ class HybridStateEstimator:
         cpl_t_cols_me = getattr(self, "_multi_energy_coupling_temp_cols", np.empty(0, dtype=np.int64))
         cpl_t_lo_me, cpl_t_hi_me = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
         me_th_col_mask = np.zeros(n_me_state, dtype=bool)
+        # 逐支路水力本构物理通流不变量步长底线：对混合列式无源支路 q_e，取 c_e * sqrt(pi_base)，
+        # 保证无论管径相差多少数量级，单步流量变化引发的本构压降增量恒为 Δ(q²/c²) ≤ O(pi_base)
+        me_flow_step_floor = np.zeros(n_me_state, dtype=np.float64)
         for _fk_th, _fest_th in self.fluid_estimators.items():
             _sl_th = self.fluid_state_slices.get(_fk_th)
             _th_off = int(getattr(_fest_th, "base_supply_temperature", _fest_th.n_potential))
-            if _sl_th is not None and _fest_th.state_count > _th_off:
-                me_th_col_mask[_sl_th.start + _th_off : _sl_th.stop] = True
+            if _sl_th is not None:
+                if _fest_th.state_count > _th_off:
+                    me_th_col_mask[_sl_th.start + _th_off : _sl_th.stop] = True
+                _n_pf_th = int(getattr(_fest_th, "n_passive_flow", 0))
+                if _n_pf_th > 0 and _fest_th._mixed_active():
+                    _fnet_th = _fest_th.network
+                    _pe_th = np.asarray(_fnet_th.passive_edge_pos, dtype=np.int64)
+                    if _pe_th.size == _n_pf_th:
+                        _pi_b_th, _ = _fest_th._pipe_law_parameters()
+                        _c_th = np.maximum(np.asarray(_fnet_th.edge_conductance[_pe_th], dtype=np.float64), 1.0e-12)
+                        # 与 alm_projection_state_scales 对齐物理额定压降系数 0.1*pi_base，
+                        # 严格保证 1.5 倍单步流量增量引起的本构压降 <= 0.225*pi_base，杜绝高压气/汽网首步过冲穿零
+                        _q_phys_th = _c_th * float(np.sqrt(max(0.1 * float(_pi_b_th), 1.0e-6)))
+                        _pf_c0 = _sl_th.start + int(getattr(_fest_th, "base_passive_flow", _fest_th.n_potential))
+                        me_flow_step_floor[_pf_c0 : _pf_c0 + _n_pf_th] = _q_phys_th
         if cpl_t_cols_me.size > 0:
             me_th_col_mask[cpl_t_cols_me[(cpl_t_cols_me >= 0) & (cpl_t_cols_me < n_me_state)]] = True
         me_core_step_mask = ~me_th_col_mask
@@ -4641,6 +4661,8 @@ class HybridStateEstimator:
         damp_relaxed_flag = False
         damp_cycle_count = 0
         min_cycle_damping = 0.0
+        singular_wall_hits = 0
+        singular_wall_floor = 0.0
         cycle_slow_streak = 0
         healthy_fullstep_streak = 0
         me_aa = AndersonAccelerator(m=5)
@@ -4661,6 +4683,7 @@ class HybridStateEstimator:
             nonlocal smooth_fullstep_streak, stagnation_streak, high_damp_stagnation_streak
             nonlocal high_damp_slow_streak, low_progress_streak, cycle_slow_streak, tried_undamped_escape, undamped_escape_cycles
             nonlocal z_est_valid, prev_accepted_step_pu, healthy_fullstep_streak, min_cycle_damping
+            nonlocal singular_wall_hits, singular_wall_floor
             if (
                 not me_zi_mid_bridged
                 and (_max_iter_cap is None or int(_max_iter_cap) > 24)
@@ -4696,6 +4719,8 @@ class HybridStateEstimator:
             weighted_residual = None if weights_are_uniform else np.empty_like(weight)
             force_lm_damping = 0.0
             min_cycle_damping = 0.0
+            singular_wall_hits = 0
+            singular_wall_floor = 0.0
             healthy_fullstep_streak = 0
             me_aa.reset()
             curvature_damping_active = False
@@ -4800,6 +4825,8 @@ class HybridStateEstimator:
                     # 两阶段定权 IRLS：热身步结束后冻结鲁棒权重为定权光滑 WLS，释放前期变权重遗留的周期微阻尼锁
                     me_irls_frozen = True
                     min_cycle_damping = 0.0
+                    singular_wall_hits = 0
+                    singular_wall_floor = 0.0
                     damp_cycle_count = 0
                     force_lm_damping = min(force_lm_damping, 1.0e-4)
             if H is None:
@@ -4957,10 +4984,13 @@ class HybridStateEstimator:
                     step_scale = min(step_scale, 0.75 / max_a_dx)
             if dx.size:
                 grow_ratio_me = _me_pot_dyn_ratio(x)
-                dyn_step_scale = np.where(
-                    grow_ratio_me > 1.15,
-                    3.0 * grow_ratio_me * me_flat_abs_ref,
-                    me_fixed_scale,
+                dyn_step_scale = np.maximum(
+                    np.where(
+                        grow_ratio_me > 1.15,
+                        3.0 * grow_ratio_me * me_flat_abs_ref,
+                        me_fixed_scale,
+                    ),
+                    me_flow_step_floor,
                 )
                 if bool(np.any(me_th_col_mask)):
                     th_scaled_dx = float(np.max(np.abs(dx[me_th_col_mask]) / dyn_step_scale[me_th_col_mask]))
@@ -5051,6 +5081,18 @@ class HybridStateEstimator:
                 prev_accepted_step_pu = None
                 healthy_fullstep_streak = 0
                 me_aa.reset()
+                if (
+                    iteration >= 30
+                    and damp_cycle_count >= 2
+                    and step_damping == 0.0
+                    and scaled_correction > 200.0
+                ):
+                    # 仅在经历多轮周期阻尼放松后仍反复在无阻尼步撞上近似奇异墙（线搜索全败且方向爆冲 >200）时，
+                    # 锁定温和安全阻尼底线 2e-4（不干扰平启动，也不以大阻尼压偏低阻支路）
+                    singular_wall_hits += 1
+                    if singular_wall_hits >= 2:
+                        singular_wall_floor = max(singular_wall_floor, 2.0e-4)
+                        min_cycle_damping = max(min_cycle_damping, singular_wall_floor)
                 if tried_undamped_escape:
                     if me_zi_softened and iteration < self.max_iter:
                         _activate_me_tight_zi()
@@ -5206,11 +5248,11 @@ class HybridStateEstimator:
                 backtrack_streak = max(0, backtrack_streak - 1)
                 if step_scale >= 0.9 and not used_cross_zero_halving and objective < previous_objective and not dx_is_growing_me:
                     healthy_fullstep_streak += 1
-                    # 连续健康满步收缩说明已脱离前期非凸回溯区，逐步解锁 min_cycle_damping 防止焊死紧零注入零空间(特征值~1e-7)
-                    if min_cycle_damping > 0.0 and healthy_fullstep_streak >= 4:
-                        min_cycle_damping *= 0.1
+                    # 连续健康满步收缩说明已脱离前期非凸回溯区，逐步解锁 min_cycle_damping（但严禁跌破奇异撞墙安全底线）
+                    if min_cycle_damping > singular_wall_floor and healthy_fullstep_streak >= 4:
+                        min_cycle_damping = max(singular_wall_floor, min_cycle_damping * 0.1)
                         healthy_fullstep_streak = 0
-                        if min_cycle_damping < 1e-7:
+                        if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
                             min_cycle_damping = 0.0
                 else:
                     healthy_fullstep_streak = 0
@@ -5227,6 +5269,7 @@ class HybridStateEstimator:
                 else:
                     fullstep_osc_streak = 0
                 if force_lm_damping > 0.0:
+                    eff_damp_floor = max(min_cycle_damping, singular_wall_floor)
                     if curvature_damping_active:
                         if scaled_correction < prev_scaled_correction and objective < previous_objective:
                             smooth_fullstep_streak += 1
@@ -5235,7 +5278,7 @@ class HybridStateEstimator:
                         if dx_is_growing_me:
                             # 步长随阻尼减小逆势膨胀表明正逼近 Hessian 负特征值共振奇点：稳锁或预抬阻尼以根除 9 步周期锯齿极限环
                             if scaled_correction > 1.65 * prev_scaled_correction and scaled_correction > 1.0:
-                                force_lm_damping = min(100.0, max(force_lm_damping * 1.5, min_cycle_damping, 1e-3))
+                                force_lm_damping = min(100.0, max(force_lm_damping * 1.5, eff_damp_floor, 1e-3))
                                 min_cycle_damping = min(1.0, max(min_cycle_damping, 0.5 * force_lm_damping))
                         elif (
                             scaled_correction < 0.98 * prev_scaled_correction
@@ -5244,24 +5287,24 @@ class HybridStateEstimator:
                         ):
                             next_damp = force_lm_damping * 0.5
                             smooth_fullstep_streak = 0
-                            if min_cycle_damping > 0.0 and next_damp < min_cycle_damping:
-                                force_lm_damping = min_cycle_damping
+                            if eff_damp_floor > 0.0 and next_damp < eff_damp_floor:
+                                force_lm_damping = eff_damp_floor
                             else:
                                 force_lm_damping = next_damp
                                 damp_relaxed_flag = True
-                                if force_lm_damping < 1e-4:
+                                if eff_damp_floor <= 0.0 and force_lm_damping < 1e-4:
                                     force_lm_damping = 0.0
                                     curvature_damping_active = False
                     else:
                         smooth_fullstep_streak = 0
                         if not dx_is_growing_me:
                             next_damp = force_lm_damping * 0.25
-                            if min_cycle_damping > 0.0 and next_damp < min_cycle_damping:
-                                force_lm_damping = min_cycle_damping
+                            if eff_damp_floor > 0.0 and next_damp < eff_damp_floor:
+                                force_lm_damping = eff_damp_floor
                             else:
                                 force_lm_damping = next_damp
                                 damp_relaxed_flag = True
-                                if force_lm_damping < 1e-6:
+                                if eff_damp_floor <= 0.0 and force_lm_damping < 1e-6:
                                     force_lm_damping = 0.0
             else:
                 fullstep_osc_streak = 0
@@ -5275,7 +5318,7 @@ class HybridStateEstimator:
                         if damp_cycle_count >= 2:
                             # 阻尼放松后反复撞回溯形成周期震荡，锁住温和防跌零下限(1e-3)防止跌零撞墙且不截断有效热网推进区间
                             min_cycle_damping = min(1.0, max(min_cycle_damping, 1e-3))
-                    force_lm_damping = min(100.0, max(force_lm_damping * 10.0, max(1e-2, min_cycle_damping)))
+                    force_lm_damping = min(100.0, max(force_lm_damping * 10.0, max(1e-2, min_cycle_damping, singular_wall_floor)))
                     curvature_damping_active = True
                     backtrack_streak = 0
             prev_scaled_correction = scaled_correction
@@ -5465,6 +5508,9 @@ class HybridStateEstimator:
                 me_rel_chg = abs(float(obj_change)) / max(abs(float(objective)), 1.0)
                 if me_rel_chg <= 1.0e-2:
                     me_curv_stall_streak += 1
+                elif me_rel_chg <= 0.15:
+                    # 漏桶衰减：防止 Anderson 每隔 2~3 步抠掉 2%~10% 目标将停滞计数清零、导致高残差锯齿慢爬上百步
+                    me_curv_stall_streak = max(0, me_curv_stall_streak - 1)
                 else:
                     me_curv_stall_streak = 0
                 ref_me_w = me_obj_window[-11] if len(me_obj_window) >= 11 else me_obj_window[0]
@@ -5710,6 +5756,14 @@ class HybridStateEstimator:
             _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap)))
         ):
             result._iter_capped = True
+        if me_obj_window and np.isfinite(objective):
+            ref_tail_obj = float(me_obj_window[-8] if len(me_obj_window) >= 8 else me_obj_window[0])
+            if np.isfinite(ref_tail_obj) and ref_tail_obj > float(objective):
+                result._last_window_rel_drop = (ref_tail_obj - float(objective)) / max(abs(ref_tail_obj), 1.0)
+            else:
+                result._last_window_rel_drop = 0.0
+        else:
+            result._last_window_rel_drop = 0.0
         self._last_estimate_linear_factor = (id(result), lin_fac_me) if lin_fac_me is not None else None
         result.multi_energy_rows = rows.copy()
         result._final_lm_damping = float(force_lm_damping)
@@ -6785,6 +6839,42 @@ class HybridStateEstimator:
             and bool(result.observability.observable)
         ):
             current_observability = result.observability
+        _reduced_chi2_me = (
+            float(getattr(result, "objective", np.inf)) / max(int(rows.size), 1)
+            if np.isfinite(getattr(result, "objective", np.inf))
+            else np.inf
+        )
+        _clean_chi2_cont = _reduced_chi2_me < 1.0
+        if (
+            not result.converged
+            and bool(getattr(result, "_iter_capped", False))
+            and init_me_cap is not None
+            and init_me_cap < int(self.max_iter)
+            and (_clean_chi2_cont or float(getattr(result, "_last_window_rel_drop", 0.0)) > 0.05)
+            and result.x is not None
+            and np.all(np.isfinite(result.x))
+            and float(getattr(result, "objective", np.inf)) <= 1.0e8
+            and float(getattr(result, "max_correction", np.inf)) <= 50.0
+        ):
+            # 1) Reduced Chi-Square (J/m < 1.0) 说明全网整体洁净、仅局部非线性支路尚未完全收敛，严禁提前交 BDR 误删精确传感器；
+            # 2) 或后 8 步目标函数仍以 >5% 速率显著下降，说明正处于大跨度健康收敛过程；从当前状态续算一轮确认收敛。
+            cont_cap = min(int(self.max_iter), max(64, int(init_me_cap) * 2))
+            cont_res = self._estimate_multi_energy(
+                x0=result.x.copy(),
+                measurement_rows=rows,
+                verbose=verbose,
+                final_diagnostics=True,
+                observability=current_observability,
+                _hint_lm_damping=(0.0 if _clean_chi2_cont else float(getattr(result, "_final_lm_damping", 0.0))),
+                _max_iter_cap=cont_cap,
+                _skip_terminal_alm=(remove_limit > 0),
+                _allow_bdr_inexact_stop=(False if _clean_chi2_cont else (remove_limit > 0)),
+            )
+            if cont_res.converged or (
+                np.isfinite(cont_res.objective)
+                and (not np.isfinite(result.objective) or cont_res.objective < result.objective)
+            ):
+                result = cont_res
         if (
             not result.converged
             and (

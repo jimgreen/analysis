@@ -2784,12 +2784,12 @@ class FluidStateEstimator:
         flow: np.ndarray,
         tbal_plan: Dict[str, np.ndarray],
     ) -> np.ndarray:
-        """单侧 C^1 保正迎风 + 凸拉普拉斯微底座 + expm1 无相消热混合守恒残差函数。"""
+        """单侧 C^1 保正迎风 + 零流平滑失活门控 + expm1 无相消热混合守恒残差函数。"""
         K = int(tbal_plan["rows"].size)
         he_k = tbal_plan["he_k"]
-        eps_q = 1.0e-3
-        eps_w0 = 1.0e-8
-        m_reg = 1.0e-2
+        eps_q = 1.0e-5
+        eps_gate = 1.0e-6
+        m_reg = 1.0e-4
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         w_up = np.where(
             q_in <= 0.0,
@@ -2800,8 +2800,10 @@ class FluidStateEstimator:
                 (q_in * q_in) / (2.0 * eps_q),
             ),
         )
-        w_in = w_up + eps_w0
-        W_node = np.bincount(he_k, weights=w_in, minlength=K)
+        # 零流平滑失活门控：分子严格仅对真实迎风流入权重 w_up 求和，分母为 W_up + eps_gate。
+        # 当节点为零流滞止/死端（W_up == 0）时，残差精确退化为 0，杜绝虚假拉普拉斯扩散反拉活节点传感器。
+        W_up = np.bincount(he_k, weights=w_up, minlength=K)
+        W_node = W_up + eps_gate
         u_self_he = x[tbal_plan["self_col"]][he_k]
         u_other = x[tbal_plan["he_other_col"]]
         m_tilde = np.where(
@@ -2812,8 +2814,8 @@ class FluidStateEstimator:
         em1 = np.expm1(-tbal_plan["he_loss"] / m_tilde)
         # 差值无相消恒等式：u_i - u_arr_l == (u_i - u_l) - expm1(-loss / m_tilde) * (u_l - u_amb)
         delta_he = (u_self_he - u_other) - em1 * (u_other - tbal_plan["he_amb"])
-        num_diff = np.bincount(he_k, weights=w_in * delta_he, minlength=K)
-        return num_diff / np.maximum(W_node, 1.0e-30)
+        num_diff = np.bincount(he_k, weights=w_up * delta_he, minlength=K)
+        return num_diff / W_node
 
     @staticmethod
     def _jac_thermal_balance_plan(
@@ -2824,14 +2826,14 @@ class FluidStateEstimator:
         passive_col_base: Optional[int] = None,
         passive_q_deriv: Optional[np.ndarray] = None,
     ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
-        """单侧 C^1 保正迎风热混合/比焓守恒流形的精确稀疏解析雅可比三元组（平启动及流出边零流量伪导数）。"""
+        """单侧 C^1 保正迎风 + 零流平滑失活门控热混合/比焓守恒流形的精确稀疏解析雅可比三元组。"""
         rows_k = tbal_plan["rows"]
         K = int(rows_k.size)
         he_k = tbal_plan["he_k"]
         he_row = tbal_plan["he_row"]
-        eps_q = 1.0e-3
-        eps_w0 = 1.0e-8
-        m_reg = 1.0e-2
+        eps_q = 1.0e-5
+        eps_gate = 1.0e-6
+        m_reg = 1.0e-4
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         w_up = np.where(
             q_in <= 0.0,
@@ -2851,8 +2853,8 @@ class FluidStateEstimator:
                 q_in / eps_q,
             ),
         )
-        w_in = w_up + eps_w0
-        W_node = np.maximum(np.bincount(he_k, weights=w_in, minlength=K), 1.0e-30)
+        W_up = np.bincount(he_k, weights=w_up, minlength=K)
+        W_node = W_up + eps_gate
         u_self_he = x[tbal_plan["self_col"]][he_k]
         u_other = x[tbal_plan["he_other_col"]]
         m_tilde = np.where(
@@ -2864,15 +2866,15 @@ class FluidStateEstimator:
         em1 = np.expm1(-tbal_plan["he_loss"] / m_tilde)
         alpha = 1.0 + em1
         delta_he = (u_self_he - u_other) - em1 * (u_other - tbal_plan["he_amb"])
-        f_node = np.bincount(he_k, weights=w_in * delta_he, minlength=K) / W_node
+        f_node = np.bincount(he_k, weights=w_up * delta_he, minlength=K) / W_node
 
         W_sub = W_node[he_k]
         r_parts: List[np.ndarray] = [rows_k, he_row]
         c_parts: List[np.ndarray] = [tbal_plan["self_col"], tbal_plan["he_other_col"]]
-        d_parts: List[np.ndarray] = [np.ones(K, dtype=np.float64), -(w_in / W_sub) * alpha]
+        d_parts: List[np.ndarray] = [W_up / W_node, -(w_up / W_sub) * alpha]
 
         w_du_dw = (
-            w_in
+            w_up
             * alpha
             * tbal_plan["he_loss"]
             * (dm_dw / (m_tilde * m_tilde))
@@ -4823,6 +4825,15 @@ class FluidStateEstimator:
                         r_st = int(net.return_temperature_state_by_node[pos])
                         temp_state_to_spec.setdefault(r_st, ("T_RETURN", pos, tr_v))
 
+            # 收集已受热混合守恒方程覆盖的热/汽状态列：在平启动 q=0 时因零流平滑门控失活而暂未匹配，
+            # 仅补充 1e-7 极微保秩先验（既保平启动/真零流死端满秩，又不压制激活后的热混合守恒方程）
+            tbal_plan_obs = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
+            tbal_covered_cols = (
+                set(int(c) for c in np.asarray(tbal_plan_obs["self_col"], dtype=np.int64).tolist())
+                if (tbal_plan_obs is not None and "self_col" in tbal_plan_obs)
+                else set()
+            )
+
             new_pseudos: List[Measurement] = []
             for col in unmatched_cols.tolist():
                 if added >= max_add:
@@ -4837,6 +4848,8 @@ class FluidStateEstimator:
                 )
                 if cand is None:
                     continue
+                if int(col) in tbal_covered_cols:
+                    cand.weight = min(float(cand.weight), 1.0e-7)
                 if existing_codes is not None:
                     ck = (int(cand.device_type_code), int(cand.device_pos), int(cand.meas_type_code))
                     if ck in existing_codes:
