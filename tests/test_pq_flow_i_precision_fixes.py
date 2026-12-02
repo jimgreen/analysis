@@ -10,9 +10,12 @@ from model.meas_type import (
     DEVICE_TYPE_ACNode,
     DEVICE_TYPE_DCBranch,
     DEVICE_TYPE_DCNode,
+    MEAS_TYPE_I_FROM,
     MEAS_TYPE_P_FROM,
+    MEAS_TYPE_P_TO,
     MEAS_TYPE_V,
 )
+from secore.dc_se import DCStateEstimator
 from secore.fluid_se import FluidStateEstimator
 from secore.se_math import (
     apply_potential_to_rate_noise_envelope,
@@ -183,3 +186,84 @@ def test_fluid_sanitize_vacuum_potential_state():
     assert out_v[30] == pytest.approx(900.0, rel=1e-6)
     # 其余健康节点保持精确不变
     assert out_v[0] == pytest.approx(900.0)
+
+
+def test_dc_potential_to_flow_envelope_light_only_and_dormant():
+    """验证纯 DC 欧姆势-流包络：
+    1) 无噪/常规小噪下（dv_bg_scale <= 1.50）严格休眠返回 None；
+    2) 高直流电压噪声下，低阻支路轻载 P_FROM / I_FROM 正常表计阈值抬升；
+    3) 同号倍增、爆冲及反号真粗差（beta_same_sign=0.0）严格零掩蔽。
+    """
+    est = object.__new__(DCStateEstimator)
+    est._branch_plan_inv_r = np.array([250.0, 250.0, 250.0, 250.0, 250.0], dtype=np.float64)
+    est._branch_plan_i_col = np.array([0, 1, 2, 3, 4], dtype=np.intp)
+    est._branch_plan_j_col = np.array([1, 2, 3, 4, 5], dtype=np.intp)
+    est._bdr_bucket_scale_memory = {}
+
+    n_v = 12
+    # 5 条直流支路测点：
+    # 0: P_FROM 轻载正常（被电压噪拉高）
+    # 1: I_FROM 轻载正常（被电压噪拉高）
+    # 2: P_TO 同号倍增真粗差（|z|=1.6, |z_est|=0.8，纯 DC 需零掩蔽）
+    # 3: P_FROM 爆冲真粗差（|z|=12.0, |z_est|=1.0）
+    # 4: P_FROM 反号真粗差（z=-3.0, z_est=+3.0）
+    dt = np.concatenate([
+        np.full(n_v, DEVICE_TYPE_DCNode, dtype=np.int16),
+        np.full(5, DEVICE_TYPE_DCBranch, dtype=np.int16),
+    ])
+    mt = np.concatenate([
+        np.full(n_v, MEAS_TYPE_V, dtype=np.int16),
+        np.array([MEAS_TYPE_P_FROM, MEAS_TYPE_I_FROM, MEAS_TYPE_P_TO, MEAS_TYPE_P_FROM, MEAS_TYPE_P_FROM], dtype=np.int16),
+    ])
+    dp = np.concatenate([np.arange(n_v, dtype=np.int64), np.arange(5, dtype=np.int64)])
+    tbl = SimpleNamespace(device_type_code=dt, meas_type_code=mt, device_pos=dp)
+    x = np.full(12, 1.0, dtype=np.float64)
+    w = np.full(n_v + 5, 100.0, dtype=np.float64)
+    lev = np.full(n_v + 5, 0.002, dtype=np.float64)
+    z_vals = np.concatenate([np.ones(n_v), np.array([0.004, 0.003, 1.6, 12.0, -3.0])])
+    z_est = np.concatenate([np.ones(n_v), np.array([1.20, 0.90, 0.80, 1.0, 3.0])])
+
+    # 1) 常规 1σ 小噪：dv_bg_scale ≈ 1.0 <= 1.50，必须严格休眠
+    r_small = np.concatenate([np.full(n_v, 0.005), z_vals[n_v:] - z_est[n_v:]])
+    nr_small = np.concatenate([np.full(n_v, 0.65), np.full(5, 25.0)])
+    thr_dormant = est._apply_dc_potential_to_flow_envelope(
+        None,
+        4.0,
+        tbl,
+        state_x=x,
+        residual=r_small,
+        normalized=nr_small,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+        update_scale_memory=True,
+    )
+    assert thr_dormant is None
+    assert -51301 not in est._bdr_bucket_scale_memory
+
+    # 2) 高电压背景噪声（σ_V ≈ 0.15, dv_bg_scale > 2.5）：激活轻载保护且同号/爆冲/反号零掩蔽
+    r_high = np.concatenate([np.full(n_v, 0.15), z_vals[n_v:] - z_est[n_v:]])
+    nr_high = np.concatenate([np.full(n_v, 2.80), np.full(5, 25.0)])
+    thr_act = est._apply_dc_potential_to_flow_envelope(
+        None,
+        4.0,
+        tbl,
+        state_x=x,
+        residual=r_high,
+        normalized=nr_high,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+        update_scale_memory=True,
+    )
+    assert thr_act is not None
+    assert -51301 in est._bdr_bucket_scale_memory
+    # 0(P_FROM 轻载) 与 1(I_FROM 轻载) 阈值大幅抬升
+    assert thr_act[n_v + 0] > 500.0
+    assert thr_act[n_v + 1] > 500.0
+    # 2(同号倍增粗差)、3(爆冲粗差)、4(反号粗差) 严格维持 4.0（零掩蔽）
+    assert thr_act[n_v + 2] == pytest.approx(4.0)
+    assert thr_act[n_v + 3] == pytest.approx(4.0)
+    assert thr_act[n_v + 4] == pytest.approx(4.0)
