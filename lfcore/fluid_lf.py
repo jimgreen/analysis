@@ -1283,6 +1283,26 @@ class FluidPowerFlowCalc:
 
         return np.asarray([find(pos) for pos in range(count)], dtype=np.int64)
 
+    def _reverse_source_returns_to_return_circuit(self, source_pos: int) -> bool:
+        """判断反向运行的源是否应把吸收的质量按回水设定温度回注回水管网。
+
+        物理原理（两管制热网质量 / 能量守恒）：源反向时从供水节点吸收 |f| 的热水，
+        这部分质量必须经热源（此时作为热汇，把来水冷却到回水设定温度）回到回水管网；
+        否则回水管网出现"凭空产生的质量"，热回路失去温度锚点。
+        - 储能源：仅显式回水时沿用既有语义（其供 / 回水温度本身为固定边界）；
+        - 非储能源：回水温度状态与供水温度状态不同（真正的两管节点）时回注。
+        """
+        net = self.network
+        if not net.thermal:
+            return False
+        if bool(net.source_is_storage[source_pos]):
+            return bool(net.source_explicit_return[source_pos])
+        supply_node = int(net.source_supply_node_pos[source_pos])
+        return_node = int(net.source_return_node_pos[source_pos])
+        return int(net.return_temperature_state_by_node[return_node]) != int(
+            net.supply_temperature_state_by_node[supply_node]
+        )
+
     def _thermal_source_injection(self, source_pos: int, flow: float):
         """Return the thermal inlet represented by a signed source flow."""
         net = self.network
@@ -1295,11 +1315,10 @@ class FluidPowerFlowCalc:
                 float(net.source_supply_temperature_set[source_pos]),
                 1.0,
             )
-        if (
-            flow < -THERMAL_ZERO_FLOW_TOLERANCE
-            and bool(net.source_is_storage[source_pos])
-            and bool(net.source_explicit_return[source_pos])
+        if flow < -THERMAL_ZERO_FLOW_TOLERANCE and self._reverse_source_returns_to_return_circuit(
+            source_pos
         ):
+            # 反向源作为热汇：吸收的 |f| 按回水设定温度注入其回水节点，恢复回水管网质量守恒与温度锚点
             node_pos = int(net.source_return_node_pos[source_pos])
             state = int(net.return_temperature_state_by_node[node_pos])
             return (
@@ -1325,19 +1344,18 @@ class FluidPowerFlowCalc:
             ].tolist()
         )
         injection_state = source_state.copy()
-        reverse_storage = (
-            (source_flow < -THERMAL_ZERO_FLOW_TOLERANCE)
-            & self.network.source_is_storage
-            & self.network.source_explicit_return
-        )
-        if np.any(reverse_storage):
-            injection_state[reverse_storage] = (
+        # 反向且回注回水管网的源（含显式回水储能与两管制非储能源）在回水温度状态上提供温度锚点
+        reverse_return = np.zeros(source_flow.size, dtype=bool)
+        for source_pos in np.flatnonzero(source_flow < -THERMAL_ZERO_FLOW_TOLERANCE).tolist():
+            reverse_return[source_pos] = self._reverse_source_returns_to_return_circuit(int(source_pos))
+        if np.any(reverse_return):
+            injection_state[reverse_return] = (
                 self.network.return_temperature_state_by_node[
-                    self.network.source_return_node_pos[reverse_storage]
+                    self.network.source_return_node_pos[reverse_return]
                 ]
             )
         injecting_sources = np.flatnonzero(
-            (source_flow > THERMAL_ZERO_FLOW_TOLERANCE) | reverse_storage
+            (source_flow > THERMAL_ZERO_FLOW_TOLERANCE) | reverse_return
         )
         anchored.update(labels[injection_state[injecting_sources]].tolist())
         candidates = np.flatnonzero(
@@ -2116,6 +2134,172 @@ class FluidPowerFlowCalc:
         if iterations is not None:
             self.iterations = int(iterations)
         self._write_back()
+        self._physical_consistency_diagnostics()
+
+    # 物理一致性诊断告警统一前缀（每次提交状态时先清除旧诊断再重算，避免陈旧告警残留）
+    PHYSICAL_CHECK_PREFIX = "[physical-check] "
+    # 两管制热网液态水温度物理区间（°C）
+    LIQUID_WATER_TEMPERATURE_RANGE = (0.0, 200.0)
+
+    def _physical_consistency_diagnostics(self) -> None:
+        """潮流解的物理一致性诊断，结果写入 ``network.warnings``（带统一前缀）。
+
+        检查项：
+        1. 源反向运行（热网 / 蒸汽网）：给出吸收流量及与总负荷之比；
+        2. 热网热回路温度锚点：任何输运连通分量必须含有温度边界（正向按设定温度注入的源、
+           反向回注回水的热汇、固定温度状态或零流入的初值锚定状态）；由耦合功率决定出口温度的源
+           （``power_controlled_thermal_sources``）不构成锚点；
+        3. 热网温度越限：节点给定的有限上下限，或液态水物理区间。
+        """
+        net = self.network
+        if not (net.thermal or net.steam) or not len(net.nodes):
+            return
+        prefix = self.PHYSICAL_CHECK_PREFIX
+        net.warnings[:] = [w for w in net.warnings if not str(w).startswith(prefix)]
+        source_flow = np.asarray(self.source_flow, dtype=np.float64)
+        load_total = float(np.sum(np.abs(net.load_flow_set))) if len(net.loads) else 0.0
+        flow_scale = max(
+            1.0,
+            load_total,
+            float(np.max(np.abs(source_flow), initial=0.0)),
+        )
+        rev_tol = max(1.0e-9, 1.0e-9 * flow_scale)
+
+        # 1. 源反向运行
+        for source_pos in np.flatnonzero(source_flow < -rev_tol).tolist():
+            absorbed = float(-source_flow[source_pos])
+            ratio_txt = f"{absorbed / load_total:.3g}x total load" if load_total > 0.0 else "no load"
+            if net.thermal:
+                if self._reverse_source_returns_to_return_circuit(int(source_pos)):
+                    how = (
+                        "modeled as a heat sink returning at "
+                        f"{float(net.source_return_temperature_set[source_pos]):.6g} degC"
+                    )
+                else:
+                    how = "no return-side thermal boundary"
+            else:
+                how = "acts as a steam sink"
+            net.warnings.append(
+                f"{prefix}source {net.source_name[source_pos]} operates in reverse flow, absorbing "
+                f"{absorbed:.6g} ({ratio_txt}); {how}"
+            )
+
+        if not net.thermal or int(net.temperature_state_count) <= 0:
+            return
+        count = int(net.temperature_state_count)
+        temperature = np.asarray(self.heat_temperature_state, dtype=np.float64)
+        if temperature.size != count:
+            return
+
+        # 1b. 正向供热源出力为负（回水温度高于供水设定，热源实际在冷却）：常见于负荷不耗热、热量只能由热源吸收的非物理工况
+        power_controlled_set = set(int(p) for p in (getattr(self, "power_controlled_thermal_sources", None) or ()))
+        cp_med = float(net.medium.heat_capacity)
+        for source_pos in np.flatnonzero(source_flow > rev_tol).tolist():
+            if bool(net.source_is_storage[source_pos]) or int(source_pos) in power_controlled_set:
+                continue
+            r_state = int(net.return_temperature_state_by_node[net.source_return_node_pos[source_pos]])
+            s_state = int(net.supply_temperature_state_by_node[net.source_supply_node_pos[source_pos]])
+            if r_state == s_state:
+                continue
+            t_set = float(net.source_supply_temperature_set[source_pos])
+            t_ret = float(temperature[r_state])
+            if t_ret > t_set + 0.5:
+                heat_out = float(source_flow[source_pos]) * cp_med * (t_set - t_ret)
+                net.warnings.append(
+                    f"{prefix}source {net.source_name[source_pos]} absorbs heat: return water {t_ret:.6g} degC "
+                    f"above supply set {t_set:.6g} degC (heat output {heat_out:.6g})"
+                )
+
+        # 2. 热回路温度锚点
+        edge_flow = np.asarray(self.edge_flow, dtype=np.float64)
+        receives = np.zeros(count, dtype=bool)
+        for edge_pos, flow in enumerate(edge_flow.tolist()):
+            if not self._active_transport_flow(flow):
+                continue
+            up = int(net.edge_i[edge_pos]) if flow > 0.0 else int(net.edge_j[edge_pos])
+            dn = int(net.edge_j[edge_pos]) if flow > 0.0 else int(net.edge_i[edge_pos])
+            receives[int(net.supply_temperature_state_by_node[dn])] = True
+            if not net.node_explicit_return[up]:
+                receives[int(net.return_temperature_state_by_node[up])] = True
+        for load_pos in range(len(net.loads)):
+            if float(net.load_flow_set[load_pos]) > THERMAL_ZERO_FLOW_TOLERANCE:
+                receives[int(net.return_temperature_state_by_node[net.load_return_node_pos[load_pos]])] = True
+        for exchanger_pos in range(int(net.exchanger_i.size)):
+            if (
+                float(net.exchanger_primary_flow[exchanger_pos]) > THERMAL_ZERO_FLOW_TOLERANCE
+                and float(net.exchanger_secondary_flow[exchanger_pos]) > THERMAL_ZERO_FLOW_TOLERANCE
+            ):
+                receives[int(net.supply_temperature_state_by_node[net.exchanger_secondary_supply[exchanger_pos]])] = True
+                receives[int(net.return_temperature_state_by_node[net.exchanger_primary_return[exchanger_pos]])] = True
+        power_controlled = set(int(p) for p in (getattr(self, "power_controlled_thermal_sources", None) or ()))
+        anchor_states = set()
+        for source_pos, flow in enumerate(source_flow.tolist()):
+            injection = self._thermal_source_injection(source_pos, flow)
+            if injection is None:
+                continue
+            receives[int(injection[0])] = True
+            if int(source_pos) in power_controlled and flow > 0.0:
+                continue
+            anchor_states.add(int(injection[0]))
+        anchor_states.update(int(s) for s in np.asarray(net.fixed_temperature_state_pos, dtype=np.int64).tolist())
+        anchor_states.update(int(s) for s in np.flatnonzero(~receives).tolist())
+        labels = self._transport_state_components(edge_flow, count)
+        # 功率决定出口温度的耦合源满足 T_supply = T_return + Q/(m·c_p)，其供水状态与所在回水状态同属一个热回路
+        if power_controlled:
+            parent_l = {}
+
+            def _find_l(v: int) -> int:
+                while parent_l.get(v, v) != v:
+                    parent_l[v] = parent_l.get(parent_l[v], parent_l[v])
+                    v = parent_l[v]
+                return v
+
+            for source_pos in sorted(power_controlled):
+                if source_pos >= source_flow.size or source_flow[source_pos] <= THERMAL_ZERO_FLOW_TOLERANCE:
+                    continue
+                s_state = int(net.supply_temperature_state_by_node[net.source_supply_node_pos[source_pos]])
+                r_state = int(net.return_temperature_state_by_node[net.source_return_node_pos[source_pos]])
+                a, b = _find_l(int(labels[s_state])), _find_l(int(labels[r_state]))
+                if a != b:
+                    parent_l[b] = a
+            if parent_l:
+                labels = np.asarray([_find_l(int(v)) for v in labels.tolist()], dtype=np.int64)
+        anchored_labels = {int(labels[s]) for s in anchor_states}
+        unanchored = np.flatnonzero(~np.isin(labels, np.asarray(sorted(anchored_labels), dtype=np.int64)))
+        if unanchored.size:
+            sup_nodes = np.flatnonzero(np.isin(net.supply_temperature_state_by_node, unanchored))
+            names = [str(net.node_name[p]) for p in sup_nodes[:5].tolist()]
+            net.warnings.append(
+                f"{prefix}thermal circuit without temperature anchor: {int(unanchored.size)} temperature "
+                f"state(s), e.g. nodes {names}; temperature level is fixed only by pipe heat loss"
+            )
+
+        # 3. 温度越限
+        lo_phys, hi_phys = self.LIQUID_WATER_TEMPERATURE_RANGE
+        node_t = []
+        for kind, state_map in (
+            ("supply", net.supply_temperature_state_by_node),
+            ("return", net.return_temperature_state_by_node),
+        ):
+            node_t.append((kind, temperature[np.asarray(state_map, dtype=np.int64)]))
+        t_lo = np.full(len(net.nodes), lo_phys, dtype=np.float64)
+        t_hi = np.full(len(net.nodes), hi_phys, dtype=np.float64)
+        for pos, node in enumerate(net.nodes):
+            n_lo = float(getattr(node, "temperature_min", np.nan))
+            n_hi = float(getattr(node, "temperature_max", np.nan))
+            if np.isfinite(n_lo):
+                t_lo[pos] = max(t_lo[pos], n_lo)
+            if np.isfinite(n_hi):
+                t_hi[pos] = min(t_hi[pos], n_hi)
+        for kind, t_vals in node_t:
+            viol = np.flatnonzero((t_vals < t_lo - 1.0e-6) | (t_vals > t_hi + 1.0e-6))
+            if viol.size:
+                worst = int(viol[np.argmax(np.maximum(t_lo[viol] - t_vals[viol], t_vals[viol] - t_hi[viol]))])
+                net.warnings.append(
+                    f"{prefix}{kind} temperature out of physical/limit range at {int(viol.size)} node(s); "
+                    f"worst {net.node_name[worst]}={float(t_vals[worst]):.6g} degC "
+                    f"(allowed [{float(t_lo[worst]):.6g}, {float(t_hi[worst]):.6g}])"
+                )
 
     def _allocate_source_flows(self) -> None:
         net = self.network
@@ -2752,18 +2936,22 @@ class FluidPowerFlowCalc:
                 "flow": float(self.source_flow[source_pos]),
             }
             if net.thermal:
+                src_flow_v = float(self.source_flow[source_pos])
+                ret_temp_for_heat = float(self.return_temperature[return_node])
+                if src_flow_v < -THERMAL_ZERO_FLOW_TOLERANCE and self._reverse_source_returns_to_return_circuit(
+                    source_pos
+                ):
+                    # 反向热汇：吸收的来水被冷却到回水设定温度后回注，热功率按回水设定温度精确计（负值表示吸热）
+                    ret_temp_for_heat = float(net.source_return_temperature_set[source_pos])
                 values.update(
                     supply_pressure=float(self.pressure[supply_node]),
                     return_pressure=float(self.pressure[return_node]),
                     supply_temperature=float(self.supply_temperature[supply_node]),
                     return_temperature=float(self.return_temperature[return_node]),
                     heat_power=float(
-                        self.source_flow[source_pos]
+                        src_flow_v
                         * net.medium.heat_capacity
-                        * (
-                            self.supply_temperature[supply_node]
-                            - self.return_temperature[return_node]
-                        )
+                        * (self.supply_temperature[supply_node] - ret_temp_for_heat)
                     ),
                 )
                 if not net.source_explicit_return[source_pos]:

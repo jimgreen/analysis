@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from model.meas_type import (
+    AC_ANGLE_MEAS_TYPE_NAMES,
     DEVICE_TYPE_ACBreakConstraint,
     DEVICE_TYPE_ACPowerBalance,
     DEVICE_TYPE_ACSwitchConstraint,
@@ -15,8 +16,11 @@ from model.meas_type import (
     DEVICE_TYPE_DCSwitchConstraint,
     DEVICE_TYPE_DCZeroBranchConstraint,
     DEVICE_TYPE_NAMES,
+    MEAS_TYPE_AC_ANGLE_IGNORED,
+    MEAS_TYPE_CODES,
     MEAS_TYPE_FLOW_BALANCE,
     MEAS_TYPE_H_BALANCE,
+    MEAS_TYPE_PIPE_LAW,
     MEAS_TYPE_NAMES,
     MEAS_TYPE_P_AC,
     MEAS_TYPE_P_BALANCE,
@@ -77,6 +81,17 @@ POWER_PSEUDO_MEAS_TYPE_CODES = (
 )
 _VOLTAGE_PSEUDO_CODE_SET = frozenset(VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
 _POWER_PSEUDO_CODE_SET = frozenset(POWER_PSEUDO_MEAS_TYPE_CODES)
+_AC_ANGLE_MEAS_NAME_SET = frozenset(AC_ANGLE_MEAS_TYPE_NAMES)
+
+
+def is_ac_angle_measurement_type(meas_type: object = None, meas_type_code: int = 0) -> bool:
+    """判断是否为交流相角类量测（交流系统所有相角量测均不参与估计与伪量测生成）。"""
+    if int(meas_type_code or 0) == MEAS_TYPE_AC_ANGLE_IGNORED:
+        return True
+    if meas_type is None:
+        return False
+    text = str(meas_type).strip().upper()
+    return bool(text) and text in _AC_ANGLE_MEAS_NAME_SET
 
 MEAS_STATUS_NORMAL = 0
 MEAS_STATUS_INVALID = 1
@@ -498,6 +513,7 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
             | (mt_arr == MEAS_TYPE_TS_BALANCE)
             | (mt_arr == MEAS_TYPE_TR_BALANCE)
             | (mt_arr == MEAS_TYPE_H_BALANCE)
+            | (mt_arr == MEAS_TYPE_PIPE_LAW)
         )
         if np.any(balance_mt_mask):
             protected = protected | balance_mt_mask
@@ -593,9 +609,11 @@ def measurement_table_from_measurements(
     status_list = [0] * count
     meas_type_code_values = [0] * count
     device_pos_values = [-1] * count
+    angle_mask_list = [False] * count
     has_meas_type_code = False
     has_device_pos = False
     device_type_codes_get = device_type_codes.get
+    meas_type_codes_get = MEAS_TYPE_CODES.get
     for pos, meas in enumerate(measurements):
         idx_list[pos] = int(meas.idx)
         name_list[pos] = meas.name
@@ -608,6 +626,10 @@ def measurement_table_from_measurements(
         device_type_code_list[pos] = device_type_codes_get(meas.device_type, 0)
         status_list[pos] = measurement_status_from_measurement(meas)
         meas_code = int(getattr(meas, "meas_type_code", 0) or 0)
+        if meas_code <= 0 and meas.meas_type is not None:
+            meas_code = int(meas_type_codes_get(str(meas.meas_type).strip().upper(), 0))
+        is_ang = is_ac_angle_measurement_type(meas.meas_type, meas_code)
+        angle_mask_list[pos] = is_ang
         dev_pos = int(getattr(meas, "device_pos", -1))
         meas_type_code_values[pos] = meas_code
         device_pos_values[pos] = dev_pos
@@ -623,7 +645,7 @@ def measurement_table_from_measurements(
         valid=np.asarray(valid_list, dtype=bool),
         value=np.asarray(value_list, dtype=np.float64),
         device_type_code=np.asarray(device_type_code_list, dtype=np.int16),
-        angle_mask=np.zeros(count, dtype=bool),
+        angle_mask=np.asarray(angle_mask_list, dtype=bool),
         status_code=np.asarray(status_list, dtype=np.int16),
         meas_type_code=np.asarray(meas_type_code_values, dtype=np.int16) if has_meas_type_code else None,
         device_pos=np.asarray(device_pos_values, dtype=np.int64) if has_device_pos else None,

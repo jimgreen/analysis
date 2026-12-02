@@ -69,6 +69,7 @@ from model.meas_type import (
     DEVICE_TYPE_ACBreakConstraint,
     DEVICE_TYPE_ACACConverter,
     MEAS_TYPE_CODES,
+    MEAS_TYPE_AC_ANGLE_IGNORED,
     MEAS_TYPE_V,
     MEAS_TYPE_P_FROM,
     MEAS_TYPE_Q_FROM,
@@ -1240,6 +1241,7 @@ class ACStateEstimator:
     ) -> "ACStateEstimator":
         if measurements_already_normalized:
             table = _measurement_table_from_measurements(self.measurements)
+            self._invalidate_ac_angle_measurements_in_table(table)
             self.measurement_table = table
             self._record_profile_time("init.measurement_device_indexes", 0.0)
         else:
@@ -1248,6 +1250,8 @@ class ACStateEstimator:
             self._convert_measurements_to_pu()
             self._record_profile_time("init.convert_measurements_to_pu", time.perf_counter() - stage_start)
             table = getattr(self, "measurement_table", None)
+            if table is not None:
+                self._invalidate_ac_angle_measurements_in_table(table)
         device_pos = getattr(table, "device_pos", None) if table is not None else None
         if (
             table is None
@@ -1951,9 +1955,38 @@ class ACStateEstimator:
         if lower_normal_plan is not None:
             self._active_lower_normal_plan = lower_normal_plan
 
+    def _invalidate_ac_angle_measurements_in_table(self, table: Optional[MeasurementTable]) -> None:
+        """强制屏蔽交流系统全部相角量测，确保不进入种子、活跃量测或状态估计。"""
+        if table is None:
+            return
+        n_rows = int(np.asarray(table.idx).size)
+        if n_rows == 0:
+            return
+        hit = np.zeros(n_rows, dtype=bool)
+        ang_arr = getattr(table, "angle_mask", None)
+        if ang_arr is not None and int(np.asarray(ang_arr).size) == n_rows:
+            hit |= np.asarray(ang_arr, dtype=bool)
+        mt_arr = getattr(table, "meas_type_code", None)
+        if mt_arr is not None and int(np.asarray(mt_arr).size) == n_rows:
+            hit |= np.asarray(mt_arr, dtype=np.int16) == MEAS_TYPE_AC_ANGLE_IGNORED
+        if not np.any(hit):
+            return
+        table.valid[hit] = False
+        status_arr = measurement_table_status_code(table)
+        status_arr[hit] = MEAS_STATUS_INVALID
+        meas_seq = getattr(self, "measurements", None)
+        if isinstance(meas_seq, list) and list.__len__(meas_seq) == n_rows:
+            for r_i in np.flatnonzero(hit).tolist():
+                m_obj = list.__getitem__(meas_seq, int(r_i))
+                m_obj.valid = False
+                m_obj.status = MEAS_STATUS_INVALID
+
     def _refresh_active_measurement_indexes(self) -> None:
         """Rebuild active measurement arrays and vectorized measurement plans."""
         self._initial_observability_cache = None
+        pre_tbl = getattr(self.measurements, "table", None)
+        if pre_tbl is not None:
+            self._invalidate_ac_angle_measurements_in_table(pre_tbl)
         active_view = build_active_measurement_view(
             self.measurements,
             table_builder=_measurement_table_from_measurements,
@@ -2878,10 +2911,11 @@ class ACStateEstimator:
                 return
             pos_valid = node_pos[valid_node].astype(np.intp, copy=False)
             from_pos[rows_valid] = pos_valid
-            available[rows_valid] = True
             voltage_mask = meas_type_code[rows_valid] == int(voltage_code)
             if np.any(voltage_mask):
-                scale[rows_valid[voltage_mask]] = node_voltage_scale[pos_valid[voltage_mask]]
+                v_rows = rows_valid[voltage_mask]
+                available[v_rows] = True
+                scale[v_rows] = node_voltage_scale[pos_valid[voltage_mask]]
 
         def apply_terminal(rows: np.ndarray, i_plan_pos: np.ndarray, j_plan_pos: np.ndarray) -> None:
             if rows.size == 0:
@@ -2909,7 +2943,6 @@ class ACStateEstimator:
             j_valid = j_pos[valid_node].astype(np.intp, copy=False)
             from_pos[rows_valid] = i_valid
             to_pos[rows_valid] = j_valid
-            available[rows_valid] = True
             mtypes = meas_type_code[rows_valid]
             power_mask = (
                 (mtypes == MEAS_TYPE_P_FROM)
@@ -2917,15 +2950,17 @@ class ACStateEstimator:
                 | (mtypes == MEAS_TYPE_P_TO)
                 | (mtypes == MEAS_TYPE_Q_TO)
             )
+            vf_mask = mtypes == MEAS_TYPE_V_FROM
+            if_mask = mtypes == MEAS_TYPE_I_FROM
+            vt_mask = mtypes == MEAS_TYPE_V_TO
+            it_mask = mtypes == MEAS_TYPE_I_TO
+            supported_mask = power_mask | vf_mask | if_mask | vt_mask | it_mask
+            available[rows_valid[supported_mask]] = True
             scale[rows_valid[power_mask]] = self.p_base
-            mask = mtypes == MEAS_TYPE_V_FROM
-            scale[rows_valid[mask]] = node_voltage_scale[i_valid[mask]]
-            mask = mtypes == MEAS_TYPE_I_FROM
-            scale[rows_valid[mask]] = node_current_scale[i_valid[mask]]
-            mask = mtypes == MEAS_TYPE_V_TO
-            scale[rows_valid[mask]] = node_voltage_scale[j_valid[mask]]
-            mask = mtypes == MEAS_TYPE_I_TO
-            scale[rows_valid[mask]] = node_current_scale[j_valid[mask]]
+            scale[rows_valid[vf_mask]] = node_voltage_scale[i_valid[vf_mask]]
+            scale[rows_valid[if_mask]] = node_current_scale[i_valid[if_mask]]
+            scale[rows_valid[vt_mask]] = node_voltage_scale[j_valid[vt_mask]]
+            scale[rows_valid[it_mask]] = node_current_scale[j_valid[it_mask]]
 
         def apply_three_terminal(rows: np.ndarray) -> None:
             if rows.size == 0:
@@ -2950,12 +2985,12 @@ class ACStateEstimator:
             i_valid, j_valid, k_valid = [values[valid_node].astype(np.intp, copy=False) for values in positions]
             from_pos[rows_valid] = i_valid
             to_pos[rows_valid] = j_valid
-            available[rows_valid] = True
             mtypes = meas_type_code[rows_valid]
             power_mask = np.isin(
                 mtypes,
                 (MEAS_TYPE_P_FROM, MEAS_TYPE_Q_FROM, MEAS_TYPE_P_TO, MEAS_TYPE_Q_TO, MEAS_TYPE_P_THIRD, MEAS_TYPE_Q_THIRD),
             )
+            supported_mask = power_mask.copy()
             scale[rows_valid[power_mask]] = self.p_base
             for v_code, i_code, terminal_pos_values in (
                 (MEAS_TYPE_V_FROM, MEAS_TYPE_I_FROM, i_valid),
@@ -2963,9 +2998,12 @@ class ACStateEstimator:
                 (MEAS_TYPE_V_THIRD, MEAS_TYPE_I_THIRD, k_valid),
             ):
                 mask = mtypes == v_code
+                supported_mask |= mask
                 scale[rows_valid[mask]] = node_voltage_scale[terminal_pos_values[mask]]
                 mask = mtypes == i_code
+                supported_mask |= mask
                 scale[rows_valid[mask]] = node_current_scale[terminal_pos_values[mask]]
+            available[rows_valid[supported_mask]] = True
 
         def apply_single(rows: np.ndarray, node_plan_pos: np.ndarray, power_codes: Tuple[int, int], voltage_code: int, current_code: int) -> None:
             if rows.size == 0:
@@ -2979,14 +3017,15 @@ class ACStateEstimator:
                 return
             pos_valid = node_pos[valid_node].astype(np.intp, copy=False)
             from_pos[rows_valid] = pos_valid
-            available[rows_valid] = True
             mtypes = meas_type_code[rows_valid]
             power_mask = (mtypes == int(power_codes[0])) | (mtypes == int(power_codes[1]))
+            v_mask = mtypes == int(voltage_code)
+            i_mask = mtypes == int(current_code)
+            supported_mask = power_mask | v_mask | i_mask
+            available[rows_valid[supported_mask]] = True
             scale[rows_valid[power_mask]] = self.p_base
-            mask = mtypes == int(voltage_code)
-            scale[rows_valid[mask]] = node_voltage_scale[pos_valid[mask]]
-            mask = mtypes == int(current_code)
-            scale[rows_valid[mask]] = node_current_scale[pos_valid[mask]]
+            scale[rows_valid[v_mask]] = node_voltage_scale[pos_valid[v_mask]]
+            scale[rows_valid[i_mask]] = node_current_scale[pos_valid[i_mask]]
 
         apply_node(
             rows_for(DEVICE_TYPE_ACNode),
@@ -4125,6 +4164,8 @@ class ACStateEstimator:
             meas_type_code = np.asarray(meas_type_codes, dtype=np.int16)
             if meas_type_code.size != row_count:
                 raise ValueError("pseudo measurement meas_type_code array size does not match row count")
+            if np.any(meas_type_code == MEAS_TYPE_AC_ANGLE_IGNORED):
+                raise ValueError("AC angle pseudo-measurement generation is strictly prohibited")
         if device_positions is None:
             device_pos = None
         else:
@@ -5596,6 +5637,7 @@ class ACStateEstimator:
             meas_type_code[invalid_rows],
         )
         candidate_mask = (device_pos[invalid_rows] >= 0) & np.asarray(available, dtype=bool)
+        candidate_mask &= meas_type_code[invalid_rows] != MEAS_TYPE_AC_ANGLE_IGNORED
         candidate_mask &= ~(
             (device_type_code[invalid_rows] == DEVICE_TYPE_ACNode)
             & (meas_type_code[invalid_rows] == MEAS_TYPE_V)
@@ -6436,6 +6478,90 @@ class ACStateEstimator:
             voltage_max=float(getattr(self, "voltage_max", 1.9)),
         )
 
+    def _unify_ac_angle_and_voltage_reference_components(
+        self,
+        component_by_pos: np.ndarray,
+        component_first_pos: np.ndarray,
+        n_components: int,
+        fixed_v_by_comp: Dict[int, float],
+    ) -> np.ndarray:
+        """统一各活动交流岛的电压参考母线与相角参考母线，保证所有电压参考节点的相角估计值恒为 0。"""
+        n = int(component_by_pos.size)
+        angle_ref_component = np.zeros(n_components, dtype=bool)
+        if n <= 0 or n_components <= 0:
+            return angle_ref_component
+
+        node_island_pos = np.asarray(getattr(self, "_ac_node_island_pos", np.empty(0, dtype=np.int32)), dtype=np.int32)
+        island_alive = np.asarray(getattr(self, "_ac_island_alive_mask", np.empty(0, dtype=bool)), dtype=bool)
+        orig_ref_set = {
+            int(p)
+            for p in getattr(self, "ref_idx", ())
+            if 0 <= int(p) < n
+        }
+
+        if node_island_pos.size == n and island_alive.size > 0:
+            comp_isl = node_island_pos[component_first_pos.astype(np.intp, copy=False)]
+            comp_alive = (comp_isl >= 0) & (comp_isl < island_alive.size)
+            if np.any(comp_alive):
+                alive_idx = np.flatnonzero(comp_alive)
+                comp_alive[alive_idx] = island_alive[comp_isl[alive_idx].astype(np.intp, copy=False)]
+
+            chosen_comp_by_isl: Dict[int, int] = {}
+            # 1) 优先将每个活动岛选定的定电压参考拓扑母线同时设为相角参考母线（相角恒为 0）
+            for c_id in sorted(fixed_v_by_comp.keys()):
+                c_int = int(c_id)
+                if 0 <= c_int < n_components and bool(comp_alive[c_int]):
+                    isl = int(comp_isl[c_int])
+                    if isl not in chosen_comp_by_isl:
+                        chosen_comp_by_isl[isl] = c_int
+            # 2) 对无任何有效电压量测的退化活动岛，回退至原预设参考节点所属拓扑母线
+            for rp in sorted(orig_ref_set):
+                c_rp = int(component_by_pos[rp])
+                if 0 <= c_rp < n_components and bool(comp_alive[c_rp]):
+                    isl = int(comp_isl[c_rp])
+                    if isl not in chosen_comp_by_isl:
+                        chosen_comp_by_isl[isl] = c_rp
+            # 3) 兜底确保每一个含活动节点的活动岛均有唯一相角参考母线
+            for c_int in np.flatnonzero(comp_alive).tolist():
+                isl = int(comp_isl[int(c_int)])
+                if isl not in chosen_comp_by_isl:
+                    chosen_comp_by_isl[isl] = int(c_int)
+
+            # 若存在孤立未归岛但被选入 fixed_v_by_comp 的连通分量，同样置为相角参考以严格满足电压参考母线相角恒为 0
+            for c_id in fixed_v_by_comp.keys():
+                c_int = int(c_id)
+                if 0 <= c_int < n_components:
+                    angle_ref_component[c_int] = True
+
+            unified_ref_positions: List[int] = []
+            orig_by_comp: Dict[int, int] = {}
+            for rp in sorted(orig_ref_set):
+                c_rp = int(component_by_pos[rp])
+                if c_rp not in orig_by_comp:
+                    orig_by_comp[c_rp] = rp
+            for isl in sorted(chosen_comp_by_isl.keys()):
+                c_sel = int(chosen_comp_by_isl[isl])
+                angle_ref_component[c_sel] = True
+                rep_pos = orig_by_comp.get(c_sel, int(component_first_pos[c_sel]))
+                unified_ref_positions.append(int(rep_pos))
+        else:
+            if fixed_v_by_comp:
+                chosen_comps = [int(c_id) for c_id in sorted(fixed_v_by_comp.keys()) if 0 <= int(c_id) < n_components]
+            elif orig_ref_set:
+                chosen_comps = sorted({int(component_by_pos[rp]) for rp in orig_ref_set})
+            else:
+                chosen_comps = [0]
+            unified_ref_positions = []
+            for c_sel in chosen_comps:
+                angle_ref_component[c_sel] = True
+                unified_ref_positions.append(int(component_first_pos[c_sel]))
+
+        self.reference_pos = np.asarray(unified_ref_positions, dtype=np.int32)
+        self.references = self.reference_pos
+        self.ref_idx = {int(p) for p in unified_ref_positions}
+        self.reference_angle_by_pos = self._reference_angle_offsets()
+        return angle_ref_component
+
     def _build_zero_tie_state_layout(self) -> None:
         """Compress AC voltage/angle states across ideal switches and zero branches."""
         if bool(getattr(self, "_array_only_runtime", False)):
@@ -6486,9 +6612,15 @@ class ACStateEstimator:
         voltage_unpack_cols = []
 
         fixed_v_by_comp = self._select_ac_fixed_voltage_components(zero_tie_component_by_pos, len(components))
+        comp_first_pos = np.asarray([int(comp[0]) for comp in components], dtype=np.int32)
+        angle_ref_component = self._unify_ac_angle_and_voltage_reference_components(
+            zero_tie_component_by_pos,
+            comp_first_pos,
+            len(components),
+            fixed_v_by_comp,
+        )
         for component_idx, component in enumerate(components):
-            ref_positions = [pos for pos in component if pos in self.ref_idx]
-            if ref_positions:
+            if bool(angle_ref_component[component_idx]):
                 for pos in component:
                     self.ref_angles[pos] = 0.0
             else:
@@ -6645,11 +6777,15 @@ class ACStateEstimator:
         else:
             self.zero_tie_components = {}
 
-        ref_idx_array = np.fromiter(self.ref_idx, dtype=np.int32, count=len(self.ref_idx))
-        ref_idx_array = ref_idx_array[(ref_idx_array >= 0) & (ref_idx_array < n)]
-        angle_ref_component = np.zeros(n_components, dtype=bool)
-        if ref_idx_array.size:
-            angle_ref_component[component_by_pos[ref_idx_array.astype(np.intp, copy=False)].astype(np.intp, copy=False)] = True
+        # 针对每个活动 AC 拓扑岛，将合理有效电压量测数最多的拓扑母线设为定电压参考母线（电压值=稳健均值），
+        # 并统一将该定电压参考母线设为相角参考母线（相角恒为 0）
+        fixed_v_by_comp = self._select_ac_fixed_voltage_components(component_by_pos, n_components)
+        angle_ref_component = self._unify_ac_angle_and_voltage_reference_components(
+            component_by_pos,
+            component_first_pos,
+            n_components,
+            fixed_v_by_comp,
+        )
         angle_component = ~angle_ref_component
         angle_col_by_component = np.empty(n_components, dtype=np.int32)
         angle_col_by_component.fill(-1)
@@ -6662,10 +6798,8 @@ class ACStateEstimator:
         self.n_angle = int(self.angle_state_pos.size)
         self._angle_ref_nodes = np.flatnonzero(angle_ref_component[component_by_pos.astype(np.intp, copy=False)]).astype(np.int32, copy=False)
         self._angle_ref_values = np.zeros(self._angle_ref_nodes.size, dtype=np.float64)
-        self.ref_angles = {}
+        self.ref_angles = {int(pos): 0.0 for pos in self._angle_ref_nodes.tolist()}
 
-        # 针对每个活动 AC 拓扑岛，将合理有效电压量测数最多的拓扑母线设为定电压参考母线（电压值=稳健均值）
-        fixed_v_by_comp = self._select_ac_fixed_voltage_components(component_by_pos, n_components)
         voltage_ref_component = np.zeros(n_components, dtype=bool)
         voltage_ref_value_by_component = np.zeros(n_components, dtype=np.float64)
         for comp_id, ref_v in fixed_v_by_comp.items():
@@ -11150,10 +11284,16 @@ class ACStateEstimator:
                 max_a_dx = float(np.max(np.abs(dx[: self.n_angle])))
                 if max_a_dx > 0.75:
                     step_scale = min(step_scale, 0.75 / max_a_dx)
-            if self.n_state > self.base_switch_re and dx.size > self.base_switch_re:
-                max_aux_dx = float(np.max(np.abs(dx[self.base_switch_re :])))
-                if max_aux_dx > 15.0:
-                    step_scale = min(step_scale, 15.0 / max_aux_dx)
+            sw_end_dx = min(int(getattr(self, "base_gen_p", self.n_state)), int(dx.size))
+            if sw_end_dx > self.base_switch_re:
+                max_sw_dx = float(np.max(np.abs(dx[self.base_switch_re : sw_end_dx])))
+                if max_sw_dx > 15.0:
+                    step_scale = min(step_scale, 15.0 / max_sw_dx)
+            if int(dx.size) > sw_end_dx:
+                # 显式发荷/并联功率子块对量测与节点功率平衡方程严格线性（二阶导恒为 0），仅设防溢出宽界，避免硬卡大机组无功修正
+                max_pq_dx = float(np.max(np.abs(dx[sw_end_dx:])))
+                if max_pq_dx > 1.0e4:
+                    step_scale = min(step_scale, 1.0e4 / max_pq_dx)
             base_step_scale = step_scale
             accepted_step = None
             used_boundary_proj = False
@@ -11421,25 +11561,43 @@ class ACStateEstimator:
                     rel_step_norm=max_correction,
                 )
                 force_lm_damping = new_d
+                # 计算无贴墙自由电压子空间的平均共模梯度，识别极低阻抗网格在相对对角 LM 阻尼下的共模锁死态
+                v_cm_grad_lm = 0.0
+                if rhs is not None and self.base_switch_re > self.n_angle and rhs.size >= self.base_switch_re:
+                    v_sl_cm = x[self.n_angle : self.base_switch_re]
+                    r_sl_cm = rhs[self.n_angle : self.base_switch_re]
+                    free_cm = ~(
+                        ((v_sl_cm <= v_min_bound + 1e-3) & (r_sl_cm < 0.0))
+                        | ((v_sl_cm >= v_max_bound - 1e-3) & (r_sl_cm > 0.0))
+                    )
+                    n_free_cm = int(np.count_nonzero(free_cm))
+                    if n_free_cm > 0:
+                        v_cm_grad_lm = abs(float(np.sum(r_sl_cm[free_cm]))) / max(float(n_free_cm) * 100.0, 100.0)
                 if force_lm_damping <= 0.0:
                     curvature_damping_active = False
                     backtrack_streak = 0
                     fullstep_osc_streak = 0
                     micro_damp_full_streak = 0
                 elif (
-                    0.0 < force_lm_damping <= 1.0e-3
+                    force_lm_damping > 0.0
                     and accepted_step is not None
                     and accepted_step >= 0.95
                     and objective < previous_objective
+                    and (force_lm_damping <= 1.0e-3 or (va_max_correction <= 1.5e-2 and v_cm_grad_lm > 2.0e-3))
                 ):
                     micro_damp_full_streak += 1
-                    if micro_damp_full_streak >= 6 and micro_damp_resets < 2:
-                        # 高权紧零注入/闭合开关约束下微幅相对阻尼会严重压扁高阻抗树状支路切向步长；连续健康满步下降后释放微阻尼恢复二阶收敛
-                        force_lm_damping = 0.0
-                        curvature_damping_active = False
-                        backtrack_streak = 0
-                        fullstep_osc_streak = 0
-                        tr_ctrl.reset()
+                    need_md_streak = 2 if (va_max_correction <= 1.5e-2 and v_cm_grad_lm > 2.0e-3) else 6
+                    if micro_damp_full_streak >= need_md_streak and micro_damp_resets < 4:
+                        # 高权紧零注入/极低阻抗网格下相对对角阻尼会严重压扁全网电压共模切向步长；连续健康满步下降后快速释放阻尼恢复二阶收敛
+                        if force_lm_damping <= 5.0e-2:
+                            force_lm_damping = 0.0
+                            curvature_damping_active = False
+                            backtrack_streak = 0
+                            fullstep_osc_streak = 0
+                            tr_ctrl.reset()
+                        else:
+                            force_lm_damping = max(force_lm_damping * 0.05, 1.0e-3)
+                            tr_ctrl._last_safe_nonzero = min(tr_ctrl._last_safe_nonzero, force_lm_damping)
                         micro_damp_full_streak = 0
                         micro_damp_resets += 1
                 else:
@@ -11493,12 +11651,14 @@ class ACStateEstimator:
                 and (step_damping > 0.0 or iteration >= 6)
                 and H is not None
                 and issparse(H)
-                and (iteration % 3 == 0)
+                and (iteration % 2 == 0 or iteration == 3)
                 and dx.size == self.n_state
             ):
                 core_max = float(np.max(np.abs(dx[:pq_start]))) if pq_start > 0 else 0.0
                 pq_max = float(np.max(np.abs(dx[pq_start:])))
-                if core_max <= 1.5e-2 and pq_max > max(2.5 * core_max, 8.0e-3):
+                if (core_max <= 4.0e-2 and pq_max > max(2.5 * core_max, 8.0e-3)) or (
+                    step_damping > 0.0 and core_max <= 0.12 and pq_max > max(8.0 * core_max, 1.0)
+                ):
                     try:
                         from scipy.sparse import diags as sp_diags
                         from scipy.sparse.linalg import spsolve as sp_spsolve
@@ -11615,8 +11775,21 @@ class ACStateEstimator:
                 curv_stagnation_streak = 0
                 curv_stagnation_best_g = np.inf
             # 极高盲区平底谷驻点检测
+            v_cm_grad_kkt = 0.0
+            if rhs is not None and self.base_switch_re > self.n_angle and rhs.size >= self.base_switch_re:
+                v_sl_k = x[self.n_angle : self.base_switch_re]
+                r_sl_k = rhs[self.n_angle : self.base_switch_re]
+                free_k = ~(
+                    ((v_sl_k <= v_min_bound + 1e-3) & (r_sl_k < 0.0))
+                    | ((v_sl_k >= v_max_bound - 1e-3) & (r_sl_k > 0.0))
+                )
+                n_free_k = int(np.count_nonzero(free_k))
+                if n_free_k > 0:
+                    v_cm_grad_kkt = abs(float(np.sum(r_sl_k[free_k]))) / max(float(n_free_k) * 100.0, 100.0)
+            cm_balanced_ok = v_cm_grad_kkt <= max(5.0e-4, 50.0 * self.tol)
             if (
                 not damped_kkt_stagnation_ok
+                and cm_balanced_ok
                 and curvature_damping_active
                 and not used_frozen_step
                 and step_damping > 0.0
@@ -11683,7 +11856,7 @@ class ACStateEstimator:
                         va_g_bk, _ = projected_box_kkt_residual(
                             x, rhs, diag_g_bk, v_cols_box, float(self.voltage_floor), float(self.voltage_max), core_cols=core_cols_bk
                         )
-                        if va_g_bk <= max(1e-4, 100.0 * self.tol):
+                        if va_g_bk <= max(1e-4, 100.0 * self.tol) and cm_balanced_ok:
                             damped_kkt_stagnation_ok = True
             else:
                 box_kkt_stagnation_streak = 0
@@ -11726,6 +11899,7 @@ class ACStateEstimator:
                 obj_window_ac.append(float(objective))
             if (
                 in_bdr_coarse_phase
+                and (step_damping == 0.0 or v_cm_grad_kkt <= 5.0e-3)
                 and not used_woodbury_step
                 and H is not None
                 and not _state_out_of_bounds(x)

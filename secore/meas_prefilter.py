@@ -22,6 +22,7 @@ from model.meas_model import (
     measurement_table_status_code,
 )
 from model.meas_type import (
+    AC_ANGLE_MEAS_TYPE_NAMES,
     DEVICE_TYPE_ACACConverter,
     DEVICE_TYPE_ACBranch,
     DEVICE_TYPE_ACBreak,
@@ -44,6 +45,7 @@ from model.meas_type import (
     DEVICE_TYPE_DCSwitchConstraint,
     DEVICE_TYPE_DCZeroBranch,
     DEVICE_TYPE_DCZeroBranchConstraint,
+    MEAS_TYPE_AC_ANGLE_IGNORED,
     MEAS_TYPE_CODES,
     MEAS_TYPE_ENTHALPY,
     MEAS_TYPE_FLOW,
@@ -113,6 +115,9 @@ REASON_TEMPERATURE_OUT_OF_RANGE = "temperature_out_of_range"
 REASON_ENTHALPY_OUT_OF_RANGE = "enthalpy_out_of_range"
 REASON_HEAT_OUT_OF_RANGE = "heat_out_of_range"
 REASON_DEVICE_LIMIT_EXCEEDED = "device_limit_exceeded"
+REASON_UNSUPPORTED_ANGLE = "unsupported_angle"
+
+_AC_ANGLE_MEAS_NAMES_SET = frozenset(AC_ANGLE_MEAS_TYPE_NAMES)
 
 
 _ELECTRIC_VOLTAGE_CODES = np.asarray(
@@ -505,6 +510,36 @@ def prefilter_electric_measurements(
     dt_code = np.asarray(getattr(table, "device_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
     mt_code = np.asarray(getattr(table, "meas_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
     raw_val_arr = value if raw_values is None else np.asarray(raw_values, dtype=np.float64)
+
+    # 0. 硬规则：交流电力系统所有相角量测一律不参与状态估计（始终生效，不受预过滤开关控制）
+    ang_arr = getattr(table, "angle_mask", None)
+    ac_angle_hit = scope & (mt_code == MEAS_TYPE_AC_ANGLE_IGNORED)
+    if ang_arr is not None and int(np.asarray(ang_arr).size) == n_rows:
+        ac_angle_hit = ac_angle_hit | (scope & np.asarray(ang_arr, dtype=bool))
+    mt_names_col = getattr(table, "meas_type", None)
+    if mt_names_col is not None and int(np.asarray(mt_names_col).size) == n_rows:
+        unresolved_ang = scope & (~ac_angle_hit) & (mt_code <= 0)
+        if np.any(unresolved_ang):
+            u_rows = np.flatnonzero(unresolved_ang)
+            mt_obj = np.asarray(mt_names_col, dtype=object)
+            hit_u = np.fromiter(
+                (
+                    (mt_obj[int(r)] is not None)
+                    and (str(mt_obj[int(r)]).strip().upper() in _AC_ANGLE_MEAS_NAMES_SET)
+                    for r in u_rows
+                ),
+                dtype=bool,
+                count=u_rows.size,
+            )
+            if np.any(hit_u):
+                ac_angle_hit[u_rows[hit_u]] = True
+    if np.any(ac_angle_hit):
+        was_valid_ang = ac_angle_hit & valid
+        if np.any(was_valid_ang):
+            valid[was_valid_ang] = False
+            invalidated[was_valid_ang] = True
+        status[ac_angle_hit] = MEAS_STATUS_INVALID
+        set_prefilter_reasons(reasons, ac_angle_hit, REASON_UNSUPPORTED_ANGLE)
 
     # 1. 规则一：原始量测状态本身不正常（status != 0）一律不参与估计
     non_normal_status = scope & (status != MEAS_STATUS_NORMAL)
@@ -1454,11 +1489,11 @@ def build_fluid_device_limits_lookup(
     sto_dt: int,
     load_dt: int,
     exch_dt: int = -1,
+    pressure_meas_upper_hint: Optional[float] = None,
 ) -> Dict[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]]:
     """根据 FluidNetwork 构建流体域 (device_type_code, meas_type_code) 设备状态限值查找表。"""
-    dev_limits = getattr(network, "device_limits", None)
-    if not isinstance(dev_limits, Mapping) or not any(dev_limits.values()):
-        return {}
+    raw_dev_limits = getattr(network, "device_limits", None)
+    dev_limits: Mapping[str, object] = raw_dev_limits if isinstance(raw_dev_limits, Mapping) else {}
     lookup: Dict[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]] = {}
     node_lim = dev_limits.get("node") or {}
     src_lim = dev_limits.get("source") or {}
@@ -1502,6 +1537,36 @@ def build_fluid_device_limits_lookup(
     edge_dts = tuple(c for c in (pipe_dt, valve_dt, ctrl_dt) if c >= 0)
     if edge_dts and edge_i.size:
         ef_lo, ef_hi = edge_lim.get("flow_min"), edge_lim.get("flow_max")
+        # 无源管段物理容量上限：基于全网物理可达最大势差 π_max 与管段导纳 c_e 推导理论极限流量 c_e * sqrt(π_max)
+        passive_pos = np.asarray(getattr(network, "passive_edge_pos", ()), dtype=np.int64)
+        edge_cond = np.asarray(getattr(network, "edge_conductance", ()), dtype=np.float64)
+        if passive_pos.size and edge_cond.size == edge_i.size:
+            p_ref_max = 2.0
+            for p_cand in (
+                getattr(network, "node_pressure", None),
+                getattr(network, "source_pressure_set", None),
+                node_lim.get("pressure_max"),
+            ):
+                if p_cand is not None:
+                    pa = np.asarray(p_cand, dtype=np.float64)
+                    pa = pa[np.isfinite(pa) & (pa > 0.0)]
+                    if pa.size:
+                        p_ref_max = max(p_ref_max, float(np.max(pa)))
+            if pressure_meas_upper_hint is not None and math.isfinite(float(pressure_meas_upper_hint)) and float(pressure_meas_upper_hint) > 0.0:
+                p_ref_max = max(p_ref_max, min(float(pressure_meas_upper_hint), 1.0e4))
+            pot_pw = max(int(getattr(network, "potential_power", 1) or 1), 1)
+            p_phys_hi = max(3.5 * p_ref_max, p_ref_max + 20.0)
+            pot_phys_hi = p_phys_hi ** pot_pw
+            if math.isfinite(pot_phys_hi) and pot_phys_hi > 0.0:
+                phys_flow_hi = np.full(edge_i.size, np.nan, dtype=np.float64)
+                valid_p = (passive_pos >= 0) & (passive_pos < edge_i.size)
+                p_idx = passive_pos[valid_p]
+                if p_idx.size:
+                    c_p = np.abs(edge_cond[p_idx])
+                    pos_c = np.isfinite(c_p) & (c_p > 1.0e-9)
+                    if np.any(pos_c):
+                        phys_flow_hi[p_idx[pos_c]] = np.maximum(c_p[pos_c] * math.sqrt(pot_phys_hi), 10.0)
+                ef_hi = _coalesce_limit_vecs(ef_hi, phys_flow_hi)
         ep_lo, ep_hi = edge_lim.get("pressure_min"), edge_lim.get("pressure_max")
         et_lo, et_hi = edge_lim.get("temperature_min"), edge_lim.get("temperature_max")
         eh_lo, eh_hi = edge_lim.get("enthalpy_min"), edge_lim.get("enthalpy_max")

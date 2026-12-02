@@ -3171,14 +3171,16 @@ def newton_lookahead_residual(
     factor=None,
     gain_pu=None,
     max_rel_change: float = 50.0,
+    max_step_pu: float = 2.0,
 ) -> Optional[np.ndarray]:
-    """计算截断（非驻点）估计处的一步牛顿前瞻残差 ``r~ = r - H_pu du``，``du = G_pu^{-1} H_pu^T W r``。
+    """计算截断（非驻点）估计处的一步信赖域受限牛顿前瞻残差 ``r~ = r - H_pu du``。
 
-    数学原理：统计坏数据检验只在 WLS 驻点成立。截断迭代点 ``x_k`` 的残差 ``r_k = r* + (r_k - r*)`` 含暂态分量；
-    一步 Gauss-Newton 线性化给出 ``r~ = (I - H G^{-1} H^T W) r_k``，正是线性化模型下驻点残差的精确预测：
-    驻点处 ``H^T W r = 0`` 故 ``r~ == r``，截断处剥离未收敛暂态，使归一化残差重新服从其检验分布。
-    ``H_pu`` 为标幺状态空间雅可比（与 ``factor`` / ``gain_pu`` 同一空间）；求解失败或前瞻改变量异常（超过
-    ``max_rel_change`` 倍原残差范数，提示线性化失效）时返回 ``None``，调用方退回原残差。
+    数学原理：
+    - 在良态线性化邻域内，一步 Gauss-Newton 预测 ``r~ = (I - H G^{-1} H^T W) r`` 可精确剥离未收敛暂态；
+    - 注意加权正交投影恒满足 ``||W^{1/2}(r~ - r)||_2 <= ||W^{1/2} r||_2``，故不能仅用投影残差 L2 范数检测非线性失真；
+    - 必须直接在标幺状态空间检验一步线性位移 ``|du_j| <= max_step_pu``：若某状态列发生远超非线性本构有效邻域的巨幅跳跃
+      （如混合列式 q≈0 局部脱耦支路被单条巨型流量粗差一步拉飞数百倍标称值），则触碰该越界列的量测行一阶泰勒展开失效，
+      保持原残差 ``r_i`` 以严防将真实巨型粗差抹零漏删。
     """
     if H_pu is None or not is_sparse_matrix(H_pu):
         return None
@@ -3202,11 +3204,24 @@ def newton_lookahead_residual(
         du = np.asarray(solver(g), dtype=np.float64).ravel()
     except Exception:
         du = None
-    if du is None or du.size != int(H_csr.shape[1]) or not np.all(np.isfinite(du)):
+    n_cols = int(H_csr.shape[1])
+    if du is None or du.size != n_cols or not np.all(np.isfinite(du)):
+        return None
+    abs_du = np.abs(du)
+    if n_cols >= 4 and int(np.count_nonzero(abs_du > max(5.0, 2.0 * float(max_step_pu)))) * 2 > n_cols:
         return None
     r_t = r - np.asarray(H_csr @ du, dtype=np.float64).ravel()
     if not np.all(np.isfinite(r_t)):
         return None
+    over_col = abs_du > float(max_step_pu)
+    if np.any(over_col) and H_csr.nnz > 0:
+        nz_mask = np.abs(H_csr.data) > 0.0
+        bad_entries = over_col[H_csr.indices] & nz_mask
+        if np.any(bad_entries):
+            row_ids = np.repeat(np.arange(int(H_csr.shape[0]), dtype=np.intp), np.diff(H_csr.indptr))
+            invalid_rows = np.zeros(r.size, dtype=bool)
+            invalid_rows[row_ids[bad_entries]] = True
+            r_t = np.where(invalid_rows, r, r_t)
     w_mask = w_eff > 0.0
     if np.any(w_mask):
         n0 = float(np.linalg.norm(np.sqrt(w_eff[w_mask]) * r[w_mask]))
@@ -3607,6 +3622,40 @@ def estimate_fast_jacobi_leverage(H, weights: np.ndarray, *, active_mask: Option
     return np.where(w_pos > 0.0, h_dimless / np.maximum(w_pos, 1.0e-12), 0.0)
 
 
+def deleted_prediction_magnitude_proxy(
+    z_values: np.ndarray,
+    z_est: np.ndarray,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    leverage: Optional[np.ndarray],
+    *,
+    min_redundancy: float = 1.0e-6,
+) -> np.ndarray:
+    """构造不受量测自身影响的同号真实幅值代理（供异方差门限的幅值项使用）。
+
+    数学原理（删除残差 / 留一预测）：线性化 WLS 中第 i 个量测的留一预测为
+        ẑ_(-i) = z_i - r_i / S_ii,   S_ii = 1 - w_i·h_ii（相对冗余度），
+    它不含 z_i 自身的拉偏。正常量测 r_i ≈ S_ii·e_i，故 ẑ_(-i) ≈ z_i - e_i ≈ 真值；
+    粗差量测虽然会把估计值 ẑ_i 拖向自身，但其留一预测仍接近真值。
+    返回与 ẑ 同号时的 sign(ẑ)·min(|ẑ|, |ẑ_(-i)|)，反号时返回 0；临界行（S_ii ≤ min_redundancy）保持 ẑ。
+    该代理只会收紧幅值，不会放大门限。
+    """
+    ze = np.asarray(z_est, dtype=np.float64).ravel()
+    if leverage is None:
+        return ze.copy()
+    zv = np.asarray(z_values, dtype=np.float64).ravel()
+    r = np.asarray(residual, dtype=np.float64).ravel()
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    lev = np.asarray(leverage, dtype=np.float64).ravel()
+    if not (zv.size == ze.size == r.size == w.size == lev.size):
+        return ze.copy()
+    s_red = 1.0 - w * np.maximum(lev, 0.0)
+    ok = np.isfinite(s_red) & (s_red > float(min_redundancy)) & np.isfinite(zv) & np.isfinite(r)
+    z_loo = np.where(ok, zv - r / np.where(ok, s_red, 1.0), ze)
+    same = np.isfinite(z_loo) & ((z_loo * ze) > 0.0)
+    return np.where(same, np.sign(ze) * np.minimum(np.abs(ze), np.abs(z_loo)), 0.0)
+
+
 def compute_adaptive_bad_threshold(
     base_threshold: float,
     n_effective: int,
@@ -3764,7 +3813,7 @@ def compute_adaptive_bad_threshold(
         if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
             eff_r = max(eff_r, 0.92 * float(bucket_scale_memory[mem_key]))
         if bucket_scale_memory is not None and update_scale_memory and eff_r > inflate_gate:
-            bucket_scale_memory[mem_key] = max(bucket_scale_memory.get(mem_key, 0.0), min(eff_r, 25.0))
+            bucket_scale_memory[mem_key] = max(bucket_scale_memory.get(mem_key, 0.0), min(eff_r, 5000.0))
         return eff_r
 
     def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[float]:
@@ -4060,6 +4109,49 @@ def compute_adaptive_bad_threshold(
             for g_val in np.unique(g_arr[valid]).tolist():
                 if int(g_val) in rate_set:
                     _calibrate_rate_hetero(valid & (g_arr == int(g_val)), int(g_val))
+                elif int(g_val) in pot_groups and residual is not None and np.asarray(residual).size == norm_arr.size:
+                    # 高基数正定有名值势场（如蒸汽比焓 ~3000 kJ/kg）树枝插值分裂下的双端有界相对新息包络校准：
+                    # 辐射状缺测树网中远端树枝节点因高局部杠杆吞没残差稀释桶中位数，而源头锚定子树完全暴露传感器比例噪声；
+                    # 在同号双端下界 mu_i = min(|z_i|, |z_est_i|) >= 200 的锚定冗余集上以 50% 崩溃点估计本底相对不确定度，
+                    # 对掉零、反号及大幅倍增粗差严格保持零掩蔽，消除 0.4%~20% 正常比例偏差下的健康比焓批量误删。
+                    pm_c = valid & (g_arr == int(g_val)) & (w_arr > 0.0) & np.isfinite(zv_arr)
+                    if int(np.count_nonzero(pm_c)) >= 24:
+                        hw_pm = pm_c & (w_arr > 0.5)
+                        stat_pm = hw_pm if int(np.count_nonzero(hw_pm)) >= 16 else pm_c
+                        pos_zv = zv_arr[stat_pm]
+                        pos_zv = pos_zv[pos_zv > 0.0]
+                        if pos_zv.size >= 16 and float(np.median(pos_zv)) >= 200.0:
+                            med_pot = float(np.median(pos_zv))
+                            res_abs_all_p = np.abs(np.asarray(residual, dtype=np.float64).ravel())
+                            in_band_p = pm_c & (zv_arr >= 0.70 * med_pot) & (zv_arr <= 1.30 * med_pot)
+                            mu_pot = np.where(in_band_p, np.minimum(zv_arr, med_pot), 0.0)
+                            anc_m = stat_pm & in_band_p & (res_abs_all_p > 2.0e-3 * med_pot)
+                            if int(np.count_nonzero(anc_m)) >= 12:
+                                rel_err_anc = res_abs_all_p[anc_m] / max(med_pot, 1.0)
+                                sig_rel_p = min(robust_half_normal_scale(rel_err_anc), 0.25)
+                                p_mem_key = -25000 - int(g_val)
+                                if bucket_scale_memory is not None and p_mem_key in bucket_scale_memory:
+                                    sig_rel_p = max(sig_rel_p, 0.92 * float(bucket_scale_memory[p_mem_key]))
+                                if sig_rel_p >= 0.015:
+                                    if bucket_scale_memory is not None and update_scale_memory:
+                                        bucket_scale_memory[p_mem_key] = max(bucket_scale_memory.get(p_mem_key, 0.0), sig_rel_p)
+                                    idx_pm = np.flatnonzero(in_band_p)
+                                    gam_p = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+                                    s_pm = rel_red_c[idx_pm] if rel_red_c is not None else np.full(idx_pm.size, 0.5)
+                                    proj_gain_pm = 1.0 / np.sqrt(np.maximum((1.0 - gam_p) * s_pm + gam_p, gam_p))
+                                    rel_ind_scale = sig_rel_p * sqrt_w_all[idx_pm] * mu_pot[idx_pm] * proj_gain_pm
+                                    base_pm = (
+                                        (per_row_thr[idx_pm] / max(tau_scale, 1.0e-9))
+                                        if per_row_thr is not None
+                                        else np.ones(idx_pm.size, dtype=np.float64)
+                                    )
+                                    comb_pm = np.sqrt(np.maximum(base_pm, 1.0) ** 2 + rel_ind_scale ** 2)
+                                    thr_pm = tau_scale * comb_pm
+                                    need_pm = (comb_pm > inflate_gate) & (thr_pm > tau_scale)
+                                    if np.any(need_pm):
+                                        if per_row_thr is None:
+                                            per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
+                                        per_row_thr[idx_pm[need_pm]] = np.maximum(per_row_thr[idx_pm[need_pm]], thr_pm[need_pm])
         else:
             _calibrate_rate_hetero(valid, 0)
             if per_row_thr is None:
@@ -4989,7 +5081,11 @@ def decorrelate_bad_data_candidates_one_step(
     keep_p = ~swamped
     kept_rows = sub_rows[keep_p]
     kept_norms = sub_rn[keep_p]
-    if tail_rows.size > 0:
+    # 当头部候选已有显著比例（>= 1/4 且至少 4 条）被证实为单源传播淹没假阳性时，
+    # 未经条件协方差去相关核验的长尾 tail_rows 本轮暂缓并入批选池（防大尺度对流树尾部绕过豁免连坐误删；
+    # 下一轮重估消散传播污染后，任何真实独立粗差均会自动升入头部接受精确核验）。
+    heavy_swamping = int(np.count_nonzero(swamped)) >= max(4, p // 4)
+    if tail_rows.size > 0 and not heavy_swamping:
         kept_rows = np.concatenate((kept_rows, tail_rows))
         kept_norms = np.concatenate((kept_norms, tail_norms))
     return kept_rows, kept_norms
@@ -7014,32 +7110,63 @@ def _solve_normal_equations_no_cholmod(
 ):
     if _is_strictly_lower_csc(gain_csc):
         gain_csc = full_normal_equation_from_lower(gain_csc)
-    if int(gain_csc.shape[0]) <= 192:
+    n_dim = int(gain_csc.shape[0])
+    if n_dim <= 192:
         sol_d, fdiag_d = _solve_dense_normal_equations(gain_csc.toarray(), rhs, return_factor_diag)
         return (sol_d, fdiag_d, None) if return_lu_factor else (sol_d, fdiag_d)
+    for kw_lu in ({"diag_pivot_thresh": 0.0, "permc_spec": "MMD_AT_PLUS_A"}, {}):
+        try:
+            lu = SP_SPLU(gain_csc, **kw_lu)
+            sol_lu = np.asarray(lu.solve(rhs), dtype=np.float64)
+            if np.all(np.isfinite(sol_lu)):
+                factor_diag = np.abs(lu.U.diagonal()) if return_factor_diag else None
+                return (sol_lu, factor_diag, lu) if return_lu_factor else (sol_lu, factor_diag)
+        except Exception:
+            continue
+    # 对称 Jacobi 对角均衡 + 递进相对微岭正则稀疏分解（严禁对大规模矩阵调用 .toarray() 导致数百 GiB MemoryError）
     try:
-        lu = SP_SPLU(gain_csc, diag_pivot_thresh=0.0, permc_spec="MMD_AT_PLUS_A")
-        factor_diag = np.abs(lu.U.diagonal()) if return_factor_diag else None
-        sol_lu = lu.solve(rhs)
-        return (sol_lu, factor_diag, lu) if return_lu_factor else (sol_lu, factor_diag)
-    except Exception:
-        pass
-    try:
-        lu = SP_SPLU(gain_csc)
-        factor_diag = np.abs(lu.U.diagonal()) if return_factor_diag else None
-        sol_lu = lu.solve(rhs)
-        return (sol_lu, factor_diag, lu) if return_lu_factor else (sol_lu, factor_diag)
+        diag_g = np.asarray(gain_csc.diagonal(), dtype=np.float64)
+        pos_d = diag_g[np.isfinite(diag_g) & (diag_g > 0.0)]
+        floor_d = float(np.min(pos_d)) * 1.0e-12 if pos_d.size else 1.0
+        s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > floor_d), diag_g, max(floor_d, 1.0e-300)))
+        S_csc = SP_DIAGS(s_vec, format="csc")
+        G_eq = (S_csc @ gain_csc @ S_csc).tocsc()
+        rhs_eq = np.asarray(rhs, dtype=np.float64) * s_vec
+        for ridge in (0.0, 1.0e-12, 1.0e-9, 1.0e-6, 1.0e-4):
+            G_try = (
+                G_eq
+                if ridge == 0.0
+                else (G_eq + SP_DIAGS(np.full(n_dim, ridge, dtype=np.float64), format="csc")).tocsc()
+            )
+            for kw_lu in ({"diag_pivot_thresh": 0.0, "permc_spec": "MMD_AT_PLUS_A"}, {}):
+                try:
+                    lu_eq = SP_SPLU(G_try, **kw_lu)
+                    sol_eq = np.asarray(lu_eq.solve(rhs_eq), dtype=np.float64)
+                    if np.all(np.isfinite(sol_eq)):
+                        sol_out = (sol_eq * s_vec[:, None]) if sol_eq.ndim == 2 else (sol_eq * s_vec)
+                        fdiag_out = (
+                            np.abs(lu_eq.U.diagonal()) / np.maximum(s_vec * s_vec, 1.0e-300)
+                            if return_factor_diag
+                            else None
+                        )
+                        return (sol_out, fdiag_out, None) if return_lu_factor else (sol_out, fdiag_out)
+                except Exception:
+                    continue
     except Exception:
         pass
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SP_MATRIX_RANK_WARNING)
-            dx = SP_SPSOLVE(gain_csc, rhs)
-        return (dx, None, None) if return_lu_factor else (dx, None)
+            dx = np.asarray(SP_SPSOLVE(gain_csc, rhs), dtype=np.float64)
+        if np.all(np.isfinite(dx)):
+            return (dx, None, None) if return_lu_factor else (dx, None)
     except Exception:
         pass
-    sol_fb, fdiag_fb = _solve_dense_normal_equations(gain_csc.toarray(), rhs, return_factor_diag)
-    return (sol_fb, fdiag_fb, None) if return_lu_factor else (sol_fb, fdiag_fb)
+    if n_dim <= 2048:
+        sol_fb, fdiag_fb = _solve_dense_normal_equations(gain_csc.toarray(), rhs, return_factor_diag)
+        return (sol_fb, fdiag_fb, None) if return_lu_factor else (sol_fb, fdiag_fb)
+    nan_sol = np.full(np.asarray(rhs).shape, np.nan, dtype=np.float64)
+    return (nan_sol, None, None) if return_lu_factor else (nan_sol, None)
 
 
 def _solve_dense_normal_equations(
@@ -7292,6 +7419,29 @@ def select_island_fixed_voltage_reference_buses(
             val_v = val_v[keep_mask]
             isl_v = isl_v[keep_mask]
             comp_v = comp_v[keep_mask]
+            # 当岛内健康电压样本充足 (>=8) 时，避免仅含 <=3 条测点但同向大噪声偏离全岛中位数 >0.06pu 的母线借小 ID 破平当选硬锚点
+            if val_v.size >= 8:
+                comp_raw_cnt = np.bincount(comp_v, minlength=n_comp)
+                order_isl_med = np.argsort(isl_v, kind="mergesort")
+                s_isl_m = isl_v[order_isl_med]
+                s_val_m = val_v[order_isl_med]
+                u_isl_m, idx_start_m, cnt_isl_m = np.unique(s_isl_m, return_index=True, return_counts=True)
+                isl_med_arr = np.full(int(isl_v.max()) + 1, np.nan, dtype=np.float64)
+                for ui, st_i, cn_i in zip(u_isl_m.tolist(), idx_start_m.tolist(), cnt_isl_m.tolist()):
+                    if cn_i >= 8:
+                        isl_med_arr[int(ui)] = float(np.median(s_val_m[int(st_i) : int(st_i + cn_i)]))
+                med_per_row = isl_med_arr[isl_v]
+                has_med = np.isfinite(med_per_row)
+                if np.any(has_med):
+                    in_main_band = (~has_med) | (comp_raw_cnt[comp_v] >= 4) | (np.abs(val_v - med_per_row) <= 0.06)
+                    if np.any(in_main_band):
+                        isl_has_band = np.zeros(int(isl_v.max()) + 1, dtype=bool)
+                        isl_has_band[isl_v[in_main_band]] = True
+                        band_keep = in_main_band | (~isl_has_band[isl_v])
+                        pos_v = pos_v[band_keep]
+                        val_v = val_v[band_keep]
+                        isl_v = isl_v[band_keep]
+                        comp_v = comp_v[band_keep]
 
     if comp_v.size == 0:
         return {}
@@ -7901,8 +8051,12 @@ def filter_batch_preserving_structural_rank(
             for vc in visited_cols:
                 dead_col[vc] = True
 
-    if matched < target_rank:
+    # 逆优先级遍历完全部候选后，根据 Berge 定理 matched 已精确等于当前未删全集 H_csr[act_bool] 的最大结构秩；
+    # 若外部传入上一状态点的过期 baseline_rank > matched，自动对齐至当前真实最大秩以避免死锁返回空集。
+    if matched <= 0:
         return [], []
+    if matched < target_rank:
+        target_rank = matched
 
     # 保障列覆盖度不归零（处理 baseline_col_deg 中有支撑但被动未入最大匹配基的极端退化列）
     surviving_bool = keep_bool.copy()
@@ -8080,8 +8234,8 @@ def select_dominant_critical_outliers_for_reanchor(
             # 1-hop 邻域内存在同阶或更显著的可删候选行，先交由常规删行清除可删粗差，避免误伤受涂抹临界好点
             continue
         q_cap = min(qc, 500.0)
-        # 保秩微权下界与系统伪量测权重 (0.01) 同阶，防止平方压力 P^2 等高标度列陷入双精度数值半奇异爆炸
-        w_floor = min(0.05 * w_cur, max(1.0e-2, 1.0e-3 * w_cur))
+        # 保秩微权下界与系统伪量测权重 (0.01) 同阶，避免异构超高权 w_cur=1e4 残留 w=10 将节点抽死在真空下界
+        w_floor = min(0.05 * w_cur, 1.0e-2)
         new_w = max(w_cur / (1.0 + q_cap * q_cap * q_cap * q_cap), w_floor, 1.0e-4)
         if new_w < 0.10 * w_cur:
             scored.append((qc, rc, float(new_w)))
@@ -9651,10 +9805,14 @@ def check_residual_curvature_damping_stall(
         return False
 
     if already_convexified_stage:
-        # 已处于割线凸化中间同伦阶梯：衰减权重下 u_new < c 恒成立，若仍深陷微步回溯或窗口慢爬则推进下一阶梯
-        if float(accepted_step) < 0.05 and float(window_rel_obj_drop) <= 0.15:
+        # 已处于割线凸化中间同伦阶梯：中间阶梯仅承担进盆地预测职责，若仍受阻尼/回溯压制且窗口降幅放缓则推进下一阶梯
+        if float(accepted_step) < 0.05 and float(window_rel_obj_drop) <= 0.25:
             return True
-        return bool(int(stall_streak) >= int(min_streak) and float(window_rel_obj_drop) <= 0.08)
+        if int(iteration) >= max(int(min_iter), 32) and float(window_rel_obj_drop) <= 0.25:
+            return True
+        if int(iteration) >= max(int(min_iter) + 15, 45) and float(window_rel_obj_drop) <= 0.45:
+            return True
+        return bool(int(stall_streak) >= int(min_streak) and float(window_rel_obj_drop) <= 0.15)
 
     w = np.asarray(weights, dtype=np.float64).ravel()
     r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
@@ -9672,6 +9830,9 @@ def check_residual_curvature_damping_stall(
         return False
     # 存在 >= 120 sigma 的极端强粗差时，若 10 步滑动窗口累计目标降幅 <= 10%（平均单步 <= 1%）且受阻尼/回溯压制，直接移交割线凸化
     if max_u_all >= 120.0 and float(window_rel_obj_drop) <= 0.10:
+        return True
+    # 存在 >= 45 sigma 受保护强粗差且迭代 >= 42 步仍受阻尼/回溯压制呈一阶慢爬（10 步降幅 <= 25%），移交割线凸化同伦
+    if max_u_all >= 45.0 and int(iteration) >= max(int(min_iter) + 12, 42) and float(window_rel_obj_drop) <= 0.25:
         return True
     if int(stall_streak) < int(min_streak) or float(window_rel_obj_drop) > 4.5e-2:
         return False

@@ -120,6 +120,8 @@ DEVICE_TYPE_NAMES = {code: name for name, code in DEVICE_TYPE_CODES.items()}
 
 MEAS_TYPE_UNKNOWN = 0
 MEAS_TYPE_V = 1
+# 交流相角量测专用屏蔽识别码：所有相角量测一律不参与状态估计与伪量测生成
+MEAS_TYPE_AC_ANGLE_IGNORED = 2
 MEAS_TYPE_P_FROM = 4
 MEAS_TYPE_Q_FROM = 5
 MEAS_TYPE_V_FROM = 6
@@ -176,6 +178,8 @@ MEAS_TYPE_P_LOSS_BALANCE = 59
 MEAS_TYPE_TS_BALANCE = 60
 MEAS_TYPE_TR_BALANCE = 61
 MEAS_TYPE_H_BALANCE = 62
+# 无源管段本构等式约束（流量–势能混合列式：Δπ - q|q|/c² = 0），属等式型虚拟量测
+MEAS_TYPE_PIPE_LAW = 63
 
 MEAS_TYPE_CODES = {
     "UNKNOWN": MEAS_TYPE_UNKNOWN,
@@ -236,13 +240,36 @@ MEAS_TYPE_CODES = {
     "TS_BALANCE": MEAS_TYPE_TS_BALANCE,
     "TR_BALANCE": MEAS_TYPE_TR_BALANCE,
     "H_BALANCE": MEAS_TYPE_H_BALANCE,
+    "PIPE_LAW": MEAS_TYPE_PIPE_LAW,
 }
 MEAS_TYPE_NAMES = {code: name for name, code in MEAS_TYPE_CODES.items()}
+AC_ANGLE_MEAS_TYPE_NAMES = (
+    "ANGLE",
+    "THETA",
+    "VA",
+    "V_ANGLE",
+    "ANGLE_FROM",
+    "ANGLE_TO",
+    "ANGLE_THIRD",
+    "ANGLE_K",
+    "ANGLE_DIFF",
+    "AC_THETA",
+    "THETA_FROM",
+    "THETA_TO",
+    "THETA_THIRD",
+    "THETA_K",
+    "PHASE",
+    "PHASE_ANGLE",
+    "V_THETA",
+    "BUS_ANGLE",
+)
+MEAS_TYPE_NAMES[MEAS_TYPE_AC_ANGLE_IGNORED] = "ANGLE"
 MEAS_TYPE_CODES.update(
     {
         "P_K": MEAS_TYPE_P_THIRD,
         "Q_K": MEAS_TYPE_Q_THIRD,
         "V_K": MEAS_TYPE_V_THIRD,
         "I_K": MEAS_TYPE_I_THIRD,
+        **{name: MEAS_TYPE_AC_ANGLE_IGNORED for name in AC_ANGLE_MEAS_TYPE_NAMES},
     }
 )

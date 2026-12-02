@@ -4222,6 +4222,9 @@ def test_fluid_zero_flow_heat_loss_jacobian_well_conditioned_and_bad_data_no_red
     # 1. 在极微正流量平台段内（|f| = sqrt(1e-7) ≈ 3.16e-4 < 1e-3）校验解析雅可比与中心差分吻合且量级有界
     x_probe = est.initial_state(flat_start=False)
     x_probe[2] = x_probe[1] - 1e-7
+    if int(getattr(est, "n_passive_flow", 0)) > 0 and est._mixed_active():
+        # 混合列式：无源支路流量为独立状态 q，探针点须与势能一致（q = f(π)），才落在同一极微正流量平台段
+        x_probe[est.base_passive_flow : est.base_supply_temperature] = est._classic_passive_flows(x_probe[: est.n_potential])
     H_ana = est.jacobian_sparse(x_probe).toarray()
     assert float(np.max(np.abs(H_ana))) < 1e4
     eps = 1e-9
@@ -5277,7 +5280,7 @@ def test_measurement_prefilter_fluid_and_para_file_configuration(tmp_path: Path)
     rc = est.run()
     assert rc == 0
     assert est.result is not None and est.result.converged
-    active_ids = {int(m.idx) for m in est.active_measurements}
+    active_ids = {int(m.idx) for m in est.active_measurements if str(m.meas_type) != "PIPE_LAW"}
     assert active_ids == {1, 2, 3, 4, 5}
     pref_reasons = {int(m.idx): str(reason) for m, reason in est.prefiltered_measurements}
     assert pref_reasons[6] == "abnormal_status"
@@ -5376,7 +5379,8 @@ def test_fluid_and_multi_energy_internal_pu_scaling_preserves_physical_io(tmp_pa
     assert res_s.converged
     assert [int(it.measurement.idx) for it in rem_s] == [6]
     # 外部状态向量与网络物理有名值必须保持原始量纲（比焓 ~3000、压力 ~10）
-    assert np.allclose(res_s.x, x_true, rtol=1e-4, atol=1e-3)
+    x_ref_s = s_est2._lift_state_to_layout(np.asarray(x_true, dtype=np.float64).copy()) if res_s.x.size != x_true.size else x_true
+    assert np.allclose(res_s.x, x_ref_s, rtol=1e-4, atol=1e-3)
     assert float(s_est2.network.nodes[0].pressure) == pytest.approx(10.0, abs=1e-2)
     assert float(s_est2.network.nodes[0].enthalpy) == pytest.approx(3000.0, abs=1.0)
 
@@ -7491,12 +7495,13 @@ def test_multi_energy_state_bounds_fixed_scale_and_bad_data_removal(tmp_path):
     me_est.prepare()
     # 1. 验证流体状态防逃逸盒边界裁剪（根治 1e114 伪收敛）
     gas_sl = me_est.fluid_state_slices["gas"]
+    gas_sub = me_est.fluid_estimators["gas"]
     x_wild = me_est._multi_energy_initial_state()
     x_wild[gas_sl.start] = -999.0
     x_wild[gas_sl.stop - 1] = 1.0e40
     x_clipped = me_est._apply_multi_energy_state_bounds(x_wild)
-    assert float(np.min(x_clipped[gas_sl])) > 0.0
-    assert float(np.max(x_clipped[gas_sl])) < 1.0e12
+    assert float(np.min(x_clipped[gas_sl][: gas_sub.n_potential])) > 0.0
+    assert float(np.max(np.abs(x_clipped[gas_sl]))) < 1.0e12
 
     # 2. 验证 run(remove_bad_data=True) 跨能域坏数据剔除与电/气零注入紧守恒 (ac_2 与 gn_2 均为纯零注入节点)
     res_out = me_est.run(remove_bad_data=True)

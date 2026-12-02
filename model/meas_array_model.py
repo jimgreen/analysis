@@ -6,7 +6,13 @@ import numpy as np
 
 from efile_read import _split_data_row
 from paths import resolve_project_file
-from model.meas_type import DEVICE_TYPE_CODES, MEAS_TYPE_CODES, MEAS_TYPE_NAMES
+from model.meas_type import (
+    AC_ANGLE_MEAS_TYPE_NAMES,
+    DEVICE_TYPE_CODES,
+    MEAS_TYPE_AC_ANGLE_IGNORED,
+    MEAS_TYPE_CODES,
+    MEAS_TYPE_NAMES,
+)
 from model.meas_model import (
     MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
@@ -39,6 +45,8 @@ MEAS_COLS = {
 
 _DEVICE_TYPE_CODES_BYTES = {name.encode("utf8"): int(code) for name, code in DEVICE_TYPE_CODES.items()}
 _MEAS_TYPE_CODES_BYTES = {name.encode("utf8"): int(code) for name, code in MEAS_TYPE_CODES.items()}
+for _ang_nm in AC_ANGLE_MEAS_TYPE_NAMES:
+    _MEAS_TYPE_CODES_BYTES[_ang_nm.lower().encode("utf8")] = int(MEAS_TYPE_AC_ANGLE_IGNORED)
 _STATUS_BYTES_FAST_MAP = {
     b"0": MEAS_STATUS_NORMAL,
     b"NORMAL": MEAS_STATUS_NORMAL,
@@ -182,7 +190,11 @@ def _build_ppc(
             zip(device_names.astype(object, copy=False).tolist(), range(int(device_names.size)))
         )
     if angle_mask is None:
-        angle_mask = np.zeros(count, dtype=bool)
+        angle_mask = (
+            (meas_type_code == MEAS_TYPE_AC_ANGLE_IGNORED)
+            if count > 0
+            else np.zeros(0, dtype=bool)
+        )
     if include_matrix:
         meas = np.zeros((count, len(MEAS_COLS)), dtype=np.float64, order="F")
         if count:

@@ -1525,6 +1525,13 @@ class HybridPowerFlowCalc:
                 heat_capacity = max(float(heat_network.medium.heat_capacity), 1.0e-12)
                 power_scale = float(getattr(self.network, "p_base_kW", 1.0))
                 if coupling.control_type == "P":
+                    # 功率控制的电转热：供水出口温度由耦合功率决定，不构成热回路温度锚点（供潮流物理一致性诊断识别）
+                    _pc_sources = getattr(heat_calc, "power_controlled_thermal_sources", None)
+                    if _pc_sources is None:
+                        _pc_sources = set()
+                        heat_calc.power_controlled_thermal_sources = _pc_sources
+                    _pc_sources.add(int(source_pos))
+                if coupling.control_type == "P":
                     initial_value = (
                         t_return
                         + electric_setpoint * power_scale * coefficient
@@ -1657,6 +1664,13 @@ class HybridPowerFlowCalc:
                 )
                 coefficient = float(coupling.g2h_coeff)
                 heat_capacity = max(float(heat_network.medium.heat_capacity), 1.0e-12)
+                if coupling.control_type == "FLOW":
+                    # 燃气流量控制的气转热：供水出口温度由耦合热量决定，不构成热回路温度锚点
+                    _pc_sources = getattr(heat_calc, "power_controlled_thermal_sources", None)
+                    if _pc_sources is None:
+                        _pc_sources = set()
+                        heat_calc.power_controlled_thermal_sources = _pc_sources
+                    _pc_sources.add(int(source_pos))
                 if coupling.control_type == "FLOW":
                     initial_value = (
                         t_return
@@ -5110,6 +5124,15 @@ class HybridPowerFlowCalc:
                 iterations=self.iterations,
                 normF=fluid_norm,
             )
+            # 汇总流体潮流物理一致性诊断告警到多能告警列表（先清除该流体上一轮的诊断告警）
+            _pc_prefix = str(getattr(calc, "PHYSICAL_CHECK_PREFIX", "[physical-check] "))
+            _fluid_tag = f"{name}: {_pc_prefix}"
+            self.multi_energy.warnings[:] = [
+                w for w in self.multi_energy.warnings if not str(w).startswith(_fluid_tag)
+            ]
+            for _w in list(getattr(calc.network, "warnings", []) or []):
+                if str(_w).startswith(_pc_prefix):
+                    self._add_multi_energy_warning(f"{name}: {_w}")
 
         self._apply_final_coupling_endpoint_controls(ac_result, dc_result)
 
