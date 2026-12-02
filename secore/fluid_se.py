@@ -5640,7 +5640,13 @@ class FluidStateEstimator:
                     rhs_scaled = np.where(zero_mask_aat, 0.0, rhs_pu * col_scale)
                     if pinned_pot.size > 0:
                         dx_scaled, ok_pin = solve_box_pinned_normal_equations(
-                            A_scaled, None, rhs_scaled, pinned_pot, damping=eff_aat_damp, solver_cache=pin_solver_cache
+                            A_scaled,
+                            None,
+                            rhs_scaled,
+                            pinned_pot,
+                            damping=eff_aat_damp,
+                            solver_cache=pin_solver_cache,
+                            auto_scale=False,
                         )
                         if not ok_pin:
                             raise RuntimeError("Pinned fluid AAt solve failed")
@@ -5650,6 +5656,7 @@ class FluidStateEstimator:
                             rhs_scaled,
                             return_factor_diag=False,
                             damping=eff_aat_damp,
+                            auto_scale=False,
                         )
                     dx_pu = np.where(zero_mask_aat, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
                     if bool(np.any(weak_th_f & (~zero_mask_aat))):
@@ -5700,7 +5707,13 @@ class FluidStateEstimator:
                         rhs_scaled = np.where(zero_mask_aat, 0.0, rhs_pu * col_scale)
                         if pinned_pot.size > 0:
                             dx_scaled, ok_pin = solve_box_pinned_normal_equations(
-                                A_scaled, None, rhs_scaled, pinned_pot, damping=1e-3, solver_cache=pin_solver_cache
+                                A_scaled,
+                                None,
+                                rhs_scaled,
+                                pinned_pot,
+                                damping=1e-3,
+                                solver_cache=pin_solver_cache,
+                                auto_scale=False,
                             )
                             if ok_pin:
                                 dx_pu = np.where(zero_mask_aat, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
@@ -5710,6 +5723,7 @@ class FluidStateEstimator:
                                 rhs_scaled,
                                 return_factor_diag=False,
                                 damping=1e-3,
+                                auto_scale=False,
                             )
                             dx_pu = np.where(zero_mask_aat, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
                 if bool(np.any(dead_th_f)):

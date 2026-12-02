@@ -3051,8 +3051,24 @@ class HybridStateEstimator:
         if heat_est_ref is not None and heat_est_ref.base_enthalpy > heat_est_ref.base_temperature:
             h_lo_b, h_hi_b = heat_est_ref.state_bounds()
             if h_lo_b.size > heat_est_ref.base_temperature:
-                cpl_t_lo = float(np.min(h_lo_b[heat_est_ref.base_temperature : heat_est_ref.base_enthalpy]))
-                cpl_t_hi = float(np.max(h_hi_b[heat_est_ref.base_temperature : heat_est_ref.base_enthalpy]))
+                # 定功率电/气制热耦合热源的出口供水温度由能量守恒自由决定，不可被热网内部普通节点的极值上界反向钳位
+                cpl_t_lo = min(cpl_t_lo, float(np.min(h_lo_b[heat_est_ref.base_temperature : heat_est_ref.base_enthalpy])))
+                cpl_t_hi = max(cpl_t_hi, float(np.max(h_hi_b[heat_est_ref.base_temperature : heat_est_ref.base_enthalpy])))
+        if cpl_temp_cols and self._multi_energy_coupling_state_initial.size > 0:
+            cpl_offset = int(self.multi_energy_coupling_state_slice.start)
+            cpl_init_vals = [
+                float(self._multi_energy_coupling_state_initial[c - cpl_offset])
+                for c in cpl_temp_cols
+                if 0 <= (c - cpl_offset) < int(self._multi_energy_coupling_state_initial.size)
+            ]
+            if cpl_init_vals:
+                max_cpl_t = float(max(cpl_init_vals))
+                min_cpl_t = float(min(cpl_init_vals))
+                if np.isfinite(max_cpl_t):
+                    # 向上兼容高源温工况，同时保留 350°C 物理防爆上限以防微流热源数值飞逸
+                    cpl_t_hi = max(cpl_t_hi, min(350.0, max_cpl_t * 1.25))
+                if np.isfinite(min_cpl_t):
+                    cpl_t_lo = min(cpl_t_lo, max(-40.0, min_cpl_t - 40.0))
         self._multi_energy_coupling_temp_bounds = (cpl_t_lo, cpl_t_hi)
         tbal_g_mask = np.zeros(self.multi_energy_measurement_count, dtype=bool)
         hyd_c_mask = np.zeros(self.multi_energy_state_count, dtype=bool)
@@ -4420,8 +4436,60 @@ class HybridStateEstimator:
 
         me_pipe_law_mask = me_mt_slice == MEAS_TYPE_PIPE_LAW
         has_me_pipe_law = bool(np.any(me_pipe_law_mask))
+        me_hard_eq_base = (
+            me_pipe_law_mask
+            | (me_mt_slice == MEAS_TYPE_FLOW_BALANCE)
+            | np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
+        )
+
+        # 按物理同质子块切分多能状态切片，用于约束感知阻尼度量的分域标幺量测中位曲率底线（杜绝 50% 盲区零注入列阻尼塌缩致千亿步长核爆）
+        me_damp_blocks: List[slice] = []
+        if int(self.electric_state_slice.stop) > int(self.electric_state_slice.start):
+            me_damp_blocks.append(self.electric_state_slice)
+        for _fk_db, _fest_db in self.fluid_estimators.items():
+            _sl_db = self.fluid_state_slices.get(_fk_db)
+            if _sl_db is None:
+                continue
+            _b0 = int(_sl_db.start)
+            _n_pot = int(_fest_db.n_potential)
+            if _n_pot > 0:
+                me_damp_blocks.append(slice(_b0, _b0 + _n_pot))
+            _b_pf = int(getattr(_fest_db, "base_passive_flow", _n_pot))
+            _b_ts = int(getattr(_fest_db, "base_supply_temperature", _fest_db.state_count))
+            if _b_pf > _n_pot:
+                me_damp_blocks.append(slice(_b0 + _n_pot, _b0 + _b_pf))
+            if _b_ts > _b_pf:
+                me_damp_blocks.append(slice(_b0 + _b_pf, _b0 + _b_ts))
+            if int(_fest_db.state_count) > _b_ts:
+                me_damp_blocks.append(slice(_b0 + _b_ts, int(_sl_db.stop)))
+        if int(self.multi_energy_coupling_state_slice.stop) > int(self.multi_energy_coupling_state_slice.start):
+            me_damp_blocks.append(self.multi_energy_coupling_state_slice)
+
+        def _me_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
+            """约束感知分域一致阻尼度量：
+            1) 有真实量测或伪量测支撑的列（d_m > 1e-6）严格保留其真实量测曲率 d_m，绝不被硬约束罚权放大锁喉，也不抬升伪量测；
+            2) 完全无量测覆盖的纯硬约束盲区列（d_m <= 1e-6 且活跃）按同物理子块受测列的中位量测曲率施加统一标幺信赖域底线，
+               彻底杜绝 50% 盲区近奇异节点/管道因阻尼塌缩至 1e-5 级而引发的十万级步长核爆与零注入撕裂。
+            """
+            out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
+            for _sl_b in me_damp_blocks:
+                _dm_s = d_m_in[_sl_b]
+                _dg_s = diag_full_in[_sl_b]
+                if _dm_s.size == 0:
+                    continue
+                _blind = (_dm_s <= 1.0e-6) & (_dg_s > 1.0e-12)
+                if not bool(np.any(_blind)):
+                    continue
+                _pos = _dm_s > 1.0e-6
+                if bool(np.any(_pos)):
+                    _d_flr = 0.25 * float(np.median(_dm_s[_pos]))
+                    out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
+                else:
+                    out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
+            return _me_passive_flow_damp_floor(out_d)
 
         def _me_passive_flow_damp_floor(d_in: np.ndarray) -> np.ndarray:
+            """零流奇异被动管道列物理信赖域底线。"""
             if not has_me_pipe_law:
                 return d_in
             out_d = d_in.copy()
@@ -4499,15 +4567,17 @@ class HybridStateEstimator:
                     weights=A_pu.data * A_pu.data,
                     minlength=n_me_state,
                 )
-                if has_me_pipe_law and int(A_pu.shape[1]) == me_pipe_law_mask.size:
+                # 全硬等式约束感知阻尼度量：排除本构 PIPE_LAW、高权零注入及耦合硬等式行，盲区列由分域中位量测曲率统一保底
+                me_hard_eq_cur = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
+                if int(A_pu.shape[1]) == me_hard_eq_cur.size and bool(np.any(me_hard_eq_cur)):
                     col_of_m = np.repeat(np.arange(int(A_pu.shape[1]), dtype=np.int64), np.diff(A_pu.indptr))
-                    keep_m = ~me_pipe_law_mask[col_of_m]
+                    keep_m = ~me_hard_eq_cur[col_of_m]
                     d_m_pu = np.bincount(
                         A_pu.indices[keep_m],
                         weights=A_pu.data[keep_m] * A_pu.data[keep_m],
                         minlength=n_me_state,
                     )
-                    damp_diag_pu = _me_passive_flow_damp_floor(np.maximum(d_m_pu, 1.0e-8 * diag_pu))
+                    damp_diag_pu = _me_domain_consistent_damp_diag(d_m_pu, diag_pu)
                 else:
                     damp_diag_pu = diag_pu
                 diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
@@ -4529,6 +4599,7 @@ class HybridStateEstimator:
                         rhs_scaled,
                         return_factor_diag=False,
                         damping=eff_me_damp,
+                        auto_scale=False,
                     )
                     dx_pu = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
                     if bool(np.any(weak_th_mask & (~zero_mask_me))):
@@ -4570,6 +4641,7 @@ class HybridStateEstimator:
                             rhs_scaled,
                             return_factor_diag=False,
                             damping=1e-3,
+                            auto_scale=False,
                         )
                         dx_pu = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
                 if bool(np.any(dead_th_mask)):
@@ -4602,8 +4674,9 @@ class HybridStateEstimator:
             rhs_vec = rhs_pu / np.maximum(me_state_scales, 1e-12)
             gain = None
             d_m_pu_s: Optional[np.ndarray] = None
-            if has_me_pipe_law and int(H_pu.shape[0]) == me_pipe_law_mask.size:
-                w_m_sub = np.where(me_pipe_law_mask, 0.0, weight)
+            me_hard_eq_cur_s = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
+            if int(H_pu.shape[0]) == me_hard_eq_cur_s.size and bool(np.any(me_hard_eq_cur_s)):
+                w_m_sub = np.where(me_hard_eq_cur_s, 0.0, weight)
                 if is_sparse_matrix(H_pu):
                     d_m_pu_s = np.asarray(H_pu.power(2).T @ w_m_sub, dtype=np.float64).ravel()
                 else:
@@ -4611,7 +4684,7 @@ class HybridStateEstimator:
             if is_sparse_matrix(gain_pu):
                 diag_pu = np.asarray(gain_pu.diagonal(), dtype=np.float64)
                 damp_diag_pu = (
-                    _me_passive_flow_damp_floor(np.maximum(d_m_pu_s, 1.0e-8 * diag_pu))
+                    _me_domain_consistent_damp_diag(d_m_pu_s, diag_pu)
                     if d_m_pu_s is not None
                     else diag_pu
                 )
@@ -4632,7 +4705,7 @@ class HybridStateEstimator:
             else:
                 diag_pu = np.asarray(np.diag(gain_pu), dtype=np.float64)
                 damp_diag_pu = (
-                    _me_passive_flow_damp_floor(np.maximum(d_m_pu_s, 1.0e-8 * diag_pu))
+                    _me_domain_consistent_damp_diag(d_m_pu_s, diag_pu)
                     if d_m_pu_s is not None
                     else diag_pu
                 )
@@ -5365,7 +5438,6 @@ class HybridStateEstimator:
                     )
                     if (
                         proj_scaled_acc <= max(5e-3, 500.0 * self.tol)
-                        or actual_scaled_dx <= max(1e-4, 100.0 * self.tol)
                         or kkt_inf <= max(2e-3, 2000.0 * self.tol)
                         or (
                             (undamped_escape_cycles >= 2 or (iteration >= 28 and esc_win_drop <= 5.0e-3))
@@ -5383,7 +5455,7 @@ class HybridStateEstimator:
                         break
                     else:
                         tried_undamped_escape = False
-                        force_lm_damping = max(force_lm_damping, 0.1)
+                        force_lm_damping = max(force_lm_damping, 1e-2)
                         curvature_damping_active = True
                 else:
                     tried_undamped_escape = False

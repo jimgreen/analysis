@@ -2008,18 +2008,20 @@ class CholmodAAtNormalEquationSolver:
         return_factor_diag: bool = False,
         damping: float = 0.0,
         allow_slow_fallback: bool = True,
+        auto_scale: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if not is_sparse_matrix(A):
             raise TypeError("CholmodAAtNormalEquationSolver requires a sparse weighted transpose matrix")
         A_csc = A if getattr(A, "format", None) == "csc" else A.tocsc()
         # 高异构权重（法方程对角元跨度 > 1e4）加阻尼时，自动切换尺度不变 Jacobi 列均衡 Marquardt 相对阻尼，
         # 避免绝对阻尼 β·I 对高权枢纽节点形同虚设、对低权开关支路过度压制导致 200 步慢爬。
+        # 当调用方已显式完成约束感知阻尼度量列缩放（auto_scale=False）时严禁二次缩放，防止约分抵消约束感知阻尼度量。
         col_scale = None
         rhs_solve = rhs
         A_solve = A_csc
         self._last_factor_scaled = False
         self._last_unscaled_diag = None
-        if float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
+        if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
             diag_g = np.bincount(
                 A_csc.indices,
                 weights=A_csc.data * A_csc.data,
@@ -7321,6 +7323,7 @@ class NormalEquationSolver:
         rhs: np.ndarray,
         return_factor_diag: bool = True,
         damping: float = 0.0,
+        auto_scale: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """求解正规方程，支持可选 Marquardt 对角阻尼与异构权重列均衡。"""
         self._last_factor_scaled = False
@@ -7343,7 +7346,7 @@ class NormalEquationSolver:
                 diag_g = np.asarray(gain_csc.diagonal(), dtype=np.float64)
                 nz_diag = diag_g[np.isfinite(diag_g) & (diag_g > 1e-12)]
                 diag_ratio = (float(nz_diag.max()) / float(nz_diag.min())) if nz_diag.size >= 2 else 1.0
-                if diag_ratio > 5e7 or (diag_ratio > 5e5 and beta >= 0.5):
+                if auto_scale and (diag_ratio > 5e7 or (diag_ratio > 5e5 and beta >= 0.5)):
                     col_scale = 1.0 / np.sqrt(np.maximum(diag_g, 1e-12))
                     from scipy.sparse import diags as sp_diags
 
@@ -7384,7 +7387,7 @@ class NormalEquationSolver:
             diag_g = np.diag(gain_arr).copy()
             nz_diag = diag_g[np.isfinite(diag_g) & (diag_g > 1e-12)]
             diag_ratio = (float(nz_diag.max()) / float(nz_diag.min())) if nz_diag.size >= 2 else 1.0
-            if diag_ratio > 5e7 or (diag_ratio > 5e5 and beta >= 0.5):
+            if auto_scale and (diag_ratio > 5e7 or (diag_ratio > 5e5 and beta >= 0.5)):
                 col_scale = 1.0 / np.sqrt(np.maximum(diag_g, 1e-12))
                 gain_arr = (gain_arr * col_scale[:, None]) * col_scale[None, :]
                 gain_arr[np.diag_indices_from(gain_arr)] += beta
@@ -8757,6 +8760,7 @@ def solve_box_pinned_normal_equations(
     *,
     damping: float = 0.0,
     solver_cache: Optional[Dict] = None,
+    auto_scale: bool = True,
 ) -> Tuple[np.ndarray, bool]:
     """在活跃盒约束集合 A 上施加精确等式约束 dx[A] = 0，求解自由子空间约化牛顿步。
 
@@ -8814,6 +8818,7 @@ def solve_box_pinned_normal_equations(
                 return_factor_diag=False,
                 damping=beta,
                 allow_slow_fallback=((not has_cholmod_pin) or n_state < 500 or beta >= 10.0),
+                auto_scale=auto_scale,
             )
         finally:
             if own_pin_solver and hasattr(pin_solver, "_reset_pardiso"):
@@ -8842,7 +8847,7 @@ def solve_box_pinned_normal_equations(
             G_pin[pinned_cols, :] = 0.0
             G_pin[:, pinned_cols] = 0.0
             G_pin[pinned_cols, pinned_cols] = 1.0
-        dx, _ = NormalEquationSolver().solve(G_pin, rhs_pin, return_factor_diag=False, damping=beta)
+        dx, _ = NormalEquationSolver().solve(G_pin, rhs_pin, return_factor_diag=False, damping=beta, auto_scale=auto_scale)
         if dx.size == n_state and np.all(np.isfinite(dx)):
             dx[pinned_cols] = 0.0
             return dx, True
