@@ -217,6 +217,7 @@ from secore.se_math import (
     check_residual_curvature_damping_stall,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
+    apply_ac_jacobian_potential_to_flow_envelope,
     apply_potential_to_rate_noise_envelope,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
@@ -16292,6 +16293,223 @@ class HybridStateEstimator:
             self._last_estimate_linear_factor = (id(cur_res), refreshed_h_fac) if refreshed_h_fac is not None else None
         return cur_res
 
+    def _apply_cross_channel_envelopes(
+        self,
+        per_row_thr: Optional[np.ndarray],
+        eff_threshold: float,
+        measurement_table: Optional[MeasurementTable],
+        *,
+        group_ids: Optional[np.ndarray],
+        is_multi_energy_result: bool,
+        H,
+        state_x: Optional[np.ndarray],
+        residual: np.ndarray,
+        normalized: np.ndarray,
+        weights: np.ndarray,
+        z_values: Optional[np.ndarray],
+        z_est: Optional[np.ndarray],
+        leverage: Optional[np.ndarray],
+        protected_mask: Optional[np.ndarray] = None,
+        critical_mask: Optional[np.ndarray] = None,
+        active_mask: Optional[np.ndarray] = None,
+        update_scale_memory: bool = False,
+    ) -> Optional[np.ndarray]:
+        """统一应用多能流体、低阻直流与低阻抗交流跨通道势-率方差传播包络。
+
+        1) 多能流体子域：压力背景噪声超标时按 q = c * sqrt(|Δπ|) 传播至管道流量；
+        2) 直流子网：DCNode:V 满足双条件门控 (dv_bg_scale > 1.50 or sigma_v_dc > 0.015) 时，
+           按欧姆律传播至 DCBranch 功率/电流（仅轻载保护 beta_light=0.45, beta_same_sign=0.0）；
+        3) 交流子网：ACNode:V 满足双条件门控 (av_bg_scale > 1.50 or sigma_v_ac > 0.015) 时，
+           按稀疏雅可比一阶灵敏度传播至 ACBranch/ACTransformer/ACThreeWindingTransformer 功率/电流
+           （仅轻载保护 beta_light=0.45, beta_same_sign=0.0）。
+        """
+        n_rows = int(normalized.size)
+        if (
+            n_rows <= 0
+            or float(eff_threshold) <= 0.0
+            or measurement_table is None
+            or z_values is None
+            or z_est is None
+            or state_x is None
+            or int(np.asarray(z_values).size) != n_rows
+            or int(np.asarray(z_est).size) != n_rows
+            or getattr(measurement_table, "device_type_code", None) is None
+            or getattr(measurement_table, "meas_type_code", None) is None
+            or getattr(measurement_table, "device_pos", None) is None
+            or int(np.asarray(measurement_table.device_type_code).size) != n_rows
+            or int(np.asarray(measurement_table.device_pos).size) != n_rows
+        ):
+            return per_row_thr
+
+        dt_env = np.asarray(measurement_table.device_type_code, dtype=np.int16)
+        mt_env = np.asarray(measurement_table.meas_type_code, dtype=np.int16)
+        dp_env = np.asarray(measurement_table.device_pos, dtype=np.int64)
+        not_prot = (~protected_mask) if (protected_mask is not None and protected_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
+        not_crit = (~critical_mask) if (critical_mask is not None and critical_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
+        act_m = np.asarray(active_mask, dtype=bool) if (active_mask is not None and active_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
+        elig_m = act_m & not_prot & not_crit
+        bdr_mem_env = getattr(self, "_bdr_bucket_scale_memory", None)
+        res_arr = np.asarray(residual, dtype=np.float64)
+        zv_arr = np.asarray(z_values, dtype=np.float64)
+        ze_arr = np.asarray(z_est, dtype=np.float64)
+        x_arr = np.asarray(state_x, dtype=np.float64)
+
+        # 1) 多能流体势-流包络
+        if is_multi_energy_result and group_ids is not None and getattr(self, "fluid_estimators", None):
+            for dom_base_e, fk_env in ((20, "gas"), (30, "heat"), (40, "hydro"), (50, "steam")):
+                fest_e = self.fluid_estimators.get(fk_env)
+                sl_e = self.fluid_state_slices.get(fk_env) if hasattr(self, "fluid_state_slices") else None
+                if fest_e is None or sl_e is None or fest_e.n_potential <= 0:
+                    continue
+                pot_x_e = np.asarray(x_arr[sl_e.start : sl_e.start + fest_e.n_potential], dtype=np.float64)
+                per_row_thr = fest_e.apply_fluid_potential_to_flow_envelope(
+                    per_row_thr,
+                    float(eff_threshold),
+                    pot_x=pot_x_e,
+                    pot_mask=(group_ids == (dom_base_e + 1)) & (weights > 0.5) & elig_m,
+                    flow_mask=(group_ids == (dom_base_e + 2)) & (weights > 0.0) & elig_m,
+                    device_type_codes=dt_env,
+                    device_pos=dp_env,
+                    residual=res_arr,
+                    normalized=normalized,
+                    weights=weights,
+                    z_values=zv_arr,
+                    z_est=ze_arr,
+                    leverage=leverage,
+                    bucket_scale_memory=bdr_mem_env,
+                    update_scale_memory=update_scale_memory,
+                    mem_key_base=-50000 - dom_base_e * 10,
+                )
+
+        # 2) 低阻直流支路欧姆势-流包络（双条件门控 + 仅轻载保护）
+        dc_sub_env = getattr(self, "_dc_sub_estimator", None)
+        if dc_sub_env is not None and hasattr(dc_sub_env, "_branch_plan_inv_r"):
+            dc_v_m = (
+                (dt_env == int(DEVICE_TYPE_DCNode))
+                & np.isin(mt_env, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
+                & (weights > 0.5)
+                & elig_m
+            )
+            if int(np.count_nonzero(dc_v_m)) >= 8:
+                dc_v_pos = dc_v_m & (normalized > 2.5e-2)
+                dc_v_use = dc_v_pos if int(np.count_nonzero(dc_v_pos)) >= 8 else dc_v_m
+                norm_dv = np.asarray(normalized[dc_v_use], dtype=np.float64)
+                if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+                    s_dv = np.clip(1.0 - weights[dc_v_use] * np.maximum(np.asarray(leverage, dtype=np.float64)[dc_v_use], 0.0), 0.0, 1.0)
+                    eta_dv = np.sqrt(s_dv / np.maximum(0.98 * s_dv + 0.02, 1.0e-12))
+                    norm_dv = norm_dv / np.maximum(eta_dv, 0.25)
+                dv_bg_scale = float(robust_half_normal_scale(norm_dv))
+                sigma_v_dc = float(robust_half_normal_scale(np.abs(res_arr[dc_v_use])))
+                if bdr_mem_env is not None:
+                    if -51301 in bdr_mem_env:
+                        dv_bg_scale = max(dv_bg_scale, 0.92 * float(bdr_mem_env[-51301]))
+                    if -51302 in bdr_mem_env:
+                        sigma_v_dc = max(sigma_v_dc, 0.92 * float(bdr_mem_env[-51302]))
+                eff_dv_scale = max(dv_bg_scale, sigma_v_dc / 0.010)
+                if eff_dv_scale > 1.50 and np.isfinite(sigma_v_dc) and sigma_v_dc > 1.0e-4:
+                    if bdr_mem_env is not None and update_scale_memory:
+                        bdr_mem_env[-51301] = max(bdr_mem_env.get(-51301, 0.0), min(dv_bg_scale, 5000.0))
+                        bdr_mem_env[-51302] = max(bdr_mem_env.get(-51302, 0.0), sigma_v_dc)
+                    dc_br_rows = np.flatnonzero(
+                        (dt_env == int(DEVICE_TYPE_DCBranch))
+                        & np.isin(
+                            mt_env,
+                            (int(MEAS_TYPE_P_FROM), int(MEAS_TYPE_P_TO), int(MEAS_TYPE_I_FROM), int(MEAS_TYPE_I_TO)),
+                        )
+                        & (weights > 0.0)
+                        & elig_m
+                    )
+                    if dc_br_rows.size > 0:
+                        inv_r_dc = np.asarray(dc_sub_env._branch_plan_inv_r, dtype=np.float64)
+                        bi_dc = np.asarray(dc_sub_env._branch_plan_i, dtype=np.intp)
+                        bj_dc = np.asarray(dc_sub_env._branch_plan_j, dtype=np.intp)
+                        dc_c_env = np.asarray(self.dc_voltage_state_col, dtype=np.intp)
+                        bpos = dp_env[dc_br_rows]
+                        ok_b = (bpos >= 0) & (bpos < inv_r_dc.size)
+                        if np.any(ok_b):
+                            dc_br_rows = dc_br_rows[ok_b]
+                            bpos = bpos[ok_b]
+                            mt_b = mt_env[dc_br_rows]
+                            is_curr_b = (mt_b == int(MEAS_TYPE_I_FROM)) | (mt_b == int(MEAS_TYPE_I_TO))
+                            ci_b = dc_c_env[bi_dc[bpos]]
+                            cj_b = dc_c_env[bj_dc[bpos]]
+                            vi_b = np.where((ci_b >= 0) & (ci_b < x_arr.size), x_arr[np.clip(ci_b, 0, x_arr.size - 1)], 1.0)
+                            vj_b = np.where((cj_b >= 0) & (cj_b < x_arr.size), x_arr[np.clip(cj_b, 0, x_arr.size - 1)], 1.0)
+                            v_ref_b = np.maximum(np.maximum(np.abs(vi_b), np.abs(vj_b)), 0.5)
+                            scale_b = np.where(is_curr_b, 1.0, v_ref_b)
+                            sig_p_dc_ind = scale_b * inv_r_dc[bpos] * float(np.sqrt(2.0)) * sigma_v_dc
+                            per_row_thr = apply_potential_to_rate_noise_envelope(
+                                per_row_thr,
+                                float(eff_threshold),
+                                n_rows,
+                                rate_rows=dc_br_rows,
+                                induced_1sigma=sig_p_dc_ind,
+                                weights=weights,
+                                z_values=zv_arr,
+                                z_est=ze_arr,
+                                leverage=leverage,
+                                pot_bg_scale=eff_dv_scale,
+                                beta_light=0.45,
+                                beta_same_sign=0.0,
+                            )
+
+        # 3) 低阻抗交流支路/变压器一阶雅可比势-流包络（双条件门控 + 仅轻载保护）
+        ac_v_cols_env = np.asarray(getattr(self, "ac_voltage_state_col", ()), dtype=np.intp)
+        if H is not None and is_sparse_matrix(H) and ac_v_cols_env.size > 0:
+            ac_v_m = (
+                (dt_env == int(DEVICE_TYPE_ACNode))
+                & np.isin(mt_env, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
+                & (weights > 0.5)
+                & elig_m
+            )
+            if int(np.count_nonzero(ac_v_m)) >= 8:
+                ac_rate_rows = np.flatnonzero(
+                    np.isin(
+                        dt_env,
+                        (
+                            int(DEVICE_TYPE_ACBranch),
+                            int(DEVICE_TYPE_ACTransformer),
+                            int(DEVICE_TYPE_ACThreeWindingTransformer),
+                        ),
+                    )
+                    & np.isin(
+                        mt_env,
+                        (
+                            int(MEAS_TYPE_P_FROM),
+                            int(MEAS_TYPE_P_TO),
+                            int(MEAS_TYPE_P_THIRD),
+                            int(MEAS_TYPE_Q_FROM),
+                            int(MEAS_TYPE_Q_TO),
+                            int(MEAS_TYPE_Q_THIRD),
+                            int(MEAS_TYPE_I_FROM),
+                            int(MEAS_TYPE_I_TO),
+                            int(MEAS_TYPE_I_THIRD),
+                        ),
+                    )
+                    & (weights > 0.0)
+                    & elig_m
+                )
+                if ac_rate_rows.size > 0:
+                    per_row_thr = apply_ac_jacobian_potential_to_flow_envelope(
+                        per_row_thr,
+                        float(eff_threshold),
+                        H,
+                        ac_v_mask=ac_v_m,
+                        ac_rate_rows=ac_rate_rows,
+                        v_state_cols=ac_v_cols_env,
+                        theta_state_cols=np.asarray(getattr(self, "ac_theta_state_col", ()), dtype=np.intp),
+                        residual=res_arr,
+                        normalized=normalized,
+                        weights=weights,
+                        z_values=zv_arr,
+                        z_est=ze_arr,
+                        leverage=leverage,
+                        bucket_scale_memory=bdr_mem_env,
+                        update_scale_memory=update_scale_memory,
+                        mem_key_base=-51100,
+                    )
+        return per_row_thr
+
     def identify_bad_data(
         self,
         result: EstimateResult,
@@ -16665,114 +16883,25 @@ class HybridStateEstimator:
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
             min_bucket_size=8 if me_group_ids is not None else 30,
         )
-        # 跨通道势-率方差传播包络：
-        # 1) 多能各流体子域：当压力背景噪声超标 (>1.5σ) 时按 q = c * sqrt(|Δπ|) 传播至管道流量；
-        # 2) 含低阻直流子网的电侧：当 DCNode:V 背景噪声超标 (>1.5σ) 时按 P = V * ΔV / R 传播至 DCBranch 功率。
-        if (
-            me_group_ids is not None
-            and measurement_table is not None
-            and z_vals_id is not None
-            and result.z_est is not None
-            and result.x is not None
-            and getattr(measurement_table, "device_type_code", None) is not None
-            and getattr(measurement_table, "device_pos", None) is not None
-            and int(np.asarray(measurement_table.device_type_code).size) == normalized.size
-            and int(np.asarray(measurement_table.device_pos).size) == normalized.size
-        ):
-            dt_env = np.asarray(measurement_table.device_type_code, dtype=np.int16)
-            mt_env = np.asarray(measurement_table.meas_type_code, dtype=np.int16)
-            dp_env = np.asarray(measurement_table.device_pos, dtype=np.int64)
-            not_prot_env = (~is_pseudo) if is_pseudo is not None else np.ones(normalized.size, dtype=bool)
-            bdr_mem_env = getattr(self, "_bdr_bucket_scale_memory", None)
-            upd_mem_env = bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged)
-            if is_multi_energy_result and getattr(self, "fluid_estimators", None):
-                for dom_base_e, fk_env in ((20, "gas"), (30, "heat"), (40, "hydro"), (50, "steam")):
-                    fest_e = self.fluid_estimators.get(fk_env)
-                    sl_e = self.fluid_state_slices.get(fk_env) if hasattr(self, "fluid_state_slices") else None
-                    if fest_e is None or sl_e is None or fest_e.n_potential <= 0:
-                        continue
-                    pot_x_e = np.asarray(result.x[sl_e.start : sl_e.start + fest_e.n_potential], dtype=np.float64)
-                    per_row_thr = fest_e.apply_fluid_potential_to_flow_envelope(
-                        per_row_thr,
-                        eff_threshold,
-                        pot_x=pot_x_e,
-                        pot_mask=(me_group_ids == (dom_base_e + 1)) & (weights > 0.5) & not_prot_env & (~critical_mask),
-                        flow_mask=(me_group_ids == (dom_base_e + 2)) & (weights > 0.0) & not_prot_env & (~critical_mask),
-                        device_type_codes=dt_env,
-                        device_pos=dp_env,
-                        residual=np.asarray(result.residual, dtype=np.float64),
-                        normalized=normalized,
-                        weights=weights,
-                        z_values=z_vals_id,
-                        z_est=np.asarray(result.z_est, dtype=np.float64),
-                        leverage=leverage,
-                        bucket_scale_memory=bdr_mem_env,
-                        update_scale_memory=upd_mem_env,
-                        mem_key_base=-50000 - dom_base_e * 10,
-                    )
-            dc_sub_env = getattr(self, "_dc_sub_estimator", None)
-            if dc_sub_env is not None and hasattr(dc_sub_env, "_branch_plan_inv_r"):
-                dc_v_m = (
-                    (dt_env == int(DEVICE_TYPE_DCNode))
-                    & np.isin(mt_env, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
-                    & (weights > 0.5)
-                    & not_prot_env
-                    & (~critical_mask)
-                )
-                if int(np.count_nonzero(dc_v_m)) >= 8:
-                    dc_v_pos = dc_v_m & (normalized > 2.5e-2)
-                    dc_v_use = dc_v_pos if int(np.count_nonzero(dc_v_pos)) >= 8 else dc_v_m
-                    norm_dv = np.asarray(normalized[dc_v_use], dtype=np.float64)
-                    if leverage is not None and int(np.asarray(leverage).size) == normalized.size:
-                        s_dv = np.clip(1.0 - weights[dc_v_use] * np.maximum(np.asarray(leverage, dtype=np.float64)[dc_v_use], 0.0), 0.0, 1.0)
-                        eta_dv = np.sqrt(s_dv / np.maximum(0.98 * s_dv + 0.02, 1.0e-12))
-                        norm_dv = norm_dv / np.maximum(eta_dv, 0.25)
-                    dv_bg_scale = float(robust_half_normal_scale(norm_dv))
-                    sigma_v_dc = float(robust_half_normal_scale(np.abs(result.residual[dc_v_use])))
-                    if bdr_mem_env is not None:
-                        if -51301 in bdr_mem_env:
-                            dv_bg_scale = max(dv_bg_scale, 0.92 * float(bdr_mem_env[-51301]))
-                        if -51302 in bdr_mem_env:
-                            sigma_v_dc = max(sigma_v_dc, 0.92 * float(bdr_mem_env[-51302]))
-                    if dv_bg_scale > 1.50 and np.isfinite(sigma_v_dc) and sigma_v_dc > 1.0e-4:
-                        if bdr_mem_env is not None and upd_mem_env:
-                            bdr_mem_env[-51301] = max(bdr_mem_env.get(-51301, 0.0), min(dv_bg_scale, 5000.0))
-                            bdr_mem_env[-51302] = max(bdr_mem_env.get(-51302, 0.0), sigma_v_dc)
-                        dc_br_rows = np.flatnonzero(
-                            (dt_env == int(DEVICE_TYPE_DCBranch))
-                            & np.isin(mt_env, (int(MEAS_TYPE_P_FROM), int(MEAS_TYPE_P_TO)))
-                            & (weights > 0.0)
-                            & not_prot_env
-                            & (~critical_mask)
-                        )
-                        if dc_br_rows.size > 0:
-                            inv_r_dc = np.asarray(dc_sub_env._branch_plan_inv_r, dtype=np.float64)
-                            bi_dc = np.asarray(dc_sub_env._branch_plan_i, dtype=np.intp)
-                            bj_dc = np.asarray(dc_sub_env._branch_plan_j, dtype=np.intp)
-                            dc_c_env = np.asarray(self.dc_voltage_state_col, dtype=np.intp)
-                            bpos = dp_env[dc_br_rows]
-                            ok_b = (bpos >= 0) & (bpos < inv_r_dc.size)
-                            if np.any(ok_b):
-                                dc_br_rows = dc_br_rows[ok_b]
-                                bpos = bpos[ok_b]
-                                ci_b = dc_c_env[bi_dc[bpos]]
-                                cj_b = dc_c_env[bj_dc[bpos]]
-                                vi_b = np.where((ci_b >= 0) & (ci_b < result.x.size), result.x[np.clip(ci_b, 0, result.x.size - 1)], 1.0)
-                                vj_b = np.where((cj_b >= 0) & (cj_b < result.x.size), result.x[np.clip(cj_b, 0, result.x.size - 1)], 1.0)
-                                v_ref_b = np.maximum(np.maximum(np.abs(vi_b), np.abs(vj_b)), 0.5)
-                                sig_p_dc_ind = v_ref_b * inv_r_dc[bpos] * float(np.sqrt(2.0)) * sigma_v_dc
-                                per_row_thr = apply_potential_to_rate_noise_envelope(
-                                    per_row_thr,
-                                    eff_threshold,
-                                    normalized.size,
-                                    rate_rows=dc_br_rows,
-                                    induced_1sigma=sig_p_dc_ind,
-                                    weights=weights,
-                                    z_values=z_vals_id,
-                                    z_est=np.asarray(result.z_est, dtype=np.float64),
-                                    leverage=leverage,
-                                    pot_bg_scale=dv_bg_scale,
-                                )
+        # 跨通道势-率方差传播包络（多能流体 + 低阻直流 + 低阻抗交流）
+        per_row_thr = self._apply_cross_channel_envelopes(
+            per_row_thr,
+            float(eff_threshold),
+            measurement_table,
+            group_ids=me_group_ids,
+            is_multi_energy_result=is_multi_energy_result,
+            H=result.H,
+            state_x=result.x,
+            residual=result.residual,
+            normalized=normalized,
+            weights=weights,
+            z_values=z_vals_id,
+            z_est=result.z_est,
+            leverage=leverage,
+            protected_mask=is_pseudo,
+            critical_mask=critical_mask,
+            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
+        )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
         self._last_adaptive_bad_groups = (id(result), me_group_ids)
         bad_items: List[BadDataItem] = []
@@ -17545,6 +17674,25 @@ class HybridStateEstimator:
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
                 min_bucket_size=12 if base_hyb_groups is not None else 30,
+            )
+            r_thr = self._apply_cross_channel_envelopes(
+                r_thr,
+                float(threshold),
+                base_table,
+                group_ids=base_hyb_groups,
+                is_multi_energy_result=False,
+                H=res_obj.H,
+                state_x=res_obj.x,
+                residual=res_obj.residual,
+                normalized=fast_norm,
+                weights=w_cur,
+                z_values=z_vals_fast,
+                z_est=res_obj.z_est,
+                leverage=fast_lev,
+                protected_mask=base_is_pseudo,
+                critical_mask=fast_crit,
+                active_mask=act_cur,
+                update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
             )
             if r_thr is not None:
                 cur_row_thr = r_thr

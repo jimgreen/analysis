@@ -18,6 +18,7 @@ from model.meas_type import (
 from secore.dc_se import DCStateEstimator
 from secore.fluid_se import FluidStateEstimator
 from secore.se_math import (
+    apply_ac_jacobian_potential_to_flow_envelope,
     apply_potential_to_rate_noise_envelope,
     build_electric_measurement_group_ids,
     decorrelate_bad_data_candidates_one_step,
@@ -267,3 +268,106 @@ def test_dc_potential_to_flow_envelope_light_only_and_dormant():
     assert thr_act[n_v + 2] == pytest.approx(4.0)
     assert thr_act[n_v + 3] == pytest.approx(4.0)
     assert thr_act[n_v + 4] == pytest.approx(4.0)
+
+    # 3) 异构低权物理大噪（dv_bg_scale ≈ 0.70 <= 1.50，但 σ_V = 0.05 > 0.015）：双条件门控必须激活
+    est._bdr_bucket_scale_memory = {}
+    r_loww = np.concatenate([np.full(n_v, 0.05), z_vals[n_v:] - z_est[n_v:]])
+    nr_loww = np.concatenate([np.full(n_v, 0.70), np.full(5, 25.0)])
+    thr_loww = est._apply_dc_potential_to_flow_envelope(
+        None,
+        4.0,
+        tbl,
+        state_x=x,
+        residual=r_loww,
+        normalized=nr_loww,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+        update_scale_memory=True,
+    )
+    assert thr_loww is not None
+    assert thr_loww[n_v + 0] > 100.0
+    assert thr_loww[n_v + 1] > 100.0
+    assert thr_loww[n_v + 2] == pytest.approx(4.0)
+    assert thr_loww[n_v + 3] == pytest.approx(4.0)
+    assert thr_loww[n_v + 4] == pytest.approx(4.0)
+
+
+def test_ac_jacobian_potential_to_flow_envelope_dual_gate_and_zero_masking():
+    """验证交流一阶雅可比势-流包络：
+    1) 无噪/常规 0.5% 小噪（av_bg_scale <= 1.50 且 σ_V <= 0.015）严格休眠；
+    2) 低权物理大噪（av_bg_scale = 0.65 <= 1.50 但 σ_V = 0.06 > 0.015）激活轻载 P/Q 保护；
+    3) 同号倍增、爆冲及反号真粗差零掩蔽。
+    """
+    n_v = 12
+    n_rate = 5
+    n_rows = n_v + n_rate
+    # 状态列：0..5 为相角 θ，6..11 为电压 V
+    n_cols = 12
+    H_dense = np.zeros((n_rows, n_cols), dtype=np.float64)
+    for i in range(n_v):
+        H_dense[i, 6 + (i % 6)] = 1.0
+    # 0: 轻载 Q_FROM（对 V 灵敏度 ±20）；1: 轻载 P_FROM（对 θ 灵敏度 ±25）；
+    # 2: 同号倍增粗差；3: 爆冲粗差；4: 反号粗差
+    H_dense[n_v + 0, [6, 7]] = [20.0, -20.0]
+    H_dense[n_v + 1, [0, 1]] = [25.0, -25.0]
+    H_dense[n_v + 2, [6, 7]] = [20.0, -20.0]
+    H_dense[n_v + 3, [6, 7]] = [20.0, -20.0]
+    H_dense[n_v + 4, [6, 7]] = [20.0, -20.0]
+    H = csr_matrix(H_dense)
+
+    ac_v_mask = np.zeros(n_rows, dtype=bool)
+    ac_v_mask[:n_v] = True
+    ac_rate_rows = np.arange(n_v, n_rows, dtype=np.intp)
+    v_cols = np.arange(6, 12, dtype=np.intp)
+    th_cols = np.arange(0, 6, dtype=np.intp)
+    w = np.full(n_rows, 400.0, dtype=np.float64)
+    lev = np.full(n_rows, 0.0005, dtype=np.float64)
+    z_vals = np.concatenate([np.ones(n_v), np.array([0.0005, 0.0004, 1.5, 10.0, -2.0])])
+    z_est = np.concatenate([np.ones(n_v), np.array([0.45, 0.40, 0.75, 0.50, 2.0])])
+
+    # 1) 常规 0.5% 小噪：休眠返回 None
+    r_small = np.concatenate([np.full(n_v, 0.005), z_vals[n_v:] - z_est[n_v:]])
+    nr_small = np.concatenate([np.full(n_v, 0.70), np.full(n_rate, 18.0)])
+    thr_d = apply_ac_jacobian_potential_to_flow_envelope(
+        None,
+        4.0,
+        H,
+        ac_v_mask=ac_v_mask,
+        ac_rate_rows=ac_rate_rows,
+        v_state_cols=v_cols,
+        theta_state_cols=th_cols,
+        residual=r_small,
+        normalized=nr_small,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+    )
+    assert thr_d is None
+
+    # 2) 低权物理大噪（σ_V = 0.06, av_bg_scale = 0.65）：精准激活轻载 P/Q，零掩蔽 3 类真粗差
+    r_high = np.concatenate([np.full(n_v, 0.06), z_vals[n_v:] - z_est[n_v:]])
+    nr_high = np.concatenate([np.full(n_v, 0.65), np.full(n_rate, 18.0)])
+    thr_a = apply_ac_jacobian_potential_to_flow_envelope(
+        None,
+        4.0,
+        H,
+        ac_v_mask=ac_v_mask,
+        ac_rate_rows=ac_rate_rows,
+        v_state_cols=v_cols,
+        theta_state_cols=th_cols,
+        residual=r_high,
+        normalized=nr_high,
+        weights=w,
+        z_values=z_vals,
+        z_est=z_est,
+        leverage=lev,
+    )
+    assert thr_a is not None
+    assert thr_a[n_v + 0] > 40.0
+    assert thr_a[n_v + 1] > 40.0
+    assert thr_a[n_v + 2] == pytest.approx(4.0)
+    assert thr_a[n_v + 3] == pytest.approx(4.0)
+    assert thr_a[n_v + 4] == pytest.approx(4.0)

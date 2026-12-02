@@ -140,6 +140,7 @@ from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     SEScaleProfile,
     SparseJacobianBuilder,
+    apply_ac_jacobian_potential_to_flow_envelope,
     build_electric_measurement_group_ids,
     build_normal_equations,
     build_switch_current_curvature_columns,
@@ -12578,6 +12579,100 @@ class ACStateEstimator:
             self._last_estimate_linear_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
         return cur_res
 
+    def _apply_ac_potential_to_flow_envelope(
+        self,
+        per_row_thr: Optional[np.ndarray],
+        eff_threshold: float,
+        measurement_table: Optional[MeasurementTable],
+        *,
+        H,
+        residual: np.ndarray,
+        normalized: np.ndarray,
+        weights: np.ndarray,
+        z_values: Optional[np.ndarray],
+        z_est: Optional[np.ndarray],
+        leverage: Optional[np.ndarray],
+        protected_mask: Optional[np.ndarray] = None,
+        critical_mask: Optional[np.ndarray] = None,
+        active_mask: Optional[np.ndarray] = None,
+        update_scale_memory: bool = False,
+    ) -> Optional[np.ndarray]:
+        """纯 AC 一阶雅可比势-流方差传播包络：抑制高交流电压噪声经低阻抗支路/变压器诱导的轻载 FP。"""
+        n_rows = int(normalized.size)
+        if (
+            n_rows <= 0
+            or float(eff_threshold) <= 0.0
+            or H is None
+            or not issparse(H)
+            or measurement_table is None
+            or z_values is None
+            or z_est is None
+            or int(np.asarray(z_values).size) != n_rows
+            or int(np.asarray(z_est).size) != n_rows
+            or getattr(measurement_table, "device_type_code", None) is None
+            or getattr(measurement_table, "meas_type_code", None) is None
+            or int(np.asarray(measurement_table.device_type_code).size) != n_rows
+        ):
+            return per_row_thr
+        dt_env = np.asarray(measurement_table.device_type_code, dtype=np.int16)
+        mt_env = np.asarray(measurement_table.meas_type_code, dtype=np.int16)
+        not_prot = (~protected_mask) if (protected_mask is not None and protected_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
+        not_crit = (~critical_mask) if (critical_mask is not None and critical_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
+        act_m = np.asarray(active_mask, dtype=bool) if (active_mask is not None and active_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
+        elig_m = act_m & not_prot & not_crit
+        ac_v_mask = (
+            (dt_env == int(DEVICE_TYPE_ACNode))
+            & np.isin(mt_env, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
+            & (weights > 0.5)
+            & elig_m
+        )
+        ac_rate_rows = np.flatnonzero(
+            np.isin(
+                dt_env,
+                (
+                    int(DEVICE_TYPE_ACBranch),
+                    int(DEVICE_TYPE_ACTransformer),
+                    int(DEVICE_TYPE_ACThreeWindingTransformer),
+                ),
+            )
+            & np.isin(
+                mt_env,
+                (
+                    int(MEAS_TYPE_P_FROM),
+                    int(MEAS_TYPE_P_TO),
+                    int(MEAS_TYPE_P_THIRD),
+                    int(MEAS_TYPE_Q_FROM),
+                    int(MEAS_TYPE_Q_TO),
+                    int(MEAS_TYPE_Q_THIRD),
+                    int(MEAS_TYPE_I_FROM),
+                    int(MEAS_TYPE_I_TO),
+                    int(MEAS_TYPE_I_THIRD),
+                ),
+            )
+            & (weights > 0.0)
+            & elig_m
+        )
+        if ac_rate_rows.size <= 0:
+            return per_row_thr
+        return apply_ac_jacobian_potential_to_flow_envelope(
+            per_row_thr,
+            float(eff_threshold),
+            H,
+            ac_v_mask=ac_v_mask,
+            ac_rate_rows=ac_rate_rows,
+            v_state_cols=np.asarray(getattr(self, "voltage_col", ()), dtype=np.intp),
+            theta_state_cols=np.asarray(getattr(self, "angle_col", ()), dtype=np.intp),
+            residual=np.asarray(residual, dtype=np.float64),
+            normalized=normalized,
+            weights=weights,
+            z_values=np.asarray(z_values, dtype=np.float64),
+            z_est=np.asarray(z_est, dtype=np.float64),
+            leverage=leverage,
+            bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+            update_scale_memory=update_scale_memory,
+            mem_key_base=-51100,
+        )
+
     def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
         """Return measurements whose normalized residual exceeds the bad-data threshold."""
         profile_start = time.perf_counter() if self.profile_enabled else None
@@ -12722,6 +12817,21 @@ class ACStateEstimator:
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
             min_bucket_size=12 if elec_group_ids is not None else 30,
+        )
+        per_row_thr = self._apply_ac_potential_to_flow_envelope(
+            per_row_thr,
+            float(eff_threshold),
+            measurement_table,
+            H=result.H,
+            residual=result.residual,
+            normalized=normalized,
+            weights=weights,
+            z_values=z_vals_ac,
+            z_est=result.z_est,
+            leverage=leverage,
+            protected_mask=is_pseudo,
+            critical_mask=critical_mask,
+            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
         )
         self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
 
@@ -13030,6 +13140,22 @@ class ACStateEstimator:
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
                 min_bucket_size=12 if base_elec_groups is not None else 30,
+            )
+            r_thr = self._apply_ac_potential_to_flow_envelope(
+                r_thr,
+                float(threshold),
+                base_table,
+                H=res_obj.H,
+                residual=res_obj.residual,
+                normalized=fast_norm_ac,
+                weights=w_cur,
+                z_values=z_vals_fast_ac,
+                z_est=res_obj.z_est,
+                leverage=fast_lev_ac,
+                protected_mask=base_is_pseudo,
+                critical_mask=fast_crit_ac,
+                active_mask=act_cur,
+                update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
             )
             if r_thr is not None:
                 cur_row_thr = r_thr

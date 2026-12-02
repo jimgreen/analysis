@@ -8082,7 +8082,8 @@ class DCStateEstimator:
                 dv_bg_scale = max(dv_bg_scale, 0.92 * float(bdr_mem[-51301]))
             if -51302 in bdr_mem:
                 sigma_v_dc = max(sigma_v_dc, 0.92 * float(bdr_mem[-51302]))
-        if not (dv_bg_scale > 1.50 and np.isfinite(sigma_v_dc) and sigma_v_dc > 1.0e-4):
+        eff_dv_scale = max(dv_bg_scale, sigma_v_dc / 0.010)
+        if not (eff_dv_scale > 1.50 and np.isfinite(sigma_v_dc) and sigma_v_dc > 1.0e-4):
             return per_row_thr
         if bdr_mem is not None and update_scale_memory:
             bdr_mem[-51301] = max(bdr_mem.get(-51301, 0.0), min(dv_bg_scale, 5000.0))
@@ -8131,7 +8132,7 @@ class DCStateEstimator:
             z_values=np.asarray(z_values, dtype=np.float64),
             z_est=np.asarray(z_est, dtype=np.float64),
             leverage=leverage,
-            pot_bg_scale=dv_bg_scale,
+            pot_bg_scale=eff_dv_scale,
             beta_light=0.45,
             beta_same_sign=0.0,
         )

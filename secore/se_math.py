@@ -4455,6 +4455,124 @@ def apply_potential_to_rate_noise_envelope(
     return out_thr
 
 
+def apply_ac_jacobian_potential_to_flow_envelope(
+    per_row_thr: Optional[np.ndarray],
+    eff_threshold: float,
+    H,
+    *,
+    ac_v_mask: np.ndarray,
+    ac_rate_rows: np.ndarray,
+    v_state_cols: np.ndarray,
+    theta_state_cols: Optional[np.ndarray],
+    residual: np.ndarray,
+    normalized: np.ndarray,
+    weights: np.ndarray,
+    z_values: np.ndarray,
+    z_est: np.ndarray,
+    leverage: Optional[np.ndarray] = None,
+    bucket_scale_memory: Optional[dict] = None,
+    update_scale_memory: bool = False,
+    mem_key_base: int = -51100,
+    c_theta: float = 0.75,
+    phys_v_gate: float = 0.015,
+    beta_light: float = 0.45,
+    beta_same_sign: float = 0.0,
+) -> Optional[np.ndarray]:
+    """交流支路/变压器一阶雅可比势-流方差传播包络（双条件门控 + 轻载保护）。
+
+    数学原理：
+    利用稀疏雅可比矩阵 ``H`` 对交流电压列 ``V`` 与相角列 ``θ`` 的精确一阶灵敏度二范数：
+    ``σ_{e,ind} = sqrt(||H_{e,V}||_2^2 + (c_θ ||H_{e,θ}||_2)^2) * σ_{V,ac}``，
+    天然统一覆盖 ``ACBranch / ACTransformer / ACThreeWindingTransformer`` 的有功、无功与电流测点。
+    门控采用双条件或门 ``av_bg_scale > 1.50 or sigma_v_ac > phys_v_gate``（默认 ``0.015 p.u.``），
+    既在无噪与常规 0.1%~0.5% SCADA 精度下严格休眠，也能捕捉低权电压表物理大噪经低阻抗高权支路
+    放大引发的轻载假阳性；默认 ``beta_same_sign = 0.0`` 保证对同号、爆冲及反号真粗差零掩蔽。
+    """
+    n_rows = int(normalized.size)
+    if (
+        n_rows <= 0
+        or float(eff_threshold) <= 0.0
+        or H is None
+        or not is_sparse_matrix(H)
+        or int(H.shape[0]) != n_rows
+        or int(ac_v_mask.size) != n_rows
+        or int(ac_rate_rows.size) <= 0
+    ):
+        return per_row_thr
+    if int(np.count_nonzero(ac_v_mask)) < 8:
+        return per_row_thr
+
+    ac_v_pos = ac_v_mask & (normalized > 2.5e-2)
+    ac_v_use = ac_v_pos if int(np.count_nonzero(ac_v_pos)) >= 8 else ac_v_mask
+    norm_av = np.asarray(normalized[ac_v_use], dtype=np.float64)
+    if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+        s_av = np.clip(
+            1.0 - weights[ac_v_use] * np.maximum(np.asarray(leverage, dtype=np.float64)[ac_v_use], 0.0),
+            0.0,
+            1.0,
+        )
+        eta_av = np.sqrt(s_av / np.maximum(0.98 * s_av + 0.02, 1.0e-12))
+        norm_av = norm_av / np.maximum(eta_av, 0.25)
+    av_bg_scale = float(robust_half_normal_scale(norm_av))
+    sigma_v_ac = float(robust_half_normal_scale(np.abs(np.asarray(residual, dtype=np.float64)[ac_v_use])))
+    k_bg = int(mem_key_base) - 1
+    k_sig = int(mem_key_base) - 2
+    if bucket_scale_memory is not None:
+        if k_bg in bucket_scale_memory:
+            av_bg_scale = max(av_bg_scale, 0.92 * float(bucket_scale_memory[k_bg]))
+        if k_sig in bucket_scale_memory:
+            sigma_v_ac = max(sigma_v_ac, 0.92 * float(bucket_scale_memory[k_sig]))
+
+    ref_v_1sigma = max(float(phys_v_gate) / 1.50, 1.0e-6)
+    eff_av_scale = max(av_bg_scale, sigma_v_ac / ref_v_1sigma)
+    if not (eff_av_scale > 1.50 and np.isfinite(sigma_v_ac) and sigma_v_ac > 1.0e-4):
+        return per_row_thr
+    if bucket_scale_memory is not None and update_scale_memory:
+        bucket_scale_memory[k_bg] = max(bucket_scale_memory.get(k_bg, 0.0), min(av_bg_scale, 5000.0))
+        bucket_scale_memory[k_sig] = max(bucket_scale_memory.get(k_sig, 0.0), sigma_v_ac)
+
+    n_cols = int(H.shape[1])
+    if n_cols <= 0:
+        return per_row_thr
+    col_w = np.zeros(n_cols, dtype=np.float64)
+    v_cols = np.asarray(v_state_cols, dtype=np.intp).ravel()
+    v_cols = v_cols[(v_cols >= 0) & (v_cols < n_cols)]
+    if v_cols.size > 0:
+        col_w[v_cols] = 1.0
+    if theta_state_cols is not None and float(c_theta) > 0.0:
+        th_cols = np.asarray(theta_state_cols, dtype=np.intp).ravel()
+        th_cols = th_cols[(th_cols >= 0) & (th_cols < n_cols)]
+        if th_cols.size > 0:
+            col_w[th_cols] = max(float(c_theta) * float(c_theta), 0.0)
+    if not np.any(col_w > 0.0):
+        return per_row_thr
+
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    r_idx = np.asarray(ac_rate_rows, dtype=np.intp).ravel()
+    r_idx = r_idx[(r_idx >= 0) & (r_idx < n_rows)]
+    if r_idx.size <= 0:
+        return per_row_thr
+    H_sub = H_csr[r_idx]
+    if H_sub.nnz <= 0:
+        return per_row_thr
+    row_var = np.asarray(H_sub.power(2).dot(col_w), dtype=np.float64).ravel()
+    sig_ind = np.sqrt(np.maximum(row_var, 0.0)) * sigma_v_ac
+    return apply_potential_to_rate_noise_envelope(
+        per_row_thr,
+        float(eff_threshold),
+        n_rows,
+        rate_rows=r_idx,
+        induced_1sigma=sig_ind,
+        weights=weights,
+        z_values=np.asarray(z_values, dtype=np.float64),
+        z_est=np.asarray(z_est, dtype=np.float64),
+        leverage=leverage,
+        pot_bg_scale=eff_av_scale,
+        beta_light=float(beta_light),
+        beta_same_sign=float(beta_same_sign),
+    )
+
+
 DEFAULT_RESIDUAL_SHRINKAGE_GAMMA = 0.02
 
 
