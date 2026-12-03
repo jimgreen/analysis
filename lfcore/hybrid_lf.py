@@ -5096,6 +5096,55 @@ class HybridPowerFlowCalc:
             dc_result = self.dc_calc.result
 
         global_f = self.get_f(x) if self.fluid_calcs else np.empty(0, dtype=np.float64)
+        # 多能耦合热/蒸汽传输精确线性后代精修（Golub-Pereyra Variable Projection）：
+        # 固定已收敛的电侧与水力流量场后，热网温度/蒸汽比焓传输及定功率耦合出口温度方程严格线性；
+        # 当水力压差条件数放宽收敛判据或极微流支路质量加权掩盖真实温差时，补做 1 步精确线性后代求解消除残余温差。
+        if self.converged and self.fluid_calcs and global_f.size:
+            try:
+                th_rows_wb = []
+                th_cols_wb = []
+                for s_name, s_calc in self.fluid_calcs.items():
+                    if s_calc.total_vars <= s_calc.hydraulic_state_count:
+                        continue
+                    if not (getattr(s_calc.network, "steam", False) or getattr(s_calc.network, "thermal", False)):
+                        continue
+                    s_sl = self.fluid_state_slices[s_name]
+                    e_sl = self.fluid_eq_slices[s_name]
+                    n_hyd_wb = int(s_calc.hydraulic_state_count)
+                    th_cols_wb.append(np.arange(s_sl.start + n_hyd_wb, s_sl.stop, dtype=np.int64))
+                    th_rows_wb.append(np.arange(e_sl.start + n_hyd_wb, e_sl.stop, dtype=np.int64))
+                for plan in self.energy_coupling_plans:
+                    if (plan.electric_heat and plan.coupling.control_type == "P") or (
+                        plan.gas_heat and plan.coupling.control_type == "FLOW"
+                    ):
+                        th_cols_wb.append(np.asarray([int(plan.state_col)], dtype=np.int64))
+                        th_rows_wb.append(np.asarray([int(plan.eq_row)], dtype=np.int64))
+                if th_rows_wb:
+                    th_r_arr = np.concatenate(th_rows_wb)
+                    th_c_arr = np.concatenate(th_cols_wb)
+                    if th_r_arr.size == th_c_arr.size and th_r_arr.size > 0:
+                        old_th_inf = float(np.linalg.norm(global_f[th_r_arr], np.inf))
+                        if np.isfinite(old_th_inf) and old_th_inf > 1.0e-10:
+                            f_wb_p, j_wb_p = self._build_newton_system(
+                                x,
+                                return_jacobian=True,
+                                jacobian_format="csr",
+                                thermal_only_jacobian=True,
+                            )
+                            j_wb_csr = j_wb_p if getattr(j_wb_p, "format", None) == "csr" else j_wb_p.tocsr()
+                            j_th_wb = j_wb_csr[th_r_arr][:, th_c_arr].tocsc()
+                            d_th_wb = _scipy_spsolve(j_th_wb, f_wb_p[th_r_arr])
+                            if np.all(np.isfinite(d_th_wb)) and float(np.max(np.abs(d_th_wb))) > 1.0e-10:
+                                x_ref_wb = x.copy()
+                                x_ref_wb[th_c_arr] -= d_th_wb
+                                f_ref_wb = self.get_f(x_ref_wb)
+                                new_th_inf = float(np.linalg.norm(f_ref_wb[th_r_arr], np.inf))
+                                if np.isfinite(new_th_inf) and new_th_inf < old_th_inf:
+                                    x = x_ref_wb
+                                    self.x = x
+                                    global_f = f_ref_wb
+            except Exception:
+                pass
         fp_fl_wb = getattr(self, "_last_row_fp_floor", None)
         for name, calc in self.fluid_calcs.items():
             state = x[self.fluid_state_slices[name]]

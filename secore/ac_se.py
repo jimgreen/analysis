@@ -10442,6 +10442,7 @@ class ACStateEstimator:
         _skip_terminal_alm: bool = False,
         _max_iter_cap: Optional[int] = None,
         _allow_curvature_stall_handoff: bool = False,
+        _allow_bdr_coarse_stop: Optional[bool] = None,
     ) -> EstimateResult:
         """Run weighted least squares with simple damping to avoid voltage divergence."""
         if not self._prepared:
@@ -11500,7 +11501,7 @@ class ACStateEstimator:
                 and accepted_step >= 0.95
                 and not used_boundary_proj
                 and not used_frozen_step
-                and max_correction > 10.0 * self.tol
+                and max_correction > self.tol
             ):
                 aa_ratio = (
                     (max_correction / last_step_max_correction)
@@ -11644,9 +11645,15 @@ class ACStateEstimator:
             else:
                 lm_guard_streak = 0
 
-            # 固定核心 (V, theta, I_sw) 的显式功率辅助子块精确最小二乘闭合投影：
-            # 消除盲区同母线多负荷/发荷差模方向在 LM 阻尼压制下的数百步慢漂移拖尾
-            pq_start = int(getattr(self, "base_gen_p", self.n_state))
+            # 固定核心非线性势态 (V, theta) 的线性子块（闭合开关/零阻抗支路电流 + 显式发荷/负荷功率）
+            # Golub-Pereyra 精确最小二乘闭合投影：一步消除盲区环流与差模慢漂移拖尾
+            pq_start = int(
+                getattr(
+                    self,
+                    "base_switch_re",
+                    getattr(self, "base_gen_p", self.n_state),
+                )
+            )
             if (
                 self.n_state > pq_start
                 and (step_damping > 0.0 or iteration >= 6)
@@ -12492,6 +12499,11 @@ class ACStateEstimator:
         val_arr = np.asarray(tbl.valid, dtype=bool)
         ac_proj_w_gate = 1.0e4 if (self.n_state >= 10000 and int(getattr(self, "n_load_power", 0)) == 0) else 0.0
         eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > ac_proj_w_gate))
+        if eq_rows.size > 0 and ac_proj_w_gate <= 0.0:
+            # 若存在高权紧零注入行 (>1e4) 与低权普通功率平衡行混排，优先专注闭合紧零注入流形，避免低权平衡行稀释拉格朗日乘子更新
+            tight_eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > 1.0e4))
+            if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
+                eq_rows = tight_eq_rows
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -12546,9 +12558,9 @@ class ACStateEstimator:
             jacobian_fn=lambda xv: self.jacobian_sparse(xv, plan_tables),
             clip_bounds_fn=_clip_ac,
             valid_state_fn=_valid_ac,
-            tol_eq=1.0e-5,
+            tol_eq=1.0e-6,
             gamma=1.0e3,
-            max_outer=4,
+            max_outer=5,
             max_inner=3,
         )
         cur_res._alm_skipped = False
@@ -13356,13 +13368,14 @@ class ACStateEstimator:
                 if (isinstance(init_rt, tuple) and len(init_rt) == 2)
                 else None
             )
+            prot_hub = base_is_pseudo | (base_weights > 1.0e5)
             warmup = run_huber_irls_warmup(
                 lambda xv, out_z: self.evaluate(xv, base_plan_tables, out=out_z),
                 lambda ze, out_r: self._measurement_residual(base_z, ze, base_plan_tables, out=out_r),
                 lambda xv: self.jacobian_sparse(xv, base_plan_tables),
                 x0,
                 base_weights,
-                base_is_pseudo,
+                prot_hub,
                 v_cols=v_cols_arr,
                 a_cols=a_cols_arr,
                 v_min=float(self.voltage_min),
@@ -13384,9 +13397,20 @@ class ACStateEstimator:
                         and v_hub_max <= float(self.voltage_max) - 0.10
                     )
                     wres_h = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_hub)
-                    cand_h = np.flatnonzero(
-                        (~base_is_pseudo) & (base_weights > 0.0) & (wres_h > max(float(threshold), 4.0))
-                    )
+                    real_h_mask = (~prot_hub) & (base_weights > 0.0) & np.isfinite(wres_h)
+                    wres_h_norm = wres_h.copy()
+                    if int(np.count_nonzero(real_h_mask)) >= 6:
+                        bg_h_scale = max(1.0, float(robust_half_normal_scale(wres_h[real_h_mask])))
+                        h_scales = np.full(base_weights.size, bg_h_scale, dtype=np.float64)
+                        r_idx_h = np.flatnonzero(real_h_mask)
+                        wb_h = np.floor(np.log10(np.maximum(base_weights[r_idx_h], 1.0e-12))).astype(np.int64)
+                        for wb_k in np.unique(wb_h).tolist():
+                            bm_h = wb_h == int(wb_k)
+                            if int(np.count_nonzero(bm_h)) >= 6:
+                                h_scales[r_idx_h[bm_h]] = max(1.0, float(robust_half_normal_scale(wres_h[r_idx_h[bm_h]])))
+                        wres_h_norm = wres_h / np.maximum(h_scales, 1.0)
+                    hub_cand_thr = max(float(threshold) * 2.5, 8.0)
+                    cand_h = np.flatnonzero(real_h_mask & (wres_h_norm > hub_cand_thr))
                     x_hub_safe = x_hub.copy()
                     if v_cols_arr.size:
                         x_hub_safe[v_cols_arr] = np.clip(
@@ -13418,15 +13442,15 @@ class ACStateEstimator:
                         eff_cand_h = (
                             cand_h
                             if hub_healthy
-                            else cand_h[wres_h[cand_h] > max(float(threshold), 8.0)]
+                            else cand_h[wres_h_norm[cand_h] > max(float(threshold), 8.0)]
                         )
                         if eff_cand_h.size:
-                            order_h = eff_cand_h[np.argsort(-wres_h[eff_cand_h], kind="stable")]
+                            order_h = eff_cand_h[np.argsort(-wres_h_norm[eff_cand_h], kind="stable")]
                             huber_warmup_items = [
                                 BadDataItem(
                                     measurement=measurement_from_table_row(base_table, int(rp)),
                                     residual=float(r_hub[int(rp)]),
-                                    normalized_residual=float(wres_h[int(rp)]),
+                                    normalized_residual=float(wres_h_norm[int(rp)]),
                                     estimated_value=float(z_hub[int(rp)]),
                                     measured_value=float(base_table.value[int(rp)]),
                                     row_pos=int(rp),
@@ -13671,15 +13695,34 @@ class ACStateEstimator:
             return None, None, None, False, False
 
         def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
+            need_fin_alm = bool(getattr(cur_res, "_alm_skipped", False))
+            eff_w_ac = masked_weights if need_slice_finalize else base_weights
             if (
                 run_terminal_alm
-                and getattr(cur_res, "_alm_skipped", False)
+                and (not need_fin_alm)
+                and cur_res is not None
+                and cur_res.residual is not None
+                and cur_res.residual.size == eff_w_ac.size
+            ):
+                fin_tbl = self._common_measurement_plan_table(base_plan_tables).table
+                if fin_tbl is not None and int(fin_tbl.idx.size) == eff_w_ac.size:
+                    t_zi_r = np.flatnonzero(
+                        (np.asarray(fin_tbl.device_type_code, dtype=np.int16) == DEVICE_TYPE_ACPowerBalance)
+                        & np.asarray(fin_tbl.valid, dtype=bool)
+                        & (eff_w_ac > 1.0e4)
+                    )
+                    if t_zi_r.size > 0:
+                        t_zi_err = float(np.max(np.abs(cur_res.residual[t_zi_r])))
+                        if np.isfinite(t_zi_err) and t_zi_err > 5.0e-5:
+                            need_fin_alm = True
+            if (
+                run_terminal_alm
+                and need_fin_alm
                 and (
                     cur_res.converged
                     or (np.isfinite(cur_res.objective) and float(cur_res.max_correction) <= 0.1)
                 )
             ):
-                eff_w_ac = masked_weights if need_slice_finalize else base_weights
                 cur_res = self._apply_ac_terminal_projection(
                     cur_res,
                     base_plan_tables,
@@ -14281,8 +14324,93 @@ class ACStateEstimator:
             chosen.sort(key=lambda pair: pair[0], reverse=True)
             return [pair[1] for pair in chosen]
 
+        def _try_ac_secant_convexification(*, for_bdr_recovery: bool = False) -> bool:
+            """残余离群分桶定权 Cauchy-Lorentz 二次衰减割线凸化镇定（无硬编码步数截断，严格遵守用户 max_iter）。"""
+            nonlocal result, cur_factor, cur_leverage, normalized, full_normalized_valid, x0
+            if (
+                result.converged
+                or result.x is None
+                or not np.all(np.isfinite(result.x))
+                or result.residual is None
+                or result.residual.size != n_base
+            ):
+                return False
+            dt_sec_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
+            st_sec_ac = measurement_table_status_code(base_table)
+            real_sec_ac = (
+                active_mask
+                & (st_sec_ac != MEAS_STATUS_PSEUDO)
+                & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance)
+                & (masked_weights > 1.0e-3)
+                & (masked_weights <= 1.0e5)
+            )
+            if int(np.count_nonzero(real_sec_ac)) < 6:
+                return False
+            cur_x_sec = result.x
+            cur_res_sec = result.residual
+            w_work_sec = masked_weights.copy()
+            r_idx_all = np.flatnonzero(real_sec_ac)
+            b_ids_ac = np.floor(np.log10(np.maximum(w_work_sec[r_idx_all], 1.0e-12)) / 2.0).astype(np.int64)
+            uniq_b_ac = np.unique(b_ids_ac)
+            for stg_ac_i, c_mult_ac in enumerate((3.6, 2.4, 1.8)):
+                any_out_ac = False
+                for b_val in uniq_b_ac:
+                    sub_rows = r_idx_all[b_ids_ac == b_val]
+                    if sub_rows.size < 4:
+                        continue
+                    u_sub = np.sqrt(w_work_sec[sub_rows]) * np.abs(cur_res_sec[sub_rows])
+                    bg_sub = max(1.0, robust_half_normal_scale(u_sub))
+                    c_sub = c_mult_ac * bg_sub
+                    out_sub = u_sub > c_sub
+                    if not np.any(out_sub):
+                        continue
+                    any_out_ac = True
+                    hit_r = sub_rows[out_sub]
+                    ratio_sq = (u_sub[out_sub] / np.maximum(c_sub, 1.0e-12)) ** 2
+                    atten_ac = np.maximum(1.0 / (1.0 + ratio_sq), 1.0e-4)
+                    w_work_sec[hit_r] *= atten_ac
+                if not any_out_ac:
+                    break
+                # 严禁开启 _skip_terminal_alm=True（否则会触发 coarse 非精确早停掐断割线凸化收敛）
+                sec_ac_res = self.estimate(
+                    base_plan_tables,
+                    x0=cur_x_sec,
+                    verbose=verbose,
+                    _defer_observability=True,
+                    _weight_override=w_work_sec,
+                    _value_override=masked_values,
+                    _shared_aat_solver=shared_aat_solver,
+                    _shared_aat_plan=shared_aat_plan,
+                    _hint_lm_damping=0.0,
+                    _skip_terminal_alm=False,
+                    _max_iter_cap=None,
+                    _allow_curvature_stall_handoff=(2 if stg_ac_i < 2 else False),
+                )
+                if sec_ac_res.converged:
+                    sec_ac_res.objective = float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
+                    result = sec_ac_res
+                    if _can_warm_start_from(result):
+                        x0 = result.x.copy()
+                    # 割线凸化使用软化权重 w_work_sec，用于 BDR 复检前必须清空缓存因子以便按真实 masked_weights 重建杠杆
+                    if for_bdr_recovery:
+                        cur_factor = None
+                        cur_leverage = None
+                        normalized = None
+                        self._last_estimate_cholmod_factor = None
+                        self._last_estimate_linear_factor = None
+                        _reset_anchor(result, None, None)
+                    else:
+                        cur_factor = _extract_ac_factor(result)
+                    full_normalized_valid = False
+                    return True
+                if sec_ac_res.x is not None and np.all(np.isfinite(sec_ac_res.x)) and sec_ac_res.residual is not None:
+                    cur_x_sec = sec_ac_res.x
+                    cur_res_sec = sec_ac_res.residual
+            return False
+
         micro_stall_streak = 0
         best_tail_peak_q = float("inf")
+        unconv_bdr_recovery_used = 0
         while True:
             if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
@@ -14339,6 +14467,17 @@ class ACStateEstimator:
                         allow_handoff=True,
                         skip_alm=True,
                     )
+                if not result.converged and unconv_bdr_recovery_used < 1:
+                    # 仅在纯 WLS 被截断未收敛时执行一次无截断同权 WLS 恢复（严禁将改权割线凸化解混入 WLS 杠杆 BDR），
+                    # 若纯 WLS 收敛至无偏驻点则立刻刷新因子重检坏数据并续跑 BDR。
+                    unconv_bdr_recovery_used += 1
+                    _ensure_exact_result(iter_cap=None, allow_handoff=True, skip_alm=True)
+                    if result.converged:
+                        unconverged_stall_rounds = 0
+                        unconverged_total_rounds = 0
+                        full_normalized_valid = False
+                        if _can_warm_start_from(result):
+                            x0 = result.x.copy()
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
@@ -15169,77 +15308,6 @@ class ACStateEstimator:
                 if _try_flat_start_fallback():
                     continue
                 break
-        def _try_ac_secant_convexification() -> bool:
-            """残余离群分桶定权 Cauchy-Lorentz 二次衰减割线凸化镇定（无硬编码步数截断，严格遵守用户 max_iter）。"""
-            nonlocal result, cur_factor, full_normalized_valid
-            if (
-                result.converged
-                or result.x is None
-                or not np.all(np.isfinite(result.x))
-                or result.residual is None
-                or result.residual.size != n_base
-            ):
-                return False
-            dt_sec_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
-            st_sec_ac = measurement_table_status_code(base_table)
-            real_sec_ac = (
-                active_mask
-                & (st_sec_ac != MEAS_STATUS_PSEUDO)
-                & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance)
-                & (masked_weights > 1.0e-3)
-                & (masked_weights <= 1.0e5)
-            )
-            if int(np.count_nonzero(real_sec_ac)) < 6:
-                return False
-            cur_x_sec = result.x
-            cur_res_sec = result.residual
-            w_work_sec = masked_weights.copy()
-            r_idx_all = np.flatnonzero(real_sec_ac)
-            b_ids_ac = np.floor(np.log10(np.maximum(w_work_sec[r_idx_all], 1.0e-12)) / 2.0).astype(np.int64)
-            uniq_b_ac = np.unique(b_ids_ac)
-            for stg_ac_i, c_mult_ac in enumerate((3.6, 2.4, 1.8)):
-                any_out_ac = False
-                for b_val in uniq_b_ac:
-                    sub_rows = r_idx_all[b_ids_ac == b_val]
-                    if sub_rows.size < 4:
-                        continue
-                    u_sub = np.sqrt(w_work_sec[sub_rows]) * np.abs(cur_res_sec[sub_rows])
-                    bg_sub = max(1.0, robust_half_normal_scale(u_sub))
-                    c_sub = c_mult_ac * bg_sub
-                    out_sub = u_sub > c_sub
-                    if not np.any(out_sub):
-                        continue
-                    any_out_ac = True
-                    hit_r = sub_rows[out_sub]
-                    ratio_sq = (u_sub[out_sub] / np.maximum(c_sub, 1.0e-12)) ** 2
-                    atten_ac = np.maximum(1.0 / (1.0 + ratio_sq), 1.0e-4)
-                    w_work_sec[hit_r] *= atten_ac
-                if not any_out_ac:
-                    break
-                sec_ac_res = self.estimate(
-                    base_plan_tables,
-                    x0=cur_x_sec,
-                    verbose=verbose,
-                    _defer_observability=True,
-                    _weight_override=w_work_sec,
-                    _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
-                    _hint_lm_damping=0.0,
-                    _skip_terminal_alm=False,
-                    _max_iter_cap=None,
-                    _allow_curvature_stall_handoff=(2 if stg_ac_i < 2 else False),
-                )
-                if sec_ac_res.converged:
-                    sec_ac_res.objective = float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
-                    result = sec_ac_res
-                    cur_factor = _extract_ac_factor(result)
-                    full_normalized_valid = False
-                    return True
-                if sec_ac_res.x is not None and np.all(np.isfinite(sec_ac_res.x)) and sec_ac_res.residual is not None:
-                    cur_x_sec = sec_ac_res.x
-                    cur_res_sec = sec_ac_res.residual
-            return False
 
         _ensure_exact_result(iter_cap=None, allow_handoff=True)
         if not result.converged:

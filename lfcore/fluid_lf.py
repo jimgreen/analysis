@@ -2072,6 +2072,50 @@ class FluidPowerFlowCalc:
             self.normF = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
             if self.normF < self.tol:
                 self.converged = True
+        # 耦合热/蒸汽传输精确线性后代精修：
+        # 固定已收敛的水力流量后，温度/比焓传输方程严格线性；当水力压差浮点底噪放宽 eff_res_tol
+        # 或极微流支路质量加权导致 mass * ΔT 被压缩在容差下掩盖真实温差时，补做 1 步精确线性后代求解消除残余温差。
+        if self.converged and is_coupled_transport and self.total_vars > n_hyd and n_hyd > 0:
+            try:
+                hyd_x_fin = np.asarray(x[:n_hyd], dtype=np.float64)
+                pot_fin, ef_fin = self._state_potential_and_flow(hyd_x_fin)
+                sf_fin = self._source_flows(hyd_x_fin, ef_fin)[0]
+                zero_ej = csr_matrix((len(self.network.edges), n_hyd), dtype=np.float64)
+                zero_sj = csr_matrix((len(self.network.sources), n_hyd), dtype=np.float64)
+                self._joint_source_flow = sf_fin
+                if self.network.thermal:
+                    f_t_fin, _, j_tt_fin = self._heat_transport_residual_and_jacobian(
+                        x, ef_fin, zero_ej, sf_fin, zero_sj
+                    )
+                else:
+                    f_t_fin, _, j_tt_fin = self._steam_transport_residual_and_jacobian(
+                        x, ef_fin, zero_ej, sf_fin, zero_sj
+                    )
+                ft_norm_old = float(np.linalg.norm(f_t_fin, np.inf)) if f_t_fin.size else 0.0
+                if ft_norm_old > 1.0e-10 and j_tt_fin is not None:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", MatrixRankWarning)
+                        j_tt_fin_csc = j_tt_fin if j_tt_fin.format == "csc" else csc_matrix(j_tt_fin)
+                        dx_t_fin = np.asarray(spsolve(j_tt_fin_csc, -f_t_fin), dtype=np.float64)
+                    if np.all(np.isfinite(dx_t_fin)) and float(np.max(np.abs(dx_t_fin))) > 1.0e-10:
+                        cand_x_fin = x.copy()
+                        cand_x_fin[n_hyd:] = x[n_hyd:] + dx_t_fin
+                        if self.network.thermal:
+                            f_t_new, _, _ = self._heat_transport_residual_and_jacobian(
+                                cand_x_fin, ef_fin, None, sf_fin, None
+                            )
+                        else:
+                            f_t_new, _, _ = self._steam_transport_residual_and_jacobian(
+                                cand_x_fin, ef_fin, None, sf_fin, None
+                            )
+                        ft_norm_new = float(np.linalg.norm(f_t_new, np.inf)) if f_t_new.size else 0.0
+                        if np.isfinite(ft_norm_new) and ft_norm_new < ft_norm_old:
+                            x = cand_x_fin
+                            f_h_fin = self._hydraulic_residual_and_jacobian(hyd_x_fin, return_jacobian=False)[0]
+                            fh_norm_fin = float(np.linalg.norm(f_h_fin, np.inf)) if f_h_fin.size else 0.0
+                            self.normF = max(fh_norm_fin, ft_norm_new)
+            except Exception:
+                pass
         self.commit_state(
             x,
             converged=self.converged,

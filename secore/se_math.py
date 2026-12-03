@@ -7845,65 +7845,6 @@ def select_island_fixed_voltage_reference_buses(
     return out
 
 
-def run_huber_irls_warmup(
-    evaluate_fn,
-    residual_fn,
-    jacobian_fn,
-    x0: np.ndarray,
-    base_weights: np.ndarray,
-    protected_mask: np.ndarray,
-    *,
-    v_cols: Optional[np.ndarray] = None,
-    a_cols: Optional[np.ndarray] = None,
-    v_min: float = 0.1,
-    v_max: float = 1.9,
-    a_min_rad: float = -float(np.deg2rad(270.0)),
-    a_max_rad: float = float(np.deg2rad(270.0)),
-    max_iter: int = 15,
-    huber_k: float = 3.0,
-    tol: float = 1e-4,
-    shared_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None,
-    shared_aat_plan: Optional[CholmodAAtNormalEquationPlan] = None,
-) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """当初始纯 WLS 未收敛时，执行轻量 Huber IRLS 稳健热身，抑制大坏数据拉偏并产出稳健状态与残差。
-
-    仅对非保护真实量测（``~protected_mask``）按 Huber 准则降权，物理等式约束与伪量测权重保持不变；
-    求解完成后交回精确纯 WLS 迭代获取严格的最小二乘解。
-    """
-    x = np.array(x0, dtype=np.float64, copy=True)
-    w_base = np.asarray(base_weights, dtype=np.float64)
-    prot = np.asarray(protected_mask, dtype=bool)
-    n_meas = int(w_base.size)
-    if x.size == 0 or n_meas == 0:
-        return None
-    vc = np.asarray(v_cols, dtype=np.intp) if v_cols is not None else np.empty(0, dtype=np.intp)
-    ac = np.asarray(a_cols, dtype=np.intp) if a_cols is not None else np.empty(0, dtype=np.intp)
-
-    def _oob(vec: np.ndarray) -> bool:
-        if vc.size:
-            vp = vec[vc]
-            if (not np.all(np.isfinite(vp))) or float(vp.min()) < v_min or float(vp.max()) > v_max:
-                return True
-        if ac.size:
-            ap = vec[ac]
-            if (not np.all(np.isfinite(ap))) or float(ap.min()) < a_min_rad or float(ap.max()) > a_max_rad:
-                return True
-        return False
-
-    if _oob(x):
-        return None
-
-    z_est = np.empty(n_meas, dtype=np.float64)
-    res = np.empty(n_meas, dtype=np.float64)
-    cand_z = np.empty(n_meas, dtype=np.float64)
-    cand_r = np.empty(n_meas, dtype=np.float64)
-    sqrt_w = np.sqrt(np.maximum(w_base, 0.0))
-
-    evaluate_fn(x, z_est)
-    residual_fn(z_est, res)
-    if not np.all(np.isfinite(res)):
-        return None
-
 def compute_schweppe_gm_weights(
     H,
     residual: np.ndarray,
@@ -7966,6 +7907,65 @@ def compute_schweppe_gm_weights(
     w_eff[big] = w_base[big] * (hk / s_gm[big])
     return w_eff, True
 
+
+def run_huber_irls_warmup(
+    evaluate_fn,
+    residual_fn,
+    jacobian_fn,
+    x0: np.ndarray,
+    base_weights: np.ndarray,
+    protected_mask: np.ndarray,
+    *,
+    v_cols: Optional[np.ndarray] = None,
+    a_cols: Optional[np.ndarray] = None,
+    v_min: float = 0.1,
+    v_max: float = 1.9,
+    a_min_rad: float = -float(np.deg2rad(270.0)),
+    a_max_rad: float = float(np.deg2rad(270.0)),
+    max_iter: int = 15,
+    huber_k: float = 3.0,
+    tol: float = 1e-4,
+    shared_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None,
+    shared_aat_plan: Optional[CholmodAAtNormalEquationPlan] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """当初始纯 WLS 未收敛时，执行轻量 Huber IRLS 稳健热身，抑制大坏数据拉偏并产出稳健状态与残差。
+
+    仅对非保护真实量测（``~protected_mask``）按 Huber 准则降权，物理等式约束与伪量测权重保持不变；
+    求解完成后交回精确纯 WLS 迭代获取严格的最小二乘解。
+    """
+    x = np.array(x0, dtype=np.float64, copy=True)
+    w_base = np.asarray(base_weights, dtype=np.float64)
+    prot = np.asarray(protected_mask, dtype=bool)
+    n_meas = int(w_base.size)
+    if x.size == 0 or n_meas == 0:
+        return None
+    vc = np.asarray(v_cols, dtype=np.intp) if v_cols is not None else np.empty(0, dtype=np.intp)
+    ac = np.asarray(a_cols, dtype=np.intp) if a_cols is not None else np.empty(0, dtype=np.intp)
+
+    def _oob(vec: np.ndarray) -> bool:
+        if vc.size:
+            vp = vec[vc]
+            if (not np.all(np.isfinite(vp))) or float(vp.min()) < v_min or float(vp.max()) > v_max:
+                return True
+        if ac.size:
+            ap = vec[ac]
+            if (not np.all(np.isfinite(ap))) or float(ap.min()) < a_min_rad or float(ap.max()) > a_max_rad:
+                return True
+        return False
+
+    if _oob(x):
+        return None
+
+    z_est = np.empty(n_meas, dtype=np.float64)
+    res = np.empty(n_meas, dtype=np.float64)
+    cand_z = np.empty(n_meas, dtype=np.float64)
+    cand_r = np.empty(n_meas, dtype=np.float64)
+
+    evaluate_fn(x, z_est)
+    residual_fn(z_est, res)
+    if not np.all(np.isfinite(res)):
+        return None
+
     use_aat = True
     aat_solver = (
         shared_aat_solver
@@ -7980,12 +7980,21 @@ def compute_schweppe_gm_weights(
         if _oob(x):
             break
         H = jacobian_fn(x)
+        # 在中大型高噪网络（>=20 条非保护普通实测）上按 50% 崩溃点稳健尺度自适应放大 huber_k，
+        # 避免 5%~30% 全量测随机偏差下误压大多数正常量测权重，同时对极小网与多能求解器保持标准 Schweppe-GM 语义。
+        real_w_m = (~prot) & (w_base > 0.0) & (w_base <= 1.0e5)
+        if int(np.count_nonzero(real_w_m)) >= 20:
+            u_hub_bg = np.sqrt(w_base[real_w_m]) * np.abs(res[real_w_m])
+            bg_hub_it = max(1.0, float(robust_half_normal_scale(u_hub_bg[np.isfinite(u_hub_bg)])))
+            eff_huber_k = float(huber_k) * bg_hub_it
+        else:
+            eff_huber_k = float(huber_k)
         w_cur, _ = compute_schweppe_gm_weights(
             H,
             res,
             w_base,
             (~prot) & (w_base > 0.0),
-            huber_k,
+            eff_huber_k,
         )
         obj = float(np.dot(w_cur, res * res))
         if not np.isfinite(obj):
@@ -9512,6 +9521,22 @@ def run_equilibrated_alm_manifold_projection(
             ratio_sq_alm = (u_out / c_out) ** 2
             w_proj_base[out_rows] = w_base[out_rows] * np.maximum(1.0 / (1.0 + ratio_sq_alm), 1.0e-7)
             any_outlier_softened = True
+    # 混合列式卡墙奇异高权软约束（如盒边界锁死的 PIPE_LAW, w=1e8, |r|>>0）寄生力脱钩：
+    # 健康满足的软约束维持原高权；仅当 |r_i| > 0.1 且加权残差显著离群时，按 Cauchy 割线软化其投影刚度，
+    # 防止单条不可达管道定律产生的 10^12 级寄生梯度劫持整个零注入流形投影。
+    stiff_non_eq = non_eq_mask & np.isfinite(w_base) & (w_base > 1.0e7) & np.isfinite(res_best)
+    if np.any(stiff_non_eq):
+        stiff_idx = np.flatnonzero(stiff_non_eq)
+        stiff_abs = np.abs(res_best[stiff_idx])
+        u_stiff = np.sqrt(w_base[stiff_idx]) * stiff_abs
+        bg_stiff = max(100.0, float(robust_half_normal_scale(u_stiff))) if stiff_idx.size >= 6 else 100.0
+        c_stiff = max(1.0e3, 10.0 * bg_stiff)
+        bad_stiff = (stiff_abs > 1.0e-1) & (u_stiff > c_stiff)
+        if np.any(bad_stiff):
+            bad_stiff_rows = stiff_idx[bad_stiff]
+            ratio_sq_stiff = (u_stiff[bad_stiff] / c_stiff) ** 2
+            w_proj_base[bad_stiff_rows] = w_base[bad_stiff_rows] * np.maximum(1.0 / (1.0 + ratio_sq_stiff), 1.0e-8)
+            any_outlier_softened = True
 
     w_alm = w_proj_base.copy()
     sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
@@ -9826,7 +9851,17 @@ def run_equilibrated_alm_manifold_projection(
     no_improve_outer = 0
 
     try:
-        for outer_k in range(int(max_outer)):
+        base_max_outer = max(1, int(max_outer))
+        eff_max_outer = min(max(base_max_outer * 4, 20), 28)
+        # 逐约束自适应罚因子乘子：针对在混合列式中与高权 PIPE_LAW(1e8) 串联导致初始行均衡偏软的未闭合等式行，
+        # 按 Nocedal-Wright 增广拉格朗日准则仅对未充分收缩的违背等式行定向加罚，既不破坏已闭合行条件数又能压制软本构反拉；
+        # 若停滞等式行罚权已触及 1e14 双精度天花板仍被高权非目标行拉扯，则按有界谱条件数等效缩放原理衰减 non_eq_scale（保底 1e-4）。
+        eq_row_boost = np.ones(eq_idx.size, dtype=np.float64)
+        non_eq_scale = 1.0
+        prev_row_err = np.abs(res_cur[eq_idx]) / s_eq
+        prev_outer_res_eq = res_cur[eq_idx].copy()
+        last_outer_tr_clipped = False
+        for outer_k in range(eff_max_outer):
             cur_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
             if not np.isfinite(cur_eq_err) or cur_eq_err <= float(tol_eq):
                 break
@@ -9835,23 +9870,46 @@ def run_equilibrated_alm_manifold_projection(
                 break
             if outer_k == 0:
                 _build_active_alm_subspace(H_outer)
-            gamma_k = float(gamma) * (5.0 ** min(outer_k, 3))
+            gamma_k = float(gamma) * (5.0 ** min(outer_k, 5))
+            w_proj_eff = w_proj_base if non_eq_scale >= 1.0 else (w_proj_base * non_eq_scale)
             w_alm = compute_equilibrated_alm_weights(
                 H_outer,
-                w_proj_base,
+                w_proj_eff,
                 eq_idx,
                 state_scales=(s_x if use_state_scale else None),
                 gamma=gamma_k,
             )
-            # 保底增广罚权单调不低于主求解器原有紧零注入权重，避免均衡罚权低于原权时失去推进力
-            w_alm[eq_idx] = np.maximum(w_alm[eq_idx], w_base[eq_idx] * (2.0 ** min(outer_k, 4)))
+            # 保底增广罚权单调不低于主求解器原有紧零注入权重并叠加逐约束定向增罚，封顶 1e14 防双精度条件数崩溃
+            w_alm[eq_idx] = np.minimum(
+                1.0e14,
+                np.maximum(w_alm[eq_idx], w_base[eq_idx] * (2.0 ** min(outer_k, 8))) * eq_row_boost,
+            )
             sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
-            if outer_k == 0 and not any_outlier_softened:
-                dual_lambda = np.minimum(w_base[eq_idx], w_alm[eq_idx]) * res_cur[eq_idx]
-            elif outer_k > 0:
-                dual_lambda = dual_lambda + w_alm_prev_eq * res_cur[eq_idx]
+            cur_res_eq = res_cur[eq_idx]
+            if outer_k == 0:
+                # 大初始违背度（>5.0）时从零乘子起步，避免首轮灌入巨额历史积分引发跨零过冲
+                if (not any_outlier_softened) and cur_eq_err <= 5.0:
+                    dual_lambda = np.minimum(w_base[eq_idx], w_alm[eq_idx]) * cur_res_eq
+                else:
+                    dual_lambda = np.zeros(eq_idx.size, dtype=np.float64)
+            else:
+                # Conn-Gould-Toint 信赖域 ALM 对偶抗饱和（Anti-Windup）：
+                # 1) 刚发生跨零符号反转的约束行立即清零历史乘子，消除过冲惯性；
+                # 2) 若上轮内迭代持续受信赖域步长截断（仍在边界爬行、未达当前 λ 子问题驻点），
+                #    严禁叠加积分乘子，改为衰减释放历史蓄积，防止抵达流形时将状态硬推过零点。
+                crossed_zero = (cur_res_eq * prev_outer_res_eq) < 0.0
+                if np.any(crossed_zero):
+                    dual_lambda[crossed_zero] = 0.0
+                if last_outer_tr_clipped:
+                    dual_lambda *= 0.5
+                else:
+                    upd_mask = ~crossed_zero
+                    if np.any(upd_mask):
+                        dual_lambda[upd_mask] = dual_lambda[upd_mask] + w_alm_prev_eq[upd_mask] * cur_res_eq[upd_mask]
+            prev_outer_res_eq = cur_res_eq.copy()
             w_alm_prev_eq = w_alm[eq_idx].copy()
             lam_shift = dual_lambda / np.maximum(w_alm_prev_eq, 1.0)
+            last_outer_tr_clipped = False
 
             for _inner_k in range(int(max_inner)):
                 res_s = res_cur.copy()
@@ -9898,6 +9956,7 @@ def run_equilibrated_alm_manifold_projection(
 
                 if float(np.max(np.abs(dx) / s_x)) < 1.0e-15:
                     break
+                step_tr_hit = bool(float(np.max(np.abs(dx) / s_x)) >= 0.95 * float(trust_radius_pu))
 
                 def _alm_obj_delta(cand_rs_vec: np.ndarray) -> float:
                     """逐元素平方差精确增量 sum_i w_i * (r_cand - r_cur) * (r_cand + r_cur)，消除超大背景常数双精度吞没。"""
@@ -9949,27 +10008,53 @@ def run_equilibrated_alm_manifold_projection(
                         x_cur = cand_x
                         ze_cur = cand_ze
                         res_cur = cand_res
+                        last_outer_tr_clipped = bool(step_tr_hit and step_a >= 0.5)
                         step_accepted = True
                         break
                     step_a *= 0.5
                 if not step_accepted:
                     break
 
-            new_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
-            new_rms_err = float(np.sqrt(np.mean((res_cur[eq_idx] / s_eq) ** 2)))
+            new_row_err = np.abs(res_cur[eq_idx]) / s_eq
+            new_eq_err = float(np.max(new_row_err))
+            new_rms_err = float(np.sqrt(np.mean(new_row_err ** 2)))
+            # 逐约束定向增罚：凡未达 tol_eq 且相对前轮未收缩至 0.5 倍以内的等式行，下轮定向提升罚权 10x（封顶 1e7）；
+            # 若停滞行罚权已贴近 1e14 天花板仍受高权非目标行（如 PIPE_LAW 1e8）法向反拉，则按有界条件数原则缩比 non_eq_scale。
+            stalled_eq_rows = np.isfinite(new_row_err) & (new_row_err > float(tol_eq)) & (
+                new_row_err > 0.5 * np.maximum(prev_row_err, float(tol_eq))
+            )
+            boosted_any = bool(np.any(stalled_eq_rows & (eq_row_boost < 1.0e7)))
+            if np.any(stalled_eq_rows):
+                eq_row_boost[stalled_eq_rows] = np.minimum(eq_row_boost[stalled_eq_rows] * 10.0, 1.0e7)
+                if (
+                    outer_k >= 2
+                    and non_eq_scale > 1.0e-4
+                    and bool(np.any((w_alm_prev_eq[stalled_eq_rows] >= 1.0e13) | (eq_row_boost[stalled_eq_rows] >= 1.0e7)))
+                ):
+                    non_eq_scale = max(1.0e-4, non_eq_scale * 0.1)
+                    boosted_any = True
+            prev_row_err = new_row_err
             cand_real_obj = float(np.dot(w_proj_base[real_obj_mask], res_cur[real_obj_mask] * res_cur[real_obj_mask]))
             # Fletcher-Leyffer 双范数滤子准则：无穷范数严格下降，或卡墙点不恶化且均方根违背度实质下降（避免单卡墙点否决全网闭合）
             eq_improved = (new_eq_err < best_err * (1.0 - 1.0e-6)) or (
                 new_eq_err <= best_err * 1.05 + 1.0e-9 and new_rms_err < best_rms * 0.88
             )
+            # 物理守恒闭合为硬约束：当等式违背度实现显著收缩 (<0.5x) 且状态处于合法物理盒内时，仅防数值爆炸，避免残余粗差抬高目标误杀守恒闭合
+            real_obj_mult = 1.0e4 if (np.isfinite(new_eq_err) and new_eq_err < best_err * 0.5) else 25.0
             real_obj_ok = np.isfinite(cand_real_obj) and cand_real_obj <= max(
-                base_real_obj * 25.0 + 1.0e4, base_real_obj + 1.0e10
+                base_real_obj * real_obj_mult + 1.0e6, base_real_obj + 1.0e12
             )
             dual_progressing = (
                 outer_k <= 3
                 and np.isfinite(new_eq_err)
                 and np.isfinite(new_rms_err)
                 and (new_eq_err < prev_outer_err * 0.96 or new_rms_err < prev_outer_rms * 0.92)
+            )
+            # 超过基础 max_outer 后仅当本轮实现实质性单调收缩（>=28%降幅）或刚完成定向增罚跃升才续推，零增加正常算例耗时
+            ext_shrinking = (
+                np.isfinite(new_eq_err)
+                and np.isfinite(new_rms_err)
+                and (new_eq_err < prev_outer_err * 0.72 or new_rms_err < prev_outer_rms * 0.72)
             )
             if np.isfinite(new_eq_err) and np.isfinite(new_rms_err):
                 prev_outer_err = new_eq_err
@@ -9982,10 +10067,13 @@ def run_equilibrated_alm_manifold_projection(
                 res_best = res_cur.copy()
                 did_update = True
                 no_improve_outer = 0
+                if outer_k + 1 >= base_max_outer and (best_err <= float(tol_eq) or (not ext_shrinking and not boosted_any)):
+                    break
             elif np.isfinite(new_eq_err) and np.isfinite(new_rms_err) and real_obj_ok and (
-                no_improve_outer == 0 or dual_progressing
+                (outer_k + 1 < base_max_outer and (no_improve_outer == 0 or dual_progressing or (boosted_any and no_improve_outer <= 2)))
+                or (outer_k + 1 >= base_max_outer and ext_shrinking)
             ):
-                # 首轮因行平衡初始罚权切换或对偶乘子从零重建尚未刷新历史全局极值但相对前轮正单调收缩时，允许继续推进乘子迭代
+                # 首轮因行平衡初始罚权切换、对偶乘子从零重建或逐约束定向增罚压制高权软本构时，允许继续推进乘子迭代
                 no_improve_outer += 1
             else:
                 break

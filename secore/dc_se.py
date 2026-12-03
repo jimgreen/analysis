@@ -6464,6 +6464,7 @@ class DCStateEstimator:
         _skip_terminal_alm: bool = False,
         _max_iter_cap: Optional[int] = None,
         _allow_curvature_stall_handoff: bool = False,
+        _allow_bdr_coarse_stop: Optional[bool] = None,
     ) -> EstimateResult:
         """Solve the weighted least-squares DC state estimate with damped Newton steps."""
         if not self._prepared:
@@ -7338,7 +7339,7 @@ class DCStateEstimator:
                 and accepted_step >= 0.95
                 and not used_boundary_proj
                 and not used_frozen_step
-                and max_correction > 10.0 * self.tol
+                and max_correction > self.tol
             ):
                 aa_ratio = (
                     (max_correction / last_step_max_correction)
@@ -8733,13 +8734,14 @@ class DCStateEstimator:
                 if (isinstance(init_rt, tuple) and len(init_rt) == 2)
                 else None
             )
+            prot_hub = base_is_pseudo | (base_weights > 1.0e5)
             warmup = run_huber_irls_warmup(
                 lambda xv, out_z: self.evaluate(xv, base_plan_tables, out=out_z),
                 lambda ze, out_r: self._measurement_residual(base_z, ze, base_plan_tables, out=out_r),
                 lambda xv: self.jacobian_sparse(xv, base_plan_tables),
                 x0,
                 base_weights,
-                base_is_pseudo,
+                prot_hub,
                 v_cols=v_cols_arr,
                 a_cols=None,
                 v_min=float(self.voltage_min),
@@ -8759,9 +8761,20 @@ class DCStateEstimator:
                         and v_hub_max <= float(self.voltage_max) - 0.10
                     )
                     wres_h = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_hub)
-                    cand_h = np.flatnonzero(
-                        (~base_is_pseudo) & (base_weights > 0.0) & (wres_h > max(float(threshold), 4.0))
-                    )
+                    real_h_mask = (~prot_hub) & (base_weights > 0.0) & np.isfinite(wres_h)
+                    wres_h_norm = wres_h.copy()
+                    if int(np.count_nonzero(real_h_mask)) >= 6:
+                        bg_h_scale = max(1.0, float(robust_half_normal_scale(wres_h[real_h_mask])))
+                        h_scales = np.full(base_weights.size, bg_h_scale, dtype=np.float64)
+                        r_idx_h = np.flatnonzero(real_h_mask)
+                        wb_h = np.floor(np.log10(np.maximum(base_weights[r_idx_h], 1.0e-12))).astype(np.int64)
+                        for wb_k in np.unique(wb_h).tolist():
+                            bm_h = wb_h == int(wb_k)
+                            if int(np.count_nonzero(bm_h)) >= 6:
+                                h_scales[r_idx_h[bm_h]] = max(1.0, float(robust_half_normal_scale(wres_h[r_idx_h[bm_h]])))
+                        wres_h_norm = wres_h / np.maximum(h_scales, 1.0)
+                    hub_cand_thr = max(float(threshold) * 2.5, 8.0)
+                    cand_h = np.flatnonzero(real_h_mask & (wres_h_norm > hub_cand_thr))
                     x_hub_safe = x_hub.copy()
                     if v_cols_arr.size:
                         x_hub_safe[v_cols_arr] = np.clip(
@@ -8792,15 +8805,15 @@ class DCStateEstimator:
                         eff_cand_h = (
                             cand_h
                             if hub_healthy
-                            else cand_h[wres_h[cand_h] > max(float(threshold), 8.0)]
+                            else cand_h[wres_h_norm[cand_h] > max(float(threshold), 8.0)]
                         )
                         if eff_cand_h.size:
-                            order_h = eff_cand_h[np.argsort(-wres_h[eff_cand_h], kind="stable")]
+                            order_h = eff_cand_h[np.argsort(-wres_h_norm[eff_cand_h], kind="stable")]
                             huber_warmup_items = [
                                 BadDataItem(
                                     measurement=measurement_from_table_row(base_table, int(rp)),
                                     residual=float(r_hub[int(rp)]),
-                                    normalized_residual=float(wres_h[int(rp)]),
+                                    normalized_residual=float(wres_h_norm[int(rp)]),
                                     estimated_value=float(z_hub[int(rp)]),
                                     measured_value=float(base_table.value[int(rp)]),
                                     row_pos=int(rp),
