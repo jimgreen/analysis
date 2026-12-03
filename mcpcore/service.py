@@ -1,0 +1,1011 @@
+"""综合能源系统分析核心业务无状态封装层（Python >=3.11 兼容）。
+
+将仓库内的核心分析能力封装为结构化 JSON 字典接口，供 MCP Server 与外部调用方复用：
+- 环境能力与数据文件发现（``get_system_capabilities``、``list_project_data_files``）
+- E-file 结构检视与算法参数读取（``inspect_efile``、``get_algorithm_parameters``）
+- 交直流及气/热/氢/水/蒸汽多能统一潮流计算（``run_power_flow``）
+- 多能/交直流状态估计、坏数据辨识与预过滤/可观测性诊断（``run_state_estimation``、``analyze_observability_and_prefilter``）
+- N-0 越限与 N-1 预想故障开断静态安全分析（``run_contingency_analysis``）
+- 多柴发与构网型储能一次调频时域仿真（``simulate_frequency_response``）
+- E-file 厂站接线正交拓扑 SVG 绘图（``render_station_svg``）
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections import Counter
+from dataclasses import asdict, is_dataclass
+import math
+from pathlib import Path
+import platform
+import sys
+import tempfile
+import time
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+for _p in (ROOT_DIR, ROOT_DIR / "lfcore", ROOT_DIR / "model"):
+    _s = str(_p)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
+
+from algorithm_parameters import (  # noqa: E402
+    DEFAULT_LF_PARAMETER_FILE,
+    DEFAULT_SE_PARAMETER_FILE,
+    PowerFlowParameters,
+    StateEstimationParameters,
+    load_lf_parameters,
+    load_se_parameters,
+)
+from efile_read import EBook  # noqa: E402
+from paths import (  # noqa: E402
+    DATA_DIR,
+    LF_PARAMETER_DIR,
+    MEAS_DATA_DIR,
+    MODEL_DATA_DIR,
+    PROJECT_ROOT,
+    SE_PARAMETER_DIR,
+    resolve_project_file,
+)
+
+
+def _clean_json(value: Any) -> Any:
+    """将 numpy/Path/dataclass/非有限浮点递归清洗为严格合法的 JSON 原生类型。"""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.generic):
+        py_val = value.item()
+        if isinstance(py_val, float) and not math.isfinite(py_val):
+            return None
+        return py_val
+    if isinstance(value, np.ndarray):
+        return [_clean_json(x) for x in value.tolist()]
+    if is_dataclass(value) and not isinstance(value, type):
+        return _clean_json(asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _clean_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean_json(v) for v in value]
+    return str(value)
+
+
+def _clamp_max_rows(max_rows: int, *, default: int = 100, upper: int = 2000) -> int:
+    """限制返回行数避免万节点算例撑爆 AI 上下文窗口。"""
+    try:
+        n = int(max_rows)
+    except (TypeError, ValueError):
+        return default
+    if n < 0:
+        return 0
+    return min(n, upper)
+
+
+def _default_lf_parameters() -> PowerFlowParameters:
+    """返回不依赖外部 lf.para 文件的标准潮流默认参数。"""
+    return PowerFlowParameters(
+        tol=1e-6,
+        max_iter=50,
+        min_voltage=1e-6,
+        divergence_threshold=1e8,
+    )
+
+
+def _default_se_parameters() -> StateEstimationParameters:
+    """返回不依赖外部 se.para 文件的标准状态估计默认参数。"""
+    return StateEstimationParameters(
+        tol=1e-6,
+        max_iter=200,
+        diff_step=1e-6,
+        flat_start=False,
+        bad_threshold=3.0,
+        max_remove=None,
+        targeted_pseudo_measurement_max=200000,
+        targeted_pseudo_measurement_redundancy_ratio=0.0,
+        targeted_pseudo_measurement_step=10,
+        voltage_floor=0.05,
+        min_current_voltage=0.1,
+        power_flow_tol=1e-6,
+        power_flow_max_iter=50,
+        power_flow_min_voltage=1e-6,
+    )
+
+
+def _resolve_lf_parameters(
+    parameter_file: Optional[str] = None,
+    *,
+    tol: Optional[float] = None,
+    max_iter: Optional[int] = None,
+    min_voltage: Optional[float] = None,
+) -> Tuple[PowerFlowParameters, str]:
+    """加载潮流参数并应用覆盖项；默认参数文件不存在时自动回退内置默认值。"""
+    if parameter_file:
+        p = resolve_project_file(parameter_file)
+        if not p.exists():
+            raise FileNotFoundError(f"未找到潮流参数文件: {parameter_file}")
+        base = load_lf_parameters(p)
+        src = str(p)
+    elif DEFAULT_LF_PARAMETER_FILE.exists():
+        base = load_lf_parameters(DEFAULT_LF_PARAMETER_FILE)
+        src = str(DEFAULT_LF_PARAMETER_FILE)
+    else:
+        base = _default_lf_parameters()
+        src = "builtin_default"
+    return (
+        PowerFlowParameters(
+            tol=float(base.tol if tol is None else tol),
+            max_iter=int(base.max_iter if max_iter is None else max_iter),
+            min_voltage=float(base.min_voltage if min_voltage is None else min_voltage),
+            divergence_threshold=float(base.divergence_threshold),
+        ),
+        src,
+    )
+
+
+def _resolve_se_parameters(
+    parameter_file: Optional[str] = None,
+    *,
+    tol: Optional[float] = None,
+    max_iter: Optional[int] = None,
+    flat_start: Optional[bool] = None,
+    bad_threshold: Optional[float] = None,
+    max_remove: Optional[int] = None,
+    max_remove_per_round: Optional[int] = None,
+    enable_measurement_prefilter: Optional[bool] = None,
+) -> Tuple[StateEstimationParameters, str]:
+    """加载状态估计参数并应用覆盖项；默认参数文件不存在时自动回退内置默认值。"""
+    if parameter_file:
+        p = resolve_project_file(parameter_file)
+        if not p.exists():
+            raise FileNotFoundError(f"未找到状态估计参数文件: {parameter_file}")
+        base = load_se_parameters(p)
+        src = str(p)
+    elif DEFAULT_SE_PARAMETER_FILE.exists():
+        base = load_se_parameters(DEFAULT_SE_PARAMETER_FILE)
+        src = str(DEFAULT_SE_PARAMETER_FILE)
+    else:
+        base = _default_se_parameters()
+        src = "builtin_default"
+    overrides: Dict[str, Any] = {}
+    if tol is not None:
+        overrides["tol"] = float(tol)
+    if max_iter is not None:
+        overrides["max_iter"] = int(max_iter)
+    if flat_start is not None:
+        overrides["flat_start"] = bool(flat_start)
+    if bad_threshold is not None:
+        overrides["bad_threshold"] = float(bad_threshold)
+    if max_remove is not None:
+        overrides["max_remove"] = int(max_remove)
+    if max_remove_per_round is not None:
+        overrides["max_remove_per_round"] = int(max_remove_per_round)
+    if enable_measurement_prefilter is not None:
+        overrides["enable_measurement_prefilter"] = bool(enable_measurement_prefilter)
+    eff = base.with_overrides(**overrides) if overrides else base
+    return eff, src
+
+
+@contextlib.contextmanager
+def _materialize_input_file(
+    file_path: Optional[str],
+    inline_text: Optional[str],
+    *,
+    suffix: str,
+    label: str,
+) -> Iterator[Path]:
+    """支持本地路径或内联文本输入的上下文管理器，内联文本自动落盘临时文件并清理。"""
+    if file_path and inline_text is not None:
+        raise ValueError(f"{label} 不能同时指定文件路径与内联文本，请二选一。")
+    if file_path:
+        resolved = resolve_project_file(file_path)
+        if not resolved.exists():
+            raise FileNotFoundError(f"未找到{label}: {file_path} (解析路径: {resolved})")
+        yield resolved
+        return
+    if inline_text is not None:
+        with tempfile.TemporaryDirectory(prefix="energy_mcp_") as tmp_dir:
+            tmp_path = Path(tmp_dir) / f"inline{suffix}"
+            tmp_path.write_text(inline_text, encoding="utf-8")
+            yield tmp_path
+        return
+    raise ValueError(f"必须提供{label}的文件路径或内联文本。")
+
+
+def get_system_capabilities() -> Dict[str, Any]:
+    """返回当前综合能源分析引擎的运行环境、Python 版本、加速内核及支持能力清单。"""
+    from secore.mkl_pardiso import is_mkl_pardiso_available
+    from secore.native_kernels import is_native_kernels_available
+
+    cholmod_ok = False
+    try:
+        from secore.se_math import CHOLMOD_ANALYZE_AAT, CHOLMOD_CHOLESKY_AAT
+
+        cholmod_ok = bool(CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+    except Exception:
+        cholmod_ok = False
+
+    return _clean_json(
+        {
+            "service_name": "hybrid-energy-analysis",
+            "python_version": platform.python_version(),
+            "python_requirement": ">=3.11",
+            "platform": platform.platform(),
+            "project_root": str(PROJECT_ROOT),
+            "accelerators": {
+                "native_cpp_kernels": bool(is_native_kernels_available()),
+                "mkl_pardiso": bool(is_mkl_pardiso_available()),
+                "cholmod_aat": bool(cholmod_ok),
+            },
+            "supported_domains": [
+                "ac_electric",
+                "dc_electric",
+                "hybrid_ac_dc",
+                "natural_gas",
+                "district_heat",
+                "hydrogen_hydro",
+                "steam",
+                "multi_energy_coupled",
+            ],
+            "capabilities": [
+                "power_flow",
+                "state_estimation",
+                "observability_analysis",
+                "measurement_prefilter",
+                "bad_data_identification",
+                "n1_contingency_analysis",
+                "primary_frequency_response",
+                "station_svg_rendering",
+                "efile_inspection",
+            ],
+            "default_paths": {
+                "data_dir": str(DATA_DIR),
+                "data_dir_exists": DATA_DIR.exists(),
+                "lf_parameter_file": str(DEFAULT_LF_PARAMETER_FILE),
+                "lf_parameter_exists": DEFAULT_LF_PARAMETER_FILE.exists(),
+                "se_parameter_file": str(DEFAULT_SE_PARAMETER_FILE),
+                "se_parameter_exists": DEFAULT_SE_PARAMETER_FILE.exists(),
+            },
+        }
+    )
+
+
+def list_project_data_files(
+    directory: Optional[str] = None,
+    *,
+    extensions: Optional[Sequence[str]] = None,
+    max_files: int = 200,
+) -> Dict[str, Any]:
+    """扫描项目 data 目录或指定目录下可用的 E-file 模型、量测、参数与限值文件。"""
+    base_dir = resolve_project_file(directory) if directory else DATA_DIR
+    limit = _clamp_max_rows(max_files, default=200, upper=2000)
+    ext_set = (
+        {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
+        if extensions
+        else {".e", ".meas", ".para", ".calmt", ".m", ".svg"}
+    )
+    if not base_dir.exists() or not base_dir.is_dir():
+        return _clean_json(
+            {
+                "directory": str(base_dir),
+                "exists": False,
+                "total_files": 0,
+                "truncated": False,
+                "files": [],
+            }
+        )
+    matched: List[Dict[str, Any]] = []
+    total = 0
+    for path in sorted(base_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in ext_set:
+            continue
+        total += 1
+        if len(matched) < limit:
+            try:
+                rel = str(path.relative_to(PROJECT_ROOT))
+            except ValueError:
+                rel = str(path)
+            matched.append(
+                {
+                    "path": str(path),
+                    "relative_path": rel,
+                    "extension": path.suffix.lower(),
+                    "size_bytes": path.stat().st_size,
+                }
+            )
+    return _clean_json(
+        {
+            "directory": str(base_dir),
+            "exists": True,
+            "total_files": total,
+            "truncated": total > len(matched),
+            "files": matched,
+        }
+    )
+
+
+def inspect_efile(
+    *,
+    file_path: Optional[str] = None,
+    efile_text: Optional[str] = None,
+    table_names: Optional[Sequence[str]] = None,
+    preview_rows: int = 10,
+) -> Dict[str, Any]:
+    """解析 E-file 文件或内联文本，返回各数据表的字段列表、行数统计及前若干行预览。"""
+    limit = _clamp_max_rows(preview_rows, default=10, upper=500)
+    want_tables = set(table_names) if table_names else None
+    with _materialize_input_file(file_path, efile_text, suffix=".e", label="E-file") as path:
+        book = EBook(path)
+        tables: List[Dict[str, Any]] = []
+        total_rows = 0
+        for name, block in book.data.items():
+            row_count = len(block.data)
+            total_rows += row_count
+            if want_tables is not None and name not in want_tables:
+                continue
+            tables.append(
+                {
+                    "table_name": name,
+                    "headers": list(block.header_list),
+                    "row_count": row_count,
+                    "preview_rows": list(block.data[:limit]) if limit > 0 else [],
+                    "truncated": row_count > limit,
+                }
+            )
+        return _clean_json(
+            {
+                "source": str(path) if file_path else "<inline>",
+                "table_count": len(book.data),
+                "total_rows": total_rows,
+                "filtered_table_count": len(tables),
+                "tables": tables,
+            }
+        )
+
+
+def get_algorithm_parameters(
+    kind: str = "all",
+    *,
+    lf_parameter_file: Optional[str] = None,
+    se_parameter_file: Optional[str] = None,
+) -> Dict[str, Any]:
+    """读取潮流计算（``lf``）与/或状态估计（``se``）算法参数配置。"""
+    mode = str(kind or "all").strip().lower()
+    if mode not in {"lf", "se", "all"}:
+        raise ValueError(f"不支持的参数类别: {kind!r}，可选值为 'lf' / 'se' / 'all'。")
+    result: Dict[str, Any] = {"kind": mode}
+    if mode in {"lf", "all"}:
+        lf_params, lf_src = _resolve_lf_parameters(lf_parameter_file)
+        result["lf"] = {"source": lf_src, "parameters": asdict(lf_params)}
+    if mode in {"se", "all"}:
+        se_params, se_src = _resolve_se_parameters(se_parameter_file)
+        se_dict = asdict(se_params)
+        se_dict.pop("_explicit_pseudo_max", None)
+        result["se"] = {"source": se_src, "parameters": se_dict}
+    return _clean_json(result)
+
+
+def run_power_flow(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    parameter_file: Optional[str] = None,
+    tol: Optional[float] = None,
+    max_iter: Optional[int] = None,
+    min_voltage: Optional[float] = None,
+    linear_solver: Optional[str] = None,
+    result_mode: str = "full",
+    max_rows: int = 100,
+) -> Dict[str, Any]:
+    """执行交直流及气/热/氢/水/蒸汽多能统一潮流计算，返回收敛状态、功率汇总与分域明细。"""
+    from lfcore.hybrid_lf import HybridPowerFlowCalc, _read_lf_network_from_file
+
+    t0 = time.perf_counter()
+    limit = _clamp_max_rows(max_rows, default=100, upper=2000)
+    mode = str(result_mode or "full").strip().lower()
+    if mode not in {"full", "array", "summary", "none"}:
+        raise ValueError(f"不支持的 result_mode: {result_mode!r}")
+
+    lf_params, para_src = _resolve_lf_parameters(
+        parameter_file,
+        tol=tol,
+        max_iter=max_iter,
+        min_voltage=min_voltage,
+    )
+
+    with _materialize_input_file(model_file, model_text, suffix=".e", label="潮流模型文件") as path:
+        network = _read_lf_network_from_file(path)
+        calc = HybridPowerFlowCalc(
+            network,
+            parameters=lf_params,
+            tol=lf_params.tol,
+            max_iter=lf_params.max_iter,
+            min_voltage=lf_params.min_voltage,
+            linear_solver=linear_solver,
+            result_mode=mode,
+            verbose=False,
+        )
+        rc = calc.run()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        res = getattr(calc, "lf_result", None)
+
+        summary: Dict[str, Any] = {
+            "source": str(path) if model_file else "<inline>",
+            "parameter_source": para_src,
+            "return_code": int(rc),
+            "converged": bool(calc.converged),
+            "iterations": int(calc.iterations),
+            "norm_f": float(calc.normF),
+            "failure_reason": getattr(calc, "failure_reason", None),
+            "elapsed_ms": round(elapsed_ms, 2),
+            "subsystems": {},
+        }
+
+        if res is not None:
+            if res.ac_calc is not None:
+                ac_nodes = list(res.ac_network.nodes) if res.ac_network is not None else []
+                ac_gens = list(res.ac_network.generators) if res.ac_network is not None else []
+                ac_loads = list(res.ac_network.loads) if res.ac_network is not None else []
+                summary["subsystems"]["ac"] = {
+                    "converged": bool(res.ac_calc.converged),
+                    "iterations": int(res.ac_calc.iterations),
+                    "norm_f": float(res.ac_calc.normF),
+                    "node_count": len(ac_nodes),
+                    "total_gen_p_pu": float(sum(float(getattr(g, "p", 0.0)) for g in ac_gens)),
+                    "total_load_p_pu": float(sum(float(getattr(ld, "p", 0.0)) for ld in ac_loads)),
+                    "nodes_preview": [
+                        {
+                            "idx": getattr(n, "idx", None),
+                            "name": getattr(n, "name", ""),
+                            "v_pu": getattr(n, "voltage", getattr(n, "v", None)),
+                            "angle_rad": getattr(n, "angle", None),
+                        }
+                        for n in ac_nodes[:limit]
+                    ],
+                    "nodes_truncated": len(ac_nodes) > limit,
+                }
+            if res.dc_calc is not None:
+                dc_nodes = list(res.dc_network.nodes) if res.dc_network is not None else []
+                dc_gens = list(res.dc_network.generators) if res.dc_network is not None else []
+                dc_loads = list(res.dc_network.loads) if res.dc_network is not None else []
+                summary["subsystems"]["dc"] = {
+                    "converged": bool(res.dc_calc.converged),
+                    "iterations": int(res.dc_calc.iterations),
+                    "norm_f": float(res.dc_calc.normF),
+                    "node_count": len(dc_nodes),
+                    "total_gen_p_pu": float(sum(float(getattr(g, "p", 0.0)) for g in dc_gens)),
+                    "total_load_p_pu": float(sum(float(getattr(ld, "p", 0.0)) for ld in dc_loads)),
+                    "nodes_preview": [
+                        {
+                            "idx": getattr(n, "idx", None),
+                            "name": getattr(n, "name", ""),
+                            "v_pu": getattr(n, "voltage", getattr(n, "v", None)),
+                        }
+                        for n in dc_nodes[:limit]
+                    ],
+                    "nodes_truncated": len(dc_nodes) > limit,
+                }
+            if res.fluid_calcs:
+                fluid_summary: Dict[str, Any] = {}
+                for fname, fcalc in res.fluid_calcs.items():
+                    fnodes = list(fcalc.network.nodes) if getattr(fcalc, "network", None) is not None else []
+                    fedges = list(fcalc.network.edges) if getattr(fcalc, "network", None) is not None else []
+                    fluid_summary[str(fname)] = {
+                        "converged": bool(fcalc.converged),
+                        "iterations": int(fcalc.iterations),
+                        "norm_f": float(fcalc.normF),
+                        "node_count": len(fnodes),
+                        "edge_count": len(fedges),
+                        "nodes_preview": [
+                            {
+                                "idx": getattr(n, "idx", None),
+                                "name": getattr(n, "name", ""),
+                                "pressure": getattr(n, "pressure", getattr(n, "p", None)),
+                                "temperature": getattr(n, "temperature", getattr(n, "t", None)),
+                                "enthalpy": getattr(n, "enthalpy", getattr(n, "h", None)),
+                            }
+                            for n in fnodes[:limit]
+                        ],
+                        "nodes_truncated": len(fnodes) > limit,
+                    }
+                summary["subsystems"]["fluid"] = fluid_summary
+            if res.couplings:
+                summary["couplings"] = [
+                    {
+                        "table_name": getattr(c, "table_name", ""),
+                        "name": getattr(c, "name", ""),
+                        "status": getattr(c, "status", ""),
+                        "t1_value": getattr(c, "t1_value", None),
+                        "t1_unit": getattr(c, "t1_unit", ""),
+                        "t2_value": getattr(c, "t2_value", None),
+                        "t2_unit": getattr(c, "t2_unit", ""),
+                        "residual": getattr(c, "residual", None),
+                    }
+                    for c in res.couplings[:limit]
+                ]
+                summary["couplings_total"] = len(res.couplings)
+                summary["couplings_truncated"] = len(res.couplings) > limit
+
+        return _clean_json(summary)
+
+
+def run_state_estimation(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    meas_file: Optional[str] = None,
+    meas_text: Optional[str] = None,
+    parameter_file: Optional[str] = None,
+    remove_bad_data: bool = True,
+    flat_start: Optional[bool] = None,
+    tol: Optional[float] = None,
+    max_iter: Optional[int] = None,
+    bad_threshold: Optional[float] = None,
+    max_remove: Optional[int] = None,
+    max_remove_per_round: Optional[int] = None,
+    enable_measurement_prefilter: Optional[bool] = None,
+    result_mode: str = "summary",
+    output_e_file: Optional[str] = None,
+    max_rows: int = 100,
+) -> Dict[str, Any]:
+    """执行完整的多能/交直流状态估计（预过滤、可观测性、伪量测、WLS 与坏数据辨识 BDR）。"""
+    from secore.hybrid_se import HybridStateEstimator
+
+    t0 = time.perf_counter()
+    limit = _clamp_max_rows(max_rows, default=100, upper=2000)
+    eff_mode = "full" if output_e_file else str(result_mode or "summary").strip().lower()
+    if eff_mode not in {"full", "summary", "array", "none"}:
+        raise ValueError(f"不支持的 result_mode: {result_mode!r}")
+
+    se_params, para_src = _resolve_se_parameters(
+        parameter_file,
+        tol=tol,
+        max_iter=max_iter,
+        flat_start=flat_start,
+        bad_threshold=bad_threshold,
+        max_remove=max_remove,
+        max_remove_per_round=max_remove_per_round,
+        enable_measurement_prefilter=enable_measurement_prefilter,
+    )
+
+    with (
+        _materialize_input_file(model_file, model_text, suffix=".e", label="状态估计模型文件") as m_path,
+        _materialize_input_file(meas_file, meas_text, suffix=".meas", label="状态估计量测文件") as z_path,
+    ):
+        estimator = HybridStateEstimator(
+            e_file=m_path,
+            meas_file=z_path,
+            parameters=se_params,
+            tol=se_params.tol,
+            max_iter=se_params.max_iter,
+            flat_start=se_params.flat_start,
+            max_remove=se_params.max_remove,
+            max_remove_per_round=se_params.max_remove_per_round,
+            auto_prepare=False,
+        )
+        estimator.prepare()
+        se_result = estimator.run(
+            result_mode=eff_mode,
+            remove_bad_data=bool(remove_bad_data),
+            bad_threshold=float(se_params.bad_threshold),
+            max_remove=se_params.max_remove,
+            max_remove_per_round=se_params.max_remove_per_round,
+            verbose=False,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        exported_path: Optional[str] = None
+        if output_e_file and se_result is not None:
+            out_p = Path(output_e_file)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            se_result.write_e_file(out_p)
+            exported_path = str(out_p.resolve())
+
+        est_res = estimator.estimate_result
+        me_res = getattr(estimator, "multi_energy_result", None)
+        obs = estimator.observability_result
+        removed_items = list(getattr(estimator, "removed_bad_data", None) or ())
+        remaining_bad = list(getattr(estimator, "bad_items", None) or ())
+
+        fluid_info: Dict[str, Any] = {}
+        for fname, fest in (getattr(estimator, "fluid_estimators", None) or {}).items():
+            fres = getattr(fest, "result", None)
+            if fres is None:
+                continue
+            fobs = getattr(fres, "observability", None)
+            fluid_info[str(fname)] = {
+                "converged": bool(fres.converged),
+                "observable": bool(fobs.observable) if fobs is not None else None,
+                "rank": int(fobs.rank) if fobs is not None else None,
+                "state_count": int(fobs.state_count) if fobs is not None else None,
+                "iterations": int(fres.iterations),
+                "residual_inf": float(fres.residual_inf),
+                "bad_data_count": len(getattr(fest, "bad_data", None) or ()),
+            }
+
+        def _fmt_bad_item(item: Any) -> Dict[str, Any]:
+            meas = getattr(item, "measurement", None)
+            return {
+                "idx": getattr(meas, "idx", None),
+                "name": getattr(meas, "name", ""),
+                "device_type": getattr(meas, "device_type", ""),
+                "device_name": getattr(meas, "device_name", ""),
+                "meas_type": getattr(meas, "meas_type", ""),
+                "measured_value": getattr(item, "measured_value", getattr(meas, "value", None)),
+                "estimated_value": getattr(item, "estimated_value", None),
+                "residual": getattr(item, "residual", None),
+                "normalized_residual": getattr(item, "normalized_residual", None),
+            }
+
+        stats_dict = asdict(se_result.statistics) if (se_result is not None and se_result.statistics is not None) else None
+        payload: Dict[str, Any] = {
+            "model_source": str(m_path) if model_file else "<inline>",
+            "meas_source": str(z_path) if meas_file else "<inline>",
+            "parameter_source": para_src,
+            "elapsed_ms": round(elapsed_ms, 2),
+            "converged": bool(me_res.converged) if me_res is not None else (bool(est_res.converged) if est_res is not None else False),
+            "observable": bool(me_res.observable) if me_res is not None else (bool(obs.observable) if obs is not None else False),
+            "statistics": stats_dict,
+            "electric_estimate": (
+                {
+                    "converged": bool(est_res.converged),
+                    "iterations": int(est_res.iterations),
+                    "objective": float(est_res.objective),
+                    "max_correction": float(est_res.max_correction),
+                    "residual_inf": float(est_res.residual_inf),
+                }
+                if est_res is not None
+                else None
+            ),
+            "observability": (
+                {
+                    "observable": bool(obs.observable),
+                    "rank": int(obs.rank),
+                    "state_count": int(obs.state_count),
+                    "measurement_count": int(obs.measurement_count),
+                    "deficiency": int(obs.deficiency),
+                }
+                if obs is not None
+                else None
+            ),
+            "fluid_subsystems": fluid_info,
+            "removed_bad_data_count": len(removed_items),
+            "removed_bad_data": [_fmt_bad_item(it) for it in removed_items[:limit]],
+            "removed_bad_data_truncated": len(removed_items) > limit,
+            "remaining_bad_data_count": len(remaining_bad),
+            "remaining_bad_data": [_fmt_bad_item(it) for it in remaining_bad[:limit]],
+            "remaining_bad_data_truncated": len(remaining_bad) > limit,
+            "exported_e_file": exported_path,
+        }
+        return _clean_json(payload)
+
+
+def analyze_observability_and_prefilter(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    meas_file: Optional[str] = None,
+    meas_text: Optional[str] = None,
+    parameter_file: Optional[str] = None,
+    max_rows: int = 100,
+) -> Dict[str, Any]:
+    """仅执行量测预过滤诊断与网络可观测性秩分析（不运行完整迭代估计与 BDR）。"""
+    from secore.hybrid_se import HybridStateEstimator
+
+    t0 = time.perf_counter()
+    limit = _clamp_max_rows(max_rows, default=100, upper=2000)
+    se_params, para_src = _resolve_se_parameters(parameter_file)
+
+    with (
+        _materialize_input_file(model_file, model_text, suffix=".e", label="模型文件") as m_path,
+        _materialize_input_file(meas_file, meas_text, suffix=".meas", label="量测文件") as z_path,
+    ):
+        estimator = HybridStateEstimator(
+            e_file=m_path,
+            meas_file=z_path,
+            parameters=se_params,
+            auto_prepare=False,
+        )
+        estimator.prepare()
+        obs = estimator.observability_analysis()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        prefiltered_items: List[Dict[str, Any]] = []
+        reason_counter: Counter[str] = Counter()
+
+        def _collect_prefilter_from_est(est_obj: Any, domain_tag: str) -> None:
+            table = getattr(est_obj, "measurement_table", None)
+            reasons_arr = getattr(est_obj, "_prefilter_reasons", None)
+            if table is None:
+                return
+            n_rows = int(len(table.idx))
+            if n_rows == 0:
+                return
+            valid_arr = np.asarray(table.valid, dtype=bool)
+            weight_arr = np.asarray(table.weight, dtype=np.float64)
+            n_reasons = int(len(reasons_arr)) if reasons_arr is not None else 0
+            for pos in range(n_rows):
+                r_text = str(reasons_arr[pos]) if pos < n_reasons else ""
+                if not r_text:
+                    if not bool(valid_arr[pos]):
+                        r_text = "invalid"
+                    elif float(weight_arr[pos]) <= 0.0:
+                        r_text = "zero weight"
+                if not r_text:
+                    continue
+                reason_counter[r_text] += 1
+                if len(prefiltered_items) < limit:
+                    dt_str = (
+                        str(table.device_type[pos])
+                        if len(table.device_type) > pos
+                        else str(int(table.device_type_code[pos]))
+                    )
+                    mt_str = (
+                        str(table.meas_type[pos])
+                        if len(table.meas_type) > pos
+                        else str(int(table.meas_type_code[pos]))
+                    )
+                    prefiltered_items.append(
+                        {
+                            "domain": domain_tag,
+                            "idx": int(table.idx[pos]),
+                            "name": str(table.name[pos]) if len(table.name) > pos else "",
+                            "device_type": dt_str,
+                            "meas_type": mt_str,
+                            "value": float(table.value[pos]),
+                            "reason": r_text,
+                        }
+                    )
+
+        target_est = estimator._delegate() if callable(getattr(estimator, "_delegate", None)) else None
+        if target_est is not None:
+            _collect_prefilter_from_est(target_est, "electric")
+        else:
+            _collect_prefilter_from_est(estimator, "electric")
+            for fname, fest in (getattr(estimator, "fluid_estimators", None) or {}).items():
+                _collect_prefilter_from_est(fest, str(fname))
+
+        total_prefiltered = sum(reason_counter.values())
+        return _clean_json(
+            {
+                "model_source": str(m_path) if model_file else "<inline>",
+                "meas_source": str(z_path) if meas_file else "<inline>",
+                "parameter_source": para_src,
+                "elapsed_ms": round(elapsed_ms, 2),
+                "observability": {
+                    "observable": bool(obs.observable),
+                    "rank": int(obs.rank),
+                    "state_count": int(obs.state_count),
+                    "measurement_count": int(obs.measurement_count),
+                    "deficiency": int(obs.deficiency),
+                    "weak_states_preview": list(getattr(obs, "weak_states", ()) or ())[:limit],
+                },
+                "prefilter": {
+                    "enabled": bool(se_params.enable_measurement_prefilter),
+                    "total_prefiltered": int(total_prefiltered),
+                    "reason_counts": dict(reason_counter),
+                    "items_preview": prefiltered_items,
+                    "truncated": total_prefiltered > len(prefiltered_items),
+                },
+            }
+        )
+
+
+def run_contingency_analysis(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    limit_file: Optional[str] = None,
+    limit_text: Optional[str] = None,
+    scan_n1: bool = True,
+    n0_output_file: Optional[str] = None,
+    n1_output_file: Optional[str] = None,
+    calc_info_file: Optional[str] = None,
+    max_rows: int = 100,
+) -> Dict[str, Any]:
+    """执行交直流 N-0 基态越限校验与 N-1 预想故障开断静态安全分析。"""
+    from cacore.hybrid_ca import _risk_level, run_hybrid_ca
+
+    t0 = time.perf_counter()
+    limit = _clamp_max_rows(max_rows, default=100, upper=2000)
+
+    with (
+        _materialize_input_file(model_file, model_text, suffix=".e", label="事故分析模型文件") as m_path,
+        _materialize_input_file(limit_file, limit_text, suffix=".calmt", label="安全约束限值文件") as l_path,
+        tempfile.TemporaryDirectory(prefix="ca_mcp_") as tmp_dir,
+    ):
+        tmp = Path(tmp_dir)
+        out_n0 = Path(n0_output_file) if n0_output_file else (tmp / "n0.rslt")
+        out_n1 = Path(n1_output_file) if n1_output_file else (tmp / "n1.rslt")
+        out_info = Path(calc_info_file) if calc_info_file else (tmp / "calc_info.e")
+
+        n0_risks, n1_risks = run_hybrid_ca(
+            m_path,
+            l_path,
+            out_n0,
+            out_n1,
+            out_info,
+            scan_n1=bool(scan_n1),
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        return _clean_json(
+            {
+                "model_source": str(m_path) if model_file else "<inline>",
+                "limit_source": str(l_path) if limit_file else "<inline>",
+                "scan_n1": bool(scan_n1),
+                "elapsed_ms": round(elapsed_ms, 2),
+                "risk_level": str(_risk_level(n0_risks, n1_risks)),
+                "n0_risk_count": len(n0_risks),
+                "n0_risks": [asdict(r) for r in n0_risks[:limit]],
+                "n0_truncated": len(n0_risks) > limit,
+                "n1_risk_count": len(n1_risks),
+                "n1_risks": [asdict(r) for r in n1_risks[:limit]],
+                "n1_truncated": len(n1_risks) > limit,
+                "exported_files": {
+                    "n0_result_file": str(out_n0.resolve()) if n0_output_file else None,
+                    "n1_result_file": str(out_n1.resolve()) if n1_output_file else None,
+                    "calc_info_file": str(out_info.resolve()) if calc_info_file else None,
+                },
+            }
+        )
+
+
+def simulate_frequency_response(
+    *,
+    system: Dict[str, Any],
+    disturbance: Dict[str, Any],
+    duration_s: float = 30.0,
+    dt_s: float = 0.05,
+    diesels: Optional[Sequence[Dict[str, Any]]] = None,
+    storages: Optional[Sequence[Dict[str, Any]]] = None,
+    max_points: int = 200,
+) -> Dict[str, Any]:
+    """执行功率缺额扰动下含多台柴发与构网型储能的系统一次调频时域仿真。"""
+    from simu.primary_frequency_response import (
+        DieselGovernor,
+        Disturbance,
+        GridFormingStorage,
+        SystemFrequencyModel,
+        simulate_primary_frequency_response,
+    )
+
+    sys_model = SystemFrequencyModel(
+        f_nom_hz=float(system.get("f_nom_hz", 50.0)),
+        s_base_mw=float(system.get("s_base_mw", 10.0)),
+        inertia_s=float(system.get("inertia_s", 4.0)),
+        damping_mw_per_hz=float(system.get("damping_mw_per_hz", 0.0)),
+    )
+    dist = Disturbance(
+        start_s=float(disturbance.get("start_s", 1.0)),
+        deficit_mw=float(disturbance["deficit_mw"]),
+        end_s=None if disturbance.get("end_s") is None else float(disturbance["end_s"]),
+    )
+    diesel_objs = [
+        DieselGovernor(
+            reserve_mw=float(d["reserve_mw"]),
+            droop_mw_per_hz=float(d["droop_mw_per_hz"]),
+            time_constant_s=float(d["time_constant_s"]),
+            ramp_mw_per_s=float(d["ramp_mw_per_s"]),
+            deadband_hz=float(d.get("deadband_hz", 0.03)),
+            name=str(d.get("name", "")),
+        )
+        for d in (diesels or ())
+    ]
+    storage_objs = [
+        GridFormingStorage(
+            discharge_limit_mw=float(s["discharge_limit_mw"]),
+            charge_limit_mw=float(s["charge_limit_mw"]),
+            droop_mw_per_hz=float(s["droop_mw_per_hz"]),
+            inertia_mw_s_per_hz=float(s.get("inertia_mw_s_per_hz", 0.0)),
+            response_time_s=float(s.get("response_time_s", 0.1)),
+            energy_mwh=float(s.get("energy_mwh", 1.0)),
+            initial_soc=float(s.get("initial_soc", 0.5)),
+            min_soc=float(s.get("min_soc", 0.1)),
+            max_soc=float(s.get("max_soc", 0.9)),
+            deadband_hz=float(s.get("deadband_hz", 0.01)),
+            name=str(s.get("name", "")),
+        )
+        for s in (storages or ())
+    ]
+
+    res = simulate_primary_frequency_response(
+        system=sys_model,
+        disturbance=dist,
+        duration_s=float(duration_s),
+        dt_s=float(dt_s),
+        diesels=diesel_objs if diesel_objs else None,
+        storages=storage_objs if storage_objs else None,
+    )
+
+    total_pts = len(res.time_s)
+    cap = _clamp_max_rows(max_points, default=200, upper=5000)
+    if cap == 0:
+        indices: List[int] = []
+    elif total_pts <= cap:
+        indices = list(range(total_pts))
+    else:
+        # 均匀降采样并强制保留首尾与最低频率点
+        nadir_idx = res.frequency_hz.index(res.nadir_hz)
+        lin = np.linspace(0, total_pts - 1, cap, dtype=int).tolist()
+        idx_set = set(lin)
+        idx_set.add(nadir_idx)
+        indices = sorted(idx_set)
+
+    return _clean_json(
+        {
+            "summary": {
+                "nadir_hz": float(res.nadir_hz),
+                "nadir_time_s": float(res.nadir_time_s),
+                "final_frequency_hz": float(res.final_frequency_hz),
+                "final_delta_frequency_hz": float(res.final_delta_frequency_hz),
+                "max_diesel_power_mw": float(res.max_diesel_power_mw),
+                "max_storage_power_mw": float(res.max_storage_power_mw),
+                "total_points": total_pts,
+                "returned_points": len(indices),
+                "downsampled": len(indices) < total_pts,
+            },
+            "diesel_unit_names": list(res.diesel_unit_names),
+            "storage_unit_names": list(res.storage_unit_names),
+            "series": {
+                "time_s": [res.time_s[i] for i in indices],
+                "frequency_hz": [res.frequency_hz[i] for i in indices],
+                "delta_frequency_hz": [res.delta_frequency_hz[i] for i in indices],
+                "diesel_power_mw": [res.diesel_power_mw[i] for i in indices],
+                "storage_power_mw": [res.storage_power_mw[i] for i in indices],
+                "storage_soc": [res.storage_soc[i] for i in indices],
+                "power_deficit_mw": [res.power_deficit_mw[i] for i in indices],
+            },
+        }
+    )
+
+
+def render_station_svg(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    output_svg_file: Optional[str] = None,
+    title: str = "厂站接线图",
+    include_svg_content: bool = True,
+) -> Dict[str, Any]:
+    """解析 E-file 厂站接线并渲染正交布线 SVG 拓扑图，支持保存文件及返回 SVG 文本。"""
+    from drawcore.station_svg import (
+        layout_station_graph,
+        parse_station_graph,
+        render_station_svg as _render_svg_text,
+    )
+
+    with _materialize_input_file(model_file, model_text, suffix=".e", label="厂站 E-file") as path:
+        graph = parse_station_graph(path)
+        layout = layout_station_graph(graph)
+        svg_text = _render_svg_text(graph, layout, title=title)
+
+        saved_path: Optional[str] = None
+        if output_svg_file:
+            out_p = Path(output_svg_file)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_path = str(out_p.resolve())
+
+        return _clean_json(
+            {
+                "source": str(path) if model_file else "<inline>",
+                "title": str(title),
+                "node_count": len(graph.nodes),
+                "edge_count": len(graph.edges),
+                "injection_count": len(graph.injections),
+                "crossing_count": int(layout.crossing_count),
+                "width": int(layout.width),
+                "height": int(layout.height),
+                "svg_length": len(svg_text),
+                "output_svg_file": saved_path,
+                "svg_content": svg_text if include_svg_content else None,
+            }
+        )

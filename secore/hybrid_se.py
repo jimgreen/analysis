@@ -220,6 +220,7 @@ from secore.se_math import (
     compute_adaptive_bad_threshold,
     apply_ac_jacobian_potential_to_flow_envelope,
     apply_potential_to_rate_noise_envelope,
+    compute_electric_lookahead_conjunctive_residuals,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
     compute_schweppe_gm_weights,
@@ -244,6 +245,7 @@ from secore.se_math import (
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
+    screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
@@ -4772,6 +4774,7 @@ class HybridStateEstimator:
         tried_undamped_escape = False
         undamped_escape_cycles = 0
         prev_scaled_correction = np.inf
+        prev_step_damping = 0.0
         prev_accepted_step_pu: Optional[np.ndarray] = None
         self._last_estimate_cholmod_factor = None
 
@@ -5519,11 +5522,26 @@ class HybridStateEstimator:
                                 break
 
             # actual_scaled_dx 已在投影后按 ||candidate - x|| 精确计算，准确识别贴墙零位移驻点
-            # 自适应阻尼调节：识别香蕉谷交替回溯与满步慢发散，并遵循 LM 负曲率极点共振守卫（dx_growing 时严禁盲目减半阻尼或清零下界）
+            # 自适应阻尼调节：识别香蕉谷交替回溯与满步慢发散，并按阻尼放松倍率归一化 LM 负曲率极点共振守卫
+            # （未陷入阻尼周期震荡且减半阻尼后目标实质下降时，||dx|| 合理翻倍属正常正则释放，绝不误触发共振自锁；
+            #   一旦出现阻尼放松-回溯周期震荡 damp_cycle_count >= 2，则立即恢复严格共振守卫以根除负曲率极限环）
+            damp_relax_factor_me = (
+                min(2.5, max(1.0, float(prev_step_damping) / max(float(step_damping), 1.0e-12)))
+                if (
+                    damp_cycle_count < 2
+                    and prev_step_damping > 0.0
+                    and step_damping < prev_step_damping
+                    and step_scale >= 0.9
+                    and (not ls_backtracked)
+                    and objective < previous_objective
+                    and obj_change > 1e-4 * (abs(previous_objective) + 1.0)
+                )
+                else 1.0
+            )
             dx_is_growing_me = bool(
                 np.isfinite(prev_scaled_correction)
                 and prev_scaled_correction > max(self.tol, 1.0e-5)
-                and scaled_correction > 1.15 * prev_scaled_correction
+                and scaled_correction > (1.15 * damp_relax_factor_me) * prev_scaled_correction
             )
             # 初始步长限幅步一次全额通过 (not ls_backtracked 且 step_scale == init_step_scale) 属于健康推进，
             # 严禁误判为线搜索回溯并将 Marquardt 阻尼无辜推高至 100 锁死本构流形
@@ -5554,13 +5572,19 @@ class HybridStateEstimator:
                 if force_lm_damping > 0.0:
                     eff_damp_floor = max(min_cycle_damping, singular_wall_floor)
                     if curvature_damping_active:
-                        if scaled_correction < prev_scaled_correction and objective < previous_objective:
+                        if (
+                            (scaled_correction < prev_scaled_correction or damp_relax_factor_me > 1.05)
+                            and objective < previous_objective
+                        ):
                             smooth_fullstep_streak += 1
                         else:
                             smooth_fullstep_streak = 0
                         if dx_is_growing_me:
-                            # 步长随阻尼减小逆势膨胀表明正逼近 Hessian 负特征值共振奇点：稳锁或预抬阻尼以根除 9 步周期锯齿极限环
-                            if scaled_correction > 1.65 * prev_scaled_correction and scaled_correction > 1.0:
+                            # 步长超越阻尼放松倍率逆势超线性爆涨表明正逼近 Hessian 负特征值共振奇点：稳锁或预抬阻尼
+                            if (
+                                scaled_correction > (1.65 * damp_relax_factor_me) * prev_scaled_correction
+                                and scaled_correction > 1.0
+                            ):
                                 force_lm_damping = min(100.0, max(force_lm_damping * 1.5, eff_damp_floor, 1e-3))
                                 min_cycle_damping = min(1.0, max(min_cycle_damping, 0.5 * force_lm_damping))
                         elif (
@@ -5621,6 +5645,7 @@ class HybridStateEstimator:
                     curvature_damping_active = True
                     backtrack_streak = 0
             prev_scaled_correction = scaled_correction
+            prev_step_damping = float(step_damping)
 
             # 带阻尼稳态停滞、平底谷与高阻尼非光滑脊线脱困检测（与单域流体求解器保持一致）
             rel_obj_tol_high_damp = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
@@ -5874,6 +5899,17 @@ class HybridStateEstimator:
                         ref_me_24 = me_obj_window[-25]
                         win24_drop = abs(ref_me_24 - float(objective)) / max(abs(ref_me_24), 1.0)
                         if win24_drop <= 5.0e-3 and scaled_correction > max(1.0e-4, 100.0 * self.tol):
+                            me_curv_stall_exited = True
+                            break
+                        # 热启动渐近超慢线性爬行与微步拖尾停滞移交：当下游仍有平启动/割线/Huber 兜底且连续 24 步带阻尼/回溯
+                        # 目标降幅不足 5.0%（含微步 1e-5 < dx <= 1e-3 阻尼拖尾停滞）时，果断移交消除 200 步无效空转
+                        if (
+                            x0 is not None
+                            and iteration >= 56
+                            and win24_drop <= 5.0e-2
+                            and scaled_correction > max(1.0e-5, 10.0 * self.tol)
+                            and (step_damping > 0.0 or step_scale < 0.9)
+                        ):
                             me_curv_stall_exited = True
                             break
                 skip_handoff3_healthy = False
@@ -7302,13 +7338,44 @@ class HybridStateEstimator:
                     modified = True
             return cleaned, modified
 
-        if (
+        need_me_huber = (
             not result.converged
             and (
                 not bool(getattr(result, "_iter_capped", False))
                 or float(getattr(result, "objective", np.inf)) > 1.0e8
                 or float(getattr(result, "max_correction", np.inf)) > 50.0
             )
+        )
+        # 与单域 FluidStateEstimator 对齐 WLS 零崩溃点稳健初始化判据：
+        # 无论首轮 WLS 是否截断或已收敛，只要任意流体子域存在局部真空势塌陷，
+        # 或该流体子域真实量测加权残差重度污染（P50 > 8.0 或 P85 > 35.0），即主动触发 Huber IRLS 稳健初始化，
+        # 阻断强粗差将氢/气/热/蒸汽子域拖偏后反杀大片正常压力/温度测点。
+        if not need_me_huber and result.x is not None and np.all(np.isfinite(result.x)):
+            for fk_h, fest_h in self.fluid_estimators.items():
+                sl_st_h = self.fluid_state_slices.get(fk_h)
+                san_fn_h = getattr(fest_h, "sanitize_vacuum_potential_state", None)
+                if sl_st_h is not None and callable(san_fn_h):
+                    _, vac_h = san_fn_h(result.x[sl_st_h])
+                    if vac_h:
+                        need_me_huber = True
+                        break
+        if (
+            not need_me_huber
+            and result.residual is not None
+            and int(result.residual.size) == int(rows.size)
+            and self.fluid_measurement_slices
+        ):
+            cur_me_w_chk = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+            real_me_chk = (~me_is_pseudo[rows]) & (cur_me_w_chk > 0.5)
+            for fk_h, sl_m_h in self.fluid_measurement_slices.items():
+                fl_loc_m = real_me_chk & (rows >= sl_m_h.start) & (rows < sl_m_h.stop)
+                if int(np.count_nonzero(fl_loc_m)) >= 8:
+                    wr_fl_h = np.sqrt(cur_me_w_chk[fl_loc_m]) * np.abs(result.residual[fl_loc_m])
+                    if float(np.median(wr_fl_h)) > 8.0 or float(np.percentile(wr_fl_h, 85.0)) > 35.0:
+                        need_me_huber = True
+                        break
+        if (
+            need_me_huber
             and remove_limit > 0
             and int(self.multi_energy_state_count) >= 64
             and int(self.max_iter) >= 6
@@ -7333,6 +7400,7 @@ class HybridStateEstimator:
                 hub_me_res._wls_init_obj = wls_init_obj
                 result = hub_me_res
         removed: List[BadDataItem] = []
+        removed_global_rows: List[int] = []
         if remove_limit <= 0 or (not result.converged and not (result.observability.observable and np.isfinite(result.objective))):
             return result, removed
 
@@ -7602,6 +7670,7 @@ class HybridStateEstimator:
                                 row_pos=int(lp),
                             )
                         )
+                        removed_global_rows.append(-1)
                     except Exception:
                         pass
                     self._multi_energy_z[gr] = 0.0
@@ -8228,6 +8297,7 @@ class HybridStateEstimator:
                         prev_obj_accepted = float(result.objective)
                         for lp in trial_locals:
                             removed.append(local_to_item[lp])
+                            removed_global_rows.append(int(rows[lp]))
                         rows = trial_rows
                         result = trial_res
                         current_observability = trial_obs
@@ -8502,6 +8572,85 @@ class HybridStateEstimator:
                         _restore_fluid_masks(_snap_before_ub)
                 if alm_me_res.converged or (not result.converged and np.isfinite(alm_me_res.objective)):
                     result = alm_me_res
+            # 终解后验一致性重纳入检验（Posterior Consistency Re-admission）：
+            # 若前置未收敛/非凸局部盆地暂态残差导致健康量测被误删，但在最终收敛全局解 x* 处该量测的后验
+            # 加权残差严格落入安全一致区 (<= 0.55 * tau_base)，则事务性热启试算恢复并二次核验，根除零噪声与暂态冤删。
+            if (
+                result.converged
+                and removed
+                and len(removed_global_rows) == len(removed)
+                and result.x is not None
+                and np.all(np.isfinite(result.x))
+            ):
+                tau_ra = max(float(threshold), 3.0)
+                try:
+                    z_post_all = self._evaluate_multi_energy(result.x)
+                    ra_pos_list: List[int] = []
+                    ra_glob_rows: List[int] = []
+                    for r_pos_i, gr_i in enumerate(removed_global_rows):
+                        if gr_i < 0 or gr_i >= z_post_all.size or gr_i in reanchored_me_global_rows:
+                            continue
+                        w_ra = float(orig_me_weights[gr_i])
+                        if not np.isfinite(w_ra) or w_ra <= 0.0:
+                            continue
+                        r_post = float(orig_me_z[gr_i]) - float(z_post_all[gr_i])
+                        if np.isfinite(r_post) and float(np.sqrt(w_ra)) * abs(r_post) <= 0.55 * tau_ra:
+                            ra_pos_list.append(r_pos_i)
+                            ra_glob_rows.append(gr_i)
+                    if ra_glob_rows:
+                        snap_ra = {}
+                        for _fk_ra, _fest_ra in self.fluid_estimators.items():
+                            snap_ra[_fk_ra] = tuple(
+                                None if (v := getattr(_fest_ra, ak, None)) is None else v.copy()
+                                for ak in ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
+                            )
+                        saved_ra_w = self._multi_energy_weight[ra_glob_rows].copy()
+                        saved_ra_z = self._multi_energy_z[ra_glob_rows].copy()
+                        trial_ra_rows = np.unique(np.concatenate([rows, np.asarray(ra_glob_rows, dtype=np.int64)]))
+                        self._multi_energy_weight[ra_glob_rows] = orig_me_weights[ra_glob_rows]
+                        self._multi_energy_z[ra_glob_rows] = orig_me_z[ra_glob_rows]
+                        ra_res = self._estimate_multi_energy(
+                            x0=result.x.copy(),
+                            measurement_rows=trial_ra_rows,
+                            verbose=verbose,
+                            final_diagnostics=True,
+                            observability=None,
+                            _hint_lm_damping=0.0,
+                            _max_iter_cap=min(int(self.max_iter), 20),
+                            _skip_terminal_alm=False,
+                            _allow_bdr_inexact_stop=False,
+                        )
+                        ra_accept = False
+                        if ra_res.converged and ra_res.x is not None and np.all(np.isfinite(ra_res.x)) and ra_res.residual is not None:
+                            ra_loc_idx = np.searchsorted(trial_ra_rows, np.asarray(ra_glob_rows, dtype=np.int64))
+                            ra_new_u = np.sqrt(np.maximum(orig_me_weights[ra_glob_rows], 0.0)) * np.abs(ra_res.residual[ra_loc_idx])
+                            obj_cap_ra = max(
+                                float(result.objective) * 1.5 + 1.0e-2,
+                                float(result.objective) + 0.8 * float(len(ra_glob_rows)) * (tau_ra * tau_ra),
+                            )
+                            if (
+                                np.all(np.isfinite(ra_new_u))
+                                and float(np.max(ra_new_u)) <= 0.85 * tau_ra
+                                and np.isfinite(ra_res.objective)
+                                and float(ra_res.objective) <= obj_cap_ra
+                            ):
+                                ra_accept = True
+                        if ra_accept:
+                            ra_drop = set(ra_pos_list)
+                            removed = [it for idx_r, it in enumerate(removed) if idx_r not in ra_drop]
+                            removed_global_rows = [gr_v for idx_r, gr_v in enumerate(removed_global_rows) if idx_r not in ra_drop]
+                            rows = trial_ra_rows
+                            result = ra_res
+                        else:
+                            self._multi_energy_weight[ra_glob_rows] = saved_ra_w
+                            self._multi_energy_z[ra_glob_rows] = saved_ra_z
+                            for _fk_ra, vals_ra in snap_ra.items():
+                                _fest_ra = self.fluid_estimators.get(_fk_ra)
+                                if _fest_ra is not None:
+                                    for ak, v in zip(("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv"), vals_ra):
+                                        setattr(_fest_ra, ak, None if v is None else v.copy())
+                except Exception:
+                    pass
             if result.converged or (np.isfinite(result.objective) and np.all(np.isfinite(result.x))):
                 result = self._apply_multi_energy_terminal_projection(result, rows)
         finally:
@@ -16074,7 +16223,39 @@ class HybridStateEstimator:
                             x, rhs, diag_g_bk, v_cols, float(self.voltage_floor), float(self.voltage_max), core_cols=core_cols_bk
                         )
                         if va_g_bk <= max(1e-4, 100.0 * self.tol):
-                            damped_kkt_stagnation_ok = True
+                            hyb_tan_ok = True
+                            if step_damping > 1e-4:
+                                try:
+                                    pin_hyb = detect_active_box_pinned_cols(
+                                        x, rhs, v_cols, float(self.voltage_floor), float(self.voltage_max), margin=1e-4
+                                    )
+                                    dx_u_h = None
+                                    if pin_hyb.size > 0:
+                                        dx_p_h, ok_p_h = solve_box_pinned_normal_equations(
+                                            normal_operand, gain, rhs, pin_hyb, damping=0.0, solver_cache=box_pin_cache
+                                        )
+                                        if ok_p_h and dx_p_h is not None and dx_p_h.size == rhs.size:
+                                            dx_u_h = dx_p_h
+                                    elif solved_via_aat and normal_operand is not None and aat_solver is not None:
+                                        dx_a_h, _ = aat_solver.solve(
+                                            normal_operand, rhs, return_factor_diag=False, damping=0.0, allow_slow_fallback=False
+                                        )
+                                        if dx_a_h is not None and dx_a_h.size == rhs.size:
+                                            dx_u_h = dx_a_h
+                                    elif gain is not None:
+                                        dx_g_h, _ = normal_solver.solve(gain, rhs, return_factor_diag=False)
+                                        if dx_g_h is not None and dx_g_h.size == rhs.size:
+                                            dx_u_h = dx_g_h
+                                    if dx_u_h is None or not np.all(np.isfinite(dx_u_h)):
+                                        hyb_tan_ok = False
+                                    else:
+                                        chk_idx_h = core_cols_bk if core_cols_bk is not None else np.arange(dx_u_h.size, dtype=np.intp)
+                                        va_u_h = float(np.max(np.abs(dx_u_h[chk_idx_h]))) if chk_idx_h.size else 0.0
+                                        hyb_tan_ok = bool(va_u_h <= max(5e-4, 500.0 * self.tol))
+                                except Exception:
+                                    hyb_tan_ok = False
+                            if hyb_tan_ok:
+                                damped_kkt_stagnation_ok = True
             else:
                 box_kkt_stagnation_streak = 0
             practically_converged = (
@@ -16634,8 +16815,9 @@ class HybridStateEstimator:
             estimate_result._undamped_spd_failed = True
         if factor_deferred:
             estimate_result._factor_deferred = True
-        if curvature_damping_active and force_lm_damping > 0.0:
-            estimate_result._final_lm_damping = float(force_lm_damping)
+        _eff_end_damp_hyb = max(float(step_damping), float(force_lm_damping) if curvature_damping_active else 0.0)
+        if _eff_end_damp_hyb > 0.0:
+            estimate_result._final_lm_damping = _eff_end_damp_hyb
         if alm_was_skipped:
             estimate_result._alm_skipped = True
         if hyb_bdr_inexact_stopped or (
@@ -17209,43 +17391,65 @@ class HybridStateEstimator:
             )
         if gain_inverse_start is not None:
             self._record_profile_time("bad_data.gain_inverse", time.perf_counter() - gain_inverse_start)
-        # 截断（非驻点）多能与交直流混合估计：以一步牛顿前瞻残差进入统计检验，剥离未收敛暂态（驻点处二者恒等）
-        res_for_id = np.asarray(result.residual, dtype=np.float64)
-        me_lookahead_used = False
-        if (
-            leverage is not None
-            and not bool(getattr(result, "converged", False))
-            and bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True))
-        ):
-            la_fac_me = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
-            la_gain_use = gain_lev
-            if la_fac_me is None and la_gain_use is None and H_lev is not None and effective_n_state <= 50_000:
+        # 截断（非驻点）估计双层自适应前瞻合取检验：
+        # - 多能流体耦合网：沿用标幺牛顿前瞻合取检验（max_step_pu=2.0）与标准 gamma=0.02；
+        # - 纯电交直流混合网：采用统一双层自适应算子（无阻尼/弱阻尼良态行牛顿前瞻合取 max_step_pu=0.5 保留 GLRT，
+        #   大阻尼或越界回退行无缝退守保守动态收缩 gamma=0.35）。
+        if is_multi_energy_result:
+            res_for_id = np.asarray(result.residual, dtype=np.float64)
+            me_lookahead_used = False
+            if (
+                leverage is not None
+                and not bool(getattr(result, "converged", False))
+                and bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True))
+            ):
+                la_fac_me = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
+                la_gain_use = gain_lev
+                if la_fac_me is None and la_gain_use is None and H_lev is not None and effective_n_state <= 50_000:
+                    try:
+                        la_gain_use, _ = build_normal_equations(H_lev, result.residual, lev_weights)
+                    except Exception:
+                        la_gain_use = None
                 try:
-                    la_gain_use, _ = build_normal_equations(H_lev, result.residual, lev_weights)
+                    r_la_me = newton_lookahead_residual(H_lev, result.residual, lev_weights, factor=la_fac_me, gain_pu=la_gain_use)
                 except Exception:
-                    la_gain_use = None
-            try:
-                r_la_me = newton_lookahead_residual(H_lev, result.residual, lev_weights, factor=la_fac_me, gain_pu=la_gain_use)
-            except Exception:
-                r_la_me = None
-            if r_la_me is not None and r_la_me.size == res_for_id.size:
-                res_for_id = r_la_me
-                me_lookahead_used = True
-        normalized, critical_mask = compute_normalized_residuals_for_bad_data(
-            result.residual,
-            weights,
-            leverage,
-            is_pseudo=is_pseudo,
-        )
-        if me_lookahead_used:
-            # 暂态稳健合取检验：当前残差与牛顿前瞻（预测驻点）残差同时显著才判为粗差
-            normalized_la_me, _crit_la_me = compute_normalized_residuals_for_bad_data(
-                res_for_id,
+                    r_la_me = None
+                if r_la_me is not None and r_la_me.size == res_for_id.size:
+                    res_for_id = r_la_me
+                    me_lookahead_used = True
+            use_conv_shrink = True
+            normalized, critical_mask = compute_normalized_residuals_for_bad_data(
+                result.residual,
                 weights,
                 leverage,
                 is_pseudo=is_pseudo,
+                converged=True,
             )
-            normalized = np.minimum(normalized, normalized_la_me)
+            if me_lookahead_used:
+                # 暂态稳健合取检验：当前残差与牛顿前瞻（预测驻点）残差同时显著才判为粗差
+                normalized_la_me, _crit_la_me = compute_normalized_residuals_for_bad_data(
+                    res_for_id,
+                    weights,
+                    leverage,
+                    is_pseudo=is_pseudo,
+                    converged=True,
+                )
+                normalized = np.minimum(normalized, normalized_la_me)
+        else:
+            la_fac_hyb = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
+            normalized, critical_mask, use_conv_shrink, _hyb_la_used = compute_electric_lookahead_conjunctive_residuals(
+                H_lev,
+                result.residual,
+                weights,
+                leverage,
+                is_pseudo=is_pseudo,
+                converged=bool(result.converged),
+                factor=la_fac_hyb,
+                gain=gain_lev,
+                final_lm_damping=float(getattr(result, "_final_lm_damping", 0.0)),
+                max_step_pu=0.5,
+                allow_lookahead=bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True)),
+            )
         z_vals_hyb = (
             np.asarray(measurement_table.value, dtype=np.float64)
             if (measurement_table is not None and int(measurement_table.value.size) == result.residual.size)
@@ -17355,6 +17559,7 @@ class HybridStateEstimator:
             jacobian_row_norms=jac_row_norms_id,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
+            converged=use_conv_shrink,
             min_bucket_size=8 if me_group_ids is not None else 30,
         )
         # 跨通道势-率方差传播包络（多能流体 + 低阻直流 + 低阻抗交流）
@@ -18112,6 +18317,7 @@ class HybridStateEstimator:
                     w_cur,
                     fast_lev,
                     is_pseudo=base_is_pseudo,
+                    converged=bool(res_obj.converged),
                 )
             else:
                 fast_norm = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
@@ -18147,6 +18353,7 @@ class HybridStateEstimator:
                 jacobian_row_norms=jac_norms_fast,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
+                converged=bool(res_obj.converged),
                 min_bucket_size=12 if base_hyb_groups is not None else 30,
             )
             r_thr = self._apply_cross_channel_envelopes(
@@ -18394,21 +18601,18 @@ class HybridStateEstimator:
                         v_hub_min >= float(self.voltage_min) + 0.10
                         and v_hub_max <= float(self.voltage_max) - 0.10
                     )
-                    wres_h = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_hub)
-                    real_h_mask = (~prot_hub) & (base_weights > 0.0) & np.isfinite(wres_h)
-                    wres_h_norm = wres_h.copy()
-                    if int(np.count_nonzero(real_h_mask)) >= 6:
-                        bg_h_scale = max(1.0, float(robust_half_normal_scale(wres_h[real_h_mask])))
-                        h_scales = np.full(base_weights.size, bg_h_scale, dtype=np.float64)
-                        r_idx_h = np.flatnonzero(real_h_mask)
-                        wb_h = np.floor(np.log10(np.maximum(base_weights[r_idx_h], 1.0e-12))).astype(np.int64)
-                        for wb_k in np.unique(wb_h).tolist():
-                            bm_h = wb_h == int(wb_k)
-                            if int(np.count_nonzero(bm_h)) >= 6:
-                                h_scales[r_idx_h[bm_h]] = max(1.0, float(robust_half_normal_scale(wres_h[r_idx_h[bm_h]])))
-                        wres_h_norm = wres_h / np.maximum(h_scales, 1.0)
-                    hub_cand_thr = max(float(threshold) * 2.5, 8.0)
-                    cand_h = np.flatnonzero(real_h_mask & (wres_h_norm > hub_cand_thr))
+                    cand_h, scores_h = screen_huber_warmup_outliers(
+                        r_hub,
+                        base_weights,
+                        prot_hub,
+                        base_threshold,
+                        group_ids=base_hyb_groups,
+                        z_values=base_z,
+                        z_est=z_hub,
+                        hub_healthy=hub_healthy,
+                        extreme_multiplier=2.5,
+                        min_score=max(float(threshold) * 2.5, 8.0),
+                    )
                     x_hub_safe = x_hub.copy()
                     n_v_oob_hub = 0
                     if v_cols_arr.size:
@@ -18428,7 +18632,7 @@ class HybridStateEstimator:
                         v_cols_arr.size > 0 and n_v_oob_hub * 6 < int(v_cols_arr.size)
                     )
                     x_hub_seed = x_hub if hub_healthy else x_hub_safe
-                    if hub_usable and (self.n_state < 5000 or cand_h.size < 8):
+                    if hub_usable:
                         warm_res = self.estimate(
                             measurements=base_measurements,
                             x0=x_hub_seed,
@@ -18446,35 +18650,28 @@ class HybridStateEstimator:
                             result = warm_res
                             if warm_res.converged:
                                 x0 = warm_res.x.copy()
-                    elif hub_usable:
-                        x0 = x_hub_seed.copy()
+                        else:
+                            x0 = x_hub_seed.copy()
                     if (hub_usable or self.n_state >= 2000) and not result.converged and (not bool(getattr(result, "_coarse_stopped", False)) or hyb_severe_init_state) and cand_h.size:
-                        eff_cand_h = (
-                            cand_h
-                            if hub_healthy
-                            else cand_h[wres_h_norm[cand_h] > max(float(threshold), 6.0)]
-                        )
-                        if eff_cand_h.size:
-                            order_h = eff_cand_h[np.argsort(-wres_h_norm[eff_cand_h], kind="stable")]
-                            huber_warmup_items = []
-                            for rp in order_h.tolist():
-                                rp_i = int(rp)
-                                meas = (
-                                    measurement_from_table_row(base_table, rp_i)
-                                    if base_table is not None
-                                    else base_measurements[rp_i]
+                        huber_warmup_items = []
+                        for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist()):
+                            rp_i = int(rp)
+                            meas = (
+                                measurement_from_table_row(base_table, rp_i)
+                                if base_table is not None
+                                else base_measurements[rp_i]
+                            )
+                            measured_val = float(base_table.value[rp_i]) if base_table is not None else float(meas.value)
+                            huber_warmup_items.append(
+                                BadDataItem(
+                                    measurement=meas,
+                                    residual=float(r_hub[rp_i]),
+                                    normalized_residual=float(sc_val),
+                                    estimated_value=float(z_hub[rp_i]),
+                                    measured_value=measured_val,
+                                    row_pos=rp_i,
                                 )
-                                measured_val = float(base_table.value[rp_i]) if base_table is not None else float(meas.value)
-                                huber_warmup_items.append(
-                                    BadDataItem(
-                                        measurement=meas,
-                                        residual=float(r_hub[rp_i]),
-                                        normalized_residual=float(wres_h_norm[rp_i]),
-                                        estimated_value=float(z_hub[rp_i]),
-                                        measured_value=measured_val,
-                                        row_pos=rp_i,
-                                    )
-                                )
+                            )
                         if hub_usable:
                             if result.H is None:
                                 result.H = self.jacobian_sparse(x_hub_seed, base_measurements)

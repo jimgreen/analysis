@@ -128,6 +128,7 @@ from secore.se_math import (
     cholmod_lower_csc_available,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
+    compute_electric_lookahead_conjunctive_residuals,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
     decorrelate_bad_data_candidates_one_step,
@@ -149,6 +150,7 @@ from secore.se_math import (
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     screen_bad_data_after_removal,
+    screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
@@ -6591,6 +6593,7 @@ class DCStateEstimator:
         prev_step_accepted = False
         last_factor_x_disp = 0.0
         force_lm_damping = 0.0
+        step_damping = 0.0
         micro_step_streak = 0
         backtrack_streak = 0
         curvature_damping_active = False
@@ -6599,6 +6602,7 @@ class DCStateEstimator:
         curv_stagnation_streak = 0
         curv_stagnation_best_g = np.inf
         box_kkt_stagnation_streak = 0
+        tangent_undamp_escapes = 0
         cur_rhs_inf = np.inf
         last_undamped_spd_failed = False
         woodbury_tried = False
@@ -6619,6 +6623,57 @@ class DCStateEstimator:
             dv_slice = dx_vec[: self.n_voltage]
             max_dv = float(np.max(np.abs(dv_slice)))
             return max_dv > (0.35 if strict_step else 0.80)
+
+        def _verify_dc_tangent_kkt_converged(
+            x_vec: np.ndarray,
+            rhs_vec: np.ndarray,
+            norm_op_cur,
+            gain_cur,
+            step_damp_cur: float,
+            *,
+            step_tol_mul: float = 500.0,
+        ) -> Tuple[bool, float]:
+            """在高权零注入约束流形上通过无阻尼切空间牛顿步回代核验一阶最优性，杜绝 Jacobi 对角缩放假收敛。"""
+            v_end_chk = min(int(self.n_voltage), int(rhs_vec.size))
+            dx_tol = max(5e-4, float(step_tol_mul) * float(self.tol))
+            if float(step_damp_cur) <= 1e-4:
+                return True, 0.0
+            try:
+                pin_c = detect_active_box_pinned_cols(
+                    x_vec, rhs_vec, v_cols_box, v_min_bound, v_max_bound, margin=1e-4
+                )
+                dx_u = None
+                if pin_c.size > 0:
+                    dx_p, ok_p = solve_box_pinned_normal_equations(
+                        norm_op_cur,
+                        gain_cur,
+                        rhs_vec,
+                        pin_c,
+                        damping=0.0,
+                        solver_cache=box_pin_cache,
+                    )
+                    if ok_p and dx_p is not None and dx_p.size == rhs_vec.size:
+                        dx_u = dx_p
+                elif norm_op_cur is not None and aat_solver is not None:
+                    dx_a, _ = aat_solver.solve(
+                        norm_op_cur,
+                        rhs_vec,
+                        return_factor_diag=False,
+                        damping=0.0,
+                        allow_slow_fallback=False,
+                    )
+                    if dx_a is not None and dx_a.size == rhs_vec.size:
+                        dx_u = dx_a
+                elif gain_cur is not None:
+                    dx_g, _ = normal_solver.solve(gain_cur, rhs_vec, return_factor_diag=False)
+                    if dx_g is not None and dx_g.size == rhs_vec.size:
+                        dx_u = dx_g
+                if dx_u is None or not np.all(np.isfinite(dx_u)):
+                    return False, float("inf")
+                v_dx_u = float(np.max(np.abs(dx_u[:v_end_chk]))) if v_end_chk > 0 else float(np.max(np.abs(dx_u)))
+                return bool(v_dx_u <= dx_tol), v_dx_u
+            except Exception:
+                return False, float("inf")
 
         def _dc_state_out_of_bounds(state_vec: np.ndarray) -> bool:
             """检查直流节点电压标幺值是否超出物理允许范围（辅助开关电流不设硬墙以免阻塞零注入功率导流）。"""
@@ -7317,7 +7372,11 @@ class DCStateEstimator:
                         v_end_st = min(int(self.n_voltage), int(scaled_vec_st.size))
                         v_g_st = float(np.max(scaled_vec_st[:v_end_st])) if v_end_st > 0 else 0.0
                         if v_g_st <= max(5e-4, 500.0 * self.tol):
-                            converged = True
+                            tan_ok_st, _ = _verify_dc_tangent_kkt_converged(
+                                x, rhs, normal_operand, gain, step_damping, step_tol_mul=500.0
+                            )
+                            if tan_ok_st:
+                                converged = True
                 final_quantities_current = factor_is_current_weights
                 break
 
@@ -7530,7 +7589,22 @@ class DCStateEstimator:
                             scaled_aux_g = float(np.max(np.abs(rhs[v_end_bk:]) / np.maximum(diag_g_bk[v_end_bk:], 1.0)))
                             scaled_aux_ok = scaled_aux_g <= max(5e-3, 5000.0 * self.tol)
                         if v_g_bk <= max(1e-4, 100.0 * self.tol) and scaled_aux_ok:
-                            damped_kkt_stagnation_ok = True
+                            tan_ok_bk, tan_dx_bk = _verify_dc_tangent_kkt_converged(
+                                x, rhs, normal_operand, gain, step_damping, step_tol_mul=500.0
+                            )
+                            if tan_ok_bk:
+                                damped_kkt_stagnation_ok = True
+                            elif (
+                                step_damping > 1e-4
+                                and np.isfinite(tan_dx_bk)
+                                and tangent_undamp_escapes < 2
+                            ):
+                                # 高阻尼在零注入流形上压死切空间推进：主动解除过阻尼并重启无阻尼二次收敛
+                                tangent_undamp_escapes += 1
+                                force_lm_damping = 0.0
+                                curvature_damping_active = False
+                                box_kkt_stagnation_streak = 0
+                                tr_ctrl.reset()
             else:
                 box_kkt_stagnation_streak = 0
             practically_converged = (
@@ -7773,7 +7847,16 @@ class DCStateEstimator:
                         rhs_chk[v_pin_hi] = 0.0
                     sv_chk = np.abs(rhs_chk[vc_chk]) / np.maximum(dg_chk[vc_chk], 1.0)
                     if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol):
-                        converged = True
+                        tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
+                            x,
+                            np.asarray(H.T @ (weight * residual), dtype=np.float64),
+                            normal_operand,
+                            gain,
+                            max(float(step_damping), float(force_lm_damping)),
+                            step_tol_mul=500.0,
+                        )
+                        if tan_ok_fin:
+                            converged = True
         alm_was_skipped = False
         alm_did_update_x = False
         # 直流全有效母线基尔霍夫功率守恒逐行刚度均衡增广拉格朗日守恒流形投影
@@ -7882,6 +7965,9 @@ class DCStateEstimator:
             estimate_result._undamped_spd_failed = True
         if factor_deferred:
             estimate_result._factor_deferred = True
+        _eff_end_damp_dc = max(float(step_damping), float(force_lm_damping) if curvature_damping_active else 0.0)
+        if _eff_end_damp_dc > 0.0:
+            estimate_result._final_lm_damping = _eff_end_damp_dc
         if alm_was_skipped:
             estimate_result._alm_skipped = True
         if dc_bdr_was_inexact or (_max_iter_cap is not None and not converged and iteration >= eff_dc_max_iter):
@@ -8237,11 +8323,19 @@ class DCStateEstimator:
             )
         if gain_inverse_start is not None:
             self._record_profile_time("bad_data.gain_inverse", time.perf_counter() - gain_inverse_start)
-        normalized, critical_mask = compute_normalized_residuals_for_bad_data(
+        la_fac_dc = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
+        normalized, critical_mask, thr_conv_dc, _dc_la_used = compute_electric_lookahead_conjunctive_residuals(
+            result.H,
             result.residual,
             weights,
             leverage,
             is_pseudo=is_pseudo,
+            converged=bool(result.converged),
+            factor=la_fac_dc,
+            gain=result.gain,
+            final_lm_damping=float(getattr(result, "_final_lm_damping", 0.0)),
+            max_step_pu=0.5,
+            allow_lookahead=bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True)),
         )
         unmasked_pp = unmask_pseudo_paired_gross_errors(
             result.H,
@@ -8281,6 +8375,7 @@ class DCStateEstimator:
             jacobian_row_norms=jac_norms_dc,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
+            converged=bool(thr_conv_dc),
             min_bucket_size=12 if elec_group_ids is not None else 30,
         )
         per_row_thr = self._apply_dc_potential_to_flow_envelope(
@@ -8572,6 +8667,7 @@ class DCStateEstimator:
                     w_cur,
                     fast_lev_dc,
                     is_pseudo=base_is_pseudo,
+                    converged=bool(res_obj.converged),
                 )
             else:
                 fast_norm_dc = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
@@ -8605,6 +8701,7 @@ class DCStateEstimator:
                 jacobian_row_norms=jac_norms_fast_dc,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
+                converged=bool(res_obj.converged),
                 min_bucket_size=12 if base_elec_groups is not None else 30,
             )
             r_thr = self._apply_dc_potential_to_flow_envelope(
@@ -8760,21 +8857,18 @@ class DCStateEstimator:
                         v_hub_min >= float(self.voltage_min) + 0.10
                         and v_hub_max <= float(self.voltage_max) - 0.10
                     )
-                    wres_h = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_hub)
-                    real_h_mask = (~prot_hub) & (base_weights > 0.0) & np.isfinite(wres_h)
-                    wres_h_norm = wres_h.copy()
-                    if int(np.count_nonzero(real_h_mask)) >= 6:
-                        bg_h_scale = max(1.0, float(robust_half_normal_scale(wres_h[real_h_mask])))
-                        h_scales = np.full(base_weights.size, bg_h_scale, dtype=np.float64)
-                        r_idx_h = np.flatnonzero(real_h_mask)
-                        wb_h = np.floor(np.log10(np.maximum(base_weights[r_idx_h], 1.0e-12))).astype(np.int64)
-                        for wb_k in np.unique(wb_h).tolist():
-                            bm_h = wb_h == int(wb_k)
-                            if int(np.count_nonzero(bm_h)) >= 6:
-                                h_scales[r_idx_h[bm_h]] = max(1.0, float(robust_half_normal_scale(wres_h[r_idx_h[bm_h]])))
-                        wres_h_norm = wres_h / np.maximum(h_scales, 1.0)
-                    hub_cand_thr = max(float(threshold) * 2.5, 8.0)
-                    cand_h = np.flatnonzero(real_h_mask & (wres_h_norm > hub_cand_thr))
+                    cand_h, scores_h = screen_huber_warmup_outliers(
+                        r_hub,
+                        base_weights,
+                        prot_hub,
+                        base_threshold,
+                        group_ids=base_elec_groups,
+                        z_values=base_z,
+                        z_est=z_hub,
+                        hub_healthy=hub_healthy,
+                        extreme_multiplier=2.5,
+                        min_score=max(float(threshold) * 2.5, 8.0),
+                    )
                     x_hub_safe = x_hub.copy()
                     if v_cols_arr.size:
                         x_hub_safe[v_cols_arr] = np.clip(
@@ -8782,7 +8876,7 @@ class DCStateEstimator:
                             float(self.voltage_min) + 0.05,
                             float(self.voltage_max) - 0.05,
                         )
-                    if hub_healthy and (self.n_state < 5000 or cand_h.size < 8):
+                    if hub_healthy:
                         warm_res = self.estimate(
                             base_plan_tables,
                             x0=x_hub,
@@ -8799,27 +8893,20 @@ class DCStateEstimator:
                             result = warm_res
                             if warm_res.converged:
                                 x0 = warm_res.x.copy()
-                    elif hub_healthy:
-                        x0 = x_hub.copy()
+                        else:
+                            x0 = x_hub.copy()
                     if (hub_healthy or self.n_state >= 2000) and not result.converged and cand_h.size:
-                        eff_cand_h = (
-                            cand_h
-                            if hub_healthy
-                            else cand_h[wres_h_norm[cand_h] > max(float(threshold), 8.0)]
-                        )
-                        if eff_cand_h.size:
-                            order_h = eff_cand_h[np.argsort(-wres_h_norm[eff_cand_h], kind="stable")]
-                            huber_warmup_items = [
-                                BadDataItem(
-                                    measurement=measurement_from_table_row(base_table, int(rp)),
-                                    residual=float(r_hub[int(rp)]),
-                                    normalized_residual=float(wres_h_norm[int(rp)]),
-                                    estimated_value=float(z_hub[int(rp)]),
-                                    measured_value=float(base_table.value[int(rp)]),
-                                    row_pos=int(rp),
-                                )
-                                for rp in order_h.tolist()
-                            ]
+                        huber_warmup_items = [
+                            BadDataItem(
+                                measurement=measurement_from_table_row(base_table, int(rp)),
+                                residual=float(r_hub[int(rp)]),
+                                normalized_residual=float(sc_val),
+                                estimated_value=float(z_hub[int(rp)]),
+                                measured_value=float(base_table.value[int(rp)]),
+                                row_pos=int(rp),
+                            )
+                            for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist())
+                        ]
                         if hub_healthy:
                             if result.H is None:
                                 result.H = self.jacobian_sparse(x_hub, base_plan_tables)

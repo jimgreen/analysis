@@ -6776,10 +6776,11 @@ class FluidStateEstimator:
                     cached_residual,
                     target_weight,
                     tight_mask=f_tight_m,
-                    min_iter=32,
+                    min_iter=(48 if int(_allow_curvature_stall_handoff) >= 3 else 32),
                     min_streak=10,
                     snr_gate=7.5,
                     min_outlier_u=18.0,
+                    already_convexified_stage=(int(_allow_curvature_stall_handoff) >= 2),
                 ):
                     fluid_curv_stall_exited = True
                     break
@@ -8619,7 +8620,7 @@ class FluidStateEstimator:
                     r_idx_f = np.flatnonzero(real_sec_f)
                     wb_f = np.floor(np.log10(np.maximum(w_sec_f[r_idx_f], 1.0e-12))).astype(np.int64)
                     uniq_wb_f = np.unique(wb_f)
-                    for c_mult_f in (3.8, 2.5, 1.8):
+                    for stg_f_i, c_mult_f in enumerate((3.8, 2.5, 1.8)):
                         u_sec_f = np.sqrt(w_sec_f[r_idx_f]) * np.abs(cur_r_f[r_idx_f])
                         bg_sec_f = max(
                             1.0,
@@ -8645,7 +8646,7 @@ class FluidStateEstimator:
                             _max_iter_cap=None,
                             _skip_terminal_alm=True,
                             _allow_bdr_inexact_stop=False,
-                            _allow_curvature_stall_handoff=False,
+                            _allow_curvature_stall_handoff=(2 if stg_f_i < 2 else 3),
                         )
                         if sec_f_fin.converged:
                             sec_f_fin.objective = float(np.dot(cur_weight, sec_f_fin.residual * sec_f_fin.residual))
@@ -8707,6 +8708,86 @@ class FluidStateEstimator:
                 if final_f_res.converged or (not res.converged and np.isfinite(final_f_res.objective)):
                     res = final_f_res
                     need_identify = True
+            # 终解后验一致性重纳入检验（Posterior Consistency Re-admission）：
+            # 拦截前期未收敛/局部盆地暂态残差引发的健康量测误删，仅在终解处严格一致且热启复算收敛通过时提交恢复。
+            if (
+                res.converged
+                and removed_items
+                and res.x is not None
+                and np.all(np.isfinite(res.x))
+            ):
+                tau_f_ra = max(float(threshold_value), 3.0)
+                try:
+                    z_post_f = self.evaluate(res.x)
+                    z_meas_f = (
+                        np.asarray(table.value, dtype=np.float64)
+                        if (table is not None and int(table.value.size) == n_meas)
+                        else np.asarray([item.value for item in self.active_measurements], dtype=np.float64)
+                    )
+                    ra_f_pos: List[int] = []
+                    ra_f_rows: List[int] = []
+                    for pos_i, it_f in enumerate(removed_items):
+                        r_idx_f = int(it_f.row_pos)
+                        if 0 <= r_idx_f < n_meas and r_idx_f < z_post_f.size:
+                            w_f_orig = float(base_weight[r_idx_f])
+                            if np.isfinite(w_f_orig) and w_f_orig > 0.0:
+                                rp_f = float(z_meas_f[r_idx_f]) - float(z_post_f[r_idx_f])
+                                if np.isfinite(rp_f) and float(np.sqrt(w_f_orig)) * abs(rp_f) <= 0.55 * tau_f_ra:
+                                    ra_f_pos.append(pos_i)
+                                    ra_f_rows.append(r_idx_f)
+                    if ra_f_rows:
+                        snap_f_ra = tuple(
+                            None if (v := getattr(self, ak, None)) is None else v.copy()
+                            for ak in ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
+                        )
+                        w_ra_f = cur_weight.copy()
+                        w_ra_f[ra_f_rows] = base_weight[ra_f_rows]
+                        ra_f_res = self.estimate(
+                            x0=res.x.copy(),
+                            observability=obs,
+                            _weight_override=w_ra_f,
+                            _hint_lm_damping=0.0,
+                            _max_iter_cap=min(int(self.max_iter), 20),
+                            _skip_terminal_alm=False,
+                            _allow_bdr_inexact_stop=False,
+                        )
+                        ra_f_ok = False
+                        if ra_f_res.converged and ra_f_res.x is not None and np.all(np.isfinite(ra_f_res.x)) and ra_f_res.residual is not None:
+                            u_ra_f = np.sqrt(np.maximum(base_weight[ra_f_rows], 0.0)) * np.abs(ra_f_res.residual[ra_f_rows])
+                            obj_cap_f = max(
+                                float(res.objective) * 1.5 + 1.0e-2,
+                                float(res.objective) + 0.8 * float(len(ra_f_rows)) * (tau_f_ra * tau_f_ra),
+                            )
+                            if (
+                                np.all(np.isfinite(u_ra_f))
+                                and float(np.max(u_ra_f)) <= 0.85 * tau_f_ra
+                                and np.isfinite(ra_f_res.objective)
+                                and float(ra_f_res.objective) <= obj_cap_f
+                            ):
+                                ra_f_ok = True
+                        if ra_f_ok:
+                            cur_weight = w_ra_f
+                            active_mask[ra_f_rows] = True
+                            act_tbl_ra = getattr(self.active_measurements, "table", None)
+                            tbl_st_ra = measurement_table_status_code(act_tbl_ra) if act_tbl_ra is not None else None
+                            for r_idx_f in ra_f_rows:
+                                removed_rows_set.discard(r_idx_f)
+                                if act_tbl_ra is not None and r_idx_f < int(act_tbl_ra.idx.size):
+                                    act_tbl_ra.valid[r_idx_f] = True
+                                    if tbl_st_ra is not None:
+                                        tbl_st_ra[r_idx_f] = MEAS_STATUS_NORMAL
+                            ra_f_drop = set(ra_f_pos)
+                            for pos_i in ra_f_pos:
+                                removed_items[pos_i].measurement.valid = True
+                                removed_items[pos_i].measurement.status = MEAS_STATUS_NORMAL
+                            removed_items = [it for pos_i, it in enumerate(removed_items) if pos_i not in ra_f_drop]
+                            res = ra_f_res
+                            need_identify = True
+                        else:
+                            for ak, v in zip(("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv"), snap_f_ra):
+                                setattr(self, ak, None if v is None else v.copy())
+                except Exception:
+                    pass
             if res.converged or (np.isfinite(res.objective) and np.all(np.isfinite(res.x))):
                 prev_x_proj = res.x
                 res = self._apply_terminal_conservation_projection(res, weight_override=cur_weight)

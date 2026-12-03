@@ -3174,22 +3174,26 @@ def newton_lookahead_residual(
     gain_pu=None,
     max_rel_change: float = 50.0,
     max_step_pu: float = 2.0,
-) -> Optional[np.ndarray]:
+    return_invalid_mask: bool = False,
+):
     """计算截断（非驻点）估计处的一步信赖域受限牛顿前瞻残差 ``r~ = r - H_pu du``。
 
     数学原理：
     - 在良态线性化邻域内，一步 Gauss-Newton 预测 ``r~ = (I - H G^{-1} H^T W) r`` 可精确剥离未收敛暂态；
     - 注意加权正交投影恒满足 ``||W^{1/2}(r~ - r)||_2 <= ||W^{1/2} r||_2``，故不能仅用投影残差 L2 范数检测非线性失真；
     - 必须直接在标幺状态空间检验一步线性位移 ``|du_j| <= max_step_pu``：若某状态列发生远超非线性本构有效邻域的巨幅跳跃
-      （如混合列式 q≈0 局部脱耦支路被单条巨型流量粗差一步拉飞数百倍标称值），则触碰该越界列的量测行一阶泰勒展开失效，
-      保持原残差 ``r_i`` 以严防将真实巨型粗差抹零漏删。
+      （如混合列式 q≈0 局部脱耦支路被单条巨型流量粗差一步拉飞数百倍标称值，或交流网强非线性相角跨象限跳跃），
+      则触碰该越界列的量测行一阶泰勒展开失效，保持原残差 ``r_i`` 并通过 ``invalid_rows`` 标记给上游双层自适应护盾。
     """
+    def _ret_none():
+        return (None, None) if return_invalid_mask else None
+
     if H_pu is None or not is_sparse_matrix(H_pu):
-        return None
+        return _ret_none()
     r = np.asarray(residual, dtype=np.float64).ravel()
     w = np.asarray(weights, dtype=np.float64).ravel()
     if r.size != int(H_pu.shape[0]) or w.size != r.size or r.size == 0:
-        return None
+        return _ret_none()
     w_eff = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
     H_csr = H_pu if getattr(H_pu, "format", None) == "csr" else H_pu.tocsr()
     g = np.asarray(H_csr.T @ (w_eff * r), dtype=np.float64).ravel()
@@ -3201,27 +3205,27 @@ def newton_lookahead_residual(
             G = (H_csr.T @ (H_csr.multiply(w_eff[:, None]))).tocsc()
         solver = build_equilibrated_superlu_factor(G if is_sparse_matrix(G) else SP_CSC_MATRIX(np.asarray(G)))
     if solver is None:
-        return None
+        return _ret_none()
     try:
         du = np.asarray(solver(g), dtype=np.float64).ravel()
     except Exception:
         du = None
     n_cols = int(H_csr.shape[1])
     if du is None or du.size != n_cols or not np.all(np.isfinite(du)):
-        return None
+        return _ret_none()
     abs_du = np.abs(du)
     if n_cols >= 4 and int(np.count_nonzero(abs_du > max(5.0, 2.0 * float(max_step_pu)))) * 2 > n_cols:
-        return None
+        return _ret_none()
     r_t = r - np.asarray(H_csr @ du, dtype=np.float64).ravel()
     if not np.all(np.isfinite(r_t)):
-        return None
+        return _ret_none()
+    invalid_rows = np.zeros(r.size, dtype=bool)
     over_col = abs_du > float(max_step_pu)
     if np.any(over_col) and H_csr.nnz > 0:
         nz_mask = np.abs(H_csr.data) > 0.0
         bad_entries = over_col[H_csr.indices] & nz_mask
         if np.any(bad_entries):
             row_ids = np.repeat(np.arange(int(H_csr.shape[0]), dtype=np.intp), np.diff(H_csr.indptr))
-            invalid_rows = np.zeros(r.size, dtype=bool)
             invalid_rows[row_ids[bad_entries]] = True
             r_t = np.where(invalid_rows, r, r_t)
     w_mask = w_eff > 0.0
@@ -3229,8 +3233,119 @@ def newton_lookahead_residual(
         n0 = float(np.linalg.norm(np.sqrt(w_eff[w_mask]) * r[w_mask]))
         n1 = float(np.linalg.norm(np.sqrt(w_eff[w_mask]) * (r_t[w_mask] - r[w_mask])))
         if n0 > 0.0 and n1 > float(max_rel_change) * n0:
-            return None
+            return _ret_none()
+    if return_invalid_mask:
+        return r_t, invalid_rows
     return r_t
+
+
+def compute_electric_lookahead_conjunctive_residuals(
+    H,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    leverage: Optional[np.ndarray],
+    *,
+    is_pseudo: Optional[np.ndarray] = None,
+    converged: bool = True,
+    factor=None,
+    gain=None,
+    final_lm_damping: float = 0.0,
+    max_step_pu: float = 0.5,
+    allow_lookahead: bool = True,
+    damping_gate: float = 1.0e-4,
+) -> Tuple[np.ndarray, np.ndarray, bool, bool]:
+    """纯电力侧（AC / DC / 纯电 Hybrid）双层自适应坏数据标准化残差算子。
+
+    返回 ``(normalized, critical_mask, threshold_converged, lookahead_used)``：
+    1. 收敛驻点态（``converged=True``）：直接采用标准 ``gamma=0.02``（零额外开销，完整 GLRT 功效）；
+    2. 未收敛态（``converged=False``）：
+       - 兜底层：按 ``gamma_unconv=0.35``（最大放大 1.69x）计算保守动态收缩残差 ``norm_unconv``；
+       - 前瞻层：当缓存线性因子无阻尼/弱阻尼（``final_lm_damping <= damping_gate``）且存在可用因子/增益矩阵时，
+         计算信赖域受限（``max_step_pu=0.5``）牛顿前瞻残差 ``r_la = (I - H G^{-1} H^T W) r`` 及其越界掩码 ``inv_la``；
+         - 对良态未越界行（``~inv_la``）：前瞻正交投影 ``S H = 0`` 已精确清零一阶未收敛漂移，以标准 ``gamma=0.02``
+           执行合取检验 ``min(r_N(r_cur), r_N(r_la))``，既彻底扼杀未收敛假阳性，又完整保留低冗余真粗差的提前召回；
+         - 对触碰越界列回退行（``inv_la``）或大阻尼/前瞻失败情形：无缝退守 ``norm_unconv``（``gamma=0.35``），
+           彻底阻断阻尼正交性泄漏与局部强非线性失真引发的 7x 假阳性爆炸。
+    """
+    if converged or leverage is None:
+        norm_c, crit_c = compute_normalized_residuals_for_bad_data(
+            residual,
+            weights,
+            leverage,
+            is_pseudo=is_pseudo,
+            converged=bool(converged),
+        )
+        return norm_c, crit_c, bool(converged), False
+
+    norm_unconv, critical_mask = compute_normalized_residuals_for_bad_data(
+        residual,
+        weights,
+        leverage,
+        is_pseudo=is_pseudo,
+        converged=False,
+    )
+    if (
+        not allow_lookahead
+        or H is None
+        or not is_sparse_matrix(H)
+        or not np.isfinite(float(final_lm_damping))
+        or float(final_lm_damping) > float(damping_gate)
+    ):
+        return norm_unconv, critical_mask, False, False
+
+    la_fac = factor if callable(factor) else None
+    la_gain = gain
+    if la_fac is None and la_gain is None and int(H.shape[1]) <= 50_000:
+        try:
+            la_gain, _ = build_normal_equations(H, residual, weights)
+        except Exception:
+            la_gain = None
+    if la_fac is None and la_gain is None:
+        return norm_unconv, critical_mask, False, False
+
+    try:
+        r_la, inv_la = newton_lookahead_residual(
+            H,
+            residual,
+            weights,
+            factor=la_fac,
+            gain_pu=la_gain,
+            max_step_pu=float(max_step_pu),
+            return_invalid_mask=True,
+        )
+    except Exception:
+        r_la, inv_la = None, None
+
+    if r_la is None or inv_la is None or int(r_la.size) != int(norm_unconv.size):
+        return norm_unconv, critical_mask, False, False
+
+    act_m = np.asarray(weights, dtype=np.float64).ravel() > 0.0
+    if is_pseudo is not None and int(np.asarray(is_pseudo).size) == act_m.size:
+        act_m = act_m & (~np.asarray(is_pseudo, dtype=bool).ravel())
+    n_act = int(np.count_nonzero(act_m))
+    n_inv = int(np.count_nonzero(act_m & inv_la)) if n_act > 0 else 0
+    if n_act > 0 and n_inv * 2 > n_act:
+        # 超过半数活跃量测触碰非线性越界列：整体线性化邻域失效，全量退守保守动态收缩
+        return norm_unconv, critical_mask, False, False
+
+    norm_cur_02, _ = compute_normalized_residuals_for_bad_data(
+        residual,
+        weights,
+        leverage,
+        is_pseudo=is_pseudo,
+        converged=True,
+    )
+    norm_la_02, _ = compute_normalized_residuals_for_bad_data(
+        r_la,
+        weights,
+        leverage,
+        is_pseudo=is_pseudo,
+        converged=True,
+    )
+    norm_conj = np.minimum(norm_cur_02, norm_la_02)
+    normalized = np.where(inv_la, norm_unconv, norm_conj)
+    thr_conv = (n_act == 0) or (float(n_inv) / float(n_act) <= 0.15)
+    return normalized, critical_mask, bool(thr_conv), True
 
 
 def _estimate_leverage_hybrid_superlu(
@@ -3712,6 +3827,8 @@ def compute_adaptive_bad_threshold(
     jacobian_row_norms: Optional[np.ndarray] = None,
     bucket_scale_memory: Optional[Dict[int, float]] = None,
     update_scale_memory: bool = False,
+    converged: bool = True,
+    shrinkage_gamma: Optional[float] = None,
     ref_count: int = 200,
     min_bucket_size: int = 30,
     hetero_weight_ratio: float = 1e3,
@@ -3805,13 +3922,25 @@ def compute_adaptive_bad_threshold(
     high_redundant_mask: Optional[np.ndarray] = None
     well_redundant_mask: Optional[np.ndarray] = None
     deatt_norm_arr = norm_arr
+    _gam_c = float(
+        np.clip(
+            shrinkage_gamma
+            if shrinkage_gamma is not None
+            else (
+                DEFAULT_RESIDUAL_SHRINKAGE_GAMMA
+                if converged
+                else max(float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA), float(UNCONVERGED_RESIDUAL_SHRINKAGE_GAMMA))
+            ),
+            0.0,
+            1.0,
+        )
+    )
     if leverage is not None and int(np.asarray(leverage).size) == norm_arr.size:
         lev_arr_c = np.asarray(leverage, dtype=np.float64).ravel()
         raw_red_c = 1.0 - w_arr * np.maximum(lev_arr_c, 0.0)
         high_redundant_mask = np.isfinite(raw_red_c) & (raw_red_c >= 0.20)
         well_redundant_mask = np.isfinite(raw_red_c) & (raw_red_c >= 0.08)
         rel_red_c = np.where(np.isfinite(raw_red_c), np.clip(raw_red_c, 0.0, 1.0), 0.5)
-        _gam_c = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
         eta_c = np.sqrt(rel_red_c / np.maximum((1.0 - _gam_c) * rel_red_c + _gam_c, 1.0e-12))
         deatt_norm_arr = norm_arr / np.maximum(eta_c, 0.25)
 
@@ -4139,37 +4268,58 @@ def compute_adaptive_bad_threshold(
                 per_row_thr[idx_c[need_het]] = np.maximum(per_row_thr[idx_c[need_het]], thr_het[need_het])
 
         if has_explicit_groups:
+            pot_sig_rel_map: Dict[int, float] = {}
             for g_val in np.unique(g_arr[valid]).tolist():
-                if int(g_val) in rate_set:
-                    _calibrate_rate_hetero(valid & (g_arr == int(g_val)), int(g_val))
-                elif int(g_val) in pot_groups and residual is not None and np.asarray(residual).size == norm_arr.size:
-                    # 高基数正定有名值势场（如蒸汽比焓 ~3000 kJ/kg）树枝插值分裂下的双端有界相对新息包络校准：
-                    # 辐射状缺测树网中远端树枝节点因高局部杠杆吞没残差稀释桶中位数，而源头锚定子树完全暴露传感器比例噪声；
-                    # 在同号双端下界 mu_i = min(|z_i|, |z_est_i|) >= 200 的锚定冗余集上以 50% 崩溃点估计本底相对不确定度，
-                    # 对掉零、反号及大幅倍增粗差严格保持零掩蔽，消除 0.4%~20% 正常比例偏差下的健康比焓批量误删。
-                    pm_c = valid & (g_arr == int(g_val)) & (w_arr > 0.0) & np.isfinite(zv_arr)
+                g_int = int(g_val)
+                if g_int in rate_set:
+                    _calibrate_rate_hetero(valid & (g_arr == g_int), g_int)
+                elif g_int in pot_groups and residual is not None and np.asarray(residual).size == norm_arr.size:
+                    # 正定有名值势场（压力/供回水温度/蒸汽比焓，med >= 5.0，严格排除标幺电压 ~1.0）异方差与稀释校准：
+                    # 1) 跨压级分区势场（q88/q50 >= 1.8）：按同号双端下界留一代理 mu_i 实施异方差学生化校准，
+                    #    对虚高/掉零/反号粗差严格零掩蔽；
+                    # 2) 同量级势场（热网温度 ~60-110°C、蒸汽比焓 ~3000 kJ/kg、中压蒸汽/燃气压力 ~5-15 bar）：
+                    #    在核心稳健区估计本底相对不确定度，并在窄带 [0.70, 1.30] * med_pot 内应用相对新息，
+                    #    既免受未收敛轮次 ze_arr 偏低塌陷干扰，又对掉零/反号/大幅倍增粗差严格保持零掩蔽；
+                    #    对单向树状回水温度 (grp 6/36) 在严重零残差稀释下引入同网供水温度 (grp 3/33) 0.65x 保守先验下界。
+                    pm_c = valid & (g_arr == g_int) & (w_arr > 0.0) & np.isfinite(zv_arr)
                     if int(np.count_nonzero(pm_c)) >= 24:
                         hw_pm = pm_c & (w_arr > 0.5)
                         stat_pm = hw_pm if int(np.count_nonzero(hw_pm)) >= 16 else pm_c
                         pos_zv = zv_arr[stat_pm]
                         pos_zv = pos_zv[pos_zv > 0.0]
-                        if pos_zv.size >= 16 and float(np.median(pos_zv)) >= 200.0:
+                        if pos_zv.size >= 16 and float(np.median(pos_zv)) >= 5.0:
                             med_pot = float(np.median(pos_zv))
-                            res_abs_all_p = np.abs(np.asarray(residual, dtype=np.float64).ravel())
-                            in_band_p = pm_c & (zv_arr >= 0.70 * med_pot) & (zv_arr <= 1.30 * med_pot)
-                            mu_pot = np.where(in_band_p, np.minimum(zv_arr, med_pot), 0.0)
-                            anc_m = stat_pm & in_band_p & (res_abs_all_p > 2.0e-3 * med_pot)
-                            if int(np.count_nonzero(anc_m)) >= 12:
-                                rel_err_anc = res_abs_all_p[anc_m] / max(med_pot, 1.0)
-                                sig_rel_p = min(robust_half_normal_scale(rel_err_anc), 0.25)
-                                p_mem_key = -25000 - int(g_val)
+                            mu_pm = mu_arr[stat_pm]
+                            q50_mu_p = float(np.median(mu_pm))
+                            q88_mu_p = float(np.percentile(mu_pm, 88.0))
+                            is_multizone_pot = (
+                                q88_mu_p > 1.0e-4 and q88_mu_p >= 1.8 * max(q50_mu_p, 1.0e-6)
+                            )
+                            if is_multizone_pot:
+                                _calibrate_rate_hetero(pm_c, g_int)
+                            else:
+                                res_abs_all_p = np.abs(np.asarray(residual, dtype=np.float64).ravel())
+                                core_band_p = pm_c & (zv_arr >= 0.65 * med_pot) & (zv_arr <= 1.35 * med_pot)
+                                apply_band_p = pm_c & (zv_arr >= 0.70 * med_pot) & (zv_arr <= 1.30 * med_pot)
+                                mu_pot = np.where(apply_band_p, np.minimum(np.abs(zv_arr), 1.30 * med_pot), 0.0)
+                                anc_m = stat_pm & core_band_p & (res_abs_all_p > 2.0e-3 * med_pot)
+                                sig_rel_p = 0.0
+                                if int(np.count_nonzero(anc_m)) >= 12:
+                                    rel_err_anc = res_abs_all_p[anc_m] / max(med_pot, 1.0)
+                                    sig_rel_p = min(robust_half_normal_scale(rel_err_anc), 0.25)
+                                if g_int in (6, 36):
+                                    sup_sig = float(pot_sig_rel_map.get(g_int - 3, 0.0))
+                                    if sup_sig >= 0.015:
+                                        sig_rel_p = max(sig_rel_p, 0.65 * sup_sig)
+                                p_mem_key = -25000 - g_int
                                 if bucket_scale_memory is not None and p_mem_key in bucket_scale_memory:
                                     sig_rel_p = max(sig_rel_p, 0.92 * float(bucket_scale_memory[p_mem_key]))
                                 if sig_rel_p >= 0.015:
+                                    pot_sig_rel_map[g_int] = sig_rel_p
                                     if bucket_scale_memory is not None and update_scale_memory:
                                         bucket_scale_memory[p_mem_key] = max(bucket_scale_memory.get(p_mem_key, 0.0), sig_rel_p)
-                                    idx_pm = np.flatnonzero(in_band_p)
-                                    gam_p = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+                                    idx_pm = np.flatnonzero(apply_band_p)
+                                    gam_p = float(_gam_c)
                                     s_pm = rel_red_c[idx_pm] if rel_red_c is not None else np.full(idx_pm.size, 0.5)
                                     proj_gain_pm = 1.0 / np.sqrt(np.maximum((1.0 - gam_p) * s_pm + gam_p, gam_p))
                                     rel_ind_scale = sig_rel_p * sqrt_w_all[idx_pm] * mu_pot[idx_pm] * proj_gain_pm
@@ -4576,6 +4726,7 @@ def apply_ac_jacobian_potential_to_flow_envelope(
 
 
 DEFAULT_RESIDUAL_SHRINKAGE_GAMMA = 0.02
+UNCONVERGED_RESIDUAL_SHRINKAGE_GAMMA = 0.35
 
 
 def compute_normalized_residuals_for_bad_data(
@@ -4587,6 +4738,7 @@ def compute_normalized_residuals_for_bad_data(
     critical_ratio: float = DEFAULT_CRITICAL_REDUNDANCY_RATIO,
     shrinkage_gamma: Optional[float] = None,
     min_rel_redundancy: float = DEFAULT_RESIDUAL_SHRINKAGE_GAMMA,
+    converged: bool = True,
     critical_noise_sigma: float = 1e-4,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """计算坏数据辨识平滑收缩正则化残差并返回临界量测掩码 ``(regularized_residual, critical_mask)``。
@@ -4596,9 +4748,11 @@ def compute_normalized_residuals_for_bad_data(
                      = R_ii * [(1 - gamma) * (1 - h_ii)_+ + gamma],
         r_reg,i = |r_i| / sqrt(Omega_reg,ii).
     数学性质：
-    - 高冗余区（1 - h_ii >> gamma）渐近逼近经典最大标准化残差 r_N，保持单源 GLRT 最优检验功效；
-    - 准临界弱冗余区（1 - h_ii -> 0+）在 (critical_ratio, 1] 上 C^inf 光滑单调饱和至 (1/sqrt(gamma))*sqrt(w_i)*|r_i|，
-      彻底消除非幂等正则估计器与异构失配权重下的分母坍缩假阳性爆炸及折角跳变；
+    - 收敛驻点态（converged=True，满足正交投影 r = S*e）：采用 gamma=0.02，高冗余区渐近逼近经典最大标准化残差 r_N，
+      保持单源 GLRT 最优检验功效，准临界弱冗余区光滑单调饱和至 7.07*sqrt(w_i)*|r_i|；
+    - 未收敛早停态（converged=False，尚未满足 H^T W r = 0，正交投影未成立）：自动采用保守收缩系数
+      gamma_unconv=0.35（最大放大上界 1.69x），杜绝未收敛迭代漂移在低冗余测点处被分母坍缩虚假放大 7 倍引发误删，
+      待强粗差清理并收敛后自动恢复全精度 GLRT 功效；
     - 恒满足双边严格不等式：sqrt(w_i)*|r_i| <= r_reg,i <= |r_i| / sqrt(gamma * R_ii)；
     - 结构临界量测（(R_ii - H_ii)/R_ii <= critical_ratio）与硬物理保护行（is_pseudo）统一归零屏蔽。
     """
@@ -4620,9 +4774,14 @@ def compute_normalized_residuals_for_bad_data(
     lev = np.asarray(leverage, dtype=np.float64)
     raw_omega = R_diag - lev
     critical_mask = raw_omega <= (float(critical_ratio) * R_diag)
+    eff_min_gamma = (
+        float(min_rel_redundancy)
+        if converged
+        else max(float(min_rel_redundancy), float(UNCONVERGED_RESIDUAL_SHRINKAGE_GAMMA))
+    )
     gamma = float(
         np.clip(
-            min_rel_redundancy if shrinkage_gamma is None else shrinkage_gamma,
+            eff_min_gamma if shrinkage_gamma is None else shrinkage_gamma,
             0.0,
             1.0,
         )
@@ -8092,6 +8251,83 @@ def run_huber_irls_warmup(
         if not accepted:
             break
     return x, res, z_est
+
+
+def screen_huber_warmup_outliers(
+    r_hub: np.ndarray,
+    base_weights: np.ndarray,
+    prot_hub: np.ndarray,
+    base_threshold: float,
+    *,
+    group_ids: Optional[np.ndarray] = None,
+    z_values: Optional[np.ndarray] = None,
+    z_est: Optional[np.ndarray] = None,
+    hub_healthy: bool = True,
+    extreme_multiplier: float = 2.5,
+    min_score: float = 8.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """基于物理量纲分桶与大网 FWER 自适应门槛筛选 Huber 预热高置信极端粗差。
+
+    消除仅按权重数量级混桶导致的电压/潮流尺度坍缩假阳性：复用 ``compute_adaptive_bad_threshold``
+    完成跨物理通道解耦、异构权重分桶与规模多重检验抬升，仅筛出同时超越分桶安全门槛
+    ``extreme_multiplier`` 倍且加权残差高于 ``min_score`` 的极端粗差候选，返回按严重度降序排列的
+    ``(cand_rows, cand_scores)``。
+    """
+    r_arr = np.asarray(r_hub, dtype=np.float64).ravel()
+    w_arr = np.asarray(base_weights, dtype=np.float64).ravel()
+    p_arr = np.asarray(prot_hub, dtype=bool).ravel()
+    if r_arr.size == 0 or r_arr.size != w_arr.size or p_arr.size != w_arr.size:
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float64)
+
+    wres_h = np.sqrt(np.maximum(w_arr, 0.0)) * np.abs(r_arr)
+    real_m = (~p_arr) & (w_arr > 0.0) & np.isfinite(wres_h)
+    n_real = int(np.count_nonzero(real_m))
+    if n_real == 0:
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float64)
+
+    g_use = (
+        np.asarray(group_ids, dtype=np.int64).ravel()
+        if (group_ids is not None and int(np.asarray(group_ids).size) == r_arr.size)
+        else None
+    )
+    eff_thr, per_row_thr = compute_adaptive_bad_threshold(
+        float(base_threshold),
+        n_real,
+        normalized=wres_h,
+        weights=w_arr,
+        residual=r_arr,
+        active_mask=real_m,
+        protected_mask=p_arr,
+        group_ids=g_use,
+        z_values=z_values,
+        z_est=z_est,
+        min_bucket_size=12 if g_use is not None else 20,
+    )
+    row_thr = (
+        np.asarray(per_row_thr, dtype=np.float64)
+        if (per_row_thr is not None and int(np.asarray(per_row_thr).size) == r_arr.size)
+        else np.full(r_arr.size, float(eff_thr), dtype=np.float64)
+    )
+    # 物理通道逐桶稳健噪声下界兜底：即使单通道规模较小或同权分布，仍按 (物理通道 × 权重数量级) 独立防护，
+    # 严禁将电压与功率/电流混在同一尺度桶中稀释电压背景噪声。
+    r_idx = np.flatnonzero(real_m)
+    w_bkt = np.floor(np.log10(np.maximum(w_arr[r_idx], 1.0e-12))).astype(np.int64)
+    bkt_key = (g_use[r_idx] * 64 + (w_bkt + 32)) if g_use is not None else w_bkt
+    for bk in np.unique(bkt_key).tolist():
+        bm = bkt_key == int(bk)
+        if int(np.count_nonzero(bm)) >= 6:
+            sc_bk = max(1.0, float(robust_half_normal_scale(wres_h[r_idx[bm]])))
+            row_thr[r_idx[bm]] = np.maximum(row_thr[r_idx[bm]], float(eff_thr) * sc_bk)
+
+    mult = float(extreme_multiplier) if hub_healthy else max(float(extreme_multiplier), 3.0)
+    hard_thr = np.maximum(row_thr * mult, max(float(min_score), float(eff_thr) * mult))
+    cand = np.flatnonzero(real_m & (wres_h > hard_thr))
+    if cand.size == 0:
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float64)
+
+    eff_scores = wres_h / np.maximum(row_thr / max(float(eff_thr), 1.0), 1.0)
+    order = cand[np.argsort(-eff_scores[cand], kind="stable")]
+    return order.astype(np.intp, copy=False), eff_scores[order].astype(np.float64, copy=False)
 
 
 def compute_active_column_degrees(
