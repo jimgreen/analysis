@@ -3520,6 +3520,97 @@ class HybridStateEstimator:
         cols.extend((state_slice.start + jacobian_row.indices[start:stop]).tolist())
         data.extend((scale * jacobian_row.data[start:stop]).tolist())
 
+    def _assemble_fast_block_diag_csr(
+        self,
+        local_blocks: List[csr_matrix],
+        total_cols: int,
+    ) -> csr_matrix:
+        """O(nnz) 直接拼接块对角 CSR 矩阵并缓存全局 (indptr, indices)，彻底消除每步 block_diag + hstack 重建开销。"""
+        if not local_blocks:
+            return csr_matrix((0, int(total_cols)), dtype=np.float64)
+        csr_blocks = [
+            b if getattr(b, "format", None) == "csr" else b.tocsr()
+            for b in local_blocks
+        ]
+        # 检查所有子块稀疏结构 (shape, nnz, 底层 indptr/indices 缓冲区首地址) 是否与缓存完全一致
+        # 注：scipy csr_matrix(..., copy=False) 会对 indices 创建轻量视图，必须用底层内存地址而非 wrapper id()
+        sig = tuple(
+            (
+                int(b.shape[0]),
+                int(b.shape[1]),
+                int(b.nnz),
+                int(b.indptr.__array_interface__["data"][0]),
+                int(b.indices.__array_interface__["data"][0]),
+            )
+            for b in csr_blocks
+        )
+        cache = getattr(self, "_me_local_block_csr_cache", None)
+        if cache is not None and cache["sig"] == sig and cache["total_cols"] == int(total_cols):
+            total_nnz = cache["total_nnz"]
+            out_data = np.empty(total_nnz, dtype=np.float64)
+            for b, (s_off, e_off) in zip(csr_blocks, cache["data_slices"]):
+                if e_off > s_off:
+                    out_data[s_off:e_off] = b.data
+            mat = csr_matrix(
+                (out_data, cache["indices"], cache["indptr"]),
+                shape=(cache["total_rows"], int(total_cols)),
+                copy=False,
+            )
+            mat.has_sorted_indices = cache["sorted"]
+            mat.has_canonical_format = cache["canonical"]
+            return mat
+
+        total_rows = sum(int(b.shape[0]) for b in csr_blocks)
+        total_nnz = sum(int(b.nnz) for b in csr_blocks)
+        indptr = np.empty(total_rows + 1, dtype=np.int32)
+        indices = np.empty(total_nnz, dtype=np.int32)
+        out_data = np.empty(total_nnz, dtype=np.float64)
+        indptr[0] = 0
+        row_off = 0
+        col_off = 0
+        nnz_off = 0
+        data_slices: List[Tuple[int, int]] = []
+        all_sorted = True
+        all_canonical = True
+        for b in csr_blocks:
+            nr, nc = int(b.shape[0]), int(b.shape[1])
+            nnz_b = int(b.nnz)
+            if nr > 0:
+                indptr[row_off + 1 : row_off + nr + 1] = b.indptr[1:] + nnz_off
+            if nnz_b > 0:
+                indices[nnz_off : nnz_off + nnz_b] = b.indices + col_off
+                out_data[nnz_off : nnz_off + nnz_b] = b.data
+            data_slices.append((nnz_off, nnz_off + nnz_b))
+            all_sorted = all_sorted and bool(getattr(b, "has_sorted_indices", False))
+            all_canonical = all_canonical and bool(getattr(b, "has_canonical_format", False))
+            row_off += nr
+            col_off += nc
+            nnz_off += nnz_b
+        # 持有子块底层结构数组引用，防止临时数组 GC 后内存地址被复用导致签名碰撞
+        src_refs = tuple(
+            (
+                b.indptr.base if b.indptr.base is not None else b.indptr,
+                b.indices.base if b.indices.base is not None else b.indices,
+            )
+            for b in csr_blocks
+        )
+        self._me_local_block_csr_cache = {
+            "sig": sig,
+            "src_refs": src_refs,
+            "total_rows": total_rows,
+            "total_cols": int(total_cols),
+            "total_nnz": total_nnz,
+            "indptr": indptr,
+            "indices": indices,
+            "data_slices": data_slices,
+            "sorted": all_sorted,
+            "canonical": all_canonical,
+        }
+        mat = csr_matrix((out_data, indices, indptr), shape=(total_rows, int(total_cols)), copy=False)
+        mat.has_sorted_indices = all_sorted
+        mat.has_canonical_format = all_canonical
+        return mat
+
     def _multi_energy_jacobian_sparse(self, x: np.ndarray) -> csr_matrix:
         self._prepare_multi_energy_se_layout()
         state = np.asarray(x, dtype=np.float64)
@@ -3532,25 +3623,9 @@ class HybridStateEstimator:
             estimator.jacobian_sparse(state[self.fluid_state_slices[name]])
             for name, estimator in self.fluid_estimators.items()
         )
-        local_jacobian = (
-            block_diag(local_blocks, format="csr")
-            if local_blocks
-            else csr_matrix((0, self.multi_energy_state_count), dtype=np.float64)
+        local_jacobian = self._assemble_fast_block_diag_csr(
+            local_blocks, self.multi_energy_state_count
         )
-        if local_jacobian.shape[1] < self.multi_energy_state_count:
-            local_jacobian = hstack(
-                (
-                    local_jacobian,
-                    csr_matrix(
-                        (
-                            local_jacobian.shape[0],
-                            self.multi_energy_state_count - local_jacobian.shape[1],
-                        ),
-                        dtype=np.float64,
-                    ),
-                ),
-                format="csr",
-            )
         endpoint_values, endpoint_jacobians = self._multi_energy_endpoint_runtime(
             state,
             with_jacobian=True,
@@ -3617,8 +3692,6 @@ class HybridStateEstimator:
                         ov_cols.append(int(plan.control_col))
                         ov_data.append(source_flow * plan.heat_capacity)
         if clear_local_rows:
-            if not local_jacobian.has_canonical_format:
-                local_jacobian = local_jacobian.tocsr(copy=True)
             lj_indptr = local_jacobian.indptr
             lj_data = local_jacobian.data
             n_lj_rows = int(local_jacobian.shape[0])
@@ -3629,7 +3702,6 @@ class HybridStateEstimator:
                     e_ptr = int(lj_indptr[ri + 1])
                     if e_ptr > s_ptr:
                         lj_data[s_ptr:e_ptr] = 0.0
-            local_jacobian.eliminate_zeros()
             if ov_rows:
                 ov_csr = coo_matrix(
                     (
@@ -3639,6 +3711,10 @@ class HybridStateEstimator:
                     shape=local_jacobian.shape,
                 ).tocsr()
                 local_jacobian = (local_jacobian + ov_csr).tocsr()
+            if local_jacobian.nnz > 0 and np.any(local_jacobian.data == 0.0):
+                # 拷贝后再消除显式零，避免原地修改 _me_local_block_csr_cache 中的共享 indptr/indices
+                local_jacobian = local_jacobian.copy()
+                local_jacobian.eliminate_zeros()
         rows: List[int] = []
         cols: List[int] = []
         data: List[float] = []
@@ -3847,18 +3923,45 @@ class HybridStateEstimator:
                 state_slice=t2_slice,
                 scale=t2_sign * plan.t2_scale / plan.normalization,
             )
+        n_coup_rows = int(self.multi_energy_measurement_count - added_row_offset)
+        if n_coup_rows <= 0:
+            return local_jacobian
         coupling_jacobian = coo_matrix(
             (
                 np.asarray(data, dtype=np.float64),
                 (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
             ),
-            shape=(
-                self.multi_energy_measurement_count - added_row_offset,
-                self.multi_energy_state_count,
-            ),
+            shape=(n_coup_rows, self.multi_energy_state_count),
         ).tocsr()
-        out_jac = vstack((local_jacobian, coupling_jacobian), format="csr")
-        out_jac.eliminate_zeros()
+        if coupling_jacobian.nnz > 0 and np.any(coupling_jacobian.data == 0.0):
+            coupling_jacobian.eliminate_zeros()
+        n_l_rows = int(local_jacobian.shape[0])
+        n_l_nnz = int(local_jacobian.nnz)
+        n_c_nnz = int(coupling_jacobian.nnz)
+        out_indptr = np.empty(n_l_rows + n_coup_rows + 1, dtype=np.int32)
+        out_indptr[: n_l_rows + 1] = local_jacobian.indptr
+        out_indptr[n_l_rows + 1 :] = coupling_jacobian.indptr[1:] + n_l_nnz
+        out_indices = np.empty(n_l_nnz + n_c_nnz, dtype=np.int32)
+        out_data = np.empty(n_l_nnz + n_c_nnz, dtype=np.float64)
+        if n_l_nnz > 0:
+            out_indices[:n_l_nnz] = local_jacobian.indices
+            out_data[:n_l_nnz] = local_jacobian.data
+        if n_c_nnz > 0:
+            out_indices[n_l_nnz:] = coupling_jacobian.indices
+            out_data[n_l_nnz:] = coupling_jacobian.data
+        out_jac = csr_matrix(
+            (out_data, out_indices, out_indptr),
+            shape=(n_l_rows + n_coup_rows, self.multi_energy_state_count),
+            copy=False,
+        )
+        out_jac.has_sorted_indices = bool(
+            getattr(local_jacobian, "has_sorted_indices", False)
+            and getattr(coupling_jacobian, "has_sorted_indices", False)
+        )
+        out_jac.has_canonical_format = bool(
+            getattr(local_jacobian, "has_canonical_format", False)
+            and getattr(coupling_jacobian, "has_canonical_format", False)
+        )
         return out_jac
 
     def _apply_multi_energy_state_bounds(
@@ -4588,6 +4691,7 @@ class HybridStateEstimator:
                 A_pu = A_csc.copy()
                 A_pu.data = A_csc.data * me_state_scales[A_csc.indices]
                 rhs_pu = rhs_vec * me_state_scales
+                pinned_cols_me = np.flatnonzero(pinned_mask).astype(np.intp, copy=False) if has_pin else np.empty(0, dtype=np.intp)
                 if has_pin:
                     A_pu.data[pinned_mask[A_pu.indices]] = 0.0
                     rhs_pu = np.where(pinned_mask, 0.0, rhs_pu)
@@ -4613,9 +4717,7 @@ class HybridStateEstimator:
                 dead_th_mask = me_th_col_mask & (diag_pu <= 1.0e-6)
                 weak_th_mask = me_th_col_mask & (diag_pu <= 1.0e-3)
                 eff_me_damp = damping_val
-                if has_pin and eff_me_damp <= 0.0:
-                    eff_me_damp = 1.0e-8
-                elif eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (diag_pu <= 1e-10))):
+                if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (diag_pu <= 1e-10))):
                     eff_me_damp = 1e-4
                 if eff_me_damp > 0.0:
                     zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
@@ -4623,13 +4725,32 @@ class HybridStateEstimator:
                     A_scaled = A_pu.copy()
                     A_scaled.data = A_pu.data * col_scale[A_pu.indices]
                     rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
-                    dx_scaled, _ = aat_solver.solve(
-                        A_scaled,
-                        rhs_scaled,
-                        return_factor_diag=False,
-                        damping=eff_me_damp,
-                        auto_scale=False,
-                    )
+                    if pinned_cols_me.size > 0:
+                        dx_scaled, ok_pin_me = solve_box_pinned_normal_equations(
+                            A_scaled,
+                            None,
+                            rhs_scaled,
+                            pinned_cols_me,
+                            damping=eff_me_damp,
+                            solver_cache=me_pin_solver_cache,
+                            auto_scale=False,
+                        )
+                        if not ok_pin_me:
+                            dx_scaled, _ = aat_solver.solve(
+                                A_scaled,
+                                rhs_scaled,
+                                return_factor_diag=False,
+                                damping=eff_me_damp,
+                                auto_scale=False,
+                            )
+                    else:
+                        dx_scaled, _ = aat_solver.solve(
+                            A_scaled,
+                            rhs_scaled,
+                            return_factor_diag=False,
+                            damping=eff_me_damp,
+                            auto_scale=False,
+                        )
                     dx_pu = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
                     if bool(np.any(weak_th_mask & (~zero_mask_me))):
                         wth = weak_th_mask & (~zero_mask_me)
@@ -4638,12 +4759,30 @@ class HybridStateEstimator:
                         rhs_vec = rhs_vec.copy()
                         rhs_vec[wth] *= sh_w
                 else:
-                    dx_raw, _ = aat_solver.solve(
-                        A_pu,
-                        rhs_pu,
-                        return_factor_diag=False,
-                        damping=0.0,
-                    )
+                    if pinned_cols_me.size > 0:
+                        dx_raw, ok_pin_me = solve_box_pinned_normal_equations(
+                            A_pu,
+                            None,
+                            rhs_pu,
+                            pinned_cols_me,
+                            damping=0.0,
+                            solver_cache=me_pin_solver_cache,
+                            auto_scale=False,
+                        )
+                        if not ok_pin_me:
+                            dx_raw, _ = aat_solver.solve(
+                                A_pu,
+                                rhs_pu,
+                                return_factor_diag=False,
+                                damping=1.0e-8,
+                            )
+                    else:
+                        dx_raw, _ = aat_solver.solve(
+                            A_pu,
+                            rhs_pu,
+                            return_factor_diag=False,
+                            damping=0.0,
+                        )
                     dx_pu = np.asarray(dx_raw, dtype=np.float64)
                     if dx_pu.size and bool(np.any(weak_th_mask)):
                         dx_pu = dx_pu.copy()
@@ -4771,6 +4910,8 @@ class HybridStateEstimator:
         cycle_slow_streak = 0
         healthy_fullstep_streak = 0
         me_aa = AndersonAccelerator(m=5)
+        me_tr_ctrl = NielsenTrustRegionController()
+        me_pin_solver_cache: Dict = {}
         curvature_damping_active = force_lm_damping > 0.0
         tried_undamped_escape = False
         undamped_escape_cycles = 0
@@ -4829,6 +4970,7 @@ class HybridStateEstimator:
             singular_wall_floor = 0.0
             healthy_fullstep_streak = 0
             me_aa.reset()
+            me_tr_ctrl.reset()
             curvature_damping_active = False
             backtrack_streak = 0
             fullstep_osc_streak = 0
@@ -5015,21 +5157,42 @@ class HybridStateEstimator:
             at_box_hi = np.isfinite(me_box_hi) & (x >= me_box_hi - box_tol_me)
             active_box_pin = np.zeros(n_me_state, dtype=bool)
             if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
-                for _bp_pass in range(2):
-                    new_bp = (~active_box_pin) & ((at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0)))
-                    if not bool(np.any(new_bp)):
-                        break
-                    active_box_pin |= new_bp
-                    if int(np.count_nonzero(active_box_pin)) >= n_me_state:
-                        break
-                    try:
-                        dx_bp, _, _ = _solve_me_step(H, residual, step_damping, pinned_mask=active_box_pin)
-                        if dx_bp is not None and dx_bp.size == n_me_state and np.all(np.isfinite(dx_bp)):
-                            dx = dx_bp
-                        else:
+                raw_bp_mask = (at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0))
+                n_raw_bp = int(np.count_nonzero(raw_bp_mask))
+                raw_scaled_step = float(np.max(np.abs(dx) / me_fixed_scale)) if dx.size else 0.0
+                is_mid_bdr_fast = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
+                # 大网仅在局部细化/阻尼受阻且贴边集规模可控时启用积极集约化重解，避免早期大步长迭代反复冷启动 PARDISO 符号分析
+                allow_bp_resolve = (
+                    n_raw_bp > 0
+                    and n_raw_bp < n_me_state
+                    and (
+                        n_me_state < 4000
+                        or (
+                            n_raw_bp <= max(64, int(0.05 * n_me_state))
+                            and (
+                                (not is_mid_bdr_fast and (raw_scaled_step < 0.5 or step_damping > 0.0 or backtrack_streak >= 1))
+                                or (is_mid_bdr_fast and (raw_scaled_step < 0.05 or backtrack_streak >= 2))
+                            )
+                        )
+                    )
+                )
+                if allow_bp_resolve:
+                    max_bp_passes = 1 if n_me_state >= 4000 else 2
+                    for _bp_pass in range(max_bp_passes):
+                        new_bp = (~active_box_pin) & ((at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0)))
+                        if not bool(np.any(new_bp)):
                             break
-                    except Exception:
-                        break
+                        active_box_pin |= new_bp
+                        if int(np.count_nonzero(active_box_pin)) >= n_me_state:
+                            break
+                        try:
+                            dx_bp, _, _ = _solve_me_step(H, residual, step_damping, pinned_mask=active_box_pin)
+                            if dx_bp is not None and dx_bp.size == n_me_state and np.all(np.isfinite(dx_bp)):
+                                dx = dx_bp
+                            else:
+                                break
+                        except Exception:
+                            break
             eff_dx = dx
             eff_rhs = rhs
             if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
@@ -5048,11 +5211,20 @@ class HybridStateEstimator:
                 if eff_dx.size
                 else 0.0
             )
-            kkt_inf = (
-                float(np.max(np.abs(eff_rhs) / (np.maximum(diag_g, 1e-12) * me_fixed_scale)))
-                if (eff_rhs is not None and diag_g is not None and eff_rhs.size > 0)
-                else np.inf
-            )
+            if rhs is not None and diag_g is not None and rhs.size > 0:
+                _, kkt_inf = projected_box_kkt_residual(
+                    x,
+                    rhs,
+                    diag_g,
+                    np.arange(n_me_state, dtype=np.intp),
+                    me_box_lo,
+                    me_box_hi,
+                    margin=box_tol_me,
+                    state_scales=me_fixed_scale,
+                    diag_floor=1e-12,
+                )
+            else:
+                kkt_inf = np.inf
             pred_drop_me = (
                 float(np.dot(eff_rhs, eff_dx))
                 if (eff_rhs is not None and eff_rhs.size == eff_dx.size and np.all(np.isfinite(eff_dx)))
@@ -5429,6 +5601,7 @@ class HybridStateEstimator:
                 break
 
             obj_change = abs(previous_objective - objective)
+            pure_me_gn_drop = float(previous_objective - objective)
             dyn_aa_scale_me = np.maximum(me_fixed_scale, np.abs(x))
             dyn_aa_rel_me = float(np.max(np.abs(eff_dx) / dyn_aa_scale_me)) if eff_dx.size else 0.0
             # 满步 Anderson 二阶外推：打破紧零注入零空间与非零残差 [tol, 10*tol] 尾部线性慢爬
@@ -5544,84 +5717,27 @@ class HybridStateEstimator:
                 and prev_scaled_correction > max(self.tol, 1.0e-5)
                 and scaled_correction > (1.15 * damp_relax_factor_me) * prev_scaled_correction
             )
-            # 初始步长限幅步一次全额通过 (not ls_backtracked 且 step_scale == init_step_scale) 属于健康推进，
-            # 严禁误判为线搜索回溯并将 Marquardt 阻尼无辜推高至 100 锁死本构流形
-            if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
-                backtrack_streak = max(0, backtrack_streak - 1)
-                if step_scale >= 0.9 and not used_cross_zero_halving and objective < previous_objective and not dx_is_growing_me:
-                    healthy_fullstep_streak += 1
-                    # 连续健康满步收缩说明已脱离前期非凸回溯区，逐步解锁 min_cycle_damping（但严禁跌破奇异撞墙安全底线）
-                    if min_cycle_damping > singular_wall_floor and healthy_fullstep_streak >= 4:
-                        min_cycle_damping = max(singular_wall_floor, min_cycle_damping * 0.1)
-                        healthy_fullstep_streak = 0
-                        if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
-                            min_cycle_damping = 0.0
-                else:
-                    healthy_fullstep_streak = 0
+            if step_damping > 0.0:
+                me_gn_drop = pure_me_gn_drop
+                me_lm_drop = me_gn_drop
+                # 多能联合求解包含本构投影、Anderson 加速与水/热共模对齐等有利非线性降幅步：
+                # 将传入信赖域的实际降幅上界钳制至二阶模型预测值，防止有利超预期下降 (rho > 1.55)
+                # 被 NielsenTrustRegionController 对称映射 (2 - rho < 0.45) 误判为模型失配并反向锁高阻尼。
                 if (
-                    scaled_correction > max(self.tol, 1e-5)
-                    and scaled_correction >= 0.95 * prev_scaled_correction
-                    and obj_change <= 1e-4 * (abs(previous_objective) + 1.0)
+                    eff_rhs is not None
+                    and eff_dx is not None
+                    and eff_rhs.size == eff_dx.size
+                    and step_scale > 0.0
+                    and diag_g is not None
+                    and diag_g.size == eff_dx.size
                 ):
-                    fullstep_osc_streak += 1
-                    if fullstep_osc_streak >= 4:
-                        force_lm_damping = min(100.0, max(force_lm_damping * 5.0, 0.1))
-                        curvature_damping_active = True
-                        fullstep_osc_streak = 0
-                else:
-                    fullstep_osc_streak = 0
-                if force_lm_damping > 0.0:
-                    eff_damp_floor = max(min_cycle_damping, singular_wall_floor)
-                    if curvature_damping_active:
-                        if (
-                            (scaled_correction < prev_scaled_correction or damp_relax_factor_me > 1.05)
-                            and objective < previous_objective
-                        ):
-                            smooth_fullstep_streak += 1
-                        else:
-                            smooth_fullstep_streak = 0
-                        if dx_is_growing_me:
-                            # 步长超越阻尼放松倍率逆势超线性爆涨表明正逼近 Hessian 负特征值共振奇点：稳锁或预抬阻尼
-                            if (
-                                scaled_correction > (1.65 * damp_relax_factor_me) * prev_scaled_correction
-                                and scaled_correction > 1.0
-                            ):
-                                force_lm_damping = min(100.0, max(force_lm_damping * 1.5, eff_damp_floor, 1e-3))
-                                min_cycle_damping = min(1.0, max(min_cycle_damping, 0.5 * force_lm_damping))
-                        elif (
-                            scaled_correction < 0.98 * prev_scaled_correction
-                            or obj_change > 1e-3 * (abs(previous_objective) + 1.0)
-                            or smooth_fullstep_streak >= 3
-                        ):
-                            next_damp = force_lm_damping * 0.5
-                            smooth_fullstep_streak = 0
-                            if eff_damp_floor > 0.0 and next_damp < eff_damp_floor:
-                                force_lm_damping = eff_damp_floor
-                            else:
-                                force_lm_damping = next_damp
-                                damp_relaxed_flag = True
-                                if eff_damp_floor <= 0.0 and force_lm_damping < 1e-4:
-                                    force_lm_damping = 0.0
-                                    curvature_damping_active = False
-                    else:
-                        smooth_fullstep_streak = 0
-                        if not dx_is_growing_me:
-                            next_damp = force_lm_damping * 0.25
-                            if eff_damp_floor > 0.0 and next_damp < eff_damp_floor:
-                                force_lm_damping = eff_damp_floor
-                            else:
-                                force_lm_damping = next_damp
-                                damp_relaxed_flag = True
-                                if eff_damp_floor <= 0.0 and force_lm_damping < 1e-6:
-                                    force_lm_damping = 0.0
-            else:
-                fullstep_osc_streak = 0
-                smooth_fullstep_streak = 0
-                healthy_fullstep_streak = 0
-                backtrack_streak += 2
-                # 高权本构流形 (PIPE_LAW) Marquardt 过阻尼死锁解锁：
-                # 当高阻尼破坏了本构切平面比例致 step_scale 坍塌至 <1e-2 且目标几乎停滞时，
-                # 优先触发无阻尼切空间脱困而非盲目将阻尼锁定在 100.0
+                    a_me = float(step_scale)
+                    pred_me_lm = a_me * (2.0 - a_me) * float(np.dot(eff_rhs, eff_dx)) + a_me * a_me * float(step_damping) * float(
+                        np.dot(eff_dx * eff_dx, np.maximum(np.asarray(diag_g, dtype=np.float64), 1e-12))
+                    )
+                    if np.isfinite(pred_me_lm) and pred_me_lm > 0.0 and me_gn_drop > pred_me_lm:
+                        me_lm_drop = pred_me_lm
+                # 高权本构流形 (PIPE_LAW) Marquardt 过阻尼死锁优先切空间脱困
                 if (
                     step_damping >= 100.0
                     and step_scale < 1e-2
@@ -5632,19 +5748,83 @@ class HybridStateEstimator:
                 ):
                     force_lm_damping = 0.0
                     min_cycle_damping = 0.0
+                    me_tr_ctrl.reset()
                     curvature_damping_active = False
                     tried_undamped_escape = True
                     backtrack_streak = 0
-                elif backtrack_streak >= 4 or step_scale < 1e-2:
-                    if damp_relaxed_flag:
-                        damp_cycle_count += 1
-                        damp_relaxed_flag = False
-                        if damp_cycle_count >= 2:
-                            # 阻尼放松后反复撞回溯形成周期震荡，锁住温和防跌零下限(1e-3)防止跌零撞墙且不截断有效热网推进区间
-                            min_cycle_damping = min(1.0, max(min_cycle_damping, 1e-3))
-                    force_lm_damping = min(100.0, max(force_lm_damping * 10.0, max(1e-2, min_cycle_damping, singular_wall_floor)))
-                    curvature_damping_active = True
-                    backtrack_streak = 0
+                else:
+                    eff_damp_floor = max(min_cycle_damping, singular_wall_floor)
+                    force_lm_damping, _rho_me = me_tr_ctrl.update(
+                        step_damping,
+                        eff_rhs,
+                        eff_dx,
+                        me_lm_drop,
+                        step_scale,
+                        current_obj=objective,
+                        half_obj=False,
+                        diag_reg=diag_g,
+                        min_damping=eff_damp_floor,
+                        max_damping=100.0,
+                        zero_cutoff=1e-4 if curvature_damping_active else 1e-6,
+                        dx_growing=dx_is_growing_me,
+                        cliff_step=1e-2,
+                        cliff_bump=10.0,
+                        rel_step_norm=scaled_correction,
+                    )
+                    if force_lm_damping <= 0.0:
+                        curvature_damping_active = False
+                        backtrack_streak = 0
+                    elif step_scale >= 0.9 and not used_cross_zero_halving and objective < previous_objective and not dx_is_growing_me:
+                        healthy_fullstep_streak += 1
+                        if min_cycle_damping > singular_wall_floor and healthy_fullstep_streak >= 4:
+                            min_cycle_damping = max(singular_wall_floor, min_cycle_damping * 0.1)
+                            healthy_fullstep_streak = 0
+                            if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
+                                min_cycle_damping = 0.0
+                    else:
+                        healthy_fullstep_streak = 0
+                    if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
+                        backtrack_streak = max(0, backtrack_streak - 1)
+                        if (
+                            scaled_correction > max(self.tol, 1e-5)
+                            and scaled_correction >= 0.95 * prev_scaled_correction
+                            and obj_change <= 1e-4 * (abs(previous_objective) + 1.0)
+                        ):
+                            fullstep_osc_streak += 1
+                            if fullstep_osc_streak >= 4:
+                                force_lm_damping = min(100.0, max(force_lm_damping * 5.0, 0.1))
+                                curvature_damping_active = True
+                                fullstep_osc_streak = 0
+                        else:
+                            fullstep_osc_streak = 0
+                    else:
+                        backtrack_streak += 2
+                        fullstep_osc_streak = 0
+            else:
+                if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
+                    backtrack_streak = max(0, backtrack_streak - 1)
+                    if (
+                        scaled_correction > max(self.tol, 1e-5)
+                        and scaled_correction >= 0.95 * prev_scaled_correction
+                        and obj_change <= 1e-4 * (abs(previous_objective) + 1.0)
+                    ):
+                        fullstep_osc_streak += 1
+                        if fullstep_osc_streak >= 4:
+                            force_lm_damping = 0.1
+                            me_tr_ctrl.notify_damping_activated(force_lm_damping, objective)
+                            curvature_damping_active = True
+                            fullstep_osc_streak = 0
+                    else:
+                        fullstep_osc_streak = 0
+                else:
+                    fullstep_osc_streak = 0
+                    healthy_fullstep_streak = 0
+                    backtrack_streak += 2
+                    if backtrack_streak >= 4 or step_scale < 1e-2:
+                        force_lm_damping = min(100.0, max(1e-2, min_cycle_damping, singular_wall_floor))
+                        me_tr_ctrl.notify_damping_activated(force_lm_damping, objective)
+                        curvature_damping_active = True
+                        backtrack_streak = 0
             prev_scaled_correction = scaled_correction
             prev_step_damping = float(step_damping)
 
@@ -7721,6 +7901,12 @@ class HybridStateEstimator:
             return False
 
         me_micro_stall_streak = 0
+        me_scale_profile = SEScaleProfile.for_problem(
+            int(self.multi_energy_state_count), int(rows.size), multi_solve=True
+        )
+        me_fast_screen_used = False
+        me_need_final_full_verify = False
+        me_global_row_thr = np.full(int(self.multi_energy_measurement_count), np.nan, dtype=np.float64)
         try:
             while len(removed) < burst_remove_limit:
                 me_round_idx += 1
@@ -7732,7 +7918,97 @@ class HybridStateEstimator:
                             and (bool(getattr(result, "_iter_capped", False)) or me_round_idx >= 2)
                         )
                     )
-                    bad_items, normalized = self.identify_bad_data(result, threshold)
+                    me_fast_hit_ok = False
+                    # 大网多能中间收敛轮快速精准筛查（免费严格下界 + CHOLMOD/PARDISO 标幺因子多右端精确回代，免全量选元求逆）
+                    prev_me_thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
+                    prev_me_row_thr = None
+                    if rows.size > 0:
+                        cand_g_thr = me_global_row_thr[rows]
+                        if np.all(np.isfinite(cand_g_thr)) and np.all(cand_g_thr > 0.0):
+                            prev_me_row_thr = cand_g_thr
+                    cached_me_pair = getattr(self, "_last_estimate_cholmod_factor", None)
+                    cached_me_fac = (
+                        cached_me_pair[1]
+                        if (isinstance(cached_me_pair, tuple) and len(cached_me_pair) == 2 and cached_me_pair[0] == id(result))
+                        else None
+                    )
+                    if (
+                        me_scale_profile.fast_init_screen_enabled
+                        and me_round_idx >= 2
+                        and not me_need_final_full_verify
+                        and result.converged
+                        and result.H is not None
+                        and result.residual is not None
+                        and cached_me_fac is not None
+                        and prev_me_row_thr is not None
+                        and int(result.H.shape[0]) == int(rows.size)
+                    ):
+                        try:
+                            st_sc_me = getattr(result, "_state_base_scales", None)
+                            if st_sc_me is not None and np.asarray(st_sc_me).size == int(result.H.shape[1]):
+                                H_pu_me_fs = result.H.tocsr(copy=True)
+                                if H_pu_me_fs.nnz > 0:
+                                    H_pu_me_fs.data *= np.asarray(st_sc_me, dtype=np.float64)[H_pu_me_fs.indices]
+                                cur_w_fs = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                                fs_st_m, fs_r_m, fs_n_m = screen_initial_bad_data_fast(
+                                    result.residual,
+                                    H_pu_me_fs,
+                                    cur_w_fs,
+                                    me_is_pseudo[rows],
+                                    cached_me_fac,
+                                    float(threshold),
+                                    max_candidates=int(me_scale_profile.screen_primary_cap),
+                                    row_thresholds=prev_me_row_thr,
+                                )
+                                if fs_st_m == "fast_clean":
+                                    bad_items = []
+                                    normalized = np.zeros(int(rows.size), dtype=np.float64)
+                                    me_fast_hit_ok = True
+                                    # 若沿用的上一轮行门限曾因多坏数据自适应放宽，则退出前必经 1 次全量自适应门限复核防漏检
+                                    me_thr_relaxed = bool(
+                                        np.any(prev_me_row_thr[~me_is_pseudo[rows]] > float(threshold) * (1.0 + 1e-6))
+                                    )
+                                    me_fast_screen_used = me_thr_relaxed
+                                elif fs_st_m == "candidates" and fs_r_m is not None and fs_r_m.size > 0:
+                                    normalized = np.zeros(int(rows.size), dtype=np.float64)
+                                    normalized[fs_r_m] = fs_n_m
+                                    tbl_me_fs = getattr(self, "_multi_energy_measurement_table", None)
+                                    bad_items = []
+                                    for lp_i, rn_v in zip(fs_r_m.tolist(), fs_n_m.tolist()):
+                                        lp_int = int(lp_i)
+                                        gr_int = int(rows[lp_int])
+                                        m_obj_m = (
+                                            measurement_from_table_row(tbl_me_fs, gr_int)
+                                            if (tbl_me_fs is not None and gr_int < int(tbl_me_fs.idx.size))
+                                            else self.multi_energy_measurements[gr_int]
+                                        )
+                                        bad_items.append(
+                                            BadDataItem(
+                                                measurement=m_obj_m,
+                                                residual=float(result.residual[lp_int]),
+                                                normalized_residual=float(rn_v),
+                                                estimated_value=float(result.z_est[lp_int]) if result.z_est is not None else float("nan"),
+                                                measured_value=float(self._multi_energy_z[gr_int]),
+                                                row_pos=lp_int,
+                                            )
+                                        )
+                                    self._last_adaptive_bad_threshold = (id(result), float(prev_me_thr_pair[1]), prev_me_row_thr)
+                                    me_fast_hit_ok = True
+                                    me_fast_screen_used = True
+                        except Exception:
+                            me_fast_hit_ok = False
+                    if not me_fast_hit_ok:
+                        bad_items, normalized = self.identify_bad_data(result, threshold)
+                        me_fast_screen_used = False
+                        me_need_final_full_verify = False
+                        cur_thr_p = getattr(self, "_last_adaptive_bad_threshold", None)
+                        if (
+                            isinstance(cur_thr_p, tuple)
+                            and len(cur_thr_p) == 3
+                            and cur_thr_p[2] is not None
+                            and int(cur_thr_p[2].size) == int(rows.size)
+                        ):
+                            me_global_row_thr[rows] = np.asarray(cur_thr_p[2], dtype=np.float64)
                     cur_w = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                     cur_act = np.ones(rows.size, dtype=bool)
                     col_degrees = (
@@ -7740,14 +8016,15 @@ class HybridStateEstimator:
                         if result.H is not None
                         else None
                     )
-                    # 横截拟阵基保持：随动态雅可比（迎风流向与混合恢复掩码切换）同步刷新当前 H 的真实结构秩基准
-                    if result.H is not None and int(self.multi_energy_state_count) < 500_000:
-                        act_me_base = np.flatnonzero(cur_w > 0.0)
-                        H_me_csr = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
-                        cur_me_struct_rank = int(sparse_structural_rank(H_me_csr[act_me_base])) if act_me_base.size else 0
+                    cur_me_struct_rank = None
                     local_to_item = {int(it.row_pos): it for it in bad_items}
                     need_identify = False
                 if not bad_items:
+                    if me_fast_screen_used:
+                        me_fast_screen_used = False
+                        me_need_final_full_verify = True
+                        need_identify = True
+                        continue
                     if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
                         me_rescue_rounds += 1
                         continue
@@ -8119,11 +8396,15 @@ class HybridStateEstimator:
                         continue
                     break
 
-                # 横截拟阵基保持批量满秩前置筛选：单次 O(nnz) 最大匹配精准剔除临界桥测点与临界对冲突，杜绝 10 级盲目前缀折半
+                # 横截拟阵基保持批量满秩前置筛选：按需惰性计算基线结构秩，免去无冲突轮次全图二分匹配
                 trial_locals = list(safe_locals)
                 if result.H is not None and int(self.multi_energy_state_count) < 500_000 and trial_locals:
                     cur_w = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                     cur_act_m = np.ones(rows.size, dtype=bool)
+                    if cur_me_struct_rank is None:
+                        act_me_base = np.flatnonzero(cur_w > 0.0)
+                        H_me_csr = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+                        cur_me_struct_rank = int(sparse_structural_rank(H_me_csr[act_me_base])) if act_me_base.size else 0
                     rank_safe_pos, perm_crit_pos = filter_batch_preserving_structural_rank(
                         result.H,
                         cur_act_m,
@@ -8183,6 +8464,52 @@ class HybridStateEstimator:
                         )
                     warm_me_x0, warm_me_sanitized = _sanitize_me_warm_start(result.x)
                     use_warm = warm_me_x0 is not None
+                    # 受控尾段 Woodbury 一步热启动：收敛态小批量精删时先在标幺空间做 1 步精确 Woodbury 预测，仅目标严格改善时采纳
+                    if (
+                        use_warm
+                        and result.converged
+                        and not warm_me_sanitized
+                        and len(trial_locals) <= min(12, int(me_scale_profile.woodbury_max_rank))
+                        and result.H is not None
+                        and result.residual is not None
+                    ):
+                        wb_me_pair = getattr(self, "_last_estimate_cholmod_factor", None)
+                        wb_me_fac = (
+                            wb_me_pair[1]
+                            if (isinstance(wb_me_pair, tuple) and len(wb_me_pair) == 2 and wb_me_pair[0] == id(result))
+                            else None
+                        )
+                        wb_me_sc = getattr(result, "_state_base_scales", None)
+                        if wb_me_fac is not None and wb_me_sc is not None and np.asarray(wb_me_sc).size == int(result.H.shape[1]):
+                            try:
+                                wb_me_sc_a = np.asarray(wb_me_sc, dtype=np.float64)
+                                H_pu_me_wb = result.H.tocsr(copy=True)
+                                if H_pu_me_wb.nnz > 0:
+                                    H_pu_me_wb.data *= wb_me_sc_a[H_pu_me_wb.indices]
+                                cur_w_wb = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                                t_w_wb = cur_w_wb.copy()
+                                t_w_wb[trial_locals] = 0.0
+                                rhs_pu_me_wb = np.asarray(H_pu_me_wb.T @ (t_w_wb * result.residual), dtype=np.float64).ravel()
+                                dx_pu_me_wb, _ = solve_woodbury_after_row_removal(
+                                    wb_me_fac,
+                                    H_pu_me_wb,
+                                    cur_w_wb,
+                                    trial_locals,
+                                    rhs_pu_me_wb,
+                                )
+                                if dx_pu_me_wb is not None and dx_pu_me_wb.size == warm_me_x0.size and np.all(np.isfinite(dx_pu_me_wb)):
+                                    cand_wb_me = self._apply_multi_energy_state_bounds(
+                                        warm_me_x0 + dx_pu_me_wb * wb_me_sc_a, ref_x=warm_me_x0
+                                    )
+                                    z_wb_me = self._evaluate_multi_energy(cand_wb_me)[trial_rows]
+                                    r_wb_me = self._multi_energy_measurement_residual(z_wb_me, measurement_rows=trial_rows)
+                                    w_tr_wb = np.asarray(self._multi_energy_weight[trial_rows], dtype=np.float64)
+                                    obj_wb_me = float(np.dot(w_tr_wb, r_wb_me * r_wb_me))
+                                    obj_pre_me = float(np.dot(t_w_wb, result.residual * result.residual))
+                                    if np.isfinite(obj_wb_me) and obj_wb_me < obj_pre_me:
+                                        warm_me_x0 = cand_wb_me
+                            except Exception:
+                                pass
                     hint_damp = (
                         0.0
                         if (not use_warm or warm_me_sanitized)
@@ -13400,24 +13727,32 @@ class HybridStateEstimator:
         delegate = self._delegate()
         if delegate is not None:
             return int(getattr(delegate, "targeted_observability_pseudo_count", 0))
+        max_add = resolve_effective_pseudo_cap(
+            int(getattr(self, "targeted_pseudo_measurement_max", 0)),
+            int(getattr(self, "n_state", 0)),
+            explicit_override=bool(getattr(self.params, "_explicit_pseudo_max", False)),
+        )
         fast_observability = self._fast_active_observability_certificate()
         if fast_observability is not None:
             self._initial_observability_cache = fast_observability
             return 0
         observability = self.observability_analysis()
-        if observability.observable:
+        if observability.observable or max_add <= 0:
             self._initial_observability_cache = observability
             return 0
 
         total_added = 0
-        # 优先按零空间弱方向分批精准定向补盲（消除辐射叶节点等局部缺秩而不引入数百条多余伪量测）
+        # 优先按零空间弱方向分批精准定向补盲（严守 resolve_effective_pseudo_cap 配置上限）
         for _round in range(12):
+            remaining_budget = max_add - total_added
+            if remaining_budget <= 0:
+                break
             self._observability_pseudo_candidate_cache = None
             candidates = self._observability_pseudo_candidate_measurements()
             if not candidates:
                 break
             deficiency = max(1, int(getattr(observability, "deficiency", 1) or 1))
-            batch_limit = max(4, min(64, 2 * deficiency))
+            batch_limit = min(remaining_budget, max(4, min(64, 2 * deficiency)))
             picked = self._select_weak_direction_pseudo_candidates(observability, candidates, batch_limit)
             if not picked:
                 break
@@ -13425,6 +13760,8 @@ class HybridStateEstimator:
             next_idx = self._next_measurement_idx()
             selected = []
             for candidate in picked:
+                if len(selected) >= remaining_budget:
+                    break
                 device_type_code = int(getattr(candidate, "device_type_code", 0))
                 meas_type_code = int(getattr(candidate, "meas_type_code", 0))
                 device_pos = int(getattr(candidate, "device_pos", -1))
@@ -13458,14 +13795,17 @@ class HybridStateEstimator:
                 self._initial_observability_cache = observability
                 return total_added
 
-        # 若多轮定向补盲后仍未满秩且尚有剩余候选，全量补齐兜底
-        if not observability.observable:
+        # 若多轮定向补盲后仍未满秩且尚有剩余预算与候选，在预算上限内补齐兜底
+        remaining_budget = max_add - total_added
+        if not observability.observable and remaining_budget > 0:
             self._observability_pseudo_candidate_cache = None
             candidates = self._observability_pseudo_candidate_measurements()
             existing_keys = set(self._active_measurement_keys())
             next_idx = self._next_measurement_idx()
             selected = []
             for candidate in candidates:
+                if len(selected) >= remaining_budget:
+                    break
                 device_type_code = int(getattr(candidate, "device_type_code", 0))
                 meas_type_code = int(getattr(candidate, "meas_type_code", 0))
                 device_pos = int(getattr(candidate, "device_pos", -1))

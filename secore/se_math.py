@@ -9734,28 +9734,51 @@ def projected_box_kkt_residual(
     rhs: np.ndarray,
     diag_g: np.ndarray,
     v_cols: np.ndarray,
-    v_min: float,
-    v_max: float,
+    v_min,
+    v_max,
     *,
     core_cols: Optional[np.ndarray] = None,
-    margin: float = 1e-4,
+    margin=1e-4,
+    state_scales: Optional[np.ndarray] = None,
+    diag_floor: float = 1.0,
 ) -> Tuple[float, float]:
     """计算带盒约束非线性最小二乘的归一化投影 KKT 一阶最优性残差。
 
-    扣除已紧贴电压下界/上界且梯度继续指向可行域外侧的活跃不等式约束分量后，
-    按 ``|rhs_i| / max(diag_g_i, 1.0)`` 返回 ``(core_kkt, all_kkt)``。
+    扣除已紧贴下界/上界且梯度继续指向可行域外侧的活跃不等式约束分量后，
+    按 ``|rhs_i| / (max(diag_g_i, diag_floor) * scale_i)`` 返回 ``(core_kkt, all_kkt)``。
+    支持标量边界（如电侧统一电压界）或逐列异构边界数组（如流体/多能全状态盒约束）。
     """
     if rhs.size == 0 or diag_g.size != rhs.size or x.size != rhs.size:
         return np.inf, np.inf
     eff_rhs = np.asarray(rhs, dtype=np.float64).copy()
-    if v_cols.size > 0:
-        vc = np.asarray(v_cols, dtype=np.intp)
+    vc = np.asarray(v_cols, dtype=np.intp)
+    if vc.size > 0:
         xv = x[vc]
         rv = eff_rhs[vc]
-        pin = ((xv <= float(v_min) + margin) & (rv < 0.0)) | ((xv >= float(v_max) - margin) & (rv > 0.0))
+        lo_arr = np.asarray(v_min, dtype=np.float64)
+        hi_arr = np.asarray(v_max, dtype=np.float64)
+        if lo_arr.ndim > 0 and lo_arr.size == x.size and vc.size != x.size:
+            lo_v = lo_arr[vc]
+        else:
+            lo_v = lo_arr
+        if hi_arr.ndim > 0 and hi_arr.size == x.size and vc.size != x.size:
+            hi_v = hi_arr[vc]
+        else:
+            hi_v = hi_arr
+        m_arr = np.asarray(margin, dtype=np.float64)
+        if m_arr.ndim > 0 and m_arr.size == x.size and vc.size != x.size:
+            m_v = m_arr[vc]
+        else:
+            m_v = m_arr
+        pin = (np.isfinite(lo_v) & (xv <= lo_v + m_v) & (rv < 0.0)) | (
+            np.isfinite(hi_v) & (xv >= hi_v - m_v) & (rv > 0.0)
+        )
         if np.any(pin):
             eff_rhs[vc[pin]] = 0.0
-    scaled = np.abs(eff_rhs) / np.maximum(np.asarray(diag_g, dtype=np.float64), 1.0)
+    denom = np.maximum(np.asarray(diag_g, dtype=np.float64), float(diag_floor))
+    if state_scales is not None and np.asarray(state_scales).size == rhs.size:
+        denom = denom * np.maximum(np.asarray(state_scales, dtype=np.float64), 1.0e-12)
+    scaled = np.abs(eff_rhs) / denom
     all_kkt = float(np.max(scaled)) if scaled.size else 0.0
     if core_cols is not None and core_cols.size > 0:
         core_kkt = float(np.max(scaled[np.asarray(core_cols, dtype=np.intp)]))
