@@ -1812,6 +1812,24 @@ class CholmodAAtNormalEquationPlan:
         return self.rhs.copy() if copy_rhs else self.rhs
 
 
+def is_aat_normal_solver_available() -> bool:
+    """返回 A·A^T 稀疏正规方程快速求解器是否可用（CHOLMOD 或 MKL PARDISO 任一可用即可启用）。"""
+    pref = get_linear_solver_preference()
+    if pref == "scipy":
+        return False
+    has_pardiso = bool(
+        is_mkl_pardiso_available()
+        and MKLPardisoFactor is not None
+        and build_upper_csr_from_aat is not None
+    )
+    has_cholmod = bool(CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+    if pref == "pardiso":
+        return has_pardiso
+    if pref == "cholmod":
+        return has_cholmod
+    return has_cholmod or has_pardiso
+
+
 class CholmodAAtNormalEquationSolver:
     """正规方程稀疏正定求解器：中大规模优先使用多线程 MKL PARDISO，小规模或无 MKL 自动回退 CHOLMOD ``A A.T`` / SciPy。"""
 
@@ -1858,13 +1876,22 @@ class CholmodAAtNormalEquationSolver:
             return False
         if pref == "pardiso":
             return bool(is_mkl_pardiso_available())
-        # auto 模式：极小稀疏网（ns < 3000 且 avg_nnz < 10.5）CHOLMOD AMD 更轻快；
-        # 中大规模网络（含高盲区导致 avg_nnz 下降的 1k~100k 节点 AC/Hybrid/Fluid）启用多线程 MKL PARDISO
+        has_cholmod = (
+            not self._cholmod_disabled
+            and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+        )
+        # auto 模式：CHOLMOD 可用时，极小稀疏网（ns < 3000 且 avg_nnz < 10.5）优先 CHOLMOD AMD；
+        # 若环境未安装 CHOLMOD（仅 MKL PARDISO 可用），则中等规模（ns >= 128）即可启用多线程 MKL PARDISO，
+        # 避免因缺少 scikit-sparse 而被迫退化至慢速 SuperLU。
         ns = int(n_state)
-        if ns < _PARDISO_MIN_STATE_COUNT:
-            return False
-        if nnz_a > 0 and ns < 3000 and (float(nnz_a) / float(ns)) < 10.5:
-            return False
+        if has_cholmod:
+            if ns < _PARDISO_MIN_STATE_COUNT:
+                return False
+            if nnz_a > 0 and ns < 3000 and (float(nnz_a) / float(ns)) < 10.5:
+                return False
+        else:
+            if ns < 128:
+                return False
         if not is_mkl_pardiso_available():
             return False
         # 星型枢纽等存在超大度稠密列（如单行注入关联数百节点）时，显式展开上三角 CSR A·A^T 会产生 O(sum(c_j^2))
@@ -2009,40 +2036,75 @@ class CholmodAAtNormalEquationSolver:
         damping: float = 0.0,
         allow_slow_fallback: bool = True,
         auto_scale: bool = True,
+        constraint_col_mask: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if not is_sparse_matrix(A):
             raise TypeError("CholmodAAtNormalEquationSolver requires a sparse weighted transpose matrix")
         A_csc = A if getattr(A, "format", None) == "csc" else A.tocsc()
-        # 高异构权重（法方程对角元跨度 > 1e4）加阻尼时，自动切换尺度不变 Jacobi 列均衡 Marquardt 相对阻尼，
-        # 避免绝对阻尼 β·I 对高权枢纽节点形同虚设、对低权开关支路过度压制导致 200 步慢爬。
-        # 当调用方已显式完成约束感知阻尼度量列缩放（auto_scale=False）时严禁二次缩放，防止约分抵消约束感知阻尼度量。
+        # 高异构权重（法方程对角元跨度大）或存在高权等式约束行（如零注入）加阻尼时，
+        # 自动切换尺度不变（且可选约束感知）的 Jacobi 列均衡 Marquardt 相对阻尼，
+        # 避免高权等式行把阻尼对角放大数个数量级锁死切向步长，或对低权自由度过度压制导致慢爬。
+        # 当调用方已显式完成约束感知阻尼度量列缩放（auto_scale=False）时严禁二次缩放，防止约分抵消。
         col_scale = None
         rhs_solve = rhs
         A_solve = A_csc
         self._last_factor_scaled = False
         self._last_unscaled_diag = None
         if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
+            n_st = int(A_csc.shape[0])
             diag_g = np.bincount(
                 A_csc.indices,
                 weights=A_csc.data * A_csc.data,
-                minlength=int(A_csc.shape[0]),
+                minlength=n_st,
             )
+            diag_metric = diag_g
+            use_constraint_aware = False
+            if (
+                constraint_col_mask is not None
+                and int(A_csc.shape[1]) > 0
+                and np.asarray(constraint_col_mask).size == int(A_csc.shape[1])
+            ):
+                cm = np.asarray(constraint_col_mask, dtype=bool).ravel()
+                if np.any(cm) and not np.all(cm):
+                    col_of = np.repeat(np.arange(A_csc.shape[1], dtype=np.int64), np.diff(A_csc.indptr))
+                    keep_m = ~cm[col_of]
+                    if np.any(keep_m):
+                        diag_m = np.bincount(
+                            A_csc.indices[keep_m],
+                            weights=A_csc.data[keep_m] * A_csc.data[keep_m],
+                            minlength=n_st,
+                        )
+                        diag_metric = np.maximum(diag_m, 1.0e-8 * diag_g)
+                        # 当高权约束行显著抬高了正规方程对角元（约束刚度远超真实量测曲率）时激活约束感知阻尼
+                        ratio_c = diag_g / np.maximum(diag_metric, 1.0e-12)
+                        if float(np.max(ratio_c)) > 1.0e3:
+                            use_constraint_aware = True
             nz_diag = diag_g[diag_g > 1e-12]
             diag_ratio = (float(nz_diag.max()) / float(nz_diag.min())) if nz_diag.size >= 2 else 1.0
-            # 仅在真正极端异构权重（对角元跨度 > 5e7）或重阻尼慢爬（跨度 > 5e5 且 damping >= 0.5）时
-            # 切入 Jacobi 列均衡 Marquardt，并交由 CHOLMOD 稳定执行，避免与 PARDISO 未缩放句柄并发占内存或跨尺度污染
-            if diag_ratio > 5e7 or (diag_ratio > 5e5 and float(damping) >= 0.5):
-                col_scale = 1.0 / np.sqrt(np.maximum(diag_g, 1e-12))
+            # 仅在约束刚度主导对角元、真正极端异构权重（跨度 > 5e7）或重阻尼慢爬（跨度 > 5e5 且 damping >= 0.5）时
+            # 切入 Jacobi 列均衡 Marquardt；若 CHOLMOD 可用则交由 CHOLMOD 执行，避免与 PARDISO 未缩放句柄并发占内存
+            if use_constraint_aware or diag_ratio > 5e7 or (diag_ratio > 5e5 and float(damping) >= 0.5):
+                col_scale = 1.0 / np.sqrt(np.maximum(diag_metric, 1e-12))
                 A_sc = A_csc.copy()
                 A_sc.data = A_csc.data * col_scale[A_csc.indices]
                 A_solve = A_sc
                 rhs_solve = np.asarray(rhs, dtype=np.float64) * col_scale
                 self._last_factor_scaled = True
-                self._last_unscaled_diag = diag_g
+                self._last_unscaled_diag = diag_metric
         pref = get_linear_solver_preference()
-        if col_scale is None and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
+        has_cholmod_backend = (
+            pref != "scipy"
+            and not self._cholmod_disabled
+            and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+        )
+        can_pardiso_scaled = (col_scale is None) or (not has_cholmod_backend)
+        if can_pardiso_scaled and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
             try:
-                return self._solve_sparse_pardiso(A_solve, rhs_solve, damping=damping)
+                sol, diag = self._solve_sparse_pardiso(A_solve, rhs_solve, damping=damping)
+                if col_scale is not None:
+                    sol = np.asarray(sol, dtype=np.float64) * col_scale
+                    self._last_normal_operand = A_csc
+                return sol, diag
             except (TypeError, AttributeError):
                 self._reset_pardiso()
                 self._pardiso_disabled = True
@@ -2054,11 +2116,7 @@ class CholmodAAtNormalEquationSolver:
                 else:
                     self._reset_pardiso()
                     self._active_backend = None
-        if (
-            pref != "scipy"
-            and not self._cholmod_disabled
-            and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
-        ):
+        if has_cholmod_backend:
             try:
                 sol, diag = self._solve_sparse_cholmod_aat(A_solve, rhs_solve, damping=damping)
                 self._active_backend = "cholmod"
@@ -10646,6 +10704,128 @@ def check_residual_curvature_damping_stall(
 
     sig_all = max(1.0, robust_half_normal_scale(u_all))
     return bool(max_u_all >= float(snr_gate) * sig_all)
+
+
+def propagate_iqr_cleaned_voltage_prior(
+    n_nodes: int,
+    edge_i: np.ndarray,
+    edge_j: np.ndarray,
+    seed_nodes: np.ndarray,
+    seed_values: np.ndarray,
+    *,
+    default_values: Optional[np.ndarray] = None,
+    v_min: float = 0.70,
+    v_max: float = 1.30,
+    min_seeds: int = 2,
+) -> np.ndarray:
+    """基于 IQR 粗差免疫实测种子与 O(N+E) 向量化拓扑波前 BFS 构造电力网络盲区伪电压先验场。
+
+    仅在同一拓扑连通岛内由有效真实电压量测波前自然延拓至无实测盲母线，绝不跨岛污染独立无测岛。
+    在全网偏低（如 0.94 p.u.）或偏高（如 1.06 p.u.）的大面积缺测工况下，可显著消除硬填 1.0 p.u.
+    引入的系统性电压偏置。
+    """
+    n = int(n_nodes)
+    if n <= 0:
+        return np.empty(0, dtype=np.float64)
+    lo_safe = max(float(v_min), 0.50)
+    hi_safe = min(float(v_max), 1.50)
+    if hi_safe <= lo_safe + 1.0e-6:
+        lo_safe, hi_safe = 0.70, 1.30
+    if default_values is not None and np.asarray(default_values).size == n:
+        out = np.asarray(default_values, dtype=np.float64).copy()
+        bad_def = ~np.isfinite(out) | (out < lo_safe) | (out > hi_safe)
+        if np.any(bad_def):
+            out[bad_def] = 1.0
+    else:
+        out = np.ones(n, dtype=np.float64)
+
+    s_nodes = np.asarray(seed_nodes, dtype=np.int64).ravel()
+    s_vals = np.asarray(seed_values, dtype=np.float64).ravel()
+    if s_nodes.size == 0 or s_vals.size != s_nodes.size:
+        return np.clip(out, lo_safe, hi_safe)
+
+    valid_s = (
+        (s_nodes >= 0)
+        & (s_nodes < n)
+        & np.isfinite(s_vals)
+        & (s_vals >= lo_safe)
+        & (s_vals <= hi_safe)
+    )
+    if int(np.count_nonzero(valid_s)) < max(int(min_seeds), 1):
+        return np.clip(out, lo_safe, hi_safe)
+
+    sn = s_nodes[valid_s]
+    sv = s_vals[valid_s]
+    if sv.size >= 4:
+        q25, q50, q75 = np.percentile(sv, (25.0, 50.0, 75.0))
+        iqr = max(float(q75 - q25), 0.025 * max(abs(float(q50)), 1.0))
+        inlier = (sv >= max(lo_safe, float(q25) - 2.0 * iqr)) & (sv <= min(hi_safe, float(q75) + 2.0 * iqr))
+        if int(np.count_nonzero(inlier)) < 2:
+            return np.clip(out, lo_safe, hi_safe)
+        sn_in = sn[inlier]
+        sv_in = sv[inlier]
+    elif sv.size >= 2:
+        q50 = float(np.median(sv))
+        inlier = np.abs(sv - q50) <= 0.12
+        if int(np.count_nonzero(inlier)) < 2:
+            return np.clip(out, lo_safe, hi_safe)
+        sn_in = sn[inlier]
+        sv_in = sv[inlier]
+    else:
+        sn_in = sn
+        sv_in = sv
+
+    u_nodes, inv_n = np.unique(sn_in, return_inverse=True)
+    cnt_n = np.bincount(inv_n)
+    sum_n = np.bincount(inv_n, weights=sv_in)
+    known = np.zeros(n, dtype=bool)
+    out[u_nodes] = sum_n / np.maximum(cnt_n, 1)
+    known[u_nodes] = True
+    if bool(np.all(known)):
+        return np.clip(out, lo_safe, hi_safe)
+
+    ei = np.asarray(edge_i, dtype=np.int64).ravel()
+    ej = np.asarray(edge_j, dtype=np.int64).ravel()
+    if ei.size == 0 or ej.size != ei.size:
+        return np.clip(out, lo_safe, hi_safe)
+    ok_e = (ei >= 0) & (ei < n) & (ej >= 0) & (ej < n) & (ei != ej)
+    if not np.any(ok_e):
+        return np.clip(out, lo_safe, hi_safe)
+    ei_v = ei[ok_e]
+    ej_v = ej[ok_e]
+    adj_csr = SP_CSR_MATRIX(
+        (
+            np.ones(2 * ei_v.size, dtype=np.float64),
+            (np.concatenate((ei_v, ej_v)), np.concatenate((ej_v, ei_v))),
+        ),
+        shape=(n, n),
+    )
+    indptr = adj_csr.indptr
+    indices = adj_csr.indices
+    frontier = u_nodes
+    while frontier.size > 0:
+        deg = indptr[frontier + 1] - indptr[frontier]
+        tot_e = int(deg.sum())
+        if tot_e == 0:
+            break
+        src_rep = np.repeat(frontier, deg)
+        starts = indptr[frontier]
+        edge_off = np.arange(tot_e, dtype=np.int64) - np.repeat(np.cumsum(deg) - deg, deg) + np.repeat(starts, deg)
+        dst_all = indices[edge_off]
+        unk_m = ~known[dst_all]
+        if not np.any(unk_m):
+            break
+        dst_u = dst_all[unk_m]
+        val_u = out[src_rep[unk_m]]
+        next_f, inv_u = np.unique(dst_u, return_inverse=True)
+        cnt_u = np.bincount(inv_u)
+        sum_u = np.bincount(inv_u, weights=val_u)
+        out[next_f] = sum_u / np.maximum(cnt_u, 1)
+        known[next_f] = True
+        frontier = next_f
+
+    return np.clip(out, lo_safe, hi_safe)
+
 
 
 

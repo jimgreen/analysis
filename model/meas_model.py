@@ -731,9 +731,10 @@ def normalize_pseudo_measurement_arrays(
     weight_v: float,
     weight_pq: float,
     preserve_explicit_pq_weight: bool = False,
+    preserve_valid_v_prior: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """统一规范不可观测区域伪量测的值与权重：
-    - 电压类伪量测：值统一为 1.0，权重统一为 weight_v（默认 0.1）；
+    - 电压类伪量测：默认统一为 1.0；当 preserve_valid_v_prior=True 时保留处于合理物理窗 [0.50, 1.50] 的拓扑传播先验，越界/非有限回退 1.0；权重统一为 weight_v（默认 0.1）；
     - 有功/无功类伪量测：值统一为 0.0，权重默认使用 weight_pq（默认 0.01）。
     """
     codes = np.asarray(meas_type_code, dtype=np.int16)
@@ -743,7 +744,15 @@ def normalize_pseudo_measurement_arrays(
         return out_values, out_weights
     v_mask = np.isin(codes, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
     if np.any(v_mask):
-        out_values[v_mask] = 1.0
+        if preserve_valid_v_prior:
+            v_cur = out_values[v_mask]
+            bad_v = (~np.isfinite(v_cur)) | (v_cur < 0.50) | (v_cur > 1.50)
+            if np.any(bad_v):
+                v_cur = v_cur.copy()
+                v_cur[bad_v] = 1.0
+                out_values[v_mask] = v_cur
+        else:
+            out_values[v_mask] = 1.0
         out_weights[v_mask] = float(weight_v)
     pq_mask = np.isin(codes, POWER_PSEUDO_MEAS_TYPE_CODES)
     if np.any(pq_mask):

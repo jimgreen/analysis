@@ -225,11 +225,13 @@ from secore.se_math import (
     compute_robust_outlier_norm_floor,
     compute_schweppe_gm_weights,
     decorrelate_bad_data_candidates_one_step,
+    deleted_prediction_magnitude_proxy,
     detect_active_box_pinned_cols,
     estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
+    is_aat_normal_solver_available,
     is_critical_leverage_row,
     is_sparse_matrix,
     inverse_gain_for_bad_data,
@@ -14789,12 +14791,12 @@ class HybridStateEstimator:
             normal_pattern = observability_cache["normal_pattern"]
         use_aat_normal_solver = (
             getattr(self, "matrix_dump_dir", None) is None
-            and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+            and is_aat_normal_solver_available()
             and self.n_state >= 16
         )
         aat_solver = (
             _shared_aat_solver
-            if (use_aat_normal_solver and _shared_aat_solver is not None and not getattr(_shared_aat_solver, "_cholmod_disabled", False))
+            if (use_aat_normal_solver and _shared_aat_solver is not None)
             else (CholmodAAtNormalEquationSolver(assume_fixed_pattern=active_measurement_run) if use_aat_normal_solver else None)
         )
         aat_plan = _shared_aat_plan if use_aat_normal_solver else None
@@ -17556,6 +17558,11 @@ class HybridStateEstimator:
                     jac_row_norms_id = np.sqrt(np.asarray(H_id_pu_me.power(2).sum(axis=1)).ravel())
                 else:
                     jac_row_norms_id = np.sqrt(np.asarray(H_id_me.power(2).sum(axis=1)).ravel())
+        z_est_thr_id = (
+            deleted_prediction_magnitude_proxy(z_vals_id, result.z_est, result.residual, weights, leverage)
+            if (z_vals_id is not None and result.z_est is not None and result.residual is not None)
+            else result.z_est
+        )
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             base_threshold,
             n_eff_nc if n_eff_nc > 0 else n_eff_init,
@@ -17567,7 +17574,7 @@ class HybridStateEstimator:
             critical_mask=critical_mask,
             group_ids=me_group_ids,
             z_values=z_vals_id,
-            z_est=result.z_est,
+            z_est=z_est_thr_id,
             leverage=leverage,
             jacobian_row_norms=jac_row_norms_id,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
@@ -18350,6 +18357,11 @@ class HybridStateEstimator:
                 H_fast_csr = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
                 if H_fast_csr.nnz > 0:
                     jac_norms_fast = np.sqrt(np.asarray(H_fast_csr.power(2).sum(axis=1)).ravel())
+            z_est_thr_fast = (
+                deleted_prediction_magnitude_proxy(z_vals_fast, res_obj.z_est, res_obj.residual, w_cur, fast_lev)
+                if (z_vals_fast is not None and res_obj.z_est is not None and res_obj.residual is not None)
+                else res_obj.z_est
+            )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
                 n_act_eff if n_act_eff > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
@@ -18361,7 +18373,7 @@ class HybridStateEstimator:
                 critical_mask=fast_crit,
                 group_ids=base_hyb_groups,
                 z_values=z_vals_fast,
-                z_est=res_obj.z_est,
+                z_est=z_est_thr_fast,
                 leverage=fast_lev,
                 jacobian_row_norms=jac_norms_fast,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
@@ -18499,7 +18511,7 @@ class HybridStateEstimator:
             CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
             if (
                 init_profile.use_aat_normal_solver
-                and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+                and is_aat_normal_solver_available()
                 and max_remove > 0
             )
             else None
