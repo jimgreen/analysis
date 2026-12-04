@@ -1901,4 +1901,109 @@ def test_phase30_dc_frozen_bdr_coarse_and_ac_apply_state_writeback(tmp_path: Pat
     assert float(np.max(np.abs(bk[:, ac_se.BREAK_COLS["current"]]))) > 0.05
 
 
+def test_pdas_box_step_preserves_zero_injection_manifold_and_isotropic_damping() -> None:
+    """验证 PDAS 批量活跃集 Schur 补消元零撕裂零注入守恒，以及原生 auto_scale=False 精确求解 (G + mu*I)。"""
+    from scipy.sparse import diags
+    from secore import se_math
+
+    # 1) 4 节点高权零注入耦合系统：节点 1 为零注入中继点 (V1 - 0.5*V0 - 0.5*V2 = 0, w_zi = 1e10)
+    # 节点 0 受强异常测点拉向 0.1 (远低于 v_min=0.5)，节点 2/3 锚定在 1.0 附近
+    x0 = np.array([0.85, 0.925, 1.0, 1.0], dtype=np.float64)
+    H = csc_matrix(
+        np.array(
+            [
+                [-0.5, 1.0, -0.5, 0.0],  # 零注入守恒约束
+                [1.0, 0.0, 0.0, 0.0],    # 节点 0 异常下压量测 z=0.1
+                [0.0, 0.0, 1.0, 0.0],    # 节点 2 锚定 z=1.0
+                [0.0, 0.0, 0.0, 1.0],    # 节点 3 锚定 z=1.0
+                [0.0, 0.0, -1.0, 1.0],   # 支路 2-3
+            ],
+            dtype=np.float64,
+        )
+    )
+    z = np.array([0.0, 0.10, 1.0, 1.0, 0.0], dtype=np.float64)
+    w = np.array([1.0e10, 1.0e4, 1.0e4, 1.0e4, 1.0e3], dtype=np.float64)
+    r = z - H.dot(x0)
+    A = (H.T @ diags(np.sqrt(w))).tocsc()
+    rhs = np.asarray(H.T @ (w * r), dtype=np.float64).ravel()
+
+    aat_solver = se_math.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    box_cache: dict = {}
+    v_cols = np.arange(4, dtype=np.intp)
+    v_min, v_max = 0.5, 1.5
+
+    # 对比无约束牛顿步 + 朴素 np.clip（会撕裂零注入守恒）
+    dx_unc, _ = aat_solver.solve(A, rhs, damping=10.0, auto_scale=False)
+    assert float(x0[0] + dx_unc[0]) < v_min
+    x_clip = np.clip(x0 + dx_unc, v_min + 1e-6, v_max - 1e-6)
+    zi_res_clip = abs(float(x_clip[1] - 0.5 * (x_clip[0] + x_clip[2])))
+    assert zi_res_clip > 0.1  # 朴素 clip 严重撕裂零注入平衡
+
+    # 批量 PDAS + 精确 Schur 补消元：吸收越界节点 0 并协调自由节点 1/2/3
+    dx_pdas, final_pin, used_pin, ok_pdas = se_wls_solver.solve_pdas_box_step(
+        A,
+        None,
+        rhs,
+        x0,
+        v_cols,
+        v_min,
+        v_max,
+        np.empty(0, dtype=np.intp),
+        damping=10.0,
+        auto_scale=False,
+        aat_solver=aat_solver,
+        box_pin_cache=box_cache,
+        max_passes=2,
+    )
+    assert ok_pdas is True
+    assert used_pin is True
+    assert 0 in final_pin.tolist()
+    x_pdas = x0 + dx_pdas
+    assert float(np.min(x_pdas)) >= v_min and float(np.max(x_pdas)) <= v_max
+    zi_res_pdas = abs(float(x_pdas[1] - 0.5 * (x_pdas[0] + x_pdas[2])))
+    assert zi_res_pdas < 1e-8  # 零注入守恒严格维持
+    obj_clip = 0.5 * float(np.dot(w, (z - H.dot(x_clip)) ** 2))
+    obj_pdas = 0.5 * float(np.dot(w, (z - H.dot(x_pdas)) ** 2))
+    assert obj_pdas < 1e-4 * obj_clip  # 较朴素 clip 降低数个数量级
+
+    # 2) 验证原生 auto_scale=False 在 1e10 刚度跨度矩阵上精确求解 (A A^T + mu I) dx = rhs
+    A_ms = diags(np.array([1.0e5, 1.0e5, 1.0, 1.0], dtype=np.float64), format="csc")
+    rhs_ms = np.array([1.0e10, -2.0e10, 5.0, -3.0], dtype=np.float64)
+    mu_iso = 100.0
+    s_iso = se_math.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    dx_iso, _ = s_iso.solve(A_ms, rhs_ms, damping=mu_iso, auto_scale=False)
+    assert getattr(s_iso, "_last_factor_scaled", False) is False
+    G_ms = (A_ms @ A_ms.T).toarray() + mu_iso * np.eye(4)
+    rel_err = float(np.linalg.norm(G_ms @ dx_iso - rhs_ms) / np.linalg.norm(rhs_ms))
+    assert rel_err < 1e-11
+    # 强刚度自由度 (1e10) 几乎不受 mu=100 影响 (误差 ~1e-8)，而弱自由度 (1.0) 受 mu=100 精确约束
+    assert abs(float(dx_iso[0]) - 1.0) < 1e-7
+    assert abs(float(dx_iso[2]) - (5.0 / 101.0)) < 1e-11
+
+    # 3) 验证极大阻尼 mu 下，若强行钉扎导致邻居跟不上、二次模型目标反升，PDAS 自动拒收并返回严格下降方向
+    mu_huge = 1.0e11
+    dx_guard, pin_guard, _, ok_guard = se_wls_solver.solve_pdas_box_step(
+        A,
+        None,
+        rhs,
+        x0,
+        v_cols,
+        v_min,
+        v_max,
+        np.empty(0, dtype=np.intp),
+        damping=mu_huge,
+        auto_scale=False,
+        aat_solver=aat_solver,
+        box_pin_cache={},
+        max_passes=2,
+    )
+    assert ok_guard is True
+    assert pin_guard.size == 0  # 极大阻尼下未强行钉墙
+    g_dot_g = float(np.dot(rhs, dx_guard))
+    at_dx_g = np.asarray(A.T.dot(dx_guard), dtype=np.float64).ravel()
+    assert g_dot_g > 0.0 and (g_dot_g - 0.5 * float(np.dot(at_dx_g, at_dx_g))) > 0.0
+
+
+
+
 

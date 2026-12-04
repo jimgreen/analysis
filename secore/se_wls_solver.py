@@ -14,6 +14,8 @@ import numpy as np
 
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
+    full_normal_equation_from_lower,
+    is_sparse_matrix,
     solve_box_pinned_normal_equations,
 )
 
@@ -90,6 +92,7 @@ def solve_box_pinned_with_lm_guard(
     needs_lm_guard_fn: Callable[[np.ndarray, bool], bool],
     lm_guard_ladder: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
     fallback_ladder: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
+    auto_scale: bool = True,
 ) -> Tuple[Optional[np.ndarray], bool, float, bool]:
     """统一贴边积极集子空间约化求解 + 无阻尼过冲分级 LM 护栏 + 失败自动 LM 兜底。
 
@@ -104,6 +107,7 @@ def solve_box_pinned_with_lm_guard(
         pinned_cols,
         damping=cur_damp,
         solver_cache=box_pin_cache,
+        auto_scale=auto_scale,
     )
     if pin_ok and cur_damp == 0.0 and needs_lm_guard_fn(dx_pin, strict_step=True):
         for beta_try in lm_guard_ladder:
@@ -114,6 +118,7 @@ def solve_box_pinned_with_lm_guard(
                 pinned_cols,
                 damping=float(beta_try),
                 solver_cache=box_pin_cache,
+                auto_scale=auto_scale,
             )
             if lm_ok:
                 dx_pin = dx_lm
@@ -130,6 +135,7 @@ def solve_box_pinned_with_lm_guard(
                 pinned_cols,
                 damping=float(beta_try),
                 solver_cache=box_pin_cache,
+                auto_scale=auto_scale,
             )
             if lm_ok:
                 dx_pin = dx_lm
@@ -150,6 +156,7 @@ def solve_aat_with_lm_guard(
     constraint_col_mask: Optional[np.ndarray] = None,
     lm_guard_ladder: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
     check_solved_before_guard: bool = False,
+    auto_scale: bool = True,
 ) -> Tuple[np.ndarray, Any, float, bool, bool, bool]:
     """统一约束感知 AAT 正规方程求解 + 无阻尼 SPD 状态检测 + 分级 LM 过冲护栏。
 
@@ -157,13 +164,14 @@ def solve_aat_with_lm_guard(
     """
     cur_damp = float(step_damping)
     use_fast_lm_handoff = cur_damp == 0.0 and int(n_state) >= 500
-    eff_cm = align_constraint_col_mask(constraint_col_mask, int(solve_operand.shape[1]))
+    eff_cm = align_constraint_col_mask(constraint_col_mask, int(solve_operand.shape[1])) if auto_scale else None
     dx, normal_factor_diag = aat_solver.solve(
         solve_operand,
         rhs,
         return_factor_diag=False,
         damping=cur_damp,
         allow_slow_fallback=not use_fast_lm_handoff,
+        auto_scale=auto_scale,
         constraint_col_mask=eff_cm,
     )
     solved_ok = bool(dx.size == 0 or np.all(np.isfinite(dx)))
@@ -187,6 +195,7 @@ def solve_aat_with_lm_guard(
                 return_factor_diag=False,
                 damping=float(beta_try),
                 allow_slow_fallback=(int(n_state) < 500 or float(beta_try) >= 10.0),
+                auto_scale=auto_scale,
                 constraint_col_mask=eff_cm,
             )
             if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
@@ -197,6 +206,182 @@ def solve_aat_with_lm_guard(
                 if not needs_lm_guard_fn(dx, strict_step=False):
                     break
     return dx, normal_factor_diag, float(cur_damp), solved_ok, undamped_spd_failed, used_lm_guard
+
+
+def _normal_gain_matvec(solve_operand: Any, solve_gain: Any, vec: np.ndarray) -> Optional[np.ndarray]:
+    """高效计算正规方程矩阵乘积 ``G @ vec``（优先稀疏 ``A @ (A^T @ vec)``，仅 2 次 O(nnz) SpMV）。"""
+    v = np.asarray(vec, dtype=np.float64).ravel()
+    if solve_operand is not None and is_sparse_matrix(solve_operand):
+        return np.asarray(solve_operand.dot(solve_operand.T.dot(v)), dtype=np.float64).ravel()
+    if solve_gain is not None:
+        if is_sparse_matrix(solve_gain):
+            csc = solve_gain if getattr(solve_gain, "format", None) == "csc" else solve_gain.tocsc()
+            counts = np.diff(csc.indptr).astype(np.int64, copy=False)
+            cols = np.repeat(np.arange(int(csc.shape[1]), dtype=np.int64), counts)
+            g_sym = full_normal_equation_from_lower(csc) if (cols.size > 0 and bool(np.all(csc.indices >= cols))) else csc
+            return np.asarray(g_sym.dot(v), dtype=np.float64).ravel()
+        return np.asarray(solve_gain @ v, dtype=np.float64).ravel()
+    return None
+
+
+def solve_pdas_box_step(
+    solve_operand: Any,
+    solve_gain: Any,
+    rhs: np.ndarray,
+    x: np.ndarray,
+    v_cols: np.ndarray,
+    v_min: float,
+    v_max: float,
+    initial_pinned_cols: np.ndarray,
+    *,
+    damping: float = 0.0,
+    auto_scale: bool = False,
+    aat_solver: Optional[CholmodAAtNormalEquationSolver] = None,
+    normal_solver: Any = None,
+    box_pin_cache: Optional[Dict[str, Any]] = None,
+    constraint_col_mask: Optional[np.ndarray] = None,
+    max_passes: int = 2,
+    bound_eps: float = 1e-6,
+    max_pin_fraction: float = 0.25,
+) -> Tuple[Optional[np.ndarray], np.ndarray, bool, bool]:
+    """批量原-对偶活跃集半光滑牛顿步（PDAS, Hintermüller–Ito–Kunisch 2002）+ 精确 Schur 补流形协调。
+
+    在当前活跃集 ``initial_pinned_cols`` 下求解原生正则化正规方程 ``(G + mu I) dx = rhs``；
+    若自由节点中有一批新节点越界，将新越界节点的边界位移 ``dx_b = clip(x + dx) - x`` 固定，
+    利用 ``O(nnz)`` 精确 Schur 补右端项消元 ``rhs_mod = rhs - G @ dx_b`` 一次性求解其余自由节点的
+    协调步 ``dx_F``，合成 ``dx = dx_F + dx_b``，从而在不撕裂高权零注入守恒流形的前提下批量吸收边界约束。
+
+    返回 ``(dx, final_pinned_cols, used_box_pin, ok)``。
+    """
+    rhs_arr = np.asarray(rhs, dtype=np.float64).ravel()
+    x_arr = np.asarray(x, dtype=np.float64).ravel()
+    n_state = int(rhs_arr.size)
+    if n_state == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.intp), False, True
+
+    mu = float(damping)
+    v_idx = np.asarray(v_cols, dtype=np.intp).ravel()
+    cur_pin = (
+        np.unique(np.asarray(initial_pinned_cols, dtype=np.intp).ravel())
+        if initial_pinned_cols is not None and len(initial_pinned_cols) > 0
+        else np.empty(0, dtype=np.intp)
+    )
+    used_pin = cur_pin.size > 0
+
+    # Step 1：在初始活跃集上求主解（原生 auto_scale=False 零填充支持 (G + mu I)）
+    if cur_pin.size > 0:
+        dx, ok = solve_box_pinned_normal_equations(
+            solve_operand,
+            solve_gain,
+            rhs_arr,
+            cur_pin,
+            damping=mu,
+            solver_cache=box_pin_cache,
+            auto_scale=auto_scale,
+        )
+        if not ok or dx is None or dx.size != n_state or not np.all(np.isfinite(dx)):
+            return None, cur_pin, True, False
+    elif solve_operand is not None and aat_solver is not None:
+        eff_cm = align_constraint_col_mask(constraint_col_mask, int(solve_operand.shape[1])) if auto_scale else None
+        dx, _ = aat_solver.solve(
+            solve_operand,
+            rhs_arr,
+            return_factor_diag=False,
+            damping=mu,
+            allow_slow_fallback=(n_state < 500 or mu >= 10.0),
+            auto_scale=auto_scale,
+            constraint_col_mask=eff_cm,
+        )
+        if dx is None or dx.size != n_state or not np.all(np.isfinite(dx)):
+            return None, cur_pin, False, False
+    elif solve_gain is not None and normal_solver is not None:
+        dx, _ = normal_solver.solve(
+            solve_gain,
+            rhs_arr,
+            return_factor_diag=False,
+            damping=mu,
+            auto_scale=auto_scale,
+        )
+        if dx is None or dx.size != n_state or not np.all(np.isfinite(dx)):
+            return None, cur_pin, False, False
+    else:
+        return None, cur_pin, False, False
+
+    if v_idx.size == 0 or max_passes <= 0:
+        return dx, cur_pin, used_pin, True
+
+    # Step 2：批量吸收新越界节点 + 精确 Schur 补消元协调自由节点守恒流形
+    lo_target = float(v_min) + float(bound_eps)
+    hi_target = float(v_max) - float(bound_eps)
+    dx_b = np.zeros(n_state, dtype=np.float64)
+    pin_mask = np.zeros(n_state, dtype=bool)
+    if cur_pin.size > 0:
+        pin_mask[cur_pin] = True
+    pin_limit = max(8, int(float(max_pin_fraction) * float(v_idx.size))) if v_idx.size >= 16 else int(v_idx.size)
+
+    for _ in range(int(max_passes)):
+        cand_v = x_arr[v_idx] + dx[v_idx]
+        free_v = ~pin_mask[v_idx]
+        new_lo = v_idx[free_v & (cand_v < float(v_min))]
+        new_hi = v_idx[free_v & (cand_v > float(v_max))]
+        if new_lo.size == 0 and new_hi.size == 0:
+            return dx, cur_pin, used_pin, True
+
+        all_pin = np.unique(
+            np.concatenate([cur_pin, new_lo.astype(np.intp, copy=False), new_hi.astype(np.intp, copy=False)])
+        )
+        # 若大面积越界（超过安全上限），说明当前阻尼不足以约束过冲而非真实局域活跃集，交由外层放大阻尼
+        if all_pin.size > pin_limit or all_pin.size >= n_state:
+            return dx, cur_pin, used_pin, True
+
+        dx_b_next = dx_b.copy()
+        if new_lo.size > 0:
+            dx_b_next[new_lo] = lo_target - x_arr[new_lo]
+        if new_hi.size > 0:
+            dx_b_next[new_hi] = hi_target - x_arr[new_hi]
+
+        g_dx_b = _normal_gain_matvec(solve_operand, solve_gain, dx_b_next)
+        if g_dx_b is None:
+            return dx, cur_pin, used_pin, True
+        # 由于 dx_b_next 仅在 all_pin 上非零，对所有自由变量 i ∈ F 均有 (mu * I @ dx_b_next)_i == 0，
+        # 故 rhs_mod = rhs - G @ dx_b_next 在自由子空间 F 上严格满足精确 Schur 补右端项消元。
+        rhs_mod = rhs_arr - g_dx_b
+        dx_free, ok_p = solve_box_pinned_normal_equations(
+            solve_operand,
+            solve_gain,
+            rhs_mod,
+            all_pin,
+            damping=mu,
+            solver_cache=box_pin_cache,
+            auto_scale=auto_scale,
+        )
+        if not ok_p or dx_free is None or dx_free.size != n_state or not np.all(np.isfinite(dx_free)):
+            return dx, cur_pin, used_pin, True
+
+        dx_cand = dx_free + dx_b_next
+        # 精确高斯-牛顿二次模型严格下降校验：当大阻尼 mu 压扁自由邻居导致固定边界位移 dx_b_next 撕裂守恒、
+        # 使二次模型预测降幅 q(dx) = g^T dx - 0.5 * dx^T G dx <= 0 时，拒收该撕裂步并退回上一步严格下降方向。
+        g_dot_cand = float(np.dot(rhs_arr, dx_cand))
+        quad_ok = g_dot_cand > 0.0
+        if quad_ok:
+            if solve_operand is not None and is_sparse_matrix(solve_operand):
+                at_dx = np.asarray(solve_operand.T.dot(dx_cand), dtype=np.float64).ravel()
+                dx_g_dx = float(np.dot(at_dx, at_dx))
+            else:
+                g_dx_cand = _normal_gain_matvec(solve_operand, solve_gain, dx_cand)
+                dx_g_dx = float(np.dot(dx_cand, g_dx_cand)) if g_dx_cand is not None else 0.0
+            pred_q = g_dot_cand - 0.5 * dx_g_dx
+            quad_ok = bool(np.isfinite(pred_q) and pred_q > 0.0)
+        if not quad_ok:
+            return dx, cur_pin, used_pin, True
+
+        dx = dx_cand
+        dx_b = dx_b_next
+        cur_pin = all_pin
+        pin_mask[all_pin] = True
+        used_pin = True
+
+    return dx, cur_pin, used_pin, True
 
 
 def clamp_favorable_lm_drop(

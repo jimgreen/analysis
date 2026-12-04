@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import math
 import sys
 import time
 import warnings
@@ -184,6 +185,7 @@ from secore.se_wls_solver import (
     make_factor_snapshot,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
+    solve_pdas_box_step,
     try_anderson_extrapolation_step,
 )
 try:
@@ -7042,9 +7044,17 @@ class DCStateEstimator:
         last_factor_x_disp = 0.0
         force_lm_damping = 0.0
         step_damping = 0.0
+        prev_step_damping = 0.0
         micro_step_streak = 0
         backtrack_streak = 0
         curvature_damping_active = False
+        iso_tr_checked = False
+        iso_tr_eligible = False
+        iso_tr_active = False
+        iso_mu = 0.0
+        last_iso_mu = 0.0
+        iso_probe_ladder = (10.0, 100.0, 500.0, 2500.0, 1.0e4, 1.0e5)
+        used_iso_tr_step = False
         aa_accel = AndersonAccelerator(m=5)
         tr_ctrl = NielsenTrustRegionController()
         curv_stagnation_streak = 0
@@ -7237,6 +7247,7 @@ class DCStateEstimator:
             used_woodbury_step = False
             used_box_pin_step = False
             used_lm_guard_step = False
+            used_iso_tr_step = False
             pinned_cols = np.empty(0, dtype=np.intp)
             step_damping = 0.0
             cur_rhs_inf = np.inf
@@ -7541,73 +7552,220 @@ class DCStateEstimator:
                         self._record_profile_time("solve.matrix_dump", time.perf_counter() - start)
                 start = time.perf_counter() if self.profile_enabled else None
                 cur_rhs_inf = float(np.max(np.abs(rhs))) if rhs.size else 0.0
-                step_damping = float(force_lm_damping)
+                if not iso_tr_checked and self.n_voltage >= 64:
+                    iso_tr_checked = True
+                    _diag_spec = None
+                    if normal_operand is not None and is_sparse_matrix(normal_operand) and normal_operand.nnz > 0:
+                        _a_csc_sp = normal_operand if getattr(normal_operand, "format", None) == "csc" else normal_operand.tocsc()
+                        _diag_spec = np.bincount(
+                            _a_csc_sp.indices,
+                            weights=_a_csc_sp.data * _a_csc_sp.data,
+                            minlength=self.n_state,
+                        )
+                    elif gain is not None:
+                        _diag_spec = np.asarray(
+                            gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain),
+                            dtype=np.float64,
+                        ).ravel()
+                    if _diag_spec is not None and _diag_spec.size > 0:
+                        _nz_sp = _diag_spec[_diag_spec > 1e-12]
+                        if _nz_sp.size >= 2:
+                            _d90_sp = float(np.percentile(_diag_spec, 90))
+                            _ratio_sp = float(_nz_sp.max()) / float(_nz_sp.min())
+                            # 纯数学多尺度刚度谱判据：高权低阻主导刚度 >= 1e7 且跨度 >= 7 量级时，
+                            # Jacobi 相对阻尼 (G + lambda D) 会把主网冻结成微步，改用各向同性绝对信赖域 (G + mu I) + PDAS
+                            iso_tr_eligible = (_d90_sp >= 1.0e7) and (_ratio_sp >= 1.0e7)
+                step_damping = float(iso_mu if iso_tr_active else force_lm_damping)
                 pinned_cols = detect_active_box_pinned_cols(
                     x, rhs, v_cols_box, v_min_bound, v_max_bound, margin=1e-4
                 )
-                if pinned_cols.size > 0:
-                    dx_pin, pin_ok, step_damping, _used_pin_lm = solve_box_pinned_with_lm_guard(
-                        normal_operand,
-                        gain,
-                        rhs,
-                        pinned_cols,
-                        step_damping=step_damping,
-                        box_pin_cache=box_pin_cache,
-                        needs_lm_guard_fn=_dc_dx_needs_lm_guard,
-                        lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
-                    )
-                    if _used_pin_lm:
-                        used_lm_guard_step = True
-                    if pin_ok:
-                        dx = dx_pin
-                        used_box_pin_step = True
-                    else:
-                        pinned_cols = np.empty(0, dtype=np.intp)
-                if not used_box_pin_step:
-                    if normal_operand is not None and aat_solver is not None:
-                        _prev_damp_dc = step_damping
-                        dx, _, step_damping, _, _spd_fail_dc, _used_aat_lm = solve_aat_with_lm_guard(
-                            aat_solver,
+
+                def _solve_iso_pdas_with_probe(init_mu: float, need_damp_probe: bool) -> Tuple[Optional[np.ndarray], np.ndarray, bool, float, bool]:
+                    """在各向同性绝对信赖域 (G + mu I) 下执行批量 PDAS 半光滑牛顿求解；过冲或失败时自动探测合适 mu。"""
+                    if not need_damp_probe:
+                        _dx_i, _pin_i, _up_i, _ok_i = solve_pdas_box_step(
                             normal_operand,
-                            rhs,
-                            step_damping=step_damping,
-                            n_state=self.n_state,
-                            needs_lm_guard_fn=_dc_dx_needs_lm_guard,
-                            constraint_col_mask=dc_constraint_col_mask,
-                            lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
-                        )
-                        if _prev_damp_dc == 0.0:
-                            last_undamped_spd_failed = _spd_fail_dc
-                        if _used_aat_lm:
-                            used_lm_guard_step = True
-                    else:
-                        dx, _ = normal_solver.solve(
                             gain,
                             rhs,
-                            return_factor_diag=False,
-                            damping=step_damping,
+                            x,
+                            v_cols_box,
+                            v_min_bound,
+                            v_max_bound,
+                            pinned_cols,
+                            damping=float(init_mu),
+                            auto_scale=False,
+                            aat_solver=aat_solver,
+                            normal_solver=normal_solver,
+                            box_pin_cache=box_pin_cache,
+                            max_passes=2,
                         )
-                        if step_damping == 0.0:
-                            last_undamped_spd_failed = not (dx.size == 0 or bool(np.all(np.isfinite(dx))))
-                        if step_damping == 0.0 and _dc_dx_needs_lm_guard(dx, strict_step=True):
-                            for beta_try in tr_ctrl.lm_guard_damping_ladder():
-                                dx_lm, _ = normal_solver.solve(
+                        if _ok_i and _dx_i is not None:
+                            _mv_i = float(np.max(np.abs(_dx_i[: self.n_voltage]))) if self.n_voltage > 0 else 0.0
+                            if init_mu > 0.0 or _mv_i <= 0.60:
+                                return _dx_i, _pin_i, _up_i, float(init_mu), True
+                    _cand_mus: List[float] = []
+                    if last_iso_mu > 0.0:
+                        _cand_mus.append(max(10.0, float(last_iso_mu)))
+                    for _m_try in iso_probe_ladder:
+                        if _m_try > float(init_mu) * 1.05 or init_mu <= 0.0:
+                            _cand_mus.append(float(_m_try))
+                    # 去重保序升序探测，优先尝试 last_iso_mu 及其以上阶梯
+                    _seen_mu: List[float] = []
+                    for _mv in _cand_mus:
+                        if not any(abs(_mv - _s) <= 1e-9 * max(_mv, 1.0) for _s in _seen_mu):
+                            _seen_mu.append(_mv)
+                    _best_tuple = None
+                    for _m_try in _seen_mu:
+                        _dx_i, _pin_i, _up_i, _ok_i = solve_pdas_box_step(
+                            normal_operand,
+                            gain,
+                            rhs,
+                            x,
+                            v_cols_box,
+                            v_min_bound,
+                            v_max_bound,
+                            pinned_cols,
+                            damping=_m_try,
+                            auto_scale=False,
+                            aat_solver=aat_solver,
+                            normal_solver=normal_solver,
+                            box_pin_cache=box_pin_cache,
+                            max_passes=2,
+                        )
+                        if _ok_i and _dx_i is not None:
+                            _best_tuple = (_dx_i, _pin_i, _up_i, _m_try, True)
+                            _mv_i = float(np.max(np.abs(_dx_i[: self.n_voltage]))) if self.n_voltage > 0 else 0.0
+                            if _mv_i <= 0.60:
+                                return _best_tuple
+                    if _best_tuple is not None:
+                        return _best_tuple
+                    return None, pinned_cols, False, float(init_mu), False
+
+                if iso_tr_eligible and (iso_tr_active or pinned_cols.size > 0):
+                    _dx_iso, _pin_iso, _up_iso, _mu_iso, _ok_iso = _solve_iso_pdas_with_probe(
+                        iso_mu if iso_tr_active else 0.0,
+                        need_damp_probe=False,
+                    )
+                    if _ok_iso and _dx_iso is not None:
+                        dx = _dx_iso
+                        pinned_cols = _pin_iso
+                        used_box_pin_step = _up_iso
+                        iso_mu = _mu_iso
+                        step_damping = _mu_iso
+                        iso_tr_active = True
+                        used_iso_tr_step = True
+                if not used_iso_tr_step:
+                    if iso_tr_eligible and step_damping == 0.0 and pinned_cols.size == 0:
+                        # 先试原生无阻尼满步：若健康不越界则零额外开销二阶收敛；若过冲/越界则直接切入各向同性绝对信赖域 + PDAS
+                        if normal_operand is not None and aat_solver is not None:
+                            dx, _ = aat_solver.solve(
+                                normal_operand,
+                                rhs,
+                                return_factor_diag=False,
+                                damping=0.0,
+                                allow_slow_fallback=(self.n_state < 500),
+                                auto_scale=False,
+                            )
+                            _u_ok = bool(dx.size == 0 or np.all(np.isfinite(dx)))
+                            _u_backend = getattr(aat_solver, "_active_backend", None)
+                            _u_spd_fail = bool(getattr(aat_solver, "_last_spd_backend_failed", False))
+                            last_undamped_spd_failed = not (
+                                _u_ok
+                                and (
+                                    _u_backend in ("pardiso", "cholmod", "scipy")
+                                    or (_u_backend == "fallback" and not _u_spd_fail)
+                                    or (_u_backend is None and getattr(aat_solver, "last_linear_factor", None) is not None)
+                                )
+                            )
+                        else:
+                            dx, _ = normal_solver.solve(
+                                gain,
+                                rhs,
+                                return_factor_diag=False,
+                                damping=0.0,
+                                auto_scale=False,
+                            )
+                            _u_ok = bool(dx.size == 0 or np.all(np.isfinite(dx)))
+                            last_undamped_spd_failed = not _u_ok
+                        _u_needs_guard = (not _u_ok) or _dc_dx_needs_lm_guard(dx, strict_step=True)
+                        _u_oob = _u_ok and _dc_state_out_of_bounds(x + dx)
+                        if _u_needs_guard or _u_oob:
+                            _dx_iso, _pin_iso, _up_iso, _mu_iso, _ok_iso = _solve_iso_pdas_with_probe(
+                                0.0,
+                                need_damp_probe=bool(_u_needs_guard),
+                            )
+                            if _ok_iso and _dx_iso is not None:
+                                dx = _dx_iso
+                                pinned_cols = _pin_iso
+                                used_box_pin_step = _up_iso
+                                iso_mu = _mu_iso
+                                step_damping = _mu_iso
+                                iso_tr_active = True
+                                used_iso_tr_step = True
+                    else:
+                        if pinned_cols.size > 0:
+                            dx_pin, pin_ok, step_damping, _used_pin_lm = solve_box_pinned_with_lm_guard(
+                                normal_operand,
+                                gain,
+                                rhs,
+                                pinned_cols,
+                                step_damping=step_damping,
+                                box_pin_cache=box_pin_cache,
+                                needs_lm_guard_fn=_dc_dx_needs_lm_guard,
+                                lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
+                            )
+                            if _used_pin_lm:
+                                used_lm_guard_step = True
+                            if pin_ok:
+                                dx = dx_pin
+                                used_box_pin_step = True
+                            else:
+                                pinned_cols = np.empty(0, dtype=np.intp)
+                        if not used_box_pin_step:
+                            if normal_operand is not None and aat_solver is not None:
+                                _prev_damp_dc = step_damping
+                                dx, _, step_damping, _, _spd_fail_dc, _used_aat_lm = solve_aat_with_lm_guard(
+                                    aat_solver,
+                                    normal_operand,
+                                    rhs,
+                                    step_damping=step_damping,
+                                    n_state=self.n_state,
+                                    needs_lm_guard_fn=_dc_dx_needs_lm_guard,
+                                    constraint_col_mask=dc_constraint_col_mask,
+                                    lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
+                                )
+                                if _prev_damp_dc == 0.0:
+                                    last_undamped_spd_failed = _spd_fail_dc
+                                if _used_aat_lm:
+                                    used_lm_guard_step = True
+                            else:
+                                dx, _ = normal_solver.solve(
                                     gain,
                                     rhs,
                                     return_factor_diag=False,
-                                    damping=beta_try,
+                                    damping=step_damping,
                                 )
-                                if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
-                                    dx = dx_lm
-                                    step_damping = beta_try
-                                    used_lm_guard_step = True
-                                    if not _dc_dx_needs_lm_guard(dx, strict_step=False):
-                                        break
+                                if step_damping == 0.0:
+                                    last_undamped_spd_failed = not (dx.size == 0 or bool(np.all(np.isfinite(dx))))
+                                if step_damping == 0.0 and _dc_dx_needs_lm_guard(dx, strict_step=True):
+                                    for beta_try in tr_ctrl.lm_guard_damping_ladder():
+                                        dx_lm, _ = normal_solver.solve(
+                                            gain,
+                                            rhs,
+                                            return_factor_diag=False,
+                                            damping=beta_try,
+                                        )
+                                        if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
+                                            dx = dx_lm
+                                            step_damping = beta_try
+                                            used_lm_guard_step = True
+                                            if not _dc_dx_needs_lm_guard(dx, strict_step=False):
+                                                break
                 if start is not None:
                     self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
                 frozen_steps = 0
                 wb_solver = None
-                factor_is_current_weights = not used_box_pin_step
+                factor_is_current_weights = (not used_box_pin_step) and (step_damping == 0.0)
                 max_correction = float(np.max(np.abs(dx))) if dx.size else 0.0
                 last_factor_x_disp = max_correction
 
@@ -7650,7 +7808,26 @@ class DCStateEstimator:
                 else 0.0
             )
             # 电压与辅助开关电流/功率步长安全信赖域：避免病态单步拍扁电压或引发双线性 V*I_sw 过冲振荡
-            step_scale = min(1.0, 0.35 / max_v_dx) if max_v_dx > 0.35 else 1.0
+            if used_iso_tr_step:
+                # PDAS 协调步已在活跃集边界处精确消元，保留完整步长 1.0 并用 Fraction-to-the-Boundary 严格保可行
+                step_scale = min(1.0, 0.90 / max_v_dx) if max_v_dx > 0.90 else 1.0
+                if self.n_voltage > 0 and dx.size >= self.n_voltage and np.all(np.isfinite(dx[: self.n_voltage])):
+                    _dv_ftb = dx[: self.n_voltage]
+                    _xv_ftb = x[: self.n_voltage]
+                    _neg_ftb = _dv_ftb < -1e-15
+                    if np.any(_neg_ftb):
+                        step_scale = min(
+                            step_scale,
+                            max(0.0, float(np.min((v_min_bound + 1e-7 - _xv_ftb[_neg_ftb]) / _dv_ftb[_neg_ftb]))),
+                        )
+                    _pos_ftb = _dv_ftb > 1e-15
+                    if np.any(_pos_ftb):
+                        step_scale = min(
+                            step_scale,
+                            max(0.0, float(np.min((v_max_bound - 1e-7 - _xv_ftb[_pos_ftb]) / _dv_ftb[_pos_ftb]))),
+                        )
+            else:
+                step_scale = min(1.0, 0.35 / max_v_dx) if max_v_dx > 0.35 else 1.0
             if self.n_state > self.n_voltage and dx.size > self.n_voltage:
                 aux_dx_slice = dx[self.n_voltage :]
                 if np.all(np.isfinite(aux_dx_slice)):
@@ -7671,7 +7848,9 @@ class DCStateEstimator:
                 else 0.0
             )
             # Backtracking keeps the weighted objective non-increasing on difficult cases.
-            max_ls_trials = 1 if (used_frozen_step and not used_woodbury_step) else 20
+            max_ls_trials = 1 if (used_frozen_step and not used_woodbury_step) else (10 if used_iso_tr_step else 20)
+            if used_iso_tr_step and step_scale <= 1e-12:
+                max_ls_trials = 0
             for _ in range(max_ls_trials):
                 candidate = x + step_scale * dx
                 if _dc_state_out_of_bounds(candidate):
@@ -7679,7 +7858,8 @@ class DCStateEstimator:
                     # 严禁为避开单个越界节点把全局步长压成贴墙微步空转：最多折半 3 次即尝试投影接入活跃集或切向 LM 阻尼
                     if oob_candidates >= 3:
                         if (
-                            boundary_proj_streak < 16
+                            not used_iso_tr_step
+                            and boundary_proj_streak < 16
                             and self.n_voltage > 0
                         ):
                             proj_scales = (base_step_scale, step_scale) if base_step_scale > step_scale * 1.01 else (step_scale,)
@@ -7753,6 +7933,14 @@ class DCStateEstimator:
                     else:
                         frozen_fail_count += 1
                         frozen_steps = max(scale_profile.frozen_max_steps, scale_profile.local_warm_frozen_max_steps)
+                    continue
+                if iso_tr_eligible and (used_iso_tr_step or step_damping == 0.0) and iso_mu < 1.0e8:
+                    iso_tr_active = True
+                    iso_mu = min(1.0e8, max(float(iso_mu) * 5.0, 10.0))
+                    prev_step_damping = step_damping
+                    lm_guard_streak = 0
+                    backtrack_streak = 0
+                    prev_step_accepted = False
                     continue
                 if force_lm_damping < 100.0 and ((normal_operand is not None and aat_solver is not None) or gain is not None):
                     if curvature_damping_active and step_damping > 0.0:
@@ -7881,8 +8069,32 @@ class DCStateEstimator:
             else:
                 aa_accel.reset()
 
-            # 支柱 1：带退避倍率 ν 与反极限环下界记忆的 Nielsen (1999) 连续阻尼更新律（严格使用纯 GN/LM 单步降幅）
-            if curvature_damping_active and step_damping > 0.0:
+            # 支柱 1：各向同性绝对信赖域 (G + mu I) + PDAS 更新律，或常规 Nielsen (1999) 连续阻尼更新律
+            if used_iso_tr_step:
+                al_iso = float(accepted_step) if accepted_step is not None else 0.0
+                if rhs is not None and rhs.size == dx.size:
+                    pred_iso = 0.5 * (
+                        al_iso * (2.0 - al_iso) * float(np.dot(rhs, dx))
+                        + (al_iso * al_iso) * float(step_damping) * float(np.dot(dx, dx))
+                    )
+                else:
+                    pred_iso = 0.0
+                rho_iso = (gn_actual_drop / pred_iso) if (np.isfinite(pred_iso) and pred_iso > 1e-30) else 1.0
+                if step_damping > 0.0:
+                    if al_iso >= 0.8:
+                        last_iso_mu = float(step_damping)
+                    if rho_iso < 0.25 or al_iso < 0.5:
+                        iso_mu = min(1.0e8, max(float(step_damping) * 4.0, 1.0e-4))
+                    elif rho_iso > 0.75 and al_iso >= 0.95:
+                        iso_mu = (float(step_damping) * 0.15) if step_damping > 1.0e-3 else 0.0
+                else:
+                    if al_iso < 0.5:
+                        iso_mu = min(1.0e8, max(float(last_iso_mu) * 0.5, 10.0))
+                prev_step_damping = step_damping
+                lm_guard_streak = 0
+                backtrack_streak = 0
+                micro_step_streak = 0
+            elif curvature_damping_active and step_damping > 0.0:
                 step_solver_lm = (
                     box_pin_cache.get("solver")
                     if used_box_pin_step
@@ -7914,9 +8126,13 @@ class DCStateEstimator:
                     min_damping=0.0,
                     max_damping=10.0,
                     zero_cutoff=1e-3,
-                    dx_growing=(max_correction > 1.2 * last_step_max_correction),
+                    dx_growing=(
+                        max_correction > 1.2 * last_step_max_correction
+                        and step_damping >= 0.99 * prev_step_damping
+                    ),
                     rel_step_norm=max_correction,
                 )
+                prev_step_damping = step_damping
                 force_lm_damping = new_d
                 if force_lm_damping <= 0.0:
                     curvature_damping_active = False
@@ -7944,6 +8160,7 @@ class DCStateEstimator:
             elif used_lm_guard_step and step_damping > 0.0:
                 # 连续 3 步无阻尼方向触发 LM 护栏拦截时，正式移交信赖域控制器管控，避免每轮白做无阻尼分解与绕过停滞检测
                 lm_guard_streak += 1
+                prev_step_damping = step_damping
                 if lm_guard_streak >= 3:
                     force_lm_damping = min(10.0, max(float(step_damping), 1e-2))
                     curvature_damping_active = True
@@ -7952,7 +8169,8 @@ class DCStateEstimator:
                     prev_step_accepted = False
             else:
                 lm_guard_streak = 0
-            if accepted_step is not None and accepted_step < 1e-3 and max_correction > 1e-2:
+                prev_step_damping = step_damping
+            if not used_iso_tr_step and accepted_step is not None and accepted_step < 1e-3 and max_correction > 1e-2:
                 micro_step_streak += 1
                 if (accepted_step < 1e-4 and objective_change <= stagnation_tol) or micro_step_streak >= 3:
                     if force_lm_damping >= 100.0:
@@ -7964,7 +8182,7 @@ class DCStateEstimator:
                     micro_step_streak = 0
                     backtrack_streak = 0
                     prev_step_accepted = False
-            elif accepted_step is not None and accepted_step < 0.5 and max_correction > 10.0 * self.tol and not added_wall_nodes:
+            elif not used_iso_tr_step and accepted_step is not None and accepted_step < 0.5 and max_correction > 10.0 * self.tol and not added_wall_nodes:
                 micro_step_streak = 0
                 backtrack_streak += 4
                 if backtrack_streak >= 12 and ((normal_operand is not None and aat_solver is not None) or gain is not None):
@@ -8182,7 +8400,9 @@ class DCStateEstimator:
             box_pin_cache.clear()
         factor_deferred = False
         inplace_factor_modified = bool(factor_is_current_weights)
-        if final_diagnostics and aat_solver is not None and bool(getattr(aat_solver, "_last_factor_scaled", False)):
+        if final_diagnostics and aat_solver is not None and (
+            bool(getattr(aat_solver, "_last_factor_scaled", False)) or float(step_damping) > 0.0
+        ):
             final_quantities_current = False
         if final_diagnostics and not final_quantities_current:
             start = time.perf_counter() if self.profile_enabled else None
@@ -9501,9 +9721,9 @@ class DCStateEstimator:
                 cholmod_key_by_H=False,
             )
 
-        def _ensure_dc_exact_result() -> bool:
+        def _ensure_dc_exact_result(*, iter_cap: Optional[int] = None, skip_alm: bool = False) -> bool:
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
-            if not getattr(result, "_iter_capped", False):
+            if not (getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False)):
                 return False
             refined = self.estimate(
                 base_plan_tables,
@@ -9514,6 +9734,9 @@ class DCStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _max_iter_cap=iter_cap,
+                _skip_terminal_alm=bool(skip_alm),
+                _allow_bdr_coarse_stop=False,
             )
             result = refined
             cur_factor = _extract_dc_factor(result)
@@ -9522,6 +9745,8 @@ class DCStateEstimator:
             full_normalized_valid = False
             _reset_anchor(result, cur_factor, None)
             return True
+
+        last_dc_exact_checked_len = -1
 
         round_idx = 0
         dynamic_batch_cap: Optional[int] = None
@@ -9583,8 +9808,14 @@ class DCStateEstimator:
                 return False
             return True
 
-        def _warm_start_x0(res_obj: EstimateResult, fallback_x0: np.ndarray) -> Tuple[np.ndarray, bool]:
-            """构造直流删坏后重算初值：若存在贴墙电压或逃逸闭合开关状态则局部复位，跳出病态盆地。"""
+        def _warm_start_x0(
+            res_obj: EstimateResult,
+            fallback_x0: np.ndarray,
+            *,
+            removed_rows: Optional[Sequence[int]] = None,
+            H_csr=None,
+        ) -> Tuple[np.ndarray, bool]:
+            """构造直流删坏后重算初值：未收敛时全量复位贴墙节点跳出病态盆地；已收敛时仅局部复位与被删量测相邻的贴墙节点，避免反复打回远方无关活跃集。"""
             if _can_warm_start_from(res_obj):
                 return res_obj.x, False
             xv = res_obj.x
@@ -9599,13 +9830,30 @@ class DCStateEstimator:
             if not res_obj.converged and not is_capped and not (float(res_obj.max_correction) < 1e-2):
                 return fallback_x0, True
             clean_x: Optional[np.ndarray] = None
+            has_retained_wall = False
             if self.n_voltage > 0:
                 vp = xv[: self.n_voltage]
                 pin_mask = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
                 if np.any(pin_mask):
-                    clean_x = xv.copy()
-                    v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
-                    clean_x[: self.n_voltage][pin_mask] = v_nom
+                    reset_mask = pin_mask
+                    if res_obj.converged and removed_rows and H_csr is not None and is_sparse_matrix(H_csr):
+                        touched = np.zeros(self.n_voltage, dtype=bool)
+                        n_h_rows = int(H_csr.shape[0])
+                        indptr_h = H_csr.indptr
+                        indices_h = H_csr.indices
+                        for rp in removed_rows:
+                            r_i = int(rp)
+                            if 0 <= r_i < n_h_rows:
+                                cols_r = indices_h[indptr_h[r_i] : indptr_h[r_i + 1]]
+                                cols_v = cols_r[cols_r < self.n_voltage]
+                                if cols_v.size > 0:
+                                    touched[cols_v] = True
+                        reset_mask = pin_mask & touched
+                        has_retained_wall = bool(np.any(pin_mask & (~touched)))
+                    if np.any(reset_mask):
+                        clean_x = xv.copy()
+                        v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
+                        clean_x[: self.n_voltage][reset_mask] = v_nom
             if xv.size > self.n_voltage and xv.size == fallback_x0.size:
                 esc_m = np.abs(xv[self.n_voltage :]) > 20.0
                 if np.any(esc_m):
@@ -9614,6 +9862,8 @@ class DCStateEstimator:
                     clean_x[self.n_voltage :][esc_m] = fallback_x0[self.n_voltage :][esc_m]
             if clean_x is not None:
                 return clean_x, True
+            if has_retained_wall:
+                return xv, True
             return fallback_x0, True
 
         def _try_dc_boundary_node_rescue_once() -> bool:
@@ -9940,7 +10190,7 @@ class DCStateEstimator:
                 and not (0 <= int(getattr(item, "row_pos", -1)) < n_base and bool(base_is_pseudo[int(item.row_pos)]))
             ])
             if not candidates:
-                _ensure_dc_exact_result()
+                _ensure_dc_exact_result(skip_alm=True)
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
@@ -10012,8 +10262,12 @@ class DCStateEstimator:
                     if float(it.normalized_residual) >= cur_dc_ext_floor
                 ]
                 if not candidates:
-                    if getattr(result, "_iter_capped", False):
-                        _ensure_dc_exact_result()
+                    if (
+                        (getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False))
+                        and last_dc_exact_checked_len != len(removed)
+                    ):
+                        last_dc_exact_checked_len = len(removed)
+                        _ensure_dc_exact_result(skip_alm=True)
                         bad_items = []
                         continue
                     if not full_normalized_valid:
@@ -10044,11 +10298,15 @@ class DCStateEstimator:
                     return ok, cur_factor
 
                 def _ensure_exact_cb(cur_r, cur_f):
-                    nonlocal result, cur_factor
+                    nonlocal result, cur_factor, last_dc_exact_checked_len
                     result = cur_r
                     cur_factor = cur_f
-                    if getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False):
-                        if _ensure_dc_exact_result():
+                    if (
+                        (getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False))
+                        and last_dc_exact_checked_len != len(removed)
+                    ):
+                        last_dc_exact_checked_len = len(removed)
+                        if _ensure_dc_exact_result(skip_alm=True):
                             return True, result, cur_factor
                     return False, result, cur_factor
 
@@ -10300,7 +10558,9 @@ class DCStateEstimator:
                             for rp in batch_rows:
                                 masked_weights[rp] = 0.0
                                 active_mask[rp] = False
-                            trial_x0, trial_sanitized = _warm_start_x0(result, x0)
+                            trial_x0, trial_sanitized = _warm_start_x0(
+                                result, x0, removed_rows=batch_rows, H_csr=cur_H_csr
+                            )
                             if result.converged and not trial_sanitized:
                                 wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = _prepare_woodbury_args(
                                     batch_rows, prev_x, prev_H, prev_weights
@@ -10441,7 +10701,9 @@ class DCStateEstimator:
                 prev_x = result.x
                 masked_weights[remove_pos] = 0.0
                 active_mask[remove_pos] = False
-                trial_x0, trial_sanitized = _warm_start_x0(result, x0)
+                trial_x0, trial_sanitized = _warm_start_x0(
+                    result, x0, removed_rows=(remove_pos,), H_csr=cur_H_csr
+                )
                 if result.converged and not trial_sanitized:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = _prepare_woodbury_args(
                         [remove_pos], prev_x, prev_H, prev_weights
