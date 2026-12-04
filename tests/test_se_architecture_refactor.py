@@ -299,6 +299,325 @@ def test_all_five_engines_wired_to_shared_bdr_and_wls_skeletons() -> None:
         assert "run_initial_robust_warmup_stage(" in src
         assert "collect_kkt_boundary_certificate_candidates(" in src
         assert "run_post_bdr_re_inclusion_stage(" in src
+        assert "run_terminal_huber_fallback_stage(" in src
+        assert "return early_done, removed" not in src
 
     for src in (me_bdr, fl_bdr):
         assert "run_scaled_fast_bdr_screen(" in src
+        assert "run_transactional_post_bdr_re_inclusion(" in src
+
+
+def test_first_batch_fixes_clamp_none_diag_envelopes_and_corners() -> None:
+    """验证第一批修复：diag_reg=None 封顶、4处包络留一代理、hy-el动态LM阶梯与3处边界死角。"""
+    rhs = np.array([1.0, 2.0], dtype=np.float64)
+    dx = np.array([0.5, 0.5], dtype=np.float64)
+    # diag_reg=None -> reg_quad = ||dx||^2 = 0.5, step_scale=1.0, step_damping=2.0
+    # pred_raw = 1.5 + 2.0 * 0.5 = 2.5, half_obj=True => 1.25
+    clamped = se_wls_solver.clamp_favorable_lm_drop(
+        9.0, rhs, dx, None, step_scale=1.0, step_damping=2.0, half_obj=True
+    )
+    assert np.isclose(clamped, 1.25, atol=1e-12)
+
+    for fn in (
+        ac_se.ACStateEstimator.estimate,
+        dc_se.DCStateEstimator.estimate,
+        hybrid_electric_se.HybridElectricEstimatorMixin.estimate,
+    ):
+        src = inspect.getsource(fn)
+        assert "clamp_favorable_lm_drop(" in src
+
+    he_est = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.estimate)
+    assert "lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder()" in he_est
+    assert "used_lm_guard_step = True" in he_est
+
+    # 4 处跨通道包络传留一代理
+    assert "z_est=z_est_thr_ac" in inspect.getsource(ac_se.ACStateEstimator.identify_bad_data)
+    assert "z_est=z_est_thr_dc" in inspect.getsource(dc_se.DCStateEstimator.identify_bad_data)
+    assert "z_est=z_est_thr_id" in inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.identify_bad_data)
+    assert "z_est=z_est_thr_fast" in inspect.getsource(
+        hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl
+    )
+
+    # 3 处边界保护死角 + hy-me 0ms 构造性可观测快检
+    assert "np.hypot(current_abs, 1e-7)" in Path(ac_se.__file__).read_text(encoding="utf-8")
+    fl_est = inspect.getsource(fluid_se.FluidStateEstimator.estimate)
+    assert "self._last_aat_solver_entry = None" in fl_est
+    assert "self._last_linear_factor_entry = None" in fl_est
+    me_bdr = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal_impl)
+    assert "detect_converged_residual_anomaly(" in me_bdr
+    me_obs = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._multi_energy_observability_analysis)
+    assert "0 ms 构造性可观测快检证书" in me_obs
+
+
+def test_transactional_re_inclusion_rollback_and_terminal_huber_fallback() -> None:
+    """验证通用事务性重纳入的快照回滚与终轮未收敛 Huber 兜底逻辑。"""
+    orig_w = np.array([100.0, 100.0], dtype=np.float64)
+    orig_z = np.array([1.02, 5.0], dtype=np.float64)
+    base_res = SimpleNamespace(converged=True, x=np.array([1.0]), objective=0.1)
+    state_box = {"val": 1}
+
+    # 1) 试算不收敛时应触发回滚
+    ok_rb, out_rb, pos_rb, rows_rb = se_bdr_engine.run_transactional_post_bdr_re_inclusion(
+        base_res,
+        [0, 1],
+        orig_weights=orig_w,
+        orig_z=orig_z,
+        base_threshold=4.0,
+        eval_z_post_fn=lambda _x: np.array([1.0, 1.0]),
+        run_trial_fn=lambda _rows: (state_box.__setitem__("val", 99) or SimpleNamespace(converged=False, x=np.array([1.0]), residual=np.zeros(2), objective=1.0)),
+        extract_trial_residuals_fn=lambda tr, rr: tr.residual[rr],
+        snapshot_fn=lambda: state_box["val"],
+        rollback_fn=lambda snap: state_box.__setitem__("val", snap),
+    )
+    assert ok_rb is False
+    assert out_rb is base_res
+    assert pos_rb == [] and rows_rb == []
+    assert state_box["val"] == 1
+
+    # 2) 已收敛时 terminal huber fallback 应直接 O(1) 跳过
+    ok_skip, res_skip = se_bdr_engine.run_terminal_huber_fallback_stage(
+        base_res,
+        seeds=[np.array([1.0])],
+        evaluate_fn=lambda _x, _o: None,
+        residual_fn=lambda _z, _o: None,
+        jacobian_fn=lambda _x: None,
+        estimate_final_fn=lambda _x, _w: None,
+        eff_weights=orig_w,
+        protected_mask=np.zeros(2, dtype=bool),
+        reweight_real_mask=np.ones(2, dtype=bool),
+        v_cols=np.array([0], dtype=np.intp),
+        a_cols=None,
+        v_min=0.5,
+        v_max=1.5,
+        max_iter=20,
+    )
+    assert ok_skip is False and res_skip is base_res
+
+
+def test_second_batch_scaled_incremental_leverage_frozen_factor_and_native_kernels() -> None:
+    """验证第二批升级：标幺增量杠杆传播、流体/多能主迭代冻结因子、以及 C++17 原生核扩展与安全回退。"""
+    from scipy.sparse import csr_matrix, diags
+    from secore import native_kernels
+
+    # 1) 标幺状态缩放下 run_scaled_fast_bdr_screen 删行后增量杠杆传播端到端校验
+    rng = np.random.default_rng(77)
+    n, m = 600, 1200
+    scales = np.linspace(1.0, 100.0, n, dtype=np.float64)
+    H_pu = csr_matrix(rng.standard_normal((m, n)) * (rng.random((m, n)) < 0.01) + np.vstack([np.eye(n), np.eye(n)]))
+    H_phys = (H_pu @ diags(1.0 / scales)).tocsr()
+    w1 = np.ones(m, dtype=np.float64)
+    s1 = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    s1.solve((H_pu.T @ diags(np.sqrt(w1))).tocsc(), np.ones(n), damping=0.0, auto_scale=False)
+    fac1 = s1.last_linear_factor
+    assert fac1 is not None
+
+    from secore.se_math import exact_leverage_for_candidate_rows
+
+    lev1 = exact_leverage_for_candidate_rows(H_pu, np.arange(m), fac1)
+    assert lev1 is not None
+
+    w2 = w1.copy()
+    w2[5] = 0.0
+    s2 = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    s2.solve((H_pu.T @ diags(np.sqrt(w2))).tocsc(), np.ones(n), damping=0.0, auto_scale=False)
+    fac2 = s2.last_linear_factor
+    assert fac2 is not None
+
+    r2 = np.zeros(m, dtype=np.float64)
+    r2[12] = 18.0
+    act2 = np.ones(m, dtype=bool)
+    act2[5] = False
+    prop_holder: list = []
+    hit_ok, fast_used, items, norm_out = se_bdr_engine.run_scaled_fast_bdr_screen(
+        H=H_phys,
+        residual=r2,
+        weights=w2,
+        is_protected=np.zeros(m, dtype=bool),
+        factor=fac2,
+        state_scales=scales,
+        threshold=3.0,
+        row_thresholds=np.full(m, 3.0, dtype=np.float64),
+        max_candidates=20,
+        active_mask=act2,
+        prev_leverage=lev1,
+        prev_H=H_phys,
+        prev_weights=w1,
+        prev_factor=fac1,
+        prev_state_scales=scales,
+        removed_local_rows=[5],
+        state_delta_vec=np.zeros(n, dtype=np.float64),
+        prop_lev_out=prop_holder,
+        make_bad_item_fn=lambda rp, rn: SimpleNamespace(row_pos=rp, normalized_residual=rn),
+    )
+    assert hit_ok is True
+    assert fast_used is True
+    assert any(it.row_pos == 12 for it in items)
+    assert norm_out is not None and norm_out[12] > 18.0
+
+    # 2) 主迭代冻结因子静态契约（fluid_se 与 multi_energy_se）
+    assert "solve_with_cached_factor(" in inspect.getsource(fluid_se.FluidStateEstimator.estimate)
+    assert "solve_with_cached_factor(" in inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy)
+
+    # 3) C++17 native_kernels 扩展接口存在且在未编译环境安全回退 + _native.cpp 已注册 3 项新核
+    assert callable(native_kernels.eval_dc_branch_power_values_native)
+    assert callable(native_kernels.eval_fluid_pipe_law_native)
+    assert callable(native_kernels.eval_fluid_upwind_mix_native)
+    cpp_src = (Path(native_kernels.__file__).parent / "_native.cpp").read_text(encoding="utf-8")
+    for sym in ("eval_dc_branch_power_values", "eval_fluid_pipe_law", "eval_fluid_upwind_mix"):
+        assert f'"{sym}"' in cpp_src
+    assert "NATIVE_EVAL_DC_BRANCH_POWER_VALUES" in Path(dc_se.__file__).read_text(encoding="utf-8")
+    assert "NATIVE_EVAL_FLUID_PIPE_LAW" in Path(fluid_se.__file__).read_text(encoding="utf-8")
+    assert "NATIVE_EVAL_FLUID_UPWIND_MIX" in Path(fluid_se.__file__).read_text(encoding="utf-8")
+
+
+def test_phase1_solve_factor_snapshot_and_p1_exception_rollback_and_prot_hub(monkeypatch) -> None:
+    """验证 Phase 1 全部 P1 修复：SolveFactorSnapshot 拒收缩放因子、异常路径原子回滚、终轮 Huber 保护 w>1e5。"""
+    H1 = csc_matrix(np.eye(3))
+    H2 = csc_matrix(np.eye(3))
+    fake_fac = object()
+
+    snap_clean = se_wls_solver.SolveFactorSnapshot(h_id=id(H1), solver=object(), factor=fake_fac, is_unscaled_undamped=True)
+    snap_scaled = se_wls_solver.SolveFactorSnapshot(h_id=id(H1), solver=object(), factor=fake_fac, is_unscaled_undamped=False)
+    assert snap_clean.get_factor(H1, require_unscaled_undamped=True) is fake_fac
+    assert snap_clean.get_factor(H2, require_unscaled_undamped=True) is None
+    assert snap_scaled.get_factor(H1, require_unscaled_undamped=True) is None
+    assert snap_scaled.get_factor(H1, require_unscaled_undamped=False) is fake_fac
+
+    # P1-3: run_trial_fn 篡改状态后抛出异常时，finally 仍必须触发原子回滚
+    orig_w = np.array([100.0, 100.0], dtype=np.float64)
+    orig_z = np.array([1.01, 5.0], dtype=np.float64)
+    base_res = SimpleNamespace(converged=True, x=np.array([1.0]), objective=0.1)
+    mutated = {"w": 100.0}
+
+    def _boom_trial(_rows):
+        mutated["w"] = 9999.0
+        raise RuntimeError("simulated trial solver crash")
+
+    ok_ex, res_ex, pos_ex, rows_ex = se_bdr_engine.run_transactional_post_bdr_re_inclusion(
+        base_res,
+        [0, 1],
+        orig_weights=orig_w,
+        orig_z=orig_z,
+        base_threshold=4.0,
+        eval_z_post_fn=lambda _x: np.array([1.0, 1.0]),
+        run_trial_fn=_boom_trial,
+        extract_trial_residuals_fn=lambda tr, rr: tr.residual[rr],
+        snapshot_fn=lambda: mutated["w"],
+        rollback_fn=lambda snap: mutated.__setitem__("w", snap),
+    )
+    assert ok_ex is False
+    assert res_ex is base_res
+    assert pos_ex == [] and rows_ex == []
+    assert mutated["w"] == 100.0
+
+    # P1-4: run_terminal_huber_fallback_stage 自动保护 w > 1e5 的高权物理等式约束
+    captured_prot: list = []
+
+    def _fake_huber(_ev, _re, _ja, _seed, _w, prot_arg, **_kw):
+        captured_prot.append(np.asarray(prot_arg, dtype=bool).copy())
+        return None
+
+    monkeypatch.setattr(se_bdr_engine, "run_huber_irls_warmup", _fake_huber)
+    unconv_res = SimpleNamespace(converged=False, x=np.array([1.0]), objective=10.0)
+    se_bdr_engine.run_terminal_huber_fallback_stage(
+        unconv_res,
+        seeds=[np.array([1.0])],
+        evaluate_fn=lambda _x, _o: None,
+        residual_fn=lambda _z, _o: None,
+        jacobian_fn=lambda _x: None,
+        estimate_final_fn=lambda _x, _w: None,
+        eff_weights=np.array([100.0, 1.0e6, 250.0], dtype=np.float64),
+        protected_mask=np.array([False, False, True], dtype=bool),
+        reweight_real_mask=np.array([True, False, False], dtype=bool),
+        v_cols=np.array([0], dtype=np.intp),
+        a_cols=None,
+        v_min=0.5,
+        v_max=1.5,
+        max_iter=20,
+    )
+    assert len(captured_prot) == 1
+    assert captured_prot[0].tolist() == [False, True, True]
+
+
+def test_phase1_inc_ctx_mismatch_fast_clean_and_all_p2_tails() -> None:
+    """验证 P1-1/P1-2 门控、P2-1/P2-2/P2-3 及 3 处小尾巴全量收口。"""
+    from scipy.sparse import csr_matrix, diags
+    from secore import native_kernels
+    from secore.se_math import exact_leverage_for_candidate_rows
+
+    # P1-2 + P2-2: 错位 prev_weights（两轮前多删了一行）应被拦截并安全回落，且无坏数据 fast_clean 不置 fast_screen_used=True
+    rng = np.random.default_rng(123)
+    n, m = 600, 1200
+    scales = np.ones(n, dtype=np.float64)
+    H = csr_matrix(rng.standard_normal((m, n)) * (rng.random((m, n)) < 0.01) + np.vstack([np.eye(n), np.eye(n)]))
+    w_prev_stale = np.ones(m, dtype=np.float64)
+    w_cur = np.ones(m, dtype=np.float64)
+    w_cur[[2, 5]] = 0.0  # 实际少了 2 行，但 removed_local_rows 只传 [5] -> 必须拦截增量路径！
+    s_cur = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    s_cur.solve((H.T @ diags(np.sqrt(w_cur))).tocsc(), np.ones(n), damping=0.0, auto_scale=False)
+    fac_cur = s_cur.last_linear_factor
+    assert fac_cur is not None
+    lev_dummy = np.full(m, 0.2, dtype=np.float64)
+    r_clean = np.full(m, 0.01, dtype=np.float64)
+    act_cur = w_cur > 0.0
+    prop_out: list = []
+    hit_ok, fast_used, items, norm_lb = se_bdr_engine.run_scaled_fast_bdr_screen(
+        H=H,
+        residual=r_clean,
+        weights=w_cur,
+        is_protected=np.zeros(m, dtype=bool),
+        factor=fac_cur,
+        state_scales=scales,
+        threshold=3.0,
+        row_thresholds=np.full(m, 3.0, dtype=np.float64),
+        max_candidates=20,
+        active_mask=act_cur,
+        prev_leverage=lev_dummy,
+        prev_H=H,
+        prev_weights=w_prev_stale,
+        prev_factor=fac_cur,
+        prev_state_scales=scales,
+        removed_local_rows=[5],
+        state_delta_vec=np.zeros(n, dtype=np.float64),
+        prop_lev_out=prop_out,
+        make_bad_item_fn=lambda rp, rn: SimpleNamespace(row_pos=rp, normalized_residual=rn),
+    )
+    assert hit_ok is True
+    assert items == []
+    assert fast_used is False  # 未放宽行门限的严格 fast_clean 不触发额外全网选元求逆
+    assert prop_out == []      # 错位上下文被拦截，未走错误增量传播
+    assert norm_lb is not None and float(norm_lb[0]) > 0.0
+
+    # P1-1: 流体/多能冻结因子严格门控与 H_eff 因果一致性
+    fl_est = inspect.getsource(fluid_se.FluidStateEstimator.estimate)
+    me_est = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy)
+    assert "_solve_state_f[\"clean_unscaled\"]" in fl_est
+    assert "last_H_eff_frozen_f.T" in fl_est
+    assert "self._last_linear_factor = None" in fl_est
+    assert "SolveFactorSnapshot(" in fl_est
+    assert "_me_solve_state[\"clean_unscaled\"]" in me_est
+    assert "me_last_H_eff_frozen.T" in me_est
+    assert "pin_out_f" in me_est
+    assert "SolveFactorSnapshot(" in me_est
+
+    # P2-1 & 3 小尾巴
+    he_bdr = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl)
+    assert "objective_scale=0.5" in he_bdr
+    assert "objective_scale=1.0" not in he_bdr
+    fl_id = inspect.getsource(fluid_se.FluidStateEstimator.identify_bad_data)
+    assert "z_est=np.asarray(z_est_thr_f, dtype=np.float64)" in fl_id
+    assert "_pipe_law_contiguous_cache" in inspect.getsource(fluid_se.FluidStateEstimator._pipe_law_values)
+
+    # P2-3: C++17 新增 3 核越界校验与 OpenMP 并行
+    cpp_src = (Path(native_kernels.__file__).parent / "_native.cpp").read_text(encoding="utf-8")
+    assert "index out of bounds in eval_dc_branch_power_values" in cpp_src
+    assert "index out of bounds in eval_fluid_pipe_law" in cpp_src
+    assert "index out of bounds in eval_fluid_upwind_mix" in cpp_src
+    assert "eps_q and m_reg must be positive finite values" in cpp_src
+    assert cpp_src.count("#pragma omp parallel for schedule(static)") >= 3
+
+    # 3 处残余死导入清零
+    me_head = "\n".join(Path(multi_energy_se.__file__).read_text(encoding="utf-8").splitlines()[:25])
+    assert "block_diag" not in me_head and "hstack" not in me_head
+    hy_head = "\n".join(Path(hybrid_se.__file__).read_text(encoding="utf-8").splitlines()[:95])
+    assert "from secore.se_result import SEResult" not in hy_head

@@ -60,6 +60,7 @@ from secore.se_bdr_engine import (
     compute_fast_clean_normalized_lower_bound,
     extract_bound_factor,
     run_scaled_fast_bdr_screen,
+    run_transactional_post_bdr_re_inclusion,
     try_scaled_woodbury_tail_warm_start,
 )
 from secore.se_math import (
@@ -101,9 +102,20 @@ from secore.se_math import (
     unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import (
+    SolveFactorSnapshot,
     clamp_favorable_lm_drop,
     try_anderson_extrapolation_step,
 )
+try:
+    from secore.native_kernels import (
+        eval_fluid_pipe_law_native as NATIVE_EVAL_FLUID_PIPE_LAW,
+        eval_fluid_upwind_mix_native as NATIVE_EVAL_FLUID_UPWIND_MIX,
+        is_native_kernels_available as NATIVE_IS_AVAILABLE,
+    )
+except Exception:
+    NATIVE_EVAL_FLUID_PIPE_LAW = None
+    NATIVE_EVAL_FLUID_UPWIND_MIX = None
+    NATIVE_IS_AVAILABLE = None
 from secore.se_result import SEResult
 
 
@@ -506,11 +518,37 @@ class FluidStateEstimator:
         """本构行值：(π_i - π_j - q·sqrt(q²+q_s²)/c²) / (σ_e·sqrt(W))。"""
         net = self.network
         _pi_base, q_s = self._pipe_law_parameters()
-        e = net.passive_edge_pos[pidx]
-        c = np.maximum(np.asarray(net.edge_conductance[e], dtype=np.float64), 1e-12)
+        s_e = self._pipe_law_scale_for(pidx)
+        # 预缓存全量无源管段的连续拓扑与电导数组，全量求值时零花式索引拷贝
+        cache_key = id(net.passive_edge_pos)
+        cached_pl = getattr(self, "_pipe_law_contiguous_cache", None)
+        if cached_pl is None or cached_pl[0] != cache_key:
+            pe_all = net.passive_edge_pos
+            ei_all = np.ascontiguousarray(net.edge_i[pe_all], dtype=np.int64)
+            ej_all = np.ascontiguousarray(net.edge_j[pe_all], dtype=np.int64)
+            c_all = np.ascontiguousarray(np.maximum(np.asarray(net.edge_conductance[pe_all], dtype=np.float64), 1e-12), dtype=np.float64)
+            cached_pl = (cache_key, ei_all, ej_all, c_all, int(pe_all.size))
+            self._pipe_law_contiguous_cache = cached_pl
+        _, ei_all, ej_all, c_all, n_pe = cached_pl
+        is_full_seq = (
+            int(pidx.size) == n_pe
+            and (n_pe == 0 or (int(pidx[0]) == 0 and int(pidx[-1]) == n_pe - 1))
+        )
+        if is_full_seq:
+            ei_use, ej_use, c_use = ei_all, ej_all, c_all
+        else:
+            ei_use = ei_all[pidx]
+            ej_use = ej_all[pidx]
+            c_use = c_all[pidx]
+        if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE() and NATIVE_EVAL_FLUID_PIPE_LAW is not None:
+            nat_out = NATIVE_EVAL_FLUID_PIPE_LAW(
+                x, ei_use, ej_use, c_use, pidx, s_e, int(self.base_passive_flow), float(q_s)
+            )
+            if nat_out is not None:
+                return nat_out
         q = np.asarray(x[self.base_passive_flow + pidx], dtype=np.float64)
-        d = x[net.edge_i[e]] - x[net.edge_j[e]]
-        return (d - q * np.sqrt(q * q + q_s * q_s) / (c * c)) * self._pipe_law_scale_for(pidx)
+        d = x[ei_use] - x[ej_use]
+        return (d - q * np.sqrt(q * q + q_s * q_s) / (c_use * c_use)) * s_e
 
     def _pipe_law_jacobian_parts(self, x: np.ndarray, rows: np.ndarray, pidx: np.ndarray):
         """本构行稀疏雅可比三元组：∂/∂π_i = s_e，∂/∂π_j = -s_e，∂/∂q = -s_e(2q²+q_s²)/(c²·sqrt(q²+q_s²))，s_e = 1/(σ_e·sqrt(W))。"""
@@ -3008,6 +3046,23 @@ class FluidStateEstimator:
         eps_q = float(FluidStateEstimator.TBAL_EPS_Q)
         eps_gate = float(FluidStateEstimator.TBAL_EPS_GATE)
         m_reg = float(FluidStateEstimator.TBAL_M_REG)
+        if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE() and NATIVE_EVAL_FLUID_UPWIND_MIX is not None:
+            nat_tbal = NATIVE_EVAL_FLUID_UPWIND_MIX(
+                x,
+                flow,
+                he_k,
+                tbal_plan["he_edge"],
+                tbal_plan["he_inflow_sign"],
+                tbal_plan["self_col"],
+                tbal_plan["he_other_col"],
+                tbal_plan["he_loss"],
+                tbal_plan["he_amb"],
+                eps_q,
+                eps_gate,
+                m_reg,
+            )
+            if nat_tbal is not None:
+                return nat_tbal
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         w_up = np.where(
             q_in <= 0.0,
@@ -5850,6 +5905,10 @@ class FluidStateEstimator:
         pre_escape_max_correction = np.inf
         last_used_damping = 0.0
         self._last_aat_solver = None
+        self._last_aat_solver_entry = None
+        self._last_linear_factor = None
+        self._last_linear_factor_entry = None
+        self._last_factor_snapshot = None
         target_weight = weight.copy()
         self._last_weight_used = target_weight
         state_scales = self.state_base_scales()
@@ -6114,9 +6173,13 @@ class FluidStateEstimator:
             tb_r_valid = tb_r_valid[(tb_r_valid >= 0) & (tb_r_valid < tbal_row_mask_est.size)]
             tbal_row_mask_est[tb_r_valid] = True
 
+        _solve_state_f: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None}
+
         def _solve_step(H_cur: csr_matrix, res_cur: np.ndarray, damping_val: float, x_cur: Optional[np.ndarray] = None):
             """在无量纲标幺状态空间 x_pu = x / D_x 下组装并求解正规方程，再还原物理增量 dx = D_x * dx_pu。"""
             nonlocal aat_plan, gain
+            _solve_state_f["clean_unscaled"] = False
+            _solve_state_f["H_eff"] = None
             x_ref = x if x_cur is None else x_cur
             if (
                 tbal_row_mask_est is not None
@@ -6212,6 +6275,9 @@ class FluidStateEstimator:
                             return_factor_diag=False,
                             damping=0.0,
                         )
+                        if not bool(np.any(weak_th_f)) and not bool(np.any(dead_th_f)):
+                            _solve_state_f["clean_unscaled"] = True
+                            _solve_state_f["H_eff"] = H_cur
                     dx_pu = np.asarray(dx_raw, dtype=np.float64)
                     if dx_pu.size and bool(np.any(weak_th_f)):
                         dx_pu = dx_pu.copy()
@@ -6233,6 +6299,8 @@ class FluidStateEstimator:
                         dyn_jump_ref = np.ones(0, dtype=np.float64)
                     if dx_pu.size and ((not np.all(np.isfinite(dx_pu))) or float(np.max(np.abs(dx_pu) / dyn_jump_ref)) > 200.0):
                         # 无阻尼步出现超巨幅标幺跳变（近奇异方向）：按约束感知阻尼度量启用微幅阻尼重算安全方向
+                        _solve_state_f["clean_unscaled"] = False
+                        _solve_state_f["H_eff"] = None
                         _damp_metric_holder["d"] = diag_g
                         col_scale = np.where(zero_mask_aat, 1.0, 1.0 / np.sqrt(np.maximum(diag_damp_aat, 1e-12)))
                         A_scaled = A_pu.copy()
@@ -6330,11 +6398,21 @@ class FluidStateEstimator:
                 huber_real_mask[valid_zi] = False
 
         self._cur_solve_iter = 99
+        frozen_steps_f = 0
+        frozen_fail_count_f = 0
+        last_factor_x_disp_f = 0.0
+        prev_step_clean_undamped_f = False
+        prev_factor_clean_unscaled_f = False
+        last_H_eff_frozen_f = None
+        prev_rel_correction_f = np.inf
+        last_diag_g_frozen_f: Optional[np.ndarray] = None
         for iteration in range(1, eff_fluid_max_iter + 1):
             self._cur_solve_iter = iteration
+            mixed_refreshed_f = False
             if self._mixed_active() and iteration in (2, 4):
                 self._refresh_pipe_law_sigma(x)
                 cached_z_est = cached_residual = cached_objective = None
+                mixed_refreshed_f = True
             H_step = None
             if cached_z_est is not None:
                 z_est = cached_z_est
@@ -6364,18 +6442,52 @@ class FluidStateEstimator:
                     if w_gm_changed:
                         weight = w_gm_eff
                 objective = float(np.dot(weight, residual * residual))
-            H = H_step if H_step is not None else self.jacobian_sparse(x)
 
+            # 主迭代冻结因子（严格限定上步为无缩放无阻尼纯净分解，且沿用与分解完全一致的 H_eff 保持水力→热力因果解耦）
             dx = None
             rhs = None
             diag_g = None
             pinned_pot = np.empty(0, dtype=np.intp)
             step_damping = lm_damping
             _damp_metric_holder["d"] = None
-            try:
-                dx, rhs, diag_g, pinned_pot = _solve_step(H, residual, step_damping)
-            except (MatrixRankWarning, RuntimeError, ValueError):
-                dx = None
+            used_frozen_step_f = False
+            if (
+                use_aat
+                and aat_solver is not None
+                and self.state_count >= 500
+                and step_damping == 0.0
+                and huber_base_weight is None
+                and not mixed_refreshed_f
+                and not zi_softened
+                and prev_factor_clean_unscaled_f
+                and last_H_eff_frozen_f is not None
+                and H is not None
+                and H_step is None
+                and prev_step_clean_undamped_f
+                and prev_rel_correction_f < 5e-2
+                and last_factor_x_disp_f < 0.12
+                and frozen_steps_f < 3
+                and frozen_fail_count_f < 2
+            ):
+                rhs_f_try = np.asarray(last_H_eff_frozen_f.T @ (weight * residual), dtype=np.float64).ravel()
+                if rhs_f_try.size == self.state_count and _box_active_pinned(x, rhs_f_try).size == 0:
+                    dx_pu_try = aat_solver.solve_with_cached_factor(rhs_f_try * state_scales)
+                    if dx_pu_try is not None and dx_pu_try.size == self.state_count and np.all(np.isfinite(dx_pu_try)):
+                        dx_f_try = dx_pu_try * state_scales
+                        rel_f_try = float(np.max(np.abs(dx_f_try) / np.maximum(state_scales, 1.0)))
+                        if rel_f_try < self.tol or rel_f_try <= 0.45 * prev_rel_correction_f:
+                            dx = dx_f_try
+                            rhs = rhs_f_try
+                            diag_g = last_diag_g_frozen_f
+                            used_frozen_step_f = True
+                        else:
+                            frozen_fail_count_f += 1
+            if not used_frozen_step_f:
+                H = H_step if H_step is not None else self.jacobian_sparse(x)
+                try:
+                    dx, rhs, diag_g, pinned_pot = _solve_step(H, residual, step_damping)
+                except (MatrixRankWarning, RuntimeError, ValueError):
+                    dx = None
             if dx is None or (dx.size and not np.all(np.isfinite(dx))):
                 if step_damping == 0.0:
                     singular_fail_count += 1
@@ -6883,6 +6995,24 @@ class FluidStateEstimator:
                     tr_ctrl.notify_damping_activated(lm_damping, cached_objective)
                     backtrack_streak = 0
             prev_max_correction = max_correction
+            prev_rel_correction_f = rel_correction
+            if used_frozen_step_f:
+                frozen_steps_f += 1
+                last_factor_x_disp_f += actual_rel_dx
+            else:
+                frozen_steps_f = 0
+                last_factor_x_disp_f = 0.0
+                prev_factor_clean_unscaled_f = bool(_solve_state_f["clean_unscaled"])
+                last_H_eff_frozen_f = _solve_state_f["H_eff"] if prev_factor_clean_unscaled_f else None
+                if diag_g is not None:
+                    last_diag_g_frozen_f = diag_g
+            prev_step_clean_undamped_f = bool(
+                step_damping == 0.0
+                and accepted_step >= 0.95
+                and pinned_pot.size == 0
+                and not zi_softened
+                and prev_factor_clean_unscaled_f
+            )
             # 势能差零空间共模精确对齐步（Laplacian Kernel Common-Mode Subspace Step）：
             # 所有无源支路本构与流量平衡仅依赖势能差 Δπ = π_i - π_j，沿全 1 势能向量平移严格保持无源流量与本构残差不变，
             # 直接消除对角 Marquardt 阻尼被高导支路差分项放大后对全网基准压力共模模态的锁死效应。
@@ -7378,8 +7508,16 @@ class FluidStateEstimator:
                 pass
         pin_solver_cache.clear()
 
-        # 仅当终轮无阻尼且未开启 Huber 重加权时，以 (id(H), factor/solver) 强绑定缓存供坏数据杠杆与 Woodbury 复用
-        if _huber_irls_k is None and last_used_damping == 0.0 and evaluated_at_final_x:
+        # 仅当终轮为无阻尼、无缩放纯净分解且未开启 Huber 重加权/未复用冻结旧因子时，写入强类型 SolveFactorSnapshot 供 BDR/Woodbury 复用
+        _fin_clean_f = bool(
+            _huber_irls_k is None
+            and last_used_damping == 0.0
+            and evaluated_at_final_x
+            and frozen_steps_f == 0
+            and (not use_aat or _solve_state_f["clean_unscaled"])
+            and H is not None
+        )
+        if _fin_clean_f:
             self._last_aat_solver = aat_solver if use_aat else None
             self._last_aat_solver_entry = (id(H), aat_solver) if (use_aat and aat_solver is not None) else None
             self._last_linear_factor = (
@@ -7390,11 +7528,18 @@ class FluidStateEstimator:
             self._last_linear_factor_entry = (
                 (id(H), self._last_linear_factor) if self._last_linear_factor is not None else None
             )
+            self._last_factor_snapshot = SolveFactorSnapshot(
+                h_id=id(H),
+                solver=self._last_aat_solver,
+                factor=self._last_linear_factor,
+                is_unscaled_undamped=True,
+            )
         else:
             self._last_aat_solver = None
             self._last_aat_solver_entry = None
             self._last_linear_factor = None
             self._last_linear_factor_entry = None
+            self._last_factor_snapshot = None
 
         need_explicit_gain = (self.state_count <= 5000) or (self._last_linear_factor is None)
         if not evaluated_at_final_x:
@@ -7881,6 +8026,12 @@ class FluidStateEstimator:
                 H_id_pu = H_id_csr.copy()
                 H_id_pu.data = H_id_csr.data * np.asarray(f_sc_id, dtype=np.float64)[H_id_csr.indices]
                 jac_row_norms_f = np.sqrt(np.asarray(H_id_pu.power(2).sum(axis=1)).ravel())
+        # 幅值代理采用留一预测（与 ẑ 同号取小）：粗差会把 ẑ 拖向自身而自抬门限，留一预测不含该量测自身影响
+        z_est_thr_f = (
+            deleted_prediction_magnitude_proxy(z_vals_f_id, result.z_est, result.residual, weights, leverage)
+            if (z_vals_f_id is not None and result.z_est is not None and leverage is not None)
+            else result.z_est
+        )
         eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
             threshold_value,
             n_eff if n_eff > 0 else int(np.count_nonzero(weights > 0.0)),
@@ -7892,12 +8043,7 @@ class FluidStateEstimator:
             critical_mask=critical_mask,
             group_ids=fluid_group_ids,
             z_values=z_vals_f_id,
-            # 幅值代理采用留一预测（与 ẑ 同号取小）：粗差会把 ẑ 拖向自身而自抬门限，留一预测不含该量测自身影响
-            z_est=(
-                deleted_prediction_magnitude_proxy(z_vals_f_id, result.z_est, result.residual, weights, leverage)
-                if (z_vals_f_id is not None and result.z_est is not None and leverage is not None)
-                else result.z_est
-            ),
+            z_est=z_est_thr_f,
             leverage=leverage,
             jacobian_row_norms=jac_row_norms_f,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
@@ -7910,7 +8056,7 @@ class FluidStateEstimator:
             fluid_group_ids is not None
             and table is not None
             and z_vals_f_id is not None
-            and result.z_est is not None
+            and z_est_thr_f is not None
             and result.x is not None
             and self.n_potential > 0
         ):
@@ -7926,13 +8072,14 @@ class FluidStateEstimator:
                 normalized=normalized,
                 weights=weights,
                 z_values=z_vals_f_id,
-                z_est=np.asarray(result.z_est, dtype=np.float64),
+                z_est=np.asarray(z_est_thr_f, dtype=np.float64),
                 leverage=leverage,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
                 update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False)),
                 mem_key_base=-50000,
             )
         self._last_fluid_per_row_thr = per_row_thr
+        self._last_fluid_leverage = (id(result), leverage) if leverage is not None else None
         self._last_fluid_group_ids = fluid_group_ids
         hit_pos = (
             np.flatnonzero(normalized > per_row_thr)
@@ -8323,6 +8470,7 @@ class FluidStateEstimator:
             fluid_scale_profile = SEScaleProfile.for_problem(self.state_count, n_meas, multi_solve=True)
             fluid_fast_screen_used = False
             fluid_need_final_full_verify = False
+            inc_state_f: Dict[str, Any] = {"ctx": None}
             # 弹性大网 BDR 安全护栏（由 SEScaleProfile 驱动，快速筛查降耗后较旧硬编码 26/34 更充裕）
             auto_large_fluid_round_cap = (
                 (32 if self.state_count >= 30000 else (40 if self.state_count >= 5000 else 0))
@@ -8440,6 +8588,7 @@ class FluidStateEstimator:
                 if res.converged or bool(getattr(res, "_iter_capped", False)):
                     unconverged_streak = 0
                 consecutive_rejected_rounds = 0
+                inc_state_f["ctx"] = None
                 need_identify = True
                 return True
             def _try_feasibility_certificate() -> bool:
@@ -8505,6 +8654,7 @@ class FluidStateEstimator:
                     return False
                 return _try_reanchor_fluid_critical_outliers([], crit_rows=rows_c, norm_override=strength_c)
 
+            last_f_removed_rows: Optional[List[int]] = None
             while len(removed_items) < burst_total_cap:
                 fluid_round_idx += 1
                 if need_identify:
@@ -8516,10 +8666,19 @@ class FluidStateEstimator:
                         )
                     )
                     fast_hit_ok = False
-                    # 大网中间收敛轮快速精准筛查（免费严格下界 + CHOLMOD/PARDISO 标幺因子多右端回代，免整网选元求逆）
+                    # 大网中间收敛轮快速精准筛查（优先标幺删行增量杠杆传播，回落标幺免费下界+多右端精确回代）
                     prev_f_row_thr_s = getattr(self, "_last_fluid_per_row_thr", None)
-                    cached_f_solver = extract_bound_factor(getattr(self, "_last_aat_solver_entry", None), res.H)
-                    cached_f_fac = cached_f_solver.last_cholmod_factor if cached_f_solver is not None else None
+                    snap_f_cur = getattr(self, "_last_factor_snapshot", None)
+                    cached_f_fac = (
+                        snap_f_cur.get_factor(res.H, require_unscaled_undamped=True)
+                        if isinstance(snap_f_cur, SolveFactorSnapshot)
+                        else None
+                    )
+                    if cached_f_fac is None:
+                        cached_f_solver = extract_bound_factor(getattr(self, "_last_aat_solver_entry", None), res.H)
+                        cached_f_fac = (
+                            cached_f_solver.last_cholmod_factor if cached_f_solver is not None else None
+                        ) or extract_bound_factor(getattr(self, "_last_linear_factor_entry", None), res.H)
                     if (
                         fluid_scale_profile.fast_init_screen_enabled
                         and fluid_round_idx >= 2
@@ -8539,6 +8698,18 @@ class FluidStateEstimator:
                             if (table is not None and int(table.value.size) == n_meas)
                             else np.asarray([m_it.value for m_it in self.active_measurements], dtype=np.float64)
                         )
+                        prop_f_holder: List[Any] = []
+                        cur_inc_f = inc_state_f["ctx"]
+                        inc_dx_f = (
+                            (res.x - cur_inc_f["x"])
+                            if (
+                                cur_inc_f is not None
+                                and res.x is not None
+                                and cur_inc_f.get("x") is not None
+                                and res.x.size == cur_inc_f["x"].size
+                            )
+                            else None
+                        )
                         fast_hit_ok, fluid_fast_screen_used, bad_list, norm_res_fs = run_scaled_fast_bdr_screen(
                             H=res.H,
                             residual=res.residual,
@@ -8550,6 +8721,15 @@ class FluidStateEstimator:
                             row_thresholds=prev_f_row_thr_s,
                             max_candidates=int(fluid_scale_profile.screen_primary_cap),
                             active_mask=active_mask,
+                            prev_leverage=cur_inc_f["lev"] if cur_inc_f is not None else None,
+                            prev_H=cur_inc_f["H"] if cur_inc_f is not None else None,
+                            prev_weights=cur_inc_f["w"] if cur_inc_f is not None else None,
+                            prev_factor=cur_inc_f["fac"] if cur_inc_f is not None else None,
+                            prev_state_scales=cur_inc_f["scales"] if cur_inc_f is not None else None,
+                            removed_local_rows=last_f_removed_rows,
+                            state_delta_vec=inc_dx_f,
+                            allow_fast_final_verify=False,
+                            prop_lev_out=prop_f_holder,
                             make_bad_item_fn=lambda rp_int, rn_v: BadDataItem(
                                 measurement=(
                                     measurement_from_table_row(table, rp_int)
@@ -8565,14 +8745,49 @@ class FluidStateEstimator:
                         )
                         if fast_hit_ok and norm_res_fs is not None:
                             norm_res = norm_res_fs
+                        if prop_f_holder and prop_f_holder[0] is not None:
+                            inc_state_f["ctx"] = {
+                                "lev": prop_f_holder[0],
+                                "H": res.H,
+                                "w": cur_weight.copy(),
+                                "fac": cached_f_fac,
+                                "scales": np.asarray(st_sc_f, dtype=np.float64).copy(),
+                                "x": res.x.copy() if res.x is not None else None,
+                            }
+                        elif fast_hit_ok:
+                            # 快筛命中但未产出传播杠杆时立即清空旧基准，杜绝跨轮失步
+                            inc_state_f["ctx"] = None
                     if not fast_hit_ok:
                         bad_list, norm_res = self.identify_bad_data(
                             res,
                             threshold=threshold_value,
                             weight_override=cur_weight,
                         )
+                        fl_lev_pair = getattr(self, "_last_fluid_leverage", None)
+                        if (
+                            isinstance(fl_lev_pair, tuple)
+                            and len(fl_lev_pair) == 2
+                            and fl_lev_pair[0] == id(res)
+                            and fl_lev_pair[1] is not None
+                            and res.H is not None
+                            and cached_f_fac is not None
+                        ):
+                            st_sc_id = getattr(res, "_state_base_scales", None)
+                            if st_sc_id is None or np.asarray(st_sc_id).size != self.state_count:
+                                st_sc_id = self.state_base_scales()
+                            inc_state_f["ctx"] = {
+                                "lev": fl_lev_pair[1],
+                                "H": res.H,
+                                "w": cur_weight.copy(),
+                                "fac": cached_f_fac,
+                                "scales": np.asarray(st_sc_id, dtype=np.float64).copy(),
+                                "x": res.x.copy() if res.x is not None else None,
+                            }
+                        else:
+                            inc_state_f["ctx"] = None
                         fluid_fast_screen_used = False
                         fluid_need_final_full_verify = False
+                    last_f_removed_rows = None
                     col_degrees = compute_active_column_degrees(res.H, active_mask, cur_weight)
                     cur_struct_rank = None
                     row_to_item = {int(it.row_pos): it for it in bad_list}
@@ -8898,7 +9113,9 @@ class FluidStateEstimator:
                         and res.residual is not None
                     ):
                         wb_f_solver_ref = extract_bound_factor(getattr(self, "_last_aat_solver_entry", None), res.H)
-                        wb_f_fac = wb_f_solver_ref.last_cholmod_factor if wb_f_solver_ref is not None else None
+                        wb_f_fac = (
+                            wb_f_solver_ref.last_cholmod_factor if wb_f_solver_ref is not None else None
+                        ) or extract_bound_factor(getattr(self, "_last_linear_factor_entry", None), res.H)
                         if wb_f_fac is not None:
                             wb_sc_f = getattr(res, "_state_base_scales", None)
                             if wb_sc_f is None or np.asarray(wb_sc_f).size != self.state_count:
@@ -9092,6 +9309,7 @@ class FluidStateEstimator:
                             else:
                                 unconverged_streak += 1
                         consecutive_rejected_rounds = 0
+                        last_f_removed_rows = [int(r) for r in trial_rows]
                         need_identify = True
                         accepted_trial = True
                         break
@@ -9257,86 +9475,67 @@ class FluidStateEstimator:
                 if final_f_res.converged or (not res.converged and np.isfinite(final_f_res.objective)):
                     res = final_f_res
                     need_identify = True
-            # 终解后验一致性重纳入检验（Posterior Consistency Re-admission）：
+            # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）：
             # 拦截前期未收敛/局部盆地暂态残差引发的健康量测误删，仅在终解处严格一致且热启复算收敛通过时提交恢复。
-            if (
-                res.converged
-                and removed_items
-                and res.x is not None
-                and np.all(np.isfinite(res.x))
-            ):
-                tau_f_ra = max(float(threshold_value), 3.0)
-                try:
-                    z_post_f = self.evaluate(res.x)
-                    z_meas_f = (
-                        np.asarray(table.value, dtype=np.float64)
-                        if (table is not None and int(table.value.size) == n_meas)
-                        else np.asarray([item.value for item in self.active_measurements], dtype=np.float64)
+            if res.converged and removed_items and res.x is not None and np.all(np.isfinite(res.x)):
+                z_meas_f = (
+                    np.asarray(table.value, dtype=np.float64)
+                    if (table is not None and int(table.value.size) == n_meas)
+                    else np.asarray([item.value for item in self.active_measurements], dtype=np.float64)
+                )
+                _fl_snap_keys = ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
+                _w_ra_holder: Dict[str, Any] = {}
+
+                def _run_fl_ra_trial(ra_rows_f: List[int]):
+                    w_ra_f = cur_weight.copy()
+                    w_ra_f[ra_rows_f] = base_weight[ra_rows_f]
+                    _w_ra_holder["w"] = w_ra_f
+                    return self.estimate(
+                        x0=res.x.copy(),
+                        observability=obs,
+                        _weight_override=w_ra_f,
+                        _hint_lm_damping=0.0,
+                        _max_iter_cap=min(int(self.max_iter), 20),
+                        _skip_terminal_alm=False,
+                        _allow_bdr_inexact_stop=False,
                     )
-                    ra_f_pos: List[int] = []
-                    ra_f_rows: List[int] = []
-                    for pos_i, it_f in enumerate(removed_items):
-                        r_idx_f = int(it_f.row_pos)
-                        if 0 <= r_idx_f < n_meas and r_idx_f < z_post_f.size:
-                            w_f_orig = float(base_weight[r_idx_f])
-                            if np.isfinite(w_f_orig) and w_f_orig > 0.0:
-                                rp_f = float(z_meas_f[r_idx_f]) - float(z_post_f[r_idx_f])
-                                if np.isfinite(rp_f) and float(np.sqrt(w_f_orig)) * abs(rp_f) <= 0.55 * tau_f_ra:
-                                    ra_f_pos.append(pos_i)
-                                    ra_f_rows.append(r_idx_f)
-                    if ra_f_rows:
-                        snap_f_ra = tuple(
-                            None if (v := getattr(self, ak, None)) is None else v.copy()
-                            for ak in ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
-                        )
-                        w_ra_f = cur_weight.copy()
-                        w_ra_f[ra_f_rows] = base_weight[ra_f_rows]
-                        ra_f_res = self.estimate(
-                            x0=res.x.copy(),
-                            observability=obs,
-                            _weight_override=w_ra_f,
-                            _hint_lm_damping=0.0,
-                            _max_iter_cap=min(int(self.max_iter), 20),
-                            _skip_terminal_alm=False,
-                            _allow_bdr_inexact_stop=False,
-                        )
-                        ra_f_ok = False
-                        if ra_f_res.converged and ra_f_res.x is not None and np.all(np.isfinite(ra_f_res.x)) and ra_f_res.residual is not None:
-                            u_ra_f = np.sqrt(np.maximum(base_weight[ra_f_rows], 0.0)) * np.abs(ra_f_res.residual[ra_f_rows])
-                            obj_cap_f = max(
-                                float(res.objective) * 1.5 + 1.0e-2,
-                                float(res.objective) + 0.8 * float(len(ra_f_rows)) * (tau_f_ra * tau_f_ra),
-                            )
-                            if (
-                                np.all(np.isfinite(u_ra_f))
-                                and float(np.max(u_ra_f)) <= 0.85 * tau_f_ra
-                                and np.isfinite(ra_f_res.objective)
-                                and float(ra_f_res.objective) <= obj_cap_f
-                            ):
-                                ra_f_ok = True
-                        if ra_f_ok:
-                            cur_weight = w_ra_f
-                            active_mask[ra_f_rows] = True
-                            act_tbl_ra = getattr(self.active_measurements, "table", None)
-                            tbl_st_ra = measurement_table_status_code(act_tbl_ra) if act_tbl_ra is not None else None
-                            for r_idx_f in ra_f_rows:
-                                removed_rows_set.discard(r_idx_f)
-                                if act_tbl_ra is not None and r_idx_f < int(act_tbl_ra.idx.size):
-                                    act_tbl_ra.valid[r_idx_f] = True
-                                    if tbl_st_ra is not None:
-                                        tbl_st_ra[r_idx_f] = MEAS_STATUS_NORMAL
-                            ra_f_drop = set(ra_f_pos)
-                            for pos_i in ra_f_pos:
-                                removed_items[pos_i].measurement.valid = True
-                                removed_items[pos_i].measurement.status = MEAS_STATUS_NORMAL
-                            removed_items = [it for pos_i, it in enumerate(removed_items) if pos_i not in ra_f_drop]
-                            res = ra_f_res
-                            need_identify = True
-                        else:
-                            for ak, v in zip(("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv"), snap_f_ra):
-                                setattr(self, ak, None if v is None else v.copy())
-                except Exception:
-                    pass
+
+                ra_f_ok, ra_f_res, ra_f_pos, ra_f_rows = run_transactional_post_bdr_re_inclusion(
+                    res,
+                    [int(it_f.row_pos) for it_f in removed_items],
+                    orig_weights=base_weight,
+                    orig_z=z_meas_f,
+                    base_threshold=float(threshold_value),
+                    eval_z_post_fn=self.evaluate,
+                    run_trial_fn=_run_fl_ra_trial,
+                    extract_trial_residuals_fn=lambda tr_r, r_rows: (
+                        tr_r.residual[r_rows] if tr_r.residual is not None else None
+                    ),
+                    snapshot_fn=lambda: tuple(
+                        None if (v := getattr(self, ak, None)) is None else v.copy() for ak in _fl_snap_keys
+                    ),
+                    rollback_fn=lambda snap: [
+                        setattr(self, ak, None if v is None else v.copy()) for ak, v in zip(_fl_snap_keys, snap)
+                    ],
+                )
+                if ra_f_ok:
+                    cur_weight = _w_ra_holder["w"]
+                    active_mask[ra_f_rows] = True
+                    act_tbl_ra = getattr(self.active_measurements, "table", None)
+                    tbl_st_ra = measurement_table_status_code(act_tbl_ra) if act_tbl_ra is not None else None
+                    for r_idx_f in ra_f_rows:
+                        removed_rows_set.discard(r_idx_f)
+                        if act_tbl_ra is not None and r_idx_f < int(act_tbl_ra.idx.size):
+                            act_tbl_ra.valid[r_idx_f] = True
+                            if tbl_st_ra is not None:
+                                tbl_st_ra[r_idx_f] = MEAS_STATUS_NORMAL
+                    ra_f_drop = set(ra_f_pos)
+                    for pos_i in ra_f_pos:
+                        removed_items[pos_i].measurement.valid = True
+                        removed_items[pos_i].measurement.status = MEAS_STATUS_NORMAL
+                    removed_items = [it for pos_i, it in enumerate(removed_items) if pos_i not in ra_f_drop]
+                    res = ra_f_res
+                    need_identify = True
             if res.converged or (np.isfinite(res.objective) and np.all(np.isfinite(res.x))):
                 prev_x_proj = res.x
                 res = self._apply_terminal_conservation_projection(res, weight_override=cur_weight)

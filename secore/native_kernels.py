@@ -380,3 +380,116 @@ def parse_meas_bulk_bytes_native(
         return res if isinstance(res, bytes) else None
     except Exception:
         return None
+
+
+def eval_dc_branch_power_values_native(
+    values: np.ndarray,
+    rows: np.ndarray,
+    bi: np.ndarray,
+    bj: np.ndarray,
+    inv_r: np.ndarray,
+    voltage: np.ndarray,
+    mode: int,
+) -> bool:
+    """调用 C++17 单遍核计算直流支路功率/电流（mode: 0=P_FROM, 1=P_TO, 2=I_FROM, 3=I_TO）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "eval_dc_branch_power_values", None)
+    if fn is None:
+        return False
+    try:
+        return bool(
+            fn(
+                values,
+                np.ascontiguousarray(rows, dtype=np.int64),
+                np.ascontiguousarray(bi, dtype=np.int64),
+                np.ascontiguousarray(bj, dtype=np.int64),
+                np.ascontiguousarray(inv_r, dtype=np.float64),
+                np.ascontiguousarray(voltage, dtype=np.float64),
+                int(mode),
+            )
+        )
+    except Exception:
+        return False
+
+
+def eval_fluid_pipe_law_native(
+    x: np.ndarray,
+    ei: np.ndarray,
+    ej: np.ndarray,
+    conductance: np.ndarray,
+    pidx: np.ndarray,
+    scale_e: np.ndarray,
+    base_passive_flow: int,
+    q_s: float,
+) -> Optional[np.ndarray]:
+    """调用 C++17 单遍核计算流体混合列式无源管段本构残差。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "eval_fluid_pipe_law", None)
+    if fn is None:
+        return None
+    try:
+        pidx_c = np.ascontiguousarray(pidx, dtype=np.int64)
+        out = np.empty(pidx_c.size, dtype=np.float64)
+        ok = bool(
+            fn(
+                np.ascontiguousarray(x, dtype=np.float64),
+                np.ascontiguousarray(ei, dtype=np.int64),
+                np.ascontiguousarray(ej, dtype=np.int64),
+                np.ascontiguousarray(conductance, dtype=np.float64),
+                pidx_c,
+                np.ascontiguousarray(scale_e, dtype=np.float64),
+                out,
+                int(base_passive_flow),
+                float(q_s),
+            )
+        )
+        return out if ok else None
+    except Exception:
+        return None
+
+
+def eval_fluid_upwind_mix_native(
+    x: np.ndarray,
+    flow: np.ndarray,
+    he_k: np.ndarray,
+    he_edge: np.ndarray,
+    he_inflow_sign: np.ndarray,
+    self_col: np.ndarray,
+    he_other_col: np.ndarray,
+    he_loss: np.ndarray,
+    he_amb: np.ndarray,
+    eps_q: float,
+    eps_gate: float,
+    m_reg: float,
+) -> Optional[np.ndarray]:
+    """调用 C++17 单遍核计算单侧 C^1 保正迎风热混合/比焓守恒残差。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "eval_fluid_upwind_mix", None)
+    if fn is None:
+        return None
+    try:
+        sc_c = np.ascontiguousarray(self_col, dtype=np.int64)
+        out = np.empty(sc_c.size, dtype=np.float64)
+        ok = bool(
+            fn(
+                np.ascontiguousarray(x, dtype=np.float64),
+                np.ascontiguousarray(flow, dtype=np.float64),
+                np.ascontiguousarray(he_k, dtype=np.int64),
+                np.ascontiguousarray(he_edge, dtype=np.int64),
+                np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
+                sc_c,
+                np.ascontiguousarray(he_other_col, dtype=np.int64),
+                np.ascontiguousarray(he_loss, dtype=np.float64),
+                np.ascontiguousarray(he_amb, dtype=np.float64),
+                out,
+                float(eps_q),
+                float(eps_gate),
+                float(m_reg),
+            )
+        )
+        return out if ok else None
+    except Exception:
+        return None

@@ -1,19 +1,19 @@
 """交直流混联电侧状态估计 Mixin 引擎（AC + DC + DCACConverter 联合状态估计、补盲与坏数据辨识）。"""
 from __future__ import annotations
 
-import argparse
 import sys
 import time
 import warnings
-from copy import copy, deepcopy
-from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.sparse import block_diag, coo_matrix, csr_matrix, diags, eye as sparse_eye, hstack, vstack
-from scipy.sparse.linalg import spsolve
+from scipy.sparse import (
+    diags,
+    eye as sparse_eye,
+    hstack,
+)
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -22,11 +22,7 @@ for path in (ROOT_DIR, ROOT_DIR / "model", ROOT_DIR / "lfcore"):
         sys.path.insert(0, str(path))
 
 from algorithm_parameters import (
-    DEFAULT_SE_PARAMETER_FILE,
-    StateEstimationParameters,
-    load_se_parameters,
     resolve_adaptive_bad_data_caps,
-    resolve_auto_extreme_bad_data_caps,
     resolve_bad_data_limits,
     resolve_effective_pseudo_cap,
     resolve_severe_bad_data_burst_caps,
@@ -34,19 +30,6 @@ from algorithm_parameters import (
 from paths import measurement_file, model_file
 from efile_read import _read_efile_rows
 from hybrid_lf import HybridPowerNetwork
-from model.multi_energy_model import (
-    MultiEnergyContext,
-    attach_multi_energy_context,
-    build_multi_energy_context_from_rows,
-    electric_heat_balance_residual,
-    gas_electric_balance_residual,
-    gas_electric_dependent_value,
-    gas_heat_balance_residual,
-    hydrogen_electric_balance_residual,
-    hydrogen_electric_dependent_value,
-    steam_electric_balance_residual,
-    steam_electric_dependent_value,
-)
 from model.ac_array_model import (
     BRANCH_COLS as AC_BRANCH_COLS,
     BUS_COLS as AC_BUS_COLS,
@@ -71,37 +54,25 @@ from model.dc_array_model import (
     SWITCH_COLS as DC_SWITCH_COLS,
     ZERO_BRANCH_COLS as DC_ZERO_BRANCH_COLS,
 )
-from model.ppc_topology import (
-    build_ac_ppc_with_topology_from_efile_rows,
-    build_dc_ppc_with_topology_from_efile_rows,
-    build_hybrid_ppc_with_topology_from_efile_rows,
-)
+from model.ppc_topology import build_hybrid_ppc_with_topology_from_efile_rows
 from model.meas_array_model import (
     attach_device_pos_from_name_arrays,
-    build_meas_ppc_from_e_file,
-    copy_meas_ppc,
-    measurement_list_from_meas_ppc,
     sync_meas_ppc_from_measurement_table,
 )
 from model.meas_type import (
     DEVICE_TYPE_ACBreak,
-    DEVICE_TYPE_ACBreakConstraint,
     DEVICE_TYPE_ACBranch,
     DEVICE_TYPE_ACGenerator,
     DEVICE_TYPE_ACLoad,
     DEVICE_TYPE_ACNode,
-    DEVICE_TYPE_ACACConverter,
     DEVICE_TYPE_ACPowerBalance,
     DEVICE_TYPE_ACSwitch,
     DEVICE_TYPE_ACSwitchConstraint,
     DEVICE_TYPE_ACTransformer,
     DEVICE_TYPE_ACThreeWindingTransformer,
     DEVICE_TYPE_ACZeroBranch,
-    DEVICE_TYPE_ACZeroBranchConstraint,
     DEVICE_TYPE_DCBreak,
-    DEVICE_TYPE_DCBreakConstraint,
     DEVICE_TYPE_DCBranch,
-    DEVICE_TYPE_DCDCConverter,
     DEVICE_TYPE_DCACConverter,
     DEVICE_TYPE_DCGenerator,
     DEVICE_TYPE_DCLoad,
@@ -110,13 +81,10 @@ from model.meas_type import (
     DEVICE_TYPE_DCSwitch,
     DEVICE_TYPE_DCSwitchConstraint,
     DEVICE_TYPE_DCZeroBranch,
-    DEVICE_TYPE_DCZeroBranchConstraint,
     DEVICE_TYPE_CODES,
     DEVICE_TYPE_NAMES,
     MEAS_TYPE_AC_ANGLE_IGNORED,
     MEAS_TYPE_I_AC,
-    MEAS_TYPE_FLOW_BALANCE,
-    MEAS_TYPE_PIPE_LAW,
     MEAS_TYPE_I_DC,
     MEAS_TYPE_I_FROM,
     MEAS_TYPE_I_GEN,
@@ -155,7 +123,6 @@ from model.meas_model import (
     MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
-    MEAS_STATUS_REMOVED,
     VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
     Measurement,
     MeasurementList,
@@ -179,10 +146,6 @@ from secore.ac_se import (
     _build_ac_se_ppc_namespace,
 )
 from secore.dc_se import DCStateEstimator, _build_dc_se_ppc_namespace
-from secore.gas_se import GasStateEstimator
-from secore.heat_se import HeatStateEstimator
-from secore.hydro_se import HydroStateEstimator
-from secore.steam_se import SteamStateEstimator
 from secore.se_array_plan import (
     MeasurementPartitions,
     append_active_measurement_view,
@@ -199,27 +162,17 @@ from secore.se_array_plan import (
 from secore.se_bdr_engine import (
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
-    compute_fast_clean_normalized_lower_bound,
-    detect_converged_residual_anomaly,
     ensure_usable_aat_solver,
-    extract_bound_factor,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
-    select_post_bdr_re_inclusion_candidates,
-    try_scaled_woodbury_tail_warm_start,
-    validate_post_bdr_re_inclusion,
+    run_terminal_huber_fallback_stage,
 )
 from secore.se_math import (
     AndersonAccelerator,
     NielsenTrustRegionController,
-    nielsen_lm_damping_update,
     projected_box_kkt_residual,
-    CHOLMOD_ANALYZE_AAT,
-    CHOLMOD_CHOLESKY,
-    CHOLMOD_CHOLESKY_AAT,
     CholmodAAtNormalEquationPlan,
     CholmodAAtNormalEquationSolver,
-    LowerNormalEquationCscPlan,
     NormalEquationSolver,
     SEScaleProfile,
     SparseJacobianBuilder,
@@ -228,7 +181,6 @@ from secore.se_math import (
     build_electric_measurement_group_ids,
     build_equilibrated_superlu_factor,
     build_normal_equations,
-    build_switch_current_curvature_columns,
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
@@ -239,31 +191,23 @@ from secore.se_math import (
     compute_electric_lookahead_conjunctive_residuals,
     compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
-    compute_schweppe_gm_weights,
     decorrelate_bad_data_candidates_one_step,
     deleted_prediction_magnitude_proxy,
     detect_active_box_pinned_cols,
-    estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
-    full_normal_equation_from_lower,
     is_aat_normal_solver_available,
     is_critical_leverage_row,
     is_sparse_matrix,
-    inverse_gain_for_bad_data,
     matrix_is_empty,
-    measurement_leverage,
     measurement_leverage_for_bad_data,
     newton_lookahead_residual,
-    bound_infeasibility_certificate_rows,
     observability_rank_details,
     observability_weak_direction,
     partition_single_degree_critical_rows,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
-    run_huber_irls_warmup,
     screen_bad_data_after_removal,
-    screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
@@ -276,6 +220,7 @@ from secore.se_math import (
     unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import (
+    clamp_favorable_lm_drop,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
@@ -283,7 +228,6 @@ from secore.se_wls_solver import (
 from secore.se_result import (
     SEResult,
     build_seresult_full_from_table,
-    build_seresult_summary,
     build_seresult_summary_from_table,
     normalize_seresult_result_mode,
 )
@@ -7387,6 +7331,7 @@ class HybridElectricEstimatorMixin:
             used_woodbury_step = False
             used_sw_curv = False
             used_box_pin_step = False
+            used_lm_guard_step = False
             pinned_cols = np.empty(0, dtype=np.intp)
             cur_rhs_inf = np.inf
             rhs = None
@@ -7604,7 +7549,7 @@ class HybridElectricEstimatorMixin:
                             solve_operand = hstack([normal_operand, V_curv], format="csc")
                             used_sw_curv = True
                         if pinned_cols.size > 0:
-                            dx_pin, pin_ok, step_damping, _ = solve_box_pinned_with_lm_guard(
+                            dx_pin, pin_ok, step_damping, _used_pin_lm_h = solve_box_pinned_with_lm_guard(
                                 solve_operand,
                                 None,
                                 rhs,
@@ -7612,8 +7557,10 @@ class HybridElectricEstimatorMixin:
                                 step_damping=step_damping,
                                 box_pin_cache=box_pin_cache,
                                 needs_lm_guard_fn=_hybrid_dx_needs_lm_guard,
-                                lm_guard_ladder=(1e-2, 1e-1, 1.0, 10.0),
+                                lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                             )
+                            if _used_pin_lm_h:
+                                used_lm_guard_step = True
                             if pin_ok:
                                 dx = dx_pin
                                 normal_factor_diag = None
@@ -7628,7 +7575,7 @@ class HybridElectricEstimatorMixin:
                                     curv_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
                                 eff_aat_solver = curv_aat_solver
                             _prev_damp_hyb = step_damping
-                            dx, normal_factor_diag, step_damping, _aat_ok_h, _spd_fail_h, _ = solve_aat_with_lm_guard(
+                            dx, normal_factor_diag, step_damping, _aat_ok_h, _spd_fail_h, _used_aat_lm_h = solve_aat_with_lm_guard(
                                 eff_aat_solver,
                                 solve_operand,
                                 rhs,
@@ -7636,9 +7583,11 @@ class HybridElectricEstimatorMixin:
                                 n_state=self.n_state,
                                 needs_lm_guard_fn=_hybrid_dx_needs_lm_guard,
                                 constraint_col_mask=hyb_constraint_col_mask,
-                                lm_guard_ladder=(1e-2, 1e-1, 1.0, 10.0),
+                                lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                                 check_solved_before_guard=True,
                             )
+                            if _used_aat_lm_h:
+                                used_lm_guard_step = True
                             if _aat_ok_h:
                                 solved_via_aat = True
                             if _prev_damp_hyb == 0.0:
@@ -7705,7 +7654,7 @@ class HybridElectricEstimatorMixin:
                         x, rhs, v_cols, v_min_bound, v_max_bound, margin=1e-4
                     )
                     if pinned_cols.size > 0 and solve_gain is not None:
-                        dx_pin, pin_ok, step_damping, _ = solve_box_pinned_with_lm_guard(
+                        dx_pin, pin_ok, step_damping, _used_pin_lm_g = solve_box_pinned_with_lm_guard(
                             None,
                             solve_gain,
                             rhs,
@@ -7713,8 +7662,10 @@ class HybridElectricEstimatorMixin:
                             step_damping=step_damping,
                             box_pin_cache=box_pin_cache,
                             needs_lm_guard_fn=_hybrid_dx_needs_lm_guard,
-                            lm_guard_ladder=(1e-2, 1e-1, 1.0, 10.0),
+                            lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                         )
+                        if _used_pin_lm_g:
+                            used_lm_guard_step = True
                         if pin_ok:
                             dx = dx_pin
                             normal_factor_diag = None
@@ -7729,7 +7680,7 @@ class HybridElectricEstimatorMixin:
                             damping=step_damping,
                         )
                         if step_damping == 0.0 and _hybrid_dx_needs_lm_guard(dx, strict_step=True):
-                            for beta_try in (1e-2, 1e-1, 1.0, 10.0):
+                            for beta_try in tr_ctrl.lm_guard_damping_ladder():
                                 dx_lm, diag_lm = normal_solver.solve(
                                     solve_gain,
                                     rhs,
@@ -7740,6 +7691,7 @@ class HybridElectricEstimatorMixin:
                                     dx = dx_lm
                                     normal_factor_diag = diag_lm
                                     step_damping = beta_try
+                                    used_lm_guard_step = True
                                     if not _hybrid_dx_needs_lm_guard(dx, strict_step=False):
                                         break
                     if start is not None:
@@ -8075,11 +8027,20 @@ class HybridElectricEstimatorMixin:
                     if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                     else None
                 )
+                lm_drop_hyb = clamp_favorable_lm_drop(
+                    gn_actual_drop,
+                    rhs,
+                    dx,
+                    diag_reg_lm,
+                    step_scale=accepted_step if accepted_step is not None else 0.0,
+                    step_damping=step_damping,
+                    half_obj=True,
+                )
                 new_d, _rho_lm = tr_ctrl.update(
                     step_damping,
                     rhs,
                     dx,
-                    gn_actual_drop,
+                    lm_drop_hyb,
                     accepted_step if accepted_step is not None else 0.0,
                     current_obj=objective,
                     half_obj=True,
@@ -8137,7 +8098,7 @@ class HybridElectricEstimatorMixin:
                     hyb_micro_damp_streak = 0
                 if abs(new_d - step_damping) > max(1e-12, 0.05 * max(new_d, step_damping)):
                     prev_step_accepted = False
-            elif (not curvature_damping_active) and step_damping > 0.0:
+            elif used_lm_guard_step and step_damping > 0.0:
                 # 连续 3 步无阻尼方向触发 LM 护栏拦截时，正式移交信赖域控制器管控，杜绝每轮双倍分解与阻尼清零循环
                 lm_guard_streak += 1
                 if lm_guard_streak >= 3:
@@ -9772,7 +9733,7 @@ class HybridElectricEstimatorMixin:
             normalized=normalized,
             weights=weights,
             z_values=z_vals_id,
-            z_est=result.z_est,
+            z_est=z_est_thr_id,
             leverage=leverage,
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
@@ -10289,7 +10250,7 @@ class HybridElectricEstimatorMixin:
                 normalized=fast_norm,
                 weights=w_cur,
                 z_values=z_vals_fast,
-                z_est=res_obj.z_est,
+                z_est=z_est_thr_fast,
                 leverage=fast_lev,
                 protected_mask=base_is_pseudo,
                 critical_mask=fast_crit,
@@ -11896,9 +11857,10 @@ class HybridElectricEstimatorMixin:
                 _reset_anchor(result, cur_factor, cur_leverage)
                 if not bad_items:
                     if result.converged:
-                        sliced_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=True)
-                        self._last_bad_data_cache = (id(sliced_res), float(base_threshold), [], normalized_sliced)
-                        return sliced_res
+                        normalized = np.zeros(n_base, dtype=np.float64)
+                        normalized[keep_rows_cur] = normalized_sliced
+                        full_normalized_valid = True
+                        return True
                     normalized = None
                     full_normalized_valid = True
                     return None
@@ -11909,6 +11871,7 @@ class HybridElectricEstimatorMixin:
                 full_normalized_valid = True
                 return None
             accepted_removal = False
+            early_clean_done = False
             if (
                 full_normalized_valid
                 and len(candidates) >= 2
@@ -12255,9 +12218,12 @@ class HybridElectricEstimatorMixin:
                                 wb_rows,
                             )
                             if early_done is not None:
-                                return early_done, removed
+                                early_clean_done = True
+                                break
                             accepted_removal = True
                             break
+            if early_clean_done:
+                break
             if accepted_removal:
                 continue
             single_rejects = 0
@@ -12385,8 +12351,11 @@ class HybridElectricEstimatorMixin:
                     wb_rows,
                 )
                 if early_done is not None:
-                    return early_done, removed
+                    early_clean_done = True
+                    break
                 accepted_removal = True
+                break
+            if early_clean_done:
                 break
             if not accepted_removal:
                 if not full_normalized_valid:
@@ -12413,7 +12382,7 @@ class HybridElectricEstimatorMixin:
         if not result.converged:
             _ensure_exact_result(iter_cap=None, allow_handoff=False)
         if not result.converged:
-            # 交直流终轮 Huber IRLS (k=4.5) 温/平双启稳健兜底：与 AC/流体/多能求解器对齐，收口强冲突残余量测
+            # 交直流终轮 Huber IRLS (k=4.5) 温/平双启稳健兜底（统一调用 se_bdr_engine）
             eff_z_hub = masked_values if masked_values is not None else base_z
             eff_w_hub = masked_weights if need_slice_finalize else base_weights
             v_cols_hb = np.asarray(getattr(self, "voltage_cols", ()), dtype=np.intp)
@@ -12421,59 +12390,28 @@ class HybridElectricEstimatorMixin:
             a_cols_hb = raw_th_hb[raw_th_hb >= 0].astype(np.intp, copy=False) if raw_th_hb.size else np.empty(0, dtype=np.intp)
             warm_hb_x0 = _warm_start_x0(result, x0)[0] if result.x is not None else None
             flat_hb_x0 = self.initial_state(flat=True)
-            hb_seeds = [warm_hb_x0, flat_hb_x0] if warm_hb_x0 is not None else [flat_hb_x0]
-            for seed_hb in hb_seeds:
-                try:
-                    warm_hb = run_huber_irls_warmup(
-                        lambda xv, out_z: self.evaluate(xv, base_measurements, out=out_z),
-                        lambda ze, out_r: self._measurement_residual(eff_z_hub, ze, base_measurements, out=out_r),
-                        lambda xv: self.jacobian_sparse(xv, base_measurements),
-                        seed_hb,
-                        eff_w_hub,
-                        base_is_pseudo,
-                        v_cols=v_cols_hb,
-                        a_cols=a_cols_hb,
-                        v_min=float(self.voltage_min),
-                        v_max=float(self.voltage_max),
-                        a_min_rad=float(self.angle_min_rad),
-                        a_max_rad=float(self.angle_max_rad),
-                        max_iter=min(25, int(self.max_iter)),
-                        huber_k=4.5,
-                        shared_aat_solver=shared_aat_solver,
-                        shared_aat_plan=shared_aat_plan,
-                    )
-                except Exception:
-                    warm_hb = None
-                if warm_hb is None:
-                    continue
-                x_hb, r_hb, _ = warm_hb
-                if not np.all(np.isfinite(x_hb)) or r_hb.size != eff_w_hub.size:
-                    continue
-                w_hb_eff = eff_w_hub.copy()
-                real_hb = active_mask & (w_hb_eff > 1.0e-3) & (w_hb_eff <= 1.0e5)
-                if base_table is not None and int(base_table.idx.size) == n_base:
-                    dt_hb = np.asarray(base_table.device_type_code, dtype=np.int16)
-                    mt_hb = np.asarray(base_table.meas_type_code, dtype=np.int16)
-                    real_hb &= (
-                        (~np.isin(dt_hb, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
-                        & (mt_hb != MEAS_TYPE_P_LOSS_BALANCE)
-                    )
-                if base_is_pseudo is not None and base_is_pseudo.size == n_base:
-                    real_hb &= ~base_is_pseudo
-                if np.any(real_hb):
-                    u_hb = np.sqrt(np.maximum(w_hb_eff[real_hb], 0.0)) * np.abs(r_hb[real_hb])
-                    bg_hb = max(1.0, robust_half_normal_scale(u_hb))
-                    c_hb = 4.5 * bg_hb
-                    over_hb = u_hb > c_hb
-                    if np.any(over_hb):
-                        idx_hb = np.flatnonzero(real_hb)[over_hb]
-                        w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
-                hb_fin = self.estimate(
+            real_hb = active_mask & (eff_w_hub > 1.0e-3) & (eff_w_hub <= 1.0e5)
+            if base_table is not None and int(base_table.idx.size) == n_base:
+                dt_hb = np.asarray(base_table.device_type_code, dtype=np.int16)
+                mt_hb = np.asarray(base_table.meas_type_code, dtype=np.int16)
+                real_hb &= (
+                    (~np.isin(dt_hb, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+                    & (mt_hb != MEAS_TYPE_P_LOSS_BALANCE)
+                )
+            if base_is_pseudo is not None and base_is_pseudo.size == n_base:
+                real_hb &= ~base_is_pseudo
+            hb_hyb_ok, result = run_terminal_huber_fallback_stage(
+                result,
+                seeds=[warm_hb_x0, flat_hb_x0],
+                evaluate_fn=lambda xv, out_z: self.evaluate(xv, base_measurements, out=out_z),
+                residual_fn=lambda ze, out_r: self._measurement_residual(eff_z_hub, ze, base_measurements, out=out_r),
+                jacobian_fn=lambda xv: self.jacobian_sparse(xv, base_measurements),
+                estimate_final_fn=lambda x_hb, w_hb: self.estimate(
                     measurements=base_measurements,
                     x0=x_hb,
                     verbose=verbose,
                     _defer_observability=need_slice_finalize,
-                    _weight_override=w_hb_eff,
+                    _weight_override=w_hb,
                     _value_override=masked_values,
                     _shared_aat_solver=shared_aat_solver,
                     _shared_aat_plan=shared_aat_plan,
@@ -12482,13 +12420,25 @@ class HybridElectricEstimatorMixin:
                     _max_iter_cap=None,
                     _allow_curvature_stall_handoff=False,
                     _allow_bdr_coarse_stop=False,
-                )
-                if hb_fin.converged:
-                    hb_fin.objective = float(np.dot(eff_w_hub, hb_fin.residual * hb_fin.residual))
-                    result = hb_fin
-                    cur_factor = _extract_hyb_factor(result)
-                    full_normalized_valid = False
-                    break
+                ),
+                eff_weights=eff_w_hub,
+                protected_mask=base_is_pseudo,
+                reweight_real_mask=real_hb,
+                v_cols=v_cols_hb,
+                a_cols=a_cols_hb,
+                v_min=float(self.voltage_min),
+                v_max=float(self.voltage_max),
+                a_min_rad=float(self.angle_min_rad),
+                a_max_rad=float(self.angle_max_rad),
+                max_iter=int(self.max_iter),
+                huber_k=4.5,
+                objective_scale=0.5,
+                shared_aat_solver=shared_aat_solver,
+                shared_aat_plan=shared_aat_plan,
+            )
+            if hb_hyb_ok:
+                cur_factor = _extract_hyb_factor(result)
+                full_normalized_valid = False
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
         if base_table is not None:
             z_meas_h_ra = np.asarray(base_table.value, dtype=np.float64)

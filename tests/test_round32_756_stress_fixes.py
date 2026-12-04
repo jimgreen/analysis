@@ -160,20 +160,26 @@ def test_adaptive_threshold_mid_pressure_resists_unconverged_ze_collapse_and_zer
 
 def test_round32_posterior_readmission_and_me_creep_handoff_contracts() -> None:
     """验证第 32 轮求解器核心架构契约：
-    1) 多能与单域流体 BDR 终末阶段均实现事务性终解后验一致性重纳入检验（且使用 np.sqrt、含失败回滚）；
+    1) 多能与单域流体 BDR 终末阶段均通过统一引擎 se_bdr_engine.run_transactional_post_bdr_re_inclusion
+       实现事务性终解后验一致性重纳入检验（且使用 sqrt、含 0.55/0.85 门控与失败回滚）；
     2) 多能估计器热启动渐近超慢线性爬行移交判据存在且受限在有兜底链路下生效。"""
+    from secore.se_bdr_engine import run_transactional_post_bdr_re_inclusion
+
+    ra_engine_src = inspect.getsource(run_transactional_post_bdr_re_inclusion)
+    assert "ratio: float = 0.55" in ra_engine_src
+    assert "max_u_ratio: float = 0.85" in ra_engine_src
+    assert "rollback_fn(snap)" in ra_engine_src
+
     me_bdr_src = inspect.getsource(HybridStateEstimator._estimate_multi_energy_with_bad_data_removal_impl)
     assert "removed_global_rows" in me_bdr_src
-    assert "z_post_all = self._evaluate_multi_energy(result.x)" in me_bdr_src
-    assert "saved_ra_w = self._multi_energy_weight[ra_glob_rows].copy()" in me_bdr_src
-    assert "0.55 * tau_ra" in me_bdr_src
-    assert "0.85 * tau_ra" in me_bdr_src
+    assert "run_transactional_post_bdr_re_inclusion(" in me_bdr_src
+    assert "eval_z_post_fn=self._evaluate_multi_energy" in me_bdr_src
+    assert "rollback_fn=_rollback_me_ra" in me_bdr_src
 
     fl_bdr_src = inspect.getsource(FluidStateEstimator._estimate_with_bad_data_removal_impl)
-    assert "z_post_f = self.evaluate(res.x)" in fl_bdr_src
-    assert "0.55 * tau_f_ra" in fl_bdr_src
-    assert "0.85 * tau_f_ra" in fl_bdr_src
-    assert "snap_f_ra" in fl_bdr_src
+    assert "run_transactional_post_bdr_re_inclusion(" in fl_bdr_src
+    assert "eval_z_post_fn=self.evaluate" in fl_bdr_src
+    assert "rollback_fn=" in fl_bdr_src
 
     me_est_src = inspect.getsource(HybridStateEstimator._estimate_multi_energy)
     assert "win24_drop <= 5.0e-2" in me_est_src

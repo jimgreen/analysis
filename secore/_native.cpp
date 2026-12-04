@@ -2094,6 +2094,314 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
     return PyBytes_FromStringAndSize(unique_names_joined.data(), static_cast<Py_ssize_t>(unique_names_joined.size()));
 }
 
+// ============================================================================
+// 12. C++17 直流支路功率/电流单遍求值核 (mode: 0=P_FROM, 1=P_TO, 2=I_FROM, 3=I_TO)
+// ============================================================================
+static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
+    PyObject *obj_values = nullptr, *obj_rows = nullptr;
+    PyObject *obj_bi = nullptr, *obj_bj = nullptr, *obj_inv_r = nullptr, *obj_v = nullptr;
+    int mode = 0;
+    if (!PyArg_ParseTuple(args, "OOOOOOi", &obj_values, &obj_rows, &obj_bi, &obj_bj, &obj_inv_r, &obj_v, &mode)) {
+        return nullptr;
+    }
+    if (mode < 0 || mode > 3) {
+        PyErr_SetString(PyExc_ValueError, "mode must be in [0, 3]");
+        return nullptr;
+    }
+    PyBufGuard g_val, g_rows, g_bi, g_bj, g_invr, g_v;
+    if (!g_val.acquire(obj_values, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_rows.acquire(obj_rows, PyBUF_C_CONTIGUOUS) ||
+        !g_bi.acquire(obj_bi, PyBUF_C_CONTIGUOUS) ||
+        !g_bj.acquire(obj_bj, PyBUF_C_CONTIGUOUS) ||
+        !g_invr.acquire(obj_inv_r, PyBUF_C_CONTIGUOUS) ||
+        !g_v.acquire(obj_v, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int64View rows, bi, bj;
+    if (!rows.bind(g_rows.view, "rows") || !bi.bind(g_bi.view, "bi") || !bj.bind(g_bj.view, "bj")) {
+        return nullptr;
+    }
+    if (g_val.view.itemsize != 8 || g_invr.view.itemsize != 8 || g_v.view.itemsize != 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_dc_branch_power_values");
+        return nullptr;
+    }
+    const int64_t m = rows.size;
+    const int64_t val_len = static_cast<int64_t>(g_val.view.len / 8);
+    const int64_t invr_len = static_cast<int64_t>(g_invr.view.len / 8);
+    const int64_t v_len = static_cast<int64_t>(g_v.view.len / 8);
+    if (bi.size != m || bj.size != m || invr_len != m) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in eval_dc_branch_power_values");
+        return nullptr;
+    }
+    double* values = static_cast<double*>(g_val.view.buf);
+    const double* inv_r = static_cast<const double*>(g_invr.view.buf);
+    const double* v = static_cast<const double*>(g_v.view.buf);
+    bool bounds_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t rk = rows.ptr[k];
+        const int64_t ik = bi.ptr[k];
+        const int64_t jk = bj.ptr[k];
+        if (rk < 0 || rk >= val_len || ik < 0 || ik >= v_len || jk < 0 || jk >= v_len) {
+            bounds_ok = false;
+            break;
+        }
+    }
+    if (bounds_ok) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(m >= 4096)
+#endif
+        for (int64_t k = 0; k < m; ++k) {
+            const double vi = v[bi.ptr[k]];
+            const double vj = v[bj.ptr[k]];
+            const double cur = (vi - vj) * inv_r[k];
+            double res = 0.0;
+            if (mode == 0) {
+                res = vi * cur;
+            } else if (mode == 1) {
+                res = -vj * cur;
+            } else if (mode == 2) {
+                res = cur;
+            } else {
+                res = -cur;
+            }
+            values[rows.ptr[k]] = res;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_dc_branch_power_values");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 13. C++17 流体混合本构单遍求值核: (x_i - x_j - q*sqrt(q^2+q_s^2)/c^2) * s_e
+// ============================================================================
+static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
+    PyObject *obj_x = nullptr, *obj_ei = nullptr, *obj_ej = nullptr;
+    PyObject *obj_c = nullptr, *obj_pidx = nullptr, *obj_se = nullptr, *obj_out = nullptr;
+    int64_t base_pf = 0;
+    double q_s = 0.0;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOLd",
+            &obj_x, &obj_ei, &obj_ej, &obj_c, &obj_pidx, &obj_se, &obj_out, &base_pf, &q_s)) {
+        return nullptr;
+    }
+    if (base_pf < 0 || !std::isfinite(q_s)) {
+        PyErr_SetString(PyExc_ValueError, "invalid base_pf or q_s in eval_fluid_pipe_law");
+        return nullptr;
+    }
+    PyBufGuard g_x, g_ei, g_ej, g_c, g_pidx, g_se, g_out;
+    if (!g_x.acquire(obj_x, PyBUF_C_CONTIGUOUS) ||
+        !g_ei.acquire(obj_ei, PyBUF_C_CONTIGUOUS) ||
+        !g_ej.acquire(obj_ej, PyBUF_C_CONTIGUOUS) ||
+        !g_c.acquire(obj_c, PyBUF_C_CONTIGUOUS) ||
+        !g_pidx.acquire(obj_pidx, PyBUF_C_CONTIGUOUS) ||
+        !g_se.acquire(obj_se, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int64View ei, ej, pidx;
+    if (!ei.bind(g_ei.view, "ei") || !ej.bind(g_ej.view, "ej") || !pidx.bind(g_pidx.view, "pidx")) {
+        return nullptr;
+    }
+    if (g_x.view.itemsize != 8 || g_c.view.itemsize != 8 || g_se.view.itemsize != 8 || g_out.view.itemsize != 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_pipe_law");
+        return nullptr;
+    }
+    const int64_t m = pidx.size;
+    const int64_t x_len = static_cast<int64_t>(g_x.view.len / 8);
+    const int64_t c_len = static_cast<int64_t>(g_c.view.len / 8);
+    const int64_t se_len = static_cast<int64_t>(g_se.view.len / 8);
+    const int64_t out_len = static_cast<int64_t>(g_out.view.len / 8);
+    if (ei.size != m || ej.size != m || c_len != m || se_len != m || out_len != m) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in eval_fluid_pipe_law");
+        return nullptr;
+    }
+    const double* x = static_cast<const double*>(g_x.view.buf);
+    const double* c_arr = static_cast<const double*>(g_c.view.buf);
+    const double* se = static_cast<const double*>(g_se.view.buf);
+    double* out = static_cast<double*>(g_out.view.buf);
+    const double qs2 = q_s * q_s;
+    bool bounds_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t ik = ei.ptr[k];
+        const int64_t jk = ej.ptr[k];
+        const int64_t qk = base_pf + pidx.ptr[k];
+        if (ik < 0 || ik >= x_len || jk < 0 || jk >= x_len || qk < 0 || qk >= x_len) {
+            bounds_ok = false;
+            break;
+        }
+    }
+    if (bounds_ok) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(m >= 4096)
+#endif
+        for (int64_t k = 0; k < m; ++k) {
+            const double d = x[ei.ptr[k]] - x[ej.ptr[k]];
+            const double q = x[base_pf + pidx.ptr[k]];
+            const double c = c_arr[k] > 1.0e-12 ? c_arr[k] : 1.0e-12;
+            out[k] = (d - q * std::sqrt(q * q + qs2) / (c * c)) * se[k];
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_fluid_pipe_law");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 14. C++17 单侧 C^1 保正迎风热混合/比焓守恒无相消单遍归约核
+// ============================================================================
+static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
+    PyObject *obj_x = nullptr, *obj_flow = nullptr, *obj_he_k = nullptr, *obj_he_edge = nullptr;
+    PyObject *obj_he_sign = nullptr, *obj_self_col = nullptr, *obj_other_col = nullptr;
+    PyObject *obj_he_loss = nullptr, *obj_he_amb = nullptr, *obj_out = nullptr;
+    double eps_q = 1.0e-3, eps_gate = 1.0e-6, m_reg = 1.0e-3;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOOOddd",
+            &obj_x, &obj_flow, &obj_he_k, &obj_he_edge, &obj_he_sign,
+            &obj_self_col, &obj_other_col, &obj_he_loss, &obj_he_amb, &obj_out,
+            &eps_q, &eps_gate, &m_reg)) {
+        return nullptr;
+    }
+    if (!(eps_q > 0.0) || !(m_reg > 0.0) || !(eps_gate >= 0.0) ||
+        !std::isfinite(eps_q) || !std::isfinite(m_reg) || !std::isfinite(eps_gate)) {
+        PyErr_SetString(PyExc_ValueError, "eps_q and m_reg must be positive finite values");
+        return nullptr;
+    }
+    PyBufGuard g_x, g_fl, g_hk, g_he, g_hs, g_sc, g_oc, g_hl, g_ha, g_out;
+    if (!g_x.acquire(obj_x, PyBUF_C_CONTIGUOUS) ||
+        !g_fl.acquire(obj_flow, PyBUF_C_CONTIGUOUS) ||
+        !g_hk.acquire(obj_he_k, PyBUF_C_CONTIGUOUS) ||
+        !g_he.acquire(obj_he_edge, PyBUF_C_CONTIGUOUS) ||
+        !g_hs.acquire(obj_he_sign, PyBUF_C_CONTIGUOUS) ||
+        !g_sc.acquire(obj_self_col, PyBUF_C_CONTIGUOUS) ||
+        !g_oc.acquire(obj_other_col, PyBUF_C_CONTIGUOUS) ||
+        !g_hl.acquire(obj_he_loss, PyBUF_C_CONTIGUOUS) ||
+        !g_ha.acquire(obj_he_amb, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int64View he_k, he_edge, self_col, other_col;
+    if (!he_k.bind(g_hk.view, "he_k") ||
+        !he_edge.bind(g_he.view, "he_edge") ||
+        !self_col.bind(g_sc.view, "self_col") ||
+        !other_col.bind(g_oc.view, "other_col")) {
+        return nullptr;
+    }
+    if (g_x.view.itemsize != 8 || g_fl.view.itemsize != 8 || g_hs.view.itemsize != 8 ||
+        g_hl.view.itemsize != 8 || g_ha.view.itemsize != 8 || g_out.view.itemsize != 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_upwind_mix");
+        return nullptr;
+    }
+    const int64_t K = self_col.size;
+    const int64_t E = he_k.size;
+    const int64_t x_len = static_cast<int64_t>(g_x.view.len / 8);
+    const int64_t fl_len = static_cast<int64_t>(g_fl.view.len / 8);
+    const int64_t hs_len = static_cast<int64_t>(g_hs.view.len / 8);
+    const int64_t hl_len = static_cast<int64_t>(g_hl.view.len / 8);
+    const int64_t ha_len = static_cast<int64_t>(g_ha.view.len / 8);
+    const int64_t out_len = static_cast<int64_t>(g_out.view.len / 8);
+    if (he_edge.size != E || hs_len != E || other_col.size != E || hl_len != E || ha_len != E || out_len != K) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in eval_fluid_upwind_mix");
+        return nullptr;
+    }
+    const double* x = static_cast<const double*>(g_x.view.buf);
+    const double* flow = static_cast<const double*>(g_fl.view.buf);
+    const double* he_sign = static_cast<const double*>(g_hs.view.buf);
+    const double* he_loss = static_cast<const double*>(g_hl.view.buf);
+    const double* he_amb = static_cast<const double*>(g_ha.view.buf);
+    double* out = static_cast<double*>(g_out.view.buf);
+
+    std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
+    std::vector<double> num_sum(static_cast<size_t>(K), 0.0);
+    const double inv_2eps = 1.0 / (2.0 * eps_q);
+    const double inv_mreg2 = 1.0 / (m_reg * m_reg);
+    bool bounds_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < K; ++k) {
+        if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
+            bounds_ok = false;
+            break;
+        }
+    }
+    if (bounds_ok) {
+        for (int64_t idx = 0; idx < E; ++idx) {
+            const int64_t k = he_k.ptr[idx];
+            const int64_t ed = he_edge.ptr[idx];
+            const int64_t oc = other_col.ptr[idx];
+            if (k < 0 || k >= K || ed < 0 || ed >= fl_len || oc < 0 || oc >= x_len) {
+                bounds_ok = false;
+                break;
+            }
+        }
+    }
+    if (bounds_ok) {
+        if (E >= 8192) {
+            std::vector<double> he_w_buf(static_cast<size_t>(E), 0.0);
+            std::vector<double> he_num_buf(static_cast<size_t>(E), 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
+                if (q_in <= 0.0) {
+                    continue;
+                }
+                const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                const int64_t k = he_k.ptr[idx];
+                const double u_self = x[self_col.ptr[k]];
+                const double u_other = x[other_col.ptr[idx]];
+                const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
+                const double em1 = std::expm1(-he_loss[idx] / m_tilde);
+                const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
+                he_w_buf[static_cast<size_t>(idx)] = w_up;
+                he_num_buf[static_cast<size_t>(idx)] = w_up * delta;
+            }
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const double w_up = he_w_buf[static_cast<size_t>(idx)];
+                if (w_up > 0.0) {
+                    const size_t k = static_cast<size_t>(he_k.ptr[idx]);
+                    w_up_sum[k] += w_up;
+                    num_sum[k] += he_num_buf[static_cast<size_t>(idx)];
+                }
+            }
+        } else {
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
+                if (q_in <= 0.0) {
+                    continue;
+                }
+                const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                const int64_t k = he_k.ptr[idx];
+                const double u_self = x[self_col.ptr[k]];
+                const double u_other = x[other_col.ptr[idx]];
+                const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
+                const double em1 = std::expm1(-he_loss[idx] / m_tilde);
+                const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
+                w_up_sum[static_cast<size_t>(k)] += w_up;
+                num_sum[static_cast<size_t>(k)] += w_up * delta;
+            }
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            const double denom = w_up_sum[static_cast<size_t>(k)] + eps_gate;
+            out[k] = denom > 0.0 ? (num_sum[static_cast<size_t>(k)] / denom) : 0.0;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_fluid_upwind_mix");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -2117,6 +2425,12 @@ static PyMethodDef NativeMethods[] = {
      "OpenMP parallel AC nodal power-balance Jacobian with fused reduction and direct CSR scatter."},
     {"parse_meas_bulk_bytes", py_parse_meas_bulk_bytes, METH_VARARGS,
      "Single-pass C++17 std::from_chars bulk parser for standard unquoted <Measurement> blocks."},
+    {"eval_dc_branch_power_values", py_eval_dc_branch_power_values, METH_VARARGS,
+     "Single-pass C++17 DC branch P/I measurement evaluation."},
+    {"eval_fluid_pipe_law", py_eval_fluid_pipe_law, METH_VARARGS,
+     "Single-pass C++17 fluid mixed-formulation pipe law residual evaluation."},
+    {"eval_fluid_upwind_mix", py_eval_fluid_upwind_mix, METH_VARARGS,
+     "Single-pass C++17 C1-positive upwind thermal/enthalpy balance reduction."},
     {nullptr, nullptr, 0, nullptr},
 };
 

@@ -5,14 +5,11 @@ import sys
 import time
 import warnings
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.sparse import block_diag, coo_matrix, csr_matrix, diags, eye as sparse_eye, hstack, vstack
-from scipy.sparse.linalg import spsolve
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -24,51 +21,13 @@ from algorithm_parameters import (
     DEFAULT_SE_PARAMETER_FILE,
     StateEstimationParameters,
     load_se_parameters,
-    resolve_adaptive_bad_data_caps,
-    resolve_auto_extreme_bad_data_caps,
-    resolve_bad_data_limits,
-    resolve_effective_pseudo_cap,
-    resolve_severe_bad_data_burst_caps,
 )
 from paths import measurement_file, model_file
 from efile_read import _read_efile_rows
-from hybrid_lf import HybridPowerNetwork
 from model.multi_energy_model import (
     MultiEnergyContext,
     attach_multi_energy_context,
     build_multi_energy_context_from_rows,
-    electric_heat_balance_residual,
-    gas_electric_balance_residual,
-    gas_electric_dependent_value,
-    gas_heat_balance_residual,
-    hydrogen_electric_balance_residual,
-    hydrogen_electric_dependent_value,
-    steam_electric_balance_residual,
-    steam_electric_dependent_value,
-)
-from model.ac_array_model import (
-    BRANCH_COLS as AC_BRANCH_COLS,
-    BUS_COLS as AC_BUS_COLS,
-    GEN_COLS as AC_GEN_COLS,
-    LOAD_COLS as AC_LOAD_COLS,
-    SWITCH_COLS as AC_SWITCH_COLS,
-    TRANSFORMER_COLS as AC_TRANSFORMER_COLS,
-    ZERO_BRANCH_COLS as AC_ZERO_BRANCH_COLS,
-)
-from model.hybrid_array_model import (
-    DCAC_COLS,
-    DCAC_AC_CONTROL_LABEL,
-    DCAC_DC_CONTROL_LABEL,
-    DCAC_DEVICE_TYPE_LABEL,
-)
-from model.dc_array_model import (
-    BRANCH_COLS as DC_BRANCH_COLS,
-    BUS_COLS as DC_BUS_COLS,
-    CTRL_V as DC_CTRL_V,
-    GEN_COLS as DC_GEN_COLS,
-    LOAD_COLS as DC_LOAD_COLS,
-    SWITCH_COLS as DC_SWITCH_COLS,
-    ZERO_BRANCH_COLS as DC_ZERO_BRANCH_COLS,
 )
 from model.ppc_topology import (
     build_ac_ppc_with_topology_from_efile_rows,
@@ -76,11 +35,9 @@ from model.ppc_topology import (
     build_hybrid_ppc_with_topology_from_efile_rows,
 )
 from model.meas_array_model import (
-    attach_device_pos_from_name_arrays,
     build_meas_ppc_from_e_file,
     copy_meas_ppc,
     measurement_list_from_meas_ppc,
-    sync_meas_ppc_from_measurement_table,
 )
 from model.meas_type import (
     DEVICE_TYPE_ACBreak,
@@ -91,8 +48,6 @@ from model.meas_type import (
     DEVICE_TYPE_ACNode,
     DEVICE_TYPE_ACACConverter,
     DEVICE_TYPE_ACPowerBalance,
-    DEVICE_TYPE_ACSwitch,
-    DEVICE_TYPE_ACSwitchConstraint,
     DEVICE_TYPE_ACTransformer,
     DEVICE_TYPE_ACThreeWindingTransformer,
     DEVICE_TYPE_ACZeroBranch,
@@ -106,179 +61,32 @@ from model.meas_type import (
     DEVICE_TYPE_DCLoad,
     DEVICE_TYPE_DCNode,
     DEVICE_TYPE_DCPowerBalance,
-    DEVICE_TYPE_DCSwitch,
-    DEVICE_TYPE_DCSwitchConstraint,
     DEVICE_TYPE_DCZeroBranch,
     DEVICE_TYPE_DCZeroBranchConstraint,
-    DEVICE_TYPE_CODES,
-    DEVICE_TYPE_NAMES,
-    MEAS_TYPE_AC_ANGLE_IGNORED,
     MEAS_TYPE_I_AC,
-    MEAS_TYPE_FLOW_BALANCE,
-    MEAS_TYPE_PIPE_LAW,
     MEAS_TYPE_I_DC,
-    MEAS_TYPE_I_FROM,
-    MEAS_TYPE_I_GEN,
-    MEAS_TYPE_I_LOAD,
-    MEAS_TYPE_I_TO,
-    MEAS_TYPE_I_THIRD,
     MEAS_TYPE_P_AC,
     MEAS_TYPE_P_DC,
-    MEAS_TYPE_P_FROM,
-    MEAS_TYPE_P_GEN,
-    MEAS_TYPE_P_LOAD,
     MEAS_TYPE_P_LOSS_BALANCE,
-    MEAS_TYPE_P_TO,
-    MEAS_TYPE_P_THIRD,
     MEAS_TYPE_Q_AC,
-    MEAS_TYPE_Q_FROM,
-    MEAS_TYPE_Q_GEN,
-    MEAS_TYPE_Q_LOAD,
-    MEAS_TYPE_Q_TO,
-    MEAS_TYPE_Q_THIRD,
-    MEAS_TYPE_V,
     MEAS_TYPE_V_AC,
     MEAS_TYPE_V_DC,
-    MEAS_TYPE_V_FROM,
-    MEAS_TYPE_V_TO,
-    MEAS_TYPE_V_THIRD,
-    MEAS_TYPE_V_GEN,
-    MEAS_TYPE_V_LOAD,
-    MEAS_TYPE_CODES,
-    MEAS_TYPE_NAMES,
 )
 from model.meas_model import (
     BadDataItem,
-    DEVICE_TYPE_CODES,
     EstimateResult,
-    MEAS_STATUS_INVALID,
-    MEAS_STATUS_NORMAL,
-    MEAS_STATUS_PSEUDO,
-    MEAS_STATUS_REMOVED,
-    VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
     Measurement,
-    MeasurementList,
     MeasurementTable,
-    MeasurementTableView,
     ObservabilityResult,
     TableBackedMeasurementList,
-    is_pseudo_measurement,
-    mark_measurement_pseudo,
-    measurement_from_table_row,
-    populate_bad_data_device_names,
-    measurement_table_bad_data_protected_mask,
-    measurement_table_from_measurements,
-    measurement_table_status_code,
-    normalize_pseudo_measurement_arrays,
-    print_iteration as _print_iteration,
-    print_iteration_header as _print_iteration_header,
 )
 from secore.ac_se import (
     ACStateEstimator,
     _build_ac_se_ppc_namespace,
 )
 from secore.dc_se import DCStateEstimator, _build_dc_se_ppc_namespace
-from secore.gas_se import GasStateEstimator
-from secore.heat_se import HeatStateEstimator
-from secore.hydro_se import HydroStateEstimator
-from secore.steam_se import SteamStateEstimator
-from secore.se_array_plan import (
-    MeasurementPartitions,
-    append_active_measurement_view,
-    build_active_measurement_view,
-    build_measurement_plan_table,
-    concat_measurement_tables,
-    copy_measurement_view,
-    extend_measurement_partitions,
-    measurement_table_take,
-    partition_measurements_by_code,
-    rows_by_device_type_code,
-    take_measurement_view,
-)
-from secore.se_bdr_common import (
-    compute_fast_clean_normalized_lower_bound,
-    detect_converged_residual_anomaly,
-    ensure_usable_aat_solver,
-    extract_bound_factor,
-    select_post_bdr_re_inclusion_candidates,
-    try_scaled_woodbury_tail_warm_start,
-    validate_post_bdr_re_inclusion,
-)
-from secore.se_math import (
-    AndersonAccelerator,
-    NielsenTrustRegionController,
-    nielsen_lm_damping_update,
-    projected_box_kkt_residual,
-    CHOLMOD_ANALYZE_AAT,
-    CHOLMOD_CHOLESKY,
-    CHOLMOD_CHOLESKY_AAT,
-    CholmodAAtNormalEquationPlan,
-    CholmodAAtNormalEquationSolver,
-    LowerNormalEquationCscPlan,
-    NormalEquationSolver,
-    SEScaleProfile,
-    SparseJacobianBuilder,
-    _normal_equation_structural_pattern,
-    build_converter_current_curvature_columns,
-    build_electric_measurement_group_ids,
-    build_equilibrated_superlu_factor,
-    build_normal_equations,
-    build_switch_current_curvature_columns,
-    check_active_structural_full_rank,
-    check_inexact_bdr_newton_stop,
-    check_residual_curvature_damping_stall,
-    compute_active_column_degrees,
-    compute_adaptive_bad_threshold,
-    apply_ac_jacobian_potential_to_flow_envelope,
-    apply_potential_to_rate_noise_envelope,
-    compute_electric_lookahead_conjunctive_residuals,
-    compute_normalized_residuals_for_bad_data,
-    compute_robust_outlier_norm_floor,
-    compute_schweppe_gm_weights,
-    decorrelate_bad_data_candidates_one_step,
-    deleted_prediction_magnitude_proxy,
-    detect_active_box_pinned_cols,
-    estimate_fast_jacobi_leverage,
-    filter_batch_preserving_column_coverage,
-    filter_batch_preserving_structural_rank,
-    full_normal_equation_from_lower,
-    is_aat_normal_solver_available,
-    is_critical_leverage_row,
-    is_sparse_matrix,
-    inverse_gain_for_bad_data,
-    matrix_is_empty,
-    measurement_leverage,
-    measurement_leverage_for_bad_data,
-    newton_lookahead_residual,
-    bound_infeasibility_certificate_rows,
-    observability_rank_details,
-    observability_weak_direction,
-    partition_single_degree_critical_rows,
-    robust_half_normal_scale,
-    run_equilibrated_alm_manifold_projection,
-    run_huber_irls_warmup,
-    screen_bad_data_after_removal,
-    screen_huber_warmup_outliers,
-    screen_initial_bad_data_fast,
-    select_dominant_critical_outliers_for_reanchor,
-    select_independent_bad_data_batch,
-    solve_box_pinned_normal_equations,
-    solve_woodbury_after_row_removal,
-    sparse_structural_rank,
-    targeted_redundancy_count,
-    unanchored_angle_state_indices,
-    unanchored_voltage_island_state_indices,
-    unmask_pseudo_paired_gross_errors,
-)
-from secore.se_result import (
-    SEResult,
-    build_seresult_full_from_table,
-    build_seresult_summary,
-    build_seresult_summary_from_table,
-    normalize_seresult_result_mode,
-)
-from secore.state_metadata import StateMeta, state_labels_from_metadata, state_meta_at
-from unit_system import ac_current_base_ka, dc_current_base_ka
+from secore.se_array_plan import take_measurement_view
+from secore.state_metadata import StateMeta
 
 
 DEFAULT_CASE = model_file("hybrid", "qinling.e")
@@ -287,33 +95,18 @@ DEFAULT_MEAS = measurement_file("hybrid", "qinling.meas")
 
 from secore.hybrid_electric_se import (
     HybridElectricEstimatorMixin,
-    _DelegatedSequenceView,
-    _HybridStateLabelSlice,
-    _HybridStateLabelView,
-    _HybridStateMetaView,
-    _HybridStateSideView,
     _SELightweightHybridNetwork,
-    _array_device,
-    _assign_se_converter_topology,
     _build_hybrid_se_network_from_ppc,
-    _build_se_dcac_converters,
     _build_se_network_from_fluid_only,
     _detect_se_rows_kind,
     _empty_se_side,
     _measurement_table_from_measurements,
-    _name_at,
-    _side_alive_node_count,
-    _side_alive_node_lookup,
     _side_has_alive_nodes,
-    _side_topology,
-    _state_meta_from_arrays,
-    _state_meta_from_estimator_arrays,
 )
 from secore.multi_energy_se import (
     MultiEnergyEstimatorMixin,
     MultiEnergySEResult,
     _MultiEnergySECouplingPlan,
-    _MultiEnergySEEndpoint,
 )
 
 class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMixin):

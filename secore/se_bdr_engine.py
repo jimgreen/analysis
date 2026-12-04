@@ -22,7 +22,9 @@ from secore.se_math import (
     compute_normalized_residuals_for_bad_data,
     deleted_prediction_magnitude_proxy,
     estimate_fast_jacobi_leverage,
+    robust_half_normal_scale,
     run_huber_irls_warmup,
+    screen_bad_data_after_removal,
     screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
     solve_woodbury_after_row_removal,
@@ -538,12 +540,29 @@ def run_scaled_fast_bdr_screen(
     max_candidates: int,
     make_bad_item_fn: Callable[[int, float], Any],
     active_mask: Optional[np.ndarray] = None,
+    prev_leverage: Optional[np.ndarray] = None,
+    prev_H: Any = None,
+    prev_weights: Optional[np.ndarray] = None,
+    prev_factor: Any = None,
+    prev_state_scales: Optional[np.ndarray] = None,
+    removed_local_rows: Optional[Sequence[int]] = None,
+    state_delta_vec: Optional[np.ndarray] = None,
+    allow_fast_final_verify: bool = False,
+    prop_lev_out: Optional[List[Any]] = None,
 ) -> Tuple[bool, bool, List[Any], Optional[np.ndarray]]:
-    """统一大网标幺快速精准初筛/复筛引擎（fluid_se 与 multi_energy_se 共享）。
+    """统一大网标幺快速精准初筛/删行后增量杠杆传播复筛引擎（fluid_se 与 multi_energy_se 共享）。
+
+    数学原理：对任意可逆状态对角缩放 ``D_s``，量测杠杆
+    ``L_ii = (h_i^T D_s)(D_s H^T W H D_s)^-1 (D_s h_i) = h_i^T (H^T W H)^-1 h_i`` 严格不变。
+    因此当提供上一轮基准杠杆、雅可比、权重、分解因子及本轮删去行时，优先在标幺状态空间
+    ``H_pu = H * D_s`` 内执行 ``screen_bad_data_after_removal`` 增量杠杆传播，显著减少大网
+    多坏数据轮次的全量选元求逆；若增量传播返回 ``"need_full"`` 或上下文不完备，则自动无缝
+    回落至 ``screen_initial_bad_data_fast``。
 
     返回 ``(fast_hit_ok, fast_screen_used, bad_items, normalized)``：
     - 若 ``fast_clean`` 且沿用的上一轮行门限曾自适应放宽，则 ``fast_screen_used=True`` 强制终轮复核；
-    - ``fast_clean`` 时 ``normalized`` 回填免费严格下界 ``|r|*sqrt(w)`` 而非全 0.0。
+    - ``fast_clean`` 时 ``normalized`` 回填免费严格下界 ``|r|*sqrt(w)`` 而非全 0.0；
+    - 若提供 ``prop_lev_out`` 列表且增量传播得到更新后杠杆，将追加至 ``prop_lev_out`` 供级联复用。
     """
     n_rows = int(np.asarray(weights).size)
     if (
@@ -561,6 +580,91 @@ def run_scaled_fast_bdr_screen(
         H_pu = H.tocsr(copy=True)
         if H_pu.nnz > 0:
             H_pu.data *= sc[H_pu.indices]
+
+        # 优先路径：标幺空间删行后增量杠杆传播（screen_bad_data_after_removal 标幺版）
+        inc_rows_ok = False
+        if (
+            prev_leverage is not None
+            and prev_H is not None
+            and prev_weights is not None
+            and prev_factor is not None
+            and removed_local_rows is not None
+            and 1 <= len(removed_local_rows) <= 64
+            and int(np.asarray(prev_leverage).size) == int(prev_H.shape[0])
+            and int(np.asarray(prev_weights).size) == int(prev_H.shape[0])
+            and int(prev_H.shape[1]) == int(H.shape[1])
+        ):
+            rem_unique = sorted({int(r) for r in removed_local_rows})
+            n_prev_rows = int(prev_H.shape[0])
+            if rem_unique and 0 <= rem_unique[0] and rem_unique[-1] < n_prev_rows and len(rem_unique) == len(removed_local_rows):
+                if n_prev_rows == n_rows:
+                    # 定长掩码模式（fluid_se）：被删行上一轮权重必 > 0 且本轮权重必 == 0，其余行权重未跨轮漂移
+                    pw_arr = np.asarray(prev_weights, dtype=np.float64)
+                    cw_arr = np.asarray(weights, dtype=np.float64)
+                    dropped_mask = (pw_arr > 0.0) & (cw_arr <= 0.0)
+                    if int(np.count_nonzero(dropped_mask)) == len(rem_unique) and bool(np.all(dropped_mask[rem_unique])):
+                        inc_rows_ok = True
+                elif n_prev_rows - n_rows == len(rem_unique):
+                    # 缩行模式（multi_energy_se）：行数差严格等于本轮删去行数
+                    inc_rows_ok = True
+        if inc_rows_ok:
+            sc_prev = (
+                np.asarray(prev_state_scales, dtype=np.float64)
+                if (prev_state_scales is not None and int(np.asarray(prev_state_scales).size) == int(prev_H.shape[1]))
+                else sc
+            )
+            prev_H_pu = prev_H.tocsr(copy=True)
+            if prev_H_pu.nnz > 0:
+                prev_H_pu.data *= sc_prev[prev_H_pu.indices]
+            dx_pu_vec = None
+            dx_pu_inf = float("inf")
+            if state_delta_vec is not None and int(np.asarray(state_delta_vec).size) == int(sc.size):
+                dx_pu_vec = np.asarray(state_delta_vec, dtype=np.float64) / np.maximum(sc, 1.0e-12)
+                dx_pu_inf = float(np.max(np.abs(dx_pu_vec))) if dx_pu_vec.size else 0.0
+            keep_shape_flag = int(prev_H.shape[0]) == n_rows
+            rem_arg = int(removed_local_rows[0]) if len(removed_local_rows) == 1 else [int(r) for r in removed_local_rows]
+            st_inc, prop_lev, inc_rows, inc_norms = screen_bad_data_after_removal(
+                np.asarray(prev_leverage, dtype=np.float64),
+                prev_H_pu,
+                np.asarray(prev_weights, dtype=np.float64),
+                rem_arg,
+                prev_factor,
+                residual,
+                H_pu,
+                weights,
+                is_protected,
+                factor,
+                float(threshold),
+                state_delta_inf=dx_pu_inf,
+                state_delta_vec=dx_pu_vec,
+                active_mask=active_mask,
+                row_thresholds=row_thresholds,
+                keep_shape=keep_shape_flag,
+                allow_fast_final_verify=bool(allow_fast_final_verify),
+            )
+            if prop_lev is not None and prop_lev_out is not None:
+                prop_lev_out.append(prop_lev)
+            if st_inc in ("fast_clean", "verified_clean"):
+                norm_out_c = (
+                    inc_norms
+                    if (inc_norms is not None and int(np.asarray(inc_norms).size) == n_rows)
+                    else compute_fast_clean_normalized_lower_bound(residual, weights, active_mask, is_protected)
+                )
+                chk_mask = ~np.asarray(is_protected, dtype=bool)
+                if active_mask is not None and int(np.asarray(active_mask).size) == n_rows:
+                    chk_mask &= np.asarray(active_mask, dtype=bool)
+                thr_relaxed = bool(
+                    np.any(np.asarray(row_thresholds, dtype=np.float64)[chk_mask] > float(threshold) * (1.0 + 1e-6))
+                )
+                # fast_clean / verified_clean 均为数学认证干净：仅当沿用的行门限曾自适应放宽时才强制终轮复核
+                return True, thr_relaxed, [], norm_out_c
+            if st_inc == "candidates" and inc_rows is not None and inc_rows.size > 0:
+                norm_out = np.zeros(n_rows, dtype=np.float64)
+                norm_out[inc_rows] = inc_norms
+                items = [make_bad_item_fn(int(rp), float(rn)) for rp, rn in zip(inc_rows.tolist(), inc_norms.tolist())]
+                return True, True, items, norm_out
+
+        # 回退路径：大网标幺免费下界 + 精确多右端回代初筛
         fs_status, fs_rows, fs_norms = screen_initial_bad_data_fast(
             residual,
             H_pu,
@@ -638,3 +742,176 @@ def try_scaled_woodbury_tail_warm_start(
     except Exception:
         return None
     return None
+
+
+def run_transactional_post_bdr_re_inclusion(
+    result: Any,
+    removed_rows_by_pos: Sequence[int],
+    *,
+    orig_weights: np.ndarray,
+    orig_z: np.ndarray,
+    base_threshold: float,
+    eval_z_post_fn: Callable[[np.ndarray], np.ndarray],
+    run_trial_fn: Callable[[List[int]], Any],
+    extract_trial_residuals_fn: Callable[[Any, List[int]], Optional[np.ndarray]],
+    excluded_rows: Optional[Set[int]] = None,
+    snapshot_fn: Optional[Callable[[], Any]] = None,
+    rollback_fn: Optional[Callable[[Any], None]] = None,
+    ratio: float = 0.55,
+    max_u_ratio: float = 0.85,
+) -> Tuple[bool, Any, List[int], List[int]]:
+    """通用事务性终解后验一致性重纳入编排（供 fluid_se / multi_energy_se 共用）。
+
+    在终解 ``result.x`` 处以 ``sqrt(w_orig) * |r_post| <= ratio * tau`` 回检被删量测；
+    若存在候选则先拍快照、热启重算并校验 ``<= max_u_ratio * tau`` 与目标上界，通过则返回
+    ``(True, trial_res, accepted_pos_list, accepted_row_list)``，否则自动回滚快照。
+    """
+    if (
+        not bool(getattr(result, "converged", False))
+        or not removed_rows_by_pos
+        or result.x is None
+        or not np.all(np.isfinite(result.x))
+    ):
+        return False, result, [], []
+    tau = max(float(base_threshold), 3.0)
+    w_arr = np.asarray(orig_weights, dtype=np.float64)
+    z_arr = np.asarray(orig_z, dtype=np.float64)
+    excl = excluded_rows if excluded_rows is not None else set()
+    try:
+        z_post = np.asarray(eval_z_post_fn(result.x), dtype=np.float64)
+        ra_pos: List[int] = []
+        ra_rows: List[int] = []
+        gate = float(ratio) * tau
+        for pos_i, row_i in enumerate(removed_rows_by_pos):
+            r_int = int(row_i)
+            if r_int < 0 or r_int >= z_post.size or r_int >= w_arr.size or r_int in excl:
+                continue
+            w_orig = float(w_arr[r_int])
+            if not np.isfinite(w_orig) or w_orig <= 0.0:
+                continue
+            rp = float(z_arr[r_int]) - float(z_post[r_int])
+            if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= gate:
+                ra_pos.append(pos_i)
+                ra_rows.append(r_int)
+        if not ra_rows:
+            return False, result, [], []
+        snap = snapshot_fn() if snapshot_fn is not None else None
+        accepted = False
+        try:
+            trial_res = run_trial_fn(ra_rows)
+            if (
+                trial_res is not None
+                and bool(getattr(trial_res, "converged", False))
+                and trial_res.x is not None
+                and np.all(np.isfinite(trial_res.x))
+            ):
+                trial_r_sub = extract_trial_residuals_fn(trial_res, ra_rows)
+                if trial_r_sub is not None and int(trial_r_sub.size) == len(ra_rows):
+                    u_new = np.sqrt(np.maximum(w_arr[ra_rows], 0.0)) * np.abs(np.asarray(trial_r_sub, dtype=np.float64))
+                    orig_obj = float(getattr(result, "objective", float("inf")))
+                    trial_obj = float(getattr(trial_res, "objective", float("inf")))
+                    obj_cap = max(
+                        orig_obj * 1.5 + 1.0e-2,
+                        orig_obj + 0.8 * float(len(ra_rows)) * (tau * tau),
+                    )
+                    if (
+                        np.all(np.isfinite(u_new))
+                        and float(np.max(u_new)) <= float(max_u_ratio) * tau
+                        and np.isfinite(trial_obj)
+                        and trial_obj <= obj_cap
+                    ):
+                        accepted = True
+            if accepted:
+                return True, trial_res, ra_pos, ra_rows
+        finally:
+            if not accepted and rollback_fn is not None:
+                rollback_fn(snap)
+    except Exception:
+        pass
+    return False, result, [], []
+
+
+def run_terminal_huber_fallback_stage(
+    result: Any,
+    *,
+    seeds: Sequence[Optional[np.ndarray]],
+    evaluate_fn: Callable[[np.ndarray, np.ndarray], None],
+    residual_fn: Callable[[np.ndarray, np.ndarray], None],
+    jacobian_fn: Callable[[np.ndarray], Any],
+    estimate_final_fn: Callable[[np.ndarray, np.ndarray], Any],
+    eff_weights: np.ndarray,
+    protected_mask: np.ndarray,
+    reweight_real_mask: np.ndarray,
+    v_cols: np.ndarray,
+    a_cols: Optional[np.ndarray],
+    v_min: float,
+    v_max: float,
+    a_min_rad: Optional[float] = None,
+    a_max_rad: Optional[float] = None,
+    max_iter: int,
+    huber_k: float = 4.5,
+    objective_scale: float = 1.0,
+    shared_aat_solver: Any = None,
+    shared_aat_plan: Any = None,
+) -> Tuple[bool, Any]:
+    """电侧三路统一终轮未收敛 Huber IRLS (k=4.5) 温/平双启稳健兜底。
+
+    仅在 ``not result.converged`` 时触发：逐个尝试种子初值执行杠杆感知 Huber IRLS，
+    基于 IRLS 残差对强冲突实测降权后执行精解收口，一旦收敛即回填原权重口径的目标函数并返回。
+    """
+    if bool(getattr(result, "converged", False)) or int(max_iter) < 5 or int(eff_weights.size) <= 0:
+        return False, result
+    w_base = np.asarray(eff_weights, dtype=np.float64)
+    # 与初算鲁棒预热一致：同步保护高权物理等式约束（零注入/换流器损耗平衡等 w > 1e5），避免 IRLS 内循环将其降权放飞
+    prot = np.asarray(protected_mask, dtype=bool) | (w_base > 1.0e5)
+    real_m = np.asarray(reweight_real_mask, dtype=bool)
+    warmup_kwargs: Dict[str, Any] = {
+        "v_cols": v_cols,
+        "a_cols": a_cols,
+        "v_min": float(v_min),
+        "v_max": float(v_max),
+        "max_iter": min(25, int(max_iter)),
+        "huber_k": float(huber_k),
+        "shared_aat_solver": shared_aat_solver,
+        "shared_aat_plan": shared_aat_plan,
+    }
+    if a_min_rad is not None and a_max_rad is not None:
+        warmup_kwargs["a_min_rad"] = float(a_min_rad)
+        warmup_kwargs["a_max_rad"] = float(a_max_rad)
+
+    for seed in seeds:
+        if seed is None:
+            continue
+        try:
+            warm_hb = run_huber_irls_warmup(
+                evaluate_fn,
+                residual_fn,
+                jacobian_fn,
+                seed,
+                w_base,
+                prot,
+                **warmup_kwargs,
+            )
+        except Exception:
+            warm_hb = None
+        if warm_hb is None:
+            continue
+        x_hb, r_hb, _ = warm_hb
+        if not np.all(np.isfinite(x_hb)) or int(r_hb.size) != int(w_base.size):
+            continue
+        w_hb_eff = w_base.copy()
+        if np.any(real_m):
+            u_hb = np.sqrt(np.maximum(w_hb_eff[real_m], 0.0)) * np.abs(r_hb[real_m])
+            fin_u = u_hb[np.isfinite(u_hb)]
+            bg_hb = max(1.0, float(robust_half_normal_scale(fin_u))) if fin_u.size else 1.0
+            c_hb = float(huber_k) * bg_hb
+            over_hb = u_hb > c_hb
+            if np.any(over_hb):
+                idx_hb = np.flatnonzero(real_m)[over_hb]
+                w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
+        hb_fin = estimate_final_fn(x_hb, w_hb_eff)
+        if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
+            if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
+                hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
+            return True, hb_fin
+    return False, result

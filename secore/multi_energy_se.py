@@ -1,18 +1,20 @@
 """多能耦合状态估计 Mixin 引擎（电-气-热-水-蒸汽全能域联合状态估计与坏数据辨识）。"""
 from __future__ import annotations
 
-import argparse
 import sys
-import time
 import warnings
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.sparse import block_diag, coo_matrix, csr_matrix, diags, eye as sparse_eye, hstack, vstack
+from scipy.sparse import (
+    coo_matrix,
+    csr_matrix,
+    diags,
+)
 from scipy.sparse.linalg import spsolve
 
 
@@ -22,22 +24,12 @@ for path in (ROOT_DIR, ROOT_DIR / "model", ROOT_DIR / "lfcore"):
         sys.path.insert(0, str(path))
 
 from algorithm_parameters import (
-    DEFAULT_SE_PARAMETER_FILE,
-    StateEstimationParameters,
-    load_se_parameters,
     resolve_adaptive_bad_data_caps,
-    resolve_auto_extreme_bad_data_caps,
     resolve_bad_data_limits,
-    resolve_effective_pseudo_cap,
     resolve_severe_bad_data_burst_caps,
 )
 from paths import measurement_file, model_file
-from efile_read import _read_efile_rows
-from hybrid_lf import HybridPowerNetwork
 from model.multi_energy_model import (
-    MultiEnergyContext,
-    attach_multi_energy_context,
-    build_multi_energy_context_from_rows,
     electric_heat_balance_residual,
     gas_electric_balance_residual,
     gas_electric_dependent_value,
@@ -48,103 +40,28 @@ from model.multi_energy_model import (
     steam_electric_dependent_value,
 )
 from model.ac_array_model import (
-    BRANCH_COLS as AC_BRANCH_COLS,
-    BUS_COLS as AC_BUS_COLS,
     GEN_COLS as AC_GEN_COLS,
     LOAD_COLS as AC_LOAD_COLS,
-    SWITCH_COLS as AC_SWITCH_COLS,
-    TRANSFORMER_COLS as AC_TRANSFORMER_COLS,
-    ZERO_BRANCH_COLS as AC_ZERO_BRANCH_COLS,
-)
-from model.hybrid_array_model import (
-    DCAC_COLS,
-    DCAC_AC_CONTROL_LABEL,
-    DCAC_DC_CONTROL_LABEL,
-    DCAC_DEVICE_TYPE_LABEL,
 )
 from model.dc_array_model import (
-    BRANCH_COLS as DC_BRANCH_COLS,
-    BUS_COLS as DC_BUS_COLS,
-    CTRL_V as DC_CTRL_V,
     GEN_COLS as DC_GEN_COLS,
     LOAD_COLS as DC_LOAD_COLS,
-    SWITCH_COLS as DC_SWITCH_COLS,
-    ZERO_BRANCH_COLS as DC_ZERO_BRANCH_COLS,
-)
-from model.ppc_topology import (
-    build_ac_ppc_with_topology_from_efile_rows,
-    build_dc_ppc_with_topology_from_efile_rows,
-    build_hybrid_ppc_with_topology_from_efile_rows,
-)
-from model.meas_array_model import (
-    attach_device_pos_from_name_arrays,
-    build_meas_ppc_from_e_file,
-    copy_meas_ppc,
-    measurement_list_from_meas_ppc,
-    sync_meas_ppc_from_measurement_table,
 )
 from model.meas_type import (
-    DEVICE_TYPE_ACBreak,
-    DEVICE_TYPE_ACBreakConstraint,
-    DEVICE_TYPE_ACBranch,
     DEVICE_TYPE_ACGenerator,
     DEVICE_TYPE_ACLoad,
-    DEVICE_TYPE_ACNode,
-    DEVICE_TYPE_ACACConverter,
     DEVICE_TYPE_ACPowerBalance,
-    DEVICE_TYPE_ACSwitch,
-    DEVICE_TYPE_ACSwitchConstraint,
-    DEVICE_TYPE_ACTransformer,
-    DEVICE_TYPE_ACThreeWindingTransformer,
-    DEVICE_TYPE_ACZeroBranch,
-    DEVICE_TYPE_ACZeroBranchConstraint,
-    DEVICE_TYPE_DCBreak,
-    DEVICE_TYPE_DCBreakConstraint,
-    DEVICE_TYPE_DCBranch,
-    DEVICE_TYPE_DCDCConverter,
     DEVICE_TYPE_DCACConverter,
     DEVICE_TYPE_DCGenerator,
     DEVICE_TYPE_DCLoad,
-    DEVICE_TYPE_DCNode,
     DEVICE_TYPE_DCPowerBalance,
-    DEVICE_TYPE_DCSwitch,
-    DEVICE_TYPE_DCSwitchConstraint,
-    DEVICE_TYPE_DCZeroBranch,
-    DEVICE_TYPE_DCZeroBranchConstraint,
     DEVICE_TYPE_CODES,
     DEVICE_TYPE_NAMES,
-    MEAS_TYPE_AC_ANGLE_IGNORED,
-    MEAS_TYPE_I_AC,
     MEAS_TYPE_FLOW_BALANCE,
     MEAS_TYPE_PIPE_LAW,
-    MEAS_TYPE_I_DC,
-    MEAS_TYPE_I_FROM,
-    MEAS_TYPE_I_GEN,
-    MEAS_TYPE_I_LOAD,
-    MEAS_TYPE_I_TO,
-    MEAS_TYPE_I_THIRD,
-    MEAS_TYPE_P_AC,
-    MEAS_TYPE_P_DC,
-    MEAS_TYPE_P_FROM,
     MEAS_TYPE_P_GEN,
     MEAS_TYPE_P_LOAD,
     MEAS_TYPE_P_LOSS_BALANCE,
-    MEAS_TYPE_P_TO,
-    MEAS_TYPE_P_THIRD,
-    MEAS_TYPE_Q_AC,
-    MEAS_TYPE_Q_FROM,
-    MEAS_TYPE_Q_GEN,
-    MEAS_TYPE_Q_LOAD,
-    MEAS_TYPE_Q_TO,
-    MEAS_TYPE_Q_THIRD,
-    MEAS_TYPE_V,
-    MEAS_TYPE_V_AC,
-    MEAS_TYPE_V_DC,
-    MEAS_TYPE_V_FROM,
-    MEAS_TYPE_V_TO,
-    MEAS_TYPE_V_THIRD,
-    MEAS_TYPE_V_GEN,
-    MEAS_TYPE_V_LOAD,
     MEAS_TYPE_CODES,
     MEAS_TYPE_NAMES,
 )
@@ -152,7 +69,6 @@ from model.meas_model import (
     BadDataItem,
     DEVICE_TYPE_CODES,
     EstimateResult,
-    MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
     MEAS_STATUS_REMOVED,
@@ -160,131 +76,73 @@ from model.meas_model import (
     Measurement,
     MeasurementList,
     MeasurementTable,
-    MeasurementTableView,
     ObservabilityResult,
     TableBackedMeasurementList,
-    is_pseudo_measurement,
-    mark_measurement_pseudo,
     measurement_from_table_row,
     populate_bad_data_device_names,
     measurement_table_bad_data_protected_mask,
     measurement_table_from_measurements,
     measurement_table_status_code,
-    normalize_pseudo_measurement_arrays,
     print_iteration as _print_iteration,
     print_iteration_header as _print_iteration_header,
 )
-from secore.ac_se import (
-    ACStateEstimator,
-    _build_ac_se_ppc_namespace,
-)
-from secore.dc_se import DCStateEstimator, _build_dc_se_ppc_namespace
 from secore.gas_se import GasStateEstimator
 from secore.heat_se import HeatStateEstimator
 from secore.hydro_se import HydroStateEstimator
 from secore.steam_se import SteamStateEstimator
 from secore.se_array_plan import (
-    MeasurementPartitions,
-    append_active_measurement_view,
-    build_active_measurement_view,
-    build_measurement_plan_table,
     concat_measurement_tables,
-    copy_measurement_view,
-    extend_measurement_partitions,
     measurement_table_take,
-    partition_measurements_by_code,
-    rows_by_device_type_code,
-    take_measurement_view,
 )
 from secore.se_bdr_engine import (
-    compute_fast_clean_normalized_lower_bound,
     detect_converged_residual_anomaly,
-    ensure_usable_aat_solver,
     extract_bound_factor,
     run_scaled_fast_bdr_screen,
-    select_post_bdr_re_inclusion_candidates,
+    run_transactional_post_bdr_re_inclusion,
     try_scaled_woodbury_tail_warm_start,
-    validate_post_bdr_re_inclusion,
 )
 from secore.se_math import (
     AndersonAccelerator,
     NielsenTrustRegionController,
-    nielsen_lm_damping_update,
     projected_box_kkt_residual,
-    CHOLMOD_ANALYZE_AAT,
-    CHOLMOD_CHOLESKY,
-    CHOLMOD_CHOLESKY_AAT,
     CholmodAAtNormalEquationPlan,
     CholmodAAtNormalEquationSolver,
-    LowerNormalEquationCscPlan,
     NormalEquationSolver,
     SEScaleProfile,
-    SparseJacobianBuilder,
     _normal_equation_structural_pattern,
-    build_converter_current_curvature_columns,
-    build_electric_measurement_group_ids,
-    build_equilibrated_superlu_factor,
     build_normal_equations,
-    build_switch_current_curvature_columns,
-    check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     compute_active_column_degrees,
-    compute_adaptive_bad_threshold,
-    apply_ac_jacobian_potential_to_flow_envelope,
-    apply_potential_to_rate_noise_envelope,
-    compute_electric_lookahead_conjunctive_residuals,
-    compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
     compute_schweppe_gm_weights,
     decorrelate_bad_data_candidates_one_step,
-    deleted_prediction_magnitude_proxy,
-    detect_active_box_pinned_cols,
-    estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
-    full_normal_equation_from_lower,
-    is_aat_normal_solver_available,
-    is_critical_leverage_row,
     is_sparse_matrix,
-    inverse_gain_for_bad_data,
     matrix_is_empty,
-    measurement_leverage,
-    measurement_leverage_for_bad_data,
-    newton_lookahead_residual,
     bound_infeasibility_certificate_rows,
     observability_rank_details,
-    observability_weak_direction,
     partition_single_degree_critical_rows,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
-    run_huber_irls_warmup,
-    screen_bad_data_after_removal,
-    screen_huber_warmup_outliers,
-    screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
-    solve_woodbury_after_row_removal,
     sparse_structural_rank,
-    targeted_redundancy_count,
-    unanchored_angle_state_indices,
-    unanchored_voltage_island_state_indices,
-    unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import (
+    SolveFactorSnapshot,
     clamp_favorable_lm_drop,
     try_anderson_extrapolation_step,
 )
 from secore.se_result import (
     SEResult,
     build_seresult_full_from_table,
-    build_seresult_summary,
     build_seresult_summary_from_table,
     normalize_seresult_result_mode,
 )
-from secore.state_metadata import StateMeta, state_labels_from_metadata, state_meta_at
-from unit_system import ac_current_base_ka, dc_current_base_ka
+from secore.state_metadata import state_meta_at
 
 
 DEFAULT_CASE = model_file("hybrid", "qinling.e")
@@ -2764,6 +2622,55 @@ class MultiEnergyEstimatorMixin:
             if measurement_rows is None
             else np.asarray(measurement_rows, dtype=np.int64)
         )
+        # 0 ms 构造性可观测快检证书：全量活跃行且电侧与所有流体子网均已各自独立满秩可观时，
+        # 块对角子网雅可比按行增广（耦合方程不引入新状态列）必然保持全局满列秩，安全跳过全网二分图匹配。
+        if (
+            H is None
+            and int(self.multi_energy_state_count) > 0
+            and int(rows.size) == int(self.multi_energy_measurement_count)
+            and int(rows.size) >= int(self.multi_energy_state_count)
+        ):
+            el_ok = True
+            if int(self.electric_state_count) > 0:
+                obs_el = getattr(self, "_initial_observability_cache", None) or getattr(self, "observability_result", None)
+                if obs_el is None and self._delegate() is not None:
+                    obs_el = getattr(self._delegate(), "_initial_observability_cache", None) or getattr(self._delegate(), "observability_result", None)
+                el_ok = bool(
+                    obs_el is not None
+                    and bool(getattr(obs_el, "observable", False))
+                    and int(getattr(obs_el, "rank", -1)) == int(self.electric_state_count)
+                )
+            fl_ok = True
+            fl_state_sum = 0
+            for f_est_c in self.fluid_estimators.values():
+                obs_fc = getattr(f_est_c, "observability_result", None)
+                f_sc = int(getattr(f_est_c, "state_count", 0))
+                fl_state_sum += f_sc
+                if not (
+                    obs_fc is not None
+                    and bool(getattr(obs_fc, "observable", False))
+                    and int(getattr(obs_fc, "rank", -1)) == f_sc
+                ):
+                    fl_ok = False
+                    break
+            if el_ok and fl_ok and (int(self.electric_state_count) + fl_state_sum == int(self.multi_energy_state_count)):
+                result = ObservabilityResult(
+                    True,
+                    self.multi_energy_state_count,
+                    self.multi_energy_state_count,
+                    int(rows.size),
+                    0,
+                    np.asarray([], dtype=np.float64),
+                    [],
+                )
+                self.multi_energy_observability_result = result
+                self._multi_energy_observability_cache = {
+                    "result": result,
+                    "x": state.copy(),
+                    "H": None,
+                    "measurement_rows": rows.copy(),
+                }
+                return result
         jacobian = self._multi_energy_jacobian_sparse(state) if H is None else H
         if jacobian.shape[0] != rows.size:
             jacobian = jacobian[rows]
@@ -3373,6 +3280,8 @@ class MultiEnergyEstimatorMixin:
                 out_d[_c0:_c1] = np.maximum(out_d[_c0:_c1], _d_ref)
             return out_d
 
+        _me_solve_state: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None}
+
         def _solve_me_step(
             H_cur,
             res_cur: np.ndarray,
@@ -3381,6 +3290,8 @@ class MultiEnergyEstimatorMixin:
         ):
             """在电-气-热-水统一无量纲标幺状态空间 x_pu = x / D_x 下组装求解正规方程，再还原物理增量 dx = D_x * dx_pu。"""
             nonlocal aat_plan, normal_pattern, gain
+            _me_solve_state["clean_unscaled"] = False
+            _me_solve_state["H_eff"] = None
             has_pin = pinned_mask is not None and bool(np.any(pinned_mask))
             if (
                 tbal_causal_active
@@ -3510,6 +3421,9 @@ class MultiEnergyEstimatorMixin:
                             return_factor_diag=False,
                             damping=0.0,
                         )
+                        if (not has_pin) and (not bool(np.any(weak_th_mask))) and (not bool(np.any(dead_th_mask))):
+                            _me_solve_state["clean_unscaled"] = True
+                            _me_solve_state["H_eff"] = H_csr
                     dx_pu = np.asarray(dx_raw, dtype=np.float64)
                     if dx_pu.size and bool(np.any(weak_th_mask)):
                         dx_pu = dx_pu.copy()
@@ -3526,6 +3440,8 @@ class MultiEnergyEstimatorMixin:
                         (not np.all(np.isfinite(dx_pu)))
                         or float(np.max(np.abs(dx_pu) / np.maximum(1.0, _me_pot_dyn_ratio(x)))) > 200.0
                     ):
+                        _me_solve_state["clean_unscaled"] = False
+                        _me_solve_state["H_eff"] = None
                         zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
                         col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
                         A_scaled = A_pu.copy()
@@ -3646,6 +3562,7 @@ class MultiEnergyEstimatorMixin:
         prev_step_damping = 0.0
         prev_accepted_step_pu: Optional[np.ndarray] = None
         self._last_estimate_cholmod_factor = None
+        self._last_factor_snapshot = None
 
         me_zi_mid_bridged = False
         me_zi_bridge_start_iter = 0
@@ -3781,9 +3698,18 @@ class MultiEnergyEstimatorMixin:
         hyb_limit_cycle_streak = 0
         me_irls_frozen = False
         me_irls_warmup_cap = 14
+        me_frozen_steps = 0
+        me_frozen_fail_count = 0
+        me_last_factor_x_disp = 0.0
+        me_prev_step_clean_undamped = False
+        me_prev_factor_clean_unscaled = False
+        me_last_H_frozen = None
+        me_last_H_eff_frozen = None
+        me_last_diag_g_frozen: Optional[np.ndarray] = None
         for iteration in range(1, eff_hyb_max_iter + 1):
             if _me_state_out_of_bounds(x):
                 break
+            me_mixed_refreshed = False
             for _fk_it, _fest_it in self.fluid_estimators.items():
                 _fest_it._cur_solve_iter = iteration
                 if _fest_it._mixed_active() and iteration in (2, 4):
@@ -3791,6 +3717,7 @@ class MultiEnergyEstimatorMixin:
                     if _fsl_it is not None:
                         _fest_it._refresh_pipe_law_sigma(x[_fsl_it])
                         z_est_valid = False
+                        me_mixed_refreshed = True
             H = None
             if not z_est_valid:
                 z_est[:] = self._evaluate_multi_energy(x)[rows]
@@ -3843,21 +3770,62 @@ class MultiEnergyEstimatorMixin:
                     singular_wall_floor = 0.0
                     damp_cycle_count = 0
                     force_lm_damping = min(force_lm_damping, 1.0e-4)
-            if H is None:
-                if iteration == 1 and cached_H is not None:
-                    H = cached_H
-                    cached_H = None
-                else:
-                    H = self._multi_energy_jacobian_sparse(x)[rows]
-
             step_damping = float(force_lm_damping)
             dx = None
             rhs = None
             diag_g = None
-            try:
-                dx, rhs, diag_g = _solve_me_step(H, residual, step_damping)
-            except Exception:
-                dx = None
+            used_me_frozen_step = False
+            # 主迭代冻结因子（严格限定上步为无缩放无阻尼纯净分解、沿用因果一致化 H_eff 且核验盒边界无外推贴边）
+            if (
+                H is None
+                and use_aat
+                and aat_solver is not None
+                and n_me_state >= 500
+                and step_damping == 0.0
+                and me_huber_base_w is None
+                and not me_mixed_refreshed
+                and not me_zi_softened
+                and me_prev_factor_clean_unscaled
+                and me_last_H_frozen is not None
+                and me_last_H_eff_frozen is not None
+                and me_prev_step_clean_undamped
+                and prev_scaled_correction < 5e-2
+                and me_last_factor_x_disp < 0.12
+                and me_frozen_steps < 3
+                and me_frozen_fail_count < 2
+            ):
+                rhs_me_try = np.asarray(me_last_H_eff_frozen.T @ (weight * residual), dtype=np.float64).ravel()
+                if rhs_me_try.size == n_me_state:
+                    dx_pu_me_try = aat_solver.solve_with_cached_factor(rhs_me_try * me_state_scales)
+                    if dx_pu_me_try is not None and dx_pu_me_try.size == n_me_state and np.all(np.isfinite(dx_pu_me_try)):
+                        dx_me_try = dx_pu_me_try * me_state_scales
+                        me_fixed_sc_f = np.maximum(1.0, me_state_scales)
+                        bt_f = 1.0e-5 * me_fixed_sc_f
+                        pin_out_f = (
+                            (np.isfinite(me_box_lo) & (x <= me_box_lo + bt_f) & (dx_me_try < 0.0))
+                            | (np.isfinite(me_box_hi) & (x >= me_box_hi - bt_f) & (dx_me_try > 0.0))
+                        )
+                        if not bool(np.any(pin_out_f)):
+                            sc_me_try = float(np.max(np.abs(dx_me_try) / me_fixed_sc_f))
+                            if sc_me_try < self.tol or sc_me_try <= 0.45 * prev_scaled_correction:
+                                H = me_last_H_frozen
+                                dx = dx_me_try
+                                rhs = rhs_me_try
+                                diag_g = me_last_diag_g_frozen
+                                used_me_frozen_step = True
+                            else:
+                                me_frozen_fail_count += 1
+            if not used_me_frozen_step:
+                if H is None:
+                    if iteration == 1 and cached_H is not None:
+                        H = cached_H
+                        cached_H = None
+                    else:
+                        H = self._multi_energy_jacobian_sparse(x)[rows]
+                try:
+                    dx, rhs, diag_g = _solve_me_step(H, residual, step_damping)
+                except Exception:
+                    dx = None
             if dx is None or (dx.size and not np.all(np.isfinite(dx))):
                 for beta_try in (1e-4, 1e-2, 1e-1, 1.0, 10.0):
                     if beta_try <= step_damping:
@@ -4543,6 +4511,25 @@ class MultiEnergyEstimatorMixin:
                         backtrack_streak = 0
             prev_scaled_correction = scaled_correction
             prev_step_damping = float(step_damping)
+            if used_me_frozen_step:
+                me_frozen_steps += 1
+                me_last_factor_x_disp += actual_scaled_dx
+            else:
+                me_frozen_steps = 0
+                me_last_factor_x_disp = 0.0
+                me_prev_factor_clean_unscaled = bool(_me_solve_state["clean_unscaled"])
+                me_last_H_frozen = H if me_prev_factor_clean_unscaled else None
+                me_last_H_eff_frozen = _me_solve_state["H_eff"] if me_prev_factor_clean_unscaled else None
+                if diag_g is not None:
+                    me_last_diag_g_frozen = diag_g
+            me_prev_step_clean_undamped = bool(
+                step_damping == 0.0
+                and step_scale >= 0.95
+                and not bool(np.any(active_box_pin))
+                and not me_zi_softened
+                and not used_cross_zero_halving
+                and me_prev_factor_clean_unscaled
+            )
 
             # 带阻尼稳态停滞、平底谷与高阻尼非光滑脊线脱困检测（与单域流体求解器保持一致）
             rel_obj_tol_high_damp = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
@@ -5030,10 +5017,27 @@ class MultiEnergyEstimatorMixin:
                 )
         if use_aat and aat_solver is not None:
             self._last_estimate_aat_runtime = (aat_solver, aat_plan)
-        if use_aat and aat_solver is not None and last_used_damping == 0.0 and evaluated_at_final_x and aat_solver.last_cholmod_factor is not None and H is not None:
-            self._last_estimate_cholmod_factor = (id(H), aat_solver.last_cholmod_factor)
+        if (
+            use_aat
+            and aat_solver is not None
+            and last_used_damping == 0.0
+            and evaluated_at_final_x
+            and me_frozen_steps == 0
+            and _me_solve_state["clean_unscaled"]
+            and H is not None
+        ):
+            _me_cached_fac = aat_solver.last_cholmod_factor
+            if _me_cached_fac is None:
+                _me_cached_fac = aat_solver.last_linear_factor
+            self._last_estimate_cholmod_factor = (id(H), _me_cached_fac) if _me_cached_fac is not None else None
+            self._last_factor_snapshot = (
+                SolveFactorSnapshot(h_id=id(H), solver=aat_solver, factor=_me_cached_fac, is_unscaled_undamped=True)
+                if _me_cached_fac is not None
+                else None
+            )
         else:
             self._last_estimate_cholmod_factor = None
+            self._last_factor_snapshot = None
 
         result = EstimateResult(
             converged=bool(converged and observability.observable),
@@ -6260,7 +6264,6 @@ class MultiEnergyEstimatorMixin:
             not need_me_huber
             and result.residual is not None
             and int(result.residual.size) == int(rows.size)
-            and self.fluid_measurement_slices
         ):
             cur_me_w_chk = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
             real_me_chk = (~me_is_pseudo[rows]) & (cur_me_w_chk > 0.5)
@@ -6271,6 +6274,25 @@ class MultiEnergyEstimatorMixin:
                     if float(np.median(wr_fl_h)) > 8.0 or float(np.percentile(wr_fl_h, 85.0)) > 35.0:
                         need_me_huber = True
                         break
+            # 补齐电侧实测子块收敛掩蔽态体检（复用 se_bdr_engine.detect_converged_residual_anomaly）
+            if not need_me_huber and int(self.electric_measurement_count) > 0:
+                el_loc_m = rows < int(self.electric_measurement_count)
+                if int(np.count_nonzero(el_loc_m)) >= 12:
+                    v_el_chk = (
+                        result.x[v_cols_me]
+                        if (result.x is not None and v_cols_me.size > 0 and int(result.x.size) > int(np.max(v_cols_me)))
+                        else None
+                    )
+                    if detect_converged_residual_anomaly(
+                        result.residual[el_loc_m],
+                        cur_me_w_chk[el_loc_m],
+                        me_is_pseudo[rows[el_loc_m]],
+                        float(threshold),
+                        v_values=v_el_chk,
+                        v_min=float(self.voltage_min),
+                        v_max=float(self.voltage_max),
+                    ):
+                        need_me_huber = True
         if (
             need_me_huber
             and remove_limit > 0
@@ -6413,6 +6435,8 @@ class MultiEnergyEstimatorMixin:
             )
             else 0
         )
+        me_inc_state: Dict[str, Any] = {"ctx": None}
+
         def _try_me_feasibility_certificate() -> bool:
             """边界 KKT 物理可行性证书：流体状态贴硬边界时，其上的临界强残差行交由保秩软重锚（不依赖已归零的归一化残差）。"""
             nonlocal result, need_identify, unconverged_streak, consecutive_me_rejected, failed_trial_solves
@@ -6605,6 +6629,7 @@ class MultiEnergyEstimatorMixin:
                     unconverged_streak = 0
                 consecutive_me_rejected = 0
                 failed_trial_solves = 0
+                me_inc_state["ctx"] = None
                 need_identify = True
                 return True
             for gr, old_w in prev_w_c.items():
@@ -6623,6 +6648,7 @@ class MultiEnergyEstimatorMixin:
         me_fast_screen_used = False
         me_need_final_full_verify = False
         me_global_row_thr = np.full(int(self.multi_energy_measurement_count), np.nan, dtype=np.float64)
+        last_me_removed_locals: Optional[List[int]] = None
         try:
             while len(removed) < burst_remove_limit:
                 me_round_idx += 1
@@ -6635,15 +6661,22 @@ class MultiEnergyEstimatorMixin:
                         )
                     )
                     me_fast_hit_ok = False
-                    # 大网多能中间收敛轮快速精准筛查（免费严格下界 + CHOLMOD/PARDISO 标幺因子多右端精确回代，免全量选元求逆）
+                    # 大网多能中间收敛轮快速精准筛查（优先标幺删行增量杠杆传播，回落标幺免费下界+多右端精确回代）
                     prev_me_thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
                     prev_me_row_thr = None
                     if rows.size > 0:
                         cand_g_thr = me_global_row_thr[rows]
                         if np.all(np.isfinite(cand_g_thr)) and np.all(cand_g_thr > 0.0):
                             prev_me_row_thr = cand_g_thr
-                    cached_me_pair = getattr(self, "_last_estimate_cholmod_factor", None)
-                    cached_me_fac = extract_bound_factor(cached_me_pair, result.H)
+                    snap_me_cur = getattr(self, "_last_factor_snapshot", None)
+                    cached_me_fac = (
+                        snap_me_cur.get_factor(result.H, require_unscaled_undamped=True)
+                        if isinstance(snap_me_cur, SolveFactorSnapshot)
+                        else None
+                    )
+                    if cached_me_fac is None:
+                        cached_me_pair = getattr(self, "_last_estimate_cholmod_factor", None)
+                        cached_me_fac = extract_bound_factor(cached_me_pair, result.H)
                     if (
                         me_scale_profile.fast_init_screen_enabled
                         and me_round_idx >= 2
@@ -6658,6 +6691,18 @@ class MultiEnergyEstimatorMixin:
                         st_sc_me = getattr(result, "_state_base_scales", None)
                         cur_w_fs = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                         tbl_me_fs = getattr(self, "_multi_energy_measurement_table", None)
+                        prop_me_holder: List[Any] = []
+                        cur_inc_me = me_inc_state["ctx"]
+                        inc_dx_me = (
+                            (result.x - cur_inc_me["x"])
+                            if (
+                                cur_inc_me is not None
+                                and result.x is not None
+                                and cur_inc_me.get("x") is not None
+                                and result.x.size == cur_inc_me["x"].size
+                            )
+                            else None
+                        )
                         me_fast_hit_ok, me_fast_screen_used, bad_items_fs, norm_me_fs = run_scaled_fast_bdr_screen(
                             H=result.H,
                             residual=result.residual,
@@ -6669,6 +6714,15 @@ class MultiEnergyEstimatorMixin:
                             row_thresholds=prev_me_row_thr,
                             max_candidates=int(me_scale_profile.screen_primary_cap),
                             active_mask=None,
+                            prev_leverage=cur_inc_me["lev"] if cur_inc_me is not None else None,
+                            prev_H=cur_inc_me["H"] if cur_inc_me is not None else None,
+                            prev_weights=cur_inc_me["w"] if cur_inc_me is not None else None,
+                            prev_factor=cur_inc_me["fac"] if cur_inc_me is not None else None,
+                            prev_state_scales=cur_inc_me["scales"] if cur_inc_me is not None else None,
+                            removed_local_rows=last_me_removed_locals,
+                            state_delta_vec=inc_dx_me,
+                            allow_fast_final_verify=False,
+                            prop_lev_out=prop_me_holder,
                             make_bad_item_fn=lambda lp_int, rn_v: BadDataItem(
                                 measurement=(
                                     measurement_from_table_row(tbl_me_fs, int(rows[lp_int]))
@@ -6693,6 +6747,18 @@ class MultiEnergyEstimatorMixin:
                                     else float(threshold)
                                 )
                                 self._last_adaptive_bad_threshold = (id(result), prev_me_scalar_thr, prev_me_row_thr)
+                        if prop_me_holder and prop_me_holder[0] is not None and st_sc_me is not None:
+                            me_inc_state["ctx"] = {
+                                "lev": prop_me_holder[0],
+                                "H": result.H,
+                                "w": cur_w_fs.copy(),
+                                "fac": cached_me_fac,
+                                "scales": np.asarray(st_sc_me, dtype=np.float64).copy(),
+                                "x": result.x.copy() if result.x is not None else None,
+                            }
+                        elif me_fast_hit_ok:
+                            # 快筛命中但未产出传播杠杆时立即清空旧基准，杜绝跨轮行数/行号错位
+                            me_inc_state["ctx"] = None
                     if not me_fast_hit_ok:
                         bad_items, normalized = self.identify_bad_data(result, threshold)
                         me_fast_screen_used = False
@@ -6705,6 +6771,29 @@ class MultiEnergyEstimatorMixin:
                             and int(cur_thr_p[2].size) == int(rows.size)
                         ):
                             me_global_row_thr[rows] = np.asarray(cur_thr_p[2], dtype=np.float64)
+                        me_lev_p = getattr(self, "_last_leverage_cache", None)
+                        st_sc_id_me = getattr(result, "_state_base_scales", None)
+                        if (
+                            isinstance(me_lev_p, tuple)
+                            and len(me_lev_p) >= 2
+                            and me_lev_p[0] == id(result)
+                            and me_lev_p[1] is not None
+                            and int(np.asarray(me_lev_p[1]).size) == int(rows.size)
+                            and result.H is not None
+                            and cached_me_fac is not None
+                            and st_sc_id_me is not None
+                        ):
+                            me_inc_state["ctx"] = {
+                                "lev": np.asarray(me_lev_p[1], dtype=np.float64),
+                                "H": result.H,
+                                "w": np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy(),
+                                "fac": cached_me_fac,
+                                "scales": np.asarray(st_sc_id_me, dtype=np.float64).copy(),
+                                "x": result.x.copy() if result.x is not None else None,
+                            }
+                        else:
+                            me_inc_state["ctx"] = None
+                    last_me_removed_locals = None
                     cur_w = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                     cur_act = np.ones(rows.size, dtype=bool)
                     col_degrees = (
@@ -6929,6 +7018,7 @@ class MultiEnergyEstimatorMixin:
                             unconverged_streak = 0
                         consecutive_me_rejected = 0
                         failed_trial_solves = 0
+                        me_inc_state["ctx"] = None
                         need_identify = True
                         return True
                     for gr_r, old_w_r in prev_g_w.items():
@@ -7339,6 +7429,7 @@ class MultiEnergyEstimatorMixin:
                                 me_micro_stall_streak = 0
                         failed_trial_solves = 0
                         consecutive_me_rejected = 0
+                        last_me_removed_locals = [int(lp) for lp in trial_locals]
                         need_identify = True
                         accepted_trial = True
                         break
@@ -7585,9 +7676,9 @@ class MultiEnergyEstimatorMixin:
                         _restore_fluid_masks(_snap_before_ub)
                 if alm_me_res.converged or (not result.converged and np.isfinite(alm_me_res.objective)):
                     result = alm_me_res
-            # 终解后验一致性重纳入检验（Posterior Consistency Re-admission）：
+            # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）：
             # 若前置未收敛/非凸局部盆地暂态残差导致健康量测被误删，但在最终收敛全局解 x* 处该量测的后验
-            # 加权残差严格落入安全一致区 (<= 0.55 * tau_base)，则事务性热启试算恢复并二次核验，根除零噪声与暂态冤删。
+            # 加权残差严格落入安全一致区 (<= 0.55 * tau_base)，则事务性热启试算恢复并二次核验。
             if (
                 result.converged
                 and removed
@@ -7595,75 +7686,72 @@ class MultiEnergyEstimatorMixin:
                 and result.x is not None
                 and np.all(np.isfinite(result.x))
             ):
-                tau_ra = max(float(threshold), 3.0)
-                try:
-                    z_post_all = self._evaluate_multi_energy(result.x)
-                    ra_pos_list: List[int] = []
-                    ra_glob_rows: List[int] = []
-                    for r_pos_i, gr_i in enumerate(removed_global_rows):
-                        if gr_i < 0 or gr_i >= z_post_all.size or gr_i in reanchored_me_global_rows:
-                            continue
-                        w_ra = float(orig_me_weights[gr_i])
-                        if not np.isfinite(w_ra) or w_ra <= 0.0:
-                            continue
-                        r_post = float(orig_me_z[gr_i]) - float(z_post_all[gr_i])
-                        if np.isfinite(r_post) and float(np.sqrt(w_ra)) * abs(r_post) <= 0.55 * tau_ra:
-                            ra_pos_list.append(r_pos_i)
-                            ra_glob_rows.append(gr_i)
-                    if ra_glob_rows:
-                        snap_ra = {}
-                        for _fk_ra, _fest_ra in self.fluid_estimators.items():
-                            snap_ra[_fk_ra] = tuple(
-                                None if (v := getattr(_fest_ra, ak, None)) is None else v.copy()
-                                for ak in ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
-                            )
-                        saved_ra_w = self._multi_energy_weight[ra_glob_rows].copy()
-                        saved_ra_z = self._multi_energy_z[ra_glob_rows].copy()
-                        trial_ra_rows = np.unique(np.concatenate([rows, np.asarray(ra_glob_rows, dtype=np.int64)]))
-                        self._multi_energy_weight[ra_glob_rows] = orig_me_weights[ra_glob_rows]
-                        self._multi_energy_z[ra_glob_rows] = orig_me_z[ra_glob_rows]
-                        ra_res = self._estimate_multi_energy(
-                            x0=result.x.copy(),
-                            measurement_rows=trial_ra_rows,
-                            verbose=verbose,
-                            final_diagnostics=True,
-                            observability=None,
-                            _hint_lm_damping=0.0,
-                            _max_iter_cap=min(int(self.max_iter), 20),
-                            _skip_terminal_alm=False,
-                            _allow_bdr_inexact_stop=False,
+                _me_snap_keys = ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
+                _me_ra_ctx: Dict[str, Any] = {}
+
+                def _snap_me_ra():
+                    return {
+                        _fk_ra: tuple(
+                            None if (v := getattr(_fest_ra, ak, None)) is None else v.copy()
+                            for ak in _me_snap_keys
                         )
-                        ra_accept = False
-                        if ra_res.converged and ra_res.x is not None and np.all(np.isfinite(ra_res.x)) and ra_res.residual is not None:
-                            ra_loc_idx = np.searchsorted(trial_ra_rows, np.asarray(ra_glob_rows, dtype=np.int64))
-                            ra_new_u = np.sqrt(np.maximum(orig_me_weights[ra_glob_rows], 0.0)) * np.abs(ra_res.residual[ra_loc_idx])
-                            obj_cap_ra = max(
-                                float(result.objective) * 1.5 + 1.0e-2,
-                                float(result.objective) + 0.8 * float(len(ra_glob_rows)) * (tau_ra * tau_ra),
-                            )
-                            if (
-                                np.all(np.isfinite(ra_new_u))
-                                and float(np.max(ra_new_u)) <= 0.85 * tau_ra
-                                and np.isfinite(ra_res.objective)
-                                and float(ra_res.objective) <= obj_cap_ra
-                            ):
-                                ra_accept = True
-                        if ra_accept:
-                            ra_drop = set(ra_pos_list)
-                            removed = [it for idx_r, it in enumerate(removed) if idx_r not in ra_drop]
-                            removed_global_rows = [gr_v for idx_r, gr_v in enumerate(removed_global_rows) if idx_r not in ra_drop]
-                            rows = trial_ra_rows
-                            result = ra_res
-                        else:
-                            self._multi_energy_weight[ra_glob_rows] = saved_ra_w
-                            self._multi_energy_z[ra_glob_rows] = saved_ra_z
-                            for _fk_ra, vals_ra in snap_ra.items():
-                                _fest_ra = self.fluid_estimators.get(_fk_ra)
-                                if _fest_ra is not None:
-                                    for ak, v in zip(("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv"), vals_ra):
-                                        setattr(_fest_ra, ak, None if v is None else v.copy())
-                except Exception:
-                    pass
+                        for _fk_ra, _fest_ra in self.fluid_estimators.items()
+                    }
+
+                def _run_me_ra_trial(ra_glob_rows: List[int]):
+                    _me_ra_ctx["rows"] = ra_glob_rows
+                    _me_ra_ctx["saved_w"] = self._multi_energy_weight[ra_glob_rows].copy()
+                    _me_ra_ctx["saved_z"] = self._multi_energy_z[ra_glob_rows].copy()
+                    trial_ra_rows = np.unique(np.concatenate([rows, np.asarray(ra_glob_rows, dtype=np.int64)]))
+                    _me_ra_ctx["trial_rows"] = trial_ra_rows
+                    self._multi_energy_weight[ra_glob_rows] = orig_me_weights[ra_glob_rows]
+                    self._multi_energy_z[ra_glob_rows] = orig_me_z[ra_glob_rows]
+                    return self._estimate_multi_energy(
+                        x0=result.x.copy(),
+                        measurement_rows=trial_ra_rows,
+                        verbose=verbose,
+                        final_diagnostics=True,
+                        observability=None,
+                        _hint_lm_damping=0.0,
+                        _max_iter_cap=min(int(self.max_iter), 20),
+                        _skip_terminal_alm=False,
+                        _allow_bdr_inexact_stop=False,
+                    )
+
+                def _rollback_me_ra(snap_ra):
+                    ra_glob_rows = _me_ra_ctx.get("rows", [])
+                    if ra_glob_rows:
+                        self._multi_energy_weight[ra_glob_rows] = _me_ra_ctx["saved_w"]
+                        self._multi_energy_z[ra_glob_rows] = _me_ra_ctx["saved_z"]
+                    for _fk_ra, vals_ra in snap_ra.items():
+                        _fest_ra = self.fluid_estimators.get(_fk_ra)
+                        if _fest_ra is not None:
+                            for ak, v in zip(_me_snap_keys, vals_ra):
+                                setattr(_fest_ra, ak, None if v is None else v.copy())
+
+                ra_me_ok, ra_me_res, ra_pos_list, _ = run_transactional_post_bdr_re_inclusion(
+                    result,
+                    removed_global_rows,
+                    orig_weights=orig_me_weights,
+                    orig_z=orig_me_z,
+                    base_threshold=float(threshold),
+                    eval_z_post_fn=self._evaluate_multi_energy,
+                    run_trial_fn=_run_me_ra_trial,
+                    extract_trial_residuals_fn=lambda tr_r, r_rows: (
+                        tr_r.residual[np.searchsorted(_me_ra_ctx["trial_rows"], np.asarray(r_rows, dtype=np.int64))]
+                        if tr_r.residual is not None
+                        else None
+                    ),
+                    excluded_rows=reanchored_me_global_rows,
+                    snapshot_fn=_snap_me_ra,
+                    rollback_fn=_rollback_me_ra,
+                )
+                if ra_me_ok:
+                    ra_drop = set(ra_pos_list)
+                    removed = [it for idx_r, it in enumerate(removed) if idx_r not in ra_drop]
+                    removed_global_rows = [gr_v for idx_r, gr_v in enumerate(removed_global_rows) if idx_r not in ra_drop]
+                    rows = _me_ra_ctx["trial_rows"]
+                    result = ra_me_res
             if result.converged or (np.isfinite(result.objective) and np.all(np.isfinite(result.x))):
                 result = self._apply_multi_energy_terminal_projection(result, rows)
         finally:

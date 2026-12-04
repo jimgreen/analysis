@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -15,6 +16,33 @@ from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     solve_box_pinned_normal_equations,
 )
+
+
+@dataclass(frozen=True)
+class SolveFactorSnapshot:
+    """单次线性分解的强类型因子快照，用于杜绝隐式缩放/阻尼因子污染冻结步与 BDR 缓存。"""
+
+    h_id: int
+    solver: Any = None
+    factor: Any = None
+    is_unscaled_undamped: bool = False
+
+    def matches(self, H: Any, *, require_unscaled_undamped: bool = True) -> bool:
+        if H is None or int(self.h_id) != id(H):
+            return False
+        if require_unscaled_undamped and not self.is_unscaled_undamped:
+            return False
+        return True
+
+    def get_factor(self, H: Any, *, require_unscaled_undamped: bool = True) -> Any:
+        if not self.matches(H, require_unscaled_undamped=require_unscaled_undamped):
+            return None
+        return self.factor
+
+    def get_solver(self, H: Any, *, require_unscaled_undamped: bool = True) -> Any:
+        if not self.matches(H, require_unscaled_undamped=require_unscaled_undamped):
+            return None
+        return self.solver
 
 
 def align_constraint_col_mask(
@@ -159,22 +187,28 @@ def clamp_favorable_lm_drop(
 ) -> float:
     """将有利非线性/二阶校正产生的超预期实际降幅封顶至二次模型预测值，
     防止 Nielsen 信赖域对称映射 ``2 - rho < 0.45`` 将有利超降误判为模型失配并锁高阻尼。
+
+    当 ``diag_reg`` 为 ``None`` 时按单位对角正则项 ``||dx||_2^2`` 计算，与
+    ``NielsenTrustRegionController.update`` 保持完全一致。
     """
     drop_val = float(actual_drop)
     if (
         rhs is None
         or dx is None
-        or diag_reg is None
         or float(step_scale) <= 0.0
         or int(rhs.size) == 0
         or int(rhs.size) != int(dx.size)
-        or int(np.asarray(diag_reg).size) != int(dx.size)
     ):
         return drop_val
+    if diag_reg is not None:
+        d_arr = np.asarray(diag_reg, dtype=np.float64)
+        if int(d_arr.size) != int(dx.size):
+            return drop_val
+        reg_quad = float(np.dot(dx * dx, np.maximum(d_arr, 1e-12)))
+    else:
+        reg_quad = float(np.dot(dx, dx))
     a = float(step_scale)
-    pred_raw = a * (2.0 - a) * float(np.dot(rhs, dx)) + (a * a) * float(step_damping) * float(
-        np.dot(dx * dx, np.maximum(np.asarray(diag_reg, dtype=np.float64), 1e-12))
-    )
+    pred_raw = a * (2.0 - a) * float(np.dot(rhs, dx)) + (a * a) * float(step_damping) * reg_quad
     pred = (0.5 * pred_raw) if half_obj else pred_raw
     if np.isfinite(pred) and pred > 0.0 and drop_val > pred:
         return float(pred)

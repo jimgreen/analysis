@@ -133,6 +133,7 @@ from secore.se_bdr_engine import (
     compute_electric_fast_row_thresholds,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
+    run_terminal_huber_fallback_stage,
 )
 from secore.se_math import (
     AndersonAccelerator,
@@ -201,6 +202,7 @@ from secore.se_math import (
     unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import (
+    clamp_favorable_lm_drop,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
@@ -8778,11 +8780,10 @@ class ACStateEstimator:
         if rows.size:
             current = switch_current[plan["current_idx"]]
             current_abs = np.abs(current)
-            valid_current = current_abs > 1e-12
-            dcurrent_re = np.zeros(rows.size, dtype=np.float64)
-            dcurrent_im = np.zeros(rows.size, dtype=np.float64)
-            dcurrent_re[valid_current] = current.real[valid_current] / current_abs[valid_current]
-            dcurrent_im[valid_current] = current.imag[valid_current] / current_abs[valid_current]
+            # 开关/断路器/零阻支路低电流双曲平滑，避免 current_abs<=1e-12 雅可比突变断崖
+            current_abs_smooth = np.hypot(current_abs, 1e-7)
+            dcurrent_re = current.real / current_abs_smooth
+            dcurrent_im = current.imag / current_abs_smooth
             current_idx = plan["current_idx"]
             self._add_indexed_values(H, rows, self.base_switch_re + current_idx, dcurrent_re)
             self._add_indexed_values(H, rows, self.base_switch_im + current_idx, dcurrent_im)
@@ -11995,11 +11996,20 @@ class ACStateEstimator:
                     if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                     else None
                 )
+                lm_drop_ac = clamp_favorable_lm_drop(
+                    gn_actual_drop,
+                    rhs,
+                    dx,
+                    diag_reg_lm,
+                    step_scale=accepted_step if accepted_step is not None else 0.0,
+                    step_damping=step_damping,
+                    half_obj=True,
+                )
                 new_d, _rho_lm = tr_ctrl.update(
                     step_damping,
                     rhs,
                     dx,
-                    gn_actual_drop,
+                    lm_drop_ac,
                     accepted_step if accepted_step is not None else 0.0,
                     current_obj=objective,
                     half_obj=True,
@@ -13341,7 +13351,7 @@ class ACStateEstimator:
             normalized=normalized,
             weights=weights,
             z_values=z_vals_ac,
-            z_est=result.z_est,
+            z_est=z_est_thr_ac,
             leverage=leverage,
             protected_mask=is_pseudo,
             critical_mask=critical_mask,
@@ -15224,9 +15234,10 @@ class ACStateEstimator:
                 _reset_anchor(result, cur_factor, cur_leverage)
                 if not bad_items:
                     if result.converged:
-                        sliced_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=True)
-                        self._last_bad_data_cache = (id(sliced_res), float(base_threshold), [], normalized_sliced)
-                        return sliced_res
+                        normalized = np.zeros(n_base, dtype=np.float64)
+                        normalized[keep_rows_cur] = normalized_sliced
+                        full_normalized_valid = True
+                        return True
                     normalized = None
                     full_normalized_valid = True
                     return None
@@ -15238,6 +15249,7 @@ class ACStateEstimator:
                 return None
 
             accepted_removal = False
+            early_clean_done = False
             if (
                 full_normalized_valid
                 and len(candidates) >= 2
@@ -15588,9 +15600,12 @@ class ACStateEstimator:
                                 wb_rows,
                             )
                             if early_done is not None:
-                                return early_done, removed
+                                early_clean_done = True
+                                break
                             accepted_removal = True
                             break
+            if early_clean_done:
+                break
             if accepted_removal:
                 continue
             single_rejects = 0
@@ -15731,8 +15746,11 @@ class ACStateEstimator:
                     wb_rows,
                 )
                 if early_done is not None:
-                    return early_done, removed
+                    early_clean_done = True
+                    break
                 accepted_removal = True
+                break
+            if early_clean_done:
                 break
             if not accepted_removal:
                 if not full_normalized_valid:
@@ -15758,6 +15776,59 @@ class ACStateEstimator:
             _try_ac_secant_convexification()
         if not result.converged:
             _ensure_exact_result(iter_cap=None, allow_handoff=False)
+        if not result.converged:
+            # AC 终轮未收敛 Huber IRLS (k=4.5) 温/平双启稳健兜底（统一调用 se_bdr_engine）
+            eff_z_ac_hb = masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)
+            eff_w_ac_hb = masked_weights if need_slice_finalize else effective_base_weights
+            dt_ac_hb = np.asarray(base_table.device_type_code, dtype=np.int16)
+            real_ac_hb = (
+                active_mask
+                & (~base_is_pseudo)
+                & (eff_w_ac_hb > 1.0e-3)
+                & (eff_w_ac_hb <= 1.0e5)
+                & (dt_ac_hb != DEVICE_TYPE_ACPowerBalance)
+            )
+            warm_ac_hb = _warm_start_x0(result, x0)[0] if result.x is not None else None
+            flat_ac_hb = self.initial_state(flat=True)
+            hb_ac_ok, result = run_terminal_huber_fallback_stage(
+                result,
+                seeds=[warm_ac_hb, flat_ac_hb],
+                evaluate_fn=lambda xv, out_z: self.evaluate(xv, base_plan_tables, out=out_z),
+                residual_fn=lambda ze, out_r: self._measurement_residual(eff_z_ac_hb, ze, base_plan_tables, out=out_r),
+                jacobian_fn=lambda xv: self.jacobian_sparse(xv, base_plan_tables),
+                estimate_final_fn=lambda x_hb, w_hb: self.estimate(
+                    base_plan_tables,
+                    x0=x_hb,
+                    verbose=verbose,
+                    _defer_observability=need_slice_finalize,
+                    _weight_override=w_hb,
+                    _value_override=masked_values,
+                    _shared_aat_solver=shared_aat_solver,
+                    _shared_aat_plan=shared_aat_plan,
+                    _hint_lm_damping=0.0,
+                    _skip_terminal_alm=False,
+                    _max_iter_cap=None,
+                    _allow_curvature_stall_handoff=False,
+                    _allow_bdr_coarse_stop=False,
+                ),
+                eff_weights=eff_w_ac_hb,
+                protected_mask=base_is_pseudo,
+                reweight_real_mask=real_ac_hb,
+                v_cols=np.arange(self.n_angle, self.n_angle + self.n_voltage, dtype=np.intp),
+                a_cols=np.arange(0, self.n_angle, dtype=np.intp),
+                v_min=float(self.voltage_min),
+                v_max=float(self.voltage_max),
+                a_min_rad=float(self.angle_min_rad),
+                a_max_rad=float(self.angle_max_rad),
+                max_iter=int(self.max_iter),
+                huber_k=4.5,
+                objective_scale=0.5,
+                shared_aat_solver=shared_aat_solver,
+                shared_aat_plan=shared_aat_plan,
+            )
+            if hb_ac_ok:
+                cur_factor = _extract_ac_factor(result)
+                full_normalized_valid = False
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
         z_meas_ac_ra = np.asarray(base_table.value, dtype=np.float64)
         ra_ac_ok, result, removed, masked_weights, masked_values = run_post_bdr_re_inclusion_stage(
