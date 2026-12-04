@@ -58,6 +58,7 @@ from model.meas_type import (
 )
 from secore.se_array_plan import concat_measurement_tables
 from secore.se_bdr_engine import (
+    build_bucketed_cauchy_secant_weights,
     compute_fast_clean_normalized_lower_bound,
     detect_converged_residual_anomaly,
     extract_bound_factor,
@@ -7682,11 +7683,9 @@ class FluidStateEstimator:
         if res is None or res.x is None or res.x.size != self.state_count or not np.all(np.isfinite(res.x)):
             return res
         mixed_frozen_t = False
-        saved_mixed_mask_t = None
+        saved_rt_snap_t = None
         if self._mixed_active():
-            saved_mixed_mask_t = (
-                None if (v := getattr(self, "_frozen_restore_mask", None)) is None else v.copy()
-            )
+            saved_rt_snap_t = self.snapshot_runtime_state()
             self._freeze_pipe_law_restore_mask(res.x)
             mixed_frozen_t = True
         table = getattr(self.active_measurements, "table", None)
@@ -7698,6 +7697,8 @@ class FluidStateEstimator:
             default_w = np.asarray([item.weight for item in self.active_measurements], dtype=np.float64)
         w_cur = np.asarray(weight_override if weight_override is not None else default_w, dtype=np.float64)
         if z.size != w_cur.size or z.size == 0:
+            if mixed_frozen_t:
+                self.restore_runtime_state(saved_rt_snap_t)
             res._alm_skipped = False
             return res
         zi_plan_rows = np.asarray(self._get_compiled_meas_plan(self.active_measurements).get("zi_rows", ()), dtype=np.int64)
@@ -7713,6 +7714,8 @@ class FluidStateEstimator:
         else:
             order_eq = None
         if zi_rows.size == 0:
+            if mixed_frozen_t:
+                self.restore_runtime_state(saved_rt_snap_t)
             res._alm_skipped = False
             return res
 
@@ -7833,7 +7836,7 @@ class FluidStateEstimator:
         res._alm_skipped = False
         if not did_p:
             if mixed_frozen_t:
-                self._frozen_restore_mask = saved_mixed_mask_t
+                self.restore_runtime_state(saved_rt_snap_t)
         if did_p:
             if mixed_frozen_t:
                 # 投影接受新点 x_p 后必须在 x_p 处重冻本构掩码，确保雅可比与终检求值一致
@@ -9491,25 +9494,20 @@ class FluidStateEstimator:
                     out_f = seed_f
                     r_idx_f = np.flatnonzero(real_sec_f)
                     wb_f = np.floor(np.log10(np.maximum(w_sec_f[r_idx_f], 1.0e-12))).astype(np.int64)
-                    uniq_wb_f = np.unique(wb_f)
                     for stg_f_i, c_mult_f in enumerate((3.8, 2.5, 1.8)):
-                        u_sec_f = np.sqrt(w_sec_f[r_idx_f]) * np.abs(cur_r_f[r_idx_f])
-                        bg_sec_f = max(
-                            1.0,
-                            robust_half_normal_scale(np.sqrt(w_sec_f[stat_sec_f]) * np.abs(cur_r_f[stat_sec_f])),
-                        )
-                        c_vec_f = np.full(r_idx_f.size, c_mult_f * bg_sec_f, dtype=np.float64)
-                        if uniq_wb_f.size >= 2:
-                            for wb_k in uniq_wb_f.tolist():
-                                bm_f = wb_f == int(wb_k)
-                                if int(np.count_nonzero(bm_f)) >= 4:
-                                    c_vec_f[bm_f] = c_mult_f * max(1.0, robust_half_normal_scale(u_sec_f[bm_f]))
-                        out_sec_f = u_sec_f > c_vec_f
-                        if not np.any(out_sec_f):
+                        if not build_bucketed_cauchy_secant_weights(
+                            w_sec_f,
+                            cur_r_f,
+                            r_idx_f,
+                            c_mult_f,
+                            bucket_width=1.0,
+                            min_bucket_size=4,
+                            min_atten=1.0e-4,
+                            stat_mask=stat_sec_f,
+                            fallback_global=True,
+                            fixed_bucket_ids=wb_f,
+                        ):
                             break
-                        hit_f = r_idx_f[out_sec_f]
-                        ratio_sq_f = (u_sec_f[out_sec_f] / np.maximum(c_vec_f[out_sec_f], 1.0e-12)) ** 2
-                        w_sec_f[hit_f] *= np.maximum(1.0 / (1.0 + ratio_sq_f), 1.0e-4)
                         sec_f_fin = self.estimate(
                             x0=cur_x_f,
                             observability=obs,

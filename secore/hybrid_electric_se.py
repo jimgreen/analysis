@@ -161,9 +161,14 @@ from secore.se_array_plan import (
     take_measurement_view,
 )
 from secore.se_bdr_engine import (
+    WoodburyAnchorState,
+    apply_electric_bdr_screen_outcome,
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
     ensure_usable_aat_solver,
+    finalize_masked_electric_result,
+    run_electric_secant_convexification,
+    run_electric_terminal_alm_projection,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
     run_terminal_huber_fallback_stage,
@@ -9099,60 +9104,29 @@ class HybridElectricEstimatorMixin:
             self._measurement_residual(z_vec, ze_h, measurements, out=r_h)
             return ze_h, r_h
 
-        ze0 = cur_res.z_est if (cur_res.z_est is not None and cur_res.z_est.size == z_vec.size) else _eval_h(cur_res.x)[0]
-        r0 = np.empty(z_vec.size, dtype=np.float64)
-        self._measurement_residual(z_vec, ze0, measurements, out=r0)
+        def _res_h(zv: np.ndarray, zev: np.ndarray) -> np.ndarray:
+            out_r = np.empty(zv.size, dtype=np.float64)
+            self._measurement_residual(zv, zev, measurements, out=out_r)
+            return out_r
 
-        x_p, ze_p, r_p, did_p, _ = run_equilibrated_alm_manifold_projection(
-            cur_res.x,
-            ze0,
-            r0,
-            weight_vec,
-            eq_rows,
-            evaluate_fn=_eval_h,
+        return run_electric_terminal_alm_projection(
+            self,
+            cur_res,
+            weight_vec=weight_vec,
+            eq_rows=eq_rows,
+            z_vec=z_vec,
+            evaluate_and_residual_fn=_eval_h,
+            residual_from_z_est_fn=_res_h,
             jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurements),
             clip_bounds_fn=_clip_h,
             valid_state_fn=_valid_h,
+            weighted_objective_fn=self._weighted_objective,
             tol_eq=1.0e-6,
             gamma=1.0e3,
             max_outer=5,
             max_inner=3,
+            cholmod_key_by_H=True,
         )
-        cur_res._alm_skipped = False
-        if did_p:
-            cur_res.x = x_p
-            cur_res.z_est = ze_p
-            cur_res.residual = r_p
-            cur_res.objective = self._weighted_objective(weight_vec, r_p)
-            act_m = weight_vec > 0.0
-            cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
-            cur_res.H = self.jacobian_sparse(x_p, measurements)
-            cur_res.gain = None
-            cur_res._factor_deferred = False
-            self._last_leverage_cache = None
-            self._last_adaptive_bad_threshold = None
-            self._last_bad_data_cache = None
-            refreshed_h_fac = None
-            rt_h = getattr(self, "_last_estimate_aat_runtime", None)
-            if isinstance(rt_h, tuple) and len(rt_h) == 2 and rt_h[0] is not None and cur_res.H is not None:
-                try:
-                    sqrt_w_p = np.sqrt(np.maximum(weight_vec, 0.0))
-                    A_csr_p = cur_res.H.T.tocsr(copy=True)
-                    if A_csr_p.nnz > 0:
-                        A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
-                    if rt_h[0].refresh_unregularized_factor(A_csr_p.tocsc()):
-                        refreshed_h_fac = rt_h[0].last_cholmod_factor
-                except Exception:
-                    refreshed_h_fac = None
-            self._last_estimate_cholmod_factor = (id(cur_res.H), refreshed_h_fac) if refreshed_h_fac is not None else None
-            self._last_estimate_linear_factor = (id(cur_res), refreshed_h_fac) if refreshed_h_fac is not None else None
-            self._last_factor_snapshot = make_factor_snapshot(
-                cur_res.H,
-                rt_h[0] if (isinstance(rt_h, tuple) and len(rt_h) == 2) else None,
-                refreshed_h_fac,
-                is_unscaled_undamped=True,
-            )
-        return cur_res
 
     def _apply_cross_channel_envelopes(
         self,
@@ -10618,31 +10592,11 @@ class HybridElectricEstimatorMixin:
         wb_max_rank = rm_profile.woodbury_max_rank
 
         cur_factor = _extract_hyb_factor(result)
-        anchor_factor = None
-        anchor_H = None
-        anchor_weights = None
-        anchor_x = None
-        anchor_leverage = None
-        anchor_removed_rows: List[int] = []
-        anchor_u_cache: Dict = {}
+        anchor_state = WoodburyAnchorState()
+        anchor_u_cache = anchor_state.u_cache
 
         def _reset_anchor(res_obj: EstimateResult, exact_fac, lev_arr) -> None:
-            nonlocal anchor_factor, anchor_H, anchor_weights, anchor_x, anchor_leverage, anchor_removed_rows
-            anchor_u_cache.clear()
-            if exact_fac is not None and not getattr(exact_fac, "is_woodbury_solver", False) and res_obj.H is not None:
-                anchor_factor = exact_fac
-                anchor_H = res_obj.H
-                anchor_weights = masked_weights.copy()
-                anchor_x = res_obj.x.copy()
-                anchor_leverage = lev_arr
-                anchor_removed_rows = []
-            else:
-                anchor_factor = None
-                anchor_H = None
-                anchor_weights = None
-                anchor_x = None
-                anchor_leverage = None
-                anchor_removed_rows = []
+            anchor_state.reset(res_obj, exact_fac, lev_arr, weights_arr=masked_weights)
 
         def _refresh_exact_factor_for_current() -> bool:
             """当当前解处于延迟低秩 Woodbury 状态时，在最新状态点补做 1 次精确 CHOLMOD 数值分解。"""
@@ -10824,40 +10778,19 @@ class HybridElectricEstimatorMixin:
         _reset_anchor(result, cur_factor, cur_leverage)
 
         def _prepare_woodbury_args(add_rows: Sequence[int], prev_x: np.ndarray, prev_H, prev_weights: np.ndarray):
-            """决定本轮是否复用跨轮持久锚点低秩 Woodbury（累计移除 <=24 且相对锚点位移 <=5e-2）。"""
-            add_list = [int(r) for r in add_rows]
-            if (
-                anchor_factor is not None
-                and anchor_H is not None
-                and anchor_weights is not None
-                and anchor_x is not None
-                and shared_aat_solver is not None
-                and shared_aat_solver.last_cholmod_factor is anchor_factor
-                and 1 <= len(anchor_removed_rows) + len(add_list) <= wb_max_rank
-                and prev_x.size == anchor_x.size
-            ):
-                diff_anc = prev_x - anchor_x
-                disp = float(np.max(np.abs(diff_anc))) if diff_anc.size else 0.0
-                rms_disp = float(np.sqrt(float(np.dot(diff_anc, diff_anc)) / diff_anc.size)) if diff_anc.size else 0.0
-                if disp <= 5e-2:
-                    return anchor_removed_rows + add_list, anchor_weights, anchor_H, True, True
-                if rms_disp <= 2e-3 and disp <= 0.35:
-                    return anchor_removed_rows + add_list, anchor_weights, anchor_H, False, True
-            if (
-                cur_factor is not None
-                and not getattr(cur_factor, "is_woodbury_solver", False)
-                and prev_H is not None
-                and 1 <= len(add_list) <= wb_max_rank
-                and shared_aat_solver is not None
-                and shared_aat_solver.last_cholmod_factor is cur_factor
-            ):
-                return add_list, prev_weights, prev_H, True, False
-            return None, None, None, False, False
+            return anchor_state.prepare_args(
+                add_rows,
+                prev_x=prev_x,
+                prev_H=prev_H,
+                prev_weights=prev_weights,
+                cur_factor=cur_factor,
+                shared_aat_solver=shared_aat_solver,
+                wb_max_rank=wb_max_rank,
+            )
 
-        def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
+        def _run_hyb_terminal_alm(cur_res: EstimateResult, cur_fac):
             if (
-                run_terminal_alm
-                and cur_res is not None
+                cur_res is not None
                 and cur_res.x is not None
                 and np.all(np.isfinite(cur_res.x))
                 and (
@@ -10895,84 +10828,32 @@ class HybridElectricEstimatorMixin:
                         value_override=masked_values,
                     )
                     cur_fac = _extract_hyb_factor(cur_res)
-            if not need_slice_finalize:
-                return cur_res, norm_arr
-            keep_rows = np.flatnonzero(active_mask).astype(np.int64, copy=False)
-            sliced_meas = take_measurement_view(base_measurements, keep_rows)
-            sliced_table = getattr(sliced_meas, "table", None)
-            if weight_boosted and sliced_table is not None:
-                sliced_table.weight[:] = masked_weights[keep_rows]
-            if masked_values is not None and sliced_table is not None and int(masked_values.size) == n_base:
-                sliced_table.value[:] = masked_values[keep_rows]
-            sliced_H = (
-                cur_res.H.tocsr()[keep_rows]
-                if is_sparse_matrix(cur_res.H)
-                else (cur_res.H[keep_rows] if cur_res.H is not None else None)
-            )
-            sliced_res_vec = cur_res.residual[keep_rows].copy()
-            sliced_z_est = cur_res.z_est[keep_rows].copy()
-            obs = cur_res.observability
-            if obs is not None and obs.measurement_count != int(keep_rows.size):
-                obs = enrich_observability_transparency(
-                    ObservabilityResult(
-                        observable=obs.observable,
-                        rank=obs.rank,
-                        state_count=obs.state_count,
-                        measurement_count=int(keep_rows.size),
-                        deficiency=obs.deficiency,
-                        singular_values=obs.singular_values,
-                        weak_states=obs.weak_states,
-                        weak_state_indices=obs.weak_state_indices,
-                    ),
-                    measurement_table=sliced_table,
-                )
+            return cur_res, cur_fac
+
+        def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
             array_only_result = bool(getattr(self, "_array_only_estimate_result", False))
-            final_res = EstimateResult(
-                converged=cur_res.converged,
-                iterations=cur_res.iterations,
-                objective=cur_res.objective,
-                max_correction=cur_res.max_correction,
-                residual_inf=float(np.linalg.norm(sliced_res_vec, np.inf)) if sliced_res_vec.size else 0.0,
-                x=cur_res.x,
-                z_est=sliced_z_est,
-                residual=sliced_res_vec,
-                H=sliced_H,
-                gain=cur_res.gain,
-                measurements=[] if array_only_result else sliced_meas,
-                observability=obs,
-                measurement_table=sliced_table,
+
+            def _slice_hyb(keep_rows: np.ndarray):
+                s_meas = take_measurement_view(base_measurements, keep_rows)
+                return getattr(s_meas, "table", None), None, ([] if array_only_result else s_meas)
+
+            return finalize_masked_electric_result(
+                self,
+                cur_res,
+                cur_fac,
+                norm_arr,
+                need_slice_finalize=need_slice_finalize,
+                active_mask=active_mask,
+                n_base=n_base,
+                masked_weights=masked_weights,
+                masked_values=masked_values,
+                weight_boosted=weight_boosted,
+                slice_container_fn=_slice_hyb,
+                run_terminal_alm=run_terminal_alm,
+                terminal_alm_fn=_run_hyb_terminal_alm,
+                sync_plan_tables_fn=None,
+                cholmod_key_by_H=True,
             )
-            exact_fac_only = (
-                cur_fac
-                if (cur_fac is not None and not getattr(cur_fac, "is_woodbury_solver", False))
-                else None
-            )
-            if sliced_H is not None and exact_fac_only is not None:
-                self._last_estimate_cholmod_factor = (id(sliced_H), exact_fac_only)
-            else:
-                self._last_estimate_cholmod_factor = None
-            prev_lin_p = getattr(self, "_last_estimate_linear_factor", None)
-            if isinstance(prev_lin_p, tuple) and len(prev_lin_p) == 2 and prev_lin_p[0] == id(cur_res) and prev_lin_p[1] is not None:
-                self._last_estimate_linear_factor = (id(final_res), prev_lin_p[1])
-            elif exact_fac_only is not None:
-                self._last_estimate_linear_factor = (id(final_res), exact_fac_only)
-            prev_snap = getattr(self, "_last_factor_snapshot", None)
-            if (
-                exact_fac_only is not None
-                and sliced_H is not None
-                and prev_snap is not None
-                and prev_snap.matches(cur_res.H)
-            ):
-                self._last_factor_snapshot = make_factor_snapshot(
-                    sliced_H,
-                    prev_snap.aat_solver,
-                    exact_fac_only,
-                    is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
-                )
-            else:
-                self._last_factor_snapshot = None
-            sliced_norm = norm_arr[keep_rows] if (norm_arr is not None and np.asarray(norm_arr).size == n_base) else norm_arr
-            return final_res, sliced_norm
 
         round_idx = 0
         dynamic_batch_cap: Optional[int] = None
@@ -11529,16 +11410,8 @@ class HybridElectricEstimatorMixin:
             return [pair[1] for pair in chosen]
 
         def _try_hybrid_secant_convexification(*, for_bdr_recovery: bool = False) -> bool:
-            """交直流混合网分桶定权 Cauchy-Lorentz 割线凸化同伦镇定（无硬编码步数截断，严格尊重用户 max_iter）。"""
+            """交直流混合网分桶定权 Cauchy-Lorentz 割线凸化同伦镇定（委托公共 se_bdr_engine）。"""
             nonlocal result, cur_factor, cur_leverage, normalized, full_normalized_valid, x0
-            if (
-                result.converged
-                or result.x is None
-                or not np.all(np.isfinite(result.x))
-                or result.residual is None
-                or result.residual.size != n_base
-            ):
-                return False
             real_sec_m = active_mask & (masked_weights > 1.0e-3) & (masked_weights <= 1.0e5)
             if base_table is not None and int(base_table.idx.size) == n_base:
                 dt_sec_h = np.asarray(base_table.device_type_code, dtype=np.int16)
@@ -11551,37 +11424,11 @@ class HybridElectricEstimatorMixin:
                 )
             elif base_is_pseudo is not None and base_is_pseudo.size == n_base:
                 real_sec_m &= ~base_is_pseudo
-            if int(np.count_nonzero(real_sec_m)) < 6:
-                return False
-            cur_x_h = result.x
-            cur_r_h = result.residual
-            w_sec = masked_weights.copy()
-            r_idx_all = np.flatnonzero(real_sec_m)
-            b_ids_h = np.floor(np.log10(np.maximum(w_sec[r_idx_all], 1.0e-12)) / 2.0).astype(np.int64)
-            uniq_b_h = np.unique(b_ids_h)
-            for stg_h_i, c_mult_h in enumerate((3.6, 2.4, 1.8)):
-                any_out_h = False
-                for b_val in uniq_b_h:
-                    sub_rows = r_idx_all[b_ids_h == b_val]
-                    if sub_rows.size < 6:
-                        continue
-                    u_sub = np.sqrt(w_sec[sub_rows]) * np.abs(cur_r_h[sub_rows])
-                    bg_sub = max(1.0, robust_half_normal_scale(u_sub))
-                    c_sub = c_mult_h * bg_sub
-                    out_sub = u_sub > c_sub
-                    if not np.any(out_sub):
-                        continue
-                    any_out_h = True
-                    hit_r = sub_rows[out_sub]
-                    ratio_sq_h = (u_sub[out_sub] / np.maximum(c_sub, 1.0e-12)) ** 2
-                    atten_h = np.maximum(1.0 / (1.0 + ratio_sq_h), 1.0e-4)
-                    w_sec[hit_r] *= atten_h
-                if not any_out_h:
-                    break
-                # 严禁开启 _skip_terminal_alm=True（否则会触发 coarse 非精确早停掐断割线凸化收敛）
-                sec_res = self.estimate(
+
+            def _est_hyb_sec(cx: np.ndarray, w_sec: np.ndarray, stg_i: int) -> EstimateResult:
+                return self.estimate(
                     measurements=base_measurements,
-                    x0=cur_x_h,
+                    x0=cx,
                     verbose=verbose,
                     _defer_observability=True,
                     _weight_override=w_sec,
@@ -11591,29 +11438,30 @@ class HybridElectricEstimatorMixin:
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=False,
                     _max_iter_cap=None,
-                    _allow_curvature_stall_handoff=(2 if stg_h_i < 2 else False),
+                    _allow_curvature_stall_handoff=(2 if stg_i < 2 else False),
                 )
-                if sec_res.converged:
-                    sec_res.objective = 0.5 * float(np.dot(masked_weights, sec_res.residual * sec_res.residual))
-                    result = sec_res
-                    if _can_warm_start_from(result):
-                        x0 = result.x.copy()
-                    # 割线凸化使用软化权重 w_sec，无论 BDR 复检还是终轮收口均必须清空软权因子以便按真实 masked_weights 重建
-                    cur_factor = None
-                    cur_leverage = None
-                    normalized = None
-                    result._factor_deferred = True
-                    self._last_estimate_cholmod_factor = None
-                    self._last_estimate_linear_factor = None
-                    self._last_factor_snapshot = None
-                    _reset_anchor(result, None, None)
-                    anchor_u_cache.clear()
-                    full_normalized_valid = False
-                    return True
-                if sec_res.x is not None and np.all(np.isfinite(sec_res.x)) and sec_res.residual is not None:
-                    cur_x_h = sec_res.x
-                    cur_r_h = sec_res.residual
-            return False
+
+            ok_sec, new_res = run_electric_secant_convexification(
+                self,
+                result,
+                masked_weights=masked_weights,
+                real_mask=real_sec_m,
+                estimate_stage_fn=_est_hyb_sec,
+                c_mult_seq=(3.6, 2.4, 1.8),
+                min_real_rows=6,
+                min_bucket_size=6,
+            )
+            if not ok_sec:
+                return False
+            result = new_res
+            if _can_warm_start_from(result):
+                x0 = result.x.copy()
+            cur_factor = None
+            cur_leverage = None
+            normalized = None
+            _reset_anchor(result, None, None)
+            full_normalized_valid = False
+            return True
 
         micro_stall_streak = 0
         best_tail_peak_q = float("inf")
@@ -11806,221 +11654,70 @@ class HybridElectricEstimatorMixin:
                 used_anchor_wb: bool,
                 wb_cum_rows: Optional[List[int]],
             ):
-                """对已接受的批删/单删结果执行低成本筛查，并在延迟 Woodbury 遇终轮认证时自动刷新精确因子。"""
+                """对已接受的批删/单删结果执行统一低成本筛查与精确复检兜底（委托公共 se_bdr_engine）。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-                nonlocal anchor_factor, anchor_H, anchor_weights, anchor_x, anchor_leverage, anchor_removed_rows
                 nonlocal last_hyb_exact_checked_len
-                trial_factor = _extract_hyb_factor(result)
-                trial_deferred = (
-                    bool(getattr(result, "_factor_deferred", False))
-                    and not bool(getattr(result, "_inplace_factor_modified", True))
-                    and getattr(trial_factor, "is_woodbury_solver", False)
-                )
-                if trial_deferred:
-                    if used_anchor_wb and wb_cum_rows is not None:
-                        anchor_removed_rows = list(wb_cum_rows)
-                    else:
-                        anchor_u_cache.clear()
-                        anchor_factor = cur_factor
-                        anchor_H = prev_H_in
-                        anchor_weights = prev_weights_in.copy()
-                        anchor_x = prev_x_in.copy()
-                        anchor_leverage = cur_leverage
-                        anchor_removed_rows = [int(r) for r in add_rows]
-                state_delta = float(np.max(np.abs(result.x - prev_x_in))) if prev_x_in.size else 0.0
-                rem_arg = int(add_rows[0]) if len(add_rows) == 1 else list(add_rows)
-                use_anc_direct_prop = (
-                    trial_deferred
-                    and anchor_leverage is not None
-                    and anchor_factor is not None
-                    and anchor_H is not None
-                    and anchor_weights is not None
-                    and anchor_x is not None
-                    and len(anchor_removed_rows) > 0
-                    and getattr(trial_factor, "_factor", None) is anchor_factor
-                    and anchor_x.size == result.x.size
-                )
-                screen_start = time.perf_counter() if self.profile_enabled else None
-                fast_r_thr = _current_fast_row_thr(result, masked_weights, active_mask)
-                if use_anc_direct_prop:
-                    anc_dx_vec = result.x - anchor_x
-                    anc_dx_inf = float(np.max(np.abs(anc_dx_vec))) if anc_dx_vec.size else 0.0
-                    anc_rem_arg = int(anchor_removed_rows[0]) if len(anchor_removed_rows) == 1 else list(anchor_removed_rows)
-                    status, prop_lev, hit_rows, hit_norms = screen_bad_data_after_removal(
-                        anchor_leverage,
-                        anchor_H,
-                        anchor_weights,
-                        anc_rem_arg,
-                        anchor_factor,
-                        result.residual,
-                        result.H,
-                        masked_weights,
-                        base_is_pseudo,
-                        trial_factor,
-                        threshold,
-                        state_delta_inf=anc_dx_inf,
-                        state_delta_vec=anc_dx_vec,
-                        active_mask=active_mask,
-                        row_thresholds=fast_r_thr,
-                        keep_shape=True,
-                        allow_fast_final_verify=fast_final_verify,
-                        u_col_cache=anchor_u_cache,
-                    )
-                else:
-                    status, prop_lev, hit_rows, hit_norms = screen_bad_data_after_removal(
-                        cur_leverage,
-                        prev_H_in,
-                        prev_weights_in,
-                        rem_arg,
-                        cur_factor,
-                        result.residual,
-                        result.H,
-                        masked_weights,
-                        base_is_pseudo,
-                        trial_factor,
-                        threshold,
-                        state_delta_inf=state_delta,
-                        state_delta_vec=(result.x - prev_x_in) if prev_x_in.size else None,
-                        active_mask=active_mask,
-                        row_thresholds=fast_r_thr,
-                        keep_shape=True,
-                        allow_fast_final_verify=fast_final_verify,
-                    )
-                if status == "need_full" and trial_deferred:
-                    saved_anc_lev = anchor_leverage
-                    saved_anc_H = anchor_H
-                    saved_anc_w = anchor_weights
-                    saved_anc_x = anchor_x
-                    saved_anc_rows = list(anchor_removed_rows)
-                    cur_factor = trial_factor
-                    if _refresh_exact_factor_for_current():
-                        trial_factor = cur_factor
-                        trial_deferred = False
-                        if (
-                            saved_anc_lev is not None
-                            and saved_anc_H is not None
-                            and saved_anc_w is not None
-                            and saved_anc_x is not None
-                            and 1 <= len(saved_anc_rows) <= wb_max_rank
-                        ):
-                            anc_delta_vec = (result.x - saved_anc_x) if saved_anc_x.size == result.x.size else None
-                            anc_delta_inf = float(np.max(np.abs(anc_delta_vec))) if (anc_delta_vec is not None and anc_delta_vec.size) else 0.0
-                            anc_rem_arg = int(saved_anc_rows[0]) if len(saved_anc_rows) == 1 else saved_anc_rows
-                            status, prop_lev, hit_rows, hit_norms = screen_bad_data_after_removal(
-                                saved_anc_lev,
-                                saved_anc_H,
-                                saved_anc_w,
-                                anc_rem_arg,
-                                trial_factor,
-                                result.residual,
-                                result.H,
-                                masked_weights,
-                                base_is_pseudo,
-                                trial_factor,
-                                threshold,
-                                state_delta_inf=anc_delta_inf,
-                                state_delta_vec=anc_delta_vec,
-                                active_mask=active_mask,
-                                row_thresholds=fast_r_thr,
-                                keep_shape=True,
-                                allow_fast_final_verify=fast_final_verify,
-                            )
-                if status in ("fast_clean", "verified_clean") and not trial_coarse:
-                    bad_items = []
-                    normalized = hit_norms
-                    cur_leverage = prop_lev
-                    cur_factor = trial_factor
-                    full_normalized_valid = True
-                    if not trial_deferred:
-                        _reset_anchor(result, cur_factor, cur_leverage)
-                    if screen_start is not None:
-                        dt = time.perf_counter() - screen_start
-                        if status == "verified_clean":
-                            self._record_profile_time("bad_data.gain_inverse", dt)
-                        self._record_profile_time("bad_data.total", dt)
-                    return None
-                if status == "candidates" and bool(result.converged):
-                    bad_items = []
-                    for r_pos, r_norm in zip(hit_rows.tolist(), hit_norms.tolist()):
-                        meas = (
-                            measurement_from_table_row(base_table, r_pos)
-                            if base_table is not None
-                            else base_measurements[r_pos]
-                        )
-                        measured_value = (
-                            float(base_table.value[r_pos])
-                            if base_table is not None
-                            else float(meas.value)
-                        )
-                        bad_items.append(
-                            BadDataItem(
-                                measurement=meas,
-                                residual=float(result.residual[r_pos]),
-                                normalized_residual=float(r_norm),
-                                estimated_value=float(result.z_est[r_pos]),
-                                measured_value=measured_value,
-                                row_pos=r_pos,
-                            )
-                        )
-                    bad_items = _filter_fast_bad_items(bad_items, result, masked_weights, active_mask)
-                    normalized = None
-                    cur_leverage = prop_lev
-                    cur_factor = trial_factor
-                    full_normalized_valid = False
-                    if not trial_deferred:
-                        _reset_anchor(result, cur_factor, cur_leverage)
-                    if screen_start is not None:
-                        dt = time.perf_counter() - screen_start
-                        self._record_profile_time("bad_data.gain_inverse", dt)
-                        self._record_profile_time("bad_data.total", dt)
-                    return None
-                cur_factor = trial_factor
-                if _refresh_exact_factor_for_current():
-                    trial_factor = cur_factor
-                keep_rows_cur = np.flatnonzero(active_mask)
-                sliced_res, _ = _finalize_masked_result(result, trial_factor, None, run_terminal_alm=False)
-                bad_items, normalized_sliced = self.identify_bad_data(sliced_res, base_threshold)
-                if not bad_items and (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)) and last_hyb_exact_checked_len != len(removed):
-                    last_hyb_exact_checked_len = len(removed)
-                    if _ensure_exact_result(
-                        iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
-                        allow_handoff=True,
+
+                def _ref_fac(tf):
+                    nonlocal cur_factor
+                    cur_factor = tf
+                    ok = _refresh_exact_factor_for_current()
+                    return ok, cur_factor
+
+                def _ensure_exact_cb(cur_r, cur_f):
+                    nonlocal last_hyb_exact_checked_len, result, cur_factor
+                    result = cur_r
+                    cur_factor = cur_f
+                    if (
+                        (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
+                        and last_hyb_exact_checked_len != len(removed)
                     ):
-                        trial_factor = cur_factor
-                        sliced_res, _ = _finalize_masked_result(result, trial_factor, None, run_terminal_alm=False)
-                        bad_items, normalized_sliced = self.identify_bad_data(sliced_res, base_threshold)
-                lev_pair = getattr(self, "_last_leverage_cache", None)
-                if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(sliced_res) and lev_pair[1] is not None:
-                    full_lev = np.zeros(n_base, dtype=np.float64)
-                    full_lev[keep_rows_cur] = lev_pair[1]
-                    cur_leverage = full_lev
-                else:
-                    cur_leverage = None
-                thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
-                if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(sliced_res):
-                    if thr_pair[2] is not None:
-                        full_thr = np.full(n_base, float(thr_pair[1]), dtype=np.float64)
-                        full_thr[keep_rows_cur] = thr_pair[2]
-                        cur_row_thr = full_thr
-                    else:
-                        cur_row_thr = None
-                cur_factor = trial_factor
-                _reset_anchor(result, cur_factor, cur_leverage)
-                if not bad_items:
-                    if result.converged:
-                        normalized = np.zeros(n_base, dtype=np.float64)
-                        normalized[keep_rows_cur] = normalized_sliced
-                        full_normalized_valid = True
-                        return True
-                    normalized = None
-                    full_normalized_valid = True
-                    return None
-                for item in bad_items:
-                    item.row_pos = int(keep_rows_cur[int(item.row_pos)])
-                normalized = np.zeros(n_base, dtype=np.float64)
-                normalized[keep_rows_cur] = normalized_sliced
-                full_normalized_valid = True
-                return None
+                        last_hyb_exact_checked_len = len(removed)
+                        if _ensure_exact_result(
+                            iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                            allow_handoff=True,
+                        ):
+                            return True, result, cur_factor
+                    return False, result, cur_factor
+
+                out_scr = apply_electric_bdr_screen_outcome(
+                    self,
+                    result=result,
+                    cur_factor=cur_factor,
+                    cur_leverage=cur_leverage,
+                    anchor=anchor_state,
+                    add_rows=add_rows,
+                    prev_x_in=prev_x_in,
+                    prev_H_in=prev_H_in,
+                    prev_weights_in=prev_weights_in,
+                    trial_coarse=trial_coarse,
+                    used_anchor_wb=used_anchor_wb,
+                    wb_cum_rows=wb_cum_rows,
+                    wb_max_rank=wb_max_rank,
+                    masked_weights=masked_weights,
+                    active_mask=active_mask,
+                    base_is_pseudo=base_is_pseudo,
+                    base_table=base_table,
+                    base_measurements=base_measurements,
+                    n_base=n_base,
+                    threshold=threshold,
+                    base_threshold=base_threshold,
+                    fast_final_verify=fast_final_verify,
+                    extract_factor_fn=_extract_hyb_factor,
+                    current_fast_row_thr_fn=_current_fast_row_thr,
+                    filter_fast_bad_items_fn=_filter_fast_bad_items,
+                    refresh_exact_factor_fn=_ref_fac,
+                    finalize_for_identify_fn=lambda r, f: _finalize_masked_result(r, f, None, run_terminal_alm=False)[0],
+                    ensure_exact_on_empty_fn=_ensure_exact_cb,
+                    require_converged_for_fast_candidates=True,
+                )
+                result = out_scr["result"]
+                cur_factor = out_scr["cur_factor"]
+                cur_leverage = out_scr["cur_leverage"]
+                bad_items = out_scr["bad_items"]
+                normalized = out_scr["normalized"]
+                full_normalized_valid = out_scr["full_normalized_valid"]
+                return out_scr["early_done"]
             accepted_removal = False
             early_clean_done = False
             if (

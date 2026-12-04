@@ -1129,9 +1129,13 @@ def test_phase25_prefilter_zero_stuck_coupling_scale_steam_name_and_native() -> 
     assert 'f"{self.prefix}PressureReducer"' in fm_src
     assert 'f"{self.prefix}Regulator"' not in fm_src
 
-    # P1-2 & P1-5 & P1-7: DC 删行复筛 row_thresholds、三路 AAT 冻结门控、_native.cpp 细节
+    # P1-2 & P1-5 & P1-7: 统一 BDR 删行复筛 row_thresholds、三路 AAT 冻结门控、_native.cpp 细节
+    from secore import se_bdr_engine as _bdr_eng_p25
+
     dc_bdr = inspect.getsource(dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl)
-    assert dc_bdr.count("row_thresholds=fast_r_thr") >= 3
+    scr_src = inspect.getsource(_bdr_eng_p25.apply_electric_bdr_screen_outcome)
+    assert "apply_electric_bdr_screen_outcome(" in dc_bdr
+    assert scr_src.count("row_thresholds=fast_r_thr") >= 3
     for est_fn in (
         ac_se.ACStateEstimator.estimate,
         dc_se.DCStateEstimator.estimate,
@@ -1549,7 +1553,13 @@ def test_phase27_p0_fluid_huber_me_steam_norm_cert_and_writeback() -> None:
 
 def test_phase27_p0_electric_bdr_rollback_reanchor_dc_obs_and_native() -> None:
     """验证 Phase 2.7 电侧三路与 _native.cpp 修复：回滚清因子、重锚同步权重、边界自救同步值、DC dict 快检与原生核安全。"""
-    from secore import ac_se, dc_se, hybrid_electric_se, hybrid_se, native_kernels
+    from secore import ac_se, dc_se, hybrid_electric_se, hybrid_se, native_kernels, se_bdr_engine
+
+    sec_src = inspect.getsource(se_bdr_engine.run_electric_secant_convexification)
+    assert "float(objective_scale) * float(" in sec_src
+    assert "objective_scale: float = 0.5" in sec_src
+    proj_src = inspect.getsource(se_bdr_engine.run_electric_terminal_alm_projection)
+    assert "estimator._last_leverage_cache = None" in proj_src
 
     for mod_fn in (
         ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl,
@@ -1559,11 +1569,11 @@ def test_phase27_p0_electric_bdr_rollback_reanchor_dc_obs_and_native() -> None:
         src = inspect.getsource(mod_fn)
         assert "anchor_u_cache.clear()" in src
         assert src.count("weight_boosted = True") >= 2
-        assert "0.5 * float(np.dot(masked_weights," in src
+        assert "run_electric_secant_convexification(" in src
 
     ac_proj_src = inspect.getsource(ac_se.ACStateEstimator._apply_ac_terminal_projection)
     assert "cur_res.converged = True" not in ac_proj_src
-    assert "self._last_leverage_cache = None" in ac_proj_src
+    assert "run_electric_terminal_alm_projection(" in ac_proj_src
 
     dc_cert_src = inspect.getsource(dc_se.DCStateEstimator._fast_constructive_observability_certificate)
     assert "isinstance(src_meas, dict)" in dc_cert_src
@@ -1582,5 +1592,313 @@ def test_phase27_p0_electric_bdr_rollback_reanchor_dc_obs_and_native() -> None:
     assert "invalid float64 dtype in assemble_aat_upper_csr" in cpp_src
     assert "invalid float64 dtype in assemble_aat_upper_csr_cached" in cpp_src
     assert cpp_src.count("num_threads(n_threads) schedule(static)") >= 3
+
+
+def test_phase30_unified_electric_bdr_components_and_secant_weights() -> None:
+    """验证 Phase 3.0 公共 BDR 组件：WoodburyAnchorState、分桶割线衰减、软权因子清零与切片重绑。"""
+    from types import SimpleNamespace
+    from scipy.sparse import csr_matrix
+    from model.meas_model import EstimateResult, MeasurementTable, MEAS_STATUS_NORMAL
+    from secore.se_bdr_engine import (
+        WoodburyAnchorState,
+        build_bucketed_cauchy_secant_weights,
+        finalize_masked_electric_result,
+        run_electric_secant_convexification,
+    )
+
+    # 1. WoodburyAnchorState 生命周期与位移/秩门控
+    anc = WoodburyAnchorState()
+    fac = SimpleNamespace(is_woodbury_solver=False)
+    H0 = csr_matrix(np.eye(4, dtype=np.float64))
+    res0 = SimpleNamespace(H=H0, x=np.ones(4, dtype=np.float64))
+    w0 = np.full(4, 100.0, dtype=np.float64)
+    lev0 = np.full(4, 0.25, dtype=np.float64)
+    anc.u_cache["stale"] = 1
+    anc.reset(res0, fac, lev0, weights_arr=w0)
+    assert anc.factor is fac and anc.u_cache == {} and anc.removed_rows == []
+
+    fake_aat = SimpleNamespace(last_cholmod_factor=fac)
+    rows_wb, _, _, defer_ok, used_anc = anc.prepare_args(
+        [1],
+        prev_x=np.ones(4, dtype=np.float64) + 1e-3,
+        prev_H=H0,
+        prev_weights=w0,
+        cur_factor=fac,
+        shared_aat_solver=fake_aat,
+        wb_max_rank=8,
+    )
+    assert rows_wb == [1] and defer_ok is True and used_anc is True
+
+    anc.begin_or_extend_deferred(
+        used_anchor_wb=True,
+        wb_cum_rows=[1, 2],
+        cur_factor=fac,
+        cur_leverage=lev0,
+        prev_H=H0,
+        prev_weights=w0,
+        prev_x=res0.x,
+        add_rows=[2],
+    )
+    assert anc.removed_rows == [1, 2]
+    anc.clear()
+    assert anc.factor is None and anc.removed_rows == [] and anc.u_cache == {}
+
+    # 2. 五路统一分桶 Cauchy-Lorentz 衰减权重（仅衰减大残差离群行，保持健康行不变）
+    w_work = np.array([100.0, 100.0, 100.0, 100.0, 100.0, 100.0], dtype=np.float64)
+    r_vec = np.array([0.01, -0.02, 0.015, -0.01, 0.005, 5.0], dtype=np.float64)
+    changed = build_bucketed_cauchy_secant_weights(
+        w_work,
+        r_vec,
+        np.arange(6, dtype=np.int64),
+        c_mult=3.0,
+        bucket_width=2.0,
+        min_bucket_size=4,
+        min_atten=1.0e-4,
+    )
+    assert changed is True
+    assert np.allclose(w_work[:5], 100.0)
+    assert 0.01 <= w_work[5] < 10.0
+
+    # 3. 电侧统一割线凸化：按 0.5*sum(w*r^2) 还原目标函数，并强清软权因子缓存
+    est_stub = SimpleNamespace(
+        _last_estimate_cholmod_factor=("old", object()),
+        _last_estimate_linear_factor=("old", object()),
+        _last_factor_snapshot=object(),
+    )
+    seed_res = EstimateResult(
+        converged=False,
+        iterations=10,
+        objective=1250.0,
+        max_correction=0.5,
+        residual_inf=5.0,
+        x=np.ones(2, dtype=np.float64),
+        z_est=np.zeros(6, dtype=np.float64),
+        residual=r_vec.copy(),
+        H=csr_matrix(np.ones((6, 2), dtype=np.float64)),
+        gain=None,
+        measurements=(),
+        observability=None,
+    )
+    real_w = np.full(6, 100.0, dtype=np.float64)
+    conv_r = np.array([0.01, 0.01, 0.01, 0.01, 0.01, 1.0], dtype=np.float64)
+    ok_sec, out_sec = run_electric_secant_convexification(
+        est_stub,
+        seed_res,
+        masked_weights=real_w,
+        real_mask=np.ones(6, dtype=bool),
+        estimate_stage_fn=lambda cx, ws, _i: EstimateResult(
+            converged=True,
+            iterations=3,
+            objective=999.0,
+            max_correction=1e-9,
+            residual_inf=1.0,
+            x=cx.copy(),
+            z_est=np.zeros(6, dtype=np.float64),
+            residual=conv_r.copy(),
+            H=seed_res.H,
+            gain=None,
+            measurements=(),
+            observability=None,
+        ),
+        min_real_rows=6,
+        min_bucket_size=4,
+    )
+    assert ok_sec is True
+    assert np.isclose(out_sec.objective, 0.5 * float(np.dot(real_w, conv_r * conv_r)))
+    assert getattr(out_sec, "_factor_deferred", False) is True
+    assert est_stub._last_estimate_cholmod_factor is None
+    assert est_stub._last_estimate_linear_factor is None
+    assert est_stub._last_factor_snapshot is None
+
+    # 4. finalize_masked_electric_result 同步 masked_weights/masked_values 与缓存键模式
+    tbl_s = MeasurementTable(
+        idx=np.array([1, 2], dtype=np.int64),
+        name=np.array(["m1", "m2"], dtype=object),
+        device_type=np.array(["ACBranch", "ACBranch"], dtype=object),
+        device_name=np.array(["L1", "L2"], dtype=object),
+        meas_type=np.array(["P_FROM", "P_FROM"], dtype=object),
+        device_type_code=np.array([1, 1], dtype=np.int16),
+        meas_type_code=np.array([1, 1], dtype=np.int16),
+        device_pos=np.array([0, 1], dtype=np.int64),
+        weight=np.array([1.0, 1.0], dtype=np.float64),
+        valid=np.array([True, True], dtype=bool),
+        value=np.array([0.0, 0.0], dtype=np.float64),
+        angle_mask=np.array([False, False], dtype=bool),
+        status_code=np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8),
+    )
+    fin_est = SimpleNamespace(
+        _last_estimate_cholmod_factor=None,
+        _last_estimate_linear_factor=None,
+        _last_factor_snapshot=None,
+    )
+    cur_r = EstimateResult(
+        converged=True,
+        iterations=2,
+        objective=0.0,
+        max_correction=1e-9,
+        residual_inf=0.0,
+        x=np.ones(2, dtype=np.float64),
+        z_est=np.array([1.0, 2.0, 3.0], dtype=np.float64),
+        residual=np.array([0.1, 0.2, 0.3], dtype=np.float64),
+        H=csr_matrix(np.ones((3, 2), dtype=np.float64)),
+        gain=None,
+        measurements=(),
+        observability=None,
+    )
+    fin_res, fin_norm = finalize_masked_electric_result(
+        fin_est,
+        cur_r,
+        fac,
+        np.array([0.5, 1.5, 2.5], dtype=np.float64),
+        need_slice_finalize=True,
+        active_mask=np.array([True, False, True], dtype=bool),
+        n_base=3,
+        masked_weights=np.array([10.0, 0.0, 30.0], dtype=np.float64),
+        masked_values=np.array([1.1, 2.2, 3.3], dtype=np.float64),
+        weight_boosted=True,
+        slice_container_fn=lambda keep: (tbl_s, None, ()),
+        run_terminal_alm=False,
+        cholmod_key_by_H=True,
+    )
+    assert np.allclose(tbl_s.weight, [10.0, 30.0])
+    assert np.allclose(tbl_s.value, [1.1, 3.3])
+    assert np.allclose(fin_norm, [0.5, 2.5])
+    assert fin_est._last_estimate_cholmod_factor == (id(fin_res.H), fac)
+
+
+def test_phase30_dc_frozen_bdr_coarse_and_ac_apply_state_writeback(tmp_path: Path) -> None:
+    """验证 Phase 3.0：DC 冻结复用与 BDR 粗停接通、流体快照事务收口、以及 AC apply_state 全元件写回。"""
+    import algorithm_parameters as ap
+    from lfcore.ac_lf import ACPowerFlowCalc
+    from secore import ac_se, dc_se, fluid_se, multi_energy_se
+
+    dc_est_src = inspect.getsource(dc_se.DCStateEstimator.estimate)
+    assert "local_warm_frozen = (" in dc_est_src
+    assert "if _allow_bdr_coarse_stop is None" in dc_est_src
+    assert "estimate_result._coarse_stopped = True" in dc_est_src
+
+    me_bdr_src = inspect.getsource(
+        multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal_impl
+    )
+    assert ".snapshot_runtime_state()" in me_bdr_src
+    assert ".restore_runtime_state(" in me_bdr_src
+
+    fl_proj_src = inspect.getsource(fluid_se.FluidStateEstimator._apply_terminal_conservation_projection)
+    assert "self.snapshot_runtime_state()" in fl_proj_src
+    assert "self.restore_runtime_state(saved_rt_snap_t)" in fl_proj_src
+
+    # AC apply_state 真实算例写回验证：清零 branch/transformer/zero_branch/break 后调用 apply_state，确认向量化写回生效
+    e_path = tmp_path / "ac_apply_test.e"
+    m_path = tmp_path / "ac_apply_test_meas.e"
+    e_path.write_text(
+        """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+
+<ACNode>
+@ idx name vbase voltage angle isl run_stat
+# 1 n1 220.0 220.0 0.0 1 1
+# 2 n2 220.0 220.0 0.0 1 1
+# 3 n3 110.0 110.0 0.0 1 1
+# 4 n4 110.0 110.0 0.0 1 1
+</ACNode>
+
+<ACBranch>
+@ idx name i_node j_node r x b run_stat i_max
+# 1 br1 1 2 0.01 0.08 0.02 1 5.0
+</ACBranch>
+
+<ACTransformer>
+@ idx name i_node j_node r x tap shift run_stat i_max
+# 1 tr1 2 3 0.005 0.06 1.02 0.0 1 5.0
+</ACTransformer>
+
+<ACBreak>
+@ idx name i_node j_node status run_stat
+# 1 bk1 3 4 1 1
+</ACBreak>
+
+<ACGenerator>
+@ idx name node control_type p_set q_set v_set alpha p_min p_max q_min q_max run_stat
+# 1 g1 1 SLACK 30.0 12.0 220.0 1.0 -50.0 200.0 -100.0 100.0 1
+</ACGenerator>
+
+<ACLoad>
+@ idx name node pbase pv0 pv1 pv2 qbase qv0 qv1 qv2 run_stat
+# 1 ld1 4 30.0 1.0 0.0 0.0 12.0 1.0 0.0 0.0 1
+</ACLoad>
+""",
+        encoding="utf-8",
+    )
+    from model.ac_array_model import build_ac_ppc_from_e_file
+
+    lf_params = ap.PowerFlowParameters(tol=1e-10, max_iter=50, min_voltage=0.1, divergence_threshold=1e6)
+    ppc_lf = build_ac_ppc_from_e_file(str(e_path))
+    lf = ACPowerFlowCalc(ppc_lf, parameters=lf_params, keep_node_objects=False, verbose=False)
+    lf.prepare()
+    assert lf.run(result_mode="array") == 0
+    ppc_lf = lf.ppc
+    bus_lf = ppc_lf["bus"]
+    br_lf = ppc_lf["branch"]
+    tr_lf = ppc_lf["transformer"]
+    bk_lf = ppc_lf["break"]
+    m_rows = [
+        "@ idx name dev_type dev_name meas_type value weight valid",
+        f"# 1 v1 ACNode n1 V {bus_lf[0, ac_se.BUS_COLS['voltage']] * 220.0:.8f} 100.0 1",
+        f"# 2 v2 ACNode n2 V {bus_lf[1, ac_se.BUS_COLS['voltage']] * 220.0:.8f} 100.0 1",
+        f"# 3 v3 ACNode n3 V {bus_lf[2, ac_se.BUS_COLS['voltage']] * 110.0:.8f} 100.0 1",
+        f"# 4 v4 ACNode n4 V {bus_lf[3, ac_se.BUS_COLS['voltage']] * 110.0:.8f} 100.0 1",
+        f"# 5 brp ACBranch br1 P_FROM {br_lf[0, ac_se.BRANCH_COLS['i_p']] * 100.0:.8f} 100.0 1",
+        f"# 6 brq ACBranch br1 Q_FROM {br_lf[0, ac_se.BRANCH_COLS['i_q']] * 100.0:.8f} 100.0 1",
+        f"# 7 trp ACTransformer tr1 P_FROM {tr_lf[0, ac_se.TRANSFORMER_COLS['i_p']] * 100.0:.8f} 100.0 1",
+        f"# 8 trq ACTransformer tr1 Q_FROM {tr_lf[0, ac_se.TRANSFORMER_COLS['i_q']] * 100.0:.8f} 100.0 1",
+        f"# 9 bkp ACBreak bk1 P {bk_lf[0, ac_se.BREAK_COLS['p']] * 100.0:.8f} 100.0 1",
+        f"# 10 bkq ACBreak bk1 Q {bk_lf[0, ac_se.BREAK_COLS['q']] * 100.0:.8f} 100.0 1",
+        f"# 11 ldp ACLoad ld1 P_LOAD 30.0 100.0 1",
+        f"# 12 ldq ACLoad ld1 Q_LOAD 12.0 100.0 1",
+    ]
+    m_path.write_text("<Measurement>\n" + "\n".join(m_rows) + "\n</Measurement>\n", encoding="utf-8")
+
+    se_params = ap.StateEstimationParameters(
+        tol=1e-6,
+        max_iter=50,
+        diff_step=1e-6,
+        flat_start=True,
+        bad_threshold=3.0,
+        max_remove=None,
+        targeted_pseudo_measurement_max=1000,
+        targeted_pseudo_measurement_redundancy_ratio=1.2,
+        targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1,
+        min_current_voltage=0.1,
+        power_flow_tol=1e-6,
+        power_flow_max_iter=50,
+        power_flow_min_voltage=0.1,
+    )
+    ac_est = ac_se.ACStateEstimator(
+        e_file=str(e_path),
+        meas_file=str(m_path),
+        parameters=se_params,
+        flat_start=True,
+    )
+    res = ac_est.estimate(verbose=False)
+    assert res.converged
+    ppc = ac_est._ac_ppc_dict()
+    br = ppc["branch"]
+    tr = ppc["transformer"]
+    bk = ppc["break"]
+    br[:, ac_se.BRANCH_COLS["i_p"]] = 0.0
+    br[:, ac_se.BRANCH_COLS["i_c"]] = 0.0
+    tr[:, ac_se.TRANSFORMER_COLS["i_p"]] = 0.0
+    bk[:, ac_se.BREAK_COLS["p"]] = 0.0
+    bk[:, ac_se.BREAK_COLS["current"]] = 0.0
+    ac_est.apply_state(res.x)
+    assert float(np.max(np.abs(br[:, ac_se.BRANCH_COLS["i_p"]]))) > 0.05
+    assert float(np.max(np.abs(br[:, ac_se.BRANCH_COLS["i_c"]]))) > 0.05
+    assert float(np.max(np.abs(tr[:, ac_se.TRANSFORMER_COLS["i_p"]]))) > 0.05
+    assert float(np.max(np.abs(bk[:, ac_se.BREAK_COLS["p"]]))) > 0.05
+    assert float(np.max(np.abs(bk[:, ac_se.BREAK_COLS["current"]]))) > 0.05
+
 
 

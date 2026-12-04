@@ -100,6 +100,7 @@ from secore.se_array_plan import (
     measurement_table_take,
 )
 from secore.se_bdr_engine import (
+    build_bucketed_cauchy_secant_weights,
     detect_converged_residual_anomaly,
     extract_bound_factor,
     run_fast_bdr_screen_stage,
@@ -7635,30 +7636,20 @@ class MultiEnergyEstimatorMixin:
                     out_res_me = seed_res
                     try:
                         c_mult_seq = (1.8,) if final_unbounded else (3.8, 2.5, 1.8)
+                        sec_idx_me = np.flatnonzero(real_sec_me)
                         for stg_me_i, c_mult_me in enumerate(c_mult_seq):
-                            sec_idx_me = np.flatnonzero(real_sec_me)
-                            u_sec_me = np.sqrt(w_work_me[sec_idx_me]) * np.abs(cur_r_me[sec_idx_me])
-                            bg_sec_global = max(
-                                1.0,
-                                robust_half_normal_scale(
-                                    np.sqrt(w_work_me[stat_sec_me]) * np.abs(cur_r_me[stat_sec_me])
-                                ),
-                            )
-                            c_sec_vec = np.full(sec_idx_me.size, c_mult_me * bg_sec_global, dtype=np.float64)
-                            wb_sec_me = np.floor(np.log10(np.maximum(w_work_me[sec_idx_me], 1.0e-12))).astype(np.int64)
-                            uniq_wb_s = np.unique(wb_sec_me)
-                            if uniq_wb_s.size >= 2:
-                                for wb_k in uniq_wb_s.tolist():
-                                    bm_s = wb_sec_me == int(wb_k)
-                                    if int(np.count_nonzero(bm_s)) >= 4:
-                                        c_sec_vec[bm_s] = c_mult_me * max(1.0, robust_half_normal_scale(u_sec_me[bm_s]))
-                            out_sec_me = u_sec_me > c_sec_vec
-                            if not np.any(out_sec_me):
+                            if not build_bucketed_cauchy_secant_weights(
+                                w_work_me,
+                                cur_r_me,
+                                sec_idx_me,
+                                c_mult_me,
+                                bucket_width=1.0,
+                                min_bucket_size=4,
+                                min_atten=1.0e-6,
+                                stat_mask=stat_sec_me,
+                                fallback_global=True,
+                            ):
                                 break
-                            loc_out_me = sec_idx_me[out_sec_me]
-                            ratio_sq_me = (u_sec_me[out_sec_me] / np.maximum(c_sec_vec[out_sec_me], 1.0e-12)) ** 2
-                            atten_me = np.maximum(1.0 / (1.0 + ratio_sq_me), 1.0e-6)
-                            w_work_me[loc_out_me] *= atten_me
                             self._multi_energy_weight[rows] = w_work_me
                             sec_me_fin = self._estimate_multi_energy(
                                 x0=cur_x_me,
@@ -7688,33 +7679,16 @@ class MultiEnergyEstimatorMixin:
                     return out_res_me
 
                 def _snapshot_fluid_masks():
-                    snap = {}
-                    for _fk_s, _fest_s in self.fluid_estimators.items():
-                        snap[_fk_s] = tuple(
-                            None if (v := getattr(_fest_s, attr_k, None)) is None else v.copy()
-                            for attr_k in (
-                                "_frozen_restore_mask",
-                                "_pipe_law_cliff_guard",
-                                "_pipe_law_scale",
-                                "_mixed_q_deriv",
-                            )
-                        )
-                    return snap
+                    return {
+                        _fk_s: _fest_s.snapshot_runtime_state()
+                        for _fk_s, _fest_s in self.fluid_estimators.items()
+                    }
 
                 def _restore_fluid_masks(snap) -> None:
-                    for _fk_s, vals_s in snap.items():
+                    for _fk_s, state_s in snap.items():
                         _fest_s = self.fluid_estimators.get(_fk_s)
                         if _fest_s is not None:
-                            for attr_k, v in zip(
-                                (
-                                    "_frozen_restore_mask",
-                                    "_pipe_law_cliff_guard",
-                                    "_pipe_law_scale",
-                                    "_mixed_q_deriv",
-                                ),
-                                vals_s,
-                            ):
-                                setattr(_fest_s, attr_k, None if v is None else v.copy())
+                            _fest_s.restore_runtime_state(state_s)
 
                 if not alm_me_res.converged:
                     alm_me_res = _try_me_secant_convexification(alm_me_res)
@@ -7787,16 +7761,12 @@ class MultiEnergyEstimatorMixin:
                 and result.x is not None
                 and np.all(np.isfinite(result.x))
             ):
-                _me_snap_keys = ("_frozen_restore_mask", "_pipe_law_cliff_guard", "_pipe_law_scale", "_mixed_q_deriv")
                 _me_ra_ctx: Dict[str, Any] = {}
 
                 def _snap_me_ra():
                     return (
                         {
-                            _fk_ra: tuple(
-                                None if (v := getattr(_fest_ra, ak, None)) is None else v.copy()
-                                for ak in _me_snap_keys
-                            )
+                            _fk_ra: _fest_ra.snapshot_runtime_state()
                             for _fk_ra, _fest_ra in self.fluid_estimators.items()
                         },
                         getattr(self, "_last_factor_snapshot", None),
@@ -7830,11 +7800,10 @@ class MultiEnergyEstimatorMixin:
                         self._multi_energy_weight[ra_glob_rows] = _me_ra_ctx["saved_w"]
                         self._multi_energy_z[ra_glob_rows] = _me_ra_ctx["saved_z"]
                     fluid_snap_ra, saved_fs, saved_cf, saved_lf = snap_ra
-                    for _fk_ra, vals_ra in fluid_snap_ra.items():
+                    for _fk_ra, state_ra in fluid_snap_ra.items():
                         _fest_ra = self.fluid_estimators.get(_fk_ra)
                         if _fest_ra is not None:
-                            for ak, v in zip(_me_snap_keys, vals_ra):
-                                setattr(_fest_ra, ak, None if v is None else v.copy())
+                            _fest_ra.restore_runtime_state(state_ra)
                     self._last_factor_snapshot = saved_fs
                     self._last_estimate_cholmod_factor = saved_cf
                     self._last_estimate_linear_factor = saved_lf
