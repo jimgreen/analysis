@@ -594,7 +594,7 @@ def test_phase1_inc_ctx_mismatch_fast_clean_and_all_p2_tails() -> None:
     assert "_solve_state_f[\"clean_unscaled\"]" in fl_est
     assert "last_H_eff_frozen_f.T" in fl_est
     assert "self._last_linear_factor = None" in fl_est
-    assert "SolveFactorSnapshot(" in fl_est
+    assert "make_factor_snapshot(" in fl_est
     assert "_me_solve_state[\"clean_unscaled\"]" in me_est
     assert "me_last_H_eff_frozen.T" in me_est
     assert "pin_out_f" in me_est
@@ -934,3 +934,212 @@ def test_phase2_cross_measurement_and_coupling_prefilter() -> None:
     st_me2 = np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8)
     n_cpl_off, _ = prefilter_multi_energy_coupling_measurements([plan], z_me, w_me2, v_me2, st_me2, p_off)
     assert n_cpl_off == 0 and bool(np.all(v_me2)) is True
+
+
+def test_phase25_p0_fixes_me_half_obj_obs_dc_mask_and_reinc_isolation() -> None:
+    """验证 Phase 2.5 P0 实锤修复：多能 half_obj=True 与 0ms 快检属性名、DC 约束掩码、重纳入去重与快照回滚、冻结步清零。"""
+    # B-01: 多能信赖域与有利降幅钳制必须使用 half_obj=True（与继承的 0.5*sum(w*r^2) 对齐）
+    me_est = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy)
+    assert "half_obj=True" in me_est
+    assert "half_obj=False" not in me_est
+
+    # B-02: 多能 0 ms 快检必须读 FluidStateEstimator.observability 而非不存在的 observability_result
+    me_obs = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._multi_energy_observability_analysis)
+    assert 'getattr(f_est_c, "observability", None)' in me_obs
+    assert 'getattr(f_est_c, "observability_result"' not in me_obs
+    assert "has_cpl_pf_drop" in me_obs
+
+    # B-03: DC 约束感知阻尼掩码必须从 _common_measurement_plan_table 提取表，而非对 dict 调用 getattr(..., "table", None)
+    dc_est = inspect.getsource(dc_se.DCStateEstimator.estimate)
+    assert "self._common_measurement_plan_table(measurement_plan_tables).table" in dc_est
+    assert 'getattr(measurement_plan_tables, "table", None)' not in dc_est
+
+    # B-06: DC 0 ms 快检不接受雅可比全 0 的 P_IN/P_OUT/I_OUT，且快检命中清空 _observability_matrix_cache
+    dc_cert = inspect.getsource(dc_se.DCStateEstimator._fast_constructive_observability_certificate)
+    assert "MEAS_TYPE_P_IN" not in dc_cert and "MEAS_TYPE_P_OUT" not in dc_cert and "MEAS_TYPE_I_OUT" not in dc_cert
+    dc_obs = inspect.getsource(dc_se.DCStateEstimator.observability_analysis)
+    assert "self._observability_matrix_cache = None" in dc_obs
+
+    # B-07: 流体 Predictor-Corrector 覆写因子后必须失效冻结上下文；多能关闭 tbal_causal_active 后必须清空旧因果冻结因子
+    fl_est = inspect.getsource(fluid_se.FluidStateEstimator.estimate)
+    assert "used_frozen_step_f = False" in fl_est
+    assert "me_last_H_eff_frozen = None" in me_est
+
+    # B-08: 重纳入重复 row_pos 去重、被拒时 100% 触发 rollback_fn，且 objective_scale 区分 0.5 vs 1.0 上界
+    rolled_back = {"flag": False, "seen_rows": None}
+    orig_res = SimpleNamespace(converged=True, x=np.array([1.0]), objective=1.0, residual=np.array([0.0, 0.0]))
+    rem_dup = [SimpleNamespace(row_pos=1), SimpleNamespace(row_pos=1)]  # 故意重复同 row_pos
+    w_mask = np.array([100.0, 0.0])
+    v_mask = np.array([1.0, 2.0])
+    act_mask = np.array([True, False])
+    w_base = np.array([100.0, 100.0])
+    z_base = np.array([1.0, 2.0])
+
+    def _reject_trial(_x0: np.ndarray, w_t: np.ndarray, _v_t: np.ndarray):
+        rolled_back["seen_rows"] = int(np.count_nonzero(w_t > 0.0))
+        # 返回超标 objective 触发拒收
+        return SimpleNamespace(converged=True, x=np.array([1.0]), objective=1e9, residual=np.array([0.0, 0.01]))
+
+    ok_rej, _, _, _, _ = se_bdr_engine.run_post_bdr_re_inclusion_stage(
+        orig_res,
+        rem_dup,
+        masked_weights=w_mask,
+        masked_values=v_mask,
+        active_mask=act_mask,
+        effective_base_weights=w_base,
+        z_meas_base=z_base,
+        base_threshold=3.0,
+        eval_residual_fn=lambda _x: np.array([0.0, 0.01]),
+        estimate_trial_fn=_reject_trial,
+        snapshot_fn=lambda: "snap_token",
+        rollback_fn=lambda tok: rolled_back.__setitem__("flag", tok == "snap_token"),
+        objective_scale=0.5,
+    )
+    assert ok_rej is False
+    assert rolled_back["flag"] is True
+    assert rolled_back["seen_rows"] == 2
+    assert bool(act_mask[1]) is False
+
+    # 电侧三路调用重纳入均已隔离 _shared_aat_solver=None 且接入 rollback_fn
+    for bdr_fn in (
+        ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl,
+        dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl,
+        hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl,
+    ):
+        bdr_src = inspect.getsource(bdr_fn)
+        assert "_shared_aat_solver=None" in bdr_src
+        assert "rollback_fn=" in bdr_src
+
+
+def test_phase25_prefilter_zero_stuck_coupling_scale_steam_name_and_native() -> None:
+    """验证 Phase 2.5 P0/P1 修复：DC P-VI 归零不反杀健康表、直耦不按 1.0 误杀、蒸汽减压阀名、DC 复筛门限与 _native.cpp 细节。"""
+    import algorithm_parameters as ap
+    from model import fluid_model
+    from model.meas_model import MEAS_STATUS_NORMAL, MeasurementTable
+    from model.meas_type import (
+        DEVICE_TYPE_DCBranch,
+        MEAS_TYPE_I_FROM,
+        MEAS_TYPE_P_FROM,
+        MEAS_TYPE_V_FROM,
+    )
+    from secore import native_kernels
+    from secore.meas_prefilter import (
+        apply_electric_cross_measurement_prefilter,
+        prefilter_multi_energy_coupling_measurements,
+    )
+
+    params = ap.StateEstimationParameters(
+        tol=1e-6,
+        max_iter=50,
+        diff_step=1e-6,
+        flat_start=True,
+        bad_threshold=3.0,
+        max_remove=None,
+        targeted_pseudo_measurement_max=1000,
+        targeted_pseudo_measurement_redundancy_ratio=1.2,
+        targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1,
+        min_current_voltage=0.1,
+        power_flow_tol=1e-6,
+        power_flow_max_iter=50,
+        power_flow_min_voltage=0.1,
+        enable_cross_measurement_prefilter=True,
+    )
+
+    # B-05: DC 端口 P 表卡死归零（P=0.0, V=1.0, I=1.2）时严禁反杀健康电流表 I
+    tbl_zero = MeasurementTable(
+        idx=np.array([1, 2, 3], dtype=np.int64),
+        name=np.array(["p", "v", "i"], dtype=object),
+        device_type=np.array(["DCBranch", "DCBranch", "DCBranch"], dtype=object),
+        device_name=np.array(["L1", "L1", "L1"], dtype=object),
+        meas_type=np.array(["P_FROM", "V_FROM", "I_FROM"], dtype=object),
+        device_type_code=np.array([DEVICE_TYPE_DCBranch, DEVICE_TYPE_DCBranch, DEVICE_TYPE_DCBranch], dtype=np.int16),
+        meas_type_code=np.array([MEAS_TYPE_P_FROM, MEAS_TYPE_V_FROM, MEAS_TYPE_I_FROM], dtype=np.int16),
+        device_pos=np.array([0, 0, 0], dtype=np.int64),
+        weight=np.full(3, 100.0, dtype=np.float64),
+        valid=np.ones(3, dtype=bool),
+        value=np.array([0.0, 1.0, 1.2], dtype=np.float64),
+        angle_mask=np.zeros(3, dtype=bool),
+        status_code=np.full(3, MEAS_STATUS_NORMAL, dtype=np.int8),
+    )
+    n_v, n_pvi = apply_electric_cross_measurement_prefilter(
+        table=tbl_zero,
+        params=params,
+        side="dc",
+        processable=np.ones(3, dtype=bool),
+        invalidated=np.zeros(3, dtype=bool),
+        reasons=np.full(3, "", dtype=object),
+    )
+    assert n_v == 0 and n_pvi == 0 and bool(np.all(tbl_zero.valid)) is True
+
+    # B-04: 直耦 gas_electric (t1_scale=t2_scale=1.0) 不得拿电侧 0.5 pu 与气侧 50 kg/s 做比值误杀健康表
+    direct_plan = SimpleNamespace(
+        controlled_measurement_rows=(0,),
+        dependent_measurement_rows=(1,),
+        electric_heat=False,
+        gas_heat=False,
+        hydrogen_electric=False,
+        gas_electric=True,
+        steam_electric=False,
+        t1_scale=1.0,
+        t2_scale=1.0,
+        controlled_setpoint=0.5,
+    )
+    v_direct = np.array([True, True], dtype=bool)
+    n_dir, _ = prefilter_multi_energy_coupling_measurements(
+        [direct_plan],
+        np.array([0.5, 50.0], dtype=np.float64),
+        np.array([50.0, 50.0], dtype=np.float64),
+        v_direct,
+        np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8),
+        params,
+    )
+    assert n_dir == 0 and bool(np.all(v_direct)) is True
+
+    # 普通线性耦合必须考虑 efficiency=0.2：z1=1.0, z2=0.205 完全满足 |t2| == eta*|t1|，绝不误杀
+    t1_tok = object()
+    lin_plan = SimpleNamespace(
+        controlled_measurement_rows=(0,),
+        dependent_measurement_rows=(1,),
+        electric_heat=False,
+        gas_heat=False,
+        hydrogen_electric=False,
+        gas_electric=False,
+        steam_electric=False,
+        t1=t1_tok,
+        controlled=t1_tok,
+        t1_scale=1.0,
+        t2_scale=1.0,
+        coupling=SimpleNamespace(efficiency=0.2),
+        controlled_setpoint=1.0,
+    )
+    v_lin = np.array([True, True], dtype=bool)
+    n_lin, _ = prefilter_multi_energy_coupling_measurements(
+        [lin_plan],
+        np.array([1.0, 0.205], dtype=np.float64),
+        np.array([50.0, 50.0], dtype=np.float64),
+        v_lin,
+        np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8),
+        params,
+    )
+    assert n_lin == 0 and bool(np.all(v_lin)) is True
+
+    # P1-1: fluid_model 停运蒸汽减压阀类型名必须为 PressureReducer 而非 Regulator
+    fm_src = Path(fluid_model.__file__).read_text(encoding="utf-8")
+    assert 'f"{self.prefix}PressureReducer"' in fm_src
+    assert 'f"{self.prefix}Regulator"' not in fm_src
+
+    # P1-2 & P1-5 & P1-7: DC 删行复筛 row_thresholds、三路 AAT 冻结门控、_native.cpp 细节
+    dc_bdr = inspect.getsource(dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl)
+    assert dc_bdr.count("row_thresholds=fast_r_thr") >= 3
+    for est_fn in (
+        ac_se.ACStateEstimator.estimate,
+        dc_se.DCStateEstimator.estimate,
+        hybrid_electric_se.HybridElectricEstimatorMixin.estimate,
+    ):
+        src_e = inspect.getsource(est_fn)
+        assert "and factor_is_current_weights\n                and step_damping == 0.0" in src_e
+    cpp_src = (Path(native_kernels.__file__).parent / "_native.cpp").read_text(encoding="utf-8")
+    assert "if (row <= prev_row)" in cpp_src
+    assert "std::hypot(q, q_s)" in cpp_src
+    assert "Int32View he_k, he_edge, self_col, other_col;" in cpp_src

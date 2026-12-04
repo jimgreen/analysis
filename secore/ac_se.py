@@ -10828,8 +10828,19 @@ class ACStateEstimator:
         measurement_plan_tables = self._measurement_plan_tables_for(measurements)
         H = self.jacobian_sparse(x, measurement_plan_tables) if H is None else H
         measurement_count = self._measurement_count(measurement_plan_tables)
+        if measurements is None:
+            src_tbl_ac = getattr(self.active_measurements, "table", None)
+        elif isinstance(measurements, dict):
+            src_tbl_ac = self._common_measurement_plan_table(measurements).table
+        else:
+            src_tbl_ac = getattr(measurements, "table", None)
+        ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
         if matrix_is_empty(H):
-            return ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), [])
+            return enrich_observability_transparency(
+                ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), []),
+                measurement_table=src_tbl_ac,
+                pseudo_count=0,
+            )
 
         if (
             normal_matrix is None
@@ -10854,8 +10865,6 @@ class ACStateEstimator:
             if structural_rank == self.n_state:
                 unanchored_angles = unanchored_angle_state_indices(H, self.angle_col[self.angle_col >= 0])
                 if not unanchored_angles:
-                    src_tbl_ac = getattr(self.active_measurements if measurements is None else measurements, "table", None)
-                    ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
                     result = enrich_observability_transparency(
                         ObservabilityResult(
                             observable=True,
@@ -10884,8 +10893,6 @@ class ACStateEstimator:
             rank = self.n_state
             deficiency = 0
             weak_states = []
-        src_tbl_ac = getattr(self.active_measurements if measurements is None else measurements, "table", None)
-        ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
         result = enrich_observability_transparency(
             ObservabilityResult(
                 observable=rank == self.n_state,
@@ -11062,6 +11069,7 @@ class ACStateEstimator:
         wb_steps = 0
         wb_local_shrunk = False
         factor_is_current_weights = True
+        self._last_factor_snapshot = None
         force_lm_damping = 0.0
         micro_step_streak = 0
         backtrack_streak = 0
@@ -11377,6 +11385,8 @@ class ACStateEstimator:
                 and aat_plan is not None
                 and H is not None
                 and self.matrix_dump_dir is None
+                and factor_is_current_weights
+                and step_damping == 0.0
                 and aat_solver.last_cholmod_factor is not None
                 and prev_step_accepted
                 and (
@@ -12988,6 +12998,7 @@ class ACStateEstimator:
         _ac_snap_clean = bool(
             cached_factor is not None
             and not factor_deferred
+            and not coarse_stopped
             and not alm_did_update_x
             and float(step_damping) == 0.0
             and not curvature_damping_active
@@ -13113,6 +13124,12 @@ class ACStateEstimator:
                     refreshed_fac = None
             self._last_estimate_cholmod_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
             self._last_estimate_linear_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
+            self._last_factor_snapshot = make_factor_snapshot(
+                cur_res.H,
+                rt_pair[0] if (isinstance(rt_pair, tuple) and len(rt_pair) == 2) else None,
+                refreshed_fac,
+                is_unscaled_undamped=True,
+            )
         return cur_res
 
     def _apply_ac_potential_to_flow_envelope(
@@ -15863,8 +15880,25 @@ class ACStateEstimator:
             if hb_ac_ok:
                 cur_factor = _extract_ac_factor(result)
                 full_normalized_valid = False
-        # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
+        # 终解后验一致性重纳入检验（统一调用 se_bdr_engine，隔离 trial 求解器并拍快照防被拒试算污染共享句柄）
         z_meas_ac_ra = np.asarray(base_table.value, dtype=np.float64)
+        def _snap_ac_ra() -> tuple:
+            acc = getattr(self, "_bdr_iter_accum", None)
+            return (
+                getattr(self, "_last_estimate_cholmod_factor", None),
+                getattr(self, "_last_estimate_linear_factor", None),
+                getattr(self, "_last_estimate_aat_runtime", None),
+                getattr(self, "_last_factor_snapshot", None),
+                list(acc) if isinstance(acc, list) else None,
+            )
+        def _rollback_ac_ra(snap: tuple) -> None:
+            self._last_estimate_cholmod_factor = snap[0]
+            self._last_estimate_linear_factor = snap[1]
+            self._last_estimate_aat_runtime = snap[2]
+            self._last_factor_snapshot = snap[3]
+            acc = getattr(self, "_bdr_iter_accum", None)
+            if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
+                acc[:] = snap[4]
         ra_ac_ok, result, removed, masked_weights, masked_values = run_post_bdr_re_inclusion_stage(
             result,
             removed,
@@ -15884,11 +15918,14 @@ class ACStateEstimator:
                 _defer_observability=True,
                 _weight_override=w_t,
                 _value_override=v_t,
-                _shared_aat_solver=shared_aat_solver,
-                _shared_aat_plan=shared_aat_plan,
+                _shared_aat_solver=None,
+                _shared_aat_plan=None,
                 _skip_terminal_alm=False,
                 _max_iter_cap=min(int(self.max_iter), 20),
             ),
+            snapshot_fn=_snap_ac_ra,
+            rollback_fn=_rollback_ac_ra,
+            objective_scale=0.5,
         )
         if ra_ac_ok:
             cur_factor = _extract_ac_factor(result)

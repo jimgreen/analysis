@@ -7445,6 +7445,9 @@ class HybridElectricEstimatorMixin:
                 and aat_solver is not None
                 and aat_plan is not None
                 and H is not None
+                and self.matrix_dump_dir is None
+                and factor_is_current_weights
+                and step_damping == 0.0
                 and aat_solver.last_cholmod_factor is not None
                 and prev_step_accepted
                 and (
@@ -8936,6 +8939,11 @@ class HybridElectricEstimatorMixin:
                         weak_states=[],
                     ),
                     measurement_table=getattr(measurements, "table", None),
+                    pseudo_count=(
+                        int(getattr(self, "targeted_observability_pseudo_count", 0))
+                        if active_measurement_run
+                        else None
+                    ),
                 )
             else:
                 start = time.perf_counter() if self.profile_enabled else None
@@ -8956,6 +8964,7 @@ class HybridElectricEstimatorMixin:
             cached_cholmod_factor is not None
             and not factor_deferred
             and not coarse_stopped
+            and not alm_did_update_x
             and float(step_damping) == 0.0
             and not curvature_damping_active
             and final_quantities_current
@@ -9126,6 +9135,12 @@ class HybridElectricEstimatorMixin:
                     refreshed_h_fac = None
             self._last_estimate_cholmod_factor = (id(cur_res.H), refreshed_h_fac) if refreshed_h_fac is not None else None
             self._last_estimate_linear_factor = (id(cur_res), refreshed_h_fac) if refreshed_h_fac is not None else None
+            self._last_factor_snapshot = make_factor_snapshot(
+                cur_res.H,
+                rt_h[0] if (isinstance(rt_h, tuple) and len(rt_h) == 2) else None,
+                refreshed_h_fac,
+                is_unscaled_undamped=True,
+            )
         return cur_res
 
     def _apply_cross_channel_envelopes(
@@ -12474,6 +12489,23 @@ class HybridElectricEstimatorMixin:
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
         if base_table is not None:
             z_meas_h_ra = np.asarray(base_table.value, dtype=np.float64)
+            def _snap_hy_ra() -> tuple:
+                acc = getattr(self, "_bdr_iter_accum", None)
+                return (
+                    getattr(self, "_last_estimate_cholmod_factor", None),
+                    getattr(self, "_last_estimate_linear_factor", None),
+                    getattr(self, "_last_estimate_aat_runtime", None),
+                    getattr(self, "_last_factor_snapshot", None),
+                    list(acc) if isinstance(acc, list) else None,
+                )
+            def _rollback_hy_ra(snap: tuple) -> None:
+                self._last_estimate_cholmod_factor = snap[0]
+                self._last_estimate_linear_factor = snap[1]
+                self._last_estimate_aat_runtime = snap[2]
+                self._last_factor_snapshot = snap[3]
+                acc = getattr(self, "_bdr_iter_accum", None)
+                if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
+                    acc[:] = snap[4]
             ra_h_ok, result, removed, masked_weights, masked_values = run_post_bdr_re_inclusion_stage(
                 result,
                 removed,
@@ -12493,11 +12525,14 @@ class HybridElectricEstimatorMixin:
                     _defer_observability=True,
                     _weight_override=w_t,
                     _value_override=v_t,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _skip_terminal_alm=False,
                     _max_iter_cap=min(int(self.max_iter), 20),
                 ),
+                snapshot_fn=_snap_hy_ra,
+                rollback_fn=_rollback_hy_ra,
+                objective_scale=0.5,
             )
             if ra_h_ok:
                 cur_factor = _extract_hyb_factor(result)

@@ -106,6 +106,7 @@ from secore.se_math import (
 from secore.se_wls_solver import (
     SolveFactorSnapshot,
     clamp_favorable_lm_drop,
+    make_factor_snapshot,
     try_anderson_extrapolation_step,
 )
 try:
@@ -6748,6 +6749,10 @@ class FluidStateEstimator:
                         damp_sec_pc = 0.0
                         for beta_pc in (0.0, 1e-4, 1e-2):
                             try:
+                                # Predictor-Corrector 使用割线雅可比覆写 aat_solver 因子：立即失效上一轮冻结因子上下文防错配
+                                prev_factor_clean_unscaled_f = False
+                                last_H_eff_frozen_f = None
+                                used_frozen_step_f = False
                                 dx_t_pc, rhs_t_pc, diag_t_pc, _ = _solve_step(H_sec_pc, residual, beta_pc)
                                 if dx_t_pc.size == self.state_count and np.all(np.isfinite(dx_t_pc)):
                                     dx_sec_pc, rhs_sec_pc, diag_sec_pc, damp_sec_pc = dx_t_pc, rhs_t_pc, diag_t_pc, beta_pc
@@ -7545,10 +7550,10 @@ class FluidStateEstimator:
             self._last_linear_factor_entry = (
                 (id(H), self._last_linear_factor) if self._last_linear_factor is not None else None
             )
-            self._last_factor_snapshot = SolveFactorSnapshot(
-                h_id=id(H),
-                solver=self._last_aat_solver,
-                factor=self._last_linear_factor,
+            self._last_factor_snapshot = make_factor_snapshot(
+                H,
+                self._last_aat_solver,
+                self._last_linear_factor,
                 is_unscaled_undamped=True,
             )
         else:
@@ -9542,6 +9547,7 @@ class FluidStateEstimator:
                     rollback_fn=lambda snap: [
                         setattr(self, ak, None if v is None else v.copy()) for ak, v in zip(_fl_snap_keys, snap)
                     ],
+                    objective_scale=1.0,
                 )
                 if ra_f_ok:
                     cur_weight = _w_ra_holder["w"]

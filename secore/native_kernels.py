@@ -471,17 +471,17 @@ def eval_fluid_upwind_mix_native(
     if fn is None:
         return None
     try:
-        sc_c = np.ascontiguousarray(self_col, dtype=np.int64)
+        sc_c = np.ascontiguousarray(self_col, dtype=np.int32)
         out = np.empty(sc_c.size, dtype=np.float64)
         ok = bool(
             fn(
                 np.ascontiguousarray(x, dtype=np.float64),
                 np.ascontiguousarray(flow, dtype=np.float64),
-                np.ascontiguousarray(he_k, dtype=np.int64),
-                np.ascontiguousarray(he_edge, dtype=np.int64),
+                np.ascontiguousarray(he_k, dtype=np.int32),
+                np.ascontiguousarray(he_edge, dtype=np.int32),
                 np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
                 sc_c,
-                np.ascontiguousarray(he_other_col, dtype=np.int64),
+                np.ascontiguousarray(he_other_col, dtype=np.int32),
                 np.ascontiguousarray(he_loss, dtype=np.float64),
                 np.ascontiguousarray(he_amb, dtype=np.float64),
                 out,

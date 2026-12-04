@@ -487,14 +487,16 @@ def run_post_bdr_re_inclusion_stage(
     base_threshold: float,
     eval_residual_fn: Callable[[np.ndarray], np.ndarray],
     estimate_trial_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], Any],
+    snapshot_fn: Optional[Callable[[], Any]] = None,
+    rollback_fn: Optional[Callable[[Any], None]] = None,
+    objective_scale: float = 0.5,
     ratio: float = 0.55,
     max_u_ratio: float = 0.85,
 ) -> Tuple[bool, Any, List[Any], np.ndarray, np.ndarray]:
     """统一终解后验一致性事务性重纳入引擎（ac_se / dc_se / hy-el 共享）。
 
     内部统一委托至强异常安全事务核心 ``run_transactional_post_bdr_re_inclusion``，
-    消除电侧与流体/多能双轨实现分叉。返回 ``(re_included, result, removed, masked_weights, masked_values)``；
-    若成功重纳入，会原地将恢复行的 ``active_mask`` 置 True 并返回更新后的状态。
+    直通 ``eval_residual_fn`` 避免 ``z - (z - r)`` 精度损失，并透传快照/回滚防止被拒 trial 污染共享状态。
     """
     if (
         not bool(getattr(result, "converged", False))
@@ -521,10 +523,6 @@ def run_post_bdr_re_inclusion_stage(
 
     trial_buffers: Dict[str, np.ndarray] = {}
 
-    def _eval_z_post(x_vec: np.ndarray) -> np.ndarray:
-        r_post = np.asarray(eval_residual_fn(x_vec), dtype=np.float64)
-        return z_base_arr - r_post
-
     def _run_trial(ra_rows: List[int]) -> Any:
         w_ra = masked_weights.copy()
         v_ra = masked_values.copy()
@@ -546,10 +544,14 @@ def run_post_bdr_re_inclusion_stage(
         orig_weights=w_base_arr,
         orig_z=z_base_arr,
         base_threshold=base_threshold,
-        eval_z_post_fn=_eval_z_post,
+        eval_z_post_fn=None,
+        eval_residual_fn=eval_residual_fn,
         run_trial_fn=_run_trial,
         extract_trial_residuals_fn=_extract_res,
         excluded_rows=excluded_rows,
+        snapshot_fn=snapshot_fn,
+        rollback_fn=rollback_fn,
+        objective_scale=objective_scale,
         ratio=ratio,
         max_u_ratio=max_u_ratio,
     )
@@ -842,26 +844,30 @@ def run_transactional_post_bdr_re_inclusion(
     orig_weights: np.ndarray,
     orig_z: np.ndarray,
     base_threshold: float,
-    eval_z_post_fn: Callable[[np.ndarray], np.ndarray],
+    eval_z_post_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    eval_residual_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     run_trial_fn: Callable[[List[int]], Any],
     extract_trial_residuals_fn: Callable[[Any, List[int]], Optional[np.ndarray]],
     excluded_rows: Optional[Set[int]] = None,
     snapshot_fn: Optional[Callable[[], Any]] = None,
     rollback_fn: Optional[Callable[[Any], None]] = None,
+    objective_scale: float = 0.5,
     ratio: float = 0.55,
     max_u_ratio: float = 0.85,
 ) -> Tuple[bool, Any, List[int], List[int]]:
-    """通用事务性终解后验一致性重纳入编排（供 fluid_se / multi_energy_se 共用）。
+    """通用事务性终解后验一致性重纳入编排（五路统一核心）。
 
-    在终解 ``result.x`` 处以 ``sqrt(w_orig) * |r_post| <= ratio * tau`` 回检被删量测；
-    若存在候选则先拍快照、热启重算并校验 ``<= max_u_ratio * tau`` 与目标上界，通过则返回
-    ``(True, trial_res, accepted_pos_list, accepted_row_list)``，否则自动回滚快照。
+    在终解 ``result.x`` 处以 ``sqrt(w_orig) * |r_post| <= ratio * tau`` 回检被删量测（按行号严格去重）；
+    若存在候选则先拍快照、热启重算并按 ``objective_scale``（0.5=电侧/多能，1.0=流体）对齐的目标上界与
+    ``<= max_u_ratio * tau`` 准则验收，通过返回 ``(True, trial_res, accepted_pos_list, accepted_row_list)``，
+    否则在 ``finally`` 中 100% 原子回滚快照。
     """
     if (
         not bool(getattr(result, "converged", False))
         or not removed_rows_by_pos
         or result.x is None
         or not np.all(np.isfinite(result.x))
+        or (eval_residual_fn is None and eval_z_post_fn is None)
     ):
         return False, result, [], []
     tau = max(float(base_threshold), 3.0)
@@ -869,21 +875,30 @@ def run_transactional_post_bdr_re_inclusion(
     z_arr = np.asarray(orig_z, dtype=np.float64)
     excl = excluded_rows if excluded_rows is not None else set()
     try:
-        z_post = np.asarray(eval_z_post_fn(result.x), dtype=np.float64)
+        if eval_residual_fn is not None:
+            r_post_vec = np.asarray(eval_residual_fn(result.x), dtype=np.float64)
+            z_post = None
+        else:
+            r_post_vec = None
+            z_post = np.asarray(eval_z_post_fn(result.x), dtype=np.float64)
+        n_vec = int(r_post_vec.size if r_post_vec is not None else z_post.size)
         ra_pos: List[int] = []
         ra_rows: List[int] = []
+        seen_ra_rows: Set[int] = set()
         gate = float(ratio) * tau
         for pos_i, row_i in enumerate(removed_rows_by_pos):
             r_int = int(row_i)
-            if r_int < 0 or r_int >= z_post.size or r_int >= w_arr.size or r_int in excl:
+            if r_int < 0 or r_int >= n_vec or r_int >= w_arr.size or r_int in excl:
                 continue
             w_orig = float(w_arr[r_int])
             if not np.isfinite(w_orig) or w_orig <= 0.0:
                 continue
-            rp = float(z_arr[r_int]) - float(z_post[r_int])
+            rp = float(r_post_vec[r_int]) if r_post_vec is not None else (float(z_arr[r_int]) - float(z_post[r_int]))
             if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= gate:
                 ra_pos.append(pos_i)
-                ra_rows.append(r_int)
+                if r_int not in seen_ra_rows:
+                    seen_ra_rows.add(r_int)
+                    ra_rows.append(r_int)
         if not ra_rows:
             return False, result, [], []
         snap = snapshot_fn() if snapshot_fn is not None else None
@@ -901,9 +916,10 @@ def run_transactional_post_bdr_re_inclusion(
                     u_new = np.sqrt(np.maximum(w_arr[ra_rows], 0.0)) * np.abs(np.asarray(trial_r_sub, dtype=np.float64))
                     orig_obj = float(getattr(result, "objective", float("inf")))
                     trial_obj = float(getattr(trial_res, "objective", float("inf")))
+                    # 按 objective_scale 对齐目标增幅上界：0.5 口径为 0.8*tau^2/行，1.0 口径（fluid_se）对称放宽为 1.6*tau^2/行
                     obj_cap = max(
                         orig_obj * 1.5 + 1.0e-2,
-                        orig_obj + 0.8 * float(len(ra_rows)) * (tau * tau),
+                        orig_obj + (1.6 * max(float(objective_scale), 0.25)) * float(len(ra_rows)) * (tau * tau),
                     )
                     if (
                         np.all(np.isfinite(u_new))

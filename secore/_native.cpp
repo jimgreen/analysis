@@ -1121,7 +1121,7 @@ static PyObject* py_build_csc_transpose_map(PyObject*, PyObject* args) {
         int32_t prev_row = -1;
         for (int64_t p = s; p < e; ++p) {
             const int32_t row = ai.ptr[p];
-            if (row < prev_row) {
+            if (row <= prev_row) {
                 is_sorted = 0;
             }
             prev_row = row;
@@ -2244,7 +2244,7 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
             const double d = x[ei.ptr[k]] - x[ej.ptr[k]];
             const double q = x[base_pf + pidx.ptr[k]];
             const double c = c_arr[k] > 1.0e-12 ? c_arr[k] : 1.0e-12;
-            out[k] = (d - q * std::sqrt(q * q + qs2) / (c * c)) * se[k];
+            out[k] = (d - q * std::hypot(q, q_s) / (c * c)) * se[k];
         }
     }
     Py_END_ALLOW_THREADS
@@ -2288,7 +2288,7 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
         !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
         return nullptr;
     }
-    Int64View he_k, he_edge, self_col, other_col;
+    Int32View he_k, he_edge, self_col, other_col;
     if (!he_k.bind(g_hk.view, "he_k") ||
         !he_edge.bind(g_he.view, "he_edge") ||
         !self_col.bind(g_sc.view, "self_col") ||

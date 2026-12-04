@@ -605,7 +605,7 @@ class FluidNetwork:
             if id(item) not in live_exch_ids:
                 inactive_by_type.setdefault("HeatExchanger", set()).add(str(item.name))
         live_edge_ids = {id(edge) for edge in self.edges}
-        ctrl_type = f"{self.prefix}Pump" if self.thermal else (f"{self.prefix}Regulator" if self.steam else f"{self.prefix}Compressor")
+        ctrl_type = f"{self.prefix}Pump" if self.thermal else (f"{self.prefix}PressureReducer" if self.steam else f"{self.prefix}Compressor")
         for edge in all_edges:
             if id(edge) not in live_edge_ids:
                 kind = str(getattr(edge, "kind", "PIPE")).upper()

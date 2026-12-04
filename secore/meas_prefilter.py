@@ -861,15 +861,21 @@ def apply_electric_cross_measurement_prefilter(
     pvi_rel = _opt_finite_limit(params, "prefilter_dc_pvi_rel_tol")
     pvi_abs = _opt_finite_limit(params, "prefilter_dc_pvi_abs_tol")
     if side != "ac" and pvi_rel is not None and pvi_abs is not None and pvi_rel > 0.0 and pvi_abs > 0.0:
-        # (device_type_code, P_code, V_codes, I_code)
+        # (device_type_code, P_code, V_codes, I_code) —— 覆盖直流支路、零阻支路、断路器、DCDC、电源、负荷与 VSC 直流端
         dc_port_specs = (
             (DEVICE_TYPE_DCBranch, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
             (DEVICE_TYPE_DCBranch, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
-            (DEVICE_TYPE_DCGenerator, MEAS_TYPE_P_GEN, (MEAS_TYPE_V_GEN, MEAS_TYPE_V), MEAS_TYPE_I_GEN),
-            (DEVICE_TYPE_DCLoad, MEAS_TYPE_P_LOAD, (MEAS_TYPE_V_LOAD, MEAS_TYPE_V), MEAS_TYPE_I_LOAD),
+            (DEVICE_TYPE_DCZeroBranch, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
+            (DEVICE_TYPE_DCZeroBranch, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
+            (DEVICE_TYPE_DCBreak, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
+            (DEVICE_TYPE_DCBreak, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
+            (DEVICE_TYPE_DCDCConverter, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
+            (DEVICE_TYPE_DCDCConverter, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
+            (DEVICE_TYPE_DCGenerator, MEAS_TYPE_P_GEN, (MEAS_TYPE_V_GEN,), MEAS_TYPE_I_GEN),
+            (DEVICE_TYPE_DCLoad, MEAS_TYPE_P_LOAD, (MEAS_TYPE_V_LOAD,), MEAS_TYPE_I_LOAD),
             (DEVICE_TYPE_DCACConverter, MEAS_TYPE_P_DC, (MEAS_TYPE_V_DC,), MEAS_TYPE_I_DC),
         )
-        bad_pvi_rows: list[int] = []
+        bad_pvi_rows: List[int] = []
         for dt_c, p_mt, v_mts, i_mt in dc_port_specs:
             m_dt = real_ok & (dt_code == dt_c)
             if not np.any(m_dt):
@@ -884,34 +890,50 @@ def apply_electric_cross_measurement_prefilter(
             v_rows = np.flatnonzero(v_m)
             if v_rows.size == 0:
                 continue
-            # 按 device_pos 建 O(k) 轻量字典配对同一端口
-            p_by_dev: Dict[int, int] = {int(dp_arr[r]): int(r) for r in p_rows.tolist()}
-            v_by_dev: Dict[int, int] = {int(dp_arr[r]): int(r) for r in v_rows.tolist()}
-            for r_i in i_rows.tolist():
-                d_id = int(dp_arr[r_i])
-                r_p = p_by_dev.get(d_id)
-                r_v = v_by_dev.get(d_id)
-                if r_p is None or r_v is None:
+            # 按 device_pos 分组列表（保留同端口全部冗余表，中位数锚定杜绝末行坏表覆盖误杀）
+            p_by_dev: Dict[int, List[int]] = {}
+            for r in p_rows.tolist():
+                p_by_dev.setdefault(int(dp_arr[r]), []).append(int(r))
+            v_by_dev: Dict[int, List[int]] = {}
+            for r in v_rows.tolist():
+                v_by_dev.setdefault(int(dp_arr[r]), []).append(int(r))
+            i_by_dev: Dict[int, List[int]] = {}
+            for r in i_rows.tolist():
+                i_by_dev.setdefault(int(dp_arr[r]), []).append(int(r))
+
+            for d_id, i_list in i_by_dev.items():
+                p_list = p_by_dev.get(d_id)
+                v_list = v_by_dev.get(d_id)
+                if not p_list or not v_list:
                     continue
-                p_val = float(value[r_p])
-                v_val = float(value[r_v])
-                i_val = float(value[r_i])
-                vi_val = v_val * i_val
-                err = abs(p_val - vi_val)
-                scale = max(abs(p_val), abs(vi_val))
+                p_med = float(np.median(value[p_list]))
+                v_med = float(np.median(value[v_list]))
+                i_med = float(np.median(value[i_list]))
+                vi_med = v_med * i_med
+                err = abs(p_med - vi_med)
+                scale = max(abs(p_med), abs(vi_med))
                 tol = max(float(pvi_rel) * scale, float(pvi_abs))
                 if err <= tol:
                     continue
-                # 仅当存在明确极端离群表时定点剔除（绝不盲删健康表）：
-                if abs(v_val - 1.0) > 0.35:
-                    bad_pvi_rows.append(r_v)
-                elif abs(p_val) > max(5.0 * abs(vi_val), float(pvi_abs) * 4.0):
-                    bad_pvi_rows.append(r_p)
-                elif abs(vi_val) > max(5.0 * abs(p_val), float(pvi_abs) * 4.0):
-                    bad_pvi_rows.append(r_i)
-                elif (p_val * vi_val < 0.0) and abs(p_val) > float(pvi_abs) * 2.0 and abs(vi_val) > float(pvi_abs) * 2.0:
-                    # 异号且两者均远大于零：优先剔除幅值更极端者
-                    bad_pvi_rows.append(r_p if abs(p_val) >= abs(vi_val) else r_i)
+                # 1) 电压明确远离标称 1.0 p.u.：仅剔除偏离 > 0.35 的坏电压表
+                v_bad = [r_v for r_v in v_list if abs(float(value[r_v]) - 1.0) > 0.35]
+                if v_bad:
+                    bad_pvi_rows.extend(v_bad)
+                    continue
+                # 2) 若某端归零（<= abs_tol）而另一端非零，数学上无法仅靠单端口区分究竟是 P 坏还是 I 坏，
+                #    禁止反杀健康的非零端，交由全网 BDR 结合拓扑潮流辨识
+                if min(abs(p_med), abs(vi_med)) <= float(pvi_abs):
+                    continue
+                # 3) 两端均显著非零且存在极端倍率（>5x）或异号冲突：仅剔除幅值更极端的尖峰端
+                if abs(p_med) > 5.0 * abs(vi_med):
+                    bad_pvi_rows.extend([r_p for r_p in p_list if abs(float(value[r_p])) > 5.0 * abs(vi_med)])
+                elif abs(vi_med) > 5.0 * abs(p_med):
+                    bad_pvi_rows.extend([r_i for r_i in i_list if abs(v_med * float(value[r_i])) > 5.0 * abs(p_med)])
+                elif (p_med * vi_med < 0.0) and abs(p_med) > float(pvi_abs) * 2.0 and abs(vi_med) > float(pvi_abs) * 2.0:
+                    if abs(p_med) >= abs(vi_med):
+                        bad_pvi_rows.extend(p_list)
+                    else:
+                        bad_pvi_rows.extend(i_list)
         if bad_pvi_rows:
             b_arr = np.asarray(sorted(set(bad_pvi_rows)), dtype=np.intp)
             valid[b_arr] = False
@@ -1193,33 +1215,45 @@ def prefilter_multi_energy_coupling_measurements(
         d_rows = _valid_real_rows(getattr(plan, "dependent_measurement_rows", ()) or ())
         if not c_rows or not d_rows:
             continue
-        # 跳过热网定功率温差耦合（其功率依赖供/回水温差而非单端标量比例）
-        if bool(getattr(plan, "electric_heat", False)) or bool(getattr(plan, "gas_heat", False)):
+        # 跳过非简单单标量比例耦合（热网定功率温差耦合、以及直耦氢/气/汽转电计划其 t1_scale=t2_scale=1.0 依赖热值/焓差函数）
+        if (
+            bool(getattr(plan, "electric_heat", False))
+            or bool(getattr(plan, "gas_heat", False))
+            or bool(getattr(plan, "hydrogen_electric", False))
+            or bool(getattr(plan, "gas_electric", False))
+            or bool(getattr(plan, "steam_electric", False))
+        ):
             continue
         s1 = abs(float(getattr(plan, "t1_scale", 0.0) or 0.0))
         s2 = abs(float(getattr(plan, "t2_scale", 0.0) or 0.0))
         if not (np.isfinite(s1) and np.isfinite(s2) and s1 > 1.0e-12 and s2 > 1.0e-12):
             continue
-        # 比较受控端与从属端折算功率幅值（取各端首条/中位数）
-        r_c = c_rows[0]
-        r_d = d_rows[0]
-        p_c = abs(float(z_vec[r_c])) * s1
-        p_d = abs(float(z_vec[r_d])) * s2
+        cpl_obj = getattr(plan, "coupling", None)
+        eta = abs(float(getattr(cpl_obj, "efficiency", 1.0) or 1.0)) if cpl_obj is not None else 1.0
+        if not (np.isfinite(eta) and eta > 1.0e-6):
+            eta = 1.0
+        # 精确对齐受控端与从属端对应的物理缩放与效率：|t2|*s2 == eta * |t1|*s1
+        ctrl_is_t1 = (getattr(plan, "controlled", None) is getattr(plan, "t1", None)) or (
+            getattr(plan, "controlled", None) is None
+        )
+        s_c = (s1 * eta) if ctrl_is_t1 else s2
+        s_d = s2 if ctrl_is_t1 else (s1 * eta)
+        # 多表按中位数聚合并优先比对设定值定位离群端
+        p_c = float(np.median(np.abs(z_vec[c_rows]))) * s_c
+        p_d = float(np.median(np.abs(z_vec[d_rows]))) * s_d
         p_hi = max(p_c, p_d)
         p_lo = min(p_c, p_d)
         if p_hi <= 1.0e-2:
             continue
         if p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr):
-            # 借助设定值识别哪一端极端偏离；无设定值时优先剔除幅值显著偏大的极端尖峰端
             sp = getattr(plan, "controlled_setpoint", None)
             if sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6:
-                p_ref = abs(float(sp)) * s1
-                if abs(p_c - p_ref) >= abs(p_d - p_ref):
-                    _drop_row(r_c, REASON_COUPLING_CONFLICT)
-                else:
-                    _drop_row(r_d, REASON_COUPLING_CONFLICT)
+                p_ref = abs(float(sp)) * s_c
+                drop_targets = c_rows if abs(p_c - p_ref) >= abs(p_d - p_ref) else d_rows
             else:
-                _drop_row(r_c if p_c >= p_d else r_d, REASON_COUPLING_CONFLICT)
+                drop_targets = c_rows if p_c >= p_d else d_rows
+            for r_bad in drop_targets:
+                _drop_row(r_bad, REASON_COUPLING_CONFLICT)
 
     return len(dropped), dropped
 

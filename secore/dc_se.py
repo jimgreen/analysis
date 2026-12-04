@@ -57,16 +57,13 @@ from model.meas_type import (
     DEVICE_TYPE_DCZeroBranchConstraint,
     MEAS_TYPE_CODES,
     MEAS_TYPE_I_FROM,
-    MEAS_TYPE_I_OUT,
     MEAS_TYPE_I_TO,
     MEAS_TYPE_I_LOAD,
     MEAS_TYPE_I_GEN,
     MEAS_TYPE_P_BALANCE,
     MEAS_TYPE_P_FROM,
     MEAS_TYPE_P_GEN,
-    MEAS_TYPE_P_IN,
     MEAS_TYPE_P_LOAD,
-    MEAS_TYPE_P_OUT,
     MEAS_TYPE_P_TO,
     MEAS_TYPE_V,
     MEAS_TYPE_V_FROM,
@@ -6510,7 +6507,14 @@ class DCStateEstimator:
         v_a = np.asarray(act_tbl.valid, dtype=bool)
         if dt_a.size < n_state or dp_a.size != dt_a.size:
             return False
-        ok_m = v_a & np.isfinite(w_a) & (w_a > 0.0) & (dp_a >= 0)
+        st_a = measurement_table_status_code(act_tbl)
+        ok_m = (
+            v_a
+            & ((st_a == MEAS_STATUS_NORMAL) | (st_a == MEAS_STATUS_PSEUDO))
+            & np.isfinite(w_a)
+            & (w_a > 0.0)
+            & (dp_a >= 0)
+        )
         if int(np.count_nonzero(ok_m)) < n_state:
             return False
 
@@ -6557,18 +6561,38 @@ class DCStateEstimator:
                 dp = dp[dp < self._branch_j_pos.size]
                 if dp.size:
                     _mark_nodes(self._branch_j_pos[dp])
-            m_gv = ok_m & (dt_a == DEVICE_TYPE_DCGenerator) & ((mt_a == MEAS_TYPE_V) | (mt_a == MEAS_TYPE_V_GEN))
+            m_gv = ok_m & (dt_a == DEVICE_TYPE_DCGenerator) & (mt_a == MEAS_TYPE_V_GEN)
             if np.any(m_gv):
                 dp = dp_a[m_gv]
                 dp = dp[dp < self._generator_pos.size]
                 if dp.size:
                     _mark_nodes(self._generator_pos[dp])
-            m_lv = ok_m & (dt_a == DEVICE_TYPE_DCLoad) & ((mt_a == MEAS_TYPE_V) | (mt_a == MEAS_TYPE_V_LOAD))
+            m_lv = ok_m & (dt_a == DEVICE_TYPE_DCLoad) & (mt_a == MEAS_TYPE_V_LOAD)
             if np.any(m_lv):
                 dp = dp_a[m_lv]
                 dp = dp[dp < self._load_pos.size]
                 if dp.size:
                     _mark_nodes(self._load_pos[dp])
+            # 显式零阻支路/断路器/DCDC 的 V_FROM/V_TO 直测电压同样直接锚定端点节点电压
+            for dt_tie, i_arr_t, j_arr_t in (
+                (DEVICE_TYPE_DCZeroBranch, self._zero_branch_i_pos, self._zero_branch_j_pos),
+                (DEVICE_TYPE_DCBreak, self._break_i_pos, self._break_j_pos),
+                (DEVICE_TYPE_DCDCConverter, getattr(self, "_dcdc_i_pos", np.empty(0, dtype=np.int64)), getattr(self, "_dcdc_j_pos", np.empty(0, dtype=np.int64))),
+            ):
+                if i_arr_t.size == 0:
+                    continue
+                m_tf = ok_m & (dt_a == dt_tie) & (mt_a == MEAS_TYPE_V_FROM)
+                if np.any(m_tf):
+                    dp = dp_a[m_tf]
+                    dp = dp[dp < i_arr_t.size]
+                    if dp.size:
+                        _mark_nodes(i_arr_t[dp])
+                m_tt = ok_m & (dt_a == dt_tie) & (mt_a == MEAS_TYPE_V_TO)
+                if np.any(m_tt):
+                    dp = dp_a[m_tt]
+                    dp = dp[dp < j_arr_t.size]
+                    if dp.size:
+                        _mark_nodes(j_arr_t[dp])
 
         # 将已知电压按零阻等价电压状态位同步扩散至所属节点
         if n_v > 0 and np.any(v_cov):
@@ -6576,7 +6600,7 @@ class DCStateEstimator:
             if np.any(valid_state_nodes):
                 node_known[valid_state_nodes] |= v_cov[v_state_of_node[valid_state_nodes]]
 
-        # 若尚有未直测电压节点，沿带有效 P/I 测点的非零阻抗支路执行 O(|E|) BFS 生成树扩展
+        # 若尚有未直测电压节点，沿带有效 P/I 测点的非零阻抗支路执行 O(|E|) BFS 生成树扩展（含零阻等价分量内扩散）
         if n_v > 0 and not bool(np.all(v_cov)) and np.any(node_known):
             m_bflow = (
                 ok_m
@@ -6604,6 +6628,9 @@ class DCStateEstimator:
                             if 0 <= u_i < n_nodes and 0 <= v_i < n_nodes and u_i != v_i:
                                 adj[u_i].append(v_i)
                                 adj[v_i].append(u_i)
+                        has_ties = bool(getattr(self, "_has_zero_impedance_ties", False))
+                        vs_nodes = getattr(self, "voltage_state_node_indices", None)
+                        vs_offs = getattr(self, "voltage_state_node_offsets", None)
                         queue = np.flatnonzero(node_known).tolist()
                         head = 0
                         while head < len(queue):
@@ -6615,6 +6642,11 @@ class DCStateEstimator:
                                     col_nb = int(v_state_of_node[nb])
                                     if 0 <= col_nb < n_v:
                                         v_cov[col_nb] = True
+                                        if has_ties and vs_nodes is not None and vs_offs is not None and (col_nb + 1) < vs_offs.size:
+                                            for tie_n in vs_nodes[int(vs_offs[col_nb]) : int(vs_offs[col_nb + 1])].tolist():
+                                                if not node_known[tie_n]:
+                                                    node_known[tie_n] = True
+                                                    queue.append(tie_n)
                                     queue.append(nb)
         if n_v > 0 and not bool(np.all(v_cov)):
             return False
@@ -6648,11 +6680,12 @@ class DCStateEstimator:
         if n_dcdc > 0:
             d_in = np.zeros(n_dcdc, dtype=bool)
             d_out = np.zeros(n_dcdc, dtype=bool)
+            # 严格对齐 DCStateEstimator 实际支持并产生非零雅可比的 DCDC 量测类型（P_FROM/I_FROM 与 P_TO/I_TO）
             m_din = ok_m & (dt_a == DEVICE_TYPE_DCDCConverter) & (
-                (mt_a == MEAS_TYPE_P_IN) | (mt_a == MEAS_TYPE_P_FROM) | (mt_a == MEAS_TYPE_I_FROM)
+                (mt_a == MEAS_TYPE_P_FROM) | (mt_a == MEAS_TYPE_I_FROM)
             )
             m_dout = ok_m & (dt_a == DEVICE_TYPE_DCDCConverter) & (
-                (mt_a == MEAS_TYPE_P_OUT) | (mt_a == MEAS_TYPE_I_OUT) | (mt_a == MEAS_TYPE_P_TO) | (mt_a == MEAS_TYPE_I_TO)
+                (mt_a == MEAS_TYPE_P_TO) | (mt_a == MEAS_TYPE_I_TO)
             )
             if np.any(m_din):
                 dp = dp_a[m_din]
@@ -6699,6 +6732,8 @@ class DCStateEstimator:
             if cache is not None and cache.get("result") is self._initial_observability_cache:
                 self._restore_active_lower_normal_plan_from_observability_cache(self._initial_observability_cache)
                 return self._initial_observability_cache
+            if cache is None and bool(getattr(self._initial_observability_cache, "observable", False)):
+                return self._initial_observability_cache
         default_active_request = (
             x is None
             and measurements is None
@@ -6706,11 +6741,12 @@ class DCStateEstimator:
             and normal_matrix is None
             and normal_factor_diag is None
         )
-        src_tbl_for_obs = getattr(
-            self.active_measurements if measurements is None else measurements,
-            "table",
-            None,
-        )
+        if measurements is None:
+            src_tbl_for_obs = getattr(self.active_measurements, "table", None)
+        elif isinstance(measurements, dict):
+            src_tbl_for_obs = self._common_measurement_plan_table(measurements).table
+        else:
+            src_tbl_for_obs = getattr(measurements, "table", None)
         pseudo_cnt_hint = (
             int(getattr(self, "targeted_observability_pseudo_count", 0))
             if measurements is None
@@ -6739,6 +6775,7 @@ class DCStateEstimator:
             )
             if default_active_request:
                 self._initial_observability_cache = fast_res
+                self._observability_matrix_cache = None
             return fast_res
 
         x = self.initial_state() if x is None else x
@@ -6977,10 +7014,11 @@ class DCStateEstimator:
         wb_steps = 0
         wb_local_shrunk = False
         factor_is_current_weights = True
+        self._last_factor_snapshot = None
         active_weight_mask = (weight > 0.0) if weight_masked else None
         dc_constraint_col_mask = None
         if weight.size > 0 and float(np.max(weight)) >= 1.0e6:
-            _dc_tbl_c = getattr(measurement_plan_tables, "table", None)
+            _dc_tbl_c = self._common_measurement_plan_table(measurement_plan_tables).table
             if _dc_tbl_c is not None and int(_dc_tbl_c.idx.size) == weight.size:
                 _cm_dc = (
                     (np.asarray(_dc_tbl_c.device_type_code, dtype=np.int16) == DEVICE_TYPE_DCPowerBalance)
@@ -7237,6 +7275,8 @@ class DCStateEstimator:
                 and aat_plan is not None
                 and H is not None
                 and self.matrix_dump_dir is None
+                and factor_is_current_weights
+                and step_damping == 0.0
                 and aat_solver.last_cholmod_factor is not None
                 and prev_step_accepted
                 and prev_max_correction < 5e-3
@@ -8444,6 +8484,12 @@ class DCStateEstimator:
                     refreshed_fac = None
             self._last_estimate_cholmod_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
             self._last_estimate_linear_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
+            self._last_factor_snapshot = make_factor_snapshot(
+                cur_res.H,
+                rt_pair[0] if (isinstance(rt_pair, tuple) and len(rt_pair) == 2) else None,
+                refreshed_fac,
+                is_unscaled_undamped=True,
+            )
         return cur_res
 
     def _apply_dc_potential_to_flow_envelope(
@@ -10088,6 +10134,7 @@ class DCStateEstimator:
                                 state_delta_inf=anc_delta_inf,
                                 state_delta_vec=anc_delta_vec,
                                 active_mask=active_mask,
+                                row_thresholds=fast_r_thr,
                                 keep_shape=True,
                                 allow_fast_final_verify=fast_final_verify,
                             )
@@ -10720,8 +10767,25 @@ class DCStateEstimator:
             if hb_dc_ok:
                 cur_factor = _extract_dc_factor(result)
                 full_normalized_valid = False
-        # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
+        # 终解后验一致性重纳入检验（统一调用 se_bdr_engine，隔离 trial 求解器并拍快照防被拒试算污染共享句柄）
         z_meas_dc_ra = np.asarray(base_table.value, dtype=np.float64)
+        def _snap_dc_ra() -> tuple:
+            acc = getattr(self, "_bdr_iter_accum", None)
+            return (
+                getattr(self, "_last_estimate_cholmod_factor", None),
+                getattr(self, "_last_estimate_linear_factor", None),
+                getattr(self, "_last_estimate_aat_runtime", None),
+                getattr(self, "_last_factor_snapshot", None),
+                list(acc) if isinstance(acc, list) else None,
+            )
+        def _rollback_dc_ra(snap: tuple) -> None:
+            self._last_estimate_cholmod_factor = snap[0]
+            self._last_estimate_linear_factor = snap[1]
+            self._last_estimate_aat_runtime = snap[2]
+            self._last_factor_snapshot = snap[3]
+            acc = getattr(self, "_bdr_iter_accum", None)
+            if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
+                acc[:] = snap[4]
         ra_dc_ok, result, removed, masked_weights, masked_values = run_post_bdr_re_inclusion_stage(
             result,
             removed,
@@ -10741,11 +10805,14 @@ class DCStateEstimator:
                 _defer_observability=True,
                 _weight_override=w_t,
                 _value_override=v_t,
-                _shared_aat_solver=shared_aat_solver,
-                _shared_aat_plan=shared_aat_plan,
+                _shared_aat_solver=None,
+                _shared_aat_plan=None,
                 _skip_terminal_alm=False,
                 _max_iter_cap=min(int(self.max_iter), 20),
             ),
+            snapshot_fn=_snap_dc_ra,
+            rollback_fn=_rollback_dc_ra,
+            objective_scale=0.5,
         )
         if ra_dc_ok:
             cur_factor = _extract_dc_factor(result)
