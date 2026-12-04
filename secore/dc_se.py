@@ -6666,7 +6666,7 @@ class DCStateEstimator:
             aat_plan.prepare_fixed_weights(weight)
         aat_solver = (
             _shared_aat_solver
-            if (use_aat_normal_solver and _shared_aat_solver is not None and not getattr(_shared_aat_solver, "_cholmod_disabled", False))
+            if (use_aat_normal_solver and _shared_aat_solver is not None and _shared_aat_solver.has_usable_backend())
             else (CholmodAAtNormalEquationSolver(assume_fixed_pattern=active_measurement_run) if use_aat_normal_solver else None)
         )
 
@@ -8800,6 +8800,17 @@ class DCStateEstimator:
                 H_fast_dc = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
                 if H_fast_dc.nnz > 0:
                     jac_norms_fast_dc = np.sqrt(np.asarray(H_fast_dc.power(2).sum(axis=1)).ravel())
+            z_est_thr_fast_dc = (
+                deleted_prediction_magnitude_proxy(
+                    z_vals_fast_dc,
+                    res_obj.z_est,
+                    res_obj.residual,
+                    w_cur,
+                    fast_lev_dc,
+                )
+                if (z_vals_fast_dc is not None and res_obj.z_est is not None)
+                else res_obj.z_est
+            )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
                 n_eff_fast_dc if n_eff_fast_dc > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
@@ -8811,7 +8822,7 @@ class DCStateEstimator:
                 critical_mask=fast_crit_dc,
                 group_ids=base_elec_groups,
                 z_values=z_vals_fast_dc,
-                z_est=res_obj.z_est,
+                z_est=z_est_thr_fast_dc,
                 leverage=fast_lev_dc,
                 jacobian_row_norms=jac_norms_fast_dc,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
@@ -8828,7 +8839,7 @@ class DCStateEstimator:
                 normalized=fast_norm_dc,
                 weights=w_cur,
                 z_values=z_vals_fast_dc,
-                z_est=res_obj.z_est,
+                z_est=z_est_thr_fast_dc,
                 leverage=fast_lev_dc,
                 protected_mask=base_is_pseudo,
                 critical_mask=fast_crit_dc,
@@ -10291,7 +10302,7 @@ class DCStateEstimator:
                                     active_mask[rp] = True
                                 if getattr(trial_result, "_inplace_factor_modified", True):
                                     _reset_anchor(result, None, None)
-                                if shared_aat_solver is not None and getattr(shared_aat_solver, "_cholmod_disabled", False):
+                                if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                                 batch_ok_streak = 0
                                 split_mid = len(orig_batch_items) // 2
@@ -10418,7 +10429,7 @@ class DCStateEstimator:
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     if getattr(trial_result, "_inplace_factor_modified", True):
                         _reset_anchor(result, None, None)
-                    if shared_aat_solver is not None and getattr(shared_aat_solver, "_cholmod_disabled", False):
+                    if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
                     if single_rejects >= 12:

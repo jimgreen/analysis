@@ -10334,24 +10334,26 @@ class ACStateEstimator:
             p_i = p[mask]
             q_i = q[mask]
             s_abs = np.hypot(p_i, q_i)
-            valid = (np.abs(vm) > self.min_current_voltage) & (s_abs > 1e-12)
+            # 低电流/零功率点与 ACBranch/ACTransformer 保持一致，采用双曲平滑避免 s_abs<=1e-12 处雅可比突变断崖
+            s_smooth = np.hypot(s_abs, 1e-7)
+            valid = np.abs(vm) > self.min_current_voltage
             self._add_indexed_values(
                 H,
                 i_rows,
                 p_col + i_idx,
-                np.divide(p_i, s_abs * vm, out=np.zeros_like(p_i), where=valid),
+                np.divide(p_i, s_smooth * vm, out=np.zeros_like(p_i), where=valid),
             )
             self._add_indexed_values(
                 H,
                 i_rows,
                 q_col + i_idx,
-                np.divide(q_i, s_abs * vm, out=np.zeros_like(q_i), where=valid),
+                np.divide(q_i, s_smooth * vm, out=np.zeros_like(q_i), where=valid),
             )
             self._add_indexed_values(
                 H,
                 i_rows,
                 self.voltage_col[node_pos[mask]],
-                np.divide(-s_abs, vm * vm, out=np.zeros_like(s_abs), where=valid),
+                np.divide(-s_smooth, vm * vm, out=np.zeros_like(s_smooth), where=valid),
             )
 
         add_current(
@@ -11003,7 +11005,7 @@ class ACStateEstimator:
             aat_plan.prepare_fixed_weights(weight)
         aat_solver = (
             _shared_aat_solver
-            if (use_aat_normal_solver and _shared_aat_solver is not None and not getattr(_shared_aat_solver, "_cholmod_disabled", False))
+            if (use_aat_normal_solver and _shared_aat_solver is not None and _shared_aat_solver.has_usable_backend())
             else (CholmodAAtNormalEquationSolver(assume_fixed_pattern=active_measurement_run) if use_aat_normal_solver else None)
         )
 
@@ -13682,6 +13684,17 @@ class ACStateEstimator:
                 H_fast_ac = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
                 if H_fast_ac.nnz > 0:
                     jac_norms_fast_ac = np.sqrt(np.asarray(H_fast_ac.power(2).sum(axis=1)).ravel())
+            z_est_thr_fast_ac = (
+                deleted_prediction_magnitude_proxy(
+                    z_vals_fast_ac,
+                    res_obj.z_est,
+                    res_obj.residual,
+                    w_cur,
+                    fast_lev_ac,
+                )
+                if (z_vals_fast_ac is not None and res_obj.z_est is not None)
+                else res_obj.z_est
+            )
             _, r_thr = compute_adaptive_bad_threshold(
                 base_threshold,
                 n_eff_fast_ac if n_eff_fast_ac > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
@@ -13693,7 +13706,7 @@ class ACStateEstimator:
                 critical_mask=fast_crit_ac,
                 group_ids=base_elec_groups,
                 z_values=z_vals_fast_ac,
-                z_est=res_obj.z_est,
+                z_est=z_est_thr_fast_ac,
                 leverage=fast_lev_ac,
                 jacobian_row_norms=jac_norms_fast_ac,
                 bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
@@ -13710,7 +13723,7 @@ class ACStateEstimator:
                 normalized=fast_norm_ac,
                 weights=w_cur,
                 z_values=z_vals_fast_ac,
-                z_est=res_obj.z_est,
+                z_est=z_est_thr_fast_ac,
                 leverage=fast_lev_ac,
                 protected_mask=base_is_pseudo,
                 critical_mask=fast_crit_ac,
@@ -14659,7 +14672,7 @@ class ACStateEstimator:
                         for r_i in b_rows:
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
-                        if shared_aat_solver is not None and getattr(shared_aat_solver, "_cholmod_disabled", False):
+                        if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                             shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     cand_real = sorted(all_cand_map.values(), key=lambda item: item[0], reverse=True)
                     for _, r_i, meas_cand in cand_real[:6]:
@@ -14692,7 +14705,7 @@ class ACStateEstimator:
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
                             protected_keys.add((int(meas_cand.idx), str(meas_cand.name)))
-                            if shared_aat_solver is not None and getattr(shared_aat_solver, "_cholmod_disabled", False):
+                            if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                 shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                             continue
                         w_i = float(effective_base_weights[r_i])
@@ -15683,7 +15696,7 @@ class ACStateEstimator:
                                     active_mask[rp] = True
                                 if getattr(trial_result, "_inplace_factor_modified", True):
                                     _reset_anchor(result, None, None)
-                                if shared_aat_solver is not None and getattr(shared_aat_solver, "_cholmod_disabled", False):
+                                if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                                 batch_ok_streak = 0
                                 split_mid = len(orig_batch_items) // 2
@@ -15850,7 +15863,7 @@ class ACStateEstimator:
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     if getattr(trial_result, "_inplace_factor_modified", True):
                         _reset_anchor(result, None, None)
-                    if shared_aat_solver is not None and getattr(shared_aat_solver, "_cholmod_disabled", False):
+                    if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
                     if single_rejects >= 12:

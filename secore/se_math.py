@@ -1868,6 +1868,27 @@ class CholmodAAtNormalEquationSolver:
     def __del__(self) -> None:
         self._reset_pardiso()
 
+    def has_usable_backend(self) -> bool:
+        """返回当前求解器实例在当前线性求解偏好下是否仍保有至少一个未禁用的快速后端（MKL PARDISO 或 CHOLMOD）。"""
+        pref = get_linear_solver_preference()
+        if pref == "scipy":
+            return False
+        pardiso_ok = bool(
+            not self._pardiso_disabled
+            and is_mkl_pardiso_available()
+            and MKLPardisoFactor is not None
+            and build_upper_csr_from_aat is not None
+        )
+        cholmod_ok = bool(
+            not self._cholmod_disabled
+            and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
+        )
+        if pref == "pardiso":
+            return pardiso_ok
+        if pref == "cholmod":
+            return cholmod_ok
+        return pardiso_ok or cholmod_ok
+
     def _should_use_pardiso(self, n_state: int, nnz_a: int = 0, A_csc=None) -> bool:
         if self._pardiso_disabled or MKLPardisoFactor is None or build_upper_csr_from_aat is None:
             return False

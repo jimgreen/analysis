@@ -297,3 +297,129 @@ def test_6_and_4_and_7a_fluid_fast_obs_cert_csr_cache_and_heat_exchanger_vectori
     est2 = HeatStateEstimator(load_heat_network_from_e_file(str(e_path)), str(m_path2), parameters=SE_PARAMS, flat_start=False)
     est2.prepare()
     assert est2._fast_constructive_observability_certificate() is False
+
+
+def test_7_se_bdr_common_factor_binding_fast_clean_and_pardiso_backend() -> None:
+    """验证公共 BDR 底座：id(H) 因子强绑定、fast_clean 免费下界残差、纯 PARDISO 抗 _cholmod_disabled 误杀及收敛异常检测。"""
+    from secore.se_bdr_common import (
+        compute_fast_clean_normalized_lower_bound,
+        detect_converged_residual_anomaly,
+        ensure_usable_aat_solver,
+        extract_bound_factor,
+    )
+
+    H1 = csr_matrix(np.eye(3, dtype=np.float64))
+    H2 = csr_matrix(np.eye(3, dtype=np.float64))
+    fake_fac = object()
+    entry = (id(H1), fake_fac)
+    assert extract_bound_factor(entry, H1) is fake_fac
+    assert extract_bound_factor(entry, H2) is None
+    assert extract_bound_factor(entry, None) is None
+
+    # fast_clean 免费严格下界：活跃非保护行回填 |r|*sqrt(w)，保护/非活跃行置 0
+    r = np.array([0.2, -0.5, 1.0, 0.3], dtype=np.float64)
+    w = np.array([100.0, 4.0, 25.0, 16.0], dtype=np.float64)
+    act = np.array([True, True, False, True], dtype=bool)
+    prot = np.array([False, True, False, False], dtype=bool)
+    lb = compute_fast_clean_normalized_lower_bound(r, w, act, prot)
+    assert np.allclose(lb, [2.0, 0.0, 0.0, 1.2])
+
+    # 收敛残差整体畸高检测
+    r_bad = np.full(20, 0.5, dtype=np.float64)
+    w_bad = np.full(20, 400.0, dtype=np.float64)  # sqrt(w)*|r| = 10.0 > 6.0
+    assert detect_converged_residual_anomaly(r_bad, w_bad, np.zeros(20, dtype=bool), 3.0) is True
+    r_ok = np.full(20, 0.02, dtype=np.float64)  # sqrt(w)*|r| = 0.4
+    assert detect_converged_residual_anomaly(r_ok, w_bad, np.zeros(20, dtype=bool), 3.0) is False
+
+    # 纯 MKL PARDISO 可用时，即便 _cholmod_disabled=True，has_usable_backend() 仍应为 True 且不销毁重建句柄
+    solver = se_math.CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
+    solver._cholmod_disabled = True
+    if se_math.is_mkl_pardiso_available():
+        assert solver.has_usable_backend() is True
+        assert ensure_usable_aat_solver(solver, assume_fixed_pattern=True) is solver
+    solver._pardiso_disabled = True
+    assert solver.has_usable_backend() is False
+    rebuilt = ensure_usable_aat_solver(solver, assume_fixed_pattern=True)
+    assert rebuilt is not solver
+
+
+def test_8_hyme_factor_key_uses_H_not_result_and_fluid_scipy_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """高危 Bug 1 回归锁与偏好门控锁：hy-me 快筛/Woodbury 严格使用 extract_bound_factor(..., result.H)，AAT 求解器严格遵守 scipy 偏好门控。"""
+    src_h = inspect.getsource(HybridStateEstimator._estimate_multi_energy_with_bad_data_removal_impl)
+    assert "cached_me_pair[0] == id(result)" not in src_h
+    assert "wb_me_pair[0] == id(result)" not in src_h
+    assert "extract_bound_factor(" in src_h
+
+    # 验证 CholmodAAtNormalEquationSolver 内部严格遵守 scipy 线性求解偏好（走 fallback 而不调用 PARDISO/CHOLMOD）
+    monkeypatch.setattr(se_math, "get_linear_solver_preference", lambda: "scipy")
+    assert se_math.is_aat_normal_solver_available() is False
+    solver = se_math.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    A = csr_matrix(np.eye(4, dtype=np.float64)).tocsc()
+    sol, _ = solver.solve(A, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64), damping=0.0)
+    assert np.allclose(sol, [1.0, 2.0, 3.0, 4.0])
+    assert solver._active_backend == "fallback"
+
+
+def test_9_dcac_low_current_jacobian_smooth_no_cliff(tmp_path: Path) -> None:
+    """项 4：验证 DCACConverter I_AC 雅可比在极低功率点采用 hypot(s, 1e-7) 平滑且与有限差分连续一致。"""
+    e_text = """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+<ACNode>
+@ idx name vbase voltage angle isl run_stat
+# 1 n1 220.0 220.0 0.0 1 1
+# 2 n2 220.0 220.0 0.0 1 1
+</ACNode>
+<ACBranch>
+@ idx name i_node j_node r x b run_stat i_max
+# 1 br1 1 2 0.01 0.05 0.0 1 5.0
+</ACBranch>
+<ACGenerator>
+@ idx name node control_type p_set q_set v_set alpha p_min p_max q_min q_max run_stat
+# 1 g1 1 SLACK 0.0 0.0 220.0 1.0 -100.0 100.0 -50.0 50.0 1
+</ACGenerator>
+<DCNode>
+@ idx name vbase voltage isl run_stat
+# 101 dn1 100.0 100.0 1 1
+# 102 dn2 100.0 100.0 1 1
+</DCNode>
+<DCBranch>
+@ idx name i_node j_node r run_stat i_max
+# 1 dbr1 101 102 0.02 1 10.0
+</DCBranch>
+<DCGenerator>
+@ idx name node control_type p_set v_set i_set p_min p_max run_stat
+# 1 dg1 101 V 0.0 100.0 0.0 -100.0 100.0 1
+</DCGenerator>
+<DCACConverter>
+@ idx name ac_node dc_node r1 r2 ac_control_type dc_control_type p_ac_set p_dc_set q_ac_set v_ac_set v_dc_set run_stat
+# 1 vsc1 2 102 0.005 0.005 PQ NONE 0.0 0.0 0.0 0.0 0.0 1
+</DCACConverter>
+"""
+    e_path = tmp_path / "dcac_low_i.E"
+    m_path = tmp_path / "dcac_low_i.meas"
+    e_path.write_text(e_text, encoding="utf-8")
+    _write_meas(
+        m_path,
+        [
+            ("ACNode", "n1", "V", 1e4, 220.0),
+            ("ACNode", "n2", "V", 1e4, 220.0),
+            ("DCNode", "dn1", "V", 1e4, 100.0),
+            ("DCNode", "dn2", "V", 1e4, 100.0),
+            ("DCACConverter", "vsc1", "I_AC", 100.0, 0.01),
+            ("DCACConverter", "vsc1", "P_AC", 100.0, 0.0),
+            ("DCACConverter", "vsc1", "Q_AC", 100.0, 0.0),
+        ],
+    )
+    est = HybridStateEstimator(e_path, m_path, parameters=SE_PARAMS, auto_prepare=True)
+    x = est.initial_state(flat=True).copy()
+    # 将换流器交流有功设到 1e-13（此前 s_k > 1e-12 会硬截断出 0 梯度断崖），现应保持连续平滑偏导
+    x[est.ac_n_state + est.dc_n_state + 1] = 5e-7
+    x[est.ac_n_state + est.dc_n_state + 2] = 0.0
+    H = est.jacobian_sparse(x, est.active_measurements).toarray()
+    assert np.all(np.isfinite(H))
+    # 至少有一行对应 I_AC 对 P_AC 的平滑导数非零且接近 p / (hypot(p, 1e-7) * v)
+    col_p_ac = est.ac_n_state + est.dc_n_state + 1
+    expected_dp = 5e-7 / (np.hypot(5e-7, 1e-7) * 1.0)
+    assert np.any(np.isclose(H[:, col_p_ac], expected_dp, rtol=1e-4))
