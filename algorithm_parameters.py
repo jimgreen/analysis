@@ -277,7 +277,7 @@ class StateEstimationParameters:
     prefilter_voltage_max_pu: Optional[float] = 1.9
     prefilter_power_min_pu: Optional[float] = -1e4
     prefilter_power_max_pu: Optional[float] = 1e4
-    prefilter_ac_current_min_pu: Optional[float] = -1e-6
+    prefilter_ac_current_min_pu: Optional[float] = 0.0
     prefilter_dc_current_min_pu: Optional[float] = -1e4
     prefilter_current_max_pu: Optional[float] = 1e4
     prefilter_pressure_min: Optional[float] = 0.0
@@ -500,7 +500,7 @@ def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters
             "prefilter_power_min_pu", None if power_max is None else -abs(power_max)
         ),
         prefilter_power_max_pu=power_max,
-        prefilter_ac_current_min_pu=_parse_opt_float("prefilter_ac_current_min_pu", -1e-6),
+        prefilter_ac_current_min_pu=_parse_opt_float("prefilter_ac_current_min_pu", 0.0),
         prefilter_dc_current_min_pu=_parse_opt_float(
             "prefilter_dc_current_min_pu", None if current_max is None else -abs(current_max)
         ),

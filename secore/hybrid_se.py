@@ -1582,7 +1582,6 @@ class HybridStateEstimator:
 
     def _finalize_electric_prepare(self, profile_start: float) -> "HybridStateEstimator":
         stage_start = time.perf_counter()
-        self._disable_ac_current_measurements()
         self._disable_unavailable_measurements()
         self._convert_measurements_to_pu()
         self._record_profile_time("init.convert_measurements_to_pu", time.perf_counter() - stage_start)
@@ -9499,51 +9498,8 @@ class HybridStateEstimator:
         return slice(int(cols[0]), int(cols[-1]) + 1)
 
     def _disable_ac_current_measurements(self) -> None:
-        """Disable unsupported AC-subsystem currents.
-
-        DCAC ``I_AC`` belongs to the coupling block and has its own direct
-        measurement/Jacobian plan, so it must remain active here.
-        """
-        table = getattr(self.measurements, "table", None)
-        if table is None:
-            warnings.warn(
-                "Hybrid SE AC-current disable requires table-backed measurements; Measurement object iteration is disabled.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return
-        row_count = int(np.asarray(getattr(table, "idx", np.asarray([]))).size)
-        if row_count == 0:
-            return
-        device_type_code = np.asarray(table.device_type_code, dtype=np.int16)
-        meas_type_code = np.asarray(getattr(table, "meas_type_code", np.asarray([], dtype=np.int16)), dtype=np.int16)
-        if device_type_code.size != row_count or meas_type_code.size != row_count:
-            return
-        ac_terminal_devices = np.asarray(
-            (
-                DEVICE_TYPE_ACBranch,
-                DEVICE_TYPE_ACTransformer,
-                DEVICE_TYPE_ACThreeWindingTransformer,
-            ),
-            dtype=np.int16,
-        )
-        ac_single_devices = np.asarray((DEVICE_TYPE_ACLoad, DEVICE_TYPE_ACGenerator), dtype=np.int16)
-        ac_current_mask = (
-            np.isin(device_type_code, ac_terminal_devices)
-            & np.isin(
-                meas_type_code,
-                np.asarray((MEAS_TYPE_I_FROM, MEAS_TYPE_I_TO, MEAS_TYPE_I_THIRD), dtype=np.int16),
-            )
-        )
-        ac_current_mask |= (
-            np.isin(device_type_code, ac_single_devices)
-            & np.isin(meas_type_code, np.asarray((MEAS_TYPE_I_LOAD, MEAS_TYPE_I_GEN), dtype=np.int16))
-        )
-        if not np.any(ac_current_mask):
-            return
-        table.valid[ac_current_mask] = False
-        measurement_table_status_code(table)[ac_current_mask] = MEAS_STATUS_INVALID
-        self._invalidate_measurement_activity_summary()
+        """向后兼容空壳：ACBranch/ACTransformer/ACThreeWindingTransformer/ACLoad/ACGenerator 电流量测已完整纳入估计，不再强制禁用。"""
+        return
 
     def _measurement_device_count_by_type_code(self) -> Dict[int, int]:
         ac = getattr(self, "_ac_sub_estimator", None)
@@ -14648,7 +14604,9 @@ class HybridStateEstimator:
         ):
             return self._initial_observability_cache
         measurements = self._normalize_measurements(measurements)
+        external_H = H is not None
         x = self.initial_state() if x is None else x
+        cache_x = x
         H = self.jacobian_sparse(x, measurements) if H is None else H
         if matrix_is_empty(H):
             result = ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), [])
@@ -14662,6 +14620,26 @@ class HybridStateEstimator:
             and int(H.shape[0]) >= int(self.n_state)
         ):
             structural_rank = sparse_structural_rank(H)
+            # 平启动交流 |I|=0 / |S|=0 导致假性零行时，对 AC 前缀状态做微小非零探测复核结构秩
+            if structural_rank < self.n_state and not external_H:
+                ac_sub_obs = getattr(self, "_ac_sub_estimator", None)
+                if ac_sub_obs is not None and int(self.ac_n_state) > 0:
+                    ac_blk_obs = self._measurement_blocks_for(measurements)["ac"]
+                    if len(ac_blk_obs.measurements) > 0:
+                        ac_pt_obs = ac_sub_obs._measurement_plan_tables_for(
+                            self._sub_measurement_runtime_input(ac_blk_obs)
+                        )
+                        if ac_sub_obs._has_active_ac_current_measurements(ac_pt_obs):
+                            x_probe = x.copy()
+                            x_probe[: self.ac_n_state] = ac_sub_obs._perturbed_observability_probe_state(
+                                x[: self.ac_n_state]
+                            )
+                            H_probe = self.jacobian_sparse(x_probe, measurements)
+                            probe_rank = sparse_structural_rank(H_probe) if is_sparse_matrix(H_probe) else 0
+                            if probe_rank > structural_rank:
+                                H = H_probe
+                                cache_x = x_probe
+                                structural_rank = probe_rank
             if structural_rank == self.n_state:
                 ac_angle_cols = np.asarray(getattr(self, "ac_theta_state_col", np.asarray([], dtype=np.int32)), dtype=np.int32)
                 unanchored_angles = unanchored_angle_state_indices(H, ac_angle_cols[ac_angle_cols >= 0])
@@ -14675,7 +14653,7 @@ class HybridStateEstimator:
                         singular_values=np.array([], dtype=np.float64),
                         weak_states=[],
                     )
-                    self._cache_observability_matrix(result, x, measurements, H)
+                    self._cache_observability_matrix(result, cache_x, measurements, H)
                     if default_active_request:
                         self._initial_observability_cache = result
                     return result
@@ -14694,7 +14672,7 @@ class HybridStateEstimator:
             singular_values=s,
             weak_states=weak_states,
         )
-        self._cache_observability_matrix(result, x, measurements, H)
+        self._cache_observability_matrix(result, cache_x, measurements, H)
         if default_active_request:
             self._initial_observability_cache = result
         return result
@@ -14974,43 +14952,52 @@ class HybridStateEstimator:
                             cached_initial_H = None
                             z_est_dirty = True
 
-        # 预提取交流子系统零阻抗支路/断路器电流幅值测点，供负残差锥尖附近精确秩 1 半正定二阶曲率修正使用
-        sw_curv_rows = np.asarray([], dtype=np.int64)
-        sw_curv_col_re = np.asarray([], dtype=np.int64)
-        sw_curv_col_im = np.asarray([], dtype=np.int64)
+        # 预提取交流子系统全系电流幅值测点（零阻/支路/两绕组/三绕组/负荷/发电机/ACAC），供负残差锥尖二阶半正定曲率修正使用
+        hyb_curv_blocks = self._measurement_blocks_for(measurements)
         ac_sub = getattr(self, "_ac_sub_estimator", None)
-        if ac_sub is not None and int(getattr(ac_sub, "n_switch_current", 0)) > 0:
-            ac_block = self._measurement_blocks_for(measurements)["ac"]
+        ac_curv_specs: Dict[str, object] = {}
+        if ac_sub is not None and int(self.ac_n_state) > 0:
+            ac_block = hyb_curv_blocks["ac"]
             if len(ac_block.measurements) > 0:
                 ac_plan_tables = ac_sub._measurement_plan_tables_for(self._sub_measurement_runtime_input(ac_block))
-                zc_plan = ac_sub._vector_plans_for_measurement_plan_tables(ac_plan_tables).get("zero_current")
-                if zc_plan is not None and zc_plan["current_rows"].size > 0:
-                    sw_curv_rows = np.asarray(ac_block.rows, dtype=np.int64)[
-                        np.asarray(zc_plan["current_rows"], dtype=np.int64)
-                    ]
-                    sw_cidx = np.asarray(zc_plan["current_idx"], dtype=np.int64)
-                    sw_curv_col_re = int(ac_sub.base_switch_re) + sw_cidx
-                    sw_curv_col_im = int(ac_sub.base_switch_im) + sw_cidx
+                ac_curv_specs = ac_sub._extract_ac_current_curvature_specs(
+                    ac_plan_tables,
+                    row_map=np.asarray(ac_block.rows, dtype=np.int64),
+                )
+        has_ac_curv_specs = bool(ac_curv_specs.get("has_any", False))
+        # 若平启动点因交流电流量测 |I|=0 / |S|=0 导致某些状态列全零覆盖缺失，自动施加确定性微小对称破缺
+        if has_ac_curv_specs and cached_initial_H is None and x0 is None and ac_sub is not None and int(self.ac_n_state) > 0:
+            H_init_chk = self.jacobian_sparse(x, measurements)
+            if is_sparse_matrix(H_init_chk) and int(H_init_chk.shape[0]) == n_meas:
+                act_w_m = weight > 0.0
+                col_deg = compute_active_column_degrees(H_init_chk, act_w_m, weight)
+                if col_deg is not None and np.any(col_deg == 0):
+                    x_brk = x.copy()
+                    x_brk[: self.ac_n_state] = ac_sub._perturbed_observability_probe_state(x[: self.ac_n_state])
+                    H_brk = self.jacobian_sparse(x_brk, measurements)
+                    if is_sparse_matrix(H_brk):
+                        col_deg_brk = compute_active_column_degrees(H_brk, act_w_m, weight)
+                        if col_deg_brk is not None and int(np.count_nonzero(col_deg_brk > 0)) > int(np.count_nonzero(col_deg > 0)):
+                            x = x_brk
+                            cached_initial_H = H_brk
 
         # 预提取换流器交流电流幅值测点桶（I_AC = hypot(P_AC, Q_AC) / V_AC），供负残差锥尖二阶曲率修正复用
-        hyb_curv_blocks = self._measurement_blocks_for(measurements)
         conv_i_ac_bucket = self._hybrid_measurement_plan_for(measurements, hyb_curv_blocks).dcac_i_ac
         curv_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
 
-        def _build_hybrid_curvature_matrix(state_vec: np.ndarray):
+        def _build_hybrid_curvature_matrix(state_vec: np.ndarray, *, include_regular_ac_curv: bool = True):
             parts = []
-            if sw_curv_rows.size > 0:
-                V_sw, has_sw = build_switch_current_curvature_columns(
-                    self.n_state,
-                    sw_curv_rows,
-                    sw_curv_col_re,
-                    sw_curv_col_im,
+            if has_ac_curv_specs and ac_sub is not None:
+                V_ac_curv, has_ac_curv = ac_sub._build_ac_current_curvature_matrix(
+                    ac_curv_specs,
                     state_vec,
                     residual,
                     weight,
+                    n_state=self.n_state,
+                    include_regular_ac_curv=include_regular_ac_curv,
                 )
-                if has_sw and V_sw is not None:
-                    parts.append(V_sw)
+                if has_ac_curv and V_ac_curv is not None:
+                    parts.append(V_ac_curv)
             if conv_i_ac_bucket.rows.size > 0:
                 ac_x_c, _dc_x_c, hyb_x_c = self._split_state(state_vec)
                 v_ac_c = conv_i_ac_bucket.v_default.copy()
@@ -15349,7 +15336,17 @@ class HybridStateEstimator:
                     )
                     try:
                         solve_operand = normal_operand
-                        V_curv, has_any_curv = _build_hybrid_curvature_matrix(x)
+                        allow_reg_ac_curv_h = (
+                            iteration >= 4
+                            or step_damping > 0.0
+                            or backtrack_streak > 0
+                            or micro_step_streak > 0
+                            or fullstep_osc_streak > 0
+                        )
+                        V_curv, has_any_curv = _build_hybrid_curvature_matrix(
+                            x,
+                            include_regular_ac_curv=allow_reg_ac_curv_h,
+                        )
                         if has_any_curv and V_curv is not None:
                             solve_operand = hstack([normal_operand, V_curv], format="csc")
                             used_sw_curv = True
@@ -15476,7 +15473,17 @@ class HybridStateEstimator:
                     step_damping = float(force_lm_damping)
                     solve_gain = gain
                     if solve_gain is not None:
-                        V_curv, has_any_curv = _build_hybrid_curvature_matrix(x)
+                        allow_reg_ac_curv_h = (
+                            iteration >= 4
+                            or step_damping > 0.0
+                            or backtrack_streak > 0
+                            or micro_step_streak > 0
+                            or fullstep_osc_streak > 0
+                        )
+                        V_curv, has_any_curv = _build_hybrid_curvature_matrix(
+                            x,
+                            include_regular_ac_curv=allow_reg_ac_curv_h,
+                        )
                         if has_any_curv and V_curv is not None:
                             curv_term = V_curv @ V_curv.T
                             solve_gain = (
@@ -17120,27 +17127,33 @@ class HybridStateEstimator:
             )
             if int(np.count_nonzero(ac_v_m)) >= 8:
                 ac_rate_rows = np.flatnonzero(
-                    np.isin(
-                        dt_env,
+                    (
                         (
-                            int(DEVICE_TYPE_ACBranch),
-                            int(DEVICE_TYPE_ACTransformer),
-                            int(DEVICE_TYPE_ACThreeWindingTransformer),
-                        ),
-                    )
-                    & np.isin(
-                        mt_env,
-                        (
-                            int(MEAS_TYPE_P_FROM),
-                            int(MEAS_TYPE_P_TO),
-                            int(MEAS_TYPE_P_THIRD),
-                            int(MEAS_TYPE_Q_FROM),
-                            int(MEAS_TYPE_Q_TO),
-                            int(MEAS_TYPE_Q_THIRD),
-                            int(MEAS_TYPE_I_FROM),
-                            int(MEAS_TYPE_I_TO),
-                            int(MEAS_TYPE_I_THIRD),
-                        ),
+                            np.isin(
+                                dt_env,
+                                (
+                                    int(DEVICE_TYPE_ACBranch),
+                                    int(DEVICE_TYPE_ACTransformer),
+                                    int(DEVICE_TYPE_ACThreeWindingTransformer),
+                                ),
+                            )
+                            & np.isin(
+                                mt_env,
+                                (
+                                    int(MEAS_TYPE_P_FROM),
+                                    int(MEAS_TYPE_P_TO),
+                                    int(MEAS_TYPE_P_THIRD),
+                                    int(MEAS_TYPE_Q_FROM),
+                                    int(MEAS_TYPE_Q_TO),
+                                    int(MEAS_TYPE_Q_THIRD),
+                                    int(MEAS_TYPE_I_FROM),
+                                    int(MEAS_TYPE_I_TO),
+                                    int(MEAS_TYPE_I_THIRD),
+                                ),
+                            )
+                        )
+                        | ((dt_env == int(DEVICE_TYPE_ACLoad)) & (mt_env == int(MEAS_TYPE_I_LOAD)))
+                        | ((dt_env == int(DEVICE_TYPE_ACGenerator)) & (mt_env == int(MEAS_TYPE_I_GEN)))
                     )
                     & (weights > 0.0)
                     & elig_m

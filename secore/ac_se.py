@@ -141,6 +141,8 @@ from secore.se_math import (
     SEScaleProfile,
     SparseJacobianBuilder,
     apply_ac_jacobian_potential_to_flow_envelope,
+    build_ac_branch_current_curvature_columns,
+    build_converter_current_curvature_columns,
     build_electric_measurement_group_ids,
     build_normal_equations,
     build_switch_current_curvature_columns,
@@ -3765,31 +3767,8 @@ class ACStateEstimator:
         max_idx = int(idx_array.max()) if n_rows else 0
         invalidated_mask = np.zeros(n_rows, dtype=bool)
 
-        ac_current_mask = np.isin(
-            meas_type_code_array,
-            np.asarray(
-                (MEAS_TYPE_I_FROM, MEAS_TYPE_I_TO, MEAS_TYPE_I_THIRD, MEAS_TYPE_I_LOAD, MEAS_TYPE_I_GEN),
-                dtype=np.int16,
-            ),
-        )
-        ideal_edge_current_mask = np.isin(
-            device_type_code_array,
-            np.asarray((DEVICE_TYPE_ACZeroBranch, DEVICE_TYPE_ACBreak), dtype=np.int16),
-        ) & np.isin(
-            meas_type_code_array,
-            np.asarray((MEAS_TYPE_I_FROM, MEAS_TYPE_I_TO), dtype=np.int16),
-        )
-        supported_acac_current_mask = (
-            device_type_code_array == DEVICE_TYPE_ACACConverter
-        ) & np.isin(
-            meas_type_code_array,
-            np.asarray((MEAS_TYPE_I_FROM, MEAS_TYPE_I_TO), dtype=np.int16),
-        )
-        ac_current_mask &= ~(ideal_edge_current_mask | supported_acac_current_mask)
-        if ac_current_mask.any():
-            valid_array[ac_current_mask] = False
-            status_array[ac_current_mask] = MEAS_STATUS_INVALID
-            invalidated_mask[ac_current_mask] = True
+        # ACBranch / ACTransformer / ACThreeWindingTransformer / ACLoad / ACGenerator
+        # 交流电流量测（有效值，无符号 >= 0）已完整支持，由后续预过滤规则负责拦截负值与超限值。
 
         candidate_mask = valid_array & (weight_array > 0.0) & (status_array == MEAS_STATUS_NORMAL)
         flagged_unavailable = candidate_mask & unavailable_mask
@@ -8893,60 +8872,72 @@ class ACStateEstimator:
         if rows.size:
             own = plan["current_own"]
             other = plan["current_other"]
-            third = plan["current_third"]
             y_self = plan["current_y_self"]
             y_mutual = plan["current_y_mutual"]
-            y_third = plan["current_y_third"]
+            has_third = bool(plan.get("current_has_third", True))
+            inv_v_all = 1.0 / np.maximum(voltage, max(float(self.min_current_voltage), 1e-12))
             v_own = voltage_complex[own]
             v_other = voltage_complex[other]
-            v_third = voltage_complex[third]
-            exp_own = v_own / voltage[own]
-            exp_other = v_other / voltage[other]
-            exp_third = v_third / voltage[third]
-            current = y_self * v_own + y_mutual * v_other + y_third * v_third
+            exp_own = v_own * inv_v_all[own]
+            exp_other = v_other * inv_v_all[other]
+            current = y_self * v_own + y_mutual * v_other
+            if has_third:
+                third = plan["current_third"]
+                y_third = plan["current_y_third"]
+                v_third = voltage_complex[third]
+                exp_third = v_third * inv_v_all[third]
+                current = current + y_third * v_third
             current_abs = np.abs(current)
-            valid = current_abs > 1e-12
-            current_conj = np.conj(current)
-
-            def project(value: np.ndarray) -> np.ndarray:
-                out = np.zeros_like(current_abs, dtype=np.float64)
-                out[valid] = (current_conj[valid] * value[valid]).real / current_abs[valid]
-                return out
+            # 低电流光滑分母保护：在 |I| -> 0 锥尖附近避免硬阶跃截断与方向抖动，正常电流下相对误差 < 1e-8
+            smooth_denom = np.hypot(current_abs, 1e-7)
+            valid = current_abs > 1e-14
+            u_conj = np.zeros_like(current, dtype=np.complex128)
+            u_conj[valid] = np.conj(current[valid]) / smooth_denom[valid]
 
             dtheta_own = 1j * y_self * v_own
             dtheta_other = 1j * y_mutual * v_other
-            dtheta_third = 1j * y_third * v_third
             dvoltage_own = y_self * exp_own
             dvoltage_other = y_mutual * exp_other
-            dvoltage_third = y_third * exp_third
             own_angle_cols = plan["current_own_angle_cols"]
             other_angle_cols = plan["current_other_angle_cols"]
-            third_angle_cols = plan["current_third_angle_cols"]
             own_voltage_cols = plan["current_own_voltage_cols"]
             other_voltage_cols = plan["current_other_voltage_cols"]
-            third_voltage_cols = plan["current_third_voltage_cols"]
-            values = (
-                project(dtheta_own),
-                project(dtheta_other),
-                project(dtheta_third),
-                project(dvoltage_own),
-                project(dvoltage_other),
-                project(dvoltage_third),
-            )
-            if hasattr(H, "add_many"):
-                H.add_many(rows, own_angle_cols, values[0])
-                H.add_many(rows, other_angle_cols, values[1])
-                H.add_many(rows, third_angle_cols, values[2])
-                H.add_many(rows, own_voltage_cols, values[3])
-                H.add_many(rows, other_voltage_cols, values[4])
-                H.add_many(rows, third_voltage_cols, values[5])
+            v0 = (u_conj * dtheta_own).real
+            v1 = (u_conj * dtheta_other).real
+            v3 = (u_conj * dvoltage_own).real
+            v4 = (u_conj * dvoltage_other).real
+            if has_third:
+                dtheta_third = 1j * y_third * v_third
+                dvoltage_third = y_third * exp_third
+                third_angle_cols = plan["current_third_angle_cols"]
+                third_voltage_cols = plan["current_third_voltage_cols"]
+                v2 = (u_conj * dtheta_third).real
+                v5 = (u_conj * dvoltage_third).real
+                if hasattr(H, "add_many"):
+                    H.add_many(rows, own_angle_cols, v0)
+                    H.add_many(rows, other_angle_cols, v1)
+                    H.add_many(rows, third_angle_cols, v2)
+                    H.add_many(rows, own_voltage_cols, v3)
+                    H.add_many(rows, other_voltage_cols, v4)
+                    H.add_many(rows, third_voltage_cols, v5)
+                else:
+                    self._add_indexed_values(H, rows, own_angle_cols, v0)
+                    self._add_indexed_values(H, rows, other_angle_cols, v1)
+                    self._add_indexed_values(H, rows, third_angle_cols, v2)
+                    self._add_indexed_values(H, rows, own_voltage_cols, v3)
+                    self._add_indexed_values(H, rows, other_voltage_cols, v4)
+                    self._add_indexed_values(H, rows, third_voltage_cols, v5)
             else:
-                self._add_indexed_values(H, rows, own_angle_cols, values[0])
-                self._add_indexed_values(H, rows, other_angle_cols, values[1])
-                self._add_indexed_values(H, rows, third_angle_cols, values[2])
-                self._add_indexed_values(H, rows, own_voltage_cols, values[3])
-                self._add_indexed_values(H, rows, other_voltage_cols, values[4])
-                self._add_indexed_values(H, rows, third_voltage_cols, values[5])
+                if hasattr(H, "add_many"):
+                    H.add_many(rows, own_angle_cols, v0)
+                    H.add_many(rows, other_angle_cols, v1)
+                    H.add_many(rows, own_voltage_cols, v3)
+                    H.add_many(rows, other_voltage_cols, v4)
+                else:
+                    self._add_indexed_values(H, rows, own_angle_cols, v0)
+                    self._add_indexed_values(H, rows, other_angle_cols, v1)
+                    self._add_indexed_values(H, rows, own_voltage_cols, v3)
+                    self._add_indexed_values(H, rows, other_voltage_cols, v4)
 
         return plan["handled_mask"]
 
@@ -9117,18 +9108,19 @@ class ACStateEstimator:
                 q_i = q[i_mask]
                 vm_i = vm[i_mask]
                 s_abs = np.hypot(p_i, q_i)
-                valid = (s_abs > 1e-12) & (np.abs(vm_i) > self.min_current_voltage)
+                s_smooth = np.hypot(s_abs, 1e-7)
+                valid = (s_abs > 1e-14) & (np.abs(vm_i) > self.min_current_voltage)
                 self._add_indexed_values(
                     H,
                     i_rows,
                     self.base_load_p + i_idx,
-                    np.divide(p_i, s_abs * vm_i, out=np.zeros_like(p_i), where=valid),
+                    np.divide(p_i, s_smooth * vm_i, out=np.zeros_like(p_i), where=valid),
                 )
                 self._add_indexed_values(
                     H,
                     i_rows,
                     self.base_load_q + i_idx,
-                    np.divide(q_i, s_abs * vm_i, out=np.zeros_like(q_i), where=valid),
+                    np.divide(q_i, s_smooth * vm_i, out=np.zeros_like(q_i), where=valid),
                 )
                 self._add_indexed_values(
                     H,
@@ -9987,18 +9979,19 @@ class ACStateEstimator:
             p_i = p[i_mask]
             q_i = q[i_mask]
             s_abs = np.hypot(p_i, q_i)
-            valid = (np.abs(vm) > self.min_current_voltage) & (s_abs > 1e-12)
+            s_smooth = np.hypot(s_abs, 1e-7)
+            valid = (np.abs(vm) > self.min_current_voltage) & (s_abs > 1e-14)
             self._add_indexed_values(
                 H,
                 i_rows,
                 self.base_gen_p + i_idx,
-                np.divide(p_i, s_abs * vm, out=np.zeros_like(p_i), where=valid),
+                np.divide(p_i, s_smooth * vm, out=np.zeros_like(p_i), where=valid),
             )
             self._add_indexed_values(
                 H,
                 i_rows,
                 self.base_gen_q + i_idx,
-                np.divide(q_i, s_abs * vm, out=np.zeros_like(q_i), where=valid),
+                np.divide(q_i, s_smooth * vm, out=np.zeros_like(q_i), where=valid),
             )
             self._add_indexed_values(
                 H,
@@ -10332,6 +10325,290 @@ class ACStateEstimator:
         H = self.jacobian_sparse(x, measurements)
         return H.toarray() if hasattr(H, "toarray") else np.asarray(H, dtype=np.float64)
 
+    def _has_active_ac_current_measurements(self, measurement_plan_tables) -> bool:
+        """判断当前量测计划表中是否存在任意交流电流量测行。"""
+        vector_plans = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables)
+        bt_plan = vector_plans.get("branch_transformer")
+        if bt_plan is not None and bt_plan["current_rows"].size > 0:
+            return True
+        zc_plan = vector_plans.get("zero_current")
+        if zc_plan is not None and zc_plan["current_rows"].size > 0:
+            return True
+        simple_plan = vector_plans.get("simple")
+        if simple_plan is not None and simple_plan["load_rows"].size > 0:
+            if np.any(simple_plan["load_kind"] == MEAS_TYPE_I_LOAD):
+                return True
+        gen_plan = vector_plans.get("generator")
+        if gen_plan is not None and gen_plan["value_rows"].size > 0:
+            if np.any(gen_plan["value_kind"] == MEAS_TYPE_I_GEN):
+                return True
+        acac_plan = vector_plans.get("acac")
+        if acac_plan is not None and acac_plan["value_rows"].size > 0:
+            kind_ac = acac_plan["value_kind"]
+            if np.any((kind_ac == MEAS_TYPE_I_FROM) | (kind_ac == MEAS_TYPE_I_TO)):
+                return True
+        return False
+
+    def _perturbed_observability_probe_state(self, x: np.ndarray) -> np.ndarray:
+        """构造确定性微小非零探测点，打破平启动 |I|=0 / |S|=0 处的雅可比假性零行。"""
+        x_probe = np.asarray(x, dtype=np.float64).copy()
+        n_ang = int(self.n_angle)
+        if n_ang > 0:
+            idx_a = np.arange(1, n_ang + 1, dtype=np.float64)
+            delta_a = 1e-3 * np.sin(1.7 * idx_a + 0.5)
+            small_a = np.abs(x_probe[:n_ang]) < 1e-6
+            if np.any(small_a):
+                x_probe[:n_ang][small_a] += delta_a[small_a]
+        n_vol = int(self.n_voltage)
+        if n_vol > 0:
+            idx_v = np.arange(1, n_vol + 1, dtype=np.float64)
+            delta_v = 1e-3 * np.cos(1.3 * idx_v + 0.3)
+            x_probe[n_ang : self.base_switch_re] = np.clip(
+                x_probe[n_ang : self.base_switch_re] + delta_v,
+                max(float(self.voltage_floor), 0.2),
+                max(float(self.voltage_max), 1.5),
+            )
+        if int(self.n_switch_current) > 0:
+            re_s = x_probe[self.base_switch_re : self.base_switch_im]
+            im_s = x_probe[self.base_switch_im : self.base_gen_p]
+            zero_s = np.hypot(re_s, im_s) < 1e-6
+            if np.any(zero_s):
+                re_s[zero_s] = 1e-3
+                im_s[zero_s] = 5e-4
+        if int(self.n_generator_power) > 0:
+            gp = x_probe[self.base_gen_p : self.base_gen_q]
+            gq = x_probe[self.base_gen_q : self.base_load_p]
+            zero_g = np.hypot(gp, gq) < 1e-6
+            if np.any(zero_g):
+                gp[zero_g] = 1e-3
+                gq[zero_g] = 5e-4
+        if int(self.n_load_power) > 0:
+            lp = x_probe[self.base_load_p : self.base_load_q]
+            lq = x_probe[self.base_load_q : self.base_shunt_q]
+            zero_l = np.hypot(lp, lq) < 1e-6
+            if np.any(zero_l):
+                lp[zero_l] = 1e-3
+                lq[zero_l] = 5e-4
+        if int(self.n_acac_power) > 0:
+            for base_p, base_q in (
+                (self.base_acac_p_from, self.base_acac_q_from),
+                (self.base_acac_p_to, self.base_acac_q_to),
+            ):
+                n_ac = int(self.n_acac_power)
+                ap = x_probe[base_p : base_p + n_ac]
+                aq = x_probe[base_q : base_q + n_ac]
+                zero_ac = np.hypot(ap, aq) < 1e-6
+                if np.any(zero_ac):
+                    ap[zero_ac] = 1e-3
+                    aq[zero_ac] = 5e-4
+        return x_probe
+
+    def _extract_ac_current_curvature_specs(
+        self,
+        measurement_plan_tables,
+        *,
+        row_map: Optional[np.ndarray] = None,
+    ) -> Dict[str, object]:
+        """预提取全部交流电流幅值测点元数据，供负残差锥尖二阶半正定曲率修正复用。"""
+        vector_plans = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables)
+        rm = None if row_map is None else np.asarray(row_map, dtype=np.int64)
+
+        def map_rows(local_rows: np.ndarray) -> np.ndarray:
+            arr = np.asarray(local_rows, dtype=np.int64)
+            return arr if rm is None else rm[arr]
+
+        sw_spec = None
+        if int(getattr(self, "n_switch_current", 0)) > 0:
+            zc_plan = vector_plans.get("zero_current")
+            if zc_plan is not None and zc_plan["current_rows"].size > 0:
+                sw_cidx = np.asarray(zc_plan["current_idx"], dtype=np.int64)
+                sw_spec = (
+                    map_rows(zc_plan["current_rows"]),
+                    int(self.base_switch_re) + sw_cidx,
+                    int(self.base_switch_im) + sw_cidx,
+                )
+
+        bt_spec = None
+        bt_plan = vector_plans.get("branch_transformer")
+        if bt_plan is not None and bt_plan["current_rows"].size > 0:
+            bt_spec = {
+                "rows": map_rows(bt_plan["current_rows"]),
+                "own": bt_plan["current_own"],
+                "other": bt_plan["current_other"],
+                "third": bt_plan["current_third"],
+                "y_self": bt_plan["current_y_self"],
+                "y_mutual": bt_plan["current_y_mutual"],
+                "y_third": bt_plan["current_y_third"],
+                "own_angle_cols": bt_plan["current_own_angle_cols"],
+                "other_angle_cols": bt_plan["current_other_angle_cols"],
+                "third_angle_cols": bt_plan["current_third_angle_cols"],
+                "own_voltage_cols": bt_plan["current_own_voltage_cols"],
+                "other_voltage_cols": bt_plan["current_other_voltage_cols"],
+                "third_voltage_cols": bt_plan["current_third_voltage_cols"],
+                "has_third": bool(bt_plan.get("current_has_third", True)),
+            }
+
+        pq_rows_parts = []
+        pq_col_p_parts = []
+        pq_col_q_parts = []
+        pq_node_pos_parts = []
+
+        simple_plan = vector_plans.get("simple")
+        if simple_plan is not None and simple_plan["load_rows"].size > 0:
+            i_load_mask = simple_plan["load_kind"] == MEAS_TYPE_I_LOAD
+            if np.any(i_load_mask):
+                l_idx = np.asarray(simple_plan["load_index"][i_load_mask], dtype=np.int64)
+                pq_rows_parts.append(map_rows(simple_plan["load_rows"][i_load_mask]))
+                pq_col_p_parts.append(int(self.base_load_p) + l_idx)
+                pq_col_q_parts.append(int(self.base_load_q) + l_idx)
+                pq_node_pos_parts.append(np.asarray(simple_plan["load_pos"][i_load_mask], dtype=np.int64))
+
+        gen_plan = vector_plans.get("generator")
+        if gen_plan is not None and gen_plan["value_rows"].size > 0:
+            i_gen_mask = gen_plan["value_kind"] == MEAS_TYPE_I_GEN
+            if np.any(i_gen_mask):
+                g_idx = np.asarray(gen_plan["value_index"][i_gen_mask], dtype=np.int64)
+                pq_rows_parts.append(map_rows(gen_plan["value_rows"][i_gen_mask]))
+                pq_col_p_parts.append(int(self.base_gen_p) + g_idx)
+                pq_col_q_parts.append(int(self.base_gen_q) + g_idx)
+                pq_node_pos_parts.append(np.asarray(gen_plan["value_pos"][i_gen_mask], dtype=np.int64))
+
+        acac_plan = vector_plans.get("acac")
+        if acac_plan is not None and acac_plan["value_rows"].size > 0:
+            kind_ac = acac_plan["value_kind"]
+            for mcode, pos_key, bp, bq in (
+                (MEAS_TYPE_I_FROM, "from_pos", self.base_acac_p_from, self.base_acac_q_from),
+                (MEAS_TYPE_I_TO, "to_pos", self.base_acac_p_to, self.base_acac_q_to),
+            ):
+                m_ac = kind_ac == mcode
+                if np.any(m_ac):
+                    a_idx = np.asarray(acac_plan["value_index"][m_ac], dtype=np.int64)
+                    pq_rows_parts.append(map_rows(acac_plan["value_rows"][m_ac]))
+                    pq_col_p_parts.append(int(bp) + a_idx)
+                    pq_col_q_parts.append(int(bq) + a_idx)
+                    pq_node_pos_parts.append(np.asarray(acac_plan[pos_key][m_ac], dtype=np.int64))
+
+        pq_spec = None
+        if pq_rows_parts:
+            pq_spec = (
+                np.concatenate(pq_rows_parts),
+                np.concatenate(pq_col_p_parts),
+                np.concatenate(pq_col_q_parts),
+                np.concatenate(pq_node_pos_parts),
+            )
+
+        return {
+            "switch": sw_spec,
+            "branch": bt_spec,
+            "pq_current": pq_spec,
+            "has_any": bool(sw_spec is not None or bt_spec is not None or pq_spec is not None),
+        }
+
+    def _build_ac_current_curvature_matrix(
+        self,
+        specs: Dict[str, object],
+        state_vec: np.ndarray,
+        residual: np.ndarray,
+        weight: np.ndarray,
+        *,
+        n_state: Optional[int] = None,
+        include_regular_ac_curv: bool = True,
+    ):
+        """统一构造交流全系电流幅值测点（零阻/支路/两绕组/三绕组/负荷/发电机/ACAC）的精确秩 1 半正定二阶曲率列。"""
+        if not specs or not specs.get("has_any", False):
+            return None, False
+        target_n_state = int(self.n_state if n_state is None else n_state)
+        ac_x = state_vec[: self.n_state] if int(state_vec.size) > int(self.n_state) else state_vec
+        parts = []
+        sw_spec = specs.get("switch")
+        if sw_spec is not None:
+            sw_rows, col_re, col_im = sw_spec
+            V_sw, has_sw = build_switch_current_curvature_columns(
+                target_n_state,
+                sw_rows,
+                col_re,
+                col_im,
+                state_vec,
+                residual,
+                weight,
+            )
+            if has_sw and V_sw is not None:
+                parts.append(V_sw)
+
+        # 两级无量纲锥尖门控：前 3 步无回溯/阻尼时仅拦截极端高权强锥尖（rho>=0.85 且 curv>10），
+        # 既保证极端锥尖首步不飞出真极小盆地，又在无噪/正常大网平启动中实现零冗余符号重分解。
+        reg_min_rel = 0.50 if include_regular_ac_curv else 0.85
+        reg_min_curv = 1e-2 if include_regular_ac_curv else 10.0
+        reg_light_gate = 0.05 if include_regular_ac_curv else 0.0
+        bt_spec = specs.get("branch")
+        pq_spec = specs.get("pq_current")
+        theta_c = None
+        voltage_c = None
+        v_complex_c = None
+
+        if bt_spec is not None:
+            # 快速预检：无活跃负残差时零开销跳过复电压展开
+            bt_rows = bt_spec["rows"]
+            if np.any((weight[bt_rows] > 0.0) & (residual[bt_rows] < 0.0)):
+                theta_c, voltage_c = self._unpack_state(ac_x)
+                v_complex_c = self._complex_voltage(theta_c, voltage_c)
+                V_bt, has_bt = build_ac_branch_current_curvature_columns(
+                    target_n_state,
+                    bt_rows,
+                    bt_spec["own"],
+                    bt_spec["other"],
+                    bt_spec["third"],
+                    bt_spec["y_self"],
+                    bt_spec["y_mutual"],
+                    bt_spec["y_third"],
+                    bt_spec["own_angle_cols"],
+                    bt_spec["other_angle_cols"],
+                    bt_spec["third_angle_cols"],
+                    bt_spec["own_voltage_cols"],
+                    bt_spec["other_voltage_cols"],
+                    bt_spec["third_voltage_cols"],
+                    bt_spec["has_third"],
+                    voltage_c,
+                    v_complex_c,
+                    residual,
+                    weight,
+                    min_v=float(self.min_current_voltage),
+                    min_curv=reg_min_curv,
+                    min_rel_neg=reg_min_rel,
+                    light_i_gate=reg_light_gate,
+                )
+                if has_bt and V_bt is not None:
+                    parts.append(V_bt)
+
+        if pq_spec is not None:
+            pq_rows, col_p, col_q, node_pos = pq_spec
+            if np.any((weight[pq_rows] > 0.0) & (residual[pq_rows] < 0.0)):
+                if voltage_c is None:
+                    _th_c, voltage_c = self._unpack_state(ac_x)
+                V_pq, has_pq = build_converter_current_curvature_columns(
+                    target_n_state,
+                    pq_rows,
+                    col_p,
+                    col_q,
+                    voltage_c[node_pos],
+                    ac_x[col_p],
+                    ac_x[col_q],
+                    residual,
+                    weight,
+                    min_v=float(self.min_current_voltage),
+                    min_curv=reg_min_curv,
+                    min_rel_neg=reg_min_rel,
+                    light_i_gate=reg_light_gate,
+                )
+                if has_pq and V_pq is not None:
+                    parts.append(V_pq)
+
+        if not parts:
+            return None, False
+        if len(parts) == 1:
+            return parts[0], True
+        return sp_hstack(parts, format="csc"), True
+
     def observability_analysis(
         self,
         x: Optional[np.ndarray] = None,
@@ -10360,7 +10637,9 @@ class ACStateEstimator:
             and normal_matrix is None
             and normal_factor_diag is None
         )
+        external_H = H is not None
         x = self.initial_state() if x is None else x
+        cache_x = x
         measurement_plan_tables = self._measurement_plan_tables_for(measurements)
         H = self.jacobian_sparse(x, measurement_plan_tables) if H is None else H
         measurement_count = self._measurement_count(measurement_plan_tables)
@@ -10374,6 +10653,19 @@ class ACStateEstimator:
             and int(H.shape[0]) >= int(self.n_state)
         ):
             structural_rank = sparse_structural_rank(H)
+            # 平启动 |I|=0 / |S|=0 导致交流电流量测雅可比假性零行时，用确定性微小非零探测点复核结构秩
+            if (
+                structural_rank < self.n_state
+                and not external_H
+                and self._has_active_ac_current_measurements(measurement_plan_tables)
+            ):
+                x_probe = self._perturbed_observability_probe_state(x)
+                H_probe = self.jacobian_sparse(x_probe, measurement_plan_tables)
+                probe_rank = sparse_structural_rank(H_probe) if issparse(H_probe) else 0
+                if probe_rank > structural_rank:
+                    H = H_probe
+                    cache_x = x_probe
+                    structural_rank = probe_rank
             if structural_rank == self.n_state:
                 unanchored_angles = unanchored_angle_state_indices(H, self.angle_col[self.angle_col >= 0])
                 if not unanchored_angles:
@@ -10388,7 +10680,7 @@ class ACStateEstimator:
                     )
                     if default_active_request:
                         self._initial_observability_cache = result
-                    self._cache_observability_matrix(result, x, measurement_plan_tables, H)
+                    self._cache_observability_matrix(result, cache_x, measurement_plan_tables, H)
                     return result
 
         rank, deficiency, s, weak_states = observability_rank_details(
@@ -10412,7 +10704,7 @@ class ACStateEstimator:
         )
         if default_active_request:
             self._initial_observability_cache = result
-        self._cache_observability_matrix(result, x, measurement_plan_tables, H)
+        self._cache_observability_matrix(result, cache_x, measurement_plan_tables, H)
         return result
 
     def _has_structural_observability_certificate(self, H) -> bool:
@@ -10603,17 +10895,23 @@ class ACStateEstimator:
         a_min_bound = float(self.angle_min_rad)
         a_max_bound = float(self.angle_max_rad)
 
-        # 预提取零阻抗支路/断路器电流幅值测点，供负残差锥尖附近精确秩 1 半正定二阶曲率修正使用
-        sw_curv_rows = np.asarray([], dtype=np.int64)
-        sw_curv_col_re = np.asarray([], dtype=np.int64)
-        sw_curv_col_im = np.asarray([], dtype=np.int64)
-        if int(getattr(self, "n_switch_current", 0)) > 0:
-            zc_plan = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables).get("zero_current")
-            if zc_plan is not None and zc_plan["current_rows"].size > 0:
-                sw_curv_rows = np.asarray(zc_plan["current_rows"], dtype=np.int64)
-                sw_cidx = np.asarray(zc_plan["current_idx"], dtype=np.int64)
-                sw_curv_col_re = int(self.base_switch_re) + sw_cidx
-                sw_curv_col_im = int(self.base_switch_im) + sw_cidx
+        # 预提取全部交流电流幅值测点（零阻/支路/两绕组/三绕组/负荷/发电机/ACAC），供负残差锥尖二阶半正定曲率修正复用
+        ac_curv_specs = self._extract_ac_current_curvature_specs(measurement_plan_tables)
+        has_ac_curv_specs = bool(ac_curv_specs.get("has_any", False))
+        # 若平启动点因 |I|=0 / |S|=0 导致某些状态列在 H(x) 中全零覆盖缺失，自动施加确定性微小对称破缺以离开鞍点
+        if has_ac_curv_specs and cached_initial_H is None and x0 is None:
+            H_init_chk = self.jacobian_sparse(x, measurement_plan_tables)
+            if issparse(H_init_chk) and int(H_init_chk.shape[0]) == n_meas:
+                act_w_m = weight > 0.0
+                col_deg = compute_active_column_degrees(H_init_chk, act_w_m, weight)
+                if col_deg is not None and np.any(col_deg == 0):
+                    x_brk = self._perturbed_observability_probe_state(x)
+                    H_brk = self.jacobian_sparse(x_brk, measurement_plan_tables)
+                    if issparse(H_brk):
+                        col_deg_brk = compute_active_column_degrees(H_brk, act_w_m, weight)
+                        if col_deg_brk is not None and int(np.count_nonzero(col_deg_brk > 0)) > int(np.count_nonzero(col_deg > 0)):
+                            x = x_brk
+                            cached_initial_H = H_brk
 
         def _dx_needs_lm_guard(dx_vec: np.ndarray, *, strict_step: bool = True) -> bool:
             """判断无阻尼步是否非有限或幅值剧烈过冲；健康幅值的贴墙跨界交由线搜索与活跃集投影处理。"""
@@ -11076,21 +11374,27 @@ class ACStateEstimator:
                 start = time.perf_counter() if self.profile_enabled else None
                 cur_rhs_inf = float(np.max(np.abs(rhs))) if rhs.size else 0.0
                 step_damping = float(force_lm_damping)
+                # 常规交流支路/变压器/发荷电流曲率按需唤醒：前 3 步无回溯/阻尼时保持主求解器固定符号模式零重分解
+                allow_reg_ac_curv = (
+                    iteration >= 4
+                    or step_damping > 0.0
+                    or backtrack_streak > 0
+                    or micro_step_streak > 0
+                    or fullstep_osc_streak > 0
+                )
                 pinned_cols = detect_active_box_pinned_cols(
                     x, rhs, v_cols_box, v_min_bound, v_max_bound, margin=1e-4
                 )
                 if pinned_cols.size > 0:
                     solve_operand = normal_operand
                     solve_gain = gain
-                    if sw_curv_rows.size > 0:
-                        V_curv, has_sw_curv = build_switch_current_curvature_columns(
-                            self.n_state,
-                            sw_curv_rows,
-                            sw_curv_col_re,
-                            sw_curv_col_im,
+                    if has_ac_curv_specs:
+                        V_curv, has_sw_curv = self._build_ac_current_curvature_matrix(
+                            ac_curv_specs,
                             x,
                             residual,
                             weight,
+                            include_regular_ac_curv=allow_reg_ac_curv,
                         )
                         if has_sw_curv and V_curv is not None:
                             if solve_operand is not None:
@@ -11146,15 +11450,13 @@ class ACStateEstimator:
                 if not used_box_pin_step:
                     if normal_operand is not None and aat_solver is not None:
                         solve_operand = normal_operand
-                        if sw_curv_rows.size > 0:
-                            V_curv, has_sw_curv = build_switch_current_curvature_columns(
-                                self.n_state,
-                                sw_curv_rows,
-                                sw_curv_col_re,
-                                sw_curv_col_im,
+                        if has_ac_curv_specs:
+                            V_curv, has_sw_curv = self._build_ac_current_curvature_matrix(
+                                ac_curv_specs,
                                 x,
                                 residual,
                                 weight,
+                                include_regular_ac_curv=allow_reg_ac_curv,
                             )
                             if has_sw_curv and V_curv is not None:
                                 solve_operand = sp_hstack([normal_operand, V_curv], format="csc")
@@ -11196,15 +11498,13 @@ class ACStateEstimator:
                                         break
                     else:
                         solve_gain = gain
-                        if sw_curv_rows.size > 0 and solve_gain is not None:
-                            V_curv, has_sw_curv = build_switch_current_curvature_columns(
-                                self.n_state,
-                                sw_curv_rows,
-                                sw_curv_col_re,
-                                sw_curv_col_im,
+                        if has_ac_curv_specs and solve_gain is not None:
+                            V_curv, has_sw_curv = self._build_ac_current_curvature_matrix(
+                                ac_curv_specs,
                                 x,
                                 residual,
                                 weight,
+                                include_regular_ac_curv=allow_reg_ac_curv,
                             )
                             if has_sw_curv and V_curv is not None:
                                 curv_term = V_curv @ V_curv.T
@@ -12673,27 +12973,33 @@ class ACStateEstimator:
             & elig_m
         )
         ac_rate_rows = np.flatnonzero(
-            np.isin(
-                dt_env,
+            (
                 (
-                    int(DEVICE_TYPE_ACBranch),
-                    int(DEVICE_TYPE_ACTransformer),
-                    int(DEVICE_TYPE_ACThreeWindingTransformer),
-                ),
-            )
-            & np.isin(
-                mt_env,
-                (
-                    int(MEAS_TYPE_P_FROM),
-                    int(MEAS_TYPE_P_TO),
-                    int(MEAS_TYPE_P_THIRD),
-                    int(MEAS_TYPE_Q_FROM),
-                    int(MEAS_TYPE_Q_TO),
-                    int(MEAS_TYPE_Q_THIRD),
-                    int(MEAS_TYPE_I_FROM),
-                    int(MEAS_TYPE_I_TO),
-                    int(MEAS_TYPE_I_THIRD),
-                ),
+                    np.isin(
+                        dt_env,
+                        (
+                            int(DEVICE_TYPE_ACBranch),
+                            int(DEVICE_TYPE_ACTransformer),
+                            int(DEVICE_TYPE_ACThreeWindingTransformer),
+                        ),
+                    )
+                    & np.isin(
+                        mt_env,
+                        (
+                            int(MEAS_TYPE_P_FROM),
+                            int(MEAS_TYPE_P_TO),
+                            int(MEAS_TYPE_P_THIRD),
+                            int(MEAS_TYPE_Q_FROM),
+                            int(MEAS_TYPE_Q_TO),
+                            int(MEAS_TYPE_Q_THIRD),
+                            int(MEAS_TYPE_I_FROM),
+                            int(MEAS_TYPE_I_TO),
+                            int(MEAS_TYPE_I_THIRD),
+                        ),
+                    )
+                )
+                | ((dt_env == int(DEVICE_TYPE_ACLoad)) & (mt_env == int(MEAS_TYPE_I_LOAD)))
+                | ((dt_env == int(DEVICE_TYPE_ACGenerator)) & (mt_env == int(MEAS_TYPE_I_GEN)))
             )
             & (weights > 0.0)
             & elig_m

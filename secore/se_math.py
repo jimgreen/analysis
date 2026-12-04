@@ -8903,14 +8903,17 @@ def build_converter_current_curvature_columns(
     *,
     min_v: float = 1e-4,
     min_curv: float = 1e-2,
+    curv_eps: float = 1e-4,
+    min_rel_neg: float = 0.50,
+    light_i_gate: float = 0.05,
 ) -> Tuple[Optional[SP_CSC_MATRIX], bool]:
-    """为交直流换流器交流电流幅值量测 I_AC = hypot(P_AC, Q_AC) / V_AC 的负残差测点构造精确秩 1 半正定二阶曲率列矩阵。
+    """为交流功率-电流幅值量测 I = hypot(P, Q) / V（含 DCACConverter/ACACConverter/ACLoad/ACGenerator）的负残差测点构造精确秩 1 半正定二阶曲率列矩阵。
 
-    当残差 r = z - I_AC < 0 且 S = hypot(P_AC, Q_AC) > 0 时，目标函数关于 (P_AC, Q_AC) 的精确二阶海森修正项为：
-        -w * r * nabla^2_{(P,Q)} I_AC = (w * (-r) / (V_AC * S)) * t * t^T >= 0,
-    其中切向单位向量 t = (-Q_AC / S, P_AC / S)^T。
-    当 P_AC 或 Q_AC 过零且对应无功/有功直测权重远低于电流权重时，Gauss-Newton 一阶近似在正交方向缺失该曲率项
-    会导致数百~数千倍切向过冲与微步锁死；追加该稀疏秩 1 列后可直接恢复精确二阶牛顿收敛。
+    当残差 r = z - I < 0 且 S = hypot(P, Q) > 0 时，目标函数关于 (P, Q) 的精确二阶海森修正项为：
+        -w * r * nabla^2_{(P,Q)} I = (w * (-r) / (V * S)) * t * t^T >= 0,
+    其中切向单位向量 t = (-Q / S, P / S)^T；并在 S < curv_eps 极轻载锥尖采用下界保护防止海森病态。
+    通过无量纲负残差曲率比 rho = (-r) / I_est 门控（常规仅在 rho >= min_rel_neg 或轻载 I_est < light_i_gate
+    且 rho >= 0.5 * min_rel_neg 的真实锥尖/强负残差矛盾区触发），避免在普通带噪稳态区无谓破坏固定稀疏模式与加速步。
     """
     k = int(conv_rows.size)
     if k <= 0 or n_state <= 0:
@@ -8926,17 +8929,39 @@ def build_converter_current_curvature_columns(
     active = neg_mask & (v_abs > float(min_v)) & (s_mag > 1e-12) & has_col
     if not np.any(active):
         return None, False
-    curv = np.zeros(k, dtype=np.float64)
-    curv[active] = (w_s[active] * (-r_s[active])) / (v_abs[active] * s_mag[active])
-    sig_mask = curv > float(min_curv)
-    if not np.any(sig_mask):
+    # 无量纲锥尖曲率比 rho = (-r) / I_est：区分真实锥尖/强矛盾 vs 普通小噪
+    i_est_act = s_mag[active] / v_abs[active]
+    rho_act = (-r_s[active]) / np.maximum(i_est_act, 1e-12)
+    rel_gate = max(float(min_rel_neg), 0.0)
+    cone_act = (rho_act >= rel_gate) | ((i_est_act < float(light_i_gate)) & (rho_act >= 0.5 * rel_gate))
+    if not np.any(cone_act):
         return None, False
-    sel = np.flatnonzero(sig_mask)
-    amp_sel = np.sqrt(curv[sel]) / s_mag[sel]
+    act_idx = np.flatnonzero(active)[cone_act]
+    eps_c = max(float(curv_eps), 1e-12)
+    curv_act = (w_s[act_idx] * (-r_s[act_idx])) / (v_abs[act_idx] * np.maximum(s_mag[act_idx], eps_c))
+    sig_local = np.flatnonzero(curv_act > float(min_curv))
+    if sig_local.size <= 0:
+        return None, False
+    sel = act_idx[sig_local]
+    amp_sel = np.sqrt(curv_act[sig_local]) / s_mag[sel]
     vp_sel = -amp_sel * q_ac[sel]
     vq_sel = amp_sel * p_ac[sel]
-    cp_sel = col_p[sel]
-    cq_sel = col_q[sel]
+    cp_sel = col_p[sel].astype(np.int32, copy=False)
+    cq_sel = col_q[sel].astype(np.int32, copy=False)
+
+    # 全向量化构建 CSC（每列 1~2 个非零元且行号严格升序）
+    both_valid = (cp_sel >= 0) & (cq_sel >= 0) & (cp_sel != cq_sel)
+    if np.all(both_valid):
+        n_sel = int(sel.size)
+        swap = cp_sel > cq_sel
+        indices = np.empty(2 * n_sel, dtype=np.int32)
+        indices[0::2] = np.where(swap, cq_sel, cp_sel)
+        indices[1::2] = np.where(swap, cp_sel, cq_sel)
+        data = np.empty(2 * n_sel, dtype=np.float64)
+        data[0::2] = np.where(swap, vq_sel, vp_sel)
+        data[1::2] = np.where(swap, vp_sel, vq_sel)
+        indptr = np.arange(0, 2 * n_sel + 1, 2, dtype=np.int32)
+        return SP_CSC_MATRIX((data, indices, indptr), shape=(int(n_state), n_sel)), True
 
     indices_list: List[int] = []
     data_list: List[float] = []
@@ -8973,6 +8998,139 @@ def build_converter_current_curvature_columns(
         ),
         True,
     )
+
+
+def build_ac_branch_current_curvature_columns(
+    n_state: int,
+    cur_rows: np.ndarray,
+    own: np.ndarray,
+    other: np.ndarray,
+    third: np.ndarray,
+    y_self: np.ndarray,
+    y_mutual: np.ndarray,
+    y_third: np.ndarray,
+    own_angle_cols: np.ndarray,
+    other_angle_cols: np.ndarray,
+    third_angle_cols: np.ndarray,
+    own_voltage_cols: np.ndarray,
+    other_voltage_cols: np.ndarray,
+    third_voltage_cols: np.ndarray,
+    has_third: bool,
+    voltage: np.ndarray,
+    voltage_complex: np.ndarray,
+    residual: np.ndarray,
+    weight: np.ndarray,
+    *,
+    min_v: float = 1e-4,
+    min_curv: float = 1e-2,
+    curv_eps: float = 1e-4,
+    min_rel_neg: float = 0.50,
+    light_i_gate: float = 0.05,
+) -> Tuple[Optional[SP_CSC_MATRIX], bool]:
+    """为 ACBranch/ACTransformer/ACThreeWindingTransformer 电流幅值量测负残差测点构造精确秩 1 半正定二阶曲率列矩阵。
+
+    对复电流 I(x) = Y_self V_own + Y_mutual V_other + Y_third V_third 及无符号有效值 h(x) = |I(x)|，
+    当残差 r = z - |I| < 0 且 |I| > 0 时，范数锥面产生的精确半正定二阶海森修正项为：
+        -w * r * J_I^T (nabla^2 |I|) J_I = (w * (-r) / max(|I|, curv_eps)) * g_t * g_t^T >= 0,
+    其中切向导数向量 g_t = Im((conj(I) / |I|) * dI/dx) 的稀疏模式与一阶雅可比行完全一致（仅 2~6 个非零元）。
+    通过无量纲锥尖曲率比 rho = (-r) / |I| 门控（仅在 rho >= min_rel_neg 或轻载 |I| < light_i_gate
+    且 rho >= 0.5 * min_rel_neg 时触发）并采用全向量化稀疏构造，既在普通带噪区零开销保持固定符号模式，
+    又在轻载或强负残差锥尖附近彻底消除 Gauss-Newton 切向过冲振荡。
+    """
+    k = int(cur_rows.size)
+    if k <= 0 or n_state <= 0:
+        return None, False
+    w_s = weight[cur_rows]
+    r_s = residual[cur_rows]
+    neg_mask = (w_s > 0.0) & (r_s < 0.0)
+    if not np.any(neg_mask):
+        return None, False
+    neg_idx = np.flatnonzero(neg_mask)
+    own_s = own[neg_idx]
+    other_s = other[neg_idx]
+    ys_s = y_self[neg_idx]
+    ym_s = y_mutual[neg_idx]
+    v_own = voltage_complex[own_s]
+    v_other = voltage_complex[other_s]
+    current = ys_s * v_own + ym_s * v_other
+    if has_third:
+        third_s = third[neg_idx]
+        yt_s = y_third[neg_idx]
+        v_third = voltage_complex[third_s]
+        current = current + yt_s * v_third
+    i_abs = np.abs(current)
+    active = i_abs > 1e-12
+    if not np.any(active):
+        return None, False
+    # 无量纲锥尖曲率比门控：仅在真实锥尖或强负残差矛盾区激活
+    rel_gate = max(float(min_rel_neg), 0.0)
+    rho = np.zeros(neg_idx.size, dtype=np.float64)
+    rho[active] = (-r_s[neg_idx[active]]) / i_abs[active]
+    cone_mask = active & ((rho >= rel_gate) | ((i_abs < float(light_i_gate)) & (rho >= 0.5 * rel_gate)))
+    if not np.any(cone_mask):
+        return None, False
+    eps_c = max(float(curv_eps), 1e-12)
+    curv = np.zeros(neg_idx.size, dtype=np.float64)
+    curv[cone_mask] = (w_s[neg_idx[cone_mask]] * (-r_s[neg_idx[cone_mask]])) / np.maximum(i_abs[cone_mask], eps_c)
+    sig_local = np.flatnonzero(curv > float(min_curv))
+    if sig_local.size <= 0:
+        return None, False
+
+    sel = neg_idx[sig_local]
+    u_conj = np.conj(current[sig_local]) / i_abs[sig_local]
+    amp = np.sqrt(curv[sig_local])
+    scale_u = amp * u_conj
+
+    inv_v = 1.0 / np.maximum(voltage, max(float(min_v), 1e-12))
+    own_sel = own[sel]
+    other_sel = other[sel]
+    v_own_sel = voltage_complex[own_sel]
+    v_other_sel = voltage_complex[other_sel]
+    ys_sel = y_self[sel]
+    ym_sel = y_mutual[sel]
+    exp_own_sel = v_own_sel * inv_v[own_sel]
+    exp_other_sel = v_other_sel * inv_v[other_sel]
+
+    gt_th_own = (scale_u * ys_sel * v_own_sel).real
+    gt_th_other = (scale_u * ym_sel * v_other_sel).real
+    gt_v_own = (scale_u * ys_sel * exp_own_sel).imag
+    gt_v_other = (scale_u * ym_sel * exp_other_sel).imag
+
+    c_th_own = own_angle_cols[sel]
+    c_th_other = other_angle_cols[sel]
+    c_v_own = own_voltage_cols[sel]
+    c_v_other = other_voltage_cols[sel]
+
+    m_sel = int(sel.size)
+    col_ids_base = np.arange(m_sel, dtype=np.int32)
+    if has_third:
+        third_sel = third[sel]
+        yt_sel = y_third[sel]
+        v_third_sel = voltage_complex[third_sel]
+        exp_third_sel = v_third_sel * inv_v[third_sel]
+        gt_th_third = (scale_u * yt_sel * v_third_sel).real
+        gt_v_third = (scale_u * yt_sel * exp_third_sel).imag
+        c_th_third = third_angle_cols[sel]
+        c_v_third = third_voltage_cols[sel]
+        row_stack = np.concatenate((c_th_own, c_th_other, c_th_third, c_v_own, c_v_other, c_v_third)).astype(np.int32, copy=False)
+        val_stack = np.concatenate((gt_th_own, gt_th_other, gt_th_third, gt_v_own, gt_v_other, gt_v_third))
+        col_stack = np.tile(col_ids_base, 6)
+    else:
+        row_stack = np.concatenate((c_th_own, c_th_other, c_v_own, c_v_other)).astype(np.int32, copy=False)
+        val_stack = np.concatenate((gt_th_own, gt_th_other, gt_v_own, gt_v_other))
+        col_stack = np.tile(col_ids_base, 4)
+
+    keep = (row_stack >= 0) & (val_stack != 0.0)
+    if not np.any(keep):
+        return None, False
+    V_mat = SP_CSC_MATRIX(
+        (val_stack[keep], (row_stack[keep], col_stack[keep])),
+        shape=(int(n_state), m_sel),
+    )
+    V_mat.sum_duplicates()
+    if V_mat.nnz <= 0:
+        return None, False
+    return V_mat, True
 
 
 def detect_active_box_pinned_cols(
