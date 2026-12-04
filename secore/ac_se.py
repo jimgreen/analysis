@@ -128,6 +128,12 @@ from model.meas_model import (
     print_iteration as _print_iteration,
     print_iteration_header as _print_iteration_header,
 )
+from secore.se_bdr_engine import (
+    collect_kkt_boundary_certificate_candidates,
+    compute_electric_fast_row_thresholds,
+    run_initial_robust_warmup_stage,
+    run_post_bdr_re_inclusion_stage,
+)
 from secore.se_math import (
     AndersonAccelerator,
     NielsenTrustRegionController,
@@ -193,6 +199,11 @@ from secore.se_math import (
     unanchored_angle_state_indices,
     unanchored_voltage_island_state_indices,
     unmask_pseudo_paired_gross_errors,
+)
+from secore.se_wls_solver import (
+    solve_aat_with_lm_guard,
+    solve_box_pinned_with_lm_guard,
+    try_anderson_extrapolation_step,
 )
 try:
     from secore.native_kernels import (
@@ -11582,45 +11593,18 @@ class ACStateEstimator:
                                 curv_term = V_curv @ V_curv.T
                                 solve_gain = (solve_gain + curv_term).tocsc() if issparse(solve_gain) else (solve_gain + curv_term.toarray())
                             used_sw_curv = True
-                    dx_pin, pin_ok = solve_box_pinned_normal_equations(
+                    dx_pin, pin_ok, step_damping, _used_pin_lm = solve_box_pinned_with_lm_guard(
                         solve_operand,
                         solve_gain,
                         rhs,
                         pinned_cols,
-                        damping=step_damping,
-                        solver_cache=box_pin_cache,
+                        step_damping=step_damping,
+                        box_pin_cache=box_pin_cache,
+                        needs_lm_guard_fn=_dx_needs_lm_guard,
+                        lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                     )
-                    if pin_ok and step_damping == 0.0 and _dx_needs_lm_guard(dx_pin, strict_step=True):
-                        for beta_try in tr_ctrl.lm_guard_damping_ladder():
-                            dx_lm, lm_ok = solve_box_pinned_normal_equations(
-                                solve_operand,
-                                solve_gain,
-                                rhs,
-                                pinned_cols,
-                                damping=beta_try,
-                                solver_cache=box_pin_cache,
-                            )
-                            if lm_ok:
-                                dx_pin = dx_lm
-                                step_damping = beta_try
-                                used_lm_guard_step = True
-                                if not _dx_needs_lm_guard(dx_pin, strict_step=False):
-                                    break
-                    if not pin_ok:
-                        for beta_try in (1e-2, 1e-1, 1.0, 10.0):
-                            dx_lm, lm_ok = solve_box_pinned_normal_equations(
-                                solve_operand,
-                                solve_gain,
-                                rhs,
-                                pinned_cols,
-                                damping=beta_try,
-                                solver_cache=box_pin_cache,
-                            )
-                            if lm_ok:
-                                dx_pin = dx_lm
-                                pin_ok = True
-                                step_damping = beta_try
-                                break
+                    if _used_pin_lm:
+                        used_lm_guard_step = True
                     if pin_ok:
                         dx = dx_pin
                         used_box_pin_step = True
@@ -11640,54 +11624,26 @@ class ACStateEstimator:
                             if has_sw_curv and V_curv is not None:
                                 solve_operand = sp_hstack([normal_operand, V_curv], format="csc")
                                 used_sw_curv = True
-                        use_fast_lm_handoff = step_damping == 0.0 and self.n_state >= 500
                         eff_aat_solver = aat_solver
                         if used_sw_curv:
                             if curv_aat_solver is None:
                                 curv_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
                             eff_aat_solver = curv_aat_solver
-                        eff_cm_ac = ac_constraint_col_mask
-                        if eff_cm_ac is not None and int(solve_operand.shape[1]) != int(eff_cm_ac.size):
-                            if int(solve_operand.shape[1]) > int(eff_cm_ac.size):
-                                eff_cm_ac = np.concatenate(
-                                    (
-                                        eff_cm_ac,
-                                        np.zeros(int(solve_operand.shape[1]) - int(eff_cm_ac.size), dtype=bool),
-                                    )
-                                )
-                            else:
-                                eff_cm_ac = None
-                        dx, _ = eff_aat_solver.solve(
+                        _prev_damp_ac = step_damping
+                        dx, _, step_damping, _, _spd_fail_ac, _used_aat_lm = solve_aat_with_lm_guard(
+                            eff_aat_solver,
                             solve_operand,
                             rhs,
-                            return_factor_diag=False,
-                            damping=step_damping,
-                            allow_slow_fallback=not use_fast_lm_handoff,
-                            constraint_col_mask=eff_cm_ac,
+                            step_damping=step_damping,
+                            n_state=self.n_state,
+                            needs_lm_guard_fn=_dx_needs_lm_guard,
+                            constraint_col_mask=ac_constraint_col_mask,
+                            lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                         )
-                        if step_damping == 0.0:
-                            undamped_ok = (
-                                (dx.size == 0 or bool(np.all(np.isfinite(dx))))
-                                and getattr(eff_aat_solver, "_active_backend", None) in ("pardiso", "cholmod")
-                            )
-                            last_undamped_spd_failed = not undamped_ok
-                        # 若无阻尼牛顿步出现非有限值、显著过冲或将弱盲节点推入低/过电压危险区，提前采用分级 LM 阻尼扶正方向
-                        if step_damping == 0.0 and _dx_needs_lm_guard(dx, strict_step=True):
-                            for beta_try in tr_ctrl.lm_guard_damping_ladder():
-                                dx_lm, _ = eff_aat_solver.solve(
-                                    solve_operand,
-                                    rhs,
-                                    return_factor_diag=False,
-                                    damping=beta_try,
-                                    allow_slow_fallback=(self.n_state < 500 or beta_try >= 10.0),
-                                    constraint_col_mask=eff_cm_ac,
-                                )
-                                if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
-                                    dx = dx_lm
-                                    step_damping = beta_try
-                                    used_lm_guard_step = True
-                                    if not _dx_needs_lm_guard(dx, strict_step=False):
-                                        break
+                        if _prev_damp_ac == 0.0:
+                            last_undamped_spd_failed = _spd_fail_ac
+                        if _used_aat_lm:
+                            used_lm_guard_step = True
                     else:
                         solve_gain = gain
                         if has_ac_curv_specs and solve_gain is not None:
@@ -12002,30 +11958,28 @@ class ACStateEstimator:
                     if (np.isfinite(last_step_max_correction) and last_step_max_correction > 0.0)
                     else 0.0
                 )
-                x_aa = aa_accel.update_and_propose(
+                def _eval_aa_ac(x_try: np.ndarray) -> float:
+                    self.evaluate(x_try, measurement_plan_tables, out=cand_z_est)
+                    self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
+                    return float(self._weighted_objective(weight, cand_residual))
+
+                aa_res = try_anderson_extrapolation_step(
+                    aa_accel,
                     x_before_step,
                     x,
+                    cur_objective=objective,
                     step_ratio=aa_ratio,
                     damping=step_damping,
+                    eval_obj_fn=_eval_aa_ac,
                     allow_propose=(max_correction < 0.5),
+                    out_of_bounds_fn=_state_out_of_bounds,
                 )
-                if x_aa is not None and not _state_out_of_bounds(x_aa):
-                    self.evaluate(x_aa, measurement_plan_tables, out=cand_z_est)
-                    self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
-                    aa_obj = self._weighted_objective(weight, cand_residual)
-                    if np.isfinite(aa_obj) and aa_obj < objective - max(1e-12, 1e-10 * (abs(objective) + 1.0)):
-                        aa_jump = float(np.max(np.abs(x_aa - x))) if x_aa.size else 0.0
-                        x = x_aa
-                        z_est, cand_z_est = cand_z_est, z_est
-                        residual, cand_residual = cand_residual, residual
-                        objective = aa_obj
-                        objective_change = abs(previous_objective - objective)
-                        prev_step_accepted = False
-                        aa_accel.on_accepted(step_norm=aa_jump)
-                    else:
-                        aa_accel.on_rejected()
-                elif x_aa is not None:
-                    aa_accel.on_rejected()
+                if aa_res is not None:
+                    x, objective = aa_res
+                    z_est, cand_z_est = cand_z_est, z_est
+                    residual, cand_residual = cand_residual, residual
+                    objective_change = abs(previous_objective - objective)
+                    prev_step_accepted = False
             else:
                 aa_accel.reset()
 
@@ -13657,63 +13611,21 @@ class ACStateEstimator:
             nonlocal cur_row_thr
             if cur_row_thr is not None:
                 return cur_row_thr
-            if res_obj.residual is None or res_obj.residual.size != n_base or base_threshold <= 0.0:
+            r_thr, fast_norm_ac, fast_lev_ac, fast_crit_ac, z_vals_fast_ac, z_est_thr_fast_ac = (
+                compute_electric_fast_row_thresholds(
+                    res_obj,
+                    w_cur,
+                    act_cur,
+                    n_base=n_base,
+                    base_threshold=base_threshold,
+                    base_is_pseudo=base_is_pseudo,
+                    group_ids=base_elec_groups,
+                    z_values=None,
+                    bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                )
+            )
+            if r_thr is None:
                 return None
-            fast_lev_ac = estimate_fast_jacobi_leverage(res_obj.H, w_cur, active_mask=act_cur)
-            if fast_lev_ac is not None and fast_lev_ac.size == n_base:
-                fast_norm_ac, fast_crit_ac = compute_normalized_residuals_for_bad_data(
-                    np.asarray(res_obj.residual, dtype=np.float64),
-                    w_cur,
-                    fast_lev_ac,
-                    is_pseudo=base_is_pseudo,
-                    converged=bool(res_obj.converged),
-                )
-            else:
-                fast_norm_ac = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
-                fast_crit_ac = None
-            n_eff_fast_ac = int(
-                np.count_nonzero((~base_is_pseudo) & act_cur & (w_cur > 0.0) & (~fast_crit_ac if fast_crit_ac is not None else True))
-            )
-            z_vals_fast_ac = (
-                (res_obj.z_est + res_obj.residual)
-                if (res_obj.z_est is not None and res_obj.z_est.size == n_base)
-                else None
-            )
-            jac_norms_fast_ac: Optional[np.ndarray] = None
-            if res_obj.H is not None and issparse(res_obj.H) and int(res_obj.H.shape[0]) == n_base:
-                H_fast_ac = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
-                if H_fast_ac.nnz > 0:
-                    jac_norms_fast_ac = np.sqrt(np.asarray(H_fast_ac.power(2).sum(axis=1)).ravel())
-            z_est_thr_fast_ac = (
-                deleted_prediction_magnitude_proxy(
-                    z_vals_fast_ac,
-                    res_obj.z_est,
-                    res_obj.residual,
-                    w_cur,
-                    fast_lev_ac,
-                )
-                if (z_vals_fast_ac is not None and res_obj.z_est is not None)
-                else res_obj.z_est
-            )
-            _, r_thr = compute_adaptive_bad_threshold(
-                base_threshold,
-                n_eff_fast_ac if n_eff_fast_ac > 0 else max(1, int(np.count_nonzero(act_cur & (w_cur > 0.0)))),
-                normalized=fast_norm_ac,
-                weights=w_cur,
-                residual=res_obj.residual,
-                active_mask=act_cur,
-                protected_mask=base_is_pseudo,
-                critical_mask=fast_crit_ac,
-                group_ids=base_elec_groups,
-                z_values=z_vals_fast_ac,
-                z_est=z_est_thr_fast_ac,
-                leverage=fast_lev_ac,
-                jacobian_row_norms=jac_norms_fast_ac,
-                bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
-                update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
-                converged=bool(res_obj.converged),
-                min_bucket_size=12 if base_elec_groups is not None else 30,
-            )
             r_thr = self._apply_ac_potential_to_flow_envelope(
                 r_thr,
                 float(threshold),
@@ -13908,150 +13820,61 @@ class ACStateEstimator:
                 ap_chk_i = result.x[: self.n_angle]
                 if ap_chk_i.size and float(np.max(np.abs(ap_chk_i))) >= 1.20:
                     ac_severe_init_state = True
-        conv_anomaly_ac = False
-        if (
-            result.converged
-            and max_remove > 0
-            and int(self.max_iter) >= 5
-            and n_base > 0
-            and result.residual is not None
-            and result.residual.size == n_base
-        ):
-            real_hub_ac = (~base_is_pseudo) & (base_weights > 1.0e-3) & (base_weights <= 1.0e5)
-            if int(np.count_nonzero(real_hub_ac)) >= 12:
-                u_hub_ac = np.sqrt(base_weights[real_hub_ac]) * np.abs(result.residual[real_hub_ac])
-                fin_u_ac = u_hub_ac[np.isfinite(u_hub_ac)]
-                if fin_u_ac.size >= 12:
-                    p85_u_ac = float(np.percentile(fin_u_ac, 85.0))
-                    med_u_ac = float(np.median(fin_u_ac))
-                    v_pin_anom_ac = False
-                    if self.base_switch_re > self.n_angle and result.x is not None and result.x.size >= self.base_switch_re:
-                        vp_a_ac = result.x[self.n_angle : self.base_switch_re]
-                        v_pin_anom_ac = bool(
-                            float(vp_a_ac.min()) <= float(self.voltage_min) + 0.04
-                            or float(vp_a_ac.max()) >= float(self.voltage_max) - 0.04
-                        )
-                    if (
-                        p85_u_ac > max(6.0, 2.0 * float(threshold))
-                        and med_u_ac > max(2.2, 0.75 * float(threshold))
-                    ) or (v_pin_anom_ac and p85_u_ac > max(4.0, 1.3 * float(threshold))):
-                        conv_anomaly_ac = True
-        if (
-            (
-                (not result.converged and (not bool(getattr(result, "_coarse_stopped", False)) or ac_severe_init_state))
-                or conv_anomaly_ac
-            )
-            and max_remove > 0
-            and int(self.max_iter) >= 5
-            and n_base > 0
-        ):
-            base_z = np.asarray(base_table.value, dtype=np.float64)
-            v_cols_arr = np.arange(self.n_angle, self.base_switch_re, dtype=np.intp)
-            a_cols_arr = np.arange(0, self.n_angle, dtype=np.intp)
-            init_rt = getattr(self, "_last_estimate_aat_runtime", None)
-            hub_solver = (
-                init_rt[0]
-                if (isinstance(init_rt, tuple) and len(init_rt) == 2 and init_rt[0] is not None)
-                else init_aat_solver
-            )
-            hub_plan = (
-                init_rt[1]
-                if (isinstance(init_rt, tuple) and len(init_rt) == 2)
-                else None
-            )
-            prot_hub = base_is_pseudo | (base_weights > 1.0e5)
-            warmup = run_huber_irls_warmup(
-                lambda xv, out_z: self.evaluate(xv, base_plan_tables, out=out_z),
-                lambda ze, out_r: self._measurement_residual(base_z, ze, base_plan_tables, out=out_r),
-                lambda xv: self.jacobian_sparse(xv, base_plan_tables),
-                x0,
-                base_weights,
-                prot_hub,
-                v_cols=v_cols_arr,
-                a_cols=a_cols_arr,
-                v_min=float(self.voltage_min),
-                v_max=float(self.voltage_max),
-                a_min_rad=float(self.angle_min_rad),
-                a_max_rad=float(self.angle_max_rad),
-                max_iter=min(15, int(self.max_iter)),
-                huber_k=3.0,
-                shared_aat_solver=hub_solver,
-                shared_aat_plan=hub_plan,
-            )
-            if warmup is not None:
-                x_hub, r_hub, z_hub = warmup
-                if np.all(np.isfinite(x_hub)):
-                    v_hub_min = float(np.min(x_hub[v_cols_arr])) if v_cols_arr.size else 1.0
-                    v_hub_max = float(np.max(x_hub[v_cols_arr])) if v_cols_arr.size else 1.0
-                    hub_healthy = (
-                        v_hub_min >= float(self.voltage_min) + 0.10
-                        and v_hub_max <= float(self.voltage_max) - 0.10
-                    )
-                    cand_h, scores_h = screen_huber_warmup_outliers(
-                        r_hub,
-                        base_weights,
-                        prot_hub,
-                        base_threshold,
-                        group_ids=base_elec_groups,
-                        z_values=base_z,
-                        z_est=z_hub,
-                        hub_healthy=hub_healthy,
-                        extreme_multiplier=2.5,
-                        min_score=max(float(threshold) * 2.5, 8.0),
-                    )
-                    x_hub_safe = x_hub.copy()
-                    if v_cols_arr.size:
-                        x_hub_safe[v_cols_arr] = np.clip(
-                            x_hub_safe[v_cols_arr],
-                            float(self.voltage_min) + 0.05,
-                            float(self.voltage_max) - 0.05,
-                        )
-                    if hub_healthy:
-                        warm_res = self.estimate(
-                            base_plan_tables,
-                            x0=x_hub,
-                            verbose=verbose,
-                            observability=initial_obs,
-                            _shared_aat_solver=init_aat_solver,
-                            _coarse_bad_data_threshold=coarse_thr,
-                            _skip_terminal_alm=True,
-                            _max_iter_cap=init_iter_cap,
-                        )
-                        if not conv_anomaly_ac:
-                            if warm_res.converged or (
-                                np.isfinite(warm_res.objective)
-                                and (not np.isfinite(result.objective) or warm_res.objective < result.objective)
-                            ):
-                                result = warm_res
-                                if warm_res.converged:
-                                    x0 = warm_res.x.copy()
-                            else:
-                                x0 = x_hub.copy()
-                        elif warm_res.converged and np.isfinite(warm_res.objective) and warm_res.objective < 0.85 * float(result.objective):
-                            result = warm_res
-                            x0 = warm_res.x.copy()
-                    if (hub_healthy or self.n_state >= 2000) and (
-                        (not result.converged and (not bool(getattr(result, "_coarse_stopped", False)) or ac_severe_init_state))
-                        or conv_anomaly_ac
-                    ) and cand_h.size:
-                        huber_warmup_items = [
-                            BadDataItem(
-                                measurement=measurement_from_table_row(base_table, int(rp)),
-                                residual=float(r_hub[int(rp)]),
-                                normalized_residual=float(sc_val),
-                                estimated_value=float(z_hub[int(rp)]),
-                                measured_value=float(base_table.value[int(rp)]),
-                                row_pos=int(rp),
-                            )
-                            for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist())
-                        ]
-                        if hub_healthy:
-                            if result.H is None:
-                                result.H = self.jacobian_sparse(x_hub, base_plan_tables)
-                            result.x = x_hub.copy()
-                            result.z_est = z_hub.copy()
-                            result.residual = r_hub.copy()
-                            result._coarse_stopped = False
+        init_rt_ac = getattr(self, "_last_estimate_aat_runtime", None)
+        hub_solver_ac = (
+            init_rt_ac[0]
+            if (isinstance(init_rt_ac, tuple) and len(init_rt_ac) == 2 and init_rt_ac[0] is not None)
+            else init_aat_solver
+        )
+        hub_plan_ac = init_rt_ac[1] if (isinstance(init_rt_ac, tuple) and len(init_rt_ac) == 2) else None
+        base_z_ac_w = np.asarray(base_table.value, dtype=np.float64)
+        result, x0, huber_warmup_items = run_initial_robust_warmup_stage(
+            result,
+            x0,
+            evaluate_fn=lambda xv, out_z: self.evaluate(xv, base_plan_tables, out=out_z),
+            residual_fn=lambda ze, out_r: self._measurement_residual(base_z_ac_w, ze, base_plan_tables, out=out_r),
+            jacobian_fn=lambda xv: self.jacobian_sparse(xv, base_plan_tables),
+            estimate_warm_fn=lambda x_seed: self.estimate(
+                base_plan_tables,
+                x0=x_seed,
+                verbose=verbose,
+                observability=initial_obs,
+                _shared_aat_solver=init_aat_solver,
+                _coarse_bad_data_threshold=coarse_thr,
+                _skip_terminal_alm=True,
+                _max_iter_cap=init_iter_cap,
+            ),
+            make_bad_item_fn=lambda rp, rv, scv, zv: BadDataItem(
+                measurement=measurement_from_table_row(base_table, rp),
+                residual=rv,
+                normalized_residual=scv,
+                estimated_value=zv,
+                measured_value=float(base_table.value[rp]),
+                row_pos=rp,
+            ),
+            base_weights=base_weights,
+            base_is_pseudo=base_is_pseudo,
+            base_z=base_z_ac_w,
+            group_ids=base_elec_groups,
+            v_cols=np.arange(self.n_angle, self.base_switch_re, dtype=np.intp),
+            a_cols=np.arange(0, self.n_angle, dtype=np.intp),
+            v_min=float(self.voltage_min),
+            v_max=float(self.voltage_max),
+            a_min_rad=float(self.angle_min_rad),
+            a_max_rad=float(self.angle_max_rad),
+            threshold=float(threshold),
+            base_threshold=float(base_threshold),
+            max_iter=int(self.max_iter),
+            n_state=int(self.n_state),
+            max_remove=int(max_remove),
+            severe_init_state=bool(ac_severe_init_state),
+            allow_coarse_skip=True,
+            allow_partial_oob_usable=False,
+            shared_aat_solver=hub_solver_ac,
+            shared_aat_plan=hub_plan_ac,
+        )
+        if huber_warmup_items:
+            result._coarse_stopped = False
         shared_runtime = getattr(self, "_last_estimate_aat_runtime", None)
         shared_aat_solver = shared_runtime[0] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
         shared_aat_plan = shared_runtime[1] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
@@ -14539,8 +14362,6 @@ class ACStateEstimator:
                 # 优先使用物理可行性（边界 KKT）证书定位拉死电压墙的临界/唯一支撑源头粗差
                 if ext_v_cols and result.residual is not None:
                     n_v_ac = int(self.base_switch_re - self.n_angle)
-                    lo_cert_ac = np.full(n_v_ac, float(self.voltage_min), dtype=np.float64)
-                    hi_cert_ac = np.full(n_v_ac, float(self.voltage_max), dtype=np.float64)
                     prot_cert_ac = (
                         (~active_mask)
                         | base_is_pseudo
@@ -14548,27 +14369,23 @@ class ACStateEstimator:
                         | (masked_weights <= 1e-3)
                         | (masked_weights > 1.0e5)
                     )
-                    cert_rows_ac, cert_str_ac = bound_infeasibility_certificate_rows(
+                    for item_c in collect_kkt_boundary_certificate_candidates(
                         H_csc,
                         result.residual,
                         masked_weights,
                         vx,
-                        lo_cert_ac,
-                        hi_cert_ac,
+                        np.full(n_v_ac, float(self.voltage_min), dtype=np.float64),
+                        np.full(n_v_ac, float(self.voltage_max), dtype=np.float64),
                         protected_mask=prot_cert_ac,
+                        mt_arr=mt_arr,
+                        voltage_pseudo_codes=VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+                        base_table=base_table,
+                        protected_keys=protected_keys,
+                        score_floor=max(float(threshold), rescue_score_floor),
                         col_offset=int(self.n_angle),
-                        tol_rel=0.02,
-                    )
-                    for r_i in cert_rows_ac:
-                        if int(mt_arr[r_i]) in VOLTAGE_PSEUDO_MEAS_TYPE_CODES:
-                            continue
-                        sc_cert = float(cert_str_ac[r_i])
-                        if sc_cert > max(float(threshold), rescue_score_floor, 3.0):
-                            meas_cand = measurement_from_table_row(base_table, r_i)
-                            if (int(meas_cand.idx), str(meas_cand.name)) not in protected_keys:
-                                item_c = (1.0e6 + sc_cert, r_i, meas_cand)
-                                per_bus_top[r_i] = item_c
-                                all_cand_map[r_i] = item_c
+                    ):
+                        per_bus_top[item_c[1]] = item_c
+                        all_cand_map[item_c[1]] = item_c
                 for c_ext in ext_cols:
                     local_bal = []
                     for r in H_csc.indices[H_csc.indptr[c_ext] : H_csc.indptr[c_ext + 1]]:
@@ -15941,84 +15758,37 @@ class ACStateEstimator:
             _try_ac_secant_convexification()
         if not result.converged:
             _ensure_exact_result(iter_cap=None, allow_handoff=False)
-        # 终解后验一致性重纳入检验（Posterior Consistency Re-admission）：
-        # 拦截交流强非凸/前期暂态失衡引发的健康量测误删，在终解处以 sqrt(w)|r| <= 0.55*tau 回检并事务性恢复。
-        if (
-            result.converged
-            and removed
-            and result.x is not None
-            and np.all(np.isfinite(result.x))
-        ):
-            tau_ac_ra = max(float(base_threshold), 3.0)
-            try:
-                z_post_ac = self.evaluate(result.x, base_plan_tables)
-                z_meas_ac_ra = np.asarray(base_table.value, dtype=np.float64)
-                r_post_ac = self._measurement_residual(z_meas_ac_ra, z_post_ac, base_plan_tables)
-                ra_ac_pos: List[int] = []
-                ra_ac_rows: List[int] = []
-                for pos_i, it_ac in enumerate(removed):
-                    r_idx_ac_ra = getattr(it_ac, "row_pos", None)
-                    if r_idx_ac_ra is None:
-                        continue
-                    r_idx_ac_ra = int(r_idx_ac_ra)
-                    if 0 <= r_idx_ac_ra < n_base and r_idx_ac_ra < r_post_ac.size and not active_mask[r_idx_ac_ra]:
-                        w_orig_ac = float(effective_base_weights[r_idx_ac_ra])
-                        if np.isfinite(w_orig_ac) and w_orig_ac > 0.0:
-                            rp_ac = float(r_post_ac[r_idx_ac_ra])
-                            if np.isfinite(rp_ac) and math.sqrt(w_orig_ac) * abs(rp_ac) <= 0.55 * tau_ac_ra:
-                                ra_ac_pos.append(pos_i)
-                                ra_ac_rows.append(r_idx_ac_ra)
-                if ra_ac_rows:
-                    w_ra_ac = masked_weights.copy()
-                    v_ra_ac = masked_values.copy()
-                    w_ra_ac[ra_ac_rows] = effective_base_weights[ra_ac_rows]
-                    v_ra_ac[ra_ac_rows] = z_meas_ac_ra[ra_ac_rows]
-                    ra_ac_res = self.estimate(
-                        base_plan_tables,
-                        x0=result.x.copy(),
-                        verbose=verbose,
-                        _defer_observability=True,
-                        _weight_override=w_ra_ac,
-                        _value_override=v_ra_ac,
-                        _shared_aat_solver=shared_aat_solver,
-                        _shared_aat_plan=shared_aat_plan,
-                        _skip_terminal_alm=False,
-                        _max_iter_cap=min(int(self.max_iter), 20),
-                    )
-                    ra_ac_ok = False
-                    if (
-                        ra_ac_res.converged
-                        and ra_ac_res.x is not None
-                        and np.all(np.isfinite(ra_ac_res.x))
-                        and ra_ac_res.residual is not None
-                        and ra_ac_res.residual.size == n_base
-                    ):
-                        u_ra_ac = np.sqrt(np.maximum(effective_base_weights[ra_ac_rows], 0.0)) * np.abs(
-                            ra_ac_res.residual[ra_ac_rows]
-                        )
-                        obj_cap_ac = max(
-                            float(result.objective) * 1.5 + 1.0e-2,
-                            float(result.objective) + 0.8 * float(len(ra_ac_rows)) * (tau_ac_ra * tau_ac_ra),
-                        )
-                        if (
-                            np.all(np.isfinite(u_ra_ac))
-                            and float(np.max(u_ra_ac)) <= 0.85 * tau_ac_ra
-                            and np.isfinite(ra_ac_res.objective)
-                            and float(ra_ac_res.objective) <= obj_cap_ac
-                        ):
-                            ra_ac_ok = True
-                    if ra_ac_ok:
-                        masked_weights = w_ra_ac
-                        masked_values = v_ra_ac
-                        active_mask[ra_ac_rows] = True
-                        ra_drop_set_ac = set(ra_ac_pos)
-                        removed = [it for pos_i, it in enumerate(removed) if pos_i not in ra_drop_set_ac]
-                        result = ra_ac_res
-                        cur_factor = _extract_ac_factor(result)
-                        need_slice_finalize = True
-                        full_normalized_valid = False
-            except Exception:
-                pass
+        # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
+        z_meas_ac_ra = np.asarray(base_table.value, dtype=np.float64)
+        ra_ac_ok, result, removed, masked_weights, masked_values = run_post_bdr_re_inclusion_stage(
+            result,
+            removed,
+            masked_weights=masked_weights,
+            masked_values=masked_values,
+            active_mask=active_mask,
+            effective_base_weights=effective_base_weights,
+            z_meas_base=z_meas_ac_ra,
+            base_threshold=float(base_threshold),
+            eval_residual_fn=lambda xv: self._measurement_residual(
+                z_meas_ac_ra, self.evaluate(xv, base_plan_tables), base_plan_tables
+            ),
+            estimate_trial_fn=lambda x_seed, w_t, v_t: self.estimate(
+                base_plan_tables,
+                x0=x_seed,
+                verbose=verbose,
+                _defer_observability=True,
+                _weight_override=w_t,
+                _value_override=v_t,
+                _shared_aat_solver=shared_aat_solver,
+                _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=False,
+                _max_iter_cap=min(int(self.max_iter), 20),
+            ),
+        )
+        if ra_ac_ok:
+            cur_factor = _extract_ac_factor(result)
+            need_slice_finalize = True
+            full_normalized_valid = False
         if not full_normalized_valid and result.converged:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)

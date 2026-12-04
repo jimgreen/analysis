@@ -178,12 +178,17 @@ def test_round30_multi_energy_projection_secant_and_dc_anderson_guards():
     assert "if sec_fin_ub.converged:" in me_bdr_src
     assert "_restore_fluid_masks" in me_bdr_src
 
+    from secore.se_bdr_engine import run_initial_robust_warmup_stage
+
+    warmup_src = inspect.getsource(run_initial_robust_warmup_stage)
+    assert "prot_hub = base_is_pseudo | (base_weights > 1.0e5)" in warmup_src
+    assert "screen_huber_warmup_outliers(" in warmup_src
+
     ac_bdr_src = inspect.getsource(ACStateEstimator._estimate_with_bad_data_removal_impl)
     dc_bdr_src = inspect.getsource(DCStateEstimator._estimate_with_bad_data_removal_impl)
     hyb_bdr_src = inspect.getsource(HybridStateEstimator._estimate_hybrid_with_bad_data_removal_impl)
     for src_txt in (ac_bdr_src, dc_bdr_src, hyb_bdr_src):
-        assert "prot_hub = base_is_pseudo | (base_weights > 1.0e5)" in src_txt
-        assert "screen_huber_warmup_outliers(" in src_txt
+        assert "run_initial_robust_warmup_stage(" in src_txt
 
     dc_src = inspect.getsource(DCStateEstimator.estimate)
     assert "and max_correction > self.tol" in dc_src

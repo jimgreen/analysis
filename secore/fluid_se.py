@@ -56,9 +56,10 @@ from model.meas_type import (
     MEAS_TYPE_PIPE_LAW,
 )
 from secore.se_array_plan import concat_measurement_tables
-from secore.se_bdr_common import (
+from secore.se_bdr_engine import (
     compute_fast_clean_normalized_lower_bound,
     extract_bound_factor,
+    run_scaled_fast_bdr_screen,
     try_scaled_woodbury_tail_warm_start,
 )
 from secore.se_math import (
@@ -98,6 +99,10 @@ from secore.se_math import (
     solve_woodbury_after_row_removal,
     sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
+)
+from secore.se_wls_solver import (
+    clamp_favorable_lm_drop,
+    try_anderson_extrapolation_step,
 )
 from secore.se_result import SEResult
 
@@ -6743,50 +6748,56 @@ class FluidStateEstimator:
                     if (np.isfinite(prev_max_correction) and prev_max_correction > 0.0)
                     else 0.0
                 )
-                x_aa = aa_accel.update_and_propose(
+                _aa_fl_buf: Dict[str, Any] = {}
+
+                def _eval_aa_fl(x_try: np.ndarray) -> float:
+                    aa_z_try = self.evaluate(x_try)
+                    aa_r_try = z - aa_z_try
+                    _aa_fl_buf["z"] = aa_z_try
+                    _aa_fl_buf["r"] = aa_r_try
+                    return float(np.dot(weight, aa_r_try * aa_r_try))
+
+                aa_fl_res = try_anderson_extrapolation_step(
+                    aa_accel,
                     x_before_step,
                     x,
+                    cur_objective=cached_objective,
                     step_ratio=aa_ratio,
                     damping=step_damping,
+                    eval_obj_fn=_eval_aa_fl,
                     allow_propose=(dyn_rel_correction < 0.5 and step_damping < 10.0),
+                    dyn_scale=dyn_aa_scale,
+                    out_of_bounds_fn=lambda x_try: (
+                        (not bool(np.all((x_try >= state_lo) & (x_try <= state_hi))))
+                        or (self.n_potential > 0 and not bool(np.all(x_try[: self.n_potential] >= minimum)))
+                    ),
                 )
-                if x_aa is not None and bool(np.all((x_aa >= state_lo) & (x_aa <= state_hi))) and (
-                    self.n_potential == 0 or bool(np.all(x_aa[: self.n_potential] >= minimum))
-                ):
-                    aa_z = self.evaluate(x_aa)
-                    aa_r = z - aa_z
-                    aa_obj = float(np.dot(weight, aa_r * aa_r))
-                    if np.isfinite(aa_obj) and aa_obj < cached_objective - max(1e-12, 1e-10 * (abs(cached_objective) + 1.0)):
-                        aa_jump = float(np.max(np.abs(x_aa - x) / dyn_aa_scale)) if x_aa.size else 0.0
-                        x = x_aa
-                        cached_z_est = aa_z
-                        cached_residual = aa_r
-                        cached_objective = aa_obj
-                        obj_change = abs(prev_objective - cached_objective)
-                        actual_abs_dx = float(np.max(np.abs(x - x_before_step))) if x.size else 0.0
-                        aa_accel.on_accepted(step_norm=aa_jump)
-                    else:
-                        aa_accel.on_rejected()
-                elif x_aa is not None:
-                    aa_accel.on_rejected()
+                if aa_fl_res is not None:
+                    x, cached_objective = aa_fl_res
+                    cached_z_est = _aa_fl_buf["z"]
+                    cached_residual = _aa_fl_buf["r"]
+                    obj_change = abs(prev_objective - cached_objective)
+                    actual_abs_dx = float(np.max(np.abs(x - x_before_step))) if x.size else 0.0
             else:
                 aa_accel.reset()
 
             # 支柱 1：带退避倍率 ν 与反极限环下界记忆的 Nielsen (1999) 连续阻尼更新律（严格用本步 step_damping 与纯单步降幅）
             rho_lm = 1.0
             if step_damping > 0.0:
-                lm_actual_drop = gn_actual_drop
-                if self._mixed_active() and rhs is not None and dx is not None and rhs.size == dx.size and accepted_step > 0.0:
-                    # 自适应本构恢复（二阶校正）使实际降幅可超过二次模型预测；该额外降幅不是模型失配，
-                    # 按模型预测封顶后再计增益比，避免对称增益比把 ρ > 1 误判为过冲而锁住阻尼释放
-                    d_lm = _damp_metric_holder["d"] if _damp_metric_holder["d"] is not None else diag_g
-                    if d_lm is not None and np.asarray(d_lm).size == dx.size:
-                        a_lm = float(accepted_step)
-                        pred_lm = a_lm * (2.0 - a_lm) * float(np.dot(rhs, dx)) + a_lm * a_lm * float(step_damping) * float(
-                            np.dot(dx * dx, np.maximum(np.asarray(d_lm, dtype=np.float64), 1e-12))
-                        )
-                        if np.isfinite(pred_lm) and pred_lm > 0.0 and gn_actual_drop > pred_lm:
-                            lm_actual_drop = pred_lm
+                d_lm_fl = _damp_metric_holder["d"] if _damp_metric_holder["d"] is not None else diag_g
+                lm_actual_drop = (
+                    clamp_favorable_lm_drop(
+                        gn_actual_drop,
+                        rhs,
+                        dx,
+                        d_lm_fl,
+                        step_scale=accepted_step,
+                        step_damping=step_damping,
+                        half_obj=False,
+                    )
+                    if self._mixed_active()
+                    else gn_actual_drop
+                )
                 lm_damping, rho_lm = tr_ctrl.update(
                     step_damping,
                     rhs,
@@ -8520,67 +8531,40 @@ class FluidStateEstimator:
                         and prev_f_row_thr_s is not None
                         and int(prev_f_row_thr_s.size) == n_meas
                     ):
-                        try:
-                            st_sc_f = getattr(res, "_state_base_scales", None)
-                            if st_sc_f is None or np.asarray(st_sc_f).size != self.state_count:
-                                st_sc_f = self.state_base_scales()
-                            st_sc_f = np.asarray(st_sc_f, dtype=np.float64)
-                            H_pu_fs = res.H.tocsr(copy=True)
-                            if H_pu_fs.nnz > 0:
-                                H_pu_fs.data *= st_sc_f[H_pu_fs.indices]
-                            fs_status, fs_rows, fs_norms = screen_initial_bad_data_fast(
-                                res.residual,
-                                H_pu_fs,
-                                cur_weight,
-                                is_protected,
-                                cached_f_fac,
-                                float(threshold_value),
-                                max_candidates=int(fluid_scale_profile.screen_primary_cap),
-                                active_mask=active_mask,
-                                row_thresholds=prev_f_row_thr_s,
-                            )
-                            if fs_status == "fast_clean":
-                                bad_list = []
-                                norm_res = compute_fast_clean_normalized_lower_bound(
-                                    res.residual, cur_weight, active_mask, is_protected
-                                )
-                                fast_hit_ok = True
-                                # 仅当沿用的上一轮行门限未高于基线门限时才可免终轮复核；
-                                # 若上一轮处于高噪声/多坏数据放宽门限，必须做一次终轮全量自适应门限复核以防漏检
-                                thr_was_relaxed = bool(
-                                    np.any(prev_f_row_thr_s[active_mask & (~is_protected)] > float(threshold_value) * (1.0 + 1e-6))
-                                )
-                                fluid_fast_screen_used = thr_was_relaxed
-                            elif fs_status == "candidates" and fs_rows is not None and fs_rows.size > 0:
-                                norm_res = np.zeros(n_meas, dtype=np.float64)
-                                norm_res[fs_rows] = fs_norms
-                                z_vals_fs = (
-                                    np.asarray(table.value, dtype=np.float64)
-                                    if (table is not None and int(table.value.size) == n_meas)
-                                    else np.asarray([m_it.value for m_it in self.active_measurements], dtype=np.float64)
-                                )
-                                bad_list = []
-                                for rp_i, rn_v in zip(fs_rows.tolist(), fs_norms.tolist()):
-                                    rp_int = int(rp_i)
-                                    m_obj_fs = (
-                                        measurement_from_table_row(table, rp_int)
-                                        if (table is not None and rp_int < int(table.idx.size))
-                                        else self.active_measurements[rp_int]
-                                    )
-                                    bad_list.append(
-                                        BadDataItem(
-                                            measurement=m_obj_fs,
-                                            residual=float(res.residual[rp_int]),
-                                            normalized_residual=float(rn_v),
-                                            estimated_value=float(res.z_est[rp_int]) if res.z_est is not None else float("nan"),
-                                            measured_value=float(z_vals_fs[rp_int]),
-                                            row_pos=rp_int,
-                                        )
-                                    )
-                                fast_hit_ok = True
-                                fluid_fast_screen_used = True
-                        except Exception:
-                            fast_hit_ok = False
+                        st_sc_f = getattr(res, "_state_base_scales", None)
+                        if st_sc_f is None or np.asarray(st_sc_f).size != self.state_count:
+                            st_sc_f = self.state_base_scales()
+                        z_vals_fs = (
+                            np.asarray(table.value, dtype=np.float64)
+                            if (table is not None and int(table.value.size) == n_meas)
+                            else np.asarray([m_it.value for m_it in self.active_measurements], dtype=np.float64)
+                        )
+                        fast_hit_ok, fluid_fast_screen_used, bad_list, norm_res_fs = run_scaled_fast_bdr_screen(
+                            H=res.H,
+                            residual=res.residual,
+                            weights=cur_weight,
+                            is_protected=is_protected,
+                            factor=cached_f_fac,
+                            state_scales=st_sc_f,
+                            threshold=float(threshold_value),
+                            row_thresholds=prev_f_row_thr_s,
+                            max_candidates=int(fluid_scale_profile.screen_primary_cap),
+                            active_mask=active_mask,
+                            make_bad_item_fn=lambda rp_int, rn_v: BadDataItem(
+                                measurement=(
+                                    measurement_from_table_row(table, rp_int)
+                                    if (table is not None and rp_int < int(table.idx.size))
+                                    else self.active_measurements[rp_int]
+                                ),
+                                residual=float(res.residual[rp_int]),
+                                normalized_residual=rn_v,
+                                estimated_value=float(res.z_est[rp_int]) if res.z_est is not None else float("nan"),
+                                measured_value=float(z_vals_fs[rp_int]),
+                                row_pos=rp_int,
+                            ),
+                        )
+                        if fast_hit_ok and norm_res_fs is not None:
+                            norm_res = norm_res_fs
                     if not fast_hit_ok:
                         bad_list, norm_res = self.identify_bad_data(
                             res,
