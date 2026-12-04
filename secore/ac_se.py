@@ -13108,8 +13108,10 @@ class ACStateEstimator:
             cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
             cur_res.H = self.jacobian_sparse(x_p, plan_tables)
             cur_res.gain = None
-            if (not cur_res.converged) and final_eq_err <= 1.0e-4:
-                cur_res.converged = True
+            cur_res._factor_deferred = False
+            self._last_leverage_cache = None
+            self._last_adaptive_bad_threshold = None
+            self._last_bad_data_cache = None
             refreshed_fac = None
             rt_pair = getattr(self, "_last_estimate_aat_runtime", None)
             if isinstance(rt_pair, tuple) and len(rt_pair) == 2 and rt_pair[0] is not None and cur_res.H is not None:
@@ -14220,6 +14222,12 @@ class ACStateEstimator:
                 for plan_tbl in sliced_tables.values():
                     if getattr(plan_tbl, "table", None) is sliced_table and getattr(plan_tbl, "weight", None) is not None and plan_tbl.weight is not sliced_table.weight:
                         plan_tbl.weight[:] = synced_weights
+            if masked_values is not None and int(masked_values.size) == n_base:
+                synced_values = masked_values[keep_rows]
+                sliced_table.value[:] = synced_values
+                for plan_tbl in sliced_tables.values():
+                    if getattr(plan_tbl, "table", None) is sliced_table and getattr(plan_tbl, "value", None) is not None and plan_tbl.value is not sliced_table.value:
+                        plan_tbl.value[:] = synced_values
             sliced_H = cur_res.H.tocsr()[keep_rows] if issparse(cur_res.H) else (cur_res.H[keep_rows] if cur_res.H is not None else None)
             sliced_res_vec = cur_res.residual[keep_rows].copy()
             sliced_z_est = cur_res.z_est[keep_rows].copy()
@@ -14914,20 +14922,20 @@ class ACStateEstimator:
                     _allow_curvature_stall_handoff=(2 if stg_ac_i < 2 else False),
                 )
                 if sec_ac_res.converged:
-                    sec_ac_res.objective = float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
+                    sec_ac_res.objective = 0.5 * float(np.dot(masked_weights, sec_ac_res.residual * sec_ac_res.residual))
                     result = sec_ac_res
                     if _can_warm_start_from(result):
                         x0 = result.x.copy()
-                    # 割线凸化使用软化权重 w_work_sec，用于 BDR 复检前必须清空缓存因子以便按真实 masked_weights 重建杠杆
-                    if for_bdr_recovery:
-                        cur_factor = None
-                        cur_leverage = None
-                        normalized = None
-                        self._last_estimate_cholmod_factor = None
-                        self._last_estimate_linear_factor = None
-                        _reset_anchor(result, None, None)
-                    else:
-                        cur_factor = _extract_ac_factor(result)
+                    # 割线凸化使用软化权重 w_work_sec，无论用于 BDR 复检还是终轮收口，均必须清空软权因子以便按真实 masked_weights 重建
+                    cur_factor = None
+                    cur_leverage = None
+                    normalized = None
+                    result._factor_deferred = True
+                    self._last_estimate_cholmod_factor = None
+                    self._last_estimate_linear_factor = None
+                    self._last_factor_snapshot = None
+                    _reset_anchor(result, None, None)
+                    anchor_u_cache.clear()
                     full_normalized_valid = False
                     return True
                 if sec_ac_res.x is not None and np.all(np.isfinite(sec_ac_res.x)) and sec_ac_res.residual is not None:
@@ -15008,10 +15016,16 @@ class ACStateEstimator:
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
-                    bad_items, normalized = self.identify_bad_data(final_res, base_threshold)
+                    bad_items, sliced_norm_ac = self.identify_bad_data(final_res, base_threshold)
                     full_normalized_valid = True
                     # 将切片后的 row_pos 与精确杠杆缓存映射回基础表行号，供后续 Block Woodbury 传播复用
                     keep_rows_cur = np.flatnonzero(active_mask)
+                    if sliced_norm_ac is not None and int(np.asarray(sliced_norm_ac).size) == int(keep_rows_cur.size):
+                        full_norm_ac = np.zeros(n_base, dtype=np.float64)
+                        full_norm_ac[keep_rows_cur] = np.asarray(sliced_norm_ac, dtype=np.float64)
+                        normalized = full_norm_ac
+                    else:
+                        normalized = None
                     lev_pair = getattr(self, "_last_leverage_cache", None)
                     if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(final_res) and lev_pair[1] is not None:
                         full_lev = np.zeros(n_base, dtype=np.float64)
@@ -15036,10 +15050,13 @@ class ACStateEstimator:
                     ])
                     if not candidates:
                         if result.converged:
-                            final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=True)
+                            if removed:
+                                # 已有被删测点时交由循环外统一执行终解后验重纳入与终端投影，不得提前绕过
+                                break
+                            final_res, final_norm_ac = _finalize_masked_result(result, cur_factor, normalized, run_terminal_alm=True)
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
-                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), normalized)
+                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), final_norm_ac)
                             return final_res, removed
                         if rescue_rounds < 3 and _try_boundary_node_rescue():
                             rescue_rounds += 1
@@ -15131,7 +15148,8 @@ class ACStateEstimator:
                     if used_anchor_wb and wb_cum_rows is not None:
                         anchor_removed_rows = list(wb_cum_rows)
                     else:
-                        # 刚从精确 cur_factor 起步进入延迟态，固化该精确因子为跨轮锚点
+                        # 刚从精确 cur_factor 起步进入延迟态，固化该精确因子为跨轮锚点并清空旧列缓存
+                        anchor_u_cache.clear()
                         anchor_factor = cur_factor
                         anchor_H = prev_H_in
                         anchor_weights = prev_weights_in.copy()
@@ -15454,11 +15472,13 @@ class ACStateEstimator:
                                     not np.isfinite(prev_ac_obj) or re_res_ac.objective < 0.80 * prev_ac_obj
                                 ):
                                     result = re_res_ac
+                                    weight_boosted = True
                                     need_slice_finalize = True
                                     fac_p_r = getattr(self, "_last_estimate_cholmod_factor", None)
                                     cur_factor = fac_p_r[1] if (isinstance(fac_p_r, tuple) and len(fac_p_r) == 2 and fac_p_r[0] == id(result)) else None
                                     cur_leverage = None
                                     _reset_anchor(result, cur_factor, None)
+                                    anchor_u_cache.clear()
                                     bad_items = []
                                     normalized = None
                                     full_normalized_valid = False
@@ -15466,6 +15486,10 @@ class ACStateEstimator:
                                 for rc_i, ow_m, ow_e in prev_ac_w:
                                     masked_weights[rc_i] = ow_m
                                     effective_base_weights[rc_i] = ow_e
+                                # 失败试算已原地修改 shared_aat_solver 因子，必须清空 cur_factor 与锚点防下轮脏复用
+                                cur_factor = None
+                                _reset_anchor(result, None, None)
+                                anchor_u_cache.clear()
                     valid_cands = [valid_cands[up_i] for up_i in usable_ac_p]
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
@@ -15603,7 +15627,9 @@ class ACStateEstimator:
                                     masked_weights[rp] = effective_base_weights[rp]
                                     active_mask[rp] = True
                                 if getattr(trial_result, "_inplace_factor_modified", True):
+                                    cur_factor = None
                                     _reset_anchor(result, None, None)
+                                    anchor_u_cache.clear()
                                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                                 batch_ok_streak = 0
@@ -15773,7 +15799,9 @@ class ACStateEstimator:
                     active_mask[remove_pos] = True
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     if getattr(trial_result, "_inplace_factor_modified", True):
+                        cur_factor = None
                         _reset_anchor(result, None, None)
+                        anchor_u_cache.clear()
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1

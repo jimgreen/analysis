@@ -2191,7 +2191,9 @@ class CholmodAAtNormalEquationSolver:
             return None
         if self._active_backend == "pardiso" and self._pardiso_factor is not None:
             return self._pardiso_factor
-        return self._cholmod_factor
+        if self._active_backend == "cholmod" and self._cholmod_factor is not None:
+            return self._cholmod_factor
+        return None
 
     @property
     def last_linear_factor(self):
@@ -2210,13 +2212,40 @@ class CholmodAAtNormalEquationSolver:
         if A_csc is None:
             return False
         A_op = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
+        pref = get_linear_solver_preference()
         if (
-            not self._pardiso_disabled
-            and self._pardiso_factor is not None
+            pref != "scipy"
+            and not self._pardiso_disabled
             and self._should_use_pardiso(int(A_op.shape[0]), int(A_op.nnz), A_op)
         ):
             try:
-                self._pardiso_factor.update_damping_and_factorize(0.0, aat_operand=A_op)
+                n_state = int(A_op.shape[0])
+                a_version = getattr(A_op, "_aat_assembly_version", None)
+                a_key = (id(A_op), a_version) if a_version is not None else None
+                can_inplace_zero = (
+                    not self._last_factor_scaled
+                    and self._active_backend == "pardiso"
+                    and a_key is not None
+                    and a_key == self._pardiso_last_a_key
+                    and self._pardiso_factor is not None
+                    and self._pardiso_factor.can_update_damping_inplace()
+                )
+                if can_inplace_zero:
+                    self._pardiso_factor.update_damping_and_factorize(0.0, aat_operand=A_op)
+                else:
+                    prev_pattern = self._pardiso_upper_pattern
+                    ia, ja, a, new_pattern = build_upper_csr_from_aat(
+                        A_op,
+                        damping=0.0,
+                        cached_pattern=prev_pattern,
+                    )
+                    need_new = (self._pardiso_factor is None) or (new_pattern is not prev_pattern)
+                    if need_new:
+                        self._reset_pardiso()
+                        self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=new_pattern)
+                        self._pardiso_upper_pattern = new_pattern
+                    self._pardiso_last_a_key = a_key
+                    self._pardiso_factor.factorize_inplace(a, aat_operand=A_op, damping=0.0)
                 self._last_normal_operand = A_op
                 self._last_factor_scaled = False
                 self._last_unscaled_diag = None
@@ -2225,7 +2254,8 @@ class CholmodAAtNormalEquationSolver:
             except Exception:
                 pass
         if (
-            not self._cholmod_disabled
+            pref != "scipy"
+            and not self._cholmod_disabled
             and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
         ):
             try:
@@ -2280,20 +2310,23 @@ class CholmodAAtNormalEquationSolver:
         return None
 
     def solve_with_cached_factor(self, rhs: np.ndarray) -> Optional[np.ndarray]:
-        """直接复用当前 PARDISO、CHOLMOD 或 SuperLU 数值因子执行稀疏前代/回代，不重新分解。"""
+        """直接复用当前 PARDISO、CHOLMOD 或 SuperLU 无缩放数值因子执行稀疏前代/回代，不重新分解。"""
+        if self._last_factor_scaled:
+            return None
         if self._active_backend == "pardiso" and self._pardiso_factor is not None and not self._pardiso_disabled:
             try:
                 return np.asarray(self._pardiso_factor.solve(rhs), dtype=np.float64)
             except Exception:
                 return None
-        if self._active_backend == "fallback" and not self._last_factor_scaled:
+        if self._active_backend == "fallback":
             fb_fac = self._fallback_solver.last_linear_factor
             if fb_fac is not None:
                 try:
                     return np.asarray(fb_fac(rhs), dtype=np.float64)
                 except Exception:
                     return None
-        if self._cholmod_factor is None or self._cholmod_disabled:
+            return None
+        if self._active_backend != "cholmod" or self._cholmod_factor is None or self._cholmod_disabled:
             return None
         try:
             return np.asarray(self._cholmod_factor(rhs), dtype=np.float64)
@@ -3638,7 +3671,11 @@ def measurement_leverage_for_bad_data(
         if sparse_state_limit is not None
         else (scale_prof.sparse_leverage_max_state if int(dense_state_limit) == 5000 else int(dense_state_limit))
     )
-    is_cholmod_compatible = cholmod_factor is not None and not getattr(cholmod_factor, "is_superlu_factor", False)
+    is_cholmod_compatible = (
+        cholmod_factor is not None
+        and not getattr(cholmod_factor, "is_superlu_factor", False)
+        and not getattr(cholmod_factor, "is_woodbury_solver", False)
+    )
     if (
         n_state <= eff_sparse_threshold
         and n_state <= dense_state_limit
@@ -5971,6 +6008,8 @@ def update_leverage_after_batch_removal(
     m = int(prev_leverage.size)
     if int(prev_H.shape[0]) != m or np.any(pos_arr < 0) or np.any(pos_arr >= m):
         return None
+    if pos_arr.size > 1 and np.unique(pos_arr).size != pos_arr.size:
+        return None
     w_k = np.asarray(prev_weights[pos_arr], dtype=np.float64)
     if not np.all(np.isfinite(w_k)) or np.any(w_k <= 0.0):
         return None
@@ -5984,10 +6023,14 @@ def update_leverage_after_batch_removal(
         H_k_U = np.asarray(H_k @ U, dtype=np.float64)
         M = (np.diag(1.0 / w_k) + H_k_U) if factor_is_post_removal else (np.diag(1.0 / w_k) - H_k_U)
         M = 0.5 * (M + M.T)
-        # 检查对称正定性（防止批次中隐含临界量测或临界量测对）
-        if np.any(np.diag(M) <= 1e-9 / np.maximum(w_k, 1e-12)):
+        # 检查对称正定性与 Cholesky 对角元下界条件数（防止批次中隐含临界量测或临界量测对）
+        diag_lb = 1e-9 / np.maximum(w_k, 1e-12)
+        if np.any(np.diag(M) <= diag_lb):
             return None
         m_chol = CHO_FACTOR(M, lower=True, check_finite=False)
+        chol_diag = np.diag(m_chol[0])
+        if not np.all(np.isfinite(chol_diag)) or np.any(chol_diag * chol_diag <= diag_lb):
+            return None
         V = np.asarray(H_csr @ U, dtype=np.float64)
         X = CHO_SOLVE(m_chol, V.T, check_finite=False).T
         delta = np.sum(V * X, axis=1)
@@ -6876,9 +6919,14 @@ def screen_initial_bad_data_fast(
                             best_rival_row = int(r_rows[valid_r][max_k])
                     has_lighter_rival = (
                         is_hetero_weights
-                        and best_rival_row >= 0
-                        and best_rival_lb > thr
-                        and float(active_w[r_idx]) > 2.0 * max(float(active_w[best_rival_row]), 1.0e-12)
+                        and (
+                            float(active_w[r_idx]) > high_w_direct_cap
+                            or (
+                                best_rival_row >= 0
+                                and best_rival_lb > thr
+                                and float(active_w[r_idx]) > 2.0 * max(float(active_w[best_rival_row]), 1.0e-12)
+                            )
+                        )
                     )
                     if best_rival_lb <= rival_gate and not has_lighter_rival:
                         direct_rows_list.append(r_idx)
@@ -7513,13 +7561,15 @@ class NormalEquationSolver:
         self._cholmod_disabled = False
         self._last_superlu_factor: Optional[_SuperLUFactorAdapter] = None
         self._last_factor_scaled = False
+        self._last_factor_damped = False
         self._last_unscaled_diag: Optional[np.ndarray] = None
+        self._cholmod_shape_nnz = None
         self.assume_fixed_pattern = bool(assume_fixed_pattern)
 
     @property
     def last_linear_factor(self):
         """返回最近一次无阻尼精确分解的可调用因子（CHOLMOD 或 SuperLU 包装器）。"""
-        if self._last_factor_scaled:
+        if self._last_factor_scaled or self._last_factor_damped:
             return None
         if self._cholmod_factor is not None and not self._cholmod_disabled:
             return self._cholmod_factor
@@ -7554,10 +7604,14 @@ class NormalEquationSolver:
 
     def _solve_sparse_cholmod(self, gain_csc, rhs: np.ndarray):
         if CHOLMOD_ANALYZE is not None:
-            if self._cholmod_factor is None or (
-                not self.assume_fixed_pattern and not self._same_sparse_pattern(self._cholmod_pattern, gain_csc)
+            shape_nnz = (gain_csc.shape, int(gain_csc.nnz))
+            if (
+                self._cholmod_factor is None
+                or self._cholmod_shape_nnz != shape_nnz
+                or (not self.assume_fixed_pattern and not self._same_sparse_pattern(self._cholmod_pattern, gain_csc))
             ):
                 self._cholmod_factor = CHOLMOD_ANALYZE(gain_csc)
+                self._cholmod_shape_nnz = shape_nnz
                 if not self.assume_fixed_pattern:
                     self._cholmod_pattern = self._sparse_pattern(gain_csc)
             self._cholmod_factor.cholesky_inplace(gain_csc)
@@ -7577,6 +7631,7 @@ class NormalEquationSolver:
     ) -> Tuple[np.ndarray, np.ndarray]:
         """求解正规方程，支持可选 Marquardt 对角阻尼与异构权重列均衡。"""
         self._last_factor_scaled = False
+        self._last_factor_damped = float(damping) > 0.0
         self._last_unscaled_diag = None
         self._last_superlu_factor = None
         col_scale = None
@@ -7610,10 +7665,17 @@ class NormalEquationSolver:
             if use_cholmod and col_scale is None:
                 try:
                     return self._solve_sparse_cholmod(gain_csc, rhs_solve)
+                except (TypeError, AttributeError):
+                    self._cholmod_factor = None
+                    self._cholmod_pattern = None
+                    self._cholmod_shape_nnz = None
+                    self._cholmod_disabled = True
+                    if _is_strictly_lower_csc(gain_csc):
+                        gain_csc = full_normal_equation_from_lower(gain_csc)
                 except Exception:
                     self._cholmod_factor = None
                     self._cholmod_pattern = None
-                    self._cholmod_disabled = True
+                    self._cholmod_shape_nnz = None
                     if _is_strictly_lower_csc(gain_csc):
                         gain_csc = full_normal_equation_from_lower(gain_csc)
             elif use_cholmod and col_scale is not None:
@@ -8274,7 +8336,7 @@ def run_huber_irls_warmup(
 
         accepted = False
         try_lam = lam
-        has_cholmod_hub = (CHOLMOD_ANALYZE_AAT is not None) or (CHOLMOD_CHOLESKY_AAT is not None)
+        has_cholmod_hub = is_aat_normal_solver_available()
         for _ls in range(10):
             if norm_op is not None:
                 allow_slow = (not has_cholmod_hub) or (x.size < 500) or (try_lam >= 10.0)
@@ -9304,7 +9366,7 @@ def solve_box_pinned_normal_equations(
             pin_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
             own_pin_solver = True
 
-        has_cholmod_pin = (CHOLMOD_ANALYZE_AAT is not None) or (CHOLMOD_CHOLESKY_AAT is not None)
+        has_cholmod_pin = is_aat_normal_solver_available()
         try:
             dx, _ = pin_solver.solve(
                 A_pin,
@@ -9393,6 +9455,7 @@ class AndersonAccelerator:
         step_ratio: float,
         damping: float = 0.0,
         allow_propose: bool = True,
+        record_history: bool = True,
     ) -> Optional[np.ndarray]:
         """记录本步满步转移并按需通过列归一化薄 QR 构造 Anderson 外推候选点。"""
         if x_prev.size == 0 or x_prev.size != x_next.size:
@@ -9404,6 +9467,12 @@ class AndersonAccelerator:
             self.reset()
         self._last_damping = d_cur
 
+        if not record_history:
+            # 显式标记的回溯/截断步不属于同一满步不动点映射，断开切空间锚点避免污染后续外推
+            self._slow_streak = 0
+            self._last_x = None
+            self._last_f = None
+            return None
         f_cur = np.asarray(x_next - x_prev, dtype=np.float64)
         if not np.all(np.isfinite(f_cur)):
             self.reset()
@@ -10201,7 +10270,8 @@ def run_equilibrated_alm_manifold_projection(
                             continue
                 if best_sub is not None:
                     sc_s = min(1.0, tr_sub / max(best_n_sub, 1.0e-12))
-                    if sc_s < 0.25 and n_free >= 16:
+                    over_sub_cnt = int(np.count_nonzero(np.abs(best_sub) > tr_sub))
+                    if sc_s < 0.25 and n_free >= 16 and over_sub_cnt * 10 < n_free:
                         du_s_fin = tr_sub * np.tanh(best_sub / tr_sub)
                         if np.any(z_sub):
                             du_s_fin[z_sub] = 0.0
@@ -10452,7 +10522,9 @@ def run_equilibrated_alm_manifold_projection(
                 if clip_bounds_fn is not None:
                     pinned_mask = np.zeros(n_state, dtype=bool)
                     for _pin_pass in range(4):
-                        probe_cand = x_cur + 1.0e-6 * dx
+                        step_inf_p = float(np.max(np.abs(dx) / s_x)) if dx.size else 0.0
+                        probe_alpha = min(1.0, max(1.0e-6, 1.0e-8 / max(step_inf_p, 1.0e-15)))
+                        probe_cand = x_cur + probe_alpha * dx
                         clip_probe = clip_bounds_fn(x_cur, probe_cand)
                         tol_clip = 1.0e-12 * s_x
                         new_hits = (~pinned_mask) & (np.abs(clip_probe - probe_cand) > tol_clip)
@@ -10574,8 +10646,8 @@ def run_equilibrated_alm_manifold_projection(
                 prev_outer_err = new_eq_err
                 prev_outer_rms = new_rms_err
             if np.isfinite(new_eq_err) and np.isfinite(new_rms_err) and eq_improved and real_obj_ok:
-                best_err = min(best_err, new_eq_err)
-                best_rms = min(best_rms, new_rms_err)
+                best_err = float(new_eq_err)
+                best_rms = float(new_rms_err)
                 x_best = x_cur.copy()
                 ze_best = ze_cur.copy()
                 res_best = res_cur.copy()

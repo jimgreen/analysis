@@ -9055,6 +9055,11 @@ class HybridElectricEstimatorMixin:
             | ((dt_arr == DEVICE_TYPE_DCACConverter) & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE))
         )
         eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 0.0))
+        if self.n_state >= 10000 and eq_rows.size > 0:
+            # 超大规模混联网高权紧守恒行 (>1e4) 与低权软平衡行混排时优先聚焦紧守恒流形
+            tight_eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 1.0e4))
+            if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
+                eq_rows = tight_eq_rows
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -9123,6 +9128,10 @@ class HybridElectricEstimatorMixin:
             cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
             cur_res.H = self.jacobian_sparse(x_p, measurements)
             cur_res.gain = None
+            cur_res._factor_deferred = False
+            self._last_leverage_cache = None
+            self._last_adaptive_bad_threshold = None
+            self._last_bad_data_cache = None
             refreshed_h_fac = None
             rt_h = getattr(self, "_last_estimate_aat_runtime", None)
             if isinstance(rt_h, tuple) and len(rt_h) == 2 and rt_h[0] is not None and cur_res.H is not None:
@@ -9844,6 +9853,9 @@ class HybridElectricEstimatorMixin:
     ) -> Optional[SEResult]:
         """Build the structured state-estimation result snapshot after WLS."""
         mode = normalize_seresult_result_mode(result_mode)
+        if mode in ("none", "array"):
+            self.se_result = None
+            return None
         if self.fluid_estimators and result is self.multi_energy_estimate_result:
             if bad_items is None or normalized_residual is None:
                 computed_bad_items, computed_normalized = self.identify_bad_data(result, threshold)
@@ -9859,9 +9871,6 @@ class HybridElectricEstimatorMixin:
                 all_measurement_table=self._multi_energy_measurement_table,
             )
             return self.se_result
-        if mode in ("none", "array"):
-            self.se_result = None
-            return None
         if bad_items is None or normalized_residual is None:
             computed_bad_items, computed_normalized = self.identify_bad_data(result, threshold)
             if bad_items is None:
@@ -9870,11 +9879,13 @@ class HybridElectricEstimatorMixin:
                 normalized_residual = computed_normalized
         all_table = getattr(self.measurements, "table", None)
         prefilter_reasons = getattr(all_table, "prefilter_reason", getattr(self, "_prefilter_reasons", None))
+        active_src_rows = getattr(self, "active_measurement_rows", None)
         if mode == "summary":
             self.se_result = build_seresult_summary_from_table(
                 result,
                 bad_items=bad_items,
                 all_measurement_table=all_table,
+                active_source_rows=active_src_rows,
                 prefilter_reasons=prefilter_reasons,
             )
             return self.se_result
@@ -9883,6 +9894,7 @@ class HybridElectricEstimatorMixin:
             bad_items=bad_items,
             normalized_residual=normalized_residual,
             all_measurement_table=all_table,
+            active_source_rows=active_src_rows,
             prefilter_reasons=prefilter_reasons,
         )
         return self.se_result
@@ -9943,6 +9955,15 @@ class HybridElectricEstimatorMixin:
                         dcac_arr[row_i, DCAC_COLS["ac_q"]] = float(q_ac[pos])
                         dcac_arr[row_i, DCAC_COLS["dc_i"]] = float(i_dc[pos])
                         dcac_arr[row_i, DCAC_COLS["ac_i"]] = float(i_ac[pos])
+        if (
+            getattr(self, "fluid_estimators", None)
+            and getattr(self, "fluid_state_slices", None)
+            and int(x_arr.size) == int(getattr(self, "multi_energy_state_count", -1))
+        ):
+            for fk_a, fest_a in self.fluid_estimators.items():
+                sl_a = self.fluid_state_slices.get(fk_a)
+                if sl_a is not None and hasattr(fest_a, "_write_back_state"):
+                    fest_a._write_back_state(x_arr[sl_a])
 
     def install_measurement_runtime(self, measurements):
         """安装混合量测视图为当前活跃数组运行时（与 AC/DC SE 接口保持一致）。"""
@@ -10881,6 +10902,8 @@ class HybridElectricEstimatorMixin:
             sliced_table = getattr(sliced_meas, "table", None)
             if weight_boosted and sliced_table is not None:
                 sliced_table.weight[:] = masked_weights[keep_rows]
+            if masked_values is not None and sliced_table is not None and int(masked_values.size) == n_base:
+                sliced_table.value[:] = masked_values[keep_rows]
             sliced_H = (
                 cur_res.H.tocsr()[keep_rows]
                 if is_sparse_matrix(cur_res.H)
@@ -11571,20 +11594,20 @@ class HybridElectricEstimatorMixin:
                     _allow_curvature_stall_handoff=(2 if stg_h_i < 2 else False),
                 )
                 if sec_res.converged:
-                    sec_res.objective = float(np.dot(masked_weights, sec_res.residual * sec_res.residual))
+                    sec_res.objective = 0.5 * float(np.dot(masked_weights, sec_res.residual * sec_res.residual))
                     result = sec_res
                     if _can_warm_start_from(result):
                         x0 = result.x.copy()
-                    # 割线凸化使用软化权重 w_sec，用于 BDR 复检前必须清空缓存因子以便按真实 masked_weights 重建杠杆
-                    if for_bdr_recovery:
-                        cur_factor = None
-                        cur_leverage = None
-                        normalized = None
-                        self._last_estimate_cholmod_factor = None
-                        self._last_estimate_linear_factor = None
-                        _reset_anchor(result, None, None)
-                    else:
-                        cur_factor = _extract_hyb_factor(result)
+                    # 割线凸化使用软化权重 w_sec，无论 BDR 复检还是终轮收口均必须清空软权因子以便按真实 masked_weights 重建
+                    cur_factor = None
+                    cur_leverage = None
+                    normalized = None
+                    result._factor_deferred = True
+                    self._last_estimate_cholmod_factor = None
+                    self._last_estimate_linear_factor = None
+                    self._last_factor_snapshot = None
+                    _reset_anchor(result, None, None)
+                    anchor_u_cache.clear()
                     full_normalized_valid = False
                     return True
                 if sec_res.x is not None and np.all(np.isfinite(sec_res.x)) and sec_res.residual is not None:
@@ -11663,9 +11686,15 @@ class HybridElectricEstimatorMixin:
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
-                    bad_items, normalized = self.identify_bad_data(final_res, base_threshold)
+                    bad_items, sliced_norm_hyb = self.identify_bad_data(final_res, base_threshold)
                     full_normalized_valid = True
                     keep_rows_cur = np.flatnonzero(active_mask)
+                    if sliced_norm_hyb is not None and int(np.asarray(sliced_norm_hyb).size) == int(keep_rows_cur.size):
+                        full_norm_hyb = np.zeros(n_base, dtype=np.float64)
+                        full_norm_hyb[keep_rows_cur] = np.asarray(sliced_norm_hyb, dtype=np.float64)
+                        normalized = full_norm_hyb
+                    else:
+                        normalized = None
                     lev_pair = getattr(self, "_last_leverage_cache", None)
                     if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(final_res) and lev_pair[1] is not None:
                         full_lev = np.zeros(n_base, dtype=np.float64)
@@ -11695,10 +11724,12 @@ class HybridElectricEstimatorMixin:
                     ])
                     if not candidates:
                         if result.converged:
-                            final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=True)
+                            if removed:
+                                break
+                            final_res, final_norm_hyb = _finalize_masked_result(result, cur_factor, normalized, run_terminal_alm=True)
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
-                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), normalized)
+                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), final_norm_hyb)
                             return final_res, removed
                         if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
                             rescue_rounds += 1
@@ -11789,6 +11820,7 @@ class HybridElectricEstimatorMixin:
                     if used_anchor_wb and wb_cum_rows is not None:
                         anchor_removed_rows = list(wb_cum_rows)
                     else:
+                        anchor_u_cache.clear()
                         anchor_factor = cur_factor
                         anchor_H = prev_H_in
                         anchor_weights = prev_weights_in.copy()
@@ -12116,11 +12148,13 @@ class HybridElectricEstimatorMixin:
                                     not np.isfinite(prev_h_obj) or re_res_h.objective < 0.80 * prev_h_obj
                                 ):
                                     result = re_res_h
+                                    weight_boosted = True
                                     need_slice_finalize = True
                                     fe_r = getattr(self, "_last_estimate_cholmod_factor", None)
                                     cur_factor = fe_r[1] if (fe_r is not None and result.H is not None and fe_r[0] == id(result.H)) else None
                                     cur_leverage = None
                                     _reset_anchor(result, cur_factor, None)
+                                    anchor_u_cache.clear()
                                     bad_items = []
                                     normalized = None
                                     full_normalized_valid = False
@@ -12128,6 +12162,9 @@ class HybridElectricEstimatorMixin:
                                 for rc_i, ow_m, ow_e in prev_h_w:
                                     masked_weights[rc_i] = ow_m
                                     effective_base_weights[rc_i] = ow_e
+                                cur_factor = None
+                                _reset_anchor(result, None, None)
+                                anchor_u_cache.clear()
                     valid_cands = [valid_cands[up_i] for up_i in usable_hyb_p]
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
@@ -12262,7 +12299,9 @@ class HybridElectricEstimatorMixin:
                                     masked_weights[rp] = effective_base_weights[rp]
                                     active_mask[rp] = True
                                 if getattr(trial_result, "_inplace_factor_modified", True):
+                                    cur_factor = None
                                     _reset_anchor(result, None, None)
+                                    anchor_u_cache.clear()
                                 shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                                 batch_ok_streak = 0
                                 split_mid = len(orig_batch_items) // 2
@@ -12419,7 +12458,9 @@ class HybridElectricEstimatorMixin:
                     active_mask[remove_pos] = True
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     if getattr(trial_result, "_inplace_factor_modified", True):
+                        cur_factor = None
                         _reset_anchor(result, None, None)
+                        anchor_u_cache.clear()
                     shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                     single_rejects += 1
                     if single_rejects >= 12:

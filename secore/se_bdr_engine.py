@@ -348,11 +348,30 @@ def run_initial_robust_warmup_stage(
             for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist())
         ]
         if hub_usable:
-            # 原地切换至 Huber 稳健状态点时必须同步刷新 H，保证 (x, residual, H) 三元组严格一致
+            # 原地切换至 Huber 稳健状态点时必须同步刷新 (H, z_est, residual, objective)，
+            # 尤其是当 x_hub_seed 为经部分越界 clip 后的 x_hub_safe 时，严禁混入未 clip 点的 z_hub/r_hub
+            z_seed = z_hub.copy()
+            r_seed = r_hub.copy()
+            if not hub_healthy:
+                try:
+                    z_tmp = np.empty(n_base, dtype=np.float64)
+                    r_tmp = np.empty(n_base, dtype=np.float64)
+                    evaluate_fn(x_hub_seed, z_tmp)
+                    residual_fn(z_tmp, r_tmp)
+                    if np.all(np.isfinite(z_tmp)) and np.all(np.isfinite(r_tmp)):
+                        z_seed = z_tmp
+                        r_seed = r_tmp
+                except Exception:
+                    pass
             result.H = jacobian_fn(x_hub_seed)
             result.x = x_hub_seed.copy()
-            result.z_est = z_hub.copy()
-            result.residual = r_hub.copy()
+            result.z_est = z_seed
+            result.residual = r_seed
+            if hasattr(result, "objective"):
+                result.objective = 0.5 * float(np.dot(base_weights, r_seed * r_seed))
+            if hasattr(result, "residual_inf"):
+                act_m_h = base_weights > 0.0
+                result.residual_inf = float(np.linalg.norm(r_seed[act_m_h], np.inf)) if np.any(act_m_h) else 0.0
     return result, x0, huber_warmup_items
 
 
@@ -638,12 +657,15 @@ def run_fast_bdr_screen_stage(
             n_prev_rows = int(prev_H.shape[0])
             if rem_unique and 0 <= rem_unique[0] and rem_unique[-1] < n_prev_rows and len(rem_unique) == len(removed_local_rows):
                 if n_prev_rows == n_rows:
-                    # 定长掩码模式（fluid_se / 电侧掩码）：被删行上一轮权重必 > 0 且本轮权重必 == 0，其余行权重未跨轮漂移
+                    # 定长掩码模式（fluid_se / 电侧掩码）：被删行上一轮权重必 > 0 且本轮权重必 == 0，
+                    # 同时严格校验非删行权重未发生重锚改权、IRLS 变权或重激活漂移
                     pw_arr = np.asarray(prev_weights, dtype=np.float64)
                     cw_arr = np.asarray(weights, dtype=np.float64)
                     dropped_mask = (pw_arr > 0.0) & (cw_arr <= 0.0)
                     if int(np.count_nonzero(dropped_mask)) == len(rem_unique) and bool(np.all(dropped_mask[rem_unique])):
-                        inc_rows_ok = True
+                        keep_same_m = ~dropped_mask
+                        if np.allclose(pw_arr[keep_same_m], cw_arr[keep_same_m], rtol=1e-9, atol=1e-12):
+                            inc_rows_ok = True
                 elif n_prev_rows - n_rows == len(rem_unique):
                     # 缩行模式（multi_energy_se）：行数差严格等于本轮删去行数
                     inc_rows_ok = True
@@ -817,12 +839,12 @@ def try_scaled_woodbury_tail_warm_start(
         w_trial[list(removed_local_rows)] = 0.0
         r_arr = np.asarray(residual, dtype=np.float64)
         rhs_pu = np.asarray(H_pu.T @ (w_trial * r_arr), dtype=np.float64).ravel()
-        dx_pu, _ = solve_woodbury_after_row_removal(
-            factor,
+        dx_pu = solve_woodbury_after_row_removal(
             H_pu,
             w_cur,
             list(removed_local_rows),
             rhs_pu,
+            factor,
         )
         if dx_pu is None or int(dx_pu.size) != int(base_x.size) or not np.all(np.isfinite(dx_pu)):
             return None
@@ -1006,7 +1028,11 @@ def run_terminal_huber_fallback_stage(
         if warm_hb is None:
             continue
         x_hb, r_hb, _ = warm_hb
-        if not np.all(np.isfinite(x_hb)) or int(r_hb.size) != int(w_base.size):
+        if (
+            not np.all(np.isfinite(x_hb))
+            or int(r_hb.size) != int(w_base.size)
+            or not np.all(np.isfinite(r_hb))
+        ):
             continue
         w_hb_eff = w_base.copy()
         if np.any(real_m):
@@ -1018,7 +1044,10 @@ def run_terminal_huber_fallback_stage(
             if np.any(over_hb):
                 idx_hb = np.flatnonzero(real_m)[over_hb]
                 w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
-        hb_fin = estimate_final_fn(x_hb, w_hb_eff)
+        try:
+            hb_fin = estimate_final_fn(x_hb, w_hb_eff)
+        except Exception:
+            hb_fin = None
         if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
             if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
                 hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))

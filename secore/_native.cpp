@@ -439,6 +439,9 @@ static bool run_supernodal_selected_inverse(
 
         // 快路径 C：单列多子行（w == 1, u >= 2），零分配双指针/查块计算
         if (w == 1) {
+            if (u < 0 || m <= 0 || ldata[s0] == 0.0 || !std::isfinite(ldata[s0])) {
+                return false;
+            }
             const double inv_l0 = 1.0 / ldata[s0];
             const double inv_l0_sq = inv_l0 * inv_l0;
             L21_buf.resize(static_cast<size_t>(u));
@@ -789,12 +792,31 @@ static PyObject* py_supernodal_selected_inverse(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "ldata and zdata must be float64");
         return nullptr;
     }
+    if (n_int < 0 || indptr.size != static_cast<int64_t>(n_int) + 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid n or indptr size in supernodal_selected_inverse");
+        return nullptr;
+    }
+    const int64_t nnz = indptr.ptr[n_int];
+    const int64_t l_len = static_cast<int64_t>(g_ldata.view.len / 8);
+    const int64_t z_len = static_cast<int64_t>(g_zdata.view.len / 8);
+    if (nnz < 0 || indices.size < nnz || l_len < nnz || z_len < nnz) {
+        PyErr_SetString(PyExc_ValueError, "buffer length smaller than nnz in supernodal_selected_inverse");
+        return nullptr;
+    }
     const double* ldata = static_cast<const double*>(g_ldata.view.buf);
     double* zdata = static_cast<double*>(g_zdata.view.buf);
     bool ok = false;
+    bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
-    ok = run_supernodal_selected_inverse(static_cast<int32_t>(n_int), indptr.ptr, indices.ptr, ldata, zdata);
+    try {
+        ok = run_supernodal_selected_inverse(static_cast<int32_t>(n_int), indptr.ptr, indices.ptr, ldata, zdata);
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
     Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
     if (!ok) {
         Py_RETURN_FALSE;
     }
@@ -1032,91 +1054,127 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
         !ja.bind(g_ja.view, "ja")) {
         return nullptr;
     }
+    if (g_ad.view.itemsize != 8 || g_aout.view.itemsize != 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in assemble_aat_upper_csr");
+        return nullptr;
+    }
+    if (n_int < 0 || ap.size < 1 || ia.size < static_cast<int64_t>(n_int) + 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid dimensions in assemble_aat_upper_csr");
+        return nullptr;
+    }
     const double* ad = static_cast<const double*>(g_ad.view.buf);
     double* a_out = static_cast<double*>(g_aout.view.buf);
     const int32_t n = static_cast<int32_t>(n_int);
+    if (ia.ptr[n] > static_cast<int64_t>(g_aout.view.len / 8) || ia.ptr[n] > ja.size) {
+        PyErr_SetString(PyExc_ValueError, "output buffer too small in assemble_aat_upper_csr");
+        return nullptr;
+    }
     const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
 
+    bool bounds_ok = true;
+    bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
-    // Step 1: 跳过 0.0 权重元素，将 A_csc (n x m) 转为压缩行主序 (r_ptr, r_col, r_val)
-    // 列号天然递增有序，每行内列索引无需排序
-    std::vector<int64_t> r_ptr(static_cast<size_t>(n) + 1, 0);
-    for (int32_t col = 0; col < m_cols; ++col) {
-        int64_t s = ap.ptr[col];
-        int64_t e = ap.ptr[col + 1];
-        for (int64_t p = s; p < e; ++p) {
-            if (ad[p] != 0.0) {
-                r_ptr[static_cast<size_t>(ai.ptr[p]) + 1] += 1;
-            }
-        }
-    }
-    for (int32_t i = 0; i < n; ++i) {
-        r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
-    }
-    const int64_t nz_total = r_ptr[n];
-    std::vector<int32_t> r_col(static_cast<size_t>(nz_total));
-    std::vector<double> r_val(static_cast<size_t>(nz_total));
-    std::vector<int64_t> cur_pos = r_ptr;
-    for (int32_t col = 0; col < m_cols; ++col) {
-        int64_t s = ap.ptr[col];
-        int64_t e = ap.ptr[col + 1];
-        for (int64_t p = s; p < e; ++p) {
-            double v = ad[p];
-            if (v != 0.0) {
-                int32_t row = ai.ptr[p];
-                int64_t dst = cur_pos[row]++;
-                r_col[dst] = col;
-                r_val[dst] = v;
-            }
-        }
-    }
-
-    // Step 2: OpenMP 按行并行计算上三角固定模式数值（每行写独立切片，零锁零竞争）
-    const int n_threads = (n >= 2048) ? resolve_openmp_threads() : 1;
-    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 128)
-    for (int32_t i = 0; i < n; ++i) {
-        const int32_t gs = ia.ptr[i];
-        const int32_t ge = ia.ptr[i + 1];
-        const int64_t is = r_ptr[i];
-        const int64_t ie = r_ptr[i + 1];
-        const int32_t* ci = r_col.data() + is;
-        const double* vi = r_val.data() + is;
-        const int64_t li = ie - is;
-
-        for (int32_t gp = gs; gp < ge; ++gp) {
-            const int32_t j = ja.ptr[gp];
-            if (j == i) {
-                double acc = damping;
-                for (int64_t k = 0; k < li; ++k) {
-                    acc += vi[k] * vi[k];
+    try {
+        // Step 1: 跳过 0.0 权重元素，将 A_csc (n x m) 转为压缩行主序 (r_ptr, r_col, r_val)
+        // 列号天然递增有序，每行内列索引无需排序
+        std::vector<int64_t> r_ptr(static_cast<size_t>(n) + 1, 0);
+        for (int32_t col = 0; col < m_cols && bounds_ok; ++col) {
+            int64_t s = ap.ptr[col];
+            int64_t e = ap.ptr[col + 1];
+            for (int64_t p = s; p < e; ++p) {
+                if (ad[p] != 0.0) {
+                    const int32_t row = ai.ptr[p];
+                    if (row < 0 || row >= n) {
+                        bounds_ok = false;
+                        break;
+                    }
+                    r_ptr[static_cast<size_t>(row) + 1] += 1;
                 }
-                a_out[gp] = acc;
-            } else {
-                const int64_t js = r_ptr[j];
-                const int64_t je = r_ptr[j + 1];
-                const int32_t* cj = r_col.data() + js;
-                const double* vj = r_val.data() + js;
-                const int64_t lj = je - js;
-                int64_t pi = 0, pj = 0;
-                double acc = 0.0;
-                while (pi < li && pj < lj) {
-                    int32_t a_c = ci[pi];
-                    int32_t b_c = cj[pj];
-                    if (a_c == b_c) {
-                        acc += vi[pi] * vj[pj];
-                        ++pi;
-                        ++pj;
-                    } else if (a_c < b_c) {
-                        ++pi;
-                    } else {
-                        ++pj;
+            }
+        }
+        if (bounds_ok) {
+            for (int32_t i = 0; i < n; ++i) {
+                r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
+            }
+            const int64_t nz_total = r_ptr[n];
+            std::vector<int32_t> r_col(static_cast<size_t>(nz_total));
+            std::vector<double> r_val(static_cast<size_t>(nz_total));
+            std::vector<int64_t> cur_pos = r_ptr;
+            for (int32_t col = 0; col < m_cols; ++col) {
+                int64_t s = ap.ptr[col];
+                int64_t e = ap.ptr[col + 1];
+                for (int64_t p = s; p < e; ++p) {
+                    double v = ad[p];
+                    if (v != 0.0) {
+                        int32_t row = ai.ptr[p];
+                        int64_t dst = cur_pos[row]++;
+                        r_col[dst] = col;
+                        r_val[dst] = v;
                     }
                 }
-                a_out[gp] = acc;
+            }
+
+            // Step 2: OpenMP 按行并行计算上三角固定模式数值（每行写独立切片，零锁零竞争）
+            const int n_threads = (n >= 2048) ? resolve_openmp_threads() : 1;
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 128)
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t gs = ia.ptr[i];
+                const int32_t ge = ia.ptr[i + 1];
+                const int64_t is = r_ptr[i];
+                const int64_t ie = r_ptr[i + 1];
+                const int32_t* ci = r_col.data() + is;
+                const double* vi = r_val.data() + is;
+                const int64_t li = ie - is;
+
+                for (int32_t gp = gs; gp < ge; ++gp) {
+                    const int32_t j = ja.ptr[gp];
+                    if (j < 0 || j >= n) {
+                        a_out[gp] = 0.0;
+                        continue;
+                    }
+                    if (j == i) {
+                        double acc = damping;
+                        for (int64_t k = 0; k < li; ++k) {
+                            acc += vi[k] * vi[k];
+                        }
+                        a_out[gp] = acc;
+                    } else {
+                        const int64_t js = r_ptr[j];
+                        const int64_t je = r_ptr[j + 1];
+                        const int32_t* cj = r_col.data() + js;
+                        const double* vj = r_val.data() + js;
+                        const int64_t lj = je - js;
+                        int64_t pi = 0, pj = 0;
+                        double acc = 0.0;
+                        while (pi < li && pj < lj) {
+                            int32_t a_c = ci[pi];
+                            int32_t b_c = cj[pj];
+                            if (a_c == b_c) {
+                                acc += vi[pi] * vj[pj];
+                                ++pi;
+                                ++pj;
+                            } else if (a_c < b_c) {
+                                ++pi;
+                            } else {
+                                ++pj;
+                            }
+                        }
+                        a_out[gp] = acc;
+                    }
+                }
             }
         }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
     }
     Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in assemble_aat_upper_csr");
+        return nullptr;
+    }
 
     Py_RETURN_TRUE;
 }
@@ -1233,9 +1291,21 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
         !ja.bind(g_ja.view, "ja")) {
         return nullptr;
     }
+    if (g_ad.view.itemsize != 8 || g_aout.view.itemsize != 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in assemble_aat_upper_csr_cached");
+        return nullptr;
+    }
+    if (n_int < 0 || ia.size < static_cast<int64_t>(n_int) + 1 || rptr.size < static_cast<int64_t>(n_int) + 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid dimensions in assemble_aat_upper_csr_cached");
+        return nullptr;
+    }
     const double* ad = static_cast<const double*>(g_ad.view.buf);
     double* a_out = static_cast<double*>(g_aout.view.buf);
     const int32_t n = static_cast<int32_t>(n_int);
+    if (ia.ptr[n] > static_cast<int64_t>(g_aout.view.len / 8) || ia.ptr[n] > ja.size) {
+        PyErr_SetString(PyExc_ValueError, "output buffer too small in assemble_aat_upper_csr_cached");
+        return nullptr;
+    }
 
     int pattern_miss = 0;
     Py_BEGIN_ALLOW_THREADS
@@ -2194,7 +2264,8 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
     }
     if (bounds_ok) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(m >= 4096)
+        const int n_threads = (m >= 4096) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 4096)
 #endif
         for (int64_t k = 0; k < m; ++k) {
             const double vi = v[bi.ptr[k]];
@@ -2269,7 +2340,6 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     const double* c_arr = static_cast<const double*>(g_c.view.buf);
     const double* se = static_cast<const double*>(g_se.view.buf);
     double* out = static_cast<double*>(g_out.view.buf);
-    const double qs2 = q_s * q_s;
     bool bounds_ok = true;
     Py_BEGIN_ALLOW_THREADS
     for (int64_t k = 0; k < m; ++k) {
@@ -2283,7 +2353,8 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     }
     if (bounds_ok) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(m >= 4096)
+        const int n_threads = (m >= 4096) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 4096)
 #endif
         for (int64_t k = 0; k < m; ++k) {
             const double d = x[ei.ptr[k]] - x[ej.ptr[k]];

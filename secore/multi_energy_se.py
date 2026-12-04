@@ -170,7 +170,8 @@ class MultiEnergySEResult:
 
     @property
     def bad_data_count(self) -> int:
-        return sum(len(getattr(estimator, "bad_data", ())) for estimator in self.fluid_estimators.values())
+        el_cnt = len(getattr(self.electric, "bad_data", ())) if self.electric is not None else 0
+        return el_cnt + sum(len(getattr(estimator, "bad_data", ())) for estimator in self.fluid_estimators.values())
 
 
 @dataclass(frozen=True)
@@ -888,11 +889,15 @@ class MultiEnergyEstimatorMixin:
                         + steam_estimator.base_enthalpy
                         + steam_node
                     )
+                    safe_h_init = max(
+                        float(steam_network.node_enthalpy[steam_node]),
+                        condensate_enthalpy + 1.0e-3,
+                    )
                     dependent_setpoint = steam_electric_dependent_value(
                         coupling,
                         controlled_setpoint,
                         electric_scale,
-                        float(steam_network.node_enthalpy[steam_node]),
+                        safe_h_init,
                         condensate_enthalpy,
                     )
                 pending.append(
@@ -1361,11 +1366,15 @@ class MultiEnergyEstimatorMixin:
             )
             dependent_setpoint = float(item.dependent_setpoint)
             if item.steam_electric:
+                safe_h_layout = max(
+                    float(initial_state[item.steam_enthalpy_col]),
+                    float(item.condensate_enthalpy) + 1.0e-3,
+                )
                 dependent_setpoint = steam_electric_dependent_value(
                     coupling,
                     item.controlled_setpoint,
                     item.power_scale,
-                    float(initial_state[item.steam_enthalpy_col]),
+                    safe_h_layout,
                     item.condensate_enthalpy,
                 )
             endpoint = item.dependent if direct_fluid_electric else t1
@@ -1374,31 +1383,9 @@ class MultiEnergyEstimatorMixin:
                 if direct_fluid_electric
                 else t1_value
             )
-            if item.steam_electric:
-                electric_value = (
-                    item.controlled_setpoint
-                    if item.controlled.domain in {"ac", "dc"}
-                    else dependent_setpoint
-                )
-                steam_flow = (
-                    item.controlled_setpoint
-                    if item.controlled.domain == "steam"
-                    else dependent_setpoint
-                )
-                steam_kw = (
-                    steam_flow
-                    * (
-                        float(initial_state[item.steam_enthalpy_col])
-                        - item.condensate_enthalpy
-                    )
-                    / 3.6
-                )
-                normalization = max(
-                    1.0,
-                    abs(electric_value * item.power_scale),
-                    abs(steam_kw * float(coupling.steam_electric_coeff)),
-                )
-            elif direct_fluid_electric:
+            if direct_fluid_electric:
+                # steam_electric / gas_electric / hydrogen_electric 残差均为 (dependent_value - expected)，
+                # 归一化必须采用与残差同量纲的 (endpoint_value, dependent_setpoint)，严禁混用 kW 有名值导致权重坍塌
                 normalization = max(1.0, abs(endpoint_value), abs(dependent_setpoint))
             else:
                 normalization = max(
@@ -1455,11 +1442,7 @@ class MultiEnergyEstimatorMixin:
                 if direct_fluid_electric else ()
             )
             prior_state_col = -1
-            if (
-                item.hydrogen_electric
-                and coupling.hydrogen_electric_direction == "E2H"
-                and coupling.control_type == "P"
-            ):
+            if item.hydrogen_electric:
                 controlled_row = endpoint_jacobians[item.controlled.provider].getrow(
                     item.controlled.row
                 )
@@ -2693,10 +2676,17 @@ class MultiEnergyEstimatorMixin:
                     fl_ok = False
                     break
             has_cpl_pf_drop = bool(getattr(self, "_multi_energy_coupling_prefilter_dropped", ()))
+            has_cleared_local_rows = any(
+                bool(getattr(p, "controlled_measurement_rows", ()))
+                or bool(getattr(p, "dependent_measurement_rows", ()))
+                or bool(getattr(p, "heat_power_measurement_rows", ()))
+                for p in getattr(self, "_multi_energy_coupling_plans", ())
+            )
             if (
                 el_ok
                 and fl_ok
                 and (not has_cpl_pf_drop)
+                and (not has_cleared_local_rows)
                 and (int(self.electric_state_count) + fl_state_sum == int(self.multi_energy_state_count))
             ):
                 result = enrich_observability_transparency(
@@ -3735,10 +3725,14 @@ class MultiEnergyEstimatorMixin:
             st_slice_me = measurement_table_status_code(sub_tbl_hub)
             mt_slice_hub = np.asarray(sub_tbl_hub.meas_type_code, dtype=np.int16)
             dt_slice_hub = np.asarray(sub_tbl_hub.device_type_code, dtype=np.int16)
+            th_bal_me = tuple(
+                int(MEAS_TYPE_CODES[k]) for k in ("TS_BALANCE", "TR_BALANCE", "H_BALANCE") if k in MEAS_TYPE_CODES
+            )
             non_zi_hub = (
                 (mt_slice_hub != MEAS_TYPE_FLOW_BALANCE)
                 & (~np.isin(dt_slice_hub, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
                 & (mt_slice_hub != MEAS_TYPE_P_LOSS_BALANCE)
+                & (~np.isin(mt_slice_hub, th_bal_me) if th_bal_me else True)
             )
             me_huber_real_mask = (
                 (rows < ctrl_s_me)
@@ -5175,6 +5169,10 @@ class MultiEnergyEstimatorMixin:
 
         row_f_scale = np.ones(rows_arr.size, dtype=np.float64)
         any_mixed_frozen = False
+        saved_fluid_iters = {
+            fk_p: getattr(fest_p, "_cur_solve_iter", 99)
+            for fk_p, fest_p in self.fluid_estimators.items()
+        }
         for fk_p, fest_p in self.fluid_estimators.items():
             fest_p._cur_solve_iter = 99
             sl_p = self.fluid_state_slices.get(fk_p)
@@ -5549,6 +5547,16 @@ class MultiEnergyEstimatorMixin:
                     refreshed_me_fac = None
             self._last_estimate_cholmod_factor = (id(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
             self._last_estimate_linear_factor = (id(res), refreshed_me_fac) if refreshed_me_fac is not None else None
+            self._last_factor_snapshot = (
+                SolveFactorSnapshot(
+                    h_id=id(res.H),
+                    aat_solver=rt_me[0] if (isinstance(rt_me, tuple) and len(rt_me) == 2) else None,
+                    linear_factor=refreshed_me_fac,
+                    is_unscaled_undamped=True,
+                )
+                if (res.H is not None and refreshed_me_fac is not None)
+                else None
+            )
             self.multi_energy_estimate_result = res
         abs_eq_max_m = (
             float(np.max(np.abs((res.residual if (res.residual is not None and res.residual.size == rows_arr.size) else r0)[eq_rows])))
@@ -5622,6 +5630,10 @@ class MultiEnergyEstimatorMixin:
                                         res.objective = float(self._weighted_objective(w_cur, r_th))
                                         res.residual_inf = float(np.linalg.norm(r_th, np.inf)) if r_th.size else 0.0
                                         res.H = self._multi_energy_jacobian_sparse(cand_th)[rows_arr]
+                                        # 热力子空间消元原地更新了 res.x / res.H，必须同步失效旧线性因子与快照，防终检错配
+                                        self._last_estimate_cholmod_factor = None
+                                        self._last_estimate_linear_factor = None
+                                        self._last_factor_snapshot = None
                                         H_csr_m = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
                                         r_chk_m = r_th
                                         th_acc = True
@@ -5679,6 +5691,10 @@ class MultiEnergyEstimatorMixin:
                     res.converged = True
                     res.max_correction = min(float(res.max_correction), kkt_me_sc)
                     self.multi_energy_estimate_result = res
+        for fk_p, old_it_p in saved_fluid_iters.items():
+            fest_p = self.fluid_estimators.get(fk_p)
+            if fest_p is not None:
+                fest_p._cur_solve_iter = old_it_p
         return res
 
     @staticmethod
@@ -6007,6 +6023,10 @@ class MultiEnergyEstimatorMixin:
                 electric_table,
             )
             self.electric_estimate_result = electric_estimate
+            try:
+                self.apply_state(electric_estimate.x)
+            except Exception:
+                pass
             if skip_bad_data:
                 elec_bad_slice, elec_norm_slice = [], np.asarray([], dtype=np.float64)
             else:
@@ -6716,6 +6736,7 @@ class MultiEnergyEstimatorMixin:
             for gr, old_p in prev_pseudo_c.items():
                 me_is_pseudo[gr] = old_p
             del removed[n_removed_before_c:]
+            del removed_global_rows[n_removed_before_c:]
             return False
 
         me_micro_stall_streak = 0

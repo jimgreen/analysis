@@ -192,7 +192,21 @@ _DC_DEVICE_CODES = np.asarray(
 _FLUID_PRESSURE_NAMES = frozenset(("PRESSURE", "PRESSURE_FROM", "PRESSURE_TO", "P_FROM", "P_TO"))
 _FLUID_FLOW_NAMES = frozenset(("FLOW", "FLOW_FROM", "FLOW_TO"))
 _FLUID_TEMP_NAMES = frozenset(
-    ("TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO", "TEMP_SUPPLY", "TEMP_RETURN", "TEMP_FROM", "TEMP_TO")
+    (
+        "TEMPERATURE",
+        "T_SUPPLY",
+        "T_RETURN",
+        "T_FROM",
+        "T_TO",
+        "TS_FROM",
+        "TS_TO",
+        "TR_FROM",
+        "TR_TO",
+        "TEMP_SUPPLY",
+        "TEMP_RETURN",
+        "TEMP_FROM",
+        "TEMP_TO",
+    )
 )
 _FLUID_ENTHALPY_NAMES = frozenset(("ENTHALPY", "H_FROM", "H_TO"))
 _FLUID_HEAT_NAMES = frozenset(("HEAT",))
@@ -496,7 +510,9 @@ def prefilter_electric_measurements(
     - ``reasons`` 为整张表对应的逐行预过滤原因字符串数组，并挂接至 ``table.prefilter_reason``。
     """
     value = np.asarray(table.value, dtype=np.float64)
-    valid = np.asarray(table.valid, dtype=bool)
+    if not (isinstance(table.valid, np.ndarray) and table.valid.dtype == np.bool_):
+        table.valid = np.asarray(table.valid, dtype=bool)
+    valid = table.valid
     weight = np.asarray(table.weight, dtype=np.float64)
     status = measurement_table_status_code(table)
     n_rows = int(value.size)
@@ -873,6 +889,8 @@ def apply_electric_cross_measurement_prefilter(
             (DEVICE_TYPE_DCZeroBranch, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
             (DEVICE_TYPE_DCBreak, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
             (DEVICE_TYPE_DCBreak, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
+            (DEVICE_TYPE_DCSwitch, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
+            (DEVICE_TYPE_DCSwitch, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
             (DEVICE_TYPE_DCDCConverter, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
             (DEVICE_TYPE_DCDCConverter, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
             (DEVICE_TYPE_DCGenerator, MEAS_TYPE_P_GEN, (MEAS_TYPE_V_GEN,), MEAS_TYPE_I_GEN),
@@ -1110,6 +1128,7 @@ def apply_fluid_cross_measurement_prefilter(
     margin = _opt_finite_limit(params, "prefilter_heat_ts_tr_margin")
     if margin is None or margin < 0.0:
         return 0
+    eff_margin = max(float(margin), 0.5)
     n_rows = int(vals.size)
     if n_rows < 2 or dt_code.size != n_rows or device_pos.size != n_rows:
         return 0
@@ -1120,6 +1139,7 @@ def apply_fluid_cross_measurement_prefilter(
 
     ts_med = float(np.median(vals[ts_rows]))
     tr_med = float(np.median(vals[tr_rows]))
+    has_net_anchor = (ts_rows.size >= 2) and (tr_rows.size >= 2) and (ts_med > tr_med + eff_margin)
     # 建 O(k) 映射对齐同一 (dt_code, device_pos) 的供/回水温度
     tr_map: Dict[Tuple[int, int], List[int]] = {}
     for r_r in tr_rows.tolist():
@@ -1135,23 +1155,28 @@ def apply_fluid_cross_measurement_prefilter(
         t_s = float(vals[r_s])
         for r_r in r_r_list:
             t_r = float(vals[r_r])
-            if t_s < t_r - float(margin):
-                # 按与全网供/回水中位数的偏差精准识别离群通道
-                err_s = abs(t_s - ts_med)
-                err_r = abs(t_r - tr_med)
-                s_extreme = (ts_med > tr_med) and (t_s < tr_med - float(margin))
-                r_extreme = (ts_med > tr_med) and (t_r > ts_med + float(margin))
-                if s_extreme and r_extreme:
-                    bad_rows.append(r_s)
-                    bad_rows.append(r_r)
-                elif err_s > err_r:
-                    bad_rows.append(r_s)
-                elif err_r > err_s:
-                    bad_rows.append(r_r)
+            if t_s < t_r - eff_margin:
+                if has_net_anchor:
+                    # 按与全网供/回水中位数的偏差精准识别离群通道
+                    err_s = abs(t_s - ts_med)
+                    err_r = abs(t_r - tr_med)
+                    s_extreme = t_s < tr_med - eff_margin
+                    r_extreme = t_r > ts_med + eff_margin
+                    if s_extreme and r_extreme:
+                        bad_rows.append(r_s)
+                        bad_rows.append(r_r)
+                    elif err_s > err_r:
+                        bad_rows.append(r_s)
+                    elif err_r > err_s:
+                        bad_rows.append(r_r)
                 else:
-                    # 无全网中位数区分（如单节点双测点）时仅当单边明显极端才剔除，否则双剔交由伪量测/BDR兜底
-                    bad_rows.append(r_s)
-                    bad_rows.append(r_r)
+                    # 无全网中位数区分（如单节点双测点）时仅当单边明显落出常规供热温区才剔除该边，严禁无条件双杀致失观
+                    s_oob = (t_s < 10.0) or (t_s > 220.0)
+                    r_oob = (t_r < 0.0) or (t_r > 180.0)
+                    if s_oob and not r_oob:
+                        bad_rows.append(r_s)
+                    elif r_oob and not s_oob:
+                        bad_rows.append(r_r)
     if not bad_rows:
         return 0
     b_arr = np.asarray(sorted(set(bad_rows)), dtype=np.intp)

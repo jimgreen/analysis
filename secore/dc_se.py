@@ -6518,7 +6518,13 @@ class DCStateEstimator:
         if n_state <= 0:
             return False
         src_meas = self.active_measurements if measurements is None else measurements
-        act_tbl = getattr(src_meas, "table", None)
+        if isinstance(src_meas, dict):
+            try:
+                act_tbl = self._common_measurement_plan_table(src_meas).table
+            except Exception:
+                act_tbl = None
+        else:
+            act_tbl = getattr(src_meas, "table", None)
         if (
             act_tbl is None
             or getattr(act_tbl, "device_type_code", None) is None
@@ -6541,6 +6547,9 @@ class DCStateEstimator:
             & (w_a > 0.0)
             & (dp_a >= 0)
         )
+        avail_a = getattr(act_tbl, "available", None)
+        if avail_a is not None and int(np.asarray(avail_a).size) == dt_a.size:
+            ok_m &= np.asarray(avail_a, dtype=bool)
         if int(np.count_nonzero(ok_m)) < n_state:
             return False
 
@@ -6778,14 +6787,18 @@ class DCStateEstimator:
             if measurements is None
             else None
         )
-        # 0 ms 直流构造性可观测性快检：在冷启动/大网直测覆盖或支路生成树满秩场景跳过稀疏雅可比构造与匹配
+        # 0 ms 直流构造性可观测性快检：仅在默认非奇异工作点（x is None）且无外部传入矩阵时启用
         if (
-            H is None
+            x is None
+            and H is None
             and normal_matrix is None
             and normal_factor_diag is None
             and self._fast_constructive_observability_certificate(measurements)
         ):
-            m_cnt_fast = self._measurement_count(measurements)
+            if src_tbl_for_obs is not None and getattr(src_tbl_for_obs, "valid", None) is not None:
+                m_cnt_fast = int(np.count_nonzero(np.asarray(src_tbl_for_obs.valid, dtype=bool)))
+            else:
+                m_cnt_fast = self._measurement_count(measurements)
             fast_res = enrich_observability_transparency(
                 ObservabilityResult(
                     observable=True,
@@ -8443,6 +8456,11 @@ class DCStateEstimator:
         dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
         val_arr = np.asarray(tbl.valid, dtype=bool)
         eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr & (weight_vec > 0.0))
+        if self.n_state >= 10000 and eq_rows.size > 0:
+            # 超大规模电网高权紧零注入行 (>1e4) 与低权软平衡行混排时优先聚焦紧零注入流形
+            tight_eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr & (weight_vec > 1.0e4))
+            if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
+                eq_rows = tight_eq_rows
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -8505,6 +8523,10 @@ class DCStateEstimator:
             cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
             cur_res.H = self.jacobian_sparse(x_p, plan_tables)
             cur_res.gain = None
+            cur_res._factor_deferred = False
+            self._last_leverage_cache = None
+            self._last_adaptive_bad_threshold = None
+            self._last_bad_data_cache = None
             refreshed_fac = None
             rt_pair = getattr(self, "_last_estimate_aat_runtime", None)
             if isinstance(rt_pair, tuple) and len(rt_pair) == 2 and rt_pair[0] is not None and cur_res.H is not None:
@@ -9496,6 +9518,12 @@ class DCStateEstimator:
                 for plan_tbl in sliced_tables.values():
                     if getattr(plan_tbl, "table", None) is sliced_table and getattr(plan_tbl, "weight", None) is not None and plan_tbl.weight is not sliced_table.weight:
                         plan_tbl.weight[:] = synced_weights
+            if masked_values is not None and int(masked_values.size) == n_base:
+                synced_values = masked_values[keep_rows]
+                sliced_table.value[:] = synced_values
+                for plan_tbl in sliced_tables.values():
+                    if getattr(plan_tbl, "table", None) is sliced_table and getattr(plan_tbl, "value", None) is not None and plan_tbl.value is not sliced_table.value:
+                        plan_tbl.value[:] = synced_values
             sliced_H = cur_res.H.tocsr()[keep_rows] if is_sparse_matrix(cur_res.H) else (cur_res.H[keep_rows] if cur_res.H is not None else None)
             sliced_res_vec = cur_res.residual[keep_rows].copy()
             sliced_z_est = cur_res.z_est[keep_rows].copy()
@@ -10002,9 +10030,15 @@ class DCStateEstimator:
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
                     final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
-                    bad_items, normalized = self.identify_bad_data(final_res, base_threshold)
+                    bad_items, sliced_norm_dc = self.identify_bad_data(final_res, base_threshold)
                     full_normalized_valid = True
                     keep_rows_cur = np.flatnonzero(active_mask)
+                    if sliced_norm_dc is not None and int(np.asarray(sliced_norm_dc).size) == int(keep_rows_cur.size):
+                        full_norm_dc = np.zeros(n_base, dtype=np.float64)
+                        full_norm_dc[keep_rows_cur] = np.asarray(sliced_norm_dc, dtype=np.float64)
+                        normalized = full_norm_dc
+                    else:
+                        normalized = None
                     lev_pair = getattr(self, "_last_leverage_cache", None)
                     if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(final_res) and lev_pair[1] is not None:
                         full_lev = np.zeros(n_base, dtype=np.float64)
@@ -10029,10 +10063,12 @@ class DCStateEstimator:
                     ])
                     if not candidates:
                         if result.converged:
-                            final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=True)
+                            if removed:
+                                break
+                            final_res, final_norm_dc = _finalize_masked_result(result, cur_factor, normalized, run_terminal_alm=True)
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
-                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), normalized)
+                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), final_norm_dc)
                             return final_res, removed
                         if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                             rescue_rounds += 1
@@ -10097,6 +10133,7 @@ class DCStateEstimator:
                     if used_anchor_wb and wb_cum_rows is not None:
                         anchor_removed_rows = list(wb_cum_rows)
                     else:
+                        anchor_u_cache.clear()
                         anchor_factor = cur_factor
                         anchor_H = prev_H_in
                         anchor_weights = prev_weights_in.copy()
@@ -10411,11 +10448,13 @@ class DCStateEstimator:
                                     not np.isfinite(prev_dc_obj) or re_res_dc.objective < 0.80 * prev_dc_obj
                                 ):
                                     result = re_res_dc
+                                    weight_boosted = True
                                     need_slice_finalize = True
                                     fac_p_d = getattr(self, "_last_estimate_cholmod_factor", None)
                                     cur_factor = fac_p_d[1] if (isinstance(fac_p_d, tuple) and len(fac_p_d) == 2 and fac_p_d[0] == id(result)) else None
                                     cur_leverage = None
                                     _reset_anchor(result, cur_factor, None)
+                                    anchor_u_cache.clear()
                                     bad_items = []
                                     normalized = None
                                     full_normalized_valid = False
@@ -10423,6 +10462,9 @@ class DCStateEstimator:
                                 for rc_i, ow_m, ow_e in prev_dc_w:
                                     masked_weights[rc_i] = ow_m
                                     effective_base_weights[rc_i] = ow_e
+                                cur_factor = None
+                                _reset_anchor(result, None, None)
+                                anchor_u_cache.clear()
                     valid_cands = [valid_cands[up_i] for up_i in usable_dc_p]
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
@@ -10536,7 +10578,9 @@ class DCStateEstimator:
                                     masked_weights[rp] = effective_base_weights[rp]
                                     active_mask[rp] = True
                                 if getattr(trial_result, "_inplace_factor_modified", True):
+                                    cur_factor = None
                                     _reset_anchor(result, None, None)
+                                    anchor_u_cache.clear()
                                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                                 batch_ok_streak = 0
@@ -10666,7 +10710,9 @@ class DCStateEstimator:
                     active_mask[remove_pos] = True
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     if getattr(trial_result, "_inplace_factor_modified", True):
+                        cur_factor = None
                         _reset_anchor(result, None, None)
+                        anchor_u_cache.clear()
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
@@ -10771,9 +10817,15 @@ class DCStateEstimator:
                         _max_iter_cap=None,
                     )
                     if sec_dc_res.converged:
-                        sec_dc_res.objective = float(np.dot(masked_weights, sec_dc_res.residual * sec_dc_res.residual))
+                        sec_dc_res.objective = 0.5 * float(np.dot(masked_weights, sec_dc_res.residual * sec_dc_res.residual))
                         result = sec_dc_res
-                        cur_factor = _extract_dc_factor(result)
+                        cur_factor = None
+                        result._factor_deferred = True
+                        self._last_estimate_cholmod_factor = None
+                        self._last_estimate_linear_factor = None
+                        self._last_factor_snapshot = None
+                        _reset_anchor(result, None, None)
+                        anchor_u_cache.clear()
                         full_normalized_valid = False
                         break
                     if sec_dc_res.x is not None and np.all(np.isfinite(sec_dc_res.x)) and sec_dc_res.residual is not None:

@@ -1406,7 +1406,7 @@ def test_phase26_math_operators_and_native_cpp_hardening() -> None:
 
     # 4) ALM 投影对距离边界仍有合法裕度的变量不误锁 dx_i=0
     alm_src = inspect.getsource(se_math.run_equilibrated_alm_manifold_projection)
-    assert "probe_cand = x_cur + 1.0e-6 * dx" in alm_src
+    assert "probe_cand = x_cur + probe_alpha * dx" in alm_src
 
     # 5) _native.cpp 安全加固源码核验
     cpp_src = (Path(native_kernels.__file__).parent / "_native.cpp").read_text(encoding="utf-8")
@@ -1414,4 +1414,173 @@ def test_phase26_math_operators_and_native_cpp_hardening() -> None:
     assert "zi.ptr[zs] != ca" in cpp_src
     assert "#pragma omp parallel for num_threads(n_threads) schedule(static)" in cpp_src
     assert "catch (const std::bad_alloc&)" in cpp_src
+
+
+def test_phase27_p0_woodbury_tail_solver_state_and_prefilter() -> None:
+    """验证 Phase 2.7 公共引擎修复：尾段标幺 Woodbury 复活、AAT 因子状态门控、批量杠杆去重、Anderson 断层保护与预过滤。"""
+    import algorithm_parameters as ap
+    from scipy.sparse import csr_matrix, diags
+    from model.meas_type import MEAS_TYPE_T_RETURN, MEAS_TYPE_T_SUPPLY
+    from secore import meas_prefilter, se_bdr_engine, se_math
+
+    # 1) R3-P0-1: try_scaled_woodbury_tail_warm_start 真实调用成功返回更优热启点
+    n_s = 400
+    H = csr_matrix(np.vstack([np.eye(n_s), np.eye(n_s)]))
+    w = np.ones(2 * n_s, dtype=np.float64)
+    solver = se_math.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    solver.solve((H.T @ diags(np.sqrt(w))).tocsc(), np.ones(n_s), damping=0.0, auto_scale=False)
+    fac = solver.last_linear_factor
+    assert fac is not None
+    # 真值 x=0，但第 0 行有粗差 z[0]=10；WLS 下 x_base[0]=5, r[0]=5, r[n_s]=-5
+    x_base = np.zeros(n_s, dtype=np.float64)
+    x_base[0] = 5.0
+    z_vec = np.zeros(2 * n_s, dtype=np.float64)
+    z_vec[0] = 10.0
+    r_base = z_vec - (H @ x_base)
+    w_trial = w.copy()
+    w_trial[0] = 0.0
+    cand_x = se_bdr_engine.try_scaled_woodbury_tail_warm_start(
+        fac,
+        H,
+        r_base,
+        w,
+        [0],
+        np.ones(n_s, dtype=np.float64),
+        x_base,
+        lambda xc: xc,
+        lambda xc: float(np.dot(w_trial, (z_vec - (H @ xc)) ** 2)),
+    )
+    assert cand_x is not None
+    assert abs(float(cand_x[0])) < 1e-10
+
+    # 2) R3-P0-3: solve_with_cached_factor 与 last_cholmod_factor 严格检查 _last_factor_scaled 与 _active_backend
+    solver._last_factor_scaled = True
+    assert solver.last_cholmod_factor is None
+    assert solver.solve_with_cached_factor(np.ones(n_s)) is None
+    solver._last_factor_scaled = False
+    solver._active_backend = None
+    assert solver.last_cholmod_factor is None
+    assert solver.solve_with_cached_factor(np.ones(n_s)) is None
+
+    # 3) P1-13: update_leverage_after_batch_removal 拒绝重复行号
+    assert se_math.update_leverage_after_batch_removal(np.full(2 * n_s, 0.5), H, w, [1, 1], fac) is None
+
+    # 4) P1-16: AndersonAccelerator 在 record_history=False 截断步时不污染切空间历史
+    aa = se_math.AndersonAccelerator(m=3, min_slow_streak=2)
+    x0 = np.zeros(4, dtype=np.float64)
+    aa.update_and_propose(x0, x0 + 0.1, damping=0.0, step_ratio=0.9, allow_propose=True)
+    assert len(aa._dx_hist) == 0
+    aa.update_and_propose(x0 + 0.1, x0 + 0.12, damping=0.0, step_ratio=0.9, allow_propose=False, record_history=False)
+    assert len(aa._dx_hist) == 0
+    assert aa._last_x is None
+
+    # 5) P1-12: meas_prefilter 管道供回温名称补全 + 单节点热网倒挂不再无条件双杀
+    for nm in ("TS_FROM", "TS_TO", "TR_FROM", "TR_TO"):
+        assert nm in meas_prefilter._FLUID_TEMP_NAMES
+    params = ap.StateEstimationParameters(
+        tol=1e-6,
+        max_iter=50,
+        diff_step=1e-6,
+        flat_start=True,
+        bad_threshold=3.0,
+        max_remove=None,
+        targeted_pseudo_measurement_max=1000,
+        targeted_pseudo_measurement_redundancy_ratio=1.2,
+        targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1,
+        min_current_voltage=0.1,
+        power_flow_tol=1e-6,
+        power_flow_max_iter=50,
+        power_flow_min_voltage=0.1,
+        enable_cross_measurement_prefilter=True,
+    )
+    vals_1n = np.array([50.0, 65.0], dtype=np.float64)
+    keep_1n = np.ones(2, dtype=bool)
+    rsn_1n = np.full(2, "", dtype=object)
+    n_drop_1n = meas_prefilter.apply_fluid_cross_measurement_prefilter(
+        vals=vals_1n,
+        mt_code=np.array([MEAS_TYPE_T_SUPPLY, MEAS_TYPE_T_RETURN], dtype=np.int16),
+        dt_code=np.array([51, 51], dtype=np.int16),
+        device_pos=np.array([0, 0], dtype=np.int64),
+        keep=keep_1n,
+        reasons=rsn_1n,
+        params=params,
+    )
+    assert n_drop_1n == 0 and bool(np.all(keep_1n)) is True
+
+
+def test_phase27_p0_fluid_huber_me_steam_norm_cert_and_writeback() -> None:
+    """验证 Phase 2.7 流体与多能修复：steam_electric 归一化、证书回滚、热力消元失效因子、流体 Huber 独立与事务快照。"""
+    from secore import fluid_se, multi_energy_se
+
+    # multi_energy_se P0/P1 核验
+    me_layout_src = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._prepare_multi_energy_se_layout)
+    assert "normalization = max(1.0, abs(endpoint_value), abs(dependent_setpoint))" in me_layout_src
+    assert "steam_kw * float(coupling.steam_electric_coeff)" not in me_layout_src
+
+    me_bdr_src = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal_impl)
+    assert "del removed_global_rows[n_removed_before_c:]" in me_bdr_src
+
+    me_proj_src = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._apply_multi_energy_terminal_projection)
+    assert "self._last_estimate_linear_factor = None" in me_proj_src
+    assert "self._last_factor_snapshot = None" in me_proj_src
+    assert "saved_fluid_iters" in me_proj_src
+
+    me_obs_src = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._multi_energy_observability_analysis)
+    assert "has_cleared_local_rows" in me_obs_src
+
+    me_commit_src = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._commit_multi_energy_results)
+    assert "self.apply_state(electric_estimate.x)" in me_commit_src
+
+    # fluid_se P0/P1 核验
+    fl_est_src = inspect.getsource(fluid_se.FluidStateEstimator.estimate)
+    assert "huber_irls_warmup_cap = 14" in fl_est_src
+    assert '"TS_BALANCE", "TR_BALANCE", "H_BALANCE"' in fl_est_src
+
+    assert hasattr(fluid_se.FluidStateEstimator, "snapshot_runtime_state")
+    assert hasattr(fluid_se.FluidStateEstimator, "restore_runtime_state")
+    fl_wb_src = inspect.getsource(fluid_se.FluidStateEstimator._write_back_state)
+    assert "net.node_pressure[:] = pressure" in fl_wb_src
+    assert "edge.flow = float(edge_flows[e_pos])" in fl_wb_src
+
+    fl_bounds_src = inspect.getsource(fluid_se.FluidStateEstimator.state_bounds)
+    assert "sup_candidates = sup_map_b[~exp_ret_b]" in fl_bounds_src
+
+
+def test_phase27_p0_electric_bdr_rollback_reanchor_dc_obs_and_native() -> None:
+    """验证 Phase 2.7 电侧三路与 _native.cpp 修复：回滚清因子、重锚同步权重、边界自救同步值、DC dict 快检与原生核安全。"""
+    from secore import ac_se, dc_se, hybrid_electric_se, hybrid_se, native_kernels
+
+    for mod_fn in (
+        ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl,
+        dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl,
+        hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl,
+    ):
+        src = inspect.getsource(mod_fn)
+        assert "anchor_u_cache.clear()" in src
+        assert src.count("weight_boosted = True") >= 2
+        assert "0.5 * float(np.dot(masked_weights," in src
+
+    ac_proj_src = inspect.getsource(ac_se.ACStateEstimator._apply_ac_terminal_projection)
+    assert "cur_res.converged = True" not in ac_proj_src
+    assert "self._last_leverage_cache = None" in ac_proj_src
+
+    dc_cert_src = inspect.getsource(dc_se.DCStateEstimator._fast_constructive_observability_certificate)
+    assert "isinstance(src_meas, dict)" in dc_cert_src
+    dc_obs_src = inspect.getsource(dc_se.DCStateEstimator.observability_analysis)
+    assert "x is None\n            and H is None" in dc_obs_src
+
+    hy_res_src = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.build_se_result)
+    assert hy_res_src.index('if mode in ("none", "array"):') < hy_res_src.index("self.multi_energy_estimate_result")
+    assert "active_source_rows=active_src_rows" in hy_res_src
+
+    hs_del_src = inspect.getsource(hybrid_se.HybridStateEstimator._prepare_uncoupled_direct_delegate)
+    assert 'if not hasattr(self, "measurements")' in hs_del_src
+
+    cpp_src = (Path(native_kernels.__file__).parent / "_native.cpp").read_text(encoding="utf-8")
+    assert "if (u < 0 || m <= 0 || ldata[s0] == 0.0 || !std::isfinite(ldata[s0]))" in cpp_src
+    assert "invalid float64 dtype in assemble_aat_upper_csr" in cpp_src
+    assert "invalid float64 dtype in assemble_aat_upper_csr_cached" in cpp_src
+    assert cpp_src.count("num_threads(n_threads) schedule(static)") >= 3
+
 

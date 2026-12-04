@@ -742,11 +742,6 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             return self
         if rows_kind in ("ac", "dc"):
             return self._prepare_uncoupled_direct_delegate(rows_kind, profile_start)
-        if not hasattr(self, "measurements"):
-            stage_start = time.perf_counter()
-            self.meas_ppc, self.measurements = self._prepare_measurement_source()
-            self._source_measurement_table = self._snapshot_measurement_table(self.measurements.table)
-            self._record_profile_time("init.load_measurements", time.perf_counter() - stage_start)
         self._sub_measurement_sources_by_side = None
         self._sub_measurement_source_rows_by_side = None
         self._sub_measurement_summary_attrs_by_side = {}
@@ -878,11 +873,12 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         return self
 
     def _prepare_uncoupled_direct_delegate(self, side: str, profile_start: float) -> "HybridStateEstimator":
-        stage_start = time.perf_counter()
-        self.meas_ppc, self.measurements = self._prepare_measurement_source()
+        if not hasattr(self, "measurements") or getattr(self, "meas_ppc", None) is None:
+            stage_start = time.perf_counter()
+            self.meas_ppc, self.measurements = self._prepare_measurement_source()
+            self._record_profile_time("init.load_measurements", time.perf_counter() - stage_start)
         if isinstance(self.meas_ppc, dict):
             self.meas_ppc["_mutable_runtime_arrays"] = True
-        self._record_profile_time("init.load_measurements", time.perf_counter() - stage_start)
         self._sub_measurement_sources_by_side = None
         self._sub_measurement_source_rows_by_side = None
         self._sub_measurement_summary_attrs_by_side = {}
