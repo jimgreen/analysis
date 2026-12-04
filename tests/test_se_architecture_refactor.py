@@ -2004,6 +2004,50 @@ def test_pdas_box_step_preserves_zero_injection_manifold_and_isotropic_damping()
     assert g_dot_g > 0.0 and (g_dot_g - 0.5 * float(np.dot(at_dx_g, at_dx_g))) > 0.0
 
 
+def test_hybrid_terminal_alm_preserves_ac_1e4_and_dc_1e5_zero_injections(monkeypatch) -> None:
+    """回归单测：混联网 n_state >= 10000 时，_apply_hybrid_terminal_projection 不得误切 w=1e4 的 AC 零注入硬约束。"""
+    from secore import hybrid_electric_se as hes
+    from model.meas_type import DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance, DEVICE_TYPE_DCACConverter, MEAS_TYPE_P_LOSS_BALANCE
+
+    captured_eq: list = []
+
+    def _fake_terminal_alm(_est, cur_res, *, eq_rows, **kwargs):
+        captured_eq.append(np.asarray(eq_rows, dtype=np.int64).copy())
+        return cur_res
+
+    monkeypatch.setattr(hes, "run_electric_terminal_alm_projection", _fake_terminal_alm)
+
+    dummy = object.__new__(hes.HybridElectricEstimatorMixin)
+    dummy.n_state = 12000
+    dummy.voltage_floor = 0.1
+    dummy.voltage_max = 1.9
+    dummy.angle_min_rad = -3.14
+    dummy.angle_max_rad = 3.14
+    dummy.voltage_cols = np.empty(0, dtype=np.int32)
+    dummy.ac_theta_state_col = np.empty(0, dtype=np.int32)
+    dummy._weighted_objective = staticmethod(lambda w, r: 0.5 * float(np.dot(w, r * r)))
+
+    tbl = SimpleNamespace(
+        idx=np.arange(4, dtype=np.int64),
+        device_type_code=np.array(
+            [DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance, DEVICE_TYPE_DCACConverter, DEVICE_TYPE_ACPowerBalance],
+            dtype=np.int16,
+        ),
+        meas_type_code=np.array([0, 0, MEAS_TYPE_P_LOSS_BALANCE, 0], dtype=np.int16),
+        valid=np.array([True, True, True, True], dtype=bool),
+        value=np.zeros(4, dtype=np.float64),
+    )
+    meas = SimpleNamespace(table=tbl)
+    w_vec = np.array([1.0e4, 1.0e5, 1.0e4, 1.0], dtype=np.float64)
+    cur_res = SimpleNamespace(x=np.ones(12000, dtype=np.float64), converged=True)
+
+    dummy._apply_hybrid_terminal_projection(cur_res, meas, w_vec)
+    assert len(captured_eq) == 1
+    # 行 0 (AC w=1e4)、行 1 (DC w=1e5)、行 2 (VSC w=1e4) 全量保留，仅行 3 (极弱软平衡 w=1.0) 被剔除
+    assert captured_eq[0].tolist() == [0, 1, 2]
+
+
+
 
 
 

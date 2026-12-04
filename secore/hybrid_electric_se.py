@@ -7029,6 +7029,7 @@ class HybridElectricEstimatorMixin:
         wb_local_shrunk = False
         factor_is_current_weights = True
         force_lm_damping = 0.0
+        prev_step_damping = 0.0
         micro_step_streak = 0
         slow_micro_streak = 0
         high_damp_flat_streak = 0
@@ -7757,7 +7758,7 @@ class HybridElectricEstimatorMixin:
                                     break
                 frozen_steps = 0
                 wb_solver = None
-                factor_is_current_weights = (not used_sw_curv) and (not used_box_pin_step)
+                factor_is_current_weights = (not used_sw_curv) and (not used_box_pin_step) and (step_damping == 0.0)
                 if dx.size and not np.all(np.isfinite(dx)):
                     final_quantities_current = False
                     break
@@ -8071,9 +8072,13 @@ class HybridElectricEstimatorMixin:
                     min_damping=0.0,
                     max_damping=10.0,
                     zero_cutoff=1e-3,
-                    dx_growing=(max_correction > 1.2 * last_step_max_correction),
+                    dx_growing=(
+                        max_correction > 1.2 * last_step_max_correction
+                        and step_damping >= 0.99 * prev_step_damping
+                    ),
                     rel_step_norm=max_correction,
                 )
+                prev_step_damping = step_damping
                 force_lm_damping = new_d
                 core_dx_lm = (
                     float(np.max(np.abs(dx[hyb_core_cols])))
@@ -8124,6 +8129,7 @@ class HybridElectricEstimatorMixin:
             elif used_lm_guard_step and step_damping > 0.0:
                 # 连续 3 步无阻尼方向触发 LM 护栏拦截时，正式移交信赖域控制器管控，杜绝每轮双倍分解与阻尼清零循环
                 lm_guard_streak += 1
+                prev_step_damping = step_damping
                 if lm_guard_streak >= 3:
                     force_lm_damping = min(10.0, max(float(step_damping), 1e-2))
                     curvature_damping_active = True
@@ -8132,6 +8138,7 @@ class HybridElectricEstimatorMixin:
                     prev_step_accepted = False
             else:
                 lm_guard_streak = 0
+                prev_step_damping = step_damping
 
             # 固定核心非线性态 (V_ac, theta_ac, I_sw, V_dc) 的显式功率辅助子块精确最小二乘闭合投影（Golub-Pereyra 可分离变量投影）：
             # 一步精确消去盲区同母线多发荷/负荷差模方向在弱伪量测或 LM 阻尼压制下的巨幅摆动与长尾慢漂移
@@ -8831,7 +8838,9 @@ class HybridElectricEstimatorMixin:
         cached_cholmod_factor = None
         factor_deferred = False
         inplace_factor_modified = bool(factor_is_current_weights)
-        if final_diagnostics and aat_solver is not None and bool(getattr(aat_solver, "_last_factor_scaled", False)):
+        if final_diagnostics and aat_solver is not None and (
+            bool(getattr(aat_solver, "_last_factor_scaled", False)) or float(step_damping) > 0.0
+        ):
             final_quantities_current = False
         if final_diagnostics:
             if not final_quantities_current or H is None:
@@ -9061,8 +9070,9 @@ class HybridElectricEstimatorMixin:
         )
         eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 0.0))
         if self.n_state >= 10000 and eq_rows.size > 0:
-            # 超大规模混联网高权紧守恒行 (>1e4) 与低权软平衡行混排时优先聚焦紧守恒流形
-            tight_eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 1.0e4))
+            # 超大规模混联网硬守恒行（AC 1e4 / DC 1e5 / VSC 损耗平衡）与极弱软平衡伪量测混排时，
+            # 仅剔除真正极弱的软平衡行 (<1e2)，严禁以 >1e4 误切 AC 侧零注入硬约束导致功率失配甩向交流侧
+            tight_eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec >= 1.0e2))
             if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
                 eq_rows = tight_eq_rows
         if eq_rows.size == 0:
@@ -10682,7 +10692,7 @@ class HybridElectricEstimatorMixin:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _skip_terminal_alm=(not is_final_exact),
+                _skip_terminal_alm=True,
                 _max_iter_cap=iter_cap,
                 _allow_curvature_stall_handoff=allow_handoff,
                 _allow_bdr_coarse_stop=(not is_final_exact),
@@ -10923,8 +10933,14 @@ class HybridElectricEstimatorMixin:
                     return False
             return True
 
-        def _warm_start_x0(res_obj: EstimateResult, fallback_x0: np.ndarray) -> Tuple[np.ndarray, bool]:
-            """构造混合电网删坏后重算初值：若存在贴墙电压节点则仅将贴墙节点复位为标称 1.0，跳出低电压下支盆地。"""
+        def _warm_start_x0(
+            res_obj: EstimateResult,
+            fallback_x0: np.ndarray,
+            *,
+            removed_rows: Optional[Sequence[int]] = None,
+            H_csr=None,
+        ) -> Tuple[np.ndarray, bool]:
+            """构造混合电网删坏后重算初值：未收敛时全量复位贴墙电压跳出低电压盆地；已收敛时仅局部复位与被删量测相邻的贴墙节点。"""
             if _can_warm_start_from(res_obj):
                 return res_obj.x, False
             xv = res_obj.x
@@ -10949,10 +10965,29 @@ class HybridElectricEstimatorMixin:
                 vp = xv[v_cols]
                 pin_mask = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
                 if np.any(pin_mask):
-                    clean_x = xv.copy()
-                    v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
-                    clean_x[v_cols[pin_mask]] = v_nom
-                    return clean_x, True
+                    reset_mask = pin_mask
+                    has_retained_wall = False
+                    if res_obj.converged and removed_rows and H_csr is not None and is_sparse_matrix(H_csr):
+                        touched_state = np.zeros(int(xv.size), dtype=bool)
+                        n_h_rows = int(H_csr.shape[0])
+                        indptr_h = H_csr.indptr
+                        indices_h = H_csr.indices
+                        for rp in removed_rows:
+                            r_i = int(rp)
+                            if 0 <= r_i < n_h_rows:
+                                cols_r = indices_h[indptr_h[r_i] : indptr_h[r_i + 1]]
+                                if cols_r.size > 0:
+                                    touched_state[cols_r] = True
+                        touched_v = touched_state[v_cols]
+                        reset_mask = pin_mask & touched_v
+                        has_retained_wall = bool(np.any(pin_mask & (~touched_v)))
+                    if np.any(reset_mask):
+                        clean_x = xv.copy()
+                        v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
+                        clean_x[v_cols[reset_mask]] = v_nom
+                        return clean_x, True
+                    if has_retained_wall:
+                        return xv, True
             return fallback_x0, True
 
         def _try_hybrid_boundary_node_rescue_once() -> bool:
@@ -11436,9 +11471,10 @@ class HybridElectricEstimatorMixin:
                     _shared_aat_solver=shared_aat_solver,
                     _shared_aat_plan=shared_aat_plan,
                     _hint_lm_damping=0.0,
-                    _skip_terminal_alm=False,
+                    _skip_terminal_alm=True,
                     _max_iter_cap=None,
                     _allow_curvature_stall_handoff=(2 if stg_i < 2 else False),
+                    _allow_bdr_coarse_stop=False,
                 )
 
             ok_sec, new_res = run_electric_secant_convexification(
@@ -11928,7 +11964,9 @@ class HybridElectricEstimatorMixin:
                             for rp in batch_rows:
                                 masked_weights[rp] = 0.0
                                 active_mask[rp] = False
-                            trial_x0, trial_sanitized = _warm_start_x0(result, x0)
+                            trial_x0, trial_sanitized = _warm_start_x0(
+                                result, x0, removed_rows=batch_rows, H_csr=cur_H_csr
+                            )
                             if result.converged and not trial_sanitized:
                                 wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = _prepare_woodbury_args(
                                     batch_rows, prev_x, prev_H, prev_weights
@@ -12100,7 +12138,9 @@ class HybridElectricEstimatorMixin:
                 prev_x = result.x
                 masked_weights[remove_pos] = 0.0
                 active_mask[remove_pos] = False
-                trial_x0, trial_sanitized = _warm_start_x0(result, x0)
+                trial_x0, trial_sanitized = _warm_start_x0(
+                    result, x0, removed_rows=(remove_pos,), H_csr=cur_H_csr
+                )
                 if result.converged and not trial_sanitized:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = _prepare_woodbury_args(
                         [remove_pos], prev_x, prev_H, prev_weights
@@ -12273,7 +12313,7 @@ class HybridElectricEstimatorMixin:
                     _shared_aat_solver=shared_aat_solver,
                     _shared_aat_plan=shared_aat_plan,
                     _hint_lm_damping=0.0,
-                    _skip_terminal_alm=False,
+                    _skip_terminal_alm=True,
                     _max_iter_cap=None,
                     _allow_curvature_stall_handoff=False,
                     _allow_bdr_coarse_stop=False,
@@ -12337,8 +12377,9 @@ class HybridElectricEstimatorMixin:
                     _value_override=v_t,
                     _shared_aat_solver=None,
                     _shared_aat_plan=None,
-                    _skip_terminal_alm=False,
+                    _skip_terminal_alm=True,
                     _max_iter_cap=min(int(self.max_iter), 20),
+                    _allow_bdr_coarse_stop=False,
                 ),
                 snapshot_fn=_snap_hy_ra,
                 rollback_fn=_rollback_hy_ra,
