@@ -8960,21 +8960,6 @@ class HybridElectricEstimatorMixin:
         self._last_estimate_aat_runtime = (
             (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         )
-        _hy_snap_clean = bool(
-            cached_cholmod_factor is not None
-            and not factor_deferred
-            and not coarse_stopped
-            and not alm_did_update_x
-            and float(step_damping) == 0.0
-            and not curvature_damping_active
-            and final_quantities_current
-        )
-        self._last_factor_snapshot = make_factor_snapshot(
-            H,
-            aat_solver,
-            cached_cholmod_factor,
-            is_unscaled_undamped=_hy_snap_clean,
-        )
         array_only_result = bool(getattr(self, "_array_only_estimate_result", False))
         result_measurements = []
         if not array_only_result:
@@ -9025,6 +9010,23 @@ class HybridElectricEstimatorMixin:
             elif normal_solver.last_linear_factor is not None:
                 lin_fac_hyb = normal_solver.last_linear_factor
         self._last_estimate_linear_factor = (id(estimate_result), lin_fac_hyb) if lin_fac_hyb is not None else None
+        _hy_snap_fac = cached_cholmod_factor if cached_cholmod_factor is not None else lin_fac_hyb
+        _hy_snap_clean = bool(
+            _hy_snap_fac is not None
+            and not factor_deferred
+            and not coarse_stopped
+            and not alm_did_update_x
+            and factor_is_current_weights
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and final_quantities_current
+        )
+        self._last_factor_snapshot = make_factor_snapshot(
+            H,
+            aat_solver,
+            _hy_snap_fac,
+            is_unscaled_undamped=_hy_snap_clean,
+        )
         _bdr_acc = getattr(self, "_bdr_iter_accum", None)
         if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
             _bdr_acc[0] += int(iteration)
@@ -9900,6 +9902,47 @@ class HybridElectricEstimatorMixin:
             self._dc_sub_estimator.apply_state(
                 x_arr[self.dc_state_start : self.dc_state_start + self.dc_n_state]
             )
+        if self.dcac_converters and getattr(self, "dcac_p_dc_state_col", None) is not None and len(self.dcac_p_dc_state_col) == len(self.dcac_converters):
+            n_conv = len(self.dcac_converters)
+            p_dc = x_arr[self.dcac_p_dc_state_col]
+            p_ac = x_arr[self.dcac_p_ac_state_col]
+            q_ac = x_arr[self.dcac_q_ac_state_col]
+            dc_v_cols = np.asarray(getattr(self, "_dcac_dc_v_col_by_pos", np.full(n_conv, -1, dtype=np.int32)), dtype=np.int32)
+            ac_v_cols = np.asarray(getattr(self, "_dcac_ac_v_col_by_pos", np.full(n_conv, -1, dtype=np.int32)), dtype=np.int32)
+            v_dc = np.asarray(getattr(self, "_dcac_dc_v_default_by_pos", np.ones(n_conv, dtype=np.float64)), dtype=np.float64).copy()
+            v_ac = np.asarray(getattr(self, "_dcac_ac_v_default_by_pos", np.ones(n_conv, dtype=np.float64)), dtype=np.float64).copy()
+            has_dc_v = dc_v_cols >= 0
+            if np.any(has_dc_v):
+                v_dc[has_dc_v] = x_arr[dc_v_cols[has_dc_v]]
+            has_ac_v = ac_v_cols >= 0
+            if np.any(has_ac_v):
+                v_ac[has_ac_v] = x_arr[ac_v_cols[has_ac_v]]
+            min_v = float(getattr(self, "min_current_voltage", 1e-6) or 1e-6)
+            i_dc = np.zeros(n_conv, dtype=np.float64)
+            np.divide(p_dc, v_dc, out=i_dc, where=np.abs(v_dc) > min_v)
+            i_ac = np.zeros(n_conv, dtype=np.float64)
+            np.divide(np.hypot(p_ac, q_ac), v_ac, out=i_ac, where=np.abs(v_ac) > min_v)
+            for pos, conv in enumerate(self.dcac_converters):
+                conv.dc_p = float(p_dc[pos])
+                conv.ac_p = float(p_ac[pos])
+                conv.ac_q = float(q_ac[pos])
+                conv.dc_i = float(i_dc[pos])
+                conv.ac_i = float(i_ac[pos])
+            ppc = getattr(self.network, "ppc", None)
+            dcac_arr = ppc.get("dcac") if isinstance(ppc, dict) else None
+            if isinstance(dcac_arr, np.ndarray) and dcac_arr.ndim == 2 and dcac_arr.shape[0] > 0:
+                idx_to_row = {
+                    int(dcac_arr[r, DCAC_COLS["idx"]]): r
+                    for r in range(int(dcac_arr.shape[0]))
+                }
+                for pos, conv in enumerate(self.dcac_converters):
+                    row_i = idx_to_row.get(int(getattr(conv, "idx", -1)))
+                    if row_i is not None:
+                        dcac_arr[row_i, DCAC_COLS["dc_p"]] = float(p_dc[pos])
+                        dcac_arr[row_i, DCAC_COLS["ac_p"]] = float(p_ac[pos])
+                        dcac_arr[row_i, DCAC_COLS["ac_q"]] = float(q_ac[pos])
+                        dcac_arr[row_i, DCAC_COLS["dc_i"]] = float(i_dc[pos])
+                        dcac_arr[row_i, DCAC_COLS["ac_i"]] = float(i_ac[pos])
 
     def install_measurement_runtime(self, measurements):
         """安装混合量测视图为当前活跃数组运行时（与 AC/DC SE 接口保持一致）。"""
@@ -10613,6 +10656,13 @@ class HybridElectricEstimatorMixin:
                     result._factor_deferred = False
                     result._inplace_factor_modified = True
                     self._last_estimate_cholmod_factor = (id(result.H), cur_factor)
+                    self._last_estimate_linear_factor = (id(result), cur_factor)
+                    self._last_factor_snapshot = make_factor_snapshot(
+                        result.H,
+                        shared_aat_solver,
+                        cur_factor,
+                        is_unscaled_undamped=True,
+                    )
                     if t_ref is not None:
                         self._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
                     return True
@@ -10823,7 +10873,7 @@ class HybridElectricEstimatorMixin:
                         eff_w_fin,
                         value_override=masked_values,
                     )
-                    cur_fac = None
+                    cur_fac = _extract_hyb_factor(cur_res)
             if not need_slice_finalize:
                 return cur_res, norm_arr
             keep_rows = np.flatnonzero(active_mask).astype(np.int64, copy=False)
@@ -10840,14 +10890,18 @@ class HybridElectricEstimatorMixin:
             sliced_z_est = cur_res.z_est[keep_rows].copy()
             obs = cur_res.observability
             if obs is not None and obs.measurement_count != int(keep_rows.size):
-                obs = ObservabilityResult(
-                    observable=obs.observable,
-                    rank=obs.rank,
-                    state_count=obs.state_count,
-                    measurement_count=int(keep_rows.size),
-                    deficiency=obs.deficiency,
-                    singular_values=obs.singular_values,
-                    weak_states=obs.weak_states,
+                obs = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=obs.observable,
+                        rank=obs.rank,
+                        state_count=obs.state_count,
+                        measurement_count=int(keep_rows.size),
+                        deficiency=obs.deficiency,
+                        singular_values=obs.singular_values,
+                        weak_states=obs.weak_states,
+                        weak_state_indices=obs.weak_state_indices,
+                    ),
+                    measurement_table=sliced_table,
                 )
             array_only_result = bool(getattr(self, "_array_only_estimate_result", False))
             final_res = EstimateResult(
@@ -10865,17 +10919,35 @@ class HybridElectricEstimatorMixin:
                 observability=obs,
                 measurement_table=sliced_table,
             )
-            if (
-                sliced_H is not None
-                and cur_fac is not None
-                and not getattr(cur_fac, "is_woodbury_solver", False)
-            ):
-                self._last_estimate_cholmod_factor = (id(sliced_H), cur_fac)
+            exact_fac_only = (
+                cur_fac
+                if (cur_fac is not None and not getattr(cur_fac, "is_woodbury_solver", False))
+                else None
+            )
+            if sliced_H is not None and exact_fac_only is not None:
+                self._last_estimate_cholmod_factor = (id(sliced_H), exact_fac_only)
             else:
                 self._last_estimate_cholmod_factor = None
             prev_lin_p = getattr(self, "_last_estimate_linear_factor", None)
             if isinstance(prev_lin_p, tuple) and len(prev_lin_p) == 2 and prev_lin_p[0] == id(cur_res) and prev_lin_p[1] is not None:
                 self._last_estimate_linear_factor = (id(final_res), prev_lin_p[1])
+            elif exact_fac_only is not None:
+                self._last_estimate_linear_factor = (id(final_res), exact_fac_only)
+            prev_snap = getattr(self, "_last_factor_snapshot", None)
+            if (
+                exact_fac_only is not None
+                and sliced_H is not None
+                and prev_snap is not None
+                and prev_snap.matches(cur_res.H)
+            ):
+                self._last_factor_snapshot = make_factor_snapshot(
+                    sliced_H,
+                    prev_snap.aat_solver,
+                    exact_fac_only,
+                    is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
+                )
+            else:
+                self._last_factor_snapshot = None
             sliced_norm = norm_arr[keep_rows] if (norm_arr is not None and np.asarray(norm_arr).size == n_base) else norm_arr
             return final_res, sliced_norm
 

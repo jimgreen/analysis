@@ -2119,7 +2119,10 @@ class CholmodAAtNormalEquationSolver:
             and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
         )
         can_pardiso_scaled = (col_scale is None) or (not has_cholmod_backend)
+        self._last_spd_backend_failed = False
+        tried_spd_backend = False
         if can_pardiso_scaled and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
+            tried_spd_backend = True
             try:
                 sol, diag = self._solve_sparse_pardiso(A_solve, rhs_solve, damping=damping)
                 if col_scale is not None:
@@ -2138,6 +2141,7 @@ class CholmodAAtNormalEquationSolver:
                     self._reset_pardiso()
                     self._active_backend = None
         if has_cholmod_backend:
+            tried_spd_backend = True
             try:
                 sol, diag = self._solve_sparse_cholmod_aat(A_solve, rhs_solve, damping=damping)
                 self._active_backend = "cholmod"
@@ -2161,7 +2165,9 @@ class CholmodAAtNormalEquationSolver:
                 self._active_backend = None
         if not allow_slow_fallback:
             self._active_backend = None
+            self._last_spd_backend_failed = tried_spd_backend
             return np.full(np.asarray(rhs, dtype=np.float64).shape, np.nan, dtype=np.float64), None
+        self._last_spd_backend_failed = tried_spd_backend
         gain = A_solve @ A_solve.T
         if float(damping) > 0.0:
             gain = gain + SP_EYE(gain.shape[0], format="csc", dtype=np.float64) * float(damping)
@@ -6141,12 +6147,18 @@ def solve_woodbury_after_row_removal(
                     single_scale=scale,
                 )
         else:
+            if np.unique(pos_arr).size != b:
+                return none_ret
             H_k_U = np.asarray(H_k @ U, dtype=np.float64)
             M = np.diag(1.0 / w_k) - H_k_U
             M = 0.5 * (M + M.T)
-            if np.any(np.diag(M) <= 1e-7 / np.maximum(w_k, 1e-12)):
+            diag_lb = 1e-7 / np.maximum(w_k, 1e-12)
+            if np.any(np.diag(M) <= diag_lb):
                 return none_ret
             m_chol = CHO_FACTOR(M, lower=True, check_finite=False)
+            chol_diag = np.diag(m_chol[0])
+            if not np.all(np.isfinite(chol_diag)) or np.any(chol_diag * chol_diag <= diag_lb):
+                return none_ret
             H_k_u0 = np.asarray(H_k @ u0, dtype=np.float64)
             y = CHO_SOLVE(m_chol, H_k_u0, check_finite=False)
             dx = u0 + U @ y
@@ -9584,7 +9596,12 @@ class NielsenTrustRegionController:
                 or self._calm_streak >= 4
             )
         ):
-            self.bounce_floor = 0.0 if self.bounce_floor <= 1.0e-4 else (self.bounce_floor * 0.25)
+            if self.bounce_floor <= 1.0e-4:
+                self.bounce_floor = 0.0
+                self.bounce_count = 0
+                self.bounce_ref_obj = np.inf
+            else:
+                self.bounce_floor *= 0.25
 
         eff_min = min(d_max, max(d_min, self.bounce_floor))
         eff_zero_cut = float(zero_cutoff)
@@ -10430,14 +10447,15 @@ def run_equilibrated_alm_manifold_projection(
                 if float(np.max(np.abs(du))) < 1.0e-15:
                     break
 
-                # 级联活跃盒约束集消元（Cascaded Active-Set Pinning，最多 4 趟）
+                # 级联活跃盒约束集消元（Cascaded Active-Set Pinning，最多 4 趟）：
+                # 仅锁定“当前已贴边且沿 dx 方向继续外推”的分量，避免满步跨度较大时误将仍有合法裕度的变量锁死
                 if clip_bounds_fn is not None:
                     pinned_mask = np.zeros(n_state, dtype=bool)
                     for _pin_pass in range(4):
-                        raw_cand = x_cur + dx
-                        clip_cand = clip_bounds_fn(x_cur, raw_cand)
+                        probe_cand = x_cur + 1.0e-6 * dx
+                        clip_probe = clip_bounds_fn(x_cur, probe_cand)
                         tol_clip = 1.0e-12 * s_x
-                        new_hits = (~pinned_mask) & (np.abs(clip_cand - raw_cand) > tol_clip)
+                        new_hits = (~pinned_mask) & (np.abs(clip_probe - probe_cand) > tol_clip)
                         if not np.any(new_hits):
                             break
                         pinned_mask |= new_hits

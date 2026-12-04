@@ -12914,7 +12914,7 @@ class ACStateEstimator:
                             alm_was_skipped = True
         if observability is None:
             if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
-                _ac_obs_tbl = getattr(self.active_measurements if measurements is None else measurements, "table", None)
+                _ac_obs_tbl = self._common_measurement_plan_table(measurement_plan_tables).table
                 observability = enrich_observability_transparency(
                     ObservabilityResult(
                         observable=True,
@@ -14007,6 +14007,13 @@ class ACStateEstimator:
                     result._factor_deferred = False
                     result._inplace_factor_modified = True
                     self._last_estimate_cholmod_factor = (id(result), cur_factor)
+                    self._last_estimate_linear_factor = (id(result), cur_factor)
+                    self._last_factor_snapshot = make_factor_snapshot(
+                        result.H,
+                        shared_aat_solver,
+                        cur_factor,
+                        is_unscaled_undamped=True,
+                    )
                     if t_ref is not None:
                         self._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
                     return True
@@ -14201,7 +14208,7 @@ class ACStateEstimator:
                     eff_w_ac,
                     value_override=masked_values,
                 )
-                cur_fac = None
+                cur_fac = _extract_ac_factor(cur_res)
             if not need_slice_finalize:
                 return cur_res, norm_arr
             keep_rows = np.flatnonzero(active_mask)
@@ -14218,14 +14225,18 @@ class ACStateEstimator:
             sliced_z_est = cur_res.z_est[keep_rows].copy()
             obs = cur_res.observability
             if obs is not None and obs.measurement_count != int(keep_rows.size):
-                obs = ObservabilityResult(
-                    observable=obs.observable,
-                    rank=obs.rank,
-                    state_count=obs.state_count,
-                    measurement_count=int(keep_rows.size),
-                    deficiency=obs.deficiency,
-                    singular_values=obs.singular_values,
-                    weak_states=obs.weak_states,
+                obs = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=obs.observable,
+                        rank=obs.rank,
+                        state_count=obs.state_count,
+                        measurement_count=int(keep_rows.size),
+                        deficiency=obs.deficiency,
+                        singular_values=obs.singular_values,
+                        weak_states=obs.weak_states,
+                        weak_state_indices=obs.weak_state_indices,
+                    ),
+                    measurement_table=sliced_table,
                 )
             final_res = EstimateResult(
                 converged=cur_res.converged,
@@ -14252,6 +14263,23 @@ class ACStateEstimator:
             prev_lin_p = getattr(self, "_last_estimate_linear_factor", None)
             if isinstance(prev_lin_p, tuple) and len(prev_lin_p) == 2 and prev_lin_p[0] == id(cur_res) and prev_lin_p[1] is not None:
                 self._last_estimate_linear_factor = (id(final_res), prev_lin_p[1])
+            elif exact_fac_only is not None:
+                self._last_estimate_linear_factor = (id(final_res), exact_fac_only)
+            prev_snap = getattr(self, "_last_factor_snapshot", None)
+            if (
+                exact_fac_only is not None
+                and final_res.H is not None
+                and prev_snap is not None
+                and prev_snap.matches(cur_res.H)
+            ):
+                self._last_factor_snapshot = make_factor_snapshot(
+                    final_res.H,
+                    prev_snap.aat_solver,
+                    exact_fac_only,
+                    is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
+                )
+            else:
+                self._last_factor_snapshot = None
             sliced_norm = norm_arr[keep_rows] if (norm_arr is not None and np.asarray(norm_arr).size == n_base) else norm_arr
             return final_res, sliced_norm
 

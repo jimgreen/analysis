@@ -831,9 +831,13 @@ def apply_electric_cross_measurement_prefilter(
                         v_med = float(np.median(g_vals))
                         dev = np.abs(g_vals - v_med)
                         outliers = np.flatnonzero(dev > v_tol)
-                        # 仅当存在明确多数派（离群数 < k/2）时剔除离群表
+                        # 仅当存在明确多数派（离群数 < k/2）时剔除离群表；
+                        # 同时增加标称健康带守卫：若中位数本身落出 [0.75, 1.25]，严禁反杀落在健康带内的孤立正常表
                         if 0 < outliers.size < (k / 2.0):
-                            bad_v_rows.extend(g_rows[outliers].tolist())
+                            med_healthy = 0.75 <= v_med <= 1.25
+                            for oi in outliers.tolist():
+                                if med_healthy or not (0.75 <= float(g_vals[oi]) <= 1.25):
+                                    bad_v_rows.append(int(g_rows[oi]))
                     else:
                         # k == 2：仅当差值超 tol，且其中 1 台处于健康标称带 [0.75, 1.25]、另 1 台偏离 1.0 超过 max(0.45, tol) 时剔除后者
                         v0, v1 = float(g_vals[0]), float(g_vals[1])

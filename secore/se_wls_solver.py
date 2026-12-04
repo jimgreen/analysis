@@ -170,7 +170,13 @@ def solve_aat_with_lm_guard(
     undamped_spd_failed = False
     used_lm_guard = False
     if cur_damp == 0.0:
-        undamped_ok = solved_ok and getattr(aat_solver, "_active_backend", None) in ("pardiso", "cholmod")
+        _backend = getattr(aat_solver, "_active_backend", None)
+        _spd_failed_flag = bool(getattr(aat_solver, "_last_spd_backend_failed", False))
+        undamped_ok = solved_ok and (
+            _backend in ("pardiso", "cholmod", "scipy")
+            or (_backend == "fallback" and not _spd_failed_flag)
+            or (_backend is None and getattr(aat_solver, "last_linear_factor", None) is not None)
+        )
         undamped_spd_failed = not undamped_ok
     can_try_guard = (not check_solved_before_guard) or solved_ok or use_fast_lm_handoff
     if can_try_guard and cur_damp == 0.0 and needs_lm_guard_fn(dx, strict_step=True):

@@ -836,10 +836,24 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
         !zi.bind(g_zi.view, "Z_indices")) {
         return nullptr;
     }
+    if (g_hd.view.itemsize != 8 || g_zd.view.itemsize != 8 || g_lev.view.itemsize != 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in leverage_from_selected_inv");
+        return nullptr;
+    }
+    if (hp.size < 1 || zp.size < 1) {
+        PyErr_SetString(PyExc_ValueError, "empty indptr in leverage_from_selected_inv");
+        return nullptr;
+    }
     const double* hd = static_cast<const double*>(g_hd.view.buf);
     const double* zd = static_cast<const double*>(g_zd.view.buf);
     double* lev = static_cast<double*>(g_lev.view.buf);
     const int64_t n_meas = hp.size - 1;
+    const int64_t n_z = zp.size - 1;
+    const int64_t lev_len = static_cast<int64_t>(g_lev.view.len / 8);
+    if (lev_len < n_meas) {
+        PyErr_SetString(PyExc_ValueError, "leverage output buffer too small");
+        return nullptr;
+    }
     int missing_count = 0;
 
     Py_BEGIN_ALLOW_THREADS
@@ -865,8 +879,26 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
                 if (v0 == 0.0) {
                     lev[r] = 0.0;
                 } else {
-                    int32_t c0 = invp.ptr[hi.ptr[s]];
-                    lev[r] = v0 * v0 * zd[zp.ptr[c0]];
+                    const int32_t raw_c0 = hi.ptr[s];
+                    if (raw_c0 < 0 || raw_c0 >= invp.size) {
+                        lev[r] = 0.0;
+                        ++missing_count;
+                        continue;
+                    }
+                    const int32_t c0 = invp.ptr[raw_c0];
+                    if (c0 < 0 || c0 >= n_z) {
+                        lev[r] = 0.0;
+                        ++missing_count;
+                        continue;
+                    }
+                    const int64_t zs0 = zp.ptr[c0];
+                    const int64_t ze0 = zp.ptr[c0 + 1];
+                    if (zs0 < ze0 && zi.ptr[zs0] == c0) {
+                        lev[r] = v0 * v0 * zd[zs0];
+                    } else {
+                        lev[r] = 0.0;
+                        ++missing_count;
+                    }
                 }
                 continue;
             }
@@ -876,7 +908,12 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
             for (int64_t p = s; p < e; ++p) {
                 double v = hd[p];
                 if (v != 0.0) {
-                    cols_buf.push_back(invp.ptr[hi.ptr[p]]);
+                    const int32_t raw_c = hi.ptr[p];
+                    if (raw_c < 0 || raw_c >= invp.size) {
+                        ++missing_count;
+                        continue;
+                    }
+                    cols_buf.push_back(invp.ptr[raw_c]);
                     vals_buf.push_back(v);
                 }
             }
@@ -914,8 +951,16 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
             for (int32_t a = 0; a < ku; ++a) {
                 const int32_t ca = cols_buf[a];
                 const double va = vals_buf[a];
+                if (ca < 0 || ca >= n_z) {
+                    ++missing_count;
+                    continue;
+                }
                 const int64_t zs = zp.ptr[ca];
                 const int64_t ze = zp.ptr[ca + 1];
+                if (zs >= ze || zi.ptr[zs] != ca) {
+                    ++missing_count;
+                    continue;
+                }
                 // Z_low 为下三角已排序 CSC，每列首项即对角元 (ca, ca)
                 acc += va * va * zd[zs];
                 if (a + 1 < ku) {
@@ -2324,77 +2369,86 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
     const double inv_2eps = 1.0 / (2.0 * eps_q);
     const double inv_mreg2 = 1.0 / (m_reg * m_reg);
     bool bounds_ok = true;
+    bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
-    for (int64_t k = 0; k < K; ++k) {
-        if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
-            bounds_ok = false;
-            break;
-        }
-    }
-    if (bounds_ok) {
-        for (int64_t idx = 0; idx < E; ++idx) {
-            const int64_t k = he_k.ptr[idx];
-            const int64_t ed = he_edge.ptr[idx];
-            const int64_t oc = other_col.ptr[idx];
-            if (k < 0 || k >= K || ed < 0 || ed >= fl_len || oc < 0 || oc >= x_len) {
+    try {
+        for (int64_t k = 0; k < K; ++k) {
+            if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
                 bounds_ok = false;
                 break;
             }
         }
-    }
-    if (bounds_ok) {
-        if (E >= 8192) {
-            std::vector<double> he_w_buf(static_cast<size_t>(E), 0.0);
-            std::vector<double> he_num_buf(static_cast<size_t>(E), 0.0);
+        if (bounds_ok) {
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const int64_t k = he_k.ptr[idx];
+                const int64_t ed = he_edge.ptr[idx];
+                const int64_t oc = other_col.ptr[idx];
+                if (k < 0 || k >= K || ed < 0 || ed >= fl_len || oc < 0 || oc >= x_len) {
+                    bounds_ok = false;
+                    break;
+                }
+            }
+        }
+        if (bounds_ok) {
+            if (E >= 8192) {
+                std::vector<double> he_w_buf(static_cast<size_t>(E), 0.0);
+                std::vector<double> he_num_buf(static_cast<size_t>(E), 0.0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+                const int n_threads = resolve_openmp_threads();
+#pragma omp parallel for num_threads(n_threads) schedule(static)
 #endif
-            for (int64_t idx = 0; idx < E; ++idx) {
-                const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
-                if (q_in <= 0.0) {
-                    continue;
+                for (int64_t idx = 0; idx < E; ++idx) {
+                    const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
+                    if (q_in <= 0.0) {
+                        continue;
+                    }
+                    const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                    const int64_t k = he_k.ptr[idx];
+                    const double u_self = x[self_col.ptr[k]];
+                    const double u_other = x[other_col.ptr[idx]];
+                    const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
+                    const double em1 = std::expm1(-he_loss[idx] / m_tilde);
+                    const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
+                    he_w_buf[static_cast<size_t>(idx)] = w_up;
+                    he_num_buf[static_cast<size_t>(idx)] = w_up * delta;
                 }
-                const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
-                const int64_t k = he_k.ptr[idx];
-                const double u_self = x[self_col.ptr[k]];
-                const double u_other = x[other_col.ptr[idx]];
-                const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
-                const double em1 = std::expm1(-he_loss[idx] / m_tilde);
-                const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
-                he_w_buf[static_cast<size_t>(idx)] = w_up;
-                he_num_buf[static_cast<size_t>(idx)] = w_up * delta;
+                for (int64_t idx = 0; idx < E; ++idx) {
+                    const double w_up = he_w_buf[static_cast<size_t>(idx)];
+                    if (w_up > 0.0) {
+                        const size_t k = static_cast<size_t>(he_k.ptr[idx]);
+                        w_up_sum[k] += w_up;
+                        num_sum[k] += he_num_buf[static_cast<size_t>(idx)];
+                    }
+                }
+            } else {
+                for (int64_t idx = 0; idx < E; ++idx) {
+                    const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
+                    if (q_in <= 0.0) {
+                        continue;
+                    }
+                    const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                    const int64_t k = he_k.ptr[idx];
+                    const double u_self = x[self_col.ptr[k]];
+                    const double u_other = x[other_col.ptr[idx]];
+                    const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
+                    const double em1 = std::expm1(-he_loss[idx] / m_tilde);
+                    const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
+                    w_up_sum[static_cast<size_t>(k)] += w_up;
+                    num_sum[static_cast<size_t>(k)] += w_up * delta;
+                }
             }
-            for (int64_t idx = 0; idx < E; ++idx) {
-                const double w_up = he_w_buf[static_cast<size_t>(idx)];
-                if (w_up > 0.0) {
-                    const size_t k = static_cast<size_t>(he_k.ptr[idx]);
-                    w_up_sum[k] += w_up;
-                    num_sum[k] += he_num_buf[static_cast<size_t>(idx)];
-                }
-            }
-        } else {
-            for (int64_t idx = 0; idx < E; ++idx) {
-                const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
-                if (q_in <= 0.0) {
-                    continue;
-                }
-                const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
-                const int64_t k = he_k.ptr[idx];
-                const double u_self = x[self_col.ptr[k]];
-                const double u_other = x[other_col.ptr[idx]];
-                const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
-                const double em1 = std::expm1(-he_loss[idx] / m_tilde);
-                const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
-                w_up_sum[static_cast<size_t>(k)] += w_up;
-                num_sum[static_cast<size_t>(k)] += w_up * delta;
+            for (int64_t k = 0; k < K; ++k) {
+                const double denom = w_up_sum[static_cast<size_t>(k)] + eps_gate;
+                out[k] = denom > 0.0 ? (num_sum[static_cast<size_t>(k)] / denom) : 0.0;
             }
         }
-        for (int64_t k = 0; k < K; ++k) {
-            const double denom = w_up_sum[static_cast<size_t>(k)] + eps_gate;
-            out[k] = denom > 0.0 ? (num_sum[static_cast<size_t>(k)] / denom) : 0.0;
-        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
     }
     Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
     if (!bounds_ok) {
         PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_fluid_upwind_mix");
         return nullptr;

@@ -270,8 +270,9 @@ def run_initial_robust_warmup_stage(
         "v_max": float(v_max),
         "max_iter": min(15, int(max_iter)),
         "huber_k": 3.0,
-        "shared_aat_solver": shared_aat_solver,
-        "shared_aat_plan": shared_aat_plan,
+        # 隔离内部 Huber IRLS 降权+阻尼求解器句柄，杜绝被拒预热原地覆写外层 shared_aat_solver 精确因子
+        "shared_aat_solver": None,
+        "shared_aat_plan": None,
     }
     if a_min_rad is not None and a_max_rad is not None:
         warmup_kwargs["a_min_rad"] = float(a_min_rad)
@@ -347,8 +348,8 @@ def run_initial_robust_warmup_stage(
             for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist())
         ]
         if hub_usable:
-            if result.H is None:
-                result.H = jacobian_fn(x_hub_seed)
+            # 原地切换至 Huber 稳健状态点时必须同步刷新 H，保证 (x, residual, H) 三元组严格一致
+            result.H = jacobian_fn(x_hub_seed)
             result.x = x_hub_seed.copy()
             result.z_est = z_hub.copy()
             result.residual = r_hub.copy()
@@ -979,8 +980,9 @@ def run_terminal_huber_fallback_stage(
         "v_max": float(v_max),
         "max_iter": min(25, int(max_iter)),
         "huber_k": float(huber_k),
-        "shared_aat_solver": shared_aat_solver,
-        "shared_aat_plan": shared_aat_plan,
+        # 隔离终轮 Huber IRLS 求解器句柄，防未收敛种子污染外层共享 CHOLMOD/PARDISO 句柄
+        "shared_aat_solver": None,
+        "shared_aat_plan": None,
     }
     if a_min_rad is not None and a_max_rad is not None:
         warmup_kwargs["a_min_rad"] = float(a_min_rad)

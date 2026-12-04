@@ -1205,6 +1205,8 @@ class DCStateEstimator:
             self._measurement_plan_cache = {}
             self._active_measurement_plan_tables_cache = self._active_measurement_plan_tables(empty_table)
             self._active_measurement_plan = self._measurement_plan(self._active_measurement_plan_tables_cache)
+        self._initial_observability_cache = None
+        self._observability_matrix_cache = None
         self._prepared = True
         return self
 
@@ -1726,6 +1728,8 @@ class DCStateEstimator:
         self.active_weight = np.asarray(common_table.weight, dtype=np.float64)
         self._allow_nonflat_fast_observability_certificate = True
         self._active_measurement_plan = None
+        self._initial_observability_cache = None
+        self._observability_matrix_cache = None
         vector_plans = self._vector_plans_for_measurement_plan_tables(plan_tables)
         handled = np.zeros(len(measurements), dtype=bool)
         handled_valid = True
@@ -6313,7 +6317,11 @@ class DCStateEstimator:
             if entry is not None:
                 k_rows, pos, col, pv0, _, pv2, _ = entry
                 v = voltage[pos]
-                self._add_indexed_values(H, k_rows, col, pv2 - pv0 / (v * v))
+                ok_v = np.abs(v) > self.min_current_voltage
+                di_dv = np.zeros_like(v)
+                np.divide(pv0, v * v, out=di_dv, where=ok_v)
+                di_dv = np.where(ok_v, pv2 - di_dv, 0.0)
+                self._add_indexed_values(H, k_rows, col, di_dv)
 
         g_jac = slices.get("gen_jac")
         if g_jac:
@@ -6331,13 +6339,21 @@ class DCStateEstimator:
                 k_rows, pos, col, p_col, vgen_pos = entry
                 v = voltage[pos]
                 p = v_generator_power[vgen_pos]
-                self._add_indexed_values(H, k_rows, p_col, 1.0 / v)
-                self._add_indexed_values(H, k_rows, col, -p / (v * v))
+                ok_v = np.abs(v) > self.min_current_voltage
+                inv_v = np.zeros_like(v)
+                np.divide(1.0, v, out=inv_v, where=ok_v)
+                neg_p_v2 = np.zeros_like(v)
+                np.divide(-p, v * v, out=neg_p_v2, where=ok_v)
+                self._add_indexed_values(H, k_rows, p_col, inv_v)
+                self._add_indexed_values(H, k_rows, col, neg_p_v2)
             entry = g_jac.get("i_gen_p")
             if entry is not None:
                 k_rows, pos, col, p_set = entry
                 v = voltage[pos]
-                self._add_indexed_values(H, k_rows, col, -p_set / (v * v))
+                ok_v = np.abs(v) > self.min_current_voltage
+                neg_p_v2 = np.zeros_like(v)
+                np.divide(-p_set, v * v, out=neg_p_v2, where=ok_v)
+                self._add_indexed_values(H, k_rows, col, neg_p_v2)
 
         s_entries = slices.get("switch")
         if s_entries:
@@ -6385,8 +6401,13 @@ class DCStateEstimator:
                 k_rows, di, _, ic, _, pc, _, p_idx, _, _ = entry
                 v_from = voltage[di]
                 p_from = dcdc_power[p_idx]
-                self._add_indexed_values(H, k_rows, pc, 1.0 / v_from)
-                self._add_indexed_values(H, k_rows, ic, -p_from / (v_from * v_from))
+                ok_vf = np.abs(v_from) > self.min_current_voltage
+                inv_vf = np.zeros_like(v_from)
+                np.divide(1.0, v_from, out=inv_vf, where=ok_vf)
+                neg_pf_v2 = np.zeros_like(v_from)
+                np.divide(-p_from, v_from * v_from, out=neg_pf_v2, where=ok_vf)
+                self._add_indexed_values(H, k_rows, pc, inv_vf)
+                self._add_indexed_values(H, k_rows, ic, neg_pf_v2)
             entry = d_entries.get(MEAS_TYPE_P_TO)
             if entry is not None:
                 self._add_indexed_values(H, entry[0], entry[6], entry[9])
@@ -6398,8 +6419,13 @@ class DCStateEstimator:
                 k_rows, _, dj, _, jc, _, qc, _, q_idx, _ = entry
                 v_to = voltage[dj]
                 p_to = dcdc_power[q_idx]
-                self._add_indexed_values(H, k_rows, qc, 1.0 / v_to)
-                self._add_indexed_values(H, k_rows, jc, -p_to / (v_to * v_to))
+                ok_vt = np.abs(v_to) > self.min_current_voltage
+                inv_vt = np.zeros_like(v_to)
+                np.divide(1.0, v_to, out=inv_vt, where=ok_vt)
+                neg_pt_v2 = np.zeros_like(v_to)
+                np.divide(-p_to, v_to * v_to, out=neg_pt_v2, where=ok_vt)
+                self._add_indexed_values(H, k_rows, qc, inv_vt)
+                self._add_indexed_values(H, k_rows, jc, neg_pt_v2)
 
         bal_j_rows = plan.get("balance_jac_rows")
         if bal_j_rows is not None and bal_j_rows.size:
@@ -8301,14 +8327,23 @@ class DCStateEstimator:
                                 wb_solver = None
         if observability is None:
             if converged and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
-                observability = ObservabilityResult(
-                    observable=True,
-                    rank=self.n_state,
-                    state_count=self.n_state,
-                    measurement_count=effective_n_meas,
-                    deficiency=0,
-                    singular_values=np.array([], dtype=np.float64),
-                    weak_states=[],
+                _dc_obs_tbl = self._common_measurement_plan_table(measurement_plan_tables).table
+                observability = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=True,
+                        rank=self.n_state,
+                        state_count=self.n_state,
+                        measurement_count=effective_n_meas,
+                        deficiency=0,
+                        singular_values=np.array([], dtype=np.float64),
+                        weak_states=[],
+                    ),
+                    measurement_table=_dc_obs_tbl,
+                    pseudo_count=(
+                        int(getattr(self, "targeted_observability_pseudo_count", 0))
+                        if measurements is None
+                        else None
+                    ),
                 )
             else:
                 start = time.perf_counter() if self.profile_enabled else None
@@ -9319,6 +9354,13 @@ class DCStateEstimator:
                     result._factor_deferred = False
                     result._inplace_factor_modified = True
                     self._last_estimate_cholmod_factor = (id(result), cur_factor)
+                    self._last_estimate_linear_factor = (id(result), cur_factor)
+                    self._last_factor_snapshot = make_factor_snapshot(
+                        result.H,
+                        shared_aat_solver,
+                        cur_factor,
+                        is_unscaled_undamped=True,
+                    )
                     if t_ref is not None:
                         self._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
                     return True
@@ -9442,7 +9484,7 @@ class DCStateEstimator:
                     eff_w_dc,
                     value_override=masked_values,
                 )
-                cur_fac = None
+                cur_fac = _extract_dc_factor(cur_res)
             if not need_slice_finalize:
                 return cur_res, norm_arr
             keep_rows = np.flatnonzero(active_mask)
@@ -9459,14 +9501,18 @@ class DCStateEstimator:
             sliced_z_est = cur_res.z_est[keep_rows].copy()
             obs = cur_res.observability
             if obs is not None and obs.measurement_count != int(keep_rows.size):
-                obs = ObservabilityResult(
-                    observable=obs.observable,
-                    rank=obs.rank,
-                    state_count=obs.state_count,
-                    measurement_count=int(keep_rows.size),
-                    deficiency=obs.deficiency,
-                    singular_values=obs.singular_values,
-                    weak_states=obs.weak_states,
+                obs = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=obs.observable,
+                        rank=obs.rank,
+                        state_count=obs.state_count,
+                        measurement_count=int(keep_rows.size),
+                        deficiency=obs.deficiency,
+                        singular_values=obs.singular_values,
+                        weak_states=obs.weak_states,
+                        weak_state_indices=obs.weak_state_indices,
+                    ),
+                    measurement_table=sliced_table,
                 )
             final_res = EstimateResult(
                 converged=cur_res.converged,
@@ -9493,6 +9539,23 @@ class DCStateEstimator:
             prev_lin_p = getattr(self, "_last_estimate_linear_factor", None)
             if isinstance(prev_lin_p, tuple) and len(prev_lin_p) == 2 and prev_lin_p[0] == id(cur_res) and prev_lin_p[1] is not None:
                 self._last_estimate_linear_factor = (id(final_res), prev_lin_p[1])
+            elif exact_fac_only is not None:
+                self._last_estimate_linear_factor = (id(final_res), exact_fac_only)
+            prev_snap = getattr(self, "_last_factor_snapshot", None)
+            if (
+                exact_fac_only is not None
+                and final_res.H is not None
+                and prev_snap is not None
+                and prev_snap.matches(cur_res.H)
+            ):
+                self._last_factor_snapshot = make_factor_snapshot(
+                    final_res.H,
+                    prev_snap.aat_solver,
+                    exact_fac_only,
+                    is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
+                )
+            else:
+                self._last_factor_snapshot = None
             sliced_norm = norm_arr[keep_rows] if (norm_arr is not None and np.asarray(norm_arr).size == n_base) else norm_arr
             return final_res, sliced_norm
 

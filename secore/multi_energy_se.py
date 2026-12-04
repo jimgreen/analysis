@@ -2084,11 +2084,15 @@ class MultiEnergyEstimatorMixin:
                     )
                     coupling_residual = dependent_value - expected
                 else:
+                    safe_h_steam = max(
+                        float(state[plan.steam_enthalpy_col]),
+                        float(plan.condensate_enthalpy) + 1.0e-3,
+                    )
                     expected = steam_electric_dependent_value(
                         plan.coupling,
                         plan.controlled_setpoint,
                         plan.power_scale,
-                        float(state[plan.steam_enthalpy_col]),
+                        safe_h_steam,
                         plan.condensate_enthalpy,
                     )
                     coupling_residual = dependent_value - expected
@@ -2436,25 +2440,33 @@ class MultiEnergyEstimatorMixin:
                     if not plan.steam_electric:
                         data.append(1.0 / plan.normalization)
                     else:
-                        enthalpy_gap = (
+                        raw_enthalpy_gap = (
                             float(state[plan.steam_enthalpy_col])
-                            - plan.condensate_enthalpy
+                            - float(plan.condensate_enthalpy)
+                        )
+                        safe_h_steam = (
+                            float(state[plan.steam_enthalpy_col])
+                            if raw_enthalpy_gap > 1.0e-3
+                            else float(plan.condensate_enthalpy) + 1.0e-3
                         )
                         expected = steam_electric_dependent_value(
                             plan.coupling,
                             plan.controlled_setpoint,
                             plan.power_scale,
-                            float(state[plan.steam_enthalpy_col]),
+                            safe_h_steam,
                             plan.condensate_enthalpy,
                         )
                         data.append(1.0 / plan.normalization)
                         rows.append(local_row)
                         cols.append(plan.steam_enthalpy_col)
-                        enthalpy_derivative = (
-                            expected / enthalpy_gap
-                            if plan.coupling.control_type == "P"
-                            else -expected / enthalpy_gap
-                        )
+                        if raw_enthalpy_gap > 1.0e-3:
+                            enthalpy_derivative = (
+                                expected / raw_enthalpy_gap
+                                if plan.coupling.control_type == "P"
+                                else -expected / raw_enthalpy_gap
+                            )
+                        else:
+                            enthalpy_derivative = 0.0
                         data.append(enthalpy_derivative / plan.normalization)
                 else:
                     dependent_slice = (
@@ -3324,7 +3336,7 @@ class MultiEnergyEstimatorMixin:
                 out_d[_c0:_c1] = np.maximum(out_d[_c0:_c1], _d_ref)
             return out_d
 
-        _me_solve_state: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None}
+        _me_solve_state: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None, "causal_truncated": False}
 
         def _solve_me_step(
             H_cur,
@@ -3336,6 +3348,7 @@ class MultiEnergyEstimatorMixin:
             nonlocal aat_plan, normal_pattern, gain
             _me_solve_state["clean_unscaled"] = False
             _me_solve_state["H_eff"] = None
+            _me_solve_state["causal_truncated"] = False
             has_pin = pinned_mask is not None and bool(np.any(pinned_mask))
             if (
                 tbal_causal_active
@@ -3355,6 +3368,7 @@ class MultiEnergyEstimatorMixin:
                 if np.any(hyd_cross_me):
                     H_cur = H_csr_c.copy()
                     H_cur.data[hyd_cross_me] = 0.0
+                    _me_solve_state["causal_truncated"] = True
             if use_aat and aat_solver is not None and is_sparse_matrix(H_cur) and H_cur.nnz > 0:
                 H_csr = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
                 if not H_csr.has_sorted_indices:
@@ -5043,14 +5057,23 @@ class MultiEnergyEstimatorMixin:
             if final_diagnostics or H is None:
                 H = self._multi_energy_jacobian_sparse(x)[rows]
                 gain = None
+        _me_fac_exact_full_h = bool(
+            _huber_irls_k is None
+            and last_used_damping == 0.0
+            and evaluated_at_final_x
+            and me_frozen_steps == 0
+            and _me_solve_state["clean_unscaled"]
+            and (not _me_solve_state["causal_truncated"])
+            and H is not None
+        )
         lin_fac_me = None
-        if _huber_irls_k is None and last_used_damping == 0.0 and evaluated_at_final_x:
+        if _me_fac_exact_full_h:
             if use_aat and aat_solver is not None and aat_solver.last_linear_factor is not None:
                 lin_fac_me = aat_solver.last_linear_factor
-            elif normal_solver.last_linear_factor is not None:
+            elif (not use_aat) and normal_solver.last_linear_factor is not None:
                 lin_fac_me = normal_solver.last_linear_factor
         if final_diagnostics and gain is None and H is not None and lin_fac_me is None:
-            if not (use_aat and aat_solver is not None and last_used_damping == 0.0 and evaluated_at_final_x and aat_solver.last_cholmod_factor is not None):
+            if not (use_aat and aat_solver is not None and _me_fac_exact_full_h and aat_solver.last_cholmod_factor is not None):
                 normal_pattern = _normal_equation_structural_pattern(H)
                 if weighted_residual is not None:
                     np.multiply(weight, residual, out=weighted_residual)
@@ -5066,15 +5089,7 @@ class MultiEnergyEstimatorMixin:
                 )
         if use_aat and aat_solver is not None:
             self._last_estimate_aat_runtime = (aat_solver, aat_plan)
-        if (
-            use_aat
-            and aat_solver is not None
-            and last_used_damping == 0.0
-            and evaluated_at_final_x
-            and me_frozen_steps == 0
-            and _me_solve_state["clean_unscaled"]
-            and H is not None
-        ):
+        if use_aat and aat_solver is not None and _me_fac_exact_full_h:
             _me_cached_fac = aat_solver.last_cholmod_factor
             if _me_cached_fac is None:
                 _me_cached_fac = aat_solver.last_linear_factor
@@ -6178,7 +6193,10 @@ class MultiEnergyEstimatorMixin:
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
         )
         ext_norm_floor = max(6.0, 2.0 * float(threshold))
-        rows = np.arange(self.multi_energy_measurement_count, dtype=np.int64)
+        if getattr(self, "_multi_energy_coupling_prefilter_dropped", ()):
+            rows = np.flatnonzero(np.isfinite(orig_me_weights) & (orig_me_weights > 0.0)).astype(np.int64, copy=False)
+        else:
+            rows = np.arange(self.multi_energy_measurement_count, dtype=np.int64)
         current_observability = observability
         init_me_cap = (
             min(int(self.max_iter), 32)
@@ -6418,6 +6436,7 @@ class MultiEnergyEstimatorMixin:
                 return False
             H_csc = result.H.tocsc()
             downweighted = False
+            saved_rescue_rows: Dict[int, Tuple[float, float]] = {}
             for c_val in ext_v_cols.tolist():
                 c_i = int(c_val)
                 if c_i < 0 or c_i >= H_csc.shape[1]:
@@ -6444,6 +6463,11 @@ class MultiEnergyEstimatorMixin:
                         abs(float(result.residual[l_i])) * np.sqrt(w_cur) > max(2.0 * float(threshold), 8.0)
                     ):
                         # 退化为极弱标称电压伪量测 (V=1.0 pu, w=1e-4)，既保持列覆盖满秩又解除贴墙拉扯
+                        if g_i not in saved_rescue_rows:
+                            saved_rescue_rows[g_i] = (
+                                float(self._multi_energy_weight[g_i]),
+                                float(self._multi_energy_z[g_i]),
+                            )
                         self._multi_energy_weight[g_i] = 1e-4
                         self._multi_energy_z[g_i] = 1.0
                         downweighted = True
@@ -6470,6 +6494,9 @@ class MultiEnergyEstimatorMixin:
                     unconverged_total_rounds = 0
                 failed_trial_solves = 0
                 return True
+            for g_i, (orig_w_r, orig_z_r) in saved_rescue_rows.items():
+                self._multi_energy_weight[g_i] = orig_w_r
+                self._multi_energy_z[g_i] = orig_z_r
             return False
 
         me_status_arr = measurement_table_status_code(self._multi_energy_measurement_table)
@@ -6590,7 +6617,7 @@ class MultiEnergyEstimatorMixin:
                 return False
             ext_m_c = me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW
             prev_obj_c = (
-                float(np.dot(cur_w_c[ext_m_c], result.residual[ext_m_c] ** 2))
+                0.5 * float(np.dot(cur_w_c[ext_m_c], result.residual[ext_m_c] ** 2))
                 if (result.residual is not None and result.residual.size == rows.size and np.any(ext_m_c))
                 else (float(result.objective) if np.isfinite(result.objective) else np.inf)
             )
@@ -6664,7 +6691,7 @@ class MultiEnergyEstimatorMixin:
             )
             new_w_c = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
             new_obj_c = (
-                float(np.dot(new_w_c[ext_m_c], res_c.residual[ext_m_c] ** 2))
+                0.5 * float(np.dot(new_w_c[ext_m_c], res_c.residual[ext_m_c] ** 2))
                 if (res_c.residual is not None and res_c.residual.size == rows.size and np.any(ext_m_c))
                 else float(res_c.objective)
             )
@@ -7029,7 +7056,7 @@ class MultiEnergyEstimatorMixin:
                         return False
                     ext_m_re = me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW
                     prev_me_obj = (
-                        float(np.dot(cur_w_loc[ext_m_re], result.residual[ext_m_re] ** 2))
+                        0.5 * float(np.dot(cur_w_loc[ext_m_re], result.residual[ext_m_re] ** 2))
                         if (result.residual is not None and result.residual.size == rows.size and np.any(ext_m_re))
                         else (float(result.objective) if np.isfinite(result.objective) else np.inf)
                     )
@@ -7053,7 +7080,7 @@ class MultiEnergyEstimatorMixin:
                     )
                     new_w_re = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
                     new_me_obj = (
-                        float(np.dot(new_w_re[ext_m_re], re_me_res.residual[ext_m_re] ** 2))
+                        0.5 * float(np.dot(new_w_re[ext_m_re], re_me_res.residual[ext_m_re] ** 2))
                         if (re_me_res.residual is not None and re_me_res.residual.size == rows.size and np.any(ext_m_re))
                         else float(re_me_res.objective)
                     )
@@ -7743,13 +7770,18 @@ class MultiEnergyEstimatorMixin:
                 _me_ra_ctx: Dict[str, Any] = {}
 
                 def _snap_me_ra():
-                    return {
-                        _fk_ra: tuple(
-                            None if (v := getattr(_fest_ra, ak, None)) is None else v.copy()
-                            for ak in _me_snap_keys
-                        )
-                        for _fk_ra, _fest_ra in self.fluid_estimators.items()
-                    }
+                    return (
+                        {
+                            _fk_ra: tuple(
+                                None if (v := getattr(_fest_ra, ak, None)) is None else v.copy()
+                                for ak in _me_snap_keys
+                            )
+                            for _fk_ra, _fest_ra in self.fluid_estimators.items()
+                        },
+                        getattr(self, "_last_factor_snapshot", None),
+                        getattr(self, "_last_estimate_cholmod_factor", None),
+                        getattr(self, "_last_estimate_linear_factor", None),
+                    )
 
                 def _run_me_ra_trial(ra_glob_rows: List[int]):
                     _me_ra_ctx["rows"] = ra_glob_rows
@@ -7776,11 +7808,15 @@ class MultiEnergyEstimatorMixin:
                     if ra_glob_rows:
                         self._multi_energy_weight[ra_glob_rows] = _me_ra_ctx["saved_w"]
                         self._multi_energy_z[ra_glob_rows] = _me_ra_ctx["saved_z"]
-                    for _fk_ra, vals_ra in snap_ra.items():
+                    fluid_snap_ra, saved_fs, saved_cf, saved_lf = snap_ra
+                    for _fk_ra, vals_ra in fluid_snap_ra.items():
                         _fest_ra = self.fluid_estimators.get(_fk_ra)
                         if _fest_ra is not None:
                             for ak, v in zip(_me_snap_keys, vals_ra):
                                 setattr(_fest_ra, ak, None if v is None else v.copy())
+                    self._last_factor_snapshot = saved_fs
+                    self._last_estimate_cholmod_factor = saved_cf
+                    self._last_estimate_linear_factor = saved_lf
 
                 ra_me_ok, ra_me_res, ra_pos_list, _ = run_transactional_post_bdr_re_inclusion(
                     result,

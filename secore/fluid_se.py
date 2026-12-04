@@ -4595,6 +4595,23 @@ class FluidStateEstimator:
             ex_ss = ex_ss[(ex_ss >= 0) & (ex_ss < n_nodes)]
             if ex_ss.size:
                 src_sup_nodes[ex_ss] = True
+        if net.thermal:
+            # 显式回水模式下，回水节点与供水节点共用 TS_BALANCE 槽位，需排除负荷回水热注与换热器一次回水热注节点
+            node_exp_ret = np.asarray(getattr(net, "node_explicit_return", ()), dtype=bool)
+            ld_ret_all = np.asarray(getattr(net, "load_return_node_pos", ()), dtype=np.int64)
+            ld_exp_ret = np.asarray(getattr(net, "load_explicit_return", ()), dtype=bool)
+            if ld_ret_all.size > 0 and ld_exp_ret.size == ld_ret_all.size:
+                ld_ret_exp = ld_ret_all[ld_exp_ret]
+                ld_ret_exp = ld_ret_exp[(ld_ret_exp >= 0) & (ld_ret_exp < n_nodes)]
+                if ld_ret_exp.size:
+                    src_sup_nodes[ld_ret_exp] = True
+            ex_pr_all = np.asarray(getattr(net, "exchanger_primary_return", ()), dtype=np.int64)
+            if ex_pr_all.size > 0 and node_exp_ret.size == n_nodes:
+                ex_pr_ok = ex_pr_all[(ex_pr_all >= 0) & (ex_pr_all < n_nodes)]
+                if ex_pr_ok.size:
+                    ex_pr_exp = ex_pr_ok[node_exp_ret[ex_pr_ok]]
+                    if ex_pr_exp.size:
+                        src_sup_nodes[ex_pr_exp] = True
 
         cand_nodes_list: List[np.ndarray] = []
         cand_modes_list: List[np.ndarray] = []
@@ -6191,13 +6208,14 @@ class FluidStateEstimator:
             tb_r_valid = tb_r_valid[(tb_r_valid >= 0) & (tb_r_valid < tbal_row_mask_est.size)]
             tbal_row_mask_est[tb_r_valid] = True
 
-        _solve_state_f: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None}
+        _solve_state_f: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None, "causal_truncated": False}
 
         def _solve_step(H_cur: csr_matrix, res_cur: np.ndarray, damping_val: float, x_cur: Optional[np.ndarray] = None):
             """在无量纲标幺状态空间 x_pu = x / D_x 下组装并求解正规方程，再还原物理增量 dx = D_x * dx_pu。"""
             nonlocal aat_plan, gain
             _solve_state_f["clean_unscaled"] = False
             _solve_state_f["H_eff"] = None
+            _solve_state_f["causal_truncated"] = False
             x_ref = x if x_cur is None else x_cur
             if (
                 tbal_row_mask_est is not None
@@ -6211,6 +6229,7 @@ class FluidStateEstimator:
                 if np.any(hyd_cross):
                     H_cur = H_cur.copy()
                     H_cur.data[hyd_cross] = 0.0
+                    _solve_state_f["causal_truncated"] = True
             if use_aat and aat_solver is not None and H_cur.nnz > 0:
                 if not H_cur.has_sorted_indices:
                     H_cur.sort_indices()
@@ -6395,6 +6414,8 @@ class FluidStateEstimator:
                         raise RuntimeError("Pinned fluid normal solve failed")
                 else:
                     dx_pu, _ = normal_solver.solve(gain_pu, rhs_pu, return_factor_diag=False)
+                    _solve_state_f["clean_unscaled"] = True
+                    _solve_state_f["H_eff"] = H_cur
             if pinned_pot.size > 0:
                 dx_pu[pinned_pot] = 0.0
             dx_raw = np.asarray(dx_pu, dtype=np.float64) * state_scales
@@ -6795,6 +6816,9 @@ class FluidStateEstimator:
                         pass
                     finally:
                         self._pipe_law_secant_q = None
+                        # 严防割线 Predictor-Corrector 产生的 H_sec_pc 因子回流污染后续正常步冻结上下文与终轮快照
+                        _solve_state_f["clean_unscaled"] = False
+                        _solve_state_f["H_eff"] = None
             if not accepted and self.n_regulated > 0:
                 # 若热/汽显式调节支路恰好跨越 flow=0 上游追踪阶跃悬崖导致全部线搜索失败，
                 # 试探一次同侧锁止步（防止微步跨零触发焓值/温度阶跃暴涨）
@@ -7530,13 +7554,14 @@ class FluidStateEstimator:
                 pass
         pin_solver_cache.clear()
 
-        # 仅当终轮为无阻尼、无缩放纯净分解且未开启 Huber 重加权/未复用冻结旧因子时，写入强类型 SolveFactorSnapshot 供 BDR/Woodbury 复用
+        # 仅当终轮为无阻尼、无缩放、未因果截断纯净分解且未开启 Huber 重加权/未复用冻结旧因子时，写入强类型 SolveFactorSnapshot 供 BDR/Woodbury 复用
         _fin_clean_f = bool(
             _huber_irls_k is None
             and last_used_damping == 0.0
             and evaluated_at_final_x
             and frozen_steps_f == 0
-            and (not use_aat or _solve_state_f["clean_unscaled"])
+            and _solve_state_f["clean_unscaled"]
+            and (not _solve_state_f["causal_truncated"])
             and H is not None
         )
         if _fin_clean_f:
@@ -7834,6 +7859,12 @@ class FluidStateEstimator:
                             if self._last_linear_factor is not None
                             else None
                         )
+                        self._last_factor_snapshot = make_factor_snapshot(
+                            res.H,
+                            prev_aat_s,
+                            self._last_linear_factor,
+                            is_unscaled_undamped=True,
+                        )
                         refreshed_ok = True
                 except Exception:
                     refreshed_ok = False
@@ -7842,6 +7873,7 @@ class FluidStateEstimator:
                 self._last_aat_solver_entry = None
                 self._last_linear_factor = None
                 self._last_linear_factor_entry = None
+                self._last_factor_snapshot = None
             self._write_back_state(x_p)
         return res
 
