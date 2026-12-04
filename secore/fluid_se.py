@@ -42,6 +42,7 @@ from model.meas_model import (
     MeasurementList,
     MeasurementTable,
     ObservabilityResult,
+    enrich_observability_transparency,
     TableBackedMeasurementList,
     measurement_from_table_row,
     measurement_table_bad_data_protected_mask,
@@ -58,8 +59,9 @@ from model.meas_type import (
 from secore.se_array_plan import concat_measurement_tables
 from secore.se_bdr_engine import (
     compute_fast_clean_normalized_lower_bound,
+    detect_converged_residual_anomaly,
     extract_bound_factor,
-    run_scaled_fast_bdr_screen,
+    run_fast_bdr_screen_stage,
     run_transactional_post_bdr_re_inclusion,
     try_scaled_woodbury_tail_warm_start,
 )
@@ -4993,14 +4995,17 @@ class FluidStateEstimator:
         self._mixed_ready = True
         # 若经典布局已通过 0 ms 严格充分条件构造性证书认证且本构行已全量挂载，混合布局天然满秩，直接跳过二分图匹配复核
         if bool(getattr(self, "_last_fast_obs_cert", False)):
-            result = ObservabilityResult(
-                observable=True,
-                rank=int(self.state_count),
-                state_count=int(self.state_count),
-                measurement_count=len(self.active_measurements),
-                deficiency=0,
-                singular_values=np.array([], dtype=np.float64),
-                weak_states=[],
+            result = enrich_observability_transparency(
+                ObservabilityResult(
+                    observable=True,
+                    rank=int(self.state_count),
+                    state_count=int(self.state_count),
+                    measurement_count=len(self.active_measurements),
+                    deficiency=0,
+                    singular_values=np.array([], dtype=np.float64),
+                    weak_states=[],
+                ),
+                measurement_table=getattr(self.active_measurements, "table", None),
             )
             self.observability = result
             return result
@@ -5141,7 +5146,10 @@ class FluidStateEstimator:
             result = self._observability_result(H_mix)
         finally:
             self._cur_solve_iter = prev_it_obs
-        self.observability = result
+        self.observability = enrich_observability_transparency(
+            result,
+            measurement_table=getattr(self.active_measurements, "table", None),
+        )
         return result
 
     def _analyze_observability_impl(self, *, add_pseudo: bool = True) -> ObservabilityResult:
@@ -5151,14 +5159,17 @@ class FluidStateEstimator:
                 self._ensure_zero_injection_flow_balance_constraints()
                 self._ensure_thermal_mixing_balance_constraints()
             self._last_fast_obs_cert = True
-            fast_res = ObservabilityResult(
-                observable=True,
-                rank=int(self.state_count),
-                state_count=int(self.state_count),
-                measurement_count=len(self.active_measurements),
-                deficiency=0,
-                singular_values=np.array([], dtype=np.float64),
-                weak_states=[],
+            fast_res = enrich_observability_transparency(
+                ObservabilityResult(
+                    observable=True,
+                    rank=int(self.state_count),
+                    state_count=int(self.state_count),
+                    measurement_count=len(self.active_measurements),
+                    deficiency=0,
+                    singular_values=np.array([], dtype=np.float64),
+                    weak_states=[],
+                ),
+                measurement_table=getattr(self.active_measurements, "table", None),
             )
             self.observability = fast_res
             return fast_res
@@ -5301,7 +5312,10 @@ class FluidStateEstimator:
             and fragile_upwind_h_cols.size == 0
             and unanchored_pot_cols.size == 0
         ) or not add_pseudo:
-            self.observability = result
+            self.observability = enrich_observability_transparency(
+                result,
+                measurement_table=getattr(self.active_measurements, "table", None),
+            )
             return result
 
         added = 0
@@ -5454,7 +5468,10 @@ class FluidStateEstimator:
             H = self.jacobian_sparse(x)
             result = self._observability_result(H)
 
-        self.observability = result
+        self.observability = enrich_observability_transparency(
+            result,
+            measurement_table=getattr(self.active_measurements, "table", None),
+        )
         return result
 
     def state_base_scales(self) -> np.ndarray:
@@ -8422,11 +8439,19 @@ class FluidStateEstimator:
             if (not need_huber_init) and has_init_vacuum:
                 need_huber_init = True
             if (not need_huber_init) and res.residual is not None:
-                real_h_chk = (cur_weight > 0.0) & (~is_protected)
-                if np.any(real_h_chk):
-                    wr_h_chk = np.sqrt(cur_weight[real_h_chk]) * np.abs(res.residual[real_h_chk])
-                    if float(np.median(wr_h_chk)) > 8.0 or float(np.percentile(wr_h_chk, 85)) > 35.0:
-                        need_huber_init = True
+                if detect_converged_residual_anomaly(
+                    res.residual,
+                    cur_weight,
+                    is_protected,
+                    max(float(threshold_value), 4.0),
+                ):
+                    need_huber_init = True
+                else:
+                    real_h_chk = (cur_weight > 0.0) & (~is_protected)
+                    if np.any(real_h_chk):
+                        wr_h_chk = np.sqrt(cur_weight[real_h_chk]) * np.abs(res.residual[real_h_chk])
+                        if float(np.median(wr_h_chk)) > 8.0 or float(np.percentile(wr_h_chk, 85)) > 35.0:
+                            need_huber_init = True
             if need_huber_init and total_cap > 0 and self.state_count >= 64 and int(self.max_iter) >= 6:
                 hub_init_x = (
                     self.initial_state(flat_start=True)
@@ -8710,7 +8735,7 @@ class FluidStateEstimator:
                             )
                             else None
                         )
-                        fast_hit_ok, fluid_fast_screen_used, bad_list, norm_res_fs = run_scaled_fast_bdr_screen(
+                        fast_hit_ok, fluid_fast_screen_used, bad_list, norm_res_fs = run_fast_bdr_screen_stage(
                             H=res.H,
                             residual=res.residual,
                             weights=cur_weight,

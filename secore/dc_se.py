@@ -57,13 +57,16 @@ from model.meas_type import (
     DEVICE_TYPE_DCZeroBranchConstraint,
     MEAS_TYPE_CODES,
     MEAS_TYPE_I_FROM,
+    MEAS_TYPE_I_OUT,
     MEAS_TYPE_I_TO,
     MEAS_TYPE_I_LOAD,
     MEAS_TYPE_I_GEN,
     MEAS_TYPE_P_BALANCE,
     MEAS_TYPE_P_FROM,
     MEAS_TYPE_P_GEN,
+    MEAS_TYPE_P_IN,
     MEAS_TYPE_P_LOAD,
+    MEAS_TYPE_P_OUT,
     MEAS_TYPE_P_TO,
     MEAS_TYPE_V,
     MEAS_TYPE_V_FROM,
@@ -84,6 +87,7 @@ from model.meas_model import (
     MeasurementTable,
     MeasurementTableView,
     ObservabilityResult,
+    enrich_observability_transparency,
     measurement_from_table_row,
     populate_bad_data_device_names,
     measurement_table_bad_data_protected_mask,
@@ -175,6 +179,7 @@ from secore.se_math import (
 )
 from secore.se_wls_solver import (
     clamp_favorable_lm_drop,
+    make_factor_snapshot,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
@@ -6480,6 +6485,199 @@ class DCStateEstimator:
         H = self.jacobian_sparse(x, measurements)
         return H.toarray() if is_sparse_matrix(H) else np.asarray(H, dtype=np.float64)
 
+    def _fast_constructive_observability_certificate(self, measurements: Optional[object] = None) -> bool:
+        """0 ms 严格充分条件直流构造性可观测性快检证书：
+        仅当满足以下严格充分条件（零漏判）时返回 True：
+        1. 每个直流电压状态均被直测电压覆盖，或从参考节点/直测电压出发沿带有效功率/电流测点的非零阻抗支路 BFS 可达；
+        2. 若存在显式零阻支路/断路器、DCDC 变流器或定电压电源状态位，每个额外状态位均有对应有效直测功率/电流覆盖。
+        """
+        n_state = int(self.n_state)
+        if n_state <= 0:
+            return False
+        src_meas = self.active_measurements if measurements is None else measurements
+        act_tbl = getattr(src_meas, "table", None)
+        if (
+            act_tbl is None
+            or getattr(act_tbl, "device_type_code", None) is None
+            or getattr(act_tbl, "meas_type_code", None) is None
+            or getattr(act_tbl, "device_pos", None) is None
+        ):
+            return False
+        dt_a = np.asarray(act_tbl.device_type_code, dtype=np.int16)
+        mt_a = np.asarray(act_tbl.meas_type_code, dtype=np.int16)
+        dp_a = np.asarray(act_tbl.device_pos, dtype=np.int64)
+        w_a = np.asarray(act_tbl.weight, dtype=np.float64)
+        v_a = np.asarray(act_tbl.valid, dtype=bool)
+        if dt_a.size < n_state or dp_a.size != dt_a.size:
+            return False
+        ok_m = v_a & np.isfinite(w_a) & (w_a > 0.0) & (dp_a >= 0)
+        if int(np.count_nonzero(ok_m)) < n_state:
+            return False
+
+        n_v = int(self.n_voltage)
+        n_nodes = int(self.n_nodes)
+        v_state_of_node = np.asarray(self.node_voltage_state, dtype=np.int64)
+        if v_state_of_node.size != n_nodes:
+            return False
+
+        # 1) 标记直测电压覆盖的节点状态位
+        node_known = v_state_of_node < 0  # 参考电压节点天然已知
+        v_cov = np.zeros(n_v, dtype=bool)
+
+        def _mark_nodes(node_idx_arr: np.ndarray) -> None:
+            if node_idx_arr.size == 0:
+                return
+            valid_n = node_idx_arr[(node_idx_arr >= 0) & (node_idx_arr < n_nodes)]
+            if valid_n.size == 0:
+                return
+            node_known[valid_n] = True
+            cols = v_state_of_node[valid_n]
+            cols = cols[(cols >= 0) & (cols < n_v)]
+            if cols.size:
+                v_cov[cols] = True
+
+        m_nv = ok_m & (dt_a == DEVICE_TYPE_DCNode) & (mt_a == MEAS_TYPE_V)
+        if np.any(m_nv):
+            np_map = np.asarray(self._node_plan_node_pos, dtype=np.int64)
+            dp = dp_a[m_nv]
+            dp = dp[dp < np_map.size]
+            if dp.size:
+                _mark_nodes(np_map[dp])
+
+        if not bool(np.all(v_cov)):
+            m_bf = ok_m & (dt_a == DEVICE_TYPE_DCBranch) & (mt_a == MEAS_TYPE_V_FROM)
+            if np.any(m_bf):
+                dp = dp_a[m_bf]
+                dp = dp[dp < self._branch_i_pos.size]
+                if dp.size:
+                    _mark_nodes(self._branch_i_pos[dp])
+            m_bt = ok_m & (dt_a == DEVICE_TYPE_DCBranch) & (mt_a == MEAS_TYPE_V_TO)
+            if np.any(m_bt):
+                dp = dp_a[m_bt]
+                dp = dp[dp < self._branch_j_pos.size]
+                if dp.size:
+                    _mark_nodes(self._branch_j_pos[dp])
+            m_gv = ok_m & (dt_a == DEVICE_TYPE_DCGenerator) & ((mt_a == MEAS_TYPE_V) | (mt_a == MEAS_TYPE_V_GEN))
+            if np.any(m_gv):
+                dp = dp_a[m_gv]
+                dp = dp[dp < self._generator_pos.size]
+                if dp.size:
+                    _mark_nodes(self._generator_pos[dp])
+            m_lv = ok_m & (dt_a == DEVICE_TYPE_DCLoad) & ((mt_a == MEAS_TYPE_V) | (mt_a == MEAS_TYPE_V_LOAD))
+            if np.any(m_lv):
+                dp = dp_a[m_lv]
+                dp = dp[dp < self._load_pos.size]
+                if dp.size:
+                    _mark_nodes(self._load_pos[dp])
+
+        # 将已知电压按零阻等价电压状态位同步扩散至所属节点
+        if n_v > 0 and np.any(v_cov):
+            valid_state_nodes = (v_state_of_node >= 0) & (v_state_of_node < n_v)
+            if np.any(valid_state_nodes):
+                node_known[valid_state_nodes] |= v_cov[v_state_of_node[valid_state_nodes]]
+
+        # 若尚有未直测电压节点，沿带有效 P/I 测点的非零阻抗支路执行 O(|E|) BFS 生成树扩展
+        if n_v > 0 and not bool(np.all(v_cov)) and np.any(node_known):
+            m_bflow = (
+                ok_m
+                & (dt_a == DEVICE_TYPE_DCBranch)
+                & (
+                    (mt_a == MEAS_TYPE_P_FROM)
+                    | (mt_a == MEAS_TYPE_P_TO)
+                    | (mt_a == MEAS_TYPE_I_FROM)
+                    | (mt_a == MEAS_TYPE_I_TO)
+                )
+            )
+            if np.any(m_bflow):
+                b_dp = np.unique(dp_a[m_bflow])
+                b_dp = b_dp[b_dp < self._branch_i_pos.size]
+                if b_dp.size:
+                    # 仅保留非零电导支路，确保支路功率/电流对两端电压差严格满秩
+                    r_arr = np.asarray(self._branch_r, dtype=np.float64) if hasattr(self, "_branch_r") else None
+                    if r_arr is not None and r_arr.size >= self._branch_i_pos.size:
+                        b_dp = b_dp[np.isfinite(r_arr[b_dp]) & (np.abs(r_arr[b_dp]) > 1.0e-12)]
+                    if b_dp.size:
+                        adj: List[List[int]] = [[] for _ in range(n_nodes)]
+                        u_arr = self._branch_i_pos[b_dp]
+                        v_arr = self._branch_j_pos[b_dp]
+                        for u_i, v_i in zip(u_arr.tolist(), v_arr.tolist()):
+                            if 0 <= u_i < n_nodes and 0 <= v_i < n_nodes and u_i != v_i:
+                                adj[u_i].append(v_i)
+                                adj[v_i].append(u_i)
+                        queue = np.flatnonzero(node_known).tolist()
+                        head = 0
+                        while head < len(queue):
+                            cur = queue[head]
+                            head += 1
+                            for nb in adj[cur]:
+                                if not node_known[nb]:
+                                    node_known[nb] = True
+                                    col_nb = int(v_state_of_node[nb])
+                                    if 0 <= col_nb < n_v:
+                                        v_cov[col_nb] = True
+                                    queue.append(nb)
+        if n_v > 0 and not bool(np.all(v_cov)):
+            return False
+
+        # 2) 非电压状态位严格直测覆盖校验（零阻支路/断路器、DCDC、定电压直流源）
+        n_zb = int(self._zero_branch_names.size)
+        if n_zb > 0:
+            zb_cov = np.zeros(n_zb, dtype=bool)
+            m_zb = ok_m & (dt_a == DEVICE_TYPE_DCZeroBranch) & (
+                (mt_a == MEAS_TYPE_P_FROM) | (mt_a == MEAS_TYPE_P_TO) | (mt_a == MEAS_TYPE_I_FROM) | (mt_a == MEAS_TYPE_I_TO)
+            )
+            if np.any(m_zb):
+                dp = dp_a[m_zb]
+                zb_cov[dp[dp < n_zb]] = True
+            if not bool(np.all(zb_cov)):
+                return False
+
+        n_bk = int(self._break_names.size)
+        if n_bk > 0:
+            bk_cov = np.zeros(n_bk, dtype=bool)
+            m_bk = ok_m & (dt_a == DEVICE_TYPE_DCBreak) & (
+                (mt_a == MEAS_TYPE_P_FROM) | (mt_a == MEAS_TYPE_P_TO) | (mt_a == MEAS_TYPE_I_FROM) | (mt_a == MEAS_TYPE_I_TO)
+            )
+            if np.any(m_bk):
+                dp = dp_a[m_bk]
+                bk_cov[dp[dp < n_bk]] = True
+            if not bool(np.all(bk_cov)):
+                return False
+
+        n_dcdc = int(self._dcdc_names.size)
+        if n_dcdc > 0:
+            d_in = np.zeros(n_dcdc, dtype=bool)
+            d_out = np.zeros(n_dcdc, dtype=bool)
+            m_din = ok_m & (dt_a == DEVICE_TYPE_DCDCConverter) & (
+                (mt_a == MEAS_TYPE_P_IN) | (mt_a == MEAS_TYPE_P_FROM) | (mt_a == MEAS_TYPE_I_FROM)
+            )
+            m_dout = ok_m & (dt_a == DEVICE_TYPE_DCDCConverter) & (
+                (mt_a == MEAS_TYPE_P_OUT) | (mt_a == MEAS_TYPE_I_OUT) | (mt_a == MEAS_TYPE_P_TO) | (mt_a == MEAS_TYPE_I_TO)
+            )
+            if np.any(m_din):
+                dp = dp_a[m_din]
+                d_in[dp[dp < n_dcdc]] = True
+            if np.any(m_dout):
+                dp = dp_a[m_dout]
+                d_out[dp[dp < n_dcdc]] = True
+            if not (bool(np.all(d_in)) and bool(np.all(d_out))):
+                return False
+
+        n_vg = int(self.n_v_generator)
+        if n_vg > 0:
+            vg_cov = np.zeros(n_vg, dtype=bool)
+            m_vg = ok_m & (dt_a == DEVICE_TYPE_DCGenerator) & ((mt_a == MEAS_TYPE_P_GEN) | (mt_a == MEAS_TYPE_I_GEN))
+            if np.any(m_vg):
+                dp = dp_a[m_vg]
+                dp = dp[dp < self._generator_v_state_pos.size]
+                if dp.size:
+                    vp = self._generator_v_state_pos[dp]
+                    vg_cov[vp[(vp >= 0) & (vp < n_vg)]] = True
+            if not bool(np.all(vg_cov)):
+                return False
+
+        return True
+
     def observability_analysis(
         self,
         x: Optional[np.ndarray] = None,
@@ -6508,12 +6706,51 @@ class DCStateEstimator:
             and normal_matrix is None
             and normal_factor_diag is None
         )
+        src_tbl_for_obs = getattr(
+            self.active_measurements if measurements is None else measurements,
+            "table",
+            None,
+        )
+        pseudo_cnt_hint = (
+            int(getattr(self, "targeted_observability_pseudo_count", 0))
+            if measurements is None
+            else None
+        )
+        # 0 ms 直流构造性可观测性快检：在冷启动/大网直测覆盖或支路生成树满秩场景跳过稀疏雅可比构造与匹配
+        if (
+            H is None
+            and normal_matrix is None
+            and normal_factor_diag is None
+            and self._fast_constructive_observability_certificate(measurements)
+        ):
+            m_cnt_fast = self._measurement_count(measurements)
+            fast_res = enrich_observability_transparency(
+                ObservabilityResult(
+                    observable=True,
+                    rank=self.n_state,
+                    state_count=self.n_state,
+                    measurement_count=m_cnt_fast,
+                    deficiency=0,
+                    singular_values=np.array([], dtype=np.float64),
+                    weak_states=[],
+                ),
+                measurement_table=src_tbl_for_obs,
+                pseudo_count=pseudo_cnt_hint,
+            )
+            if default_active_request:
+                self._initial_observability_cache = fast_res
+            return fast_res
+
         x = self.initial_state() if x is None else x
         measurement_plan_tables = self._measurement_plan_tables_for(measurements)
         H = self.jacobian_sparse(x, measurement_plan_tables) if H is None else H
         measurement_count = self._measurement_count(measurement_plan_tables)
         if matrix_is_empty(H):
-            return ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), [])
+            return enrich_observability_transparency(
+                ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), []),
+                measurement_table=src_tbl_for_obs,
+                pseudo_count=0,
+            )
 
         if (
             normal_matrix is None
@@ -6523,14 +6760,18 @@ class DCStateEstimator:
         ):
             structural_rank = sparse_structural_rank(H)
             if structural_rank == self.n_state:
-                result = ObservabilityResult(
-                    observable=True,
-                    rank=self.n_state,
-                    state_count=self.n_state,
-                    measurement_count=measurement_count,
-                    deficiency=0,
-                    singular_values=np.array([], dtype=np.float64),
-                    weak_states=[],
+                result = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=True,
+                        rank=self.n_state,
+                        state_count=self.n_state,
+                        measurement_count=measurement_count,
+                        deficiency=0,
+                        singular_values=np.array([], dtype=np.float64),
+                        weak_states=[],
+                    ),
+                    measurement_table=src_tbl_for_obs,
+                    pseudo_count=pseudo_cnt_hint,
                 )
                 if default_active_request:
                     self._initial_observability_cache = result
@@ -6547,14 +6788,18 @@ class DCStateEstimator:
             rank = self.n_state
             deficiency = 0
             weak_states = []
-        result = ObservabilityResult(
-            observable=rank == self.n_state,
-            rank=rank,
-            state_count=self.n_state,
-            measurement_count=measurement_count,
-            deficiency=max(0, deficiency),
-            singular_values=s,
-            weak_states=weak_states,
+        result = enrich_observability_transparency(
+            ObservabilityResult(
+                observable=rank == self.n_state,
+                rank=rank,
+                state_count=self.n_state,
+                measurement_count=measurement_count,
+                deficiency=max(0, deficiency),
+                singular_values=s,
+                weak_states=weak_states,
+            ),
+            measurement_table=src_tbl_for_obs,
+            pseudo_count=pseudo_cnt_hint,
         )
         if default_active_request:
             self._initial_observability_cache = result
@@ -8085,6 +8330,21 @@ class DCStateEstimator:
         self._last_estimate_cholmod_factor = (id(estimate_result), cached_factor) if cached_factor is not None else None
         self._last_estimate_linear_factor = (id(estimate_result), lin_fac_dc) if lin_fac_dc is not None else None
         self._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
+        _dc_snap_fac = cached_factor if cached_factor is not None else lin_fac_dc
+        _dc_snap_clean = bool(
+            cached_factor is not None
+            and not factor_deferred
+            and not alm_did_update_x
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and final_quantities_current
+        )
+        self._last_factor_snapshot = make_factor_snapshot(
+            H,
+            aat_solver,
+            _dc_snap_fac,
+            is_unscaled_undamped=_dc_snap_clean,
+        )
         _bdr_acc = getattr(self, "_bdr_iter_accum", None)
         if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
             _bdr_acc[0] += int(iteration)

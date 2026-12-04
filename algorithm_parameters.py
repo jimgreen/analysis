@@ -290,6 +290,13 @@ class StateEstimationParameters:
     prefilter_enthalpy_max: Optional[float] = 6000.0
     prefilter_heat_min: Optional[float] = -1e7
     prefilter_heat_max: Optional[float] = 1e7
+    # 跨测点轻量物理一致性预过滤（可配置增强开关，默认关闭以兼容合法区间内坏表交由 BDR 统计的既有契约）
+    enable_cross_measurement_prefilter: bool = False
+    prefilter_voltage_conflict_pu: Optional[float] = 0.35
+    prefilter_dc_pvi_rel_tol: Optional[float] = 0.60
+    prefilter_dc_pvi_abs_tol: Optional[float] = 0.25
+    prefilter_heat_ts_tr_margin: Optional[float] = 5.0
+    prefilter_coupling_conflict_ratio: Optional[float] = 4.0
     _explicit_pseudo_max: bool = False
 
     @property
@@ -336,6 +343,12 @@ class StateEstimationParameters:
         prefilter_enthalpy_max: Any = _UNSET,
         prefilter_heat_min: Any = _UNSET,
         prefilter_heat_max: Any = _UNSET,
+        enable_cross_measurement_prefilter: Optional[bool] = None,
+        prefilter_voltage_conflict_pu: Any = _UNSET,
+        prefilter_dc_pvi_rel_tol: Any = _UNSET,
+        prefilter_dc_pvi_abs_tol: Any = _UNSET,
+        prefilter_heat_ts_tr_margin: Any = _UNSET,
+        prefilter_coupling_conflict_ratio: Any = _UNSET,
     ) -> "StateEstimationParameters":
         def _opt_float(current: Optional[float], override: Any) -> Optional[float]:
             if override is _UNSET:
@@ -412,6 +425,24 @@ class StateEstimationParameters:
             prefilter_enthalpy_max=_opt_float(self.prefilter_enthalpy_max, prefilter_enthalpy_max),
             prefilter_heat_min=_opt_float(self.prefilter_heat_min, prefilter_heat_min),
             prefilter_heat_max=_opt_float(self.prefilter_heat_max, prefilter_heat_max),
+            enable_cross_measurement_prefilter=bool(
+                _override_value(self.enable_cross_measurement_prefilter, enable_cross_measurement_prefilter)
+            ),
+            prefilter_voltage_conflict_pu=_opt_float(
+                self.prefilter_voltage_conflict_pu, prefilter_voltage_conflict_pu
+            ),
+            prefilter_dc_pvi_rel_tol=_opt_float(
+                self.prefilter_dc_pvi_rel_tol, prefilter_dc_pvi_rel_tol
+            ),
+            prefilter_dc_pvi_abs_tol=_opt_float(
+                self.prefilter_dc_pvi_abs_tol, prefilter_dc_pvi_abs_tol
+            ),
+            prefilter_heat_ts_tr_margin=_opt_float(
+                self.prefilter_heat_ts_tr_margin, prefilter_heat_ts_tr_margin
+            ),
+            prefilter_coupling_conflict_ratio=_opt_float(
+                self.prefilter_coupling_conflict_ratio, prefilter_coupling_conflict_ratio
+            ),
             _explicit_pseudo_max=bool(self._explicit_pseudo_max or (targeted_pseudo_measurement_max is not None)),
         )
 

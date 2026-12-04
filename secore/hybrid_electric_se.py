@@ -129,6 +129,7 @@ from model.meas_model import (
     MeasurementTable,
     MeasurementTableView,
     ObservabilityResult,
+    enrich_observability_transparency,
     TableBackedMeasurementList,
     is_pseudo_measurement,
     mark_measurement_pseudo,
@@ -221,6 +222,7 @@ from secore.se_math import (
 )
 from secore.se_wls_solver import (
     clamp_favorable_lm_drop,
+    make_factor_snapshot,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
@@ -6819,14 +6821,20 @@ class HybridElectricEstimatorMixin:
                 ac_angle_cols = np.asarray(getattr(self, "ac_theta_state_col", np.asarray([], dtype=np.int32)), dtype=np.int32)
                 unanchored_angles = unanchored_angle_state_indices(H, ac_angle_cols[ac_angle_cols >= 0])
                 if not unanchored_angles:
-                    result = ObservabilityResult(
-                        observable=True,
-                        rank=self.n_state,
-                        state_count=self.n_state,
-                        measurement_count=len(measurements),
-                        deficiency=0,
-                        singular_values=np.array([], dtype=np.float64),
-                        weak_states=[],
+                    src_tbl_hy = getattr(measurements, "table", None)
+                    ps_hint_hy = int(getattr(self, "targeted_observability_pseudo_count", 0)) if default_active_request else None
+                    result = enrich_observability_transparency(
+                        ObservabilityResult(
+                            observable=True,
+                            rank=self.n_state,
+                            state_count=self.n_state,
+                            measurement_count=len(measurements),
+                            deficiency=0,
+                            singular_values=np.array([], dtype=np.float64),
+                            weak_states=[],
+                        ),
+                        measurement_table=src_tbl_hy,
+                        pseudo_count=ps_hint_hy,
                     )
                     self._cache_observability_matrix(result, cache_x, measurements, H)
                     if default_active_request:
@@ -6838,14 +6846,20 @@ class HybridElectricEstimatorMixin:
             normal_matrix=normal_matrix,
             normal_factor_diag=normal_factor_diag,
         )
-        result = ObservabilityResult(
-            observable=rank == self.n_state,
-            rank=rank,
-            state_count=self.n_state,
-            measurement_count=len(measurements),
-            deficiency=max(0, deficiency),
-            singular_values=s,
-            weak_states=weak_states,
+        src_tbl_hy = getattr(measurements, "table", None)
+        ps_hint_hy = int(getattr(self, "targeted_observability_pseudo_count", 0)) if default_active_request else None
+        result = enrich_observability_transparency(
+            ObservabilityResult(
+                observable=rank == self.n_state,
+                rank=rank,
+                state_count=self.n_state,
+                measurement_count=len(measurements),
+                deficiency=max(0, deficiency),
+                singular_values=s,
+                weak_states=weak_states,
+            ),
+            measurement_table=src_tbl_hy,
+            pseudo_count=ps_hint_hy,
         )
         self._cache_observability_matrix(result, cache_x, measurements, H)
         if default_active_request:
@@ -6998,6 +7012,7 @@ class HybridElectricEstimatorMixin:
         final_quantities_current = False
         last_solved_via_aat = False
         self._last_estimate_cholmod_factor = None
+        self._last_factor_snapshot = None
         frozen_steps = 0
         prev_max_correction = np.inf
         prev_rms_correction = np.inf
@@ -8910,14 +8925,17 @@ class HybridElectricEstimatorMixin:
             gain = None
         if observability is None:
             if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
-                observability = ObservabilityResult(
-                    observable=True,
-                    rank=self.n_state,
-                    state_count=self.n_state,
-                    measurement_count=effective_n_meas,
-                    deficiency=0,
-                    singular_values=np.array([], dtype=np.float64),
-                    weak_states=[],
+                observability = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=True,
+                        rank=self.n_state,
+                        state_count=self.n_state,
+                        measurement_count=effective_n_meas,
+                        deficiency=0,
+                        singular_values=np.array([], dtype=np.float64),
+                        weak_states=[],
+                    ),
+                    measurement_table=getattr(measurements, "table", None),
                 )
             else:
                 start = time.perf_counter() if self.profile_enabled else None
@@ -8933,6 +8951,20 @@ class HybridElectricEstimatorMixin:
             self._record_profile_time("solve.total", time.perf_counter() - solve_profile_start)
         self._last_estimate_aat_runtime = (
             (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
+        )
+        _hy_snap_clean = bool(
+            cached_cholmod_factor is not None
+            and not factor_deferred
+            and not coarse_stopped
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and final_quantities_current
+        )
+        self._last_factor_snapshot = make_factor_snapshot(
+            H,
+            aat_solver,
+            cached_cholmod_factor,
+            is_unscaled_undamped=_hy_snap_clean,
         )
         array_only_result = bool(getattr(self, "_array_only_estimate_result", False))
         result_measurements = []

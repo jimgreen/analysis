@@ -492,7 +492,8 @@ def run_post_bdr_re_inclusion_stage(
 ) -> Tuple[bool, Any, List[Any], np.ndarray, np.ndarray]:
     """统一终解后验一致性事务性重纳入引擎（ac_se / dc_se / hy-el 共享）。
 
-    返回 ``(re_included, result, removed, masked_weights, masked_values)``；
+    内部统一委托至强异常安全事务核心 ``run_transactional_post_bdr_re_inclusion``，
+    消除电侧与流体/多能双轨实现分叉。返回 ``(re_included, result, removed, masked_weights, masked_values)``；
     若成功重纳入，会原地将恢复行的 ``active_mask`` 置 True 并返回更新后的状态。
     """
     if (
@@ -502,43 +503,76 @@ def run_post_bdr_re_inclusion_stage(
         or not np.all(np.isfinite(result.x))
     ):
         return False, result, removed, masked_weights, masked_values
-    tau = max(float(base_threshold), 3.0)
-    try:
-        r_post = eval_residual_fn(result.x)
-        ra_pos, ra_rows = select_post_bdr_re_inclusion_candidates(
-            removed, r_post, effective_base_weights, active_mask, tau, ratio=ratio
-        )
-        if not ra_rows:
-            return False, result, removed, masked_weights, masked_values
+    n_base = int(np.asarray(effective_base_weights).size)
+    z_base_arr = np.asarray(z_meas_base, dtype=np.float64)
+    w_base_arr = np.asarray(effective_base_weights, dtype=np.float64)
+    act_arr = np.asarray(active_mask, dtype=bool)
+    removed_rows_by_pos: List[int] = []
+    excluded_rows: Set[int] = set()
+    for it in removed:
+        r_idx = getattr(it, "row_pos", getattr(it, "row", None))
+        if r_idx is None:
+            removed_rows_by_pos.append(-1)
+            continue
+        r_int = int(r_idx)
+        removed_rows_by_pos.append(r_int)
+        if r_int < 0 or r_int >= n_base or bool(act_arr[r_int]):
+            excluded_rows.add(r_int)
+
+    trial_buffers: Dict[str, np.ndarray] = {}
+
+    def _eval_z_post(x_vec: np.ndarray) -> np.ndarray:
+        r_post = np.asarray(eval_residual_fn(x_vec), dtype=np.float64)
+        return z_base_arr - r_post
+
+    def _run_trial(ra_rows: List[int]) -> Any:
         w_ra = masked_weights.copy()
         v_ra = masked_values.copy()
-        w_ra[ra_rows] = effective_base_weights[ra_rows]
-        v_ra[ra_rows] = z_meas_base[ra_rows]
-        trial_res = estimate_trial_fn(result.x.copy(), w_ra, v_ra)
-        if validate_post_bdr_re_inclusion(
-            ra_rows, trial_res, result, effective_base_weights, tau, max_u_ratio=max_u_ratio
-        ):
-            active_mask[ra_rows] = True
-            drop_set = set(ra_pos)
-            new_removed = [it for pos_i, it in enumerate(removed) if pos_i not in drop_set]
-            return True, trial_res, new_removed, w_ra, v_ra
-    except Exception:
-        pass
+        w_ra[ra_rows] = w_base_arr[ra_rows]
+        v_ra[ra_rows] = z_base_arr[ra_rows]
+        trial_buffers["w_ra"] = w_ra
+        trial_buffers["v_ra"] = v_ra
+        return estimate_trial_fn(result.x.copy(), w_ra, v_ra)
+
+    def _extract_res(trial_res: Any, ra_rows: List[int]) -> Optional[np.ndarray]:
+        tr_r = getattr(trial_res, "residual", None)
+        if tr_r is None or int(np.asarray(tr_r).size) != n_base:
+            return None
+        return np.asarray(tr_r, dtype=np.float64)[np.asarray(ra_rows, dtype=np.intp)]
+
+    ok, trial_res, ra_pos, ra_rows = run_transactional_post_bdr_re_inclusion(
+        result,
+        removed_rows_by_pos,
+        orig_weights=w_base_arr,
+        orig_z=z_base_arr,
+        base_threshold=base_threshold,
+        eval_z_post_fn=_eval_z_post,
+        run_trial_fn=_run_trial,
+        extract_trial_residuals_fn=_extract_res,
+        excluded_rows=excluded_rows,
+        ratio=ratio,
+        max_u_ratio=max_u_ratio,
+    )
+    if ok and ra_rows:
+        active_mask[ra_rows] = True
+        drop_set = set(ra_pos)
+        new_removed = [it for pos_i, it in enumerate(removed) if pos_i not in drop_set]
+        return True, trial_res, new_removed, trial_buffers["w_ra"], trial_buffers["v_ra"]
     return False, result, removed, masked_weights, masked_values
 
 
-def run_scaled_fast_bdr_screen(
+def run_fast_bdr_screen_stage(
     *,
     H: Any,
     residual: Optional[np.ndarray],
     weights: np.ndarray,
     is_protected: np.ndarray,
     factor: Any,
-    state_scales: Optional[np.ndarray],
     threshold: float,
     row_thresholds: Optional[np.ndarray],
     max_candidates: int,
     make_bad_item_fn: Callable[[int, float], Any],
+    state_scales: Optional[np.ndarray] = None,
     active_mask: Optional[np.ndarray] = None,
     prev_leverage: Optional[np.ndarray] = None,
     prev_H: Any = None,
@@ -550,17 +584,15 @@ def run_scaled_fast_bdr_screen(
     allow_fast_final_verify: bool = False,
     prop_lev_out: Optional[List[Any]] = None,
 ) -> Tuple[bool, bool, List[Any], Optional[np.ndarray]]:
-    """统一大网标幺快速精准初筛/删行后增量杠杆传播复筛引擎（fluid_se 与 multi_energy_se 共享）。
+    """统一五路大网快速精准初筛与删行后增量杠杆传播复筛引擎（无标幺电侧与标幺流体/多能合一）。
 
-    数学原理：对任意可逆状态对角缩放 ``D_s``，量测杠杆
-    ``L_ii = (h_i^T D_s)(D_s H^T W H D_s)^-1 (D_s h_i) = h_i^T (H^T W H)^-1 h_i`` 严格不变。
-    因此当提供上一轮基准杠杆、雅可比、权重、分解因子及本轮删去行时，优先在标幺状态空间
-    ``H_pu = H * D_s`` 内执行 ``screen_bad_data_after_removal`` 增量杠杆传播，显著减少大网
-    多坏数据轮次的全量选元求逆；若增量传播返回 ``"need_full"`` 或上下文不完备，则自动无缝
-    回落至 ``screen_initial_bad_data_fast``。
+    当 ``state_scales is None`` 时视作单位缩放 ``D_s = I``（零拷贝直通电侧无标幺空间）；
+    当提供可逆对角缩放 ``state_scales`` 时在标幺状态空间 ``H_pu = H * D_s`` 内执行
+    ``screen_bad_data_after_removal`` 增量杠杆传播与 ``screen_initial_bad_data_fast`` 初筛
+    （利用杠杆 ``L_ii = h_i^T (H^T W H)^-1 h_i`` 在任意可逆状态缩放下严格不变的数学性质）。
 
     返回 ``(fast_hit_ok, fast_screen_used, bad_items, normalized)``：
-    - 若 ``fast_clean`` 且沿用的上一轮行门限曾自适应放宽，则 ``fast_screen_used=True`` 强制终轮复核；
+    - 若 ``fast_clean`` / ``verified_clean`` 且沿用的上一轮行门限曾自适应放宽，则 ``fast_screen_used=True`` 强制终轮复核；
     - ``fast_clean`` 时 ``normalized`` 回填免费严格下界 ``|r|*sqrt(w)`` 而非全 0.0；
     - 若提供 ``prop_lev_out`` 列表且增量传播得到更新后杠杆，将追加至 ``prop_lev_out`` 供级联复用。
     """
@@ -570,18 +602,23 @@ def run_scaled_fast_bdr_screen(
         or residual is None
         or factor is None
         or row_thresholds is None
-        or state_scales is None
         or int(H.shape[0]) != n_rows
-        or int(np.asarray(state_scales).size) != int(H.shape[1])
     ):
         return False, False, [], None
-    try:
+    sc: Optional[np.ndarray] = None
+    if state_scales is not None:
         sc = np.asarray(state_scales, dtype=np.float64)
-        H_pu = H.tocsr(copy=True)
-        if H_pu.nnz > 0:
-            H_pu.data *= sc[H_pu.indices]
+        if int(sc.size) != int(H.shape[1]):
+            return False, False, [], None
+    try:
+        if sc is not None:
+            H_pu = H.tocsr(copy=True)
+            if H_pu.nnz > 0:
+                H_pu.data *= sc[H_pu.indices]
+        else:
+            H_pu = H
 
-        # 优先路径：标幺空间删行后增量杠杆传播（screen_bad_data_after_removal 标幺版）
+        # 优先路径：删行后增量杠杆传播（支持无标幺与标幺统一）
         inc_rows_ok = False
         if (
             prev_leverage is not None
@@ -598,7 +635,7 @@ def run_scaled_fast_bdr_screen(
             n_prev_rows = int(prev_H.shape[0])
             if rem_unique and 0 <= rem_unique[0] and rem_unique[-1] < n_prev_rows and len(rem_unique) == len(removed_local_rows):
                 if n_prev_rows == n_rows:
-                    # 定长掩码模式（fluid_se）：被删行上一轮权重必 > 0 且本轮权重必 == 0，其余行权重未跨轮漂移
+                    # 定长掩码模式（fluid_se / 电侧掩码）：被删行上一轮权重必 > 0 且本轮权重必 == 0，其余行权重未跨轮漂移
                     pw_arr = np.asarray(prev_weights, dtype=np.float64)
                     cw_arr = np.asarray(weights, dtype=np.float64)
                     dropped_mask = (pw_arr > 0.0) & (cw_arr <= 0.0)
@@ -608,18 +645,22 @@ def run_scaled_fast_bdr_screen(
                     # 缩行模式（multi_energy_se）：行数差严格等于本轮删去行数
                     inc_rows_ok = True
         if inc_rows_ok:
-            sc_prev = (
-                np.asarray(prev_state_scales, dtype=np.float64)
-                if (prev_state_scales is not None and int(np.asarray(prev_state_scales).size) == int(prev_H.shape[1]))
-                else sc
-            )
-            prev_H_pu = prev_H.tocsr(copy=True)
-            if prev_H_pu.nnz > 0:
-                prev_H_pu.data *= sc_prev[prev_H_pu.indices]
+            if sc is not None:
+                sc_prev = (
+                    np.asarray(prev_state_scales, dtype=np.float64)
+                    if (prev_state_scales is not None and int(np.asarray(prev_state_scales).size) == int(prev_H.shape[1]))
+                    else sc
+                )
+                prev_H_pu = prev_H.tocsr(copy=True)
+                if prev_H_pu.nnz > 0:
+                    prev_H_pu.data *= sc_prev[prev_H_pu.indices]
+            else:
+                prev_H_pu = prev_H
             dx_pu_vec = None
             dx_pu_inf = float("inf")
-            if state_delta_vec is not None and int(np.asarray(state_delta_vec).size) == int(sc.size):
-                dx_pu_vec = np.asarray(state_delta_vec, dtype=np.float64) / np.maximum(sc, 1.0e-12)
+            if state_delta_vec is not None and int(np.asarray(state_delta_vec).size) == int(H.shape[1]):
+                dx_raw = np.asarray(state_delta_vec, dtype=np.float64)
+                dx_pu_vec = (dx_raw / np.maximum(sc, 1.0e-12)) if sc is not None else dx_raw
                 dx_pu_inf = float(np.max(np.abs(dx_pu_vec))) if dx_pu_vec.size else 0.0
             keep_shape_flag = int(prev_H.shape[0]) == n_rows
             rem_arg = int(removed_local_rows[0]) if len(removed_local_rows) == 1 else [int(r) for r in removed_local_rows]
@@ -664,7 +705,7 @@ def run_scaled_fast_bdr_screen(
                 items = [make_bad_item_fn(int(rp), float(rn)) for rp, rn in zip(inc_rows.tolist(), inc_norms.tolist())]
                 return True, True, items, norm_out
 
-        # 回退路径：大网标幺免费下界 + 精确多右端回代初筛
+        # 回退路径：大网免费下界 + 精确多右端回代初筛
         fs_status, fs_rows, fs_norms = screen_initial_bad_data_fast(
             residual,
             H_pu,
@@ -693,6 +734,56 @@ def run_scaled_fast_bdr_screen(
     except Exception:
         return False, False, [], None
     return False, False, [], None
+
+
+def run_scaled_fast_bdr_screen(
+    *,
+    H: Any,
+    residual: Optional[np.ndarray],
+    weights: np.ndarray,
+    is_protected: np.ndarray,
+    factor: Any,
+    state_scales: Optional[np.ndarray],
+    threshold: float,
+    row_thresholds: Optional[np.ndarray],
+    max_candidates: int,
+    make_bad_item_fn: Callable[[int, float], Any],
+    active_mask: Optional[np.ndarray] = None,
+    prev_leverage: Optional[np.ndarray] = None,
+    prev_H: Any = None,
+    prev_weights: Optional[np.ndarray] = None,
+    prev_factor: Any = None,
+    prev_state_scales: Optional[np.ndarray] = None,
+    removed_local_rows: Optional[Sequence[int]] = None,
+    state_delta_vec: Optional[np.ndarray] = None,
+    allow_fast_final_verify: bool = False,
+    prop_lev_out: Optional[List[Any]] = None,
+) -> Tuple[bool, bool, List[Any], Optional[np.ndarray]]:
+    """标幺大网快筛与增量杠杆传播兼容入口，要求提供 ``state_scales`` 并委托至统一引擎 ``run_fast_bdr_screen_stage``。"""
+    if state_scales is None:
+        return False, False, [], None
+    return run_fast_bdr_screen_stage(
+        H=H,
+        residual=residual,
+        weights=weights,
+        is_protected=is_protected,
+        factor=factor,
+        threshold=threshold,
+        row_thresholds=row_thresholds,
+        max_candidates=max_candidates,
+        make_bad_item_fn=make_bad_item_fn,
+        state_scales=state_scales,
+        active_mask=active_mask,
+        prev_leverage=prev_leverage,
+        prev_H=prev_H,
+        prev_weights=prev_weights,
+        prev_factor=prev_factor,
+        prev_state_scales=prev_state_scales,
+        removed_local_rows=removed_local_rows,
+        state_delta_vec=state_delta_vec,
+        allow_fast_final_verify=allow_fast_final_verify,
+        prop_lev_out=prop_lev_out,
+    )
 
 
 def try_scaled_woodbury_tail_warm_start(

@@ -116,6 +116,10 @@ REASON_ENTHALPY_OUT_OF_RANGE = "enthalpy_out_of_range"
 REASON_HEAT_OUT_OF_RANGE = "heat_out_of_range"
 REASON_DEVICE_LIMIT_EXCEEDED = "device_limit_exceeded"
 REASON_UNSUPPORTED_ANGLE = "unsupported_angle"
+REASON_CROSS_SENSOR_CONFLICT = "cross_sensor_conflict"
+REASON_DC_PVI_INCONSISTENT = "dc_pvi_inconsistent"
+REASON_HEAT_TEMP_INVERSION = "heat_temp_inversion"
+REASON_COUPLING_CONFLICT = "coupling_conflict"
 
 _AC_ANGLE_MEAS_NAMES_SET = frozenset(AC_ANGLE_MEAS_TYPE_NAMES)
 
@@ -747,7 +751,179 @@ def prefilter_electric_measurements(
             set_prefilter_reasons(reasons, dev_exceeded, REASON_DEVICE_LIMIT_EXCEEDED)
             processable[dev_exceeded] = False
 
+    # 7. 规则七：跨测点轻量物理一致性预过滤（同母线多表电压极端冲突 & DC 端口 |P - V*I| 极端矛盾）
+    if bool(getattr(params, "enable_cross_measurement_prefilter", False)) and np.any(processable):
+        apply_electric_cross_measurement_prefilter(
+            table=table,
+            params=params,
+            side=side,
+            processable=processable,
+            invalidated=invalidated,
+            reasons=reasons,
+        )
+
     return invalidated, reasons
+
+
+def apply_electric_cross_measurement_prefilter(
+    *,
+    table: MeasurementTable,
+    params: object,
+    side: str,
+    processable: np.ndarray,
+    invalidated: np.ndarray,
+    reasons: np.ndarray,
+) -> Tuple[int, int]:
+    """电侧跨测点轻量物理预过滤（就地更新 table.valid / status / processable / invalidated / reasons）。
+
+    仅在满足严格多表多数派或极端标称矛盾条件时精准剔除离群坏表，避免误杀高噪声健康量测或破坏可观测性：
+    1. 同母线多传感器电压极端打架（|V - V_med| > tol，或双表极端冲突且一方在常规 [0.75, 1.25] 区间内）；
+    2. DC 端口同设备同时存在 (P, V, I) 实测且 |P - V*I| 远超相对/绝对双重容差时的极端离群表拦截。
+
+    返回 ``(n_voltage_conflict, n_dc_pvi_inconsistent)``。
+    """
+    n_rows = int(table.idx.size)
+    if n_rows == 0 or not np.any(processable):
+        return 0, 0
+    dt_code = np.asarray(table.device_type_code, dtype=np.int16)
+    mt_code = np.asarray(table.meas_type_code, dtype=np.int16)
+    value = np.asarray(table.value, dtype=np.float64)
+    weight = np.asarray(table.weight, dtype=np.float64)
+    valid = table.valid
+    status = measurement_table_status_code(table)
+    dev_pos = getattr(table, "device_pos", None)
+    if dev_pos is None or int(np.asarray(dev_pos).size) != n_rows:
+        return 0, 0
+    dp_arr = np.asarray(dev_pos, dtype=np.int64)
+    # 仅针对常规实测行（排除高权物理等式约束与非正常状态）
+    real_ok = processable & (status == MEAS_STATUS_NORMAL) & (dp_arr >= 0) & np.isfinite(value) & (weight <= 1.0e5)
+    if not np.any(real_ok):
+        return 0, 0
+
+    n_v_drop = 0
+    n_pvi_drop = 0
+
+    # 7a. 同母线多传感器电压极端打架
+    v_tol = _opt_finite_limit(params, "prefilter_voltage_conflict_pu")
+    if v_tol is not None and v_tol > 0.0:
+        node_v_mask = real_ok & (mt_code == MEAS_TYPE_V) & (
+            (dt_code == DEVICE_TYPE_ACNode) | (dt_code == DEVICE_TYPE_DCNode)
+        )
+        v_rows = np.flatnonzero(node_v_mask)
+        if v_rows.size >= 2:
+            keys = dt_code[v_rows].astype(np.int64) * 10_000_000 + dp_arr[v_rows]
+            order = np.argsort(keys, kind="mergesort")
+            s_keys = keys[order]
+            s_rows = v_rows[order]
+            # 仅遍历重复键分组（每组 >= 2 台独立电压表）
+            if np.any(s_keys[1:] == s_keys[:-1]):
+                split_idx = np.flatnonzero(s_keys[1:] != s_keys[:-1]) + 1
+                starts = np.concatenate(([0], split_idx))
+                ends = np.concatenate((split_idx, [s_keys.size]))
+                bad_v_rows = []
+                for a, b in zip(starts.tolist(), ends.tolist()):
+                    k = b - a
+                    if k < 2:
+                        continue
+                    g_rows = s_rows[a:b]
+                    g_vals = value[g_rows]
+                    if k >= 3:
+                        v_med = float(np.median(g_vals))
+                        dev = np.abs(g_vals - v_med)
+                        outliers = np.flatnonzero(dev > v_tol)
+                        # 仅当存在明确多数派（离群数 < k/2）时剔除离群表
+                        if 0 < outliers.size < (k / 2.0):
+                            bad_v_rows.extend(g_rows[outliers].tolist())
+                    else:
+                        # k == 2：仅当差值超 tol，且其中 1 台处于健康标称带 [0.75, 1.25]、另 1 台偏离 1.0 超过 max(0.45, tol) 时剔除后者
+                        v0, v1 = float(g_vals[0]), float(g_vals[1])
+                        if abs(v0 - v1) > v_tol:
+                            ok0 = 0.75 <= v0 <= 1.25
+                            ok1 = 0.75 <= v1 <= 1.25
+                            far_thr = max(0.45, float(v_tol))
+                            if ok0 and (not ok1) and abs(v1 - 1.0) > far_thr:
+                                bad_v_rows.append(int(g_rows[1]))
+                            elif ok1 and (not ok0) and abs(v0 - 1.0) > far_thr:
+                                bad_v_rows.append(int(g_rows[0]))
+                if bad_v_rows:
+                    b_arr = np.asarray(bad_v_rows, dtype=np.intp)
+                    valid[b_arr] = False
+                    status[b_arr] = MEAS_STATUS_INVALID
+                    invalidated[b_arr] = True
+                    b_mask = np.zeros(n_rows, dtype=bool)
+                    b_mask[b_arr] = True
+                    set_prefilter_reasons(reasons, b_mask, REASON_CROSS_SENSOR_CONFLICT)
+                    processable[b_arr] = False
+                    real_ok[b_arr] = False
+                    n_v_drop = int(b_arr.size)
+
+    # 7b. DC 端口 |P - V * I| 极端矛盾预检（仅针对含直流端口的网络）
+    pvi_rel = _opt_finite_limit(params, "prefilter_dc_pvi_rel_tol")
+    pvi_abs = _opt_finite_limit(params, "prefilter_dc_pvi_abs_tol")
+    if side != "ac" and pvi_rel is not None and pvi_abs is not None and pvi_rel > 0.0 and pvi_abs > 0.0:
+        # (device_type_code, P_code, V_codes, I_code)
+        dc_port_specs = (
+            (DEVICE_TYPE_DCBranch, MEAS_TYPE_P_FROM, (MEAS_TYPE_V_FROM,), MEAS_TYPE_I_FROM),
+            (DEVICE_TYPE_DCBranch, MEAS_TYPE_P_TO, (MEAS_TYPE_V_TO,), MEAS_TYPE_I_TO),
+            (DEVICE_TYPE_DCGenerator, MEAS_TYPE_P_GEN, (MEAS_TYPE_V_GEN, MEAS_TYPE_V), MEAS_TYPE_I_GEN),
+            (DEVICE_TYPE_DCLoad, MEAS_TYPE_P_LOAD, (MEAS_TYPE_V_LOAD, MEAS_TYPE_V), MEAS_TYPE_I_LOAD),
+            (DEVICE_TYPE_DCACConverter, MEAS_TYPE_P_DC, (MEAS_TYPE_V_DC,), MEAS_TYPE_I_DC),
+        )
+        bad_pvi_rows: list[int] = []
+        for dt_c, p_mt, v_mts, i_mt in dc_port_specs:
+            m_dt = real_ok & (dt_code == dt_c)
+            if not np.any(m_dt):
+                continue
+            p_rows = np.flatnonzero(m_dt & (mt_code == p_mt))
+            i_rows = np.flatnonzero(m_dt & (mt_code == i_mt))
+            if p_rows.size == 0 or i_rows.size == 0:
+                continue
+            v_m = np.zeros(n_rows, dtype=bool)
+            for vm_c in v_mts:
+                v_m |= m_dt & (mt_code == vm_c)
+            v_rows = np.flatnonzero(v_m)
+            if v_rows.size == 0:
+                continue
+            # 按 device_pos 建 O(k) 轻量字典配对同一端口
+            p_by_dev: Dict[int, int] = {int(dp_arr[r]): int(r) for r in p_rows.tolist()}
+            v_by_dev: Dict[int, int] = {int(dp_arr[r]): int(r) for r in v_rows.tolist()}
+            for r_i in i_rows.tolist():
+                d_id = int(dp_arr[r_i])
+                r_p = p_by_dev.get(d_id)
+                r_v = v_by_dev.get(d_id)
+                if r_p is None or r_v is None:
+                    continue
+                p_val = float(value[r_p])
+                v_val = float(value[r_v])
+                i_val = float(value[r_i])
+                vi_val = v_val * i_val
+                err = abs(p_val - vi_val)
+                scale = max(abs(p_val), abs(vi_val))
+                tol = max(float(pvi_rel) * scale, float(pvi_abs))
+                if err <= tol:
+                    continue
+                # 仅当存在明确极端离群表时定点剔除（绝不盲删健康表）：
+                if abs(v_val - 1.0) > 0.35:
+                    bad_pvi_rows.append(r_v)
+                elif abs(p_val) > max(5.0 * abs(vi_val), float(pvi_abs) * 4.0):
+                    bad_pvi_rows.append(r_p)
+                elif abs(vi_val) > max(5.0 * abs(p_val), float(pvi_abs) * 4.0):
+                    bad_pvi_rows.append(r_i)
+                elif (p_val * vi_val < 0.0) and abs(p_val) > float(pvi_abs) * 2.0 and abs(vi_val) > float(pvi_abs) * 2.0:
+                    # 异号且两者均远大于零：优先剔除幅值更极端者
+                    bad_pvi_rows.append(r_p if abs(p_val) >= abs(vi_val) else r_i)
+        if bad_pvi_rows:
+            b_arr = np.asarray(sorted(set(bad_pvi_rows)), dtype=np.intp)
+            valid[b_arr] = False
+            status[b_arr] = MEAS_STATUS_INVALID
+            invalidated[b_arr] = True
+            b_mask = np.zeros(n_rows, dtype=bool)
+            b_mask[b_arr] = True
+            set_prefilter_reasons(reasons, b_mask, REASON_DC_PVI_INCONSISTENT)
+            processable[b_arr] = False
+            n_pvi_drop = int(b_arr.size)
+
+    return n_v_drop, n_pvi_drop
 
 
 def evaluate_fluid_measurement_prefilter(
@@ -870,7 +1046,182 @@ def evaluate_fluid_measurement_prefilter(
             keep[dev_exceeded] = False
             set_prefilter_reasons(reasons, dev_exceeded, REASON_DEVICE_LIMIT_EXCEEDED)
 
+    # 7. 流体跨测点物理一致性预过滤（热网同节点供/回水温度严重倒挂 T_s < T_r - margin）
+    if (
+        bool(getattr(params, "enable_cross_measurement_prefilter", False))
+        and device_type_code is not None
+        and device_pos is not None
+        and np.any(keep)
+    ):
+        apply_fluid_cross_measurement_prefilter(
+            vals=vals,
+            mt_code=mt,
+            dt_code=np.asarray(device_type_code, dtype=np.int16),
+            device_pos=np.asarray(device_pos, dtype=np.int64),
+            keep=keep,
+            reasons=reasons,
+            params=params,
+        )
+
     return keep, reasons
+
+
+def apply_fluid_cross_measurement_prefilter(
+    *,
+    vals: np.ndarray,
+    mt_code: np.ndarray,
+    dt_code: np.ndarray,
+    device_pos: np.ndarray,
+    keep: np.ndarray,
+    reasons: np.ndarray,
+    params: object,
+) -> int:
+    """流体跨测点轻量物理预过滤：拦截热网同节点/同设备供水温度严重低于回水温度（T_s < T_r - margin）的倒挂坏表。
+
+    利用全网有效供/回水通道中位数锚定，仅剔除偏离所属通道中位数更远的离群表（仅当双侧同时严重越过对侧中位数时才双剔），
+    避免误删健康温度读数。返回剔除条数。
+    """
+    margin = _opt_finite_limit(params, "prefilter_heat_ts_tr_margin")
+    if margin is None or margin < 0.0:
+        return 0
+    n_rows = int(vals.size)
+    if n_rows < 2 or dt_code.size != n_rows or device_pos.size != n_rows:
+        return 0
+    ts_rows = np.flatnonzero(keep & (mt_code == MEAS_TYPE_T_SUPPLY) & (device_pos >= 0) & np.isfinite(vals))
+    tr_rows = np.flatnonzero(keep & (mt_code == MEAS_TYPE_T_RETURN) & (device_pos >= 0) & np.isfinite(vals))
+    if ts_rows.size == 0 or tr_rows.size == 0:
+        return 0
+
+    ts_med = float(np.median(vals[ts_rows]))
+    tr_med = float(np.median(vals[tr_rows]))
+    # 建 O(k) 映射对齐同一 (dt_code, device_pos) 的供/回水温度
+    tr_map: Dict[Tuple[int, int], List[int]] = {}
+    for r_r in tr_rows.tolist():
+        k = (int(dt_code[r_r]), int(device_pos[r_r]))
+        tr_map.setdefault(k, []).append(r_r)
+
+    bad_rows: List[int] = []
+    for r_s in ts_rows.tolist():
+        k = (int(dt_code[r_s]), int(device_pos[r_s]))
+        r_r_list = tr_map.get(k)
+        if not r_r_list:
+            continue
+        t_s = float(vals[r_s])
+        for r_r in r_r_list:
+            t_r = float(vals[r_r])
+            if t_s < t_r - float(margin):
+                # 按与全网供/回水中位数的偏差精准识别离群通道
+                err_s = abs(t_s - ts_med)
+                err_r = abs(t_r - tr_med)
+                s_extreme = (ts_med > tr_med) and (t_s < tr_med - float(margin))
+                r_extreme = (ts_med > tr_med) and (t_r > ts_med + float(margin))
+                if s_extreme and r_extreme:
+                    bad_rows.append(r_s)
+                    bad_rows.append(r_r)
+                elif err_s > err_r:
+                    bad_rows.append(r_s)
+                elif err_r > err_s:
+                    bad_rows.append(r_r)
+                else:
+                    # 无全网中位数区分（如单节点双测点）时仅当单边明显极端才剔除，否则双剔交由伪量测/BDR兜底
+                    bad_rows.append(r_s)
+                    bad_rows.append(r_r)
+    if not bad_rows:
+        return 0
+    b_arr = np.asarray(sorted(set(bad_rows)), dtype=np.intp)
+    keep[b_arr] = False
+    b_mask = np.zeros(n_rows, dtype=bool)
+    b_mask[b_arr] = True
+    set_prefilter_reasons(reasons, b_mask, REASON_HEAT_TEMP_INVERSION)
+    return int(b_arr.size)
+
+
+def prefilter_multi_energy_coupling_measurements(
+    coupling_plans: Sequence[object],
+    z_vec: np.ndarray,
+    w_vec: np.ndarray,
+    valid_vec: np.ndarray,
+    status_vec: np.ndarray,
+    params: object,
+) -> Tuple[int, List[Tuple[int, str]]]:
+    """多能耦合设备双端量测前置轻量物理预过滤（就地将极端冲突行置为 invalid 且 weight=0）。
+
+    仅当开启 ``enable_measurement_prefilter`` 与 ``enable_cross_measurement_prefilter`` 时执行：
+    1. 耦合受控端/从属端关联实测若含非有限值（NaN/Inf）立即拦截；
+    2. 对线性功率/流量能量守恒耦合设备，若双端均存在常规有效实测且折算功率存在极端倍率冲突
+       （``max(p1, p2) / min(p1, p2) > conflict_ratio``，默认 4.0）或大幅值异号冲突，
+       参考设定值精准剔除离群一端，标记 ``REASON_COUPLING_CONFLICT``。
+    """
+    if (
+        not coupling_plans
+        or not bool(getattr(params, "enable_measurement_prefilter", True))
+        or not bool(getattr(params, "enable_cross_measurement_prefilter", False))
+    ):
+        return 0, []
+    ratio_thr = _opt_finite_limit(params, "prefilter_coupling_conflict_ratio")
+    if ratio_thr is None or ratio_thr <= 1.0:
+        return 0, []
+
+    n_rows = int(z_vec.size)
+    dropped: List[Tuple[int, str]] = []
+    seen: Set[int] = set()
+
+    def _drop_row(r_idx: int, reason: str) -> None:
+        if r_idx in seen or r_idx < 0 or r_idx >= n_rows:
+            return
+        seen.add(r_idx)
+        valid_vec[r_idx] = False
+        status_vec[r_idx] = MEAS_STATUS_INVALID
+        w_vec[r_idx] = 0.0
+        dropped.append((r_idx, reason))
+
+    def _valid_real_rows(rows_seq: Sequence[int]) -> List[int]:
+        out: List[int] = []
+        for r in rows_seq:
+            ri = int(r)
+            if 0 <= ri < n_rows and bool(valid_vec[ri]) and int(status_vec[ri]) == MEAS_STATUS_NORMAL:
+                wi = float(w_vec[ri])
+                if np.isfinite(wi) and 0.0 < wi <= 1.0e5:
+                    if not np.isfinite(float(z_vec[ri])):
+                        _drop_row(ri, REASON_NONFINITE_VALUE)
+                    else:
+                        out.append(ri)
+        return out
+
+    for plan in coupling_plans:
+        c_rows = _valid_real_rows(getattr(plan, "controlled_measurement_rows", ()) or ())
+        d_rows = _valid_real_rows(getattr(plan, "dependent_measurement_rows", ()) or ())
+        if not c_rows or not d_rows:
+            continue
+        # 跳过热网定功率温差耦合（其功率依赖供/回水温差而非单端标量比例）
+        if bool(getattr(plan, "electric_heat", False)) or bool(getattr(plan, "gas_heat", False)):
+            continue
+        s1 = abs(float(getattr(plan, "t1_scale", 0.0) or 0.0))
+        s2 = abs(float(getattr(plan, "t2_scale", 0.0) or 0.0))
+        if not (np.isfinite(s1) and np.isfinite(s2) and s1 > 1.0e-12 and s2 > 1.0e-12):
+            continue
+        # 比较受控端与从属端折算功率幅值（取各端首条/中位数）
+        r_c = c_rows[0]
+        r_d = d_rows[0]
+        p_c = abs(float(z_vec[r_c])) * s1
+        p_d = abs(float(z_vec[r_d])) * s2
+        p_hi = max(p_c, p_d)
+        p_lo = min(p_c, p_d)
+        if p_hi <= 1.0e-2:
+            continue
+        if p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr):
+            # 借助设定值识别哪一端极端偏离；无设定值时优先剔除幅值显著偏大的极端尖峰端
+            sp = getattr(plan, "controlled_setpoint", None)
+            if sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6:
+                p_ref = abs(float(sp)) * s1
+                if abs(p_c - p_ref) >= abs(p_d - p_ref):
+                    _drop_row(r_c, REASON_COUPLING_CONFLICT)
+                else:
+                    _drop_row(r_d, REASON_COUPLING_CONFLICT)
+            else:
+                _drop_row(r_c if p_c >= p_d else r_d, REASON_COUPLING_CONFLICT)
+
+    return len(dropped), dropped
 
 
 def check_single_fluid_measurement_prefilter(

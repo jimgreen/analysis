@@ -45,6 +45,24 @@ class SolveFactorSnapshot:
         return self.solver
 
 
+def make_factor_snapshot(
+    H: Any,
+    solver: Any,
+    factor: Any,
+    *,
+    is_unscaled_undamped: bool = True,
+) -> Optional[SolveFactorSnapshot]:
+    """构建强类型分解因子快照；若矩阵或因子为空则返回 ``None``。"""
+    if H is None or factor is None:
+        return None
+    return SolveFactorSnapshot(
+        h_id=id(H),
+        solver=solver,
+        factor=factor,
+        is_unscaled_undamped=bool(is_unscaled_undamped),
+    )
+
+
 def align_constraint_col_mask(
     constraint_col_mask: Optional[np.ndarray],
     n_cols: int,

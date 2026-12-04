@@ -77,6 +77,7 @@ from model.meas_model import (
     MeasurementList,
     MeasurementTable,
     ObservabilityResult,
+    enrich_observability_transparency,
     TableBackedMeasurementList,
     measurement_from_table_row,
     populate_bad_data_device_names,
@@ -89,6 +90,10 @@ from model.meas_model import (
 from secore.gas_se import GasStateEstimator
 from secore.heat_se import HeatStateEstimator
 from secore.hydro_se import HydroStateEstimator
+from secore.meas_prefilter import (
+    ensure_prefilter_reason_array,
+    prefilter_multi_energy_coupling_measurements,
+)
 from secore.steam_se import SteamStateEstimator
 from secore.se_array_plan import (
     concat_measurement_tables,
@@ -97,7 +102,7 @@ from secore.se_array_plan import (
 from secore.se_bdr_engine import (
     detect_converged_residual_anomaly,
     extract_bound_factor,
-    run_scaled_fast_bdr_screen,
+    run_fast_bdr_screen_stage,
     run_transactional_post_bdr_re_inclusion,
     try_scaled_woodbury_tail_warm_start,
 )
@@ -1618,6 +1623,24 @@ class MultiEnergyEstimatorMixin:
         self._multi_energy_measurement_table = self._build_multi_energy_measurement_table()
         self._multi_energy_z = np.asarray(self._multi_energy_measurement_table.value, dtype=np.float64)
         self._multi_energy_weight = np.asarray(self._multi_energy_measurement_table.weight, dtype=np.float64)
+        # 多能耦合设备双端量测前置轻量物理预过滤（极端能量守恒倍率冲突 / 非有限值拦截）
+        me_st_vec = measurement_table_status_code(self._multi_energy_measurement_table)
+        cpl_pf_cnt, cpl_pf_dropped = prefilter_multi_energy_coupling_measurements(
+            self.multi_energy_se_coupling_plans,
+            self._multi_energy_z,
+            self._multi_energy_weight,
+            self._multi_energy_measurement_table.valid,
+            me_st_vec,
+            self.params,
+        )
+        self._multi_energy_coupling_prefilter_dropped = cpl_pf_dropped
+        if cpl_pf_cnt > 0:
+            self._multi_energy_measurement_table.weight = self._multi_energy_weight
+            self._multi_energy_measurement_table.status_code = me_st_vec
+            me_reasons = ensure_prefilter_reason_array(self._multi_energy_measurement_table)
+            for r_drop, rsn_drop in cpl_pf_dropped:
+                if 0 <= int(r_drop) < int(me_reasons.size):
+                    me_reasons[int(r_drop)] = rsn_drop
         voltage_cols = []
         angle_cols = []
         if self.electric_state_count:
@@ -2654,14 +2677,17 @@ class MultiEnergyEstimatorMixin:
                     fl_ok = False
                     break
             if el_ok and fl_ok and (int(self.electric_state_count) + fl_state_sum == int(self.multi_energy_state_count)):
-                result = ObservabilityResult(
-                    True,
-                    self.multi_energy_state_count,
-                    self.multi_energy_state_count,
-                    int(rows.size),
-                    0,
-                    np.asarray([], dtype=np.float64),
-                    [],
+                result = enrich_observability_transparency(
+                    ObservabilityResult(
+                        True,
+                        self.multi_energy_state_count,
+                        self.multi_energy_state_count,
+                        int(rows.size),
+                        0,
+                        np.asarray([], dtype=np.float64),
+                        [],
+                    ),
+                    measurement_table=getattr(self, "_multi_energy_measurement_table", None),
                 )
                 self.multi_energy_observability_result = result
                 self._multi_energy_observability_cache = {
@@ -2734,6 +2760,10 @@ class MultiEnergyEstimatorMixin:
                     singular_values,
                     weak_states,
                 )
+        enrich_observability_transparency(
+            result,
+            measurement_table=getattr(self, "_multi_energy_measurement_table", None),
+        )
         self.multi_energy_observability_result = result
         self._multi_energy_observability_cache = {
             "result": result,
@@ -6703,7 +6733,7 @@ class MultiEnergyEstimatorMixin:
                             )
                             else None
                         )
-                        me_fast_hit_ok, me_fast_screen_used, bad_items_fs, norm_me_fs = run_scaled_fast_bdr_screen(
+                        me_fast_hit_ok, me_fast_screen_used, bad_items_fs, norm_me_fs = run_fast_bdr_screen_stage(
                             H=result.H,
                             residual=result.residual,
                             weights=cur_w_fs,

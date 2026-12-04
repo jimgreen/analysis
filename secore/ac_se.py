@@ -119,6 +119,7 @@ from model.meas_model import (
     MeasurementTable,
     MeasurementTableView,
     ObservabilityResult,
+    enrich_observability_transparency,
     measurement_from_table_row,
     populate_bad_data_device_names,
     measurement_table_bad_data_protected_mask,
@@ -203,6 +204,7 @@ from secore.se_math import (
 )
 from secore.se_wls_solver import (
     clamp_favorable_lm_drop,
+    make_factor_snapshot,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
@@ -10852,14 +10854,20 @@ class ACStateEstimator:
             if structural_rank == self.n_state:
                 unanchored_angles = unanchored_angle_state_indices(H, self.angle_col[self.angle_col >= 0])
                 if not unanchored_angles:
-                    result = ObservabilityResult(
-                        observable=True,
-                        rank=self.n_state,
-                        state_count=self.n_state,
-                        measurement_count=measurement_count,
-                        deficiency=0,
-                        singular_values=np.array([], dtype=np.float64),
-                        weak_states=[],
+                    src_tbl_ac = getattr(self.active_measurements if measurements is None else measurements, "table", None)
+                    ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
+                    result = enrich_observability_transparency(
+                        ObservabilityResult(
+                            observable=True,
+                            rank=self.n_state,
+                            state_count=self.n_state,
+                            measurement_count=measurement_count,
+                            deficiency=0,
+                            singular_values=np.array([], dtype=np.float64),
+                            weak_states=[],
+                        ),
+                        measurement_table=src_tbl_ac,
+                        pseudo_count=ps_hint_ac,
                     )
                     if default_active_request:
                         self._initial_observability_cache = result
@@ -10876,14 +10884,20 @@ class ACStateEstimator:
             rank = self.n_state
             deficiency = 0
             weak_states = []
-        result = ObservabilityResult(
-            observable=rank == self.n_state,
-            rank=rank,
-            state_count=self.n_state,
-            measurement_count=measurement_count,
-            deficiency=max(0, deficiency),
-            singular_values=s,
-            weak_states=weak_states,
+        src_tbl_ac = getattr(self.active_measurements if measurements is None else measurements, "table", None)
+        ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
+        result = enrich_observability_transparency(
+            ObservabilityResult(
+                observable=rank == self.n_state,
+                rank=rank,
+                state_count=self.n_state,
+                measurement_count=measurement_count,
+                deficiency=max(0, deficiency),
+                singular_values=s,
+                weak_states=weak_states,
+            ),
+            measurement_table=src_tbl_ac,
+            pseudo_count=ps_hint_ac,
         )
         if default_active_request:
             self._initial_observability_cache = result
@@ -12890,14 +12904,19 @@ class ACStateEstimator:
                             alm_was_skipped = True
         if observability is None:
             if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
-                observability = ObservabilityResult(
-                    observable=True,
-                    rank=self.n_state,
-                    state_count=self.n_state,
-                    measurement_count=effective_n_meas,
-                    deficiency=0,
-                    singular_values=np.array([], dtype=np.float64),
-                    weak_states=[],
+                _ac_obs_tbl = getattr(self.active_measurements if measurements is None else measurements, "table", None)
+                observability = enrich_observability_transparency(
+                    ObservabilityResult(
+                        observable=True,
+                        rank=self.n_state,
+                        state_count=self.n_state,
+                        measurement_count=effective_n_meas,
+                        deficiency=0,
+                        singular_values=np.array([], dtype=np.float64),
+                        weak_states=[],
+                    ),
+                    measurement_table=_ac_obs_tbl,
+                    pseudo_count=(int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None),
                 )
             else:
                 start = time.perf_counter() if self.profile_enabled else None
@@ -12965,6 +12984,21 @@ class ACStateEstimator:
         self._last_estimate_cholmod_factor = (id(estimate_result), cached_factor) if cached_factor is not None else None
         self._last_estimate_linear_factor = (id(estimate_result), lin_fac_cur) if lin_fac_cur is not None else None
         self._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
+        _ac_snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
+        _ac_snap_clean = bool(
+            cached_factor is not None
+            and not factor_deferred
+            and not alm_did_update_x
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and final_quantities_current
+        )
+        self._last_factor_snapshot = make_factor_snapshot(
+            H,
+            aat_solver,
+            _ac_snap_fac,
+            is_unscaled_undamped=_ac_snap_clean,
+        )
         _bdr_acc = getattr(self, "_bdr_iter_accum", None)
         if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
             _bdr_acc[0] += int(iteration)

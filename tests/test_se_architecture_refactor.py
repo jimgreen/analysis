@@ -303,7 +303,7 @@ def test_all_five_engines_wired_to_shared_bdr_and_wls_skeletons() -> None:
         assert "return early_done, removed" not in src
 
     for src in (me_bdr, fl_bdr):
-        assert "run_scaled_fast_bdr_screen(" in src
+        assert "run_fast_bdr_screen_stage(" in src
         assert "run_transactional_post_bdr_re_inclusion(" in src
 
 
@@ -621,3 +621,316 @@ def test_phase1_inc_ctx_mismatch_fast_clean_and_all_p2_tails() -> None:
     assert "block_diag" not in me_head and "hstack" not in me_head
     hy_head = "\n".join(Path(hybrid_se.__file__).read_text(encoding="utf-8").splitlines()[:95])
     assert "from secore.se_result import SEResult" not in hy_head
+
+
+def test_phase2_unified_bdr_re_inclusion_and_unscaled_fast_screen() -> None:
+    """验证 Phase 2 双轨统一：电侧重纳入收口至事务核心，run_fast_bdr_screen_stage 统一无标幺/标幺两路，fluid_se 接入首轮体检。"""
+    # 1) run_post_bdr_re_inclusion_stage 统一委托至 run_transactional_post_bdr_re_inclusion，异常时保持原子不变
+    src_reinc = inspect.getsource(se_bdr_engine.run_post_bdr_re_inclusion_stage)
+    assert "run_transactional_post_bdr_re_inclusion(" in src_reinc
+
+    orig_res = SimpleNamespace(converged=True, x=np.array([1.0, 2.0]), objective=1.0, residual=np.array([0.0, 0.0]))
+    rem_items = [SimpleNamespace(row=1)]
+    w_mask = np.array([100.0, 0.0])
+    v_mask = np.array([1.0, 2.0])
+    act_mask = np.array([True, False])
+    w_base = np.array([100.0, 100.0])
+    z_base = np.array([1.0, 2.0])
+
+    ok_err, res_err, rem_err, wm_err, vm_err = se_bdr_engine.run_post_bdr_re_inclusion_stage(
+        orig_res,
+        rem_items,
+        masked_weights=w_mask,
+        masked_values=v_mask,
+        active_mask=act_mask,
+        effective_base_weights=w_base,
+        z_meas_base=z_base,
+        base_threshold=3.0,
+        eval_residual_fn=lambda _x: np.array([0.0, 0.01]),
+        estimate_trial_fn=lambda _x, _w, _v: (_ for _ in ()).throw(RuntimeError("trial exploded")),
+    )
+    assert ok_err is False
+    assert res_err is orig_res
+    assert len(rem_err) == 1
+    assert bool(act_mask[1]) is False
+
+    # 2) run_fast_bdr_screen_stage 支持 state_scales=None（电侧无标幺直通）与 state_scales=1.0 完全等价
+    from scipy.sparse import csr_matrix, diags
+    from secore.se_math import CholmodAAtNormalEquationSolver
+
+    rng = np.random.default_rng(2026)
+    n, m = 400, 800
+    H = csr_matrix(rng.standard_normal((m, n)) * (rng.random((m, n)) < 0.015) + np.vstack([np.eye(n), np.eye(n)]))
+    w = np.ones(m, dtype=np.float64)
+    solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    solver.solve((H.T @ diags(np.sqrt(w))).tocsc(), np.ones(n), damping=0.0, auto_scale=False)
+    fac = solver.last_linear_factor
+    assert fac is not None
+    r = np.zeros(m, dtype=np.float64)
+    r[7] = 15.0
+    hit_unscaled, used_u, items_u, norm_u = se_bdr_engine.run_fast_bdr_screen_stage(
+        H=H,
+        residual=r,
+        weights=w,
+        is_protected=np.zeros(m, dtype=bool),
+        factor=fac,
+        state_scales=None,
+        threshold=3.0,
+        row_thresholds=np.full(m, 3.0, dtype=np.float64),
+        max_candidates=20,
+        make_bad_item_fn=lambda rp, rn: (rp, rn),
+    )
+    hit_scaled, used_s, items_s, norm_s = se_bdr_engine.run_fast_bdr_screen_stage(
+        H=H,
+        residual=r,
+        weights=w,
+        is_protected=np.zeros(m, dtype=bool),
+        factor=fac,
+        state_scales=np.ones(n, dtype=np.float64),
+        threshold=3.0,
+        row_thresholds=np.full(m, 3.0, dtype=np.float64),
+        max_candidates=20,
+        make_bad_item_fn=lambda rp, rn: (rp, rn),
+    )
+    assert hit_unscaled is True and hit_scaled is True
+    assert used_u is True and used_s is True
+    assert [it[0] for it in items_u] == [it[0] for it in items_s]
+    assert 7 in [it[0] for it in items_u]
+    assert np.allclose(norm_u, norm_s, rtol=1e-12, atol=1e-12)
+
+    # 3) fluid_se 首轮体检已接入 detect_converged_residual_anomaly，且五路均已接入 SolveFactorSnapshot
+    assert "detect_converged_residual_anomaly(" in inspect.getsource(fluid_se.FluidStateEstimator._estimate_with_bad_data_removal_impl)
+    assert "make_factor_snapshot(" in inspect.getsource(ac_se.ACStateEstimator.estimate)
+    assert "make_factor_snapshot(" in inspect.getsource(dc_se.DCStateEstimator.estimate)
+    assert "make_factor_snapshot(" in inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.estimate)
+
+
+def test_phase2_dc_constructive_observability_and_transparency(tmp_path) -> None:
+    """验证 Phase 2：DC 0ms 构造性可观测快检（正/反例）与 ObservabilityResult 透明度字段及五路快照工厂。"""
+    import algorithm_parameters as ap
+    from model.meas_model import ObservabilityResult, enrich_observability_transparency
+
+    # 1) make_factor_snapshot 强类型契约
+    H_mat = csc_matrix(np.eye(2))
+    assert se_wls_solver.make_factor_snapshot(None, object(), object()) is None
+    assert se_wls_solver.make_factor_snapshot(H_mat, object(), None) is None
+    snap = se_wls_solver.make_factor_snapshot(H_mat, object(), object(), is_unscaled_undamped=True)
+    assert isinstance(snap, se_wls_solver.SolveFactorSnapshot) and snap.matches(H_mat)
+
+    # 2) enrich_observability_transparency 真实可观 vs 伪量测拼补盲区核算
+    obs = ObservabilityResult(True, 10, 10, 25, 0, np.array([]), [])
+    enrich_observability_transparency(obs, pseudo_count=3, real_measurement_count=22)
+    assert obs.pseudo_filled_state_count == 3
+    assert obs.real_observable_state_count == 7
+    assert abs(float(obs.redundancy_ratio) - 2.5) < 1e-12
+    assert abs(float(obs.real_redundancy_ratio) - 2.2) < 1e-12
+
+    # 3) 自包含 3 节点微型直流网验证 DCStateEstimator 0 ms 构造性可观测快检（含支路生成树 BFS）与透明字段填充
+    e_dc = tmp_path / "mini_dc.e"
+    m_dc = tmp_path / "mini_dc.meas"
+    e_dc.write_text(
+        "<Model>\n"
+        "@ p_base u_unit p_unit i_unit\n"
+        "# 100.0 kV MW kA\n"
+        "</Model>\n"
+        "<DCNode>\n"
+        "@ idx name vbase voltage isl run_stat\n"
+        "# 1 DC1 100.0 100.0 1 1\n"
+        "# 2 DC2 100.0 99.5 1 1\n"
+        "# 3 DC3 100.0 99.0 1 1\n"
+        "</DCNode>\n"
+        "<DCBranch>\n"
+        "@ idx name i_node j_node r run_stat\n"
+        "# 1 L12 1 2 0.02 1\n"
+        "# 2 L23 2 3 0.02 1\n"
+        "</DCBranch>\n"
+        "<DCGenerator>\n"
+        "@ idx name node control_type p_set v_set run_stat\n"
+        "# 1 G1 1 V 0.0 100.0 1\n"
+        "</DCGenerator>\n"
+        "<DCLoad>\n"
+        "@ idx name node pbase pv0 pv1 pv2 run_stat\n"
+        "# 1 LD3 3 2.0 1.0 0.0 0.0 1\n"
+        "</DCLoad>\n",
+        encoding="utf-8",
+    )
+    m_dc.write_text(
+        "<Measurement>\n"
+        "@ idx name dev_type dev_name meas_type weight valid value status\n"
+        "# 1 m1 DCNode DC1 V 100.0 1 100.0 0\n"
+        "# 2 m2 DCNode DC2 V 100.0 1 99.5 0\n"
+        "# 3 m3 DCGenerator G1 P_GEN 100.0 1 2.05 0\n"
+        "# 4 m4 DCBranch L12 P_FROM 100.0 1 2.05 0\n"
+        "# 5 m5 DCBranch L23 P_FROM 100.0 1 2.02 0\n"
+        "</Measurement>\n",
+        encoding="utf-8",
+    )
+    params_default = ap.StateEstimationParameters(
+        tol=1e-6,
+        max_iter=50,
+        diff_step=1e-6,
+        flat_start=True,
+        bad_threshold=3.0,
+        max_remove=None,
+        targeted_pseudo_measurement_max=1000,
+        targeted_pseudo_measurement_redundancy_ratio=1.2,
+        targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1,
+        min_current_voltage=0.1,
+        power_flow_tol=1e-6,
+        power_flow_max_iter=50,
+        power_flow_min_voltage=0.1,
+    )
+    assert params_default.enable_cross_measurement_prefilter is False
+    params = params_default.with_overrides(enable_cross_measurement_prefilter=True)
+    est = dc_se.DCStateEstimator(e_dc, m_dc, parameters=params, flat_start=True)
+    assert est._fast_constructive_observability_certificate() is True
+    obs_dc = est.observability_analysis()
+    assert obs_dc.observable is True
+    assert obs_dc.real_observable_state_count is not None
+    assert obs_dc.redundancy_ratio is not None and obs_dc.redundancy_ratio >= 1.0
+    assert obs_dc.real_redundancy_ratio is not None
+
+    # 剥离全部有效电压量测与支路量测时，0 ms 构造性证书必返回 False（零误判）
+    tbl_empty = est.active_measurements.table
+    saved_valid = tbl_empty.valid.copy()
+    try:
+        tbl_empty.valid[:] = False
+        assert est._fast_constructive_observability_certificate() is False
+    finally:
+        tbl_empty.valid[:] = saved_valid
+
+
+def test_phase2_cross_measurement_and_coupling_prefilter() -> None:
+    """验证 Phase 2 跨测点轻量物理预过滤（电压多数派冲突、DC P-VI 矛盾、热网 Ts<Tr 倒挂、多能耦合冲突）。"""
+    import algorithm_parameters as ap
+    from model.meas_model import (
+        MEAS_STATUS_INVALID,
+        MEAS_STATUS_NORMAL,
+        MeasurementTable,
+    )
+    from model.meas_type import (
+        DEVICE_TYPE_ACNode,
+        DEVICE_TYPE_DCBranch,
+        MEAS_TYPE_I_FROM,
+        MEAS_TYPE_P_FROM,
+        MEAS_TYPE_T_RETURN,
+        MEAS_TYPE_T_SUPPLY,
+        MEAS_TYPE_V,
+        MEAS_TYPE_V_FROM,
+    )
+    from secore.meas_prefilter import (
+        REASON_COUPLING_CONFLICT,
+        REASON_CROSS_SENSOR_CONFLICT,
+        REASON_DC_PVI_INCONSISTENT,
+        REASON_HEAT_TEMP_INVERSION,
+        apply_electric_cross_measurement_prefilter,
+        apply_fluid_cross_measurement_prefilter,
+        prefilter_multi_energy_coupling_measurements,
+    )
+
+    params_default = ap.StateEstimationParameters(
+        tol=1e-6,
+        max_iter=50,
+        diff_step=1e-6,
+        flat_start=True,
+        bad_threshold=3.0,
+        max_remove=None,
+        targeted_pseudo_measurement_max=1000,
+        targeted_pseudo_measurement_redundancy_ratio=1.2,
+        targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1,
+        min_current_voltage=0.1,
+        power_flow_tol=1e-6,
+        power_flow_max_iter=50,
+        power_flow_min_voltage=0.1,
+    )
+    assert params_default.enable_cross_measurement_prefilter is False
+    params = params_default.with_overrides(enable_cross_measurement_prefilter=True)
+
+    # 1) 同母线 3 台电压表多数派冲突（1.01, 1.00, 1.75）+ DC 端口 P-VI 极端矛盾（P=9.5, V=1.0, I=0.5）
+    tbl = MeasurementTable(
+        idx=np.arange(1, 7, dtype=np.int64),
+        name=np.array([f"m{i}" for i in range(1, 7)], dtype=object),
+        device_type=np.array(["ACNode", "ACNode", "ACNode", "DCBranch", "DCBranch", "DCBranch"], dtype=object),
+        device_name=np.array(["B1", "B1", "B1", "L2", "L2", "L2"], dtype=object),
+        meas_type=np.array(["V", "V", "V", "P_FROM", "V_FROM", "I_FROM"], dtype=object),
+        device_type_code=np.array(
+            [DEVICE_TYPE_ACNode, DEVICE_TYPE_ACNode, DEVICE_TYPE_ACNode, DEVICE_TYPE_DCBranch, DEVICE_TYPE_DCBranch, DEVICE_TYPE_DCBranch],
+            dtype=np.int16,
+        ),
+        meas_type_code=np.array(
+            [MEAS_TYPE_V, MEAS_TYPE_V, MEAS_TYPE_V, MEAS_TYPE_P_FROM, MEAS_TYPE_V_FROM, MEAS_TYPE_I_FROM],
+            dtype=np.int16,
+        ),
+        device_pos=np.array([0, 0, 0, 2, 2, 2], dtype=np.int64),
+        weight=np.full(6, 100.0, dtype=np.float64),
+        valid=np.ones(6, dtype=bool),
+        value=np.array([1.01, 1.00, 1.75, 9.5, 1.0, 0.5], dtype=np.float64),
+        angle_mask=np.zeros(6, dtype=bool),
+        status_code=np.full(6, MEAS_STATUS_NORMAL, dtype=np.int8),
+    )
+    processable = np.ones(6, dtype=bool)
+    invalidated = np.zeros(6, dtype=bool)
+    reasons = np.full(6, "", dtype=object)
+    n_v, n_pvi = apply_electric_cross_measurement_prefilter(
+        table=tbl,
+        params=params,
+        side="hybrid",
+        processable=processable,
+        invalidated=invalidated,
+        reasons=reasons,
+    )
+    assert n_v == 1 and bool(tbl.valid[2]) is False and reasons[2] == REASON_CROSS_SENSOR_CONFLICT
+    assert bool(tbl.valid[0]) is True and bool(tbl.valid[1]) is True
+    assert n_pvi == 1 and bool(tbl.valid[3]) is False and reasons[3] == REASON_DC_PVI_INCONSISTENT
+    assert bool(tbl.valid[4]) is True and bool(tbl.valid[5]) is True
+
+    # 2) 热网同节点 Ts < Tr - 5°C 倒挂：节点 0/1 正常(90/60, 92/58)，节点 2 供水坏表(35/60) -> 仅剔除坏供水表
+    f_vals = np.array([90.0, 60.0, 92.0, 58.0, 35.0, 60.0], dtype=np.float64)
+    f_mt = np.array(
+        [MEAS_TYPE_T_SUPPLY, MEAS_TYPE_T_RETURN, MEAS_TYPE_T_SUPPLY, MEAS_TYPE_T_RETURN, MEAS_TYPE_T_SUPPLY, MEAS_TYPE_T_RETURN],
+        dtype=np.int16,
+    )
+    f_dt = np.full(6, 51, dtype=np.int16)
+    f_dp = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
+    f_keep = np.ones(6, dtype=bool)
+    f_rsn = np.full(6, "", dtype=object)
+    n_inv = apply_fluid_cross_measurement_prefilter(
+        vals=f_vals,
+        mt_code=f_mt,
+        dt_code=f_dt,
+        device_pos=f_dp,
+        keep=f_keep,
+        reasons=f_rsn,
+        params=params,
+    )
+    assert n_inv == 1
+    assert bool(f_keep[4]) is False and f_rsn[4] == REASON_HEAT_TEMP_INVERSION
+    assert bool(f_keep[5]) is True and bool(np.all(f_keep[:4])) is True
+
+    # 3) 多能耦合双端极端倍率冲突：设定值 1.0，受控端实测 1.05，从属端实测 9.0 -> 精准剔除从属端
+    plan = SimpleNamespace(
+        controlled_measurement_rows=(0,),
+        dependent_measurement_rows=(1,),
+        electric_heat=False,
+        gas_heat=False,
+        t1_scale=1.0,
+        t2_scale=1.0,
+        controlled_setpoint=1.0,
+    )
+    z_me = np.array([1.05, 9.0], dtype=np.float64)
+    w_me = np.array([50.0, 50.0], dtype=np.float64)
+    v_me = np.array([True, True], dtype=bool)
+    st_me = np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8)
+    n_cpl, dropped = prefilter_multi_energy_coupling_measurements([plan], z_me, w_me, v_me, st_me, params)
+    assert n_cpl == 1 and dropped == [(1, REASON_COUPLING_CONFLICT)]
+    assert bool(v_me[0]) is True and bool(v_me[1]) is False and w_me[1] == 0.0 and st_me[1] == MEAS_STATUS_INVALID
+
+    # 关闭开关时必须完全不触发
+    p_off = params.with_overrides(enable_cross_measurement_prefilter=False)
+    v_me2 = np.array([True, True], dtype=bool)
+    w_me2 = np.array([50.0, 50.0], dtype=np.float64)
+    st_me2 = np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8)
+    n_cpl_off, _ = prefilter_multi_energy_coupling_measurements([plan], z_me, w_me2, v_me2, st_me2, p_off)
+    assert n_cpl_off == 0 and bool(np.all(v_me2)) is True

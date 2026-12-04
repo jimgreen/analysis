@@ -685,6 +685,58 @@ class ObservabilityResult:
     deficiency: int
     singular_values: np.ndarray
     weak_states: List[Tuple[int, float]]
+    real_observable_state_count: Optional[int] = None
+    pseudo_filled_state_count: int = 0
+    redundancy_ratio: Optional[float] = None
+    real_redundancy_ratio: Optional[float] = None
+
+
+def enrich_observability_transparency(
+    obs: ObservabilityResult,
+    *,
+    measurement_table: Optional[MeasurementTable] = None,
+    pseudo_count: Optional[int] = None,
+    real_measurement_count: Optional[int] = None,
+) -> ObservabilityResult:
+    """为 ObservabilityResult 补充真实可观子空间、伪量测拼补盲区及冗余度透明指标（就地更新并返回）。"""
+    n_state = max(0, int(obs.state_count))
+    n_meas = max(0, int(obs.measurement_count))
+    obs.redundancy_ratio = (float(n_meas) / float(n_state)) if n_state > 0 else 0.0
+
+    n_pseudo_tbl: Optional[int] = None
+    n_real_tbl: Optional[int] = None
+    if measurement_table is not None:
+        v_arr = np.asarray(measurement_table.valid, dtype=bool)
+        w_arr = np.asarray(measurement_table.weight, dtype=np.float64)
+        st_arr = measurement_table_status_code(measurement_table)
+        act = v_arr & np.isfinite(w_arr) & (w_arr > 0.0)
+        if act.size > 0:
+            is_ps = act & (st_arr == MEAS_STATUS_PSEUDO)
+            n_pseudo_tbl = int(np.count_nonzero(is_ps))
+            n_real_tbl = int(np.count_nonzero(act & (~is_ps)))
+
+    if real_measurement_count is not None:
+        n_real = max(0, int(real_measurement_count))
+    elif n_real_tbl is not None:
+        n_real = n_real_tbl
+    elif pseudo_count is not None:
+        n_real = max(0, n_meas - max(0, int(pseudo_count)))
+    else:
+        n_real = n_meas
+
+    if pseudo_count is not None:
+        eff_pseudo = max(0, int(pseudo_count))
+    elif n_pseudo_tbl is not None:
+        eff_pseudo = n_pseudo_tbl
+    else:
+        eff_pseudo = max(0, n_meas - n_real)
+
+    obs.real_redundancy_ratio = (float(n_real) / float(n_state)) if n_state > 0 else 0.0
+    rank_i = max(0, int(obs.rank))
+    filled = min(rank_i, eff_pseudo)
+    obs.pseudo_filled_state_count = int(filled)
+    obs.real_observable_state_count = int(max(0, rank_i - filled))
+    return obs
 
 
 @dataclass
@@ -711,6 +763,11 @@ class EstimateResult:
             self.total_iterations = int(self.iterations)
         if int(self.bdr_rounds) <= 0:
             self.bdr_rounds = 1 if (int(self.iterations) > 0 or bool(self.converged)) else 0
+        if self.observability is not None and self.observability.real_observable_state_count is None:
+            tbl = self.measurement_table
+            if tbl is None and self.measurements is not None:
+                tbl = getattr(self.measurements, "table", None)
+            enrich_observability_transparency(self.observability, measurement_table=tbl)
 
 
 @dataclass
