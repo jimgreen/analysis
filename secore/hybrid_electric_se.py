@@ -10653,6 +10653,14 @@ class HybridElectricEstimatorMixin:
                     return True
                 except Exception:
                     pass
+            if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
+                # 稳健改权（割线凸化/Huber）已收敛解在无 CHOLMOD 原位分解时严禁用原始病态权重重跑 WLS 覆盖
+                result._factor_deferred = False
+                cur_factor = None
+                self._last_estimate_cholmod_factor = None
+                self._last_estimate_linear_factor = None
+                self._last_factor_snapshot = None
+                return False
             refined = self.estimate(
                 measurements=base_measurements,
                 x0=result.x,
@@ -10666,9 +10674,13 @@ class HybridElectricEstimatorMixin:
                 _max_iter_cap=None,
                 _allow_bdr_coarse_stop=False,
             )
-            result = refined
-            cur_factor = _extract_hyb_factor(result)
-            return cur_factor is not None
+            if refined.converged or not result.converged:
+                result = refined
+                cur_factor = _extract_hyb_factor(result)
+                return cur_factor is not None
+            result._factor_deferred = False
+            cur_factor = None
+            return False
 
         last_hyb_exact_checked_len = -1
 

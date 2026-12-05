@@ -2217,6 +2217,68 @@ def test_multi_energy_coupling_alm_scale_tightens_steam_flow_pu_row() -> None:
     assert 1.0e-5 <= float(sc[0]) < 1.0e-3
 
 
+def test_ac_coarse_stop_respects_allow_bdr_coarse_stop_flag() -> None:
+    """回归单测：ACStateEstimator.estimate 严禁仅凭 _skip_terminal_alm 触发粗算早停，必须统一门控于 ac_bdr_coarse_allowed。"""
+    ac_est_src = inspect.getsource(ac_se.ACStateEstimator.estimate)
+    # 确认原先误写 `if (\n                _skip_terminal_alm\n                and not used_woodbury_step` 已被根除
+    assert "_skip_terminal_alm\n                and not used_woodbury_step" not in ac_est_src
+    assert "ac_bdr_coarse_allowed\n                and not used_woodbury_step" in ac_est_src
+    assert "ac_bdr_coarse_allowed\n                and coarse_lb_sq is not None" in ac_est_src
+
+
+def test_electric_refresh_factor_preserves_secant_and_converged_solution() -> None:
+    """回归单测：割线凸化/Huber 稳健收敛解打标 _robust_reweighted_converged，三路 _refresh_exact_factor_for_current 严禁覆盖已收敛解。"""
+    # 1) run_electric_secant_convexification 收敛后必须同时置 _factor_deferred 与 _robust_reweighted_converged
+    dummy_est = SimpleNamespace(
+        _last_estimate_cholmod_factor="old_c",
+        _last_estimate_linear_factor="old_l",
+        _last_factor_snapshot="old_s",
+    )
+    init_res = SimpleNamespace(
+        converged=False,
+        x=np.zeros(4, dtype=np.float64),
+        residual=np.array([20.0, 0.1, 0.1, 0.1, 0.1, 0.1], dtype=np.float64),
+        objective=200.0,
+    )
+    w_base = np.ones(6, dtype=np.float64)
+    real_mask = np.ones(6, dtype=bool)
+    ok_sec, sec_out = se_bdr_engine.run_electric_secant_convexification(
+        dummy_est,
+        init_res,
+        masked_weights=w_base,
+        real_mask=real_mask,
+        estimate_stage_fn=lambda cx, w_s, stg: SimpleNamespace(
+            converged=True,
+            x=cx.copy(),
+            residual=np.array([1.0, 0.1, 0.1, 0.1, 0.1, 0.1], dtype=np.float64),
+            objective=0.0,
+        ),
+        min_real_rows=4,
+        min_bucket_size=4,
+    )
+    assert ok_sec is True
+    assert bool(getattr(sec_out, "_factor_deferred", False)) is True
+    assert bool(getattr(sec_out, "_robust_reweighted_converged", False)) is True
+    assert dummy_est._last_estimate_cholmod_factor is None
+    assert dummy_est._last_estimate_linear_factor is None
+    assert dummy_est._last_factor_snapshot is None
+
+    # 2) run_terminal_huber_fallback_stage 源码打标 _robust_reweighted_converged
+    hb_src = inspect.getsource(se_bdr_engine.run_terminal_huber_fallback_stage)
+    assert "hb_fin._robust_reweighted_converged = True" in hb_src
+
+    # 3) 电侧三路 _refresh_exact_factor_for_current 均具备稳健解保护与单调收敛保护
+    for bdr_fn in (
+        ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl,
+        dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl,
+        hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl,
+    ):
+        bdr_src = inspect.getsource(bdr_fn)
+        assert '_robust_reweighted_converged", False' in bdr_src
+        assert "if refined.converged or not result.converged:" in bdr_src
+
+
+
 
 
 

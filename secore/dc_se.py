@@ -9589,6 +9589,14 @@ class DCStateEstimator:
                     return True
                 except Exception:
                     pass
+            if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
+                # 稳健改权（割线凸化/Huber）已收敛解在无 CHOLMOD 原位分解时严禁用原始病态权重重跑 WLS 覆盖
+                result._factor_deferred = False
+                cur_factor = None
+                self._last_estimate_cholmod_factor = None
+                self._last_estimate_linear_factor = None
+                self._last_factor_snapshot = None
+                return False
             refined = self.estimate(
                 base_plan_tables,
                 x0=result.x,
@@ -9598,10 +9606,17 @@ class DCStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
+                _max_iter_cap=None,
+                _allow_bdr_coarse_stop=False,
             )
-            result = refined
-            cur_factor = _extract_dc_factor(result)
-            return cur_factor is not None
+            if refined.converged or not result.converged:
+                result = refined
+                cur_factor = _extract_dc_factor(result)
+                return cur_factor is not None
+            result._factor_deferred = False
+            cur_factor = None
+            return False
 
         need_slice_finalize = False
         cur_leverage = None
@@ -10821,6 +10836,7 @@ class DCStateEstimator:
                     _shared_aat_plan=shared_aat_plan,
                     _skip_terminal_alm=False,
                     _max_iter_cap=None,
+                    _allow_bdr_coarse_stop=False,
                 ),
                 c_mult_seq=(3.8, 2.5),
                 min_real_rows=8,

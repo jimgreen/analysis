@@ -1061,6 +1061,7 @@ def run_terminal_huber_fallback_stage(
         if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
             if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
                 hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
+            hb_fin._robust_reweighted_converged = True
             return True, hb_fin
     return False, result
 
@@ -1840,6 +1841,7 @@ def run_electric_secant_convexification(
                     np.dot(masked_weights, sec_res.residual * sec_res.residual)
                 )
             sec_res._factor_deferred = True
+            sec_res._robust_reweighted_converged = True
             estimator._last_estimate_cholmod_factor = None
             estimator._last_estimate_linear_factor = None
             estimator._last_factor_snapshot = None

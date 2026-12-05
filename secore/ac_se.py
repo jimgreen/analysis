@@ -12580,7 +12580,8 @@ class ACStateEstimator:
                     and float(np.max(xv_c)) < v_max_bound - 0.05
                 )
             if (
-                coarse_lb_sq is not None
+                ac_bdr_coarse_allowed
+                and coarse_lb_sq is not None
                 and coarse_non_pseudo_mask is not None
                 and coarse_v_healthy
                 and iteration >= 2
@@ -12607,7 +12608,7 @@ class ACStateEstimator:
                     final_quantities_current = bool(aat_solver is not None and aat_solver.last_cholmod_factor is not None)
                     break
             if (
-                _skip_terminal_alm
+                ac_bdr_coarse_allowed
                 and not used_woodbury_step
                 and not _state_out_of_bounds(x)
                 and H is not None
@@ -12776,7 +12777,8 @@ class ACStateEstimator:
                 gain = None
                 factor_deferred = True
             elif (
-                coarse_lb_sq is not None
+                ac_bdr_coarse_allowed
+                and coarse_lb_sq is not None
                 and coarse_non_pseudo_mask is not None
                 and converged
                 and factor_is_current_weights
@@ -13991,6 +13993,14 @@ class ACStateEstimator:
                     return True
                 except Exception:
                     pass
+            if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
+                # 稳健改权（割线凸化/Huber）已收敛解在无 CHOLMOD 原位分解时严禁用原始病态权重重跑 WLS 覆盖
+                result._factor_deferred = False
+                cur_factor = None
+                self._last_estimate_cholmod_factor = None
+                self._last_estimate_linear_factor = None
+                self._last_factor_snapshot = None
+                return False
             refined = self.estimate(
                 base_plan_tables,
                 x0=result.x,
@@ -14000,11 +14010,17 @@ class ACStateEstimator:
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
                 _max_iter_cap=None,
+                _allow_bdr_coarse_stop=False,
             )
-            result = refined
-            cur_factor = _extract_ac_factor(result)
-            return cur_factor is not None
+            if refined.converged or not result.converged:
+                result = refined
+                cur_factor = _extract_ac_factor(result)
+                return cur_factor is not None
+            result._factor_deferred = False
+            cur_factor = None
+            return False
 
         last_ext_exact_checked_len = -1
 
