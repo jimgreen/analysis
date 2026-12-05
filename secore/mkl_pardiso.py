@@ -19,6 +19,8 @@ import os
 import platform
 import sys
 import threading
+import zlib
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -704,6 +706,45 @@ class MKLPardisoFactorizationError(RuntimeError):
     """MKL PARDISO 数值分解（phase=22）失败异常（矩阵非正定或奇异），符号分析上下文依然有效可复用。"""
 
 
+# 跨因子实例的 METIS 置换缓存：串行 METIS（iparm[1]=2）对同一稀疏模式结果确定，
+# 每轮坏数据估计/钉住求解/试探求解新建同模式因子时直接经 iparm[4]=1 复用，免除重复重排且结果逐位一致
+_PERM_CACHE: "OrderedDict[Tuple[int, int, int, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]" = OrderedDict()
+_PERM_CACHE_LOCK = threading.Lock()
+_PERM_CACHE_MAX_ENTRIES = 8
+
+
+def _perm_cache_key(n: int, ia: np.ndarray, ja: np.ndarray) -> Tuple[int, int, int, int, int]:
+    """基于上三角 CSR 结构生成置换缓存键（命中后仍逐元校验，散列仅用于快速筛选）。"""
+    return (int(n), int(ia.size), int(ja.size), zlib.crc32(memoryview(ia)), zlib.crc32(memoryview(ja)))
+
+
+def _perm_cache_lookup(key, ia: np.ndarray, ja: np.ndarray) -> Optional[np.ndarray]:
+    """查询同模式缓存置换；校验 ia/ja 完全一致才返回。"""
+    with _PERM_CACHE_LOCK:
+        ent = _PERM_CACHE.get(key)
+        if ent is None:
+            return None
+        if not (np.array_equal(ent[0], ia) and np.array_equal(ent[1], ja)):
+            return None
+        _PERM_CACHE.move_to_end(key)
+        return ent[2]
+
+
+def _perm_cache_store(key, ia: np.ndarray, ja: np.ndarray, perm: np.ndarray) -> None:
+    """写入 METIS 置换（LRU 淘汰）。"""
+    with _PERM_CACHE_LOCK:
+        _PERM_CACHE[key] = (ia.copy(), ja.copy(), perm.copy())
+        _PERM_CACHE.move_to_end(key)
+        while len(_PERM_CACHE) > _PERM_CACHE_MAX_ENTRIES:
+            _PERM_CACHE.popitem(last=False)
+
+
+def clear_pardiso_perm_cache() -> None:
+    """清空跨实例 METIS 置换缓存（测试与内存回收用）。"""
+    with _PERM_CACHE_LOCK:
+        _PERM_CACHE.clear()
+
+
 class MKLPardisoFactor:
     """封装 Intel oneMKL PARDISO 实对称正定（``mtype=2``）持久因子，兼容 CHOLMOD 因子调用协议。"""
 
@@ -786,7 +827,19 @@ class MKLPardisoFactor:
         self._iparm[34] = 1  # 0-based CSR 索引
 
     def _run_symbolic_analysis(self) -> None:
-        """执行 phase=11 符号分析；若已缓存有效置换则经 iparm[4]=1 跳过重复 METIS 重排。"""
+        """执行 phase=11 符号分析；若已缓存有效置换（含跨实例同模式缓存）则经 iparm[4]=1 跳过重复 METIS 重排。"""
+        cache_key = None
+        if not (self._perm_valid and self._perm.size == self._n):
+            try:
+                cache_key = _perm_cache_key(self._n, self._ia, self._ja)
+                cached_perm = _perm_cache_lookup(cache_key, self._ia, self._ja)
+            except Exception:
+                cache_key = None
+                cached_perm = None
+            if cached_perm is not None and cached_perm.size == self._n:
+                self._perm[:] = cached_perm
+                self._perm_valid = True
+                cache_key = None
         self._pt.fill(0)
         self._configure_iparm()
         used_cached_perm = bool(self._perm_valid and self._perm.size == self._n)
@@ -814,6 +867,12 @@ class MKLPardisoFactor:
             raise RuntimeError(f"MKL PARDISO symbolic analysis failed with error={err}")
         self._perm_valid = True
         self._pt_dirty = False
+        if cache_key is not None and int(self._iparm[4]) == 2:
+            # 仅缓存本次由 METIS 实际计算并回写的置换
+            try:
+                _perm_cache_store(cache_key, self._ia, self._ja, self._perm)
+            except Exception:
+                pass
 
     def _release_dirty_pt(self) -> None:
         """数值分解失败后释放已被 MKL 污染的内部句柄 pt，保留稀疏模式与数值缓冲供下次自动重建。"""
@@ -875,10 +934,21 @@ class MKLPardisoFactor:
             self._lock = lock
         return lock
 
-    def factorize_inplace(self, a: np.ndarray, *, aat_operand=None, damping: float = 0.0) -> None:
-        """复用已缓存的符号分析与置换，原位执行多线程数值 Cholesky 分解（``phase=22``）。"""
+    def factorize_inplace(
+        self,
+        a: np.ndarray,
+        *,
+        aat_operand=None,
+        damping: float = 0.0,
+        assume_failure: bool = False,
+    ) -> None:
+        """复用已缓存的符号分析与置换，原位执行多线程数值 Cholesky 分解（``phase=22``）。
+
+        ``assume_failure=True`` 时（调用方已预判本次必定非正定）：照常更新数值缓冲与对角基准，
+        但跳过 phase=22 并直接以 :class:`MKLPardisoFactorizationError` 失败返回；未调用 MKL 故句柄不受污染，无需释放 pt。
+        """
         with self._get_lock():
-            if self._pt_dirty:
+            if self._pt_dirty and not assume_failure:
                 self._run_symbolic_analysis()
             a_c = np.ascontiguousarray(a, dtype=np.float64)
             self._a = a_c
@@ -897,6 +967,9 @@ class MKLPardisoFactor:
             else:
                 self._base_diag = None
             self._cholmod_materialized = None
+            if assume_failure:
+                self._factorized = False
+                raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization skipped: predicted not positive definite")
             err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=a_c)
             if err != 0:
                 self._release_dirty_pt()
@@ -908,8 +981,8 @@ class MKLPardisoFactor:
         with self._get_lock():
             return (not self._closed) and (self._a is not None) and (self._diag_idx is not None)
 
-    def update_damping_and_factorize(self, new_damping: float, *, aat_operand=None) -> None:
-        """在同一 A_csc 矩阵下基于缓存无阻尼对角元原位更新阻尼并重新执行 phase=22 分解。"""
+    def update_damping_and_factorize(self, new_damping: float, *, aat_operand=None, assume_failure: bool = False) -> None:
+        """在同一 A_csc 矩阵下基于缓存无阻尼对角元原位更新阻尼并重新执行 phase=22 分解（``assume_failure`` 语义同 ``factorize_inplace``）。"""
         with self._get_lock():
             if not self.can_update_damping_inplace():
                 raise RuntimeError("MKLPardisoFactor cannot update damping in place")
@@ -927,6 +1000,9 @@ class MKLPardisoFactor:
             if aat_operand is not None:
                 self._last_aat_operand = aat_operand
             self._cholmod_materialized = None
+            if assume_failure:
+                self._factorized = False
+                raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization skipped: predicted not positive definite")
             if self._pt_dirty:
                 self._run_symbolic_analysis()
             err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)

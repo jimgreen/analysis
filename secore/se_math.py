@@ -2,8 +2,9 @@ import hashlib
 import itertools
 import math
 import warnings
+import zlib
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -43,6 +44,11 @@ try:
 except Exception:
     CHOLMOD_CHOLESKY_AAT = None
     CHOLMOD_ANALYZE_AAT = None
+
+try:
+    from sksparse.cholmod import CholmodNotPositiveDefiniteError
+except Exception:
+    CholmodNotPositiveDefiniteError = None
 
 try:
     from .mkl_pardiso import (
@@ -1873,6 +1879,9 @@ def is_aat_normal_solver_available() -> bool:
 class CholmodAAtNormalEquationSolver:
     """正规方程稀疏正定求解器：中大规模优先使用多线程 MKL PARDISO，小规模或无 MKL 自动回退 CHOLMOD ``A A.T`` / SciPy。"""
 
+    # 无阻尼 SPD 分解失败预判：同一求解器上一次无阻尼分解失败后，至多连续预判该次数，之后强制真实重试一次
+    _UNDAMPED_FAIL_PREDICT_LIMIT = 4
+
     def __init__(
         self,
         assume_fixed_pattern: bool = False,
@@ -1898,6 +1907,33 @@ class CholmodAAtNormalEquationSolver:
         self.ordering_method = str(ordering_method or "auto")
         self.multi_solve = bool(multi_solve)
         self._fallback_solver = NormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
+        self._undamped_spd_fail_streak = 0
+        self._undamped_spd_predict_count = 0
+        self._undamped_spd_fail_key = None
+
+    @staticmethod
+    def _undamped_pattern_key(A_csc):
+        """无阻尼失败预判的稀疏模式键：仅对与上次失败完全同模式的操作数预判。"""
+        try:
+            return (
+                tuple(A_csc.shape),
+                int(A_csc.nnz),
+                zlib.crc32(np.ascontiguousarray(A_csc.indptr)),
+                zlib.crc32(np.ascontiguousarray(A_csc.indices)),
+            )
+        except Exception:
+            return None
+
+    def _record_undamped_spd_outcome(self, failed: bool, pattern_key=None) -> None:
+        """记录一次真实执行的无阻尼 SPD 分解结果，维护同模式连续失败计数并重置预判计数。"""
+        if failed and pattern_key is not None:
+            same = pattern_key == self._undamped_spd_fail_key
+            self._undamped_spd_fail_streak = (self._undamped_spd_fail_streak + 1) if same else 1
+            self._undamped_spd_fail_key = pattern_key
+        else:
+            self._undamped_spd_fail_streak = 0
+            self._undamped_spd_fail_key = None
+        self._undamped_spd_predict_count = 0
 
     def _reset_pardiso(self) -> None:
         # 仅解除当前求解器对因子的引用，避免提前 close() 销毁外部（如 prev_cholmod_factor / WoodburyRemovalSolver）
@@ -1996,7 +2032,7 @@ class CholmodAAtNormalEquationSolver:
         a_version = getattr(A_csc, "_aat_assembly_version", None)
         return (id(A_csc), a_version) if a_version is not None else None
 
-    def _solve_sparse_pardiso(self, A_csc, rhs: np.ndarray, damping: float = 0.0):
+    def _solve_sparse_pardiso(self, A_csc, rhs: np.ndarray, damping: float = 0.0, assume_failure: bool = False):
         beta = float(damping)
         n_state = int(A_csc.shape[0])
         a_key = self._aat_content_key(A_csc)
@@ -2007,7 +2043,7 @@ class CholmodAAtNormalEquationSolver:
             and self._pardiso_factor is not None
             and self._pardiso_factor.can_update_damping_inplace()
         ):
-            self._pardiso_factor.update_damping_and_factorize(beta, aat_operand=A_csc)
+            self._pardiso_factor.update_damping_and_factorize(beta, aat_operand=A_csc, assume_failure=assume_failure)
             self._last_normal_operand = A_csc
             self._active_backend = "pardiso"
             return self._pardiso_factor.solve(rhs), None
@@ -2024,7 +2060,7 @@ class CholmodAAtNormalEquationSolver:
             self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=new_pattern)
             self._pardiso_upper_pattern = new_pattern
         self._pardiso_last_a_key = a_key
-        self._pardiso_factor.factorize_inplace(a, aat_operand=A_csc, damping=beta)
+        self._pardiso_factor.factorize_inplace(a, aat_operand=A_csc, damping=beta, assume_failure=assume_failure)
         self._last_normal_operand = A_csc
         self._active_backend = "pardiso"
         return self._pardiso_factor.solve(rhs), None
@@ -2197,13 +2233,29 @@ class CholmodAAtNormalEquationSolver:
         can_pardiso_scaled = (col_scale is None) or (not has_cholmod_backend)
         self._last_spd_backend_failed = False
         tried_spd_backend = False
+        # 无阻尼 SPD 分解失败预判：同一求解器上一次真实无阻尼分解（PARDISO 与 CHOLMOD）均失败时，
+        # 本次直接按失败处理：PARDISO 照常更新数值缓冲但跳过 phase=22（不释放句柄，免除随后的符号重分析），
+        # CHOLMOD 按非正定处理；连续预判达到上限后强制真实重试一次，以便矩阵恢复正定后及时回到无阻尼牛顿步
+        undamped_spd = float(damping) <= 0.0 and col_scale is None
+        undamped_key = self._undamped_pattern_key(A_solve) if undamped_spd else None
+        predict_fail = bool(
+            undamped_spd
+            and self._undamped_spd_fail_streak > 0
+            and undamped_key is not None
+            and undamped_key == self._undamped_spd_fail_key
+            and self._undamped_spd_predict_count < self._UNDAMPED_FAIL_PREDICT_LIMIT
+        )
+        if predict_fail:
+            self._undamped_spd_predict_count += 1
         if can_pardiso_scaled and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
             tried_spd_backend = True
             try:
-                sol, diag = self._solve_sparse_pardiso(A_solve, rhs_solve, damping=damping)
+                sol, diag = self._solve_sparse_pardiso(A_solve, rhs_solve, damping=damping, assume_failure=predict_fail)
                 if col_scale is not None:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
+                if undamped_spd:
+                    self._record_undamped_spd_outcome(False)
                 return sol, diag
             except (TypeError, AttributeError):
                 self._reset_pardiso()
@@ -2216,7 +2268,12 @@ class CholmodAAtNormalEquationSolver:
                 else:
                     self._reset_pardiso()
                     self._active_backend = None
-        if has_cholmod_backend:
+        if has_cholmod_backend and predict_fail:
+            # 预判失败：与 CHOLMOD 非正定失败路径状态一致（保留符号分析、不对外暴露因子）
+            tried_spd_backend = True
+            self._last_normal_operand = None
+            self._active_backend = None
+        elif has_cholmod_backend:
             tried_spd_backend = True
             try:
                 sol, diag = self._solve_sparse_cholmod_aat(A_solve, rhs_solve, damping=damping)
@@ -2224,6 +2281,8 @@ class CholmodAAtNormalEquationSolver:
                 if col_scale is not None:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
+                if undamped_spd:
+                    self._record_undamped_spd_outcome(False)
                 return sol, diag
             except (TypeError, AttributeError):
                 # 仅在接口不兼容时禁用 CHOLMOD；数值奇异/病态仅本次回退，避免后续健康矩阵永久退化到慢速 SuperLU
@@ -2233,12 +2292,20 @@ class CholmodAAtNormalEquationSolver:
                 self._last_normal_operand = None
                 self._active_backend = None
                 self._cholmod_disabled = True
-            except Exception:
-                self._cholmod_factor = None
-                self._cholmod_pattern = None
-                self._cholmod_shape_nnz = None
+            except Exception as exc_chol:
+                # 仅数值非正定失败时保留已完成的符号分析（下次同模式回退免重复 analyze，复用前仍校验模式），
+                # 其余异常一律清空；失败因子不经 last_cholmod_factor 对外暴露
+                if not (
+                    CholmodNotPositiveDefiniteError is not None
+                    and isinstance(exc_chol, CholmodNotPositiveDefiniteError)
+                ):
+                    self._cholmod_factor = None
+                    self._cholmod_pattern = None
+                    self._cholmod_shape_nnz = None
                 self._last_normal_operand = None
                 self._active_backend = None
+        if undamped_spd and tried_spd_backend and not predict_fail:
+            self._record_undamped_spd_outcome(True, undamped_key)
         if not allow_slow_fallback:
             self._active_backend = None
             self._last_spd_backend_failed = tried_spd_backend
@@ -10140,6 +10207,70 @@ def compute_equilibrated_alm_weights(
     return w_out
 
 
+def _alm_beta_ladder_search(
+    ladder: Sequence[float],
+    trial_fn: Callable[[float], Optional[np.ndarray]],
+    trust_radius: float,
+    memory: Dict[str, int],
+    key: str,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], float]:
+    """带记忆起点的 ALM 阻尼阶梯搜索。
+
+    语义与“自低向高逐档试算、取首个无穷范数落入信赖域的档位”一致（步长范数随阻尼单调减小时严格等价），
+    但从同一次投影内上次采纳的档位起步：命中则向下逐档验证取最低满足档，未命中则向上搜索，
+    避免每次调用都从最小阻尼档开始重复数值分解。
+
+    返回 ``(满足信赖域的步长, 全部超界时的最小范数候选, 该候选范数)``；前者非空时后两项为 ``(None, inf)``。
+    """
+    n_lad = len(ladder)
+    if n_lad == 0:
+        return None, None, np.inf
+    start = min(max(int(memory.get(key, 0)), 0), n_lad - 1)
+    tried: Dict[int, Tuple[Optional[np.ndarray], float]] = {}
+
+    def _try(idx: int) -> Tuple[Optional[np.ndarray], float]:
+        if idx not in tried:
+            try:
+                du = trial_fn(float(ladder[idx]))
+            except Exception:
+                du = None
+            if du is None:
+                tried[idx] = (None, np.inf)
+            else:
+                tried[idx] = (du, float(np.max(np.abs(du))) if du.size else 0.0)
+        return tried[idx]
+
+    du0, n0 = _try(start)
+    if du0 is not None and n0 <= trust_radius:
+        ok_idx = start
+        idx = start - 1
+        while idx >= 0:
+            du_i, n_i = _try(idx)
+            if du_i is None or n_i > trust_radius:
+                break
+            ok_idx = idx
+            idx -= 1
+        memory[key] = ok_idx
+        return tried[ok_idx][0], None, np.inf
+    for idx in range(start + 1, n_lad):
+        du_i, n_i = _try(idx)
+        if du_i is not None and n_i <= trust_radius:
+            memory[key] = idx
+            return du_i, None, np.inf
+    # 全部超界：按原升序扫描的严格小于比较规则在已试档位中取最小范数候选
+    best_idx = None
+    best_norm = np.inf
+    for idx in sorted(tried):
+        du_i, n_i = tried[idx]
+        if du_i is not None and n_i < best_norm:
+            best_norm = n_i
+            best_idx = idx
+    if best_idx is None:
+        return None, None, np.inf
+    memory[key] = best_idx
+    return None, tried[best_idx][0], best_norm
+
+
 def run_equilibrated_alm_manifold_projection(
     x0: np.ndarray,
     z_est0: np.ndarray,
@@ -10307,6 +10438,8 @@ def run_equilibrated_alm_manifold_projection(
             orthogonal_inactive_mask = inact
 
     sub_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd") if use_aat else None
+    # 同一次投影内各求解路径上次采纳的阻尼档位（相邻外迭代最终档位高度一致，免除逐档重复数值分解）
+    beta_ladder_memory: Dict[str, int] = {}
 
     def _solve_pu_linear(H_pu_csc: SP_CSC_MATRIX, res_shifted: np.ndarray, pinned_mask: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
         """在有效支撑子空间与 Jacobi 列对角均衡空间求解椭球信赖域受控牛顿步。"""
@@ -10361,30 +10494,29 @@ def run_equilibrated_alm_manifold_projection(
                         A_s_csc._aat_assembly_version = _alm_a_ver
                     except Exception:
                         pass
-                    for beta_s in b_lad_sub:
-                        try:
-                            dh_s, _ = sub_aat_solver.solve(
-                                A_s_csc,
-                                rhs_j_sub,
-                                return_factor_diag=False,
-                                damping=beta_s,
-                                allow_slow_fallback=(beta_s >= 1.0e-2 or n_free < 500),
-                                auto_scale=False,
-                            )
-                            if dh_s is not None and dh_s.size == n_free and np.all(np.isfinite(dh_s)):
-                                du_s = dh_s * c_sc_sub
-                                if np.any(z_sub):
-                                    du_s[z_sub] = 0.0
-                                inf_s = float(np.max(np.abs(du_s))) if du_s.size else 0.0
-                                if inf_s <= tr_sub:
-                                    out_full = np.zeros(n_state, dtype=np.float64)
-                                    out_full[free_cols] = du_s
-                                    return out_full
-                                if inf_s < best_n_sub:
-                                    best_n_sub = inf_s
-                                    best_sub = du_s
-                        except Exception:
-                            continue
+                    def _trial_sub(beta_s: float) -> Optional[np.ndarray]:
+                        dh_s, _ = sub_aat_solver.solve(
+                            A_s_csc,
+                            rhs_j_sub,
+                            return_factor_diag=False,
+                            damping=beta_s,
+                            allow_slow_fallback=(beta_s >= 1.0e-2 or n_free < 500),
+                            auto_scale=False,
+                        )
+                        if dh_s is None or dh_s.size != n_free or not np.all(np.isfinite(dh_s)):
+                            return None
+                        du_s = dh_s * c_sc_sub
+                        if np.any(z_sub):
+                            du_s[z_sub] = 0.0
+                        return du_s
+
+                    ok_sub, best_sub, best_n_sub = _alm_beta_ladder_search(
+                        b_lad_sub, _trial_sub, tr_sub, beta_ladder_memory, "sub"
+                    )
+                    if ok_sub is not None:
+                        out_full = np.zeros(n_state, dtype=np.float64)
+                        out_full[free_cols] = ok_sub
+                        return out_full
                 if best_sub is not None:
                     sc_s = min(1.0, tr_sub / max(best_n_sub, 1.0e-12))
                     over_sub_cnt = int(np.count_nonzero(np.abs(best_sub) > tr_sub))
@@ -10471,28 +10603,27 @@ def run_equilibrated_alm_manifold_projection(
                 A_csc._aat_assembly_version = _alm_a_ver
             except Exception:
                 pass
-            for beta in beta_ladder:
-                try:
-                    dh, _ = aat_solver.solve(
-                        A_csc,
-                        rhs_jac,
-                        return_factor_diag=False,
-                        damping=beta,
-                        allow_slow_fallback=(beta >= 1.0e-2 or n_state < 500),
-                        auto_scale=False,
-                    )
-                    if dh is not None and dh.size == n_state and np.all(np.isfinite(dh)):
-                        du = dh * col_scale
-                        if np.any(zero_col):
-                            du[zero_col] = 0.0
-                        du_inf = float(np.max(np.abs(du))) if du.size else 0.0
-                        if du_inf <= tr_rad:
-                            return du
-                        if du_inf < best_norm:
-                            best_norm = du_inf
-                            best_du = du
-                except Exception:
-                    continue
+            def _trial_aat(beta: float) -> Optional[np.ndarray]:
+                dh, _ = aat_solver.solve(
+                    A_csc,
+                    rhs_jac,
+                    return_factor_diag=False,
+                    damping=beta,
+                    allow_slow_fallback=(beta >= 1.0e-2 or n_state < 500),
+                    auto_scale=False,
+                )
+                if dh is None or dh.size != n_state or not np.all(np.isfinite(dh)):
+                    return None
+                du = dh * col_scale
+                if np.any(zero_col):
+                    du[zero_col] = 0.0
+                return du
+
+            ok_aat, best_du, best_norm = _alm_beta_ladder_search(
+                beta_ladder, _trial_aat, tr_rad, beta_ladder_memory, "aat"
+            )
+            if ok_aat is not None:
+                return ok_aat
             if best_du is not None:
                 return _bound_alm_step(best_du, best_norm)
 
@@ -10516,21 +10647,20 @@ def run_equilibrated_alm_manifold_projection(
                 G_jac[z_cols, :] = 0.0
                 G_jac[:, z_cols] = 0.0
                 G_jac[z_cols, z_cols] = 1.0
-        for beta in beta_ladder:
-            try:
-                dh, _ = ne_solver.solve(G_jac, rhs_jac, return_factor_diag=False, damping=beta)
-                if dh is not None and dh.size == n_state and np.all(np.isfinite(dh)):
-                    du = dh * col_scale
-                    if np.any(zero_col):
-                        du[zero_col] = 0.0
-                    du_inf = float(np.max(np.abs(du))) if du.size else 0.0
-                    if du_inf <= tr_rad:
-                        return du
-                    if du_inf < best_norm:
-                        best_norm = du_inf
-                        best_du = du
-            except Exception:
-                continue
+        def _trial_ne(beta: float) -> Optional[np.ndarray]:
+            dh, _ = ne_solver.solve(G_jac, rhs_jac, return_factor_diag=False, damping=beta)
+            if dh is None or dh.size != n_state or not np.all(np.isfinite(dh)):
+                return None
+            du = dh * col_scale
+            if np.any(zero_col):
+                du[zero_col] = 0.0
+            return du
+
+        ok_ne, best_du, best_norm = _alm_beta_ladder_search(
+            beta_ladder, _trial_ne, tr_rad, beta_ladder_memory, "ne"
+        )
+        if ok_ne is not None:
+            return ok_ne
         if best_du is not None:
             return _bound_alm_step(best_du, best_norm)
         return None
