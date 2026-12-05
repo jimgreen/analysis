@@ -531,7 +531,8 @@ def run_post_bdr_re_inclusion_stage(
 
     def _run_trial(ra_rows: List[int]) -> Any:
         w_ra = masked_weights.copy()
-        v_ra = masked_values.copy()
+        # 调用方 masked_values 惰性创建（未发生值覆写时为 None），此时以原始量测值副本为试算基底
+        v_ra = (masked_values if masked_values is not None else z_base_arr).copy()
         w_ra[ra_rows] = w_base_arr[ra_rows]
         v_ra[ra_rows] = z_base_arr[ra_rows]
         trial_buffers["w_ra"] = w_ra

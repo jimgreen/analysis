@@ -9,6 +9,12 @@ import scipy.sparse as sp
 from secore import mkl_pardiso, se_math
 
 
+@pytest.fixture(autouse=True)
+def _enable_undamped_prediction(monkeypatch):
+    """本文件验证预判机制本身，统一显式固定上限为 4，避免受环境变量 SE_UNDAMPED_FAIL_PREDICT_LIMIT 影响。"""
+    monkeypatch.setattr(se_math.CholmodAAtNormalEquationSolver, "_UNDAMPED_FAIL_PREDICT_LIMIT", 4)
+
+
 def _aat_pair(n: int = 40, m: int = 120, seed: int = 7):
     """构造同模式的正定 A 与第 0 行全零（A A^T 奇异）的 A_bad。"""
     A = sp.random(n, m, density=0.08, format="csc", random_state=seed)

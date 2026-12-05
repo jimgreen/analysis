@@ -4282,7 +4282,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         # 纯功率无压锚交流孤岛检测：当某活动连通分量既无定电压参考母线又无任何电压量测时，补 1 条低权伪电压锚点消除尺度漂移
         if total_added < max_count and int(getattr(self, "n_voltage", 0)) >= 2:
             try:
-                plan_tables = self._active_measurement_plan_tables()
+                # 复用已缓存的活跃量测计划（_active_measurement_plan_tables 需显式传入量测表）
+                plan_tables = self._active_measurement_plan_tables_ref()
                 active_tbl = self._common_measurement_plan_table(plan_tables).table
                 obs_cache = (
                     self._observability_matrix_cache_for(observability, plan_tables, self.initial_state())

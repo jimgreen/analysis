@@ -1,6 +1,7 @@
 import hashlib
 import itertools
 import math
+import os
 import warnings
 import zlib
 from dataclasses import dataclass
@@ -1876,11 +1877,26 @@ def is_aat_normal_solver_available() -> bool:
     return has_cholmod or has_pardiso
 
 
+def _env_nonneg_int(name: str, default: int) -> int:
+    """读取非负整数环境变量；缺省、非法或负值时返回 ``default``。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return int(default)
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return int(default)
+    return val if val >= 0 else int(default)
+
+
 class CholmodAAtNormalEquationSolver:
     """正规方程稀疏正定求解器：中大规模优先使用多线程 MKL PARDISO，小规模或无 MKL 自动回退 CHOLMOD ``A A.T`` / SciPy。"""
 
-    # 无阻尼 SPD 分解失败预判：同一求解器上一次无阻尼分解失败后，至多连续预判该次数，之后强制真实重试一次
-    _UNDAMPED_FAIL_PREDICT_LIMIT = 4
+    # 无阻尼 SPD 分解失败预判：同一求解器上一次无阻尼分解失败后，至多连续预判该次数，之后强制真实重试一次。
+    # 预判仅以稀疏模式为键、不感知数值变化，可能误判（真实无阻尼分解本可成功）；故采用自修正：
+    # 同一求解器在同模式上发出预判后，若随后的真实无阻尼分解成功（误判被证实），即永久停止该求解器的预判。
+    # 可经环境变量 SE_UNDAMPED_FAIL_PREDICT_LIMIT 调整上限（0 表示完全关闭）。
+    _UNDAMPED_FAIL_PREDICT_LIMIT = _env_nonneg_int("SE_UNDAMPED_FAIL_PREDICT_LIMIT", 4)
 
     def __init__(
         self,
@@ -1910,6 +1926,7 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_fail_streak = 0
         self._undamped_spd_predict_count = 0
         self._undamped_spd_fail_key = None
+        self._undamped_spd_predict_disabled = False
 
     @staticmethod
     def _undamped_pattern_key(A_csc):
@@ -1924,13 +1941,39 @@ class CholmodAAtNormalEquationSolver:
         except Exception:
             return None
 
+    def _predict_undamped_failure(self, pattern_key) -> bool:
+        """判定本次同模式无阻尼分解是否直接按失败预判；命中时累加预判计数。
+
+        仅当：未被自修正停用、上限 > 0、存在同模式真实失败记录、且本轮预判次数未达上限。
+        """
+        if (
+            self._undamped_spd_predict_disabled
+            or pattern_key is None
+            or self._undamped_spd_fail_streak <= 0
+            or pattern_key != self._undamped_spd_fail_key
+            or self._undamped_spd_predict_count >= int(self._UNDAMPED_FAIL_PREDICT_LIMIT)
+        ):
+            return False
+        self._undamped_spd_predict_count += 1
+        return True
+
     def _record_undamped_spd_outcome(self, failed: bool, pattern_key=None) -> None:
-        """记录一次真实执行的无阻尼 SPD 分解结果，维护同模式连续失败计数并重置预判计数。"""
+        """记录一次真实执行的无阻尼 SPD 分解结果，维护同模式连续失败计数并重置预判计数。
+
+        自修正：若此前已对同一模式发出过预判，而本次真实分解成功，说明预判为误判，永久停用本求解器的预判。
+        """
         if failed and pattern_key is not None:
             same = pattern_key == self._undamped_spd_fail_key
             self._undamped_spd_fail_streak = (self._undamped_spd_fail_streak + 1) if same else 1
             self._undamped_spd_fail_key = pattern_key
         else:
+            if (
+                (not failed)
+                and pattern_key is not None
+                and self._undamped_spd_predict_count > 0
+                and pattern_key == self._undamped_spd_fail_key
+            ):
+                self._undamped_spd_predict_disabled = True
             self._undamped_spd_fail_streak = 0
             self._undamped_spd_fail_key = None
         self._undamped_spd_predict_count = 0
@@ -2235,18 +2278,11 @@ class CholmodAAtNormalEquationSolver:
         tried_spd_backend = False
         # 无阻尼 SPD 分解失败预判：同一求解器上一次真实无阻尼分解（PARDISO 与 CHOLMOD）均失败时，
         # 本次直接按失败处理：PARDISO 照常更新数值缓冲但跳过 phase=22（不释放句柄，免除随后的符号重分析），
-        # CHOLMOD 按非正定处理；连续预判达到上限后强制真实重试一次，以便矩阵恢复正定后及时回到无阻尼牛顿步
+        # CHOLMOD 按非正定处理；连续预判达到上限后强制真实重试一次，以便矩阵恢复正定后及时回到无阻尼牛顿步；
+        # 强制重试若成功即证实误判，本求解器随即永久停用预判（自修正）
         undamped_spd = float(damping) <= 0.0 and col_scale is None
         undamped_key = self._undamped_pattern_key(A_solve) if undamped_spd else None
-        predict_fail = bool(
-            undamped_spd
-            and self._undamped_spd_fail_streak > 0
-            and undamped_key is not None
-            and undamped_key == self._undamped_spd_fail_key
-            and self._undamped_spd_predict_count < self._UNDAMPED_FAIL_PREDICT_LIMIT
-        )
-        if predict_fail:
-            self._undamped_spd_predict_count += 1
+        predict_fail = bool(undamped_spd and self._predict_undamped_failure(undamped_key))
         if can_pardiso_scaled and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
             tried_spd_backend = True
             try:
@@ -2255,7 +2291,7 @@ class CholmodAAtNormalEquationSolver:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
                 if undamped_spd:
-                    self._record_undamped_spd_outcome(False)
+                    self._record_undamped_spd_outcome(False, undamped_key)
                 return sol, diag
             except (TypeError, AttributeError):
                 self._reset_pardiso()
@@ -2282,7 +2318,7 @@ class CholmodAAtNormalEquationSolver:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
                 if undamped_spd:
-                    self._record_undamped_spd_outcome(False)
+                    self._record_undamped_spd_outcome(False, undamped_key)
                 return sol, diag
             except (TypeError, AttributeError):
                 # 仅在接口不兼容时禁用 CHOLMOD；数值奇异/病态仅本次回退，避免后续健康矩阵永久退化到慢速 SuperLU
