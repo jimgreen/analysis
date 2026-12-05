@@ -18,8 +18,9 @@ import ctypes
 import os
 import platform
 import sys
+import threading
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.sparse import csc_matrix as SP_CSC_MATRIX
@@ -67,6 +68,7 @@ class _MKLVersion(ctypes.Structure):
 
 
 _MKL_PROBE_DONE = False
+_MKL_PROBE_LOCK = threading.Lock()
 _MKL_LIB = None
 _MKL_PARDISO_FN = None
 _MKL_INFO: dict = {
@@ -79,7 +81,7 @@ _MKL_INFO: dict = {
     "arch": "",
     "threads": 0,
 }
-_DLL_DIR_HANDLES: List[object] = []
+_DLL_DIR_HANDLES: Dict[str, object] = {}
 
 
 def get_linear_solver_preference() -> str:
@@ -96,7 +98,7 @@ def _detect_cpu_arch() -> str:
 
 def _is_x86_64_arch(arch: Optional[str] = None) -> bool:
     a = _detect_cpu_arch() if arch is None else str(arch).strip().lower()
-    return a in ("x86_64", "amd64", "x64", "i686", "x86")
+    return a in ("x86_64", "amd64", "x64")
 
 
 def _detect_cpu_vendor() -> str:
@@ -209,20 +211,30 @@ def _load_mkl_rt_library() -> Tuple[Optional[ctypes.CDLL], Optional[str]]:
     cand_dirs = _candidate_mkl_directories()
     # 先在已知目录按精确路径加载（避免依赖全局 PATH / LD_LIBRARY_PATH）
     for d in cand_dirs:
+        d_key = str(d)
         for name in lib_names:
             full_path = d / name
             if not full_path.is_file():
                 continue
+            added_handle = None
             try:
-                if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+                if sys.platform == "win32" and hasattr(os, "add_dll_directory") and d_key not in _DLL_DIR_HANDLES:
                     try:
-                        _DLL_DIR_HANDLES.append(os.add_dll_directory(str(d)))
+                        added_handle = os.add_dll_directory(d_key)
                     except Exception:
-                        pass
+                        added_handle = None
                 lib = ctypes.CDLL(str(full_path))
                 if hasattr(lib, "pardiso"):
+                    if added_handle is not None:
+                        _DLL_DIR_HANDLES[d_key] = added_handle
                     return lib, str(full_path)
             except Exception:
+                pass
+            if added_handle is not None:
+                try:
+                    added_handle.close()
+                except Exception:
+                    pass
                 continue
 
     # 再尝试系统默认动态库搜索路径
@@ -417,67 +429,70 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         }
     if _MKL_PROBE_DONE and not force_reprobe:
         return dict(_MKL_INFO)
+    with _MKL_PROBE_LOCK:
+        if _MKL_PROBE_DONE and not force_reprobe:
+            return dict(_MKL_INFO)
 
-    arch = _detect_cpu_arch()
-    vendor = _detect_cpu_vendor()
-    info = {
-        "available": False,
-        "reason": "unavailable",
-        "library_path": None,
-        "mkl_major": 0,
-        "mkl_minor": 0,
-        "cpu_vendor": vendor,
-        "arch": arch,
-        "threads": 0,
-    }
-    if not _is_x86_64_arch(arch):
-        info["reason"] = f"unsupported_arch:{arch}"
+        arch = _detect_cpu_arch()
+        vendor = _detect_cpu_vendor()
+        info = {
+            "available": False,
+            "reason": "unavailable",
+            "library_path": None,
+            "mkl_major": 0,
+            "mkl_minor": 0,
+            "cpu_vendor": vendor,
+            "arch": arch,
+            "threads": 0,
+        }
+        if not _is_x86_64_arch(arch):
+            info["reason"] = f"unsupported_arch:{arch}"
+            _MKL_INFO = info
+            _MKL_PROBE_DONE = True
+            return dict(info)
+
+        lib, lib_path = _load_mkl_rt_library()
+        if lib is None:
+            info["reason"] = "mkl_rt_not_found"
+            _MKL_INFO = info
+            _MKL_PROBE_DONE = True
+            return dict(info)
+
+        major, minor = _query_mkl_version(lib)
+        info["library_path"] = lib_path
+        info["mkl_major"] = major
+        info["mkl_minor"] = minor
+
+        allowed, reason = _should_allow_mkl_on_cpu(
+            arch=arch,
+            cpu_vendor=vendor,
+            mkl_major=major,
+            preference=pref,
+        )
+        if not allowed:
+            info["reason"] = reason
+            _MKL_INFO = info
+            _MKL_PROBE_DONE = True
+            return dict(info)
+
+        n_threads = _resolve_mkl_num_threads()
+        _configure_mkl_threads(lib, n_threads)
+        pardiso_fn = lib.pardiso
+        ok, smoke_reason = _smoke_test_pardiso(pardiso_fn)
+        if not ok:
+            info["reason"] = smoke_reason
+            _MKL_INFO = info
+            _MKL_PROBE_DONE = True
+            return dict(info)
+
+        info["available"] = True
+        info["reason"] = "ok"
+        info["threads"] = n_threads
+        _MKL_LIB = lib
+        _MKL_PARDISO_FN = pardiso_fn
         _MKL_INFO = info
         _MKL_PROBE_DONE = True
         return dict(info)
-
-    lib, lib_path = _load_mkl_rt_library()
-    if lib is None:
-        info["reason"] = "mkl_rt_not_found"
-        _MKL_INFO = info
-        _MKL_PROBE_DONE = True
-        return dict(info)
-
-    major, minor = _query_mkl_version(lib)
-    info["library_path"] = lib_path
-    info["mkl_major"] = major
-    info["mkl_minor"] = minor
-
-    allowed, reason = _should_allow_mkl_on_cpu(
-        arch=arch,
-        cpu_vendor=vendor,
-        mkl_major=major,
-        preference=pref,
-    )
-    if not allowed:
-        info["reason"] = reason
-        _MKL_INFO = info
-        _MKL_PROBE_DONE = True
-        return dict(info)
-
-    n_threads = _resolve_mkl_num_threads()
-    _configure_mkl_threads(lib, n_threads)
-    pardiso_fn = lib.pardiso
-    ok, smoke_reason = _smoke_test_pardiso(pardiso_fn)
-    if not ok:
-        info["reason"] = smoke_reason
-        _MKL_INFO = info
-        _MKL_PROBE_DONE = True
-        return dict(info)
-
-    info["available"] = True
-    info["reason"] = "ok"
-    info["threads"] = n_threads
-    _MKL_LIB = lib
-    _MKL_PARDISO_FN = pardiso_fn
-    _MKL_INFO = info
-    _MKL_PROBE_DONE = True
-    return dict(info)
 
 
 def is_mkl_pardiso_available() -> bool:
@@ -702,15 +717,19 @@ class MKLPardisoFactor:
         self._pardiso = _MKL_PARDISO_FN
         self._lib = _MKL_LIB
         self._n = int(n)
+        if self._n <= 0:
+            raise ValueError(f"MKLPardisoFactor requires positive matrix dimension n, got {self._n}")
         self._parallel_metis = bool(parallel_metis)
         self._ia = np.ascontiguousarray(ia, dtype=np.int32)
         self._ja = np.ascontiguousarray(ja, dtype=np.int32)
         self._upper_pattern = upper_pattern
         self._a: Optional[np.ndarray] = None
         self._a_owned: bool = False
+        self._base_diag: Optional[np.ndarray] = None
         self._pt = np.zeros(64, dtype=np.int64)
         self._iparm = np.zeros(64, dtype=np.int32)
         self._perm = np.zeros(self._n, dtype=np.int32)
+        self._perm_valid: bool = False
         self._maxfct = ctypes.c_int32(1)
         self._mnum = ctypes.c_int32(1)
         self._mtype = ctypes.c_int32(2)  # Real SPD
@@ -759,14 +778,33 @@ class MKLPardisoFactor:
         self._iparm[34] = 1  # 0-based CSR 索引
 
     def _run_symbolic_analysis(self) -> None:
-        """执行 phase=11 符号分析。"""
+        """执行 phase=11 符号分析；若已缓存有效置换则经 iparm[4]=1 跳过重复 METIS 重排。"""
         self._pt.fill(0)
         self._configure_iparm()
+        used_cached_perm = bool(self._perm_valid and self._perm.size == self._n)
+        self._iparm[4] = 1 if used_cached_perm else 2
         err = self._call_pardiso(11, 1, self._dummy, self._dummy, a_arr=self._dummy)
+        if err != 0 and used_cached_perm:
+            # 缓存置换重用失败时清空并回退常规 METIS 符号分析
+            try:
+                self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
+            except Exception:
+                pass
+            self._pt.fill(0)
+            self._configure_iparm()
+            self._iparm[4] = 2
+            self._perm_valid = False
+            err = self._call_pardiso(11, 1, self._dummy, self._dummy, a_arr=self._dummy)
         if err != 0:
+            try:
+                self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
+            except Exception:
+                pass
             self._closed = True
             self._pt_dirty = False
+            self._perm_valid = False
             raise RuntimeError(f"MKL PARDISO symbolic analysis failed with error={err}")
+        self._perm_valid = True
         self._pt_dirty = False
 
     def _release_dirty_pt(self) -> None:
@@ -830,6 +868,16 @@ class MKLPardisoFactor:
         self._a_owned = a_c is not a
         self._last_aat_operand = aat_operand
         self._last_damping = float(damping)
+        if self._diag_idx is not None:
+            if self._diag_idx.size > 0:
+                base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
+                if self._last_damping != 0.0:
+                    base_d -= self._last_damping
+                self._base_diag = base_d
+            else:
+                self._base_diag = np.empty(0, dtype=np.float64)
+        else:
+            self._base_diag = None
         self._cholmod_materialized = None
         err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=a_c)
         if err != 0:
@@ -842,16 +890,18 @@ class MKLPardisoFactor:
         return (not self._closed) and (self._a is not None) and (self._diag_idx is not None)
 
     def update_damping_and_factorize(self, new_damping: float, *, aat_operand=None) -> None:
-        """在同一 A_csc 矩阵下直接原位更新上三角对角元阻尼并重新执行 phase=22 分解。"""
+        """在同一 A_csc 矩阵下基于缓存无阻尼对角元原位更新阻尼并重新执行 phase=22 分解。"""
         if not self.can_update_damping_inplace():
             raise RuntimeError("MKLPardisoFactor cannot update damping in place")
         beta = float(new_damping)
-        delta = beta - self._last_damping
-        if delta != 0.0 and self._diag_idx.size > 0:
+        if beta != self._last_damping and self._diag_idx.size > 0:
             if not self._a_owned:
                 self._a = self._a.copy()
                 self._a_owned = True
-            self._a[self._diag_idx] += delta
+            if self._base_diag is not None and self._base_diag.size == self._diag_idx.size:
+                self._a[self._diag_idx] = self._base_diag + beta
+            else:
+                self._a[self._diag_idx] += (beta - self._last_damping)
         self._last_damping = beta
         if aat_operand is not None:
             self._last_aat_operand = aat_operand
@@ -864,8 +914,43 @@ class MKLPardisoFactor:
             raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
         self._factorized = True
 
+    def update_diagonal_damping_and_factorize(
+        self,
+        diag_damping: np.ndarray,
+        *,
+        aat_operand=None,
+    ) -> None:
+        """在同一 A_csc 矩阵下原位施加非均匀对角阻尼 ``diag(d_i)`` 并执行 phase=22 分解。"""
+        if not self.can_update_damping_inplace():
+            raise RuntimeError("MKLPardisoFactor cannot update diagonal damping in place")
+        d_vec = np.asarray(diag_damping, dtype=np.float64).ravel()
+        if d_vec.size != self._diag_idx.size:
+            raise ValueError(f"Expected diag_damping size {self._diag_idx.size}, got {d_vec.size}")
+        if self._diag_idx.size > 0:
+            if not self._a_owned:
+                self._a = self._a.copy()
+                self._a_owned = True
+            base_d = self._base_diag
+            if base_d is None or base_d.size != self._diag_idx.size:
+                base_d = self.unregularized_diagonal()
+            self._a[self._diag_idx] = base_d + d_vec
+        # 标记 _last_damping 为 NaN 表示当前处于非均匀对角阻尼状态，后续任何标量阻尼更新都将从 _base_diag 精确重写
+        self._last_damping = float("nan")
+        if aat_operand is not None:
+            self._last_aat_operand = aat_operand
+        self._cholmod_materialized = None
+        if self._pt_dirty:
+            self._run_symbolic_analysis()
+        err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)
+        if err != 0:
+            self._release_dirty_pt()
+            raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
+        self._factorized = True
+
     def unregularized_diagonal(self) -> Optional[np.ndarray]:
-        """O(n) 返回无阻尼正规方程对角元 diag(A·A^T)，避免稀疏矩阵逐元平方求和。"""
+        """O(n) 返回无阻尼正规方程对角元 diag(A·A^T)，避免稀疏矩阵逐元平方求和与反复加减漂移。"""
+        if self._base_diag is not None:
+            return self._base_diag.copy()
         if self._a is None or self._diag_idx is None:
             return None
         if self._diag_idx.size == 0:
@@ -1034,6 +1119,7 @@ class MKLPardisoFactor:
             self._closed = True
             self._pt_dirty = False
             self._factorized = False
+            self._base_diag = None
             self._cholmod_materialized = None
             self._cholmod_symbolic_factor = None
             self._cholmod_symbolic_ordering = None

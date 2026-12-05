@@ -93,8 +93,6 @@ from model.meas_type import (
     MEAS_TYPE_I_GEN,
     MEAS_TYPE_P_BALANCE,
     MEAS_TYPE_Q_BALANCE,
-    DEVICE_TYPE_NAMES,
-    MEAS_TYPE_NAMES,
 )
 from algorithm_parameters import (
     DEFAULT_SE_PARAMETER_FILE,
@@ -137,6 +135,7 @@ from secore.se_bdr_engine import (
     run_electric_identify_bad_data,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
+    remap_bad_items_for_sliced_result,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
     run_terminal_huber_fallback_stage,
@@ -159,6 +158,7 @@ from secore.se_math import (
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
+    clone_csr_data_shallow,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_robust_outlier_norm_floor,
@@ -225,10 +225,10 @@ from secore.se_array_plan import (
 )
 from secore.se_electric_base import (
     BaseElectricStateEstimator,
+    _PackedMeasurementKeyCache,
     print_bad_data as _print_bad_data,
     print_observability as _print_observability,
 )
-from secore.se_result import SEResult
 
 
 DEFAULT_CASE = model_file("ac", "ieee39.e")
@@ -385,59 +385,6 @@ def _measurement_type_code_lookup(kind_map) -> np.ndarray:
         stacklevel=2,
     )
     return _measurement_type_code_lookup_from_codes(())
-
-
-class _PackedMeasurementKeyCache:
-    """Set-like packed-key cache that avoids materializing Python ints until required."""
-
-    __slots__ = ("estimator", "_keys")
-
-    def __init__(self, estimator: "ACStateEstimator") -> None:
-        self.estimator = estimator
-        self._keys = None
-
-    def _key_array(self) -> np.ndarray:
-        return np.asarray(getattr(self.estimator, "_active_measurement_key_array_cache", ()), dtype=np.int64).reshape(-1)
-
-    def _materialize(self) -> set:
-        keys = self._keys
-        if keys is None:
-            keys = set(self._key_array().astype(object, copy=False))
-            self._keys = keys
-        return keys
-
-    def _update_materialized(self, key_array: np.ndarray) -> None:
-        if self._keys is not None:
-            self._keys.update(np.asarray(key_array, dtype=np.int64).astype(object, copy=False))
-
-    def extend_array(self, keys) -> None:
-        self.estimator._append_active_measurement_key_array_cache(keys)
-
-    def __contains__(self, key) -> bool:
-        keys = self._keys
-        if keys is not None:
-            return int(key) in keys
-        return int(key) in self.estimator._active_measurement_key_set_ref()
-
-    def __bool__(self) -> bool:
-        keys = self._keys
-        return bool(keys) if keys is not None else bool(self._key_array().size)
-
-    def __len__(self) -> int:
-        keys = self._keys
-        return len(keys) if keys is not None else int(self._key_array().size)
-
-    def __iter__(self):
-        return iter(self._materialize())
-
-    def __eq__(self, other) -> bool:
-        return self._materialize() == other
-
-    def add(self, key) -> None:
-        self.extend_array(np.asarray([int(key)], dtype=np.int64))
-
-    def update(self, keys) -> None:
-        self.extend_array(keys)
 
 
 class _PseudoMeasurementBuffer:
@@ -1508,85 +1455,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             self.active_measurements_are_vectorized = False
         self._prepared = True
         return self
-
-    def _record_profile_time(self, name: str, elapsed: float) -> None:
-        if self.profile_enabled:
-            self.profile_times[name] = self.profile_times.get(name, 0.0) + float(elapsed)
-
-    @staticmethod
-    def _write_sparse_triplet_file(
-        path: Path,
-        rows: np.ndarray,
-        cols: np.ndarray,
-        values: np.ndarray,
-        shape: Tuple[int, int],
-        label: str,
-    ) -> None:
-        rows = np.asarray(rows, dtype=np.int64)
-        cols = np.asarray(cols, dtype=np.int64)
-        values = np.asarray(values, dtype=np.float64)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write("# sparse_triplet row col value\n")
-            handle.write(f"# shape {int(shape[0])} {int(shape[1])} nnz {int(values.size)}\n")
-            handle.write(f"# matrix {label}\n")
-            if values.size == 0:
-                return
-            rows = rows + 1
-            cols = cols + 1
-            chunk_size = 200_000
-            for start in range(0, int(values.size), chunk_size):
-                end = min(start + chunk_size, int(values.size))
-                block = np.column_stack((rows[start:end], cols[start:end], values[start:end]))
-                np.savetxt(handle, block, fmt=("%d", "%d", "%.17e"))
-
-    @staticmethod
-    def _sparse_triplets_from_matrix(matrix) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int]]:
-        if issparse(matrix):
-            coo = matrix.tocoo(copy=False)
-            return coo.row, coo.col, coo.data, tuple(int(item) for item in matrix.shape)
-        arr = np.asarray(matrix, dtype=np.float64)
-        rows, cols = np.nonzero(arr)
-        return rows, cols, arr[rows, cols], tuple(int(item) for item in arr.shape)
-
-    @staticmethod
-    def _sparse_matrix_stores_lower_triangle(matrix) -> bool:
-        if not issparse(matrix) or matrix.shape[0] != matrix.shape[1]:
-            return False
-        csc = matrix if getattr(matrix, "format", None) == "csc" else matrix.tocsc()
-        counts = np.diff(csc.indptr).astype(np.int64, copy=False)
-        cols = np.repeat(np.arange(int(csc.shape[1]), dtype=np.int64), counts)
-        return bool(cols.size == 0 or np.all(csc.indices.astype(np.int64, copy=False) >= cols))
-
-    def _dump_iteration_matrices(self, iteration: int, H, weight: np.ndarray, gain) -> None:
-        dump_dir = self.matrix_dump_dir
-        if dump_dir is None:
-            return
-        dump_dir = Path(dump_dir)
-        rows, cols, values, shape = self._sparse_triplets_from_matrix(H)
-        self._write_sparse_triplet_file(dump_dir / f"j{int(iteration)}.txt", rows, cols, values, shape, "jacobian")
-
-        weight = np.asarray(weight, dtype=np.float64)
-        diag = np.arange(int(weight.size), dtype=np.int64)
-        self._write_sparse_triplet_file(
-            dump_dir / f"d{int(iteration)}.txt",
-            diag,
-            diag,
-            weight,
-            (int(weight.size), int(weight.size)),
-            "weight_diagonal",
-        )
-
-        info_matrix = full_normal_equation_from_lower(gain) if self._sparse_matrix_stores_lower_triangle(gain) else gain
-        rows, cols, values, shape = self._sparse_triplets_from_matrix(info_matrix)
-        self._write_sparse_triplet_file(
-            dump_dir / f"h{int(iteration)}.txt",
-            rows,
-            cols,
-            values,
-            shape,
-            "information_matrix",
-        )
 
     def _warn_required_runtime_missing(self, name: str, context: str) -> None:
         message = (
@@ -2678,40 +2546,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
         table = getattr(getattr(self, "measurements", None), "table", None)
         if table is not None and int(getattr(table, "idx", np.asarray([])).size) == int(device_pos.size):
             table.device_pos = device_pos
-
-    def materialize_measurements(
-        self,
-        measurements: Optional[object] = None,
-    ) -> MeasurementList:
-        """将数组型量测视图物化为 MeasurementList，供诊断与兼容接口使用（与 DC/Hybrid SE 接口一致）。"""
-        source = self.active_measurements if measurements is None else measurements
-        table = getattr(source, "table", None)
-        if table is None or int(table.idx.size) != len(source):
-            return MeasurementList(list(source), normalized=getattr(source, "normalized", False))
-        codes = np.asarray(table.device_type_code, dtype=np.int16)
-        positions = self._measurement_device_pos_array(table)
-        meas_codes = np.asarray(
-            getattr(table, "meas_type_code", np.zeros(table.idx.size, dtype=np.int16)),
-            dtype=np.int16,
-        )
-        name_arrays = self._measurement_name_arrays_by_type_code()
-        status = measurement_table_status_code(table)
-        rows = []
-        for row in range(int(table.idx.size)):
-            measurement = measurement_from_table_row(table, row)
-            type_code = int(codes[row])
-            meas_code = int(meas_codes[row]) if meas_codes.size == table.idx.size else 0
-            device_pos = int(positions[row]) if positions.size == table.idx.size else -1
-            measurement.device_type = DEVICE_TYPE_NAMES.get(type_code, measurement.device_type)
-            measurement.meas_type = MEAS_TYPE_NAMES.get(meas_code, measurement.meas_type)
-            names = np.asarray(name_arrays.get(type_code, ()), dtype=object)
-            if 0 <= device_pos < names.size:
-                measurement.device_name = str(names[device_pos])
-            if not measurement.name or measurement.name.startswith("m"):
-                prefix = "pseudo" if int(status[row]) == MEAS_STATUS_PSEUDO else "measurement"
-                measurement.name = f"{prefix}_{measurement.meas_type.lower()}_{measurement.device_name}"
-            rows.append(measurement)
-        return MeasurementList(rows, table=table, normalized=getattr(source, "normalized", False))
 
     def _measurement_device_pos_array(
         self,
@@ -5052,6 +4886,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
             measurement_count_before = len(self.measurements)
             base_table_before = _measurement_table_from_measurements(self.measurements)
             remaining = batch_limit
+            pending_batch_ac: Dict[str, list] = {
+                "names": [],
+                "device_types": [],
+                "device_names": [],
+                "meas_types": [],
+                "values": [],
+                "device_type_codes": [],
+                "meas_type_codes": [],
+                "device_positions": [],
+            }
             for state_idx, _score in observability.weak_states:
                 if added >= remaining:
                     break
@@ -5060,8 +4904,21 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     state_idx,
                     existing_keys,
                     remaining - added,
+                    pending_batch=pending_batch_ac,
                 )
                 added += added_count
+            if pending_batch_ac["names"]:
+                next_idx = self._append_pseudo_measurement_rows(
+                    next_idx - len(pending_batch_ac["names"]),
+                    pending_batch_ac["names"],
+                    pending_batch_ac["device_types"],
+                    pending_batch_ac["device_names"],
+                    pending_batch_ac["meas_types"],
+                    pending_batch_ac["values"],
+                    device_type_codes=pending_batch_ac["device_type_codes"],
+                    meas_type_codes=pending_batch_ac["meas_type_codes"],
+                    device_positions=pending_batch_ac["device_positions"],
+                )
             if added == 0:
                 added = self._add_weak_direction_observability_pseudo_measurements(observability, remaining)
                 refreshed = added > 0
@@ -5132,6 +4989,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     measurement_count_before = len(self.measurements)
                     base_table_before = _measurement_table_from_measurements(self.measurements)
                     added_anchor = 0
+                    pending_anchor_ac: Dict[str, list] = {
+                        "names": [],
+                        "device_types": [],
+                        "device_names": [],
+                        "meas_types": [],
+                        "values": [],
+                        "device_type_codes": [],
+                        "meas_type_codes": [],
+                        "device_positions": [],
+                    }
                     for state_idx in unanchored_v_cols:
                         if added_anchor >= budget:
                             break
@@ -5140,8 +5007,21 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             int(state_idx),
                             existing_keys,
                             budget - added_anchor,
+                            pending_batch=pending_anchor_ac,
                         )
                         added_anchor += cnt
+                    if pending_anchor_ac["names"]:
+                        next_idx = self._append_pseudo_measurement_rows(
+                            next_idx - len(pending_anchor_ac["names"]),
+                            pending_anchor_ac["names"],
+                            pending_anchor_ac["device_types"],
+                            pending_anchor_ac["device_names"],
+                            pending_anchor_ac["meas_types"],
+                            pending_anchor_ac["values"],
+                            device_type_codes=pending_anchor_ac["device_type_codes"],
+                            meas_type_codes=pending_anchor_ac["meas_type_codes"],
+                            device_positions=pending_anchor_ac["device_positions"],
+                        )
                     if added_anchor > 0:
                         total_added += added_anchor
                         current_table = _measurement_table_from_measurements(self.measurements)
@@ -5869,6 +5749,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         existing_keys: set,
         max_add_or_unused,
         max_add: Optional[int] = None,
+        pending_batch: Optional[Dict[str, list]] = None,
     ) -> Tuple[int, int]:
         """Translate a weak compact AC state into the smallest useful pseudo measurement."""
         if max_add is None:
@@ -5915,17 +5796,28 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 return next_idx, 0
             if key in existing_keys:
                 return next_idx, 0
-            new_idx = self._append_pseudo_measurement_rows(
-                next_idx,
-                [pseudo_name],
-                [device_type],
-                [device_name],
-                [meas_type],
-                [value],
-                device_type_codes=[target_device_type_code],
-                meas_type_codes=[target_meas_type_code],
-                device_positions=[target_device_pos],
-            )
+            if pending_batch is not None:
+                pending_batch["names"].append(pseudo_name)
+                pending_batch["device_types"].append(device_type)
+                pending_batch["device_names"].append(device_name)
+                pending_batch["meas_types"].append(meas_type)
+                pending_batch["values"].append(value)
+                pending_batch["device_type_codes"].append(target_device_type_code)
+                pending_batch["meas_type_codes"].append(target_meas_type_code)
+                pending_batch["device_positions"].append(target_device_pos)
+                new_idx = next_idx + 1
+            else:
+                new_idx = self._append_pseudo_measurement_rows(
+                    next_idx,
+                    [pseudo_name],
+                    [device_type],
+                    [device_name],
+                    [meas_type],
+                    [value],
+                    device_type_codes=[target_device_type_code],
+                    meas_type_codes=[target_meas_type_code],
+                    device_positions=[target_device_pos],
+                )
             existing_keys.add(key)
             added_total += 1
             return new_idx, 1
@@ -10637,13 +10529,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 and not external_H
                 and self._has_active_ac_current_measurements(measurement_plan_tables)
             ):
+                # 浅克隆原 H.data，避免固定模式 SparseJacobianBuilder 在探测未胜出时原地覆写原雅可比
+                H_orig_obs = clone_csr_data_shallow(H)
                 x_probe = self._perturbed_observability_probe_state(x)
                 H_probe = self.jacobian_sparse(x_probe, measurement_plan_tables)
                 probe_rank = sparse_structural_rank(H_probe) if issparse(H_probe) else 0
                 if probe_rank > structural_rank:
-                    H = H_probe
+                    H = clone_csr_data_shallow(H_probe)
                     cache_x = x_probe
                     structural_rank = probe_rank
+                else:
+                    H = H_orig_obs
             if structural_rank == self.n_state:
                 unanchored_angles = unanchored_angle_state_indices(H, self.angle_col[self.angle_col >= 0])
                 if not unanchored_angles:
@@ -10741,7 +10637,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if effective_n_meas < self.n_state:
             raise RuntimeError(f"Not enough valid measurements: {effective_n_meas} < {self.n_state}")
 
-        x = self.initial_state() if x0 is None else x0.copy()
+        x = self.initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
         if observability is None and not _defer_observability:
             start = time.perf_counter() if self.profile_enabled else None
             if (
@@ -15040,8 +14936,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=need_slice_finalize,
                     _weight_override=w_hb,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
@@ -15060,11 +14956,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 max_iter=int(self.max_iter),
                 huber_k=4.5,
                 objective_scale=0.5,
-                shared_aat_solver=shared_aat_solver,
-                shared_aat_plan=shared_aat_plan,
+                shared_aat_solver=None,
+                shared_aat_plan=None,
+                estimator=self,
             )
             if hb_ac_ok:
-                cur_factor = _extract_ac_factor(result)
+                cur_factor = None if bool(getattr(result, "_factor_deferred", False)) else _extract_ac_factor(result)
                 full_normalized_valid = False
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine，隔离 trial 求解器并拍快照防被拒试算污染共享句柄）
         z_meas_ac_ra = np.asarray(base_table.value, dtype=np.float64)
@@ -15121,11 +15018,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if not full_normalized_valid and result.converged:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
+        cached_bad_items_ac = (
+            remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)
+            if full_normalized_valid
+            else []
+        )
         self._last_bad_data_cache = (
-            (id(final_res), float(base_threshold), list(bad_items), final_norm)
+            (id(final_res), float(base_threshold), cached_bad_items_ac, final_norm)
             if full_normalized_valid
             else None
         )
+        populate_bad_data_device_names(cached_bad_items_ac, self.measurement_device_names)
         populate_bad_data_device_names(bad_items, self.measurement_device_names)
         populate_bad_data_device_names(removed, self.measurement_device_names)
         return final_res, removed

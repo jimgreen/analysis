@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+import weakref
 
 import numpy as np
 
@@ -19,6 +20,7 @@ from model.meas_model import (
 )
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
+    clone_csr_data_shallow,
     full_normal_equation_from_lower,
     is_sparse_matrix,
     solve_box_pinned_normal_equations,
@@ -33,9 +35,15 @@ class SolveFactorSnapshot:
     solver: Any = None
     factor: Any = None
     is_unscaled_undamped: bool = False
+    h_ref: Any = None
 
     def matches(self, H: Any, *, require_unscaled_undamped: bool = True) -> bool:
-        if H is None or int(self.h_id) != id(H):
+        if H is None:
+            return False
+        if self.h_ref is not None:
+            if self.h_ref() is not H:
+                return False
+        elif int(self.h_id) != id(H):
             return False
         if require_unscaled_undamped and not self.is_unscaled_undamped:
             return False
@@ -45,11 +53,6 @@ class SolveFactorSnapshot:
         if not self.matches(H, require_unscaled_undamped=require_unscaled_undamped):
             return None
         return self.factor
-
-    def get_solver(self, H: Any, *, require_unscaled_undamped: bool = True) -> Any:
-        if not self.matches(H, require_unscaled_undamped=require_unscaled_undamped):
-            return None
-        return self.solver
 
 
 def make_factor_snapshot(
@@ -62,11 +65,16 @@ def make_factor_snapshot(
     """构建强类型分解因子快照；若矩阵或因子为空则返回 ``None``。"""
     if H is None or factor is None:
         return None
+    try:
+        h_ref = weakref.ref(H)
+    except TypeError:
+        h_ref = None
     return SolveFactorSnapshot(
         h_id=id(H),
         solver=solver,
         factor=factor,
         is_unscaled_undamped=bool(is_unscaled_undamped),
+        h_ref=h_ref,
     )
 
 
@@ -192,7 +200,7 @@ def solve_aat_with_lm_guard(
         )
         undamped_spd_failed = not undamped_ok
     can_try_guard = (not check_solved_before_guard) or solved_ok or use_fast_lm_handoff
-    if can_try_guard and cur_damp == 0.0 and needs_lm_guard_fn(dx, strict_step=True):
+    if can_try_guard and cur_damp == 0.0 and ((not solved_ok) or needs_lm_guard_fn(dx, strict_step=True)):
         for beta_try in lm_guard_ladder:
             dx_lm, _ = aat_solver.solve(
                 solve_operand,
@@ -553,6 +561,10 @@ def finalize_electric_estimate_result(
     require_current_weights_for_snap: bool = False,
 ) -> EstimateResult:
     """电侧三路（AC / DC / Hybrid）统一的 EstimateResult 构建、诊断标志、因子缓存与快照写入核。"""
+    # 浅克隆 CSR.data，防止后续 SparseJacobianBuilder 固定模式原地刷新覆写本结果 H，
+    # 同时保证每份 EstimateResult.H 具有独立对象标识，杜绝跨轮次 id(H) 因子缓存撞键。
+    H_orig = H
+    H_out = clone_csr_data_shallow(H_orig)
     estimate_result = EstimateResult(
         converged=bool(converged),
         iterations=int(iteration),
@@ -562,7 +574,7 @@ def finalize_electric_estimate_result(
         x=x,
         z_est=z_est.copy(),
         residual=residual.copy(),
-        H=H,
+        H=H_out,
         gain=gain,
         measurements=measurements,
         observability=observability,
@@ -589,9 +601,14 @@ def finalize_electric_estimate_result(
     if cholmod_cache_key_by_h:
         cached_factor = cached_cholmod_factor_override
         lin_fac_cur = None
-        if H is not None and not factor_deferred and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
-            cf_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
-            if cf_entry is not None and cf_entry[0] == id(H):
+        cf_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
+        if H_orig is not None and cf_entry is not None and cf_entry[0] == id(H_orig):
+            # 将缓存键重绑定到独立浅克隆对象 H_out，确保外部以 id(result.H) 命中本轮因子且跨轮零撞键
+            estimator._last_estimate_cholmod_factor = (id(H_out), cf_entry[1])
+            if cached_factor is None:
+                cached_factor = cf_entry[1]
+        if H_orig is not None and not factor_deferred and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
+            if cf_entry is not None and cf_entry[0] == id(H_orig):
                 lin_fac_cur = cf_entry[1]
             elif aat_solver is not None and aat_solver.last_linear_factor is not None:
                 lin_fac_cur = aat_solver.last_linear_factor
@@ -638,7 +655,7 @@ def finalize_electric_estimate_result(
         )
 
     estimator._last_factor_snapshot = make_factor_snapshot(
-        H,
+        H_out,
         aat_solver,
         snap_fac,
         is_unscaled_undamped=snap_clean,

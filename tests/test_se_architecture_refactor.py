@@ -2573,6 +2573,281 @@ def test_phase_c_core_engine_unification_regressions() -> None:
     assert "_matches_sparse_jacobian_pattern(" in inspect.getsource(se_math.CholmodAAtNormalEquationPlan.matches)
 
 
+def test_phase_r5a_p0_bugfix_regressions() -> None:
+    """回归单测：覆盖 Phase R5-A 全部核心 P0 修复（CSR 浅克隆、切片行号逆映射、终轮 Huber 因子失效、缩行权检、PARDISO 零漂移阻尼与原生锁）。"""
+    import types
+    from scipy.sparse import csr_matrix
+    from model.meas_model import BadDataItem, EstimateResult, Measurement
+    from secore import mkl_pardiso, native_kernels, se_math, se_wls_solver
+
+    # 1) B1: clone_csr_data_shallow 仅拷贝 data、共享 indices/indptr；finalize_electric_estimate_result 保护 EstimateResult.H 不被覆写
+    H_orig = csr_matrix(np.array([[1.0, 2.0], [0.0, 3.0]], dtype=np.float64))
+    H_clone = se_math.clone_csr_data_shallow(H_orig)
+    assert H_clone is not H_orig
+    assert np.shares_memory(H_clone.indices, H_orig.indices)
+    assert np.shares_memory(H_clone.indptr, H_orig.indptr)
+    assert not np.shares_memory(H_clone.data, H_orig.data)
+    H_orig.data[:] = -999.0
+    assert np.allclose(H_clone.data, np.array([1.0, 2.0, 3.0]))
+
+    # 2) B2: remap_bad_items_for_sliced_result 精确逆映射未切片行号并剔除已删行
+    m0 = Measurement(1, "m0", "ACNode", "n0", "V", 100.0, True, 1.0)
+    m2 = Measurement(3, "m2", "ACNode", "n2", "V", 100.0, True, 1.0)
+    m4 = Measurement(5, "m4", "ACNode", "n4", "V", 100.0, True, 1.0)
+    items = [
+        BadDataItem(m0, 0.1, 4.0, 0.9, 1.0, row_pos=0),
+        BadDataItem(m2, 0.2, 5.0, 0.8, 1.0, row_pos=2),
+        BadDataItem(m4, 0.3, 6.0, 0.7, 1.0, row_pos=4),
+    ]
+    active_mask = np.array([True, False, False, True, True], dtype=bool)  # keep=[0, 3, 4] -> sliced=[0, 1, 2]
+    remapped = se_bdr_engine.remap_bad_items_for_sliced_result(items, active_mask, 5)
+    assert [it.row_pos for it in remapped] == [0, 2]
+    assert [it.measurement.name for it in remapped] == ["m0", "m4"]
+
+    # 3) B3: Hybrid 纯功率无压锚孤岛补盲不再访问不存在的 .nodes 且不用 return 提前绕过
+    src_hyb_iso = inspect.getsource(
+        hybrid_electric_se.HybridElectricEstimatorMixin._add_targeted_observability_pseudo_measurements
+    )
+    assert ".nodes[" not in src_hyb_iso
+    assert "measurement_device_names((DEVICE_TYPE_ACNode,))" in src_hyb_iso
+
+    # 4) B4: run_terminal_huber_fallback_stage 降权收敛后失效软权因子并置 _factor_deferred=True
+    dummy_est = types.SimpleNamespace(
+        _last_estimate_cholmod_factor=("old_h", "old_fac"),
+        _last_estimate_linear_factor=("old_r", "old_lin"),
+        _last_estimate_aat_runtime=("old_s", "old_p"),
+        _last_factor_snapshot="old_snap",
+    )
+    base_res = EstimateResult(
+        converged=False,
+        iterations=10,
+        objective=100.0,
+        max_correction=0.5,
+        residual_inf=10.0,
+        x=np.array([1.0, 1.0]),
+        z_est=np.array([1.0, 1.0, 1.0]),
+        residual=np.array([0.0, 0.0, 20.0]),
+        H=H_clone,
+        gain=H_clone,
+        measurements=[],
+        observability=None,
+    )
+    w_base = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    H_3x2 = csr_matrix(np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], dtype=np.float64))
+
+    def _fake_final(x_hb, w_hb):
+        r_out = EstimateResult(
+            converged=True,
+            iterations=2,
+            objective=1.0,
+            max_correction=1e-8,
+            residual_inf=0.1,
+            x=x_hb.copy(),
+            z_est=np.array([1.0, 1.0, 2.0]),
+            residual=np.array([0.0, 0.0, 18.0]),
+            H=H_3x2,
+            gain=H_3x2,
+            measurements=[],
+            observability=None,
+        )
+        dummy_est._last_estimate_cholmod_factor = ("soft_h", "soft_fac")
+        return r_out
+
+    def _eval_3(x, out_z):
+        out_z[0] = x[0]
+        out_z[1] = x[1]
+        out_z[2] = x[0] + x[1]
+        return out_z
+
+    ok_hb, hb_res = se_bdr_engine.run_terminal_huber_fallback_stage(
+        base_res,
+        seeds=[np.array([1.0, 1.0])],
+        evaluate_fn=_eval_3,
+        residual_fn=lambda ze, out_r: np.subtract(np.array([1.0, 1.0, 22.0]), ze, out=out_r),
+        jacobian_fn=lambda x: H_3x2,
+        estimate_final_fn=_fake_final,
+        eff_weights=w_base,
+        protected_mask=np.array([False, False, False]),
+        reweight_real_mask=np.array([True, True, True]),
+        v_cols=np.array([0, 1], dtype=np.intp),
+        a_cols=None,
+        v_min=0.5,
+        v_max=1.5,
+        max_iter=20,
+        huber_k=2.0,
+        objective_scale=0.5,
+        estimator=dummy_est,
+    )
+    assert ok_hb is True
+    assert bool(getattr(hb_res, "_factor_deferred", False)) is True
+    assert hb_res.gain is None
+    assert dummy_est._last_estimate_cholmod_factor is None
+    assert dummy_est._last_factor_snapshot is None
+
+    # 5) B6: MKLPardisoFactor._base_diag 零漂移校验（即便经大阻尼来回切换）
+    if mkl_pardiso.is_mkl_pardiso_available():
+        A_small = csr_matrix(np.array([[1e-10, 0.0], [0.0, 1.0]], dtype=np.float64)).tocsc()
+        ia, ja, a_vals, pat = mkl_pardiso.build_upper_csr_from_aat(A_small, damping=0.0)
+        fac = mkl_pardiso.MKLPardisoFactor(2, ia, ja, upper_pattern=pat)
+        try:
+            fac.factorize_inplace(a_vals, aat_operand=A_small, damping=0.0)
+            fac.update_damping_and_factorize(10.0)
+            fac.update_damping_and_factorize(0.0)
+            d_unreg = fac.unregularized_diagonal()
+            assert d_unreg is not None
+            assert abs(float(d_unreg[0]) - 1e-20) <= 1e-34
+        finally:
+            fac.close()
+
+    # 6) B7: run_fast_bdr_screen_stage 缩行模式校验非删行权重漂移（改权时必须拒绝错配增量传播）
+    assert "np.allclose(pw_arr[keep_prev_m], cw_arr" in inspect.getsource(se_bdr_engine.run_fast_bdr_screen_stage)
+
+    # 7) B8/B9/B10: 悬空属性清除、流体写回门控、原生初始化锁与统计接口
+    assert "self.multi_energy_measurements" not in inspect.getsource(
+        multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal
+    )
+    assert "_suppress_write_back_depth" in inspect.getsource(fluid_se.FluidStateEstimator.estimate)
+    assert hasattr(native_kernels, "_NATIVE_INIT_LOCK")
+    assert isinstance(native_kernels.get_native_fallback_stats(), dict)
+
+
+def test_phase_r5b_perf_and_p1_hardening_regressions() -> None:
+    """回归单测：覆盖 Phase R5-B 向量化 ALM、SolveFactorSnapshot 弱引用、非升序 positions、array-only 防护与 MKL 护栏。"""
+    import gc
+    from scipy.sparse import csr_matrix
+    from model.meas_model import Measurement, MeasurementTable
+    from secore import mkl_pardiso, se_array_plan, se_math, se_result, se_wls_solver
+
+    # 1) SolveFactorSnapshot 使用 weakref 防止 GC 后裸 id() ABA 错配
+    H_tmp = csr_matrix(np.eye(3, dtype=np.float64))
+    snap = se_wls_solver.make_factor_snapshot(H_tmp, "solver", "factor", is_unscaled_undamped=True)
+    assert snap is not None and snap.matches(H_tmp)
+    assert snap.h_ref is not None
+    del H_tmp
+    gc.collect()
+    H_new = csr_matrix(np.eye(3, dtype=np.float64))
+    assert not snap.matches(H_new)
+
+    # 2) compute_equilibrated_alm_weights 零拷贝全向量化结果严格等价且有限
+    H_alm = csr_matrix(
+        np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [1.0, -1.0, 1.0],
+                [0.0, 0.0, 0.5],
+            ],
+            dtype=np.float64,
+        )
+    )
+    w_base = np.array([100.0, 100.0, 1e6, 50.0], dtype=np.float64)
+    w_eq = se_math.compute_equilibrated_alm_weights(
+        H_alm, w_base, np.array([2], dtype=np.intp), state_scales=np.array([1.0, 2.0, 0.5])
+    )
+    assert w_eq.shape == w_base.shape and np.all(np.isfinite(w_eq))
+    assert w_eq[2] >= w_base[2]
+    assert np.allclose(w_eq[[0, 1, 3]], w_base[[0, 1, 3]])
+
+    # 3) mkl_pardiso 不放行 32 位 x86，且具备探测锁与非均匀对角阻尼方法
+    assert not mkl_pardiso._is_x86_64_arch("i686")
+    assert not mkl_pardiso._is_x86_64_arch("x86")
+    assert mkl_pardiso._is_x86_64_arch("amd64")
+    assert hasattr(mkl_pardiso, "_MKL_PROBE_LOCK")
+    assert hasattr(mkl_pardiso.MKLPardisoFactor, "update_diagonal_damping_and_factorize")
+
+    # 4) se_result._extract_table_columns_chunk 对非升序 positions 安全不越界
+    from model.meas_model import measurement_table_from_measurements
+
+    tbl = measurement_table_from_measurements(
+        [
+            Measurement(1, "m1", "ACNode", "n1", "V", 10.0, True, 1.0),
+            Measurement(2, "m2", "ACNode", "n2", "V", 10.0, True, 1.01),
+            Measurement(3, "m3", "ACNode", "n3", "V", 10.0, True, 1.02),
+        ]
+    )
+    cols = se_result._extract_table_columns_chunk(
+        tbl,
+        np.array([2, 0], dtype=np.intp),
+        estimated=np.array([1.0, 1.01, 1.02]),
+        residual=np.array([0.0, 0.0, 0.0]),
+        normalized=np.array([0.0, 0.0, 0.0]),
+    )
+    assert cols[0] == [3, 1]
+
+    # 5) se_array_plan.partition_measurements_by_code 在 array-only（空 device_type）未知 code 时不越界
+    tbl_ao = MeasurementTable(
+        idx=np.array([1], dtype=np.int64),
+        name=np.array([], dtype=object),
+        device_type=np.array([], dtype=object),
+        device_name=np.array([], dtype=object),
+        meas_type=np.array([], dtype=object),
+        weight=np.array([1.0], dtype=np.float64),
+        valid=np.array([True], dtype=bool),
+        value=np.array([1.0], dtype=np.float64),
+        angle_mask=np.array([False], dtype=bool),
+        device_type_code=np.array([999], dtype=np.int16),
+        meas_type_code=np.array([1], dtype=np.int16),
+        device_pos=np.array([0], dtype=np.int64),
+        status_code=np.array([0], dtype=np.int8),
+    )
+    from model.meas_model import TableBackedMeasurementList
+
+    parts = se_array_plan.partition_measurements_by_code(
+        TableBackedMeasurementList(tbl_ao),
+        {1: "ac"},
+        side_by_device_type={"ACNode": "ac"},
+        sides=("ac",),
+    )
+    assert parts.rows["ac"].size == 0
+
+    # 6) 关键性能修复锚点存在性验证
+    assert "_cached_pipe_flow_base" in inspect.getsource(fluid_se.FluidStateEstimator._pipe_flow_base)
+    assert "pending_batch" in inspect.getsource(ac_se.ACStateEstimator._append_targeted_observability_pseudo)
+    assert "sig_m = np.abs(df_dq) > 1.0e-14" not in inspect.getsource(
+        fluid_se.FluidStateEstimator._jac_thermal_balance_plan
+    )
+
+
+def test_phase_r5c_deadcode_cleanup_and_base_consolidation_regressions() -> None:
+    """回归单测：覆盖 Phase R5-C 死代码清零、重复导入清理与三路电侧基类上提验证。"""
+    from secore import hybrid_se, se_electric_base, se_math
+
+    # 1) _PackedMeasurementKeyCache 由 AC / DC 统一从 se_electric_base 导入
+    assert ac_se._PackedMeasurementKeyCache is se_electric_base._PackedMeasurementKeyCache
+    assert dc_se._PackedMeasurementKeyCache is se_electric_base._PackedMeasurementKeyCache
+
+    # 2) 矩阵落盘、耗时统计与 materialize_measurements 全部由基类统一承载
+    for m_name in (
+        "_record_profile_time",
+        "_write_sparse_triplet_file",
+        "_sparse_triplets_from_matrix",
+        "_sparse_matrix_stores_lower_triangle",
+        "_dump_iteration_matrices",
+        "materialize_measurements",
+    ):
+        assert getattr(ac_se.ACStateEstimator, m_name) is getattr(
+            se_electric_base.BaseElectricStateEstimator, m_name
+        )
+        assert getattr(dc_se.DCStateEstimator, m_name) is getattr(
+            se_electric_base.BaseElectricStateEstimator, m_name
+        )
+    assert (
+        hybrid_electric_se.HybridElectricEstimatorMixin.materialize_measurements
+        is se_electric_base.BaseElectricStateEstimator.materialize_measurements
+    )
+
+    # 3) 已清理的死方法/死常量不再存在
+    assert not hasattr(se_math.CholmodAAtNormalEquationSolver, "solve_from_plan")
+    assert not hasattr(multi_energy_se.MultiEnergyEstimatorMixin, "_run_fluid_estimators")
+    assert not hasattr(hybrid_electric_se.HybridElectricEstimatorMixin, "_append_targeted_observability_pseudo")
+    assert not hasattr(hybrid_electric_se.HybridElectricEstimatorMixin, "_targeted_side_specs_for_state")
+    assert not hasattr(dc_se.DCStateEstimator, "_merge_active_plan_dict")
+    assert not hasattr(hybrid_se.HybridStateEstimator, "_AC_MEASUREMENT_DEVICE_TYPES")
+
+
+
+
+
 
 
 

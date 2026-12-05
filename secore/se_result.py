@@ -65,7 +65,7 @@ def _extract_table_columns_chunk(
     """按批抽取测量结果表各列 Python 列表，供行物化、to_dicts 与 E 文本导出共享。"""
     device_pos = getattr(table, "device_pos", None)
     meas_codes = getattr(table, "meas_type_code", None)
-    max_pos = int(positions[-1])
+    max_pos = int(positions.max()) if positions.size else -1
 
     def text_column(values, fallback):
         if values.size > max_pos:
@@ -715,7 +715,7 @@ class SEResult:
             for start in range(0, n_rows, 16384):
                 pos_chunk = positions_all[start : start + 16384]
                 chunk_len = int(pos_chunk.size)
-                max_pos = int(pos_chunk[-1])
+                max_pos = int(pos_chunk.max()) if chunk_len else -1
 
                 ids = tbl.idx[pos_chunk].astype(np.int64, copy=False).tolist()
                 if dev_type_empty and dev_codes_all is not None and len(dev_codes_all) > max_pos:
@@ -1185,7 +1185,8 @@ def _measurement_rows_from_table(
     meas_codes = getattr(table, "meas_type_code", None)
 
     def text_column(values, positions, fallback):
-        if values.size > int(positions[-1]):
+        max_p = int(positions.max()) if positions.size else -1
+        if values.size > max_p:
             selected = values[positions]
             # Object/string arrays retain the same string conversion after
             # tolist; numerical metadata keeps NumPy scalar formatting.
@@ -1195,7 +1196,8 @@ def _measurement_rows_from_table(
         return [str(values[p]) if p < values.size else fallback(int(p)) for p in positions]
 
     def coded_text(values, codes, positions, names):
-        if values.size == 0 and codes is not None and len(codes) > int(positions[-1]):
+        max_p = int(positions.max()) if positions.size else -1
+        if values.size == 0 and codes is not None and len(codes) > max_p:
             lookup = names.get
             return [lookup(code, "") for code in codes[positions].tolist()]
         return text_column(values, positions, lambda p: names.get(int(codes[p]), "") if codes is not None and len(codes) > p else "")
@@ -1204,7 +1206,8 @@ def _measurement_rows_from_table(
         if values is None:
             return [None] * len(positions)
         values = np.asarray(values, dtype=np.float64)
-        if values.size > int(positions[-1]):
+        max_p = int(positions.max()) if positions.size else -1
+        if values.size > max_p:
             return values[positions].tolist()
         return [float(values[p]) if p < len(values) else None for p in positions]
 
@@ -1214,11 +1217,12 @@ def _measurement_rows_from_table(
     rows_out = []
     for start in range(0, rows.size, 8192):
         positions = rows[start:start + 8192]
+        max_p_chunk = int(positions.max()) if positions.size else -1
         ids = table.idx[positions].astype(np.int64).tolist()
         names = ([f"m{idx}" for idx in ids] if table.name.size == 0 else
                  text_column(table.name, positions, lambda p: f"m{int(table.idx[p])}"))
         device_types = coded_text(table.device_type, table.device_type_code, positions, DEVICE_TYPE_NAMES)
-        if table.device_name.size == 0 and device_pos is not None and len(device_pos) > int(positions[-1]):
+        if table.device_name.size == 0 and device_pos is not None and len(device_pos) > max_p_chunk:
             device_names = [f"pos:{pos}" if pos >= 0 else "" for pos in device_pos[positions].tolist()]
         else:
             device_names = text_column(table.device_name, positions, missing_device_name)
@@ -1344,9 +1348,9 @@ def build_seresult_full_from_table(
         elif getattr(item, "measurement", None) is not None:
             se_result.bad_data.append_bad_data_item(item)
 
-    # 直接复用上面已计算的掩码计数，避免重复扫描整张量测表
+    # 直接复用上面已计算的实际 normal_rows 计数，避免外部伪量测或已删坏数据被双重扣除
     bad_count = len(bad_items)
-    normal_count = max(0, n_active - pseudo_count - bad_count)
+    normal_count = int(normal_rows.size)
     obs = result.observability
     se_result.statistics = SEResult.StatisticsTable(
         converged=bool(result.converged),

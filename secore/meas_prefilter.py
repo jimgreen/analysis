@@ -1546,7 +1546,7 @@ def build_ac_device_limits_lookup(
         if not bus_lim or rows.size == 0:
             return None, None
         arr = ppc.get(table_key)
-        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0:
+        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
             return None, None
         ok = (rows >= 0) & (rows < arr.shape[0])
         if not np.any(ok):
@@ -1704,7 +1704,7 @@ def build_dc_device_limits_lookup(
         if not bus_lim or rows.size == 0:
             return None, None
         arr = ppc.get(table_key)
-        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0:
+        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
             return None, None
         ok = (rows >= 0) & (rows < arr.shape[0])
         if not np.any(ok):

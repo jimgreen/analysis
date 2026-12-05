@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import sys
-import warnings
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.sparse import (
@@ -28,7 +27,6 @@ from algorithm_parameters import (
     resolve_bad_data_limits,
     resolve_severe_bad_data_burst_caps,
 )
-from paths import measurement_file, model_file
 from model.multi_energy_model import (
     electric_heat_balance_residual,
     gas_electric_balance_residual,
@@ -67,7 +65,6 @@ from model.meas_type import (
 )
 from model.meas_model import (
     BadDataItem,
-    DEVICE_TYPE_CODES,
     EstimateResult,
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
@@ -149,13 +146,6 @@ from secore.se_result import (
     normalize_seresult_result_mode,
 )
 from secore.state_metadata import state_meta_at
-
-
-DEFAULT_CASE = model_file("hybrid", "qinling.e")
-DEFAULT_MEAS = measurement_file("hybrid", "qinling.meas")
-
-
-
 from secore.hybrid_electric_se import _measurement_table_from_measurements
 
 @dataclass
@@ -265,7 +255,6 @@ class MultiEnergyEstimatorMixin:
                 for row in range(int(source_table.idx.size))
             ]
         else:
-            from model.meas_array_model import TableBackedMeasurementList
             src_dt_arr = np.asarray(source_table.device_type_code, dtype=np.int16)
         for name, network in self.multi_energy.fluid_networks.items():
             prefix = network.prefix
@@ -960,11 +949,14 @@ class MultiEnergyEstimatorMixin:
                         dependent_setpoint = float(np.clip(raw_dep_t, -40.0, 260.0))
                     thermal_gap = dependent_setpoint - t_return
                 else:
+                    denom_h = p_scale_h * float(coefficient or 0.0)
                     dependent_setpoint = (
                         source_flow
                         * item.heat_capacity
                         * (item.supply_temperature_set - t_return)
-                        / (p_scale_h * coefficient)
+                        / denom_h
+                        if abs(denom_h) > 1.0e-12
+                        else src_sp_h
                     )
                     thermal_gap = item.supply_temperature_set - t_return
                 normalization = max(
@@ -5279,10 +5271,14 @@ class MultiEnergyEstimatorMixin:
                             final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
         res._alm_skipped = False
         if did_p:
+            mask_changed_me = False
             for fk_fp, fest_fp in self.fluid_estimators.items():
                 sl_fp = self.fluid_state_slices.get(fk_fp)
                 if sl_fp is not None and fest_fp._mixed_active():
-                    fest_fp._freeze_pipe_law_restore_mask(x_p[sl_fp], preserve_existing=False)
+                    if fest_fp._freeze_pipe_law_restore_mask(x_p[sl_fp], preserve_existing=False):
+                        mask_changed_me = True
+            if mask_changed_me:
+                ze_p, r_p = _eval_fn(x_p)
             res.x = x_p
             res.z_est = ze_p
             res.residual = r_p
@@ -6198,14 +6194,17 @@ class MultiEnergyEstimatorMixin:
         orig_me_z = np.asarray(self._multi_energy_z, dtype=np.float64).copy()
         me_mt_arr = np.asarray(self._multi_energy_measurement_table.meas_type_code, dtype=np.int16)
 
-        def _warm_start_is_healthy(state_vec: Optional[np.ndarray]) -> bool:
-            if state_vec is None or not state_vec.size or not np.all(np.isfinite(state_vec)):
-                return False
-            if v_cols_me.size:
-                vp = state_vec[v_cols_me]
-                if float(vp.min()) < 0.5 or float(vp.max()) > 1.5:
-                    return False
-            return True
+        def _snapshot_me_fluid_states() -> Dict[str, Any]:
+            return {
+                _fk_s: _fest_s.snapshot_runtime_state()
+                for _fk_s, _fest_s in self.fluid_estimators.items()
+            }
+
+        def _restore_me_fluid_states(snap: Dict[str, Any]) -> None:
+            for _fk_s, state_s in snap.items():
+                _fest_s = self.fluid_estimators.get(_fk_s)
+                if _fest_s is not None:
+                    _fest_s.restore_runtime_state(state_s)
 
         def _try_me_boundary_node_rescue() -> bool:
             """多能耦合贴墙节点自救：对拉死电压至上/下界的极端离群真实 V 测点安全降权至 1e-4 并平启动重估。"""
@@ -6264,6 +6263,7 @@ class MultiEnergyEstimatorMixin:
                         downweighted = True
             if not downweighted:
                 return False
+            snap_rescue_fl = _snapshot_me_fluid_states()
             rescue_res = self._estimate_multi_energy(
                 x0=None,
                 measurement_rows=rows,
@@ -6288,6 +6288,7 @@ class MultiEnergyEstimatorMixin:
             for g_i, (orig_w_r, orig_z_r) in saved_rescue_rows.items():
                 self._multi_energy_weight[g_i] = orig_w_r
                 self._multi_energy_z[g_i] = orig_z_r
+            _restore_me_fluid_states(snap_rescue_fl)
             return False
 
         me_status_arr = measurement_table_status_code(self._multi_energy_measurement_table)
@@ -6469,6 +6470,7 @@ class MultiEnergyEstimatorMixin:
                     self._multi_energy_weight[gr] = nw
             x0_c, san_c = _sanitize_me_warm_start(result.x)
             cap_c = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
+            snap_cert_fl = _snapshot_me_fluid_states()
             res_c = self._estimate_multi_energy(
                 x0=x0_c,
                 measurement_rows=rows,
@@ -6508,6 +6510,7 @@ class MultiEnergyEstimatorMixin:
                 me_is_pseudo[gr] = old_p
             del removed[n_removed_before_c:]
             del removed_global_rows[n_removed_before_c:]
+            _restore_me_fluid_states(snap_cert_fl)
             return False
 
         me_micro_stall_streak = 0
@@ -6596,7 +6599,16 @@ class MultiEnergyEstimatorMixin:
                                 measurement=(
                                     measurement_from_table_row(tbl_me_fs, int(rows[lp_int]))
                                     if (tbl_me_fs is not None and int(rows[lp_int]) < int(tbl_me_fs.idx.size))
-                                    else self.multi_energy_measurements[int(rows[lp_int])]
+                                    else Measurement(
+                                        int(rows[lp_int]),
+                                        f"me_row_{int(rows[lp_int])}",
+                                        "",
+                                        "",
+                                        "",
+                                        float(self._multi_energy_weight[int(rows[lp_int])]),
+                                        True,
+                                        float(self._multi_energy_z[int(rows[lp_int])]),
+                                    )
                                 ),
                                 residual=float(result.residual[lp_int]),
                                 normalized_residual=rn_v,
@@ -6859,6 +6871,7 @@ class MultiEnergyEstimatorMixin:
                         self._multi_energy_weight[gr_r] = nw_r
                     warm_re_x0, warm_re_san = _sanitize_me_warm_start(result.x)
                     re_me_cap = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
+                    snap_re_fl = _snapshot_me_fluid_states()
                     re_me_res = self._estimate_multi_energy(
                         x0=warm_re_x0,
                         measurement_rows=rows,
@@ -6892,6 +6905,7 @@ class MultiEnergyEstimatorMixin:
                         return True
                     for gr_r, old_w_r in prev_g_w.items():
                         self._multi_energy_weight[gr_r] = old_w_r
+                    _restore_me_fluid_states(snap_re_fl)
                     return False
 
                 if result.H is not None and col_degrees is not None and cand_locals:
@@ -7095,7 +7109,10 @@ class MultiEnergyEstimatorMixin:
                     me_batches.append([orig_me_locals[0]])
 
                 accepted_trial = False
+                snap_me_batch_fl = _snapshot_me_fluid_states()
                 for me_b_idx, cur_me_locals in enumerate(me_batches):
+                    if me_b_idx > 0:
+                        _restore_me_fluid_states(snap_me_batch_fl)
                     trial_locals = cur_me_locals
                     drop_mask = np.ones(rows.size, dtype=bool)
                     drop_mask[trial_locals] = False
@@ -7314,6 +7331,7 @@ class MultiEnergyEstimatorMixin:
                         continue
 
                 if not accepted_trial:
+                    _restore_me_fluid_states(snap_me_batch_fl)
                     blocked_global_rows.add(int(rows[orig_me_locals[0]]))
                     consecutive_me_rejected += 1
                     if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
@@ -7437,6 +7455,12 @@ class MultiEnergyEstimatorMixin:
                                 sec_me_fin.objective = float(
                                     self._weighted_objective(saved_rows_w, sec_me_fin.residual)
                                 )
+                            # 割线降权结果对应的 gain/因子与原始权重口径不一致，禁止下游与原始权重混算杠杆率
+                            sec_me_fin.gain = None
+                            sec_me_fin._factor_deferred = True
+                            self._last_estimate_cholmod_factor = None
+                            self._last_estimate_linear_factor = None
+                            self._last_factor_snapshot = None
                             if sec_me_fin.converged:
                                 out_res_me = sec_me_fin
                                 break
@@ -7449,16 +7473,10 @@ class MultiEnergyEstimatorMixin:
                     return out_res_me
 
                 def _snapshot_fluid_masks():
-                    return {
-                        _fk_s: _fest_s.snapshot_runtime_state()
-                        for _fk_s, _fest_s in self.fluid_estimators.items()
-                    }
+                    return _snapshot_me_fluid_states()
 
                 def _restore_fluid_masks(snap) -> None:
-                    for _fk_s, state_s in snap.items():
-                        _fest_s = self.fluid_estimators.get(_fk_s)
-                        if _fest_s is not None:
-                            _fest_s.restore_runtime_state(state_s)
+                    _restore_me_fluid_states(snap)
 
                 if not alm_me_res.converged:
                     alm_me_res = _try_me_secant_convexification(alm_me_res)
@@ -7508,6 +7526,12 @@ class MultiEnergyEstimatorMixin:
                             hub_me_fin.objective = float(
                                 self._weighted_objective(self._multi_energy_weight[rows], hub_me_fin.residual)
                             )
+                            # Huber IRLS 衰减权构造的 gain/因子与原始权重口径不一致，强制失效防杠杆失真
+                            hub_me_fin.gain = None
+                            hub_me_fin._factor_deferred = True
+                            self._last_estimate_cholmod_factor = None
+                            self._last_estimate_linear_factor = None
+                            self._last_factor_snapshot = None
                             alm_me_res = hub_me_fin
                             break
                 if not alm_me_res.converged:
@@ -7609,25 +7633,6 @@ class MultiEnergyEstimatorMixin:
 
         populate_bad_data_device_names(removed, self.measurement_device_names)
         return result, removed
-
-
-    def _run_fluid_estimators(self) -> None:
-        self.fluid_se_rc = {}
-        self.fluid_se_errors = {}
-        for name, estimator in self.fluid_estimators.items():
-            try:
-                rc = int(estimator.run())
-            except (RuntimeError, ValueError, ArithmeticError) as exc:
-                rc = 1
-                self.fluid_se_errors[name] = str(exc)
-            self.fluid_se_rc[name] = rc
-            if rc != 0 and name not in self.fluid_se_errors:
-                result = getattr(estimator, "result", None)
-                self.fluid_se_errors[name] = (
-                    "fluid state estimation did not converge"
-                    if result is None
-                    else f"fluid state estimation residual={float(result.residual_inf):.6e}"
-                )
 
     def _build_multi_energy_coupling_results(self) -> List[object]:
         plan_by_key = {

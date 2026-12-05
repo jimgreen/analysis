@@ -9,13 +9,35 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+import threading
+from typing import Dict, Optional
 
 import numpy as np
 
 _NATIVE_MOD = None
 _NATIVE_READY = False
 _NATIVE_INIT_DONE = False
+_NATIVE_INIT_LOCK = threading.Lock()
+_NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
+_NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
+
+
+def _record_native_fallback(kernel_name: str, exc: Optional[BaseException] = None) -> None:
+    """记录原生微内核回退至纯 Python 路径的次数与最近异常信息，避免问题被完全静默掩盖。"""
+    _NATIVE_FALLBACK_COUNTS[kernel_name] = int(_NATIVE_FALLBACK_COUNTS.get(kernel_name, 0)) + 1
+    if exc is not None:
+        _NATIVE_FALLBACK_LAST_ERROR[kernel_name] = f"{type(exc).__name__}: {exc}"
+
+
+def get_native_fallback_stats() -> Dict[str, Dict[str, object]]:
+    """返回各原生微内核的回退计数与最近一次错误摘要，供诊断和回归断言使用。"""
+    return {
+        name: {
+            "count": int(cnt),
+            "last_error": _NATIVE_FALLBACK_LAST_ERROR.get(name, ""),
+        }
+        for name, cnt in _NATIVE_FALLBACK_COUNTS.items()
+    }
 
 
 def get_native_kernels_preference() -> str:
@@ -33,24 +55,32 @@ def _init_native_module() -> bool:
     global _NATIVE_MOD, _NATIVE_READY, _NATIVE_INIT_DONE
     if _NATIVE_INIT_DONE:
         return _NATIVE_READY
-    _NATIVE_INIT_DONE = True
-    try:
-        from scipy.linalg import cython_blas as cb
-        from scipy.linalg import cython_lapack as cl
+    with _NATIVE_INIT_LOCK:
+        if _NATIVE_INIT_DONE:
+            return _NATIVE_READY
+        try:
+            from scipy.linalg import cython_blas as cb
+            from scipy.linalg import cython_lapack as cl
 
-        from . import _native as native_mod
+            from . import _native as native_mod
 
-        cap_dgemm = cb.__pyx_capi__["dgemm"]
-        cap_dsyrk = cb.__pyx_capi__["dsyrk"]
-        cap_dtrsm = cb.__pyx_capi__["dtrsm"]
-        cap_dtrtri = cl.__pyx_capi__["dtrtri"]
-        ok = bool(native_mod.register_blas_capsules(cap_dgemm, cap_dsyrk, cap_dtrsm, cap_dtrtri))
-        if ok:
-            _NATIVE_MOD = native_mod
-            _NATIVE_READY = True
-    except Exception:
-        _NATIVE_MOD = None
-        _NATIVE_READY = False
+            cap_dgemm = cb.__pyx_capi__["dgemm"]
+            cap_dsyrk = cb.__pyx_capi__["dsyrk"]
+            cap_dtrsm = cb.__pyx_capi__["dtrsm"]
+            cap_dtrtri = cl.__pyx_capi__["dtrtri"]
+            ok = bool(native_mod.register_blas_capsules(cap_dgemm, cap_dsyrk, cap_dtrsm, cap_dtrtri))
+            if ok:
+                _NATIVE_MOD = native_mod
+                _NATIVE_READY = True
+            else:
+                _NATIVE_MOD = None
+                _NATIVE_READY = False
+        except Exception as exc:
+            _NATIVE_MOD = None
+            _NATIVE_READY = False
+            _record_native_fallback("_init_native_module", exc)
+        finally:
+            _NATIVE_INIT_DONE = True
     return _NATIVE_READY
 
 
@@ -73,9 +103,11 @@ def supernodal_selected_inverse_native(L_csc) -> Optional[np.ndarray]:
         zdata = np.empty_like(ldata)
         ok = bool(_NATIVE_MOD.supernodal_selected_inverse(n, indptr, indices, ldata, zdata))
         if not ok or not np.all(np.isfinite(zdata)):
+            _record_native_fallback("supernodal_selected_inverse")
             return None
         return zdata
-    except Exception:
+    except Exception as exc:
+        _record_native_fallback("supernodal_selected_inverse", exc)
         return None
 
 

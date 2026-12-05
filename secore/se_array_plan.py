@@ -608,7 +608,7 @@ def partition_measurements_by_code(
             row_chunks[side].append(code_row_array)
             code_row_chunks[side].setdefault(int(code), []).append(code_row_array)
             continue
-        if not fallback:
+        if not fallback or int(table.device_type.size) != int(table.idx.size):
             continue
         device_types = np.asarray(table.device_type, dtype=object)[code_row_array]
         for device_type in np.unique(device_types):
@@ -702,7 +702,7 @@ def extend_measurement_partitions(
     side_additions: Dict[str, list] = {side: [] for side in sides}
     for local_row, code in enumerate(np.asarray(additions_table.device_type_code, dtype=np.int16)):
         side = side_by_device_type_code.get(int(code))
-        if side is None and fallback:
+        if side is None and fallback and int(additions_table.device_type.size) > local_row:
             side = fallback.get(str(additions_table.device_type[local_row]))
         if side in rows:
             rows[side].append(offset + local_row)

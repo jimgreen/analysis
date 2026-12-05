@@ -6,18 +6,23 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple
 import time
 
 import numpy as np
 
 from model.meas_model import (
+    DEVICE_TYPE_NAMES,
     MEAS_STATUS_PSEUDO,
+    MEAS_TYPE_NAMES,
     BadDataItem,
     EstimateResult,
+    MeasurementList,
     MeasurementTable,
     MeasurementTableView,
     ObservabilityResult,
+    measurement_from_table_row,
     measurement_table_bad_data_protected_mask,
     measurement_table_status_code,
     populate_bad_data_device_names,
@@ -26,6 +31,7 @@ from secore.se_array_plan import measurement_table_take
 from secore.se_math import (
     LowerNormalEquationCscPlan,
     cholmod_lower_csc_available,
+    full_normal_equation_from_lower,
     is_sparse_matrix,
     observability_weak_direction,
 )
@@ -66,10 +72,191 @@ def print_bad_data(items: Sequence[BadDataItem], normalized: np.ndarray, thresho
         )
 
 
+class _PackedMeasurementKeyCache:
+    """基于 int64 打包键数组的集合兼容缓存（供 AC / DC 电侧估计器共用），避免过早物化 Python int 集合。"""
+
+    __slots__ = ("estimator", "_keys")
+
+    def __init__(self, estimator: Any) -> None:
+        self.estimator = estimator
+        self._keys = None
+
+    def _key_array(self) -> np.ndarray:
+        return np.asarray(getattr(self.estimator, "_active_measurement_key_array_cache", ()), dtype=np.int64).reshape(-1)
+
+    def _materialize(self) -> set:
+        keys = self._keys
+        if keys is None:
+            keys = set(self._key_array().astype(object, copy=False))
+            self._keys = keys
+        return keys
+
+    def _update_materialized(self, key_array: np.ndarray) -> None:
+        if self._keys is not None:
+            self._keys.update(np.asarray(key_array, dtype=np.int64).astype(object, copy=False))
+
+    def extend_array(self, keys) -> None:
+        self.estimator._append_active_measurement_key_array_cache(keys)
+
+    def __contains__(self, key) -> bool:
+        keys = self._keys
+        if keys is not None:
+            return int(key) in keys
+        return int(key) in self.estimator._active_measurement_key_set_ref()
+
+    def __bool__(self) -> bool:
+        keys = self._keys
+        return bool(keys) if keys is not None else bool(self._key_array().size)
+
+    def __len__(self) -> int:
+        keys = self._keys
+        return len(keys) if keys is not None else int(self._key_array().size)
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __eq__(self, other) -> bool:
+        return self._materialize() == other
+
+    def add(self, key) -> None:
+        self.extend_array(np.asarray([int(key)], dtype=np.int64))
+
+    def update(self, keys) -> None:
+        self.extend_array(keys)
+
+
 class BaseElectricStateEstimator:
     """AC / DC / Hybrid 电侧状态估计器公共生命周期基类。"""
 
     _bdr_enable_scale_memory: bool = True
+
+    def _record_profile_time(self, name: str, elapsed: float) -> None:
+        if self.profile_enabled:
+            self.profile_times[name] = self.profile_times.get(name, 0.0) + float(elapsed)
+
+    @staticmethod
+    def _write_sparse_triplet_file(
+        path: Path,
+        rows: np.ndarray,
+        cols: np.ndarray,
+        values: np.ndarray,
+        shape: Tuple[int, int],
+        label: str,
+    ) -> None:
+        rows = np.asarray(rows, dtype=np.int64)
+        cols = np.asarray(cols, dtype=np.int64)
+        values = np.asarray(values, dtype=np.float64)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write("# sparse_triplet row col value\n")
+            handle.write(f"# shape {int(shape[0])} {int(shape[1])} nnz {int(values.size)}\n")
+            handle.write(f"# matrix {label}\n")
+            if values.size == 0:
+                return
+            rows = rows + 1
+            cols = cols + 1
+            chunk_size = 200_000
+            for start in range(0, int(values.size), chunk_size):
+                end = min(start + chunk_size, int(values.size))
+                block = np.column_stack((rows[start:end], cols[start:end], values[start:end]))
+                np.savetxt(handle, block, fmt=("%d", "%d", "%.17e"))
+
+    @staticmethod
+    def _sparse_triplets_from_matrix(matrix) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int]]:
+        if is_sparse_matrix(matrix):
+            coo = matrix.tocoo(copy=False)
+            return coo.row, coo.col, coo.data, tuple(int(item) for item in matrix.shape)
+        arr = np.asarray(matrix, dtype=np.float64)
+        rows, cols = np.nonzero(arr)
+        return rows, cols, arr[rows, cols], tuple(int(item) for item in arr.shape)
+
+    @staticmethod
+    def _sparse_matrix_stores_lower_triangle(matrix) -> bool:
+        if not is_sparse_matrix(matrix) or matrix.shape[0] != matrix.shape[1]:
+            return False
+        csc = matrix if getattr(matrix, "format", None) == "csc" else matrix.tocsc()
+        counts = np.diff(csc.indptr).astype(np.int64, copy=False)
+        cols = np.repeat(np.arange(int(csc.shape[1]), dtype=np.int64), counts)
+        return bool(cols.size == 0 or np.all(csc.indices.astype(np.int64, copy=False) >= cols))
+
+    def _dump_iteration_matrices(self, iteration: int, H, weight: np.ndarray, gain) -> None:
+        dump_dir = self.matrix_dump_dir
+        if dump_dir is None:
+            return
+        dump_dir = Path(dump_dir)
+        rows, cols, values, shape = self._sparse_triplets_from_matrix(H)
+        self._write_sparse_triplet_file(dump_dir / f"j{int(iteration)}.txt", rows, cols, values, shape, "jacobian")
+
+        weight = np.asarray(weight, dtype=np.float64)
+        diag = np.arange(int(weight.size), dtype=np.int64)
+        self._write_sparse_triplet_file(
+            dump_dir / f"d{int(iteration)}.txt",
+            diag,
+            diag,
+            weight,
+            (int(weight.size), int(weight.size)),
+            "weight_diagonal",
+        )
+
+        info_matrix = full_normal_equation_from_lower(gain) if self._sparse_matrix_stores_lower_triangle(gain) else gain
+        rows, cols, values, shape = self._sparse_triplets_from_matrix(info_matrix)
+        self._write_sparse_triplet_file(
+            dump_dir / f"h{int(iteration)}.txt",
+            rows,
+            cols,
+            values,
+            shape,
+            "information_matrix",
+        )
+
+    def _materialize_positions_and_names(
+        self,
+        table: MeasurementTable,
+        codes: np.ndarray,
+    ) -> Tuple[np.ndarray, dict]:
+        """子类钩子：返回物化所需的设备位置数组与按类型码分组的设备名映射。"""
+        return self._measurement_device_pos_array(table), self._measurement_name_arrays_by_type_code()
+
+    def materialize_measurements(
+        self,
+        measurements: Optional[object] = None,
+    ) -> MeasurementList:
+        """将数组型量测视图物化为 MeasurementList（电侧三路统一实现，循环外预转换名称数组消除重复包装）。"""
+        source = self.active_measurements if measurements is None else measurements
+        table = getattr(source, "table", None)
+        if table is None or int(table.idx.size) != len(source):
+            return MeasurementList(list(source), normalized=getattr(source, "normalized", False))
+        codes = np.asarray(table.device_type_code, dtype=np.int16)
+        positions, raw_name_arrays = self._materialize_positions_and_names(table, codes)
+        meas_codes = np.asarray(
+            getattr(table, "meas_type_code", np.zeros(table.idx.size, dtype=np.int16)),
+            dtype=np.int16,
+        )
+        name_arrays = {
+            int(k): np.asarray(v, dtype=object)
+            for k, v in raw_name_arrays.items()
+        }
+        empty_names = np.empty(0, dtype=object)
+        status = measurement_table_status_code(table)
+        n_rows = int(table.idx.size)
+        has_meas_codes = meas_codes.size == n_rows
+        has_positions = positions.size == n_rows
+        rows = []
+        for row in range(n_rows):
+            measurement = measurement_from_table_row(table, row)
+            type_code = int(codes[row])
+            meas_code = int(meas_codes[row]) if has_meas_codes else 0
+            device_pos = int(positions[row]) if has_positions else -1
+            measurement.device_type = DEVICE_TYPE_NAMES.get(type_code, measurement.device_type)
+            measurement.meas_type = MEAS_TYPE_NAMES.get(meas_code, measurement.meas_type)
+            names = name_arrays.get(type_code, empty_names)
+            if 0 <= device_pos < names.size:
+                measurement.device_name = str(names[device_pos])
+            if not measurement.name or measurement.name.startswith("m"):
+                prefix = "pseudo" if int(status[row]) == MEAS_STATUS_PSEUDO else "measurement"
+                measurement.name = f"{prefix}_{measurement.meas_type.lower()}_{measurement.device_name}"
+            rows.append(measurement)
+        return MeasurementList(rows, table=table, normalized=getattr(source, "normalized", False))
 
     def _weak_direction_active_measurements(self) -> Any:
         """弱方向伪量测选点时查找可观测雅可比缓存所使用的活跃量测句柄。"""

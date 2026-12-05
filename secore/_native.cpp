@@ -411,6 +411,9 @@ static bool run_supernodal_selected_inverse(
 
         // 快路径 A：单列零子行（w == 1, u == 0）
         if (w == 1 && u == 0) {
+            if (m <= 0 || ldata[s0] == 0.0 || !std::isfinite(ldata[s0])) {
+                return false;
+            }
             double inv_l0 = 1.0 / ldata[s0];
             double z11 = inv_l0 * inv_l0;
             zdata[s0] = z11;
@@ -423,9 +426,15 @@ static bool run_supernodal_selected_inverse(
 
         // 快路径 B：单列单子行（w == 1, u == 1）
         if (w == 1 && u == 1) {
+            if (m < 2 || ldata[s0] == 0.0 || !std::isfinite(ldata[s0])) {
+                return false;
+            }
+            int32_t r1 = rows[1];
+            if (r1 < 0 || r1 >= n) {
+                return false;
+            }
             double inv_l0 = 1.0 / ldata[s0];
             double l1 = ldata[s0 + 1] * inv_l0;
-            int32_t r1 = rows[1];
             double z21 = -z_diag[r1] * l1;
             double z11 = inv_l0 * inv_l0 - l1 * z21;
             zdata[s0] = z11;
@@ -1210,20 +1219,40 @@ static PyObject* py_build_csc_transpose_map(PyObject*, PyObject* args) {
         return nullptr;
     }
     const int32_t n = static_cast<int32_t>(n_int);
+    if (n < 0 || ap.size < 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid n or A_indptr size");
+        return nullptr;
+    }
+    const int64_t rptr_len = static_cast<int64_t>(g_rptr.view.len / g_rptr.view.itemsize);
+    const int64_t rcol_len = static_cast<int64_t>(g_rcol.view.len / g_rcol.view.itemsize);
+    const int64_t rsrc_len = static_cast<int64_t>(g_rsrc.view.len / g_rsrc.view.itemsize);
+    if (rptr_len < static_cast<int64_t>(n) + 1 || rcol_len < ai.size || rsrc_len < ai.size) {
+        PyErr_SetString(PyExc_ValueError, "output buffer length too small for transpose map");
+        return nullptr;
+    }
     const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
     int64_t* r_ptr = static_cast<int64_t*>(g_rptr.view.buf);
     int32_t* r_col = static_cast<int32_t*>(g_rcol.view.buf);
     int64_t* r_src = static_cast<int64_t*>(g_rsrc.view.buf);
 
     int is_sorted = 1;
+    int bounds_ok = 1;
     Py_BEGIN_ALLOW_THREADS
     std::fill(r_ptr, r_ptr + static_cast<size_t>(n) + 1, int64_t(0));
-    for (int32_t col = 0; col < m_cols; ++col) {
+    for (int32_t col = 0; col < m_cols && bounds_ok; ++col) {
         const int64_t s = ap.ptr[col];
         const int64_t e = ap.ptr[col + 1];
+        if (s < 0 || e < s || e > ai.size) {
+            bounds_ok = 0;
+            break;
+        }
         int32_t prev_row = -1;
         for (int64_t p = s; p < e; ++p) {
             const int32_t row = ai.ptr[p];
+            if (row < 0 || row >= n) {
+                bounds_ok = 0;
+                break;
+            }
             if (row <= prev_row) {
                 is_sorted = 0;
             }
@@ -1231,21 +1260,27 @@ static PyObject* py_build_csc_transpose_map(PyObject*, PyObject* args) {
             r_ptr[static_cast<size_t>(row) + 1] += 1;
         }
     }
-    for (int32_t i = 0; i < n; ++i) {
-        r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
-    }
-    std::vector<int64_t> cur_pos(r_ptr, r_ptr + static_cast<size_t>(n) + 1);
-    for (int32_t col = 0; col < m_cols; ++col) {
-        const int64_t s = ap.ptr[col];
-        const int64_t e = ap.ptr[col + 1];
-        for (int64_t p = s; p < e; ++p) {
-            const int32_t row = ai.ptr[p];
-            const int64_t dst = cur_pos[static_cast<size_t>(row)]++;
-            r_col[dst] = col;
-            r_src[dst] = p;
+    if (bounds_ok) {
+        for (int32_t i = 0; i < n; ++i) {
+            r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
+        }
+        std::vector<int64_t> cur_pos(r_ptr, r_ptr + static_cast<size_t>(n) + 1);
+        for (int32_t col = 0; col < m_cols; ++col) {
+            const int64_t s = ap.ptr[col];
+            const int64_t e = ap.ptr[col + 1];
+            for (int64_t p = s; p < e; ++p) {
+                const int32_t row = ai.ptr[p];
+                const int64_t dst = cur_pos[static_cast<size_t>(row)]++;
+                r_col[dst] = col;
+                r_src[dst] = p;
+            }
         }
     }
     Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "CSC row index or indptr out of range");
+        return nullptr;
+    }
 
     return PyBool_FromLong(is_sorted);
 }

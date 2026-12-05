@@ -118,7 +118,6 @@ from model.meas_type import (
 )
 from model.meas_model import (
     BadDataItem,
-    DEVICE_TYPE_CODES,
     EstimateResult,
     MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
@@ -167,6 +166,7 @@ from secore.se_bdr_engine import (
     compute_electric_fast_row_thresholds,
     ensure_usable_aat_solver,
     finalize_masked_electric_result,
+    remap_bad_items_for_sliced_result,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
     run_initial_robust_warmup_stage,
@@ -190,6 +190,7 @@ from secore.se_math import (
     check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
+    clone_csr_data_shallow,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     apply_ac_jacobian_potential_to_flow_envelope,
@@ -2613,41 +2614,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
     def _power_file_base(self) -> float:
         return self.p_base
 
-    def _append_pseudo_measurement(
-        self,
-        next_idx: int,
-        name: str,
-        device_type: str,
-        device_name: str,
-        meas_type: str,
-        value: float,
-        *,
-        device_type_code: int = 0,
-        device_pos: int = -1,
-        meas_type_code: int = 0,
-    ) -> int:
-        device_type_code = int(device_type_code)
-        meas_type_code = int(meas_type_code)
-        device_pos = int(device_pos)
-        if device_type_code <= 0 or meas_type_code <= 0 or device_pos < 0:
-            self._warn_missing_device_pos("append_pseudo", device_type_code, device_name, meas_type_code)
-            return next_idx
-        measurement = Measurement.__new__(Measurement)
-        measurement.idx = next_idx
-        measurement.name = name
-        measurement.device_type = device_type
-        measurement.device_name = device_name
-        measurement.meas_type = meas_type
-        measurement.weight = self.pseudo_measurement_weight_pq
-        measurement.valid = True
-        measurement.value = float(value)
-        mark_measurement_pseudo(measurement)
-        measurement.device_type_code = device_type_code
-        measurement.meas_type_code = meas_type_code
-        measurement.device_pos = device_pos
-        self._append_pseudo_measurement_objects((measurement,))
-        return next_idx + 1
-
     def _measurement_spec(
         self,
         device_type_code: int,
@@ -4735,39 +4701,15 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self._measurement_activity_summary_cache = cache
         return cache
 
-    def materialize_measurements(
+    def _materialize_positions_and_names(
         self,
-        measurements: Optional[object] = None,
-    ) -> MeasurementList:
-        """Materialize array-backed rows for diagnostics and compatibility only."""
-        source = self.active_measurements if measurements is None else measurements
-        table = getattr(source, "table", None)
-        if table is None or int(table.idx.size) != len(source):
-            return MeasurementList(list(source), normalized=getattr(source, "normalized", False))
-        codes = np.asarray(table.device_type_code, dtype=np.int16)
-        positions = self._hybrid_measurement_device_pos_array(table)
-        meas_codes = np.asarray(
-            getattr(table, "meas_type_code", np.zeros(table.idx.size, dtype=np.int16)),
-            dtype=np.int16,
+        table: MeasurementTable,
+        codes: np.ndarray,
+    ) -> Tuple[np.ndarray, dict]:
+        return (
+            self._hybrid_measurement_device_pos_array(table),
+            self._measurement_name_arrays_by_type_code(np.unique(codes)),
         )
-        name_arrays = self._measurement_name_arrays_by_type_code(np.unique(codes))
-        status = measurement_table_status_code(table)
-        rows = []
-        for row in range(int(table.idx.size)):
-            measurement = measurement_from_table_row(table, row)
-            type_code = int(codes[row])
-            meas_code = int(meas_codes[row]) if meas_codes.size == table.idx.size else 0
-            device_pos = int(positions[row]) if positions.size == table.idx.size else -1
-            measurement.device_type = DEVICE_TYPE_NAMES.get(type_code, measurement.device_type)
-            measurement.meas_type = MEAS_TYPE_NAMES.get(meas_code, measurement.meas_type)
-            names = np.asarray(name_arrays.get(type_code, ()), dtype=object)
-            if 0 <= device_pos < names.size:
-                measurement.device_name = str(names[device_pos])
-            if not measurement.name or measurement.name.startswith("m"):
-                prefix = "pseudo" if int(status[row]) == MEAS_STATUS_PSEUDO else "measurement"
-                measurement.name = f"{prefix}_{measurement.meas_type.lower()}_{measurement.device_name}"
-            rows.append(measurement)
-        return MeasurementList(rows, table=table, normalized=getattr(source, "normalized", False))
 
     def _current_active_measurement_table(self, source_table):
         active_measurements = getattr(self, "active_measurements", None)
@@ -4784,33 +4726,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
 
     def _next_measurement_idx(self) -> int:
         return int(self._measurement_activity_summary().max_idx) + 1
-
-    @staticmethod
-    def _converter_meas_type_code_for_state_meta(meta: StateMeta) -> int:
-        mapping = {
-            "dcac_p_dc": MEAS_TYPE_P_DC,
-            "dcac_p_ac": MEAS_TYPE_P_AC,
-            "dcac_q_ac": MEAS_TYPE_Q_AC,
-        }
-        return int(mapping.get(meta.kind, 0))
-
-    def _targeted_converter_specs_for_state(
-        self,
-        meta: StateMeta,
-        source: str = "flow",
-    ) -> List["_HybridConverterMeasurementSpec"]:
-        meas_type_code = self._converter_meas_type_code_for_state_meta(meta)
-        if meas_type_code <= 0:
-            return []
-        device_type_code = int(meta.device_type_code)
-        device_pos = int(meta.device_pos)
-        return [
-            spec
-            for spec in self._hybrid_converter_measurement_specs(source=source)
-            if int(spec.device_type_code) == device_type_code
-            and int(spec.device_pos) == device_pos
-            and int(spec.meas_type_code) == meas_type_code
-        ]
 
     def _hybrid_direct_state_coverage_ok(self) -> bool:
         hybrid_n = int(getattr(self, "hybrid_n_state", 0))
@@ -5323,7 +5238,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             observability = self.observability_analysis()
             if observability.observable:
                 self._initial_observability_cache = observability
-                return total_added
+                break
 
         # 若多轮定向补盲后仍未满秩且尚有剩余预算与候选，在预算上限内补齐兜底
         remaining_budget = max_add - total_added
@@ -5369,89 +5284,118 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         # 在剩余预算内为其各补 1 条 IQR+BFS 先验弱电压伪量测，杜绝标度漂移与病态奇异。
         remaining_anchor_budget = max_add - total_added
         if remaining_anchor_budget > 0 and self.voltage_cols.size > 0:
-            try:
-                H_obs_hyb = self.jacobian_sparse(self.initial_state(flat=True), self.active_measurements)
-                v_cols_all = np.asarray(self.voltage_cols, dtype=np.int64)
-                act_tbl_h = getattr(self.active_measurements, "table", None)
-                anchored_parts: List[np.ndarray] = []
-                if act_tbl_h is not None and int(act_tbl_h.idx.size) > 0:
-                    mt_h = np.asarray(act_tbl_h.meas_type_code, dtype=np.int16)
-                    dt_h = np.asarray(act_tbl_h.device_type_code, dtype=np.int16)
-                    dp_h = np.asarray(act_tbl_h.device_pos, dtype=np.int64)
-                    val_h = np.asarray(act_tbl_h.valid, dtype=bool) & (np.asarray(act_tbl_h.weight, dtype=np.float64) > 0.0)
-                    v_meas_mask = val_h & np.isin(mt_h, (MEAS_TYPE_V, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO, MEAS_TYPE_V_AC, MEAS_TYPE_V_DC))
-                    if np.any(v_meas_mask):
-                        H_v_sub = H_obs_hyb[np.flatnonzero(v_meas_mask), :]
-                        if H_v_sub.nnz > 0:
-                            anchored_parts.append(np.unique(H_v_sub.indices.astype(np.int64, copy=False)))
-                anchored_v = np.unique(np.concatenate(anchored_parts)) if anchored_parts else np.empty(0, dtype=np.int64)
-                unanchored_v_cols = unanchored_voltage_island_state_indices(H_obs_hyb, v_cols_all, anchored_v)
-                if unanchored_v_cols:
-                    ac_v_col_arr = np.asarray(getattr(self, "ac_voltage_state_col", ()), dtype=np.int64)
-                    dc_v_col_arr = np.asarray(getattr(self, "dc_voltage_state_col", ()), dtype=np.int64)
-                    ac_col_to_pos = {int(c): int(p) for p, c in enumerate(ac_v_col_arr.tolist()) if int(c) >= 0}
-                    dc_col_to_pos = {int(c): int(p) for p, c in enumerate(dc_v_col_arr.tolist()) if int(c) >= 0}
-                    ac_v_prior = (
-                        self._ac_sub_estimator._build_ac_voltage_prior_by_pos(
-                            default_values=getattr(self._ac_sub_estimator, "file_voltage", None)
-                        )
-                        if (self._ac_sub_estimator is not None and hasattr(self._ac_sub_estimator, "_build_ac_voltage_prior_by_pos"))
-                        else None
+            H_obs_hyb = clone_csr_data_shallow(
+                self.jacobian_sparse(self.initial_state(flat=True), self.active_measurements)
+            )
+            v_cols_all = np.asarray(self.voltage_cols, dtype=np.int64)
+            act_tbl_h = getattr(self.active_measurements, "table", None)
+            anchored_parts: List[np.ndarray] = []
+            if act_tbl_h is not None and int(act_tbl_h.idx.size) > 0:
+                mt_h = np.asarray(act_tbl_h.meas_type_code, dtype=np.int16)
+                val_h = np.asarray(act_tbl_h.valid, dtype=bool) & (np.asarray(act_tbl_h.weight, dtype=np.float64) > 0.0)
+                v_type_tuple = tuple(VOLTAGE_PSEUDO_MEAS_TYPE_CODES) + (MEAS_TYPE_V_AC, MEAS_TYPE_V_DC)
+                v_meas_mask = val_h & np.isin(mt_h, v_type_tuple)
+                if np.any(v_meas_mask):
+                    H_v_sub = H_obs_hyb[np.flatnonzero(v_meas_mask), :]
+                    if H_v_sub.nnz > 0:
+                        anchored_parts.append(np.unique(H_v_sub.indices.astype(np.int64, copy=False)))
+            # 排除含定电压参考母线（AC/DC 固定电压节点）所在拓扑岛，避免重复施加伪电压锚定
+            if self._ac_sub_estimator is not None:
+                ac_fixed_v = getattr(self._ac_sub_estimator, "fixed_voltage_nodes", None)
+                ac_v_col_ref = np.asarray(getattr(self, "ac_voltage_state_col", ()), dtype=np.int64)
+                if ac_fixed_v is not None and ac_v_col_ref.size > 0:
+                    ac_fix_arr = np.asarray(ac_fixed_v, dtype=bool)
+                    if ac_fix_arr.size == ac_v_col_ref.size and np.any(ac_fix_arr):
+                        ref_cols_ac = ac_v_col_ref[ac_fix_arr]
+                        ref_cols_ac = ref_cols_ac[ref_cols_ac >= 0]
+                        if ref_cols_ac.size:
+                            anchored_parts.append(ref_cols_ac)
+            if self._dc_sub_estimator is not None:
+                dc_fixed_v = getattr(self._dc_sub_estimator, "fixed_voltage_nodes", None)
+                dc_v_col_ref = np.asarray(getattr(self, "dc_voltage_state_col", ()), dtype=np.int64)
+                if dc_fixed_v is not None and dc_v_col_ref.size > 0:
+                    dc_fix_arr = np.asarray(dc_fixed_v, dtype=bool)
+                    if dc_fix_arr.size == dc_v_col_ref.size and np.any(dc_fix_arr):
+                        ref_cols_dc = dc_v_col_ref[dc_fix_arr]
+                        ref_cols_dc = ref_cols_dc[ref_cols_dc >= 0]
+                        if ref_cols_dc.size:
+                            anchored_parts.append(ref_cols_dc)
+            anchored_v = np.unique(np.concatenate(anchored_parts)) if anchored_parts else np.empty(0, dtype=np.int64)
+            unanchored_v_cols = unanchored_voltage_island_state_indices(H_obs_hyb, v_cols_all, anchored_v)
+            if unanchored_v_cols:
+                ac_v_col_arr = np.asarray(getattr(self, "ac_voltage_state_col", ()), dtype=np.int64)
+                dc_v_col_arr = np.asarray(getattr(self, "dc_voltage_state_col", ()), dtype=np.int64)
+                ac_col_to_pos = {int(c): int(p) for p, c in enumerate(ac_v_col_arr.tolist()) if int(c) >= 0}
+                dc_col_to_pos = {int(c): int(p) for p, c in enumerate(dc_v_col_arr.tolist()) if int(c) >= 0}
+                ac_v_prior = (
+                    self._ac_sub_estimator._build_ac_voltage_prior_by_pos(
+                        default_values=getattr(self._ac_sub_estimator, "file_voltage", None)
                     )
-                    dc_v_prior = (
-                        self._dc_sub_estimator._build_dc_voltage_prior_by_pos(
-                            default_values=getattr(self._dc_sub_estimator, "file_voltage", None)
-                        )
-                        if (self._dc_sub_estimator is not None and hasattr(self._dc_sub_estimator, "_build_dc_voltage_prior_by_pos"))
-                        else None
+                    if (self._ac_sub_estimator is not None and hasattr(self._ac_sub_estimator, "_build_ac_voltage_prior_by_pos"))
+                    else None
+                )
+                dc_v_prior = (
+                    self._dc_sub_estimator._build_dc_voltage_prior_by_pos(
+                        default_values=getattr(self._dc_sub_estimator, "file_voltage", None)
                     )
-                    existing_keys = set(self._active_measurement_keys())
-                    next_idx = self._next_measurement_idx()
-                    anchor_objs: List[Measurement] = []
-                    for st_col in unanchored_v_cols:
-                        if len(anchor_objs) >= remaining_anchor_budget:
-                            break
-                        c_int = int(st_col)
-                        if c_int in ac_col_to_pos and self._ac_sub_estimator is not None:
-                            npos = ac_col_to_pos[c_int]
-                            key = self._packed_measurement_key(DEVICE_TYPE_ACNode, npos, MEAS_TYPE_V)
-                            if key < 0 or key in existing_keys:
-                                continue
-                            v_val = float(ac_v_prior[npos]) if (ac_v_prior is not None and npos < ac_v_prior.size and np.isfinite(ac_v_prior[npos]) and ac_v_prior[npos] > 0.0) else 1.0
-                            n_name = str(self._ac_sub_estimator.nodes[npos].name) if npos < len(self._ac_sub_estimator.nodes) else f"ac_{npos}"
-                            m_obj = Measurement(next_idx, f"pseudo_island_v_ac_{npos}", "ACNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
-                            m_obj.device_type_code = DEVICE_TYPE_ACNode
-                            m_obj.meas_type_code = MEAS_TYPE_V
-                            m_obj.device_pos = npos
-                            next_idx += 1
-                            anchor_objs.append(m_obj)
-                            existing_keys.add(key)
-                        elif c_int in dc_col_to_pos and self._dc_sub_estimator is not None:
-                            npos = dc_col_to_pos[c_int]
-                            key = self._packed_measurement_key(DEVICE_TYPE_DCNode, npos, MEAS_TYPE_V)
-                            if key < 0 or key in existing_keys:
-                                continue
-                            v_val = float(dc_v_prior[npos]) if (dc_v_prior is not None and npos < dc_v_prior.size and np.isfinite(dc_v_prior[npos]) and dc_v_prior[npos] > 0.0) else 1.0
-                            n_name = str(self._dc_sub_estimator.nodes[npos].name) if npos < len(self._dc_sub_estimator.nodes) else f"dc_{npos}"
-                            m_obj = Measurement(next_idx, f"pseudo_island_v_dc_{npos}", "DCNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
-                            m_obj.device_type_code = DEVICE_TYPE_DCNode
-                            m_obj.meas_type_code = MEAS_TYPE_V
-                            m_obj.device_pos = npos
-                            next_idx += 1
-                            anchor_objs.append(m_obj)
-                            existing_keys.add(key)
-                    if anchor_objs:
-                        mc_b = len(self.measurements)
-                        self._append_pseudo_measurement_objects(anchor_objs)
-                        appended_a = self.measurements[mc_b:]
-                        if not self._incremental_update_active_measurement_state_layout(appended_a):
-                            self._refresh_active_measurement_state_layout()
-                        total_added += len(anchor_objs)
-                        self._observability_matrix_cache = None
-                        self._observability_pseudo_candidate_cache = None
-                        observability = self.observability_analysis()
-            except Exception:
-                pass
+                    if (self._dc_sub_estimator is not None and hasattr(self._dc_sub_estimator, "_build_dc_voltage_prior_by_pos"))
+                    else None
+                )
+                ac_node_names = (
+                    self._ac_sub_estimator.measurement_device_names((DEVICE_TYPE_ACNode,))
+                    if self._ac_sub_estimator is not None
+                    else ()
+                )
+                dc_node_names = (
+                    self._dc_sub_estimator.measurement_device_names((DEVICE_TYPE_DCNode,))
+                    if self._dc_sub_estimator is not None
+                    else ()
+                )
+                existing_keys = set(self._active_measurement_keys())
+                next_idx = self._next_measurement_idx()
+                anchor_objs: List[Measurement] = []
+                for st_col in unanchored_v_cols:
+                    if len(anchor_objs) >= remaining_anchor_budget:
+                        break
+                    c_int = int(st_col)
+                    if c_int in ac_col_to_pos and self._ac_sub_estimator is not None:
+                        npos = ac_col_to_pos[c_int]
+                        key = self._packed_measurement_key(DEVICE_TYPE_ACNode, npos, MEAS_TYPE_V)
+                        if key < 0 or key in existing_keys:
+                            continue
+                        v_val = float(ac_v_prior[npos]) if (ac_v_prior is not None and npos < ac_v_prior.size and np.isfinite(ac_v_prior[npos]) and ac_v_prior[npos] > 0.0) else 1.0
+                        n_name = str(ac_node_names[npos]) if npos < len(ac_node_names) else f"ac_{npos}"
+                        m_obj = Measurement(next_idx, f"pseudo_island_v_ac_{npos}", "ACNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
+                        m_obj.device_type_code = DEVICE_TYPE_ACNode
+                        m_obj.meas_type_code = MEAS_TYPE_V
+                        m_obj.device_pos = npos
+                        next_idx += 1
+                        anchor_objs.append(m_obj)
+                        existing_keys.add(key)
+                    elif c_int in dc_col_to_pos and self._dc_sub_estimator is not None:
+                        npos = dc_col_to_pos[c_int]
+                        key = self._packed_measurement_key(DEVICE_TYPE_DCNode, npos, MEAS_TYPE_V)
+                        if key < 0 or key in existing_keys:
+                            continue
+                        v_val = float(dc_v_prior[npos]) if (dc_v_prior is not None and npos < dc_v_prior.size and np.isfinite(dc_v_prior[npos]) and dc_v_prior[npos] > 0.0) else 1.0
+                        n_name = str(dc_node_names[npos]) if npos < len(dc_node_names) else f"dc_{npos}"
+                        m_obj = Measurement(next_idx, f"pseudo_island_v_dc_{npos}", "DCNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
+                        m_obj.device_type_code = DEVICE_TYPE_DCNode
+                        m_obj.meas_type_code = MEAS_TYPE_V
+                        m_obj.device_pos = npos
+                        next_idx += 1
+                        anchor_objs.append(m_obj)
+                        existing_keys.add(key)
+                if anchor_objs:
+                    mc_b = len(self.measurements)
+                    self._append_pseudo_measurement_objects(anchor_objs)
+                    appended_a = self.measurements[mc_b:]
+                    if not self._incremental_update_active_measurement_state_layout(appended_a):
+                        self._refresh_active_measurement_state_layout()
+                    total_added += len(anchor_objs)
+                    self._observability_matrix_cache = None
+                    self._observability_pseudo_candidate_cache = None
+                    observability = self.observability_analysis()
         self._initial_observability_cache = observability
         return total_added
 
@@ -5652,154 +5596,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 )
             )
         return specs
-
-    def _targeted_side_specs_for_state(
-        self,
-        meta: StateMeta,
-        existing_keys: set,
-    ) -> List["_HybridConverterMeasurementSpec"]:
-        name = meta.device_name
-        device_type_code = int(meta.device_type_code)
-        device_pos = int(meta.device_pos)
-        if device_type_code <= 0 or device_pos < 0:
-            self._warn_missing_device_pos("targeted_side_state", device_type_code, name, meta.meas_type_code)
-            return []
-        if meta.side == "ac" and meta.kind in ("zero_current", "break_current"):
-            if device_type_code not in (DEVICE_TYPE_ACZeroBranch, DEVICE_TYPE_ACBreak):
-                return []
-            p_from_key = self._packed_measurement_key(device_type_code, device_pos, MEAS_TYPE_P_FROM)
-            q_from_key = self._packed_measurement_key(device_type_code, device_pos, MEAS_TYPE_Q_FROM)
-            p_type_code = MEAS_TYPE_P_TO if p_from_key in existing_keys else MEAS_TYPE_P_FROM
-            q_type_code = MEAS_TYPE_Q_TO if q_from_key in existing_keys else MEAS_TYPE_Q_FROM
-            return [
-                self._measurement_spec(device_type_code, device_pos, p_type_code, 0.0, name),
-                self._measurement_spec(device_type_code, device_pos, q_type_code, 0.0, name),
-            ]
-        if meta.side == "dc" and meta.kind in ("zero_current", "break_current"):
-            if device_type_code not in (DEVICE_TYPE_DCZeroBranch, DEVICE_TYPE_DCBreak):
-                return []
-            return [
-                self._measurement_spec(
-                    device_type_code,
-                    device_pos,
-                    MEAS_TYPE_I_FROM,
-                    0.0,
-                    name,
-                )
-            ]
-        return []
-
-    def _append_targeted_observability_pseudo(
-        self,
-        next_idx: int,
-        state_idx: int,
-        existing_keys: set,
-        max_add: int,
-    ) -> Tuple[int, int]:
-        if max_add <= 0:
-            return next_idx, 0
-        meta = state_meta_at(self.state_meta, state_idx)
-        if meta is None:
-            return next_idx, 0
-        name = meta.device_name
-        if meta.side == "ac" and meta.kind == "angle":
-            return next_idx, 0
-        added = 0
-
-        def add(
-            device_type_code: int,
-            meas_type_code: int,
-            value: float,
-            device_pos: int = -1,
-        ) -> None:
-            nonlocal next_idx, added
-            if added >= max_add:
-                return
-            device_type_code = int(device_type_code)
-            meas_type_code = int(meas_type_code)
-            device_pos = int(device_pos if int(device_pos) >= 0 else meta.device_pos)
-            if device_type_code <= 0 or meas_type_code <= 0 or device_pos < 0:
-                self._warn_missing_device_pos("targeted_add", device_type_code, name, meas_type_code)
-                return
-            key = self._packed_measurement_key(device_type_code, device_pos, meas_type_code)
-            device_type = DEVICE_TYPE_NAMES.get(device_type_code, "")
-            meas_type = MEAS_TYPE_NAMES.get(meas_type_code, "")
-            pseudo_name = f"pseudo_obs_{meas_type.lower()}_{name}"
-            if self._voltage_pseudo_is_covered_by_code(device_type_code, device_pos, meas_type_code):
-                return
-            if key < 0 or key in existing_keys:
-                return
-            new_next_idx = self._append_pseudo_measurement(
-                next_idx,
-                pseudo_name,
-                device_type,
-                name,
-                meas_type,
-                value,
-                device_type_code=device_type_code,
-                device_pos=device_pos,
-                meas_type_code=meas_type_code,
-            )
-            if new_next_idx == next_idx:
-                return
-            next_idx = new_next_idx
-            existing_keys.add(key)
-            added += 1
-
-        if meta.kind == "voltage" and int(meta.device_type_code) == DEVICE_TYPE_ACNode and int(meta.device_pos) >= 0:
-            ac = self._ac_sub_estimator
-            solver_pos = np.asarray(getattr(ac, "_ac_node_plan_pos", np.asarray([], dtype=np.int64)), dtype=np.int64)
-            values = np.asarray(getattr(ac, "file_voltage", np.asarray([], dtype=np.float64)), dtype=np.float64)
-            device_pos = int(meta.device_pos)
-            voltage = 1.0
-            if device_pos < solver_pos.size:
-                node_pos = int(solver_pos[device_pos])
-                if 0 <= node_pos < values.size:
-                    voltage = float(values[node_pos])
-            add(
-                meta.device_type_code,
-                MEAS_TYPE_V,
-                voltage,
-                meta.device_pos,
-            )
-            return next_idx, added
-        if meta.kind == "voltage" and int(meta.device_type_code) == DEVICE_TYPE_DCNode and int(meta.device_pos) >= 0:
-            dc = self._dc_sub_estimator
-            solver_pos = np.asarray(getattr(dc, "_raw_node_solver_pos_alive", np.asarray([], dtype=np.int64)), dtype=np.int64)
-            values = np.asarray(getattr(dc, "_node_voltage_by_pos", np.asarray([], dtype=np.float64)), dtype=np.float64)
-            device_pos = int(meta.device_pos)
-            voltage = 1.0
-            if device_pos < solver_pos.size:
-                node_pos = int(solver_pos[device_pos])
-                if 0 <= node_pos < values.size:
-                    voltage = float(values[node_pos])
-            add(
-                meta.device_type_code,
-                MEAS_TYPE_V,
-                voltage,
-                meta.device_pos,
-            )
-            return next_idx, added
-        converter_specs = self._targeted_converter_specs_for_state(meta, source="flow")
-        if converter_specs:
-            for spec in converter_specs:
-                add(
-                    spec.device_type_code,
-                    spec.meas_type_code,
-                    spec.value,
-                    spec.device_pos,
-                )
-            return next_idx, added
-        side_specs = self._targeted_side_specs_for_state(meta, existing_keys)
-        if side_specs:
-            for spec in side_specs:
-                add(
-                    spec.device_type_code,
-                    spec.meas_type_code,
-                    spec.value,
-                    spec.device_pos,
-                )
-        return next_idx, added
 
     def _normalize_measurements(self, measurements: Optional[Sequence[Measurement]]) -> List[Measurement]:
         if measurements is None:
@@ -6488,6 +6284,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             self._sub_measurement_runtime_input(ac_blk_obs)
                         )
                         if ac_sub_obs._has_active_ac_current_measurements(ac_pt_obs):
+                            H_orig_hyb_obs = clone_csr_data_shallow(H)
                             x_probe = x.copy()
                             x_probe[: self.ac_n_state] = ac_sub_obs._perturbed_observability_probe_state(
                                 x[: self.ac_n_state]
@@ -6495,9 +6292,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             H_probe = self.jacobian_sparse(x_probe, measurements)
                             probe_rank = sparse_structural_rank(H_probe) if is_sparse_matrix(H_probe) else 0
                             if probe_rank > structural_rank:
-                                H = H_probe
+                                H = clone_csr_data_shallow(H_probe)
                                 cache_x = x_probe
                                 structural_rank = probe_rank
+                            else:
+                                H = H_orig_hyb_obs
             if structural_rank == self.n_state:
                 ac_angle_cols = np.asarray(getattr(self, "ac_theta_state_col", np.asarray([], dtype=np.int32)), dtype=np.int32)
                 unanchored_angles = unanchored_angle_state_indices(H, ac_angle_cols[ac_angle_cols >= 0])
@@ -9721,7 +9520,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             final_diagnostics=final_diagnostics,
             observability=observability,
         )
-        self._run_fluid_estimators()
+        self.fluid_se_rc = {}
+        self.fluid_se_errors = {}
         self._build_multi_energy_result(electric_result)
         return electric_result
 
@@ -11901,8 +11701,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     _defer_observability=need_slice_finalize,
                     _weight_override=w_hb,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
@@ -11921,11 +11721,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 max_iter=int(self.max_iter),
                 huber_k=4.5,
                 objective_scale=0.5,
-                shared_aat_solver=shared_aat_solver,
-                shared_aat_plan=shared_aat_plan,
+                shared_aat_solver=None,
+                shared_aat_plan=None,
+                estimator=self,
             )
             if hb_hyb_ok:
-                cur_factor = _extract_hyb_factor(result)
+                cur_factor = None if bool(getattr(result, "_factor_deferred", False)) else _extract_hyb_factor(result)
                 full_normalized_valid = False
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）
         if base_table is not None:
@@ -11983,11 +11784,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         if not full_normalized_valid:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
+        cached_bad_items_hyb = (
+            remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)
+            if full_normalized_valid
+            else []
+        )
         self._last_bad_data_cache = (
-            (id(final_res), float(base_threshold), list(bad_items), final_norm)
+            (id(final_res), float(base_threshold), cached_bad_items_hyb, final_norm)
             if full_normalized_valid
             else None
         )
+        populate_bad_data_device_names(cached_bad_items_hyb, self.measurement_device_names)
         populate_bad_data_device_names(bad_items, self.measurement_device_names)
         populate_bad_data_device_names(removed, self.measurement_device_names)
         return final_res, removed

@@ -35,6 +35,7 @@ from secore.se_math import (
     bound_infeasibility_certificate_rows,
     build_electric_measurement_group_ids,
     build_normal_equations,
+    clone_csr_data_shallow,
     compute_adaptive_bad_threshold,
     compute_electric_lookahead_conjunctive_residuals,
     compute_normalized_residuals_for_bad_data,
@@ -690,8 +691,14 @@ def run_fast_bdr_screen_stage(
                         if np.allclose(pw_arr[keep_same_m], cw_arr[keep_same_m], rtol=1e-9, atol=1e-12):
                             inc_rows_ok = True
                 elif n_prev_rows - n_rows == len(rem_unique):
-                    # 缩行模式（multi_energy_se）：行数差严格等于本轮删去行数
-                    inc_rows_ok = True
+                    # 缩行模式（multi_energy_se）：严格校验被删行上一轮权重 > 0 且非删行权重未发生改权漂移
+                    pw_arr = np.asarray(prev_weights, dtype=np.float64)
+                    cw_arr = np.asarray(weights, dtype=np.float64)
+                    if bool(np.all(pw_arr[rem_unique] > 0.0)):
+                        keep_prev_m = np.ones(n_prev_rows, dtype=bool)
+                        keep_prev_m[rem_unique] = False
+                        if np.allclose(pw_arr[keep_prev_m], cw_arr, rtol=1e-9, atol=1e-12):
+                            inc_rows_ok = True
         if inc_rows_ok:
             if sc is not None:
                 sc_prev = (
@@ -1006,11 +1013,13 @@ def run_terminal_huber_fallback_stage(
     objective_scale: float = 1.0,
     shared_aat_solver: Any = None,
     shared_aat_plan: Any = None,
+    estimator: Any = None,
 ) -> Tuple[bool, Any]:
     """电侧三路统一终轮未收敛 Huber IRLS (k=4.5) 温/平双启稳健兜底。
 
     仅在 ``not result.converged`` 时触发：逐个尝试种子初值执行杠杆感知 Huber IRLS，
-    基于 IRLS 残差对强冲突实测降权后执行精解收口，一旦收敛即回填原权重口径的目标函数并返回。
+    基于 IRLS 残差对强冲突实测降权后执行精解收口；一旦收敛即回填原权重口径的目标函数并
+    强制失效软权因子缓存（防下游以软权因子配原始权重误算杠杆率），未收敛时原子恢复缓存快照。
     """
     if bool(getattr(result, "converged", False)) or int(max_iter) < 5 or int(eff_weights.size) <= 0:
         return False, result
@@ -1032,6 +1041,15 @@ def run_terminal_huber_fallback_stage(
     if a_min_rad is not None and a_max_rad is not None:
         warmup_kwargs["a_min_rad"] = float(a_min_rad)
         warmup_kwargs["a_max_rad"] = float(a_max_rad)
+
+    saved_est_snap = None
+    if estimator is not None:
+        saved_est_snap = (
+            getattr(estimator, "_last_estimate_cholmod_factor", None),
+            getattr(estimator, "_last_estimate_linear_factor", None),
+            getattr(estimator, "_last_estimate_aat_runtime", None),
+            getattr(estimator, "_last_factor_snapshot", None),
+        )
 
     for seed in seeds:
         if seed is None:
@@ -1058,6 +1076,7 @@ def run_terminal_huber_fallback_stage(
         ):
             continue
         w_hb_eff = w_base.copy()
+        weights_modified = False
         if np.any(real_m):
             u_hb = np.sqrt(np.maximum(w_hb_eff[real_m], 0.0)) * np.abs(r_hb[real_m])
             fin_u = u_hb[np.isfinite(u_hb)]
@@ -1067,6 +1086,7 @@ def run_terminal_huber_fallback_stage(
             if np.any(over_hb):
                 idx_hb = np.flatnonzero(real_m)[over_hb]
                 w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
+                weights_modified = True
         try:
             hb_fin = estimate_final_fn(x_hb, w_hb_eff)
         except Exception:
@@ -1075,8 +1095,61 @@ def run_terminal_huber_fallback_stage(
             if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
                 hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
             hb_fin._robust_reweighted_converged = True
+            if weights_modified:
+                # 软化权重收敛的因子与原始权重口径不一致：失效缓存并延迟精确刷新，避免杠杆率失真
+                hb_fin._factor_deferred = True
+                hb_fin.gain = None
+                if estimator is not None:
+                    estimator._last_estimate_cholmod_factor = None
+                    estimator._last_estimate_linear_factor = None
+                    estimator._last_factor_snapshot = None
             return True, hb_fin
+    if estimator is not None and saved_est_snap is not None:
+        estimator._last_estimate_cholmod_factor = saved_est_snap[0]
+        estimator._last_estimate_linear_factor = saved_est_snap[1]
+        estimator._last_estimate_aat_runtime = saved_est_snap[2]
+        estimator._last_factor_snapshot = saved_est_snap[3]
     return False, result
+
+
+def remap_bad_items_for_sliced_result(
+    bad_items: Sequence[Any],
+    active_mask: np.ndarray,
+    n_base: int,
+) -> List[Any]:
+    """将携带未切片基础表 ``row_pos`` 的 ``BadDataItem`` 列表逆映射为切片压缩表行号。
+
+    用于 BDR 退出写入 ``_last_bad_data_cache`` 前对齐 ``final_res.measurement_table``，
+    防止 ``build_seresult_full_from_table`` 用未切片旧行号索引压缩表引发张冠李戴。
+    """
+    if not bad_items:
+        return []
+    act = np.asarray(active_mask, dtype=bool)
+    if act.size != int(n_base) or bool(np.all(act)):
+        return list(bad_items)
+    keep_rows = np.flatnonzero(act)
+    base_to_sliced = np.full(int(n_base), -1, dtype=np.int64)
+    base_to_sliced[keep_rows] = np.arange(keep_rows.size, dtype=np.int64)
+    remapped: List[Any] = []
+    for item in bad_items:
+        rp = int(getattr(item, "row_pos", -1))
+        if 0 <= rp < int(n_base):
+            new_rp = int(base_to_sliced[rp])
+            if new_rp < 0:
+                continue
+            remapped.append(
+                BadDataItem(
+                    measurement=item.measurement,
+                    residual=float(item.residual),
+                    normalized_residual=float(item.normalized_residual),
+                    estimated_value=float(item.estimated_value),
+                    measured_value=float(item.measured_value),
+                    row_pos=new_rp,
+                )
+            )
+        else:
+            remapped.append(item)
+    return remapped
 
 
 def run_electric_terminal_alm_projection(
@@ -1220,7 +1293,7 @@ class WoodburyAnchorState:
             and getattr(res_obj, "x", None) is not None
         ):
             self.factor = exact_fac
-            self.H = res_obj.H
+            self.H = clone_csr_data_shallow(res_obj.H)
             self.weights = weights_arr.copy()
             self.x = res_obj.x.copy()
             self.leverage = lev_arr

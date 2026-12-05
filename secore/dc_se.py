@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.sparse import coo_matrix, issparse
+from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.csgraph import maximum_bipartite_matching as sp_maximum_bipartite_matching
 
@@ -71,8 +71,6 @@ from model.meas_type import (
     MEAS_TYPE_V_GEN,
     MEAS_TYPE_V_LOAD,
     MEAS_TYPE_V_TO,
-    DEVICE_TYPE_NAMES,
-    MEAS_TYPE_NAMES,
 )
 from model.meas_model import (
     BadDataItem,
@@ -81,7 +79,6 @@ from model.meas_model import (
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
     VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
-    MeasurementList,
     MeasurementTable,
     MeasurementTableView,
     ObservabilityResult,
@@ -109,6 +106,7 @@ from secore.se_bdr_engine import (
     extract_electric_bdr_factor,
     filter_electric_fast_bad_items,
     finalize_masked_electric_result,
+    remap_bad_items_for_sliced_result,
     resolve_electric_bdr_caps,
     run_electric_identify_bad_data,
     run_electric_secant_convexification,
@@ -193,10 +191,10 @@ from secore.se_array_plan import (
 )
 from secore.se_electric_base import (
     BaseElectricStateEstimator,
+    _PackedMeasurementKeyCache,
     print_bad_data as _print_bad_data,
     print_observability as _print_observability,
 )
-from secore.se_result import SEResult
 
 DEFAULT_CASE = model_file("dc", "dc_net_30.e")
 DEFAULT_MEAS = measurement_file("dc", "dc_net_30.meas")
@@ -237,56 +235,6 @@ def _is_voltage_measurement_type_code(meas_type_code: int) -> bool:
         or code == MEAS_TYPE_V_GEN
         or code == MEAS_TYPE_V_LOAD
     )
-
-
-class _PackedMeasurementKeyCache:
-    """Set-like packed-key cache that keeps the common path on int64 arrays."""
-
-    __slots__ = ("estimator", "_keys")
-
-    def __init__(self, estimator: "DCStateEstimator") -> None:
-        self.estimator = estimator
-        self._keys = None
-
-    def _key_array(self) -> np.ndarray:
-        return np.asarray(getattr(self.estimator, "_active_measurement_key_array_cache", ()), dtype=np.int64).reshape(-1)
-
-    def _materialize(self) -> set:
-        keys = self._keys
-        if keys is None:
-            keys = set(self._key_array().astype(object, copy=False))
-            self._keys = keys
-        return keys
-
-    def _update_materialized(self, key_array: np.ndarray) -> None:
-        if self._keys is not None:
-            self._keys.update(np.asarray(key_array, dtype=np.int64).astype(object, copy=False))
-
-    def extend_array(self, keys) -> None:
-        self.estimator._append_active_measurement_key_array_cache(keys)
-
-    def __contains__(self, key) -> bool:
-        keys = self._keys
-        if keys is not None:
-            return int(key) in keys
-        return int(key) in self.estimator._active_measurement_key_set_ref()
-
-    def __bool__(self) -> bool:
-        keys = self._keys
-        return bool(keys) if keys is not None else bool(self._key_array().size)
-
-    def __len__(self) -> int:
-        keys = self._keys
-        return len(keys) if keys is not None else int(self._key_array().size)
-
-    def __iter__(self):
-        return iter(self._materialize())
-
-    def add(self, key) -> None:
-        self.extend_array(np.asarray([int(key)], dtype=np.int64))
-
-    def update(self, keys) -> None:
-        self.extend_array(keys)
 
 
 class _NodeIndexedValueMap(Mapping):
@@ -1183,85 +1131,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._prepared = True
         return self
 
-    def _record_profile_time(self, name: str, elapsed: float) -> None:
-        if self.profile_enabled:
-            self.profile_times[name] = self.profile_times.get(name, 0.0) + float(elapsed)
-
-    @staticmethod
-    def _write_sparse_triplet_file(
-        path: Path,
-        rows: np.ndarray,
-        cols: np.ndarray,
-        values: np.ndarray,
-        shape: Tuple[int, int],
-        label: str,
-    ) -> None:
-        rows = np.asarray(rows, dtype=np.int64)
-        cols = np.asarray(cols, dtype=np.int64)
-        values = np.asarray(values, dtype=np.float64)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write("# sparse_triplet row col value\n")
-            handle.write(f"# shape {int(shape[0])} {int(shape[1])} nnz {int(values.size)}\n")
-            handle.write(f"# matrix {label}\n")
-            if values.size == 0:
-                return
-            rows = rows + 1
-            cols = cols + 1
-            chunk_size = 200_000
-            for start in range(0, int(values.size), chunk_size):
-                end = min(start + chunk_size, int(values.size))
-                block = np.column_stack((rows[start:end], cols[start:end], values[start:end]))
-                np.savetxt(handle, block, fmt=("%d", "%d", "%.17e"))
-
-    @staticmethod
-    def _sparse_triplets_from_matrix(matrix) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int]]:
-        if issparse(matrix):
-            coo = matrix.tocoo(copy=False)
-            return coo.row, coo.col, coo.data, tuple(int(item) for item in matrix.shape)
-        arr = np.asarray(matrix, dtype=np.float64)
-        rows, cols = np.nonzero(arr)
-        return rows, cols, arr[rows, cols], tuple(int(item) for item in arr.shape)
-
-    @staticmethod
-    def _sparse_matrix_stores_lower_triangle(matrix) -> bool:
-        if not issparse(matrix) or matrix.shape[0] != matrix.shape[1]:
-            return False
-        csc = matrix if getattr(matrix, "format", None) == "csc" else matrix.tocsc()
-        counts = np.diff(csc.indptr).astype(np.int64, copy=False)
-        cols = np.repeat(np.arange(int(csc.shape[1]), dtype=np.int64), counts)
-        return bool(cols.size == 0 or np.all(csc.indices.astype(np.int64, copy=False) >= cols))
-
-    def _dump_iteration_matrices(self, iteration: int, H, weight: np.ndarray, gain) -> None:
-        dump_dir = self.matrix_dump_dir
-        if dump_dir is None:
-            return
-        dump_dir = Path(dump_dir)
-        rows, cols, values, shape = self._sparse_triplets_from_matrix(H)
-        self._write_sparse_triplet_file(dump_dir / f"j{int(iteration)}.txt", rows, cols, values, shape, "jacobian")
-
-        weight = np.asarray(weight, dtype=np.float64)
-        diag = np.arange(int(weight.size), dtype=np.int64)
-        self._write_sparse_triplet_file(
-            dump_dir / f"d{int(iteration)}.txt",
-            diag,
-            diag,
-            weight,
-            (int(weight.size), int(weight.size)),
-            "weight_diagonal",
-        )
-
-        info_matrix = full_normal_equation_from_lower(gain) if self._sparse_matrix_stores_lower_triangle(gain) else gain
-        rows, cols, values, shape = self._sparse_triplets_from_matrix(info_matrix)
-        self._write_sparse_triplet_file(
-            dump_dir / f"h{int(iteration)}.txt",
-            rows,
-            cols,
-            values,
-            shape,
-            "information_matrix",
-        )
-
     def _warn_required_runtime_missing(self, name: str, context: str) -> None:
         message = f"DC SE requires {name} during {context}; object-network/no-PPC fallback is disabled."
         warnings.warn(message, RuntimeWarning, stacklevel=2)
@@ -1399,33 +1268,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
         handled_mask = self._active_measurement_plan.get("handled_mask")
         self.active_measurements_are_vectorized = bool(np.all(handled_mask)) if handled_mask is not None else False
         return True
-
-    @staticmethod
-    def _merge_active_plan_dict(
-        head: Dict[str, object],
-        tail: Dict[str, object],
-        *,
-        row_offset: int,
-        row_keys: Sequence[str],
-        mapped_row_keys: Optional[Sequence[str]] = None,
-    ) -> Dict[str, object]:
-        row_key_tuple = tuple(row_keys)
-        merged: Dict[str, object] = {}
-        for key, head_value in head.items():
-            if key.endswith("_masks") or key == "_kind_slices":
-                continue
-            tail_value = tail[key]
-            if key in row_key_tuple:
-                merged[key] = np.concatenate(
-                    (
-                        np.asarray(head_value, dtype=np.int64),
-                        np.asarray(tail_value, dtype=np.int64) + int(row_offset),
-                    )
-                ).astype(np.int64, copy=False)
-                continue
-            merged[key] = np.concatenate((np.asarray(head_value), np.asarray(tail_value)))
-        DCStateEstimator._populate_kind_masks(merged)
-        return merged
 
     @staticmethod
     def _populate_kind_masks(plan: Dict[str, np.ndarray]) -> None:
@@ -2653,40 +2495,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
         table = getattr(getattr(self, "measurements", None), "table", None)
         if table is not None and int(getattr(table, "idx", np.asarray([])).size) == int(device_pos.size):
             table.device_pos = device_pos
-
-    def materialize_measurements(
-        self,
-        measurements: Optional[object] = None,
-    ) -> MeasurementList:
-        """将数组型量测视图物化为 MeasurementList，供诊断与兼容接口使用（与 AC/Hybrid SE 接口一致）。"""
-        source = self.active_measurements if measurements is None else measurements
-        table = getattr(source, "table", None)
-        if table is None or int(table.idx.size) != len(source):
-            return MeasurementList(list(source), normalized=getattr(source, "normalized", False))
-        codes = np.asarray(table.device_type_code, dtype=np.int16)
-        positions = self._measurement_device_pos_array(table)
-        meas_codes = np.asarray(
-            getattr(table, "meas_type_code", np.zeros(table.idx.size, dtype=np.int16)),
-            dtype=np.int16,
-        )
-        name_arrays = self._measurement_name_arrays_by_type_code()
-        status = measurement_table_status_code(table)
-        rows = []
-        for row in range(int(table.idx.size)):
-            measurement = measurement_from_table_row(table, row)
-            type_code = int(codes[row])
-            meas_code = int(meas_codes[row]) if meas_codes.size == table.idx.size else 0
-            device_pos = int(positions[row]) if positions.size == table.idx.size else -1
-            measurement.device_type = DEVICE_TYPE_NAMES.get(type_code, measurement.device_type)
-            measurement.meas_type = MEAS_TYPE_NAMES.get(meas_code, measurement.meas_type)
-            names = np.asarray(name_arrays.get(type_code, ()), dtype=object)
-            if 0 <= device_pos < names.size:
-                measurement.device_name = str(names[device_pos])
-            if not measurement.name or measurement.name.startswith("m"):
-                prefix = "pseudo" if int(status[row]) == MEAS_STATUS_PSEUDO else "measurement"
-                measurement.name = f"{prefix}_{measurement.meas_type.lower()}_{measurement.device_name}"
-            rows.append(measurement)
-        return MeasurementList(rows, table=table, normalized=getattr(source, "normalized", False))
 
     def _measurement_device_pos_array(
         self,
@@ -4859,10 +4667,22 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if (obs_cache is not None and obs_cache.get("H") is not None)
                 else self.jacobian_sparse(self.initial_state(), plan_tables)
             )
-            v_rows = np.flatnonzero(np.asarray(active_tbl.meas_type_code, dtype=np.int16) == MEAS_TYPE_V)
+            mt_dc_obs = np.asarray(active_tbl.meas_type_code, dtype=np.int16)
+            v_rows = np.flatnonzero(np.isin(mt_dc_obs, tuple(VOLTAGE_PSEUDO_MEAS_TYPE_CODES)))
+            anchored_parts_dc: List[np.ndarray] = []
+            if v_rows.size > 0:
+                H_v_dc = H_obs.tocsr()[v_rows, : self.n_voltage]
+                if H_v_dc.nnz > 0:
+                    anchored_parts_dc.append(np.unique(H_v_dc.indices).astype(np.int64))
+            # 含定电压参考母线的直流活动岛天然具备电压绝对锚定
+            dc_fixed_v = getattr(self, "fixed_voltage_nodes", None)
+            if dc_fixed_v is not None:
+                dc_fix_arr = np.asarray(dc_fixed_v, dtype=bool)
+                if dc_fix_arr.size == int(self.n_voltage) and np.any(dc_fix_arr):
+                    anchored_parts_dc.append(np.flatnonzero(dc_fix_arr).astype(np.int64))
             anchored_v = (
-                np.unique(H_obs.tocsr()[v_rows, : self.n_voltage].indices)
-                if v_rows.size > 0
+                np.unique(np.concatenate(anchored_parts_dc))
+                if anchored_parts_dc
                 else np.empty(0, dtype=np.int64)
             )
             unanchored_cols = unanchored_voltage_island_state_indices(
@@ -6701,7 +6521,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         if effective_n_meas < self.n_state:
             raise RuntimeError(f"Not enough valid measurements: {effective_n_meas} < {self.n_state}")
 
-        x = self.initial_state() if x0 is None else x0.copy()
+        x = self.initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
         if observability is None and not _defer_observability:
             start = time.perf_counter() if self.profile_enabled else None
             if (
@@ -10221,8 +10041,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=need_slice_finalize,
                     _weight_override=w_hb,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=False,
                     _max_iter_cap=None,
@@ -10239,11 +10059,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 max_iter=int(self.max_iter),
                 huber_k=4.5,
                 objective_scale=0.5,
-                shared_aat_solver=shared_aat_solver,
-                shared_aat_plan=shared_aat_plan,
+                shared_aat_solver=None,
+                shared_aat_plan=None,
+                estimator=self,
             )
             if hb_dc_ok:
-                cur_factor = _extract_dc_factor(result)
+                cur_factor = None if bool(getattr(result, "_factor_deferred", False)) else _extract_dc_factor(result)
                 full_normalized_valid = False
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine，隔离 trial 求解器并拍快照防被拒试算污染共享句柄）
         z_meas_dc_ra = np.asarray(base_table.value, dtype=np.float64)
@@ -10299,11 +10120,17 @@ class DCStateEstimator(BaseElectricStateEstimator):
         if not full_normalized_valid:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
+        cached_bad_items_dc = (
+            remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)
+            if full_normalized_valid
+            else []
+        )
         self._last_bad_data_cache = (
-            (id(final_res), float(base_threshold), list(bad_items), final_norm)
+            (id(final_res), float(base_threshold), cached_bad_items_dc, final_norm)
             if full_normalized_valid
             else None
         )
+        populate_bad_data_device_names(cached_bad_items_dc, self.measurement_device_names)
         populate_bad_data_device_names(bad_items, self.measurement_device_names)
         populate_bad_data_device_names(removed, self.measurement_device_names)
         return final_res, removed

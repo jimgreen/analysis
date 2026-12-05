@@ -896,7 +896,12 @@ class SparseJacobianBuilder:
             )
             indptr = np.empty(n_rows + 1, dtype=np.int32)
             indptr[0] = 0
-            indptr[1:] = np.cumsum(np.bincount(unique_rows, minlength=n_rows), dtype=np.int64)
+            row_cumsum = np.cumsum(np.bincount(unique_rows, minlength=n_rows), dtype=np.int64)
+            if row_cumsum.size and int(row_cumsum[-1]) > int(np.iinfo(np.int32).max):
+                raise OverflowError(
+                    f"SparseJacobianBuilder nnz={int(row_cumsum[-1])} exceeds int32 CSR index capacity"
+                )
+            indptr[1:] = row_cumsum
             csr_data = np.bincount(slot, weights=data, minlength=indices.size)
             csr = SP_CSR_MATRIX((csr_data, indices, indptr), shape=self.shape, copy=False)
             csr.has_sorted_indices = True
@@ -931,6 +936,23 @@ class SparseJacobianBuilder:
 
 def is_sparse_matrix(matrix) -> bool:
     return bool(SP_ISSPARSE(matrix))
+
+
+def clone_csr_data_shallow(matrix):
+    """对 CSR 稀疏矩阵做轻量数据浅克隆：仅拷贝 ``data``，共享不可变 ``indices/indptr``。
+
+    用于保护已冻结的 ``EstimateResult.H``、Woodbury 锚点与可观测性探测矩阵不被
+    ``SparseJacobianBuilder.to_csr()`` 的固定模式原地刷新所覆写。
+    """
+    if matrix is None or not SP_ISSPARSE(matrix):
+        return matrix
+    if getattr(matrix, "format", None) == "csr":
+        return SP_CSR_MATRIX(
+            (matrix.data.copy(), matrix.indices, matrix.indptr),
+            shape=matrix.shape,
+            copy=False,
+        )
+    return matrix.copy()
 
 
 def sparse_structural_rank(matrix) -> Optional[int]:
@@ -1636,7 +1658,7 @@ class CholmodAAtNormalEquationPlan:
 
     def prepare_fixed_weights(self, weight: np.ndarray) -> None:
         weight = np.asarray(weight, dtype=np.float64)
-        self._fixed_sqrt_row_weight = np.sqrt(weight).astype(np.float64, copy=True)
+        self._fixed_sqrt_row_weight = np.sqrt(np.maximum(weight, 0.0)).astype(np.float64, copy=True)
         if self.h_rows.size:
             self._fixed_sqrt_weight = self._fixed_sqrt_row_weight[self.h_rows].astype(np.float64, copy=True)
         else:
@@ -1683,14 +1705,14 @@ class CholmodAAtNormalEquationPlan:
         elif weights_are_uniform is True or uniform_weight is not None:
             scale = float(weight[0] if uniform_weight is None else uniform_weight)
             row_weight = None
-            sqrt_scale = math.sqrt(scale)
+            sqrt_scale = math.sqrt(max(scale, 0.0))
             weighted_residual_values = residual if scale == 1.0 else residual * scale
         else:
             if weights_are_uniform is None and weight.size:
                 first_weight = float(weight[0])
                 if np.all(weight == first_weight):
                     row_weight = None
-                    sqrt_scale = math.sqrt(first_weight)
+                    sqrt_scale = math.sqrt(max(first_weight, 0.0))
                     weighted_residual_values = residual if first_weight == 1.0 else residual * first_weight
                 else:
                     row_weight = weight
@@ -2088,6 +2110,31 @@ class CholmodAAtNormalEquationSolver:
             # 仅在约束刚度主导对角元、真正极端异构权重（跨度 > 5e7）或重阻尼慢爬（跨度 > 5e5 且 damping >= 0.5）时
             # 切入 Jacobi 列均衡 Marquardt；若 CHOLMOD 可用则交由 CHOLMOD 执行，避免与 PARDISO 未缩放句柄并发占内存
             if use_constraint_aware or diag_ratio > 5e7 or (diag_ratio > 5e5 and float(damping) >= 0.5):
+                # 优先快路径：若已持有同模式且支持原位阻尼更新的 MKL PARDISO 因子，直接解等价系统
+                # (G + beta * diag(diag_metric)) dx = g，零拷贝且 100% 保留多线程 PARDISO 与符号分析
+                p_fac_cur = getattr(self, "_pardiso_factor", None)
+                if (
+                    p_fac_cur is not None
+                    and self._should_use_pardiso(int(A_csc.shape[0]), int(A_csc.nnz), A_csc)
+                    and p_fac_cur.can_update_damping_inplace()
+                    and self._pardiso_last_a_key is not None
+                    and self._pardiso_last_a_key == self._aat_content_key(A_csc)
+                    and diag_ratio <= 1.0e14
+                ):
+                    try:
+                        diag_damp_vec = float(damping) * np.maximum(diag_metric, 1.0e-12)
+                        p_fac_cur.update_diagonal_damping_and_factorize(diag_damp_vec, aat_operand=A_csc)
+                        sol_p = p_fac_cur.solve(np.asarray(rhs, dtype=np.float64))
+                        if sol_p.size == int(A_csc.shape[0]) and np.all(np.isfinite(sol_p)):
+                            self._last_factor_scaled = True
+                            self._last_unscaled_diag = diag_metric
+                            self._last_normal_operand = A_csc
+                            self._last_linear_factor = p_fac_cur
+                            self._active_backend = "pardiso"
+                            self._last_spd_backend_failed = False
+                            return sol_p, np.array([], dtype=np.float64)
+                    except Exception:
+                        pass
                 col_scale = 1.0 / np.sqrt(np.maximum(diag_metric, 1e-12))
                 A_sc = A_csc.copy()
                 A_sc.data = A_csc.data * col_scale[A_csc.indices]
@@ -2315,33 +2362,6 @@ class CholmodAAtNormalEquationSolver:
             return np.asarray(self._cholmod_factor(rhs), dtype=np.float64)
         except Exception:
             return None
-
-    def solve_from_plan(
-        self,
-        plan: CholmodAAtNormalEquationPlan,
-        H,
-        residual: np.ndarray,
-        weight: np.ndarray,
-        *,
-        uniform_weight: Optional[float] = None,
-        weights_are_uniform: Optional[bool] = None,
-        weighted_residual: Optional[np.ndarray] = None,
-        assume_fixed_weights: bool = False,
-        return_factor_diag: bool = False,
-        assume_pattern_matches: bool = False,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        A, rhs = plan.assemble(
-            H,
-            residual,
-            weight,
-            uniform_weight=uniform_weight,
-            weights_are_uniform=weights_are_uniform,
-            weighted_residual=weighted_residual,
-            assume_fixed_weights=assume_fixed_weights,
-            copy_rhs=False,
-            assume_pattern_matches=assume_pattern_matches,
-        )
-        return self.solve(A, rhs, return_factor_diag=return_factor_diag)
 
 
 def _simplicial_selected_inverse_fast(L_csc):
@@ -7106,18 +7126,21 @@ def observability_rank_details(
         except Exception:
             pass
     if full_column_rank_possible and not has_zero_diag and normal_factor_diag is None and is_sparse_matrix(gram):
+        # SuperLU 对 G = H^T H 分解的主元舍入噪声量级为 O(dim * eps * ||G||)，必须与 gram 量纲对齐，不可用 eps^2
+        gram_scale = float(np.max(diag_values)) if diag_values.size else 1.0
+        tol_lu = max(H.shape) * np.finfo(float).eps * max(gram_scale, 1.0)
         gram_csc = gram.tocsc()
         try:
             lu = SP_SPLU(gram_csc, diag_pivot_thresh=0.0, permc_spec="MMD_AT_PLUS_A")
             diag = np.abs(lu.U.diagonal())
-            if diag.size == state_count and float(np.min(diag)) > tol:
+            if diag.size == state_count and float(np.min(diag)) > tol_lu:
                 return state_count, 0, np.array([], dtype=np.float64), weak_states
         except Exception:
             pass
         try:
             lu = SP_SPLU(gram_csc)
             diag = np.abs(lu.U.diagonal())
-            if diag.size == state_count and float(np.min(diag)) > tol:
+            if diag.size == state_count and float(np.min(diag)) > tol_lu:
                 return state_count, 0, np.array([], dtype=np.float64), weak_states
         except Exception:
             pass
@@ -9966,46 +9989,52 @@ def compute_equilibrated_alm_weights(
     if m != w_base.size or n <= 0:
         return w_out
 
-    if state_scales is not None and np.asarray(state_scales).size == n:
-        s_x = np.maximum(np.abs(np.asarray(state_scales, dtype=np.float64).ravel()), 1.0e-9)
-        H_pu = H_csr.copy()
-        if H_pu.nnz > 0:
-            H_pu.data = H_csr.data * s_x[H_csr.indices]
-    else:
-        H_pu = H_csr
-
     non_eq_mask = np.ones(m, dtype=bool)
     non_eq_mask[eq_idx] = False
     real_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & (w_base <= 1.0e9)
     w_real_vec = np.where(real_mask, w_base, 0.0)
 
-    H_pu_sq = H_pu.power(2)
-    col_stiff = np.asarray(H_pu_sq.T @ w_real_vec, dtype=np.float64).ravel()
-    row_sq = np.asarray(H_pu_sq.sum(axis=1), dtype=np.float64).ravel()
+    if H_csr.nnz > 0:
+        if state_scales is not None and np.asarray(state_scales).size == n:
+            s_x = np.maximum(np.abs(np.asarray(state_scales, dtype=np.float64).ravel()), 1.0e-9)
+            d_pu = H_csr.data * s_x[H_csr.indices]
+        else:
+            d_pu = H_csr.data
+        d_pu_sq = d_pu * d_pu
+        row_counts = np.diff(H_csr.indptr)
+        row_ids = np.repeat(np.arange(m, dtype=np.intp), row_counts)
+        row_sq = np.bincount(row_ids, weights=d_pu_sq, minlength=m)
+        col_stiff = np.bincount(H_csr.indices, weights=d_pu_sq * w_real_vec[row_ids], minlength=n)
+    else:
+        row_sq = np.zeros(m, dtype=np.float64)
+        col_stiff = np.zeros(n, dtype=np.float64)
 
     real_row_e = w_base[real_mask] * row_sq[real_mask]
     valid_e = real_row_e[np.isfinite(real_row_e) & (real_row_e > 1.0e-12) & (real_row_e < 1.0e15)]
     e_med = float(np.median(valid_e)) if valid_e.size else 10.0
     stiff_floor = max(1.0, e_med)
 
-    indptr = H_pu.indptr
-    indices = H_pu.indices
     gamma_f = max(float(gamma), 10.0)
     lo_rho = float(min_rho)
     hi_rho = float(max_rho)
 
-    for r_j in eq_idx.tolist():
-        h2_j = float(row_sq[r_j])
-        if not np.isfinite(h2_j) or h2_j <= 1.0e-12:
-            # 工作点处雅可比近似脱耦退化的约束行保持原权重，绝不注入奇异大罚数
-            continue
-        rs = int(indptr[r_j])
-        re = int(indptr[r_j + 1])
-        cols_j = indices[rs:re]
-        k_loc = max(float(np.max(col_stiff[cols_j])) if cols_j.size else 0.0, stiff_floor)
-        rho_j = (gamma_f * k_loc) / max(h2_j, 1.0e-6)
-        rho_clipped = min(max(rho_j, max(float(w_base[r_j]), lo_rho)), hi_rho)
-        w_out[r_j] = rho_clipped
+    h2_eq = row_sq[eq_idx]
+    valid_eq_mask = np.isfinite(h2_eq) & (h2_eq > 1.0e-12)
+    if np.any(valid_eq_mask):
+        eq_valid = eq_idx[valid_eq_mask]
+        h2_valid = h2_eq[valid_eq_mask]
+        k_loc_arr = np.full(eq_valid.size, stiff_floor, dtype=np.float64)
+        H_eq = H_csr[eq_valid, :]
+        if H_eq.nnz > 0:
+            eq_nnz_per_row = np.diff(H_eq.indptr)
+            non_empty = eq_nnz_per_row > 0
+            if np.any(non_empty):
+                starts = H_eq.indptr[:-1][non_empty]
+                row_max_stiff = np.maximum.reduceat(col_stiff[H_eq.indices], starts)
+                k_loc_arr[non_empty] = np.maximum(row_max_stiff, stiff_floor)
+        rho_arr = (gamma_f * k_loc_arr) / np.maximum(h2_valid, 1.0e-6)
+        lower_arr = np.maximum(w_base[eq_valid], lo_rho)
+        w_out[eq_valid] = np.minimum(np.maximum(rho_arr, lower_arr), hi_rho)
     return w_out
 
 

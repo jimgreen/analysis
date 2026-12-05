@@ -127,42 +127,6 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
     and aggregate result reporting.
     """
 
-    _AC_MEASUREMENT_DEVICE_TYPES = frozenset(
-        (
-            "ACNode",
-            "ACBranch",
-            "ACTransformer",
-            "ACThreeWindingTransformer",
-            "AC3WTransformer",
-            "ACBreak",
-            "ACZeroBranch",
-            "ACGenerator",
-            "ACLoad",
-            "ACPowerBalance",
-            "ACZeroBranchConstraint",
-            "ACBreakConstraint",
-            "ACACConverter",
-        )
-    )
-    _DC_MEASUREMENT_DEVICE_TYPES = frozenset(
-        (
-            "DCNode",
-            "DCBranch",
-            "DCBreak",
-            "DCZeroBranch",
-            "DCZeroBranchConstraint",
-            "DCBreakConstraint",
-            "DCGenerator",
-            "DCLoad",
-            "DCDCConverter",
-            "DCPowerBalance",
-        )
-    )
-    _HYBRID_MEASUREMENT_DEVICE_TYPES = frozenset(("DCACConverter",))
-    _VOLTAGE_MEASUREMENT_TYPES = frozenset(
-        ("V", "V_FROM", "V_TO", "V_THIRD", "V_GEN", "V_LOAD", "V_DC", "V_AC")
-    )
-    _VOLTAGE_MEASUREMENT_TYPE_TUPLE = tuple(_VOLTAGE_MEASUREMENT_TYPES)
     _MEASUREMENT_SIDE_BY_DEVICE_TYPE_CODE = {
         DEVICE_TYPE_ACNode: "ac",
         DEVICE_TYPE_ACBranch: "ac",
@@ -553,6 +517,7 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             replacement = type(self)(
                 e_file=self.e_file, meas_file=self.meas_file, parameters=self.params,
                 profile=self.profile_enabled, auto_prepare=False,
+                matrix_dump_dir=self.matrix_dump_dir,
                 power_flow_linear_solver=self.power_flow_linear_solver,
                 network=network if network is not None else self._prepare_network,
                 measurements=measurements if measurements is not None else self._prepare_measurements,
