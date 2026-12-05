@@ -86,7 +86,6 @@ from model.meas_model import (
     measurement_from_table_row,
     populate_bad_data_device_names,
     measurement_table_status_code,
-    normalize_pseudo_measurement_arrays,
     print_iteration as _print_iteration,
     print_iteration_header as _print_iteration_header,
 )
@@ -106,6 +105,7 @@ from secore.se_bdr_engine import (
     extract_electric_bdr_factor,
     filter_electric_fast_bad_items,
     finalize_masked_electric_result,
+    prioritize_unconverged_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
     resolve_electric_bdr_caps,
@@ -152,7 +152,7 @@ from secore.se_math import (
     propagate_iqr_cleaned_voltage_prior,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
-    run_huber_irls_warmup,  # 兼容测试 monkeypatch
+    run_huber_irls_warmup,  # noqa: F401  兼容测试 monkeypatch
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
@@ -3221,254 +3221,26 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._refresh_measurement_summary_cache()
         return self._active_measurement_keys
 
-    def _pseudo_measurement_table(
-        self,
-        names: Sequence[str],
-        device_types: Sequence[str],
-        device_names: Sequence[str],
-        meas_types: Sequence[str],
-        values: Sequence[float],
-        weight: float,
-        *,
-        idx_start: int = 0,
-        device_type_codes: Optional[Sequence[int]] = None,
-        meas_type_codes: Optional[Sequence[int]] = None,
-        device_positions: Optional[Sequence[int]] = None,
-    ) -> MeasurementTable:
-        row_count = max(
-            len(values),
-            len(names),
-            0 if device_type_codes is None else len(device_type_codes),
-            0 if meas_type_codes is None else len(meas_type_codes),
-            0 if device_positions is None else len(device_positions),
-        )
-        if row_count == 0:
-            empty_i64 = np.asarray([], dtype=np.int64)
-            empty_obj = np.asarray([], dtype=object)
-            empty_f = np.asarray([], dtype=np.float64)
-            empty_b = np.asarray([], dtype=bool)
-            empty_i16 = np.asarray([], dtype=np.int16)
-            return MeasurementTable(
-                idx=empty_i64,
-                name=empty_obj,
-                device_type=empty_obj,
-                device_name=empty_obj,
-                meas_type=empty_obj,
-                weight=empty_f,
-                valid=empty_b,
-                value=empty_f,
-                device_type_code=empty_i16,
-                angle_mask=empty_b,
-                status_code=empty_i16,
-                rows_by_device_type_code={},
-                device_name_id=empty_i64,
-                meas_type_code=empty_i16,
-                device_pos=empty_i64,
-            )
+    # 伪量测表构造/追加的公共实现位于 BaseElectricStateEstimator，此处仅提供 DC 差异钩子
+    def _measurement_table_snapshot(self) -> MeasurementTable:
+        return _measurement_table_from_array_view(self.measurements)
 
-        def object_array_or_empty(values_array, field_name: str) -> np.ndarray:
-            array = np.asarray(values_array, dtype=object)
-            if array.size == row_count:
-                return array
-            if array.size == 0:
-                return np.asarray([], dtype=object)
-            raise ValueError(f"pseudo measurement {field_name} array size does not match row count")
-
-        name_array = object_array_or_empty(names, "name")
-        device_type_array = object_array_or_empty(device_types, "device_type")
-        device_name_array = object_array_or_empty(device_names, "device_name")
-        meas_type_array = object_array_or_empty(meas_types, "meas_type")
-        if device_type_codes is None:
-            raise ValueError("pseudo measurement device_type_code is required; string fallback is disabled")
-        else:
-            device_type_code = np.asarray(device_type_codes, dtype=np.int16)
-            if device_type_code.size != row_count:
-                raise ValueError("pseudo measurement device_type_code array size does not match row count")
-        if meas_type_codes is None:
-            raise ValueError("pseudo measurement meas_type_code is required; string fallback is disabled")
-        else:
-            meas_type_code = np.asarray(meas_type_codes, dtype=np.int16)
-            if meas_type_code.size != row_count:
-                raise ValueError("pseudo measurement meas_type_code array size does not match row count")
-        if device_positions is None:
-            device_pos = np.full(row_count, -1, dtype=np.int64)
-        else:
-            device_pos = np.asarray(device_positions, dtype=np.int64)
-            if device_pos.size != row_count:
-                raise ValueError("pseudo measurement device_pos array size does not match row count")
-        explicit_weight_array = not np.isscalar(weight)
-        weight_array = (
-            np.full(row_count, float(weight), dtype=np.float64)
-            if not explicit_weight_array
-            else np.asarray(weight, dtype=np.float64)
-        )
-        if weight_array.size != row_count:
-            raise ValueError("pseudo measurement weight array size does not match row count")
-        value_array, weight_array = normalize_pseudo_measurement_arrays(
-            meas_type_code,
-            np.asarray(values, dtype=np.float64),
-            weight_array,
-            weight_v=self.pseudo_measurement_weight_v,
-            weight_pq=self.pseudo_measurement_weight_pq,
-            preserve_explicit_pq_weight=explicit_weight_array,
-            preserve_valid_v_prior=True,
-        )
-        return MeasurementTable(
-            idx=np.arange(int(idx_start), int(idx_start) + row_count, dtype=np.int64),
-            name=name_array,
-            device_type=device_type_array,
-            device_name=device_name_array,
-            meas_type=meas_type_array,
-            weight=weight_array,
-            valid=np.ones(row_count, dtype=bool),
-            value=value_array,
-            device_type_code=device_type_code,
-            angle_mask=np.zeros(row_count, dtype=bool),
-            status_code=np.full(row_count, MEAS_STATUS_PSEUDO, dtype=np.int16),
-            rows_by_device_type_code={
-                int(code): np.flatnonzero(device_type_code == code).astype(np.int64, copy=False)
-                for code in np.unique(device_type_code)
-            },
-            device_name_id=np.full(row_count, -1, dtype=np.int64),
-            meas_type_code=meas_type_code,
-            device_pos=device_pos,
-        )
-
-    def _append_pseudo_measurement_rows(
-        self,
-        next_idx: int,
-        names: Sequence[str],
-        device_types: Sequence[str],
-        device_names: Sequence[str],
-        meas_types: Sequence[str],
-        values: Sequence[float],
-        *,
-        weights=None,
-        record_summary: bool = True,
-        device_type_codes: Optional[Sequence[int]] = None,
-        meas_type_codes: Optional[Sequence[int]] = None,
-        device_positions: Optional[Sequence[int]] = None,
-    ) -> int:
-        row_count = max(
-            len(values),
-            len(names),
-            0 if device_type_codes is None else len(device_type_codes),
-            0 if meas_type_codes is None else len(meas_type_codes),
-            0 if device_positions is None else len(device_positions),
-        )
-        if row_count == 0:
-            return int(next_idx)
-        appended_table = self._pseudo_measurement_table(
-            names,
-            device_types,
-            device_names,
-            meas_types,
-            values,
-            self.pseudo_measurement_weight_pq if weights is None else weights,
-            idx_start=int(next_idx),
-            device_type_codes=device_type_codes,
-            meas_type_codes=meas_type_codes,
-            device_positions=device_positions,
-        )
-        self._append_pseudo_measurement_table(appended_table, record_summary=record_summary)
-        return int(next_idx) + row_count
-
-    def _append_pseudo_measurement_table(
-        self,
-        appended_table: MeasurementTable,
-        *,
-        record_summary: bool = True,
-    ) -> MeasurementTable:
-        row_count = int(appended_table.idx.size)
-        if row_count == 0:
-            return _measurement_table_from_array_view(self.measurements)
+    def _pseudo_append_base_table(self) -> Optional[MeasurementTable]:
         base_table = getattr(self.measurements, "table", None)
         if base_table is None:
             warnings.warn(
                 "DC SE pseudo measurement append requires a PPC-backed measurement table; skipped table append.",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
-            return _measurement_table_from_array_view(self.measurements)
-        base_count = int(base_table.idx.size)
-        total_count = base_count + row_count
-        base_device_pos = getattr(base_table, "device_pos", None)
-        if base_device_pos is not None:
-            base_device_pos = np.asarray(base_device_pos, dtype=np.int64)
-        appended_device_pos = getattr(appended_table, "device_pos", None)
-        if appended_device_pos is not None:
-            appended_device_pos = np.asarray(appended_device_pos, dtype=np.int64)
-        combined_table = concat_measurement_tables(base_table, appended_table)
-        rows_by_code = {
-            int(code): np.asarray(rows, dtype=np.int64).copy()
-            for code, rows in rows_by_device_type_code(base_table).items()
-        }
-        for code, rows in rows_by_device_type_code(appended_table).items():
-            tail_rows = np.asarray(rows, dtype=np.int64) + base_count
-            if int(code) in rows_by_code:
-                rows_by_code[int(code)] = np.concatenate((rows_by_code[int(code)], tail_rows))
-            else:
-                rows_by_code[int(code)] = tail_rows
-        combined_table.rows_by_device_type_code = rows_by_code
-        combined_device_pos = getattr(combined_table, "device_pos", None)
-        if combined_device_pos is None or np.asarray(combined_device_pos).size != total_count:
-            combined_device_pos = np.empty(total_count, dtype=np.int64)
-            combined_device_pos.fill(-1)
-            if base_device_pos is not None and base_device_pos.size == base_count:
-                combined_device_pos[:base_count] = base_device_pos
-            if appended_device_pos is not None and appended_device_pos.size == row_count:
-                combined_device_pos[base_count:total_count] = appended_device_pos
-        else:
-            combined_device_pos = np.asarray(combined_device_pos, dtype=np.int64)
-        combined_table.device_pos = combined_device_pos
-        invalid_device_pos_count = 0
-        if base_count and (base_device_pos is None or base_device_pos.size != base_count):
-            invalid_device_pos_count += base_count
-        if appended_device_pos is None or appended_device_pos.size != row_count:
-            invalid_device_pos_count += row_count
-        else:
-            invalid_device_pos_count += int(np.count_nonzero(appended_device_pos < 0))
-        if invalid_device_pos_count:
-            warnings.warn(
-                (
-                    "DC SE pseudo measurement append found "
-                    f"{invalid_device_pos_count} rows without valid device_pos; "
-                    "name-based device lookup is disabled."
-                ),
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        self.measurements = self._measurement_sequence_from_table(
-            combined_table,
-            normalized=getattr(self.measurements, "normalized", False),
-        )
-        self.measurement_table = combined_table
-        self._max_measurement_idx = max(
-            int(getattr(self, "_max_measurement_idx", 0) or 0),
-            int(np.max(appended_table.idx)),
-        )
+        return base_table
+
+    def _after_pseudo_table_append(self) -> None:
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
         self._weak_direction_candidate_jacobian_cache = None
         self._active_measurement_plan_tables_cache = None
         self._active_measurement_plan = None
-        if record_summary:
-            tail_type = np.asarray(appended_table.device_type_code, dtype=np.int16)
-            tail_meas = np.asarray(appended_table.meas_type_code, dtype=np.int16)
-            tail_pos = (
-                appended_device_pos
-                if appended_device_pos is not None and appended_device_pos.size == row_count
-                else np.full(row_count, -1, dtype=np.int64)
-            )
-            valid_tail = tail_pos >= 0
-            if np.any(valid_tail):
-                measurement_keys = self._active_measurement_key_array(
-                    tail_type[valid_tail],
-                    tail_pos[valid_tail],
-                    tail_meas[valid_tail],
-                )
-                self._append_active_measurement_key_array_cache(measurement_keys)
-        return base_table
 
     def _refresh_measurement_summary_cache(self) -> None:
         """Cache active measurement key sets and max row id for initialization scans."""
@@ -4533,32 +4305,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return np.asarray([], dtype=np.int64)
         selected = np.unique(selected)
         return selected[:max_add].astype(np.int64, copy=False)
-
-    def _add_structural_rank_restoring_pseudo_measurements(self, max_add: int) -> int:
-        """Add invalid real-measurement candidates that improve structural observability."""
-        candidates = self._rank_restoring_candidate_measurements()
-        selected_indices = self._rank_restoring_candidate_indices(candidates, max_add)
-        if selected_indices.size == 0:
-            return 0
-        next_idx = self._next_measurement_idx()
-        base_table_before = _measurement_table_from_array_view(self.measurements)
-        measurement_count_before = int(base_table_before.idx.size)
-        candidate_table = getattr(candidates, "table", None)
-        if candidate_table is None:
-            return 0
-        selected_rows = selected_indices.astype(np.int64, copy=False)
-        selected_table = measurement_table_take(candidate_table, selected_rows)
-        selected_count = int(selected_table.idx.size)
-        selected_table.idx = np.arange(next_idx, next_idx + selected_count, dtype=np.int64)
-        self._append_pseudo_measurement_table(selected_table)
-        refreshed = self._incremental_update_active_measurement_indexes(
-            MeasurementTableView(selected_table, normalized=True),
-            source_row_start=measurement_count_before,
-            master_table=base_table_before,
-        )
-        if not refreshed:
-            self._refresh_active_measurement_indexes()
-        return selected_count
 
     def _append_targeted_observability_pseudo(
         self,
@@ -8675,23 +8421,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
-            """未收敛态下抑制近临界健康测点因 1-h_ii -> 0 放大的假阳性，优先按加权残差 sqrt(w)*|r| 剔除显性坏数据。"""
-            if result.converged or len(cands) <= 1:
-                return cands
-            scored = []
-            for item in cands:
-                rp = int(getattr(item, "row_pos", -1))
-                w_i = float(masked_weights[rp]) if 0 <= rp < n_base else float(getattr(item.measurement, "weight", 0.0))
-                r_i = (
-                    float(result.residual[rp])
-                    if (result.residual is not None and 0 <= rp < result.residual.size)
-                    else float(item.residual)
-                )
-                scored.append((abs(r_i) * float(np.sqrt(max(w_i, 0.0))), item))
-            strong = [pair for pair in scored if pair[0] > float(threshold)]
-            chosen = strong if strong else scored
-            chosen.sort(key=lambda pair: pair[0], reverse=True)
-            return [pair[1] for pair in chosen]
+            return prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
 
         while True:
             if len(removed) >= burst_max_remove:
@@ -9266,7 +8996,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     _woodbury_u_cache=anchor_u_cache,
                     _skip_terminal_alm=True,
                 )
-                trial_obs = getattr(trial_result, "observability", None)
                 trial_single_capped = bool(getattr(trial_result, "_iter_capped", False))
                 prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                 cur_obj = float(trial_result.objective) if np.isfinite(trial_result.objective) else float("inf")

@@ -114,7 +114,10 @@ def test_alm_projection_and_hybrid_leverage_use_pardiso_without_splu_fallback():
 
     if is_mkl_pardiso_available():
         gain = (H_csr.T @ (diags(w_base) @ H_csr)).tocsc()
-        with patch("secore.se_math.SP_SPLU", side_effect=AssertionError("Should use MKL PARDISO instead of SP_SPLU")):
+        # 640 维低于 PARDISO 启用阈值 _PARDISO_MIN_STATE_COUNT（小网按设计走 CHOLMOD/LAPACK），测试内临时下调阈值
+        with patch("secore.se_math._PARDISO_MIN_STATE_COUNT", 0), patch(
+            "secore.se_math.SP_SPLU", side_effect=AssertionError("Should use MKL PARDISO instead of SP_SPLU")
+        ):
             lev = _estimate_leverage_hybrid_superlu(
                 H_csr,
                 gain,

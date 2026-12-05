@@ -133,6 +133,7 @@ from secore.se_math import (
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
+    warn_suppressed_exception,
 )
 from secore.se_wls_solver import (
     SolveFactorSnapshot,
@@ -3053,6 +3054,9 @@ class MultiEnergyEstimatorMixin:
                 diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
                 dead_th_mask = me_th_col_mask & (diag_pu <= 1.0e-6)
                 weak_th_mask = me_th_col_mask & (diag_pu <= 1.0e-3)
+                # 无阻尼步 SPD 分解失败时，SuperLU 慢速回退解出的步长必被下方“非有限/超大步长”检查判废并转入
+                # 阻尼重试；大网直接返回 NaN 进入同一重试路径，免除无效的数百毫秒级 SuperLU 分解
+                allow_slow_undamped = n_me_state < 500
                 eff_me_damp = damping_val
                 if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (diag_pu <= 1e-10))):
                     eff_me_damp = 1e-4
@@ -3119,6 +3123,7 @@ class MultiEnergyEstimatorMixin:
                             rhs_pu,
                             return_factor_diag=False,
                             damping=0.0,
+                            allow_slow_fallback=allow_slow_undamped,
                         )
                         if (not has_pin) and (not bool(np.any(weak_th_mask))) and (not bool(np.any(dead_th_mask))):
                             _me_solve_state["clean_unscaled"] = True
@@ -3899,8 +3904,8 @@ class MultiEnergyEstimatorMixin:
                                     accepted = True
                                     stationary = False
                                     break
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    warn_suppressed_exception("多能热力因果同步试探", _sup_exc)
 
             if not accepted:
                 prev_accepted_step_pu = None
@@ -5450,8 +5455,8 @@ class MultiEnergyEstimatorMixin:
                                         break
                                 if th_acc:
                                     continue
-                        except Exception:
-                            pass
+                        except Exception as _sup_exc:
+                            warn_suppressed_exception("多能热力子空间 KKT 修正试探", _sup_exc)
                         break
                 H_pu_m = H_csr_m.copy()
                 if H_pu_m.nnz > 0:
@@ -6353,7 +6358,6 @@ class MultiEnergyEstimatorMixin:
             _restore_me_fluid_states(snap_rescue_fl)
             return False
 
-        me_status_arr = measurement_table_status_code(self._multi_energy_measurement_table)
         cur_me_struct_rank: Optional[int] = None
         unlocked_me_full_solve = False
         me_round_idx = 0

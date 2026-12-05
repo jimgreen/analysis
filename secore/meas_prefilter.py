@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterable, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -1544,6 +1544,31 @@ def _node_limit_by_node_ids(
     return out if np.any(np.isfinite(out)) else None
 
 
+def _ppc_device_node_v_limits(
+    ppc: Mapping,
+    bus_table,
+    bus_lim,
+    table_key: str,
+    rows: np.ndarray,
+    node_col: int,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """按设备表 ``table_key`` 第 ``node_col`` 列的所接节点号，查取设备行对应的节点电压上下限（AC/DC 共用）。"""
+    if not bus_lim or rows.size == 0:
+        return None, None
+    arr = ppc.get(table_key)
+    if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
+        return None, None
+    ok = (rows >= 0) & (rows < arr.shape[0])
+    if not np.any(ok):
+        return None, None
+    nids = np.full(rows.size, -1, dtype=np.int64)
+    nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
+    return (
+        _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
+        _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),
+    )
+
+
 def _register_lookup(
     lookup: Dict[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]],
     dt_code: int,
@@ -1584,20 +1609,7 @@ def build_ac_device_limits_lookup(
         )
 
     def _node_v_limits(table_key: str, rows: np.ndarray, node_col: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        if not bus_lim or rows.size == 0:
-            return None, None
-        arr = ppc.get(table_key)
-        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
-            return None, None
-        ok = (rows >= 0) & (rows < arr.shape[0])
-        if not np.any(ok):
-            return None, None
-        nids = np.full(rows.size, -1, dtype=np.int64)
-        nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
-        return (
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),
-        )
+        return _ppc_device_node_v_limits(ppc, bus_table, bus_lim, table_key, rows, node_col)
 
     # 双端元件：支路 / 变压器 / 零阻 / 开关 / 断路器 / ACAC 换流器
     two_term_specs = (
@@ -1742,20 +1754,7 @@ def build_dc_device_limits_lookup(
         )
 
     def _node_v_limits(table_key: str, rows: np.ndarray, node_col: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        if not bus_lim or rows.size == 0:
-            return None, None
-        arr = ppc.get(table_key)
-        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
-            return None, None
-        ok = (rows >= 0) & (rows < arr.shape[0])
-        if not np.any(ok):
-            return None, None
-        nids = np.full(rows.size, -1, dtype=np.int64)
-        nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
-        return (
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),
-        )
+        return _ppc_device_node_v_limits(ppc, bus_table, bus_lim, table_key, rows, node_col)
 
     for dt_code, tbl_key in (
         (DEVICE_TYPE_DCBranch, "branch"),

@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import math
 import warnings
 from dataclasses import dataclass
@@ -77,6 +78,27 @@ _SPARSE_PATTERN_EXPANSION_CACHE = {}
 _SPARSE_PATTERN_LINEAR_INDEX_CACHE = {}
 _SPARSE_CSR_ROW_INDEX_CACHE = {}
 _MAX_DIRECT_NORMAL_ASSEMBLY_PAIRS = 2_000_000
+
+# 全局单调递增的 A·A^T 操作数装配版本号：求解器以 (id(A), version) 判定能否原位复用已分解数值，
+# 若版本号按对象各自从 0 计数，旧对象回收后新对象复用同一地址即会碰撞并误用旧矩阵数值分解。
+_AAT_ASSEMBLY_VERSION_COUNTER = itertools.count(1)
+
+
+def _next_aat_assembly_version() -> int:
+    """返回进程内全局唯一的 A·A^T 操作数装配版本号。"""
+    return next(_AAT_ASSEMBLY_VERSION_COUNTER)
+
+
+def warn_suppressed_exception(context: str, exc: BaseException) -> None:
+    """可选启发式步骤异常降级时发出可见告警（保持原降级行为，避免真实缺陷被静默掩盖）。
+
+    告警文本仅包含上下文与异常类型，借助 ``warnings`` 默认去重机制同一调用点只提示一次。
+    """
+    warnings.warn(
+        f"{context} 发生异常已降级跳过（{type(exc).__name__}）",
+        RuntimeWarning,
+        stacklevel=2,
+    )
 
 
 @dataclass(frozen=True)
@@ -1639,7 +1661,7 @@ class CholmodAAtNormalEquationPlan:
             shape=self.a_shape,
             copy=False,
         )
-        self.A._aat_assembly_version = 0
+        self.A._aat_assembly_version = _next_aat_assembly_version()
 
     @classmethod
     def from_jacobian(cls, H) -> "CholmodAAtNormalEquationPlan":
@@ -1782,7 +1804,7 @@ class CholmodAAtNormalEquationPlan:
             self.a_data.fill(0.0)
             self.rhs.fill(0.0)
 
-        self._assembly_version += 1
+        self._assembly_version = _next_aat_assembly_version()
         self.A._aat_assembly_version = self._assembly_version
         rhs = self.rhs.copy() if copy_rhs else self.rhs
         return self.A, rhs
@@ -4240,14 +4262,6 @@ def compute_adaptive_bad_threshold(
     uncalibrated_valid = valid & (~calibrated_mask)
     sqrt_w_all = np.sqrt(np.maximum(w_arr, 1e-12))
     if np.any(uncalibrated_valid):
-        global_real_m = valid & (w_arr > 0.5)
-        global_bg_prior = (
-            robust_half_normal_scale(
-                deatt_norm_arr[global_real_m if int(np.count_nonzero(global_real_m)) >= 6 else valid]
-            )
-            if int(np.count_nonzero(valid)) >= 4
-            else 1.0
-        )
 
         def _apply_sparse_fallback(ref_mask: np.ndarray, sparse_mask: np.ndarray, g_code: Optional[int]) -> None:
             nonlocal per_row_thr
@@ -7058,53 +7072,62 @@ def screen_initial_bad_data_fast(
 
     hit_row_parts: List[np.ndarray] = []
     hit_norm_parts: List[np.ndarray] = []
-    if direct_rows_list:
-        dir_arr = np.asarray(direct_rows_list, dtype=np.intp)
-        if dir_arr.size == 1 and cur_cholmod_factor is not None:
-            # 单条直通强峰须经单次回代核验临界量测保护，避免孤立临界量测在未收敛态被误判直通
-            dir_lev = exact_leverage_for_candidate_rows(cur_H, dir_arr, cur_cholmod_factor)
-            if dir_lev is not None and dir_lev.size == 1:
-                dir_pseudo = None if cur_is_pseudo is None else np.asarray(cur_is_pseudo, dtype=bool)[dir_arr]
-                dir_norm, _ = compute_normalized_residuals_for_bad_data(
-                    res[dir_arr],
-                    w_arr[dir_arr],
-                    dir_lev,
-                    is_pseudo=dir_pseudo,
-                )
-                dir_gate = float(eff_row_thr[dir_arr[0]]) if eff_row_thr is not None else thr
-                if float(dir_norm[0]) > dir_gate:
-                    hit_row_parts.append(dir_arr)
-                    hit_norm_parts.append(dir_norm)
-            else:
-                hit_row_parts.append(dir_arr)
-                hit_norm_parts.append(np.asarray(direct_norms_list, dtype=np.float64))
-        else:
-            hit_row_parts.append(dir_arr)
-            hit_norm_parts.append(np.asarray(direct_norms_list, dtype=np.float64))
+    # 直通强峰值统一经精确回代核验临界量测保护（避免孤立临界量测在未收敛态被误判直通）：
+    # 在回代预算内与待核验行合并为单次批量回代；超出预算的直通峰值保留保守严格下界直接判坏。
+    dir_arr = np.asarray(direct_rows_list, dtype=np.intp)
+    dir_lb = np.asarray(direct_norms_list, dtype=np.float64)
+    dir_check = np.empty(0, dtype=np.intp)
+    if dir_arr.size and cur_cholmod_factor is not None:
+        n_dir_check = min(int(dir_arr.size), max(int(eff_verify_cap), 1))
+        dir_check = dir_arr[:n_dir_check]
+        if n_dir_check < dir_arr.size:
+            hit_row_parts.append(dir_arr[n_dir_check:])
+            hit_norm_parts.append(dir_lb[n_dir_check:])
+    elif dir_arr.size:
+        hit_row_parts.append(dir_arr)
+        hit_norm_parts.append(dir_lb)
 
-    if verify_rows.size > 0:
-        exact_lev = exact_leverage_for_candidate_rows(cur_H, verify_rows, cur_cholmod_factor)
-        if exact_lev is None or exact_lev.size != verify_rows.size:
+    query_rows = verify_rows
+    if dir_check.size:
+        query_rows = np.unique(np.concatenate((dir_check, verify_rows)).astype(np.intp, copy=False))
+    if query_rows.size > 0:
+        exact_lev_all = exact_leverage_for_candidate_rows(cur_H, query_rows, cur_cholmod_factor)
+        if exact_lev_all is None or exact_lev_all.size != query_rows.size:
+            if dir_check.size:
+                # 回代失败时直通峰值退回原有保守严格下界判定
+                hit_row_parts.append(dir_check)
+                hit_norm_parts.append(dir_lb[: dir_check.size])
             if not hit_row_parts:
                 return "need_full", None, None
         else:
-            cand_pseudo = None if cur_is_pseudo is None else np.asarray(cur_is_pseudo, dtype=bool)[verify_rows]
-            exact_norm, _ = compute_normalized_residuals_for_bad_data(
-                res[verify_rows],
-                w_arr[verify_rows],
-                exact_lev,
-                is_pseudo=cand_pseudo,
+            q_pseudo = None if cur_is_pseudo is None else np.asarray(cur_is_pseudo, dtype=bool)[query_rows]
+            q_norm, _ = compute_normalized_residuals_for_bad_data(
+                res[query_rows],
+                w_arr[query_rows],
+                exact_lev_all,
+                is_pseudo=q_pseudo,
             )
-            accept_gate = max(thr, float(min_truncated_norm)) if (truncated or min_lower_bound is not None) else thr
-            verify_gate = (
-                np.maximum(accept_gate, eff_row_thr[verify_rows])
-                if eff_row_thr is not None
-                else accept_gate
-            )
-            hit_local = np.flatnonzero(exact_norm > verify_gate)
-            if hit_local.size > 0:
-                hit_row_parts.append(verify_rows[hit_local])
-                hit_norm_parts.append(exact_norm[hit_local])
+            if dir_check.size:
+                d_pos = np.searchsorted(query_rows, dir_check)
+                d_norm = q_norm[d_pos]
+                d_gate = np.maximum(thr, eff_row_thr[dir_check]) if eff_row_thr is not None else thr
+                d_hit = d_norm > d_gate
+                if np.any(d_hit):
+                    hit_row_parts.append(dir_check[d_hit])
+                    hit_norm_parts.append(d_norm[d_hit])
+            if verify_rows.size > 0:
+                v_pos = np.searchsorted(query_rows, verify_rows)
+                exact_norm = q_norm[v_pos]
+                accept_gate = max(thr, float(min_truncated_norm)) if (truncated or min_lower_bound is not None) else thr
+                verify_gate = (
+                    np.maximum(accept_gate, eff_row_thr[verify_rows])
+                    if eff_row_thr is not None
+                    else accept_gate
+                )
+                hit_local = np.flatnonzero(exact_norm > verify_gate)
+                if hit_local.size > 0:
+                    hit_row_parts.append(verify_rows[hit_local])
+                    hit_norm_parts.append(exact_norm[hit_local])
 
     if not hit_row_parts:
         return "need_full", None, None
@@ -10333,7 +10356,7 @@ def run_equilibrated_alm_manifold_projection(
                             shape=(n_free, kz_s),
                         )
                         A_s_csc = SP_HSTACK([A_s_csc, Ez_s], format="csc")
-                    _alm_a_ver += 1
+                    _alm_a_ver = _next_aat_assembly_version()
                     try:
                         A_s_csc._aat_assembly_version = _alm_a_ver
                     except Exception:
@@ -10443,7 +10466,7 @@ def run_equilibrated_alm_manifold_projection(
                     shape=(n_state, k_z),
                 )
                 A_csc = SP_HSTACK([A_csc, E_z], format="csc")
-            _alm_a_ver += 1
+            _alm_a_ver = _next_aat_assembly_version()
             try:
                 A_csc._aat_assembly_version = _alm_a_ver
             except Exception:
@@ -10594,7 +10617,6 @@ def run_equilibrated_alm_manifold_projection(
             for _inner_k in range(int(max_inner)):
                 res_s = res_cur.copy()
                 res_s[eq_idx] += lam_shift
-                obj_s = float(np.dot(w_alm, res_s * res_s))
                 H_cur = H_outer if _inner_k == 0 else jacobian_fn(x_cur)
                 if H_cur is None:
                     break

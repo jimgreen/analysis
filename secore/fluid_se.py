@@ -93,6 +93,7 @@ from secore.se_math import (
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
+    warn_suppressed_exception,
 )
 from secore.se_wls_solver import (
     SolveFactorSnapshot,
@@ -6912,8 +6913,8 @@ class FluidStateEstimator:
                                     accepted = True
                                     break
                                 pc_step *= 0.5
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        warn_suppressed_exception("流体管段割线预校正试探", _sup_exc)
                     finally:
                         self._pipe_law_secant_q = None
                         # 严防割线 Predictor-Corrector 产生的 H_sec_pc 因子回流污染后续正常步冻结上下文与终轮快照

@@ -166,6 +166,7 @@ from secore.se_bdr_engine import (
     compute_electric_fast_row_thresholds,
     ensure_usable_aat_solver,
     finalize_masked_electric_result,
+    prioritize_unconverged_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
     restore_electric_bdr_runtime,
@@ -226,6 +227,7 @@ from secore.se_math import (
     unanchored_angle_state_indices,
     unanchored_voltage_island_state_indices,
     unmask_pseudo_paired_gross_errors,
+    warn_suppressed_exception,
 )
 from secore.se_wls_solver import (
     build_fast_full_rank_observability,
@@ -4892,7 +4894,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             existing_sorted.sort()
         # AC 侧、DC 侧与 DCACConverter 换流器设备类型码完全互斥，各自内部已完成保序去重，
         # 无需将数万条 AC/DC 键装箱进 Python set 再跨侧全量排序查重。
-        conv_added_keys: set = set()
         allowed_codes_by_device = {
             DEVICE_TYPE_ACGenerator: (MEAS_TYPE_P_GEN, MEAS_TYPE_Q_GEN),
             DEVICE_TYPE_ACLoad: (MEAS_TYPE_P_LOAD, MEAS_TYPE_Q_LOAD),
@@ -4912,7 +4913,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         mt_chunks: List[np.ndarray] = []
         val_chunks: List[np.ndarray] = []
         next_idx = self._next_measurement_idx()
-        pack_key = self._packed_measurement_key
         pack_key_array = self._packed_measurement_key_array
         voltage_covered = self._voltage_pseudo_is_covered_by_code
         # 预取真实电压观测集合并转为排序数组，供后续全向量化查重
@@ -7677,8 +7677,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                         residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                                     prev_step_accepted = False
                                     break
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        warn_suppressed_exception("混联 PQ 子空间局部修正试探", _sup_exc)
             if accepted_step is not None and accepted_step < 1e-3 and max_correction > 1e-2:
                 micro_step_streak += 1
                 fullstep_osc_streak = 0
@@ -10819,23 +10819,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
-            """未收敛态下抑制近临界健康测点因 1-h_ii -> 0 放大的假阳性，优先按加权残差 sqrt(w)*|r| 剔除显性坏数据。"""
-            if result.converged or len(cands) <= 1:
-                return cands
-            scored = []
-            for item in cands:
-                rp = int(getattr(item, "row_pos", -1))
-                w_i = float(masked_weights[rp]) if 0 <= rp < n_base else float(getattr(item.measurement, "weight", 0.0))
-                r_i = (
-                    float(result.residual[rp])
-                    if (result.residual is not None and 0 <= rp < result.residual.size)
-                    else float(item.residual)
-                )
-                scored.append((abs(r_i) * float(np.sqrt(max(w_i, 0.0))), item))
-            strong = [pair for pair in scored if pair[0] > float(threshold)]
-            chosen = strong if strong else scored
-            chosen.sort(key=lambda pair: pair[0], reverse=True)
-            return [pair[1] for pair in chosen]
+            return prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
 
         def _try_hybrid_secant_convexification(*, for_bdr_recovery: bool = False) -> bool:
             """交直流混合网分桶定权 Cauchy-Lorentz 割线凸化同伦镇定（委托公共 se_bdr_engine）。"""
@@ -11576,7 +11560,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     _skip_terminal_alm=True,
                     _max_iter_cap=single_hyb_iter_cap,
                 )
-                trial_obs = getattr(trial_result, "observability", None)
                 trial_coarse_stopped = bool(getattr(trial_result, "_coarse_stopped", False))
                 trial_iter_capped = bool(getattr(trial_result, "_iter_capped", False))
                 prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")

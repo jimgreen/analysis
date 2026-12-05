@@ -52,6 +52,7 @@ from secore.se_math import (
     screen_initial_bad_data_fast,
     solve_woodbury_after_row_removal,
     unmask_pseudo_paired_gross_errors,
+    warn_suppressed_exception,
 )
 from secore.se_wls_solver import make_factor_snapshot
 
@@ -73,6 +74,32 @@ def ensure_usable_aat_solver(
     if getattr(solver, "_cholmod_disabled", False):
         return CholmodAAtNormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
     return solver
+
+
+def prioritize_unconverged_candidates(
+    cands: List[BadDataItem],
+    result: Any,
+    masked_weights: np.ndarray,
+    n_base: int,
+    threshold: float,
+) -> List[BadDataItem]:
+    """未收敛态下抑制近临界健康测点因 1-h_ii -> 0 放大的假阳性，优先按加权残差 sqrt(w)*|r| 剔除显性坏数据。
+
+    已收敛或候选不足 2 条时原样返回；否则优先保留加权残差超过阈值的显性候选并按其降序排列。
+    """
+    if result.converged or len(cands) <= 1:
+        return cands
+    residual = result.residual
+    scored = []
+    for item in cands:
+        rp = int(getattr(item, "row_pos", -1))
+        w_i = float(masked_weights[rp]) if 0 <= rp < n_base else float(getattr(item.measurement, "weight", 0.0))
+        r_i = float(residual[rp]) if (residual is not None and 0 <= rp < residual.size) else float(item.residual)
+        scored.append((abs(r_i) * float(np.sqrt(max(w_i, 0.0))), item))
+    strong = [pair for pair in scored if pair[0] > float(threshold)]
+    chosen = strong if strong else scored
+    chosen.sort(key=lambda pair: pair[0], reverse=True)
+    return [pair[1] for pair in chosen]
 
 
 def extract_bound_factor(entry: Any, H: Any) -> Any:
@@ -921,8 +948,8 @@ def run_transactional_post_bdr_re_inclusion(
         finally:
             if not accepted and rollback_fn is not None:
                 rollback_fn(snap)
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        warn_suppressed_exception("终解后验一致性重纳入", _sup_exc)
     return False, result, [], []
 
 

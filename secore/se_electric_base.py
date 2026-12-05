@@ -30,9 +30,15 @@ from model.meas_model import (
     measurement_table_bad_data_protected_mask,
     measurement_table_from_measurements,
     measurement_table_status_code,
+    normalize_pseudo_measurement_arrays,
     populate_bad_data_device_names,
 )
-from secore.se_array_plan import MeasurementPlanTable, measurement_table_take
+from secore.se_array_plan import (
+    MeasurementPlanTable,
+    concat_measurement_tables,
+    measurement_table_take,
+    rows_by_device_type_code,
+)
 from secore.se_math import (
     LowerNormalEquationCscPlan,
     cholmod_lower_csc_available,
@@ -1172,6 +1178,300 @@ class BaseElectricStateEstimator:
             device_positions=device_pos[rows],
         )
         return MeasurementTableView(candidate_table, normalized=True)
+
+    # ------------------------------------------------------------------
+    # 伪量测表构造与追加（AC / DC 公共实现，差异通过类属性与钩子方法表达）
+    # ------------------------------------------------------------------
+    #: 伪量测表是否显式填充 device_name_id=-1 及缺省 device_pos=-1（DC 为 True，AC 保留 None 语义）
+    _pseudo_table_fill_device_ids: bool = True
+    #: 禁止生成伪量测的量测类型码及其报错信息（AC 禁止相角伪量测）
+    _pseudo_forbidden_meas_type_codes: Tuple[int, ...] = ()
+    _pseudo_forbidden_meas_type_message: str = "pseudo measurement meas_type_code is prohibited"
+
+    def _measurement_table_snapshot(self) -> MeasurementTable:
+        """返回当前全量量测对应的 MeasurementTable（子类按自身量测容器实现）。"""
+        raise NotImplementedError
+
+    def _pseudo_append_base_table(self) -> Optional[MeasurementTable]:
+        """返回追加伪量测时作为基底的量测表；返回 None 表示跳过追加。"""
+        return self._measurement_table_snapshot()
+
+    def _after_pseudo_table_append(self) -> None:
+        """伪量测追加完成后的缓存失效钩子（默认无操作）。"""
+
+    def _pseudo_measurement_table(
+        self,
+        names: Sequence[str],
+        device_types: Sequence[str],
+        device_names: Sequence[str],
+        meas_types: Sequence[str],
+        values: Sequence[float],
+        weight: float,
+        *,
+        idx_start: int = 0,
+        device_type_codes: Optional[Sequence[int]] = None,
+        meas_type_codes: Optional[Sequence[int]] = None,
+        device_positions: Optional[Sequence[int]] = None,
+    ) -> MeasurementTable:
+        """由类型码数组构造伪量测 MeasurementTable（严禁字符串回退）。"""
+        fill_ids = bool(self._pseudo_table_fill_device_ids)
+        row_count = max(
+            len(values),
+            len(names),
+            0 if device_type_codes is None else len(device_type_codes),
+            0 if meas_type_codes is None else len(meas_type_codes),
+            0 if device_positions is None else len(device_positions),
+        )
+        if row_count == 0:
+            empty_i64 = np.asarray([], dtype=np.int64)
+            empty_obj = np.asarray([], dtype=object)
+            empty_f = np.asarray([], dtype=np.float64)
+            empty_b = np.asarray([], dtype=bool)
+            empty_i16 = np.asarray([], dtype=np.int16)
+            extra = {"device_name_id": empty_i64} if fill_ids else {}
+            return MeasurementTable(
+                idx=empty_i64,
+                name=empty_obj,
+                device_type=empty_obj,
+                device_name=empty_obj,
+                meas_type=empty_obj,
+                weight=empty_f,
+                valid=empty_b,
+                value=empty_f,
+                device_type_code=empty_i16,
+                angle_mask=empty_b,
+                status_code=empty_i16,
+                rows_by_device_type_code={},
+                meas_type_code=empty_i16,
+                device_pos=empty_i64,
+                **extra,
+            )
+
+        def object_array_or_empty(values_array, field_name: str) -> np.ndarray:
+            array = np.asarray(values_array, dtype=object)
+            if array.size == row_count:
+                return array
+            if array.size == 0:
+                return np.asarray([], dtype=object)
+            raise ValueError(f"pseudo measurement {field_name} array size does not match row count")
+
+        name_array = object_array_or_empty(names, "name")
+        device_type_array = object_array_or_empty(device_types, "device_type")
+        device_name_array = object_array_or_empty(device_names, "device_name")
+        meas_type_array = object_array_or_empty(meas_types, "meas_type")
+        if device_type_codes is None:
+            raise ValueError("pseudo measurement device_type_code array is required; string fallback is disabled")
+        device_type_code = np.asarray(device_type_codes, dtype=np.int16)
+        if device_type_code.size != row_count:
+            raise ValueError("pseudo measurement device_type_code array size does not match row count")
+        if meas_type_codes is None:
+            raise ValueError("pseudo measurement meas_type_code array is required; string fallback is disabled")
+        meas_type_code = np.asarray(meas_type_codes, dtype=np.int16)
+        if meas_type_code.size != row_count:
+            raise ValueError("pseudo measurement meas_type_code array size does not match row count")
+        if self._pseudo_forbidden_meas_type_codes and np.any(
+            np.isin(meas_type_code, np.asarray(self._pseudo_forbidden_meas_type_codes, dtype=np.int16))
+        ):
+            raise ValueError(self._pseudo_forbidden_meas_type_message)
+        if device_positions is None:
+            device_pos = np.full(row_count, -1, dtype=np.int64) if fill_ids else None
+        else:
+            device_pos = np.asarray(device_positions, dtype=np.int64)
+            if device_pos.size != row_count:
+                raise ValueError("pseudo measurement device_pos array size does not match row count")
+        explicit_weight_array = not np.isscalar(weight)
+        weight_array = (
+            np.full(row_count, float(weight), dtype=np.float64)
+            if not explicit_weight_array
+            else np.asarray(weight, dtype=np.float64)
+        )
+        if weight_array.size != row_count:
+            raise ValueError("pseudo measurement weight array size does not match row count")
+        value_array, weight_array = normalize_pseudo_measurement_arrays(
+            meas_type_code,
+            np.asarray(values, dtype=np.float64),
+            weight_array,
+            weight_v=self.pseudo_measurement_weight_v,
+            weight_pq=self.pseudo_measurement_weight_pq,
+            preserve_explicit_pq_weight=explicit_weight_array,
+            preserve_valid_v_prior=True,
+        )
+        extra = {"device_name_id": np.full(row_count, -1, dtype=np.int64)} if fill_ids else {}
+        return MeasurementTable(
+            idx=np.arange(int(idx_start), int(idx_start) + row_count, dtype=np.int64),
+            name=name_array,
+            device_type=device_type_array,
+            device_name=device_name_array,
+            meas_type=meas_type_array,
+            weight=weight_array,
+            valid=np.ones(row_count, dtype=bool),
+            value=value_array,
+            device_type_code=device_type_code,
+            angle_mask=np.zeros(row_count, dtype=bool),
+            status_code=np.full(row_count, MEAS_STATUS_PSEUDO, dtype=np.int16),
+            rows_by_device_type_code={
+                int(code): np.flatnonzero(device_type_code == code).astype(np.int64, copy=False)
+                for code in np.unique(device_type_code)
+            },
+            meas_type_code=meas_type_code,
+            device_pos=device_pos,
+            **extra,
+        )
+
+    def _append_pseudo_measurement_rows(
+        self,
+        next_idx: int,
+        names: Sequence[str],
+        device_types: Sequence[str],
+        device_names: Sequence[str],
+        meas_types: Sequence[str],
+        values: Sequence[float],
+        *,
+        weights=None,
+        record_summary: bool = True,
+        device_type_codes: Optional[Sequence[int]] = None,
+        meas_type_codes: Optional[Sequence[int]] = None,
+        device_positions: Optional[Sequence[int]] = None,
+    ) -> int:
+        """构造并追加一批伪量测行，返回下一个可用量测序号。"""
+        row_count = max(
+            len(values),
+            len(names),
+            0 if device_type_codes is None else len(device_type_codes),
+            0 if meas_type_codes is None else len(meas_type_codes),
+            0 if device_positions is None else len(device_positions),
+        )
+        if row_count == 0:
+            return int(next_idx)
+        appended_table = self._pseudo_measurement_table(
+            names,
+            device_types,
+            device_names,
+            meas_types,
+            values,
+            self.pseudo_measurement_weight_pq if weights is None else weights,
+            idx_start=int(next_idx),
+            device_type_codes=device_type_codes,
+            meas_type_codes=meas_type_codes,
+            device_positions=device_positions,
+        )
+        self._append_pseudo_measurement_table(appended_table, record_summary=record_summary)
+        return int(next_idx) + row_count
+
+    def _append_pseudo_measurement_table(
+        self,
+        appended_table: MeasurementTable,
+        *,
+        record_summary: bool = True,
+    ) -> MeasurementTable:
+        """将伪量测表拼接到全量量测之后并同步设备分组、device_pos 与活跃量测键缓存，返回拼接前的基底表。"""
+        row_count = int(appended_table.idx.size)
+        if row_count == 0:
+            return self._measurement_table_snapshot()
+        base_table = self._pseudo_append_base_table()
+        if base_table is None:
+            return self._measurement_table_snapshot()
+        base_count = int(base_table.idx.size)
+        total_count = base_count + row_count
+        base_device_pos = getattr(base_table, "device_pos", None)
+        if base_device_pos is not None:
+            base_device_pos = np.asarray(base_device_pos, dtype=np.int64)
+        appended_device_pos = getattr(appended_table, "device_pos", None)
+        if appended_device_pos is not None:
+            appended_device_pos = np.asarray(appended_device_pos, dtype=np.int64)
+        combined_table = concat_measurement_tables(base_table, appended_table)
+        rows_by_code = {
+            int(code): np.asarray(rows, dtype=np.int64).copy()
+            for code, rows in rows_by_device_type_code(base_table).items()
+        }
+        for code, rows in rows_by_device_type_code(appended_table).items():
+            tail_rows = np.asarray(rows, dtype=np.int64) + base_count
+            if int(code) in rows_by_code:
+                rows_by_code[int(code)] = np.concatenate((rows_by_code[int(code)], tail_rows))
+            else:
+                rows_by_code[int(code)] = tail_rows
+        combined_table.rows_by_device_type_code = rows_by_code
+        combined_device_pos = getattr(combined_table, "device_pos", None)
+        if combined_device_pos is None or np.asarray(combined_device_pos).size != total_count:
+            combined_device_pos = np.empty(total_count, dtype=np.int64)
+            combined_device_pos.fill(-1)
+            if base_device_pos is not None and base_device_pos.size == base_count:
+                combined_device_pos[:base_count] = base_device_pos
+            if appended_device_pos is not None and appended_device_pos.size == row_count:
+                combined_device_pos[base_count:total_count] = appended_device_pos
+        else:
+            combined_device_pos = np.asarray(combined_device_pos, dtype=np.int64)
+        combined_table.device_pos = combined_device_pos
+        invalid_device_pos_count = 0
+        if base_count and (base_device_pos is None or base_device_pos.size != base_count):
+            invalid_device_pos_count += base_count
+        if appended_device_pos is None or appended_device_pos.size != row_count:
+            invalid_device_pos_count += row_count
+        else:
+            invalid_device_pos_count += int(np.count_nonzero(appended_device_pos < 0))
+        if invalid_device_pos_count:
+            warnings.warn(
+                (
+                    f"{self._estimator_label} pseudo measurement append found "
+                    f"{invalid_device_pos_count} rows without valid device_pos; "
+                    "name-based device lookup is disabled."
+                ),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        self.measurements = self._measurement_sequence_from_table(
+            combined_table,
+            normalized=getattr(self.measurements, "normalized", False),
+        )
+        self.measurement_table = combined_table
+        self._max_measurement_idx = max(
+            int(getattr(self, "_max_measurement_idx", 0) or 0),
+            int(np.max(appended_table.idx)),
+        )
+        self._after_pseudo_table_append()
+        if record_summary:
+            tail_type = np.asarray(appended_table.device_type_code, dtype=np.int16)
+            tail_meas = np.asarray(appended_table.meas_type_code, dtype=np.int16)
+            tail_pos = (
+                appended_device_pos
+                if appended_device_pos is not None and appended_device_pos.size == row_count
+                else np.full(row_count, -1, dtype=np.int64)
+            )
+            valid_tail = tail_pos >= 0
+            if np.any(valid_tail):
+                measurement_keys = self._active_measurement_key_array(
+                    tail_type[valid_tail].astype(np.int64, copy=False),
+                    tail_pos[valid_tail].astype(np.int64, copy=False),
+                    tail_meas[valid_tail].astype(np.int64, copy=False),
+                )
+                self._append_active_measurement_key_array_cache(measurement_keys)
+        return base_table
+
+    def _add_structural_rank_restoring_pseudo_measurements(self, max_add: int) -> int:
+        """仅追加能提升结构可观测性的无效真实量测候选（作为低权伪量测）。"""
+        candidates = self._rank_restoring_candidate_measurements()
+        selected_indices = self._rank_restoring_candidate_indices(candidates, max_add)
+        if selected_indices.size == 0:
+            return 0
+        next_idx = self._next_measurement_idx()
+        base_table_before = self._measurement_table_snapshot()
+        measurement_count_before = int(base_table_before.idx.size)
+        candidate_table = getattr(candidates, "table", None)
+        if candidate_table is None:
+            return 0
+        selected_rows = np.asarray(selected_indices, dtype=np.int64)
+        selected_table = measurement_table_take(candidate_table, selected_rows)
+        selected_count = int(selected_table.idx.size)
+        selected_table.idx = np.arange(next_idx, next_idx + selected_count, dtype=np.int64)
+        self._append_pseudo_measurement_table(selected_table)
+        refreshed = self._incremental_update_active_measurement_indexes(
+            MeasurementTableView(selected_table, normalized=True),
+            source_row_start=measurement_count_before,
+            master_table=base_table_before,
+        )
+        if not refreshed:
+            self._refresh_active_measurement_indexes()
+        return selected_count
 
     def run(
         self,

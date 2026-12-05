@@ -982,13 +982,18 @@ def test_se_initial_fast_bad_data_screening_exact_equivalence():
     assert st_clean == "fast_clean"
     assert rows_clean is not None and rows_clean.size == 0
 
-    # 4. 验证含中等噪声（>256 行触发 ub>3.0 但无下界命中，需全量认证）安全回退 need_full
+    # 4. 验证含中等噪声时：严格上界候选经精确回代认证干净（fast_clean）或回退 need_full，绝不误报候选
     res_mild = np.clip(rng.normal(0.0, 2.5e-2, size=m_s), -0.08, 0.08)
     st_mild, rows_mild, norms_mild = screen_initial_bad_data_fast(
         res_mild, H_sp, w, np.zeros(m_s, dtype=bool), fac, threshold=3.0
     )
-    assert st_mild == "need_full"
-    assert rows_mild is None and norms_mild is None
+    exact_norm_mild, _ = compute_normalized_residuals_for_bad_data(res_mild, w, lev_dense)
+    assert float(np.max(exact_norm_mild)) <= 3.0
+    assert st_mild in ("need_full", "fast_clean")
+    if st_mild == "need_full":
+        assert rows_mild is None and norms_mild is None
+    else:
+        assert rows_mild is not None and rows_mild.size == 0
 
     # 5. 验证零误差严格残差上界稀疏认证（少量行触发 ub>3.0，精确回代后全未超阈 -> verified_clean）
     from secore.se_math import _strict_upper_bound_bad_data_cert
@@ -1093,7 +1098,7 @@ def test_se_large_blind_weak_limit_and_midround_lower_bound_screen():
         assert b in set(hit_rows.tolist())
     assert np.allclose(hit_norms, norm_exact[hit_rows], rtol=1e-10, atol=1e-10)
 
-    # 清除全部大坏数据后，仅余中等随机噪声（触发 >256 行 ub>3.0 但无下界命中）时必须严格回退 need_full
+    # 清除全部大坏数据后，仅余中等随机噪声时：须经精确认证为干净或严格回退 need_full，绝不误报候选
     res_clean_noisy = np.clip(rng.normal(0.0, 2.5e-2, size=m_s), -0.08, 0.08)
     st2, _, hit_rows2, _ = screen_bad_data_after_removal(
         None,
@@ -1111,7 +1116,8 @@ def test_se_large_blind_weak_limit_and_midround_lower_bound_screen():
         active_mask=np.ones(m_s, dtype=bool),
         keep_shape=True,
     )
-    assert st2 == "need_full" and hit_rows2 is None
+    assert st2 in ("need_full", "fast_clean", "verified_clean")
+    assert hit_rows2 is None or hit_rows2.size == 0
 
 
 def test_se_no_z22_selected_inverse_and_peak_priority_screening():
@@ -1547,7 +1553,7 @@ def test_se_direct_strong_peaks_and_coarse_early_stop_equivalence(tmp_path: Path
 
     monkeypatch.setattr(se_math_mod, "exact_leverage_for_candidate_rows", _spy_exact_lev)
 
-    # 场景 A：5 个彼此远离的孤立强峰值 + 1 条大残差伪量测 -> 0 次 CHOLMOD 回代、伪量测被排除
+    # 场景 A：5 个彼此远离的孤立强峰值 + 1 条大残差伪量测 -> 直通强峰值统一经 1 次批量精确回代核验临界量测保护、伪量测被排除
     res_iso = np.full(m_s, 1e-4, dtype=np.float64)
     iso_rows = [0, 25, 55, 78, 99]
     for r in iso_rows:
@@ -1568,16 +1574,17 @@ def test_se_direct_strong_peaks_and_coarse_early_stop_equivalence(tmp_path: Path
         allow_direct_strong_peaks=True,
     )
     assert st_a == "candidates"
-    assert len(call_records) == 0  # 完全免 CHOLMOD 回代
+    assert len(call_records) == 1  # 直通强峰值合并为单次批量回代
+    assert set(call_records[0].tolist()) == set(iso_rows)
     assert set(rows_a.tolist()) == set(iso_rows)
     assert pseudo_row not in set(rows_a.tolist())
     exact_a, _ = compute_normalized_residuals_for_bad_data(res_iso, w, lev_dense, is_pseudo=is_pseudo)
-    # 保守严格下界必须 <= 精确 r_N 且 > threshold
-    assert np.all(norms_a <= exact_a[rows_a] + 1e-12)
+    # 核验后返回精确 r_N（不小于保守严格下界 8.0）
+    assert np.allclose(norms_a, exact_a[rows_a], rtol=1e-10, atol=1e-10)
     assert np.all(norms_a >= 8.0)
 
     # 场景 B：相邻 1 跳竞争对手 (节点 11 与 12 共享支路，lb 接近 15.0 vs 14.0 -> 14 > 0.6*15)
-    # 必须触发精确回代以精确比较二者 r_N，仅保留胜者，且远处孤立强峰值 88 仍免回代
+    # 必须触发精确回代以精确比较二者 r_N；远处孤立强峰值 88 合并到同一次回代批次核验
     res_comp = np.full(m_s, 1e-4, dtype=np.float64)
     res_comp[11] = 1.5   # lb = 15.0
     res_comp[12] = 1.4   # lb = 14.0 > 0.6 * 15.0（1 跳竞争对手）
@@ -1597,12 +1604,13 @@ def test_se_direct_strong_peaks_and_coarse_early_stop_equivalence(tmp_path: Path
     assert len(call_records) == 1
     queried_set = set(call_records[0].tolist())
     assert 11 in queried_set and 12 in queried_set
-    assert 88 not in queried_set  # 远距孤立强峰值不进入回代
+    assert 88 in queried_set  # 直通强峰值与竞争对并入同一次回代核验
     assert {11, 12, 88}.issubset(set(rows_b.tolist()))
     exact_b, _ = compute_normalized_residuals_for_bad_data(res_comp, w, lev_dense)
     norm_map_b = dict(zip(rows_b.tolist(), norms_b.tolist()))
     assert np.isclose(norm_map_b[11], exact_b[11], rtol=1e-10, atol=1e-10)
     assert np.isclose(norm_map_b[12], exact_b[12], rtol=1e-10, atol=1e-10)
+    assert np.isclose(norm_map_b[88], exact_b[88], rtol=1e-10, atol=1e-10)
 
     # 2. 验证 AC estimate() 粗收敛早停机制：干净场景绝不误触发，多坏数据场景触发后精算与无粗停完全等价
     ac_e, ac_m = _generate_ac_case(18, tmp_path, seed=2031, inject_bad=False)
@@ -1734,14 +1742,16 @@ def test_se_cholesky_L_selected_inv_spmm_backfill_and_medium_skip(monkeypatch):
 
     monkeypatch.setattr(se_math_mod, "exact_leverage_for_candidate_rows", _spy_exact_lev)
 
+    # 每个状态配置 2 条冗余量测（单量测对角结构会使全部量测成为不可辨识的临界量测）
     H_iso = csr_matrix(
-        (np.ones(n_s, dtype=np.float64), (np.arange(n_s), np.arange(n_s))),
-        shape=(n_s, n_s),
+        (np.ones(2 * n_s, dtype=np.float64), (np.arange(2 * n_s), np.tile(np.arange(n_s), 2))),
+        shape=(2 * n_s, n_s),
     )
-    w_iso = np.full(n_s, 100.0, dtype=np.float64)
-    G_iso, _ = build_normal_equations(H_iso, np.zeros(n_s), w_iso, dense_gain_limit=0)
+    m_iso = 2 * n_s
+    w_iso = np.full(m_iso, 100.0, dtype=np.float64)
+    G_iso, _ = build_normal_equations(H_iso, np.zeros(m_iso), w_iso, dense_gain_limit=0)
     fac_iso = CHOLMOD_CHOLESKY(G_iso.tocsc())
-    res_many = np.full(n_s, 1e-4, dtype=np.float64)
+    res_many = np.full(m_iso, 1e-4, dtype=np.float64)
     strong_ids = list(range(0, 40))
     medium_ids = list(range(100, 115))
     res_many[strong_ids] = 1.5  # lb = 15.0 >= 8.0
@@ -1751,16 +1761,17 @@ def test_se_cholesky_L_selected_inv_spmm_backfill_and_medium_skip(monkeypatch):
         res_many,
         H_iso,
         w_iso,
-        np.zeros(n_s, dtype=bool),
+        np.zeros(m_iso, dtype=bool),
         fac_iso,
         threshold=4.0,
         skip_upper_cert=True,
         allow_direct_strong_peaks=True,
     )
     assert st_m == "candidates"
-    assert len(call_records) == 1
-    assert set(call_records[0].tolist()) == set(medium_ids)  # 40 个强峰值免回代，仅 15 个中等下界行回代
+    assert len(call_records) == 1  # 强峰值核验与中等下界行合并为单次批量回代
+    assert set(medium_ids).issubset(set(call_records[0].tolist()))
     assert set(strong_ids).issubset(set(rows_m.tolist()))
+    assert set(medium_ids).issubset(set(rows_m.tolist()))
 
 
 def test_se_4hop_batch_woodbury_solver_and_pseudo_moved_exemption():
@@ -1883,7 +1894,9 @@ def test_se_4hop_batch_woodbury_solver_and_pseudo_moved_exemption():
         active_mask=mask_m1,
         keep_shape=True,
     )
-    assert st == "verified_clean" and prop_l is not None and hit_r is not None and hit_r.size == 0
+    # 严格上界稀疏认证短路时不传播杠杆率（prop_l 可为 None），关键是不得因盲节点大位移误判或回退
+    assert st == "verified_clean" and hit_r is not None and hit_r.size == 0
+    assert prop_l is None or prop_l.size == m_tot
 
 
 def test_se_p2_woodbury_callable_deferred_anchor_and_high_blind_moved_rows(tmp_path):
