@@ -12,6 +12,11 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
+from model.meas_model import (
+    EstimateResult,
+    ObservabilityResult,
+    enrich_observability_transparency,
+)
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     full_normal_equation_from_lower,
@@ -220,7 +225,16 @@ def _normal_gain_matvec(solve_operand: Any, solve_gain: Any, vec: np.ndarray) ->
             cols = np.repeat(np.arange(int(csc.shape[1]), dtype=np.int64), counts)
             g_sym = full_normal_equation_from_lower(csc) if (cols.size > 0 and bool(np.all(csc.indices >= cols))) else csc
             return np.asarray(g_sym.dot(v), dtype=np.float64).ravel()
-        return np.asarray(solve_gain @ v, dtype=np.float64).ravel()
+        g_dense = np.asarray(solve_gain, dtype=np.float64)
+        if (
+            g_dense.ndim == 2
+            and g_dense.shape[0] == g_dense.shape[1]
+            and g_dense.shape[0] > 1
+            and not np.any(np.triu(g_dense, 1))
+            and bool(np.any(np.tril(g_dense, -1)))
+        ):
+            g_dense = full_normal_equation_from_lower(g_dense)
+        return np.asarray(g_dense @ v, dtype=np.float64).ravel()
     return None
 
 
@@ -469,3 +483,168 @@ def try_anderson_extrapolation_step(
         return cand, aa_obj
     aa_accel.on_rejected()
     return None
+
+
+def build_fast_full_rank_observability(
+    estimator: Any,
+    *,
+    effective_n_meas: int,
+    measurement_table: Any,
+    use_targeted_pseudo_count: bool,
+) -> ObservabilityResult:
+    """基于满秩数值分解因子构造 0 ms 透明可观测性结果。"""
+    return enrich_observability_transparency(
+        ObservabilityResult(
+            observable=True,
+            rank=estimator.n_state,
+            state_count=estimator.n_state,
+            measurement_count=int(effective_n_meas),
+            deficiency=0,
+            singular_values=np.array([], dtype=np.float64),
+            weak_states=[],
+        ),
+        measurement_table=measurement_table,
+        pseudo_count=(
+            int(getattr(estimator, "targeted_observability_pseudo_count", 0))
+            if use_targeted_pseudo_count
+            else None
+        ),
+    )
+
+
+def finalize_electric_estimate_result(
+    estimator: Any,
+    *,
+    converged: bool,
+    iteration: int,
+    objective: float,
+    max_correction: float,
+    residual_inf: float,
+    x: np.ndarray,
+    z_est: np.ndarray,
+    residual: np.ndarray,
+    H: Any,
+    gain: Any,
+    measurements: Any,
+    observability: ObservabilityResult,
+    measurement_plan_tables: Any = None,
+    measurement_table: Any = None,
+    coarse_stopped: bool = False,
+    last_undamped_spd_failed: bool = False,
+    factor_deferred: bool = False,
+    step_damping: float = 0.0,
+    force_lm_damping: float = 0.0,
+    curvature_damping_active: bool = False,
+    alm_was_skipped: bool = False,
+    alm_did_update_x: bool = False,
+    iter_capped: bool = False,
+    curv_stall_exited: bool = False,
+    inplace_factor_modified: bool = False,
+    final_diagnostics: bool = True,
+    final_quantities_current: bool = False,
+    factor_is_current_weights: bool = False,
+    last_factor_x_disp: float = 0.0,
+    wb_solver: Any = None,
+    aat_solver: Any = None,
+    aat_plan: Any = None,
+    normal_solver: Any = None,
+    cached_cholmod_factor_override: Any = None,
+    cholmod_cache_key_by_h: bool = False,
+    require_current_weights_for_snap: bool = False,
+) -> EstimateResult:
+    """电侧三路（AC / DC / Hybrid）统一的 EstimateResult 构建、诊断标志、因子缓存与快照写入核。"""
+    estimate_result = EstimateResult(
+        converged=bool(converged),
+        iterations=int(iteration),
+        objective=float(objective),
+        max_correction=float(max_correction),
+        residual_inf=float(residual_inf),
+        x=x,
+        z_est=z_est.copy(),
+        residual=residual.copy(),
+        H=H,
+        gain=gain,
+        measurements=measurements,
+        observability=observability,
+        measurement_plan_tables=measurement_plan_tables,
+        measurement_table=measurement_table,
+    )
+    if coarse_stopped:
+        estimate_result._coarse_stopped = True
+    if last_undamped_spd_failed:
+        estimate_result._undamped_spd_failed = True
+    if factor_deferred:
+        estimate_result._factor_deferred = True
+    eff_end_damp = max(float(step_damping), float(force_lm_damping) if curvature_damping_active else 0.0)
+    if eff_end_damp > 0.0:
+        estimate_result._final_lm_damping = eff_end_damp
+    if alm_was_skipped:
+        estimate_result._alm_skipped = True
+    if iter_capped:
+        estimate_result._iter_capped = True
+    if curv_stall_exited:
+        estimate_result._curv_stall_exited = True
+    estimate_result._inplace_factor_modified = bool(inplace_factor_modified)
+
+    if cholmod_cache_key_by_h:
+        cached_factor = cached_cholmod_factor_override
+        lin_fac_cur = None
+        if H is not None and not factor_deferred and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
+            cf_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
+            if cf_entry is not None and cf_entry[0] == id(H):
+                lin_fac_cur = cf_entry[1]
+            elif aat_solver is not None and aat_solver.last_linear_factor is not None:
+                lin_fac_cur = aat_solver.last_linear_factor
+            elif normal_solver is not None and normal_solver.last_linear_factor is not None:
+                lin_fac_cur = normal_solver.last_linear_factor
+        estimator._last_estimate_linear_factor = (id(estimate_result), lin_fac_cur) if lin_fac_cur is not None else None
+        estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
+        snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
+        snap_clean = bool(
+            snap_fac is not None
+            and not factor_deferred
+            and not coarse_stopped
+            and not alm_did_update_x
+            and (factor_is_current_weights if require_current_weights_for_snap else True)
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and final_quantities_current
+        )
+    else:
+        if factor_deferred and wb_solver is not None:
+            cached_factor = wb_solver
+        elif final_diagnostics and final_quantities_current and aat_solver is not None and gain is None:
+            cached_factor = aat_solver.last_cholmod_factor
+        else:
+            cached_factor = None
+        lin_fac_cur = cached_factor
+        if lin_fac_cur is None and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
+            if aat_solver is not None and aat_solver.last_linear_factor is not None:
+                lin_fac_cur = aat_solver.last_linear_factor
+            elif normal_solver is not None and normal_solver.last_linear_factor is not None:
+                lin_fac_cur = normal_solver.last_linear_factor
+        estimator._last_estimate_cholmod_factor = (id(estimate_result), cached_factor) if cached_factor is not None else None
+        estimator._last_estimate_linear_factor = (id(estimate_result), lin_fac_cur) if lin_fac_cur is not None else None
+        estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
+        snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
+        snap_clean = bool(
+            cached_factor is not None
+            and not factor_deferred
+            and not coarse_stopped
+            and not alm_did_update_x
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and final_quantities_current
+        )
+
+    estimator._last_factor_snapshot = make_factor_snapshot(
+        H,
+        aat_solver,
+        snap_fac,
+        is_unscaled_undamped=snap_clean,
+    )
+    bdr_acc = getattr(estimator, "_bdr_iter_accum", None)
+    if isinstance(bdr_acc, list) and len(bdr_acc) == 2:
+        bdr_acc[0] += int(iteration)
+        bdr_acc[1] += 1
+    return estimate_result

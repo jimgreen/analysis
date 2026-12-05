@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 import sys
 
@@ -14,7 +13,7 @@ for path in (ROOT_DIR, ROOT_DIR / "model", ROOT_DIR / "lfcore", ROOT_DIR / "seco
 
 from model.hydro_model import load_hydro_network_from_e_file
 from paths import measurement_file, model_file
-from secore.fluid_se import FluidStateEstimator, print_fluid_se_result
+from secore.fluid_se import FluidStateEstimator, run_fluid_cli
 
 
 DEFAULT_CASE = model_file("hydro", "hydro_net_3.e")
@@ -26,28 +25,14 @@ class HydroStateEstimator(FluidStateEstimator):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Hydrogen-network state estimation")
-    parser.add_argument("case", nargs="?", default=str(DEFAULT_CASE))
-    parser.add_argument("--meas", default=str(DEFAULT_MEAS))
-    parser.add_argument("--flat-start", action="store_true")
-    parser.add_argument("--tol", type=float)
-    parser.add_argument("--max-iter", type=int)
-    parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--result-e")
-    args = parser.parse_args(argv)
-    estimator = HydroStateEstimator(
-        load_hydro_network_from_e_file(args.case),
-        args.meas,
-        flat_start=args.flat_start,
-        tol=args.tol,
-        max_iter=args.max_iter,
-        verbose=args.verbose,
+    return run_fluid_cli(
+        description="Hydrogen-network state estimation",
+        estimator_cls=HydroStateEstimator,
+        loader_fn=load_hydro_network_from_e_file,
+        default_case=DEFAULT_CASE,
+        default_meas=DEFAULT_MEAS,
+        argv=argv,
     )
-    rc = estimator.run()
-    print_fluid_se_result(estimator, rc)
-    if args.result_e:
-        estimator.se_result.write_e_file(args.result_e)
-    return rc
 
 
 if __name__ == "__main__":

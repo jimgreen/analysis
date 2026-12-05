@@ -700,9 +700,10 @@ def test_phase2_unified_bdr_re_inclusion_and_unscaled_fast_screen() -> None:
 
     # 3) fluid_se 首轮体检已接入 detect_converged_residual_anomaly，且五路均已接入 SolveFactorSnapshot
     assert "detect_converged_residual_anomaly(" in inspect.getsource(fluid_se.FluidStateEstimator._estimate_with_bad_data_removal_impl)
-    assert "make_factor_snapshot(" in inspect.getsource(ac_se.ACStateEstimator.estimate)
-    assert "make_factor_snapshot(" in inspect.getsource(dc_se.DCStateEstimator.estimate)
-    assert "make_factor_snapshot(" in inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.estimate)
+    assert "make_factor_snapshot(" in inspect.getsource(se_wls_solver.finalize_electric_estimate_result)
+    assert "finalize_electric_estimate_result(" in inspect.getsource(ac_se.ACStateEstimator.estimate)
+    assert "finalize_electric_estimate_result(" in inspect.getsource(dc_se.DCStateEstimator.estimate)
+    assert "finalize_electric_estimate_result(" in inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.estimate)
 
 
 def test_phase2_dc_constructive_observability_and_transparency(tmp_path) -> None:
@@ -1775,7 +1776,8 @@ def test_phase30_dc_frozen_bdr_coarse_and_ac_apply_state_writeback(tmp_path: Pat
     dc_est_src = inspect.getsource(dc_se.DCStateEstimator.estimate)
     assert "local_warm_frozen = (" in dc_est_src
     assert "if _allow_bdr_coarse_stop is None" in dc_est_src
-    assert "estimate_result._coarse_stopped = True" in dc_est_src
+    assert "coarse_stopped=dc_bdr_was_inexact" in dc_est_src
+    assert "estimate_result._coarse_stopped = True" in inspect.getsource(se_wls_solver.finalize_electric_estimate_result)
 
     me_bdr_src = inspect.getsource(
         multi_energy_se.MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal_impl
@@ -2276,6 +2278,302 @@ def test_electric_refresh_factor_preserves_secant_and_converged_solution() -> No
         bdr_src = inspect.getsource(bdr_fn)
         assert '_robust_reweighted_converged", False' in bdr_src
         assert "if refined.converged or not result.converged:" in bdr_src
+
+
+def test_phase_a_p0_bugfixes_and_contract_regressions() -> None:
+    """回归单测：覆盖 Phase A 清零的核心 P0 缺陷（快照字段、稠密下三角、拼接表、预过滤等长表、换热器限值、PARDISO 维度及电/流/多能源码契约）。"""
+    from scipy.sparse import csr_matrix
+    from model.meas_model import MEAS_STATUS_INVALID, MEAS_STATUS_NORMAL, MEAS_STATUS_PSEUDO, MeasurementTable
+    from model.meas_type import (
+        DEVICE_TYPE_CODES,
+        MEAS_TYPE_PRESSURE_FROM,
+        MEAS_TYPE_TR_FROM,
+        MEAS_TYPE_TS_FROM,
+    )
+    from secore import meas_prefilter, mkl_pardiso, se_array_plan, se_math, se_result
+
+    # 1) finalize_masked_electric_result 命中非空 SolveFactorSnapshot 不抛 AttributeError('aat_solver')
+    H_orig = csr_matrix(np.eye(3, dtype=np.float64))
+    dummy_solver = object()
+    dummy_fac = object()
+    dummy_est = SimpleNamespace(
+        _last_estimate_cholmod_factor=None,
+        _last_estimate_linear_factor=None,
+        _last_factor_snapshot=se_wls_solver.make_factor_snapshot(H_orig, dummy_solver, dummy_fac, is_unscaled_undamped=True),
+    )
+    cur_res = SimpleNamespace(
+        converged=True,
+        iterations=3,
+        objective=1.0,
+        max_correction=1e-7,
+        residual_inf=1e-4,
+        x=np.ones(3, dtype=np.float64),
+        z_est=np.ones(3, dtype=np.float64),
+        residual=np.zeros(3, dtype=np.float64),
+        H=H_orig,
+        gain=None,
+        measurements=(),
+        observability=SimpleNamespace(
+            observable=True,
+            rank=3,
+            state_count=3,
+            measurement_count=3,
+            deficiency=0,
+            singular_values=np.array([], dtype=np.float64),
+            weak_states=[],
+            weak_state_indices=(),
+        ),
+        measurement_plan_tables=None,
+        measurement_table=None,
+    )
+    tbl_s = SimpleNamespace(
+        idx=np.array([1, 2], dtype=np.int64),
+        weight=np.array([10.0, 10.0], dtype=np.float64),
+        value=np.array([1.0, 1.0], dtype=np.float64),
+        valid=np.array([True, True], dtype=bool),
+        status_code=np.full(2, MEAS_STATUS_NORMAL, dtype=np.int8),
+    )
+    fin_res, _ = se_bdr_engine.finalize_masked_electric_result(
+        dummy_est,
+        cur_res,
+        dummy_fac,
+        None,
+        need_slice_finalize=True,
+        active_mask=np.array([True, True, False], dtype=bool),
+        n_base=3,
+        masked_weights=np.array([10.0, 10.0, 0.0], dtype=np.float64),
+        masked_values=None,
+        weight_boosted=False,
+        slice_container_fn=lambda keep: (tbl_s, None, ()),
+        run_terminal_alm=False,
+        terminal_alm_fn=lambda r: r,
+        sync_plan_tables_fn=None,
+    )
+    assert fin_res is not None
+    assert isinstance(dummy_est._last_factor_snapshot, se_wls_solver.SolveFactorSnapshot)
+    assert dummy_est._last_factor_snapshot.solver is dummy_solver
+
+    # 2) 稠密严格下三角正规矩阵在奇异回退与 PDAS _normal_gain_matvec 中均正确补全上三角
+    g_sing_lower = np.array([[1.0, 0.0], [1.0, 1.0]], dtype=np.float64)
+    dx_sing, _ = se_math._solve_dense_normal_equations(g_sing_lower, np.array([2.0, 2.0], dtype=np.float64), False)
+    assert np.allclose(dx_sing, np.array([1.0, 1.0]), atol=1e-10)
+    g_spd_lower = np.array([[2.0, 0.0], [1.0, 3.0]], dtype=np.float64)
+    mv_out = se_wls_solver._normal_gain_matvec(None, g_spd_lower, np.array([1.0, 1.0], dtype=np.float64))
+    assert np.allclose(mv_out, np.array([3.0, 4.0]), atol=1e-12)
+
+    # 3) concat_measurement_tables 单侧缺 device_pos 时置 None 而非尾部填 -1
+    def _mini_tbl(ids, dpos):
+        n = len(ids)
+        return MeasurementTable(
+            idx=np.array(ids, dtype=np.int64),
+            name=np.array([f"m{i}" for i in ids], dtype=object),
+            device_type=np.array(["ACNode"] * n, dtype=object),
+            device_name=np.array([f"B{i}" for i in ids], dtype=object),
+            meas_type=np.array(["V"] * n, dtype=object),
+            weight=np.ones(n, dtype=np.float64),
+            valid=np.ones(n, dtype=bool),
+            value=np.ones(n, dtype=np.float64),
+            device_type_code=np.full(n, int(DEVICE_TYPE_CODES["ACNode"]), dtype=np.int16),
+            angle_mask=np.zeros(n, dtype=bool),
+            status_code=np.full(n, MEAS_STATUS_NORMAL, dtype=np.int8),
+            device_pos=dpos,
+        )
+
+    cat_tbl = se_array_plan.concat_measurement_tables(_mini_tbl([1, 2], np.array([0, 1], dtype=np.int64)), _mini_tbl([3], None))
+    assert cat_tbl.device_pos is None
+
+    # 4) _compute_prefiltered_rows_from_table 等长表（预过滤 1 行 + 追加 1 行伪量测）不得误判全活跃
+    t_all = _mini_tbl([1, 2], None)
+    t_all.valid[1] = False
+    t_all.status_code[1] = MEAS_STATUS_INVALID
+    t_act = _mini_tbl([1, 99], None)
+    t_act.status_code[1] = MEAS_STATUS_PSEUDO
+    pf_rows = se_result._compute_prefiltered_rows_from_table(t_all, t_act, None, None)
+    assert pf_rows.tolist() == [1]
+
+    # 5) HeatExchanger 设备限值查找表包含 TS_FROM/TR_FROM/PRESSURE_FROM
+    exch_lim_net = SimpleNamespace(
+        prefix="Heat",
+        device_limits={
+            "exchanger": {
+                "temperature_min": np.array([20.0]),
+                "temperature_max": np.array([150.0]),
+                "pressure_min": np.array([0.1]),
+                "pressure_max": np.array([2.5]),
+            }
+        },
+    )
+    exch_dt = int(DEVICE_TYPE_CODES["HeatExchanger"])
+    lkp = meas_prefilter.build_fluid_device_limits_lookup(
+        exch_lim_net,
+        node_dt=-1,
+        pipe_dt=-1,
+        valve_dt=-1,
+        ctrl_dt=-1,
+        src_dt=-1,
+        sto_dt=-1,
+        load_dt=-1,
+        exch_dt=exch_dt,
+    )
+    assert (exch_dt, int(MEAS_TYPE_TS_FROM)) in lkp
+    assert (exch_dt, int(MEAS_TYPE_TR_FROM)) in lkp
+    assert (exch_dt, int(MEAS_TYPE_PRESSURE_FROM)) in lkp
+
+    # 6) MKLPardisoFactor.solve_L_unpermuted 行数校验防越界
+    fake_pf = object.__new__(mkl_pardiso.MKLPardisoFactor)
+    fake_pf._factorized = True
+    fake_pf._n = 4
+    try:
+        fake_pf.solve_L_unpermuted(np.ones(3, dtype=np.float64))
+        assert False, "应抛出 ValueError"
+    except ValueError:
+        pass
+
+    # 7) 电/流体/多能核心源码 P0 契约验证
+    hy_src = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl)
+    assert "else base_z_hyb_w" in hy_src and "else base_z\n" not in hy_src
+    hy_id_src = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.identify_bad_data)
+    assert "float(base_threshold)" in hy_id_src
+    fl_src = Path(fluid_se.__file__).read_text(encoding="utf-8")
+    assert "_state_box_bounds(" not in fl_src
+    assert "net.source_node," not in fl_src
+    assert "preserve_existing=False" in fl_src
+    me_src = Path(multi_energy_se.__file__).read_text(encoding="utf-8")
+    assert "_multi_energy_coupling_plans" not in me_src
+    assert "preserve_existing=False" in me_src
+    assert "(plan.steam_electric or plan.gas_electric or plan.hydrogen_electric)" in me_src
+    for fn_est in (
+        ac_se.ACStateEstimator.estimate,
+        dc_se.DCStateEstimator.estimate,
+        hybrid_electric_se.HybridElectricEstimatorMixin.estimate,
+    ):
+        assert "aat_factor_touched = True" in inspect.getsource(fn_est)
+
+
+def test_phase_b_hotspots_and_consolidation_regressions() -> None:
+    """回归单测：覆盖 Phase B 性能热点优化、流体/多能镜像整合、4 路流体 CLI 与电侧公共基类。"""
+    from scipy.sparse import csc_matrix, csr_matrix
+    from secore import (
+        gas_se,
+        heat_se,
+        hydro_se,
+        mkl_pardiso,
+        se_electric_base,
+        se_math,
+        steam_se,
+    )
+
+    # 1) mkl_pardiso.build_upper_csr_from_aat 零拷贝 array_equal 快速路径（含重复拓扑与子集缓存）
+    A_full = csc_matrix(np.array([[2.0, 1.0, 0.0], [0.0, 1.5, 1.0], [1.0, 0.0, 2.0]], dtype=np.float64))
+    ia1, ja1, a1, pat = mkl_pardiso.build_upper_csr_from_aat(A_full, damping=0.0, cached_pattern=None)
+    ia2, ja2, a2, pat2 = mkl_pardiso.build_upper_csr_from_aat(A_full, damping=0.0, cached_pattern=pat)
+    assert np.array_equal(ia1, ia2) and np.array_equal(ja1, ja2) and np.allclose(a1, a2)
+    assert pat2 is pat
+    assert ".tobytes()" not in inspect.getsource(mkl_pardiso.build_upper_csr_from_aat)
+
+    # 2) exact_prediction_covariance_for_rows 分块预分配缓冲区与直接矩阵逆一致
+    H_dense = np.array([[1.0, 0.5, 0.0], [0.0, 1.0, 0.5], [0.5, 0.0, 1.0], [1.0, -0.5, 0.5]], dtype=np.float64)
+    G_mat = H_dense.T @ H_dense
+    L_chol = np.linalg.cholesky(G_mat)
+
+    class _MockLFac:
+        is_woodbury_solver = False
+        is_mkl_pardiso_factor = True
+
+        def solve_L_unpermuted(self, rhs):
+            return np.linalg.solve(L_chol, rhs)
+
+    H_sp = csr_matrix(H_dense)
+    rows = np.arange(4, dtype=np.intp)
+    C_exact = se_math.exact_prediction_covariance_for_rows(H_sp, rows, cholmod_factor=_MockLFac())
+    C_ref = H_dense @ np.linalg.inv(G_mat) @ H_dense.T
+    assert C_exact is not None and np.allclose(C_exact, C_ref, atol=1e-11)
+    assert "np.hstack(y_chunks)" not in inspect.getsource(se_math.exact_prediction_covariance_for_rows)
+
+    # 3) 电侧公共基类继承链与方法复用
+    assert issubclass(ac_se.ACStateEstimator, se_electric_base.BaseElectricStateEstimator)
+    assert issubclass(dc_se.DCStateEstimator, se_electric_base.BaseElectricStateEstimator)
+    assert issubclass(hybrid_electric_se.HybridElectricEstimatorMixin, se_electric_base.BaseElectricStateEstimator)
+    assert ac_se.ACStateEstimator.run is se_electric_base.BaseElectricStateEstimator.run
+    assert dc_se.DCStateEstimator.run is se_electric_base.BaseElectricStateEstimator.run
+    assert ac_se.ACStateEstimator.write_back is se_electric_base.BaseElectricStateEstimator.write_back
+    assert dc_se.DCStateEstimator.write_back is se_electric_base.BaseElectricStateEstimator.write_back
+    assert hybrid_electric_se.HybridElectricEstimatorMixin.write_back is se_electric_base.BaseElectricStateEstimator.write_back
+
+    # 4) 流体公共 ALM / 虚拟约束表拼接 & 4 路 CLI 统一委派
+    assert hasattr(fluid_se.FluidStateEstimator, "_run_fluid_alm_projection")
+    assert hasattr(fluid_se.FluidStateEstimator, "_append_virtual_constraint_measurements")
+    assert hasattr(fluid_se, "run_fluid_cli")
+    for mod in (gas_se, heat_se, hydro_se, steam_se):
+        assert "run_fluid_cli(" in inspect.getsource(mod.main)
+
+    # 5) 多能公共 ALM 回调 & 电热/气热合并
+    assert hasattr(multi_energy_se.MultiEnergyEstimatorMixin, "_build_multi_energy_alm_callbacks")
+    assert "if plan.electric_heat or plan.gas_heat:" in inspect.getsource(
+        multi_energy_se.MultiEnergyEstimatorMixin._evaluate_multi_energy
+    )
+    assert "_ac_final_restart_moved" in inspect.getsource(ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl)
+    assert "_hyb_final_restart_moved" in inspect.getsource(
+        hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl
+    )
+
+
+def test_phase_c_core_engine_unification_regressions() -> None:
+    """回归单测：覆盖 Phase C 电侧基类方法上提、BDR 坏数据引擎统一、WLS 终态快照核与 se_math 自克隆合并。"""
+    from scipy.sparse import csr_matrix
+    from secore import se_electric_base, se_math
+
+    # 1) BaseElectricStateEstimator 上提的 4 项公共方法由 AC / DC 共享
+    for method_name in (
+        "estimate_with_bad_data_removal",
+        "_cache_observability_matrix",
+        "_add_weak_direction_observability_pseudo_measurements",
+        "_select_weak_direction_pseudo_candidates",
+    ):
+        assert getattr(ac_se.ACStateEstimator, method_name) is getattr(
+            se_electric_base.BaseElectricStateEstimator, method_name
+        )
+        assert getattr(dc_se.DCStateEstimator, method_name) is getattr(
+            se_electric_base.BaseElectricStateEstimator, method_name
+        )
+    assert ac_se.ACStateEstimator._bdr_enable_scale_memory is True
+    assert dc_se.DCStateEstimator._bdr_enable_scale_memory is False
+
+    # 2) BDR 引擎统一：identify_bad_data、因子提取、快速门限过滤与三档上限解析
+    assert "run_electric_identify_bad_data(" in inspect.getsource(ac_se.ACStateEstimator.identify_bad_data)
+    assert "run_electric_identify_bad_data(" in inspect.getsource(dc_se.DCStateEstimator.identify_bad_data)
+    caps = se_bdr_engine.resolve_electric_bdr_caps(
+        100,
+        max_remove=None,
+        max_remove_per_round=None,
+        param_max_remove=None,
+        param_max_remove_per_round=None,
+    )
+    assert len(caps) == 6 and all(isinstance(v, int) and v >= 1 for v in caps)
+
+    # 3) WLS 终态封装核由 AC / DC / Hybrid 三路共享
+    for fn_est in (
+        ac_se.ACStateEstimator.estimate,
+        dc_se.DCStateEstimator.estimate,
+        hybrid_electric_se.HybridElectricEstimatorMixin.estimate,
+    ):
+        src_e = inspect.getsource(fn_est)
+        assert "finalize_electric_estimate_result(" in src_e
+        assert "build_fast_full_rank_observability(" in src_e
+
+    # 4) se_math 三个正规方程 Plan 共用稀疏模式匹配与 CSC 槽位构建
+    H_p = csr_matrix(np.array([[1.0, 2.0, 0.0], [0.0, 3.0, 4.0], [5.0, 0.0, 6.0]], dtype=np.float64))
+    p_full = se_math.NormalEquationAssemblyPlan.from_jacobian(H_p)
+    p_low = se_math.LowerNormalEquationCscPlan.from_jacobian(H_p)
+    p_aat = se_math.CholmodAAtNormalEquationPlan.from_jacobian(H_p)
+    assert p_full.matches(H_p) and p_low.matches(H_p) and p_aat.matches(H_p)
+    assert not p_full.matches(H_p.T)
+    assert "_matches_sparse_jacobian_pattern(" in inspect.getsource(se_math.NormalEquationAssemblyPlan.matches)
+    assert "_matches_sparse_jacobian_pattern(" in inspect.getsource(se_math.LowerNormalEquationCscPlan.matches)
+    assert "_matches_sparse_jacobian_pattern(" in inspect.getsource(se_math.CholmodAAtNormalEquationPlan.matches)
+
+
+
 
 
 

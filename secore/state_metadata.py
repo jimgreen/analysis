@@ -30,10 +30,6 @@ def state_labels_from_metadata(state_meta: Sequence[StateMeta]) -> List[str]:
     return labels
 
 
-def state_sides_from_metadata(state_meta: Sequence[StateMeta]) -> List[str]:
-    return [meta.side for meta in state_meta]
-
-
 def state_meta_at(state_meta: Sequence[StateMeta], state_idx) -> Optional[StateMeta]:
     try:
         idx = int(state_idx)
@@ -42,18 +38,3 @@ def state_meta_at(state_meta: Sequence[StateMeta], state_idx) -> Optional[StateM
     if idx < 0 or idx >= len(state_meta):
         return None
     return state_meta[idx]
-
-
-def with_legacy_label(meta: StateMeta, legacy_label: str, side: Optional[str] = None) -> StateMeta:
-    return StateMeta(
-        meta.side if side is None else side,
-        meta.kind,
-        meta.device_type,
-        meta.device_name,
-        terminal=meta.terminal,
-        component=meta.component,
-        legacy_label=legacy_label,
-        device_pos=meta.device_pos,
-        device_type_code=meta.device_type_code,
-        meas_type_code=meta.meas_type_code,
-    )

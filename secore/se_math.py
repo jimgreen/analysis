@@ -276,14 +276,6 @@ def _as_array_dtype(values, dtype):
     return np.asarray(values, dtype=dtype)
 
 
-def measurement_residual(
-    z: np.ndarray,
-    z_est: np.ndarray,
-) -> np.ndarray:
-    """Return z - h(x)."""
-    return np.asarray(z, dtype=np.float64) - np.asarray(z_est, dtype=np.float64)
-
-
 class SparseJacobianBuilder:
     """Collect Jacobian entries as COO triplets while preserving ndarray-style writes.
 
@@ -1116,6 +1108,46 @@ def _row_weighted_sparse_matrix(matrix, weight: np.ndarray):
     )
 
 
+def _matches_sparse_jacobian_pattern(
+    H,
+    shape: Tuple[int, int],
+    h_indptr: np.ndarray,
+    h_indices: np.ndarray,
+) -> bool:
+    """检查稀疏雅可比矩阵 H 的排序 CSR 模式是否与缓存模式完全一致。"""
+    if not is_sparse_matrix(H) or tuple(H.shape) != shape:
+        return False
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    if not H_csr.has_sorted_indices:
+        return False
+    return (
+        int(H_csr.nnz) == int(h_indices.size)
+        and H_csr.indptr.shape == h_indptr.shape
+        and H_csr.indices.shape == h_indices.shape
+        and np.array_equal(H_csr.indptr, h_indptr)
+        and np.array_equal(H_csr.indices, h_indices)
+    )
+
+
+def _build_csc_gain_pattern_from_pairs(
+    indices: np.ndarray,
+    pair_left_pos: np.ndarray,
+    pair_right_pos: np.ndarray,
+    n_state: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """根据行内列索引对构造按列压缩（CSC）正规矩阵的槽位映射与 indptr/indices。"""
+    gain_rows = indices[pair_left_pos].astype(np.int64, copy=False)
+    gain_cols = indices[pair_right_pos].astype(np.int64, copy=False)
+    raw_linear = gain_cols * np.int64(n_state) + gain_rows
+    gain_linear, pair_slot = np.unique(raw_linear, return_inverse=True)
+    gain_indices = (gain_linear % np.int64(n_state)).astype(np.int32, copy=False)
+    gain_cols_unique = (gain_linear // np.int64(n_state)).astype(np.int64, copy=False)
+    gain_indptr = np.zeros(n_state + 1, dtype=np.int32)
+    np.add.at(gain_indptr, gain_cols_unique + 1, 1)
+    np.cumsum(gain_indptr, out=gain_indptr)
+    return gain_indptr, gain_indices, pair_slot.astype(np.int32, copy=False)
+
+
 class NormalEquationAssemblyPlan:
     """Precomputed sparse assembly plan for repeated ``H.T W H`` builds.
 
@@ -1211,17 +1243,9 @@ class NormalEquationAssemblyPlan:
             pair_left_pos = np.concatenate(left_chunks).astype(np.int32, copy=False)
             pair_right_pos = np.concatenate(right_chunks).astype(np.int32, copy=False)
             pair_rows = np.concatenate(row_chunks).astype(np.int32, copy=False)
-            n_state = int(H_csr.shape[1])
-            gain_rows = indices[pair_left_pos].astype(np.int64, copy=False)
-            gain_cols = indices[pair_right_pos].astype(np.int64, copy=False)
-            raw_linear = gain_cols * np.int64(n_state) + gain_rows
-            gain_linear, pair_slot = np.unique(raw_linear, return_inverse=True)
-            gain_indices = (gain_linear % np.int64(n_state)).astype(np.int32, copy=False)
-            gain_cols_unique = (gain_linear // np.int64(n_state)).astype(np.int64, copy=False)
-            gain_indptr = np.zeros(n_state + 1, dtype=np.int32)
-            np.add.at(gain_indptr, gain_cols_unique + 1, 1)
-            np.cumsum(gain_indptr, out=gain_indptr)
-            pair_slot = pair_slot.astype(np.int32, copy=False)
+            gain_indptr, gain_indices, pair_slot = _build_csc_gain_pattern_from_pairs(
+                indices, pair_left_pos, pair_right_pos, int(H_csr.shape[1])
+            )
         else:
             pair_left_pos = np.array([], dtype=np.int32)
             pair_right_pos = np.array([], dtype=np.int32)
@@ -1247,18 +1271,7 @@ class NormalEquationAssemblyPlan:
         )
 
     def matches(self, H) -> bool:
-        if not is_sparse_matrix(H) or tuple(H.shape) != self.shape:
-            return False
-        H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
-        if not H_csr.has_sorted_indices:
-            return False
-        return (
-            int(H_csr.nnz) == int(self.h_indices.size)
-            and H_csr.indptr.shape == self.h_indptr.shape
-            and H_csr.indices.shape == self.h_indices.shape
-            and np.array_equal(H_csr.indptr, self.h_indptr)
-            and np.array_equal(H_csr.indices, self.h_indices)
-        )
+        return _matches_sparse_jacobian_pattern(H, self.shape, self.h_indptr, self.h_indices)
 
     def assemble(
         self,
@@ -1427,17 +1440,9 @@ class LowerNormalEquationCscPlan:
                     pair_right_pos[offset:out_stop] = (starts[:, None] + lower_right[None, :]).ravel()
                     pair_rows[offset:out_stop].reshape(rows.size, per_row_pairs)[:] = rows[:, None]
                 offset = out_stop
-            n_state = int(H_csr.shape[1])
-            gain_rows = indices[pair_left_pos].astype(np.int64, copy=False)
-            gain_cols = indices[pair_right_pos].astype(np.int64, copy=False)
-            raw_linear = gain_cols * np.int64(n_state) + gain_rows
-            gain_linear, pair_slot = np.unique(raw_linear, return_inverse=True)
-            gain_indices = (gain_linear % np.int64(n_state)).astype(np.int32, copy=False)
-            gain_cols_unique = (gain_linear // np.int64(n_state)).astype(np.int64, copy=False)
-            gain_indptr = np.zeros(n_state + 1, dtype=np.int32)
-            np.add.at(gain_indptr, gain_cols_unique + 1, 1)
-            np.cumsum(gain_indptr, out=gain_indptr)
-            pair_slot = pair_slot.astype(np.int32, copy=False)
+            gain_indptr, gain_indices, pair_slot = _build_csc_gain_pattern_from_pairs(
+                indices, pair_left_pos, pair_right_pos, int(H_csr.shape[1])
+            )
         else:
             pair_left_pos = np.array([], dtype=np.int32)
             pair_right_pos = np.array([], dtype=np.int32)
@@ -1477,18 +1482,7 @@ class LowerNormalEquationCscPlan:
         self._fixed_h_weight = None
 
     def matches(self, H) -> bool:
-        if not is_sparse_matrix(H) or tuple(H.shape) != self.shape:
-            return False
-        H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
-        if not H_csr.has_sorted_indices:
-            return False
-        return (
-            int(H_csr.nnz) == int(self.h_indices.size)
-            and H_csr.indptr.shape == self.h_indptr.shape
-            and H_csr.indices.shape == self.h_indices.shape
-            and np.array_equal(H_csr.indptr, self.h_indptr)
-            and np.array_equal(H_csr.indices, self.h_indices)
-        )
+        return _matches_sparse_jacobian_pattern(H, self.shape, self.h_indptr, self.h_indices)
 
     def assemble(
         self,
@@ -1656,18 +1650,7 @@ class CholmodAAtNormalEquationPlan:
         self._dyn_sqrt_weight = None
 
     def matches(self, H) -> bool:
-        if not is_sparse_matrix(H) or tuple(H.shape) != self.shape:
-            return False
-        H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
-        if not H_csr.has_sorted_indices:
-            return False
-        return (
-            int(H_csr.nnz) == int(self.h_indices.size)
-            and H_csr.indptr.shape == self.h_indptr.shape
-            and H_csr.indices.shape == self.h_indices.shape
-            and np.array_equal(H_csr.indptr, self.h_indptr)
-            and np.array_equal(H_csr.indices, self.h_indices)
-        )
+        return _matches_sparse_jacobian_pattern(H, self.shape, self.h_indptr, self.h_indices)
 
     def assemble(
         self,
@@ -5378,7 +5361,8 @@ def exact_prediction_covariance_for_rows(
                         C_mat = Y.T @ Y
                         return 0.5 * (C_mat + C_mat.T)
                 else:
-                    y_chunks: List[np.ndarray] = []
+                    # 预分配单份按列主序缓冲区，避免 y_chunks + np.hstack 产生双份峰值内存
+                    Y_all = np.empty((n, k), dtype=np.float64, order="F")
                     blk = max(16, min(64, 16_000_000 // max(n, 1)))
                     ok_blk = True
                     for c0 in range(0, k, blk):
@@ -5396,9 +5380,8 @@ def exact_prediction_covariance_for_rows(
                         if yb.shape != (n, b_w) or not np.all(np.isfinite(yb)):
                             ok_blk = False
                             break
-                        y_chunks.append(yb)
-                    if ok_blk and y_chunks:
-                        Y_all = y_chunks[0] if len(y_chunks) == 1 else np.hstack(y_chunks)
+                        Y_all[:, c0:c1] = yb
+                    if ok_blk:
                         C_mat = Y_all.T @ Y_all
                         return 0.5 * (C_mat + C_mat.T)
 
@@ -7802,19 +7785,22 @@ def _solve_dense_normal_equations(
         return dx, factor_diag
     except Exception:
         pass
+    gain_full = (
+        full_normal_equation_from_lower(gain)
+        if (
+            isinstance(gain, np.ndarray)
+            and gain.ndim == 2
+            and gain.shape[0] == gain.shape[1]
+            and gain.shape[0] > 1
+            and not np.any(np.triu(gain, 1))
+            and bool(np.any(np.tril(gain, -1)))
+        )
+        else gain
+    )
     try:
-        return np.linalg.solve(gain, rhs), None
+        return np.linalg.solve(gain_full, rhs), None
     except np.linalg.LinAlgError:
-        return np.linalg.pinv(gain) @ rhs, None
-
-
-def solve_normal_equations_with_factor(
-    gain: np.ndarray,
-    rhs: np.ndarray,
-    return_factor_diag: bool = True,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Solve normal equations and return the Cholesky diagonal when available."""
-    return NormalEquationSolver().solve(gain, rhs, return_factor_diag=return_factor_diag)
+        return np.linalg.pinv(gain_full) @ rhs, None
 
 
 def build_normal_equations(
@@ -10202,7 +10188,7 @@ def run_equilibrated_alm_manifold_projection(
             n_pin_c = int(np.count_nonzero(eff_pin))
             if n_pin_c >= n_state:
                 return None
-            if n_pin_c * 5 >= n_state:
+            if sub_aat_solver is not None and n_pin_c * 5 >= n_state and (n_state - n_pin_c) >= 64:
                 free_cols = np.flatnonzero(~eff_pin)
                 n_free = int(free_cols.size)
                 H_sub = H_pu_csc[:, free_cols].tocsc()

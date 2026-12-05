@@ -509,11 +509,14 @@ def _upper_csr_from_symmetric_csr(
     ia = np.empty(n + 1, dtype=np.int32)
     ia[0] = 0
     if upper_mask.size:
-        # 每行上三角非零数通过 cumsum 差分一次得到
+        # 每行上三角非零数通过 cumsum 差分一次得到，并校验总 nnz 不超 int32 上限
         csum = np.empty(upper_mask.size + 1, dtype=np.int64)
         csum[0] = 0
         np.cumsum(upper_mask, out=csum[1:])
-        ia[1:] = (csum[indptr[1:]] - csum[indptr[:-1]]).cumsum(dtype=np.int32)
+        ia64 = np.cumsum(csum[indptr[1:]] - csum[indptr[:-1]], dtype=np.int64)
+        if ia64.size and int(ia64[-1]) > np.iinfo(np.int32).max:
+            raise OverflowError(f"MKL PARDISO upper-CSR nnz={int(ia64[-1])} exceeds int32 limit")
+        ia[1:] = ia64.astype(np.int32, copy=False)
     else:
         ia[1:] = 0
     return ia, ja, a, upper_mask, sup_keys
@@ -528,6 +531,9 @@ def build_upper_csr_from_aat(
     """构造 ``G = A A^T (+ beta I)`` 的 0-based 上三角 CSR；支持同模式快速抽取及删行子集复用超集符号模式。"""
     beta = float(damping)
     A_csc_use = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
+    if not getattr(A_csc_use, "has_canonical_format", True):
+        A_csc_use = A_csc_use.copy()
+        A_csc_use.sum_duplicates()
 
     # 超快路径 0（OpenMP 原生 Gustavson 内核）：当 A_csc 稀疏拓扑与初始超集一致（覆盖全部同轮 WLS 迭代
     # 及 masked-weight 删行），直接跳过 A.tocsr()、A@A.T 与 searchsorted，按固定超集 (ia, ja) 并行装配
@@ -574,8 +580,8 @@ def build_upper_csr_from_aat(
         # 快速路径 1：稀疏拓扑完全一致（同轮 WLS 迭代），零拷贝抽取上三角数值
         if (
             cached_pattern.get("nnz") == int(G_csr.nnz)
-            and memoryview(cached_pattern["g_indptr"]).tobytes() == memoryview(G_csr.indptr).tobytes()
-            and memoryview(cached_pattern["g_indices"]).tobytes() == memoryview(G_csr.indices).tobytes()
+            and np.array_equal(cached_pattern["g_indptr"], G_csr.indptr)
+            and np.array_equal(cached_pattern["g_indices"], G_csr.indices)
         ):
             a = np.ascontiguousarray(G_csr.data[cached_pattern["upper_mask"]], dtype=np.float64)
             return cached_pattern["ia"], cached_pattern["ja"], a, cached_pattern
@@ -585,8 +591,8 @@ def build_upper_csr_from_aat(
         if (
             last_sub is not None
             and last_sub["nnz"] == int(G_csr.nnz)
-            and memoryview(last_sub["g_indptr"]).tobytes() == memoryview(G_csr.indptr).tobytes()
-            and memoryview(last_sub["g_indices"]).tobytes() == memoryview(G_csr.indices).tobytes()
+            and np.array_equal(last_sub["g_indptr"], G_csr.indptr)
+            and np.array_equal(last_sub["g_indices"], G_csr.indices)
         ):
             a_sup = np.zeros(cached_pattern["sup_keys"].size, dtype=np.float64)
             a_sup[last_sub["pos"]] = G_csr.data[last_sub["u_mask"]]
@@ -900,6 +906,9 @@ class MKLPardisoFactor:
             self._perm = np.zeros(self._n, dtype=np.int32)
             self._n_c = ctypes.c_int32(self._n)
             self._closed = False
+            self._cholmod_symbolic_factor = None
+            self._cholmod_symbolic_ordering = None
+            self._cholmod_materialized = None
             self._refresh_diag_index()
             self._run_symbolic_analysis()
         self._upper_pattern = new_pattern
@@ -939,6 +948,8 @@ class MKLPardisoFactor:
             raise RuntimeError("MKLPardisoFactor is not factorized")
         rhs_arr = np.asarray(rhs, dtype=np.float64)
         if rhs_arr.ndim == 1:
+            if rhs_arr.shape[0] != self._n:
+                raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
             b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
             y_c = np.empty(self._n, dtype=np.float64)
             err = self._call_pardiso(331, 1, b_c, y_c)
@@ -946,6 +957,8 @@ class MKLPardisoFactor:
                 raise RuntimeError(f"MKL PARDISO phase=331 failed with error={err}")
             return y_c
         if rhs_arr.ndim == 2:
+            if rhs_arr.shape[0] != self._n:
+                raise ValueError(f"Expected rhs rows {self._n}, got {rhs_arr.shape[0]}")
             k = int(rhs_arr.shape[1])
             if k == 0:
                 return np.empty((self._n, 0), dtype=np.float64)

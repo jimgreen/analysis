@@ -9,7 +9,7 @@ import sys
 
 import numpy as np
 from scipy.sparse import coo_matrix, csr_matrix, diags, issparse
-from scipy.sparse.csgraph import maximum_bipartite_matching, structural_rank
+from scipy.sparse.csgraph import maximum_bipartite_matching
 from scipy.sparse.linalg import MatrixRankWarning
 
 
@@ -23,7 +23,6 @@ from algorithm_parameters import (
     StateEstimationParameters,
     load_se_parameters,
     resolve_adaptive_bad_data_caps,
-    resolve_auto_extreme_bad_data_caps,
     resolve_bad_data_limits,
     resolve_effective_pseudo_cap,
     resolve_severe_bad_data_burst_caps,
@@ -32,7 +31,6 @@ from lfcore.common import allocate_limited_residual
 from model.fluid_model import FluidNetwork
 from model.meas_array_model import build_meas_ppc_from_e_file, measurement_list_from_meas_ppc
 from model.meas_model import (
-    MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
     MEAS_STATUS_REMOVED,
@@ -59,7 +57,6 @@ from model.meas_type import (
 from secore.se_array_plan import concat_measurement_tables
 from secore.se_bdr_engine import (
     build_bucketed_cauchy_secant_weights,
-    compute_fast_clean_normalized_lower_bound,
     detect_converged_residual_anomaly,
     extract_bound_factor,
     run_fast_bdr_screen_stage,
@@ -69,17 +66,14 @@ from secore.se_bdr_engine import (
 from secore.se_math import (
     AndersonAccelerator,
     NielsenTrustRegionController,
-    nielsen_lm_damping_update,
     projected_box_kkt_residual,
     CholmodAAtNormalEquationPlan,
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
     SEScaleProfile,
     build_equilibrated_superlu_factor,
-    is_aat_normal_solver_available,
     newton_lookahead_residual,
     bound_infeasibility_certificate_rows,
-    check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     compute_active_column_degrees,
@@ -96,11 +90,9 @@ from secore.se_math import (
     partition_single_degree_critical_rows,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
-    screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
-    solve_woodbury_after_row_removal,
     sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
 )
@@ -786,7 +778,11 @@ class FluidStateEstimator:
             if 0 <= u_n < n_nodes and 0 <= v_n < n_nodes and u_n != v_n:
                 children[u_n].append(v_n)
 
-        src_nodes = set(int(s) for s in np.asarray(net.source_node, dtype=np.int64).tolist()) if getattr(net, "source_node", None) is not None else set()
+        src_nodes = (
+            set(int(s) for s in np.asarray(net.source_node_pos, dtype=np.int64).tolist())
+            if getattr(net, "source_node_pos", None) is not None
+            else set()
+        )
         # O(N + E) 多源顺流可达性传播（无 8 跳截断，覆盖任意深度辐射蒸汽/热网整棵下游子树）：
         # 按候选显著度降序启动顺流遍历，优先由上游高显著源头认领并豁免其有向可达集内的同号传递下游节点
         swamped_k: set = set()
@@ -883,6 +879,34 @@ class FluidStateEstimator:
         )
         dtcs = np.asarray([int(DEVICE_TYPE_CODES.get(str(d), 0)) for d in dtypes.tolist()], dtype=np.int16)
         names_e = [str(net.edge_name[p]) for p in passive.tolist()]
+        n_law = int(passive.size)
+        self._append_virtual_constraint_measurements(
+            names=[f"constraint_pipe_law_{nm}" for nm in names_e],
+            device_types=dtypes,
+            device_names=names_e,
+            meas_types=["PIPE_LAW"] * n_law,
+            weights=np.full(n_law, w_law, dtype=np.float64),
+            device_type_codes=dtcs,
+            meas_type_codes=np.full(n_law, law_mtc, dtype=np.int16),
+            device_pos=passive.copy(),
+        )
+
+    def _append_virtual_constraint_measurements(
+        self,
+        *,
+        names: Sequence[str],
+        device_types: Sequence[str],
+        device_names: Sequence[str],
+        meas_types: Sequence[str],
+        weights: np.ndarray,
+        device_type_codes: np.ndarray,
+        meas_type_codes: np.ndarray,
+        device_pos: np.ndarray,
+    ) -> None:
+        """向 active_measurements 与 measurements 统一追加虚拟硬约束量测（表视图快速路径与对象列表回退）。"""
+        n_new = int(device_pos.size)
+        if n_new <= 0:
+            return
         all_tbl = getattr(self.measurements, "table", None)
         if all_tbl is not None and int(all_tbl.idx.size) > 0:
             next_idx = int(np.max(all_tbl.idx)) + 1
@@ -891,7 +915,11 @@ class FluidStateEstimator:
                     next_idx = max(next_idx, int(self.measurements[tpos].idx) + 1)
         else:
             next_idx = max((int(item.idx) for item in self.measurements), default=0) + 1
-        n_law = int(passive.size)
+
+        w_arr = np.asarray(weights, dtype=np.float64)
+        dtc_arr = np.asarray(device_type_codes, dtype=np.int16)
+        mtc_arr = np.asarray(meas_type_codes, dtype=np.int16)
+        dpos_arr = np.asarray(device_pos, dtype=np.int64)
         act_tbl = getattr(self.active_measurements, "table", None)
         if (
             isinstance(self.active_measurements, TableBackedMeasurementList)
@@ -903,60 +931,63 @@ class FluidStateEstimator:
             dn_id = None
             if dev_names_dict is not None and getattr(act_tbl, "device_name_id", None) is not None:
                 dn_list = [str(v) for v in np.asarray(dev_names_dict, dtype=object).tolist()]
-                dn_map = {nm: k for k, nm in enumerate(dn_list)}
-                dn_id = np.empty(n_law, dtype=np.int64)
-                for k, nm in enumerate(names_e):
-                    if nm not in dn_map:
-                        dn_map[nm] = len(dn_list)
-                        dn_list.append(nm)
-                    dn_id[k] = dn_map[nm]
+                dn_map = {nm: idx_n for idx_n, nm in enumerate(dn_list)}
+                dn_id = np.empty(n_new, dtype=np.int64)
+                for k_i, nm_dev in enumerate(device_names):
+                    nm_s = str(nm_dev)
+                    if nm_s not in dn_map:
+                        dn_map[nm_s] = len(dn_list)
+                        dn_list.append(nm_s)
+                    dn_id[k_i] = dn_map[nm_s]
                 dev_names_dict = np.asarray(dn_list, dtype=object)
                 act_tbl.device_names = dev_names_dict
-            law_tbl = MeasurementTable(
-                idx=np.arange(next_idx, next_idx + n_law, dtype=np.int64),
-                name=(np.asarray([f"constraint_pipe_law_{nm}" for nm in names_e], dtype=object) if has_str_cols else np.empty(0, dtype=object)),
-                device_type=(dtypes if has_str_cols else np.empty(0, dtype=object)),
-                device_name=(np.asarray(names_e, dtype=object) if has_str_cols else np.empty(0, dtype=object)),
-                meas_type=(np.full(n_law, "PIPE_LAW", dtype=object) if has_str_cols else np.empty(0, dtype=object)),
-                weight=np.full(n_law, w_law, dtype=np.float64),
-                valid=np.ones(n_law, dtype=bool),
-                value=np.zeros(n_law, dtype=np.float64),
-                device_type_code=dtcs,
-                angle_mask=np.zeros(n_law, dtype=bool),
-                status_code=np.full(n_law, MEAS_STATUS_NORMAL, dtype=np.int16),
-                meas_type_code=np.full(n_law, law_mtc, dtype=np.int16),
-                device_pos=passive.copy(),
+
+            extra_tbl = MeasurementTable(
+                idx=np.arange(next_idx, next_idx + n_new, dtype=np.int64),
+                name=(np.asarray(names, dtype=object) if has_str_cols else np.empty(0, dtype=object)),
+                device_type=(np.asarray(device_types, dtype=object) if has_str_cols else np.empty(0, dtype=object)),
+                device_name=(np.asarray(device_names, dtype=object) if has_str_cols else np.empty(0, dtype=object)),
+                meas_type=(np.asarray(meas_types, dtype=object) if has_str_cols else np.empty(0, dtype=object)),
+                weight=w_arr,
+                valid=np.ones(n_new, dtype=bool),
+                value=np.zeros(n_new, dtype=np.float64),
+                device_type_code=dtc_arr,
+                angle_mask=np.zeros(n_new, dtype=bool),
+                status_code=np.full(n_new, MEAS_STATUS_NORMAL, dtype=np.int16),
+                meas_type_code=mtc_arr,
+                device_pos=dpos_arr.copy(),
                 device_name_id=dn_id,
                 device_names=dev_names_dict,
             )
-            merged_act = concat_measurement_tables(act_tbl, law_tbl)
+            merged_act = concat_measurement_tables(act_tbl, extra_tbl)
             merged_act.device_names = dev_names_dict
             self.active_measurements = TableBackedMeasurementList(merged_act, normalized=True)
             if isinstance(self.measurements, TableBackedMeasurementList) and all_tbl is not None and int(all_tbl.idx.size) == len(self.measurements):
-                merged_all = concat_measurement_tables(all_tbl, law_tbl)
+                merged_all = concat_measurement_tables(all_tbl, extra_tbl)
                 merged_all.device_names = dev_names_dict
                 self.measurements = TableBackedMeasurementList(merged_all, normalized=self.measurements.normalized)
             self._rebuild_measurement_groups()
             return
-        law_objs = [
+
+        new_objs = [
             Measurement(
-                next_idx + k,
-                f"constraint_pipe_law_{names_e[k]}",
-                str(dtypes[k]),
-                names_e[k],
-                "PIPE_LAW",
-                w_law,
+                next_idx + k_i,
+                str(names[k_i]),
+                str(device_types[k_i]),
+                str(device_names[k_i]),
+                str(meas_types[k_i]),
+                float(w_arr[k_i]),
                 True,
                 0.0,
                 status=MEAS_STATUS_NORMAL,
-                device_type_code=int(dtcs[k]),
-                meas_type_code=law_mtc,
-                device_pos=int(passive[k]),
+                device_type_code=int(dtc_arr[k_i]),
+                meas_type_code=int(mtc_arr[k_i]),
+                device_pos=int(dpos_arr[k_i]),
             )
-            for k in range(n_law)
+            for k_i in range(n_new)
         ]
-        self.measurements.extend(law_objs)
-        self.active_measurements.extend(law_objs)
+        self.measurements.extend(new_objs)
+        self.active_measurements.extend(new_objs)
         self._rebuild_measurement_groups()
 
     def _load_measurements(self) -> MeasurementList:
@@ -1650,11 +1681,6 @@ class FluidStateEstimator:
             (np.concatenate(data_parts), (np.concatenate(row_parts), np.concatenate(col_parts))),
             shape=(len(net.edges), self.state_count),
         ).tocsr()
-
-    def _flow_state(self, x: np.ndarray):
-        potential, flow, passive_deriv = self._flow_state_arrays(x, need_derivative=True)
-        derivative = self._build_flow_derivative_csr(passive_deriv)
-        return potential, flow, derivative
 
     def _non_group_pressure_source_nodes(self):
         net = self.network
@@ -4477,95 +4503,18 @@ class FluidStateEstimator:
         flow_tight_w = 50.0 * max(med_real_w, 25.0) / max(f_base * f_base, 1.0e-2)
         zi_weights = np.clip(np.maximum(row_eq_w, flow_tight_w), 200.0, max_zi_w)
 
-        all_tbl = getattr(self.measurements, "table", None)
-        if all_tbl is not None and int(all_tbl.idx.size) > 0:
-            next_idx = int(np.max(all_tbl.idx)) + 1
-            if len(self.measurements) > int(all_tbl.idx.size):
-                for tpos in range(int(all_tbl.idx.size), len(self.measurements)):
-                    next_idx = max(next_idx, int(self.measurements[tpos].idx) + 1)
-        else:
-            next_idx = max((int(item.idx) for item in self.measurements), default=0) + 1
-
         n_zi = int(zi_nodes.size)
-        if (
-            isinstance(self.active_measurements, TableBackedMeasurementList)
-            and act_tbl is not None
-            and int(act_tbl.idx.size) == len(self.active_measurements)
-        ):
-            zi_idx = np.arange(next_idx, next_idx + n_zi, dtype=np.int64)
-            has_str_cols = int(act_tbl.name.size) == int(act_tbl.idx.size)
-            if has_str_cols:
-                zi_names = np.asarray([f"constraint_flow_balance_{net.node_name[p]}" for p in zi_nodes.tolist()], dtype=object)
-                zi_dtypes = np.full(n_zi, node_dt_name, dtype=object)
-                zi_dnames = np.asarray([str(net.node_name[p]) for p in zi_nodes.tolist()], dtype=object)
-                zi_mtypes = np.full(n_zi, "FLOW_BALANCE", dtype=object)
-            else:
-                zi_names = np.empty(0, dtype=object)
-                zi_dtypes = np.empty(0, dtype=object)
-                zi_dnames = np.empty(0, dtype=object)
-                zi_mtypes = np.empty(0, dtype=object)
-            dev_names_dict = getattr(act_tbl, "device_names", None)
-            zi_dn_id = None
-            if dev_names_dict is not None and getattr(act_tbl, "device_name_id", None) is not None:
-                dn_list = [str(x) for x in np.asarray(dev_names_dict, dtype=object).tolist()]
-                dn_map = {nm: idx_n for idx_n, nm in enumerate(dn_list)}
-                zi_dn_id = np.empty(n_zi, dtype=np.int64)
-                for k_i, p_node in enumerate(zi_nodes.tolist()):
-                    nm_node = str(net.node_name[p_node])
-                    if nm_node not in dn_map:
-                        dn_map[nm_node] = len(dn_list)
-                        dn_list.append(nm_node)
-                    zi_dn_id[k_i] = dn_map[nm_node]
-                dev_names_dict = np.asarray(dn_list, dtype=object)
-                act_tbl.device_names = dev_names_dict
-
-            zi_tbl = MeasurementTable(
-                idx=zi_idx,
-                name=zi_names,
-                device_type=zi_dtypes,
-                device_name=zi_dnames,
-                meas_type=zi_mtypes,
-                weight=zi_weights,
-                valid=np.ones(n_zi, dtype=bool),
-                value=np.zeros(n_zi, dtype=np.float64),
-                device_type_code=np.full(n_zi, node_dtc, dtype=np.int16),
-                angle_mask=np.zeros(n_zi, dtype=bool),
-                status_code=np.full(n_zi, MEAS_STATUS_NORMAL, dtype=np.int16),
-                meas_type_code=np.full(n_zi, fbal_mtc, dtype=np.int16),
-                device_pos=zi_nodes.copy(),
-                device_name_id=zi_dn_id,
-                device_names=dev_names_dict,
-            )
-            merged_act = concat_measurement_tables(act_tbl, zi_tbl)
-            merged_act.device_names = dev_names_dict
-            self.active_measurements = TableBackedMeasurementList(merged_act, normalized=True)
-            if isinstance(self.measurements, TableBackedMeasurementList) and all_tbl is not None and int(all_tbl.idx.size) == len(self.measurements):
-                merged_all = concat_measurement_tables(all_tbl, zi_tbl)
-                merged_all.device_names = dev_names_dict
-                self.measurements = TableBackedMeasurementList(merged_all, normalized=self.measurements.normalized)
-            self._rebuild_measurement_groups()
-            return
-
-        zi_objs = [
-            Measurement(
-                next_idx + k_i,
-                f"constraint_flow_balance_{net.node_name[p_node]}",
-                node_dt_name,
-                str(net.node_name[p_node]),
-                "FLOW_BALANCE",
-                float(zi_weights[k_i]),
-                True,
-                0.0,
-                status=MEAS_STATUS_NORMAL,
-                device_type_code=node_dtc,
-                meas_type_code=fbal_mtc,
-                device_pos=int(p_node),
-            )
-            for k_i, p_node in enumerate(zi_nodes.tolist())
-        ]
-        self.measurements.extend(zi_objs)
-        self.active_measurements.extend(zi_objs)
-        self._rebuild_measurement_groups()
+        node_names_zi = [str(net.node_name[p]) for p in zi_nodes.tolist()]
+        self._append_virtual_constraint_measurements(
+            names=[f"constraint_flow_balance_{nm}" for nm in node_names_zi],
+            device_types=[node_dt_name] * n_zi,
+            device_names=node_names_zi,
+            meas_types=["FLOW_BALANCE"] * n_zi,
+            weights=zi_weights,
+            device_type_codes=np.full(n_zi, node_dtc, dtype=np.int16),
+            meas_type_codes=np.full(n_zi, fbal_mtc, dtype=np.int16),
+            device_pos=zi_nodes,
+        )
 
     def _ensure_thermal_mixing_balance_constraints(self) -> None:
         """为热网/蒸汽网无外部热注入节点挂载归一化迎风热混合/比焓守恒流形约束 (TS_BALANCE / TR_BALANCE / H_BALANCE)。"""
@@ -4749,97 +4698,17 @@ class FluidStateEstimator:
 
         node_dt_name = f"{net.prefix}Node"
         node_dtc = int(DEVICE_TYPE_CODES.get(node_dt_name, 0))
-        all_tbl = getattr(self.measurements, "table", None)
-        if all_tbl is not None and int(all_tbl.idx.size) > 0:
-            next_idx = int(np.max(all_tbl.idx)) + 1
-            if len(self.measurements) > int(all_tbl.idx.size):
-                for tpos in range(int(all_tbl.idx.size), len(self.measurements)):
-                    next_idx = max(next_idx, int(self.measurements[tpos].idx) + 1)
-        else:
-            next_idx = max((int(item.idx) for item in self.measurements), default=0) + 1
-
-        if (
-            isinstance(self.active_measurements, TableBackedMeasurementList)
-            and act_tbl is not None
-            and int(act_tbl.idx.size) == len(self.active_measurements)
-        ):
-            tb_idx = np.arange(next_idx, next_idx + n_tb, dtype=np.int64)
-            has_str_cols = int(act_tbl.name.size) == int(act_tbl.idx.size)
-            if has_str_cols:
-                tb_names = np.asarray(
-                    [f"constraint_{cand_mt_names[k].lower()}_{net.node_name[int(tb_nodes[k])]}" for k in range(n_tb)],
-                    dtype=object,
-                )
-                tb_dtypes = np.full(n_tb, node_dt_name, dtype=object)
-                tb_dnames = np.asarray([str(net.node_name[int(p)]) for p in tb_nodes.tolist()], dtype=object)
-                tb_mtypes = np.asarray(cand_mt_names, dtype=object)
-            else:
-                tb_names = np.empty(0, dtype=object)
-                tb_dtypes = np.empty(0, dtype=object)
-                tb_dnames = np.empty(0, dtype=object)
-                tb_mtypes = np.empty(0, dtype=object)
-            dev_names_dict = getattr(act_tbl, "device_names", None)
-            tb_dn_id = None
-            if dev_names_dict is not None and getattr(act_tbl, "device_name_id", None) is not None:
-                dn_list = [str(x) for x in np.asarray(dev_names_dict, dtype=object).tolist()]
-                dn_map = {nm: idx_n for idx_n, nm in enumerate(dn_list)}
-                tb_dn_id = np.empty(n_tb, dtype=np.int64)
-                for k_i, p_node in enumerate(tb_nodes.tolist()):
-                    nm_node = str(net.node_name[p_node])
-                    if nm_node not in dn_map:
-                        dn_map[nm_node] = len(dn_list)
-                        dn_list.append(nm_node)
-                    tb_dn_id[k_i] = dn_map[nm_node]
-                dev_names_dict = np.asarray(dn_list, dtype=object)
-                act_tbl.device_names = dev_names_dict
-
-            tb_tbl = MeasurementTable(
-                idx=tb_idx,
-                name=tb_names,
-                device_type=tb_dtypes,
-                device_name=tb_dnames,
-                meas_type=tb_mtypes,
-                weight=tb_weights,
-                valid=np.ones(n_tb, dtype=bool),
-                value=np.zeros(n_tb, dtype=np.float64),
-                device_type_code=np.full(n_tb, node_dtc, dtype=np.int16),
-                angle_mask=np.zeros(n_tb, dtype=bool),
-                status_code=np.full(n_tb, MEAS_STATUS_NORMAL, dtype=np.int16),
-                meas_type_code=tb_mt_codes,
-                device_pos=tb_nodes.copy(),
-                device_name_id=tb_dn_id,
-                device_names=dev_names_dict,
-            )
-            merged_act = concat_measurement_tables(act_tbl, tb_tbl)
-            merged_act.device_names = dev_names_dict
-            self.active_measurements = TableBackedMeasurementList(merged_act, normalized=True)
-            if isinstance(self.measurements, TableBackedMeasurementList) and all_tbl is not None and int(all_tbl.idx.size) == len(self.measurements):
-                merged_all = concat_measurement_tables(all_tbl, tb_tbl)
-                merged_all.device_names = dev_names_dict
-                self.measurements = TableBackedMeasurementList(merged_all, normalized=self.measurements.normalized)
-            self._rebuild_measurement_groups()
-            return
-
-        tb_objs = [
-            Measurement(
-                next_idx + k_i,
-                f"constraint_{cand_mt_names[k_i].lower()}_{net.node_name[int(tb_nodes[k_i])]}",
-                node_dt_name,
-                str(net.node_name[int(tb_nodes[k_i])]),
-                cand_mt_names[k_i],
-                float(tb_weights[k_i]),
-                True,
-                0.0,
-                status=MEAS_STATUS_NORMAL,
-                device_type_code=node_dtc,
-                meas_type_code=int(tb_mt_codes[k_i]),
-                device_pos=int(tb_nodes[k_i]),
-            )
-            for k_i in range(n_tb)
-        ]
-        self.measurements.extend(tb_objs)
-        self.active_measurements.extend(tb_objs)
-        self._rebuild_measurement_groups()
+        node_names_tb = [str(net.node_name[int(p)]) for p in tb_nodes.tolist()]
+        self._append_virtual_constraint_measurements(
+            names=[f"constraint_{cand_mt_names[k].lower()}_{node_names_tb[k]}" for k in range(n_tb)],
+            device_types=[node_dt_name] * n_tb,
+            device_names=node_names_tb,
+            meas_types=cand_mt_names,
+            weights=tb_weights,
+            device_type_codes=np.full(n_tb, node_dtc, dtype=np.int16),
+            meas_type_codes=tb_mt_codes,
+            device_pos=tb_nodes,
+        )
 
     def _fast_constructive_observability_certificate(self) -> bool:
         """0 ms 严格充分条件构造性可观测性快检证书：
@@ -7472,98 +7341,19 @@ class FluidStateEstimator:
             if np.isfinite(best_zi_err) and best_zi_err > 1.0e-6 * f_ref_alm and _skip_terminal_alm:
                 fluid_alm_skipped = True
             elif np.isfinite(best_zi_err) and best_zi_err > 1.0e-6 * f_ref_alm:
-                n_hyd_alm = int(self.base_supply_temperature)
-                if 0 < n_hyd_alm < int(self.state_count):
-                    # 水-热单向块下三角解耦流形投影（Block-Triangular Hydraulic Manifold Decoupling）：
-                    # 质量流量守恒 g_hyd(P, q_reg) = 0 在数学上严格不依赖温度/比焓状态，剥离高权 T_BALANCE/ENTHALPY 行法向对抗，
-                    # 在纯水力子空间 R^{n_hyd} 上独立闭合紧零注入（双层热网投影维数直降为 1/3）。
-                    H0_alm = self.jacobian_sparse(x)
-                    H0_csr_a = H0_alm if getattr(H0_alm, "format", None) == "csr" else H0_alm.tocsr()
-                    n_m_alm = int(H0_csr_a.shape[0])
-                    has_th_col = np.zeros(n_m_alm, dtype=bool)
-                    if H0_csr_a.nnz > 0:
-                        r_ids_a = np.repeat(np.arange(n_m_alm, dtype=np.intp), np.diff(H0_csr_a.indptr))
-                        th_nz = H0_csr_a.indices >= n_hyd_alm
-                        if np.any(th_nz):
-                            has_th_col[r_ids_a[th_nz]] = True
-                    hyd_row_mask = ~has_th_col
-                    if tbal_row_mask_est is not None and tbal_row_mask_est.size == n_m_alm:
-                        hyd_row_mask &= ~tbal_row_mask_est
-                    hyd_row_mask[zi_active_rows] = True
-                    hyd_rows = np.flatnonzero(hyd_row_mask)
-                    zi_hyd_local = np.searchsorted(hyd_rows, zi_active_rows)
-                    x_full_buf = x.copy()
-                    hyd_lo = state_lo[:n_hyd_alm]
-                    hyd_hi = state_hi[:n_hyd_alm]
-                    z_hyd = z[hyd_rows]
-
-                    def _clip_hyd_alm(_x_base_h: np.ndarray, raw_h: np.ndarray) -> np.ndarray:
-                        out_h = self._apply_state_ties(np.clip(raw_h, hyd_lo, hyd_hi), restore_pipe_law=False)
-                        if self.n_potential > 0:
-                            out_h[: self.n_potential] = np.maximum(out_h[: self.n_potential], minimum)
-                        return out_h
-
-                    def _eval_hyd_alm(cand_h: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                        x_full_buf[:n_hyd_alm] = cand_h
-                        ze_h = self.evaluate(x_full_buf)[hyd_rows]
-                        return ze_h, z_hyd - ze_h
-
-                    def _jac_hyd_alm(cand_h: np.ndarray):
-                        x_full_buf[:n_hyd_alm] = cand_h
-                        H_f = self.jacobian_sparse(x_full_buf)
-                        H_f_csr = H_f if getattr(H_f, "format", None) == "csr" else H_f.tocsr()
-                        return H_f_csr[hyd_rows][:, :n_hyd_alm].tocsr()
-
-                    alm_scales_f = self.alm_projection_state_scales(x)
-                    x_hyd_p, _, _, did_proj, final_zi_rel = run_equilibrated_alm_manifold_projection(
-                        x[:n_hyd_alm],
-                        z_est_chk[hyd_rows],
-                        res_chk[hyd_rows],
-                        weight[hyd_rows],
-                        zi_hyd_local,
-                        evaluate_fn=_eval_hyd_alm,
-                        jacobian_fn=_jac_hyd_alm,
-                        eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
-                        state_scales=alm_scales_f[:n_hyd_alm],
-                        clip_bounds_fn=_clip_hyd_alm,
-                        tol_eq=1.0e-6,
-                        gamma=5.0e3,
-                        max_outer=6,
-                        max_inner=4,
-                    )
-                    if did_proj:
-                        x_proj = x.copy()
-                        x_proj[:n_hyd_alm] = x_hyd_p
-                        ze_proj = self.evaluate(x_proj)
-                        res_proj = z - ze_proj
-                else:
-                    def _clip_fluid_alm(_x_base_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
-                        out_a = self._apply_state_ties(np.clip(raw_a, state_lo, state_hi), restore_pipe_law=False)
-                        if self.n_potential > 0:
-                            out_a[: self.n_potential] = np.maximum(out_a[: self.n_potential], minimum)
-                        return out_a
-
-                    def _eval_fluid_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                        ze_a = self.evaluate(cand_a)
-                        return ze_a, z - ze_a
-
-                    alm_scales_f = self.alm_projection_state_scales(x)
-                    x_proj, ze_proj, res_proj, did_proj, final_zi_rel = run_equilibrated_alm_manifold_projection(
-                        x,
-                        z_est_chk,
-                        res_chk,
-                        weight,
-                        zi_active_rows,
-                        evaluate_fn=_eval_fluid_alm,
-                        jacobian_fn=self.jacobian_sparse,
-                        eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
-                        state_scales=alm_scales_f,
-                        clip_bounds_fn=_clip_fluid_alm,
-                        tol_eq=1.0e-6,
-                        gamma=5.0e3,
-                        max_outer=6,
-                        max_inner=4,
-                    )
+                x_proj, ze_proj, res_proj, did_proj, final_zi_rel = self._run_fluid_alm_projection(
+                    x,
+                    z,
+                    z_est_chk,
+                    res_chk,
+                    weight,
+                    zi_active_rows,
+                    eq_scales=np.full(zi_active_rows.size, f_ref_alm, dtype=np.float64),
+                    state_lo=state_lo,
+                    state_hi=state_hi,
+                    minimum=minimum,
+                    tbal_row_mask=tbal_row_mask_est,
+                )
                 if did_proj:
                     x = x_proj
                     cached_z_est = ze_proj
@@ -7673,6 +7463,118 @@ class FluidStateEstimator:
             _bdr_acc[1] += 1
         return result
 
+    def _run_fluid_alm_projection(
+        self,
+        x_in: np.ndarray,
+        z: np.ndarray,
+        z_est_in: np.ndarray,
+        res_in: np.ndarray,
+        weight: np.ndarray,
+        zi_rows: np.ndarray,
+        *,
+        eq_scales: np.ndarray,
+        state_lo: np.ndarray,
+        state_hi: np.ndarray,
+        minimum: float,
+        tbal_row_mask: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool, float]:
+        """流体守恒流形统一 ALM 投影核（热/汽网自动执行水-热块下三角解耦子空间投影）。"""
+        n_hyd = int(self.base_supply_temperature)
+        alm_scales = self.alm_projection_state_scales(x_in)
+        if 0 < n_hyd < int(self.state_count):
+            H0 = self.jacobian_sparse(x_in)
+            H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
+            n_m = int(H0_csr.shape[0])
+            has_th_col = np.zeros(n_m, dtype=bool)
+            if H0_csr.nnz > 0:
+                r_ids = np.repeat(np.arange(n_m, dtype=np.intp), np.diff(H0_csr.indptr))
+                th_nz = H0_csr.indices >= n_hyd
+                if np.any(th_nz):
+                    has_th_col[r_ids[th_nz]] = True
+            hyd_mask = ~has_th_col
+            if tbal_row_mask is not None and tbal_row_mask.size == n_m:
+                hyd_mask &= ~tbal_row_mask
+            else:
+                tbal_plan = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
+                if tbal_plan is not None and "rows" in tbal_plan:
+                    tb_r = np.asarray(tbal_plan["rows"], dtype=np.intp)
+                    tb_r = tb_r[(tb_r >= 0) & (tb_r < n_m)]
+                    hyd_mask[tb_r] = False
+            hyd_mask[zi_rows] = True
+            hyd_rows = np.flatnonzero(hyd_mask)
+            zi_loc = np.searchsorted(hyd_rows, zi_rows)
+            x_buf = x_in.copy()
+            hyd_lo = state_lo[:n_hyd]
+            hyd_hi = state_hi[:n_hyd]
+            z_hyd = z[hyd_rows]
+
+            def _clip_hyd(_xb: np.ndarray, raw: np.ndarray) -> np.ndarray:
+                out = self._apply_state_ties(np.clip(raw, hyd_lo, hyd_hi), restore_pipe_law=False)
+                if self.n_potential > 0:
+                    out[: self.n_potential] = np.maximum(out[: self.n_potential], minimum)
+                return out
+
+            def _eval_hyd(cand: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                x_buf[:n_hyd] = cand
+                ze = self.evaluate(x_buf)[hyd_rows]
+                return ze, z_hyd - ze
+
+            def _jac_hyd(cand: np.ndarray):
+                x_buf[:n_hyd] = cand
+                H_f = self.jacobian_sparse(x_buf)
+                H_f_csr = H_f if getattr(H_f, "format", None) == "csr" else H_f.tocsr()
+                return H_f_csr[hyd_rows][:, :n_hyd].tocsr()
+
+            x_hyd_p, _, _, did_p, final_zi = run_equilibrated_alm_manifold_projection(
+                x_in[:n_hyd],
+                z_est_in[hyd_rows],
+                res_in[hyd_rows],
+                weight[hyd_rows],
+                zi_loc,
+                evaluate_fn=_eval_hyd,
+                jacobian_fn=_jac_hyd,
+                eq_scales=eq_scales,
+                state_scales=alm_scales[:n_hyd],
+                clip_bounds_fn=_clip_hyd,
+                tol_eq=1.0e-6,
+                gamma=5.0e3,
+                max_outer=6,
+                max_inner=4,
+            )
+            if did_p:
+                x_out = x_in.copy()
+                x_out[:n_hyd] = x_hyd_p
+                ze_out = self.evaluate(x_out)
+                return x_out, ze_out, z - ze_out, True, final_zi
+            return x_in, z_est_in, res_in, False, final_zi
+
+        def _clip_full(_xb: np.ndarray, raw: np.ndarray) -> np.ndarray:
+            out = self._apply_state_ties(np.clip(raw, state_lo, state_hi), restore_pipe_law=False)
+            if self.n_potential > 0:
+                out[: self.n_potential] = np.maximum(out[: self.n_potential], minimum)
+            return out
+
+        def _eval_full(cand: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            ze = self.evaluate(cand)
+            return ze, z - ze
+
+        return run_equilibrated_alm_manifold_projection(
+            x_in,
+            z_est_in,
+            res_in,
+            weight,
+            zi_rows,
+            evaluate_fn=_eval_full,
+            jacobian_fn=self.jacobian_sparse,
+            eq_scales=eq_scales,
+            state_scales=alm_scales,
+            clip_bounds_fn=_clip_full,
+            tol_eq=1.0e-6,
+            gamma=5.0e3,
+            max_outer=6,
+            max_inner=4,
+        )
+
     def _apply_terminal_conservation_projection(
         self,
         res: EstimateResult,
@@ -7739,108 +7641,26 @@ class FluidStateEstimator:
             is_law_eq = np.zeros(zi_rows.size, dtype=bool)
             is_law_eq[np.isin(zi_rows, law_plan_rows)] = True
             eq_sc_vec[is_law_eq] = 1.0e-6
-        n_hyd_term = int(self.base_supply_temperature)
-
-        if 0 < n_hyd_term < int(self.state_count):
-            # 水-热单向块下三角解耦流形投影：剥离高权 T_BALANCE/ENTHALPY 法向对抗，将双层热网投影维数降为 1/3
-            H0_t = self.jacobian_sparse(res.x)
-            H0_t_csr = H0_t if getattr(H0_t, "format", None) == "csr" else H0_t.tocsr()
-            n_m_t = int(H0_t_csr.shape[0])
-            has_th_c_t = np.zeros(n_m_t, dtype=bool)
-            if H0_t_csr.nnz > 0:
-                r_id_t = np.repeat(np.arange(n_m_t, dtype=np.intp), np.diff(H0_t_csr.indptr))
-                th_nz_t = H0_t_csr.indices >= n_hyd_term
-                if np.any(th_nz_t):
-                    has_th_c_t[r_id_t[th_nz_t]] = True
-            hyd_m_t = ~has_th_c_t
-            tbal_plan_t = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
-            if tbal_plan_t is not None and "rows" in tbal_plan_t:
-                tb_r_t = np.asarray(tbal_plan_t["rows"], dtype=np.intp)
-                tb_r_t = tb_r_t[(tb_r_t >= 0) & (tb_r_t < n_m_t)]
-                hyd_m_t[tb_r_t] = False
-            hyd_m_t[zi_rows] = True
-            hyd_rows_t = np.flatnonzero(hyd_m_t)
-            zi_loc_t = np.searchsorted(hyd_rows_t, zi_rows)
-            x_buf_t = res.x.copy()
-            hyd_lo_t = state_lo[:n_hyd_term]
-            hyd_hi_t = state_hi[:n_hyd_term]
-            z_hyd_t = z[hyd_rows_t]
-
-            def _clip_hyd_t(_xb_t: np.ndarray, raw_t: np.ndarray) -> np.ndarray:
-                out_t = self._apply_state_ties(np.clip(raw_t, hyd_lo_t, hyd_hi_t), restore_pipe_law=False)
-                if self.n_potential > 0:
-                    out_t[: self.n_potential] = np.maximum(out_t[: self.n_potential], minimum)
-                return out_t
-
-            def _eval_hyd_t(cand_t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                x_buf_t[:n_hyd_term] = cand_t
-                ze_t = self.evaluate(x_buf_t)[hyd_rows_t]
-                return ze_t, z_hyd_t - ze_t
-
-            def _jac_hyd_t(cand_t: np.ndarray):
-                x_buf_t[:n_hyd_term] = cand_t
-                H_ft = self.jacobian_sparse(x_buf_t)
-                H_ft_csr = H_ft if getattr(H_ft, "format", None) == "csr" else H_ft.tocsr()
-                return H_ft_csr[hyd_rows_t][:, :n_hyd_term].tocsr()
-
-            alm_scales_t = self.alm_projection_state_scales(res.x)
-            x_hyd_tp, _, _, did_p, final_zi_p = run_equilibrated_alm_manifold_projection(
-                res.x[:n_hyd_term],
-                ze0[hyd_rows_t],
-                r0[hyd_rows_t],
-                w_cur[hyd_rows_t],
-                zi_loc_t,
-                evaluate_fn=_eval_hyd_t,
-                jacobian_fn=_jac_hyd_t,
-                eq_scales=eq_sc_vec,
-                state_scales=alm_scales_t[:n_hyd_term],
-                clip_bounds_fn=_clip_hyd_t,
-                tol_eq=1.0e-6,
-                gamma=5.0e3,
-                max_outer=6,
-                max_inner=4,
-            )
-            if did_p:
-                x_p = res.x.copy()
-                x_p[:n_hyd_term] = x_hyd_tp
-                ze_p = self.evaluate(x_p)
-                r_p = z - ze_p
-        else:
-            def _clip_fn(_x_base_p: np.ndarray, raw_p: np.ndarray) -> np.ndarray:
-                out_p = self._apply_state_ties(np.clip(raw_p, state_lo, state_hi), restore_pipe_law=False)
-                if self.n_potential > 0:
-                    out_p[: self.n_potential] = np.maximum(out_p[: self.n_potential], minimum)
-                return out_p
-
-            def _eval_fn(cand_p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                ze_p = self.evaluate(cand_p)
-                return ze_p, z - ze_p
-
-            alm_scales_t = self.alm_projection_state_scales(res.x)
-            x_p, ze_p, r_p, did_p, final_zi_p = run_equilibrated_alm_manifold_projection(
-                res.x,
-                ze0,
-                r0,
-                w_cur,
-                zi_rows,
-                evaluate_fn=_eval_fn,
-                jacobian_fn=self.jacobian_sparse,
-                eq_scales=eq_sc_vec,
-                state_scales=alm_scales_t,
-                clip_bounds_fn=_clip_fn,
-                tol_eq=1.0e-6,
-                gamma=5.0e3,
-                max_outer=6,
-                max_inner=4,
-            )
+        x_p, ze_p, r_p, did_p, final_zi_p = self._run_fluid_alm_projection(
+            res.x,
+            z,
+            ze0,
+            r0,
+            w_cur,
+            zi_rows,
+            eq_scales=eq_sc_vec,
+            state_lo=state_lo,
+            state_hi=state_hi,
+            minimum=minimum,
+        )
         res._alm_skipped = False
         if not did_p:
             if mixed_frozen_t:
                 self.restore_runtime_state(saved_rt_snap_t)
         if did_p:
             if mixed_frozen_t:
-                # 投影接受新点 x_p 后必须在 x_p 处重冻本构掩码，确保雅可比与终检求值一致
-                self._freeze_pipe_law_restore_mask(x_p)
+                # 投影接受新点 x_p 后必须在 x_p 处强制重冻本构掩码，确保雅可比与终检求值一致
+                self._freeze_pipe_law_restore_mask(x_p, preserve_existing=False)
             res.x = x_p
             res.z_est = ze_p
             res.residual = r_p
@@ -9228,7 +9048,7 @@ class FluidStateEstimator:
                             wb_sc_f = getattr(res, "_state_base_scales", None)
                             if wb_sc_f is None or np.asarray(wb_sc_f).size != self.state_count:
                                 wb_sc_f = self.state_base_scales()
-                            lo_wb_f, hi_wb_f = self._state_box_bounds()
+                            lo_wb_f, hi_wb_f = self.state_bounds()
                             z_meas_wb = (
                                 np.asarray(table.value, dtype=np.float64)
                                 if (table is not None and int(table.value.size) == n_meas)
@@ -9786,3 +9606,39 @@ def print_fluid_se_result(estimator: FluidStateEstimator, rc: int) -> None:
         f"  iterations={result.iterations}, objective={result.objective:.6e}, "
         f"residual={result.residual_inf:.6e}, bad_data={len(estimator.bad_data)}"
     )
+
+
+def run_fluid_cli(
+    *,
+    description: str,
+    estimator_cls: type[FluidStateEstimator],
+    loader_fn,
+    default_case: Path | str,
+    default_meas: Path | str,
+    argv=None,
+) -> int:
+    """统一执行气/热/氢/汽四类流体状态估计命令行入口。"""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("case", nargs="?", default=str(default_case))
+    parser.add_argument("--meas", default=str(default_meas))
+    parser.add_argument("--flat-start", action="store_true")
+    parser.add_argument("--tol", type=float)
+    parser.add_argument("--max-iter", type=int)
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--result-e")
+    args = parser.parse_args(argv)
+    estimator = estimator_cls(
+        loader_fn(args.case),
+        args.meas,
+        flat_start=args.flat_start,
+        tol=args.tol,
+        max_iter=args.max_iter,
+        verbose=args.verbose,
+    )
+    rc = estimator.run()
+    print_fluid_se_result(estimator, rc)
+    if args.result_e:
+        estimator.se_result.write_e_file(args.result_e)
+    return rc

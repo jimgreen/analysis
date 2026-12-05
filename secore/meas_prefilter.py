@@ -2093,6 +2093,20 @@ def build_fluid_device_limits_lookup(
     if exch_dt >= 0 and exch_lim:
         _register_lookup(lookup, exch_dt, (MEAS_TYPE_FLOW, MEAS_TYPE_FLOW_FROM, MEAS_TYPE_FLOW_TO), exch_lim.get("flow_min"), exch_lim.get("flow_max"), symmetric_upper=True)
         _register_lookup(lookup, exch_dt, (MEAS_TYPE_HEAT,), exch_lim.get("heat_min"), exch_lim.get("heat_max"), symmetric_upper=True)
-        _register_lookup(lookup, exch_dt, (MEAS_TYPE_TEMPERATURE, MEAS_TYPE_T_FROM, MEAS_TYPE_T_TO), exch_lim.get("temperature_min"), exch_lim.get("temperature_max"))
+        _register_lookup(lookup, exch_dt, (MEAS_TYPE_PRESSURE_FROM, MEAS_TYPE_PRESSURE_TO), exch_lim.get("pressure_min"), exch_lim.get("pressure_max"))
+        _register_lookup(
+            lookup,
+            exch_dt,
+            (MEAS_TYPE_TEMPERATURE, MEAS_TYPE_T_FROM, MEAS_TYPE_T_TO, MEAS_TYPE_TS_FROM, MEAS_TYPE_TS_TO),
+            _coalesce_limit_vecs(exch_lim.get("supply_temperature_min"), exch_lim.get("temperature_min")),
+            _coalesce_limit_vecs(exch_lim.get("supply_temperature_max"), exch_lim.get("temperature_max")),
+        )
+        _register_lookup(
+            lookup,
+            exch_dt,
+            (MEAS_TYPE_TR_FROM, MEAS_TYPE_TR_TO),
+            _coalesce_limit_vecs(exch_lim.get("return_temperature_min"), exch_lim.get("temperature_min")),
+            _coalesce_limit_vecs(exch_lim.get("return_temperature_max"), exch_lim.get("temperature_max")),
+        )
 
     return lookup

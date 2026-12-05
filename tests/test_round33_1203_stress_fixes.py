@@ -166,9 +166,16 @@ def test_round33_estimator_dual_layer_lookahead_and_me_fluid_huber_contracts() -
     1) AC / DC / Hybrid 纯电路径统一接入 compute_electric_lookahead_conjunctive_residuals 双层自适应算子；
     2) 多能估计器入口对齐单域流体的分流体子域真空塌陷与重污染 Huber 稳健初始化判据；
     3) 多能估计器热启动微步拖尾与慢线性爬行移交判据覆盖 1e-5 < dx 且 win24_drop <= 5%。"""
+    from secore import se_bdr_engine
+
+    unified_id_src = inspect.getsource(se_bdr_engine.run_electric_identify_bad_data)
+    assert "compute_electric_lookahead_conjunctive_residuals" in unified_id_src
     for cls in (ACStateEstimator, DCStateEstimator, HybridStateEstimator):
         src = inspect.getsource(cls.identify_bad_data)
-        assert "compute_electric_lookahead_conjunctive_residuals" in src
+        assert (
+            "compute_electric_lookahead_conjunctive_residuals" in src
+            or "run_electric_identify_bad_data(" in src
+        )
 
     me_bdr_src = inspect.getsource(HybridStateEstimator._estimate_multi_energy_with_bad_data_removal_impl)
     assert "sanitize_vacuum_potential_state" in me_bdr_src

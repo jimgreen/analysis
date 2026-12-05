@@ -61,7 +61,11 @@ def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) ->
         rows_by_device_type_code=None,
         device_name_id=_concat_optional_int_field(head, tail, "device_name_id"),
         meas_type_code=_concat_optional_int_field(head, tail, "meas_type_code"),
-        device_pos=_concat_optional_int_field(head, tail, "device_pos"),
+        device_pos=(
+            _concat_optional_int_field(head, tail, "device_pos")
+            if (getattr(head, "device_pos", None) is not None and getattr(tail, "device_pos", None) is not None)
+            else None
+        ),
     )
 
 

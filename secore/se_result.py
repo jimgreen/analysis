@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from itertools import repeat, starmap
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -38,55 +38,6 @@ def normalize_seresult_result_mode(result_mode: str) -> str:
     if mode not in aliases:
         raise ValueError(f"Unsupported SEResult result_mode: {result_mode!r}")
     return aliases[mode]
-
-
-def build_seresult_summary(
-    result: EstimateResult,
-    *,
-    bad_items: Optional[Sequence[BadDataItem]] = None,
-    all_measurements: Optional[Iterable[Measurement]] = None,
-) -> "SEResult":
-    if not result.measurements and result.measurement_table is not None:
-        all_table = getattr(all_measurements, "table", None)
-        return build_seresult_summary_from_table(
-            result,
-            bad_items=bad_items,
-            all_measurement_table=all_table,
-        )
-    se_result = SEResult()
-    bad_items = list(bad_items or ())
-    active_ids = {id(meas) for meas in result.measurements}
-    prefiltered_count = 0
-    if all_measurements is not None:
-        for measurement in all_measurements:
-            if id(measurement) not in active_ids and SEResult._prefiltered_reason(measurement):
-                prefiltered_count += 1
-    pseudo_count = sum(1 for measurement in result.measurements if SEResult._is_pseudo_measurement(measurement))
-    bad_count = len(bad_items)
-    normal_count = max(0, len(result.measurements) - pseudo_count - bad_count)
-    obs = result.observability
-    se_result.statistics = SEResult.StatisticsTable(
-        converged=bool(result.converged),
-        iterations=int(result.iterations),
-        objective=float(result.objective),
-        max_correction=float(result.max_correction),
-        residual_inf=float(result.residual_inf),
-        observable=bool(obs.observable),
-        rank=int(obs.rank),
-        state_count=int(obs.state_count),
-        measurement_count=int(obs.measurement_count),
-        deficiency=int(obs.deficiency),
-        prefiltered_measurement_count=prefiltered_count,
-        pseudo_measurement_count=pseudo_count,
-        bad_data_count=bad_count,
-        normal_measurement_count=normal_count,
-        total_iterations=max(int(result.iterations), int(getattr(result, "total_iterations", result.iterations))),
-        bdr_rounds=max(
-            1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
-            int(getattr(result, "bdr_rounds", 0)),
-        ),
-    )
-    return se_result
 
 
 def _sanitize_e_text(text: str) -> str:
@@ -1022,15 +973,6 @@ class SEResult:
         return "_".join(text.split())
 
 
-def _table_prefiltered_reason(table: MeasurementTable, row: int) -> str:
-    pos = int(row)
-    if not bool(table.valid[pos]):
-        return "invalid"
-    if float(table.weight[pos]) <= 0.0:
-        return "zero weight"
-    return ""
-
-
 def _active_source_mask(table: MeasurementTable, active_source_rows: Optional[Sequence[int]]) -> np.ndarray:
     active = np.zeros(int(table.idx.size), dtype=bool)
     if active_source_rows is None:
@@ -1097,8 +1039,6 @@ def _compute_prefiltered_rows_from_table(
     n_act = int(active_table.idx.size)
     if active_source_rows is not None:
         active_mask = _active_source_mask(all_measurement_table, active_source_rows)
-    elif n_all == n_act:
-        active_mask = np.ones(n_all, dtype=bool)
     elif n_act > 0:
         active_mask = np.isin(
             np.asarray(all_measurement_table.idx, dtype=np.int64),

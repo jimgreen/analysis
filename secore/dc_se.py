@@ -98,11 +98,7 @@ from algorithm_parameters import (
     DEFAULT_SE_PARAMETER_FILE,
     StateEstimationParameters,
     load_se_parameters,
-    resolve_adaptive_bad_data_caps,
-    resolve_auto_extreme_bad_data_caps,
-    resolve_bad_data_limits,
     resolve_effective_pseudo_cap,
-    resolve_severe_bad_data_burst_caps,
 )
 from paths import measurement_file, model_file
 from secore.se_bdr_engine import (
@@ -110,7 +106,11 @@ from secore.se_bdr_engine import (
     apply_electric_bdr_screen_outcome,
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
+    extract_electric_bdr_factor,
+    filter_electric_fast_bad_items,
     finalize_masked_electric_result,
+    resolve_electric_bdr_caps,
+    run_electric_identify_bad_data,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
     run_initial_robust_warmup_stage,
@@ -120,11 +120,7 @@ from secore.se_bdr_engine import (
 from secore.se_math import (
     AndersonAccelerator,
     NielsenTrustRegionController,
-    nielsen_lm_damping_update,
     projected_box_kkt_residual,
-    CHOLMOD_ANALYZE_AAT,
-    CHOLMOD_CHOLESKY,
-    CHOLMOD_CHOLESKY_AAT,
     CholmodAAtNormalEquationPlan,
     CholmodAAtNormalEquationSolver,
     LowerNormalEquationCscPlan,
@@ -134,7 +130,6 @@ from secore.se_math import (
     SparseJacobianBuilder,
     _normal_equation_structural_pattern,
     apply_potential_to_rate_noise_envelope,
-    bound_infeasibility_certificate_rows,
     build_electric_measurement_group_ids,
     build_normal_equations,
     check_active_structural_full_rank,
@@ -143,32 +138,22 @@ from secore.se_math import (
     cholmod_lower_csc_available,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
-    compute_electric_lookahead_conjunctive_residuals,
-    compute_normalized_residuals_for_bad_data,
     compute_robust_outlier_norm_floor,
     decorrelate_bad_data_candidates_one_step,
-    deleted_prediction_magnitude_proxy,
     detect_active_box_pinned_cols,
-    estimate_fast_jacobi_leverage,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
     is_aat_normal_solver_available,
     is_critical_leverage_row,
     is_sparse_matrix,
-    inverse_gain_for_bad_data,
     matrix_is_empty,
-    measurement_leverage,
-    measurement_leverage_for_bad_data,
     observability_rank_details,
-    observability_weak_direction,
     partition_single_degree_critical_rows,
     propagate_iqr_cleaned_voltage_prior,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
-    run_huber_irls_warmup,
-    screen_bad_data_after_removal,
-    screen_huber_warmup_outliers,
+    run_huber_irls_warmup,  # 兼容测试 monkeypatch
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
@@ -178,10 +163,11 @@ from secore.se_math import (
     sparse_structural_rank,
     targeted_redundancy_count,
     unanchored_voltage_island_state_indices,
-    unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import (
+    build_fast_full_rank_observability,
     clamp_favorable_lm_drop,
+    finalize_electric_estimate_result,
     make_factor_snapshot,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
@@ -205,12 +191,12 @@ from secore.se_array_plan import (
     measurement_table_take,
     rows_by_device_type_code,
 )
-from secore.se_result import (
-    SEResult,
-    build_seresult_full_from_table,
-    build_seresult_summary_from_table,
-    normalize_seresult_result_mode,
+from secore.se_electric_base import (
+    BaseElectricStateEstimator,
+    print_bad_data as _print_bad_data,
+    print_observability as _print_observability,
 )
+from secore.se_result import SEResult
 
 DEFAULT_CASE = model_file("dc", "dc_net_30.e")
 DEFAULT_MEAS = measurement_file("dc", "dc_net_30.meas")
@@ -231,12 +217,6 @@ _VOLTAGE_MEASUREMENT_TYPE_CODES = np.asarray(
 _AAT_NORMAL_SOLVER_MIN_STATE = 16
 _ACTIVE_DEVICE_KEY_POS_BITS = 40
 _ACTIVE_MEASUREMENT_KEY_MEAS_BITS = 16
-
-
-def _file_cache_key(file_name: Path) -> Tuple[Path, int, int]:
-    path = Path(file_name).resolve()
-    stat = path.stat()
-    return path, int(stat.st_mtime_ns), int(stat.st_size)
 
 
 def _measurement_type_code_lookup(meas_type_codes: Sequence[int]) -> np.ndarray:
@@ -472,7 +452,11 @@ def _build_dc_se_ppc_namespace(ppc: Dict) -> SimpleNamespace:
     return network
 
 
-class DCStateEstimator:
+class DCStateEstimator(BaseElectricStateEstimator):
+    _bdr_enable_scale_memory: bool = False
+
+    def _weak_direction_active_measurements(self):
+        return self._active_measurement_plan_tables_ref()
     def __init__(
         self,
         e_file: Path = DEFAULT_CASE,
@@ -767,20 +751,6 @@ class DCStateEstimator:
             self._dcdc_i_pos = np.asarray([], dtype=np.int64)
             self._dcdc_j_pos = np.asarray([], dtype=np.int64)
 
-    @staticmethod
-    def _clear_meas_ppc_runtime_arrays(meas_ppc: Dict) -> None:
-        """Drop estimator-local measurement runtime arrays copied from a shared file cache."""
-        for key in (
-            "device_pos",
-            "scale",
-            "from_pos",
-            "to_pos",
-            "available",
-            "_dc_se_runtime_cache_key",
-            "_mutable_runtime_arrays",
-        ):
-            meas_ppc.pop(key, None)
-
     def prepare(
         self,
         *,
@@ -880,10 +850,6 @@ class DCStateEstimator:
         self._prepared = True
         self._record_profile_time("init.total", time.perf_counter() - profile_start)
         return self
-
-    def _require_prepared(self, action: str) -> None:
-        if not self._prepared:
-            raise RuntimeError(f"Call prepare() before {action}.")
 
     def _build_state_meta_arrays(self) -> Dict[str, np.ndarray]:
         n_state = int(getattr(self, "n_state", 0))
@@ -1914,19 +1880,6 @@ class DCStateEstimator:
     def _active_measurement_count(self) -> int:
         return int(self._active_measurement_table_ref().idx.size)
 
-    def _default_observability_cache_key(self) -> Tuple[object, ...]:
-        return (
-            _file_cache_key(self.e_file),
-            _file_cache_key(self.meas_file),
-            bool(self.flat_start),
-            int(self.targeted_pseudo_measurement_max),
-            float(self.targeted_pseudo_measurement_redundancy_ratio),
-            int(self.targeted_pseudo_measurement_step),
-            int(self._active_measurement_count()),
-            int(self._max_measurement_idx),
-            int(self.n_state),
-        )
-
     def _observability_cache_allowed(self) -> bool:
         return "jacobian_sparse" not in getattr(self, "__dict__", {})
 
@@ -1941,50 +1894,6 @@ class DCStateEstimator:
             getattr(self, "_array_only_runtime", False)
             or getattr(self, "_array_only_estimate_result", False)
         )
-
-    def _cache_observability_matrix(
-        self,
-        result: ObservabilityResult,
-        x: np.ndarray,
-        measurements: object,
-        H,
-        *,
-        cache_lower_normal_plan: bool = True,
-    ) -> None:
-        lower_normal_plan = None
-        if (
-            cache_lower_normal_plan
-            and self._measurement_plan_tables_are_active(measurements)
-            and is_sparse_matrix(H)
-            and cholmod_lower_csc_available()
-            and not self._aat_normal_solver_enabled()
-        ):
-            lower_normal_plan = getattr(self, "_active_lower_normal_plan", None)
-            if lower_normal_plan is not None and not lower_normal_plan.matches(H):
-                lower_normal_plan = None
-            if lower_normal_plan is None:
-                start = time.perf_counter() if self.profile_enabled else None
-                lower_normal_plan = LowerNormalEquationCscPlan.from_jacobian(H)
-                if start is not None:
-                    profile_key = (
-                        "solve.lower_normal_plan_build"
-                        if bool(getattr(self, "_prepared", False))
-                        else "init.lower_normal_plan_build"
-                    )
-                    self._record_profile_time(profile_key, time.perf_counter() - start)
-            active_weight = getattr(self, "active_weight", None)
-            if active_weight is not None and np.asarray(active_weight).size == int(H.shape[0]):
-                lower_normal_plan.prepare_fixed_weights(np.asarray(active_weight, dtype=np.float64))
-            self._active_lower_normal_plan = lower_normal_plan
-        self._observability_matrix_cache = {
-            "result": result,
-            "measurements": measurements,
-            "x": np.asarray(x, dtype=np.float64).copy(),
-            "H": H,
-            "normal_pattern": None,
-            "normal_assembly_plan": None,
-            "lower_normal_plan": lower_normal_plan,
-        }
 
     def _observability_matrix_cache_for(
         self,
@@ -2524,10 +2433,6 @@ class DCStateEstimator:
     def _int_array(values: Sequence[int]) -> np.ndarray:
         return np.asarray(values, dtype=np.int64)
 
-    @staticmethod
-    def _bool_array(values: Sequence[bool]) -> np.ndarray:
-        return np.asarray(values, dtype=bool)
-
     def _build_apply_state_index(self) -> None:
         """Cache device-to-state positions used when writing estimated values back to the model."""
         self._apply_branch_i = self._branch_i_pos.astype(np.int64, copy=False)
@@ -2894,36 +2799,6 @@ class DCStateEstimator:
                 meas_kind=np.asarray(plan.meas_kind, dtype=np.int16)[keep_idx],
                 device_pos=np.asarray(plan.device_pos, dtype=np.int64)[keep_idx],
                 handled=np.asarray(plan.handled, dtype=bool)[keep_idx],
-            )
-        return shrunk
-
-    def _shrink_measurement_plan_tables(
-        self,
-        plan_tables: Dict[str, MeasurementPlanTable],
-        removed_pos: int,
-    ) -> Dict[str, MeasurementPlanTable]:
-        base_plan = self._common_measurement_plan_table(plan_tables)
-        row_count = int(base_plan.row.size)
-        pos = int(removed_pos)
-        if pos < 0 or pos >= row_count:
-            raise IndexError("bad-data removal row position is out of range")
-        keep_rows = np.concatenate(
-            (
-                np.arange(pos, dtype=np.int64),
-                np.arange(pos + 1, row_count, dtype=np.int64),
-            )
-        )
-        shrunk_table = measurement_table_take(base_plan.table, keep_rows)
-        row = np.arange(keep_rows.size, dtype=np.int64)
-        shrunk: Dict[str, MeasurementPlanTable] = {}
-        for name, plan in plan_tables.items():
-            shrunk[name] = MeasurementPlanTable(
-                table=shrunk_table,
-                row=row,
-                device_type_code=np.asarray(plan.device_type_code, dtype=np.int16)[keep_rows],
-                meas_kind=np.asarray(plan.meas_kind, dtype=np.int16)[keep_rows],
-                device_pos=np.asarray(plan.device_pos, dtype=np.int64)[keep_rows],
-                handled=np.asarray(plan.handled, dtype=bool)[keep_rows],
             )
         return shrunk
 
@@ -3500,21 +3375,6 @@ class DCStateEstimator:
             pos_values[valid_pos],
             np.asarray(meas_type_code, dtype=np.int16)[rows][valid_pos],
         ).astype(np.int64, copy=False)
-
-    @staticmethod
-    def _active_key_cache_from_arrays(
-        device_type_code: np.ndarray,
-        device_pos: np.ndarray,
-        meas_type_code: np.ndarray,
-        active_mask: np.ndarray,
-    ) -> set:
-        keys = DCStateEstimator._active_key_array_from_arrays(
-            device_type_code,
-            device_pos,
-            meas_type_code,
-            active_mask,
-        )
-        return set(keys.astype(object, copy=False))
 
     def _voltage_best_from_arrays(
         self,
@@ -4270,16 +4130,6 @@ class DCStateEstimator:
             self._node_voltage_measurement_pos_mask_cache = np.zeros(int(getattr(self, "n_nodes", 0)), dtype=bool)
             self._real_voltage_observation_pos_mask_cache = np.zeros(int(getattr(self, "n_nodes", 0)), dtype=bool)
             self._real_voltage_observed_solver_pos_mask_cache = None
-
-    def _topology_voltage_pseudo_seed(self, i_node: int, j_node: int, i_pos: int) -> float:
-        """Pick a voltage seed for DC zero-impedance topology pseudo measurements."""
-        for node_idx in (i_node, j_node):
-            measured = self._real_voltage_observation_value_for_node(node_idx)
-            if measured is not None:
-                return max(float(measured), self.voltage_floor)
-        if 0 <= int(i_pos) < self._node_voltage_by_pos.size:
-            return max(float(self._node_voltage_by_pos[int(i_pos)]), self.voltage_floor)
-        return 1.0
 
     def _real_voltage_observed_solver_pos_mask(self) -> np.ndarray:
         """Return solver-node positions covered by real voltage measurements."""
@@ -5070,45 +4920,6 @@ class DCStateEstimator:
             self._initial_observability_cache = observability
         return total_added
 
-    def _add_weak_direction_observability_pseudo_measurements(
-        self,
-        observability: ObservabilityResult,
-        max_add: int,
-        refresh: bool = True,
-    ) -> int:
-        """Add the candidate pseudo rows that best observe the current weak direction."""
-        if max_add <= 0:
-            return 0
-        candidates = self._observability_pseudo_candidate_measurements()
-        if not candidates:
-            return 0
-        selected_rows = self._select_weak_direction_pseudo_candidates(observability, candidates, max_add)
-        if selected_rows.size == 0:
-            return 0
-        next_idx = self._next_measurement_idx()
-        base_table_before = _measurement_table_from_array_view(self.measurements)
-        measurement_count_before = int(base_table_before.idx.size)
-        candidate_table = getattr(candidates, "table", None)
-        if candidate_table is None:
-            return 0
-        selected_table = measurement_table_take(candidate_table, selected_rows)
-        selected_count = int(selected_table.idx.size)
-        selected_table.idx = np.arange(next_idx, next_idx + selected_count, dtype=np.int64)
-        self._append_pseudo_measurement_table(selected_table)
-        if refresh:
-            refreshed = self._incremental_update_active_measurement_indexes(
-                MeasurementTableView(selected_table, normalized=True),
-                source_row_start=measurement_count_before,
-                master_table=base_table_before,
-            )
-            if not refreshed:
-                self._refresh_active_measurement_indexes()
-        return selected_count
-
-    def _add_redundant_observability_pseudo_measurements(self, max_add: int, refresh: bool = True) -> int:
-        observability = self.observability_analysis()
-        return self._add_weak_direction_observability_pseudo_measurements(observability, max_add, refresh)
-
     def _observability_pseudo_candidate_measurements(
         self,
         allowed_device_type_codes: Optional[Sequence[int]] = None,
@@ -5343,55 +5154,6 @@ class DCStateEstimator:
             device_positions=device_positions[:count],
         )
         return MeasurementTableView(candidate_table, normalized=True)
-
-    def _select_weak_direction_pseudo_candidates(
-        self,
-        observability: ObservabilityResult,
-        candidates: object,
-        max_add: int,
-    ) -> np.ndarray:
-        if max_add <= 0 or not candidates:
-            return np.asarray([], dtype=np.int64)
-        candidate_count = int(len(candidates))
-        x = self.initial_state()
-        active_plan_tables = self._active_measurement_plan_tables_ref()
-        cache = self._observability_matrix_cache_for(observability, active_plan_tables, x)
-        H = cache.get("H") if cache is not None else self.jacobian_sparse(x, active_plan_tables)
-        direction = observability_weak_direction(H, self.n_state, observability.weak_states)
-        if direction.size != self.n_state or not np.any(direction):
-            return np.arange(min(int(max_add), candidate_count), dtype=np.int64)
-        cache = getattr(self, "_weak_direction_candidate_jacobian_cache", None)
-        table = getattr(candidates, "table", None)
-        cache_key = (id(candidates), id(table), len(candidates), self.n_state)
-        if cache is not None and cache.get("key") == cache_key and cache.get("candidates") is candidates:
-            candidate_h = cache["H"]
-        else:
-            start = time.perf_counter() if self.profile_enabled else None
-            candidate_h = self.jacobian_sparse(x, candidates)
-            if start is not None:
-                self._record_profile_time("init.weak_direction_candidate_jacobian", time.perf_counter() - start)
-            self._weak_direction_candidate_jacobian_cache = {
-                "key": cache_key,
-                "candidates": candidates,
-                "H": candidate_h,
-            }
-        start = time.perf_counter() if self.profile_enabled else None
-        scores = np.abs(candidate_h @ direction)
-        scores = np.asarray(scores, dtype=np.float64).reshape(-1)
-        if start is not None:
-            self._record_profile_time("init.weak_direction_candidate_scores", time.perf_counter() - start)
-        if scores.size != len(candidates) or not np.any(scores > 0.0):
-            return np.arange(min(int(max_add), candidate_count), dtype=np.int64)
-        positive = np.flatnonzero(scores > 0.0)
-        if positive.size > max_add:
-            top = positive[np.argpartition(-scores[positive], max_add - 1)[:max_add]]
-            order = top[np.argsort(-scores[top], kind="stable")]
-        else:
-            order = positive[np.argsort(-scores[positive], kind="stable")]
-        selected = np.asarray(order[:max_add], dtype=np.int64)
-        if selected.size:
-            return selected
-        return np.arange(min(int(max_add), candidate_count), dtype=np.int64)
 
     def _rank_restoring_candidate_measurements(self) -> MeasurementTableView:
         """Build low-weight candidates from invalid real device rows."""
@@ -7068,6 +6830,8 @@ class DCStateEstimator:
         wb_steps = 0
         wb_local_shrunk = False
         factor_is_current_weights = True
+        aat_factor_touched = False
+        dc_curv_stall_exited = False
         self._last_factor_snapshot = None
         active_weight_mask = (weight > 0.0) if weight_masked else None
         dc_constraint_col_mask = None
@@ -7124,6 +6888,8 @@ class DCStateEstimator:
                     if ok_p and dx_p is not None and dx_p.size == rhs_vec.size:
                         dx_u = dx_p
                 elif norm_op_cur is not None and aat_solver is not None:
+                    nonlocal aat_factor_touched
+                    aat_factor_touched = True
                     dx_a, _ = aat_solver.solve(
                         norm_op_cur,
                         rhs_vec,
@@ -7658,6 +7424,7 @@ class DCStateEstimator:
                     if iso_tr_eligible and step_damping == 0.0 and pinned_cols.size == 0:
                         # 先试原生无阻尼满步：若健康不越界则零额外开销二阶收敛；若过冲/越界则直接切入各向同性绝对信赖域 + PDAS
                         if normal_operand is not None and aat_solver is not None:
+                            aat_factor_touched = True
                             dx, _ = aat_solver.solve(
                                 normal_operand,
                                 rhs,
@@ -7724,6 +7491,7 @@ class DCStateEstimator:
                         if not used_box_pin_step:
                             if normal_operand is not None and aat_solver is not None:
                                 _prev_damp_dc = step_damping
+                                aat_factor_touched = True
                                 dx, _, step_damping, _, _spd_fail_dc, _used_aat_lm = solve_aat_with_lm_guard(
                                     aat_solver,
                                     normal_operand,
@@ -8399,7 +8167,7 @@ class DCStateEstimator:
                 pass
             box_pin_cache.clear()
         factor_deferred = False
-        inplace_factor_modified = bool(factor_is_current_weights)
+        inplace_factor_modified = bool(aat_factor_touched or factor_is_current_weights)
         if final_diagnostics and aat_solver is not None and (
             bool(getattr(aat_solver, "_last_factor_scaled", False)) or float(step_damping) > 0.0
         ):
@@ -8591,23 +8359,11 @@ class DCStateEstimator:
                                 wb_solver = None
         if observability is None:
             if converged and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
-                _dc_obs_tbl = self._common_measurement_plan_table(measurement_plan_tables).table
-                observability = enrich_observability_transparency(
-                    ObservabilityResult(
-                        observable=True,
-                        rank=self.n_state,
-                        state_count=self.n_state,
-                        measurement_count=effective_n_meas,
-                        deficiency=0,
-                        singular_values=np.array([], dtype=np.float64),
-                        weak_states=[],
-                    ),
-                    measurement_table=_dc_obs_tbl,
-                    pseudo_count=(
-                        int(getattr(self, "targeted_observability_pseudo_count", 0))
-                        if measurements is None
-                        else None
-                    ),
+                observability = build_fast_full_rank_observability(
+                    self,
+                    effective_n_meas=effective_n_meas,
+                    measurement_table=self._common_measurement_plan_table(measurement_plan_tables).table,
+                    use_targeted_pseudo_count=(measurements is None),
                 )
             else:
                 start = time.perf_counter() if self.profile_enabled else None
@@ -8622,75 +8378,47 @@ class DCStateEstimator:
         if solve_profile_start is not None:
             self._record_profile_time("solve.total", time.perf_counter() - solve_profile_start)
         result_table = self._common_measurement_plan_table(measurement_plan_tables).table
-        estimate_result = EstimateResult(
+        residual_inf_val = (
+            float(np.linalg.norm(residual[active_weight_mask], np.inf))
+            if active_weight_mask is not None and effective_n_meas
+            else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
+        )
+        return finalize_electric_estimate_result(
+            self,
             converged=converged,
-            iterations=iteration,
+            iteration=iteration,
             objective=objective,
             max_correction=max_correction,
-            residual_inf=(
-                float(np.linalg.norm(residual[active_weight_mask], np.inf))
-                if active_weight_mask is not None and effective_n_meas
-                else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
-            ),
+            residual_inf=residual_inf_val,
             x=x,
-            z_est=z_est.copy(),
-            residual=residual.copy(),
+            z_est=z_est,
+            residual=residual,
             H=H,
             gain=gain,
             measurements=(),
             observability=observability,
             measurement_plan_tables=measurement_plan_tables,
             measurement_table=result_table,
+            coarse_stopped=dc_bdr_was_inexact,
+            last_undamped_spd_failed=last_undamped_spd_failed,
+            factor_deferred=factor_deferred,
+            step_damping=step_damping,
+            force_lm_damping=force_lm_damping,
+            curvature_damping_active=curvature_damping_active,
+            alm_was_skipped=alm_was_skipped,
+            alm_did_update_x=alm_did_update_x,
+            iter_capped=bool(dc_bdr_was_inexact or (_max_iter_cap is not None and not converged and iteration >= eff_dc_max_iter)),
+            curv_stall_exited=dc_curv_stall_exited,
+            inplace_factor_modified=inplace_factor_modified,
+            final_diagnostics=final_diagnostics,
+            final_quantities_current=final_quantities_current,
+            factor_is_current_weights=factor_is_current_weights,
+            last_factor_x_disp=last_factor_x_disp,
+            wb_solver=wb_solver,
+            aat_solver=aat_solver,
+            aat_plan=aat_plan,
+            normal_solver=normal_solver,
         )
-        if last_undamped_spd_failed:
-            estimate_result._undamped_spd_failed = True
-        if factor_deferred:
-            estimate_result._factor_deferred = True
-        _eff_end_damp_dc = max(float(step_damping), float(force_lm_damping) if curvature_damping_active else 0.0)
-        if _eff_end_damp_dc > 0.0:
-            estimate_result._final_lm_damping = _eff_end_damp_dc
-        if alm_was_skipped:
-            estimate_result._alm_skipped = True
-        if dc_bdr_was_inexact:
-            estimate_result._coarse_stopped = True
-        if dc_bdr_was_inexact or (_max_iter_cap is not None and not converged and iteration >= eff_dc_max_iter):
-            estimate_result._iter_capped = True
-        estimate_result._inplace_factor_modified = inplace_factor_modified
-        if factor_deferred and wb_solver is not None:
-            cached_factor = wb_solver
-        elif final_diagnostics and final_quantities_current and aat_solver is not None and gain is None:
-            cached_factor = aat_solver.last_cholmod_factor
-        else:
-            cached_factor = None
-        lin_fac_dc = cached_factor
-        if lin_fac_dc is None and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
-            if aat_solver is not None and aat_solver.last_linear_factor is not None:
-                lin_fac_dc = aat_solver.last_linear_factor
-            elif normal_solver.last_linear_factor is not None:
-                lin_fac_dc = normal_solver.last_linear_factor
-        self._last_estimate_cholmod_factor = (id(estimate_result), cached_factor) if cached_factor is not None else None
-        self._last_estimate_linear_factor = (id(estimate_result), lin_fac_dc) if lin_fac_dc is not None else None
-        self._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
-        _dc_snap_fac = cached_factor if cached_factor is not None else lin_fac_dc
-        _dc_snap_clean = bool(
-            cached_factor is not None
-            and not factor_deferred
-            and not alm_did_update_x
-            and float(step_damping) == 0.0
-            and not curvature_damping_active
-            and final_quantities_current
-        )
-        self._last_factor_snapshot = make_factor_snapshot(
-            H,
-            aat_solver,
-            _dc_snap_fac,
-            is_unscaled_undamped=_dc_snap_clean,
-        )
-        _bdr_acc = getattr(self, "_bdr_iter_accum", None)
-        if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
-            _bdr_acc[0] += int(iteration)
-            _bdr_acc[1] += 1
-        return estimate_result
 
     def _apply_dc_terminal_projection(
         self,
@@ -8908,398 +8636,40 @@ class DCStateEstimator:
 
     def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
         """Compute largest normalized residuals after accounting for measurement leverage."""
-        profile_start = time.perf_counter() if self.profile_enabled else None
-        plan_tables = getattr(result, "measurement_plan_tables", None)
-        if plan_tables is None:
-            self._warn_required_runtime_missing(
-                "measurement_plan_tables",
-                "bad-data identification",
-            )
-        plan_table = self._common_measurement_plan_table(plan_tables)
-        measurement_table = plan_table.table
-        if measurement_table is None:
-            self._warn_required_runtime_missing(
-                "measurement_table",
-                "bad-data identification",
-            )
-        weights = np.asarray(measurement_table.weight, dtype=np.float64)
-        is_pseudo = self._bad_data_protected_mask(measurement_table)
-        base_threshold = float(self.params.bad_threshold if threshold is None else threshold)
-        n_eff_init = int(np.count_nonzero((~is_pseudo) & (weights > 0.0)))
-        eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
-        if result.residual.size and eff_threshold > 0.0:
-            normalized_upper_bound = np.abs(result.residual) / np.sqrt(1e-12)
-            if float(normalized_upper_bound.max()) <= float(eff_threshold):
-                self._record_profile_time("bad_data.fast_residual_bound", 0.0)
-                if profile_start is not None:
-                    self._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
-                self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), None)
-                return [], normalized_upper_bound
-        cached_pair = getattr(self, "_last_estimate_cholmod_factor", None)
-        cached_factor = (
-            cached_pair[1]
-            if (
-                isinstance(cached_pair, tuple)
-                and len(cached_pair) == 2
-                and cached_pair[0] == id(result)
-                and not getattr(cached_pair[1], "is_woodbury_solver", False)
-            )
-            else None
-        )
-        lin_pair = getattr(self, "_last_estimate_linear_factor", None)
-        cached_lin_factor = (
-            lin_pair[1]
-            if (
-                isinstance(lin_pair, tuple)
-                and len(lin_pair) == 2
-                and lin_pair[0] == id(result)
-                and not getattr(lin_pair[1], "is_woodbury_solver", False)
-            )
-            else cached_factor
-        )
-        if result.H is None:
-            result.H = self.jacobian_sparse(result.x, plan_tables)
-            cached_factor = None
-            cached_lin_factor = None
-        if result.gain is None and cached_factor is None and cached_lin_factor is None:
-            result.gain, _ = build_normal_equations(
-                result.H,
-                result.residual,
-                weights,
-            )
-        gain_inverse_start = time.perf_counter() if self.profile_enabled else None
-        cached_aat_rt = getattr(self, "_last_estimate_aat_runtime", None)
-        cached_aat_op = (
-            cached_aat_rt[0].last_normal_operand
-            if (
-                cached_factor is not None
-                and isinstance(cached_aat_rt, tuple)
-                and len(cached_aat_rt) == 2
-                and cached_aat_rt[0] is not None
-                and cached_aat_rt[0].last_cholmod_factor is cached_factor
-            )
-            else None
-        )
-        leverage = measurement_leverage_for_bad_data(
-            result.H,
-            result.gain,
-            cholmod_factor=cached_factor,
-            aat_operand=cached_aat_op,
-            linear_factor=cached_lin_factor,
-            weights=weights,
-            residual=result.residual,
-            is_pseudo=is_pseudo,
-        )
-        if leverage is None and result.gain is None and self.n_state <= 5000:
-            result.gain, _ = build_normal_equations(
-                result.H,
-                result.residual,
-                weights,
-            )
-            leverage = measurement_leverage_for_bad_data(
-                result.H,
-                result.gain,
-                weights=weights,
-                residual=result.residual,
-                is_pseudo=is_pseudo,
-            )
-        if gain_inverse_start is not None:
-            self._record_profile_time("bad_data.gain_inverse", time.perf_counter() - gain_inverse_start)
-        la_fac_dc = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
-        normalized, critical_mask, thr_conv_dc, _dc_la_used = compute_electric_lookahead_conjunctive_residuals(
-            result.H,
-            result.residual,
-            weights,
-            leverage,
-            is_pseudo=is_pseudo,
-            converged=bool(result.converged),
-            factor=la_fac_dc,
-            gain=result.gain,
-            final_lm_damping=float(getattr(result, "_final_lm_damping", 0.0)),
-            max_step_pu=0.5,
-            allow_lookahead=bool(getattr(self, "BDR_NEWTON_LOOKAHEAD", True)),
-        )
-        unmasked_pp = unmask_pseudo_paired_gross_errors(
-            result.H,
-            result.residual,
-            weights,
-            leverage,
-            normalized,
-            critical_mask,
-            is_pseudo=is_pseudo,
-            z_values=np.asarray(measurement_table.value, dtype=np.float64),
-        )
-        self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
-        n_eff_nc = int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
-        elec_group_ids = build_electric_measurement_group_ids(
-            measurement_table,
-            VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
-        )
-        z_vals_dc = np.asarray(measurement_table.value, dtype=np.float64)
-        jac_norms_dc: Optional[np.ndarray] = None
-        if result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == normalized.size:
-            H_id_dc = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
-            if H_id_dc.nnz > 0:
-                jac_norms_dc = np.sqrt(np.asarray(H_id_dc.power(2).sum(axis=1)).ravel())
-        z_est_thr_dc = deleted_prediction_magnitude_proxy(
-            z_vals_dc,
-            result.z_est,
-            result.residual,
-            weights,
-            leverage,
-        )
-        eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
-            base_threshold,
-            n_eff_nc if n_eff_nc > 0 else n_eff_init,
-            normalized=normalized,
-            weights=weights,
-            residual=result.residual,
-            active_mask=(weights > 0.0),
-            protected_mask=is_pseudo,
-            critical_mask=critical_mask,
-            group_ids=elec_group_ids,
-            z_values=z_vals_dc,
-            z_est=z_est_thr_dc,
-            leverage=leverage,
-            jacobian_row_norms=jac_norms_dc,
-            bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
-            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
-            converged=bool(thr_conv_dc),
-            min_bucket_size=12 if elec_group_ids is not None else 30,
-        )
-        per_row_thr = self._apply_dc_potential_to_flow_envelope(
+
+        def _apply_dc_env(
             per_row_thr,
-            float(eff_threshold),
+            eff_threshold,
             measurement_table,
-            state_x=result.x,
-            residual=result.residual,
-            normalized=normalized,
-            weights=weights,
-            z_values=z_vals_dc,
-            z_est=z_est_thr_dc,
-            leverage=leverage,
-            protected_mask=is_pseudo,
-            critical_mask=critical_mask,
-            update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
-        )
-        self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
-
-        bad_items = []
-        hit_indices = (
-            np.where(normalized > per_row_thr)[0]
-            if per_row_thr is not None
-            else np.where(normalized > eff_threshold)[0]
-        )
-        for idx in hit_indices:
-            row_pos = int(idx)
-            if is_pseudo is not None and row_pos < is_pseudo.size and bool(is_pseudo[row_pos]):
-                continue
-            meas = measurement_from_table_row(measurement_table, row_pos)
-            measured_value = float(measurement_table.value[row_pos])
-            bad_items.append(
-                BadDataItem(
-                    measurement=meas,
-                    residual=float(result.residual[idx]),
-                    normalized_residual=float(normalized[idx]),
-                    estimated_value=float(result.z_est[idx]),
-                    measured_value=measured_value,
-                    row_pos=row_pos,
-                )
-            )
-        if per_row_thr is not None and len(bad_items) > 1:
-            bad_items.sort(
-                key=lambda item: float(item.normalized_residual)
-                / max(float(per_row_thr[int(item.row_pos)]), 1.0e-12),
-                reverse=True,
-            )
-        else:
-            bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
-        populate_bad_data_device_names(bad_items, self.measurement_device_names)
-        self._last_leverage_cache = (id(result), leverage, cached_factor)
-        if profile_start is not None:
-            self._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
-        return bad_items, normalized
-
-    def build_se_result(
-        self,
-        result: EstimateResult,
-        bad_items: Optional[Sequence[BadDataItem]] = None,
-        normalized_residual: Optional[Sequence[float]] = None,
-        threshold: Optional[float] = None,
-        result_mode: str = "full",
-    ) -> Optional[SEResult]:
-        """Build the structured state-estimation result snapshot after WLS."""
-        mode = normalize_seresult_result_mode(result_mode)
-        if mode in ("none", "array"):
-            self.se_result = None
-            return None
-        if bad_items is None or normalized_residual is None:
-            computed_bad_items, computed_normalized = self.identify_bad_data(result, threshold)
-            if bad_items is None:
-                bad_items = computed_bad_items
-            if normalized_residual is None:
-                normalized_residual = computed_normalized
-        all_table = getattr(self.measurements, "table", None)
-        prefilter_reasons = getattr(all_table, "prefilter_reason", getattr(self, "_prefilter_reasons", None))
-        if mode == "summary":
-            self.se_result = build_seresult_summary_from_table(
-                result,
-                bad_items=bad_items,
-                all_measurement_table=all_table,
-                active_source_rows=getattr(self, "active_measurement_rows", None),
-                prefilter_reasons=prefilter_reasons,
-            )
-            return self.se_result
-        self.se_result = build_seresult_full_from_table(
+            *,
             result,
-            bad_items=bad_items,
-            normalized_residual=normalized_residual,
-            all_measurement_table=all_table,
-            active_source_rows=getattr(self, "active_measurement_rows", None),
-            prefilter_reasons=prefilter_reasons,
-        )
-        return self.se_result
-
-    def write_back(
-        self,
-        result: EstimateResult,
-        *,
-        bad_items: Optional[Sequence[BadDataItem]] = None,
-        normalized_residual: Optional[Sequence[float]] = None,
-        threshold: Optional[float] = None,
-        result_mode: str = "full",
-    ) -> Optional[SEResult]:
-        """Store estimate_result / bad-data / se_result after run()."""
-        self.estimate_result = result
-        self.converged = bool(result.converged)
-        self.iterations = int(result.iterations)
-        if getattr(result, "observability", None) is not None:
-            self.observability_result = result.observability
-        if bad_items is None or normalized_residual is None:
-            computed_bad_items, computed_normalized = self.identify_bad_data(result, threshold)
-            if bad_items is None:
-                bad_items = computed_bad_items
-            if normalized_residual is None:
-                normalized_residual = computed_normalized
-        self.bad_items = list(bad_items)
-        self.normalized_residual = np.asarray(normalized_residual, dtype=np.float64)
-        return self.build_se_result(
-            result,
-            bad_items=bad_items,
-            normalized_residual=normalized_residual,
-            threshold=threshold,
-            result_mode=result_mode,
-        )
-
-    def run(
-        self,
-        *,
-        result_mode: str = "full",
-        remove_bad_data: bool = False,
-        bad_threshold: Optional[float] = None,
-        max_remove: Optional[int] = None,
-        max_remove_per_round: Optional[int] = None,
-        skip_bad_data: bool = False,
-        verbose: bool = False,
-        final_diagnostics: bool = True,
-        observability: Optional[ObservabilityResult] = None,
-    ) -> Optional[SEResult]:
-        mode = normalize_seresult_result_mode(result_mode)
-        self._array_only_runtime = True
-        if not self._prepared:
-            self.prepare()
-        threshold = self.params.bad_threshold if bad_threshold is None else bad_threshold
-        needs_bad_data = not skip_bad_data
-        if observability is None:
-            observability = self.observability_analysis()
-        self.observability_result = observability
-        removed: List[BadDataItem] = []
-        previous_array_only = bool(getattr(self, "_array_only_estimate_result", False))
-        previous_fast_verify = bool(getattr(self, "_bad_data_fast_final_verify", False))
-        self._array_only_estimate_result = True
-        self._bad_data_fast_final_verify = mode in ("array", "none")
-        try:
-            if remove_bad_data:
-                result, removed = self.estimate_with_bad_data_removal(
-                    threshold,
-                    max_remove=max_remove,
-                    max_remove_per_round=max_remove_per_round,
-                    verbose=verbose,
-                )
-            else:
-                result = self.estimate(
-                    verbose=verbose,
-                    final_diagnostics=final_diagnostics and needs_bad_data,
-                    observability=observability,
-                )
-        finally:
-            self._array_only_estimate_result = previous_array_only
-            self._bad_data_fast_final_verify = previous_fast_verify
-            self._array_only_runtime = True
-        populate_bad_data_device_names(removed, self.measurement_device_names)
-        self.removed_bad_data = removed
-        if skip_bad_data:
-            bad_items = []
-            normalized = np.array([], dtype=np.float64)
-        else:
-            cached_bad = getattr(self, "_last_bad_data_cache", None)
-            if (
-                isinstance(cached_bad, tuple)
-                and len(cached_bad) == 4
-                and cached_bad[0] == id(result)
-                and float(cached_bad[1]) == float(threshold)
-            ):
-                bad_items, normalized = list(cached_bad[2]), cached_bad[3]
-            else:
-                bad_items, normalized = self.identify_bad_data(result, threshold)
-        return self.write_back(
-            result,
-            bad_items=bad_items,
-            normalized_residual=normalized,
-            threshold=threshold,
-            result_mode=mode,
-        )
-
-    def estimate_with_bad_data_removal(
-        self,
-        threshold: Optional[float] = None,
-        max_remove: Optional[int] = None,
-        max_remove_per_round: Optional[int] = None,
-        verbose: bool = False,
-    ) -> Tuple[EstimateResult, List[BadDataItem]]:
-        prev_acc = getattr(self, "_bdr_iter_accum", None)
-        prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
-        prev_upd = getattr(self, "_bdr_update_scale_memory", False)
-        acc = [0, 0]
-        self._bdr_iter_accum = acc
-        self._bdr_bucket_scale_memory = {}
-        self._bdr_update_scale_memory = False
-        try:
-            res_out, rem_out = self._estimate_with_bad_data_removal_impl(
-                threshold=threshold,
-                max_remove=max_remove,
-                max_remove_per_round=max_remove_per_round,
-                verbose=verbose,
+            normalized,
+            weights,
+            z_values,
+            z_est_thr,
+            leverage,
+            protected_mask,
+            critical_mask,
+            update_scale_memory,
+        ):
+            z_est_thr_dc = z_est_thr
+            return self._apply_dc_potential_to_flow_envelope(
+                per_row_thr,
+                eff_threshold,
+                measurement_table,
+                state_x=result.x,
+                residual=result.residual,
+                normalized=normalized,
+                weights=weights,
+                z_values=z_values,
+                z_est=z_est_thr_dc,
+                leverage=leverage,
+                protected_mask=protected_mask,
+                critical_mask=critical_mask,
+                update_scale_memory=update_scale_memory,
             )
-            if res_out is not None:
-                res_out.total_iterations = max(int(res_out.iterations), int(acc[0]))
-                res_out.bdr_rounds = max(1, int(acc[1]))
-            return res_out, rem_out
-        finally:
-            self._bdr_iter_accum = prev_acc
-            self._bdr_bucket_scale_memory = prev_mem
-            self._bdr_update_scale_memory = prev_upd
 
-    def _bad_data_protected_mask(self, table: MeasurementTable) -> np.ndarray:
-        """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
-        prot = measurement_table_bad_data_protected_mask(table)
-        max_raw = int(getattr(self, "_raw_input_max_idx", 0))
-        idx_arr = np.asarray(table.idx, dtype=np.int64)
-        if idx_arr.size == prot.size:
-            st_arr = measurement_table_status_code(table)
-            if st_arr.size == prot.size:
-                prot = prot | ((st_arr == MEAS_STATUS_PSEUDO) & (idx_arr > max_raw))
-        return prot
+        return run_electric_identify_bad_data(self, result, threshold, apply_envelope_fn=_apply_dc_env)
 
     def _estimate_with_bad_data_removal_impl(
         self,
@@ -9327,21 +8697,7 @@ class DCStateEstimator:
         cur_row_thr: Optional[np.ndarray] = None
 
         def _extract_dc_factor(res_obj: Optional[EstimateResult]):
-            if res_obj is None:
-                return None
-            fp = getattr(self, "_last_estimate_cholmod_factor", None)
-            if isinstance(fp, tuple) and len(fp) == 2 and fp[0] == id(res_obj) and fp[1] is not None:
-                return fp[1]
-            lp = getattr(self, "_last_estimate_linear_factor", None)
-            if (
-                isinstance(lp, tuple)
-                and len(lp) == 2
-                and lp[0] == id(res_obj)
-                and lp[1] is not None
-                and not getattr(lp[1], "is_superlu_factor", False)
-            ):
-                return lp[1]
-            return None
+            return extract_electric_bdr_factor(self, res_obj)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
             nonlocal cur_row_thr
@@ -9391,32 +8747,18 @@ class DCStateEstimator:
             """在快速筛查路径上按物理量纲与异构权值分桶保守下界过滤失配高权桶假阳性。"""
             if not items_in or base_threshold <= 0.0:
                 return items_in
-            row_thr_use = _current_fast_row_thr(res_obj, w_cur, act_cur)
-            if row_thr_use is None:
-                return items_in
-            return [
-                it
-                for it in items_in
-                if 0 <= int(it.row_pos) < row_thr_use.size
-                and float(it.normalized_residual) > float(row_thr_use[int(it.row_pos)])
-            ]
+            return filter_electric_fast_bad_items(items_in, _current_fast_row_thr(res_obj, w_cur, act_cur))
+
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round
         _meas_cap_base = n_real_meas if n_real_meas > 0 else n_base
-        max_remove, max_remove_per_round = resolve_bad_data_limits(
-            _meas_cap_base,
-            max_remove=_raw_max_remove,
-            max_remove_per_round=_raw_max_per_round,
-            param_max_remove=self.params.max_remove,
-            param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
-        )
-        ext_max_remove, ext_max_per_round = resolve_adaptive_bad_data_caps(
-            _meas_cap_base,
-            max_remove=_raw_max_remove,
-            max_remove_per_round=_raw_max_per_round,
-            param_max_remove=self.params.max_remove,
-            param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
-        )
-        burst_max_remove, burst_max_per_round = resolve_severe_bad_data_burst_caps(
+        (
+            max_remove,
+            max_remove_per_round,
+            ext_max_remove,
+            ext_max_per_round,
+            burst_max_remove,
+            burst_max_per_round,
+        ) = resolve_electric_bdr_caps(
             _meas_cap_base,
             max_remove=_raw_max_remove,
             max_remove_per_round=_raw_max_per_round,
@@ -9641,7 +8983,7 @@ class DCStateEstimator:
                 threshold,
                 row_thresholds=init_r_thr,
             )
-            if init_status == "fast_clean":
+            if init_status == "fast_clean" and not getattr(result, "_coarse_stopped", False):
                 bad_items = []
                 normalized = init_norms
                 cur_leverage = None
@@ -9738,7 +9080,11 @@ class DCStateEstimator:
 
         def _ensure_dc_exact_result(*, iter_cap: Optional[int] = None, skip_alm: bool = False) -> bool:
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
-            if not (getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False)):
+            if not (
+                getattr(result, "_iter_capped", False)
+                or getattr(result, "_coarse_stopped", False)
+                or getattr(result, "_curv_stall_exited", False)
+            ):
                 return False
             refined = self.estimate(
                 base_plan_tables,
@@ -9751,6 +9097,7 @@ class DCStateEstimator:
                 _shared_aat_plan=shared_aat_plan,
                 _max_iter_cap=iter_cap,
                 _skip_terminal_alm=bool(skip_alm),
+                _allow_curvature_stall_handoff=False,
                 _allow_bdr_coarse_stop=False,
             )
             result = refined
@@ -11098,32 +10445,6 @@ class DCStateEstimator:
 
 
 _ORIGINAL_DC_RUN_POWER_FLOW_SEED = DCStateEstimator._run_power_flow_seed
-
-
-def _print_observability(result: ObservabilityResult) -> None:
-    print(
-        "Observability: "
-        f"observable={result.observable}, "
-        f"rank={result.rank}/{result.state_count}, "
-        f"measurements={result.measurement_count}, "
-        f"deficiency={result.deficiency}"
-    )
-    if result.weak_states:
-        print("Weak/unobservable state candidates:")
-        for label, score in result.weak_states:
-            print(f"  {label}: {score:.3e}")
-
-
-def _print_bad_data(items: Sequence[BadDataItem], normalized: np.ndarray, threshold: float, top: int = 10) -> None:
-    max_norm = float(np.max(normalized)) if normalized.size else 0.0
-    print(f"Bad data: threshold={threshold:.3f}, max_normalized_residual={max_norm:.3e}, count={len(items)}")
-    for item in list(items)[:top]:
-        meas = item.measurement
-        print(
-            f"  idx={meas.idx} name={meas.name} type={meas.meas_type} device={meas.device} "
-            f"z={item.measured_value:.9g} h={item.estimated_value:.9g} "
-            f"res={item.residual:.3e} rn={item.normalized_residual:.3e}"
-        )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

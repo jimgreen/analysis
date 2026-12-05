@@ -86,6 +86,7 @@ from secore.ac_se import (
 )
 from secore.dc_se import DCStateEstimator, _build_dc_se_ppc_namespace
 from secore.se_array_plan import take_measurement_view
+from secore.se_electric_base import print_bad_data as _print_bad_data, print_observability
 from secore.state_metadata import StateMeta
 
 
@@ -303,12 +304,6 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
 
     _ACTIVE_KEY_MEAS_BITS = 16
     _ACTIVE_KEY_POS_BITS = 32
-
-    @staticmethod
-    def _packed_device_key(device_type_code: int, device_pos: int) -> int:
-        if int(device_type_code) <= 0 or int(device_pos) < 0:
-            return -1
-        return (int(device_type_code) << HybridStateEstimator._ACTIVE_KEY_POS_BITS) | int(device_pos)
 
     @staticmethod
     def _packed_measurement_key(device_type_code: int, device_pos: int, meas_type_code: int) -> int:
@@ -957,27 +952,7 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
 
 
 def _print_observability(result: ObservabilityResult) -> None:
-    print(
-        "Observability: "
-        f"observable={result.observable}, rank={result.rank}/{result.state_count}, "
-        f"measurements={result.measurement_count}, deficiency={result.deficiency}"
-    )
-    if result.weak_states:
-        print("Weak states:")
-        for label, score in result.weak_states[:10]:
-            print(f"  {label}: {score:.3e}")
-
-
-def _print_bad_data(items: Sequence[BadDataItem], normalized: np.ndarray, threshold: float, top: int = 10) -> None:
-    max_norm = float(np.max(normalized)) if normalized.size else 0.0
-    print(f"Bad data: threshold={threshold:.3f}, max_normalized_residual={max_norm:.3e}, count={len(items)}")
-    for item in list(items)[:top]:
-        meas = item.measurement
-        print(
-            f"  idx={meas.idx} name={meas.name} type={meas.meas_type} device={meas.device} "
-            f"z={item.measured_value:.9g} h={item.estimated_value:.9g} "
-            f"res={item.residual:.3e} rn={item.normalized_residual:.3e}"
-        )
+    print_observability(result, weak_limit=10)
 
 
 def _profile_time_items(estimator: HybridStateEstimator) -> List[Tuple[str, float]]:

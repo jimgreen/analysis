@@ -15,21 +15,33 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 from scipy.sparse import issparse
 
+from algorithm_parameters import (
+    resolve_adaptive_bad_data_caps,
+    resolve_bad_data_limits,
+    resolve_severe_bad_data_burst_caps,
+)
 from model.meas_model import (
+    VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
     BadDataItem,
     EstimateResult,
     Measurement,
     ObservabilityResult,
     enrich_observability_transparency,
     measurement_from_table_row,
+    populate_bad_data_device_names,
 )
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     bound_infeasibility_certificate_rows,
+    build_electric_measurement_group_ids,
+    build_normal_equations,
     compute_adaptive_bad_threshold,
+    compute_electric_lookahead_conjunctive_residuals,
     compute_normalized_residuals_for_bad_data,
     deleted_prediction_magnitude_proxy,
     estimate_fast_jacobi_leverage,
+    is_sparse_matrix,
+    measurement_leverage_for_bad_data,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
@@ -37,6 +49,7 @@ from secore.se_math import (
     screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
     solve_woodbury_after_row_removal,
+    unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import make_factor_snapshot
 
@@ -1383,7 +1396,6 @@ def finalize_masked_electric_result(
                 deficiency=obs.deficiency,
                 singular_values=obs.singular_values,
                 weak_states=obs.weak_states,
-                weak_state_indices=obs.weak_state_indices,
             ),
             measurement_table=sliced_table,
         )
@@ -1440,7 +1452,7 @@ def finalize_masked_electric_result(
     ):
         estimator._last_factor_snapshot = make_factor_snapshot(
             sliced_H,
-            prev_snap.aat_solver,
+            prev_snap.solver,
             exact_fac_only,
             is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
         )
@@ -1850,3 +1862,292 @@ def run_electric_secant_convexification(
             cur_x = sec_res.x
             cur_r = sec_res.residual
     return False, result
+
+
+def extract_electric_bdr_factor(estimator: Any, res_obj: Optional[EstimateResult]) -> Any:
+    """从电侧估计器实例提取与指定 EstimateResult 严格绑定的 CHOLMOD 或非 SuperLU 线性因子。"""
+    if res_obj is None:
+        return None
+    fp = getattr(estimator, "_last_estimate_cholmod_factor", None)
+    if isinstance(fp, tuple) and len(fp) == 2 and fp[0] == id(res_obj) and fp[1] is not None:
+        return fp[1]
+    lp = getattr(estimator, "_last_estimate_linear_factor", None)
+    if (
+        isinstance(lp, tuple)
+        and len(lp) == 2
+        and lp[0] == id(res_obj)
+        and lp[1] is not None
+        and not getattr(lp[1], "is_superlu_factor", False)
+    ):
+        return lp[1]
+    return None
+
+
+def filter_electric_fast_bad_items(
+    items_in: List[BadDataItem],
+    row_thr_use: Optional[np.ndarray],
+) -> List[BadDataItem]:
+    """按逐行自适应门限数组过滤快速筛查路径上的假阳性坏数据候选。"""
+    if not items_in or row_thr_use is None:
+        return items_in
+    return [
+        it
+        for it in items_in
+        if 0 <= int(it.row_pos) < row_thr_use.size
+        and float(it.normalized_residual) > float(row_thr_use[int(it.row_pos)])
+    ]
+
+
+def resolve_electric_bdr_caps(
+    meas_cap_base: int,
+    *,
+    max_remove: Optional[int],
+    max_remove_per_round: Optional[int],
+    param_max_remove: Optional[int],
+    param_max_remove_per_round: Optional[int],
+) -> Tuple[int, int, int, int, int, int]:
+    """统一解析常规、自适应极端与严重突发三档 BDR 总删上限与单轮上限。"""
+    mr, mpr = resolve_bad_data_limits(
+        meas_cap_base,
+        max_remove=max_remove,
+        max_remove_per_round=max_remove_per_round,
+        param_max_remove=param_max_remove,
+        param_max_remove_per_round=param_max_remove_per_round,
+    )
+    ext_mr, ext_mpr = resolve_adaptive_bad_data_caps(
+        meas_cap_base,
+        max_remove=max_remove,
+        max_remove_per_round=max_remove_per_round,
+        param_max_remove=param_max_remove,
+        param_max_remove_per_round=param_max_remove_per_round,
+    )
+    burst_mr, burst_mpr = resolve_severe_bad_data_burst_caps(
+        meas_cap_base,
+        max_remove=max_remove,
+        max_remove_per_round=max_remove_per_round,
+        param_max_remove=param_max_remove,
+        param_max_remove_per_round=param_max_remove_per_round,
+    )
+    return int(mr), int(mpr), int(ext_mr), int(ext_mpr), int(burst_mr), int(burst_mpr)
+
+
+def run_electric_identify_bad_data(
+    estimator: Any,
+    result: EstimateResult,
+    threshold: Optional[float] = None,
+    *,
+    apply_envelope_fn: Callable[..., Optional[np.ndarray]],
+) -> Tuple[List[BadDataItem], np.ndarray]:
+    """电侧（AC / DC）统一坏数据归一化残差识别内核。"""
+    profile_start = time.perf_counter() if estimator.profile_enabled else None
+    plan_tables = getattr(result, "measurement_plan_tables", None)
+    if plan_tables is None:
+        estimator._warn_required_runtime_missing(
+            "measurement_plan_tables",
+            "bad-data identification",
+        )
+    plan_table = estimator._common_measurement_plan_table(plan_tables)
+    measurement_table = plan_table.table
+    if measurement_table is None:
+        estimator._warn_required_runtime_missing(
+            "measurement_table",
+            "bad-data identification",
+        )
+    base_threshold = float(estimator.params.bad_threshold if threshold is None else threshold)
+    weights = np.asarray(measurement_table.weight, dtype=np.float64)
+    is_pseudo = estimator._bad_data_protected_mask(measurement_table)
+    n_eff_init = int(np.count_nonzero((~is_pseudo) & (weights > 0.0)))
+    eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
+    if result.residual.size and eff_threshold > 0.0:
+        normalized_upper_bound = np.abs(result.residual) / np.sqrt(1e-12)
+        if float(normalized_upper_bound.max()) <= float(eff_threshold):
+            estimator._record_profile_time("bad_data.fast_residual_bound", 0.0)
+            if profile_start is not None:
+                estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
+            estimator._last_adaptive_bad_threshold = (id(result), float(eff_threshold), None)
+            return [], normalized_upper_bound
+
+    cached_pair = getattr(estimator, "_last_estimate_cholmod_factor", None)
+    cached_factor = (
+        cached_pair[1]
+        if (
+            isinstance(cached_pair, tuple)
+            and len(cached_pair) == 2
+            and cached_pair[0] == id(result)
+            and not getattr(cached_pair[1], "is_woodbury_solver", False)
+        )
+        else None
+    )
+    lin_pair = getattr(estimator, "_last_estimate_linear_factor", None)
+    cached_lin_factor = (
+        lin_pair[1]
+        if (
+            isinstance(lin_pair, tuple)
+            and len(lin_pair) == 2
+            and lin_pair[0] == id(result)
+            and not getattr(lin_pair[1], "is_woodbury_solver", False)
+        )
+        else cached_factor
+    )
+    if result.H is None:
+        result.H = estimator.jacobian_sparse(result.x, plan_tables)
+        cached_factor = None
+        cached_lin_factor = None
+    if result.gain is None and cached_factor is None and cached_lin_factor is None:
+        result.gain, _ = build_normal_equations(
+            result.H,
+            result.residual,
+            weights,
+        )
+    gain_inverse_start = time.perf_counter() if estimator.profile_enabled else None
+    cached_aat_rt = getattr(estimator, "_last_estimate_aat_runtime", None)
+    cached_aat_op = (
+        cached_aat_rt[0].last_normal_operand
+        if (
+            cached_factor is not None
+            and isinstance(cached_aat_rt, tuple)
+            and len(cached_aat_rt) == 2
+            and cached_aat_rt[0] is not None
+            and cached_aat_rt[0].last_cholmod_factor is cached_factor
+        )
+        else None
+    )
+    leverage = measurement_leverage_for_bad_data(
+        result.H,
+        result.gain,
+        cholmod_factor=cached_factor,
+        aat_operand=cached_aat_op,
+        linear_factor=cached_lin_factor,
+        weights=weights,
+        residual=result.residual,
+        is_pseudo=is_pseudo,
+    )
+    if leverage is None and result.gain is None and estimator.n_state <= 5000:
+        result.gain, _ = build_normal_equations(
+            result.H,
+            result.residual,
+            weights,
+        )
+        leverage = measurement_leverage_for_bad_data(
+            result.H,
+            result.gain,
+            weights=weights,
+            residual=result.residual,
+            is_pseudo=is_pseudo,
+        )
+    if gain_inverse_start is not None:
+        estimator._record_profile_time("bad_data.gain_inverse", time.perf_counter() - gain_inverse_start)
+
+    la_fac = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
+    normalized, critical_mask, thr_conv, _la_used = compute_electric_lookahead_conjunctive_residuals(
+        result.H,
+        result.residual,
+        weights,
+        leverage,
+        is_pseudo=is_pseudo,
+        converged=bool(result.converged),
+        factor=la_fac,
+        gain=result.gain,
+        final_lm_damping=float(getattr(result, "_final_lm_damping", 0.0)),
+        max_step_pu=0.5,
+        allow_lookahead=bool(getattr(estimator, "BDR_NEWTON_LOOKAHEAD", True)),
+    )
+    unmasked_pp = unmask_pseudo_paired_gross_errors(
+        result.H,
+        result.residual,
+        weights,
+        leverage,
+        normalized,
+        critical_mask,
+        is_pseudo=is_pseudo,
+        z_values=np.asarray(measurement_table.value, dtype=np.float64),
+    )
+    estimator._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
+    n_eff_nc = int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
+    elec_group_ids = build_electric_measurement_group_ids(
+        measurement_table,
+        VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+    )
+    z_vals = np.asarray(measurement_table.value, dtype=np.float64)
+    jac_norms: Optional[np.ndarray] = None
+    if result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == normalized.size:
+        H_id = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+        if H_id.nnz > 0:
+            jac_norms = np.sqrt(np.asarray(H_id.power(2).sum(axis=1)).ravel())
+    z_est_thr = deleted_prediction_magnitude_proxy(
+        z_vals,
+        result.z_est,
+        result.residual,
+        weights,
+        leverage,
+    )
+    update_mem = bool(getattr(estimator, "_bdr_update_scale_memory", False) or result.converged)
+    eff_threshold, per_row_thr = compute_adaptive_bad_threshold(
+        base_threshold,
+        n_eff_nc if n_eff_nc > 0 else n_eff_init,
+        normalized=normalized,
+        weights=weights,
+        residual=result.residual,
+        active_mask=(weights > 0.0),
+        protected_mask=is_pseudo,
+        critical_mask=critical_mask,
+        group_ids=elec_group_ids,
+        z_values=z_vals,
+        z_est=z_est_thr,
+        leverage=leverage,
+        jacobian_row_norms=jac_norms,
+        bucket_scale_memory=getattr(estimator, "_bdr_bucket_scale_memory", None),
+        update_scale_memory=update_mem,
+        converged=bool(thr_conv),
+        min_bucket_size=12 if elec_group_ids is not None else 30,
+    )
+    per_row_thr = apply_envelope_fn(
+        per_row_thr,
+        float(eff_threshold),
+        measurement_table,
+        result=result,
+        normalized=normalized,
+        weights=weights,
+        z_values=z_vals,
+        z_est_thr=z_est_thr,
+        leverage=leverage,
+        protected_mask=is_pseudo,
+        critical_mask=critical_mask,
+        update_scale_memory=update_mem,
+    )
+    estimator._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
+
+    bad_items: List[BadDataItem] = []
+    hit_indices = (
+        np.where(normalized > per_row_thr)[0]
+        if per_row_thr is not None
+        else np.where(normalized > eff_threshold)[0]
+    )
+    for idx in hit_indices:
+        row_pos = int(idx)
+        if is_pseudo is not None and row_pos < is_pseudo.size and bool(is_pseudo[row_pos]):
+            continue
+        meas = measurement_from_table_row(measurement_table, row_pos)
+        bad_items.append(
+            BadDataItem(
+                measurement=meas,
+                residual=float(result.residual[row_pos]),
+                normalized_residual=float(normalized[row_pos]),
+                estimated_value=float(result.z_est[row_pos]),
+                measured_value=float(measurement_table.value[row_pos]),
+                row_pos=row_pos,
+            )
+        )
+    if per_row_thr is not None and len(bad_items) > 1:
+        bad_items.sort(
+            key=lambda item: float(item.normalized_residual)
+            / max(float(per_row_thr[int(item.row_pos)]), 1.0e-12),
+            reverse=True,
+        )
+    else:
+        bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
+    populate_bad_data_device_names(bad_items, estimator.measurement_device_names)
+    estimator._last_leverage_cache = (id(result), leverage, cached_factor)
+    if profile_start is not None:
+        estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
+    return bad_items, normalized
