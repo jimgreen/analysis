@@ -2421,37 +2421,7 @@ class MultiEnergyEstimatorMixin:
                 if plan.control_col >= 0:
                     rows.append(local_row)
                     cols.append(plan.control_col)
-                    if not plan.steam_electric:
-                        data.append(1.0 / plan.normalization)
-                    else:
-                        raw_enthalpy_gap = (
-                            float(state[plan.steam_enthalpy_col])
-                            - float(plan.condensate_enthalpy)
-                        )
-                        safe_h_steam = (
-                            float(state[plan.steam_enthalpy_col])
-                            if raw_enthalpy_gap > 1.0e-3
-                            else float(plan.condensate_enthalpy) + 1.0e-3
-                        )
-                        expected = steam_electric_dependent_value(
-                            plan.coupling,
-                            plan.controlled_setpoint,
-                            plan.power_scale,
-                            safe_h_steam,
-                            plan.condensate_enthalpy,
-                        )
-                        data.append(1.0 / plan.normalization)
-                        rows.append(local_row)
-                        cols.append(plan.steam_enthalpy_col)
-                        if raw_enthalpy_gap > 1.0e-3:
-                            enthalpy_derivative = (
-                                expected / raw_enthalpy_gap
-                                if plan.coupling.control_type == "P"
-                                else -expected / raw_enthalpy_gap
-                            )
-                        else:
-                            enthalpy_derivative = 0.0
-                        data.append(enthalpy_derivative / plan.normalization)
+                    data.append(1.0 / plan.normalization)
                 else:
                     dependent_slice = (
                         self.electric_state_slice
@@ -2468,6 +2438,34 @@ class MultiEnergyEstimatorMixin:
                         state_slice=dependent_slice,
                         scale=1.0 / plan.normalization,
                     )
+                if plan.steam_electric and plan.steam_enthalpy_col >= 0:
+                    raw_enthalpy_gap = (
+                        float(state[plan.steam_enthalpy_col])
+                        - float(plan.condensate_enthalpy)
+                    )
+                    safe_h_steam = (
+                        float(state[plan.steam_enthalpy_col])
+                        if raw_enthalpy_gap > 1.0e-3
+                        else float(plan.condensate_enthalpy) + 1.0e-3
+                    )
+                    expected = steam_electric_dependent_value(
+                        plan.coupling,
+                        plan.controlled_setpoint,
+                        plan.power_scale,
+                        safe_h_steam,
+                        plan.condensate_enthalpy,
+                    )
+                    rows.append(local_row)
+                    cols.append(plan.steam_enthalpy_col)
+                    if raw_enthalpy_gap > 1.0e-3:
+                        enthalpy_derivative = (
+                            expected / raw_enthalpy_gap
+                            if plan.coupling.control_type == "P"
+                            else -expected / raw_enthalpy_gap
+                        )
+                    else:
+                        enthalpy_derivative = 0.0
+                    data.append(enthalpy_derivative / plan.normalization)
                 continue
             if plan.control_col >= 0:
                 t1_value = float(state[plan.control_col])
@@ -2875,6 +2873,12 @@ class MultiEnergyEstimatorMixin:
                 & (target_me_weight > 100.0)
             )
         )
+        me_cpl_sl = getattr(self, "multi_energy_coupling_measurement_slice", slice(0, 0))
+        me_cpl_zi_local = (
+            np.flatnonzero((rows >= int(me_cpl_sl.start)) & (rows < int(me_cpl_sl.stop)) & (target_me_weight > 100.0))
+            if int(me_cpl_sl.stop) > int(me_cpl_sl.start)
+            else np.empty(0, dtype=np.int64)
+        )
         me_bdr_prot_local = (
             measurement_table_bad_data_protected_mask(
                 measurement_table_take(self._multi_energy_measurement_table, rows)
@@ -2889,6 +2893,8 @@ class MultiEnergyEstimatorMixin:
                 me_tight_local_mask[me_zi_local] = True
             if me_elec_zi_local.size > 0:
                 me_tight_local_mask[me_elec_zi_local] = True
+            if me_cpl_zi_local.size > 0:
+                me_tight_local_mask[me_cpl_zi_local] = True
             if me_bdr_prot_local is not None and me_bdr_prot_local.size == rows.size:
                 me_tight_local_mask |= me_bdr_prot_local
         me_curv_stall_streak = 0
@@ -4924,7 +4930,7 @@ class MultiEnergyEstimatorMixin:
                 )
             )
         )
-        if me_alm_ready and (me_zi_local.size > 0 or me_elec_zi_local.size > 0):
+        if me_alm_ready and (me_zi_local.size > 0 or me_elec_zi_local.size > 0 or me_cpl_zi_local.size > 0):
             f_ref_me = 1.0
             for fk_a, fest_a in self.fluid_estimators.items():
                 sl_a = self.fluid_state_slices.get(fk_a)
@@ -4947,6 +4953,13 @@ class MultiEnergyEstimatorMixin:
                     need_me_alm = True
                 alm_zi_parts.append(me_elec_zi_local)
                 alm_zi_scales.append(np.ones(me_elec_zi_local.size, dtype=np.float64))
+            if me_cpl_zi_local.size > 0:
+                cpl_ref_me = self._coupling_row_alm_scales(x, rows[me_cpl_zi_local])
+                cpl_zi_err = float(np.max(np.abs(residual[me_cpl_zi_local]) / np.maximum(cpl_ref_me, 1.0e-12)))
+                if np.isfinite(cpl_zi_err) and cpl_zi_err > 1.0e-5:
+                    need_me_alm = True
+                alm_zi_parts.append(me_cpl_zi_local)
+                alm_zi_scales.append(cpl_ref_me)
             alm_zi_rows = np.concatenate(alm_zi_parts) if alm_zi_parts else np.empty(0, dtype=np.int64)
             alm_zi_ref = np.concatenate(alm_zi_scales) if alm_zi_scales else np.empty(0, dtype=np.float64)
             best_me_zi = float(np.max(np.abs(residual[alm_zi_rows]) / alm_zi_ref)) if alm_zi_rows.size else 0.0
@@ -5138,6 +5151,48 @@ class MultiEnergyEstimatorMixin:
             _bdr_acc[1] += 1
         return result
 
+    def _coupling_row_alm_scales(self, x: np.ndarray, global_rows: np.ndarray) -> np.ndarray:
+        """为跨能域 ENERGY_BALANCE 耦合行计算与物理能量/流量量纲对齐的 ALM 等式尺度。"""
+        rows_g = np.asarray(global_rows, dtype=np.int64)
+        scales = np.ones(rows_g.size, dtype=np.float64)
+        if rows_g.size == 0:
+            return scales
+        plan_by_row = {
+            int(p.measurement_row): p
+            for p in getattr(self, "multi_energy_se_coupling_plans", ())
+        }
+        for i, gr in enumerate(rows_g.tolist()):
+            plan = plan_by_row.get(int(gr))
+            if plan is None:
+                continue
+            norm = max(float(getattr(plan, "normalization", 1.0)), 1.0e-12)
+            if getattr(plan, "steam_electric", False):
+                coeff = max(float(getattr(plan.coupling, "steam_electric_coeff", 1.0) or 1.0), 1.0e-6)
+                p_scale = max(float(getattr(plan, "power_scale", 1.0)), 1.0)
+                if getattr(plan.coupling, "control_type", "P") == "FLOW":
+                    # 行残差为电功率 pu / norm，折算 kW 能量残差增益为 p_scale * coeff * norm
+                    gain_kw = norm * p_scale * (coeff if getattr(plan.coupling, "steam_electric_direction", "E2S") == "E2S" else 1.0)
+                    ref_kw = max(
+                        abs(float(x[plan.control_col])) * p_scale if (plan.control_col >= 0 and plan.control_col < x.size) else 1.0,
+                        1.0,
+                    )
+                    scales[i] = float(np.clip(ref_kw / max(gain_kw, 1.0), 1.0e-5, 1.0))
+                else:
+                    h_col = int(getattr(plan, "steam_enthalpy_col", -1))
+                    h_val = float(x[h_col]) if (0 <= h_col < x.size) else (float(getattr(plan, "condensate_enthalpy", 0.0)) + 2500.0)
+                    dh_kw = max((h_val - float(getattr(plan, "condensate_enthalpy", 0.0))) / 3.6, 1.0)
+                    gain_kw = norm * dh_kw * (1.0 if getattr(plan.coupling, "steam_electric_direction", "E2S") == "E2S" else coeff)
+                    ref_kw = max(abs(float(getattr(plan, "controlled_setpoint", 0.0))) * p_scale, 1.0)
+                    scales[i] = float(np.clip(ref_kw / max(gain_kw, 1.0), 1.0e-5, 1.0))
+            elif (getattr(plan, "gas_electric", False) or getattr(plan, "hydrogen_electric", False)) and getattr(plan.coupling, "control_type", "P") == "FLOW":
+                p_scale = max(float(getattr(plan, "power_scale", 1.0)), 1.0)
+                ref_kw = max(
+                    abs(float(x[plan.control_col])) * p_scale if (plan.control_col >= 0 and plan.control_col < x.size) else 1.0,
+                    1.0,
+                )
+                scales[i] = float(np.clip(ref_kw / max(norm * p_scale, 1.0), 1.0e-5, 1.0))
+        return scales
+
     def _apply_multi_energy_terminal_projection(self, res: EstimateResult, rows: np.ndarray) -> EstimateResult:
         """独立作用于多能已收敛解的守恒流形投影算子（同时闭合各流体流量平衡与电侧零注入，保持 converged 不丢失）。"""
         n_me_st = int(self.multi_energy_state_count)
@@ -5164,7 +5219,18 @@ class MultiEnergyEstimatorMixin:
                 )
             )
         )
-        if fl_zi.size == 0 and el_zi.size == 0:
+        cpl_sl_p = getattr(self, "multi_energy_coupling_measurement_slice", slice(0, 0))
+        cpl_zi = (
+            np.flatnonzero(
+                val_s
+                & (rows_arr >= int(cpl_sl_p.start))
+                & (rows_arr < int(cpl_sl_p.stop))
+                & (w_cur > 100.0)
+            )
+            if int(cpl_sl_p.stop) > int(cpl_sl_p.start)
+            else np.empty(0, dtype=np.int64)
+        )
+        if fl_zi.size == 0 and el_zi.size == 0 and cpl_zi.size == 0:
             res._alm_skipped = False
             return res
 
@@ -5193,6 +5259,9 @@ class MultiEnergyEstimatorMixin:
         if el_zi.size > 0:
             parts.append(el_zi)
             scales.append(np.ones(el_zi.size, dtype=np.float64))
+        if cpl_zi.size > 0:
+            parts.append(cpl_zi)
+            scales.append(self._coupling_row_alm_scales(res.x, rows_arr[cpl_zi]))
         eq_rows = np.concatenate(parts)
         eq_sc = np.concatenate(scales)
 
@@ -5279,23 +5348,27 @@ class MultiEnergyEstimatorMixin:
                     H_tp.data[cross_tp] = 0.0
             return H_tp
 
-        x_p, ze_p, r_p, did_p, final_me_zi = run_equilibrated_alm_manifold_projection(
-            res.x,
-            ze0,
-            r0,
-            w_cur,
-            eq_rows,
-            evaluate_fn=_eval_fn,
-            jacobian_fn=_jac_term_p,
-            eq_scales=eq_sc,
-            state_scales=me_scales,
-            clip_bounds_fn=_clip_fn,
-            valid_state_fn=_valid_fn,
-            tol_eq=1.0e-6,
-            gamma=5.0e3,
-            max_outer=6,
-            max_inner=4,
-        )
+        init_eq_err = float(np.max(np.abs(r0[eq_rows]) / np.maximum(eq_sc, 1.0e-12))) if eq_rows.size > 0 else 0.0
+        if np.isfinite(init_eq_err) and init_eq_err <= 1.0e-6:
+            x_p, ze_p, r_p, did_p, final_me_zi = res.x, ze0, r0, False, init_eq_err
+        else:
+            x_p, ze_p, r_p, did_p, final_me_zi = run_equilibrated_alm_manifold_projection(
+                res.x,
+                ze0,
+                r0,
+                w_cur,
+                eq_rows,
+                evaluate_fn=_eval_fn,
+                jacobian_fn=_jac_term_p,
+                eq_scales=eq_sc,
+                state_scales=me_scales,
+                clip_bounds_fn=_clip_fn,
+                valid_state_fn=_valid_fn,
+                tol_eq=1.0e-6,
+                gamma=5.0e3,
+                max_outer=6,
+                max_inner=4,
+            )
         # 跨能域耦合感知块可分流形投影（Coupling-Aware Block-Separable Manifold Projection）：
         # 1) 电侧子块投影显式纳入所有触碰电侧状态列的跨能域耦合方程（如电制气/燃气轮机/电锅炉），在保持跨能域能量转换守恒的切空间上闭合 AC/DC 紧零注入；
         # 2) 各子块采用局部影响域单调接受准则（仅校验因当前切片更新而实际发生残差变化的等式约束不恶化），杜绝异能域既有卡墙残差连坐否决本域精确闭合。
@@ -5507,6 +5580,44 @@ class MultiEnergyEstimatorMixin:
                         cur_x_blk, cur_ze_blk, cur_r_blk = x_fl_p, ze_fl_p, r_fl_p
                         x_p, ze_p, r_p, did_p = x_fl_p, ze_fl_p, r_fl_p, True
                         final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
+        # 跨能域耦合能量平衡终态微调收口：若前置分域水力/电侧子块投影轻微带动热网回水温度、流量或蒸汽比焓，
+        # 导致专属耦合控制列上的 ENERGY_BALANCE 偏离 1e-6，则按耦合等式切空间一步精确闭合（仅接受不恶化电/流体守恒的更新）。
+        if cpl_zi.size > 0:
+            cpl_sc_post = self._coupling_row_alm_scales(cur_x_blk, rows_arr[cpl_zi])
+            cpl_err_post = float(np.max(np.abs(cur_r_blk[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
+            if np.isfinite(cpl_err_post) and cpl_err_post > 1.0e-6:
+                x_cpl_p = cur_x_blk.copy()
+                cpl_moved = False
+                H_cpl_chk = _jac_term_p(cur_x_blk)
+                if getattr(H_cpl_chk, "format", None) != "csc":
+                    H_cpl_chk = H_cpl_chk.tocsc()
+                for idx_cl, cpl_loc in enumerate(cpl_zi.tolist()):
+                    if abs(float(cur_r_blk[cpl_loc])) <= 1.0e-6 * max(float(cpl_sc_post[idx_cl]), 1.0e-12):
+                        continue
+                    g_row_c = int(rows_arr[cpl_loc])
+                    for plan_c in getattr(self, "multi_energy_se_coupling_plans", ()):
+                        if int(plan_c.measurement_row) != g_row_c or int(plan_c.control_col) < 0:
+                            continue
+                        cc = int(plan_c.control_col)
+                        col_c = H_cpl_chk.getcol(cc)
+                        h_diag_c = float(H_cpl_chk[cpl_loc, cc])
+                        # 专属自由控制列（仅连接耦合方程与可选的极弱先验/派生表项，且不连接任何电/流体紧守恒行）一步精确闭合
+                        touches_other_eq = bool(np.any(np.isin(col_c.indices, eq_rows[eq_rows != cpl_loc])))
+                        if (not touches_other_eq) and abs(h_diag_c) > 1.0e-12:
+                            dx_c = float(cur_r_blk[cpl_loc]) / h_diag_c
+                            if np.isfinite(dx_c) and abs(dx_c) > 0.0:
+                                x_cpl_p[cc] += dx_c
+                                cpl_moved = True
+                        break
+                if cpl_moved:
+                    x_cpl_p = _clip_fn(cur_x_blk, x_cpl_p)
+                    if _valid_fn(x_cpl_p):
+                        ze_cpl_p, r_cpl_p = _eval_fn(x_cpl_p)
+                        new_cpl_err = float(np.max(np.abs(r_cpl_p[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
+                        if np.isfinite(new_cpl_err) and new_cpl_err < cpl_err_post:
+                            cur_x_blk, cur_ze_blk, cur_r_blk = x_cpl_p, ze_cpl_p, r_cpl_p
+                            x_p, ze_p, r_p, did_p = x_cpl_p, ze_cpl_p, r_cpl_p, True
+                            final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
         res._alm_skipped = False
         if did_p:
             for fk_fp, fest_fp in self.fluid_estimators.items():
@@ -5551,8 +5662,8 @@ class MultiEnergyEstimatorMixin:
             self._last_factor_snapshot = (
                 SolveFactorSnapshot(
                     h_id=id(res.H),
-                    aat_solver=rt_me[0] if (isinstance(rt_me, tuple) and len(rt_me) == 2) else None,
-                    linear_factor=refreshed_me_fac,
+                    solver=rt_me[0] if (isinstance(rt_me, tuple) and len(rt_me) == 2) else None,
+                    factor=refreshed_me_fac,
                     is_unscaled_undamped=True,
                 )
                 if (res.H is not None and refreshed_me_fac is not None)
@@ -7790,7 +7901,7 @@ class MultiEnergyEstimatorMixin:
                         observability=None,
                         _hint_lm_damping=0.0,
                         _max_iter_cap=min(int(self.max_iter), 20),
-                        _skip_terminal_alm=False,
+                        _skip_terminal_alm=True,
                         _allow_bdr_inexact_stop=False,
                     )
 
@@ -8005,7 +8116,12 @@ class MultiEnergyEstimatorMixin:
                     10.0 * self.tol,
                     3.0 / np.sqrt(max(self.multi_energy_coupling_weight, 1.0)),
                 )
-                tolerance = max(1.0e-7, normalized_tolerance * plan.normalization)
+                phys_norm = float(plan.normalization)
+                if plan.steam_electric and plan.power_scale > 1.0:
+                    # steam_electric_balance_residual 返回 kW 能量残差，参考尺度应与 kW 能量量级对齐
+                    e_kw = abs(float(electric_value)) * float(plan.power_scale)
+                    phys_norm = max(phys_norm, e_kw)
+                tolerance = max(1.0e-7, normalized_tolerance * phys_norm)
                 status = "balanced" if abs(residual) <= tolerance else "mismatch"
             elif domains_ready:
                 status = "associated"

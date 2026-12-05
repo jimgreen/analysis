@@ -2047,6 +2047,178 @@ def test_hybrid_terminal_alm_preserves_ac_1e4_and_dc_1e5_zero_injections(monkeyp
     assert captured_eq[0].tolist() == [0, 1, 2]
 
 
+def test_multi_energy_steam_electric_jacobian_includes_enthalpy_without_control_col() -> None:
+    """回归单测：steam_electric 耦合在 control_col < 0 分支也必须装配 steam_enthalpy_col 解析偏导数。"""
+    from scipy.sparse import csr_matrix
+    from secore import multi_energy_se as mes
+    from model.multi_energy_model import steam_electric_dependent_value
+
+    dummy = object.__new__(mes.MultiEnergyEstimatorMixin)
+    dummy._multi_energy_se_layout_ready = True
+    dummy._fluid_only = False
+    dummy.active_measurements = None
+    dummy.electric_state_slice = slice(0, 1)
+    dummy.fluid_state_slices = {"steam": slice(1, 3)}
+    dummy.multi_energy_state_count = 3
+    dummy.multi_energy_control_measurement_slice = slice(2, 2)
+    dummy.multi_energy_measurement_count = 3
+
+    H_el = csr_matrix(np.array([[1.0]], dtype=np.float64))
+    H_st = csr_matrix(np.array([[1.0, 0.0]], dtype=np.float64))
+    dummy.jacobian_sparse = lambda xs, am: H_el
+    dummy.fluid_estimators = {"steam": SimpleNamespace(jacobian_sparse=lambda xs: H_st)}
+
+    coupling = SimpleNamespace(
+        table_name="DcE2Steam",
+        idx=1,
+        name="dce2s_test",
+        control_type="P",
+        e2s_coeff=0.82,
+        s2e_coeff=None,
+        is_steam_electric_control=True,
+        steam_electric_coeff=0.82,
+        steam_electric_direction="E2S",
+    )
+    dep_ep = SimpleNamespace(provider="steam", row=0)
+    plan = mes._MultiEnergySECouplingPlan(
+        coupling=coupling,
+        t1=dep_ep,
+        t2=dep_ep,
+        t1_scale=1.0,
+        t2_scale=1.0,
+        normalization=1.0,
+        measurement_row=2,
+        control_col=-1,
+        steam_electric=True,
+        dependent=dep_ep,
+        controlled_setpoint=0.002,
+        power_scale=100000.0,
+        steam_enthalpy_col=2,
+        condensate_enthalpy=419.0,
+    )
+    dummy.multi_energy_se_coupling_plans = [plan]
+    dummy._multi_energy_endpoint_runtime = lambda x, with_jacobian=True: (
+        {"steam": np.array([float(x[1])], dtype=np.float64)},
+        {"steam": H_st},
+    )
+
+    x = np.array([1.0, 0.25, 3100.0], dtype=np.float64)
+    H = dummy._multi_energy_jacobian_sparse(x).tocsr()
+    # 校验对 steam_enthalpy_col (col=2) 的解析导数与有限差分一致
+    eps = 1.0e-5
+    f0 = x[1] - steam_electric_dependent_value(coupling, 0.002, 100000.0, x[2], 419.0)
+    f1 = x[1] - steam_electric_dependent_value(coupling, 0.002, 100000.0, x[2] + eps, 419.0)
+    fd_dh = (f1 - f0) / eps
+    ana_dh = float(H[2, 2])
+    assert ana_dh != 0.0
+    assert abs(ana_dh - fd_dh) <= 1.0e-9
+
+
+def test_multi_energy_terminal_alm_includes_coupling_energy_balance_and_valid_snapshot(monkeypatch) -> None:
+    """回归单测：_apply_multi_energy_terminal_projection 必须纳入 ENERGY_BALANCE 并合法构造 SolveFactorSnapshot。"""
+    from scipy.sparse import csr_matrix
+    from secore import multi_energy_se as mes
+    from secore.se_wls_solver import SolveFactorSnapshot
+
+    captured_eq: list = []
+
+    def _fake_alm(x0, ze0, r0, w, eq_rows, **kwargs):
+        captured_eq.append(np.asarray(eq_rows, dtype=np.int64).copy())
+        return x0.copy(), ze0.copy(), np.zeros_like(r0), True, 0.0
+
+    monkeypatch.setattr(mes, "run_equilibrated_alm_manifold_projection", _fake_alm)
+
+    dummy = object.__new__(mes.MultiEnergyEstimatorMixin)
+    dummy.multi_energy_state_count = 2
+    dummy.multi_energy_measurement_count = 2
+    dummy.multi_energy_coupling_measurement_slice = slice(1, 2)
+    dummy.electric_state_slice = slice(0, 1)
+    dummy.electric_measurement_slice = slice(0, 1)
+    dummy.fluid_estimators = {}
+    dummy.fluid_state_slices = {}
+    dummy.fluid_measurement_slices = {}
+    dummy.voltage_floor = 0.1
+    dummy.voltage_max = 1.9
+    dummy.angle_min_rad = -3.14
+    dummy.angle_max_rad = 3.14
+    dummy.tol = 1.0e-6
+    dummy._multi_energy_voltage_cols = np.empty(0, dtype=np.int64)
+    dummy._multi_energy_angle_cols = np.empty(0, dtype=np.int64)
+    from model.meas_model import Measurement
+    dummy._multi_energy_weight = np.array([100.0, 1.0e6], dtype=np.float64)
+    dummy._multi_energy_measurement_table = mes._measurement_table_from_measurements([
+        Measurement(1, "m_1", "ACNode", "bus_1", "V", 100.0, True, 1.0, status=0),
+        Measurement(2, "coupling_DcE2Steam_1", "DcE2Steam", "dce2s_1", "ENERGY_BALANCE", 1.0e6, True, 0.0, status=2),
+    ])
+    dummy._evaluate_multi_energy = lambda xv: np.array([xv[0], xv[1] - 0.5], dtype=np.float64)
+    dummy._multi_energy_measurement_residual = lambda ze, measurement_rows, out: np.subtract(
+        np.array([1.0, 0.0])[measurement_rows], ze, out=out
+    )
+    dummy._multi_energy_jacobian_sparse = lambda xv: csr_matrix(np.eye(2, dtype=np.float64))
+    dummy._apply_multi_energy_state_bounds = lambda xv, restore_pipe_law=False: xv.copy()
+    dummy._weighted_objective = staticmethod(lambda w, r: 0.5 * float(np.dot(w, r * r)))
+
+    class _DummySolver:
+        last_cholmod_factor = object()
+
+        def refresh_unregularized_factor(self, _a):
+            return True
+
+    dummy._last_estimate_aat_runtime = (_DummySolver(), None)
+
+    cur_res = SimpleNamespace(
+        x=np.array([1.0, 0.52], dtype=np.float64),
+        z_est=np.array([1.0, 0.02], dtype=np.float64),
+        residual=np.array([0.0, -0.02], dtype=np.float64),
+        converged=True,
+        max_correction=0.0,
+        objective=200.0,
+        residual_inf=0.02,
+        H=None,
+        gain=None,
+    )
+    out = dummy._apply_multi_energy_terminal_projection(cur_res, np.array([0, 1], dtype=np.int64))
+    assert len(captured_eq) == 1
+    assert captured_eq[0].tolist() == [1]
+    assert isinstance(dummy._last_factor_snapshot, SolveFactorSnapshot)
+    assert dummy._last_factor_snapshot.factor is dummy._last_estimate_aat_runtime[0].last_cholmod_factor
+    assert out.converged is True
+
+
+def test_multi_energy_coupling_alm_scale_tightens_steam_flow_pu_row() -> None:
+    """回归单测：DcE2Steam(FLOW) 受控端为电功率 pu 时，_coupling_row_alm_scales 必须按 p_scale 缩紧 ALM 尺度。"""
+    from secore import multi_energy_se as mes
+
+    dummy = object.__new__(mes.MultiEnergyEstimatorMixin)
+    coupling = SimpleNamespace(
+        control_type="FLOW",
+        steam_electric_coeff=0.82,
+        steam_electric_direction="E2S",
+    )
+    dep_ep = SimpleNamespace(provider="electric", row=0)
+    plan = mes._MultiEnergySECouplingPlan(
+        coupling=coupling,
+        t1=dep_ep,
+        t2=dep_ep,
+        t1_scale=1.0,
+        t2_scale=1.0,
+        normalization=1.0,
+        measurement_row=10,
+        control_col=1,
+        steam_electric=True,
+        power_scale=100000.0,
+        steam_enthalpy_col=2,
+        condensate_enthalpy=419.0,
+    )
+    dummy.multi_energy_se_coupling_plans = [plan]
+    x = np.array([1.0, 2.4e-4, 3100.0], dtype=np.float64)
+    sc = dummy._coupling_row_alm_scales(x, np.array([10], dtype=np.int64))
+    # ref_kw = 24.0 kW, gain_kw = 82000.0 kW/pu -> sc ≈ 2.93e-4 << 1.0
+    assert 1.0e-5 <= float(sc[0]) < 1.0e-3
+
+
+
+
 
 
 
