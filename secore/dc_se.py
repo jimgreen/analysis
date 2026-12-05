@@ -85,7 +85,6 @@ from model.meas_model import (
     enrich_observability_transparency,
     measurement_from_table_row,
     populate_bad_data_device_names,
-    measurement_table_bad_data_protected_mask,
     measurement_table_status_code,
     normalize_pseudo_measurement_arrays,
     print_iteration as _print_iteration,
@@ -402,6 +401,9 @@ def _build_dc_se_ppc_namespace(ppc: Dict) -> SimpleNamespace:
 class DCStateEstimator(BaseElectricStateEstimator):
     _bdr_enable_scale_memory: bool = False
     _estimator_label: str = "DC SE"
+    _node_id_lookup_attr_pair: Tuple[str, str] = ("_node_idx_lookup_ids", "_node_idx_lookup_pos")
+    _rank_restoring_node_device_type: int = DEVICE_TYPE_DCNode
+    _rank_restoring_ignored_meas_type: Optional[int] = None
 
     def _weak_direction_active_measurements(self):
         return self._active_measurement_plan_tables_ref()
@@ -1440,6 +1442,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._active_measurement_plan_tables_cache = plan_tables
         self.active_measurements = measurements
         self.active_measurement_table = common_table
+        self.active_measurement_rows = np.empty(0, dtype=np.int64)
         self.active_z = np.asarray(common_table.value, dtype=np.float64)
         self.active_weight = np.asarray(common_table.weight, dtype=np.float64)
         self.active_uniform_weight = self._uniform_weight(self.active_weight)
@@ -1944,39 +1947,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self.zero_tie_component_indices = component_indices[:offset]
         self._zero_tie_components_cache = None
         self.zero_tie_component_by_pos = zero_tie_component_by_pos
-
-        reference_voltage_by_pos = np.full(n, np.nan, dtype=np.float64)
-        references = np.asarray(getattr(self, "references", ()), dtype=np.int64)
-        ref_valid = (references >= 0) & (references < self._node_idx_by_pos.size)
-        if np.any(ref_valid):
-            ref_pos = references[ref_valid].astype(np.intp, copy=False)
-            node_voltage_values = getattr(self, "_node_voltage_measurement_value_by_pos", None)
-            node_voltage_mask = getattr(self, "_node_voltage_measurement_pos_mask_cache", None)
-            if (
-                isinstance(node_voltage_values, np.ndarray)
-                and isinstance(node_voltage_mask, np.ndarray)
-                and node_voltage_values.size == n
-                and node_voltage_mask.size == n
-            ):
-                ref_values = self._node_voltage_by_pos[ref_pos].astype(np.float64, copy=True)
-                measured_ref = node_voltage_mask[ref_pos]
-                if np.any(measured_ref):
-                    ref_values[measured_ref] = node_voltage_values[ref_pos[measured_ref]]
-            else:
-                ref_values = np.fromiter(
-                    (
-                        float(
-                            self.node_voltage_measurements.get(
-                                int(self._node_idx_by_pos[int(pos)]),
-                                self._node_voltage_by_pos[int(pos)],
-                            )
-                        )
-                        for pos in ref_pos
-                    ),
-                    dtype=np.float64,
-                    count=int(ref_pos.size),
-                )
-            reference_voltage_by_pos[ref_pos] = ref_values
 
         component_sizes = np.diff(component_offsets).astype(np.int64, copy=False)
         self._has_zero_impedance_ties = bool(np.any(component_sizes > 1))
@@ -3199,6 +3169,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
             meas[:, cols["valid"]] = valid.astype(np.float64, copy=False)
             meas[:, cols["status"]] = status.astype(np.float64, copy=False)
         meas_ppc["normalized"] = True
+        object_count = list.__len__(self.measurements) if isinstance(self.measurements, list) else 0
+        if object_count == n_rows and object_count > 0:
+            for pos, meas_obj in enumerate(list.__iter__(self.measurements)):
+                meas_obj.valid = bool(valid[pos])
+                meas_obj.value = float(value[pos])
+                meas_obj.status = int(status[pos])
         return True
 
     def _normalize_measurements_to_pu(self) -> None:
@@ -3543,59 +3519,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._node_voltage_measurement_pos_mask_cache = np.zeros(int(getattr(self, "n_nodes", 0)), dtype=bool)
             self._real_voltage_observation_pos_mask_cache = np.zeros(int(getattr(self, "n_nodes", 0)), dtype=bool)
             self._real_voltage_observed_solver_pos_mask_cache = None
-
-    def _real_voltage_observed_solver_pos_mask(self) -> np.ndarray:
-        """Return solver-node positions covered by real voltage measurements."""
-        observed_pos_mask = getattr(self, "_real_voltage_observation_pos_mask_cache", None)
-        cache_key = (
-            id(observed_pos_mask),
-            int(self.n_nodes),
-            id(getattr(self, "zero_tie_component_by_pos", None)),
-            id(getattr(self, "zero_tie_component_offsets", None)),
-        )
-        cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
-        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == cache_key:
-            return cache[1]
-        if isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == int(self.n_nodes):
-            covered_voltage_pos = np.asarray(observed_pos_mask, dtype=bool).copy()
-        else:
-            observed_voltage = self._real_voltage_observation_nodes()
-            covered_voltage_pos = np.zeros(int(self.n_nodes), dtype=bool)
-            if observed_voltage:
-                observed_node_idx = np.fromiter(
-                    (int(node_idx) for node_idx in observed_voltage.keys()),
-                    dtype=np.int64,
-                    count=len(observed_voltage),
-                )
-                lookup_ids = np.asarray(getattr(self, "_node_idx_lookup_ids", ()), dtype=np.int64)
-                lookup_pos = np.asarray(getattr(self, "_node_idx_lookup_pos", ()), dtype=np.int64)
-                if lookup_ids.size and lookup_pos.size:
-                    pos = np.searchsorted(lookup_ids, observed_node_idx)
-                    in_range = pos < lookup_ids.size
-                    if np.any(in_range):
-                        idx = np.flatnonzero(in_range)
-                        matched = lookup_ids[pos[idx].astype(np.intp, copy=False)] == observed_node_idx[idx]
-                        if np.any(matched):
-                            solver_pos = lookup_pos[pos[idx[matched]].astype(np.intp, copy=False)]
-                            valid_solver = (solver_pos >= 0) & (solver_pos < covered_voltage_pos.size)
-                            if np.any(valid_solver):
-                                covered_voltage_pos[solver_pos[valid_solver].astype(np.intp, copy=False)] = True
-        if not np.any(covered_voltage_pos):
-            self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
-            return covered_voltage_pos
-        component_by_pos = getattr(self, "zero_tie_component_by_pos", None)
-        component_offsets = getattr(self, "zero_tie_component_offsets", None)
-        if component_by_pos is not None and component_offsets is not None and covered_voltage_pos.size:
-            component_by_pos = np.asarray(component_by_pos, dtype=np.int64)
-            component_count = max(0, int(np.asarray(component_offsets, dtype=np.int64).size) - 1)
-            if component_count:
-                component_observed = np.zeros(component_count, dtype=bool)
-                observed_pos = np.flatnonzero(covered_voltage_pos).astype(np.int64, copy=False)
-                if observed_pos.size:
-                    component_observed[component_by_pos[observed_pos.astype(np.intp, copy=False)].astype(np.intp, copy=False)] = True
-                    covered_voltage_pos = component_observed[component_by_pos.astype(np.intp, copy=False)]
-        self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
-        return covered_voltage_pos
 
     def _add_pseudo_topology_measurements(self, next_idx: int) -> Tuple[int, set]:
         """Add weak P/V priors for unmeasured DC topology-device states."""
@@ -4577,127 +4500,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
             device_type_codes=device_type_codes[:count],
             meas_type_codes=meas_type_codes[:count],
             device_positions=device_positions[:count],
-        )
-        return MeasurementTableView(candidate_table, normalized=True)
-
-    def _rank_restoring_candidate_measurements(self) -> MeasurementTableView:
-        """Build low-weight candidates from invalid real device rows."""
-        table = _measurement_table_from_array_view(self.measurements)
-        device_type_code = np.asarray(table.device_type_code, dtype=np.int16)
-        meas_type_code = self._ensure_table_meas_type_codes(table)
-        device_pos = getattr(table, "device_pos", None)
-        if device_pos is None or np.asarray(device_pos).size != int(table.idx.size):
-            warnings.warn(
-                "DC SE rank-restoring candidates require measurement device_pos; "
-                "name-based index rebuild is disabled.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        device_pos = np.asarray(device_pos, dtype=np.int64)
-        existing_key_array = self._active_measurement_key_array_ref()
-        next_idx = self._next_measurement_idx()
-        invalid_rows = np.flatnonzero(
-            (~np.asarray(table.valid, dtype=bool))
-            & (np.asarray(table.weight, dtype=np.float64) > 0.0)
-        )
-        if invalid_rows.size == 0:
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        available, scale, _from_pos, _to_pos = self._measurement_scale_for_codes(
-            device_type_code[invalid_rows],
-            device_pos[invalid_rows],
-            meas_type_code[invalid_rows],
-        )
-        candidate_mask = (device_pos[invalid_rows] >= 0) & np.asarray(available, dtype=bool)
-        candidate_mask &= ~(
-            (device_type_code[invalid_rows] == DEVICE_TYPE_DCNode)
-            & (meas_type_code[invalid_rows] == MEAS_TYPE_V)
-        )
-        candidate_rows = invalid_rows[candidate_mask]
-        if candidate_rows.size == 0:
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        keys = self._active_measurement_key_array(
-            device_type_code[candidate_rows].astype(np.int64, copy=False),
-            device_pos[candidate_rows].astype(np.int64, copy=False),
-            meas_type_code[candidate_rows].astype(np.int64, copy=False),
-        )
-        keep = np.ones(candidate_rows.size, dtype=bool)
-        if existing_key_array.size:
-            keep &= ~self._active_measurement_key_membership(keys)
-        if keys.size:
-            _unique_keys, first_pos = np.unique(keys, return_index=True)
-            first_mask = np.zeros(keys.size, dtype=bool)
-            first_mask[first_pos.astype(np.intp, copy=False)] = True
-            keep &= first_mask
-        rows = candidate_rows[keep].astype(np.int64, copy=False)
-        if rows.size == 0:
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        scale_rows = scale[candidate_mask][keep]
-        values = np.divide(
-            np.asarray(table.value, dtype=np.float64)[rows],
-            scale_rows,
-            out=np.zeros(rows.size, dtype=np.float64),
-            where=np.abs(scale_rows) > 1e-12,
-        )
-        store_strings = False
-        if store_strings:
-            names = np.asarray(table.name, dtype=object)
-            names = names[rows] if names.size == int(table.idx.size) else np.asarray([f"rank_{int(table.idx[row])}" for row in rows], dtype=object)
-            names = np.asarray([f"pseudo_rank_{name}" for name in names], dtype=object)
-            device_types = np.asarray(table.device_type, dtype=object)
-            device_types = device_types[rows] if device_types.size == int(table.idx.size) else np.asarray([""] * rows.size, dtype=object)
-            device_names = np.asarray(table.device_name, dtype=object)
-            device_names = device_names[rows] if device_names.size == int(table.idx.size) else np.asarray([""] * rows.size, dtype=object)
-            meas_types = np.asarray(table.meas_type, dtype=object)
-            meas_types = meas_types[rows] if meas_types.size == int(table.idx.size) else np.asarray([""] * rows.size, dtype=object)
-        else:
-            names = np.asarray([], dtype=object)
-            device_types = np.asarray([], dtype=object)
-            device_names = np.asarray([], dtype=object)
-            meas_types = np.asarray([], dtype=object)
-        candidate_table = self._pseudo_measurement_table(
-            names,
-            device_types,
-            device_names,
-            meas_types,
-            values,
-            self.pseudo_measurement_weight_pq,
-            idx_start=next_idx,
-            device_type_codes=device_type_code[rows],
-            meas_type_codes=meas_type_code[rows],
-            device_positions=device_pos[rows],
         )
         return MeasurementTableView(candidate_table, normalized=True)
 
@@ -6358,7 +6160,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
                     dc_tbl_init = self._common_measurement_plan_table(measurement_plan_tables).table
                     dc_prot_init = (
-                        measurement_table_bad_data_protected_mask(dc_tbl_init)
+                        self._bad_data_protected_mask(dc_tbl_init)
                         if (dc_tbl_init is not None and int(dc_tbl_init.idx.size) == weight.size)
                         else (weight >= 1.0e8)
                     )
@@ -6404,7 +6206,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         )
         dc_tbl_bdr_pre = self._common_measurement_plan_table(measurement_plan_tables).table
         dc_bdr_non_prot = (
-            ~measurement_table_bad_data_protected_mask(dc_tbl_bdr_pre)
+            ~self._bad_data_protected_mask(dc_tbl_bdr_pre)
             if (dc_allow_bdr_coarse_stop and dc_tbl_bdr_pre is not None and int(dc_tbl_bdr_pre.idx.size) == n_meas)
             else None
         )
@@ -7594,6 +7396,107 @@ class DCStateEstimator(BaseElectricStateEstimator):
             except Exception:
                 pass
             box_pin_cache.clear()
+        dc_bdr_was_inexact = bool(locals().get("dc_bdr_inexact_stopped", False))
+        dc_curv_was_exited = bool(locals().get("dc_curv_stall_exited", False))
+        # 有界约束 KKT 驻点核验：扣除紧贴 voltage_floor 下界或 voltage_max 上界且指向墙外的有效约束分量后，
+        # 若全部核心电压归一化梯度均满足容差，确认已收敛至有界约束最优解
+        if (
+            (not converged)
+            and (not dc_bdr_was_inexact)
+            and (not dc_curv_was_exited)
+            and iteration >= 3
+            and np.isfinite(objective)
+            and max_correction <= 2e-2
+            and not _dc_state_out_of_bounds(x)
+        ):
+            if H is None:
+                H = self.jacobian_sparse(x, measurement_plan_tables)
+            if H is not None and H.shape[0] == residual.size and weight.size == residual.size:
+                rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
+                if is_sparse_matrix(H):
+                    dg_chk = np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
+                else:
+                    dg_chk = np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
+                if rhs_chk.size == x.size and dg_chk.size == x.size and self.n_voltage > 0:
+                    vc_chk = np.arange(0, self.n_voltage, dtype=np.int64)
+                    v_lo_eff = self._effective_voltage_min()
+                    v_pin_lo = vc_chk[(x[vc_chk] <= v_lo_eff + 1e-4) & (rhs_chk[vc_chk] < 0.0)]
+                    v_pin_hi = vc_chk[(x[vc_chk] >= float(self.voltage_max) - 1e-4) & (rhs_chk[vc_chk] > 0.0)]
+                    if v_pin_lo.size:
+                        rhs_chk[v_pin_lo] = 0.0
+                    if v_pin_hi.size:
+                        rhs_chk[v_pin_hi] = 0.0
+                    sv_chk = np.abs(rhs_chk[vc_chk]) / np.maximum(dg_chk[vc_chk], 1.0)
+                    if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol):
+                        tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
+                            x,
+                            np.asarray(H.T @ (weight * residual), dtype=np.float64),
+                            normal_operand,
+                            gain,
+                            max(float(step_damping), float(force_lm_damping)),
+                            step_tol_mul=500.0,
+                        )
+                        if tan_ok_fin:
+                            converged = True
+        alm_was_skipped = False
+        alm_did_update_x = False
+        # 直流全有效母线基尔霍夫功率守恒逐行刚度均衡增广拉格朗日守恒流形投影（置于终末因子刷新之前，确保交付与投影终态严格一致的因子/gain）
+        if converged and not dc_bdr_was_inexact:
+            dc_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
+            if dc_tbl_alm is not None and int(dc_tbl_alm.idx.size) == n_meas:
+                dc_dt_alm = np.asarray(dc_tbl_alm.device_type_code, dtype=np.int16)
+                dc_val_alm = np.asarray(dc_tbl_alm.valid, dtype=bool)
+                dc_zi_rows = np.flatnonzero(
+                    (dc_dt_alm == DEVICE_TYPE_DCPowerBalance)
+                    & dc_val_alm
+                    & (weight > 0.0)
+                )
+                if dc_zi_rows.size > 0:
+                    best_dc_zi = float(np.max(np.abs(residual[dc_zi_rows])))
+                    if np.isfinite(best_dc_zi) and best_dc_zi > 5.0e-5:
+                        if _skip_terminal_alm:
+                            alm_was_skipped = True
+                        else:
+                            v_lo_dc = self._effective_voltage_min()
+                            v_hi_dc = float(self.voltage_max)
+
+                            def _clip_dc_alm(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
+                                out_d = raw_d.copy()
+                                if self.n_voltage > 0:
+                                    out_d[: self.n_voltage] = np.clip(out_d[: self.n_voltage], v_lo_dc, v_hi_dc)
+                                return out_d
+
+                            def _eval_dc_alm(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                                ze_d = np.empty_like(z_est)
+                                res_d = np.empty_like(residual)
+                                self.evaluate(cand_d, measurement_plan_tables, out=ze_d)
+                                self._measurement_residual(z, ze_d, measurement_plan_tables, out=res_d)
+                                return ze_d, res_d
+
+                            x_dp, ze_dp, res_dp, did_dp, _ = run_equilibrated_alm_manifold_projection(
+                                x,
+                                z_est,
+                                residual,
+                                weight,
+                                dc_zi_rows,
+                                evaluate_fn=_eval_dc_alm,
+                                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
+                                clip_bounds_fn=_clip_dc_alm,
+                                valid_state_fn=lambda xv: not _dc_state_out_of_bounds(xv),
+                                tol_eq=1.0e-5,
+                                gamma=1.0e3,
+                                max_outer=4,
+                                max_inner=3,
+                            )
+                            if did_dp:
+                                x = x_dp
+                                z_est[:] = ze_dp
+                                residual[:] = res_dp
+                                objective = self._weighted_objective(weight, residual)
+                                gain = None
+                                final_quantities_current = False
+                                alm_did_update_x = True
+                                wb_solver = None
         factor_deferred = False
         inplace_factor_modified = bool(aat_factor_touched or factor_is_current_weights)
         if final_diagnostics and aat_solver is not None and (
@@ -7661,7 +7564,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             weights_are_uniform=weights_are_uniform,
                             weighted_residual=weighted_residual,
                             dense_gain_limit=0,
-                            assume_fixed_weights=active_measurement_run,
+                            assume_fixed_weights=active_measurement_run and not weight_masked,
                             copy_rhs=False,
                         )
                     else:
@@ -7680,112 +7583,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
         elif not final_diagnostics:
             H = None
             gain = None
-        elif lower_normal_plan is not None and gain is not None:
+        if final_diagnostics and lower_normal_plan is not None and gain is not None:
             start = time.perf_counter() if self.profile_enabled else None
             gain = full_normal_equation_from_lower(gain)
             if start is not None:
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
-        dc_bdr_was_inexact = bool(locals().get("dc_bdr_inexact_stopped", False))
-        dc_curv_was_exited = bool(locals().get("dc_curv_stall_exited", False))
-        # 有界约束 KKT 驻点核验：扣除紧贴 voltage_floor 下界或 voltage_max 上界且指向墙外的有效约束分量后，
-        # 若全部核心电压归一化梯度均满足容差，确认已收敛至有界约束最优解
-        if (
-            (not converged)
-            and (not dc_bdr_was_inexact)
-            and (not dc_curv_was_exited)
-            and iteration >= 3
-            and np.isfinite(objective)
-            and max_correction <= 2e-2
-            and H is not None
-            and not _dc_state_out_of_bounds(x)
-        ):
-            if H.shape[0] == residual.size and weight.size == residual.size:
-                rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                if is_sparse_matrix(H):
-                    dg_chk = np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
-                else:
-                    dg_chk = np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
-                if rhs_chk.size == x.size and dg_chk.size == x.size and self.n_voltage > 0:
-                    vc_chk = np.arange(0, self.n_voltage, dtype=np.int64)
-                    v_lo_eff = self._effective_voltage_min()
-                    v_pin_lo = vc_chk[(x[vc_chk] <= v_lo_eff + 1e-4) & (rhs_chk[vc_chk] < 0.0)]
-                    v_pin_hi = vc_chk[(x[vc_chk] >= float(self.voltage_max) - 1e-4) & (rhs_chk[vc_chk] > 0.0)]
-                    if v_pin_lo.size:
-                        rhs_chk[v_pin_lo] = 0.0
-                    if v_pin_hi.size:
-                        rhs_chk[v_pin_hi] = 0.0
-                    sv_chk = np.abs(rhs_chk[vc_chk]) / np.maximum(dg_chk[vc_chk], 1.0)
-                    if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol):
-                        tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
-                            x,
-                            np.asarray(H.T @ (weight * residual), dtype=np.float64),
-                            normal_operand,
-                            gain,
-                            max(float(step_damping), float(force_lm_damping)),
-                            step_tol_mul=500.0,
-                        )
-                        if tan_ok_fin:
-                            converged = True
-        alm_was_skipped = False
-        alm_did_update_x = False
-        # 直流全有效母线基尔霍夫功率守恒逐行刚度均衡增广拉格朗日守恒流形投影
-        if converged and not dc_bdr_was_inexact:
-            dc_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
-            if dc_tbl_alm is not None and int(dc_tbl_alm.idx.size) == n_meas:
-                dc_dt_alm = np.asarray(dc_tbl_alm.device_type_code, dtype=np.int16)
-                dc_val_alm = np.asarray(dc_tbl_alm.valid, dtype=bool)
-                dc_zi_rows = np.flatnonzero(
-                    (dc_dt_alm == DEVICE_TYPE_DCPowerBalance)
-                    & dc_val_alm
-                    & (weight > 0.0)
-                )
-                if dc_zi_rows.size > 0:
-                    best_dc_zi = float(np.max(np.abs(residual[dc_zi_rows])))
-                    if np.isfinite(best_dc_zi) and best_dc_zi > 5.0e-5:
-                        if _skip_terminal_alm:
-                            alm_was_skipped = True
-                        else:
-                            v_lo_dc = self._effective_voltage_min()
-                            v_hi_dc = float(self.voltage_max)
-
-                            def _clip_dc_alm(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
-                                out_d = raw_d.copy()
-                                if self.n_voltage > 0:
-                                    out_d[: self.n_voltage] = np.clip(out_d[: self.n_voltage], v_lo_dc, v_hi_dc)
-                                return out_d
-
-                            def _eval_dc_alm(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                                ze_d = np.empty_like(z_est)
-                                res_d = np.empty_like(residual)
-                                self.evaluate(cand_d, measurement_plan_tables, out=ze_d)
-                                self._measurement_residual(z, ze_d, measurement_plan_tables, out=res_d)
-                                return ze_d, res_d
-
-                            x_dp, ze_dp, res_dp, did_dp, _ = run_equilibrated_alm_manifold_projection(
-                                x,
-                                z_est,
-                                residual,
-                                weight,
-                                dc_zi_rows,
-                                evaluate_fn=_eval_dc_alm,
-                                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
-                                clip_bounds_fn=_clip_dc_alm,
-                                valid_state_fn=lambda xv: not _dc_state_out_of_bounds(xv),
-                                tol_eq=1.0e-5,
-                                gamma=1.0e3,
-                                max_outer=4,
-                                max_inner=3,
-                            )
-                            if did_dp:
-                                x = x_dp
-                                z_est[:] = ze_dp
-                                residual[:] = res_dp
-                                objective = self._weighted_objective(weight, residual)
-                                H = self.jacobian_sparse(x, measurement_plan_tables)
-                                gain = None
-                                final_quantities_current = False
-                                alm_did_update_x = True
-                                wb_solver = None
         if observability is None:
             if converged and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
                 observability = build_fast_full_rank_observability(
@@ -8440,14 +8242,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     cur_fac = _extract_dc_factor(cur_res)
             return cur_res, cur_fac
 
-        def _sync_dc_plan_tables(sliced_tables, sliced_table, synced_weights, synced_values, _wb_flag):
-            for plan_tbl in sliced_tables.values():
-                if getattr(plan_tbl, "table", None) is sliced_table:
-                    if synced_weights is not None and getattr(plan_tbl, "weight", None) is not None and plan_tbl.weight is not sliced_table.weight:
-                        plan_tbl.weight[:] = synced_weights
-                    if synced_values is not None and getattr(plan_tbl, "value", None) is not None and plan_tbl.value is not sliced_table.value:
-                        plan_tbl.value[:] = synced_values
-
         def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
             def _slice_dc(keep_rows: np.ndarray):
                 s_tables = self._slice_measurement_plan_tables(base_plan_tables, keep_rows)
@@ -8467,7 +8261,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 slice_container_fn=_slice_dc,
                 run_terminal_alm=run_terminal_alm,
                 terminal_alm_fn=_run_dc_terminal_alm,
-                sync_plan_tables_fn=_sync_dc_plan_tables,
+                sync_plan_tables_fn=None,
                 cholmod_key_by_H=False,
             )
 
@@ -9656,6 +9450,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _shared_aat_solver=None,
                 _shared_aat_plan=None,
                 _skip_terminal_alm=True,
+                _allow_bdr_coarse_stop=False,
                 _max_iter_cap=min(int(self.max_iter), 20),
             ),
             snapshot_fn=_snap_dc_ra,
@@ -9818,9 +9613,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 print(f"  {str(name):10s} P={v_generator_power[pos]:.9f}")
             if self._v_generator_names.size > limit:
                 print(f"  ... {self._v_generator_names.size - limit} more voltage-source generators")
-
-
-_ORIGINAL_DC_RUN_POWER_FLOW_SEED = DCStateEstimator._run_power_flow_seed
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

@@ -137,9 +137,11 @@ def leverage_from_selected_inv_native(
             )
         )
         if missing > 0 or not np.all(np.isfinite(lev)):
+            _record_native_fallback("leverage_from_selected_inv", f"missing={missing}")
             return None
         return lev
-    except Exception:
+    except Exception as exc:
+        _record_native_fallback("leverage_from_selected_inv", f"exc:{type(exc).__name__}")
         return None
 
 
@@ -160,7 +162,8 @@ def build_csc_transpose_map_native(A_csc):
         r_src = np.empty(nnz, dtype=np.int64)
         col_sorted = bool(fn(n, ap, ai, r_ptr, r_col, r_src))
         return r_ptr, r_col, r_src, col_sorted
-    except Exception:
+    except Exception as exc:
+        _record_native_fallback("build_csc_transpose_map", f"exc:{type(exc).__name__}")
         return None
 
 
@@ -204,11 +207,17 @@ def assemble_aat_upper_csr_native(
             )
             if ok:
                 return a_out
+            # 缓存核返回 False 表示发现超出 (ia, ja) 超集模式的非零耦合项，必须返回 None 触发上层重建超集模式，
+            # 严禁跌落不做超集检测的旧核 assemble_aat_upper_csr 静默产出残缺正规方程。
+            _record_native_fallback("assemble_aat_upper_csr_cached", "pattern_miss")
+            return None
         ok = bool(_NATIVE_MOD.assemble_aat_upper_csr(n, ap, ai, ad, ia_c, ja_c, a_out, float(damping)))
         if not ok:
+            _record_native_fallback("assemble_aat_upper_csr", "returned_false")
             return None
         return a_out
-    except Exception:
+    except Exception as exc:
+        _record_native_fallback("assemble_aat_upper_csr", f"exc:{type(exc).__name__}")
         return None
 
 
@@ -225,8 +234,10 @@ def complex_voltage_native(theta: np.ndarray, voltage: np.ndarray) -> Optional[n
         out = np.empty(th.shape[0], dtype=np.complex128)
         if fn(th, v, out):
             return out
+        _record_native_fallback("complex_voltage", "returned_false")
         return None
-    except Exception:
+    except Exception as exc:
+        _record_native_fallback("complex_voltage", f"exc:{type(exc).__name__}")
         return None
 
 
@@ -250,7 +261,7 @@ def eval_ac_branch_power_values_native(
     if fn is None:
         return False
     try:
-        return bool(
+        ok = bool(
             fn(
                 values,
                 np.ascontiguousarray(rows, dtype=np.int64),
@@ -265,7 +276,11 @@ def eval_ac_branch_power_values_native(
                 1 if has_third else 0,
             )
         )
-    except Exception:
+        if not ok:
+            _record_native_fallback("eval_ac_branch_power_values", "returned_false")
+        return ok
+    except Exception as exc:
+        _record_native_fallback("eval_ac_branch_power_values", f"exc:{type(exc).__name__}")
         return False
 
 
@@ -290,7 +305,7 @@ def fill_ac_branch_power_jacobian_native(
         return False
     try:
         (d0, s0), (d1, s1), (d2, s2), (d3, s3), (d4, s4), (d5, s5) = channels
-        return bool(
+        ok = bool(
             fn(
                 np.ascontiguousarray(own, dtype=np.int64),
                 np.ascontiguousarray(other, dtype=np.int64),
@@ -305,7 +320,11 @@ def fill_ac_branch_power_jacobian_native(
                 d0, s0, d1, s1, d2, s2, d3, s3, d4, s4, d5, s5,
             )
         )
-    except Exception:
+        if not ok:
+            _record_native_fallback("fill_ac_branch_power_jacobian", "returned_false")
+        return ok
+    except Exception as exc:
+        _record_native_fallback("fill_ac_branch_power_jacobian", f"exc:{type(exc).__name__}")
         return False
 
 
@@ -330,7 +349,7 @@ def fill_ac_balance_jacobian_native(
         return False
     try:
         (do0, so0), (do1, so1), (do2, so2), (do3, so3), (dw0, sw0), (dw1, sw1), (dw2, sw2), (dw3, sw3) = channels
-        return bool(
+        ok = bool(
             fn(
                 np.ascontiguousarray(balance_pos, dtype=np.int64),
                 np.ascontiguousarray(y_bal_ptr, dtype=np.int64),
@@ -346,7 +365,11 @@ def fill_ac_balance_jacobian_native(
                 dw0, sw0, dw1, sw1, dw2, sw2, dw3, sw3,
             )
         )
-    except Exception:
+        if not ok:
+            _record_native_fallback("fill_ac_balance_jacobian", "returned_false")
+        return ok
+    except Exception as exc:
+        _record_native_fallback("fill_ac_balance_jacobian", f"exc:{type(exc).__name__}")
         return False
 
 
@@ -409,8 +432,12 @@ def parse_meas_bulk_bytes_native(
             meas_type_code_array,
             device_name_id,
         )
-        return res if isinstance(res, bytes) else None
-    except Exception:
+        if isinstance(res, bytes):
+            return res
+        _record_native_fallback("parse_meas_bulk_bytes", "returned_none")
+        return None
+    except Exception as exc:
+        _record_native_fallback("parse_meas_bulk_bytes", f"exc:{type(exc).__name__}")
         return None
 
 
@@ -430,7 +457,7 @@ def eval_dc_branch_power_values_native(
     if fn is None:
         return False
     try:
-        return bool(
+        ok = bool(
             fn(
                 values,
                 np.ascontiguousarray(rows, dtype=np.int64),
@@ -441,7 +468,11 @@ def eval_dc_branch_power_values_native(
                 int(mode),
             )
         )
-    except Exception:
+        if not ok:
+            _record_native_fallback("eval_dc_branch_power_values", "returned_false")
+        return ok
+    except Exception as exc:
+        _record_native_fallback("eval_dc_branch_power_values", f"exc:{type(exc).__name__}")
         return False
 
 
@@ -477,8 +508,12 @@ def eval_fluid_pipe_law_native(
                 float(q_s),
             )
         )
-        return out if ok else None
-    except Exception:
+        if ok:
+            return out
+        _record_native_fallback("eval_fluid_pipe_law", "returned_false")
+        return None
+    except Exception as exc:
+        _record_native_fallback("eval_fluid_pipe_law", f"exc:{type(exc).__name__}")
         return None
 
 
@@ -522,6 +557,10 @@ def eval_fluid_upwind_mix_native(
                 float(m_reg),
             )
         )
-        return out if ok else None
-    except Exception:
+        if ok:
+            return out
+        _record_native_fallback("eval_fluid_upwind_mix", "returned_false")
+        return None
+    except Exception as exc:
+        _record_native_fallback("eval_fluid_upwind_mix", f"exc:{type(exc).__name__}")
         return None

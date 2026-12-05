@@ -702,8 +702,8 @@ class SparseJacobianBuilder:
             cursor = self._add_many_call_cursor
             if specs is not None and cursor < len(specs):
                 rec_cols, rec_mask, kind, rec_idx = specs[cursor]
-                self._add_many_call_cursor = cursor + 1
                 if cols is rec_cols and mask is rec_mask:
+                    self._add_many_call_cursor = cursor + 1
                     if kind == 0:
                         return
                     if kind == 1:
@@ -713,6 +713,7 @@ class SparseJacobianBuilder:
                         val_arr = _as_array_dtype(values, np.float64)
                         if self._append_data_only_chunk(val_arr[rec_idx]):
                             return
+                self._add_many_fast_path_ok = False
             else:
                 self._add_many_fast_path_ok = False
 
@@ -1085,6 +1086,11 @@ def _expand_sparse_matrix_to_pattern(matrix, pattern):
             np.int64,
             copy=False,
         )
+        if target_positions.size != matrix_csc.data.size:
+            raise ValueError(
+                f"matrix sparsity pattern is not a subset of target pattern "
+                f"(matched={target_positions.size}, matrix_nnz={matrix_csc.data.size})"
+            )
         if len(_SPARSE_PATTERN_EXPANSION_CACHE) > 32:
             _SPARSE_PATTERN_EXPANSION_CACHE.clear()
         _SPARSE_PATTERN_EXPANSION_CACHE[pattern_key] = {
@@ -1810,9 +1816,13 @@ class CholmodAAtNormalEquationPlan:
                 np.multiply(residual, sqrt_scale, out=self._sqrt_weighted_residual)
                 self.rhs[:] = self.A @ self._sqrt_weighted_residual
         else:
-            if not assume_fixed_weights or self._fixed_sqrt_row_weight is None or self._fixed_sqrt_row_weight.shape[0] != residual.shape[0]:
-                self.prepare_fixed_weights(weight)
-            sqrt_row_weight = self._fixed_sqrt_row_weight
+            if assume_fixed_weights:
+                if self._fixed_sqrt_row_weight is None or self._fixed_sqrt_row_weight.shape[0] != residual.shape[0]:
+                    self.prepare_fixed_weights(weight)
+                sqrt_row_weight = self._fixed_sqrt_row_weight
+            else:
+                # 非固定权重调用不得覆写 _fixed_sqrt_row_weight 缓存，直接按当次 weight 临时计算 sqrt(weight)
+                sqrt_row_weight = np.sqrt(np.maximum(np.asarray(weight, dtype=np.float64), 0.0))
             if self._sqrt_weighted_residual.shape[0] != residual.shape[0]:
                 self._sqrt_weighted_residual = np.empty(residual.shape[0], dtype=np.float64)
             np.multiply(residual, sqrt_row_weight, out=self._sqrt_weighted_residual)
@@ -1858,6 +1868,7 @@ class CholmodAAtNormalEquationSolver:
         self._active_backend = None
         self._last_normal_operand = None
         self._last_factor_scaled = False
+        self._last_factor_damped = False
         self._last_unscaled_diag = None
         self._dense_col_cache_sig = None
         self._dense_col_prefer_cholmod = False
@@ -2083,6 +2094,7 @@ class CholmodAAtNormalEquationSolver:
         rhs_solve = rhs
         A_solve = A_csc
         self._last_factor_scaled = False
+        self._last_factor_damped = bool(float(damping) > 0.0)
         self._last_unscaled_diag = None
         if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
             n_st = int(A_csc.shape[0])
@@ -2228,8 +2240,8 @@ class CholmodAAtNormalEquationSolver:
 
     @property
     def last_cholmod_factor(self):
-        """返回最近一次成功分解的稀疏正定因子对象（PARDISO 或 CHOLMOD，供坏数据杠杆计算与 Woodbury 复用）。"""
-        if self._last_factor_scaled:
+        """返回最近一次无阻尼未缩放成功分解的稀疏正定因子对象（PARDISO 或 CHOLMOD，供坏数据杠杆计算与 Woodbury 复用）。"""
+        if self._last_factor_scaled or self._last_factor_damped:
             return None
         if self._active_backend == "pardiso" and self._pardiso_factor is not None:
             return self._pardiso_factor
@@ -2243,7 +2255,7 @@ class CholmodAAtNormalEquationSolver:
         fac = self.last_cholmod_factor
         if fac is not None:
             return fac
-        if self._last_factor_scaled:
+        if self._last_factor_scaled or self._last_factor_damped:
             return None
         if self._active_backend == "fallback":
             return self._fallback_solver.last_linear_factor
@@ -2290,6 +2302,7 @@ class CholmodAAtNormalEquationSolver:
                     self._pardiso_factor.factorize_inplace(a, aat_operand=A_op, damping=0.0)
                 self._last_normal_operand = A_op
                 self._last_factor_scaled = False
+                self._last_factor_damped = False
                 self._last_unscaled_diag = None
                 self._active_backend = "pardiso"
                 return True
@@ -2331,6 +2344,7 @@ class CholmodAAtNormalEquationSolver:
                     self._cholmod_factor.cholesky_AAt_inplace(A_op)
                     self._last_normal_operand = A_op
                     self._last_factor_scaled = False
+                    self._last_factor_damped = False
                     self._last_unscaled_diag = None
                     self._active_backend = "cholmod"
                     return True
@@ -2352,8 +2366,8 @@ class CholmodAAtNormalEquationSolver:
         return None
 
     def solve_with_cached_factor(self, rhs: np.ndarray) -> Optional[np.ndarray]:
-        """直接复用当前 PARDISO、CHOLMOD 或 SuperLU 无缩放数值因子执行稀疏前代/回代，不重新分解。"""
-        if self._last_factor_scaled:
+        """直接复用当前 PARDISO、CHOLMOD 或 SuperLU 无缩放无阻尼数值因子执行稀疏前代/回代，不重新分解。"""
+        if self._last_factor_scaled or self._last_factor_damped:
             return None
         if self._active_backend == "pardiso" and self._pardiso_factor is not None and not self._pardiso_disabled:
             try:
@@ -2936,6 +2950,7 @@ def _measurement_leverage_from_selected_inv(
         shape=H_csr.shape,
         copy=False,
     )
+    H_p.sum_duplicates()
     H_p.sort_indices()
 
     indptr = H_p.indptr
@@ -3590,7 +3605,10 @@ def _estimate_leverage_hybrid_superlu(
                 _gam_cand = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
                 r_diag_c = 1.0 / np.maximum(w_pos, 1e-12)
                 omega_pos_c = np.maximum(r_diag_c - est_lev, 0.0)
-                approx_omega = np.maximum((1.0 - _gam_cand) * omega_pos_c + _gam_cand * r_diag_c, 1e-12)
+                approx_omega = np.maximum(
+                    (1.0 - _gam_cand) * omega_pos_c + _gam_cand * r_diag_c,
+                    np.maximum(1e-30, 1e-12 * r_diag_c),
+                )
                 approx_norm = np.where(real_active, np.abs(res_arr) / np.sqrt(approx_omega), 0.0)
                 c1 = np.flatnonzero(approx_norm > 1.8)
                 if c1.size > 256:
@@ -5078,7 +5096,11 @@ def unmask_pseudo_paired_gross_errors(
     unmasked_rows = np.asarray(sorted(row_unmask_score.keys()), dtype=np.intp)
     critical_mask[unmasked_rows] = False
     gamma_u = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
-    reg_om_u = np.maximum((1.0 - gamma_u) * np.maximum(raw_omega[unmasked_rows], 0.0) + gamma_u * R_diag[unmasked_rows], 1e-12)
+    r_diag_u = R_diag[unmasked_rows]
+    reg_om_u = np.maximum(
+        (1.0 - gamma_u) * np.maximum(raw_omega[unmasked_rows], 0.0) + gamma_u * r_diag_u,
+        np.maximum(1e-30, 1e-12 * r_diag_u),
+    )
     reg_norm_u = abs_res[unmasked_rows] / np.sqrt(reg_om_u)
     prior_norm = np.asarray([row_unmask_score[int(r)] for r in unmasked_rows.tolist()], dtype=np.float64)
     # 以平滑收缩正则化残差与物理先验标定创新度的较大值恢复被伪量测掩蔽的真实强粗差显著性
@@ -6282,7 +6304,7 @@ def _strict_upper_bound_bad_data_cert(
     abs_r = np.abs(res)
     R_diag = 1.0 / np.maximum(w_arr, 1e-12)
     ub_floor_ratio = max(float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA), float(DEFAULT_CRITICAL_REDUNDANCY_RATIO))
-    ub = abs_r / np.sqrt(np.maximum(ub_floor_ratio * R_diag, 1e-12))
+    ub = abs_r / np.sqrt(np.maximum(ub_floor_ratio * R_diag, np.maximum(1e-30, 1e-12 * R_diag)))
     possible_rows = np.flatnonzero(active_w & (ub > (eff_row_thr if eff_row_thr is not None else thr)))
     if possible_rows.size == 0:
         ub_out = np.where(active_w, ub, 0.0)
@@ -6619,6 +6641,8 @@ def screen_bad_data_after_removal(
             cand_rows = np.union1d(cand_rows, top_rows)
     if moved_rows.size > 0:
         cand_rows = np.union1d(cand_rows, moved_rows)
+    if cand_rows.size == 0:
+        return "need_full", prop_lev, None, None
     if cand_rows.size > eff_max_candidates:
         lb_hit = _try_lower_bound_screen()
         if lb_hit is not None:
@@ -7035,8 +7059,28 @@ def screen_initial_bad_data_fast(
     hit_row_parts: List[np.ndarray] = []
     hit_norm_parts: List[np.ndarray] = []
     if direct_rows_list:
-        hit_row_parts.append(np.asarray(direct_rows_list, dtype=np.intp))
-        hit_norm_parts.append(np.asarray(direct_norms_list, dtype=np.float64))
+        dir_arr = np.asarray(direct_rows_list, dtype=np.intp)
+        if dir_arr.size == 1 and cur_cholmod_factor is not None:
+            # 单条直通强峰须经单次回代核验临界量测保护，避免孤立临界量测在未收敛态被误判直通
+            dir_lev = exact_leverage_for_candidate_rows(cur_H, dir_arr, cur_cholmod_factor)
+            if dir_lev is not None and dir_lev.size == 1:
+                dir_pseudo = None if cur_is_pseudo is None else np.asarray(cur_is_pseudo, dtype=bool)[dir_arr]
+                dir_norm, _ = compute_normalized_residuals_for_bad_data(
+                    res[dir_arr],
+                    w_arr[dir_arr],
+                    dir_lev,
+                    is_pseudo=dir_pseudo,
+                )
+                dir_gate = float(eff_row_thr[dir_arr[0]]) if eff_row_thr is not None else thr
+                if float(dir_norm[0]) > dir_gate:
+                    hit_row_parts.append(dir_arr)
+                    hit_norm_parts.append(dir_norm)
+            else:
+                hit_row_parts.append(dir_arr)
+                hit_norm_parts.append(np.asarray(direct_norms_list, dtype=np.float64))
+        else:
+            hit_row_parts.append(dir_arr)
+            hit_norm_parts.append(np.asarray(direct_norms_list, dtype=np.float64))
 
     if verify_rows.size > 0:
         exact_lev = exact_leverage_for_candidate_rows(cur_H, verify_rows, cur_cholmod_factor)
@@ -7126,17 +7170,24 @@ def observability_rank_details(
         diag_values = gram.diagonal()
     else:
         diag_values = np.diag(gram) if gram.size else np.array([], dtype=np.float64)
-    scale = float(np.sqrt(np.max(diag_values))) if diag_values.size else 1.0
+    if diag_values.size:
+        max_diag = float(np.max(diag_values))
+        scale = float(np.sqrt(max(max_diag, 0.0))) if np.isfinite(max_diag) else 1.0
+    else:
+        scale = 1.0
     tol = max(H.shape) * np.finfo(float).eps * max(scale, 1.0)
     tol_sq = max(tol * tol, 1e-24)
-    has_zero_diag = bool(diag_values.size and np.any(diag_values <= tol_sq))
+    has_zero_diag = bool(diag_values.size and np.any((~np.isfinite(diag_values)) | (diag_values <= tol_sq)))
     if full_column_rank_possible and not has_zero_diag and normal_factor_diag is not None:
         diag = np.asarray(normal_factor_diag, dtype=np.float64)
         if diag.size == state_count and float(np.min(diag)) > tol:
             return state_count, 0, np.array([], dtype=np.float64), weak_states
     elif full_column_rank_possible and not has_zero_diag and is_sparse_matrix(gram) and CHOLMOD_CHOLESKY is not None:
         try:
-            chol_fac = CHOLMOD_CHOLESKY(gram.tocsc())
+            gram_chol = gram.tocsc()
+            if _is_strictly_lower_csc(gram_chol):
+                gram_chol = full_normal_equation_from_lower(gram_chol).tocsc()
+            chol_fac = CHOLMOD_CHOLESKY(gram_chol)
             d_fn = getattr(chol_fac, "D", None)
             if callable(d_fn):
                 d_vals = np.asarray(d_fn(), dtype=np.float64)
@@ -8389,15 +8440,8 @@ def run_huber_irls_warmup(
                     allow_slow_fallback=allow_slow,
                 )
             else:
-                if try_lam > 0.0:
-                    if is_sparse_matrix(gain):
-                        g_solve = gain + SP_EYE(gain.shape[0], format="csc", dtype=np.float64) * try_lam
-                    else:
-                        g_solve = np.array(gain, dtype=np.float64, copy=True)
-                        g_solve[np.diag_indices_from(g_solve)] += try_lam
-                else:
-                    g_solve = gain
-                dx, _ = normal_solver.solve(g_solve, rhs, return_factor_diag=False)
+                # 通过 normal_solver.solve(..., damping=try_lam) 传递阻尼，保留异构权重列均衡与统一退避逻辑
+                dx, _ = normal_solver.solve(gain, rhs, return_factor_diag=False, damping=try_lam)
             if dx.size == 0 or not np.all(np.isfinite(dx)):
                 try_lam = max(try_lam * 10.0, 1e-3)
                 if try_lam > 1e5:
@@ -8743,7 +8787,6 @@ def filter_batch_preserving_structural_rank(
     indices = H_csr.indices
     dead_col = np.zeros(n_cols, dtype=bool)
     must_keep_locals: set = set()
-    must_keep_row_to_col: Dict[int, int] = {}
 
     # 逆优先级增广：优先征用尾部低显著度候选填补满秩基，最大限度放行前部高显著度真坏数据
     for local_i, r_start in reversed(valid_cand_entries):
@@ -8781,8 +8824,6 @@ def filter_batch_preserving_structural_rank(
                 p_row = col_parent_row[cur_c]
                 prev_m_row = int(col_to_row[cur_c])
                 col_to_row[cur_c] = p_row
-                if p_row in must_keep_row_to_col or p_row == r_start:
-                    must_keep_row_to_col[p_row] = cur_c
                 if p_row == r_start:
                     break
                 cur_c = row_entry_col[p_row]
@@ -9387,7 +9428,13 @@ def solve_box_pinned_normal_equations(
         E_pin = SP_CSC_MATRIX((e_data, e_rows, e_cols), shape=(n_state, k))
         A_pin = SP_HSTACK([A_zero, E_pin], format="csc")
 
-        pin_key = (tuple(int(c) for c in pinned_cols.tolist()), A_csc.shape, int(A_csc.nnz))
+        pin_key = (
+            tuple(int(c) for c in pinned_cols.tolist()),
+            A_csc.shape,
+            int(A_csc.nnz),
+            hash(A_csc.indptr.tobytes()),
+            hash(A_csc.indices.tobytes()),
+        )
         pin_solver = None
         own_pin_solver = False
         if solver_cache is not None:
@@ -10261,7 +10308,7 @@ def run_equilibrated_alm_manifold_projection(
                     ed_v = diag_sub[eq_dir_sub & (diag_sub > 1.0e-12)]
                     if ed_v.size > 0:
                         d_fl_sub = max(d_fl_sub, 1.0e-10 * float(np.median(ed_v)))
-                z_sub = diag_sub <= 1.0e-12
+                z_sub = (~np.isfinite(diag_sub)) | (diag_sub <= 1.0e-12)
                 if eq_dir_sub is not None:
                     z_sub |= (~eq_dir_sub) & (diag_sub <= d_fl_sub)
                 if np.any(z_sub):
@@ -10348,7 +10395,7 @@ def run_equilibrated_alm_manifold_projection(
             eq_d_vals = diag_pu[eq_direct_col_mask & (diag_pu > 1.0e-12)]
             if eq_d_vals.size > 0:
                 diag_floor = max(diag_floor, 1.0e-10 * float(np.median(eq_d_vals)))
-        zero_col = diag_pu <= 1.0e-12
+        zero_col = (~np.isfinite(diag_pu)) | (diag_pu <= 1.0e-12)
         # 非直接等式列若刚度相对主干等式列退化超过 10^10 倍（如盲区零压差孤点），予以冻结防 col_scale 奇异放大
         if eq_direct_col_mask is not None:
             zero_col |= (~eq_direct_col_mask) & (diag_pu <= diag_floor)
@@ -10639,6 +10686,7 @@ def run_equilibrated_alm_manifold_projection(
                                     or (h_d_obj <= delta_tol and h_eq_inf < cand_eq_inf * 0.85)
                                 ):
                                     cand_x, cand_ze, cand_res, d_obj, cand_eq_inf = hx, h_ze, h_res, h_d_obj, h_eq_inf
+                                    step_a = step_a * half_f
                                 else:
                                     break
                         x_cur = cand_x

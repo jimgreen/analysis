@@ -14,9 +14,11 @@ import warnings
 import numpy as np
 
 from model.meas_model import (
+    DEVICE_TYPE_CODES,
     DEVICE_TYPE_NAMES,
     MEAS_STATUS_PSEUDO,
     MEAS_TYPE_NAMES,
+    MEAS_TYPE_V,
     BadDataItem,
     EstimateResult,
     Measurement,
@@ -26,6 +28,7 @@ from model.meas_model import (
     ObservabilityResult,
     measurement_from_table_row,
     measurement_table_bad_data_protected_mask,
+    measurement_table_from_measurements,
     measurement_table_status_code,
     populate_bad_data_device_names,
 )
@@ -979,8 +982,9 @@ class BaseElectricStateEstimator:
             cached_bad = getattr(self, "_last_bad_data_cache", None)
             if (
                 isinstance(cached_bad, tuple)
-                and len(cached_bad) == 4
+                and len(cached_bad) >= 4
                 and cached_bad[0] == id(result)
+                and (len(cached_bad) < 5 or cached_bad[4] is result)
                 and float(cached_bad[1]) == float(threshold)
             ):
                 bad_items, normalized = list(cached_bad[2]), cached_bad[3]
@@ -1006,6 +1010,168 @@ class BaseElectricStateEstimator:
         self._last_estimate_linear_factor = None
         self._last_factor_snapshot = None
         self._last_leverage_cache = None
+
+    _node_id_lookup_attr_pair: Tuple[str, str] = ("_node_idx_lookup_ids", "_node_idx_lookup_pos")
+    _rank_restoring_node_device_type: int = -1
+    _rank_restoring_ignored_meas_type: Optional[int] = None
+
+    def _real_voltage_observed_solver_pos_mask(self) -> np.ndarray:
+        """返回被真实电压量测直接或经零阻抗连通分量覆盖的求解器节点位置掩码（AC / DC 共享）。"""
+        observed_pos_mask = getattr(self, "_real_voltage_observation_pos_mask_cache", None)
+        n_nodes = int(getattr(self, "n_nodes", 0))
+        cache_key = (
+            id(observed_pos_mask),
+            n_nodes,
+            id(getattr(self, "zero_tie_component_by_pos", None)),
+            id(getattr(self, "zero_tie_component_offsets", None)),
+        )
+        cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == cache_key:
+            return cache[1]
+        if isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == n_nodes:
+            covered_voltage_pos = np.asarray(observed_pos_mask, dtype=bool).copy()
+        else:
+            observed_voltage = self._real_voltage_observation_nodes()
+            covered_voltage_pos = np.zeros(n_nodes, dtype=bool)
+            if observed_voltage:
+                observed_node_idx = np.fromiter(
+                    (int(node_idx) for node_idx in observed_voltage.keys()),
+                    dtype=np.int64,
+                    count=len(observed_voltage),
+                )
+                ids_attr, pos_attr = self._node_id_lookup_attr_pair
+                lookup_ids = np.asarray(getattr(self, ids_attr, ()), dtype=np.int64)
+                lookup_pos = np.asarray(getattr(self, pos_attr, ()), dtype=np.int64)
+                if lookup_ids.size and lookup_pos.size:
+                    pos = np.searchsorted(lookup_ids, observed_node_idx)
+                    in_range = pos < lookup_ids.size
+                    if np.any(in_range):
+                        idx = np.flatnonzero(in_range)
+                        matched = lookup_ids[pos[idx].astype(np.intp, copy=False)] == observed_node_idx[idx]
+                        if np.any(matched):
+                            solver_pos = lookup_pos[pos[idx[matched]].astype(np.intp, copy=False)]
+                            valid_solver = (solver_pos >= 0) & (solver_pos < covered_voltage_pos.size)
+                            if np.any(valid_solver):
+                                covered_voltage_pos[solver_pos[valid_solver].astype(np.intp, copy=False)] = True
+        if not np.any(covered_voltage_pos):
+            self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
+            return covered_voltage_pos
+        component_by_pos = getattr(self, "zero_tie_component_by_pos", None)
+        component_offsets = getattr(self, "zero_tie_component_offsets", None)
+        if component_by_pos is not None and component_offsets is not None and covered_voltage_pos.size:
+            component_by_pos = np.asarray(component_by_pos, dtype=np.int64)
+            component_count = max(0, int(np.asarray(component_offsets, dtype=np.int64).size) - 1)
+            valid_component = (
+                component_count > 0
+                and component_by_pos.size == covered_voltage_pos.size
+                and np.all((component_by_pos >= 0) & (component_by_pos < component_count))
+            )
+            if valid_component:
+                component_observed = np.zeros(component_count, dtype=bool)
+                observed_pos = np.flatnonzero(covered_voltage_pos).astype(np.int64, copy=False)
+                if observed_pos.size:
+                    component_observed[component_by_pos[observed_pos.astype(np.intp, copy=False)].astype(np.intp, copy=False)] = True
+                    covered_voltage_pos = component_observed[component_by_pos.astype(np.intp, copy=False)]
+        self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
+        return covered_voltage_pos
+
+    def _rank_restoring_candidate_measurements(self) -> MeasurementTableView:
+        """从无效真实设备量测中构造低权重补秩候选伪量测（排除节点电压与忽略相角，AC / DC 共享）。"""
+        table = getattr(self.measurements, "table", None)
+        if table is None or int(table.idx.size) != len(self.measurements):
+            table = measurement_table_from_measurements(self.measurements, device_type_codes=DEVICE_TYPE_CODES)
+        device_type_code = np.asarray(table.device_type_code, dtype=np.int16)
+        ensure_mt = getattr(self, "_ensure_table_meas_type_codes", None)
+        if callable(ensure_mt):
+            meas_type_code = ensure_mt(table)
+        else:
+            meas_type_code = getattr(table, "meas_type_code", None)
+            if meas_type_code is None or np.asarray(meas_type_code).size != int(table.idx.size):
+                warnings.warn(
+                    f"{self._estimator_label} rank-restoring candidates require meas_type_code; string fallback is disabled.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                meas_type_code = np.zeros(int(table.idx.size), dtype=np.int16)
+                table.meas_type_code = meas_type_code
+            else:
+                meas_type_code = np.asarray(meas_type_code, dtype=np.int16)
+
+        def _empty_view() -> MeasurementTableView:
+            empty_tbl = self._pseudo_measurement_table((), (), (), (), (), self.pseudo_measurement_weight_pq)
+            return MeasurementTableView(empty_tbl, normalized=True)
+
+        device_pos = getattr(table, "device_pos", None)
+        if device_pos is None or np.asarray(device_pos).size != int(table.idx.size):
+            warnings.warn(
+                f"{self._estimator_label} rank-restoring candidates require measurement device_pos; "
+                "name-based index rebuild is disabled.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return _empty_view()
+        device_pos = np.asarray(device_pos, dtype=np.int64)
+        existing_key_array = self._active_measurement_key_array_ref()
+        next_idx = self._next_measurement_idx()
+        invalid_rows = np.flatnonzero(
+            (~np.asarray(table.valid, dtype=bool))
+            & (np.asarray(table.weight, dtype=np.float64) > 0.0)
+        )
+        if invalid_rows.size == 0:
+            return _empty_view()
+        available, scale, _from_pos, _to_pos = self._measurement_scale_for_codes(
+            device_type_code[invalid_rows],
+            device_pos[invalid_rows],
+            meas_type_code[invalid_rows],
+        )
+        candidate_mask = (device_pos[invalid_rows] >= 0) & np.asarray(available, dtype=bool)
+        if self._rank_restoring_ignored_meas_type is not None:
+            candidate_mask &= meas_type_code[invalid_rows] != int(self._rank_restoring_ignored_meas_type)
+        if self._rank_restoring_node_device_type >= 0:
+            candidate_mask &= ~(
+                (device_type_code[invalid_rows] == int(self._rank_restoring_node_device_type))
+                & (meas_type_code[invalid_rows] == MEAS_TYPE_V)
+            )
+        candidate_rows = invalid_rows[candidate_mask]
+        if candidate_rows.size == 0:
+            return _empty_view()
+        keys = self._active_measurement_key_array(
+            device_type_code[candidate_rows].astype(np.int64, copy=False),
+            device_pos[candidate_rows].astype(np.int64, copy=False),
+            meas_type_code[candidate_rows].astype(np.int64, copy=False),
+        )
+        keep = np.ones(candidate_rows.size, dtype=bool)
+        if existing_key_array.size:
+            keep &= ~self._active_measurement_key_membership(keys)
+        if keys.size:
+            _unique_keys, first_pos = np.unique(keys, return_index=True)
+            first_mask = np.zeros(keys.size, dtype=bool)
+            first_mask[first_pos.astype(np.intp, copy=False)] = True
+            keep &= first_mask
+        rows = candidate_rows[keep].astype(np.int64, copy=False)
+        if rows.size == 0:
+            return _empty_view()
+        scale_rows = scale[candidate_mask][keep]
+        values = np.divide(
+            np.asarray(table.value, dtype=np.float64)[rows],
+            scale_rows,
+            out=np.zeros(rows.size, dtype=np.float64),
+            where=np.abs(scale_rows) > 1e-12,
+        )
+        empty_obj = np.asarray([], dtype=object)
+        candidate_table = self._pseudo_measurement_table(
+            empty_obj,
+            empty_obj,
+            empty_obj,
+            empty_obj,
+            values,
+            self.pseudo_measurement_weight_pq,
+            idx_start=next_idx,
+            device_type_codes=device_type_code[rows],
+            meas_type_codes=meas_type_code[rows],
+            device_positions=device_pos[rows],
+        )
+        return MeasurementTableView(candidate_table, normalized=True)
 
     def run(
         self,

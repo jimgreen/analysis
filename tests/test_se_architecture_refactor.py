@@ -3037,6 +3037,7 @@ def test_r6b_wls_empty_dx_guard_and_seresult_summary_no_double_deduct():
         EstimateResult,
         Measurement,
         MeasurementTable,
+        MeasurementTableView,
         ObservabilityResult,
     )
     from scipy.sparse import csc_matrix
@@ -3379,6 +3380,213 @@ def test_phase_r7_p0_p1_and_consolidation_regressions() -> None:
         assert "check_electric_removal_singularity(" in src_bdr
         assert "snapshot_electric_bdr_runtime(" in src_bdr
         assert "restore_electric_bdr_runtime(" in src_bdr
+
+
+def test_phase_r8_p0_p1_fixes_and_consolidation_regressions():
+    """R8-A/B/C 综合回归单测：阻尼因子隔离、超高权方差地板、空候选防崩、顺流淹没守恒、原生回退、热网温标、结果一致性与电侧基类收口。"""
+    import inspect
+    from types import SimpleNamespace
+    from scipy.sparse import csc_matrix, csr_matrix
+    from model.meas_model import (
+        MEAS_STATUS_INVALID,
+        MEAS_STATUS_NORMAL,
+        BadDataItem,
+        EstimateResult,
+        MeasurementTable,
+        MeasurementTableView,
+        ObservabilityResult,
+    )
+    from secore import (
+        ac_se,
+        dc_se,
+        fluid_se,
+        meas_prefilter,
+        native_kernels,
+        se_array_plan,
+        se_bdr_engine,
+        se_electric_base,
+        se_math,
+        se_result,
+    )
+
+    # 1) R8-A P0-M1: CholmodAAtNormalEquationSolver 阻尼态因子不得伪装为无阻尼精确因子
+    aat = se_math.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+    A_sp = csc_matrix(np.eye(4, dtype=np.float64) * 2.0)
+    sol_d, _ = aat.solve(A_sp, np.ones(4, dtype=np.float64), damping=0.5, auto_scale=False)
+    assert np.all(np.isfinite(sol_d))
+    assert aat._last_factor_damped is True
+    assert aat.last_cholmod_factor is None
+    assert aat.last_linear_factor is None
+    assert aat.solve_with_cached_factor(np.ones(4, dtype=np.float64)) is None
+    sol_u, _ = aat.solve(A_sp, np.ones(4, dtype=np.float64), damping=0.0, auto_scale=False)
+    assert np.allclose(sol_u, 0.25, atol=1e-10)
+    assert aat._last_factor_damped is False
+
+    # 2) R8-A P0-M2: native_kernels assemble_aat_upper_csr_cached 返回 False (pattern_miss) 必须返回 None，严禁跌落旧核
+    old_called = {"flag": False}
+    fake_mod = SimpleNamespace(
+        assemble_aat_upper_csr_cached=lambda *args: False,
+        assemble_aat_upper_csr=lambda *args: (old_called.__setitem__("flag", True) or True),
+    )
+    orig_mod = native_kernels._NATIVE_MOD
+    orig_avail = native_kernels.is_native_kernels_available
+    try:
+        native_kernels._NATIVE_MOD = fake_mod
+        native_kernels.is_native_kernels_available = lambda: True
+        ia = np.array([0, 1, 2, 3, 4], dtype=np.int32)
+        ja = np.array([0, 1, 2, 3], dtype=np.int32)
+        tmap = (
+            np.array([0, 1, 2, 3, 4], dtype=np.int64),
+            np.array([0, 1, 2, 3], dtype=np.int32),
+            np.array([0, 1, 2, 3], dtype=np.int64),
+            True,
+        )
+        out_native = native_kernels.assemble_aat_upper_csr_native(A_sp, ia, ja, transpose_map=tmap)
+        assert out_native is None
+        assert old_called["flag"] is False
+    finally:
+        native_kernels._NATIVE_MOD = orig_mod
+        native_kernels.is_native_kernels_available = orig_avail
+
+    # 3) R8-B P1: 超高权重 (w=1e14) 下 _strict_upper_bound_bad_data_cert 使用无量纲地板，不漏报强粗差
+    w_hi = np.array([1.0e14, 1.0, 1.0], dtype=np.float64)
+    r_hi = np.array([1.0e-5, 0.0, 0.0], dtype=np.float64)  # sqrt(w)*|r| = 100 sigma!
+    H_hi = csr_matrix(np.eye(3, dtype=np.float64))
+    status_ub, _rows_ub, _scores_ub = se_math._strict_upper_bound_bad_data_cert(
+        r_hi,
+        H_hi,
+        w_hi,
+        None,
+        None,
+        3.0,
+    )
+    assert status_ub != "fast_clean"
+
+    # 4) R8-B P1: observability_rank_details 全负对角阵不传播 NaN，正确判缺秩
+    G_neg = csc_matrix(-np.eye(3, dtype=np.float64))
+    rk_neg, def_neg, _, _ = se_math.observability_rank_details(H_hi, 3, normal_matrix=G_neg)
+    assert np.isfinite(rk_neg) and def_neg >= 0
+
+    # 5) R8-B P1: _filter_advective_downstream_swamping 不得将下游独立 500x 巨型粗差误豁免
+    fake_net = SimpleNamespace(
+        steam=True,
+        thermal=False,
+        nodes=[object(), object(), object()],
+        edge_i=np.array([0, 1], dtype=np.int64),
+        edge_j=np.array([1, 2], dtype=np.int64),
+        source_node_pos=np.array([0], dtype=np.int64),
+    )
+    fake_fse = object.__new__(fluid_se.FluidStateEstimator)
+    fake_fse.network = fake_net
+    fake_fse.state_count = 6
+    fake_fse.base_enthalpy = 3
+    fake_fse.base_supply_temperature = 3
+    fake_fse._flow_state_arrays = lambda xv, need_derivative=False: (
+        np.ones(3, dtype=np.float64),
+        np.array([10.0, 10.0], dtype=np.float64),
+        None,
+    )
+    # 节点 1（上游）残差 +1.0 (ratio=10)，节点 2（下游）独立巨型粗差 +500.0 (ratio=9)
+    H_adv = csr_matrix(
+        (
+            np.array([1.0, 1.0], dtype=np.float64),
+            np.array([4, 5], dtype=np.int32),
+            np.array([0, 1, 2], dtype=np.int32),
+        ),
+        shape=(2, 6),
+    )
+    kept_adv = fake_fse._filter_advective_downstream_swamping(
+        cand_rows=[0, 1],
+        cand_ratios=[10.0, 9.0],
+        H_csr=H_adv,
+        x_sub=np.ones(6, dtype=np.float64),
+        residual=np.array([1.0, 500.0], dtype=np.float64),
+    )
+    assert kept_adv == [0, 1]
+
+    # 6) R8-B P1: append_active_measurement_view 过滤 +inf 权重
+    base_tbl = MeasurementTable(
+        idx=np.array([1], dtype=np.int64),
+        name=np.array(["m1"], dtype=object),
+        device_type=np.array(["ACNode"], dtype=object),
+        device_name=np.array(["B1"], dtype=object),
+        meas_type=np.array(["V"], dtype=object),
+        weight=np.array([100.0], dtype=np.float64),
+        valid=np.array([True], dtype=bool),
+        value=np.array([1.0], dtype=np.float64),
+        device_type_code=np.array([1], dtype=np.int16),
+        angle_mask=np.array([False], dtype=bool),
+        status_code=np.array([MEAS_STATUS_NORMAL], dtype=np.int8),
+    )
+    view0 = se_array_plan.build_active_measurement_view(MeasurementTableView(base_tbl, normalized=True))
+    add_tbl = MeasurementTable(
+        idx=np.array([2, 3], dtype=np.int64),
+        name=np.array(["m2", "m3"], dtype=object),
+        device_type=np.array(["ACNode", "ACNode"], dtype=object),
+        device_name=np.array(["B2", "B3"], dtype=object),
+        meas_type=np.array(["V", "V"], dtype=object),
+        weight=np.array([np.inf, 50.0], dtype=np.float64),
+        valid=np.array([True, True], dtype=bool),
+        value=np.array([1.0, 1.0], dtype=np.float64),
+        device_type_code=np.array([1, 1], dtype=np.int16),
+        angle_mask=np.array([False, False], dtype=bool),
+        status_code=np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int8),
+    )
+    view1 = se_array_plan.append_active_measurement_view(view0, MeasurementTableView(add_tbl, normalized=True))
+    assert np.all(np.isfinite(view1.weight)) and view1.table.idx.tolist() == [1, 3]
+
+    # 7) R8-B P1: se_result 缺失 device_type_code 防越界、非 NORMAL 状态不误标 zero weight、bad_data_count 与表长对齐
+    t_empty_dt = MeasurementTable(
+        idx=np.array([1, 2], dtype=np.int64),
+        name=np.array(["m1", "m2"], dtype=object),
+        device_type=np.array([], dtype=object),
+        device_name=np.array(["n1", "n2"], dtype=object),
+        meas_type=np.array(["V", "V"], dtype=object),
+        weight=np.array([10.0, 10.0], dtype=np.float64),
+        valid=np.array([True, True], dtype=bool),
+        value=np.array([1.0, 1.0], dtype=np.float64),
+        device_type_code=np.array([], dtype=np.int16),
+        angle_mask=np.array([False, False], dtype=bool),
+        status_code=np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_INVALID], dtype=np.int8),
+    )
+    row_safe = se_result.SEResult.MeasurementRow.from_table_row(t_empty_dt, 0)
+    assert row_safe.device_type == ""
+    pf_rs = se_result._resolve_table_prefilter_reasons(t_empty_dt, np.array([1], dtype=np.intp))
+    assert pf_rs == ["invalid"]
+    rows_short_r = se_result._measurement_rows_from_table(
+        t_empty_dt, np.array([0, 1], dtype=np.intp), reasons=["only_one"]
+    )
+    assert len(rows_short_r) == 2 and rows_short_r[0].reason == "only_one" and rows_short_r[1].reason == ""
+    res_bad = EstimateResult(
+        converged=True,
+        iterations=1,
+        objective=0.0,
+        max_correction=0.0,
+        residual_inf=0.0,
+        x=np.ones(2, dtype=np.float64),
+        z_est=np.ones(2, dtype=np.float64),
+        residual=np.zeros(2, dtype=np.float64),
+        H=None,
+        gain=None,
+        measurements=[],
+        observability=ObservabilityResult(True, 2, 2, 2, 0, np.ones(2), []),
+        measurement_table=base_tbl,
+    )
+    oob_bad = BadDataItem(measurement=None, residual=1.0, normalized_residual=5.0, estimated_value=0.0, measured_value=1.0, row_pos=999)
+    sr_bad = se_result.build_seresult_full_from_table(res_bad, bad_items=[oob_bad], normalized_residual=np.zeros(1))
+    assert sr_bad.statistics.bad_data_count == len(sr_bad.bad_data) == 0
+
+    # 8) R8-C: AC/DC 收口继承 BaseElectricStateEstimator._real_voltage_observed_solver_pos_mask 与 _rank_restoring_candidate_measurements
+    assert ac_se.ACStateEstimator._real_voltage_observed_solver_pos_mask is se_electric_base.BaseElectricStateEstimator._real_voltage_observed_solver_pos_mask
+    assert dc_se.DCStateEstimator._real_voltage_observed_solver_pos_mask is se_electric_base.BaseElectricStateEstimator._real_voltage_observed_solver_pos_mask
+    assert ac_se.ACStateEstimator._rank_restoring_candidate_measurements is se_electric_base.BaseElectricStateEstimator._rank_restoring_candidate_measurements
+    assert dc_se.DCStateEstimator._rank_restoring_candidate_measurements is se_electric_base.BaseElectricStateEstimator._rank_restoring_candidate_measurements
+    # 确认终末下三角补齐与掩码防错位修复存在于 AC/DC estimate 源码中
+    for est_fn in (ac_se.ACStateEstimator.estimate, dc_se.DCStateEstimator.estimate):
+        src_est = inspect.getsource(est_fn)
+        assert "assume_fixed_weights=active_measurement_run and not weight_masked" in src_est
+        assert "if final_diagnostics and lower_normal_plan is not None and gain is not None:" in src_est
+
 
 
 

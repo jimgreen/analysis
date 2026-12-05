@@ -661,12 +661,14 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                 )
         attach_multi_energy_context(self.network, self.multi_energy)
         if rows_kind in ("ac", "dc"):
-            base = self.network.ppc["base"]
-            self.network.p_base = float(base["p_base"])
-            self.network.u_scale = float(base["u_scale"])
-            self.network.p_scale = float(base["p_scale"])
-            self.network.i_scale = float(base["i_scale"])
-            self.network.p_base_kW = float(base["p_base_kW"])
+            net_ppc = getattr(self.network, "ppc", None)
+            base = net_ppc.get("base") if isinstance(net_ppc, dict) else None
+            if isinstance(base, dict):
+                self.network.p_base = float(base["p_base"])
+                self.network.u_scale = float(base["u_scale"])
+                self.network.p_scale = float(base["p_scale"])
+                self.network.i_scale = float(base["i_scale"])
+                self.network.p_base_kW = float(base["p_base_kW"])
         self._record_profile_time("init.load_network", time.perf_counter() - stage_start)
         self.p_base = float(getattr(self.network, "p_base", 1.0))
         self.p_base_kW = float(getattr(self.network, "p_base_kW", self.p_base))
@@ -696,6 +698,8 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             self._ac_sub_estimator = None
             self._dc_sub_estimator = None
             self._delegate_estimator = None
+            if not hasattr(self, "dcac_converters"):
+                self.dcac_converters = ()
             self._prepared = not self._prepare_defer_finalize
             self._defer_prepare_finalize_pending = self._prepare_defer_finalize
             self._record_profile_time("init.total", time.perf_counter() - profile_start)

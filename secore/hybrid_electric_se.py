@@ -134,7 +134,6 @@ from model.meas_model import (
     mark_measurement_pseudo,
     measurement_from_table_row,
     populate_bad_data_device_names,
-    measurement_table_bad_data_protected_mask,
     measurement_table_from_measurements,
     measurement_table_status_code,
     normalize_pseudo_measurement_arrays,
@@ -3569,6 +3568,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self._sub_jacobian_stamp_cache = {}
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_bad_data_cache = None
+        self._last_leverage_cache = None
         self._invalidate_real_voltage_seed_cache()
         self._rebuild_initial_state_cache()
 
@@ -3708,6 +3713,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self._sub_jacobian_stamp_cache = {}
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_bad_data_cache = None
+        self._last_leverage_cache = None
         if self._has_real_voltage_seed_measurement(appended_measurements):
             self._invalidate_real_voltage_seed_cache()
             self._invalidate_initial_state_cache()
@@ -6469,7 +6480,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         residual_inf = np.inf
         H = None
         gain = None
-        normal_factor_diag = None
         iteration = 0
         # Pre-allocate evaluation/residual buffers and reuse them across iterations
         # and line-search candidates. On acceptance we swap pointers so the accepted
@@ -6520,7 +6530,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             coarse_table = getattr(measurements, "table", None)
             if coarse_table is not None and int(coarse_table.idx.size) == n_meas:
                 coarse_non_pseudo_mask = (
-                    (~measurement_table_bad_data_protected_mask(coarse_table))
+                    (~self._bad_data_protected_mask(coarse_table))
                     & (weight > 0.0)
                 )
             else:
@@ -6587,7 +6597,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
                     hyb_tbl_init = self._measurement_table(measurements)
                     hyb_prot_init = (
-                        measurement_table_bad_data_protected_mask(hyb_tbl_init)
+                        self._bad_data_protected_mask(hyb_tbl_init)
                         if (hyb_tbl_init is not None and int(hyb_tbl_init.idx.size) == weight.size)
                         else (weight >= 1.0e8)
                     )
@@ -6726,7 +6736,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else bool(_allow_bdr_coarse_stop)
         )
         hyb_bdr_non_prot = (
-            ~measurement_table_bad_data_protected_mask(cur_hyb_tbl_nf)
+            ~self._bad_data_protected_mask(cur_hyb_tbl_nf)
             if (has_valid_hyb_tbl and (eff_bdr_coarse_stop or coarse_lb_sq is not None))
             else None
         )
@@ -8136,7 +8146,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 hyb_tbl_bdr = getattr(measurements, "table", None)
                 hyb_non_prot = None
                 if hyb_tbl_bdr is not None and int(hyb_tbl_bdr.idx.size) == n_meas:
-                    hyb_non_prot = ~measurement_table_bad_data_protected_mask(hyb_tbl_bdr)
+                    hyb_non_prot = ~self._bad_data_protected_mask(hyb_tbl_bdr)
                 if check_inexact_bdr_newton_stop(
                     iteration,
                     max_correction,
@@ -8707,7 +8717,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         dc_c_env = np.asarray(self.dc_voltage_state_col, dtype=np.intp)
                         bpos = dp_env[dc_br_rows]
                         ok_b = (bpos >= 0) & (bpos < inv_r_dc.size)
-                        if np.any(ok_b):
+                        if np.any(ok_b) and x_arr.size > 0:
                             dc_br_rows = dc_br_rows[ok_b]
                             bpos = bpos[ok_b]
                             mt_b = mt_env[dc_br_rows]
@@ -8895,11 +8905,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             cached_factor = None
             cached_lin_factor = None
         else:
-            jacobian_measurements = (
-                result.measurements
-                if len(result.measurements) == result.residual.size
-                else getattr(self, "active_measurements", result.measurements)
-            )
+            if len(result.measurements) == result.residual.size:
+                jacobian_measurements = result.measurements
+            elif measurement_table is not None and int(measurement_table.idx.size) == result.residual.size:
+                jacobian_measurements = MeasurementTableView(measurement_table, normalized=True)
+            else:
+                jacobian_measurements = getattr(self, "active_measurements", result.measurements)
             H = self.jacobian_sparse(result.x, jacobian_measurements)
             cached_factor = None
             cached_lin_factor = None
@@ -9183,8 +9194,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else (result.z_est + result.residual if (result.z_est is not None and result.residual is not None) else None)
         )
         jac_row_norms_id: Optional[np.ndarray] = None
-        if result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == normalized.size:
-            H_id_me = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
+        if H is not None and is_sparse_matrix(H) and int(H.shape[0]) == normalized.size:
+            H_id_me = H if getattr(H, "format", None) == "csr" else H.tocsr()
             if H_id_me.nnz > 0:
                 sc_id_me = getattr(result, "_state_base_scales", None)
                 if sc_id_me is not None and np.asarray(sc_id_me).size == int(H_id_me.shape[1]):
@@ -9224,7 +9235,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             measurement_table,
             group_ids=me_group_ids,
             is_multi_energy_result=is_multi_energy_result,
-            H=result.H,
+            H=H,
             state_x=result.x,
             residual=result.residual,
             normalized=normalized,
@@ -9448,6 +9459,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             sides=("ac", "dc", "hybrid"),
         )
         self.active_measurements = normalized
+        self.active_measurement_table = table
+        self.active_measurement_rows = np.empty(0, dtype=np.int64)
         self.ac_meas_rows = partitions.rows["ac"].astype(np.int32, copy=False)
         self.dc_meas_rows = partitions.rows["dc"].astype(np.int32, copy=False)
         self.hybrid_meas_rows = partitions.rows["hybrid"].astype(np.int32, copy=False)
@@ -9492,6 +9505,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self._sub_jacobian_stamp_cache = {}
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
         self._last_estimate_cholmod_factor = None
         self._last_estimate_linear_factor = None
         self._last_factor_snapshot = None

@@ -116,7 +116,6 @@ from model.meas_model import (
     enrich_observability_transparency,
     measurement_from_table_row,
     populate_bad_data_device_names,
-    measurement_table_bad_data_protected_mask,
     measurement_table_from_measurements,
     measurement_table_status_code,
     normalize_pseudo_measurement_arrays,
@@ -260,25 +259,8 @@ _VOLTAGE_MEASUREMENT_TYPES = frozenset(
         MEAS_TYPE_V_LOAD,
     )
 )
-_PSEUDO_DEVICE_SUMMARY_TYPES = frozenset(
-    (
-        DEVICE_TYPE_ACGenerator,
-        DEVICE_TYPE_ACLoad,
-    )
-)
-_PSEUDO_MEASUREMENT_SUMMARY_TYPES = {
-    DEVICE_TYPE_ACGenerator: frozenset((MEAS_TYPE_P_GEN, MEAS_TYPE_Q_GEN)),
-    DEVICE_TYPE_ACLoad: frozenset((MEAS_TYPE_P_LOAD, MEAS_TYPE_Q_LOAD)),
-    DEVICE_TYPE_ACZeroBranch: frozenset(
-        (MEAS_TYPE_P_FROM, MEAS_TYPE_Q_FROM, MEAS_TYPE_V_FROM, MEAS_TYPE_I_FROM)
-    ),
-    DEVICE_TYPE_ACBreak: frozenset(
-        (MEAS_TYPE_P_FROM, MEAS_TYPE_Q_FROM, MEAS_TYPE_V_FROM, MEAS_TYPE_I_FROM)
-    ),
-}
 
 _MAX_MEAS_TYPE_CODE = max(MEAS_TYPE_CODES.values())
-_TERMINAL_POWER_MEASUREMENT_TYPE_CODES = np.asarray(tuple(_TERMINAL_POWER_MEASUREMENT_TYPES), dtype=np.int16)
 _VOLTAGE_MEASUREMENT_TYPE_CODES = np.asarray(tuple(_VOLTAGE_MEASUREMENT_TYPES), dtype=np.int16)
 
 
@@ -603,6 +585,9 @@ def _build_ac_se_ppc_namespace(ppc: Dict, source: Optional[Path] = None):
 
 class ACStateEstimator(BaseElectricStateEstimator):
     _estimator_label: str = "AC SE"
+    _node_id_lookup_attr_pair: Tuple[str, str] = ("_ac_node_id_lookup_ids", "_ac_node_id_lookup_pos")
+    _rank_restoring_node_device_type: int = DEVICE_TYPE_ACNode
+    _rank_restoring_ignored_meas_type: Optional[int] = MEAS_TYPE_AC_ANGLE_IGNORED
 
     def __init__(
         self,
@@ -1417,6 +1402,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._active_measurement_plan_tables_cache = plan_tables
         self.active_measurements = measurements
         self.active_measurement_table = common_table
+        self.active_measurement_rows = np.empty(0, dtype=np.int64)
         self.active_z = np.asarray(common_table.value, dtype=np.float64)
         self.active_weight = np.asarray(common_table.weight, dtype=np.float64)
         self.active_uniform_weight = self._uniform_weight(self.active_weight)
@@ -3214,7 +3200,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         flagged_unavailable = candidate_mask & unavailable_mask
         processable_mask = candidate_mask & (~unavailable_mask)
         if processable_mask.any():
-            value_array[processable_mask] = value_array[processable_mask] / scale_array[processable_mask]
+            safe_scale = np.where(np.abs(scale_array[processable_mask]) > 1e-12, scale_array[processable_mask], 1.0)
+            value_array[processable_mask] = value_array[processable_mask] / safe_scale
 
         dead_names_by_type = None
         dead_scales_by_type = None
@@ -3729,65 +3716,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if member_idx in observed:
                 return float(observed[member_idx])
         return None
-
-    def _real_voltage_observed_solver_pos_mask(self) -> np.ndarray:
-        """Return solver-node positions covered by real voltage measurements, including zero-tie peers."""
-        observed_pos_mask = getattr(self, "_real_voltage_observation_pos_mask_cache", None)
-        cache_key = (
-            id(observed_pos_mask),
-            int(getattr(self, "n_nodes", 0)),
-            id(getattr(self, "zero_tie_component_by_pos", None)),
-            id(getattr(self, "zero_tie_component_offsets", None)),
-        )
-        cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
-        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == cache_key:
-            return cache[1]
-        n_nodes = int(getattr(self, "n_nodes", 0))
-        if isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == n_nodes:
-            covered_voltage_pos = np.asarray(observed_pos_mask, dtype=bool).copy()
-        else:
-            observed_voltage = self._real_voltage_observation_nodes()
-            covered_voltage_pos = np.zeros(n_nodes, dtype=bool)
-            if observed_voltage:
-                observed_node_idx = np.fromiter(
-                    (int(node_idx) for node_idx in observed_voltage.keys()),
-                    dtype=np.int64,
-                    count=len(observed_voltage),
-                )
-                lookup_ids = np.asarray(getattr(self, "_ac_node_id_lookup_ids", ()), dtype=np.int64)
-                lookup_pos = np.asarray(getattr(self, "_ac_node_id_lookup_pos", ()), dtype=np.int64)
-                if lookup_ids.size and lookup_pos.size:
-                    pos = np.searchsorted(lookup_ids, observed_node_idx)
-                    in_range = pos < lookup_ids.size
-                    if np.any(in_range):
-                        idx = np.flatnonzero(in_range)
-                        matched = lookup_ids[pos[idx].astype(np.intp, copy=False)] == observed_node_idx[idx]
-                        if np.any(matched):
-                            solver_pos = lookup_pos[pos[idx[matched]].astype(np.intp, copy=False)]
-                            valid_solver = (solver_pos >= 0) & (solver_pos < covered_voltage_pos.size)
-                            if np.any(valid_solver):
-                                covered_voltage_pos[solver_pos[valid_solver].astype(np.intp, copy=False)] = True
-        if not np.any(covered_voltage_pos):
-            self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
-            return covered_voltage_pos
-        component_by_pos = getattr(self, "zero_tie_component_by_pos", None)
-        component_offsets = getattr(self, "zero_tie_component_offsets", None)
-        if component_by_pos is not None and component_offsets is not None and covered_voltage_pos.size:
-            component_by_pos = np.asarray(component_by_pos, dtype=np.int64)
-            component_count = max(0, int(np.asarray(component_offsets, dtype=np.int64).size) - 1)
-            valid_component = (
-                component_count > 0
-                and component_by_pos.size == covered_voltage_pos.size
-                and np.all((component_by_pos >= 0) & (component_by_pos < component_count))
-            )
-            if valid_component:
-                component_observed = np.zeros(component_count, dtype=bool)
-                observed_pos = np.flatnonzero(covered_voltage_pos).astype(np.int64, copy=False)
-                if observed_pos.size:
-                    component_observed[component_by_pos[observed_pos.astype(np.intp, copy=False)].astype(np.intp, copy=False)] = True
-                    covered_voltage_pos = component_observed[component_by_pos.astype(np.intp, copy=False)]
-        self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
-        return covered_voltage_pos
 
     def _voltage_measurement_node_pos_from_code(
         self,
@@ -5059,127 +4987,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             device_type_codes=candidate_rows.device_type_codes,
             meas_type_codes=candidate_rows.meas_type_codes,
             device_positions=candidate_rows.device_positions,
-        )
-        return MeasurementTableView(candidate_table, normalized=True)
-
-    def _rank_restoring_candidate_measurements(self) -> MeasurementTableView:
-        """Build low-weight candidates from invalid real device rows, excluding node V and angles."""
-        table = _measurement_table_from_measurements(self.measurements)
-        device_type_code = np.asarray(table.device_type_code, dtype=np.int16)
-        meas_type_code = getattr(table, "meas_type_code", None)
-        if meas_type_code is None or np.asarray(meas_type_code).size != int(table.idx.size):
-            warnings.warn(
-                "AC SE rank-restoring candidates require meas_type_code; string fallback is disabled.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            meas_type_code = np.zeros(int(table.idx.size), dtype=np.int16)
-            table.meas_type_code = meas_type_code
-        else:
-            meas_type_code = np.asarray(meas_type_code, dtype=np.int16)
-        device_pos = getattr(table, "device_pos", None)
-        if device_pos is None or np.asarray(device_pos).size != int(table.idx.size):
-            warnings.warn(
-                "AC SE rank-restoring candidates require measurement device_pos; "
-                "name-based index rebuild is disabled.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        else:
-            device_pos = np.asarray(device_pos, dtype=np.int64)
-        existing_key_array = self._active_measurement_key_array_ref()
-        next_idx = self._next_measurement_idx()
-        invalid_rows = np.flatnonzero(
-            (~np.asarray(table.valid, dtype=bool))
-            & (np.asarray(table.weight, dtype=np.float64) > 0.0)
-        )
-        if invalid_rows.size == 0:
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        available, scale, _from_pos, _to_pos = self._measurement_scale_for_codes(
-            device_type_code[invalid_rows],
-            device_pos[invalid_rows],
-            meas_type_code[invalid_rows],
-        )
-        candidate_mask = (device_pos[invalid_rows] >= 0) & np.asarray(available, dtype=bool)
-        candidate_mask &= meas_type_code[invalid_rows] != MEAS_TYPE_AC_ANGLE_IGNORED
-        candidate_mask &= ~(
-            (device_type_code[invalid_rows] == DEVICE_TYPE_ACNode)
-            & (meas_type_code[invalid_rows] == MEAS_TYPE_V)
-        )
-        candidate_rows = invalid_rows[candidate_mask]
-        if candidate_rows.size == 0:
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        keys = self._active_measurement_key_array(
-            device_type_code[candidate_rows].astype(np.int64, copy=False),
-            device_pos[candidate_rows].astype(np.int64, copy=False),
-            meas_type_code[candidate_rows].astype(np.int64, copy=False),
-        )
-        keep = np.ones(candidate_rows.size, dtype=bool)
-        if existing_key_array.size:
-            keep &= ~self._active_measurement_key_membership(keys)
-        if keys.size:
-            _unique_keys, first_pos = np.unique(keys, return_index=True)
-            first_mask = np.zeros(keys.size, dtype=bool)
-            first_mask[first_pos.astype(np.intp, copy=False)] = True
-            keep &= first_mask
-        rows = candidate_rows[keep].astype(np.int64, copy=False)
-        if rows.size == 0:
-            empty_table = self._pseudo_measurement_table(
-                (),
-                (),
-                (),
-                (),
-                (),
-                self.pseudo_measurement_weight_pq,
-            )
-            return MeasurementTableView(empty_table, normalized=True)
-        scale_rows = scale[candidate_mask][keep]
-        values = np.divide(
-            np.asarray(table.value, dtype=np.float64)[rows],
-            scale_rows,
-            out=np.zeros(rows.size, dtype=np.float64),
-            where=np.abs(scale_rows) > 1e-12,
-        )
-        names = np.asarray([], dtype=object)
-        device_types = np.asarray([], dtype=object)
-        device_names = np.asarray([], dtype=object)
-        meas_types = np.asarray([], dtype=object)
-        candidate_table = self._pseudo_measurement_table(
-            names,
-            device_types,
-            device_names,
-            meas_types,
-            values,
-            self.pseudo_measurement_weight_pq,
-            idx_start=next_idx,
-            device_type_codes=device_type_code[rows],
-            meas_type_codes=meas_type_code[rows],
-            device_positions=device_pos[rows],
         )
         return MeasurementTableView(candidate_table, normalized=True)
 
@@ -10389,7 +10196,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             coarse_lb_sq = max(2.0 * float(_coarse_bad_data_threshold), 8.0) ** 2
             coarse_table = self._common_measurement_plan_table(measurement_plan_tables).table
             coarse_non_pseudo_mask = (
-                (~measurement_table_bad_data_protected_mask(coarse_table))
+                (~self._bad_data_protected_mask(coarse_table))
                 & (weight > 0.0)
             )
 
@@ -10469,7 +10276,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     self._measurement_residual(z, cand_z_est, measurement_plan_tables, out=cand_residual)
                     ac_tbl_init = self._common_measurement_plan_table(measurement_plan_tables).table
                     ac_prot_init = (
-                        measurement_table_bad_data_protected_mask(ac_tbl_init)
+                        self._bad_data_protected_mask(ac_tbl_init)
                         if (ac_tbl_init is not None and int(ac_tbl_init.idx.size) == weight.size)
                         else (weight >= 1.0e8)
                     )
@@ -10521,7 +10328,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             else bool(_allow_bdr_coarse_stop)
         )
         ac_bdr_non_prot = (
-            ~measurement_table_bad_data_protected_mask(cur_tbl_nf)
+            ~self._bad_data_protected_mask(cur_tbl_nf)
             if (has_valid_tbl_nf and ac_bdr_coarse_allowed)
             else None
         )
@@ -11898,7 +11705,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 )
                 if strong_bad_cnt >= 10:
                     coarse_stopped = True
-                    final_quantities_current = bool(aat_solver is not None and aat_solver.last_cholmod_factor is not None)
+                    final_quantities_current = bool(
+                        factor_is_current_weights and aat_solver is not None and aat_solver.last_cholmod_factor is not None
+                    )
                     break
             if (
                 ac_bdr_coarse_allowed
@@ -11908,7 +11717,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ):
                 ac_tbl_bdr = self._common_measurement_plan_table(measurement_plan_tables).table
                 ac_non_prot = (
-                    ~measurement_table_bad_data_protected_mask(ac_tbl_bdr)
+                    ~self._bad_data_protected_mask(ac_tbl_bdr)
                     if (ac_tbl_bdr is not None and int(ac_tbl_bdr.idx.size) == n_meas)
                     else coarse_non_pseudo_mask
                 )
@@ -11927,7 +11736,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     ac_inexact_bdr_streak = locals().get("ac_inexact_bdr_streak", 0) + 1
                     if ac_inexact_bdr_streak >= 2:
                         coarse_stopped = True
-                        final_quantities_current = bool(aat_solver is not None and aat_solver.last_cholmod_factor is not None)
+                        final_quantities_current = bool(
+                            factor_is_current_weights and aat_solver is not None and aat_solver.last_cholmod_factor is not None
+                        )
                         break
                 else:
                     ac_inexact_bdr_streak = 0
@@ -12145,7 +11956,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 weights_are_uniform=weights_are_uniform,
                                 weighted_residual=weighted_residual,
                                 dense_gain_limit=0,
-                                assume_fixed_weights=active_measurement_run,
+                                assume_fixed_weights=active_measurement_run and not weight_masked,
                                 copy_rhs=False,
                             )
                         else:
@@ -12164,7 +11975,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         elif not final_diagnostics:
             H = None
             gain = None
-        elif lower_normal_plan is not None and gain is not None:
+        if final_diagnostics and lower_normal_plan is not None and gain is not None:
             start = time.perf_counter() if self.profile_enabled else None
             gain = full_normal_equation_from_lower(gain)
             if start is not None:
@@ -12999,14 +12810,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 cur_fac = _extract_ac_factor(cur_res)
             return cur_res, cur_fac
 
-        def _sync_ac_plan_tables(sliced_tables, sliced_table, synced_weights, synced_values, _wb_flag):
-            for plan_tbl in sliced_tables.values():
-                if getattr(plan_tbl, "table", None) is sliced_table:
-                    if synced_weights is not None and getattr(plan_tbl, "weight", None) is not None and plan_tbl.weight is not sliced_table.weight:
-                        plan_tbl.weight[:] = synced_weights
-                    if synced_values is not None and getattr(plan_tbl, "value", None) is not None and plan_tbl.value is not sliced_table.value:
-                        plan_tbl.value[:] = synced_values
-
         def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
             def _slice_ac(keep_rows: np.ndarray):
                 s_tables = self._slice_measurement_plan_tables(base_plan_tables, keep_rows)
@@ -13026,7 +12829,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 slice_container_fn=_slice_ac,
                 run_terminal_alm=run_terminal_alm,
                 terminal_alm_fn=_run_ac_terminal_alm,
-                sync_plan_tables_fn=_sync_ac_plan_tables,
+                sync_plan_tables_fn=None,
                 cholmod_key_by_H=False,
             )
 
@@ -14633,18 +14436,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
             vm2 = vm * vm
             g_set = live_shunt[:, SHUNT_COLS["g_set"]]
             b_set = live_shunt[:, SHUNT_COLS["b_set"]]
-            admittance_mask = (
-                (control_type == SHUNT_B)
-                | (control_type == SHUNT_Z)
-                | (g_set != 0.0)
-            )
+            admittance_control = (control_type == SHUNT_B) | (control_type == SHUNT_Z)
+            admittance_p_mask = admittance_control | (g_set != 0.0)
             admittance_p = np.zeros(shunt_rows.size, dtype=np.float64)
             admittance_q = np.zeros(shunt_rows.size, dtype=np.float64)
-            admittance_p[admittance_mask] = vm2[admittance_mask] * g_set[admittance_mask]
-            admittance_q[admittance_mask] = -vm2[admittance_mask] * b_set[admittance_mask]
+            admittance_p[admittance_p_mask] = vm2[admittance_p_mask] * g_set[admittance_p_mask]
+            admittance_q[admittance_control] = -vm2[admittance_control] * b_set[admittance_control]
 
-            admittance_control = (control_type == SHUNT_B) | (control_type == SHUNT_Z)
-            injection_control = ~admittance_control
             result_p = np.where(admittance_control, admittance_p, -admittance_p)
             result_q = np.where(admittance_control, admittance_q, -admittance_q)
             q_mask = control_type == SHUNT_Q
@@ -14768,9 +14566,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             print(f"  {name:10s} V={voltage[pos]:.9f} theta={theta[pos]:.9f} rad")
         if self.n_nodes > limit:
             print(f"  ... {self.n_nodes - limit} more nodes")
-
-
-_ORIGINAL_AC_RUN_POWER_FLOW_SEED = ACStateEstimator._run_power_flow_seed
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

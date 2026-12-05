@@ -1181,8 +1181,15 @@ def apply_fluid_cross_measurement_prefilter(
                     # 无全网中位数区分（如单节点双测点）时优先依据参数配置的物理温区判断，兼容摄氏度与开尔文单位
                     t_cfg_lo = _opt_finite_limit(params, "prefilter_temperature_min")
                     t_cfg_hi = _opt_finite_limit(params, "prefilter_temperature_max")
-                    lo_lim = float(t_cfg_lo) if t_cfg_lo is not None else 0.0
-                    hi_lim = float(t_cfg_hi) if t_cfg_hi is not None else 220.0
+                    if t_cfg_lo is None and t_cfg_hi is None:
+                        # 未显式配置温限时自动识别温标：若两测点均处于典型开尔文热网温区 (> 220K) 则按开尔文界限校验
+                        if max(t_s, t_r) > 220.0 and min(t_s, t_r) > 200.0:
+                            lo_lim, hi_lim = 273.15, 500.0
+                        else:
+                            lo_lim, hi_lim = 0.0, 220.0
+                    else:
+                        lo_lim = float(t_cfg_lo) if t_cfg_lo is not None else -np.inf
+                        hi_lim = float(t_cfg_hi) if t_cfg_hi is not None else np.inf
                     s_oob = (t_s < lo_lim) or (t_s > hi_lim)
                     r_oob = (t_r < lo_lim) or (t_r > hi_lim)
                     if s_oob and not r_oob:
@@ -1279,19 +1286,41 @@ def prefilter_multi_energy_coupling_measurements(
         )
         s_c = (s1 * eta) if ctrl_is_t1 else s2
         s_d = s2 if ctrl_is_t1 else (s1 * eta)
-        # 多表按中位数聚合并优先比对设定值定位离群端
-        p_c = float(np.median(np.abs(z_vec[c_rows]))) * s_c
-        p_d = float(np.median(np.abs(z_vec[d_rows]))) * s_d
+        # 多表按中位数聚合并优先比对设定值定位离群端（保留符号检出异号冲突，且多表冗余时仅删偏离参考值的异常表）
+        zc_vals = z_vec[c_rows]
+        zd_vals = z_vec[d_rows]
+        p_c = float(np.median(np.abs(zc_vals))) * s_c
+        p_d = float(np.median(np.abs(zd_vals))) * s_d
         p_hi = max(p_c, p_d)
         p_lo = min(p_c, p_d)
         if p_hi <= 1.0e-2:
             continue
-        if p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr):
-            sp = getattr(plan, "controlled_setpoint", None)
-            if sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6:
-                p_ref = abs(float(sp)) * s_c
-                drop_targets = c_rows if abs(p_c - p_ref) >= abs(p_d - p_ref) else d_rows
-                for r_bad in drop_targets:
+        sp = getattr(plan, "controlled_setpoint", None)
+        has_sp = sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6
+        sign_conflict = False
+        if has_sp and p_lo > 1.0e-2:
+            med_c_signed = float(np.median(zc_vals))
+            if med_c_signed * float(sp) < 0.0 and abs(med_c_signed) * s_c > 0.1 * abs(float(sp)) * s_c:
+                sign_conflict = True
+        if sign_conflict and has_sp:
+            sp_f = float(sp)
+            for r_bad in c_rows:
+                if float(z_vec[r_bad]) * sp_f < 0.0:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+        elif p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr) and has_sp:
+            p_ref = abs(float(sp)) * s_c
+            if abs(p_c - p_ref) >= abs(p_d - p_ref):
+                target_rows, target_scale = c_rows, s_c
+            else:
+                target_rows, target_scale = d_rows, s_d
+            dropped_any = False
+            for r_bad in target_rows:
+                v_i = abs(float(z_vec[r_bad])) * target_scale
+                if max(v_i, p_ref) / max(min(v_i, p_ref), 1.0e-6) > float(ratio_thr) * 0.5:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                    dropped_any = True
+            if not dropped_any:
+                for r_bad in target_rows:
                     _drop_row(r_bad, REASON_COUPLING_CONFLICT)
 
     return len(dropped), dropped

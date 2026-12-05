@@ -632,7 +632,14 @@ def finalize_electric_estimate_result(
     else:
         if factor_deferred and wb_solver is not None:
             cached_factor = wb_solver
-        elif final_diagnostics and final_quantities_current and aat_solver is not None and gain is None:
+        elif (
+            final_diagnostics
+            and final_quantities_current
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and aat_solver is not None
+            and gain is None
+        ):
             cached_factor = aat_solver.last_cholmod_factor
         else:
             cached_factor = None

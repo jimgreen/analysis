@@ -779,18 +779,21 @@ class FluidStateEstimator:
             return list(range(n_c))
 
         _, flow_now, _ = self._flow_state_arrays(xv, need_derivative=False)
-        children: List[List[int]] = [[] for _ in range(n_nodes)]
+        children: List[List[Tuple[int, float]]] = [[] for _ in range(n_nodes)]
+        in_flow_sum = np.zeros(n_nodes, dtype=np.float64)
         ei = np.asarray(net.edge_i, dtype=np.int64)
         ej = np.asarray(net.edge_j, dtype=np.int64)
         f_scale_min = max(1.0e-6, 1.0e-5 * float(np.median(np.abs(flow_now)))) if flow_now.size else 1.0e-6
         for e_idx in range(int(flow_now.size)):
             fl_v = float(flow_now[e_idx])
-            if abs(fl_v) <= f_scale_min:
+            abs_fl = abs(fl_v)
+            if abs_fl <= f_scale_min:
                 continue
             u_n = int(ei[e_idx]) if fl_v >= 0.0 else int(ej[e_idx])
             v_n = int(ej[e_idx]) if fl_v >= 0.0 else int(ei[e_idx])
             if 0 <= u_n < n_nodes and 0 <= v_n < n_nodes and u_n != v_n:
-                children[u_n].append(v_n)
+                children[u_n].append((v_n, abs_fl))
+                in_flow_sum[v_n] += abs_fl
 
         src_nodes = (
             set(int(s) for s in np.asarray(net.source_node_pos, dtype=np.int64).tolist())
@@ -807,11 +810,16 @@ class FluidStateEstimator:
                 continue
             visited = {u_seed}
             enqueued = {u_seed}
+            share_map: Dict[int, float] = {u_seed: 1.0}
             queue = []
-            for nxt_c in children[u_seed]:
-                if nxt_c not in enqueued and nxt_c not in src_nodes:
-                    enqueued.add(nxt_c)
-                    queue.append(nxt_c)
+            for nxt_c, fl_e in children[u_seed]:
+                if nxt_c not in src_nodes:
+                    denom_in = float(in_flow_sum[nxt_c])
+                    if denom_in > 0.0:
+                        share_map[nxt_c] = min(1.0, share_map.get(nxt_c, 0.0) + fl_e / denom_in)
+                    if nxt_c not in enqueued:
+                        enqueued.add(nxt_c)
+                        queue.append(nxt_c)
             q_head = 0
             max_steps = min(n_nodes, max(int(max_upwind_hops) * 64, 4096))
             while q_head < len(queue) and q_head < max_steps:
@@ -820,18 +828,25 @@ class FluidStateEstimator:
                 if v_cur in visited or v_cur in src_nodes:
                     continue
                 visited.add(v_cur)
+                share_v = share_map.get(v_cur, 0.0)
                 v_info = node_best.get(v_cur)
                 if v_info is not None:
                     rq_v, rv_v, k_v = v_info
                     same_sign = (rv_v * rv_u) > 0.0
                     asym_ok = (rq_u > rq_v * 1.0001) or (abs(rq_u - rq_v) <= rq_v * 1.0e-4 and k_u < k_v)
                     adv_match = abs(rv_v - rv_u) <= 0.45 * max(abs(rv_v), abs(rv_u))
-                    if same_sign and ((adv_match and asym_ok) or (asym_ok and rq_u >= 0.65 * rq_v)):
+                    # 仅当新息近似守恒，或主干入流份额 >= 65% 且下游残差未显著超过上游幅值时才认证为顺流淹没
+                    flow_dom_match = (share_v >= 0.65) and (abs(rv_v) <= 1.35 * abs(rv_u))
+                    if same_sign and asym_ok and (adv_match or flow_dom_match):
                         swamped_k.add(k_v)
-                for nxt_c in children[v_cur]:
-                    if nxt_c not in enqueued and nxt_c not in src_nodes:
-                        enqueued.add(nxt_c)
-                        queue.append(nxt_c)
+                for nxt_c, fl_e in children[v_cur]:
+                    if nxt_c not in src_nodes:
+                        denom_in = float(in_flow_sum[nxt_c])
+                        if denom_in > 0.0 and share_v > 0.0:
+                            share_map[nxt_c] = min(1.0, share_map.get(nxt_c, 0.0) + share_v * (fl_e / denom_in))
+                        if nxt_c not in enqueued:
+                            enqueued.add(nxt_c)
+                            queue.append(nxt_c)
         # 同节点重复候选行与该节点代表行保持一致豁免状态
         if len(cand_node_map) > len(node_best):
             swamped_nodes = {nid_m for nid_m, (_rq, _rv, k_rep) in node_best.items() if k_rep in swamped_k}
@@ -1866,10 +1881,11 @@ class FluidStateEstimator:
             # 无任何有限限值时，allocate_limited_residual 严格按归一化 alpha 线性分配
             if not np.any(np.isfinite(lo_g) | np.isfinite(hi_g)):
                 return al_eff / float(np.sum(al_eff))
-            # 全部源均已处于严格溢出态（超过有限上下限）时，第二阶段严格按归一化 alpha 线性分配
+            # 仅当全部源均具有有限上限（或有限下限）且已严格溢出时，第二阶段才按归一化 alpha 线性分配；
+            # 若存在无限界源，剩余裕度将全部由无限界源承接，必须走右向精确导数分支。
             tol_b = 1.0e-12 * np.maximum(np.abs(alloc_val), 1.0)
-            all_over_hi = np.all((~np.isfinite(hi_g)) | (alloc_val > hi_g + tol_b)) and np.any(np.isfinite(hi_g))
-            all_under_lo = np.all((~np.isfinite(lo_g)) | (alloc_val < lo_g - tol_b)) and np.any(np.isfinite(lo_g))
+            all_over_hi = np.all(np.isfinite(hi_g) & (alloc_val > hi_g + tol_b))
+            all_under_lo = np.all(np.isfinite(lo_g) & (alloc_val < lo_g - tol_b))
             if all_over_hi or all_under_lo:
                 return al_eff / float(np.sum(al_eff))
             # 含有限上下限的第一阶段采用 headroom * alpha 多轮饱和再分配，源组极小，直接求局部右向精确导数确保 100% 一致
@@ -2867,7 +2883,7 @@ class FluidStateEstimator:
         plan = self._get_compiled_meas_plan(active)
         potential, flow, _ = self._flow_state_arrays(x, need_derivative=False)
         pressure = np.maximum(potential, 1e-12) ** (1.0 / self.network.potential_power)
-        values = np.empty(len(active), dtype=np.float64)
+        values = np.zeros(len(active), dtype=np.float64)
 
         p_rows = plan["p_rows"]
         if p_rows.size:
@@ -5367,7 +5383,11 @@ class FluidStateEstimator:
                 mt_h = np.asarray(act_tbl_h.meas_type_code, dtype=np.int16)
                 is_th_row = np.isin(mt_h, thermal_mt_codes)
             else:
-                th_names = {"TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO", "ENTHALPY", "H_FROM", "H_TO", "HEAT"}
+                th_names = {
+                    "TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO",
+                    "ENTHALPY", "H_FROM", "H_TO", "HEAT",
+                    "TS_BALANCE", "TR_BALANCE", "H_BALANCE",
+                }
                 is_th_row = np.asarray(
                     [str(getattr(m_it, "meas_type", "")) in th_names for m_it in self.active_measurements],
                     dtype=bool,
@@ -7589,7 +7609,12 @@ class FluidStateEstimator:
             self._last_linear_factor_entry = None
             self._last_factor_snapshot = None
 
-        need_explicit_gain = (self.state_count <= 5000) or (self._last_linear_factor is None)
+        need_explicit_gain = (_huber_irls_k is None) and ((self.state_count <= 5000) or (self._last_linear_factor is None))
+        if _huber_irls_k is not None:
+            self._last_linear_factor = None
+            self._last_linear_factor_entry = None
+            self._last_estimate_aat_runtime = None
+            self._last_factor_snapshot = None
         if not evaluated_at_final_x:
             if cached_z_est is not None:
                 z_est = cached_z_est
@@ -7599,7 +7624,13 @@ class FluidStateEstimator:
                 z_est = self.evaluate(x)
                 residual = z - z_est
                 objective = float(np.dot(weight, residual * residual))
-            if max_correction < self.tol:
+            if (
+                max_correction < self.tol
+                and (not zi_softened)
+                and (_huber_irls_k is None)
+                and (not bdr_was_inexact)
+                and (not f_curv_was_exited)
+            ):
                 converged = True
             H = self.jacobian_sparse(x)
             gain = (H.T @ (diags(weight) @ H)).tocsr() if need_explicit_gain else None
@@ -8562,9 +8593,14 @@ class FluidStateEstimator:
                     _skip_terminal_alm=True,
                 )
                 if np.all(np.isfinite(hub_res.x)) and np.all(np.isfinite(hub_res.residual)):
-                    # 在 Huber 稳健状态点按原始 cur_weight 重新评估真实目标与雅可比，精准浮出全部强粗差
+                    # 在 Huber 稳健状态点按原始 cur_weight 重新评估真实目标并清除降权 gain/因子缓存，防止误判伪临界
                     wls_init_f_obj = float(res.objective) if np.isfinite(res.objective) else np.inf
                     hub_res.objective = float(np.dot(cur_weight, hub_res.residual * hub_res.residual))
+                    hub_res.gain = None
+                    self._last_linear_factor = None
+                    self._last_linear_factor_entry = None
+                    self._last_estimate_aat_runtime = None
+                    self._last_factor_snapshot = None
                     hub_res._from_huber_warmup = True
                     hub_res._wls_init_obj = wls_init_f_obj
                     res = hub_res

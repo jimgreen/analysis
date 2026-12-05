@@ -522,7 +522,8 @@ def append_active_measurement_view(
         if (base_source_rows is not None and np.asarray(base_source_rows).size == int(view.table.idx.size))
         else np.asarray(view.source_rows, dtype=np.int64)
     )
-    active_mask = np.asarray(additions_table.valid, dtype=bool) & (np.asarray(additions_table.weight, dtype=np.float64) > 0.0)
+    w_add = np.asarray(additions_table.weight, dtype=np.float64)
+    active_mask = np.asarray(additions_table.valid, dtype=bool) & np.isfinite(w_add) & (w_add > 0.0)
     active_rows_in_additions = np.flatnonzero(active_mask)
     source_table = concat_measurement_tables(view.source_table, additions_table)
     if active_rows_in_additions.size == 0:

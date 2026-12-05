@@ -393,6 +393,8 @@ def run_initial_robust_warmup_stage(
             result.x = x_hub_seed.copy()
             result.z_est = z_seed
             result.residual = r_seed
+            # 已将状态点覆写为未精解的 Huber 稳健点，必须同步清零 converged，避免后续删除全部失败时返回伪收敛态
+            result.converged = False
             if hasattr(result, "gain"):
                 result.gain = None
             if hasattr(result, "objective"):
@@ -1854,41 +1856,48 @@ def run_electric_secant_convexification(
     saved_aat_rt = getattr(estimator, "_last_estimate_aat_runtime", None)
     saved_snap = getattr(estimator, "_last_factor_snapshot", None)
 
-    for stg_i, c_mult in enumerate(c_mult_seq):
-        any_out = build_bucketed_cauchy_secant_weights(
-            w_work,
-            cur_r,
-            r_idx_all,
-            float(c_mult),
-            bucket_width=bucket_width,
-            min_bucket_size=min_bucket_size,
-            min_atten=min_atten,
-            fallback_global=False,
-            fixed_bucket_ids=fixed_b_ids,
-        )
-        if not any_out:
-            break
-        sec_res = estimate_stage_fn(cur_x, w_work, int(stg_i))
-        if sec_res.converged:
-            if sec_res.residual is not None and int(sec_res.residual.size) == n_base:
-                sec_res.objective = float(objective_scale) * float(
-                    np.dot(masked_weights, sec_res.residual * sec_res.residual)
-                )
-            sec_res._factor_deferred = True
-            sec_res._robust_reweighted_converged = True
-            estimator._last_estimate_cholmod_factor = None
-            estimator._last_estimate_linear_factor = None
-            estimator._last_factor_snapshot = None
-            return True, sec_res
-        if sec_res.x is not None and np.all(np.isfinite(sec_res.x)) and sec_res.residual is not None:
-            cur_x = sec_res.x
-            cur_r = sec_res.residual
-    # 全部割线凸化阶梯未收敛时原子回滚因子缓存，防止软权因子污染下游杠杆计算
-    estimator._last_estimate_cholmod_factor = saved_chol_fac
-    estimator._last_estimate_linear_factor = saved_lin_fac
-    estimator._last_estimate_aat_runtime = saved_aat_rt
-    estimator._last_factor_snapshot = saved_snap
-    return False, result
+    converged_sec = False
+    try:
+        for stg_i, c_mult in enumerate(c_mult_seq):
+            any_out = build_bucketed_cauchy_secant_weights(
+                w_work,
+                cur_r,
+                r_idx_all,
+                float(c_mult),
+                bucket_width=bucket_width,
+                min_bucket_size=min_bucket_size,
+                min_atten=min_atten,
+                fallback_global=False,
+                fixed_bucket_ids=fixed_b_ids,
+            )
+            if not any_out:
+                break
+            sec_res = estimate_stage_fn(cur_x, w_work, int(stg_i))
+            if sec_res.converged:
+                if sec_res.residual is not None and int(sec_res.residual.size) == n_base:
+                    sec_res.objective = float(objective_scale) * float(
+                        np.dot(masked_weights, sec_res.residual * sec_res.residual)
+                    )
+                if hasattr(sec_res, "gain"):
+                    sec_res.gain = None
+                sec_res._factor_deferred = True
+                sec_res._robust_reweighted_converged = True
+                estimator._last_estimate_cholmod_factor = None
+                estimator._last_estimate_linear_factor = None
+                estimator._last_factor_snapshot = None
+                converged_sec = True
+                return True, sec_res
+            if sec_res.x is not None and np.all(np.isfinite(sec_res.x)) and sec_res.residual is not None:
+                cur_x = sec_res.x
+                cur_r = sec_res.residual
+        return False, result
+    finally:
+        if not converged_sec:
+            # 全部割线凸化阶梯未收敛或发生异常时原子回滚因子缓存，防止软权因子污染下游杠杆计算
+            estimator._last_estimate_cholmod_factor = saved_chol_fac
+            estimator._last_estimate_linear_factor = saved_lin_fac
+            estimator._last_estimate_aat_runtime = saved_aat_rt
+            estimator._last_factor_snapshot = saved_snap
 
 
 def extract_electric_bdr_factor(estimator: Any, res_obj: Optional[EstimateResult]) -> Any:
@@ -2234,25 +2243,36 @@ def refresh_electric_bdr_exact_factor(
                 copy_rhs=False,
                 assume_pattern_matches=True,
             )
-            shared_aat_solver.last_cholmod_factor.cholesky_AAt_inplace(normal_operand)
-            shared_aat_solver._last_normal_operand = normal_operand
-            cur_factor = shared_aat_solver.last_cholmod_factor
-            result._factor_deferred = False
-            result._inplace_factor_modified = True
-            chol_key = id(result.H) if key_by_H else id(result)
-            estimator._last_estimate_cholmod_factor = (chol_key, cur_factor)
-            estimator._last_estimate_linear_factor = (id(result), cur_factor)
-            estimator._last_factor_snapshot = make_factor_snapshot(
-                result.H,
-                shared_aat_solver,
-                cur_factor,
-                is_unscaled_undamped=True,
-            )
-            if t_ref is not None:
-                estimator._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
-            return True, result, cur_factor
+            refreshed_ok = False
+            if hasattr(shared_aat_solver, "refresh_unregularized_factor"):
+                refreshed_ok = bool(shared_aat_solver.refresh_unregularized_factor(normal_operand))
+            else:
+                shared_aat_solver.last_cholmod_factor.cholesky_AAt_inplace(normal_operand)
+                shared_aat_solver._last_normal_operand = normal_operand
+                refreshed_ok = True
+            cur_factor = shared_aat_solver.last_cholmod_factor if refreshed_ok else None
+            if cur_factor is not None:
+                result._factor_deferred = False
+                result._inplace_factor_modified = True
+                chol_key = id(result.H) if key_by_H else id(result)
+                estimator._last_estimate_cholmod_factor = (chol_key, cur_factor)
+                estimator._last_estimate_linear_factor = (id(result), cur_factor)
+                estimator._last_factor_snapshot = make_factor_snapshot(
+                    result.H,
+                    shared_aat_solver,
+                    cur_factor,
+                    is_unscaled_undamped=True,
+                )
+                if t_ref is not None:
+                    estimator._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
+                return True, result, cur_factor
+            estimator._last_estimate_cholmod_factor = None
+            estimator._last_estimate_linear_factor = None
+            estimator._last_factor_snapshot = None
         except Exception:
-            pass
+            estimator._last_estimate_cholmod_factor = None
+            estimator._last_estimate_linear_factor = None
+            estimator._last_factor_snapshot = None
     if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
         result._factor_deferred = False
         cur_factor = None
@@ -2266,6 +2286,9 @@ def refresh_electric_bdr_exact_factor(
         cur_factor = extract_factor_fn(result)
         return (cur_factor is not None), result, cur_factor
     result._factor_deferred = False
+    estimator._last_estimate_cholmod_factor = None
+    estimator._last_estimate_linear_factor = None
+    estimator._last_factor_snapshot = None
     return False, result, None
 
 
