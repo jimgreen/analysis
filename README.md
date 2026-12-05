@@ -24,6 +24,18 @@
 pip install -e .
 ```
 
+可选加速后端与运行环境变量：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `OPENBLAS_NUM_THREADS` | `1` | 导入 `secore` / `lfcore` / `model` / `mcpcore` 时自动设置（已显式设置则不覆盖），须先于 numpy 生效；无 MKL 且计算 5 万维以上大网时建议设为 `4` |
+| `SE_LINEAR_SOLVER` | `auto` | 稀疏正规方程后端：`auto` / `pardiso` / `cholmod` / `scipy` |
+| `SE_MKL_NUM_THREADS` | 物理核估算（≤8） | MKL PARDISO 线程数 |
+| `SE_UNDAMPED_FAIL_PREDICT_LIMIT` | `4` | 无阻尼 SPD 分解失败预判上限（误判被证实后自动停用；`0` 关闭） |
+
+- MKL PARDISO：`pip install mkl`
+- CHOLMOD：需 `scikit-sparse 0.4.x`（0.5 起移除了 `analyze_AAt` / `cholesky_AAt` 等接口，不兼容）
+
 ## MCP 服务使用指南
 
 ### 1. 启动方式
