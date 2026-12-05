@@ -739,8 +739,10 @@ class MKLPardisoFactor:
         self._closed = False
         self._factorized = False
         self._pt_dirty = False
+        self._lock = threading.RLock()
         self._last_aat_operand = None
         self._last_damping: float = 0.0
+        self._has_nonuniform_damping: bool = False
         self._cholmod_materialized = None
         self._cholmod_symbolic_factor = None
         self._cholmod_symbolic_ordering: Optional[str] = None
@@ -831,33 +833,34 @@ class MKLPardisoFactor:
         *,
         a_arr: Optional[np.ndarray] = None,
     ) -> int:
-        if self._closed:
-            raise RuntimeError("MKLPardisoFactor has already been closed")
-        a_use = self._a if a_arr is None else a_arr
-        if a_use is None:
-            a_use = self._dummy
-        ph = ctypes.c_int32(phase_val)
-        nr = ctypes.c_int32(int(nrhs))
-        err = ctypes.c_int32(0)
-        self._pardiso(
-            self._pt.ctypes.data_as(_C_VOID_P),
-            ctypes.byref(self._maxfct),
-            ctypes.byref(self._mnum),
-            ctypes.byref(self._mtype),
-            ctypes.byref(ph),
-            ctypes.byref(self._n_c),
-            a_use.ctypes.data_as(_C_DBL_P),
-            self._ia.ctypes.data_as(_C_INT32_P),
-            self._ja.ctypes.data_as(_C_INT32_P),
-            self._perm.ctypes.data_as(_C_INT32_P),
-            ctypes.byref(nr),
-            self._iparm.ctypes.data_as(_C_INT32_P),
-            ctypes.byref(self._msglvl),
-            b_arr.ctypes.data_as(_C_DBL_P),
-            x_arr.ctypes.data_as(_C_DBL_P),
-            ctypes.byref(err),
-        )
-        return int(err.value)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("MKLPardisoFactor has already been closed")
+            a_use = self._a if a_arr is None else a_arr
+            if a_use is None:
+                a_use = self._dummy
+            ph = ctypes.c_int32(phase_val)
+            nr = ctypes.c_int32(int(nrhs))
+            err = ctypes.c_int32(0)
+            self._pardiso(
+                self._pt.ctypes.data_as(_C_VOID_P),
+                ctypes.byref(self._maxfct),
+                ctypes.byref(self._mnum),
+                ctypes.byref(self._mtype),
+                ctypes.byref(ph),
+                ctypes.byref(self._n_c),
+                a_use.ctypes.data_as(_C_DBL_P),
+                self._ia.ctypes.data_as(_C_INT32_P),
+                self._ja.ctypes.data_as(_C_INT32_P),
+                self._perm.ctypes.data_as(_C_INT32_P),
+                ctypes.byref(nr),
+                self._iparm.ctypes.data_as(_C_INT32_P),
+                ctypes.byref(self._msglvl),
+                b_arr.ctypes.data_as(_C_DBL_P),
+                x_arr.ctypes.data_as(_C_DBL_P),
+                ctypes.byref(err),
+            )
+            return int(err.value)
 
     def factorize_inplace(self, a: np.ndarray, *, aat_operand=None, damping: float = 0.0) -> None:
         """复用已缓存的符号分析与置换，原位执行多线程数值 Cholesky 分解（``phase=22``）。"""
@@ -868,6 +871,7 @@ class MKLPardisoFactor:
         self._a_owned = a_c is not a
         self._last_aat_operand = aat_operand
         self._last_damping = float(damping)
+        self._has_nonuniform_damping = False
         if self._diag_idx is not None:
             if self._diag_idx.size > 0:
                 base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
@@ -894,7 +898,7 @@ class MKLPardisoFactor:
         if not self.can_update_damping_inplace():
             raise RuntimeError("MKLPardisoFactor cannot update damping in place")
         beta = float(new_damping)
-        if beta != self._last_damping and self._diag_idx.size > 0:
+        if (self._has_nonuniform_damping or beta != self._last_damping) and self._diag_idx.size > 0:
             if not self._a_owned:
                 self._a = self._a.copy()
                 self._a_owned = True
@@ -903,6 +907,7 @@ class MKLPardisoFactor:
             else:
                 self._a[self._diag_idx] += (beta - self._last_damping)
         self._last_damping = beta
+        self._has_nonuniform_damping = False
         if aat_operand is not None:
             self._last_aat_operand = aat_operand
         self._cholmod_materialized = None
@@ -934,8 +939,9 @@ class MKLPardisoFactor:
             if base_d is None or base_d.size != self._diag_idx.size:
                 base_d = self.unregularized_diagonal()
             self._a[self._diag_idx] = base_d + d_vec
-        # 标记 _last_damping 为 NaN 表示当前处于非均匀对角阻尼状态，后续任何标量阻尼更新都将从 _base_diag 精确重写
-        self._last_damping = float("nan")
+        # 标记非均匀对角阻尼状态（严禁用 NaN 复写 _last_damping 污染回退分支）
+        self._has_nonuniform_damping = True
+        self._last_damping = 0.0
         if aat_operand is not None:
             self._last_aat_operand = aat_operand
         self._cholmod_materialized = None
@@ -951,12 +957,12 @@ class MKLPardisoFactor:
         """O(n) 返回无阻尼正规方程对角元 diag(A·A^T)，避免稀疏矩阵逐元平方求和与反复加减漂移。"""
         if self._base_diag is not None:
             return self._base_diag.copy()
-        if self._a is None or self._diag_idx is None:
+        if self._has_nonuniform_damping or self._a is None or self._diag_idx is None:
             return None
         if self._diag_idx.size == 0:
             return np.empty(0, dtype=np.float64)
         diag = self._a[self._diag_idx].astype(np.float64, copy=True)
-        if self._last_damping != 0.0:
+        if np.isfinite(self._last_damping) and self._last_damping != 0.0:
             diag -= self._last_damping
         return diag
 
@@ -989,8 +995,10 @@ class MKLPardisoFactor:
             self._ja = np.ascontiguousarray(ja, dtype=np.int32)
             self._upper_pattern = new_pattern
             self._perm = np.zeros(self._n, dtype=np.int32)
+            self._perm_valid = False
             self._n_c = ctypes.c_int32(self._n)
             self._closed = False
+            self._has_nonuniform_damping = False
             self._cholmod_symbolic_factor = None
             self._cholmod_symbolic_ordering = None
             self._cholmod_materialized = None
@@ -1075,11 +1083,8 @@ class MKLPardisoFactor:
                     (self._a, self._ja.astype(np.intp, copy=False), self._ia.astype(np.intp, copy=False)),
                     shape=(self._n, self._n),
                 )
-                # 对称化：G = Gu + Gu.T - diag(Gu)
-                diag_v = Gu.diagonal()
-                G_full = (Gu + Gu.T).tocsc()
-                if diag_v.size:
-                    G_full.setdiag(diag_v)
+                # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
+                G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
                 if CHOLMOD_ANALYZE is not None:
                     fac = self._cholmod_symbolic_factor
                     if fac is None or self._cholmod_symbolic_ordering != ordering_method:
@@ -1125,6 +1130,8 @@ class MKLPardisoFactor:
             self._cholmod_symbolic_ordering = None
 
     def __del__(self) -> None:
+        if sys.is_finalizing():
+            return
         try:
             self.close()
         except Exception:

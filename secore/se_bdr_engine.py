@@ -446,79 +446,6 @@ def collect_kkt_boundary_certificate_candidates(
     return out
 
 
-def select_post_bdr_re_inclusion_candidates(
-    removed_items: Sequence[Any],
-    residual_post: np.ndarray,
-    base_weights: np.ndarray,
-    active_mask: np.ndarray,
-    tau: float,
-    *,
-    ratio: float = 0.55,
-) -> Tuple[List[int], List[int]]:
-    """终解后验一致性重纳入候筛选取：
-    在终解处以 sqrt(w_i) * |r_i| <= ratio * tau 回检被删量测，返回 (removed列表索引, 量测行索引)。
-    """
-    n_base = int(np.asarray(base_weights).size)
-    r_arr = np.asarray(residual_post, dtype=np.float64)
-    w_arr = np.asarray(base_weights, dtype=np.float64)
-    act = np.asarray(active_mask, dtype=bool)
-    pos_list: List[int] = []
-    row_list: List[int] = []
-    gate = float(ratio) * float(tau)
-    for pos_i, item in enumerate(removed_items):
-        r_idx = getattr(item, "row_pos", None)
-        if r_idx is None:
-            continue
-        r_int = int(r_idx)
-        if 0 <= r_int < n_base and r_int < r_arr.size and not act[r_int]:
-            w_orig = float(w_arr[r_int])
-            if np.isfinite(w_orig) and w_orig > 0.0:
-                rp = float(r_arr[r_int])
-                if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= gate:
-                    pos_list.append(pos_i)
-                    row_list.append(r_int)
-    return pos_list, row_list
-
-
-def validate_post_bdr_re_inclusion(
-    cand_rows: Sequence[int],
-    trial_res: Any,
-    orig_res: Any,
-    base_weights: np.ndarray,
-    tau: float,
-    *,
-    max_u_ratio: float = 0.85,
-) -> bool:
-    """校验事务性重纳入热启重算结果是否严格满足收敛、恢复行一致性（<= 0.85*tau）与目标函数有界准则。"""
-    n_base = int(np.asarray(base_weights).size)
-    if (
-        not cand_rows
-        or trial_res is None
-        or not bool(getattr(trial_res, "converged", False))
-        or trial_res.x is None
-        or not np.all(np.isfinite(trial_res.x))
-        or trial_res.residual is None
-        or int(trial_res.residual.size) != n_base
-    ):
-        return False
-    rows_idx = np.asarray(cand_rows, dtype=np.intp)
-    u_ra = np.sqrt(np.maximum(np.asarray(base_weights, dtype=np.float64)[rows_idx], 0.0)) * np.abs(
-        np.asarray(trial_res.residual, dtype=np.float64)[rows_idx]
-    )
-    orig_obj = float(getattr(orig_res, "objective", float("inf")))
-    trial_obj = float(getattr(trial_res, "objective", float("inf")))
-    obj_cap = max(
-        orig_obj * 1.5 + 1.0e-2,
-        orig_obj + 0.8 * float(len(cand_rows)) * (float(tau) * float(tau)),
-    )
-    return bool(
-        np.all(np.isfinite(u_ra))
-        and float(np.max(u_ra)) <= float(max_u_ratio) * float(tau)
-        and np.isfinite(trial_obj)
-        and trial_obj <= obj_cap
-    )
-
-
 def run_post_bdr_re_inclusion_stage(
     result: Any,
     removed: List[Any],
@@ -1491,6 +1418,17 @@ def finalize_masked_electric_result(
     if sliced_plan_tables is not None:
         res_kwargs["measurement_plan_tables"] = sliced_plan_tables
     final_res = EstimateResult(**res_kwargs)
+    for diag_attr in (
+        "_robust_reweighted_converged",
+        "_final_lm_damping",
+        "_undamped_spd_failed",
+        "_coarse_stopped",
+        "_alm_skipped",
+        "_iter_capped",
+        "_factor_deferred",
+    ):
+        if hasattr(cur_res, diag_attr):
+            setattr(final_res, diag_attr, getattr(cur_res, diag_attr))
 
     exact_fac_only = (
         cur_fac
@@ -1905,6 +1843,11 @@ def run_electric_secant_convexification(
         np.log10(np.maximum(w_work[r_idx_all], 1.0e-12)) / float(bucket_width)
     ).astype(np.int64)
 
+    saved_chol_fac = getattr(estimator, "_last_estimate_cholmod_factor", None)
+    saved_lin_fac = getattr(estimator, "_last_estimate_linear_factor", None)
+    saved_aat_rt = getattr(estimator, "_last_estimate_aat_runtime", None)
+    saved_snap = getattr(estimator, "_last_factor_snapshot", None)
+
     for stg_i, c_mult in enumerate(c_mult_seq):
         any_out = build_bucketed_cauchy_secant_weights(
             w_work,
@@ -1934,6 +1877,11 @@ def run_electric_secant_convexification(
         if sec_res.x is not None and np.all(np.isfinite(sec_res.x)) and sec_res.residual is not None:
             cur_x = sec_res.x
             cur_r = sec_res.residual
+    # 全部割线凸化阶梯未收敛时原子回滚因子缓存，防止软权因子污染下游杠杆计算
+    estimator._last_estimate_cholmod_factor = saved_chol_fac
+    estimator._last_estimate_linear_factor = saved_lin_fac
+    estimator._last_estimate_aat_runtime = saved_aat_rt
+    estimator._last_factor_snapshot = saved_snap
     return False, result
 
 
@@ -2031,14 +1979,22 @@ def run_electric_identify_bad_data(
     is_pseudo = estimator._bad_data_protected_mask(measurement_table)
     n_eff_init = int(np.count_nonzero((~is_pseudo) & (weights > 0.0)))
     eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
-    if result.residual.size and eff_threshold > 0.0:
-        normalized_upper_bound = np.abs(result.residual) / np.sqrt(1e-12)
-        if float(normalized_upper_bound.max()) <= float(eff_threshold):
+    if result.residual.size and eff_threshold > 0.0 and np.all(np.isfinite(result.residual)):
+        # 仅当所有非保护活跃行在极保守 Ω>=1e-12 上界下均远低于门限时安全快退；
+        # 返回真实尺度归一化下界 |r|*sqrt(w) 避免将放大 1e6 倍的哨兵上界直接写入报表
+        cand_mask = (~is_pseudo) & (weights > 0.0) & np.isfinite(weights)
+        if np.any(cand_mask):
+            max_upper = float(np.max(np.abs(result.residual[cand_mask])) / np.sqrt(1e-12))
+        else:
+            max_upper = 0.0
+        if max_upper <= float(eff_threshold):
             estimator._record_profile_time("bad_data.fast_residual_bound", 0.0)
             if profile_start is not None:
                 estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
+            estimator._last_leverage_cache = None
             estimator._last_adaptive_bad_threshold = (id(result), float(eff_threshold), None)
-            return [], normalized_upper_bound
+            clean_norm = np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
+            return [], clean_norm
 
     cached_pair = getattr(estimator, "_last_estimate_cholmod_factor", None)
     cached_factor = (

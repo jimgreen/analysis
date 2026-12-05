@@ -598,7 +598,7 @@ def test_phase1_inc_ctx_mismatch_fast_clean_and_all_p2_tails() -> None:
     assert "_me_solve_state[\"clean_unscaled\"]" in me_est
     assert "me_last_H_eff_frozen.T" in me_est
     assert "pin_out_f" in me_est
-    assert "SolveFactorSnapshot(" in me_est
+    assert "make_factor_snapshot(" in me_est
 
     # P2-1 & 3 小尾巴
     he_bdr = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl)
@@ -2441,7 +2441,7 @@ def test_phase_a_p0_bugfixes_and_contract_regressions() -> None:
     me_src = Path(multi_energy_se.__file__).read_text(encoding="utf-8")
     assert "_multi_energy_coupling_plans" not in me_src
     assert "preserve_existing=False" in me_src
-    assert "(plan.steam_electric or plan.gas_electric or plan.hydrogen_electric)" in me_src
+    assert "is_kw_residual" in me_src and "plan.steam_electric" in me_src
     for fn_est in (
         ac_se.ACStateEstimator.estimate,
         dc_se.DCStateEstimator.estimate,
@@ -2843,6 +2843,381 @@ def test_phase_r5c_deadcode_cleanup_and_base_consolidation_regressions() -> None
     assert not hasattr(hybrid_electric_se.HybridElectricEstimatorMixin, "_targeted_side_specs_for_state")
     assert not hasattr(dc_se.DCStateEstimator, "_merge_active_plan_dict")
     assert not hasattr(hybrid_se.HybridStateEstimator, "_AC_MEASUREMENT_DEVICE_TYPES")
+
+
+def test_r6a_aat_content_key_and_lower_triangular_superlu_observability(monkeypatch):
+    """R6-A P0-1/P0-2: 验证 _aat_content_key 可用，且无 CHOLMOD 回退 SuperLU 遇严格下三角奇异阵不误判满秩。"""
+    from scipy.sparse import csc_matrix, csr_matrix, tril
+    from secore import se_math
+
+    A = csc_matrix(np.eye(3))
+    assert se_math.CholmodAAtNormalEquationSolver._aat_content_key(A) is None
+    A._aat_assembly_version = 7
+    assert se_math.CholmodAAtNormalEquationSolver._aat_content_key(A) == (id(A), 7)
+
+    # 构造秩=1、状态数=2 的严格下三角奇异正规矩阵，模拟无 CHOLMOD 回退 SuperLU
+    H = csr_matrix(np.array([[2.0, 2.0], [2.0, 2.0]], dtype=np.float64))
+    G_lower = tril((H.T @ H).tocsc(), format="csc")
+    monkeypatch.setattr(se_math, "CHOLMOD_CHOLESKY", None)
+    rank, deficiency, _svals, _weak = se_math.observability_rank_details(
+        H,
+        2,
+        normal_matrix=G_lower,
+    )
+    assert rank == 1
+    assert deficiency == 1
+
+
+def test_r6a_fluid_prefilter_rejects_unsupported_device_meas_combo(tmp_path):
+    """R6-A P0-8: 流体预过滤必须拦截非法 (介质, 设备类型, 量测类型) 组合，避免 evaluate() 产出 NaN。"""
+    from secore.fluid_se import FluidStateEstimator
+    from tests.test_se_consistency import SE_PARAMS
+
+    e_file = tmp_path / "gas_combo.e"
+    m_file = tmp_path / "gas_combo.meas"
+    e_file.write_text(
+        "\n".join(
+            [
+                "<GasMedium>",
+                "@ density temperature flow_factor",
+                "# 0.72 293.15 1.0",
+                "</GasMedium>",
+                "<GasNode>",
+                "@ idx name pressure run_stat",
+                "# 1 gn1 4.0 1",
+                "# 2 gn2 3.8 1",
+                "</GasNode>",
+                "<GasSource>",
+                "@ idx name node control_type pressure_set flow_set run_stat",
+                "# 1 gs1 1 PRESSURE 4.0 0.0 1",
+                "</GasSource>",
+                "<GasLoad>",
+                "@ idx name node flow_set run_stat",
+                "# 1 gl2 2 1.0 1",
+                "</GasLoad>",
+                "<GasPipe>",
+                "@ idx name i_node j_node conductance run_stat",
+                "# 1 gp12 1 2 5.0 1",
+                "</GasPipe>",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    m_file.write_text(
+        "\n".join(
+            [
+                "<Measurement>",
+                "@ idx name dev_type dev_name meas_type weight valid value status",
+                "# 1 m1 GasNode gn1 PRESSURE 100.0 1 4.0 0",
+                "# 2 m2 GasNode gn2 PRESSURE 100.0 1 3.8 0",
+                "# 3 m3 GasPipe gp12 FLOW_FROM 25.0 1 1.0 0",
+                "# 4 m_bad_node GasNode gn1 TEMPERATURE 25.0 1 20.0 0",
+                "# 5 m_bad_pipe GasPipe gp12 T_FROM 25.0 1 20.0 0",
+                "# 6 m_bad_src GasSource gs1 HEAT 25.0 1 10.0 0",
+                "</Measurement>",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    from model.gas_model import load_gas_network_from_e_file
+
+    net = load_gas_network_from_e_file(e_file)
+    est = FluidStateEstimator(net, measurement_file=m_file, parameters=SE_PARAMS, flat_start=True)
+    est.prepare()
+    active_mt = {(str(m.device_type), str(m.meas_type)) for m in est.active_measurements}
+    assert ("GasNode", "TEMPERATURE") not in active_mt
+    assert ("GasPipe", "T_FROM") not in active_mt
+    assert ("GasSource", "HEAT") not in active_mt
+    x0 = est.initial_state()
+    z_eval = est.evaluate(x0)
+    assert np.all(np.isfinite(z_eval))
+
+
+def test_r6a_hybrid_identify_bad_data_does_not_misclassify_electric_result():
+    """R6-A P0-6: 含流体子网时，纯电侧 EstimateResult(measurement_plan_tables=None) 不可误判为多能耦合结果。"""
+    from model.meas_model import EstimateResult, ObservabilityResult
+    from secore.hybrid_electric_se import HybridElectricEstimatorMixin
+    from tests.test_se_consistency import SE_PARAMS
+
+    called = {"delegate": 0}
+
+    class _DummyDelegate:
+        def identify_bad_data(self, res, thr):
+            called["delegate"] += 1
+            return [], np.zeros_like(res.residual)
+
+    class _DummyHybrid(HybridElectricEstimatorMixin):
+        pass
+
+    obj = _DummyHybrid()
+    obj.profile_enabled = False
+    obj.fluid_estimators = {"heat": object()}
+    obj.multi_energy_state_count = 10
+    obj.n_state = 4
+    obj.multi_energy_estimate_result = None
+    obj.params = SE_PARAMS
+    obj._delegate = lambda: _DummyDelegate()
+
+    elec_res = EstimateResult(
+        converged=True,
+        iterations=1,
+        objective=0.0,
+        max_correction=0.0,
+        residual_inf=0.0,
+        x=np.zeros(4, dtype=np.float64),
+        z_est=np.zeros(4, dtype=np.float64),
+        residual=np.zeros(4, dtype=np.float64),
+        H=None,
+        gain=None,
+        measurements=[],
+        observability=ObservabilityResult(True, 4, 4, 0, np.ones(4), [], [], []),
+        measurement_plan_tables=None,
+    )
+    bad_items, norm = obj.identify_bad_data(elec_res, 3.0)
+    assert called["delegate"] == 1
+    assert bad_items == []
+    assert norm.size == 4
+
+
+def test_r6b_se_math_zero_filter_lower_inv_and_2d_rhs():
+    """R6-B P1-4/P1-5/P1-6: 孤岛检测滤显式 0.0、下三角 gain 回退对称求逆、No-CHOLMOD 支持 2D 多右端。"""
+    from scipy.sparse import csc_matrix, csr_matrix
+    from secore import se_math
+
+    # 1) 固定稀疏模式下显式 0.0 不应把两个电压/相角孤岛误合并
+    H_v = csr_matrix(
+        (
+            np.array([1.0, 1.0, 0.0, 1.0, 1.0], dtype=np.float64),
+            np.array([0, 1, 2, 2, 3], dtype=np.int32),
+            np.array([0, 3, 5], dtype=np.int32),
+        ),
+        shape=(2, 4),
+    )
+    islands_v = se_math.unanchored_voltage_island_state_indices(H_v, [0, 1, 2, 3], [0])
+    assert islands_v == [2]
+
+    H_a = csr_matrix(
+        (
+            np.array([1.0, -1.0, 0.0, 1.0, -1.0], dtype=np.float64),
+            np.array([0, 1, 2, 2, 3], dtype=np.int32),
+            np.array([0, 3, 5], dtype=np.int32),
+        ),
+        shape=(2, 4),
+    )
+    islands_a = se_math.unanchored_angle_state_indices(H_a, [0, 1, 2, 3], tol=1e-12)
+    assert len(islands_a) == 2
+
+    # 2) 下三角非正定对称阵回退 np.linalg.inv 前必须补全上三角
+    G_sym = np.array([[1.0, 2.0], [2.0, 1.0]], dtype=np.float64)
+    G_low = np.tril(G_sym)
+    G_inv = se_math.inverse_gain_for_bad_data(G_low, dense_state_limit=100)
+    assert np.allclose(G_inv @ G_sym, np.eye(2), atol=1e-10)
+
+    # 3) _solve_normal_equations_no_cholmod 2D 多右端均衡微岭广播
+    n_big = 210
+    G_sp = csc_matrix(np.eye(n_big, dtype=np.float64))
+    G_sp[0, 0] = 0.0  # 迫使直接 SuperLU 奇异进入均衡微岭分支
+    rhs_2d = np.ones((n_big, 2), dtype=np.float64)
+    sol_2d, _ = se_math._solve_normal_equations_no_cholmod(G_sp, rhs_2d, return_factor_diag=False)
+    assert sol_2d.shape == (n_big, 2)
+    assert np.all(np.isfinite(sol_2d))
+
+
+def test_r6b_wls_empty_dx_guard_and_seresult_summary_no_double_deduct():
+    """R6-B P1-8/P1-11: 空解不误判 solved_ok 且保留 LM 解；SEResult summary 不双重扣除已删坏数据且防旧 row_pos 错位。"""
+    from model.meas_model import (
+        MEAS_STATUS_NORMAL,
+        BadDataItem,
+        EstimateResult,
+        Measurement,
+        MeasurementTable,
+        ObservabilityResult,
+    )
+    from scipy.sparse import csc_matrix
+    from secore.se_result import build_seresult_full_from_table, build_seresult_summary_from_table
+    from secore.se_wls_solver import solve_aat_with_lm_guard
+
+    class _FakeSolver:
+        _active_backend = "fallback"
+        _last_spd_backend_failed = True
+        last_linear_factor = None
+
+        def solve(self, A, rhs, **kw):
+            if float(kw.get("damping", 0.0)) == 0.0:
+                return np.empty(0, dtype=np.float64), None
+            return np.full(int(A.shape[0]), 0.25, dtype=np.float64), None
+
+    A = csc_matrix(np.eye(3, dtype=np.float64))
+    dx, _, damp, ok, undamp_fail, used_guard = solve_aat_with_lm_guard(
+        _FakeSolver(),
+        A,
+        np.ones(3, dtype=np.float64),
+        step_damping=0.0,
+        n_state=3,
+        auto_scale=False,
+        needs_lm_guard_fn=lambda v, strict_step=True: False,
+        lm_guard_ladder=(1e-3,),
+    )
+    assert ok is True
+    assert used_guard is True
+    assert undamp_fail is True
+    assert damp == 1e-3
+    assert dx.size == 3 and np.allclose(dx, 0.25)
+
+    # SEResult: 切片表仅剩 idx=[10, 20]，但传入已删坏数据 idx=99 (旧 row_pos=0)
+    tbl = MeasurementTable(
+        idx=np.array([10, 20], dtype=np.int64),
+        name=np.array(["m10", "m20"], dtype=object),
+        device_type=np.array(["ACNode", "ACNode"], dtype=object),
+        device_name=np.array(["n1", "n2"], dtype=object),
+        meas_type=np.array(["V", "V"], dtype=object),
+        weight=np.array([100.0, 100.0], dtype=np.float64),
+        valid=np.array([True, True], dtype=bool),
+        value=np.array([1.0, 1.0], dtype=np.float64),
+        device_type_code=np.array([1, 1], dtype=np.int16),
+        angle_mask=np.array([False, False], dtype=bool),
+        status_code=np.array([MEAS_STATUS_NORMAL, MEAS_STATUS_NORMAL], dtype=np.int16),
+    )
+    res = EstimateResult(
+        converged=True,
+        iterations=2,
+        objective=0.0,
+        max_correction=0.0,
+        residual_inf=0.0,
+        x=np.ones(2, dtype=np.float64),
+        z_est=np.ones(2, dtype=np.float64),
+        residual=np.zeros(2, dtype=np.float64),
+        H=None,
+        gain=None,
+        measurements=[],
+        observability=ObservabilityResult(True, 2, 2, 2, 0, np.ones(2), []),
+        measurement_table=tbl,
+    )
+    stale_bad = [
+        BadDataItem(
+            measurement=Measurement(99, "m99", "ACNode", "n9", "V", 100.0, False, 9.9),
+            residual=8.9,
+            normalized_residual=50.0,
+            estimated_value=1.0,
+            measured_value=9.9,
+            row_pos=0,
+        )
+    ]
+    sr_sum = build_seresult_summary_from_table(res, bad_items=stale_bad)
+    sr_full = build_seresult_full_from_table(res, bad_items=stale_bad, normalized_residual=np.zeros(2))
+    assert sr_sum.statistics.normal_measurement_count == 2
+    assert sr_full.statistics.normal_measurement_count == 2
+    assert len(sr_full.normal_measurements) == 2
+    assert sr_full.bad_data.rows[0].idx == 99
+
+
+def test_r6b_prefilter_none_mt_code_and_nonneg_bounds_and_base_sig():
+    """R6-B P1-10/P1-19: prefilter 支持 meas_type_code=None、非负下限不放开负区、基类签名兼容 is_multi_energy。"""
+    from model.meas_model import MEAS_STATUS_NORMAL, MeasurementTable
+    from secore.meas_prefilter import check_device_bounds_violation, prefilter_electric_measurements
+    from secore.se_electric_base import BaseElectricStateEstimator
+    from tests.test_se_consistency import SE_PARAMS
+
+    # 非负下限 [0, 10] 不放开负区间，且拦截 NaN
+    viol = check_device_bounds_violation(
+        np.array([-2.0, 0.5, np.nan, 25.0], dtype=np.float64),
+        lower=np.zeros(4, dtype=np.float64),
+        upper=np.full(4, 10.0, dtype=np.float64),
+        factor=2.0,
+    )
+    assert viol.tolist() == [True, False, True, True]
+
+    # meas_type_code=None 不抛 TypeError
+    tbl = MeasurementTable(
+        idx=np.array([1], dtype=np.int64),
+        name=np.array(["m1"], dtype=object),
+        device_type=np.array(["ACNode"], dtype=object),
+        device_name=np.array(["n1"], dtype=object),
+        meas_type=np.array(["V"], dtype=object),
+        weight=np.array([100.0], dtype=np.float64),
+        valid=np.array([True], dtype=bool),
+        value=np.array([1.0], dtype=np.float64),
+        device_type_code=np.array([1], dtype=np.int16),
+        angle_mask=np.array([False], dtype=bool),
+        status_code=np.array([MEAS_STATUS_NORMAL], dtype=np.int16),
+        meas_type_code=None,
+    )
+    inv, _rsn = prefilter_electric_measurements(tbl, params=SE_PARAMS)
+    assert inv.size == 1
+
+    # 基类 _bad_data_protected_mask 接受 is_multi_energy 关键字参数
+    base_obj = BaseElectricStateEstimator()
+    prot = base_obj._bad_data_protected_mask(tbl, is_multi_energy=True)
+    assert prot.size == 1
+
+
+def test_r6c_electric_base_uplift_and_dead_code_cleanup():
+    """R6-C: 验证 32 个电侧完全等价方法已统一上提至 BaseElectricStateEstimator，死代码已清除。"""
+    from secore import se_electric_base
+
+    for m_name in (
+        "_state_meta_arrays_ref",
+        "_build_state_meta",
+        "state_meta",
+        "state_labels",
+        "_warn_missing_required_active_measurements",
+        "_active_measurement_table_ref",
+        "_active_measurement_count",
+        "_measurement_count",
+        "_active_measurement_plan_table",
+        "_active_measurement_plan_tables_ref",
+        "_measurement_plan_tables_are_active",
+        "_common_measurement_plan_table",
+        "_measurement_plan_tables_for",
+        "_slice_measurement_plan_tables",
+        "_observability_cache_allowed",
+        "_aat_normal_solver_enabled",
+        "_observability_matrix_cache_for",
+        "_restore_active_lower_normal_plan_from_observability_cache",
+        "_uniform_weight",
+        "_measurement_residual",
+        "_weighted_objective",
+        "jacobian",
+        "_measurement_key_array_from_cache",
+        "_set_active_key_caches",
+        "_set_active_key_caches_from_array",
+        "_append_active_measurement_key_array_cache",
+        "_active_measurement_key",
+        "_active_measurement_key_array",
+        "_active_measurement_key_array_for_type",
+        "_active_key_array_from_arrays",
+        "_active_measurement_key_array_ref",
+        "_active_measurement_key_sorted_array_ref",
+        "_active_measurement_key_set_ref",
+        "_active_measurement_key_membership",
+        "_next_measurement_idx",
+    ):
+        base_raw = se_electric_base.BaseElectricStateEstimator.__dict__[m_name]
+        assert m_name not in ac_se.ACStateEstimator.__dict__, f"AC 重复定义了 {m_name}"
+        assert m_name not in dc_se.DCStateEstimator.__dict__, f"DC 重复定义了 {m_name}"
+        assert base_raw is not None
+
+    for m_hyb in (
+        "_record_profile_time",
+        "_uniform_weight",
+        "_observability_matrix_cache_for",
+        "_weighted_objective",
+        "_measurement_residual",
+        "jacobian",
+    ):
+        assert getattr(hybrid_electric_se.HybridElectricEstimatorMixin, m_hyb) is getattr(
+            se_electric_base.BaseElectricStateEstimator, m_hyb
+        )
+
+    assert not hasattr(se_bdr_engine, "select_post_bdr_re_inclusion_candidates")
+    assert not hasattr(se_bdr_engine, "validate_post_bdr_re_inclusion")
+    assert not hasattr(hybrid_electric_se, "_array_device")
+    assert hasattr(fluid_se.FluidStateEstimator, "passive_flow_damping_floor")
+
+
+
 
 
 

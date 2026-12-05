@@ -312,9 +312,10 @@ def check_device_bounds_violation(
             if np.any(degenerate):
                 span = np.where(degenerate, np.maximum(np.abs(lo_b), np.abs(hi_b)), span)
             margin = (k - 1.0) * span
-            lo_eff = lo_b - margin
+            # 对非负物理量下界（lo == 0 且 hi > 0），仅放宽上界而保持下界不侵入大幅负区
+            lo_eff = np.where((lo_b >= 0.0) & (lo_b <= 1e-12) & (hi_b > 0.0), -1e-9, lo_b - margin)
             hi_eff = hi_b + margin
-            bad_b = non_placeholder & ((val_b < lo_eff) | (val_b > hi_eff))
+            bad_b = non_placeholder & ((~np.isfinite(val_b)) | (val_b < lo_eff) | (val_b > hi_eff))
             if np.any(bad_b):
                 violated[np.flatnonzero(both)[bad_b]] = True
 
@@ -527,8 +528,10 @@ def prefilter_electric_measurements(
         return invalidated, reasons
 
     scope = np.ones(n_rows, dtype=bool) if row_subset_mask is None else np.asarray(row_subset_mask, dtype=bool)
-    dt_code = np.asarray(getattr(table, "device_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
-    mt_code = np.asarray(getattr(table, "meas_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
+    raw_dt = getattr(table, "device_type_code", None)
+    dt_code = np.zeros(n_rows, dtype=np.int16) if raw_dt is None else np.asarray(raw_dt, dtype=np.int16)
+    raw_mt = getattr(table, "meas_type_code", None)
+    mt_code = np.zeros(n_rows, dtype=np.int16) if raw_mt is None else np.asarray(raw_mt, dtype=np.int16)
     raw_val_arr = value if raw_values is None else np.asarray(raw_values, dtype=np.float64)
 
     # 0. 硬规则：交流电力系统所有相角量测一律不参与状态估计（始终生效，不受预过滤开关控制）
@@ -801,8 +804,12 @@ def apply_electric_cross_measurement_prefilter(
     n_rows = int(table.idx.size)
     if n_rows == 0 or not np.any(processable):
         return 0, 0
-    dt_code = np.asarray(table.device_type_code, dtype=np.int16)
-    mt_code = np.asarray(table.meas_type_code, dtype=np.int16)
+    raw_dt_c = getattr(table, "device_type_code", None)
+    raw_mt_c = getattr(table, "meas_type_code", None)
+    if raw_dt_c is None or raw_mt_c is None:
+        return 0, 0
+    dt_code = np.asarray(raw_dt_c, dtype=np.int16)
+    mt_code = np.asarray(raw_mt_c, dtype=np.int16)
     value = np.asarray(table.value, dtype=np.float64)
     weight = np.asarray(table.weight, dtype=np.float64)
     valid = table.valid
@@ -1170,9 +1177,13 @@ def apply_fluid_cross_measurement_prefilter(
                     elif err_r > err_s:
                         bad_rows.append(r_r)
                 else:
-                    # 无全网中位数区分（如单节点双测点）时仅当单边明显落出常规供热温区才剔除该边，严禁无条件双杀致失观
-                    s_oob = (t_s < 10.0) or (t_s > 220.0)
-                    r_oob = (t_r < 0.0) or (t_r > 180.0)
+                    # 无全网中位数区分（如单节点双测点）时优先依据参数配置的物理温区判断，兼容摄氏度与开尔文单位
+                    t_cfg_lo = _opt_finite_limit(params, "prefilter_temperature_min")
+                    t_cfg_hi = _opt_finite_limit(params, "prefilter_temperature_max")
+                    lo_lim = float(t_cfg_lo) if t_cfg_lo is not None else 0.0
+                    hi_lim = float(t_cfg_hi) if t_cfg_hi is not None else 220.0
+                    s_oob = (t_s < lo_lim) or (t_s > hi_lim)
+                    r_oob = (t_r < lo_lim) or (t_r > hi_lim)
                     if s_oob and not r_oob:
                         bad_rows.append(r_s)
                     elif r_oob and not s_oob:
@@ -1388,8 +1399,10 @@ def tag_dead_island_unavailable_rows(
     if rows.size == 0 or not dead_device_names_by_type:
         return reasons
     n_rows = int(np.asarray(table.idx).size)
-    dt_code = np.asarray(getattr(table, "device_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
-    mt_code = np.asarray(getattr(table, "meas_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
+    raw_dt = getattr(table, "device_type_code", None)
+    dt_code = np.zeros(n_rows, dtype=np.int16) if raw_dt is None else np.asarray(raw_dt, dtype=np.int16)
+    raw_mt = getattr(table, "meas_type_code", None)
+    mt_code = np.zeros(n_rows, dtype=np.int16) if raw_mt is None else np.asarray(raw_mt, dtype=np.int16)
     status = measurement_table_status_code(table)
     valid = np.asarray(table.valid, dtype=bool)
     raw_vals = np.asarray(table.value, dtype=np.float64)
@@ -1970,7 +1983,10 @@ def build_fluid_device_limits_lookup(
                 p_ref_max = max(p_ref_max, min(float(pressure_meas_upper_hint), 1.0e4))
             pot_pw = max(int(getattr(network, "potential_power", 1) or 1), 1)
             p_phys_hi = max(3.5 * p_ref_max, p_ref_max + 20.0)
-            pot_phys_hi = p_phys_hi ** pot_pw
+            try:
+                pot_phys_hi = p_phys_hi ** pot_pw
+            except OverflowError:
+                pot_phys_hi = float("inf")
             if math.isfinite(pot_phys_hi) and pot_phys_hi > 0.0:
                 phys_flow_hi = np.full(edge_i.size, np.nan, dtype=np.float64)
                 valid_p = (passive_pos >= 0) & (passive_pos < edge_i.size)

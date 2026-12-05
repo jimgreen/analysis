@@ -479,6 +479,8 @@ class SEResult:
     _STATISTICS_COLUMNS = (
         "converged",
         "iterations",
+        "total_iterations",
+        "bdr_rounds",
         "objective",
         "max_correction",
         "residual_inf",
@@ -986,11 +988,21 @@ def _active_source_mask(table: MeasurementTable, active_source_rows: Optional[Se
     return active
 
 
-def _bad_row_positions(bad_items: Optional[Sequence[BadDataItem]], row_count: int) -> set:
+def _bad_row_positions(
+    bad_items: Optional[Sequence[BadDataItem]],
+    row_count: int,
+    table_idx: Optional[np.ndarray] = None,
+) -> set:
+    """提取仍存在于当前活跃表中的坏数据行位置，校验 idx 防止 BDR 已删旧 row_pos 张冠李戴。"""
     positions = set()
+    idx_arr = None if table_idx is None else np.asarray(table_idx, dtype=np.int64)
     for item in bad_items or ():
         row_pos = int(getattr(item, "row_pos", -1))
         if 0 <= row_pos < row_count:
+            if idx_arr is not None and row_pos < int(idx_arr.size):
+                meas_obj = getattr(item, "measurement", None)
+                if meas_obj is not None and int(idx_arr[row_pos]) != int(meas_obj.idx):
+                    continue
             positions.add(row_pos)
     return positions
 
@@ -1110,9 +1122,16 @@ def _seresult_statistics_from_table(
 ) -> "SEResult.StatisticsTable":
     table = result.measurement_table
     status_code = measurement_table_status_code(table)
-    pseudo_count = int(np.count_nonzero(status_code == MEAS_STATUS_PSEUDO))
+    pseudo_mask = status_code == MEAS_STATUS_PSEUDO
+    pseudo_count = int(np.count_nonzero(pseudo_mask))
     bad_count = len(bad_items or ())
-    normal_count = max(0, int(table.idx.size) - pseudo_count - bad_count)
+    bad_positions = _bad_row_positions(bad_items, int(table.idx.size), table_idx=table.idx)
+    if bad_positions:
+        normal_mask = ~pseudo_mask
+        normal_mask[list(bad_positions)] = False
+        normal_count = int(np.count_nonzero(normal_mask))
+    else:
+        normal_count = max(0, int(table.idx.size) - pseudo_count)
     prefiltered_count = 0
     if all_measurement_table is not None:
         prefiltered_count = int(
@@ -1274,7 +1293,8 @@ def build_seresult_full_from_table(
     bad_items = list(bad_items or ())
     normalized = np.asarray(normalized_residual, dtype=np.float64) if normalized_residual is not None else None
     n_active = int(table.idx.size)
-    bad_positions = _bad_row_positions(bad_items, n_active)
+    table_idx_arr = np.asarray(table.idx, dtype=np.int64)
+    bad_positions = _bad_row_positions(bad_items, n_active, table_idx=table_idx_arr)
     status_code = measurement_table_status_code(table)
 
     prefiltered_count = 0
@@ -1335,7 +1355,12 @@ def build_seresult_full_from_table(
 
     for item in bad_items:
         row_pos = int(getattr(item, "row_pos", -1))
-        if 0 <= row_pos < n_active:
+        meas_obj = getattr(item, "measurement", None)
+        pos_matches_table = (
+            0 <= row_pos < n_active
+            and (meas_obj is None or int(table_idx_arr[row_pos]) == int(meas_obj.idx))
+        )
+        if pos_matches_table:
             row = SEResult.MeasurementRow.from_table_row(
                 table,
                 row_pos,
@@ -1345,7 +1370,7 @@ def build_seresult_full_from_table(
                 source="bad_data",
             )
             se_result.bad_data.append_row(row)
-        elif getattr(item, "measurement", None) is not None:
+        elif meas_obj is not None:
             se_result.bad_data.append_bad_data_item(item)
 
     # 直接复用上面已计算的实际 normal_rows 计数，避免外部伪量测或已删坏数据被双重扣除

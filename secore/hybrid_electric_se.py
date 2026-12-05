@@ -268,10 +268,6 @@ class _SELightweightHybridNetwork(SimpleNamespace):
         return [], [], [], []
 
 
-def _array_device(idx, name=None, **values):
-    return SimpleNamespace(idx=int(idx), name=str(name if name is not None else idx), **values)
-
-
 def _side_topology(side):
     if side is None:
         return None
@@ -779,10 +775,6 @@ class _HybridStateMetaView:
 
 class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
     """交直流混联电侧状态估计与坏数据辨识核心 Mixin（由 HybridStateEstimator 继承组合）。"""
-
-    def _record_profile_time(self, name: str, elapsed: float) -> None:
-        if self.profile_enabled:
-            self.profile_times[name] = self.profile_times.get(name, 0.0) + float(elapsed)
 
     @staticmethod
     def _load_network(e_file: Path) -> HybridPowerNetwork:
@@ -3621,7 +3613,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return True
         if not hasattr(self, "active_measurements"):
             return False
-        if any((not meas.valid) or float(meas.weight) <= 0.0 for meas in appended_measurements):
+        if any(
+            (not meas.valid) or (not np.isfinite(float(meas.weight))) or float(meas.weight) <= 0.0
+            for meas in appended_measurements
+        ):
             return False
         master_table = getattr(self.measurements, "table", None)
         active_table = getattr(self.active_measurements, "table", None)
@@ -5636,13 +5631,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             for meas in measurements
         )
 
-    @staticmethod
-    def _uniform_weight(weight: np.ndarray) -> Optional[float]:
-        if weight.size == 0:
-            return None
-        first_weight = float(weight[0])
-        return first_weight if bool(np.all(weight == first_weight)) else None
-
     def _cache_observability_matrix(
         self,
         result: ObservabilityResult,
@@ -5658,40 +5646,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             "normal_pattern": None,
             "candidate_jacobians": {},
         }
-
-    def _observability_matrix_cache_for(
-        self,
-        result: Optional[ObservabilityResult],
-        measurements: Sequence[Measurement],
-        x: np.ndarray,
-    ):
-        cache = getattr(self, "_observability_matrix_cache", None)
-        if cache is None or cache.get("result") is not result:
-            return None
-        if cache.get("measurements") is not measurements:
-            return None
-        cached_x = cache.get("x")
-        x_array = np.asarray(x, dtype=np.float64)
-        if cached_x is None or cached_x.shape != x_array.shape or not np.array_equal(cached_x, x_array):
-            return None
-        return cache
-
-    @staticmethod
-    def _weighted_objective(weight: np.ndarray, residual: np.ndarray) -> float:
-        return 0.5 * float(np.einsum("i,i,i->", weight, residual, residual, optimize=False))
-
-    def _measurement_residual(
-        self,
-        z: np.ndarray,
-        z_est: np.ndarray,
-        measurements: Sequence[Measurement],
-        *,
-        out: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        if out is None:
-            return np.subtract(z, z_est, dtype=np.float64)
-        np.subtract(z, z_est, out=out)
-        return out
 
     @staticmethod
     def _lookup_node_pos_by_idx(node_idx: int, ids: np.ndarray, pos: np.ndarray) -> int:
@@ -6005,9 +5959,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
         return values
 
-    def jacobian(self, x: np.ndarray, measurements: Optional[object] = None) -> np.ndarray:
-        return self.jacobian_sparse(x, measurements).toarray()
-
     def jacobian_sparse(self, x: np.ndarray, measurements: Optional[object] = None):
         delegate = self._delegate()
         if delegate is not None:
@@ -6263,7 +6214,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         cache_x = x
         H = self.jacobian_sparse(x, measurements) if H is None else H
         if matrix_is_empty(H):
-            result = ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), [])
+            is_obs_empty = int(self.n_state) == 0
+            result = ObservabilityResult(is_obs_empty, 0, self.n_state, 0, self.n_state, np.array([]), [])
             if default_active_request:
                 self._initial_observability_cache = result
             return result
@@ -6393,16 +6345,43 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         verbose=verbose,
                         final_diagnostics=final_diagnostics,
                         observability=observability,
+                        _defer_observability=_defer_observability,
+                        _weight_override=_weight_override,
+                        _value_override=_value_override,
+                        _shared_aat_solver=_shared_aat_solver,
+                        _shared_aat_plan=_shared_aat_plan,
+                        _woodbury_removed_rows=_woodbury_removed_rows,
+                        _woodbury_prev_weights=_woodbury_prev_weights,
+                        _woodbury_prev_H=_woodbury_prev_H,
+                        _coarse_bad_data_threshold=_coarse_bad_data_threshold,
+                        _defer_factor_refresh=_defer_factor_refresh,
+                        _woodbury_u_cache=_woodbury_u_cache,
+                        _hint_lm_damping=_hint_lm_damping,
+                        _skip_terminal_alm=_skip_terminal_alm,
+                        _max_iter_cap=_max_iter_cap,
+                        _allow_curvature_stall_handoff=_allow_curvature_stall_handoff,
+                        _allow_bdr_coarse_stop=_allow_bdr_coarse_stop,
                     )
                 except TypeError as exc:
-                    if "final_diagnostics" not in str(exc):
+                    if "unexpected keyword argument" not in str(exc):
                         raise
-                    result = delegate.estimate(
-                        measurements,
-                        x0,
-                        verbose=verbose,
-                        observability=observability,
-                    )
+                    try:
+                        result = delegate.estimate(
+                            measurements,
+                            x0,
+                            verbose=verbose,
+                            final_diagnostics=final_diagnostics,
+                            observability=observability,
+                        )
+                    except TypeError as exc2:
+                        if "final_diagnostics" not in str(exc2):
+                            raise
+                        result = delegate.estimate(
+                            measurements,
+                            x0,
+                            verbose=verbose,
+                            observability=observability,
+                        )
             finally:
                 delegate._array_only_estimate_result = previous_delegate_array_only
             if array_only_result:
@@ -8807,12 +8786,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         threshold: Optional[float] = None,
     ) -> Tuple[List[BadDataItem], np.ndarray]:
         profile_start = time.perf_counter() if self.profile_enabled else None
-        # 多能耦合模式的结果（含全局联合结果与各流体子网局部切片）严禁委派给单侧 AC/DC 子估计器
+        # 多能耦合模式的结果（含全局联合结果与各流体子网局部切片）严禁委派给单侧 AC/DC 子估计器；
+        # 不可用 measurement_plan_tables is None 反向推断，因为纯电侧混合结果同样不填充该字段。
         has_fluid_subnets = bool(getattr(self, "fluid_estimators", None))
         is_multi_energy_result = has_fluid_subnets and (
-            getattr(result, "multi_energy_rows", None) is not None
-            or int(getattr(result.x, "size", -1)) == int(getattr(self, "multi_energy_state_count", -2))
-            or getattr(result, "measurement_plan_tables", None) is None
+            bool(getattr(result, "_is_multi_energy", False))
+            or result is getattr(self, "multi_energy_estimate_result", None)
+            or getattr(result, "multi_energy_rows", None) is not None
+            or (
+                int(getattr(self, "multi_energy_state_count", -2)) > 0
+                and int(getattr(result.x, "size", -1)) == int(getattr(self, "multi_energy_state_count", -2))
+                and int(getattr(self, "multi_energy_state_count", -2)) != int(getattr(self, "n_state", -3))
+            )
         )
         delegate = None if is_multi_energy_result else self._delegate()
         if delegate is not None:
@@ -8836,14 +8821,19 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else int(np.count_nonzero(weights > 0.0))
         )
         eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
-        if result.residual.size and eff_threshold > 0.0:
-            normalized_upper_bound = np.abs(result.residual) / np.sqrt(1e-12)
-            if float(normalized_upper_bound.max()) <= float(eff_threshold):
+        if result.residual.size and eff_threshold > 0.0 and np.all(np.isfinite(result.residual)):
+            if is_pseudo is not None:
+                cand_h = (~is_pseudo) & (weights > 0.0) & np.isfinite(weights)
+            else:
+                cand_h = (weights > 0.0) & np.isfinite(weights)
+            max_upper_h = float(np.max(np.abs(result.residual[cand_h])) / np.sqrt(1e-12)) if np.any(cand_h) else 0.0
+            if max_upper_h <= float(eff_threshold):
                 self._record_profile_time("bad_data.fast_residual_bound", 0.0)
                 if profile_start is not None:
                     self._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
+                self._last_leverage_cache = None
                 self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), None)
-                return [], normalized_upper_bound
+                return [], np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
         cached_factor_entry = getattr(self, "_last_estimate_cholmod_factor", None)
         cached_factor = (
             cached_factor_entry[1]
@@ -9330,7 +9320,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         x_arr = np.asarray(x, dtype=np.float64)
         delegate = self._delegate()
         if delegate is not None:
-            delegate.apply_state(x_arr)
+            elec_n = int(getattr(delegate, "n_state", x_arr.size))
+            delegate.apply_state(x_arr[:elec_n] if x_arr.size > elec_n else x_arr)
+            if (
+                getattr(self, "fluid_estimators", None)
+                and getattr(self, "fluid_state_slices", None)
+                and int(x_arr.size) == int(getattr(self, "multi_energy_state_count", -1))
+            ):
+                for fk_a, fest_a in self.fluid_estimators.items():
+                    sl_a = self.fluid_state_slices.get(fk_a)
+                    if sl_a is not None and hasattr(fest_a, "_write_back_state"):
+                        fest_a._write_back_state(x_arr[sl_a])
             return
         if self._ac_sub_estimator is not None and self.ac_n_state > 0:
             self._ac_sub_estimator.apply_state(x_arr[: self.ac_n_state])
@@ -9395,7 +9395,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             self.prepare()
         delegate = self._delegate()
         if delegate is not None:
-            return delegate.install_measurement_runtime(measurements)
+            rt = delegate.install_measurement_runtime(measurements)
+            self.active_measurements = delegate.active_measurements
+            self.active_z = delegate.active_z
+            self.active_weight = delegate.active_weight
+            self.active_uniform_weight = getattr(delegate, "active_uniform_weight", None)
+            self.active_weights_are_uniform = bool(getattr(delegate, "active_weights_are_uniform", False))
+            self._last_estimate_cholmod_factor = None
+            self._last_estimate_linear_factor = None
+            self._last_factor_snapshot = None
+            self._last_bad_data_cache = None
+            self._last_leverage_cache = None
+            return rt
         normalized = self._normalize_measurements(measurements)
         table = getattr(normalized, "table", None)
         if table is None or int(table.idx.size) != len(normalized):
@@ -9456,6 +9467,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self._sub_jacobian_stamp_cache = {}
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_bad_data_cache = None
+        self._last_leverage_cache = None
+        self._measurement_activity_summary_cache = None
+        self._real_voltage_seed_cache = None
         return self._active_measurement_blocks
 
     def measurement_device_counts(self) -> Dict[int, int]:

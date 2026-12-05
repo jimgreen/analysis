@@ -1797,7 +1797,10 @@ class CholmodAAtNormalEquationPlan:
             self.rhs.fill(0.0)
             return self.rhs.copy() if copy_rhs else self.rhs
         if weights_are_uniform is True or uniform_weight is not None:
-            scale = float(weight[0] if uniform_weight is None else uniform_weight)
+            if uniform_weight is None and int(np.asarray(weight).size) == 0:
+                self.rhs.fill(0.0)
+                return self.rhs.copy() if copy_rhs else self.rhs
+            scale = max(float(weight[0] if uniform_weight is None else uniform_weight), 0.0)
             sqrt_scale = math.sqrt(scale)
             if sqrt_scale == 1.0:
                 self.rhs[:] = self.A @ residual
@@ -1954,11 +1957,16 @@ class CholmodAAtNormalEquationSolver:
                         return False
         return True
 
+    @staticmethod
+    def _aat_content_key(A_csc):
+        """基于装配版本号生成 A_csc 内容键，避免仅靠对象地址误判。"""
+        a_version = getattr(A_csc, "_aat_assembly_version", None)
+        return (id(A_csc), a_version) if a_version is not None else None
+
     def _solve_sparse_pardiso(self, A_csc, rhs: np.ndarray, damping: float = 0.0):
         beta = float(damping)
         n_state = int(A_csc.shape[0])
-        a_version = getattr(A_csc, "_aat_assembly_version", None)
-        a_key = (id(A_csc), a_version) if a_version is not None else None
+        a_key = self._aat_content_key(A_csc)
         # 同一步迭代中若 A_csc 未重新装配、仅调整 LM 阻尼，直接原位更新对角元，免去整矩阵 A·A^T 重算
         if (
             a_key is not None
@@ -2113,14 +2121,19 @@ class CholmodAAtNormalEquationSolver:
                 # 优先快路径：若已持有同模式且支持原位阻尼更新的 MKL PARDISO 因子，直接解等价系统
                 # (G + beta * diag(diag_metric)) dx = g，零拷贝且 100% 保留多线程 PARDISO 与符号分析
                 p_fac_cur = getattr(self, "_pardiso_factor", None)
-                if (
-                    p_fac_cur is not None
-                    and self._should_use_pardiso(int(A_csc.shape[0]), int(A_csc.nnz), A_csc)
-                    and p_fac_cur.can_update_damping_inplace()
-                    and self._pardiso_last_a_key is not None
-                    and self._pardiso_last_a_key == self._aat_content_key(A_csc)
-                    and diag_ratio <= 1.0e14
-                ):
+                try:
+                    a_content_key = self._aat_content_key(A_csc)
+                    can_pardiso_inplace = (
+                        p_fac_cur is not None
+                        and self._should_use_pardiso(int(A_csc.shape[0]), int(A_csc.nnz), A_csc)
+                        and p_fac_cur.can_update_damping_inplace()
+                        and self._pardiso_last_a_key is not None
+                        and self._pardiso_last_a_key == a_content_key
+                        and diag_ratio <= 1.0e14
+                    )
+                except Exception:
+                    can_pardiso_inplace = False
+                if can_pardiso_inplace:
                     try:
                         diag_damp_vec = float(damping) * np.maximum(diag_metric, 1.0e-12)
                         p_fac_cur.update_diagonal_damping_and_factorize(diag_damp_vec, aat_operand=A_csc)
@@ -2129,7 +2142,6 @@ class CholmodAAtNormalEquationSolver:
                             self._last_factor_scaled = True
                             self._last_unscaled_diag = diag_metric
                             self._last_normal_operand = A_csc
-                            self._last_linear_factor = p_fac_cur
                             self._active_backend = "pardiso"
                             self._last_spd_backend_failed = False
                             return sol_p, np.array([], dtype=np.float64)
@@ -3174,6 +3186,9 @@ def inverse_gain_for_bad_data(gain: np.ndarray, dense_state_limit: int = 5000):
                     return inv_l
         except Exception:
             pass
+        # 若上三角全零（严格下三角存储），回退稠密 inv/pinv 前先补全完整对称阵
+        if gain.shape[0] > 1 and not np.any(np.triu(gain, k=1)):
+            gain = full_normal_equation_from_lower(gain)
     try:
         return np.linalg.inv(gain)
     except np.linalg.LinAlgError:
@@ -7121,15 +7136,24 @@ def observability_rank_details(
             return state_count, 0, np.array([], dtype=np.float64), weak_states
     elif full_column_rank_possible and not has_zero_diag and is_sparse_matrix(gram) and CHOLMOD_CHOLESKY is not None:
         try:
-            CHOLMOD_CHOLESKY(gram.tocsc())
-            return state_count, 0, np.array([], dtype=np.float64), weak_states
+            chol_fac = CHOLMOD_CHOLESKY(gram.tocsc())
+            d_fn = getattr(chol_fac, "D", None)
+            if callable(d_fn):
+                d_vals = np.asarray(d_fn(), dtype=np.float64)
+                if d_vals.size == state_count and np.all(np.isfinite(d_vals)) and float(np.min(d_vals)) > tol * tol:
+                    return state_count, 0, np.array([], dtype=np.float64), weak_states
+            else:
+                return state_count, 0, np.array([], dtype=np.float64), weak_states
         except Exception:
             pass
     if full_column_rank_possible and not has_zero_diag and normal_factor_diag is None and is_sparse_matrix(gram):
-        # SuperLU 对 G = H^T H 分解的主元舍入噪声量级为 O(dim * eps * ||G||)，必须与 gram 量纲对齐，不可用 eps^2
+        # SuperLU 对 G = H^T H 分解的主元舍入噪声量级为 O(dim * eps * ||G||)，必须与 gram 量纲对齐，不可用 eps^2；
+        # 若输入正规矩阵仅为严格下三角 CSC，必须先补全完整对称阵，否则非对称 LU 会直接读出下三角自身对角元而误判满秩。
         gram_scale = float(np.max(diag_values)) if diag_values.size else 1.0
         tol_lu = max(H.shape) * np.finfo(float).eps * max(gram_scale, 1.0)
         gram_csc = gram.tocsc()
+        if _is_strictly_lower_csc(gram_csc):
+            gram_csc = full_normal_equation_from_lower(gram_csc).tocsc()
         try:
             lu = SP_SPLU(gram_csc, diag_pivot_thresh=0.0, permc_spec="MMD_AT_PLUS_A")
             diag = np.abs(lu.U.diagonal())
@@ -7223,8 +7247,6 @@ def observability_rank_details(
             deficiency = state_count
         return max(0, state_count - deficiency), deficiency, np.array([], dtype=np.float64), weak_states
 
-    if is_sparse_matrix(gram):
-        gram = gram.toarray()
     H_for_svd = H.toarray() if is_sparse_matrix(H) else H
     _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=False)
     rank, _ = _rank_from_singular_values(singular_values, H.shape)
@@ -7257,8 +7279,9 @@ def unanchored_voltage_island_state_indices(
     if H_csr.nnz == 0:
         return []
     contiguous = bool(np.array_equal(v_cols, np.arange(n_v, dtype=np.int64)))
+    nz_data = np.abs(H_csr.data) > 0.0
     if contiguous:
-        mask = H_csr.indices < n_v
+        mask = (H_csr.indices < n_v) & nz_data
         if not np.any(mask):
             return []
         row_nnz = np.diff(H_csr.indptr).astype(np.int64, copy=False)
@@ -7270,7 +7293,7 @@ def unanchored_voltage_island_state_indices(
         col_map = np.full(n_total, -1, dtype=np.int64)
         col_map[v_cols] = np.arange(n_v, dtype=np.int64)
         mapped = col_map[H_csr.indices]
-        mask = mapped >= 0
+        mask = (mapped >= 0) & nz_data
         if not np.any(mask):
             return []
         row_nnz = np.diff(H_csr.indptr).astype(np.int64, copy=False)
@@ -7342,7 +7365,7 @@ def unanchored_angle_state_indices(
         H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
         n = len(angle_cols)
         if np.array_equal(angle_cols_array, np.arange(n, dtype=np.int64)):
-            mask = H_csr.indices < n
+            mask = (H_csr.indices < n) & (np.abs(H_csr.data) > tol)
             if np.any(mask):
                 row_nnz = np.diff(H_csr.indptr).astype(np.int64, copy=False)
                 entry_rows = np.repeat(np.arange(H_csr.shape[0], dtype=np.int64), row_nnz)
@@ -7397,6 +7420,10 @@ def unanchored_angle_state_indices(
             return [idx for _size, idx in state_indices]
 
         sub = H[:, angle_cols].tocsr()
+        if sub.nnz > 0 and np.any(np.abs(sub.data) <= tol):
+            sub = sub.copy()
+            sub.data[np.abs(sub.data) <= tol] = 0.0
+            sub.eliminate_zeros()
         nnz_by_row = np.diff(sub.indptr)
         active_rows = np.flatnonzero(nnz_by_row).astype(np.int64, copy=False)
         degree = np.bincount(sub.indices, minlength=len(angle_cols)) if sub.indices.size else np.zeros(len(angle_cols), dtype=np.int64)
@@ -7569,7 +7596,6 @@ class NormalEquationSolver:
         self._last_factor_scaled = False
         self._last_factor_damped = False
         self._last_unscaled_diag: Optional[np.ndarray] = None
-        self._cholmod_shape_nnz = None
         self.assume_fixed_pattern = bool(assume_fixed_pattern)
 
     @property
@@ -7751,7 +7777,8 @@ def _solve_normal_equations_no_cholmod(
         s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > floor_d), diag_g, max(floor_d, 1.0e-300)))
         S_csc = SP_DIAGS(s_vec, format="csc")
         G_eq = (S_csc @ gain_csc @ S_csc).tocsc()
-        rhs_eq = np.asarray(rhs, dtype=np.float64) * s_vec
+        rhs_arr = np.asarray(rhs, dtype=np.float64)
+        rhs_eq = (rhs_arr * s_vec[:, None]) if rhs_arr.ndim == 2 else (rhs_arr * s_vec)
         for ridge in (0.0, 1.0e-12, 1.0e-9, 1.0e-6, 1.0e-4):
             G_try = (
                 G_eq

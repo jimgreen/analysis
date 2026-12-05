@@ -603,6 +603,8 @@ def _build_ac_se_ppc_namespace(ppc: Dict, source: Optional[Path] = None):
 
 
 class ACStateEstimator(BaseElectricStateEstimator):
+    _estimator_label: str = "AC SE"
+
     def __init__(
         self,
         e_file: Path = DEFAULT_CASE,
@@ -1117,63 +1119,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "meas_type_code": meas_type_code,
         }
 
-    def _state_meta_arrays_ref(self) -> Dict[str, np.ndarray]:
-        arrays = getattr(self, "_state_meta_arrays", None)
-        if arrays is None:
-            arrays = self._build_state_meta_arrays()
-            self._state_meta_arrays = arrays
-        return arrays
-
-    def _build_state_meta(self) -> List[StateMeta]:
-        arrays = self._state_meta_arrays_ref()
-        row_count = int(np.asarray(arrays["kind"], dtype=object).size)
-        state_meta = [None] * row_count
-        for idx in range(row_count):
-            state_meta[idx] = StateMeta(
-                str(arrays["side"][idx]),
-                str(arrays["kind"][idx]),
-                str(arrays["device_type"][idx]),
-                str(arrays["device_name"][idx]),
-                terminal=str(arrays["terminal"][idx]),
-                component=str(arrays["component"][idx]),
-                legacy_label=str(arrays["legacy_label"][idx]),
-                device_pos=int(arrays["device_pos"][idx]),
-                device_type_code=int(arrays["device_type_code"][idx]),
-                meas_type_code=int(arrays["meas_type_code"][idx]),
-            )
-        return state_meta
-
-    @property
-    def state_meta(self) -> List[StateMeta]:
-        cache = getattr(self, "_state_meta_cache", None)
-        if cache is None:
-            cache = self._build_state_meta()
-            self._state_meta_cache = cache
-        return cache
-
-    @state_meta.setter
-    def state_meta(self, value) -> None:
-        self._state_meta_cache = value
-        self._state_labels_cache = None
-
-    @property
-    def state_labels(self) -> List[str]:
-        cache = getattr(self, "_state_labels_cache", None)
-        if cache is None:
-            meta_cache = getattr(self, "_state_meta_cache", None)
-            if meta_cache is None:
-                labels = [str(label) for label in np.asarray(self._state_meta_arrays_ref()["legacy_label"], dtype=object)]
-                cache = labels if all(labels) else state_labels_from_metadata(self.state_meta)
-            else:
-                labels = [meta.legacy_label for meta in meta_cache]
-                cache = labels if all(labels) else state_labels_from_metadata(meta_cache)
-            self._state_labels_cache = cache
-        return cache
-
-    @state_labels.setter
-    def state_labels(self, value) -> None:
-        self._state_labels_cache = value
-
     def finalize_prepare(
         self,
         *,
@@ -1411,13 +1356,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 initial_state = self.initial_state()
                 active_plan_tables = self._active_measurement_plan_tables_ref()
                 initial_h = self.jacobian_sparse(initial_state, active_plan_tables)
-                self._cache_observability_matrix(
-                    fast_observability,
-                    initial_state,
-                    active_plan_tables,
-                    initial_h,
-                    cache_lower_normal_plan=False,
-                )
                 fast_cache_args = (fast_observability, initial_state, active_plan_tables, initial_h)
             self._record_profile_time("init.targeted_observability_pseudo", time.perf_counter() - stage_start)
             if fast_cache_args is not None:
@@ -1471,70 +1409,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             self._warn_required_runtime_missing(name, context)
         return np.asarray(value, dtype=dtype)
 
-    def _warn_missing_required_active_measurements(self, context: str) -> None:
-        warnings.warn(
-            f"AC SE requires active_measurements during {context}; temporary rebuild fallback is disabled.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
-    def _active_measurement_table_ref(self) -> MeasurementTable:
-        table = getattr(self, "active_measurement_table", None)
-        if table is None:
-            active = getattr(self, "active_measurements", None)
-            table = getattr(active, "table", None)
-        if table is None:
-            self._warn_missing_required_active_measurements("active measurement table access")
-            raise RuntimeError("AC SE requires active_measurement_table for active array execution")
-        return table
-
-    def _active_measurement_count(self) -> int:
-        return int(self._active_measurement_table_ref().idx.size)
-
-    def _measurement_count(self, measurements_or_plan_tables=None) -> int:
-        if measurements_or_plan_tables is None:
-            return self._active_measurement_count()
-        if isinstance(measurements_or_plan_tables, dict) or isinstance(measurements_or_plan_tables, MeasurementPlanTable):
-            return int(self._common_measurement_plan_table(measurements_or_plan_tables).row.size)
-        return len(measurements_or_plan_tables)
-
-    def _active_measurement_plan_table(self, plan_name: str) -> MeasurementPlanTable:
-        return self._active_measurement_plan_tables_ref()[plan_name]
-
-    def _active_measurement_plan_tables_ref(self) -> Dict[str, MeasurementPlanTable]:
-        plan_tables = getattr(self, "_active_measurement_plan_tables_cache", None)
-        if plan_tables is None:
-            plan_tables = self._active_measurement_plan_tables(self._active_measurement_table_ref())
-            self._active_measurement_plan_tables_cache = plan_tables
-        return plan_tables
-
-    def _measurement_plan_tables_are_active(self, plan_tables: Dict[str, MeasurementPlanTable]) -> bool:
-        return plan_tables is getattr(self, "_active_measurement_plan_tables_cache", None)
-
-    @staticmethod
-    def _common_measurement_plan_table(plan_tables) -> MeasurementPlanTable:
-        if isinstance(plan_tables, MeasurementPlanTable):
-            return plan_tables
-        if not isinstance(plan_tables, dict) or not plan_tables:
-            raise TypeError("AC SE measurement runtime requires MeasurementPlanTable objects")
-        table = plan_tables.get("simple")
-        if table is not None:
-            return table
-        return next(iter(plan_tables.values()))
-
-    def _measurement_plan_tables_for(self, measurements_or_plan_tables=None) -> Dict[str, MeasurementPlanTable]:
-        if isinstance(measurements_or_plan_tables, dict):
-            return measurements_or_plan_tables
-        if isinstance(measurements_or_plan_tables, MeasurementPlanTable):
-            return {"simple": measurements_or_plan_tables}
-        if measurements_or_plan_tables is None:
-            return self._active_measurement_plan_tables_ref()
-        measurements = self._normalize_measurements(measurements_or_plan_tables)
-        if measurements is None:
-            return self._active_measurement_plan_tables_ref()
-        table = self._measurement_table_for_indexed_plan(measurements)
-        return self._active_measurement_plan_tables(table)
-
     def install_measurement_runtime(self, measurements) -> Dict[str, MeasurementPlanTable]:
         """Install a delegated AC measurement block as the active array runtime."""
         plan_tables = self._measurement_plan_tables_for(measurements)
@@ -1546,6 +1420,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self.active_measurement_table = common_table
         self.active_z = np.asarray(common_table.value, dtype=np.float64)
         self.active_weight = np.asarray(common_table.weight, dtype=np.float64)
+        self.active_uniform_weight = self._uniform_weight(self.active_weight)
+        self.active_weights_are_uniform = self.active_uniform_weight is not None
         self._allow_nonflat_fast_observability_certificate = True
         self._active_branch_transformer_vector_plan = None
         self._active_zero_current_vector_plan = None
@@ -1553,6 +1429,23 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._active_balance_measurement_plan = None
         self._active_generator_measurement_plan = None
         self._active_acac_measurement_plan = None
+        self._branch_transformer_vector_plan_cache = {}
+        self._simple_jacobian_plan_cache = {}
+        self._zero_current_vector_plan_cache = {}
+        self._generator_measurement_plan_cache = {}
+        self._acac_measurement_plan_cache = {}
+        self._balance_measurement_plan_cache = {}
+        self._active_normal_pattern = None
+        self._active_normal_assembly_plan = None
+        self._active_lower_normal_plan = None
+        self._initial_observability_cache = None
+        self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_bad_data_cache = None
+        self._last_leverage_cache = None
         vector_plans = self._vector_plans_for_measurement_plan_tables(plan_tables)
         handled = np.zeros(len(measurements), dtype=bool)
         handled_valid = True
@@ -1717,49 +1610,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "acac": self._build_acac_measurement_plan_from_table(plan_tables["acac"]),
         }
 
-    def _observability_cache_allowed(self) -> bool:
-        return "jacobian_sparse" not in getattr(self, "__dict__", {})
-
-    def _aat_normal_solver_enabled(self) -> bool:
-        if not is_aat_normal_solver_available():
-            return False
-        if self.matrix_dump_dir is not None:
-            return False
-        if int(getattr(self, "n_state", 0)) < _AAT_NORMAL_SOLVER_MIN_STATE:
-            return False
-        return bool(
-            getattr(self, "_array_only_runtime", False)
-            or getattr(self, "_array_only_estimate_result", False)
-        )
-
-    def _observability_matrix_cache_for(
-        self,
-        result: Optional[ObservabilityResult],
-        measurements: Sequence[Measurement],
-        x: np.ndarray,
-    ):
-        cache = getattr(self, "_observability_matrix_cache", None)
-        if cache is None or cache.get("result") is not result:
-            return None
-        if cache.get("measurements") is not measurements:
-            return None
-        cached_x = cache.get("x")
-        x_array = np.asarray(x, dtype=np.float64)
-        if cached_x is None or cached_x.shape != x_array.shape or not np.array_equal(cached_x, x_array):
-            return None
-        return cache
-
-    def _restore_active_lower_normal_plan_from_observability_cache(
-        self,
-        result: Optional[ObservabilityResult],
-    ) -> None:
-        cache = getattr(self, "_observability_matrix_cache", None)
-        if cache is None or cache.get("result") is not result:
-            return
-        lower_normal_plan = cache.get("lower_normal_plan")
-        if lower_normal_plan is not None:
-            self._active_lower_normal_plan = lower_normal_plan
-
     def _invalidate_ac_angle_measurements_in_table(self, table: Optional[MeasurementTable]) -> None:
         """强制屏蔽交流系统全部相角量测，确保不进入种子、活跃量测或状态估计。"""
         if table is None:
@@ -1889,9 +1739,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
             self._warn_missing_required_active_measurements("incremental active measurement update")
             return False
         appended_table = _measurement_table_from_measurements(appended_measurements)
+        appended_w = np.asarray(appended_table.weight, dtype=np.float64)
         if np.any(
             (~np.asarray(appended_table.valid, dtype=bool))
-            | (np.asarray(appended_table.weight, dtype=np.float64) <= 0.0)
+            | (~np.isfinite(appended_w))
+            | (appended_w <= 0.0)
         ):
             return False
         appended_device_pos = getattr(appended_table, "device_pos", None)
@@ -2142,30 +1994,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             np.asarray([meas.value for meas in measurements], dtype=np.float64),
             np.asarray([meas.weight for meas in measurements], dtype=np.float64),
         )
-
-    @staticmethod
-    def _uniform_weight(weight: np.ndarray) -> Optional[float]:
-        if weight.size == 0:
-            return None
-        first_weight = float(weight[0])
-        return first_weight if bool(np.all(weight == first_weight)) else None
-
-    def _measurement_residual(
-        self,
-        z: np.ndarray,
-        z_est: np.ndarray,
-        measurements: Sequence[Measurement],
-        *,
-        out: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        if out is None:
-            return np.subtract(z, z_est, dtype=np.float64)
-        np.subtract(z, z_est, out=out)
-        return out
-
-    @staticmethod
-    def _weighted_objective(weight: np.ndarray, residual: np.ndarray) -> float:
-        return 0.5 * float(np.einsum("i,i,i->", weight, residual, residual, optimize=False))
 
     def _load_network(self, e_file: Path) -> SimpleNamespace:
         """Read the AC case into PPC/base/topology only."""
@@ -2994,138 +2822,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             out[in_range] = lookup[rows[in_range].astype(np.intp, copy=False)]
         return out
 
-    @staticmethod
-    def _measurement_key_array_from_cache(measurement_keys) -> np.ndarray:
-        if isinstance(measurement_keys, np.ndarray):
-            keys = np.asarray(measurement_keys, dtype=np.int64).reshape(-1)
-        elif isinstance(measurement_keys, _PackedMeasurementKeyCache):
-            return measurement_keys._key_array()
-        elif not measurement_keys:
-            return np.empty(0, dtype=np.int64)
-        else:
-            keys = np.fromiter(
-                (int(key) for key in measurement_keys),
-                dtype=np.int64,
-                count=len(measurement_keys),
-            )
-        if keys.size == 0:
-            return keys.astype(np.int64, copy=False)
-        return keys.astype(np.int64, copy=False)
-
-    def _set_active_key_caches(self, measurement_keys: set) -> None:
-        key_array = self._measurement_key_array_from_cache(measurement_keys)
-        key_set = measurement_keys if isinstance(measurement_keys, set) else set(key_array.astype(object, copy=False))
-        self._set_active_key_caches_from_array(key_array, key_set)
-
-    def _set_active_key_caches_from_array(self, key_array: np.ndarray, key_set: Optional[set] = None) -> None:
-        key_array = np.asarray(key_array, dtype=np.int64).reshape(-1)
-        if key_set is None:
-            key_set = _PackedMeasurementKeyCache(self)
-            self._active_measurement_keys = key_set
-            self._active_measurement_code_pos_cache = key_set
-        else:
-            self._active_measurement_keys = key_set
-        self._active_measurement_code_pos_cache = key_set
-        self._active_measurement_key_array_cache = key_array
-        self._active_measurement_key_sorted_array_cache = None
-
-    def _append_active_measurement_key_array_cache(self, measurement_keys) -> None:
-        key_array = np.asarray(measurement_keys, dtype=np.int64).reshape(-1)
-        if key_array.size == 0:
-            return
-        key_array = key_array.astype(np.int64, copy=False)
-        current = getattr(self, "_active_measurement_key_array_cache", None)
-        if current is None or np.asarray(current).size == 0:
-            self._active_measurement_key_array_cache = key_array.copy()
-        else:
-            self._active_measurement_key_array_cache = np.concatenate(
-                (
-                    np.asarray(current, dtype=np.int64),
-                    key_array,
-                )
-            )
-        self._active_measurement_key_sorted_array_cache = None
-        seen_cache_ids = set()
-        for attr in (
-            "_active_measurement_keys",
-            "_active_measurement_code_pos_cache",
-        ):
-            cache = getattr(self, attr, None)
-            cache_id = id(cache)
-            if cache is None or cache_id in seen_cache_ids:
-                continue
-            seen_cache_ids.add(cache_id)
-            if isinstance(cache, _PackedMeasurementKeyCache):
-                cache._update_materialized(key_array)
-            elif isinstance(cache, set):
-                cache.update(key_array.astype(object, copy=False))
-
-    @staticmethod
-    def _active_measurement_key(device_type_code: int, device_pos: int, meas_type_code: int) -> int:
-        return (
-            (int(device_type_code) << (_ACTIVE_DEVICE_KEY_POS_BITS + _ACTIVE_MEASUREMENT_KEY_MEAS_BITS))
-            | (int(device_pos) << _ACTIVE_MEASUREMENT_KEY_MEAS_BITS)
-            | int(meas_type_code)
-        )
-
-    @staticmethod
-    def _active_measurement_key_array(
-        device_type_code: np.ndarray,
-        device_pos: np.ndarray,
-        meas_type_code: np.ndarray,
-    ) -> np.ndarray:
-        type_values = np.asarray(device_type_code, dtype=np.int64)
-        pos_values = np.asarray(device_pos, dtype=np.int64)
-        meas_values = np.asarray(meas_type_code, dtype=np.int64)
-        return (
-            (type_values << (_ACTIVE_DEVICE_KEY_POS_BITS + _ACTIVE_MEASUREMENT_KEY_MEAS_BITS))
-            | (pos_values << _ACTIVE_MEASUREMENT_KEY_MEAS_BITS)
-            | meas_values
-        )
-
-    @staticmethod
-    def _active_measurement_key_array_for_type(
-        device_type_code: int,
-        device_pos: np.ndarray,
-        meas_type_code: int,
-    ) -> np.ndarray:
-        pos_values = np.asarray(device_pos, dtype=np.int64)
-        return (
-            (np.int64(int(device_type_code)) << (_ACTIVE_DEVICE_KEY_POS_BITS + _ACTIVE_MEASUREMENT_KEY_MEAS_BITS))
-            | (pos_values << _ACTIVE_MEASUREMENT_KEY_MEAS_BITS)
-            | np.int64(int(meas_type_code))
-        )
-
-    @staticmethod
-    def _active_key_array_from_arrays(
-        device_type_code: np.ndarray,
-        device_pos: np.ndarray,
-        meas_type_code: np.ndarray,
-        active_mask: np.ndarray,
-    ) -> np.ndarray:
-        active_values = np.asarray(active_mask, dtype=bool)
-        pos_all = np.asarray(device_pos, dtype=np.int64)
-        if active_values.size == pos_all.size and active_values.size and bool(np.all(active_values)):
-            valid_pos = pos_all >= 0
-            if bool(np.all(valid_pos)):
-                return ACStateEstimator._active_measurement_key_array(
-                    device_type_code,
-                    pos_all,
-                    meas_type_code,
-                ).astype(np.int64, copy=False)
-        rows = np.flatnonzero(active_values).astype(np.int64, copy=False)
-        if rows.size == 0:
-            return np.empty(0, dtype=np.int64)
-        pos_values = pos_all[rows]
-        valid_pos = pos_values >= 0
-        if not np.any(valid_pos):
-            return np.empty(0, dtype=np.int64)
-        return ACStateEstimator._active_measurement_key_array(
-            np.asarray(device_type_code, dtype=np.int16)[rows][valid_pos],
-            pos_values[valid_pos],
-            np.asarray(meas_type_code, dtype=np.int16)[rows][valid_pos],
-        ).astype(np.int64, copy=False)
-
     def _voltage_best_from_arrays(
         self,
         table: MeasurementTable,
@@ -3666,66 +3362,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._active_measurement_keys = keys
         self._active_measurement_code_pos_cache = keys
         return keys
-
-    def _active_measurement_key_array_ref(self) -> np.ndarray:
-        """Return active measurement keys as an int64 array for vectorized membership checks."""
-        code_cache = getattr(self, "_active_measurement_code_pos_cache", None)
-        if code_cache is not None and code_cache is not getattr(self, "_active_measurement_keys", None):
-            key_array = self._measurement_key_array_from_cache(code_cache)
-            self._active_measurement_key_array_cache = key_array
-            return key_array
-        key_array = getattr(self, "_active_measurement_key_array_cache", None)
-        if key_array is not None:
-            return np.asarray(key_array, dtype=np.int64)
-        keys = self._active_measurement_keys_ref()
-        key_array = self._measurement_key_array_from_cache(keys)
-        self._active_measurement_key_array_cache = key_array
-        return key_array
-
-    def _active_measurement_key_sorted_array_ref(self) -> np.ndarray:
-        """Return active measurement keys sorted once for repeated vector membership probes."""
-        sorted_cache = getattr(self, "_active_measurement_key_sorted_array_cache", None)
-        key_array = self._active_measurement_key_array_ref()
-        cache_key = (id(key_array), int(np.asarray(key_array).size))
-        if isinstance(sorted_cache, tuple) and len(sorted_cache) == 2 and sorted_cache[0] == cache_key:
-            return sorted_cache[1]
-        keys = np.asarray(key_array, dtype=np.int64).reshape(-1)
-        sorted_keys = np.sort(keys) if keys.size else np.empty(0, dtype=np.int64)
-        self._active_measurement_key_sorted_array_cache = (cache_key, sorted_keys)
-        return sorted_keys
-
-    def _active_measurement_key_set_ref(self) -> set:
-        """Return active measurement keys as a Python set for O(1) single-key membership probes."""
-        key_array = self._active_measurement_key_array_ref()
-        cache_key = (id(key_array), int(np.asarray(key_array).size))
-        cached = getattr(self, "_active_measurement_key_set_cache", None)
-        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
-            return cached[1]
-        keys = np.asarray(key_array, dtype=np.int64).reshape(-1)
-        key_set = set(keys.tolist())
-        self._active_measurement_key_set_cache = (cache_key, key_set)
-        return key_set
-
-    def _active_measurement_key_membership(self, keys: np.ndarray) -> np.ndarray:
-        """Vectorized membership against packed active measurement keys without np.isin uniquing."""
-        probe = np.asarray(keys, dtype=np.int64).reshape(-1)
-        if probe.size == 0:
-            return np.zeros(0, dtype=bool)
-        sorted_keys = self._active_measurement_key_sorted_array_ref()
-        if sorted_keys.size == 0:
-            return np.zeros(probe.size, dtype=bool)
-        pos = np.searchsorted(sorted_keys, probe)
-        in_range = pos < sorted_keys.size
-        out = np.zeros(probe.size, dtype=bool)
-        if np.any(in_range):
-            idx = np.flatnonzero(in_range)
-            out[idx] = sorted_keys[pos[idx].astype(np.intp, copy=False)] == probe[idx]
-        return out
-
-    def _next_measurement_idx(self) -> int:
-        if not hasattr(self, "_max_measurement_idx"):
-            self._refresh_measurement_summary_cache()
-        return int(self._max_measurement_idx) + 1
 
     def _refresh_measurement_summary_cache(self) -> None:
         """Cache active measurement key sets and max row id for initialization scans."""
@@ -7784,28 +7420,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             )
         return result
 
-    def _slice_measurement_plan_tables(
-        self,
-        plan_tables: Dict[str, MeasurementPlanTable],
-        keep_rows: np.ndarray,
-    ) -> Dict[str, MeasurementPlanTable]:
-        """按保留行索引一次性切片量测计划表（供零权重掩码坏数据剔除收尾使用）。"""
-        base_plan = self._common_measurement_plan_table(plan_tables)
-        keep_idx = np.asarray(keep_rows, dtype=np.int64)
-        shrunk_table = measurement_table_take(base_plan.table, keep_idx)
-        row = np.arange(keep_idx.size, dtype=np.int64)
-        shrunk: Dict[str, MeasurementPlanTable] = {}
-        for name, plan in plan_tables.items():
-            shrunk[name] = MeasurementPlanTable(
-                table=shrunk_table,
-                row=row,
-                device_type_code=np.asarray(plan.device_type_code, dtype=np.int16)[keep_idx],
-                meas_kind=np.asarray(plan.meas_kind, dtype=np.int16)[keep_idx],
-                device_pos=np.asarray(plan.device_pos, dtype=np.int64)[keep_idx],
-                handled=np.asarray(plan.handled, dtype=bool)[keep_idx],
-            )
-        return shrunk
-
     def _branch_transformer_vector_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, np.ndarray]:
         if measurements is None:
             active_plan = getattr(self, "_active_branch_transformer_vector_plan", None)
@@ -10177,11 +9791,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
         """Assemble the WLS measurement Jacobian directly as sparse CSR triplets."""
         return self._assemble_jacobian(x, measurements, sparse=True)
 
-    def jacobian(self, x: np.ndarray, measurements: Optional[object] = None) -> np.ndarray:
-        """返回稠密量测雅可比矩阵（与 DC/Hybrid SE 接口保持一致）。"""
-        H = self.jacobian_sparse(x, measurements)
-        return H.toarray() if hasattr(H, "toarray") else np.asarray(H, dtype=np.float64)
-
     def _has_active_ac_current_measurements(self, measurement_plan_tables) -> bool:
         """判断当前量测计划表中是否存在任意交流电流量测行。"""
         vector_plans = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables)
@@ -10510,8 +10119,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             src_tbl_ac = getattr(measurements, "table", None)
         ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
         if matrix_is_empty(H):
+            is_obs_empty = int(self.n_state) == 0
             return enrich_observability_transparency(
-                ObservabilityResult(False, 0, self.n_state, 0, self.n_state, np.array([]), []),
+                ObservabilityResult(is_obs_empty, 0, self.n_state, 0, self.n_state, np.array([]), []),
                 measurement_table=src_tbl_ac,
                 pseudo_count=0,
             )
@@ -11147,11 +10757,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         self._active_normal_assembly_plan = None
                     if observability_cache is not None:
                         observability_cache["normal_assembly_plan"] = None
-                if lower_normal_plan is not None and (
-                    not issparse(H)
-                    or tuple(H.shape) != lower_normal_plan.shape
-                    or int(H.nnz) != int(lower_normal_plan.h_indices.size)
-                ):
+                if lower_normal_plan is not None and not lower_normal_plan.matches(H):
                     lower_normal_plan = None
                     if active_measurement_run:
                         self._active_lower_normal_plan = None
