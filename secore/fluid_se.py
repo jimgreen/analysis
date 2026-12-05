@@ -5955,6 +5955,32 @@ class FluidStateEstimator:
                 out["enthalpy_upper"] = h_src + max(30.0, float(self.MAXIMUM_PRINCIPLE_ENTHALPY_MARGIN) * h_src)
         return out
 
+    # 平启动零流量奇点停滞判据：阻尼已升至该量级且迭代步数不超过该值仍未收敛，视为所有试探步均被拒绝的完全停滞
+    _FLAT_STALL_MIN_DAMPING = 10.0
+    _FLAT_STALL_MAX_ITERATIONS = 16
+
+    def _flat_start_retry_seed(self, x0: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        """若本次求解从平启动出发且模型初值与之不同，返回模型初值作为停滞重试种子，否则返回 None。
+
+        须在首次求解之前取得：首次求解结束后可能把（未收敛的）状态写回网络模型。
+        """
+        try:
+            x_flat = self.initial_state(flat_start=True)
+            if x0 is None:
+                if not bool(self.params.flat_start):
+                    return None
+            else:
+                x_used = np.asarray(x0, dtype=np.float64)
+                if x_used.shape != x_flat.shape or not np.allclose(x_used, x_flat, rtol=0.0, atol=1e-12):
+                    return None
+            x_model = self.initial_state(flat_start=False)
+            if x_model.shape != x_flat.shape or np.allclose(x_model, x_flat, rtol=1e-9, atol=1e-9):
+                return None
+            return x_model
+        except Exception as exc:  # noqa: BLE001
+            warn_suppressed_exception("流体平启动停滞重试种子构造", exc)
+            return None
+
     def estimate(
         self,
         *,
@@ -5968,7 +5994,14 @@ class FluidStateEstimator:
         _allow_bdr_inexact_stop: bool = False,
         _allow_curvature_stall_handoff: bool = False,
         _write_back: Optional[bool] = None,
+        _allow_flat_stall_retry: bool = True,
     ) -> EstimateResult:
+        """流体网络 WLS 状态估计。
+
+        平启动时全岛压力相同、无源支路流量为零，节点比焓/温度混合守恒在零流量处不可微，可能导致
+        全部试探步被拒、阻尼升至上限而完全停滞；此时若网络模型初值（E 文件状态）与平启动不同，
+        则以模型初值重试一次，取收敛或目标函数更低的结果（仅作用于非限步、确为平启动起点的完整求解）。
+        """
         if not self.prepared:
             self.prepare()
         obs = observability or self.analyze_observability(add_pseudo=True)
@@ -7673,6 +7706,17 @@ class FluidStateEstimator:
         ):
             result._iter_capped = True
         self.result = result
+        # 平启动零流量奇点完全停滞判定（仅非限步完整求解）；重试种子须在写回网络模型之前取得
+        flat_retry_seed = None
+        if (
+            _allow_flat_stall_retry
+            and _max_iter_cap is None
+            and not converged
+            and not bool(getattr(result, "_iter_capped", False))
+            and float(getattr(result, "_final_lm_damping", 0.0)) >= float(self._FLAT_STALL_MIN_DAMPING)
+            and int(iteration) <= int(self._FLAT_STALL_MAX_ITERATIONS)
+        ):
+            flat_retry_seed = self._flat_start_retry_seed(x0)
         do_wb_f = (int(getattr(self, "_suppress_write_back_depth", 0)) == 0) if _write_back is None else bool(_write_back)
         if do_wb_f:
             self._write_back_state(x)
@@ -7680,6 +7724,26 @@ class FluidStateEstimator:
         if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
             _bdr_acc[0] += int(iteration)
             _bdr_acc[1] += 1
+        if flat_retry_seed is not None:
+            retry = self.estimate(
+                x0=flat_retry_seed,
+                observability=observability,
+                _weight_override=_weight_override,
+                _hint_lm_damping=_hint_lm_damping,
+                _max_iter_cap=_max_iter_cap,
+                _huber_irls_k=_huber_irls_k,
+                _skip_terminal_alm=_skip_terminal_alm,
+                _allow_bdr_inexact_stop=_allow_bdr_inexact_stop,
+                _allow_curvature_stall_handoff=_allow_curvature_stall_handoff,
+                _write_back=_write_back,
+                _allow_flat_stall_retry=False,
+            )
+            if retry is not None and (bool(retry.converged) or float(retry.objective) < float(result.objective)):
+                return retry
+            # 重试未改善：恢复首次结果及其写回状态
+            self.result = result
+            if do_wb_f:
+                self._write_back_state(x)
         return result
 
     def _run_fluid_alm_projection(

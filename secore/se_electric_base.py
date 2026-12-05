@@ -264,6 +264,10 @@ class BaseElectricStateEstimator:
             return {"simple": measurements_or_plan_tables}
         if measurements_or_plan_tables is None:
             return self._active_measurement_plan_tables_ref()
+        if measurements_or_plan_tables is getattr(self, "active_measurements", None):
+            # 委托/子估计器常被上层直接传入与自身共享的 active_measurements 对象，
+            # 复用已缓存的活跃量测计划，避免每次求值/雅可比都重建全部向量化计划
+            return self._active_measurement_plan_tables_ref()
         measurements = self._normalize_measurements(measurements_or_plan_tables)
         if measurements is None:
             return self._active_measurement_plan_tables_ref()
