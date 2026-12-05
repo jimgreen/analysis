@@ -35,6 +35,7 @@ from secore.se_math import (
     bound_infeasibility_certificate_rows,
     build_electric_measurement_group_ids,
     build_normal_equations,
+    check_active_structural_full_rank,
     clone_csr_data_shallow,
     compute_adaptive_bad_threshold,
     compute_electric_lookahead_conjunctive_residuals,
@@ -255,6 +256,7 @@ def run_initial_robust_warmup_stage(
     allow_partial_oob_usable: bool = False,
     shared_aat_solver: Any = None,
     shared_aat_plan: Any = None,
+    invalidate_factor_fn: Optional[Callable[[], None]] = None,
 ) -> Tuple[Any, np.ndarray, Optional[List[Any]]]:
     """统一初算未收敛 / 收敛残差异常 Schweppe-GM/Huber IRLS 鲁棒预热编排引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -391,11 +393,15 @@ def run_initial_robust_warmup_stage(
             result.x = x_hub_seed.copy()
             result.z_est = z_seed
             result.residual = r_seed
+            if hasattr(result, "gain"):
+                result.gain = None
             if hasattr(result, "objective"):
                 result.objective = 0.5 * float(np.dot(base_weights, r_seed * r_seed))
             if hasattr(result, "residual_inf"):
                 act_m_h = base_weights > 0.0
                 result.residual_inf = float(np.linalg.norm(r_seed[act_m_h], np.inf)) if np.any(act_m_h) else 0.0
+            if invalidate_factor_fn is not None:
+                invalidate_factor_fn()
     return result, x0, huber_warmup_items
 
 
@@ -1980,14 +1986,19 @@ def run_electric_identify_bad_data(
     n_eff_init = int(np.count_nonzero((~is_pseudo) & (weights > 0.0)))
     eff_threshold, _ = compute_adaptive_bad_threshold(base_threshold, n_eff_init)
     if result.residual.size and eff_threshold > 0.0 and np.all(np.isfinite(result.residual)):
-        # 仅当所有非保护活跃行在极保守 Ω>=1e-12 上界下均远低于门限时安全快退；
-        # 返回真实尺度归一化下界 |r|*sqrt(w) 避免将放大 1e6 倍的哨兵上界直接写入报表
+        # 仅当所有非保护活跃行在保守下界 Ω_floor = min(1e-12, 1e-12 / max(w, 1)) 及严格下界 |r|*sqrt(w) 下均低于门限时快退；
+        # 避免 w_i > 1e12 的超高权量测因 1/w_i < 1e-12 导致 |r|/sqrt(1e-12) 失效而漏报坏数据
         cand_mask = (~is_pseudo) & (weights > 0.0) & np.isfinite(weights)
         if np.any(cand_mask):
-            max_upper = float(np.max(np.abs(result.residual[cand_mask])) / np.sqrt(1e-12))
+            r_cand = np.abs(result.residual[cand_mask])
+            w_cand = weights[cand_mask]
+            omega_floor = np.minimum(1e-12, 1e-12 / np.maximum(w_cand, 1.0))
+            max_upper = float(np.max(r_cand / np.sqrt(omega_floor)))
+            max_lower = float(np.max(r_cand * np.sqrt(w_cand)))
         else:
             max_upper = 0.0
-        if max_upper <= float(eff_threshold):
+            max_lower = 0.0
+        if max_upper <= float(eff_threshold) and max_lower <= float(eff_threshold):
             estimator._record_profile_time("bad_data.fast_residual_bound", 0.0)
             if profile_start is not None:
                 estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
@@ -2180,3 +2191,134 @@ def run_electric_identify_bad_data(
     if profile_start is not None:
         estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
     return bad_items, normalized
+
+
+def refresh_electric_bdr_exact_factor(
+    estimator: Any,
+    result: EstimateResult,
+    cur_factor: Any,
+    *,
+    shared_aat_solver: Any,
+    shared_aat_plan: Any,
+    masked_weights: np.ndarray,
+    refine_estimate_fn: Callable[[], EstimateResult],
+    extract_factor_fn: Callable[[EstimateResult], Any],
+    key_by_H: bool = False,
+) -> Tuple[bool, EstimateResult, Any]:
+    """统一电侧 BDR（AC / DC / Hybrid）延迟 Woodbury 因子精确刷新器。
+
+    优先在最新状态点原位做一次精确 CHOLMOD 数值分解；若当前解为稳健改权收敛解则禁止用原始权重重跑覆盖；
+    否则调用 ``refine_estimate_fn`` 做一次精确求解并同步因子。
+    """
+    if not getattr(result, "_factor_deferred", False) and not getattr(cur_factor, "is_woodbury_solver", False):
+        return True, result, cur_factor
+    if (
+        result.H is not None
+        and shared_aat_solver is not None
+        and shared_aat_plan is not None
+        and shared_aat_solver.last_cholmod_factor is not None
+        and is_sparse_matrix(result.H)
+        and tuple(result.H.shape) == shared_aat_plan.shape
+        and int(result.H.nnz) == int(shared_aat_plan.h_indices.size)
+    ):
+        try:
+            t_ref = time.perf_counter() if estimator.profile_enabled else None
+            normal_operand, _ = shared_aat_plan.assemble(
+                result.H,
+                result.residual,
+                masked_weights,
+                uniform_weight=None,
+                weights_are_uniform=False,
+                weighted_residual=None,
+                assume_fixed_weights=False,
+                copy_rhs=False,
+                assume_pattern_matches=True,
+            )
+            shared_aat_solver.last_cholmod_factor.cholesky_AAt_inplace(normal_operand)
+            shared_aat_solver._last_normal_operand = normal_operand
+            cur_factor = shared_aat_solver.last_cholmod_factor
+            result._factor_deferred = False
+            result._inplace_factor_modified = True
+            chol_key = id(result.H) if key_by_H else id(result)
+            estimator._last_estimate_cholmod_factor = (chol_key, cur_factor)
+            estimator._last_estimate_linear_factor = (id(result), cur_factor)
+            estimator._last_factor_snapshot = make_factor_snapshot(
+                result.H,
+                shared_aat_solver,
+                cur_factor,
+                is_unscaled_undamped=True,
+            )
+            if t_ref is not None:
+                estimator._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
+            return True, result, cur_factor
+        except Exception:
+            pass
+    if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
+        result._factor_deferred = False
+        cur_factor = None
+        estimator._last_estimate_cholmod_factor = None
+        estimator._last_estimate_linear_factor = None
+        estimator._last_factor_snapshot = None
+        return False, result, None
+    refined = refine_estimate_fn()
+    if refined.converged or not result.converged:
+        result = refined
+        cur_factor = extract_factor_fn(result)
+        return (cur_factor is not None), result, cur_factor
+    result._factor_deferred = False
+    return False, result, None
+
+
+def check_electric_removal_singularity(
+    trial_res: EstimateResult,
+    prev_res: EstimateResult,
+    *,
+    n_state: int,
+    n_base: int,
+    active_mask: np.ndarray,
+    masked_weights: np.ndarray,
+    check_coarse_stopped: bool = True,
+) -> bool:
+    """统一电侧 BDR（AC / DC / Hybrid）剔除试探结构/数值奇异性判定。"""
+    t_obs = getattr(trial_res, "observability", None)
+    if t_obs is not None and not t_obs.observable:
+        return True
+    prev_spd_bad = bool(getattr(prev_res, "_undamped_spd_failed", False))
+    trial_spd_bad = bool(getattr(trial_res, "_undamped_spd_failed", False))
+    coarse_flag = bool(getattr(trial_res, "_coarse_stopped", False)) if check_coarse_stopped else False
+    skip_large_rank_chk = (
+        int(n_state) >= 5000
+        and not trial_spd_bad
+        and (bool(getattr(trial_res, "_iter_capped", False)) or coarse_flag)
+    )
+    if (trial_spd_bad or (not trial_res.converged)) and not skip_large_rank_chk:
+        H_chk = trial_res.H if trial_res.H is not None else prev_res.H
+        if H_chk is not None and int(H_chk.shape[0]) == int(n_base):
+            if not check_active_structural_full_rank(H_chk, active_mask, masked_weights):
+                return True
+    if trial_spd_bad and not prev_spd_bad:
+        return True
+    return False
+
+
+def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
+    """捕获电侧估计器 BDR 因子缓存与迭代累加器快照，供事务性试探失败回滚使用。"""
+    acc = getattr(estimator, "_bdr_iter_accum", None)
+    return (
+        getattr(estimator, "_last_estimate_cholmod_factor", None),
+        getattr(estimator, "_last_estimate_linear_factor", None),
+        getattr(estimator, "_last_estimate_aat_runtime", None),
+        getattr(estimator, "_last_factor_snapshot", None),
+        list(acc) if isinstance(acc, list) else None,
+    )
+
+
+def restore_electric_bdr_runtime(estimator: Any, snap: tuple) -> None:
+    """将电侧估计器 BDR 因子缓存与迭代累加器恢复至 ``snapshot_electric_bdr_runtime`` 保存的状态。"""
+    estimator._last_estimate_cholmod_factor = snap[0]
+    estimator._last_estimate_linear_factor = snap[1]
+    estimator._last_estimate_aat_runtime = snap[2]
+    estimator._last_factor_snapshot = snap[3]
+    acc = getattr(estimator, "_bdr_iter_accum", None)
+    if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
+        acc[:] = snap[4]

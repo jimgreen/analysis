@@ -326,18 +326,19 @@ def check_device_bounds_violation(
         hi_eff = np.where(hi_o > 0.0, k * hi_o, hi_o + (k - 1.0) * np.abs(hi_o))
         if symmetric_upper:
             pos_hi = hi_o > 0.0
-            bad_o = np.where(pos_hi, (val_o < -k * hi_o) | (val_o > hi_eff), val_o > hi_eff)
+            bad_o = (~np.isfinite(val_o)) | np.where(pos_hi, (val_o < -k * hi_o) | (val_o > hi_eff), val_o > hi_eff)
         else:
-            bad_o = val_o > hi_eff
+            bad_o = (~np.isfinite(val_o)) | (val_o > hi_eff)
         if np.any(bad_o):
             violated[np.flatnonzero(only_hi)[bad_o]] = True
 
-    only_lo = has_lo & (~has_hi) & (np.abs(lo) > 1e-12)
+    only_lo = has_lo & (~has_hi)
     if np.any(only_lo):
         lo_o = lo[only_lo]
         val_o = vals[only_lo]
-        lo_eff = np.where(lo_o < 0.0, k * lo_o, lo_o / k)
-        bad_o = val_o < lo_eff
+        is_zero_nonneg = (lo_o >= 0.0) & (lo_o <= 1e-12)
+        lo_eff = np.where(is_zero_nonneg, -1e-9, np.where(lo_o < 0.0, k * lo_o, lo_o / k))
+        bad_o = (~np.isfinite(val_o)) | (val_o < lo_eff)
         if np.any(bad_o):
             violated[np.flatnonzero(only_lo)[bad_o]] = True
 
@@ -1290,10 +1291,8 @@ def prefilter_multi_energy_coupling_measurements(
             if sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6:
                 p_ref = abs(float(sp)) * s_c
                 drop_targets = c_rows if abs(p_c - p_ref) >= abs(p_d - p_ref) else d_rows
-            else:
-                drop_targets = c_rows if p_c >= p_d else d_rows
-            for r_bad in drop_targets:
-                _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                for r_bad in drop_targets:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
 
     return len(dropped), dropped
 

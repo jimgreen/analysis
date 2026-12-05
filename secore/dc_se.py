@@ -101,19 +101,23 @@ from paths import measurement_file, model_file
 from secore.se_bdr_engine import (
     WoodburyAnchorState,
     apply_electric_bdr_screen_outcome,
+    check_electric_removal_singularity,
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
     extract_electric_bdr_factor,
     filter_electric_fast_bad_items,
     finalize_masked_electric_result,
+    refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
     resolve_electric_bdr_caps,
+    restore_electric_bdr_runtime,
     run_electric_identify_bad_data,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
     run_terminal_huber_fallback_stage,
+    snapshot_electric_bdr_runtime,
 )
 from secore.se_math import (
     AndersonAccelerator,
@@ -130,7 +134,6 @@ from secore.se_math import (
     apply_potential_to_rate_noise_envelope,
     build_electric_measurement_group_ids,
     build_normal_equations,
-    check_active_structural_full_rank,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
@@ -142,7 +145,6 @@ from secore.se_math import (
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
-    is_aat_normal_solver_available,
     is_critical_leverage_row,
     is_sparse_matrix,
     matrix_is_empty,
@@ -166,7 +168,6 @@ from secore.se_wls_solver import (
     build_fast_full_rank_observability,
     clamp_favorable_lm_drop,
     finalize_electric_estimate_result,
-    make_factor_snapshot,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     solve_pdas_box_step,
@@ -180,7 +181,6 @@ try:
 except Exception:
     NATIVE_EVAL_DC_BRANCH_POWER_VALUES = None
     NATIVE_IS_AVAILABLE = None
-from secore.state_metadata import StateMeta, state_labels_from_metadata
 from secore.se_array_plan import (
     MeasurementPlanTable,
     append_active_measurement_view,
@@ -191,7 +191,6 @@ from secore.se_array_plan import (
 )
 from secore.se_electric_base import (
     BaseElectricStateEstimator,
-    _PackedMeasurementKeyCache,
     print_bad_data as _print_bad_data,
     print_observability as _print_observability,
 )
@@ -2125,14 +2124,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._apply_generator_p_set = self._gen_table[gen_rows, DC_GEN_COLS["p_set"]].astype(np.float64, copy=False)
         self._apply_generator_i_set = self._gen_table[gen_rows, DC_GEN_COLS["i_set"]].astype(np.float64, copy=False)
         self._apply_break_i = self._break_i_pos.astype(np.int64, copy=False)
-        self._apply_break_j = self._break_j_pos.astype(np.int64, copy=False)
         self._apply_break_pos = np.arange(
             self._zero_branch_names.size,
             self._zero_branch_names.size + self._break_names.size,
             dtype=np.int64,
         )
         self._apply_zero_branch_i = self._zero_branch_i_pos.astype(np.int64, copy=False)
-        self._apply_zero_branch_j = self._zero_branch_j_pos.astype(np.int64, copy=False)
         self._apply_zero_branch_pos = np.arange(self._zero_branch_names.size, dtype=np.int64)
         self._apply_dcdc_i = self._dcdc_i_pos.astype(np.int64, copy=False)
         self._apply_dcdc_j = self._dcdc_j_pos.astype(np.int64, copy=False)
@@ -3470,7 +3467,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             normalized=getattr(self.measurements, "normalized", False),
         )
         self.measurement_table = combined_table
-        self._max_measurement_idx = int(np.max(appended_table.idx))
+        self._max_measurement_idx = max(
+            int(getattr(self, "_max_measurement_idx", 0) or 0),
+            int(np.max(appended_table.idx)),
+        )
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
         self._weak_direction_candidate_jacobian_cache = None
@@ -6771,7 +6771,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
                 def _solve_iso_pdas_with_probe(init_mu: float, need_damp_probe: bool) -> Tuple[Optional[np.ndarray], np.ndarray, bool, float, bool]:
                     """在各向同性绝对信赖域 (G + mu I) 下执行批量 PDAS 半光滑牛顿求解；过冲或失败时自动探测合适 mu。"""
+                    nonlocal aat_factor_touched
                     if not need_damp_probe:
+                        if aat_solver is not None and pinned_cols.size == 0:
+                            aat_factor_touched = True
                         _dx_i, _pin_i, _up_i, _ok_i = solve_pdas_box_step(
                             normal_operand,
                             gain,
@@ -6805,6 +6808,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             _seen_mu.append(_mv)
                     _best_tuple = None
                     for _m_try in _seen_mu:
+                        if aat_solver is not None and pinned_cols.size == 0:
+                            aat_factor_touched = True
                         _dx_i, _pin_i, _up_i, _ok_i = solve_pdas_box_step(
                             normal_operand,
                             gain,
@@ -7702,7 +7707,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     dg_chk = np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
                 if rhs_chk.size == x.size and dg_chk.size == x.size and self.n_voltage > 0:
                     vc_chk = np.arange(0, self.n_voltage, dtype=np.int64)
-                    v_pin_lo = vc_chk[(x[vc_chk] <= float(self.voltage_floor) + 1e-4) & (rhs_chk[vc_chk] < 0.0)]
+                    v_lo_eff = self._effective_voltage_min()
+                    v_pin_lo = vc_chk[(x[vc_chk] <= v_lo_eff + 1e-4) & (rhs_chk[vc_chk] < 0.0)]
                     v_pin_hi = vc_chk[(x[vc_chk] >= float(self.voltage_max) - 1e-4) & (rhs_chk[vc_chk] > 0.0)]
                     if v_pin_lo.size:
                         rhs_chk[v_pin_lo] = 0.0
@@ -7739,7 +7745,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         if _skip_terminal_alm:
                             alm_was_skipped = True
                         else:
-                            v_lo_dc = float(self.voltage_floor)
+                            v_lo_dc = self._effective_voltage_min()
                             v_hi_dc = float(self.voltage_max)
 
                             def _clip_dc_alm(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
@@ -7874,7 +7880,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if (value_override is not None and np.asarray(value_override).size == weight_vec.size)
             else np.asarray(tbl.value, dtype=np.float64)
         )
-        v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+        v_lo, v_hi = self._effective_voltage_min(), float(self.voltage_max)
 
         def _valid_dc(xv: np.ndarray) -> bool:
             if not np.all(np.isfinite(xv)):
@@ -8289,6 +8295,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             allow_partial_oob_usable=False,
             shared_aat_solver=hub_solver_dc,
             shared_aat_plan=hub_plan_dc,
+            invalidate_factor_fn=self._invalidate_estimate_factor_caches,
         )
         shared_runtime = getattr(self, "_last_estimate_aat_runtime", None)
         shared_aat_solver = shared_runtime[0] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
@@ -8311,77 +8318,31 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         def _refresh_exact_factor_for_current() -> bool:
             """当当前解处于延迟低秩 Woodbury 状态时，在最新状态点补做 1 次精确 CHOLMOD 数值分解。"""
-            nonlocal result, cur_factor, shared_aat_solver, shared_aat_plan
-            if not getattr(result, "_factor_deferred", False) and not getattr(cur_factor, "is_woodbury_solver", False):
-                return True
-            if (
-                result.H is not None
-                and shared_aat_solver is not None
-                and shared_aat_plan is not None
-                and shared_aat_solver.last_cholmod_factor is not None
-                and is_sparse_matrix(result.H)
-                and tuple(result.H.shape) == shared_aat_plan.shape
-                and int(result.H.nnz) == int(shared_aat_plan.h_indices.size)
-            ):
-                try:
-                    t_ref = time.perf_counter() if self.profile_enabled else None
-                    normal_operand, _ = shared_aat_plan.assemble(
-                        result.H,
-                        result.residual,
-                        masked_weights,
-                        uniform_weight=None,
-                        weights_are_uniform=False,
-                        weighted_residual=None,
-                        assume_fixed_weights=False,
-                        copy_rhs=False,
-                        assume_pattern_matches=True,
-                    )
-                    shared_aat_solver.last_cholmod_factor.cholesky_AAt_inplace(normal_operand)
-                    shared_aat_solver._last_normal_operand = normal_operand
-                    cur_factor = shared_aat_solver.last_cholmod_factor
-                    result._factor_deferred = False
-                    result._inplace_factor_modified = True
-                    self._last_estimate_cholmod_factor = (id(result), cur_factor)
-                    self._last_estimate_linear_factor = (id(result), cur_factor)
-                    self._last_factor_snapshot = make_factor_snapshot(
-                        result.H,
-                        shared_aat_solver,
-                        cur_factor,
-                        is_unscaled_undamped=True,
-                    )
-                    if t_ref is not None:
-                        self._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
-                    return True
-                except Exception:
-                    pass
-            if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
-                # 稳健改权（割线凸化/Huber）已收敛解在无 CHOLMOD 原位分解时严禁用原始病态权重重跑 WLS 覆盖
-                result._factor_deferred = False
-                cur_factor = None
-                self._last_estimate_cholmod_factor = None
-                self._last_estimate_linear_factor = None
-                self._last_factor_snapshot = None
-                return False
-            refined = self.estimate(
-                base_plan_tables,
-                x0=result.x,
-                verbose=verbose,
-                _defer_observability=need_slice_finalize,
-                _weight_override=masked_weights if need_slice_finalize else None,
-                _value_override=masked_values,
-                _shared_aat_solver=shared_aat_solver,
-                _shared_aat_plan=shared_aat_plan,
-                _skip_terminal_alm=True,
-                _max_iter_cap=None,
-                _allow_bdr_coarse_stop=False,
+            nonlocal result, cur_factor
+            ok_ref, result, cur_factor = refresh_electric_bdr_exact_factor(
+                self,
+                result,
+                cur_factor,
+                shared_aat_solver=shared_aat_solver,
+                shared_aat_plan=shared_aat_plan,
+                masked_weights=masked_weights,
+                refine_estimate_fn=lambda: self.estimate(
+                    base_plan_tables,
+                    x0=result.x,
+                    verbose=verbose,
+                    _defer_observability=need_slice_finalize,
+                    _weight_override=masked_weights if need_slice_finalize else None,
+                    _value_override=masked_values,
+                    _shared_aat_solver=shared_aat_solver,
+                    _shared_aat_plan=shared_aat_plan,
+                    _skip_terminal_alm=True,
+                    _max_iter_cap=None,
+                    _allow_bdr_coarse_stop=False,
+                ),
+                extract_factor_fn=_extract_dc_factor,
+                key_by_H=False,
             )
-            if refined.converged or not result.converged:
-                result = refined
-                cur_factor = _extract_dc_factor(result)
-                return cur_factor is not None
-            result._factor_deferred = False
-            cur_factor = None
-            return False
+            return ok_ref
 
         need_slice_finalize = False
         cur_leverage = None
@@ -8459,15 +8420,24 @@ class DCStateEstimator(BaseElectricStateEstimator):
             )
 
         def _run_dc_terminal_alm(cur_res: EstimateResult, cur_fac):
-            if cur_res.converged and getattr(cur_res, "_alm_skipped", False):
+            if cur_res.converged:
                 eff_w_dc = masked_weights if need_slice_finalize else base_weights
-                cur_res = self._apply_dc_terminal_projection(
-                    cur_res,
-                    base_plan_tables,
-                    eff_w_dc,
-                    value_override=masked_values,
-                )
-                cur_fac = _extract_dc_factor(cur_res)
+                need_alm = bool(getattr(cur_res, "_alm_skipped", False))
+                if (not need_alm) and cur_res.residual is not None and int(cur_res.residual.size) == int(eff_w_dc.size):
+                    dc_dt_a = np.asarray(base_table.device_type_code, dtype=np.int16)
+                    dc_zi_m = (dc_dt_a == DEVICE_TYPE_DCPowerBalance) & (eff_w_dc > 0.0) & active_mask
+                    if np.any(dc_zi_m):
+                        zi_r = np.abs(cur_res.residual[dc_zi_m])
+                        if np.all(np.isfinite(zi_r)) and float(np.max(zi_r)) > 5.0e-5:
+                            need_alm = True
+                if need_alm:
+                    cur_res = self._apply_dc_terminal_projection(
+                        cur_res,
+                        base_plan_tables,
+                        eff_w_dc,
+                        value_override=masked_values,
+                    )
+                    cur_fac = _extract_dc_factor(cur_res)
             return cur_res, cur_fac
 
         def _sync_dc_plan_tables(sliced_tables, sliced_table, synced_weights, synced_values, _wb_flag):
@@ -8551,24 +8521,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         def _removal_causes_singularity(trial_res: EstimateResult, prev_res: EstimateResult) -> bool:
             """判定直流坏数据剔除试探是否导致原问题结构或数值奇异。"""
-            t_obs = getattr(trial_res, "observability", None)
-            if t_obs is not None and not t_obs.observable:
-                return True
-            prev_spd_bad = bool(getattr(prev_res, "_undamped_spd_failed", False))
-            trial_spd_bad = bool(getattr(trial_res, "_undamped_spd_failed", False))
-            skip_large_rank_chk = (
-                self.n_state >= 5000
-                and not trial_spd_bad
-                and bool(getattr(trial_res, "_iter_capped", False))
+            return check_electric_removal_singularity(
+                trial_res,
+                prev_res,
+                n_state=self.n_state,
+                n_base=n_base,
+                active_mask=active_mask,
+                masked_weights=masked_weights,
+                check_coarse_stopped=False,
             )
-            if (trial_spd_bad or (not trial_res.converged)) and not skip_large_rank_chk:
-                H_chk = trial_res.H if trial_res.H is not None else prev_res.H
-                if H_chk is not None and int(H_chk.shape[0]) == n_base:
-                    if not check_active_structural_full_rank(H_chk, active_mask, masked_weights):
-                        return True
-            if trial_spd_bad and not prev_spd_bad:
-                return True
-            return False
 
         def _is_critical_leverage_row(row_pos: int) -> bool:
             if int(row_pos) in getattr(self, "_last_unmasked_pseudo_rows", ()):
@@ -9466,7 +9427,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     )
                     final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
                     self._last_bad_data_cache = (
-                        (id(final_res), float(threshold), list(bad_items), final_norm)
+                        (id(final_res), float(base_threshold), list(bad_items), final_norm)
                         if full_normalized_valid
                         else None
                     )
@@ -9671,23 +9632,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 full_normalized_valid = False
         # 终解后验一致性重纳入检验（统一调用 se_bdr_engine，隔离 trial 求解器并拍快照防被拒试算污染共享句柄）
         z_meas_dc_ra = np.asarray(base_table.value, dtype=np.float64)
-        def _snap_dc_ra() -> tuple:
-            acc = getattr(self, "_bdr_iter_accum", None)
-            return (
-                getattr(self, "_last_estimate_cholmod_factor", None),
-                getattr(self, "_last_estimate_linear_factor", None),
-                getattr(self, "_last_estimate_aat_runtime", None),
-                getattr(self, "_last_factor_snapshot", None),
-                list(acc) if isinstance(acc, list) else None,
-            )
-        def _rollback_dc_ra(snap: tuple) -> None:
-            self._last_estimate_cholmod_factor = snap[0]
-            self._last_estimate_linear_factor = snap[1]
-            self._last_estimate_aat_runtime = snap[2]
-            self._last_factor_snapshot = snap[3]
-            acc = getattr(self, "_bdr_iter_accum", None)
-            if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
-                acc[:] = snap[4]
+        _snap_dc_ra = lambda: snapshot_electric_bdr_runtime(self)
+        _rollback_dc_ra = lambda snap: restore_electric_bdr_runtime(self, snap)
         ra_dc_ok, result, removed, masked_weights, masked_values = run_post_bdr_re_inclusion_stage(
             result,
             removed,
@@ -9709,7 +9655,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _value_override=v_t,
                 _shared_aat_solver=None,
                 _shared_aat_plan=None,
-                _skip_terminal_alm=False,
+                _skip_terminal_alm=True,
                 _max_iter_cap=min(int(self.max_iter), 20),
             ),
             snapshot_fn=_snap_dc_ra,
@@ -9720,7 +9666,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             cur_factor = _extract_dc_factor(result)
             need_slice_finalize = True
             full_normalized_valid = False
-        if not full_normalized_valid:
+        if not full_normalized_valid and result.converged:
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         cached_bad_items_dc = (

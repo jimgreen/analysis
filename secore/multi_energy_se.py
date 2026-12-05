@@ -1851,6 +1851,8 @@ class MultiEnergyEstimatorMixin:
                 int(b.shape[0]),
                 int(b.shape[1]),
                 int(b.nnz),
+                int(b.data.size),
+                bool(getattr(b, "has_sorted_indices", False)),
                 int(b.indptr.__array_interface__["data"][0]),
                 int(b.indices.__array_interface__["data"][0]),
             )
@@ -1862,7 +1864,7 @@ class MultiEnergyEstimatorMixin:
             out_data = np.empty(total_nnz, dtype=np.float64)
             for b, (s_off, e_off) in zip(csr_blocks, cache["data_slices"]):
                 if e_off > s_off:
-                    out_data[s_off:e_off] = b.data
+                    out_data[s_off:e_off] = b.data[: e_off - s_off]
             mat = csr_matrix(
                 (out_data, cache["indices"], cache["indptr"]),
                 shape=(cache["total_rows"], int(total_cols)),
@@ -4820,13 +4822,31 @@ class MultiEnergyEstimatorMixin:
                     gain_kw = norm * dh_kw * (1.0 if getattr(plan.coupling, "steam_electric_direction", "E2S") == "E2S" else coeff)
                     ref_kw = max(abs(float(getattr(plan, "controlled_setpoint", 0.0))) * p_scale, 1.0)
                     scales[i] = float(np.clip(ref_kw / max(gain_kw, 1.0), 1.0e-5, 1.0))
-            elif (getattr(plan, "gas_electric", False) or getattr(plan, "hydrogen_electric", False)) and getattr(plan.coupling, "control_type", "P") == "FLOW":
-                p_scale = max(float(getattr(plan, "power_scale", 1.0)), 1.0)
-                ref_kw = max(
-                    abs(float(x[plan.control_col])) * p_scale if (plan.control_col >= 0 and plan.control_col < x.size) else 1.0,
-                    1.0,
+            elif getattr(plan, "gas_electric", False) or getattr(plan, "hydrogen_electric", False):
+                is_gas_c = bool(getattr(plan, "gas_electric", False))
+                dir_c = str(
+                    getattr(plan.coupling, "gas_electric_direction" if is_gas_c else "hydrogen_electric_direction", "") or ""
+                ).upper()
+                coeff_c = max(
+                    float(getattr(plan.coupling, "gas_electric_coeff" if is_gas_c else "hydrogen_electric_coeff", 1.0) or 1.0),
+                    1.0e-6,
                 )
-                scales[i] = float(np.clip(ref_kw / max(norm * p_scale, 1.0), 1.0e-5, 1.0))
+                p_scale = max(float(getattr(plan, "power_scale", 1.0)), 1.0)
+                if getattr(plan.coupling, "control_type", "P") == "FLOW":
+                    gain_c = norm * p_scale * (coeff_c if dir_c in ("E2G", "E2H") else 1.0)
+                    ref_kw = max(
+                        abs(float(x[plan.control_col])) * p_scale if (plan.control_col >= 0 and plan.control_col < x.size) else 1.0,
+                        1.0,
+                    )
+                    scales[i] = float(np.clip(ref_kw / max(gain_c, 1.0), 1.0e-5, 1.0))
+                else:
+                    # P 控制：G2E/H2E 残差为 kW 能量尺度，E2G/E2H 残差为流体流量尺度
+                    if dir_c in ("G2E", "H2E"):
+                        ref_kw = max(abs(float(getattr(plan, "controlled_setpoint", 0.0))) * p_scale, 1.0)
+                        scales[i] = float(np.clip(ref_kw / max(norm * p_scale, 1.0), 1.0e-5, 1.0))
+                    else:
+                        ref_f = max(abs(float(getattr(plan, "controlled_setpoint", 0.0))) * p_scale * coeff_c, 1.0)
+                        scales[i] = float(np.clip(ref_f / max(norm * coeff_c, 1.0), 1.0e-5, 1.0))
         return scales
 
     def _build_multi_energy_alm_callbacks(
@@ -5129,6 +5149,16 @@ class MultiEnergyEstimatorMixin:
                             np.all(np.isfinite(fl_after_v[changed_fl]))
                             and float(np.max(fl_after_v[changed_fl])) <= max(float(np.max(fl_before_v[changed_fl])) * 1.05 + 1.0e-5, 1.0e-4)
                         )
+                    if fl_ok and cpl_zi.size > 0:
+                        cpl_sc_e = np.maximum(self._coupling_row_alm_scales(cur_x_blk, rows_arr[cpl_zi]), 1.0e-12)
+                        cpl_before_e = np.abs(cur_r_blk[cpl_zi]) / cpl_sc_e
+                        cpl_after_e = np.abs(r_el_p[cpl_zi]) / cpl_sc_e
+                        changed_cpl_e = np.abs(cpl_after_e - cpl_before_e) > 1.0e-9
+                        if np.any(changed_cpl_e):
+                            fl_ok = bool(
+                                np.all(np.isfinite(cpl_after_e[changed_cpl_e]))
+                                and float(np.max(cpl_after_e[changed_cpl_e])) <= max(float(np.max(cpl_before_e[changed_cpl_e])) * 1.05 + 1.0e-5, 1.0e-4)
+                            )
                     if fl_ok:
                         cur_x_blk, cur_ze_blk, cur_r_blk = x_el_p, ze_el_p, r_el_p
                         x_p, ze_p, r_p, did_p = x_el_p, ze_el_p, r_el_p, True
@@ -5285,7 +5315,19 @@ class MultiEnergyEstimatorMixin:
                     if _valid_fn(x_cpl_p):
                         ze_cpl_p, r_cpl_p = _eval_fn(x_cpl_p)
                         new_cpl_err = float(np.max(np.abs(r_cpl_p[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
-                        if np.isfinite(new_cpl_err) and new_cpl_err < cpl_err_post:
+                        non_cpl_ok = True
+                        non_cpl_eq = np.setdiff1d(eq_rows, cpl_zi)
+                        if non_cpl_eq.size > 0:
+                            nc_sc = np.maximum(row_f_scale[non_cpl_eq], 1.0e-12)
+                            nc_before = np.abs(cur_r_blk[non_cpl_eq]) / nc_sc
+                            nc_after = np.abs(r_cpl_p[non_cpl_eq]) / nc_sc
+                            nc_chg = np.abs(nc_after - nc_before) > 1.0e-9
+                            if np.any(nc_chg):
+                                non_cpl_ok = bool(
+                                    np.all(np.isfinite(nc_after[nc_chg]))
+                                    and float(np.max(nc_after[nc_chg])) <= max(float(np.max(nc_before[nc_chg])) * 1.05 + 1.0e-5, 1.0e-4)
+                                )
+                        if non_cpl_ok and np.isfinite(new_cpl_err) and new_cpl_err < cpl_err_post:
                             cur_x_blk, cur_ze_blk, cur_r_blk = x_cpl_p, ze_cpl_p, r_cpl_p
                             x_p, ze_p, r_p, did_p = x_cpl_p, ze_cpl_p, r_cpl_p, True
                             final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
@@ -5354,7 +5396,7 @@ class MultiEnergyEstimatorMixin:
             (not res.converged)
             and int(self.max_iter) >= 5
             and np.isfinite(final_me_zi)
-            and (final_me_zi <= 2.0e-3 or abs_eq_max_m <= 5.0e-3)
+            and final_me_zi <= 2.0e-3
             and _valid_fn(res.x)
         ):
             H_chk_m = res.H if res.H is not None else self._multi_energy_jacobian_sparse(res.x)[rows_arr]
@@ -5459,6 +5501,19 @@ class MultiEnergyEstimatorMixin:
                     v_pin_m = me_v_cols[((vp_m <= v_lo + 1.0e-4) & (rhs_pu_m[me_v_cols] < 0.0)) | ((vp_m >= v_hi - 1.0e-4) & (rhs_pu_m[me_v_cols] > 0.0))]
                     if v_pin_m.size:
                         rhs_pu_m[v_pin_m] = 0.0
+                if me_a_cols.size:
+                    ap_m = res.x[me_a_cols]
+                    a_pin_m = me_a_cols[((ap_m <= a_lo + 1.0e-4) & (rhs_pu_m[me_a_cols] < 0.0)) | ((ap_m >= a_hi - 1.0e-4) & (rhs_pu_m[me_a_cols] > 0.0))]
+                    if a_pin_m.size:
+                        rhs_pu_m[a_pin_m] = 0.0
+                cpl_t_k = getattr(self, "_multi_energy_coupling_temp_cols", np.empty(0, dtype=np.int64))
+                if cpl_t_k.size:
+                    ct_lo_k, ct_hi_k = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
+                    ct_v_k = res.x[cpl_t_k]
+                    ct_tol_k = 1.0e-4 * sc_m[cpl_t_k]
+                    ct_pin_k = cpl_t_k[((ct_v_k <= float(ct_lo_k) + ct_tol_k) & (rhs_pu_m[cpl_t_k] < 0.0)) | ((ct_v_k >= float(ct_hi_k) - ct_tol_k) & (rhs_pu_m[cpl_t_k] > 0.0))]
+                    if ct_pin_k.size:
+                        rhs_pu_m[ct_pin_k] = 0.0
                 for fk_k, fest_k in self.fluid_estimators.items():
                     sl_k = self.fluid_state_slices.get(fk_k)
                     b_fn_k = getattr(fest_k, "state_bounds", None)
@@ -7426,9 +7481,8 @@ class MultiEnergyEstimatorMixin:
                     ctrl_s_sec = int(self.multi_energy_control_measurement_slice.start)
                     non_zi_sec = (
                         (rows < ctrl_s_sec)
-                        & (mt_rows_cur != MEAS_TYPE_FLOW_BALANCE)
+                        & (~np.isin(mt_rows_cur, (MEAS_TYPE_FLOW_BALANCE, MEAS_TYPE_P_LOSS_BALANCE, 60, 61, 62)))
                         & (~np.isin(dt_rows_cur, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
-                        & (mt_rows_cur != MEAS_TYPE_P_LOSS_BALANCE)
                     )
                     real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 1.0e-3) & (w_rows_cur <= 1.0e7)
                     if int(np.count_nonzero(real_sec_me)) < 4:
@@ -7805,11 +7859,12 @@ class MultiEnergyEstimatorMixin:
                 phys_norm = float(plan.normalization)
                 # 仅在残差本身为 kW 能量单位（steam_electric，或 gas/hydrogen_electric 的 G2E/H2E 方向）时按 kW 尺度对齐；
                 # E2G / E2H 方向返回流体流量残差，不可按电功率 kW 虚放大容差，应按流体流量尺度对齐。
-                direction_u = str(getattr(coupling, "direction", "") or "").upper()
+                gas_dir_u = str(getattr(coupling, "gas_electric_direction", "") or "").upper()
+                hydro_dir_u = str(getattr(coupling, "hydrogen_electric_direction", "") or "").upper()
                 is_kw_residual = bool(
                     plan.steam_electric
-                    or (plan.gas_electric and direction_u != "E2G")
-                    or (plan.hydrogen_electric and direction_u != "E2H")
+                    or (plan.gas_electric and gas_dir_u != "E2G")
+                    or (plan.hydrogen_electric and hydro_dir_u != "E2H")
                 )
                 if is_kw_residual and plan.power_scale > 1.0:
                     e_kw = abs(float(electric_value)) * float(plan.power_scale)

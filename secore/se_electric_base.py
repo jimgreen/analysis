@@ -994,6 +994,19 @@ class BaseElectricStateEstimator:
             result_mode=mode,
         )
 
+    def _effective_voltage_min(self) -> float:
+        """统一有效电压盒下界（取 voltage_floor 与 voltage_min 的较大者，防止活跃集、KKT 与 ALM 口径分裂）。"""
+        v_floor = float(getattr(self, "voltage_floor", 0.0) or 0.0)
+        v_min = float(getattr(self, "voltage_min", v_floor) or v_floor)
+        return max(v_floor, v_min)
+
+    def _invalidate_estimate_factor_caches(self) -> None:
+        """清空估计器挂接的 CHOLMOD/线性因子与杠杆缓存（用于热启动原地覆盖 result 后防止复用脏因子）。"""
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_leverage_cache = None
+
     def run(
         self,
         *,

@@ -2269,15 +2269,18 @@ def test_electric_refresh_factor_preserves_secant_and_converged_solution() -> No
     hb_src = inspect.getsource(se_bdr_engine.run_terminal_huber_fallback_stage)
     assert "hb_fin._robust_reweighted_converged = True" in hb_src
 
-    # 3) 电侧三路 _refresh_exact_factor_for_current 均具备稳健解保护与单调收敛保护
+    # 3) 电侧三路 _refresh_exact_factor_for_current 统一委托 se_bdr_engine.refresh_electric_bdr_exact_factor，
+    #    并由单一真相源提供稳健解保护与单调收敛保护
+    ref_src = inspect.getsource(se_bdr_engine.refresh_electric_bdr_exact_factor)
+    assert '_robust_reweighted_converged", False' in ref_src
+    assert "if refined.converged or not result.converged:" in ref_src
     for bdr_fn in (
         ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl,
         dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl,
         hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl,
     ):
         bdr_src = inspect.getsource(bdr_fn)
-        assert '_robust_reweighted_converged", False' in bdr_src
-        assert "if refined.converged or not result.converged:" in bdr_src
+        assert "refresh_electric_bdr_exact_factor(" in bdr_src
 
 
 def test_phase_a_p0_bugfixes_and_contract_regressions() -> None:
@@ -2812,9 +2815,10 @@ def test_phase_r5c_deadcode_cleanup_and_base_consolidation_regressions() -> None
     """回归单测：覆盖 Phase R5-C 死代码清零、重复导入清理与三路电侧基类上提验证。"""
     from secore import hybrid_se, se_electric_base, se_math
 
-    # 1) _PackedMeasurementKeyCache 由 AC / DC 统一从 se_electric_base 导入
-    assert ac_se._PackedMeasurementKeyCache is se_electric_base._PackedMeasurementKeyCache
-    assert dc_se._PackedMeasurementKeyCache is se_electric_base._PackedMeasurementKeyCache
+    # 1) _PackedMeasurementKeyCache 由 se_electric_base 单一承载，AC / DC 不再重复定义或残留未用导入
+    assert hasattr(se_electric_base, "_PackedMeasurementKeyCache")
+    assert "_PackedMeasurementKeyCache" not in ac_se.__dict__
+    assert "_PackedMeasurementKeyCache" not in dc_se.__dict__
 
     # 2) 矩阵落盘、耗时统计与 materialize_measurements 全部由基类统一承载
     for m_name in (
@@ -3215,6 +3219,167 @@ def test_r6c_electric_base_uplift_and_dead_code_cleanup():
     assert not hasattr(se_bdr_engine, "validate_post_bdr_re_inclusion")
     assert not hasattr(hybrid_electric_se, "_array_device")
     assert hasattr(fluid_se.FluidStateEstimator, "passive_flow_damping_floor")
+
+
+def test_phase_r7_p0_p1_and_consolidation_regressions() -> None:
+    """回归单测：覆盖 Phase R7-A/B/C 全部核心 P0/P1 修复与公共 BDR 引擎整合。"""
+    import types
+    from scipy.sparse import csr_matrix, tril
+    from model.meas_model import EstimateResult, MEAS_STATUS_NORMAL, MeasurementTable
+    from model.meas_type import DEVICE_TYPE_ACNode, MEAS_TYPE_V
+    from secore import (
+        ac_se,
+        dc_se,
+        fluid_se,
+        hybrid_electric_se,
+        meas_prefilter,
+        multi_energy_se,
+        se_bdr_engine,
+        se_electric_base,
+        se_math,
+    )
+
+    # 1) P0-E1: install_measurement_runtime 不得将 _real_voltage_seed_cache 置 None
+    src_inst = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin.install_measurement_runtime)
+    assert "_invalidate_real_voltage_seed_cache()" in src_inst
+    assert "_real_voltage_seed_cache = None" not in src_inst
+
+    # 2) P0-E2: Hybrid 换流器伪量测按 _dc_node_pos_for_idx/_ac_node_pos_for_idx 索引先验并读 _node_voltage_by_pos
+    src_hp = inspect.getsource(hybrid_electric_se.HybridElectricEstimatorMixin._add_hybrid_pseudo_measurements)
+    assert "_dc_node_pos_for_idx(" in src_hp
+    assert "_ac_node_pos_for_idx(" in src_hp
+    assert "_node_voltage_by_pos" in src_hp
+    assert 'self._dc_sub_estimator, "file_voltage"' not in src_hp
+
+    # 3) P0-E4: 统一有效电压盒下界 _effective_voltage_min 取 max(voltage_floor, voltage_min)
+    dummy_base = types.SimpleNamespace(voltage_floor=0.1, voltage_min=0.55)
+    assert se_electric_base.BaseElectricStateEstimator._effective_voltage_min(dummy_base) == 0.55
+    dummy_base2 = types.SimpleNamespace(voltage_floor=0.3, voltage_min=0.1)
+    assert se_electric_base.BaseElectricStateEstimator._effective_voltage_min(dummy_base2) == 0.3
+
+    # 4) P0-E6: 超高权量测 (w=1e14, |r|=1e-6 -> |r|*sqrt(w)=10 > 3) 不得被旧 |r|/sqrt(1e-12)=1.0 快退漏报
+    H_hi = csr_matrix(np.array([[1.0], [1.0], [1.0]], dtype=np.float64))
+    tbl_hi = MeasurementTable(
+        idx=np.array([1, 2, 3], dtype=np.int64),
+        name=np.array(["m1", "m2", "m3"], dtype=object),
+        device_type=np.array(["ACNode", "ACNode", "ACNode"], dtype=object),
+        device_name=np.array(["B1", "B1", "B1"], dtype=object),
+        meas_type=np.array(["V", "V", "V"], dtype=object),
+        device_type_code=np.full(3, DEVICE_TYPE_ACNode, dtype=np.int16),
+        meas_type_code=np.full(3, MEAS_TYPE_V, dtype=np.int16),
+        device_pos=np.zeros(3, dtype=np.int64),
+        weight=np.array([1.0e14, 1.0e14, 1.0e14], dtype=np.float64),
+        valid=np.ones(3, dtype=bool),
+        value=np.array([1.0 + 1e-6, 1.0, 1.0], dtype=np.float64),
+        angle_mask=np.zeros(3, dtype=bool),
+        status_code=np.full(3, MEAS_STATUS_NORMAL, dtype=np.int8),
+    )
+    res_hi = EstimateResult(
+        converged=True,
+        iterations=1,
+        objective=0.5e2,
+        max_correction=0.0,
+        residual_inf=1.0e-6,
+        x=np.array([1.0], dtype=np.float64),
+        z_est=np.array([1.0, 1.0, 1.0], dtype=np.float64),
+        residual=np.array([1.0e-6, 0.0, 0.0], dtype=np.float64),
+        H=H_hi,
+        gain=None,
+        measurements=[],
+        observability=None,
+        measurement_plan_tables={"common": types.SimpleNamespace(table=tbl_hi)},
+    )
+    dummy_est_hi = types.SimpleNamespace(
+        profile_enabled=False,
+        params=types.SimpleNamespace(bad_threshold=3.0),
+        n_state=1,
+        _common_measurement_plan_table=lambda pts: pts["common"],
+        _bad_data_protected_mask=lambda t: np.zeros(len(t.idx), dtype=bool),
+        _record_profile_time=lambda *a, **k: None,
+        _adaptive_bad_threshold_for_result=lambda *a, **k: (3.0, None),
+        measurement_device_names=lambda *a, **k: {},
+    )
+    bad_hi, norm_hi = se_bdr_engine.run_electric_identify_bad_data(
+        dummy_est_hi,
+        res_hi,
+        threshold=3.0,
+        apply_envelope_fn=lambda *a, **k: None,
+    )
+    assert len(bad_hi) >= 1 and float(norm_hi[0]) > 3.0
+
+    # 5) P0-F1: multi_energy_se 使用 gas_electric_direction / hydrogen_electric_direction 而非不存在的 coupling.direction
+    src_me_dir = inspect.getsource(multi_energy_se.MultiEnergyEstimatorMixin._build_multi_energy_coupling_results)
+    assert 'getattr(coupling, "direction"' not in src_me_dir
+    assert "gas_electric_direction" in src_me_dir
+    assert "hydrogen_electric_direction" in src_me_dir
+
+    # 5b) P0-F2/F3/F4: fluid_se 压力源组灵敏度对齐 allocate_limited_residual、HeatExchanger 零流短路、势能触底导数置零
+    src_fl_eval = inspect.getsource(fluid_se.FluidStateEstimator._heat_exchanger_state)
+    assert "primary_mass <= 1e-9 or secondary_mass <= 1e-9" in src_fl_eval
+    src_fl_jac = inspect.getsource(fluid_se.FluidStateEstimator.jacobian_sparse)
+    assert "potential > 1e-12" in src_fl_jac
+
+    # 6) P0-M1: run_initial_robust_warmup_stage 原地改写时清空 result.gain 并回调 invalidate_factor_fn
+    src_warm = inspect.getsource(se_bdr_engine.run_initial_robust_warmup_stage)
+    assert "result.gain = None" in src_warm
+    assert "invalidate_factor_fn()" in src_warm
+
+    # 7) P0-M2: build_normal_equations(..., normal_assembly_plan=plan, triangular="lower") 必须返回严格下三角
+    H_t = csr_matrix(np.array([[1.0, 2.0, 0.0], [0.0, 3.0, 4.0], [5.0, 0.0, 6.0]], dtype=np.float64))
+    plan_t = se_math.NormalEquationAssemblyPlan.from_jacobian(H_t)
+    g_low, _ = se_math.build_normal_equations(
+        H_t,
+        np.ones(3, dtype=np.float64),
+        np.array([1.0, 2.0, 3.0], dtype=np.float64),
+        dense_gain_limit=0,
+        normal_assembly_plan=plan_t,
+        triangular="lower",
+    )
+    assert np.allclose((g_low - tril(g_low)).toarray(), 0.0)
+
+    # 8) P1-M6: NielsenTrustRegionController 非下降步 (rho=nan, actual_drop<=0) 必须触发退避升阻尼
+    ctrl = se_math.NielsenTrustRegionController()
+    ctrl.bounce_floor = 0.0
+    new_lam, rho_out = ctrl.update(
+        damping=1.0,
+        rhs=np.array([1.0, 0.0]),
+        dx=np.array([-1.0, 0.0]),  # pred_drop <= 0 -> rho = nan
+        actual_drop=0.0,
+        step_scale=0.6,
+        min_damping=0.0,
+        max_damping=100.0,
+    )
+    assert new_lam >= 1.5 and rho_out <= 0.0
+
+    # 9) P1-M4 & P1-M10: Schweppe-GM 对 NaN 残差归零降权；check_device_bounds_violation 检查 NaN 与 lo==0 负值
+    w_gm, changed_gm = se_math.compute_schweppe_gm_weights(
+        H_hi,
+        np.array([np.nan, 0.0, 0.0], dtype=np.float64),
+        np.array([100.0, 100.0, 100.0], dtype=np.float64),
+        np.ones(3, dtype=bool),
+        huber_k=3.0,
+    )
+    assert changed_gm and w_gm[0] == 0.0 and w_gm[1] == 100.0
+    viol = meas_prefilter.check_device_bounds_violation(
+        np.array([np.nan, -10.0, 5.0], dtype=np.float64),
+        lower=np.array([np.nan, 0.0, 0.0], dtype=np.float64),
+        upper=np.array([10.0, np.nan, np.nan], dtype=np.float64),
+        factor=3.0,
+    )
+    assert viol.tolist() == [True, True, False]
+
+    # 10) R7-C: 电气三路公共 BDR 因子刷新 / 奇异性判定 / 运行时快照统一委托至 se_bdr_engine
+    for cls_m in (
+        ac_se.ACStateEstimator._estimate_with_bad_data_removal_impl,
+        dc_se.DCStateEstimator._estimate_with_bad_data_removal_impl,
+        hybrid_electric_se.HybridElectricEstimatorMixin._estimate_hybrid_with_bad_data_removal_impl,
+    ):
+        src_bdr = inspect.getsource(cls_m)
+        assert "refresh_electric_bdr_exact_factor(" in src_bdr
+        assert "check_electric_removal_singularity(" in src_bdr
+        assert "snapshot_electric_bdr_runtime(" in src_bdr
+        assert "restore_electric_bdr_runtime(" in src_bdr
+
 
 
 

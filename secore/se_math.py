@@ -2632,7 +2632,7 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                         t_rows = sn_rows[t_sid]
                         if ref_count[t_sid] >= 2:
                             span = int(t_rows[-1]) - r0_t + 1
-                            row_map = np.empty(span, dtype=np.int32)
+                            row_map = np.full(span, -1, dtype=np.int32)
                             row_map[t_rows - r0_t] = np.arange(t_rows.size, dtype=np.int32)
                             sn_row_map[t_sid] = row_map
                             pos2 = int(row_map[r2 - r0_t])
@@ -2704,7 +2704,7 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                         if row_map is None:
                             if ref_count[target_sid] >= 2:
                                 span = int(t_rows[-1]) - r0_t + 1
-                                row_map = np.empty(span, dtype=np.int32)
+                                row_map = np.full(span, -1, dtype=np.int32)
                                 row_map[t_rows - r0_t] = np.arange(t_rows.size, dtype=np.int32)
                                 sn_row_map[target_sid] = row_map
                                 r_pos = row_map[query - r0_t]
@@ -2837,7 +2837,7 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                         if row_map is None:
                             if ref_count[target_sid] >= 2:
                                 span = int(t_rows[-1]) - r0_t + 1
-                                row_map = np.empty(span, dtype=np.int32)
+                                row_map = np.full(span, -1, dtype=np.int32)
                                 row_map[t_rows - r0_t] = np.arange(t_rows.size, dtype=np.int32)
                                 sn_row_map[target_sid] = row_map
                                 r_pos = row_map[query - r0_t]
@@ -4905,7 +4905,7 @@ def compute_normalized_residuals_for_bad_data(
         if p_tmp.size == res.size:
             pseudo_arr = p_tmp
     if leverage is None:
-        omega_diag = np.maximum(R_diag, 1e-12)
+        omega_diag = np.maximum(R_diag, 1e-30)
         normalized = np.abs(res) / np.sqrt(omega_diag)
         if pseudo_arr is not None and np.any(pseudo_arr):
             normalized[pseudo_arr] = 0.0
@@ -4927,7 +4927,7 @@ def compute_normalized_residuals_for_bad_data(
         )
     )
     omega_pos = np.maximum(raw_omega, 0.0)
-    omega_diag = np.maximum((1.0 - gamma) * omega_pos + gamma * R_diag, 1e-12)
+    omega_diag = np.maximum((1.0 - gamma) * omega_pos + gamma * R_diag, np.maximum(1e-30, 1e-12 * R_diag))
     normalized = np.abs(res) / np.sqrt(omega_diag)
     if np.any(critical_mask):
         # 结构临界量测不可删除（无伪量测备份时删去必致奇异），统一归零；配对伪量测强粗差由下游物理先验新息解封
@@ -7872,7 +7872,8 @@ def build_normal_equations(
         raise ValueError(f"Unsupported normal-equation triangular mode: {triangular!r}")
     if is_sparse_matrix(H):
         if (
-            normal_assembly_plan is not None
+            triangular_mode is None
+            and normal_assembly_plan is not None
             and normal_assembly_plan.use_direct_assembly
             and normal_assembly_plan.matches(H)
         ):
@@ -8248,11 +8249,15 @@ def compute_schweppe_gm_weights(
             psi = np.ones(w_base.size, dtype=np.float64)
 
     s_gm = (np.sqrt(w_pos) * np.abs(r_vec)) / np.maximum(psi, 0.35)
-    big = real_m & (w_pos > 0.0) & (s_gm > hk)
-    if not np.any(big):
+    nonfinite_r = real_m & (w_pos > 0.0) & (~np.isfinite(s_gm))
+    big = real_m & (w_pos > 0.0) & np.isfinite(s_gm) & (s_gm > hk)
+    if not (np.any(big) or np.any(nonfinite_r)):
         return w_out_src, False
     w_eff = w_out_src.copy()
-    w_eff[big] = w_base[big] * (hk / s_gm[big])
+    if np.any(big):
+        w_eff[big] = w_base[big] * (hk / s_gm[big])
+    if np.any(nonfinite_r):
+        w_eff[nonfinite_r] = 0.0
     return w_eff, True
 
 
@@ -9729,7 +9734,7 @@ class NielsenTrustRegionController:
             return 0.0, float(rho)
 
         rho_eff = (rho if rho <= 1.0 else max(0.0, 2.0 - rho)) if np.isfinite(rho) else 0.0
-        is_backtrack = (alpha < 0.5) or (np.isfinite(rho) and rho <= 0.0)
+        is_backtrack = (alpha < 0.5) or (np.isfinite(rho) and rho <= 0.0) or ((not np.isfinite(rho)) and actual_drop <= 0.0)
         is_poor_model = (alpha >= 0.8) and (rho_eff < 0.45)
 
         if is_backtrack or is_poor_model:
@@ -9865,7 +9870,7 @@ def nielsen_lm_damping_update(
             new_lam = min(d_max, max(d_min, new_lam))
         return float(new_lam), float(rho)
 
-    if alpha < 0.5 or (np.isfinite(rho) and rho <= 0.0):
+    if alpha < 0.5 or (np.isfinite(rho) and rho <= 0.0) or ((not np.isfinite(rho)) and float(actual_drop) <= 0.0):
         new_lam = min(d_max, max(lam * 2.0, max(1e-3, d_min)))
         return float(new_lam), float(rho) if np.isfinite(rho) else 0.0
 
@@ -10317,6 +10322,8 @@ def run_equilibrated_alm_manifold_projection(
                         du_s_fin = tr_sub * np.tanh(best_sub / tr_sub)
                         if np.any(z_sub):
                             du_s_fin[z_sub] = 0.0
+                        if float(np.dot(rhs_sub, du_s_fin)) <= 0.0:
+                            du_s_fin = best_sub * sc_s
                     else:
                         du_s_fin = best_sub * sc_s
                     out_full = np.zeros(n_state, dtype=np.float64)
@@ -10370,7 +10377,8 @@ def run_equilibrated_alm_manifold_projection(
                     clipped = tr_rad * np.tanh(raw_du / tr_rad)
                     if zero_col is not None and np.any(zero_col):
                         clipped[zero_col] = 0.0
-                    return clipped
+                    if float(np.dot(rhs_pu, clipped)) > 0.0:
+                        return clipped
             return raw_du * scale_tr
 
         if aat_solver is not None:
@@ -10636,11 +10644,12 @@ def run_equilibrated_alm_manifold_projection(
                         x_cur = cand_x
                         ze_cur = cand_ze
                         res_cur = cand_res
-                        last_outer_tr_clipped = bool(step_tr_hit and step_a >= 0.5)
+                        last_outer_tr_clipped = bool(step_tr_hit or step_a < 0.5)
                         step_accepted = True
                         break
                     step_a *= 0.5
                 if not step_accepted:
+                    last_outer_tr_clipped = True
                     break
 
             new_row_err = np.abs(res_cur[eq_idx]) / s_eq

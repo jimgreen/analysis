@@ -1962,7 +1962,7 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
     PyObject *obj_y_conj = nullptr, *obj_y_off_idx = nullptr;
     PyObject *obj_y_diag_conj = nullptr;
     PyObject *obj_v = nullptr, *obj_vc = nullptr;
-    int64_t n_off = 0;
+    long long n_off_ll = 0;
     PyObject *do0 = nullptr, *so0 = nullptr, *do1 = nullptr, *so1 = nullptr;
     PyObject *do2 = nullptr, *so2 = nullptr, *do3 = nullptr, *so3 = nullptr;
     PyObject *dw0 = nullptr, *sw0 = nullptr, *dw1 = nullptr, *sw1 = nullptr;
@@ -1970,11 +1970,12 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(
             args, "OOOOOOOOOLOOOOOOOOOOOOOOOO",
             &obj_bal_pos, &obj_y_bal_ptr, &obj_y_nodes, &obj_y_pos,
-            &obj_y_conj, &obj_y_off_idx, &obj_y_diag_conj, &obj_v, &obj_vc, &n_off,
+            &obj_y_conj, &obj_y_off_idx, &obj_y_diag_conj, &obj_v, &obj_vc, &n_off_ll,
             &do0, &so0, &do1, &so1, &do2, &so2, &do3, &so3,
             &dw0, &sw0, &dw1, &sw1, &dw2, &sw2, &dw3, &sw3)) {
         return nullptr;
     }
+    const int64_t n_off = static_cast<int64_t>(n_off_ll);
     PyBufGuard g_bp, g_ptr, g_yn, g_yp, g_yc, g_oidx, g_ydc, g_v, g_vc;
     if (!g_bp.acquire(obj_bal_pos, PyBUF_C_CONTIGUOUS) ||
         !g_ptr.acquire(obj_y_bal_ptr, PyBUF_C_CONTIGUOUS) ||
@@ -2578,13 +2579,14 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
 static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     PyObject *obj_x = nullptr, *obj_ei = nullptr, *obj_ej = nullptr;
     PyObject *obj_c = nullptr, *obj_pidx = nullptr, *obj_se = nullptr, *obj_out = nullptr;
-    int64_t base_pf = 0;
+    long long base_pf_ll = 0;
     double q_s = 0.0;
     if (!PyArg_ParseTuple(
             args, "OOOOOOOLd",
-            &obj_x, &obj_ei, &obj_ej, &obj_c, &obj_pidx, &obj_se, &obj_out, &base_pf, &q_s)) {
+            &obj_x, &obj_ei, &obj_ej, &obj_c, &obj_pidx, &obj_se, &obj_out, &base_pf_ll, &q_s)) {
         return nullptr;
     }
+    const int64_t base_pf = static_cast<int64_t>(base_pf_ll);
     if (base_pf < 0 || !std::isfinite(q_s)) {
         PyErr_SetString(PyExc_ValueError, "invalid base_pf or q_s in eval_fluid_pipe_law");
         return nullptr;
@@ -2715,14 +2717,14 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
     const double* he_amb = static_cast<const double*>(g_ha.view.buf);
     double* out = static_cast<double*>(g_out.view.buf);
 
-    std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
-    std::vector<double> num_sum(static_cast<size_t>(K), 0.0);
     const double inv_2eps = 1.0 / (2.0 * eps_q);
     const double inv_mreg2 = 1.0 / (m_reg * m_reg);
     bool bounds_ok = true;
     bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
     try {
+        std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
+        std::vector<double> num_sum(static_cast<size_t>(K), 0.0);
         for (int64_t k = 0; k < K; ++k) {
             if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
                 bounds_ok = false;
@@ -2750,7 +2752,7 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
 #endif
                 for (int64_t idx = 0; idx < E; ++idx) {
                     const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
-                    if (q_in <= 0.0) {
+                    if (!(q_in > 0.0)) {
                         continue;
                     }
                     const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
@@ -2774,7 +2776,7 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
             } else {
                 for (int64_t idx = 0; idx < E; ++idx) {
                     const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
-                    if (q_in <= 0.0) {
+                    if (!(q_in > 0.0)) {
                         continue;
                     }
                     const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);

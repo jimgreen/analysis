@@ -49,9 +49,7 @@ from model.meas_model import (
 )
 from model.meas_type import (
     DEVICE_TYPE_CODES,
-    DEVICE_TYPE_NAMES,
     MEAS_TYPE_CODES,
-    MEAS_TYPE_NAMES,
     MEAS_TYPE_PIPE_LAW,
 )
 from secore.se_array_plan import concat_measurement_tables
@@ -170,8 +168,8 @@ class FluidStateEstimator:
     # 节点热混合/比焓守恒 C^1 正交解耦参数：
     # 1) 迎风混合权重与零流平滑失活门控保持 (eps_q=1e-5, eps_gate=1e-6)，确保含噪死端微流屏蔽稳定性；
     # 2) 管段热损指数分母独立采用真实正向质量流量 q_pos 的 C^1 正则化 (m_reg=1e-6)，在 q >= 1e-6 时与潮流 exp(-loss/q) 16 位精确一致。
-    TBAL_EPS_Q = 1.0e-5
-    TBAL_EPS_GATE = 1.0e-6
+    TBAL_EPS_Q = 1.0e-4
+    TBAL_EPS_GATE = 1.0e-5
     TBAL_M_REG = 1.0e-6
     # 约束感知 Marquardt 阻尼度量（阻尼对角只计真实量测行）
     CONSTRAINT_AWARE_DAMPING = True
@@ -234,7 +232,6 @@ class FluidStateEstimator:
     def prepare(self) -> "FluidStateEstimator":
         # 避免重复执行 FluidNetwork.prepare()（5w~10w 节点单次耗 0.7~1.4s）
         net = self.network if getattr(self.network, "prepared", False) else self.network.prepare()
-        self._mixed_ready = False
         self._pipe_law_checked = False
         self._pipe_law_params = None
         self._configure_state_layout(mixed=False)
@@ -1854,18 +1851,28 @@ class FluidStateEstimator:
             target_val: float,
             alloc_val: np.ndarray,
         ) -> np.ndarray:
-            """分段线性限幅残差分配器的解析灵敏度 d(allocated)/d(target)，消除内点数值有限差分。"""
-            lo_g = net.source_flow_min[pos_arr_g]
-            hi_g = net.source_flow_max[pos_arr_g]
-            al_g = net.source_alpha[pos_arr_g]
+            """分段线性限幅残差分配器的精确灵敏度 d(allocated)/d(target)，与 allocate_limited_residual 两阶段规则严格一致。"""
+            n_g = int(pos_arr_g.size)
+            if n_g == 0:
+                return np.empty(0, dtype=np.float64)
+            if n_g == 1:
+                return np.ones(1, dtype=np.float64)
+            lo_g = np.asarray(net.source_flow_min[pos_arr_g], dtype=np.float64)
+            hi_g = np.asarray(net.source_flow_max[pos_arr_g], dtype=np.float64)
+            lo_g = np.where(np.isnan(lo_g), -np.inf, lo_g)
+            hi_g = np.where(np.isnan(hi_g), np.inf, hi_g)
+            al_g = np.maximum(np.nan_to_num(np.asarray(net.source_alpha[pos_arr_g], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+            al_eff = al_g if np.any(al_g > 0.0) else np.ones(n_g, dtype=np.float64)
+            # 无任何有限限值时，allocate_limited_residual 严格按归一化 alpha 线性分配
+            if not np.any(np.isfinite(lo_g) | np.isfinite(hi_g)):
+                return al_eff / float(np.sum(al_eff))
+            # 全部源均已处于严格溢出态（超过有限上下限）时，第二阶段严格按归一化 alpha 线性分配
             tol_b = 1.0e-12 * np.maximum(np.abs(alloc_val), 1.0)
-            free_g = (alloc_val > lo_g + tol_b) & (alloc_val < hi_g - tol_b)
-            if np.any(free_g):
-                w_g = np.where(free_g, np.where(al_g > 0.0, al_g, 1.0), 0.0)
-                w_sum = float(np.sum(w_g))
-                if w_sum > 0.0:
-                    return w_g / w_sum
-            # 恰好全部处于限幅拐点时，计算单侧右导数（只激活未顶住上界的源）
+            all_over_hi = np.all((~np.isfinite(hi_g)) | (alloc_val > hi_g + tol_b)) and np.any(np.isfinite(hi_g))
+            all_under_lo = np.all((~np.isfinite(lo_g)) | (alloc_val < lo_g - tol_b)) and np.any(np.isfinite(lo_g))
+            if all_over_hi or all_under_lo:
+                return al_eff / float(np.sum(al_eff))
+            # 含有限上下限的第一阶段采用 headroom * alpha 多轮饱和再分配，源组极小，直接求局部右向精确导数确保 100% 一致
             step_g = max(1e-7, abs(target_val) * 1e-7)
             alloc_plus = allocate_limited_residual(
                 net.source_flow_set[pos_arr_g],
@@ -2416,17 +2423,22 @@ class FluidStateEstimator:
                 is_exch = (dt_arr == exch_dtc) & (pos_arr >= 0) & (pos_arr < int(net.exchanger_i.size))
                 if np.any(is_exch):
                     ex_ps = np.asarray(net.exchanger_primary_supply, dtype=np.int64)
+                    ex_pr = np.asarray(net.exchanger_primary_return, dtype=np.int64)
+                    ex_ss = np.asarray(net.exchanger_secondary_supply, dtype=np.int64)
                     ex_sr = np.asarray(net.exchanger_secondary_return, dtype=np.int64)
-                    ex_pm = np.maximum(np.asarray(net.exchanger_primary_flow, dtype=np.float64), 1e-12)
-                    ex_sm = np.maximum(np.asarray(net.exchanger_secondary_flow, dtype=np.float64), 1e-12)
+                    ex_pm_raw = np.asarray(net.exchanger_primary_flow, dtype=np.float64)
+                    ex_sm_raw = np.asarray(net.exchanger_secondary_flow, dtype=np.float64)
+                    ex_zero = (ex_pm_raw <= 1e-9) | (ex_sm_raw <= 1e-9)
+                    ex_pm = np.maximum(ex_pm_raw, 1e-12)
+                    ex_sm = np.maximum(ex_sm_raw, 1e-12)
                     ex_loss = 1.0 - np.asarray(net.exchanger_heat_loss, dtype=np.float64)
                     ex_is_eff = np.asarray([str(ct) == "EFFECTIVENESS" for ct in net.exchanger_control_type], dtype=bool)
                     ex_hg = np.where(
-                        ex_is_eff,
+                        ex_is_eff & (~ex_zero),
                         np.asarray(net.exchanger_effectiveness, dtype=np.float64) * np.minimum(ex_pm, ex_sm) * cp,
                         0.0,
                     )
-                    ex_hset = np.asarray(net.exchanger_heat_set, dtype=np.float64)
+                    ex_hset = np.where(ex_zero, 0.0, np.asarray(net.exchanger_heat_set, dtype=np.float64))
                     m = is_exch & (mt_arr == mt_pf)
                     if np.any(m):
                         r = np.flatnonzero(m)
@@ -2459,7 +2471,7 @@ class FluidStateEstimator:
                     if np.any(m):
                         r = np.flatnonzero(m)
                         ep_e = pos_arr[r]
-                        eff_m = ex_is_eff[ep_e]
+                        eff_m = ex_is_eff[ep_e] & (~ex_zero[ep_e])
                         if np.any(~eff_m):
                             r_f = r[~eff_m]
                             const_rows_chunks.append(r_f.astype(np.int32))
@@ -2480,28 +2492,52 @@ class FluidStateEstimator:
                     if np.any(m):
                         r = np.flatnonzero(m)
                         ep_e = pos_arr[r]
-                        sc_tr = ex_hg[ep_e] / (ex_pm[ep_e] * cp)
-                        off_tr = np.where(ex_is_eff[ep_e], 0.0, -ex_hset[ep_e] / (ex_pm[ep_e] * cp))
-                        lin2_rows_chunks.append(r.astype(np.int32))
-                        lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_e]]).astype(np.int32))
-                        lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_e]]).astype(np.int32))
-                        lin2_s1_chunks.append(1.0 - sc_tr)
-                        lin2_s2_chunks.append(sc_tr)
-                        lin2_off_chunks.append(off_tr)
-                        handled[r] = True
+                        z_m = ex_zero[ep_e]
+                        if np.any(z_m):
+                            r_z = r[z_m]
+                            ep_z = ep_e[z_m]
+                            lin_rows_chunks.append(r_z.astype(np.int32))
+                            lin_cols_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_pr[ep_z]]).astype(np.int32))
+                            lin_scale_chunks.append(np.ones(r_z.size, dtype=np.float64))
+                            lin_offset_chunks.append(np.zeros(r_z.size, dtype=np.float64))
+                            handled[r_z] = True
+                        if np.any(~z_m):
+                            r_nz = r[~z_m]
+                            ep_nz = ep_e[~z_m]
+                            sc_tr = ex_hg[ep_nz] / (ex_pm[ep_nz] * cp)
+                            off_tr = np.where(ex_is_eff[ep_nz], 0.0, -ex_hset[ep_nz] / (ex_pm[ep_nz] * cp))
+                            lin2_rows_chunks.append(r_nz.astype(np.int32))
+                            lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_nz]]).astype(np.int32))
+                            lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_nz]]).astype(np.int32))
+                            lin2_s1_chunks.append(1.0 - sc_tr)
+                            lin2_s2_chunks.append(sc_tr)
+                            lin2_off_chunks.append(off_tr)
+                            handled[r_nz] = True
                     m = is_exch & (mt_arr == mt_tst)
                     if np.any(m):
                         r = np.flatnonzero(m)
                         ep_e = pos_arr[r]
-                        sc_ts = ex_loss[ep_e] * ex_hg[ep_e] / (ex_sm[ep_e] * cp)
-                        off_ts = np.where(ex_is_eff[ep_e], 0.0, ex_loss[ep_e] * ex_hset[ep_e] / (ex_sm[ep_e] * cp))
-                        lin2_rows_chunks.append(r.astype(np.int32))
-                        lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_e]]).astype(np.int32))
-                        lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_e]]).astype(np.int32))
-                        lin2_s1_chunks.append(sc_ts)
-                        lin2_s2_chunks.append(1.0 - sc_ts)
-                        lin2_off_chunks.append(off_ts)
-                        handled[r] = True
+                        z_m = ex_zero[ep_e]
+                        if np.any(z_m):
+                            r_z = r[z_m]
+                            ep_z = ep_e[z_m]
+                            lin_rows_chunks.append(r_z.astype(np.int32))
+                            lin_cols_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ss[ep_z]]).astype(np.int32))
+                            lin_scale_chunks.append(np.ones(r_z.size, dtype=np.float64))
+                            lin_offset_chunks.append(np.zeros(r_z.size, dtype=np.float64))
+                            handled[r_z] = True
+                        if np.any(~z_m):
+                            r_nz = r[~z_m]
+                            ep_nz = ep_e[~z_m]
+                            sc_ts = ex_loss[ep_nz] * ex_hg[ep_nz] / (ex_sm[ep_nz] * cp)
+                            off_ts = np.where(ex_is_eff[ep_nz], 0.0, ex_loss[ep_nz] * ex_hset[ep_nz] / (ex_sm[ep_nz] * cp))
+                            lin2_rows_chunks.append(r_nz.astype(np.int32))
+                            lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_nz]]).astype(np.int32))
+                            lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_nz]]).astype(np.int32))
+                            lin2_s1_chunks.append(sc_ts)
+                            lin2_s2_chunks.append(1.0 - sc_ts)
+                            lin2_off_chunks.append(off_ts)
+                            handled[r_nz] = True
 
             mt_law_fast = int(MEAS_TYPE_CODES.get("PIPE_LAW", -1))
             law_fast_m = mt_arr == mt_law_fast
@@ -3356,8 +3392,14 @@ class FluidStateEstimator:
         for pos in range(count):
             primary_supply = int(net.exchanger_primary_supply[pos])
             secondary_return = int(net.exchanger_secondary_return[pos])
-            primary_mass = max(float(net.exchanger_primary_flow[pos]), 1e-12)
-            secondary_mass = max(float(net.exchanger_secondary_flow[pos]), 1e-12)
+            primary_mass = float(net.exchanger_primary_flow[pos])
+            secondary_mass = float(net.exchanger_secondary_flow[pos])
+            if primary_mass <= 1e-9 or secondary_mass <= 1e-9:
+                primary_return = int(net.exchanger_primary_return[pos])
+                secondary_supply = int(net.exchanger_secondary_supply[pos])
+                primary_out[pos] = return_temperature[primary_return]
+                secondary_out[pos] = supply[secondary_supply]
+                continue
             if str(net.exchanger_control_type[pos]) == "EFFECTIVENESS":
                 primary_heat[pos] = (
                     net.exchanger_effectiveness[pos]
@@ -3455,8 +3497,12 @@ class FluidStateEstimator:
         plan = self._get_compiled_meas_plan(active)
         net = self.network
         potential, flow, passive_deriv = self._flow_state_arrays(x, need_derivative=True)
-        pressure_derivative = (1.0 / net.potential_power) * np.maximum(potential, 1e-12) ** (
-            1.0 / net.potential_power - 1.0
+        pressure_derivative = np.where(
+            potential > 1e-12,
+            (1.0 / net.potential_power) * np.maximum(potential, 1e-12) ** (
+                1.0 / net.potential_power - 1.0
+            ),
+            0.0,
         )
 
         row_parts = []
@@ -3915,10 +3961,13 @@ class FluidStateEstimator:
             if device_type == "HeatExchanger" and net.thermal:
                 primary_supply = int(net.exchanger_primary_supply[pos])
                 secondary_return = int(net.exchanger_secondary_return[pos])
-                primary_mass = max(float(net.exchanger_primary_flow[pos]), 1e-12)
-                secondary_mass = max(float(net.exchanger_secondary_flow[pos]), 1e-12)
+                primary_mass_raw = float(net.exchanger_primary_flow[pos])
+                secondary_mass_raw = float(net.exchanger_secondary_flow[pos])
+                zero_flow = (primary_mass_raw <= 1e-9) or (secondary_mass_raw <= 1e-9)
+                primary_mass = max(primary_mass_raw, 1e-12)
+                secondary_mass = max(secondary_mass_raw, 1e-12)
                 loss_factor = 1.0 - float(net.exchanger_heat_loss[pos])
-                if str(net.exchanger_control_type[pos]) == "EFFECTIVENESS":
+                if (not zero_flow) and str(net.exchanger_control_type[pos]) == "EFFECTIVENESS":
                     heat_gradient = (
                         net.exchanger_effectiveness[pos]
                         * min(primary_mass, secondary_mass)
@@ -3953,17 +4002,33 @@ class FluidStateEstimator:
                     cols.extend((ts_i, tr_j))
                     data.extend((heat_gradient, -heat_gradient))
                 elif meas_type == "TR_FROM":
-                    cp_hx = max(float(net.medium.heat_capacity), 1e-12)
-                    scale = heat_gradient / (primary_mass * cp_hx)
-                    rows.extend((row, row))
-                    cols.extend((ts_i, tr_j))
-                    data.extend((1.0 - scale, scale))
+                    if zero_flow:
+                        primary_return = int(net.exchanger_primary_return[pos])
+                        rows.append(row)
+                        cols.append(
+                            self.base_temperature + int(net.return_temperature_state_by_node[primary_return])
+                        )
+                        data.append(1.0)
+                    else:
+                        cp_hx = max(float(net.medium.heat_capacity), 1e-12)
+                        scale = heat_gradient / (primary_mass * cp_hx)
+                        rows.extend((row, row))
+                        cols.extend((ts_i, tr_j))
+                        data.extend((1.0 - scale, scale))
                 elif meas_type == "TS_TO":
-                    cp_hx = max(float(net.medium.heat_capacity), 1e-12)
-                    scale = loss_factor * heat_gradient / (secondary_mass * cp_hx)
-                    rows.extend((row, row))
-                    cols.extend((ts_i, tr_j))
-                    data.extend((scale, 1.0 - scale))
+                    if zero_flow:
+                        secondary_supply = int(net.exchanger_secondary_supply[pos])
+                        rows.append(row)
+                        cols.append(
+                            self.base_temperature + int(net.supply_temperature_state_by_node[secondary_supply])
+                        )
+                        data.append(1.0)
+                    else:
+                        cp_hx = max(float(net.medium.heat_capacity), 1e-12)
+                        scale = loss_factor * heat_gradient / (secondary_mass * cp_hx)
+                        rows.extend((row, row))
+                        cols.extend((ts_i, tr_j))
+                        data.extend((scale, 1.0 - scale))
         if rows:
             row_parts.append(np.asarray(rows, dtype=np.int32))
             col_parts.append(np.asarray(cols, dtype=np.int32))
@@ -4606,6 +4671,9 @@ class FluidStateEstimator:
         cap_e = max(6.0e4 * max(med_e, 1.0), 1.5e3 * ref_e)
         target_e = min(max(150.0 * ref_e, 2.5e3), cap_e)
 
+        if self._mixed_active() and typ_passive_deriv is not None:
+            q_d_zi = np.asarray(getattr(self, "_mixed_q_deriv", np.ones(passive.size)), dtype=np.float64)
+            typ_passive_deriv = np.where(q_d_zi == 0.0, typ_passive_deriv, 0.0)
         flow_deriv = self._build_flow_derivative_csr(typ_passive_deriv)
         zi_jac = (net.incidence[zi_nodes] @ flow_deriv).tocsr()
         zi_jac_pu = zi_jac.copy()
@@ -5000,7 +5068,6 @@ class FluidStateEstimator:
         finally:
             self._configure_state_layout(mixed=True)
         self._ensure_pipe_law_constraints()
-        self._mixed_ready = True
         # 若经典布局已通过 0 ms 严格充分条件构造性证书认证且本构行已全量挂载，混合布局天然满秩，直接跳过二分图匹配复核
         if bool(getattr(self, "_last_fast_obs_cert", False)):
             result = enrich_observability_transparency(
@@ -5522,9 +5589,19 @@ class FluidStateEstimator:
             f_base = max(f_base, 1.0)
             scales[self.base_regulated_flow : self.end_regulated_flow] = f_base
 
-        # 2b. 混合列式无源支路流量基准
-        if int(getattr(self, "n_passive_flow", 0)) > 0:
-            scales[self.base_passive_flow : self.base_supply_temperature] = self._pipe_flow_base()
+        # 2b. 混合列式无源支路流量基准：按逐支路物理通流不变量 c_e * sqrt(0.1 * pi_base) 标幺化，
+        # 消除高导纳大管径支路被全网中位数 f_base 压低 10^6 倍对角刚度而被阻尼正则淹没的病态
+        n_pf = int(getattr(self, "n_passive_flow", 0))
+        if n_pf > 0:
+            f_base_pf = self._pipe_flow_base()
+            pe_pf = np.asarray(net.passive_edge_pos, dtype=np.int64)
+            if pe_pf.size == n_pf:
+                pi_b_pf, _ = self._pipe_law_parameters()
+                c_pf = np.maximum(np.asarray(net.edge_conductance[pe_pf], dtype=np.float64), 1.0e-12)
+                q_phys_pf = np.maximum(f_base_pf, c_pf * float(np.sqrt(max(0.1 * float(pi_b_pf), 1.0e-6))))
+                scales[self.base_passive_flow : self.base_supply_temperature] = q_phys_pf
+            else:
+                scales[self.base_passive_flow : self.base_supply_temperature] = f_base_pf
 
         # 3. 热网供/回水温度基准：T_base
         if net.thermal and self.base_enthalpy > self.base_temperature:
@@ -5943,7 +6020,6 @@ class FluidStateEstimator:
         self._last_linear_factor_entry = None
         self._last_factor_snapshot = None
         target_weight = weight.copy()
-        self._last_weight_used = target_weight
         state_scales = self.state_base_scales()
         state_lo, state_hi = self.state_bounds()
         # 双边积极集判定容差：与各状态物理基准同阶的相对容差（避免浮点边界抖动反复进出积极集）
