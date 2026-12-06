@@ -1190,6 +1190,23 @@ class FluidPowerFlowCalc:
         cols.extend(coo.col.tolist())
         data.extend((float(scale) * coo.data).tolist())
 
+    @staticmethod
+    def _append_scaled_csr_row(rows, cols, data, row: int, matrix_csr, row_pos: int, scale: float) -> None:
+        """按 CSR 行指针直接切片追加 ``scale * matrix_csr[row_pos, :]``。
+
+        与 ``_append_scaled_sparse_row(..., matrix_csr.getrow(row_pos), scale)`` 逐位一致（同顺序、含显式零），
+        但免去每行构造临时稀疏矩阵与 COO 转换（大规模热网每次雅可比装配调用数十万次）。
+        """
+        if scale == 0.0:
+            return
+        start = int(matrix_csr.indptr[row_pos])
+        stop = int(matrix_csr.indptr[row_pos + 1])
+        if stop <= start:
+            return
+        rows.extend([int(row)] * (stop - start))
+        cols.extend(matrix_csr.indices[start:stop].tolist())
+        data.extend((float(scale) * matrix_csr.data[start:stop]).tolist())
+
     def _transport_state_components(self, edge_flow: np.ndarray, count: int) -> np.ndarray:
         """Return transport-equation components for temperature or enthalpy states."""
         net = self.network
@@ -1381,6 +1398,10 @@ class FluidPowerFlowCalc:
     ) -> tuple[np.ndarray, Optional[csr_matrix], Optional[csc_matrix]]:
         net = self.network
         return_jacobian = edge_jacobian is not None and source_jacobian is not None
+        if return_jacobian:
+            # 行切片快速路径要求 CSR（已是 CSR 时零开销）
+            edge_jacobian = edge_jacobian if getattr(edge_jacobian, "format", None) == "csr" else csr_matrix(edge_jacobian)
+            source_jacobian = source_jacobian if getattr(source_jacobian, "format", None) == "csr" else csr_matrix(source_jacobian)
         temperature = np.asarray(x[self.base_temperature : self.base_enthalpy], dtype=np.float64)
         count = int(net.temperature_state_count)
         cp = max(float(net.medium.heat_capacity), 1e-12)
@@ -1418,12 +1439,13 @@ class FluidPowerFlowCalc:
                     upstream_value - ambient
                 )
                 derivative_flow = np.sign(float(flow)) * derivative_mass
-                self._append_scaled_sparse_row(
+                self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
                     cross_data,
                     downstream,
-                    edge_jacobian.getrow(edge_pos),
+                    edge_jacobian,
+                    edge_pos,
                     derivative_flow,
                 )
 
@@ -1461,12 +1483,13 @@ class FluidPowerFlowCalc:
             residual[state] += mass * gap
             add_temp(state, state, mass)
             if return_jacobian:
-                self._append_scaled_sparse_row(
+                self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
                     cross_data,
                     state,
-                    source_jacobian.getrow(source_pos),
+                    source_jacobian,
+                    source_pos,
                     flow_derivative_scale * gap,
                 )
 
@@ -1632,6 +1655,10 @@ class FluidPowerFlowCalc:
     ) -> tuple[np.ndarray, Optional[csr_matrix], Optional[csc_matrix]]:
         net = self.network
         return_jacobian = edge_jacobian is not None and source_jacobian is not None
+        if return_jacobian:
+            # 行切片快速路径要求 CSR（已是 CSR 时零开销）
+            edge_jacobian = edge_jacobian if getattr(edge_jacobian, "format", None) == "csr" else csr_matrix(edge_jacobian)
+            source_jacobian = source_jacobian if getattr(source_jacobian, "format", None) == "csr" else csr_matrix(source_jacobian)
         enthalpy = np.asarray(x[self.base_enthalpy :], dtype=np.float64)
         count = len(net.nodes)
         ambient = float(net.medium.ambient_enthalpy)
@@ -1671,12 +1698,13 @@ class FluidPowerFlowCalc:
                 derivative_mass = gap - attenuation * loss / max(mass, 1e-9) * (
                     enthalpy[upstream] - ambient
                 )
-                self._append_scaled_sparse_row(
+                self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
                     cross_data,
                     downstream,
-                    edge_jacobian.getrow(edge_pos),
+                    edge_jacobian,
+                    edge_pos,
                     np.sign(float(flow)) * derivative_mass,
                 )
 
@@ -1690,12 +1718,13 @@ class FluidPowerFlowCalc:
             residual[node] += flow * gap
             add_local(node, node, flow)
             if return_jacobian:
-                self._append_scaled_sparse_row(
+                self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
                     cross_data,
                     node,
-                    source_jacobian.getrow(source_pos),
+                    source_jacobian,
+                    source_pos,
                     gap,
                 )
 
