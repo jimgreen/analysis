@@ -1,6 +1,7 @@
 """多能耦合状态估计 Mixin 引擎（电-气-热-水-蒸汽全能域联合状态估计与坏数据辨识）。"""
 from __future__ import annotations
 
+import os
 import sys
 from copy import copy
 from dataclasses import dataclass, field
@@ -149,6 +150,23 @@ from secore.se_result import (
 )
 from secore.state_metadata import state_meta_at
 from secore.hybrid_electric_se import _measurement_table_from_measurements
+
+
+def _me_sanitize_guard_enabled() -> bool:
+    """多能 BDR 试探温启动净化守卫开关（环境变量 ``SE_ME_SANITIZE_GUARD``，缺省开启，``0`` 关闭）。"""
+    return os.environ.get("SE_ME_SANITIZE_GUARD", "1").strip() != "0"
+
+
+def _prefer_raw_warm_start(j_raw: float, j_sanitized: float, ratio: float = 2.0) -> bool:
+    """判断是否应弃用净化后的温启动点而改用原始点。
+
+    删除量测只会使 WLS 最优目标不增，试探失败若与所删子集无关，往往源于温启动点被破坏：
+    净化（复位极端电压/流体真空坑节点）若使试探行加权目标恶化超过 ``ratio`` 倍，说明复位打破了已建立的
+    紧零注入平衡，试探会在限步内无法恢复并被误拒，此时应采用原始点。
+    """
+    if not np.isfinite(j_raw):
+        return False
+    return (not np.isfinite(j_sanitized)) or (j_sanitized > float(ratio) * j_raw)
 
 @dataclass
 class MultiEnergySEResult:
@@ -7225,6 +7243,18 @@ class MultiEnergyEstimatorMixin:
                             weak_states=[],
                         )
                     warm_me_x0, warm_me_sanitized = _sanitize_me_warm_start(result.x)
+                    if warm_me_sanitized and warm_me_x0 is not None and result.x is not None and _me_sanitize_guard_enabled():
+                        # 净化守卫：净化复位若使试探行加权目标恶化 2 倍以上（打破已建立的紧零注入平衡），改用原始温启动点
+                        w_sg = np.asarray(self._multi_energy_weight[trial_rows], dtype=np.float64)
+
+                        def _j_sg(xv: np.ndarray) -> float:
+                            z_sg = self._evaluate_multi_energy(xv)[trial_rows]
+                            r_sg = self._multi_energy_measurement_residual(z_sg, measurement_rows=trial_rows)
+                            return float(np.dot(w_sg, r_sg * r_sg))
+
+                        if _prefer_raw_warm_start(_j_sg(result.x), _j_sg(warm_me_x0)):
+                            warm_me_x0 = result.x.copy()
+                            warm_me_sanitized = False
                     use_warm = warm_me_x0 is not None
                     # 受控尾段 Woodbury 一步热启动：收敛态小批量精删时先在标幺空间做 1 步精确 Woodbury 预测，仅目标严格改善时采纳
                     if (
