@@ -28,7 +28,7 @@ pip install -e .
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
-| `OPENBLAS_NUM_THREADS` | `1` | 导入 `secore` / `lfcore` / `model` / `mcpcore` 时自动设置（已显式设置则不覆盖），须先于 numpy 生效；无 MKL 且计算 5 万维以上大网时建议设为 `4` |
+| `OPENBLAS_NUM_THREADS` | `1` | 导入 `secore` / `lfcore` / `model` / `mcpcore` 时自动设置（已显式设置则不覆盖）；若 numpy / scipy 已先于 `secore` 导入，`secore` 会在运行期对已加载的随包 OpenBLAS 补设同一线程数（多线程归约的浮点差异会改变 BDR 删除路径）；无 MKL 且计算 5 万维以上大网时建议设为 `4` |
 | `SE_LINEAR_SOLVER` | `auto` | 稀疏正规方程后端：`auto` / `pardiso` / `cholmod` / `scipy` |
 | `SE_MKL_NUM_THREADS` | 物理核估算（≤8） | MKL PARDISO 线程数 |
 | `SE_UNDAMPED_FAIL_PREDICT_LIMIT` | `4` | 无阻尼 SPD 分解失败预判上限（误判被证实后自动停用；`0` 关闭） |
