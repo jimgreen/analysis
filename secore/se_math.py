@@ -1978,6 +1978,13 @@ class CholmodAAtNormalEquationSolver:
             self._undamped_spd_fail_key = None
         self._undamped_spd_predict_count = 0
 
+    def reset_undamped_prediction_state(self) -> None:
+        """清空无阻尼失败预判的全部状态（复用求解器求解语义不同的新问题时调用，等价于新建求解器）。"""
+        self._undamped_spd_fail_streak = 0
+        self._undamped_spd_predict_count = 0
+        self._undamped_spd_fail_key = None
+        self._undamped_spd_predict_disabled = False
+
     def _reset_pardiso(self) -> None:
         # 仅解除当前求解器对因子的引用，避免提前 close() 销毁外部（如 prev_cholmod_factor / WoodburyRemovalSolver）
         # 仍在复用的有效句柄；当引用计数归零时由 MKLPardisoFactor.__del__ 自动调用 phase=-1 释放内存。
@@ -9548,14 +9555,28 @@ def solve_box_pinned_normal_equations(
         a_data = A_csc.data.copy()
         a_data[pin_mask[A_csc.indices]] = 0.0
         A_zero = SP_CSC_MATRIX((a_data, A_csc.indices, A_csc.indptr), shape=A_csc.shape, copy=False)
-        e_cols = np.arange(k + 1, dtype=np.int32)
-        e_rows = pinned_cols.astype(np.int32, copy=False)
-        e_data = np.ones(k, dtype=np.float64)
-        E_pin = SP_CSC_MATRIX((e_data, e_rows, e_cols), shape=(n_state, k))
+        # 钉住增广块取全对角 diag(e)（钉住状态 e=1，其余为显式 0）：A_pin 稀疏拓扑与钉住集合无关，
+        # 跨不同活跃集复用同一求解器、乘积项映射与 PARDISO 符号分析。A·A^T 超集模式本已含单位对角，
+        # 非钉住对角仅追加 +0.0，正规方程数值与仅增广钉住列时逐位一致。
+        # 小规模（n < 3000）沿用仅增广钉住列：避免显式零抬高 nnz/n 影响 CHOLMOD/PARDISO 后端选择阈值。
+        stable_pattern = n_state >= 3000
+        if stable_pattern:
+            e_diag = np.zeros(n_state, dtype=np.float64)
+            e_diag[pinned_cols] = 1.0
+            E_pin = SP_CSC_MATRIX(
+                (e_diag, np.arange(n_state, dtype=np.int32), np.arange(n_state + 1, dtype=np.int32)),
+                shape=(n_state, n_state),
+            )
+        else:
+            e_cols = np.arange(k + 1, dtype=np.int32)
+            e_rows = pinned_cols.astype(np.int32, copy=False)
+            e_data = np.ones(k, dtype=np.float64)
+            E_pin = SP_CSC_MATRIX((e_data, e_rows, e_cols), shape=(n_state, k))
         A_pin = SP_HSTACK([A_zero, E_pin], format="csc")
 
+        pinned_sig = tuple(int(c) for c in pinned_cols.tolist())
         pin_key = (
-            tuple(int(c) for c in pinned_cols.tolist()),
+            None if stable_pattern else pinned_sig,
             A_csc.shape,
             int(A_csc.nnz),
             hash(A_csc.indptr.tobytes()),
@@ -9566,6 +9587,9 @@ def solve_box_pinned_normal_equations(
         if solver_cache is not None:
             if solver_cache.get("key") == pin_key and solver_cache.get("solver") is not None:
                 pin_solver = solver_cache["solver"]
+                if solver_cache.get("pinned_sig") != pinned_sig and hasattr(pin_solver, "reset_undamped_prediction_state"):
+                    # 钉住集合变化即为不同问题：清空预判状态，与此前每个活跃集新建求解器的语义保持一致
+                    pin_solver.reset_undamped_prediction_state()
             else:
                 prev_s = solver_cache.get("solver")
                 if prev_s is not None and hasattr(prev_s, "_reset_pardiso"):
@@ -9576,6 +9600,7 @@ def solve_box_pinned_normal_equations(
                 pin_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="amd")
                 solver_cache["key"] = pin_key
                 solver_cache["solver"] = pin_solver
+            solver_cache["pinned_sig"] = pinned_sig
         else:
             pin_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
             own_pin_solver = True

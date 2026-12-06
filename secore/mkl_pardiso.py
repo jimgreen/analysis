@@ -545,6 +545,80 @@ def _upper_csr_from_symmetric_csr(
     return ia, ja, a, upper_mask, sup_keys
 
 
+def _cached_a_pattern_matches(cached_pattern: Optional[dict], A_csc_use, beta: float) -> bool:
+    """判断 A_csc 稀疏拓扑是否与缓存超集创建时完全一致（阻尼 > 0 时还要求超集含完整对角）。"""
+    return bool(
+        cached_pattern is not None
+        and cached_pattern.get("a_shape") == A_csc_use.shape
+        and cached_pattern.get("a_nnz") == int(A_csc_use.nnz)
+        and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
+        and (
+            cached_pattern.get("a_indptr_ref") is A_csc_use.indptr
+            or np.array_equal(cached_pattern["a_indptr"], A_csc_use.indptr)
+        )
+        and (
+            cached_pattern.get("a_indices_ref") is A_csc_use.indices
+            or np.array_equal(cached_pattern["a_indices"], A_csc_use.indices)
+        )
+    )
+
+
+# 纯 NumPy 乘积项映射的总项数上限（int32 下标约 12 字节/项），超限时退回 SciPy 稀疏乘法路径
+_AAT_PRODUCT_MAP_MAX_TERMS = 20_000_000
+
+
+def _build_aat_product_map(A_csc_use, sup_keys: np.ndarray, n_upper: int) -> Optional[dict]:
+    """为固定稀疏拓扑的 A 预计算 ``A A^T`` 上三角全部乘积项 ``A[i,k] * A[j,k]`` 的数据下标与输出位置。
+
+    乘积项按列号 k 升序逐列生成，故同一输出位置的各项天然按 k 升序排列，``np.bincount`` 的顺序累加
+    与 SciPy ``csr_matmat``（按 k 升序、从 0 起累加）完全一致，装配结果与原 ``A @ A.T`` 路径逐位相同，无需排序。
+    """
+    n_rows = int(A_csc_use.shape[0])
+    indptr = np.asarray(A_csc_use.indptr, dtype=np.int64)
+    rows = np.asarray(A_csc_use.indices, dtype=np.int64)
+    nnz = int(rows.size)
+    if nnz == 0:
+        return {"ta": np.empty(0, np.int64), "tb": np.empty(0, np.int64), "pos": np.empty(0, np.intp), "n_upper": n_upper}
+    col_len = np.diff(indptr)
+    col_of = np.repeat(np.arange(col_len.size, dtype=np.int64), col_len)
+    # 列内第 p 个元素与其后（行号不小于它）的同列元素配对：伙伴数 = 列末 - p
+    partners = indptr[1:][col_of] - np.arange(nnz, dtype=np.int64)
+    total = int(partners.sum())
+    if total <= 0 or total > _AAT_PRODUCT_MAP_MAX_TERMS:
+        return None
+    ta = np.repeat(np.arange(nnz, dtype=np.int64), partners)
+    grp_start = np.repeat(np.cumsum(partners) - partners, partners)
+    tb = ta + (np.arange(total, dtype=np.int64) - grp_start)
+    keys = rows[ta] * np.int64(n_rows) + rows[tb]
+    # 先对查询键排序再二分（访存连续），比对随机键直接 searchsorted 快约 2.4x；位置结果与排序方式无关
+    order = np.argsort(keys)
+    pos = np.empty(keys.size, dtype=np.int64)
+    pos[order] = np.searchsorted(sup_keys, keys[order])
+    if pos.size and (int(pos.max()) >= sup_keys.size or not np.array_equal(sup_keys[pos], keys)):
+        return None
+    idx_dtype = np.int32 if nnz < np.iinfo(np.int32).max else np.int64
+    pos_dtype = np.int32 if int(n_upper) < np.iinfo(np.int32).max else np.int64
+    return {
+        "ta": ta.astype(idx_dtype, copy=False),
+        "tb": tb.astype(idx_dtype, copy=False),
+        "pos": pos.astype(pos_dtype, copy=False),
+        "n_upper": int(n_upper),
+    }
+
+
+def _assemble_aat_upper_from_map(a_data: np.ndarray, pmap: dict, diag_pos: Optional[np.ndarray], beta: float) -> np.ndarray:
+    """按预计算乘积项映射装配上三角数值（gather → 乘 → 顺序 bincount），阻尼加在对角位置。"""
+    data = np.asarray(a_data, dtype=np.float64)
+    if pmap["ta"].size:
+        prod = data[pmap["ta"]] * data[pmap["tb"]]
+        a = np.bincount(pmap["pos"], weights=prod, minlength=pmap["n_upper"])
+    else:
+        a = np.zeros(pmap["n_upper"], dtype=np.float64)
+    if beta != 0.0 and diag_pos is not None:
+        a[diag_pos] += beta
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
 def build_upper_csr_from_aat(
     A_csc,
     *,
@@ -558,23 +632,10 @@ def build_upper_csr_from_aat(
         A_csc_use = A_csc_use.copy()
         A_csc_use.sum_duplicates()
 
+    a_pattern_same = _cached_a_pattern_matches(cached_pattern, A_csc_use, beta)
     # 超快路径 0（OpenMP 原生 Gustavson 内核）：当 A_csc 稀疏拓扑与初始超集一致（覆盖全部同轮 WLS 迭代
     # 及 masked-weight 删行），直接跳过 A.tocsr()、A@A.T 与 searchsorted，按固定超集 (ia, ja) 并行装配
-    if (
-        NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
-        and cached_pattern is not None
-        and cached_pattern.get("a_shape") == A_csc_use.shape
-        and cached_pattern.get("a_nnz") == int(A_csc_use.nnz)
-        and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
-        and (
-            cached_pattern.get("a_indptr_ref") is A_csc_use.indptr
-            or np.array_equal(cached_pattern["a_indptr"], A_csc_use.indptr)
-        )
-        and (
-            cached_pattern.get("a_indices_ref") is A_csc_use.indices
-            or np.array_equal(cached_pattern["a_indices"], A_csc_use.indices)
-        )
-    ):
+    if NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None and a_pattern_same:
         t_map = cached_pattern.get("a_transpose_map")
         if t_map is None and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None:
             t_map = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use)
@@ -588,6 +649,21 @@ def build_upper_csr_from_aat(
         )
         if a_native is not None:
             return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
+
+    # 快速路径 0B（纯 NumPy；原生内核未编译或返回 None 时到达此处）：A 拓扑不变时按预计算乘积项映射装配，
+    # 结果与下方 A @ A.T 路径逐位一致；映射在该模式首次被复用时才构建，一次性模式不额外付出构建开销
+    if a_pattern_same and cached_pattern.get("sup_keys") is not None:
+        pmap = cached_pattern.get("aat_product_map")
+        if pmap is None and not cached_pattern.get("aat_product_map_failed", False):
+            pmap = _build_aat_product_map(A_csc_use, cached_pattern["sup_keys"], int(cached_pattern["ja"].size))
+            if pmap is None:
+                cached_pattern["aat_product_map_failed"] = True
+            else:
+                cached_pattern["aat_product_map"] = pmap
+        if pmap is not None:
+            diag_pos = cached_pattern["ia"][:-1] if beta != 0.0 else None
+            a_map = _assemble_aat_upper_from_map(A_csc_use.data, pmap, diag_pos, beta)
+            return cached_pattern["ia"], cached_pattern["ja"], a_map, cached_pattern
 
     A_csr = A_csc_use.tocsr()
     A_t_csc = A_csc_use.T
