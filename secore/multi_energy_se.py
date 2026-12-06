@@ -6177,6 +6177,24 @@ class MultiEnergyEstimatorMixin:
                     modified = True
             return cleaned, modified
 
+        def _guarded_me_warm_start(
+            state_vec: Optional[np.ndarray],
+            eval_rows: np.ndarray,
+        ) -> Tuple[Optional[np.ndarray], bool]:
+            """带净化守卫的温启动：净化使 eval_rows 上加权目标恶化 2 倍以上时改用原始点（SE_ME_SANITIZE_GUARD）。"""
+            cleaned_g, modified_g = _sanitize_me_warm_start(state_vec)
+            if modified_g and cleaned_g is not None and state_vec is not None and _me_sanitize_guard_enabled():
+                w_g = np.asarray(self._multi_energy_weight[eval_rows], dtype=np.float64)
+
+                def _j_g(xv: np.ndarray) -> float:
+                    z_g = self._evaluate_multi_energy(xv)[eval_rows]
+                    r_g = self._multi_energy_measurement_residual(z_g, measurement_rows=eval_rows)
+                    return float(np.dot(w_g, r_g * r_g))
+
+                if _prefer_raw_warm_start(_j_g(state_vec), _j_g(cleaned_g)):
+                    return state_vec.copy(), False
+            return cleaned_g, modified_g
+
         need_me_huber = (
             not result.converged
             and (
@@ -6554,7 +6572,7 @@ class MultiEnergyEstimatorMixin:
                     me_is_pseudo[gr] = True
                 else:
                     self._multi_energy_weight[gr] = nw
-            x0_c, san_c = _sanitize_me_warm_start(result.x)
+            x0_c, san_c = _guarded_me_warm_start(result.x, rows)
             cap_c = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
             snap_cert_fl = _snapshot_me_fluid_states()
             res_c = self._estimate_multi_energy(
@@ -6977,7 +6995,7 @@ class MultiEnergyEstimatorMixin:
                         gr_r = int(rows[lp_r])
                         reanchored_me_global_rows.add(gr_r)
                         self._multi_energy_weight[gr_r] = nw_r
-                    warm_re_x0, warm_re_san = _sanitize_me_warm_start(result.x)
+                    warm_re_x0, warm_re_san = _guarded_me_warm_start(result.x, rows)
                     re_me_cap = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
                     snap_re_fl = _snapshot_me_fluid_states()
                     re_me_res = self._estimate_multi_energy(
@@ -7242,19 +7260,8 @@ class MultiEnergyEstimatorMixin:
                             singular_values=np.array([], dtype=np.float64),
                             weak_states=[],
                         )
-                    warm_me_x0, warm_me_sanitized = _sanitize_me_warm_start(result.x)
-                    if warm_me_sanitized and warm_me_x0 is not None and result.x is not None and _me_sanitize_guard_enabled():
-                        # 净化守卫：净化复位若使试探行加权目标恶化 2 倍以上（打破已建立的紧零注入平衡），改用原始温启动点
-                        w_sg = np.asarray(self._multi_energy_weight[trial_rows], dtype=np.float64)
-
-                        def _j_sg(xv: np.ndarray) -> float:
-                            z_sg = self._evaluate_multi_energy(xv)[trial_rows]
-                            r_sg = self._multi_energy_measurement_residual(z_sg, measurement_rows=trial_rows)
-                            return float(np.dot(w_sg, r_sg * r_sg))
-
-                        if _prefer_raw_warm_start(_j_sg(result.x), _j_sg(warm_me_x0)):
-                            warm_me_x0 = result.x.copy()
-                            warm_me_sanitized = False
+                    # 净化守卫：净化复位若使试探行加权目标恶化 2 倍以上（打破已建立的紧零注入平衡），改用原始温启动点
+                    warm_me_x0, warm_me_sanitized = _guarded_me_warm_start(result.x, trial_rows)
                     use_warm = warm_me_x0 is not None
                     # 受控尾段 Woodbury 一步热启动：收敛态小批量精删时先在标幺空间做 1 步精确 Woodbury 预测，仅目标严格改善时采纳
                     if (
@@ -7467,7 +7474,7 @@ class MultiEnergyEstimatorMixin:
                         if bool(getattr(result, "_iter_capped", False)) and not unlocked_me_full_solve:
                             unlocked_me_full_solve = True
                             mid_me_unlock = self._estimate_multi_energy(
-                                x0=_sanitize_me_warm_start(result.x)[0],
+                                x0=_guarded_me_warm_start(result.x, rows)[0],
                                 measurement_rows=rows,
                                 verbose=verbose,
                                 final_diagnostics=True,
@@ -7497,7 +7504,7 @@ class MultiEnergyEstimatorMixin:
             # 移除微型多能网 state_count >= 16 硬门槛，保证 4~15 维微型多能网同样享有完整的割线凸化与 Huber IRLS 稳健恢复链。
             if getattr(result, "_iter_capped", False) or (not result.converged):
                 alm_me_res = self._estimate_multi_energy(
-                    x0=_sanitize_me_warm_start(result.x)[0] if result.x is not None else None,
+                    x0=_guarded_me_warm_start(result.x, rows)[0] if result.x is not None else None,
                     measurement_rows=rows,
                     verbose=verbose,
                     final_diagnostics=True,
