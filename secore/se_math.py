@@ -3364,15 +3364,50 @@ def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
     s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > floor_d), diag_g, max(floor_d, 1.0e-300)))
     S = SP_DIAGS(s_vec, format="csc")
     G_eq = (S @ G @ S).tocsc()
-    for ridge in (0.0, float(ridge_rel), 1.0e3 * float(ridge_rel)):
+    attempts = [
+        (ridge, kw_lu)
+        for ridge in (0.0, float(ridge_rel), 1.0e3 * float(ridge_rel))
+        for kw_lu in ({"diag_pivot_thresh": 0.0, "permc_spec": "MMD_AT_PLUS_A"}, {})
+    ]
+    memo_key = n
+    start = 0
+    if _eq_lu_memo_enabled():
+        cnt = _EQ_LU_MEMO_COUNT.get(memo_key, 0) + 1
+        _EQ_LU_MEMO_COUNT[memo_key] = cnt
+        # 每 16 次构建完整复探一次，防止矩阵性态改善后仍跳过本可成功的无岭尝试
+        if cnt % 16 != 0:
+            start = int(_EQ_LU_MEMO.get(memo_key, 0))
+    order = list(range(start, len(attempts)))
+    if start > 0:
+        order = order[:1] + list(range(0, len(attempts)))  # 记忆档失败则回到完整原序列
+    tried = set()
+    for k in order:
+        if k in tried:
+            continue
+        tried.add(k)
+        ridge, kw_lu = attempts[k]
         G_try = G_eq if ridge == 0.0 else (G_eq + SP_DIAGS(np.full(n, ridge), format="csc")).tocsc()
-        for kw_lu in ({"diag_pivot_thresh": 0.0, "permc_spec": "MMD_AT_PLUS_A"}, {}):
-            try:
-                lu_obj = SP_SPLU(G_try, **kw_lu)
-                return _SuperLUFactorAdapter(lu_obj, n, sym_scale=s_vec)
-            except Exception:
-                continue
+        try:
+            lu_obj = SP_SPLU(G_try, **kw_lu)
+            _EQ_LU_MEMO[memo_key] = k
+            return _SuperLUFactorAdapter(lu_obj, n, sym_scale=s_vec)
+        except Exception:
+            continue
     return None
+
+
+_EQ_LU_MEMO: Dict[int, int] = {}
+_EQ_LU_MEMO_COUNT: Dict[int, int] = {}
+
+
+def _eq_lu_memo_enabled() -> bool:
+    """均衡 SuperLU 构建“从上次成功档位起步”记忆开关（``SE_EQ_LU_MEMO``，缺省开启，``0`` 关闭）。
+
+    多能/流体杠杆率增益因约束大权与量测小权同列共存而数值病态，实测每次构建都是无岭两次尝试失败、
+    岭 1e-12 + 静态主元成功；起步档位记忆直接复用该成功档（输入完全相同，结果逐位一致），
+    记忆档失败即回到完整原序列，且每 16 次构建完整复探一次。
+    """
+    return os.environ.get("SE_EQ_LU_MEMO", "1").strip() != "0"
 
 
 def bound_infeasibility_certificate_rows(
