@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import io
 import math
+import os
 import sys
 import time
 import warnings
@@ -237,6 +238,22 @@ DEFAULT_MEAS = measurement_file("ac", "ieee39.meas")
 _DEVICE_TYPE_CODES = DEVICE_TYPE_CODES
 
 _AAT_NORMAL_SOLVER_MIN_STATE = 16
+
+
+def _ac_secant_stage_min_iter() -> Optional[int]:
+    """交流割线凸化中间同伦阶梯的最小迭代数（缺省 18；环境变量 ``SE_AC_SECANT_STAGE_MIN_ITER`` 覆盖，0 恢复通用 32 步）。
+
+    中间阶梯只负责把迭代点推进下一阶梯的收敛盆地，实测交流在第 18 步移交与第 32 步移交的终阶迭代数相同，
+    无需在受阻尼压制的一阶慢爬段耗满终轮判据的 32 步窗口。
+    """
+    raw = os.environ.get("SE_AC_SECANT_STAGE_MIN_ITER", "").strip()
+    if not raw:
+        return 18
+    try:
+        val = int(raw)
+    except ValueError:
+        return 18
+    return None if val <= 0 else val
 _ACTIVE_DEVICE_KEY_POS_BITS = 40
 _ACTIVE_MEASUREMENT_KEY_MEAS_BITS = 16
 
@@ -11414,6 +11431,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             snr_gate=7.0,
                             min_outlier_u=11.0,
                             already_convexified_stage=(int(_allow_curvature_stall_handoff) >= 2),
+                            convexified_min_iter=_ac_secant_stage_min_iter(),
                         ):
                             curv_stall_exited = True
                             break

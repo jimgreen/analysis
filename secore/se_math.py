@@ -11163,6 +11163,7 @@ def check_residual_curvature_damping_stall(
     snr_gate: float = 7.0,
     min_outlier_u: float = 11.0,
     already_convexified_stage: bool = False,
+    convexified_min_iter: Optional[int] = None,
 ) -> bool:
     """终轮纯二次 WLS 受保护残余强粗差二阶负曲率阻尼锁死检测判据。
 
@@ -11171,7 +11172,11 @@ def check_residual_curvature_damping_stall(
     一旦确认存在极端残余离群应力且纯二次迭代陷入多步阻尼停滞，返回 True 以优雅移交外层无截断
     分桶 Cauchy-Lorentz 割线凸化同伦求解器快速收敛；对洁净良定网络恒返回 False。
     """
-    if int(iteration) < int(min_iter):
+    if int(iteration) < (
+        max(4, int(convexified_min_iter))
+        if (already_convexified_stage and convexified_min_iter is not None)
+        else int(min_iter)
+    ):
         return False
     if not (np.isfinite(rel_max_dx) and np.isfinite(window_rel_obj_drop)):
         return False
@@ -11187,11 +11192,17 @@ def check_residual_curvature_damping_stall(
 
     if already_convexified_stage:
         # 已处于割线凸化中间同伦阶梯：中间阶梯仅承担进盆地预测职责，若仍受阻尼/回溯压制且窗口降幅放缓则推进下一阶梯
+        if convexified_min_iter is not None:
+            stage_min = max(4, int(convexified_min_iter))
+            stage_min_wide = stage_min + 15
+        else:
+            stage_min = max(int(min_iter), 32)
+            stage_min_wide = max(int(min_iter) + 15, 45)
         if float(accepted_step) < 0.05 and float(window_rel_obj_drop) <= 0.25:
             return True
-        if int(iteration) >= max(int(min_iter), 32) and float(window_rel_obj_drop) <= 0.25:
+        if int(iteration) >= stage_min and float(window_rel_obj_drop) <= 0.25:
             return True
-        if int(iteration) >= max(int(min_iter) + 15, 45) and float(window_rel_obj_drop) <= 0.45:
+        if int(iteration) >= stage_min_wide and float(window_rel_obj_drop) <= 0.45:
             return True
         return bool(int(stall_streak) >= int(min_streak) and float(window_rel_obj_drop) <= 0.15)
 
