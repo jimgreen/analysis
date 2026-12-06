@@ -1,6 +1,7 @@
 """交直流混联电侧状态估计 Mixin 引擎（AC + DC + DCACConverter 联合状态估计、补盲与坏数据辨识）。"""
 from __future__ import annotations
 
+import os
 import sys
 import time
 import warnings
@@ -249,6 +250,16 @@ from secore.state_metadata import StateMeta, state_labels_from_metadata, state_m
 
 DEFAULT_CASE = model_file("hybrid", "qinling.e")
 DEFAULT_MEAS = measurement_file("hybrid", "qinling.meas")
+
+
+def _hybrid_fallback_cap_guard_enabled() -> bool:
+    """交直流混合网 BDR 兜底初值限步截断防空转守卫开关（环境变量 ``SE_HYBRID_FALLBACK_CAP_GUARD``，默认开启）。
+
+    当删坏试探因当前解不可温启动而退回兜底初值（平启动或旧锚点），且在限步截断内目标函数仍明显高于
+    当前深层解（``cur_obj > 1.05 * prev_obj``）时，跳过必败的半批平启动重试与连续单删平启动空转，
+    同时避免把受截断连累的候选量测误加入永久保护集。
+    """
+    return str(os.environ.get("SE_HYBRID_FALLBACK_CAP_GUARD", "1")).strip().lower() not in ("0", "false", "off", "no")
 
 
 
@@ -11409,7 +11420,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     and (not _unconv_obj_improved(prev_obj, cur_obj))
                                 )
                             )
-                            if _removal_causes_singularity(trial_result, result) or trial_conv_rejected:
+                            batch_sing = _removal_causes_singularity(trial_result, result)
+                            if batch_sing or trial_conv_rejected:
                                 for rp in batch_rows:
                                     masked_weights[rp] = effective_base_weights[rp]
                                     active_mask[rp] = True
@@ -11419,6 +11431,19 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     anchor_u_cache.clear()
                                 shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                                 batch_ok_streak = 0
+                                if (
+                                    _hybrid_fallback_cap_guard_enabled()
+                                    and (not batch_sing)
+                                    and (trial_x0 is x0)
+                                    and trial_iter_capped
+                                    and np.isfinite(prev_obj)
+                                    and np.isfinite(cur_obj)
+                                    and cur_obj > prev_obj * 1.05
+                                ):
+                                    # 兜底初值（平启动/旧锚点）在限步截断内本就追不上当前深层目标，避免半批再做无谓平启动空转
+                                    batch_fail_streak += 1
+                                    batch_cooldown = min(4, batch_fail_streak)
+                                    break
                                 split_mid = len(orig_batch_items) // 2
                                 if half_attempt == 0 and split_mid >= 2:
                                     dynamic_batch_cap = max(2, split_mid)
@@ -11581,16 +11606,30 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         and (not _unconv_obj_improved(prev_obj, cur_obj))
                     )
                 )
-                if _removal_causes_singularity(trial_result, result) or single_conv_rejected:
+                single_sing = _removal_causes_singularity(trial_result, result)
+                if single_sing or single_conv_rejected:
                     # O(1) 零拷贝回滚临界量测并标记保护，严防排除坏数据导致原问题奇异
                     masked_weights[remove_pos] = effective_base_weights[remove_pos]
                     active_mask[remove_pos] = True
-                    protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
+                    fallback_cap_hopeless = (
+                        _hybrid_fallback_cap_guard_enabled()
+                        and (not single_sing)
+                        and (trial_x0 is x0)
+                        and trial_iter_capped
+                        and np.isfinite(prev_obj)
+                        and np.isfinite(cur_obj)
+                        and cur_obj > prev_obj * 1.05
+                    )
+                    if not fallback_cap_hopeless:
+                        protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     if getattr(trial_result, "_inplace_factor_modified", True):
                         cur_factor = None
                         _reset_anchor(result, None, None)
                         anchor_u_cache.clear()
                     shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
+                    if fallback_cap_hopeless:
+                        # 兜底初值限步截断追不上当前目标时立即退出单删循环，杜绝连续 12 次重复平启动空转与误加保护
+                        break
                     single_rejects += 1
                     if single_rejects >= 12:
                         break
