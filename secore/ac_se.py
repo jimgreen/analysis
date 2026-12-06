@@ -158,6 +158,7 @@ from secore.se_math import (
     build_electric_measurement_group_ids,
     build_normal_equations,
     build_switch_current_curvature_columns,
+    pad_curvature_columns_to_slots,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
@@ -238,6 +239,15 @@ DEFAULT_MEAS = measurement_file("ac", "ieee39.meas")
 _DEVICE_TYPE_CODES = DEVICE_TYPE_CODES
 
 _AAT_NORMAL_SOLVER_MIN_STATE = 16
+
+
+def _ac_curv_slots_enabled() -> bool:
+    """交流曲率增广列固定槽位开关（``SE_AC_CURV_SLOTS``，缺省开启，``0`` 关闭）。
+
+    曲率列随活跃电流量测逐步进出导致增广操作数列结构每步变化、CHOLMOD 符号分析逐次重做；
+    固定槽位（未活跃槽位显式 0）保持 ``V V^T`` 数值不变而使列结构跨迭代/跨 BDR 调用稳定。
+    """
+    return os.environ.get("SE_AC_CURV_SLOTS", "1").strip() != "0"
 
 
 def _ac_secant_stage_min_iter() -> Optional[int]:
@@ -10072,6 +10082,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         box_pin_cache: Dict = {}
         curv_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
+        curv_slot_state: Dict = self.__dict__.setdefault("_ac_curv_slot_state", {})  # 曲率列固定槽位（跨估计调用保留，维度变化自动重置）
+        curv_slots_on = _ac_curv_slots_enabled()
         cur_tbl_nf = self._common_measurement_plan_table(measurement_plan_tables).table
         has_valid_tbl_nf = cur_tbl_nf is not None and int(cur_tbl_nf.idx.size) == n_meas
         nf_zi_rows = (
@@ -10516,7 +10528,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 include_regular_ac_curv=allow_reg_ac_curv,
                             )
                             if has_sw_curv and V_curv is not None:
-                                solve_operand = sp_hstack([normal_operand, V_curv], format="csc")
+                                solve_operand = sp_hstack(
+                                    [normal_operand, pad_curvature_columns_to_slots(V_curv, curv_slot_state) if curv_slots_on else V_curv],
+                                    format="csc",
+                                )
                                 used_sw_curv = True
                         eff_aat_solver = aat_solver
                         if used_sw_curv:

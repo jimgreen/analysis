@@ -35,6 +35,7 @@ pip install -e .
 | `SE_NATIVE_KERNELS` | `auto` | C++ 原生内核：`auto`（已编译则启用）/ `off`（强制纯 Python） |
 | `SE_BDR_PLATEAU_STOP` | `auto` | BDR 中间轮次残差空间平台早停（目标平台且前 20 离群候选稳定即进入删除）：`auto` 仅 AC / 多能流（纯提速、TP/FP 不变）；`1` 全域（DC/交直流/流体域检出更多坏数据但耗时可能增加）；`0` 关闭 |
 | `SE_AC_SECANT_STAGE_MIN_ITER` | `18` | 交流终轮割线凸化中间同伦阶梯的最小迭代数（中间阶梯只负责进盆地预测，不必耗满 32 步）；`0` 恢复通用 32 步 |
+| `SE_AC_CURV_SLOTS` | `1` | 交流二阶曲率增广列固定槽位：活跃电流量测进出时保持增广操作数列结构稳定，复用 CHOLMOD 符号分析（`V V^T` 数值不变）；`0` 关闭 |
 | `SE_ME_SANITIZE_GUARD` | `1` | 多能 BDR 温启动净化守卫（试探删除、可行性证书、重锚、解锁全解、终轮精确求解 5 处）：净化复位使相应量测行加权目标恶化 2 倍以上时改用原始温启动点，避免打破紧零注入平衡；`0` 关闭 |
 
 - MKL PARDISO：`pip install mkl`

@@ -9197,6 +9197,68 @@ def check_active_structural_full_rank(
     return int(sparse_structural_rank(sub)) >= target_rank
 
 
+def pad_curvature_columns_to_slots(V, slot_state: dict):
+    """把本步活跃的二阶曲率列映射到跨迭代固定的“槽位”，返回稀疏结构稳定的增广列块。
+
+    曲率列随残差符号逐步进出，若直接 ``hstack([A, V])``，操作数列结构每步不同，CHOLMOD ``A·A^T``
+    符号分析须逐次重做。按列行模式（含同模式出现序号）为每类列分配固定槽位，未活跃槽位以显式 0 占位：
+    ``V_slot V_slot^T == V V^T`` 数值严格相等，而列结构一旦覆盖全部活跃模式即保持不变，符号分析可复用。
+    ``slot_state`` 为调用方持有的可变字典（每次估计调用独立）。
+    """
+    V = V.tocsc() if getattr(V, "format", None) != "csc" else V
+    if not V.has_canonical_format:
+        V = V.copy()
+        V.sum_duplicates()
+    elif not V.has_sorted_indices:
+        V = V.sorted_indices()
+    n_rows = int(V.shape[0])
+    if slot_state.get("n_rows") != n_rows:
+        slot_state.clear()
+        slot_state["n_rows"] = n_rows
+        slot_state["slot_of"] = {}
+        slot_state["slot_rows"] = []
+        slot_state["tmpl"] = None
+    slot_of = slot_state["slot_of"]
+    slot_rows = slot_state["slot_rows"]
+    indptr = V.indptr
+    indices = V.indices
+    k = int(V.shape[1])
+    col_slot = np.empty(k, dtype=np.int64)
+    occ: Dict[bytes, int] = {}
+    grown = False
+    for j in range(k):
+        rows_j = indices[indptr[j] : indptr[j + 1]]
+        sig = rows_j.tobytes()
+        o = occ.get(sig, 0)
+        occ[sig] = o + 1
+        key = (sig, o)
+        s = slot_of.get(key)
+        if s is None:
+            s = len(slot_rows)
+            slot_of[key] = s
+            slot_rows.append(np.array(rows_j, dtype=indices.dtype, copy=True))
+            grown = True
+        col_slot[j] = s
+    tmpl = slot_state.get("tmpl")
+    if grown or tmpl is None:
+        lens = np.fromiter((r.size for r in slot_rows), dtype=np.int64, count=len(slot_rows))
+        t_indptr = np.zeros(len(slot_rows) + 1, dtype=indptr.dtype)
+        np.cumsum(lens, out=t_indptr[1:])
+        t_indices = np.concatenate(slot_rows) if slot_rows else np.empty(0, dtype=indices.dtype)
+        tmpl = (t_indptr, t_indices)
+        slot_state["tmpl"] = tmpl
+    t_indptr, t_indices = tmpl
+    data = np.zeros(int(t_indices.size), dtype=np.float64)
+    if k:
+        # 向量化回填：每个活跃列的数值段按槽位起点整体平移
+        col_len = np.diff(indptr)
+        src_pos = np.arange(int(indptr[-1]), dtype=np.int64)
+        col_of_nz = np.repeat(np.arange(k, dtype=np.int64), col_len)
+        dst_pos = t_indptr[col_slot[col_of_nz]] + (src_pos - indptr[col_of_nz])
+        data[dst_pos] = V.data
+    return SP_CSC_MATRIX((data, t_indices, t_indptr), shape=(n_rows, len(slot_rows)))
+
+
 def build_switch_current_curvature_columns(
     n_state: int,
     sw_rows: np.ndarray,
