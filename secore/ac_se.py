@@ -10116,6 +10116,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             else iteration_limit
         )
         step_damping = 0.0
+        _bdr_plateau_state: dict = {"domain": "ac"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
         for iteration in range(1, eff_iter_limit + 1):
             if _state_out_of_bounds(x):
                 final_quantities_current = False
@@ -11298,6 +11299,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     non_protected_mask=ac_bdr_non_prot,
                     base_threshold=float(self.params.bad_threshold),
                     min_iter=10,
+                    plateau_state=_bdr_plateau_state,
                 ):
                     bdr_inexact_streak += 1
                     if bdr_inexact_streak >= 2:
@@ -11476,6 +11478,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     non_protected_mask=ac_non_prot,
                     base_threshold=float(self.params.bad_threshold),
                     min_iter=12,
+                    plateau_state=_bdr_plateau_state,
                 ):
                     ac_inexact_bdr_streak = locals().get("ac_inexact_bdr_streak", 0) + 1
                     if ac_inexact_bdr_streak >= 2:

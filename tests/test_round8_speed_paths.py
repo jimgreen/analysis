@@ -45,7 +45,10 @@ def _reference_upper(A: sp.csc_matrix, beta: float, ia: np.ndarray, ja: np.ndarr
 
 
 @pytest.mark.parametrize("n,m,seed", [(300, 900, 1), (2500, 7000, 2)])
-def test_aat_product_map_is_bitwise_identical_to_scipy(n, m, seed):
+def test_aat_product_map_is_bitwise_identical_to_scipy(n, m, seed, monkeypatch):
+    # 本用例校验纯 NumPy 乘积项映射路径的逐位一致性；原生内核已编译时其累加顺序不同（仅 ~1e-16 相对误差），须显式关闭
+    monkeypatch.setattr(mp, "NATIVE_ASSEMBLE_AAT_UPPER_CSR", None)
+    monkeypatch.setattr(mp, "NATIVE_BUILD_CSC_TRANSPOSE_MAP", None)
     rng = np.random.default_rng(seed + 100)
     A = _se_like_A(n, m, seed)
     ia, ja, _a0, pat = mp.build_upper_csr_from_aat(A)

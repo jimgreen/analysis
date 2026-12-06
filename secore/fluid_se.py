@@ -6574,6 +6574,7 @@ class FluidStateEstimator:
         last_H_eff_frozen_f = None
         prev_rel_correction_f = np.inf
         last_diag_g_frozen_f: Optional[np.ndarray] = None
+        _bdr_plateau_state: dict = {"domain": "fluid"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
         for iteration in range(1, eff_fluid_max_iter + 1):
             self._cur_solve_iter = iteration
             mixed_refreshed_f = False
@@ -7481,6 +7482,7 @@ class FluidStateEstimator:
                     non_protected_mask=non_zi_bdr_m,
                     base_threshold=float(self.bad_threshold),
                     min_iter=12,
+                    plateau_state=_bdr_plateau_state,
                 ):
                     bdr_inexact_streak = locals().get("bdr_inexact_streak", 0) + 1
                     if bdr_inexact_streak >= 2:

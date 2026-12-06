@@ -6803,6 +6803,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
         step_damping = 0.0
         hyb_limit_cycle_streak = 0
+        _bdr_plateau_state: dict = {"domain": "hybrid_electric"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
         for iteration in range(1, eff_hyb_max_iter + 1):
             if _hybrid_state_out_of_bounds(x):
                 final_quantities_current = False
@@ -7956,6 +7957,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     non_protected_mask=hyb_bdr_non_prot,
                     base_threshold=float(self.params.bad_threshold),
                     min_iter=10,
+                    plateau_state=_bdr_plateau_state,
                 ):
                     hyb_bdr_inexact_streak += 1
                     if hyb_bdr_inexact_streak >= 2:
@@ -8158,6 +8160,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     non_protected_mask=hyb_non_prot,
                     base_threshold=float(self.params.bad_threshold),
                     min_iter=12,
+                    plateau_state=_bdr_plateau_state,
                 ):
                     hyb_inexact_bdr_streak = locals().get("hyb_inexact_bdr_streak", 0) + 1
                     if hyb_inexact_bdr_streak >= 2:

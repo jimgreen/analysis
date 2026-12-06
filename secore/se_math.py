@@ -10995,6 +10995,79 @@ def run_equilibrated_alm_manifold_projection(
     return x_best, ze_best, res_best, did_update, best_err
 
 
+# 默认启用平台早停的估计器域：交叉对照（19 例逐例交替 + 重复）显示 AC 与多能流纯提速且 TP/FP 不变；
+# DC / 交直流 / 流体域中早停会改变离群排序路径（检出更多真实坏数据但需更多删除轮次、耗时增加），
+# 属辨识行为变化而非纯提速，默认保持原行为，可经 SE_BDR_PLATEAU_STOP=1 全域开启。
+_BDR_PLATEAU_DEFAULT_DOMAINS = frozenset({"ac", "multi_energy"})
+
+
+def _bdr_plateau_stop_enabled(domain: Optional[str] = None) -> bool:
+    """BDR 中间轮次残差空间平台早停开关：SE_BDR_PLATEAU_STOP=auto（默认，仅 AC / 多能流）/ 1（全域）/ 0（关闭）。"""
+    raw = str(os.environ.get("SE_BDR_PLATEAU_STOP", "auto")).strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes", "all"):
+        return True
+    return domain in _BDR_PLATEAU_DEFAULT_DOMAINS
+
+
+# 残差空间平台早停参数：最少迭代、两步相对目标降幅阈值、候选集规模、离群强度门槛（相对检测阈值倍数）
+_BDR_PLATEAU_MIN_ITER = 4
+_BDR_PLATEAU_REL_DROP = 1.0e-3
+_BDR_PLATEAU_TOPK = 20
+_BDR_PLATEAU_OUTLIER_FACTOR = 2.0
+
+
+def _bdr_residual_plateau_stop(
+    iteration: int,
+    current_obj: float,
+    residual: np.ndarray,
+    weights: np.ndarray,
+    non_protected_mask: Optional[np.ndarray],
+    base_threshold: float,
+    state: Dict,
+) -> bool:
+    """BDR 中间轮次残差空间平台判据（物理-数学依据见下）。
+
+    外层 BDR 中间轮次的唯一用途是给出离群量测排序 sqrt(w_i)|r_i|（及其归一化残差）以决定删除对象。
+    当残余粗差主导目标函数时，继续 Gauss-Newton 迭代主要沿 W^{1/2}H 近零空间（零流管段温度、
+    仅伪量测覆盖区域的压力/电压水平等弱可观方向）移动状态，残差场与离群排序几乎不变却每步付出完整分解。
+    判据：迭代数 >= 4，近两步目标相对降幅 < 1e-3，前 20 离群候选集合与上一迭代完全相同，
+    且仍存在显著离群（最大 sqrt(w)|r| >= 2 倍检测阈值，保证外层必继续删除、绝不以未收敛解作终解）。
+    同一迭代多次调用（多个调用点）时仅以最后一次记录为准。
+    """
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
+    if w.size == 0 or w.size != r.size or not np.isfinite(current_obj):
+        return False
+    valid = np.isfinite(w) & np.isfinite(r) & (w > 2.0e-3) & (w <= 1.0e9)
+    if non_protected_mask is not None and np.asarray(non_protected_mask).size == w.size:
+        valid &= np.asarray(non_protected_mask, dtype=bool).ravel()
+    n_valid = int(np.count_nonzero(valid))
+    if n_valid < 8:
+        return False
+    u = np.where(valid, np.sqrt(np.maximum(w, 0.0)) * r, 0.0)
+    k = min(_BDR_PLATEAU_TOPK, n_valid)
+    top = np.argpartition(u, -k)[-k:]
+    top_set = frozenset(int(i) for i in top.tolist())
+    max_u = float(u[top].max()) if top.size else 0.0
+
+    hist = state.setdefault("hist", [])  # [(iteration, objective, top_set)]
+    if hist and hist[-1][0] == int(iteration):
+        hist[-1] = (int(iteration), float(current_obj), top_set)
+    else:
+        hist.append((int(iteration), float(current_obj), top_set))
+        if len(hist) > 3:
+            del hist[0]
+    if int(iteration) < _BDR_PLATEAU_MIN_ITER or len(hist) < 3:
+        return False
+    if max_u < _BDR_PLATEAU_OUTLIER_FACTOR * max(float(base_threshold), 3.0):
+        return False
+    obj_two_back = hist[-3][1]
+    rel_drop2 = abs(obj_two_back - float(current_obj)) / max(abs(float(current_obj)), 1.0)
+    return bool(rel_drop2 < _BDR_PLATEAU_REL_DROP and hist[-1][2] == hist[-2][2])
+
+
 def check_inexact_bdr_newton_stop(
     iteration: int,
     rel_max_dx: float,
@@ -11008,13 +11081,25 @@ def check_inexact_bdr_newton_stop(
     base_threshold: float = 3.0,
     min_iter: int = 10,
     snr_gate: float = 7.5,
+    plateau_state: Optional[Dict] = None,
 ) -> bool:
     """Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停判据（覆盖微中大规模全网）。
 
     在外层 BDR 循环期间，当内层迭代已完成宏观非线性定位（步长进入局部线性化邻域且单步相对目标降幅微弱），
     若当前残差场中仍存在高出 50% 崩溃点背景噪声尺度 >= snr_gate 倍的主导强粗差，则提前终止内层尾部磨步直接进入批删。
     若不存在显著离群粗差，则恒返回 False，保障洁净终轮严格收敛至原容差 tol。
+
+    传入 ``plateau_state``（每次估计调用一个独立 dict）时附加残差空间平台判据（见 ``_bdr_residual_plateau_stop``），
+    覆盖状态沿弱可观方向大幅漂移、步长门槛无法触发但离群排序已稳定的情形。
     """
+    if plateau_state is not None and _bdr_plateau_stop_enabled(plateau_state.get("domain")):
+        try:
+            if _bdr_residual_plateau_stop(
+                iteration, current_obj, residual, weights, non_protected_mask, base_threshold, plateau_state
+            ):
+                return True
+        except Exception:
+            pass
     if int(iteration) < int(min_iter):
         return False
     if not (np.isfinite(rel_max_dx) and np.isfinite(rel_rms_dx) and np.isfinite(current_obj) and np.isfinite(obj_change)):

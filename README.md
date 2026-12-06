@@ -32,9 +32,32 @@ pip install -e .
 | `SE_LINEAR_SOLVER` | `auto` | 稀疏正规方程后端：`auto` / `pardiso` / `cholmod` / `scipy` |
 | `SE_MKL_NUM_THREADS` | 物理核估算（≤8） | MKL PARDISO 线程数 |
 | `SE_UNDAMPED_FAIL_PREDICT_LIMIT` | `4` | 无阻尼 SPD 分解失败预判上限（误判被证实后自动停用；`0` 关闭） |
+| `SE_NATIVE_KERNELS` | `auto` | C++ 原生内核：`auto`（已编译则启用）/ `off`（强制纯 Python） |
+| `SE_BDR_PLATEAU_STOP` | `auto` | BDR 中间轮次残差空间平台早停（目标平台且前 20 离群候选稳定即进入删除）：`auto` 仅 AC / 多能流（纯提速、TP/FP 不变）；`1` 全域（DC/交直流/流体域检出更多坏数据但耗时可能增加）；`0` 关闭 |
 
 - MKL PARDISO：`pip install mkl`
 - CHOLMOD：需 `scikit-sparse 0.4.x`（0.5 起移除了 `analyze_AAt` / `cholesky_AAt` 等接口，不兼容）
+
+### C++ 原生内核（`secore._native`，可选）
+
+源码 `secore/_native.cpp`（C++17 + OpenMP），覆盖 A·A^T 上三角装配、超节点选元求逆、交流雅可比填充、流体管道方程等热点；
+未编译时自动回退纯 Python 实现，结果在 1e-16 相对误差内一致。
+
+```bash
+# Linux（GCC / Clang）
+python setup.py build_ext --inplace          # 自动使用 -O3 -std=c++17 -fopenmp
+
+# Windows，MSVC Build Tools（需管理员安装）
+python setup.py build_ext --inplace          # /O2 /std:c++17 /openmp
+
+# Windows，免管理员便携 GCC（与 Linux 相同的编译选项，静态链接运行时，无需随包 DLL）
+# 1) 下载并解压 WinLibs UCRT 版（例如 winlibs-x86_64-posix-seh-gcc-*-mingw-w64ucrt-*.zip）
+# 2) 仅对当前终端临时加入 PATH 后构建：
+$env:PATH = "<解压目录>\mingw64\bin;$env:PATH"
+python setup.py build_ext --inplace --compiler=mingw32
+```
+
+验证：`python -c "from secore import native_kernels as nk; print(nk.is_native_kernels_available())"` 输出 `True`。
 
 ## MCP 服务使用指南
 
