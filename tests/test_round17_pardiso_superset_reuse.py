@@ -236,3 +236,76 @@ def test_fluid_and_multi_energy_superset_and_bdr_shared_cleanup(tmp_path: Path, 
     assert 'getattr(self, "_bdr_shared_aat_holder", None) is not None' in src_impl
     assert hasattr(MultiEnergyEstimatorMixin, "_build_multi_energy_superset_jacobian")
     assert hasattr(FluidStateEstimator, "build_mixed_superset_jacobian")
+
+
+def test_pardiso_scaled_damp_env_parsing(monkeypatch):
+    """环境变量 SE_PARDISO_SCALED_DAMP 缺省开启并正确解析开关值。"""
+    monkeypatch.delenv("SE_PARDISO_SCALED_DAMP", raising=False)
+    assert sm.pardiso_scaled_damp_enabled() is True
+    for v in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("SE_PARDISO_SCALED_DAMP", v)
+        assert sm.pardiso_scaled_damp_enabled() is False
+    for v in ("1", "true", "on", "yes"):
+        monkeypatch.setenv("SE_PARDISO_SCALED_DAMP", v)
+        assert sm.pardiso_scaled_damp_enabled() is True
+
+
+@pytest.mark.skipif(not mp.is_mkl_pardiso_available(), reason="需要 MKL PARDISO")
+def test_pardiso_scaled_damp_equivalence_and_key_isolation(monkeypatch):
+    """验证约束感知列均衡阻尼步复用 PARDISO 句柄与关闭开关结果一致，且缩放键与未缩放键严格隔离。"""
+    n = 3050
+    rng = np.random.default_rng(77)
+    # 构造带高权约束列（权重 1e4，平方刚度 1e8）与普通量测列（权重 1.0）的异构 A_csc
+    m_meas = 2 * n - 1
+    m_constr = 120
+    rows_m = np.concatenate([np.arange(n), np.arange(n - 1), np.arange(1, n)])
+    cols_m = np.concatenate([np.arange(n), np.arange(n, m_meas), np.arange(n, m_meas)])
+    vals_m = np.concatenate([
+        np.full(n, 2.0),
+        rng.uniform(0.2, 0.6, size=n - 1),
+        -rng.uniform(0.2, 0.6, size=n - 1),
+    ])
+    c_nodes = np.arange(m_constr, dtype=np.int32)
+    rows_c = np.concatenate([c_nodes, c_nodes + 1])
+    cols_c = np.concatenate([np.arange(m_meas, m_meas + m_constr), np.arange(m_meas, m_meas + m_constr)])
+    vals_c = np.concatenate([np.full(m_constr, 1e4), np.full(m_constr, -1e4)])
+    A = sp.csc_matrix(
+        (np.concatenate([vals_m, vals_c]), (np.concatenate([rows_m, rows_c]), np.concatenate([cols_m, cols_c]))),
+        shape=(n, m_meas + m_constr),
+    )
+    A._aat_assembly_version = 101
+    cm = np.zeros(m_meas + m_constr, dtype=bool)
+    cm[m_meas:] = True
+    rhs = rng.normal(size=n)
+
+    monkeypatch.setenv("SE_PARDISO_SCALED_DAMP", "0")
+    s_off = sm.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+    try:
+        sol_off_1, _ = s_off.solve(A, rhs, damping=1e-2, auto_scale=True, constraint_col_mask=cm)
+        sol_off_2, _ = s_off.solve(A, rhs, damping=1e-1, auto_scale=True, constraint_col_mask=cm)
+        sol_off_0, _ = s_off.solve(A, rhs, damping=0.0, auto_scale=True, constraint_col_mask=cm)
+    finally:
+        s_off._reset_pardiso()
+
+    monkeypatch.setenv("SE_PARDISO_SCALED_DAMP", "1")
+    s_on = sm.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+    try:
+        sol_on_1, _ = s_on.solve(A, rhs, damping=1e-2, auto_scale=True, constraint_col_mask=cm)
+        assert s_on._active_backend == "pardiso"
+        assert s_on._last_factor_scaled is True
+        assert s_on.last_cholmod_factor is None
+        assert s_on.solve_with_cached_factor(rhs) is None
+        assert isinstance(s_on._pardiso_last_a_key, tuple) and s_on._pardiso_last_a_key[0] == "scaled"
+        pat_after_1 = s_on._pardiso_upper_pattern
+        # 同 A 改阻尼直接命中缩放原位更新，不重建模式
+        sol_on_2, _ = s_on.solve(A, rhs, damping=1e-1, auto_scale=True, constraint_col_mask=cm)
+        assert s_on._pardiso_upper_pattern is pat_after_1
+        # 切回未缩放无阻尼步：因缩放键与未缩放键隔离，必须正确重装未缩放矩阵并与参考解一致
+        sol_on_0, _ = s_on.solve(A, rhs, damping=0.0, auto_scale=True, constraint_col_mask=cm)
+        assert s_on._last_factor_scaled is False
+        assert s_on._pardiso_upper_pattern is pat_after_1
+        np.testing.assert_allclose(sol_on_1, sol_off_1, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(sol_on_2, sol_off_2, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(sol_on_0, sol_off_0, atol=1e-7, rtol=1e-7)
+    finally:
+        s_on._reset_pardiso()

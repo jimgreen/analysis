@@ -1861,6 +1861,12 @@ class CholmodAAtNormalEquationPlan:
         return self.rhs.copy() if copy_rhs else self.rhs
 
 
+def pardiso_scaled_damp_enabled() -> bool:
+    """返回是否允许列均衡/约束感知阻尼步复用 MKL PARDISO 句柄并启用阻尼度量缓存（SE_PARDISO_SCALED_DAMP，默认开启）。"""
+    raw = os.environ.get("SE_PARDISO_SCALED_DAMP", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
 def is_aat_normal_solver_available() -> bool:
     """返回 A·A^T 稀疏正规方程快速求解器是否可用（CHOLMOD 或 MKL PARDISO 任一可用即可启用）。"""
     pref = get_linear_solver_preference()
@@ -1929,6 +1935,8 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_predict_count = 0
         self._undamped_spd_fail_key = None
         self._undamped_spd_predict_disabled = False
+        self._scaled_metric_cache = None
+        self._cm_expand_cache = None
 
     @staticmethod
     def _undamped_pattern_key(A_csc):
@@ -1986,6 +1994,8 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_predict_count = 0
         self._undamped_spd_fail_key = None
         self._undamped_spd_predict_disabled = False
+        self._scaled_metric_cache = None
+        self._cm_expand_cache = None
 
     def _reset_pardiso(self) -> None:
         # 仅解除当前求解器对因子的引用，避免提前 close() 销毁外部（如 prev_cholmod_factor / WoodburyRemovalSolver）
@@ -2119,10 +2129,17 @@ class CholmodAAtNormalEquationSolver:
         except Exception:
             return False
 
-    def _solve_sparse_pardiso(self, A_csc, rhs: np.ndarray, damping: float = 0.0, assume_failure: bool = False):
+    def _solve_sparse_pardiso(
+        self,
+        A_csc,
+        rhs: np.ndarray,
+        damping: float = 0.0,
+        assume_failure: bool = False,
+        content_key_override: Any = None,
+    ):
         beta = float(damping)
         n_state = int(A_csc.shape[0])
-        a_key = self._aat_content_key(A_csc)
+        a_key = content_key_override if content_key_override is not None else self._aat_content_key(A_csc)
         # 同一步迭代中若 A_csc 未重新装配、仅调整 LM 阻尼，直接原位更新对角元，免去整矩阵 A·A^T 重算
         if (
             a_key is not None
@@ -2238,48 +2255,103 @@ class CholmodAAtNormalEquationSolver:
         col_scale = None
         rhs_solve = rhs
         A_solve = A_csc
+        scaled_pardiso_key = None
+        use_pardiso_scaled_opt = pardiso_scaled_damp_enabled()
         self._last_factor_scaled = False
         self._last_factor_damped = bool(float(damping) > 0.0)
         self._last_unscaled_diag = None
         if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
             n_st = int(A_csc.shape[0])
-            diag_g = np.bincount(
-                A_csc.indices,
-                weights=A_csc.data * A_csc.data,
-                minlength=n_st,
-            )
-            diag_metric = diag_g
-            use_constraint_aware = False
+            a_content_key = self._aat_content_key(A_csc)
+            cm = None
+            cm_crc = None
             if (
                 constraint_col_mask is not None
                 and int(A_csc.shape[1]) > 0
                 and np.asarray(constraint_col_mask).size == int(A_csc.shape[1])
             ):
                 cm = np.asarray(constraint_col_mask, dtype=bool).ravel()
-                if np.any(cm) and not np.all(cm):
-                    col_of = np.repeat(np.arange(A_csc.shape[1], dtype=np.int64), np.diff(A_csc.indptr))
-                    keep_m = ~cm[col_of]
-                    if np.any(keep_m):
-                        diag_m = np.bincount(
-                            A_csc.indices[keep_m],
-                            weights=A_csc.data[keep_m] * A_csc.data[keep_m],
-                            minlength=n_st,
+                if use_pardiso_scaled_opt:
+                    cm_crc = zlib.crc32(np.ascontiguousarray(cm))
+            metric_hit = (
+                use_pardiso_scaled_opt
+                and a_content_key is not None
+                and self._scaled_metric_cache is not None
+                and self._scaled_metric_cache[0] == a_content_key
+                and self._scaled_metric_cache[1] == cm_crc
+            )
+            if metric_hit:
+                _, _, diag_g, diag_metric, diag_ratio, use_constraint_aware, cached_col_scale = self._scaled_metric_cache
+            else:
+                sq_data = A_csc.data * A_csc.data
+                diag_g = np.bincount(
+                    A_csc.indices,
+                    weights=sq_data,
+                    minlength=n_st,
+                )
+                diag_metric = diag_g
+                use_constraint_aware = False
+                if cm is not None and np.any(cm) and not np.all(cm):
+                    if use_pardiso_scaled_opt:
+                        indptr_sig = (
+                            tuple(A_csc.shape),
+                            int(A_csc.nnz),
+                            zlib.crc32(np.ascontiguousarray(A_csc.indptr)),
+                            cm_crc,
                         )
-                        diag_metric = np.maximum(diag_m, 1.0e-8 * diag_g)
-                        # 当高权约束行显著抬高了正规方程对角元（约束刚度远超真实量测曲率）时激活约束感知阻尼
-                        ratio_c = diag_g / np.maximum(diag_metric, 1.0e-12)
-                        if float(np.max(ratio_c)) > 1.0e3:
-                            use_constraint_aware = True
-            nz_diag = diag_g[diag_g > 1e-12]
-            diag_ratio = (float(nz_diag.max()) / float(nz_diag.min())) if nz_diag.size >= 2 else 1.0
+                        if self._cm_expand_cache is not None and self._cm_expand_cache[0] == indptr_sig:
+                            c_idx = self._cm_expand_cache[1]
+                        else:
+                            c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_csc.indptr)))
+                            self._cm_expand_cache = (indptr_sig, c_idx)
+                        if c_idx.size < A_csc.nnz:
+                            # 仅对约束非零元置零再求 bincount：既规避大数吃小数，又免除全量 indices/data 布尔拷贝
+                            sq_m = sq_data.copy()
+                            if c_idx.size > 0:
+                                sq_m[c_idx] = 0.0
+                            diag_m = np.bincount(
+                                A_csc.indices,
+                                weights=sq_m,
+                                minlength=n_st,
+                            )
+                            diag_metric = np.maximum(diag_m, 1.0e-8 * diag_g)
+                            ratio_c = diag_g / np.maximum(diag_metric, 1.0e-12)
+                            if float(np.max(ratio_c)) > 1.0e3:
+                                use_constraint_aware = True
+                    else:
+                        col_of = np.repeat(np.arange(A_csc.shape[1], dtype=np.int64), np.diff(A_csc.indptr))
+                        keep_m = ~cm[col_of]
+                        if np.any(keep_m):
+                            diag_m = np.bincount(
+                                A_csc.indices[keep_m],
+                                weights=sq_data[keep_m],
+                                minlength=n_st,
+                            )
+                            diag_metric = np.maximum(diag_m, 1.0e-8 * diag_g)
+                            # 当高权约束行显著抬高了正规方程对角元（约束刚度远超真实量测曲率）时激活约束感知阻尼
+                            ratio_c = diag_g / np.maximum(diag_metric, 1.0e-12)
+                            if float(np.max(ratio_c)) > 1.0e3:
+                                use_constraint_aware = True
+                nz_diag = diag_g[diag_g > 1e-12]
+                diag_ratio = (float(nz_diag.max()) / float(nz_diag.min())) if nz_diag.size >= 2 else 1.0
+                cached_col_scale = None
+                if use_pardiso_scaled_opt and a_content_key is not None:
+                    self._scaled_metric_cache = (
+                        a_content_key,
+                        cm_crc,
+                        diag_g,
+                        diag_metric,
+                        diag_ratio,
+                        use_constraint_aware,
+                        None,
+                    )
             # 仅在约束刚度主导对角元、真正极端异构权重（跨度 > 5e7）或重阻尼慢爬（跨度 > 5e5 且 damping >= 0.5）时
-            # 切入 Jacobi 列均衡 Marquardt；若 CHOLMOD 可用则交由 CHOLMOD 执行，避免与 PARDISO 未缩放句柄并发占内存
+            # 切入 Jacobi 列均衡 Marquardt；启用 SE_PARDISO_SCALED_DAMP 时复用同一 PARDISO 句柄并严格隔离缩放键
             if use_constraint_aware or diag_ratio > 5e7 or (diag_ratio > 5e5 and float(damping) >= 0.5):
                 # 优先快路径：若已持有同模式且支持原位阻尼更新的 MKL PARDISO 因子，直接解等价系统
                 # (G + beta * diag(diag_metric)) dx = g，零拷贝且 100% 保留多线程 PARDISO 与符号分析
                 p_fac_cur = getattr(self, "_pardiso_factor", None)
                 try:
-                    a_content_key = self._aat_content_key(A_csc)
                     can_pardiso_inplace = (
                         p_fac_cur is not None
                         and self._should_use_pardiso(int(A_csc.shape[0]), int(A_csc.nnz), A_csc)
@@ -2304,9 +2376,26 @@ class CholmodAAtNormalEquationSolver:
                             return sol_p, np.array([], dtype=np.float64)
                     except Exception:
                         pass
-                col_scale = 1.0 / np.sqrt(np.maximum(diag_metric, 1e-12))
-                A_sc = A_csc.copy()
-                A_sc.data = A_csc.data * col_scale[A_csc.indices]
+                if cached_col_scale is not None:
+                    col_scale = cached_col_scale
+                else:
+                    col_scale = 1.0 / np.sqrt(np.maximum(diag_metric, 1e-12))
+                    if use_pardiso_scaled_opt and a_content_key is not None and self._scaled_metric_cache is not None:
+                        self._scaled_metric_cache = self._scaled_metric_cache[:6] + (col_scale,)
+                if use_pardiso_scaled_opt:
+                    # 零拷贝共享 indptr/indices，仅重算缩放后的数值缓冲
+                    A_sc = SP_CSC_MATRIX(
+                        (A_csc.data * col_scale[A_csc.indices], A_csc.indices, A_csc.indptr),
+                        shape=A_csc.shape,
+                        copy=False,
+                    )
+                    A_sc._has_canonical_format = bool(getattr(A_csc, "has_canonical_format", True))
+                    A_sc._has_sorted_indices = bool(getattr(A_csc, "has_sorted_indices", True))
+                    if a_content_key is not None:
+                        scaled_pardiso_key = ("scaled", a_content_key, cm_crc)
+                else:
+                    A_sc = A_csc.copy()
+                    A_sc.data = A_csc.data * col_scale[A_csc.indices]
                 A_solve = A_sc
                 rhs_solve = np.asarray(rhs, dtype=np.float64) * col_scale
                 self._last_factor_scaled = True
@@ -2317,7 +2406,7 @@ class CholmodAAtNormalEquationSolver:
             and not self._cholmod_disabled
             and (CHOLMOD_ANALYZE_AAT is not None or CHOLMOD_CHOLESKY_AAT is not None)
         )
-        can_pardiso_scaled = (col_scale is None) or (not has_cholmod_backend)
+        can_pardiso_scaled = (col_scale is None) or use_pardiso_scaled_opt or (not has_cholmod_backend)
         self._last_spd_backend_failed = False
         tried_spd_backend = False
         # 无阻尼 SPD 分解失败预判：同一求解器上一次真实无阻尼分解（PARDISO 与 CHOLMOD）均失败时，
@@ -2330,7 +2419,13 @@ class CholmodAAtNormalEquationSolver:
         if can_pardiso_scaled and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
             tried_spd_backend = True
             try:
-                sol, diag = self._solve_sparse_pardiso(A_solve, rhs_solve, damping=damping, assume_failure=predict_fail)
+                sol, diag = self._solve_sparse_pardiso(
+                    A_solve,
+                    rhs_solve,
+                    damping=damping,
+                    assume_failure=predict_fail,
+                    content_key_override=scaled_pardiso_key,
+                )
                 if col_scale is not None:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
