@@ -251,6 +251,79 @@ def _load_mkl_rt_library() -> Tuple[Optional[ctypes.CDLL], Optional[str]]:
     return None, None
 
 
+# oneMKL 条件数值可复现（CNR）分支常量（mkl_cbwr.h）
+_MKL_CBWR_BRANCH = 1
+_MKL_CBWR_AUTO = 2
+_MKL_CBWR_COMPATIBLE = 3
+
+
+def _configure_mkl_cnr(lib: ctypes.CDLL) -> str:
+    """启用 oneMKL 条件数值可复现模式，消除多线程 PARDISO / BLAS 归约顺序随调度变化导致的逐次结果分叉。
+
+    BDR 为“阈值判定 + 离散删除”过程，末位浮点差异会被放大为不同删除路径与不同状态解；
+    实测 hydro 10k 默认 8 线程连续 5 次得到 4 种结果，启用 CNR 后逐位一致。
+    必须在任何其他 MKL 调用之前执行。取值由 ``SE_MKL_CNR`` 控制：``auto``（默认，同机逐次可复现、开销最小）、
+    ``compatible``（跨 CPU 可复现、较慢）、``off``（关闭）；若用户已显式设置 ``MKL_CBWR`` 环境变量则尊重其设置。
+    返回实际生效模式字符串。
+    """
+    if str(os.environ.get("MKL_CBWR", "")).strip():
+        return "env:" + str(os.environ.get("MKL_CBWR")).strip()
+    mode = str(os.environ.get("SE_MKL_CNR", "auto")).strip().lower()
+    if mode in ("0", "off", "false", "no", "none"):
+        return "off"
+    code = _MKL_CBWR_COMPATIBLE if mode == "compatible" else _MKL_CBWR_AUTO
+    mode_name = "compatible" if code == _MKL_CBWR_COMPATIBLE else "auto"
+
+    def _verify() -> Optional[int]:
+        # C 接口按值传参（MKL_CBWR_Get），Fortran 接口按指针传参（mkl_cbwr_get）
+        g_c = getattr(lib, "MKL_CBWR_Get", None)
+        if g_c is not None:
+            try:
+                g_c.argtypes = [ctypes.c_int]
+                g_c.restype = ctypes.c_int
+                return int(g_c(_MKL_CBWR_BRANCH))
+            except Exception:
+                pass
+        g_f = getattr(lib, "mkl_cbwr_get", None)
+        if g_f is not None:
+            try:
+                g_f.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                g_f.restype = ctypes.c_int
+                v = ctypes.c_int(_MKL_CBWR_BRANCH)
+                return int(g_f(ctypes.byref(v)))
+            except Exception:
+                pass
+        return None
+
+    errs = []
+    s_c = getattr(lib, "MKL_CBWR_Set", None)
+    if s_c is not None:
+        try:
+            s_c.argtypes = [ctypes.c_int]
+            s_c.restype = ctypes.c_int
+            rc = int(s_c(int(code)))
+            cur = _verify()
+            if rc == 0 and (cur is None or cur == int(code)):
+                return mode_name
+            errs.append(f"c:rc={rc},branch={cur}")
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"c:{type(exc).__name__}")
+    s_f = getattr(lib, "mkl_cbwr_set", None)
+    if s_f is not None:
+        try:
+            s_f.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            s_f.restype = ctypes.c_int
+            v_code = ctypes.c_int(int(code))
+            rc = int(s_f(ctypes.byref(v_code)))
+            cur = _verify()
+            if rc == 0 and (cur is None or cur == int(code)):
+                return mode_name
+            errs.append(f"f:rc={rc},branch={cur}")
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"f:{type(exc).__name__}")
+    return ("failed:" + ";".join(errs)) if errs else "unsupported"
+
+
 def _query_mkl_version(lib: ctypes.CDLL) -> Tuple[int, int]:
     fn = getattr(lib, "mkl_get_version", None) or getattr(lib, "MKL_Get_Version", None)
     if fn is None:
@@ -463,6 +536,8 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
             _MKL_PROBE_DONE = True
             return dict(info)
 
+        # 条件数值可复现模式必须先于任何其他 MKL 调用（含版本查询）设置
+        info["cnr"] = _configure_mkl_cnr(lib)
         major, minor = _query_mkl_version(lib)
         info["library_path"] = lib_path
         info["mkl_major"] = major

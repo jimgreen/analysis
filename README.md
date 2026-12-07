@@ -31,6 +31,7 @@ pip install -e .
 | `OPENBLAS_NUM_THREADS` | `1` | 导入 `secore` / `lfcore` / `model` / `mcpcore` 时自动设置（已显式设置则不覆盖）；若 numpy / scipy 已先于 `secore` 导入，`secore` 会在运行期对已加载的随包 OpenBLAS 补设同一线程数（多线程归约的浮点差异会改变 BDR 删除路径）；无 MKL 且计算 5 万维以上大网时建议设为 `4` |
 | `SE_LINEAR_SOLVER` | `auto` | 稀疏正规方程后端：`auto` / `pardiso` / `cholmod` / `scipy` |
 | `SE_MKL_NUM_THREADS` | 物理核估算（≤8） | MKL PARDISO 线程数 |
+| `SE_MKL_CNR` | `auto` | oneMKL 条件数值可复现模式：`auto`（同机逐次结果逐位一致，开销最小）、`compatible`（跨 CPU 可复现，较慢）、`off`（关闭）。多线程 PARDISO / BLAS 归约顺序随线程调度变化，会让 BDR 的离散删除路径逐次分叉；已显式设置 `MKL_CBWR` 环境变量时以其为准 |
 | `SE_UNDAMPED_FAIL_PREDICT_LIMIT` | `4` | 无阻尼 SPD 分解失败预判上限（误判被证实后自动停用；`0` 关闭） |
 | `SE_NATIVE_KERNELS` | `auto` | C++ 原生内核：`auto`（已编译则启用）/ `off`（强制纯 Python） |
 | `SE_BDR_PLATEAU_STOP` | `auto` | BDR 中间轮次残差空间平台早停（目标平台且前 20 离群候选稳定即进入删除）：`auto` 仅 AC / 多能流（纯提速、TP/FP 不变）；`1` 全域（DC/交直流/流体域检出更多坏数据但耗时可能增加）；`0` 关闭 |
