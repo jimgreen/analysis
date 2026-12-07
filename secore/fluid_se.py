@@ -5981,6 +5981,83 @@ class FluidStateEstimator:
             warn_suppressed_exception("流体平启动停滞重试种子构造", exc)
             return None
 
+    def build_mixed_superset_jacobian(self, x: np.ndarray) -> csr_matrix:
+        """构造全正（+1.0）流体结构超集雅可比，覆盖混合列式动态本构恢复与热力/蒸汽对流换向的全部可能非零元。"""
+        plan_sup = self._get_compiled_meas_plan(self.active_measurements)
+        n_m_sup = len(self.active_measurements)
+        r_sup: List[np.ndarray] = []
+        c_sup: List[np.ndarray] = []
+        mixed_now = bool(self._mixed_active())
+        if mixed_now:
+            efp_r_s = plan_sup["edge_flow_passive_rows"]
+            if efp_r_s.size:
+                efp_p_s = plan_sup["edge_flow_passive_idx"]
+                r_sup.extend((efp_r_s, efp_r_s, efp_r_s))
+                c_sup.extend((
+                    plan_sup["edge_flow_passive_i"],
+                    plan_sup["edge_flow_passive_j"],
+                    (self.base_passive_flow + efp_p_s).astype(np.int32),
+                ))
+            zi_r_s = plan_sup["zi_rows"]
+            if zi_r_s.size and self.n_passive_flow > 0:
+                prev_qd_s = getattr(self, "_mixed_q_deriv", None)
+                self._mixed_q_deriv = np.ones(self.n_passive_flow, dtype=np.float64)
+                try:
+                    fd_sup = self._build_flow_derivative_csr(np.ones(self.n_passive_flow, dtype=np.float64))
+                finally:
+                    if prev_qd_s is not None:
+                        self._mixed_q_deriv = prev_qd_s
+                zi_inc_pos = plan_sup["zi_incidence"].copy()
+                zi_inc_pos.data = np.ones(zi_inc_pos.nnz, dtype=np.float64)
+                fd_sup_pos = fd_sup.copy()
+                fd_sup_pos.data = np.ones(fd_sup_pos.nnz, dtype=np.float64)
+                zi_sup = (zi_inc_pos @ fd_sup_pos).tocoo()
+                if zi_sup.nnz > 0:
+                    r_sup.append(zi_r_s[zi_sup.row].astype(np.int32, copy=False))
+                    c_sup.append(zi_sup.col.astype(np.int32, copy=False))
+        adv_r_s = plan_sup.get("adv_rows")
+        if adv_r_s is not None and adv_r_s.size:
+            # 覆盖正反流向上游状态列，以及下游热损对水力势能/被动流量/受控流量的全部偏导列
+            r_sup.extend((adv_r_s, adv_r_s))
+            c_sup.extend((
+                plan_sup["adv_state_i"].astype(np.int32, copy=False),
+                plan_sup["adv_state_j"].astype(np.int32, copy=False),
+            ))
+            has_loss = plan_sup["adv_loss"] > 0.0
+            if np.any(has_loss):
+                p_idx_adv = plan_sup["adv_passive_idx"]
+                pm_adv = has_loss & (p_idx_adv >= 0)
+                if np.any(pm_adv):
+                    r_pa = adv_r_s[pm_adv]
+                    r_sup.extend((r_pa, r_pa))
+                    c_sup.extend((
+                        plan_sup["adv_i"][pm_adv].astype(np.int32, copy=False),
+                        plan_sup["adv_j"][pm_adv].astype(np.int32, copy=False),
+                    ))
+                    if mixed_now:
+                        r_sup.append(r_pa)
+                        c_sup.append((self.base_passive_flow + p_idx_adv[pm_adv]).astype(np.int32))
+                reg_adv = plan_sup["adv_reg_col"]
+                rm_adv = has_loss & (reg_adv >= 0)
+                if np.any(rm_adv):
+                    r_sup.append(adv_r_s[rm_adv])
+                    c_sup.append(reg_adv[rm_adv].astype(np.int32, copy=False))
+        H_base_sup = self.jacobian_sparse(x).copy()
+        if H_base_sup.nnz > 0:
+            H_base_sup.data = np.ones(H_base_sup.nnz, dtype=np.float64)
+        if r_sup:
+            rr_s = np.concatenate(r_sup)
+            cc_s = np.concatenate(c_sup)
+            H_ext_sup = coo_matrix(
+                (np.ones(rr_s.size, dtype=np.float64), (rr_s, cc_s)),
+                shape=(n_m_sup, self.state_count),
+            ).tocsr()
+            H_union_sup = (H_base_sup + H_ext_sup).tocsr()
+            if H_union_sup.nnz > 0:
+                H_union_sup.data[:] = 1.0
+            return H_union_sup
+        return H_base_sup
+
     def estimate(
         self,
         *,
@@ -6319,58 +6396,16 @@ class FluidStateEstimator:
         pin_solver_cache: Dict[str, Any] = shared_pin_cache if pin_cache_is_shared else {}
         if (
             self._mixed_active()
-            and (not self.network.thermal)
             and (not self.network.steam)
             and self.state_count >= 3000
             and "solver" not in pin_solver_cache
         ):
             from secore.mkl_pardiso import is_mkl_pardiso_available as _mkl_ok, pardiso_superset_reuse_enabled as _sup_ok
             if _sup_ok() and _mkl_ok():
-                # 气/水混合列式动态本构恢复会逐管把 FLOW_FROM / FLOW_BALANCE 从 q_e 切向 (p_i, p_j)；
-                # 启动时一次性构造混合∪恢复联合结构超集预种 PARDISO 符号因子，彻底消除运行期逐管触发 phase=11
+                # 气/水/热混合列式动态本构恢复会逐管把 FLOW_FROM / FLOW_BALANCE 从 q_e 切向 (p_i, p_j)；
+                # 启动时一次性构造混合∪恢复∪对流联合结构超集预种 PARDISO 符号因子，消除运行期逐管触发 phase=11
                 try:
-                    plan_sup = self._get_compiled_meas_plan(self.active_measurements)
-                    n_m_sup = len(self.active_measurements)
-                    r_sup: List[np.ndarray] = []
-                    c_sup: List[np.ndarray] = []
-                    efp_r_s = plan_sup["edge_flow_passive_rows"]
-                    if efp_r_s.size:
-                        efp_p_s = plan_sup["edge_flow_passive_idx"]
-                        r_sup.extend((efp_r_s, efp_r_s, efp_r_s))
-                        c_sup.extend((
-                            plan_sup["edge_flow_passive_i"],
-                            plan_sup["edge_flow_passive_j"],
-                            (self.base_passive_flow + efp_p_s).astype(np.int32),
-                        ))
-                    zi_r_s = plan_sup["zi_rows"]
-                    if zi_r_s.size and self.n_passive_flow > 0:
-                        prev_qd_s = getattr(self, "_mixed_q_deriv", None)
-                        self._mixed_q_deriv = np.ones(self.n_passive_flow, dtype=np.float64)
-                        try:
-                            fd_sup = self._build_flow_derivative_csr(np.ones(self.n_passive_flow, dtype=np.float64))
-                        finally:
-                            if prev_qd_s is not None:
-                                self._mixed_q_deriv = prev_qd_s
-                        zi_inc_pos = plan_sup["zi_incidence"].copy()
-                        zi_inc_pos.data = np.ones(zi_inc_pos.nnz, dtype=np.float64)
-                        fd_sup_pos = fd_sup.copy()
-                        fd_sup_pos.data = np.ones(fd_sup_pos.nnz, dtype=np.float64)
-                        zi_sup = (zi_inc_pos @ fd_sup_pos).tocoo()
-                        if zi_sup.nnz > 0:
-                            r_sup.append(zi_r_s[zi_sup.row].astype(np.int32, copy=False))
-                            c_sup.append(zi_sup.col.astype(np.int32, copy=False))
-                    H_base_sup = self.jacobian_sparse(x).copy()
-                    H_base_sup.data = np.ones(H_base_sup.nnz, dtype=np.float64)
-                    if r_sup:
-                        rr_s = np.concatenate(r_sup)
-                        cc_s = np.concatenate(c_sup)
-                        H_ext_sup = coo_matrix(
-                            (np.ones(rr_s.size, dtype=np.float64), (rr_s, cc_s)),
-                            shape=(n_m_sup, self.state_count),
-                        ).tocsr()
-                        H_union_sup = (H_base_sup + H_ext_sup).tocsr()
-                    else:
-                        H_union_sup = H_base_sup
+                    H_union_sup = self.build_mixed_superset_jacobian(x)
                     seed_s = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
                     if seed_s.seed_pardiso_upper_pattern(H_union_sup.T.tocsc()):
                         pin_solver_cache["key"] = (None, int(self.state_count))

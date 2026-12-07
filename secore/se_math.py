@@ -2084,18 +2084,33 @@ class CholmodAAtNormalEquationSolver:
         a_version = getattr(A_csc, "_aat_assembly_version", None)
         return (id(A_csc), a_version) if a_version is not None else None
 
-    def seed_pardiso_upper_pattern(self, A_sup) -> bool:
-        """用给定的结构超集 A_sup 预建 MKL PARDISO 上三角符号模式与句柄，消除后续逐管切换引发的重复 phase=11。"""
+    def seed_pardiso_upper_pattern(self, A_sup=None, *, upper_pattern: Optional[Dict[str, Any]] = None) -> bool:
+        """用给定的结构超集 A_sup 或已有上三角模式预建 MKL PARDISO 符号因子，消除后续逐管切换引发的重复 phase=11。"""
         if not is_mkl_pardiso_available() or build_upper_csr_from_aat is None or MKLPardisoFactor is None:
             return False
-        if A_sup is None or not is_sparse_matrix(A_sup):
-            return False
         try:
-            A_csc = A_sup if getattr(A_sup, "format", None) == "csc" else A_sup.tocsc()
-            n_state = int(A_csc.shape[0])
-            if n_state <= 0:
-                return False
-            ia, ja, _a, pat = build_upper_csr_from_aat(A_csc, damping=1.0, cached_pattern=self._pardiso_upper_pattern)
+            if upper_pattern is not None:
+                ia = upper_pattern["ia"]
+                ja = upper_pattern["ja"]
+                n_state = int(ia.size) - 1
+                if n_state <= 0:
+                    return False
+                # 浅拷贝完整模式字典（保留 shape / has_full_diag / sup_keys 等只读元数据），
+                # 仅清空可变子缓存槽位避免跨求解器相互覆盖
+                pat: Dict[str, Any] = dict(upper_pattern)
+                pat.pop("last_sub_tmap", None)
+                pat.pop("last_sub", None)
+                pat.pop("a_transpose_map", None)
+                pat.pop("aat_product_map", None)
+                pat.pop("aat_product_map_failed", None)
+            else:
+                if A_sup is None or not is_sparse_matrix(A_sup):
+                    return False
+                A_csc = A_sup if getattr(A_sup, "format", None) == "csc" else A_sup.tocsc()
+                n_state = int(A_csc.shape[0])
+                if n_state <= 0:
+                    return False
+                ia, ja, _a, pat = build_upper_csr_from_aat(A_csc, damping=1.0, cached_pattern=self._pardiso_upper_pattern)
             self._reset_pardiso()
             self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=pat)
             self._pardiso_upper_pattern = pat
@@ -3735,11 +3750,12 @@ def _estimate_leverage_hybrid_superlu(
                         A_csr_p.data *= sqrt_w_init[A_csr_p.indices]
                     A_csc_p = A_csr_p.tocsc()
                     pardiso_ne = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
-                    if pardiso_ne.refresh_unregularized_factor(A_csc_p) or (
-                        pardiso_ne._should_use_pardiso(n, int(A_csc_p.nnz), A_csc_p)
-                        and pardiso_ne._solve_sparse_pardiso(A_csc_p, np.zeros(n, dtype=np.float64), damping=0.0) is not None
-                    ):
+                    if pardiso_ne.refresh_unregularized_factor(A_csc_p):
                         fac = pardiso_ne.last_linear_factor
+                    else:
+                        # refresh_unregularized_factor 已对同一 A_csc_p 尝试过无阻尼 PARDISO 与 CHOLMOD，
+                        # 失败后不再重复执行必败的 phase=11，立即释放临时句柄回退 SuperLU
+                        pardiso_ne._reset_pardiso()
             except Exception:
                 fac = None
     if fac is None:

@@ -1922,6 +1922,50 @@ class MultiEnergyEstimatorMixin:
         mat.has_canonical_format = all_canonical
         return mat
 
+    def _build_multi_energy_superset_jacobian(self, x: np.ndarray) -> csr_matrix:
+        """构造全正（+1.0）多能结构超集雅可比，覆盖电侧零导数结构位、混合列式流体动态恢复/对流换向及全部耦合行。"""
+        self._prepare_multi_energy_se_layout()
+        state = np.asarray(x, dtype=np.float64)
+        local_blocks = []
+        if not self._fluid_only:
+            elec_blk = self.jacobian_sparse(state[self.electric_state_slice], self.active_measurements).copy()
+            if elec_blk.nnz > 0:
+                elec_blk.data[:] = 1.0
+            local_blocks.append(elec_blk)
+        for name, estimator in self.fluid_estimators.items():
+            sub_x = state[self.fluid_state_slices[name]]
+            sup_fn = getattr(estimator, "build_mixed_superset_jacobian", None)
+            if callable(sup_fn):
+                fl_blk = sup_fn(sub_x)
+            else:
+                fl_blk = estimator.jacobian_sparse(sub_x).copy()
+                if fl_blk.nnz > 0:
+                    fl_blk.data[:] = 1.0
+            local_blocks.append(fl_blk)
+        local_sup = self._assemble_fast_block_diag_csr(
+            local_blocks, self.multi_energy_state_count
+        ).copy()
+        if local_sup.nnz > 0:
+            local_sup.data[:] = 1.0
+        full_sup = self._multi_energy_jacobian_sparse(state).copy()
+        if full_sup.nnz > 0:
+            full_sup.data[:] = 1.0
+        n_full_r = int(full_sup.shape[0])
+        n_loc_r = int(local_sup.shape[0])
+        if n_loc_r < n_full_r:
+            pad_indptr = np.empty(n_full_r + 1, dtype=local_sup.indptr.dtype)
+            pad_indptr[: n_loc_r + 1] = local_sup.indptr
+            pad_indptr[n_loc_r + 1 :] = local_sup.indptr[-1]
+            local_sup = csr_matrix(
+                (local_sup.data, local_sup.indices, pad_indptr),
+                shape=full_sup.shape,
+                copy=False,
+            )
+        H_union = (full_sup + local_sup).tocsr()
+        if H_union.nnz > 0:
+            H_union.data[:] = 1.0
+        return H_union
+
     def _multi_energy_jacobian_sparse(self, x: np.ndarray) -> csr_matrix:
         self._prepare_multi_energy_se_layout()
         state = np.asarray(x, dtype=np.float64)
@@ -2614,11 +2658,27 @@ class MultiEnergyEstimatorMixin:
         # CholmodAAtNormalEquationSolver 内部已遵守 get_linear_solver_preference() 并在无 MKL/CHOLMOD 时
         # 自动回退至标幺列均衡 SuperLU，因此 n>=64 始终启用该标幺管线以维持多能数值条件数
         use_aat = n_me_state >= 64
-        aat_solver = (
-            CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto", multi_solve=True)
-            if use_aat
-            else None
-        )
+        shared_aat_holder = getattr(self, "_bdr_shared_aat_holder", None)
+        if use_aat and isinstance(shared_aat_holder, dict):
+            aat_solver = shared_aat_holder.get("solver")
+            if aat_solver is None or not aat_solver.has_usable_backend():
+                if aat_solver is not None and hasattr(aat_solver, "_reset_pardiso"):
+                    try:
+                        aat_solver._reset_pardiso()
+                    except Exception:
+                        pass
+                aat_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=False, ordering_method="auto", multi_solve=True
+                )
+                shared_aat_holder["solver"] = aat_solver
+            elif hasattr(aat_solver, "reset_undamped_prediction_state"):
+                aat_solver.reset_undamped_prediction_state()
+        else:
+            aat_solver = (
+                CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto", multi_solve=True)
+                if use_aat
+                else None
+            )
         aat_plan: Optional[CholmodAAtNormalEquationPlan] = None
         normal_solver = NormalEquationSolver(assume_fixed_pattern=False)
         normal_pattern = None
@@ -3274,7 +3334,32 @@ class MultiEnergyEstimatorMixin:
         healthy_fullstep_streak = 0
         me_aa = AndersonAccelerator(m=5)
         me_tr_ctrl = NielsenTrustRegionController()
-        me_pin_solver_cache: Dict = {}
+        shared_me_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+        me_pin_cache_is_shared = isinstance(shared_me_pin_cache, dict)
+        me_pin_solver_cache: Dict = shared_me_pin_cache if me_pin_cache_is_shared else {}
+        if (
+            use_aat
+            and aat_solver is not None
+            and n_me_state >= 3000
+            and getattr(aat_solver, "_pardiso_upper_pattern", None) is None
+        ):
+            from secore.mkl_pardiso import is_mkl_pardiso_available as _me_mkl_ok, pardiso_superset_reuse_enabled as _me_sup_ok
+            if _me_sup_ok() and _me_mkl_ok():
+                # 首次大网多能求解一次性以全正联合结构超集预种 PARDISO 符号因子（覆盖电侧零导数结构位与
+                # 气/水/热混合列式动态本构恢复及对流换向），并向盒约束求解器共享拓扑模式，消除运行期重复 phase=11
+                try:
+                    H_me_sup = self._build_multi_energy_superset_jacobian(x)
+                    if aat_solver.seed_pardiso_upper_pattern(H_me_sup.T.tocsc()):
+                        seeded_pat = getattr(aat_solver, "_pardiso_upper_pattern", None)
+                        if seeded_pat is not None and "solver" not in me_pin_solver_cache:
+                            pin_seed_me = CholmodAAtNormalEquationSolver(
+                                assume_fixed_pattern=False, ordering_method="amd"
+                            )
+                            if pin_seed_me.seed_pardiso_upper_pattern(upper_pattern=seeded_pat):
+                                me_pin_solver_cache["key"] = (None, int(n_me_state))
+                                me_pin_solver_cache["solver"] = pin_seed_me
+                except Exception:
+                    pass
         curvature_damping_active = force_lm_damping > 0.0
         tried_undamped_escape = False
         undamped_escape_cycles = 0
@@ -4750,6 +4835,15 @@ class MultiEnergyEstimatorMixin:
             self._last_estimate_cholmod_factor = None
             self._last_factor_snapshot = None
 
+        if not me_pin_cache_is_shared:
+            _me_pin_s = me_pin_solver_cache.get("solver")
+            if _me_pin_s is not None and hasattr(_me_pin_s, "_reset_pardiso"):
+                try:
+                    _me_pin_s._reset_pardiso()
+                except Exception:
+                    pass
+            me_pin_solver_cache.clear()
+
         me_res_table = measurement_table_take(self._multi_energy_measurement_table, rows)
         # 同步 BDR 期间可能生效的局部覆写权重与量测值，确保 result.measurement_table.value - z_est == residual
         # 且 finally 恢复 self._multi_energy_weight/z 后下游 identify_bad_data 仍读取实际生效权重
@@ -6000,10 +6094,19 @@ class MultiEnergyEstimatorMixin:
         prev_acc = getattr(self, "_bdr_iter_accum", None)
         prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
         prev_upd = getattr(self, "_bdr_update_scale_memory", False)
+        prev_aat_holder = getattr(self, "_bdr_shared_aat_holder", None)
+        prev_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+        from secore.mkl_pardiso import pardiso_superset_reuse_enabled as _me_pardiso_superset_on
+
+        use_shared_me_solvers = _me_pardiso_superset_on()
+        own_aat_holder: Optional[Dict[str, Any]] = {} if use_shared_me_solvers else None
+        own_pin_cache: Optional[Dict[str, Any]] = {} if use_shared_me_solvers else None
         acc = [0, 0]
         self._bdr_iter_accum = acc
         self._bdr_bucket_scale_memory = {}
         self._bdr_update_scale_memory = False
+        self._bdr_shared_aat_holder = own_aat_holder
+        self._bdr_shared_pin_solver_cache = own_pin_cache
         try:
             res_me, rem_me = self._estimate_multi_energy_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -6017,9 +6120,35 @@ class MultiEnergyEstimatorMixin:
                 res_me.bdr_rounds = max(1, int(acc[1]))
             return res_me, rem_me
         finally:
+            if own_aat_holder is not None:
+                _as = own_aat_holder.get("solver")
+                if _as is not None and hasattr(_as, "_reset_pardiso"):
+                    try:
+                        _as._reset_pardiso()
+                    except Exception:
+                        pass
+                    _snap_end = getattr(self, "_last_factor_snapshot", None)
+                    if _snap_end is not None and getattr(_snap_end, "solver", None) is _as:
+                        self._last_factor_snapshot = None
+                        self._last_estimate_cholmod_factor = None
+                        self._last_estimate_linear_factor = None
+                    _rt_end = getattr(self, "_last_estimate_aat_runtime", None)
+                    if isinstance(_rt_end, tuple) and len(_rt_end) >= 1 and _rt_end[0] is _as:
+                        self._last_estimate_aat_runtime = None
+                own_aat_holder.clear()
+            if own_pin_cache is not None:
+                _ps = own_pin_cache.get("solver")
+                if _ps is not None and hasattr(_ps, "_reset_pardiso"):
+                    try:
+                        _ps._reset_pardiso()
+                    except Exception:
+                        pass
+                own_pin_cache.clear()
             self._bdr_iter_accum = prev_acc
             self._bdr_bucket_scale_memory = prev_mem
             self._bdr_update_scale_memory = prev_upd
+            self._bdr_shared_aat_holder = prev_aat_holder
+            self._bdr_shared_pin_solver_cache = prev_pin_cache
 
     def _estimate_multi_energy_with_bad_data_removal_impl(
         self,
@@ -7736,9 +7865,15 @@ class MultiEnergyEstimatorMixin:
                         _fest_ra = self.fluid_estimators.get(_fk_ra)
                         if _fest_ra is not None:
                             _fest_ra.restore_runtime_state(state_ra)
-                    self._last_factor_snapshot = saved_fs
-                    self._last_estimate_cholmod_factor = saved_cf
-                    self._last_estimate_linear_factor = saved_lf
+                    if getattr(self, "_bdr_shared_aat_holder", None) is not None:
+                        # 共享 aat_solver 已被再纳入试探原位覆写，回滚时清空旧因子快照杜绝脏因子复用
+                        self._last_factor_snapshot = None
+                        self._last_estimate_cholmod_factor = None
+                        self._last_estimate_linear_factor = None
+                    else:
+                        self._last_factor_snapshot = saved_fs
+                        self._last_estimate_cholmod_factor = saved_cf
+                        self._last_estimate_linear_factor = saved_lf
 
                 ra_me_ok, ra_me_res, ra_pos_list, _ = run_transactional_post_bdr_re_inclusion(
                     result,

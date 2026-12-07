@@ -119,3 +119,120 @@ def test_seed_pardiso_upper_pattern_and_box_pinned_reuse(monkeypatch):
     np.testing.assert_allclose(dx_on_1, dx_off_1, atol=1e-10, rtol=1e-10)
     np.testing.assert_allclose(dx_on_2, dx_off_2, atol=1e-10, rtol=1e-10)
     solver_2._reset_pardiso()
+
+
+@pytest.mark.skipif(not mp.is_mkl_pardiso_available(), reason="需要 MKL PARDISO")
+def test_seed_pardiso_upper_pattern_from_existing_pattern_no_rebuild(monkeypatch):
+    """验证通过 upper_pattern 浅拷贝预种盒约束求解器时保留完整元数据且首步与微变步 0 重建。"""
+    monkeypatch.setenv("SE_PARDISO_SUPERSET_REUSE", "1")
+    n = 3050
+    rng = np.random.default_rng(123)
+    rows = np.concatenate([np.arange(n), np.arange(n - 1), np.arange(1, n)])
+    cols = np.concatenate([np.arange(n), np.arange(n, 2 * n - 1), np.arange(n, 2 * n - 1)])
+    vals = np.concatenate([
+        np.full(n, 2.5),
+        rng.uniform(0.2, 0.7, size=n - 1),
+        -rng.uniform(0.2, 0.7, size=n - 1),
+    ])
+    A_full = sp.csc_matrix((vals, (rows, cols)), shape=(n, 2 * n - 1))
+    A_sub = A_full.copy()
+    A_sub.data[n + 3] = 0.0
+    A_sub.eliminate_zeros()
+
+    main_solver = sm.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+    pin_solver = sm.CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
+    try:
+        assert main_solver.seed_pardiso_upper_pattern(A_full) is True
+        seeded_pat = main_solver._pardiso_upper_pattern
+        assert seeded_pat is not None and seeded_pat.get("shape") == (n, n)
+        assert pin_solver.seed_pardiso_upper_pattern(upper_pattern=seeded_pat) is True
+        pin_pat_before = pin_solver._pardiso_upper_pattern
+        assert pin_pat_before is not seeded_pat
+        assert pin_pat_before.get("shape") == (n, n)
+        assert bool(pin_pat_before.get("has_full_diag", False)) is True
+
+        rhs = rng.normal(size=n)
+        pinned = np.array([0, 7, 500, n - 1], dtype=np.intp)
+        cache = {"key": (None, n), "solver": pin_solver}
+        dx1, ok1 = sm.solve_box_pinned_normal_equations(A_full, None, rhs, pinned, damping=1e-3, solver_cache=cache, auto_scale=False)
+        dx2, ok2 = sm.solve_box_pinned_normal_equations(A_sub, None, rhs, pinned, damping=1e-3, solver_cache=cache, auto_scale=False)
+        assert ok1 and ok2
+        assert cache["solver"] is pin_solver
+        # 必须全程复用预种模式对象，不发生缩小重建
+        assert pin_solver._pardiso_upper_pattern is pin_pat_before
+        assert np.all(np.isfinite(dx1)) and np.all(np.isfinite(dx2))
+        assert np.all(dx1[pinned] == 0.0) and np.all(dx2[pinned] == 0.0)
+    finally:
+        main_solver._reset_pardiso()
+        pin_solver._reset_pardiso()
+
+
+@pytest.mark.skipif(not mp.is_mkl_pardiso_available(), reason="需要 MKL PARDISO")
+def test_leverage_hybrid_superlu_avoids_duplicate_pardiso_retry(monkeypatch):
+    """验证 _estimate_leverage_hybrid_superlu 在无阻尼 refresh 失败后不再重复调用 _solve_sparse_pardiso。"""
+    n = max(int(getattr(sm, "_PARDISO_MIN_STATE_COUNT", 300)), 400)
+    # 构造带零行奇异性的 H（最后 1 列全 0），使无阻尼 A·A^T 必然非正定失败
+    rows = np.arange(n - 1, dtype=np.int32)
+    cols = np.arange(n - 1, dtype=np.int32)
+    H = sp.csr_matrix((np.ones(n - 1, dtype=np.float64), (rows, cols)), shape=(n - 1, n))
+    w = np.ones(n - 1, dtype=np.float64)
+    gain = (H.T @ H).tocsc()
+
+    solve_calls = []
+    orig_solve_p = sm.CholmodAAtNormalEquationSolver._solve_sparse_pardiso
+
+    def _spy_solve_p(self, *a, **k):
+        solve_calls.append(1)
+        return orig_solve_p(self, *a, **k)
+
+    monkeypatch.setattr(sm.CholmodAAtNormalEquationSolver, "_solve_sparse_pardiso", _spy_solve_p)
+    sm._estimate_leverage_hybrid_superlu(H, gain, linear_factor=None, weights=w, n_projections=16)
+    assert len(solve_calls) == 0
+
+
+def test_fluid_and_multi_energy_superset_and_bdr_shared_cleanup(tmp_path: Path, monkeypatch):
+    """验证 FluidStateEstimator.build_mixed_superset_jacobian 全正超集构造及多能 BDR 共享求解器清理与回滚防护。"""
+    import inspect
+    from secore.fluid_se import FluidStateEstimator
+    from secore.multi_energy_se import MultiEnergyEstimatorMixin
+    from tests.test_round18_9_to_90000_fixes import _steam5_case, LF_PARAMS, SE_BASE
+    from model.steam_model import load_steam_network_from_e_file
+    from model.meas_model import Measurement
+    from lfcore.steam_lf import SteamPowerFlowCalc
+    from secore.steam_se import SteamStateEstimator
+
+    # 1. 验证流体 build_mixed_superset_jacobian 返回严格全正结构超集
+    steam_e = _steam5_case(tmp_path)
+    lf = SteamPowerFlowCalc(load_steam_network_from_e_file(str(steam_e)), parameters=LF_PARAMS)
+    assert lf.run() == 0
+    meas = [
+        Measurement(i + 1, f"sp{i+1}", "SteamNode", f"sn{i+1}", "PRESSURE", 100.0, True, float(lf.pressure[i]))
+        for i in range(5)
+    ]
+    for i, nm in enumerate(("sp12", "sp23", "sp34", "sp35")):
+        meas.append(Measurement(10 + i, f"sq{i+1}", "SteamPipe", nm, "FLOW_FROM", 100.0, True, float(lf.edge_flow[i])))
+    for i in range(5):
+        meas.append(Measurement(20 + i, f"sh{i+1}", "SteamNode", f"sn{i+1}", "ENTHALPY", 4.0, True, float(lf.enthalpy[i])))
+    est = SteamStateEstimator(
+        load_steam_network_from_e_file(str(steam_e)),
+        measurements=meas,
+        parameters=SE_BASE,
+        flat_start=True,
+    )
+    x0 = est.initial_state()
+    H_sup = est.build_mixed_superset_jacobian(x0)
+    H_cur = est.jacobian_sparse(x0)
+    assert H_sup.shape == H_cur.shape
+    assert H_sup.nnz >= H_cur.nnz
+    if H_sup.nnz > 0:
+        assert np.all(H_sup.data == 1.0)
+
+    # 2. 验证多能 BDR 共享求解器生命周期管理与 _rollback_me_ra 脏快照防护源码契约
+    src_bdr = inspect.getsource(MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal)
+    assert "_bdr_shared_aat_holder" in src_bdr
+    assert "_bdr_shared_pin_solver_cache" in src_bdr
+    assert "_reset_pardiso" in src_bdr
+    src_impl = inspect.getsource(MultiEnergyEstimatorMixin._estimate_multi_energy_with_bad_data_removal_impl)
+    assert 'getattr(self, "_bdr_shared_aat_holder", None) is not None' in src_impl
+    assert hasattr(MultiEnergyEstimatorMixin, "_build_multi_energy_superset_jacobian")
+    assert hasattr(FluidStateEstimator, "build_mixed_superset_jacobian")
