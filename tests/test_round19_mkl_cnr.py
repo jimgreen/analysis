@@ -35,9 +35,14 @@ class _FakeLib:
         self.MKL_CBWR_Get = _FakeFn(_get)
 
 
-def test_cnr_default_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cnr_default_off_and_auto(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MKL_CBWR", raising=False)
     monkeypatch.delenv("SE_MKL_CNR", raising=False)
+    lib_def = _FakeLib()
+    assert mp._configure_mkl_cnr(lib_def) == "off"
+    assert lib_def.MKL_CBWR_Set.calls == []
+
+    monkeypatch.setenv("SE_MKL_CNR", "auto")
     lib = _FakeLib()
     assert mp._configure_mkl_cnr(lib) == "auto"
     assert lib.MKL_CBWR_Set.calls == [(mp._MKL_CBWR_AUTO,)]
@@ -66,7 +71,7 @@ def test_cnr_respects_user_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_cnr_failure_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MKL_CBWR", raising=False)
-    monkeypatch.delenv("SE_MKL_CNR", raising=False)
+    monkeypatch.setenv("SE_MKL_CNR", "auto")
     lib = _FakeLib(set_rc=-3, honor=False)
     out = mp._configure_mkl_cnr(lib)
     assert out.startswith("failed:")

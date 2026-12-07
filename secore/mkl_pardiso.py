@@ -262,13 +262,14 @@ def _configure_mkl_cnr(lib: ctypes.CDLL) -> str:
 
     BDR 为“阈值判定 + 离散删除”过程，末位浮点差异会被放大为不同删除路径与不同状态解；
     实测 hydro 10k 默认 8 线程连续 5 次得到 4 种结果，启用 CNR 后逐位一致。
-    必须在任何其他 MKL 调用之前执行。取值由 ``SE_MKL_CNR`` 控制：``auto``（默认，同机逐次可复现、开销最小）、
-    ``compatible``（跨 CPU 可复现、较慢）、``off``（关闭）；若用户已显式设置 ``MKL_CBWR`` 环境变量则尊重其设置。
+    必须在任何其他 MKL 调用之前执行。取值由 ``SE_MKL_CNR`` 控制：``off``（默认，速度优先）、
+    ``auto``（同机逐次可复现，超大规模耗时约增加 15%~20%，用于 A/B 验证与审计）、``compatible``（跨 CPU 可复现、更慢）；
+    若用户已显式设置 ``MKL_CBWR`` 环境变量则尊重其设置。
     返回实际生效模式字符串。
     """
     if str(os.environ.get("MKL_CBWR", "")).strip():
         return "env:" + str(os.environ.get("MKL_CBWR")).strip()
-    mode = str(os.environ.get("SE_MKL_CNR", "auto")).strip().lower()
+    mode = str(os.environ.get("SE_MKL_CNR", "off")).strip().lower()
     if mode in ("0", "off", "false", "no", "none"):
         return "off"
     code = _MKL_CBWR_COMPATIBLE if mode == "compatible" else _MKL_CBWR_AUTO
