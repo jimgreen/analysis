@@ -527,6 +527,49 @@ def run_post_bdr_re_inclusion_stage(
         if r_int < 0 or r_int >= n_base or bool(act_arr[r_int]):
             excluded_rows.add(r_int)
 
+    from secore.se_math import bdr_defer_unconv_enabled as _bdr_defer_ra
+
+    if bool(getattr(result, "_robust_reweighted_converged", False)) and _bdr_defer_ra():
+        # 终解由割线/Huber 降权收敛时原始权重重估必然发散：改为终解一致性直接恢复（不重估），
+        # 仅恢复在稳健收敛终解处 sqrt(w)|r_post| <= ratio * tau 的被删量测，状态解保持不变。
+        try:
+            r_post_all = np.asarray(eval_residual_fn(result.x), dtype=np.float64)
+        except Exception as _ra_exc:  # noqa: BLE001
+            warn_suppressed_exception("稳健终解一致性重纳入", _ra_exc)
+            return False, result, removed, masked_weights, masked_values
+        tau_r = max(float(base_threshold), 3.0)
+        gate_r = float(ratio) * tau_r
+        ra_pos_r: List[int] = []
+        ra_rows_r: List[int] = []
+        seen_r: Set[int] = set()
+        for pos_i, r_int in enumerate(removed_rows_by_pos):
+            if r_int < 0 or r_int >= n_base or r_int >= r_post_all.size or r_int in excluded_rows:
+                continue
+            w_o = float(w_base_arr[r_int])
+            rp = float(r_post_all[r_int])
+            if np.isfinite(w_o) and w_o > 0.0 and np.isfinite(rp) and math.sqrt(w_o) * abs(rp) <= gate_r:
+                ra_pos_r.append(pos_i)
+                if r_int not in seen_r:
+                    seen_r.add(r_int)
+                    ra_rows_r.append(r_int)
+        if not ra_rows_r:
+            return False, result, removed, masked_weights, masked_values
+        w_ra_r = masked_weights.copy()
+        v_ra_r = (masked_values if masked_values is not None else z_base_arr).copy()
+        w_ra_r[ra_rows_r] = w_base_arr[ra_rows_r]
+        v_ra_r[ra_rows_r] = z_base_arr[ra_rows_r]
+        active_mask[ra_rows_r] = True
+        res_vec = getattr(result, "residual", None)
+        if res_vec is not None and int(np.asarray(res_vec).size) == n_base:
+            res_vec[ra_rows_r] = r_post_all[ra_rows_r]
+            if np.isfinite(float(getattr(result, "objective", np.nan))):
+                result.objective = float(result.objective) + float(objective_scale) * float(
+                    np.dot(w_base_arr[ra_rows_r], r_post_all[ra_rows_r] ** 2)
+                )
+        drop_r = set(ra_pos_r)
+        new_removed_r = [it for pos_i, it in enumerate(removed) if pos_i not in drop_r]
+        return True, result, new_removed_r, w_ra_r, v_ra_r
+
     trial_buffers: Dict[str, np.ndarray] = {}
 
     def _run_trial(ra_rows: List[int]) -> Any:

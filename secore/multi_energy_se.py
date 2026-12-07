@@ -132,6 +132,8 @@ from secore.se_math import (
     run_equilibrated_alm_manifold_projection,
     select_dominant_critical_outliers_for_reanchor,
     bdr_unconv_guard_enabled,
+    bdr_defer_unconv_enabled,
+    new_bdr_scale_memory,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
@@ -6104,7 +6106,7 @@ class MultiEnergyEstimatorMixin:
         own_pin_cache: Optional[Dict[str, Any]] = {} if use_shared_me_solvers else None
         acc = [0, 0]
         self._bdr_iter_accum = acc
-        self._bdr_bucket_scale_memory = {}
+        self._bdr_bucket_scale_memory = new_bdr_scale_memory("me")
         self._bdr_update_scale_memory = False
         self._bdr_shared_aat_holder = own_aat_holder
         self._bdr_shared_pin_solver_cache = own_pin_cache
@@ -6757,8 +6759,143 @@ class MultiEnergyEstimatorMixin:
         me_global_row_thr = np.full(int(self.multi_energy_measurement_count), np.nan, dtype=np.float64)
         me_global_group_ids: Optional[np.ndarray] = None
         last_me_removed_locals: Optional[List[int]] = None
+        # 分桶 Cauchy-Lorentz 割线凸化稳健求解（终轮兜底与循环内未收敛稳健补救共用，按调用时刻的 rows 动态绑定）
+        def _me_secant_core(seed_res: EstimateResult, *, final_unbounded: bool = False) -> EstimateResult:
+            if (
+                seed_res.converged
+                or seed_res.x is None
+                or not np.all(np.isfinite(seed_res.x))
+                or seed_res.residual is None
+                or seed_res.residual.size != rows.size
+            ):
+                return seed_res
+            w_rows_cur = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+            sub_tbl_sec = measurement_table_take(self._multi_energy_measurement_table, rows)
+            st_rows_cur = measurement_table_status_code(sub_tbl_sec)
+            mt_rows_cur = np.asarray(sub_tbl_sec.meas_type_code, dtype=np.int16)
+            dt_rows_cur = np.asarray(sub_tbl_sec.device_type_code, dtype=np.int16)
+            ctrl_s_sec = int(self.multi_energy_control_measurement_slice.start)
+            eq_mt_codes_sec = tuple(
+                c
+                for c in (
+                    MEAS_TYPE_FLOW_BALANCE,
+                    MEAS_TYPE_P_LOSS_BALANCE,
+                    MEAS_TYPE_PIPE_LAW,
+                    MEAS_TYPE_CODES.get("TS_BALANCE"),
+                    MEAS_TYPE_CODES.get("TR_BALANCE"),
+                    MEAS_TYPE_CODES.get("H_BALANCE"),
+                )
+                if c is not None
+            )
+            non_zi_sec = (
+                (rows < ctrl_s_sec)
+                & (~np.isin(mt_rows_cur, eq_mt_codes_sec))
+                & (~np.isin(dt_rows_cur, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+            )
+            real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 1.0e-3) & (w_rows_cur <= 1.0e7)
+            if int(np.count_nonzero(real_sec_me)) < 4:
+                return seed_res
+            high_w_me = real_sec_me & (w_rows_cur > 0.5)
+            stat_sec_me = (
+                high_w_me
+                if int(np.count_nonzero(high_w_me)) >= max(6, int(0.25 * np.count_nonzero(real_sec_me)))
+                else real_sec_me
+            )
+            saved_rows_w = w_rows_cur.copy()
+            w_work_me = w_rows_cur.copy()
+            cur_x_me = seed_res.x
+            cur_r_me = seed_res.residual
+            out_res_me = seed_res
+            try:
+                c_mult_seq = (1.8,) if final_unbounded else (3.8, 2.5, 1.8)
+                sec_idx_me = np.flatnonzero(real_sec_me)
+                for stg_me_i, c_mult_me in enumerate(c_mult_seq):
+                    if not build_bucketed_cauchy_secant_weights(
+                        w_work_me,
+                        cur_r_me,
+                        sec_idx_me,
+                        c_mult_me,
+                        bucket_width=1.0,
+                        min_bucket_size=4,
+                        min_atten=1.0e-6,
+                        stat_mask=stat_sec_me,
+                        fallback_global=True,
+                    ):
+                        break
+                    self._multi_energy_weight[rows] = w_work_me
+                    sec_me_fin = self._estimate_multi_energy(
+                        x0=cur_x_me,
+                        measurement_rows=rows,
+                        verbose=verbose,
+                        final_diagnostics=True,
+                        observability=current_observability,
+                        _hint_lm_damping=0.0,
+                        _max_iter_cap=None,
+                        _skip_terminal_alm=True,
+                        _allow_bdr_inexact_stop=False,
+                        _allow_curvature_stall_handoff=(False if final_unbounded else (2 if stg_me_i < 2 else 3)),
+                    )
+                    if sec_me_fin.residual is not None and sec_me_fin.residual.size == saved_rows_w.size:
+                        sec_me_fin.objective = float(
+                            self._weighted_objective(saved_rows_w, sec_me_fin.residual)
+                        )
+                    # 割线降权结果对应的 gain/因子与原始权重口径不一致，禁止下游与原始权重混算杠杆率
+                    sec_me_fin.gain = None
+                    sec_me_fin._factor_deferred = True
+                    self._last_estimate_cholmod_factor = None
+                    self._last_estimate_linear_factor = None
+                    self._last_factor_snapshot = None
+                    if sec_me_fin.converged:
+                        sec_me_fin._robust_reweighted_converged = True
+                        out_res_me = sec_me_fin
+                        break
+                    if sec_me_fin.x is not None and np.all(np.isfinite(sec_me_fin.x)) and sec_me_fin.residual is not None:
+                        cur_x_me = sec_me_fin.x
+                        cur_r_me = sec_me_fin.residual
+                        out_res_me = sec_me_fin
+            finally:
+                self._multi_energy_weight[rows] = saved_rows_w
+            return out_res_me
+
+        me_defer_recov = 0
         try:
             while len(removed) < burst_remove_limit:
+                if bdr_defer_unconv_enabled("me") and (not result.converged):
+                    # 未收敛态不依据未收敛残差删除：先执行无截断、无早停精确求解，获得收敛解后再判别，否则停止删除
+                    if me_defer_recov >= 4:
+                        break
+                    me_defer_recov += 1
+                    rec_me = self._estimate_multi_energy(
+                        x0=_guarded_me_warm_start(result.x, rows)[0] if result.x is not None else None,
+                        measurement_rows=rows,
+                        verbose=verbose,
+                        final_diagnostics=True,
+                        observability=current_observability,
+                        _hint_lm_damping=float(getattr(result, "_final_lm_damping", 0.0)),
+                        _max_iter_cap=None,
+                        _skip_terminal_alm=True,
+                        _allow_bdr_inexact_stop=False,
+                    )
+                    if rec_me.converged or (
+                        np.isfinite(rec_me.objective)
+                        and (not np.isfinite(result.objective) or rec_me.objective < result.objective)
+                    ):
+                        result = rec_me
+                    if not result.converged:
+                        # 无截断精算仍不收敛：分桶割线凸化稳健求解，获得稳健收敛解后再判别
+                        sec_rec_me = _me_secant_core(result)
+                        if sec_rec_me.converged:
+                            result = sec_rec_me
+                    if not result.converged:
+                        break
+                    me_inc_state["ctx"] = None
+                    last_me_removed_locals = None
+                    blocked_global_rows.clear()
+                    consecutive_me_rejected = 0
+                    failed_trial_solves = 0
+                    unconverged_streak = 0
+                    unconverged_total_rounds = 0
+                    need_identify = True
                 me_round_idx += 1
                 if need_identify:
                     self._bdr_update_scale_memory = bool(
@@ -7696,102 +7833,7 @@ class MultiEnergyEstimatorMixin:
                     _allow_curvature_stall_handoff=True,
                 )
 
-                def _try_me_secant_convexification(seed_res: EstimateResult, *, final_unbounded: bool = False) -> EstimateResult:
-                    if (
-                        seed_res.converged
-                        or seed_res.x is None
-                        or not np.all(np.isfinite(seed_res.x))
-                        or seed_res.residual is None
-                        or seed_res.residual.size != rows.size
-                    ):
-                        return seed_res
-                    w_rows_cur = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
-                    sub_tbl_sec = measurement_table_take(self._multi_energy_measurement_table, rows)
-                    st_rows_cur = measurement_table_status_code(sub_tbl_sec)
-                    mt_rows_cur = np.asarray(sub_tbl_sec.meas_type_code, dtype=np.int16)
-                    dt_rows_cur = np.asarray(sub_tbl_sec.device_type_code, dtype=np.int16)
-                    ctrl_s_sec = int(self.multi_energy_control_measurement_slice.start)
-                    eq_mt_codes_sec = tuple(
-                        c
-                        for c in (
-                            MEAS_TYPE_FLOW_BALANCE,
-                            MEAS_TYPE_P_LOSS_BALANCE,
-                            MEAS_TYPE_PIPE_LAW,
-                            MEAS_TYPE_CODES.get("TS_BALANCE"),
-                            MEAS_TYPE_CODES.get("TR_BALANCE"),
-                            MEAS_TYPE_CODES.get("H_BALANCE"),
-                        )
-                        if c is not None
-                    )
-                    non_zi_sec = (
-                        (rows < ctrl_s_sec)
-                        & (~np.isin(mt_rows_cur, eq_mt_codes_sec))
-                        & (~np.isin(dt_rows_cur, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
-                    )
-                    real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 1.0e-3) & (w_rows_cur <= 1.0e7)
-                    if int(np.count_nonzero(real_sec_me)) < 4:
-                        return seed_res
-                    high_w_me = real_sec_me & (w_rows_cur > 0.5)
-                    stat_sec_me = (
-                        high_w_me
-                        if int(np.count_nonzero(high_w_me)) >= max(6, int(0.25 * np.count_nonzero(real_sec_me)))
-                        else real_sec_me
-                    )
-                    saved_rows_w = w_rows_cur.copy()
-                    w_work_me = w_rows_cur.copy()
-                    cur_x_me = seed_res.x
-                    cur_r_me = seed_res.residual
-                    out_res_me = seed_res
-                    try:
-                        c_mult_seq = (1.8,) if final_unbounded else (3.8, 2.5, 1.8)
-                        sec_idx_me = np.flatnonzero(real_sec_me)
-                        for stg_me_i, c_mult_me in enumerate(c_mult_seq):
-                            if not build_bucketed_cauchy_secant_weights(
-                                w_work_me,
-                                cur_r_me,
-                                sec_idx_me,
-                                c_mult_me,
-                                bucket_width=1.0,
-                                min_bucket_size=4,
-                                min_atten=1.0e-6,
-                                stat_mask=stat_sec_me,
-                                fallback_global=True,
-                            ):
-                                break
-                            self._multi_energy_weight[rows] = w_work_me
-                            sec_me_fin = self._estimate_multi_energy(
-                                x0=cur_x_me,
-                                measurement_rows=rows,
-                                verbose=verbose,
-                                final_diagnostics=True,
-                                observability=current_observability,
-                                _hint_lm_damping=0.0,
-                                _max_iter_cap=None,
-                                _skip_terminal_alm=True,
-                                _allow_bdr_inexact_stop=False,
-                                _allow_curvature_stall_handoff=(False if final_unbounded else (2 if stg_me_i < 2 else 3)),
-                            )
-                            if sec_me_fin.residual is not None and sec_me_fin.residual.size == saved_rows_w.size:
-                                sec_me_fin.objective = float(
-                                    self._weighted_objective(saved_rows_w, sec_me_fin.residual)
-                                )
-                            # 割线降权结果对应的 gain/因子与原始权重口径不一致，禁止下游与原始权重混算杠杆率
-                            sec_me_fin.gain = None
-                            sec_me_fin._factor_deferred = True
-                            self._last_estimate_cholmod_factor = None
-                            self._last_estimate_linear_factor = None
-                            self._last_factor_snapshot = None
-                            if sec_me_fin.converged:
-                                sec_me_fin._robust_reweighted_converged = True
-                                out_res_me = sec_me_fin
-                                break
-                            if sec_me_fin.x is not None and np.all(np.isfinite(sec_me_fin.x)) and sec_me_fin.residual is not None:
-                                cur_x_me = sec_me_fin.x
-                                cur_r_me = sec_me_fin.residual
-                                out_res_me = sec_me_fin
-                    finally:
-                        self._multi_energy_weight[rows] = saved_rows_w
-                    return out_res_me
+                _try_me_secant_convexification = _me_secant_core
 
                 def _snapshot_fluid_masks():
                     return _snapshot_me_fluid_states()

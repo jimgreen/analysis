@@ -1873,6 +1873,87 @@ def bdr_unconv_guard_enabled() -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
+def bdr_defer_unconv_enabled(domain: str = "electric") -> bool:
+    """返回指定能域是否启用“未收敛态不做坏数据删除”策略（SE_BDR_DEFER_UNCONV，实验开关，默认关闭）。
+
+    取值：``0``（关闭）；``1`` / ``electric``（仅电侧 AC / DC / 交直流混联）；``all``（含多能联合估计）。
+    开启后：BDR 循环中当前解未收敛时不再依据未收敛残差删除量测，而是先执行无截断精确求解，
+    仍不收敛则执行分桶割线凸化稳健求解；获得收敛解后才按标准化残差删除，否则停止删除。
+    """
+    raw = os.environ.get("SE_BDR_DEFER_UNCONV", "0").strip().lower()
+    if raw in ("all",):
+        return True
+    if raw in ("1", "true", "on", "yes", "electric"):
+        return str(domain).lower() == "electric"
+    return False
+
+
+class FrozenScaleMemory(dict):
+    """只读 BDR 分桶尺度记忆：读取返回空记忆、写入一律忽略。
+
+    “未收敛态不删除”模式下首次收敛时大量坏数据尚未剔除，若此时写入单调不减尺度记忆，
+    会把被污染的背景尺度锁定为后续轮次门限下界，掩蔽剩余坏数据；故该模式下冻结记忆写入。
+    """
+
+    def __setitem__(self, key, value) -> None:  # noqa: D401
+        return None
+
+    def update(self, *args, **kwargs) -> None:  # noqa: D401
+        return None
+
+    def setdefault(self, key, default=None):  # noqa: D401
+        return default
+
+
+def new_bdr_scale_memory(domain: str = "electric") -> dict:
+    """按当前策略创建 BDR 分桶尺度记忆容器（对应能域启用未收敛不删除模式时返回只读容器）。"""
+    return FrozenScaleMemory() if bdr_defer_unconv_enabled(domain) else {}
+
+
+def bdr_final_restart_enabled() -> bool:
+    """返回是否启用 BDR 终轮平启动重解（SE_BDR_FINAL_RESTART，默认开启）。
+
+    当 BDR 终解由割线凸化 / Huber 降权收敛且发生过删除时，在清洗后的量测集上从平启动重新执行
+    稳健求解并采用其收敛解，避免终解沿用坏数据大量存在时形成的有偏局部稳健解。
+    注意：原始权重目标对残留轻度坏数据有偏，不能用于两解择优。
+    """
+    raw = os.environ.get("SE_BDR_FINAL_RESTART", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def bdr_defer_robust_gross_ratio() -> float:
+    """未收敛不删除模式下，稳健收敛解上硬删除所需的“标准化残差 / 行门限”最小倍数（SE_BDR_DEFER_ROB_RATIO，默认 3.0）。"""
+    try:
+        val = float(os.environ.get("SE_BDR_DEFER_ROB_RATIO", "3.0"))
+    except ValueError:
+        val = 3.0
+    return max(1.0, val) if math.isfinite(val) else 3.0
+
+
+def filter_robust_state_gross_candidates(
+    candidates: Sequence[Any],
+    row_thresholds: Optional[np.ndarray],
+    base_threshold: float,
+) -> List[Any]:
+    """在割线/Huber 稳健收敛解上仅保留明显粗差候选：``norm >= k * max(row_thr, base_thr)``。
+
+    低冗余网络中稳健解的轻度离群（含强底噪长尾正常点与小幅坏数据）硬删除会降低冗余度、劣化状态精度，
+    应交由终轮分桶割线凸化软降权处理；``k`` 由 :func:`bdr_defer_robust_gross_ratio` 给出。
+    """
+    k_ratio = bdr_defer_robust_gross_ratio()
+    if k_ratio <= 1.0 or not candidates:
+        return list(candidates)
+    rt = np.asarray(row_thresholds, dtype=np.float64).ravel() if row_thresholds is not None else None
+    base_t = float(base_threshold)
+    out: List[Any] = []
+    for it in candidates:
+        rp = int(getattr(it, "row_pos", -1))
+        thr_i = float(rt[rp]) if (rt is not None and 0 <= rp < rt.size and np.isfinite(rt[rp])) else base_t
+        if float(it.normalized_residual) >= k_ratio * max(thr_i, base_t):
+            out.append(it)
+    return out
+
+
 def is_aat_normal_solver_available() -> bool:
     """返回 A·A^T 稀疏正规方程快速求解器是否可用（CHOLMOD 或 MKL PARDISO 任一可用即可启用）。"""
     pref = get_linear_solver_preference()

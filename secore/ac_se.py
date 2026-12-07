@@ -184,6 +184,9 @@ from secore.se_math import (
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     bdr_unconv_guard_enabled,
+    bdr_defer_unconv_enabled,
+    bdr_final_restart_enabled,
+    filter_robust_state_gross_candidates,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     solve_box_pinned_normal_equations,
@@ -13191,11 +13194,20 @@ class ACStateEstimator(BaseElectricStateEstimator):
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
-            return prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
+            out_c = prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
+            if bdr_defer_unconv_enabled() and bool(getattr(result, "_robust_reweighted_converged", False)) and out_c:
+                # 稳健收敛解上仅硬删明显粗差（标准化残差 >= k 倍行门限），轻度离群交由终轮割线凸化软降权
+                out_c = filter_robust_state_gross_candidates(out_c, cur_row_thr, float(threshold))
+            return out_c
 
-        def _try_ac_secant_convexification(*, for_bdr_recovery: bool = False) -> bool:
-            """残余离群分桶定权 Cauchy-Lorentz 二次衰减割线凸化镇定（委托公共 se_bdr_engine）。"""
+        def _try_ac_secant_convexification(*, for_bdr_recovery: bool = False, c_seq: Optional[Sequence[float]] = None) -> bool:
+            """残余离群分桶定权 Cauchy-Lorentz 二次衰减割线凸化镇定（委托公共 se_bdr_engine）。
+
+            ``c_seq`` 为空时使用完整三级阶梯 (3.6, 2.4, 1.8)；热启动于近稳健解时可仅传末级 ``(1.8,)``。
+            """
             nonlocal result, cur_factor, cur_leverage, normalized, full_normalized_valid, x0
+            seq_use = tuple(c_seq) if c_seq else (3.6, 2.4, 1.8)
+            stg_off = max(0, 3 - len(seq_use))
             dt_sec_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
             st_sec_ac = measurement_table_status_code(base_table)
             real_sec_ac = (
@@ -13219,7 +13231,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
-                    _allow_curvature_stall_handoff=(2 if stg_i < 2 else False),
+                    _allow_curvature_stall_handoff=(2 if (stg_i + stg_off) < 2 else False),
                     _allow_bdr_coarse_stop=False,
                 )
 
@@ -13229,7 +13241,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 masked_weights=masked_weights,
                 real_mask=real_sec_ac,
                 estimate_stage_fn=_est_ac_sec,
-                c_mult_seq=(3.6, 2.4, 1.8),
+                c_mult_seq=seq_use,
                 min_real_rows=6,
                 min_bucket_size=4,
             )
@@ -13248,6 +13260,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
         micro_stall_streak = 0
         best_tail_peak_q = float("inf")
         unconv_bdr_recovery_used = 0
+        defer_unconv_recov = 0
+        defer_exact_failed = False
+        defer_last_rob_obj = float("inf")
         while True:
             if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
@@ -13283,6 +13298,34 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
                     rescue_rounds += 1
                     continue
+                break
+            if bdr_defer_unconv_enabled() and (not result.converged):
+                # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除。
+                # 精算失败过一次后后续补救直接割线凸化；稳健收敛目标较上次补救下降 < 3% 视为停滞并停止删除。
+                if defer_unconv_recov < 4:
+                    defer_unconv_recov += 1
+                    if not defer_exact_failed:
+                        _ensure_exact_result(iter_cap=None, allow_handoff=True, skip_alm=True, allow_coarse_stop=False)
+                        if not result.converged:
+                            defer_exact_failed = True
+                    if not result.converged:
+                        if defer_unconv_recov >= 2:
+                            # 热启动于上一轮稳健收敛解附近：先仅执行末级割线 (c=1.8)，失败再回退完整三级阶梯
+                            _try_ac_secant_convexification(for_bdr_recovery=True, c_seq=(1.8,))
+                        if not result.converged:
+                            _try_ac_secant_convexification(for_bdr_recovery=True)
+                    bad_items = []
+                    normalized = None
+                    full_normalized_valid = False
+                    if result.converged:
+                        if _can_warm_start_from(result):
+                            x0 = result.x.copy()
+                        cur_rob_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
+                        stalled_rob = bool(np.isfinite(defer_last_rob_obj) and cur_rob_obj > 0.97 * defer_last_rob_obj)
+                        defer_last_rob_obj = cur_rob_obj
+                        if stalled_rob:
+                            break
+                        continue
                 break
             round_idx += 1
             if verbose:
@@ -14061,11 +14104,50 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     continue
                 break
 
-        _ensure_exact_result(iter_cap=None, allow_handoff=True, skip_alm=True, allow_coarse_stop=False)
+        if not (bdr_defer_unconv_enabled() and defer_exact_failed):
+            _ensure_exact_result(iter_cap=None, allow_handoff=True, skip_alm=True, allow_coarse_stop=False)
         _ac_sec_tried_final = False
         if not result.converged:
             _ac_sec_tried_final = True
-            _try_ac_secant_convexification()
+            if bdr_defer_unconv_enabled() and defer_unconv_recov >= 1:
+                # 未收敛不删除模式下终轮热启动于最近稳健解附近：先仅执行末级割线，失败再回退完整阶梯
+                _try_ac_secant_convexification(c_seq=(1.8,))
+            if not result.converged:
+                _try_ac_secant_convexification()
+        if (
+            bdr_final_restart_enabled()
+            and result.converged
+            and bool(getattr(result, "_robust_reweighted_converged", False))
+            and removed
+        ):
+            # 终轮平启动重解：终解由割线/Huber 降权收敛时，可能沿用了坏数据大量存在时形成的有偏局部稳健解；
+            # 在清洗后的量测集上从平启动重做三级割线稳健求解，收敛即采用，否则保留原解。
+            # 原始权重目标对残留轻度坏数据有偏，不可用于两解择优。
+            saved_res_rs = result
+            seed_rs = self.estimate(
+                base_plan_tables,
+                x0=self.initial_state(flat=True),
+                verbose=verbose,
+                _defer_observability=True,
+                _weight_override=masked_weights,
+                _value_override=masked_values,
+                _shared_aat_solver=shared_aat_solver,
+                _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
+                _max_iter_cap=28,
+            )
+            result = seed_rs
+            if not result.converged:
+                _try_ac_secant_convexification()
+            if not result.converged:
+                result = saved_res_rs
+            if _can_warm_start_from(result):
+                x0 = result.x.copy()
+            cur_factor = None
+            cur_leverage = None
+            normalized = None
+            full_normalized_valid = False
+            _reset_anchor(result, None, None)
         _ac_final_restart_moved = False
         if not result.converged and _try_warm_continuation():
             _ac_final_restart_moved = True

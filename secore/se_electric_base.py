@@ -41,6 +41,7 @@ from secore.se_array_plan import (
 )
 from secore.se_math import (
     LowerNormalEquationCscPlan,
+    new_bdr_scale_memory,
     cholmod_lower_csc_available,
     full_normal_equation_from_lower,
     is_aat_normal_solver_available,
@@ -833,7 +834,7 @@ class BaseElectricStateEstimator:
         prev_upd = getattr(self, "_bdr_update_scale_memory", False)
         acc = [0, 0]
         self._bdr_iter_accum = acc
-        self._bdr_bucket_scale_memory = {}
+        self._bdr_bucket_scale_memory = new_bdr_scale_memory()
         self._bdr_update_scale_memory = bool(self._bdr_enable_scale_memory)
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(

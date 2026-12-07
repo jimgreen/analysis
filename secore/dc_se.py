@@ -156,6 +156,9 @@ from secore.se_math import (
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
     bdr_unconv_guard_enabled,
+    bdr_defer_unconv_enabled,
+    bdr_final_restart_enabled,
+    filter_robust_state_gross_candidates,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     solve_box_pinned_normal_equations,
@@ -8386,6 +8389,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return any_progressed
 
         flat_fallback_tried = bool(self.flat_start)
+        defer_unconv_recov = 0
 
         def _try_dc_flat_start_fallback() -> bool:
             """热启动叠加坏数据未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
@@ -8424,7 +8428,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
-            return prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
+            out_c = prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
+            if bdr_defer_unconv_enabled() and bool(getattr(result, "_robust_reweighted_converged", False)) and out_c:
+                # 稳健收敛解上仅硬删明显粗差（标准化残差 >= k 倍行门限），轻度离群交由终轮割线凸化软降权
+                out_c = filter_robust_state_gross_candidates(out_c, cur_row_thr, float(threshold))
+            return out_c
 
         while True:
             if len(removed) >= burst_max_remove:
@@ -8449,6 +8457,55 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     continue
                 if _try_dc_flat_start_fallback():
                     continue
+                break
+            if bdr_defer_unconv_enabled() and (not result.converged):
+                # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除
+                if defer_unconv_recov < 4:
+                    defer_unconv_recov += 1
+                    _ensure_dc_exact_result(iter_cap=None, skip_alm=True)
+                    if not result.converged:
+                        dt_sec_dc_d = np.asarray(base_table.device_type_code, dtype=np.int16)
+                        real_sec_dc_d = (
+                            active_mask
+                            & (~base_is_pseudo)
+                            & (dt_sec_dc_d != DEVICE_TYPE_DCPowerBalance)
+                            & (masked_weights > 1.0e-3)
+                            & (masked_weights <= 1.0e8)
+                        )
+                        ok_dc_d, new_dc_d = run_electric_secant_convexification(
+                            self,
+                            result,
+                            masked_weights=masked_weights,
+                            real_mask=real_sec_dc_d,
+                            estimate_stage_fn=lambda cx, w_s, _i: self.estimate(
+                                base_plan_tables,
+                                x0=cx,
+                                verbose=verbose,
+                                _defer_observability=True,
+                                _weight_override=w_s,
+                                _value_override=masked_values,
+                                _shared_aat_solver=shared_aat_solver,
+                                _shared_aat_plan=shared_aat_plan,
+                                _skip_terminal_alm=True,
+                                _max_iter_cap=None,
+                                _allow_bdr_coarse_stop=False,
+                            ),
+                            c_mult_seq=(3.8, 2.5),
+                            min_real_rows=8,
+                            min_bucket_size=6,
+                        )
+                        if ok_dc_d:
+                            result = new_dc_d
+                            cur_factor = None
+                            cur_leverage = None
+                            _reset_anchor(result, None, None)
+                    bad_items = []
+                    normalized = None
+                    full_normalized_valid = False
+                    if result.converged:
+                        if _can_warm_start_from(result):
+                            x0 = result.x.copy()
+                        continue
                 break
             round_idx += 1
             if verbose:
@@ -9106,6 +9163,68 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 cur_factor = None
                 _reset_anchor(result, None, None)
                 full_normalized_valid = False
+        if (
+            bdr_final_restart_enabled()
+            and result.converged
+            and bool(getattr(result, "_robust_reweighted_converged", False))
+            and removed
+        ):
+            # 终轮平启动重解（与 ac_se 对齐）：在清洗后的量测集上从平启动重做割线稳健求解，收敛即采用，否则保留原解
+            saved_res_rs_d = result
+            seed_rs_d = self.estimate(
+                base_plan_tables,
+                x0=self.initial_state(flat=True),
+                verbose=verbose,
+                _defer_observability=True,
+                _weight_override=masked_weights,
+                _value_override=masked_values,
+                _shared_aat_solver=shared_aat_solver,
+                _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
+                _max_iter_cap=28,
+            )
+            new_rs_d = seed_rs_d
+            if not seed_rs_d.converged:
+                dt_rs_d = np.asarray(base_table.device_type_code, dtype=np.int16)
+                real_rs_d = (
+                    active_mask
+                    & (~base_is_pseudo)
+                    & (dt_rs_d != DEVICE_TYPE_DCPowerBalance)
+                    & (masked_weights > 1.0e-3)
+                    & (masked_weights <= 1.0e8)
+                )
+                ok_rs_d, new_rs_d = run_electric_secant_convexification(
+                    self,
+                    seed_rs_d,
+                    masked_weights=masked_weights,
+                    real_mask=real_rs_d,
+                    estimate_stage_fn=lambda cx, w_s, _i: self.estimate(
+                        base_plan_tables,
+                        x0=cx,
+                        verbose=verbose,
+                        _defer_observability=True,
+                        _weight_override=w_s,
+                        _value_override=masked_values,
+                        _shared_aat_solver=shared_aat_solver,
+                        _shared_aat_plan=shared_aat_plan,
+                        _skip_terminal_alm=False,
+                        _max_iter_cap=None,
+                        _allow_bdr_coarse_stop=False,
+                    ),
+                    c_mult_seq=(3.8, 2.5),
+                    min_real_rows=8,
+                    min_bucket_size=6,
+                )
+                if not ok_rs_d:
+                    new_rs_d = saved_res_rs_d
+            result = new_rs_d if new_rs_d.converged else saved_res_rs_d
+            if _can_warm_start_from(result):
+                x0 = result.x.copy()
+            cur_factor = None
+            cur_leverage = None
+            normalized = None
+            full_normalized_valid = False
+            _reset_anchor(result, None, None)
         if not result.converged:
             # DC 终轮未收敛 Huber IRLS (k=4.5) 温/平双启稳健兜底（统一调用 se_bdr_engine）
             eff_z_dc_hb = masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)
