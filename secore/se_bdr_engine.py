@@ -886,6 +886,11 @@ def run_transactional_post_bdr_re_inclusion(
         or (eval_residual_fn is None and eval_z_post_fn is None)
     ):
         return False, result, [], []
+    if bool(getattr(result, "_robust_reweighted_converged", False)):
+        from secore.se_math import bdr_unconv_guard_enabled as _bdr_ug_reinc
+        if _bdr_ug_reinc():
+            # 终轮由割线/Huber 降权收敛时，原始权重 WLS 本身发散，跳过必败的原始权重重纳入试探
+            return False, result, [], []
     tau = max(float(base_threshold), 3.0)
     w_arr = np.asarray(orig_weights, dtype=np.float64)
     z_arr = np.asarray(orig_z, dtype=np.float64)
@@ -1736,6 +1741,18 @@ def apply_electric_bdr_screen_outcome(
     else:
         new_leverage = None
 
+    has_updated_row_thr = False
+    updated_row_thr: Optional[np.ndarray] = None
+    thr_pair_scr = getattr(estimator, "_last_adaptive_bad_threshold", None)
+    if isinstance(thr_pair_scr, tuple) and len(thr_pair_scr) == 3 and thr_pair_scr[0] == id(sliced_res):
+        has_updated_row_thr = True
+        if thr_pair_scr[2] is not None and int(np.asarray(thr_pair_scr[2]).size) == int(keep_rows_cur.size):
+            full_thr_scr = np.full(n_base, float(thr_pair_scr[1]), dtype=np.float64)
+            full_thr_scr[keep_rows_cur] = np.asarray(thr_pair_scr[2], dtype=np.float64)
+            updated_row_thr = full_thr_scr
+        else:
+            updated_row_thr = None
+
     anchor.reset(result, trial_factor, new_leverage, weights_arr=masked_weights)
     if not bad_items:
         if result.converged:
@@ -1749,6 +1766,8 @@ def apply_electric_bdr_screen_outcome(
                 "bad_items": [],
                 "normalized": norm_out,
                 "full_normalized_valid": True,
+                "has_row_thr": has_updated_row_thr,
+                "cur_row_thr": updated_row_thr,
             }
         return {
             "early_done": None,
@@ -1758,6 +1777,8 @@ def apply_electric_bdr_screen_outcome(
             "bad_items": [],
             "normalized": None,
             "full_normalized_valid": True,
+            "has_row_thr": has_updated_row_thr,
+            "cur_row_thr": updated_row_thr,
         }
 
     for item in bad_items:
@@ -1772,6 +1793,8 @@ def apply_electric_bdr_screen_outcome(
         "bad_items": bad_items,
         "normalized": norm_out,
         "full_normalized_valid": True,
+        "has_row_thr": has_updated_row_thr,
+        "cur_row_thr": updated_row_thr,
     }
 
 

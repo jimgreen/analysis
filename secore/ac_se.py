@@ -183,6 +183,7 @@ from secore.se_math import (
     run_equilibrated_alm_manifold_projection,
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
+    bdr_unconv_guard_enabled,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     solve_box_pinned_normal_equations,
@@ -13436,7 +13437,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 wb_cum_rows: Optional[List[int]],
             ):
                 """对已接受的批删/单删结果执行统一低成本筛查与精确复检兜底（委托公共 se_bdr_engine）。"""
-                nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
+                nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid, cur_row_thr
                 nonlocal last_ext_exact_checked_len
 
                 def _ref_fac(tf):
@@ -13499,6 +13500,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 bad_items = out_scr["bad_items"]
                 normalized = out_scr["normalized"]
                 full_normalized_valid = out_scr["full_normalized_valid"]
+                if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
+                    cur_row_thr = out_scr["cur_row_thr"]
                 return out_scr["early_done"]
 
             accepted_removal = False
@@ -13566,6 +13569,33 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if cur_H_csr is not None
                 else None
             )
+            # 未收敛态交流电流幅值因果序保护：
+            # 在超低阻交流网未收敛畸变态下，两端电压/相角撕裂会在轻载低阻支路上诱导出虚假巨额电流幅值 z_est >> z；
+            # 若同轮仍存在功率/电压或爆冲型粗差元凶，暂缓删除此类被动轻载电流幅值候选，待元凶清除、相角收敛后再复检。
+            if (
+                bdr_unconv_guard_enabled()
+                and (not result.converged)
+                and len(candidates) >= 2
+                and result.z_est is not None
+                and int(np.asarray(result.z_est).size) == n_base
+                and getattr(base_table, "meas_type_code", None) is not None
+            ):
+                _mt_ac_c = np.asarray(base_table.meas_type_code, dtype=np.int16)
+                _zv_ac_c = np.asarray(base_table.value, dtype=np.float64)
+                _ze_ac_c = np.asarray(result.z_est, dtype=np.float64)
+                _i_mag_codes = (int(MEAS_TYPE_I_FROM), int(MEAS_TYPE_I_TO), int(MEAS_TYPE_I_THIRD))
+                _non_passive_i = [
+                    it_c
+                    for it_c in candidates
+                    if not (
+                        0 <= int(getattr(it_c, "row_pos", -1)) < n_base
+                        and int(_mt_ac_c[int(it_c.row_pos)]) in _i_mag_codes
+                        and float(_ze_ac_c[int(it_c.row_pos)]) >= 0.25
+                        and 0.0 <= float(_zv_ac_c[int(it_c.row_pos)]) < 0.25 * float(_ze_ac_c[int(it_c.row_pos)])
+                    )
+                ]
+                if _non_passive_i and len(_non_passive_i) < len(candidates):
+                    candidates = _non_passive_i
             # 多处坏数据并存时，在单步上限内按标准化残差降序做拓扑隔离安全批量剔除
             if batch_cooldown > 0:
                 batch_cooldown -= 1

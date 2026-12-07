@@ -1867,6 +1867,12 @@ def pardiso_scaled_damp_enabled() -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
+def bdr_unconv_guard_enabled() -> bool:
+    """返回是否启用 BDR 自适应门限同步与未收敛畸变态防连坐保护（SE_BDR_UNCONV_GUARD，默认开启）。"""
+    raw = os.environ.get("SE_BDR_UNCONV_GUARD", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
 def is_aat_normal_solver_available() -> bool:
     """返回 A·A^T 稀疏正规方程快速求解器是否可用（CHOLMOD 或 MKL PARDISO 任一可用即可启用）。"""
     pref = get_linear_solver_preference()
@@ -4436,12 +4442,21 @@ def compute_adaptive_bad_threshold(
             bucket_scale_memory[mem_key] = max(bucket_scale_memory.get(mem_key, 0.0), min(eff_r, 5000.0))
         return eff_r
 
-    def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[float]:
+    def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[Any]:
         eff_b = _eff_scale_mask(mask_b, min_req=max(4, min_b // 2))
         vals_b = deatt_norm_arr[eff_b]
         scale_raw = robust_half_normal_scale(vals_b)
         sub_gauss_thr: Optional[float] = None
+        sub_gauss_phys: Optional[float] = None
+        phys_scale_b: Optional[float] = None
         is_pot_group = bool(has_explicit_groups and g_code is not None and int(g_code) in pot_groups)
+        _w_b_sub = w_arr[eff_b]
+        _w_b_hetero_pot = bool(
+            bdr_unconv_guard_enabled()
+            and is_pot_group
+            and _w_b_sub.size >= 32
+            and float(np.max(_w_b_sub)) > 1.25 * max(float(np.min(_w_b_sub)), 1.0e-12)
+        )
         if vals_b.size >= 32 and scale_raw > 1.55:
             p50_b = float(np.median(vals_b))
             if p50_b > 1.0e-6:
@@ -4453,30 +4468,47 @@ def compute_adaptive_bad_threshold(
                     scale_q75 = p75_b / 1.150349380376008
                     scale_raw = max(scale_raw, min(scale_q75, 2.5 * scale_raw))
                 # 2) 高崩溃点幂等投影分解紧支集亚高斯包络判据：
-                #    利用均匀折叠分布低阶分位比恒等式 Q50/Q25 = Q60/Q30 = 2.0（崩溃点达 40%~50%，对 <=22% 强粗差完全免疫）
+                #    利用均匀折叠分布低阶分位比恒等式 Q50/Q25 = Q60/Q30 = 2.0（崩溃点达 40%~50%，对 <=22% 强粗差完全免疫）；
+                #    当同桶内混合多档差异权重（如 w=100/200/400）时，先除 sqrt(w) 在物理残差空间估计紧支集半宽，再按逐行 sqrt(w_i) 精确还原，
+                #    既保留低/中权端高召回率，又根除桶内高权端被中位标量腰斩引发的假阳性爆发。
                 elif (
                     m_eff >= 500
                     and rel_red_c is not None
                     and is_pot_group
                 ):
+                    if _w_b_hetero_pot:
+                        sw_b_sub = np.sqrt(np.maximum(_w_b_sub, 1.0e-12))
+                        probe_vals = vals_b / sw_b_sub
+                        phys_scale_b = robust_half_normal_scale(probe_vals)
+                    else:
+                        probe_vals = vals_b
+                    p50_p = float(np.median(probe_vals))
                     m_half_est: Optional[float] = None
-                    if 1.15 <= q75_50 <= 1.60:
-                        p80_b = float(np.percentile(vals_b, 80.0))
-                        if (p80_b / p50_b) <= 1.85:
-                            m_half_est = max(2.0 * p50_b, p75_b / 0.75)
-                    elif 1.15 <= q75_50 <= 2.35 and vals_b.size >= 48:
-                        p25_b = float(np.percentile(vals_b, 25.0))
-                        p30_b = float(np.percentile(vals_b, 30.0))
-                        p60_b = float(np.percentile(vals_b, 60.0))
-                        p65_b = float(np.percentile(vals_b, 65.0))
-                        if (
-                            p25_b > 1.0e-6
-                            and p30_b > 1.0e-6
-                            and 1.50 <= (p50_b / p25_b) <= 2.18
-                            and 1.50 <= (p60_b / p30_b) <= 2.22
-                            and (p65_b / p50_b) <= 1.48
-                        ):
-                            m_half_est = 2.0 * p50_b
+                    if p50_p > 1.0e-12:
+                        p75_p = float(np.percentile(probe_vals, 75.0))
+                        q75_50_p = p75_p / p50_p
+                        if 1.15 <= q75_50_p <= 1.60:
+                            p80_p = float(np.percentile(probe_vals, 80.0))
+                            if (p80_p / p50_p) <= 1.85:
+                                m_half_est = max(2.0 * p50_p, p75_p / 0.75)
+                        elif 1.15 <= q75_50_p <= 2.35 and probe_vals.size >= 48:
+                            p25_p = float(np.percentile(probe_vals, 25.0))
+                            p30_p = float(np.percentile(probe_vals, 30.0))
+                            p60_p = float(np.percentile(probe_vals, 60.0))
+                            p65_p = float(np.percentile(probe_vals, 65.0))
+                            # 严格区分折叠均匀分布 (Q50/Q25=Q60/Q30=2.00, Q65/Q50=1.30) 与半正态高斯 (2.117, 2.184, 1.386)
+                            _lo_u = 1.55 if bdr_unconv_guard_enabled() else 1.50
+                            _hi_50_25 = 2.10 if bdr_unconv_guard_enabled() else 2.18
+                            _hi_60_30 = 2.12 if bdr_unconv_guard_enabled() else 2.22
+                            _hi_65_50 = 1.37 if bdr_unconv_guard_enabled() else 1.48
+                            if (
+                                p25_p > 1.0e-12
+                                and p30_p > 1.0e-12
+                                and _lo_u <= (p50_p / p25_p) <= _hi_50_25
+                                and _lo_u <= (p60_p / p30_p) <= _hi_60_30
+                                and (p65_p / p50_p) <= _hi_65_50
+                            ):
+                                m_half_est = 2.0 * p50_p
                     if m_half_est is not None:
                         s_med_b = (
                             float(np.clip(np.median(rel_red_c[eff_b]), 0.25, 0.92))
@@ -4487,7 +4519,10 @@ def compute_adaptive_bad_threshold(
                             1.65,
                             math.sqrt(s_med_b) + tau_scale * math.sqrt(max(0.0, 1.0 - s_med_b) / 3.0),
                         )
-                        sub_gauss_thr = max(tau_scale, mult_subg * m_half_est)
+                        if _w_b_hetero_pot:
+                            sub_gauss_phys = float(mult_subg * m_half_est)
+                        else:
+                            sub_gauss_thr = max(tau_scale, mult_subg * m_half_est)
         eff_scale_b = _apply_scale_memory(int(b_key), scale_raw)
         if eff_scale_b <= inflate_gate:
             return None
@@ -4509,6 +4544,19 @@ def compute_adaptive_bad_threshold(
                 # 共模平移不变上界：仅在大样本桶确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀
                 thr_cm = abs(med_s) + tau_scale * max(1.0, scale_c * 1.25)
                 thr_val = max(tau_scale, min(thr_val, thr_cm))
+        if sub_gauss_phys is not None and _w_b_hetero_pot:
+            # 异权重势变量桶逐行物理去权还原亚高斯上界，并保持单调尺度记忆防剥洋葱
+            p_mem_k = int(b_key) + 2_000_000
+            if bucket_scale_memory is not None and p_mem_k in bucket_scale_memory:
+                sub_gauss_phys = max(sub_gauss_phys, 0.92 * float(bucket_scale_memory[p_mem_k]))
+            if bucket_scale_memory is not None and update_scale_memory and sub_gauss_phys > 0.0:
+                bucket_scale_memory[p_mem_k] = max(bucket_scale_memory.get(p_mem_k, 0.0), sub_gauss_phys)
+            sw_bm = np.sqrt(np.maximum(w_arr[mask_b], 1.0e-12))
+            if phys_scale_b is not None and phys_scale_b > 0.0:
+                thr_upper = np.maximum(thr_val, tau_scale * phys_scale_b * sw_bm)
+            else:
+                thr_upper = np.full(sw_bm.size, thr_val, dtype=np.float64)
+            return np.maximum(tau_scale, np.minimum(thr_upper, sub_gauss_phys * sw_bm))
         return thr_val
 
     w_buckets = np.floor(np.log10(np.maximum(w_arr, 1e-12))).astype(np.int64)
@@ -4529,10 +4577,16 @@ def compute_adaptive_bad_threshold(
         calibrated_mask |= bm
         g_cur = int(g_arr[int(np.flatnonzero(bm)[0])]) if has_explicit_groups else None
         thr_b = _bucket_threshold(bm, g_cur, int(b_val))
-        if thr_b is not None and thr_b > tau_scale:
-            if per_row_thr is None:
-                per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-            per_row_thr[bm] = thr_b
+        if thr_b is not None:
+            if isinstance(thr_b, np.ndarray):
+                if np.any(thr_b > tau_scale):
+                    if per_row_thr is None:
+                        per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
+                    per_row_thr[bm] = np.maximum(tau_scale, thr_b)
+            elif float(thr_b) > tau_scale:
+                if per_row_thr is None:
+                    per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
+                per_row_thr[bm] = float(thr_b)
     # 对因异构权重跨越数个量级而样本不足 min_b 的稀疏子桶，按去权重的同物理量组残差尺度 norm/sqrt(w) 还原个体尺度，
     # 防止用低权主体中位数低估高权稀疏桶的正常背景噪声而造成高权正常测点批量误删；
     # 对样本数落在 [2, min_b) 的微网细分物理通道，采用下半顺序统计量无掩蔽尺度与全局背景先验的经验贝叶斯层级收缩校准，

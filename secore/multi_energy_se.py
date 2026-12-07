@@ -131,6 +131,7 @@ from secore.se_math import (
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     select_dominant_critical_outliers_for_reanchor,
+    bdr_unconv_guard_enabled,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
@@ -6747,6 +6748,7 @@ class MultiEnergyEstimatorMixin:
             return False
 
         me_micro_stall_streak = 0
+        me_capped_stall_streak = 0
         me_scale_profile = SEScaleProfile.for_problem(
             int(self.multi_energy_state_count), int(rows.size), multi_solve=True
         )
@@ -7202,10 +7204,13 @@ class MultiEnergyEstimatorMixin:
                 if (
                     (not result.converged)
                     and int(self.multi_energy_state_count) >= 20000
-                    and me_round_idx >= 12
-                    and me_micro_stall_streak >= 4
+                    and (
+                        (me_round_idx >= 12 and me_micro_stall_streak >= 4)
+                        or (bdr_unconv_guard_enabled() and me_round_idx >= 5 and me_capped_stall_streak >= 2)
+                    )
                 ):
-                    # 超大规模多能网后半程连续 4 轮目标相对降幅 <0.8% 时熔断冗余空转，立即移交终轮无截断精算与割线凸化
+                    # 超大规模多能网限步态连续 2 轮目标降幅 <0.5%（或后半程连续 4 轮 <0.8%）时熔断冗余空转，
+                    # 立即移交终轮无截断精算 + 终端 ALM 投影与割线凸化
                     break
                 if (not result.converged) and me_round_idx >= 12 and int(self.multi_energy_state_count) >= 10000:
                     strong_pairs = [(lp, rq) for lp, rq in zip(cand_locals, cand_eff_ratios) if rq >= 1.35]
@@ -7240,6 +7245,47 @@ class MultiEnergyEstimatorMixin:
                         else None
                     )
                     if me_grp_cur is not None and me_grp_cur.size == normalized.size and len(cand_locals) >= 2:
+                        if (
+                            bdr_unconv_guard_enabled()
+                            and (not result.converged)
+                            and result.z_est is not None
+                            and int(np.asarray(result.z_est).size) == int(rows.size)
+                            and len(cand_locals) >= 2
+                        ):
+                            # 未收敛态交流支路电流幅值因果序保护（与 ac_se / hybrid_electric_se 对齐）
+                            _me_dt_all = np.asarray(self._multi_energy_measurement_table.device_type_code, dtype=np.int16)
+                            _ac_i_dt_me = tuple(
+                                int(c)
+                                for c in (
+                                    DEVICE_TYPE_CODES.get("ACBranch"),
+                                    DEVICE_TYPE_CODES.get("ACTransformer"),
+                                    DEVICE_TYPE_CODES.get("ACThreeWindingTransformer"),
+                                )
+                                if c is not None
+                            )
+                            _ac_i_mt_me = tuple(
+                                int(c)
+                                for c in (
+                                    MEAS_TYPE_CODES.get("I_FROM"),
+                                    MEAS_TYPE_CODES.get("I_TO"),
+                                    MEAS_TYPE_CODES.get("I_THIRD"),
+                                )
+                                if c is not None
+                            )
+                            if _ac_i_dt_me and _ac_i_mt_me:
+                                _non_pass_me_i = [
+                                    k_m
+                                    for k_m, lp_m in enumerate(cand_locals)
+                                    if not (
+                                        int(_me_dt_all[int(rows[lp_m])]) in _ac_i_dt_me
+                                        and int(me_mt_arr[int(rows[lp_m])]) in _ac_i_mt_me
+                                        and float(result.z_est[lp_m]) >= 0.25
+                                        and 0.0 <= float(self._multi_energy_z[int(rows[lp_m])]) < 0.25 * float(result.z_est[lp_m])
+                                    )
+                                ]
+                                if _non_pass_me_i and len(_non_pass_me_i) < len(cand_locals):
+                                    cand_locals = [cand_locals[k_m] for k_m in _non_pass_me_i]
+                                    cand_eff_ratios = [cand_eff_ratios[k_m] for k_m in _non_pass_me_i]
                         if (not result.converged) and me_round_idx <= 8:
                             # 水-热因果序：未收敛初期若电侧或流体压力/流量通道存在强粗差，暂缓被动对流温度/比焓通道
                             non_adv_me = [
@@ -7553,6 +7599,7 @@ class MultiEnergyEstimatorMixin:
                             unconverged_streak = 0
                             unconverged_total_rounds = 0
                             me_micro_stall_streak = 0
+                            me_capped_stall_streak = 0
                         elif bool(getattr(result, "_iter_capped", False)):
                             unconverged_streak = 0
                         else:
@@ -7562,16 +7609,22 @@ class MultiEnergyEstimatorMixin:
                                 unconverged_streak = 0
                             else:
                                 unconverged_streak += 1
-                        if not result.converged and int(self.multi_energy_state_count) >= 20000 and me_round_idx >= 10:
+                        if not result.converged and int(self.multi_energy_state_count) >= 20000:
                             me_rel_drop = (
                                 (prev_obj_accepted - float(result.objective)) / max(abs(prev_obj_accepted), 1.0)
                                 if (np.isfinite(prev_obj_accepted) and np.isfinite(result.objective))
                                 else 0.0
                             )
-                            if me_rel_drop < 0.008:
-                                me_micro_stall_streak += 1
-                            else:
-                                me_micro_stall_streak = 0
+                            if bdr_unconv_guard_enabled():
+                                if bool(getattr(result, "_iter_capped", False)) and me_rel_drop < 0.005:
+                                    me_capped_stall_streak += 1
+                                else:
+                                    me_capped_stall_streak = 0
+                            if me_round_idx >= 10:
+                                if me_rel_drop < 0.008:
+                                    me_micro_stall_streak += 1
+                                else:
+                                    me_micro_stall_streak = 0
                         failed_trial_solves = 0
                         consecutive_me_rejected = 0
                         last_me_removed_locals = [int(lp) for lp in trial_locals]
@@ -7729,6 +7782,7 @@ class MultiEnergyEstimatorMixin:
                             self._last_estimate_linear_factor = None
                             self._last_factor_snapshot = None
                             if sec_me_fin.converged:
+                                sec_me_fin._robust_reweighted_converged = True
                                 out_res_me = sec_me_fin
                                 break
                             if sec_me_fin.x is not None and np.all(np.isfinite(sec_me_fin.x)) and sec_me_fin.residual is not None:
@@ -7796,6 +7850,7 @@ class MultiEnergyEstimatorMixin:
                             # Huber IRLS 衰减权构造的 gain/因子与原始权重口径不一致，强制失效防杠杆失真
                             hub_me_fin.gain = None
                             hub_me_fin._factor_deferred = True
+                            hub_me_fin._robust_reweighted_converged = True
                             self._last_estimate_cholmod_factor = None
                             self._last_estimate_linear_factor = None
                             self._last_factor_snapshot = None

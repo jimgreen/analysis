@@ -220,6 +220,7 @@ from secore.se_math import (
     run_equilibrated_alm_manifold_projection,
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
+    bdr_unconv_guard_enabled,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
     solve_woodbury_after_row_removal,
@@ -11082,7 +11083,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 wb_cum_rows: Optional[List[int]],
             ):
                 """对已接受的批删/单删结果执行统一低成本筛查与精确复检兜底（委托公共 se_bdr_engine）。"""
-                nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
+                nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid, cur_row_thr
                 nonlocal last_hyb_exact_checked_len
 
                 def _ref_fac(tf):
@@ -11144,6 +11145,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 bad_items = out_scr["bad_items"]
                 normalized = out_scr["normalized"]
                 full_normalized_valid = out_scr["full_normalized_valid"]
+                if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
+                    cur_row_thr = out_scr["cur_row_thr"]
                 return out_scr["early_done"]
             accepted_removal = False
             early_clean_done = False
@@ -11210,6 +11213,40 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if cur_H_csr is not None
                 else None
             )
+            # 未收敛态交流支路电流幅值因果序保护（与 ac_se 对齐，严格限定交流支路/变压器非负幅值测点）
+            if (
+                bdr_unconv_guard_enabled()
+                and (not result.converged)
+                and len(candidates) >= 2
+                and result.z_est is not None
+                and int(np.asarray(result.z_est).size) == n_base
+                and getattr(base_table, "meas_type_code", None) is not None
+                and getattr(base_table, "device_type_code", None) is not None
+            ):
+                _mt_hyb_c = np.asarray(base_table.meas_type_code, dtype=np.int16)
+                _dt_hyb_c = np.asarray(base_table.device_type_code, dtype=np.int16)
+                _zv_hyb_c = np.asarray(base_table.value, dtype=np.float64)
+                _ze_hyb_c = np.asarray(result.z_est, dtype=np.float64)
+                _ac_i_dt = (
+                    int(DEVICE_TYPE_ACBranch),
+                    int(DEVICE_TYPE_ACTransformer),
+                    int(DEVICE_TYPE_ACThreeWindingTransformer),
+                )
+                _ac_i_mt = (int(MEAS_TYPE_I_FROM), int(MEAS_TYPE_I_TO), int(MEAS_TYPE_I_THIRD))
+                _non_passive_hi = [
+                    it_c
+                    for it_c in candidates
+                    if not (
+                        it_c.row_pos is not None
+                        and 0 <= int(it_c.row_pos) < n_base
+                        and int(_dt_hyb_c[int(it_c.row_pos)]) in _ac_i_dt
+                        and int(_mt_hyb_c[int(it_c.row_pos)]) in _ac_i_mt
+                        and float(_ze_hyb_c[int(it_c.row_pos)]) >= 0.25
+                        and 0.0 <= float(_zv_hyb_c[int(it_c.row_pos)]) < 0.25 * float(_ze_hyb_c[int(it_c.row_pos)])
+                    )
+                ]
+                if _non_passive_hi and len(_non_passive_hi) < len(candidates):
+                    candidates = _non_passive_hi
             if batch_cooldown > 0:
                 batch_cooldown -= 1
             elif len(candidates) >= 2 and remaining_quota >= 2 and eff_round_cap >= 2 and result.H is not None:
