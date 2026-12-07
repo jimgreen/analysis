@@ -58,6 +58,7 @@ try:
         build_upper_csr_from_aat,
         get_linear_solver_preference,
         is_mkl_pardiso_available,
+        pardiso_superset_reuse_enabled,
     )
 except Exception:
     MKLPardisoFactor = None
@@ -65,6 +66,7 @@ except Exception:
     build_upper_csr_from_aat = None
     get_linear_solver_preference = lambda: "auto"  # noqa: E731
     is_mkl_pardiso_available = lambda: False  # noqa: E731
+    pardiso_superset_reuse_enabled = lambda: False  # noqa: E731
 
 try:
     from .native_kernels import (
@@ -2081,6 +2083,26 @@ class CholmodAAtNormalEquationSolver:
         """基于装配版本号生成 A_csc 内容键，避免仅靠对象地址误判。"""
         a_version = getattr(A_csc, "_aat_assembly_version", None)
         return (id(A_csc), a_version) if a_version is not None else None
+
+    def seed_pardiso_upper_pattern(self, A_sup) -> bool:
+        """用给定的结构超集 A_sup 预建 MKL PARDISO 上三角符号模式与句柄，消除后续逐管切换引发的重复 phase=11。"""
+        if not is_mkl_pardiso_available() or build_upper_csr_from_aat is None or MKLPardisoFactor is None:
+            return False
+        if A_sup is None or not is_sparse_matrix(A_sup):
+            return False
+        try:
+            A_csc = A_sup if getattr(A_sup, "format", None) == "csc" else A_sup.tocsc()
+            n_state = int(A_csc.shape[0])
+            if n_state <= 0:
+                return False
+            ia, ja, _a, pat = build_upper_csr_from_aat(A_csc, damping=1.0, cached_pattern=self._pardiso_upper_pattern)
+            self._reset_pardiso()
+            self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=pat)
+            self._pardiso_upper_pattern = pat
+            self._pardiso_last_a_key = None
+            return True
+        except Exception:
+            return False
 
     def _solve_sparse_pardiso(self, A_csc, rhs: np.ndarray, damping: float = 0.0, assume_failure: bool = False):
         beta = float(damping)
@@ -9672,12 +9694,17 @@ def solve_box_pinned_normal_equations(
         A_pin = SP_HSTACK([A_zero, E_pin], format="csc")
 
         pinned_sig = tuple(int(c) for c in pinned_cols.tolist())
+        use_superset_pin = bool(stable_pattern and pardiso_superset_reuse_enabled())
         pin_key = (
-            None if stable_pattern else pinned_sig,
-            A_csc.shape,
-            int(A_csc.nnz),
-            hash(A_csc.indptr.tobytes()),
-            hash(A_csc.indices.tobytes()),
+            (None, n_state)
+            if use_superset_pin
+            else (
+                None if stable_pattern else pinned_sig,
+                A_csc.shape,
+                int(A_csc.nnz),
+                hash(A_csc.indptr.tobytes()),
+                hash(A_csc.indices.tobytes()),
+            )
         )
         pin_solver = None
         own_pin_solver = False
@@ -9694,7 +9721,10 @@ def solve_box_pinned_normal_equations(
                         prev_s._reset_pardiso()
                     except Exception:
                         pass
-                pin_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="amd")
+                pin_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=(not use_superset_pin),
+                    ordering_method="amd",
+                )
                 solver_cache["key"] = pin_key
                 solver_cache["solver"] = pin_solver
             solver_cache["pinned_sig"] = pinned_sig

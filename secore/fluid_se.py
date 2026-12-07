@@ -6314,7 +6314,69 @@ class FluidStateEstimator:
             micro_damp_resets = 0
             cached_z_est = cached_residual = cached_objective = None
 
-        pin_solver_cache: Dict[str, Any] = {}
+        shared_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+        pin_cache_is_shared = shared_pin_cache is not None
+        pin_solver_cache: Dict[str, Any] = shared_pin_cache if pin_cache_is_shared else {}
+        if (
+            self._mixed_active()
+            and (not self.network.thermal)
+            and (not self.network.steam)
+            and self.state_count >= 3000
+            and "solver" not in pin_solver_cache
+        ):
+            from secore.mkl_pardiso import is_mkl_pardiso_available as _mkl_ok, pardiso_superset_reuse_enabled as _sup_ok
+            if _sup_ok() and _mkl_ok():
+                # 气/水混合列式动态本构恢复会逐管把 FLOW_FROM / FLOW_BALANCE 从 q_e 切向 (p_i, p_j)；
+                # 启动时一次性构造混合∪恢复联合结构超集预种 PARDISO 符号因子，彻底消除运行期逐管触发 phase=11
+                try:
+                    plan_sup = self._get_compiled_meas_plan(self.active_measurements)
+                    n_m_sup = len(self.active_measurements)
+                    r_sup: List[np.ndarray] = []
+                    c_sup: List[np.ndarray] = []
+                    efp_r_s = plan_sup["edge_flow_passive_rows"]
+                    if efp_r_s.size:
+                        efp_p_s = plan_sup["edge_flow_passive_idx"]
+                        r_sup.extend((efp_r_s, efp_r_s, efp_r_s))
+                        c_sup.extend((
+                            plan_sup["edge_flow_passive_i"],
+                            plan_sup["edge_flow_passive_j"],
+                            (self.base_passive_flow + efp_p_s).astype(np.int32),
+                        ))
+                    zi_r_s = plan_sup["zi_rows"]
+                    if zi_r_s.size and self.n_passive_flow > 0:
+                        prev_qd_s = getattr(self, "_mixed_q_deriv", None)
+                        self._mixed_q_deriv = np.ones(self.n_passive_flow, dtype=np.float64)
+                        try:
+                            fd_sup = self._build_flow_derivative_csr(np.ones(self.n_passive_flow, dtype=np.float64))
+                        finally:
+                            if prev_qd_s is not None:
+                                self._mixed_q_deriv = prev_qd_s
+                        zi_inc_pos = plan_sup["zi_incidence"].copy()
+                        zi_inc_pos.data = np.ones(zi_inc_pos.nnz, dtype=np.float64)
+                        fd_sup_pos = fd_sup.copy()
+                        fd_sup_pos.data = np.ones(fd_sup_pos.nnz, dtype=np.float64)
+                        zi_sup = (zi_inc_pos @ fd_sup_pos).tocoo()
+                        if zi_sup.nnz > 0:
+                            r_sup.append(zi_r_s[zi_sup.row].astype(np.int32, copy=False))
+                            c_sup.append(zi_sup.col.astype(np.int32, copy=False))
+                    H_base_sup = self.jacobian_sparse(x).copy()
+                    H_base_sup.data = np.ones(H_base_sup.nnz, dtype=np.float64)
+                    if r_sup:
+                        rr_s = np.concatenate(r_sup)
+                        cc_s = np.concatenate(c_sup)
+                        H_ext_sup = coo_matrix(
+                            (np.ones(rr_s.size, dtype=np.float64), (rr_s, cc_s)),
+                            shape=(n_m_sup, self.state_count),
+                        ).tocsr()
+                        H_union_sup = (H_base_sup + H_ext_sup).tocsr()
+                    else:
+                        H_union_sup = H_base_sup
+                    seed_s = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
+                    if seed_s.seed_pardiso_upper_pattern(H_union_sup.T.tocsc()):
+                        pin_solver_cache["key"] = (None, int(self.state_count))
+                        pin_solver_cache["solver"] = seed_s
+                except Exception:
+                    pass
 
         tbal_plan_est = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
         has_tbal_est = tbal_plan_est is not None and int(tbal_plan_est["rows"].size) > 0
@@ -7603,13 +7665,14 @@ class FluidStateEstimator:
                     evaluated_at_final_x = False
                     last_used_damping = max(last_used_damping, 1e-6)
 
-        pin_cached_s = pin_solver_cache.get("solver")
-        if pin_cached_s is not None and hasattr(pin_cached_s, "_reset_pardiso"):
-            try:
-                pin_cached_s._reset_pardiso()
-            except Exception:
-                pass
-        pin_solver_cache.clear()
+        if not pin_cache_is_shared:
+            pin_cached_s = pin_solver_cache.get("solver")
+            if pin_cached_s is not None and hasattr(pin_cached_s, "_reset_pardiso"):
+                try:
+                    pin_cached_s._reset_pardiso()
+                except Exception:
+                    pass
+            pin_solver_cache.clear()
 
         # 仅当终轮为无阻尼、无缩放、未因果截断纯净分解且未开启 Huber 重加权/未复用冻结旧因子时，写入强类型 SolveFactorSnapshot 供 BDR/Woodbury 复用
         _fin_clean_f = bool(
@@ -8481,10 +8544,16 @@ class FluidStateEstimator:
         prev_acc = getattr(self, "_bdr_iter_accum", None)
         prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
         prev_upd = getattr(self, "_bdr_update_scale_memory", False)
+        prev_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+        from secore.mkl_pardiso import pardiso_superset_reuse_enabled as _pardiso_superset_on
+
+        use_shared_pin = _pardiso_superset_on()
+        own_pin_cache: Optional[Dict[str, Any]] = {} if use_shared_pin else None
         acc = [0, 0]
         self._bdr_iter_accum = acc
         self._bdr_bucket_scale_memory = {}
         self._bdr_update_scale_memory = False
+        self._bdr_shared_pin_solver_cache = own_pin_cache
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -8497,9 +8566,18 @@ class FluidStateEstimator:
                 res_out.bdr_rounds = max(1, int(acc[1]))
             return res_out, rem_out
         finally:
+            if own_pin_cache is not None:
+                _ps = own_pin_cache.get("solver")
+                if _ps is not None and hasattr(_ps, "_reset_pardiso"):
+                    try:
+                        _ps._reset_pardiso()
+                    except Exception:
+                        pass
+                own_pin_cache.clear()
             self._bdr_iter_accum = prev_acc
             self._bdr_bucket_scale_memory = prev_mem
             self._bdr_update_scale_memory = prev_upd
+            self._bdr_shared_pin_solver_cache = prev_pin_cache
 
     def _estimate_with_bad_data_removal_impl(
         self,

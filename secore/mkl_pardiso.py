@@ -619,6 +619,11 @@ def _assemble_aat_upper_from_map(a_data: np.ndarray, pmap: dict, diag_pos: Optio
     return np.ascontiguousarray(a, dtype=np.float64)
 
 
+def pardiso_superset_reuse_enabled() -> bool:
+    """MKL PARDISO 盒约束/流体稀疏微变单调超集复用与原生子集装配开关（环境变量 ``SE_PARDISO_SUPERSET_REUSE``，默认开启）。"""
+    return str(os.environ.get("SE_PARDISO_SUPERSET_REUSE", "1")).strip().lower() not in ("0", "false", "off", "no")
+
+
 def build_upper_csr_from_aat(
     A_csc,
     *,
@@ -632,6 +637,8 @@ def build_upper_csr_from_aat(
         A_csc_use = A_csc_use.copy()
         A_csc_use.sum_duplicates()
 
+    n_rows = int(A_csc_use.shape[0])
+    superset_reuse = pardiso_superset_reuse_enabled()
     a_pattern_same = _cached_a_pattern_matches(cached_pattern, A_csc_use, beta)
     # 超快路径 0（OpenMP 原生 Gustavson 内核）：当 A_csc 稀疏拓扑与初始超集一致（覆盖全部同轮 WLS 迭代
     # 及 masked-weight 删行），直接跳过 A.tocsr()、A@A.T 与 searchsorted，按固定超集 (ia, ja) 并行装配
@@ -650,6 +657,52 @@ def build_upper_csr_from_aat(
         if a_native is not None:
             return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
 
+    # 超快路径 0A（原生 C++ 子集超集检测装配）：A_csc 因零导数消元或少量迎风翻转发生微变时，
+    # 直接调用带严格越界检测的原生核尝试按已有 (ia, ja) 超集装配；命中子集则免除 A@A.T、searchsorted 与 phase=11，
+    # 越界则严格返回 None 进入下方单调超集并集重建，数学结果与原正规方程完全一致。
+    native_superset_miss = False
+    if (
+        superset_reuse
+        and (not a_pattern_same)
+        and NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
+        and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None
+        and cached_pattern is not None
+        and cached_pattern.get("shape") == (n_rows, n_rows)
+        and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
+    ):
+        last_sub_tm = cached_pattern.get("last_sub_tmap")
+        if (
+            last_sub_tm is not None
+            and last_sub_tm[0] == A_csc_use.shape
+            and last_sub_tm[1] == int(A_csc_use.nnz)
+            and (last_sub_tm[2] is A_csc_use.indptr or np.array_equal(last_sub_tm[3], A_csc_use.indptr))
+            and (last_sub_tm[4] is A_csc_use.indices or np.array_equal(last_sub_tm[5], A_csc_use.indices))
+        ):
+            t_map_cur = last_sub_tm[6]
+        else:
+            t_map_cur = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use)
+        if t_map_cur is not None:
+            a_native = NATIVE_ASSEMBLE_AAT_UPPER_CSR(
+                A_csc_use,
+                cached_pattern["ia"],
+                cached_pattern["ja"],
+                damping=beta,
+                transpose_map=t_map_cur,
+            )
+            if a_native is not None:
+                if last_sub_tm is None or last_sub_tm[6] is not t_map_cur:
+                    cached_pattern["last_sub_tmap"] = (
+                        A_csc_use.shape,
+                        int(A_csc_use.nnz),
+                        A_csc_use.indptr,
+                        A_csc_use.indptr.copy(),
+                        A_csc_use.indices,
+                        A_csc_use.indices.copy(),
+                        t_map_cur,
+                    )
+                return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
+            native_superset_miss = True
+
     # 快速路径 0B（纯 NumPy；原生内核未编译或返回 None 时到达此处）：A 拓扑不变时按预计算乘积项映射装配，
     # 结果与下方 A @ A.T 路径逐位一致；映射在该模式首次被复用时才构建，一次性模式不额外付出构建开销
     if a_pattern_same and cached_pattern.get("sup_keys") is not None:
@@ -665,17 +718,25 @@ def build_upper_csr_from_aat(
             a_map = _assemble_aat_upper_from_map(A_csc_use.data, pmap, diag_pos, beta)
             return cached_pattern["ia"], cached_pattern["ja"], a_map, cached_pattern
 
-    A_csr = A_csc_use.tocsr()
-    A_t_csc = A_csc_use.T
-    G_csr = A_csr @ A_t_csc
-    if getattr(G_csr, "format", None) != "csr":
-        G_csr = G_csr.tocsr()
-    if beta > 0.0:
-        G_csr = (G_csr + SP_EYE(G_csr.shape[0], format="csr", dtype=np.float64) * beta).tocsr()
-    if not G_csr.has_sorted_indices:
-        G_csr.sort_indices()
+    # 当原生核可用且已确知需新建/扩张超集（无缓存或路径 0A 已确认超集越界）时，跳过多余的数值 A@A.T
+    skip_numeric_spmm = bool(
+        superset_reuse
+        and NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
+        and (cached_pattern is None or native_superset_miss)
+    )
+    G_csr = None
+    if not skip_numeric_spmm:
+        A_csr = A_csc_use.tocsr()
+        A_t_csc = A_csc_use.T
+        G_csr = A_csr @ A_t_csc
+        if getattr(G_csr, "format", None) != "csr":
+            G_csr = G_csr.tocsr()
+        if beta > 0.0:
+            G_csr = (G_csr + SP_EYE(G_csr.shape[0], format="csr", dtype=np.float64) * beta).tocsr()
+        if not G_csr.has_sorted_indices:
+            G_csr.sort_indices()
 
-    if cached_pattern is not None and cached_pattern.get("shape") == G_csr.shape:
+    if G_csr is not None and cached_pattern is not None and cached_pattern.get("shape") == G_csr.shape:
         # 快速路径 1：稀疏拓扑完全一致（同轮 WLS 迭代），零拷贝抽取上三角数值
         if (
             cached_pattern.get("nnz") == int(G_csr.nnz)
@@ -723,13 +784,30 @@ def build_upper_csr_from_aat(
 
     # 基于严格正值符号矩阵 A_bin 构造 A·A^T + I 的完整结构超集模式，彻底防止平启动时（如 theta=0）
     # 因数值偶然相消为 0 而漏收稀疏非零位，导致后续迭代丢失非对角耦合破坏正定性（error=-4）。
-    n_rows = int(A_csc_use.shape[0])
     A_bin = SP_CSC_MATRIX(
         (np.ones(int(A_csc_use.nnz), dtype=np.float64), A_csc_use.indices, A_csc_use.indptr),
         shape=A_csc_use.shape,
         copy=False,
     )
     G_sym = (A_bin.tocsr() @ A_bin.T + SP_EYE(n_rows, format="csr", dtype=np.float64)).tocsr()
+    if (
+        superset_reuse
+        and cached_pattern is not None
+        and cached_pattern.get("shape") == (n_rows, n_rows)
+        and cached_pattern.get("ia") is not None
+        and cached_pattern.get("ja") is not None
+    ):
+        prev_ia = cached_pattern["ia"]
+        prev_ja = cached_pattern["ja"]
+        # 有界单调超集并集：保留既往出现过的上三角耦合位（增量受 2x 上限保护防膨胀），杜绝迎风往复翻转反复重做 phase=11
+        cur_upper_est = max(n_rows, (int(G_sym.nnz) + n_rows) // 2)
+        if int(prev_ja.size) <= 2 * cur_upper_est:
+            prev_u = SP_CSR_MATRIX(
+                (np.ones(int(prev_ja.size), dtype=np.float64), prev_ja, prev_ia),
+                shape=(n_rows, n_rows),
+                copy=False,
+            )
+            G_sym = (G_sym + prev_u).tocsr()
     if not G_sym.has_sorted_indices:
         G_sym.sort_indices()
     ia, ja, _a_sym, upper_mask, sup_keys = _upper_csr_from_symmetric_csr(G_sym)
@@ -748,6 +826,14 @@ def build_upper_csr_from_aat(
             transpose_map=t_map,
         )
     if a_val is None:
+        if G_csr is None:
+            G_csr = A_csc_use.tocsr() @ A_csc_use.T
+            if getattr(G_csr, "format", None) != "csr":
+                G_csr = G_csr.tocsr()
+            if beta > 0.0:
+                G_csr = (G_csr + SP_EYE(n_rows, format="csr", dtype=np.float64) * beta).tocsr()
+            if not G_csr.has_sorted_indices:
+                G_csr.sort_indices()
         # 纯 Python 回退：将 G_csr 上三角精确映射回严格符号超集 sup_keys
         row_nnz = np.diff(G_csr.indptr)
         row_idx = np.repeat(np.arange(n_rows, dtype=G_csr.indices.dtype), row_nnz)
