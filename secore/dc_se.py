@@ -162,6 +162,7 @@ from secore.se_math import (
     filter_robust_state_gross_candidates,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
+    select_tight_equality_rows,
     solve_box_pinned_normal_equations,
     solve_woodbury_after_row_removal,
     sparse_structural_rank,
@@ -6192,8 +6193,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 and prev_step_accepted
                 and (
                     (
-                        prev_max_correction < (5e-2 if self.n_state >= 5000 else 5e-3)
-                        and last_factor_x_disp < (0.15 if self.n_state >= 5000 else 0.08)
+                        prev_max_correction < scale_profile.frozen_newton_dc_max_dx
+                        and last_factor_x_disp < scale_profile.frozen_newton_dc_max_disp
                         and frozen_steps < scale_profile.frozen_max_steps
                     )
                     or local_warm_frozen
@@ -6230,9 +6231,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 and factor_is_current_weights
                 and (
                     (
-                        prev_max_correction < (5e-2 if self.n_state >= 5000 else 1e-2)
-                        and last_factor_x_disp < (0.15 if self.n_state >= 5000 else 0.08)
-                        and frozen_steps < (4 if self.n_state >= 5000 else 3)
+                        prev_max_correction < scale_profile.frozen_newton_dc_mid_dx
+                        and last_factor_x_disp < scale_profile.frozen_newton_dc_max_disp
+                        and frozen_steps < scale_profile.frozen_newton_max_steps
                     )
                     or local_warm_frozen
                 )
@@ -7510,12 +7511,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return cur_res
         dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
         val_arr = np.asarray(tbl.valid, dtype=bool)
-        eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr & (weight_vec > 0.0))
-        if self.n_state >= 10000 and eq_rows.size > 0:
-            # 超大规模电网高权紧零注入行 (>1e4) 与低权软平衡行混排时优先聚焦紧零注入流形
-            tight_eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr & (weight_vec > 1.0e4))
-            if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
-                eq_rows = tight_eq_rows
+        eq_rows = select_tight_equality_rows(
+            (dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr,
+            weight_vec,
+            min_hard_weight=1.0e4,
+        )
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -7861,8 +7861,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )
-        _dc_init_cap = 28 if self.n_state >= 8000 else 36
-        init_dc_iter_cap = _dc_init_cap if (self.n_state >= 200 and max_remove > 0 and _dc_init_cap < int(self.max_iter)) else None
+        init_dc_profile = SEScaleProfile.for_problem(self.n_state, n_base, multi_solve=(max_remove > 0))
+        init_dc_iter_cap = (
+            init_dc_profile.resolve_iter_cap(init_dc_profile.bdr_init_iter_cap, int(self.max_iter))
+            if max_remove > 0
+            else None
+        )
         result = self.estimate(
             base_plan_tables,
             x0=x0,
@@ -8991,8 +8995,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             else:
                                 wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
                             mid_dc_iter_cap = (
-                                min(int(self.max_iter), 10)
-                                if (round_idx <= 8 and self.n_state >= 5000 and (len(valid_cands) - len(batch_rows)) >= 32)
+                                rm_profile.resolve_iter_cap(rm_profile.bdr_mid_burst_iter_cap, int(self.max_iter))
+                                if (round_idx <= 8 and rm_profile.bdr_skip_mid_alm and (len(valid_cands) - len(batch_rows)) >= 32)
                                 else None
                             )
                             trial_result = self.estimate(

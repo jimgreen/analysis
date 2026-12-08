@@ -293,8 +293,9 @@ def test_source_guards_tiny_me_and_ac_alm_and_huber_handoff():
     assert "ls_backtracked = bool(_attempt > 0)" in h_est_src
     assert "has_tbal_causal" in h_est_src
 
-    # 4. ACStateEstimator 终轮流形投影专注闭合高权紧零注入，且 _finalize_masked_result 主动校验残差
+    # 4. ACStateEstimator 终轮流形投影专注闭合高权紧零注入（全尺度无 n_state 门控），且 _finalize_masked_result 主动校验残差
     ac_proj_src = inspect.getsource(ACStateEstimator._apply_ac_terminal_projection)
-    assert "tight_eq_rows" in ac_proj_src
+    assert "select_tight_equality_rows(" in ac_proj_src
+    assert "self.n_state >= 10000" not in ac_proj_src
     ac_bdr_src = inspect.getsource(ACStateEstimator._estimate_with_bad_data_removal_impl)
     assert "t_zi_err > 5.0e-5" in ac_bdr_src

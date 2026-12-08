@@ -370,3 +370,27 @@ def test_round4_multi_energy_local_degenerate_pf_regularization() -> None:
     assert se.estimate_result.iterations <= 60
     assert se.estimate_result.objective < 1.0
     assert se.estimate_result.max_correction < 5.0e-3
+
+
+def test_scale_invariant_tight_equality_and_profile_consolidation() -> None:
+    """验证全尺度一致的硬守恒流形筛选与 SEScaleProfile 统一性能调度（零规模语义分叉）。"""
+    from secore.se_math import SEScaleProfile, select_tight_equality_rows
+
+    # 1. 混排 DC(1e8) / AC(1e4) / 显式负荷平衡(50) 与极弱软平衡(1.0) 时，无论状态规模均仅剥离极弱软平衡行
+    eq_mask = np.array([True, True, True, True, False], dtype=bool)
+    w_mixed = np.array([1.0e8, 1.0e4, 50.0, 1.0, 1.0e5], dtype=np.float64)
+    rows_mixed = select_tight_equality_rows(eq_mask, w_mixed, min_hard_weight=10.0, soft_gap_ratio=1.0e3)
+    assert rows_mixed.tolist() == [0, 1, 2]
+
+    # 2. 全为真实守恒行（无极弱软平衡混排）时全部保留，不误切任何平衡约束
+    w_all_real = np.array([1.11e5, 5.0e4, 50.0, 50.0, 0.0], dtype=np.float64)
+    rows_all = select_tight_equality_rows(eq_mask, w_all_real, min_hard_weight=10.0, soft_gap_ratio=1.0e3)
+    assert rows_all.tolist() == [0, 1, 2, 3]
+
+    # 3. 统一 SEScaleProfile 调度参数与 resolve_iter_cap 边界行为
+    p_small = SEScaleProfile.for_problem(120, 400, 1200, multi_solve=True)
+    p_large = SEScaleProfile.for_problem(12000, 50000, 180000, multi_solve=True)
+    assert p_small.resolve_iter_cap(p_small.bdr_init_iter_cap, 200) == 32
+    assert p_small.resolve_iter_cap(p_small.bdr_init_iter_cap, 20) is None
+    assert p_large.bdr_skip_mid_alm is True and p_small.bdr_skip_mid_alm is False
+    assert p_large.frozen_newton_max_dx >= p_small.frozen_newton_max_dx

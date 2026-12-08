@@ -151,7 +151,8 @@ def test_hybrid_se_terminal_exact_decoupled_and_huber_fallback_present():
     assert "in_hyb_coarse_phase = bool(eff_bdr_coarse_stop or coarse_lb_sq is not None)" in est_src
 
     proj_src = inspect.getsource(HybridStateEstimator._apply_hybrid_terminal_projection)
-    assert "eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 0.0))" in proj_src
+    assert "select_tight_equality_rows(" in proj_src
+    assert "self.n_state >= 10000" not in proj_src
     assert "tol_eq=1.0e-6" in proj_src
 
     bdr_src = inspect.getsource(HybridStateEstimator._estimate_hybrid_with_bad_data_removal_impl)

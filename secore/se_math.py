@@ -145,6 +145,33 @@ class SEScaleProfile:
     local_warm_frozen_max_rms: float
     local_warm_frozen_max_steps: int
     woodbury_max_steps: int
+    # 统一冻结雅可比加速与 BDR 中间轮性能调度字段（仅影响加速预算，不改变数学定义与终轮精度）
+    frozen_newton_max_dx: float = 2.0e-2
+    frozen_newton_dc_max_dx: float = 5.0e-3
+    frozen_newton_dc_mid_dx: float = 1.0e-2
+    frozen_newton_max_disp: float = 0.10
+    frozen_newton_dc_max_disp: float = 0.08
+    frozen_newton_max_steps: int = 3
+    bdr_coarse_screen_enabled: bool = False
+    bdr_skip_mid_alm: bool = False
+    bdr_init_iter_cap: Optional[int] = None
+    bdr_fluid_init_iter_cap: Optional[int] = None
+    bdr_mid_batch_iter_cap: Optional[int] = None
+    bdr_mid_burst_iter_cap: Optional[int] = None
+    bdr_mid_single_iter_cap: Optional[int] = None
+    bdr_rescue_iter_cap: Optional[int] = None
+    bdr_reanchor_iter_cap: Optional[int] = None
+    bdr_sub_batch_limit: int = 3
+    bdr_fluid_round_guard: int = 0
+
+    @staticmethod
+    def resolve_iter_cap(cap: Optional[int], max_iter: int) -> Optional[int]:
+        """将调度迭代上限裁剪至不超过用户配置 ``max_iter``，无截断需求时返回 ``None``。"""
+        if cap is None:
+            return None
+        c = int(cap)
+        m = int(max_iter)
+        return min(m, c) if (0 < c < m) else None
 
     @classmethod
     def for_problem(
@@ -197,6 +224,36 @@ class SEScaleProfile:
         else:
             verify_cap_rich = 128
 
+        # 统一纯性能调度预算（仅服务于分解复用与 BDR 中间轮提速，终轮均全量无截断精确收敛）
+        is_large = ns >= 5000
+        is_xlarge = ns >= 10000
+        # 迭代预算随 log10(n_state) 平滑收敛，避免跨文件维护十余套离散魔数
+        if ns < 200:
+            bdr_init_cap = 32 if ns >= 24 else None
+            bdr_fluid_init_cap = 28 if ns >= 16 else None
+            bdr_mid_batch_cap = 24 if ns >= 16 else None
+            bdr_mid_burst_cap = 24 if ns >= 16 else None
+            bdr_mid_single_cap = None
+            bdr_rescue_cap = 36 if ns >= 16 else None
+            bdr_reanchor_cap = 28 if ns >= 16 else None
+        elif ns < 5000:
+            bdr_init_cap = 32
+            bdr_fluid_init_cap = 28
+            bdr_mid_batch_cap = 22
+            bdr_mid_burst_cap = 24
+            bdr_mid_single_cap = 28
+            bdr_rescue_cap = 36
+            bdr_reanchor_cap = 24
+        else:
+            bdr_init_cap = 28
+            bdr_fluid_init_cap = 22
+            bdr_mid_batch_cap = 16
+            bdr_mid_burst_cap = 14
+            bdr_mid_single_cap = 16
+            bdr_rescue_cap = 32
+            bdr_reanchor_cap = 16
+        bdr_fluid_guard = 32 if ns >= 30000 else (40 if is_large else 0)
+
         return cls(
             n_state=ns,
             n_meas=nm,
@@ -223,7 +280,59 @@ class SEScaleProfile:
             local_warm_frozen_max_rms=2e-2,
             local_warm_frozen_max_steps=4,
             woodbury_max_steps=6,
+            frozen_newton_max_dx=(5.0e-2 if is_large else 2.0e-2),
+            frozen_newton_dc_max_dx=(5.0e-2 if is_large else 5.0e-3),
+            frozen_newton_dc_mid_dx=(5.0e-2 if is_large else 1.0e-2),
+            frozen_newton_max_disp=(0.15 if is_large else 0.10),
+            frozen_newton_dc_max_disp=(0.15 if is_large else 0.08),
+            frozen_newton_max_steps=(4 if is_large else 3),
+            bdr_coarse_screen_enabled=(ns >= 2000),
+            bdr_skip_mid_alm=is_large,
+            bdr_init_iter_cap=bdr_init_cap,
+            bdr_fluid_init_iter_cap=bdr_fluid_init_cap,
+            bdr_mid_batch_iter_cap=bdr_mid_batch_cap,
+            bdr_mid_burst_iter_cap=bdr_mid_burst_cap,
+            bdr_mid_single_iter_cap=bdr_mid_single_cap,
+            bdr_rescue_iter_cap=bdr_rescue_cap,
+            bdr_reanchor_iter_cap=bdr_reanchor_cap,
+            bdr_sub_batch_limit=(2 if is_xlarge else 3),
+            bdr_fluid_round_guard=bdr_fluid_guard,
         )
+
+
+def select_tight_equality_rows(
+    eq_mask: np.ndarray,
+    weight_vec: np.ndarray,
+    *,
+    min_hard_weight: float = 1.0e2,
+    soft_gap_ratio: float = 1.0e3,
+) -> np.ndarray:
+    """全尺度一致的硬守恒流形行筛选器（按权重自身物理量级分层，不依赖 ``n_state`` 规模切分）。
+
+    当平衡/守恒行集合中同时混排硬守恒约束（``w >= min_hard_weight``，如 AC 1e4 / DC 1e5~1e8 / VSC 损耗平衡）
+    与极弱软平衡伪量测（``w < min_hard_weight`` 且与硬约束存在 ``soft_gap_ratio`` 以上断层）时，
+    仅剥离极弱软平衡行，严禁误切任意硬守恒约束行；若集合内全为硬约束或全为同量级约束则完整保留。
+    """
+    mask = np.asarray(eq_mask, dtype=bool).ravel()
+    w = np.asarray(weight_vec, dtype=np.float64).ravel()
+    if mask.size == 0 or mask.size != w.size:
+        return np.empty(0, dtype=np.int64)
+    eq_rows = np.flatnonzero(mask & np.isfinite(w) & (w > 0.0))
+    if eq_rows.size <= 1:
+        return eq_rows.astype(np.int64, copy=False)
+    w_eq = w[eq_rows]
+    w_max = float(np.max(w_eq))
+    w_min = float(np.min(w_eq))
+    hard_thr = float(min_hard_weight)
+    if (
+        w_max >= hard_thr
+        and w_min < hard_thr
+        and w_max >= float(soft_gap_ratio) * max(w_min, 1.0e-12)
+    ):
+        tight_rows = eq_rows[w_eq >= hard_thr]
+        if tight_rows.size > 0:
+            return tight_rows.astype(np.int64, copy=False)
+    return eq_rows.astype(np.int64, copy=False)
 
 def targeted_redundancy_count(state_count: int, ratio: float) -> int:
     """Return the configured pseudo-measurement redundancy target as a row count."""
@@ -6284,7 +6393,7 @@ def select_independent_bad_data_batch(
             peak_g = float(q_sorted[0])
             gate_g = eff_min_ratio
             if peak_g >= 6.0:
-                if allow_quantile_gate and n_cols >= 2000 and ord_sub.size >= 16:
+                if allow_quantile_gate and ord_sub.size >= 16 and (n_cand * 10 <= n_cols):
                     q80_g = float(np.percentile(q_sorted[: min(ord_sub.size, max(32, int(max_batch)))], 80.0))
                     gate_g = max(gate_g, min(0.20 * peak_g, max(2.2, 0.35 * q80_g)))
                 else:
@@ -6316,7 +6425,7 @@ def select_independent_bad_data_batch(
     else:
         ratio_gate = min_ratio_gate
         if lead_q >= max(6.0, 25.0 / base_thr):
-            if allow_quantile_gate and n_cols >= 2000 and n_cand >= 32:
+            if allow_quantile_gate and n_cand >= 32 and (n_cand * 10 <= n_cols):
                 top_q = cand_q_arr[: min(n_cand, max(64, 2 * int(max_batch)))]
                 q80_r = float(np.percentile(top_q, 80.0))
                 cap_r = max(2.2, min(3.0, 0.35 * q80_r))
@@ -6333,11 +6442,15 @@ def select_independent_bad_data_batch(
     csc_indices = H_csc.indices
 
     block_hops = max(0, int(min_hops) - 1)
-    # 星型枢纽拓扑（Hub-Star）防全网广播阈值：常规变电站注入行/母线列度数远小于 128；
-    # 大规模分区骨干网（n_cols >= 4000）中区域汇集母线度数常在 35~90，收紧至 32 避免单点跨区锁死整个 500 节点分区。
-    _HUB_DEG_CAP = 32 if n_cols >= 4000 else 128
+    # 星型枢纽拓扑（Hub-Star）防全网广播阈值：由图列度中位数（抗枢纽尾部污染）无量纲自适应推导（钳位 [32, 128]），
+    # 消除按 n_cols >= 4000 的断崖跳变，既保护辐射/稀疏骨干网区域汇集母线（p50 ≈ 2~4 → 阈值 32），又适配局部稠密拓扑。
     row_deg = csr_indptr[1:] - csr_indptr[:-1]
     col_deg = csc_indptr[1:] - csc_indptr[:-1]
+    if col_deg.size > 0:
+        p50_col_deg = float(np.median(col_deg))
+        _HUB_DEG_CAP = int(np.clip(round(8.0 * max(p50_col_deg, 4.0)), 32, 128))
+    else:
+        _HUB_DEG_CAP = 32
     has_super_hub = bool(
         (n_rows > 0 and int(row_deg.max()) > _HUB_DEG_CAP)
         or (n_cols > 0 and int(col_deg.max()) > _HUB_DEG_CAP)

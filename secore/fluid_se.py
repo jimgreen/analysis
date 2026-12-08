@@ -6951,7 +6951,7 @@ class FluidStateEstimator:
                     (
                         rel_correction < max(2e-5, 20.0 * self.tol)
                         and kkt_inf <= max(3e-4, 300.0 * self.tol)
-                        and (pred_drop <= max(1e-8, 1e-6 * (abs(objective) + 1.0)) or self.state_count >= 5000)
+                        and pred_drop <= max(1e-8, 1e-6 * (abs(objective) + 1.0), float(self.STATIONARITY_CERT_CHI2))
                     )
                     or (
                         not zi_softened
@@ -8740,10 +8740,10 @@ class FluidStateEstimator:
             blocked_rows_set = set()
             orig_status_by_row: Dict[int, int] = {}
 
-            _f_init_lim = 22 if self.state_count >= 5000 else 28
+            fluid_scale_profile = SEScaleProfile.for_problem(self.state_count, n_meas, multi_solve=(total_cap > 0))
             init_f_cap = (
-                min(int(self.max_iter), _f_init_lim)
-                if (self.state_count >= 16 and total_cap > 0 and _f_init_lim < int(self.max_iter))
+                fluid_scale_profile.resolve_iter_cap(fluid_scale_profile.bdr_fluid_init_iter_cap, int(self.max_iter))
+                if total_cap > 0
                 else None
             )
             res = self.estimate(
@@ -8810,7 +8810,7 @@ class FluidStateEstimator:
                         wr_h_chk = np.sqrt(cur_weight[real_h_chk]) * np.abs(res.residual[real_h_chk])
                         if float(np.median(wr_h_chk)) > 8.0 or float(np.percentile(wr_h_chk, 85)) > 35.0:
                             need_huber_init = True
-            if need_huber_init and total_cap > 0 and self.state_count >= 64 and int(self.max_iter) >= 6:
+            if need_huber_init and total_cap > 0 and int(self.max_iter) >= 6:
                 hub_init_x = (
                     self.initial_state(flat_start=True)
                     if (not np.all(np.isfinite(res.x)))
@@ -8857,13 +8857,12 @@ class FluidStateEstimator:
             consecutive_rejected_rounds = 0
             unlocked_full_solve = False
             fluid_round_idx = 0
-            fluid_scale_profile = SEScaleProfile.for_problem(self.state_count, n_meas, multi_solve=True)
             fluid_fast_screen_used = False
             fluid_need_final_full_verify = False
             inc_state_f: Dict[str, Any] = {"ctx": None}
-            # 弹性大网 BDR 安全护栏（由 SEScaleProfile 驱动，快速筛查降耗后较旧硬编码 26/34 更充裕）
+            # 弹性大网 BDR 安全护栏（统一由 SEScaleProfile 驱动）
             auto_large_fluid_round_cap = (
-                (32 if self.state_count >= 30000 else (40 if self.state_count >= 5000 else 0))
+                int(fluid_scale_profile.bdr_fluid_round_guard)
                 if (max_remove is None and self.params.max_remove is None)
                 else 0
             )
@@ -8895,10 +8894,9 @@ class FluidStateEstimator:
                 w_re = cur_weight.copy()
                 for rc_i, nw_i in re_pairs:
                     w_re[rc_i] = nw_i
-                re_cap = (
-                    min(int(self.max_iter), 24 if self.state_count >= 500 else 28)
-                    if (self.state_count >= 16 and 28 < int(self.max_iter))
-                    else None
+                re_cap = fluid_scale_profile.resolve_iter_cap(
+                    fluid_scale_profile.bdr_reanchor_iter_cap,
+                    int(self.max_iter),
                 )
                 snap_re_f = self.snapshot_runtime_state()
                 re_res = self.estimate(
@@ -8910,7 +8908,10 @@ class FluidStateEstimator:
                     _skip_terminal_alm=True,
                     _allow_bdr_inexact_stop=True,
                 )
-                if (not re_res.converged and not bool(getattr(re_res, "_iter_capped", False))) and self.state_count < 5000:
+                if (not re_res.converged and not bool(getattr(re_res, "_iter_capped", False))) and (
+                    not np.isfinite(re_res.objective)
+                    or (np.isfinite(res.objective) and re_res.objective >= res.objective)
+                ):
                     re_flat = self.estimate(
                         x0=self.initial_state(flat_start=True),
                         observability=obs,
@@ -9321,7 +9322,7 @@ class FluidStateEstimator:
                         if len(reanchored_crit_rows_set) < 6 and _try_feasibility_certificate():
                             continue
                         break
-                if (not res.converged) and fluid_round_idx >= 12 and self.state_count >= 10000:
+                if (not res.converged) and fluid_round_idx >= 12:
                     strong_f_idx = [k for k, rq in enumerate(cand_f_ratios) if rq >= 1.35]
                     if not strong_f_idx:
                         break
@@ -9344,7 +9345,7 @@ class FluidStateEstimator:
                     if auto_burst_f
                     else (ext_round_cap if extreme_only else round_cap)
                 )
-                if auto_burst_f and self.state_count >= 10000 and len(cand_rows) >= 64:
+                if auto_burst_f and len(cand_rows) >= 64:
                     eff_round = max(eff_round, min(256, len(cand_rows) // 3))
                 remaining = eff_total - len(removed_items)
                 batch_limit = min(eff_round, remaining)
@@ -9544,17 +9545,16 @@ class FluidStateEstimator:
                     hint_damp = 0.0 if warm_f_san else float(getattr(res, "_final_lm_damping", 0.0))
                     rem_f_cands = len(cand_rows) - len(trial_rows)
                     mid_batch_cap = (
-                        min(int(self.max_iter), 16 if self.state_count >= 5000 else 24)
+                        fluid_scale_profile.resolve_iter_cap(fluid_scale_profile.bdr_mid_batch_iter_cap, int(self.max_iter))
                         if (
-                            (fluid_round_idx <= 8 and self.state_count >= 5000 and rem_f_cands >= 32)
+                            (fluid_round_idx <= 8 and fluid_scale_profile.bdr_skip_mid_alm and rem_f_cands >= 32)
                             or (
                                 fluid_round_idx <= 24
-                                and self.state_count >= 16
                                 and rem_f_cands >= 6
                                 and cand_norms[0] >= max(6.0, 1.5 * float(threshold_value))
                             )
                         )
-                        else (36 if (self.state_count >= 16 and 36 < int(self.max_iter)) else None)
+                        else fluid_scale_profile.resolve_iter_cap(fluid_scale_profile.bdr_rescue_iter_cap, int(self.max_iter))
                     )
                     trial_res = self.estimate(
                         x0=warm_f_x0,
@@ -9566,10 +9566,9 @@ class FluidStateEstimator:
                         _allow_bdr_inexact_stop=True,
                     )
                     trial_iter_capped = bool(getattr(trial_res, "_iter_capped", False))
-                    # 小中规模或热启动目标恶化时才以平启动重试，避免大尺度管网每轮批删双倍全量分解
+                    # 仅在热启动目标恶化/非有限或最后清零冲刺时追加平启动重试（全尺度一致，避免每轮无谓双倍分解）
                     need_flat_retry = (not trial_res.converged and not trial_iter_capped) and (
-                        self.state_count < 2000
-                        or not np.isfinite(trial_res.objective)
+                        not np.isfinite(trial_res.objective)
                         or (np.isfinite(res.objective) and trial_res.objective >= res.objective)
                         or (len(cand_rows) <= len(trial_rows))
                     )
@@ -9834,11 +9833,7 @@ class FluidStateEstimator:
 
                 if not final_f_res.converged:
                     final_f_res = _try_fluid_secant_convexification(final_f_res)
-                if not final_f_res.converged and (
-                    self.state_count < 5000
-                    or final_f_res.x is None
-                    or not np.all(np.isfinite(final_f_res.x))
-                ):
+                if not final_f_res.converged:
                     flat_f_res = self.estimate(
                         x0=self.initial_state(flat_start=True),
                         observability=obs,

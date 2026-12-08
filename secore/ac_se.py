@@ -193,6 +193,7 @@ from secore.se_math import (
     filter_robust_state_gross_candidates,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
+    select_tight_equality_rows,
     solve_box_pinned_normal_equations,
     solve_woodbury_after_row_removal,
     sparse_structural_rank,
@@ -11263,9 +11264,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 and factor_is_current_weights
                 and (
                     (
-                        prev_max_correction < (5e-2 if self.n_state >= 5000 else 2e-2)
-                        and last_factor_x_disp < (0.15 if self.n_state >= 5000 else 0.10)
-                        and frozen_steps < (4 if self.n_state >= 5000 else 3)
+                        prev_max_correction < scale_profile.frozen_newton_max_dx
+                        and last_factor_x_disp < scale_profile.frozen_newton_max_disp
+                        and frozen_steps < scale_profile.frozen_newton_max_steps
                     )
                     or local_warm_frozen
                 )
@@ -11706,7 +11707,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             # Backtracking keeps the weighted objective non-increasing on difficult cases.
             max_ls_trials = 1 if (used_frozen_step and not used_woodbury_step) else 20
             so2_gp_tried_ls = 0
-            so2_gp_budget = 1 if int(self.n_state) >= 8000 else 2
+            so2_gp_budget = 2
             for _ls_i in range(max_ls_trials):
                 candidate = x + step_scale * dx
                 cand_wrapped = _wrap_ac_angles_s1(candidate)
@@ -12757,25 +12758,44 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     else:
                         noise_floor_streak = 0
                 elif (
-                    self.n_state >= 10000
-                    and iteration >= 32
+                    iteration >= 32
                     and rel_obj_chg <= 5.0e-6
                     and va_prev_rms_correction <= 3.0e-4
                     and va_max_correction <= 3.0e-3
                     and zi_nf_ok
                     and not _state_out_of_bounds(x)
                 ):
-                    noise_floor_streak += 1
-                    if noise_floor_streak >= 5:
-                        converged = True
-                        final_quantities_current = bool(
-                            factor_is_current_weights
-                            and use_aat_normal_solver
-                            and aat_solver is not None
-                            and aat_solver.last_cholmod_factor is not None
-                            and last_factor_x_disp <= 5e-2
+                    # 全尺度一致的噪声基底收敛核验：必须同时通过投影 KKT 一阶最优性校验
+                    nf_kkt_ok = False
+                    if rhs is not None and rhs.size == x.size and H is not None and issparse(H):
+                        dg_nf_ac = (
+                            aat_solver.unregularized_diagonal()
+                            if (normal_operand is not None and aat_solver is not None)
+                            else None
                         )
-                        break
+                        if dg_nf_ac is None:
+                            dg_nf_ac = np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
+                        if dg_nf_ac.size == rhs.size:
+                            va_end_nf = min(int(self.base_switch_re), int(rhs.size))
+                            core_nf = np.arange(va_end_nf, dtype=np.intp) if va_end_nf > 0 else None
+                            va_kkt_nf, _all_kkt_nf = projected_box_kkt_residual(
+                                x, rhs, dg_nf_ac, v_cols_box, self._effective_voltage_min(), float(self.voltage_max), core_cols=core_nf
+                            )
+                            nf_kkt_ok = bool(va_kkt_nf <= max(2e-4, 200.0 * self.tol))
+                    if nf_kkt_ok:
+                        noise_floor_streak += 1
+                        if noise_floor_streak >= 5:
+                            converged = True
+                            final_quantities_current = bool(
+                                factor_is_current_weights
+                                and use_aat_normal_solver
+                                and aat_solver is not None
+                                and aat_solver.last_cholmod_factor is not None
+                                and last_factor_x_disp <= 5e-2
+                            )
+                            break
+                    else:
+                        noise_floor_streak = 0
                 else:
                     noise_floor_streak = 0
                     ref_lc_ac = obj_window_ac[-11] if len(obj_window_ac) >= 11 else obj_window_ac[0]
@@ -12827,6 +12847,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             curv_stall_streak = 0
                         ref_obj_w = obj_window_ac[-11] if len(obj_window_ac) >= 11 else obj_window_ac[0]
                         win_rel_drop = abs(ref_obj_w - float(objective)) / max(abs(ref_obj_w), 1.0)
+                        _sec_cmin = _ac_secant_stage_min_iter()
+                        if _sec_cmin is not None and max(va_max_correction, max_correction) >= 0.10:
+                            # 步长仍剧烈变动（>=0.10）、尚未稳定落入下一同伦阶梯收敛盆地时，保持 32 步完整镇定窗口（全尺度不变）
+                            _sec_cmin = None
                         if check_residual_curvature_damping_stall(
                             iteration,
                             max(va_max_correction, max_correction),
@@ -12843,7 +12867,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             snr_gate=7.0,
                             min_outlier_u=11.0,
                             already_convexified_stage=(int(_allow_curvature_stall_handoff) >= 2),
-                            convexified_min_iter=_ac_secant_stage_min_iter(),
+                            convexified_min_iter=_sec_cmin,
                         ):
                             curv_stall_exited = True
                             break
@@ -12920,7 +12944,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 else:
                     ac_inexact_bdr_streak = 0
 
-        if not converged and flat_restart_enabled and not (self.n_state >= 10000 and iteration >= 18):
+        if not converged and flat_restart_enabled and _max_iter_cap is None:
             restart_result = self.estimate(
                 measurements,
                 x0=self._file_state(),
@@ -12961,11 +12985,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if ac_tbl_alm is not None and int(ac_tbl_alm.idx.size) == n_meas:
                 ac_dt_alm = np.asarray(ac_tbl_alm.device_type_code, dtype=np.int16)
                 ac_val_alm = np.asarray(ac_tbl_alm.valid, dtype=bool)
-                ac_alm_w_gate = 1.0e4 if (self.n_state >= 10000 and int(getattr(self, "n_load_power", 0)) == 0) else 0.0
-                ac_zi_rows = np.flatnonzero(
-                    (ac_dt_alm == DEVICE_TYPE_ACPowerBalance)
-                    & ac_val_alm
-                    & (weight > ac_alm_w_gate)
+                ac_zi_rows = select_tight_equality_rows(
+                    (ac_dt_alm == DEVICE_TYPE_ACPowerBalance) & ac_val_alm,
+                    weight,
+                    min_hard_weight=1.0e4,
                 )
                 if ac_zi_rows.size > 0:
                     best_ac_zi = float(np.max(np.abs(residual[ac_zi_rows])))
@@ -13004,7 +13027,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 valid_state_fn=lambda xv: not _state_out_of_bounds(xv),
                                 tol_eq=1.0e-5,
                                 gamma=1.0e3,
-                                max_outer=(3 if (self.n_state >= 10000 and not converged) else 4),
+                                max_outer=(3 if not converged else 4),
                                 max_inner=3,
                             )
                             if did_ap:
@@ -13296,13 +13319,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
             return cur_res
         dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
         val_arr = np.asarray(tbl.valid, dtype=bool)
-        ac_proj_w_gate = 1.0e4 if (self.n_state >= 10000 and int(getattr(self, "n_load_power", 0)) == 0) else 0.0
-        eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > ac_proj_w_gate))
-        if eq_rows.size > 0 and ac_proj_w_gate <= 0.0:
-            # 若存在高权紧零注入行 (>1e4) 与低权普通功率平衡行混排，优先专注闭合紧零注入流形，避免低权平衡行稀释拉格朗日乘子更新
-            tight_eq_rows = np.flatnonzero((dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr & (weight_vec > 1.0e4))
-            if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
-                eq_rows = tight_eq_rows
+        eq_rows = select_tight_equality_rows(
+            (dt_arr == DEVICE_TYPE_ACPowerBalance) & val_arr,
+            weight_vec,
+            min_hard_weight=1.0e4,
+        )
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -13658,16 +13679,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
             )
             else None
         )
-        # 对超大规模网络（n_state >= 2000）在首轮启用粗估早停：前期存在大批显性大残差点且主体已稳定时
-        # 提前切入批量删坏，避免首轮注定被废弃的尾部磨步拖垮总耗时
-        coarse_thr = float(threshold) if (self.n_state >= 2000 and max_remove > 0) else None
+        init_profile = SEScaleProfile.for_problem(self.n_state, n_base, multi_solve=(max_remove > 0))
+        coarse_thr = float(threshold) if (init_profile.bdr_coarse_screen_enabled and max_remove > 0) else None
         init_aat_solver = (
             CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )
-        _ac_init_cap = 28 if self.n_state >= 8000 else 32
-        init_iter_cap = _ac_init_cap if (self.n_state >= 24 and max_remove > 0 and _ac_init_cap < int(self.max_iter)) else None
+        init_iter_cap = (
+            init_profile.resolve_iter_cap(init_profile.bdr_init_iter_cap, int(self.max_iter))
+            if max_remove > 0
+            else None
+        )
         result = self.estimate(
             base_plan_tables,
             x0=x0,
@@ -13678,15 +13701,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             _skip_terminal_alm=(max_remove > 0),
             _max_iter_cap=init_iter_cap,
         )
-        # 严重污染热启动（flat_start=False）首轮未收敛时，立即在原始全量测集上试探 1 次平启动，
-        # 避免陷入错误局部盆地后在 BDR 中耗尽配额误删健康量测
+        # 严重污染热启动（flat_start=False）首轮未收敛时，若当前尚无大批已显影的强坏数据，
+        # 立即在原始全量测集上试探 1 次平启动，避免陷入错误局部盆地后在 BDR 中耗尽配额误删健康量测
         if (
             (not self.flat_start)
             and (not result.converged)
             and (not bool(getattr(result, "_coarse_stopped", False)))
             and not (
-                self.n_state >= 5000
-                and max_remove > 0
+                max_remove > 0
                 and result.residual is not None
                 and int(np.count_nonzero((~base_is_pseudo) & (base_weights * (result.residual * result.residual) > 100.0))) >= 20
             )
@@ -13709,7 +13731,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 x0 = x_flat_init.copy()
         huber_warmup_items: Optional[List[BadDataItem]] = None
         ac_severe_init_state = False
-        if (not result.converged) and self.n_state >= 8000 and result.x is not None and result.x.size == x0.size:
+        if (not result.converged) and result.x is not None and result.x.size == x0.size:
             ac_x0_already_flat = bool(self.flat_start) or np.allclose(
                 x0, self.initial_state(flat=True), atol=1e-12, rtol=0.0
             )
@@ -14474,7 +14496,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             """单次贴边自救会话：最多连续推进 2~3 个子步直至收敛或全网无贴边，并刷新安全锚定初值 x0。"""
             nonlocal x0
             any_progressed = False
-            sub_lim = 2 if self.n_state >= 10000 else 3
+            sub_lim = rm_profile.bdr_sub_batch_limit
             for _sub in range(sub_lim):
                 if not _try_boundary_node_rescue_once():
                     break
@@ -14527,8 +14549,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
                 _hint_lm_damping=0.0,
-                _skip_terminal_alm=(self.n_state >= 5000),
-                _max_iter_cap=(30 if (self.n_state >= 200 and 30 < int(self.max_iter)) else None),
+                _skip_terminal_alm=rm_profile.bdr_skip_mid_alm,
+                _max_iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
@@ -14565,8 +14587,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _skip_terminal_alm=(self.n_state >= 5000),
-                _max_iter_cap=(36 if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                _skip_terminal_alm=rm_profile.bdr_skip_mid_alm,
+                _max_iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
@@ -14664,7 +14686,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if _try_flat_start_fallback():
                     continue
                 break
-            if self.n_state >= 10000 and round_idx >= 20 and micro_stall_streak >= 4:
+            if round_idx >= 20 and micro_stall_streak >= 4:
                 break
             if (
                 (not result.converged)
@@ -14679,14 +14701,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 continue
             if (
                 (not result.converged)
-                and (
-                    (
-                        (not bool(getattr(result, "_coarse_stopped", False)))
-                        and (not bool(getattr(result, "_iter_capped", False)))
-                        and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
-                    )
-                    or (self.n_state >= 5000 and round_idx >= 24)
-                )
+                and (not bool(getattr(result, "_coarse_stopped", False)))
+                and (not bool(getattr(result, "_iter_capped", False)))
+                and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
             ):
                 if rescue_rounds < 6 and _try_boundary_node_rescue():
                     rescue_rounds += 1
@@ -14736,7 +14753,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)) and last_ext_exact_checked_len != len(removed):
                     last_ext_exact_checked_len = len(removed)
                     _ensure_exact_result(
-                        iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                        iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                         allow_handoff=True,
                         skip_alm=True,
                     )
@@ -14847,7 +14864,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     ):
                         last_ext_exact_checked_len = len(removed)
                         _ensure_exact_result(
-                            iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                             allow_handoff=True,
                             skip_alm=True,
                         )
@@ -14892,7 +14909,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     ):
                         last_ext_exact_checked_len = len(removed)
                         if _ensure_exact_result(
-                            iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                             allow_handoff=True,
                             skip_alm=True,
                         ):
@@ -15201,17 +15218,19 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 else None
                             )
                             rem_ac_cands = len(valid_cands) - len(batch_rows)
-                            if self.n_state >= 5000 and rem_ac_cands >= 4:
-                                mid_ac_iter_cap = min(int(self.max_iter), 12 if round_idx <= 16 else 18)
+                            if rm_profile.bdr_skip_mid_alm and rem_ac_cands >= 4:
+                                mid_ac_iter_cap = rm_profile.resolve_iter_cap(
+                                    rm_profile.bdr_mid_burst_iter_cap if round_idx <= 16 else rm_profile.bdr_mid_batch_iter_cap,
+                                    int(self.max_iter),
+                                )
                             elif (
                                 round_idx <= 20
-                                and self.n_state >= 500
                                 and rem_ac_cands >= 8
                                 and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
                             ):
-                                mid_ac_iter_cap = min(int(self.max_iter), 22)
+                                mid_ac_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_mid_batch_iter_cap, int(self.max_iter))
                             else:
-                                mid_ac_iter_cap = min(int(self.max_iter), 28) if self.n_state >= 8000 else None
+                                mid_ac_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_init_iter_cap, int(self.max_iter)) if rm_profile.bdr_skip_mid_alm else None
                             trial_result = self.estimate(
                                 base_plan_tables,
                                 x0=trial_x0,
@@ -15295,7 +15314,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                     )
                                     else (unconverged_stall_rounds + 1)
                                 )
-                            if self.n_state >= 10000 and round_idx >= 16:
+                            if round_idx >= 16:
                                 lead_it_a = batch_items[0]
                                 rp_a0 = int(getattr(lead_it_a, "row_pos", -1))
                                 rt_a0 = (
@@ -15377,10 +15396,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
-                single_ac_iter_cap = (
-                    min(int(self.max_iter), 16 if self.n_state >= 5000 else 32)
-                    if (self.n_state >= 200 and (16 if self.n_state >= 5000 else 32) < int(self.max_iter))
-                    else None
+                single_ac_iter_cap = rm_profile.resolve_iter_cap(
+                    rm_profile.bdr_mid_single_iter_cap,
+                    int(self.max_iter),
                 )
                 trial_result = self.estimate(
                     base_plan_tables,
@@ -15449,7 +15467,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         )
                         else (unconverged_stall_rounds + 1)
                     )
-                if self.n_state >= 10000 and round_idx >= 16:
+                if round_idx >= 16:
                     rt_sa0 = (
                         float(cur_row_thr[remove_pos])
                         if (cur_row_thr is not None and 0 <= remove_pos < cur_row_thr.size)

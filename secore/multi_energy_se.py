@@ -4012,24 +4012,18 @@ class MultiEnergyEstimatorMixin:
                 n_raw_bp = int(np.count_nonzero(raw_bp_mask))
                 raw_scaled_step = float(np.max(np.abs(dx) / me_fixed_scale)) if dx.size else 0.0
                 is_mid_bdr_fast = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
-                # 大网仅在局部细化/阻尼受阻且贴边集规模可控时启用积极集约化重解，避免早期大步长迭代反复冷启动 PARDISO 符号分析
+                # 贴边集规模可控（<=5%）且处于局部细化/阻尼受阻阶段时启用积极集约化重解（全尺度一致，避免早期大步长无谓重解）
                 allow_bp_resolve = (
                     n_raw_bp > 0
                     and n_raw_bp < n_me_state
+                    and n_raw_bp <= max(64, int(0.05 * n_me_state))
                     and (
-                        n_me_state < 4000
-                        or (
-                            n_raw_bp <= max(64, int(0.05 * n_me_state))
-                            and (
-                                (not is_mid_bdr_fast and (raw_scaled_step < 0.5 or step_damping > 0.0 or backtrack_streak >= 1))
-                                or (is_mid_bdr_fast and (raw_scaled_step < 0.05 or backtrack_streak >= 2))
-                            )
-                        )
+                        (not is_mid_bdr_fast and (raw_scaled_step < 0.5 or step_damping > 0.0 or backtrack_streak >= 1))
+                        or (is_mid_bdr_fast and (raw_scaled_step < 0.05 or backtrack_streak >= 2))
                     )
                 )
                 if allow_bp_resolve:
-                    max_bp_passes = 1 if n_me_state >= 4000 else 2
-                    for _bp_pass in range(max_bp_passes):
+                    for _bp_pass in range(2):
                         new_bp = (~active_box_pin) & ((at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0)))
                         if not bool(np.any(new_bp)):
                             break
@@ -6964,7 +6958,6 @@ class MultiEnergyEstimatorMixin:
         if (
             need_me_huber
             and remove_limit > 0
-            and int(self.multi_energy_state_count) >= 64
             and int(self.max_iter) >= 6
         ):
             hub_me_x0, _ = _sanitize_me_warm_start(result.x, strict_voltage=True)
@@ -7111,12 +7104,15 @@ class MultiEnergyEstimatorMixin:
         cur_me_struct_rank: Optional[int] = None
         unlocked_me_full_solve = False
         me_round_idx = 0
+        me_scale_profile = SEScaleProfile.for_problem(
+            int(self.multi_energy_state_count), int(rows.size), multi_solve=True
+        )
         auto_large_me_round_cap = (
             64
             if (
                 max_remove is None
                 and self.params.max_remove is None
-                and int(self.multi_energy_state_count) >= 20000
+                and me_scale_profile.bdr_fluid_round_guard > 0
             )
             else 0
         )
@@ -7285,7 +7281,7 @@ class MultiEnergyEstimatorMixin:
                 else:
                     self._multi_energy_weight[gr] = nw
             x0_c, san_c = _guarded_me_warm_start(result.x, rows)
-            cap_c = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
+            cap_c = me_scale_profile.resolve_iter_cap(me_scale_profile.bdr_reanchor_iter_cap, int(self.max_iter))
             snap_cert_fl = _snapshot_me_fluid_states()
             res_c = self._estimate_multi_energy(
                 x0=x0_c,
@@ -7331,9 +7327,6 @@ class MultiEnergyEstimatorMixin:
 
         me_micro_stall_streak = 0
         me_capped_stall_streak = 0
-        me_scale_profile = SEScaleProfile.for_problem(
-            int(self.multi_energy_state_count), int(rows.size), multi_solve=True
-        )
         me_fast_screen_used = False
         me_need_final_full_verify = False
         me_global_row_thr = np.full(int(self.multi_energy_measurement_count), np.nan, dtype=np.float64)
@@ -7844,7 +7837,7 @@ class MultiEnergyEstimatorMixin:
                         reanchored_me_global_rows.add(gr_r)
                         self._multi_energy_weight[gr_r] = nw_r
                     warm_re_x0, warm_re_san = _guarded_me_warm_start(result.x, rows)
-                    re_me_cap = min(int(self.max_iter), 24 if int(self.multi_energy_state_count) < 5000 else 16)
+                    re_me_cap = me_scale_profile.resolve_iter_cap(me_scale_profile.bdr_reanchor_iter_cap, int(self.max_iter))
                     snap_re_fl = _snapshot_me_fluid_states()
                     re_me_res = self._estimate_multi_energy(
                         x0=warm_re_x0,
@@ -7920,16 +7913,15 @@ class MultiEnergyEstimatorMixin:
                         break
                 if (
                     (not result.converged)
-                    and int(self.multi_energy_state_count) >= 20000
                     and (
                         (me_round_idx >= 12 and me_micro_stall_streak >= 4)
                         or (bdr_unconv_guard_enabled() and me_round_idx >= 5 and me_capped_stall_streak >= 2)
                     )
                 ):
-                    # 超大规模多能网限步态连续 2 轮目标降幅 <0.5%（或后半程连续 4 轮 <0.8%）时熔断冗余空转，
-                    # 立即移交终轮无截断精算 + 终端 ALM 投影与割线凸化
+                    # 多能网限步态连续 2 轮目标降幅 <0.5%（或后半程连续 4 轮 <0.8%）时熔断冗余空转，
+                    # 立即移交终轮无截断精算 + 终端 ALM 投影与割线凸化（全尺度一致）
                     break
-                if (not result.converged) and me_round_idx >= 12 and int(self.multi_energy_state_count) >= 10000:
+                if (not result.converged) and me_round_idx >= 12:
                     strong_pairs = [(lp, rq) for lp, rq in zip(cand_locals, cand_eff_ratios) if rq >= 1.35]
                     if not strong_pairs:
                         break
@@ -8135,7 +8127,7 @@ class MultiEnergyEstimatorMixin:
                     drop_mask = np.ones(rows.size, dtype=bool)
                     drop_mask[trial_locals] = False
                     trial_rows = rows[drop_mask]
-                    if int(self.multi_energy_state_count) < 5000:
+                    if not me_scale_profile.bdr_skip_mid_alm:
                         trial_obs = self._multi_energy_observability_analysis(
                             result.x,
                             measurement_rows=trial_rows,
@@ -8201,17 +8193,16 @@ class MultiEnergyEstimatorMixin:
                     rem_me_cands = len(cand_locals) - len(trial_locals)
                     top_me_norm = float(normalized[cand_locals[0]]) if cand_locals else 0.0
                     mid_me_cap = (
-                        min(int(self.max_iter), 16 if int(self.multi_energy_state_count) >= 5000 else 24)
+                        me_scale_profile.resolve_iter_cap(me_scale_profile.bdr_mid_batch_iter_cap, int(self.max_iter))
                         if (
-                            ((not result.converged) and int(self.multi_energy_state_count) >= 50000)
-                            or (me_round_idx <= 8 and int(self.multi_energy_state_count) >= 5000 and rem_me_cands >= 32)
+                            ((not result.converged) and me_scale_profile.bdr_fluid_round_guard > 0 and me_scale_profile.bdr_fluid_round_guard <= 32)
+                            or (me_round_idx <= 8 and me_scale_profile.bdr_skip_mid_alm and rem_me_cands >= 32)
                             or (
-                                int(self.multi_energy_state_count) >= 500
-                                and rem_me_cands >= 8
+                                rem_me_cands >= 8
                                 and top_me_norm >= max(6.0, 1.5 * float(threshold))
                             )
                         )
-                        else (36 if 36 < int(self.max_iter) else None)
+                        else me_scale_profile.resolve_iter_cap(me_scale_profile.bdr_rescue_iter_cap, int(self.max_iter))
                     )
                     trial_res = self._estimate_multi_energy(
                         x0=warm_me_x0,
@@ -8225,10 +8216,9 @@ class MultiEnergyEstimatorMixin:
                         _allow_bdr_inexact_stop=True,
                     )
                     trial_me_capped = bool(getattr(trial_res, "_iter_capped", False))
-                    # 大尺度多能管网仅在热启动目标恶化或最后清零冲刺时才追加平启动重试，杜绝每轮双倍全量分解
+                    # 仅在热启动目标恶化/非有限或最后清零冲刺时追加平启动重试（全尺度一致，避免每轮无谓双倍分解）
                     need_me_flat = use_warm and (not trial_res.converged and not trial_me_capped) and (
-                        int(self.multi_energy_state_count) < 2000
-                        or not np.isfinite(trial_res.objective)
+                        not np.isfinite(trial_res.objective)
                         or (np.isfinite(result.objective) and trial_res.objective >= result.objective)
                         or (len(cand_locals) <= len(trial_locals))
                     )
@@ -8326,7 +8316,7 @@ class MultiEnergyEstimatorMixin:
                                 unconverged_streak = 0
                             else:
                                 unconverged_streak += 1
-                        if not result.converged and int(self.multi_energy_state_count) >= 20000:
+                        if not result.converged:
                             me_rel_drop = (
                                 (prev_obj_accepted - float(result.objective)) / max(abs(prev_obj_accepted), 1.0)
                                 if (np.isfinite(prev_obj_accepted) and np.isfinite(result.objective))
@@ -8423,11 +8413,7 @@ class MultiEnergyEstimatorMixin:
 
                 if not alm_me_res.converged:
                     alm_me_res = _try_me_secant_convexification(alm_me_res)
-                if not alm_me_res.converged and (
-                    int(self.multi_energy_state_count) < 5000
-                    or alm_me_res.x is None
-                    or not np.all(np.isfinite(alm_me_res.x))
-                ):
+                if not alm_me_res.converged:
                     flat_me_fin = self._estimate_multi_energy(
                         x0=None,
                         measurement_rows=rows,

@@ -226,6 +226,7 @@ from secore.se_math import (
     filter_robust_state_gross_candidates,
     new_bdr_scale_memory,
     select_independent_bad_data_batch,
+    select_tight_equality_rows,
     solve_box_pinned_normal_equations,
     solve_woodbury_after_row_removal,
     sparse_structural_rank,
@@ -7300,9 +7301,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 and factor_is_current_weights
                 and (
                     (
-                        prev_max_correction < (5e-2 if self.n_state >= 5000 else 2e-2)
-                        and last_factor_x_disp < (0.15 if self.n_state >= 5000 else 0.10)
-                        and frozen_steps < (4 if self.n_state >= 5000 else 3)
+                        prev_max_correction < scale_profile.frozen_newton_max_dx
+                        and last_factor_x_disp < scale_profile.frozen_newton_max_disp
+                        and frozen_steps < scale_profile.frozen_newton_max_steps
                     )
                     or local_warm_frozen
                 )
@@ -7704,7 +7705,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             )
             max_ls_trials = 1 if (used_frozen_step and not used_woodbury_step) else 16
             so2_gp_tried_h = 0
-            so2_gp_budget_h = 1 if int(self.n_state) >= 8000 else 2
+            so2_gp_budget_h = 2
             for _attempt in range(max_ls_trials):
                 candidate = x + step_scale * dx
                 cand_wrapped = _wrap_hyb_angles_s1(candidate)
@@ -8664,21 +8665,20 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     else:
                         noise_floor_streak = 0
                 elif (
-                    self.n_state >= 10000
-                    and iteration >= 32
+                    iteration >= 32
                     and rel_obj_chg <= 5.0e-6
                     and prev_rms_correction <= 3.0e-4
                     and max_correction <= 2.5e-2
                     and zi_hyb_nf_ok
                     and not _hybrid_state_out_of_bounds(x)
                 ):
-                    va_nf_ok = bool(max_correction <= 3.0e-3)
-                    if not va_nf_ok and rhs is not None and rhs.size == x.size and H is not None and is_sparse_matrix(H):
+                    va_nf_ok = False
+                    if rhs is not None and rhs.size == x.size and H is not None and is_sparse_matrix(H):
                         va_dx_nf = max(
                             float(np.max(np.abs(dx[v_cols]))) if (v_cols.size and dx.size) else 0.0,
                             float(np.max(np.abs(dx[a_cols]))) if (a_cols.size and dx.size) else 0.0,
                         )
-                        if va_dx_nf <= 2.0e-4:
+                        if va_dx_nf <= 3.0e-3:
                             dg_nf = (
                                 aat_solver.unregularized_diagonal()
                                 if (solved_via_aat and aat_solver is not None)
@@ -8709,7 +8709,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     noise_floor_streak = 0
                     ref_lc_hyb = hyb_obj_window[-11] if len(hyb_obj_window) >= 11 else hyb_obj_window[0]
                     lc_hyb_chg = abs(ref_lc_hyb - float(objective)) / max(abs(ref_lc_hyb), 1.0)
-                    if (_allow_curvature_stall_handoff or _weight_override is not None or self.n_state >= 10000) and (
+                    if (
                         iteration >= 32
                         and (rel_obj_chg <= 5.0e-4 or lc_hyb_chg <= 5.0e-3)
                         and prev_rms_correction <= 2.5e-2
@@ -8973,7 +8973,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             valid_state_fn=lambda xv: not _hybrid_state_out_of_bounds(xv),
                             tol_eq=1.0e-5,
                             gamma=1.0e3,
-                            max_outer=(3 if (self.n_state >= 10000 and not converged) else 4),
+                            max_outer=(3 if not converged else 4),
                             max_inner=3,
                         )
                         if did_hp:
@@ -9195,13 +9195,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             np.isin(dt_arr, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
             | ((dt_arr == DEVICE_TYPE_DCACConverter) & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE))
         )
-        eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec > 0.0))
-        if self.n_state >= 10000 and eq_rows.size > 0:
-            # 超大规模混联网硬守恒行（AC 1e4 / DC 1e5 / VSC 损耗平衡）与极弱软平衡伪量测混排时，
-            # 仅剔除真正极弱的软平衡行 (<1e2)，严禁以 >1e4 误切 AC 侧零注入硬约束导致功率失配甩向交流侧
-            tight_eq_rows = np.flatnonzero(cons_mask & val_arr & (weight_vec >= 1.0e2))
-            if tight_eq_rows.size > 0 and tight_eq_rows.size < eq_rows.size:
-                eq_rows = tight_eq_rows
+        eq_rows = select_tight_equality_rows(
+            cons_mask & val_arr,
+            weight_vec,
+            min_hard_weight=10.0,
+            soft_gap_ratio=1.0e3,
+        )
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
             return cur_res
@@ -10569,8 +10568,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             x0 = x_flat_hyb0
         initial_obs = self.observability_result if self.observability_result is not None else None
         init_profile = SEScaleProfile.for_problem(self.n_state, n_base, multi_solve=(max_remove > 0))
-        # 对超大规模交直流网络（n_state >= 2000）与 AC 一致启用首轮/中间批删粗估早停，避免携带大量显性坏数据时无谓精磨
-        coarse_thr = float(threshold) if (self.n_state >= 2000 and max_remove > 0) else None
+        coarse_thr = float(threshold) if (init_profile.bdr_coarse_screen_enabled and max_remove > 0) else None
         init_aat_solver = (
             CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
             if (
@@ -10580,8 +10578,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             )
             else None
         )
-        _hyb_init_cap = 28 if self.n_state >= 8000 else 32
-        init_hyb_iter_cap = _hyb_init_cap if (self.n_state >= 24 and max_remove > 0 and _hyb_init_cap < int(self.max_iter)) else None
+        init_hyb_iter_cap = (
+            init_profile.resolve_iter_cap(init_profile.bdr_init_iter_cap, int(self.max_iter))
+            if max_remove > 0
+            else None
+        )
         result = self.estimate(
             measurements=base_measurements,
             x0=x0,
@@ -10617,7 +10618,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 x0 = x_flat_init.copy()
         huber_warmup_items: Optional[List[BadDataItem]] = None
         hyb_severe_init_state = False
-        if (not result.converged) and self.n_state >= 8000 and result.x is not None and result.x.size == x0.size:
+        if (not result.converged) and result.x is not None and result.x.size == x0.size:
             hyb_x0_already_flat = bool(self.flat_start) or np.allclose(
                 x0, self.initial_state(flat=True), atol=1e-12, rtol=0.0
             )
@@ -10854,7 +10855,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 bad_items, normalized = self.identify_bad_data(result, base_threshold)
                 if not bad_items:
                     _ensure_exact_result(
-                        iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                        iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                         allow_handoff=True,
                     )
                     bad_items, normalized = self.identify_bad_data(result, base_threshold)
@@ -11393,10 +11394,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return True
 
         def _try_hybrid_boundary_node_rescue() -> bool:
-            """单次混合电网贴边自救会话：最多连续推进 3 个子步直至收敛或全网无贴边，并刷新安全锚定初值 x0。"""
+            """单次混合电网贴边自救会话：最多连续推进 2~3 个子步直至收敛或全网无贴边，并刷新安全锚定初值 x0。"""
             nonlocal x0
             any_progressed = False
-            sub_lim = 1 if self.n_state >= 10000 else 3
+            sub_lim = rm_profile.bdr_sub_batch_limit
             for _sub in range(sub_lim):
                 if not _try_hybrid_boundary_node_rescue_once():
                     break
@@ -11432,7 +11433,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
                 _hint_lm_damping=0.0,
-                _max_iter_cap=((14 if self.n_state >= 10000 else 28) if (self.n_state >= 200 and 28 < int(self.max_iter)) else None),
+                _max_iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_mid_single_iter_cap, int(self.max_iter)),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
@@ -11474,7 +11475,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=(36 if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                _max_iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
@@ -11580,7 +11581,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if _try_flat_start_fallback():
                     continue
                 break
-            if self.n_state >= 10000 and round_idx >= 20 and micro_stall_streak >= 4:
+            if round_idx >= 20 and micro_stall_streak >= 4:
                 break
             if (
                 (not result.converged)
@@ -11594,14 +11595,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 continue
             if (
                 (not result.converged)
-                and (
-                    (
-                        (not bool(getattr(result, "_coarse_stopped", False)))
-                        and (not bool(getattr(result, "_iter_capped", False)))
-                        and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
-                    )
-                    or (self.n_state >= 5000 and round_idx >= 28)
-                )
+                and (not bool(getattr(result, "_coarse_stopped", False)))
+                and (not bool(getattr(result, "_iter_capped", False)))
+                and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20)
             ):
                 if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
                     rescue_rounds += 1
@@ -11651,7 +11647,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)) and last_hyb_exact_checked_len != len(removed):
                     last_hyb_exact_checked_len = len(removed)
                     _ensure_exact_result(
-                        iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                        iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                         allow_handoff=True,
                     )
                 if not result.converged and unconv_bdr_recovery_used < 1:
@@ -11764,7 +11760,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     ):
                         last_hyb_exact_checked_len = len(removed)
                         _ensure_exact_result(
-                            iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                             allow_handoff=True,
                         )
                         bad_items = []
@@ -11808,7 +11804,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     ):
                         last_hyb_exact_checked_len = len(removed)
                         if _ensure_exact_result(
-                            iter_cap=(min(int(self.max_iter), 36) if (self.n_state >= 200 and 36 < int(self.max_iter)) else None),
+                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                             allow_handoff=True,
                         ):
                             return True, result, cur_factor
@@ -12119,17 +12115,19 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 else None
                             )
                             rem_hyb_cands = len(valid_cands) - len(batch_rows)
-                            if self.n_state >= 5000 and rem_hyb_cands >= 4:
-                                mid_hyb_iter_cap = min(int(self.max_iter), 10 if round_idx <= 12 else 16)
+                            if rm_profile.bdr_skip_mid_alm and rem_hyb_cands >= 4:
+                                mid_hyb_iter_cap = rm_profile.resolve_iter_cap(
+                                    rm_profile.bdr_mid_burst_iter_cap if round_idx <= 12 else rm_profile.bdr_mid_batch_iter_cap,
+                                    int(self.max_iter),
+                                )
                             elif (
                                 round_idx <= 20
-                                and self.n_state >= 500
                                 and rem_hyb_cands >= 8
                                 and cands_norms[0] >= max(6.0, 1.5 * float(threshold))
                             ):
-                                mid_hyb_iter_cap = min(int(self.max_iter), 22)
+                                mid_hyb_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_mid_batch_iter_cap, int(self.max_iter))
                             else:
-                                mid_hyb_iter_cap = min(int(self.max_iter), 32) if self.n_state >= 200 else None
+                                mid_hyb_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_init_iter_cap, int(self.max_iter))
                             trial_result = self.estimate(
                                 measurements=base_measurements,
                                 x0=trial_x0,
@@ -12225,7 +12223,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     )
                                     else (unconverged_stall_rounds + 1)
                                 )
-                            if self.n_state >= 10000 and round_idx >= 16:
+                            if round_idx >= 16:
                                 lead_it_b = batch_items[0]
                                 rp_b0 = int(getattr(lead_it_b, "row_pos", -1))
                                 rt_b0 = (
@@ -12308,10 +12306,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
-                single_hyb_iter_cap = (
-                    min(int(self.max_iter), 16 if self.n_state >= 5000 else 28)
-                    if self.n_state >= 200
-                    else None
+                single_hyb_iter_cap = rm_profile.resolve_iter_cap(
+                    rm_profile.bdr_mid_single_iter_cap,
+                    int(self.max_iter),
                 )
                 trial_result = self.estimate(
                     measurements=base_measurements,
@@ -12393,7 +12390,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         )
                         else (unconverged_stall_rounds + 1)
                     )
-                if self.n_state >= 10000 and round_idx >= 16:
+                if round_idx >= 16:
                     rt_s0 = (
                         float(cur_row_thr[remove_pos])
                         if (cur_row_thr is not None and 0 <= remove_pos < cur_row_thr.size)
