@@ -12,14 +12,16 @@ from model.gas_model import build_gas_network_from_model
 from model.heat_model import build_heat_network_from_model
 from model.hydro_model import build_hydro_network_from_model
 from model.steam_model import build_steam_network_from_model
+from model.water_model import build_water_network_from_model
 from model.effective_state import propagate_composite_run_states
 
 
-FLUID_SYSTEM_PREFIXES = ("Heat", "Gas", "Hydro", "Steam")
+FLUID_SYSTEM_PREFIXES = ("Heat", "Gas", "Hydro", "Steam", "Water")
 FLUID_SYSTEM_KEYS = tuple(prefix.lower() for prefix in FLUID_SYSTEM_PREFIXES)
 HYDROGEN_ELECTRIC_CONTROL_TYPES = frozenset(("P", "FLOW"))
 GAS_ELECTRIC_CONTROL_TYPES = frozenset(("P", "FLOW"))
 STEAM_ELECTRIC_CONTROL_TYPES = frozenset(("P", "FLOW"))
+WATER_ELECTRIC_CONTROL_TYPES = frozenset(("P", "FLOW"))
 ELECTRIC_HEAT_CONTROL_TYPES = frozenset(("P", "T_OUT"))
 GAS_HEAT_CONTROL_TYPES = frozenset(("FLOW", "T_OUT"))
 
@@ -28,6 +30,7 @@ _NETWORK_BUILDERS = {
     "gas": build_gas_network_from_model,
     "hydro": build_hydro_network_from_model,
     "steam": build_steam_network_from_model,
+    "water": build_water_network_from_model,
 }
 _DOMAIN_ALIASES = {
     "ace": "ac",
@@ -40,10 +43,11 @@ _DOMAIN_ALIASES = {
     "h2": "hydro",
     "hydrogen": "hydro",
     "steam": "steam",
+    "water": "water",
 }
 _COUPLING_TABLE_RE = re.compile(
-    r"^(AcE|DcE|Heat|Gas|Hydro|H2|Hydrogen|Steam)2"
-    r"(AcE|DcE|Heat|Gas|Hydro|H2|Hydrogen|Steam)(?:\d+)?$",
+    r"^(AcE|DcE|Heat|Gas|Hydro|H2|Hydrogen|Steam|Water)2"
+    r"(AcE|DcE|Heat|Gas|Hydro|H2|Hydrogen|Steam|Water)(?:\d+)?$",
     re.IGNORECASE,
 )
 
@@ -71,6 +75,8 @@ class EnergyCoupling:
     g2e_coeff: Optional[float] = None
     e2s_coeff: Optional[float] = None
     s2e_coeff: Optional[float] = None
+    e2w_coeff: Optional[float] = None
+    w2e_coeff: Optional[float] = None
     g2h_coeff: Optional[float] = None
     energy_factor: Optional[float] = None
     control_type: str = "MONITOR"
@@ -88,6 +94,9 @@ class EnergyCoupling:
             return coefficient is not None and coefficient > 0.0
         if self.is_steam_electric_control:
             coefficient = self.steam_electric_coeff
+            return coefficient is not None and coefficient > 0.0
+        if self.is_water_electric_control:
+            coefficient = self.water_electric_coeff
             return coefficient is not None and coefficient > 0.0
         if self.is_gas_heat_control:
             return self.g2h_coeff is not None and self.g2h_coeff > 0.0
@@ -154,6 +163,26 @@ class EnergyCoupling:
         )
 
     @property
+    def water_electric_direction(self) -> Optional[str]:
+        match = _COUPLING_TABLE_RE.match(self.table_name)
+        if match is None:
+            return None
+        source_domain = _normalize_domain(match.group(1))
+        target_domain = _normalize_domain(match.group(2))
+        if source_domain in {"ac", "dc"} and target_domain == "water":
+            return "E2W"
+        if source_domain == "water" and target_domain in {"ac", "dc"}:
+            return "W2E"
+        return None
+
+    @property
+    def is_water_electric_control(self) -> bool:
+        return (
+            self.water_electric_direction is not None
+            and self.control_type in WATER_ELECTRIC_CONTROL_TYPES
+        )
+
+    @property
     def electric_heat_direction(self) -> Optional[str]:
         match = _COUPLING_TABLE_RE.match(self.table_name)
         if match is None:
@@ -212,6 +241,14 @@ class EnergyCoupling:
         return None
 
     @property
+    def water_electric_coeff(self) -> Optional[float]:
+        if self.water_electric_direction == "E2W":
+            return self.e2w_coeff
+        if self.water_electric_direction == "W2E":
+            return self.w2e_coeff
+        return None
+
+    @property
     def electric_terminal(self) -> Optional[EnergyTerminal]:
         for terminal in (self.t1, self.t2):
             if terminal.domain in {"ac", "dc"}:
@@ -247,6 +284,13 @@ class EnergyCoupling:
         return None
 
     @property
+    def water_terminal(self) -> Optional[EnergyTerminal]:
+        for terminal in (self.t1, self.t2):
+            if terminal.domain == "water":
+                return terminal
+        return None
+
+    @property
     def controlled_terminal(self) -> Optional[EnergyTerminal]:
         if self.is_electric_heat_control:
             return self.electric_terminal if self.control_type == "P" else self.heat_terminal
@@ -258,6 +302,8 @@ class EnergyCoupling:
             fluid_terminal = self.gas_terminal
         elif self.is_steam_electric_control:
             fluid_terminal = self.steam_terminal
+        elif self.is_water_electric_control:
+            fluid_terminal = self.water_terminal
         else:
             return None
         return self.electric_terminal if self.control_type == "P" else fluid_terminal
@@ -274,6 +320,8 @@ class EnergyCoupling:
             fluid_terminal = self.gas_terminal
         elif self.is_steam_electric_control:
             fluid_terminal = self.steam_terminal
+        elif self.is_water_electric_control:
+            fluid_terminal = self.water_terminal
         else:
             return None
         return fluid_terminal if self.control_type == "P" else self.electric_terminal
@@ -449,6 +497,63 @@ def gas_electric_balance_residual(
     raise ValueError(f"{coupling.table_name}:{coupling.name} is not an electric/gas coupling")
 
 
+def water_electric_dependent_value(
+    coupling: EnergyCoupling,
+    controlled_value: float,
+    p_base_kw: float,
+) -> float:
+    """将电-水泵站（E2W）或水力发电（W2E）的受控端设定值换算为从属端数值。
+
+    电侧使用标幺有功功率，水侧使用体积/质量流量；``e2w_coeff`` 表示单位电功率
+    驱动供水流量（(kg/s)/kW 或 m3/(h·kW)），``w2e_coeff`` 表示单位水流量发电功率。
+    """
+    if not coupling.is_water_electric_control:
+        raise ValueError(f"{coupling.table_name}:{coupling.name} is not P/FLOW controlled")
+    coefficient = coupling.water_electric_coeff
+    power_base = float(p_base_kw)
+    value = float(controlled_value)
+    if coefficient is None or coefficient <= 0.0:
+        field = "e2w_coeff" if coupling.water_electric_direction == "E2W" else "w2e_coeff"
+        raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
+    if power_base <= 0.0:
+        raise ValueError("electric power base must be positive")
+    if value < 0.0:
+        raise ValueError(f"{coupling.table_name}:{coupling.name} setpoint must be non-negative")
+
+    if coupling.control_type == "P":
+        power_kw = value * power_base
+        return (
+            power_kw * coefficient
+            if coupling.water_electric_direction == "E2W"
+            else power_kw / coefficient
+        )
+    return (
+        value / coefficient / power_base
+        if coupling.water_electric_direction == "E2W"
+        else value * coefficient / power_base
+    )
+
+
+def water_electric_balance_residual(
+    coupling: EnergyCoupling,
+    electric_power_pu: float,
+    water_flow: float,
+    p_base_kw: float,
+) -> float:
+    """返回电-水耦合设备的流量或电功率平衡残差。"""
+    power_kw = float(electric_power_pu) * float(p_base_kw)
+    flow = float(water_flow)
+    coefficient = coupling.water_electric_coeff
+    if coefficient is None or coefficient <= 0.0:
+        field = "e2w_coeff" if coupling.water_electric_direction == "E2W" else "w2e_coeff"
+        raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
+    if coupling.water_electric_direction == "E2W":
+        return flow - power_kw * coefficient
+    if coupling.water_electric_direction == "W2E":
+        return power_kw - flow * coefficient
+    raise ValueError(f"{coupling.table_name}:{coupling.name} is not an electric/water coupling")
+
+
 def steam_electric_dependent_value(
     coupling: EnergyCoupling,
     controlled_value: float,
@@ -580,6 +685,7 @@ def _domain_from_reference_field(reference_field: str, fallback: str) -> str:
         ("heat", "heat"),
         ("gas", "gas"),
         ("steam", "steam"),
+        ("water", "water"),
     ):
         if token.startswith(prefix):
             return domain
@@ -671,7 +777,7 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 for endpoint in (t1_row, t2_row)
             )
             direction = None
-            for fluid_domain, token in (("hydro", "H"), ("gas", "G"), ("steam", "S")):
+            for fluid_domain, token in (("hydro", "H"), ("gas", "G"), ("steam", "S"), ("water", "W")):
                 if t1_domain in {"ac", "dc"} and t2_domain == fluid_domain:
                     direction = f"E2{token}"
                     break
@@ -687,6 +793,8 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 "G2E": "g2e_coeff",
                 "E2S": "e2s_coeff",
                 "S2E": "s2e_coeff",
+                "E2W": "e2w_coeff",
+                "W2E": "w2e_coeff",
             }.get(direction)
             if electric_heat:
                 coefficient_field = "e2h_coeff"
@@ -704,9 +812,9 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 if gas_heat and coefficient is not None
                 else
                 "FLOW"
-                if direction in {"E2H", "E2G", "E2S"} and coefficient is not None
+                if direction in {"E2H", "E2G", "E2S", "E2W"} and coefficient is not None
                 else "P"
-                if direction in {"H2E", "G2E", "S2E"} and coefficient is not None
+                if direction in {"H2E", "G2E", "S2E", "W2E"} and coefficient is not None
                 else "MONITOR"
             )
             control_type = normalize_energy_coupling_control_type(
@@ -716,6 +824,7 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 (direction in {"E2H", "H2E"} and control_type in HYDROGEN_ELECTRIC_CONTROL_TYPES)
                 or (direction in {"E2G", "G2E"} and control_type in GAS_ELECTRIC_CONTROL_TYPES)
                 or (direction in {"E2S", "S2E"} and control_type in STEAM_ELECTRIC_CONTROL_TYPES)
+                or (direction in {"E2W", "W2E"} and control_type in WATER_ELECTRIC_CONTROL_TYPES)
                 or (electric_heat and control_type in ELECTRIC_HEAT_CONTROL_TYPES)
                 or (gas_heat and control_type in GAS_HEAT_CONTROL_TYPES)
             )
@@ -729,6 +838,10 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                     if direction == "E2G"
                     else "dimensionless"
                     if direction in {"E2S", "S2E"}
+                    else "flow/kW"
+                    if direction == "E2W"
+                    else "kW/flow"
+                    if direction == "W2E"
                     else "Nm3/kWh"
                     if direction == "E2H"
                     else "kWh/Nm3"
@@ -779,6 +892,16 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                     s2e_coeff=(
                         float(coefficient)
                         if direction == "S2E" and coefficient is not None
+                        else None
+                    ),
+                    e2w_coeff=(
+                        float(coefficient)
+                        if direction == "E2W" and coefficient is not None
+                        else None
+                    ),
+                    w2e_coeff=(
+                        float(coefficient)
+                        if direction == "W2E" and coefficient is not None
                         else None
                     ),
                     g2h_coeff=(

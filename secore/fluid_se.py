@@ -1042,8 +1042,8 @@ class FluidStateEstimator:
         return -1
 
     def _controller_device_type(self) -> str:
-        if self.network.thermal:
-            return "HeatPump"
+        if self.network.thermal or self.network.prefix == "Water":
+            return f"{self.network.prefix}Pump"
         if self.network.steam:
             return "SteamPressureReducer"
         return f"{self.network.prefix}Compressor"
@@ -1273,7 +1273,11 @@ class FluidStateEstimator:
             check_single_fluid_measurement_prefilter,
         )
 
-        ctrl_type = f"{prefix}Pump" if net.thermal else (f"{prefix}PressureReducer" if net.steam else f"{prefix}Compressor")
+        ctrl_type = (
+            f"{prefix}Pump"
+            if (net.thermal or prefix == "Water")
+            else (f"{prefix}PressureReducer" if net.steam else f"{prefix}Compressor")
+        )
         p_obj_vals = [
             float(m.value)
             for m in self.measurements
@@ -1637,6 +1641,36 @@ class FluidStateEstimator:
         if np.any(m):
             sl = x[self.base_passive_flow : self.base_supply_temperature]
             sl[m] = q_cl[m]
+
+    def _retract_all_pipe_flows_exact(
+        self,
+        x: np.ndarray,
+        *,
+        state_lo: Optional[np.ndarray] = None,
+        state_hi: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """黎曼流形精确回拉：对全部无源管段按光滑本构闭式逆映射求解 q*sqrt(q^2+q_s^2)=c^2*(π_i-π_j)，彻底消除 10^8 四次罚壁垒。"""
+        if not self._mixed_active() or self.n_passive_flow <= 0 or x.size < int(self.base_supply_temperature):
+            return x
+        net = self.network
+        pe = net.passive_edge_pos
+        if pe.size == 0:
+            return x
+        _pi_base, q_s = self._pipe_law_parameters()
+        xr = x.copy()
+        c = np.maximum(np.asarray(net.edge_conductance[pe], dtype=np.float64), 1e-12)
+        u = (c * c) * (xr[net.edge_i[pe]] - xr[net.edge_j[pe]])
+        qs2 = float(q_s) * float(q_s)
+        q_mag = np.sqrt(0.5 * np.maximum(0.0, -qs2 + np.sqrt(qs2 * qs2 + 4.0 * u * u)))
+        q_exact = np.sign(u) * q_mag
+        s0, s1 = int(self.base_passive_flow), int(self.base_supply_temperature)
+        if state_lo is not None and state_hi is not None and state_lo.size >= s1 and state_hi.size >= s1:
+            q_exact = np.clip(q_exact, state_lo[s0:s1], state_hi[s0:s1])
+        xr[s0:s1] = q_exact
+        _leaves, _anchors, de_edges = self._dead_end_zero_injection_ties()
+        if de_edges.size:
+            xr[self.passive_state_by_edge[de_edges]] = 0.0
+        return xr
 
     def _build_flow_derivative_csr(self, passive_deriv: Optional[np.ndarray]) -> csr_matrix:
         net = self.network
@@ -6619,12 +6653,31 @@ class FluidStateEstimator:
                 if self.n_potential > 0
                 else minimum
             )
+            mixed_retract_ok = bool(self._mixed_active() and self.n_passive_flow > 0)
             for _ in range(20):
-                candidate = self._apply_state_ties(np.clip(x + step * dx, state_lo, state_hi))
-                candidate[: self.n_potential] = np.maximum(candidate[: self.n_potential], pot_floor)
+                raw_cand = np.clip(x + step * dx, state_lo, state_hi)
+                raw_cand[: self.n_potential] = np.maximum(raw_cand[: self.n_potential], pot_floor)
+                candidate = self._apply_state_ties(raw_cand)
                 candidate_z_est = self.evaluate(candidate)
                 candidate_residual = z - candidate_z_est
                 candidate_objective = float(np.dot(weight, candidate_residual * candidate_residual))
+                # 黎曼流形精确回拉择优：当切空间步偏离弯曲抛物流形触发 10^8 罚壁垒，或首步精确回拉显著更优时，自动拉回 c_pipe_law ≡ 0 流形
+                if mixed_retract_ok and (
+                    (not np.isfinite(candidate_objective))
+                    or candidate_objective > objective + obj_tol
+                    or (step >= 0.5 and candidate_objective > 0.5 * objective and objective > 1.0e-6)
+                ):
+                    cand_ret = self._retract_all_pipe_flows_exact(candidate, state_lo=state_lo, state_hi=state_hi)
+                    ret_z_est = self.evaluate(cand_ret)
+                    ret_residual = z - ret_z_est
+                    ret_objective = float(np.dot(weight, ret_residual * ret_residual))
+                    if np.isfinite(ret_objective) and (
+                        (not np.isfinite(candidate_objective)) or ret_objective < candidate_objective
+                    ):
+                        candidate = cand_ret
+                        candidate_z_est = ret_z_est
+                        candidate_residual = ret_residual
+                        candidate_objective = ret_objective
                 if np.isfinite(candidate_objective) and candidate_objective <= objective + obj_tol:
                     x = candidate
                     cached_z_est = candidate_z_est

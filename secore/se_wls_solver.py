@@ -103,16 +103,23 @@ def solve_box_pinned_with_lm_guard(
     step_damping: float,
     box_pin_cache: Dict[str, Any],
     needs_lm_guard_fn: Callable[[np.ndarray, bool], bool],
+    constraint_col_mask: Optional[np.ndarray] = None,
     lm_guard_ladder: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
     fallback_ladder: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
     auto_scale: bool = True,
+    accept_undamped_fn: Optional[Callable[[np.ndarray], bool]] = None,
 ) -> Tuple[Optional[np.ndarray], bool, float, bool]:
-    """统一贴边积极集子空间约化求解 + 无阻尼过冲分级 LM 护栏 + 失败自动 LM 兜底。
+    """统一贴边积极集子空间约化求解 + 约束感知阻尼透传 + 无阻尼过冲分级 LM 护栏 + 失败自动 LM 兜底。
 
     返回 ``(dx_pin, pin_ok, new_step_damping, used_lm_guard)``。
     """
     used_lm_guard = False
     cur_damp = float(step_damping)
+    eff_cm = (
+        align_constraint_col_mask(constraint_col_mask, int(solve_operand.shape[1]))
+        if (auto_scale and solve_operand is not None and hasattr(solve_operand, "shape"))
+        else None
+    )
     dx_pin, pin_ok = solve_box_pinned_normal_equations(
         solve_operand,
         solve_gain,
@@ -121,24 +128,28 @@ def solve_box_pinned_with_lm_guard(
         damping=cur_damp,
         solver_cache=box_pin_cache,
         auto_scale=auto_scale,
+        constraint_col_mask=eff_cm,
     )
     if pin_ok and cur_damp == 0.0 and needs_lm_guard_fn(dx_pin, strict_step=True):
-        for beta_try in lm_guard_ladder:
-            dx_lm, lm_ok = solve_box_pinned_normal_equations(
-                solve_operand,
-                solve_gain,
-                rhs,
-                pinned_cols,
-                damping=float(beta_try),
-                solver_cache=box_pin_cache,
-                auto_scale=auto_scale,
-            )
-            if lm_ok:
-                dx_pin = dx_lm
-                cur_damp = float(beta_try)
-                used_lm_guard = True
-                if not needs_lm_guard_fn(dx_pin, strict_step=False):
-                    break
+        undamped_override_ok = accept_undamped_fn is not None and bool(accept_undamped_fn(dx_pin))
+        if not undamped_override_ok:
+            for beta_try in lm_guard_ladder:
+                dx_lm, lm_ok = solve_box_pinned_normal_equations(
+                    solve_operand,
+                    solve_gain,
+                    rhs,
+                    pinned_cols,
+                    damping=float(beta_try),
+                    solver_cache=box_pin_cache,
+                    auto_scale=auto_scale,
+                    constraint_col_mask=eff_cm,
+                )
+                if lm_ok:
+                    dx_pin = dx_lm
+                    cur_damp = float(beta_try)
+                    used_lm_guard = True
+                    if not needs_lm_guard_fn(dx_pin, strict_step=False):
+                        break
     if not pin_ok:
         for beta_try in fallback_ladder:
             dx_lm, lm_ok = solve_box_pinned_normal_equations(
@@ -149,6 +160,7 @@ def solve_box_pinned_with_lm_guard(
                 damping=float(beta_try),
                 solver_cache=box_pin_cache,
                 auto_scale=auto_scale,
+                constraint_col_mask=eff_cm,
             )
             if lm_ok:
                 dx_pin = dx_lm
@@ -170,6 +182,7 @@ def solve_aat_with_lm_guard(
     lm_guard_ladder: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
     check_solved_before_guard: bool = False,
     auto_scale: bool = True,
+    accept_undamped_fn: Optional[Callable[[np.ndarray], bool]] = None,
 ) -> Tuple[np.ndarray, Any, float, bool, bool, bool]:
     """统一约束感知 AAT 正规方程求解 + 无阻尼 SPD 状态检测 + 分级 LM 过冲护栏。
 
@@ -201,23 +214,32 @@ def solve_aat_with_lm_guard(
         undamped_spd_failed = not undamped_ok
     can_try_guard = (not check_solved_before_guard) or solved_ok or use_fast_lm_handoff
     if can_try_guard and cur_damp == 0.0 and ((not solved_ok) or needs_lm_guard_fn(dx, strict_step=True)):
-        for beta_try in lm_guard_ladder:
-            dx_lm, _ = aat_solver.solve(
-                solve_operand,
-                rhs,
-                return_factor_diag=False,
-                damping=float(beta_try),
-                allow_slow_fallback=(int(n_state) < 500 or float(beta_try) >= 10.0),
-                auto_scale=auto_scale,
-                constraint_col_mask=eff_cm,
-            )
-            if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
-                dx = dx_lm
-                cur_damp = float(beta_try)
-                solved_ok = True
-                used_lm_guard = True
-                if not needs_lm_guard_fn(dx, strict_step=False):
-                    break
+        # 若无阻尼正规方程本身正定有限、且保形缩放试算已确认该无阻尼方向可大幅降低目标函数，
+        # 则直接放行无阻尼方向，避免少数盲区节点幅值略超阈值即被拉入重阻尼锁死全网状态
+        undamped_override_ok = (
+            solved_ok
+            and (not undamped_spd_failed)
+            and accept_undamped_fn is not None
+            and bool(accept_undamped_fn(dx))
+        )
+        if not undamped_override_ok:
+            for beta_try in lm_guard_ladder:
+                dx_lm, _ = aat_solver.solve(
+                    solve_operand,
+                    rhs,
+                    return_factor_diag=False,
+                    damping=float(beta_try),
+                    allow_slow_fallback=(int(n_state) < 500 or float(beta_try) >= 10.0),
+                    auto_scale=auto_scale,
+                    constraint_col_mask=eff_cm,
+                )
+                if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
+                    dx = dx_lm
+                    cur_damp = float(beta_try)
+                    solved_ok = True
+                    used_lm_guard = True
+                    if not needs_lm_guard_fn(dx, strict_step=False):
+                        break
     return dx, normal_factor_diag, float(cur_damp), solved_ok, undamped_spd_failed, used_lm_guard
 
 
@@ -665,3 +687,364 @@ def finalize_electric_estimate_result(
         bdr_acc[0] += int(iteration)
         bdr_acc[1] += 1
     return estimate_result
+
+
+def retract_complex_voltage_step(
+    x_old: np.ndarray,
+    dx_vec: np.ndarray,
+    alpha: float,
+    pair_th: np.ndarray,
+    pair_v: np.ndarray,
+    *,
+    other_v: Optional[np.ndarray] = None,
+    v_min: float = 0.1,
+    v_max: float = 1.9,
+    a_min: Optional[float] = None,
+    a_max: Optional[float] = None,
+) -> np.ndarray:
+    """在交流复电压流形 C^n 上执行一阶精确切向量推进并映射回极坐标 (V, θ)。
+
+    极坐标切向量 (ΔV, Δθ) 对应的复电压微分满足
+        d(V e^{jθ}) = (ΔV + j V Δθ) e^{jθ}，
+    更新后取 V_new = |e_new + j f_new|、θ_new = atan2(f_new, e_new)。
+    当 α -> 0 时与极坐标步长具有完全相同的一阶泰勒展开（保持严格下降性）；
+    当大步长逼近 V -> 0 奇异点或大相角翻转时，可平滑绕过原点自然翻转象限，
+    彻底避免极坐标暴力裁剪至电压下界导致的死锁。
+    """
+    xn = x_old + float(alpha) * dx_vec
+    if pair_th.size > 0 and pair_v.size == pair_th.size:
+        v0 = x_old[pair_v]
+        th0 = x_old[pair_th]
+        dv = float(alpha) * dx_vec[pair_v]
+        dth = float(alpha) * dx_vec[pair_th]
+        c0 = np.cos(th0)
+        s0 = np.sin(th0)
+        en = v0 * c0 + (dv * c0 - (v0 * dth) * s0)
+        fn = v0 * s0 + (dv * s0 + (v0 * dth) * c0)
+        v_lo_safe = float(v_min) + 1.0e-4
+        v_hi_safe = float(v_max) - 1.0e-4
+        xn[pair_v] = np.clip(np.hypot(en, fn), v_lo_safe, v_hi_safe)
+        th_new = np.arctan2(fn, en)
+        if a_min is not None and a_max is not None:
+            th_new = np.clip(th_new, float(a_min) + 1.0e-6, float(a_max) - 1.0e-6)
+        xn[pair_th] = th_new
+    if other_v is not None and other_v.size > 0:
+        prev_ov = x_old[other_v]
+        ov_lo = np.maximum(float(v_min) + 1.0e-4, 0.5 * prev_ov)
+        ov_hi = np.minimum(float(v_max) - 1.0e-4, 1.5 * prev_ov)
+        xn[other_v] = np.clip(xn[other_v], ov_lo, ov_hi)
+    return xn
+
+
+class PreconditionedLBFGS:
+    """零额外分解双循环预条件 L-BFGS（P-LBFGS）拟二阶方向构造器。
+
+    直接复用当前迭代已分解好的高斯-牛顿 / LM 正规方程因子作为初始逆 Hessian 预条件器
+    ``H_0 = (J^T W J + β D)^{-1}``，通过最近 ``m`` 步真实梯度差 ``y_k = ∇J(x_k) - ∇J(x_{k-1})``
+    在线学习高斯-牛顿所忽略的精确二阶残差曲率项 ``S(x) = Σ w_k r_k ∇²h_k(x)``，
+    在强弯曲、不定/负曲率大残差谷中实现超线性收敛加速。
+    """
+
+    def __init__(self, memory: int = 8) -> None:
+        self.memory = max(2, int(memory))
+        self._s: list[np.ndarray] = []
+        self._y: list[np.ndarray] = []
+        self._rho: list[float] = []
+        self._prev_x: Optional[np.ndarray] = None
+        self._prev_g: Optional[np.ndarray] = None
+
+    def reset(self) -> None:
+        """清空全部割线历史与基准状态（用于权重切换、重启或大跳跃后）。"""
+        self._s.clear()
+        self._y.clear()
+        self._rho.clear()
+        self._prev_x = None
+        self._prev_g = None
+
+    def shrink_oldest(self) -> None:
+        """温和淘汰最旧一半历史（避免单步回溯粗暴丢弃近期有效曲率记忆）。"""
+        if len(self._s) <= 2:
+            self._s.clear()
+            self._y.clear()
+            self._rho.clear()
+            return
+        drop = len(self._s) // 2
+        del self._s[:drop]
+        del self._y[:drop]
+        del self._rho[:drop]
+
+    @property
+    def pair_count(self) -> int:
+        return len(self._s)
+
+    def observe(
+        self,
+        x_cur: np.ndarray,
+        grad_cur: np.ndarray,
+        *,
+        active_mask: Optional[np.ndarray] = None,
+    ) -> None:
+        """在光滑定权迭代点记录新状态与真实目标梯度 ``grad_cur = -H^T W r``。"""
+        if x_cur is None or grad_cur is None or x_cur.size != grad_cur.size or x_cur.size == 0:
+            self.reset()
+            return
+        if not (np.all(np.isfinite(x_cur)) and np.all(np.isfinite(grad_cur))):
+            self.reset()
+            return
+        if self._prev_x is not None and self._prev_g is not None and self._prev_x.size == x_cur.size:
+            sk = x_cur - self._prev_x
+            yk = grad_cur - self._prev_g
+            if active_mask is not None and active_mask.size == sk.size:
+                sk = np.where(active_mask, sk, 0.0)
+                yk = np.where(active_mask, yk, 0.0)
+            sy = float(np.dot(sk, yk))
+            sn = float(np.linalg.norm(sk))
+            yn = float(np.linalg.norm(yk))
+            if np.isfinite(sy) and sn > 1.0e-12 and sy > 1.0e-11 * sn * yn:
+                self._s.append(sk)
+                self._y.append(yk)
+                self._rho.append(1.0 / sy)
+                if len(self._s) > self.memory:
+                    self._s.pop(0)
+                    self._y.pop(0)
+                    self._rho.pop(0)
+            elif sy <= 0.0:
+                # 仅在明显遇到负曲率反转时淘汰旧记忆，保留最新点作为下一对起点
+                self.shrink_oldest()
+        self._prev_x = x_cur.copy()
+        self._prev_g = grad_cur.copy()
+
+    def compute_direction(
+        self,
+        grad_cur: np.ndarray,
+        h0_solve_fn: Callable[[np.ndarray], Optional[np.ndarray]],
+        *,
+        active_mask: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
+        """执行经典双循环递归计算预条件 L-BFGS 下降方向 ``dx = -H_k grad_cur``。"""
+        m = len(self._s)
+        if m < 2 or grad_cur is None or grad_cur.size == 0:
+            return None
+        q = np.asarray(grad_cur, dtype=np.float64).copy()
+        if active_mask is not None and active_mask.size == q.size:
+            q = np.where(active_mask, q, 0.0)
+        alphas = [0.0] * m
+        for i in range(m - 1, -1, -1):
+            ai = self._rho[i] * float(np.dot(self._s[i], q))
+            alphas[i] = ai
+            q = q - ai * self._y[i]
+        r_vec = h0_solve_fn(q)
+        if r_vec is None:
+            return None
+        r_arr = np.asarray(r_vec, dtype=np.float64).ravel()
+        if r_arr.size != grad_cur.size or not np.all(np.isfinite(r_arr)):
+            return None
+        if active_mask is not None and active_mask.size == r_arr.size:
+            r_arr = np.where(active_mask, r_arr, 0.0)
+        for i in range(m):
+            bi = self._rho[i] * float(np.dot(self._y[i], r_arr))
+            r_arr = r_arr + self._s[i] * (alphas[i] - bi)
+        dx_lb = -r_arr
+        if not np.all(np.isfinite(dx_lb)):
+            return None
+        # 严格验证下降性：(-grad)^T dx > 0
+        if float(np.dot(-grad_cur, dx_lb)) <= 0.0:
+            return None
+        return dx_lb
+
+
+def run_frozen_h0_plbfgs_polish(
+    x_start: np.ndarray,
+    obj_start: float,
+    weight: np.ndarray,
+    *,
+    eval_zr_fn: Callable[[np.ndarray], Tuple[np.ndarray, np.ndarray, float]],
+    jac_fn: Callable[[np.ndarray], Any],
+    v_cols: np.ndarray,
+    a_cols: np.ndarray,
+    v_min: float,
+    v_max: float,
+    oob_fn: Callable[[np.ndarray], bool],
+    wrap_angles_fn: Optional[Callable[[np.ndarray], bool]] = None,
+    retract_fn: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
+    constraint_col_mask: Optional[np.ndarray] = None,
+    gp_fn: Optional[Callable[[np.ndarray, float], Any]] = None,
+    beta: float = 1.0e-2,
+    max_steps: int = 40,
+    memory: int = 12,
+    kkt_tol: float = 5.0e-6,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]]:
+    """冻结稳定预条件器 H_0 = (G(x_0) + β D)^{-1} 的零新增分解 P-LBFGS 尾部抛光。
+
+    在强弯曲/负二阶曲率大残差谷中，外层信赖域反复调节阻尼会不断改写 H_0 尺度并重置 AA，
+    引发周期 5~7 步阻尼乒乓。本函数仅做 1 次 CHOLMOD/PARDISO 稳定阻尼分解，在后续
+    max_steps 步中保持恒定预条件度量执行经典双循环 L-BFGS + 回溯线搜索，最后可选叠精确
+    Golub-Pereyra 线性子块投影，以极低代价消除周期乒乓并将投影 KKT 梯度压至驻点精度。
+    返回 ``(x_best, z_best, r_best, obj_best, kkt_inf, core_step)``；无改善返回 ``None``。
+    """
+    from scipy.sparse import csc_matrix as _csc, hstack as _hstack
+
+    n_st = int(x_start.size)
+    if n_st == 0 or not np.isfinite(obj_start):
+        return None
+    w_pos = np.maximum(np.asarray(weight, dtype=np.float64), 0.0)
+    sw = np.sqrt(w_pos)
+    x_c = x_start.copy()
+    z_c, r_c, o_c = eval_zr_fn(x_c)
+    if not np.isfinite(o_c):
+        return None
+    H0 = jac_fn(x_c)
+    if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st:
+        return None
+    H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
+    rhs0 = np.asarray(H0_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+    free = np.ones(n_st, dtype=bool)
+    if v_cols.size > 0:
+        vp = x_c[v_cols]
+        rp = rhs0[v_cols]
+        pin_v = v_cols[((vp <= float(v_min) + 5.0e-4) & (rp < 0.0)) | ((vp >= float(v_max) - 5.0e-4) & (rp > 0.0))]
+        if pin_v.size > 0:
+            free[pin_v] = False
+    A0 = (H0_csr.T.multiply(sw[None, :])).tocsc()
+    cm0 = constraint_col_mask
+    if not bool(np.all(free)):
+        a0_d = A0.data.copy()
+        a0_d[~free[A0.indices]] = 0.0
+        A0_z = _csc((a0_d, A0.indices, A0.indptr), shape=A0.shape, copy=False)
+        pin_idx = np.flatnonzero(~free)
+        E_p = _csc(
+            (np.ones(pin_idx.size, dtype=np.float64), pin_idx.astype(np.int32), np.arange(pin_idx.size + 1, dtype=np.int32)),
+            shape=(n_st, int(pin_idx.size)),
+        )
+        A0 = _hstack([A0_z, E_p], format="csc")
+        if cm0 is not None:
+            cm0 = np.concatenate((np.asarray(cm0, dtype=bool).ravel(), np.zeros(int(pin_idx.size), dtype=bool)))
+    slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+    try:
+        dx0, _ = slv.solve(
+            A0,
+            np.where(free, rhs0, 0.0),
+            return_factor_diag=False,
+            damping=float(beta),
+            auto_scale=True,
+            constraint_col_mask=cm0,
+        )
+        if dx0.size != n_st or not np.all(np.isfinite(dx0)):
+            return None
+    except Exception:
+        return None
+
+    def _h0_apply(vec: np.ndarray) -> Optional[np.ndarray]:
+        out = slv.solve_with_cached_factor_scaled(np.where(free, vec, 0.0))
+        if out is None or out.size != n_st or not np.all(np.isfinite(out)):
+            return None
+        return np.where(free, out, 0.0)
+
+    lb = PreconditionedLBFGS(memory=memory)
+    improved = False
+    last_kkt = np.inf
+    last_core_dx = np.inf
+    for _step in range(int(max_steps)):
+        Hk = H0_csr if _step == 0 else jac_fn(x_c)
+        if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
+            break
+        Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
+        rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+        gk = -rhsk
+        dgk = np.asarray(Hk_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
+        last_kkt = float(np.max(np.abs(rhsk[free]) / np.maximum(dgk[free], 1.0))) if np.any(free) else 0.0
+        lb.observe(x_c, gk, active_mask=free)
+        d_dir = lb.compute_direction(gk, _h0_apply, active_mask=free)
+        if d_dir is None:
+            d_dir = _h0_apply(rhsk)
+        if d_dir is None or not np.all(np.isfinite(d_dir)):
+            break
+        mv = float(np.max(np.abs(d_dir[v_cols]))) if v_cols.size else 0.0
+        ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
+        last_core_dx = max(mv, ma)
+        if last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
+            break
+        sc = 1.0
+        if mv > 0.35:
+            sc = min(sc, 0.35 / mv)
+        if ma > 0.75:
+            sc = min(sc, 0.75 / ma)
+        acc_p = False
+        using_lbfgs_dir = lb.pair_count >= 2
+        ls_slope_p = -float(np.dot(rhsk, d_dir))
+        if using_lbfgs_dir:
+            # L-BFGS 方向若在常规回溯区间 (1 -> 0.1) 内不能下降，说明旧割线曲率已过时，应立即 reset 退回正定 H_0 方向，
+            # 严禁以 1e-5 微步勉强接受从而阻止 L-BFGS 刷新
+            for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):
+                xn = x_c + al_p * d_dir
+                if wrap_angles_fn is not None:
+                    wrap_angles_fn(xn)
+                if retract_fn is not None:
+                    retract_fn(x_c, xn)
+                if v_cols.size > 0:
+                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+                if oob_fn(xn):
+                    continue
+                zn, rn, on = eval_zr_fn(xn)
+                if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
+                    x_c, z_c, r_c, o_c = xn, zn, rn, on
+                    acc_p = True
+                    improved = True
+                    break
+        else:
+            # 精确正定预条件方向 H_0 g 遇高曲率陡壁时，采用 Nocedal & Wright 二次插值回溯精确定位抛物线极小步长 α*，
+            # 使下一步 L-BFGS 立即学到真实二阶曲率
+            al_p = float(sc)
+            for _ls_p in range(8):
+                xn = x_c + al_p * d_dir
+                if wrap_angles_fn is not None:
+                    wrap_angles_fn(xn)
+                if retract_fn is not None:
+                    retract_fn(x_c, xn)
+                if v_cols.size > 0:
+                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+                if oob_fn(xn):
+                    al_p *= 0.5
+                    continue
+                zn, rn, on = eval_zr_fn(xn)
+                if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
+                    x_c, z_c, r_c, o_c = xn, zn, rn, on
+                    acc_p = True
+                    improved = True
+                    break
+                if np.isfinite(on) and ls_slope_p < 0.0:
+                    denom_p = 2.0 * (on - o_c - ls_slope_p * al_p)
+                    if np.isfinite(denom_p) and denom_p > 1.0e-30:
+                        al_q = (-ls_slope_p * al_p * al_p) / denom_p
+                        min_frac_p = 0.1 if _ls_p < 2 else 1.0e-5
+                        al_p = float(np.clip(al_q, min_frac_p * al_p, 0.5 * al_p))
+                    else:
+                        al_p *= 0.25
+                else:
+                    al_p *= 0.25
+                if al_p < 1.0e-10:
+                    break
+        if not acc_p:
+            if lb.pair_count > 0:
+                lb.reset()
+                continue
+            break
+
+    if gp_fn is not None and np.isfinite(o_c):
+        try:
+            gp_out = gp_fn(x_c, o_c)
+            if gp_out is not None and np.isfinite(gp_out[3]) and gp_out[3] < o_c:
+                x_c, z_c, r_c, o_c = gp_out
+                improved = True
+        except Exception:
+            pass
+    if not improved and o_c >= obj_start:
+        return None
+    # 抛光后复核最终投影 KKT 残差
+    Hf = jac_fn(x_c)
+    if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
+        Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
+        rhsf = np.asarray(Hf_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+        dgf = np.asarray(Hf_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
+        last_kkt = float(np.max(np.abs(rhsf[free]) / np.maximum(dgf[free], 1.0))) if np.any(free) else 0.0
+    return x_c, z_c, r_c, o_c, last_kkt, last_core_dx

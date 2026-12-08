@@ -226,10 +226,13 @@ from secore.se_math import (
     unmask_pseudo_paired_gross_errors,
 )
 from secore.se_wls_solver import (
+    PreconditionedLBFGS,
     build_fast_full_rank_observability,
     clamp_favorable_lm_drop,
     finalize_electric_estimate_result,
     make_factor_snapshot,
+    retract_complex_voltage_step,
+    run_frozen_h0_plbfgs_polish,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
@@ -456,7 +459,7 @@ def _detect_se_rows_kind(rows) -> str:
         return "dc"
     if any(
         bool(rows.get(f"{prefix}Node", {}).get("rows"))
-        for prefix in ("Heat", "Gas", "Hydro", "Steam")
+        for prefix in ("Heat", "Gas", "Hydro", "Steam", "Water")
     ):
         return "fluid"
     return "hybrid"
@@ -6576,6 +6579,27 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     return True
             return False
 
+        wrap_hyb_angles = (
+            a_cols.size > 0
+            and a_min_bound <= -np.pi + 1.0e-9
+            and a_max_bound >= np.pi - 1.0e-9
+        )
+        hyb_wrap_lo = max(a_min_bound + 1.0e-6, -1.25 * np.pi)
+        hyb_wrap_hi = min(a_max_bound - 1.0e-6, 1.25 * np.pi)
+
+        def _wrap_hyb_angles_s1(state_vec: np.ndarray) -> bool:
+            """在 S¹ 圆周流形上对越过迟滞阈值（±225°）的交流相角执行 2π 主值折叠，消除 ±270° 假墙。"""
+            if not wrap_hyb_angles:
+                return False
+            a_part = state_vec[a_cols]
+            over_s1 = np.isfinite(a_part) & ((a_part < hyb_wrap_lo) | (a_part > hyb_wrap_hi))
+            if not bool(np.any(over_s1)):
+                return False
+            a_wrapped = a_part.copy()
+            a_wrapped[over_s1] = np.remainder(a_wrapped[over_s1] + np.pi, 2.0 * np.pi) - np.pi
+            state_vec[a_cols] = a_wrapped
+            return True
+
         if (not self.flat_start) and (x0 is None):
             severe_hyb_warm = False
             if v_cols.size:
@@ -6674,10 +6698,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 v_ac_c = conv_i_ac_bucket.v_default.copy()
                 if conv_i_ac_bucket.v_any_x:
                     v_ac_c[conv_i_ac_bucket.v_use_x] = ac_x_c[conv_i_ac_bucket.v_x_index]
-                # 与 ac_se 对齐两级无量纲锥尖门控：前 3 步无阻尼仅拦截极端强锥尖 (rho>=0.85, curv>10)
-                conv_min_rel = 0.50 if include_regular_ac_curv else 0.85
-                conv_min_curv = 1e-2 if include_regular_ac_curv else 10.0
-                conv_light_gate = 0.05 if include_regular_ac_curv else 0.0
+                # 与 ac_se 对齐两级无量纲锥尖门控：前 3 步无阻尼仅拦截极端强锥尖，常规阶段全量启用精确半正定二阶曲率
+                conv_min_rel = 0.0 if include_regular_ac_curv else 0.85
+                conv_min_curv = 1e-8 if include_regular_ac_curv else 10.0
+                conv_light_gate = 0.0
                 V_conv, has_conv = build_converter_current_curvature_columns(
                     self.n_state,
                     conv_i_ac_bucket.rows,
@@ -6712,9 +6736,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if has_valid_hyb_tbl
             else np.empty(0, dtype=np.int64)
         )
-        # 约束感知 Marquardt 阻尼掩码：排除高权零注入与换流器损耗守恒行，避免阻尼对角元被 1e6~1e8 约束量纲淹没
+        # 约束感知 Marquardt 阻尼掩码：排除高权零注入与换流器损耗守恒行，避免阻尼对角元被 1e5~1e8 约束量纲淹没
         hyb_constraint_col_mask = None
-        if has_valid_hyb_tbl and weight.size > 0 and float(np.max(weight)) >= 1.0e6:
+        if has_valid_hyb_tbl and weight.size > 0 and float(np.max(weight)) >= 1.0e5:
             _cm_hyb = (
                 (
                     np.isin(
@@ -6723,7 +6747,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     )
                     | (np.asarray(cur_hyb_tbl_nf.meas_type_code, dtype=np.int16) == MEAS_TYPE_P_LOSS_BALANCE)
                 )
-                & (weight >= 1.0e6)
+                & (weight >= 1.0e5)
             )
             if np.any(_cm_hyb) and not np.all(_cm_hyb):
                 hyb_constraint_col_mask = _cm_hyb
@@ -6794,6 +6818,293 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         else:
             hyb_core_cols = np.arange(int(self.n_state), dtype=np.int64)
 
+        hyb_gp_solver: Optional[CholmodAAtNormalEquationSolver] = None
+        hyb_n_sw = int(getattr(ac_sub, "n_switch_current", 0)) if ac_sub is not None else 0
+        hyb_sw_re0 = int(getattr(ac_sub, "base_switch_re", 0)) if ac_sub is not None else 0
+        hyb_sw_im0 = int(getattr(ac_sub, "base_switch_im", 0)) if ac_sub is not None else 0
+        hyb_sw_i_pos = (
+            np.asarray(getattr(ac_sub, "zero_current_i", ()), dtype=np.int64)
+            if (ac_sub is not None and hyb_n_sw > 0)
+            else np.empty(0, dtype=np.int64)
+        )
+
+        def _try_so2_and_exact_gp_hyb(
+            x_old: np.ndarray,
+            cand_base: np.ndarray,
+            cur_obj: float,
+            *,
+            rotate_sw: bool = True,
+        ):
+            """交直流混联 SO(2) 开关电流协变旋转 + 新状态精确 H_pq(x_new) Golub-Pereyra 变分投影。"""
+            nonlocal hyb_gp_solver
+            if hyb_pq_cols.size == 0:
+                return None
+            x_work = cand_base.copy()
+            if rotate_sw and ac_sub is not None and hyb_n_sw > 0 and hyb_sw_i_pos.size == hyb_n_sw:
+                th_old, _ = ac_sub._unpack_state(x_old[: self.ac_n_state])
+                th_new, _ = ac_sub._unpack_state(x_work[: self.ac_n_state])
+                dth = th_new[hyb_sw_i_pos] - th_old[hyb_sw_i_pos]
+                if bool(np.any(np.abs(dth) > 1.0e-6)):
+                    c_r = np.cos(dth)
+                    s_r = np.sin(dth)
+                    ire0 = x_old[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw]
+                    iim0 = x_old[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw]
+                    x_work[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] = ire0 * c_r - iim0 * s_r
+                    x_work[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = ire0 * s_r + iim0 * c_r
+            if _hybrid_state_out_of_bounds(x_work):
+                return None
+            z_w = np.empty_like(z_est)
+            r_w = np.empty_like(residual)
+            self.evaluate(x_work, measurements, out=z_w)
+            self._measurement_residual(z, z_w, measurements, out=r_w)
+            obj_w = self._weighted_objective(weight, r_w)
+            best_tuple = (
+                (x_work, z_w, r_w, obj_w)
+                if (np.isfinite(obj_w) and obj_w < cur_obj)
+                else None
+            )
+            try:
+                H_new = self.jacobian_sparse(x_work, measurements)
+                if not is_sparse_matrix(H_new) or int(H_new.shape[1]) != int(self.n_state):
+                    return best_tuple
+                H_pq_h = H_new.tocsc()[:, hyb_pq_cols]
+                w_pos_h = np.maximum(weight, 0.0)
+                n_pq_h = int(hyb_pq_cols.size)
+                rhs_pq_h = np.asarray(H_pq_h.T @ (w_pos_h * r_w), dtype=np.float64).ravel()
+                if hyb_gp_solver is None:
+                    hyb_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                sw_pos_h = np.sqrt(w_pos_h)
+                A_pq_h = H_pq_h.T.multiply(sw_pos_h[None, :]).tocsc()
+                dx_pq_h, _ = hyb_gp_solver.solve(
+                    A_pq_h,
+                    rhs_pq_h,
+                    return_factor_diag=False,
+                    damping=1.0e-12,
+                    auto_scale=False,
+                )
+                dx_pq_h = np.asarray(dx_pq_h, dtype=np.float64).ravel()
+                if dx_pq_h.size == n_pq_h and np.all(np.isfinite(dx_pq_h)):
+                    z_p = np.empty_like(z_est)
+                    r_p = np.empty_like(residual)
+                    ref_best = best_tuple[3] if best_tuple is not None else cur_obj
+                    for pq_a_h in (1.0, 0.5):
+                        x_p = x_work.copy()
+                        x_p[hyb_pq_cols] += pq_a_h * dx_pq_h
+                        self.evaluate(x_p, measurements, out=z_p)
+                        self._measurement_residual(z, z_p, measurements, out=r_p)
+                        obj_p = self._weighted_objective(weight, r_p)
+                        if np.isfinite(obj_p) and obj_p < ref_best:
+                            best_tuple = (x_p, z_p.copy(), r_p.copy(), obj_p)
+                            break
+            except Exception:
+                pass
+            return best_tuple
+
+        # 交直流混联中交流非参考母线的复电压 (e, f) 流形唯一配对索引
+        if ac_sub is not None and int(self.ac_n_state) > 0:
+            _hth_node = np.asarray(getattr(ac_sub, "angle_col", ()), dtype=np.int64)
+            _hv_node = np.asarray(getattr(ac_sub, "voltage_col", ()), dtype=np.int64)
+            if _hth_node.size > 0 and _hv_node.size == _hth_node.size:
+                _both_h = (_hth_node >= 0) & (_hv_node >= 0)
+                _rth_h = _hth_node[_both_h]
+                _rv_h = _hv_node[_both_h]
+                _, _uidx_h = np.unique(_rth_h, return_index=True)
+                hyb_pair_th = _rth_h[_uidx_h]
+                hyb_pair_v = _rv_h[_uidx_h]
+            else:
+                hyb_pair_th = np.empty(0, dtype=np.int64)
+                hyb_pair_v = np.empty(0, dtype=np.int64)
+        else:
+            hyb_pair_th = np.empty(0, dtype=np.int64)
+            hyb_pair_v = np.empty(0, dtype=np.int64)
+        hyb_other_v = (
+            np.setdiff1d(v_cols.astype(np.int64, copy=False), hyb_pair_v)
+            if v_cols.size > 0
+            else np.empty(0, dtype=np.int64)
+        )
+        hyb_plbfgs = PreconditionedLBFGS(memory=8)
+        hyb_homotopy_restart_done = False
+        hyb_frozen_polish_count = 0
+        hyb_last_polish_iter = -100
+
+        def _try_hyb_zi_homotopy_restart(cur_full_obj: float):
+            """交直流按需两阶段零注入权重同伦续拓逃逸（w_zi: 20 -> 1e3 -> full）：
+            仅在严格平启动且前段陷入高目标/贴墙/阻尼极坐标假盆地时触发，从平直初值以宽松零注入
+            + 复电压流形回拉 + SO(2)/精确 GP 寻优，最后在真实全权重下严格择优，确保零回退。
+            """
+            nonlocal hyb_homotopy_restart_done
+            if hyb_homotopy_restart_done or hyb_constraint_col_mask is None:
+                return None
+            hyb_homotopy_restart_done = True
+            try:
+                x_h = self.initial_state(flat=True)
+                if _hybrid_state_out_of_bounds(x_h):
+                    return None
+                z_h = np.empty_like(z_est)
+                r_h = np.empty_like(residual)
+                w_base_pos = np.maximum(weight, 0.0)
+                w_meas_only_h = np.where(hyb_constraint_col_mask, 0.0, w_base_pos)
+                hom_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                hom_curv_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+                hom_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                n_st_h = int(self.n_state)
+
+                def _hom_gp_h(xv: np.ndarray, w_c: np.ndarray, o_c: float):
+                    if hyb_pq_cols.size == 0:
+                        return xv, None, None, o_c
+                    zt = np.empty_like(z_est)
+                    rt = np.empty_like(residual)
+                    self.evaluate(xv, measurements, out=zt)
+                    self._measurement_residual(z, zt, measurements, out=rt)
+                    H_t = self.jacobian_sparse(xv, measurements)
+                    if not is_sparse_matrix(H_t) or int(H_t.shape[1]) != n_st_h:
+                        return xv, zt, rt, o_c
+                    H_pq_t = H_t.tocsc()[:, hyb_pq_cols]
+                    sw_t = np.sqrt(np.maximum(w_c, 0.0))
+                    A_pq_t = H_pq_t.T.multiply(sw_t[None, :]).tocsc()
+                    rhs_pq_t = np.asarray(H_pq_t.T @ (w_c * rt), dtype=np.float64).ravel()
+                    dy_t, _ = hom_gp_solver.solve(A_pq_t, rhs_pq_t, return_factor_diag=False, damping=1.0e-10, auto_scale=False)
+                    dy_t = np.asarray(dy_t, dtype=np.float64).ravel()
+                    if dy_t.size == hyb_pq_cols.size and np.all(np.isfinite(dy_t)):
+                        for al_g in (1.0, 0.5):
+                            xp = xv.copy()
+                            xp[hyb_pq_cols] += al_g * dy_t
+                            self.evaluate(xp, measurements, out=zt)
+                            self._measurement_residual(z, zt, measurements, out=rt)
+                            op = self._weighted_objective(w_c, rt)
+                            if np.isfinite(op) and op < o_c:
+                                return xp, zt, rt, op
+                    return xv, zt, rt, o_c
+
+                for zi_cap, st_budget, st_tol_h in ((20.0, 16, 1.0e-2), (1.0e3, 16, 2.0e-3)):
+                    w_stage = np.where(hyb_constraint_col_mask, np.minimum(w_base_pos, zi_cap), w_base_pos)
+                    sw_stage = np.sqrt(w_stage)
+                    self.evaluate(x_h, measurements, out=z_h)
+                    self._measurement_residual(z, z_h, measurements, out=r_h)
+                    o_h = self._weighted_objective(w_stage, r_h)
+                    if hyb_pq_cols.size > 0:
+                        x_g, z_g, r_g, o_g = _hom_gp_h(x_h, w_stage, o_h)
+                        if z_g is not None and o_g < o_h:
+                            x_h, z_h, r_h, o_h = x_g, z_g, r_g, o_g
+                    lam_h = 0.0
+                    for st_i in range(1, st_budget + 1):
+                        H_h = self.jacobian_sparse(x_h, measurements)
+                        if not is_sparse_matrix(H_h):
+                            break
+                        H_h = H_h.tocsr()
+                        A_h = H_h.T.multiply(sw_stage[None, :]).tocsc()
+                        rhs_h = np.asarray(H_h.T @ (w_stage * r_h), dtype=np.float64).ravel()
+                        use_c_h = False
+                        if has_ac_curv_specs and ac_sub is not None:
+                            Vc_h, okc_h = ac_sub._build_ac_current_curvature_matrix(
+                                ac_curv_specs, x_h, r_h, w_stage, n_state=n_st_h, include_regular_ac_curv=(st_i >= 3)
+                            )
+                            if okc_h and Vc_h is not None:
+                                A_h = hstack([A_h, Vc_h], format="csc")
+                                use_c_h = True
+                        slv_h = hom_curv_solver if use_c_h else hom_solver
+                        if lam_h > 0.0:
+                            dm_h = np.asarray(H_h.power(2).T @ w_meas_only_h, dtype=np.float64).ravel()
+                            df_h = np.bincount(A_h.indices, weights=A_h.data * A_h.data, minlength=n_st_h)
+                            pos_dm_h = dm_h[dm_h > 1.0e-6]
+                            flr_h = 0.1 * float(np.median(pos_dm_h)) if pos_dm_h.size else 1.0
+                            deff_h = np.where((dm_h <= 1.0e-6) & (df_h > 1.0e-12), np.maximum(dm_h, flr_h), np.maximum(dm_h, 1.0e-8 * df_h))
+                            cs_h = np.where(df_h <= 1.0e-12, 1.0, 1.0 / np.sqrt(np.maximum(deff_h, 1.0e-12)))
+                            A_sc_h = A_h.copy()
+                            A_sc_h.data = A_h.data * cs_h[A_h.indices]
+                            dx_sc_h, _ = slv_h.solve(A_sc_h, rhs_h * cs_h, return_factor_diag=False, damping=lam_h, auto_scale=False)
+                            dx_h = np.asarray(dx_sc_h, dtype=np.float64) * cs_h
+                        else:
+                            dx_h, _ = slv_h.solve(A_h, rhs_h, return_factor_diag=False, damping=0.0, auto_scale=False)
+                            dx_h = np.asarray(dx_h, dtype=np.float64)
+                        if dx_h.size != n_st_h or not np.all(np.isfinite(dx_h)):
+                            lam_h = min(100.0, max(lam_h * 10.0, 1.0e-3))
+                            continue
+                        mv_h = float(np.max(np.abs(dx_h[v_cols]))) if v_cols.size else 0.0
+                        ma_h = float(np.max(np.abs(dx_h[a_cols]))) if a_cols.size else 0.0
+                        if max(mv_h, ma_h) < st_tol_h and lam_h <= 1.0e-2:
+                            break
+                        sc_h = 1.0
+                        if mv_h > 0.35:
+                            sc_h = min(sc_h, 0.35 / mv_h)
+                        if ma_h > 0.75:
+                            sc_h = min(sc_h, 0.75 / ma_h)
+                        acc_h = False
+                        for i_try_h, a_h in enumerate((sc_h, 0.5 * sc_h, 0.25 * sc_h)):
+                            xn_h = retract_complex_voltage_step(
+                                x_h, dx_h, a_h, hyb_pair_th, hyb_pair_v,
+                                other_v=hyb_other_v, v_min=v_min_bound, v_max=v_max_bound,
+                                a_min=a_min_bound, a_max=a_max_bound,
+                            )
+                            if ac_sub is not None and hyb_n_sw > 0 and hyb_sw_i_pos.size == hyb_n_sw:
+                                th_o_h, _ = ac_sub._unpack_state(x_h[: self.ac_n_state])
+                                th_n_h, _ = ac_sub._unpack_state(xn_h[: self.ac_n_state])
+                                dth_h = th_n_h[hyb_sw_i_pos] - th_o_h[hyb_sw_i_pos]
+                                cr_h, sr_h = np.cos(dth_h), np.sin(dth_h)
+                                ir0_h = x_h[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw]
+                                ii0_h = x_h[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw]
+                                xn_h[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] = ir0_h * cr_h - ii0_h * sr_h
+                                xn_h[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = ir0_h * sr_h + ii0_h * cr_h
+                            if _hybrid_state_out_of_bounds(xn_h):
+                                continue
+                            self.evaluate(xn_h, measurements, out=cand_z_est)
+                            self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
+                            on_h = self._weighted_objective(w_stage, cand_residual)
+                            if hyb_pq_cols.size > 0 and (
+                                (not np.isfinite(on_h))
+                                or on_h > o_h + max(1.0e-12, 1.0e-10 * (abs(o_h) + 1.0))
+                                or (i_try_h == 0 and st_i <= 3 and on_h > 0.5 * o_h)
+                            ):
+                                xg2, zg2, rg2, og2 = _hom_gp_h(xn_h, w_stage, on_h if np.isfinite(on_h) else o_h)
+                                if zg2 is not None and np.isfinite(og2) and og2 < (on_h if np.isfinite(on_h) else np.inf):
+                                    xn_h, on_h = xg2, og2
+                                    cand_z_est[:] = zg2
+                                    cand_residual[:] = rg2
+                            if np.isfinite(on_h) and on_h <= o_h + max(1.0e-12, 1.0e-10 * (abs(o_h) + 1.0)):
+                                x_h = xn_h
+                                z_h[:] = cand_z_est
+                                r_h[:] = cand_residual
+                                o_h = on_h
+                                acc_h = True
+                                lam_h = (0.0 if lam_h <= 1.0e-4 else lam_h * 0.25) if a_h >= 0.99 * sc_h else max(lam_h * 2.0, 1.0e-3)
+                                break
+                        if not acc_h:
+                            lam_h = min(100.0, max(lam_h * 10.0, 1.0e-2))
+
+                if _hybrid_state_out_of_bounds(x_h):
+                    return None
+                self.evaluate(x_h, measurements, out=z_h)
+                self._measurement_residual(z, z_h, measurements, out=r_h)
+                obj_full_h = self._weighted_objective(weight, r_h)
+                if hyb_pq_cols.size > 0:
+                    gp_fin = _try_so2_and_exact_gp_hyb(x_h, x_h, obj_full_h if np.isfinite(obj_full_h) else cur_full_obj, rotate_sw=False)
+                    if gp_fin is not None and np.isfinite(gp_fin[3]) and gp_fin[3] < (obj_full_h if np.isfinite(obj_full_h) else np.inf):
+                        x_h, z_h, r_h, obj_full_h = gp_fin
+                if np.isfinite(obj_full_h) and obj_full_h < 0.85 * cur_full_obj and not _hybrid_state_out_of_bounds(x_h):
+                    return x_h, z_h, r_h, obj_full_h
+            except Exception:
+                return None
+            return None
+
+        # 严格平启动存在显式功率/零阻抗开关/换流器线性子块时，先做 1 次 Golub-Pereyra 精确线性变分初始化
+        if (
+            x0 is None
+            and self.flat_start
+            and hyb_pq_cols.size > 0
+            and not _hybrid_state_out_of_bounds(x)
+        ):
+            self.evaluate(x, measurements, out=z_est)
+            self._measurement_residual(z, z_est, measurements, out=residual)
+            init_obj_gph = self._weighted_objective(weight, residual)
+            if np.isfinite(init_obj_gph) and init_obj_gph > 1.0e1:
+                gp_seed_h = _try_so2_and_exact_gp_hyb(x, x, init_obj_gph, rotate_sw=False)
+                if gp_seed_h is not None and gp_seed_h[3] < 0.95 * init_obj_gph:
+                    x, z_gp0, r_gp0, objective = gp_seed_h
+                    z_est[:] = z_gp0
+                    residual[:] = r_gp0
+                    z_est_dirty = False
+                    cached_initial_H = None
+
         eff_hyb_max_iter = (
             min(int(self.max_iter), max(1, int(_max_iter_cap)))
             if _max_iter_cap is not None
@@ -6829,6 +7140,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             used_sw_curv = False
             used_box_pin_step = False
             used_lm_guard_step = False
+            active_step_solver_h = None
             pinned_cols = np.empty(0, dtype=np.intp)
             cur_rhs_inf = np.inf
             rhs = None
@@ -7048,6 +7360,31 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if has_any_curv and V_curv is not None:
                             solve_operand = hstack([normal_operand, V_curv], format="csc")
                             used_sw_curv = True
+                        def _accept_undamped_scaled_hyb_step(dx_cand: np.ndarray) -> bool:
+                            """无阻尼正定方向仅因局部幅值略超阈值时，保形缩放试算 1 步；若目标显著下降则放行。"""
+                            if dx_cand.size != x.size or not np.all(np.isfinite(dx_cand)):
+                                return False
+                            if not np.isfinite(objective) or objective <= 1.0e-6:
+                                return False
+                            sc = 1.0
+                            if v_cols.size:
+                                mv = float(np.max(np.abs(dx_cand[v_cols])))
+                                if mv > 0.35:
+                                    sc = min(sc, 0.35 / mv)
+                            if a_cols.size:
+                                ma = float(np.max(np.abs(dx_cand[a_cols])))
+                                if ma > 0.75:
+                                    sc = min(sc, 0.75 / ma)
+                            if sc < 0.05:
+                                return False
+                            cand_x_u = x + sc * dx_cand
+                            if _hybrid_state_out_of_bounds(cand_x_u):
+                                return False
+                            self.evaluate(cand_x_u, measurements, out=cand_z_est)
+                            self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
+                            cand_obj_u = self._weighted_objective(weight, cand_residual)
+                            return bool(np.isfinite(cand_obj_u) and cand_obj_u < 0.75 * objective)
+
                         if pinned_cols.size > 0:
                             dx_pin, pin_ok, step_damping, _used_pin_lm_h = solve_box_pinned_with_lm_guard(
                                 solve_operand,
@@ -7057,7 +7394,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 step_damping=step_damping,
                                 box_pin_cache=box_pin_cache,
                                 needs_lm_guard_fn=_hybrid_dx_needs_lm_guard,
+                                constraint_col_mask=hyb_constraint_col_mask,
                                 lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
+                                accept_undamped_fn=_accept_undamped_scaled_hyb_step,
                             )
                             if _used_pin_lm_h:
                                 used_lm_guard_step = True
@@ -7066,6 +7405,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 normal_factor_diag = None
                                 solved_via_aat = True
                                 used_box_pin_step = True
+                                active_step_solver_h = box_pin_cache.get("solver")
                             else:
                                 pinned_cols = np.empty(0, dtype=np.intp)
                         if not used_box_pin_step:
@@ -7087,7 +7427,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 constraint_col_mask=hyb_constraint_col_mask,
                                 lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                                 check_solved_before_guard=True,
+                                accept_undamped_fn=_accept_undamped_scaled_hyb_step,
                             )
+                            active_step_solver_h = eff_aat_solver
                             if _used_aat_lm_h:
                                 used_lm_guard_step = True
                             if _aat_ok_h:
@@ -7275,6 +7617,31 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if verbose:
                     _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
                 break
+            # 记录交直流 P-LBFGS 割线对并按需生成零额外分解拟二阶方向
+            dx_plbfgs_hyb: Optional[np.ndarray] = None
+            if not used_frozen_step and rhs is not None and rhs.size == self.n_state:
+                hyb_free_mask = None
+                if pinned_cols.size > 0:
+                    hyb_free_mask = np.ones(self.n_state, dtype=bool)
+                    hyb_free_mask[pinned_cols] = False
+                hyb_plbfgs.observe(x, -rhs, active_mask=hyb_free_mask)
+                if (
+                    iteration >= 6
+                    and hyb_plbfgs.pair_count >= 2
+                    and active_step_solver_h is not None
+                    and hasattr(active_step_solver_h, "solve_with_cached_factor_scaled")
+                    and (
+                        step_damping > 0.0
+                        or backtrack_streak > 0
+                        or fullstep_osc_streak > 0
+                        or (np.isfinite(prev_max_correction) and prev_max_correction > 5.0e-3 and max_correction >= 0.75 * prev_max_correction)
+                    )
+                ):
+                    dx_plbfgs_hyb = hyb_plbfgs.compute_direction(
+                        -rhs,
+                        active_step_solver_h.solve_with_cached_factor_scaled,
+                        active_mask=hyb_free_mask,
+                    )
             # 物理信赖域步长限幅：防止单步过冲把盲节点电压或相角推入非物理发散区域
             step_scale = 1.0
             if v_cols.size and dx.size:
@@ -7289,37 +7656,91 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             accepted = False
             accepted_step = None
             used_boundary_proj = False
+            used_angle_wrap = False
+            used_so2_gp = False
+            used_plbfgs_step = False
             added_wall_nodes = False
             nonfinite_candidates = 0
             oob_candidates = 0
             previous_objective = objective
             x_before_step = x
+            sw_large_arc_h = False
+            if ac_sub is not None and hyb_n_sw > 0 and hyb_sw_i_pos.size == hyb_n_sw and a_cols.size > 0:
+                sw_mag_h = float(
+                    np.max(
+                        np.hypot(
+                            x[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw],
+                            x[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw],
+                        )
+                    )
+                )
+                da_step_h = float(np.max(np.abs(dx[a_cols]))) * base_step_scale
+                if (sw_mag_h >= 10.0 and da_step_h >= 0.04) or (sw_mag_h >= 100.0 and sw_mag_h * da_step_h >= 1.0):
+                    sw_large_arc_h = True
             ls_slope = (
                 -float(np.dot(rhs, dx))
                 if (not used_frozen_step and rhs is not None and rhs.size == dx.size)
                 else 0.0
             )
             max_ls_trials = 1 if (used_frozen_step and not used_woodbury_step) else 16
+            so2_gp_tried_h = 0
+            so2_gp_budget_h = 1 if int(self.n_state) >= 8000 else 2
             for _attempt in range(max_ls_trials):
                 candidate = x + step_scale * dx
+                cand_wrapped = _wrap_hyb_angles_s1(candidate)
                 if _hybrid_state_out_of_bounds(candidate):
                     oob_candidates += 1
-                    # 严禁为避开单个越界节点把全局步长压成贴墙微步空转：最多折半 3 次即尝试投影接入活跃集或切向 LM 阻尼
+                    # 严禁为避开单个越界节点把全局步长压成贴墙微步空转：最多折半 3 次即尝试内点分数保正投影+SO(2)/精确GP接入
                     if oob_candidates >= 3:
                         if (
                             boundary_proj_streak < 6
                             and v_cols.size
                         ):
                             proj_scales = (base_step_scale, step_scale) if base_step_scale > step_scale * 1.01 else (step_scale,)
+                            prev_v_s = x[v_cols]
+                            v_frac_lo_h = np.maximum(v_min_bound + 1e-4, 0.5 * prev_v_s)
+                            v_frac_hi_h = np.minimum(v_max_bound - 1e-4, 1.5 * prev_v_s)
                             for ps in proj_scales:
                                 proj_cand = x + ps * dx
-                                proj_cand[v_cols] = np.clip(proj_cand[v_cols], v_min_bound + 1e-6, v_max_bound - 1e-6)
+                                proj_wrapped = _wrap_hyb_angles_s1(proj_cand)
+                                pv = np.clip(proj_cand[v_cols], v_frac_lo_h, v_frac_hi_h)
+                                proj_cand[v_cols] = np.clip(pv, v_min_bound + 1e-6, v_max_bound - 1e-6)
                                 if not _hybrid_state_out_of_bounds(proj_cand):
                                     self.evaluate(proj_cand, measurements, out=cand_z_est)
                                     self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
                                     proj_obj = self._weighted_objective(weight, cand_residual)
+                                    if hyb_pair_th.size > 0 and (
+                                        (not np.isfinite(proj_obj)) or proj_obj >= objective - max(1e-12, 1e-5 * (abs(objective) + 1.0))
+                                    ):
+                                        cv_cand = retract_complex_voltage_step(
+                                            x, dx, ps, hyb_pair_th, hyb_pair_v,
+                                            other_v=hyb_other_v, v_min=v_min_bound, v_max=v_max_bound,
+                                            a_min=a_min_bound, a_max=a_max_bound,
+                                        )
+                                        if not _hybrid_state_out_of_bounds(cv_cand):
+                                            z_cv = np.empty_like(z_est)
+                                            r_cv = np.empty_like(residual)
+                                            self.evaluate(cv_cand, measurements, out=z_cv)
+                                            self._measurement_residual(z, z_cv, measurements, out=r_cv)
+                                            cv_obj = self._weighted_objective(weight, r_cv)
+                                            if np.isfinite(cv_obj) and cv_obj < (proj_obj if np.isfinite(proj_obj) else np.inf):
+                                                proj_cand = cv_cand
+                                                cand_z_est[:] = z_cv
+                                                cand_residual[:] = r_cv
+                                                proj_obj = cv_obj
+                                                proj_wrapped = bool(a_cols.size > 0 and np.any(np.abs(proj_cand[a_cols] - x[a_cols]) > 1.5))
+                                    proj_used_gp_h = False
+                                    if hyb_pq_cols.size > 0 and so2_gp_tried_h < so2_gp_budget_h and (
+                                        (not np.isfinite(proj_obj)) or proj_obj >= objective - max(1e-12, 1e-5 * (abs(objective) + 1.0))
+                                    ):
+                                        so2_gp_tried_h += 1
+                                        gp_res_h = _try_so2_and_exact_gp_hyb(x, proj_cand, min(objective, proj_obj) if np.isfinite(proj_obj) else objective)
+                                        if gp_res_h is not None:
+                                            proj_cand, z_gph, r_gph, proj_obj = gp_res_h
+                                            cand_z_est[:] = z_gph
+                                            cand_residual[:] = r_gph
+                                            proj_used_gp_h = True
                                     if np.isfinite(proj_obj) and proj_obj < objective - max(1e-12, 1e-5 * (abs(objective) + 1.0)):
-                                        prev_v_s = x[v_cols]
                                         new_v_s = proj_cand[v_cols]
                                         prev_wall = int(np.count_nonzero((prev_v_s <= v_min_bound + 1e-4) | (prev_v_s >= v_max_bound - 1e-4)))
                                         new_wall = int(np.count_nonzero((new_v_s <= v_min_bound + 1e-4) | (new_v_s >= v_max_bound - 1e-4)))
@@ -7333,6 +7754,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                             residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                                         accepted_step = ps
                                         used_boundary_proj = True
+                                        used_angle_wrap = proj_wrapped
+                                        used_so2_gp = proj_used_gp_h
                                         added_wall_nodes = new_wall > prev_wall
                                         boundary_proj_streak = 0 if added_wall_nodes else (boundary_proj_streak + 1)
                                         accepted = True
@@ -7350,7 +7773,71 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if start is not None:
                     self._record_profile_time("solve.residual_objective", time.perf_counter() - start)
                 objective_tol = max(1e-12, 1e-10 * (abs(objective) + 1.0))
+                if (
+                    hyb_pq_cols.size > 0
+                    and (not used_frozen_step)
+                    and so2_gp_tried_h < so2_gp_budget_h
+                    and (
+                        sw_large_arc_h
+                        or (not np.isfinite(candidate_objective))
+                        or candidate_objective > objective + objective_tol
+                        or (
+                            _attempt == 0
+                            and (
+                                (iteration == 1 and objective > 1.0e2)
+                                or (max_correction >= 0.05 and candidate_objective > 0.85 * objective and objective > 1.0e-2)
+                            )
+                        )
+                    )
+                ):
+                    so2_gp_tried_h += 1
+                    ref_oh = candidate_objective if np.isfinite(candidate_objective) else objective
+                    gp_need_h = (0.99 * ref_oh) if (np.isfinite(candidate_objective) and candidate_objective <= objective + objective_tol) else (objective + objective_tol)
+                    gp_res_h = _try_so2_and_exact_gp_hyb(x, candidate, gp_need_h)
+                    if gp_res_h is not None and gp_res_h[3] < gp_need_h:
+                        candidate, z_gph, r_gph, candidate_objective = gp_res_h
+                        cand_z_est[:] = z_gph
+                        cand_residual[:] = r_gph
+                        used_so2_gp = True
                 if np.isfinite(candidate_objective) and candidate_objective <= objective + objective_tol:
+                    if (
+                        _attempt == 0
+                        and dx_plbfgs_hyb is not None
+                        and candidate_objective > 0.25 * objective
+                        and objective > 1.0e-6
+                    ):
+                        sc_lb = 1.0
+                        if v_cols.size:
+                            mv_lb = float(np.max(np.abs(dx_plbfgs_hyb[v_cols])))
+                            if mv_lb > 0.35:
+                                sc_lb = min(sc_lb, 0.35 / mv_lb)
+                        if a_cols.size:
+                            ma_lb = float(np.max(np.abs(dx_plbfgs_hyb[a_cols])))
+                            if ma_lb > 0.75:
+                                sc_lb = min(sc_lb, 0.75 / ma_lb)
+                        best_lb_h = None
+                        best_lb_o = candidate_objective
+                        z_lb_t = np.empty_like(z_est)
+                        r_lb_t = np.empty_like(residual)
+                        for al_lb in (sc_lb, 0.5 * sc_lb):
+                            c_lb = x + al_lb * dx_plbfgs_hyb
+                            w_lb = _wrap_hyb_angles_s1(c_lb)
+                            if _hybrid_state_out_of_bounds(c_lb):
+                                continue
+                            self.evaluate(c_lb, measurements, out=z_lb_t)
+                            self._measurement_residual(z, z_lb_t, measurements, out=r_lb_t)
+                            o_lb = self._weighted_objective(weight, r_lb_t)
+                            if np.isfinite(o_lb) and o_lb < best_lb_o - max(1.0e-12, 1.0e-6 * (abs(objective) + 1.0)):
+                                best_lb_o = o_lb
+                                best_lb_h = (c_lb, z_lb_t.copy(), r_lb_t.copy(), o_lb, w_lb)
+                                break
+                        if best_lb_h is not None:
+                            candidate, z_lb_w, r_lb_w, candidate_objective, cand_wrapped = best_lb_h
+                            cand_z_est[:] = z_lb_w
+                            cand_residual[:] = r_lb_w
+                            used_plbfgs_step = True
+                        else:
+                            hyb_plbfgs.shrink_oldest()
                     x = candidate
                     objective = candidate_objective
                     # Swap the accepted candidate buffers into the main role.
@@ -7361,8 +7848,48 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     else:
                         residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                     accepted_step = step_scale
+                    used_angle_wrap = cand_wrapped
                     accepted = True
                     break
+                if _attempt == 0 and dx_plbfgs_hyb is not None:
+                    sc_lb = 1.0
+                    if v_cols.size:
+                        mv_lb = float(np.max(np.abs(dx_plbfgs_hyb[v_cols])))
+                        if mv_lb > 0.35:
+                            sc_lb = min(sc_lb, 0.35 / mv_lb)
+                    if a_cols.size:
+                        ma_lb = float(np.max(np.abs(dx_plbfgs_hyb[a_cols])))
+                        if ma_lb > 0.75:
+                            sc_lb = min(sc_lb, 0.75 / ma_lb)
+                    z_lb_t = np.empty_like(z_est)
+                    r_lb_t = np.empty_like(residual)
+                    lb_rescued_h = False
+                    for al_lb in (sc_lb, 0.5 * sc_lb):
+                        c_lb = x + al_lb * dx_plbfgs_hyb
+                        w_lb = _wrap_hyb_angles_s1(c_lb)
+                        if _hybrid_state_out_of_bounds(c_lb):
+                            continue
+                        self.evaluate(c_lb, measurements, out=z_lb_t)
+                        self._measurement_residual(z, z_lb_t, measurements, out=r_lb_t)
+                        o_lb = self._weighted_objective(weight, r_lb_t)
+                        if np.isfinite(o_lb) and o_lb <= objective + objective_tol:
+                            x = c_lb
+                            objective = o_lb
+                            z_est[:] = z_lb_t
+                            residual[:] = r_lb_t
+                            if active_weight_mask is not None:
+                                residual_inf = float(np.linalg.norm(residual[active_weight_mask], np.inf)) if effective_n_meas else 0.0
+                            else:
+                                residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                            accepted_step = al_lb
+                            used_angle_wrap = w_lb
+                            used_plbfgs_step = True
+                            accepted = True
+                            lb_rescued_h = True
+                            break
+                    if lb_rescued_h:
+                        break
+                    hyb_plbfgs.shrink_oldest()
                 if not np.isfinite(candidate_objective):
                     nonfinite_candidates += 1
                     if nonfinite_candidates >= 4:
@@ -7467,7 +7994,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 boundary_proj_streak = 0
             prev_step_accepted = (
                 False
-                if (used_woodbury_step or used_sw_curv or used_box_pin_step)
+                if (used_woodbury_step or used_sw_curv or used_box_pin_step or used_so2_gp or used_plbfgs_step)
                 else (True if (used_frozen_step or step_damping == 0.0) else False)
             )
             last_step_max_correction = prev_max_correction
@@ -7480,6 +8007,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 accepted_step is not None
                 and accepted_step >= 0.95
                 and not used_boundary_proj
+                and not used_angle_wrap
+                and not used_so2_gp
+                and not used_plbfgs_step
                 and not used_frozen_step
                 and max_correction > self.tol
             ):
@@ -7584,20 +8114,29 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     fullstep_osc_streak = 0
                     hyb_micro_damp_streak = 0
                 elif (
-                    0.0 < force_lm_damping <= 1.0e-3
+                    force_lm_damping > 0.0
                     and accepted_step is not None
                     and accepted_step >= 0.95
                     and objective < previous_objective
                     and max_correction <= 1.05 * last_step_max_correction
+                    and (
+                        force_lm_damping <= 1.0e-3
+                        or (force_lm_damping <= 2.0 and core_dx_lm <= 2.5e-2)
+                    )
                 ):
                     hyb_micro_damp_streak = locals().get("hyb_micro_damp_streak", 0) + 1
                     hyb_micro_damp_resets = locals().get("hyb_micro_damp_resets", 0)
-                    if hyb_micro_damp_streak >= 6 and hyb_micro_damp_resets < 2:
-                        force_lm_damping = 0.0
-                        curvature_damping_active = False
-                        backtrack_streak = 0
-                        fullstep_osc_streak = 0
-                        tr_ctrl.reset()
+                    need_h_md = 4 if (force_lm_damping > 1.0e-3 and core_dx_lm <= 2.5e-2) else 6
+                    if hyb_micro_damp_streak >= need_h_md and hyb_micro_damp_resets < 6:
+                        if force_lm_damping <= 1.0e-5:
+                            force_lm_damping = 0.0
+                            curvature_damping_active = False
+                            backtrack_streak = 0
+                            fullstep_osc_streak = 0
+                            tr_ctrl.reset()
+                        else:
+                            force_lm_damping = max(force_lm_damping * 0.05, 1.0e-6)
+                            tr_ctrl._last_safe_nonzero = min(tr_ctrl._last_safe_nonzero, force_lm_damping)
                         hyb_micro_damp_streak = 0
                         hyb_micro_damp_resets += 1
                 else:
@@ -7622,6 +8161,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             # 一步精确消去盲区同母线多发荷/负荷差模方向在弱伪量测或 LM 阻尼压制下的巨幅摆动与长尾慢漂移
             if (
                 hyb_pq_cols.size > 0
+                and (not used_so2_gp)
                 and (step_damping > 0.0 or iteration >= 6)
                 and H is not None
                 and is_sparse_matrix(H)
@@ -7629,7 +8169,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             ):
                 core_max_h = float(np.max(np.abs(dx[hyb_core_cols]))) if hyb_core_cols.size else 0.0
                 pq_max_h = float(np.max(np.abs(dx[hyb_pq_cols])))
-                core_settled_pq_dom = core_max_h <= 1.0e-2 and pq_max_h > max(10.0 * core_max_h, 1.0e-2)
+                core_settled_pq_dom = core_max_h <= 8.0e-2 and pq_max_h > max(5.0 * core_max_h, 5.0e-3)
                 if core_settled_pq_dom or (
                     (iteration % 3 == 0)
                     and (
@@ -7637,45 +8177,26 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         or (core_max_h <= 8.0e-2 and pq_max_h > max(8.0 * core_max_h, 0.5))
                     )
                 ):
-                    try:
-                        from scipy.sparse.linalg import spsolve as sp_spsolve
-
-                        H_pq_h = H.tocsc()[:, hyb_pq_cols]
-                        w_pos_h = np.maximum(weight, 0.0)
-                        WH_pq_h = H_pq_h.multiply(w_pos_h[:, None])
-                        n_pq_h = int(hyb_pq_cols.size)
-                        G_pq_h = (
-                            H_pq_h.T @ WH_pq_h + diags(np.full(n_pq_h, 1.0e-10, dtype=np.float64), format="csc")
-                        ).tocsc()
-                        rhs_pq_h = np.asarray(H_pq_h.T @ (w_pos_h * residual), dtype=np.float64).ravel()
-                        dx_pq_h = np.asarray(sp_spsolve(G_pq_h, rhs_pq_h), dtype=np.float64).ravel()
-                        if dx_pq_h.size == n_pq_h and np.all(np.isfinite(dx_pq_h)):
-                            for pq_alpha_h in (1.0, 0.5):
-                                x_pq_h = x.copy()
-                                x_pq_h[hyb_pq_cols] += pq_alpha_h * dx_pq_h
-                                self.evaluate(x_pq_h, measurements, out=cand_z_est)
-                                self._measurement_residual(z, cand_z_est, measurements, out=cand_residual)
-                                pq_obj_h = self._weighted_objective(weight, cand_residual)
-                                if np.isfinite(pq_obj_h) and pq_obj_h < objective - max(
-                                    1e-12, 1e-10 * (abs(objective) + 1.0)
-                                ):
-                                    x = x_pq_h
-                                    z_est, cand_z_est = cand_z_est, z_est
-                                    residual, cand_residual = cand_residual, residual
-                                    objective = pq_obj_h
-                                    objective_change = abs(previous_objective - objective)
-                                    if active_weight_mask is not None:
-                                        residual_inf = (
-                                            float(np.linalg.norm(residual[active_weight_mask], np.inf))
-                                            if effective_n_meas
-                                            else 0.0
-                                        )
-                                    else:
-                                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                                    prev_step_accepted = False
-                                    break
-                    except Exception:
-                        pass
+                    gp_post_h = _try_so2_and_exact_gp_hyb(
+                        x,
+                        x,
+                        objective - max(1e-12, 1e-10 * (abs(objective) + 1.0)),
+                        rotate_sw=False,
+                    )
+                    if gp_post_h is not None:
+                        x, z_gph, r_gph, objective = gp_post_h
+                        z_est[:] = z_gph
+                        residual[:] = r_gph
+                        objective_change = abs(previous_objective - objective)
+                        if active_weight_mask is not None:
+                            residual_inf = (
+                                float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                                if effective_n_meas
+                                else 0.0
+                            )
+                        else:
+                            residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                        prev_step_accepted = False
             if accepted_step is not None and accepted_step < 1e-3 and max_correction > 1e-2:
                 micro_step_streak += 1
                 fullstep_osc_streak = 0
@@ -7689,7 +8210,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     micro_step_streak = 0
                     backtrack_streak = 0
                     prev_step_accepted = False
-            elif accepted_step is not None and accepted_step < 0.5 and max_correction > 10.0 * self.tol and not added_wall_nodes:
+            elif (
+                accepted_step is not None
+                and accepted_step < 0.5
+                and accepted_step < 0.99 * base_step_scale
+                and max_correction > 10.0 * self.tol
+                and not added_wall_nodes
+            ):
                 micro_step_streak = 0
                 fullstep_osc_streak = 0
                 if accepted_step < 0.05 and objective_change <= max(1e-12, 1e-4 * (abs(previous_objective) + 1.0)):
@@ -7703,7 +8230,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         prev_step_accepted = False
                 else:
                     slow_micro_streak = 0
-                backtrack_streak += 4
+                strong_drop_bt_h = (
+                    np.isfinite(previous_objective)
+                    and previous_objective > 1.0e-9
+                    and objective <= 0.92 * previous_objective
+                )
+                backtrack_streak += 1 if strong_drop_bt_h else 4
                 if backtrack_streak >= 12 and ((solved_via_aat and aat_solver is not None) or gain is not None):
                     if force_lm_damping < 10.0:
                         hint_base = min(2.0, max(0.1, float(_hint_lm_damping))) if float(_hint_lm_damping) > 0.0 else 0.1
@@ -7935,6 +8467,135 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             in_hyb_coarse_phase = bool(eff_bdr_coarse_stop or coarse_lb_sq is not None)
             if np.isfinite(objective):
                 hyb_obj_window.append(float(objective))
+            _n_act_hom_h = max(int(effective_n_meas) if effective_n_meas else int(weight.size), 1)
+            if (
+                not hyb_homotopy_restart_done
+                and not in_hyb_coarse_phase
+                and self.flat_start
+                and x0 is None
+                and hyb_constraint_col_mask is not None
+                and iteration >= 18
+                and np.isfinite(objective)
+                and (2.0 * objective / float(_n_act_hom_h)) > 0.05
+                and (
+                    step_damping >= 1.0e-2
+                    or pinned_cols.size > 0
+                    or max_correction > 5.0e-3
+                    or (len(hyb_obj_window) >= 6 and objective > 0.85 * hyb_obj_window[-6])
+                )
+            ):
+                hom_res_h = _try_hyb_zi_homotopy_restart(objective)
+                if hom_res_h is not None:
+                    x, z_h_new, r_h_new, objective = hom_res_h
+                    z_est[:] = z_h_new
+                    residual[:] = r_h_new
+                    if active_weight_mask is not None:
+                        residual_inf = float(np.linalg.norm(residual[active_weight_mask], np.inf)) if effective_n_meas else 0.0
+                    else:
+                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                    force_lm_damping = 0.0
+                    curvature_damping_active = False
+                    tr_ctrl.reset()
+                    aa_accel.reset()
+                    hyb_plbfgs.reset()
+                    box_pin_cache.clear()
+                    backtrack_streak = 0
+                    micro_step_streak = 0
+                    slow_micro_streak = 0
+                    fullstep_osc_streak = 0
+                    boundary_proj_streak = 0
+                    lm_guard_streak = 0
+                    curv_stagnation_streak = 0
+                    curv_stagnation_best_g = np.inf
+                    flat_valley_streak = 0
+                    box_kkt_stagnation_streak = 0
+                    micro_damp_full_streak = 0
+                    micro_damp_resets = 0
+                    prev_step_accepted = False
+                    continue
+            # 后期强弯曲阻尼乒乓慢降区：触发冻结稳定预条件器 H_0 的零分解 P-LBFGS 尾部抛光（带冷却间隔）
+            if (
+                hyb_frozen_polish_count < 10
+                and (iteration - hyb_last_polish_iter) >= 12
+                and not in_hyb_coarse_phase
+                and iteration >= 35
+                and len(hyb_obj_window) >= 12
+                and np.isfinite(objective)
+                and objective > 0.985 * hyb_obj_window[-11]
+                and max_correction > self.tol
+                and not _hybrid_state_out_of_bounds(x)
+            ):
+                hyb_frozen_polish_count += 1
+                hyb_last_polish_iter = iteration
+
+                def _eval_zr_hyb_pol(xv: np.ndarray):
+                    zt = np.empty_like(z_est)
+                    rt = np.empty_like(residual)
+                    self.evaluate(xv, measurements, out=zt)
+                    self._measurement_residual(z, zt, measurements, out=rt)
+                    return zt, rt, float(self._weighted_objective(weight, rt))
+
+                def _retract_sw_hyb_pol(xo: np.ndarray, xn: np.ndarray) -> None:
+                    if ac_sub is not None and hyb_n_sw > 0 and hyb_sw_i_pos.size == hyb_n_sw:
+                        th_o, _ = ac_sub._unpack_state(xo[: self.ac_n_state])
+                        th_n, _ = ac_sub._unpack_state(xn[: self.ac_n_state])
+                        dth_p = th_n[hyb_sw_i_pos] - th_o[hyb_sw_i_pos]
+                        if bool(np.any(np.abs(dth_p) > 1.0e-6)):
+                            cr_p, sr_p = np.cos(dth_p), np.sin(dth_p)
+                            ir0 = xo[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw]
+                            ii0 = xo[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw]
+                            # 精确一阶切合 SO(2) 李群回拉：I_new = (I_0 + ΔI_lin - j I_0 Δθ) e^{jΔθ}
+                            # 泰勒展开至一阶严格等于 I_0 + ΔI_lin（保证严格下降性），同时精确消除大开关电流二阶向心弧偏
+                            dr_body = (xn[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] - ir0) + ii0 * dth_p
+                            di_body = (xn[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] - ii0) - ir0 * dth_p
+                            br = ir0 + dr_body
+                            bi = ii0 + di_body
+                            xn[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] = br * cr_p - bi * sr_p
+                            xn[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = br * sr_p + bi * cr_p
+
+                pol_res_h = run_frozen_h0_plbfgs_polish(
+                    x,
+                    objective,
+                    weight,
+                    eval_zr_fn=_eval_zr_hyb_pol,
+                    jac_fn=lambda xv: self.jacobian_sparse(xv, measurements),
+                    v_cols=v_cols.astype(np.int64, copy=False),
+                    a_cols=a_cols.astype(np.int64, copy=False),
+                    v_min=v_min_bound,
+                    v_max=v_max_bound,
+                    oob_fn=_hybrid_state_out_of_bounds,
+                    wrap_angles_fn=_wrap_hyb_angles_s1,
+                    retract_fn=_retract_sw_hyb_pol if hyb_n_sw > 0 else None,
+                    constraint_col_mask=hyb_constraint_col_mask,
+                    gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_hyb(xv, xv, oc, rotate_sw=False)) if hyb_pq_cols.size > 0 else None,
+                    beta=1.0e-2,
+                    max_steps=60,
+                    memory=14,
+                )
+                if pol_res_h is not None:
+                    x_p, z_p, r_p, o_p, kkt_p, core_dx_p = pol_res_h
+                    x = x_p
+                    z_est[:] = z_p
+                    residual[:] = r_p
+                    objective = o_p
+                    if active_weight_mask is not None:
+                        residual_inf = float(np.linalg.norm(residual[active_weight_mask], np.inf)) if effective_n_meas else 0.0
+                    else:
+                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                    aa_accel.reset()
+                    hyb_plbfgs.reset()
+                    prev_step_accepted = False
+                    if (
+                        np.isfinite(kkt_p)
+                        and kkt_p <= max(5.0e-5, 50.0 * self.tol)
+                        and np.isfinite(core_dx_p)
+                        and core_dx_p <= 5.0e-3
+                        and not _hybrid_state_out_of_bounds(x)
+                    ):
+                        converged = True
+                        max_correction = min(max_correction, max(kkt_p, core_dx_p))
+                        final_quantities_current = False
+                        break
             if (
                 in_hyb_coarse_phase
                 and not used_woodbury_step
@@ -9150,7 +9811,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 sub_k[np.isin(mt_me, q_c)] = 5
             if tr_c:
                 sub_k[np.isin(mt_me, tr_c)] = 6
-            for dom_base, prefix_s in ((20, "Gas"), (30, "Heat"), (40, "Hydro"), (50, "Steam")):
+            for dom_base, prefix_s in ((20, "Gas"), (30, "Heat"), (40, "Hydro"), (50, "Steam"), (60, "Water")):
                 dom_codes = [int(code) for name, code in DEVICE_TYPE_CODES.items() if name.startswith(prefix_s)]
                 if dom_codes:
                     dm = np.isin(dt_me, dom_codes)
@@ -11288,17 +11949,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
                     batch_min_norm = float(threshold)
-                    use_fast_hops_hyb = _meas_cap_base >= 300 and (
-                        auto_burst_hyb or (_raw_max_remove is None and self.params.max_remove is None)
+                    # 仅在求解已收敛态才允许在大规模网络中降至 min_hops=2 快速批剔；非收敛态严格守住 min_hops=3 防连锁误删
+                    use_fast_hops_hyb = bool(result.converged) and _meas_cap_base >= 300 and (
+                        auto_burst_hyb
+                        or (_raw_max_remove is None and self.params.max_remove is None)
+                        or (remaining_quota >= 6 and eff_round_cap >= 4)
                     )
+                    # 批删严格守住 min_hops >= 2 的安全拓扑隔离底线，防止超大规模网络中 1 跳激进批删引发紧邻坏数据涂抹误删
                     batch_hops = (
-                        1
-                        if (use_fast_hops_hyb and len(valid_cands) >= 32 and cands_norms[0] >= max(10.0, 2.5 * float(threshold)))
-                        else (
-                            2
-                            if (use_fast_hops_hyb and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
-                            else 3
-                        )
+                        2
+                        if (use_fast_hops_hyb and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
+                        else 3
                     )
                     batch_max = min(eff_round_cap, remaining_quota)
                     if dynamic_batch_cap is not None:

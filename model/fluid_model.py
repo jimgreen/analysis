@@ -605,7 +605,11 @@ class FluidNetwork:
             if id(item) not in live_exch_ids:
                 inactive_by_type.setdefault("HeatExchanger", set()).add(str(item.name))
         live_edge_ids = {id(edge) for edge in self.edges}
-        ctrl_type = f"{self.prefix}Pump" if self.thermal else (f"{self.prefix}PressureReducer" if self.steam else f"{self.prefix}Compressor")
+        ctrl_type = (
+            f"{self.prefix}Pump"
+            if (self.thermal or self.prefix == "Water")
+            else (f"{self.prefix}PressureReducer" if self.steam else f"{self.prefix}Compressor")
+        )
         for edge in all_edges:
             if id(edge) not in live_edge_ids:
                 kind = str(getattr(edge, "kind", "PIPE")).upper()
@@ -1266,17 +1270,18 @@ class FluidNetwork:
 
 
 def _medium_from_model(model, prefix: str, thermal: bool, steam: bool = False) -> FluidMedium:
+    is_liquid = bool(thermal or prefix == "Water")
     rows = list(getattr(model, f"{prefix}Medium", ()) or ())
     if not rows:
         return FluidMedium(
-            density=998.0 if thermal else (4.0 if steam else (0.08375 if prefix == "Hydro" else 0.8)),
+            density=998.0 if is_liquid else (4.0 if steam else (0.08375 if prefix == "Hydro" else 0.8)),
             molar_mass=0.002016 if prefix == "Hydro" else 0.018,
             heat_capacity=2.08 if steam else 4.186,
         )
     row = rows[0]
     flow_factor_value = getattr(row, "flow_factor", None)
     return FluidMedium(
-        density=_float(row, "density", 998.0 if thermal else 0.8),
+        density=_float(row, "density", 998.0 if is_liquid else 0.8),
         compressibility=_float(row, "compressibility", 1.0),
         molar_mass=_float(row, "molar_mass", 0.002016 if prefix == "Hydro" else 0.018),
         temperature=_float(row, "temperature", 288.15),
@@ -1601,7 +1606,8 @@ def build_fluid_network_from_model(
     controller_suffix: Optional[str] = None,
     source: Optional[Path] = None,
 ) -> FluidNetwork:
-    controller_suffix = controller_suffix or ("Pump" if thermal else "Compressor")
+    is_liquid = bool(thermal or prefix == "Water")
+    controller_suffix = controller_suffix or ("Pump" if is_liquid else "Compressor")
     sources = _parse_sources(model, prefix, thermal)
     storages = _parse_storages(model, prefix, thermal)
     loads = _parse_loads(model, prefix)
@@ -1622,8 +1628,8 @@ def build_fluid_network_from_model(
             model,
             prefix,
             controller_suffix,
-            "pump" if thermal else ("pressure_reducer" if steam else "compressor"),
-            GAIN_CONTROL if thermal else RATIO_CONTROL,
+            "pump" if is_liquid else ("pressure_reducer" if steam else "compressor"),
+            GAIN_CONTROL if is_liquid else RATIO_CONTROL,
         ),
         heat_exchangers=heat_exchangers,
         explicit_return=(

@@ -82,6 +82,8 @@ try:
         ACThreePortResult,
         ACTwoPortResult,
         LazyResultDict,
+        ac_small_impedance_branch_mask,
+        ac_small_impedance_transformer_mask,
         allocate_grouped_residual,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
@@ -91,6 +93,7 @@ try:
         normalize_result_mode as _normalize_lf_result_mode,
         optional_ppc_vector,
         result_name_list,
+        select_safe_zero_impedance_edges,
     )
 except ImportError:  # pragma: no cover - direct script import path
     from common import (
@@ -100,6 +103,8 @@ except ImportError:  # pragma: no cover - direct script import path
         ACThreePortResult,
         ACTwoPortResult,
         LazyResultDict,
+        ac_small_impedance_branch_mask,
+        ac_small_impedance_transformer_mask,
         allocate_grouped_residual,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
@@ -109,6 +114,7 @@ except ImportError:  # pragma: no cover - direct script import path
         normalize_result_mode as _normalize_lf_result_mode,
         optional_ppc_vector,
         result_name_list,
+        select_safe_zero_impedance_edges,
     )
 try:
     from lfcore.solver_common import (
@@ -294,6 +300,8 @@ def three_winding_transformer_stamp_vectorized(
     j_shift=0.0,
     k_tap=1.0,
     k_shift=0.0,
+    *,
+    zero_impedance_threshold: float = 0.0,
 ):
     """Return the Kron-reduced 3x3 terminal admittance stamp.
 
@@ -341,14 +349,22 @@ def three_winding_transformer_stamp_vectorized(
     tapc = tap * np.exp(1j * np.deg2rad(shift))
     z_flat = z.reshape(-1, 3)
     tapc_flat = tapc.reshape(-1, 3)
-    zero_arm = np.abs(z_flat) <= 1e-12
-    zero_count = np.count_nonzero(zero_arm, axis=1)
-    invalid = np.flatnonzero(zero_count > 1)
+    exact_zero_arm = np.abs(z_flat) <= 1e-12
+    exact_zero_count = np.count_nonzero(exact_zero_arm, axis=1)
+    invalid = np.flatnonzero(exact_zero_count > 1)
     if invalid.size:
         raise ValueError(
             "ACThreeWindingTransformer cannot contain more than one zero-impedance winding; "
             f"invalid flattened row(s): {invalid.tolist()}"
         )
+    zero_arm = exact_zero_arm.copy()
+    thr = float(zero_impedance_threshold or 0.0)
+    if thr > 0.0:
+        small_arm = (np.abs(z_flat.real) < thr) & (np.abs(z_flat.imag) < thr)
+        promote = (exact_zero_count == 0) & (np.count_nonzero(small_arm, axis=1) == 1)
+        if np.any(promote):
+            zero_arm[promote] = small_arm[promote]
+    zero_count = np.count_nonzero(zero_arm, axis=1)
 
     y_flat = np.divide(
         1.0,
@@ -455,6 +471,13 @@ class ACPowerFlowCalc:
         self.tol = self.params.tol
         self.max_iter = self.params.max_iter
         self.min_voltage = self.params.min_voltage
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
+        self._small_z_branch_rows = np.empty(0, dtype=np.int32)
+        self._small_z_branch_a = np.empty(0, dtype=np.int32)
+        self._small_z_branch_b = np.empty(0, dtype=np.int32)
+        self._small_z_transformer_rows = np.empty(0, dtype=np.int32)
+        self._small_z_transformer_a = np.empty(0, dtype=np.int32)
+        self._small_z_transformer_b = np.empty(0, dtype=np.int32)
         # 用户请求的求解器名原样保留，便于上层日志/测试断言；实际 callable
         # 由 _resolve_linear_solver 决定，未安装时回退 SuperLU。
         self.linear_solver = str(linear_solver or "pyklu").strip().lower()
@@ -1020,7 +1043,17 @@ class ACPowerFlowCalc:
         self.slack_node = -1
 
         self._prepare_ppc_devices(branch, transformer, gen, load, shunt, zero_branch, switch, active_node)
-        self._prepare_ppc_y_matrix(branch, transformer, three_winding_transformer, shunt)
+        self._prepare_ppc_y_matrix(
+            branch,
+            transformer,
+            three_winding_transformer,
+            shunt,
+            zero_branch=zero_branch,
+            switch=switch,
+            active_bus=active_node,
+            breaker=breaker,
+            acac=acac,
+        )
         self._prepare_ppc_zero_edges(zero_branch, switch, active_node, breaker)
         has_acac_rows = bool(acac is not None and acac.size > 0)
         self._finalize_prepared_arrays(defer_full_pattern=has_acac_rows)
@@ -1279,58 +1312,262 @@ class ACPowerFlowCalc:
             if external_refs.size == 0:
                 raise RuntimeError("电网中无平衡节点，无法进行潮流计算")
 
-    def _prepare_ppc_y_matrix(self, branch, transformer, three_winding_transformer, shunt):
+    def _build_ac_controlled_voltage_mask(self, acac=None) -> np.ndarray:
+        """构建交流定压受控节点掩码（Slack/PV/定压并联/外部控压/ACAC 控压端）。"""
+        controlled = np.asarray(self.node_type != AC_NODE_TYPE_PQ, dtype=bool).copy()
+        for key in ("_external_angle_reference_node_ids", "_external_voltage_control_node_ids"):
+            node_ids = np.asarray(self.ppc.get(key, ()), dtype=np.int64)
+            if not node_ids.size:
+                continue
+            rows = self._ppc_node_rows(node_ids)
+            valid = (rows >= 0) & (rows < self.row_to_pos.size)
+            if np.any(valid):
+                pos = self.row_to_pos[rows[valid]]
+                pos = pos[pos >= 0]
+                if pos.size:
+                    controlled[pos] = True
+        if acac is not None and acac.size:
+            run = acac[:, ACAC_COLS["run_stat"]].astype(np.int8, copy=False) == 1
+            voltage_codes = (ACAC_SIDE_CONTROL_CODE["PV"], ACAC_SIDE_CONTROL_CODE["PH"])
+            for node_col, ctrl_col in (("i_node", "i_control_type"), ("j_node", "j_control_type")):
+                ctrl = acac[:, ACAC_COLS[ctrl_col]].astype(np.int8, copy=False)
+                mask = run & np.isin(ctrl, voltage_codes)
+                if np.any(mask):
+                    rows = self._ppc_node_rows(acac[mask, ACAC_COLS[node_col]])
+                    valid = (rows >= 0) & (rows < self.row_to_pos.size)
+                    if np.any(valid):
+                        pos = self.row_to_pos[rows[valid]]
+                        pos = pos[pos >= 0]
+                        if pos.size:
+                            controlled[pos] = True
+        return controlled
+
+    def _collect_explicit_zero_edge_endpoints(self, zero_branch, switch, active_bus, breaker=None):
+        """提取显式零阻抗支路/开关/断路器的求解器端点对，用于小阻抗归零安全连通判定。"""
+        a_parts = []
+        b_parts = []
+        for table, cols, require_closed in (
+            (zero_branch, ZERO_BRANCH_COLS, False),
+            (breaker, SWITCH_COLS, True),
+            (switch, SWITCH_COLS, True),
+        ):
+            if table is None or not table.size:
+                continue
+            i_rows = self._ppc_node_rows(table[:, cols["i_node"]])
+            j_rows = self._ppc_node_rows(table[:, cols["j_node"]])
+            live = (table[:, cols["run_stat"]] == 1) & (i_rows >= 0) & (j_rows >= 0)
+            if require_closed:
+                live &= table[:, cols["closed_status"]] == 1
+            if not np.any(live):
+                continue
+            cand = np.flatnonzero(live)
+            ci = i_rows[cand]
+            cj = j_rows[cand]
+            if active_bus is not None:
+                act = active_bus[ci] & active_bus[cj]
+                ci = ci[act]
+                cj = cj[act]
+            if not ci.size:
+                continue
+            a_arr = self.row_to_pos[ci].astype(np.int32, copy=False)
+            b_arr = self.row_to_pos[cj].astype(np.int32, copy=False)
+            keep = (a_arr >= 0) & (b_arr >= 0) & (a_arr != b_arr)
+            if np.any(keep):
+                a_parts.append(a_arr[keep])
+                b_parts.append(b_arr[keep])
+        if not a_parts:
+            empty = np.empty(0, dtype=np.int32)
+            return empty, empty
+        return np.concatenate(a_parts), np.concatenate(b_parts)
+
+    def _prepare_ppc_y_matrix(
+        self,
+        branch,
+        transformer,
+        three_winding_transformer,
+        shunt,
+        *,
+        zero_branch=None,
+        switch=None,
+        active_bus=None,
+        breaker=None,
+        acac=None,
+    ):
         row_parts, col_parts, data_parts = [], [], []
+        empty_i32 = np.empty(0, dtype=np.int32)
+        self.ppc_branch_rows = empty_i32.copy()
+        self.branch_i = empty_i32.copy()
+        self.branch_j = empty_i32.copy()
+        self.ppc_transformer_rows = empty_i32.copy()
+        self.transformer_i = empty_i32.copy()
+        self.transformer_j = empty_i32.copy()
+        self._small_z_branch_rows = empty_i32.copy()
+        self._small_z_branch_a = empty_i32.copy()
+        self._small_z_branch_b = empty_i32.copy()
+        self._small_z_transformer_rows = empty_i32.copy()
+        self._small_z_transformer_a = empty_i32.copy()
+        self._small_z_transformer_b = empty_i32.copy()
         self.ppc_three_winding_transformer_rows = np.asarray([], dtype=np.int32)
         self.three_winding_transformer_i = np.asarray([], dtype=np.int32)
         self.three_winding_transformer_j = np.asarray([], dtype=np.int32)
         self.three_winding_transformer_k = np.asarray([], dtype=np.int32)
         self.three_winding_transformer_y = np.zeros((0, 3, 3), dtype=np.complex128)
+
+        thr = float(getattr(self, "zero_impedance_threshold", 0.0))
+
+        # 预处理活跃线路与两绕组变压器，并筛选需按零阻抗处理的小阻抗候选边
+        live_br_rows = empty_i32
+        live_br_i = empty_i32
+        live_br_j = empty_i32
+        br_cand_pos = empty_i32
+        br_force_zero = np.zeros(0, dtype=bool)
         if branch.size:
             i_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["i_node"]])
             j_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["j_node"]])
-            live = (branch[:, BRANCH_COLS["run_stat"]] == 1) & (self.row_to_pos[i_rows] >= 0) & (self.row_to_pos[j_rows] >= 0)
-            self.ppc_branch_rows = np.where(live)[0].astype(np.int32)
-            self.branch_i = self.row_to_pos[i_rows[self.ppc_branch_rows]]
-            self.branch_j = self.row_to_pos[j_rows[self.ppc_branch_rows]]
-            self.branch_yff, self.branch_yft, self.branch_ytf, self.branch_ytt = matpower_branch_stamp_vectorized(
-                branch[self.ppc_branch_rows, BRANCH_COLS["r"]],
-                branch[self.ppc_branch_rows, BRANCH_COLS["x"]],
-                branch[self.ppc_branch_rows, BRANCH_COLS["b"]],
+            live = (
+                (branch[:, BRANCH_COLS["run_stat"]] == 1)
+                & (i_rows >= 0)
+                & (j_rows >= 0)
+                & (self.row_to_pos[np.maximum(i_rows, 0)] >= 0)
+                & (self.row_to_pos[np.maximum(j_rows, 0)] >= 0)
             )
-            row_parts.append(np.column_stack((self.branch_i, self.branch_i, self.branch_j, self.branch_j)).ravel())
-            col_parts.append(np.column_stack((self.branch_i, self.branch_j, self.branch_i, self.branch_j)).ravel())
-            data_parts.append(np.column_stack((self.branch_yff, self.branch_yft, self.branch_ytf, self.branch_ytt)).ravel())
+            live_br_rows = np.where(live)[0].astype(np.int32)
+            live_br_i = self.row_to_pos[i_rows[live_br_rows]].astype(np.int32, copy=False)
+            live_br_j = self.row_to_pos[j_rows[live_br_rows]].astype(np.int32, copy=False)
+            if live_br_rows.size:
+                br_r = branch[live_br_rows, BRANCH_COLS["r"]]
+                br_x = branch[live_br_rows, BRANCH_COLS["x"]]
+                cand_mask = ac_small_impedance_branch_mask(br_r, br_x, thr) & (live_br_i != live_br_j)
+                if np.any(cand_mask):
+                    br_cand_pos = np.flatnonzero(cand_mask).astype(np.int32)
+                    br_force_zero = (np.abs(br_r[br_cand_pos]) <= 1e-12) & (np.abs(br_x[br_cand_pos]) <= 1e-12)
 
+        live_tr_rows = empty_i32
+        live_tr_i = empty_i32
+        live_tr_j = empty_i32
+        tr_cand_pos = empty_i32
+        tr_force_zero = np.zeros(0, dtype=bool)
         if transformer.size:
             i_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["i_node"]])
             j_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["j_node"]])
-            live = (transformer[:, TRANSFORMER_COLS["run_stat"]] == 1) & (self.row_to_pos[i_rows] >= 0) & (self.row_to_pos[j_rows] >= 0)
-            self.ppc_transformer_rows = np.where(live)[0].astype(np.int32)
-            self.transformer_i = self.row_to_pos[i_rows[self.ppc_transformer_rows]]
-            self.transformer_j = self.row_to_pos[j_rows[self.ppc_transformer_rows]]
-            (
-                self.transformer_yff,
-                self.transformer_yft,
-                self.transformer_ytf,
-                self.transformer_ytt,
-            ) = matpower_transformer_stamp_vectorized(
-                transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["r"]],
-                transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["x"]],
-                transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["gt"]],
-                transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["bt"]],
-                transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["tap"]],
-                transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["shift"]],
+            live = (
+                (transformer[:, TRANSFORMER_COLS["run_stat"]] == 1)
+                & (i_rows >= 0)
+                & (j_rows >= 0)
+                & (self.row_to_pos[np.maximum(i_rows, 0)] >= 0)
+                & (self.row_to_pos[np.maximum(j_rows, 0)] >= 0)
             )
-            row_parts.append(
-                np.column_stack((self.transformer_i, self.transformer_i, self.transformer_j, self.transformer_j)).ravel()
+            live_tr_rows = np.where(live)[0].astype(np.int32)
+            live_tr_i = self.row_to_pos[i_rows[live_tr_rows]].astype(np.int32, copy=False)
+            live_tr_j = self.row_to_pos[j_rows[live_tr_rows]].astype(np.int32, copy=False)
+            if live_tr_rows.size:
+                tr_r = transformer[live_tr_rows, TRANSFORMER_COLS["r"]]
+                tr_x = transformer[live_tr_rows, TRANSFORMER_COLS["x"]]
+                tr_tap = transformer[live_tr_rows, TRANSFORMER_COLS["tap"]]
+                tr_shift = transformer[live_tr_rows, TRANSFORMER_COLS["shift"]]
+                cand_mask = ac_small_impedance_transformer_mask(tr_r, tr_x, tr_tap, tr_shift, thr) & (
+                    live_tr_i != live_tr_j
+                )
+                if np.any(cand_mask):
+                    tr_cand_pos = np.flatnonzero(cand_mask).astype(np.int32)
+                    tr_force_zero = (np.abs(tr_r[tr_cand_pos]) <= 1e-12) & (np.abs(tr_x[tr_cand_pos]) <= 1e-12)
+
+        # 安全筛选可转为零阻抗支路的小阻抗候选边（防止合并两个独立定压节点）
+        br_as_zero = np.zeros(live_br_rows.size, dtype=bool)
+        tr_as_zero = np.zeros(live_tr_rows.size, dtype=bool)
+        if br_cand_pos.size or tr_cand_pos.size:
+            controlled = self._build_ac_controlled_voltage_mask(acac)
+            ex_a, ex_b = self._collect_explicit_zero_edge_endpoints(zero_branch, switch, active_bus, breaker)
+            cand_a = np.concatenate((live_br_i[br_cand_pos], live_tr_i[tr_cand_pos])).astype(np.int32, copy=False)
+            cand_b = np.concatenate((live_br_j[br_cand_pos], live_tr_j[tr_cand_pos])).astype(np.int32, copy=False)
+            force_all = np.concatenate((br_force_zero, tr_force_zero))
+            accepted = select_safe_zero_impedance_edges(
+                self.N,
+                controlled,
+                ex_a,
+                ex_b,
+                cand_a,
+                cand_b,
+                force_zero_mask=force_all,
             )
-            col_parts.append(
-                np.column_stack((self.transformer_i, self.transformer_j, self.transformer_i, self.transformer_j)).ravel()
-            )
-            data_parts.append(
-                np.column_stack((self.transformer_yff, self.transformer_yft, self.transformer_ytf, self.transformer_ytt)).ravel()
-            )
+            n_br_cand = int(br_cand_pos.size)
+            if n_br_cand:
+                br_as_zero[br_cand_pos[accepted[:n_br_cand]]] = True
+            if tr_cand_pos.size:
+                tr_as_zero[tr_cand_pos[accepted[n_br_cand:]]] = True
+
+        if live_br_rows.size:
+            if np.any(br_as_zero):
+                self._small_z_branch_rows = live_br_rows[br_as_zero]
+                self._small_z_branch_a = live_br_i[br_as_zero]
+                self._small_z_branch_b = live_br_j[br_as_zero]
+                # 保留小阻抗线路的对地充电电纳 b/2，确保无功与 KCL 严格守恒
+                b_zero = branch[self._small_z_branch_rows, BRANCH_COLS["b"]]
+                nz_b = np.abs(b_zero) > 1e-12
+                if np.any(nz_b):
+                    half_jb = 0.5j * b_zero[nz_b]
+                    za = self._small_z_branch_a[nz_b]
+                    zb = self._small_z_branch_b[nz_b]
+                    row_parts.append(np.concatenate((za, zb)))
+                    col_parts.append(np.concatenate((za, zb)))
+                    data_parts.append(np.concatenate((half_jb, half_jb)))
+            keep_br = ~br_as_zero
+            self.ppc_branch_rows = live_br_rows[keep_br]
+            self.branch_i = live_br_i[keep_br]
+            self.branch_j = live_br_j[keep_br]
+            if self.ppc_branch_rows.size:
+                self.branch_yff, self.branch_yft, self.branch_ytf, self.branch_ytt = matpower_branch_stamp_vectorized(
+                    branch[self.ppc_branch_rows, BRANCH_COLS["r"]],
+                    branch[self.ppc_branch_rows, BRANCH_COLS["x"]],
+                    branch[self.ppc_branch_rows, BRANCH_COLS["b"]],
+                )
+                row_parts.append(np.column_stack((self.branch_i, self.branch_i, self.branch_j, self.branch_j)).ravel())
+                col_parts.append(np.column_stack((self.branch_i, self.branch_j, self.branch_i, self.branch_j)).ravel())
+                data_parts.append(np.column_stack((self.branch_yff, self.branch_yft, self.branch_ytf, self.branch_ytt)).ravel())
+
+        if live_tr_rows.size:
+            if np.any(tr_as_zero):
+                self._small_z_transformer_rows = live_tr_rows[tr_as_zero]
+                self._small_z_transformer_a = live_tr_i[tr_as_zero]
+                self._small_z_transformer_b = live_tr_j[tr_as_zero]
+                # 保留单位变比零移相小阻抗变压器的励磁导纳 gt + j*bt
+                y_sh_tr = (
+                    transformer[self._small_z_transformer_rows, TRANSFORMER_COLS["gt"]]
+                    + 1j * transformer[self._small_z_transformer_rows, TRANSFORMER_COLS["bt"]]
+                )
+                nz_sh = np.abs(y_sh_tr) > 1e-12
+                if np.any(nz_sh):
+                    za = self._small_z_transformer_a[nz_sh]
+                    row_parts.append(za)
+                    col_parts.append(za)
+                    data_parts.append(y_sh_tr[nz_sh])
+            keep_tr = ~tr_as_zero
+            self.ppc_transformer_rows = live_tr_rows[keep_tr]
+            self.transformer_i = live_tr_i[keep_tr]
+            self.transformer_j = live_tr_j[keep_tr]
+            if self.ppc_transformer_rows.size:
+                (
+                    self.transformer_yff,
+                    self.transformer_yft,
+                    self.transformer_ytf,
+                    self.transformer_ytt,
+                ) = matpower_transformer_stamp_vectorized(
+                    transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["r"]],
+                    transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["x"]],
+                    transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["gt"]],
+                    transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["bt"]],
+                    transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["tap"]],
+                    transformer[self.ppc_transformer_rows, TRANSFORMER_COLS["shift"]],
+                )
+                row_parts.append(
+                    np.column_stack((self.transformer_i, self.transformer_i, self.transformer_j, self.transformer_j)).ravel()
+                )
+                col_parts.append(
+                    np.column_stack((self.transformer_i, self.transformer_j, self.transformer_i, self.transformer_j)).ravel()
+                )
+                data_parts.append(
+                    np.column_stack((self.transformer_yff, self.transformer_yft, self.transformer_ytf, self.transformer_ytt)).ravel()
+                )
 
         if three_winding_transformer.size:
             cols3 = THREE_WINDING_TRANSFORMER_COLS
@@ -1364,6 +1601,7 @@ class ACPowerFlowCalc:
                 table[:, cols3["j_shift"]],
                 table[:, cols3["k_tap"]],
                 table[:, cols3["k_shift"]],
+                zero_impedance_threshold=thr,
             )
             terminal_pos = np.column_stack(
                 (
@@ -1444,6 +1682,16 @@ class ACPowerFlowCalc:
         collect_table(zero_branch, ZERO_BRANCH_COLS, 0, False)
         collect_table(breaker, SWITCH_COLS, 2, True)
         collect_table(switch, SWITCH_COLS, 1, True)
+        # 纳入按零阻抗支路处理的小阻抗交流线路 (type_code=3) 与单位变比小阻抗变压器 (type_code=4)
+        for rows_arr, a_arr, b_arr, type_code in (
+            (self._small_z_branch_rows, self._small_z_branch_a, self._small_z_branch_b, 3),
+            (self._small_z_transformer_rows, self._small_z_transformer_a, self._small_z_transformer_b, 4),
+        ):
+            if rows_arr.size:
+                idx_parts.append(rows_arr.astype(np.int32, copy=False))
+                type_parts.append(np.full(rows_arr.size, type_code, dtype=np.int32))
+                a_parts.append(a_arr.astype(np.int32, copy=False))
+                b_parts.append(b_arr.astype(np.int32, copy=False))
 
         if idx_parts:
             self._zero_edge_idx_arr = idx_parts[0] if len(idx_parts) == 1 else np.concatenate(idx_parts)
@@ -1492,6 +1740,31 @@ class ACPowerFlowCalc:
         self.acac_eq_start = self.ac_core_eq
         self.x = np.zeros(self.total_vars, dtype=np.float64)
         self.x[self.n_theta:self.n_theta + self.n_V] = 1.0
+        # 若零阻抗连通分量内含定压节点（PV/Slack），将设定电压/平衡机相角传播给同分量 PQ 节点作为初值，
+        # 使第 0 步即满足零阻抗等电位约束，避免平直启动首步跳变。
+        if self.N_phi > 0 and len(self.phi_node) > 0:
+            phi_nodes = np.asarray(self.phi_node, dtype=np.int32)
+            phi_comps = np.asarray(self.phi_comp, dtype=np.int32)
+            n_comp = int(getattr(self, "_n_zero_comp", len(self.ref_phi_idx)))
+            if n_comp > 0 and phi_nodes.size == phi_comps.size:
+                comp_v = np.full(n_comp, np.nan, dtype=np.float64)
+                comp_th = np.full(n_comp, np.nan, dtype=np.float64)
+                ctrl_local = (self.node_type[phi_nodes] != AC_NODE_TYPE_PQ) & np.isfinite(self.V_spec[phi_nodes])
+                if np.any(ctrl_local):
+                    comp_v[phi_comps[ctrl_local]] = self.V_spec[phi_nodes[ctrl_local]]
+                slack_local = self.node_type[phi_nodes] == AC_NODE_TYPE_SLACK
+                if np.any(slack_local):
+                    comp_th[phi_comps[slack_local]] = self.theta_spec[phi_nodes[slack_local]]
+                target_v = comp_v[phi_comps]
+                v_cols = self.V_idx[phi_nodes]
+                upd_v = (v_cols >= 0) & np.isfinite(target_v)
+                if np.any(upd_v):
+                    self.x[self.n_theta + v_cols[upd_v]] = target_v[upd_v]
+                target_th = comp_th[phi_comps]
+                th_cols = self.theta_idx[phi_nodes]
+                upd_th = (th_cols >= 0) & np.isfinite(target_th)
+                if np.any(upd_th):
+                    self.x[th_cols[upd_th]] = target_th[upd_th]
         self._state_theta = np.zeros(self.N, dtype=np.float64)
         self._state_voltage = np.ones(self.N, dtype=np.float64)
         self._state_cos = np.empty(self.N, dtype=np.float64)
@@ -3076,7 +3349,47 @@ class ACPowerFlowCalc:
         return self._run_newton_raphson()
 
     def _run_newton_raphson(self) -> int:
-        """执行牛顿-拉夫逊迭代求解"""
+        """执行牛顿-拉夫逊迭代求解（平直启动失败且存在有效 E-file 初值断面时自动尝试热启动回退）。"""
+        rc = self._run_newton_raphson_core()
+        if rc == 0:
+            return 0
+        if self.N > 0 and self.ppc_node_angle.size == self.N and self.ppc_node_voltage.size == self.N:
+            has_warm_angle = bool(np.any(np.abs(self.ppc_node_angle) > 1e-4))
+            has_warm_voltage = bool(
+                np.any(
+                    np.isfinite(self.ppc_node_voltage)
+                    & (self.ppc_node_voltage > self.min_voltage)
+                    & (np.abs(self.ppc_node_voltage - 1.0) > 1e-4)
+                )
+            )
+            if has_warm_angle or has_warm_voltage:
+                x_warm = np.zeros(self.total_vars, dtype=np.float64)
+                x_warm[self.n_theta:self.n_theta + self.n_V] = 1.0
+                if self.n_theta > 0:
+                    th_init = self.ppc_node_angle[self.theta_unknown]
+                    x_warm[:self.n_theta] = np.where(np.isfinite(th_init), th_init, 0.0)
+                if self.n_V > 0:
+                    v_init = self.ppc_node_voltage[self.V_unknown]
+                    valid_v = np.isfinite(v_init) & (v_init > self.min_voltage) & (v_init < 2.5)
+                    x_warm[self.n_theta:self.n_theta + self.n_V] = np.where(valid_v, v_init, 1.0)
+                saved_x = self.x.copy()
+                saved_iter = self.iterations
+                saved_norm = self.normF
+                saved_reason = self.failure_reason
+                self.x = x_warm
+                rc_warm = self._run_newton_raphson_core()
+                if rc_warm == 0:
+                    return 0
+                if not np.isfinite(self.normF) or (np.isfinite(saved_norm) and saved_norm < self.normF):
+                    self.x = saved_x
+                    self.iterations = saved_iter
+                    self.normF = saved_norm
+                    self.failure_reason = saved_reason
+                    self._write_back()
+        return rc
+
+    def _run_newton_raphson_core(self) -> int:
+        """执行单轮牛顿-拉夫逊迭代求解。"""
         self.converged = False
         self.iterations = 0
         self.failure_reason = ""
@@ -3918,6 +4231,45 @@ class ACPowerFlowCalc:
                     table[dev_rows, p_col] = s_from.real[mask]
                     table[dev_rows, q_col] = s_from.imag[mask]
                     table[dev_rows, c_col] = i_abs[mask]
+            # 将按零阻抗求解的小阻抗交流线路 (edge_code=3) 精准回填至原 branch 表
+            br_zero_mask = self.zero_type == 3
+            if np.any(br_zero_mask):
+                dev_rows = self.zero_idx[br_zero_mask]
+                vi = Vc[self.zero_a[br_zero_mask]]
+                vj = Vc[self.zero_b[br_zero_mask]]
+                i_series = I_ab[br_zero_mask]
+                b_sh = branch[dev_rows, BRANCH_COLS["b"]]
+                i_from = i_series + 0.5j * b_sh * vi
+                i_to = -i_series + 0.5j * b_sh * vj
+                s_ij = vi * np.conj(i_from)
+                s_ji = vj * np.conj(i_to)
+                branch[dev_rows, BRANCH_COLS["i_p"]] = s_ij.real
+                branch[dev_rows, BRANCH_COLS["i_q"]] = s_ij.imag
+                branch[dev_rows, BRANCH_COLS["i_c"]] = np.abs(i_from)
+                branch[dev_rows, BRANCH_COLS["j_p"]] = s_ji.real
+                branch[dev_rows, BRANCH_COLS["j_q"]] = s_ji.imag
+                branch[dev_rows, BRANCH_COLS["j_c"]] = np.abs(i_to)
+            # 将按零阻抗求解的单位变比零移相小阻抗变压器 (edge_code=4) 精准回填至原 transformer 表
+            tr_zero_mask = self.zero_type == 4
+            if np.any(tr_zero_mask):
+                dev_rows = self.zero_idx[tr_zero_mask]
+                vi = Vc[self.zero_a[tr_zero_mask]]
+                vj = Vc[self.zero_b[tr_zero_mask]]
+                i_series = I_ab[tr_zero_mask]
+                y_sh = (
+                    transformer[dev_rows, TRANSFORMER_COLS["gt"]]
+                    + 1j * transformer[dev_rows, TRANSFORMER_COLS["bt"]]
+                )
+                i_from = i_series + y_sh * vi
+                i_to = -i_series
+                s_ij = vi * np.conj(i_from)
+                s_ji = vj * np.conj(i_to)
+                transformer[dev_rows, TRANSFORMER_COLS["i_p"]] = s_ij.real
+                transformer[dev_rows, TRANSFORMER_COLS["i_q"]] = s_ij.imag
+                transformer[dev_rows, TRANSFORMER_COLS["i_c"]] = np.abs(i_from)
+                transformer[dev_rows, TRANSFORMER_COLS["j_p"]] = s_ji.real
+                transformer[dev_rows, TRANSFORMER_COLS["j_q"]] = s_ji.imag
+                transformer[dev_rows, TRANSFORMER_COLS["j_c"]] = np.abs(i_to)
 
         acac = self.ppc.get("acac", np.zeros((0, len(ACAC_COLS)), dtype=np.float64)).copy()
         result_columns = [

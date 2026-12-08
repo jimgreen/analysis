@@ -21,6 +21,7 @@ for path in (ROOT_DIR,):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from lfcore.common import dc_small_impedance_branch_mask
 from lfcore.dc_lf import DCPowerFlowCalc
 from model import topology as network_topology
 from model.dc_array_model import (
@@ -467,6 +468,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         )
         self.targeted_pseudo_measurement_step = self.params.targeted_pseudo_measurement_step
         self.voltage_floor = self.params.voltage_floor
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
         self.voltage_min = float(self.params.voltage_min)
         self.voltage_max = float(self.params.voltage_max)
         self.angle_min_deg = float(self.params.angle_min_deg)
@@ -628,6 +630,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._branch_j_pos,
             self._branch_r,
         ) = terminal_context("branch", "branch_name", DC_BRANCH_COLS, "branch")
+        # 识别满足小阻抗阈值的直流线路（|r| < zero_impedance_threshold 且非自环），按零阻抗支路处理
+        dc_thr = float(getattr(self, "zero_impedance_threshold", 0.0))
+        self._small_r_branch_mask = (
+            dc_small_impedance_branch_mask(self._branch_r, dc_thr)
+            & (self._branch_i_pos >= 0)
+            & (self._branch_j_pos >= 0)
+            & (self._branch_i_pos != self._branch_j_pos)
+        )
+        self._small_r_branch_local_pos = np.flatnonzero(self._small_r_branch_mask).astype(np.int64, copy=False)
         (
             self._zero_branch_rows,
             self._zero_branch_names,
@@ -861,6 +872,21 @@ class DCStateEstimator(BaseElectricStateEstimator):
             meas_type_code[rows] = MEAS_TYPE_I_FROM
             cursor += count
 
+        small_r_pos = np.asarray(getattr(self, "_small_r_branch_local_pos", ()), dtype=np.int64)
+        count = int(small_r_pos.size)
+        if count:
+            rows = slice(cursor, cursor + count)
+            branch_names_sub = np.asarray(getattr(self, "_branch_names", ()), dtype=object)[small_r_pos.astype(np.intp, copy=False)]
+            kind[rows] = "branch_zero_current"
+            device_type[rows] = "DCBranch"
+            device_name[rows] = branch_names_sub
+            component[rows] = "current"
+            legacy_label[rows] = np.char.add("I_LINE:", branch_names_sub.astype(str)).astype(object)
+            device_pos[rows] = small_r_pos
+            device_type_code[rows] = DEVICE_TYPE_DCBranch
+            meas_type_code[rows] = MEAS_TYPE_I_FROM
+            cursor += count
+
         dcdc_names = np.asarray(getattr(self, "_dcdc_names", ()), dtype=object)
         count = int(dcdc_names.size)
         if count:
@@ -1054,7 +1080,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 dtype=np.int64,
             )
 
-        self.n_switch = int(self._zero_branch_names.size + self._break_names.size)
+        base_sw_count = int(self._zero_branch_names.size + self._break_names.size)
+        small_r_pos = np.asarray(getattr(self, "_small_r_branch_local_pos", ()), dtype=np.int64)
+        self._branch_switch_pos = np.full(self._branch_rows.size, -1, dtype=np.int64)
+        if small_r_pos.size:
+            self._branch_switch_pos[small_r_pos.astype(np.intp, copy=False)] = (
+                base_sw_count + np.arange(small_r_pos.size, dtype=np.int64)
+            )
+        self.n_switch = int(base_sw_count + small_r_pos.size)
         self.n_dcdc_power = 2 * int(self._dcdc_names.size)
         self.n_v_generator = int(self._v_generator_names.size)
         self.switch_start = self.n_voltage
@@ -2069,9 +2102,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
         n = int(self.n_nodes)
         left_chunks = []
         right_chunks = []
+        small_r_pos = np.asarray(getattr(self, "_small_r_branch_local_pos", ()), dtype=np.intp)
+        small_r_i = self._branch_i_pos[small_r_pos] if small_r_pos.size else np.empty(0, dtype=np.int64)
+        small_r_j = self._branch_j_pos[small_r_pos] if small_r_pos.size else np.empty(0, dtype=np.int64)
         for left, right in (
             (self._zero_branch_i_pos, self._zero_branch_j_pos),
             (self._break_i_pos, self._break_j_pos),
+            (small_r_i, small_r_j),
         ):
             left = np.asarray(left, dtype=np.int64)
             right = np.asarray(right, dtype=np.int64)
@@ -2279,11 +2316,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
         """Cache device-to-state positions used when writing estimated values back to the model."""
         self._apply_branch_i = self._branch_i_pos.astype(np.int64, copy=False)
         self._apply_branch_j = self._branch_j_pos.astype(np.int64, copy=False)
+        regular_br_mask = (np.abs(self._branch_r) > 1e-12) & (~np.asarray(getattr(self, "_small_r_branch_mask", np.zeros(self._branch_r.size, dtype=bool)), dtype=bool))
         self._apply_branch_inv_r = np.divide(
             1.0,
             self._branch_r,
             out=np.zeros_like(self._branch_r, dtype=np.float64),
-            where=np.abs(self._branch_r) > 1e-12,
+            where=regular_br_mask,
         )
         self._apply_load_pos = self._load_pos.astype(np.int64, copy=False)
         load_rows = self._load_rows.astype(np.intp, copy=False)
@@ -2320,7 +2358,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._branch_plan_j = self._branch_j_pos.astype(np.int64, copy=False)
         self._branch_plan_i_col = self.voltage_col[self._branch_plan_i.astype(np.intp, copy=False)].astype(np.int64, copy=False)
         self._branch_plan_j_col = self.voltage_col[self._branch_plan_j.astype(np.intp, copy=False)].astype(np.int64, copy=False)
-        self._branch_plan_inv_r = np.divide(1.0, self._branch_r, out=np.zeros_like(self._branch_r), where=np.abs(self._branch_r) > 1e-12)
+        regular_br_mask = (np.abs(self._branch_r) > 1e-12) & (~np.asarray(getattr(self, "_small_r_branch_mask", np.zeros(self._branch_r.size, dtype=bool)), dtype=bool))
+        self._branch_plan_inv_r = np.divide(1.0, self._branch_r, out=np.zeros_like(self._branch_r), where=regular_br_mask)
+        branch_sw_pos = np.asarray(getattr(self, "_branch_switch_pos", np.full(self._branch_rows.size, -1, dtype=np.int64)), dtype=np.int64)
+        self._branch_plan_current_pos = branch_sw_pos
+        self._branch_plan_current_col = np.where(branch_sw_pos >= 0, self.switch_start + branch_sw_pos, -1).astype(np.int64, copy=False)
 
         load_rows = self._load_rows.astype(np.intp, copy=False)
         self._load_plan_pos = self._load_pos.astype(np.int64, copy=False)
@@ -2390,8 +2432,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         n_sw = int(self.n_switch)
         if n_sw > 0:
-            sw_i = np.concatenate((self._zero_branch_plan_i, self._break_plan_i))
-            sw_j = np.concatenate((self._zero_branch_plan_j, self._break_plan_j))
+            small_r_pos = np.asarray(getattr(self, "_small_r_branch_local_pos", ()), dtype=np.intp)
+            sw_br_i = self._branch_plan_i[small_r_pos] if small_r_pos.size else np.empty(0, dtype=np.int64)
+            sw_br_j = self._branch_plan_j[small_r_pos] if small_r_pos.size else np.empty(0, dtype=np.int64)
+            sw_i = np.concatenate((self._zero_branch_plan_i, self._break_plan_i, sw_br_i))
+            sw_j = np.concatenate((self._zero_branch_plan_j, self._break_plan_j, sw_br_j))
             sw_p = np.arange(n_sw, dtype=np.int64)
             valid_sw = (sw_i >= 0) & (sw_i < n_nd) & (sw_j >= 0) & (sw_j < n_nd) & (sw_i != sw_j)
             if np.any(valid_sw):
@@ -2630,6 +2675,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             max_iter=int(params.power_flow_max_iter),
             min_voltage=float(params.power_flow_min_voltage),
             divergence_threshold=1e6,
+            zero_impedance_threshold=float(getattr(params, "zero_impedance_threshold", 5e-4)),
         )
         calc = DCPowerFlowCalc(
             ppc,
@@ -5254,6 +5300,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if self._break_rows.size and "current" in DC_BREAK_COLS:
                 value = float(self._dc_ppc["break"][int(self._break_rows[device_pos]), DC_BREAK_COLS["current"]])
             return add(DEVICE_TYPE_DCBreak, "DCBreak", name, device_pos, MEAS_TYPE_I_FROM, "I_FROM", value)
+        if meta_kind == "branch_zero_current" and device_type_code == DEVICE_TYPE_DCBranch:
+            value = 0.0
+            if self._branch_rows.size and "current" in DC_BRANCH_COLS:
+                value = float(self._dc_ppc["branch"][int(self._branch_rows[device_pos]), DC_BRANCH_COLS["current"]])
+            return add(DEVICE_TYPE_DCBranch, "DCBranch", name, device_pos, MEAS_TYPE_I_FROM, "I_FROM", value)
         if meta_kind == "dcdc_p_from" and device_type_code == DEVICE_TYPE_DCDCConverter:
             value = float(self._dc_ppc["dcdc"][int(self._dcdc_rows[device_pos]), DC_DCDC_COLS["i_p"]])
             return add(DEVICE_TYPE_DCDCConverter, "DCDCConverter", name, device_pos, MEAS_TYPE_P_FROM, "P_FROM", value)
@@ -5307,6 +5358,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 zero_current[offset : offset + self._break_rows.size] = self._dc_ppc["break"][
                     self._break_rows.astype(np.intp, copy=False),
                     DC_BREAK_COLS["current"],
+                ]
+            small_r_pos = np.asarray(getattr(self, "_small_r_branch_local_pos", ()), dtype=np.intp)
+            if small_r_pos.size and "current" in DC_BRANCH_COLS:
+                offset = self._zero_branch_rows.size + self._break_rows.size
+                zero_current[offset : offset + small_r_pos.size] = self._dc_ppc["branch"][
+                    self._branch_rows[small_r_pos].astype(np.intp, copy=False),
+                    DC_BRANCH_COLS["current"],
                 ]
             nonflat[self.switch_start : self.dcdc_start] = zero_current
         if self.n_dcdc_power:
@@ -5365,6 +5423,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
     ) -> Dict[str, np.ndarray]:
         rows = self._plan_rows_for_device_code(plan_table, handled, DEVICE_TYPE_DCBranch)
         device_pos = np.asarray(plan_table.device_pos, dtype=np.int64)[rows]
+        if rows.size:
+            sw_pos = getattr(self, "_branch_plan_current_pos", None)
+            if sw_pos is not None and sw_pos.size:
+                keep_reg = sw_pos[device_pos] < 0
+                if not np.all(keep_reg):
+                    rows = rows[keep_reg]
+                    device_pos = device_pos[keep_reg]
         return {
             "branch_rows": self._int_array(rows),
             "branch_kind": self._int_array(np.asarray(plan_table.meas_kind, dtype=np.int16)[rows]),
@@ -5468,14 +5533,36 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._break_plan_current_col,
             self._break_plan_current_pos,
         )
-        switch_rows = np.concatenate((zero_switch[0], break_switch[0])).astype(np.int64, copy=False)
-        switch_kind = np.concatenate((zero_switch[1], break_switch[1])).astype(np.int64, copy=False)
-        switch_i = np.concatenate((zero_switch[2], break_switch[2])).astype(np.int64, copy=False)
-        switch_j = np.concatenate((zero_switch[3], break_switch[3])).astype(np.int64, copy=False)
-        switch_i_col = np.concatenate((zero_switch[4], break_switch[4])).astype(np.int64, copy=False)
-        switch_j_col = np.concatenate((zero_switch[5], break_switch[5])).astype(np.int64, copy=False)
-        switch_col = np.concatenate((zero_switch[6], break_switch[6])).astype(np.int64, copy=False)
-        switch_pos = np.concatenate((zero_switch[7], break_switch[7])).astype(np.int64, copy=False)
+        # 将小电阻直流支路的量测透明路由至开关电流计划（不修改 handled 避免干扰普通支路）
+        br_rows = row[(device_type_code == int(DEVICE_TYPE_DCBranch)) & handled]
+        if br_rows.size and getattr(self, "_branch_plan_current_pos", np.empty(0)).size:
+            br_pos = device_pos[br_rows]
+            br_cur = self._branch_plan_current_pos[br_pos]
+            br_keep = br_cur >= 0
+            br_rows = br_rows[br_keep]
+            br_pos = br_pos[br_keep]
+            br_cur = br_cur[br_keep]
+            branch_switch = (
+                br_rows,
+                meas_kind[br_rows],
+                self._branch_plan_i[br_pos],
+                self._branch_plan_j[br_pos],
+                self._branch_plan_i_col[br_pos],
+                self._branch_plan_j_col[br_pos],
+                self._branch_plan_current_col[br_pos],
+                br_cur,
+            )
+        else:
+            empty_sw = np.empty(0, dtype=np.int64)
+            branch_switch = (empty_sw,) * 8
+        switch_rows = np.concatenate((zero_switch[0], break_switch[0], branch_switch[0])).astype(np.int64, copy=False)
+        switch_kind = np.concatenate((zero_switch[1], break_switch[1], branch_switch[1])).astype(np.int64, copy=False)
+        switch_i = np.concatenate((zero_switch[2], break_switch[2], branch_switch[2])).astype(np.int64, copy=False)
+        switch_j = np.concatenate((zero_switch[3], break_switch[3], branch_switch[3])).astype(np.int64, copy=False)
+        switch_i_col = np.concatenate((zero_switch[4], break_switch[4], branch_switch[4])).astype(np.int64, copy=False)
+        switch_j_col = np.concatenate((zero_switch[5], break_switch[5], branch_switch[5])).astype(np.int64, copy=False)
+        switch_col = np.concatenate((zero_switch[6], break_switch[6], branch_switch[6])).astype(np.int64, copy=False)
+        switch_pos = np.concatenate((zero_switch[7], break_switch[7], branch_switch[7])).astype(np.int64, copy=False)
         if switch_rows.size:
             order = np.argsort(switch_rows)
             switch_rows = switch_rows[order]
@@ -6243,7 +6330,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     # 仅保留非零电导支路，确保支路功率/电流对两端电压差严格满秩
                     r_arr = np.asarray(self._branch_r, dtype=np.float64) if hasattr(self, "_branch_r") else None
                     if r_arr is not None and r_arr.size >= self._branch_i_pos.size:
-                        b_dp = b_dp[np.isfinite(r_arr[b_dp]) & (np.abs(r_arr[b_dp]) > 1.0e-12)]
+                        small_m = np.asarray(
+                            getattr(self, "_small_r_branch_mask", np.zeros(r_arr.size, dtype=bool)),
+                            dtype=bool,
+                        )
+                        b_dp = b_dp[np.isfinite(r_arr[b_dp]) & (np.abs(r_arr[b_dp]) > 1.0e-12) & (~small_m[b_dp])]
                     if b_dp.size:
                         adj: List[List[int]] = [[] for _ in range(n_nodes)]
                         u_arr = self._branch_i_pos[b_dp]
@@ -9678,17 +9769,17 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if len(valid_cands) >= 2:
                     cands_norms = [float(it.normalized_residual) for it in valid_cands]
                     batch_min_norm = float(threshold)
-                    use_fast_hops_dc = _meas_cap_base >= 300 and (
-                        auto_burst_dc or (_raw_max_remove is None and self.params.max_remove is None)
+                    # 仅在求解已收敛态才允许在大规模网络中降至 min_hops=2 快速批剔；非收敛态严格守住 min_hops=3 防连锁误删
+                    use_fast_hops_dc = bool(result.converged) and _meas_cap_base >= 300 and (
+                        auto_burst_dc
+                        or (_raw_max_remove is None and self.params.max_remove is None)
+                        or (remaining_quota >= 6 and eff_round_cap >= 4)
                     )
+                    # 批删严格守住 min_hops >= 2 的安全拓扑隔离底线，防止超大规模网络中 1 跳激进批删引发紧邻坏数据涂抹误删
                     batch_hops = (
-                        1
-                        if (use_fast_hops_dc and len(valid_cands) >= 32 and cands_norms[0] >= max(10.0, 2.5 * float(threshold)))
-                        else (
-                            2
-                            if (use_fast_hops_dc and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
-                            else 3
-                        )
+                        2
+                        if (use_fast_hops_dc and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
+                        else 3
                     )
                     batch_max = min(eff_round_cap, remaining_quota)
                     if dynamic_batch_cap is not None:
@@ -10149,6 +10240,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
             vi = voltage[self._apply_branch_i]
             vj = voltage[self._apply_branch_j]
             current = (vi - vj) * self._apply_branch_inv_r
+            sw_pos = np.asarray(getattr(self, "_branch_switch_pos", ()), dtype=np.int64)
+            if sw_pos.size == self._apply_branch_i.size and switch_current.size:
+                sz_mask = (sw_pos >= 0) & (sw_pos < switch_current.size)
+                if np.any(sz_mask):
+                    current = current.copy()
+                    current[sz_mask] = switch_current[sw_pos[sz_mask].astype(np.intp, copy=False)]
             p_from = vi * current
             p_to = -vj * current
             rows = self._branch_rows.astype(np.intp, copy=False)

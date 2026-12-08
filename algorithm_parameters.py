@@ -15,6 +15,8 @@ DEFAULT_MAX_BAD_DATA_PER_ROUND_CAP = 20
 DEFAULT_MAX_BAD_DATA_PER_ROUND_RATIO = 0.001
 DEFAULT_MAX_BAD_DATA_TOTAL_CAP = 100
 DEFAULT_MAX_BAD_DATA_TOTAL_RATIO = 0.005
+# 交/直流小阻抗支路归零阈值（标幺值）：交流支路 |r| 与 |x| 均小于该值、直流支路 |r| 小于该值时按零阻抗支路处理
+DEFAULT_ZERO_IMPEDANCE_THRESHOLD = 5e-4
 
 _UNSET = object()
 
@@ -228,6 +230,7 @@ class PowerFlowParameters:
     max_iter: int
     min_voltage: float
     divergence_threshold: float
+    zero_impedance_threshold: float = DEFAULT_ZERO_IMPEDANCE_THRESHOLD
 
     def with_overrides(
         self,
@@ -235,6 +238,7 @@ class PowerFlowParameters:
         max_iter: Optional[int] = None,
         min_voltage: Optional[float] = None,
         divergence_threshold: Optional[float] = None,
+        zero_impedance_threshold: Optional[float] = None,
     ) -> "PowerFlowParameters":
         return replace(
             self,
@@ -242,6 +246,9 @@ class PowerFlowParameters:
             max_iter=int(_override_value(self.max_iter, max_iter)),
             min_voltage=float(_override_value(self.min_voltage, min_voltage)),
             divergence_threshold=float(_override_value(self.divergence_threshold, divergence_threshold)),
+            zero_impedance_threshold=float(
+                _override_value(self.zero_impedance_threshold, zero_impedance_threshold)
+            ),
         )
 
 
@@ -297,6 +304,7 @@ class StateEstimationParameters:
     prefilter_dc_pvi_abs_tol: Optional[float] = 0.25
     prefilter_heat_ts_tr_margin: Optional[float] = 5.0
     prefilter_coupling_conflict_ratio: Optional[float] = 4.0
+    zero_impedance_threshold: float = DEFAULT_ZERO_IMPEDANCE_THRESHOLD
     _explicit_pseudo_max: bool = False
 
     @property
@@ -349,6 +357,7 @@ class StateEstimationParameters:
         prefilter_dc_pvi_abs_tol: Any = _UNSET,
         prefilter_heat_ts_tr_margin: Any = _UNSET,
         prefilter_coupling_conflict_ratio: Any = _UNSET,
+        zero_impedance_threshold: Optional[float] = None,
     ) -> "StateEstimationParameters":
         def _opt_float(current: Optional[float], override: Any) -> Optional[float]:
             if override is _UNSET:
@@ -443,6 +452,9 @@ class StateEstimationParameters:
             prefilter_coupling_conflict_ratio=_opt_float(
                 self.prefilter_coupling_conflict_ratio, prefilter_coupling_conflict_ratio
             ),
+            zero_impedance_threshold=float(
+                _override_value(self.zero_impedance_threshold, zero_impedance_threshold)
+            ),
             _explicit_pseudo_max=bool(self._explicit_pseudo_max or (targeted_pseudo_measurement_max is not None)),
         )
 
@@ -455,6 +467,9 @@ def load_lf_parameters(path: Optional[Path] = None) -> PowerFlowParameters:
         max_iter=int(_require(values, "max_iter")),
         min_voltage=float(_require(values, "min_voltage")),
         divergence_threshold=float(_require(values, "divergence_threshold")),
+        zero_impedance_threshold=float(
+            values.get("zero_impedance_threshold", str(DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
+        ),
     )
 
 
@@ -550,4 +565,7 @@ def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters
             "prefilter_heat_min", None if heat_max is None else -abs(heat_max)
         ),
         prefilter_heat_max=heat_max,
+        zero_impedance_threshold=float(
+            values.get("zero_impedance_threshold", str(DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
+        ),
     )

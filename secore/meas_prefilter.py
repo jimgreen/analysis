@@ -1251,6 +1251,7 @@ def prefilter_multi_energy_coupling_measurements(
             or bool(getattr(plan, "hydrogen_electric", False))
             or bool(getattr(plan, "gas_electric", False))
             or bool(getattr(plan, "steam_electric", False))
+            or bool(getattr(plan, "water_electric", False))
         ):
             continue
         s1 = abs(float(getattr(plan, "t1_scale", 0.0) or 0.0))

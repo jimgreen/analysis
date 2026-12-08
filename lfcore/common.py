@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -701,3 +702,108 @@ def build_zero_branch_components_fast(edge_a, edge_b, *, build_lists: bool = Fal
         "comp_nodes": comp_nodes,
         "comp_tree_edges": comp_tree_edges,
     }
+
+
+def ac_small_impedance_branch_mask(r, x, threshold: float) -> np.ndarray:
+    """判定交流线路是否属于小阻抗支路（|r| 与 |x| 均小于阈值）。
+
+    当 ``threshold <= 0`` 时，仅识别精确零阻抗支路（``|r| <= 1e-12`` 且 ``|x| <= 1e-12``）。
+    """
+    r_arr = np.asarray(r, dtype=np.float64)
+    x_arr = np.asarray(x, dtype=np.float64)
+    thr = float(threshold) if threshold is not None else 0.0
+    if thr <= 0.0:
+        return (np.abs(r_arr) <= 1e-12) & (np.abs(x_arr) <= 1e-12)
+    return (np.abs(r_arr) < thr) & (np.abs(x_arr) < thr)
+
+
+def ac_small_impedance_transformer_mask(r, x, tap, shift, threshold: float) -> np.ndarray:
+    """判定两绕组交流变压器是否可等效为零阻抗支路。
+
+    仅当 ``|r| < threshold``、``|x| < threshold`` 且为单位变比零移相
+    （``|tap_eff - 1.0| <= 1e-6`` 且 ``|shift| <= 1e-6``）时，两端才满足等电位条件。
+    """
+    small_z = ac_small_impedance_branch_mask(r, x, threshold)
+    if not np.any(small_z):
+        return small_z
+    tap_arr = np.asarray(tap, dtype=np.float64)
+    shift_arr = np.asarray(shift, dtype=np.float64)
+    tap_eff = np.where(np.abs(tap_arr) > 1e-12, tap_arr, 1.0)
+    return small_z & (np.abs(tap_eff - 1.0) <= 1e-6) & (np.abs(shift_arr) <= 1e-6)
+
+
+def dc_small_impedance_branch_mask(r, threshold: float) -> np.ndarray:
+    """判定直流线路是否属于小阻抗支路（|r| 小于阈值）。
+
+    当 ``threshold <= 0`` 时，仅识别精确零电阻支路（``|r| <= 1e-12``）。
+    """
+    r_arr = np.asarray(r, dtype=np.float64)
+    thr = float(threshold) if threshold is not None else 0.0
+    if thr <= 0.0:
+        return np.abs(r_arr) <= 1e-12
+    return np.abs(r_arr) < thr
+
+
+def select_safe_zero_impedance_edges(
+    n_nodes: int,
+    controlled_mask: np.ndarray,
+    existing_a: np.ndarray,
+    existing_b: np.ndarray,
+    cand_a: np.ndarray,
+    cand_b: np.ndarray,
+    force_zero_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """在潮流求解中安全筛选可转为零阻抗支路的小阻抗候选边。
+
+    防止小阻抗支路将两个独立定压受控节点（PV/Slack 或直流定压源）合并至同一等电位
+    连通分量导致方程过约束或雅可比奇异；同一连通分量内的并行/环路边以及精确零阻抗边
+    （``force_zero_mask`` 为 True）始终纳入零阻抗支路处理。
+    """
+    cand_a_arr = np.asarray(cand_a, dtype=np.int32)
+    cand_b_arr = np.asarray(cand_b, dtype=np.int32)
+    m = int(cand_a_arr.size)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    n = int(n_nodes)
+    parent = np.arange(n, dtype=np.int32)
+    ctrl_count = np.asarray(controlled_mask, dtype=np.int32).copy()
+    if ctrl_count.size != n:
+        ctrl_count = np.zeros(n, dtype=np.int32)
+
+    def find(u: int) -> int:
+        while int(parent[u]) != u:
+            parent[u] = parent[int(parent[u])]
+            u = int(parent[u])
+        return u
+
+    ex_a = np.asarray(existing_a, dtype=np.int32)
+    ex_b = np.asarray(existing_b, dtype=np.int32)
+
+    def union(a: int, b: int) -> None:
+        if a < 0 or b < 0 or a >= n or b >= n or a == b:
+            return
+        ra = find(a)
+        rb = find(b)
+        if ra != rb:
+            parent[rb] = ra
+            ctrl_count[ra] += ctrl_count[rb]
+
+    for a, b in zip(ex_a.tolist(), ex_b.tolist()):
+        union(a, b)
+    for a, b in zip(cand_a_arr.tolist(), cand_b_arr.tolist()):
+        union(a, b)
+
+    force_arr = (
+        np.asarray(force_zero_mask, dtype=bool)
+        if force_zero_mask is not None
+        else np.zeros(m, dtype=bool)
+    )
+    accepted = np.zeros(m, dtype=bool)
+    for k in range(m):
+        a = int(cand_a_arr[k])
+        b = int(cand_b_arr[k])
+        if a < 0 or b < 0 or a >= n or b >= n or a == b:
+            continue
+        if bool(force_arr[k]) or int(ctrl_count[find(a)]) <= 1:
+            accepted[k] = True
+    return accepted

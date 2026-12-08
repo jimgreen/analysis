@@ -34,6 +34,10 @@ _KNOWN_REFERENCE_ALIASES = {
     "steamsource": ("SteamSource",),
     "steamload": ("SteamLoad",),
     "steamstorage": ("SteamStorage",),
+    "waterunit": ("WaterUnit", "WaterSource"),
+    "watersource": ("WaterSource",),
+    "waterload": ("WaterLoad",),
+    "waterstorage": ("WaterStorage",),
 }
 
 

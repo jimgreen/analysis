@@ -1856,6 +1856,7 @@ class CholmodAAtNormalEquationSolver:
         self._last_normal_operand = None
         self._last_factor_scaled = False
         self._last_unscaled_diag = None
+        self._last_col_scale = None
         self._dense_col_cache_sig = None
         self._dense_col_prefer_cholmod = False
         self.assume_fixed_pattern = bool(assume_fixed_pattern)
@@ -1954,11 +1955,16 @@ class CholmodAAtNormalEquationSolver:
                         return False
         return True
 
+    @staticmethod
+    def _aat_content_key(A_csc):
+        """生成稀疏操作数 A_csc 的装配版本缓存键，用于同一步内阻尼调整的原位复用判定。"""
+        a_version = getattr(A_csc, "_aat_assembly_version", None)
+        return (id(A_csc), a_version) if a_version is not None else None
+
     def _solve_sparse_pardiso(self, A_csc, rhs: np.ndarray, damping: float = 0.0):
         beta = float(damping)
         n_state = int(A_csc.shape[0])
-        a_version = getattr(A_csc, "_aat_assembly_version", None)
-        a_key = (id(A_csc), a_version) if a_version is not None else None
+        a_key = self._aat_content_key(A_csc)
         # 同一步迭代中若 A_csc 未重新装配、仅调整 LM 阻尼，直接原位更新对角元，免去整矩阵 A·A^T 重算
         if (
             a_key is not None
@@ -2076,6 +2082,7 @@ class CholmodAAtNormalEquationSolver:
         A_solve = A_csc
         self._last_factor_scaled = False
         self._last_unscaled_diag = None
+        self._last_col_scale = None
         if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
             n_st = int(A_csc.shape[0])
             diag_g = np.bincount(
@@ -2100,7 +2107,14 @@ class CholmodAAtNormalEquationSolver:
                             weights=A_csc.data[keep_m] * A_csc.data[keep_m],
                             minlength=n_st,
                         )
-                        diag_metric = np.maximum(diag_m, 1.0e-8 * diag_g)
+                        # 全尺度不变实测曲率中位数下界：既对实测节点 100% 剔除零注入 1e5 假刚度，
+                        # 又防止纯零注入/弱伪量测填补的盲节点阻尼度量坍塌 1e5 倍而失去信赖域保护
+                        pos_dm = diag_m[diag_m > 1.0e-2]
+                        dm_floor = (0.1 * float(np.median(pos_dm))) if pos_dm.size > 0 else 1.0
+                        diag_metric = np.maximum(
+                            diag_m,
+                            np.maximum(np.minimum(diag_g, dm_floor), 1.0e-8 * diag_g),
+                        )
                         # 当高权约束行显著抬高了正规方程对角元（约束刚度远超真实量测曲率）时激活约束感知阻尼
                         ratio_c = diag_g / np.maximum(diag_metric, 1.0e-12)
                         if float(np.max(ratio_c)) > 1.0e3:
@@ -2142,6 +2156,7 @@ class CholmodAAtNormalEquationSolver:
                 rhs_solve = np.asarray(rhs, dtype=np.float64) * col_scale
                 self._last_factor_scaled = True
                 self._last_unscaled_diag = diag_metric
+                self._last_col_scale = col_scale
         pref = get_linear_solver_preference()
         has_cholmod_backend = (
             pref != "scipy"
@@ -2250,8 +2265,7 @@ class CholmodAAtNormalEquationSolver:
         ):
             try:
                 n_state = int(A_op.shape[0])
-                a_version = getattr(A_op, "_aat_assembly_version", None)
-                a_key = (id(A_op), a_version) if a_version is not None else None
+                a_key = self._aat_content_key(A_op)
                 can_inplace_zero = (
                     not self._last_factor_scaled
                     and self._active_backend == "pardiso"
@@ -2279,6 +2293,7 @@ class CholmodAAtNormalEquationSolver:
                 self._last_normal_operand = A_op
                 self._last_factor_scaled = False
                 self._last_unscaled_diag = None
+                self._last_col_scale = None
                 self._active_backend = "pardiso"
                 return True
             except Exception:
@@ -2320,6 +2335,7 @@ class CholmodAAtNormalEquationSolver:
                     self._last_normal_operand = A_op
                     self._last_factor_scaled = False
                     self._last_unscaled_diag = None
+                    self._last_col_scale = None
                     self._active_backend = "cholmod"
                     return True
             except Exception:
@@ -2362,6 +2378,46 @@ class CholmodAAtNormalEquationSolver:
             return np.asarray(self._cholmod_factor(rhs), dtype=np.float64)
         except Exception:
             return None
+
+    def solve_with_cached_factor_scaled(self, rhs: np.ndarray) -> Optional[np.ndarray]:
+        """复用当前已分解的 PARDISO/CHOLMOD/SuperLU 因子执行稀疏回代（兼容原位阻尼与列均衡缩放）。
+
+        当最近一次求解采用 Jacobi 列缩放 ``D_s`` 求解 ``(D_s G D_s + β I) y = D_s b`` 时，
+        自动按精确共轭公式 ``x = D_s (D_s G D_s + β I)^{-1} (D_s b)`` 还原原空间解，
+        使预条件 L-BFGS（P-LBFGS）在有阻尼缩放与无阻尼态下均可零额外分解地精确复用当前因子。
+        """
+        if not self._last_factor_scaled:
+            return self.solve_with_cached_factor(rhs)
+        rhs_arr = np.asarray(rhs, dtype=np.float64).ravel()
+        cs = getattr(self, "_last_col_scale", None)
+        if cs is not None:
+            cs = np.asarray(cs, dtype=np.float64).ravel()
+            if cs.size != rhs_arr.size:
+                return None
+            rhs_in = rhs_arr * cs
+        else:
+            rhs_in = rhs_arr
+        raw = None
+        if self._active_backend == "pardiso" and self._pardiso_factor is not None and not self._pardiso_disabled:
+            try:
+                raw = np.asarray(self._pardiso_factor.solve(rhs_in), dtype=np.float64).ravel()
+            except Exception:
+                return None
+        elif self._active_backend == "cholmod" and self._cholmod_factor is not None and not self._cholmod_disabled:
+            try:
+                raw = np.asarray(self._cholmod_factor(rhs_in), dtype=np.float64).ravel()
+            except Exception:
+                return None
+        elif self._active_backend == "fallback":
+            fb_fac = self._fallback_solver.last_linear_factor
+            if fb_fac is not None:
+                try:
+                    raw = np.asarray(fb_fac(rhs_in), dtype=np.float64).ravel()
+                except Exception:
+                    return None
+        if raw is None or raw.size != rhs_arr.size:
+            return None
+        return (raw * cs) if cs is not None else raw
 
 
 def _simplicial_selected_inverse_fast(L_csc):
@@ -5570,12 +5626,12 @@ def decorrelate_bad_data_candidates_one_step(
     # 阶段 1：局部强耦合竞争对见证簇能量仲裁（破解异构权重与局部低冗余导致的主次反转）
     arb_limit = min(p, 48)
     for a in range(arb_limit - 1):
-        # 在后续候选中寻找与 a 强相关且统计量相近的最强对手 b（极强相关同支路异构权对放宽至 0.45 倍以防高权杠杆压制）
+        # 在后续候选中寻找与 a 强相关且统计量相近的最强对手 b（极强相关同支路异构权对放宽至 0.40 倍以防高权杠杆压制）
         rel_slice = np.abs(Rho[a, a + 1 : arb_limit])
         rn_slice = sub_rn[a + 1 : arb_limit]
         cand_b_off = np.flatnonzero(
-            ((rel_slice >= 0.45) & (rn_slice >= 0.72 * sub_rn[a]))
-            | ((rel_slice >= 0.85) & (rn_slice >= 0.45 * sub_rn[a]))
+            ((rel_slice >= 0.40) & (rn_slice >= 0.55 * sub_rn[a]))
+            | ((rel_slice >= 0.80) & (rn_slice >= 0.40 * sub_rn[a]))
         )
         if cand_b_off.size == 0:
             continue
@@ -5607,20 +5663,20 @@ def decorrelate_bad_data_candidates_one_step(
             e_after_a = float(np.sum(rnw_a_sq))
             e_after_b = float(np.sum(rnw_b_sq))
             if (
-                e_after_b < 0.60 * max(e_after_a, 1.0e-9)
-                and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.45 * float(sub_rn[a]))
+                e_after_b < 0.65 * max(e_after_a, 1.0e-9)
+                and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.48 * float(sub_rn[a]))
                 and rn_a_given_b < rn_b_given_a
             ):
                 should_swap = True
         elif (
-            abs(float(Rho[a, b])) >= 0.85
-            and float(sub_w[a]) >= 2.0 * float(sub_w[b])
+            abs(float(Rho[a, b])) >= 0.80
+            and float(sub_w[a]) >= 0.95 * float(sub_w[b])
             and abs(float(sub_r[b])) >= 2.5 * max(abs(float(sub_r[a])), 1.0e-12)
-            and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.40 * float(sub_rn[a]))
+            and rn_a_given_b <= max(float(sub_thr[a]) + 0.5, 0.42 * float(sub_rn[a]))
             and rn_a_given_b <= rn_b_given_a + 0.5
         ):
-            # 无额外见证簇的同支路/极强相关异构权重对仲裁：
-            # 当高权端 a 物理偏离极小而低权端 b 巨幅偏离且删去 b 可使 a 完整回落时，防高权杠杆反杀精确端
+            # 无额外见证簇的同支路/极强相关异构或等权高杠杆对仲裁：
+            # 当端 a 物理偏离极小而端 b 巨幅偏离且删去 b 可使 a 完整回落时，防杠杆粗差反杀精确端
             should_swap = True
 
         if should_swap:
@@ -7121,8 +7177,12 @@ def observability_rank_details(
             return state_count, 0, np.array([], dtype=np.float64), weak_states
     elif full_column_rank_possible and not has_zero_diag and is_sparse_matrix(gram) and CHOLMOD_CHOLESKY is not None:
         try:
-            CHOLMOD_CHOLESKY(gram.tocsc())
-            return state_count, 0, np.array([], dtype=np.float64), weak_states
+            gram_scale_ch = float(np.max(diag_values)) if diag_values.size else 1.0
+            tol_ch_d = max(H.shape) * np.finfo(float).eps * max(gram_scale_ch, 1.0)
+            fac_ch = CHOLMOD_CHOLESKY(gram.tocsc())
+            diag_ch = np.asarray(fac_ch.D(), dtype=np.float64)
+            if diag_ch.size == state_count and np.all(np.isfinite(diag_ch)) and float(np.min(diag_ch)) > tol_ch_d:
+                return state_count, 0, np.array([], dtype=np.float64), weak_states
         except Exception:
             pass
     if full_column_rank_possible and not has_zero_diag and normal_factor_diag is None and is_sparse_matrix(gram):
@@ -9326,6 +9386,7 @@ def solve_box_pinned_normal_equations(
     damping: float = 0.0,
     solver_cache: Optional[Dict] = None,
     auto_scale: bool = True,
+    constraint_col_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, bool]:
     """在活跃盒约束集合 A 上施加精确等式约束 dx[A] = 0，求解自由子空间约化牛顿步。
 
@@ -9376,6 +9437,14 @@ def solve_box_pinned_normal_equations(
             own_pin_solver = True
 
         has_cholmod_pin = is_aat_normal_solver_available()
+        eff_cm_pin = None
+        if auto_scale and constraint_col_mask is not None:
+            cm_arr = np.asarray(constraint_col_mask, dtype=bool).ravel()
+            n_a_cols = int(A_csc.shape[1])
+            if cm_arr.size == n_a_cols:
+                eff_cm_pin = np.concatenate((cm_arr, np.zeros(k, dtype=bool)))
+            elif cm_arr.size < n_a_cols:
+                eff_cm_pin = np.concatenate((cm_arr, np.zeros(n_a_cols - cm_arr.size + k, dtype=bool)))
         try:
             dx, _ = pin_solver.solve(
                 A_pin,
@@ -9384,6 +9453,7 @@ def solve_box_pinned_normal_equations(
                 damping=beta,
                 allow_slow_fallback=((not has_cholmod_pin) or n_state < 500 or beta >= 10.0),
                 auto_scale=auto_scale,
+                constraint_col_mask=eff_cm_pin,
             )
         finally:
             if own_pin_solver and hasattr(pin_solver, "_reset_pardiso"):

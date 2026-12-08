@@ -78,12 +78,14 @@ try:
     from .heat_lf import HeatPowerFlowCalc
     from .hydro_lf import HydroPowerFlowCalc
     from .steam_lf import SteamPowerFlowCalc
+    from .water_lf import WaterPowerFlowCalc
 except ImportError:  # pragma: no cover - direct script import path
     from dc_lf import DCLFResult, DCPowerFlowCalc
     from gas_lf import GasPowerFlowCalc
     from heat_lf import HeatPowerFlowCalc
     from hydro_lf import HydroPowerFlowCalc
     from steam_lf import SteamPowerFlowCalc
+    from water_lf import WaterPowerFlowCalc
 from scipy.sparse import block_diag
 try:
     from ._sparse_pattern import (
@@ -113,6 +115,8 @@ from model.multi_energy_model import (
     hydrogen_electric_dependent_value,
     steam_electric_balance_residual,
     steam_electric_dependent_value,
+    water_electric_balance_residual,
+    water_electric_dependent_value,
 )
 from ac_array_model import (
     ACAC_COLS,
@@ -652,7 +656,7 @@ def _detect_lf_rows_kind(rows) -> str:
         return "ac"
     if has_dc:
         return "dc"
-    if any(bool(rows.get(f"{prefix}Node", {}).get("rows")) for prefix in ("Heat", "Gas", "Hydro", "Steam")):
+    if any(bool(rows.get(f"{prefix}Node", {}).get("rows")) for prefix in ("Heat", "Gas", "Hydro", "Steam", "Water")):
         return "fluid"
     return "hybrid"
 
@@ -856,12 +860,13 @@ def _read_lf_network_from_efile_rows(file_name, efile_rows) -> HybridPowerNetwor
     # those cases; the empty context has the same public contract and keeps
     # all multi-energy work opt-in by input content.
     has_multi_energy_rows = any(
-        str(key).startswith(("Heat", "Gas", "Hydro", "Steam"))
+        str(key).startswith(("Heat", "Gas", "Hydro", "Steam", "Water"))
         or "2Heat" in str(key)
         or "2Gas" in str(key)
         or "2Hydro" in str(key)
         or "2H2" in str(key)
         or "2Steam" in str(key)
+        or "2Water" in str(key)
         for key, value in efile_rows.items()
         if value.get("rows")
     )
@@ -1203,6 +1208,7 @@ class HybridPowerFlowCalc:
             "gas": GasPowerFlowCalc,
             "hydro": HydroPowerFlowCalc,
             "steam": SteamPowerFlowCalc,
+            "water": WaterPowerFlowCalc,
         }
         return {
             name: calc_types[name](
@@ -1585,6 +1591,7 @@ class HybridPowerFlowCalc:
                         hydrogen_electric=False,
                         gas_electric=False,
                         steam_electric=False,
+                        water_electric=False,
                     )
                 )
                 released_endpoints.add(key)
@@ -1723,6 +1730,7 @@ class HybridPowerFlowCalc:
                         hydrogen_electric=False,
                         gas_electric=False,
                         steam_electric=False,
+                        water_electric=False,
                     )
                 )
                 released_endpoints.add(key)
@@ -1732,6 +1740,7 @@ class HybridPowerFlowCalc:
                 coupling.is_hydrogen_electric_control
                 or coupling.is_gas_electric_control
                 or coupling.is_steam_electric_control
+                or coupling.is_water_electric_control
             ):
                 dependent_terminal = coupling.dependent_terminal
                 controlled_terminal = coupling.controlled_terminal
@@ -1797,6 +1806,12 @@ class HybridPowerFlowCalc:
                     )
                 elif coupling.is_gas_electric_control:
                     dependent_initial = gas_electric_dependent_value(
+                        coupling,
+                        controlled_setpoint,
+                        power_scale,
+                    )
+                elif coupling.is_water_electric_control:
+                    dependent_initial = water_electric_dependent_value(
                         coupling,
                         controlled_setpoint,
                         power_scale,
@@ -1877,6 +1892,7 @@ class HybridPowerFlowCalc:
                         hydrogen_electric=coupling.is_hydrogen_electric_control,
                         gas_electric=coupling.is_gas_electric_control,
                         steam_electric=coupling.is_steam_electric_control,
+                        water_electric=coupling.is_water_electric_control,
                     )
                 )
                 released_endpoints.add(key)
@@ -1969,6 +1985,7 @@ class HybridPowerFlowCalc:
                     hydrogen_electric=False,
                     gas_electric=False,
                     steam_electric=False,
+                    water_electric=False,
                 )
             )
             released_endpoints.add(key)
@@ -2147,7 +2164,7 @@ class HybridPowerFlowCalc:
                     else float(plan.coupling.g2h_coeff) / plan.normalization
                 )
                 continue
-            if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric:
+            if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric or plan.water_electric:
                 controlled_base, controlled_cols, controlled_derivatives = (
                     self._energy_endpoint_value_and_derivative(plan.controlled, x)
                 )
@@ -2175,6 +2192,15 @@ class HybridPowerFlowCalc:
                     ) / plan.normalization
                 elif plan.gas_electric:
                     expected = gas_electric_dependent_value(
+                        plan.coupling,
+                        plan.controlled_setpoint,
+                        plan.power_scale,
+                    )
+                    residual[plan.eq_row] = (
+                        controlled_value - expected
+                    ) / plan.normalization
+                elif plan.water_electric:
+                    expected = water_electric_dependent_value(
                         plan.coupling,
                         plan.controlled_setpoint,
                         plan.power_scale,
@@ -2414,7 +2440,7 @@ class HybridPowerFlowCalc:
                     ),
                 )[source_pos] = t_out
                 continue
-            if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric:
+            if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric or plan.water_electric:
                 self._apply_final_energy_endpoint_value(
                     plan.controlled,
                     plan.controlled_setpoint,
@@ -4267,14 +4293,14 @@ class HybridPowerFlowCalc:
                 else:
                     t1_value, t2_value = t_out, gas_value
                     t1_unit, t2_unit = "degC", "Nm3/h"
-            elif plan.hydrogen_electric or plan.gas_electric or plan.steam_electric:
+            elif plan.hydrogen_electric or plan.gas_electric or plan.steam_electric or plan.water_electric:
                 dependent_value = float(self.x[plan.state_col])
                 controlled_value = float(plan.controlled_setpoint)
                 if plan.t1 is plan.controlled:
                     t1_value, t2_value = controlled_value, dependent_value
                 else:
                     t1_value, t2_value = dependent_value, controlled_value
-                fluid_unit = "t/h" if plan.steam_electric else "Nm3/h"
+                fluid_unit = "t/h" if plan.steam_electric else ("kg/s" if plan.water_electric else "Nm3/h")
                 t1_unit = "pu" if plan.t1.domain in {"ac", "dc"} else fluid_unit
                 t2_unit = "pu" if plan.t2.domain in {"ac", "dc"} else fluid_unit
             else:
@@ -4339,6 +4365,16 @@ class HybridPowerFlowCalc:
                     coupling,
                     electric_value,
                     gas_value,
+                    float(getattr(self.network, "p_base_kW", 1.0)),
+                )
+                status = "balanced" if abs(residual) <= max(self.tol, 1e-9) else "mismatch"
+            elif coupling.active and coupling.is_water_electric_control:
+                electric_value = t1_value if coupling.t1.domain in {"ac", "dc"} else t2_value
+                water_value = t1_value if coupling.t1.domain == "water" else t2_value
+                residual = water_electric_balance_residual(
+                    coupling,
+                    electric_value,
+                    water_value,
                     float(getattr(self.network, "p_base_kW", 1.0)),
                 )
                 status = "balanced" if abs(residual) <= max(self.tol, 1e-9) else "mismatch"
@@ -4971,7 +5007,7 @@ class HybridPowerFlowCalc:
                     plan.adjustable_kind.upper()
                     if plan.electric_heat or plan.gas_heat
                     else "DEPENDENT"
-                    if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric
+                    if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric or plan.water_electric
                     else "T1"
                 )
                 return f"Coupling:{plan.coupling.table_name}:{plan.coupling.name}:{suffix}"

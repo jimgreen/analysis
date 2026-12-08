@@ -56,6 +56,13 @@ DEVICE_TYPE_GasStorage = 53
 DEVICE_TYPE_HydroStorage = 54
 DEVICE_TYPE_SteamStorage = 55
 DEVICE_TYPE_DCPowerBalance = 56
+DEVICE_TYPE_WaterNode = 57
+DEVICE_TYPE_WaterPipe = 58
+DEVICE_TYPE_WaterValve = 59
+DEVICE_TYPE_WaterPump = 60
+DEVICE_TYPE_WaterSource = 61
+DEVICE_TYPE_WaterLoad = 62
+DEVICE_TYPE_WaterStorage = 63
 
 DEVICE_TYPE_CODES = {
     "ACNode": DEVICE_TYPE_ACNode,
@@ -115,6 +122,13 @@ DEVICE_TYPE_CODES = {
     "HydroStorage": DEVICE_TYPE_HydroStorage,
     "SteamStorage": DEVICE_TYPE_SteamStorage,
     "DCPowerBalance": DEVICE_TYPE_DCPowerBalance,
+    "WaterNode": DEVICE_TYPE_WaterNode,
+    "WaterPipe": DEVICE_TYPE_WaterPipe,
+    "WaterValve": DEVICE_TYPE_WaterValve,
+    "WaterPump": DEVICE_TYPE_WaterPump,
+    "WaterSource": DEVICE_TYPE_WaterSource,
+    "WaterLoad": DEVICE_TYPE_WaterLoad,
+    "WaterStorage": DEVICE_TYPE_WaterStorage,
 }
 DEVICE_TYPE_NAMES = {code: name for name, code in DEVICE_TYPE_CODES.items()}
 

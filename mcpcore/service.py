@@ -250,6 +250,7 @@ def get_system_capabilities() -> Dict[str, Any]:
                 "district_heat",
                 "hydrogen_hydro",
                 "steam",
+                "water",
                 "multi_energy_coupled",
             ],
             "capabilities": [

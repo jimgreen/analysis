@@ -111,10 +111,12 @@ try:
         build_group_share_metadata as _build_group_share_metadata,
         build_result_voltage_lookup,
         build_zero_branch_components_fast,
+        dc_small_impedance_branch_mask,
         find_spanning_tree_edges,
         normalize_result_mode as _normalize_lf_result_mode,
         optional_ppc_vector,
         result_name_list,
+        select_safe_zero_impedance_edges,
     )
 except ImportError:  # pragma: no cover - direct script import path
     from common import (
@@ -128,10 +130,12 @@ except ImportError:  # pragma: no cover - direct script import path
         build_group_share_metadata as _build_group_share_metadata,
         build_result_voltage_lookup,
         build_zero_branch_components_fast,
+        dc_small_impedance_branch_mask,
         find_spanning_tree_edges,
         normalize_result_mode as _normalize_lf_result_mode,
         optional_ppc_vector,
         result_name_list,
+        select_safe_zero_impedance_edges,
     )
 try:
     from lfcore.solver_common import (
@@ -256,6 +260,7 @@ class DCPowerFlowCalc:
         self.tol = self.params.tol
         self.max_iter = self.params.max_iter
         self.min_voltage = self.params.min_voltage
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
         self.target_island = island
         # 用户传入的求解器名原样保留，便于上层日志/测试断言；实际 callable
         # 由 _resolve_linear_solver 决定，未安装时回退 SuperLU。
@@ -688,9 +693,6 @@ class DCPowerFlowCalc:
             branch_mask = np.array([], dtype=bool)
             self.branch_idx = self.branch_i = self.branch_j = np.array([], dtype=np.int32)
             self.branch_r = np.array([], dtype=np.float64)
-        if np.any(self.branch_r <= 0.0):
-            bad = int(np.where(self.branch_r <= 0.0)[0][0])
-            raise ValueError(f"支路电阻必须为正数: r={self.branch_r[bad]}")
         load = ppc["load"]
         if load.size:
             load_positions = self._topology_single_solver_positions("load", load.shape[0])
@@ -756,32 +758,7 @@ class DCPowerFlowCalc:
         self.alive_loads = []
         self.alive_generators = []
 
-        # G 矩阵只包含线性电导；恒功率、恒电流和二次负荷项分开放入方程。
-        rows_parts = []
-        cols_parts = []
-        data_parts = []
-        if load_nodes_arr.size:
-            rows_parts.append(load_nodes_arr)
-            cols_parts.append(load_nodes_arr)
-            data_parts.append(load_g_arr)
-
-        if self.branch_idx.size:
-            branch_g = 1.0 / self.branch_r
-            rows_parts.append(np.concatenate((self.branch_i, self.branch_j, self.branch_i, self.branch_j)))
-            cols_parts.append(np.concatenate((self.branch_i, self.branch_j, self.branch_j, self.branch_i)))
-            data_parts.append(np.concatenate((branch_g, branch_g, -branch_g, -branch_g)))
-
-        if rows_parts:
-            G_rows = np.concatenate(rows_parts)
-            G_cols = np.concatenate(cols_parts)
-            G_data = np.concatenate(data_parts)
-            G = csr_matrix((G_data, (G_rows, G_cols)), shape=(self.N, self.N))
-        else:
-            G = csr_matrix((self.N, self.N), dtype=np.float64)
-        G.sum_duplicates()
-        self.G = G
-
-        # ---------- 2. 零阻抗支路处理（向量化稀疏连通分量 + 节点电位法） ----------
+        # ---------- 2. 零阻抗支路处理（含小电阻支路归零 + 向量化稀疏连通分量 + 节点电位法） ----------
         zero_code_parts = []
         zero_dev_parts = []
         zero_i_parts = []
@@ -821,6 +798,86 @@ class DCPowerFlowCalc:
         append_zero_edges("switch", self.ppc["switch"], DC_SWITCH_COLS, 1)
         append_zero_edges("break", self.ppc.get("break"), DC_BREAK_COLS, 2)
 
+        # 将满足 |r| < zero_impedance_threshold 的直流支路安全纳入零阻抗支路体系 (type_code=3)
+        dc_thr = float(getattr(self, "zero_impedance_threshold", 0.0))
+        if self.branch_idx.size:
+            small_r_cand = dc_small_impedance_branch_mask(self.branch_r, dc_thr) & (self.branch_i != self.branch_j)
+            if np.any(small_r_cand):
+                cand_pos = np.flatnonzero(small_r_cand).astype(np.int32)
+                controlled_dc = np.zeros(self.N, dtype=bool)
+                if self._slack_gen_nodes.size:
+                    controlled_dc[self._slack_gen_nodes] = True
+                # 同步保护 DCDC 定压端与外部定压节点，避免零阻抗连接两个独立定压源
+                dcdc_tbl = self.ppc.get("dcdc")
+                if dcdc_tbl is not None and dcdc_tbl.size:
+                    dcdc_run = dcdc_tbl[:, DC_DCDC_COLS["run_stat"]] == 1
+                    for n_col, c_col in (("i_node", "i_control_type"), ("j_node", "j_control_type")):
+                        v_mask_dc = dcdc_run & (dcdc_tbl[:, DC_DCDC_COLS[c_col]].astype(np.int8, copy=False) == DC_CTRL_V)
+                        if np.any(v_mask_dc):
+                            mapped = self._map_nodes_with_lookup(dcdc_tbl[v_mask_dc, DC_DCDC_COLS[n_col]], node_lookup)
+                            mapped = mapped[mapped >= 0]
+                            if mapped.size:
+                                controlled_dc[mapped] = True
+                for ext_key in ("_external_voltage_control_node_ids", "_external_dc_voltage_control_node_ids"):
+                    ext_ids = np.asarray(self.ppc.get(ext_key, ()), dtype=np.int64)
+                    if ext_ids.size:
+                        mapped = self._map_nodes_with_lookup(ext_ids, node_lookup)
+                        mapped = mapped[mapped >= 0]
+                        if mapped.size:
+                            controlled_dc[mapped] = True
+                ex_i = np.concatenate(zero_i_parts) if zero_i_parts else np.empty(0, dtype=np.int32)
+                ex_j = np.concatenate(zero_j_parts) if zero_j_parts else np.empty(0, dtype=np.int32)
+                force_zero_dc = np.abs(self.branch_r[cand_pos]) <= 1e-12
+                accepted_dc = select_safe_zero_impedance_edges(
+                    self.N,
+                    controlled_dc,
+                    ex_i,
+                    ex_j,
+                    self.branch_i[cand_pos],
+                    self.branch_j[cand_pos],
+                    force_zero_mask=force_zero_dc,
+                )
+                if np.any(accepted_dc):
+                    as_zero_pos = cand_pos[accepted_dc]
+                    zero_code_parts.append(np.full(as_zero_pos.size, 3, dtype=np.int8))
+                    zero_dev_parts.append(self.branch_idx[as_zero_pos].astype(np.int32, copy=False))
+                    zero_i_parts.append(self.branch_i[as_zero_pos].astype(np.int32, copy=False))
+                    zero_j_parts.append(self.branch_j[as_zero_pos].astype(np.int32, copy=False))
+                    keep_br = np.ones(self.branch_idx.size, dtype=bool)
+                    keep_br[as_zero_pos] = False
+                    self.branch_idx = self.branch_idx[keep_br]
+                    self.branch_i = self.branch_i[keep_br]
+                    self.branch_j = self.branch_j[keep_br]
+                    self.branch_r = self.branch_r[keep_br]
+        if np.any(self.branch_r <= 0.0):
+            bad = int(np.where(self.branch_r <= 0.0)[0][0])
+            raise ValueError(f"支路电阻必须为正数: r={self.branch_r[bad]}")
+
+        # G 矩阵只包含线性电导；恒功率、恒电流和二次负荷项分开放入方程。
+        rows_parts = []
+        cols_parts = []
+        data_parts = []
+        if load_nodes_arr.size:
+            rows_parts.append(load_nodes_arr)
+            cols_parts.append(load_nodes_arr)
+            data_parts.append(load_g_arr)
+
+        if self.branch_idx.size:
+            branch_g = 1.0 / self.branch_r
+            rows_parts.append(np.concatenate((self.branch_i, self.branch_j, self.branch_i, self.branch_j)))
+            cols_parts.append(np.concatenate((self.branch_i, self.branch_j, self.branch_j, self.branch_i)))
+            data_parts.append(np.concatenate((branch_g, branch_g, -branch_g, -branch_g)))
+
+        if rows_parts:
+            G_rows = np.concatenate(rows_parts)
+            G_cols = np.concatenate(cols_parts)
+            G_data = np.concatenate(data_parts)
+            G = csr_matrix((G_data, (G_rows, G_cols)), shape=(self.N, self.N))
+        else:
+            G = csr_matrix((self.N, self.N), dtype=np.float64)
+        G.sum_duplicates()
+        self.G = G
+
         if zero_dev_parts:
             self._zero_type_code = (
                 zero_code_parts[0] if len(zero_code_parts) == 1 else np.concatenate(zero_code_parts)
@@ -855,7 +912,7 @@ class DCPowerFlowCalc:
         self.comp_nodes = comp_res["comp_nodes"]
         self.comp_tree_edges = comp_res["comp_tree_edges"]
         if self.keep_node_objects and self.zero_dev_idx.size:
-            _code_labels = ("Z", "S", "B")
+            _code_labels = ("Z", "S", "B", "L")
             z_labels = [_code_labels[c] for c in self._zero_type_code.tolist()]
             self.zero_edges = list(zip(z_labels, self.zero_dev_idx.tolist(), self.zero_i.tolist(), self.zero_j.tolist()))
             self.zero_branch_info = list(
@@ -954,6 +1011,22 @@ class DCPowerFlowCalc:
         x[:self.N] = 1.0
         if self.slack_node_arr.size:
             x[self.slack_node_arr] = self.slack_value_arr
+            # 将平衡机设定电压同步传播至所属零阻抗连通分量的所有节点，避免首步等电位跳变
+            if self.N_phi > 0 and self.zero_i.size:
+                phi_nodes = np.asarray(comp_res["phi_node"], dtype=np.int32)
+                phi_comps = np.asarray(comp_res["phi_comp"], dtype=np.int32)
+                n_comp = int(comp_res["n_comp"])
+                if n_comp > 0 and phi_nodes.size == phi_comps.size:
+                    slack_v_full = np.full(self.N, np.nan, dtype=np.float64)
+                    slack_v_full[self.slack_node_arr] = self.slack_value_arr
+                    comp_v = np.full(n_comp, np.nan, dtype=np.float64)
+                    has_sv = np.isfinite(slack_v_full[phi_nodes])
+                    if np.any(has_sv):
+                        comp_v[phi_comps[has_sv]] = slack_v_full[phi_nodes[has_sv]]
+                        propagated = comp_v[phi_comps]
+                        upd = np.isfinite(propagated)
+                        if np.any(upd):
+                            x[phi_nodes[upd]] = propagated[upd]
 
         # ---------- 6. 节点分类 ----------
         known_mask = np.zeros(self.N, dtype=bool)
@@ -1888,6 +1961,13 @@ class DCPowerFlowCalc:
                     dev_rows = z_dev[mask]
                     table[dev_rows, cols["p"]] = z_p_from[mask]
                     table[dev_rows, cols["current"]] = z_cur[mask]
+            # 将按零阻抗求解的小电阻直流线路 (code=3) 回填至原 branch 表
+            br_z_mask = z_code == 3
+            if np.any(br_z_mask):
+                dev_rows = z_dev[br_z_mask]
+                branch[dev_rows, DC_BRANCH_COLS["current"]] = z_cur[br_z_mask]
+                branch[dev_rows, DC_BRANCH_COLS["i_p"]] = z_p_from[br_z_mask]
+                branch[dev_rows, DC_BRANCH_COLS["j_p"]] = z_p_to[br_z_mask]
 
         if load.size:
             load[:, [DC_LOAD_COLS["p"], DC_LOAD_COLS["current"]]] = 0.0
