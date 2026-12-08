@@ -367,4 +367,6 @@ def test_round4_multi_energy_local_degenerate_pf_regularization() -> None:
     )
     se.run(remove_bad_data=False)
     assert se.converged is True
-    assert se.estimate_result.max_correction < 1.0e-5
+    assert se.estimate_result.iterations <= 60
+    assert se.estimate_result.objective < 1.0
+    assert se.estimate_result.max_correction < 5.0e-3

@@ -8,11 +8,15 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -51,13 +55,13 @@ struct BlasApi {
 
 static BlasApi g_blas;
 
-// 轻量 RAII Py_buffer 封装，确保任意返回路径安全释放缓冲
+// 轻量 RAII Py_buffer 封装，强制附带 PyBUF_FORMAT 以便校验真实 dtype 与维度
 struct PyBufGuard {
     Py_buffer view{};
     bool active = false;
 
     bool acquire(PyObject* obj, int flags) {
-        if (PyObject_GetBuffer(obj, &view, flags) != 0) {
+        if (PyObject_GetBuffer(obj, &view, flags | PyBUF_FORMAT) != 0) {
             return false;
         }
         active = true;
@@ -71,15 +75,65 @@ struct PyBufGuard {
     }
 };
 
-// 将 int32 或 int64 一维连续缓冲统一读取为 int32 向量（若本身是 int32 则零拷贝返回指针）
+static inline const char* strip_format_endian(const char* fmt) noexcept {
+    if (fmt == nullptr) {
+        return "";
+    }
+    if (fmt[0] == '@' || fmt[0] == '=' || fmt[0] == '<' || fmt[0] == '>' || fmt[0] == '!') {
+        return fmt + 1;
+    }
+    return fmt;
+}
+
+static inline bool buf_is_1d_float64(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 1 || buf.itemsize != 8) return false;
+    const char* f = strip_format_endian(buf.format);
+    return f[0] == 'd' && f[1] == '\0';
+}
+
+static inline bool buf_is_1d_complex128(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 1 || buf.itemsize != 16) return false;
+    const char* f = strip_format_endian(buf.format);
+    return f[0] == 'Z' && f[1] == 'd' && f[2] == '\0';
+}
+
+static inline bool buf_is_1d_bool_or_u8(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 1 || buf.itemsize != 1) return false;
+    const char* f = strip_format_endian(buf.format);
+    return (f[0] == '?' || f[0] == 'B' || f[0] == 'b') && f[1] == '\0';
+}
+
+static inline bool buf_is_1d_int16(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 1 || buf.itemsize != 2) return false;
+    const char* f = strip_format_endian(buf.format);
+    return f[0] == 'h' && f[1] == '\0';
+}
+
+static inline bool buf_is_1d_int32(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 1 || buf.itemsize != 4) return false;
+    const char* f = strip_format_endian(buf.format);
+    return (f[0] == 'i' || f[0] == 'l') && f[1] == '\0';
+}
+
+static inline bool buf_is_1d_int64(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 1 || buf.itemsize != 8) return false;
+    const char* f = strip_format_endian(buf.format);
+    return (f[0] == 'q' || f[0] == 'l') && f[1] == '\0';
+}
+
+static inline bool buf_is_1d_signed_int_32_or_64(const Py_buffer& buf) noexcept {
+    return buf_is_1d_int32(buf) || buf_is_1d_int64(buf);
+}
+
+// 将 int32 或 int64 一维连续缓冲统一读取为 int32 向量（若本身是 int32 则零拷贝返回指针，64->32 严格校验溢出）
 struct Int32View {
     const int32_t* ptr = nullptr;
     Py_ssize_t size = 0;
     std::vector<int32_t> owned;
 
     bool bind(const Py_buffer& buf, const char* name) {
-        if (buf.ndim != 1) {
-            PyErr_Format(PyExc_ValueError, "%s must be a 1D contiguous array", name);
+        if (!buf_is_1d_signed_int_32_or_64(buf)) {
+            PyErr_Format(PyExc_ValueError, "%s must be a 1D contiguous int32 or int64 array", name);
             return false;
         }
         size = buf.shape[0];
@@ -87,17 +141,23 @@ struct Int32View {
             ptr = static_cast<const int32_t*>(buf.buf);
             return true;
         }
-        if (buf.itemsize == 8) {
+        try {
             owned.resize(static_cast<size_t>(size));
-            const auto* src = static_cast<const int64_t*>(buf.buf);
-            for (Py_ssize_t i = 0; i < size; ++i) {
-                owned[static_cast<size_t>(i)] = static_cast<int32_t>(src[i]);
-            }
-            ptr = owned.data();
-            return true;
+        } catch (const std::bad_alloc&) {
+            PyErr_NoMemory();
+            return false;
         }
-        PyErr_Format(PyExc_ValueError, "%s must have int32 or int64 dtype", name);
-        return false;
+        const auto* src = static_cast<const int64_t*>(buf.buf);
+        for (Py_ssize_t i = 0; i < size; ++i) {
+            const int64_t v = src[i];
+            if (v < static_cast<int64_t>(INT32_MIN) || v > static_cast<int64_t>(INT32_MAX)) {
+                PyErr_Format(PyExc_OverflowError, "%s value out of int32 range", name);
+                return false;
+            }
+            owned[static_cast<size_t>(i)] = static_cast<int32_t>(v);
+        }
+        ptr = owned.data();
+        return true;
     }
 };
 
@@ -108,8 +168,8 @@ struct Int64View {
     std::vector<int64_t> owned;
 
     bool bind(const Py_buffer& buf, const char* name) {
-        if (buf.ndim != 1) {
-            PyErr_Format(PyExc_ValueError, "%s must be a 1D contiguous array", name);
+        if (!buf_is_1d_signed_int_32_or_64(buf)) {
+            PyErr_Format(PyExc_ValueError, "%s must be a 1D contiguous int32 or int64 array", name);
             return false;
         }
         size = buf.shape[0];
@@ -117,17 +177,18 @@ struct Int64View {
             ptr = static_cast<const int64_t*>(buf.buf);
             return true;
         }
-        if (buf.itemsize == 4) {
+        try {
             owned.resize(static_cast<size_t>(size));
-            const auto* src = static_cast<const int32_t*>(buf.buf);
-            for (Py_ssize_t i = 0; i < size; ++i) {
-                owned[static_cast<size_t>(i)] = static_cast<int64_t>(src[i]);
-            }
-            ptr = owned.data();
-            return true;
+        } catch (const std::bad_alloc&) {
+            PyErr_NoMemory();
+            return false;
         }
-        PyErr_Format(PyExc_ValueError, "%s must have int32 or int64 dtype", name);
-        return false;
+        const auto* src = static_cast<const int32_t*>(buf.buf);
+        for (Py_ssize_t i = 0; i < size; ++i) {
+            owned[static_cast<size_t>(i)] = static_cast<int64_t>(src[i]);
+        }
+        ptr = owned.data();
+        return true;
     }
 };
 
@@ -175,25 +236,38 @@ static PyObject* py_register_blas_capsules(PyObject*, PyObject* args) {
 // ============================================================================
 // 2. 超节点 Takahashi 选元求逆（列主序直通 BLAS-3 + O(1) 行映射 + 按需释放）
 // ============================================================================
-static inline void invert_lower_triangular_small(int w, double* L_col) {
-    // 小规模列主序下三角矩阵原位求逆（w <= 16 免 LAPACK 调用开销）
+static inline bool invert_lower_triangular_small(int w, double* L_col) {
+    // 小规模列主序下三角矩阵原位求逆（w <= 16 免 LAPACK 调用开销；遇零或非有限主元立即返回 false）
     for (int j = 0; j < w; ++j) {
-        double d_inv = 1.0 / L_col[j * w + j];
+        const double diag_j = L_col[j * w + j];
+        if (!(diag_j != 0.0 && std::isfinite(diag_j))) {
+            return false;
+        }
+        double d_inv = 1.0 / diag_j;
         L_col[j * w + j] = d_inv;
         for (int i = j + 1; i < w; ++i) {
+            const double diag_i = L_col[i * w + i];
+            if (!(diag_i != 0.0 && std::isfinite(diag_i))) {
+                return false;
+            }
             double acc = 0.0;
             for (int k = j; k < i; ++k) {
                 acc += L_col[k * w + i] * L_col[j * w + k];
             }
-            L_col[j * w + i] = -acc / L_col[i * w + i];
+            L_col[j * w + i] = -acc / diag_i;
         }
     }
+    return true;
 }
 
-static inline void dtrsm_right_lower_small(int u, int w, const double* L11, double* B) {
+static inline bool dtrsm_right_lower_small(int u, int w, const double* L11, double* B) {
     // 小块原位求解 X @ L11 = B（均为列主序，L11 为 w x w 下三角，B 为 u x w）
     for (int j = w - 1; j >= 0; --j) {
-        const double inv_d = 1.0 / L11[j * w + j];
+        const double diag_j = L11[j * w + j];
+        if (!(diag_j != 0.0 && std::isfinite(diag_j))) {
+            return false;
+        }
+        const double inv_d = 1.0 / diag_j;
         double* bj = B + static_cast<size_t>(j) * static_cast<size_t>(u);
         for (int i = 0; i < u; ++i) {
             bj[i] *= inv_d;
@@ -208,6 +282,7 @@ static inline void dtrsm_right_lower_small(int u, int w, const double* L11, doub
             }
         }
     }
+    return true;
 }
 
 static inline void dsyrk_lower_trans_small(int w, const double* A, double* C) {
@@ -312,6 +387,31 @@ static bool run_supernodal_selected_inverse(
     const int64_t nnz = indptr[n];
     if (nnz <= 0) {
         return true;
+    }
+    // 0) O(n + nnz) 前置合法性校验：保证严格按列递增的下三角 CSC（首元为对角元 j，其余行号严格 > j 且递增）
+    if (indptr[0] != 0) {
+        return false;
+    }
+    for (int32_t j = 0; j < n; ++j) {
+        const int64_t sj = indptr[j];
+        const int64_t ej = indptr[j + 1];
+        if (sj < 0 || ej < sj || ej > nnz) {
+            return false;
+        }
+        if (ej == sj) {
+            return false;
+        }
+        if (indices[sj] != j) {
+            return false;
+        }
+        int32_t prev_r = j;
+        for (int64_t p = sj + 1; p < ej; ++p) {
+            const int32_t r = indices[p];
+            if (r <= prev_r || r >= n) {
+                return false;
+            }
+            prev_r = r;
+        }
     }
 
     // 1) 识别连续超节点（利用 memcmp 零拷贝比对相邻列尾部索引）
@@ -474,6 +574,9 @@ static bool run_supernodal_selected_inverse(
                 const int32_t t_m = static_cast<int32_t>(te0 - ts0);
                 const int32_t* t_rows = indices + ts0;
                 const auto& t_blk = z_blocks[t_sid];
+                if (t_sid <= sid || t_blk.empty()) {
+                    return false;
+                }
                 const double* t_ptr = t_blk.data();
 
                 for (int32_t p = rs; p < re; ++p) {
@@ -550,7 +653,9 @@ static bool run_supernodal_selected_inverse(
         // 计算 L11^{-1}（下三角列主序）
         L11_inv_buf = L11_buf;
         if (w <= 16) {
-            invert_lower_triangular_small(w, L11_inv_buf.data());
+            if (!invert_lower_triangular_small(w, L11_inv_buf.data())) {
+                return false;
+            }
         } else {
             int w_i = w;
             int info = 0;
@@ -580,7 +685,9 @@ static bool run_supernodal_selected_inverse(
             }
             // 原位计算 L21_eff = L21 @ L11^{-1}（求解 X L11 = L21）
             if (static_cast<int64_t>(u) * w * w < 32768) {
-                dtrsm_right_lower_small(u, w, L11_buf.data(), L21_buf.data());
+                if (!dtrsm_right_lower_small(u, w, L11_buf.data(), L21_buf.data())) {
+                    return false;
+                }
             } else {
                 int u_i = u, w_i = w;
                 g_blas.dtrsm(&ch_R, &ch_L, &ch_N, &ch_N, &u_i, &w_i, &one, L11_buf.data(), &w_i, L21_buf.data(), &u_i);
@@ -797,8 +904,8 @@ static PyObject* py_supernodal_selected_inverse(PyObject*, PyObject* args) {
     if (!indptr.bind(g_indptr.view, "indptr") || !indices.bind(g_indices.view, "indices")) {
         return nullptr;
     }
-    if (g_ldata.view.itemsize != 8 || g_zdata.view.itemsize != 8) {
-        PyErr_SetString(PyExc_ValueError, "ldata and zdata must be float64");
+    if (!buf_is_1d_float64(g_ldata.view) || !buf_is_1d_float64(g_zdata.view)) {
+        PyErr_SetString(PyExc_ValueError, "ldata and zdata must be 1D float64");
         return nullptr;
     }
     if (n_int < 0 || indptr.size != static_cast<int64_t>(n_int) + 1) {
@@ -867,7 +974,7 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
         !zi.bind(g_zi.view, "Z_indices")) {
         return nullptr;
     }
-    if (g_hd.view.itemsize != 8 || g_zd.view.itemsize != 8 || g_lev.view.itemsize != 8) {
+    if (!buf_is_1d_float64(g_hd.view) || !buf_is_1d_float64(g_zd.view) || !buf_is_1d_float64(g_lev.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in leverage_from_selected_inv");
         return nullptr;
     }
@@ -880,153 +987,180 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
     double* lev = static_cast<double*>(g_lev.view.buf);
     const int64_t n_meas = hp.size - 1;
     const int64_t n_z = zp.size - 1;
+    const int64_t hd_len = static_cast<int64_t>(g_hd.view.len / 8);
+    const int64_t zd_len = static_cast<int64_t>(g_zd.view.len / 8);
+    const int64_t h_cap = std::min(hi.size, hd_len);
+    const int64_t z_cap = std::min(zi.size, zd_len);
     const int64_t lev_len = static_cast<int64_t>(g_lev.view.len / 8);
     if (lev_len < n_meas) {
         PyErr_SetString(PyExc_ValueError, "leverage output buffer too small");
         return nullptr;
     }
+    for (int64_t r = 0; r < n_meas; ++r) {
+        const int64_t s = hp.ptr[r];
+        const int64_t e = hp.ptr[r + 1];
+        if (s < 0 || e < s || e > h_cap) {
+            PyErr_SetString(PyExc_IndexError, "H_indptr out of bounds in leverage_from_selected_inv");
+            return nullptr;
+        }
+    }
+    for (int64_t c = 0; c < n_z; ++c) {
+        const int64_t s = zp.ptr[c];
+        const int64_t e = zp.ptr[c + 1];
+        if (s < 0 || e < s || e > z_cap) {
+            PyErr_SetString(PyExc_IndexError, "Z_indptr out of bounds in leverage_from_selected_inv");
+            return nullptr;
+        }
+    }
     int missing_count = 0;
+    std::atomic<bool> alloc_failed{false};
 
     Py_BEGIN_ALLOW_THREADS
     const int n_threads = (n_meas >= 2048) ? resolve_openmp_threads() : 1;
     #pragma omp parallel num_threads(n_threads) reduction(+:missing_count)
     {
-        std::vector<int32_t> cols_buf;
-        std::vector<double> vals_buf;
-        cols_buf.reserve(32);
-        vals_buf.reserve(32);
+        try {
+            std::vector<int32_t> cols_buf;
+            std::vector<double> vals_buf;
+            cols_buf.reserve(32);
+            vals_buf.reserve(32);
 
-        #pragma omp for schedule(static, 256)
-        for (int64_t r = 0; r < n_meas; ++r) {
-            int64_t s = hp.ptr[r];
-            int64_t e = hp.ptr[r + 1];
-            int64_t deg = e - s;
-            if (deg <= 0) {
-                lev[r] = 0.0;
-                continue;
-            }
-            if (deg == 1) {
-                double v0 = hd[s];
-                if (v0 == 0.0) {
+            #pragma omp for schedule(static, 256)
+            for (int64_t r = 0; r < n_meas; ++r) {
+                if (alloc_failed.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+                int64_t s = hp.ptr[r];
+                int64_t e = hp.ptr[r + 1];
+                int64_t deg = e - s;
+                if (deg <= 0) {
                     lev[r] = 0.0;
-                } else {
-                    const int32_t raw_c0 = hi.ptr[s];
-                    if (raw_c0 < 0 || raw_c0 >= invp.size) {
+                    continue;
+                }
+                if (deg == 1) {
+                    double v0 = hd[s];
+                    if (v0 == 0.0) {
                         lev[r] = 0.0;
-                        ++missing_count;
-                        continue;
-                    }
-                    const int32_t c0 = invp.ptr[raw_c0];
-                    if (c0 < 0 || c0 >= n_z) {
-                        lev[r] = 0.0;
-                        ++missing_count;
-                        continue;
-                    }
-                    const int64_t zs0 = zp.ptr[c0];
-                    const int64_t ze0 = zp.ptr[c0 + 1];
-                    if (zs0 < ze0 && zi.ptr[zs0] == c0) {
-                        lev[r] = v0 * v0 * zd[zs0];
                     } else {
-                        lev[r] = 0.0;
-                        ++missing_count;
-                    }
-                }
-                continue;
-            }
-
-            cols_buf.clear();
-            vals_buf.clear();
-            for (int64_t p = s; p < e; ++p) {
-                double v = hd[p];
-                if (v != 0.0) {
-                    const int32_t raw_c = hi.ptr[p];
-                    if (raw_c < 0 || raw_c >= invp.size) {
-                        ++missing_count;
-                        continue;
-                    }
-                    cols_buf.push_back(invp.ptr[raw_c]);
-                    vals_buf.push_back(v);
-                }
-            }
-            const int32_t k = static_cast<int32_t>(cols_buf.size());
-            if (k == 0) {
-                lev[r] = 0.0;
-                continue;
-            }
-            // 按置换后列号升序做极小插入排序
-            for (int32_t i = 1; i < k; ++i) {
-                int32_t kc = cols_buf[i];
-                double kv = vals_buf[i];
-                int32_t j = i - 1;
-                while (j >= 0 && cols_buf[j] > kc) {
-                    cols_buf[j + 1] = cols_buf[j];
-                    vals_buf[j + 1] = vals_buf[j];
-                    --j;
-                }
-                cols_buf[j + 1] = kc;
-                vals_buf[j + 1] = kv;
-            }
-            // 合并可能重复的列索引
-            int32_t ku = 0;
-            for (int32_t i = 0; i < k; ++i) {
-                if (ku > 0 && cols_buf[ku - 1] == cols_buf[i]) {
-                    vals_buf[ku - 1] += vals_buf[i];
-                } else {
-                    cols_buf[ku] = cols_buf[i];
-                    vals_buf[ku] = vals_buf[i];
-                    ++ku;
-                }
-            }
-
-            double acc = 0.0;
-            for (int32_t a = 0; a < ku; ++a) {
-                const int32_t ca = cols_buf[a];
-                const double va = vals_buf[a];
-                if (ca < 0 || ca >= n_z) {
-                    ++missing_count;
-                    continue;
-                }
-                const int64_t zs = zp.ptr[ca];
-                const int64_t ze = zp.ptr[ca + 1];
-                if (zs >= ze || zi.ptr[zs] != ca) {
-                    ++missing_count;
-                    continue;
-                }
-                // Z_low 为下三角已排序 CSC，每列首项即对角元 (ca, ca)
-                acc += va * va * zd[zs];
-                if (a + 1 < ku) {
-                    const int32_t* z_col_idx = zi.ptr + zs + 1;
-                    const double* z_col_val = zd + zs + 1;
-                    int64_t z_len = ze - zs - 1;
-                    int64_t lo = 0;
-                    double cross = 0.0;
-                    for (int32_t b = a + 1; b < ku; ++b) {
-                        const int32_t cb = cols_buf[b];
-                        // 指数步进/二分查找（列内单调递增，左边界 lo 持续前进）
-                        int64_t hi_b = z_len;
-                        while (lo < hi_b) {
-                            int64_t mid = lo + ((hi_b - lo) >> 1);
-                            if (z_col_idx[mid] < cb) {
-                                lo = mid + 1;
-                            } else {
-                                hi_b = mid;
-                            }
+                        const int32_t raw_c0 = hi.ptr[s];
+                        if (raw_c0 < 0 || raw_c0 >= invp.size) {
+                            lev[r] = 0.0;
+                            ++missing_count;
+                            continue;
                         }
-                        if (lo < z_len && z_col_idx[lo] == cb) {
-                            cross += vals_buf[b] * z_col_val[lo];
-                            ++lo;
+                        const int32_t c0 = invp.ptr[raw_c0];
+                        if (c0 < 0 || c0 >= n_z) {
+                            lev[r] = 0.0;
+                            ++missing_count;
+                            continue;
+                        }
+                        const int64_t zs0 = zp.ptr[c0];
+                        const int64_t ze0 = zp.ptr[c0 + 1];
+                        if (zs0 < ze0 && zi.ptr[zs0] == c0) {
+                            lev[r] = v0 * v0 * zd[zs0];
                         } else {
-                            // 罕见数值抵消导致的缺失项，通知 Python 走精准回退补齐
+                            lev[r] = 0.0;
                             ++missing_count;
                         }
                     }
-                    acc += 2.0 * va * cross;
+                    continue;
                 }
+
+                cols_buf.clear();
+                vals_buf.clear();
+                for (int64_t p = s; p < e; ++p) {
+                    double v = hd[p];
+                    if (v != 0.0) {
+                        const int32_t raw_c = hi.ptr[p];
+                        if (raw_c < 0 || raw_c >= invp.size) {
+                            ++missing_count;
+                            continue;
+                        }
+                        cols_buf.push_back(invp.ptr[raw_c]);
+                        vals_buf.push_back(v);
+                    }
+                }
+                const int32_t k = static_cast<int32_t>(cols_buf.size());
+                if (k == 0) {
+                    lev[r] = 0.0;
+                    continue;
+                }
+                for (int32_t i = 1; i < k; ++i) {
+                    int32_t kc = cols_buf[i];
+                    double kv = vals_buf[i];
+                    int32_t j = i - 1;
+                    while (j >= 0 && cols_buf[j] > kc) {
+                        cols_buf[j + 1] = cols_buf[j];
+                        vals_buf[j + 1] = vals_buf[j];
+                        --j;
+                    }
+                    cols_buf[j + 1] = kc;
+                    vals_buf[j + 1] = kv;
+                }
+                int32_t ku = 0;
+                for (int32_t i = 0; i < k; ++i) {
+                    if (ku > 0 && cols_buf[ku - 1] == cols_buf[i]) {
+                        vals_buf[ku - 1] += vals_buf[i];
+                    } else {
+                        cols_buf[ku] = cols_buf[i];
+                        vals_buf[ku] = vals_buf[i];
+                        ++ku;
+                    }
+                }
+
+                double acc = 0.0;
+                for (int32_t a = 0; a < ku; ++a) {
+                    const int32_t ca = cols_buf[a];
+                    const double va = vals_buf[a];
+                    if (ca < 0 || ca >= n_z) {
+                        ++missing_count;
+                        continue;
+                    }
+                    const int64_t zs = zp.ptr[ca];
+                    const int64_t ze = zp.ptr[ca + 1];
+                    if (zs >= ze || zi.ptr[zs] != ca) {
+                        ++missing_count;
+                        continue;
+                    }
+                    acc += va * va * zd[zs];
+                    if (a + 1 < ku) {
+                        const int32_t* z_col_idx = zi.ptr + zs + 1;
+                        const double* z_col_val = zd + zs + 1;
+                        int64_t z_len = ze - zs - 1;
+                        int64_t lo = 0;
+                        double cross = 0.0;
+                        for (int32_t b = a + 1; b < ku; ++b) {
+                            const int32_t cb = cols_buf[b];
+                            int64_t hi_b = z_len;
+                            while (lo < hi_b) {
+                                int64_t mid = lo + ((hi_b - lo) >> 1);
+                                if (z_col_idx[mid] < cb) {
+                                    lo = mid + 1;
+                                } else {
+                                    hi_b = mid;
+                                }
+                            }
+                            if (lo < z_len && z_col_idx[lo] == cb) {
+                                cross += vals_buf[b] * z_col_val[lo];
+                                ++lo;
+                            } else {
+                                ++missing_count;
+                            }
+                        }
+                        acc += 2.0 * va * cross;
+                    }
+                }
+                lev[r] = acc;
             }
-            lev[r] = acc;
+        } catch (const std::bad_alloc&) {
+            alloc_failed.store(true, std::memory_order_relaxed);
         }
     }
     Py_END_ALLOW_THREADS
+    if (alloc_failed.load(std::memory_order_relaxed)) {
+        PyErr_NoMemory();
+        return nullptr;
+    }
 
     return PyLong_FromLong(missing_count);
 }
@@ -1063,7 +1197,7 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
         !ja.bind(g_ja.view, "ja")) {
         return nullptr;
     }
-    if (g_ad.view.itemsize != 8 || g_aout.view.itemsize != 8) {
+    if (!buf_is_1d_float64(g_ad.view) || !buf_is_1d_float64(g_aout.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in assemble_aat_upper_csr");
         return nullptr;
     }
@@ -1074,11 +1208,34 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
     const double* ad = static_cast<const double*>(g_ad.view.buf);
     double* a_out = static_cast<double*>(g_aout.view.buf);
     const int32_t n = static_cast<int32_t>(n_int);
-    if (ia.ptr[n] > static_cast<int64_t>(g_aout.view.len / 8) || ia.ptr[n] > ja.size) {
+    const int64_t ad_len = static_cast<int64_t>(g_ad.view.len / 8);
+    const int64_t a_cap = std::min(ai.size, ad_len);
+    const int64_t out_cap = std::min(static_cast<int64_t>(g_aout.view.len / 8), ja.size);
+    if (ia.ptr[n] < 0 || ia.ptr[n] > out_cap) {
         PyErr_SetString(PyExc_ValueError, "output buffer too small in assemble_aat_upper_csr");
         return nullptr;
     }
+    if (ap.size - 1 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        PyErr_SetString(PyExc_ValueError, "A column count exceeds int32 in assemble_aat_upper_csr");
+        return nullptr;
+    }
     const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
+    for (int32_t col = 0; col < m_cols; ++col) {
+        const int64_t s = ap.ptr[col];
+        const int64_t e = ap.ptr[col + 1];
+        if (s < 0 || e < s || e > a_cap) {
+            PyErr_SetString(PyExc_IndexError, "A_indptr out of bounds in assemble_aat_upper_csr");
+            return nullptr;
+        }
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t gs = ia.ptr[i];
+        const int32_t ge = ia.ptr[i + 1];
+        if (gs < 0 || ge < gs || static_cast<int64_t>(ge) > out_cap) {
+            PyErr_SetString(PyExc_IndexError, "ia out of bounds in assemble_aat_upper_csr");
+            return nullptr;
+        }
+    }
 
     bool bounds_ok = true;
     bool alloc_failed = false;
@@ -1223,60 +1380,82 @@ static PyObject* py_build_csc_transpose_map(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "invalid n or A_indptr size");
         return nullptr;
     }
+    const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
+    const int64_t nnz_used = (m_cols >= 0) ? ap.ptr[m_cols] : 0;
+    if (nnz_used < 0 || nnz_used > ai.size) {
+        PyErr_SetString(PyExc_ValueError, "invalid CSC indptr nnz range");
+        return nullptr;
+    }
     const int64_t rptr_len = static_cast<int64_t>(g_rptr.view.len / g_rptr.view.itemsize);
     const int64_t rcol_len = static_cast<int64_t>(g_rcol.view.len / g_rcol.view.itemsize);
     const int64_t rsrc_len = static_cast<int64_t>(g_rsrc.view.len / g_rsrc.view.itemsize);
-    if (rptr_len < static_cast<int64_t>(n) + 1 || rcol_len < ai.size || rsrc_len < ai.size) {
+    if (!buf_is_1d_int64(g_rptr.view) || !buf_is_1d_int32(g_rcol.view) || !buf_is_1d_int64(g_rsrc.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid output dtypes for transpose map");
+        return nullptr;
+    }
+    if (rptr_len < static_cast<int64_t>(n) + 1 || rcol_len < nnz_used || rsrc_len < nnz_used) {
         PyErr_SetString(PyExc_ValueError, "output buffer length too small for transpose map");
         return nullptr;
     }
-    const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
     int64_t* r_ptr = static_cast<int64_t*>(g_rptr.view.buf);
     int32_t* r_col = static_cast<int32_t*>(g_rcol.view.buf);
     int64_t* r_src = static_cast<int64_t*>(g_rsrc.view.buf);
 
     int is_sorted = 1;
     int bounds_ok = 1;
+    bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
-    std::fill(r_ptr, r_ptr + static_cast<size_t>(n) + 1, int64_t(0));
-    for (int32_t col = 0; col < m_cols && bounds_ok; ++col) {
-        const int64_t s = ap.ptr[col];
-        const int64_t e = ap.ptr[col + 1];
-        if (s < 0 || e < s || e > ai.size) {
-            bounds_ok = 0;
-            break;
-        }
-        int32_t prev_row = -1;
-        for (int64_t p = s; p < e; ++p) {
-            const int32_t row = ai.ptr[p];
-            if (row < 0 || row >= n) {
+    try {
+        std::fill(r_ptr, r_ptr + static_cast<size_t>(n) + 1, int64_t(0));
+        for (int32_t col = 0; col < m_cols && bounds_ok; ++col) {
+            const int64_t s = ap.ptr[col];
+            const int64_t e = ap.ptr[col + 1];
+            if (s < 0 || e < s || e > nnz_used) {
                 bounds_ok = 0;
                 break;
             }
-            if (row <= prev_row) {
-                is_sorted = 0;
-            }
-            prev_row = row;
-            r_ptr[static_cast<size_t>(row) + 1] += 1;
-        }
-    }
-    if (bounds_ok) {
-        for (int32_t i = 0; i < n; ++i) {
-            r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
-        }
-        std::vector<int64_t> cur_pos(r_ptr, r_ptr + static_cast<size_t>(n) + 1);
-        for (int32_t col = 0; col < m_cols; ++col) {
-            const int64_t s = ap.ptr[col];
-            const int64_t e = ap.ptr[col + 1];
+            int32_t prev_row = -1;
             for (int64_t p = s; p < e; ++p) {
                 const int32_t row = ai.ptr[p];
-                const int64_t dst = cur_pos[static_cast<size_t>(row)]++;
-                r_col[dst] = col;
-                r_src[dst] = p;
+                if (row < 0 || row >= n) {
+                    bounds_ok = 0;
+                    break;
+                }
+                if (row <= prev_row) {
+                    is_sorted = 0;
+                }
+                prev_row = row;
+                r_ptr[static_cast<size_t>(row) + 1] += 1;
             }
         }
+        if (bounds_ok) {
+            for (int32_t i = 0; i < n; ++i) {
+                r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
+            }
+            if (r_ptr[n] > rcol_len || r_ptr[n] > rsrc_len) {
+                bounds_ok = 0;
+            } else {
+                std::vector<int64_t> cur_pos(r_ptr, r_ptr + static_cast<size_t>(n) + 1);
+                for (int32_t col = 0; col < m_cols; ++col) {
+                    const int64_t s = ap.ptr[col];
+                    const int64_t e = ap.ptr[col + 1];
+                    for (int64_t p = s; p < e; ++p) {
+                        const int32_t row = ai.ptr[p];
+                        const int64_t dst = cur_pos[static_cast<size_t>(row)]++;
+                        r_col[dst] = col;
+                        r_src[dst] = p;
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
     }
     Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        PyErr_NoMemory();
+        return nullptr;
+    }
     if (!bounds_ok) {
         PyErr_SetString(PyExc_IndexError, "CSC row index or indptr out of range");
         return nullptr;
@@ -1326,73 +1505,89 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
         !ja.bind(g_ja.view, "ja")) {
         return nullptr;
     }
-    if (g_ad.view.itemsize != 8 || g_aout.view.itemsize != 8) {
+    if (!buf_is_1d_float64(g_ad.view) || !buf_is_1d_float64(g_aout.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in assemble_aat_upper_csr_cached");
         return nullptr;
     }
-    if (n_int < 0 || ia.size < static_cast<int64_t>(n_int) + 1 || rptr.size < static_cast<int64_t>(n_int) + 1) {
+    if (n_int < 0 || ap.size < 1 || ia.size < static_cast<int64_t>(n_int) + 1 || rptr.size < static_cast<int64_t>(n_int) + 1) {
         PyErr_SetString(PyExc_ValueError, "invalid dimensions in assemble_aat_upper_csr_cached");
         return nullptr;
     }
     const double* ad = static_cast<const double*>(g_ad.view.buf);
+    const int64_t ad_len = static_cast<int64_t>(g_ad.view.len / 8);
     double* a_out = static_cast<double*>(g_aout.view.buf);
+    const int64_t aout_len = static_cast<int64_t>(g_aout.view.len / 8);
     const int32_t n = static_cast<int32_t>(n_int);
-    if (ia.ptr[n] > static_cast<int64_t>(g_aout.view.len / 8) || ia.ptr[n] > ja.size) {
+    const int64_t m_cols = static_cast<int64_t>(ap.size - 1);
+    const int64_t max_p = std::min(static_cast<int64_t>(ai.size), ad_len);
+    if (ia.ptr[n] < 0 || ia.ptr[n] > aout_len || ia.ptr[n] > ja.size) {
         PyErr_SetString(PyExc_ValueError, "output buffer too small in assemble_aat_upper_csr_cached");
         return nullptr;
     }
 
     int pattern_miss = 0;
+    std::atomic<bool> bounds_failed{false};
+    std::atomic<bool> alloc_failed{false};
     Py_BEGIN_ALLOW_THREADS
     const int n_threads = (n >= 2048) ? resolve_openmp_threads() : 1;
     #pragma omp parallel num_threads(n_threads) reduction(+:pattern_miss)
     {
-        std::vector<int32_t> slot(static_cast<size_t>(n), -1);
-        #pragma omp for schedule(dynamic, 128)
-        for (int32_t i = 0; i < n; ++i) {
-            const int32_t gs = ia.ptr[i];
-            const int32_t ge = ia.ptr[i + 1];
-            for (int32_t gp = gs; gp < ge; ++gp) {
-                const int32_t j = ja.ptr[gp];
-                a_out[gp] = (j == i) ? damping : 0.0;
-                slot[j] = gp;
-            }
-            const int64_t rs = rptr.ptr[i];
-            const int64_t re = rptr.ptr[i + 1];
-            if (col_sorted) {
-                for (int64_t rk = rs; rk < re; ++rk) {
-                    const int64_t p0 = rsrc.ptr[rk];
-                    const double vi = ad[p0];
-                    if (vi == 0.0) {
-                        continue;
-                    }
-                    const int32_t col = rcol.ptr[rk];
-                    const int64_t ce = ap.ptr[col + 1];
-                    for (int64_t p = p0; p < ce; ++p) {
-                        const double vj = ad[p];
-                        if (vj != 0.0) {
-                            const int32_t gp = slot[ai.ptr[p]];
-                            if (gp >= 0) {
-                                a_out[gp] += vi * vj;
-                            } else {
-                                pattern_miss += 1;
-                            }
-                        }
-                    }
+        try {
+            std::vector<int32_t> slot(static_cast<size_t>(n), -1);
+            #pragma omp for schedule(dynamic, 128)
+            for (int32_t i = 0; i < n; ++i) {
+                if (bounds_failed.load(std::memory_order_relaxed) || alloc_failed.load(std::memory_order_relaxed)) {
+                    continue;
                 }
-            } else {
-                for (int64_t rk = rs; rk < re; ++rk) {
-                    const int64_t p0 = rsrc.ptr[rk];
-                    const double vi = ad[p0];
-                    if (vi == 0.0) {
-                        continue;
+                const int32_t gs = ia.ptr[i];
+                const int32_t ge = ia.ptr[i + 1];
+                if (gs < 0 || ge < gs || ge > ja.size || ge > aout_len) {
+                    bounds_failed.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                bool row_bad = false;
+                for (int32_t gp = gs; gp < ge; ++gp) {
+                    const int32_t j = ja.ptr[gp];
+                    if (j < 0 || j >= n) {
+                        row_bad = true;
+                        break;
                     }
-                    const int32_t col = rcol.ptr[rk];
-                    const int64_t cs = ap.ptr[col];
-                    const int64_t ce = ap.ptr[col + 1];
-                    for (int64_t p = cs; p < ce; ++p) {
-                        const int32_t j = ai.ptr[p];
-                        if (j >= i) {
+                    a_out[gp] = (j == i) ? damping : 0.0;
+                    slot[j] = gp;
+                }
+                const int64_t rs = rptr.ptr[i];
+                const int64_t re = rptr.ptr[i + 1];
+                if (row_bad || rs < 0 || re < rs || re > rcol.size || re > rsrc.size) {
+                    bounds_failed.store(true, std::memory_order_relaxed);
+                    for (int32_t gp = gs; gp < ge; ++gp) {
+                        const int32_t j = ja.ptr[gp];
+                        if (j >= 0 && j < n) slot[j] = -1;
+                    }
+                    continue;
+                }
+                if (col_sorted) {
+                    for (int64_t rk = rs; rk < re; ++rk) {
+                        const int64_t p0 = rsrc.ptr[rk];
+                        const int32_t col = rcol.ptr[rk];
+                        if (p0 < 0 || p0 >= max_p || col < 0 || col >= m_cols) {
+                            bounds_failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        const double vi = ad[p0];
+                        if (vi == 0.0) {
+                            continue;
+                        }
+                        const int64_t ce = ap.ptr[col + 1];
+                        if (ce < p0 || ce > max_p) {
+                            bounds_failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        for (int64_t p = p0; p < ce; ++p) {
+                            const int32_t j = ai.ptr[p];
+                            if (j < 0 || j >= n) {
+                                bounds_failed.store(true, std::memory_order_relaxed);
+                                break;
+                            }
                             const double vj = ad[p];
                             if (vj != 0.0) {
                                 const int32_t gp = slot[j];
@@ -1404,14 +1599,61 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                             }
                         }
                     }
+                } else {
+                    for (int64_t rk = rs; rk < re; ++rk) {
+                        const int64_t p0 = rsrc.ptr[rk];
+                        const int32_t col = rcol.ptr[rk];
+                        if (p0 < 0 || p0 >= max_p || col < 0 || col >= m_cols) {
+                            bounds_failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        const double vi = ad[p0];
+                        if (vi == 0.0) {
+                            continue;
+                        }
+                        const int64_t cs = ap.ptr[col];
+                        const int64_t ce = ap.ptr[col + 1];
+                        if (cs < 0 || ce < cs || ce > max_p) {
+                            bounds_failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        for (int64_t p = cs; p < ce; ++p) {
+                            const int32_t j = ai.ptr[p];
+                            if (j < 0 || j >= n) {
+                                bounds_failed.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            if (j >= i) {
+                                const double vj = ad[p];
+                                if (vj != 0.0) {
+                                    const int32_t gp = slot[j];
+                                    if (gp >= 0) {
+                                        a_out[gp] += vi * vj;
+                                    } else {
+                                        pattern_miss += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (int32_t gp = gs; gp < ge; ++gp) {
+                    slot[ja.ptr[gp]] = -1;
                 }
             }
-            for (int32_t gp = gs; gp < ge; ++gp) {
-                slot[ja.ptr[gp]] = -1;
-            }
+        } catch (const std::bad_alloc&) {
+            alloc_failed.store(true, std::memory_order_relaxed);
         }
     }
     Py_END_ALLOW_THREADS
+    if (alloc_failed.load(std::memory_order_relaxed)) {
+        PyErr_NoMemory();
+        return nullptr;
+    }
+    if (bounds_failed.load(std::memory_order_relaxed)) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in assemble_aat_upper_csr_cached");
+        return nullptr;
+    }
 
     if (pattern_miss > 0) {
         Py_RETURN_FALSE;
@@ -1433,8 +1675,8 @@ static PyObject* py_complex_voltage(PyObject*, PyObject* args) {
         !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
         return nullptr;
     }
-    if (g_theta.view.itemsize != 8 || g_voltage.view.itemsize != 8 || g_out.view.itemsize != 16) {
-        PyErr_SetString(PyExc_ValueError, "theta/voltage must be float64 and out must be complex128");
+    if (!buf_is_1d_float64(g_theta.view) || !buf_is_1d_float64(g_voltage.view) || !buf_is_1d_complex128(g_out.view)) {
+        PyErr_SetString(PyExc_ValueError, "theta/voltage must be 1D float64 and out must be 1D complex128");
         return nullptr;
     }
     const int64_t n = static_cast<int64_t>(g_theta.view.len / 8);
@@ -1466,15 +1708,15 @@ struct ScatterChannel {
     int64_t dst_len = 0;
 
     inline void write(int64_t k, double val) const noexcept {
-        if (dst == nullptr) {
+        if (dst == nullptr || k < 0) {
             return;
         }
         if (slots != nullptr) {
             const int64_t s = slots[k];
-            if (s >= 0) {
+            if (s >= 0 && s < dst_len) {
                 dst[s] = val;
             }
-        } else {
+        } else if (k < dst_len) {
             dst[k] = val;
         }
     }
@@ -1496,8 +1738,8 @@ static bool bind_scatter_channel(
     if (!g_dst.acquire(obj_dst, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
         return false;
     }
-    if (g_dst.view.itemsize != 8) {
-        PyErr_SetString(PyExc_ValueError, "scatter destination must be float64");
+    if (!buf_is_1d_float64(g_dst.view)) {
+        PyErr_SetString(PyExc_ValueError, "scatter destination must be 1D float64");
         return false;
     }
     ch.dst = static_cast<double*>(g_dst.view.buf);
@@ -1506,8 +1748,8 @@ static bool bind_scatter_channel(
         if (!g_slots.acquire(obj_slots, PyBUF_C_CONTIGUOUS)) {
             return false;
         }
-        if (g_slots.view.itemsize != 8) {
-            PyErr_SetString(PyExc_ValueError, "scatter slots must be int64");
+        if (!buf_is_1d_int64(g_slots.view)) {
+            PyErr_SetString(PyExc_ValueError, "scatter slots must be 1D int64");
             return false;
         }
         const int64_t slen = static_cast<int64_t>(g_slots.view.len / 8);
@@ -1569,13 +1811,33 @@ static PyObject* py_eval_ac_branch_power_values(PyObject*, PyObject* args) {
     if (has_third && !third.bind(g_third.view, "third")) {
         return nullptr;
     }
-    if (g_val.view.itemsize != 8 || g_isp.view.itemsize != 1 ||
-        g_ys.view.itemsize != 16 || g_ym.view.itemsize != 16 || g_vc.view.itemsize != 16 ||
-        (has_third && g_yt.view.itemsize != 16)) {
+    if (!buf_is_1d_float64(g_val.view) || !buf_is_1d_bool_or_u8(g_isp.view) ||
+        !buf_is_1d_complex128(g_ys.view) || !buf_is_1d_complex128(g_ym.view) || !buf_is_1d_complex128(g_vc.view) ||
+        (has_third && !buf_is_1d_complex128(g_yt.view))) {
         PyErr_SetString(PyExc_ValueError, "invalid dtype in eval_ac_branch_power_values");
         return nullptr;
     }
     const int64_t m = rows.size;
+    const int64_t n_values = static_cast<int64_t>(g_val.view.len / 8);
+    const int64_t n_vc = static_cast<int64_t>(g_vc.view.len / 16);
+    if (own.size != m || other.size != m ||
+        static_cast<int64_t>(g_isp.view.len) != m ||
+        static_cast<int64_t>(g_ys.view.len / 16) != m ||
+        static_cast<int64_t>(g_ym.view.len / 16) != m ||
+        (has_third && (third.size != m || static_cast<int64_t>(g_yt.view.len / 16) != m))) {
+        PyErr_SetString(PyExc_ValueError, "array length mismatch in eval_ac_branch_power_values");
+        return nullptr;
+    }
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t r = rows.ptr[k];
+        const int64_t io = own.ptr[k];
+        const int64_t it = other.ptr[k];
+        if (r < 0 || r >= n_values || io < 0 || io >= n_vc || it < 0 || it >= n_vc ||
+            (has_third && (third.ptr[k] < 0 || third.ptr[k] >= n_vc))) {
+            PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_ac_branch_power_values");
+            return nullptr;
+        }
+    }
     double* values = static_cast<double*>(g_val.view.buf);
     const uint8_t* is_p = static_cast<const uint8_t*>(g_isp.view.buf);
     const double* ys = static_cast<const double*>(g_ys.view.buf);
@@ -1663,13 +1925,31 @@ static PyObject* py_fill_ac_branch_power_jacobian(PyObject*, PyObject* args) {
     if (has_third && !third.bind(g_third.view, "third")) {
         return nullptr;
     }
-    if (g_isp.view.itemsize != 1 || g_ysc.view.itemsize != 16 || g_ymc.view.itemsize != 16 ||
-        g_v.view.itemsize != 8 || g_vc.view.itemsize != 16 ||
-        (has_third && g_ytc.view.itemsize != 16)) {
+    if (!buf_is_1d_bool_or_u8(g_isp.view) || !buf_is_1d_complex128(g_ysc.view) || !buf_is_1d_complex128(g_ymc.view) ||
+        !buf_is_1d_float64(g_v.view) || !buf_is_1d_complex128(g_vc.view) ||
+        (has_third && !buf_is_1d_complex128(g_ytc.view))) {
         PyErr_SetString(PyExc_ValueError, "invalid dtype in fill_ac_branch_power_jacobian");
         return nullptr;
     }
     const int64_t m = own.size;
+    const int64_t n_bus = std::min(static_cast<int64_t>(g_v.view.len / 8), static_cast<int64_t>(g_vc.view.len / 16));
+    if (other.size != m ||
+        static_cast<int64_t>(g_isp.view.len) != m ||
+        static_cast<int64_t>(g_ysc.view.len / 16) != m ||
+        static_cast<int64_t>(g_ymc.view.len / 16) != m ||
+        (has_third && (third.size != m || static_cast<int64_t>(g_ytc.view.len / 16) != m))) {
+        PyErr_SetString(PyExc_ValueError, "array length mismatch in fill_ac_branch_power_jacobian");
+        return nullptr;
+    }
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t io = own.ptr[k];
+        const int64_t it = other.ptr[k];
+        if (io < 0 || io >= n_bus || it < 0 || it >= n_bus ||
+            (has_third && (third.ptr[k] < 0 || third.ptr[k] >= n_bus))) {
+            PyErr_SetString(PyExc_IndexError, "index out of bounds in fill_ac_branch_power_jacobian");
+            return nullptr;
+        }
+    }
     PyBufGuard gd0, gs0, gd1, gs1, gd2, gs2, gd3, gs3, gd4, gs4, gd5, gs5;
     ScatterChannel c0, c1, c2, c3, c4, c5;
     if (!bind_scatter_channel(d0, s0, m, gd0, gs0, c0) ||
@@ -1772,7 +2052,7 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
     PyObject *obj_y_conj = nullptr, *obj_y_off_idx = nullptr;
     PyObject *obj_y_diag_conj = nullptr;
     PyObject *obj_v = nullptr, *obj_vc = nullptr;
-    int64_t n_off = 0;
+    long long n_off_ll = 0;
     PyObject *do0 = nullptr, *so0 = nullptr, *do1 = nullptr, *so1 = nullptr;
     PyObject *do2 = nullptr, *so2 = nullptr, *do3 = nullptr, *so3 = nullptr;
     PyObject *dw0 = nullptr, *sw0 = nullptr, *dw1 = nullptr, *sw1 = nullptr;
@@ -1780,11 +2060,12 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(
             args, "OOOOOOOOOLOOOOOOOOOOOOOOOO",
             &obj_bal_pos, &obj_y_bal_ptr, &obj_y_nodes, &obj_y_pos,
-            &obj_y_conj, &obj_y_off_idx, &obj_y_diag_conj, &obj_v, &obj_vc, &n_off,
+            &obj_y_conj, &obj_y_off_idx, &obj_y_diag_conj, &obj_v, &obj_vc, &n_off_ll,
             &do0, &so0, &do1, &so1, &do2, &so2, &do3, &so3,
             &dw0, &sw0, &dw1, &sw1, &dw2, &sw2, &dw3, &sw3)) {
         return nullptr;
     }
+    const int64_t n_off = static_cast<int64_t>(n_off_ll);
     PyBufGuard g_bp, g_ptr, g_yn, g_yp, g_yc, g_oidx, g_ydc, g_v, g_vc;
     if (!g_bp.acquire(obj_bal_pos, PyBUF_C_CONTIGUOUS) ||
         !g_ptr.acquire(obj_y_bal_ptr, PyBUF_C_CONTIGUOUS) ||
@@ -1806,12 +2087,41 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
         !y_off_idx.bind(g_oidx.view, "y_off_idx")) {
         return nullptr;
     }
-    if (g_yc.view.itemsize != 16 || g_ydc.view.itemsize != 16 ||
-        g_v.view.itemsize != 8 || g_vc.view.itemsize != 16) {
+    if (!buf_is_1d_complex128(g_yc.view) || !buf_is_1d_complex128(g_ydc.view) ||
+        !buf_is_1d_float64(g_v.view) || !buf_is_1d_complex128(g_vc.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid dtype in fill_ac_balance_jacobian");
         return nullptr;
     }
     const int64_t n_bal = bal_pos.size;
+    const int64_t n_bus = std::min(
+        std::min(static_cast<int64_t>(g_v.view.len / 8), static_cast<int64_t>(g_vc.view.len / 16)),
+        static_cast<int64_t>(g_ydc.view.len / 16)
+    );
+    const int64_t n_entries = y_nodes.size;
+    if (n_off < 0 || y_bal_ptr.size < n_bal + 1 ||
+        y_pos.size != n_entries || y_off_idx.size != n_entries ||
+        static_cast<int64_t>(g_yc.view.len / 16) != n_entries) {
+        PyErr_SetString(PyExc_ValueError, "array length mismatch in fill_ac_balance_jacobian");
+        return nullptr;
+    }
+    for (int64_t b = 0; b < n_bal; ++b) {
+        const int64_t bp = bal_pos.ptr[b];
+        const int64_t s = y_bal_ptr.ptr[b];
+        const int64_t e = y_bal_ptr.ptr[b + 1];
+        if (bp < 0 || bp >= n_bus || s < 0 || e < s || e > n_entries) {
+            PyErr_SetString(PyExc_IndexError, "balance pointer or bus index out of bounds");
+            return nullptr;
+        }
+        for (int64_t k = s; k < e; ++k) {
+            const int64_t p = y_pos.ptr[k];
+            const int64_t nd = y_nodes.ptr[k];
+            const int32_t o = y_off_idx.ptr[k];
+            if (p < 0 || p >= n_bus || nd < 0 || nd >= n_bus || o >= n_off) {
+                PyErr_SetString(PyExc_IndexError, "admittance entry index out of bounds");
+                return nullptr;
+            }
+        }
+    }
     PyBufGuard gdo0, gso0, gdo1, gso1, gdo2, gso2, gdo3, gso3;
     PyBufGuard gdw0, gsw0, gdw1, gsw1, gdw2, gsw2, gdw3, gsw3;
     ScatterChannel co0, co1, co2, co3, cw0, cw1, cw2, cw3;
@@ -1996,14 +2306,31 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
         !g_dnid.acquire(obj_dn_id, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
         return nullptr;
     }
-    if (g_idx.view.itemsize != 8 || g_w.view.itemsize != 8 || g_val.view.itemsize != 8 ||
-        g_valid.view.itemsize != 1 || g_st.view.itemsize != 2 ||
-        g_dt.view.itemsize != 2 || g_mt.view.itemsize != 2 || g_dnid.view.itemsize != 4) {
+    if (!buf_is_1d_int64(g_idx.view) || !buf_is_1d_float64(g_w.view) || !buf_is_1d_float64(g_val.view) ||
+        !buf_is_1d_bool_or_u8(g_valid.view) || !buf_is_1d_int16(g_st.view) ||
+        !buf_is_1d_int16(g_dt.view) || !buf_is_1d_int16(g_mt.view) || !buf_is_1d_int32(g_dnid.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid output dtypes in parse_meas_bulk_bytes");
+        return nullptr;
+    }
+    if (ncols < 1 || idx_pos < 0 || idx_pos >= ncols || dt_pos < 0 || dt_pos >= ncols ||
+        dn_pos < 0 || dn_pos >= ncols || mt_pos < 0 || mt_pos >= ncols ||
+        w_pos < 0 || w_pos >= ncols || valid_pos < 0 || valid_pos >= ncols ||
+        val_pos < 0 || val_pos >= ncols || st_pos >= ncols) {
+        PyErr_SetString(PyExc_ValueError, "invalid column positions in parse_meas_bulk_bytes");
         return nullptr;
     }
 
     const int64_t n_rows = static_cast<int64_t>(g_idx.view.len / 8);
+    if (static_cast<int64_t>(g_w.view.len / 8) < n_rows ||
+        static_cast<int64_t>(g_val.view.len / 8) < n_rows ||
+        static_cast<int64_t>(g_valid.view.len) < n_rows ||
+        static_cast<int64_t>(g_st.view.len / 2) < n_rows ||
+        static_cast<int64_t>(g_dt.view.len / 2) < n_rows ||
+        static_cast<int64_t>(g_mt.view.len / 2) < n_rows ||
+        static_cast<int64_t>(g_dnid.view.len / 4) < n_rows) {
+        PyErr_SetString(PyExc_ValueError, "output buffer length mismatch in parse_meas_bulk_bytes");
+        return nullptr;
+    }
     const char* raw = static_cast<const char*>(g_data.view.buf);
     const size_t raw_len = static_cast<size_t>(g_data.view.len);
     int64_t* idx_out = static_cast<int64_t*>(g_idx.view.buf);
@@ -2018,8 +2345,10 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
     std::string unique_names_joined;
     int64_t parsed_rows = 0;
     bool ok = true;
+    bool alloc_failed = false;
 
     Py_BEGIN_ALLOW_THREADS
+    try {
     // 用 string_view 映射加速（底层 key 存储在 dt_map / mt_map / st_map 与 raw 中生命周期全程有效）
     std::unordered_map<std::string_view, int16_t> dt_sv, mt_sv, st_sv;
     dt_sv.reserve(dt_map.size() * 2 + 8);
@@ -2236,8 +2565,15 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
     if (ok && parsed_rows != n_rows) {
         ok = false;
     }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
     Py_END_ALLOW_THREADS
 
+    if (alloc_failed) {
+        PyErr_NoMemory();
+        return nullptr;
+    }
     if (!ok) {
         Py_RETURN_NONE;
     }
@@ -2271,7 +2607,7 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
     if (!rows.bind(g_rows.view, "rows") || !bi.bind(g_bi.view, "bi") || !bj.bind(g_bj.view, "bj")) {
         return nullptr;
     }
-    if (g_val.view.itemsize != 8 || g_invr.view.itemsize != 8 || g_v.view.itemsize != 8) {
+    if (!buf_is_1d_float64(g_val.view) || !buf_is_1d_float64(g_invr.view) || !buf_is_1d_float64(g_v.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_dc_branch_power_values");
         return nullptr;
     }
@@ -2333,13 +2669,14 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
 static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     PyObject *obj_x = nullptr, *obj_ei = nullptr, *obj_ej = nullptr;
     PyObject *obj_c = nullptr, *obj_pidx = nullptr, *obj_se = nullptr, *obj_out = nullptr;
-    int64_t base_pf = 0;
+    long long base_pf_ll = 0;
     double q_s = 0.0;
     if (!PyArg_ParseTuple(
             args, "OOOOOOOLd",
-            &obj_x, &obj_ei, &obj_ej, &obj_c, &obj_pidx, &obj_se, &obj_out, &base_pf, &q_s)) {
+            &obj_x, &obj_ei, &obj_ej, &obj_c, &obj_pidx, &obj_se, &obj_out, &base_pf_ll, &q_s)) {
         return nullptr;
     }
+    const int64_t base_pf = static_cast<int64_t>(base_pf_ll);
     if (base_pf < 0 || !std::isfinite(q_s)) {
         PyErr_SetString(PyExc_ValueError, "invalid base_pf or q_s in eval_fluid_pipe_law");
         return nullptr;
@@ -2358,7 +2695,7 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     if (!ei.bind(g_ei.view, "ei") || !ej.bind(g_ej.view, "ej") || !pidx.bind(g_pidx.view, "pidx")) {
         return nullptr;
     }
-    if (g_x.view.itemsize != 8 || g_c.view.itemsize != 8 || g_se.view.itemsize != 8 || g_out.view.itemsize != 8) {
+    if (!buf_is_1d_float64(g_x.view) || !buf_is_1d_float64(g_c.view) || !buf_is_1d_float64(g_se.view) || !buf_is_1d_float64(g_out.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_pipe_law");
         return nullptr;
     }
@@ -2394,7 +2731,8 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
         for (int64_t k = 0; k < m; ++k) {
             const double d = x[ei.ptr[k]] - x[ej.ptr[k]];
             const double q = x[base_pf + pidx.ptr[k]];
-            const double c = c_arr[k] > 1.0e-12 ? c_arr[k] : 1.0e-12;
+            const double c_raw = c_arr[k];
+            const double c = std::isnan(c_raw) ? c_raw : (c_raw > 1.0e-12 ? c_raw : 1.0e-12);
             out[k] = (d - q * std::hypot(q, q_s) / (c * c)) * se[k];
         }
     }
@@ -2446,8 +2784,8 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
         !other_col.bind(g_oc.view, "other_col")) {
         return nullptr;
     }
-    if (g_x.view.itemsize != 8 || g_fl.view.itemsize != 8 || g_hs.view.itemsize != 8 ||
-        g_hl.view.itemsize != 8 || g_ha.view.itemsize != 8 || g_out.view.itemsize != 8) {
+    if (!buf_is_1d_float64(g_x.view) || !buf_is_1d_float64(g_fl.view) || !buf_is_1d_float64(g_hs.view) ||
+        !buf_is_1d_float64(g_hl.view) || !buf_is_1d_float64(g_ha.view) || !buf_is_1d_float64(g_out.view)) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_upwind_mix");
         return nullptr;
     }
@@ -2470,14 +2808,14 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
     const double* he_amb = static_cast<const double*>(g_ha.view.buf);
     double* out = static_cast<double*>(g_out.view.buf);
 
-    std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
-    std::vector<double> num_sum(static_cast<size_t>(K), 0.0);
     const double inv_2eps = 1.0 / (2.0 * eps_q);
     const double inv_mreg2 = 1.0 / (m_reg * m_reg);
     bool bounds_ok = true;
     bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
     try {
+        std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
+        std::vector<double> num_sum(static_cast<size_t>(K), 0.0);
         for (int64_t k = 0; k < K; ++k) {
             if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
                 bounds_ok = false;
@@ -2505,7 +2843,12 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
 #endif
                 for (int64_t idx = 0; idx < E; ++idx) {
                     const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
-                    if (q_in <= 0.0) {
+                    if (std::isnan(q_in)) {
+                        he_w_buf[static_cast<size_t>(idx)] = q_in;
+                        he_num_buf[static_cast<size_t>(idx)] = q_in;
+                        continue;
+                    }
+                    if (!(q_in > 0.0)) {
                         continue;
                     }
                     const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
@@ -2520,7 +2863,7 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
                 }
                 for (int64_t idx = 0; idx < E; ++idx) {
                     const double w_up = he_w_buf[static_cast<size_t>(idx)];
-                    if (w_up > 0.0) {
+                    if (std::isnan(w_up) || w_up > 0.0) {
                         const size_t k = static_cast<size_t>(he_k.ptr[idx]);
                         w_up_sum[k] += w_up;
                         num_sum[k] += he_num_buf[static_cast<size_t>(idx)];
@@ -2529,7 +2872,13 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
             } else {
                 for (int64_t idx = 0; idx < E; ++idx) {
                     const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
-                    if (q_in <= 0.0) {
+                    if (std::isnan(q_in)) {
+                        const size_t k = static_cast<size_t>(he_k.ptr[idx]);
+                        w_up_sum[k] = q_in;
+                        num_sum[k] = q_in;
+                        continue;
+                    }
+                    if (!(q_in > 0.0)) {
                         continue;
                     }
                     const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
@@ -2545,7 +2894,11 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
             }
             for (int64_t k = 0; k < K; ++k) {
                 const double denom = w_up_sum[static_cast<size_t>(k)] + eps_gate;
-                out[k] = denom > 0.0 ? (num_sum[static_cast<size_t>(k)] / denom) : 0.0;
+                if (std::isnan(denom) || std::isnan(num_sum[static_cast<size_t>(k)])) {
+                    out[k] = std::numeric_limits<double>::quiet_NaN();
+                } else {
+                    out[k] = denom > 0.0 ? (num_sum[static_cast<size_t>(k)] / denom) : 0.0;
+                }
             }
         }
     } catch (const std::bad_alloc&) {

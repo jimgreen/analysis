@@ -49,9 +49,7 @@ from model.meas_model import (
 )
 from model.meas_type import (
     DEVICE_TYPE_CODES,
-    DEVICE_TYPE_NAMES,
     MEAS_TYPE_CODES,
-    MEAS_TYPE_NAMES,
     MEAS_TYPE_PIPE_LAW,
 )
 from secore.se_array_plan import concat_measurement_tables
@@ -95,6 +93,7 @@ from secore.se_math import (
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
+    warn_suppressed_exception,
 )
 from secore.se_wls_solver import (
     SolveFactorSnapshot,
@@ -170,8 +169,8 @@ class FluidStateEstimator:
     # 节点热混合/比焓守恒 C^1 正交解耦参数：
     # 1) 迎风混合权重与零流平滑失活门控保持 (eps_q=1e-5, eps_gate=1e-6)，确保含噪死端微流屏蔽稳定性；
     # 2) 管段热损指数分母独立采用真实正向质量流量 q_pos 的 C^1 正则化 (m_reg=1e-6)，在 q >= 1e-6 时与潮流 exp(-loss/q) 16 位精确一致。
-    TBAL_EPS_Q = 1.0e-5
-    TBAL_EPS_GATE = 1.0e-6
+    TBAL_EPS_Q = 1.0e-4
+    TBAL_EPS_GATE = 1.0e-5
     TBAL_M_REG = 1.0e-6
     # 约束感知 Marquardt 阻尼度量（阻尼对角只计真实量测行）
     CONSTRAINT_AWARE_DAMPING = True
@@ -234,7 +233,6 @@ class FluidStateEstimator:
     def prepare(self) -> "FluidStateEstimator":
         # 避免重复执行 FluidNetwork.prepare()（5w~10w 节点单次耗 0.7~1.4s）
         net = self.network if getattr(self.network, "prepared", False) else self.network.prepare()
-        self._mixed_ready = False
         self._pipe_law_checked = False
         self._pipe_law_params = None
         self._configure_state_layout(mixed=False)
@@ -512,6 +510,21 @@ class FluidStateEstimator:
             sc = self._pipe_law_scale
         return np.asarray(sc, dtype=np.float64)[pidx]
 
+    def passive_flow_damping_floor(self, q_cur: np.ndarray, sc_q: np.ndarray) -> np.ndarray:
+        """计算混合列式无源管道流量列的物理信赖域阻尼下限（供单域流体与多能联合求解器共享）。"""
+        n_pf = int(getattr(self, "n_passive_flow", 0))
+        if n_pf <= 0:
+            return np.empty(0, dtype=np.float64)
+        net_l = self.network
+        _pi_base_l, q_s_l = self._pipe_law_parameters()
+        s_law_l = self._pipe_law_scale_for(np.arange(n_pf, dtype=np.int64))
+        w_law_l = float(self.PIPE_LAW_WEIGHT)
+        f_typ_l = q_s_l / max(float(self.PIPE_LAW_FLOW_SMOOTH_RATIO), 1e-12)
+        q_ref = np.maximum(np.abs(np.asarray(q_cur, dtype=np.float64)), 0.1 * max(f_typ_l, 1e-9))
+        c_l = np.maximum(np.asarray(net_l.edge_conductance[net_l.passive_edge_pos], dtype=np.float64), 1e-12)
+        sc_arr = np.asarray(sc_q, dtype=np.float64)
+        return w_law_l * (s_law_l * 2.0 * q_ref / (c_l * c_l)) ** 2 * sc_arr * sc_arr
+
     def _pipe_law_values(self, x: np.ndarray, pidx: np.ndarray) -> np.ndarray:
         """本构行值：(π_i - π_j - q·sqrt(q²+q_s²)/c²) / (σ_e·sqrt(W))。"""
         net = self.network
@@ -530,7 +543,7 @@ class FluidStateEstimator:
         _, ei_all, ej_all, c_all, n_pe = cached_pl
         is_full_seq = (
             int(pidx.size) == n_pe
-            and (n_pe == 0 or (int(pidx[0]) == 0 and int(pidx[-1]) == n_pe - 1))
+            and (n_pe == 0 or bool(np.array_equal(pidx, np.arange(n_pe, dtype=np.int64))))
         )
         if is_full_seq:
             ei_use, ej_use, c_use = ei_all, ej_all, c_all
@@ -767,18 +780,21 @@ class FluidStateEstimator:
             return list(range(n_c))
 
         _, flow_now, _ = self._flow_state_arrays(xv, need_derivative=False)
-        children: List[List[int]] = [[] for _ in range(n_nodes)]
+        children: List[List[Tuple[int, float]]] = [[] for _ in range(n_nodes)]
+        in_flow_sum = np.zeros(n_nodes, dtype=np.float64)
         ei = np.asarray(net.edge_i, dtype=np.int64)
         ej = np.asarray(net.edge_j, dtype=np.int64)
         f_scale_min = max(1.0e-6, 1.0e-5 * float(np.median(np.abs(flow_now)))) if flow_now.size else 1.0e-6
         for e_idx in range(int(flow_now.size)):
             fl_v = float(flow_now[e_idx])
-            if abs(fl_v) <= f_scale_min:
+            abs_fl = abs(fl_v)
+            if abs_fl <= f_scale_min:
                 continue
             u_n = int(ei[e_idx]) if fl_v >= 0.0 else int(ej[e_idx])
             v_n = int(ej[e_idx]) if fl_v >= 0.0 else int(ei[e_idx])
             if 0 <= u_n < n_nodes and 0 <= v_n < n_nodes and u_n != v_n:
-                children[u_n].append(v_n)
+                children[u_n].append((v_n, abs_fl))
+                in_flow_sum[v_n] += abs_fl
 
         src_nodes = (
             set(int(s) for s in np.asarray(net.source_node_pos, dtype=np.int64).tolist())
@@ -794,7 +810,17 @@ class FluidStateEstimator:
             if k_u in swamped_k or abs(rv_u) <= 1.0e-12 or not children[u_seed]:
                 continue
             visited = {u_seed}
-            queue = list(children[u_seed])
+            enqueued = {u_seed}
+            share_map: Dict[int, float] = {u_seed: 1.0}
+            queue = []
+            for nxt_c, fl_e in children[u_seed]:
+                if nxt_c not in src_nodes:
+                    denom_in = float(in_flow_sum[nxt_c])
+                    if denom_in > 0.0:
+                        share_map[nxt_c] = min(1.0, share_map.get(nxt_c, 0.0) + fl_e / denom_in)
+                    if nxt_c not in enqueued:
+                        enqueued.add(nxt_c)
+                        queue.append(nxt_c)
             q_head = 0
             max_steps = min(n_nodes, max(int(max_upwind_hops) * 64, 4096))
             while q_head < len(queue) and q_head < max_steps:
@@ -803,15 +829,25 @@ class FluidStateEstimator:
                 if v_cur in visited or v_cur in src_nodes:
                     continue
                 visited.add(v_cur)
+                share_v = share_map.get(v_cur, 0.0)
                 v_info = node_best.get(v_cur)
                 if v_info is not None:
                     rq_v, rv_v, k_v = v_info
                     same_sign = (rv_v * rv_u) > 0.0
                     asym_ok = (rq_u > rq_v * 1.0001) or (abs(rq_u - rq_v) <= rq_v * 1.0e-4 and k_u < k_v)
                     adv_match = abs(rv_v - rv_u) <= 0.45 * max(abs(rv_v), abs(rv_u))
-                    if same_sign and (adv_match or (asym_ok and rq_u >= 0.65 * rq_v)):
+                    # 仅当新息近似守恒，或主干入流份额 >= 65% 且下游残差未显著超过上游幅值时才认证为顺流淹没
+                    flow_dom_match = (share_v >= 0.65) and (abs(rv_v) <= 1.35 * abs(rv_u))
+                    if same_sign and asym_ok and (adv_match or flow_dom_match):
                         swamped_k.add(k_v)
-                queue.extend(children[v_cur])
+                for nxt_c, fl_e in children[v_cur]:
+                    if nxt_c not in src_nodes:
+                        denom_in = float(in_flow_sum[nxt_c])
+                        if denom_in > 0.0 and share_v > 0.0:
+                            share_map[nxt_c] = min(1.0, share_map.get(nxt_c, 0.0) + share_v * (fl_e / denom_in))
+                        if nxt_c not in enqueued:
+                            enqueued.add(nxt_c)
+                            queue.append(nxt_c)
         # 同节点重复候选行与该节点代表行保持一致豁免状态
         if len(cand_node_map) > len(node_best):
             swamped_nodes = {nid_m for nid_m, (_rq, _rv, k_rep) in node_best.items() if k_rep in swamped_k}
@@ -910,6 +946,7 @@ class FluidStateEstimator:
         if n_new <= 0:
             return
         all_tbl = getattr(self.measurements, "table", None)
+        act_tbl = getattr(self.active_measurements, "table", None)
         if all_tbl is not None and int(all_tbl.idx.size) > 0:
             next_idx = int(np.max(all_tbl.idx)) + 1
             if len(self.measurements) > int(all_tbl.idx.size):
@@ -917,12 +954,13 @@ class FluidStateEstimator:
                     next_idx = max(next_idx, int(self.measurements[tpos].idx) + 1)
         else:
             next_idx = max((int(item.idx) for item in self.measurements), default=0) + 1
+        if act_tbl is not None and int(act_tbl.idx.size) > 0:
+            next_idx = max(next_idx, int(np.max(act_tbl.idx)) + 1)
 
         w_arr = np.asarray(weights, dtype=np.float64)
         dtc_arr = np.asarray(device_type_codes, dtype=np.int16)
         mtc_arr = np.asarray(meas_type_codes, dtype=np.int16)
         dpos_arr = np.asarray(device_pos, dtype=np.int64)
-        act_tbl = getattr(self.active_measurements, "table", None)
         if (
             isinstance(self.active_measurements, TableBackedMeasurementList)
             and act_tbl is not None
@@ -1052,6 +1090,111 @@ class FluidStateEstimator:
         prefix = self.network.prefix
         return frozenset((f"{prefix}Source", f"{prefix}Storage"))
 
+    def _supported_meas_types_by_device_group(self) -> Tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+        """返回与 evaluate() 严格一致的 (node, edge_explicit_ret, edge_implicit_ret, source, load, exchanger) 合法量测集合。"""
+        net = self.network
+        node_mt = {"PRESSURE"}
+        edge_common = {"FLOW", "FLOW_FROM", "FLOW_TO", "PRESSURE_FROM", "PRESSURE_TO"}
+        edge_exp = set(edge_common)
+        edge_imp = set(edge_common)
+        src_mt = {"FLOW", "PRESSURE", "PRESSURE_FROM", "PRESSURE_TO"}
+        load_mt = {"FLOW", "PRESSURE", "PRESSURE_FROM", "PRESSURE_TO"}
+        exch_mt: set[str] = set()
+        if net.thermal:
+            node_mt.update(("T_SUPPLY", "T_RETURN", "TEMPERATURE"))
+            edge_exp.update(("T_FROM", "T_TO"))
+            edge_imp.update(("TS_FROM", "TS_TO", "TR_FROM", "TR_TO"))
+            src_mt.update(("T_SUPPLY", "T_RETURN", "HEAT"))
+            load_mt.update(("T_SUPPLY", "T_RETURN", "HEAT"))
+            exch_mt.update(("FLOW_FROM", "FLOW_TO", "PRESSURE_FROM", "PRESSURE_TO", "TS_FROM", "TR_FROM", "TR_TO", "TS_TO", "HEAT"))
+        if net.steam:
+            node_mt.update(("ENTHALPY", "TEMPERATURE"))
+            edge_exp.update(("H_FROM", "H_TO", "T_FROM", "T_TO"))
+            edge_imp.update(("H_FROM", "H_TO", "T_FROM", "T_TO"))
+            src_mt.update(("ENTHALPY", "TEMPERATURE"))
+            load_mt.update(("ENTHALPY", "TEMPERATURE", "HEAT"))
+        return (
+            frozenset(node_mt),
+            frozenset(edge_exp),
+            frozenset(edge_imp),
+            frozenset(src_mt),
+            frozenset(load_mt),
+            frozenset(exch_mt),
+        )
+
+    def _supported_measurement_combo_mask(
+        self,
+        dt_code: np.ndarray,
+        mt_code: np.ndarray,
+        device_pos: np.ndarray,
+        *,
+        node_dt: int,
+        edge_mask: np.ndarray,
+        src_dt: int,
+        sto_dt: int,
+        load_dt: int,
+        exch_dt: int,
+    ) -> np.ndarray:
+        """向量化校验 (介质, 设备类型, 显/隐式回水, 量测类型) 合法组合，杜绝非法组合穿透至 evaluate() 产生 NaN。"""
+        net = self.network
+        node_mt, edge_exp_mt, edge_imp_mt, src_mt, load_mt, exch_mt = self._supported_meas_types_by_device_group()
+
+        def _codes(names: frozenset[str]) -> np.ndarray:
+            return np.asarray([int(MEAS_TYPE_CODES[m]) for m in names if m in MEAS_TYPE_CODES], dtype=np.int16)
+
+        combo_ok = np.zeros(dt_code.size, dtype=bool)
+        is_node = dt_code == node_dt
+        if np.any(is_node):
+            combo_ok[is_node] = np.isin(mt_code[is_node], _codes(node_mt))
+        if np.any(edge_mask):
+            if net.thermal:
+                valid_e = edge_mask & (device_pos >= 0) & (device_pos < int(net.edge_i.size))
+                if np.any(valid_e):
+                    e_rows = np.flatnonzero(valid_e)
+                    e_i = net.edge_i[device_pos[e_rows]]
+                    exp_flags = np.asarray(net.node_explicit_return[e_i], dtype=bool)
+                    if np.any(exp_flags):
+                        r_exp = e_rows[exp_flags]
+                        combo_ok[r_exp] = np.isin(mt_code[r_exp], _codes(edge_exp_mt))
+                    if np.any(~exp_flags):
+                        r_imp = e_rows[~exp_flags]
+                        combo_ok[r_imp] = np.isin(mt_code[r_imp], _codes(edge_imp_mt))
+            else:
+                combo_ok[edge_mask] = np.isin(mt_code[edge_mask], _codes(edge_imp_mt))
+        is_src = (dt_code == src_dt) | (dt_code == sto_dt)
+        if np.any(is_src):
+            combo_ok[is_src] = np.isin(mt_code[is_src], _codes(src_mt))
+        is_load = dt_code == load_dt
+        if np.any(is_load):
+            combo_ok[is_load] = np.isin(mt_code[is_load], _codes(load_mt))
+        if exch_dt >= 0:
+            is_exch = dt_code == exch_dt
+            if np.any(is_exch):
+                combo_ok[is_exch] = np.isin(mt_code[is_exch], _codes(exch_mt))
+        return combo_ok
+
+    def _is_supported_measurement_combo(self, device_type: str, meas_type: str, device_pos: int) -> bool:
+        """单条量测的 (介质, 设备类型, 显/隐式回水, 量测类型) 合法组合校验。"""
+        net = self.network
+        prefix = net.prefix
+        node_mt, edge_exp_mt, edge_imp_mt, src_mt, load_mt, exch_mt = self._supported_meas_types_by_device_group()
+        if device_type == f"{prefix}Node":
+            return meas_type in node_mt
+        if device_type in {f"{prefix}Pipe", f"{prefix}Valve", self._controller_device_type()}:
+            if net.thermal:
+                if 0 <= int(device_pos) < int(net.edge_i.size):
+                    i_node = int(net.edge_i[int(device_pos)])
+                    return meas_type in (edge_exp_mt if bool(net.node_explicit_return[i_node]) else edge_imp_mt)
+                return False
+            return meas_type in edge_imp_mt
+        if device_type in self._source_device_types():
+            return meas_type in src_mt
+        if device_type == f"{prefix}Load":
+            return meas_type in load_mt
+        if net.thermal and device_type == "HeatExchanger":
+            return meas_type in exch_mt
+        return False
+
     def _install_measurement_runtime(self) -> None:
         net = self.network
         prefix = net.prefix
@@ -1116,7 +1259,17 @@ class FluidStateEstimator:
                 dtype=np.int16,
             )
             dt_ok = np.isin(dt_code, np.asarray(allowed_dt_codes, dtype=np.int16))
-            mt_ok = np.isin(mt_code, supported_mt_codes)
+            mt_ok = np.isin(mt_code, supported_mt_codes) & self._supported_measurement_combo_mask(
+                dt_code,
+                mt_code,
+                device_pos,
+                node_dt=node_dt,
+                edge_mask=edge_mask,
+                src_dt=src_dt,
+                sto_dt=sto_dt,
+                load_dt=load_dt,
+                exch_dt=exch_dt,
+            )
             raw_valid = np.asarray(raw_table.valid, dtype=bool)
             raw_weight = np.asarray(raw_table.weight, dtype=np.float64)
             raw_value = np.asarray(raw_table.value, dtype=np.float64)
@@ -1282,6 +1435,8 @@ class FluidStateEstimator:
             float(m.value)
             for m in self.measurements
             if getattr(m, "valid", True)
+            and int(getattr(m, "status", 0)) == MEAS_STATUS_NORMAL
+            and str(_DEVICE_TYPE_ALIASES.get(str(getattr(m, "device_type", "")), str(getattr(m, "device_type", "")))).startswith(prefix)
             and str(getattr(m, "meas_type", "")).upper() in ("PRESSURE", "PRESSURE_FROM", "PRESSURE_TO")
             and np.isfinite(float(getattr(m, "value", np.nan)))
             and float(getattr(m, "value", 0.0)) > 0.0
@@ -1335,7 +1490,14 @@ class FluidStateEstimator:
                 ) or "dead_island"
             elif measurement.device_pos < 0:
                 reason = "unknown device"
-            elif measurement.meas_type not in SUPPORTED_MEASUREMENT_TYPES:
+            elif (
+                measurement.meas_type not in SUPPORTED_MEASUREMENT_TYPES
+                or not self._is_supported_measurement_combo(
+                    str(measurement.device_type),
+                    measurement.meas_type,
+                    int(measurement.device_pos),
+                )
+            ):
                 reason = "unsupported measurement type"
             else:
                 dev_lo = None
@@ -1366,6 +1528,7 @@ class FluidStateEstimator:
             else:
                 active.append(measurement)
         self.prefiltered_measurements = prefiltered
+        self._prefiltered_count_fast = len(prefiltered)
         self.active_measurements = MeasurementList(active)
         self._rebuild_measurement_groups()
 
@@ -1374,38 +1537,6 @@ class FluidStateEstimator:
             self.active_measurements.table = None
         table = measurement_table_from_measurements(self.active_measurements)
         self.active_measurements.table = table
-        n_rows = int(table.idx.size)
-        if (
-            n_rows > 0
-            and getattr(table, "device_type_code", None) is not None
-            and getattr(table, "meas_type_code", None) is not None
-            and int(table.device_type_code.size) == n_rows
-            and int(table.meas_type_code.size) == n_rows
-        ):
-            dt_arr = np.asarray(table.device_type_code, dtype=np.int32)
-            mt_arr = np.asarray(table.meas_type_code, dtype=np.int32)
-            pair_keys = (dt_arr << 16) | (mt_arr & 0xFFFF)
-            order = np.argsort(pair_keys, kind="mergesort")
-            sorted_keys = pair_keys[order]
-            uniq_keys, split_pos = np.unique(sorted_keys, return_index=True)
-            chunks = np.split(order, split_pos[1:])
-            groups: Dict[Tuple[str, str], np.ndarray] = {}
-            for uk, chunk in zip(uniq_keys.tolist(), chunks):
-                dtc = int(uk >> 16)
-                mtc = int(uk & 0xFFFF)
-                groups[(DEVICE_TYPE_NAMES.get(dtc, ""), MEAS_TYPE_NAMES.get(mtc, ""))] = np.asarray(
-                    chunk, dtype=np.int64
-                )
-            self.measurement_groups = groups
-        elif n_rows == 0:
-            self.measurement_groups = {}
-        else:
-            groups_py = defaultdict(list)
-            for row, measurement in enumerate(self.active_measurements):
-                groups_py[(str(measurement.device_type), str(measurement.meas_type))].append(row)
-            self.measurement_groups = {
-                key: np.asarray(rows, dtype=np.int64) for key, rows in groups_py.items()
-            }
         self._compiled_meas_plan_key = None
         self._compiled_meas_plan = None
 
@@ -1770,18 +1901,29 @@ class FluidStateEstimator:
             target_val: float,
             alloc_val: np.ndarray,
         ) -> np.ndarray:
-            """分段线性限幅残差分配器的解析灵敏度 d(allocated)/d(target)，消除内点数值有限差分。"""
-            lo_g = net.source_flow_min[pos_arr_g]
-            hi_g = net.source_flow_max[pos_arr_g]
-            al_g = net.source_alpha[pos_arr_g]
+            """分段线性限幅残差分配器的精确灵敏度 d(allocated)/d(target)，与 allocate_limited_residual 两阶段规则严格一致。"""
+            n_g = int(pos_arr_g.size)
+            if n_g == 0:
+                return np.empty(0, dtype=np.float64)
+            if n_g == 1:
+                return np.ones(1, dtype=np.float64)
+            lo_g = np.asarray(net.source_flow_min[pos_arr_g], dtype=np.float64)
+            hi_g = np.asarray(net.source_flow_max[pos_arr_g], dtype=np.float64)
+            lo_g = np.where(np.isnan(lo_g), -np.inf, lo_g)
+            hi_g = np.where(np.isnan(hi_g), np.inf, hi_g)
+            al_g = np.maximum(np.nan_to_num(np.asarray(net.source_alpha[pos_arr_g], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+            al_eff = al_g if np.any(al_g > 0.0) else np.ones(n_g, dtype=np.float64)
+            # 无任何有限限值时，allocate_limited_residual 严格按归一化 alpha 线性分配
+            if not np.any(np.isfinite(lo_g) | np.isfinite(hi_g)):
+                return al_eff / float(np.sum(al_eff))
+            # 仅当全部源均具有有限上限（或有限下限）且已严格溢出时，第二阶段才按归一化 alpha 线性分配；
+            # 若存在无限界源，剩余裕度将全部由无限界源承接，必须走右向精确导数分支。
             tol_b = 1.0e-12 * np.maximum(np.abs(alloc_val), 1.0)
-            free_g = (alloc_val > lo_g + tol_b) & (alloc_val < hi_g - tol_b)
-            if np.any(free_g):
-                w_g = np.where(free_g, np.where(al_g > 0.0, al_g, 1.0), 0.0)
-                w_sum = float(np.sum(w_g))
-                if w_sum > 0.0:
-                    return w_g / w_sum
-            # 恰好全部处于限幅拐点时，计算单侧右导数（只激活未顶住上界的源）
+            all_over_hi = np.all(np.isfinite(hi_g) & (alloc_val > hi_g + tol_b))
+            all_under_lo = np.all(np.isfinite(lo_g) & (alloc_val < lo_g - tol_b))
+            if all_over_hi or all_under_lo:
+                return al_eff / float(np.sum(al_eff))
+            # 含有限上下限的第一阶段采用 headroom * alpha 多轮饱和再分配，源组极小，直接求局部右向精确导数确保 100% 一致
             step_g = max(1e-7, abs(target_val) * 1e-7)
             alloc_plus = allocate_limited_residual(
                 net.source_flow_set[pos_arr_g],
@@ -2332,17 +2474,22 @@ class FluidStateEstimator:
                 is_exch = (dt_arr == exch_dtc) & (pos_arr >= 0) & (pos_arr < int(net.exchanger_i.size))
                 if np.any(is_exch):
                     ex_ps = np.asarray(net.exchanger_primary_supply, dtype=np.int64)
+                    ex_pr = np.asarray(net.exchanger_primary_return, dtype=np.int64)
+                    ex_ss = np.asarray(net.exchanger_secondary_supply, dtype=np.int64)
                     ex_sr = np.asarray(net.exchanger_secondary_return, dtype=np.int64)
-                    ex_pm = np.maximum(np.asarray(net.exchanger_primary_flow, dtype=np.float64), 1e-12)
-                    ex_sm = np.maximum(np.asarray(net.exchanger_secondary_flow, dtype=np.float64), 1e-12)
+                    ex_pm_raw = np.asarray(net.exchanger_primary_flow, dtype=np.float64)
+                    ex_sm_raw = np.asarray(net.exchanger_secondary_flow, dtype=np.float64)
+                    ex_zero = (ex_pm_raw <= 1e-9) | (ex_sm_raw <= 1e-9)
+                    ex_pm = np.maximum(ex_pm_raw, 1e-12)
+                    ex_sm = np.maximum(ex_sm_raw, 1e-12)
                     ex_loss = 1.0 - np.asarray(net.exchanger_heat_loss, dtype=np.float64)
                     ex_is_eff = np.asarray([str(ct) == "EFFECTIVENESS" for ct in net.exchanger_control_type], dtype=bool)
                     ex_hg = np.where(
-                        ex_is_eff,
+                        ex_is_eff & (~ex_zero),
                         np.asarray(net.exchanger_effectiveness, dtype=np.float64) * np.minimum(ex_pm, ex_sm) * cp,
                         0.0,
                     )
-                    ex_hset = np.asarray(net.exchanger_heat_set, dtype=np.float64)
+                    ex_hset = np.where(ex_zero, 0.0, np.asarray(net.exchanger_heat_set, dtype=np.float64))
                     m = is_exch & (mt_arr == mt_pf)
                     if np.any(m):
                         r = np.flatnonzero(m)
@@ -2375,7 +2522,7 @@ class FluidStateEstimator:
                     if np.any(m):
                         r = np.flatnonzero(m)
                         ep_e = pos_arr[r]
-                        eff_m = ex_is_eff[ep_e]
+                        eff_m = ex_is_eff[ep_e] & (~ex_zero[ep_e])
                         if np.any(~eff_m):
                             r_f = r[~eff_m]
                             const_rows_chunks.append(r_f.astype(np.int32))
@@ -2396,28 +2543,52 @@ class FluidStateEstimator:
                     if np.any(m):
                         r = np.flatnonzero(m)
                         ep_e = pos_arr[r]
-                        sc_tr = ex_hg[ep_e] / (ex_pm[ep_e] * cp)
-                        off_tr = np.where(ex_is_eff[ep_e], 0.0, -ex_hset[ep_e] / (ex_pm[ep_e] * cp))
-                        lin2_rows_chunks.append(r.astype(np.int32))
-                        lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_e]]).astype(np.int32))
-                        lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_e]]).astype(np.int32))
-                        lin2_s1_chunks.append(1.0 - sc_tr)
-                        lin2_s2_chunks.append(sc_tr)
-                        lin2_off_chunks.append(off_tr)
-                        handled[r] = True
+                        z_m = ex_zero[ep_e]
+                        if np.any(z_m):
+                            r_z = r[z_m]
+                            ep_z = ep_e[z_m]
+                            lin_rows_chunks.append(r_z.astype(np.int32))
+                            lin_cols_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_pr[ep_z]]).astype(np.int32))
+                            lin_scale_chunks.append(np.ones(r_z.size, dtype=np.float64))
+                            lin_offset_chunks.append(np.zeros(r_z.size, dtype=np.float64))
+                            handled[r_z] = True
+                        if np.any(~z_m):
+                            r_nz = r[~z_m]
+                            ep_nz = ep_e[~z_m]
+                            sc_tr = ex_hg[ep_nz] / (ex_pm[ep_nz] * cp)
+                            off_tr = np.where(ex_is_eff[ep_nz], 0.0, -ex_hset[ep_nz] / (ex_pm[ep_nz] * cp))
+                            lin2_rows_chunks.append(r_nz.astype(np.int32))
+                            lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_nz]]).astype(np.int32))
+                            lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_nz]]).astype(np.int32))
+                            lin2_s1_chunks.append(1.0 - sc_tr)
+                            lin2_s2_chunks.append(sc_tr)
+                            lin2_off_chunks.append(off_tr)
+                            handled[r_nz] = True
                     m = is_exch & (mt_arr == mt_tst)
                     if np.any(m):
                         r = np.flatnonzero(m)
                         ep_e = pos_arr[r]
-                        sc_ts = ex_loss[ep_e] * ex_hg[ep_e] / (ex_sm[ep_e] * cp)
-                        off_ts = np.where(ex_is_eff[ep_e], 0.0, ex_loss[ep_e] * ex_hset[ep_e] / (ex_sm[ep_e] * cp))
-                        lin2_rows_chunks.append(r.astype(np.int32))
-                        lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_e]]).astype(np.int32))
-                        lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_e]]).astype(np.int32))
-                        lin2_s1_chunks.append(sc_ts)
-                        lin2_s2_chunks.append(1.0 - sc_ts)
-                        lin2_off_chunks.append(off_ts)
-                        handled[r] = True
+                        z_m = ex_zero[ep_e]
+                        if np.any(z_m):
+                            r_z = r[z_m]
+                            ep_z = ep_e[z_m]
+                            lin_rows_chunks.append(r_z.astype(np.int32))
+                            lin_cols_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ss[ep_z]]).astype(np.int32))
+                            lin_scale_chunks.append(np.ones(r_z.size, dtype=np.float64))
+                            lin_offset_chunks.append(np.zeros(r_z.size, dtype=np.float64))
+                            handled[r_z] = True
+                        if np.any(~z_m):
+                            r_nz = r[~z_m]
+                            ep_nz = ep_e[~z_m]
+                            sc_ts = ex_loss[ep_nz] * ex_hg[ep_nz] / (ex_sm[ep_nz] * cp)
+                            off_ts = np.where(ex_is_eff[ep_nz], 0.0, ex_loss[ep_nz] * ex_hset[ep_nz] / (ex_sm[ep_nz] * cp))
+                            lin2_rows_chunks.append(r_nz.astype(np.int32))
+                            lin2_c1_chunks.append((self.base_temperature + net.supply_temperature_state_by_node[ex_ps[ep_nz]]).astype(np.int32))
+                            lin2_c2_chunks.append((self.base_temperature + net.return_temperature_state_by_node[ex_sr[ep_nz]]).astype(np.int32))
+                            lin2_s1_chunks.append(sc_ts)
+                            lin2_s2_chunks.append(1.0 - sc_ts)
+                            lin2_off_chunks.append(off_ts)
+                            handled[r_nz] = True
 
             mt_law_fast = int(MEAS_TYPE_CODES.get("PIPE_LAW", -1))
             law_fast_m = mt_arr == mt_law_fast
@@ -2747,7 +2918,7 @@ class FluidStateEstimator:
         plan = self._get_compiled_meas_plan(active)
         potential, flow, _ = self._flow_state_arrays(x, need_derivative=False)
         pressure = np.maximum(potential, 1e-12) ** (1.0 / self.network.potential_power)
-        values = np.empty(len(active), dtype=np.float64)
+        values = np.zeros(len(active), dtype=np.float64)
 
         p_rows = plan["p_rows"]
         if p_rows.size:
@@ -3272,8 +3443,14 @@ class FluidStateEstimator:
         for pos in range(count):
             primary_supply = int(net.exchanger_primary_supply[pos])
             secondary_return = int(net.exchanger_secondary_return[pos])
-            primary_mass = max(float(net.exchanger_primary_flow[pos]), 1e-12)
-            secondary_mass = max(float(net.exchanger_secondary_flow[pos]), 1e-12)
+            primary_mass = float(net.exchanger_primary_flow[pos])
+            secondary_mass = float(net.exchanger_secondary_flow[pos])
+            if primary_mass <= 1e-9 or secondary_mass <= 1e-9:
+                primary_return = int(net.exchanger_primary_return[pos])
+                secondary_supply = int(net.exchanger_secondary_supply[pos])
+                primary_out[pos] = return_temperature[primary_return]
+                secondary_out[pos] = supply[secondary_supply]
+                continue
             if str(net.exchanger_control_type[pos]) == "EFFECTIVENESS":
                 primary_heat[pos] = (
                     net.exchanger_effectiveness[pos]
@@ -3371,8 +3548,12 @@ class FluidStateEstimator:
         plan = self._get_compiled_meas_plan(active)
         net = self.network
         potential, flow, passive_deriv = self._flow_state_arrays(x, need_derivative=True)
-        pressure_derivative = (1.0 / net.potential_power) * np.maximum(potential, 1e-12) ** (
-            1.0 / net.potential_power - 1.0
+        pressure_derivative = np.where(
+            potential > 1e-12,
+            (1.0 / net.potential_power) * np.maximum(potential, 1e-12) ** (
+                1.0 / net.potential_power - 1.0
+            ),
+            0.0,
         )
 
         row_parts = []
@@ -3618,14 +3799,13 @@ class FluidStateEstimator:
                     rows.append(row)
                     cols.append(j)
                     data.append(float(pressure_derivative[j]))
-                elif net.thermal and meas_type in {
-                    "TS_FROM",
-                    "TS_TO",
-                    "TR_FROM",
-                    "TR_TO",
-                    "T_FROM",
-                    "T_TO",
-                }:
+                elif net.thermal and (
+                    (net.node_explicit_return[i] and meas_type in {"T_FROM", "T_TO"})
+                    or (
+                        not net.node_explicit_return[i]
+                        and meas_type in {"TS_FROM", "TS_TO", "TR_FROM", "TR_TO"}
+                    )
+                ):
                     if net.node_explicit_return[i]:
                         terminal_from = meas_type.endswith("FROM")
                         flow_value = float(flow[pos])
@@ -3832,10 +4012,13 @@ class FluidStateEstimator:
             if device_type == "HeatExchanger" and net.thermal:
                 primary_supply = int(net.exchanger_primary_supply[pos])
                 secondary_return = int(net.exchanger_secondary_return[pos])
-                primary_mass = max(float(net.exchanger_primary_flow[pos]), 1e-12)
-                secondary_mass = max(float(net.exchanger_secondary_flow[pos]), 1e-12)
+                primary_mass_raw = float(net.exchanger_primary_flow[pos])
+                secondary_mass_raw = float(net.exchanger_secondary_flow[pos])
+                zero_flow = (primary_mass_raw <= 1e-9) or (secondary_mass_raw <= 1e-9)
+                primary_mass = max(primary_mass_raw, 1e-12)
+                secondary_mass = max(secondary_mass_raw, 1e-12)
                 loss_factor = 1.0 - float(net.exchanger_heat_loss[pos])
-                if str(net.exchanger_control_type[pos]) == "EFFECTIVENESS":
+                if (not zero_flow) and str(net.exchanger_control_type[pos]) == "EFFECTIVENESS":
                     heat_gradient = (
                         net.exchanger_effectiveness[pos]
                         * min(primary_mass, secondary_mass)
@@ -3870,17 +4053,33 @@ class FluidStateEstimator:
                     cols.extend((ts_i, tr_j))
                     data.extend((heat_gradient, -heat_gradient))
                 elif meas_type == "TR_FROM":
-                    cp_hx = max(float(net.medium.heat_capacity), 1e-12)
-                    scale = heat_gradient / (primary_mass * cp_hx)
-                    rows.extend((row, row))
-                    cols.extend((ts_i, tr_j))
-                    data.extend((1.0 - scale, scale))
+                    if zero_flow:
+                        primary_return = int(net.exchanger_primary_return[pos])
+                        rows.append(row)
+                        cols.append(
+                            self.base_temperature + int(net.return_temperature_state_by_node[primary_return])
+                        )
+                        data.append(1.0)
+                    else:
+                        cp_hx = max(float(net.medium.heat_capacity), 1e-12)
+                        scale = heat_gradient / (primary_mass * cp_hx)
+                        rows.extend((row, row))
+                        cols.extend((ts_i, tr_j))
+                        data.extend((1.0 - scale, scale))
                 elif meas_type == "TS_TO":
-                    cp_hx = max(float(net.medium.heat_capacity), 1e-12)
-                    scale = loss_factor * heat_gradient / (secondary_mass * cp_hx)
-                    rows.extend((row, row))
-                    cols.extend((ts_i, tr_j))
-                    data.extend((scale, 1.0 - scale))
+                    if zero_flow:
+                        secondary_supply = int(net.exchanger_secondary_supply[pos])
+                        rows.append(row)
+                        cols.append(
+                            self.base_temperature + int(net.supply_temperature_state_by_node[secondary_supply])
+                        )
+                        data.append(1.0)
+                    else:
+                        cp_hx = max(float(net.medium.heat_capacity), 1e-12)
+                        scale = loss_factor * heat_gradient / (secondary_mass * cp_hx)
+                        rows.extend((row, row))
+                        cols.extend((ts_i, tr_j))
+                        data.extend((scale, 1.0 - scale))
         if rows:
             row_parts.append(np.asarray(rows, dtype=np.int32))
             col_parts.append(np.asarray(cols, dtype=np.int32))
@@ -4523,6 +4722,9 @@ class FluidStateEstimator:
         cap_e = max(6.0e4 * max(med_e, 1.0), 1.5e3 * ref_e)
         target_e = min(max(150.0 * ref_e, 2.5e3), cap_e)
 
+        if self._mixed_active() and typ_passive_deriv is not None:
+            q_d_zi = np.asarray(getattr(self, "_mixed_q_deriv", np.ones(passive.size)), dtype=np.float64)
+            typ_passive_deriv = np.where(q_d_zi == 0.0, typ_passive_deriv, 0.0)
         flow_deriv = self._build_flow_derivative_csr(typ_passive_deriv)
         zi_jac = (net.incidence[zi_nodes] @ flow_deriv).tocsr()
         zi_jac_pu = zi_jac.copy()
@@ -4917,7 +5119,6 @@ class FluidStateEstimator:
         finally:
             self._configure_state_layout(mixed=True)
         self._ensure_pipe_law_constraints()
-        self._mixed_ready = True
         # 若经典布局已通过 0 ms 严格充分条件构造性证书认证且本构行已全量挂载，混合布局天然满秩，直接跳过二分图匹配复核
         if bool(getattr(self, "_last_fast_obs_cert", False)):
             result = enrich_observability_transparency(
@@ -5217,7 +5418,11 @@ class FluidStateEstimator:
                 mt_h = np.asarray(act_tbl_h.meas_type_code, dtype=np.int16)
                 is_th_row = np.isin(mt_h, thermal_mt_codes)
             else:
-                th_names = {"TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO", "ENTHALPY", "H_FROM", "H_TO", "HEAT"}
+                th_names = {
+                    "TEMPERATURE", "T_SUPPLY", "T_RETURN", "T_FROM", "T_TO",
+                    "ENTHALPY", "H_FROM", "H_TO", "HEAT",
+                    "TS_BALANCE", "TR_BALANCE", "H_BALANCE",
+                }
                 is_th_row = np.asarray(
                     [str(getattr(m_it, "meas_type", "")) in th_names for m_it in self.active_measurements],
                     dtype=bool,
@@ -5439,9 +5644,19 @@ class FluidStateEstimator:
             f_base = max(f_base, 1.0)
             scales[self.base_regulated_flow : self.end_regulated_flow] = f_base
 
-        # 2b. 混合列式无源支路流量基准
-        if int(getattr(self, "n_passive_flow", 0)) > 0:
-            scales[self.base_passive_flow : self.base_supply_temperature] = self._pipe_flow_base()
+        # 2b. 混合列式无源支路流量基准：按逐支路物理通流不变量 c_e * sqrt(0.1 * pi_base) 标幺化，
+        # 消除高导纳大管径支路被全网中位数 f_base 压低 10^6 倍对角刚度而被阻尼正则淹没的病态
+        n_pf = int(getattr(self, "n_passive_flow", 0))
+        if n_pf > 0:
+            f_base_pf = self._pipe_flow_base()
+            pe_pf = np.asarray(net.passive_edge_pos, dtype=np.int64)
+            if pe_pf.size == n_pf:
+                pi_b_pf, _ = self._pipe_law_parameters()
+                c_pf = np.maximum(np.asarray(net.edge_conductance[pe_pf], dtype=np.float64), 1.0e-12)
+                q_phys_pf = np.maximum(f_base_pf, c_pf * float(np.sqrt(max(0.1 * float(pi_b_pf), 1.0e-6))))
+                scales[self.base_passive_flow : self.base_supply_temperature] = q_phys_pf
+            else:
+                scales[self.base_passive_flow : self.base_supply_temperature] = f_base_pf
 
         # 3. 热网供/回水温度基准：T_base
         if net.thermal and self.base_enthalpy > self.base_temperature:
@@ -5774,6 +5989,109 @@ class FluidStateEstimator:
                 out["enthalpy_upper"] = h_src + max(30.0, float(self.MAXIMUM_PRINCIPLE_ENTHALPY_MARGIN) * h_src)
         return out
 
+    # 平启动零流量奇点停滞判据：阻尼已升至该量级且迭代步数不超过该值仍未收敛，视为所有试探步均被拒绝的完全停滞
+    _FLAT_STALL_MIN_DAMPING = 10.0
+    _FLAT_STALL_MAX_ITERATIONS = 16
+
+    def _flat_start_retry_seed(self, x0: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        """若本次求解从平启动出发且模型初值与之不同，返回模型初值作为停滞重试种子，否则返回 None。
+
+        须在首次求解之前取得：首次求解结束后可能把（未收敛的）状态写回网络模型。
+        """
+        try:
+            x_flat = self.initial_state(flat_start=True)
+            if x0 is None:
+                if not bool(self.params.flat_start):
+                    return None
+            else:
+                x_used = np.asarray(x0, dtype=np.float64)
+                if x_used.shape != x_flat.shape or not np.allclose(x_used, x_flat, rtol=0.0, atol=1e-12):
+                    return None
+            x_model = self.initial_state(flat_start=False)
+            if x_model.shape != x_flat.shape or np.allclose(x_model, x_flat, rtol=1e-9, atol=1e-9):
+                return None
+            return x_model
+        except Exception as exc:  # noqa: BLE001
+            warn_suppressed_exception("流体平启动停滞重试种子构造", exc)
+            return None
+
+    def build_mixed_superset_jacobian(self, x: np.ndarray) -> csr_matrix:
+        """构造全正（+1.0）流体结构超集雅可比，覆盖混合列式动态本构恢复与热力/蒸汽对流换向的全部可能非零元。"""
+        plan_sup = self._get_compiled_meas_plan(self.active_measurements)
+        n_m_sup = len(self.active_measurements)
+        r_sup: List[np.ndarray] = []
+        c_sup: List[np.ndarray] = []
+        mixed_now = bool(self._mixed_active())
+        if mixed_now:
+            efp_r_s = plan_sup["edge_flow_passive_rows"]
+            if efp_r_s.size:
+                efp_p_s = plan_sup["edge_flow_passive_idx"]
+                r_sup.extend((efp_r_s, efp_r_s, efp_r_s))
+                c_sup.extend((
+                    plan_sup["edge_flow_passive_i"],
+                    plan_sup["edge_flow_passive_j"],
+                    (self.base_passive_flow + efp_p_s).astype(np.int32),
+                ))
+            zi_r_s = plan_sup["zi_rows"]
+            if zi_r_s.size and self.n_passive_flow > 0:
+                prev_qd_s = getattr(self, "_mixed_q_deriv", None)
+                self._mixed_q_deriv = np.ones(self.n_passive_flow, dtype=np.float64)
+                try:
+                    fd_sup = self._build_flow_derivative_csr(np.ones(self.n_passive_flow, dtype=np.float64))
+                finally:
+                    if prev_qd_s is not None:
+                        self._mixed_q_deriv = prev_qd_s
+                zi_inc_pos = plan_sup["zi_incidence"].copy()
+                zi_inc_pos.data = np.ones(zi_inc_pos.nnz, dtype=np.float64)
+                fd_sup_pos = fd_sup.copy()
+                fd_sup_pos.data = np.ones(fd_sup_pos.nnz, dtype=np.float64)
+                zi_sup = (zi_inc_pos @ fd_sup_pos).tocoo()
+                if zi_sup.nnz > 0:
+                    r_sup.append(zi_r_s[zi_sup.row].astype(np.int32, copy=False))
+                    c_sup.append(zi_sup.col.astype(np.int32, copy=False))
+        adv_r_s = plan_sup.get("adv_rows")
+        if adv_r_s is not None and adv_r_s.size:
+            # 覆盖正反流向上游状态列，以及下游热损对水力势能/被动流量/受控流量的全部偏导列
+            r_sup.extend((adv_r_s, adv_r_s))
+            c_sup.extend((
+                plan_sup["adv_state_i"].astype(np.int32, copy=False),
+                plan_sup["adv_state_j"].astype(np.int32, copy=False),
+            ))
+            has_loss = plan_sup["adv_loss"] > 0.0
+            if np.any(has_loss):
+                p_idx_adv = plan_sup["adv_passive_idx"]
+                pm_adv = has_loss & (p_idx_adv >= 0)
+                if np.any(pm_adv):
+                    r_pa = adv_r_s[pm_adv]
+                    r_sup.extend((r_pa, r_pa))
+                    c_sup.extend((
+                        plan_sup["adv_i"][pm_adv].astype(np.int32, copy=False),
+                        plan_sup["adv_j"][pm_adv].astype(np.int32, copy=False),
+                    ))
+                    if mixed_now:
+                        r_sup.append(r_pa)
+                        c_sup.append((self.base_passive_flow + p_idx_adv[pm_adv]).astype(np.int32))
+                reg_adv = plan_sup["adv_reg_col"]
+                rm_adv = has_loss & (reg_adv >= 0)
+                if np.any(rm_adv):
+                    r_sup.append(adv_r_s[rm_adv])
+                    c_sup.append(reg_adv[rm_adv].astype(np.int32, copy=False))
+        H_base_sup = self.jacobian_sparse(x).copy()
+        if H_base_sup.nnz > 0:
+            H_base_sup.data = np.ones(H_base_sup.nnz, dtype=np.float64)
+        if r_sup:
+            rr_s = np.concatenate(r_sup)
+            cc_s = np.concatenate(c_sup)
+            H_ext_sup = coo_matrix(
+                (np.ones(rr_s.size, dtype=np.float64), (rr_s, cc_s)),
+                shape=(n_m_sup, self.state_count),
+            ).tocsr()
+            H_union_sup = (H_base_sup + H_ext_sup).tocsr()
+            if H_union_sup.nnz > 0:
+                H_union_sup.data[:] = 1.0
+            return H_union_sup
+        return H_base_sup
+
     def estimate(
         self,
         *,
@@ -5787,7 +6105,14 @@ class FluidStateEstimator:
         _allow_bdr_inexact_stop: bool = False,
         _allow_curvature_stall_handoff: bool = False,
         _write_back: Optional[bool] = None,
+        _allow_flat_stall_retry: bool = True,
     ) -> EstimateResult:
+        """流体网络 WLS 状态估计。
+
+        平启动时全岛压力相同、无源支路流量为零，节点比焓/温度混合守恒在零流量处不可微，可能导致
+        全部试探步被拒、阻尼升至上限而完全停滞；此时若网络模型初值（E 文件状态）与平启动不同，
+        则以模型初值重试一次，取收敛或目标函数更低的结果（仅作用于非限步、确为平启动起点的完整求解）。
+        """
         if not self.prepared:
             self.prepare()
         obs = observability or self.analyze_observability(add_pseudo=True)
@@ -5860,7 +6185,6 @@ class FluidStateEstimator:
         self._last_linear_factor_entry = None
         self._last_factor_snapshot = None
         target_weight = weight.copy()
-        self._last_weight_used = target_weight
         state_scales = self.state_base_scales()
         state_lo, state_hi = self.state_bounds()
         # 双边积极集判定容差：与各状态物理基准同阶的相对容差（避免浮点边界抖动反复进出积极集）
@@ -5934,24 +6258,13 @@ class FluidStateEstimator:
             return _passive_flow_damping_floor(np.maximum(d_m, 1.0e-8 * np.asarray(diag_full, dtype=np.float64)))
 
         def _passive_flow_damping_floor(d_in: np.ndarray) -> np.ndarray:
-            """无源支路流量列阻尼下限：本构行在典型流量 q_ref = max(|q|, 0.1·f_typ) 处的 q 向曲率（标幺）。
-
-            零流量附近 ∂律/∂q = (2q²+q_s²)/(c²·sqrt(q²+q_s²)) → q_s/c² ≈ 0，仅受本构约束的流量列近奇异；
-            以典型流量处曲率为阻尼尺度，相当于对该列施加物理尺度的信赖域，而不改变残差与雅可比本身。
-            """
+            """无源支路流量列阻尼下限：复用公共 passive_flow_damping_floor。"""
             n_pf = int(getattr(self, "n_passive_flow", 0))
             if n_pf <= 0 or d_in.size < int(self.base_supply_temperature):
                 return d_in
-            net_l = self.network
-            _pi_base_l, q_s_l = self._pipe_law_parameters()
-            s_law_l = self._pipe_law_scale_for(np.arange(n_pf, dtype=np.int64))
-            w_law_l = float(self.PIPE_LAW_WEIGHT)
             q_cur = np.asarray(x[self.base_passive_flow : self.base_supply_temperature], dtype=np.float64) if x.size == self.state_count else np.zeros(n_pf)
-            f_typ_l = q_s_l / max(float(self.PIPE_LAW_FLOW_SMOOTH_RATIO), 1e-12)
-            q_ref = np.maximum(np.abs(q_cur), 0.1 * max(f_typ_l, 1e-9))
-            c_l = np.maximum(np.asarray(net_l.edge_conductance[net_l.passive_edge_pos], dtype=np.float64), 1e-12)
             sc_q = state_scales[self.base_passive_flow : self.base_supply_temperature]
-            d_ref = w_law_l * (s_law_l * 2.0 * q_ref / (c_l * c_l)) ** 2 * sc_q * sc_q
+            d_ref = self.passive_flow_damping_floor(q_cur, sc_q)
             out = d_in.copy()
             out[self.base_passive_flow : self.base_supply_temperature] = np.maximum(
                 out[self.base_passive_flow : self.base_supply_temperature], d_ref
@@ -6112,7 +6425,27 @@ class FluidStateEstimator:
             micro_damp_resets = 0
             cached_z_est = cached_residual = cached_objective = None
 
-        pin_solver_cache: Dict[str, Any] = {}
+        shared_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+        pin_cache_is_shared = shared_pin_cache is not None
+        pin_solver_cache: Dict[str, Any] = shared_pin_cache if pin_cache_is_shared else {}
+        if (
+            self._mixed_active()
+            and (not self.network.steam)
+            and self.state_count >= 3000
+            and "solver" not in pin_solver_cache
+        ):
+            from secore.mkl_pardiso import is_mkl_pardiso_available as _mkl_ok, pardiso_superset_reuse_enabled as _sup_ok
+            if _sup_ok() and _mkl_ok():
+                # 气/水/热混合列式动态本构恢复会逐管把 FLOW_FROM / FLOW_BALANCE 从 q_e 切向 (p_i, p_j)；
+                # 启动时一次性构造混合∪恢复∪对流联合结构超集预种 PARDISO 符号因子，消除运行期逐管触发 phase=11
+                try:
+                    H_union_sup = self.build_mixed_superset_jacobian(x)
+                    seed_s = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
+                    if seed_s.seed_pardiso_upper_pattern(H_union_sup.T.tocsc()):
+                        pin_solver_cache["key"] = (None, int(self.state_count))
+                        pin_solver_cache["solver"] = seed_s
+                except Exception:
+                    pass
 
         tbal_plan_est = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
         has_tbal_est = tbal_plan_est is not None and int(tbal_plan_est["rows"].size) > 0
@@ -6372,6 +6705,7 @@ class FluidStateEstimator:
         last_H_eff_frozen_f = None
         prev_rel_correction_f = np.inf
         last_diag_g_frozen_f: Optional[np.ndarray] = None
+        _bdr_plateau_state: dict = {"domain": "fluid"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
         for iteration in range(1, eff_fluid_max_iter + 1):
             self._cur_solve_iter = iteration
             mixed_refreshed_f = False
@@ -6591,7 +6925,7 @@ class FluidStateEstimator:
                 and kkt_inf <= max(1e-5, 10.0 * self.tol)
                 and pred_drop <= conv_obj_tol
             ):
-                if zi_softened and iteration < self.max_iter:
+                if zi_softened and iteration < eff_fluid_max_iter:
                     _activate_tight_zi()
                     continue
                 stepped_end = _try_apply_final_dx()
@@ -6629,7 +6963,7 @@ class FluidStateEstimator:
                     )
                 )
             ):
-                if zi_softened and iteration < self.max_iter:
+                if zi_softened and iteration < eff_fluid_max_iter:
                     _activate_tight_zi()
                     continue
                 stepped_end = _try_apply_final_dx()
@@ -6763,8 +7097,8 @@ class FluidStateEstimator:
                                     accepted = True
                                     break
                                 pc_step *= 0.5
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        warn_suppressed_exception("流体管段割线预校正试探", _sup_exc)
                     finally:
                         self._pipe_law_secant_q = None
                         # 严防割线 Predictor-Corrector 产生的 H_sec_pc 因子回流污染后续正常步冻结上下文与终轮快照
@@ -6804,7 +7138,7 @@ class FluidStateEstimator:
                         clamp_step *= 0.5
             if not accepted:
                 if tried_undamped_escape:
-                    if zi_softened and iteration < self.max_iter:
+                    if zi_softened and iteration < eff_fluid_max_iter:
                         _activate_tight_zi()
                         continue
                     proj_probe_f = (
@@ -6836,7 +7170,7 @@ class FluidStateEstimator:
                     lm_damping = min(100.0, max(lm_damping * 10.0, 1e-2))
                     backtrack_streak = 0
                     continue
-                if zi_softened and iteration < self.max_iter:
+                if zi_softened and iteration < eff_fluid_max_iter:
                     _activate_tight_zi()
                     continue
                 if kkt_inf <= max(1e-3, 1000.0 * self.tol) and rel_correction < 1e-3:
@@ -7054,7 +7388,7 @@ class FluidStateEstimator:
                 and obj_change <= max(1e-12, 1e-7 * (abs(prev_objective) + 1.0))
             ):
                 early_stationary = True
-                if not (zi_softened and iteration < self.max_iter):
+                if not (zi_softened and iteration < eff_fluid_max_iter):
                     max_correction = min(float(max_correction), actual_abs_dx)
                     converged = True
                     break
@@ -7212,7 +7546,7 @@ class FluidStateEstimator:
                 high_damp_slow_streak = 0
 
             if early_stationary:
-                if zi_softened and iteration < self.max_iter:
+                if zi_softened and iteration < eff_fluid_max_iter:
                     _activate_tight_zi()
                     continue
                 proj_probe_es = (
@@ -7298,6 +7632,7 @@ class FluidStateEstimator:
                     non_protected_mask=non_zi_bdr_m,
                     base_threshold=float(self.bad_threshold),
                     min_iter=12,
+                    plateau_state=_bdr_plateau_state,
                 ):
                     bdr_inexact_streak = locals().get("bdr_inexact_streak", 0) + 1
                     if bdr_inexact_streak >= 2:
@@ -7418,13 +7753,14 @@ class FluidStateEstimator:
                     evaluated_at_final_x = False
                     last_used_damping = max(last_used_damping, 1e-6)
 
-        pin_cached_s = pin_solver_cache.get("solver")
-        if pin_cached_s is not None and hasattr(pin_cached_s, "_reset_pardiso"):
-            try:
-                pin_cached_s._reset_pardiso()
-            except Exception:
-                pass
-        pin_solver_cache.clear()
+        if not pin_cache_is_shared:
+            pin_cached_s = pin_solver_cache.get("solver")
+            if pin_cached_s is not None and hasattr(pin_cached_s, "_reset_pardiso"):
+                try:
+                    pin_cached_s._reset_pardiso()
+                except Exception:
+                    pass
+            pin_solver_cache.clear()
 
         # 仅当终轮为无阻尼、无缩放、未因果截断纯净分解且未开启 Huber 重加权/未复用冻结旧因子时，写入强类型 SolveFactorSnapshot 供 BDR/Woodbury 复用
         _fin_clean_f = bool(
@@ -7460,7 +7796,12 @@ class FluidStateEstimator:
             self._last_linear_factor_entry = None
             self._last_factor_snapshot = None
 
-        need_explicit_gain = (self.state_count <= 5000) or (self._last_linear_factor is None)
+        need_explicit_gain = (_huber_irls_k is None) and ((self.state_count <= 5000) or (self._last_linear_factor is None))
+        if _huber_irls_k is not None:
+            self._last_linear_factor = None
+            self._last_linear_factor_entry = None
+            self._last_estimate_aat_runtime = None
+            self._last_factor_snapshot = None
         if not evaluated_at_final_x:
             if cached_z_est is not None:
                 z_est = cached_z_est
@@ -7470,7 +7811,13 @@ class FluidStateEstimator:
                 z_est = self.evaluate(x)
                 residual = z - z_est
                 objective = float(np.dot(weight, residual * residual))
-            if max_correction < self.tol:
+            if (
+                max_correction < self.tol
+                and (not zi_softened)
+                and (_huber_irls_k is None)
+                and (not bdr_was_inexact)
+                and (not f_curv_was_exited)
+            ):
                 converged = True
             H = self.jacobian_sparse(x)
             gain = (H.T @ (diags(weight) @ H)).tocsr() if need_explicit_gain else None
@@ -7512,6 +7859,17 @@ class FluidStateEstimator:
         ):
             result._iter_capped = True
         self.result = result
+        # 平启动零流量奇点完全停滞判定（仅非限步完整求解）；重试种子须在写回网络模型之前取得
+        flat_retry_seed = None
+        if (
+            _allow_flat_stall_retry
+            and _max_iter_cap is None
+            and not converged
+            and not bool(getattr(result, "_iter_capped", False))
+            and float(getattr(result, "_final_lm_damping", 0.0)) >= float(self._FLAT_STALL_MIN_DAMPING)
+            and int(iteration) <= int(self._FLAT_STALL_MAX_ITERATIONS)
+        ):
+            flat_retry_seed = self._flat_start_retry_seed(x0)
         do_wb_f = (int(getattr(self, "_suppress_write_back_depth", 0)) == 0) if _write_back is None else bool(_write_back)
         if do_wb_f:
             self._write_back_state(x)
@@ -7519,6 +7877,26 @@ class FluidStateEstimator:
         if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
             _bdr_acc[0] += int(iteration)
             _bdr_acc[1] += 1
+        if flat_retry_seed is not None:
+            retry = self.estimate(
+                x0=flat_retry_seed,
+                observability=observability,
+                _weight_override=_weight_override,
+                _hint_lm_damping=_hint_lm_damping,
+                _max_iter_cap=_max_iter_cap,
+                _huber_irls_k=_huber_irls_k,
+                _skip_terminal_alm=_skip_terminal_alm,
+                _allow_bdr_inexact_stop=_allow_bdr_inexact_stop,
+                _allow_curvature_stall_handoff=_allow_curvature_stall_handoff,
+                _write_back=_write_back,
+                _allow_flat_stall_retry=False,
+            )
+            if retry is not None and (bool(retry.converged) or float(retry.objective) < float(result.objective)):
+                return retry
+            # 重试未改善：恢复首次结果及其写回状态
+            self.result = result
+            if do_wb_f:
+                self._write_back_state(x)
         return result
 
     def _run_fluid_alm_projection(
@@ -8254,10 +8632,16 @@ class FluidStateEstimator:
         prev_acc = getattr(self, "_bdr_iter_accum", None)
         prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
         prev_upd = getattr(self, "_bdr_update_scale_memory", False)
+        prev_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+        from secore.mkl_pardiso import pardiso_superset_reuse_enabled as _pardiso_superset_on
+
+        use_shared_pin = _pardiso_superset_on()
+        own_pin_cache: Optional[Dict[str, Any]] = {} if use_shared_pin else None
         acc = [0, 0]
         self._bdr_iter_accum = acc
         self._bdr_bucket_scale_memory = {}
         self._bdr_update_scale_memory = False
+        self._bdr_shared_pin_solver_cache = own_pin_cache
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(
                 threshold=threshold,
@@ -8270,9 +8654,18 @@ class FluidStateEstimator:
                 res_out.bdr_rounds = max(1, int(acc[1]))
             return res_out, rem_out
         finally:
+            if own_pin_cache is not None:
+                _ps = own_pin_cache.get("solver")
+                if _ps is not None and hasattr(_ps, "_reset_pardiso"):
+                    try:
+                        _ps._reset_pardiso()
+                    except Exception:
+                        pass
+                own_pin_cache.clear()
             self._bdr_iter_accum = prev_acc
             self._bdr_bucket_scale_memory = prev_mem
             self._bdr_update_scale_memory = prev_upd
+            self._bdr_shared_pin_solver_cache = prev_pin_cache
 
     def _estimate_with_bad_data_removal_impl(
         self,
@@ -8345,6 +8738,7 @@ class FluidStateEstimator:
             removed_items: List[BadDataItem] = []
             removed_rows_set = set()
             blocked_rows_set = set()
+            orig_status_by_row: Dict[int, int] = {}
 
             _f_init_lim = 22 if self.state_count >= 5000 else 28
             init_f_cap = (
@@ -8432,14 +8826,21 @@ class FluidStateEstimator:
                     _skip_terminal_alm=True,
                 )
                 if np.all(np.isfinite(hub_res.x)) and np.all(np.isfinite(hub_res.residual)):
-                    # 在 Huber 稳健状态点按原始 cur_weight 重新评估真实目标与雅可比，精准浮出全部强粗差
+                    # 在 Huber 稳健状态点按原始 cur_weight 重新评估真实目标并清除降权 gain/因子缓存，防止误判伪临界
                     wls_init_f_obj = float(res.objective) if np.isfinite(res.objective) else np.inf
                     hub_res.objective = float(np.dot(cur_weight, hub_res.residual * hub_res.residual))
+                    hub_res.gain = None
+                    self._last_linear_factor = None
+                    self._last_linear_factor_entry = None
+                    self._last_estimate_aat_runtime = None
+                    self._last_factor_snapshot = None
                     hub_res._from_huber_warmup = True
                     hub_res._wls_init_obj = wls_init_f_obj
                     res = hub_res
             if total_cap <= 0 or (not res.converged and not (obs.observable and np.isfinite(res.objective))):
                 self.identify_bad_data(res, threshold=threshold_value, weight_override=cur_weight)
+                self.result = res
+                self._write_back_state(res.x)
                 return res, removed_items
 
             unconverged_streak = 0 if (res.converged or bool(getattr(res, "_iter_capped", False))) else 1
@@ -9284,6 +9685,12 @@ class FluidStateEstimator:
                         for r_idx in trial_rows:
                             removed_rows_set.add(r_idx)
                             item = row_to_item[r_idx]
+                            orig_st = (
+                                int(tbl_status[r_idx])
+                                if (tbl_status is not None and r_idx < int(tbl_status.size))
+                                else int(getattr(item.measurement, "status", MEAS_STATUS_NORMAL))
+                            )
+                            orig_status_by_row.setdefault(int(r_idx), orig_st)
                             item.measurement.valid = False
                             item.measurement.status = MEAS_STATUS_REMOVED
                             if act_tbl is not None and r_idx < int(act_tbl.idx.size):
@@ -9530,15 +9937,18 @@ class FluidStateEstimator:
                     tbl_st_ra = measurement_table_status_code(act_tbl_ra) if act_tbl_ra is not None else None
                     for r_idx_f in ra_f_rows:
                         removed_rows_set.discard(r_idx_f)
+                        restored_st = int(orig_status_by_row.get(int(r_idx_f), MEAS_STATUS_NORMAL))
                         if act_tbl_ra is not None and r_idx_f < int(act_tbl_ra.idx.size):
                             act_tbl_ra.valid[r_idx_f] = True
-                            if tbl_st_ra is not None and int(tbl_st_ra[r_idx_f]) != MEAS_STATUS_PSEUDO:
-                                tbl_st_ra[r_idx_f] = MEAS_STATUS_NORMAL
+                            if tbl_st_ra is not None:
+                                tbl_st_ra[r_idx_f] = restored_st
                     ra_f_drop = set(ra_f_pos)
                     for pos_i in ra_f_pos:
+                        r_pos_item = int(getattr(removed_items[pos_i], "row_pos", -1))
                         removed_items[pos_i].measurement.valid = True
-                        if int(getattr(removed_items[pos_i].measurement, "status", 0)) != MEAS_STATUS_PSEUDO:
-                            removed_items[pos_i].measurement.status = MEAS_STATUS_NORMAL
+                        removed_items[pos_i].measurement.status = int(
+                            orig_status_by_row.get(r_pos_item, MEAS_STATUS_NORMAL)
+                        )
                     removed_items = [it for pos_i, it in enumerate(removed_items) if pos_i not in ra_f_drop]
                     res = ra_f_res
                     need_identify = True

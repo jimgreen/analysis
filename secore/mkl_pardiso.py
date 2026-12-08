@@ -19,6 +19,8 @@ import os
 import platform
 import sys
 import threading
+import zlib
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -68,6 +70,7 @@ class _MKLVersion(ctypes.Structure):
 
 
 _MKL_PROBE_DONE = False
+_MKL_PROBE_PREF: Optional[str] = None
 _MKL_PROBE_LOCK = threading.Lock()
 _MKL_LIB = None
 _MKL_PARDISO_FN = None
@@ -248,6 +251,80 @@ def _load_mkl_rt_library() -> Tuple[Optional[ctypes.CDLL], Optional[str]]:
     return None, None
 
 
+# oneMKL 条件数值可复现（CNR）分支常量（mkl_cbwr.h）
+_MKL_CBWR_BRANCH = 1
+_MKL_CBWR_AUTO = 2
+_MKL_CBWR_COMPATIBLE = 3
+
+
+def _configure_mkl_cnr(lib: ctypes.CDLL) -> str:
+    """启用 oneMKL 条件数值可复现模式，消除多线程 PARDISO / BLAS 归约顺序随调度变化导致的逐次结果分叉。
+
+    BDR 为“阈值判定 + 离散删除”过程，末位浮点差异会被放大为不同删除路径与不同状态解；
+    实测 hydro 10k 默认 8 线程连续 5 次得到 4 种结果，启用 CNR 后逐位一致。
+    必须在任何其他 MKL 调用之前执行。取值由 ``SE_MKL_CNR`` 控制：``off``（默认，速度优先）、
+    ``auto``（同机逐次可复现，超大规模耗时约增加 15%~20%，用于 A/B 验证与审计）、``compatible``（跨 CPU 可复现、更慢）；
+    若用户已显式设置 ``MKL_CBWR`` 环境变量则尊重其设置。
+    返回实际生效模式字符串。
+    """
+    if str(os.environ.get("MKL_CBWR", "")).strip():
+        return "env:" + str(os.environ.get("MKL_CBWR")).strip()
+    mode = str(os.environ.get("SE_MKL_CNR", "off")).strip().lower()
+    if mode in ("0", "off", "false", "no", "none"):
+        return "off"
+    code = _MKL_CBWR_COMPATIBLE if mode == "compatible" else _MKL_CBWR_AUTO
+    mode_name = "compatible" if code == _MKL_CBWR_COMPATIBLE else "auto"
+
+    def _verify() -> Optional[int]:
+        # C 接口按值传参（MKL_CBWR_Get），Fortran 接口按指针传参（mkl_cbwr_get）
+        g_c = getattr(lib, "MKL_CBWR_Get", None)
+        if g_c is not None:
+            try:
+                g_c.argtypes = [ctypes.c_int]
+                g_c.restype = ctypes.c_int
+                return int(g_c(_MKL_CBWR_BRANCH))
+            except Exception:
+                pass
+        g_f = getattr(lib, "mkl_cbwr_get", None)
+        if g_f is not None:
+            try:
+                g_f.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                g_f.restype = ctypes.c_int
+                v = ctypes.c_int(_MKL_CBWR_BRANCH)
+                return int(g_f(ctypes.byref(v)))
+            except Exception:
+                pass
+        return None
+
+    errs = []
+    s_c = getattr(lib, "MKL_CBWR_Set", None)
+    if s_c is not None:
+        try:
+            s_c.argtypes = [ctypes.c_int]
+            s_c.restype = ctypes.c_int
+            rc = int(s_c(int(code)))
+            cur = _verify()
+            if rc == 0 and (cur is None or cur == int(code)):
+                return mode_name
+            errs.append(f"c:rc={rc},branch={cur}")
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"c:{type(exc).__name__}")
+    s_f = getattr(lib, "mkl_cbwr_set", None)
+    if s_f is not None:
+        try:
+            s_f.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            s_f.restype = ctypes.c_int
+            v_code = ctypes.c_int(int(code))
+            rc = int(s_f(ctypes.byref(v_code)))
+            cur = _verify()
+            if rc == 0 and (cur is None or cur == int(code)):
+                return mode_name
+            errs.append(f"f:rc={rc},branch={cur}")
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"f:{type(exc).__name__}")
+    return ("failed:" + ";".join(errs)) if errs else "unsupported"
+
+
 def _query_mkl_version(lib: ctypes.CDLL) -> Tuple[int, int]:
     fn = getattr(lib, "mkl_get_version", None) or getattr(lib, "MKL_Get_Version", None)
     if fn is None:
@@ -418,8 +495,8 @@ def _smoke_test_pardiso(pardiso_fn) -> Tuple[bool, str]:
 
 
 def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
-    """探测并初始化 MKL PARDISO 后端（进程级缓存，线程安全回退）。"""
-    global _MKL_PROBE_DONE, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO
+    """探测并初始化 MKL PARDISO 后端（进程级缓存，线程安全回退，兼容动态偏好切换）。"""
+    global _MKL_PROBE_DONE, _MKL_PROBE_PREF, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO
     pref = get_linear_solver_preference()
     if pref in ("cholmod", "scipy"):
         return {
@@ -427,10 +504,10 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
             "available": False,
             "reason": f"disabled_by_env:{pref}",
         }
-    if _MKL_PROBE_DONE and not force_reprobe:
+    if _MKL_PROBE_DONE and _MKL_PROBE_PREF == pref and not force_reprobe:
         return dict(_MKL_INFO)
     with _MKL_PROBE_LOCK:
-        if _MKL_PROBE_DONE and not force_reprobe:
+        if _MKL_PROBE_DONE and _MKL_PROBE_PREF == pref and not force_reprobe:
             return dict(_MKL_INFO)
 
         arch = _detect_cpu_arch()
@@ -448,6 +525,7 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         if not _is_x86_64_arch(arch):
             info["reason"] = f"unsupported_arch:{arch}"
             _MKL_INFO = info
+            _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
             return dict(info)
 
@@ -455,9 +533,12 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         if lib is None:
             info["reason"] = "mkl_rt_not_found"
             _MKL_INFO = info
+            _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
             return dict(info)
 
+        # 条件数值可复现模式必须先于任何其他 MKL 调用（含版本查询）设置
+        info["cnr"] = _configure_mkl_cnr(lib)
         major, minor = _query_mkl_version(lib)
         info["library_path"] = lib_path
         info["mkl_major"] = major
@@ -472,6 +553,7 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         if not allowed:
             info["reason"] = reason
             _MKL_INFO = info
+            _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
             return dict(info)
 
@@ -482,6 +564,7 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         if not ok:
             info["reason"] = smoke_reason
             _MKL_INFO = info
+            _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
             return dict(info)
 
@@ -491,6 +574,7 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         _MKL_LIB = lib
         _MKL_PARDISO_FN = pardiso_fn
         _MKL_INFO = info
+        _MKL_PROBE_PREF = pref
         _MKL_PROBE_DONE = True
         return dict(info)
 
@@ -537,6 +621,85 @@ def _upper_csr_from_symmetric_csr(
     return ia, ja, a, upper_mask, sup_keys
 
 
+def _cached_a_pattern_matches(cached_pattern: Optional[dict], A_csc_use, beta: float) -> bool:
+    """判断 A_csc 稀疏拓扑是否与缓存超集创建时完全一致（阻尼 > 0 时还要求超集含完整对角）。"""
+    return bool(
+        cached_pattern is not None
+        and cached_pattern.get("a_shape") == A_csc_use.shape
+        and cached_pattern.get("a_nnz") == int(A_csc_use.nnz)
+        and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
+        and (
+            cached_pattern.get("a_indptr_ref") is A_csc_use.indptr
+            or np.array_equal(cached_pattern["a_indptr"], A_csc_use.indptr)
+        )
+        and (
+            cached_pattern.get("a_indices_ref") is A_csc_use.indices
+            or np.array_equal(cached_pattern["a_indices"], A_csc_use.indices)
+        )
+    )
+
+
+# 纯 NumPy 乘积项映射的总项数上限（int32 下标约 12 字节/项），超限时退回 SciPy 稀疏乘法路径
+_AAT_PRODUCT_MAP_MAX_TERMS = 20_000_000
+
+
+def _build_aat_product_map(A_csc_use, sup_keys: np.ndarray, n_upper: int) -> Optional[dict]:
+    """为固定稀疏拓扑的 A 预计算 ``A A^T`` 上三角全部乘积项 ``A[i,k] * A[j,k]`` 的数据下标与输出位置。
+
+    乘积项按列号 k 升序逐列生成，故同一输出位置的各项天然按 k 升序排列，``np.bincount`` 的顺序累加
+    与 SciPy ``csr_matmat``（按 k 升序、从 0 起累加）完全一致，装配结果与原 ``A @ A.T`` 路径逐位相同，无需排序。
+    """
+    n_rows = int(A_csc_use.shape[0])
+    indptr = np.asarray(A_csc_use.indptr, dtype=np.int64)
+    rows = np.asarray(A_csc_use.indices, dtype=np.int64)
+    nnz = int(rows.size)
+    if nnz == 0:
+        return {"ta": np.empty(0, np.int64), "tb": np.empty(0, np.int64), "pos": np.empty(0, np.intp), "n_upper": n_upper}
+    col_len = np.diff(indptr)
+    col_of = np.repeat(np.arange(col_len.size, dtype=np.int64), col_len)
+    # 列内第 p 个元素与其后（行号不小于它）的同列元素配对：伙伴数 = 列末 - p
+    partners = indptr[1:][col_of] - np.arange(nnz, dtype=np.int64)
+    total = int(partners.sum())
+    if total <= 0 or total > _AAT_PRODUCT_MAP_MAX_TERMS:
+        return None
+    ta = np.repeat(np.arange(nnz, dtype=np.int64), partners)
+    grp_start = np.repeat(np.cumsum(partners) - partners, partners)
+    tb = ta + (np.arange(total, dtype=np.int64) - grp_start)
+    keys = rows[ta] * np.int64(n_rows) + rows[tb]
+    # 先对查询键排序再二分（访存连续），比对随机键直接 searchsorted 快约 2.4x；位置结果与排序方式无关
+    order = np.argsort(keys)
+    pos = np.empty(keys.size, dtype=np.int64)
+    pos[order] = np.searchsorted(sup_keys, keys[order])
+    if pos.size and (int(pos.max()) >= sup_keys.size or not np.array_equal(sup_keys[pos], keys)):
+        return None
+    idx_dtype = np.int32 if nnz < np.iinfo(np.int32).max else np.int64
+    pos_dtype = np.int32 if int(n_upper) < np.iinfo(np.int32).max else np.int64
+    return {
+        "ta": ta.astype(idx_dtype, copy=False),
+        "tb": tb.astype(idx_dtype, copy=False),
+        "pos": pos.astype(pos_dtype, copy=False),
+        "n_upper": int(n_upper),
+    }
+
+
+def _assemble_aat_upper_from_map(a_data: np.ndarray, pmap: dict, diag_pos: Optional[np.ndarray], beta: float) -> np.ndarray:
+    """按预计算乘积项映射装配上三角数值（gather → 乘 → 顺序 bincount），阻尼加在对角位置。"""
+    data = np.asarray(a_data, dtype=np.float64)
+    if pmap["ta"].size:
+        prod = data[pmap["ta"]] * data[pmap["tb"]]
+        a = np.bincount(pmap["pos"], weights=prod, minlength=pmap["n_upper"])
+    else:
+        a = np.zeros(pmap["n_upper"], dtype=np.float64)
+    if beta != 0.0 and diag_pos is not None:
+        a[diag_pos] += beta
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
+def pardiso_superset_reuse_enabled() -> bool:
+    """MKL PARDISO 盒约束/流体稀疏微变单调超集复用与原生子集装配开关（环境变量 ``SE_PARDISO_SUPERSET_REUSE``，默认开启）。"""
+    return str(os.environ.get("SE_PARDISO_SUPERSET_REUSE", "1")).strip().lower() not in ("0", "false", "off", "no")
+
+
 def build_upper_csr_from_aat(
     A_csc,
     *,
@@ -550,23 +713,12 @@ def build_upper_csr_from_aat(
         A_csc_use = A_csc_use.copy()
         A_csc_use.sum_duplicates()
 
+    n_rows = int(A_csc_use.shape[0])
+    superset_reuse = pardiso_superset_reuse_enabled()
+    a_pattern_same = _cached_a_pattern_matches(cached_pattern, A_csc_use, beta)
     # 超快路径 0（OpenMP 原生 Gustavson 内核）：当 A_csc 稀疏拓扑与初始超集一致（覆盖全部同轮 WLS 迭代
     # 及 masked-weight 删行），直接跳过 A.tocsr()、A@A.T 与 searchsorted，按固定超集 (ia, ja) 并行装配
-    if (
-        NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
-        and cached_pattern is not None
-        and cached_pattern.get("a_shape") == A_csc_use.shape
-        and cached_pattern.get("a_nnz") == int(A_csc_use.nnz)
-        and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
-        and (
-            cached_pattern.get("a_indptr_ref") is A_csc_use.indptr
-            or np.array_equal(cached_pattern["a_indptr"], A_csc_use.indptr)
-        )
-        and (
-            cached_pattern.get("a_indices_ref") is A_csc_use.indices
-            or np.array_equal(cached_pattern["a_indices"], A_csc_use.indices)
-        )
-    ):
+    if NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None and a_pattern_same:
         t_map = cached_pattern.get("a_transpose_map")
         if t_map is None and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None:
             t_map = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use)
@@ -581,17 +733,86 @@ def build_upper_csr_from_aat(
         if a_native is not None:
             return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
 
-    A_csr = A_csc_use.tocsr()
-    A_t_csc = A_csc_use.T
-    G_csr = A_csr @ A_t_csc
-    if getattr(G_csr, "format", None) != "csr":
-        G_csr = G_csr.tocsr()
-    if beta > 0.0:
-        G_csr = (G_csr + SP_EYE(G_csr.shape[0], format="csr", dtype=np.float64) * beta).tocsr()
-    if not G_csr.has_sorted_indices:
-        G_csr.sort_indices()
+    # 超快路径 0A（原生 C++ 子集超集检测装配）：A_csc 因零导数消元或少量迎风翻转发生微变时，
+    # 直接调用带严格越界检测的原生核尝试按已有 (ia, ja) 超集装配；命中子集则免除 A@A.T、searchsorted 与 phase=11，
+    # 越界则严格返回 None 进入下方单调超集并集重建，数学结果与原正规方程完全一致。
+    native_superset_miss = False
+    if (
+        superset_reuse
+        and (not a_pattern_same)
+        and NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
+        and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None
+        and cached_pattern is not None
+        and cached_pattern.get("shape") == (n_rows, n_rows)
+        and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
+    ):
+        last_sub_tm = cached_pattern.get("last_sub_tmap")
+        if (
+            last_sub_tm is not None
+            and last_sub_tm[0] == A_csc_use.shape
+            and last_sub_tm[1] == int(A_csc_use.nnz)
+            and (last_sub_tm[2] is A_csc_use.indptr or np.array_equal(last_sub_tm[3], A_csc_use.indptr))
+            and (last_sub_tm[4] is A_csc_use.indices or np.array_equal(last_sub_tm[5], A_csc_use.indices))
+        ):
+            t_map_cur = last_sub_tm[6]
+        else:
+            t_map_cur = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use)
+        if t_map_cur is not None:
+            a_native = NATIVE_ASSEMBLE_AAT_UPPER_CSR(
+                A_csc_use,
+                cached_pattern["ia"],
+                cached_pattern["ja"],
+                damping=beta,
+                transpose_map=t_map_cur,
+            )
+            if a_native is not None:
+                if last_sub_tm is None or last_sub_tm[6] is not t_map_cur:
+                    cached_pattern["last_sub_tmap"] = (
+                        A_csc_use.shape,
+                        int(A_csc_use.nnz),
+                        A_csc_use.indptr,
+                        A_csc_use.indptr.copy(),
+                        A_csc_use.indices,
+                        A_csc_use.indices.copy(),
+                        t_map_cur,
+                    )
+                return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
+            native_superset_miss = True
 
-    if cached_pattern is not None and cached_pattern.get("shape") == G_csr.shape:
+    # 快速路径 0B（纯 NumPy；原生内核未编译或返回 None 时到达此处）：A 拓扑不变时按预计算乘积项映射装配，
+    # 结果与下方 A @ A.T 路径逐位一致；映射在该模式首次被复用时才构建，一次性模式不额外付出构建开销
+    if a_pattern_same and cached_pattern.get("sup_keys") is not None:
+        pmap = cached_pattern.get("aat_product_map")
+        if pmap is None and not cached_pattern.get("aat_product_map_failed", False):
+            pmap = _build_aat_product_map(A_csc_use, cached_pattern["sup_keys"], int(cached_pattern["ja"].size))
+            if pmap is None:
+                cached_pattern["aat_product_map_failed"] = True
+            else:
+                cached_pattern["aat_product_map"] = pmap
+        if pmap is not None:
+            diag_pos = cached_pattern["ia"][:-1] if beta != 0.0 else None
+            a_map = _assemble_aat_upper_from_map(A_csc_use.data, pmap, diag_pos, beta)
+            return cached_pattern["ia"], cached_pattern["ja"], a_map, cached_pattern
+
+    # 当原生核可用且已确知需新建/扩张超集（无缓存或路径 0A 已确认超集越界）时，跳过多余的数值 A@A.T
+    skip_numeric_spmm = bool(
+        superset_reuse
+        and NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
+        and (cached_pattern is None or native_superset_miss)
+    )
+    G_csr = None
+    if not skip_numeric_spmm:
+        A_csr = A_csc_use.tocsr()
+        A_t_csc = A_csc_use.T
+        G_csr = A_csr @ A_t_csc
+        if getattr(G_csr, "format", None) != "csr":
+            G_csr = G_csr.tocsr()
+        if beta > 0.0:
+            G_csr = (G_csr + SP_EYE(G_csr.shape[0], format="csr", dtype=np.float64) * beta).tocsr()
+        if not G_csr.has_sorted_indices:
+            G_csr.sort_indices()
+
+    if G_csr is not None and cached_pattern is not None and cached_pattern.get("shape") == G_csr.shape:
         # 快速路径 1：稀疏拓扑完全一致（同轮 WLS 迭代），零拷贝抽取上三角数值
         if (
             cached_pattern.get("nnz") == int(G_csr.nnz)
@@ -615,7 +836,7 @@ def build_upper_csr_from_aat(
 
         # 快速路径 2：删行后的稀疏子集映射回初始超集模式（缺失位填 0.0），彻底免除重复 phase=11 符号分析
         sup_keys = cached_pattern.get("sup_keys")
-        if sup_keys is not None and int(G_csr.nnz) <= int(cached_pattern.get("nnz", 0)):
+        if sup_keys is not None and int(G_csr.nnz) <= 2 * int(sup_keys.size):
             n = int(G_csr.shape[0])
             row_nnz = np.diff(G_csr.indptr)
             row_idx = np.repeat(np.arange(n, dtype=G_csr.indices.dtype), row_nnz)
@@ -639,13 +860,30 @@ def build_upper_csr_from_aat(
 
     # 基于严格正值符号矩阵 A_bin 构造 A·A^T + I 的完整结构超集模式，彻底防止平启动时（如 theta=0）
     # 因数值偶然相消为 0 而漏收稀疏非零位，导致后续迭代丢失非对角耦合破坏正定性（error=-4）。
-    n_rows = int(A_csc_use.shape[0])
     A_bin = SP_CSC_MATRIX(
         (np.ones(int(A_csc_use.nnz), dtype=np.float64), A_csc_use.indices, A_csc_use.indptr),
         shape=A_csc_use.shape,
         copy=False,
     )
     G_sym = (A_bin.tocsr() @ A_bin.T + SP_EYE(n_rows, format="csr", dtype=np.float64)).tocsr()
+    if (
+        superset_reuse
+        and cached_pattern is not None
+        and cached_pattern.get("shape") == (n_rows, n_rows)
+        and cached_pattern.get("ia") is not None
+        and cached_pattern.get("ja") is not None
+    ):
+        prev_ia = cached_pattern["ia"]
+        prev_ja = cached_pattern["ja"]
+        # 有界单调超集并集：保留既往出现过的上三角耦合位（增量受 2x 上限保护防膨胀），杜绝迎风往复翻转反复重做 phase=11
+        cur_upper_est = max(n_rows, (int(G_sym.nnz) + n_rows) // 2)
+        if int(prev_ja.size) <= 2 * cur_upper_est:
+            prev_u = SP_CSR_MATRIX(
+                (np.ones(int(prev_ja.size), dtype=np.float64), prev_ja, prev_ia),
+                shape=(n_rows, n_rows),
+                copy=False,
+            )
+            G_sym = (G_sym + prev_u + prev_u.T).tocsr()
     if not G_sym.has_sorted_indices:
         G_sym.sort_indices()
     ia, ja, _a_sym, upper_mask, sup_keys = _upper_csr_from_symmetric_csr(G_sym)
@@ -664,6 +902,14 @@ def build_upper_csr_from_aat(
             transpose_map=t_map,
         )
     if a_val is None:
+        if G_csr is None:
+            G_csr = A_csc_use.tocsr() @ A_csc_use.T
+            if getattr(G_csr, "format", None) != "csr":
+                G_csr = G_csr.tocsr()
+            if beta > 0.0:
+                G_csr = (G_csr + SP_EYE(n_rows, format="csr", dtype=np.float64) * beta).tocsr()
+            if not G_csr.has_sorted_indices:
+                G_csr.sort_indices()
         # 纯 Python 回退：将 G_csr 上三角精确映射回严格符号超集 sup_keys
         row_nnz = np.diff(G_csr.indptr)
         row_idx = np.repeat(np.arange(n_rows, dtype=G_csr.indices.dtype), row_nnz)
@@ -696,6 +942,45 @@ def build_upper_csr_from_aat(
 
 class MKLPardisoFactorizationError(RuntimeError):
     """MKL PARDISO 数值分解（phase=22）失败异常（矩阵非正定或奇异），符号分析上下文依然有效可复用。"""
+
+
+# 跨因子实例的 METIS 置换缓存：串行 METIS（iparm[1]=2）对同一稀疏模式结果确定，
+# 每轮坏数据估计/钉住求解/试探求解新建同模式因子时直接经 iparm[4]=1 复用，免除重复重排且结果逐位一致
+_PERM_CACHE: "OrderedDict[Tuple[int, int, int, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]" = OrderedDict()
+_PERM_CACHE_LOCK = threading.Lock()
+_PERM_CACHE_MAX_ENTRIES = 8
+
+
+def _perm_cache_key(n: int, ia: np.ndarray, ja: np.ndarray) -> Tuple[int, int, int, int, int]:
+    """基于上三角 CSR 结构生成置换缓存键（命中后仍逐元校验，散列仅用于快速筛选）。"""
+    return (int(n), int(ia.size), int(ja.size), zlib.crc32(memoryview(ia)), zlib.crc32(memoryview(ja)))
+
+
+def _perm_cache_lookup(key, ia: np.ndarray, ja: np.ndarray) -> Optional[np.ndarray]:
+    """查询同模式缓存置换；校验 ia/ja 完全一致才返回。"""
+    with _PERM_CACHE_LOCK:
+        ent = _PERM_CACHE.get(key)
+        if ent is None:
+            return None
+        if not (np.array_equal(ent[0], ia) and np.array_equal(ent[1], ja)):
+            return None
+        _PERM_CACHE.move_to_end(key)
+        return ent[2]
+
+
+def _perm_cache_store(key, ia: np.ndarray, ja: np.ndarray, perm: np.ndarray) -> None:
+    """写入 METIS 置换（LRU 淘汰）。"""
+    with _PERM_CACHE_LOCK:
+        _PERM_CACHE[key] = (ia.copy(), ja.copy(), perm.copy())
+        _PERM_CACHE.move_to_end(key)
+        while len(_PERM_CACHE) > _PERM_CACHE_MAX_ENTRIES:
+            _PERM_CACHE.popitem(last=False)
+
+
+def clear_pardiso_perm_cache() -> None:
+    """清空跨实例 METIS 置换缓存（测试与内存回收用）。"""
+    with _PERM_CACHE_LOCK:
+        _PERM_CACHE.clear()
 
 
 class MKLPardisoFactor:
@@ -739,8 +1024,10 @@ class MKLPardisoFactor:
         self._closed = False
         self._factorized = False
         self._pt_dirty = False
+        self._lock = threading.RLock()
         self._last_aat_operand = None
         self._last_damping: float = 0.0
+        self._has_nonuniform_damping: bool = False
         self._cholmod_materialized = None
         self._cholmod_symbolic_factor = None
         self._cholmod_symbolic_ordering: Optional[str] = None
@@ -778,7 +1065,19 @@ class MKLPardisoFactor:
         self._iparm[34] = 1  # 0-based CSR 索引
 
     def _run_symbolic_analysis(self) -> None:
-        """执行 phase=11 符号分析；若已缓存有效置换则经 iparm[4]=1 跳过重复 METIS 重排。"""
+        """执行 phase=11 符号分析；若已缓存有效置换（含跨实例同模式缓存）则经 iparm[4]=1 跳过重复 METIS 重排。"""
+        cache_key = None
+        if not (self._perm_valid and self._perm.size == self._n):
+            try:
+                cache_key = _perm_cache_key(self._n, self._ia, self._ja)
+                cached_perm = _perm_cache_lookup(cache_key, self._ia, self._ja)
+            except Exception:
+                cache_key = None
+                cached_perm = None
+            if cached_perm is not None and cached_perm.size == self._n:
+                self._perm[:] = cached_perm
+                self._perm_valid = True
+                cache_key = None
         self._pt.fill(0)
         self._configure_iparm()
         used_cached_perm = bool(self._perm_valid and self._perm.size == self._n)
@@ -806,6 +1105,12 @@ class MKLPardisoFactor:
             raise RuntimeError(f"MKL PARDISO symbolic analysis failed with error={err}")
         self._perm_valid = True
         self._pt_dirty = False
+        if cache_key is not None and int(self._iparm[4]) == 2:
+            # 仅缓存本次由 METIS 实际计算并回写的置换
+            try:
+                _perm_cache_store(cache_key, self._ia, self._ja, self._perm)
+            except Exception:
+                pass
 
     def _release_dirty_pt(self) -> None:
         """数值分解失败后释放已被 MKL 污染的内部句柄 pt，保留稀疏模式与数值缓冲供下次自动重建。"""
@@ -831,88 +1136,118 @@ class MKLPardisoFactor:
         *,
         a_arr: Optional[np.ndarray] = None,
     ) -> int:
-        if self._closed:
-            raise RuntimeError("MKLPardisoFactor has already been closed")
-        a_use = self._a if a_arr is None else a_arr
-        if a_use is None:
-            a_use = self._dummy
-        ph = ctypes.c_int32(phase_val)
-        nr = ctypes.c_int32(int(nrhs))
-        err = ctypes.c_int32(0)
-        self._pardiso(
-            self._pt.ctypes.data_as(_C_VOID_P),
-            ctypes.byref(self._maxfct),
-            ctypes.byref(self._mnum),
-            ctypes.byref(self._mtype),
-            ctypes.byref(ph),
-            ctypes.byref(self._n_c),
-            a_use.ctypes.data_as(_C_DBL_P),
-            self._ia.ctypes.data_as(_C_INT32_P),
-            self._ja.ctypes.data_as(_C_INT32_P),
-            self._perm.ctypes.data_as(_C_INT32_P),
-            ctypes.byref(nr),
-            self._iparm.ctypes.data_as(_C_INT32_P),
-            ctypes.byref(self._msglvl),
-            b_arr.ctypes.data_as(_C_DBL_P),
-            x_arr.ctypes.data_as(_C_DBL_P),
-            ctypes.byref(err),
-        )
-        return int(err.value)
+        with self._get_lock():
+            if self._closed:
+                raise RuntimeError("MKLPardisoFactor has already been closed")
+            a_use = self._a if a_arr is None else a_arr
+            if a_use is None:
+                a_use = self._dummy
+            ph = ctypes.c_int32(phase_val)
+            nr = ctypes.c_int32(int(nrhs))
+            err = ctypes.c_int32(0)
+            self._pardiso(
+                self._pt.ctypes.data_as(_C_VOID_P),
+                ctypes.byref(self._maxfct),
+                ctypes.byref(self._mnum),
+                ctypes.byref(self._mtype),
+                ctypes.byref(ph),
+                ctypes.byref(self._n_c),
+                a_use.ctypes.data_as(_C_DBL_P),
+                self._ia.ctypes.data_as(_C_INT32_P),
+                self._ja.ctypes.data_as(_C_INT32_P),
+                self._perm.ctypes.data_as(_C_INT32_P),
+                ctypes.byref(nr),
+                self._iparm.ctypes.data_as(_C_INT32_P),
+                ctypes.byref(self._msglvl),
+                b_arr.ctypes.data_as(_C_DBL_P),
+                x_arr.ctypes.data_as(_C_DBL_P),
+                ctypes.byref(err),
+            )
+            return int(err.value)
 
-    def factorize_inplace(self, a: np.ndarray, *, aat_operand=None, damping: float = 0.0) -> None:
-        """复用已缓存的符号分析与置换，原位执行多线程数值 Cholesky 分解（``phase=22``）。"""
-        if self._pt_dirty:
-            self._run_symbolic_analysis()
-        a_c = np.ascontiguousarray(a, dtype=np.float64)
-        self._a = a_c
-        self._a_owned = a_c is not a
-        self._last_aat_operand = aat_operand
-        self._last_damping = float(damping)
-        if self._diag_idx is not None:
-            if self._diag_idx.size > 0:
-                base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
-                if self._last_damping != 0.0:
-                    base_d -= self._last_damping
-                self._base_diag = base_d
+    def _get_lock(self) -> threading.RLock:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
+
+    def factorize_inplace(
+        self,
+        a: np.ndarray,
+        *,
+        aat_operand=None,
+        damping: float = 0.0,
+        assume_failure: bool = False,
+    ) -> None:
+        """复用已缓存的符号分析与置换，原位执行多线程数值 Cholesky 分解（``phase=22``）。
+
+        ``assume_failure=True`` 时（调用方已预判本次必定非正定）：照常更新数值缓冲与对角基准，
+        但跳过 phase=22 并直接以 :class:`MKLPardisoFactorizationError` 失败返回；未调用 MKL 故句柄不受污染，无需释放 pt。
+        """
+        with self._get_lock():
+            if self._pt_dirty and not assume_failure:
+                self._run_symbolic_analysis()
+            a_c = np.ascontiguousarray(a, dtype=np.float64)
+            self._a = a_c
+            self._a_owned = a_c is not a
+            self._last_aat_operand = aat_operand
+            self._last_damping = float(damping)
+            self._has_nonuniform_damping = False
+            if self._diag_idx is not None:
+                if self._diag_idx.size > 0:
+                    base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
+                    if self._last_damping != 0.0:
+                        base_d -= self._last_damping
+                    self._base_diag = base_d
+                else:
+                    self._base_diag = np.empty(0, dtype=np.float64)
             else:
-                self._base_diag = np.empty(0, dtype=np.float64)
-        else:
-            self._base_diag = None
-        self._cholmod_materialized = None
-        err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=a_c)
-        if err != 0:
-            self._release_dirty_pt()
-            raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
-        self._factorized = True
+                self._base_diag = None
+            self._cholmod_materialized = None
+            if assume_failure:
+                self._factorized = False
+                raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization skipped: predicted not positive definite")
+            err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=a_c)
+            if err != 0:
+                self._release_dirty_pt()
+                raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
+            self._factorized = True
 
     def can_update_damping_inplace(self) -> bool:
         """判断当前因子是否支持直接原位更新对角阻尼项而跳过 A·A^T 重算。"""
-        return (not self._closed) and (self._a is not None) and (self._diag_idx is not None)
+        with self._get_lock():
+            return (not self._closed) and (self._a is not None) and (self._diag_idx is not None)
 
-    def update_damping_and_factorize(self, new_damping: float, *, aat_operand=None) -> None:
-        """在同一 A_csc 矩阵下基于缓存无阻尼对角元原位更新阻尼并重新执行 phase=22 分解。"""
-        if not self.can_update_damping_inplace():
-            raise RuntimeError("MKLPardisoFactor cannot update damping in place")
-        beta = float(new_damping)
-        if beta != self._last_damping and self._diag_idx.size > 0:
-            if not self._a_owned:
-                self._a = self._a.copy()
-                self._a_owned = True
-            if self._base_diag is not None and self._base_diag.size == self._diag_idx.size:
-                self._a[self._diag_idx] = self._base_diag + beta
-            else:
-                self._a[self._diag_idx] += (beta - self._last_damping)
-        self._last_damping = beta
-        if aat_operand is not None:
-            self._last_aat_operand = aat_operand
-        self._cholmod_materialized = None
-        if self._pt_dirty:
-            self._run_symbolic_analysis()
-        err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)
-        if err != 0:
-            self._release_dirty_pt()
-            raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
-        self._factorized = True
+    def update_damping_and_factorize(self, new_damping: float, *, aat_operand=None, assume_failure: bool = False) -> None:
+        """在同一 A_csc 矩阵下基于缓存无阻尼对角元原位更新阻尼并重新执行 phase=22 分解（``assume_failure`` 语义同 ``factorize_inplace``）。"""
+        with self._get_lock():
+            if not self.can_update_damping_inplace():
+                raise RuntimeError("MKLPardisoFactor cannot update damping in place")
+            beta = float(new_damping)
+            if (self._has_nonuniform_damping or beta != self._last_damping) and self._diag_idx.size > 0:
+                if not self._a_owned:
+                    self._a = self._a.copy()
+                    self._a_owned = True
+                if self._base_diag is not None and self._base_diag.size == self._diag_idx.size:
+                    self._a[self._diag_idx] = self._base_diag + beta
+                else:
+                    self._a[self._diag_idx] += (beta - self._last_damping)
+            self._last_damping = beta
+            self._has_nonuniform_damping = False
+            if aat_operand is not None:
+                self._last_aat_operand = aat_operand
+            self._cholmod_materialized = None
+            if assume_failure:
+                self._factorized = False
+                raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization skipped: predicted not positive definite")
+            if self._pt_dirty:
+                self._run_symbolic_analysis()
+            err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)
+            if err != 0:
+                self._release_dirty_pt()
+                raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
+            self._factorized = True
 
     def update_diagonal_damping_and_factorize(
         self,
@@ -921,139 +1256,153 @@ class MKLPardisoFactor:
         aat_operand=None,
     ) -> None:
         """在同一 A_csc 矩阵下原位施加非均匀对角阻尼 ``diag(d_i)`` 并执行 phase=22 分解。"""
-        if not self.can_update_damping_inplace():
-            raise RuntimeError("MKLPardisoFactor cannot update diagonal damping in place")
-        d_vec = np.asarray(diag_damping, dtype=np.float64).ravel()
-        if d_vec.size != self._diag_idx.size:
-            raise ValueError(f"Expected diag_damping size {self._diag_idx.size}, got {d_vec.size}")
-        if self._diag_idx.size > 0:
-            if not self._a_owned:
-                self._a = self._a.copy()
-                self._a_owned = True
-            base_d = self._base_diag
-            if base_d is None or base_d.size != self._diag_idx.size:
-                base_d = self.unregularized_diagonal()
-            self._a[self._diag_idx] = base_d + d_vec
-        # 标记 _last_damping 为 NaN 表示当前处于非均匀对角阻尼状态，后续任何标量阻尼更新都将从 _base_diag 精确重写
-        self._last_damping = float("nan")
-        if aat_operand is not None:
-            self._last_aat_operand = aat_operand
-        self._cholmod_materialized = None
-        if self._pt_dirty:
-            self._run_symbolic_analysis()
-        err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)
-        if err != 0:
-            self._release_dirty_pt()
-            raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
-        self._factorized = True
+        with self._get_lock():
+            if not self.can_update_damping_inplace():
+                raise RuntimeError("MKLPardisoFactor cannot update diagonal damping in place")
+            d_vec = np.asarray(diag_damping, dtype=np.float64).ravel()
+            if d_vec.size != self._diag_idx.size:
+                raise ValueError(f"Expected diag_damping size {self._diag_idx.size}, got {d_vec.size}")
+            if self._diag_idx.size > 0:
+                if not self._a_owned:
+                    self._a = self._a.copy()
+                    self._a_owned = True
+                base_d = self._base_diag
+                if base_d is None or base_d.size != self._diag_idx.size:
+                    base_d = self.unregularized_diagonal()
+                self._a[self._diag_idx] = base_d + d_vec
+            # 标记非均匀对角阻尼状态（严禁用 NaN 复写 _last_damping 污染回退分支）
+            self._has_nonuniform_damping = True
+            self._last_damping = 0.0
+            if aat_operand is not None:
+                self._last_aat_operand = aat_operand
+            self._cholmod_materialized = None
+            if self._pt_dirty:
+                self._run_symbolic_analysis()
+            err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)
+            if err != 0:
+                self._release_dirty_pt()
+                raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
+            self._factorized = True
 
     def unregularized_diagonal(self) -> Optional[np.ndarray]:
         """O(n) 返回无阻尼正规方程对角元 diag(A·A^T)，避免稀疏矩阵逐元平方求和与反复加减漂移。"""
-        if self._base_diag is not None:
-            return self._base_diag.copy()
-        if self._a is None or self._diag_idx is None:
-            return None
-        if self._diag_idx.size == 0:
-            return np.empty(0, dtype=np.float64)
-        diag = self._a[self._diag_idx].astype(np.float64, copy=True)
-        if self._last_damping != 0.0:
-            diag -= self._last_damping
-        return diag
+        with self._get_lock():
+            if self._base_diag is not None:
+                return self._base_diag.copy()
+            if self._has_nonuniform_damping or self._a is None or self._diag_idx is None:
+                return None
+            if self._diag_idx.size == 0:
+                return np.empty(0, dtype=np.float64)
+            diag = self._a[self._diag_idx].astype(np.float64, copy=True)
+            if np.isfinite(self._last_damping) and self._last_damping != 0.0:
+                diag -= self._last_damping
+            return diag
 
     def cholesky_AAt_inplace(self, A_csc, beta: float = 0.0) -> None:
         """兼容 CHOLMOD ``factor.cholesky_AAt_inplace(A, beta=...)`` 协议，供冻结因子终轮原位刷新复用。"""
-        prev_pattern = self._upper_pattern
-        ia, ja, a, new_pattern = build_upper_csr_from_aat(
-            A_csc,
-            damping=float(beta),
-            cached_pattern=prev_pattern,
-        )
-        same_struct = (
-            (new_pattern is prev_pattern)
-            or (
-                ia.shape == self._ia.shape
-                and ja.shape == self._ja.shape
-                and np.array_equal(ia, self._ia)
-                and np.array_equal(ja, self._ja)
+        with self._get_lock():
+            new_n = int(A_csc.shape[0])
+            if new_n <= 0:
+                raise ValueError("MKLPardisoFactor requires positive matrix dimension")
+            prev_pattern = self._upper_pattern
+            ia, ja, a, new_pattern = build_upper_csr_from_aat(
+                A_csc,
+                damping=float(beta),
+                cached_pattern=prev_pattern,
             )
-        )
-        if not same_struct:
-            # 稀疏结构变化时原位重建 PARDISO 符号分析上下文
-            if not self._closed and not self._pt_dirty:
-                try:
-                    self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
-                except Exception:
-                    pass
-            self._n = int(A_csc.shape[0])
-            self._ia = np.ascontiguousarray(ia, dtype=np.int32)
-            self._ja = np.ascontiguousarray(ja, dtype=np.int32)
+            same_struct = (
+                (new_pattern is prev_pattern)
+                or (
+                    ia.shape == self._ia.shape
+                    and ja.shape == self._ja.shape
+                    and np.array_equal(ia, self._ia)
+                    and np.array_equal(ja, self._ja)
+                )
+            )
+            if not same_struct:
+                # 稀疏结构变化时原位重建 PARDISO 符号分析上下文并清空旧数值缓存
+                if not self._closed and not self._pt_dirty:
+                    try:
+                        self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
+                    except Exception:
+                        pass
+                self._n = new_n
+                self._ia = np.ascontiguousarray(ia, dtype=np.int32)
+                self._ja = np.ascontiguousarray(ja, dtype=np.int32)
+                self._upper_pattern = new_pattern
+                self._perm = np.zeros(self._n, dtype=np.int32)
+                self._perm_valid = False
+                self._n_c = ctypes.c_int32(self._n)
+                self._a = None
+                self._base_diag = None
+                self._factorized = False
+                self._closed = False
+                self._has_nonuniform_damping = False
+                self._cholmod_symbolic_factor = None
+                self._cholmod_symbolic_ordering = None
+                self._cholmod_materialized = None
+                self._refresh_diag_index()
+                self._run_symbolic_analysis()
             self._upper_pattern = new_pattern
-            self._perm = np.zeros(self._n, dtype=np.int32)
-            self._n_c = ctypes.c_int32(self._n)
-            self._closed = False
-            self._cholmod_symbolic_factor = None
-            self._cholmod_symbolic_ordering = None
-            self._cholmod_materialized = None
-            self._refresh_diag_index()
-            self._run_symbolic_analysis()
-        self._upper_pattern = new_pattern
-        self.factorize_inplace(a, aat_operand=A_csc, damping=float(beta))
+            self.factorize_inplace(a, aat_operand=A_csc, damping=float(beta))
 
     def solve(self, rhs: np.ndarray) -> np.ndarray:
         """执行多线程稀疏前代+回代（``phase=33``），支持 1D ``(n,)`` 或 2D ``(n, k)`` 右端。"""
-        if not self._factorized:
-            raise RuntimeError("MKLPardisoFactor is not factorized")
-        rhs_arr = np.asarray(rhs, dtype=np.float64)
-        if rhs_arr.ndim == 1:
-            if rhs_arr.shape[0] != self._n:
-                raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
-            b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
-            x_c = np.empty(self._n, dtype=np.float64)
-            err = self._call_pardiso(33, 1, b_c, x_c)
-            if err != 0:
-                raise RuntimeError(f"MKL PARDISO solve failed with error={err}")
-            return x_c
-        if rhs_arr.ndim == 2:
-            if rhs_arr.shape[0] != self._n:
-                raise ValueError(f"Expected rhs rows {self._n}, got {rhs_arr.shape[0]}")
-            k = int(rhs_arr.shape[1])
-            if k == 0:
-                return np.empty((self._n, 0), dtype=np.float64)
-            b_f = np.asfortranarray(rhs_arr, dtype=np.float64)
-            x_f = np.empty((self._n, k), dtype=np.float64, order="F")
-            err = self._call_pardiso(33, k, b_f, x_f)
-            if err != 0:
-                raise RuntimeError(f"MKL PARDISO multi-rhs solve failed with error={err}")
-            return x_f
-        raise ValueError(f"Unsupported rhs ndim={rhs_arr.ndim}")
+        with self._get_lock():
+            if not self._factorized:
+                raise RuntimeError("MKLPardisoFactor is not factorized")
+            rhs_arr = np.asarray(rhs, dtype=np.float64)
+            if rhs_arr.ndim == 1:
+                if rhs_arr.shape[0] != self._n:
+                    raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
+                b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
+                x_c = np.empty(self._n, dtype=np.float64)
+                err = self._call_pardiso(33, 1, b_c, x_c)
+                if err != 0:
+                    raise RuntimeError(f"MKL PARDISO solve failed with error={err}")
+                return x_c
+            if rhs_arr.ndim == 2:
+                if rhs_arr.shape[0] != self._n:
+                    raise ValueError(f"Expected rhs rows {self._n}, got {rhs_arr.shape[0]}")
+                k = int(rhs_arr.shape[1])
+                if k == 0:
+                    return np.empty((self._n, 0), dtype=np.float64)
+                b_f = np.asfortranarray(rhs_arr, dtype=np.float64)
+                x_f = np.empty((self._n, k), dtype=np.float64, order="F")
+                err = self._call_pardiso(33, k, b_f, x_f)
+                if err != 0:
+                    raise RuntimeError(f"MKL PARDISO multi-rhs solve failed with error={err}")
+                return x_f
+            raise ValueError(f"Unsupported rhs ndim={rhs_arr.ndim}")
 
     def solve_L_unpermuted(self, rhs: np.ndarray) -> np.ndarray:
         """执行多线程半边前代（``phase=331``：求解 ``L y = P b``），供 ``||y||_2^2 = b^T G^-1 b`` 快速杠杆计算。"""
-        if not self._factorized:
-            raise RuntimeError("MKLPardisoFactor is not factorized")
-        rhs_arr = np.asarray(rhs, dtype=np.float64)
-        if rhs_arr.ndim == 1:
-            if rhs_arr.shape[0] != self._n:
-                raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
-            b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
-            y_c = np.empty(self._n, dtype=np.float64)
-            err = self._call_pardiso(331, 1, b_c, y_c)
-            if err != 0:
-                raise RuntimeError(f"MKL PARDISO phase=331 failed with error={err}")
-            return y_c
-        if rhs_arr.ndim == 2:
-            if rhs_arr.shape[0] != self._n:
-                raise ValueError(f"Expected rhs rows {self._n}, got {rhs_arr.shape[0]}")
-            k = int(rhs_arr.shape[1])
-            if k == 0:
-                return np.empty((self._n, 0), dtype=np.float64)
-            b_f = np.asfortranarray(rhs_arr, dtype=np.float64)
-            y_f = np.empty((self._n, k), dtype=np.float64, order="F")
-            err = self._call_pardiso(331, k, b_f, y_f)
-            if err != 0:
-                raise RuntimeError(f"MKL PARDISO phase=331 multi-rhs failed with error={err}")
-            return y_f
-        raise ValueError(f"Unsupported rhs ndim={rhs_arr.ndim}")
+        with self._get_lock():
+            if not self._factorized:
+                raise RuntimeError("MKLPardisoFactor is not factorized")
+            rhs_arr = np.asarray(rhs, dtype=np.float64)
+            if rhs_arr.ndim == 1:
+                if rhs_arr.shape[0] != self._n:
+                    raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
+                b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
+                y_c = np.empty(self._n, dtype=np.float64)
+                err = self._call_pardiso(331, 1, b_c, y_c)
+                if err != 0:
+                    raise RuntimeError(f"MKL PARDISO phase=331 failed with error={err}")
+                return y_c
+            if rhs_arr.ndim == 2:
+                if rhs_arr.shape[0] != self._n:
+                    raise ValueError(f"Expected rhs rows {self._n}, got {rhs_arr.shape[0]}")
+                k = int(rhs_arr.shape[1])
+                if k == 0:
+                    return np.empty((self._n, 0), dtype=np.float64)
+                b_f = np.asfortranarray(rhs_arr, dtype=np.float64)
+                y_f = np.empty((self._n, k), dtype=np.float64, order="F")
+                err = self._call_pardiso(331, k, b_f, y_f)
+                if err != 0:
+                    raise RuntimeError(f"MKL PARDISO phase=331 multi-rhs failed with error={err}")
+                return y_f
+            raise ValueError(f"Unsupported rhs ndim={rhs_arr.ndim}")
 
     def __call__(self, rhs: np.ndarray) -> np.ndarray:
         return self.solve(rhs)
@@ -1075,11 +1424,8 @@ class MKLPardisoFactor:
                     (self._a, self._ja.astype(np.intp, copy=False), self._ia.astype(np.intp, copy=False)),
                     shape=(self._n, self._n),
                 )
-                # 对称化：G = Gu + Gu.T - diag(Gu)
-                diag_v = Gu.diagonal()
-                G_full = (Gu + Gu.T).tocsc()
-                if diag_v.size:
-                    G_full.setdiag(diag_v)
+                # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
+                G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
                 if CHOLMOD_ANALYZE is not None:
                     fac = self._cholmod_symbolic_factor
                     if fac is None or self._cholmod_symbolic_ordering != ordering_method:
@@ -1110,21 +1456,24 @@ class MKLPardisoFactor:
         return None
 
     def close(self) -> None:
-        if not self._closed:
-            if not self._pt_dirty:
-                try:
-                    self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
-                except Exception:
-                    pass
-            self._closed = True
-            self._pt_dirty = False
-            self._factorized = False
-            self._base_diag = None
-            self._cholmod_materialized = None
-            self._cholmod_symbolic_factor = None
-            self._cholmod_symbolic_ordering = None
+        with self._get_lock():
+            if not self._closed:
+                if not self._pt_dirty:
+                    try:
+                        self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
+                    except Exception:
+                        pass
+                self._closed = True
+                self._pt_dirty = False
+                self._factorized = False
+                self._base_diag = None
+                self._cholmod_materialized = None
+                self._cholmod_symbolic_factor = None
+                self._cholmod_symbolic_ordering = None
 
     def __del__(self) -> None:
+        if sys.is_finalizing():
+            return
         try:
             self.close()
         except Exception:

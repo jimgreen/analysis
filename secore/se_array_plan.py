@@ -128,7 +128,7 @@ def _slice_cached_rows_by_device_type_code(
             source = np.asarray(source_rows, dtype=np.int64)
             if source.size == 0:
                 continue
-            source = source[source <= max_row]
+            source = source[(source >= 0) & (source <= max_row)]
             if source.size == 0:
                 continue
             positions = row_to_pos[source]
@@ -445,7 +445,8 @@ def build_active_measurement_view(
         measurements.table = table
     except AttributeError:
         pass
-    active_mask = np.asarray(table.valid, dtype=bool) & (np.asarray(table.weight, dtype=np.float64) > 0.0)
+    w_arr = np.asarray(table.weight, dtype=np.float64)
+    active_mask = np.asarray(table.valid, dtype=bool) & np.isfinite(w_arr) & (w_arr > 0.0)
     all_active = bool(active_mask.size == len(measurements) and np.all(active_mask))
     if all_active:
         source_rows = np.arange(active_mask.size, dtype=np.int64)
@@ -521,7 +522,8 @@ def append_active_measurement_view(
         if (base_source_rows is not None and np.asarray(base_source_rows).size == int(view.table.idx.size))
         else np.asarray(view.source_rows, dtype=np.int64)
     )
-    active_mask = np.asarray(additions_table.valid, dtype=bool) & (np.asarray(additions_table.weight, dtype=np.float64) > 0.0)
+    w_add = np.asarray(additions_table.weight, dtype=np.float64)
+    active_mask = np.asarray(additions_table.valid, dtype=bool) & np.isfinite(w_add) & (w_add > 0.0)
     active_rows_in_additions = np.flatnonzero(active_mask)
     source_table = concat_measurement_tables(view.source_table, additions_table)
     if active_rows_in_additions.size == 0:

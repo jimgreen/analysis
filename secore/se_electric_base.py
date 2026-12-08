@@ -7,31 +7,44 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import time
+import warnings
 
 import numpy as np
 
 from model.meas_model import (
+    DEVICE_TYPE_CODES,
     DEVICE_TYPE_NAMES,
     MEAS_STATUS_PSEUDO,
     MEAS_TYPE_NAMES,
+    MEAS_TYPE_V,
     BadDataItem,
     EstimateResult,
+    Measurement,
     MeasurementList,
     MeasurementTable,
     MeasurementTableView,
     ObservabilityResult,
     measurement_from_table_row,
     measurement_table_bad_data_protected_mask,
+    measurement_table_from_measurements,
     measurement_table_status_code,
+    normalize_pseudo_measurement_arrays,
     populate_bad_data_device_names,
 )
-from secore.se_array_plan import measurement_table_take
+from secore.se_array_plan import (
+    MeasurementPlanTable,
+    concat_measurement_tables,
+    measurement_table_take,
+    rows_by_device_type_code,
+)
 from secore.se_math import (
     LowerNormalEquationCscPlan,
+    new_bdr_scale_memory,
     cholmod_lower_csc_available,
     full_normal_equation_from_lower,
+    is_aat_normal_solver_available,
     is_sparse_matrix,
     observability_weak_direction,
 )
@@ -41,6 +54,11 @@ from secore.se_result import (
     build_seresult_summary_from_table,
     normalize_seresult_result_mode,
 )
+from secore.state_metadata import StateMeta, state_labels_from_metadata
+
+_AAT_NORMAL_SOLVER_MIN_STATE = 16
+_ACTIVE_DEVICE_KEY_POS_BITS = 40
+_ACTIVE_MEASUREMENT_KEY_MEAS_BITS = 16
 
 
 def print_observability(result: ObservabilityResult, *, weak_limit: Optional[int] = None) -> None:
@@ -129,6 +147,418 @@ class BaseElectricStateEstimator:
     """AC / DC / Hybrid 电侧状态估计器公共生命周期基类。"""
 
     _bdr_enable_scale_memory: bool = True
+    _estimator_label: str = "Electric SE"
+
+    def _state_meta_arrays_ref(self) -> Dict[str, np.ndarray]:
+        arrays = getattr(self, "_state_meta_arrays", None)
+        if arrays is None:
+            arrays = self._build_state_meta_arrays()
+            self._state_meta_arrays = arrays
+        return arrays
+
+    def _build_state_meta(self) -> List[StateMeta]:
+        arrays = self._state_meta_arrays_ref()
+        row_count = int(np.asarray(arrays["kind"], dtype=object).size)
+        state_meta = [None] * row_count
+        for idx in range(row_count):
+            state_meta[idx] = StateMeta(
+                str(arrays["side"][idx]),
+                str(arrays["kind"][idx]),
+                str(arrays["device_type"][idx]),
+                str(arrays["device_name"][idx]),
+                terminal=str(arrays["terminal"][idx]),
+                component=str(arrays["component"][idx]),
+                legacy_label=str(arrays["legacy_label"][idx]),
+                device_pos=int(arrays["device_pos"][idx]),
+                device_type_code=int(arrays["device_type_code"][idx]),
+                meas_type_code=int(arrays["meas_type_code"][idx]),
+            )
+        return state_meta
+
+    @property
+    def state_meta(self) -> List[StateMeta]:
+        cache = getattr(self, "_state_meta_cache", None)
+        if cache is None:
+            cache = self._build_state_meta()
+            self._state_meta_cache = cache
+        return cache
+
+    @state_meta.setter
+    def state_meta(self, value) -> None:
+        self._state_meta_cache = value
+        self._state_labels_cache = None
+
+    @property
+    def state_labels(self) -> List[str]:
+        cache = getattr(self, "_state_labels_cache", None)
+        if cache is None:
+            meta_cache = getattr(self, "_state_meta_cache", None)
+            if meta_cache is None:
+                labels = [str(label) for label in np.asarray(self._state_meta_arrays_ref()["legacy_label"], dtype=object)]
+                cache = labels if all(labels) else state_labels_from_metadata(self.state_meta)
+            else:
+                labels = [meta.legacy_label for meta in meta_cache]
+                cache = labels if all(labels) else state_labels_from_metadata(meta_cache)
+            self._state_labels_cache = cache
+        return cache
+
+    @state_labels.setter
+    def state_labels(self, value) -> None:
+        self._state_labels_cache = value
+
+    def _warn_missing_required_active_measurements(self, context: str) -> None:
+        warnings.warn(
+            f"{self._estimator_label} requires initialized active_measurements during {context}; "
+            "implicit rebuild from self.measurements is disabled.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    def _active_measurement_table_ref(self) -> MeasurementTable:
+        table = getattr(self, "active_measurement_table", None)
+        if table is None:
+            active = getattr(self, "active_measurements", None)
+            table = getattr(active, "table", None)
+        if table is None:
+            self._warn_missing_required_active_measurements("active measurement table access")
+            raise RuntimeError(f"{self._estimator_label} requires active_measurement_table for active array execution")
+        return table
+
+    def _active_measurement_count(self) -> int:
+        return int(self._active_measurement_table_ref().idx.size)
+
+    def _measurement_count(self, measurements_or_plan_tables=None) -> int:
+        if measurements_or_plan_tables is None:
+            return self._active_measurement_count()
+        if isinstance(measurements_or_plan_tables, (dict, MeasurementPlanTable)):
+            return int(self._common_measurement_plan_table(measurements_or_plan_tables).row.size)
+        return len(measurements_or_plan_tables)
+
+    def _active_measurement_plan_table(self, plan_name: str) -> MeasurementPlanTable:
+        return self._active_measurement_plan_tables_ref()[plan_name]
+
+    def _active_measurement_plan_tables_ref(self) -> Dict[str, MeasurementPlanTable]:
+        plan_tables = getattr(self, "_active_measurement_plan_tables_cache", None)
+        if plan_tables is None:
+            plan_tables = self._active_measurement_plan_tables(self._active_measurement_table_ref())
+            self._active_measurement_plan_tables_cache = plan_tables
+        return plan_tables
+
+    def _measurement_plan_tables_are_active(self, plan_tables: Dict[str, MeasurementPlanTable]) -> bool:
+        return plan_tables is getattr(self, "_active_measurement_plan_tables_cache", None)
+
+    @classmethod
+    def _common_measurement_plan_table(cls, plan_tables) -> MeasurementPlanTable:
+        if isinstance(plan_tables, MeasurementPlanTable):
+            return plan_tables
+        if not isinstance(plan_tables, dict) or not plan_tables:
+            raise TypeError(f"{cls._estimator_label} measurement runtime requires MeasurementPlanTable objects")
+        table = plan_tables.get("simple")
+        if table is not None:
+            return table
+        return next(iter(plan_tables.values()))
+
+    def _measurement_plan_tables_for(self, measurements_or_plan_tables=None) -> Dict[str, MeasurementPlanTable]:
+        if isinstance(measurements_or_plan_tables, dict):
+            return measurements_or_plan_tables
+        if isinstance(measurements_or_plan_tables, MeasurementPlanTable):
+            return {"simple": measurements_or_plan_tables}
+        if measurements_or_plan_tables is None:
+            return self._active_measurement_plan_tables_ref()
+        if measurements_or_plan_tables is getattr(self, "active_measurements", None):
+            # 委托/子估计器常被上层直接传入与自身共享的 active_measurements 对象，
+            # 复用已缓存的活跃量测计划，避免每次求值/雅可比都重建全部向量化计划
+            return self._active_measurement_plan_tables_ref()
+        measurements = self._normalize_measurements(measurements_or_plan_tables)
+        if measurements is None:
+            return self._active_measurement_plan_tables_ref()
+        table = self._measurement_table_for_indexed_plan(measurements)
+        return self._active_measurement_plan_tables(table)
+
+    def _slice_measurement_plan_tables(
+        self,
+        plan_tables: Dict[str, MeasurementPlanTable],
+        keep_rows: np.ndarray,
+    ) -> Dict[str, MeasurementPlanTable]:
+        """按保留行索引一次性切片量测计划表（供零权重掩码坏数据剔除收尾使用）。"""
+        base_plan = self._common_measurement_plan_table(plan_tables)
+        keep_idx = np.asarray(keep_rows, dtype=np.int64)
+        shrunk_table = measurement_table_take(base_plan.table, keep_idx)
+        row = np.arange(keep_idx.size, dtype=np.int64)
+        shrunk: Dict[str, MeasurementPlanTable] = {}
+        for name, plan in plan_tables.items():
+            shrunk[name] = MeasurementPlanTable(
+                table=shrunk_table,
+                row=row,
+                device_type_code=np.asarray(plan.device_type_code, dtype=np.int16)[keep_idx],
+                meas_kind=np.asarray(plan.meas_kind, dtype=np.int16)[keep_idx],
+                device_pos=np.asarray(plan.device_pos, dtype=np.int64)[keep_idx],
+                handled=np.asarray(plan.handled, dtype=bool)[keep_idx],
+            )
+        return shrunk
+
+    def _observability_cache_allowed(self) -> bool:
+        return "jacobian_sparse" not in getattr(self, "__dict__", {})
+
+    def _aat_normal_solver_enabled(self) -> bool:
+        if not is_aat_normal_solver_available():
+            return False
+        if self.matrix_dump_dir is not None:
+            return False
+        if int(getattr(self, "n_state", 0)) < _AAT_NORMAL_SOLVER_MIN_STATE:
+            return False
+        return bool(
+            getattr(self, "_array_only_runtime", False)
+            or getattr(self, "_array_only_estimate_result", False)
+        )
+
+    def _observability_matrix_cache_for(
+        self,
+        result: Optional[ObservabilityResult],
+        measurements: Sequence[Measurement],
+        x: np.ndarray,
+    ):
+        cache = getattr(self, "_observability_matrix_cache", None)
+        if cache is None or cache.get("result") is not result:
+            return None
+        if cache.get("measurements") is not measurements:
+            return None
+        cached_x = cache.get("x")
+        x_array = np.asarray(x, dtype=np.float64)
+        if cached_x is None or cached_x.shape != x_array.shape or not np.array_equal(cached_x, x_array):
+            return None
+        return cache
+
+    def _restore_active_lower_normal_plan_from_observability_cache(
+        self,
+        result: Optional[ObservabilityResult],
+    ) -> None:
+        cache = getattr(self, "_observability_matrix_cache", None)
+        if cache is None or cache.get("result") is not result:
+            return
+        lower_normal_plan = cache.get("lower_normal_plan")
+        if lower_normal_plan is not None:
+            self._active_lower_normal_plan = lower_normal_plan
+
+    @staticmethod
+    def _uniform_weight(weight: np.ndarray) -> Optional[float]:
+        if weight.size == 0:
+            return None
+        first_weight = float(weight[0])
+        return first_weight if bool(np.all(weight == first_weight)) else None
+
+    def _measurement_residual(
+        self,
+        z: np.ndarray,
+        z_est: np.ndarray,
+        measurements: Sequence[Measurement],
+        *,
+        out: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        if out is None:
+            return np.subtract(z, z_est, dtype=np.float64)
+        np.subtract(z, z_est, out=out)
+        return out
+
+    @staticmethod
+    def _weighted_objective(weight: np.ndarray, residual: np.ndarray) -> float:
+        return 0.5 * float(np.einsum("i,i,i->", weight, residual, residual, optimize=False))
+
+    def jacobian(self, x: np.ndarray, measurements: Optional[Sequence[Measurement]] = None) -> np.ndarray:
+        sparse_h = self.jacobian_sparse(x, measurements)
+        return sparse_h.toarray() if is_sparse_matrix(sparse_h) else np.asarray(sparse_h, dtype=np.float64)
+
+    @staticmethod
+    def _measurement_key_array_from_cache(measurement_keys) -> np.ndarray:
+        if isinstance(measurement_keys, np.ndarray):
+            keys = np.asarray(measurement_keys, dtype=np.int64).reshape(-1)
+        elif isinstance(measurement_keys, _PackedMeasurementKeyCache):
+            return measurement_keys._key_array()
+        elif not measurement_keys:
+            return np.empty(0, dtype=np.int64)
+        else:
+            keys = np.fromiter(
+                (int(key) for key in measurement_keys),
+                dtype=np.int64,
+                count=len(measurement_keys),
+            )
+        return keys.astype(np.int64, copy=False)
+
+    def _set_active_key_caches(self, measurement_keys: set) -> None:
+        key_array = self._measurement_key_array_from_cache(measurement_keys)
+        key_set = measurement_keys if isinstance(measurement_keys, set) else set(key_array.astype(object, copy=False))
+        self._set_active_key_caches_from_array(key_array, key_set)
+
+    def _set_active_key_caches_from_array(self, key_array: np.ndarray, key_set: Optional[set] = None) -> None:
+        key_array = np.asarray(key_array, dtype=np.int64).reshape(-1)
+        if key_set is None:
+            key_set = _PackedMeasurementKeyCache(self)
+        self._active_measurement_keys = key_set
+        self._active_measurement_code_pos_cache = key_set
+        self._active_measurement_key_array_cache = key_array
+        self._active_measurement_key_sorted_array_cache = None
+        self._active_measurement_key_set_cache = None
+
+    def _append_active_measurement_key_array_cache(self, measurement_keys) -> None:
+        key_array = np.asarray(measurement_keys, dtype=np.int64).reshape(-1)
+        if key_array.size == 0:
+            return
+        key_array = key_array.astype(np.int64, copy=False)
+        current = getattr(self, "_active_measurement_key_array_cache", None)
+        if current is None or np.asarray(current).size == 0:
+            self._active_measurement_key_array_cache = key_array.copy()
+        else:
+            self._active_measurement_key_array_cache = np.concatenate(
+                (np.asarray(current, dtype=np.int64), key_array)
+            )
+        self._active_measurement_key_sorted_array_cache = None
+        self._active_measurement_key_set_cache = None
+        seen_cache_ids = set()
+        for attr in ("_active_measurement_keys", "_active_measurement_code_pos_cache"):
+            cache = getattr(self, attr, None)
+            cache_id = id(cache)
+            if cache is None or cache_id in seen_cache_ids:
+                continue
+            seen_cache_ids.add(cache_id)
+            if isinstance(cache, _PackedMeasurementKeyCache):
+                cache._update_materialized(key_array)
+            elif isinstance(cache, set):
+                cache.update(key_array.astype(object, copy=False))
+
+    @staticmethod
+    def _active_measurement_key(device_type_code: int, device_pos: int, meas_type_code: int) -> int:
+        if int(device_pos) < 0:
+            return -1
+        return (
+            (int(device_type_code) << (_ACTIVE_DEVICE_KEY_POS_BITS + _ACTIVE_MEASUREMENT_KEY_MEAS_BITS))
+            | (int(device_pos) << _ACTIVE_MEASUREMENT_KEY_MEAS_BITS)
+            | int(meas_type_code)
+        )
+
+    @staticmethod
+    def _active_measurement_key_array(
+        device_type_code: np.ndarray,
+        device_pos: np.ndarray,
+        meas_type_code: np.ndarray,
+    ) -> np.ndarray:
+        type_values = np.asarray(device_type_code, dtype=np.int64)
+        pos_values = np.asarray(device_pos, dtype=np.int64)
+        meas_values = np.asarray(meas_type_code, dtype=np.int64)
+        return (
+            (type_values << (_ACTIVE_DEVICE_KEY_POS_BITS + _ACTIVE_MEASUREMENT_KEY_MEAS_BITS))
+            | (pos_values << _ACTIVE_MEASUREMENT_KEY_MEAS_BITS)
+            | meas_values
+        )
+
+    @staticmethod
+    def _active_measurement_key_array_for_type(
+        device_type_code: int,
+        device_pos: np.ndarray,
+        meas_type_code: int,
+    ) -> np.ndarray:
+        pos_values = np.asarray(device_pos, dtype=np.int64)
+        return (
+            (np.int64(int(device_type_code)) << (_ACTIVE_DEVICE_KEY_POS_BITS + _ACTIVE_MEASUREMENT_KEY_MEAS_BITS))
+            | (pos_values << _ACTIVE_MEASUREMENT_KEY_MEAS_BITS)
+            | np.int64(int(meas_type_code))
+        )
+
+    @classmethod
+    def _active_key_array_from_arrays(
+        cls,
+        device_type_code: np.ndarray,
+        device_pos: np.ndarray,
+        meas_type_code: np.ndarray,
+        active_mask: np.ndarray,
+    ) -> np.ndarray:
+        active_values = np.asarray(active_mask, dtype=bool)
+        pos_all = np.asarray(device_pos, dtype=np.int64)
+        if active_values.size == pos_all.size and active_values.size and bool(np.all(active_values)):
+            valid_pos = pos_all >= 0
+            if bool(np.all(valid_pos)):
+                return cls._active_measurement_key_array(
+                    device_type_code,
+                    pos_all,
+                    meas_type_code,
+                ).astype(np.int64, copy=False)
+        rows = np.flatnonzero(active_values).astype(np.int64, copy=False)
+        if rows.size == 0:
+            return np.empty(0, dtype=np.int64)
+        pos_values = pos_all[rows]
+        valid_pos = pos_values >= 0
+        if not np.any(valid_pos):
+            return np.empty(0, dtype=np.int64)
+        return cls._active_measurement_key_array(
+            np.asarray(device_type_code, dtype=np.int16)[rows][valid_pos],
+            pos_values[valid_pos],
+            np.asarray(meas_type_code, dtype=np.int16)[rows][valid_pos],
+        ).astype(np.int64, copy=False)
+
+    def _active_measurement_key_array_ref(self) -> np.ndarray:
+        """Return active measurement keys as an int64 array for vectorized membership checks."""
+        code_cache = getattr(self, "_active_measurement_code_pos_cache", None)
+        if code_cache is not None and code_cache is not getattr(self, "_active_measurement_keys", None):
+            key_array = self._measurement_key_array_from_cache(code_cache)
+            self._active_measurement_key_array_cache = key_array
+            self._active_measurement_key_sorted_array_cache = None
+            self._active_measurement_key_set_cache = None
+            return key_array
+        key_array = getattr(self, "_active_measurement_key_array_cache", None)
+        if key_array is not None:
+            return np.asarray(key_array, dtype=np.int64)
+        keys = self._active_measurement_keys_ref()
+        key_array = self._measurement_key_array_from_cache(keys)
+        self._active_measurement_key_array_cache = key_array
+        self._active_measurement_key_sorted_array_cache = None
+        self._active_measurement_key_set_cache = None
+        return key_array
+
+    def _active_measurement_key_sorted_array_ref(self) -> np.ndarray:
+        """Return active measurement keys sorted once for repeated vector membership probes."""
+        key_array = self._active_measurement_key_array_ref()
+        sorted_cache = getattr(self, "_active_measurement_key_sorted_array_cache", None)
+        if (
+            isinstance(sorted_cache, tuple)
+            and len(sorted_cache) == 2
+            and sorted_cache[0] is key_array
+        ):
+            return sorted_cache[1]
+        keys = np.asarray(key_array, dtype=np.int64).reshape(-1)
+        sorted_keys = np.sort(keys) if keys.size else np.empty(0, dtype=np.int64)
+        self._active_measurement_key_sorted_array_cache = (key_array, sorted_keys)
+        return sorted_keys
+
+    def _active_measurement_key_set_ref(self) -> set:
+        """Return active measurement keys as a Python set for O(1) single-key membership probes."""
+        key_array = self._active_measurement_key_array_ref()
+        cached = getattr(self, "_active_measurement_key_set_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is key_array:
+            return cached[1]
+        keys = np.asarray(key_array, dtype=np.int64).reshape(-1)
+        key_set = set(keys.tolist())
+        self._active_measurement_key_set_cache = (key_array, key_set)
+        return key_set
+
+    def _active_measurement_key_membership(self, keys: np.ndarray) -> np.ndarray:
+        """Vectorized membership against packed active measurement keys without np.isin uniquing."""
+        probe = np.asarray(keys, dtype=np.int64).reshape(-1)
+        if probe.size == 0:
+            return np.zeros(0, dtype=bool)
+        sorted_keys = self._active_measurement_key_sorted_array_ref()
+        if sorted_keys.size == 0:
+            return np.zeros(probe.size, dtype=bool)
+        pos = np.searchsorted(sorted_keys, probe)
+        in_range = pos < sorted_keys.size
+        out = np.zeros(probe.size, dtype=bool)
+        if np.any(in_range):
+            idx = np.flatnonzero(in_range)
+            out[idx] = sorted_keys[pos[idx].astype(np.intp, copy=False)] == probe[idx]
+        return out
+
+    def _next_measurement_idx(self) -> int:
+        if not hasattr(self, "_max_measurement_idx"):
+            self._refresh_measurement_summary_cache()
+        return int(self._max_measurement_idx) + 1
 
     def _record_profile_time(self, name: str, elapsed: float) -> None:
         if self.profile_enabled:
@@ -404,7 +834,7 @@ class BaseElectricStateEstimator:
         prev_upd = getattr(self, "_bdr_update_scale_memory", False)
         acc = [0, 0]
         self._bdr_iter_accum = acc
-        self._bdr_bucket_scale_memory = {}
+        self._bdr_bucket_scale_memory = new_bdr_scale_memory()
         self._bdr_update_scale_memory = bool(self._bdr_enable_scale_memory)
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(
@@ -422,8 +852,14 @@ class BaseElectricStateEstimator:
             self._bdr_bucket_scale_memory = prev_mem
             self._bdr_update_scale_memory = prev_upd
 
-    def _bad_data_protected_mask(self, table: MeasurementTable) -> np.ndarray:
+    def _bad_data_protected_mask(
+        self,
+        table: MeasurementTable,
+        *,
+        is_multi_energy: bool = False,
+    ) -> np.ndarray:
         """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
+        del is_multi_energy
         prot = measurement_table_bad_data_protected_mask(table)
         max_raw = int(getattr(self, "_raw_input_max_idx", 0))
         idx_arr = np.asarray(table.idx, dtype=np.int64)
@@ -557,8 +993,9 @@ class BaseElectricStateEstimator:
             cached_bad = getattr(self, "_last_bad_data_cache", None)
             if (
                 isinstance(cached_bad, tuple)
-                and len(cached_bad) == 4
+                and len(cached_bad) >= 4
                 and cached_bad[0] == id(result)
+                and (len(cached_bad) < 5 or cached_bad[4] is result)
                 and float(cached_bad[1]) == float(threshold)
             ):
                 bad_items, normalized = list(cached_bad[2]), cached_bad[3]
@@ -571,6 +1008,475 @@ class BaseElectricStateEstimator:
             threshold=threshold,
             result_mode=mode,
         )
+
+    def _effective_voltage_min(self) -> float:
+        """统一有效电压盒下界（取 voltage_floor 与 voltage_min 的较大者，防止活跃集、KKT 与 ALM 口径分裂）。"""
+        v_floor = float(getattr(self, "voltage_floor", 0.0) or 0.0)
+        v_min = float(getattr(self, "voltage_min", v_floor) or v_floor)
+        return max(v_floor, v_min)
+
+    def _invalidate_estimate_factor_caches(self) -> None:
+        """清空估计器挂接的 CHOLMOD/线性因子与杠杆缓存（用于热启动原地覆盖 result 后防止复用脏因子）。"""
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_leverage_cache = None
+
+    _node_id_lookup_attr_pair: Tuple[str, str] = ("_node_idx_lookup_ids", "_node_idx_lookup_pos")
+    _rank_restoring_node_device_type: int = -1
+    _rank_restoring_ignored_meas_type: Optional[int] = None
+
+    def _real_voltage_observed_solver_pos_mask(self) -> np.ndarray:
+        """返回被真实电压量测直接或经零阻抗连通分量覆盖的求解器节点位置掩码（AC / DC 共享）。"""
+        observed_pos_mask = getattr(self, "_real_voltage_observation_pos_mask_cache", None)
+        n_nodes = int(getattr(self, "n_nodes", 0))
+        cache_key = (
+            id(observed_pos_mask),
+            n_nodes,
+            id(getattr(self, "zero_tie_component_by_pos", None)),
+            id(getattr(self, "zero_tie_component_offsets", None)),
+        )
+        cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == cache_key:
+            return cache[1]
+        if isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == n_nodes:
+            covered_voltage_pos = np.asarray(observed_pos_mask, dtype=bool).copy()
+        else:
+            observed_voltage = self._real_voltage_observation_nodes()
+            covered_voltage_pos = np.zeros(n_nodes, dtype=bool)
+            if observed_voltage:
+                observed_node_idx = np.fromiter(
+                    (int(node_idx) for node_idx in observed_voltage.keys()),
+                    dtype=np.int64,
+                    count=len(observed_voltage),
+                )
+                ids_attr, pos_attr = self._node_id_lookup_attr_pair
+                lookup_ids = np.asarray(getattr(self, ids_attr, ()), dtype=np.int64)
+                lookup_pos = np.asarray(getattr(self, pos_attr, ()), dtype=np.int64)
+                if lookup_ids.size and lookup_pos.size:
+                    pos = np.searchsorted(lookup_ids, observed_node_idx)
+                    in_range = pos < lookup_ids.size
+                    if np.any(in_range):
+                        idx = np.flatnonzero(in_range)
+                        matched = lookup_ids[pos[idx].astype(np.intp, copy=False)] == observed_node_idx[idx]
+                        if np.any(matched):
+                            solver_pos = lookup_pos[pos[idx[matched]].astype(np.intp, copy=False)]
+                            valid_solver = (solver_pos >= 0) & (solver_pos < covered_voltage_pos.size)
+                            if np.any(valid_solver):
+                                covered_voltage_pos[solver_pos[valid_solver].astype(np.intp, copy=False)] = True
+        if not np.any(covered_voltage_pos):
+            self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
+            return covered_voltage_pos
+        component_by_pos = getattr(self, "zero_tie_component_by_pos", None)
+        component_offsets = getattr(self, "zero_tie_component_offsets", None)
+        if component_by_pos is not None and component_offsets is not None and covered_voltage_pos.size:
+            component_by_pos = np.asarray(component_by_pos, dtype=np.int64)
+            component_count = max(0, int(np.asarray(component_offsets, dtype=np.int64).size) - 1)
+            valid_component = (
+                component_count > 0
+                and component_by_pos.size == covered_voltage_pos.size
+                and np.all((component_by_pos >= 0) & (component_by_pos < component_count))
+            )
+            if valid_component:
+                component_observed = np.zeros(component_count, dtype=bool)
+                observed_pos = np.flatnonzero(covered_voltage_pos).astype(np.int64, copy=False)
+                if observed_pos.size:
+                    component_observed[component_by_pos[observed_pos.astype(np.intp, copy=False)].astype(np.intp, copy=False)] = True
+                    covered_voltage_pos = component_observed[component_by_pos.astype(np.intp, copy=False)]
+        self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
+        return covered_voltage_pos
+
+    def _rank_restoring_candidate_measurements(self) -> MeasurementTableView:
+        """从无效真实设备量测中构造低权重补秩候选伪量测（排除节点电压与忽略相角，AC / DC 共享）。"""
+        table = getattr(self.measurements, "table", None)
+        if table is None or int(table.idx.size) != len(self.measurements):
+            table = measurement_table_from_measurements(self.measurements, device_type_codes=DEVICE_TYPE_CODES)
+        device_type_code = np.asarray(table.device_type_code, dtype=np.int16)
+        ensure_mt = getattr(self, "_ensure_table_meas_type_codes", None)
+        if callable(ensure_mt):
+            meas_type_code = ensure_mt(table)
+        else:
+            meas_type_code = getattr(table, "meas_type_code", None)
+            if meas_type_code is None or np.asarray(meas_type_code).size != int(table.idx.size):
+                warnings.warn(
+                    f"{self._estimator_label} rank-restoring candidates require meas_type_code; string fallback is disabled.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                meas_type_code = np.zeros(int(table.idx.size), dtype=np.int16)
+                table.meas_type_code = meas_type_code
+            else:
+                meas_type_code = np.asarray(meas_type_code, dtype=np.int16)
+
+        def _empty_view() -> MeasurementTableView:
+            empty_tbl = self._pseudo_measurement_table((), (), (), (), (), self.pseudo_measurement_weight_pq)
+            return MeasurementTableView(empty_tbl, normalized=True)
+
+        device_pos = getattr(table, "device_pos", None)
+        if device_pos is None or np.asarray(device_pos).size != int(table.idx.size):
+            warnings.warn(
+                f"{self._estimator_label} rank-restoring candidates require measurement device_pos; "
+                "name-based index rebuild is disabled.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return _empty_view()
+        device_pos = np.asarray(device_pos, dtype=np.int64)
+        existing_key_array = self._active_measurement_key_array_ref()
+        next_idx = self._next_measurement_idx()
+        invalid_rows = np.flatnonzero(
+            (~np.asarray(table.valid, dtype=bool))
+            & (np.asarray(table.weight, dtype=np.float64) > 0.0)
+        )
+        if invalid_rows.size == 0:
+            return _empty_view()
+        available, scale, _from_pos, _to_pos = self._measurement_scale_for_codes(
+            device_type_code[invalid_rows],
+            device_pos[invalid_rows],
+            meas_type_code[invalid_rows],
+        )
+        candidate_mask = (device_pos[invalid_rows] >= 0) & np.asarray(available, dtype=bool)
+        if self._rank_restoring_ignored_meas_type is not None:
+            candidate_mask &= meas_type_code[invalid_rows] != int(self._rank_restoring_ignored_meas_type)
+        if self._rank_restoring_node_device_type >= 0:
+            candidate_mask &= ~(
+                (device_type_code[invalid_rows] == int(self._rank_restoring_node_device_type))
+                & (meas_type_code[invalid_rows] == MEAS_TYPE_V)
+            )
+        candidate_rows = invalid_rows[candidate_mask]
+        if candidate_rows.size == 0:
+            return _empty_view()
+        keys = self._active_measurement_key_array(
+            device_type_code[candidate_rows].astype(np.int64, copy=False),
+            device_pos[candidate_rows].astype(np.int64, copy=False),
+            meas_type_code[candidate_rows].astype(np.int64, copy=False),
+        )
+        keep = np.ones(candidate_rows.size, dtype=bool)
+        if existing_key_array.size:
+            keep &= ~self._active_measurement_key_membership(keys)
+        if keys.size:
+            _unique_keys, first_pos = np.unique(keys, return_index=True)
+            first_mask = np.zeros(keys.size, dtype=bool)
+            first_mask[first_pos.astype(np.intp, copy=False)] = True
+            keep &= first_mask
+        rows = candidate_rows[keep].astype(np.int64, copy=False)
+        if rows.size == 0:
+            return _empty_view()
+        scale_rows = scale[candidate_mask][keep]
+        values = np.divide(
+            np.asarray(table.value, dtype=np.float64)[rows],
+            scale_rows,
+            out=np.zeros(rows.size, dtype=np.float64),
+            where=np.abs(scale_rows) > 1e-12,
+        )
+        empty_obj = np.asarray([], dtype=object)
+        candidate_table = self._pseudo_measurement_table(
+            empty_obj,
+            empty_obj,
+            empty_obj,
+            empty_obj,
+            values,
+            self.pseudo_measurement_weight_pq,
+            idx_start=next_idx,
+            device_type_codes=device_type_code[rows],
+            meas_type_codes=meas_type_code[rows],
+            device_positions=device_pos[rows],
+        )
+        return MeasurementTableView(candidate_table, normalized=True)
+
+    # ------------------------------------------------------------------
+    # 伪量测表构造与追加（AC / DC 公共实现，差异通过类属性与钩子方法表达）
+    # ------------------------------------------------------------------
+    #: 伪量测表是否显式填充 device_name_id=-1 及缺省 device_pos=-1（DC 为 True，AC 保留 None 语义）
+    _pseudo_table_fill_device_ids: bool = True
+    #: 禁止生成伪量测的量测类型码及其报错信息（AC 禁止相角伪量测）
+    _pseudo_forbidden_meas_type_codes: Tuple[int, ...] = ()
+    _pseudo_forbidden_meas_type_message: str = "pseudo measurement meas_type_code is prohibited"
+
+    def _measurement_table_snapshot(self) -> MeasurementTable:
+        """返回当前全量量测对应的 MeasurementTable（子类按自身量测容器实现）。"""
+        raise NotImplementedError
+
+    def _pseudo_append_base_table(self) -> Optional[MeasurementTable]:
+        """返回追加伪量测时作为基底的量测表；返回 None 表示跳过追加。"""
+        return self._measurement_table_snapshot()
+
+    def _after_pseudo_table_append(self) -> None:
+        """伪量测追加完成后的缓存失效钩子（默认无操作）。"""
+
+    def _pseudo_measurement_table(
+        self,
+        names: Sequence[str],
+        device_types: Sequence[str],
+        device_names: Sequence[str],
+        meas_types: Sequence[str],
+        values: Sequence[float],
+        weight: float,
+        *,
+        idx_start: int = 0,
+        device_type_codes: Optional[Sequence[int]] = None,
+        meas_type_codes: Optional[Sequence[int]] = None,
+        device_positions: Optional[Sequence[int]] = None,
+    ) -> MeasurementTable:
+        """由类型码数组构造伪量测 MeasurementTable（严禁字符串回退）。"""
+        fill_ids = bool(self._pseudo_table_fill_device_ids)
+        row_count = max(
+            len(values),
+            len(names),
+            0 if device_type_codes is None else len(device_type_codes),
+            0 if meas_type_codes is None else len(meas_type_codes),
+            0 if device_positions is None else len(device_positions),
+        )
+        if row_count == 0:
+            empty_i64 = np.asarray([], dtype=np.int64)
+            empty_obj = np.asarray([], dtype=object)
+            empty_f = np.asarray([], dtype=np.float64)
+            empty_b = np.asarray([], dtype=bool)
+            empty_i16 = np.asarray([], dtype=np.int16)
+            extra = {"device_name_id": empty_i64} if fill_ids else {}
+            return MeasurementTable(
+                idx=empty_i64,
+                name=empty_obj,
+                device_type=empty_obj,
+                device_name=empty_obj,
+                meas_type=empty_obj,
+                weight=empty_f,
+                valid=empty_b,
+                value=empty_f,
+                device_type_code=empty_i16,
+                angle_mask=empty_b,
+                status_code=empty_i16,
+                rows_by_device_type_code={},
+                meas_type_code=empty_i16,
+                device_pos=empty_i64,
+                **extra,
+            )
+
+        def object_array_or_empty(values_array, field_name: str) -> np.ndarray:
+            array = np.asarray(values_array, dtype=object)
+            if array.size == row_count:
+                return array
+            if array.size == 0:
+                return np.asarray([], dtype=object)
+            raise ValueError(f"pseudo measurement {field_name} array size does not match row count")
+
+        name_array = object_array_or_empty(names, "name")
+        device_type_array = object_array_or_empty(device_types, "device_type")
+        device_name_array = object_array_or_empty(device_names, "device_name")
+        meas_type_array = object_array_or_empty(meas_types, "meas_type")
+        if device_type_codes is None:
+            raise ValueError("pseudo measurement device_type_code array is required; string fallback is disabled")
+        device_type_code = np.asarray(device_type_codes, dtype=np.int16)
+        if device_type_code.size != row_count:
+            raise ValueError("pseudo measurement device_type_code array size does not match row count")
+        if meas_type_codes is None:
+            raise ValueError("pseudo measurement meas_type_code array is required; string fallback is disabled")
+        meas_type_code = np.asarray(meas_type_codes, dtype=np.int16)
+        if meas_type_code.size != row_count:
+            raise ValueError("pseudo measurement meas_type_code array size does not match row count")
+        if self._pseudo_forbidden_meas_type_codes and np.any(
+            np.isin(meas_type_code, np.asarray(self._pseudo_forbidden_meas_type_codes, dtype=np.int16))
+        ):
+            raise ValueError(self._pseudo_forbidden_meas_type_message)
+        if device_positions is None:
+            device_pos = np.full(row_count, -1, dtype=np.int64) if fill_ids else None
+        else:
+            device_pos = np.asarray(device_positions, dtype=np.int64)
+            if device_pos.size != row_count:
+                raise ValueError("pseudo measurement device_pos array size does not match row count")
+        explicit_weight_array = not np.isscalar(weight)
+        weight_array = (
+            np.full(row_count, float(weight), dtype=np.float64)
+            if not explicit_weight_array
+            else np.asarray(weight, dtype=np.float64)
+        )
+        if weight_array.size != row_count:
+            raise ValueError("pseudo measurement weight array size does not match row count")
+        value_array, weight_array = normalize_pseudo_measurement_arrays(
+            meas_type_code,
+            np.asarray(values, dtype=np.float64),
+            weight_array,
+            weight_v=self.pseudo_measurement_weight_v,
+            weight_pq=self.pseudo_measurement_weight_pq,
+            preserve_explicit_pq_weight=explicit_weight_array,
+            preserve_valid_v_prior=True,
+        )
+        extra = {"device_name_id": np.full(row_count, -1, dtype=np.int64)} if fill_ids else {}
+        return MeasurementTable(
+            idx=np.arange(int(idx_start), int(idx_start) + row_count, dtype=np.int64),
+            name=name_array,
+            device_type=device_type_array,
+            device_name=device_name_array,
+            meas_type=meas_type_array,
+            weight=weight_array,
+            valid=np.ones(row_count, dtype=bool),
+            value=value_array,
+            device_type_code=device_type_code,
+            angle_mask=np.zeros(row_count, dtype=bool),
+            status_code=np.full(row_count, MEAS_STATUS_PSEUDO, dtype=np.int16),
+            rows_by_device_type_code={
+                int(code): np.flatnonzero(device_type_code == code).astype(np.int64, copy=False)
+                for code in np.unique(device_type_code)
+            },
+            meas_type_code=meas_type_code,
+            device_pos=device_pos,
+            **extra,
+        )
+
+    def _append_pseudo_measurement_rows(
+        self,
+        next_idx: int,
+        names: Sequence[str],
+        device_types: Sequence[str],
+        device_names: Sequence[str],
+        meas_types: Sequence[str],
+        values: Sequence[float],
+        *,
+        weights=None,
+        record_summary: bool = True,
+        device_type_codes: Optional[Sequence[int]] = None,
+        meas_type_codes: Optional[Sequence[int]] = None,
+        device_positions: Optional[Sequence[int]] = None,
+    ) -> int:
+        """构造并追加一批伪量测行，返回下一个可用量测序号。"""
+        row_count = max(
+            len(values),
+            len(names),
+            0 if device_type_codes is None else len(device_type_codes),
+            0 if meas_type_codes is None else len(meas_type_codes),
+            0 if device_positions is None else len(device_positions),
+        )
+        if row_count == 0:
+            return int(next_idx)
+        appended_table = self._pseudo_measurement_table(
+            names,
+            device_types,
+            device_names,
+            meas_types,
+            values,
+            self.pseudo_measurement_weight_pq if weights is None else weights,
+            idx_start=int(next_idx),
+            device_type_codes=device_type_codes,
+            meas_type_codes=meas_type_codes,
+            device_positions=device_positions,
+        )
+        self._append_pseudo_measurement_table(appended_table, record_summary=record_summary)
+        return int(next_idx) + row_count
+
+    def _append_pseudo_measurement_table(
+        self,
+        appended_table: MeasurementTable,
+        *,
+        record_summary: bool = True,
+    ) -> MeasurementTable:
+        """将伪量测表拼接到全量量测之后并同步设备分组、device_pos 与活跃量测键缓存，返回拼接前的基底表。"""
+        row_count = int(appended_table.idx.size)
+        if row_count == 0:
+            return self._measurement_table_snapshot()
+        base_table = self._pseudo_append_base_table()
+        if base_table is None:
+            return self._measurement_table_snapshot()
+        base_count = int(base_table.idx.size)
+        total_count = base_count + row_count
+        base_device_pos = getattr(base_table, "device_pos", None)
+        if base_device_pos is not None:
+            base_device_pos = np.asarray(base_device_pos, dtype=np.int64)
+        appended_device_pos = getattr(appended_table, "device_pos", None)
+        if appended_device_pos is not None:
+            appended_device_pos = np.asarray(appended_device_pos, dtype=np.int64)
+        combined_table = concat_measurement_tables(base_table, appended_table)
+        rows_by_code = {
+            int(code): np.asarray(rows, dtype=np.int64).copy()
+            for code, rows in rows_by_device_type_code(base_table).items()
+        }
+        for code, rows in rows_by_device_type_code(appended_table).items():
+            tail_rows = np.asarray(rows, dtype=np.int64) + base_count
+            if int(code) in rows_by_code:
+                rows_by_code[int(code)] = np.concatenate((rows_by_code[int(code)], tail_rows))
+            else:
+                rows_by_code[int(code)] = tail_rows
+        combined_table.rows_by_device_type_code = rows_by_code
+        combined_device_pos = getattr(combined_table, "device_pos", None)
+        if combined_device_pos is None or np.asarray(combined_device_pos).size != total_count:
+            combined_device_pos = np.empty(total_count, dtype=np.int64)
+            combined_device_pos.fill(-1)
+            if base_device_pos is not None and base_device_pos.size == base_count:
+                combined_device_pos[:base_count] = base_device_pos
+            if appended_device_pos is not None and appended_device_pos.size == row_count:
+                combined_device_pos[base_count:total_count] = appended_device_pos
+        else:
+            combined_device_pos = np.asarray(combined_device_pos, dtype=np.int64)
+        combined_table.device_pos = combined_device_pos
+        invalid_device_pos_count = 0
+        if base_count and (base_device_pos is None or base_device_pos.size != base_count):
+            invalid_device_pos_count += base_count
+        if appended_device_pos is None or appended_device_pos.size != row_count:
+            invalid_device_pos_count += row_count
+        else:
+            invalid_device_pos_count += int(np.count_nonzero(appended_device_pos < 0))
+        if invalid_device_pos_count:
+            warnings.warn(
+                (
+                    f"{self._estimator_label} pseudo measurement append found "
+                    f"{invalid_device_pos_count} rows without valid device_pos; "
+                    "name-based device lookup is disabled."
+                ),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        self.measurements = self._measurement_sequence_from_table(
+            combined_table,
+            normalized=getattr(self.measurements, "normalized", False),
+        )
+        self.measurement_table = combined_table
+        self._max_measurement_idx = max(
+            int(getattr(self, "_max_measurement_idx", 0) or 0),
+            int(np.max(appended_table.idx)),
+        )
+        self._after_pseudo_table_append()
+        if record_summary:
+            tail_type = np.asarray(appended_table.device_type_code, dtype=np.int16)
+            tail_meas = np.asarray(appended_table.meas_type_code, dtype=np.int16)
+            tail_pos = (
+                appended_device_pos
+                if appended_device_pos is not None and appended_device_pos.size == row_count
+                else np.full(row_count, -1, dtype=np.int64)
+            )
+            valid_tail = tail_pos >= 0
+            if np.any(valid_tail):
+                measurement_keys = self._active_measurement_key_array(
+                    tail_type[valid_tail].astype(np.int64, copy=False),
+                    tail_pos[valid_tail].astype(np.int64, copy=False),
+                    tail_meas[valid_tail].astype(np.int64, copy=False),
+                )
+                self._append_active_measurement_key_array_cache(measurement_keys)
+        return base_table
+
+    def _add_structural_rank_restoring_pseudo_measurements(self, max_add: int) -> int:
+        """仅追加能提升结构可观测性的无效真实量测候选（作为低权伪量测）。"""
+        candidates = self._rank_restoring_candidate_measurements()
+        selected_indices = self._rank_restoring_candidate_indices(candidates, max_add)
+        if selected_indices.size == 0:
+            return 0
+        next_idx = self._next_measurement_idx()
+        base_table_before = self._measurement_table_snapshot()
+        measurement_count_before = int(base_table_before.idx.size)
+        candidate_table = getattr(candidates, "table", None)
+        if candidate_table is None:
+            return 0
+        selected_rows = np.asarray(selected_indices, dtype=np.int64)
+        selected_table = measurement_table_take(candidate_table, selected_rows)
+        selected_count = int(selected_table.idx.size)
+        selected_table.idx = np.arange(next_idx, next_idx + selected_count, dtype=np.int64)
+        self._append_pseudo_measurement_table(selected_table)
+        refreshed = self._incremental_update_active_measurement_indexes(
+            MeasurementTableView(selected_table, normalized=True),
+            source_row_start=measurement_count_before,
+            master_table=base_table_before,
+        )
+        if not refreshed:
+            self._refresh_active_measurement_indexes()
+        return selected_count
 
     def run(
         self,

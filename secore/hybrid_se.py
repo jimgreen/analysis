@@ -661,12 +661,14 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                 )
         attach_multi_energy_context(self.network, self.multi_energy)
         if rows_kind in ("ac", "dc"):
-            base = self.network.ppc["base"]
-            self.network.p_base = float(base["p_base"])
-            self.network.u_scale = float(base["u_scale"])
-            self.network.p_scale = float(base["p_scale"])
-            self.network.i_scale = float(base["i_scale"])
-            self.network.p_base_kW = float(base["p_base_kW"])
+            net_ppc = getattr(self.network, "ppc", None)
+            base = net_ppc.get("base") if isinstance(net_ppc, dict) else None
+            if isinstance(base, dict):
+                self.network.p_base = float(base["p_base"])
+                self.network.u_scale = float(base["u_scale"])
+                self.network.p_scale = float(base["p_scale"])
+                self.network.i_scale = float(base["i_scale"])
+                self.network.p_base_kW = float(base["p_base_kW"])
         self._record_profile_time("init.load_network", time.perf_counter() - stage_start)
         self.p_base = float(getattr(self.network, "p_base", 1.0))
         self.p_base_kW = float(getattr(self.network, "p_base_kW", self.p_base))
@@ -696,6 +698,8 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             self._ac_sub_estimator = None
             self._dc_sub_estimator = None
             self._delegate_estimator = None
+            if not hasattr(self, "dcac_converters"):
+                self.dcac_converters = ()
             self._prepared = not self._prepare_defer_finalize
             self._defer_prepare_finalize_pending = self._prepare_defer_finalize
             self._record_profile_time("init.total", time.perf_counter() - profile_start)
@@ -757,6 +761,7 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                 measurements_already_normalized=measurements_already_normalized,
             )
             self._adopt_delegate(delegate, side)
+            self._build_device_maps(install_views=False)
             self.meas_ppc = getattr(delegate, 'meas_ppc', self.meas_ppc)
             self._prepared = True
         elif not self._fluid_only:
@@ -833,7 +838,7 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         return self
 
     def _prepare_uncoupled_direct_delegate(self, side: str, profile_start: float) -> "HybridStateEstimator":
-        if not hasattr(self, "measurements") or getattr(self, "meas_ppc", None) is None:
+        if not hasattr(self, "measurements") or self.measurements is None:
             stage_start = time.perf_counter()
             self.meas_ppc, self.measurements = self._prepare_measurement_source()
             self._record_profile_time("init.load_measurements", time.perf_counter() - stage_start)
@@ -1023,14 +1028,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _print_bad_data(bad_items, normalized, bad_threshold)
     if estimator.fluid_estimators:
         print("Fluid state estimation:")
+        fluid_errs = getattr(estimator, "fluid_se_errors", {}) or {}
         for name, fluid_estimator in estimator.fluid_estimators.items():
-            fluid_result = fluid_estimator.result
+            fluid_result = getattr(fluid_estimator, "result", None)
+            if fluid_result is None:
+                err_msg = fluid_errs.get(name, "no result")
+                print(f"  {name}: error={err_msg}")
+                continue
+            obs_f = getattr(fluid_result, "observability", None)
+            obs_str = (
+                f"observable={obs_f.observable}, rank={obs_f.rank}/{obs_f.state_count}"
+                if obs_f is not None
+                else "observable=N/A"
+            )
             print(
                 f"  {name}: converged={fluid_result.converged}, "
-                f"observable={fluid_result.observability.observable}, "
-                f"rank={fluid_result.observability.rank}/{fluid_result.observability.state_count}, "
+                f"{obs_str}, "
                 f"iterations={fluid_result.iterations}, residual={fluid_result.residual_inf:.6e}, "
-                f"bad_data={len(fluid_estimator.bad_data)}"
+                f"bad_data={len(getattr(fluid_estimator, 'bad_data', ()) or ())}"
             )
     if estimator.multi_energy_result.couplings:
         print("Multi-energy couplings:")

@@ -200,7 +200,7 @@ def solve_aat_with_lm_guard(
         auto_scale=auto_scale,
         constraint_col_mask=eff_cm,
     )
-    solved_ok = bool(dx.size == 0 or np.all(np.isfinite(dx)))
+    solved_ok = bool(int(dx.size) == int(n_state) and (n_state == 0 or np.all(np.isfinite(dx))))
     undamped_spd_failed = False
     used_lm_guard = False
     if cur_damp == 0.0:
@@ -233,7 +233,7 @@ def solve_aat_with_lm_guard(
                     auto_scale=auto_scale,
                     constraint_col_mask=eff_cm,
                 )
-                if dx_lm.size == dx.size and np.all(np.isfinite(dx_lm)):
+                if int(dx_lm.size) == int(n_state) and np.all(np.isfinite(dx_lm)):
                     dx = dx_lm
                     cur_damp = float(beta_try)
                     solved_ok = True
@@ -355,8 +355,10 @@ def solve_pdas_box_step(
         return dx, cur_pin, used_pin, True
 
     # Step 2：批量吸收新越界节点 + 精确 Schur 补消元协调自由节点守恒流形
-    lo_target = float(v_min) + float(bound_eps)
-    hi_target = float(v_max) - float(bound_eps)
+    half_span = max(0.0, 0.5 * (float(v_max) - float(v_min)))
+    eff_eps = min(float(bound_eps), 0.25 * half_span) if half_span > 0.0 else 0.0
+    lo_target = float(v_min) + eff_eps
+    hi_target = float(v_max) - eff_eps
     dx_b = np.zeros(n_state, dtype=np.float64)
     pin_mask = np.zeros(n_state, dtype=bool)
     if cur_pin.size > 0:
@@ -652,7 +654,14 @@ def finalize_electric_estimate_result(
     else:
         if factor_deferred and wb_solver is not None:
             cached_factor = wb_solver
-        elif final_diagnostics and final_quantities_current and aat_solver is not None and gain is None:
+        elif (
+            final_diagnostics
+            and final_quantities_current
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and aat_solver is not None
+            and gain is None
+        ):
             cached_factor = aat_solver.last_cholmod_factor
         else:
             cached_factor = None

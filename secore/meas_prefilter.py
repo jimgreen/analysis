@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterable, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -312,9 +312,10 @@ def check_device_bounds_violation(
             if np.any(degenerate):
                 span = np.where(degenerate, np.maximum(np.abs(lo_b), np.abs(hi_b)), span)
             margin = (k - 1.0) * span
-            lo_eff = lo_b - margin
+            # 对非负物理量下界（lo == 0 且 hi > 0），仅放宽上界而保持下界不侵入大幅负区
+            lo_eff = np.where((lo_b >= 0.0) & (lo_b <= 1e-12) & (hi_b > 0.0), -1e-9, lo_b - margin)
             hi_eff = hi_b + margin
-            bad_b = non_placeholder & ((val_b < lo_eff) | (val_b > hi_eff))
+            bad_b = non_placeholder & ((~np.isfinite(val_b)) | (val_b < lo_eff) | (val_b > hi_eff))
             if np.any(bad_b):
                 violated[np.flatnonzero(both)[bad_b]] = True
 
@@ -325,18 +326,19 @@ def check_device_bounds_violation(
         hi_eff = np.where(hi_o > 0.0, k * hi_o, hi_o + (k - 1.0) * np.abs(hi_o))
         if symmetric_upper:
             pos_hi = hi_o > 0.0
-            bad_o = np.where(pos_hi, (val_o < -k * hi_o) | (val_o > hi_eff), val_o > hi_eff)
+            bad_o = (~np.isfinite(val_o)) | np.where(pos_hi, (val_o < -k * hi_o) | (val_o > hi_eff), val_o > hi_eff)
         else:
-            bad_o = val_o > hi_eff
+            bad_o = (~np.isfinite(val_o)) | (val_o > hi_eff)
         if np.any(bad_o):
             violated[np.flatnonzero(only_hi)[bad_o]] = True
 
-    only_lo = has_lo & (~has_hi) & (np.abs(lo) > 1e-12)
+    only_lo = has_lo & (~has_hi)
     if np.any(only_lo):
         lo_o = lo[only_lo]
         val_o = vals[only_lo]
-        lo_eff = np.where(lo_o < 0.0, k * lo_o, lo_o / k)
-        bad_o = val_o < lo_eff
+        is_zero_nonneg = (lo_o >= 0.0) & (lo_o <= 1e-12)
+        lo_eff = np.where(is_zero_nonneg, -1e-9, np.where(lo_o < 0.0, k * lo_o, lo_o / k))
+        bad_o = (~np.isfinite(val_o)) | (val_o < lo_eff)
         if np.any(bad_o):
             violated[np.flatnonzero(only_lo)[bad_o]] = True
 
@@ -527,8 +529,10 @@ def prefilter_electric_measurements(
         return invalidated, reasons
 
     scope = np.ones(n_rows, dtype=bool) if row_subset_mask is None else np.asarray(row_subset_mask, dtype=bool)
-    dt_code = np.asarray(getattr(table, "device_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
-    mt_code = np.asarray(getattr(table, "meas_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
+    raw_dt = getattr(table, "device_type_code", None)
+    dt_code = np.zeros(n_rows, dtype=np.int16) if raw_dt is None else np.asarray(raw_dt, dtype=np.int16)
+    raw_mt = getattr(table, "meas_type_code", None)
+    mt_code = np.zeros(n_rows, dtype=np.int16) if raw_mt is None else np.asarray(raw_mt, dtype=np.int16)
     raw_val_arr = value if raw_values is None else np.asarray(raw_values, dtype=np.float64)
 
     # 0. 硬规则：交流电力系统所有相角量测一律不参与状态估计（始终生效，不受预过滤开关控制）
@@ -801,8 +805,12 @@ def apply_electric_cross_measurement_prefilter(
     n_rows = int(table.idx.size)
     if n_rows == 0 or not np.any(processable):
         return 0, 0
-    dt_code = np.asarray(table.device_type_code, dtype=np.int16)
-    mt_code = np.asarray(table.meas_type_code, dtype=np.int16)
+    raw_dt_c = getattr(table, "device_type_code", None)
+    raw_mt_c = getattr(table, "meas_type_code", None)
+    if raw_dt_c is None or raw_mt_c is None:
+        return 0, 0
+    dt_code = np.asarray(raw_dt_c, dtype=np.int16)
+    mt_code = np.asarray(raw_mt_c, dtype=np.int16)
     value = np.asarray(table.value, dtype=np.float64)
     weight = np.asarray(table.weight, dtype=np.float64)
     valid = table.valid
@@ -1170,9 +1178,20 @@ def apply_fluid_cross_measurement_prefilter(
                     elif err_r > err_s:
                         bad_rows.append(r_r)
                 else:
-                    # 无全网中位数区分（如单节点双测点）时仅当单边明显落出常规供热温区才剔除该边，严禁无条件双杀致失观
-                    s_oob = (t_s < 10.0) or (t_s > 220.0)
-                    r_oob = (t_r < 0.0) or (t_r > 180.0)
+                    # 无全网中位数区分（如单节点双测点）时优先依据参数配置的物理温区判断，兼容摄氏度与开尔文单位
+                    t_cfg_lo = _opt_finite_limit(params, "prefilter_temperature_min")
+                    t_cfg_hi = _opt_finite_limit(params, "prefilter_temperature_max")
+                    if t_cfg_lo is None and t_cfg_hi is None:
+                        # 未显式配置温限时自动识别温标：若两测点均处于典型开尔文热网温区 (> 220K) 则按开尔文界限校验
+                        if max(t_s, t_r) > 220.0 and min(t_s, t_r) > 200.0:
+                            lo_lim, hi_lim = 273.15, 500.0
+                        else:
+                            lo_lim, hi_lim = 0.0, 220.0
+                    else:
+                        lo_lim = float(t_cfg_lo) if t_cfg_lo is not None else -np.inf
+                        hi_lim = float(t_cfg_hi) if t_cfg_hi is not None else np.inf
+                    s_oob = (t_s < lo_lim) or (t_s > hi_lim)
+                    r_oob = (t_r < lo_lim) or (t_r > hi_lim)
                     if s_oob and not r_oob:
                         bad_rows.append(r_s)
                     elif r_oob and not s_oob:
@@ -1268,22 +1287,42 @@ def prefilter_multi_energy_coupling_measurements(
         )
         s_c = (s1 * eta) if ctrl_is_t1 else s2
         s_d = s2 if ctrl_is_t1 else (s1 * eta)
-        # 多表按中位数聚合并优先比对设定值定位离群端
-        p_c = float(np.median(np.abs(z_vec[c_rows]))) * s_c
-        p_d = float(np.median(np.abs(z_vec[d_rows]))) * s_d
+        # 多表按中位数聚合并优先比对设定值定位离群端（保留符号检出异号冲突，且多表冗余时仅删偏离参考值的异常表）
+        zc_vals = z_vec[c_rows]
+        zd_vals = z_vec[d_rows]
+        p_c = float(np.median(np.abs(zc_vals))) * s_c
+        p_d = float(np.median(np.abs(zd_vals))) * s_d
         p_hi = max(p_c, p_d)
         p_lo = min(p_c, p_d)
         if p_hi <= 1.0e-2:
             continue
-        if p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr):
-            sp = getattr(plan, "controlled_setpoint", None)
-            if sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6:
-                p_ref = abs(float(sp)) * s_c
-                drop_targets = c_rows if abs(p_c - p_ref) >= abs(p_d - p_ref) else d_rows
+        sp = getattr(plan, "controlled_setpoint", None)
+        has_sp = sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6
+        sign_conflict = False
+        if has_sp and p_lo > 1.0e-2:
+            med_c_signed = float(np.median(zc_vals))
+            if med_c_signed * float(sp) < 0.0 and abs(med_c_signed) * s_c > 0.1 * abs(float(sp)) * s_c:
+                sign_conflict = True
+        if sign_conflict and has_sp:
+            sp_f = float(sp)
+            for r_bad in c_rows:
+                if float(z_vec[r_bad]) * sp_f < 0.0:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+        elif p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr) and has_sp:
+            p_ref = abs(float(sp)) * s_c
+            if abs(p_c - p_ref) >= abs(p_d - p_ref):
+                target_rows, target_scale = c_rows, s_c
             else:
-                drop_targets = c_rows if p_c >= p_d else d_rows
-            for r_bad in drop_targets:
-                _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                target_rows, target_scale = d_rows, s_d
+            dropped_any = False
+            for r_bad in target_rows:
+                v_i = abs(float(z_vec[r_bad])) * target_scale
+                if max(v_i, p_ref) / max(min(v_i, p_ref), 1.0e-6) > float(ratio_thr) * 0.5:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                    dropped_any = True
+            if not dropped_any:
+                for r_bad in target_rows:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
 
     return len(dropped), dropped
 
@@ -1389,8 +1428,10 @@ def tag_dead_island_unavailable_rows(
     if rows.size == 0 or not dead_device_names_by_type:
         return reasons
     n_rows = int(np.asarray(table.idx).size)
-    dt_code = np.asarray(getattr(table, "device_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
-    mt_code = np.asarray(getattr(table, "meas_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
+    raw_dt = getattr(table, "device_type_code", None)
+    dt_code = np.zeros(n_rows, dtype=np.int16) if raw_dt is None else np.asarray(raw_dt, dtype=np.int16)
+    raw_mt = getattr(table, "meas_type_code", None)
+    mt_code = np.zeros(n_rows, dtype=np.int16) if raw_mt is None else np.asarray(raw_mt, dtype=np.int16)
     status = measurement_table_status_code(table)
     valid = np.asarray(table.valid, dtype=bool)
     raw_vals = np.asarray(table.value, dtype=np.float64)
@@ -1504,6 +1545,31 @@ def _node_limit_by_node_ids(
     return out if np.any(np.isfinite(out)) else None
 
 
+def _ppc_device_node_v_limits(
+    ppc: Mapping,
+    bus_table,
+    bus_lim,
+    table_key: str,
+    rows: np.ndarray,
+    node_col: int,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """按设备表 ``table_key`` 第 ``node_col`` 列的所接节点号，查取设备行对应的节点电压上下限（AC/DC 共用）。"""
+    if not bus_lim or rows.size == 0:
+        return None, None
+    arr = ppc.get(table_key)
+    if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
+        return None, None
+    ok = (rows >= 0) & (rows < arr.shape[0])
+    if not np.any(ok):
+        return None, None
+    nids = np.full(rows.size, -1, dtype=np.int64)
+    nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
+    return (
+        _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
+        _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),
+    )
+
+
 def _register_lookup(
     lookup: Dict[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]],
     dt_code: int,
@@ -1544,20 +1610,7 @@ def build_ac_device_limits_lookup(
         )
 
     def _node_v_limits(table_key: str, rows: np.ndarray, node_col: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        if not bus_lim or rows.size == 0:
-            return None, None
-        arr = ppc.get(table_key)
-        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
-            return None, None
-        ok = (rows >= 0) & (rows < arr.shape[0])
-        if not np.any(ok):
-            return None, None
-        nids = np.full(rows.size, -1, dtype=np.int64)
-        nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
-        return (
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),
-        )
+        return _ppc_device_node_v_limits(ppc, bus_table, bus_lim, table_key, rows, node_col)
 
     # 双端元件：支路 / 变压器 / 零阻 / 开关 / 断路器 / ACAC 换流器
     two_term_specs = (
@@ -1702,20 +1755,7 @@ def build_dc_device_limits_lookup(
         )
 
     def _node_v_limits(table_key: str, rows: np.ndarray, node_col: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        if not bus_lim or rows.size == 0:
-            return None, None
-        arr = ppc.get(table_key)
-        if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= int(node_col):
-            return None, None
-        ok = (rows >= 0) & (rows < arr.shape[0])
-        if not np.any(ok):
-            return None, None
-        nids = np.full(rows.size, -1, dtype=np.int64)
-        nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
-        return (
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
-            _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),
-        )
+        return _ppc_device_node_v_limits(ppc, bus_table, bus_lim, table_key, rows, node_col)
 
     for dt_code, tbl_key in (
         (DEVICE_TYPE_DCBranch, "branch"),
@@ -1971,7 +2011,10 @@ def build_fluid_device_limits_lookup(
                 p_ref_max = max(p_ref_max, min(float(pressure_meas_upper_hint), 1.0e4))
             pot_pw = max(int(getattr(network, "potential_power", 1) or 1), 1)
             p_phys_hi = max(3.5 * p_ref_max, p_ref_max + 20.0)
-            pot_phys_hi = p_phys_hi ** pot_pw
+            try:
+                pot_phys_hi = p_phys_hi ** pot_pw
+            except OverflowError:
+                pot_phys_hi = float("inf")
             if math.isfinite(pot_phys_hi) and pot_phys_hi > 0.0:
                 phys_flow_hi = np.full(edge_i.size, np.nan, dtype=np.float64)
                 valid_p = (passive_pos >= 0) & (passive_pos < edge_i.size)

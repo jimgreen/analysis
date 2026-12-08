@@ -21,6 +21,12 @@ class _OptionalBuildExt(build_ext):
         for ext in self.extensions:
             if ctype == "msvc":
                 ext.extra_compile_args = ["/O2", "/std:c++17", "/openmp"]
+            elif ctype == "mingw32":
+                # Windows 便携 MinGW-w64 GCC：编译选项与 Linux GCC 完全一致；
+                # 链接时 -static 静态并入 libgomp/libstdc++/libgcc/libwinpthread，
+                # 使 .pyd 仅依赖 python3XX.dll 与系统 UCRT，无需随包分发运行时 DLL。
+                ext.extra_compile_args = ["-O3", "-std=c++17", "-fopenmp"]
+                ext.extra_link_args = ["-fopenmp", "-static"]
             elif sys.platform == "darwin":
                 ext.extra_compile_args = ["-O3", "-std=c++17"]
             else:

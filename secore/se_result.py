@@ -412,7 +412,13 @@ class SEResult:
             if int(table.device_type.size) > pos:
                 device_type = str(table.device_type[pos])
             else:
-                device_type = DEVICE_TYPE_NAMES.get(int(table.device_type_code[pos]), "")
+                dt_code = getattr(table, "device_type_code", None)
+                dt_code = None if dt_code is None else np.asarray(dt_code)
+                device_type = (
+                    DEVICE_TYPE_NAMES.get(int(dt_code[pos]), "")
+                    if dt_code is not None and int(dt_code.size) > pos
+                    else ""
+                )
             if int(table.device_name.size) > pos:
                 device_name = str(table.device_name[pos])
             else:
@@ -479,6 +485,8 @@ class SEResult:
     _STATISTICS_COLUMNS = (
         "converged",
         "iterations",
+        "total_iterations",
+        "bdr_rounds",
         "objective",
         "max_correction",
         "residual_inf",
@@ -986,11 +994,21 @@ def _active_source_mask(table: MeasurementTable, active_source_rows: Optional[Se
     return active
 
 
-def _bad_row_positions(bad_items: Optional[Sequence[BadDataItem]], row_count: int) -> set:
+def _bad_row_positions(
+    bad_items: Optional[Sequence[BadDataItem]],
+    row_count: int,
+    table_idx: Optional[np.ndarray] = None,
+) -> set:
+    """提取仍存在于当前活跃表中的坏数据行位置，校验 idx 防止 BDR 已删旧 row_pos 张冠李戴。"""
     positions = set()
+    idx_arr = None if table_idx is None else np.asarray(table_idx, dtype=np.int64)
     for item in bad_items or ():
         row_pos = int(getattr(item, "row_pos", -1))
         if 0 <= row_pos < row_count:
+            if idx_arr is not None and row_pos < int(idx_arr.size):
+                meas_obj = getattr(item, "measurement", None)
+                if meas_obj is not None and int(idx_arr[row_pos]) != int(meas_obj.idx):
+                    continue
             positions.add(row_pos)
     return positions
 
@@ -1006,7 +1024,9 @@ def _resolve_table_prefilter_reasons(
         if prefilter_reasons is not None
         else getattr(all_measurement_table, "prefilter_reason", None)
     )
-    fallback = np.where(all_measurement_table.valid[prefiltered_rows], "zero weight", "invalid").tolist()
+    valid_pf = np.asarray(all_measurement_table.valid[prefiltered_rows], dtype=bool)
+    w_pf = np.asarray(all_measurement_table.weight[prefiltered_rows], dtype=np.float64)
+    fallback = np.where(valid_pf & (w_pf <= 0.0), "zero weight", "invalid").tolist()
     if source_reasons is None:
         return fallback
     reason_arr = np.asarray(source_reasons, dtype=object)
@@ -1110,9 +1130,16 @@ def _seresult_statistics_from_table(
 ) -> "SEResult.StatisticsTable":
     table = result.measurement_table
     status_code = measurement_table_status_code(table)
-    pseudo_count = int(np.count_nonzero(status_code == MEAS_STATUS_PSEUDO))
+    pseudo_mask = status_code == MEAS_STATUS_PSEUDO
+    pseudo_count = int(np.count_nonzero(pseudo_mask))
     bad_count = len(bad_items or ())
-    normal_count = max(0, int(table.idx.size) - pseudo_count - bad_count)
+    bad_positions = _bad_row_positions(bad_items, int(table.idx.size), table_idx=table.idx)
+    if bad_positions:
+        normal_mask = ~pseudo_mask
+        normal_mask[list(bad_positions)] = False
+        normal_count = int(np.count_nonzero(normal_mask))
+    else:
+        normal_count = max(0, int(table.idx.size) - pseudo_count)
     prefiltered_count = 0
     if all_measurement_table is not None:
         prefiltered_count = int(
@@ -1174,66 +1201,45 @@ def _measurement_rows_from_table(
     table: MeasurementTable, rows, *, estimated=None, residual=None,
     normalized=None, source="", reasons=None,
 ):
-    """Materialize ordinary result rows in bounded column batches.
-
-    The public row/list types stay unchanged. Only the conversion work moves
-    outside the per-row constructor; no table or result survives this call.
-    """
+    """Materialize ordinary result rows in bounded column batches by reusing _extract_table_columns_chunk."""
     rows = np.asarray(rows, dtype=np.intp)
     row_type = SEResult.MeasurementRow
-    device_pos = getattr(table, "device_pos", None)
-    meas_codes = getattr(table, "meas_type_code", None)
-
-    def text_column(values, positions, fallback):
-        max_p = int(positions.max()) if positions.size else -1
-        if values.size > max_p:
-            selected = values[positions]
-            # Object/string arrays retain the same string conversion after
-            # tolist; numerical metadata keeps NumPy scalar formatting.
-            if values.dtype.kind in "OUS":
-                selected = selected.tolist()
-            return list(map(str, selected))
-        return [str(values[p]) if p < values.size else fallback(int(p)) for p in positions]
-
-    def coded_text(values, codes, positions, names):
-        max_p = int(positions.max()) if positions.size else -1
-        if values.size == 0 and codes is not None and len(codes) > max_p:
-            lookup = names.get
-            return [lookup(code, "") for code in codes[positions].tolist()]
-        return text_column(values, positions, lambda p: names.get(int(codes[p]), "") if codes is not None and len(codes) > p else "")
-
-    def optional_column(values, positions):
-        if values is None:
-            return [None] * len(positions)
-        values = np.asarray(values, dtype=np.float64)
-        max_p = int(positions.max()) if positions.size else -1
-        if values.size > max_p:
-            return values[positions].tolist()
-        return [float(values[p]) if p < len(values) else None for p in positions]
-
-    def missing_device_name(p):
-        return f"pos:{int(device_pos[p])}" if device_pos is not None and len(device_pos) > p and int(device_pos[p]) >= 0 else ""
-
+    est_arr = None if estimated is None else np.asarray(estimated, dtype=np.float64)
+    res_arr = None if residual is None else np.asarray(residual, dtype=np.float64)
+    norm_arr = None if normalized is None else np.asarray(normalized, dtype=np.float64)
     rows_out = []
     for start in range(0, rows.size, 8192):
         positions = rows[start:start + 8192]
-        max_p_chunk = int(positions.max()) if positions.size else -1
-        ids = table.idx[positions].astype(np.int64).tolist()
-        names = ([f"m{idx}" for idx in ids] if table.name.size == 0 else
-                 text_column(table.name, positions, lambda p: f"m{int(table.idx[p])}"))
-        device_types = coded_text(table.device_type, table.device_type_code, positions, DEVICE_TYPE_NAMES)
-        if table.device_name.size == 0 and device_pos is not None and len(device_pos) > max_p_chunk:
-            device_names = [f"pos:{pos}" if pos >= 0 else "" for pos in device_pos[positions].tolist()]
+        chunk_len = int(positions.size)
+        (
+            ids,
+            names,
+            device_types,
+            device_names,
+            meas_types,
+            weights,
+            valid,
+            values,
+            estimates,
+            residuals,
+            normalized_values,
+        ) = _extract_table_columns_chunk(
+            table,
+            positions,
+            estimated=est_arr,
+            residual=res_arr,
+            normalized=norm_arr,
+        )
+        estimates_col = repeat(None, chunk_len) if estimates is None else estimates
+        residuals_col = repeat(None, chunk_len) if residuals is None else residuals
+        normalized_col = repeat(None, chunk_len) if normalized_values is None else normalized_values
+        if reasons is None:
+            reason_values = repeat("", chunk_len)
         else:
-            device_names = text_column(table.device_name, positions, missing_device_name)
-        meas_types = coded_text(table.meas_type, meas_codes, positions, MEAS_TYPE_NAMES)
-        weights = table.weight[positions].astype(np.float64, copy=False).tolist()
-        valid = table.valid[positions].astype(bool, copy=False).tolist()
-        values = table.value[positions].astype(np.float64, copy=False).tolist()
-        estimates = optional_column(estimated, positions)
-        residuals = optional_column(residual, positions)
-        normalized_values = optional_column(normalized, positions)
-        reason_values = repeat("", len(positions)) if reasons is None else reasons[start:start + 8192]
+            r_slice = list(reasons[start:start + 8192])
+            if len(r_slice) < chunk_len:
+                r_slice.extend([""] * (chunk_len - len(r_slice)))
+            reason_values = r_slice
         rows_out.extend(
             starmap(
                 row_type,
@@ -1246,11 +1252,11 @@ def _measurement_rows_from_table(
                     weights,
                     valid,
                     values,
-                    estimates,
-                    residuals,
-                    normalized_values,
+                    estimates_col,
+                    residuals_col,
+                    normalized_col,
                     reason_values,
-                    repeat(source, len(positions)),
+                    repeat(source, chunk_len),
                 ),
             )
         )
@@ -1274,7 +1280,8 @@ def build_seresult_full_from_table(
     bad_items = list(bad_items or ())
     normalized = np.asarray(normalized_residual, dtype=np.float64) if normalized_residual is not None else None
     n_active = int(table.idx.size)
-    bad_positions = _bad_row_positions(bad_items, n_active)
+    table_idx_arr = np.asarray(table.idx, dtype=np.int64)
+    bad_positions = _bad_row_positions(bad_items, n_active, table_idx=table_idx_arr)
     status_code = measurement_table_status_code(table)
 
     prefiltered_count = 0
@@ -1335,7 +1342,12 @@ def build_seresult_full_from_table(
 
     for item in bad_items:
         row_pos = int(getattr(item, "row_pos", -1))
-        if 0 <= row_pos < n_active:
+        meas_obj = getattr(item, "measurement", None)
+        pos_matches_table = (
+            0 <= row_pos < n_active
+            and (meas_obj is None or int(table_idx_arr[row_pos]) == int(meas_obj.idx))
+        )
+        if pos_matches_table:
             row = SEResult.MeasurementRow.from_table_row(
                 table,
                 row_pos,
@@ -1345,11 +1357,11 @@ def build_seresult_full_from_table(
                 source="bad_data",
             )
             se_result.bad_data.append_row(row)
-        elif getattr(item, "measurement", None) is not None:
+        elif meas_obj is not None:
             se_result.bad_data.append_bad_data_item(item)
 
-    # 直接复用上面已计算的实际 normal_rows 计数，避免外部伪量测或已删坏数据被双重扣除
-    bad_count = len(bad_items)
+    # 坏数据统计严格与 se_result.bad_data 实际记录条数对齐，杜绝越界空条目造成统计与表长不一致
+    bad_count = len(se_result.bad_data)
     normal_count = int(normal_rows.size)
     obs = result.observability
     se_result.statistics = SEResult.StatisticsTable(
