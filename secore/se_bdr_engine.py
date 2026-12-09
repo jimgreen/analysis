@@ -286,6 +286,7 @@ def run_initial_robust_warmup_stage(
     shared_aat_plan: Any = None,
     invalidate_factor_fn: Optional[Callable[[], None]] = None,
     continue_healthy_fn: Optional[Callable[[np.ndarray], Any]] = None,
+    init_iter_cap: Optional[int] = None,
 ) -> Tuple[Any, np.ndarray, Optional[List[Any]]]:
     """统一初算未收敛 / 收敛残差异常 Schweppe-GM/Huber IRLS 鲁棒预热编排引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -318,14 +319,19 @@ def run_initial_robust_warmup_stage(
         return result, x0, None
 
     prot_hub = base_is_pseudo | (base_weights > 1.0e5)
-    # 若首轮仅因 init_iter_cap 步数截断而未收敛，且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，
-    # 优先从当前点短程续算至收敛，避免把健康平启动的暂态大残差误送入 Huber 预热并触发假阳性错删+重纳入闭环。
+    # 若首轮确实撞上 init_iter_cap 步数截断而未收敛（排除 bdr_inexact_stopped 主动平台早停），
+    # 且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，优先从当前点短程续算至收敛。
+    _hit_hard_init_cap = (
+        bool(getattr(result, "_iter_capped", False))
+        and (not bool(getattr(result, "_bdr_inexact_stopped", False)))
+        and (init_iter_cap is None or int(getattr(result, "iterations", 0)) >= int(init_iter_cap))
+    )
     if (
         continue_healthy_fn is not None
         and (not result.converged)
         and (not conv_anomaly)
         and (not severe_init_state)
-        and bool(getattr(result, "_iter_capped", False))
+        and _hit_hard_init_cap
         and result.x is not None
         and result.residual is not None
         and np.all(np.isfinite(result.x))
@@ -2566,3 +2572,63 @@ def run_electric_bdr_final_restart(
     if ok_sec and sec_res.converged:
         return True, sec_res
     return False, saved_res
+
+
+def electric_single_reject_limit(*, result_converged: bool, batch_fail_streak: int) -> int:
+    """统一电侧三路（AC / DC / Hybrid）BDR 单删连续拒绝熔断上限。
+
+    已收敛基态允许最多 12 次单删保护试探；未收敛粗解上连拒 2~3 次即熔断盲删，
+    优先镇定基准解后再按准确残差复检。
+    """
+    if result_converged:
+        return 12
+    return 2 if int(batch_fail_streak) >= 1 else 3
+
+
+def resolve_electric_batch_rejection_split(
+    orig_batch_items: Sequence[Any],
+    cur_batch_items: Sequence[Any],
+    *,
+    half_attempt: int,
+    dynamic_batch_cap: Optional[int],
+    batch_fail_streak: int,
+    result_converged: bool,
+    is_singular: bool,
+    prev_obj: float,
+    cur_obj: float,
+    fallback_cap_hopeless: bool = False,
+) -> Tuple[bool, List[Any], Optional[int], int, int]:
+    """统一电侧三路（AC / DC / Hybrid）批删被拒后的折半试探与早止损决策。
+
+    返回 ``(should_continue, next_trial_items, next_dynamic_batch_cap, next_fail_streak, next_cooldown)``：
+    - 当 ``fallback_cap_hopeless`` 触发，或在未收敛态且非结构奇异的情况下整批目标显著恶化
+      （``cur_obj >= 1.15 * prev_obj``）或左半批仍恶化（``half_attempt >= 1 and cur_obj >= prev_obj``）时，
+      直接终止剩余无谓折半试探并进入冷却，转由单删或基准镇定处理；
+    - 否则按经典二分（左半 → 右半）拆解潜在临界对。
+    """
+    if fallback_cap_hopeless:
+        nf = int(batch_fail_streak) + 1
+        return False, list(cur_batch_items), dynamic_batch_cap, nf, min(4, nf)
+
+    unconv_obj_worsened = (
+        (not result_converged)
+        and (not is_singular)
+        and np.isfinite(prev_obj)
+        and np.isfinite(cur_obj)
+        and (
+            (half_attempt == 0 and cur_obj >= prev_obj * 1.15)
+            or (half_attempt >= 1 and cur_obj >= prev_obj)
+        )
+    )
+    if unconv_obj_worsened:
+        nf = int(batch_fail_streak) + 1
+        return False, list(cur_batch_items), max(2, len(cur_batch_items) // 2), nf, min(4, nf)
+
+    split_mid = len(orig_batch_items) // 2
+    if half_attempt == 0 and split_mid >= 2:
+        return True, list(orig_batch_items[:split_mid]), max(2, split_mid), int(batch_fail_streak), 0
+    if half_attempt == 1 and (len(orig_batch_items) - split_mid) >= 2:
+        return True, list(orig_batch_items[split_mid:]), dynamic_batch_cap, int(batch_fail_streak), 0
+
+    nf = int(batch_fail_streak) + 1
+    return False, list(cur_batch_items), max(2, len(cur_batch_items) // 2), nf, min(4, nf)

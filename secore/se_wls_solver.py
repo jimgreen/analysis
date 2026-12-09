@@ -570,6 +570,7 @@ def finalize_electric_estimate_result(
     alm_was_skipped: bool = False,
     alm_did_update_x: bool = False,
     iter_capped: bool = False,
+    bdr_inexact_stopped: bool = False,
     curv_stall_exited: bool = False,
     inplace_factor_modified: bool = False,
     final_diagnostics: bool = True,
@@ -618,6 +619,8 @@ def finalize_electric_estimate_result(
         estimate_result._alm_skipped = True
     if iter_capped:
         estimate_result._iter_capped = True
+    if bdr_inexact_stopped:
+        estimate_result._bdr_inexact_stopped = True
     if curv_stall_exited:
         estimate_result._curv_stall_exited = True
     estimate_result._inplace_factor_modified = bool(inplace_factor_modified)

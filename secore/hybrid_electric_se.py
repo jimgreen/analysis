@@ -165,11 +165,13 @@ from secore.se_bdr_engine import (
     check_electric_removal_singularity,
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
+    electric_single_reject_limit,
     ensure_usable_aat_solver,
     finalize_masked_electric_result,
     prioritize_unconverged_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
+    resolve_electric_batch_rejection_split,
     restore_electric_bdr_runtime,
     run_electric_bdr_final_restart,
     run_electric_secant_convexification,
@@ -9156,6 +9158,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 hyb_bdr_inexact_stopped
                 or (_max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap))))
             ),
+            bdr_inexact_stopped=bool(hyb_bdr_inexact_stopped),
             curv_stall_exited=hyb_curv_stall_exited,
             inplace_factor_modified=inplace_factor_modified,
             final_diagnostics=final_diagnostics,
@@ -10703,6 +10706,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _max_iter_cap=init_profile.resolve_iter_cap(init_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                 _allow_curvature_stall_handoff=True,
             ),
+            init_iter_cap=init_hyb_iter_cap,
         )
         if huber_warmup_items:
             result._coarse_stopped = False
@@ -11068,6 +11072,28 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         return xv, True
             return fallback_x0, True
 
+        def _adopt_bdr_restart_result(new_res: EstimateResult, *, update_x0: bool = True) -> None:
+            """统一采纳交直流 BDR 自救/续解/兜底结果并同步刷新因子、锚点与停滞计数。"""
+            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
+            nonlocal x0, unconverged_stall_rounds, unconverged_total_rounds
+            result = new_res
+            if update_x0 and _can_warm_start_from(result):
+                x0 = result.x.copy()
+            fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
+            cur_factor = (
+                fac_e[1]
+                if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
+                else None
+            )
+            cur_leverage = None
+            _reset_anchor(result, cur_factor, None)
+            bad_items = []
+            normalized = None
+            full_normalized_valid = False
+            unconverged_stall_rounds = 0
+            if result.converged:
+                unconverged_total_rounds = 0
+
         def _try_hybrid_boundary_node_rescue_once() -> bool:
             """当交直流混合常规坏数据剔除结束仍未收敛且存在贴边电压节点时，执行两级自救：
             1) 沿贴边节点 1 跳失衡交流功率平衡方程反查高杠杆真实坏数据并安全剔除；
@@ -11197,6 +11223,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             H_csr, [item[1] for item in batch_cands], col_deg_rescue
                         )
                         batch_cands = [batch_cands[p] for p in safe_b_idx]
+                    batch_rescue_worsened = False
                     if len(batch_cands) >= 2 and (int(np.count_nonzero(active_mask)) - len(batch_cands)) >= self.n_state:
                         b_rows = [item[1] for item in batch_cands]
                         for r_i in b_rows:
@@ -11211,6 +11238,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
+                            _skip_terminal_alm=True,
                             _max_iter_cap=min(int(self.max_iter), 22),
                         )
                         trial_obj = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
@@ -11232,27 +11260,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     )
                                 )
                             need_slice_finalize = True
-                            result = trial_res
-                            fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
-                            cur_factor = (
-                                fac_e[1]
-                                if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
-                                else None
-                            )
-                            cur_leverage = None
-                            _reset_anchor(result, cur_factor, None)
-                            bad_items = []
-                            normalized = None
-                            full_normalized_valid = False
-                            unconverged_stall_rounds = 0
-                            if result.converged:
-                                unconverged_total_rounds = 0
+                            _adopt_bdr_restart_result(trial_res, update_x0=False)
                             return True
+                        batch_rescue_worsened = bool((not trial_res.converged) and np.isfinite(prev_obj) and trial_obj >= prev_obj)
                         for r_i in b_rows:
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
                         shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                     cand_real = sorted(all_cand_map.values(), key=lambda item: item[0], reverse=True)
+                    rescue_worse_streak = 0
+                    rescue_worse_lim = 1 if batch_rescue_worsened else 2
                     for _, r_i, meas_cand in cand_real[:6]:
                         if int(np.count_nonzero(active_mask)) - 1 < self.n_state:
                             protected_keys.add((int(meas_cand.idx), str(meas_cand.name)))
@@ -11273,6 +11290,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
+                            _skip_terminal_alm=True,
                             _max_iter_cap=min(int(self.max_iter), 22),
                         )
                         trial_obj = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
@@ -11284,6 +11302,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             active_mask[r_i] = True
                             protected_keys.add((int(meas_cand.idx), str(meas_cand.name)))
                             shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
+                            if (not trial_res.converged) and np.isfinite(prev_obj) and trial_obj >= prev_obj:
+                                rescue_worse_streak += 1
+                                if rescue_worse_streak >= rescue_worse_lim:
+                                    break
+                            else:
+                                rescue_worse_streak = 0
                             continue
                         w_i = float(effective_base_weights[r_i])
                         r_val = float(result.residual[r_i])
@@ -11298,25 +11322,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             )
                         )
                         need_slice_finalize = True
-                        result = trial_res
-                        fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
-                        cur_factor = (
-                            fac_e[1]
-                            if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
-                            else None
-                        )
-                        cur_leverage = None
-                        _reset_anchor(result, cur_factor, None)
-                        bad_items = []
-                        normalized = None
-                        full_normalized_valid = False
-                        unconverged_stall_rounds = 0
-                        if result.converged:
-                            unconverged_total_rounds = 0
+                        _adopt_bdr_restart_result(trial_res, update_x0=False)
                         return True
 
             v_lo_phys = float(self.voltage_min)
             v_hi_phys = float(self.voltage_max)
+            prev_obj_boost = float(result.objective) if np.isfinite(result.objective) else float("inf")
+            prev_wall_cnt = len(ext_cols)
+            saved_mw_b = masked_weights.copy()
+            saved_ebw_b = effective_base_weights.copy()
+            saved_mv_b = masked_values.copy() if masked_values is not None else None
+            saved_wb_b = bool(weight_boosted)
+            saved_nsf_b = bool(need_slice_finalize)
             boosted = False
             for c in ext_cols:
                 col_boosted = False
@@ -11377,23 +11394,32 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
                 _max_iter_cap=min(int(self.max_iter), 22),
             )
-            result = trial_res
-            fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                fac_e[1]
-                if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
-                else None
+            trial_obj_b = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
+            trial_wall_cnt = prev_wall_cnt
+            if trial_res.x is not None and v_cols.size > 0 and trial_res.x.size > int(np.max(v_cols)):
+                tv_b = trial_res.x[v_cols]
+                trial_wall_cnt = int(np.count_nonzero((tv_b <= v_lo_phys + 0.02) | (tv_b >= v_hi_phys - 0.02)))
+            boost_worsened = (not trial_res.converged) and (
+                (not np.isfinite(trial_obj_b))
+                or (np.isfinite(prev_obj_boost) and trial_obj_b >= prev_obj_boost * 1.50)
+                or (
+                    np.isfinite(prev_obj_boost)
+                    and trial_obj_b >= prev_obj_boost * 1.05
+                    and trial_wall_cnt >= prev_wall_cnt
+                )
             )
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            if result.converged:
-                unconverged_total_rounds = 0
+            if boost_worsened:
+                masked_weights[:] = saved_mw_b
+                effective_base_weights[:] = saved_ebw_b
+                masked_values = saved_mv_b
+                weight_boosted = saved_wb_b
+                need_slice_finalize = saved_nsf_b
+                shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
+                return False
+            _adopt_bdr_restart_result(trial_res, update_x0=False)
             return True
 
         def _try_hybrid_boundary_node_rescue() -> bool:
@@ -11436,35 +11462,19 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
                 _hint_lm_damping=0.0,
+                _skip_terminal_alm=True,
                 _max_iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_mid_single_iter_cap, int(self.max_iter)),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
             if not (cont_res.converged or (np.isfinite(cont_obj) and cont_obj < 0.95 * prev_obj)):
                 return False
-            result = cont_res
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                fac_e[1]
-                if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
-                else None
-            )
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            if result.converged:
-                unconverged_total_rounds = 0
+            _adopt_bdr_restart_result(cont_res, update_x0=True)
             return True
 
         def _try_flat_start_fallback() -> bool:
             """热启动叠加坏数据落入局部极小未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-            nonlocal x0, flat_fallback_tried, unconverged_stall_rounds, unconverged_total_rounds
+            nonlocal flat_fallback_tried
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
@@ -11478,29 +11488,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
                 _max_iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
                 return False
-            result = flat_res
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                fac_e[1]
-                if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
-                else None
-            )
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            if result.converged:
-                unconverged_total_rounds = 0
+            _adopt_bdr_restart_result(flat_res, update_x0=True)
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
@@ -12189,7 +12184,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     anchor_u_cache.clear()
                                 shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                                 batch_ok_streak = 0
-                                if (
+                                _hyb_fb_hopeless = bool(
                                     _hybrid_fallback_cap_guard_enabled()
                                     and (not batch_sing)
                                     and (trial_x0 is x0)
@@ -12197,22 +12192,27 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     and np.isfinite(prev_obj)
                                     and np.isfinite(cur_obj)
                                     and cur_obj > prev_obj * 1.05
-                                ):
-                                    # 兜底初值（平启动/旧锚点）在限步截断内本就追不上当前深层目标，避免半批再做无谓平启动空转
-                                    batch_fail_streak += 1
-                                    batch_cooldown = min(4, batch_fail_streak)
-                                    break
-                                split_mid = len(orig_batch_items) // 2
-                                if half_attempt == 0 and split_mid >= 2:
-                                    dynamic_batch_cap = max(2, split_mid)
-                                    trial_batch_items = orig_batch_items[:split_mid]
+                                )
+                                (
+                                    _cont_split_h,
+                                    trial_batch_items,
+                                    dynamic_batch_cap,
+                                    batch_fail_streak,
+                                    batch_cooldown,
+                                ) = resolve_electric_batch_rejection_split(
+                                    orig_batch_items,
+                                    batch_items,
+                                    half_attempt=half_attempt,
+                                    dynamic_batch_cap=dynamic_batch_cap,
+                                    batch_fail_streak=batch_fail_streak,
+                                    result_converged=bool(result.converged),
+                                    is_singular=bool(batch_sing),
+                                    prev_obj=prev_obj,
+                                    cur_obj=cur_obj,
+                                    fallback_cap_hopeless=_hyb_fb_hopeless,
+                                )
+                                if _cont_split_h:
                                     continue
-                                if half_attempt == 1 and (len(orig_batch_items) - split_mid) >= 2:
-                                    trial_batch_items = orig_batch_items[split_mid:]
-                                    continue
-                                dynamic_batch_cap = max(2, len(batch_items) // 2)
-                                batch_fail_streak += 1
-                                batch_cooldown = min(4, batch_fail_streak)
                                 break
                             batch_fail_streak = 0
                             batch_ok_streak += 1
@@ -12395,8 +12395,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         # 兜底初值限步截断追不上当前目标时立即退出单删循环，杜绝连续 12 次重复平启动空转与误加保护
                         break
                     single_rejects += 1
-                    _hyb_single_rej_lim = (2 if batch_fail_streak >= 1 else 3) if (not result.converged) else 12
-                    if single_rejects >= _hyb_single_rej_lim:
+                    if single_rejects >= electric_single_reject_limit(
+                        result_converged=bool(result.converged),
+                        batch_fail_streak=batch_fail_streak,
+                    ):
                         break
                     continue
                 if trial_result.converged or trial_coarse_stopped or trial_iter_capped:

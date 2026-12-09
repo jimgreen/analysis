@@ -6222,8 +6222,7 @@ def decorrelate_bad_data_candidates_one_step(
     if n_total <= 1 or cholmod_factor is None or H is None:
         return rows_in, norms_in
 
-    n_state = int(H.shape[1]) if hasattr(H, "shape") else 0
-    eff_cap = min(int(max_decorrelate), 128 if n_state > 80_000 else int(max_decorrelate))
+    eff_cap = int(max_decorrelate)
     m = min(n_total, max(2, eff_cap))
     head_rows = rows_in[:m]
     tail_rows = rows_in[m:]

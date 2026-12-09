@@ -103,12 +103,14 @@ from secore.se_bdr_engine import (
     check_electric_removal_singularity,
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
+    electric_single_reject_limit,
     extract_electric_bdr_factor,
     filter_electric_fast_bad_items,
     finalize_masked_electric_result,
     prioritize_unconverged_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
+    resolve_electric_batch_rejection_split,
     resolve_electric_bdr_caps,
     restore_electric_bdr_runtime,
     run_electric_identify_bad_data,
@@ -8253,6 +8255,24 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 return xv, True
             return fallback_x0, True
 
+        def _adopt_dc_restart_result(new_res: EstimateResult, *, update_x0: bool = False, reset_total: bool = False) -> None:
+            """统一采纳直流 BDR 自救/平启动兜底结果并同步刷新因子、锚点与停滞计数。"""
+            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
+            nonlocal x0, unconverged_stall_rounds, unconverged_total_rounds
+            result = new_res
+            if update_x0 and _can_warm_start_from(result):
+                x0 = result.x.copy()
+            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
+            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
+            cur_leverage = None
+            _reset_anchor(result, cur_factor, None)
+            bad_items = []
+            normalized = None
+            full_normalized_valid = False
+            unconverged_stall_rounds = 0
+            if reset_total or result.converged:
+                unconverged_total_rounds = 0
+
         def _try_dc_boundary_node_rescue_once() -> bool:
             """当直流常规坏数据剔除结束仍未收敛且存在贴边节点或逃逸开关列时，先剔除关联强功率粗差再局部提权自救。"""
             nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
@@ -8359,6 +8379,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             _value_override=masked_values,
                             _shared_aat_solver=shared_aat_solver,
                             _shared_aat_plan=shared_aat_plan,
+                            _skip_terminal_alm=True,
                             _max_iter_cap=min(int(self.max_iter), 25),
                         )
                         t_obj = float(trial_dc_res.objective) if np.isfinite(trial_dc_res.objective) else float("inf")
@@ -8382,23 +8403,20 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             )
                         )
                         need_slice_finalize = True
-                        result = trial_dc_res
-                        fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
-                        cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
-                        cur_leverage = None
-                        _reset_anchor(result, cur_factor, None)
-                        bad_items = []
-                        normalized = None
-                        full_normalized_valid = False
-                        unconverged_stall_rounds = 0
-                        if result.converged:
-                            unconverged_total_rounds = 0
+                        _adopt_dc_restart_result(trial_dc_res)
                         return True
             ext_cols = ext_v_cols
             if not ext_cols:
                 return False
             v_lo_phys = float(self.voltage_min)
             v_hi_phys = float(self.voltage_max)
+            prev_obj_boost_dc = float(result.objective) if np.isfinite(result.objective) else float("inf")
+            prev_wall_cnt_dc = len(ext_v_cols)
+            saved_mw_dc = masked_weights.copy()
+            saved_ebw_dc = effective_base_weights.copy()
+            saved_mv_dc = masked_values.copy() if masked_values is not None else None
+            saved_wb_dc = bool(weight_boosted)
+            saved_nsf_dc = bool(need_slice_finalize)
             boosted = False
             for c in ext_cols:
                 col_boosted = False
@@ -8454,19 +8472,31 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
                 _max_iter_cap=min(int(self.max_iter), 25),
             )
-            result = trial_res
-            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            if result.converged:
-                unconverged_total_rounds = 0
+            trial_obj_dc = float(trial_res.objective) if np.isfinite(trial_res.objective) else float("inf")
+            trial_wall_cnt_dc = prev_wall_cnt_dc
+            if trial_res.x is not None and trial_res.x.size >= self.n_voltage and self.n_voltage > 0:
+                tv_dc = trial_res.x[: self.n_voltage]
+                trial_wall_cnt_dc = int(np.count_nonzero((tv_dc <= v_lo_phys + 0.02) | (tv_dc >= v_hi_phys - 0.02)))
+            boost_worsened_dc = (not trial_res.converged) and (
+                (not np.isfinite(trial_obj_dc))
+                or (np.isfinite(prev_obj_boost_dc) and trial_obj_dc >= prev_obj_boost_dc * 1.50)
+                or (
+                    np.isfinite(prev_obj_boost_dc)
+                    and trial_obj_dc >= prev_obj_boost_dc * 1.05
+                    and trial_wall_cnt_dc >= prev_wall_cnt_dc
+                )
+            )
+            if boost_worsened_dc:
+                masked_weights[:] = saved_mw_dc
+                effective_base_weights[:] = saved_ebw_dc
+                masked_values = saved_mv_dc
+                weight_boosted = saved_wb_dc
+                need_slice_finalize = saved_nsf_dc
+                return False
+            _adopt_dc_restart_result(trial_res)
             return True
 
         def _try_dc_boundary_node_rescue() -> bool:
@@ -8488,8 +8518,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         def _try_dc_flat_start_fallback() -> bool:
             """热启动叠加坏数据未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-            nonlocal x0, flat_fallback_tried, unconverged_stall_rounds, unconverged_total_rounds
+            nonlocal flat_fallback_tried
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
@@ -8503,23 +8532,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
+                _skip_terminal_alm=True,
             )
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
                 return False
-            result = flat_res
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            unconverged_total_rounds = 0
+            _adopt_dc_restart_result(flat_res, update_x0=True, reset_total=True)
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
@@ -9031,7 +9050,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                     and (not _unconv_obj_improved(prev_obj, cur_obj))
                                 )
                             )
-                            if _removal_causes_singularity(trial_result, result) or trial_conv_rejected:
+                            batch_sing_dc = _removal_causes_singularity(trial_result, result)
+                            if batch_sing_dc or trial_conv_rejected:
                                 for rp in batch_rows:
                                     masked_weights[rp] = effective_base_weights[rp]
                                     active_mask[rp] = True
@@ -9042,17 +9062,25 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                                 batch_ok_streak = 0
-                                split_mid = len(orig_batch_items) // 2
-                                if half_attempt == 0 and split_mid >= 2:
-                                    dynamic_batch_cap = max(2, split_mid)
-                                    trial_batch_items = orig_batch_items[:split_mid]
+                                (
+                                    _cont_split_dc,
+                                    trial_batch_items,
+                                    dynamic_batch_cap,
+                                    batch_fail_streak,
+                                    batch_cooldown,
+                                ) = resolve_electric_batch_rejection_split(
+                                    orig_batch_items,
+                                    batch_items,
+                                    half_attempt=half_attempt,
+                                    dynamic_batch_cap=dynamic_batch_cap,
+                                    batch_fail_streak=batch_fail_streak,
+                                    result_converged=bool(result.converged),
+                                    is_singular=bool(batch_sing_dc),
+                                    prev_obj=prev_obj,
+                                    cur_obj=cur_obj,
+                                )
+                                if _cont_split_dc:
                                     continue
-                                if half_attempt == 1 and (len(orig_batch_items) - split_mid) >= 2:
-                                    trial_batch_items = orig_batch_items[split_mid:]
-                                    continue
-                                dynamic_batch_cap = max(2, len(batch_items) // 2)
-                                batch_fail_streak += 1
-                                batch_cooldown = min(4, batch_fail_streak)
                                 break
                             batch_fail_streak = 0
                             batch_ok_streak += 1
@@ -9180,8 +9208,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
-                    _dc_single_rej_lim = (2 if batch_fail_streak >= 1 else 3) if (not result.converged) else 12
-                    if single_rejects >= _dc_single_rej_lim:
+                    if single_rejects >= electric_single_reject_limit(
+                        result_converged=bool(result.converged),
+                        batch_fail_streak=batch_fail_streak,
+                    ):
                         break
                     continue
                 if trial_result.converged:

@@ -132,12 +132,14 @@ from secore.se_bdr_engine import (
     check_electric_removal_singularity,
     collect_kkt_boundary_certificate_candidates,
     compute_electric_fast_row_thresholds,
+    electric_single_reject_limit,
     extract_electric_bdr_factor,
     filter_electric_fast_bad_items,
     finalize_masked_electric_result,
     prioritize_unconverged_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
+    resolve_electric_batch_rejection_split,
     resolve_electric_bdr_caps,
     restore_electric_bdr_runtime,
     run_electric_bdr_final_restart,
@@ -13460,6 +13462,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             alm_was_skipped=alm_was_skipped,
             alm_did_update_x=alm_did_update_x,
             iter_capped=bool(bdr_inexact_stopped or (_max_iter_cap is not None and not converged and iteration >= eff_iter_limit)),
+            bdr_inexact_stopped=bool(bdr_inexact_stopped),
             curv_stall_exited=curv_stall_exited,
             inplace_factor_modified=inplace_factor_modified,
             final_diagnostics=final_diagnostics,
@@ -13986,6 +13989,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 _max_iter_cap=init_profile.resolve_iter_cap(init_profile.bdr_rescue_iter_cap, int(self.max_iter)),
                 _allow_curvature_stall_handoff=True,
             ),
+            init_iter_cap=init_iter_cap,
         )
         if huber_warmup_items:
             result._coarse_stopped = False
@@ -15596,8 +15600,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                     and (not _unconv_obj_improved(prev_obj, cur_obj))
                                 )
                             )
-                            if _removal_causes_singularity(trial_result, result) or trial_conv_rejected:
-                                # 整批试探触发奇异/不可观测或发散，O(1) 回滚并折半收缩批删上限以拆分临界对
+                            batch_sing = _removal_causes_singularity(trial_result, result)
+                            if batch_sing or trial_conv_rejected:
+                                # 整批试探触发奇异/不可观测或发散，O(1) 回滚并由公共策略决策折半或早止损
                                 for rp in batch_rows:
                                     masked_weights[rp] = effective_base_weights[rp]
                                     active_mask[rp] = True
@@ -15608,17 +15613,25 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                                 batch_ok_streak = 0
-                                split_mid = len(orig_batch_items) // 2
-                                if half_attempt == 0 and split_mid >= 2:
-                                    dynamic_batch_cap = max(2, split_mid)
-                                    trial_batch_items = orig_batch_items[:split_mid]
+                                (
+                                    _cont_split,
+                                    trial_batch_items,
+                                    dynamic_batch_cap,
+                                    batch_fail_streak,
+                                    batch_cooldown,
+                                ) = resolve_electric_batch_rejection_split(
+                                    orig_batch_items,
+                                    batch_items,
+                                    half_attempt=half_attempt,
+                                    dynamic_batch_cap=dynamic_batch_cap,
+                                    batch_fail_streak=batch_fail_streak,
+                                    result_converged=bool(result.converged),
+                                    is_singular=bool(batch_sing),
+                                    prev_obj=prev_obj,
+                                    cur_obj=cur_obj,
+                                )
+                                if _cont_split:
                                     continue
-                                if half_attempt == 1 and (len(orig_batch_items) - split_mid) >= 2:
-                                    trial_batch_items = orig_batch_items[split_mid:]
-                                    continue
-                                dynamic_batch_cap = max(2, len(batch_items) // 2)
-                                batch_fail_streak += 1
-                                batch_cooldown = min(4, batch_fail_streak)
                                 break
                             batch_fail_streak = 0
                             batch_ok_streak += 1
@@ -15789,10 +15802,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
-                    # 未收敛粗解上单删连拒 2~3 次说明当前基准解本身尚未镇定（而非单点粗差），
-                    # 立即熔断盲删，优先镇定基准解后再按准确残差复检，避免 12 轮无效全量分解空转
-                    _single_rej_lim = (2 if batch_fail_streak >= 1 else 3) if (not result.converged) else 12
-                    if single_rejects >= _single_rej_lim:
+                    if single_rejects >= electric_single_reject_limit(
+                        result_converged=bool(result.converged),
+                        batch_fail_streak=batch_fail_streak,
+                    ):
                         break
                     continue
                 if trial_result.converged or trial_coarse_stopped or trial_iter_capped:
