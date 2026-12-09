@@ -105,9 +105,8 @@ from secore.se_bdr_engine import (
     compute_electric_fast_row_thresholds,
     electric_single_reject_limit,
     extract_electric_bdr_factor,
-    filter_electric_fast_bad_items,
     finalize_masked_electric_result,
-    prioritize_unconverged_candidates,
+    prioritize_electric_bdr_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
     resolve_electric_batch_rejection_split,
@@ -116,6 +115,7 @@ from secore.se_bdr_engine import (
     run_electric_identify_bad_data,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
+    run_initial_electric_bad_data_screen,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
     run_terminal_huber_fallback_stage,
@@ -7813,17 +7813,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 cur_row_thr = r_thr
             return r_thr
 
-        def _filter_fast_bad_items(
-            items_in: List[BadDataItem],
-            res_obj: EstimateResult,
-            w_cur: np.ndarray,
-            act_cur: np.ndarray,
-        ) -> List[BadDataItem]:
-            """在快速筛查路径上按物理量纲与异构权值分桶保守下界过滤失配高权桶假阳性。"""
-            if not items_in or base_threshold <= 0.0:
-                return items_in
-            return filter_electric_fast_bad_items(items_in, _current_fast_row_thr(res_obj, w_cur, act_cur))
-
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round
         _meas_cap_base = n_real_meas if n_real_meas > 0 else n_base
         (
@@ -7998,65 +7987,67 @@ class DCStateEstimator(BaseElectricStateEstimator):
         cur_leverage = None
         normalized = None
         full_normalized_valid = False
-        init_fast_done = False
-        if huber_warmup_items:
-            bad_items = huber_warmup_items
-            normalized = None
-            cur_leverage = None
-            full_normalized_valid = False
-            init_fast_done = True
-        elif rm_profile.fast_init_screen_enabled and max_remove > 0 and cur_factor is not None and result.H is not None:
-            init_screen_start = time.perf_counter() if self.profile_enabled else None
-            init_r_thr = _current_fast_row_thr(result, base_weights, active_mask)
-            init_status, init_rows, init_norms = screen_initial_bad_data_fast(
-                result.residual,
-                result.H,
-                base_weights,
-                base_is_pseudo,
-                cur_factor,
-                threshold,
-                row_thresholds=init_r_thr,
+
+        def _ensure_dc_exact_result(*, iter_cap: Optional[int] = None, skip_alm: bool = False) -> bool:
+            nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
+            if not (
+                getattr(result, "_iter_capped", False)
+                or getattr(result, "_coarse_stopped", False)
+                or getattr(result, "_curv_stall_exited", False)
+            ):
+                return False
+            refined = self.estimate(
+                base_plan_tables,
+                x0=result.x,
+                verbose=verbose,
+                _defer_observability=need_slice_finalize,
+                _weight_override=masked_weights if need_slice_finalize else None,
+                _value_override=masked_values,
+                _shared_aat_solver=shared_aat_solver,
+                _shared_aat_plan=shared_aat_plan,
+                _max_iter_cap=iter_cap,
+                _skip_terminal_alm=bool(skip_alm),
+                _allow_curvature_stall_handoff=False,
+                _allow_bdr_coarse_stop=False,
             )
-            if init_status == "fast_clean" and not getattr(result, "_coarse_stopped", False):
-                bad_items = []
-                normalized = init_norms
-                cur_leverage = None
-                full_normalized_valid = True
-                init_fast_done = True
-                if init_screen_start is not None:
-                    self._record_profile_time("bad_data.total", time.perf_counter() - init_screen_start)
-            elif init_status == "candidates":
-                bad_items = []
-                for r_pos, r_norm in zip(init_rows.tolist(), init_norms.tolist()):
-                    meas = measurement_from_table_row(base_table, r_pos)
-                    bad_items.append(
-                        BadDataItem(
-                            measurement=meas,
-                            residual=float(result.residual[r_pos]),
-                            normalized_residual=float(r_norm),
-                            estimated_value=float(result.z_est[r_pos]),
-                            measured_value=float(base_table.value[r_pos]),
-                            row_pos=r_pos,
-                        )
-                    )
-                bad_items = _filter_fast_bad_items(bad_items, result, base_weights, active_mask)
-                normalized = None
-                cur_leverage = None
-                full_normalized_valid = False
-                init_fast_done = bool(bad_items)
-                if init_screen_start is not None:
-                    dt = time.perf_counter() - init_screen_start
-                    self._record_profile_time("bad_data.gain_inverse", dt)
-                    self._record_profile_time("bad_data.total", dt)
-        if not init_fast_done:
-            bad_items, normalized = self.identify_bad_data(result, base_threshold)
-            lev_pair = getattr(self, "_last_leverage_cache", None)
-            cur_leverage = lev_pair[1] if (isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(result)) else None
-            thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
-            if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(result):
-                cur_row_thr = thr_pair[2]
-            full_normalized_valid = True
-        _reset_anchor(result, cur_factor, cur_leverage)
+            result = refined
+            cur_factor = _extract_dc_factor(result)
+            cur_leverage = None
+            normalized = None
+            full_normalized_valid = False
+            _reset_anchor(result, cur_factor, None)
+            return True
+
+        init_dc_scr = run_initial_electric_bad_data_screen(
+            self,
+            result=result,
+            cur_factor=cur_factor,
+            huber_warmup_items=huber_warmup_items,
+            fast_init_screen_enabled=bool(rm_profile.fast_init_screen_enabled),
+            max_remove=int(max_remove),
+            base_weights=base_weights,
+            active_mask=active_mask,
+            base_is_pseudo=base_is_pseudo,
+            base_table=base_table,
+            base_measurements=None,
+            threshold=float(threshold),
+            base_threshold=float(base_threshold),
+            cur_row_thr=cur_row_thr,
+            current_fast_row_thr_fn=_current_fast_row_thr,
+            anchor=anchor_state,
+            masked_weights=masked_weights,
+            shared_aat_solver=shared_aat_solver,
+            shared_aat_plan=shared_aat_plan,
+            key_by_H=False,
+            ensure_exact_on_coarse_empty_fn=lambda: (_ensure_dc_exact_result(skip_alm=True), result, cur_factor),
+        )
+        result = init_dc_scr["result"]
+        cur_factor = init_dc_scr["cur_factor"]
+        cur_leverage = init_dc_scr["cur_leverage"]
+        bad_items = init_dc_scr["bad_items"]
+        normalized = init_dc_scr["normalized"]
+        full_normalized_valid = init_dc_scr["full_normalized_valid"]
+        cur_row_thr = init_dc_scr["cur_row_thr"]
 
         def _prepare_woodbury_args(add_rows: Sequence[int], prev_x: np.ndarray, prev_H, prev_weights: np.ndarray):
             return anchor_state.prepare_args(
@@ -8112,36 +8103,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 sync_plan_tables_fn=None,
                 cholmod_key_by_H=False,
             )
-
-        def _ensure_dc_exact_result(*, iter_cap: Optional[int] = None, skip_alm: bool = False) -> bool:
-            nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
-            if not (
-                getattr(result, "_iter_capped", False)
-                or getattr(result, "_coarse_stopped", False)
-                or getattr(result, "_curv_stall_exited", False)
-            ):
-                return False
-            refined = self.estimate(
-                base_plan_tables,
-                x0=result.x,
-                verbose=verbose,
-                _defer_observability=need_slice_finalize,
-                _weight_override=masked_weights if need_slice_finalize else None,
-                _value_override=masked_values,
-                _shared_aat_solver=shared_aat_solver,
-                _shared_aat_plan=shared_aat_plan,
-                _max_iter_cap=iter_cap,
-                _skip_terminal_alm=bool(skip_alm),
-                _allow_curvature_stall_handoff=False,
-                _allow_bdr_coarse_stop=False,
-            )
-            result = refined
-            cur_factor = _extract_dc_factor(result)
-            cur_leverage = None
-            normalized = None
-            full_normalized_valid = False
-            _reset_anchor(result, cur_factor, None)
-            return True
 
         last_dc_exact_checked_len = -1
 
@@ -8542,11 +8503,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
-            out_c = prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
-            if bdr_defer_unconv_enabled() and bool(getattr(result, "_robust_reweighted_converged", False)) and out_c:
-                # 稳健收敛解上仅硬删明显粗差（标准化残差 >= k 倍行门限），轻度离群交由终轮割线凸化软降权
-                out_c = filter_robust_state_gross_candidates(out_c, cur_row_thr, float(threshold))
-            return out_c
+            return prioritize_electric_bdr_candidates(cands, result, masked_weights, n_base, threshold, cur_row_thr)
 
         while True:
             if len(removed) >= burst_max_remove:
@@ -8736,25 +8693,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 """对已接受的批删/单删结果执行统一低成本筛查与精确复检兜底（委托公共 se_bdr_engine）。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid, cur_row_thr
+                nonlocal last_dc_exact_checked_len
 
                 def _ref_fac(tf):
                     nonlocal cur_factor
                     cur_factor = tf
-                    ok = _refresh_exact_factor_for_current()
-                    return ok, cur_factor
-
-                def _ensure_exact_cb(cur_r, cur_f):
-                    nonlocal result, cur_factor, last_dc_exact_checked_len
-                    result = cur_r
-                    cur_factor = cur_f
-                    if (
-                        (getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False))
-                        and last_dc_exact_checked_len != len(removed)
-                    ):
-                        last_dc_exact_checked_len = len(removed)
-                        if _ensure_dc_exact_result(skip_alm=True):
-                            return True, result, cur_factor
-                    return False, result, cur_factor
+                    return _refresh_exact_factor_for_current(), cur_factor
 
                 out_scr = apply_electric_bdr_screen_outcome(
                     self,
@@ -8781,11 +8725,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     fast_final_verify=fast_final_verify,
                     extract_factor_fn=_extract_dc_factor,
                     current_fast_row_thr_fn=_current_fast_row_thr,
-                    filter_fast_bad_items_fn=_filter_fast_bad_items,
                     refresh_exact_factor_fn=_ref_fac,
                     finalize_for_identify_fn=lambda r, f: _finalize_masked_result(r, f, None, run_terminal_alm=False)[0],
-                    ensure_exact_on_empty_fn=_ensure_exact_cb,
                     require_converged_for_fast_candidates=False,
+                    last_exact_checked_len=last_dc_exact_checked_len,
+                    removed_count=len(removed),
+                    ensure_exact_step_fn=lambda: (_ensure_dc_exact_result(skip_alm=True), result, cur_factor),
                 )
                 result = out_scr["result"]
                 cur_factor = out_scr["cur_factor"]
@@ -8793,6 +8738,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 bad_items = out_scr["bad_items"]
                 normalized = out_scr["normalized"]
                 full_normalized_valid = out_scr["full_normalized_valid"]
+                last_dc_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
                     cur_row_thr = out_scr["cur_row_thr"]
                 return out_scr["early_done"]

@@ -46,10 +46,12 @@ try:
     from .native_kernels import (
         assemble_aat_upper_csr_native as NATIVE_ASSEMBLE_AAT_UPPER_CSR,
         build_csc_transpose_map_native as NATIVE_BUILD_CSC_TRANSPOSE_MAP,
+        is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
     )
 except Exception:
     NATIVE_ASSEMBLE_AAT_UPPER_CSR = None
     NATIVE_BUILD_CSC_TRANSPOSE_MAP = None
+    IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
 
 
 _C_INT32_P = ctypes.POINTER(ctypes.c_int32)
@@ -715,10 +717,11 @@ def build_upper_csr_from_aat(
 
     n_rows = int(A_csc_use.shape[0])
     superset_reuse = pardiso_superset_reuse_enabled()
+    native_ready = bool(NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None and IS_NATIVE_KERNELS_AVAILABLE())
     a_pattern_same = _cached_a_pattern_matches(cached_pattern, A_csc_use, beta)
     # 超快路径 0（OpenMP 原生 Gustavson 内核）：当 A_csc 稀疏拓扑与初始超集一致（覆盖全部同轮 WLS 迭代
     # 及 masked-weight 删行），直接跳过 A.tocsr()、A@A.T 与 searchsorted，按固定超集 (ia, ja) 并行装配
-    if NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None and a_pattern_same:
+    if native_ready and a_pattern_same:
         t_map = cached_pattern.get("a_transpose_map")
         if t_map is None and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None:
             t_map = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use)
@@ -740,7 +743,7 @@ def build_upper_csr_from_aat(
     if (
         superset_reuse
         and (not a_pattern_same)
-        and NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
+        and native_ready
         and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None
         and cached_pattern is not None
         and cached_pattern.get("shape") == (n_rows, n_rows)
@@ -797,7 +800,7 @@ def build_upper_csr_from_aat(
     # 当原生核可用且已确知需新建/扩张超集（无缓存或路径 0A 已确认超集越界）时，跳过多余的数值 A@A.T
     skip_numeric_spmm = bool(
         superset_reuse
-        and NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None
+        and native_ready
         and (cached_pattern is None or native_superset_miss)
     )
     G_csr = None
@@ -891,9 +894,9 @@ def build_upper_csr_from_aat(
         n_rows == 0
         or (np.all(ia[1:] > ia[:-1]) and np.array_equal(ja[ia[:-1]], np.arange(n_rows, dtype=np.int32)))
     )
-    t_map = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use) if NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None else None
+    t_map = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use) if (native_ready and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None) else None
     a_val = None
-    if NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None:
+    if native_ready:
         a_val = NATIVE_ASSEMBLE_AAT_UPPER_CSR(
             A_csc_use,
             ia,

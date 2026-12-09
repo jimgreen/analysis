@@ -32,6 +32,7 @@ from model.meas_model import (
 )
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
+    bdr_defer_unconv_enabled,
     bound_infeasibility_certificate_rows,
     build_electric_measurement_group_ids,
     build_normal_equations,
@@ -42,6 +43,7 @@ from secore.se_math import (
     compute_normalized_residuals_for_bad_data,
     deleted_prediction_magnitude_proxy,
     estimate_fast_jacobi_leverage,
+    filter_robust_state_gross_candidates,
     is_sparse_matrix,
     measurement_leverage_for_bad_data,
     robust_half_normal_scale,
@@ -1645,11 +1647,16 @@ def apply_electric_bdr_screen_outcome(
     fast_final_verify: bool,
     extract_factor_fn: Callable[[EstimateResult], Any],
     current_fast_row_thr_fn: Callable[[EstimateResult, np.ndarray, np.ndarray], Optional[np.ndarray]],
-    filter_fast_bad_items_fn: Callable[[List[BadDataItem], EstimateResult, np.ndarray, np.ndarray], List[BadDataItem]],
+    filter_fast_bad_items_fn: Optional[
+        Callable[[List[BadDataItem], EstimateResult, np.ndarray, np.ndarray], List[BadDataItem]]
+    ] = None,
     refresh_exact_factor_fn: Callable[[Any], Tuple[bool, Any]],
     finalize_for_identify_fn: Callable[[EstimateResult, Any], EstimateResult],
-    ensure_exact_on_empty_fn: Callable[[EstimateResult, Any], Tuple[bool, EstimateResult, Any]],
+    ensure_exact_on_empty_fn: Optional[Callable[[EstimateResult, Any], Tuple[bool, EstimateResult, Any]]] = None,
     require_converged_for_fast_candidates: bool = False,
+    last_exact_checked_len: int = -1,
+    removed_count: int = 0,
+    ensure_exact_step_fn: Optional[Callable[[], Tuple[bool, EstimateResult, Any]]] = None,
 ) -> Dict[str, Any]:
     """电侧三路（AC / DC / Hybrid）统一的增量杠杆筛查、延迟 Woodbury 锚点复核与全量兜底复检算子。
 
@@ -1784,6 +1791,7 @@ def apply_electric_bdr_screen_outcome(
             "bad_items": [],
             "normalized": hit_norms,
             "full_normalized_valid": True,
+            "last_exact_checked_len": last_exact_checked_len,
         }
 
     if status == "candidates" and ((not require_converged_for_fast_candidates) or bool(result.converged)):
@@ -1805,7 +1813,10 @@ def apply_electric_bdr_screen_outcome(
                     row_pos=r_pos,
                 )
             )
-        bad_items = filter_fast_bad_items_fn(bad_items, result, masked_weights, active_mask)
+        if filter_fast_bad_items_fn is not None:
+            bad_items = filter_fast_bad_items_fn(bad_items, result, masked_weights, active_mask)
+        elif base_threshold > 0.0:
+            bad_items = filter_electric_fast_bad_items(bad_items, fast_r_thr)
         if not trial_deferred:
             anchor.reset(result, trial_factor, prop_lev, weights_arr=masked_weights)
         if screen_start is not None:
@@ -1820,6 +1831,7 @@ def apply_electric_bdr_screen_outcome(
             "bad_items": bad_items,
             "normalized": None,
             "full_normalized_valid": False,
+            "last_exact_checked_len": last_exact_checked_len,
         }
 
     ok_ref2, ref_fac2 = refresh_exact_factor_fn(trial_factor)
@@ -1829,7 +1841,16 @@ def apply_electric_bdr_screen_outcome(
     sliced_res = finalize_for_identify_fn(result, trial_factor)
     bad_items, normalized_sliced = estimator.identify_bad_data(sliced_res, base_threshold)
     if not bad_items:
-        updated_exact, result, trial_factor = ensure_exact_on_empty_fn(result, trial_factor)
+        updated_exact = False
+        if ensure_exact_on_empty_fn is not None:
+            updated_exact, result, trial_factor = ensure_exact_on_empty_fn(result, trial_factor)
+        elif (
+            ensure_exact_step_fn is not None
+            and (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
+            and last_exact_checked_len != int(removed_count)
+        ):
+            last_exact_checked_len = int(removed_count)
+            updated_exact, result, trial_factor = ensure_exact_step_fn()
         if updated_exact:
             sliced_res = finalize_for_identify_fn(result, trial_factor)
             bad_items, normalized_sliced = estimator.identify_bad_data(sliced_res, base_threshold)
@@ -1869,6 +1890,7 @@ def apply_electric_bdr_screen_outcome(
                 "full_normalized_valid": True,
                 "has_row_thr": has_updated_row_thr,
                 "cur_row_thr": updated_row_thr,
+                "last_exact_checked_len": last_exact_checked_len,
             }
         return {
             "early_done": None,
@@ -1880,6 +1902,7 @@ def apply_electric_bdr_screen_outcome(
             "full_normalized_valid": True,
             "has_row_thr": has_updated_row_thr,
             "cur_row_thr": updated_row_thr,
+            "last_exact_checked_len": last_exact_checked_len,
         }
 
     for item in bad_items:
@@ -1896,6 +1919,7 @@ def apply_electric_bdr_screen_outcome(
         "full_normalized_valid": True,
         "has_row_thr": has_updated_row_thr,
         "cur_row_thr": updated_row_thr,
+        "last_exact_checked_len": last_exact_checked_len,
     }
 
 
@@ -2081,12 +2105,20 @@ def run_electric_secant_convexification(
             estimator._last_factor_snapshot = saved_snap
 
 
-def extract_electric_bdr_factor(estimator: Any, res_obj: Optional[EstimateResult]) -> Any:
-    """从电侧估计器实例提取与指定 EstimateResult 严格绑定的 CHOLMOD 或非 SuperLU 线性因子。"""
+def extract_electric_bdr_factor(
+    estimator: Any,
+    res_obj: Optional[EstimateResult],
+    *,
+    key_by_H: bool = False,
+) -> Any:
+    """从电侧估计器实例提取与指定 EstimateResult（或 key_by_H=True 时的 result.H）严格绑定的 CHOLMOD 或非 SuperLU 线性因子。"""
     if res_obj is None:
         return None
     fp = getattr(estimator, "_last_estimate_cholmod_factor", None)
-    if isinstance(fp, tuple) and len(fp) == 2 and fp[0] == id(res_obj) and fp[1] is not None:
+    if key_by_H:
+        if fp is not None and res_obj.H is not None and fp[0] == id(res_obj.H) and fp[1] is not None:
+            return fp[1]
+    elif isinstance(fp, tuple) and len(fp) == 2 and fp[0] == id(res_obj) and fp[1] is not None:
         return fp[1]
     lp = getattr(estimator, "_last_estimate_linear_factor", None)
     if (
@@ -2110,9 +2142,25 @@ def filter_electric_fast_bad_items(
     return [
         it
         for it in items_in
-        if 0 <= int(it.row_pos) < row_thr_use.size
+        if it.row_pos is not None
+        and 0 <= int(it.row_pos) < row_thr_use.size
         and float(it.normalized_residual) > float(row_thr_use[int(it.row_pos)])
     ]
+
+
+def prioritize_electric_bdr_candidates(
+    cands: List[BadDataItem],
+    result: EstimateResult,
+    masked_weights: np.ndarray,
+    n_base: int,
+    threshold: float,
+    cur_row_thr: Optional[np.ndarray],
+) -> List[BadDataItem]:
+    """电侧三路（AC / DC / Hybrid）统一的未收敛显性优先排序与稳健态粗差过滤。"""
+    out_c = prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
+    if bdr_defer_unconv_enabled() and bool(getattr(result, "_robust_reweighted_converged", False)) and out_c:
+        out_c = filter_robust_state_gross_candidates(out_c, cur_row_thr, float(threshold))
+    return out_c
 
 
 def resolve_electric_bdr_caps(
@@ -2383,6 +2431,71 @@ def run_electric_identify_bad_data(
     return bad_items, normalized
 
 
+def try_refresh_aat_factor_inplace(
+    estimator: Any,
+    result: EstimateResult,
+    *,
+    shared_aat_solver: Any,
+    shared_aat_plan: Any,
+    masked_weights: np.ndarray,
+    key_by_H: bool = False,
+) -> Optional[Any]:
+    """在当前状态点 (result.H, masked_weights) 纯原位刷新一次无阻尼精确 PARDISO/CHOLMOD 因子（不触发重求解）。"""
+    has_refresh_method = hasattr(shared_aat_solver, "refresh_unregularized_factor")
+    if not (
+        result is not None
+        and result.H is not None
+        and shared_aat_solver is not None
+        and shared_aat_plan is not None
+        and (has_refresh_method or getattr(shared_aat_solver, "last_cholmod_factor", None) is not None)
+        and is_sparse_matrix(result.H)
+        and tuple(result.H.shape) == shared_aat_plan.shape
+        and int(result.H.nnz) == int(shared_aat_plan.h_indices.size)
+    ):
+        return None
+    try:
+        t_ref = time.perf_counter() if getattr(estimator, "profile_enabled", False) else None
+        normal_operand, _ = shared_aat_plan.assemble(
+            result.H,
+            result.residual,
+            masked_weights,
+            uniform_weight=None,
+            weights_are_uniform=False,
+            weighted_residual=None,
+            assume_fixed_weights=False,
+            copy_rhs=False,
+            assume_pattern_matches=True,
+        )
+        if has_refresh_method:
+            refreshed_ok = bool(shared_aat_solver.refresh_unregularized_factor(normal_operand))
+        else:
+            shared_aat_solver.last_cholmod_factor.cholesky_AAt_inplace(normal_operand)
+            shared_aat_solver._last_normal_operand = normal_operand
+            refreshed_ok = True
+        new_factor = shared_aat_solver.last_cholmod_factor if refreshed_ok else None
+        if new_factor is not None:
+            result._factor_deferred = False
+            result._inplace_factor_modified = True
+            chol_key = id(result.H) if key_by_H else id(result)
+            estimator._last_estimate_cholmod_factor = (chol_key, new_factor)
+            estimator._last_estimate_linear_factor = (id(result), new_factor)
+            estimator._last_factor_snapshot = make_factor_snapshot(
+                result.H,
+                shared_aat_solver,
+                new_factor,
+                is_unscaled_undamped=True,
+            )
+            if t_ref is not None:
+                estimator._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
+            return new_factor
+    except Exception:
+        pass
+    estimator._last_estimate_cholmod_factor = None
+    estimator._last_estimate_linear_factor = None
+    estimator._last_factor_snapshot = None
+    return None
+
+
 def refresh_electric_bdr_exact_factor(
     estimator: Any,
     result: EstimateResult,
@@ -2395,65 +2508,23 @@ def refresh_electric_bdr_exact_factor(
     extract_factor_fn: Callable[[EstimateResult], Any],
     key_by_H: bool = False,
 ) -> Tuple[bool, EstimateResult, Any]:
-    """统一电侧 BDR（AC / DC / Hybrid）延迟 Woodbury 因子精确刷新器。
+    """统一电侧 BDR（AC / DC / Hybrid）延迟 Woodbury 或缺失无阻尼因子的精确刷新器。
 
-    优先在最新状态点原位做一次精确 CHOLMOD 数值分解；若当前解为稳健改权收敛解则禁止用原始权重重跑覆盖；
+    优先在最新状态点原位做一次精确无阻尼 PARDISO / CHOLMOD 数值分解；若当前解为稳健改权收敛解则禁止用原始权重重跑覆盖；
     否则调用 ``refine_estimate_fn`` 做一次精确求解并同步因子。
     """
     if not getattr(result, "_factor_deferred", False) and not getattr(cur_factor, "is_woodbury_solver", False):
         return True, result, cur_factor
-    if (
-        result.H is not None
-        and shared_aat_solver is not None
-        and shared_aat_plan is not None
-        and shared_aat_solver.last_cholmod_factor is not None
-        and is_sparse_matrix(result.H)
-        and tuple(result.H.shape) == shared_aat_plan.shape
-        and int(result.H.nnz) == int(shared_aat_plan.h_indices.size)
-    ):
-        try:
-            t_ref = time.perf_counter() if estimator.profile_enabled else None
-            normal_operand, _ = shared_aat_plan.assemble(
-                result.H,
-                result.residual,
-                masked_weights,
-                uniform_weight=None,
-                weights_are_uniform=False,
-                weighted_residual=None,
-                assume_fixed_weights=False,
-                copy_rhs=False,
-                assume_pattern_matches=True,
-            )
-            refreshed_ok = False
-            if hasattr(shared_aat_solver, "refresh_unregularized_factor"):
-                refreshed_ok = bool(shared_aat_solver.refresh_unregularized_factor(normal_operand))
-            else:
-                shared_aat_solver.last_cholmod_factor.cholesky_AAt_inplace(normal_operand)
-                shared_aat_solver._last_normal_operand = normal_operand
-                refreshed_ok = True
-            cur_factor = shared_aat_solver.last_cholmod_factor if refreshed_ok else None
-            if cur_factor is not None:
-                result._factor_deferred = False
-                result._inplace_factor_modified = True
-                chol_key = id(result.H) if key_by_H else id(result)
-                estimator._last_estimate_cholmod_factor = (chol_key, cur_factor)
-                estimator._last_estimate_linear_factor = (id(result), cur_factor)
-                estimator._last_factor_snapshot = make_factor_snapshot(
-                    result.H,
-                    shared_aat_solver,
-                    cur_factor,
-                    is_unscaled_undamped=True,
-                )
-                if t_ref is not None:
-                    estimator._record_profile_time("solve.linear_solve", time.perf_counter() - t_ref)
-                return True, result, cur_factor
-            estimator._last_estimate_cholmod_factor = None
-            estimator._last_estimate_linear_factor = None
-            estimator._last_factor_snapshot = None
-        except Exception:
-            estimator._last_estimate_cholmod_factor = None
-            estimator._last_estimate_linear_factor = None
-            estimator._last_factor_snapshot = None
+    new_fac = try_refresh_aat_factor_inplace(
+        estimator,
+        result,
+        shared_aat_solver=shared_aat_solver,
+        shared_aat_plan=shared_aat_plan,
+        masked_weights=masked_weights,
+        key_by_H=key_by_H,
+    )
+    if new_fac is not None:
+        return True, result, new_fac
     if bool(getattr(result, "_robust_reweighted_converged", False)) and bool(getattr(result, "converged", False)):
         result._factor_deferred = False
         cur_factor = None
@@ -2471,6 +2542,169 @@ def refresh_electric_bdr_exact_factor(
     estimator._last_estimate_linear_factor = None
     estimator._last_factor_snapshot = None
     return False, result, None
+
+
+def run_initial_electric_bad_data_screen(
+    estimator: Any,
+    *,
+    result: EstimateResult,
+    cur_factor: Any,
+    huber_warmup_items: Optional[List[BadDataItem]],
+    fast_init_screen_enabled: bool,
+    max_remove: int,
+    base_weights: np.ndarray,
+    active_mask: np.ndarray,
+    base_is_pseudo: np.ndarray,
+    base_table: Any,
+    base_measurements: Any,
+    threshold: float,
+    base_threshold: float,
+    cur_row_thr: Optional[np.ndarray],
+    current_fast_row_thr_fn: Callable[[EstimateResult, np.ndarray, np.ndarray], Optional[np.ndarray]],
+    anchor: WoodburyAnchorState,
+    masked_weights: np.ndarray,
+    shared_aat_solver: Any = None,
+    shared_aat_plan: Any = None,
+    key_by_H: bool = False,
+    ensure_exact_on_coarse_empty_fn: Optional[Callable[[], Tuple[bool, EstimateResult, Any]]] = None,
+) -> Dict[str, Any]:
+    """电侧三路（AC / DC / Hybrid）统一的首轮坏数据快速筛查、粗停无坏数据直通精算与锚点初始化。"""
+    cur_leverage: Optional[np.ndarray] = None
+    normalized: Optional[np.ndarray] = None
+    full_normalized_valid = False
+    bad_items: List[BadDataItem] = []
+    init_fast_done = False
+
+    def _screen_once(res_cur: EstimateResult, fac_cur: Any, *, allow_refresh: bool = False) -> Tuple[str, List[BadDataItem], Optional[np.ndarray], Any]:
+        if (
+            allow_refresh
+            and fac_cur is None
+            and res_cur.H is not None
+            and shared_aat_solver is not None
+            and shared_aat_plan is not None
+        ):
+            fac_cur = try_refresh_aat_factor_inplace(
+                estimator,
+                res_cur,
+                shared_aat_solver=shared_aat_solver,
+                shared_aat_plan=shared_aat_plan,
+                masked_weights=base_weights,
+                key_by_H=key_by_H,
+            )
+        if fac_cur is None or res_cur.H is None:
+            return "no_factor", [], None, fac_cur
+        t0_scr = time.perf_counter() if getattr(estimator, "profile_enabled", False) else None
+        r_thr = current_fast_row_thr_fn(res_cur, base_weights, active_mask)
+        st, rows_hit, norms_hit = screen_initial_bad_data_fast(
+            res_cur.residual,
+            res_cur.H,
+            base_weights,
+            base_is_pseudo,
+            fac_cur,
+            threshold,
+            row_thresholds=r_thr,
+        )
+        if st == "fast_clean":
+            if t0_scr is not None and not getattr(res_cur, "_coarse_stopped", False):
+                estimator._record_profile_time("bad_data.total", time.perf_counter() - t0_scr)
+            return "fast_clean", [], norms_hit, fac_cur
+        if st == "candidates":
+            items: List[BadDataItem] = []
+            for r_pos, r_norm in zip(rows_hit.tolist(), norms_hit.tolist()):
+                meas = (
+                    measurement_from_table_row(base_table, r_pos)
+                    if base_table is not None
+                    else base_measurements[r_pos]
+                )
+                m_val = float(base_table.value[r_pos]) if base_table is not None else float(meas.value)
+                items.append(
+                    BadDataItem(
+                        measurement=meas,
+                        residual=float(res_cur.residual[r_pos]),
+                        normalized_residual=float(r_norm),
+                        estimated_value=float(res_cur.z_est[r_pos]),
+                        measured_value=m_val,
+                        row_pos=r_pos,
+                    )
+                )
+            if base_threshold > 0.0:
+                items = filter_electric_fast_bad_items(items, r_thr)
+            if t0_scr is not None:
+                dt = time.perf_counter() - t0_scr
+                estimator._record_profile_time("bad_data.gain_inverse", dt)
+                estimator._record_profile_time("bad_data.total", dt)
+            return "candidates", items, None, fac_cur
+        return st, [], None, fac_cur
+
+    if huber_warmup_items:
+        bad_items = huber_warmup_items
+        init_fast_done = True
+    elif fast_init_screen_enabled and max_remove > 0 and result.H is not None:
+        had_clean_init_fac = cur_factor is not None
+        is_coarse_init = bool(getattr(result, "_coarse_stopped", False))
+        st_init, items_init, norms_init, cur_factor = _screen_once(
+            result,
+            cur_factor,
+            allow_refresh=(not had_clean_init_fac and is_coarse_init),
+        )
+        if st_init == "fast_clean":
+            if not is_coarse_init:
+                bad_items = []
+                normalized = norms_init
+                full_normalized_valid = True
+                init_fast_done = True
+            else:
+                # 粗停点连严格杠杆上界都已确认无坏数据，免除粗停点无效选逆与重复预精算，直通终局统一精算收敛
+                bad_items = []
+                normalized = None
+                full_normalized_valid = False
+                init_fast_done = True
+        elif had_clean_init_fac and st_init == "candidates" and items_init:
+            bad_items = items_init
+            init_fast_done = True
+
+    if not init_fast_done:
+        was_coarse = bool(getattr(result, "_coarse_stopped", False))
+        bad_items, normalized = estimator.identify_bad_data(result, base_threshold)
+        if was_coarse and (not bad_items) and ensure_exact_on_coarse_empty_fn is not None:
+            refined_ok, result, cur_factor = ensure_exact_on_coarse_empty_fn()
+            if refined_ok:
+                cur_row_thr = None
+                if fast_init_screen_enabled and max_remove > 0 and result.H is not None and result.converged:
+                    st_ref2, items_ref2, norms_ref2, cur_factor = _screen_once(result, cur_factor, allow_refresh=True)
+                    if st_ref2 == "fast_clean" and not getattr(result, "_coarse_stopped", False):
+                        bad_items = []
+                        normalized = norms_ref2
+                        full_normalized_valid = True
+                        init_fast_done = True
+                    elif st_ref2 == "candidates" and items_ref2:
+                        bad_items = items_ref2
+                        normalized = None
+                        init_fast_done = True
+                if not init_fast_done:
+                    bad_items, normalized = estimator.identify_bad_data(result, base_threshold)
+        if not init_fast_done:
+            lev_pair = getattr(estimator, "_last_leverage_cache", None)
+            cur_leverage = (
+                lev_pair[1]
+                if (isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(result))
+                else None
+            )
+            thr_pair = getattr(estimator, "_last_adaptive_bad_threshold", None)
+            if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(result):
+                cur_row_thr = thr_pair[2]
+            full_normalized_valid = True
+
+    anchor.reset(result, cur_factor, cur_leverage, weights_arr=masked_weights)
+    return {
+        "result": result,
+        "cur_factor": cur_factor,
+        "cur_leverage": cur_leverage,
+        "bad_items": bad_items,
+        "normalized": normalized,
+        "full_normalized_valid": full_normalized_valid,
+        "cur_row_thr": cur_row_thr,
+    }
 
 
 def check_electric_removal_singularity(

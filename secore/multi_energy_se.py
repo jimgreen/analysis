@@ -910,6 +910,17 @@ class MultiEnergyEstimatorMixin:
         for measurements in endpoint_measurements.values():
             measurements.table = _measurement_table_from_measurements(measurements)
         self._multi_energy_endpoint_measurements = endpoint_measurements
+        el_ep_meas = endpoint_measurements.get("electric")
+        el_delegate = self._delegate() if hasattr(self, "_delegate") else None
+        if (
+            el_ep_meas
+            and getattr(el_ep_meas, "table", None) is not None
+            and el_delegate is not None
+            and hasattr(el_delegate, "_active_measurement_plan_tables")
+        ):
+            self._multi_energy_electric_endpoint_plan = el_delegate._active_measurement_plan_tables(el_ep_meas.table)
+        else:
+            self._multi_energy_electric_endpoint_plan = None
         self._multi_energy_se_layout_ready = True
 
         initial_state = self._multi_energy_initial_state()
@@ -1683,9 +1694,12 @@ class MultiEnergyEstimatorMixin:
                 continue
             if provider == "electric":
                 local_x = x[self.electric_state_slice]
-                values[provider] = self.evaluate(local_x, measurements)
+                el_ep_input = getattr(self, "_multi_energy_electric_endpoint_plan", None)
+                if el_ep_input is None:
+                    el_ep_input = measurements
+                values[provider] = self.evaluate(local_x, el_ep_input)
                 if with_jacobian:
-                    jacobians[provider] = self.jacobian_sparse(local_x, measurements)
+                    jacobians[provider] = self.jacobian_sparse(local_x, el_ep_input)
             else:
                 estimator = self.fluid_estimators[provider]
                 local_x = x[self.fluid_state_slices[provider]]
@@ -3304,9 +3318,28 @@ class MultiEnergyEstimatorMixin:
                 # 与单域 FluidStateEstimator 对齐，阻断多能联合雅可比中热/汽节点混合守恒残差对水力压力势能列的反向寄生导数，
                 # 消除偏置初值微流奇点拖垮多侧 10 万维联合正规方程及蒸汽压力漂移，且保持稀疏 indices/indptr 恒定零重编译
                 H_csr_c = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
-                row_ids_me = np.repeat(np.arange(int(H_csr_c.shape[0]), dtype=np.intp), np.diff(H_csr_c.indptr))
-                hyd_cross_me = me_tbal_row_mask[row_ids_me] & hyd_c_me[H_csr_c.indices]
-                if np.any(hyd_cross_me):
+                _hc_cache = _me_solve_state.get("_hyd_cross_cache")
+                if (
+                    _hc_cache is not None
+                    and _hc_cache[0] == H_csr_c.shape
+                    and _hc_cache[1] == int(H_csr_c.nnz)
+                    and (_hc_cache[2] is H_csr_c.indptr or np.array_equal(_hc_cache[2], H_csr_c.indptr))
+                    and (_hc_cache[3] is H_csr_c.indices or np.array_equal(_hc_cache[3], H_csr_c.indices))
+                ):
+                    hyd_cross_me, _has_hyd_cross = _hc_cache[4], _hc_cache[5]
+                else:
+                    row_ids_me = np.repeat(np.arange(int(H_csr_c.shape[0]), dtype=np.intp), np.diff(H_csr_c.indptr))
+                    hyd_cross_me = me_tbal_row_mask[row_ids_me] & hyd_c_me[H_csr_c.indices]
+                    _has_hyd_cross = bool(np.any(hyd_cross_me))
+                    _me_solve_state["_hyd_cross_cache"] = (
+                        H_csr_c.shape,
+                        int(H_csr_c.nnz),
+                        H_csr_c.indptr.copy(),
+                        H_csr_c.indices.copy(),
+                        hyd_cross_me,
+                        _has_hyd_cross,
+                    )
+                if _has_hyd_cross:
                     H_cur = H_csr_c.copy()
                     H_cur.data[hyd_cross_me] = 0.0
                     _me_solve_state["causal_truncated"] = True
@@ -3340,7 +3373,17 @@ class MultiEnergyEstimatorMixin:
                 # 全硬等式约束感知阻尼度量：排除本构 PIPE_LAW、高权零注入及耦合硬等式行，盲区列由分域中位量测曲率统一保底
                 me_hard_eq_cur = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
                 if int(A_pu.shape[1]) == me_hard_eq_cur.size and bool(np.any(me_hard_eq_cur)):
-                    col_of_m = np.repeat(np.arange(int(A_pu.shape[1]), dtype=np.int64), np.diff(A_pu.indptr))
+                    _ac_cache = _me_solve_state.get("_a_col_of_cache")
+                    if (
+                        _ac_cache is not None
+                        and _ac_cache[0] == A_pu.shape
+                        and _ac_cache[1] == int(A_pu.nnz)
+                        and (_ac_cache[2] is A_pu.indptr or np.array_equal(_ac_cache[2], A_pu.indptr))
+                    ):
+                        col_of_m = _ac_cache[3]
+                    else:
+                        col_of_m = np.repeat(np.arange(int(A_pu.shape[1]), dtype=np.int64), np.diff(A_pu.indptr))
+                        _me_solve_state["_a_col_of_cache"] = (A_pu.shape, int(A_pu.nnz), A_pu.indptr.copy(), col_of_m)
                     keep_m = ~me_hard_eq_cur[col_of_m]
                     d_m_pu = np.bincount(
                         A_pu.indices[keep_m],
@@ -3570,8 +3613,11 @@ class MultiEnergyEstimatorMixin:
                 zero_diag_mask = diag_pu <= 1e-12
                 if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
                     col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
-                    D_scale = diags(col_scale, format="csc")
-                    scaled_g = (D_scale @ gain_pu.tocsc() @ D_scale).tocsc()
+                    g_csc = gain_pu if getattr(gain_pu, "format", None) == "csc" else gain_pu.tocsc()
+                    scaled_g = g_csc.copy()
+                    if scaled_g.nnz > 0:
+                        col_of_g = np.repeat(np.arange(int(scaled_g.shape[1]), dtype=np.intp), np.diff(scaled_g.indptr))
+                        scaled_g.data = g_csc.data * col_scale[g_csc.indices] * col_scale[col_of_g]
                     eff_damp = max(damping_val, 1e-6)
                     diag_add = np.where(zero_diag_mask, 1.0 + eff_damp, eff_damp)
                     damped_g = (scaled_g + diags(diag_add, format="csc")).tocsc()
@@ -7075,6 +7121,23 @@ class MultiEnergyEstimatorMixin:
                         downweighted = True
             if not downweighted:
                 return False
+            init_rescue_obj = float(result.objective) if np.isfinite(result.objective) else np.inf
+            if (
+                result.residual is not None
+                and result.z_est is not None
+                and int(result.residual.size) == int(rows.size)
+                and int(result.z_est.size) == int(rows.size)
+                and np.all(np.isfinite(result.residual))
+                and np.all(np.isfinite(result.z_est))
+            ):
+                r_init_resc = np.asarray(result.residual, dtype=np.float64).copy()
+                g_to_l_resc = {int(rows[idx_l]): idx_l for idx_l in range(rows.size)}
+                for g_mod in saved_rescue_rows:
+                    l_mod = g_to_l_resc.get(int(g_mod))
+                    if l_mod is not None:
+                        r_init_resc[l_mod] = float(self._multi_energy_z[g_mod]) - float(result.z_est[l_mod])
+                w_init_resc = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                init_rescue_obj = 0.5 * float(np.dot(w_init_resc, r_init_resc * r_init_resc))
             snap_rescue_fl = _snapshot_me_fluid_states()
             rescue_res = self._estimate_multi_energy(
                 x0=None,
@@ -7086,9 +7149,17 @@ class MultiEnergyEstimatorMixin:
                 _max_iter_cap=min(int(self.max_iter), 36),
                 _skip_terminal_alm=True,
             )
-            if rescue_res.converged or (
-                np.isfinite(rescue_res.objective)
-                and (not np.isfinite(result.objective) or rescue_res.objective < result.objective)
+            resc_obj = float(rescue_res.objective) if np.isfinite(rescue_res.objective) else np.inf
+            resc_worsened = np.isfinite(init_rescue_obj) and resc_obj > max(init_rescue_obj * 1.5, init_rescue_obj + 10.0)
+            if (not resc_worsened) and (
+                rescue_res.converged
+                or (
+                    np.isfinite(resc_obj)
+                    and (
+                        not np.isfinite(result.objective)
+                        or resc_obj < min(float(result.objective), init_rescue_obj * 1.05 + 1.0e-6)
+                    )
+                )
             ):
                 result = rescue_res
                 need_identify = True
@@ -7096,6 +7167,7 @@ class MultiEnergyEstimatorMixin:
                 if result.converged:
                     unconverged_total_rounds = 0
                 failed_trial_solves = 0
+                me_inc_state["ctx"] = None
                 return True
             for g_i, (orig_w_r, orig_z_r) in saved_rescue_rows.items():
                 self._multi_energy_weight[g_i] = orig_w_r
@@ -7853,16 +7925,31 @@ class MultiEnergyEstimatorMixin:
                         _allow_bdr_inexact_stop=True,
                     )
                     new_w_re = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                    init_me_obj = (
+                        0.5 * float(np.dot(new_w_re[ext_m_re], result.residual[ext_m_re] ** 2))
+                        if (
+                            result.residual is not None
+                            and result.residual.size == rows.size
+                            and np.all(np.isfinite(result.residual))
+                            and np.any(ext_m_re)
+                        )
+                        else prev_me_obj
+                    )
                     new_me_obj = (
                         0.5 * float(np.dot(new_w_re[ext_m_re], re_me_res.residual[ext_m_re] ** 2))
                         if (re_me_res.residual is not None and re_me_res.residual.size == rows.size and np.any(ext_m_re))
                         else float(re_me_res.objective)
                     )
+                    re_me_accept_cap = (
+                        max(0.80 * prev_me_obj, min(prev_me_obj - 1.0e-3, init_me_obj * 1.02 + 1.0e-6))
+                        if np.isfinite(prev_me_obj)
+                        else np.inf
+                    )
                     if (
                         np.isfinite(new_me_obj)
                         and re_me_res.x is not None
                         and np.all(np.isfinite(re_me_res.x))
-                        and (not np.isfinite(prev_me_obj) or new_me_obj < 0.80 * prev_me_obj)
+                        and (not np.isfinite(prev_me_obj) or new_me_obj < re_me_accept_cap)
                     ):
                         result = re_me_res
                         if result.converged or bool(getattr(result, "_iter_capped", False)):

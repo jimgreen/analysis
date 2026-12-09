@@ -9795,34 +9795,135 @@ def pad_curvature_columns_to_slots(V, slot_state: dict):
     elif not V.has_sorted_indices:
         V = V.sorted_indices()
     n_rows = int(V.shape[0])
+    indptr = V.indptr
+    indices = V.indices
+    k = int(V.shape[1])
+    nnz_v = int(indices.size)
+
     if slot_state.get("n_rows") != n_rows:
         slot_state.clear()
         slot_state["n_rows"] = n_rows
         slot_state["slot_of"] = {}
         slot_state["slot_rows"] = []
         slot_state["tmpl"] = None
-    slot_of = slot_state["slot_of"]
+
     slot_rows = slot_state["slot_rows"]
-    indptr = V.indptr
-    indices = V.indices
-    k = int(V.shape[1])
-    col_slot = np.empty(k, dtype=np.int64)
-    occ: Dict[bytes, int] = {}
-    grown = False
-    for j in range(k):
-        rows_j = indices[indptr[j] : indptr[j + 1]]
-        sig = rows_j.tobytes()
-        o = occ.get(sig, 0)
-        occ[sig] = o + 1
-        key = (sig, o)
-        s = slot_of.get(key)
-        if s is None:
-            s = len(slot_rows)
-            slot_of[key] = s
-            slot_rows.append(np.array(rows_j, dtype=indices.dtype, copy=True))
-            grown = True
-        col_slot[j] = s
     tmpl = slot_state.get("tmpl")
+    # 快速路径 1：列稀疏拓扑 (indptr, indices) 与上一步完全一致时，直接 O(nnz) 原位散射数值
+    last_hit = slot_state.get("_last_scatter")
+    if (
+        tmpl is not None
+        and last_hit is not None
+        and last_hit[0] == k
+        and last_hit[1] == nnz_v
+        and (last_hit[2] is indptr or np.array_equal(last_hit[2], indptr))
+        and (last_hit[3] is indices or np.array_equal(last_hit[3], indices))
+    ):
+        t_indptr, t_indices = tmpl
+        data = np.zeros(int(t_indices.size), dtype=np.float64)
+        if nnz_v > 0:
+            data[last_hit[4]] = V.data
+        return SP_CSC_MATRIX((data, t_indices, t_indptr), shape=(n_rows, len(slot_rows)))
+
+    col_len = np.diff(indptr) if k > 0 else np.empty(0, dtype=indptr.dtype)
+    max_col_len = int(col_len.max()) if k > 0 else 0
+    src_pos = np.arange(nnz_v, dtype=np.int64) if nnz_v > 0 else np.empty(0, dtype=np.int64)
+    col_of_nz = np.repeat(np.arange(k, dtype=np.int64), col_len) if nnz_v > 0 else np.empty(0, dtype=np.int64)
+    in_col_off = (src_pos - indptr[col_of_nz]) if nnz_v > 0 else np.empty(0, dtype=np.int64)
+
+    grown = False
+    # 快速路径 2：短列（电侧曲率列每列 0~8 个非零元）全向量化定长编码 + searchsorted 查找，消除逐列 tobytes/dict 循环
+    if k > 0 and max_col_len <= 8 and slot_state.get("_vec_disabled") is not True:
+        hist_w = int(slot_state.get("_vec_width", max(1, max_col_len)))
+        width = max(hist_w, max_col_len, 1)
+        hist_mat = slot_state.get("_vec_hist_mat")
+        if hist_mat is not None and hist_w < width:
+            pad_h = np.full((hist_mat.shape[0], width + 1), -1, dtype=np.int64)
+            pad_h[:, :hist_w] = hist_mat[:, :hist_w]
+            pad_h[:, width] = hist_mat[:, hist_w]
+            hist_mat = pad_h
+            slot_state["_vec_hist_mat"] = hist_mat
+            v_dt_h = np.dtype((np.void, (width + 1) * 8))
+            h_void = np.ascontiguousarray(hist_mat).view(v_dt_h).ravel()
+            h_ord = np.argsort(h_void, kind="stable")
+            slot_state["_vec_sorted_void"] = h_void[h_ord].copy()
+            slot_state["_vec_sorted_slots"] = np.arange(hist_mat.shape[0], dtype=np.int64)[h_ord]
+        slot_state["_vec_width"] = width
+
+        key_mat = np.full((k, width + 1), -1, dtype=np.int64)
+        if nnz_v > 0:
+            key_mat[col_of_nz, in_col_off] = indices
+        p_dt = np.dtype((np.void, width * 8))
+        pat_void = np.ascontiguousarray(key_mat[:, :width]).view(p_dt).ravel()
+        p_ord = np.argsort(pat_void, kind="stable")
+        pat_sorted = pat_void[p_ord]
+        is_new_p = np.empty(k, dtype=bool)
+        is_new_p[0] = True
+        if k > 1:
+            is_new_p[1:] = pat_sorted[1:] != pat_sorted[:-1]
+        grp_id = np.cumsum(is_new_p) - 1
+        grp_start = np.flatnonzero(is_new_p)
+        occ_vec = np.empty(k, dtype=np.int64)
+        occ_vec[p_ord] = np.arange(k, dtype=np.int64) - grp_start[grp_id]
+        key_mat[:, width] = occ_vec
+
+        k_dt = np.dtype((np.void, (width + 1) * 8))
+        cur_void = np.ascontiguousarray(key_mat).view(k_dt).ravel()
+        sorted_void = slot_state.get("_vec_sorted_void")
+        sorted_slots = slot_state.get("_vec_sorted_slots")
+        col_slot = np.empty(k, dtype=np.int64)
+        if sorted_void is not None and sorted_void.size > 0:
+            pos = np.searchsorted(sorted_void, cur_void)
+            pos_safe = np.minimum(pos, sorted_void.size - 1)
+            hit = (pos < sorted_void.size) & (sorted_void[pos_safe] == cur_void)
+            col_slot[hit] = sorted_slots[pos_safe[hit]]
+            miss_idx = np.flatnonzero(~hit)
+        else:
+            miss_idx = np.arange(k, dtype=np.int64)
+
+        if miss_idx.size > 0:
+            base_s = len(slot_rows)
+            n_miss = int(miss_idx.size)
+            col_slot[miss_idx] = np.arange(base_s, base_s + n_miss, dtype=np.int64)
+            for mj in miss_idx.tolist():
+                slot_rows.append(np.array(indices[indptr[mj] : indptr[mj + 1]], dtype=indices.dtype, copy=True))
+            new_keys = key_mat[miss_idx]
+            hist_mat = new_keys.copy() if hist_mat is None else np.vstack((hist_mat, new_keys))
+            slot_state["_vec_hist_mat"] = hist_mat
+            all_void = np.ascontiguousarray(hist_mat).view(k_dt).ravel()
+            a_ord = np.argsort(all_void, kind="stable")
+            slot_state["_vec_sorted_void"] = all_void[a_ord].copy()
+            slot_state["_vec_sorted_slots"] = np.arange(hist_mat.shape[0], dtype=np.int64)[a_ord]
+            grown = True
+    else:
+        if k > 0 and max_col_len > 8:
+            # 一旦退回通用变长字典表，同步把已有 slot_rows 补注册进 slot_of 以防混用
+            slot_of = slot_state["slot_of"]
+            if not slot_of and slot_rows:
+                occ_init: Dict[bytes, int] = {}
+                for s_i, r_arr in enumerate(slot_rows):
+                    sig_i = r_arr.tobytes()
+                    o_i = occ_init.get(sig_i, 0)
+                    occ_init[sig_i] = o_i + 1
+                    slot_of[(sig_i, o_i)] = s_i
+            slot_state["_vec_disabled"] = True
+        slot_of = slot_state["slot_of"]
+        col_slot = np.empty(k, dtype=np.int64)
+        occ: Dict[bytes, int] = {}
+        for j in range(k):
+            rows_j = indices[indptr[j] : indptr[j + 1]]
+            sig = rows_j.tobytes()
+            o = occ.get(sig, 0)
+            occ[sig] = o + 1
+            key = (sig, o)
+            s = slot_of.get(key)
+            if s is None:
+                s = len(slot_rows)
+                slot_of[key] = s
+                slot_rows.append(np.array(rows_j, dtype=indices.dtype, copy=True))
+                grown = True
+            col_slot[j] = s
+
     if grown or tmpl is None:
         lens = np.fromiter((r.size for r in slot_rows), dtype=np.int64, count=len(slot_rows))
         t_indptr = np.zeros(len(slot_rows) + 1, dtype=indptr.dtype)
@@ -9832,13 +9933,11 @@ def pad_curvature_columns_to_slots(V, slot_state: dict):
         slot_state["tmpl"] = tmpl
     t_indptr, t_indices = tmpl
     data = np.zeros(int(t_indices.size), dtype=np.float64)
-    if k:
-        # 向量化回填：每个活跃列的数值段按槽位起点整体平移
-        col_len = np.diff(indptr)
-        src_pos = np.arange(int(indptr[-1]), dtype=np.int64)
-        col_of_nz = np.repeat(np.arange(k, dtype=np.int64), col_len)
-        dst_pos = t_indptr[col_slot[col_of_nz]] + (src_pos - indptr[col_of_nz])
+    dst_pos = np.empty(0, dtype=np.int64)
+    if k and nnz_v > 0:
+        dst_pos = t_indptr[col_slot[col_of_nz]] + in_col_off
         data[dst_pos] = V.data
+    slot_state["_last_scatter"] = (k, nnz_v, indptr.copy(), indices.copy(), dst_pos)
     return SP_CSC_MATRIX((data, t_indices, t_indptr), shape=(n_rows, len(slot_rows)))
 
 

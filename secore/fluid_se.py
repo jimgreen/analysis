@@ -1541,6 +1541,8 @@ class FluidStateEstimator:
         self.active_measurements.table = table
         self._compiled_meas_plan_key = None
         self._compiled_meas_plan = None
+        self._aux_compiled_meas_plan_key = None
+        self._aux_compiled_meas_plan = None
 
     def initial_state(self, flat_start: Optional[bool] = None) -> np.ndarray:
         if not self.prepared:
@@ -1975,10 +1977,18 @@ class FluidStateEstimator:
 
     def _get_compiled_meas_plan(self, active: Sequence[Measurement]):
         use_cache = active is self.active_measurements
+        n_act = len(active)
+        aux_tbl = None if use_cache else getattr(active, "table", None)
+        use_aux_cache = (not use_cache) and isinstance(active, (list, tuple))
         if use_cache:
-            key = (id(active), len(active), id(self.network), bool(getattr(self, "_layout_mixed", False)))
+            key = (id(active), n_act, id(self.network), bool(getattr(self, "_layout_mixed", False)))
             if getattr(self, "_compiled_meas_plan_key", None) == key and getattr(self, "_compiled_meas_plan", None) is not None:
                 return self._compiled_meas_plan
+        elif use_aux_cache:
+            ends_key = (id(active[0]), id(active[-1])) if n_act > 0 else ()
+            aux_key = (id(active), id(aux_tbl), n_act, ends_key, id(self.network), bool(getattr(self, "_layout_mixed", False)))
+            if getattr(self, "_aux_compiled_meas_plan_key", None) == aux_key and getattr(self, "_aux_compiled_meas_plan", None) is not None:
+                return self._aux_compiled_meas_plan
         net = self.network
         node_type = f"{net.prefix}Node"
         edge_types = {f"{net.prefix}Pipe", f"{net.prefix}Valve", self._controller_device_type()}
@@ -2663,8 +2673,11 @@ class FluidStateEstimator:
             }
             plan = self._attach_pipe_law_plan(plan, active)
             if use_cache:
-                self._compiled_meas_plan_key = (id(active), len(active), id(self.network), bool(getattr(self, "_layout_mixed", False)))
+                self._compiled_meas_plan_key = key
                 self._compiled_meas_plan = plan
+            elif use_aux_cache:
+                self._aux_compiled_meas_plan_key = aux_key
+                self._aux_compiled_meas_plan = plan
             return plan
 
         for row, measurement in enumerate(active):
@@ -2909,8 +2922,11 @@ class FluidStateEstimator:
         }
         plan = self._attach_pipe_law_plan(plan, active)
         if use_cache:
-            self._compiled_meas_plan_key = (id(active), len(active), id(self.network), bool(getattr(self, "_layout_mixed", False)))
+            self._compiled_meas_plan_key = key
             self._compiled_meas_plan = plan
+        elif use_aux_cache:
+            self._aux_compiled_meas_plan_key = aux_key
+            self._aux_compiled_meas_plan = plan
         return plan
 
     def evaluate(self, x: np.ndarray, measurements: Optional[Sequence[Measurement]] = None) -> np.ndarray:

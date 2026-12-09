@@ -167,8 +167,9 @@ from secore.se_bdr_engine import (
     compute_electric_fast_row_thresholds,
     electric_single_reject_limit,
     ensure_usable_aat_solver,
+    extract_electric_bdr_factor,
     finalize_masked_electric_result,
-    prioritize_unconverged_candidates,
+    prioritize_electric_bdr_candidates,
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
     resolve_electric_batch_rejection_split,
@@ -176,6 +177,7 @@ from secore.se_bdr_engine import (
     run_electric_bdr_final_restart,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
+    run_initial_electric_bad_data_screen,
     run_initial_robust_warmup_stage,
     run_post_bdr_re_inclusion_stage,
     run_terminal_huber_fallback_stage,
@@ -3375,11 +3377,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             )
             self.state_labels = labels
             self.state_meta = _HybridStateMetaView(labels, self._ac_sub_estimator, self._dc_sub_estimator)
-            # Retain the detailed labels exposed by the former eager path.
-            # Large layouts keep their existing compact AC_STATE/DC_STATE labels.
-            if self.n_state <= 20000:
-                labels._ac_arrays = self.state_meta._ac_arrays
-                labels._dc_arrays = self.state_meta._dc_arrays
+            # 全尺度一致绑定惰性数组引用（O(1) 零拷贝，仅在按索引访问时按需格式化真实设备标签）
+            labels._ac_arrays = self.state_meta._ac_arrays
+            labels._dc_arrays = self.state_meta._dc_arrays
             self.state_sides = _HybridStateSideView(ac_n, dc_n, hybrid_n)
             self.ac_state_labels = labels[:ac_n]
             self.dc_state_labels = labels[ac_n : ac_n + dc_n]
@@ -3390,42 +3390,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             self.dcac_q_ac_state_col = self.dcac_p_dc_state_col + 2
             self._finish_state_layout_arrays()
             return
-        state_meta: List[StateMeta] = []
-        for idx in range(ac_n):
-            meta = _state_meta_from_estimator_arrays(self._ac_sub_estimator, idx)
-            if meta is None:
-                state_meta.append(StateMeta("ac", "sub_state", "ACSubsystem", str(idx), legacy_label=f"AC_STATE:{idx}"))
-            else:
-                state_meta.append(self._ac_sub_state_meta_to_hybrid(meta))
-        for idx in range(dc_n):
-            meta = _state_meta_from_estimator_arrays(self._dc_sub_estimator, idx)
-            if meta is None:
-                state_meta.append(StateMeta("dc", "sub_state", "DCSubsystem", str(idx), legacy_label=f"DC_STATE:{idx}"))
-            else:
-                state_meta.append(self._dc_sub_state_meta_to_hybrid(meta))
-        for pos, conv in enumerate(self.dcac_converters):
-            state_meta.extend(
-                (
-                    StateMeta("hybrid", "dcac_p_dc", "DCACConverter", conv.name, terminal="dc", component="p", legacy_label=f"DCAC_P_DC:{conv.name}", device_pos=pos, device_type_code=DEVICE_TYPE_DCACConverter, meas_type_code=MEAS_TYPE_P_DC),
-                    StateMeta("hybrid", "dcac_p_ac", "DCACConverter", conv.name, terminal="ac", component="p", legacy_label=f"DCAC_P_AC:{conv.name}", device_pos=pos, device_type_code=DEVICE_TYPE_DCACConverter, meas_type_code=MEAS_TYPE_P_AC),
-                    StateMeta("hybrid", "dcac_q_ac", "DCACConverter", conv.name, terminal="ac", component="q", legacy_label=f"DCAC_Q_AC:{conv.name}", device_pos=pos, device_type_code=DEVICE_TYPE_DCACConverter, meas_type_code=MEAS_TYPE_Q_AC),
-                )
-            )
-        self.n_state = len(state_meta)
-        self.state_meta = state_meta
-        labels = [meta.legacy_label for meta in state_meta]
-        self.state_labels = labels if all(labels) else state_labels_from_metadata(self.state_meta)
-        self.state_sides = ["ac"] * ac_n + ["dc"] * dc_n + ["hybrid"] * self.hybrid_n_state
-        self.ac_state_labels = self.state_labels[:ac_n]
-        self.dc_state_labels = self.state_labels[ac_n : ac_n + dc_n]
-        self.ac_state_layout = {"state_labels": self.ac_state_labels, "n_state": ac_n}
-        self.dc_state_layout = {"state_labels": self.dc_state_labels, "n_state": dc_n}
-        self.dcac_p_dc_state_col = np.asarray(
-            [self.dcac_state_start + 3 * idx for idx in range(len(self.dcac_converters))],
-            dtype=np.int32,
-        )
-        self.dcac_p_ac_state_col = self.dcac_p_dc_state_col + 1
-        self.dcac_q_ac_state_col = self.dcac_p_dc_state_col + 2
+        self.state_meta = []
+        self.state_labels = []
+        self.state_sides = []
+        self.ac_state_labels = []
+        self.dc_state_labels = []
+        self.ac_state_layout = {"state_labels": self.ac_state_labels, "n_state": 0}
+        self.dc_state_layout = {"state_labels": self.dc_state_labels, "n_state": 0}
+        self.dcac_p_dc_state_col = np.empty(0, dtype=np.int32)
+        self.dcac_p_ac_state_col = np.empty(0, dtype=np.int32)
+        self.dcac_q_ac_state_col = np.empty(0, dtype=np.int32)
         self._finish_state_layout_arrays()
 
     def _finish_state_layout_arrays(self) -> None:
@@ -10398,21 +10372,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         cur_row_thr: Optional[np.ndarray] = None
 
         def _extract_hyb_factor(res_obj: Optional[EstimateResult]):
-            if res_obj is None:
-                return None
-            fe = getattr(self, "_last_estimate_cholmod_factor", None)
-            if fe is not None and res_obj.H is not None and fe[0] == id(res_obj.H) and fe[1] is not None:
-                return fe[1]
-            lp = getattr(self, "_last_estimate_linear_factor", None)
-            if (
-                isinstance(lp, tuple)
-                and len(lp) == 2
-                and lp[0] == id(res_obj)
-                and lp[1] is not None
-                and not getattr(lp[1], "is_superlu_factor", False)
-            ):
-                return lp[1]
-            return None
+            return extract_electric_bdr_factor(self, res_obj, key_by_H=True)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
             nonlocal cur_row_thr
@@ -10460,26 +10420,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if r_thr is not None:
                 cur_row_thr = r_thr
             return r_thr
-
-        def _filter_fast_bad_items(
-            items_in: List[BadDataItem],
-            res_obj: EstimateResult,
-            w_cur: np.ndarray,
-            act_cur: np.ndarray,
-        ) -> List[BadDataItem]:
-            """在快速筛查路径上按物理量纲与异构权值分桶保守下界过滤失配高权桶假阳性。"""
-            if not items_in or base_threshold <= 0.0:
-                return items_in
-            row_thr_use = _current_fast_row_thr(res_obj, w_cur, act_cur)
-            if row_thr_use is None:
-                return items_in
-            return [
-                it
-                for it in items_in
-                if it.row_pos is not None
-                and 0 <= int(it.row_pos) < row_thr_use.size
-                and float(it.normalized_residual) > float(row_thr_use[int(it.row_pos)])
-            ]
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round
         _meas_cap_base = n_real_meas if n_real_meas > 0 else n_base
         max_remove, max_remove_per_round = resolve_bad_data_limits(
@@ -10758,7 +10698,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
 
         last_hyb_exact_checked_len = -1
 
-        def _ensure_exact_result(iter_cap: Optional[int] = None, *, allow_handoff: bool = False) -> bool:
+        def _ensure_exact_result(
+            iter_cap: Optional[int] = None,
+            *,
+            allow_handoff: bool = False,
+            allow_coarse_stop: Optional[bool] = None,
+        ) -> bool:
             """若当前解来自前期粗收敛早停或中间批删步数截断，则立即按原 tol 与用户指定 max_iter 严格精算，确保终轮零精度损失。"""
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
             need_refine = (
@@ -10768,7 +10713,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             )
             if not need_refine:
                 return False
-            is_final_exact = iter_cap is None
+            is_final_exact = (iter_cap is None) if allow_coarse_stop is None else (not bool(allow_coarse_stop))
             refined = self.estimate(
                 measurements=base_measurements,
                 x0=result.x,
@@ -10792,86 +10737,44 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return True
 
         need_slice_finalize = False
-        cur_leverage = None
-        normalized = None
-        full_normalized_valid = False
-        init_fast_done = False
-        if huber_warmup_items:
-            bad_items = huber_warmup_items
-            normalized = None
-            cur_leverage = None
-            full_normalized_valid = False
-            init_fast_done = True
-        elif rm_profile.fast_init_screen_enabled and max_remove > 0 and cur_factor is not None and result.H is not None:
-            init_screen_start = time.perf_counter() if self.profile_enabled else None
-            init_r_thr = _current_fast_row_thr(result, base_weights, active_mask)
-            init_status, init_rows, init_norms = screen_initial_bad_data_fast(
-                result.residual,
-                result.H,
-                base_weights,
-                base_is_pseudo,
+        init_hyb_scr = run_initial_electric_bad_data_screen(
+            self,
+            result=result,
+            cur_factor=cur_factor,
+            huber_warmup_items=huber_warmup_items,
+            fast_init_screen_enabled=bool(rm_profile.fast_init_screen_enabled),
+            max_remove=int(max_remove),
+            base_weights=base_weights,
+            active_mask=active_mask,
+            base_is_pseudo=base_is_pseudo,
+            base_table=base_table,
+            base_measurements=base_measurements,
+            threshold=float(threshold),
+            base_threshold=float(base_threshold),
+            cur_row_thr=cur_row_thr,
+            current_fast_row_thr_fn=_current_fast_row_thr,
+            anchor=anchor_state,
+            masked_weights=masked_weights,
+            shared_aat_solver=shared_aat_solver,
+            shared_aat_plan=shared_aat_plan,
+            key_by_H=True,
+            ensure_exact_on_coarse_empty_fn=lambda: (
+                _ensure_exact_result(
+                    iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
+                    allow_handoff=True,
+                    allow_coarse_stop=False,
+                ),
+                result,
                 cur_factor,
-                threshold,
-                row_thresholds=init_r_thr,
-            )
-            if init_status == "fast_clean" and not getattr(result, "_coarse_stopped", False):
-                bad_items = []
-                normalized = init_norms
-                cur_leverage = None
-                full_normalized_valid = True
-                init_fast_done = True
-                if init_screen_start is not None:
-                    self._record_profile_time("bad_data.total", time.perf_counter() - init_screen_start)
-            elif init_status == "candidates":
-                bad_items = []
-                for r_pos, r_norm in zip(init_rows.tolist(), init_norms.tolist()):
-                    meas = (
-                        measurement_from_table_row(base_table, r_pos)
-                        if base_table is not None
-                        else base_measurements[r_pos]
-                    )
-                    measured_value = (
-                        float(base_table.value[r_pos])
-                        if base_table is not None
-                        else float(meas.value)
-                    )
-                    bad_items.append(
-                        BadDataItem(
-                            measurement=meas,
-                            residual=float(result.residual[r_pos]),
-                            normalized_residual=float(r_norm),
-                            estimated_value=float(result.z_est[r_pos]),
-                            measured_value=measured_value,
-                            row_pos=r_pos,
-                        )
-                    )
-                bad_items = _filter_fast_bad_items(bad_items, result, base_weights, active_mask)
-                normalized = None
-                cur_leverage = None
-                full_normalized_valid = False
-                init_fast_done = bool(bad_items)
-                if init_screen_start is not None:
-                    dt = time.perf_counter() - init_screen_start
-                    self._record_profile_time("bad_data.gain_inverse", dt)
-                    self._record_profile_time("bad_data.total", dt)
-        if not init_fast_done:
-            if not getattr(result, "_coarse_stopped", False):
-                bad_items, normalized = self.identify_bad_data(result, base_threshold)
-            else:
-                bad_items, normalized = self.identify_bad_data(result, base_threshold)
-                if not bad_items:
-                    _ensure_exact_result(
-                        iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
-                        allow_handoff=True,
-                    )
-                    bad_items, normalized = self.identify_bad_data(result, base_threshold)
-            lev_pair = getattr(self, "_last_leverage_cache", None)
-            cur_leverage = lev_pair[1] if (isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(result)) else None
-            thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
-            if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(result):
-                cur_row_thr = thr_pair[2]
-            full_normalized_valid = True
-        _reset_anchor(result, cur_factor, cur_leverage)
+            ),
+        )
+        result = init_hyb_scr["result"]
+        cur_factor = init_hyb_scr["cur_factor"]
+        cur_leverage = init_hyb_scr["cur_leverage"]
+        bad_items = init_hyb_scr["bad_items"]
+        normalized = init_hyb_scr["normalized"]
+        full_normalized_valid = init_hyb_scr["full_normalized_valid"]
+        cur_row_thr = init_hyb_scr["cur_row_thr"]
 
         def _prepare_woodbury_args(add_rows: Sequence[int], prev_x: np.ndarray, prev_H, prev_weights: np.ndarray):
             return anchor_state.prepare_args(
@@ -11499,11 +11402,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
-            out_c = prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
-            if bdr_defer_unconv_enabled() and bool(getattr(result, "_robust_reweighted_converged", False)) and out_c:
-                # 稳健收敛解上仅硬删明显粗差（标准化残差 >= k 倍行门限），轻度离群交由终轮割线凸化软降权
-                out_c = filter_robust_state_gross_candidates(out_c, cur_row_thr, float(threshold))
-            return out_c
+            return prioritize_electric_bdr_candidates(cands, result, masked_weights, n_base, threshold, cur_row_thr)
 
         def _try_hybrid_secant_convexification(*, for_bdr_recovery: bool = False, c_seq: Optional[Sequence[float]] = None) -> bool:
             """交直流混合网分桶定权 Cauchy-Lorentz 割线凸化同伦镇定（委托公共 se_bdr_engine）。
@@ -11803,24 +11702,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 def _ref_fac(tf):
                     nonlocal cur_factor
                     cur_factor = tf
-                    ok = _refresh_exact_factor_for_current()
-                    return ok, cur_factor
-
-                def _ensure_exact_cb(cur_r, cur_f):
-                    nonlocal last_hyb_exact_checked_len, result, cur_factor
-                    result = cur_r
-                    cur_factor = cur_f
-                    if (
-                        (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
-                        and last_hyb_exact_checked_len != len(removed)
-                    ):
-                        last_hyb_exact_checked_len = len(removed)
-                        if _ensure_exact_result(
-                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
-                            allow_handoff=True,
-                        ):
-                            return True, result, cur_factor
-                    return False, result, cur_factor
+                    return _refresh_exact_factor_for_current(), cur_factor
 
                 out_scr = apply_electric_bdr_screen_outcome(
                     self,
@@ -11847,11 +11729,19 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     fast_final_verify=fast_final_verify,
                     extract_factor_fn=_extract_hyb_factor,
                     current_fast_row_thr_fn=_current_fast_row_thr,
-                    filter_fast_bad_items_fn=_filter_fast_bad_items,
                     refresh_exact_factor_fn=_ref_fac,
                     finalize_for_identify_fn=lambda r, f: _finalize_masked_result(r, f, None, run_terminal_alm=False)[0],
-                    ensure_exact_on_empty_fn=_ensure_exact_cb,
                     require_converged_for_fast_candidates=True,
+                    last_exact_checked_len=last_hyb_exact_checked_len,
+                    removed_count=len(removed),
+                    ensure_exact_step_fn=lambda: (
+                        _ensure_exact_result(
+                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
+                            allow_handoff=True,
+                        ),
+                        result,
+                        cur_factor,
+                    ),
                 )
                 result = out_scr["result"]
                 cur_factor = out_scr["cur_factor"]
@@ -11859,6 +11749,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 bad_items = out_scr["bad_items"]
                 normalized = out_scr["normalized"]
                 full_normalized_valid = out_scr["full_normalized_valid"]
+                last_hyb_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
                     cur_row_thr = out_scr["cur_row_thr"]
                 return out_scr["early_done"]
