@@ -130,6 +130,8 @@ from secore.se_math import (
     NormalEquationSolver,
     SEScaleProfile,
     SparseJacobianBuilder,
+    sparse_col_sq_sum,
+    sparse_row_sq_sum,
     _normal_equation_structural_pattern,
     apply_potential_to_rate_noise_envelope,
     build_electric_measurement_group_ids,
@@ -6626,7 +6628,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         else None
                     )
                     if diag_g is None:
-                        diag_g = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                        diag_g = sparse_row_sq_sum(normal_operand)
                 elif gain is not None:
                     diag_g = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                 if diag_g is not None and diag_g.size == rhs.size:
@@ -6834,7 +6836,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         else None
                     )
                     if diag_g_st is None and normal_operand is not None:
-                        diag_g_st = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                        diag_g_st = sparse_row_sq_sum(normal_operand)
                     if diag_g_st is None and gain is not None:
                         diag_g_st = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                     if diag_g_st is not None and diag_g_st.size == rhs.size:
@@ -7093,7 +7095,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if normal_operand is not None:
                         diag_g_bk = aat_solver.unregularized_diagonal() if aat_solver is not None else None
                         if diag_g_bk is None:
-                            diag_g_bk = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                            diag_g_bk = sparse_row_sq_sum(normal_operand)
                     elif gain is not None:
                         diag_g_bk = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                     if diag_g_bk is not None and diag_g_bk.size == rhs.size:
@@ -7257,10 +7259,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 H = self.jacobian_sparse(x, measurement_plan_tables)
             if H is not None and H.shape[0] == residual.size and weight.size == residual.size:
                 rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                if is_sparse_matrix(H):
-                    dg_chk = np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
-                else:
-                    dg_chk = np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
+                dg_chk = sparse_col_sq_sum(H, weight)
                 if rhs_chk.size == x.size and dg_chk.size == x.size and self.n_voltage > 0:
                     vc_chk = np.arange(0, self.n_voltage, dtype=np.int64)
                     v_lo_eff = self._effective_voltage_min()
@@ -8151,6 +8150,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         batch_ok_streak = 0
         unconverged_stall_rounds = 0
         unconverged_total_rounds = 0
+        iter_capped_stall_rounds = 0
         rescue_rounds = 0
         min_unconv_obj_drop = max(4.0, 0.5 * float(threshold) * float(threshold))
 
@@ -8552,6 +8552,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     continue
                 if _try_dc_flat_start_fallback():
                     continue
+                break
+            if (not result.converged) and iter_capped_stall_rounds >= 4:
                 break
             if bdr_defer_unconv_enabled() and (not result.converged):
                 # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除
@@ -9061,10 +9063,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             if trial_result.converged:
                                 unconverged_stall_rounds = 0
                                 unconverged_total_rounds = 0
+                                iter_capped_stall_rounds = 0
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             elif trial_iter_capped:
                                 unconverged_stall_rounds = 0
+                                if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                                    iter_capped_stall_rounds = 0
+                                else:
+                                    iter_capped_stall_rounds += 1
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             else:
@@ -9173,12 +9180,22 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
-                    if single_rejects >= 12:
+                    _dc_single_rej_lim = (2 if batch_fail_streak >= 1 else 3) if (not result.converged) else 12
+                    if single_rejects >= _dc_single_rej_lim:
                         break
                     continue
                 if trial_result.converged:
                     unconverged_stall_rounds = 0
                     unconverged_total_rounds = 0
+                    iter_capped_stall_rounds = 0
+                    if _can_warm_start_from(trial_result):
+                        x0 = trial_result.x.copy()
+                elif trial_single_capped:
+                    unconverged_stall_rounds = 0
+                    if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                        iter_capped_stall_rounds = 0
+                    else:
+                        iter_capped_stall_rounds += 1
                     if _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 else:

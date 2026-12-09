@@ -171,6 +171,7 @@ from secore.se_bdr_engine import (
     refresh_electric_bdr_exact_factor,
     remap_bad_items_for_sliced_result,
     restore_electric_bdr_runtime,
+    run_electric_bdr_final_restart,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
     run_initial_robust_warmup_stage,
@@ -182,6 +183,8 @@ from secore.se_math import (
     AndersonAccelerator,
     NielsenTrustRegionController,
     projected_box_kkt_residual,
+    sparse_col_sq_sum,
+    sparse_row_sq_sum,
     CholmodAAtNormalEquationPlan,
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
@@ -7024,7 +7027,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 use_c_h = True
                         slv_h = hom_curv_solver if use_c_h else hom_solver
                         if lam_h > 0.0:
-                            dm_h = np.asarray(H_h.power(2).T @ w_meas_only_h, dtype=np.float64).ravel()
+                            dm_h = sparse_col_sq_sum(H_h, w_meas_only_h)
                             df_h = np.bincount(A_h.indices, weights=A_h.data * A_h.data, minlength=n_st_h)
                             pos_dm_h = dm_h[dm_h > 1.0e-6]
                             flr_h = 0.1 * float(np.median(pos_dm_h)) if pos_dm_h.size else 1.0
@@ -7623,7 +7626,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         else None
                     )
                     if diag_g is None:
-                        diag_g = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                        diag_g = sparse_row_sq_sum(normal_operand)
                 elif gain is not None:
                     diag_g = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                 if diag_g is not None and diag_g.size == rhs.size:
@@ -7984,7 +7987,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 ):
                     diag_g_st = aat_solver.unregularized_diagonal() if (solved_via_aat and aat_solver is not None) else None
                     if diag_g_st is None and solved_via_aat and normal_operand is not None:
-                        diag_g_st = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                        diag_g_st = sparse_row_sq_sum(normal_operand)
                     if diag_g_st is None and gain is not None:
                         diag_g_st = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                     if diag_g_st is not None and diag_g_st.size == rhs.size:
@@ -8351,7 +8354,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if solved_via_aat and normal_operand is not None:
                     diag_g_fv = aat_solver.unregularized_diagonal() if aat_solver is not None else None
                     if diag_g_fv is None:
-                        diag_g_fv = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                        diag_g_fv = sparse_row_sq_sum(normal_operand)
                 elif gain is not None:
                     diag_g_fv = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                 if diag_g_fv is not None and diag_g_fv.size == rhs.size:
@@ -8419,7 +8422,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if solved_via_aat and normal_operand is not None:
                         diag_g_bk = aat_solver.unregularized_diagonal() if aat_solver is not None else None
                         if diag_g_bk is None:
-                            diag_g_bk = np.asarray(normal_operand.power(2).sum(axis=1), dtype=np.float64).ravel()
+                            diag_g_bk = sparse_row_sq_sum(normal_operand)
                     elif gain is not None:
                         diag_g_bk = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
                     if diag_g_bk is not None and diag_g_bk.size == rhs.size:
@@ -8685,7 +8688,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 else None
                             )
                             if dg_nf is None:
-                                dg_nf = np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
+                                dg_nf = sparse_col_sq_sum(H, weight)
                             if dg_nf.size == rhs.size:
                                 _, all_kkt_nf = projected_box_kkt_residual(
                                     x, rhs, dg_nf, v_cols, self._effective_voltage_min(), float(self.voltage_max)
@@ -8722,11 +8725,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 break
                             if H is not None and H.shape[0] == residual.size and weight.size == residual.size and not _hybrid_state_out_of_bounds(x):
                                 rhs_hlc = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                                dg_hlc = (
-                                    np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
-                                    if is_sparse_matrix(H)
-                                    else np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
-                                )
+                                dg_hlc = sparse_col_sq_sum(H, weight)
                                 if rhs_hlc.size == x.size and dg_hlc.size == x.size:
                                     if v_cols.size:
                                         v_lo_eff_hlc = self._effective_voltage_min()
@@ -8889,10 +8888,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         ):
             if H.shape[0] == residual.size and weight.size == residual.size:
                 rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                if is_sparse_matrix(H):
-                    dg_chk = np.asarray(H.power(2).T @ weight, dtype=np.float64).ravel()
-                else:
-                    dg_chk = np.asarray(np.sum((H * H) * weight[:, None], axis=0), dtype=np.float64).ravel()
+                dg_chk = sparse_col_sq_sum(H, weight)
                 if rhs_chk.size == x.size and dg_chk.size == x.size:
                     if v_cols.size:
                         v_pin_lo = v_cols[(x[v_cols] <= v_lo_eff_hfin + 1e-4) & (rhs_chk[v_cols] < 0.0)]
@@ -9085,7 +9081,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             ):
                 cached_cholmod_factor = aat_solver.last_cholmod_factor
                 self._last_estimate_cholmod_factor = (id(H), cached_cholmod_factor)
-            if gain is None and cached_cholmod_factor is None and self.n_state <= 5000:
+            if gain is None and cached_cholmod_factor is None:
                 if normal_pattern is None and is_sparse_matrix(H):
                     normal_pattern = _normal_equation_structural_pattern(H)
                     if active_measurement_run:
@@ -9669,11 +9665,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 H_lev = np.asarray(H, dtype=np.float64) * s_vec[None, :]
             lev_weights = weights
             if is_pseudo is not None and np.any(is_pseudo):
-                h_lev_sq = (
-                    np.asarray(H_lev.power(2).sum(axis=1)).reshape(-1)
-                    if is_sparse_matrix(H_lev)
-                    else np.sum(H_lev * H_lev, axis=1)
-                )
+                h_lev_sq = sparse_row_sq_sum(H_lev)
                 real_l_m = (~is_pseudo) & np.isfinite(weights) & (weights > 0.0) & (weights <= 1.0e7)
                 real_l_e = weights[real_l_m] * h_lev_sq[real_l_m]
                 val_l_e = real_l_e[np.isfinite(real_l_e) & (real_l_e > 1.0e-12) & (real_l_e < 1.0e13)]
@@ -9694,7 +9686,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     gain_lev = np.asarray(gain, dtype=np.float64) * s_vec[:, None] * s_vec[None, :]
             elif cached_factor is None and cached_lin_factor is None:
                 gain_lev, _rhs = build_normal_equations(H_lev, result.residual, lev_weights)
-                if me_sec_mod_any and is_sparse_matrix(gain_lev) and effective_n_state > 256:
+                if me_sec_mod_any and is_sparse_matrix(gain_lev):
                     eq_me_fac = build_equilibrated_superlu_factor(gain_lev.tocsc())
                     if eq_me_fac is not None:
                         cached_lin_factor = eq_me_fac
@@ -9720,7 +9712,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             sparse_threshold=256 if is_multi_energy_result else None,
             sparse_state_limit=500_000 if is_multi_energy_result else None,
         )
-        if leverage is None and gain_lev is None and effective_n_state <= (256 if is_multi_energy_result else 5000):
+        if leverage is None and gain_lev is None:
             # 极少数极端情况稀疏杠杆回退时再兜底构造良态标幺增益矩阵
             gain_fb, _rhs = build_normal_equations(H_lev, result.residual, lev_weights)
             leverage = measurement_leverage_for_bad_data(
@@ -9746,7 +9738,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             ):
                 la_fac_me = cached_lin_factor if cached_lin_factor is not None else (cached_factor if callable(cached_factor) else None)
                 la_gain_use = gain_lev
-                if la_fac_me is None and la_gain_use is None and H_lev is not None and effective_n_state <= 50_000:
+                if la_fac_me is None and la_gain_use is None and H_lev is not None:
                     try:
                         la_gain_use, _ = build_normal_equations(H_lev, result.residual, lev_weights)
                     except Exception:
@@ -9879,11 +9871,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if H_id_me.nnz > 0:
                 sc_id_me = getattr(result, "_state_base_scales", None)
                 if sc_id_me is not None and np.asarray(sc_id_me).size == int(H_id_me.shape[1]):
-                    H_id_pu_me = H_id_me.copy()
-                    H_id_pu_me.data = H_id_me.data * np.asarray(sc_id_me, dtype=np.float64)[H_id_me.indices]
-                    jac_row_norms_id = np.sqrt(np.asarray(H_id_pu_me.power(2).sum(axis=1)).ravel())
+                    sc_arr_me = np.asarray(sc_id_me, dtype=np.float64)
+                    jac_row_norms_id = np.sqrt(sparse_row_sq_sum(H_id_me, sc_arr_me * sc_arr_me))
                 else:
-                    jac_row_norms_id = np.sqrt(np.asarray(H_id_me.power(2).sum(axis=1)).ravel())
+                    jac_row_norms_id = np.sqrt(sparse_row_sq_sum(H_id_me))
         z_est_thr_id = (
             deleted_prediction_magnitude_proxy(z_vals_id, result.z_est, result.residual, weights, leverage)
             if (z_vals_id is not None and result.z_est is not None and result.residual is not None)
@@ -10701,6 +10692,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             shared_aat_solver=hub_solver_h,
             shared_aat_plan=hub_plan_h,
             invalidate_factor_fn=self._invalidate_estimate_factor_caches,
+            continue_healthy_fn=lambda x_cont: self.estimate(
+                measurements=base_measurements,
+                x0=x_cont,
+                verbose=verbose,
+                observability=initial_obs,
+                _shared_aat_solver=init_aat_solver,
+                _coarse_bad_data_threshold=coarse_thr,
+                _skip_terminal_alm=True,
+                _max_iter_cap=init_profile.resolve_iter_cap(init_profile.bdr_rescue_iter_cap, int(self.max_iter)),
+                _allow_curvature_stall_handoff=True,
+            ),
         )
         if huber_warmup_items:
             result._coarse_stopped = False
@@ -10952,6 +10954,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         batch_ok_streak = 0
         unconverged_stall_rounds = 0
         unconverged_total_rounds = 0
+        iter_capped_stall_rounds = 0
         rescue_rounds = 0
         min_unconv_obj_drop = max(4.0, 0.5 * float(threshold) * float(threshold))
 
@@ -11603,6 +11606,20 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     rescue_rounds += 1
                     continue
                 break
+            if (not result.converged) and iter_capped_stall_rounds >= 4:
+                # 连续多轮被截断且目标无实质进展，立即退出盲删交由终局精确/稳健求解镇定
+                break
+            if (
+                (not result.converged)
+                and len(removed) >= max(4, int(burst_max_remove) // 4)
+                and result.residual is not None
+                and int(result.residual.size) == n_base
+            ):
+                _hyb_storm_m = active_mask & (~base_is_pseudo) & (masked_weights > 1.0e-3) & (masked_weights <= 1.0e5)
+                if np.any(_hyb_storm_m):
+                    _hyb_storm_u = np.sqrt(masked_weights[_hyb_storm_m]) * np.abs(result.residual[_hyb_storm_m])
+                    if int(np.count_nonzero(_hyb_storm_u > max(float(base_threshold), 5.0))) >= max(200, 10 * int(burst_max_remove)):
+                        break
             if bdr_defer_unconv_enabled() and (not result.converged):
                 # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除。
                 # 精算失败过一次后后续补救直接割线凸化；稳健收敛目标较上次补救下降 < 3% 视为停滞并停止删除。
@@ -12206,11 +12223,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             if trial_result.converged:
                                 unconverged_stall_rounds = 0
                                 unconverged_total_rounds = 0
+                                iter_capped_stall_rounds = 0
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             elif trial_coarse_stopped or trial_iter_capped:
                                 # 大批量粗早停或中间步数截断仅重置停滞计数，不递增未收敛惩罚计数
                                 unconverged_stall_rounds = 0
+                                if trial_coarse_stopped:
+                                    iter_capped_stall_rounds = 0
+                                elif np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                                    iter_capped_stall_rounds = 0
+                                else:
+                                    iter_capped_stall_rounds += 1
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             else:
@@ -12371,13 +12395,20 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         # 兜底初值限步截断追不上当前目标时立即退出单删循环，杜绝连续 12 次重复平启动空转与误加保护
                         break
                     single_rejects += 1
-                    if single_rejects >= 12:
+                    _hyb_single_rej_lim = (2 if batch_fail_streak >= 1 else 3) if (not result.converged) else 12
+                    if single_rejects >= _hyb_single_rej_lim:
                         break
                     continue
                 if trial_result.converged or trial_coarse_stopped or trial_iter_capped:
                     unconverged_stall_rounds = 0
                     if trial_result.converged or trial_coarse_stopped:
                         unconverged_total_rounds = 0
+                        iter_capped_stall_rounds = 0
+                    elif trial_iter_capped:
+                        if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                            iter_capped_stall_rounds = 0
+                        else:
+                            iter_capped_stall_rounds += 1
                     if (trial_result.converged or trial_iter_capped) and _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 else:
@@ -12454,32 +12485,48 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             and bool(getattr(result, "_robust_reweighted_converged", False))
             and removed
         ):
-            # 终轮平启动重解（与 ac_se 对齐）：在清洗后的量测集上从平启动重做三级割线稳健求解，收敛即采用，否则保留原解
-            saved_res_rs_h = result
-            seed_rs_h = self.estimate(
-                measurements=base_measurements,
-                x0=self.initial_state(flat=True),
-                verbose=verbose,
-                _defer_observability=True,
-                _weight_override=masked_weights,
-                _value_override=masked_values,
-                _shared_aat_solver=shared_aat_solver,
-                _shared_aat_plan=shared_aat_plan,
-                _skip_terminal_alm=True,
-                _max_iter_cap=28,
+            # 终轮平启动重解（统一委托 se_bdr_engine，与 ac_se 对齐）
+            _hyb_real_rs = active_mask & (~base_is_pseudo) & (masked_weights > 1.0e-3) & (masked_weights <= 1.0e5)
+
+            def _hyb_final_restart_secant(seed_in: EstimateResult, _prefer_zi: bool) -> Tuple[bool, EstimateResult]:
+                nonlocal result
+                saved_inner_h = result
+                result = seed_in
+                ok_rh = _try_hybrid_secant_convexification()
+                out_rh = result
+                if not ok_rh:
+                    result = saved_inner_h
+                return ok_rh, out_rh
+
+            rs_h_adopted, rs_h_res = run_electric_bdr_final_restart(
+                result,
+                flat_seed_estimate_fn=lambda: self.estimate(
+                    measurements=base_measurements,
+                    x0=self.initial_state(flat=True),
+                    verbose=verbose,
+                    _defer_observability=True,
+                    _weight_override=masked_weights,
+                    _value_override=masked_values,
+                    _shared_aat_solver=shared_aat_solver,
+                    _shared_aat_plan=shared_aat_plan,
+                    _skip_terminal_alm=True,
+                    _max_iter_cap=28,
+                ),
+                secant_retry_fn=_hyb_final_restart_secant,
+                real_mask=_hyb_real_rs,
+                weights=masked_weights,
+                already_flat_origin=bool(self.flat_start),
+                prefer_flat_zi_on_seed_fail=False,
             )
-            result = seed_rs_h
-            if not result.converged:
-                _try_hybrid_secant_convexification()
-            if not result.converged:
-                result = saved_res_rs_h
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            cur_factor = None
-            cur_leverage = None
-            normalized = None
-            full_normalized_valid = False
-            _reset_anchor(result, None, None)
+            if rs_h_adopted:
+                result = rs_h_res
+                if _can_warm_start_from(result):
+                    x0 = result.x.copy()
+                cur_factor = None
+                cur_leverage = None
+                normalized = None
+                full_normalized_valid = False
+                _reset_anchor(result, None, None)
         _hyb_final_restart_moved = False
         if not result.converged and _try_warm_continuation():
             _hyb_final_restart_moved = True
@@ -12587,8 +12634,24 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if ra_h_ok:
                 cur_factor = _extract_hyb_factor(result)
                 need_slice_finalize = True
-                full_normalized_valid = False
-        if not full_normalized_valid and result.converged:
+                if (
+                    result.converged
+                    and not removed
+                    and result.residual is not None
+                    and int(result.residual.size) == n_base
+                    and normalized is not None
+                    and int(np.asarray(normalized).size) == n_base
+                ):
+                    u_ra_h = np.sqrt(np.maximum(masked_weights, 0.0)) * np.abs(result.residual)
+                    if np.all(np.isfinite(u_ra_h)) and float(np.max(u_ra_h[active_mask & (~base_is_pseudo)], initial=0.0)) < float(base_threshold):
+                        normalized = u_ra_h
+                        bad_items = []
+                        full_normalized_valid = True
+                    else:
+                        full_normalized_valid = False
+                else:
+                    full_normalized_valid = False
+        if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         cached_bad_items_hyb = (

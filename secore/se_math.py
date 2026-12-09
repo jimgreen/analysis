@@ -110,6 +110,109 @@ def warn_suppressed_exception(context: str, exc: BaseException) -> None:
     )
 
 
+def sparse_row_sq_sum(
+    M: Any,
+    col_weights: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """零结构拷贝计算矩阵逐行（可选列加权）平方和：``sum_j M[i, j]^2 * c_j``。
+
+    相比 ``M.power(2).sum(axis=1)`` 或 ``M.power(2).dot(c)``，不分配稀疏索引副本，
+    在超大规模雅可比/正规方程高频迭代路径显著降低内存分配与缓存抖动。
+    """
+    if is_sparse_matrix(M):
+        n_rows, n_cols = int(M.shape[0]), int(M.shape[1])
+        if n_rows <= 0:
+            return np.empty(0, dtype=np.float64)
+        if int(M.nnz) <= 0:
+            return np.zeros(n_rows, dtype=np.float64)
+        fmt = getattr(M, "format", None)
+        cw = np.asarray(col_weights, dtype=np.float64).ravel() if col_weights is not None else None
+        if fmt == "csr":
+            vals = np.asarray(M.data, dtype=np.float64)
+            vals = vals * vals
+            if cw is not None:
+                vals = vals * cw[M.indices]
+            indptr = M.indptr
+            non_empty = np.diff(indptr) > 0
+            out = np.zeros(n_rows, dtype=np.float64)
+            if np.any(non_empty):
+                out[non_empty] = np.add.reduceat(vals, indptr[:-1][non_empty])
+            return out
+        if fmt == "csc":
+            vals = np.asarray(M.data, dtype=np.float64)
+            vals = vals * vals
+            if cw is not None:
+                tmp = SP_CSC_MATRIX((vals, M.indices, M.indptr), shape=M.shape, copy=False)
+                return np.asarray(tmp @ cw, dtype=np.float64).ravel()
+            return np.asarray(np.bincount(M.indices, weights=vals, minlength=n_rows), dtype=np.float64)
+        coo = M.tocoo()
+        vals = np.asarray(coo.data, dtype=np.float64)
+        vals = vals * vals
+        if cw is not None:
+            vals = vals * cw[coo.col]
+        return np.asarray(np.bincount(coo.row, weights=vals, minlength=n_rows), dtype=np.float64)
+    arr = np.asarray(M, dtype=np.float64)
+    if arr.ndim != 2:
+        arr = np.atleast_2d(arr)
+    if arr.shape[0] <= 0:
+        return np.empty(0, dtype=np.float64)
+    sq = arr * arr
+    if col_weights is None:
+        return np.asarray(sq.sum(axis=1), dtype=np.float64).ravel()
+    return np.asarray(sq @ np.asarray(col_weights, dtype=np.float64).ravel(), dtype=np.float64).ravel()
+
+
+def sparse_col_sq_sum(
+    M: Any,
+    row_weights: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """零结构拷贝计算矩阵逐列（可选行加权）平方和：``sum_i w_i * M[i, j]^2``（即 ``diag(M^T W M)``）。
+
+    相比 ``M.power(2).T @ w`` 或 ``M.power(2).sum(axis=0)``，完全避免构造稀疏平方矩阵及转置结构。
+    """
+    if is_sparse_matrix(M):
+        n_rows, n_cols = int(M.shape[0]), int(M.shape[1])
+        if n_cols <= 0:
+            return np.empty(0, dtype=np.float64)
+        if int(M.nnz) <= 0:
+            return np.zeros(n_cols, dtype=np.float64)
+        fmt = getattr(M, "format", None)
+        rw = np.asarray(row_weights, dtype=np.float64).ravel() if row_weights is not None else None
+        if fmt == "csc":
+            vals = np.asarray(M.data, dtype=np.float64)
+            vals = vals * vals
+            if rw is not None:
+                vals = vals * rw[M.indices]
+            indptr = M.indptr
+            non_empty = np.diff(indptr) > 0
+            out = np.zeros(n_cols, dtype=np.float64)
+            if np.any(non_empty):
+                out[non_empty] = np.add.reduceat(vals, indptr[:-1][non_empty])
+            return out
+        if fmt == "csr":
+            vals = np.asarray(M.data, dtype=np.float64)
+            vals = vals * vals
+            if rw is not None:
+                tmp = SP_CSR_MATRIX((vals, M.indices, M.indptr), shape=M.shape, copy=False)
+                return np.asarray(tmp.T @ rw, dtype=np.float64).ravel()
+            return np.asarray(np.bincount(M.indices, weights=vals, minlength=n_cols), dtype=np.float64)
+        coo = M.tocoo()
+        vals = np.asarray(coo.data, dtype=np.float64)
+        vals = vals * vals
+        if rw is not None:
+            vals = vals * rw[coo.row]
+        return np.asarray(np.bincount(coo.col, weights=vals, minlength=n_cols), dtype=np.float64)
+    arr = np.asarray(M, dtype=np.float64)
+    if arr.ndim != 2:
+        arr = np.atleast_2d(arr)
+    if arr.shape[1] <= 0:
+        return np.empty(0, dtype=np.float64)
+    sq = arr * arr
+    if row_weights is None:
+        return np.asarray(sq.sum(axis=0), dtype=np.float64).ravel()
+    return np.asarray(sq.T @ np.asarray(row_weights, dtype=np.float64).ravel(), dtype=np.float64).ravel()
+
+
 @dataclass(frozen=True)
 class SEScaleProfile:
     """状态估计按规模与稀疏度自适应调节的内部调度参数包。
@@ -5460,7 +5563,7 @@ def apply_ac_jacobian_potential_to_flow_envelope(
     H_sub = H_csr[r_idx]
     if H_sub.nnz <= 0:
         return per_row_thr
-    row_var = np.asarray(H_sub.power(2).dot(col_w), dtype=np.float64).ravel()
+    row_var = sparse_row_sq_sum(H_sub, col_w)
     sig_ind = np.sqrt(np.maximum(row_var, 0.0)) * sigma_v_ac
     return apply_potential_to_rate_noise_envelope(
         per_row_thr,
@@ -8891,20 +8994,24 @@ def compute_schweppe_gm_weights(
                 real_pos_w = w_pos[real_m & (w_pos > 0.0)]
                 med_w = float(np.median(real_pos_w)) if real_pos_w.size > 0 else 1.0
                 w_lev = np.minimum(w_pos, max(20.0 * med_w, 1.0))
-                H_sq = H_csr.power(2)
-                col_e = np.asarray(H_sq.T @ w_lev, dtype=np.float64).ravel()
+                h_sq_data = np.asarray(H_csr.data, dtype=np.float64)
+                h_sq_data = h_sq_data * h_sq_data
+                row_ids_nnz = np.repeat(np.arange(w_base.size, dtype=np.intp), row_nnz)
+                col_e = np.asarray(
+                    np.bincount(H_csr.indices, weights=w_lev[row_ids_nnz] * h_sq_data, minlength=int(H_csr.shape[1])),
+                    dtype=np.float64,
+                )
                 inv_col_e = np.where(col_e > 1.0e-15, 1.0 / np.maximum(col_e, 1.0e-15), 0.0)
                 min_ext_gate = 0.05 * med_w
                 # 向量化校验每行非零元所在列的外部支撑能量 col_e[col] - w_lev[row] * H_ij^2 >= min_ext_gate
-                row_ids_nnz = np.repeat(np.arange(w_base.size, dtype=np.intp), row_nnz)
-                ext_nnz = col_e[H_csr.indices] - w_lev[row_ids_nnz] * H_sq.data
+                ext_nnz = col_e[H_csr.indices] - w_lev[row_ids_nnz] * h_sq_data
                 bad_bridge_rows = np.zeros(w_base.size, dtype=bool)
                 bad_nnz = ext_nnz < min_ext_gate
                 if np.any(bad_nnz):
                     bad_bridge_rows[row_ids_nnz[bad_nnz]] = True
                 safe_gm_mask = multi_col_mask & (~bad_bridge_rows)
                 if np.any(safe_gm_mask):
-                    h_tilde = np.clip(np.asarray(H_sq @ inv_col_e, dtype=np.float64).ravel() * w_lev, 0.0, 0.85)
+                    h_tilde = np.clip(sparse_row_sq_sum(H_csr, inv_col_e) * w_lev, 0.0, 0.85)
                     psi[safe_gm_mask] = np.sqrt(1.0 - h_tilde[safe_gm_mask])
         except Exception:
             psi = np.ones(w_base.size, dtype=np.float64)
@@ -11075,7 +11182,7 @@ def run_equilibrated_alm_manifold_projection(
                 n_free = int(free_cols.size)
                 H_sub = H_pu_csc[:, free_cols].tocsc()
                 rhs_sub = np.asarray(H_sub.T @ (w_alm * res_shifted), dtype=np.float64).ravel()
-                diag_sub = np.asarray(H_sub.power(2).T @ w_alm, dtype=np.float64).ravel()
+                diag_sub = sparse_col_sq_sum(H_sub, w_alm)
                 d_fl_sub = 1.0e-12
                 eq_dir_sub = eq_direct_col_mask[free_cols] if eq_direct_col_mask is not None else None
                 if eq_dir_sub is not None and np.any(eq_dir_sub):
@@ -11162,7 +11269,7 @@ def run_equilibrated_alm_manifold_projection(
         if pin_cols is not None:
             rhs_pu[pin_cols] = 0.0
 
-        diag_pu = np.asarray(H_work.power(2).T @ w_alm, dtype=np.float64).ravel()
+        diag_pu = sparse_col_sq_sum(H_work, w_alm)
         diag_floor = 1.0e-12
         if eq_direct_col_mask is not None and np.any(eq_direct_col_mask):
             eq_d_vals = diag_pu[eq_direct_col_mask & (diag_pu > 1.0e-12)]

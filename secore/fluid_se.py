@@ -91,6 +91,8 @@ from secore.se_math import (
     select_dominant_critical_outliers_for_reanchor,
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
+    sparse_col_sq_sum,
+    sparse_row_sq_sum,
     sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
     warn_suppressed_exception,
@@ -4111,7 +4113,7 @@ class FluidStateEstimator:
         H_nz.eliminate_zeros()
         rank = self._rank(H_nz)
         state_count = int(H_nz.shape[1])
-        column_norm = np.sqrt(np.asarray(H_nz.power(2).sum(axis=0)).reshape(-1))
+        column_norm = np.sqrt(sparse_col_sq_sum(H_nz))
         weak_order = np.argsort(column_norm)
         weak = [(int(pos), float(column_norm[pos])) for pos in weak_order[: min(20, state_count)]]
         return ObservabilityResult(
@@ -4708,7 +4710,7 @@ class FluidStateEstimator:
         H_real_pu = H_real.copy()
         if H_real_pu.nnz > 0:
             H_real_pu.data = H_real.data * state_scales[H_real.indices]
-        row_sq = np.asarray(H_real_pu.power(2).sum(axis=1)).reshape(-1)
+        row_sq = sparse_row_sq_sum(H_real_pu)
         row_e = base_w * row_sq
         valid_e = row_e[np.isfinite(row_e) & (row_e > 1e-12) & (row_e < 1e14)]
         med_e = float(np.median(valid_e)) if valid_e.size else 100.0
@@ -4730,7 +4732,7 @@ class FluidStateEstimator:
         zi_jac_pu = zi_jac.copy()
         if zi_jac_pu.nnz > 0:
             zi_jac_pu.data = zi_jac.data * state_scales[zi_jac.indices]
-        zi_row_sq = np.asarray(zi_jac_pu.power(2).sum(axis=1)).reshape(-1)
+        zi_row_sq = sparse_row_sq_sum(zi_jac_pu)
         min_row_sq = max(f_base * f_base * 1e-4, 1e-8)
         fin_pos_w = base_w[np.isfinite(base_w) & (base_w > 0.0)]
         max_real_w = float(np.max(fin_pos_w)) if fin_pos_w.size else 100.0
@@ -6243,7 +6245,7 @@ class FluidStateEstimator:
                 return diag_full
             w_m = np.where(cm, 0.0, np.asarray(weight, dtype=np.float64))
             H_c = H_pu_m.tocsr() if getattr(H_pu_m, "format", None) != "csr" else H_pu_m
-            d_m = np.asarray(H_c.power(2).T @ w_m, dtype=np.float64).ravel()
+            d_m = sparse_col_sq_sum(H_c, w_m)
             return _passive_flow_damping_floor(np.maximum(d_m, 1.0e-8 * np.asarray(diag_full, dtype=np.float64)))
 
         def _constraint_aware_damping_diag_aat(A_pu_m, diag_full: np.ndarray) -> np.ndarray:
@@ -6319,7 +6321,7 @@ class FluidStateEstimator:
             H_init_pu = H_init.copy()
             if H_init_pu.nnz > 0:
                 H_init_pu.data = H_init.data * state_scales[H_init.indices]
-            init_row_sq = np.asarray(H_init_pu.power(2).sum(axis=1)).reshape(-1)
+            init_row_sq = sparse_row_sq_sum(H_init_pu)
             real_mask = np.ones(target_weight.size, dtype=bool)
             real_mask[zi_active_rows] = False
             real_mask[target_weight > 1.0e7] = False  # 本构等式等约束行不参与真实量测行能量参考
@@ -8138,7 +8140,7 @@ class FluidStateEstimator:
                     if np.any(at_lo_f | at_hi_f):
                         rhs_pu = rhs_pu.copy()
                         rhs_pu[at_lo_f | at_hi_f] = 0.0
-                diag_pu = np.asarray(H_pu_chk.power(2).T @ w_cur, dtype=np.float64).ravel()
+                diag_pu = sparse_col_sq_sum(H_pu_chk, w_cur)
                 kkt_scaled = float(np.max(np.abs(rhs_pu) / np.maximum(diag_pu, 1.0))) if rhs_pu.size else 0.0
                 if final_zi_p <= 1.0e-4 and kkt_scaled <= max(2.5e-4, 250.0 * float(self.tol)):
                     res.converged = True
@@ -8383,7 +8385,7 @@ class FluidStateEstimator:
             if H_id_csr.nnz > 0:
                 H_id_pu = H_id_csr.copy()
                 H_id_pu.data = H_id_csr.data * np.asarray(f_sc_id, dtype=np.float64)[H_id_csr.indices]
-                jac_row_norms_f = np.sqrt(np.asarray(H_id_pu.power(2).sum(axis=1)).ravel())
+                jac_row_norms_f = np.sqrt(sparse_row_sq_sum(H_id_pu))
         # 幅值代理采用留一预测（与 ẑ 同号取小）：粗差会把 ẑ 拖向自身而自抬门限，留一预测不含该量测自身影响
         z_est_thr_f = (
             deleted_prediction_magnitude_proxy(z_vals_f_id, result.z_est, result.residual, weights, leverage)

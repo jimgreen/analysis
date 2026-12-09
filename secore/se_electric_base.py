@@ -963,8 +963,10 @@ class BaseElectricStateEstimator:
         removed: List[BadDataItem] = []
         previous_array_only = bool(getattr(self, "_array_only_estimate_result", False))
         previous_fast_verify = bool(getattr(self, "_bad_data_fast_final_verify", False))
+        previous_skip_post_refresh = bool(getattr(self, "_skip_post_bdr_factor_refresh", False))
         self._array_only_estimate_result = bool(array_only_estimate_result)
         self._bad_data_fast_final_verify = mode in ("array", "none")
+        self._skip_post_bdr_factor_refresh = bool(skip_bad_data)
         try:
             if remove_bad_data:
                 result, removed = self.estimate_with_bad_data_removal(
@@ -982,6 +984,7 @@ class BaseElectricStateEstimator:
         finally:
             self._array_only_estimate_result = previous_array_only
             self._bad_data_fast_final_verify = previous_fast_verify
+            self._skip_post_bdr_factor_refresh = previous_skip_post_refresh
             if keep_array_only_runtime:
                 self._array_only_runtime = True
         populate_bad_data_device_names(removed, self.measurement_device_names)

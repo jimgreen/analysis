@@ -51,6 +51,7 @@ from secore.se_math import (
     screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
     solve_woodbury_after_row_removal,
+    sparse_row_sq_sum,
     unmask_pseudo_paired_gross_errors,
     warn_suppressed_exception,
 )
@@ -226,7 +227,7 @@ def compute_electric_fast_row_thresholds(
     if res_obj.H is not None and issparse(res_obj.H) and int(res_obj.H.shape[0]) == int(n_base):
         H_fast_csr = res_obj.H if getattr(res_obj.H, "format", None) == "csr" else res_obj.H.tocsr()
         if H_fast_csr.nnz > 0:
-            jac_norms_fast = np.sqrt(np.asarray(H_fast_csr.power(2).sum(axis=1)).ravel())
+            jac_norms_fast = np.sqrt(sparse_row_sq_sum(H_fast_csr))
     z_est_thr_fast = (
         deleted_prediction_magnitude_proxy(z_vals_fast, res_obj.z_est, res_obj.residual, w_cur, fast_lev)
         if (z_vals_fast is not None and res_obj.z_est is not None and res_obj.residual is not None)
@@ -284,6 +285,7 @@ def run_initial_robust_warmup_stage(
     shared_aat_solver: Any = None,
     shared_aat_plan: Any = None,
     invalidate_factor_fn: Optional[Callable[[], None]] = None,
+    continue_healthy_fn: Optional[Callable[[np.ndarray], Any]] = None,
 ) -> Tuple[Any, np.ndarray, Optional[List[Any]]]:
     """统一初算未收敛 / 收敛残差异常 Schweppe-GM/Huber IRLS 鲁棒预热编排引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -316,6 +318,60 @@ def run_initial_robust_warmup_stage(
         return result, x0, None
 
     prot_hub = base_is_pseudo | (base_weights > 1.0e5)
+    # 若首轮仅因 init_iter_cap 步数截断而未收敛，且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，
+    # 优先从当前点短程续算至收敛，避免把健康平启动的暂态大残差误送入 Huber 预热并触发假阳性错删+重纳入闭环。
+    if (
+        continue_healthy_fn is not None
+        and (not result.converged)
+        and (not conv_anomaly)
+        and (not severe_init_state)
+        and bool(getattr(result, "_iter_capped", False))
+        and result.x is not None
+        and result.residual is not None
+        and np.all(np.isfinite(result.x))
+        and np.all(np.isfinite(result.residual))
+        and float(getattr(result, "max_correction", float("inf"))) <= 0.25
+    ):
+        v_cur_ok = True
+        if v_chk_anom is not None and v_chk_anom.size > 0:
+            v_cur_ok = (
+                float(np.min(v_chk_anom)) >= float(v_min) + 0.06
+                and float(np.max(v_chk_anom)) <= float(v_max) - 0.06
+            )
+        real_cur_m = (~prot_hub) & (base_weights > 0.0)
+        n_extreme_cur = 0
+        if np.any(real_cur_m):
+            u_cur_m = np.sqrt(base_weights[real_cur_m]) * np.abs(result.residual[real_cur_m])
+            n_extreme_cur = int(np.count_nonzero(u_cur_m > max(4.0 * float(threshold), 12.0)))
+        if v_cur_ok and n_extreme_cur < 15:
+            cont_res = continue_healthy_fn(result.x)
+            if cont_res is not None:
+                prev_o = float(result.objective) if np.isfinite(result.objective) else float("inf")
+                cont_o = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
+                if cont_res.converged or (np.isfinite(cont_o) and cont_o < prev_o):
+                    result = cont_res
+                if result.converged:
+                    v_chk_post = (
+                        result.x[v_cols]
+                        if (result.x is not None and v_cols.size > 0 and int(result.x.size) > int(np.max(v_cols)))
+                        else None
+                    )
+                    post_anom = bool(
+                        detect_converged_residual_anomaly(
+                            result.residual,
+                            base_weights,
+                            base_is_pseudo,
+                            float(threshold),
+                            v_values=v_chk_post,
+                            v_min=float(v_min),
+                            v_max=float(v_max),
+                        )
+                    )
+                    if not post_anom:
+                        return result, result.x.copy(), None
+                    conv_anomaly = True
+                elif bool(getattr(result, "_coarse_stopped", False)) and allow_coarse_skip:
+                    return result, x0, None
     warmup_kwargs: Dict[str, Any] = {
         "v_cols": v_cols,
         "a_cols": a_cols,
@@ -395,7 +451,7 @@ def run_initial_robust_warmup_stage(
             x0 = warm_res.x.copy()
 
     still_needs_items = ((not result.converged) and coarse_ok) or conv_anomaly
-    if (hub_usable or int(n_state) >= 2000) and still_needs_items and cand_h.size:
+    if still_needs_items and cand_h.size:
         huber_warmup_items = [
             make_bad_item_fn(int(rp), float(r_hub[int(rp)]), float(sc_val), float(z_hub[int(rp)]))
             for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist())
@@ -2194,7 +2250,7 @@ def run_electric_identify_bad_data(
         residual=result.residual,
         is_pseudo=is_pseudo,
     )
-    if leverage is None and result.gain is None and estimator.n_state <= 5000:
+    if leverage is None and result.gain is None:
         result.gain, _ = build_normal_equations(
             result.H,
             result.residual,
@@ -2245,7 +2301,7 @@ def run_electric_identify_bad_data(
     if result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == normalized.size:
         H_id = result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr()
         if H_id.nnz > 0:
-            jac_norms = np.sqrt(np.asarray(H_id.power(2).sum(axis=1)).ravel())
+            jac_norms = np.sqrt(sparse_row_sq_sum(H_id))
     z_est_thr = deleted_prediction_magnitude_proxy(
         z_vals,
         result.z_est,
@@ -2432,12 +2488,11 @@ def check_electric_removal_singularity(
     prev_spd_bad = bool(getattr(prev_res, "_undamped_spd_failed", False))
     trial_spd_bad = bool(getattr(trial_res, "_undamped_spd_failed", False))
     coarse_flag = bool(getattr(trial_res, "_coarse_stopped", False)) if check_coarse_stopped else False
-    skip_large_rank_chk = (
-        int(n_state) >= 5000
-        and not trial_spd_bad
+    skip_capped_rank_chk = (
+        not trial_spd_bad
         and (bool(getattr(trial_res, "_iter_capped", False)) or coarse_flag)
     )
-    if (trial_spd_bad or (not trial_res.converged)) and not skip_large_rank_chk:
+    if (trial_spd_bad or (not trial_res.converged)) and not skip_capped_rank_chk:
         H_chk = trial_res.H if trial_res.H is not None else prev_res.H
         if H_chk is not None and int(H_chk.shape[0]) == int(n_base):
             if not check_active_structural_full_rank(H_chk, active_mask, masked_weights):
@@ -2468,3 +2523,46 @@ def restore_electric_bdr_runtime(estimator: Any, snap: tuple) -> None:
     acc = getattr(estimator, "_bdr_iter_accum", None)
     if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
         acc[:] = snap[4]
+
+
+def run_electric_bdr_final_restart(
+    result: EstimateResult,
+    *,
+    flat_seed_estimate_fn: Callable[[], EstimateResult],
+    secant_retry_fn: Callable[[EstimateResult, bool], Tuple[bool, EstimateResult]],
+    real_mask: Optional[np.ndarray] = None,
+    weights: Optional[np.ndarray] = None,
+    already_flat_origin: bool = False,
+    prefer_flat_zi_on_seed_fail: bool = True,
+) -> Tuple[bool, EstimateResult]:
+    """统一电侧 BDR 终轮平启动无偏重解（AC / Hybrid 共享）。
+
+    当终解经割线/Huber 降权收敛时，在清洗后量测集上从平启动复验无偏解：
+    1. 若本身源于平启动且活跃真实量测的加权残差已高度一致（稳健半正态尺度 <= 1.25 且 P95 <= 2.5），
+       直接判定当前解无显著局部盆地偏置，跳过昂贵的 7 遍全量重解；
+    2. 触发重解后，若平启动短程 ``flat_seed_estimate_fn`` 未直接收敛，优先向割线凸化传递
+       ``prefer_flat_zi=True``，跳过 3 遍高权零注入锁死普通割线，直接走零注入权同伦快速收敛。
+    """
+    if (
+        already_flat_origin
+        and result.residual is not None
+        and real_mask is not None
+        and weights is not None
+        and int(result.residual.size) == int(weights.size)
+        and np.any(real_mask)
+    ):
+        u_chk = np.sqrt(np.maximum(weights[real_mask], 0.0)) * np.abs(result.residual[real_mask])
+        if u_chk.size >= 8 and np.all(np.isfinite(u_chk)):
+            r_scale = robust_half_normal_scale(u_chk)
+            p95_u = float(np.percentile(u_chk, 95.0))
+            if np.isfinite(r_scale) and r_scale <= 1.25 and p95_u <= 2.5:
+                return False, result
+
+    saved_res = result
+    seed_rs = flat_seed_estimate_fn()
+    if seed_rs.converged:
+        return True, seed_rs
+    ok_sec, sec_res = secant_retry_fn(seed_rs, bool(prefer_flat_zi_on_seed_fail))
+    if ok_sec and sec_res.converged:
+        return True, sec_res
+    return False, saved_res

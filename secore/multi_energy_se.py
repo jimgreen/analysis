@@ -119,6 +119,8 @@ from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
     SEScaleProfile,
+    sparse_col_sq_sum,
+    sparse_row_sq_sum,
     _normal_equation_structural_pattern,
     build_converter_current_curvature_columns,
     build_normal_equations,
@@ -2520,7 +2522,7 @@ class MultiEnergyEstimatorMixin:
                 if is_sparse_matrix(jac_work) and jac_work.nnz > 0:
                     dx_obs = np.maximum(self._multi_energy_state_base_scales(state), 1.0e-6)
                     jac_eq = jac_work @ diags(dx_obs, format="csr")
-                    row_norms = np.sqrt(np.asarray(jac_eq.power(2).sum(axis=1)).reshape(-1))
+                    row_norms = np.sqrt(sparse_row_sq_sum(jac_eq))
                     inv_rn = np.where(row_norms > 0.0, 1.0 / np.maximum(row_norms, 1.0e-30), 1.0)
                     jac_eq = diags(inv_rn, format="csr") @ jac_eq
                 else:
@@ -2980,7 +2982,7 @@ class MultiEnergyEstimatorMixin:
             H_me_pu = H_me_csr.copy()
             if H_me_pu.nnz > 0:
                 H_me_pu.data = H_me_csr.data * me_state_scales[H_me_csr.indices]
-            me_init_sq = np.asarray(H_me_pu.power(2).sum(axis=1)).reshape(-1)
+            me_init_sq = sparse_row_sq_sum(H_me_pu)
             me_ctrl_s_init = int(self.multi_energy_control_measurement_slice.start)
             me_real_mask = (rows < me_ctrl_s_init) & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
             if me_zi_local.size > 0:
@@ -3546,7 +3548,7 @@ class MultiEnergyEstimatorMixin:
             if int(H_pu.shape[0]) == me_hard_eq_cur_s.size and bool(np.any(me_hard_eq_cur_s)):
                 w_m_sub = np.where(me_hard_eq_cur_s, 0.0, weight)
                 if is_sparse_matrix(H_pu):
-                    d_m_pu_s = np.asarray(H_pu.power(2).T @ w_m_sub, dtype=np.float64).ravel()
+                    d_m_pu_s = sparse_col_sq_sum(H_pu, w_m_sub)
                 else:
                     d_m_pu_s = np.sum((np.asarray(H_pu, dtype=np.float64) ** 2) * w_m_sub[:, None], axis=0)
             if has_curv_cols:
@@ -6017,7 +6019,7 @@ class MultiEnergyEstimatorMixin:
                         H_pu_p.data = H_csr_p.data * me_scales[H_csr_p.indices]
                     w_fac_p = w_cur.copy()
                     if eq_rows.size > 0:
-                        h_sq_p = np.maximum(np.asarray(H_pu_p.power(2).sum(axis=1)).reshape(-1), 1.0e-12)
+                        h_sq_p = np.maximum(sparse_row_sq_sum(H_pu_p), 1.0e-12)
                         non_eq_f = np.ones(rows_arr.size, dtype=bool)
                         non_eq_f[eq_rows] = False
                         re_e_p = w_fac_p[non_eq_f] * h_sq_p[non_eq_f]
@@ -6091,7 +6093,7 @@ class MultiEnergyEstimatorMixin:
                         H_th_pu = H_th.copy()
                         H_th_pu.data *= np.repeat(sc_th, np.diff(H_th_pu.indptr))
                         rhs_th = np.asarray(H_th_pu.T @ (w_kkt_m * r_chk_m), dtype=np.float64).ravel()
-                        dg_th = np.asarray(H_th_pu.power(2).T @ w_kkt_m, dtype=np.float64).ravel()
+                        dg_th = sparse_col_sq_sum(H_th_pu, w_kkt_m)
                         if float(np.max(np.abs(rhs_th) / np.maximum(dg_th, 1.0))) <= 1.0e-5:
                             break
                         G_th = (H_th_pu.T @ H_th_pu.multiply(w_kkt_m[:, None])).tocsc()
@@ -6151,7 +6153,7 @@ class MultiEnergyEstimatorMixin:
                                 rhs_pu_m = rhs_pu_m + np.asarray(H_eq_pu.T @ lam_star, dtype=np.float64).ravel()
                     except Exception:
                         pass
-                diag_pu_m = np.asarray(H_pu_m.power(2).T @ np.maximum(w_kkt_m, w_cur), dtype=np.float64).ravel()
+                diag_pu_m = sparse_col_sq_sum(H_pu_m, np.maximum(w_kkt_m, w_cur))
                 if me_v_cols.size:
                     vp_m = res.x[me_v_cols]
                     v_pin_m = me_v_cols[((vp_m <= v_lo + 1.0e-4) & (rhs_pu_m[me_v_cols] < 0.0)) | ((vp_m >= v_hi - 1.0e-4) & (rhs_pu_m[me_v_cols] > 0.0))]
@@ -8403,16 +8405,31 @@ class MultiEnergyEstimatorMixin:
                     _allow_curvature_stall_handoff=True,
                 )
 
-                _try_me_secant_convexification = _me_secant_core
+                _snapshot_fluid_masks = _snapshot_me_fluid_states
+                _restore_fluid_masks = _restore_me_fluid_states
 
-                def _snapshot_fluid_masks():
-                    return _snapshot_me_fluid_states()
+                def _try_me_secant_safe(seed_in: EstimateResult, *, final_unbounded: bool = False) -> EstimateResult:
+                    """带流体运行时状态事务快照保护的割线凸化：失败时无损回滚流体状态，杜绝脏掩码污染下游试算。"""
+                    _snap_sec = _snapshot_fluid_masks()
+                    _res_sec = _me_secant_core(seed_in, final_unbounded=final_unbounded)
+                    if not _res_sec.converged:
+                        _restore_fluid_masks(_snap_sec)
+                    return _res_sec
 
-                def _restore_fluid_masks(snap) -> None:
-                    _restore_me_fluid_states(snap)
-
+                # 若温启动终解本身存在越界/奇点坑污染，跳过脏温启动上的 3 级割线空转，先试平启动再做单次割线凸化
+                _, _warm_dirty_fin = (
+                    _sanitize_me_warm_start(alm_me_res.x, strict_voltage=True)
+                    if (not alm_me_res.converged and alm_me_res.x is not None)
+                    else (None, False)
+                )
+                _warm_sec_skipped = False
                 if not alm_me_res.converged:
-                    alm_me_res = _try_me_secant_convexification(alm_me_res)
+                    if _warm_dirty_fin or not np.isfinite(alm_me_res.objective):
+                        _warm_sec_skipped = True
+                    else:
+                        sec_warm_me = _try_me_secant_safe(alm_me_res)
+                        if sec_warm_me.converged:
+                            alm_me_res = sec_warm_me
                 if not alm_me_res.converged:
                     flat_me_fin = self._estimate_multi_energy(
                         x0=None,
@@ -8431,7 +8448,13 @@ class MultiEnergyEstimatorMixin:
                     ):
                         alm_me_res = flat_me_fin
                     if not alm_me_res.converged:
-                        alm_me_res = _try_me_secant_convexification(alm_me_res)
+                        sec_flat_me = _try_me_secant_safe(alm_me_res)
+                        if sec_flat_me.converged:
+                            alm_me_res = sec_flat_me
+                        elif _warm_sec_skipped and np.isfinite(sec_flat_me.objective) and (
+                            not np.isfinite(alm_me_res.objective) or sec_flat_me.objective < alm_me_res.objective
+                        ):
+                            alm_me_res = sec_flat_me
                 if not alm_me_res.converged:
                     # 优先从已净化温启动点启用 Huber IRLS，仅在温启动不健康或仍未收敛时回退平启动
                     warm_hub_x0 = _sanitize_me_warm_start(alm_me_res.x)[0] if alm_me_res.x is not None else None
@@ -8465,14 +8488,10 @@ class MultiEnergyEstimatorMixin:
                             alm_me_res = hub_me_fin
                             break
                 if not alm_me_res.converged:
-                    # Huber IRLS (k=4.5) 仍未收敛时，以当前最优解执行无截断割线凸化 (c_mult=1.8) 终极精算收口；
-                    # 仅在真正收敛时覆盖，未收敛时无损还原流体子估计器状态快照，杜绝脏状态掩码污染终轮 KKT 认证。
-                    _snap_before_ub = _snapshot_fluid_masks()
-                    sec_fin_ub = _try_me_secant_convexification(alm_me_res, final_unbounded=True)
+                    # Huber IRLS (k=4.5) 仍未收敛时，以当前最优解执行无截断割线凸化 (c_mult=1.8) 终极精算收口
+                    sec_fin_ub = _try_me_secant_safe(alm_me_res, final_unbounded=True)
                     if sec_fin_ub.converged:
                         alm_me_res = sec_fin_ub
-                    else:
-                        _restore_fluid_masks(_snap_before_ub)
                 if alm_me_res.converged or (not result.converged and np.isfinite(alm_me_res.objective)):
                     result = alm_me_res
             # 终解后验一致性重纳入检验（统一调用 se_bdr_engine）：
