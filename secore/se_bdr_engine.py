@@ -1850,6 +1850,7 @@ def build_bucketed_cauchy_secant_weights(
     bucket_width: float = 2.0,
     min_bucket_size: int = 4,
     min_atten: float = 1.0e-4,
+    bg_floor: float = 1.0,
     stat_mask: Optional[np.ndarray] = None,
     fallback_global: bool = False,
     fixed_bucket_ids: Optional[np.ndarray] = None,
@@ -1867,19 +1868,20 @@ def build_bucketed_cauchy_secant_weights(
         else np.floor(np.log10(np.maximum(w_work[real_rows], 1.0e-12)) / float(bucket_width)).astype(np.int64)
     )
     uniq_b = np.unique(b_ids)
+    eff_bg_floor = max(1.0e-3, float(bg_floor))
     if fallback_global:
         stat_vec = (
             np.sqrt(np.maximum(w_work[stat_mask], 0.0)) * np.abs(residual[stat_mask])
             if (stat_mask is not None and np.any(stat_mask))
             else u_all
         )
-        bg_global = max(1.0, float(robust_half_normal_scale(stat_vec)))
+        bg_global = max(eff_bg_floor, float(robust_half_normal_scale(stat_vec)))
         c_vec = np.full(real_rows.size, float(c_mult) * bg_global, dtype=np.float64)
         if uniq_b.size >= 2:
             for b_val in uniq_b.tolist():
                 bm = b_ids == int(b_val)
                 if int(np.count_nonzero(bm)) >= int(min_bucket_size):
-                    c_vec[bm] = float(c_mult) * max(1.0, float(robust_half_normal_scale(u_all[bm])))
+                    c_vec[bm] = float(c_mult) * max(eff_bg_floor, float(robust_half_normal_scale(u_all[bm])))
         out_m = u_all > c_vec
         if not np.any(out_m):
             return False
@@ -1894,7 +1896,7 @@ def build_bucketed_cauchy_secant_weights(
         if int(np.count_nonzero(bm)) < int(min_bucket_size):
             continue
         u_sub = u_all[bm]
-        bg_sub = max(1.0, float(robust_half_normal_scale(u_sub)))
+        bg_sub = max(eff_bg_floor, float(robust_half_normal_scale(u_sub)))
         c_sub = float(c_mult) * bg_sub
         out_sub = u_sub > c_sub
         if not np.any(out_sub):
@@ -1918,32 +1920,47 @@ def run_electric_secant_convexification(
     min_bucket_size: int = 4,
     bucket_width: float = 2.0,
     min_atten: float = 1.0e-4,
+    bg_floor: float = 1.0,
     objective_scale: float = 0.5,
+    init_x: Optional[np.ndarray] = None,
+    init_residual: Optional[np.ndarray] = None,
+    zi_homotopy_mask: Optional[np.ndarray] = None,
+    zi_cap_seq: Optional[Sequence[Optional[float]]] = None,
 ) -> Tuple[bool, EstimateResult]:
     """电侧三路（AC / DC / Hybrid）统一的分桶 Cauchy-Lorentz 割线凸化阶段。
 
-    一旦某阶段收敛，立即按真实 ``masked_weights`` 还原 ``objective``（严格遵守 ``0.5 * sum(w*r^2)``），
-    置 ``_factor_deferred = True`` 并清空估计算子上的软权因子缓存，避免下游复检误用软化权重因子。
+    支持可选零注入权重同伦上限序列 ``zi_cap_seq``（例如 ``(20.0, 1e3, None)``），
+    用于在残留大量未删坏数据与高权零注入约束并存时同步破除 Maratos 弯曲流形锁死；
+    仅在未施加零注入限幅的全权阶段收敛时才接受终解，并按真实 ``masked_weights``
+    还原 ``objective``（严格遵守 ``0.5 * sum(w*r^2)``），同时清空估计算子上的软权因子缓存。
     """
     n_base = int(masked_weights.size)
+    if result.converged:
+        return False, result
+    cur_x = init_x if init_x is not None else result.x
+    cur_r = init_residual if init_residual is not None else result.residual
     if (
-        result.converged
-        or result.x is None
-        or not np.all(np.isfinite(result.x))
-        or result.residual is None
-        or int(result.residual.size) != n_base
+        cur_x is None
+        or not np.all(np.isfinite(cur_x))
+        or cur_r is None
+        or int(cur_r.size) != n_base
     ):
         return False, result
     if int(np.count_nonzero(real_mask)) < int(min_real_rows):
         return False, result
 
-    cur_x = result.x
-    cur_r = result.residual
     w_work = masked_weights.copy()
     r_idx_all = np.flatnonzero(real_mask)
     fixed_b_ids = np.floor(
         np.log10(np.maximum(w_work[r_idx_all], 1.0e-12)) / float(bucket_width)
     ).astype(np.int64)
+    has_zi_hom = bool(
+        zi_homotopy_mask is not None
+        and zi_cap_seq is not None
+        and int(np.asarray(zi_homotopy_mask).size) == n_base
+        and np.any(zi_homotopy_mask)
+    )
+    zi_mask_b = np.asarray(zi_homotopy_mask, dtype=bool) if has_zi_hom else None
 
     saved_chol_fac = getattr(estimator, "_last_estimate_cholmod_factor", None)
     saved_lin_fac = getattr(estimator, "_last_estimate_linear_factor", None)
@@ -1961,13 +1978,25 @@ def run_electric_secant_convexification(
                 bucket_width=bucket_width,
                 min_bucket_size=min_bucket_size,
                 min_atten=min_atten,
+                bg_floor=bg_floor,
                 fallback_global=False,
                 fixed_bucket_ids=fixed_b_ids,
             )
-            if not any_out:
+            zi_cap_cur = (
+                zi_cap_seq[stg_i]
+                if (has_zi_hom and zi_cap_seq is not None and stg_i < len(zi_cap_seq))
+                else None
+            )
+            zi_capped = bool(zi_mask_b is not None and zi_cap_cur is not None and float(zi_cap_cur) > 0.0)
+            if (not any_out) and (not zi_capped) and (stg_i == 0 or not has_zi_hom):
                 break
-            sec_res = estimate_stage_fn(cur_x, w_work, int(stg_i))
-            if sec_res.converged:
+            w_stage = (
+                np.where(zi_mask_b, np.minimum(w_work, float(zi_cap_cur)), w_work)
+                if zi_capped
+                else w_work
+            )
+            sec_res = estimate_stage_fn(cur_x, w_stage, int(stg_i))
+            if sec_res.converged and not zi_capped:
                 if sec_res.residual is not None and int(sec_res.residual.size) == n_base:
                     sec_res.objective = float(objective_scale) * float(
                         np.dot(masked_weights, sec_res.residual * sec_res.residual)

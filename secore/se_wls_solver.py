@@ -880,180 +880,261 @@ def run_frozen_h0_plbfgs_polish(
     gp_fn: Optional[Callable[[np.ndarray, float], Any]] = None,
     beta: float = 1.0e-2,
     max_steps: int = 40,
+    max_extend_steps: int = 120,
+    max_reanchors: int = 3,
     memory: int = 12,
     kkt_tol: float = 5.0e-6,
+    va_end: Optional[int] = None,
+    endgame_mode: bool = False,
+    tol: float = 1.0e-6,
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]]:
     """冻结稳定预条件器 H_0 = (G(x_0) + β D)^{-1} 的零新增分解 P-LBFGS 尾部抛光。
 
     在强弯曲/负二阶曲率大残差谷中，外层信赖域反复调节阻尼会不断改写 H_0 尺度并重置 AA，
-    引发周期 5~7 步阻尼乒乓。本函数仅做 1 次 CHOLMOD/PARDISO 稳定阻尼分解，在后续
-    max_steps 步中保持恒定预条件度量执行经典双循环 L-BFGS + 回溯线搜索，最后可选叠精确
-    Golub-Pereyra 线性子块投影，以极低代价消除周期乒乓并将投影 KKT 梯度压至驻点精度。
+    引发周期 5~7 步阻尼乒乓。本函数单轮仅做 1 次 CHOLMOD/PARDISO 稳定阻尼分解，在后续
+    max_steps（及持续下降冲刺时的 max_extend_steps）步中保持恒定预条件度量执行经典双循环
+    L-BFGS + 回溯线搜索，最后可选叠精确 Golub-Pereyra 线性子块投影；若单轮带来显著目标
+    下降（>= 0.1%）且尚未抵达驻点，则自动在最新状态重锚 H_0 续抛（最多 ``max_reanchors`` 次），
+    以极低代价滑过长弯曲谷底并将投影 KKT 梯度压至驻点精度。
+    当 ``endgame_mode=True`` 时启用全对角均质阻尼（免疫零注入切平面锁死）并按核心/全量投影 KKT
+    驻点条件提前结束，用于主循环未收敛终局的负曲率谷底收尾。
     返回 ``(x_best, z_best, r_best, obj_best, kkt_inf, core_step)``；无改善返回 ``None``。
     """
-    from scipy.sparse import csc_matrix as _csc, hstack as _hstack
+    va_kkt_lim = max(1.0e-4, 100.0 * float(tol))
+    all_kkt_lim = max(5.0e-3, 5000.0 * float(tol))
 
-    n_st = int(x_start.size)
-    if n_st == 0 or not np.isfinite(obj_start):
-        return None
-    w_pos = np.maximum(np.asarray(weight, dtype=np.float64), 0.0)
-    sw = np.sqrt(w_pos)
-    x_c = x_start.copy()
-    z_c, r_c, o_c = eval_zr_fn(x_c)
-    if not np.isfinite(o_c):
-        return None
-    H0 = jac_fn(x_c)
-    if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st:
-        return None
-    H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
-    rhs0 = np.asarray(H0_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
-    free = np.ones(n_st, dtype=bool)
-    if v_cols.size > 0:
-        vp = x_c[v_cols]
-        rp = rhs0[v_cols]
-        pin_v = v_cols[((vp <= float(v_min) + 5.0e-4) & (rp < 0.0)) | ((vp >= float(v_max) - 5.0e-4) & (rp > 0.0))]
-        if pin_v.size > 0:
-            free[pin_v] = False
-    A0 = (H0_csr.T.multiply(sw[None, :])).tocsc()
-    cm0 = constraint_col_mask
-    if not bool(np.all(free)):
-        a0_d = A0.data.copy()
-        a0_d[~free[A0.indices]] = 0.0
-        A0_z = _csc((a0_d, A0.indices, A0.indptr), shape=A0.shape, copy=False)
-        pin_idx = np.flatnonzero(~free)
-        E_p = _csc(
-            (np.ones(pin_idx.size, dtype=np.float64), pin_idx.astype(np.int32), np.arange(pin_idx.size + 1, dtype=np.int32)),
-            shape=(n_st, int(pin_idx.size)),
-        )
-        A0 = _hstack([A0_z, E_p], format="csc")
-        if cm0 is not None:
-            cm0 = np.concatenate((np.asarray(cm0, dtype=bool).ravel(), np.zeros(int(pin_idx.size), dtype=bool)))
-    slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
-    try:
-        dx0, _ = slv.solve(
-            A0,
-            np.where(free, rhs0, 0.0),
-            return_factor_diag=False,
-            damping=float(beta),
-            auto_scale=True,
-            constraint_col_mask=cm0,
-        )
-        if dx0.size != n_st or not np.all(np.isfinite(dx0)):
-            return None
-    except Exception:
-        return None
-
-    def _h0_apply(vec: np.ndarray) -> Optional[np.ndarray]:
-        out = slv.solve_with_cached_factor_scaled(np.where(free, vec, 0.0))
-        if out is None or out.size != n_st or not np.all(np.isfinite(out)):
-            return None
-        return np.where(free, out, 0.0)
-
-    lb = PreconditionedLBFGS(memory=memory)
-    improved = False
-    last_kkt = np.inf
-    last_core_dx = np.inf
-    for _step in range(int(max_steps)):
-        Hk = H0_csr if _step == 0 else jac_fn(x_c)
-        if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
-            break
-        Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
-        rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
-        gk = -rhsk
-        dgk = np.asarray(Hk_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
-        last_kkt = float(np.max(np.abs(rhsk[free]) / np.maximum(dgk[free], 1.0))) if np.any(free) else 0.0
-        lb.observe(x_c, gk, active_mask=free)
-        d_dir = lb.compute_direction(gk, _h0_apply, active_mask=free)
-        if d_dir is None:
-            d_dir = _h0_apply(rhsk)
-        if d_dir is None or not np.all(np.isfinite(d_dir)):
-            break
-        mv = float(np.max(np.abs(d_dir[v_cols]))) if v_cols.size else 0.0
-        ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
-        last_core_dx = max(mv, ma)
-        if last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
-            break
-        sc = 1.0
-        if mv > 0.35:
-            sc = min(sc, 0.35 / mv)
-        if ma > 0.75:
-            sc = min(sc, 0.75 / ma)
-        acc_p = False
-        using_lbfgs_dir = lb.pair_count >= 2
-        ls_slope_p = -float(np.dot(rhsk, d_dir))
-        if using_lbfgs_dir:
-            # L-BFGS 方向若在常规回溯区间 (1 -> 0.1) 内不能下降，说明旧割线曲率已过时，应立即 reset 退回正定 H_0 方向，
-            # 严禁以 1e-5 微步勉强接受从而阻止 L-BFGS 刷新
-            for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):
-                xn = x_c + al_p * d_dir
-                if wrap_angles_fn is not None:
-                    wrap_angles_fn(xn)
-                if retract_fn is not None:
-                    retract_fn(x_c, xn)
-                if v_cols.size > 0:
-                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
-                if oob_fn(xn):
-                    continue
-                zn, rn, on = eval_zr_fn(xn)
-                if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
-                    x_c, z_c, r_c, o_c = xn, zn, rn, on
-                    acc_p = True
-                    improved = True
-                    break
+    def _compute_va_all_kkt(rhs_v: np.ndarray, dg_v: np.ndarray, free_m: np.ndarray) -> Tuple[float, float]:
+        sc_g = np.abs(rhs_v) / np.maximum(dg_v, 1.0)
+        sc_g = np.where(free_m, sc_g, 0.0)
+        k_all = float(np.max(sc_g)) if sc_g.size else 0.0
+        if va_end is not None and 0 < int(va_end) < int(sc_g.size):
+            k_va = float(np.max(sc_g[: int(va_end)]))
         else:
-            # 精确正定预条件方向 H_0 g 遇高曲率陡壁时，采用 Nocedal & Wright 二次插值回溯精确定位抛物线极小步长 α*，
-            # 使下一步 L-BFGS 立即学到真实二阶曲率
-            al_p = float(sc)
-            for _ls_p in range(8):
-                xn = x_c + al_p * d_dir
-                if wrap_angles_fn is not None:
-                    wrap_angles_fn(xn)
-                if retract_fn is not None:
-                    retract_fn(x_c, xn)
-                if v_cols.size > 0:
-                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
-                if oob_fn(xn):
-                    al_p *= 0.5
-                    continue
-                zn, rn, on = eval_zr_fn(xn)
-                if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
-                    x_c, z_c, r_c, o_c = xn, zn, rn, on
-                    acc_p = True
-                    improved = True
+            k_va = k_all
+        return k_va, k_all
+
+    def _single_h0_polish(
+        x_in: np.ndarray,
+        obj_in: float,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, bool]]:
+        from scipy.sparse import csc_matrix as _csc, hstack as _hstack
+
+        n_st = int(x_in.size)
+        if n_st == 0 or not np.isfinite(obj_in):
+            return None
+        w_pos = np.maximum(np.asarray(weight, dtype=np.float64), 0.0)
+        sw = np.sqrt(w_pos)
+        x_c = x_in.copy()
+        z_c, r_c, o_c = eval_zr_fn(x_c)
+        if not np.isfinite(o_c):
+            return None
+        H0 = jac_fn(x_c)
+        if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st:
+            return None
+        H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
+        rhs0 = np.asarray(H0_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+        free = np.ones(n_st, dtype=bool)
+        if v_cols.size > 0:
+            vp = x_c[v_cols]
+            rp = rhs0[v_cols]
+            pin_v = v_cols[((vp <= float(v_min) + 5.0e-4) & (rp < 0.0)) | ((vp >= float(v_max) - 5.0e-4) & (rp > 0.0))]
+            if pin_v.size > 0:
+                free[pin_v] = False
+        A0 = (H0_csr.T.multiply(sw[None, :])).tocsc()
+        cm0 = None if endgame_mode else constraint_col_mask
+        if not bool(np.all(free)):
+            a0_d = A0.data.copy()
+            a0_d[~free[A0.indices]] = 0.0
+            A0_z = _csc((a0_d, A0.indices, A0.indptr), shape=A0.shape, copy=False)
+            pin_idx = np.flatnonzero(~free)
+            E_p = _csc(
+                (np.ones(pin_idx.size, dtype=np.float64), pin_idx.astype(np.int32), np.arange(pin_idx.size + 1, dtype=np.int32)),
+                shape=(n_st, int(pin_idx.size)),
+            )
+            A0 = _hstack([A0_z, E_p], format="csc")
+            if cm0 is not None:
+                cm0 = np.concatenate((np.asarray(cm0, dtype=bool).ravel(), np.zeros(int(pin_idx.size), dtype=bool)))
+        slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+        try:
+            dx0, _ = slv.solve(
+                A0,
+                np.where(free, rhs0, 0.0),
+                return_factor_diag=False,
+                damping=float(beta),
+                auto_scale=True,
+                constraint_col_mask=cm0,
+            )
+            if dx0.size != n_st or not np.all(np.isfinite(dx0)):
+                return None
+        except Exception:
+            return None
+
+        def _h0_apply(vec: np.ndarray) -> Optional[np.ndarray]:
+            out = slv.solve_with_cached_factor_scaled(np.where(free, vec, 0.0))
+            if out is None or out.size != n_st or not np.all(np.isfinite(out)):
+                return None
+            return np.where(free, out, 0.0)
+
+        lb = PreconditionedLBFGS(memory=memory)
+        improved = False
+        endgame_hit = False
+        last_kkt = np.inf
+        last_va_kkt = np.inf
+        last_core_dx = np.inf
+        kkt0 = np.inf
+        base_steps = max(1, int(max_steps))
+        hard_steps = max(base_steps, int(max_extend_steps))
+        obj_hist: List[float] = [float(o_c)]
+        for _step in range(hard_steps):
+            if _step >= base_steps:
+                win_ref = obj_hist[-11] if len(obj_hist) >= 11 else obj_hist[0]
+                recent_ref = obj_hist[-6] if len(obj_hist) >= 6 else obj_hist[0]
+                near_valley = bool(
+                    np.isfinite(last_kkt)
+                    and last_kkt <= 5.0e-2
+                    and np.isfinite(last_core_dx)
+                    and last_core_dx <= 0.35
+                )
+                still_dropping = near_valley and ((win_ref - o_c) > max(1.0e-6, 1.0e-4 * (abs(o_c) + 1.0)))
+                kkt_sprinting = (
+                    near_valley
+                    and np.isfinite(kkt0)
+                    and kkt0 > 0.0
+                    and last_kkt <= 0.5 * kkt0
+                    and (recent_ref - o_c) > max(1.0e-10, 1.0e-7 * (abs(o_c) + 1.0))
+                )
+                if not (still_dropping or kkt_sprinting):
                     break
-                if np.isfinite(on) and ls_slope_p < 0.0:
-                    denom_p = 2.0 * (on - o_c - ls_slope_p * al_p)
-                    if np.isfinite(denom_p) and denom_p > 1.0e-30:
-                        al_q = (-ls_slope_p * al_p * al_p) / denom_p
-                        min_frac_p = 0.1 if _ls_p < 2 else 1.0e-5
-                        al_p = float(np.clip(al_q, min_frac_p * al_p, 0.5 * al_p))
+            Hk = H0_csr if _step == 0 else jac_fn(x_c)
+            if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
+                break
+            Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
+            rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+            gk = -rhsk
+            dgk = np.asarray(Hk_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
+            last_va_kkt, last_kkt = _compute_va_all_kkt(rhsk, dgk, free)
+            if _step == 0:
+                kkt0 = last_kkt
+            lb.observe(x_c, gk, active_mask=free)
+            d_dir = lb.compute_direction(gk, _h0_apply, active_mask=free)
+            if d_dir is None:
+                d_dir = _h0_apply(rhsk)
+            if d_dir is None or not np.all(np.isfinite(d_dir)):
+                break
+            mv = float(np.max(np.abs(d_dir[v_cols]))) if v_cols.size else 0.0
+            ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
+            last_core_dx = max(mv, ma)
+            if endgame_mode and last_va_kkt <= va_kkt_lim and last_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
+                endgame_hit = True
+                break
+            if last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
+                break
+            sc = 1.0
+            if mv > 0.35:
+                sc = min(sc, 0.35 / mv)
+            if ma > 0.75:
+                sc = min(sc, 0.75 / ma)
+            acc_p = False
+            using_lbfgs_dir = lb.pair_count >= 2
+            ls_slope_p = -float(np.dot(rhsk, d_dir))
+            if using_lbfgs_dir:
+                for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):
+                    xn = x_c + al_p * d_dir
+                    if wrap_angles_fn is not None:
+                        wrap_angles_fn(xn)
+                    if retract_fn is not None:
+                        retract_fn(x_c, xn)
+                    if v_cols.size > 0:
+                        xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+                    if oob_fn(xn):
+                        continue
+                    zn, rn, on = eval_zr_fn(xn)
+                    if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
+                        x_c, z_c, r_c, o_c = xn, zn, rn, on
+                        acc_p = True
+                        improved = True
+                        break
+            else:
+                al_p = float(sc)
+                for _ls_p in range(8):
+                    xn = x_c + al_p * d_dir
+                    if wrap_angles_fn is not None:
+                        wrap_angles_fn(xn)
+                    if retract_fn is not None:
+                        retract_fn(x_c, xn)
+                    if v_cols.size > 0:
+                        xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+                    if oob_fn(xn):
+                        al_p *= 0.5
+                        continue
+                    zn, rn, on = eval_zr_fn(xn)
+                    if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
+                        x_c, z_c, r_c, o_c = xn, zn, rn, on
+                        acc_p = True
+                        improved = True
+                        break
+                    if np.isfinite(on) and ls_slope_p < 0.0:
+                        denom_p = 2.0 * (on - o_c - ls_slope_p * al_p)
+                        if np.isfinite(denom_p) and denom_p > 1.0e-30:
+                            al_q = (-ls_slope_p * al_p * al_p) / denom_p
+                            min_frac_p = 0.1 if _ls_p < 2 else 1.0e-5
+                            al_p = float(np.clip(al_q, min_frac_p * al_p, 0.5 * al_p))
+                        else:
+                            al_p *= 0.25
                     else:
                         al_p *= 0.25
-                else:
-                    al_p *= 0.25
-                if al_p < 1.0e-10:
-                    break
-        if not acc_p:
-            if lb.pair_count > 0:
-                lb.reset()
-                continue
-            break
+                    if al_p < 1.0e-10:
+                        break
+            if not acc_p:
+                if lb.pair_count > 0:
+                    lb.reset()
+                    continue
+                break
+            obj_hist.append(float(o_c))
 
-    if gp_fn is not None and np.isfinite(o_c):
-        try:
-            gp_out = gp_fn(x_c, o_c)
-            if gp_out is not None and np.isfinite(gp_out[3]) and gp_out[3] < o_c:
-                x_c, z_c, r_c, o_c = gp_out
-                improved = True
-        except Exception:
-            pass
-    if not improved and o_c >= obj_start:
-        return None
-    # 抛光后复核最终投影 KKT 残差
-    Hf = jac_fn(x_c)
-    if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
-        Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
-        rhsf = np.asarray(Hf_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
-        dgf = np.asarray(Hf_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
-        last_kkt = float(np.max(np.abs(rhsf[free]) / np.maximum(dgf[free], 1.0))) if np.any(free) else 0.0
-    return x_c, z_c, r_c, o_c, last_kkt, last_core_dx
+        if gp_fn is not None and np.isfinite(o_c) and not endgame_hit:
+            try:
+                gp_out = gp_fn(x_c, o_c)
+                if gp_out is not None and np.isfinite(gp_out[3]) and gp_out[3] < o_c:
+                    x_c, z_c, r_c, o_c = gp_out
+                    improved = True
+            except Exception:
+                pass
+        if not improved and not endgame_hit and o_c >= obj_in:
+            return None
+        Hf = jac_fn(x_c)
+        if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
+            Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
+            rhsf = np.asarray(Hf_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+            dgf = np.asarray(Hf_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
+            last_va_kkt, last_kkt = _compute_va_all_kkt(rhsf, dgf, free)
+            if endgame_mode and last_va_kkt <= va_kkt_lim and last_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
+                endgame_hit = True
+        return x_c, z_c, r_c, o_c, last_kkt, last_core_dx, endgame_hit
+
+    cur_x = x_start
+    cur_o = float(obj_start)
+    best_res: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]] = None
+    n_rounds = 1 + max(0, int(max_reanchors))
+    for _rr in range(n_rounds):
+        res_r = _single_h0_polish(cur_x, cur_o)
+        if res_r is None:
+            break
+        drop_r = cur_o - float(res_r[3])
+        best_res = (res_r[0], res_r[1], res_r[2], res_r[3], res_r[4], res_r[5])
+        cur_x = res_r[0]
+        cur_o = float(res_r[3])
+        if res_r[6]:
+            break
+        if float(res_r[4]) <= max(5.0e-5, float(kkt_tol)) and float(res_r[5]) <= 5.0e-3:
+            break
+        if endgame_mode:
+            if drop_r < max(1.0e-4, 1.0e-4 * abs(cur_o)):
+                break
+        else:
+            # 仅当已进入近谷底高曲率区间且本轮产生实质目标下降时重锚 H_0 续抛，防止远端大步长区白耗重分解
+            if float(res_r[4]) > 1.0e-2 or float(res_r[5]) > 1.0e-1:
+                break
+            if drop_r < max(1.0e-4, 1.0e-3 * abs(cur_o)):
+                break
+    return best_res
