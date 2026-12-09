@@ -913,6 +913,25 @@ def run_frozen_h0_plbfgs_polish(
             k_va = k_all
         return k_va, k_all
 
+    def _active_box_free_mask(xv: np.ndarray, rhsv: np.ndarray, n_st: int) -> np.ndarray:
+        free_m = np.ones(n_st, dtype=bool)
+        if v_cols.size > 0:
+            vp = xv[v_cols]
+            rp = rhsv[v_cols]
+            pin_v = v_cols[
+                ((vp <= float(v_min) + 5.0e-4) & (rp < 0.0))
+                | ((vp >= float(v_max) - 5.0e-4) & (rp > 0.0))
+            ]
+            if pin_v.size > 0:
+                free_m[pin_v] = False
+        return free_m
+
+    def _weighted_jac_diag(H_csr: Any, w_pos: np.ndarray, n_st: int) -> np.ndarray:
+        if H_csr.nnz == 0:
+            return np.zeros(n_st, dtype=np.float64)
+        row_w = np.repeat(w_pos, np.diff(H_csr.indptr))
+        return np.bincount(H_csr.indices, weights=(H_csr.data * H_csr.data) * row_w, minlength=n_st)
+
     def _single_h0_polish(
         x_in: np.ndarray,
         obj_in: float,
@@ -933,13 +952,8 @@ def run_frozen_h0_plbfgs_polish(
             return None
         H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
         rhs0 = np.asarray(H0_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
-        free = np.ones(n_st, dtype=bool)
-        if v_cols.size > 0:
-            vp = x_c[v_cols]
-            rp = rhs0[v_cols]
-            pin_v = v_cols[((vp <= float(v_min) + 5.0e-4) & (rp < 0.0)) | ((vp >= float(v_max) - 5.0e-4) & (rp > 0.0))]
-            if pin_v.size > 0:
-                free[pin_v] = False
+        dg0 = _weighted_jac_diag(H0_csr, w_pos, n_st)
+        free = _active_box_free_mask(x_c, rhs0, n_st)
         A0 = (H0_csr.T.multiply(sw[None, :])).tocsc()
         cm0 = None if endgame_mode else constraint_col_mask
         if not bool(np.all(free)):
@@ -985,6 +999,27 @@ def run_frozen_h0_plbfgs_polish(
         base_steps = max(1, int(max_steps))
         hard_steps = max(base_steps, int(max_extend_steps))
         obj_hist: List[float] = [float(o_c)]
+        cached_grad: Optional[Tuple[Any, np.ndarray, np.ndarray]] = (H0_csr, rhs0, dg0)
+
+        def _try_polish_step(d_vec: np.ndarray, al_p: float) -> Tuple[bool, float]:
+            nonlocal x_c, z_c, r_c, o_c, improved, cached_grad
+            xn = x_c + al_p * d_vec
+            if wrap_angles_fn is not None:
+                wrap_angles_fn(xn)
+            if retract_fn is not None:
+                retract_fn(x_c, xn)
+            if v_cols.size > 0:
+                xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+            if oob_fn(xn):
+                return False, float("nan")
+            zn, rn, on = eval_zr_fn(xn)
+            if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
+                x_c, z_c, r_c, o_c = xn, zn, rn, on
+                improved = True
+                cached_grad = None
+                return True, float(on)
+            return False, float(on)
+
         for _step in range(hard_steps):
             if _step >= base_steps:
                 win_ref = obj_hist[-11] if len(obj_hist) >= 11 else obj_hist[0]
@@ -1005,13 +1040,17 @@ def run_frozen_h0_plbfgs_polish(
                 )
                 if not (still_dropping or kkt_sprinting):
                     break
-            Hk = H0_csr if _step == 0 else jac_fn(x_c)
-            if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
-                break
-            Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
-            rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+            if cached_grad is None:
+                Hk = jac_fn(x_c)
+                if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
+                    break
+                Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
+                rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+                dgk = _weighted_jac_diag(Hk_csr, w_pos, n_st)
+                cached_grad = (Hk_csr, rhsk, dgk)
+            else:
+                Hk_csr, rhsk, dgk = cached_grad
             gk = -rhsk
-            dgk = np.asarray(Hk_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
             last_va_kkt, last_kkt = _compute_va_all_kkt(rhsk, dgk, free)
             if _step == 0:
                 kkt0 = last_kkt
@@ -1039,41 +1078,18 @@ def run_frozen_h0_plbfgs_polish(
             ls_slope_p = -float(np.dot(rhsk, d_dir))
             if using_lbfgs_dir:
                 for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):
-                    xn = x_c + al_p * d_dir
-                    if wrap_angles_fn is not None:
-                        wrap_angles_fn(xn)
-                    if retract_fn is not None:
-                        retract_fn(x_c, xn)
-                    if v_cols.size > 0:
-                        xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
-                    if oob_fn(xn):
-                        continue
-                    zn, rn, on = eval_zr_fn(xn)
-                    if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
-                        x_c, z_c, r_c, o_c = xn, zn, rn, on
-                        acc_p = True
-                        improved = True
+                    acc_p, _ = _try_polish_step(d_dir, al_p)
+                    if acc_p:
                         break
             else:
                 al_p = float(sc)
                 for _ls_p in range(8):
-                    xn = x_c + al_p * d_dir
-                    if wrap_angles_fn is not None:
-                        wrap_angles_fn(xn)
-                    if retract_fn is not None:
-                        retract_fn(x_c, xn)
-                    if v_cols.size > 0:
-                        xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
-                    if oob_fn(xn):
-                        al_p *= 0.5
-                        continue
-                    zn, rn, on = eval_zr_fn(xn)
-                    if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
-                        x_c, z_c, r_c, o_c = xn, zn, rn, on
-                        acc_p = True
-                        improved = True
+                    acc_p, on = _try_polish_step(d_dir, al_p)
+                    if acc_p:
                         break
-                    if np.isfinite(on) and ls_slope_p < 0.0:
+                    if np.isnan(on):
+                        al_p *= 0.5
+                    elif np.isfinite(on) and ls_slope_p < 0.0:
                         denom_p = 2.0 * (on - o_c - ls_slope_p * al_p)
                         if np.isfinite(denom_p) and denom_p > 1.0e-30:
                             al_q = (-ls_slope_p * al_p * al_p) / denom_p
@@ -1098,16 +1114,22 @@ def run_frozen_h0_plbfgs_polish(
                 if gp_out is not None and np.isfinite(gp_out[3]) and gp_out[3] < o_c:
                     x_c, z_c, r_c, o_c = gp_out
                     improved = True
+                    cached_grad = None
             except Exception:
                 pass
         if not improved and not endgame_hit and o_c >= obj_in:
             return None
-        Hf = jac_fn(x_c)
-        if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
-            Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
-            rhsf = np.asarray(Hf_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
-            dgf = np.asarray(Hf_csr.power(2).T @ w_pos, dtype=np.float64).ravel()
-            last_va_kkt, last_kkt = _compute_va_all_kkt(rhsf, dgf, free)
+        if cached_grad is None:
+            Hf = jac_fn(x_c)
+            if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
+                Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
+                rhsf = np.asarray(Hf_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+                dgf = _weighted_jac_diag(Hf_csr, w_pos, n_st)
+                cached_grad = (Hf_csr, rhsf, dgf)
+        if cached_grad is not None:
+            _, rhsf, dgf = cached_grad
+            free_f = _active_box_free_mask(x_c, rhsf, n_st)
+            last_va_kkt, last_kkt = _compute_va_all_kkt(rhsf, dgf, free_f)
             if endgame_mode and last_va_kkt <= va_kkt_lim and last_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
                 endgame_hit = True
         return x_c, z_c, r_c, o_c, last_kkt, last_core_dx, endgame_hit

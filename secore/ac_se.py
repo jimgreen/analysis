@@ -12976,7 +12976,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and not curv_stall_exited
             and not ac_bdr_coarse_allowed
             and not _allow_curvature_stall_handoff
+            and not _skip_terminal_alm
             and _max_iter_cap is None
+            and eff_iter_limit >= 40
             and not _state_out_of_bounds(x)
         ):
             # 终局大残差负曲率谷底收尾：仅在主循环未收敛退出时触发（对已收敛算例零开销、零扰动）。
@@ -13022,116 +13024,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     )
                     return ok_st, va_k, all_k
 
-                eg_total_iters = int(iteration)
-                for _eg_cyc in range(3):
-                    obj_before_eg = float(objective)
-                    pol_eg = run_frozen_h0_plbfgs_polish(
-                        x,
-                        obj_before_eg,
-                        weight,
-                        eval_zr_fn=_eval_zr_eg,
-                        jac_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
-                        v_cols=v_cols_box.astype(np.int64, copy=False),
-                        a_cols=a_cols_eg,
-                        v_min=v_min_bound,
-                        v_max=v_max_bound,
-                        oob_fn=_state_out_of_bounds,
-                        wrap_angles_fn=_wrap_ac_angles_s1,
-                        constraint_col_mask=None,
-                        gp_fn=None,
-                        beta=2.0e-2,
-                        max_steps=100,
-                        max_extend_steps=100,
-                        max_reanchors=9,
-                        memory=20,
-                        va_end=va_end_eg,
-                        endgame_mode=True,
-                        tol=self.tol,
-                    )
-                    if pol_eg is None:
-                        break
-                    x_e, z_e, r_e, o_e, _k_e, cdx_e = pol_eg
-                    if not (np.isfinite(o_e) and o_e < objective and not _state_out_of_bounds(x_e)):
-                        break
-                    x = x_e
-                    z_est[:] = z_e
-                    residual[:] = r_e
-                    objective = float(o_e)
-                    final_quantities_current = False
-                    ok_eg, va_k_eg, _all_k_eg = _check_eg_stationary(x, residual, cdx_e)
-                    if ok_eg:
-                        converged = True
-                        max_correction = min(max_correction, max(va_k_eg, cdx_e))
-                        break
-                    if objective >= 0.98 * obj_before_eg:
-                        # 未发生显著盆地迁移：说明已在局部谷底，补 1 次纯全对角 P-LBFGS 驻点收尾后退出
-                        pol_fin = run_frozen_h0_plbfgs_polish(
-                            x,
-                            float(objective),
-                            weight,
-                            eval_zr_fn=_eval_zr_eg,
-                            jac_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
-                            v_cols=v_cols_box.astype(np.int64, copy=False),
-                            a_cols=a_cols_eg,
-                            v_min=v_min_bound,
-                            v_max=v_max_bound,
-                            oob_fn=_state_out_of_bounds,
-                            wrap_angles_fn=_wrap_ac_angles_s1,
-                            constraint_col_mask=None,
-                            gp_fn=None,
-                            beta=2.0e-2,
-                            max_steps=100,
-                            max_extend_steps=100,
-                            max_reanchors=15,
-                            memory=20,
-                            va_end=va_end_eg,
-                            endgame_mode=True,
-                            tol=self.tol,
-                        )
-                        if pol_fin is not None:
-                            x_f, z_f, r_f, o_f, _k_f, cdx_f = pol_fin
-                            if np.isfinite(o_f) and o_f < objective and not _state_out_of_bounds(x_f):
-                                x = x_f
-                                z_est[:] = z_f
-                                residual[:] = r_f
-                                objective = float(o_f)
-                                final_quantities_current = False
-                                ok_f, va_kf, _all_kf = _check_eg_stationary(x, residual, cdx_f)
-                                if ok_f:
-                                    converged = True
-                                    max_correction = min(max_correction, max(va_kf, cdx_f))
-                        break
-                    # 显著越岭迁移至新盆地：执行 1 次防递归短程热续解 (上限 120 步)
-                    self._in_endgame_polish = True
-                    try:
-                        eg_gn_res = self.estimate(
-                            measurements,
-                            x0=x.copy(),
-                            verbose=verbose,
-                            final_diagnostics=final_diagnostics,
-                            observability=observability,
-                            _weight_override=_weight_override,
-                            _value_override=_value_override,
-                            _max_iter_cap=120,
-                        )
-                    finally:
-                        self._in_endgame_polish = False
-                    eg_total_iters += int(eg_gn_res.iterations)
-                    if eg_gn_res.converged:
-                        eg_gn_res.iterations = eg_total_iters
-                        return eg_gn_res
-                    if (
-                        np.isfinite(eg_gn_res.objective)
-                        and eg_gn_res.objective < objective
-                        and not _state_out_of_bounds(eg_gn_res.x)
-                    ):
-                        x = eg_gn_res.x.copy()
-                        self.evaluate(x, measurement_plan_tables, out=z_est)
-                        self._measurement_residual(z, z_est, measurement_plan_tables, out=residual)
-                        objective = float(self._weighted_objective(weight, residual))
-                        final_quantities_current = False
-                if not converged and not _state_out_of_bounds(x):
-                    pol_tail = run_frozen_h0_plbfgs_polish(
+                def _run_eg_polish(reanchors: int) -> Tuple[bool, bool]:
+                    nonlocal x, objective, final_quantities_current, converged, max_correction
+                    pol = run_frozen_h0_plbfgs_polish(
                         x,
                         float(objective),
                         weight,
@@ -13148,24 +13043,80 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         beta=2.0e-2,
                         max_steps=100,
                         max_extend_steps=100,
-                        max_reanchors=15,
+                        max_reanchors=int(reanchors),
                         memory=20,
                         va_end=va_end_eg,
                         endgame_mode=True,
                         tol=self.tol,
                     )
-                    if pol_tail is not None:
-                        x_t, z_t, r_t, o_t, _k_t, cdx_t = pol_tail
-                        if np.isfinite(o_t) and o_t < objective and not _state_out_of_bounds(x_t):
-                            x = x_t
-                            z_est[:] = z_t
-                            residual[:] = r_t
-                            objective = float(o_t)
-                            final_quantities_current = False
-                            ok_t, va_kt, _all_kt = _check_eg_stationary(x, residual, cdx_t)
-                            if ok_t:
-                                converged = True
-                                max_correction = min(max_correction, max(va_kt, cdx_t))
+                    if pol is None:
+                        return False, False
+                    x_e, z_e, r_e, o_e, _k_e, cdx_e = pol
+                    if not (np.isfinite(o_e) and o_e <= objective and not _state_out_of_bounds(x_e)):
+                        return False, False
+                    x = x_e
+                    z_est[:] = z_e
+                    residual[:] = r_e
+                    objective = float(o_e)
+                    final_quantities_current = False
+                    ok_st, va_k_st, _all_k_st = _check_eg_stationary(x, residual, cdx_e)
+                    if ok_st:
+                        converged = True
+                        max_correction = min(max_correction, max(va_k_st, cdx_e))
+                        return True, True
+                    return True, False
+
+                eg_total_iters = int(iteration)
+                eg_tail_done = False
+                for _eg_cyc in range(3):
+                    obj_before_eg = float(objective)
+                    moved_eg, hit_eg = _run_eg_polish(reanchors=9)
+                    if hit_eg:
+                        eg_tail_done = True
+                        break
+                    if not moved_eg:
+                        eg_tail_done = True
+                        break
+                    if objective >= 0.98 * obj_before_eg:
+                        # 未发生显著盆地迁移：说明已在局部谷底，补 1 次纯全对角 P-LBFGS 驻点收尾后退出
+                        _run_eg_polish(reanchors=15)
+                        eg_tail_done = True
+                        break
+                    # 显著越岭迁移至新盆地：执行 1 次防递归短程热续解 (上限 120 步)
+                    self._in_endgame_polish = True
+                    try:
+                        eg_gn_res = self.estimate(
+                            measurements,
+                            x0=x.copy(),
+                            verbose=verbose,
+                            final_diagnostics=final_diagnostics,
+                            observability=observability,
+                            _defer_observability=_defer_observability,
+                            _weight_override=_weight_override,
+                            _value_override=_value_override,
+                            _skip_terminal_alm=_skip_terminal_alm,
+                            _max_iter_cap=120,
+                        )
+                    finally:
+                        self._in_endgame_polish = False
+                    eg_total_iters += int(eg_gn_res.iterations)
+                    if eg_gn_res.converged:
+                        eg_gn_res.iterations = eg_total_iters
+                        if solve_profile_start is not None:
+                            self._record_profile_time("solve.total", time.perf_counter() - solve_profile_start)
+                        return eg_gn_res
+                    if (
+                        np.isfinite(eg_gn_res.objective)
+                        and eg_gn_res.objective < objective
+                        and not _state_out_of_bounds(eg_gn_res.x)
+                    ):
+                        x = eg_gn_res.x.copy()
+                        self.evaluate(x, measurement_plan_tables, out=z_est)
+                        self._measurement_residual(z, z_est, measurement_plan_tables, out=residual)
+                        objective = float(self._weighted_objective(weight, residual))
+                        final_quantities_current = False
+                if (not converged) and (not eg_tail_done) and (not _state_out_of_bounds(x)):
+                    _run_eg_polish(reanchors=15)
 
         if not converged and flat_restart_enabled and _max_iter_cap is None:
             restart_result = self.estimate(
@@ -14745,10 +14696,35 @@ class ACStateEstimator(BaseElectricStateEstimator):
         flat_fallback_tried = bool(self.flat_start)
         warm_cont_tried = False
 
+        def _adopt_bdr_restart_result(new_res: EstimateResult) -> None:
+            """统一采纳 BDR 热续解/平启动兜底结果并同步刷新因子、锚点与停滞计数。"""
+            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
+            nonlocal x0, unconverged_stall_rounds, unconverged_total_rounds
+            result = new_res
+            if _can_warm_start_from(result):
+                x0 = result.x.copy()
+            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
+            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
+            cur_leverage = None
+            _reset_anchor(result, cur_factor, None)
+            bad_items = []
+            normalized = None
+            full_normalized_valid = False
+            unconverged_stall_rounds = 0
+            unconverged_total_rounds = 0
+
+        _base_dt_codes_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
+        _base_st_codes_ac = measurement_table_status_code(base_table)
+        _base_non_zi_real_ac = (_base_st_codes_ac != MEAS_STATUS_PSEUDO) & (~base_is_pseudo) & (
+            _base_dt_codes_ac != DEVICE_TYPE_ACPowerBalance
+        )
+
+        def _build_active_real_mask(w_vec: np.ndarray) -> np.ndarray:
+            return active_mask & _base_non_zi_real_ac & (w_vec > 1.0e-3) & (w_vec <= 1.0e5)
+
         def _try_warm_continuation() -> bool:
             """若在当前活跃量测集上跑满 max_iter 仍未收敛，局部复位贴墙电压与逃逸辅助状态后清零阻尼续跑一次。"""
-            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-            nonlocal x0, warm_cont_tried, unconverged_stall_rounds, unconverged_total_rounds
+            nonlocal warm_cont_tried
             if (
                 result.converged
                 or warm_cont_tried
@@ -14791,24 +14767,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
             if not (cont_res.converged or (np.isfinite(cont_obj) and cont_obj < 0.95 * prev_obj)):
                 return False
-            result = cont_res
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            unconverged_total_rounds = 0
+            _adopt_bdr_restart_result(cont_res)
             return True
 
         def _try_flat_start_fallback() -> bool:
             """热启动叠加坏数据落入局部极小未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-            nonlocal x0, flat_fallback_tried, unconverged_stall_rounds, unconverged_total_rounds
+            nonlocal flat_fallback_tried
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
@@ -14829,18 +14793,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
                 return False
-            result = flat_res
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
-            cur_leverage = None
-            _reset_anchor(result, cur_factor, None)
-            bad_items = []
-            normalized = None
-            full_normalized_valid = False
-            unconverged_stall_rounds = 0
-            unconverged_total_rounds = 0
+            _adopt_bdr_restart_result(flat_res)
             return True
 
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
@@ -14865,21 +14818,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
             nonlocal result, cur_factor, cur_leverage, normalized, full_normalized_valid, x0, masked_values, weight_boosted
             seq_use = tuple(c_seq) if c_seq else (3.6, 2.4, 1.8)
             stg_off = max(0, 3 - len(seq_use))
-            dt_sec_ac = np.asarray(base_table.device_type_code, dtype=np.int16)
-            st_sec_ac = measurement_table_status_code(base_table)
-            real_sec_ac = (
-                active_mask
-                & (st_sec_ac != MEAS_STATUS_PSEUDO)
-                & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance)
-                & (masked_weights > 1.0e-3)
-                & (masked_weights <= 1.0e5)
-            )
+            real_sec_ac = _build_active_real_mask(masked_weights)
             zi_sec_ac = (
                 active_mask
-                & (dt_sec_ac == DEVICE_TYPE_ACPowerBalance)
+                & (_base_dt_codes_ac == DEVICE_TYPE_ACPowerBalance)
                 & (masked_weights >= 1.0e5)
             )
             has_zi_sec = bool(np.any(zi_sec_ac) and not np.all(zi_sec_ac))
+
+            _has_flat_zi_backup = bool(has_zi_sec and (not c_seq) and (not prefer_flat_zi))
 
             def _est_ac_sec(cx: np.ndarray, w_sec: np.ndarray, stg_i: int) -> EstimateResult:
                 return self.estimate(
@@ -14894,7 +14841,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
-                    _allow_curvature_stall_handoff=(2 if (stg_i + stg_off) < 2 else False),
+                    _allow_curvature_stall_handoff=(2 if ((stg_i + stg_off) < 2 or _has_flat_zi_backup) else False),
                     _allow_bdr_coarse_stop=False,
                 )
 
@@ -14902,16 +14849,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 # 从纯净平启动执行割线+零注入同伦时，屏蔽贴墙自救阶段可能产生的伪量测误提权/电压改值，
                 # 防止高压重载区真实高电压节点被强提权至 w=10 的 V=1.0 伪量测锁死不收敛
                 w_clean_zi = np.where(active_mask, base_weights, 0.0)
-                real_clean_zi = (
-                    active_mask
-                    & (st_sec_ac != MEAS_STATUS_PSEUDO)
-                    & (dt_sec_ac != DEVICE_TYPE_ACPowerBalance)
-                    & (w_clean_zi > 1.0e-3)
-                    & (w_clean_zi <= 1.0e5)
-                )
+                real_clean_zi = _build_active_real_mask(w_clean_zi)
                 zi_clean_ac = (
                     active_mask
-                    & (dt_sec_ac == DEVICE_TYPE_ACPowerBalance)
+                    & (_base_dt_codes_ac == DEVICE_TYPE_ACPowerBalance)
                     & (w_clean_zi >= 1.0e5)
                 )
                 x_fl_s = self.initial_state(flat=True)
@@ -15002,6 +14943,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         defer_exact_failed = False
         defer_last_rob_obj = float("inf")
         cap_hit_rescued = False
+        iter_capped_stall_rounds = 0
         while True:
             if len(removed) >= burst_max_remove:
                 if (not cap_hit_rescued) and rescue_rounds < 6 and _try_boundary_node_rescue_once():
@@ -15034,6 +14976,24 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     rescue_rounds += 1
                     continue
                 break
+            if (not result.converged) and iter_capped_stall_rounds >= 4:
+                # 连续 4 轮中间截断未收敛且单轮目标降幅均 < 1.5%：说明逐点硬删已无法破除当前非收敛锁死，
+                # 提前转入终段精确/稳健割线同伦求解，避免数十轮低效 cap=28 空转
+                break
+            if (
+                (not result.converged)
+                and round_idx >= 3
+                and (_raw_max_remove is not None or self.params.max_remove is not None)
+                and result.residual is not None
+                and int(result.residual.size) == n_base
+            ):
+                # 坏数据风暴远超显式 max_remove 预算（残留 >5σ 粗差 >= 10×配额且 >=200 条）时，
+                # 硬删循环在数学上不可能删尽，提前交由终段稳健割线+零注入同伦避免数十轮低效空转
+                _storm_real_m = _build_active_real_mask(masked_weights)
+                if np.any(_storm_real_m):
+                    _storm_u = np.sqrt(masked_weights[_storm_real_m]) * np.abs(result.residual[_storm_real_m])
+                    if int(np.count_nonzero(_storm_u > max(float(base_threshold), 5.0))) >= max(200, 10 * int(burst_max_remove)):
+                        break
             if bdr_defer_unconv_enabled() and (not result.converged):
                 # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除。
                 # 精算失败过一次后后续补救直接割线凸化；稳健收敛目标较上次补救下降 < 3% 视为停滞并停止删除。
@@ -15622,11 +15582,20 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             if trial_result.converged:
                                 unconverged_stall_rounds = 0
                                 unconverged_total_rounds = 0
+                                iter_capped_stall_rounds = 0
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             elif trial_coarse_stopped or trial_iter_capped:
-                                # 大批量粗早停或中间步数截断仅重置停滞计数，不递增未收敛惩罚计数
+                                # 大批量粗早停或中间步数截断不递增未收敛惩罚计数，但跟踪截断停滞轮数防数十轮空转
                                 unconverged_stall_rounds = 0
+                                if trial_iter_capped and (
+                                    not np.isfinite(cur_obj)
+                                    or not np.isfinite(prev_obj)
+                                    or cur_obj >= 0.985 * prev_obj
+                                ):
+                                    iter_capped_stall_rounds += 1
+                                else:
+                                    iter_capped_stall_rounds = 0
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             else:
@@ -15773,13 +15742,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                         shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     single_rejects += 1
-                    if single_rejects >= 12:
+                    # 未收敛粗解上单删连拒 2~3 次说明当前基准解本身尚未镇定（而非单点粗差），
+                    # 立即熔断盲删，优先镇定基准解后再按准确残差复检，避免 12 轮无效全量分解空转
+                    _single_rej_lim = (2 if batch_fail_streak >= 1 else 3) if (not result.converged) else 12
+                    if single_rejects >= _single_rej_lim:
                         break
                     continue
                 if trial_result.converged or trial_coarse_stopped or trial_iter_capped:
                     unconverged_stall_rounds = 0
                     if trial_result.converged or trial_coarse_stopped:
                         unconverged_total_rounds = 0
+                        iter_capped_stall_rounds = 0
+                    elif trial_iter_capped:
+                        if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                            iter_capped_stall_rounds = 0
+                        else:
+                            iter_capped_stall_rounds += 1
                     if (trial_result.converged or trial_iter_capped) and _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 else:
@@ -15828,6 +15806,26 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if early_clean_done:
                 break
             if not accepted_removal:
+                if (
+                    not result.converged
+                    and (bool(getattr(result, "_coarse_stopped", False)) or bool(getattr(result, "_iter_capped", False)))
+                    and unconv_bdr_recovery_used < 1
+                ):
+                    # 未收敛粗解下试删全部被拒：先镇定基准解（通常仅需数步），再在收敛态重检坏数据
+                    unconv_bdr_recovery_used += 1
+                    _ensure_exact_result(
+                        iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
+                        allow_handoff=True,
+                        skip_alm=True,
+                    )
+                    bad_items = []
+                    full_normalized_valid = False
+                    if result.converged:
+                        unconverged_stall_rounds = 0
+                        unconverged_total_rounds = 0
+                        if _can_warm_start_from(result):
+                            x0 = result.x.copy()
+                    continue
                 if not full_normalized_valid:
                     bad_items = []
                     continue
@@ -15853,14 +15851,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 or self.params.max_remove is not None
             )
         ):
-            _dt_chk_f = np.asarray(base_table.device_type_code, dtype=np.int16)
-            _real_chk_f = (
-                active_mask
-                & (~base_is_pseudo)
-                & (_dt_chk_f != DEVICE_TYPE_ACPowerBalance)
-                & (masked_weights > 1.0e-3)
-                & (masked_weights <= 1.0e5)
-            )
+            _real_chk_f = _build_active_real_mask(masked_weights)
             if np.any(_real_chk_f):
                 _u_chk_f = np.sqrt(masked_weights[_real_chk_f]) * np.abs(result.residual[_real_chk_f])
                 _cap_hit_heavy_outliers = (
