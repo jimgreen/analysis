@@ -23,6 +23,8 @@ from secore.se_math import (
     clone_csr_data_shallow,
     full_normal_equation_from_lower,
     is_sparse_matrix,
+    make_obj_cache_entry,
+    match_obj_cache_entry,
     solve_box_pinned_normal_equations,
 )
 
@@ -629,19 +631,21 @@ def finalize_electric_estimate_result(
         cached_factor = cached_cholmod_factor_override
         lin_fac_cur = None
         cf_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
-        if H_orig is not None and cf_entry is not None and cf_entry[0] == id(H_orig):
-            # 将缓存键重绑定到独立浅克隆对象 H_out，确保外部以 id(result.H) 命中本轮因子且跨轮零撞键
-            estimator._last_estimate_cholmod_factor = (id(H_out), cf_entry[1])
+        if H_orig is not None and match_obj_cache_entry(cf_entry, H_orig):
+            # 将缓存键重绑定到独立浅克隆对象 H_out（附弱引用守卫），确保外部以 result.H 命中本轮因子且跨轮零撞键
+            estimator._last_estimate_cholmod_factor = make_obj_cache_entry(H_out, cf_entry[1])
             if cached_factor is None:
                 cached_factor = cf_entry[1]
         if H_orig is not None and not factor_deferred and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
-            if cf_entry is not None and cf_entry[0] == id(H_orig):
+            if match_obj_cache_entry(cf_entry, H_orig):
                 lin_fac_cur = cf_entry[1]
             elif aat_solver is not None and aat_solver.last_linear_factor is not None:
                 lin_fac_cur = aat_solver.last_linear_factor
             elif normal_solver is not None and normal_solver.last_linear_factor is not None:
                 lin_fac_cur = normal_solver.last_linear_factor
-        estimator._last_estimate_linear_factor = (id(estimate_result), lin_fac_cur) if lin_fac_cur is not None else None
+        estimator._last_estimate_linear_factor = (
+            make_obj_cache_entry(estimate_result, lin_fac_cur) if lin_fac_cur is not None else None
+        )
         estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
         snap_clean = bool(
@@ -674,8 +678,12 @@ def finalize_electric_estimate_result(
                 lin_fac_cur = aat_solver.last_linear_factor
             elif normal_solver is not None and normal_solver.last_linear_factor is not None:
                 lin_fac_cur = normal_solver.last_linear_factor
-        estimator._last_estimate_cholmod_factor = (id(estimate_result), cached_factor) if cached_factor is not None else None
-        estimator._last_estimate_linear_factor = (id(estimate_result), lin_fac_cur) if lin_fac_cur is not None else None
+        estimator._last_estimate_cholmod_factor = (
+            make_obj_cache_entry(estimate_result, cached_factor) if cached_factor is not None else None
+        )
+        estimator._last_estimate_linear_factor = (
+            make_obj_cache_entry(estimate_result, lin_fac_cur) if lin_fac_cur is not None else None
+        )
         estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
         snap_clean = bool(
@@ -833,36 +841,46 @@ class PreconditionedLBFGS:
         *,
         active_mask: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
-        """执行经典双循环递归计算预条件 L-BFGS 下降方向 ``dx = -H_k grad_cur``。"""
+        """执行经典双循环递归计算预条件 L-BFGS 下降方向 ``dx = -H_k grad_cur``（原地递推，单次仅 1 次向量拷贝）。"""
         m = len(self._s)
         if m < 2 or grad_cur is None or grad_cur.size == 0:
             return None
-        q = np.asarray(grad_cur, dtype=np.float64).copy()
-        if active_mask is not None and active_mask.size == q.size:
-            q = np.where(active_mask, q, 0.0)
+        q = np.array(grad_cur, dtype=np.float64, copy=True)
+        has_mask = active_mask is not None and active_mask.size == q.size
+        inv_mask = (~active_mask) if has_mask else None
+        if inv_mask is not None:
+            q[inv_mask] = 0.0
+        buf = np.empty_like(q)
         alphas = [0.0] * m
         for i in range(m - 1, -1, -1):
             ai = self._rho[i] * float(np.dot(self._s[i], q))
             alphas[i] = ai
-            q = q - ai * self._y[i]
+            if ai != 0.0:
+                np.multiply(self._y[i], ai, out=buf)
+                q -= buf
         r_vec = h0_solve_fn(q)
         if r_vec is None:
             return None
         r_arr = np.asarray(r_vec, dtype=np.float64).ravel()
         if r_arr.size != grad_cur.size or not np.all(np.isfinite(r_arr)):
             return None
-        if active_mask is not None and active_mask.size == r_arr.size:
-            r_arr = np.where(active_mask, r_arr, 0.0)
+        if not r_arr.flags.writeable or np.shares_memory(r_arr, grad_cur):
+            r_arr = r_arr.copy()
+        if inv_mask is not None:
+            r_arr[inv_mask] = 0.0
         for i in range(m):
             bi = self._rho[i] * float(np.dot(self._y[i], r_arr))
-            r_arr = r_arr + self._s[i] * (alphas[i] - bi)
-        dx_lb = -r_arr
-        if not np.all(np.isfinite(dx_lb)):
+            diff_i = alphas[i] - bi
+            if diff_i != 0.0:
+                np.multiply(self._s[i], diff_i, out=buf)
+                r_arr += buf
+        if not np.all(np.isfinite(r_arr)):
             return None
-        # 严格验证下降性：(-grad)^T dx > 0
-        if float(np.dot(-grad_cur, dx_lb)) <= 0.0:
+        # 严格验证下降性：(-grad)^T (-r_arr) = grad^T r_arr > 0
+        if float(np.dot(grad_cur, r_arr)) <= 0.0:
             return None
-        return dx_lb
+        r_arr *= -1.0
+        return r_arr
 
 
 def run_frozen_h0_plbfgs_polish(

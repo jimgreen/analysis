@@ -46,6 +46,7 @@ from secore.se_math import (
     filter_robust_state_gross_candidates,
     is_sparse_matrix,
     measurement_leverage_for_bad_data,
+    obj_id_key,
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
@@ -1305,11 +1306,13 @@ def run_electric_terminal_alm_projection(
                 refreshed_fac = None
         chol_key_obj = cur_res.H if cholmod_key_by_H else cur_res
         estimator._last_estimate_cholmod_factor = (
-            (id(chol_key_obj), refreshed_fac)
+            (obj_id_key(chol_key_obj), refreshed_fac)
             if (refreshed_fac is not None and chol_key_obj is not None)
             else None
         )
-        estimator._last_estimate_linear_factor = (id(cur_res), refreshed_fac) if refreshed_fac is not None else None
+        estimator._last_estimate_linear_factor = (
+            (obj_id_key(cur_res), refreshed_fac) if refreshed_fac is not None else None
+        )
         estimator._last_factor_snapshot = make_factor_snapshot(
             cur_res.H,
             rt_pair[0] if (isinstance(rt_pair, tuple) and len(rt_pair) == 2) else None,
@@ -1581,11 +1584,11 @@ def finalize_masked_electric_result(
     )
     if cholmod_key_by_H:
         estimator._last_estimate_cholmod_factor = (
-            (id(sliced_H), exact_fac_only) if (sliced_H is not None and exact_fac_only is not None) else None
+            (obj_id_key(sliced_H), exact_fac_only) if (sliced_H is not None and exact_fac_only is not None) else None
         )
     else:
         estimator._last_estimate_cholmod_factor = (
-            (id(final_res), exact_fac_only) if exact_fac_only is not None else None
+            (obj_id_key(final_res), exact_fac_only) if exact_fac_only is not None else None
         )
     prev_lin_p = getattr(estimator, "_last_estimate_linear_factor", None)
     if (
@@ -1594,9 +1597,9 @@ def finalize_masked_electric_result(
         and prev_lin_p[0] == id(cur_res)
         and prev_lin_p[1] is not None
     ):
-        estimator._last_estimate_linear_factor = (id(final_res), prev_lin_p[1])
+        estimator._last_estimate_linear_factor = (obj_id_key(final_res), prev_lin_p[1])
     elif exact_fac_only is not None:
-        estimator._last_estimate_linear_factor = (id(final_res), exact_fac_only)
+        estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
 
     prev_snap = getattr(estimator, "_last_factor_snapshot", None)
     if (
@@ -2241,7 +2244,7 @@ def run_electric_identify_bad_data(
             if profile_start is not None:
                 estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
             estimator._last_leverage_cache = None
-            estimator._last_adaptive_bad_threshold = (id(result), float(eff_threshold), None)
+            estimator._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), None)
             clean_norm = np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
             return [], clean_norm
 
@@ -2393,7 +2396,7 @@ def run_electric_identify_bad_data(
         critical_mask=critical_mask,
         update_scale_memory=update_mem,
     )
-    estimator._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
+    estimator._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), per_row_thr)
 
     bad_items: List[BadDataItem] = []
     hit_indices = (
@@ -2425,7 +2428,7 @@ def run_electric_identify_bad_data(
     else:
         bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
     populate_bad_data_device_names(bad_items, estimator.measurement_device_names)
-    estimator._last_leverage_cache = (id(result), leverage, cached_factor)
+    estimator._last_leverage_cache = (obj_id_key(result), leverage, cached_factor)
     if profile_start is not None:
         estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
     return bad_items, normalized
@@ -2476,9 +2479,9 @@ def try_refresh_aat_factor_inplace(
         if new_factor is not None:
             result._factor_deferred = False
             result._inplace_factor_modified = True
-            chol_key = id(result.H) if key_by_H else id(result)
+            chol_key = obj_id_key(result.H) if key_by_H else obj_id_key(result)
             estimator._last_estimate_cholmod_factor = (chol_key, new_factor)
-            estimator._last_estimate_linear_factor = (id(result), new_factor)
+            estimator._last_estimate_linear_factor = (obj_id_key(result), new_factor)
             estimator._last_factor_snapshot = make_factor_snapshot(
                 result.H,
                 shared_aat_solver,
@@ -2504,14 +2507,19 @@ def refresh_electric_bdr_exact_factor(
     shared_aat_solver: Any,
     shared_aat_plan: Any,
     masked_weights: np.ndarray,
-    refine_estimate_fn: Callable[[], EstimateResult],
+    refine_estimate_fn: Optional[Callable[[], EstimateResult]] = None,
     extract_factor_fn: Callable[[EstimateResult], Any],
     key_by_H: bool = False,
+    estimate_input: Any = None,
+    use_keyword_measurements: bool = False,
+    verbose: bool = False,
+    need_slice_finalize: bool = False,
+    masked_values: Optional[np.ndarray] = None,
 ) -> Tuple[bool, EstimateResult, Any]:
     """统一电侧 BDR（AC / DC / Hybrid）延迟 Woodbury 或缺失无阻尼因子的精确刷新器。
 
     优先在最新状态点原位做一次精确无阻尼 PARDISO / CHOLMOD 数值分解；若当前解为稳健改权收敛解则禁止用原始权重重跑覆盖；
-    否则调用 ``refine_estimate_fn`` 做一次精确求解并同步因子。
+    否则调用 ``refine_estimate_fn``（或按标准参数直接调用 ``estimator.estimate``）做一次精确求解并同步因子。
     """
     if not getattr(result, "_factor_deferred", False) and not getattr(cur_factor, "is_woodbury_solver", False):
         return True, result, cur_factor
@@ -2532,7 +2540,25 @@ def refresh_electric_bdr_exact_factor(
         estimator._last_estimate_linear_factor = None
         estimator._last_factor_snapshot = None
         return False, result, None
-    refined = refine_estimate_fn()
+    if refine_estimate_fn is not None:
+        refined = refine_estimate_fn()
+    else:
+        common_kwargs = dict(
+            x0=result.x,
+            verbose=verbose,
+            _defer_observability=need_slice_finalize,
+            _weight_override=masked_weights if need_slice_finalize else None,
+            _value_override=masked_values,
+            _shared_aat_solver=shared_aat_solver,
+            _shared_aat_plan=shared_aat_plan,
+            _skip_terminal_alm=True,
+            _max_iter_cap=None,
+            _allow_bdr_coarse_stop=False,
+        )
+        if use_keyword_measurements:
+            refined = estimator.estimate(measurements=estimate_input, **common_kwargs)
+        else:
+            refined = estimator.estimate(estimate_input, **common_kwargs)
     if refined.converged or not result.converged:
         result = refined
         cur_factor = extract_factor_fn(result)

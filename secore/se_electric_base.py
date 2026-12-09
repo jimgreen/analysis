@@ -39,13 +39,16 @@ from secore.se_array_plan import (
     measurement_table_take,
     rows_by_device_type_code,
 )
+from secore.se_bdr_engine import run_electric_identify_bad_data
 from secore.se_math import (
     LowerNormalEquationCscPlan,
+    SparseJacobianBuilder,
     new_bdr_scale_memory,
     cholmod_lower_csc_available,
     full_normal_equation_from_lower,
     is_aat_normal_solver_available,
     is_sparse_matrix,
+    match_weakref_or_obj,
     observability_weak_direction,
 )
 from secore.se_result import (
@@ -998,7 +1001,7 @@ class BaseElectricStateEstimator:
                 isinstance(cached_bad, tuple)
                 and len(cached_bad) >= 4
                 and cached_bad[0] == id(result)
-                and (len(cached_bad) < 5 or cached_bad[4] is result)
+                and (len(cached_bad) < 5 or match_weakref_or_obj(cached_bad[4], result))
                 and float(cached_bad[1]) == float(threshold)
             ):
                 bad_items, normalized = list(cached_bad[2]), cached_bad[3]
@@ -1480,6 +1483,148 @@ class BaseElectricStateEstimator:
         if not refreshed:
             self._refresh_active_measurement_indexes()
         return selected_count
+
+    _power_flow_seed_device_meas_rules: Tuple[Tuple[int, Tuple[int, ...]], ...] = ()
+
+    def _reset_subclass_measurement_plan_caches(self) -> None:
+        """清空子类专属的向量化量测计划缓存槽位（由 AC / DC 子类按需覆盖）。"""
+
+    def install_measurement_runtime(self, measurements) -> Dict[str, MeasurementPlanTable]:
+        """安装电侧委托量测块为当前活跃数组运行时（AC / DC 共享基类实现）。"""
+        plan_tables = self._measurement_plan_tables_for(measurements)
+        common_table = self._common_measurement_plan_table(plan_tables).table
+        self._jacobian_builder = SparseJacobianBuilder((len(measurements), self.n_state))
+        self._jacobian_builder._assume_fixed_pattern = True
+        self._active_measurement_plan_tables_cache = plan_tables
+        self.active_measurements = measurements
+        self.active_measurement_table = common_table
+        self.active_measurement_rows = np.empty(0, dtype=np.int64)
+        self.active_z = np.asarray(common_table.value, dtype=np.float64)
+        self.active_weight = np.asarray(common_table.weight, dtype=np.float64)
+        self.active_uniform_weight = self._uniform_weight(self.active_weight)
+        self.active_weights_are_uniform = self.active_uniform_weight is not None
+        self._allow_nonflat_fast_observability_certificate = True
+        self._reset_subclass_measurement_plan_caches()
+        self._active_normal_pattern = None
+        self._active_normal_assembly_plan = None
+        self._active_lower_normal_plan = None
+        self._initial_observability_cache = None
+        self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._last_estimate_cholmod_factor = None
+        self._last_estimate_linear_factor = None
+        self._last_factor_snapshot = None
+        self._last_bad_data_cache = None
+        self._last_leverage_cache = None
+        vector_plans = self._vector_plans_for_measurement_plan_tables(plan_tables)
+        handled = np.zeros(len(measurements), dtype=bool)
+        handled_valid = True
+        for plan in vector_plans.values():
+            plan_handled = np.asarray(plan.get("handled_mask", ()), dtype=bool)
+            if plan_handled.size != handled.size:
+                handled_valid = False
+                break
+            handled |= plan_handled
+        self.active_measurements_are_vectorized = bool(handled_valid and np.all(handled))
+        return plan_tables
+
+    def _power_flow_seed_rows_from_arrays(
+        self,
+        table: MeasurementTable,
+        processable_mask: np.ndarray,
+        device_type_code: np.ndarray,
+        meas_type_code: np.ndarray,
+        device_pos: np.ndarray,
+    ) -> Dict[str, np.ndarray]:
+        """按子类声明的设备-量测类型规则提取非平启动潮流初值种子行（AC / DC 共享）。"""
+        def empty_seed() -> Dict[str, np.ndarray]:
+            return {
+                "measurement_key": np.empty(0, dtype=np.int64),
+                "ppc_row": np.empty(0, dtype=np.int64),
+                "value": np.empty(0, dtype=np.float64),
+            }
+
+        rules = self._power_flow_seed_device_meas_rules
+        if getattr(self, "flat_start", True) or not rules:
+            return empty_seed()
+        seed_rows_mask = np.zeros(device_type_code.shape, dtype=bool)
+        for dev_code, meas_codes in rules:
+            if len(meas_codes) == 1:
+                seed_rows_mask |= (device_type_code == dev_code) & (meas_type_code == meas_codes[0])
+            else:
+                seed_rows_mask |= (device_type_code == dev_code) & np.isin(meas_type_code, meas_codes)
+        rows = np.flatnonzero(processable_mask & seed_rows_mask & (device_pos >= 0)).astype(np.int64, copy=False)
+        if rows.size == 0:
+            return empty_seed()
+        ppc_rows = self._measurement_ppc_rows_for_device_positions(device_type_code[rows], device_pos[rows])
+        valid = ppc_rows >= 0
+        if not np.any(valid):
+            return empty_seed()
+        rows = rows[valid]
+        return {
+            "measurement_key": self._active_measurement_key_array(
+                device_type_code[rows],
+                device_pos[rows],
+                meas_type_code[rows],
+            ).astype(np.int64, copy=False),
+            "ppc_row": ppc_rows[valid].astype(np.int64, copy=False),
+            "value": np.asarray(table.value, dtype=np.float64)[rows].astype(np.float64, copy=False),
+        }
+
+    def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
+        """基于测量杠杆率与势-流跨通道噪声包络辨识超阈值坏数据（AC / DC 共享基类实现）。"""
+
+        def _apply_elec_env(
+            per_row_thr,
+            eff_threshold,
+            measurement_table,
+            *,
+            result,
+            normalized,
+            weights,
+            z_values,
+            z_est_thr,
+            leverage,
+            protected_mask,
+            critical_mask,
+            update_scale_memory,
+        ):
+            ac_env_fn = getattr(self, "_apply_ac_potential_to_flow_envelope", None)
+            if ac_env_fn is not None:
+                z_est_thr_ac = z_est_thr
+                return ac_env_fn(
+                    per_row_thr,
+                    eff_threshold,
+                    measurement_table,
+                    H=result.H,
+                    residual=result.residual,
+                    normalized=normalized,
+                    weights=weights,
+                    z_values=z_values,
+                    z_est=z_est_thr_ac,
+                    leverage=leverage,
+                    protected_mask=protected_mask,
+                    critical_mask=critical_mask,
+                    update_scale_memory=update_scale_memory,
+                )
+            z_est_thr_dc = z_est_thr
+            return self._apply_dc_potential_to_flow_envelope(
+                per_row_thr,
+                eff_threshold,
+                measurement_table,
+                state_x=result.x,
+                residual=result.residual,
+                normalized=normalized,
+                weights=weights,
+                z_values=z_values,
+                z_est=z_est_thr_dc,
+                leverage=leverage,
+                protected_mask=protected_mask,
+                critical_mask=critical_mask,
+                update_scale_memory=update_scale_memory,
+            )
+
+        return run_electric_identify_bad_data(self, result, threshold, apply_envelope_fn=_apply_elec_env)
 
     def run(
         self,

@@ -93,6 +93,8 @@ from secore.se_math import (
     solve_box_pinned_normal_equations,
     sparse_col_sq_sum,
     sparse_row_sq_sum,
+    obj_id_key,
+    tag_aat_operand_version,
     sparse_structural_rank,
     unmask_pseudo_paired_gross_errors,
     warn_suppressed_exception,
@@ -6512,6 +6514,7 @@ class FluidStateEstimator:
                 # 标幺化：A_pu = D_x * A_csc, rhs_pu = D_x * rhs_vec（对无阻尼步与阻尼步均消除跨物理量尺度差）
                 A_pu = A_csc.copy()
                 A_pu.data = A_csc.data * state_scales[A_csc.indices]
+                tag_aat_operand_version(A_pu)
                 rhs_pu = rhs_vec * state_scales
                 diag_pu = np.bincount(
                     A_pu.indices,
@@ -6536,6 +6539,7 @@ class FluidStateEstimator:
                     col_scale = np.where(zero_mask_aat, 1.0, 1.0 / np.sqrt(np.maximum(diag_damp_aat, 1e-12)))
                     A_scaled = A_pu.copy()
                     A_scaled.data = A_pu.data * col_scale[A_scaled.indices]
+                    tag_aat_operand_version(A_scaled)
                     rhs_scaled = np.where(zero_mask_aat, 0.0, rhs_pu * col_scale)
                     if pinned_pot.size > 0:
                         dx_scaled, ok_pin = solve_box_pinned_normal_equations(
@@ -6608,6 +6612,7 @@ class FluidStateEstimator:
                         col_scale = np.where(zero_mask_aat, 1.0, 1.0 / np.sqrt(np.maximum(diag_damp_aat, 1e-12)))
                         A_scaled = A_pu.copy()
                         A_scaled.data = A_pu.data * col_scale[A_scaled.indices]
+                        tag_aat_operand_version(A_scaled)
                         rhs_scaled = np.where(zero_mask_aat, 0.0, rhs_pu * col_scale)
                         if pinned_pot.size > 0:
                             dx_scaled, ok_pin = solve_box_pinned_normal_equations(
@@ -7792,14 +7797,14 @@ class FluidStateEstimator:
         )
         if _fin_clean_f:
             self._last_aat_solver = aat_solver if use_aat else None
-            self._last_aat_solver_entry = (id(H), aat_solver) if (use_aat and aat_solver is not None) else None
+            self._last_aat_solver_entry = (obj_id_key(H), aat_solver) if (use_aat and aat_solver is not None) else None
             self._last_linear_factor = (
                 aat_solver.last_linear_factor
                 if (use_aat and aat_solver is not None and aat_solver.last_linear_factor is not None)
                 else normal_solver.last_linear_factor
             )
             self._last_linear_factor_entry = (
-                (id(H), self._last_linear_factor) if self._last_linear_factor is not None else None
+                (obj_id_key(H), self._last_linear_factor) if self._last_linear_factor is not None else None
             )
             self._last_factor_snapshot = make_factor_snapshot(
                 H,
@@ -8174,10 +8179,10 @@ class FluidStateEstimator:
                     if A_csr_p.nnz > 0:
                         A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
                     if prev_aat_s.refresh_unregularized_factor(A_csr_p.tocsc()):
-                        self._last_aat_solver_entry = (id(res.H), prev_aat_s)
+                        self._last_aat_solver_entry = (obj_id_key(res.H), prev_aat_s)
                         self._last_linear_factor = prev_aat_s.last_linear_factor
                         self._last_linear_factor_entry = (
-                            (id(res.H), self._last_linear_factor)
+                            (obj_id_key(res.H), self._last_linear_factor)
                             if self._last_linear_factor is not None
                             else None
                         )
@@ -8266,7 +8271,7 @@ class FluidStateEstimator:
                 is_protected,
                 threshold_value,
             )
-            self._last_bdr_secant_H = (id(result), H_csr) if bdr_sec_mod else None
+            self._last_bdr_secant_H = (obj_id_key(result), H_csr) if bdr_sec_mod else None
             if bdr_sec_mod:
                 cached_fac = None
                 cached_lin_fac = None
@@ -8287,7 +8292,7 @@ class FluidStateEstimator:
                 eq_fac = build_equilibrated_superlu_factor(gain_pu.tocsc())
                 if eq_fac is not None:
                     cached_lin_fac = eq_fac
-                    self._last_bdr_equil_factor = (id(result), eq_fac)
+                    self._last_bdr_equil_factor = (obj_id_key(result), eq_fac)
             try:
                 leverage = measurement_leverage_for_bad_data(
                     H_pu,
@@ -8362,7 +8367,7 @@ class FluidStateEstimator:
                 0.0,
             )
 
-        self._last_fluid_critical_mask = (id(result), np.asarray(critical_mask, dtype=bool).copy())
+        self._last_fluid_critical_mask = (obj_id_key(result), np.asarray(critical_mask, dtype=bool).copy())
         n_eff = int(np.count_nonzero((weights > 0.0) & (~is_protected) & (~critical_mask)))
         # 按流体物理量纲（压力/流量/供水温度/比焓/热功率/回水温度）构造分组标识：
         # 显式解耦热网供水温度（~95°C，组 3）与回水温度（~45°C，组 6），消除 2.2 倍比例噪声标准差混桶引发的供水温度误删
@@ -8455,7 +8460,7 @@ class FluidStateEstimator:
                 mem_key_base=-50000,
             )
         self._last_fluid_per_row_thr = per_row_thr
-        self._last_fluid_leverage = (id(result), leverage) if leverage is not None else None
+        self._last_fluid_leverage = (obj_id_key(result), leverage) if leverage is not None else None
         self._last_fluid_group_ids = fluid_group_ids
         hit_pos = (
             np.flatnonzero(normalized > per_row_thr)

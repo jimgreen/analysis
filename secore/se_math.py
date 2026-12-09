@@ -3,9 +3,10 @@ import itertools
 import math
 import os
 import warnings
+import weakref
 import zlib
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -70,10 +71,12 @@ except Exception:
 
 try:
     from .native_kernels import (
+        is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
     )
 except Exception:
+    IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
 
@@ -96,6 +99,87 @@ _AAT_ASSEMBLY_VERSION_COUNTER = itertools.count(1)
 def _next_aat_assembly_version() -> int:
     """返回进程内全局唯一的 A·A^T 操作数装配版本号。"""
     return next(_AAT_ASSEMBLY_VERSION_COUNTER)
+
+
+def tag_aat_operand_version(A_csc: Any):
+    """为新构造的只读 CSC 正规方程操作数打上全局唯一装配版本号，激活原位阻尼更新与度量缓存。"""
+    if A_csc is not None:
+        try:
+            A_csc._aat_assembly_version = next(_AAT_ASSEMBLY_VERSION_COUNTER)
+        except Exception:
+            pass
+    return A_csc
+
+
+def make_weakref_or_none(obj: Any) -> Any:
+    """返回对象的零保活弱引用（不支持弱引用的内建类型退化返回 None）。"""
+    if obj is None:
+        return None
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return None
+
+
+def match_weakref_or_obj(guard: Any, obj: Any) -> bool:
+    """核验缓存守卫（弱引用或直接引用）是否指向当前存活对象 ``obj``，拦截 GC 后内存地址复用。"""
+    if obj is None or guard is None:
+        return False
+    if isinstance(guard, weakref.ReferenceType):
+        return guard() is obj
+    return guard is obj
+
+
+class ObjIdentityKey:
+    """零保活防 ABA 对象身份缓存键：保持原缓存元组长度不变，对象被 GC 回收后与任何整数判等均自动返回 False。"""
+
+    __slots__ = ("_id", "_ref")
+
+    def __init__(self, obj: Any) -> None:
+        self._id = id(obj)
+        try:
+            self._ref = weakref.ref(obj)
+        except TypeError:
+            self._ref = None
+
+    def __int__(self) -> int:
+        return self._id
+
+    def __hash__(self) -> int:
+        return hash(self._id)
+
+    def __eq__(self, other: object) -> bool:
+        ref = self._ref
+        if ref is not None and ref() is None:
+            return False
+        if isinstance(other, ObjIdentityKey):
+            o_ref = other._ref
+            if o_ref is not None and o_ref() is None:
+                return False
+            return self._id == other._id
+        if isinstance(other, int):
+            return self._id == other
+        return False
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
+
+def obj_id_key(obj: Any) -> ObjIdentityKey:
+    """构造防 ABA 地址复用的对象身份键，可直接替换缓存元组首项 ``id(obj)`` 而不改变元组长度。"""
+    return ObjIdentityKey(obj)
+
+
+def make_obj_cache_entry(obj: Any, *payload: Any) -> Tuple[Any, ...]:
+    """构造首项为 :class:`ObjIdentityKey` 的等长缓存元组 ``(ObjIdentityKey(obj), *payload)``。"""
+    return (ObjIdentityKey(obj), *payload)
+
+
+def match_obj_cache_entry(entry: Any, obj: Any, min_payload: int = 1) -> bool:
+    """校验缓存元组首项与当前对象是否严格为同一存活实例。"""
+    if obj is None or not isinstance(entry, tuple) or len(entry) < 1 + int(min_payload):
+        return False
+    return bool(entry[0] == id(obj))
 
 
 def warn_suppressed_exception(context: str, exc: BaseException) -> None:
@@ -2237,6 +2321,7 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_predict_disabled = False
         self._scaled_metric_cache = None
         self._cm_expand_cache = None
+        self._indptr_crc_cache = None
 
     @staticmethod
     def _undamped_pattern_key(A_csc):
@@ -2296,6 +2381,7 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_predict_disabled = False
         self._scaled_metric_cache = None
         self._cm_expand_cache = None
+        self._indptr_crc_cache = None
 
     def _reset_pardiso(self) -> None:
         # 仅解除当前求解器对因子的引用，避免提前 close() 销毁外部（如 prev_cholmod_factor / WoodburyRemovalSolver）
@@ -2555,6 +2641,7 @@ class CholmodAAtNormalEquationSolver:
         col_scale = None
         rhs_solve = rhs
         A_solve = A_csc
+        a_content_key = self._aat_content_key(A_csc)
         scaled_pardiso_key = None
         use_pardiso_scaled_opt = pardiso_scaled_damp_enabled()
         self._last_factor_scaled = False
@@ -2563,7 +2650,6 @@ class CholmodAAtNormalEquationSolver:
         self._last_col_scale = None
         if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
             n_st = int(A_csc.shape[0])
-            a_content_key = self._aat_content_key(A_csc)
             cm = None
             cm_crc = None
             if (
@@ -2594,10 +2680,31 @@ class CholmodAAtNormalEquationSolver:
                 use_constraint_aware = False
                 if cm is not None and np.any(cm) and not np.all(cm):
                     if use_pardiso_scaled_opt:
+                        indptr_crc = None
+                        if self.assume_fixed_pattern:
+                            ip_cache = self._indptr_crc_cache
+                            if (
+                                ip_cache is not None
+                                and ip_cache[0] == id(A_csc.indptr)
+                                and ip_cache[1] == tuple(A_csc.shape)
+                                and ip_cache[2] == int(A_csc.nnz)
+                                and match_weakref_or_obj(ip_cache[3], A_csc.indptr)
+                            ):
+                                indptr_crc = ip_cache[4]
+                        if indptr_crc is None:
+                            indptr_crc = zlib.crc32(np.ascontiguousarray(A_csc.indptr))
+                            if self.assume_fixed_pattern:
+                                self._indptr_crc_cache = (
+                                    id(A_csc.indptr),
+                                    tuple(A_csc.shape),
+                                    int(A_csc.nnz),
+                                    make_weakref_or_none(A_csc.indptr),
+                                    indptr_crc,
+                                )
                         indptr_sig = (
                             tuple(A_csc.shape),
                             int(A_csc.nnz),
-                            zlib.crc32(np.ascontiguousarray(A_csc.indptr)),
+                            indptr_crc,
                             cm_crc,
                         )
                         if self._cm_expand_cache is not None and self._cm_expand_cache[0] == indptr_sig:
@@ -2731,8 +2838,13 @@ class CholmodAAtNormalEquationSolver:
         # CHOLMOD 按非正定处理；连续预判达到上限后强制真实重试一次，以便矩阵恢复正定后及时回到无阻尼牛顿步；
         # 强制重试若成功即证实误判，本求解器随即永久停用预判（自修正）
         undamped_spd = float(damping) <= 0.0 and col_scale is None
-        undamped_key = self._undamped_pattern_key(A_solve) if undamped_spd else None
-        predict_fail = bool(undamped_spd and self._predict_undamped_failure(undamped_key))
+        need_undamped_check = bool(
+            undamped_spd
+            and (self._undamped_spd_fail_streak > 0 or self._undamped_spd_predict_count > 0)
+        )
+        undamped_key = self._undamped_pattern_key(A_solve) if need_undamped_check else None
+        predict_fail = bool(need_undamped_check and self._predict_undamped_failure(undamped_key))
+        eff_pardiso_key = scaled_pardiso_key if scaled_pardiso_key is not None else a_content_key
         if can_pardiso_scaled and self._should_use_pardiso(int(A_solve.shape[0]), int(A_solve.nnz), A_solve):
             tried_spd_backend = True
             try:
@@ -2741,12 +2853,12 @@ class CholmodAAtNormalEquationSolver:
                     rhs_solve,
                     damping=damping,
                     assume_failure=predict_fail,
-                    content_key_override=scaled_pardiso_key,
+                    content_key_override=eff_pardiso_key,
                 )
                 if col_scale is not None:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
-                if undamped_spd:
+                if need_undamped_check:
                     self._record_undamped_spd_outcome(False, undamped_key)
                 return sol, diag
             except (TypeError, AttributeError):
@@ -2773,7 +2885,7 @@ class CholmodAAtNormalEquationSolver:
                 if col_scale is not None:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
                     self._last_normal_operand = A_csc
-                if undamped_spd:
+                if need_undamped_check:
                     self._record_undamped_spd_outcome(False, undamped_key)
                 return sol, diag
             except (TypeError, AttributeError):
@@ -2797,6 +2909,8 @@ class CholmodAAtNormalEquationSolver:
                 self._last_normal_operand = None
                 self._active_backend = None
         if undamped_spd and tried_spd_backend and not predict_fail:
+            if undamped_key is None:
+                undamped_key = self._undamped_pattern_key(A_solve)
             self._record_undamped_spd_outcome(True, undamped_key)
         if not allow_slow_fallback:
             self._active_backend = None
@@ -3093,7 +3207,7 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
         return None, None
 
     # 优先走 C++17 + BLAS-3 原生超节点 Takahashi 选元求逆（零外部依赖，失败或关闭时自动回退纯 Python）
-    if NATIVE_SUPERNODAL_SELECTED_INVERSE is not None:
+    if IS_NATIVE_KERNELS_AVAILABLE() and NATIVE_SUPERNODAL_SELECTED_INVERSE is not None:
         zdata_native = NATIVE_SUPERNODAL_SELECTED_INVERSE(L)
         if zdata_native is not None:
             Z_low = SP_CSC_MATRIX((zdata_native, indices, indptr), shape=(n, n), copy=False)
@@ -3560,7 +3674,7 @@ def _measurement_leverage_from_selected_inv(
 
     # 优先走 OpenMP 并行原生内核直接计算 h_i^T Z_low h_i（免构建 H_p 与 SpMM 临时大矩阵；
     # 若极罕见遇到数值抵消缺失项，自动返回 None 并无缝落入下方 SpMM + CHOLMOD 回代补齐路径）
-    if not _force_spmm and NATIVE_LEVERAGE_FROM_SELECTED_INV is not None:
+    if not _force_spmm and IS_NATIVE_KERNELS_AVAILABLE() and NATIVE_LEVERAGE_FROM_SELECTED_INV is not None:
         lev_native = NATIVE_LEVERAGE_FROM_SELECTED_INV(H_csr, Z_low, inv_P)
         if lev_native is not None:
             return lev_native

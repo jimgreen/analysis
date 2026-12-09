@@ -86,6 +86,8 @@ def _init_native_module() -> bool:
 
 def is_native_kernels_available() -> bool:
     """判断当前环境与环境变量配置下是否启用原生 C++17/OpenMP 微内核。"""
+    if _NATIVE_INIT_DONE and not _NATIVE_READY:
+        return False
     if get_native_kernels_preference() == "off":
         return False
     return _init_native_module()

@@ -146,6 +146,8 @@ from secore.se_math import (
     select_independent_bad_data_batch,
     solve_box_pinned_normal_equations,
     sparse_structural_rank,
+    obj_id_key,
+    tag_aat_operand_version,
     warn_suppressed_exception,
 )
 from secore.se_wls_solver import (
@@ -1870,13 +1872,14 @@ class MultiEnergyEstimatorMixin:
         state_slice: slice,
         scale: float,
     ) -> None:
-        jacobian_row = endpoint_jacobians[endpoint.provider].getrow(endpoint.row)
-        start, stop = jacobian_row.indptr[0], jacobian_row.indptr[1]
+        ep_jac = endpoint_jacobians[endpoint.provider]
+        r_idx = int(endpoint.row)
+        start, stop = int(ep_jac.indptr[r_idx]), int(ep_jac.indptr[r_idx + 1])
         if stop <= start:
             return
         rows.extend([target_row] * (stop - start))
-        cols.extend((state_slice.start + jacobian_row.indices[start:stop]).tolist())
-        data.extend((scale * jacobian_row.data[start:stop]).tolist())
+        cols.extend((state_slice.start + ep_jac.indices[start:stop]).tolist())
+        data.extend((scale * ep_jac.data[start:stop]).tolist())
 
     def _assemble_fast_block_diag_csr(
         self,
@@ -2034,88 +2037,131 @@ class MultiEnergyEstimatorMixin:
             state,
             with_jacobian=True,
         )
-        # 在 CSR 矩阵 indptr/data 上 O(1) 原位清零被耦合方程接管的局部行并一次性叠加 COO 覆写项，
-        # 彻底消除将 30 万行级稀疏矩阵两次转换 Python tolil() 的严重性能瓶颈
-        clear_local_rows: List[int] = []
-        ov_rows: List[int] = []
-        ov_cols: List[int] = []
-        ov_data: List[float] = []
-        for plan in self.multi_energy_se_coupling_plans:
-            if (
-                plan.hydrogen_electric
-                or plan.gas_electric
-                or plan.steam_electric
-                or plan.water_electric
-                or plan.electric_heat
-                or plan.gas_heat
-            ):
-                if plan.electric_heat or plan.gas_heat or plan.hydrogen_electric:
-                    clear_local_rows.extend(plan.controlled_measurement_rows)
-                if plan.control_col >= 0 and plan.dependent_measurement_rows:
-                    clear_local_rows.extend(plan.dependent_measurement_rows)
-                    for row in plan.dependent_measurement_rows:
-                        ov_rows.append(int(row))
-                        ov_cols.append(int(plan.control_col))
-                        ov_data.append(1.0)
-            if plan.heat_power_measurement_rows:
-                clear_local_rows.extend(plan.heat_power_measurement_rows)
-                source_flow = float(
-                    endpoint_values[plan.heat_flow.provider][plan.heat_flow.row]
-                )
-                t_return = float(state[plan.return_temperature_col])
-                variable_outlet = (
-                    plan.electric_heat and plan.coupling.control_type == "P"
-                ) or (
-                    plan.gas_heat and plan.coupling.control_type == "FLOW"
-                )
-                t_out = (
-                    float(state[plan.control_col])
-                    if variable_outlet
-                    else plan.supply_temperature_set
-                )
-                flow_row = endpoint_jacobians[plan.heat_flow.provider].getrow(
-                    plan.heat_flow.row
-                )
-                flow_slice = self.fluid_state_slices[plan.heat_flow.provider]
-                flow_start, flow_stop = flow_row.indptr[0], flow_row.indptr[1]
-                flow_cols = (
-                    flow_slice.start + flow_row.indices[flow_start:flow_stop]
-                ).tolist()
-                flow_data = (
-                    plan.heat_capacity
-                    * (t_out - t_return)
-                    * flow_row.data[flow_start:flow_stop]
-                ).tolist()
-                for row in plan.heat_power_measurement_rows:
-                    r_int = int(row)
-                    ov_rows.extend([r_int] * (len(flow_cols) + (2 if variable_outlet else 1)))
-                    ov_cols.extend(flow_cols)
-                    ov_cols.append(int(plan.return_temperature_col))
-                    ov_data.extend(flow_data)
-                    ov_data.append(-source_flow * plan.heat_capacity)
-                    if variable_outlet:
-                        ov_cols.append(int(plan.control_col))
-                        ov_data.append(source_flow * plan.heat_capacity)
-        if clear_local_rows:
+        # 在 CSR 矩阵 indptr/data 上 O(1) 原位清零被耦合方程接管的局部行并一次性叠加预编译/动态 COO 覆写项，
+        # 彻底消除 tolil() 转换、每步重复集合去重以及 getrow() 临时稀疏矩阵对象构造开销
+        plans_cur = self.multi_energy_se_coupling_plans
+        lj_shape = local_jacobian.shape
+        n_lj_rows = int(lj_shape[0])
+        st_cache = getattr(self, "_me_jac_coupling_static_cache", None)
+        if (
+            st_cache is None
+            or st_cache.get("plans") is not plans_cur
+            or st_cache.get("n_plans") != len(plans_cur)
+            or st_cache.get("shape") != lj_shape
+        ):
+            raw_clr: List[int] = []
+            st_ov_r: List[int] = []
+            st_ov_c: List[int] = []
+            st_ov_d: List[float] = []
+            hp_plans = []
+            for plan in plans_cur:
+                if (
+                    plan.hydrogen_electric
+                    or plan.gas_electric
+                    or plan.steam_electric
+                    or plan.water_electric
+                    or plan.electric_heat
+                    or plan.gas_heat
+                ):
+                    if plan.electric_heat or plan.gas_heat or plan.hydrogen_electric:
+                        raw_clr.extend(plan.controlled_measurement_rows)
+                    if plan.control_col >= 0 and plan.dependent_measurement_rows:
+                        raw_clr.extend(plan.dependent_measurement_rows)
+                        c_col_i = int(plan.control_col)
+                        for row in plan.dependent_measurement_rows:
+                            st_ov_r.append(int(row))
+                            st_ov_c.append(c_col_i)
+                            st_ov_d.append(1.0)
+                if plan.heat_power_measurement_rows:
+                    raw_clr.extend(plan.heat_power_measurement_rows)
+                    hp_plans.append(plan)
+            valid_clr = sorted({int(r) for r in raw_clr if 0 <= int(r) < n_lj_rows})
+            hp_tuple = tuple(hp_plans)
+            st_ov_csr = None
+            if valid_clr and not hp_tuple and st_ov_r:
+                st_ov_csr = coo_matrix(
+                    (
+                        np.asarray(st_ov_d, dtype=np.float64),
+                        (np.asarray(st_ov_r, dtype=np.int32), np.asarray(st_ov_c, dtype=np.int32)),
+                    ),
+                    shape=lj_shape,
+                ).tocsr()
+            st_cache = {
+                "plans": plans_cur,
+                "n_plans": len(plans_cur),
+                "shape": lj_shape,
+                "clear_rows": tuple(valid_clr),
+                "has_any_clear": bool(raw_clr),
+                "st_ov_r": tuple(st_ov_r),
+                "st_ov_c": tuple(st_ov_c),
+                "st_ov_d": tuple(st_ov_d),
+                "hp_plans": hp_tuple,
+                "st_ov_csr": st_ov_csr,
+            }
+            self._me_jac_coupling_static_cache = st_cache
+
+        if st_cache["has_any_clear"]:
             lj_indptr = local_jacobian.indptr
             lj_data = local_jacobian.data
-            n_lj_rows = int(local_jacobian.shape[0])
-            for r_clr in set(clear_local_rows):
-                ri = int(r_clr)
-                if 0 <= ri < n_lj_rows:
-                    s_ptr = int(lj_indptr[ri])
-                    e_ptr = int(lj_indptr[ri + 1])
-                    if e_ptr > s_ptr:
-                        lj_data[s_ptr:e_ptr] = 0.0
-            if ov_rows:
-                ov_csr = coo_matrix(
-                    (
-                        np.asarray(ov_data, dtype=np.float64),
-                        (np.asarray(ov_rows, dtype=np.int32), np.asarray(ov_cols, dtype=np.int32)),
-                    ),
-                    shape=local_jacobian.shape,
-                ).tocsr()
-                local_jacobian = (local_jacobian + ov_csr).tocsr()
+            for ri in st_cache["clear_rows"]:
+                s_ptr = int(lj_indptr[ri])
+                e_ptr = int(lj_indptr[ri + 1])
+                if e_ptr > s_ptr:
+                    lj_data[s_ptr:e_ptr] = 0.0
+            hp_plans_t = st_cache["hp_plans"]
+            if not hp_plans_t:
+                if st_cache["st_ov_csr"] is not None:
+                    local_jacobian = (local_jacobian + st_cache["st_ov_csr"]).tocsr()
+            else:
+                ov_rows = list(st_cache["st_ov_r"])
+                ov_cols = list(st_cache["st_ov_c"])
+                ov_data = list(st_cache["st_ov_d"])
+                for plan in hp_plans_t:
+                    source_flow = float(
+                        endpoint_values[plan.heat_flow.provider][plan.heat_flow.row]
+                    )
+                    t_return = float(state[plan.return_temperature_col])
+                    variable_outlet = (
+                        plan.electric_heat and plan.coupling.control_type == "P"
+                    ) or (
+                        plan.gas_heat and plan.coupling.control_type == "FLOW"
+                    )
+                    t_out = (
+                        float(state[plan.control_col])
+                        if variable_outlet
+                        else plan.supply_temperature_set
+                    )
+                    ep_jac = endpoint_jacobians[plan.heat_flow.provider]
+                    ep_r = int(plan.heat_flow.row)
+                    flow_start, flow_stop = int(ep_jac.indptr[ep_r]), int(ep_jac.indptr[ep_r + 1])
+                    flow_slice = self.fluid_state_slices[plan.heat_flow.provider]
+                    flow_cols = (
+                        flow_slice.start + ep_jac.indices[flow_start:flow_stop]
+                    ).tolist()
+                    flow_data = (
+                        plan.heat_capacity
+                        * (t_out - t_return)
+                        * ep_jac.data[flow_start:flow_stop]
+                    ).tolist()
+                    for row in plan.heat_power_measurement_rows:
+                        r_int = int(row)
+                        ov_rows.extend([r_int] * (len(flow_cols) + (2 if variable_outlet else 1)))
+                        ov_cols.extend(flow_cols)
+                        ov_cols.append(int(plan.return_temperature_col))
+                        ov_data.extend(flow_data)
+                        ov_data.append(-source_flow * plan.heat_capacity)
+                        if variable_outlet:
+                            ov_cols.append(int(plan.control_col))
+                            ov_data.append(source_flow * plan.heat_capacity)
+                if ov_rows:
+                    ov_csr = coo_matrix(
+                        (
+                            np.asarray(ov_data, dtype=np.float64),
+                            (np.asarray(ov_rows, dtype=np.int32), np.asarray(ov_cols, dtype=np.int32)),
+                        ),
+                        shape=lj_shape,
+                    ).tocsr()
+                    local_jacobian = (local_jacobian + ov_csr).tocsr()
             if local_jacobian.nnz > 0 and np.any(local_jacobian.data == 0.0):
                 # 拷贝后再消除显式零，避免原地修改 _me_local_block_csr_cache 中的共享 indptr/indices
                 local_jacobian = local_jacobian.copy()
@@ -3422,6 +3468,7 @@ class MultiEnergyEstimatorMixin:
                     )
                     A_pu = sp_hstack([A_pu, _E_dpf], format="csc")
                     has_curv_cols = True
+                tag_aat_operand_version(A_pu)
                 if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (~me_pf_col_mask) & (diag_pu <= 1e-10))):
                     eff_me_damp = 1e-4
                 if eff_me_damp > 0.0:
@@ -3429,6 +3476,7 @@ class MultiEnergyEstimatorMixin:
                     col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
                     A_scaled = A_pu.copy()
                     A_scaled.data = A_pu.data * col_scale[A_pu.indices]
+                    tag_aat_operand_version(A_scaled)
                     rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
                     if pinned_cols_me.size > 0:
                         dx_scaled, ok_pin_me = solve_box_pinned_normal_equations(
@@ -3540,6 +3588,7 @@ class MultiEnergyEstimatorMixin:
                         col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
                         A_scaled = A_pu.copy()
                         A_scaled.data = A_pu.data * col_scale[A_pu.indices]
+                        tag_aat_operand_version(A_scaled)
                         rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
                         for _fb_d in (1.0e-5, 1.0e-3):
                             dx_scaled, _ = aat_solver.solve(
@@ -5422,7 +5471,7 @@ class MultiEnergyEstimatorMixin:
             _me_cached_fac = aat_solver.last_cholmod_factor
             if _me_cached_fac is None:
                 _me_cached_fac = aat_solver.last_linear_factor
-            self._last_estimate_cholmod_factor = (id(H), _me_cached_fac) if _me_cached_fac is not None else None
+            self._last_estimate_cholmod_factor = (obj_id_key(H), _me_cached_fac) if _me_cached_fac is not None else None
             self._last_factor_snapshot = (
                 make_factor_snapshot(H, aat_solver, _me_cached_fac, is_unscaled_undamped=True)
                 if _me_cached_fac is not None
@@ -5476,7 +5525,7 @@ class MultiEnergyEstimatorMixin:
                 result._last_window_rel_drop = 0.0
         else:
             result._last_window_rel_drop = 0.0
-        self._last_estimate_linear_factor = (id(result), lin_fac_me) if lin_fac_me is not None else None
+        self._last_estimate_linear_factor = (obj_id_key(result), lin_fac_me) if lin_fac_me is not None else None
         result.multi_energy_rows = rows.copy()
         result._final_lm_damping = float(force_lm_damping)
         result._state_base_scales = me_state_scales
@@ -6083,8 +6132,8 @@ class MultiEnergyEstimatorMixin:
                             refreshed_me_fac = rt_me[0].last_linear_factor
                 except Exception:
                     refreshed_me_fac = None
-            self._last_estimate_cholmod_factor = (id(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
-            self._last_estimate_linear_factor = (id(res), refreshed_me_fac) if refreshed_me_fac is not None else None
+            self._last_estimate_cholmod_factor = (obj_id_key(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
+            self._last_estimate_linear_factor = (obj_id_key(res), refreshed_me_fac) if refreshed_me_fac is not None else None
             self._last_factor_snapshot = (
                 make_factor_snapshot(
                     res.H,
@@ -7647,9 +7696,9 @@ class MultiEnergyEstimatorMixin:
                                     if (isinstance(prev_me_thr_pair, tuple) and len(prev_me_thr_pair) >= 2)
                                     else float(threshold)
                                 )
-                                self._last_adaptive_bad_threshold = (id(result), prev_me_scalar_thr, prev_me_row_thr)
+                                self._last_adaptive_bad_threshold = (obj_id_key(result), prev_me_scalar_thr, prev_me_row_thr)
                                 if me_global_group_ids is not None and rows.size > 0:
-                                    self._last_adaptive_bad_groups = (id(result), me_global_group_ids[rows])
+                                    self._last_adaptive_bad_groups = (obj_id_key(result), me_global_group_ids[rows])
                         if prop_me_holder and prop_me_holder[0] is not None and st_sc_me is not None:
                             me_inc_state["ctx"] = {
                                 "lev": prop_me_holder[0],

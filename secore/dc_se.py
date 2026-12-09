@@ -151,7 +151,9 @@ from secore.se_math import (
     full_normal_equation_from_lower,
     is_critical_leverage_row,
     is_sparse_matrix,
+    make_weakref_or_none,
     matrix_is_empty,
+    obj_id_key,
     observability_rank_details,
     partition_single_degree_critical_rows,
     propagate_iqr_cleaned_voltage_prior,
@@ -1475,45 +1477,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
             "Measurement object iteration is disabled."
         )
 
-    def install_measurement_runtime(self, measurements) -> Dict[str, MeasurementPlanTable]:
-        """Install a delegated DC measurement block as the active array runtime."""
-        plan_tables = self._measurement_plan_tables_for(measurements)
-        common_table = self._common_measurement_plan_table(plan_tables).table
-        self._jacobian_builder = SparseJacobianBuilder((len(measurements), self.n_state))
-        self._jacobian_builder._assume_fixed_pattern = True
-        self._active_measurement_plan_tables_cache = plan_tables
-        self.active_measurements = measurements
-        self.active_measurement_table = common_table
-        self.active_measurement_rows = np.empty(0, dtype=np.int64)
-        self.active_z = np.asarray(common_table.value, dtype=np.float64)
-        self.active_weight = np.asarray(common_table.weight, dtype=np.float64)
-        self.active_uniform_weight = self._uniform_weight(self.active_weight)
-        self.active_weights_are_uniform = self.active_uniform_weight is not None
-        self._allow_nonflat_fast_observability_certificate = True
+    def _reset_subclass_measurement_plan_caches(self) -> None:
         self._active_measurement_plan = None
         self._measurement_plan_cache = {}
-        self._active_normal_pattern = None
-        self._active_normal_assembly_plan = None
-        self._active_lower_normal_plan = None
-        self._initial_observability_cache = None
-        self._observability_matrix_cache = None
-        self._weak_direction_candidate_jacobian_cache = None
-        self._last_estimate_cholmod_factor = None
-        self._last_estimate_linear_factor = None
-        self._last_factor_snapshot = None
-        self._last_bad_data_cache = None
-        self._last_leverage_cache = None
-        vector_plans = self._vector_plans_for_measurement_plan_tables(plan_tables)
-        handled = np.zeros(len(measurements), dtype=bool)
-        handled_valid = True
-        for plan in vector_plans.values():
-            plan_handled = np.asarray(plan.get("handled_mask", ()), dtype=bool)
-            if plan_handled.size != handled.size:
-                handled_valid = False
-                break
-            handled |= plan_handled
-        self.active_measurements_are_vectorized = bool(handled_valid and np.all(handled))
-        return plan_tables
 
     def measurement_device_counts(self) -> Dict[int, int]:
         """Return DC measurement-device counts in DC plan order."""
@@ -3000,57 +2966,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
             _NodeIndexedValueMap(self._node_idx_by_pos, real_best_value, self._real_voltage_observation_pos_mask_cache),
         )
 
-    def _power_flow_seed_rows_from_arrays(
-        self,
-        table: MeasurementTable,
-        processable_mask: np.ndarray,
-        device_type_code: np.ndarray,
-        meas_type_code: np.ndarray,
-        device_pos: np.ndarray,
-    ) -> Dict[str, np.ndarray]:
-        def empty_seed() -> Dict[str, np.ndarray]:
-            return {
-                "measurement_key": np.empty(0, dtype=np.int64),
-                "ppc_row": np.empty(0, dtype=np.int64),
-                "value": np.empty(0, dtype=np.float64),
-            }
-
-        if getattr(self, "flat_start", True):
-            return empty_seed()
-        seed_rows_mask = (
-            (device_type_code == DEVICE_TYPE_DCNode)
-            & (meas_type_code == MEAS_TYPE_V)
-        ) | (
-            (device_type_code == DEVICE_TYPE_DCGenerator)
-            & np.isin(meas_type_code, (MEAS_TYPE_P_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN))
-        ) | (
-            (device_type_code == DEVICE_TYPE_DCLoad)
-            & np.isin(meas_type_code, (MEAS_TYPE_P_LOAD, MEAS_TYPE_V_LOAD, MEAS_TYPE_I_LOAD))
-        ) | (
-            (device_type_code == DEVICE_TYPE_DCDCConverter)
-            & np.isin(
-                meas_type_code,
-                (MEAS_TYPE_P_FROM, MEAS_TYPE_P_TO, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO, MEAS_TYPE_I_FROM, MEAS_TYPE_I_TO),
-            )
-        )
-        rows = np.flatnonzero(processable_mask & seed_rows_mask & (device_pos >= 0)).astype(np.int64, copy=False)
-        if rows.size == 0:
-            return empty_seed()
-        ppc_rows = self._measurement_ppc_rows_for_device_positions(device_type_code[rows], device_pos[rows])
-        valid = ppc_rows >= 0
-        if not np.any(valid):
-            return empty_seed()
-        rows = rows[valid]
-        ppc_rows = ppc_rows[valid]
-        return {
-            "measurement_key": self._active_measurement_key_array(
-                device_type_code[rows],
-                device_pos[rows],
-                meas_type_code[rows],
-            ).astype(np.int64, copy=False),
-            "ppc_row": ppc_rows.astype(np.int64, copy=False),
-            "value": np.asarray(table.value, dtype=np.float64)[rows].astype(np.float64, copy=False),
-        }
+    _power_flow_seed_device_meas_rules = (
+        (DEVICE_TYPE_DCNode, (MEAS_TYPE_V,)),
+        (DEVICE_TYPE_DCGenerator, (MEAS_TYPE_P_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN)),
+        (DEVICE_TYPE_DCLoad, (MEAS_TYPE_P_LOAD, MEAS_TYPE_V_LOAD, MEAS_TYPE_I_LOAD)),
+        (
+            DEVICE_TYPE_DCDCConverter,
+            (MEAS_TYPE_P_FROM, MEAS_TYPE_P_TO, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO, MEAS_TYPE_I_FROM, MEAS_TYPE_I_TO),
+        ),
+    )
 
     def _measurement_runtime_array_cache_key(self) -> Tuple[object, ...]:
         return (
@@ -7709,43 +7633,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
             beta_same_sign=0.0,
         )
 
-    def identify_bad_data(self, result: EstimateResult, threshold: Optional[float] = None) -> Tuple[List[BadDataItem], np.ndarray]:
-        """Compute largest normalized residuals after accounting for measurement leverage."""
-
-        def _apply_dc_env(
-            per_row_thr,
-            eff_threshold,
-            measurement_table,
-            *,
-            result,
-            normalized,
-            weights,
-            z_values,
-            z_est_thr,
-            leverage,
-            protected_mask,
-            critical_mask,
-            update_scale_memory,
-        ):
-            z_est_thr_dc = z_est_thr
-            return self._apply_dc_potential_to_flow_envelope(
-                per_row_thr,
-                eff_threshold,
-                measurement_table,
-                state_x=result.x,
-                residual=result.residual,
-                normalized=normalized,
-                weights=weights,
-                z_values=z_values,
-                z_est=z_est_thr_dc,
-                leverage=leverage,
-                protected_mask=protected_mask,
-                critical_mask=critical_mask,
-                update_scale_memory=update_scale_memory,
-            )
-
-        return run_electric_identify_bad_data(self, result, threshold, apply_envelope_fn=_apply_dc_env)
-
     def _estimate_with_bad_data_removal_impl(
         self,
         threshold: Optional[float] = None,
@@ -7962,22 +7849,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 self,
                 result,
                 cur_factor,
+                estimate_input=base_plan_tables,
+                verbose=verbose,
+                need_slice_finalize=need_slice_finalize,
+                masked_weights=masked_weights,
+                masked_values=masked_values,
                 shared_aat_solver=shared_aat_solver,
                 shared_aat_plan=shared_aat_plan,
-                masked_weights=masked_weights,
-                refine_estimate_fn=lambda: self.estimate(
-                    base_plan_tables,
-                    x0=result.x,
-                    verbose=verbose,
-                    _defer_observability=need_slice_finalize,
-                    _weight_override=masked_weights if need_slice_finalize else None,
-                    _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
-                    _skip_terminal_alm=True,
-                    _max_iter_cap=None,
-                    _allow_bdr_coarse_stop=False,
-                ),
                 extract_factor_fn=_extract_dc_factor,
                 key_by_H=False,
             )
@@ -8635,7 +8513,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             final_res, final_norm_dc = _finalize_masked_result(result, cur_factor, normalized, run_terminal_alm=True)
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
-                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), final_norm_dc)
+                            self._last_bad_data_cache = (
+                                obj_id_key(final_res),
+                                float(base_threshold),
+                                list(bad_items),
+                                final_norm_dc,
+                                make_weakref_or_none(final_res),
+                            )
                             return final_res, removed
                         if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                             rescue_rounds += 1
@@ -9089,7 +8973,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     )
                     final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
                     self._last_bad_data_cache = (
-                        (id(final_res), float(base_threshold), list(bad_items), final_norm)
+                        (
+                            obj_id_key(final_res),
+                            float(base_threshold),
+                            list(bad_items),
+                            final_norm,
+                            make_weakref_or_none(final_res),
+                        )
                         if full_normalized_valid
                         else None
                     )
@@ -9411,7 +9301,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
             else []
         )
         self._last_bad_data_cache = (
-            (id(final_res), float(base_threshold), cached_bad_items_dc, final_norm)
+            (
+                obj_id_key(final_res),
+                float(base_threshold),
+                cached_bad_items_dc,
+                final_norm,
+                make_weakref_or_none(final_res),
+            )
             if full_normalized_valid
             else None
         )

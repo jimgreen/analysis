@@ -3588,6 +3588,91 @@ def test_phase_r8_p0_p1_fixes_and_consolidation_regressions():
         assert "if final_diagnostics and lower_normal_plan is not None and gain is not None:" in src_est
 
 
+def test_round5_aba_identity_key_pardiso_diag_damping_and_plbfgs_inplace(monkeypatch) -> None:
+    """验证第五轮优化：
+    1) ObjIdentityKey 与 _last_bad_data_cache 弱引用在对象销毁后拒绝 ABA 同地址复用幽灵命中；
+    2) build_upper_csr_from_aat 原位对角阻尼与显式 SP_EYE 逐位等价且跨阻尼复用 last_sub；
+    3) PreconditionedLBFGS.compute_direction 单缓冲原地递推结果精确且不污染输入梯度；
+    4) AC / DC 统一继承 BaseElectricStateEstimator 的公共运行时安装、种子行提取与坏数据辨识。
+    """
+    import gc
+    from scipy.sparse import csc_matrix, csr_matrix, eye
+    from secore import ac_se, dc_se, mkl_pardiso, se_bdr_engine, se_electric_base, se_math, se_wls_solver
+
+    # 1) ObjIdentityKey 防 ABA 地址复用
+    mat_tmp = csr_matrix(np.eye(3))
+    old_addr = id(mat_tmp)
+    key_tmp = se_math.obj_id_key(mat_tmp)
+    assert key_tmp == old_addr
+    assert old_addr == key_tmp
+    assert se_bdr_engine.extract_bound_factor((key_tmp, "fac_ok"), mat_tmp) == "fac_ok"
+    del mat_tmp
+    gc.collect()
+    assert not (key_tmp == old_addr)
+    assert not (old_addr == key_tmp)
+
+    # 2) build_upper_csr_from_aat 纯 Python 路径原位对角加阻尼等价性
+    monkeypatch.setattr(mkl_pardiso, "IS_NATIVE_KERNELS_AVAILABLE", lambda: False)
+    rng = np.random.default_rng(20261209)
+    A_full = csc_matrix(rng.standard_normal((12, 20)) * (rng.random((12, 20)) > 0.65))
+    ia0, ja0, a0, pat = mkl_pardiso.build_upper_csr_from_aat(A_full, damping=0.0, cached_pattern=None)
+    assert pat["has_full_diag"] is True
+    # 构造删列+局部零行子集并对比 beta > 0 数值
+    A_sub = A_full[:, :14].copy()
+    A_sub.data[A_sub.indices == 3] = 0.0
+    A_sub.eliminate_zeros()
+    beta = 0.375
+    ia1, ja1, a1, pat1 = mkl_pardiso.build_upper_csr_from_aat(A_sub, damping=beta, cached_pattern=pat)
+    assert pat1 is pat and "last_sub" in pat1
+    G_ref = (A_sub.tocsr() @ A_sub.T + eye(12, format="csr") * beta).tocsr()
+    U_out = csr_matrix((a1, ja1, ia1), shape=(12, 12)).toarray()
+    assert np.allclose(U_out, np.triu(G_ref.toarray()), rtol=0.0, atol=1e-14)
+    # 再次以不同 beta 调用应直接命中 last_sub 并精确更新对角阻尼
+    ia2, ja2, a2, _ = mkl_pardiso.build_upper_csr_from_aat(A_sub, damping=1.25, cached_pattern=pat)
+    G_ref2 = (A_sub.tocsr() @ A_sub.T + eye(12, format="csr") * 1.25).tocsr()
+    assert np.allclose(csr_matrix((a2, ja2, ia2), shape=(12, 12)).toarray(), np.triu(G_ref2.toarray()), rtol=0.0, atol=1e-14)
+
+    # 3) PreconditionedLBFGS.compute_direction 原地递推精度与输入不可变性
+    lbfgs = se_wls_solver.PreconditionedLBFGS(memory=6)
+    n_dim = 40
+    mask = np.ones(n_dim, dtype=bool)
+    mask[[2, 11, 27]] = False
+    x_prev = np.zeros(n_dim)
+    g_prev = rng.standard_normal(n_dim)
+    lbfgs.observe(x_prev, g_prev, active_mask=mask)
+    for k in range(1, 5):
+        s_step = 0.1 * rng.standard_normal(n_dim)
+        x_cur = x_prev + s_step
+        g_cur = g_prev + 2.5 * s_step
+        lbfgs.observe(x_cur, g_cur, active_mask=mask)
+        x_prev, g_prev = x_cur, g_cur
+    grad_in = rng.standard_normal(n_dim)
+    grad_orig = grad_in.copy()
+    dx_dir = lbfgs.compute_direction(grad_in, lambda q_vec: 0.5 * q_vec, active_mask=mask)
+    # 与经典非原地参考递推逐位比对
+    q_ref = np.where(mask, grad_orig, 0.0)
+    m_hist = len(lbfgs._s)
+    a_ref = [0.0] * m_hist
+    for idx_i in range(m_hist - 1, -1, -1):
+        a_ref[idx_i] = lbfgs._rho[idx_i] * float(np.dot(lbfgs._s[idx_i], q_ref))
+        q_ref = q_ref - a_ref[idx_i] * lbfgs._y[idx_i]
+    r_ref = np.where(mask, 0.5 * q_ref, 0.0)
+    for idx_i in range(m_hist):
+        b_i = lbfgs._rho[idx_i] * float(np.dot(lbfgs._y[idx_i], r_ref))
+        r_ref = r_ref + lbfgs._s[idx_i] * (a_ref[idx_i] - b_i)
+    dx_ref = -r_ref
+    assert np.array_equal(grad_in, grad_orig)
+    assert dx_dir is not None and dx_dir.shape == (n_dim,)
+    assert np.allclose(dx_dir, dx_ref, rtol=0.0, atol=1e-14)
+    assert np.all(dx_dir[~mask] == 0.0)
+    assert float(np.dot(-grad_in, dx_dir)) > 0.0
+
+    # 4) AC/DC 基类方法收口一致性
+    for attr_name in ("install_measurement_runtime", "identify_bad_data", "_power_flow_seed_rows_from_arrays"):
+        assert getattr(ac_se.ACStateEstimator, attr_name) is getattr(se_electric_base.BaseElectricStateEstimator, attr_name)
+        assert getattr(dc_se.DCStateEstimator, attr_name) is getattr(se_electric_base.BaseElectricStateEstimator, attr_name)
+
+
 
 
 

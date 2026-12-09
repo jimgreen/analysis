@@ -804,18 +804,26 @@ def build_upper_csr_from_aat(
         and (cached_pattern is None or native_superset_miss)
     )
     G_csr = None
+    g_has_beta = False
+    need_eager_beta = bool(
+        beta > 0.0
+        and cached_pattern is not None
+        and not bool(cached_pattern.get("has_full_diag", False))
+    )
     if not skip_numeric_spmm:
         A_csr = A_csc_use.tocsr()
         A_t_csc = A_csc_use.T
         G_csr = A_csr @ A_t_csc
         if getattr(G_csr, "format", None) != "csr":
             G_csr = G_csr.tocsr()
-        if beta > 0.0:
+        if need_eager_beta:
             G_csr = (G_csr + SP_EYE(G_csr.shape[0], format="csr", dtype=np.float64) * beta).tocsr()
+            g_has_beta = True
         if not G_csr.has_sorted_indices:
             G_csr.sort_indices()
 
     if G_csr is not None and cached_pattern is not None and cached_pattern.get("shape") == G_csr.shape:
+        add_diag_beta = bool(beta > 0.0 and not g_has_beta and cached_pattern["ia"].size > 1)
         # 快速路径 1：稀疏拓扑完全一致（同轮 WLS 迭代），零拷贝抽取上三角数值
         if (
             cached_pattern.get("nnz") == int(G_csr.nnz)
@@ -823,6 +831,8 @@ def build_upper_csr_from_aat(
             and np.array_equal(cached_pattern["g_indices"], G_csr.indices)
         ):
             a = np.ascontiguousarray(G_csr.data[cached_pattern["upper_mask"]], dtype=np.float64)
+            if add_diag_beta:
+                a[cached_pattern["ia"][:-1]] += beta
             return cached_pattern["ia"], cached_pattern["ja"], a, cached_pattern
 
         # 快速路径 1B：命中最近一次删行子集映射（同轮多次 WLS 迭代免重复 searchsorted）
@@ -835,6 +845,8 @@ def build_upper_csr_from_aat(
         ):
             a_sup = np.zeros(cached_pattern["sup_keys"].size, dtype=np.float64)
             a_sup[last_sub["pos"]] = G_csr.data[last_sub["u_mask"]]
+            if add_diag_beta:
+                a_sup[cached_pattern["ia"][:-1]] += beta
             return cached_pattern["ia"], cached_pattern["ja"], a_sup, cached_pattern
 
         # 快速路径 2：删行后的稀疏子集映射回初始超集模式（缺失位填 0.0），彻底免除重复 phase=11 符号分析
@@ -847,6 +859,8 @@ def build_upper_csr_from_aat(
             sub_keys = row_idx[u_mask].astype(np.int64) * np.int64(n) + G_csr.indices[u_mask].astype(np.int64)
             if sub_keys.size == 0:
                 a_sup = np.zeros(sup_keys.size, dtype=np.float64)
+                if add_diag_beta:
+                    a_sup[cached_pattern["ia"][:-1]] += beta
                 return cached_pattern["ia"], cached_pattern["ja"], a_sup, cached_pattern
             pos = np.searchsorted(sup_keys, sub_keys)
             if int(pos[-1]) < sup_keys.size and np.array_equal(sup_keys[pos], sub_keys):
@@ -859,6 +873,8 @@ def build_upper_csr_from_aat(
                 }
                 a_sup = np.zeros(sup_keys.size, dtype=np.float64)
                 a_sup[pos] = G_csr.data[u_mask]
+                if add_diag_beta:
+                    a_sup[cached_pattern["ia"][:-1]] += beta
                 return cached_pattern["ia"], cached_pattern["ja"], a_sup, cached_pattern
 
     # 基于严格正值符号矩阵 A_bin 构造 A·A^T + I 的完整结构超集模式，彻底防止平启动时（如 theta=0）
@@ -909,11 +925,17 @@ def build_upper_csr_from_aat(
             G_csr = A_csc_use.tocsr() @ A_csc_use.T
             if getattr(G_csr, "format", None) != "csr":
                 G_csr = G_csr.tocsr()
-            if beta > 0.0:
+            if beta > 0.0 and not has_full_diag:
                 G_csr = (G_csr + SP_EYE(n_rows, format="csr", dtype=np.float64) * beta).tocsr()
+                g_has_beta = True
             if not G_csr.has_sorted_indices:
                 G_csr.sort_indices()
-        # 纯 Python 回退：将 G_csr 上三角精确映射回严格符号超集 sup_keys
+        elif beta > 0.0 and not g_has_beta and not has_full_diag:
+            G_csr = (G_csr + SP_EYE(n_rows, format="csr", dtype=np.float64) * beta).tocsr()
+            if not G_csr.has_sorted_indices:
+                G_csr.sort_indices()
+            g_has_beta = True
+        # 纯 Python 回退：将 G_csr 上三角精确映射回严格符号超集 sup_keys，对角阻尼原位叠加至 ia[:-1]
         row_nnz = np.diff(G_csr.indptr)
         row_idx = np.repeat(np.arange(n_rows, dtype=G_csr.indices.dtype), row_nnz)
         u_mask = G_csr.indices >= row_idx
@@ -922,6 +944,8 @@ def build_upper_csr_from_aat(
         if sub_keys.size:
             pos = np.searchsorted(sup_keys, sub_keys)
             a_val[pos] = G_csr.data[u_mask]
+        if beta > 0.0 and not g_has_beta and has_full_diag and ia.size > 1:
+            a_val[ia[:-1]] += beta
     new_pattern = {
         "shape": G_sym.shape,
         "nnz": int(G_sym.nnz),

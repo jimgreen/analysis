@@ -217,9 +217,11 @@ from secore.se_math import (
     is_aat_normal_solver_available,
     is_critical_leverage_row,
     is_sparse_matrix,
+    make_weakref_or_none,
     matrix_is_empty,
     measurement_leverage_for_bad_data,
     newton_lookahead_residual,
+    obj_id_key,
     observability_rank_details,
     observability_weak_direction,
     partition_single_degree_critical_rows,
@@ -9000,7 +9002,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     gain = None
                     factor_deferred = True
                     cached_cholmod_factor = wb_solver
-                    self._last_estimate_cholmod_factor = (id(H), cached_cholmod_factor)
+                    self._last_estimate_cholmod_factor = (obj_id_key(H), cached_cholmod_factor)
                 elif (
                     eff_bdr_coarse_stop
                     and coarse_lb_sq is not None
@@ -9022,7 +9024,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     gain = None
                     coarse_stopped = True
                     cached_cholmod_factor = aat_solver.last_cholmod_factor
-                    self._last_estimate_cholmod_factor = (id(H), cached_cholmod_factor)
+                    self._last_estimate_cholmod_factor = (obj_id_key(H), cached_cholmod_factor)
                 elif (
                     last_solved_via_aat
                     and aat_solver is not None
@@ -9045,7 +9047,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             cached_cholmod_factor = aat_solver.last_cholmod_factor
                             final_quantities_current = True
                             inplace_factor_modified = True
-                            self._last_estimate_cholmod_factor = (id(H), cached_cholmod_factor)
+                            self._last_estimate_cholmod_factor = (obj_id_key(H), cached_cholmod_factor)
                             if start is not None:
                                 self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
                     except Exception:
@@ -9056,7 +9058,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 and aat_solver.last_cholmod_factor is not None
             ):
                 cached_cholmod_factor = aat_solver.last_cholmod_factor
-                self._last_estimate_cholmod_factor = (id(H), cached_cholmod_factor)
+                self._last_estimate_cholmod_factor = (obj_id_key(H), cached_cholmod_factor)
             if gain is None and cached_cholmod_factor is None:
                 if normal_pattern is None and is_sparse_matrix(H):
                     normal_pattern = _normal_equation_structural_pattern(H)
@@ -9520,7 +9522,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if profile_start is not None:
                     self._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
                 self._last_leverage_cache = None
-                self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), None)
+                self._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), None)
                 return [], np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
         cached_factor_entry = getattr(self, "_last_estimate_cholmod_factor", None)
         cached_factor = (
@@ -9667,7 +9669,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     eq_me_fac = build_equilibrated_superlu_factor(gain_lev.tocsc())
                     if eq_me_fac is not None:
                         cached_lin_factor = eq_me_fac
-                        self._last_me_bdr_secant_cache = (id(result), H_csr_l, eq_me_fac)
+                        self._last_me_bdr_secant_cache = (obj_id_key(result), H_csr_l, eq_me_fac)
             else:
                 gain_lev = None
         else:
@@ -9776,7 +9778,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             z_values=z_vals_hyb,
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
-        self._last_me_critical_mask = (id(result), np.asarray(critical_mask, dtype=bool).copy())
+        self._last_me_critical_mask = (obj_id_key(result), np.asarray(critical_mask, dtype=bool).copy())
         n_eff_nc = (
             int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
             if is_pseudo is not None
@@ -9895,8 +9897,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             critical_mask=critical_mask,
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False) or result.converged),
         )
-        self._last_adaptive_bad_threshold = (id(result), float(eff_threshold), per_row_thr)
-        self._last_adaptive_bad_groups = (id(result), me_group_ids)
+        self._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), per_row_thr)
+        self._last_adaptive_bad_groups = (obj_id_key(result), me_group_ids)
         bad_items: List[BadDataItem] = []
         hit_indices = (
             np.where(normalized > per_row_thr)[0]
@@ -9936,7 +9938,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         else:
             bad_items.sort(key=lambda item: item.normalized_residual, reverse=True)
         populate_bad_data_device_names(bad_items, self.measurement_device_names)
-        self._last_leverage_cache = (id(result), leverage, cached_factor)
+        self._last_leverage_cache = (obj_id_key(result), leverage, cached_factor)
         if profile_start is not None:
             self._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
         return bad_items, normalized
@@ -10675,22 +10677,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 self,
                 result,
                 cur_factor,
+                estimate_input=base_measurements,
+                use_keyword_measurements=True,
+                verbose=verbose,
+                need_slice_finalize=need_slice_finalize,
+                masked_weights=masked_weights,
+                masked_values=masked_values,
                 shared_aat_solver=shared_aat_solver,
                 shared_aat_plan=shared_aat_plan,
-                masked_weights=masked_weights,
-                refine_estimate_fn=lambda: self.estimate(
-                    measurements=base_measurements,
-                    x0=result.x,
-                    verbose=verbose,
-                    _defer_observability=need_slice_finalize,
-                    _weight_override=masked_weights if need_slice_finalize else None,
-                    _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
-                    _skip_terminal_alm=True,
-                    _max_iter_cap=None,
-                    _allow_bdr_coarse_stop=False,
-                ),
                 extract_factor_fn=_extract_hyb_factor,
                 key_by_H=True,
             )
@@ -11618,7 +11612,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             final_res, final_norm_hyb = _finalize_masked_result(result, cur_factor, normalized, run_terminal_alm=True)
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
-                            self._last_bad_data_cache = (id(final_res), float(base_threshold), list(bad_items), final_norm_hyb)
+                            self._last_bad_data_cache = (
+                                obj_id_key(final_res),
+                                float(base_threshold),
+                                list(bad_items),
+                                final_norm_hyb,
+                                make_weakref_or_none(final_res),
+                            )
                             return final_res, removed
                         if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
                             rescue_rounds += 1
@@ -12192,7 +12192,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     )
                     final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
                     self._last_bad_data_cache = (
-                        (id(final_res), float(base_threshold), list(bad_items), final_norm)
+                        (
+                            obj_id_key(final_res),
+                            float(base_threshold),
+                            list(bad_items),
+                            final_norm,
+                            make_weakref_or_none(final_res),
+                        )
                         if full_normalized_valid
                         else None
                     )
@@ -12553,7 +12559,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else []
         )
         self._last_bad_data_cache = (
-            (id(final_res), float(base_threshold), cached_bad_items_hyb, final_norm)
+            (
+                obj_id_key(final_res),
+                float(base_threshold),
+                cached_bad_items_hyb,
+                final_norm,
+                make_weakref_or_none(final_res),
+            )
             if full_normalized_valid
             else None
         )
