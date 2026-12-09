@@ -319,19 +319,15 @@ def run_initial_robust_warmup_stage(
         return result, x0, None
 
     prot_hub = base_is_pseudo | (base_weights > 1.0e5)
-    # 若首轮确实撞上 init_iter_cap 步数截断而未收敛（排除 bdr_inexact_stopped 主动平台早停），
-    # 且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，优先从当前点短程续算至收敛。
-    _hit_hard_init_cap = (
-        bool(getattr(result, "_iter_capped", False))
-        and (not bool(getattr(result, "_bdr_inexact_stopped", False)))
-        and (init_iter_cap is None or int(getattr(result, "iterations", 0)) >= int(init_iter_cap))
-    )
+    # 若首轮因 _iter_capped（含健康步数截断或良性不精确早停）而未收敛，
+    # 且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，优先从当前点短程续算至收敛，
+    # 避免误送入 Huber 预热导致目标拉偏与假阳性错删。
     if (
         continue_healthy_fn is not None
         and (not result.converged)
         and (not conv_anomaly)
         and (not severe_init_state)
-        and _hit_hard_init_cap
+        and bool(getattr(result, "_iter_capped", False))
         and result.x is not None
         and result.residual is not None
         and np.all(np.isfinite(result.x))
