@@ -483,7 +483,7 @@ def match_dead_island_rows(
     candidate_rows: np.ndarray,
     device_type_code: np.ndarray,
     dead_device_names_by_type: Optional[Mapping[int, Set[str]]],
-    dead_device_scales_by_type: Optional[Mapping[int, Mapping[str, float]]] = None,
+    dead_device_scales_by_type: Optional[Mapping[int, Mapping[str, object]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """针对候选不可用行按需匹配死岛/停运设备集合，返回匹配掩码与对应设备标幺基准尺度。"""
     rows = np.asarray(candidate_rows, dtype=np.int64)
@@ -493,8 +493,15 @@ def match_dead_island_rows(
     if n_cand == 0 or not dead_device_names_by_type:
         return matched, scales
     names = resolve_table_device_names_for_rows(table, rows)
-    codes = np.asarray(device_type_code, dtype=np.int16)[rows.astype(np.intp, copy=False)].tolist()
-    for pos, (code, name) in enumerate(zip(codes, names)):
+    rows_p = rows.astype(np.intp, copy=False)
+    codes = np.asarray(device_type_code, dtype=np.int16)[rows_p].tolist()
+    raw_mt = getattr(table, "meas_type_code", None)
+    mtypes = (
+        np.asarray(raw_mt, dtype=np.int16)[rows_p].tolist()
+        if raw_mt is not None and int(np.asarray(raw_mt).size) > int(rows.max())
+        else [0] * n_cand
+    )
+    for pos, (code, name, mt) in enumerate(zip(codes, names, mtypes)):
         if not name:
             continue
         dead_set = dead_device_names_by_type.get(int(code))
@@ -504,9 +511,37 @@ def match_dead_island_rows(
                 scale_map = dead_device_scales_by_type.get(int(code))
                 if scale_map:
                     sc = scale_map.get(name)
+                    if isinstance(sc, (tuple, list)) and len(sc) >= 2:
+                        if mt in (MEAS_TYPE_V_THIRD, MEAS_TYPE_I_THIRD) and len(sc) >= 3:
+                            sc_sel = sc[2]
+                        elif mt in (MEAS_TYPE_V_TO, MEAS_TYPE_I_TO, MEAS_TYPE_V_DC, MEAS_TYPE_I_DC):
+                            sc_sel = sc[1]
+                        else:
+                            sc_sel = sc[0]
+                        if sc_sel is None or not (math.isfinite(float(sc_sel)) and abs(float(sc_sel)) > 1e-12):
+                            sc_sel = next(
+                                (float(v) for v in sc if v is not None and math.isfinite(float(v)) and abs(float(v)) > 1e-12),
+                                None,
+                            )
+                        sc = sc_sel
                     if sc is not None and math.isfinite(float(sc)) and abs(float(sc)) > 1e-12:
                         scales[pos] = abs(float(sc))
     return matched, scales
+
+
+def _resolve_dead_current_unit_factors(dead_current_unit_factor) -> Tuple[float, float]:
+    """解析死岛电流单位换算系数，支持统一标量或 (ac_factor, dc_factor) 二元组。"""
+    if isinstance(dead_current_unit_factor, (tuple, list)) and len(dead_current_unit_factor) >= 2:
+        ac_f = float(dead_current_unit_factor[0])
+        dc_f = float(dead_current_unit_factor[1])
+    else:
+        ac_f = float(dead_current_unit_factor)
+        dc_f = ac_f
+    if not (math.isfinite(ac_f) and ac_f > 0.0):
+        ac_f = 1.0e-3
+    if not (math.isfinite(dc_f) and dc_f > 0.0):
+        dc_f = ac_f
+    return ac_f, dc_f
 
 
 def prefilter_electric_measurements(
@@ -671,7 +706,8 @@ def prefilter_electric_measurements(
                     is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES) | (
                         d_mtypes[is_i] == MEAS_TYPE_I_DC
                     )
-                    i_fac = float(dead_current_unit_factor) if (math.isfinite(float(dead_current_unit_factor)) and float(dead_current_unit_factor) > 0.0) else 1.0e-3
+                    ac_i_fac, dc_i_fac = _resolve_dead_current_unit_factors(dead_current_unit_factor)
+                    i_fac = np.where(is_dc_dev, dc_i_fac, ac_i_fac)
                     denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
                     i_base = np.where(denom_i > 1e-12, (abs(float(dead_power_scale)) * i_fac) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
                     d_scales[is_i] = i_base
@@ -1611,7 +1647,8 @@ def tag_dead_island_unavailable_rows(
             is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES) | (
                 d_mtypes[is_i] == MEAS_TYPE_I_DC
             )
-            i_fac = float(dead_current_unit_factor) if (math.isfinite(float(dead_current_unit_factor)) and float(dead_current_unit_factor) > 0.0) else 1.0e-3
+            ac_i_fac, dc_i_fac = _resolve_dead_current_unit_factors(dead_current_unit_factor)
+            i_fac = np.where(is_dc_dev, dc_i_fac, ac_i_fac)
             denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
             i_base = np.where(denom_i > 1e-12, (abs(float(dead_power_scale)) * i_fac) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
             d_scales[is_i] = i_base

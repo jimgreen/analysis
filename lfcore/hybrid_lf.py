@@ -344,7 +344,14 @@ class _PpcACNodeList:
     def __iter__(self):
         result = getattr(self.facade, "result", None) or self.ppc
         names = self.ppc.get("bus_name")
+        topo = self.ppc.get("_topology_arrays")
+        alive_mask = getattr(topo, "node_alive_mask", None) if topo is not None else None
         for pos, row in enumerate(result["bus"]):
+            is_alive_v = (
+                bool(alive_mask[pos])
+                if (alive_mask is not None and pos < len(alive_mask))
+                else (int(row[AC_BUS_COLS["run_stat"]]) == 1)
+            )
             yield _array_device(
                 row[AC_BUS_COLS["idx"]],
                 None if names is None else names[pos],
@@ -352,6 +359,7 @@ class _PpcACNodeList:
                 voltage=float(row[AC_BUS_COLS["voltage"]]),
                 angle=float(row[AC_BUS_COLS["angle"]]),
                 run_stat=int(row[AC_BUS_COLS["run_stat"]]),
+                is_alive=is_alive_v,
             )
 
 
@@ -368,13 +376,21 @@ class _PpcDCNodeList:
             return
         result = getattr(self.facade, "result", None) or self.ppc
         names = self.ppc.get("bus_name")
+        topo = self.ppc.get("_topology_arrays")
+        alive_mask = getattr(topo, "node_alive_mask", None) if topo is not None else None
         for pos, row in enumerate(result["bus"]):
+            is_alive_v = (
+                bool(alive_mask[pos])
+                if (alive_mask is not None and pos < len(alive_mask))
+                else (int(row[DC_BUS_COLS["run_stat"]]) == 1)
+            )
             yield _array_device(
                 row[DC_BUS_COLS["idx"]],
                 None if names is None else names[pos],
                 vbase=float(self.ppc["bus"][pos, DC_BUS_COLS["vbase"]]),
                 voltage=float(row[DC_BUS_COLS["voltage"]]),
                 run_stat=int(row[DC_BUS_COLS["run_stat"]]),
+                is_alive=is_alive_v,
             )
 
 
@@ -542,7 +558,13 @@ class _PpcConverterList:
                 values[attr] = None
             else:
                 values[attr] = float(raw)
-        values["is_alive"] = int(row[self.cols["run_stat"]]) == 1
+        topo = self.ppc.get("_topology_arrays")
+        dev_topo = getattr(topo, "devices", {}).get(self.table_key) if topo is not None else None
+        alive_mask = getattr(dev_topo, "alive_mask", None) if dev_topo is not None else None
+        if alive_mask is not None and pos < len(alive_mask):
+            values["is_alive"] = bool(alive_mask[pos])
+        else:
+            values["is_alive"] = int(row[self.cols["run_stat"]]) == 1
         return _array_device(row[self.cols["idx"]], name, **values)
 
     def __iter__(self):
@@ -863,14 +885,15 @@ def _read_lf_network_from_efile_rows(file_name, efile_rows) -> HybridPowerNetwor
     # coupling tables.  Avoid constructing an intermediate E-file model for
     # those cases; the empty context has the same public contract and keeps
     # all multi-energy work opt-in by input content.
+    from model.multi_energy_model import (
+        FLUID_SYSTEM_PREFIXES as _ME_FLUID_PREFIXES,
+        _COUPLING_TABLE_RE as _ME_COUPLING_RE,
+    )
+
+    _fluid_prefixes_lower = tuple(p.lower() for p in _ME_FLUID_PREFIXES) + ("h2", "hydrogen")
     has_multi_energy_rows = any(
-        str(key).startswith(("Heat", "Gas", "Hydro", "Steam", "Water"))
-        or "2Heat" in str(key)
-        or "2Gas" in str(key)
-        or "2Hydro" in str(key)
-        or "2H2" in str(key)
-        or "2Steam" in str(key)
-        or "2Water" in str(key)
+        str(key).lower().startswith(_fluid_prefixes_lower)
+        or (_ME_COUPLING_RE.match(str(key)) is not None)
         for key, value in efile_rows.items()
         if value.get("rows")
     )
@@ -1530,9 +1553,14 @@ class HybridPowerFlowCalc:
                     + heat_calc.hydraulic_state_count
                     + supply_state_idx
                 )
-                heat_temperature_is_fixed_state = bool(
-                    heat_network.fixed_temperature_state_pos.size
-                    and np.any(heat_network.fixed_temperature_state_pos == supply_state_idx)
+                fixed_temp_match = np.flatnonzero(
+                    heat_network.fixed_temperature_state_pos == supply_state_idx
+                )
+                heat_temperature_is_fixed_state = bool(fixed_temp_match.size > 0)
+                fixed_temperature_value = (
+                    float(heat_network.fixed_temperature[int(fixed_temp_match[0])])
+                    if heat_temperature_is_fixed_state
+                    else float(heat_network.source_supply_temperature_set[source_pos])
                 )
                 electric_setpoint = self._energy_endpoint_setpoint(electric)
                 source_flow, _flow_cols, _flow_derivatives = (
@@ -1597,6 +1625,7 @@ class HybridPowerFlowCalc:
                         return_temperature_col=return_temperature_col,
                         heat_temperature_eq_row=heat_temperature_eq_row,
                         heat_temperature_is_fixed_state=heat_temperature_is_fixed_state,
+                        fixed_temperature_value=fixed_temperature_value,
                         heat_capacity=heat_capacity,
                         power_scale=power_scale,
                         state_col=state_offset + plan_pos,
@@ -1678,9 +1707,14 @@ class HybridPowerFlowCalc:
                     + heat_calc.hydraulic_state_count
                     + supply_state_idx
                 )
-                heat_temperature_is_fixed_state = bool(
-                    heat_network.fixed_temperature_state_pos.size
-                    and np.any(heat_network.fixed_temperature_state_pos == supply_state_idx)
+                fixed_temp_match = np.flatnonzero(
+                    heat_network.fixed_temperature_state_pos == supply_state_idx
+                )
+                heat_temperature_is_fixed_state = bool(fixed_temp_match.size > 0)
+                fixed_temperature_value = (
+                    float(heat_network.fixed_temperature[int(fixed_temp_match[0])])
+                    if heat_temperature_is_fixed_state
+                    else float(heat_network.source_supply_temperature_set[source_pos])
                 )
                 gas_setpoint = self._energy_endpoint_setpoint(gas)
                 heat_flow, _flow_cols, _flow_derivatives = (
@@ -1743,6 +1777,7 @@ class HybridPowerFlowCalc:
                         return_temperature_col=return_temperature_col,
                         heat_temperature_eq_row=heat_temperature_eq_row,
                         heat_temperature_is_fixed_state=heat_temperature_is_fixed_state,
+                        fixed_temperature_value=fixed_temperature_value,
                         heat_capacity=heat_capacity,
                         state_col=state_offset + plan_pos,
                         eq_row=eq_offset + plan_pos,
@@ -1868,7 +1903,7 @@ class HybridPowerFlowCalc:
                         float(uncoupled_state[steam_enthalpy_col]),
                         condensate_enthalpy,
                     )
-                if dependent.domain not in {"ac", "dc"} and dependent.balance_row < 0:
+                if dependent.domain not in {"ac", "dc"} and dependent.balance_row < 0 and not coupling.is_steam_electric_control:
                     self._set_fixed_fluid_endpoint_value(dependent, dependent_initial)
                 normalization = max(1.0, abs(float(dependent_initial)))
                 if coupling.is_steam_electric_control:
@@ -1972,6 +2007,7 @@ class HybridPowerFlowCalc:
                 t1,
                 uncoupled_state,
             )
+            both_fluid = (t1.domain not in {"ac", "dc"}) and (t2.domain not in {"ac", "dc"})
             t1.energy_scale = (
                 float(getattr(self.network, "p_base_kW", 1.0))
                 if t1.domain in {"ac", "dc"}
@@ -1980,7 +2016,7 @@ class HybridPowerFlowCalc:
             t2.energy_scale = (
                 float(getattr(self.network, "p_base_kW", 1.0))
                 if t2.domain in {"ac", "dc"}
-                else float(coupling.energy_factor)
+                else (1.0 if both_fluid else float(coupling.energy_factor))
             )
             t2_value, _columns, _derivatives = self._energy_endpoint_value_and_derivative(
                 t2,
@@ -2052,7 +2088,8 @@ class HybridPowerFlowCalc:
                     )
                 if plan.coupling.control_type == "P":
                     if getattr(plan, "heat_temperature_is_fixed_state", False):
-                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        ref_t_fixed = float(getattr(plan, "fixed_temperature_value", plan.supply_temperature_set))
+                        boundary_delta = controlled_value - ref_t_fixed
                         residual[plan.heat_temperature_eq_row] -= boundary_delta
                     elif source_flow > 1.0e-10:
                         boundary_delta = controlled_value - plan.supply_temperature_set
@@ -2142,7 +2179,8 @@ class HybridPowerFlowCalc:
                     )
                 if plan.coupling.control_type == "FLOW":
                     if getattr(plan, "heat_temperature_is_fixed_state", False):
-                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        ref_t_fixed = float(getattr(plan, "fixed_temperature_value", plan.supply_temperature_set))
+                        boundary_delta = controlled_value - ref_t_fixed
                         residual[plan.heat_temperature_eq_row] -= boundary_delta
                     elif heat_flow > 1.0e-10:
                         boundary_delta = controlled_value - plan.supply_temperature_set
@@ -2462,6 +2500,11 @@ class HybridPowerFlowCalc:
         network = calc.network
         if endpoint.kind == "load":
             pos_ld = int(endpoint.device_pos)
+            old_ld_flow = (
+                float(result.arrays["load_flow"][pos_ld])
+                if ("load_flow" in result.arrays and pos_ld < len(result.arrays["load_flow"]))
+                else float(network.load_flow_set[pos_ld])
+            )
             if "load_flow" in result.arrays:
                 result.arrays["load_flow"][pos_ld] = value
             new_ld_hp = None
@@ -2480,6 +2523,33 @@ class HybridPowerFlowCalc:
                 result.loads[name].flow = value
                 if new_ld_hp is not None:
                     result.loads[name].heat_power = new_ld_hp
+            # 若该负荷与压控源同节点（balance_row < 0），负荷流量变化增量由同节点压控源承担，同步更新源流量与热功率
+            delta_ld = float(value) - old_ld_flow
+            if endpoint.balance_row < 0 and abs(delta_ld) > 1.0e-12:
+                ld_node = int(network.load_node_pos[pos_ld])
+                p_srcs = np.flatnonzero(
+                    (network.source_node_pos == ld_node) & network.source_is_pressure_controlled
+                )
+                if p_srcs.size > 0:
+                    share = delta_ld / float(p_srcs.size)
+                    for sp_i in p_srcs.tolist():
+                        new_sf = float(calc.source_flow[sp_i]) + share
+                        calc.source_flow[sp_i] = new_sf
+                        if "source_flow" in result.arrays:
+                            result.arrays["source_flow"][sp_i] = new_sf
+                        new_sp_hp = None
+                        if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[sp_i]):
+                            fw = float(network.medium.feedwater_enthalpy)
+                            hs = float(network.source_enthalpy_set[sp_i]) if new_sf >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[sp_i])])
+                            new_sp_hp = float(new_sf * (hs - fw))
+                        if new_sp_hp is not None and "source_heat_power" in result.arrays:
+                            result.arrays["source_heat_power"][sp_i] = new_sp_hp
+                        s_nm = str(network.source_name[sp_i])
+                        s_col = result.storages if bool(network.source_is_storage[sp_i]) else result.sources
+                        if s_nm in s_col:
+                            s_col[s_nm].flow = new_sf
+                            if new_sp_hp is not None:
+                                s_col[s_nm].heat_power = new_sp_hp
             return
 
         pos_src = int(endpoint.device_pos)
@@ -2547,6 +2617,17 @@ class HybridPowerFlowCalc:
                             dtype=np.float64,
                         ),
                     )[source_pos] = t_out
+                    sf_e = float(heat_calc.source_flow[source_pos])
+                    tr_e = float(heat_calc.return_temperature[int(heat_calc.network.source_return_node_pos[source_pos])])
+                    if sf_e < -1.0e-10 and heat_calc._reverse_source_returns_to_return_circuit(source_pos):
+                        tr_e = float(heat_calc.network.source_return_temperature_set[source_pos])
+                    hp_e = float(sf_e * float(heat_calc.network.medium.heat_capacity) * (t_out - tr_e)) if sf_e > 1.0e-10 else None
+                    if hp_e is not None:
+                        if "source_heat_power" in heat_result.arrays:
+                            heat_result.arrays["source_heat_power"][source_pos] = hp_e
+                        st_rows_e = np.flatnonzero(heat_calc.network.storage_source_pos == source_pos)
+                        if plan.heat.kind == "storage" and "storage_heat_power" in heat_result.arrays and st_rows_e.size:
+                            heat_result.arrays["storage_heat_power"][int(st_rows_e[0])] = hp_e
                     source_name = str(heat_calc.network.source_name[source_pos])
                     collection = (
                         heat_result.storages
@@ -2555,6 +2636,8 @@ class HybridPowerFlowCalc:
                     )
                     if source_name in collection:
                         collection[source_name].t_out = t_out
+                        if hp_e is not None:
+                            collection[source_name].heat_power = hp_e
                 continue
             if plan.gas_heat:
                 gas_flow = (
@@ -2585,6 +2668,17 @@ class HybridPowerFlowCalc:
                             dtype=np.float64,
                         ),
                     )[source_pos] = t_out
+                    sf_g = float(heat_calc.source_flow[source_pos])
+                    tr_g = float(heat_calc.return_temperature[int(heat_calc.network.source_return_node_pos[source_pos])])
+                    if sf_g < -1.0e-10 and heat_calc._reverse_source_returns_to_return_circuit(source_pos):
+                        tr_g = float(heat_calc.network.source_return_temperature_set[source_pos])
+                    hp_g = float(sf_g * float(heat_calc.network.medium.heat_capacity) * (t_out - tr_g)) if sf_g > 1.0e-10 else None
+                    if hp_g is not None:
+                        if "source_heat_power" in heat_result.arrays:
+                            heat_result.arrays["source_heat_power"][source_pos] = hp_g
+                        st_rows_g = np.flatnonzero(heat_calc.network.storage_source_pos == source_pos)
+                        if plan.heat.kind == "storage" and "storage_heat_power" in heat_result.arrays and st_rows_g.size:
+                            heat_result.arrays["storage_heat_power"][int(st_rows_g[0])] = hp_g
                     source_name = str(heat_calc.network.source_name[source_pos])
                     collection = (
                         heat_result.storages
@@ -2593,6 +2687,8 @@ class HybridPowerFlowCalc:
                     )
                     if source_name in collection:
                         collection[source_name].t_out = t_out
+                        if hp_g is not None:
+                            collection[source_name].heat_power = hp_g
                 continue
             if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric or plan.water_electric:
                 self._apply_final_energy_endpoint_value(
@@ -4590,6 +4686,7 @@ class HybridPowerFlowCalc:
             elif coupling.active and coupling.supports_energy_balance and coupling.energy_factor is not None:
                 factor = float(coupling.energy_factor)
                 eff = 1.0 if coupling.efficiency is None else float(coupling.efficiency)
+                both_fluid_b = (t1_unit != "pu") and (t2_unit != "pu")
                 t1_energy = (
                     abs(t1_value) * self.network.p_base_kW
                     if t1_unit == "pu"
@@ -4598,7 +4695,7 @@ class HybridPowerFlowCalc:
                 t2_energy = (
                     abs(t2_value) * self.network.p_base_kW
                     if t2_unit == "pu"
-                    else abs(t2_value) * factor
+                    else abs(t2_value) * (1.0 if both_fluid_b else factor)
                 )
                 residual = t2_energy - t1_energy * eff
                 status = "balanced" if abs(residual) <= max(self.tol, 1e-9) else "mismatch"

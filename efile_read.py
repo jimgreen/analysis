@@ -159,11 +159,11 @@ class EBook():
         data = self.data
         block_read = None
         split_data_row = _split_data_row
-        # efile 解析：绝大多数文件没有带空格的引号字段，优先走 str.split 快路径。
-        with open(file_path, mode='rt', encoding='utf8') as fp:
+        # efile 解析：绝大多数文件没有带空格的引号字段，优先走 str.split 快路径；自动剥离 UTF-8 BOM 并跳过 // 注释。
+        with open(file_path, mode='rt', encoding='utf-8-sig') as fp:
             for idx, line in enumerate(fp):
                 line = line.strip()
-                if not line:  # empty line
+                if not line or line.startswith('//'):  # empty or comment line
                     continue
                 first = line[0]
                 if first == '<':
@@ -211,8 +211,21 @@ class EBook():
             for d in v:
                 self.data[key].AddRow([d.get(col, "") for col in header])
 
+    @staticmethod
+    def _format_efile_cell(val) -> str:
+        if val is None:
+            return "-"
+        text = str(val)
+        if text == "":
+            return "-"
+        if len(text) >= 2 and text[0] == "'" and text[-1] == "'" and "'" not in text[1:-1]:
+            return text
+        if any(ch.isspace() for ch in text) or text.startswith("#") or text.startswith("'") or text.startswith("//"):
+            return "'" + text.replace("'", "_") + "'"
+        return text
+
     def apply_to_file(self, file_path=None, *, encoding: str = 'utf-8'):
-        """将当前内容写入文件（默认统一使用 UTF-8，与读取路径编码一致）。"""
+        """将当前内容写入文件（默认统一使用 UTF-8，与读取路径编码一致；空值写 '-'、含空白加单引号转义）。"""
         if file_path:
             write_file_path = file_path
         else:
@@ -223,7 +236,7 @@ class EBook():
                 parts.append('<' + e.name + '>\n')
                 parts.append('@ ' + '\t'.join(e.header_list) + '\n')
                 for row in e.data:
-                    parts.append('# ' + '\t'.join(str(row.get(col, "")) for col in e.header_list) + '\n')
+                    parts.append('# ' + '\t'.join(self._format_efile_cell(row.get(col, "")) for col in e.header_list) + '\n')
                 parts.append('</' + e.name + '>\n')
             fp.write(''.join(parts))
 
@@ -519,11 +532,13 @@ def _try_read_efile_rows_bulk(text: str):
 def _read_efile_rows(file_path):
     file_path = resolve_project_file(file_path)
     raw = Path(file_path).read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
     bulk_bytes = _try_read_efile_rows_bulk_bytes(raw)
     if bulk_bytes is not None:
         return bulk_bytes
 
-    text = raw.decode("utf8")
+    text = raw.decode("utf-8-sig")
     bulk = _try_read_efile_rows_bulk(text)
     if bulk is not None:
         return bulk
@@ -569,7 +584,7 @@ def _read_efile_rows(file_path):
                 rows_append(body.split() if "'" not in body else split_data_row(body))
             continue
         line = raw_line.strip()
-        if not line:
+        if not line or line.startswith("//"):
             continue
         first = line[0]
         if first == "<":
@@ -577,6 +592,8 @@ def _read_efile_rows(file_path):
                 finish_block()
                 block_name = header = rows = rows_append = None
                 continue
+            if block_name is not None:
+                finish_block()
             block_name = line[1:-1]
             header = []
             rows = []

@@ -46,6 +46,7 @@ from ac_array_model import (
     SHUNT_Q,
     SHUNT_V,
     SHUNT_Z,
+    SWITCH_COLS,
     THREE_WINDING_TRANSFORMER_COLS,
     TRANSFORMER_COLS,
     ZERO_BRANCH_COLS,
@@ -72,6 +73,7 @@ from model.meas_type import (
     DEVICE_TYPE_ACPowerBalance,
     DEVICE_TYPE_ACBreak,
     DEVICE_TYPE_ACBreakConstraint,
+    DEVICE_TYPE_ACSwitch,
     DEVICE_TYPE_ACACConverter,
     MEAS_TYPE_CODES,
     MEAS_TYPE_AC_ANGLE_IGNORED,
@@ -780,7 +782,33 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 f"bus_{int(node_id)}" for node_id in node_ids[missing_names]
             ]
         self._ac_node_ids = node_ids.astype(np.int64, copy=False)
-        if self._ac_node_ids.size:
+        # 建立覆盖全部存活原始 ACNode ID（含闭合开关合并进同一计算母线的子 ACNode）的求解位置查找表
+        raw_node_ids = np.asarray(getattr(topology_arrays, "node_ids", ()), dtype=np.int64)
+        raw_node_to_bus = np.asarray(getattr(topology_arrays, "node_to_bus_pos", ()), dtype=np.int64)
+        if raw_node_ids.size and raw_node_to_bus.size == raw_node_ids.size:
+            raw_solver_pos = np.full(raw_node_ids.size, -1, dtype=np.int64)
+            valid_raw_b = (raw_node_to_bus >= 0) & (raw_node_to_bus < bus_solver_pos.size)
+            if np.any(valid_raw_b):
+                raw_solver_pos[valid_raw_b] = bus_solver_pos[raw_node_to_bus[valid_raw_b].astype(np.intp, copy=False)]
+            alive_raw_mask = raw_solver_pos >= 0
+            lookup_ids_parts = []
+            lookup_pos_parts = []
+            if np.any(alive_raw_mask):
+                lookup_ids_parts.append(raw_node_ids[alive_raw_mask])
+                lookup_pos_parts.append(raw_solver_pos[alive_raw_mask])
+            if self._ac_node_ids.size:
+                lookup_ids_parts.append(self._ac_node_ids)
+                lookup_pos_parts.append(np.arange(self._ac_node_ids.size, dtype=np.int64))
+            if lookup_ids_parts:
+                all_ids = np.concatenate(lookup_ids_parts).astype(np.int64, copy=False)
+                all_pos = np.concatenate(lookup_pos_parts).astype(np.int64, copy=False)
+                uniq_ids, first_idx = np.unique(all_ids, return_index=True)
+                self._ac_node_id_lookup_ids = uniq_ids.astype(np.int64, copy=False)
+                self._ac_node_id_lookup_pos = all_pos[first_idx].astype(np.int64, copy=False)
+            else:
+                self._ac_node_id_lookup_ids = np.asarray([], dtype=np.int64)
+                self._ac_node_id_lookup_pos = np.asarray([], dtype=np.int64)
+        elif self._ac_node_ids.size:
             node_id_order = np.argsort(self._ac_node_ids, kind="stable")
             self._ac_node_id_lookup_ids = self._ac_node_ids[node_id_order].astype(np.int64, copy=False)
             self._ac_node_id_lookup_pos = node_id_order.astype(np.int64, copy=False)
@@ -1526,11 +1554,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
             DEVICE_TYPE_ACGenerator: "gen_name",
             DEVICE_TYPE_ACZeroBranch: "zero_branch_name",
             DEVICE_TYPE_ACBreak: "break_name",
+            DEVICE_TYPE_ACSwitch: "switch_name",
             DEVICE_TYPE_ACACConverter: "acac_name",
         }
         plan_rows_by_code = getattr(self, "_ac_measurement_plan_rows_by_type_code", {}) or {}
         dead_names: Dict[int, set] = {}
-        dead_scales: Dict[int, Dict[str, float]] = {}
+        dead_scales: Dict[int, Dict[str, object]] = {}
         bus_arr = np.asarray(ppc.get("bus", np.zeros((0, len(BUS_COLS)))), dtype=np.float64)
         vbase_by_bus_id: Dict[int, float] = {}
         if bus_arr.ndim == 2 and bus_arr.shape[0] > 0:
@@ -1539,14 +1568,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if math.isfinite(vb_b) and vb_b > 0.0:
                     vbase_by_bus_id[int(bus_arr[b_r, BUS_COLS["idx"]])] = float(self.u_scale) * vb_b
         node_ref_by_code = {
-            DEVICE_TYPE_ACBranch: ("branch", BRANCH_COLS["i_node"]),
-            DEVICE_TYPE_ACTransformer: ("transformer", TRANSFORMER_COLS["i_node"]),
-            DEVICE_TYPE_ACThreeWindingTransformer: ("three_winding_transformer", THREE_WINDING_TRANSFORMER_COLS["i_node"]),
-            DEVICE_TYPE_ACLoad: ("load", LOAD_COLS["node"]),
-            DEVICE_TYPE_ACGenerator: ("gen", GEN_COLS["node"]),
-            DEVICE_TYPE_ACZeroBranch: ("zero_branch", ZERO_BRANCH_COLS["i_node"]),
-            DEVICE_TYPE_ACBreak: ("break", BREAK_COLS["i_node"]),
-            DEVICE_TYPE_ACACConverter: ("acac", ACAC_COLS["i_node"]),
+            DEVICE_TYPE_ACBranch: ("branch", (BRANCH_COLS["i_node"],)),
+            DEVICE_TYPE_ACTransformer: ("transformer", (TRANSFORMER_COLS["i_node"], TRANSFORMER_COLS["j_node"])),
+            DEVICE_TYPE_ACThreeWindingTransformer: (
+                "three_winding_transformer",
+                (
+                    THREE_WINDING_TRANSFORMER_COLS["i_node"],
+                    THREE_WINDING_TRANSFORMER_COLS["j_node"],
+                    THREE_WINDING_TRANSFORMER_COLS["k_node"],
+                ),
+            ),
+            DEVICE_TYPE_ACLoad: ("load", (LOAD_COLS["node"],)),
+            DEVICE_TYPE_ACGenerator: ("gen", (GEN_COLS["node"],)),
+            DEVICE_TYPE_ACZeroBranch: ("zero_branch", (ZERO_BRANCH_COLS["i_node"],)),
+            DEVICE_TYPE_ACBreak: ("break", (BREAK_COLS["i_node"],)),
+            DEVICE_TYPE_ACSwitch: ("switch", (SWITCH_COLS["i_node"],)),
+            DEVICE_TYPE_ACACConverter: ("acac", (ACAC_COLS["i_node"],)),
         }
         for code, name_key in name_key_by_code.items():
             all_names = np.asarray(ppc.get(name_key, ()), dtype=object)
@@ -1563,13 +1600,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if dead_rows.size == 0:
                 continue
             d_set = set()
-            scale_map: Dict[str, float] = {}
+            scale_map: Dict[str, object] = {}
             dev_tbl = None
-            dev_node_col = -1
+            dev_node_cols: Tuple[int, ...] = ()
             if code in node_ref_by_code:
-                tbl_k, dev_node_col = node_ref_by_code[code]
+                tbl_k, dev_node_cols = node_ref_by_code[code]
                 cand_tbl = np.asarray(ppc.get(tbl_k, ()), dtype=np.float64)
-                if cand_tbl.ndim == 2 and cand_tbl.shape[1] > dev_node_col:
+                if cand_tbl.ndim == 2 and dev_node_cols and cand_tbl.shape[1] > max(dev_node_cols):
                     dev_tbl = cand_tbl
             for r in dead_rows.tolist():
                 nm = str(all_names[r])
@@ -1581,9 +1618,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if math.isfinite(vb) and vb > 0.0:
                         scale_map[nm] = float(self.u_scale) * vb
                 elif dev_tbl is not None and r < dev_tbl.shape[0]:
-                    vb_dev = vbase_by_bus_id.get(int(dev_tbl[r, dev_node_col]))
-                    if vb_dev is not None and vb_dev > 0.0:
-                        scale_map[nm] = vb_dev
+                    if len(dev_node_cols) == 1:
+                        vb_dev = vbase_by_bus_id.get(int(dev_tbl[r, dev_node_cols[0]]))
+                        if vb_dev is not None and vb_dev > 0.0:
+                            scale_map[nm] = vb_dev
+                    else:
+                        vb_tuple = tuple(vbase_by_bus_id.get(int(dev_tbl[r, col_k])) for col_k in dev_node_cols)
+                        if any(v is not None and v > 0.0 for v in vb_tuple):
+                            scale_map[nm] = vb_tuple
             if d_set:
                 dead_names[int(code)] = d_set
             if scale_map:
@@ -14630,6 +14672,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         for r_i in b_rows:
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
+                        cur_factor = None
+                        _reset_anchor(result, None, None)
                         if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                             shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                     cand_real = sorted(all_cand_map.values(), key=lambda item: item[0], reverse=True)
@@ -14666,6 +14710,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
                             protected_keys.add((int(meas_cand.idx), str(meas_cand.name)))
+                            cur_factor = None
+                            _reset_anchor(result, None, None)
                             if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                 shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                             if (not trial_res.converged) and np.isfinite(prev_obj) and trial_obj >= prev_obj:
@@ -14798,6 +14844,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 masked_values = saved_mv_b
                 weight_boosted = saved_wb_b
                 need_slice_finalize = saved_nsf_b
+                cur_factor = None
+                _reset_anchor(result, None, None)
                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                 return False
@@ -14864,7 +14912,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
         def _try_warm_continuation() -> bool:
             """若在当前活跃量测集上跑满 max_iter 仍未收敛，局部复位贴墙电压与逃逸辅助状态后清零阻尼续跑一次。"""
-            nonlocal warm_cont_tried
+            nonlocal warm_cont_tried, cur_factor, shared_aat_solver
             if (
                 result.converged
                 or warm_cont_tried
@@ -14906,13 +14954,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
             if not (cont_res.converged or (np.isfinite(cont_obj) and cont_obj < 0.95 * prev_obj)):
+                cur_factor = None
+                _reset_anchor(result, None, None)
+                if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
+                    shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                 return False
             _adopt_bdr_restart_result(cont_res)
             return True
 
         def _try_flat_start_fallback() -> bool:
             """热启动叠加坏数据落入局部极小未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal flat_fallback_tried
+            nonlocal flat_fallback_tried, cur_factor, shared_aat_solver
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
@@ -14932,6 +14984,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
+                cur_factor = None
+                _reset_anchor(result, None, None)
+                if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
+                    shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                 return False
             _adopt_bdr_restart_result(flat_res)
             return True
@@ -15245,11 +15301,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
                             self._last_bad_data_cache = (
-                                obj_id_key(final_res),
-                                float(base_threshold),
-                                list(bad_items),
-                                final_norm_ac,
-                                make_weakref_or_none(final_res),
+                                (
+                                    obj_id_key(final_res),
+                                    float(base_threshold),
+                                    list(bad_items),
+                                    final_norm_ac,
+                                    make_weakref_or_none(final_res),
+                                )
+                                if final_norm_ac is not None
+                                else None
                             )
                             return final_res, removed
                         if rescue_rounds < 3 and _try_boundary_node_rescue():
@@ -16226,7 +16286,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 final_norm,
                 make_weakref_or_none(final_res),
             )
-            if full_normalized_valid
+            if (full_normalized_valid and final_norm is not None)
             else None
         )
         populate_bad_data_device_names(cached_bad_items_ac, self.measurement_device_names)

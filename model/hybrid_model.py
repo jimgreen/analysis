@@ -189,14 +189,40 @@ class HybridPowerNetwork:
                 reference_ids.add(int(j_node.idx))
         return reference_ids
 
+    def _physical_dc_voltage_reference_node_ids(self):
+        reference_ids = set()
+        for conv in self.dcac_converters:
+            if getattr(conv, "run_stat", 0) != 1:
+                continue
+            ac_node = self.ac.node_dict.get(conv.ac_node)
+            dc_node = self.dc.node_dict.get(conv.dc_node)
+            if (
+                ac_node is None
+                or dc_node is None
+                or getattr(ac_node, "run_stat", 0) != 1
+                or getattr(dc_node, "run_stat", 0) != 1
+            ):
+                continue
+            if str(getattr(conv, "dc_control_type", "") or "").upper() == "V":
+                reference_ids.add(int(dc_node.idx))
+        return reference_ids
+
     def topo(self):
         previous_references = getattr(
             self.ac,
             "_hybrid_angle_reference_node_ids",
             None,
         )
+        previous_dc_references = getattr(
+            self.dc,
+            "_hybrid_voltage_reference_node_ids",
+            None,
+        )
         self.ac._hybrid_angle_reference_node_ids = (
             self._physical_ac_angle_reference_node_ids()
+        )
+        self.dc._hybrid_voltage_reference_node_ids = (
+            self._physical_dc_voltage_reference_node_ids()
         )
         try:
             self._topo_with_hybrid_references()
@@ -205,6 +231,10 @@ class HybridPowerNetwork:
                 self.ac.__dict__.pop("_hybrid_angle_reference_node_ids", None)
             else:
                 self.ac._hybrid_angle_reference_node_ids = previous_references
+            if previous_dc_references is None:
+                self.dc.__dict__.pop("_hybrid_voltage_reference_node_ids", None)
+            else:
+                self.dc._hybrid_voltage_reference_node_ids = previous_dc_references
 
     def _topo_with_hybrid_references(self):
         grids = [grid for grid in (self.ac, self.dc) if grid.nodes]
@@ -381,6 +411,7 @@ class HybridPowerNetwork:
                 conv.run_stat == 1
                 and i_node is not None
                 and j_node is not None
+                and int(i_node.idx) != int(j_node.idx)
                 and getattr(i_node, "run_stat", 0) == 1
                 and getattr(j_node, "run_stat", 0) == 1
                 and conv.i_isl_obj is not None
@@ -406,6 +437,7 @@ class HybridPowerNetwork:
                 getattr(conv, "run_stat", 0) == 1
                 and i_node is not None
                 and j_node is not None
+                and int(i_node.idx) != int(j_node.idx)
                 and getattr(i_node, "run_stat", 0) == 1
                 and getattr(j_node, "run_stat", 0) == 1
                 and i_node.isl_obj is not None
@@ -523,7 +555,16 @@ class HybridPowerNetwork:
                 generator_count += 1
                 if str(getattr(gen, "control_type", "")).upper() == "V":
                     balance_count += 1
-            # 补计混合岛内 DCDC(V) 与 ACAC(PH) 换流器定压/平衡支撑
+            # 补计混合岛内 DCAC(PH/V)、DCDC(V) 与 ACAC(PH) 换流器定压/平衡支撑
+            for conv in hybrid_island.dcac_converters:
+                if getattr(conv, "run_stat", 0) != 1:
+                    continue
+                if str(getattr(conv, "ac_control_type", "") or "").upper() == "PH":
+                    balance_count += 1
+                    generator_count += 1
+                if str(getattr(conv, "dc_control_type", "") or "").upper() == "V":
+                    balance_count += 1
+                    generator_count += 1
             for conv in hybrid_island.dcdc_converters:
                 if getattr(conv, "run_stat", 0) != 1:
                     continue
@@ -532,6 +573,7 @@ class HybridPowerNetwork:
                     or str(getattr(conv, "j_control_type", "")).upper() == "V"
                 ):
                     balance_count += 1
+                    generator_count += 1
             for conv in hybrid_island.acac_converters:
                 if getattr(conv, "run_stat", 0) != 1:
                     continue
@@ -540,6 +582,7 @@ class HybridPowerNetwork:
                     or str(getattr(conv, "j_control_type", "")).upper() == "PH"
                 ):
                     balance_count += 1
+                    generator_count += 1
 
             for loads, node_dict in (
                 (self.ac.loads, self.ac.node_dict),

@@ -573,6 +573,41 @@ def run_power_flow(
                 ]
                 summary["couplings_total"] = len(res.couplings)
                 summary["couplings_truncated"] = len(res.couplings) > limit
+        else:
+            # result_mode="none" 或未构造完整 lf_result 时，直接从子计算器与数组字段提取分域收敛与规模摘要
+            ac_calc_c = getattr(calc, "ac_calc", None)
+            if ac_calc_c is not None:
+                ac_ppc_c = getattr(ac_calc_c, "result", None) or getattr(ac_calc_c, "ppc", None) or {}
+                ac_bus_c = ac_ppc_c.get("bus") if isinstance(ac_ppc_c, dict) else None
+                summary["subsystems"]["ac"] = {
+                    "converged": bool(getattr(ac_calc_c, "converged", False)),
+                    "iterations": int(getattr(ac_calc_c, "iterations", 0)),
+                    "norm_f": float(getattr(ac_calc_c, "normF", float("nan"))),
+                    "node_count": int(ac_bus_c.shape[0]) if hasattr(ac_bus_c, "shape") else 0,
+                }
+            dc_calc_c = getattr(calc, "dc_calc", None)
+            if dc_calc_c is not None:
+                dc_ppc_c = getattr(dc_calc_c, "result", None) or getattr(dc_calc_c, "ppc", None) or {}
+                dc_bus_c = dc_ppc_c.get("bus") if isinstance(dc_ppc_c, dict) else None
+                summary["subsystems"]["dc"] = {
+                    "converged": bool(getattr(dc_calc_c, "converged", False)),
+                    "iterations": int(getattr(dc_calc_c, "iterations", 0)),
+                    "norm_f": float(getattr(dc_calc_c, "normF", float("nan"))),
+                    "node_count": int(dc_bus_c.shape[0]) if hasattr(dc_bus_c, "shape") else 0,
+                }
+            fluid_calcs_c = getattr(calc, "fluid_calcs", None) or {}
+            if fluid_calcs_c:
+                fluid_summary_c: Dict[str, Any] = {}
+                for fname, fcalc in fluid_calcs_c.items():
+                    fnet_c = getattr(fcalc, "network", None)
+                    fluid_summary_c[str(fname)] = {
+                        "converged": bool(getattr(fcalc, "converged", False)),
+                        "iterations": int(getattr(fcalc, "iterations", 0)),
+                        "norm_f": float(getattr(fcalc, "normF", float("nan"))),
+                        "node_count": len(getattr(fnet_c, "nodes", ())) if fnet_c is not None else 0,
+                        "edge_count": len(getattr(fnet_c, "edges", ())) if fnet_c is not None else 0,
+                    }
+                summary["subsystems"]["fluid"] = fluid_summary_c
 
         return _clean_json(summary)
 
@@ -987,8 +1022,8 @@ def simulate_frequency_response(
     if not (math.isfinite(dur_f) and dur_f > 0.0 and math.isfinite(dt_f) and dt_f > 0.0):
         raise ValueError(f"仿真时长 duration_s ({duration_s!r}) 与步长 dt_s ({dt_s!r}) 必须为正有限数")
     max_sim_steps = 200_000
-    if dur_f / dt_f > max_sim_steps:
-        raise ValueError(f"仿真总步数 ({int(math.ceil(dur_f / dt_f))}) 超过安全上限 {max_sim_steps}")
+    if dur_f > max_sim_steps * dt_f:
+        raise ValueError(f"仿真总步数 (duration_s={dur_f:g}, dt_s={dt_f:g}) 超过安全上限 {max_sim_steps}")
 
     res = simulate_primary_frequency_response(
         system=sys_model,

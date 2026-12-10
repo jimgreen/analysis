@@ -92,6 +92,21 @@ def _format_efile_block(table_name: str, header: list[str], rows: list[dict[str,
     return "".join(parts)
 
 
+def _try_float(value) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text in {"-", "--", "None", "null", "NULL", "nan", "NaN", "inf", "-inf", "Inf", "-Inf"}:
+            return None
+        value = text
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def read_constraints(limit_file: str | Path) -> dict[str, dict[int, dict[str, float]]]:
     book = EBook(limit_file)
     constraints: dict[str, dict[int, dict[str, float]]] = {}
@@ -103,11 +118,14 @@ def read_constraints(limit_file: str | Path) -> dict[str, dict[int, dict[str, fl
             idx = _as_idx(row["idx"])
             if idx in table:
                 raise ValueError(f"duplicate constraint idx: {table_name}.{idx}")
-            table[idx] = {
-                key: _as_float(value)
-                for key, value in row.items()
-                if key not in {"idx", "name"}
-            }
+            parsed_row: dict[str, float] = {}
+            for key, value in row.items():
+                if key in {"idx", "name"}:
+                    continue
+                val = _try_float(value)
+                if val is not None:
+                    parsed_row[key] = val
+            table[idx] = parsed_row
     return constraints
 
 
@@ -192,7 +210,12 @@ def _node_voltage(network, side: str, node_idx, node_map=None) -> float:
 
 
 def _physical_power(network, value: float) -> float:
-    return _as_float(value) * _as_float(getattr(network, "p_base_kW", getattr(network, "p_base", 1.0)), 1.0)
+    p_base = _try_float(getattr(network, "p_base", None))
+    if p_base is not None and p_base > 0.0:
+        return _as_float(value) * p_base
+    p_base_kw = _as_float(getattr(network, "p_base_kW", 1.0), 1.0)
+    p_scale = _as_float(getattr(network, "p_scale", 1.0), 1.0)
+    return _as_float(value) * p_base_kw * p_scale
 
 
 def _physical_voltage(network, node) -> float:
@@ -230,15 +253,35 @@ def _is_device_in_service(device) -> bool:
     return int(getattr(device, "run_stat", 1) or 0) == 1 and bool(getattr(device, "is_alive", True))
 
 
+def _active_load_map(result) -> dict[tuple[str, int], float]:
+    loads_map: dict[tuple[str, int], float] = {}
+    for side, net_obj in (("ac", result.ac_network), ("dc", result.dc_network)):
+        for load in getattr(net_obj, "loads", []):
+            if getattr(load, "run_stat", 1) == 1 and getattr(load, "is_alive", True):
+                l_idx = int(getattr(load, "idx", -1))
+                loads_map[(side, l_idx)] = abs(_physical_power(result.network, getattr(load, "p", 0.0)))
+    return loads_map
+
+
 def _active_load_power(result) -> float:
-    total = 0.0
-    for load in getattr(result.ac_network, "loads", []):
-        if getattr(load, "run_stat", 1) == 1 and getattr(load, "is_alive", True):
-            total += abs(_physical_power(result.network, getattr(load, "p", 0.0)))
-    for load in getattr(result.dc_network, "loads", []):
-        if getattr(load, "run_stat", 1) == 1 and getattr(load, "is_alive", True):
-            total += abs(_physical_power(result.network, getattr(load, "p", 0.0)))
-    return total
+    return sum(_active_load_map(result).values())
+
+
+def _lost_load_power(
+    base_loads: dict[tuple[str, int], float],
+    post_result,
+    *,
+    excluded_load: tuple[str, int] | None = None,
+) -> float:
+    """按负荷 ID 精确对齐，仅统计基准在线、故障后失电（且非自身开断目标）的负荷基准有功损失。"""
+    post_loads = _active_load_map(post_result)
+    loss = 0.0
+    for key, base_p in base_loads.items():
+        if excluded_load is not None and key == excluded_load:
+            continue
+        if key not in post_loads:
+            loss += base_p
+    return loss
 
 
 def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
@@ -581,7 +624,8 @@ def run_hybrid_ca(
         return n0_risks, n1_risks
 
     n0_risks.extend(collect_limit_risks(base_result, constraints, "BASE"))
-    base_load = _active_load_power(base_result)
+    base_loads_map = _active_load_map(base_result)
+    base_load = sum(base_loads_map.values())
 
     if scan_n1:
         if use_in_memory_rows:
@@ -601,7 +645,12 @@ def run_hybrid_ca(
                     _add_risk(n1_risks, source, "HybridPowerFlow", "潮流发散", 1, detail.replace(" ", "_"))
                     continue
                 n1_risks.extend(collect_limit_risks(result, constraints, source))
-                load_loss = max(0.0, base_load - _active_load_power(result))
+                excl_ld = (
+                    ("ac", int(_idx))
+                    if _table == "ACLoad"
+                    else (("dc", int(_idx)) if _table == "DCLoad" else None)
+                )
+                load_loss = _lost_load_power(base_loads_map, result, excluded_load=excl_ld)
                 if load_loss > 1e-6:
                     _add_risk(
                         n1_risks,
@@ -612,29 +661,42 @@ def run_hybrid_ca(
                         f"loss={_fmt(load_loss)};base_load={_fmt(base_load)}",
                     )
         else:
-            # 非 E 文件（如 MATPOWER .m/.mat）直接在内存 PPC 字典副本上按支路/发电机/负荷逐一停运扫描，避免误调 EBook 崩溃
+            # 非 E 文件（如 MATPOWER .m/.mat）直接在内存 PPC 字典副本上按支路/变压器/发电机逐一停运扫描
             from copy import deepcopy as _deepcopy
+            from model.ppc_topology import ensure_ac_ppc_topology as _ensure_ac_topo
+            from lfcore.hybrid_lf import _build_lf_network_from_single_ac_ppc as _build_single_ac_net
+
             base_ppc = getattr(base_result.network, "ppc", None)
             if isinstance(base_ppc, dict) and isinstance(base_ppc.get("ac"), dict):
                 ac_ppc = base_ppc["ac"]
-                for key_arr, col_key, src_tbl in (
-                    ("branch", "status", "ACBranch"),
-                    ("gen", "status", "ACUnit"),
+                for key_arr, src_tbl in (
+                    ("branch", "ACBranch"),
+                    ("transformer", "ACTransformer"),
+                    ("gen", "ACUnit"),
                 ):
                     arr = ac_ppc.get(key_arr)
                     cols_map = ac_ppc.get(f"{key_arr}_cols", {})
-                    st_c = cols_map.get(col_key)
-                    if arr is None or st_c is None or arr.ndim != 2:
+                    st_c = cols_map.get("run_stat", cols_map.get("status"))
+                    if arr is None or st_c is None or arr.ndim != 2 or arr.shape[0] == 0:
                         continue
+                    names_arr = ac_ppc.get(f"{key_arr}_name")
                     for r_i in range(int(arr.shape[0])):
                         if float(arr[r_i, st_c]) <= 0.0:
                             continue
                         n1_scan_count += 1
-                        source = f"N-1:{src_tbl}.{src_tbl}_{r_i + 1}"
-                        trial_ppc = _deepcopy(base_ppc)
-                        trial_ppc["ac"][key_arr][r_i, st_c] = 0.0
+                        dev_disp = (
+                            str(names_arr[r_i])
+                            if (names_arr is not None and r_i < len(names_arr) and str(names_arr[r_i]).strip())
+                            else f"{src_tbl}_{r_i + 1}"
+                        )
+                        source = f"N-1:{src_tbl}.{dev_disp}"
+                        trial_ac_ppc = _deepcopy(ac_ppc)
+                        trial_ac_ppc[key_arr][r_i, st_c] = 0.0
+                        trial_ac_ppc.pop("_topology_arrays", None)
+                        trial_ac_ppc.pop("_topology_signature", None)
                         try:
-                            calc_n1 = HybridPowerFlowCalc(trial_ppc, parameters=lf_params, verbose=False, result_mode="full")
+                            trial_net = _build_single_ac_net(model_file, _ensure_ac_topo(trial_ac_ppc))
+                            calc_n1 = HybridPowerFlowCalc(trial_net, parameters=lf_params, verbose=False, result_mode="full")
                             calc_n1.run()
                             result, error = calc_n1.lf_result, None
                         except Exception as exc:
@@ -644,7 +706,7 @@ def run_hybrid_ca(
                             _add_risk(n1_risks, source, "HybridPowerFlow", "潮流发散", 1, detail.replace(" ", "_"))
                             continue
                         n1_risks.extend(collect_limit_risks(result, constraints, source))
-                        load_loss = max(0.0, base_load - _active_load_power(result))
+                        load_loss = _lost_load_power(base_loads_map, result)
                         if load_loss > 1e-6:
                             _add_risk(
                                 n1_risks,
@@ -668,7 +730,12 @@ def run_hybrid_ca(
                             _add_risk(n1_risks, source, "HybridPowerFlow", "潮流发散", 1, detail.replace(" ", "_"))
                             continue
                         n1_risks.extend(collect_limit_risks(result, constraints, source))
-                        load_loss = max(0.0, base_load - _active_load_power(result))
+                        excl_ld = (
+                            ("ac", int(idx))
+                            if table == "ACLoad"
+                            else (("dc", int(idx)) if table == "DCLoad" else None)
+                        )
+                        load_loss = _lost_load_power(base_loads_map, result, excluded_load=excl_ld)
                         if load_loss > 1e-6:
                             _add_risk(
                                 n1_risks,

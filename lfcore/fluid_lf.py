@@ -3002,18 +3002,24 @@ class FluidPowerFlowCalc:
             source_return_temperature = self.return_temperature[
                 net.source_return_node_pos
             ].copy()
-            # 与 full 对象结果口径严格对齐：反向运行热汇回注回水管网时按回水设定温度精确计热功率
+            # 与 full 对象结果口径严格对齐：正向热源按自身出口供水设定温计热功率，反向热汇按回水设定温计热功率
+            source_sup_for_heat = source_supply_temperature.copy()
             source_ret_for_heat = source_return_temperature.copy()
             for sp_i in range(int(self.source_flow.size)):
-                if (
-                    float(self.source_flow[sp_i]) < -THERMAL_ZERO_FLOW_TOLERANCE
+                sf_i = float(self.source_flow[sp_i])
+                if sf_i > THERMAL_ZERO_FLOW_TOLERANCE:
+                    t_set_i = float(net.source_supply_temperature_set[sp_i])
+                    if np.isfinite(t_set_i):
+                        source_sup_for_heat[sp_i] = t_set_i
+                elif (
+                    sf_i < -THERMAL_ZERO_FLOW_TOLERANCE
                     and self._reverse_source_returns_to_return_circuit(sp_i)
                 ):
                     source_ret_for_heat[sp_i] = float(net.source_return_temperature_set[sp_i])
             source_heat_power = (
                 self.source_flow
                 * float(net.medium.heat_capacity)
-                * (source_supply_temperature - source_ret_for_heat)
+                * (source_sup_for_heat - source_ret_for_heat)
             )
             arrays["source_supply_temperature"] = source_supply_temperature
             arrays["source_return_temperature"] = source_return_temperature
@@ -3156,8 +3162,13 @@ class FluidPowerFlowCalc:
             }
             if net.thermal:
                 src_flow_v = float(self.source_flow[source_pos])
+                sup_temp_for_heat = float(self.supply_temperature[supply_node])
                 ret_temp_for_heat = float(self.return_temperature[return_node])
-                if src_flow_v < -THERMAL_ZERO_FLOW_TOLERANCE and self._reverse_source_returns_to_return_circuit(
+                if src_flow_v > THERMAL_ZERO_FLOW_TOLERANCE:
+                    t_set_s = float(net.source_supply_temperature_set[source_pos])
+                    if np.isfinite(t_set_s):
+                        sup_temp_for_heat = t_set_s
+                elif src_flow_v < -THERMAL_ZERO_FLOW_TOLERANCE and self._reverse_source_returns_to_return_circuit(
                     source_pos
                 ):
                     # 反向热汇：吸收的来水被冷却到回水设定温度后回注，热功率按回水设定温度精确计（负值表示吸热）
@@ -3170,7 +3181,7 @@ class FluidPowerFlowCalc:
                     heat_power=float(
                         src_flow_v
                         * net.medium.heat_capacity
-                        * (self.supply_temperature[supply_node] - ret_temp_for_heat)
+                        * (sup_temp_for_heat - ret_temp_for_heat)
                     ),
                 )
                 if not net.source_explicit_return[source_pos]:

@@ -1209,6 +1209,8 @@ def apply_operational_island_filter(
                     & topology.node_alive_mask[device.j_node_pos[valid]]
                     & topology.node_alive_mask[device.k_node_pos[valid]]
                 )
+            if hasattr(device, "island_pos") and device.island_pos.size == device.alive_mask.size:
+                device.island_pos[~device.alive_mask] = -1
 
 
 def _select_ac_auto_slack_gen_rows(
@@ -1543,6 +1545,7 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             & (acac_j_nodes >= 0)
             & (acac_i_nodes < topology.node_ids.size)
             & (acac_j_nodes < topology.node_ids.size)
+            & (acac_i_nodes != acac_j_nodes)
         )
         if np.any(valid_acac):
             valid_rows = np.flatnonzero(valid_acac)
@@ -1986,7 +1989,19 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         else:
             dcdc_j_nodes = _map_node_positions(dcdc[:, DCDC_COLS["j_node"]], node_lookup)
             dcdc_run_mask = dcdc[:, DCDC_COLS["run_stat"]].astype(np.int64, copy=False) == 1
-        valid_dcdc = (dcdc_nodes >= 0) & (dcdc_j_nodes >= 0)
+        valid_dcdc = (
+            (dcdc_nodes >= 0)
+            & (dcdc_j_nodes >= 0)
+            & (dcdc_nodes < topology.node_ids.size)
+            & (dcdc_j_nodes < topology.node_ids.size)
+            & (dcdc_nodes != dcdc_j_nodes)
+        )
+        if np.any(valid_dcdc):
+            vd_idx = np.flatnonzero(valid_dcdc)
+            valid_dcdc[vd_idx] &= (
+                topology.node_run_mask[dcdc_nodes[vd_idx]]
+                & topology.node_run_mask[dcdc_j_nodes[vd_idx]]
+            )
         dcdc_i_islands = np.full(dcdc_nodes.shape, -1, dtype=np.int32)
         dcdc_j_islands = np.full(dcdc_nodes.shape, -1, dtype=np.int32)
         dcdc_i_buses = np.full(dcdc_nodes.shape, -1, dtype=np.int32)
@@ -2000,17 +2015,18 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         j_control = dcdc[:, DCDC_COLS["j_control_type"]].astype(np.int64, copy=False)
         valid_i_island = dcdc_i_islands >= 0
         valid_j_island = dcdc_j_islands >= 0
+        both_islands_valid = valid_i_island & valid_j_island
         i_v_mask = (
             dcdc_run_mask
             & valid_dcdc
-            & valid_i_island
+            & both_islands_valid
             & (i_control == CTRL_V)
             & (j_control == CTRL_NONE)
         )
         j_v_mask = (
             dcdc_run_mask
             & valid_dcdc
-            & valid_j_island
+            & both_islands_valid
             & (j_control == CTRL_V)
             & (i_control == CTRL_NONE)
         )
@@ -2392,22 +2408,37 @@ def _object_operational_island_ids(
         if island_pos is not None:
             load_count[int(component_by_island[island_pos])] += 1
 
-    # 补计定压 DCDC(V) / 定参考 ACAC(PH) 换流器提供的平衡支撑（与 extra_balance_island_ids 去重防双算）
+    # 补计定压 DCDC(V) / 定参考 ACAC(PH) 换流器提供的平衡支撑（要求双端在线非自环，并与 extra_balance_island_ids 去重防双算）
     extra_balance_set = {int(island_id) for island_id in extra_balance_island_ids}
     for dev in linked_devices:
         if getattr(dev, "run_stat", 0) != 1:
             continue
-        for n_attr, c_attr in (("i_node", "i_control_type"), ("j_node", "j_control_type")):
+        i_id = int(getattr(dev, "i_node", -1))
+        j_id = int(getattr(dev, "j_node", -1))
+        if i_id == j_id:
+            continue
+        dn_i = node_dict.get(i_id)
+        dn_j = node_dict.get(j_id)
+        if (
+            dn_i is None
+            or dn_j is None
+            or getattr(dn_i, "run_stat", 0) != 1
+            or getattr(dn_j, "run_stat", 0) != 1
+            or dn_i.isl_obj is None
+            or dn_j.isl_obj is None
+        ):
+            continue
+        for dn, c_attr in ((dn_i, "i_control_type"), (dn_j, "j_control_type")):
             ctrl_u = str(getattr(dev, c_attr, "") or "").upper()
             if ctrl_u in balance_control_types:
-                dn = node_dict.get(int(getattr(dev, n_attr, -1)))
-                if dn is not None and getattr(dn, "run_stat", 0) == 1 and dn.isl_obj is not None:
-                    isl_id_d = int(dn.isl_obj.idx)
-                    if isl_id_d in extra_balance_set:
-                        continue
-                    ip_d = island_pos_by_id.get(isl_id_d)
-                    if ip_d is not None:
-                        balance_count[int(component_by_island[ip_d])] += 1
+                isl_id_d = int(dn.isl_obj.idx)
+                if isl_id_d in extra_balance_set:
+                    continue
+                ip_d = island_pos_by_id.get(isl_id_d)
+                if ip_d is not None:
+                    comp_d = int(component_by_island[ip_d])
+                    balance_count[comp_d] += 1
+                    generator_count[comp_d] += 1
 
     for island_id in extra_balance_set:
         ip_ext = island_pos_by_id.get(int(island_id))

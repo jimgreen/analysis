@@ -2559,10 +2559,14 @@ class DCPowerFlowCalc:
                     infeasible_mask = getattr(self, "last_dcdc_loss_infeasible_mask", None)
                     if infeasible_mask is not None and bool(np.any(infeasible_mask)):
                         self.converged = False
-                        self.x = lm_x
-                        self.normF = float(lm_norm)
-                        self.iterations = int(saved_iter + lm_iters)
-                        self.failure_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
+                        saved_x = lm_x
+                        saved_norm = float(lm_norm)
+                        saved_iter = int(saved_iter + lm_iters)
+                        saved_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
+                        self.x = saved_x
+                        self.normF = saved_norm
+                        self.iterations = saved_iter
+                        self.failure_reason = saved_reason
                         continue
                     self.converged = True
                     self.x = lm_x

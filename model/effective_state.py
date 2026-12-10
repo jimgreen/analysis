@@ -79,12 +79,18 @@ def _canonical_index(value: Any) -> Optional[Hashable]:
 
 
 def _online(value: Any) -> bool:
-    if value in (None, ""):
+    if value in (None, "", "-"):
         return True
     try:
-        return int(float(value)) == 1
+        num = float(value)
     except (TypeError, ValueError):
-        return str(value).strip().lower() in {"true", "on", "online", "running"}
+        text = str(value).strip()
+        if text in {"", "-"}:
+            return True
+        return text.lower() in {"true", "on", "online", "running"}
+    if not math.isfinite(num):
+        return False
+    return int(num) == 1
 
 
 def _column_positions(header) -> Dict[str, int]:

@@ -39,8 +39,14 @@ def test_cnr_default_off_and_auto(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MKL_CBWR", raising=False)
     monkeypatch.delenv("SE_MKL_CNR", raising=False)
     lib_def = _FakeLib()
-    assert mp._configure_mkl_cnr(lib_def) == "off"
-    assert lib_def.MKL_CBWR_Set.calls == []
+    assert mp._configure_mkl_cnr(lib_def) == "auto"
+    assert lib_def.MKL_CBWR_Set.calls == [(mp._MKL_CBWR_AUTO,)]
+    assert lib_def.state["branch"] == mp._MKL_CBWR_AUTO
+
+    monkeypatch.setenv("SE_MKL_CNR", "off")
+    lib_off = _FakeLib()
+    assert mp._configure_mkl_cnr(lib_off) == "off"
+    assert lib_off.MKL_CBWR_Set.calls == []
 
     monkeypatch.setenv("SE_MKL_CNR", "auto")
     lib = _FakeLib()

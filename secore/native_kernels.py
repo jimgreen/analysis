@@ -102,11 +102,27 @@ def is_native_kernels_available() -> bool:
 
 
 def _as_contig_int_index(arr) -> np.ndarray:
-    """保留 int32/int64 原位宽，交由 C++ Int32View 检查溢出而非 NumPy 静默截断。"""
+    """保留 int32/int64 原位宽并强制转为本机字节序连续数组，交由 C++ Int32View 检查溢出而非静默截断。"""
     a = np.asarray(arr)
-    if a.dtype in (np.int32, np.int64):
-        return np.ascontiguousarray(a)
+    if a.dtype.kind == "i" and a.dtype.itemsize in (4, 8):
+        native_dt = np.dtype(np.int32 if a.dtype.itemsize == 4 else np.int64)
+        return np.ascontiguousarray(a, dtype=native_dt)
     return np.ascontiguousarray(a, dtype=np.int64)
+
+
+def _is_native_c_writable(arr, expected_dtype) -> bool:
+    """检查原位输出缓冲区是否为本机字节序、C 连续、可写且类型匹配。"""
+    if arr is None:
+        return True
+    if not isinstance(arr, np.ndarray):
+        return False
+    dt = np.dtype(expected_dtype)
+    return bool(
+        arr.dtype == dt
+        and arr.dtype.isnative
+        and arr.flags.c_contiguous
+        and arr.flags.writeable
+    )
 
 
 def _as_contig_slots(slots):
@@ -119,8 +135,8 @@ def supernodal_selected_inverse_native(L_csc) -> Optional[np.ndarray]:
         return None
     try:
         n = int(L_csc.shape[0])
-        indptr = np.ascontiguousarray(L_csc.indptr)
-        indices = np.ascontiguousarray(L_csc.indices)
+        indptr = _as_contig_int_index(L_csc.indptr)
+        indices = _as_contig_int_index(L_csc.indices)
         ldata = np.ascontiguousarray(L_csc.data, dtype=np.float64)
         zdata = np.empty_like(ldata)
         ok = bool(_NATIVE_MOD.supernodal_selected_inverse(n, indptr, indices, ldata, zdata))
@@ -145,12 +161,12 @@ def leverage_from_selected_inv_native(
         n_meas = int(H_csr.shape[0])
         if n_meas == 0:
             return np.empty(0, dtype=np.float64)
-        h_indptr = np.ascontiguousarray(H_csr.indptr)
-        h_indices = np.ascontiguousarray(H_csr.indices)
+        h_indptr = _as_contig_int_index(H_csr.indptr)
+        h_indices = _as_contig_int_index(H_csr.indices)
         h_data = np.ascontiguousarray(H_csr.data, dtype=np.float64)
         inv_p_arr = _as_contig_int_index(inv_P)
-        z_indptr = np.ascontiguousarray(Z_low_csc.indptr)
-        z_indices = np.ascontiguousarray(Z_low_csc.indices)
+        z_indptr = _as_contig_int_index(Z_low_csc.indptr)
+        z_indices = _as_contig_int_index(Z_low_csc.indices)
         z_data = np.ascontiguousarray(Z_low_csc.data, dtype=np.float64)
         lev = np.empty(n_meas, dtype=np.float64)
         missing = int(
@@ -202,8 +218,8 @@ def assemble_aat_upper_csr_native(
         return None
     try:
         n = int(A_csc.shape[0])
-        ap = np.ascontiguousarray(A_csc.indptr)
-        ai = np.ascontiguousarray(A_csc.indices)
+        ap = _as_contig_int_index(A_csc.indptr)
+        ai = _as_contig_int_index(A_csc.indices)
         ad = np.ascontiguousarray(A_csc.data, dtype=np.float64)
         ia_c = _as_contig_int_index(ia)
         ja_c = _as_contig_int_index(ja)
@@ -281,6 +297,9 @@ def eval_ac_branch_power_values_native(
     if fn is None:
         return False
     try:
+        if not _is_native_c_writable(values, np.float64):
+            _record_native_fallback("eval_ac_branch_power_values", "non_native_or_non_writable_out")
+            return False
         ok = bool(
             fn(
                 values,
@@ -325,6 +344,9 @@ def fill_ac_branch_power_jacobian_native(
         return False
     try:
         (d0, s0), (d1, s1), (d2, s2), (d3, s3), (d4, s4), (d5, s5) = channels
+        if not all(_is_native_c_writable(dst, np.float64) for dst in (d0, d1, d2, d3, d4, d5)):
+            _record_native_fallback("fill_ac_branch_power_jacobian", "non_native_or_non_writable_out")
+            return False
         ok = bool(
             fn(
                 np.ascontiguousarray(own, dtype=np.int64),
@@ -370,6 +392,9 @@ def fill_ac_balance_jacobian_native(
         return False
     try:
         (do0, so0), (do1, so1), (do2, so2), (do3, so3), (dw0, sw0), (dw1, sw1), (dw2, sw2), (dw3, sw3) = channels
+        if not all(_is_native_c_writable(dst, np.float64) for dst in (do0, do1, do2, do3, dw0, dw1, dw2, dw3)):
+            _record_native_fallback("fill_ac_balance_jacobian", "non_native_or_non_writable_out")
+            return False
         ok = bool(
             fn(
                 np.ascontiguousarray(balance_pos, dtype=np.int64),
@@ -427,6 +452,18 @@ def parse_meas_bulk_bytes_native(
     if fn is None:
         return None
     try:
+        if not (
+            _is_native_c_writable(idx_array, np.int64)
+            and _is_native_c_writable(weight_values, np.float64)
+            and _is_native_c_writable(value_values, np.float64)
+            and _is_native_c_writable(valid_values, np.bool_)
+            and _is_native_c_writable(status_values, np.int8)
+            and _is_native_c_writable(device_type_code_array, np.int16)
+            and _is_native_c_writable(meas_type_code_array, np.int16)
+            and _is_native_c_writable(device_name_id, np.int32)
+        ):
+            _record_native_fallback("parse_meas_bulk_bytes", "non_native_or_non_writable_out")
+            return None
         res = fn(
             data_bytes,
             int(ncols),
@@ -478,6 +515,9 @@ def eval_dc_branch_power_values_native(
     if fn is None:
         return False
     try:
+        if not _is_native_c_writable(values, np.float64):
+            _record_native_fallback("eval_dc_branch_power_values", "non_native_or_non_writable_out")
+            return False
         ok = bool(
             fn(
                 values,

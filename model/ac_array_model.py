@@ -994,6 +994,7 @@ def _build_ac_ppc_from_rows_dict(rows: Dict, source) -> Dict:
         ("branch", "ACBranch", branch, BRANCH_COLS, "i_node", "i_node"),
         ("transformer", "ACTransformer", transformer, TRANSFORMER_COLS, "i_node", "i_node"),
         ("load", "ACLoad", load, LOAD_COLS, "node", "node"),
+        ("shunt", "ACShuntCompensator", shunt, SHUNT_COLS, "node", "node"),
         ("zero_branch", "ACZeroBranch", zero_branch, ZERO_BRANCH_COLS, "i_node", "i_node"),
         ("switch", "ACSwitch", switch, SWITCH_COLS, "i_node", "i_node"),
         ("break", "ACBreak", breaker, BREAK_COLS, "i_node", "i_node"),
@@ -1215,6 +1216,13 @@ def build_ac_ppc_from_efile_rows(file_path, rows, *, run_states_propagated: bool
 def _base_mva_from_ac_ppc(ppc: Dict) -> float:
     base = ppc.get("base", {})
     if isinstance(base, dict):
+        if "p_base_kW" in base and base["p_base_kW"] is not None:
+            try:
+                p_kw = float(base["p_base_kW"])
+                if np.isfinite(p_kw) and p_kw > 0.0:
+                    return p_kw / 1000.0
+            except (TypeError, ValueError):
+                pass
         return float(base.get("p_base", 1.0))
     arr = np.asarray(base, dtype=np.float64).ravel()
     return float(arr[0]) if arr.size else 1.0
@@ -1339,7 +1347,7 @@ def _load_matpower_case_from_m_file(file_path, variable_name: str = "mpc") -> Di
     if variable_name != "mpc":
         text = re.sub(rf"\b{re.escape(variable_name)}\.", "mpc.", text)
     no_comments = "\n".join(_strip_matpower_comment(line) for line in text.splitlines())
-    base_match = re.search(r"mpc\.baseMVA\s*=\s*([^;]+);", no_comments, re.IGNORECASE)
+    base_match = re.search(r"mpc\.baseMVA\s*=\s*([^;\r\n]+)", no_comments, re.IGNORECASE)
     if base_match is None:
         raise KeyError(f"MATPOWER file {path} does not define mpc.baseMVA")
     version_match = re.search(r"mpc\.version\s*=\s*'([^']+)'", no_comments, re.IGNORECASE)
@@ -1771,6 +1779,8 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
         anchor_tap = tap_complex[anchor]
         for terminal in range(3):
             if terminal == anchor:
+                continue
+            if int(terminal_bus_ids[anchor]) == int(terminal_bus_ids[terminal]):
                 continue
             equivalent_z = winding_z[terminal] * abs(tap_complex[terminal]) ** 2
             equivalent_tap = anchor_tap / tap_complex[terminal]
@@ -2679,6 +2689,7 @@ def build_ac_ppc_from_network(network) -> Dict:
         ("transformer", transformers),
         ("three_winding_transformer", three_winding_transformers),
         ("load", loads),
+        ("shunt", shunts),
         ("zero_branch", zero_branches),
         ("switch", switches),
         ("break", breakers),

@@ -75,6 +75,7 @@ from model.meas_type import (
     DEVICE_TYPE_DCBreak,
     DEVICE_TYPE_DCBranch,
     DEVICE_TYPE_DCACConverter,
+    DEVICE_TYPE_DCDCConverter,
     DEVICE_TYPE_DCGenerator,
     DEVICE_TYPE_DCLoad,
     DEVICE_TYPE_DCNode,
@@ -1672,6 +1673,19 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     from secore.meas_prefilter import tag_dead_island_unavailable_rows
 
                     dead_names_by_type, dead_scales_by_type = self._dead_or_inactive_device_info()
+                    p_base_hyb = max(float(self._power_file_base()), 1e-12)
+                    ac_sub = getattr(self, "_ac_sub_estimator", None)
+                    dc_sub = getattr(self, "_dc_sub_estimator", None)
+                    ac_i_fac = (
+                        float(ac_sub.i_scale) * float(ac_sub.u_scale) * float(ac_sub.p_base_kW) / (1000.0 * p_base_hyb)
+                        if ac_sub is not None
+                        else 1.0e-3
+                    )
+                    dc_i_fac = (
+                        float(dc_sub.i_scale) * float(dc_sub.u_scale) * float(dc_sub.p_base_kW) / (1000.0 * p_base_hyb)
+                        if dc_sub is not None
+                        else ac_i_fac
+                    )
                     tag_dead_island_unavailable_rows(
                         table,
                         rows,
@@ -1679,6 +1693,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         dead_device_names_by_type=dead_names_by_type,
                         dead_device_scales_by_type=dead_scales_by_type,
                         dead_power_scale=float(self._power_file_base()),
+                        dead_current_unit_factor=(ac_i_fac, dc_i_fac),
                     )
                     table.valid[rows] = False
                     measurement_table_status_code(table)[rows] = MEAS_STATUS_INVALID
@@ -2906,9 +2921,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         """Delegate AC/DC pseudo rows, then add missing converter-device pseudo rows."""
         if self._ac_sub_estimator is not None:
             add_balance = getattr(self._ac_sub_estimator, "_add_power_balance_constraint_measurements", None)
+            add_zloop = getattr(self._ac_sub_estimator, "_add_zero_impedance_loop_rank_pseudo_measurements", None)
             methods = ["_add_pseudo_power_measurements"]
             if callable(add_balance):
                 methods.append("_add_power_balance_constraint_measurements")
+            if callable(add_zloop):
+                methods.append("_add_zero_impedance_loop_rank_pseudo_measurements")
             max_idx = self._max_measurement_idx_fast(self.measurements)
             self._call_sub_sequence_with_measurements(
                 self._ac_sub_estimator,
@@ -2927,11 +2945,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         if self._dc_sub_estimator is not None:
             add_constraints = getattr(self._dc_sub_estimator, "_add_zero_branch_constraint_measurements", None)
             add_dc_balance = getattr(self._dc_sub_estimator, "_add_power_balance_constraint_measurements", None)
+            add_dcdc_loss = getattr(self._dc_sub_estimator, "_add_dcdc_loss_balance_constraints", None)
             methods = ["_add_pseudo_power_measurements"]
             if callable(add_constraints):
                 methods.append("_add_zero_branch_constraint_measurements")
             if callable(add_dc_balance):
                 methods.append("_add_power_balance_constraint_measurements")
+            if callable(add_dcdc_loss):
+                methods.append("_add_dcdc_loss_balance_constraints")
             max_idx = self._max_measurement_idx_fast(self.measurements)
             self._call_sub_sequence_with_measurements(
                 self._dc_sub_estimator,
@@ -9119,6 +9140,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             x0=x.copy(),
                             verbose=verbose,
                             final_diagnostics=final_diagnostics,
+                            _defer_observability=_defer_observability,
+                            _weight_override=_weight_override,
+                            _value_override=_value_override,
                             _max_iter_cap=120,
                             _skip_terminal_alm=True,
                         )
@@ -9169,7 +9193,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             hyb_val_arr = np.asarray(hyb_tbl.valid, dtype=bool)
             hyb_cons_mask = (
                 np.isin(hyb_dt_arr, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
-                | ((hyb_dt_arr == DEVICE_TYPE_DCACConverter) & (hyb_mt_arr == MEAS_TYPE_P_LOSS_BALANCE))
+                | (
+                    np.isin(hyb_dt_arr, (DEVICE_TYPE_DCACConverter, DEVICE_TYPE_DCDCConverter))
+                    & (hyb_mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
+                )
             )
             hyb_zi_rows = np.flatnonzero(hyb_cons_mask & hyb_val_arr & (weight > 0.0))
             if hyb_zi_rows.size > 0:
@@ -9426,7 +9453,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         val_arr = np.asarray(tbl.valid, dtype=bool)
         cons_mask = (
             np.isin(dt_arr, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
-            | ((dt_arr == DEVICE_TYPE_DCACConverter) & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE))
+            | (
+                np.isin(dt_arr, (DEVICE_TYPE_DCACConverter, DEVICE_TYPE_DCDCConverter))
+                & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
+            )
         )
         eq_rows = select_tight_equality_rows(
             cons_mask & val_arr,
@@ -11115,7 +11145,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     tight_fin_rows = np.flatnonzero(
                         (
                             np.isin(dt_fin, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
-                            | ((dt_fin == DEVICE_TYPE_DCACConverter) & (mt_fin == MEAS_TYPE_P_LOSS_BALANCE))
+                            | (
+                                np.isin(dt_fin, (DEVICE_TYPE_DCACConverter, DEVICE_TYPE_DCDCConverter))
+                                & (mt_fin == MEAS_TYPE_P_LOSS_BALANCE)
+                            )
                         )
                         & val_fin
                         & (eff_w_fin > 0.0)
@@ -11472,6 +11505,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         for r_i in b_rows:
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
+                        cur_factor = None
+                        _reset_anchor(result, None, None)
                         shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                     cand_real = sorted(all_cand_map.values(), key=lambda item: item[0], reverse=True)
                     rescue_worse_streak = 0
@@ -11507,6 +11542,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
                             protected_keys.add((int(meas_cand.idx), str(meas_cand.name)))
+                            cur_factor = None
+                            _reset_anchor(result, None, None)
                             shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                             if (not trial_res.converged) and np.isfinite(prev_obj) and trial_obj >= prev_obj:
                                 rescue_worse_streak += 1
@@ -11623,6 +11660,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 masked_values = saved_mv_b
                 weight_boosted = saved_wb_b
                 need_slice_finalize = saved_nsf_b
+                cur_factor = None
+                _reset_anchor(result, None, None)
                 shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                 return False
             _adopt_bdr_restart_result(trial_res, update_x0=False)
@@ -11649,7 +11688,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         def _try_warm_continuation() -> bool:
             """若在当前活跃量测集上跑满 max_iter 仍未收敛但状态健康，以当前解清零阻尼温启动续跑一次。"""
             nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-            nonlocal x0, warm_cont_tried, unconverged_stall_rounds, unconverged_total_rounds
+            nonlocal x0, warm_cont_tried, unconverged_stall_rounds, unconverged_total_rounds, shared_aat_solver
             if (
                 result.converged
                 or warm_cont_tried
@@ -11674,13 +11713,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_obj = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
             if not (cont_res.converged or (np.isfinite(cont_obj) and cont_obj < 0.95 * prev_obj)):
+                cur_factor = None
+                _reset_anchor(result, None, None)
+                shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                 return False
             _adopt_bdr_restart_result(cont_res, update_x0=True)
             return True
 
         def _try_flat_start_fallback() -> bool:
             """热启动叠加坏数据落入局部极小未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal flat_fallback_tried
+            nonlocal flat_fallback_tried, cur_factor, shared_aat_solver
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
@@ -11700,6 +11742,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
+                cur_factor = None
+                _reset_anchor(result, None, None)
+                shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
                 return False
             _adopt_bdr_restart_result(flat_res, update_x0=True)
             return True
@@ -11930,11 +11975,15 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
                             self._last_bad_data_cache = (
-                                obj_id_key(final_res),
-                                float(base_threshold),
-                                list(bad_items),
-                                final_norm_hyb,
-                                make_weakref_or_none(final_res),
+                                (
+                                    obj_id_key(final_res),
+                                    float(base_threshold),
+                                    list(bad_items),
+                                    final_norm_hyb,
+                                    make_weakref_or_none(final_res),
+                                )
+                                if final_norm_hyb is not None
+                                else None
                             )
                             return final_res, removed
                         if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
@@ -12896,7 +12945,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 final_norm,
                 make_weakref_or_none(final_res),
             )
-            if full_normalized_valid
+            if (full_normalized_valid and final_norm is not None)
             else None
         )
         populate_bad_data_device_names(cached_bad_items_hyb, self.measurement_device_names)

@@ -16,6 +16,7 @@ from model.ac_array_model import (
     CTRL_SLACK as AC_CTRL_SLACK,
     GEN_COLS as AC_GEN_COLS,
     LOAD_COLS as AC_LOAD_COLS,
+    SHUNT_COLS as AC_SHUNT_COLS,
     SWITCH_COLS as AC_SWITCH_COLS,
     THREE_WINDING_TRANSFORMER_COLS as AC_THREE_WINDING_TRANSFORMER_COLS,
     TRANSFORMER_COLS as AC_TRANSFORMER_COLS,
@@ -95,6 +96,12 @@ def _ac_topology_signature(ppc: Dict) -> bytes:
         ppc,
         "load",
         [AC_LOAD_COLS["node"], AC_LOAD_COLS["run_stat"]],
+    )
+    _update_signature_table(
+        digest,
+        ppc,
+        "shunt",
+        [AC_SHUNT_COLS["node"], AC_SHUNT_COLS["run_stat"]],
     )
     _update_signature_table(
         digest,
@@ -335,31 +342,33 @@ def ensure_hybrid_ppc_topology(ppc: Dict) -> Dict:
     )
     try:
         if ac_ppc is not None:
-            ac_ppc["_defer_operational_island_filter"] = True
             ensure_ac_ppc_gen_columns(ac_ppc)
-        if dc_ppc is not None:
-            dc_ppc["_defer_operational_island_filter"] = True
         if dc_ppc is not None:
             _attach_hybrid_dc_reference_nodes(ppc)
         if ac_ppc is not None:
             _attach_hybrid_ac_reference_nodes(ppc)
-        ac_signature = None
+        # 在置入临时 _defer_operational_island_filter 之前计算稳态缓存签名，避免与退出 finally 复原后的签名失配导致每次全量重建
+        ac_steady_sig = _ac_topology_signature(ac_ppc) if ac_ppc is not None else None
+        dc_steady_sig = _dc_topology_signature(dc_ppc) if dc_ppc is not None else None
         if ac_ppc is not None:
-            ac_signature = _ac_topology_signature(ac_ppc)
             rebuild_both = rebuild_both or (
                 ac_ppc.get("_topology_arrays") is None
-                or ac_ppc.get("_ac_topology_signature") != ac_signature
+                or ac_ppc.get("_ac_topology_signature") != ac_steady_sig
             )
-        dc_signature = None
         if dc_ppc is not None:
-            dc_signature = _dc_topology_signature(dc_ppc)
             rebuild_both = rebuild_both or (
                 dc_ppc.get("_topology_arrays") is None
-                or dc_ppc.get("_dc_topology_signature") != dc_signature
+                or dc_ppc.get("_dc_topology_signature") != dc_steady_sig
             )
-        applied_signature = (hybrid_signature, ac_signature, dc_signature)
+        applied_signature = (hybrid_signature, ac_steady_sig, dc_steady_sig)
         if not rebuild_both and ppc.get("_hybrid_topology_applied_signature") == applied_signature:
             return ppc
+        if ac_ppc is not None:
+            ac_ppc["_defer_operational_island_filter"] = True
+        if dc_ppc is not None:
+            dc_ppc["_defer_operational_island_filter"] = True
+        ac_signature = _ac_topology_signature(ac_ppc) if ac_ppc is not None else None
+        dc_signature = _dc_topology_signature(dc_ppc) if dc_ppc is not None else None
         if rebuild_both:
             if ac_ppc is not None:
                 ac_ppc.pop("_topology_arrays", None)
@@ -457,6 +466,7 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 & (acac_in.j_node_pos >= 0)
                 & (acac_in.i_node_pos < ac_topology.node_ids.size)
                 & (acac_in.j_node_pos < ac_topology.node_ids.size)
+                & (acac_in.i_node_pos != acac_in.j_node_pos)
             )
             if np.any(valid_acac):
                 vr = np.flatnonzero(valid_acac)

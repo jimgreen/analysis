@@ -1193,7 +1193,10 @@ class ACPowerFlowCalc:
         theta_set_count = np.zeros(self.N, dtype=np.int32)
         if gen.size:
             gen_rows = self._ppc_node_rows(gen[:, GEN_COLS["node"]])
-            gen_live = (gen[:, GEN_COLS["run_stat"]] == 1) & active_bus[gen_rows]
+            gen_valid = (gen_rows >= 0) & (gen_rows < active_bus.size)
+            gen_live = (gen[:, GEN_COLS["run_stat"]] == 1) & gen_valid
+            if np.any(gen_live):
+                gen_live[gen_live] &= active_bus[gen_rows[gen_live]]
             self.ppc_gen_rows = np.where(gen_live)[0].astype(np.int32)
             self.ppc_gen_pos = self.row_to_pos[gen_rows[self.ppc_gen_rows]]
             self.ppc_gen_share = np.ones(self.ppc_gen_rows.size, dtype=np.float64)
@@ -1261,7 +1264,10 @@ class ACPowerFlowCalc:
 
         if shunt.size:
             shunt_rows = self._ppc_node_rows(shunt[:, SHUNT_COLS["node"]])
-            shunt_live = (shunt[:, SHUNT_COLS["run_stat"]] == 1) & active_bus[shunt_rows]
+            shunt_valid = (shunt_rows >= 0) & (shunt_rows < active_bus.size)
+            shunt_live = (shunt[:, SHUNT_COLS["run_stat"]] == 1) & shunt_valid
+            if np.any(shunt_live):
+                shunt_live[shunt_live] &= active_bus[shunt_rows[shunt_live]]
             self.ppc_shunt_rows = np.where(shunt_live)[0].astype(np.int32)
             self.ppc_shunt_pos = self.row_to_pos[shunt_rows[self.ppc_shunt_rows]]
             live_shunt = shunt[self.ppc_shunt_rows]
@@ -1288,7 +1294,10 @@ class ACPowerFlowCalc:
 
         if load.size:
             load_rows = self._ppc_node_rows(load[:, LOAD_COLS["node"]])
-            load_live = (load[:, LOAD_COLS["run_stat"]] == 1) & active_bus[load_rows]
+            load_valid = (load_rows >= 0) & (load_rows < active_bus.size)
+            load_live = (load[:, LOAD_COLS["run_stat"]] == 1) & load_valid
+            if np.any(load_live):
+                load_live[load_live] &= active_bus[load_rows[load_live]]
             self.ppc_load_rows = np.where(load_live)[0].astype(np.int32)
             self.ppc_load_pos = self.row_to_pos[load_rows[self.ppc_load_rows]]
             self.load_info = np.column_stack(
@@ -1594,12 +1603,19 @@ class ACPowerFlowCalc:
             i_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["i_node"]])
             j_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["j_node"]])
             k_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["k_node"]])
-            live = (
-                (three_winding_transformer[:, cols3["run_stat"]] == 1)
-                & (self.row_to_pos[i_rows] >= 0)
-                & (self.row_to_pos[j_rows] >= 0)
-                & (self.row_to_pos[k_rows] >= 0)
+            n_r2p = self.row_to_pos.size
+            in_bounds = (
+                (i_rows >= 0) & (i_rows < n_r2p)
+                & (j_rows >= 0) & (j_rows < n_r2p)
+                & (k_rows >= 0) & (k_rows < n_r2p)
             )
+            live = (three_winding_transformer[:, cols3["run_stat"]] == 1) & in_bounds
+            if np.any(live):
+                live[live] &= (
+                    (self.row_to_pos[i_rows[live]] >= 0)
+                    & (self.row_to_pos[j_rows[live]] >= 0)
+                    & (self.row_to_pos[k_rows[live]] >= 0)
+                )
             self.ppc_three_winding_transformer_rows = np.where(live)[0].astype(np.int32)
             rows3 = self.ppc_three_winding_transformer_rows
             self.three_winding_transformer_i = self.row_to_pos[i_rows[rows3]]
@@ -3409,6 +3425,11 @@ class ACPowerFlowCalc:
                 saved_iter = self.iterations
                 saved_norm = self.normF
                 saved_reason = self.failure_reason
+                flat_initial_diverged = (
+                    saved_iter <= 1
+                    and np.isfinite(saved_norm)
+                    and saved_norm > float(self.params.divergence_threshold)
+                )
                 self.x = x_warm
                 rc_warm = self._run_newton_raphson_core()
                 if rc_warm == 0:
@@ -3419,16 +3440,23 @@ class ACPowerFlowCalc:
                     self.normF = saved_norm
                     self.failure_reason = saved_reason
                     self._write_back()
+            else:
+                flat_initial_diverged = (
+                    self.iterations <= 1
+                    and np.isfinite(self.normF)
+                    and self.normF > float(self.params.divergence_threshold)
+                )
+        else:
+            flat_initial_diverged = (
+                self.iterations <= 1
+                and np.isfinite(self.normF)
+                and self.normF > float(self.params.divergence_threshold)
+            )
 
         # 稀疏行均衡 Levenberg-Marquardt 信赖域回退：解决大移相器/非标变比/极小阻抗与零阻抗支路耦合下
         # 无阻尼牛顿一步电压穿零发散问题（仅在常规牛顿失败时触发，常规算例零开销）。
-        # 严格尊重调用方显式极小 max_iter 预算与首步初始残差超 divergence_threshold 的提前终止契约。
-        initial_diverged = (
-            self.iterations <= 1
-            and np.isfinite(self.normF)
-            and self.normF > float(self.params.divergence_threshold)
-        )
-        if int(self.max_iter) >= 3 and (not initial_diverged) and self.total_vars > 0 and self.total_vars == self.total_eq:
+        # 严格尊重调用方显式极小 max_iter 预算与平启动首步初始残差超 divergence_threshold 的提前终止契约。
+        if int(self.max_iter) >= 3 and (not flat_initial_diverged) and self.total_vars > 0 and self.total_vars == self.total_eq:
             saved_x = self.x.copy()
             saved_iter = self.iterations
             saved_norm = self.normF

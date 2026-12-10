@@ -747,6 +747,7 @@ def run_fast_bdr_screen_stage(
     state_delta_vec: Optional[np.ndarray] = None,
     allow_fast_final_verify: bool = False,
     prop_lev_out: Optional[List[Any]] = None,
+    converged: bool = True,
 ) -> Tuple[bool, bool, List[Any], Optional[np.ndarray]]:
     """统一五路大网快速精准初筛与删行后增量杠杆传播复筛引擎（无标幺电侧与标幺流体/多能合一）。
 
@@ -855,6 +856,7 @@ def run_fast_bdr_screen_stage(
                 row_thresholds=row_thresholds,
                 keep_shape=keep_shape_flag,
                 allow_fast_final_verify=bool(allow_fast_final_verify),
+                converged=bool(converged),
             )
             if prop_lev is not None and prop_lev_out is not None:
                 prop_lev_out.append(prop_lev)
@@ -889,6 +891,7 @@ def run_fast_bdr_screen_stage(
             max_candidates=int(max_candidates),
             active_mask=active_mask,
             row_thresholds=row_thresholds,
+            converged=bool(converged),
         )
         if fs_status == "fast_clean":
             norm_lb = compute_fast_clean_normalized_lower_bound(residual, weights, active_mask, is_protected)
@@ -931,6 +934,7 @@ def run_scaled_fast_bdr_screen(
     state_delta_vec: Optional[np.ndarray] = None,
     allow_fast_final_verify: bool = False,
     prop_lev_out: Optional[List[Any]] = None,
+    converged: bool = True,
 ) -> Tuple[bool, bool, List[Any], Optional[np.ndarray]]:
     """标幺大网快筛与增量杠杆传播兼容入口，要求提供 ``state_scales`` 并委托至统一引擎 ``run_fast_bdr_screen_stage``。"""
     if state_scales is None:
@@ -1232,8 +1236,8 @@ def run_terminal_huber_fallback_stage(
             if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
                 if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
                     hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
-                hb_fin._robust_reweighted_converged = True
                 if weights_modified:
+                    hb_fin._robust_reweighted_converged = True
                     # 软化权重收敛的因子与原始权重口径不一致：失效缓存并延迟精确刷新，避免杠杆率失真
                     hb_fin._factor_deferred = True
                     hb_fin.gain = None
@@ -1595,10 +1599,14 @@ def finalize_masked_electric_result(
     依次完成：可选终态 ALM 守恒投影 → 活跃行切片 → ``weight_boosted`` / ``masked_values`` 同步写回
     → ``ObservabilityResult`` 透明化 → ``EstimateResult`` 组装 → CHOLMOD/linear/snapshot 三重因子重绑。
     """
+    alm_updated = False
     if run_terminal_alm and terminal_alm_fn is not None:
-        cur_res, cur_fac = terminal_alm_fn(cur_res, cur_fac)
+        new_res, new_fac = terminal_alm_fn(cur_res, cur_fac)
+        if new_res is not cur_res:
+            alm_updated = True
+        cur_res, cur_fac = new_res, new_fac
     if not need_slice_finalize:
-        return cur_res, norm_arr
+        return cur_res, (None if alm_updated else norm_arr)
 
     keep_rows = np.flatnonzero(active_mask).astype(np.int64, copy=False)
     sliced_table, sliced_plan_tables, sliced_measurements = slice_container_fn(keep_rows)
@@ -1712,10 +1720,17 @@ def finalize_masked_electric_result(
         )
     else:
         estimator._last_factor_snapshot = None
+        if prev_snap is not None:
+            estimator._last_estimate_cholmod_factor = None
+            estimator._last_estimate_linear_factor = None
     sliced_norm = (
-        norm_arr[keep_rows]
-        if (norm_arr is not None and np.asarray(norm_arr).size == int(n_base))
-        else norm_arr
+        None
+        if alm_updated
+        else (
+            norm_arr[keep_rows]
+            if (norm_arr is not None and np.asarray(norm_arr).size == int(n_base))
+            else norm_arr
+        )
     )
     return final_res, sliced_norm
 
@@ -1812,6 +1827,7 @@ def apply_electric_bdr_screen_outcome(
             keep_shape=True,
             allow_fast_final_verify=fast_final_verify,
             u_col_cache=anchor.u_cache,
+            converged=bool(result.converged),
         )
     else:
         status, prop_lev, hit_rows, hit_norms = screen_bad_data_after_removal(
@@ -1832,6 +1848,7 @@ def apply_electric_bdr_screen_outcome(
             row_thresholds=fast_r_thr,
             keep_shape=True,
             allow_fast_final_verify=fast_final_verify,
+            converged=bool(result.converged),
         )
 
     def _call_refresh_exact(tf_in: Any) -> Tuple[bool, Any]:
@@ -1882,6 +1899,7 @@ def apply_electric_bdr_screen_outcome(
                     row_thresholds=fast_r_thr,
                     keep_shape=True,
                     allow_fast_final_verify=fast_final_verify,
+                    converged=bool(result.converged),
                 )
 
     thr_relaxed = bool(
@@ -1896,8 +1914,9 @@ def apply_electric_bdr_screen_outcome(
             if status == "verified_clean":
                 estimator._record_profile_time("bad_data.gain_inverse", dt)
             estimator._record_profile_time("bad_data.total", dt)
-        # 仅 verified_clean 产出精确归一化残差；fast_clean 产出的是放大上界，禁止冒充精确 normalized 写入缓存
-        exact_norm_ok = (status == "verified_clean") and (not thr_relaxed)
+        # 仅当 verified_clean 且携带全量传播杠杆 prop_lev（非严格上界粗估分支）且行门限未放宽时，
+        # hit_norms 才是全量精确归一化残差；否则置 None 避免把放大上界冒充精确值写入缓存
+        exact_norm_ok = (status == "verified_clean") and (prop_lev is not None) and (not thr_relaxed)
         return {
             "early_done": None,
             "result": result,
@@ -2360,14 +2379,32 @@ def run_electric_identify_bad_data(
             clean_norm = np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
             return [], clean_norm
 
+    res_deferred = bool(getattr(result, "_factor_deferred", False))
+    snap = getattr(estimator, "_last_factor_snapshot", None)
+    snap_ok = bool(
+        (not res_deferred)
+        and snap is not None
+        and result.H is not None
+        and snap.matches(result.H, require_unscaled_undamped=True)
+    )
+
+    def _valid_exact_factor(fac: Any) -> bool:
+        if fac is None or getattr(fac, "is_woodbury_solver", False):
+            return False
+        if bool(getattr(fac, "_closed", False)) or not bool(getattr(fac, "_factorized", True)):
+            return False
+        return True
+
     cached_pair = getattr(estimator, "_last_estimate_cholmod_factor", None)
     cached_factor = (
         cached_pair[1]
         if (
-            isinstance(cached_pair, tuple)
+            snap_ok
+            and isinstance(cached_pair, tuple)
             and len(cached_pair) == 2
             and cached_pair[0] == id(result)
-            and not getattr(cached_pair[1], "is_woodbury_solver", False)
+            and _valid_exact_factor(cached_pair[1])
+            and (snap.factor is cached_pair[1])
         )
         else None
     )
@@ -2375,10 +2412,12 @@ def run_electric_identify_bad_data(
     cached_lin_factor = (
         lin_pair[1]
         if (
-            isinstance(lin_pair, tuple)
+            snap_ok
+            and isinstance(lin_pair, tuple)
             and len(lin_pair) == 2
             and lin_pair[0] == id(result)
-            and not getattr(lin_pair[1], "is_woodbury_solver", False)
+            and _valid_exact_factor(lin_pair[1])
+            and (snap.factor is lin_pair[1])
         )
         else cached_factor
     )
@@ -2745,6 +2784,7 @@ def run_initial_electric_bad_data_screen(
             fac_cur,
             threshold,
             row_thresholds=r_thr,
+            converged=bool(res_cur.converged),
         )
         if st == "fast_clean":
             if t0_scr is not None and not getattr(res_cur, "_coarse_stopped", False):

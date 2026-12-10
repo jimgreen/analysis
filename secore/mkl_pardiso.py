@@ -264,14 +264,14 @@ def _configure_mkl_cnr(lib: ctypes.CDLL) -> str:
 
     BDR 为“阈值判定 + 离散删除”过程，末位浮点差异会被放大为不同删除路径与不同状态解；
     实测 hydro 10k 默认 8 线程连续 5 次得到 4 种结果，启用 CNR 后逐位一致。
-    必须在任何其他 MKL 调用之前执行。取值由 ``SE_MKL_CNR`` 控制：``off``（默认，速度优先）、
-    ``auto``（同机逐次可复现，超大规模耗时约增加 15%~20%，用于 A/B 验证与审计）、``compatible``（跨 CPU 可复现、更慢）；
+    必须在任何其他 MKL 调用之前执行。取值由 ``SE_MKL_CNR`` 控制：``auto``（默认，同机多线程逐次逐位可复现，
+    消除 BDR 离散阈值分叉）、``off``（显式关闭以追求极致极限速度）、``compatible``（跨 CPU 逐位可复现、更慢）；
     若用户已显式设置 ``MKL_CBWR`` 环境变量则尊重其设置。
     返回实际生效模式字符串。
     """
     if str(os.environ.get("MKL_CBWR", "")).strip():
         return "env:" + str(os.environ.get("MKL_CBWR")).strip()
-    mode = str(os.environ.get("SE_MKL_CNR", "off")).strip().lower()
+    mode = str(os.environ.get("SE_MKL_CNR", "auto")).strip().lower()
     if mode in ("0", "off", "false", "no", "none"):
         return "off"
     code = _MKL_CBWR_COMPATIBLE if mode == "compatible" else _MKL_CBWR_AUTO
@@ -562,6 +562,25 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         n_threads = _resolve_mkl_num_threads()
         _configure_mkl_threads(lib, n_threads)
         pardiso_fn = lib.pardiso
+        pardiso_fn.argtypes = [
+            _C_VOID_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_DBL_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_INT32_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_INT32_P,
+        ]
+        pardiso_fn.restype = None
         ok, smoke_reason = _smoke_test_pardiso(pardiso_fn)
         if not ok:
             info["reason"] = smoke_reason
@@ -652,12 +671,20 @@ def _build_aat_product_map(A_csc_use, sup_keys: np.ndarray, n_upper: int) -> Opt
     与 SciPy ``csr_matmat``（按 k 升序、从 0 起累加）完全一致，装配结果与原 ``A @ A.T`` 路径逐位相同，无需排序。
     """
     n_rows = int(A_csc_use.shape[0])
+    n_cols = int(A_csc_use.shape[1])
     indptr = np.asarray(A_csc_use.indptr, dtype=np.int64)
-    rows = np.asarray(A_csc_use.indices, dtype=np.int64)
-    nnz = int(rows.size)
+    if indptr.ndim != 1 or indptr.size != n_cols + 1 or int(indptr[0]) != 0:
+        return None
+    nnz = int(indptr[-1])
+    raw_rows = np.asarray(A_csc_use.indices, dtype=np.int64)
+    if nnz < 0 or raw_rows.ndim != 1 or nnz > raw_rows.size:
+        return None
     if nnz == 0:
         return {"ta": np.empty(0, np.int64), "tb": np.empty(0, np.int64), "pos": np.empty(0, np.intp), "n_upper": n_upper}
+    rows = raw_rows[:nnz]
     col_len = np.diff(indptr)
+    if np.any(col_len < 0):
+        return None
     col_of = np.repeat(np.arange(col_len.size, dtype=np.int64), col_len)
     # 列内第 p 个元素与其后（行号不小于它）的同列元素配对：伙伴数 = 列末 - p
     partners = indptr[1:][col_of] - np.arange(nnz, dtype=np.int64)
@@ -710,6 +737,8 @@ def build_upper_csr_from_aat(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """构造 ``G = A A^T (+ beta I)`` 的 0-based 上三角 CSR；支持同模式快速抽取及删行子集复用超集符号模式。"""
     beta = float(damping)
+    if not np.isfinite(beta) or beta < 0.0:
+        raise ValueError(f"build_upper_csr_from_aat requires finite non-negative damping, got {damping!r}")
     A_csc_use = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
     if not getattr(A_csc_use, "has_canonical_format", True):
         A_csc_use = A_csc_use.copy()
@@ -1031,9 +1060,31 @@ class MKLPardisoFactor:
         self._n = int(n)
         if self._n <= 0:
             raise ValueError(f"MKLPardisoFactor requires positive matrix dimension n, got {self._n}")
+        if self._n > int(np.iinfo(np.int32).max):
+            raise OverflowError(f"MKLPardisoFactor dimension n={self._n} exceeds int32 limit")
+        ia_arr = np.asarray(ia)
+        ja_arr = np.asarray(ja)
+        if ia_arr.ndim != 1 or ia_arr.size != self._n + 1:
+            raise ValueError(
+                f"MKLPardisoFactor expects 1D ia of length {self._n + 1}, got shape {ia_arr.shape}"
+            )
+        if ja_arr.ndim != 1:
+            raise ValueError(f"MKLPardisoFactor expects 1D ja, got shape {ja_arr.shape}")
+        ia64 = ia_arr.astype(np.int64, copy=False)
+        if int(ia64[0]) != 0 or np.any(ia64[1:] < ia64[:-1]):
+            raise ValueError("MKLPardisoFactor requires ia[0] == 0 and non-decreasing ia")
+        nnz_upper = int(ia64[-1])
+        if nnz_upper > int(np.iinfo(np.int32).max) or nnz_upper > ja_arr.size:
+            raise ValueError(
+                f"MKLPardisoFactor invalid upper CSR nnz={nnz_upper} for ja.size={ja_arr.size}"
+            )
+        if nnz_upper > 0:
+            ja64 = ja_arr[:nnz_upper].astype(np.int64, copy=False)
+            if int(ja64.min()) < 0 or int(ja64.max()) >= self._n:
+                raise ValueError("MKLPardisoFactor column indices ja out of [0, n)")
         self._parallel_metis = bool(parallel_metis)
-        self._ia = np.ascontiguousarray(ia, dtype=np.int32)
-        self._ja = np.ascontiguousarray(ja, dtype=np.int32)
+        self._ia = np.ascontiguousarray(ia64, dtype=np.int32)
+        self._ja = np.ascontiguousarray(ja_arr[:nnz_upper], dtype=np.int32)
         self._upper_pattern = upper_pattern
         self._a: Optional[np.ndarray] = None
         self._a_owned: bool = False
@@ -1220,6 +1271,11 @@ class MKLPardisoFactor:
             if self._pt_dirty and not assume_failure:
                 self._run_symbolic_analysis()
             a_c = np.ascontiguousarray(a, dtype=np.float64)
+            req_nnz = int(self._ia[self._n])
+            if a_c.ndim != 1 or a_c.size < req_nnz:
+                raise ValueError(
+                    f"MKLPardisoFactor.factorize_inplace expects 1D a with size >= {req_nnz}, got shape {a_c.shape}"
+                )
             self._a = a_c
             self._a_owned = a_c is not a
             self._last_aat_operand = aat_operand
@@ -1230,6 +1286,31 @@ class MKLPardisoFactor:
                     base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
                     if self._last_damping != 0.0:
                         base_d -= self._last_damping
+                        # 防止大阻尼下 (G_ii + beta) - beta 发生灾难性有效数字相消，弱对角元直接从 A_csc 精确重算
+                        if aat_operand is not None and np.any(
+                            np.abs(a_c[self._diag_idx]) <= 1e4 * abs(self._last_damping)
+                        ):
+                            try:
+                                a_csc_op = (
+                                    aat_operand
+                                    if getattr(aat_operand, "format", None) == "csc"
+                                    else aat_operand.tocsc()
+                                )
+                                if getattr(a_csc_op, "shape", (0,))[0] == self._n:
+                                    nnz_op = int(a_csc_op.indptr[-1])
+                                    if nnz_op > 0:
+                                        exact_d = np.bincount(
+                                            a_csc_op.indices[:nnz_op],
+                                            weights=np.square(
+                                                np.asarray(a_csc_op.data[:nnz_op], dtype=np.float64)
+                                            ),
+                                            minlength=self._n,
+                                        )
+                                    else:
+                                        exact_d = np.zeros(self._n, dtype=np.float64)
+                                    base_d = exact_d
+                            except Exception:
+                                pass
                     self._base_diag = base_d
                 else:
                     self._base_diag = np.empty(0, dtype=np.float64)

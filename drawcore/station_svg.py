@@ -114,18 +114,28 @@ class RenderResult:
     crossing_count: int
 
 
-def _as_int(value, default=0) -> int:
+def _as_optional_int(value) -> int | None:
+    if value in (None, "", "-"):
+        return None
     try:
         fv = float(value)
         if not math.isfinite(fv):
-            return default
+            return None
         return int(fv)
     except (TypeError, ValueError, OverflowError):
-        return default
+        return None
 
 
-def _node_key(side: str, idx) -> str:
-    return f"{side}:{_as_int(idx)}"
+def _as_int(value, default=0) -> int:
+    parsed = _as_optional_int(value)
+    return default if parsed is None else parsed
+
+
+def _node_key(side: str, idx) -> str | None:
+    parsed = _as_optional_int(idx)
+    if parsed is None:
+        return None
+    return f"{side}:{parsed}"
 
 
 def _is_running(row: dict) -> bool:
@@ -135,9 +145,20 @@ def _is_running(row: dict) -> bool:
 def _is_closed(row: dict) -> bool:
     if not _is_running(row):
         return False
-    if "status" in row:
-        return _as_int(row.get("status", 0), 0) == 1
+    for key in ("closed_status", "closed_status_set", "status"):
+        if key in row and row.get(key) not in (None, "", "-"):
+            return _as_int(row.get(key, 0), 0) == 1
     return True
+
+
+def _book_rows_for_table(book: EBook, table: str) -> list[dict]:
+    """合并 EBook 中同名表及带 ' lv=...' 后缀的同类分块行。"""
+    merged: list[dict] = []
+    for block_name, block in book.data.items():
+        base_name = str(block_name).split(" ", 1)[0]
+        if base_name == table:
+            merged.extend(getattr(block, "data", []) or [])
+    return merged
 
 
 def _add_edge(
@@ -153,10 +174,15 @@ def _add_edge(
         return
     source = _node_key(source_side, row.get(source_col))
     target = _node_key(target_side, row.get(target_col))
-    if source == target:
+    if source is None or target is None or source == target:
         return
     if source not in graph.nodes or target not in graph.nodes:
         return
+    status_val = None
+    for st_k in ("closed_status", "closed_status_set", "status"):
+        if st_k in row and row.get(st_k) not in (None, "", "-"):
+            status_val = _as_optional_int(row.get(st_k))
+            break
     graph.edges.append(
         StationEdge(
             name=str(row.get("name", row.get("idx", table))),
@@ -164,7 +190,7 @@ def _add_edge(
             source=source,
             target=target,
             run_stat=_as_int(row.get("run_stat", 1), 1),
-            status=_as_int(row["status"]) if "status" in row else None,
+            status=status_val,
         )
     )
 
@@ -173,7 +199,7 @@ def _add_injection(graph: StationGraph, table: str, row: dict, side: str, node_c
     if not _is_running(row):
         return
     node = _node_key(side, row.get(node_col))
-    if node not in graph.nodes:
+    if node is None or node not in graph.nodes:
         return
     kind = "load" if "Load" in table else "generator"
     graph.injections.append(
@@ -194,21 +220,21 @@ def parse_station_graph(e_file: str | Path) -> StationGraph:
     graph = StationGraph()
     declared_bus_nodes = set()
     for table, side in (("ACRealBs", "AC"), ("DCRealBs", "DC")):
-        block = book.data.get(table)
-        for row in getattr(block, "data", []):
+        for row in _book_rows_for_table(book, table):
             if _is_running(row):
-                declared_bus_nodes.add(_node_key(side, row.get("node")))
+                b_key = _node_key(side, row.get("node"))
+                if b_key is not None:
+                    declared_bus_nodes.add(b_key)
 
     for table in NODE_TABLES:
         side = "AC" if table.startswith("AC") else "DC"
-        block = book.data.get(table)
-        if block is None:
-            continue
-        for row in block.data:
+        for row in _book_rows_for_table(book, table):
             if not _is_running(row):
                 continue
-            idx = _as_int(row.get("idx"))
-            key = _node_key(side, idx)
+            idx = _as_optional_int(row.get("idx"))
+            if idx is None:
+                continue
+            key = f"{side}:{idx}"
             graph.nodes[key] = StationNode(
                 key=key,
                 idx=idx,
@@ -233,11 +259,11 @@ def parse_station_graph(e_file: str | Path) -> StationGraph:
         "ACACConverter": ("AC", "i_node", "AC", "j_node"),
     }
     for table in EDGE_TABLES:
-        block = book.data.get(table)
-        if block is None:
+        rows_tbl = _book_rows_for_table(book, table)
+        if not rows_tbl:
             continue
         spec = edge_specs[table]
-        for row in block.data:
+        for row in rows_tbl:
             _add_edge(graph, table, row, *spec)
 
     injection_specs = {
@@ -249,11 +275,11 @@ def parse_station_graph(e_file: str | Path) -> StationGraph:
         "DCUnit": ("DC", "node"),
     }
     for table in INJECTION_TABLES:
-        block = book.data.get(table)
-        if block is None:
+        rows_inj = _book_rows_for_table(book, table)
+        if not rows_inj:
             continue
         side, node_col = injection_specs[table]
-        for row in block.data:
+        for row in rows_inj:
             _add_injection(graph, table, row, side, node_col)
     return graph
 
@@ -687,8 +713,12 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         for key in component
     }
     width = int(max(920.0, 2 * x_margin + max(0, len(components) - 1) * x_step))
-    ac_bus_y = 265.0
-    dc_bus_y = 395.0
+    ac_bus_count = sum(1 for n in graph.nodes.values() if n.side == "AC" and _is_bus_node(n))
+    dc_bus_count = sum(1 for n in graph.nodes.values() if n.side == "DC" and _is_bus_node(n))
+    extra_ac_top = max(0, ac_bus_count - 1) * 34.0
+    extra_dc_bot = max(0, dc_bus_count - 1) * 34.0
+    ac_bus_y = 265.0 + extra_ac_top
+    dc_bus_y = 395.0 + extra_ac_top
     positions: dict[str, tuple[float, float]] = {}
     side_distances: dict[str, dict[str, int]] = {}
     for side in ("AC", "DC"):
@@ -759,7 +789,8 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         if len(route) > 2:
             channel_index += 1
 
-    height = 660
+    max_y = max((pos[1] for pos in positions.values()), default=dc_bus_y)
+    height = int(max(660.0, max_y + 120.0, dc_bus_y + extra_dc_bot + 265.0))
     return StationLayout(
         positions=positions,
         routes=routes,
@@ -984,6 +1015,7 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         for edge in graph.edges
         if "Converter" in edge.table
         for endpoint in (edge.source, edge.target)
+        if endpoint in graph.nodes and not _is_bus_node(graph.nodes[endpoint])
     }
     converter_connection_points: dict[str, tuple[float, float]] = {}
     converter_placements = {}
@@ -998,8 +1030,10 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
             continue
         converter_placements[idx] = placement
         _segment_index, _center, terminal_a, terminal_b, _orientation = placement
-        converter_connection_points[edge.source] = terminal_a
-        converter_connection_points[edge.target] = terminal_b
+        if edge.source in graph.nodes and not _is_bus_node(graph.nodes[edge.source]):
+            converter_connection_points[edge.source] = terminal_a
+        if edge.target in graph.nodes and not _is_bus_node(graph.nodes[edge.target]):
+            converter_connection_points[edge.target] = terminal_b
 
     for idx, edge in enumerate(graph.edges):
         route = layout.routes.get(idx)

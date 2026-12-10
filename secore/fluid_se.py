@@ -1626,6 +1626,7 @@ class FluidStateEstimator:
         self._compiled_meas_plan = None
         self._aux_compiled_meas_plan_key = None
         self._aux_compiled_meas_plan = None
+        self._aux_compiled_meas_plan_ref = None
 
     def initial_state(self, flat_start: Optional[bool] = None) -> np.ndarray:
         if not self.prepared:
@@ -2081,9 +2082,25 @@ class FluidStateEstimator:
             if getattr(self, "_compiled_meas_plan_key", None) == key and getattr(self, "_compiled_meas_plan", None) is not None:
                 return self._compiled_meas_plan
         elif use_aux_cache:
-            ends_key = (id(active[0]), id(active[-1])) if n_act > 0 else ()
+            mid_i = n_act // 2
+            ends_key = (
+                (
+                    id(active[0]),
+                    int(getattr(active[0], "idx", -1)),
+                    id(active[mid_i]),
+                    int(getattr(active[mid_i], "idx", -1)),
+                    id(active[-1]),
+                    int(getattr(active[-1], "idx", -1)),
+                )
+                if n_act > 0
+                else ()
+            )
             aux_key = (id(active), id(aux_tbl), n_act, ends_key, id(self.network), bool(getattr(self, "_layout_mixed", False)))
-            if getattr(self, "_aux_compiled_meas_plan_key", None) == aux_key and getattr(self, "_aux_compiled_meas_plan", None) is not None:
+            if (
+                getattr(self, "_aux_compiled_meas_plan_ref", None) is active
+                and getattr(self, "_aux_compiled_meas_plan_key", None) == aux_key
+                and getattr(self, "_aux_compiled_meas_plan", None) is not None
+            ):
                 return self._aux_compiled_meas_plan
         net = self.network
         node_type = f"{net.prefix}Node"
@@ -2795,6 +2812,7 @@ class FluidStateEstimator:
                 self._compiled_meas_plan_key = key
                 self._compiled_meas_plan = plan
             elif use_aux_cache:
+                self._aux_compiled_meas_plan_ref = active
                 self._aux_compiled_meas_plan_key = aux_key
                 self._aux_compiled_meas_plan = plan
             return plan
@@ -3057,6 +3075,7 @@ class FluidStateEstimator:
             self._compiled_meas_plan_key = key
             self._compiled_meas_plan = plan
         elif use_aux_cache:
+            self._aux_compiled_meas_plan_ref = active
             self._aux_compiled_meas_plan_key = aux_key
             self._aux_compiled_meas_plan = plan
         return plan
@@ -6431,10 +6450,14 @@ class FluidStateEstimator:
         table = getattr(self.active_measurements, "table", None)
         if table is not None and int(table.value.size) == len(self.active_measurements):
             z = np.asarray(table.value, dtype=np.float64)
-            base_weight = np.asarray(table.weight, dtype=np.float64)
+            t_valid_f = np.asarray(table.valid, dtype=bool)
+            base_weight = np.where(t_valid_f, np.asarray(table.weight, dtype=np.float64), 0.0)
         else:
             z = np.asarray([item.value for item in self.active_measurements], dtype=np.float64)
-            base_weight = np.asarray([item.weight for item in self.active_measurements], dtype=np.float64)
+            base_weight = np.asarray(
+                [float(item.weight) if bool(getattr(item, "valid", True)) else 0.0 for item in self.active_measurements],
+                dtype=np.float64,
+            )
         weight = (
             np.asarray(_weight_override, dtype=np.float64)
             if _weight_override is not None
@@ -7111,6 +7134,8 @@ class FluidStateEstimator:
             if self.state_count > int(self.base_supply_temperature):
                 th_col_n[int(self.base_supply_temperature) :] = True
             dead_th_n = th_col_n & (diag_pu <= 1.0e-6)
+            if bool(np.any(dead_th_n)):
+                rhs_vec = np.where(dead_th_n, 0.0, rhs_vec)
             pinned_pot = _box_active_pinned(x_ref, rhs_vec)
             zero_diag_mask = (diag_pu <= 1e-12) | dead_th_n
             if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
@@ -7118,7 +7143,8 @@ class FluidStateEstimator:
                 col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(diag_damp_n, 1e-12)))
                 D_scale = diags(col_scale, format="csc")
                 scaled_g = (D_scale @ gain_pu @ D_scale).tocsc()
-                eff_damp = max(damping_val, 1e-6)
+                # 无阻尼步仅对零对角/死热力列加单位护底，严禁对自由列施加隐式全局 1e-6 阻尼破坏牛顿二次收敛
+                eff_damp = float(damping_val) if damping_val > 0.0 else 0.0
                 diag_add = np.where(zero_diag_mask, 1.0 + eff_damp, eff_damp)
                 gain_reg = (scaled_g + diags(diag_add, format="csc")).tocsc()
                 rhs_scaled = np.where(zero_diag_mask, 0.0, rhs_pu * col_scale)
@@ -9290,9 +9316,13 @@ class FluidStateEstimator:
             table = getattr(self.active_measurements, "table", None)
             n_meas = len(self.active_measurements)
             if table is not None and int(table.weight.size) == n_meas:
-                base_weight = np.asarray(table.weight, dtype=np.float64).copy()
+                t_valid_bdr = np.asarray(table.valid, dtype=bool)
+                base_weight = np.where(t_valid_bdr, np.asarray(table.weight, dtype=np.float64), 0.0).copy()
             else:
-                base_weight = np.asarray([item.weight for item in self.active_measurements], dtype=np.float64)
+                base_weight = np.asarray(
+                    [float(item.weight) if bool(getattr(item, "valid", True)) else 0.0 for item in self.active_measurements],
+                    dtype=np.float64,
+                )
             max_raw_f = int(getattr(self, "_raw_input_max_idx", 0))
             if table is not None and int(table.idx.size) == n_meas:
                 is_protected = measurement_table_bad_data_protected_mask(table)
@@ -9662,11 +9692,21 @@ class FluidStateEstimator:
 
             last_f_removed_rows: Optional[List[int]] = None
             fluid_exact_exit_refinements = 0
+            bdr_flat_rebaseline_tried = False
+            # 缓存最近一次针对 (len(removed_items), id(res)) 执行过的无截断终端精算及其流体状态快照，
+            # 避免 _try_fluid_exact_alm_before_exit 回滚或采纳后在终轮入口重复空跑一模一样的热启满迭代
+            fluid_last_exact_exit_cache: Optional[Tuple[int, int, EstimateResult, Optional[Dict[str, Any]]]] = None
 
             def _try_fluid_exact_alm_before_exit() -> bool:
                 """退出流体 BDR 主循环前，若当前解曾跳过终端 ALM 精确投影或受迭代步数截断，先精算复核再决定退出。"""
-                nonlocal res, need_identify, fluid_fast_screen_used, fluid_need_final_full_verify, fluid_exact_exit_refinements
+                nonlocal res, need_identify, fluid_fast_screen_used, fluid_need_final_full_verify, fluid_exact_exit_refinements, fluid_last_exact_exit_cache
                 if fluid_exact_exit_refinements >= 3:
+                    return False
+                if (
+                    fluid_last_exact_exit_cache is not None
+                    and fluid_last_exact_exit_cache[0] == len(removed_items)
+                    and fluid_last_exact_exit_cache[1] == id(res)
+                ):
                     return False
                 need_alm_proj = bool(getattr(res, "_alm_skipped", False))
                 need_full_solve = bool(getattr(res, "_iter_capped", False)) or (not res.converged)
@@ -9680,6 +9720,7 @@ class FluidStateEstimator:
                     if (prev_r is not None and prev_r.size == cur_weight.size and np.any(real_m_prev))
                     else np.nan
                 )
+                snap_ex = self.snapshot_runtime_state()
                 ex_res = self.estimate(
                     x0=res.x,
                     observability=obs,
@@ -9689,9 +9730,25 @@ class FluidStateEstimator:
                     _skip_terminal_alm=False,
                     _allow_bdr_inexact_stop=False,
                 )
-                if ex_res.x is None or not np.all(np.isfinite(ex_res.x)) or not np.isfinite(ex_res.objective):
+                ex_bad = (
+                    ex_res.x is None
+                    or not np.all(np.isfinite(ex_res.x))
+                    or not np.isfinite(ex_res.objective)
+                    or (res.converged and (not ex_res.converged))
+                    or (
+                        (not res.converged)
+                        and (not ex_res.converged)
+                        and np.isfinite(res.objective)
+                        and ex_res.objective > res.objective * 1.05 + 1e-6
+                    )
+                )
+                if ex_bad:
+                    snap_ex_after = self.snapshot_runtime_state()
+                    fluid_last_exact_exit_cache = (len(removed_items), id(res), ex_res, snap_ex_after)
+                    self.restore_runtime_state(snap_ex)
                     return False
                 res = ex_res
+                fluid_last_exact_exit_cache = (len(removed_items), id(res), res, None)
                 cur_r = None if res.residual is None else np.asarray(res.residual, dtype=np.float64)
                 if (
                     prev_r is not None
@@ -10247,12 +10304,91 @@ class FluidStateEstimator:
                         _skip_terminal_alm=True,
                         _allow_bdr_inexact_stop=True,
                     )
+                    def _check_trial_pressure_abnormal(cand_res: EstimateResult) -> bool:
+                        if self.n_potential > 0 and cand_res.x is not None and cand_res.x.size >= self.n_potential:
+                            t_pot = np.maximum(cand_res.x[: self.n_potential], 1e-12)
+                            t_p = t_pot ** (1.0 / pw)
+                            t_min_p = float(np.min(t_p))
+                            t_max_p = float(np.max(t_p))
+                            t_med_p = float(np.median(t_p))
+                            t_p10 = float(np.percentile(t_p, 10))
+                            t_p90 = float(np.percentile(t_p, 90))
+                        else:
+                            t_min_p = t_max_p = t_med_p = t_p10 = t_p90 = 1.0
+                        b_col = (
+                            prev_med_p > 1e-3
+                            and (
+                                t_med_p < 0.08 * prev_med_p
+                                or (prev_p10 > 1e-3 and t_p10 < 0.05 * prev_p10)
+                                or t_p90 > 20.0 * max(prev_p90, prev_med_p, 1.0)
+                            )
+                        )
+                        if not bool(getattr(res, "_from_huber_warmup", False)):
+                            l_col = (
+                                prev_min_p > 1e-3
+                                and (
+                                    t_min_p < min(0.15 * prev_min_p, 0.08 * max(prev_med_p, 1e-3))
+                                    or (ref_is_clean_wls and prev_p10 > 1e-3 and t_p10 < 0.20 * prev_p10)
+                                )
+                            )
+                            return bool(
+                                b_col
+                                or l_col
+                                or (prev_max_p > 1e-3 and t_max_p > 3.0 * prev_max_p)
+                                or (
+                                    prev_med_p > 1e-3
+                                    and t_max_p > 3.0 * prev_med_p
+                                    and t_max_p > 1.25 * prev_max_p
+                                )
+                            )
+                        return bool(b_col)
+
+                    def _same_row_pair_obj(cand_res: EstimateResult) -> Tuple[float, float]:
+                        r_ref = (
+                            max(float(res.objective), float(getattr(res, "_wls_init_obj", res.objective)))
+                            if bool(getattr(res, "_from_huber_warmup", False))
+                            else float(res.objective)
+                        )
+                        c_tri = float(cand_res.objective)
+                        if (
+                            res.residual is not None
+                            and cand_res.residual is not None
+                            and res.residual.size == t_weight.size
+                            and cand_res.residual.size == t_weight.size
+                        ):
+                            w_cmp_use = t_weight
+                            if self._mixed_active():
+                                act_t_cmp = getattr(self.active_measurements, "table", None)
+                                mt_cmp = getattr(act_t_cmp, "meas_type_code", None) if act_t_cmp is not None else None
+                                law_code_cmp = int(MEAS_TYPE_CODES.get("PIPE_LAW", 63))
+                                if mt_cmp is not None and int(np.asarray(mt_cmp).size) == t_weight.size:
+                                    w_cmp_use = np.where(np.asarray(mt_cmp, dtype=np.int16) != law_code_cmp, t_weight, 0.0)
+                            ref_same = float(np.dot(w_cmp_use, res.residual * res.residual))
+                            tri_same = float(np.dot(w_cmp_use, cand_res.residual * cand_res.residual))
+                            if np.isfinite(ref_same) and np.isfinite(tri_same):
+                                if bool(getattr(res, "_from_huber_warmup", False)):
+                                    r_ref = max(ref_same, float(getattr(res, "_wls_init_obj", ref_same)))
+                                else:
+                                    r_ref = ref_same
+                                c_tri = tri_same
+                        return r_ref, c_tri
+
                     trial_iter_capped = bool(getattr(trial_res, "_iter_capped", False))
-                    # 仅在热启动目标恶化/非有限或最后清零冲刺时追加平启动重试（全尺度一致，避免每轮无谓双倍分解）
-                    need_flat_retry = (not trial_res.converged and not trial_iter_capped) and (
-                        not np.isfinite(trial_res.objective)
-                        or (np.isfinite(res.objective) and trial_res.objective >= res.objective)
-                        or (len(cand_rows) <= len(trial_rows))
+                    pressure_abnormal = _check_trial_pressure_abnormal(trial_res)
+                    ref_f_obj, cmp_trial_obj = _same_row_pair_obj(trial_res)
+                    # 在同一剩余行集上公平比较目标，且热启动未收敛/恶化/压力异常时均允许一次平启动重试脱困
+                    need_flat_retry = (
+                        pressure_abnormal
+                        or (
+                            (not trial_res.converged and not trial_iter_capped)
+                            and (
+                                not np.isfinite(trial_res.objective)
+                                or not np.isfinite(cmp_trial_obj)
+                                or (np.isfinite(ref_f_obj) and cmp_trial_obj >= ref_f_obj)
+                                or (len(cand_rows) <= len(trial_rows))
+                                or bool(getattr(res, "_from_huber_warmup", False))
+                            )
+                        )
                     )
                     if need_flat_retry:
                         snap_bf = self.snapshot_runtime_state()
@@ -10265,87 +10401,23 @@ class FluidStateEstimator:
                             _skip_terminal_alm=True,
                             _allow_bdr_inexact_stop=True,
                         )
-                        if flat_res.converged or (
-                            np.isfinite(flat_res.objective)
-                            and (not np.isfinite(trial_res.objective) or flat_res.objective < trial_res.objective)
-                        ):
+                        flat_p_abn = _check_trial_pressure_abnormal(flat_res)
+                        _, cmp_flat_obj = _same_row_pair_obj(flat_res)
+                        adopt_flat = (not flat_p_abn) and (
+                            pressure_abnormal
+                            or flat_res.converged
+                            or (
+                                np.isfinite(cmp_flat_obj)
+                                and (not np.isfinite(cmp_trial_obj) or cmp_flat_obj < cmp_trial_obj)
+                            )
+                        )
+                        if adopt_flat:
                             trial_res = flat_res
+                            pressure_abnormal = flat_p_abn
+                            trial_iter_capped = bool(getattr(trial_res, "_iter_capped", False))
+                            ref_f_obj, cmp_trial_obj = _same_row_pair_obj(trial_res)
                         else:
                             self.restore_runtime_state(snap_bf)
-                    if self.n_potential > 0:
-                        trial_pot = np.maximum(trial_res.x[: self.n_potential], 1e-12)
-                        trial_p = trial_pot ** (1.0 / pw)
-                        trial_min_p = float(np.min(trial_p))
-                        trial_max_p = float(np.max(trial_p))
-                        trial_med_p = float(np.median(trial_p))
-                        trial_p10 = float(np.percentile(trial_p, 10))
-                        trial_p90 = float(np.percentile(trial_p, 90))
-                    else:
-                        trial_min_p = 1.0
-                        trial_max_p = 1.0
-                        trial_med_p = 1.0
-                        trial_p10 = 1.0
-                        trial_p90 = 1.0
-                    # 主体分布守卫（适用于一切阶段）：禁止整片管网主体压力集体归零或爆炸
-                    bulk_collapse = (
-                        prev_med_p > 1e-3
-                        and (
-                            trial_med_p < 0.08 * prev_med_p
-                            or (prev_p10 > 1e-3 and trial_p10 < 0.05 * prev_p10)
-                            or trial_p90 > 20.0 * max(prev_p90, prev_med_p, 1.0)
-                        )
-                    )
-                    # 单点极值爆炸/坍塌守卫仅在参考态并非 Huber 平滑热身态时启用：
-                    # - 纯二次 WLS 基线下误删叶节点压力导致的 3 倍单点反算压力爆炸（如 10 -> 41）严格拦截；
-                    # - Huber 热身切换至首轮纯 WLS 时（_from_huber_warmup=True）仅启用主体分布守卫，杜绝未删粗差一票否决。
-                    if not bool(getattr(res, "_from_huber_warmup", False)):
-                        low_p_collapse = (
-                            prev_min_p > 1e-3
-                            and (
-                                trial_min_p < min(0.15 * prev_min_p, 0.08 * max(prev_med_p, 1e-3))
-                                or (ref_is_clean_wls and prev_p10 > 1e-3 and trial_p10 < 0.20 * prev_p10)
-                            )
-                        )
-                        pressure_abnormal = (
-                            bulk_collapse
-                            or low_p_collapse
-                            or (prev_max_p > 1e-3 and trial_max_p > 3.0 * prev_max_p)
-                            or (
-                                prev_med_p > 1e-3
-                                and trial_max_p > 3.0 * prev_med_p
-                                and trial_max_p > 1.25 * prev_max_p
-                            )
-                        )
-                    else:
-                        pressure_abnormal = bulk_collapse
-                    # 允许首轮未收敛后通过删坏恢复收敛；中间限步轮次只要目标下降且无压力坍塌则放行延续；终轮统一精算
-                    trial_iter_capped = bool(getattr(trial_res, "_iter_capped", False))
-                    ref_f_obj = (
-                        max(float(res.objective), float(getattr(res, "_wls_init_obj", res.objective)))
-                        if bool(getattr(res, "_from_huber_warmup", False))
-                        else float(res.objective)
-                    )
-                    cmp_trial_obj = float(trial_res.objective)
-                    if (
-                        self._mixed_active()
-                        and not bool(getattr(res, "_from_huber_warmup", False))
-                        and res.residual is not None
-                        and trial_res.residual is not None
-                        and res.residual.size == t_weight.size
-                        and trial_res.residual.size == t_weight.size
-                    ):
-                        # 排除动态缩放 _pipe_law_scale 的 PIPE_LAW 虚拟行，在严格恒定标尺的外部量测子集上公平比较跨轮目标函数
-                        act_t_cmp = getattr(self.active_measurements, "table", None)
-                        mt_cmp = getattr(act_t_cmp, "meas_type_code", None) if act_t_cmp is not None else None
-                        law_code_cmp = int(MEAS_TYPE_CODES.get("PIPE_LAW", 63))
-                        if mt_cmp is not None and int(np.asarray(mt_cmp).size) == t_weight.size:
-                            ext_m_cmp = np.asarray(mt_cmp, dtype=np.int16) != law_code_cmp
-                            w_ext_cmp = np.where(ext_m_cmp, t_weight, 0.0)
-                            ref_ext_o = float(np.dot(w_ext_cmp, res.residual * res.residual))
-                            tri_ext_o = float(np.dot(w_ext_cmp, trial_res.residual * trial_res.residual))
-                            if np.isfinite(ref_ext_o) and np.isfinite(tri_ext_o):
-                                ref_f_obj = ref_ext_o
-                                cmp_trial_obj = tri_ext_o
                     trial_ok = (
                         np.isfinite(trial_res.objective)
                         and np.isfinite(cmp_trial_obj)
@@ -10427,6 +10499,7 @@ class FluidStateEstimator:
                     ):
                         if bool(getattr(res, "_iter_capped", False)) and not unlocked_full_solve:
                             unlocked_full_solve = True
+                            snap_unlock = self.snapshot_runtime_state()
                             mid_unlock_res = self.estimate(
                                 x0=res.x,
                                 observability=obs,
@@ -10435,13 +10508,51 @@ class FluidStateEstimator:
                                 _max_iter_cap=min(int(self.max_iter), 36),
                                 _skip_terminal_alm=True,
                             )
-                            if mid_unlock_res.converged or np.isfinite(mid_unlock_res.objective):
+                            unlock_ok = mid_unlock_res.converged or (
+                                (not res.converged)
+                                and np.isfinite(mid_unlock_res.objective)
+                                and (not np.isfinite(res.objective) or mid_unlock_res.objective < res.objective)
+                            )
+                            if unlock_ok:
                                 res = mid_unlock_res
                                 blocked_rows_set.intersection_update(structural_crit_rows_set)
                                 inc_state_f["ctx"] = None
                                 consecutive_rejected_rounds = 0
                                 need_identify = True
                                 continue
+                            self.restore_runtime_state(snap_unlock)
+                        # 温启动 / Huber 热身首轮未收敛试删被拒时，严禁立即熔断：先以平启动 + Huber IRLS 重建稳健基线解一次
+                        if (not res.converged) and (not bdr_flat_rebaseline_tried):
+                            bdr_flat_rebaseline_tried = True
+                            snap_rb = self.snapshot_runtime_state()
+                            rb_res = self.estimate(
+                                x0=self.initial_state(flat_start=True),
+                                observability=obs,
+                                _weight_override=cur_weight,
+                                _hint_lm_damping=0.0,
+                                _max_iter_cap=min(int(self.max_iter), 40),
+                                _huber_irls_k=3.0,
+                                _skip_terminal_alm=True,
+                                _allow_bdr_inexact_stop=False,
+                            )
+                            if rb_res.x is not None and np.all(np.isfinite(rb_res.x)) and rb_res.residual is not None:
+                                rb_wls_obj = float(np.dot(cur_weight, rb_res.residual * rb_res.residual))
+                                if rb_res.converged or (
+                                    np.isfinite(rb_wls_obj)
+                                    and (not np.isfinite(res.objective) or rb_wls_obj < float(res.objective))
+                                ):
+                                    rb_res.objective = rb_wls_obj
+                                    rb_res._from_huber_warmup = True
+                                    rb_res._wls_init_obj = float(res.objective) if np.isfinite(res.objective) else rb_wls_obj
+                                    rb_res.gain = None
+                                    rb_res._factor_deferred = True
+                                    res = rb_res
+                                    blocked_rows_set.intersection_update(structural_crit_rows_set)
+                                    inc_state_f["ctx"] = None
+                                    consecutive_rejected_rounds = 0
+                                    need_identify = True
+                                    continue
+                            self.restore_runtime_state(snap_rb)
                         break
                     continue
                 if unconverged_streak >= 3 or unconverged_total_rounds >= 10:
@@ -10454,15 +10565,24 @@ class FluidStateEstimator:
             # 移除微型网 state_count >= 16 硬门槛，确保 3~15 状态微型流体网同样享有完整的割线凸化与 Huber IRLS 稳健恢复链。
             if getattr(res, "_iter_capped", False) or (not res.converged):
                 snap_fin_f = self.snapshot_runtime_state()
-                final_f_res = self.estimate(
-                    x0=res.x,
-                    observability=obs,
-                    _weight_override=cur_weight,
-                    _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
-                    _max_iter_cap=None,
-                    _skip_terminal_alm=False,
-                    _allow_curvature_stall_handoff=True,
-                )
+                if (
+                    fluid_last_exact_exit_cache is not None
+                    and fluid_last_exact_exit_cache[0] == len(removed_items)
+                    and fluid_last_exact_exit_cache[1] == id(res)
+                ):
+                    final_f_res = fluid_last_exact_exit_cache[2]
+                    if fluid_last_exact_exit_cache[3] is not None:
+                        self.restore_runtime_state(fluid_last_exact_exit_cache[3])
+                else:
+                    final_f_res = self.estimate(
+                        x0=res.x,
+                        observability=obs,
+                        _weight_override=cur_weight,
+                        _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
+                        _max_iter_cap=None,
+                        _skip_terminal_alm=False,
+                        _allow_curvature_stall_handoff=True,
+                    )
 
                 def _try_fluid_secant_convexification(seed_f: EstimateResult) -> EstimateResult:
                     if (
@@ -10488,6 +10608,8 @@ class FluidStateEstimator:
                     out_f = seed_f
                     r_idx_f = np.flatnonzero(real_sec_f)
                     wb_f = np.floor(np.log10(np.maximum(w_sec_f[r_idx_f], 1.0e-12))).astype(np.int64)
+                    snap_sec_init = self.snapshot_runtime_state()
+                    sec_improved = False
                     for stg_f_i, c_mult_f in enumerate((3.8, 2.5, 1.8)):
                         if not build_bucketed_cauchy_secant_weights(
                             w_sec_f,
@@ -10502,6 +10624,7 @@ class FluidStateEstimator:
                             fixed_bucket_ids=wb_f,
                         ):
                             break
+                        snap_stg_f = self.snapshot_runtime_state()
                         sec_f_fin = self.estimate(
                             x0=cur_x_f,
                             observability=obs,
@@ -10524,11 +10647,23 @@ class FluidStateEstimator:
                         self._last_factor_snapshot = None
                         if sec_f_fin.converged:
                             out_f = sec_f_fin
+                            sec_improved = True
                             break
-                        if sec_f_fin.x is not None and np.all(np.isfinite(sec_f_fin.x)) and sec_f_fin.residual is not None:
+                        if (
+                            sec_f_fin.x is not None
+                            and np.all(np.isfinite(sec_f_fin.x))
+                            and sec_f_fin.residual is not None
+                            and np.isfinite(sec_f_fin.objective)
+                            and (not np.isfinite(out_f.objective) or sec_f_fin.objective < out_f.objective)
+                        ):
                             cur_x_f = sec_f_fin.x
                             cur_r_f = sec_f_fin.residual
                             out_f = sec_f_fin
+                            sec_improved = True
+                        else:
+                            self.restore_runtime_state(snap_stg_f)
+                    if not sec_improved:
+                        self.restore_runtime_state(snap_sec_init)
                     return out_f
 
                 if not final_f_res.converged:
@@ -10587,7 +10722,12 @@ class FluidStateEstimator:
                             final_f_res = hub_f_fin
                             break
                         self.restore_runtime_state(snap_hf)
-                if final_f_res.converged or (not res.converged and np.isfinite(final_f_res.objective)):
+                adopt_final_f = final_f_res.converged or (
+                    (not res.converged)
+                    and np.isfinite(final_f_res.objective)
+                    and (not np.isfinite(res.objective) or final_f_res.objective < res.objective)
+                )
+                if adopt_final_f:
                     res = final_f_res
                     self._last_fluid_per_row_thr = None
                     need_identify = True

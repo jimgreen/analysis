@@ -359,7 +359,17 @@ def _float(row, names: Sequence[str], default: Optional[float]) -> Optional[floa
 
 def _int(row, name: str, default: int = 0) -> int:
     value = getattr(row, name, default)
-    return int(default if value in (None, "", "-") else value)
+    if value in (None, "", "-"):
+        return int(default)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        num = float(value)
+        if not math.isfinite(num):
+            return int(default)
+        return int(num)
 
 
 def _normalize_domain(token: str) -> Optional[str]:

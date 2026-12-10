@@ -55,6 +55,7 @@ from model.meas_type import (
     DEVICE_TYPE_DCLoad,
     DEVICE_TYPE_DCNode,
     DEVICE_TYPE_DCPowerBalance,
+    DEVICE_TYPE_DCSwitch,
     DEVICE_TYPE_DCZeroBranch,
     DEVICE_TYPE_DCZeroBranchConstraint,
     MEAS_TYPE_CODES,
@@ -1518,13 +1519,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
             DEVICE_TYPE_DCNode: ("bus_name", getattr(self, "_raw_node_names_alive", ())),
             DEVICE_TYPE_DCBranch: ("branch_name", getattr(self, "_branch_names", ())),
             DEVICE_TYPE_DCBreak: ("break_name", getattr(self, "_break_names", ())),
+            DEVICE_TYPE_DCSwitch: ("switch_name", getattr(self, "_switch_names", ())),
             DEVICE_TYPE_DCZeroBranch: ("zero_branch_name", getattr(self, "_zero_branch_names", ())),
             DEVICE_TYPE_DCGenerator: ("gen_name", getattr(self, "_generator_names", ())),
             DEVICE_TYPE_DCLoad: ("load_name", getattr(self, "_load_names", ())),
             DEVICE_TYPE_DCDCConverter: ("dcdc_name", getattr(self, "_dcdc_names", ())),
         }
         dead_names: Dict[int, set] = {}
-        dead_scales: Dict[int, Dict[str, float]] = {}
+        dead_scales: Dict[int, Dict[str, object]] = {}
         bus_arr = np.asarray(ppc.get("bus", np.zeros((0, len(DC_BUS_COLS)))), dtype=np.float64)
         vbase_by_bus_id: Dict[int, float] = {}
         if bus_arr.ndim == 2 and bus_arr.shape[0] > 0:
@@ -1533,12 +1535,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if np.isfinite(vb_b) and vb_b > 0.0:
                     vbase_by_bus_id[int(bus_arr[b_r, DC_BUS_COLS["idx"]])] = float(self.u_scale) * vb_b
         node_ref_by_code = {
-            DEVICE_TYPE_DCBranch: ("branch", DC_BRANCH_COLS["i_node"]),
-            DEVICE_TYPE_DCBreak: ("break", DC_BREAK_COLS["i_node"]),
-            DEVICE_TYPE_DCZeroBranch: ("zero_branch", DC_ZERO_BRANCH_COLS["i_node"]),
-            DEVICE_TYPE_DCGenerator: ("gen", DC_GEN_COLS["node"]),
-            DEVICE_TYPE_DCLoad: ("load", DC_LOAD_COLS["node"]),
-            DEVICE_TYPE_DCDCConverter: ("dcdc", DC_DCDC_COLS["i_node"]),
+            DEVICE_TYPE_DCBranch: ("branch", (DC_BRANCH_COLS["i_node"],)),
+            DEVICE_TYPE_DCBreak: ("break", (DC_BREAK_COLS["i_node"],)),
+            DEVICE_TYPE_DCSwitch: ("switch", (DC_SWITCH_COLS["i_node"],)),
+            DEVICE_TYPE_DCZeroBranch: ("zero_branch", (DC_ZERO_BRANCH_COLS["i_node"],)),
+            DEVICE_TYPE_DCGenerator: ("gen", (DC_GEN_COLS["node"],)),
+            DEVICE_TYPE_DCLoad: ("load", (DC_LOAD_COLS["node"],)),
+            DEVICE_TYPE_DCDCConverter: ("dcdc", (DC_DCDC_COLS["i_node"], DC_DCDC_COLS["j_node"])),
         }
         for code, (name_key, alive_arr) in alive_by_code.items():
             all_names = np.asarray(ppc.get(name_key, ()), dtype=object)
@@ -1546,13 +1549,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 continue
             alive_set = {str(x) for x in np.asarray(alive_arr, dtype=object).tolist()}
             d_set = set()
-            scale_map: Dict[str, float] = {}
+            scale_map: Dict[str, object] = {}
             dev_tbl = None
-            dev_node_col = -1
+            dev_node_cols: Tuple[int, ...] = ()
             if code in node_ref_by_code:
-                tbl_k, dev_node_col = node_ref_by_code[code]
+                tbl_k, dev_node_cols = node_ref_by_code[code]
                 cand_tbl = np.asarray(ppc.get(tbl_k, ()), dtype=np.float64)
-                if cand_tbl.ndim == 2 and cand_tbl.shape[1] > dev_node_col:
+                if cand_tbl.ndim == 2 and dev_node_cols and cand_tbl.shape[1] > max(dev_node_cols):
                     dev_tbl = cand_tbl
             for r, raw_nm in enumerate(all_names.tolist()):
                 nm = str(raw_nm)
@@ -1564,9 +1567,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if np.isfinite(vb) and vb > 0.0:
                         scale_map[nm] = float(self.u_scale) * vb
                 elif dev_tbl is not None and r < dev_tbl.shape[0]:
-                    vb_dev = vbase_by_bus_id.get(int(dev_tbl[r, dev_node_col]))
-                    if vb_dev is not None and vb_dev > 0.0:
-                        scale_map[nm] = vb_dev
+                    if len(dev_node_cols) == 1:
+                        vb_dev = vbase_by_bus_id.get(int(dev_tbl[r, dev_node_cols[0]]))
+                        if vb_dev is not None and vb_dev > 0.0:
+                            scale_map[nm] = vb_dev
+                    else:
+                        vb_tuple = tuple(vbase_by_bus_id.get(int(dev_tbl[r, col_k])) for col_k in dev_node_cols)
+                        if any(v is not None and v > 0.0 for v in vb_tuple):
+                            scale_map[nm] = vb_tuple
             if d_set:
                 dead_names[int(code)] = d_set
             if scale_map:
@@ -3148,6 +3156,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             DEVICE_TYPE_DCLoad: getattr(self, "_load_rows", np.empty(0, dtype=np.int64)),
             DEVICE_TYPE_DCZeroBranch: getattr(self, "_zero_branch_rows", np.empty(0, dtype=np.int64)),
             DEVICE_TYPE_DCBreak: getattr(self, "_break_rows", np.empty(0, dtype=np.int64)),
+            DEVICE_TYPE_DCSwitch: getattr(self, "_switch_rows", np.empty(0, dtype=np.int64)),
             DEVICE_TYPE_DCDCConverter: getattr(self, "_dcdc_rows", np.empty(0, dtype=np.int64)),
         }
         dc_device_limits = build_dc_device_limits_lookup(self._dc_ppc_dict(), dc_plan_rows_by_code)
@@ -8324,7 +8333,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         def _try_dc_boundary_node_rescue_once() -> bool:
             """当直流常规坏数据剔除结束仍未收敛且存在贴边节点或逃逸开关列时，先剔除关联强功率粗差再局部提权自救。"""
             nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid
-            nonlocal need_slice_finalize, weight_boosted, masked_values
+            nonlocal need_slice_finalize, weight_boosted, shared_aat_solver, masked_values
             nonlocal unconverged_stall_rounds, unconverged_total_rounds
             if (
                 result.converged
@@ -8437,6 +8446,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
                             protected_keys.add((int(meas_dc.idx), str(meas_dc.name)))
+                            cur_factor = None
+                            _reset_anchor(result, None, None)
+                            if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
+                                shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                             continue
                         w_i = float(effective_base_weights[r_i])
                         r_val = float(result.residual[r_i])
@@ -8543,6 +8556,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 masked_values = saved_mv_dc
                 weight_boosted = saved_wb_dc
                 need_slice_finalize = saved_nsf_dc
+                cur_factor = None
+                _reset_anchor(result, None, None)
+                if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
+                    shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                 return False
             _adopt_dc_restart_result(trial_res)
             return True
@@ -8566,7 +8583,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         def _try_dc_flat_start_fallback() -> bool:
             """热启动叠加坏数据未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal flat_fallback_tried
+            nonlocal flat_fallback_tried, cur_factor, shared_aat_solver
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
@@ -8585,6 +8602,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
+                cur_factor = None
+                _reset_anchor(result, None, None)
+                if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
+                    shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
                 return False
             _adopt_dc_restart_result(flat_res, update_x0=True, reset_total=True)
             return True
@@ -8731,11 +8752,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             populate_bad_data_device_names(bad_items, self.measurement_device_names)
                             populate_bad_data_device_names(removed, self.measurement_device_names)
                             self._last_bad_data_cache = (
-                                obj_id_key(final_res),
-                                float(base_threshold),
-                                list(bad_items),
-                                final_norm_dc,
-                                make_weakref_or_none(final_res),
+                                (
+                                    obj_id_key(final_res),
+                                    float(base_threshold),
+                                    list(bad_items),
+                                    final_norm_dc,
+                                    make_weakref_or_none(final_res),
+                                )
+                                if final_norm_dc is not None
+                                else None
                             )
                             return final_res, removed
                         if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
@@ -9566,7 +9591,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 final_norm,
                 make_weakref_or_none(final_res),
             )
-            if full_normalized_valid
+            if (full_normalized_valid and final_norm is not None)
             else None
         )
         populate_bad_data_device_names(cached_bad_items_dc, self.measurement_device_names)

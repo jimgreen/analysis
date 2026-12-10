@@ -34,14 +34,30 @@ def _int(row, name: str, default: int = 0) -> int:
     value = getattr(row, name, default)
     if value in (None, "", "-"):
         return int(default)
-    return int(value)
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        num = float(value)
+        if not np.isfinite(num):
+            return int(default)
+        return int(num)
 
 
 def _optional_int(row, name: str) -> Optional[int]:
     value = getattr(row, name, None)
     if value in (None, "", "-"):
         return None
-    return int(value)
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        num = float(value)
+        if not np.isfinite(num):
+            return None
+        return int(num)
 
 
 def _optional_int_alias(row, *names: str) -> Optional[int]:
@@ -1562,12 +1578,16 @@ def _parse_loads(model, prefix: str) -> List[FluidLoad]:
 def _parse_edges(model, prefix: str, block_suffix: str, kind: str, default_control: str) -> List[FluidEdge]:
     edges = []
     for row in getattr(model, f"{prefix}{block_suffix}", ()) or ():
+        i_node = _optional_int(row, "i_node")
+        j_node = _optional_int(row, "j_node")
+        if i_node is None or j_node is None:
+            continue
         edges.append(
             FluidEdge(
                 idx=_int(row, "idx"),
                 name=_text(row, "name", f"{prefix.lower()}_{kind}_{_int(row, 'idx')}"),
-                i_node=_int(row, "i_node"),
-                j_node=_int(row, "j_node"),
+                i_node=i_node,
+                j_node=j_node,
                 kind=kind,
                 control_type=normalize_control_type(_text(row, "control_type", default_control), default_control),
                 conductance=_float(row, "conductance", 1.0),

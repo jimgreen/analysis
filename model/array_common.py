@@ -122,6 +122,11 @@ class EFileTableRows:
         col_idx = int(col)
         cached = self._num_cache.get(col_idx)
         if cached is not None:
+            bad_c = ~np.isfinite(cached)
+            if np.any(bad_c):
+                fvals = cached.astype(np.float64, copy=True)
+                fvals[bad_c] = float(default)
+                return np.trunc(fvals)
             return np.trunc(cached)
         col_bytes = self.rows.column_bytes_tokens(col_idx) if hasattr(self.rows, "column_bytes_tokens") else None
         col_tokens = col_bytes if col_bytes is not None else (
@@ -213,14 +218,14 @@ class EFileTableRows:
         col_tokens = self.rows.column_tokens(col_idx) if hasattr(self.rows, "column_tokens") else None
         if col_tokens is not None:
             values = np.array(col_tokens, dtype=object)
-            missing = (values == "") | (values == None)
+            missing = (values == "") | (values == "-") | (values == None)
             if np.any(missing):
                 values[missing] = default
             self._raw_cache[key] = values
             return values.copy()
         try:
             values = np.array(list(map(operator.itemgetter(col_idx), self.rows)), dtype=object)
-            missing = (values == "") | (values == None)
+            missing = (values == "") | (values == "-") | (values == None)
             if np.any(missing):
                 values[missing] = default
         except IndexError:
@@ -230,7 +235,7 @@ class EFileTableRows:
                     values[i] = default
                 else:
                     value = row[col_idx]
-                    values[i] = default if value in (None, "") else value
+                    values[i] = default if value in (None, "", "-") else value
         self._raw_cache[key] = values
         return values.copy()
 

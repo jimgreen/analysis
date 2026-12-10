@@ -1144,11 +1144,15 @@ def run_frozen_h0_plbfgs_polish(
             mv = float(np.max(np.abs(d_dir[v_cols]))) if v_cols.size else 0.0
             ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
             last_core_dx = max(mv, ma)
-            if endgame_mode and last_va_kkt <= va_kkt_lim and last_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
-                endgame_hit = True
-                break
-            if last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
-                break
+            if endgame_mode or (last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4):
+                # 贴墙变量在投影步后可能需释放，早停前必须按完整活跃盒集复验 KKT，杜绝假收敛中断重锚定
+                full_free = _active_box_free_mask(x_c, rhsk, n_st)
+                full_va_kkt, full_kkt = _compute_va_all_kkt(rhsk, dgk, full_free)
+                if endgame_mode and full_va_kkt <= va_kkt_lim and full_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
+                    endgame_hit = True
+                    break
+                if full_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
+                    break
             sc = 1.0
             if mv > 0.35:
                 sc = min(sc, 0.35 / mv)
@@ -1215,8 +1219,9 @@ def run_frozen_h0_plbfgs_polish(
             _, rhsf, dgf = cached_grad
             free_f = _active_box_free_mask(x_c, rhsf, n_st)
             last_va_kkt, last_kkt = _compute_va_all_kkt(rhsf, dgf, free_f)
-            if endgame_mode and last_va_kkt <= va_kkt_lim and last_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
-                endgame_hit = True
+            endgame_hit = bool(
+                endgame_mode and last_va_kkt <= va_kkt_lim and last_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3
+            )
         return x_c, z_c, r_c, o_c, last_kkt, last_core_dx, endgame_hit
 
     cur_x = x_start

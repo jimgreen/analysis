@@ -79,9 +79,35 @@ static inline const char* strip_format_endian(const char* fmt) noexcept {
     if (fmt == nullptr) {
         return "";
     }
-    if (fmt[0] == '@' || fmt[0] == '=' || fmt[0] == '<' || fmt[0] == '>' || fmt[0] == '!') {
+    const char c0 = fmt[0];
+    if (c0 == '@' || c0 == '=') {
         return fmt + 1;
     }
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (c0 == '<') {
+        return fmt + 1;
+    }
+    if (c0 == '>' || c0 == '!') {
+        return "";
+    }
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (c0 == '>' || c0 == '!') {
+        return fmt + 1;
+    }
+    if (c0 == '<') {
+        return "";
+    }
+#else
+    // 运行期探测本机字节序，拒绝非本机字节序缓冲区
+    const uint16_t probe = 1;
+    const bool is_le = (*reinterpret_cast<const uint8_t*>(&probe) == 1);
+    if ((is_le && c0 == '<') || (!is_le && (c0 == '>' || c0 == '!'))) {
+        return fmt + 1;
+    }
+    if (c0 == '<' || c0 == '>' || c0 == '!') {
+        return "";
+    }
+#endif
     return fmt;
 }
 
@@ -385,8 +411,8 @@ static bool run_supernodal_selected_inverse(
         return true;
     }
     const int64_t nnz = indptr[n];
-    if (nnz <= 0) {
-        return true;
+    if (nnz < static_cast<int64_t>(n)) {
+        return false;
     }
     // 0) O(n + nnz) 前置合法性校验：保证严格按列递增的下三角 CSC（首元为对角元 j，其余行号严格 > j 且递增）
     if (indptr[0] != 0) {
@@ -1015,7 +1041,7 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
             return nullptr;
         }
     }
-    int missing_count = 0;
+    long long missing_count = 0;
     std::atomic<bool> alloc_failed{false};
 
     Py_BEGIN_ALLOW_THREADS
@@ -1172,7 +1198,7 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
         return nullptr;
     }
 
-    return PyLong_FromLong(missing_count);
+    return PyLong_FromLongLong(missing_count);
 }
 
 // ============================================================================
@@ -1227,6 +1253,10 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
     }
     if (ap.size - 1 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
         PyErr_SetString(PyExc_ValueError, "A column count exceeds int32 in assemble_aat_upper_csr");
+        return nullptr;
+    }
+    if (ap.size - 1 > static_cast<int64_t>(INT32_MAX)) {
+        PyErr_SetString(PyExc_OverflowError, "A_indptr column count exceeds int32 range");
         return nullptr;
     }
     const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
@@ -1390,6 +1420,10 @@ static PyObject* py_build_csc_transpose_map(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "invalid n or A_indptr size");
         return nullptr;
     }
+    if (ap.size - 1 > static_cast<int64_t>(INT32_MAX)) {
+        PyErr_SetString(PyExc_OverflowError, "A_indptr column count exceeds int32 range");
+        return nullptr;
+    }
     const int32_t m_cols = static_cast<int32_t>(ap.size - 1);
     const int64_t nnz_used = (m_cols >= 0) ? ap.ptr[m_cols] : 0;
     if (nnz_used < 0 || nnz_used > ai.size) {
@@ -1535,12 +1569,12 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
         return nullptr;
     }
 
-    int pattern_miss = 0;
+    std::atomic<bool> pattern_miss{false};
     std::atomic<bool> bounds_failed{false};
     std::atomic<bool> alloc_failed{false};
     Py_BEGIN_ALLOW_THREADS
     const int n_threads = (n >= 2048) ? resolve_openmp_threads() : 1;
-    #pragma omp parallel num_threads(n_threads) reduction(+:pattern_miss)
+    #pragma omp parallel num_threads(n_threads)
     {
         try {
             std::vector<int32_t> slot(static_cast<size_t>(n), -1);
@@ -1556,14 +1590,23 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                     continue;
                 }
                 bool row_bad = false;
+                bool has_diag = false;
                 for (int32_t gp = gs; gp < ge; ++gp) {
                     const int32_t j = ja.ptr[gp];
                     if (j < 0 || j >= n) {
                         row_bad = true;
                         break;
                     }
-                    a_out[gp] = (j == i) ? damping : 0.0;
+                    if (j == i) {
+                        has_diag = true;
+                        a_out[gp] = damping;
+                    } else {
+                        a_out[gp] = 0.0;
+                    }
                     slot[j] = gp;
+                }
+                if (!row_bad && damping != 0.0 && !has_diag) {
+                    pattern_miss.store(true, std::memory_order_relaxed);
                 }
                 const int64_t rs = rptr.ptr[i];
                 const int64_t re = rptr.ptr[i + 1];
@@ -1604,7 +1647,7 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                                 if (gp >= 0) {
                                     a_out[gp] += vi * vj;
                                 } else {
-                                    pattern_miss += 1;
+                                    pattern_miss.store(true, std::memory_order_relaxed);
                                 }
                             }
                         }
@@ -1640,7 +1683,7 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                                     if (gp >= 0) {
                                         a_out[gp] += vi * vj;
                                     } else {
-                                        pattern_miss += 1;
+                                        pattern_miss.store(true, std::memory_order_relaxed);
                                     }
                                 }
                             }
@@ -1665,7 +1708,7 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
         return nullptr;
     }
 
-    if (pattern_miss > 0) {
+    if (pattern_miss.load(std::memory_order_relaxed)) {
         Py_RETURN_FALSE;
     }
     Py_RETURN_TRUE;
@@ -1772,6 +1815,12 @@ static bool bind_scatter_channel(
             return false;
         }
         ch.slots = static_cast<const int64_t*>(g_slots.view.buf);
+        for (int64_t k = 0; k < slen; ++k) {
+            if (ch.slots[k] >= ch.dst_len) {
+                PyErr_SetString(PyExc_IndexError, "scatter slot index out of destination bounds");
+                return false;
+            }
+        }
     } else if (ch.dst_len < expected_k) {
         PyErr_SetString(PyExc_ValueError, "output buffer too short");
         return false;
@@ -2221,7 +2270,7 @@ static inline bool parse_int64_sv(std::string_view sv, int64_t& out) noexcept {
     const char* e = p + sv.size();
     if (*p == '+') {
         ++p;
-        if (p == e) return false;
+        if (p == e || *p == '+' || *p == '-') return false;
     }
     auto res = std::from_chars(p, e, out);
     return res.ec == std::errc{} && res.ptr == e;
@@ -2233,7 +2282,7 @@ static inline bool parse_double_sv(std::string_view sv, double& out) noexcept {
     const char* e = p + sv.size();
     if (*p == '+') {
         ++p;
-        if (p == e) return false;
+        if (p == e || *p == '+' || *p == '-') return false;
     }
 #if defined(_MSC_VER) || (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L)
     auto res = std::from_chars(p, e, out);
@@ -2269,6 +2318,10 @@ static bool extract_bytes_code_map(PyObject* dict_obj, std::unordered_map<std::s
         }
         long v = PyLong_AsLong(val);
         if (v == -1 && PyErr_Occurred()) {
+            return false;
+        }
+        if (v < INT16_MIN || v > INT16_MAX) {
+            PyErr_SetString(PyExc_OverflowError, "code map value out of int16 range");
             return false;
         }
         out_map.emplace(std::string(kbuf, static_cast<size_t>(klen)), static_cast<int16_t>(v));
