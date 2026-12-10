@@ -1532,6 +1532,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
         dead_names: Dict[int, set] = {}
         dead_scales: Dict[int, Dict[str, float]] = {}
         bus_arr = np.asarray(ppc.get("bus", np.zeros((0, len(BUS_COLS)))), dtype=np.float64)
+        vbase_by_bus_id: Dict[int, float] = {}
+        if bus_arr.ndim == 2 and bus_arr.shape[0] > 0:
+            for b_r in range(bus_arr.shape[0]):
+                vb_b = float(bus_arr[b_r, BUS_COLS["vbase"]])
+                if math.isfinite(vb_b) and vb_b > 0.0:
+                    vbase_by_bus_id[int(bus_arr[b_r, BUS_COLS["idx"]])] = float(self.u_scale) * vb_b
+        node_ref_by_code = {
+            DEVICE_TYPE_ACBranch: ("branch", BRANCH_COLS["i_node"]),
+            DEVICE_TYPE_ACTransformer: ("transformer", TRANSFORMER_COLS["i_node"]),
+            DEVICE_TYPE_ACThreeWindingTransformer: ("three_winding_transformer", THREE_WINDING_TRANSFORMER_COLS["i_node"]),
+            DEVICE_TYPE_ACLoad: ("load", LOAD_COLS["node"]),
+            DEVICE_TYPE_ACGenerator: ("gen", GEN_COLS["node"]),
+            DEVICE_TYPE_ACZeroBranch: ("zero_branch", ZERO_BRANCH_COLS["i_node"]),
+            DEVICE_TYPE_ACBreak: ("break", BREAK_COLS["i_node"]),
+            DEVICE_TYPE_ACACConverter: ("acac", ACAC_COLS["i_node"]),
+        }
         for code, name_key in name_key_by_code.items():
             all_names = np.asarray(ppc.get(name_key, ()), dtype=object)
             n_total = int(all_names.size)
@@ -1548,6 +1564,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 continue
             d_set = set()
             scale_map: Dict[str, float] = {}
+            dev_tbl = None
+            dev_node_col = -1
+            if code in node_ref_by_code:
+                tbl_k, dev_node_col = node_ref_by_code[code]
+                cand_tbl = np.asarray(ppc.get(tbl_k, ()), dtype=np.float64)
+                if cand_tbl.ndim == 2 and cand_tbl.shape[1] > dev_node_col:
+                    dev_tbl = cand_tbl
             for r in dead_rows.tolist():
                 nm = str(all_names[r])
                 if not nm:
@@ -1557,6 +1580,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     vb = float(bus_arr[r, BUS_COLS["vbase"]])
                     if math.isfinite(vb) and vb > 0.0:
                         scale_map[nm] = float(self.u_scale) * vb
+                elif dev_tbl is not None and r < dev_tbl.shape[0]:
+                    vb_dev = vbase_by_bus_id.get(int(dev_tbl[r, dev_node_col]))
+                    if vb_dev is not None and vb_dev > 0.0:
+                        scale_map[nm] = vb_dev
             if d_set:
                 dead_names[int(code)] = d_set
             if scale_map:
@@ -1748,6 +1775,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._active_normal_assembly_plan = None
         self._active_lower_normal_plan = None
         self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._invalidate_estimate_factor_caches()
+        self._last_bad_data_cache = None
+        self._last_estimate_aat_runtime = None
         self.active_measurements_are_vectorized = bool(
             np.all(
                 self._active_branch_transformer_vector_plan["handled_mask"]
@@ -1945,6 +1976,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._active_normal_assembly_plan = None
         self._active_lower_normal_plan = None
         self._observability_matrix_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._invalidate_estimate_factor_caches()
+        self._last_bad_data_cache = None
+        self._last_estimate_aat_runtime = None
         self.active_measurements_are_vectorized = bool(
             np.all(
                 self._active_branch_transformer_vector_plan["handled_mask"]
@@ -3330,6 +3365,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
             dead_device_names_by_type=dead_names_by_type,
             dead_device_scales_by_type=dead_scales_by_type,
             dead_power_scale=float(self.p_base),
+            dead_current_unit_factor=(
+                float(self.i_scale) * float(self.u_scale) * float(self.p_base_kW)
+                / (1000.0 * max(float(self.p_base), 1e-12))
+            ),
             side="ac",
             device_limits_lookup=ac_device_limits,
         )
@@ -9899,8 +9938,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             switch_current,
         )
         dup_bal_pairs = vector_plans["balance"].get("dup_row_pairs")
-        if active_vectorized:
-            H_out = H.to_csr() if sparse else H
+
+        def _finalize_H_out(H_raw):
+            H_out = H_raw.to_csr() if sparse else H_raw
             if dup_bal_pairs:
                 if sparse:
                     H_lil = H_out.tolil(copy=True)
@@ -9912,6 +9952,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     for src_r, dst_r in dup_bal_pairs:
                         H_out[dst_r, :] = H_out[src_r, :]
             return H_out
+
+        if active_vectorized:
+            return _finalize_H_out(H)
         vectorized_rows = (
             vectorized_branch_rows
             | vectorized_simple_rows
@@ -9921,14 +9964,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             | vectorized_balance_rows
         )
         if vectorized_rows.all():
-            return H.to_csr() if sparse else H
+            return _finalize_H_out(H)
         unhandled = np.flatnonzero(~vectorized_rows)
         warnings.warn(
             f"Skipped {int(unhandled.size)} unhandled AC SE Jacobian rows; string fallback is disabled.",
             RuntimeWarning,
             stacklevel=2,
         )
-        return H.to_csr() if sparse else H
+        return _finalize_H_out(H)
 
     def jacobian_sparse(self, x: np.ndarray, measurements: Optional[object] = None):
         """Assemble the WLS measurement Jacobian directly as sparse CSR triplets."""
@@ -11954,10 +11997,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         step_solver_lm = (
                             box_pin_cache.get("solver")
                             if used_box_pin_step
-                            else (aat_solver if normal_operand is not None else normal_solver)
+                            else ((curv_aat_solver if used_sw_curv else aat_solver) if normal_operand is not None else normal_solver)
                         )
                         diag_reg_lm = (
-                            step_solver_lm.unregularized_diagonal()
+                            (
+                                step_solver_lm.damping_metric_diagonal()
+                                if hasattr(step_solver_lm, "damping_metric_diagonal")
+                                else step_solver_lm.unregularized_diagonal()
+                            )
                             if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                             else None
                         )
@@ -12230,7 +12277,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     else ((curv_aat_solver if used_sw_curv else aat_solver) if normal_operand is not None else normal_solver)
                 )
                 diag_reg_lm = (
-                    step_solver_lm.unregularized_diagonal()
+                    (
+                        step_solver_lm.damping_metric_diagonal()
+                        if hasattr(step_solver_lm, "damping_metric_diagonal")
+                        else step_solver_lm.unregularized_diagonal()
+                    )
                     if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                     else None
                 )
@@ -14921,8 +14972,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=w_sec,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
@@ -16034,8 +16085,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=masked_weights,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _skip_terminal_alm=True,
                     _max_iter_cap=28,
                 ),
@@ -16044,6 +16095,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 weights=masked_weights,
                 already_flat_origin=bool(self.flat_start),
                 prefer_flat_zi_on_seed_fail=True,
+                estimator=self,
             )
             if rs_adopted:
                 result = rs_res
@@ -16156,25 +16208,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if ra_ac_ok:
             cur_factor = _extract_ac_factor(result)
             need_slice_finalize = True
-            # 若重纳入全部恢复且已有安全一致残差，仅在无有效基表残差向量时才失效缓存
-            if (
-                result.converged
-                and not removed
-                and result.residual is not None
-                and int(result.residual.size) == n_base
-                and normalized is not None
-                and int(np.asarray(normalized).size) == n_base
-            ):
-                eff_w_ra = masked_weights
-                u_ra = np.sqrt(np.maximum(eff_w_ra, 0.0)) * np.abs(result.residual)
-                if np.all(np.isfinite(u_ra)) and float(np.max(u_ra[active_mask & (~base_is_pseudo)], initial=0.0)) < float(base_threshold):
-                    normalized = u_ra
-                    bad_items = []
-                    full_normalized_valid = True
-                else:
-                    full_normalized_valid = False
-            else:
-                full_normalized_valid = False
+            # 严禁以加权残差下界 sqrt(w)*|r| 冒充精确归一化残差（高杠杆测点放大 1/sqrt(1-h_ii)），统一交终轮精确认证
+            full_normalized_valid = False
         if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)

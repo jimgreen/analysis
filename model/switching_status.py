@@ -96,15 +96,21 @@ def ensure_switching_status_array(rows, columns):
 
 def apply_lf_closed_status_boundaries(ppc, columns, table_keys=("switch", "break")) -> None:
     """Project switching setpoints onto the LF topology and result boundary."""
+    changed = False
     for key in table_keys:
         rows = ensure_switching_status_array(
             ppc.get(key, np.zeros((0, max(columns.values()) + 1), dtype=np.float64)),
             columns,
-        )
+        ).copy()
         if rows.size:
             commanded = rows[:, columns["closed_status_set"]]
+            if not np.array_equal(rows[:, columns["closed_status"]], commanded):
+                changed = True
             rows[:, columns["closed_status"]] = commanded
         ppc[key] = rows
+    if changed:
+        ppc.pop("_topology_preverified", None)
+        ppc.pop("_topology_input", None)
 
 
 def finalize_lf_closed_status_results(rows, columns) -> np.ndarray:

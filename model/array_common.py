@@ -217,7 +217,7 @@ class EFileTableRows:
             if np.any(missing):
                 values[missing] = default
             self._raw_cache[key] = values
-            return values
+            return values.copy()
         try:
             values = np.array(list(map(operator.itemgetter(col_idx), self.rows)), dtype=object)
             missing = (values == "") | (values == None)

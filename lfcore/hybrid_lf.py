@@ -1428,8 +1428,14 @@ class HybridPowerFlowCalc:
 
     def _energy_endpoint_setpoint(self, endpoint) -> float:
         if endpoint.domain in {"ac", "dc"}:
-            column = "pbase" if endpoint.kind == "load" else "p_set"
-            return float(endpoint.table[endpoint.row, endpoint.columns[column]])
+            if endpoint.kind == "load":
+                pbase = float(endpoint.table[endpoint.row, endpoint.columns["pbase"]])
+                pv_cols = [endpoint.columns[k] for k in ("pv0", "pv1", "pv2") if k in endpoint.columns]
+                if pv_cols:
+                    zip_sum = float(sum(float(endpoint.table[endpoint.row, c]) for c in pv_cols))
+                    return pbase * zip_sum
+                return pbase
+            return float(endpoint.table[endpoint.row, endpoint.columns["p_set"]])
         network = self.fluid_calcs[endpoint.domain].network
         if endpoint.kind == "load":
             return float(network.load_flow_set[endpoint.device_pos])
@@ -2416,10 +2422,20 @@ class HybridPowerFlowCalc:
                         # 负荷增加 (+delta_p) 时同节点平衡机需多发 +delta_p；非平衡机发电增加 (+delta_p) 时平衡机少发 -delta_p
                         slack_sign = 1.0 if endpoint.kind == "load" else -1.0
                         if endpoint.domain == "ac":
+                            auto_slack_rows = set()
+                            if self.ac_calc is not None and getattr(self.ac_calc, "ppc_auto_slack_mask", None) is not None:
+                                auto_rows_arr = self.ac_calc.ppc_gen_rows[np.asarray(self.ac_calc.ppc_auto_slack_mask, dtype=bool)]
+                                auto_slack_rows = {int(r) for r in auto_rows_arr.tolist()}
+                            is_slack_ctrl = (
+                                gen_tbl[:, gen_cols["control_type"]].astype(np.int64, copy=False) == AC_CTRL_SLACK
+                            )
+                            if auto_slack_rows:
+                                is_auto_mask = np.isin(np.arange(gen_tbl.shape[0], dtype=np.int64), list(auto_slack_rows))
+                                is_slack_ctrl = is_slack_ctrl | is_auto_mask
                             slack_rows = np.flatnonzero(
                                 (gen_tbl[:, gen_cols["node"]].astype(np.int64, copy=False) == node_id)
                                 & (gen_tbl[:, gen_cols["run_stat"]] == 1)
-                                & (gen_tbl[:, gen_cols["control_type"]].astype(np.int64, copy=False) == AC_CTRL_SLACK)
+                                & is_slack_ctrl
                             )
                         else:
                             slack_rows = np.flatnonzero(
@@ -2427,7 +2443,7 @@ class HybridPowerFlowCalc:
                                 & (gen_tbl[:, gen_cols["run_stat"]] == 1)
                                 & (gen_tbl[:, gen_cols["control_type"]].astype(np.int64, copy=False) == DC_CTRL_V)
                             )
-                        if endpoint.kind == "gen":
+                        if endpoint.kind in {"source", "gen"}:
                             slack_rows = slack_rows[slack_rows != endpoint.row]
                         if slack_rows.size:
                             share = slack_sign * delta_p / float(slack_rows.size)
@@ -2445,24 +2461,60 @@ class HybridPowerFlowCalc:
         result = calc.lf_result
         network = calc.network
         if endpoint.kind == "load":
+            pos_ld = int(endpoint.device_pos)
             if "load_flow" in result.arrays:
-                result.arrays["load_flow"][endpoint.device_pos] = value
-            name = str(network.load_name[endpoint.device_pos])
+                result.arrays["load_flow"][pos_ld] = value
+            new_ld_hp = None
+            if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.load_node_pos[pos_ld]):
+                h_node = float(calc.enthalpy[int(network.load_node_pos[pos_ld])])
+                h_cond = float(network.load_condensate_enthalpy[pos_ld])
+                new_ld_hp = float(value * (h_node - h_cond))
+            elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
+                ts_ld = float(calc.supply_temperature[int(network.load_supply_node_pos[pos_ld])])
+                tr_ld = float(calc.return_temperature[int(network.load_return_node_pos[pos_ld])])
+                new_ld_hp = float(value * float(network.medium.heat_capacity) * (ts_ld - tr_ld))
+            if new_ld_hp is not None and "load_heat_power" in result.arrays:
+                result.arrays["load_heat_power"][pos_ld] = new_ld_hp
+            name = str(network.load_name[pos_ld])
             if name in result.loads:
                 result.loads[name].flow = value
+                if new_ld_hp is not None:
+                    result.loads[name].heat_power = new_ld_hp
             return
 
-        calc.source_flow[endpoint.device_pos] = value
+        pos_src = int(endpoint.device_pos)
+        calc.source_flow[pos_src] = value
         if "source_flow" in result.arrays:
-            result.arrays["source_flow"][endpoint.device_pos] = value
-        if endpoint.kind == "storage" and "storage_flow" in result.arrays:
-            storage_rows = np.flatnonzero(network.storage_source_pos == endpoint.device_pos)
-            if storage_rows.size:
-                result.arrays["storage_flow"][int(storage_rows[0])] = value
+            result.arrays["source_flow"][pos_src] = value
+        storage_rows = (
+            np.flatnonzero(network.storage_source_pos == pos_src)
+            if endpoint.kind == "storage"
+            else np.empty(0, dtype=np.int64)
+        )
+        if endpoint.kind == "storage" and "storage_flow" in result.arrays and storage_rows.size:
+            result.arrays["storage_flow"][int(storage_rows[0])] = value
+        new_src_hp = None
+        if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[pos_src]):
+            feedwater = float(network.medium.feedwater_enthalpy)
+            h_src = float(network.source_enthalpy_set[pos_src]) if value >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[pos_src])])
+            new_src_hp = float(value * (h_src - feedwater))
+        elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
+            ts_src = float(calc.supply_temperature[int(network.source_supply_node_pos[pos_src])])
+            tr_src = float(calc.return_temperature[int(network.source_return_node_pos[pos_src])])
+            if value < -1.0e-10 and calc._reverse_source_returns_to_return_circuit(pos_src):
+                tr_src = float(network.source_return_temperature_set[pos_src])
+            new_src_hp = float(value * float(network.medium.heat_capacity) * (ts_src - tr_src))
+        if new_src_hp is not None:
+            if "source_heat_power" in result.arrays:
+                result.arrays["source_heat_power"][pos_src] = new_src_hp
+            if endpoint.kind == "storage" and "storage_heat_power" in result.arrays and storage_rows.size:
+                result.arrays["storage_heat_power"][int(storage_rows[0])] = new_src_hp
         collection = result.storages if endpoint.kind == "storage" else result.sources
-        name = str(network.source_name[endpoint.device_pos])
+        name = str(network.source_name[pos_src])
         if name in collection:
             collection[name].flow = value
+            if new_src_hp is not None:
+                collection[name].heat_power = new_src_hp
 
     def _apply_final_coupling_endpoint_controls(self, ac_result, dc_result) -> None:
         for plan in self.energy_coupling_plans:
@@ -4279,6 +4331,13 @@ class HybridPowerFlowCalc:
             and self.ac_calc is None
             and self.dc_calc is None
         ):
+            if self.fluid_calcs:
+                self.converged = True
+                self.iterations = 0
+                self.normF = 0.0
+                self.failure_reason = ""
+                self._write_back()
+                return 0
             return self._finish_empty_system()
         return self._run_newton_raphson()
 
@@ -4342,15 +4401,18 @@ class HybridPowerFlowCalc:
             return None, ""
         if domain not in {"ac", "dc"}:
             return None, ""
-        ppc = self._ac_ppc if domain == "ac" else self._dc_ppc
-        if not isinstance(ppc, dict):
-            return None, ""
         if domain == "ac":
             table_key = "load" if device_type == "ACLoad" else "gen"
             columns = AC_LOAD_COLS if table_key == "load" else AC_GEN_COLS
+            sub_res = getattr(self.ac_calc, "result", None) if self.ac_calc is not None else None
+            ppc = sub_res if (isinstance(sub_res, dict) and table_key in sub_res) else self._ac_ppc
         else:
             table_key = "load" if device_type == "DCLoad" else "gen"
             columns = DC_LOAD_COLS if table_key == "load" else DC_GEN_COLS
+            sub_res = getattr(self.dc_calc, "result", None) if self.dc_calc is not None else None
+            ppc = sub_res if (isinstance(sub_res, dict) and table_key in sub_res) else self._dc_ppc
+        if not isinstance(ppc, dict):
+            return None, ""
         table = np.asarray(ppc.get(table_key, ()), dtype=np.float64)
         if table.ndim != 2 or table.size == 0:
             return None, ""
@@ -4760,6 +4822,8 @@ class HybridPowerFlowCalc:
                 return
             j_sq = np.asarray(J_mat.power(2).sum(axis=1)).ravel()
             cached_row_inv_scale = 1.0 / np.maximum(np.sqrt(np.maximum(j_sq, 0.0)), 1.0)
+            self._last_row_inv_scale = cached_row_inv_scale
+            self._last_kw_to_pu_scale = kw_to_pu_scale
             if fluid_hyd_mask is not None and J_mat.shape[1] == x_vec.size:
                 x_mag = np.maximum(np.abs(x_vec), 1.0)
                 cond_r = np.asarray(np.abs(J_mat) @ x_mag, dtype=np.float64).ravel()
@@ -4801,6 +4865,12 @@ class HybridPowerFlowCalc:
                         return False
             eq_inf = float(np.linalg.norm(vec * row_inv_sc, np.inf))
             return bool(np.isfinite(eq_inf) and eq_inf < self.tol)
+
+        def _has_dcdc_loss_infeasible() -> bool:
+            if self.dc_calc is None:
+                return False
+            inf_m = getattr(self.dc_calc, "last_dcdc_loss_infeasible_mask", None)
+            return bool(inf_m is not None and np.any(inf_m))
 
         for it in range(self.max_iter):
             if it == 0:
@@ -4845,6 +4915,13 @@ class HybridPowerFlowCalc:
                 )
 
             if _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor):
+                if _has_dcdc_loss_infeasible():
+                    sync_sub_norms(F)
+                    self.converged = False
+                    self.x = x
+                    self.failure_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
+                    self._write_back()
+                    return -1
                 sync_sub_norms(F)
                 if self.verbose:
                     print(f"收敛于第 {it + 1} 次迭代")
@@ -5115,6 +5192,13 @@ class HybridPowerFlowCalc:
                     (np.isfinite(self.normF) and self.normF < self.tol)
                     or (self.fluid_calcs and _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor))
                 ):
+                    if _has_dcdc_loss_infeasible():
+                        sync_sub_norms(F)
+                        self.converged = False
+                        self.x = x
+                        self.failure_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
+                        self._write_back()
+                        return -1
                     sync_sub_norms(F)
                     self.converged = True
                     self.x = x
@@ -5209,6 +5293,15 @@ class HybridPowerFlowCalc:
                 tag="hybrid_lf",
             )
             if lm_ok:
+                _eval_res(lm_x)
+                dc_inf_m = getattr(self.dc_calc, "last_dcdc_loss_infeasible_mask", None) if self.dc_calc is not None else None
+                if dc_inf_m is not None and bool(np.any(dc_inf_m)):
+                    self.converged = False
+                    self.x = lm_x
+                    self.normF = float(lm_norm)
+                    self.iterations = int(self.iterations + lm_iters)
+                    self.failure_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
+                    continue
                 self.converged = True
                 self.x = lm_x
                 self.normF = float(lm_norm)
@@ -5499,6 +5592,8 @@ class HybridPowerFlowCalc:
             except (RuntimeError, ValueError, ArithmeticError):
                 pass
         fp_fl_wb = getattr(self, "_last_row_fp_floor", None)
+        row_inv_wb = getattr(self, "_last_row_inv_scale", None)
+        kw_to_pu_wb = float(getattr(self, "_last_kw_to_pu_scale", 1.0 / (max(float(getattr(self, "base_mva", 100.0)), 1.0) * 1000.0)))
         for name, calc in self.fluid_calcs.items():
             state = x[self.fluid_state_slices[name]]
             eq_sl_wb = self.fluid_eq_slices[name]
@@ -5515,9 +5610,21 @@ class HybridPowerFlowCalc:
                 th_f_sub = fluid_f[n_hyd_sub:]
                 th_norm_sub = float(np.linalg.norm(th_f_sub, np.inf))
                 th_fp_ok = th_norm_sub < self.tol
-                if (not th_fp_ok) and fp_fl_wb is not None and fp_fl_wb.size == global_f.size:
-                    th_allow_wb = np.maximum(float(self.tol), fp_fl_wb[eq_sl_wb][n_hyd_sub:])
-                    th_fp_ok = bool(np.all(np.abs(th_f_sub) <= th_allow_wb))
+                if not th_fp_ok:
+                    # 与主循环 _is_physically_converged 同源：kW 残差折合标幺 < tol、绝对残差 <= max(100*tol, 1e-3) 且行均衡残差 < tol
+                    if (
+                        np.isfinite(th_norm_sub)
+                        and th_norm_sub * kw_to_pu_wb < float(self.tol)
+                        and th_norm_sub <= max(float(self.tol) * 100.0, 1.0e-3)
+                    ):
+                        if row_inv_wb is not None and row_inv_wb.size == global_f.size:
+                            th_eq_inf = float(np.linalg.norm(th_f_sub * row_inv_wb[eq_sl_wb][n_hyd_sub:], np.inf))
+                            th_fp_ok = bool(np.isfinite(th_eq_inf) and th_eq_inf < float(self.tol))
+                        else:
+                            th_fp_ok = True
+                    elif fp_fl_wb is not None and fp_fl_wb.size == global_f.size:
+                        th_allow_wb = np.maximum(float(self.tol), fp_fl_wb[eq_sl_wb][n_hyd_sub:])
+                        th_fp_ok = bool(np.all(np.abs(th_f_sub) <= th_allow_wb))
             sub_conv = bool(
                 self.converged
                 and (

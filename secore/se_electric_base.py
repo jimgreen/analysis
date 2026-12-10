@@ -1161,11 +1161,16 @@ class BaseElectricStateEstimator:
             & np.isfinite(v_arr)
         )
         # 排除已被预过滤拦截的物理异常/超限/非有限/死岛行，禁止将其当作健康历史量测拉回补秩
-        pf_reasons = getattr(self, "_prefilter_reasons", None)
-        if pf_reasons is not None and len(pf_reasons) == v_arr.size:
+        pf_reasons = getattr(table, "prefilter_reason", None)
+        if pf_reasons is None or len(pf_reasons) != v_arr.size:
+            pf_reasons = getattr(self, "_prefilter_reasons", None)
+        if pf_reasons is not None and len(pf_reasons) > 0:
             pf_arr = np.asarray(pf_reasons, dtype=object)
-            has_pf_reason = (pf_arr != None) & (pf_arr != "")  # noqa: E711
-            invalid_mask &= ~has_pf_reason
+            n_pf = min(int(pf_arr.size), int(v_arr.size))
+            if n_pf > 0:
+                pf_sub = pf_arr[:n_pf]
+                has_pf_reason = (pf_sub != None) & (pf_sub != "")  # noqa: E711
+                invalid_mask[:n_pf] &= ~has_pf_reason
         invalid_rows = np.flatnonzero(invalid_mask)
         if invalid_rows.size == 0:
             return _empty_view()
@@ -1204,10 +1209,14 @@ class BaseElectricStateEstimator:
         scale_rows = scale[candidate_mask][keep]
         raw_vals = np.asarray(table.value, dtype=np.float64)[rows]
         norm_row_mask = getattr(table, "_normalized_row_mask", None)
-        if bool(getattr(table, "normalized", False)):
+        if bool(getattr(table, "normalized", False) or getattr(self.measurements, "normalized", False)):
             values = raw_vals.copy()
-        elif norm_row_mask is not None and len(norm_row_mask) == v_arr.size:
-            already_norm = np.asarray(norm_row_mask, dtype=bool)[rows]
+        elif norm_row_mask is not None and len(norm_row_mask) > 0:
+            nm_arr = np.asarray(norm_row_mask, dtype=bool)
+            already_norm = np.zeros(rows.size, dtype=bool)
+            in_nm = rows < int(nm_arr.size)
+            if np.any(in_nm):
+                already_norm[in_nm] = nm_arr[rows[in_nm]]
             scaled_vals = np.divide(
                 raw_vals,
                 scale_rows,

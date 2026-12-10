@@ -72,6 +72,7 @@ from model.meas_type import (
 from model.meas_model import (
     BadDataItem,
     EstimateResult,
+    MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
     MEAS_STATUS_PSEUDO,
     MEAS_STATUS_REMOVED,
@@ -3368,10 +3369,19 @@ class MultiEnergyEstimatorMixin:
         def _me_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
             """约束感知分域一致阻尼度量：
             1) 有真实量测或伪量测支撑的列（d_m > 1e-6）严格保留其真实量测曲率 d_m，绝不被硬约束罚权放大锁喉，也不抬升伪量测；
-            2) 完全无量测覆盖的纯硬约束盲区列（d_m <= 1e-6 且活跃）按同物理子块受测列的中位量测曲率施加统一标幺信赖域底线，
-               彻底杜绝 50% 盲区近奇异节点/管道因阻尼塌缩至 1e-5 级而引发的十万级步长核爆与零注入撕裂。
+            2) 完全无量测覆盖的纯硬约束盲区列（d_m <= 1e-6 且活跃）按同物理子块受测列的中位量测曲率施加统一标幺信赖域底线
+               （若整块纯盲则优先参考所属流体子域势能块的中位量测曲率），彻底杜绝盲区近奇异节点/管道因阻尼塌缩或硬罚权锁喉。
             """
             out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
+            fluid_pot_ref: Dict[str, Optional[float]] = {}
+            for _fk_pr, _fest_pr in self.fluid_estimators.items():
+                _sl_pr = self.fluid_state_slices.get(_fk_pr)
+                _np_pr = int(getattr(_fest_pr, "n_potential", 0))
+                if _sl_pr is None or _np_pr <= 0:
+                    continue
+                _dm_p = d_m_in[int(_sl_pr.start) : min(n_me_state, int(_sl_pr.start) + _np_pr)]
+                _pos_p = _dm_p > 1.0e-6
+                fluid_pot_ref[_fk_pr] = float(np.median(_dm_p[_pos_p])) if bool(np.any(_pos_p)) else None
             for _sl_b in me_damp_blocks:
                 _dm_s = d_m_in[_sl_b]
                 _dg_s = diag_full_in[_sl_b]
@@ -3385,7 +3395,16 @@ class MultiEnergyEstimatorMixin:
                     _d_flr = 0.25 * float(np.median(_dm_s[_pos]))
                     out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
                 else:
-                    out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
+                    _ref_p_b: Optional[float] = None
+                    _b_st = int(_sl_b.start or 0)
+                    for _fk_pr, _sl_pr in self.fluid_state_slices.items():
+                        if int(_sl_pr.start) <= _b_st < int(_sl_pr.stop):
+                            _ref_p_b = fluid_pot_ref.get(_fk_pr)
+                            break
+                    if _ref_p_b is not None:
+                        out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], 0.25 * _ref_p_b), out_d[_sl_b])
+                    else:
+                        out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
             return _me_passive_flow_damp_floor(out_d, d_m_in)
 
         def _me_passive_flow_damp_floor(d_in: np.ndarray, d_m_ref: Optional[np.ndarray] = None) -> np.ndarray:
@@ -3779,19 +3798,46 @@ class MultiEnergyEstimatorMixin:
                         rhs_vec[dead_th_mask] = 0.0
                         if bool(np.any(wth)):
                             rhs_vec[wth] *= sh_w
-                    # 仅对核心物理状态检查无阻尼爆冲，屏蔽已被黎曼流形精确回拉接管的零流无源管段切空间奇异列，
-                    # 消除零流管段 dx_q=1e5~1e10 静默将全网永久打入 damping=1e-3 蜗牛陷阱的 BUG
-                    _has_pf_m = bool(np.any(me_pf_col_mask))
-                    _chk_m = ~me_pf_col_mask if _has_pf_m else slice(None)
-                    if dx_pu.size and _has_pf_m and np.all(np.isfinite(dx_pu[_chk_m])):
-                        _pf_cap_pu = np.maximum(10.0, 2.0 * me_flow_step_floor[me_pf_col_mask] / np.maximum(me_state_scales[me_pf_col_mask], 1.0e-12))
-                        if not np.all(np.isfinite(dx_pu[me_pf_col_mask])) or bool(np.any(np.abs(dx_pu[me_pf_col_mask]) > _pf_cap_pu)):
-                            dx_pu = dx_pu.copy()
-                            dx_pu[me_pf_col_mask] = np.clip(
-                                np.where(np.isfinite(dx_pu[me_pf_col_mask]), dx_pu[me_pf_col_mask], 0.0),
-                                -_pf_cap_pu,
-                                _pf_cap_pu,
+                    # 仅对确已由本构恢复 (_restore_pipe_law) 覆写接管的无源管段或零列退化管段放宽检查；
+                    # 严禁将环状微流未恢复管段的奇异爆冲暴力 clip 成 ±24 kg/s 虚假环流，此类爆冲必须进入微阻尼重算安全方向
+                    _deg_pf_mask = np.zeros(n_me_state, dtype=bool)
+                    if _deg_pf_cols.size > 0:
+                        _deg_pf_mask[_deg_pf_cols] = True
+                    _restored_pf_mask = np.zeros(n_me_state, dtype=bool)
+                    if bool(np.any(me_pf_col_mask)):
+                        for _fk_rm, _fest_rm in self.fluid_estimators.items():
+                            _sl_rm = self.fluid_state_slices.get(_fk_rm)
+                            if _sl_rm is None or not _fest_rm._mixed_active():
+                                continue
+                            _c0_rm = int(_sl_rm.start + _fest_rm.base_passive_flow)
+                            _c1_rm = int(_sl_rm.start + _fest_rm.base_supply_temperature)
+                            if _c1_rm <= n_me_state and _c1_rm > _c0_rm:
+                                _q_cl_rm, _d_cl_rm = _fest_rm._classic_passive_flow_and_deriv(
+                                    x[int(_sl_rm.start) : int(_sl_rm.start) + int(_fest_rm.n_potential)]
+                                )
+                                _rm_vec = _fest_rm._pipe_law_restore_mask(_q_cl_rm, _d_cl_rm)
+                                if _rm_vec.size == (_c1_rm - _c0_rm):
+                                    _restored_pf_mask[_c0_rm:_c1_rm] = _rm_vec
+                    _skip_pf_chk = _deg_pf_mask | _restored_pf_mask
+                    _has_skip_pf = bool(np.any(_skip_pf_chk))
+                    _chk_m = ~_skip_pf_chk if _has_skip_pf else slice(None)
+                    if dx_pu.size and _has_skip_pf and np.all(np.isfinite(dx_pu[_chk_m])):
+                        if bool(np.any(_deg_pf_mask)):
+                            if not np.all(np.isfinite(dx_pu[_deg_pf_mask])) or bool(np.any(np.abs(dx_pu[_deg_pf_mask]) > 10.0)):
+                                dx_pu = dx_pu.copy()
+                                dx_pu[_deg_pf_mask] = 0.0
+                        if bool(np.any(_restored_pf_mask)):
+                            _pf_cap_pu = np.maximum(
+                                10.0,
+                                2.0 * me_flow_step_floor[_restored_pf_mask] / np.maximum(me_state_scales[_restored_pf_mask], 1.0e-12),
                             )
+                            if not np.all(np.isfinite(dx_pu[_restored_pf_mask])) or bool(np.any(np.abs(dx_pu[_restored_pf_mask]) > _pf_cap_pu)):
+                                dx_pu = dx_pu.copy()
+                                dx_pu[_restored_pf_mask] = np.clip(
+                                    np.where(np.isfinite(dx_pu[_restored_pf_mask]), dx_pu[_restored_pf_mask], 0.0),
+                                    -_pf_cap_pu,
+                                    _pf_cap_pu,
+                                )
                     _dyn_den = np.maximum(1.0, _me_pot_dyn_ratio(x))
                     _core_blowup = bool(
                         dx_pu.size
@@ -4113,8 +4159,15 @@ class MultiEnergyEstimatorMixin:
             tbal_w = weight[me_tbal_row_mask]
             if tbal_r.size == 0 or not np.all(np.isfinite(tbal_r)):
                 return False
-            tbal_u_max = float(np.max(np.sqrt(np.maximum(tbal_w, 0.0)) * np.abs(tbal_r)))
-            if tbal_u_max <= 2.0:
+            tbal_u = np.sqrt(np.maximum(tbal_w, 0.0)) * np.abs(tbal_r)
+            tbal_u_max = float(np.max(tbal_u))
+            has_steam_fl = "steam" in (self.fluid_estimators or {})
+            if (not has_steam_fl) and tbal_u.size >= 20:
+                # 不可压缩大型热网水力独立于温度场：仅在热混合出现大面积系统性流向失配 (P90 > 3.0) 时释放单向因果，
+                # 避免被个别测点高斯尾部噪声或未剔除温度粗差触发，将温度误差反向倒灌进已收敛的水力流场引发振荡
+                if float(np.percentile(tbal_u, 90.0)) <= 3.0:
+                    return False
+            elif tbal_u_max <= 2.0:
                 return False
             tbal_causal_active = False
             force_lm_damping = 0.0
@@ -4440,7 +4493,7 @@ class MultiEnergyEstimatorMixin:
                 if _release_tbal_causal_if_inconsistent(iteration):
                     continue
                 converged = True
-                evaluated_at_final_x = True
+                evaluated_at_final_x = not used_me_frozen_step
                 if verbose:
                     _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
                 break
@@ -4457,7 +4510,7 @@ class MultiEnergyEstimatorMixin:
                 if _release_tbal_causal_if_inconsistent(iteration):
                     continue
                 converged = True
-                evaluated_at_final_x = True
+                evaluated_at_final_x = not used_me_frozen_step
                 if verbose:
                     _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
                 break
@@ -4478,7 +4531,7 @@ class MultiEnergyEstimatorMixin:
                 if _release_tbal_causal_if_inconsistent(iteration):
                     continue
                 converged = True
-                evaluated_at_final_x = True
+                evaluated_at_final_x = not used_me_frozen_step
                 if verbose:
                     _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
                 break
@@ -4650,8 +4703,9 @@ class MultiEnergyEstimatorMixin:
                                     _rfn = getattr(_fest_r, "_retract_all_pipe_flows_exact", None)
                                     if _sl_r is not None and _rfn is not None and _fest_r._mixed_active():
                                         _sub_r = out_v[_sl_r].copy()
-                                        _rfn(_sub_r)
-                                        out_v[_sl_r] = _sub_r
+                                        _bfn_r = getattr(_fest_r, "state_bounds", None)
+                                        _lo_r, _hi_r = _bfn_r() if callable(_bfn_r) else (None, None)
+                                        out_v[_sl_r] = _rfn(_sub_r, state_lo=_lo_r, state_hi=_hi_r)
                                 return self._apply_multi_energy_state_bounds(out_v, ref_x=x)
 
                             # 先算普通步在首试探点目标，再与 P-LBFGS 步择优（不抢占常规快收步，只在显著更优时采用）
@@ -5192,6 +5246,11 @@ class MultiEnergyEstimatorMixin:
                         backtrack_streak = 0
             prev_scaled_correction = scaled_correction
             prev_step_damping = float(step_damping)
+            for _fk_up, _fest_up in self.fluid_estimators.items():
+                if _fest_up._mixed_active():
+                    _fsl_up = self.fluid_state_slices.get(_fk_up)
+                    if _fsl_up is not None:
+                        _fest_up._update_pipe_law_restore_mask(x[_fsl_up])
             if used_me_frozen_step:
                 me_frozen_steps += 1
                 me_last_factor_x_disp += actual_scaled_dx
@@ -5707,7 +5766,7 @@ class MultiEnergyEstimatorMixin:
                     if f_len_d > 0 and f_rows_d.size == int(f_ms_d.stop - f_ms_d.start):
                         snap_d = fest_d.snapshot_runtime_state()
                         try:
-                            f_res_d = fest_d.estimate(_max_iter_cap=60, _skip_terminal_alm=True)
+                            f_res_d = fest_d.estimate(_max_iter_cap=60, _skip_terminal_alm=True, _write_back=False)
                         finally:
                             fest_d.restore_runtime_state(snap_d)
                         if (
@@ -6049,6 +6108,11 @@ class MultiEnergyEstimatorMixin:
         saved_fluid_iters = {
             fk_p: getattr(fest_p, "_cur_solve_iter", 99)
             for fk_p, fest_p in self.fluid_estimators.items()
+        }
+        saved_fluid_snaps = {
+            fk_p: fest_p.snapshot_runtime_state()
+            for fk_p, fest_p in self.fluid_estimators.items()
+            if fest_p._mixed_active()
         }
         for fk_p, fest_p in self.fluid_estimators.items():
             fest_p._cur_solve_iter = 99
@@ -6427,6 +6491,11 @@ class MultiEnergyEstimatorMixin:
                             x_p, ze_p, r_p, did_p = x_cpl_p, ze_cpl_p, r_cpl_p, True
                             final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
         res._alm_skipped = False
+        if not did_p:
+            for fk_rs, snap_rs in saved_fluid_snaps.items():
+                fest_rs = self.fluid_estimators.get(fk_rs)
+                if fest_rs is not None:
+                    fest_rs.restore_runtime_state(snap_rs)
         if did_p:
             mask_changed_me = False
             for fk_fp, fest_fp in self.fluid_estimators.items():
@@ -6436,6 +6505,7 @@ class MultiEnergyEstimatorMixin:
                         mask_changed_me = True
             if mask_changed_me:
                 ze_p, r_p = _eval_fn(x_p)
+                final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12))) if eq_rows.size else 0.0
             res.x = x_p
             res.z_est = ze_p
             res.residual = r_p
@@ -6644,7 +6714,8 @@ class MultiEnergyEstimatorMixin:
                             if np.any(f_pin_k):
                                 rhs_pu_m[sl_k][f_pin_k] = 0.0
                 kkt_me_sc = float(np.max(np.abs(rhs_pu_m) / np.maximum(diag_pu_m, 1.0))) if rhs_pu_m.size else 0.0
-                if kkt_me_sc <= max(5.0e-4, 500.0 * float(self.tol)):
+                obs_me_kkt = getattr(res, "observability", None)
+                if kkt_me_sc <= max(5.0e-4, 500.0 * float(self.tol)) and (obs_me_kkt is None or bool(obs_me_kkt.observable)):
                     res.converged = True
                     res.max_correction = min(float(res.max_correction), kkt_me_sc)
                     self.multi_energy_estimate_result = res
@@ -8312,7 +8383,7 @@ class MultiEnergyEstimatorMixin:
                     if (isinstance(me_grp_pair_cur, tuple) and len(me_grp_pair_cur) == 2 and me_grp_pair_cur[0] == id(result))
                     else None
                 )
-                _me_bounded_pot_groups = {11, 23, 33, 36, 43, 53, 54, 63}
+                _me_bounded_pot_groups = {11, 13, 23, 33, 36, 43, 53, 54, 63}
                 cand_locals: List[int] = []
                 for item in bad_items:
                     lpos = int(item.row_pos)
@@ -8871,6 +8942,7 @@ class MultiEnergyEstimatorMixin:
                         or (len(cand_locals) <= len(trial_locals))
                     )
                     if need_me_flat:
+                        snap_me_flat = _snapshot_me_fluid_states()
                         flat_res = self._estimate_multi_energy(
                             x0=None,
                             measurement_rows=trial_rows,
@@ -8887,6 +8959,8 @@ class MultiEnergyEstimatorMixin:
                             and (not np.isfinite(trial_res.objective) or flat_res.objective < trial_res.objective)
                         ):
                             trial_res = flat_res
+                        else:
+                            _restore_me_fluid_states(snap_me_flat)
                     trial_me_capped = bool(getattr(trial_res, "_iter_capped", False))
                     ref_me_obj = (
                         max(float(result.objective), float(getattr(result, "_wls_init_obj", result.objective)))
@@ -9077,6 +9151,7 @@ class MultiEnergyEstimatorMixin:
                         if sec_warm_me.converged:
                             alm_me_res = sec_warm_me
                 if not alm_me_res.converged:
+                    snap_me_fin_flat = _snapshot_fluid_masks()
                     flat_me_fin = self._estimate_multi_energy(
                         x0=None,
                         measurement_rows=rows,
@@ -9093,6 +9168,8 @@ class MultiEnergyEstimatorMixin:
                         and (not np.isfinite(alm_me_res.objective) or flat_me_fin.objective < alm_me_res.objective)
                     ):
                         alm_me_res = flat_me_fin
+                    else:
+                        _restore_fluid_masks(snap_me_fin_flat)
                     if not alm_me_res.converged:
                         sec_flat_me = _try_me_secant_safe(alm_me_res)
                         if sec_flat_me.converged:
@@ -9106,6 +9183,7 @@ class MultiEnergyEstimatorMixin:
                     warm_hub_x0 = _sanitize_me_warm_start(alm_me_res.x)[0] if alm_me_res.x is not None else None
                     hub_seeds_me = [warm_hub_x0, None] if warm_hub_x0 is not None else [None]
                     for hub_seed_idx, x0_hub_me in enumerate(hub_seeds_me):
+                        snap_me_hub = _snapshot_fluid_masks()
                         hub_is_warm_with_fallback = bool(hub_seed_idx == 0 and len(hub_seeds_me) > 1)
                         hub_me_fin = self._estimate_multi_energy(
                             x0=x0_hub_me,
@@ -9133,6 +9211,7 @@ class MultiEnergyEstimatorMixin:
                             self._last_factor_snapshot = None
                             alm_me_res = hub_me_fin
                             break
+                        _restore_fluid_masks(snap_me_hub)
                 if not alm_me_res.converged:
                     # Huber IRLS (k=4.5) 仍未收敛时，以当前最优解执行无截断割线凸化 (c_mult=1.8) 终极精算收口
                     sec_fin_ub = _try_me_secant_safe(alm_me_res, final_unbounded=True)

@@ -27,7 +27,7 @@ def _positive_float(obj, attr: str, block_name: str) -> float:
             f"E file <{block_name}> must define p_base, u_unit, p_unit, and i_unit"
         )
     value = float(getattr(obj, attr))
-    if value <= 0.0:
+    if (not math.isfinite(value)) or value <= 0.0:
         raise RuntimeError(f"Invalid {attr} in <{block_name}>: {value}")
     return value
 
@@ -171,7 +171,7 @@ def _scale_voltage_attr(obj, attr: str, node, settings: UnitSettings) -> None:
 
 def _angle_deg_to_rad(obj, attr: str) -> None:
     value = getattr(obj, attr, None)
-    if value is None:
+    if value is None or value == "" or value == "-":
         return
     setattr(obj, attr, math.radians(float(value)))
 
@@ -211,10 +211,13 @@ def normalize_model_named_units(model) -> float:
     ac_branches = getattr(model, "ACBranch", [])
     if _any_attr_value(
         ac_branches,
-        ("i_p", "i_q", "j_p", "j_q", "i_c", "j_c", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity", "i_min", "i_max", "rated_current"),
+        ("i_p", "i_q", "j_p", "j_q", "i_c", "j_c", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity", "i_min", "i_max", "rated_current", "v_min", "v_max", "vmin", "vmax"),
     ):
         for br in ac_branches:
             _scale_power_attrs_in_dict(br, ("i_p", "i_q", "j_p", "j_q", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity"), p_base)
+            i_node_br = ac_nodes.get(br.i_node)
+            for v_attr in ("v_min", "v_max", "vmin", "vmax"):
+                _scale_voltage_attr(br, v_attr, i_node_br, settings)
             i_scale_base = ac_current_scales.get(br.i_node)
             if i_scale_base is not None:
                 _scale_attr_in_dict(br, "i_c", i_scale_base)
@@ -230,6 +233,9 @@ def normalize_model_named_units(model) -> float:
         if not hasattr(tr, "bt") and hasattr(tr, "b"):
             tr.bt = float(tr.b) / 2.0
         _scale_power_attrs_in_dict(tr, ("i_p", "i_q", "j_p", "j_q", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity"), p_base)
+        i_node_tr = ac_nodes.get(tr.i_node)
+        for v_attr in ("v_min", "v_max", "vmin", "vmax"):
+            _scale_voltage_attr(tr, v_attr, i_node_tr, settings)
         i_scale_base = ac_current_scales.get(tr.i_node)
         if i_scale_base is not None:
             _scale_attr_in_dict(tr, "i_c", i_scale_base)
@@ -248,6 +254,9 @@ def normalize_model_named_units(model) -> float:
             ("i_p", "i_q", "j_p", "j_q", "k_p", "k_q", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity"),
             p_base,
         )
+        i_node_3w = ac_nodes.get(getattr(tr, "i_node", None))
+        for v_attr in ("v_min", "v_max", "vmin", "vmax"):
+            _scale_voltage_attr(tr, v_attr, i_node_3w, settings)
         i_scale_base = ac_current_scales.get(getattr(tr, "i_node", None))
         if i_scale_base is not None:
             for i_attr in ("i_min", "i_max", "rated_current"):
@@ -301,12 +310,20 @@ def normalize_model_named_units(model) -> float:
         *getattr(model, "ACSwitch", []),
         *getattr(model, "ACBreak", []),
     ]
-    if _any_attr_value(ac_zero_switches, ("p", "q", "current")):
+    if _any_attr_value(
+        ac_zero_switches,
+        ("p", "q", "current", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity", "i_min", "i_max", "rated_current", "v_min", "v_max", "vmin", "vmax"),
+    ):
         for dev in ac_zero_switches:
-            _scale_power_attrs_in_dict(dev, ("p", "q"), p_base)
+            _scale_power_attrs_in_dict(dev, ("p", "q", "p_min", "p_max", "q_min", "q_max", "s_max", "rate_a", "rated_capacity"), p_base)
+            i_node_sw = ac_nodes.get(dev.i_node)
+            for v_attr in ("v_min", "v_max", "vmin", "vmax"):
+                _scale_voltage_attr(dev, v_attr, i_node_sw, settings)
             scale_base = ac_current_scales.get(dev.i_node)
             if scale_base is not None:
                 _scale_attr_in_dict(dev, "current", scale_base)
+                for i_attr in ("i_min", "i_max", "rated_current"):
+                    _scale_attr_in_dict(dev, i_attr, scale_base)
 
     for node in dc_nodes.values():
         _scale_attr_in_dict(node, "vbase", u_scale)
@@ -319,9 +336,12 @@ def normalize_model_named_units(model) -> float:
     }
 
     dc_branches = getattr(model, "DCBranch", [])
-    if _any_attr_value(dc_branches, ("i_p", "j_p", "current", "p_min", "p_max", "s_max", "rated_capacity", "i_min", "i_max", "rated_current")):
+    if _any_attr_value(dc_branches, ("i_p", "j_p", "current", "p_min", "p_max", "s_max", "rate_a", "rated_capacity", "i_min", "i_max", "rated_current", "v_min", "v_max", "vmin", "vmax")):
         for br in dc_branches:
-            _scale_power_attrs_in_dict(br, ("i_p", "j_p", "p_min", "p_max", "s_max", "rated_capacity"), p_base)
+            _scale_power_attrs_in_dict(br, ("i_p", "j_p", "p_min", "p_max", "s_max", "rate_a", "rated_capacity"), p_base)
+            i_node_dc = dc_nodes.get(br.i_node)
+            for v_attr in ("v_min", "v_max", "vmin", "vmax"):
+                _scale_voltage_attr(br, v_attr, i_node_dc, settings)
             scale_base = dc_current_scales.get(br.i_node)
             if scale_base is not None:
                 _scale_attr_in_dict(br, "current", scale_base)
@@ -359,9 +379,12 @@ def normalize_model_named_units(model) -> float:
         *getattr(model, "DCSwitch", []),
         *getattr(model, "DCBreak", []),
     ]
-    if _any_attr_value(dc_zero_switches, ("p", "current", "p_min", "p_max", "i_min", "i_max", "rated_current")):
+    if _any_attr_value(dc_zero_switches, ("p", "current", "p_min", "p_max", "s_max", "rate_a", "rated_capacity", "i_min", "i_max", "rated_current", "v_min", "v_max", "vmin", "vmax")):
         for dev in dc_zero_switches:
-            _scale_power_attrs_in_dict(dev, ("p", "p_min", "p_max"), p_base)
+            _scale_power_attrs_in_dict(dev, ("p", "p_min", "p_max", "s_max", "rate_a", "rated_capacity"), p_base)
+            i_node_dsw = dc_nodes.get(dev.i_node)
+            for v_attr in ("v_min", "v_max", "vmin", "vmax"):
+                _scale_voltage_attr(dev, v_attr, i_node_dsw, settings)
             scale_base = dc_current_scales.get(dev.i_node)
             if scale_base is not None:
                 _scale_attr_in_dict(dev, "current", scale_base)

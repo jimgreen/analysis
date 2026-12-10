@@ -560,13 +560,13 @@ def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters
         ),
         prefilter_heat_max=heat_max,
         enable_cross_measurement_prefilter=_to_bool(
-            values.get("enable_cross_measurement_prefilter", "true")
+            values.get("enable_cross_measurement_prefilter", "false")
         ),
-        prefilter_voltage_conflict_pu=_parse_opt_float("prefilter_voltage_conflict_pu", 0.20),
-        prefilter_dc_pvi_rel_tol=_parse_opt_float("prefilter_dc_pvi_rel_tol", 0.25),
-        prefilter_dc_pvi_abs_tol=_parse_opt_float("prefilter_dc_pvi_abs_tol", 0.05),
-        prefilter_heat_ts_tr_margin=_parse_opt_float("prefilter_heat_ts_tr_margin", 2.0),
-        prefilter_coupling_conflict_ratio=_parse_opt_float("prefilter_coupling_conflict_ratio", 3.0),
+        prefilter_voltage_conflict_pu=_parse_opt_float("prefilter_voltage_conflict_pu", 0.35),
+        prefilter_dc_pvi_rel_tol=_parse_opt_float("prefilter_dc_pvi_rel_tol", 0.60),
+        prefilter_dc_pvi_abs_tol=_parse_opt_float("prefilter_dc_pvi_abs_tol", 0.25),
+        prefilter_heat_ts_tr_margin=_parse_opt_float("prefilter_heat_ts_tr_margin", 5.0),
+        prefilter_coupling_conflict_ratio=_parse_opt_float("prefilter_coupling_conflict_ratio", 4.0),
         zero_impedance_threshold=float(
             values.get("zero_impedance_threshold", str(DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
         ),

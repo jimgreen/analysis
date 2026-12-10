@@ -642,8 +642,13 @@ def _route_station_edge(
     x2, y2 = positions[edge.target]
     source_node = graph.nodes[edge.source]
     target_node = graph.nodes[edge.target]
-    if edge.source in bus_by_side.values() or edge.target in bus_by_side.values():
-        source_is_bus = _is_bus_node(source_node)
+    source_is_bus = _is_bus_node(source_node)
+    target_is_bus = _is_bus_node(target_node)
+    if source_is_bus and target_is_bus:
+        if abs(x1 - x2) < 1e-9 or abs(y1 - y2) < 1e-9:
+            return [(x1, y1), (x2, y2)]
+        return [(x1, y1), (x2, y1), (x2, y2)]
+    if source_is_bus or target_is_bus:
         bus = source_node if source_is_bus else target_node
         other_x, other_y = (x2, y2) if source_is_bus else (x1, y1)
         bus_y = positions[bus.key][1]
@@ -685,10 +690,19 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
     ac_bus_y = 265.0
     dc_bus_y = 395.0
     positions: dict[str, tuple[float, float]] = {}
-    side_distances = {
-        side: _distances_from(bus_key, _build_adjacency(graph, side))
-        for side, bus_key in bus_by_side.items()
-    }
+    side_distances: dict[str, dict[str, int]] = {}
+    for side in ("AC", "DC"):
+        side_buses = [node.key for node in graph.nodes.values() if node.side == side and _is_bus_node(node)]
+        if not side_buses:
+            continue
+        adj_side = _build_adjacency(graph, side)
+        merged_dist: dict[str, int] = {}
+        for b_key in side_buses:
+            for k_d, dist_v in _distances_from(b_key, adj_side).items():
+                prev_d = merged_dist.get(k_d)
+                if prev_d is None or dist_v < prev_d:
+                    merged_dist[k_d] = dist_v
+        side_distances[side] = merged_dist
     injection_nodes = {injection.node for injection in graph.injections}
     cross_domain_nodes = {
         key
@@ -776,15 +790,19 @@ def _svg_points(points: list[tuple[float, float]]) -> str:
 
 
 def _device_placement(edge: StationEdge, route: list[tuple[float, float]]):
-    if edge.table not in DEVICE_EDGE_TABLES:
+    if edge.table not in DEVICE_EDGE_TABLES or len(route) < 2:
         return None
-    best_index = 0
+    best_index = -1
     best_length = -1.0
-    for index, (left, right) in enumerate(_segments(route)):
+    for index in range(len(route) - 1):
+        left = route[index]
+        right = route[index + 1]
         length = abs(right[0] - left[0]) + abs(right[1] - left[1])
         if length > best_length:
             best_index = index
             best_length = length
+    if best_index < 0:
+        return None
     left = route[best_index]
     right = route[best_index + 1]
     horizontal = abs(left[1] - right[1]) < 1e-9

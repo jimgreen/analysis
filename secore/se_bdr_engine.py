@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -501,7 +502,7 @@ def run_initial_robust_warmup_stage(
                 except Exception:
                     seed_consistent = False
             if seed_consistent:
-                result.H = jacobian_fn(x_hub_seed)
+                result.H = clone_csr_data_shallow(jacobian_fn(x_hub_seed))
                 result.x = x_hub_seed.copy()
                 result.z_est = z_seed
                 result.residual = r_seed
@@ -625,7 +626,7 @@ def run_post_bdr_re_inclusion_stage(
             warn_suppressed_exception("稳健终解一致性重纳入", _ra_exc)
             return False, result, removed, masked_weights, masked_values
         bt_r = float(base_threshold)
-        tau_r = max(bt_r, 3.0) if np.isfinite(bt_r) else 3.0
+        tau_r = bt_r if (np.isfinite(bt_r) and bt_r > 0.0) else 3.0
         rt_arr_r = (
             np.asarray(row_thresholds, dtype=np.float64).ravel()
             if (row_thresholds is not None and int(np.asarray(row_thresholds).size) == n_base)
@@ -1047,7 +1048,7 @@ def run_transactional_post_bdr_re_inclusion(
             # 终轮由割线/Huber 降权收敛时，原始权重 WLS 本身发散，跳过必败的原始权重重纳入试探
             return False, result, [], []
     bt_val = float(base_threshold)
-    tau = max(bt_val, 3.0) if np.isfinite(bt_val) else 3.0
+    tau = bt_val if (np.isfinite(bt_val) and bt_val > 0.0) else 3.0
     w_arr = np.asarray(orig_weights, dtype=np.float64)
     z_arr = np.asarray(orig_z, dtype=np.float64)
     excl = excluded_rows if excluded_rows is not None else set()
@@ -1061,7 +1062,7 @@ def run_transactional_post_bdr_re_inclusion(
         n_vec = int(r_post_vec.size if r_post_vec is not None else z_post.size)
         rt_arr_t = (
             np.asarray(row_thresholds, dtype=np.float64).ravel()
-            if (row_thresholds is not None and int(np.asarray(row_thresholds).size) >= n_vec)
+            if (row_thresholds is not None and int(np.asarray(row_thresholds).size) == n_vec)
             else None
         )
         ra_pos: List[int] = []
@@ -1149,7 +1150,7 @@ def run_terminal_huber_fallback_stage(
     a_max_rad: Optional[float] = None,
     max_iter: int,
     huber_k: float = 4.5,
-    objective_scale: float = 1.0,
+    objective_scale: float = 0.5,
     shared_aat_solver: Any = None,
     shared_aat_plan: Any = None,
     estimator: Any = None,
@@ -1183,12 +1184,7 @@ def run_terminal_huber_fallback_stage(
 
     saved_est_snap = None
     if estimator is not None:
-        saved_est_snap = (
-            getattr(estimator, "_last_estimate_cholmod_factor", None),
-            getattr(estimator, "_last_estimate_linear_factor", None),
-            getattr(estimator, "_last_estimate_aat_runtime", None),
-            getattr(estimator, "_last_factor_snapshot", None),
-        )
+        saved_est_snap = snapshot_electric_bdr_runtime(estimator)
     shared_factor_dirty = False
     succeeded = False
     try:
@@ -1228,8 +1224,7 @@ def run_terminal_huber_fallback_stage(
                     idx_hb = np.flatnonzero(real_m)[over_hb]
                     w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
                     weights_modified = True
-            if weights_modified:
-                shared_factor_dirty = True
+            shared_factor_dirty = True
             try:
                 hb_fin = estimate_final_fn(x_hb, w_hb_eff)
             except Exception:
@@ -1251,17 +1246,7 @@ def run_terminal_huber_fallback_stage(
         return False, result
     finally:
         if (not succeeded) and estimator is not None and saved_est_snap is not None:
-            if shared_factor_dirty:
-                # 软权精解可能已原位改写共享 CHOLMOD/PARDISO 句柄，失败回滚时强制失效缓存，绝不复挂失配旧因子
-                estimator._last_estimate_cholmod_factor = None
-                estimator._last_estimate_linear_factor = None
-                estimator._last_estimate_aat_runtime = saved_est_snap[2]
-                estimator._last_factor_snapshot = None
-            else:
-                estimator._last_estimate_cholmod_factor = saved_est_snap[0]
-                estimator._last_estimate_linear_factor = saved_est_snap[1]
-                estimator._last_estimate_aat_runtime = saved_est_snap[2]
-                estimator._last_factor_snapshot = saved_est_snap[3]
+            restore_electric_bdr_runtime(estimator, saved_est_snap, invalidate_factors=shared_factor_dirty)
 
 
 def remap_bad_items_for_sliced_result(
@@ -1366,7 +1351,7 @@ def run_electric_terminal_alm_projection(
         cur_res.objective = float(weighted_objective_fn(weight_vec, r_p))
         act_m = weight_vec > 0.0
         cur_res.residual_inf = float(np.linalg.norm(r_p[act_m], np.inf)) if np.any(act_m) else 0.0
-        cur_res.H = jacobian_fn(x_p)
+        cur_res.H = clone_csr_data_shallow(jacobian_fn(x_p))
         cur_res.gain = None
         cur_res._factor_deferred = False
         estimator._last_leverage_cache = None
@@ -2177,12 +2162,10 @@ def run_electric_secant_convexification(
     )
     zi_mask_b = np.asarray(zi_homotopy_mask, dtype=bool) if has_zi_hom else None
 
-    saved_chol_fac = getattr(estimator, "_last_estimate_cholmod_factor", None)
-    saved_lin_fac = getattr(estimator, "_last_estimate_linear_factor", None)
-    saved_aat_rt = getattr(estimator, "_last_estimate_aat_runtime", None)
-    saved_snap = getattr(estimator, "_last_factor_snapshot", None)
+    saved_rt_snap = snapshot_electric_bdr_runtime(estimator)
 
     converged_sec = False
+    stage_called = False
     try:
         for stg_i, c_mult in enumerate(c_mult_seq):
             any_out = build_bucketed_cauchy_secant_weights(
@@ -2210,6 +2193,7 @@ def run_electric_secant_convexification(
                 if zi_capped
                 else w_work
             )
+            stage_called = True
             sec_res = estimate_stage_fn(cur_x, w_stage, int(stg_i))
             if sec_res.converged and not zi_capped:
                 if sec_res.residual is not None and int(sec_res.residual.size) == n_base:
@@ -2231,11 +2215,8 @@ def run_electric_secant_convexification(
         return False, result
     finally:
         if not converged_sec:
-            # 全部割线凸化阶梯未收敛或发生异常时原子回滚因子缓存，防止软权因子污染下游杠杆计算
-            estimator._last_estimate_cholmod_factor = saved_chol_fac
-            estimator._last_estimate_linear_factor = saved_lin_fac
-            estimator._last_estimate_aat_runtime = saved_aat_rt
-            estimator._last_factor_snapshot = saved_snap
+            # 全部割线凸化阶梯未收敛或发生异常时原子回滚；若回调实际执行过，校验底层因子版本防复用被原位覆写的脏因子
+            restore_electric_bdr_runtime(estimator, saved_rt_snap, invalidate_factors=False, verify_factor_versions=stage_called)
 
 
 def extract_electric_bdr_factor(
@@ -2900,30 +2881,68 @@ def check_electric_removal_singularity(
     return False
 
 
+def _extract_entry_factor_version(entry: Any) -> Optional[int]:
+    """提取缓存条目或快照中底层可变稀疏因子的数值版本号（不存在时返回 None）。"""
+    if entry is None:
+        return None
+    fac = entry[1] if (isinstance(entry, tuple) and len(entry) >= 2) else getattr(entry, "factor", entry)
+    ver = getattr(fac, "_numeric_version", None)
+    return int(ver) if ver is not None else None
+
+
 def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
     """捕获电侧估计器 BDR 因子/杠杆/阈值/坏数据/分桶记忆缓存与迭代累加器快照，供事务性试探失败回滚使用。"""
     acc = getattr(estimator, "_bdr_iter_accum", None)
     bmem = getattr(estimator, "_bdr_bucket_scale_memory", None)
-    bmem_snap = dict(bmem) if type(bmem) is dict else bmem
+    bmem_snap = copy.deepcopy(bmem) if isinstance(bmem, dict) else bmem
+    chol_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
+    lin_entry = getattr(estimator, "_last_estimate_linear_factor", None)
+    fac_snap = getattr(estimator, "_last_factor_snapshot", None)
+    fac_vers = (
+        _extract_entry_factor_version(chol_entry),
+        _extract_entry_factor_version(lin_entry),
+        _extract_entry_factor_version(fac_snap),
+    )
     return (
-        getattr(estimator, "_last_estimate_cholmod_factor", None),
-        getattr(estimator, "_last_estimate_linear_factor", None),
+        chol_entry,
+        lin_entry,
         getattr(estimator, "_last_estimate_aat_runtime", None),
-        getattr(estimator, "_last_factor_snapshot", None),
+        fac_snap,
         list(acc) if isinstance(acc, list) else None,
         getattr(estimator, "_last_leverage_cache", None),
         getattr(estimator, "_last_adaptive_bad_threshold", None),
         getattr(estimator, "_last_bad_data_cache", None),
         bmem_snap,
+        fac_vers,
     )
 
 
-def restore_electric_bdr_runtime(estimator: Any, snap: tuple) -> None:
+def restore_electric_bdr_runtime(
+    estimator: Any,
+    snap: tuple,
+    *,
+    invalidate_factors: bool = False,
+    verify_factor_versions: bool = True,
+) -> None:
     """将电侧估计器 BDR 因子/诊断缓存与迭代累加器恢复至 ``snapshot_electric_bdr_runtime`` 保存的状态。"""
-    estimator._last_estimate_cholmod_factor = snap[0]
-    estimator._last_estimate_linear_factor = snap[1]
+    fac_vers = snap[9] if len(snap) >= 10 else (None, None, None)
+
+    def _entry_clean(entry: Any, saved_ver: Optional[int]) -> bool:
+        if entry is None or invalidate_factors:
+            return False
+        fac = entry[1] if (isinstance(entry, tuple) and len(entry) >= 2) else getattr(entry, "factor", entry)
+        if bool(getattr(fac, "_closed", False)) or not bool(getattr(fac, "_factorized", True)):
+            return False
+        if verify_factor_versions and saved_ver is not None:
+            cur_ver = getattr(fac, "_numeric_version", None)
+            if cur_ver is None or int(cur_ver) != int(saved_ver):
+                return False
+        return True
+
+    estimator._last_estimate_cholmod_factor = snap[0] if _entry_clean(snap[0], fac_vers[0]) else None
+    estimator._last_estimate_linear_factor = snap[1] if _entry_clean(snap[1], fac_vers[1]) else None
     estimator._last_estimate_aat_runtime = snap[2]
-    estimator._last_factor_snapshot = snap[3]
+    estimator._last_factor_snapshot = snap[3] if _entry_clean(snap[3], fac_vers[2]) else None
     acc = getattr(estimator, "_bdr_iter_accum", None)
     if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
         acc[:] = snap[4]
@@ -2935,9 +2954,9 @@ def restore_electric_bdr_runtime(estimator: Any, snap: tuple) -> None:
         saved_bmem = snap[8]
         if type(cur_bmem) is dict and type(saved_bmem) is dict:
             cur_bmem.clear()
-            cur_bmem.update(saved_bmem)
+            cur_bmem.update(copy.deepcopy(saved_bmem))
         else:
-            estimator._bdr_bucket_scale_memory = saved_bmem
+            estimator._bdr_bucket_scale_memory = copy.deepcopy(saved_bmem) if isinstance(saved_bmem, dict) else saved_bmem
 
 
 def run_electric_bdr_final_restart(
@@ -2949,6 +2968,7 @@ def run_electric_bdr_final_restart(
     weights: Optional[np.ndarray] = None,
     already_flat_origin: bool = False,
     prefer_flat_zi_on_seed_fail: bool = True,
+    estimator: Any = None,
 ) -> Tuple[bool, EstimateResult]:
     """统一电侧 BDR 终轮平启动无偏重解（AC / Hybrid 共享）。
 
@@ -2956,7 +2976,8 @@ def run_electric_bdr_final_restart(
     1. 若本身源于平启动且活跃真实量测的加权残差已高度一致（稳健半正态尺度 <= 1.25 且 P95 <= 2.5），
        直接判定当前解无显著局部盆地偏置，跳过昂贵的 7 遍全量重解；
     2. 触发重解后，若平启动短程 ``flat_seed_estimate_fn`` 未直接收敛，优先向割线凸化传递
-       ``prefer_flat_zi=True``，跳过 3 遍高权零注入锁死普通割线，直接走零注入权同伦快速收敛。
+       ``prefer_flat_zi=True``，跳过 3 遍高权零注入锁死普通割线，直接走零注入权同伦快速收敛；
+    3. 当传入 ``estimator`` 时对试探过程实施事务性快照与失败回滚，避免失败重解污染外层因子/诊断缓存。
     """
     if (
         already_flat_origin
@@ -2974,13 +2995,21 @@ def run_electric_bdr_final_restart(
                 return False, result
 
     saved_res = result
-    seed_rs = flat_seed_estimate_fn()
-    if seed_rs.converged:
-        return True, seed_rs
-    ok_sec, sec_res = secant_retry_fn(seed_rs, bool(prefer_flat_zi_on_seed_fail))
-    if ok_sec and sec_res.converged:
-        return True, sec_res
-    return False, saved_res
+    rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
+    adopted = False
+    try:
+        seed_rs = flat_seed_estimate_fn()
+        if seed_rs.converged:
+            adopted = True
+            return True, seed_rs
+        ok_sec, sec_res = secant_retry_fn(seed_rs, bool(prefer_flat_zi_on_seed_fail))
+        if ok_sec and sec_res.converged:
+            adopted = True
+            return True, sec_res
+        return False, saved_res
+    finally:
+        if (not adopted) and estimator is not None and rt_snap is not None:
+            restore_electric_bdr_runtime(estimator, rt_snap, invalidate_factors=False, verify_factor_versions=True)
 
 
 def electric_single_reject_limit(*, result_converged: bool, batch_fail_streak: int) -> int:

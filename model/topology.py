@@ -1418,10 +1418,8 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
     switch = np.asarray(ppc["switch"], dtype=np.float64)
     breaker = np.asarray(ppc.get("break", _empty(len(BREAK_COLS))), dtype=np.float64)
     acac = np.asarray(ppc.get("acac", _empty(len(ACAC_COLS))), dtype=np.float64)
-    topology_input = ppc.get("_topology_input")
-    if not _compatible_grid_topology_input(topology_input, bus.shape[0] if bus.size else 0):
-        topology_input = build_ac_topology_input_ppc(ppc)
-        ppc["_topology_input"] = topology_input
+    topology_input = build_ac_topology_input_ppc(ppc)
+    ppc["_topology_input"] = topology_input
     node_ids = topology_input.node_ids
     node_run_mask = topology_input.node_run_mask
     terminals = topology_input.terminals
@@ -1895,10 +1893,8 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
     switch = np.asarray(ppc["switch"], dtype=np.float64)
     breaker = np.asarray(ppc.get("break", _empty(len(BREAK_COLS))), dtype=np.float64)
     dcdc = np.asarray(ppc["dcdc"], dtype=np.float64)
-    topology_input = ppc.get("_topology_input")
-    if not _compatible_grid_topology_input(topology_input, bus.shape[0] if bus.size else 0):
-        topology_input = build_dc_topology_input_ppc(ppc)
-        ppc["_topology_input"] = topology_input
+    topology_input = build_dc_topology_input_ppc(ppc)
+    ppc["_topology_input"] = topology_input
     node_ids = topology_input.node_ids
     node_run_mask = topology_input.node_run_mask
     terminals = topology_input.terminals
@@ -2311,6 +2307,7 @@ def _object_operational_island_ids(
     if island_count == 0:
         return set()
     island_pos_by_id = {int(island.idx): pos for pos, island in enumerate(islands)}
+    local_reference_mask = np.asarray([bool(island.is_alive) for island in islands], dtype=bool)
 
     left = []
     right = []
@@ -2330,7 +2327,13 @@ def _object_operational_island_ids(
             continue
         i_pos = island_pos_by_id.get(int(i_node.isl_obj.idx))
         j_pos = island_pos_by_id.get(int(j_node.isl_obj.idx))
-        if i_pos is not None and j_pos is not None and i_pos != j_pos:
+        if (
+            i_pos is not None
+            and j_pos is not None
+            and i_pos != j_pos
+            and local_reference_mask[i_pos]
+            and local_reference_mask[j_pos]
+        ):
             left.append(i_pos)
             right.append(j_pos)
 
@@ -2348,7 +2351,7 @@ def _object_operational_island_ids(
     )
     reference_count = np.bincount(
         component_by_island,
-        weights=np.asarray([bool(island.is_alive) for island in islands], dtype=np.int8),
+        weights=local_reference_mask.astype(np.int8, copy=False),
         minlength=component_count,
     ).astype(np.int64, copy=False)
     generator_count = np.zeros(component_count, dtype=np.int64)
@@ -2389,7 +2392,8 @@ def _object_operational_island_ids(
         if island_pos is not None:
             load_count[int(component_by_island[island_pos])] += 1
 
-    # 补计定压 DCDC(V) / 定参考 ACAC(PH) 换流器提供的平衡支撑，与数组拓扑存活口径对齐
+    # 补计定压 DCDC(V) / 定参考 ACAC(PH) 换流器提供的平衡支撑（与 extra_balance_island_ids 去重防双算）
+    extra_balance_set = {int(island_id) for island_id in extra_balance_island_ids}
     for dev in linked_devices:
         if getattr(dev, "run_stat", 0) != 1:
             continue
@@ -2398,11 +2402,14 @@ def _object_operational_island_ids(
             if ctrl_u in balance_control_types:
                 dn = node_dict.get(int(getattr(dev, n_attr, -1)))
                 if dn is not None and getattr(dn, "run_stat", 0) == 1 and dn.isl_obj is not None:
-                    ip_d = island_pos_by_id.get(int(dn.isl_obj.idx))
+                    isl_id_d = int(dn.isl_obj.idx)
+                    if isl_id_d in extra_balance_set:
+                        continue
+                    ip_d = island_pos_by_id.get(isl_id_d)
                     if ip_d is not None:
                         balance_count[int(component_by_island[ip_d])] += 1
 
-    for island_id in extra_balance_island_ids:
+    for island_id in extra_balance_set:
         ip_ext = island_pos_by_id.get(int(island_id))
         if ip_ext is not None:
             comp_ext = int(component_by_island[ip_ext])
@@ -2416,7 +2423,7 @@ def _object_operational_island_ids(
     return {
         int(islands[pos].idx)
         for pos in range(island_count)
-        if component_alive[int(component_by_island[pos])]
+        if local_reference_mask[pos] and component_alive[int(component_by_island[pos])]
     }
 
 

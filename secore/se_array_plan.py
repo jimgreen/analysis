@@ -109,8 +109,40 @@ def _concat_prefilter_reason(head: MeasurementTable, tail: MeasurementTable) -> 
     return np.concatenate((h_arr, t_arr))
 
 
+def _concat_normalized_row_mask(head: MeasurementTable, tail: MeasurementTable) -> Optional[np.ndarray]:
+    h_m = getattr(head, "_normalized_row_mask", None)
+    t_m = getattr(tail, "_normalized_row_mask", None)
+    if h_m is None and t_m is None:
+        return None
+    n_h = int(head.idx.size)
+    n_t = int(tail.idx.size)
+    if h_m is not None:
+        h_arr = np.asarray(h_m, dtype=bool)
+        if h_arr.size != n_h:
+            h_arr = np.full(n_h, bool(getattr(head, "normalized", False)), dtype=bool)
+    else:
+        h_arr = np.full(n_h, bool(getattr(head, "normalized", False)), dtype=bool)
+    if t_m is not None:
+        t_arr = np.asarray(t_m, dtype=bool)
+        if t_arr.size != n_t:
+            t_arr = np.full(n_t, bool(getattr(tail, "normalized", False)), dtype=bool)
+    else:
+        t_arr = np.full(n_t, bool(getattr(tail, "normalized", False)), dtype=bool)
+    return np.concatenate((h_arr, t_arr))
+
+
 def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) -> MeasurementTable:
     merged_vocab, merged_dn_id = _merge_device_names_vocab(head, tail)
+    h_dp = getattr(head, "device_pos", None)
+    t_dp = getattr(tail, "device_pos", None)
+    if h_dp is not None and t_dp is not None:
+        merged_dp = _concat_optional_int_field(head, tail, "device_pos")
+    elif int(head.idx.size) == 0 and t_dp is not None:
+        merged_dp = np.asarray(t_dp, dtype=np.int64).copy()
+    elif int(tail.idx.size) == 0 and h_dp is not None:
+        merged_dp = np.asarray(h_dp, dtype=np.int64).copy()
+    else:
+        merged_dp = None
     out = MeasurementTable(
         idx=np.concatenate((head.idx, tail.idx)),
         name=_concat_optional_object_field(head, tail, "name"),
@@ -126,16 +158,15 @@ def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) ->
         rows_by_device_type_code=None,
         device_name_id=merged_dn_id,
         meas_type_code=_concat_optional_int_field(head, tail, "meas_type_code"),
-        device_pos=(
-            _concat_optional_int_field(head, tail, "device_pos")
-            if (getattr(head, "device_pos", None) is not None and getattr(tail, "device_pos", None) is not None)
-            else None
-        ),
+        device_pos=merged_dp,
         device_names=merged_vocab,
     )
     merged_reason = _concat_prefilter_reason(head, tail)
     if merged_reason is not None:
         setattr(out, "prefilter_reason", merged_reason)
+    merged_norm_mask = _concat_normalized_row_mask(head, tail)
+    if merged_norm_mask is not None:
+        setattr(out, "_normalized_row_mask", merged_norm_mask)
     return out
 
 
@@ -238,6 +269,11 @@ def measurement_table_take(
         pr_arr = np.asarray(pref_reason, dtype=object)
         if pr_arr.size == int(table.idx.size):
             setattr(out, "prefilter_reason", pr_arr[row_idx])
+    norm_mask = getattr(table, "_normalized_row_mask", None)
+    if norm_mask is not None:
+        nm_arr = np.asarray(norm_mask, dtype=bool)
+        if nm_arr.size == int(table.idx.size):
+            setattr(out, "_normalized_row_mask", nm_arr[row_idx])
     return out
 
 

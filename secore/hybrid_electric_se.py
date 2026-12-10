@@ -3696,16 +3696,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             ),
             appended_list,
             source_row_start=source_row_start,
+            base_source_rows=getattr(self, "active_measurement_rows", None),
             table_builder=_measurement_table_from_measurements,
             materialize_measurements=False,
         )
         self._preserve_incremental_appended_string_fields(active_view.table, active_start, appended_list.table)
         self.active_measurements = active_view.measurements
+        self.active_measurement_rows = active_view.source_rows
         self._active_measurement_source_count = len(self.measurements)
         self._active_measurement_source_table = self.measurements.table
         partitions = extend_measurement_partitions(
             self._active_measurement_blocks_as_partitions(),
-            list(appended_list),
+            appended_list,
             self._MEASUREMENT_SIDE_BY_DEVICE_TYPE_CODE,
             row_offset=active_start,
             table_builder=_measurement_table_from_measurements,
@@ -4463,14 +4465,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         plan_pos = np.asarray(getattr(ac, "_ac_node_plan_pos", np.asarray([], dtype=np.int64)), dtype=np.int64)
         node_count = int(getattr(ac, "n_nodes", 0) or 0)
         if plan_pos.size and node_count > 0:
-            solver_to_plan = np.full(node_count, -1, dtype=np.int64)
-            valid_plan = (plan_pos >= 0) & (plan_pos < node_count)
-            if np.any(valid_plan):
-                solver_to_plan[plan_pos[valid_plan].astype(np.intp, copy=False)] = np.nonzero(valid_plan)[0]
-                in_range = (solver_pos >= 0) & (solver_pos < solver_to_plan.size)
-                mapped = np.full(solver_pos.size, -1, dtype=np.int64)
-                mapped[in_range] = solver_to_plan[solver_pos[in_range].astype(np.intp, copy=False)]
-                mapped = mapped[mapped >= 0]
+            valid_solver = solver_pos[(solver_pos >= 0) & (solver_pos < node_count)]
+            if valid_solver.size:
+                mapped = np.flatnonzero(np.isin(plan_pos, valid_solver)).astype(np.int64, copy=False)
                 if mapped.size:
                     return np.unique(mapped)
         return np.unique(solver_pos)
@@ -7993,10 +7990,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         step_solver_lm = (
                             box_pin_cache.get("solver")
                             if used_box_pin_step
-                            else (aat_solver if solved_via_aat else normal_solver)
+                            else ((curv_aat_solver if used_sw_curv else aat_solver) if solved_via_aat else normal_solver)
                         )
                         diag_reg_lm = (
-                            step_solver_lm.unregularized_diagonal()
+                            (
+                                step_solver_lm.damping_metric_diagonal()
+                                if hasattr(step_solver_lm, "damping_metric_diagonal")
+                                else step_solver_lm.unregularized_diagonal()
+                            )
                             if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                             else None
                         )
@@ -8129,7 +8130,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     else ((curv_aat_solver if used_sw_curv else aat_solver) if solved_via_aat else normal_solver)
                 )
                 diag_reg_lm = (
-                    step_solver_lm.unregularized_diagonal()
+                    (
+                        step_solver_lm.damping_metric_diagonal()
+                        if hasattr(step_solver_lm, "damping_metric_diagonal")
+                        else step_solver_lm.unregularized_diagonal()
+                    )
                     if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                     else None
                 )
@@ -11731,8 +11736,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=w_sec,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
@@ -12744,8 +12749,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=masked_weights,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _skip_terminal_alm=True,
                     _max_iter_cap=28,
                 ),
@@ -12754,6 +12759,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 weights=masked_weights,
                 already_flat_origin=bool(self.flat_start),
                 prefer_flat_zi_on_seed_fail=False,
+                estimator=self,
             )
             if rs_h_adopted:
                 result = rs_h_res
@@ -12872,23 +12878,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if ra_h_ok:
                 cur_factor = _extract_hyb_factor(result)
                 need_slice_finalize = True
-                if (
-                    result.converged
-                    and not removed
-                    and result.residual is not None
-                    and int(result.residual.size) == n_base
-                    and normalized is not None
-                    and int(np.asarray(normalized).size) == n_base
-                ):
-                    u_ra_h = np.sqrt(np.maximum(masked_weights, 0.0)) * np.abs(result.residual)
-                    if np.all(np.isfinite(u_ra_h)) and float(np.max(u_ra_h[active_mask & (~base_is_pseudo)], initial=0.0)) < float(base_threshold):
-                        normalized = u_ra_h
-                        bad_items = []
-                        full_normalized_valid = True
-                    else:
-                        full_normalized_valid = False
-                else:
-                    full_normalized_valid = False
+                # 严禁以加权残差下界 sqrt(w)*|r| 冒充精确归一化残差，统一交终轮精确认证
+                full_normalized_valid = False
         if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)

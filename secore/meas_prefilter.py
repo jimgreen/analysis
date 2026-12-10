@@ -519,6 +519,7 @@ def prefilter_electric_measurements(
     dead_device_scales_by_type: Optional[Mapping[int, Mapping[str, float]]] = None,
     dead_row_mask: Optional[np.ndarray] = None,
     dead_power_scale: float = 1.0,
+    dead_current_unit_factor: float = 1.0e-3,
     side: str = "ac",
     row_subset_mask: Optional[np.ndarray] = None,
     reasons: Optional[np.ndarray] = None,
@@ -670,8 +671,9 @@ def prefilter_electric_measurements(
                     is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES) | (
                         d_mtypes[is_i] == MEAS_TYPE_I_DC
                     )
+                    i_fac = float(dead_current_unit_factor) if (math.isfinite(float(dead_current_unit_factor)) and float(dead_current_unit_factor) > 0.0) else 1.0e-3
                     denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
-                    i_base = np.where(denom_i > 1e-12, abs(float(dead_power_scale)) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
+                    i_base = np.where(denom_i > 1e-12, (abs(float(dead_power_scale)) * i_fac) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
                     d_scales[is_i] = i_base
             d_norm = np.divide(d_raw, d_scales, out=d_raw.copy(), where=np.abs(d_scales) > 1e-12)
             # 电压/功率/电流若明显不为 0（或非有限）则标 dead_island_nonzero，否则标 dead_island
@@ -1553,6 +1555,7 @@ def tag_dead_island_unavailable_rows(
     dead_device_names_by_type: Optional[Mapping[int, Set[str]]],
     dead_device_scales_by_type: Optional[Mapping[int, Mapping[str, float]]] = None,
     dead_power_scale: float = 1.0,
+    dead_current_unit_factor: float = 1.0e-3,
 ) -> np.ndarray:
     """对即将置为不可用的设备行按需识别死岛/停运设备，并标注 dead_island_nonzero / dead_island。"""
     reasons = ensure_prefilter_reason_array(table)
@@ -1608,8 +1611,9 @@ def tag_dead_island_unavailable_rows(
             is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES) | (
                 d_mtypes[is_i] == MEAS_TYPE_I_DC
             )
+            i_fac = float(dead_current_unit_factor) if (math.isfinite(float(dead_current_unit_factor)) and float(dead_current_unit_factor) > 0.0) else 1.0e-3
             denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
-            i_base = np.where(denom_i > 1e-12, abs(float(dead_power_scale)) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
+            i_base = np.where(denom_i > 1e-12, (abs(float(dead_power_scale)) * i_fac) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
             d_scales[is_i] = i_base
     d_norm = np.divide(d_raw, d_scales, out=d_raw.copy(), where=np.abs(d_scales) > 1e-12)
     nonzero_dead = (~np.isfinite(d_norm)) | (np.abs(d_norm) > dead_tol)

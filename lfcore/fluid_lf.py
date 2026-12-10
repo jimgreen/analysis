@@ -1392,16 +1392,17 @@ class FluidPowerFlowCalc:
         source_state: np.ndarray,
     ) -> list[np.ndarray]:
         """Find zero-flow pressure sources in transport components without a boundary."""
+        tol_flow = float(self._transport_flow_tolerance())
         labels = self._transport_state_components(edge_flow, incoming_mass.size)
         anchored = set(
             labels[
-                np.flatnonzero(incoming_mass <= THERMAL_ZERO_FLOW_TOLERANCE)
+                np.flatnonzero(incoming_mass <= tol_flow)
             ].tolist()
         )
         injection_state = source_state.copy()
         # 反向且回注回水管网的源（含显式回水储能与两管制非储能源）在回水温度状态上提供温度锚点
         reverse_return = np.zeros(source_flow.size, dtype=bool)
-        for source_pos in np.flatnonzero(source_flow < -THERMAL_ZERO_FLOW_TOLERANCE).tolist():
+        for source_pos in np.flatnonzero(source_flow < -tol_flow).tolist():
             reverse_return[source_pos] = self._reverse_source_returns_to_return_circuit(int(source_pos))
         if np.any(reverse_return):
             injection_state[reverse_return] = (
@@ -1410,12 +1411,12 @@ class FluidPowerFlowCalc:
                 ]
             )
         injecting_sources = np.flatnonzero(
-            (source_flow > THERMAL_ZERO_FLOW_TOLERANCE) | reverse_return
+            (source_flow > tol_flow) | reverse_return
         )
         anchored.update(labels[injection_state[injecting_sources]].tolist())
         candidates = np.flatnonzero(
             self.network.source_is_pressure_controlled
-            & (np.abs(source_flow) <= THERMAL_ZERO_FLOW_TOLERANCE)
+            & (np.abs(source_flow) <= tol_flow)
         )
         groups = []
         for label in np.unique(labels[source_state[candidates]]).tolist():
@@ -1736,9 +1737,10 @@ class FluidPowerFlowCalc:
                 local_cols.append(int(col))
                 local_data.append(float(value))
 
+        steam_flow_tol = float(self._transport_flow_tolerance())
         steam_inflow_terms = {} if return_jacobian else None
         for edge_pos, flow in enumerate(edge_flow.tolist()):
-            if abs(flow) <= THERMAL_ZERO_FLOW_TOLERANCE:
+            if abs(flow) <= steam_flow_tol:
                 continue
             if flow > 0.0:
                 upstream = int(net.edge_i[edge_pos])
@@ -1775,7 +1777,7 @@ class FluidPowerFlowCalc:
 
         source_state = net.source_node_pos
         for source_pos, flow in enumerate(source_flow.tolist()):
-            if flow <= THERMAL_ZERO_FLOW_TOLERANCE:
+            if flow <= steam_flow_tol:
                 continue
             node = int(net.source_node_pos[source_pos])
             gap = float(enthalpy[node] - net.source_enthalpy_set[source_pos])
@@ -1950,6 +1952,16 @@ class FluidPowerFlowCalc:
         if not self.prepared:
             self.prepare()
         if self.total_vars == 0 and self.total_eq == 0:
+            # 全定压源网络仍需由已知节点势能计算各被动管段/定流阀真实流量后再做源出力分摊
+            potential, edge_flow, _ = self._state_potential_and_flow(
+                np.empty(0, dtype=np.float64),
+                return_derivative=False,
+            )
+            self.potential = potential
+            self.pressure = np.maximum(potential, self._minimum_potential()) ** (
+                1.0 / self.network.potential_power
+            )
+            self.edge_flow = edge_flow
             self.converged = True
             self.iterations = 0
             self.normF = 0.0
@@ -2281,6 +2293,15 @@ class FluidPowerFlowCalc:
         """Write a state solved by either the local or global Newton loop."""
         state = np.asarray(x, dtype=np.float64).copy()
         if self.total_vars == 0 and self.total_eq == 0:
+            potential, edge_flow, _ = self._state_potential_and_flow(
+                np.empty(0, dtype=np.float64),
+                return_derivative=False,
+            )
+            self.potential = potential
+            self.pressure = np.maximum(potential, self._minimum_potential()) ** (
+                1.0 / self.network.potential_power
+            )
+            self.edge_flow = edge_flow
             self.x = state
             self.normF = 0.0 if normF is None else float(normF)
             if converged is not None:

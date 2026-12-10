@@ -515,6 +515,8 @@ def _build_meas_ppc_from_rows_dict(rows_dict: Dict, source: Path) -> Dict:
             )
             if status != MEAS_STATUS_NORMAL:
                 valid_values[row_pos] = False
+            elif not valid_values[row_pos]:
+                status = MEAS_STATUS_INVALID
             status_values[row_pos] = status
     else:
         status_values = np.where(valid_values, MEAS_STATUS_NORMAL, MEAS_STATUS_INVALID).astype(np.int16, copy=False)
@@ -747,6 +749,9 @@ def _try_parse_meas_ppc_bulk_bytes(
             non_normal = status_values != MEAS_STATUS_NORMAL
             if np.any(non_normal):
                 valid_values &= ~non_normal
+        inv_norm_n = (~valid_values) & (status_values == MEAS_STATUS_NORMAL)
+        if np.any(inv_norm_n):
+            status_values[inv_norm_n] = MEAS_STATUS_INVALID
         uniq_bytes_list = native_unique_names.split(b"\n") if native_unique_names else []
         name_to_id = dict(zip(uniq_bytes_list, range(len(uniq_bytes_list))))
         device_names_list = native_unique_names.decode("utf8").split("\n") if native_unique_names else []
@@ -821,6 +826,10 @@ def _try_parse_meas_ppc_bulk_bytes(
                     status_values[row_off:row_end] = sc0
                     if sc0 != MEAS_STATUS_NORMAL:
                         valid_values[row_off:row_end] = False
+                    elif not all_valid_chunk:
+                        inv_m = ~valid_values[row_off:row_end]
+                        if np.any(inv_m):
+                            status_values[row_off:row_end][inv_m] = MEAS_STATUS_INVALID
                 else:
                     st_local_map = {}
                     for tok in dict.fromkeys(st_toks):
@@ -831,10 +840,12 @@ def _try_parse_meas_ppc_bulk_bytes(
                             return None
                         st_local_map[tok] = code
                     sc_arr = np.fromiter(map(st_local_map.__getitem__, st_toks), dtype=np.int16, count=c_rows)
-                    status_values[row_off:row_end] = sc_arr
                     inactive = sc_arr != MEAS_STATUS_NORMAL
                     if np.any(inactive):
                         valid_values[row_off:row_end] &= ~inactive
+                    if not all_valid_chunk:
+                        sc_arr[(~valid_values[row_off:row_end]) & (sc_arr == MEAS_STATUS_NORMAL)] = MEAS_STATUS_INVALID
+                    status_values[row_off:row_end] = sc_arr
             else:
                 if all_valid_chunk:
                     status_values[row_off:row_end] = MEAS_STATUS_NORMAL
@@ -1116,7 +1127,9 @@ def _build_meas_ppc_from_measurement_file_array_only(
 
                 if not header:
                     raise RuntimeError(f"{source} Measurement data appears before header at line {line_no}")
-                if standard_raw_no_status and first == b"#" and raw_line[:1] == b"#":
+                has_quote = (b"'" in raw_line) or (b'"' in raw_line)
+                spaced_hash = (first == b"#" and raw_line[:1] == b"#" and len(raw_line) > 1 and raw_line[1:2] in (b" ", b"\t"))
+                if standard_raw_no_status and spaced_hash and not has_quote:
                     fields = raw_line.split(None, 9)
                     if len(fields) < 8:
                         raise RuntimeError(f"Malformed Measurement row at line {line_no} in {source}")
@@ -1161,7 +1174,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
                         status_values.append(MEAS_STATUS_NORMAL if valid else MEAS_STATUS_INVALID)
                     row_count += 1
                     continue
-                if first == b"#" and raw_line[:1] == b"#":
+                if spaced_hash and not has_quote:
                     fields = raw_line.split(None, raw_split_limit)
                     idx_pos = raw_idx_col
                     device_type_pos = raw_device_type_col
@@ -1174,8 +1187,11 @@ def _build_meas_ppc_from_measurement_file_array_only(
                     required_len = required_max_col + 1
                 else:
                     if text is None:
-                        text = raw_line[1:]
-                    fields = text.split(None, split_limit)
+                        text = raw_line[1:] if raw_line[:1] == b"#" else raw_line
+                    if has_quote:
+                        fields = [tok.encode("utf8") for tok in _split_data_row(text.decode("utf8"))]
+                    else:
+                        fields = text.split(None, split_limit)
                     idx_pos = idx_col
                     device_type_pos = device_type_col
                     device_name_pos = device_name_col
@@ -1237,6 +1253,8 @@ def _build_meas_ppc_from_measurement_file_array_only(
                         status = _normalize_status_bytes(fields[status_pos], valid)
                         if status != MEAS_STATUS_NORMAL:
                             valid = False
+                        elif not valid:
+                            status = MEAS_STATUS_INVALID
                     else:
                         status = MEAS_STATUS_NORMAL if valid else MEAS_STATUS_INVALID
                 valid_values.append(valid)
@@ -1433,6 +1451,8 @@ def _build_meas_ppc_from_measurement_file(
                         status = _normalize_status_text(fields[status_col], valid)
                         if status != MEAS_STATUS_NORMAL:
                             valid = False
+                        elif not valid:
+                            status = MEAS_STATUS_INVALID
                     else:
                         status = MEAS_STATUS_NORMAL if valid else MEAS_STATUS_INVALID
                 valid_append(valid)

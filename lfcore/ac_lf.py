@@ -4117,17 +4117,14 @@ class ACPowerFlowCalc:
             shunt_control = shunt[rows, SHUNT_COLS["control_type"]].astype(np.int32, copy=False)
             g_set = shunt[rows, SHUNT_COLS["g_set"]]
             b_set = shunt[rows, SHUNT_COLS["b_set"]]
-            admittance_mask = (
-                (shunt_control == SHUNT_B)
-                | (shunt_control == SHUNT_Z)
-                | (g_set != 0.0)
-            )
+            admittance_control = (shunt_control == SHUNT_B) | (shunt_control == SHUNT_Z)
+            admittance_p_mask = admittance_control | (g_set != 0.0)
             admittance_p = np.zeros(rows.size, dtype=np.float64)
             admittance_q = np.zeros(rows.size, dtype=np.float64)
-            admittance_p[admittance_mask] = vm2[admittance_mask] * g_set[admittance_mask]
-            admittance_q[admittance_mask] = -vm2[admittance_mask] * b_set[admittance_mask]
+            admittance_p[admittance_p_mask] = vm2[admittance_p_mask] * g_set[admittance_p_mask]
+            # 仅纯导纳型 (SHUNT_B/SHUNT_Z) 并入 b_set，SHUNT_Q/SHUNT_V 绝不叠加 b_set，与 Y_bus 装配口径严格一致
+            admittance_q[admittance_control] = -vm2[admittance_control] * b_set[admittance_control]
 
-            admittance_control = (shunt_control == SHUNT_B) | (shunt_control == SHUNT_Z)
             shunt_p[admittance_control] = admittance_p[admittance_control]
             shunt_q[admittance_control] = admittance_q[admittance_control]
 
@@ -4136,64 +4133,82 @@ class ACPowerFlowCalc:
             shunt_q_mask = shunt_control == SHUNT_Q
             shunt_v_mask = shunt_control == SHUNT_V
             shunt_control_q[shunt_q_mask] = shunt[rows[shunt_q_mask], SHUNT_COLS["q_set"]]
-            shunt_q[injection_control] = -admittance_q[injection_control]
+            shunt_q[injection_control] = 0.0
 
         gen = self.ppc["gen"].copy()
         if gen.size:
             gen[:, [GEN_COLS["p"], GEN_COLS["q"], GEN_COLS["current"]]] = 0.0
-        if self.ppc_gen_rows.size:
-            live_gen = gen[self.ppc_gen_rows]
-            controls = self.ppc_gen_control
-            slack_mask = (controls == CTRL_SLACK) | self.ppc_auto_slack_mask
-            pv_mask = controls == CTRL_PV
-            pq_mask = (controls == CTRL_PQ) | (controls == CTRL_P)
-            gen_p = np.zeros(self.ppc_gen_rows.size, dtype=np.float64)
-            gen_q = np.zeros(self.ppc_gen_rows.size, dtype=np.float64)
-            if np.any(pq_mask):
-                gen_p[pq_mask] = live_gen[pq_mask, GEN_COLS["p_set"]]
-                gen_q[pq_mask] = live_gen[pq_mask, GEN_COLS["q_set"]]
-            if np.any(pv_mask):
-                gen_p[pv_mask] = live_gen[pv_mask, GEN_COLS["p_set"]]
-            # Group participants once instead of scanning every device for each bus.
-            voltage_gen = slack_mask | pv_mask
-            fixed_gen_q = np.bincount(
-                self.ppc_gen_pos[~voltage_gen], weights=gen_q[~voltage_gen], minlength=self.N,
-            )
-            fixed_shunt_q = np.bincount(
-                self.ppc_shunt_pos[shunt_q_mask], weights=shunt_control_q[shunt_q_mask], minlength=self.N,
+        has_shunt_v = bool(np.any(shunt_v_mask))
+        if self.ppc_gen_rows.size or has_shunt_v:
+            fixed_shunt_q = (
+                np.bincount(
+                    self.ppc_shunt_pos[shunt_q_mask],
+                    weights=shunt_control_q[shunt_q_mask],
+                    minlength=self.N,
+                )
+                if np.any(shunt_q_mask)
+                else np.zeros(self.N, dtype=np.float64)
             )
             shunt_count = np.count_nonzero(shunt_v_mask)
-            gen_count = np.count_nonzero(voltage_gen)
-            allocated_q = allocate_grouped_residual(
-                np.r_[self.ppc_gen_pos[voltage_gen], self.ppc_shunt_pos[shunt_v_mask]],
-                np.r_[live_gen[voltage_gen, GEN_COLS["q_set"]],
-                      shunt[self.ppc_shunt_rows[shunt_v_mask], SHUNT_COLS["q_set"]]],
-                Q_gen - fixed_gen_q - fixed_shunt_q,
-                lower=np.r_[self.ppc_gen_q_min[voltage_gen], np.full(shunt_count, -np.inf)],
-                upper=np.r_[self.ppc_gen_q_max[voltage_gen], np.full(shunt_count, np.inf)],
-            )
-            gen_q[voltage_gen] = allocated_q[:gen_count]
-            shunt_control_q[shunt_v_mask] = allocated_q[gen_count:]
-            fixed_gen_p = np.bincount(
-                self.ppc_gen_pos[~slack_mask], weights=gen_p[~slack_mask], minlength=self.N,
-            )
-            gen_p[slack_mask] = allocate_grouped_residual(
-                self.ppc_gen_pos[slack_mask], live_gen[slack_mask, GEN_COLS["p_set"]],
-                P_gen - fixed_gen_p,
-                lower=self.ppc_gen_p_min[slack_mask],
-                upper=live_gen[slack_mask, GEN_COLS["p_max"]],
-                alpha=live_gen[slack_mask, GEN_COLS["alpha"]],
-            )
-            gen_v = V[self.ppc_gen_pos]
-            gen_current = np.divide(
-                np.hypot(gen_p, gen_q),
-                gen_v,
-                out=np.zeros_like(gen_p),
-                where=gen_v > self.min_voltage,
-            )
-            gen[self.ppc_gen_rows, GEN_COLS["p"]] = gen_p
-            gen[self.ppc_gen_rows, GEN_COLS["q"]] = gen_q
-            gen[self.ppc_gen_rows, GEN_COLS["current"]] = gen_current
+            if self.ppc_gen_rows.size:
+                live_gen = gen[self.ppc_gen_rows]
+                controls = self.ppc_gen_control
+                slack_mask = (controls == CTRL_SLACK) | self.ppc_auto_slack_mask
+                pv_mask = controls == CTRL_PV
+                pq_mask = (controls == CTRL_PQ) | (controls == CTRL_P)
+                gen_p = np.zeros(self.ppc_gen_rows.size, dtype=np.float64)
+                gen_q = np.zeros(self.ppc_gen_rows.size, dtype=np.float64)
+                if np.any(pq_mask):
+                    gen_p[pq_mask] = live_gen[pq_mask, GEN_COLS["p_set"]]
+                    gen_q[pq_mask] = live_gen[pq_mask, GEN_COLS["q_set"]]
+                if np.any(pv_mask):
+                    gen_p[pv_mask] = live_gen[pv_mask, GEN_COLS["p_set"]]
+                # Group participants once instead of scanning every device for each bus.
+                voltage_gen = slack_mask | pv_mask
+                fixed_gen_q = np.bincount(
+                    self.ppc_gen_pos[~voltage_gen], weights=gen_q[~voltage_gen], minlength=self.N,
+                )
+                gen_count = np.count_nonzero(voltage_gen)
+                allocated_q = allocate_grouped_residual(
+                    np.r_[self.ppc_gen_pos[voltage_gen], self.ppc_shunt_pos[shunt_v_mask]],
+                    np.r_[live_gen[voltage_gen, GEN_COLS["q_set"]],
+                          shunt[self.ppc_shunt_rows[shunt_v_mask], SHUNT_COLS["q_set"]]],
+                    Q_gen - fixed_gen_q - fixed_shunt_q,
+                    lower=np.r_[self.ppc_gen_q_min[voltage_gen], np.full(shunt_count, -np.inf)],
+                    upper=np.r_[self.ppc_gen_q_max[voltage_gen], np.full(shunt_count, np.inf)],
+                )
+                gen_q[voltage_gen] = allocated_q[:gen_count]
+                if shunt_count:
+                    shunt_control_q[shunt_v_mask] = allocated_q[gen_count:]
+                fixed_gen_p = np.bincount(
+                    self.ppc_gen_pos[~slack_mask], weights=gen_p[~slack_mask], minlength=self.N,
+                )
+                gen_p[slack_mask] = allocate_grouped_residual(
+                    self.ppc_gen_pos[slack_mask], live_gen[slack_mask, GEN_COLS["p_set"]],
+                    P_gen - fixed_gen_p,
+                    lower=self.ppc_gen_p_min[slack_mask],
+                    upper=live_gen[slack_mask, GEN_COLS["p_max"]],
+                    alpha=live_gen[slack_mask, GEN_COLS["alpha"]],
+                )
+                gen_v = V[self.ppc_gen_pos]
+                gen_current = np.divide(
+                    np.hypot(gen_p, gen_q),
+                    gen_v,
+                    out=np.zeros_like(gen_p),
+                    where=gen_v > self.min_voltage,
+                )
+                gen[self.ppc_gen_rows, GEN_COLS["p"]] = gen_p
+                gen[self.ppc_gen_rows, GEN_COLS["q"]] = gen_q
+                gen[self.ppc_gen_rows, GEN_COLS["current"]] = gen_current
+            elif shunt_count:
+                # 无在运发电机（如 DCAC/ACAC 构网孤岛）时独立为 SHUNT_V 定压补偿器分摊节点无功缺额
+                shunt_control_q[shunt_v_mask] = allocate_grouped_residual(
+                    self.ppc_shunt_pos[shunt_v_mask],
+                    shunt[self.ppc_shunt_rows[shunt_v_mask], SHUNT_COLS["q_set"]],
+                    Q_gen - fixed_shunt_q,
+                    lower=np.full(shunt_count, -np.inf),
+                    upper=np.full(shunt_count, np.inf),
+                )
 
         load = self.ppc["load"].copy()
         if load.size:

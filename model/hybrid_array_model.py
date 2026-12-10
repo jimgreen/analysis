@@ -191,6 +191,7 @@ def sanitize_dcac_voltage_setpoints(ppc: Dict) -> list[dict]:
             side=side,
         )
         corrections.extend(items)
+    ppc["dcac"] = dcac
     append_setpoint_corrections(ppc, corrections)
     objects = list(ppc.get("dcac_objects") or ())
     if len(objects) == dcac.shape[0]:

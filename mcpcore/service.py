@@ -182,6 +182,7 @@ def _resolve_lf_parameters(
             max_iter=int(base.max_iter if max_iter is None else max_iter),
             min_voltage=float(base.min_voltage if min_voltage is None else min_voltage),
             divergence_threshold=float(base.divergence_threshold),
+            zero_impedance_threshold=float(base.zero_impedance_threshold),
         ),
         src,
     )

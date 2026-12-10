@@ -1308,16 +1308,21 @@ def _strip_matpower_comment(line: str) -> str:
 def _parse_matpower_numeric_matrix(text: str, name: str) -> np.ndarray:
     import re
 
-    pattern = re.compile(rf"mpc\.{re.escape(name)}\s*=\s*\[(.*?)\]\s*;", re.IGNORECASE | re.DOTALL)
-    match = pattern.search(text)
+    no_comments = "\n".join(_strip_matpower_comment(line) for line in text.splitlines())
+    # 处理 MATLAB 续行符 "..."，避免单行矩阵被拆断
+    no_comments = re.sub(r"\.\.\.[ \t]*\r?\n", " ", no_comments)
+    pattern = re.compile(rf"mpc\.{re.escape(name)}\s*=\s*\[(.*?)\]\s*;?", re.IGNORECASE | re.DOTALL)
+    match = pattern.search(no_comments)
     if match is None:
         return _matpower_empty(0)
     rows = []
-    for raw_row in match.group(1).split(";"):
-        cleaned = " ".join(_strip_matpower_comment(line) for line in raw_row.splitlines()).replace(",", " ").strip()
-        if not cleaned:
-            continue
-        rows.append([float(value) for value in cleaned.split()])
+    # 同时支持分号分隔与无分号纯换行分隔的合法 MATPOWER 矩阵行
+    for raw_line in match.group(1).splitlines():
+        for raw_row in raw_line.split(";"):
+            cleaned = raw_row.replace(",", " ").strip()
+            if not cleaned:
+                continue
+            rows.append([float(value) for value in cleaned.split()])
     if not rows:
         return _matpower_empty(0)
     width = len(rows[0])
@@ -1341,9 +1346,9 @@ def _load_matpower_case_from_m_file(file_path, variable_name: str = "mpc") -> Di
     return {
         "version": version_match.group(1) if version_match is not None else "2",
         "baseMVA": float(base_match.group(1).strip()),
-        "bus": _parse_matpower_numeric_matrix(text, "bus"),
-        "gen": _parse_matpower_numeric_matrix(text, "gen"),
-        "branch": _parse_matpower_numeric_matrix(text, "branch"),
+        "bus": _parse_matpower_numeric_matrix(no_comments, "bus"),
+        "gen": _parse_matpower_numeric_matrix(no_comments, "gen"),
+        "branch": _parse_matpower_numeric_matrix(no_comments, "branch"),
     }
 
 
@@ -1497,7 +1502,9 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
             if abs(row[SHUNT_COLS["g_set"]]) > 1e-12:
                 gs[comp] += row[SHUNT_COLS["g_set"]] * base_mva
         elif ctrl_code == SHUNT_V:
-            # 定压无功补偿器导出为零有功调相机（PV 源）
+            # 定压无功补偿器导出为零有功调相机（PV 源），同时保留非零电导 g_set
+            if abs(row[SHUNT_COLS["g_set"]]) > 1e-12:
+                gs[comp] += row[SHUNT_COLS["g_set"]] * base_mva
             v_set_sh = float(row[SHUNT_COLS["v_set"]])
             if bus_type[comp] == MP_PQ:
                 bus_type[comp] = MP_PV

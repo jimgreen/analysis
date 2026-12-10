@@ -1260,6 +1260,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._active_lower_normal_plan = None
         self._observability_matrix_cache = None
         self._weak_direction_candidate_jacobian_cache = None
+        self._invalidate_estimate_factor_caches()
+        self._last_bad_data_cache = None
+        self._last_estimate_aat_runtime = None
         handled_mask = self._active_measurement_plan.get("handled_mask")
         self.active_measurements_are_vectorized = bool(np.all(handled_mask)) if handled_mask is not None else False
         return True
@@ -1523,6 +1526,20 @@ class DCStateEstimator(BaseElectricStateEstimator):
         dead_names: Dict[int, set] = {}
         dead_scales: Dict[int, Dict[str, float]] = {}
         bus_arr = np.asarray(ppc.get("bus", np.zeros((0, len(DC_BUS_COLS)))), dtype=np.float64)
+        vbase_by_bus_id: Dict[int, float] = {}
+        if bus_arr.ndim == 2 and bus_arr.shape[0] > 0:
+            for b_r in range(bus_arr.shape[0]):
+                vb_b = float(bus_arr[b_r, DC_BUS_COLS["vbase"]])
+                if np.isfinite(vb_b) and vb_b > 0.0:
+                    vbase_by_bus_id[int(bus_arr[b_r, DC_BUS_COLS["idx"]])] = float(self.u_scale) * vb_b
+        node_ref_by_code = {
+            DEVICE_TYPE_DCBranch: ("branch", DC_BRANCH_COLS["i_node"]),
+            DEVICE_TYPE_DCBreak: ("break", DC_BREAK_COLS["i_node"]),
+            DEVICE_TYPE_DCZeroBranch: ("zero_branch", DC_ZERO_BRANCH_COLS["i_node"]),
+            DEVICE_TYPE_DCGenerator: ("gen", DC_GEN_COLS["node"]),
+            DEVICE_TYPE_DCLoad: ("load", DC_LOAD_COLS["node"]),
+            DEVICE_TYPE_DCDCConverter: ("dcdc", DC_DCDC_COLS["i_node"]),
+        }
         for code, (name_key, alive_arr) in alive_by_code.items():
             all_names = np.asarray(ppc.get(name_key, ()), dtype=object)
             if all_names.size == 0:
@@ -1530,6 +1547,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
             alive_set = {str(x) for x in np.asarray(alive_arr, dtype=object).tolist()}
             d_set = set()
             scale_map: Dict[str, float] = {}
+            dev_tbl = None
+            dev_node_col = -1
+            if code in node_ref_by_code:
+                tbl_k, dev_node_col = node_ref_by_code[code]
+                cand_tbl = np.asarray(ppc.get(tbl_k, ()), dtype=np.float64)
+                if cand_tbl.ndim == 2 and cand_tbl.shape[1] > dev_node_col:
+                    dev_tbl = cand_tbl
             for r, raw_nm in enumerate(all_names.tolist()):
                 nm = str(raw_nm)
                 if not nm or nm in alive_set:
@@ -1539,6 +1563,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     vb = float(bus_arr[r, DC_BUS_COLS["vbase"]])
                     if np.isfinite(vb) and vb > 0.0:
                         scale_map[nm] = float(self.u_scale) * vb
+                elif dev_tbl is not None and r < dev_tbl.shape[0]:
+                    vb_dev = vbase_by_bus_id.get(int(dev_tbl[r, dev_node_col]))
+                    if vb_dev is not None and vb_dev > 0.0:
+                        scale_map[nm] = vb_dev
             if d_set:
                 dead_names[int(code)] = d_set
             if scale_map:
@@ -1649,6 +1677,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     dead_device_names_by_type=dead_names_by_type,
                     dead_device_scales_by_type=dead_scales_by_type,
                     dead_power_scale=float(self.p_base),
+                    dead_current_unit_factor=(
+                        float(self.i_scale) * float(self.u_scale) * float(self.p_base_kW)
+                        / (1000.0 * max(float(self.p_base), 1e-12))
+                    ),
                 )
                 table_valid[invalid_rows] = False
                 if table_status is not None:
@@ -3127,6 +3159,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             dead_device_names_by_type=dead_names_by_type,
             dead_device_scales_by_type=dead_scales_by_type,
             dead_power_scale=float(self.p_base),
+            dead_current_unit_factor=(
+                float(self.i_scale) * float(self.u_scale) * float(self.p_base_kW)
+                / (1000.0 * max(float(self.p_base), 1e-12))
+            ),
             side="dc",
             device_limits_lookup=dc_device_limits,
         )
@@ -6864,7 +6900,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             else (aat_solver if normal_operand is not None else normal_solver)
                         )
                         diag_reg_lm = (
-                            step_solver_lm.unregularized_diagonal()
+                            (
+                                step_solver_lm.damping_metric_diagonal()
+                                if hasattr(step_solver_lm, "damping_metric_diagonal")
+                                else step_solver_lm.unregularized_diagonal()
+                            )
                             if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                             else None
                         )
@@ -7015,7 +7055,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     else (aat_solver if normal_operand is not None else normal_solver)
                 )
                 diag_reg_lm = (
-                    step_solver_lm.unregularized_diagonal()
+                    (
+                        step_solver_lm.damping_metric_diagonal()
+                        if hasattr(step_solver_lm, "damping_metric_diagonal")
+                        else step_solver_lm.unregularized_diagonal()
+                    )
                     if (step_solver_lm is not None and bool(getattr(step_solver_lm, "_last_factor_scaled", False)))
                     else None
                 )
@@ -8600,8 +8644,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 _defer_observability=True,
                                 _weight_override=w_s,
                                 _value_override=masked_values,
-                                _shared_aat_solver=shared_aat_solver,
-                                _shared_aat_plan=shared_aat_plan,
+                                _shared_aat_solver=None,
+                                _shared_aat_plan=None,
                                 _skip_terminal_alm=True,
                                 _max_iter_cap=None,
                                 _allow_bdr_coarse_stop=False,
@@ -9333,8 +9377,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=w_s,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _skip_terminal_alm=False,
                     _max_iter_cap=None,
                     _allow_bdr_coarse_stop=False,
@@ -9374,8 +9418,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=masked_weights,
                     _value_override=masked_values,
-                    _shared_aat_solver=shared_aat_solver,
-                    _shared_aat_plan=shared_aat_plan,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=None,
                     _skip_terminal_alm=False,
                     _max_iter_cap=28,
                 ),
@@ -9391,8 +9435,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         _defer_observability=True,
                         _weight_override=w_s,
                         _value_override=masked_values,
-                        _shared_aat_solver=shared_aat_solver,
-                        _shared_aat_plan=shared_aat_plan,
+                        _shared_aat_solver=None,
+                        _shared_aat_plan=None,
                         _skip_terminal_alm=False,
                         _max_iter_cap=None,
                         _allow_bdr_coarse_stop=False,
@@ -9405,6 +9449,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 weights=masked_weights,
                 already_flat_origin=bool(self.flat_start),
                 prefer_flat_zi_on_seed_fail=False,
+                estimator=self,
             )
             if rs_adopted_d:
                 result = rs_res_d

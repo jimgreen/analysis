@@ -1239,7 +1239,9 @@ def test_phase26_p0_causal_snapshot_huber_isolation_and_me_rows(monkeypatch) -> 
     )
     assert len(huber_calls) == 1
     assert out_res is res_init
-    assert out_res.H is new_H_sentinel
+    assert out_res.H is not old_H
+    assert np.array_equal(out_res.H.toarray(), new_H_sentinel.toarray())
+    assert out_res.H.data is not new_H_sentinel.data
     assert np.allclose(out_res.x, [1.0, 1.0, 1.0])
     assert np.allclose(out_x0, [1.0, 1.0, 1.0])
 

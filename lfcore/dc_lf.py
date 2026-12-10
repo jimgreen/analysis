@@ -2554,6 +2554,16 @@ class DCPowerFlowCalc:
                     tag="dc_lf",
                 )
                 if lm_ok:
+                    # 严格复检 DCDC 二次损耗方程判别式可行性：禁止将超传输极限钳位假残差判为收敛
+                    _eval_res(lm_x)
+                    infeasible_mask = getattr(self, "last_dcdc_loss_infeasible_mask", None)
+                    if infeasible_mask is not None and bool(np.any(infeasible_mask)):
+                        self.converged = False
+                        self.x = lm_x
+                        self.normF = float(lm_norm)
+                        self.iterations = int(saved_iter + lm_iters)
+                        self.failure_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
+                        continue
                     self.converged = True
                     self.x = lm_x
                     self.normF = float(lm_norm)

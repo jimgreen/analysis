@@ -259,6 +259,14 @@ def solve_aat_with_lm_guard(
                     aat_solver.last_linear_factor = None
                 if hasattr(aat_solver, "last_cholmod_factor"):
                     aat_solver.last_cholmod_factor = None
+                if hasattr(aat_solver, "_active_backend"):
+                    aat_solver._active_backend = None
+                if hasattr(aat_solver, "_last_factor_scaled"):
+                    aat_solver._last_factor_scaled = False
+                if hasattr(aat_solver, "_last_factor_damped"):
+                    aat_solver._last_factor_damped = False
+                if hasattr(aat_solver, "_last_col_scale"):
+                    aat_solver._last_col_scale = None
     return dx, normal_factor_diag, float(cur_damp), solved_ok, undamped_spd_failed, used_lm_guard
 
 
