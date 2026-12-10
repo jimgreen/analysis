@@ -122,6 +122,7 @@ from secore.se_bdr_engine import (
     snapshot_electric_bdr_runtime,
 )
 from secore.se_math import (
+    apply_falsifiable_scale_memory,
     AndersonAccelerator,
     NielsenTrustRegionController,
     projected_box_kkt_residual,
@@ -2978,6 +2979,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _measurement_runtime_array_cache_key(self) -> Tuple[object, ...]:
         return (
+            obj_id_key(self),
             id(getattr(self, "_raw_node_solver_pos_alive", None)),
             id(getattr(self, "_branch_i_pos", None)),
             id(getattr(self, "_branch_j_pos", None)),
@@ -7593,18 +7595,36 @@ class DCStateEstimator(BaseElectricStateEstimator):
             norm_dv = norm_dv / np.maximum(eta_dv, 0.25)
         dv_bg_scale = float(robust_half_normal_scale(norm_dv))
         sigma_v_dc = float(robust_half_normal_scale(np.abs(np.asarray(residual, dtype=np.float64)[dc_v_use])))
+        n_dv_use = int(norm_dv.size)
         bdr_mem = getattr(self, "_bdr_bucket_scale_memory", None)
-        if bdr_mem is not None:
-            if -51301 in bdr_mem:
-                dv_bg_scale = max(dv_bg_scale, 0.92 * float(bdr_mem[-51301]))
-            if -51302 in bdr_mem:
-                sigma_v_dc = max(sigma_v_dc, 0.92 * float(bdr_mem[-51302]))
+        dv_bg_scale = apply_falsifiable_scale_memory(
+            bdr_mem,
+            -51301,
+            dv_bg_scale,
+            n_dv_use,
+            update_scale_memory=False,
+            min_store_gate=1.50,
+            max_store_val=5000.0,
+        )
+        sigma_v_dc = apply_falsifiable_scale_memory(
+            bdr_mem,
+            -51302,
+            sigma_v_dc,
+            n_dv_use,
+            update_scale_memory=False,
+            min_store_gate=1.0e-4,
+            max_store_val=100.0,
+        )
         eff_dv_scale = max(dv_bg_scale, sigma_v_dc / 0.010)
         if not (eff_dv_scale > 1.50 and np.isfinite(sigma_v_dc) and sigma_v_dc > 1.0e-4):
             return per_row_thr
         if bdr_mem is not None and update_scale_memory:
-            bdr_mem[-51301] = max(bdr_mem.get(-51301, 0.0), min(dv_bg_scale, 5000.0))
-            bdr_mem[-51302] = max(bdr_mem.get(-51302, 0.0), sigma_v_dc)
+            apply_falsifiable_scale_memory(
+                bdr_mem, -51301, dv_bg_scale, n_dv_use, update_scale_memory=True, min_store_gate=0.0, max_store_val=5000.0
+            )
+            apply_falsifiable_scale_memory(
+                bdr_mem, -51302, sigma_v_dc, n_dv_use, update_scale_memory=True, min_store_gate=0.0, max_store_val=100.0
+            )
 
         dc_br_rows = np.flatnonzero(
             (dt_env == int(DEVICE_TYPE_DCBranch))

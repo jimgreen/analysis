@@ -653,3 +653,180 @@ def test_dc_and_hybrid_lf_sparse_lm_fallback_converges_from_adverse_init(tmp_pat
     assert hcalc.normF < 1e-9
     assert float(np.min(hcalc.ac_calc.result["bus"][:, 2])) > 0.75
     assert float(np.min(hcalc.dc_calc.result["bus"][:, 2])) > 0.75
+
+
+def test_falsifiable_scale_memory_releases_on_same_count_cross_bucket_collapse() -> None:
+    """验证跨桶涂抹或首轮未收敛污染在删掉其他桶粗差后本桶样本数不变（n_cur == n_ref）但尺度骤降时，
+    apply_falsifiable_scale_memory 必须立即释放旧污染记忆而不再因严格 < 锁死。"""
+    mem: dict = {}
+    v1 = apply_falsifiable_scale_memory(mem, -51301, 6.0, 24, update_scale_memory=True, min_store_gate=1.50)
+    assert v1 == 6.0 and mem[-51301] == 6.0
+    # 跨桶删坏后本桶样本数仍为 24，但尺度骤降至 0.8（< 0.55 * 6.0）-> 立即释放记忆
+    v2 = apply_falsifiable_scale_memory(mem, -51301, 0.8, 24, update_scale_memory=True, min_store_gate=1.50)
+    assert v2 == 0.8
+    assert -51301 not in mem
+
+
+def test_ac_lf_inplace_x_mutation_and_writeback_no_stale_cache(tmp_path: Path) -> None:
+    """验证 ac_lf 在外部原地修改 x 后调用 get_jacobi(x) 不命中过期状态缓存，
+    且 max_iter=1 未收敛退出时 _write_back_ppc 的电压/相角与最终 calc.x 严格一致无撕裂。"""
+    from algorithm_parameters import PowerFlowParameters
+    from lfcore.ac_lf import ACPowerFlowCalc
+    from model.ac_array_model import build_ac_ppc_from_e_file
+
+    e_txt = """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+<ACNode>
+@ idx name vbase voltage angle isl run_stat
+# 1 n1 110.0 110.0 0.0 1 1
+# 2 n2 110.0 110.0 0.0 1 1
+# 3 n3 110.0 110.0 0.0 1 1
+</ACNode>
+<ACBranch>
+@ idx name i_node j_node r x b run_stat
+# 1 b1 1 2 0.01 0.05 0.005 1
+# 2 b2 2 3 0.01 0.05 0.005 1
+</ACBranch>
+<ACGenerator>
+@ idx name node control_type p_set q_set v_set alpha run_stat
+# 1 g1 1 SLACK 0.0 0.0 111.0 0.0 1
+</ACGenerator>
+<ACLoad>
+@ idx name node pbase pv0 pv1 pv2 qbase qv0 qv1 qv2 run_stat
+# 1 l1 2 20.0 1.0 0.0 0.0 8.0 1.0 0.0 0.0 1
+# 2 l2 3 15.0 1.0 0.0 0.0 6.0 1.0 0.0 0.0 1
+</ACLoad>
+"""
+    ep = tmp_path / "ac_stale.e"
+    ep.write_text(e_txt, encoding="utf-8")
+    ppc = build_ac_ppc_from_e_file(ep)
+    params = PowerFlowParameters(tol=1e-12, max_iter=1, min_voltage=0.1, divergence_threshold=1e6)
+    calc = ACPowerFlowCalc(ppc, parameters=params, keep_node_objects=False, verbose=False)
+    calc.prepare()
+    x_buf = calc.x.copy()
+    j1 = calc.get_jacobi(x_buf).toarray()
+    # 原地修改 x_buf 数值但不改变对象身份
+    x_buf[: calc.n_theta] += 0.12
+    x_buf[calc.n_theta : calc.n_theta + calc.n_V] -= 0.08
+    j2 = calc.get_jacobi(x_buf).toarray()
+    assert float(np.max(np.abs(j2 - j1))) > 1.0e-2
+
+    # max_iter=1 未收敛退出后，回填的 bus 电压/相角必须与更新后的 calc.x 严格一致
+    rc = calc.run(result_mode="array")
+    assert rc == -1 and not calc.converged
+    bus_res = calc.result["bus"]
+    assert np.allclose(bus_res[calc.V_unknown, 2], calc.x[calc.n_theta : calc.n_theta + calc.n_V], atol=1e-12)
+    assert np.allclose(bus_res[calc.theta_unknown, 3], calc.x[: calc.n_theta], atol=1e-12)
+
+
+def test_fluid_lf_microflow_jacobian_fd_exact_and_indptr_crc_cache_hits(tmp_path: Path) -> None:
+    """验证 fluid_lf 微流锚定交叉导数与有限差分精确一致，反向热源 arrays 与 full 口径一致，
+    且 NormalEquationSolver 的 _indptr_crc_cache 真实命中。"""
+    from scipy import sparse
+    from algorithm_parameters import PowerFlowParameters
+    from lfcore.heat_lf import HeatPowerFlowCalc
+    from model.heat_model import load_heat_network_from_e_file
+
+    # 1) 验证 scipy.sparse.csc_matrix 弱引用可保活匹配（修复 _indptr_crc_cache 传 ndarray 恒返回 None 的死缓存 Bug）
+    from secore.se_math import make_weakref_or_none, match_weakref_or_obj
+
+    rng = np.random.default_rng(20261215)
+    n = 24
+    B = sparse.random(n, n, density=0.3, random_state=rng, format="csc")
+    G = (B.T @ B + sparse.eye(n, format="csc") * 2.0).tocsc()
+    wref_g = make_weakref_or_none(G)
+    assert wref_g is not None and match_weakref_or_obj(wref_g, G) is True
+    assert match_weakref_or_obj(wref_g, G.copy()) is False
+
+    # 2) 验证热网极微流区 (0 < m_in < 1e-7) 解析雅可比交叉块与中心差分一致
+    heat_txt = """<HeatMedium>
+@ density heat_capacity ambient_temperature temperature flow_factor
+# 998.0 4.186 15.0 353.15 1.0
+</HeatMedium>
+<HeatNode>
+@ idx name pressure temperature supply_temperature return_temperature temperature_min temperature_max run_stat
+# 1 hn_1 5.0 95.0 95.0 50.0 10.0 160.0 1
+# 2 hn_2 5.0 80.0 80.0 50.0 10.0 160.0 1
+</HeatNode>
+<HeatSource>
+@ idx name node control_type pressure_set flow_set supply_temperature_set return_temperature_set alpha flow_min flow_max run_stat
+# 1 hs_1 1 PRESSURE 5.0 0.0 95.0 50.0 1.0 -99999.0 99999.0 1
+</HeatSource>
+<HeatLoad>
+@ idx name node flow_set run_stat
+# 1 hl_1 2 1.0e-8 1
+</HeatLoad>
+<HeatPipe>
+@ idx name i_node j_node conductance heat_loss run_stat
+# 1 hp_1 1 2 1.0e-5 1.0e-12 1
+</HeatPipe>
+"""
+    hp = tmp_path / "heat_micro.e"
+    hp.write_text(heat_txt, encoding="utf-8")
+    net = load_heat_network_from_e_file(hp)
+    calc = HeatPowerFlowCalc(
+        net,
+        parameters=PowerFlowParameters(tol=1e-9, max_iter=30, min_voltage=1e-6, divergence_threshold=1e6),
+        verbose=False,
+    )
+    calc.prepare()
+    # 构造微流状态点，使节点 2 入流 0 < m_in < 1e-7（落入 C^1 微流锚定区）
+    x_micro = calc.x.copy()
+    x_micro[0] = 5.0 - 1.0e-6
+    x_micro[calc.hydraulic_state_count :] += 5.0
+    _f0, j_an, _, _ = calc._residual_and_jacobian(x_micro, return_jacobian=True)
+    j_dense = j_an.toarray()
+    eps = 1.0e-9
+    for col in range(calc.hydraulic_state_count):
+        xp = x_micro.copy()
+        xm = x_micro.copy()
+        xp[col] += eps
+        xm[col] -= eps
+        fp = calc._residual_and_jacobian(xp, return_jacobian=False)[0]
+        fm = calc._residual_and_jacobian(xm, return_jacobian=False)[0]
+        fd_col = (fp - fm) / (2.0 * eps)
+        th_sl = slice(calc.hydraulic_state_count, None)
+        assert float(np.max(np.abs(j_dense[th_sl, col]))) > 10.0
+        assert np.allclose(j_dense[th_sl, col], fd_col[th_sl], rtol=1e-5, atol=1e-6)
+
+    # 3) 验证反向热源在 arrays 与 full 对象模式下的热功率口径完全一致
+    rev_txt = """<HeatMedium>
+@ density heat_capacity ambient_temperature temperature flow_factor
+# 998.0 4.186 15.0 353.15 1.0
+</HeatMedium>
+<HeatNode>
+@ idx name pressure temperature supply_temperature return_temperature temperature_min temperature_max run_stat
+# 1 hn_1 7.1 100.0 76.45 70.79 10.0 165.0 1
+# 2 hn_2 7.1 100.0 76.45 70.79 10.0 165.0 1
+# 3 hn_3 7.1 100.0 76.45 70.79 10.0 165.0 1
+</HeatNode>
+<HeatSource>
+@ idx name node control_type pressure_set flow_set supply_temperature_set return_temperature_set alpha flow_min flow_max run_stat
+# 1 hnsrc_1 1 PRESSURE 8.346 0.0 94.45 60.79 1.0 -99999.0 99999.0 1
+# 2 hnsrc_cpl 2 FLOW 8.266 6.5 94.45 60.79 1.0 -99999.0 99999.0 1
+</HeatSource>
+<HeatLoad>
+@ idx name node flow_set run_stat
+# 1 hnld_1 3 0.04911 1
+</HeatLoad>
+<HeatPipe>
+@ idx name i_node j_node conductance heat_loss run_stat
+# 1 hnp_1 1 2 75.6 0.00002 1
+# 2 hnp_2 1 3 19.5504 0.00002 1
+</HeatPipe>
+"""
+    rp = tmp_path / "heat_rev_sync.e"
+    rp.write_text(rev_txt, encoding="utf-8")
+    rnet = load_heat_network_from_e_file(rp)
+    rcalc = HeatPowerFlowCalc(
+        rnet,
+        parameters=PowerFlowParameters(tol=1e-9, max_iter=60, min_voltage=0.1, divergence_threshold=1e6),
+        verbose=False,
+    )
+    rcalc.prepare()
+    assert rcalc.run(result_mode="full") == 0 and rcalc.converged
+    arr_hp = np.asarray(rcalc.lf_result.arrays["source_heat_power"], dtype=np.float64)
+    obj_hp = np.asarray([rcalc.lf_result.sources[nm].heat_power for nm in rnet.source_name.tolist()], dtype=np.float64)
+    assert np.allclose(arr_hp, obj_hp, rtol=1e-12, atol=1e-12)

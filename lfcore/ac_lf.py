@@ -2024,6 +2024,16 @@ class ACPowerFlowCalc:
             self.acac_j_v_share_mask,
             self.acac_j_v_ref_idx,
         ) = _build_group_share_metadata(self.acac_j_pos, self.acac_j_v_set, self.acac_v_j_mask)
+        # 校验 ACAC 跨侧（一台 i 侧与另一台 j 侧）定压控同一母线冲突，防止雅可比写入两行相同定压约束必奇异
+        if np.any(self.acac_v_i_mask) and np.any(self.acac_v_j_mask):
+            cross_v_buses = np.intersect1d(
+                self.acac_i_pos[self.acac_v_i_mask],
+                self.acac_j_pos[self.acac_v_j_mask],
+            )
+            if cross_v_buses.size:
+                raise ValueError(
+                    f"ACACConverter 跨侧（i 侧与 j 侧）对同一母线 pos={int(cross_v_buses[0])} 施加重复定压控制"
+                )
         self._build_acac_control_jacobian_plan()
         self._cache_full_jacobian_pattern()
 
@@ -3177,13 +3187,8 @@ class ACPowerFlowCalc:
 
     def get_jacobi(self, x: np.ndarray) -> csr_matrix:
         """计算雅可比矩阵。标准AC部分使用稀疏矩阵批量公式，零阻抗扩展按块追加。"""
-        if self._state_x_obj is x:
-            theta = self._cache['theta']
-            V = self._cache['V']
-            phi_re = x[self.base_phi_re:self.base_phi_re + self.N_phi] if self.N_phi > 0 else self._empty_phi
-            phi_im = x[self.base_phi_im:self.base_phi_im + self.N_phi] if self.N_phi > 0 else self._empty_phi
-        else:
-            theta, V, phi_re, phi_im = self._extract_state_vars(x, update_cache=True)
+        # 公开接口始终按传入 x 重新提取状态，避免外部原地修改 x 后因对象身份相同命中脏缓存
+        theta, V, phi_re, phi_im = self._extract_state_vars(x, update_cache=True)
         return self._get_jacobi_from_cached_state(theta, V, phi_re, phi_im)
 
     def _get_jacobi_from_precomputed_pattern(
@@ -3376,6 +3381,8 @@ class ACPowerFlowCalc:
                     v_init = self.ppc_node_voltage[self.V_unknown]
                     valid_v = np.isfinite(v_init) & (v_init > self.min_voltage) & (v_init < 2.5)
                     x_warm[self.n_theta:self.n_theta + self.n_V] = np.where(valid_v, v_init, 1.0)
+                if self.N_acac > 0:
+                    x_warm[self.base_acac:self.base_acac + self.N_acac * 4] = self._initial_acac_x()
                 saved_x = self.x.copy()
                 saved_iter = self.iterations
                 saved_norm = self.normF
@@ -3423,6 +3430,8 @@ class ACPowerFlowCalc:
             x_flat = np.zeros(self.total_vars, dtype=np.float64)
             if self.n_V > 0:
                 x_flat[self.n_theta:self.n_theta + self.n_V] = 1.0
+            if self.N_acac > 0:
+                x_flat[self.base_acac:self.base_acac + self.N_acac * 4] = self._initial_acac_x()
             if float(np.linalg.norm(x_start - x_flat, np.inf)) > 0.15:
                 lm_starts.append(x_flat)
             for lm_x0 in lm_starts:
@@ -3515,7 +3524,8 @@ class ACPowerFlowCalc:
                 try:
                     delta = adaptive_factor.solve_reused(F, x, self.normF)
                     if np.all(np.isfinite(delta)):
-                        x -= delta
+                        # 使用新数组对象而非原地 x -= delta，防止 _write_back_ppc 中 self._state_x_obj is self.x 误命中旧缓存
+                        x = x - delta
                         continue
                 except (RuntimeError, ValueError, ArithmeticError):
                     pass
@@ -3564,8 +3574,8 @@ class ACPowerFlowCalc:
                 resolved_name, solver_fn = "scipy", spsolve
                 self._linear_solver_resolved, self._linear_solver_fn = "scipy", spsolve
                 delta = spsolve(J, F)
-            # 方程定义为 F(x)=0，这里使用 x_new = x - J^{-1}F。
-            x -= delta
+            # 方程定义为 F(x)=0，这里使用新数组 x_new = x - J^{-1}F，确保不与上一步 _state_x_obj 产生对象身份假命中。
+            x = x - delta
 
         # 未收敛
         self.failure_reason = f"未在最大迭代次数 {self.max_iter} 内收敛 (|F|={self.normF:.2e})"

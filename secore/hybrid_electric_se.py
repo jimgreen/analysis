@@ -184,6 +184,7 @@ from secore.se_bdr_engine import (
     snapshot_electric_bdr_runtime,
 )
 from secore.se_math import (
+    apply_falsifiable_scale_memory,
     AndersonAccelerator,
     NielsenTrustRegionController,
     projected_box_kkt_residual,
@@ -4181,11 +4182,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self,
         measurements: Sequence[Measurement],
     ) -> "HybridStateEstimator._HybridSeedMeasurementPlan":
-        key = (id(measurements), len(measurements))
+        tbl_ref = getattr(measurements, "table", None)
+        key = (obj_id_key(measurements), obj_id_key(tbl_ref) if tbl_ref is not None else None, len(measurements))
         cached = self._hybrid_seed_measurement_plan_cache.get(key)
         if cached is not None:
             return cached
         plan = self._build_hybrid_seed_measurement_plan(measurements)
+        if len(self._hybrid_seed_measurement_plan_cache) >= 8:
+            self._hybrid_seed_measurement_plan_cache.clear()
         self._hybrid_seed_measurement_plan_cache[key] = plan
         return plan
 
@@ -4200,7 +4204,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         if delegate is not None:
             return delegate.initial_state(flat=flat)
         flat = self.flat_start if flat is None else bool(flat)
-        if self._initial_state_cache_ready:
+        cache_ready = (
+            bool(getattr(self, "_flat_state_cache_ready", False))
+            if flat
+            else bool(getattr(self, "_power_flow_state_cache_ready", False))
+        )
+        if self._initial_state_cache_ready and cache_ready:
             cached = self.flat_state if flat else self.power_flow_state
             if cached.size == getattr(self, "n_state", 0):
                 return cached.copy()
@@ -4224,17 +4233,21 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         return x
 
     def _rebuild_initial_state_cache(self, flat: Optional[bool] = None) -> None:
-        self._initial_state_cache_ready = False
         flat = self.flat_start if flat is None else bool(flat)
         if flat:
             self.flat_state = self._build_initial_state(flat=True)
+            self._flat_state_cache_ready = True
         else:
             self.power_flow_state = self._build_initial_state(flat=False)
+            self._power_flow_state_cache_ready = True
         self._initial_state_cache_ready = True
 
     def _invalidate_initial_state_cache(self) -> None:
         self._initial_state_cache_ready = False
+        self._flat_state_cache_ready = False
+        self._power_flow_state_cache_ready = False
         self._hybrid_seed_measurement_plan_cache = {}
+        self._real_voltage_seed_cache = {}
 
     def _seed_state_from_real_voltage_measurements(self, x: np.ndarray) -> None:
         """Seed coupled voltage states from converter-side real voltage rows."""
@@ -4271,10 +4284,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         return False
 
     def _real_voltage_seed_arrays(self, measurements: Sequence[Measurement]) -> Tuple[np.ndarray, np.ndarray]:
-        key = (id(measurements), len(measurements))
+        tbl_ref = getattr(measurements, "table", None)
+        key = (obj_id_key(measurements), obj_id_key(tbl_ref) if tbl_ref is not None else None, len(measurements))
         cached = self._real_voltage_seed_cache.get(key)
         if cached is not None:
             return cached
+        if len(self._real_voltage_seed_cache) >= 8:
+            self._real_voltage_seed_cache.clear()
         if measurements is getattr(self, "hybrid_meas", None) and hasattr(self, "_active_hybrid_measurement_plan"):
             result = self._real_voltage_seed_arrays_from_active_hybrid_plan()
             self._real_voltage_seed_cache[key] = result
@@ -9346,16 +9362,34 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     norm_dv = norm_dv / np.maximum(eta_dv, 0.25)
                 dv_bg_scale = float(robust_half_normal_scale(norm_dv))
                 sigma_v_dc = float(robust_half_normal_scale(np.abs(res_arr[dc_v_use])))
-                if bdr_mem_env is not None:
-                    if -51301 in bdr_mem_env:
-                        dv_bg_scale = max(dv_bg_scale, 0.92 * float(bdr_mem_env[-51301]))
-                    if -51302 in bdr_mem_env:
-                        sigma_v_dc = max(sigma_v_dc, 0.92 * float(bdr_mem_env[-51302]))
+                n_dv_use = int(norm_dv.size)
+                dv_bg_scale = apply_falsifiable_scale_memory(
+                    bdr_mem_env,
+                    -51301,
+                    dv_bg_scale,
+                    n_dv_use,
+                    update_scale_memory=False,
+                    min_store_gate=1.50,
+                    max_store_val=5000.0,
+                )
+                sigma_v_dc = apply_falsifiable_scale_memory(
+                    bdr_mem_env,
+                    -51302,
+                    sigma_v_dc,
+                    n_dv_use,
+                    update_scale_memory=False,
+                    min_store_gate=1.0e-4,
+                    max_store_val=100.0,
+                )
                 eff_dv_scale = max(dv_bg_scale, sigma_v_dc / 0.010)
                 if eff_dv_scale > 1.50 and np.isfinite(sigma_v_dc) and sigma_v_dc > 1.0e-4:
                     if bdr_mem_env is not None and update_scale_memory:
-                        bdr_mem_env[-51301] = max(bdr_mem_env.get(-51301, 0.0), min(dv_bg_scale, 5000.0))
-                        bdr_mem_env[-51302] = max(bdr_mem_env.get(-51302, 0.0), sigma_v_dc)
+                        apply_falsifiable_scale_memory(
+                            bdr_mem_env, -51301, dv_bg_scale, n_dv_use, update_scale_memory=True, min_store_gate=0.0, max_store_val=5000.0
+                        )
+                        apply_falsifiable_scale_memory(
+                            bdr_mem_env, -51302, sigma_v_dc, n_dv_use, update_scale_memory=True, min_store_gate=0.0, max_store_val=100.0
+                        )
                     dc_br_rows = np.flatnonzero(
                         (dt_env == int(DEVICE_TYPE_DCBranch))
                         & np.isin(

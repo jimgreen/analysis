@@ -3173,6 +3173,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _measurement_runtime_array_cache_key(self) -> Tuple[object, ...]:
         return (
+            obj_id_key(self),
             id(getattr(self, "_ac_node_plan_pos", None)),
             id(getattr(self, "_ac_branch_plan_i", None)),
             id(getattr(self, "_ac_branch_plan_j", None)),
@@ -12041,8 +12042,25 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if va_g_st <= max(1e-4, 100.0 * self.tol) and sw_g_st <= max(5e-3, 5000.0 * self.tol):
                             converged = True
                             max_correction = min(max_correction, max(va_g_st, sw_g_st))
-                        elif max_correction <= 5e-3 and va_g_st <= max(5e-4, 500.0 * self.tol):
-                            converged = True
+                        elif (
+                            max_correction <= 5e-3
+                            and va_g_st <= max(5e-4, 500.0 * self.tol)
+                            and sw_g_st <= max(1e-2, 1.0e4 * self.tol)
+                        ):
+                            # 阻尼打满滞留分支须同时满足辅助状态梯度有界且无严重零注入功率平衡违约，防止未收敛滞留点误认证
+                            zi_ok_st = True
+                            _tbl_st = self._common_measurement_plan_table(measurement_plan_tables).table
+                            if _tbl_st is not None and int(_tbl_st.idx.size) == n_meas:
+                                _zi_r_st = select_tight_equality_rows(
+                                    (np.asarray(_tbl_st.device_type_code, dtype=np.int16) == DEVICE_TYPE_ACPowerBalance)
+                                    & np.asarray(_tbl_st.valid, dtype=bool),
+                                    weight,
+                                    min_hard_weight=1.0e4,
+                                )
+                                if _zi_r_st.size > 0 and float(np.max(np.abs(residual[_zi_r_st]))) > 1.0e-2:
+                                    zi_ok_st = False
+                            if zi_ok_st:
+                                converged = True
                 final_quantities_current = factor_is_current_weights
                 break
 
@@ -13066,6 +13084,80 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 self._record_profile_time("solve.final_residual_objective", time.perf_counter() - start)
         alm_was_skipped = False
         alm_did_update_x = False
+
+        def _try_run_ac_terminal_alm(*, refresh_jacobian: bool = False) -> None:
+            nonlocal x, objective, residual_inf, final_quantities_current
+            nonlocal alm_was_skipped, alm_did_update_x, wb_solver, H, gain
+            ac_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
+            if ac_tbl_alm is None or int(ac_tbl_alm.idx.size) != n_meas:
+                return
+            ac_dt_alm = np.asarray(ac_tbl_alm.device_type_code, dtype=np.int16)
+            ac_val_alm = np.asarray(ac_tbl_alm.valid, dtype=bool)
+            ac_zi_rows = select_tight_equality_rows(
+                (ac_dt_alm == DEVICE_TYPE_ACPowerBalance) & ac_val_alm,
+                weight,
+                min_hard_weight=1.0e4,
+            )
+            if ac_zi_rows.size <= 0:
+                return
+            best_ac_zi = float(np.max(np.abs(residual[ac_zi_rows])))
+            if not (np.isfinite(best_ac_zi) and best_ac_zi > 5.0e-5):
+                return
+            if _skip_terminal_alm:
+                alm_was_skipped = True
+                return
+
+            def _clip_ac_alm(_xb_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
+                out_a = raw_a.copy()
+                if self.base_switch_re > self.n_angle:
+                    out_a[self.n_angle : self.base_switch_re] = np.clip(
+                        out_a[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
+                    )
+                if self.n_angle > 0:
+                    out_a[: self.n_angle] = np.clip(
+                        out_a[: self.n_angle], a_min_bound, a_max_bound
+                    )
+                return out_a
+
+            def _eval_ac_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                ze_a = np.empty_like(z_est)
+                res_a = np.empty_like(residual)
+                self.evaluate(cand_a, measurement_plan_tables, out=ze_a)
+                self._measurement_residual(z, ze_a, measurement_plan_tables, out=res_a)
+                return ze_a, res_a
+
+            x_ap, ze_ap, res_ap, did_ap, _final_ac_zi = run_equilibrated_alm_manifold_projection(
+                x,
+                z_est,
+                residual,
+                weight,
+                ac_zi_rows,
+                evaluate_fn=_eval_ac_alm,
+                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
+                clip_bounds_fn=_clip_ac_alm,
+                valid_state_fn=lambda xv: not _state_out_of_bounds(xv),
+                tol_eq=1.0e-5,
+                gamma=1.0e3,
+                max_outer=(3 if not converged else 4),
+                max_inner=3,
+            )
+            if did_ap:
+                x = x_ap
+                z_est[:] = ze_ap
+                residual[:] = res_ap
+                objective = self._weighted_objective(weight, residual)
+                residual_inf = (
+                    float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                    if active_weight_mask is not None
+                    else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
+                )
+                final_quantities_current = False
+                alm_did_update_x = True
+                wb_solver = None
+                if refresh_jacobian:
+                    H = self.jacobian_sparse(x, measurement_plan_tables)
+                    gain = (H.T @ (diags(weight) @ H)).tocsr() if self.n_state <= 5000 else None
+
         # 交流全有效母线基尔霍夫功率守恒行终末增广拉格朗日（ALM）精修：不放大主迭代条件数即可消除混联与强粗差牵拉
         ac_alm_ready = (
             (
@@ -13080,68 +13172,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and (not coarse_stopped)
         )
         if ac_alm_ready:
-            ac_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
-            if ac_tbl_alm is not None and int(ac_tbl_alm.idx.size) == n_meas:
-                ac_dt_alm = np.asarray(ac_tbl_alm.device_type_code, dtype=np.int16)
-                ac_val_alm = np.asarray(ac_tbl_alm.valid, dtype=bool)
-                ac_zi_rows = select_tight_equality_rows(
-                    (ac_dt_alm == DEVICE_TYPE_ACPowerBalance) & ac_val_alm,
-                    weight,
-                    min_hard_weight=1.0e4,
-                )
-                if ac_zi_rows.size > 0:
-                    best_ac_zi = float(np.max(np.abs(residual[ac_zi_rows])))
-                    if np.isfinite(best_ac_zi) and best_ac_zi > 5.0e-5:
-                        if _skip_terminal_alm:
-                            alm_was_skipped = True
-                        else:
-                            def _clip_ac_alm(_xb_a: np.ndarray, raw_a: np.ndarray) -> np.ndarray:
-                                out_a = raw_a.copy()
-                                if self.base_switch_re > self.n_angle:
-                                    out_a[self.n_angle : self.base_switch_re] = np.clip(
-                                        out_a[self.n_angle : self.base_switch_re], v_min_bound, v_max_bound
-                                    )
-                                if self.n_angle > 0:
-                                    out_a[: self.n_angle] = np.clip(
-                                        out_a[: self.n_angle], a_min_bound, a_max_bound
-                                    )
-                                return out_a
-
-                            def _eval_ac_alm(cand_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                                ze_a = np.empty_like(z_est)
-                                res_a = np.empty_like(residual)
-                                self.evaluate(cand_a, measurement_plan_tables, out=ze_a)
-                                self._measurement_residual(z, ze_a, measurement_plan_tables, out=res_a)
-                                return ze_a, res_a
-
-                            x_ap, ze_ap, res_ap, did_ap, final_ac_zi = run_equilibrated_alm_manifold_projection(
-                                x,
-                                z_est,
-                                residual,
-                                weight,
-                                ac_zi_rows,
-                                evaluate_fn=_eval_ac_alm,
-                                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
-                                clip_bounds_fn=_clip_ac_alm,
-                                valid_state_fn=lambda xv: not _state_out_of_bounds(xv),
-                                tol_eq=1.0e-5,
-                                gamma=1.0e3,
-                                max_outer=(3 if not converged else 4),
-                                max_inner=3,
-                            )
-                            if did_ap:
-                                x = x_ap
-                                z_est[:] = ze_ap
-                                residual[:] = res_ap
-                                objective = self._weighted_objective(weight, residual)
-                                residual_inf = (
-                                    float(np.linalg.norm(residual[active_weight_mask], np.inf))
-                                    if active_weight_mask is not None
-                                    else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
-                                )
-                                final_quantities_current = False
-                                alm_did_update_x = True
-                                wb_solver = None
+            _try_run_ac_terminal_alm(refresh_jacobian=False)
         if box_pin_cache.get("solver") is not None:
             try:
                 box_pin_cache["solver"]._reset_pardiso()
@@ -13333,7 +13364,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if va_g_chk <= max(1e-4, 100.0 * self.tol) and all_g_chk <= sw_tol_chk:
                         converged = True
                         max_correction = min(max_correction, max(va_g_chk, all_g_chk))
-                        if _skip_terminal_alm:
+                        # KKT 升格 converged=True 后若此前尚未跑终端 ALM（例如 3<=iteration<8），立即补跑或标 skipped，杜绝漏投影
+                        if not alm_did_update_x and not alm_was_skipped:
+                            _try_run_ac_terminal_alm(refresh_jacobian=True)
+                        elif _skip_terminal_alm:
                             alm_was_skipped = True
         if observability is None:
             if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:

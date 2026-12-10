@@ -7,11 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional, Sequence
 import sys
+import weakref
 
 import numpy as np
 from scipy.sparse import bmat, coo_matrix, csc_matrix, csr_matrix
 from scipy.sparse.linalg import MatrixRankWarning, spsolve
 import warnings
+import zlib
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -27,6 +29,7 @@ from lfcore._sparse_pattern import (
     build_raw_sum_plan,
 )
 from lfcore.common import allocate_limited_residual, normalize_result_mode
+from lfcore.solver_common import run_sparse_lm_fallback as _run_sparse_lm_fallback
 from model.fluid_model import (
     GAIN_CONTROL,
     PRESSURE_CONTROL,
@@ -749,8 +752,22 @@ class FluidPowerFlowCalc:
         return potential, edge_flow, derivative
 
     def _get_hydraulic_jac_plan(self, net, n_balance: int, n_reg: int, residual_size: int):
-        key = (id(net), int(n_balance), int(n_reg), int(residual_size), int(self.hydraulic_state_count))
-        if self._hydraulic_jac_plan_key == key and self._hydraulic_jac_plan is not None:
+        # 结合弱引用身份校验与拓扑/压比内容摘要，防止 id(net) ABA 复用与原地改参导致脏水力计划命中
+        edge_sig = (
+            zlib.crc32(np.ascontiguousarray(net.edge_i)),
+            zlib.crc32(np.ascontiguousarray(net.edge_j)),
+            zlib.crc32(np.ascontiguousarray(net.edge_ratio, dtype=np.float64)),
+            zlib.crc32(np.ascontiguousarray(net.passive_edge_pos)),
+            zlib.crc32(np.ascontiguousarray(net.regulated_edge_pos)),
+        )
+        key = (id(net), int(n_balance), int(n_reg), int(residual_size), int(self.hydraulic_state_count), edge_sig)
+        cached_ref = getattr(self, "_hydraulic_jac_plan_net_ref", None)
+        if (
+            self._hydraulic_jac_plan_key == key
+            and self._hydraulic_jac_plan is not None
+            and cached_ref is not None
+            and cached_ref() is net
+        ):
             return self._hydraulic_jac_plan
 
         row_parts = []
@@ -897,6 +914,10 @@ class FluidPowerFlowCalc:
         }
         self._hydraulic_jac_plan_key = key
         self._hydraulic_jac_plan = plan
+        try:
+            self._hydraulic_jac_plan_net_ref = weakref.ref(net)
+        except TypeError:
+            self._hydraulic_jac_plan_net_ref = None
         return plan
 
     def _hydraulic_residual_and_jacobian(
@@ -1414,6 +1435,7 @@ class FluidPowerFlowCalc:
         cross_rows = [] if return_jacobian else None
         cross_cols = [] if return_jacobian else None
         cross_data = [] if return_jacobian else None
+        inflow_terms = {} if return_jacobian else None
 
         def add_temp(row: int, col: int, value: float) -> None:
             if return_jacobian:
@@ -1435,10 +1457,16 @@ class FluidPowerFlowCalc:
             add_temp(downstream, downstream, mass)
             add_temp(downstream, upstream, -mass * attenuation)
             if return_jacobian:
-                derivative_mass = transport_gap - attenuation * loss / max(mass, 1e-9) * (
-                    upstream_value - ambient
-                )
-                derivative_flow = np.sign(float(flow)) * derivative_mass
+                # 仅在 mass > 1e-9 时衰减因子随 mass 变化；mass <= 1e-9 钳位区间衰减因子为常数，导数严格不含 loss/1e-9 项
+                if mass > 1e-9:
+                    derivative_mass = transport_gap - attenuation * loss / mass * (
+                        upstream_value - ambient
+                    )
+                else:
+                    derivative_mass = transport_gap
+                sgn_f = float(np.sign(float(flow)))
+                derivative_flow = sgn_f * derivative_mass
+                inflow_terms.setdefault(downstream, []).append((False, edge_pos, sgn_f))
                 self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
@@ -1483,6 +1511,7 @@ class FluidPowerFlowCalc:
             residual[state] += mass * gap
             add_temp(state, state, mass)
             if return_jacobian:
+                inflow_terms.setdefault(state, []).append((True, source_pos, float(flow_derivative_scale)))
                 self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
@@ -1591,10 +1620,23 @@ class FluidPowerFlowCalc:
                 continue
             phi = 1.0 - max(0.0, m_in) / zero_blend_mass
             m_pad = zero_anchor_scale * phi * phi
-            residual[state_pos] += m_pad * (
-                temperature[state_pos] - net.initial_temperature_state[state_pos]
-            )
+            t_gap_pad = float(temperature[state_pos] - net.initial_temperature_state[state_pos])
+            residual[state_pos] += m_pad * t_gap_pad
             add_temp(state_pos, state_pos, m_pad)
+            if return_jacobian and m_in > 0.0 and state_pos in inflow_terms:
+                dm_pad_dm = -2.0 * zero_anchor_scale * phi / zero_blend_mass
+                scale_pad = dm_pad_dm * t_gap_pad
+                if scale_pad != 0.0:
+                    for is_src, idx_p, d_sc in inflow_terms[state_pos]:
+                        self._append_scaled_csr_row(
+                            cross_rows,
+                            cross_cols,
+                            cross_data,
+                            state_pos,
+                            source_jacobian if is_src else edge_jacobian,
+                            idx_p,
+                            scale_pad * d_sc,
+                        )
 
         fixed_states = net.fixed_temperature_state_pos
         if fixed_states.size:
@@ -1677,6 +1719,7 @@ class FluidPowerFlowCalc:
                 local_cols.append(int(col))
                 local_data.append(float(value))
 
+        steam_inflow_terms = {} if return_jacobian else None
         for edge_pos, flow in enumerate(edge_flow.tolist()):
             if abs(flow) <= 1e-12:
                 continue
@@ -1695,9 +1738,14 @@ class FluidPowerFlowCalc:
             add_local(downstream, downstream, mass)
             add_local(downstream, upstream, -mass * attenuation)
             if return_jacobian:
-                derivative_mass = gap - attenuation * loss / max(mass, 1e-9) * (
-                    enthalpy[upstream] - ambient
-                )
+                if mass > 1e-9:
+                    derivative_mass = gap - attenuation * loss / mass * (
+                        enthalpy[upstream] - ambient
+                    )
+                else:
+                    derivative_mass = gap
+                sgn_s = float(np.sign(float(flow)))
+                steam_inflow_terms.setdefault(downstream, []).append((False, edge_pos, sgn_s))
                 self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
@@ -1705,7 +1753,7 @@ class FluidPowerFlowCalc:
                     downstream,
                     edge_jacobian,
                     edge_pos,
-                    np.sign(float(flow)) * derivative_mass,
+                    sgn_s * derivative_mass,
                 )
 
         source_state = net.source_node_pos
@@ -1718,6 +1766,7 @@ class FluidPowerFlowCalc:
             residual[node] += flow * gap
             add_local(node, node, flow)
             if return_jacobian:
+                steam_inflow_terms.setdefault(node, []).append((True, source_pos, 1.0))
                 self._append_scaled_csr_row(
                     cross_rows,
                     cross_cols,
@@ -1760,8 +1809,23 @@ class FluidPowerFlowCalc:
                 continue
             phi = 1.0 - max(0.0, m_in) / steam_blend_mass
             m_pad = steam_anchor_scale * phi * phi
-            residual[node] += m_pad * (enthalpy[node] - net.node_enthalpy[node])
+            h_gap_pad = float(enthalpy[node] - net.node_enthalpy[node])
+            residual[node] += m_pad * h_gap_pad
             add_local(node, node, m_pad)
+            if return_jacobian and m_in > 0.0 and node in steam_inflow_terms:
+                dm_pad_dm = -2.0 * steam_anchor_scale * phi / steam_blend_mass
+                scale_pad = dm_pad_dm * h_gap_pad
+                if scale_pad != 0.0:
+                    for is_src, idx_p, d_sc in steam_inflow_terms[node]:
+                        self._append_scaled_csr_row(
+                            cross_rows,
+                            cross_cols,
+                            cross_data,
+                            node,
+                            source_jacobian if is_src else edge_jacobian,
+                            idx_p,
+                            scale_pad * d_sc,
+                        )
 
         if not return_jacobian:
             return residual, None, None
@@ -2101,13 +2165,49 @@ class FluidPowerFlowCalc:
             self.normF = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
             if self.normF < self.tol:
                 self.converged = True
+        # 若纯牛顿线搜索停滞或超最大迭代（且允许 >= 3 次迭代），启动稀疏行均衡 LM 信赖域回退
+        if (not self.converged) and int(self.max_iter) >= 3 and self.total_vars > 0 and self.total_vars == self.total_eq:
+            n_free_p = int(self.network.free_node_pos.size)
+
+            def _proj_fluid(cand_x: np.ndarray) -> np.ndarray:
+                out = np.asarray(cand_x, dtype=np.float64).copy()
+                if n_free_p > 0:
+                    out[:n_free_p] = np.maximum(out[:n_free_p], minimum)
+                return out
+
+            def _eval_res_lm(cand_x: np.ndarray) -> np.ndarray:
+                return self._residual_and_jacobian(cand_x, return_jacobian=False)[0]
+
+            def _eval_jac_lm(cand_x: np.ndarray):
+                return self._residual_and_jacobian(cand_x, return_jacobian=True)[1]
+
+            lm_ok, lm_x, _lm_F, lm_norm, lm_iters = _run_sparse_lm_fallback(
+                x,
+                _eval_res_lm,
+                _eval_jac_lm,
+                tol=float(self.tol),
+                max_iter=max(int(self.max_iter) * 2, 60),
+                candidate_projector=_proj_fluid,
+                verbose=bool(self.verbose),
+                tag=f"{self.network.prefix.lower()}_lf",
+            )
+            if lm_ok:
+                x = lm_x
+                self.converged = True
+                self.normF = float(lm_norm)
+                self.iterations = int(self.iterations + lm_iters)
+                self.failure_reason = ""
+            elif np.isfinite(lm_norm) and lm_norm < self.normF:
+                x = lm_x
+                self.normF = float(lm_norm)
+                self.iterations = int(self.iterations + lm_iters)
         # 耦合热/蒸汽传输精确线性后代精修：
         # 固定已收敛的水力流量后，温度/比焓传输方程严格线性；当水力压差浮点底噪放宽 eff_res_tol
         # 或极微流支路质量加权导致 mass * ΔT 被压缩在容差下掩盖真实温差时，补做 1 步精确线性后代求解消除残余温差。
         if self.converged and is_coupled_transport and self.total_vars > n_hyd and n_hyd > 0:
             try:
                 hyd_x_fin = np.asarray(x[:n_hyd], dtype=np.float64)
-                pot_fin, ef_fin = self._state_potential_and_flow(hyd_x_fin)
+                pot_fin, ef_fin, _ = self._state_potential_and_flow(hyd_x_fin, return_derivative=False)
                 sf_fin = self._source_flows(hyd_x_fin, ef_fin)[0]
                 zero_ej = csr_matrix((len(self.network.edges), n_hyd), dtype=np.float64)
                 zero_sj = csr_matrix((len(self.network.sources), n_hyd), dtype=np.float64)
@@ -2143,7 +2243,7 @@ class FluidPowerFlowCalc:
                             f_h_fin = self._hydraulic_residual_and_jacobian(hyd_x_fin, return_jacobian=False)[0]
                             fh_norm_fin = float(np.linalg.norm(f_h_fin, np.inf)) if f_h_fin.size else 0.0
                             self.normF = max(fh_norm_fin, ft_norm_new)
-            except Exception:
+            except (MatrixRankWarning, RuntimeError, ValueError):
                 pass
         self.commit_state(
             x,
@@ -2864,10 +2964,18 @@ class FluidPowerFlowCalc:
             source_return_temperature = self.return_temperature[
                 net.source_return_node_pos
             ].copy()
+            # 与 full 对象结果口径严格对齐：反向运行热汇回注回水管网时按回水设定温度精确计热功率
+            source_ret_for_heat = source_return_temperature.copy()
+            for sp_i in range(int(self.source_flow.size)):
+                if (
+                    float(self.source_flow[sp_i]) < -THERMAL_ZERO_FLOW_TOLERANCE
+                    and self._reverse_source_returns_to_return_circuit(sp_i)
+                ):
+                    source_ret_for_heat[sp_i] = float(net.source_return_temperature_set[sp_i])
             source_heat_power = (
                 self.source_flow
                 * float(net.medium.heat_capacity)
-                * (source_supply_temperature - source_return_temperature)
+                * (source_supply_temperature - source_ret_for_heat)
             )
             arrays["source_supply_temperature"] = source_supply_temperature
             arrays["source_return_temperature"] = source_return_temperature

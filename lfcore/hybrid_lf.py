@@ -2030,7 +2030,7 @@ class HybridPowerFlowCalc:
                     residual[plan.electric.balance_row] += (
                         plan.electric.correction_sign * (electric_target - electric_base)
                     )
-                if plan.coupling.control_type == "P":
+                if plan.coupling.control_type == "P" and source_flow > 1.0e-10:
                     boundary_delta = controlled_value - plan.supply_temperature_set
                     residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
                 residual[plan.eq_row] = electric_heat_balance_residual(
@@ -2055,7 +2055,7 @@ class HybridPowerFlowCalc:
                         cols.append(plan.state_col)
                         data.append(plan.electric.correction_sign)
 
-                if plan.coupling.control_type == "P":
+                if plan.coupling.control_type == "P" and source_flow > 1.0e-10:
                     rows.append(plan.heat_temperature_eq_row)
                     cols.append(plan.state_col)
                     data.append(-source_flow)
@@ -2111,7 +2111,7 @@ class HybridPowerFlowCalc:
                     residual[plan.gas.balance_row] += (
                         plan.gas.correction_sign * (gas_target - gas_base)
                     )
-                if plan.coupling.control_type == "FLOW":
+                if plan.coupling.control_type == "FLOW" and heat_flow > 1.0e-10:
                     boundary_delta = controlled_value - plan.supply_temperature_set
                     residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
                 residual[plan.eq_row] = gas_heat_balance_residual(
@@ -2134,7 +2134,7 @@ class HybridPowerFlowCalc:
                         rows.append(plan.gas.balance_row)
                         cols.append(plan.state_col)
                         data.append(plan.gas.correction_sign)
-                if plan.coupling.control_type == "FLOW":
+                if plan.coupling.control_type == "FLOW" and heat_flow > 1.0e-10:
                     rows.append(plan.heat_temperature_eq_row)
                     cols.append(plan.state_col)
                     data.append(-heat_flow)
@@ -2736,6 +2736,7 @@ class HybridPowerFlowCalc:
                 )
                 conv.v_dc_set = float(value[0])
             self._validate_dcac_ac_terminal_control(conv.idx, ac_pos, ac_ctrl)
+            self._validate_dcac_dc_terminal_control(conv.idx, dc_pos, dc_ctrl)
             conv.is_alive = True
             self.dcac_converters.append((conv, ac_pos, dc_pos))
         self.N_dcac = len(self.dcac_converters)
@@ -2783,6 +2784,26 @@ class HybridPowerFlowCalc:
             f"DCACConverter[{converter_idx}] 的 AC 端 {ac_control_type} 控制与"
             f"拓扑后母线已有的 {current_type} 控制重复"
         )
+
+    def _validate_dcac_dc_terminal_control(self, converter_idx, dc_pos, dc_control_type):
+        """Reject duplicate DC voltage controls on DC Slack or DCDC voltage-controlled buses."""
+        if dc_control_type != "V" or self.dc_calc is None:
+            return
+        dc_pos_i = int(dc_pos)
+        slack_nodes = getattr(self.dc_calc, "slack_node_arr", None)
+        if slack_nodes is not None and slack_nodes.size and np.any(slack_nodes == dc_pos_i):
+            raise ValueError(
+                f"DCACConverter[{converter_idx}] 的 DC 端 V 控制与 DC 母线 pos={dc_pos_i} 已有的 Slack 定压控制重复"
+            )
+        if getattr(self.dc_calc, "N_dcdc", 0) > 0:
+            i_v = getattr(self.dc_calc, "dcdc_i_ctrl_v_mask", None)
+            j_v = getattr(self.dc_calc, "dcdc_j_ctrl_v_mask", None)
+            conflict_i = i_v is not None and np.any(i_v) and np.any(self.dc_calc.dcdc_i[i_v] == dc_pos_i)
+            conflict_j = j_v is not None and np.any(j_v) and np.any(self.dc_calc.dcdc_j[j_v] == dc_pos_i)
+            if conflict_i or conflict_j:
+                raise ValueError(
+                    f"DCACConverter[{converter_idx}] 的 DC 端 V 控制与 DC 母线 pos={dc_pos_i} 已有的 DCDC 定压控制重复"
+                )
 
     def _prepare_dcac_converters_from_ppc(self):
         table = self.network.ppc.get("dcac")
@@ -2856,6 +2877,11 @@ class HybridPowerFlowCalc:
                     DCAC_DC_CONTROL_LABEL.get(int(dc_control_code), "NONE"),
                 )
                 self._validate_dcac_ac_terminal_control(int(idx), ac_solver_pos, ac_ctrl_label)
+                self._validate_dcac_dc_terminal_control(
+                    int(idx),
+                    int(dc_pos[len(ac_control_codes)]),
+                    dc_ctrl_label,
+                )
                 ac_control_codes.append(DCAC_AC_CONTROL_CODE[ac_ctrl_label])
                 dc_control_codes.append(DCAC_DC_CONTROL_CODE[dc_ctrl_label])
         self.N_dcac = len(rows)
@@ -3384,13 +3410,14 @@ class HybridPowerFlowCalc:
         return x
 
     def _cached_state_values(self, ac_x, dc_x):
-        """Reuse AC sub-solver state cache after AC residual/Jacobian evaluation."""
+        """Reuse AC sub-solver state cache only when it belongs to the current ac_x."""
         ac_theta = ac_V = None
         dc_V = None
         if self.ac_calc is not None:
             cache = getattr(self.ac_calc, "_cache", {})
-            ac_theta = cache.get("theta")
-            ac_V = cache.get("V")
+            state_owner = getattr(self.ac_calc, "_state_x_obj", None)
+            ac_theta = cache.get("theta") if state_owner is ac_x else None
+            ac_V = cache.get("V") if state_owner is ac_x else None
             if ac_theta is None or ac_V is None:
                 ac_theta, ac_V, _, _ = self.ac_calc._extract_state_vars(ac_x)
         if self.dc_calc is not None:
@@ -4726,6 +4753,8 @@ class HybridPowerFlowCalc:
                 is_diverged = (not np.isfinite(self.normF)) or (self.normF > div_thr)
             if is_diverged:
                 initial_diverged = (it == 0)
+                # 先拷贝当前残差，防止 LM 回退内部复用共享 _electric_residual_work 覆写 F 导致失败时子网范数错配
+                F_saved = F.copy()
                 if (
                     (not initial_diverged)
                     and int(self.max_iter) >= 3
@@ -4738,10 +4767,11 @@ class HybridPowerFlowCalc:
                             if self.fluid_calcs
                             else None
                         ),
+                        on_jacobian_fn=(_update_row_conditioning if self.fluid_calcs else None),
                     )
                 ):
                     return 0
-                sync_sub_norms(F)
+                sync_sub_norms(F_saved)
                 self.failure_reason = f"第 {it + 1} 次迭代残差发散 (|F|={self.normF:.2e})"
                 if self.verbose:
                     print(self.failure_reason)
@@ -4753,7 +4783,7 @@ class HybridPowerFlowCalc:
                 try:
                     delta = adaptive_factor.solve_reused(F, x, self.normF)
                     if np.all(np.isfinite(delta)):
-                        x -= delta
+                        x = x - delta
                         continue
                 except (RuntimeError, ValueError, ArithmeticError):
                     pass
@@ -4784,7 +4814,8 @@ class HybridPowerFlowCalc:
                 F_solve = F * r_inv
 
             try:
-                if reusable_factorizer is None:
+                # 多能流体耦合下流向反转与微流切换会动态改变雅可比非零结构，仅在纯电固定结构模式复用符号分析
+                if reusable_factorizer is None and not self.fluid_calcs:
                     reusable_factorizer = _make_reusable_factorizer(J_solve, resolved_name)
                 factor = (
                     reusable_factorizer.factor(J_solve)
@@ -4813,7 +4844,7 @@ class HybridPowerFlowCalc:
                 if col_eq_scale is not None:
                     delta = np.asarray(delta, dtype=np.float64) * col_eq_scale
             if not self.fluid_calcs:
-                x -= delta
+                x = x - delta
                 continue
             # 方程定义为 F(x)=0，Newton 方向为 -J^{-1}F。针对多能耦合中蒸汽/热力热焓方程（10^3 kW 级）
             # 与质量/标幺电功率方程（10^-2 级）并存的跨量纲失配，构建雅可比行二范数均衡价值函数做线搜索。
@@ -4942,6 +4973,7 @@ class HybridPowerFlowCalc:
                     self.x = x
                     self._write_back()
                     return 0
+                F_saved_ls = F.copy()
                 if self._try_sparse_lm_fallback(
                     x,
                     bounded_candidate=bounded_candidate if self.fluid_calcs else None,
@@ -4951,13 +4983,16 @@ class HybridPowerFlowCalc:
                         if self.fluid_calcs
                         else None
                     ),
+                    on_jacobian_fn=(_update_row_conditioning if self.fluid_calcs else None),
                 ):
                     return 0
+                sync_sub_norms(F_saved_ls)
                 self.failure_reason = "global Newton line search could not reduce the residual"
                 self.x = x
                 self._write_back()
                 return -1
 
+        F_saved_end = F.copy()
         if int(self.max_iter) >= 3 and self._try_sparse_lm_fallback(
             x_start if not self.fluid_calcs else x,
             bounded_candidate=bounded_candidate if self.fluid_calcs else None,
@@ -4967,10 +5002,11 @@ class HybridPowerFlowCalc:
                 if self.fluid_calcs
                 else None
             ),
+            on_jacobian_fn=(_update_row_conditioning if self.fluid_calcs else None),
         ):
             return 0
 
-        sync_sub_norms(F)
+        sync_sub_norms(F_saved_end)
         self.failure_reason = f"未在最大迭代次数 {self.max_iter} 内收敛 (|F|={self.normF:.2e})"
         if self.verbose:
             print(f"达到最大迭代次数 {self.max_iter}，未收敛")
@@ -4985,6 +5021,7 @@ class HybridPowerFlowCalc:
         bounded_candidate=None,
         sync_sub_norms=None,
         is_converged_fn=None,
+        on_jacobian_fn=None,
     ) -> bool:
         """在常规全局牛顿发散或线搜索停滞时，调用稀疏行均衡 LM 信赖域回退求解。"""
         if x_init.size == 0 or int(self.total_vars) != int(self.total_eq):
@@ -5013,6 +5050,8 @@ class HybridPowerFlowCalc:
 
         def _eval_jac(cand_x: np.ndarray):
             _, j_mat = self._build_newton_system(cand_x, return_jacobian=True)
+            if on_jacobian_fn is not None and j_mat is not None:
+                on_jacobian_fn(j_mat, cand_x)
             return j_mat
 
         lm_starts = [x_init]
@@ -5289,13 +5328,31 @@ class HybridPowerFlowCalc:
                             if np.all(np.isfinite(d_th_wb)) and float(np.max(np.abs(d_th_wb))) > 1.0e-10:
                                 x_ref_wb = x.copy()
                                 x_ref_wb[th_c_arr] -= d_th_wb
+                                # 对蒸汽比焓与能量耦合变量施加物理下界投影，防止精修步越界触发 ValueError 被吞
+                                for s_name_p, s_calc_p in self.fluid_calcs.items():
+                                    if getattr(s_calc_p.network, "steam", False) and s_calc_p.total_vars > 0:
+                                        st_sl_p = self.fluid_state_slices[s_name_p]
+                                        h_s = st_sl_p.start + s_calc_p.base_enthalpy
+                                        h_e = st_sl_p.stop
+                                        min_h_p = max(
+                                            float(s_calc_p.network.medium.feedwater_enthalpy),
+                                            float(np.max(s_calc_p.network.load_condensate_enthalpy))
+                                            if s_calc_p.network.load_condensate_enthalpy.size
+                                            else -np.inf,
+                                        ) + 1.0e-6
+                                        x_ref_wb[h_s:h_e] = np.maximum(x_ref_wb[h_s:h_e], min_h_p)
+                                if self.energy_coupling_state_slice.stop > self.energy_coupling_state_slice.start:
+                                    x_ref_wb[self.energy_coupling_state_slice] = np.maximum(
+                                        x_ref_wb[self.energy_coupling_state_slice], 0.0
+                                    )
                                 f_ref_wb = self.get_f(x_ref_wb)
                                 new_th_inf = float(np.linalg.norm(f_ref_wb[th_r_arr], np.inf))
                                 if np.isfinite(new_th_inf) and new_th_inf < old_th_inf:
                                     x = x_ref_wb
                                     self.x = x
                                     global_f = f_ref_wb
-            except Exception:
+                                    self.normF = float(np.linalg.norm(global_f, np.inf)) if global_f.size else 0.0
+            except (RuntimeError, ValueError, ArithmeticError):
                 pass
         fp_fl_wb = getattr(self, "_last_row_fp_floor", None)
         for name, calc in self.fluid_calcs.items():

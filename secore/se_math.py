@@ -2683,12 +2683,14 @@ class CholmodAAtNormalEquationSolver:
                         indptr_crc = None
                         if self.assume_fixed_pattern:
                             ip_cache = self._indptr_crc_cache
+                            # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_csc)，
+                            # 同时比对 id(A_csc.indptr) 彻底消除死缓存与 ABA 风险
                             if (
                                 ip_cache is not None
                                 and ip_cache[0] == id(A_csc.indptr)
                                 and ip_cache[1] == tuple(A_csc.shape)
                                 and ip_cache[2] == int(A_csc.nnz)
-                                and match_weakref_or_obj(ip_cache[3], A_csc.indptr)
+                                and match_weakref_or_obj(ip_cache[3], A_csc)
                             ):
                                 indptr_crc = ip_cache[4]
                         if indptr_crc is None:
@@ -2698,7 +2700,7 @@ class CholmodAAtNormalEquationSolver:
                                     id(A_csc.indptr),
                                     tuple(A_csc.shape),
                                     int(A_csc.nnz),
-                                    make_weakref_or_none(A_csc.indptr),
+                                    make_weakref_or_none(A_csc),
                                     indptr_crc,
                                 )
                         indptr_sig = (
@@ -4795,10 +4797,12 @@ def apply_falsifiable_scale_memory(
         else:
             rho_trunc = 1.0
         cur_ok_for_release = (require_cur_le is None) or (eff_v <= float(require_cur_le))
+        # 允许 n_cur <= n_ref：当跨桶涂抹或首轮未收敛污染在删掉其他桶粗差后骤降时，本桶 n_cur == n_ref 且 rho_trunc == 1.0，
+        # 恰是污染证伪的最确凿信号，不得因严格 < 锁死旧污染记忆
         if (
             n_ref > 0
             and n_cur > 0
-            and n_cur < n_ref
+            and n_cur <= n_ref
             and cur_ok_for_release
             and mem_val > 0.0
             and eff_v < 0.55 * max(rho_trunc, 0.25) * mem_val
@@ -5385,10 +5389,10 @@ def compute_adaptive_bad_threshold(
                     rho_tr_h = _half_normal_quantile(0.5 * (1.0 - frac_h)) / 0.6744897501960817
                 else:
                     rho_tr_h = 1.0
-                # 删坏后若净乘性系数骤降超截尾理论下界（或单调性被证伪），释放首轮粗差淹没污染的历史异方差记忆
+                # 删坏后（含跨桶删坏 n_stat_c == n_ref_h）若净乘性系数骤降超截尾理论下界（或单调性被证伪），释放污染记忆
                 if (
                     n_ref_h > 0
-                    and n_stat_c < n_ref_h
+                    and n_stat_c <= n_ref_h
                     and (
                         (not het_identifiable)
                         or (mem_a > 0.0 and alpha_cur < 0.55 * max(rho_tr_h, 0.25) * mem_a)
@@ -5665,7 +5669,7 @@ def compute_adaptive_bad_threshold(
                     if (
                         n_ref_j > 0
                         and n_now > 0
-                        and n_now < n_ref_j
+                        and n_now <= n_ref_j
                         and (
                             (not identifiable)
                             or (mv > 0.0 and cur_v < 0.55 * max(rtr, 0.25) * mv)
@@ -7109,7 +7113,9 @@ def _woodbury_get_cached_u_columns(
     n = int(H_csr.shape[1])
     b = int(pos_arr.size)
     pos_list = [int(p) for p in pos_arr.tolist()]
-    cache_tag = (id(base_factor), id(H_csr))
+    # 使用弱引用身份键 + 因子数值版本号 + 矩阵 nnz 防 ABA 复用与原地数值刷新污染 Woodbury 逆列缓存
+    fac_ver = getattr(base_factor, "_numeric_version", getattr(base_factor, "_factor_version", None))
+    cache_tag = (obj_id_key(base_factor), obj_id_key(H_csr), fac_ver, int(H_csr.nnz))
     use_cache = isinstance(u_col_cache, dict)
     if use_cache:
         if u_col_cache.get("_tag") != cache_tag:

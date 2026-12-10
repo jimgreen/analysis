@@ -1006,7 +1006,15 @@ class DCPowerFlowCalc:
         # ---------- 5. 变量定义 ----------
         # 前 N 个变量是节点电压；随后是零阻抗连通分量的 phi。
         # array/summary/none 模式消去 DCDC j 端功率，j 端由损耗方程闭式回算。
-        self.dcdc_eliminate_pj = bool(self.N_dcdc and self._should_eliminate_dcdc_j_power())
+        # 当存在多台 j 侧定压 DCDC 并联控同一母线时禁用消去，保证所有 result_mode 求解完全一致的 p_to 均分物理方程。
+        has_parallel_j_v_share = False
+        if self.N_dcdc > 1:
+            j_v_m0 = self.dcdc_j_ctrl_code == DC_CTRL_V
+            if int(np.count_nonzero(j_v_m0)) > 1:
+                has_parallel_j_v_share = np.unique(self.dcdc_j[j_v_m0]).size < int(np.count_nonzero(j_v_m0))
+        self.dcdc_eliminate_pj = bool(
+            self.N_dcdc and (not has_parallel_j_v_share) and self._should_eliminate_dcdc_j_power()
+        )
         dcdc_var_count = self.N_dcdc if self.dcdc_eliminate_pj else self.N_dcdc * 2
         self.total_vars = self.N + self.N_phi + dcdc_var_count
         x = np.zeros(self.total_vars, dtype=np.float64)
@@ -1094,6 +1102,16 @@ class DCPowerFlowCalc:
             self.dcdc_j_v_share_mask,
             self.dcdc_j_v_ref_idx,
         ) = _build_group_share_metadata(self.dcdc_j, self.dcdc_v_set, self.dcdc_j_ctrl_v_mask)
+        # 校验 DCDC 跨侧（i 侧与 j 侧）定压控同一母线冲突，防止雅可比出现重复定压方程必奇异
+        if self.N_dcdc and np.any(self.dcdc_i_ctrl_v_mask) and np.any(self.dcdc_j_ctrl_v_mask):
+            cross_dc_v = np.intersect1d(
+                self.dcdc_i[self.dcdc_i_ctrl_v_mask],
+                self.dcdc_j[self.dcdc_j_ctrl_v_mask],
+            )
+            if cross_dc_v.size:
+                raise ValueError(
+                    f"DCDCConverter 跨侧（i 侧与 j 侧）对同一 DC 母线 pos={int(cross_dc_v[0])} 施加重复定压控制"
+                )
         if self.N_dcdc:
             if np.any(self.dcdc_i_ctrl_v_mask):
                 i_nodes, inverse = np.unique(self.dcdc_i[self.dcdc_i_ctrl_v_mask], return_inverse=True)
@@ -1130,6 +1148,7 @@ class DCPowerFlowCalc:
         self._prepare_static_jacobian_indices()
         self.G = G
         self.x = x
+        self._initial_flat_x = x.copy()
 
         return
 
@@ -2482,11 +2501,16 @@ class DCPowerFlowCalc:
 
             v_idx = np.asarray(self.unknown_nodes, dtype=np.int64) if hasattr(self, "unknown_nodes") else np.arange(self.N, dtype=np.int64)
             lm_starts = [x_start]
-            x_flat = x_start.copy()
-            if v_idx.size:
-                x_flat[v_idx] = 1.0
-            if self.N < self.total_vars:
-                x_flat[self.N:] = 0.0
+            # 优先复用 prepare() 生成的完整标准高电压初值（保留平衡机零阻抗等电位传播与 DCDC 功率初值）
+            init_flat = getattr(self, "_initial_flat_x", None)
+            if isinstance(init_flat, np.ndarray) and init_flat.size == x_start.size:
+                x_flat = init_flat.copy()
+            else:
+                x_flat = x_start.copy()
+                if v_idx.size:
+                    x_flat[v_idx] = 1.0
+                if self.N < self.total_vars:
+                    x_flat[self.N:] = 0.0
             if float(np.linalg.norm(x_start - x_flat, np.inf)) > 0.15:
                 lm_starts.append(x_flat)
             for lm_x0 in lm_starts:

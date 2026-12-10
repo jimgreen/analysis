@@ -6134,8 +6134,8 @@ class MultiEnergyEstimatorMixin:
                     refreshed_me_fac = None
             self._last_estimate_cholmod_factor = (obj_id_key(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
             self._last_estimate_linear_factor = (obj_id_key(res), refreshed_me_fac) if refreshed_me_fac is not None else None
-            # 原地更新 res.x / residual / H 后必须失效绑定旧 id(res) 的阈值与杠杆缓存，防止下游命中投影前脏缓存
-            for _cache_attr in ("_last_adaptive_bad_threshold", "_last_adaptive_bad_groups", "_last_leverage_cache"):
+            # 原地更新 res.x / residual / H 后必须失效绑定旧 id(res) 的阈值、杠杆、临界掩码与割线缓存，防止下游命中投影前脏缓存
+            for _cache_attr in ("_last_adaptive_bad_threshold", "_last_adaptive_bad_groups", "_last_leverage_cache", "_last_me_critical_mask"):
                 _c_val = getattr(self, _cache_attr, None)
                 if isinstance(_c_val, tuple) and len(_c_val) >= 1 and _c_val[0] == id(res):
                     setattr(self, _cache_attr, None)
@@ -6213,17 +6213,31 @@ class MultiEnergyEstimatorMixin:
                                     if not _valid_fn(cand_th):
                                         continue
                                     ze_th, r_th = _eval_fn(cand_th)
-                                    if float(np.dot(w_kkt_m, r_th * r_th)) < base_th_obj:
+                                    eq_th_ok = (
+                                        eq_rows.size == 0
+                                        or float(np.max(np.abs(r_th[eq_rows]))) <= max(2.0e-3, float(np.max(np.abs(r_chk_m[eq_rows]))) * 1.05)
+                                    )
+                                    if eq_th_ok and float(np.dot(w_kkt_m, r_th * r_th)) < base_th_obj:
                                         res.x = cand_th
                                         res.z_est = ze_th
                                         res.residual = r_th
                                         res.objective = float(self._weighted_objective(w_cur, r_th))
                                         res.residual_inf = float(np.linalg.norm(r_th, np.inf)) if r_th.size else 0.0
                                         res.H = self._multi_energy_jacobian_sparse(cand_th)[rows_arr]
-                                        # 热力子空间消元原地更新了 res.x / res.H，必须同步失效旧线性因子与快照，防终检错配
+                                        # 热力子空间消元原地更新了 res.x / res.H，必须同步失效所有绑定旧 id(res) 的因子、阈值、杠杆与割线缓存
                                         self._last_estimate_cholmod_factor = None
                                         self._last_estimate_linear_factor = None
                                         self._last_factor_snapshot = None
+                                        for _th_ca in (
+                                            "_last_adaptive_bad_threshold",
+                                            "_last_adaptive_bad_groups",
+                                            "_last_leverage_cache",
+                                            "_last_me_critical_mask",
+                                            "_last_me_bdr_secant_cache",
+                                        ):
+                                            _th_cv = getattr(self, _th_ca, None)
+                                            if isinstance(_th_cv, tuple) and len(_th_cv) >= 1 and _th_cv[0] == id(res):
+                                                setattr(self, _th_ca, None)
                                         H_csr_m = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
                                         r_chk_m = r_th
                                         th_acc = True
@@ -6256,7 +6270,8 @@ class MultiEnergyEstimatorMixin:
                                 rhs_pu_m = rhs_pu_m + np.asarray(H_eq_pu.T @ lam_star, dtype=np.float64).ravel()
                     except Exception:
                         pass
-                diag_pu_m = sparse_col_sq_sum(H_pu_m, np.maximum(w_kkt_m, w_cur))
+                # 分子与分母严格采用一致的稳健权重 w_kkt_m，杜绝 Cauchy 降权分子配未降权大权重分母人为压小 KKT 梯度比
+                diag_pu_m = sparse_col_sq_sum(H_pu_m, w_kkt_m)
                 if me_v_cols.size:
                     vp_m = res.x[me_v_cols]
                     v_pin_m = me_v_cols[((vp_m <= v_lo + 1.0e-4) & (rhs_pu_m[me_v_cols] < 0.0)) | ((vp_m >= v_hi - 1.0e-4) & (rhs_pu_m[me_v_cols] > 0.0))]

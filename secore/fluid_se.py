@@ -62,6 +62,8 @@ from secore.se_bdr_engine import (
     try_scaled_woodbury_tail_warm_start,
 )
 from secore.se_math import (
+    apply_falsifiable_scale_memory,
+    new_bdr_scale_memory,
     AndersonAccelerator,
     NielsenTrustRegionController,
     projected_box_kkt_residual,
@@ -7730,7 +7732,7 @@ class FluidStateEstimator:
             and (_huber_irls_k is None)
             and (not bdr_was_inexact)
             and (not f_curv_was_exited)
-            and rel_corr_alm_f < self.tol
+            and (rel_corr_alm_f < self.tol or ((not evaluated_at_final_x) and max_correction < self.tol))
         ):
             converged = True
         fluid_alm_ready = (
@@ -7893,7 +7895,12 @@ class FluidStateEstimator:
             and int(iteration) <= int(self._FLAT_STALL_MAX_ITERATIONS)
         ):
             flat_retry_seed = self._flat_start_retry_seed(x0)
-        do_wb_f = (int(getattr(self, "_suppress_write_back_depth", 0)) == 0) if _write_back is None else bool(_write_back)
+        # 若调用方未显式指定 _write_back，仅在已收敛且可观测时自动写回 network，防止发散/不可观测脏状态污染原网络模型
+        do_wb_f = (
+            (int(getattr(self, "_suppress_write_back_depth", 0)) == 0 and bool(result.converged))
+            if _write_back is None
+            else bool(_write_back)
+        )
         if do_wb_f:
             self._write_back_state(x)
         _bdr_acc = getattr(self, "_bdr_iter_accum", None)
@@ -8129,15 +8136,13 @@ class FluidStateEstimator:
             res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
             res.H = self.jacobian_sparse(x_p)
             res.gain = (res.H.T @ (diags(w_cur) @ res.H)).tocsr() if self.state_count <= 5000 else None
-            # 原地更新 res.x / residual / H 后主动失效绑定旧 id(res) 的阈值与割线缓存，防止下游命中投影前脏缓存
+            # 原地更新 res.x / residual / H 后主动失效绑定旧 id(res) 的阈值、杠杆、临界掩码与割线缓存，防止下游命中投影前脏缓存
             self._last_fluid_per_row_thr = None
             self._last_fluid_group_ids = None
-            _sec_f = getattr(self, "_last_bdr_secant_H", None)
-            if isinstance(_sec_f, tuple) and len(_sec_f) >= 1 and _sec_f[0] == id(res):
-                self._last_bdr_secant_H = None
-            _eq_f = getattr(self, "_last_bdr_equil_factor", None)
-            if isinstance(_eq_f, tuple) and len(_eq_f) >= 1 and _eq_f[0] == id(res):
-                self._last_bdr_equil_factor = None
+            for _fl_cache_attr in ("_last_fluid_leverage", "_last_fluid_critical_mask", "_last_bdr_secant_H", "_last_bdr_equil_factor"):
+                _fl_c = getattr(self, _fl_cache_attr, None)
+                if isinstance(_fl_c, tuple) and len(_fl_c) >= 1 and _fl_c[0] == id(res):
+                    setattr(self, _fl_cache_attr, None)
             if (not res.converged) and int(self.max_iter) >= 5 and res.H is not None:
                 H_chk_p = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
                 sc_arr = np.asarray(state_scales, dtype=np.float64)
@@ -8600,18 +8605,36 @@ class FluidStateEstimator:
             norm_p = norm_p / np.maximum(eta_p, 0.25)
         pot_bg_scale = float(robust_half_normal_scale(norm_p))
         sigma_p = float(robust_half_normal_scale(np.abs(residual[p_use])))
+        n_p_use = int(norm_p.size)
         sc_key = int(mem_key_base) - 1
         sp_key = int(mem_key_base) - 2
-        if bucket_scale_memory is not None:
-            if sc_key in bucket_scale_memory:
-                pot_bg_scale = max(pot_bg_scale, 0.92 * float(bucket_scale_memory[sc_key]))
-            if sp_key in bucket_scale_memory:
-                sigma_p = max(sigma_p, 0.92 * float(bucket_scale_memory[sp_key]))
+        pot_bg_scale = apply_falsifiable_scale_memory(
+            bucket_scale_memory,
+            sc_key,
+            pot_bg_scale,
+            n_p_use,
+            update_scale_memory=False,
+            min_store_gate=1.50,
+            max_store_val=5000.0,
+        )
+        sigma_p = apply_falsifiable_scale_memory(
+            bucket_scale_memory,
+            sp_key,
+            sigma_p,
+            n_p_use,
+            update_scale_memory=False,
+            min_store_gate=1.0e-9,
+            max_store_val=1.0e6,
+        )
         if pot_bg_scale <= 1.50 or not np.isfinite(sigma_p) or sigma_p <= 1.0e-9:
             return per_row_thr
         if bucket_scale_memory is not None and update_scale_memory:
-            bucket_scale_memory[sc_key] = max(bucket_scale_memory.get(sc_key, 0.0), min(pot_bg_scale, 5000.0))
-            bucket_scale_memory[sp_key] = max(bucket_scale_memory.get(sp_key, 0.0), sigma_p)
+            apply_falsifiable_scale_memory(
+                bucket_scale_memory, sc_key, pot_bg_scale, n_p_use, update_scale_memory=True, min_store_gate=0.0, max_store_val=5000.0
+            )
+            apply_falsifiable_scale_memory(
+                bucket_scale_memory, sp_key, sigma_p, n_p_use, update_scale_memory=True, min_store_gate=0.0, max_store_val=1.0e6
+            )
 
         pipe_codes = tuple(int(c) for n, c in DEVICE_TYPE_CODES.items() if str(n).endswith("Pipe"))
         if not pipe_codes:
@@ -8671,7 +8694,7 @@ class FluidStateEstimator:
         own_pin_cache: Optional[Dict[str, Any]] = {} if use_shared_pin else None
         acc = [0, 0]
         self._bdr_iter_accum = acc
-        self._bdr_bucket_scale_memory = {}
+        self._bdr_bucket_scale_memory = new_bdr_scale_memory("fluid")
         self._bdr_update_scale_memory = False
         self._bdr_shared_pin_solver_cache = own_pin_cache
         try:
