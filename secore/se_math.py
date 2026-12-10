@@ -4579,15 +4579,19 @@ def robust_half_normal_scale(values: np.ndarray, *, zero_floor: float = 1.0e-9) 
     arr = arr[np.isfinite(arr)]
     if arr.size == 0:
         return 1.0
-    pos = arr[arr > float(zero_floor)]
-    work = pos if pos.size >= max(4, arr.size // 4) else arr
+    if float(zero_floor) >= 0.0:
+        pos = arr[arr > float(zero_floor)]
+        work = pos if pos.size >= max(4, arr.size // 4) else arr
+    else:
+        work = arr
     if work.size == 0:
         return 1.0
     _HALF_NORM_MED = 0.6744897501960817  # Phi^-1(0.75)
     _HALF_NORM_Q60 = 0.8416212335729143  # Phi^-1(0.80)
     med_s = float(np.median(work)) / _HALF_NORM_MED
     q60_s = float(np.percentile(work, 60.0)) / _HALF_NORM_Q60
-    return float(max(med_s, min(q60_s, 1.45 * max(med_s, 1.0))))
+    # 严格保持尺度估计量正齐次性 sigma_hat(c * X) = |c| * sigma_hat(X)，禁止用常数 1.0 放宽小量纲数组的封顶
+    return float(max(med_s, min(q60_s, 1.45 * med_s)))
 
 
 def build_electric_measurement_group_ids(
@@ -5290,9 +5294,10 @@ def compute_adaptive_bad_threshold(
             het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (rho_het > 0.15)
             if het_identifiable:
                 # 扣除轻载加性底噪 s_light，求净乘性增量 sqrt(max(0, norm_h^2 - s_light^2)) / (sqrt(w)*mu)
+                # 严禁剔除无超额正常点产生的精确 0.0（zero_floor=-1.0），避免零值截断选择偏差
                 excess_h = np.sqrt(np.maximum(0.0, norm_h * norm_h - s_light * s_light))
                 rel_h = excess_h / np.maximum(sw_mu_h, 1.0e-9)
-                alpha_cur = min(robust_half_normal_scale(rel_h), 0.85)
+                alpha_cur = min(robust_half_normal_scale(rel_h, zero_floor=-1.0), 0.85)
             else:
                 alpha_cur = 0.0
 
@@ -5505,7 +5510,10 @@ def compute_adaptive_bad_threshold(
             jac_identifiable = s_high_j > 1.25 * max(1.0, s_low_j)
             if jac_identifiable:
                 excess_hj = np.sqrt(np.maximum(0.0, norm_hj * norm_hj - s_low_j * s_low_j))
-                sigma_x_ind_cur = robust_half_normal_scale(excess_hj / np.maximum(sw_nu_h, 1.0e-12))
+                sigma_x_ind_cur = robust_half_normal_scale(
+                    excess_hj / np.maximum(sw_nu_h, 1.0e-12),
+                    zero_floor=-1.0,
+                )
             else:
                 sigma_x_ind_cur = 0.0
 
@@ -5531,7 +5539,10 @@ def compute_adaptive_bad_threshold(
                     if float(robust_half_normal_scale(norm_bj)) > 1.25 * max(1.0, s_low_bj):
                         sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
                         excess_bj = np.sqrt(np.maximum(0.0, norm_bj * norm_bj - s_low_bj * s_low_bj))
-                        sigma_x_body_cur = robust_half_normal_scale(excess_bj / np.maximum(sw_nu_b, 1.0e-12))
+                        sigma_x_body_cur = robust_half_normal_scale(
+                            excess_bj / np.maximum(sw_nu_b, 1.0e-12),
+                            zero_floor=-1.0,
+                        )
 
             jac_mem_key = -40000 - int(g_key)
             body_mem_key = -45000 - int(g_key)

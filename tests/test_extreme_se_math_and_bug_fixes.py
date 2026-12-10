@@ -29,7 +29,7 @@ from algorithm_parameters import PowerFlowParameters, StateEstimationParameters
 from lfcore.dc_lf import DCPowerFlowCalc
 from model.dc_array_model import build_dc_ppc_from_e_file
 from secore.dc_se import DCStateEstimator
-from secore.se_math import compute_adaptive_bad_threshold
+from secore.se_math import compute_adaptive_bad_threshold, robust_half_normal_scale
 
 
 def _make_se_params() -> StateEstimationParameters:
@@ -198,3 +198,158 @@ def test_rate_hetero_rejects_uniform_or_reverse_swamping() -> None:
     assert -20042 not in mem
     row_thr_last = float(thr[-1]) if thr is not None else eff
     assert 28.0 > row_thr_last
+
+
+def test_robust_half_normal_scale_positive_homogeneity_and_zero_retention() -> None:
+    """验证 robust_half_normal_scale 严格满足正齐次性 sigma(c*X) = |c|*sigma(X) 及 zero_floor=-1.0 保留零值语义。"""
+    # 含 35% 异常高尾部的无量纲比例样本，尺度在 0.05 量级
+    base = np.array([0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.11, 0.12, 0.80, 0.90, 1.20, 1.50, 2.00])
+    s1 = robust_half_normal_scale(base)
+    for c in (1.0e-4, 1.0e-2, 0.1, 3.7, 100.0):
+        sc = robust_half_normal_scale(base * c, zero_floor=-1.0)
+        assert abs(sc - c * s1) <= 1.0e-12 * max(1.0, abs(c * s1))
+    # 当数组超过 50% 为精确 0.0（例如净超额 sqrt(max(0, norm^2 - s_low^2))）且尾部有少数粗差时，
+    # zero_floor=-1.0 必须保留零值（返回 0.0），严禁剔零后仅在尾部粗差上算出虚高尺度
+    excess = np.array([0.0] * 18 + [0.45, 0.60, 0.80, 1.10], dtype=np.float64)
+    assert robust_half_normal_scale(excess, zero_floor=-1.0) == 0.0
+
+
+def test_rate_hetero_zero_excess_no_false_inflation_on_clustered_outliers() -> None:
+    """重载层超过半数测点无净超额（norm <= s_light）、仅尾部存在 4 个成簇粗差时，
+    _calibrate_rate_hetero 不得因剔除精确零超额点或破坏正齐次性而把门限虚吹至掩蔽 30σ 真粗差。"""
+    rng = np.random.default_rng(20261212)
+    n_light = 36
+    n_heavy = 28
+    mu_l = rng.uniform(0.05, 0.20, size=n_light)
+    mu_h = rng.uniform(0.60, 1.80, size=n_heavy)
+    norm_l = rng.uniform(0.05, 0.65, size=n_light)
+    # 重载层 20 个正常/弱涂抹点 + 8 个局部粗差与 1-hop 邻域涂抹（复现 s0873_steam 形态）
+    norm_h = np.concatenate([
+        rng.uniform(0.05, 0.35, size=12),
+        rng.uniform(0.60, 1.40, size=8),
+        np.array([6.2, 6.3, 6.4, 6.5, 12.9, 13.3, 18.8, 32.9]),
+    ])
+    mu = np.concatenate([mu_l, mu_h])
+    norm = np.concatenate([norm_l, norm_h])
+    w = np.full(mu.size, 400.0, dtype=np.float64)
+    g = np.full(mu.size, 52, dtype=np.int64)
+    z_est = mu.copy()
+    z_vals = mu + norm / np.sqrt(w)
+
+    eff, thr = compute_adaptive_bad_threshold(
+        3.5,
+        mu.size,
+        normalized=norm,
+        weights=w,
+        residual=z_vals - z_est,
+        group_ids=g,
+        z_values=z_vals,
+        z_est=z_est,
+        min_bucket_size=8,
+    )
+    row_thr_max = float(thr[-1]) if thr is not None else eff
+    # 修复 Bug #1 + Bug #2 后，32.9σ 真粗差远超行门限（修复前会被虚吹至 ~34.2σ 彻底掩蔽）
+    assert row_thr_max < 20.0
+    assert 32.9 > row_thr_max
+
+
+def test_fluid_and_multi_energy_exact_alm_recheck_before_bdr_exit(tmp_path: Path) -> None:
+    """验证流体/多能 BDR 主循环在半成品解（_alm_skipped=True）因伪残差致首轮无候选时，
+    退出前必须触发精确 ALM 复核（_skip_terminal_alm=False）并成功剔除真实粗差。"""
+    from secore.hybrid_se import HybridStateEstimator
+
+    # 构造 5 节点辐射+环网天然气系统，零注入中继节点 + 双端成簇粗差
+    e_text = """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+<GasNode>
+@ idx name p_min p_max p_init node_type p_set q_set run_stat
+# 1 gn_1 0.1 10.0 5.0 1 5.0 0.0 1
+# 2 gn_2 0.1 10.0 4.8 0 0.0 0.0 1
+# 3 gn_3 0.1 10.0 4.6 0 0.0 -8.0 1
+# 4 gn_4 0.1 10.0 4.5 0 0.0 -6.0 1
+# 5 gn_5 0.1 10.0 4.7 0 0.0 -5.0 1
+</GasNode>
+<GasPipe>
+@ idx name i_node j_node c_val run_stat
+# 1 gp_1 1 2 12.0 1
+# 2 gp_2 2 3 10.0 1
+# 3 gp_3 2 4 10.0 1
+# 4 gp_4 1 5 11.0 1
+# 5 gp_5 5 3 9.0 1
+# 6 gp_6 4 5 8.0 1
+</GasPipe>
+"""
+    e_path = tmp_path / "gas_alm_recheck.e"
+    m_path = tmp_path / "gas_alm_recheck.meas"
+    e_path.write_text(e_text, encoding="utf-8")
+
+    # 用无坏数据精确求解获取自洽真值
+    base_mlines = ["<Measurement>", "@ idx name dev_type dev_name meas_type weight valid value"]
+    mid = 1
+    for i, pval in enumerate((5.0, 4.8, 4.6, 4.5, 4.7), start=1):
+        base_mlines.append(f"# {mid} m_{mid} GasNode gn_{i} PRESSURE 100.0 1 {pval:.6f}")
+        mid += 1
+    base_mlines.append("</Measurement>\n")
+    m_path.write_text("\n".join(base_mlines), encoding="utf-8")
+
+    est0 = HybridStateEstimator(e_file=e_path, meas_file=m_path, parameters=_make_se_params())
+    est0.prepare()
+    est0.run(result_mode="none", remove_bad_data=False, skip_bad_data=True, verbose=False)
+    fe0 = est0.fluid_estimators["gas"]
+    res0 = fe0.result
+    assert res0 is not None and res0.converged
+
+    # 构造全套压力 + 管道双端流量量测，并在 gp_6 的 FLOW_FROM 注入 35σ 强粗差
+    _, pipe_flows, _ = fe0._flow_state_arrays(res0.x, need_derivative=False)
+    pw = max(float(fe0.network.potential_power), 1e-12)
+    node_p = np.maximum(res0.x[: fe0.n_potential], 1e-12) ** (1.0 / pw)
+    mlines = ["<Measurement>", "@ idx name dev_type dev_name meas_type weight valid value"]
+    mid = 1
+    for i in range(fe0.n_potential):
+        mlines.append(f"# {mid} m_{mid} GasNode gn_{i + 1} PRESSURE 100.0 1 {float(node_p[i]):.8f}")
+        mid += 1
+    bad_idx = None
+    for p_i in range(pipe_flows.size):
+        q_v = float(pipe_flows[p_i])
+        for mt in ("FLOW_FROM", "FLOW_TO"):
+            val = q_v
+            if p_i == 5 and mt == "FLOW_FROM":
+                val += 7.0  # weight=25 -> sigma=0.2 -> 35σ 粗差
+                bad_idx = mid
+            mlines.append(f"# {mid} m_{mid} GasPipe gp_{p_i + 1} {mt} 25.0 1 {val:.8f}")
+            mid += 1
+    mlines.append("</Measurement>\n")
+    m_path.write_text("\n".join(mlines), encoding="utf-8")
+
+    # 模拟半成品解 _alm_skipped=True 且首轮 identify 返回空（被伪残差淹没）的场景，验证退出前精算复核闭环被触发并精准剔除粗差
+    est = HybridStateEstimator(e_file=e_path, meas_file=m_path, parameters=_make_se_params())
+    est.prepare()
+    orig_est_me = est._estimate_multi_energy
+    orig_id = est.identify_bad_data
+    exact_alm_calls = {"count": 0}
+    suppressed_first = {"done": False}
+
+    def wrapped_est(*args, **kwargs):
+        r = orig_est_me(*args, **kwargs)
+        if kwargs.get("_skip_terminal_alm", False):
+            r._alm_skipped = True
+        else:
+            exact_alm_calls["count"] += 1
+            r._alm_skipped = False
+        return r
+
+    def wrapped_id(res_obj, thr):
+        if (not suppressed_first["done"]) and bool(getattr(res_obj, "_alm_skipped", False)):
+            suppressed_first["done"] = True
+            return [], np.zeros(int(res_obj.residual.size), dtype=np.float64)
+        return orig_id(res_obj, thr)
+
+    est._estimate_multi_energy = wrapped_est
+    est.identify_bad_data = wrapped_id
+    est.run(result_mode="none", remove_bad_data=True, skip_bad_data=False, bad_threshold=3.5, verbose=False)
+
+    assert suppressed_first["done"] is True
+    assert exact_alm_calls["count"] >= 1
+    assert bad_idx in {int(it.measurement.idx) for it in (est.removed_bad_data or ())}

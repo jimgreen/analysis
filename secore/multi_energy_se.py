@@ -7554,6 +7554,61 @@ class MultiEnergyEstimatorMixin:
             return out_res_me
 
         me_defer_recov = 0
+        me_exact_exit_refinements = 0
+
+        def _try_me_exact_alm_before_exit() -> bool:
+            """退出 BDR 主循环前，若当前解曾跳过终端 ALM 精确投影或受迭代步数截断，先精算复核再决定退出。"""
+            nonlocal result, need_identify, me_fast_screen_used, me_need_final_full_verify, me_exact_exit_refinements
+            if me_exact_exit_refinements >= 3:
+                return False
+            need_alm_proj = bool(getattr(result, "_alm_skipped", False))
+            need_full_solve = bool(getattr(result, "_iter_capped", False)) or (not result.converged)
+            if not (need_alm_proj or need_full_solve):
+                return False
+            me_exact_exit_refinements += 1
+            prev_r = None if result.residual is None else np.asarray(result.residual, dtype=np.float64).copy()
+            prev_w = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+            real_m_prev = (prev_w > 0.5) & (~me_is_pseudo[rows])
+            prev_med_wr = (
+                float(np.median(np.sqrt(prev_w[real_m_prev]) * np.abs(prev_r[real_m_prev])))
+                if (prev_r is not None and prev_r.size == prev_w.size and np.any(real_m_prev))
+                else np.nan
+            )
+            ex_res = self._estimate_multi_energy(
+                x0=_guarded_me_warm_start(result.x, rows)[0] if result.x is not None else None,
+                measurement_rows=rows,
+                verbose=verbose,
+                final_diagnostics=True,
+                observability=current_observability,
+                _max_iter_cap=None,
+                _skip_terminal_alm=False,
+                _allow_bdr_inexact_stop=False,
+            )
+            if ex_res.x is None or not np.all(np.isfinite(ex_res.x)) or not np.isfinite(ex_res.objective):
+                return False
+            result = ex_res
+            cur_r = None if result.residual is None else np.asarray(result.residual, dtype=np.float64)
+            # 若精算/ALM 投影显著降低了非保护量测的残差中位数（证明此前系半成品等式违约伪残差污染），释放脏尺度记忆
+            if (
+                prev_r is not None
+                and cur_r is not None
+                and cur_r.size == prev_w.size
+                and np.any(real_m_prev)
+                and np.isfinite(prev_med_wr)
+            ):
+                cur_med_wr = float(np.median(np.sqrt(prev_w[real_m_prev]) * np.abs(cur_r[real_m_prev])))
+                if cur_med_wr < 0.85 * prev_med_wr or (
+                    len(removed) == 0 and not np.allclose(prev_r, cur_r, rtol=1e-4, atol=1e-6)
+                ):
+                    mem_bdr = getattr(self, "_bdr_bucket_scale_memory", None)
+                    if isinstance(mem_bdr, dict):
+                        mem_bdr.clear()
+            me_inc_state["ctx"] = None
+            me_fast_screen_used = False
+            me_need_final_full_verify = True
+            need_identify = True
+            return True
+
         try:
             while len(removed) < burst_remove_limit:
                 if bdr_defer_unconv_enabled("me") and (not result.converged):
@@ -7781,6 +7836,8 @@ class MultiEnergyEstimatorMixin:
                         continue
                     if _try_me_feasibility_certificate():
                         continue
+                    if _try_me_exact_alm_before_exit():
+                        continue
                     break
 
                 extreme_only_me = len(removed) >= remove_limit
@@ -7852,6 +7909,8 @@ class MultiEnergyEstimatorMixin:
                         me_rescue_rounds += 1
                         continue
                     if _try_me_feasibility_certificate():
+                        continue
+                    if _try_me_exact_alm_before_exit():
                         continue
                     break
 

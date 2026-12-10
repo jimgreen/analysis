@@ -9072,6 +9072,58 @@ class FluidStateEstimator:
                 return _try_reanchor_fluid_critical_outliers([], crit_rows=rows_c, norm_override=strength_c)
 
             last_f_removed_rows: Optional[List[int]] = None
+            fluid_exact_exit_refinements = 0
+
+            def _try_fluid_exact_alm_before_exit() -> bool:
+                """退出流体 BDR 主循环前，若当前解曾跳过终端 ALM 精确投影或受迭代步数截断，先精算复核再决定退出。"""
+                nonlocal res, need_identify, fluid_fast_screen_used, fluid_need_final_full_verify, fluid_exact_exit_refinements
+                if fluid_exact_exit_refinements >= 3:
+                    return False
+                need_alm_proj = bool(getattr(res, "_alm_skipped", False))
+                need_full_solve = bool(getattr(res, "_iter_capped", False)) or (not res.converged)
+                if not (need_alm_proj or need_full_solve):
+                    return False
+                fluid_exact_exit_refinements += 1
+                prev_r = None if res.residual is None else np.asarray(res.residual, dtype=np.float64).copy()
+                real_m_prev = (cur_weight > 0.5) & (~is_protected)
+                prev_med_wr = (
+                    float(np.median(np.sqrt(cur_weight[real_m_prev]) * np.abs(prev_r[real_m_prev])))
+                    if (prev_r is not None and prev_r.size == cur_weight.size and np.any(real_m_prev))
+                    else np.nan
+                )
+                ex_res = self.estimate(
+                    x0=res.x,
+                    observability=obs,
+                    _weight_override=cur_weight,
+                    _hint_lm_damping=0.0 if res.converged else float(getattr(res, "_final_lm_damping", 0.0)),
+                    _max_iter_cap=None,
+                    _skip_terminal_alm=False,
+                    _allow_bdr_inexact_stop=False,
+                )
+                if ex_res.x is None or not np.all(np.isfinite(ex_res.x)) or not np.isfinite(ex_res.objective):
+                    return False
+                res = ex_res
+                cur_r = None if res.residual is None else np.asarray(res.residual, dtype=np.float64)
+                if (
+                    prev_r is not None
+                    and cur_r is not None
+                    and cur_r.size == cur_weight.size
+                    and np.any(real_m_prev)
+                    and np.isfinite(prev_med_wr)
+                ):
+                    cur_med_wr = float(np.median(np.sqrt(cur_weight[real_m_prev]) * np.abs(cur_r[real_m_prev])))
+                    if cur_med_wr < 0.85 * prev_med_wr or (
+                        len(removed_items) == 0 and not np.allclose(prev_r, cur_r, rtol=1e-4, atol=1e-6)
+                    ):
+                        mem_bdr = getattr(self, "_bdr_bucket_scale_memory", None)
+                        if isinstance(mem_bdr, dict):
+                            mem_bdr.clear()
+                inc_state_f["ctx"] = None
+                fluid_fast_screen_used = False
+                fluid_need_final_full_verify = True
+                need_identify = True
+                return True
+
             while len(removed_items) < burst_total_cap:
                 fluid_round_idx += 1
                 if need_identify:
@@ -9218,6 +9270,8 @@ class FluidStateEstimator:
                         continue
                     if _try_feasibility_certificate():
                         continue
+                    if _try_fluid_exact_alm_before_exit():
+                        continue
                     break
                 extreme_only = len(removed_items) >= total_cap
                 severe_burst_only_f = len(removed_items) >= ext_total_cap
@@ -9272,6 +9326,8 @@ class FluidStateEstimator:
                     cand_rows.append(r_p)
                 if not cand_rows:
                     if _try_feasibility_certificate():
+                        continue
+                    if _try_fluid_exact_alm_before_exit():
                         continue
                     break
                 cand_norms = [float(norm_res[r]) for r in cand_rows]
