@@ -4952,10 +4952,10 @@ def compute_adaptive_bad_threshold(
     critical_mask: Optional[np.ndarray] = None,
     group_ids: Optional[np.ndarray] = None,
     potential_group_ids: Sequence[int] = (
-        1, 3, 4, 6, 11, 13, 21, 23, 24, 31, 33, 34, 36, 41, 43, 44, 51, 53, 54
+        1, 3, 4, 6, 11, 13, 21, 23, 24, 31, 33, 34, 36, 41, 43, 44, 51, 53, 54, 61, 63, 64
     ),
     rate_group_ids: Sequence[int] = (
-        2, 5, 12, 14, 22, 25, 32, 35, 42, 45, 52, 55
+        2, 5, 12, 14, 22, 25, 32, 35, 42, 45, 52, 55, 62, 65
     ),
     z_values: Optional[np.ndarray] = None,
     z_est: Optional[np.ndarray] = None,
@@ -5857,15 +5857,22 @@ def compute_adaptive_bad_threshold(
     # 联合估计加性底噪 s_0、同号双端下界乘性噪声斜率 alpha_rel 与高导纳状态噪声投影 sigma_x，
     # 再乘以有限样本 UCB + FWER 学生化门限，实现低误报、高召回；
     # 对标准逆方差权重 (scale ~ 1.0) 与无噪精确数据 (scale < 1e-4) 100% 零触发、零扰动。
-    # 仅在全网未触发任何高噪上调（per_row_thr is None）且全网真实测点整体稳健尺度 <= 0.35 时，
-    # 才确认为整体欠标定相对权重标尺 W = c * Sigma^{-1} (c << 1)；若同网已有高噪上调桶，则属于异构逆方差权重，
-    # 低噪桶必须保留基准门限，严禁误降门限。
+    # 当全网真实测点整体（含全部子桶）稳健尺度落入欠标定区间 [1e-4, 0.35]，且未触发高噪上调的测点占
+    # 绝对主体（>=80%，即仅极少数局部高权异构小桶触发上调，而非整类主通道高噪）时，确认为整体欠标定相对权重标尺；
+    # 逐桶内部仍严格跳过已上调桶，标准逆方差与跨量纲双模高噪系统（如 33% 高噪电压组）保持 100% 零触发。
     _allow_under_calib = False
-    if converged and n_valid >= 16 and per_row_thr is None:
+    if converged and n_valid >= 16:
         _g_real_u = valid & (w_arr > 0.5)
-        _g_base_u = _g_real_u if int(np.count_nonzero(_g_real_u)) >= 16 else valid
-        _g_sig_u = float(robust_half_normal_scale(deatt_norm_arr[_g_base_u]))
-        _allow_under_calib = 1.0e-4 <= _g_sig_u <= 0.35
+        _g_all_u = _g_real_u if int(np.count_nonzero(_g_real_u)) >= 16 else valid
+        _un_up_ok = True
+        if per_row_thr is not None:
+            _un_up_u = per_row_thr <= tau_scale + 1.0e-12
+            _n_all_u = int(np.count_nonzero(_g_all_u))
+            _n_un_up_u = int(np.count_nonzero(_g_all_u & _un_up_u))
+            _un_up_ok = (_n_un_up_u >= 16) and (float(_n_un_up_u) / float(max(_n_all_u, 1)) >= 0.80)
+        if _un_up_ok:
+            _g_sig_u = float(robust_half_normal_scale(deatt_norm_arr[_g_all_u]))
+            _allow_under_calib = 1.0e-4 <= _g_sig_u <= 0.35
     if _allow_under_calib:
         _under_fwer = math.sqrt(
             max(tau_base, 4.2) ** 2 + 2.0 * math.log(max(float(m_eff), 200.0) / 10.0)
@@ -5967,38 +5974,49 @@ def compute_adaptive_bad_threshold(
                 if med_nu > 1.0e-12:
                     nu_cap_all = np.minimum(_nu_u, 200.0 * med_nu)
                     q88_nu = float(np.percentile(nu_e, 88.0))
-                    if q88_nu >= 2.2 * med_nu:
+                    q95_nu = float(np.percentile(nu_e, 95.0))
+                    q98_nu = float(np.percentile(nu_e, 98.0))
+                    if q88_nu >= 2.2 * med_nu or q95_nu >= 3.0 * med_nu or q98_nu >= 5.0 * med_nu:
                         hi_cut = max(float(np.percentile(nu_e, 75.0)), 1.8 * med_nu)
                         lo_cut = float(np.percentile(nu_e, 50.0))
                         hj = eff_m & (_nu_u >= hi_cut)
                         lj = eff_m & (_nu_u <= lo_cut)
-                        if int(np.count_nonzero(hj)) >= 6 and int(np.count_nonzero(lj)) >= 6:
+                        if int(np.count_nonzero(lj)) >= 6:
                             s_lj = float(robust_half_normal_scale(deatt_norm_arr[lj]))
-                            s_hj = float(robust_half_normal_scale(deatt_norm_arr[hj]))
-                            sw_nu_e = sqrt_w_all[eff_m] * nu_cap_all[eff_m]
-                            rho_j = _spearman_corr_fast(sw_nu_e, deatt_norm_arr[eff_m])
                             sx_c = 0.0
-                            if s_hj > 1.25 * max(s_lj, 1.0e-6) and rho_j > 0.12:
-                                sw_nu_h = np.maximum(sqrt_w_all[hj] * nu_cap_all[hj], 1.0e-9)
-                                sig_jac_h = float(robust_half_normal_scale(deatt_norm_arr[hj] / sw_nu_h))
-                                add_jac_h = s_lj / max(float(np.median(sw_nu_h)), 1.0e-9)
-                                sx_c = min(
-                                    math.sqrt(max(0.0, sig_jac_h * sig_jac_h - add_jac_h * add_jac_h)),
-                                    0.05,
-                                )
-                            else:
-                                q95_nu = float(np.percentile(nu_e, 95.0))
-                                hj_top = eff_m & (_nu_u >= q88_nu)
-                                if q95_nu >= 3.0 * med_nu and int(np.count_nonzero(hj_top)) >= 8:
-                                    s_ht = float(robust_half_normal_scale(deatt_norm_arr[hj_top]))
-                                    if s_ht > 1.30 * max(s_lj, 1.0e-6):
-                                        sw_nu_t = np.maximum(sqrt_w_all[hj_top] * nu_cap_all[hj_top], 1.0e-9)
-                                        sig_jac_t = float(robust_half_normal_scale(deatt_norm_arr[hj_top] / sw_nu_t))
-                                        add_jac_t = s_lj / max(float(np.median(sw_nu_t)), 1.0e-9)
-                                        sx_c = min(
-                                            math.sqrt(max(0.0, sig_jac_t * sig_jac_t - add_jac_t * add_jac_t)),
-                                            0.05,
-                                        )
+                            if int(np.count_nonzero(hj)) >= 6:
+                                s_hj = float(robust_half_normal_scale(deatt_norm_arr[hj]))
+                                sw_nu_e = sqrt_w_all[eff_m] * nu_cap_all[eff_m]
+                                rho_j = _spearman_corr_fast(sw_nu_e, deatt_norm_arr[eff_m])
+                                if s_hj > 1.25 * max(s_lj, 1.0e-6) and rho_j > 0.12:
+                                    sw_nu_h = np.maximum(sqrt_w_all[hj] * nu_cap_all[hj], 1.0e-9)
+                                    sig_jac_h = float(robust_half_normal_scale(deatt_norm_arr[hj] / sw_nu_h))
+                                    add_jac_h = s_lj / max(float(np.median(sw_nu_h)), 1.0e-9)
+                                    sx_c = min(
+                                        math.sqrt(max(0.0, sig_jac_h * sig_jac_h - add_jac_h * add_jac_h)),
+                                        0.05,
+                                    )
+                            if sx_c <= 1.0e-6:
+                                # 重尾高导纳网络（仅顶部 2%~12% 支路/母线呈极低阻抗）分层检验雅可比状态微扰投影斜率
+                                for _cut_nu, _min_nj, _ratio_nu in (
+                                    (q88_nu, 8, 3.0),
+                                    (q95_nu, 8, 3.5),
+                                    (q98_nu, 8, 5.0),
+                                ):
+                                    _q_ref_nu = q95_nu if _cut_nu == q88_nu else q98_nu
+                                    _hj_t = eff_m & (_nu_u >= _cut_nu)
+                                    if _q_ref_nu >= _ratio_nu * med_nu and int(np.count_nonzero(_hj_t)) >= _min_nj:
+                                        _s_ht = float(robust_half_normal_scale(deatt_norm_arr[_hj_t]))
+                                        if _s_ht > 1.30 * max(s_lj, 1.0e-6):
+                                            _sw_nu_t = np.maximum(sqrt_w_all[_hj_t] * nu_cap_all[_hj_t], 1.0e-9)
+                                            _sig_jac_t = float(robust_half_normal_scale(deatt_norm_arr[_hj_t] / _sw_nu_t))
+                                            _add_jac_t = s_lj / max(float(np.median(_sw_nu_t)), 1.0e-9)
+                                            sx_c = min(
+                                                math.sqrt(max(0.0, _sig_jac_t * _sig_jac_t - _add_jac_t * _add_jac_t)),
+                                                0.05,
+                                            )
+                                            if sx_c > 1.0e-6:
+                                                break
                             jm_key = -65000 - int(mem_seed)
                             sx_eff = sx_c
                             if bucket_scale_memory is not None:
@@ -6335,6 +6353,78 @@ def apply_ac_jacobian_potential_to_flow_envelope(
         update_scale_memory=False,
     )
 
+    n_cols = int(H.shape[1])
+    if n_cols <= 0:
+        return per_row_thr
+    col_w = np.zeros(n_cols, dtype=np.float64)
+    v_cols = np.asarray(v_state_cols, dtype=np.intp).ravel()
+    v_cols = v_cols[(v_cols >= 0) & (v_cols < n_cols)]
+    if v_cols.size > 0:
+        col_w[v_cols] = 1.0
+    if theta_state_cols is not None and float(c_theta) > 0.0:
+        th_cols = np.asarray(theta_state_cols, dtype=np.intp).ravel()
+        th_cols = th_cols[(th_cols >= 0) & (th_cols < n_cols)]
+        if th_cols.size > 0:
+            col_w[th_cols] = max(float(c_theta) * float(c_theta), 0.0)
+    if not np.any(col_w > 0.0):
+        return per_row_thr
+
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    r_idx = np.asarray(ac_rate_rows, dtype=np.intp).ravel()
+    r_idx = r_idx[(r_idx >= 0) & (r_idx < n_rows)]
+    if r_idx.size <= 0:
+        return per_row_thr
+
+    # 欠标定校准态跨通道相对权重失配的精确幂等投影凸组合方差上界：
+    # 设归一化残差 r̃_e = (1/√S_ee) Σ_j S_ej ẽ_j，对称幂等投影矩阵 S 满足 Σ_{j≠e} S_ej² = S_ee(1 - S_ee)，
+    # 故 Var(r̃_e) = S_ee·s_e² + (1/S_ee) Σ_{j≠e} S_ej² s_j² ≤ S_ee·s_e² + (1 - S_ee)·s_pot²。
+    # 当功率/负荷/电流行门限 τ_e 低于同域电压通道门限 τ_pot 时，按 τ_e* = √(S_ee·τ_e² + (1 - S_ee)·τ_pot²)
+    # 紧致抬升，统一覆盖 ACBranch/ACTransformer/ACLoad/ACGenerator 且绝不超过 τ_pot，对真实粗差零掩蔽。
+    out_thr = per_row_thr
+    if out_thr is not None and int(np.asarray(out_thr).size) == n_rows:
+        under_r_mask = np.isfinite(out_thr[r_idx]) & (out_thr[r_idx] > 0.0) & (out_thr[r_idx] < 0.5 * float(eff_threshold))
+        if np.any(under_r_mask):
+            norm_v_all = np.asarray(normalized[ac_v_mask], dtype=np.float64)
+            if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+                s_v_all = np.clip(
+                    1.0 - np.asarray(weights, dtype=np.float64)[ac_v_mask]
+                    * np.maximum(np.asarray(leverage, dtype=np.float64).ravel()[ac_v_mask], 0.0),
+                    0.0,
+                    1.0,
+                )
+                gam_v = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
+                eta_v_all = np.sqrt(s_v_all / np.maximum((1.0 - gam_v) * s_v_all + gam_v, 1.0e-12))
+                norm_v_deatt = norm_v_all / np.maximum(eta_v_all, 0.25)
+            else:
+                norm_v_deatt = norm_v_all
+            s_v_bg = float(robust_half_normal_scale(norm_v_deatt))
+            v_thr_vals = np.asarray(out_thr[ac_v_mask], dtype=np.float64)
+            v_thr_fin = v_thr_vals[np.isfinite(v_thr_vals) & (v_thr_vals > 0.0) & (v_thr_vals < float(eff_threshold) - 1.0e-9)]
+            fwer_u = math.sqrt(max(float(eff_threshold), 4.2) ** 2 + 2.0 * math.log(max(float(n_rows), 200.0) / 10.0))
+            tau_pot_v = float(s_v_bg * fwer_u) if (np.isfinite(s_v_bg) and s_v_bg > 1.0e-5) else 0.0
+            if v_thr_fin.size > 0:
+                tau_pot_v = max(tau_pot_v, float(np.median(v_thr_fin)))
+            tau_pot_v = min(float(eff_threshold), tau_pot_v)
+            if np.isfinite(tau_pot_v) and tau_pot_v > 1.0e-5:
+                r_u = r_idx[under_r_mask]
+                cur_u = np.asarray(out_thr[r_u], dtype=np.float64)
+                if leverage is not None and int(np.asarray(leverage).size) == n_rows:
+                    w_u = np.maximum(np.asarray(weights, dtype=np.float64)[r_u], 0.0)
+                    lev_u = np.maximum(np.asarray(leverage, dtype=np.float64).ravel()[r_u], 0.0)
+                    s_u = np.where(np.isfinite(lev_u), np.clip(1.0 - w_u * lev_u, 0.0, 1.0), 0.5)
+                else:
+                    s_u = np.full(r_u.size, 0.5, dtype=np.float64)
+                comb_u = np.where(
+                    tau_pot_v > cur_u,
+                    np.sqrt(s_u * (cur_u * cur_u) + (1.0 - s_u) * (tau_pot_v * tau_pot_v)),
+                    cur_u,
+                )
+                comb_u = np.minimum(float(eff_threshold), comb_u)
+                need_u = np.isfinite(comb_u) & (comb_u > cur_u + 1.0e-12)
+                if np.any(need_u):
+                    out_thr = out_thr.copy()
+                    out_thr[r_u[need_u]] = comb_u[need_u]
+
     ref_v_1sigma = max(float(phys_v_gate) / 1.50, 1.0e-6)
     eff_av_scale = max(av_bg_scale, sigma_v_ac / ref_v_1sigma)
     if not (eff_av_scale > 1.50 and np.isfinite(sigma_v_ac) and sigma_v_ac > 1.0e-4):
@@ -6357,7 +6447,7 @@ def apply_ac_jacobian_potential_to_flow_envelope(
                 update_scale_memory=True,
                 min_store_gate=1.0e9,
             )
-        return per_row_thr
+        return out_thr
     if bucket_scale_memory is not None and update_scale_memory:
         apply_falsifiable_scale_memory(
             bucket_scale_memory,
@@ -6377,34 +6467,13 @@ def apply_ac_jacobian_potential_to_flow_envelope(
             min_store_gate=0.0,
         )
 
-    n_cols = int(H.shape[1])
-    if n_cols <= 0:
-        return per_row_thr
-    col_w = np.zeros(n_cols, dtype=np.float64)
-    v_cols = np.asarray(v_state_cols, dtype=np.intp).ravel()
-    v_cols = v_cols[(v_cols >= 0) & (v_cols < n_cols)]
-    if v_cols.size > 0:
-        col_w[v_cols] = 1.0
-    if theta_state_cols is not None and float(c_theta) > 0.0:
-        th_cols = np.asarray(theta_state_cols, dtype=np.intp).ravel()
-        th_cols = th_cols[(th_cols >= 0) & (th_cols < n_cols)]
-        if th_cols.size > 0:
-            col_w[th_cols] = max(float(c_theta) * float(c_theta), 0.0)
-    if not np.any(col_w > 0.0):
-        return per_row_thr
-
-    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
-    r_idx = np.asarray(ac_rate_rows, dtype=np.intp).ravel()
-    r_idx = r_idx[(r_idx >= 0) & (r_idx < n_rows)]
-    if r_idx.size <= 0:
-        return per_row_thr
     H_sub = H_csr[r_idx]
     if H_sub.nnz <= 0:
-        return per_row_thr
+        return out_thr
     row_var = sparse_row_sq_sum(H_sub, col_w)
     sig_ind = np.sqrt(np.maximum(row_var, 0.0)) * sigma_v_ac
     return apply_potential_to_rate_noise_envelope(
-        per_row_thr,
+        out_thr,
         float(eff_threshold),
         n_rows,
         rate_rows=r_idx,

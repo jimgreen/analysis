@@ -465,8 +465,18 @@ def run_initial_robust_warmup_stage(
             # 已收敛且获得显著更优目标值的热启动解已消除初始收敛异常，清标志防止被下方退回 Huber 粗点覆写
             conv_anomaly = False
 
+    # 仅在 Huber 预热态处于物理健康域（或仅极少量局部越界且热启动确有进展）时采信其离群残差；
+    # 若预热态本身发生大面积电压贴墙坍塌，其残差已被非物理假平衡污染，严禁直接交付首轮硬删误斩正常主干测点。
+    hub_items_trusted = bool(
+        hub_healthy
+        or (
+            hub_usable
+            and v_cols.size > 0
+            and n_v_oob_hub <= max(2, int(v_cols.size) // 50)
+        )
+    )
     still_needs_items = ((not result.converged) and coarse_ok) or conv_anomaly
-    if still_needs_items and cand_h.size:
+    if still_needs_items and hub_items_trusted and cand_h.size:
         huber_warmup_items = [
             make_bad_item_fn(int(rp), float(r_hub[int(rp)]), float(sc_val), float(z_hub[int(rp)]))
             for rp, sc_val in zip(cand_h.tolist(), scores_h.tolist())

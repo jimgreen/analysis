@@ -7183,7 +7183,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         step_damping = 0.0
         hyb_limit_cycle_streak = 0
         _bdr_plateau_state: dict = {"domain": "hybrid_electric"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
-        for iteration in range(1, eff_hyb_max_iter + 1):
+        iteration = 0
+        while iteration < eff_hyb_max_iter:
+            iteration += 1
             if _hybrid_state_out_of_bounds(x):
                 final_quantities_current = False
                 break
@@ -8548,9 +8550,15 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if np.isfinite(objective):
                 hyb_obj_window.append(float(objective))
             _n_act_hom_h = max(int(effective_n_meas) if effective_n_meas else int(weight.size), 1)
+            _hyb_coarse_deadlock = bool(
+                in_hyb_coarse_phase
+                and np.isfinite(objective)
+                and (2.0 * objective / float(_n_act_hom_h)) > 10.0
+                and (pinned_cols.size > 0 or step_damping >= 1.0e-2)
+            )
             if (
                 not hyb_homotopy_restart_done
-                and not in_hyb_coarse_phase
+                and (not in_hyb_coarse_phase or _hyb_coarse_deadlock)
                 and self.flat_start
                 and x0 is None
                 and hyb_constraint_col_mask is not None
@@ -8569,6 +8577,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     x, z_h_new, r_h_new, objective = hom_res_h
                     z_est[:] = z_h_new
                     residual[:] = r_h_new
+                    if eff_hyb_max_iter - iteration < 12:
+                        eff_hyb_max_iter = min(iteration_limit, iteration + 12)
                     if active_weight_mask is not None:
                         residual_inf = float(np.linalg.norm(residual[active_weight_mask], np.inf)) if effective_n_meas else 0.0
                     else:
@@ -9524,15 +9534,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             or int(np.asarray(z_est).size) != n_rows
             or getattr(measurement_table, "device_type_code", None) is None
             or getattr(measurement_table, "meas_type_code", None) is None
-            or getattr(measurement_table, "device_pos", None) is None
             or int(np.asarray(measurement_table.device_type_code).size) != n_rows
-            or int(np.asarray(measurement_table.device_pos).size) != n_rows
         ):
             return per_row_thr
 
         dt_env = np.asarray(measurement_table.device_type_code, dtype=np.int16)
         mt_env = np.asarray(measurement_table.meas_type_code, dtype=np.int16)
-        dp_env = np.asarray(measurement_table.device_pos, dtype=np.int64)
+        raw_dp_env = getattr(measurement_table, "device_pos", None)
+        dp_env = (
+            np.asarray(raw_dp_env, dtype=np.int64)
+            if (raw_dp_env is not None and int(np.asarray(raw_dp_env).size) == n_rows)
+            else None
+        )
         not_prot = (~protected_mask) if (protected_mask is not None and protected_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
         not_crit = (~critical_mask) if (critical_mask is not None and critical_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
         act_m = np.asarray(active_mask, dtype=bool) if (active_mask is not None and active_mask.size == n_rows) else np.ones(n_rows, dtype=bool)
@@ -9544,8 +9557,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         x_arr = np.asarray(state_x, dtype=np.float64)
 
         # 1) 多能流体势-流包络
-        if is_multi_energy_result and group_ids is not None and getattr(self, "fluid_estimators", None):
-            for dom_base_e, fk_env in ((20, "gas"), (30, "heat"), (40, "hydro"), (50, "steam")):
+        if dp_env is not None and is_multi_energy_result and group_ids is not None and getattr(self, "fluid_estimators", None):
+            for dom_base_e, fk_env in ((20, "gas"), (30, "heat"), (40, "hydro"), (50, "steam"), (60, "water")):
                 fest_e = self.fluid_estimators.get(fk_env)
                 sl_e = self.fluid_state_slices.get(fk_env) if hasattr(self, "fluid_state_slices") else None
                 if fest_e is None or sl_e is None or fest_e.n_potential <= 0:
@@ -9572,7 +9585,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
 
         # 2) 低阻直流支路欧姆势-流包络（双条件门控 + 仅轻载保护）
         dc_sub_env = getattr(self, "_dc_sub_estimator", None)
-        if dc_sub_env is not None and hasattr(dc_sub_env, "_branch_plan_inv_r"):
+        if dp_env is not None and dc_sub_env is not None and hasattr(dc_sub_env, "_branch_plan_inv_r"):
             dc_v_m = (
                 (dt_env == int(DEVICE_TYPE_DCNode))
                 & np.isin(mt_env, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
@@ -9696,8 +9709,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 ),
                             )
                         )
-                        | ((dt_env == int(DEVICE_TYPE_ACLoad)) & (mt_env == int(MEAS_TYPE_I_LOAD)))
-                        | ((dt_env == int(DEVICE_TYPE_ACGenerator)) & (mt_env == int(MEAS_TYPE_I_GEN)))
+                        | (
+                            (dt_env == int(DEVICE_TYPE_ACLoad))
+                            & np.isin(mt_env, (int(MEAS_TYPE_I_LOAD), int(MEAS_TYPE_P_LOAD), int(MEAS_TYPE_Q_LOAD)))
+                        )
+                        | (
+                            (dt_env == int(DEVICE_TYPE_ACGenerator))
+                            & np.isin(mt_env, (int(MEAS_TYPE_I_GEN), int(MEAS_TYPE_P_GEN), int(MEAS_TYPE_Q_GEN)))
+                        )
                     )
                     & (weights > 0.0)
                     & elig_m
@@ -10804,7 +10823,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
         result = self.estimate(
             measurements=base_measurements,
-            x0=x0,
+            x0=(None if self.flat_start else x0),
             verbose=verbose,
             observability=initial_obs,
             _shared_aat_solver=init_aat_solver,

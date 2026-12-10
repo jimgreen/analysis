@@ -1646,6 +1646,14 @@ class MultiEnergyEstimatorMixin:
         combined = _measurement_table_from_measurements(MeasurementList())
         for table in tables:
             combined = concat_measurement_tables(combined, table)
+        if getattr(combined, "device_pos", None) is None and any(getattr(t, "device_pos", None) is not None for t in tables):
+            dp_chunks = [
+                np.asarray(t.device_pos, dtype=np.int64)
+                if (getattr(t, "device_pos", None) is not None and int(np.asarray(t.device_pos).size) == int(t.idx.size))
+                else np.full(int(t.idx.size), -1, dtype=np.int64)
+                for t in tables
+            ]
+            combined.device_pos = np.concatenate(dp_chunks) if dp_chunks else np.empty(0, dtype=np.int64)
         me_int_pseudo_mask = (
             np.concatenate(internal_pseudo_chunks)
             if internal_pseudo_chunks
@@ -3378,10 +3386,10 @@ class MultiEnergyEstimatorMixin:
                     out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
                 else:
                     out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
-            return _me_passive_flow_damp_floor(out_d)
+            return _me_passive_flow_damp_floor(out_d, d_m_in)
 
-        def _me_passive_flow_damp_floor(d_in: np.ndarray) -> np.ndarray:
-            """零流奇异被动管道列物理信赖域底线。"""
+        def _me_passive_flow_damp_floor(d_in: np.ndarray, d_m_ref: Optional[np.ndarray] = None) -> np.ndarray:
+            """零流奇异被动管道列物理信赖域底线（按同子域量测中位曲率封顶，杜绝非零流切向锁死）。"""
             if not has_me_pipe_law:
                 return d_in
             out_d = d_in.copy()
@@ -3394,9 +3402,18 @@ class MultiEnergyEstimatorMixin:
                 _c1 = int(_sl_pf.start + _fest_pf.base_supply_temperature)
                 if _c1 > n_me_state or (_c1 - _c0) != _n_pf:
                     continue
+                _meas_ref_pf: Optional[float] = None
+                if d_m_ref is not None and int(_fest_pf.n_potential) > 0:
+                    _p0 = int(_sl_pf.start)
+                    _p1 = min(n_me_state, _p0 + int(_fest_pf.n_potential))
+                    if _p1 > _p0:
+                        _dm_pot_me = d_m_ref[_p0:_p1]
+                        _pos_pot_me = _dm_pot_me > 1.0e-6
+                        if bool(np.any(_pos_pot_me)):
+                            _meas_ref_pf = float(np.median(_dm_pot_me[_pos_pot_me]))
                 _q_cur = np.asarray(x[_c0:_c1], dtype=np.float64)
                 _sc_q = me_state_scales[_c0:_c1]
-                _d_ref = _fest_pf.passive_flow_damping_floor(_q_cur, _sc_q)
+                _d_ref = _fest_pf.passive_flow_damping_floor(_q_cur, _sc_q, meas_ref_diag=_meas_ref_pf)
                 out_d[_c0:_c1] = np.maximum(out_d[_c0:_c1], _d_ref)
             return out_d
 
@@ -8295,25 +8312,25 @@ class MultiEnergyEstimatorMixin:
                     if (isinstance(me_grp_pair_cur, tuple) and len(me_grp_pair_cur) == 2 and me_grp_pair_cur[0] == id(result))
                     else None
                 )
-                _me_bounded_pot_groups = {11, 23, 33, 36, 43, 53, 54}
+                _me_bounded_pot_groups = {11, 23, 33, 36, 43, 53, 54, 63}
                 cand_locals: List[int] = []
                 for item in bad_items:
                     lpos = int(item.row_pos)
                     raw_item_norm = float(item.normalized_residual)
-                    row_t_me = (
+                    rt_raw_me = (
                         float(me_row_thr_cur[lpos])
                         if (me_row_thr_cur is not None and 0 <= lpos < me_row_thr_cur.size)
                         else float(threshold)
                     )
-                    eff_q_me = raw_item_norm / max(row_t_me, float(threshold), 1.0e-12)
-                    eff_item_norm = (
-                        raw_item_norm * (float(threshold) / row_t_me)
-                        if row_t_me > float(threshold)
-                        else raw_item_norm
+                    row_t_me = rt_raw_me if (np.isfinite(rt_raw_me) and rt_raw_me > 0.0) else float(threshold)
+                    eff_q_me = raw_item_norm / max(row_t_me, 1.0e-12)
+                    eff_item_norm = raw_item_norm * (float(threshold) / max(row_t_me, 1.0e-12))
+                    me_floor_use = (
+                        min(cur_me_ext_floor, ext_norm_floor)
+                        if abs(row_t_me - float(threshold)) > 1.0e-9 * max(float(threshold), 1.0)
+                        else cur_me_ext_floor
                     )
-                    if extreme_only_me and eff_item_norm < (
-                        min(cur_me_ext_floor, ext_norm_floor) if row_t_me > float(threshold) else cur_me_ext_floor
-                    ):
+                    if extreme_only_me and eff_item_norm < me_floor_use:
                         is_bounded_pot_hit = (
                             (not severe_burst_only_me)
                             and me_grp_vec_cur is not None
@@ -8521,11 +8538,17 @@ class MultiEnergyEstimatorMixin:
 
                 if me_row_thr_cur is not None and me_row_thr_cur.size == normalized.size:
                     cand_eff_ratios = [
-                        float(normalized[p]) / max(float(me_row_thr_cur[p]), float(threshold), 1e-12)
+                        float(normalized[p])
+                        / max(
+                            float(me_row_thr_cur[p])
+                            if (np.isfinite(me_row_thr_cur[p]) and float(me_row_thr_cur[p]) > 0.0)
+                            else float(threshold),
+                            1.0e-12,
+                        )
                         for p in cand_locals
                     ]
                 else:
-                    cand_eff_ratios = [float(normalized[p]) / max(float(threshold), 1e-12) for p in cand_locals]
+                    cand_eff_ratios = [float(normalized[p]) / max(float(threshold), 1.0e-12) for p in cand_locals]
 
                 if auto_large_me_round_cap > 0 and (
                     result.converged
@@ -9196,6 +9219,7 @@ class MultiEnergyEstimatorMixin:
                     excluded_rows=reanchored_me_global_rows,
                     snapshot_fn=_snap_me_ra,
                     rollback_fn=_rollback_me_ra,
+                    row_thresholds=me_global_row_thr,
                 )
                 if ra_me_ok:
                     ra_drop = set(ra_pos_list)

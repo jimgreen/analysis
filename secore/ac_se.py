@@ -11109,7 +11109,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         step_damping = 0.0
         _bdr_plateau_state: dict = {"domain": "ac"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
-        for iteration in range(1, eff_iter_limit + 1):
+        iteration = 0
+        while iteration < eff_iter_limit:
+            iteration += 1
             if _state_out_of_bounds(x):
                 final_quantities_current = False
                 break
@@ -11985,9 +11987,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     prev_step_accepted = False
                     continue
                 _n_act_hom_e = max(int(effective_n_meas) if effective_n_meas else int(weight.size), 1)
+                _hom_esc_severe_coarse = bool(
+                    ac_bdr_coarse_allowed
+                    and np.isfinite(objective)
+                    and (2.0 * objective / float(_n_act_hom_e)) > 10.0
+                )
                 if (
                     not homotopy_restart_done
-                    and not ac_bdr_coarse_allowed
+                    and (not ac_bdr_coarse_allowed or _hom_esc_severe_coarse)
                     and self.flat_start
                     and x0 is None
                     and ac_constraint_col_mask is not None
@@ -11999,6 +12006,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         x, z_h_new, r_h_new, objective = hom_res_esc
                         z_est[:] = z_h_new
                         residual[:] = r_h_new
+                        if eff_iter_limit - iteration < 12:
+                            eff_iter_limit = min(iteration_limit, iteration + 12)
                         force_lm_damping = 0.0
                         curvature_damping_active = False
                         tr_ctrl.reset()
@@ -12666,9 +12675,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _u_non_zi = np.sqrt(weight[_non_zi_m]) * np.abs(residual[_non_zi_m])
                     if _u_non_zi.size and float(np.max(_u_non_zi)) > 4.0:
                         _hom_local_maratos = True
+            _hom_coarse_deadlock = bool(
+                in_bdr_coarse_phase
+                and np.isfinite(objective)
+                and (2.0 * objective / float(_n_act_hom)) > 10.0
+                and (pinned_cols.size > 0 or step_damping >= 1.0e-2)
+            )
             if (
                 not homotopy_restart_done
-                and not in_bdr_coarse_phase
+                and (not in_bdr_coarse_phase or _hom_coarse_deadlock)
                 and self.flat_start
                 and x0 is None
                 and ac_constraint_col_mask is not None
@@ -12687,6 +12702,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     x, z_h_new, r_h_new, objective = hom_res
                     z_est[:] = z_h_new
                     residual[:] = r_h_new
+                    if eff_iter_limit - iteration < 12:
+                        eff_iter_limit = min(iteration_limit, iteration + 12)
                     force_lm_damping = 0.0
                     curvature_damping_active = False
                     tr_ctrl.reset()
@@ -13464,8 +13481,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and not getattr(self, "_in_lv_bifurcation_escape", False)
             and not coarse_stopped
             and not bdr_inexact_stopped
-            and not ac_bdr_coarse_allowed
-            and _max_iter_cap is None
             and np.isfinite(objective)
             and float(objective) > 1.0
             and self.n_nodes >= 10
@@ -13925,7 +13940,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         result = self.estimate(
             base_plan_tables,
-            x0=x0,
+            x0=(None if self.flat_start else x0),
             verbose=verbose,
             observability=initial_obs,
             _shared_aat_solver=init_aat_solver,

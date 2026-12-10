@@ -235,6 +235,256 @@ class TestSEBenchmarksTargetedFixes(unittest.TestCase):
                 st = res.statistics
             self.assertTrue(st.converged, f"{label} 应当严格收敛，实际 iters={st.iterations}, obj={st.objective}")
 
+    def test_gbnetwork2224_sc2_meas4_bdr_flat_start_homotopy_convergence(self) -> None:
+        """若本机存在 D:\\codex\\se_benchmarks，验证 gbnetwork_2224/sc2_light_reverse/model.meas_4 平启动 BDR 严格收敛。"""
+        from algorithm_parameters import StateEstimationParameters
+        from secore.hybrid_se import HybridStateEstimator
+
+        sc_dir = Path(r"D:\codex\se_benchmarks\ac_grid\gbnetwork_2224\scenarios\sc2_light_reverse")
+        model_e = sc_dir / "model.e"
+        meas_4 = sc_dir / "model.meas_4"
+        if not (model_e.exists() and meas_4.exists()):
+            self.skipTest("local se_benchmarks dataset not present")
+        params = StateEstimationParameters(
+            tol=1e-5,
+            max_iter=200,
+            diff_step=1e-6,
+            flat_start=True,
+            bad_threshold=4.0,
+            max_remove=100,
+            max_remove_per_round=10,
+            targeted_pseudo_measurement_max=100000,
+            targeted_pseudo_measurement_redundancy_ratio=0.0,
+            targeted_pseudo_measurement_step=10,
+            voltage_floor=0.1,
+            min_current_voltage=1e-3,
+            power_flow_tol=1e-8,
+            power_flow_max_iter=60,
+            power_flow_min_voltage=0.1,
+            enable_measurement_prefilter=True,
+        )
+        se = HybridStateEstimator(e_file=str(model_e), meas_file=str(meas_4), parameters=params)
+        res = se.run(remove_bad_data=True)
+        st = res.statistics
+        self.assertTrue(st.converged, f"gbnetwork_2224/sc2_light_reverse/model.meas_4 应当严格收敛，实际 iters={st.iterations}")
+        self.assertTrue(st.observable)
+        self.assertGreater(len(se.removed_bad_data), 0)
+
+    def test_passive_flow_damping_floor_decays_away_from_zero_flow_singularity(self) -> None:
+        """零流奇点信赖域底线在正常流动下自动退隐且受同域量测参考曲率封顶，杜绝切向锁死。"""
+        import tempfile
+        from algorithm_parameters import StateEstimationParameters
+        from model.steam_model import load_steam_network_from_e_file
+        from secore.fluid_se import FluidStateEstimator
+        from secore.steam_se import SteamStateEstimator
+
+        self.assertLessEqual(float(FluidStateEstimator.PIPE_LAW_RESTORE_MAX_STIFFNESS_PU), 100.0)
+        e_text = "\n".join(
+            [
+                "<SteamMedium>",
+                "@ heat_capacity ambient_enthalpy feedwater_enthalpy reference_enthalpy reference_temperature",
+                "# 2.1 2500.0 419.0 2800.0 200.0",
+                "</SteamMedium>",
+                "<SteamNode>",
+                "@ idx name pressure enthalpy run_stat",
+                "# 1 sn1 100.0 3000.0 1",
+                "# 2 sn2 99.5 2990.0 1",
+                "</SteamNode>",
+                "<SteamSource>",
+                "@ idx name node control_type pressure_set flow_set enthalpy_set alpha flow_min flow_max run_stat",
+                "# 1 ss1 1 PRESSURE 100.0 0.0 3000.0 1.0 0.0 50.0 1",
+                "</SteamSource>",
+                "<SteamLoad>",
+                "@ idx name node flow_set condensate_enthalpy run_stat",
+                "# 1 sl2 2 2.0 419.0 1",
+                "</SteamLoad>",
+                "<SteamPipe>",
+                "@ idx name i_node j_node conductance heat_loss run_stat",
+                "# 1 sp12 1 2 200.0 1e-5 1",
+                "</SteamPipe>",
+            ]
+        )
+        m_text = "\n".join(
+            [
+                "<Measurement>",
+                "@ idx name dev_type dev_name meas_type weight valid value",
+                "# 1 m1 SteamNode sn1 PRESSURE 100.0 1 100.0",
+                "# 2 m2 SteamNode sn2 PRESSURE 100.0 1 99.9999",
+                "# 3 m3 SteamNode sn1 ENTHALPY 4.0 1 3000.0",
+                "# 4 m4 SteamNode sn2 ENTHALPY 4.0 1 2995.0",
+                "# 5 m5 SteamPipe sp12 FLOW_FROM 100.0 1 2.0",
+                "</Measurement>",
+            ]
+        )
+        params = StateEstimationParameters(
+            tol=1e-6,
+            max_iter=50,
+            diff_step=1e-6,
+            flat_start=True,
+            bad_threshold=4.0,
+            max_remove=0,
+            targeted_pseudo_measurement_max=100,
+            targeted_pseudo_measurement_redundancy_ratio=0.0,
+            targeted_pseudo_measurement_step=10,
+            voltage_floor=0.1,
+            min_current_voltage=1e-3,
+            power_flow_tol=1e-8,
+            power_flow_max_iter=50,
+            power_flow_min_voltage=0.1,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / "high_cond_steam.e"
+            mp = Path(td) / "high_cond_steam.meas"
+            ep.write_text(e_text + "\n", encoding="utf-8")
+            mp.write_text(m_text + "\n", encoding="utf-8")
+            est = SteamStateEstimator(load_steam_network_from_e_file(str(ep)), str(mp), parameters=params)
+            est.prepare()
+            est.analyze_observability()
+            sc = est.state_base_scales()
+            sc_q = sc[est.base_passive_flow : est.base_supply_temperature]
+            d_zero = est.passive_flow_damping_floor(np.zeros_like(sc_q), sc_q, meas_ref_diag=250.0)
+            d_flow = est.passive_flow_damping_floor(np.full_like(sc_q, 2.0), sc_q, meas_ref_diag=250.0)
+            self.assertLessEqual(float(np.max(d_zero)), 250.0 + 1e-9, "零流奇点底线应受同域量测曲率封顶")
+            self.assertLess(float(np.max(d_flow)), 0.02 * float(np.max(d_zero)) + 1e-12, "正常流动下奇点底线应自动衰减避免切向锁死")
+
+    def test_underscaled_row_threshold_re_inclusion_keeps_true_bad_data_removed(self) -> None:
+        """多能/流体终解重纳入传入欠标定行阈值时，严禁按标量阈值误把真坏数据放回。"""
+        from types import SimpleNamespace
+        from secore.se_bdr_engine import run_transactional_post_bdr_re_inclusion
+
+        res = SimpleNamespace(converged=True, x=np.array([1.0, 2.0]), objective=1.0)
+        # 行 0 为欠标定真坏数据（sqrt(w)*|r| = 1.2 >> 0.55*0.05，但远小于标量 0.55*4.92）；
+        # 行 1 为正常一致测点（sqrt(w)*|r| = 0.01 <= 0.55*0.05）
+        orig_w = np.array([1.0, 1.0], dtype=np.float64)
+        orig_z = np.array([2.2, 2.01], dtype=np.float64)
+        row_thr = np.array([0.05, 0.05], dtype=np.float64)
+        trial_seen: list[list[int]] = []
+
+        def _trial(ra_rows):
+            trial_seen.append(list(ra_rows))
+            return SimpleNamespace(converged=True, x=np.array([1.0, 2.0]), objective=1.0001, residual=np.array([1.2, 0.01]))
+
+        ok, _res_out, ra_pos, ra_rows = run_transactional_post_bdr_re_inclusion(
+            res,
+            [0, 1],
+            orig_weights=orig_w,
+            orig_z=orig_z,
+            base_threshold=4.92,
+            eval_z_post_fn=lambda x: np.array([1.0, 2.0], dtype=np.float64),
+            run_trial_fn=_trial,
+            extract_trial_residuals_fn=lambda tr, r_rows: tr.residual[r_rows],
+            row_thresholds=row_thr,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(ra_rows, [1], f"仅正常测点行 1 允许重纳入，欠标定坏数据行 0 严禁放回，实际={ra_rows}")
+        self.assertEqual(ra_pos, [1])
+        self.assertEqual(trial_seen, [[1]])
+
+    def test_hetero_underscaled_calib_not_blocked_by_local_high_noise_bucket(self) -> None:
+        """异构风暴中局部高权小桶触发上调时，其余占主体的欠标定通道（含水网60段）仍正常学生化校准且不降高噪桶。"""
+        from secore.se_math import compute_adaptive_bad_threshold
+
+        rng = np.random.default_rng(20261210)
+        n_w = 120   # 水网流量 group=62（欠标定：sigma_norm ~ 0.01，含乘性幅值异方差）
+        n_hi = 24   # 局部高噪桶 group=12（sigma_norm ~ 3.0，触发上调）
+        n_tot = n_w + n_hi
+        z_w = rng.uniform(0.05, 5.0, size=n_w)
+        # 乘性 + 加性高斯噪声
+        r_w = rng.normal(0.0, 0.002 + 0.005 * z_w)
+        w_w = np.full(n_w, 5.0, dtype=np.float64)
+        norm_w = np.sqrt(w_w) * np.abs(r_w)
+        # 注入 2 条真粗差（超背景 30x，但仍 < 4.0）
+        norm_w[0] = 1.5
+        norm_w[1] = 2.0
+        r_w[0] = 1.5 / np.sqrt(5.0)
+        r_w[1] = 2.0 / np.sqrt(5.0)
+
+        norm_hi = np.abs(rng.normal(0.0, 3.0, size=n_hi))
+        w_hi = np.full(n_hi, 100.0, dtype=np.float64)
+        r_hi = norm_hi / np.sqrt(w_hi)
+
+        norm_all = np.concatenate([norm_w, norm_hi])
+        w_all = np.concatenate([w_w, w_hi])
+        r_all = np.concatenate([r_w, r_hi])
+        g_all = np.concatenate([np.full(n_w, 62, dtype=np.int64), np.full(n_hi, 12, dtype=np.int64)])
+        zv_all = np.concatenate([z_w + r_w, np.ones(n_hi)])
+        ze_all = np.concatenate([z_w, np.ones(n_hi)])
+
+        scalar_thr, per_row = compute_adaptive_bad_threshold(
+            4.0,
+            n_tot,
+            normalized=norm_all,
+            weights=w_all,
+            residual=r_all,
+            active_mask=np.ones(n_tot, dtype=bool),
+            group_ids=g_all,
+            z_values=zv_all,
+            z_est=ze_all,
+            converged=True,
+            min_bucket_size=12,
+        )
+        self.assertIsNotNone(per_row)
+        # 高噪桶必须保持上调（> scalar_thr），严禁被欠标定误降
+        self.assertTrue(np.all(per_row[n_w:] > scalar_thr))
+        # 水网 60 段欠标定桶必须正常下调（< 0.5 * scalar_thr）并精准命中 2 条真粗差且正常大流量点零误报
+        self.assertLess(float(np.median(per_row[:n_w])), 0.5 * scalar_thr)
+        self.assertGreater(norm_all[0], per_row[0])
+        self.assertGreater(norm_all[1], per_row[1])
+        self.assertEqual(int(np.sum(norm_all[2:n_w] > per_row[2:n_w])), 0)
+
+    def test_underscaled_ac_jacobian_envelope_protects_low_impedance_branch_without_masking(self) -> None:
+        """欠标定交流低阻抗支路/负荷按一阶电压噪声传播正交抬升门限，保护正常波动且不掩蔽真实粗差。"""
+        from scipy.sparse import csr_matrix
+        from secore.se_math import apply_ac_jacobian_potential_to_flow_envelope
+
+        rng = np.random.default_rng(42)
+        n_v = 20
+        n_q = 4
+        n_rows = n_v + n_q
+        # 状态列 0..19 为 V，20..39 为 theta
+        rows_h, cols_h, data_h = [], [], []
+        for i in range(n_v):
+            rows_h.append(i); cols_h.append(i); data_h.append(1.0)
+        # 行 n_v, n_v+1 为超低阻抗支路无功（||H_V|| = 50），行 n_v+2, n_v+3 为普通支路（||H_V|| = 2）
+        for k, b_val in enumerate((50.0, 50.0, 2.0, 2.0)):
+            rows_h.append(n_v + k); cols_h.append(k); data_h.append(b_val)
+        H = csr_matrix((data_h, (rows_h, cols_h)), shape=(n_rows, 40))
+
+        # 实测电压 1σ = 0.001 pu（欠标定，norm ~ 0.01，对应电压门限 0.06）
+        v_res = rng.normal(0.0, 0.001, size=n_v)
+        q_res = np.array([0.035, 0.30, 0.002, 0.25], dtype=np.float64)
+        res = np.concatenate([v_res, q_res])
+        w = np.concatenate([np.full(n_v, 100.0), np.full(n_q, 2.0)])
+        norm = np.sqrt(w) * np.abs(res)
+        per_row = np.concatenate([np.full(n_v, 0.06), np.full(n_q, 0.018)])
+        # 高杠杆支路 (1-S=0.85 -> lev=0.85/w)，普通支路低杠杆 (1-S=0.05 -> lev=0.05/w)
+        lev = np.concatenate([np.full(n_v, 0.2 / 100.0), np.array([0.85, 0.85, 0.05, 0.05]) / 2.0])
+        ac_v_m = np.zeros(n_rows, dtype=bool); ac_v_m[:n_v] = True
+        rate_rows = np.arange(n_v, n_rows, dtype=np.intp)
+
+        out = apply_ac_jacobian_potential_to_flow_envelope(
+            per_row,
+            4.5,
+            H,
+            ac_v_mask=ac_v_m,
+            ac_rate_rows=rate_rows,
+            v_state_cols=np.arange(20, dtype=np.intp),
+            theta_state_cols=np.arange(20, 40, dtype=np.intp),
+            residual=res,
+            normalized=norm,
+            weights=w,
+            z_values=np.ones(n_rows),
+            z_est=np.ones(n_rows) - res,
+            leverage=lev,
+        )
+        # 高杠杆正常波动（norm=0.0495）应被幂等投影凸组合门限（~0.056）精准保护，且绝不虚高超过电压门限
+        self.assertGreater(out[n_v], norm[n_v])
+        self.assertLessEqual(out[n_v], 0.12)
+        # 真实中等粗差（q_res=0.30, norm=0.42）严禁被掩蔽
+        self.assertLess(out[n_v + 1], norm[n_v + 1])
+        # 普通低杠杆支路几乎不受抬升
+        self.assertLess(out[n_v + 2], 0.03)
+
 
 if __name__ == "__main__":
     unittest.main()

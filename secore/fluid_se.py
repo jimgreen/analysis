@@ -169,8 +169,9 @@ class FluidStateEstimator:
     # 自适应本构恢复阈值（相对特征流量）：|f(π)| 不低于该值的支路令 q = f(π) 精确满足本构，
     # 仅近零流量支路保留 q 为自由状态（经典刚度 c²/(2q) 因此被限制在 c²/(2·阈值) 以内）
     PIPE_LAW_RESTORE_RATIO = 1.0e-2
-    # 自适应恢复的标幺刚度上限：d_pu = (∂q/∂Δπ)·π_base/f_base 超过该值的支路保留为自由流量状态
-    PIPE_LAW_RESTORE_MAX_STIFFNESS_PU = 1.0e4
+    # 自适应恢复的标幺刚度上限：d_pu = (∂q/∂Δπ)·π_base/f_base 超过该值的高导纳刚性支路保留为混合自由流量状态，
+    # 避免高压蒸汽/低阻气体管段在经典平方根模式把零注入刚度放大至 10^12 级或沿恢复边界高频硬翻转
+    PIPE_LAW_RESTORE_MAX_STIFFNESS_PU = 1.0e2
     # 本构撕裂防跳崖单向锁相对容差：非零流混合支路若 |q_st - q_cl| 超过该比例，禁止步内/步间硬切经典模式引发 C^-1 悬崖
     PIPE_LAW_CLIFF_GUARD_REL_TOL = 0.25
     # 节点热混合/比焓守恒 C^1 正交解耦参数：
@@ -530,8 +531,20 @@ class FluidStateEstimator:
             sc = self._pipe_law_scale
         return np.asarray(sc, dtype=np.float64)[pidx]
 
-    def passive_flow_damping_floor(self, q_cur: np.ndarray, sc_q: np.ndarray) -> np.ndarray:
-        """计算混合列式无源管道流量列的物理信赖域阻尼下限（供单域流体与多能联合求解器共享）。"""
+    def passive_flow_damping_floor(
+        self,
+        q_cur: np.ndarray,
+        sc_q: np.ndarray,
+        meas_ref_diag: Optional[float] = None,
+    ) -> np.ndarray:
+        """计算混合列式无源管道流量列的零流奇点信赖域阻尼下限（供单域流体与多能联合求解器共享）。
+
+        数学原理：
+        - 仅在零流二次奇点邻域（|q| ≲ q_0 = 0.1·f_typ）处，本构导数 ∂φ/∂q = 2q/c² 趋零，需要提供物理信赖域护底；
+        - 引入光滑衰减核 w_sing(q) = q_0² / (q² + q_0²)，当管段已建立正常流动（|q| ≫ q_0）时自动退隐，
+          严禁把高权本构等式行（W = 10^8）的法向刚度灌回 Marquardt 阻尼度量导致 (π, q) 联合切向锁死；
+        - 当提供同域量测参考曲率 meas_ref_diag 时，以量测曲率封顶奇点底线，确保高压/高导纳网下严格量纲不变。
+        """
         n_pf = int(getattr(self, "n_passive_flow", 0))
         if n_pf <= 0:
             return np.empty(0, dtype=np.float64)
@@ -540,10 +553,15 @@ class FluidStateEstimator:
         s_law_l = self._pipe_law_scale_for(np.arange(n_pf, dtype=np.int64))
         w_law_l = float(self.PIPE_LAW_WEIGHT)
         f_typ_l = q_s_l / max(float(self.PIPE_LAW_FLOW_SMOOTH_RATIO), 1e-12)
-        q_ref = np.maximum(np.abs(np.asarray(q_cur, dtype=np.float64)), 0.1 * max(f_typ_l, 1e-9))
+        q_0 = 0.1 * max(f_typ_l, 1e-9)
+        q_arr = np.asarray(q_cur, dtype=np.float64)
+        w_sing = (q_0 * q_0) / (q_arr * q_arr + q_0 * q_0)
         c_l = np.maximum(np.asarray(net_l.edge_conductance[net_l.passive_edge_pos], dtype=np.float64), 1e-12)
         sc_arr = np.asarray(sc_q, dtype=np.float64)
-        return w_law_l * (s_law_l * 2.0 * q_ref / (c_l * c_l)) ** 2 * sc_arr * sc_arr
+        d_phys = w_law_l * (s_law_l * 2.0 * q_0 / (c_l * c_l)) ** 2 * sc_arr * sc_arr
+        if meas_ref_diag is not None and np.isfinite(float(meas_ref_diag)) and float(meas_ref_diag) > 0.0:
+            d_phys = np.minimum(d_phys, max(float(meas_ref_diag), 1.0))
+        return w_sing * d_phys
 
     def _pipe_law_values(self, x: np.ndarray, pidx: np.ndarray) -> np.ndarray:
         """本构行值：(π_i - π_j - q·sqrt(q²+q_s²)/c²) / (σ_e·sqrt(W))。"""
@@ -6480,17 +6498,67 @@ class FluidStateEstimator:
                 return np.empty(0, dtype=np.intp)
             return pin_b
         _damp_metric_holder: Dict[str, Optional[np.ndarray]] = {"d": None}
+        zi_active_rows = np.empty(0, dtype=np.int64)
+        zi_softened = False
+
+        # 按物理同质子块切分单域流体状态切片，用于约束感知阻尼度量的盲区一致信赖域底线（与多能求解器同口径）
+        fluid_damp_blocks: List[slice] = []
+        if int(self.n_potential) > 0:
+            fluid_damp_blocks.append(slice(0, int(self.n_potential)))
+        if int(self.base_passive_flow) > int(self.n_potential):
+            fluid_damp_blocks.append(slice(int(self.n_potential), int(self.base_passive_flow)))
+        if int(self.base_supply_temperature) > int(self.base_passive_flow):
+            fluid_damp_blocks.append(slice(int(self.base_passive_flow), int(self.base_supply_temperature)))
+        if int(self.state_count) > int(self.base_supply_temperature):
+            fluid_damp_blocks.append(slice(int(self.base_supply_temperature), int(self.state_count)))
 
         def _constraint_mask_rows() -> Optional[np.ndarray]:
-            """混合列式下的约束行掩码（本构等式行，权重 > 1e7）；经典列式或开关关闭时返回 None。"""
-            if not self._mixed_active() or not bool(getattr(self, "CONSTRAINT_AWARE_DAMPING", True)):
+            """等式惩罚约束行掩码（本构等式行 PIPE_LAW + 紧零注入质量守恒行 FLOW_BALANCE）。"""
+            if not bool(getattr(self, "CONSTRAINT_AWARE_DAMPING", True)):
                 return None
-            return np.asarray(weight, dtype=np.float64) > 1.0e7
+            w_arr_cm = np.asarray(weight, dtype=np.float64)
+            cm_mask = (w_arr_cm > 1.0e7) if self._mixed_active() else np.zeros(w_arr_cm.size, dtype=bool)
+            if zi_active_rows.size > 0 and (not zi_softened):
+                v_zi_cm = zi_active_rows[(zi_active_rows >= 0) & (zi_active_rows < cm_mask.size)]
+                if v_zi_cm.size > 0:
+                    cm_mask[v_zi_cm] = True
+            return cm_mask if bool(np.any(cm_mask)) else None
+
+        def _fluid_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
+            """约束感知分块一致阻尼度量：
+            1) 剔除本构与紧零注入等式惩罚行，消除 Penalty-Marquardt 切向锁死；
+            2) 无量测覆盖的纯盲区列按同物理子块受测列中位量测曲率补底（若整块纯盲则参考势能块量测中位尺度），
+               再对近零流奇点无源管段施加光滑衰减底线。
+            """
+            out_d = np.maximum(d_m_in, 1.0e-8 * np.asarray(diag_full_in, dtype=np.float64))
+            pot_ref_d: Optional[float] = None
+            if int(self.n_potential) > 0:
+                _dm_pot = d_m_in[: int(self.n_potential)]
+                _pos_pot = _dm_pot > 1.0e-6
+                if bool(np.any(_pos_pot)):
+                    pot_ref_d = float(np.median(_dm_pot[_pos_pot]))
+            for _sl_b in fluid_damp_blocks:
+                _dm_s = d_m_in[_sl_b]
+                _dg_s = diag_full_in[_sl_b]
+                if _dm_s.size == 0:
+                    continue
+                _blind = (_dm_s <= 1.0e-6) & (_dg_s > 1.0e-12)
+                if not bool(np.any(_blind)):
+                    continue
+                _pos = _dm_s > 1.0e-6
+                if bool(np.any(_pos)):
+                    _d_flr = 0.25 * float(np.median(_dm_s[_pos]))
+                    out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
+                elif pot_ref_d is not None:
+                    out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], 0.25 * pot_ref_d), out_d[_sl_b])
+                else:
+                    out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
+            return _passive_flow_damping_floor(out_d, meas_ref_diag=pot_ref_d)
 
         def _constraint_aware_damping_diag(H_pu_m, diag_full: np.ndarray) -> np.ndarray:
-            """约束感知阻尼度量：D = diag(H_mᵀ W_m H_m)，仅计真实量测行；下限取全对角的 1e-8 倍。
+            """约束感知阻尼度量：D = diag(H_mᵀ W_m H_m)，仅计真实量测行；纯盲区按分块量测中位补底。
 
-            数学原理：本构等式行刚度远大于量测信息时，Marquardt 阻尼 λ·diag(G) 会把满足约束的
+            数学原理：本构等式行与紧零注入守恒行刚度远大于量测信息时，Marquardt 阻尼 λ·diag(G) 会把满足约束的
             (π, q) 联合软模态整体压死（阻尼停滞即假收敛）；改用量测行对角作阻尼度量后，
             软模态的阻尼与其真实曲率同量级，约束方向仍由约束行本身刚度保证。
             """
@@ -6500,7 +6568,7 @@ class FluidStateEstimator:
             w_m = np.where(cm, 0.0, np.asarray(weight, dtype=np.float64))
             H_c = H_pu_m.tocsr() if getattr(H_pu_m, "format", None) != "csr" else H_pu_m
             d_m = sparse_col_sq_sum(H_c, w_m)
-            return _passive_flow_damping_floor(np.maximum(d_m, 1.0e-8 * np.asarray(diag_full, dtype=np.float64)))
+            return _fluid_domain_consistent_damp_diag(d_m, diag_full)
 
         def _constraint_aware_damping_diag_aat(A_pu_m, diag_full: np.ndarray) -> np.ndarray:
             """AAt 路径（A = D_x·Hᵀ·W^½，列对应量测行）的约束感知阻尼对角。"""
@@ -6511,16 +6579,16 @@ class FluidStateEstimator:
             col_of = np.repeat(np.arange(A_c.shape[1], dtype=np.int64), np.diff(A_c.indptr))
             keep = ~cm[col_of]
             d_m = np.bincount(A_c.indices[keep], weights=A_c.data[keep] * A_c.data[keep], minlength=self.state_count)
-            return _passive_flow_damping_floor(np.maximum(d_m, 1.0e-8 * np.asarray(diag_full, dtype=np.float64)))
+            return _fluid_domain_consistent_damp_diag(d_m, diag_full)
 
-        def _passive_flow_damping_floor(d_in: np.ndarray) -> np.ndarray:
-            """无源支路流量列阻尼下限：复用公共 passive_flow_damping_floor。"""
+        def _passive_flow_damping_floor(d_in: np.ndarray, meas_ref_diag: Optional[float] = None) -> np.ndarray:
+            """无源支路流量列零流奇点阻尼下限：复用公共 passive_flow_damping_floor。"""
             n_pf = int(getattr(self, "n_passive_flow", 0))
             if n_pf <= 0 or d_in.size < int(self.base_supply_temperature):
                 return d_in
             q_cur = np.asarray(x[self.base_passive_flow : self.base_supply_temperature], dtype=np.float64) if x.size == self.state_count else np.zeros(n_pf)
             sc_q = state_scales[self.base_passive_flow : self.base_supply_temperature]
-            d_ref = self.passive_flow_damping_floor(q_cur, sc_q)
+            d_ref = self.passive_flow_damping_floor(q_cur, sc_q, meas_ref_diag=meas_ref_diag)
             out = d_in.copy()
             out[self.base_passive_flow : self.base_supply_temperature] = np.maximum(
                 out[self.base_passive_flow : self.base_supply_temperature], d_ref
@@ -7998,13 +8066,19 @@ class FluidStateEstimator:
                         and float(np.max(np.abs(dq_es))) > 1e-2
                     ):
                         is_zero_flow_locked_es = True
-                if (
-                    (is_zero_flow_locked_es or _allow_bdr_inexact_stop)
-                    and accepted_step < 1e-3
+                far_from_stationarity_es = bool(
+                    accepted_step < 1e-3
                     and proj_rel_es > max(5e-3, 500.0 * self.tol)
                     and kkt_inf > max(5e-3, 5000.0 * self.tol)
-                ):
-                    # 零流平启动壁垒锁死或 BDR 中间试算未达驻点时，严禁覆写 max_correction 并谎报 converged=True 诱发误删雪崩
+                    and (
+                        is_zero_flow_locked_es
+                        or _allow_bdr_inexact_stop
+                        or (np.isfinite(pred_drop) and pred_drop > max(1.0, 1.0e-3 * (abs(objective) + 1.0)))
+                    )
+                )
+                if far_from_stationarity_es:
+                    # 零流壁垒锁死、BDR 中间试算未达驻点、或一阶下降量与 KKT 残差仍远超驻点域时，
+                    # 严禁覆写 max_correction 并谎报 converged=True（防止阻尼锁死伪收敛）
                     early_stationary = False
                     evaluated_at_final_x = False
                     break
@@ -9779,21 +9853,17 @@ class FluidStateEstimator:
                     if r_p in removed_rows_set or r_p in blocked_rows_set or bool(is_protected[r_p]):
                         continue
                     raw_f_norm = float(it.normalized_residual)
-                    rt_f = (
+                    rt_f_raw = (
                         float(f_row_thr_pre[r_p])
                         if (f_row_thr_pre is not None and 0 <= r_p < f_row_thr_pre.size)
                         else float(threshold_value)
                     )
-                    eff_f_norm = (
-                        raw_f_norm * (float(threshold_value) / rt_f)
-                        if rt_f > float(threshold_value)
-                        else raw_f_norm
-                    )
-                    # 标定空间一致性：已按行异方差/有界支撑标定的残差 eff = tau * (norm / row_thr) 已扣除噪声膨胀，
-                    # 不得再与按全局原始残差尺度估计的极端门槛比较（否则噪声膨胀被双重计入，整类势变量粗差被永久屏蔽）
+                    rt_f = rt_f_raw if (np.isfinite(rt_f_raw) and rt_f_raw > 0.0) else float(threshold_value)
+                    # 标定空间双向一致性：无论行权重过标定（rt_f > τ）还是欠标定（rt_f < τ），均按 τ / rt_f 折算至标准残差空间
+                    eff_f_norm = raw_f_norm * (float(threshold_value) / max(rt_f, 1.0e-12))
                     floor_f_use = (
                         min(cur_fluid_ext_floor, ext_norm_floor)
-                        if rt_f > float(threshold_value)
+                        if abs(rt_f - float(threshold_value)) > 1.0e-9 * max(float(threshold_value), 1.0)
                         else cur_fluid_ext_floor
                     )
                     if extreme_only and eff_f_norm < floor_f_use:
@@ -9802,7 +9872,7 @@ class FluidStateEstimator:
                             and f_grp_pre is not None
                             and 0 <= r_p < f_grp_pre.size
                             and int(f_grp_pre[r_p]) in (3, 4, 6)
-                            and (raw_f_norm / max(rt_f, float(threshold_value), 1.0e-12)) >= 1.15
+                            and (raw_f_norm / max(rt_f, 1.0e-12)) >= 1.15
                         )
                         if not is_f_pot_hit:
                             continue
@@ -9878,7 +9948,13 @@ class FluidStateEstimator:
                 f_row_thr_cur = getattr(self, "_last_fluid_per_row_thr", None)
                 if f_row_thr_cur is not None and f_row_thr_cur.size == norm_res.size:
                     cand_f_ratios = [
-                        float(cn) / max(float(f_row_thr_cur[r]), float(threshold_value), 1.0e-12)
+                        float(cn)
+                        / max(
+                            float(f_row_thr_cur[r])
+                            if (np.isfinite(f_row_thr_cur[r]) and float(f_row_thr_cur[r]) > 0.0)
+                            else float(threshold_value),
+                            1.0e-12,
+                        )
                         for r, cn in zip(cand_rows, cand_norms)
                     ]
                 else:

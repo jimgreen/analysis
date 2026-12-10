@@ -567,22 +567,23 @@ def test_mixed_flow_step_local_frozen_mask_and_hysteresis_no_cliff(tmp_path: Pat
     pi_b, _ = est._pipe_law_parameters()
     f_b = est._pipe_flow_base()
     c = float(est.network.edge_conductance[0])
-    # 精确构造 d_pu 恰高于 10000.0 刀刃的势能差 Δπ_knife = (0.5 * c * pi_b / (f_b * 10000.001))^2
-    d_knife = (0.5 * c * pi_b / (f_b * 10000.001)) ** 2
+    # 精确构造 d_pu 恰高于 PIPE_LAW_RESTORE_MAX_STIFFNESS_PU 刀刃的势能差
+    max_stiff = float(est.PIPE_LAW_RESTORE_MAX_STIFFNESS_PU)
+    d_knife = (0.5 * c * pi_b / (f_b * (max_stiff * 1.0001))) ** 2
     x0 = est.initial_state(flat_start=False)
     x0[0] = 900.0
     x0[1] = 900.0 - d_knife
     x0[est.base_passive_flow] = -200.0  # 与经典流量 q_cl 显著背离
 
-    # 1) 步首建立单向防跳崖锁：d_pu > 10000 且本构撕裂显著 -> 加入 _pipe_law_cliff_guard
+    # 1) 步首建立单向防跳崖锁：d_pu > max_stiff 且本构撕裂显著 -> 加入 _pipe_law_cliff_guard
     est._frozen_restore_mask = None
     est._pipe_law_cliff_guard = None
     est._update_pipe_law_restore_mask(x0)
     assert est._pipe_law_cliff_guard is not None
     assert bool(est._pipe_law_cliff_guard[0])
 
-    # 2) 步内线搜索试探点跨过 d_pu = 10000 刀刃（d_pu = 9990 < 10000）：防跳崖锁阻止硬切 True，流量绝不跳崖覆写
-    d_cross = (0.5 * c * pi_b / (f_b * 9990.0)) ** 2
+    # 2) 步内线搜索试探点跨过 d_pu = max_stiff 刀刃：防跳崖锁阻止硬切 True，流量绝不跳崖覆写
+    d_cross = (0.5 * c * pi_b / (f_b * (max_stiff * 0.999))) ** 2
     x_cand = x0.copy()
     x_cand[1] = 900.0 - d_cross
     x_tied = est._apply_state_ties(x_cand.copy())
@@ -590,8 +591,8 @@ def test_mixed_flow_step_local_frozen_mask_and_hysteresis_no_cliff(tmp_path: Pat
     _, fl_cand, _ = est._flow_state_arrays(x_tied, need_derivative=False)
     assert abs(float(fl_cand[0]) - (-200.0)) < 1e-12
 
-    # 3) 步间本构一致门控：本构未闭合时即便 d_pu 降至 8000 仍留在防跳崖锁内；本构闭合后自动解锁切回 True
-    d_safe = (0.5 * c * pi_b / (f_b * 8000.0)) ** 2
+    # 3) 步间本构一致门控：本构未闭合时即便 d_pu 降至 0.8*max_stiff 仍留在防跳崖锁内；本构闭合后自动解锁切回 True
+    d_safe = (0.5 * c * pi_b / (f_b * (max_stiff * 0.8))) ** 2
     x_safe = x0.copy()
     x_safe[1] = 900.0 - d_safe
     est._update_pipe_law_restore_mask(x_safe)
