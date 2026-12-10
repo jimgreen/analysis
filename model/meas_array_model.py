@@ -22,6 +22,7 @@ from model.meas_model import (
     TableBackedMeasurementList,
     normalize_measurement_status,
     measurement_status_is_active,
+    measurement_table_status_code,
 )
 
 try:
@@ -950,7 +951,7 @@ def _try_parse_meas_ppc_bulk_bytes(
         else:
             rows_by_code = _rows_by_device_type_code_fast(device_type_code_array)
 
-    angle_mask = np.zeros(n_rows, dtype=bool)
+    angle_mask = meas_type_code_array == MEAS_TYPE_AC_ANGLE_IGNORED
     return _build_ppc(
         source=source,
         idx=idx_array,
@@ -1086,8 +1087,10 @@ def _build_meas_ppc_from_measurement_file_array_only(
                             valid_col,
                             value_col,
                         )
-                        split_limit = status_col + 1 if has_status else required_max_col
-                        raw_split_limit = split_limit + 1
+                        max_needed_col = max(required_max_col, status_col) if has_status else required_max_col
+                        # split(None, k) 保证索引 0..k-1 为独立 token、索引 k 为尾部余串，故需 +1 / +2 防止 value 与后续附加列粘连
+                        split_limit = max_needed_col + 1
+                        raw_split_limit = max_needed_col + 2
                         raw_idx_col = idx_col + 1
                         raw_device_type_col = device_type_col + 1
                         raw_device_name_col = device_name_col + 1
@@ -1114,7 +1117,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
                 if not header:
                     raise RuntimeError(f"{source} Measurement data appears before header at line {line_no}")
                 if standard_raw_no_status and first == b"#" and raw_line[:1] == b"#":
-                    fields = raw_line.split(None, 8)
+                    fields = raw_line.split(None, 9)
                     if len(fields) < 8:
                         raise RuntimeError(f"Malformed Measurement row at line {line_no} in {source}")
                     if row_count >= next_flush:
@@ -1641,18 +1644,40 @@ def measurement_list_from_meas_ppc(ppc: Dict) -> TableBackedMeasurementList:
 
 
 def sync_meas_ppc_from_measurement_table(ppc: Dict, table: MeasurementTable) -> None:
+    st_arr = measurement_table_status_code(table)
+    w_arr = np.asarray(table.weight, dtype=np.float64)
+    v_bool = np.asarray(table.valid, dtype=bool)
+    val_arr = np.asarray(table.value, dtype=np.float64)
+    ang_arr = np.asarray(table.angle_mask, dtype=bool)
     meas = ppc.get("meas")
     cols = ppc.get("meas_cols", MEAS_COLS)
-    if isinstance(meas, np.ndarray) and meas.ndim == 2 and meas.shape[0] == table.idx.size:
-        meas[:, cols["weight"]] = np.asarray(table.weight, dtype=np.float64)
-        meas[:, cols["valid"]] = np.asarray(table.valid, dtype=np.float64)
-        meas[:, cols["value"]] = np.asarray(table.value, dtype=np.float64)
-        meas[:, cols["status"]] = np.asarray(table.status_code, dtype=np.float64)
-        meas[:, cols["angle_mask"]] = np.asarray(table.angle_mask, dtype=np.float64)
-    ppc["weight_array"] = np.asarray(table.weight, dtype=np.float64)
-    ppc["valid_array"] = np.asarray(table.valid, dtype=bool)
-    ppc["value_array"] = np.asarray(table.value, dtype=np.float64)
-    ppc["status_array"] = np.asarray(table.status_code, dtype=np.int16)
+    if isinstance(meas, np.ndarray) and meas.ndim == 2:
+        if meas.shape[0] == table.idx.size:
+            meas[:, cols["weight"]] = w_arr
+            meas[:, cols["valid"]] = v_bool.astype(np.float64)
+            meas[:, cols["value"]] = val_arr
+            meas[:, cols["status"]] = st_arr.astype(np.float64)
+            meas[:, cols["angle_mask"]] = ang_arr.astype(np.float64)
+        else:
+            # 当 table 行数变化（如追加伪量测）时同步重建 ppc["meas"]，杜绝 meas_ppc_active_mask 读到过期旧矩阵
+            new_meas = np.zeros((int(table.idx.size), meas.shape[1]), dtype=np.float64)
+            new_meas[:, cols["idx"]] = np.asarray(table.idx, dtype=np.float64)
+            new_meas[:, cols["device_type_code"]] = np.asarray(table.device_type_code, dtype=np.float64)
+            if table.device_name_id is not None and int(table.device_name_id.size) == int(table.idx.size):
+                new_meas[:, cols["device_name_id"]] = np.asarray(table.device_name_id, dtype=np.float64)
+            if table.meas_type_code is not None and int(table.meas_type_code.size) == int(table.idx.size):
+                new_meas[:, cols["meas_type_code"]] = np.asarray(table.meas_type_code, dtype=np.float64)
+            new_meas[:, cols["weight"]] = w_arr
+            new_meas[:, cols["valid"]] = v_bool.astype(np.float64)
+            new_meas[:, cols["value"]] = val_arr
+            new_meas[:, cols["status"]] = st_arr.astype(np.float64)
+            new_meas[:, cols["angle_mask"]] = ang_arr.astype(np.float64)
+            ppc["meas"] = new_meas
+    ppc["weight_array"] = w_arr
+    ppc["valid_array"] = v_bool
+    ppc["value_array"] = val_arr
+    ppc["status_array"] = st_arr.astype(np.int16, copy=False)
+    ppc["angle_mask_array"] = ang_arr
     ppc["normalized"] = bool(getattr(table, "normalized", ppc.get("normalized", False)))
 
 

@@ -788,22 +788,38 @@ def select_safe_zero_impedance_edges(
             parent[rb] = ra
             ctrl_count[ra] += ctrl_count[rb]
 
-    for a, b in zip(ex_a.tolist(), ex_b.tolist()):
-        union(a, b)
-    for a, b in zip(cand_a_arr.tolist(), cand_b_arr.tolist()):
-        union(a, b)
-
     force_arr = (
         np.asarray(force_zero_mask, dtype=bool)
         if force_zero_mask is not None
         else np.zeros(m, dtype=bool)
     )
+    for a, b in zip(ex_a.tolist(), ex_b.tolist()):
+        union(a, b)
     accepted = np.zeros(m, dtype=bool)
+    # 第一轮：先并入所有强制零阻边（断路器/刀闸/零阻支路），保留其硬拓扑连接
     for k in range(m):
+        if not bool(force_arr[k]):
+            continue
         a = int(cand_a_arr[k])
         b = int(cand_b_arr[k])
         if a < 0 or b < 0 or a >= n or b >= n or a == b:
             continue
-        if bool(force_arr[k]) or int(ctrl_count[find(a)]) <= 1:
+        union(a, b)
+        accepted[k] = True
+    # 第二轮：逐条贪心检验普通候选小阻边，仅在合并后不造成同一连通块内出现多个电压控制源时才接纳，避免整片连坐误拒
+    for k in range(m):
+        if bool(accepted[k]):
+            continue
+        a = int(cand_a_arr[k])
+        b = int(cand_b_arr[k])
+        if a < 0 or b < 0 or a >= n or b >= n or a == b:
+            continue
+        ra = find(a)
+        rb = find(b)
+        if ra == rb:
+            if int(ctrl_count[ra]) <= 1:
+                accepted[k] = True
+        elif int(ctrl_count[ra]) + int(ctrl_count[rb]) <= 1:
+            union(ra, rb)
             accepted[k] = True
     return accepted

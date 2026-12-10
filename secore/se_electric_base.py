@@ -685,7 +685,11 @@ class BaseElectricStateEstimator:
             names = name_arrays.get(type_code, empty_names)
             if 0 <= device_pos < names.size:
                 measurement.device_name = str(names[device_pos])
-            if not measurement.name or measurement.name.startswith("m"):
+            if not measurement.name or (
+                len(measurement.name) >= 2
+                and measurement.name[0] == "m"
+                and measurement.name[1:].isdigit()
+            ):
                 prefix = "pseudo" if int(status[row]) == MEAS_STATUS_PSEUDO else "measurement"
                 measurement.name = f"{prefix}_{measurement.meas_type.lower()}_{measurement.device_name}"
             rows.append(measurement)
@@ -1036,16 +1040,21 @@ class BaseElectricStateEstimator:
         """返回被真实电压量测直接或经零阻抗连通分量覆盖的求解器节点位置掩码（AC / DC 共享）。"""
         observed_pos_mask = getattr(self, "_real_voltage_observation_pos_mask_cache", None)
         n_nodes = int(getattr(self, "n_nodes", 0))
-        cache_key = (
-            id(observed_pos_mask),
-            n_nodes,
-            id(getattr(self, "zero_tie_component_by_pos", None)),
-            id(getattr(self, "zero_tie_component_offsets", None)),
-        )
-        cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
-        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == cache_key:
-            return cache[1]
-        if isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == n_nodes:
+        comp_by_pos_ref = getattr(self, "zero_tie_component_by_pos", None)
+        comp_offsets_ref = getattr(self, "zero_tie_component_offsets", None)
+        can_cache = isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == n_nodes
+        if can_cache:
+            cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
+            if (
+                isinstance(cache, tuple)
+                and len(cache) == 5
+                and cache[0] is observed_pos_mask
+                and cache[1] == n_nodes
+                and cache[2] is comp_by_pos_ref
+                and cache[3] is comp_offsets_ref
+            ):
+                return cache[4].copy()
+        if can_cache:
             covered_voltage_pos = np.asarray(observed_pos_mask, dtype=bool).copy()
         else:
             observed_voltage = self._real_voltage_observation_nodes()
@@ -1071,10 +1080,17 @@ class BaseElectricStateEstimator:
                             if np.any(valid_solver):
                                 covered_voltage_pos[solver_pos[valid_solver].astype(np.intp, copy=False)] = True
         if not np.any(covered_voltage_pos):
-            self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
+            if can_cache:
+                self._real_voltage_observed_solver_pos_mask_cache = (
+                    observed_pos_mask,
+                    n_nodes,
+                    comp_by_pos_ref,
+                    comp_offsets_ref,
+                    covered_voltage_pos.copy(),
+                )
             return covered_voltage_pos
-        component_by_pos = getattr(self, "zero_tie_component_by_pos", None)
-        component_offsets = getattr(self, "zero_tie_component_offsets", None)
+        component_by_pos = comp_by_pos_ref
+        component_offsets = comp_offsets_ref
         if component_by_pos is not None and component_offsets is not None and covered_voltage_pos.size:
             component_by_pos = np.asarray(component_by_pos, dtype=np.int64)
             component_count = max(0, int(np.asarray(component_offsets, dtype=np.int64).size) - 1)
@@ -1089,7 +1105,14 @@ class BaseElectricStateEstimator:
                 if observed_pos.size:
                     component_observed[component_by_pos[observed_pos.astype(np.intp, copy=False)].astype(np.intp, copy=False)] = True
                     covered_voltage_pos = component_observed[component_by_pos.astype(np.intp, copy=False)]
-        self._real_voltage_observed_solver_pos_mask_cache = (cache_key, covered_voltage_pos)
+        if can_cache:
+            self._real_voltage_observed_solver_pos_mask_cache = (
+                observed_pos_mask,
+                n_nodes,
+                comp_by_pos_ref,
+                comp_offsets_ref,
+                covered_voltage_pos.copy(),
+            )
         return covered_voltage_pos
 
     def _rank_restoring_candidate_measurements(self) -> MeasurementTableView:
@@ -1130,9 +1153,13 @@ class BaseElectricStateEstimator:
         device_pos = np.asarray(device_pos, dtype=np.int64)
         existing_key_array = self._active_measurement_key_array_ref()
         next_idx = self._next_measurement_idx()
+        w_arr = np.asarray(table.weight, dtype=np.float64)
+        v_arr = np.asarray(table.value, dtype=np.float64)
         invalid_rows = np.flatnonzero(
             (~np.asarray(table.valid, dtype=bool))
-            & (np.asarray(table.weight, dtype=np.float64) > 0.0)
+            & np.isfinite(w_arr)
+            & (w_arr > 0.0)
+            & np.isfinite(v_arr)
         )
         if invalid_rows.size == 0:
             return _empty_view()
@@ -1435,9 +1462,12 @@ class BaseElectricStateEstimator:
             normalized=getattr(self.measurements, "normalized", False),
         )
         self.measurement_table = combined_table
+        base_max_idx = int(np.max(base_table.idx)) if int(base_table.idx.size) > 0 else 0
+        app_max_idx = int(np.max(appended_table.idx)) if int(appended_table.idx.size) > 0 else 0
         self._max_measurement_idx = max(
             int(getattr(self, "_max_measurement_idx", 0) or 0),
-            int(np.max(appended_table.idx)),
+            base_max_idx,
+            app_max_idx,
         )
         self._after_pseudo_table_append()
         if record_summary:

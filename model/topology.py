@@ -1158,6 +1158,7 @@ def apply_operational_island_filter(
                 & (device.j_node_pos >= 0)
                 & (device.i_node_pos < topology.node_ids.size)
                 & (device.j_node_pos < topology.node_ids.size)
+                & (device.i_node_pos != device.j_node_pos)
             )
             device.alive_mask[:] = False
             if np.any(valid):
@@ -1186,11 +1187,19 @@ def apply_operational_island_filter(
                 & (device.i_node_pos < topology.node_ids.size)
                 & (device.j_node_pos < topology.node_ids.size)
                 & (device.k_node_pos < topology.node_ids.size)
+                & (device.i_node_pos != device.j_node_pos)
+                & (device.i_node_pos != device.k_node_pos)
+                & (device.j_node_pos != device.k_node_pos)
             )
             device.alive_mask[:] = False
             if np.any(valid):
+                same_isl = (
+                    (topology.node_to_island_pos[device.i_node_pos[valid]] == topology.node_to_island_pos[device.j_node_pos[valid]])
+                    & (topology.node_to_island_pos[device.i_node_pos[valid]] == topology.node_to_island_pos[device.k_node_pos[valid]])
+                )
                 device.alive_mask[valid] = (
                     run_mask[valid]
+                    & same_isl
                     & topology.node_alive_mask[device.i_node_pos[valid]]
                     & topology.node_alive_mask[device.j_node_pos[valid]]
                     & topology.node_alive_mask[device.k_node_pos[valid]]
@@ -2353,6 +2362,19 @@ def _object_operational_island_ids(
         if island_pos is not None:
             load_count[int(component_by_island[island_pos])] += 1
 
+    # 补计定压 DCDC(V) / 定参考 ACAC(PH) 换流器提供的平衡支撑，与数组拓扑存活口径对齐
+    for dev in linked_devices:
+        if getattr(dev, "run_stat", 0) != 1:
+            continue
+        for n_attr, c_attr in (("i_node", "i_control_type"), ("j_node", "j_control_type")):
+            ctrl_u = str(getattr(dev, c_attr, "") or "").upper()
+            if ctrl_u in balance_control_types:
+                dn = node_dict.get(int(getattr(dev, n_attr, -1)))
+                if dn is not None and getattr(dn, "run_stat", 0) == 1 and dn.isl_obj is not None:
+                    ip_d = island_pos_by_id.get(int(dn.isl_obj.idx))
+                    if ip_d is not None:
+                        balance_count[int(component_by_island[ip_d])] += 1
+
     component_alive = (reference_count > 0) & (balance_count > 0)
     component_alive &= ~(
         (balance_count == 1) & (generator_count == 1) & (load_count == 0)
@@ -2516,6 +2538,7 @@ def apply_ac_topology_arrays(
     zero_branches = _device_seq(network, "zero_branches")
     switches = _device_seq(network, "switches")
     breakers = _device_seq(network, "breakers")
+    acac_converters = _device_seq(network, "acac_converters")
 
     nodes, node_dict, buses, _islands = _apply_common_node_bus_island_arrays(
         network,
@@ -2529,21 +2552,23 @@ def apply_ac_topology_arrays(
         if build_alive_maps:
             network.alive_nodes = [bus for bus in buses if bus.is_alive]
             network.alive_buses = network.alive_nodes
-            network.alive_branch_by_name = {br.name: br for br in branches if br.is_alive}
-            network.alive_transformer_by_name = {tr.name: tr for tr in transformers if tr.is_alive}
+            network.alive_branch_by_name = {getattr(br, "name", f"branch_{br.idx}"): br for br in branches if br.is_alive}
+            network.alive_transformer_by_name = {getattr(tr, "name", f"transformer_{tr.idx}"): tr for tr in transformers if tr.is_alive}
             network.alive_three_winding_transformer_by_name = {
-                tr.name: tr for tr in three_winding_transformers if tr.is_alive
+                getattr(tr, "name", f"three_winding_{tr.idx}"): tr for tr in three_winding_transformers if tr.is_alive
             }
-            network.alive_generator_by_name = {gen.name: gen for gen in generators if gen.is_alive}
-            network.alive_load_by_name = {load.name: load for load in loads if load.is_alive}
-            network.alive_zero_branch_by_name = {zbr.name: zbr for zbr in zero_branches if zbr.is_alive}
-            network.alive_switch_by_name = {sw.name: sw for sw in switches if sw.is_alive}
-            network.alive_break_by_name = {brk.name: brk for brk in breakers if brk.is_alive}
-            network.alive_zero_branches = _sorted_by_idx(network.alive_zero_branch_by_name.values())
-            network.alive_switches = _sorted_by_idx(network.alive_switch_by_name.values())
-            network.alive_breakers = _sorted_by_idx(network.alive_break_by_name.values())
-            network.alive_generator_order = _sorted_by_idx(network.alive_generator_by_name.values())
-            network.alive_load_order = _sorted_by_idx(network.alive_load_by_name.values())
+            network.alive_generator_by_name = {getattr(gen, "name", f"gen_{gen.idx}"): gen for gen in generators if gen.is_alive}
+            network.alive_load_by_name = {getattr(load, "name", f"load_{load.idx}"): load for load in loads if load.is_alive}
+            network.alive_zero_branch_by_name = {getattr(zbr, "name", f"zero_branch_{zbr.idx}"): zbr for zbr in zero_branches if zbr.is_alive}
+            network.alive_switch_by_name = {getattr(sw, "name", f"switch_{sw.idx}"): sw for sw in switches if sw.is_alive}
+            network.alive_break_by_name = {getattr(brk, "name", f"break_{brk.idx}"): brk for brk in breakers if brk.is_alive}
+            network.alive_acac_converter_by_name = {getattr(conv, "name", f"acac_{conv.idx}"): conv for conv in acac_converters if conv.is_alive}
+            network.alive_zero_branches = _sorted_by_idx([zbr for zbr in zero_branches if zbr.is_alive])
+            network.alive_switches = _sorted_by_idx([sw for sw in switches if sw.is_alive])
+            network.alive_breakers = _sorted_by_idx([brk for brk in breakers if brk.is_alive])
+            network.alive_acac_converters = _sorted_by_idx([conv for conv in acac_converters if conv.is_alive])
+            network.alive_generator_order = _sorted_by_idx([gen for gen in generators if gen.is_alive])
+            network.alive_load_order = _sorted_by_idx([load for load in loads if load.is_alive])
         else:
             network.alive_nodes = [bus for bus in buses if bus.is_alive]
             network.alive_buses = network.alive_nodes
@@ -2555,9 +2580,11 @@ def apply_ac_topology_arrays(
             network.alive_zero_branch_by_name = {}
             network.alive_switch_by_name = {}
             network.alive_break_by_name = {}
+            network.alive_acac_converter_by_name = {}
             network.alive_zero_branches = []
             network.alive_switches = []
             network.alive_breakers = []
+            network.alive_acac_converters = []
             network.alive_generator_order = []
             network.alive_load_order = []
 
@@ -2747,6 +2774,8 @@ def apply_ac_topology_arrays(
     finalize_terminal(zero_branches, "zero_branch", "zero_branches", "zero_branches")
     finalize_terminal(switches, "switch", "switches", "switches")
     finalize_terminal(breakers, "break", "breakers", "breakers")
+    if acac_converters:
+        finalize_terminal(acac_converters, "acac", "acac_converters", "acac_converters")
 
     finalize_alive_maps()
 
@@ -2788,19 +2817,19 @@ def apply_dc_topology_arrays(
         if build_alive_maps:
             network.alive_buses = [bus for bus in buses if bus.is_alive]
             network.alive_nodes = network.alive_buses
-            network.alive_branch_by_name = {br.name: br for br in branches if br.is_alive}
-            network.alive_generator_by_name = {gen.name: gen for gen in generators if gen.is_alive}
-            network.alive_load_by_name = {load.name: load for load in loads if load.is_alive}
-            network.alive_zero_branch_by_name = {zbr.name: zbr for zbr in zero_branches if zbr.is_alive}
-            network.alive_switch_by_name = {sw.name: sw for sw in switches if sw.is_alive}
-            network.alive_break_by_name = {brk.name: brk for brk in breakers if brk.is_alive}
-            network.alive_dcdc_by_name = {conv.name: conv for conv in dcdc_converters if conv.is_alive}
-            network.alive_zero_branches = _sorted_by_idx(network.alive_zero_branch_by_name.values())
-            network.alive_switches = _sorted_by_idx(network.alive_switch_by_name.values())
-            network.alive_breakers = _sorted_by_idx(network.alive_break_by_name.values())
-            network.alive_generator_order = _sorted_by_idx(network.alive_generator_by_name.values())
-            network.alive_load_order = _sorted_by_idx(network.alive_load_by_name.values())
-            network.alive_dcdc_order = _sorted_by_idx(network.alive_dcdc_by_name.values())
+            network.alive_branch_by_name = {getattr(br, "name", f"branch_{br.idx}"): br for br in branches if br.is_alive}
+            network.alive_generator_by_name = {getattr(gen, "name", f"gen_{gen.idx}"): gen for gen in generators if gen.is_alive}
+            network.alive_load_by_name = {getattr(load, "name", f"load_{load.idx}"): load for load in loads if load.is_alive}
+            network.alive_zero_branch_by_name = {getattr(zbr, "name", f"zero_branch_{zbr.idx}"): zbr for zbr in zero_branches if zbr.is_alive}
+            network.alive_switch_by_name = {getattr(sw, "name", f"switch_{sw.idx}"): sw for sw in switches if sw.is_alive}
+            network.alive_break_by_name = {getattr(brk, "name", f"break_{brk.idx}"): brk for brk in breakers if brk.is_alive}
+            network.alive_dcdc_by_name = {getattr(conv, "name", f"dcdc_{conv.idx}"): conv for conv in dcdc_converters if conv.is_alive}
+            network.alive_zero_branches = _sorted_by_idx([zbr for zbr in zero_branches if zbr.is_alive])
+            network.alive_switches = _sorted_by_idx([sw for sw in switches if sw.is_alive])
+            network.alive_breakers = _sorted_by_idx([brk for brk in breakers if brk.is_alive])
+            network.alive_generator_order = _sorted_by_idx([gen for gen in generators if gen.is_alive])
+            network.alive_load_order = _sorted_by_idx([load for load in loads if load.is_alive])
+            network.alive_dcdc_order = _sorted_by_idx([conv for conv in dcdc_converters if conv.is_alive])
         else:
             network.alive_buses = [bus for bus in buses if bus.is_alive]
             network.alive_nodes = network.alive_buses
@@ -2914,7 +2943,7 @@ def apply_dc_topology_arrays(
             continue
         if not compact and i_node.isl_obj is not None:
             i_node.isl_obj.dcdc_converters.append(conv)
-        if not compact and j_node.isl_obj is not None:
+        if not compact and j_node.isl_obj is not None and j_node.isl_obj is not i_node.isl_obj:
             j_node.isl_obj.dcdc_converters.append(conv)
         if getattr(conv, "i_control_type", "") == "V":
             v_node = i_node
@@ -3295,23 +3324,23 @@ def prepare_ac_topology(network) -> None:
 
     network.alive_nodes = [bus for bus in buses if bus.is_alive]
     network.alive_buses = network.alive_nodes
-    network.alive_branch_by_name = {br.name: br for br in branches if br.is_alive}
-    network.alive_transformer_by_name = {tr.name: tr for tr in transformers if tr.is_alive}
+    network.alive_branch_by_name = {getattr(br, "name", f"branch_{br.idx}"): br for br in branches if br.is_alive}
+    network.alive_transformer_by_name = {getattr(tr, "name", f"transformer_{tr.idx}"): tr for tr in transformers if tr.is_alive}
     network.alive_three_winding_transformer_by_name = {
-        tr.name: tr for tr in three_winding_transformers if tr.is_alive
+        getattr(tr, "name", f"three_winding_{tr.idx}"): tr for tr in three_winding_transformers if tr.is_alive
     }
-    network.alive_generator_by_name = {gen.name: gen for gen in generators if gen.is_alive}
-    network.alive_load_by_name = {load.name: load for load in loads if load.is_alive}
-    network.alive_zero_branch_by_name = {zbr.name: zbr for zbr in zero_branches if zbr.is_alive}
-    network.alive_switch_by_name = {sw.name: sw for sw in switches if sw.is_alive}
-    network.alive_break_by_name = {brk.name: brk for brk in breakers if brk.is_alive}
-    network.alive_acac_converter_by_name = {conv.name: conv for conv in acac_converters if conv.is_alive}
-    network.alive_zero_branches = _sorted_by_idx(network.alive_zero_branch_by_name.values())
-    network.alive_switches = _sorted_by_idx(network.alive_switch_by_name.values())
-    network.alive_breakers = _sorted_by_idx(network.alive_break_by_name.values())
-    network.alive_acac_converters = _sorted_by_idx(network.alive_acac_converter_by_name.values())
-    network.alive_generator_order = _sorted_by_idx(network.alive_generator_by_name.values())
-    network.alive_load_order = _sorted_by_idx(network.alive_load_by_name.values())
+    network.alive_generator_by_name = {getattr(gen, "name", f"gen_{gen.idx}"): gen for gen in generators if gen.is_alive}
+    network.alive_load_by_name = {getattr(load, "name", f"load_{load.idx}"): load for load in loads if load.is_alive}
+    network.alive_zero_branch_by_name = {getattr(zbr, "name", f"zero_branch_{zbr.idx}"): zbr for zbr in zero_branches if zbr.is_alive}
+    network.alive_switch_by_name = {getattr(sw, "name", f"switch_{sw.idx}"): sw for sw in switches if sw.is_alive}
+    network.alive_break_by_name = {getattr(brk, "name", f"break_{brk.idx}"): brk for brk in breakers if brk.is_alive}
+    network.alive_acac_converter_by_name = {getattr(conv, "name", f"acac_{conv.idx}"): conv for conv in acac_converters if conv.is_alive}
+    network.alive_zero_branches = _sorted_by_idx([zbr for zbr in zero_branches if zbr.is_alive])
+    network.alive_switches = _sorted_by_idx([sw for sw in switches if sw.is_alive])
+    network.alive_breakers = _sorted_by_idx([brk for brk in breakers if brk.is_alive])
+    network.alive_acac_converters = _sorted_by_idx([conv for conv in acac_converters if conv.is_alive])
+    network.alive_generator_order = _sorted_by_idx([gen for gen in generators if gen.is_alive])
+    network.alive_load_order = _sorted_by_idx([load for load in loads if load.is_alive])
 
 
 def _make_dc_bus(grouped_nodes, bus_cls):
@@ -3485,7 +3514,8 @@ def prepare_dc_topology(network) -> None:
         if i_node.isl_obj is None or j_node.isl_obj is None:
             continue
         i_node.isl_obj.dcdc_converters.append(conv)
-        j_node.isl_obj.dcdc_converters.append(conv)
+        if j_node.isl_obj is not i_node.isl_obj:
+            j_node.isl_obj.dcdc_converters.append(conv)
         if getattr(conv, "i_control_type", "") == "V":
             node = i_node
         elif getattr(conv, "j_control_type", "") == "V":
@@ -3644,16 +3674,16 @@ def prepare_dc_topology(network) -> None:
             and conv.j_node_obj.is_alive
         )
 
-    network.alive_branch_by_name = {br.name: br for br in branches if br.is_alive}
-    network.alive_generator_by_name = {gen.name: gen for gen in generators if gen.is_alive}
-    network.alive_load_by_name = {load.name: load for load in loads if load.is_alive}
-    network.alive_zero_branch_by_name = {zbr.name: zbr for zbr in zero_branches if zbr.is_alive}
-    network.alive_switch_by_name = {sw.name: sw for sw in switches if sw.is_alive}
-    network.alive_break_by_name = {brk.name: brk for brk in breakers if brk.is_alive}
-    network.alive_dcdc_by_name = {conv.name: conv for conv in dcdc_converters if conv.is_alive}
-    network.alive_zero_branches = _sorted_by_idx(network.alive_zero_branch_by_name.values())
-    network.alive_switches = _sorted_by_idx(network.alive_switch_by_name.values())
-    network.alive_breakers = _sorted_by_idx(network.alive_break_by_name.values())
-    network.alive_generator_order = _sorted_by_idx(network.alive_generator_by_name.values())
-    network.alive_load_order = _sorted_by_idx(network.alive_load_by_name.values())
-    network.alive_dcdc_order = _sorted_by_idx(network.alive_dcdc_by_name.values())
+    network.alive_branch_by_name = {getattr(br, "name", f"branch_{br.idx}"): br for br in branches if br.is_alive}
+    network.alive_generator_by_name = {getattr(gen, "name", f"gen_{gen.idx}"): gen for gen in generators if gen.is_alive}
+    network.alive_load_by_name = {getattr(load, "name", f"load_{load.idx}"): load for load in loads if load.is_alive}
+    network.alive_zero_branch_by_name = {getattr(zbr, "name", f"zero_branch_{zbr.idx}"): zbr for zbr in zero_branches if zbr.is_alive}
+    network.alive_switch_by_name = {getattr(sw, "name", f"switch_{sw.idx}"): sw for sw in switches if sw.is_alive}
+    network.alive_break_by_name = {getattr(brk, "name", f"break_{brk.idx}"): brk for brk in breakers if brk.is_alive}
+    network.alive_dcdc_by_name = {getattr(conv, "name", f"dcdc_{conv.idx}"): conv for conv in dcdc_converters if conv.is_alive}
+    network.alive_zero_branches = _sorted_by_idx([zbr for zbr in zero_branches if zbr.is_alive])
+    network.alive_switches = _sorted_by_idx([sw for sw in switches if sw.is_alive])
+    network.alive_breakers = _sorted_by_idx([brk for brk in breakers if brk.is_alive])
+    network.alive_generator_order = _sorted_by_idx([gen for gen in generators if gen.is_alive])
+    network.alive_load_order = _sorted_by_idx([load for load in loads if load.is_alive])
+    network.alive_dcdc_order = _sorted_by_idx([conv for conv in dcdc_converters if conv.is_alive])

@@ -8649,9 +8649,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 nonlocal last_dc_exact_checked_len
 
                 def _ref_fac(tf):
-                    nonlocal cur_factor
+                    nonlocal cur_factor, result
                     cur_factor = tf
-                    return _refresh_exact_factor_for_current(), cur_factor
+                    return _refresh_exact_factor_for_current(), cur_factor, result
 
                 out_scr = apply_electric_bdr_screen_outcome(
                     self,

@@ -40,7 +40,12 @@ class SteamPowerFlowCalc(FluidPowerFlowCalc):
             i = int(net.edge_i[edge_pos])
             j = int(net.edge_j[edge_pos])
             factor = float(attenuation[edge_pos])
-            if self.edge_flow[edge_pos] >= 0.0:
+            flow_e = float(self.edge_flow[edge_pos])
+            if abs(flow_e) <= 1.0e-12:
+                # 零流管段无上下游输运方向，两端各取本端节点比焓以消除 0+/0- 处左右极限跳变
+                i_enthalpy = self.enthalpy[i]
+                j_enthalpy = self.enthalpy[j]
+            elif flow_e > 0.0:
                 i_enthalpy = self.enthalpy[i]
                 j_enthalpy = ambient + (self.enthalpy[i] - ambient) * factor
             else:
@@ -53,7 +58,11 @@ class SteamPowerFlowCalc(FluidPowerFlowCalc):
         edge_i_heat_power = self.edge_flow * (edge_i_enthalpy - feedwater)
         edge_j_heat_power = -self.edge_flow * (edge_j_enthalpy - feedwater)
         edge_heat_loss = edge_i_heat_power + edge_j_heat_power
-        source_enthalpy = net.source_enthalpy_set.copy()
+        # 当汽源/储汽设备处于反向吸汽（source_flow < 0）时，按所在节点真实比焓计算出口比焓与热功率
+        source_node_enthalpy = self.enthalpy[net.source_node_pos]
+        source_enthalpy = np.where(self.source_flow >= 0.0, net.source_enthalpy_set, source_node_enthalpy).astype(
+            np.float64, copy=True
+        )
         source_temperature = self._steam_temperature(source_enthalpy)
         source_heat_power = self.source_flow * (source_enthalpy - feedwater)
         load_enthalpy = self.enthalpy[net.load_node_pos].copy()

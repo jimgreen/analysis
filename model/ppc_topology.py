@@ -132,6 +132,7 @@ def _ac_topology_signature(ppc: Dict) -> bytes:
                 AC_SWITCH_COLS["i_node"],
                 AC_SWITCH_COLS["j_node"],
                 AC_SWITCH_COLS["closed_status"],
+                AC_SWITCH_COLS["closed_status_set"],
                 AC_SWITCH_COLS["run_stat"],
             ],
         ),
@@ -141,6 +142,7 @@ def _ac_topology_signature(ppc: Dict) -> bytes:
                 AC_BREAK_COLS["i_node"],
                 AC_BREAK_COLS["j_node"],
                 AC_BREAK_COLS["closed_status"],
+                AC_BREAK_COLS["closed_status_set"],
                 AC_BREAK_COLS["run_stat"],
             ],
         ),
@@ -221,6 +223,7 @@ def _dc_topology_signature(ppc: Dict) -> bytes:
                 DC_SWITCH_COLS["i_node"],
                 DC_SWITCH_COLS["j_node"],
                 DC_SWITCH_COLS["closed_status"],
+                DC_SWITCH_COLS["closed_status_set"],
                 DC_SWITCH_COLS["run_stat"],
             ],
         ),
@@ -230,6 +233,7 @@ def _dc_topology_signature(ppc: Dict) -> bytes:
                 DC_BREAK_COLS["i_node"],
                 DC_BREAK_COLS["j_node"],
                 DC_BREAK_COLS["closed_status"],
+                DC_BREAK_COLS["closed_status_set"],
                 DC_BREAK_COLS["run_stat"],
             ],
         ),
@@ -439,6 +443,32 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 == DC_CTRL_V
             )
             dc_balance_islands = dc_gen_islands[balance_rows]
+        # 补计 DCDC 定压控制侧（V 控制）所在直流孤岛，与纯 DC 拓扑存活口径对齐
+        dc_dcdc = np.asarray(dc_ppc.get("dcdc", np.zeros((0, 0), dtype=np.float64)), dtype=np.float64)
+        dcdc_in = dc_input.terminals.get("dcdc")
+        if dc_dcdc.size and dcdc_in is not None and dcdc_in.run_mask.size == dc_dcdc.shape[0]:
+            dcdc_run = np.asarray(dcdc_in.run_mask, dtype=bool)
+            extra_dc_bal = []
+            for side_col, ctrl_col in (
+                (DC_DCDC_COLS["i_node"], DC_DCDC_COLS["i_control_type"]),
+                (DC_DCDC_COLS["j_node"], DC_DCDC_COLS["j_control_type"]),
+            ):
+                side_v = dcdc_run & (dc_dcdc[:, ctrl_col].astype(np.int64, copy=False) == DC_CTRL_V)
+                if np.any(side_v):
+                    side_nodes = dc_dcdc[side_v, side_col].astype(np.int64, copy=False)
+                    side_pos = np.searchsorted(dc_topology.node_ids, side_nodes)
+                    in_b = (side_pos >= 0) & (side_pos < dc_topology.node_ids.size)
+                    if np.any(in_b):
+                        side_pos = side_pos[in_b]
+                        matched = dc_topology.node_ids[side_pos] == side_nodes[in_b]
+                        side_pos = side_pos[matched]
+                        if side_pos.size:
+                            side_isls = dc_topology.node_to_island_pos[side_pos]
+                            side_isls = side_isls[side_isls >= 0]
+                            if side_isls.size:
+                                extra_dc_bal.append(side_isls.astype(np.int32, copy=False))
+            if extra_dc_bal:
+                dc_balance_islands = np.concatenate((dc_balance_islands, *extra_dc_bal))
 
     ac_operational, dc_operational = network_topology.hybrid_operational_island_masks(
         ac_topology,

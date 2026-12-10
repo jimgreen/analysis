@@ -454,6 +454,8 @@ def run_initial_robust_warmup_stage(
         elif warm_res.converged and np.isfinite(warm_res.objective) and warm_res.objective < 0.85 * float(result.objective):
             result = warm_res
             x0 = warm_res.x.copy()
+            # 已收敛且获得显著更优目标值的热启动解已消除初始收敛异常，清标志防止被下方退回 Huber 粗点覆写
+            conv_anomaly = False
 
     still_needs_items = ((not result.converged) and coarse_ok) or conv_anomaly
     if still_needs_items and cand_h.size:
@@ -466,7 +468,9 @@ def run_initial_robust_warmup_stage(
             # 尤其是当 x_hub_seed 为经部分越界 clip 后的 x_hub_safe 时，严禁混入未 clip 点的 z_hub/r_hub
             z_seed = z_hub.copy()
             r_seed = r_hub.copy()
+            seed_consistent = True
             if not hub_healthy:
+                seed_consistent = False
                 try:
                     z_tmp = np.empty(n_base, dtype=np.float64)
                     r_tmp = np.empty(n_base, dtype=np.float64)
@@ -475,23 +479,25 @@ def run_initial_robust_warmup_stage(
                     if np.all(np.isfinite(z_tmp)) and np.all(np.isfinite(r_tmp)):
                         z_seed = z_tmp
                         r_seed = r_tmp
+                        seed_consistent = True
                 except Exception:
-                    pass
-            result.H = jacobian_fn(x_hub_seed)
-            result.x = x_hub_seed.copy()
-            result.z_est = z_seed
-            result.residual = r_seed
-            # 已将状态点覆写为未精解的 Huber 稳健点，必须同步清零 converged，避免后续删除全部失败时返回伪收敛态
-            result.converged = False
-            if hasattr(result, "gain"):
-                result.gain = None
-            if hasattr(result, "objective"):
-                result.objective = 0.5 * float(np.dot(base_weights, r_seed * r_seed))
-            if hasattr(result, "residual_inf"):
-                act_m_h = base_weights > 0.0
-                result.residual_inf = float(np.linalg.norm(r_seed[act_m_h], np.inf)) if np.any(act_m_h) else 0.0
-            if invalidate_factor_fn is not None:
-                invalidate_factor_fn()
+                    seed_consistent = False
+            if seed_consistent:
+                result.H = jacobian_fn(x_hub_seed)
+                result.x = x_hub_seed.copy()
+                result.z_est = z_seed
+                result.residual = r_seed
+                # 已将状态点覆写为未精解的 Huber 稳健点，必须同步清零 converged，避免后续删除全部失败时返回伪收敛态
+                result.converged = False
+                if hasattr(result, "gain"):
+                    result.gain = None
+                if hasattr(result, "objective"):
+                    result.objective = 0.5 * float(np.dot(base_weights, r_seed * r_seed))
+                if hasattr(result, "residual_inf"):
+                    act_m_h = base_weights > 0.0
+                    result.residual_inf = float(np.linalg.norm(r_seed[act_m_h], np.inf)) if np.any(act_m_h) else 0.0
+                if invalidate_factor_fn is not None:
+                    invalidate_factor_fn()
     return result, x0, huber_warmup_items
 
 
@@ -627,6 +633,16 @@ def run_post_bdr_re_inclusion_stage(
                 result.objective = float(result.objective) + float(objective_scale) * float(
                     np.dot(w_base_arr[ra_rows_r], r_post_all[ra_rows_r] ** 2)
                 )
+            if hasattr(result, "residual_inf"):
+                act_ra = w_ra_r > 0.0
+                result.residual_inf = (
+                    float(np.linalg.norm(np.asarray(res_vec, dtype=np.float64)[act_ra], np.inf))
+                    if np.any(act_ra)
+                    else 0.0
+                )
+        if hasattr(result, "gain"):
+            result.gain = None
+        result._factor_deferred = True
         drop_r = set(ra_pos_r)
         new_removed_r = [it for pos_i, it in enumerate(removed) if pos_i not in drop_r]
         return True, result, new_removed_r, w_ra_r, v_ra_r
@@ -1738,9 +1754,19 @@ def apply_electric_bdr_screen_outcome(
             allow_fast_final_verify=fast_final_verify,
         )
 
+    def _call_refresh_exact(tf_in: Any) -> Tuple[bool, Any]:
+        nonlocal result
+        ref_out = refresh_exact_factor_fn(tf_in)
+        if isinstance(ref_out, tuple) and len(ref_out) >= 3:
+            ok_r, fac_r, res_r = bool(ref_out[0]), ref_out[1], ref_out[2]
+            if ok_r and res_r is not None:
+                result = res_r
+            return ok_r, fac_r
+        return bool(ref_out[0]), ref_out[1]
+
     if status == "need_full" and trial_deferred:
         saved_anc_lev, saved_anc_H, saved_anc_w, saved_anc_x, saved_anc_rows = anchor.snapshot_for_refresh()
-        ok_ref, ref_fac = refresh_exact_factor_fn(trial_factor)
+        ok_ref, ref_fac = _call_refresh_exact(trial_factor)
         if ok_ref:
             trial_factor = ref_fac
             trial_deferred = False
@@ -1778,7 +1804,11 @@ def apply_electric_bdr_screen_outcome(
                     allow_fast_final_verify=fast_final_verify,
                 )
 
-    if status in ("fast_clean", "verified_clean") and not trial_coarse:
+    thr_relaxed = bool(
+        fast_r_thr is not None
+        and np.any(np.asarray(fast_r_thr, dtype=np.float64) > float(threshold) + 1.0e-12)
+    )
+    if status in ("fast_clean", "verified_clean") and not trial_coarse and bool(result.converged):
         if not trial_deferred:
             anchor.reset(result, trial_factor, prop_lev, weights_arr=masked_weights)
         if screen_start is not None:
@@ -1786,14 +1816,16 @@ def apply_electric_bdr_screen_outcome(
             if status == "verified_clean":
                 estimator._record_profile_time("bad_data.gain_inverse", dt)
             estimator._record_profile_time("bad_data.total", dt)
+        # 仅 verified_clean 产出精确归一化残差；fast_clean 产出的是放大上界，禁止冒充精确 normalized 写入缓存
+        exact_norm_ok = (status == "verified_clean") and (not thr_relaxed)
         return {
             "early_done": None,
             "result": result,
             "cur_factor": trial_factor,
             "cur_leverage": prop_lev,
             "bad_items": [],
-            "normalized": hit_norms,
-            "full_normalized_valid": True,
+            "normalized": hit_norms if exact_norm_ok else None,
+            "full_normalized_valid": bool(exact_norm_ok),
             "last_exact_checked_len": last_exact_checked_len,
         }
 
@@ -1837,7 +1869,7 @@ def apply_electric_bdr_screen_outcome(
             "last_exact_checked_len": last_exact_checked_len,
         }
 
-    ok_ref2, ref_fac2 = refresh_exact_factor_fn(trial_factor)
+    ok_ref2, ref_fac2 = _call_refresh_exact(trial_factor)
     if ok_ref2:
         trial_factor = ref_fac2
     keep_rows_cur = np.flatnonzero(active_mask)
@@ -2674,11 +2706,12 @@ def run_initial_electric_bad_data_screen(
             cur_factor,
             allow_refresh=(not had_clean_init_fac and is_coarse_init),
         )
-        if st_init == "fast_clean":
+        if st_init == "fast_clean" and (bool(result.converged) or is_coarse_init):
             if not is_coarse_init:
+                # fast_clean 返回的是快速残差上界而非精确归一化残差，不标 full_normalized_valid=True 防止伪值入缓存
                 bad_items = []
-                normalized = norms_init
-                full_normalized_valid = True
+                normalized = None
+                full_normalized_valid = False
                 init_fast_done = True
             else:
                 # 粗停点连严格杠杆上界都已确认无坏数据，免除粗停点无效选逆与重复预精算，直通终局统一精算收敛
@@ -2699,10 +2732,10 @@ def run_initial_electric_bad_data_screen(
                 cur_row_thr = None
                 if fast_init_screen_enabled and max_remove > 0 and result.H is not None and result.converged:
                     st_ref2, items_ref2, norms_ref2, cur_factor = _screen_once(result, cur_factor, allow_refresh=True)
-                    if st_ref2 == "fast_clean" and not getattr(result, "_coarse_stopped", False):
+                    if st_ref2 == "fast_clean" and bool(result.converged) and not getattr(result, "_coarse_stopped", False):
                         bad_items = []
-                        normalized = norms_ref2
-                        full_normalized_valid = True
+                        normalized = None
+                        full_normalized_valid = False
                         init_fast_done = True
                     elif st_ref2 == "candidates" and items_ref2:
                         bad_items = items_ref2
@@ -2766,19 +2799,25 @@ def check_electric_removal_singularity(
 
 
 def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
-    """捕获电侧估计器 BDR 因子缓存与迭代累加器快照，供事务性试探失败回滚使用。"""
+    """捕获电侧估计器 BDR 因子/杠杆/阈值/坏数据/分桶记忆缓存与迭代累加器快照，供事务性试探失败回滚使用。"""
     acc = getattr(estimator, "_bdr_iter_accum", None)
+    bmem = getattr(estimator, "_bdr_bucket_scale_memory", None)
+    bmem_snap = dict(bmem) if type(bmem) is dict else bmem
     return (
         getattr(estimator, "_last_estimate_cholmod_factor", None),
         getattr(estimator, "_last_estimate_linear_factor", None),
         getattr(estimator, "_last_estimate_aat_runtime", None),
         getattr(estimator, "_last_factor_snapshot", None),
         list(acc) if isinstance(acc, list) else None,
+        getattr(estimator, "_last_leverage_cache", None),
+        getattr(estimator, "_last_adaptive_bad_threshold", None),
+        getattr(estimator, "_last_bad_data_cache", None),
+        bmem_snap,
     )
 
 
 def restore_electric_bdr_runtime(estimator: Any, snap: tuple) -> None:
-    """将电侧估计器 BDR 因子缓存与迭代累加器恢复至 ``snapshot_electric_bdr_runtime`` 保存的状态。"""
+    """将电侧估计器 BDR 因子/诊断缓存与迭代累加器恢复至 ``snapshot_electric_bdr_runtime`` 保存的状态。"""
     estimator._last_estimate_cholmod_factor = snap[0]
     estimator._last_estimate_linear_factor = snap[1]
     estimator._last_estimate_aat_runtime = snap[2]
@@ -2786,6 +2825,17 @@ def restore_electric_bdr_runtime(estimator: Any, snap: tuple) -> None:
     acc = getattr(estimator, "_bdr_iter_accum", None)
     if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
         acc[:] = snap[4]
+    if len(snap) >= 9:
+        estimator._last_leverage_cache = snap[5]
+        estimator._last_adaptive_bad_threshold = snap[6]
+        estimator._last_bad_data_cache = snap[7]
+        cur_bmem = getattr(estimator, "_bdr_bucket_scale_memory", None)
+        saved_bmem = snap[8]
+        if type(cur_bmem) is dict and type(saved_bmem) is dict:
+            cur_bmem.clear()
+            cur_bmem.update(saved_bmem)
+        else:
+            estimator._bdr_bucket_scale_memory = saved_bmem
 
 
 def run_electric_bdr_final_restart(

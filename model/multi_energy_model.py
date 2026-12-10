@@ -704,19 +704,23 @@ def _endpoint_device_type(domain: str, reference_field: str) -> str:
         return f"{prefix}Load"
     if "storage" in token or "tank" in token:
         return f"{prefix}Storage"
+    if "pump" in token:
+        return f"{prefix}Pump"
+    if "compressor" in token or "comp" in token:
+        return f"{prefix}Compressor"
     return f"{prefix}Source"
 
 
 def _endpoint_reference_fields(row) -> Tuple[Optional[str], Optional[str]]:
     names = tuple(vars(row))
-    t1_fields = [name for name in names if name.startswith("idx_") and name.endswith("_t1")]
-    t2_fields = [name for name in names if name.startswith("idx_") and name.endswith("_t2")]
+    t1_fields = [name for name in names if name.lower().startswith("idx_") and name.lower().endswith("_t1")]
+    t2_fields = [name for name in names if name.lower().startswith("idx_") and name.lower().endswith("_t2")]
     if t1_fields and t2_fields:
         return t1_fields[0], t2_fields[0]
     index_fields = [
         name
         for name in names
-        if name.startswith("idx_") and name not in {"idx", "index"}
+        if name.lower().startswith("idx_") and name.lower() not in {"idx", "index"}
     ]
     return (index_fields[0], index_fields[1]) if len(index_fields) >= 2 else (None, None)
 

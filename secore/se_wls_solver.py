@@ -31,16 +31,17 @@ from secore.se_math import (
 
 @dataclass(frozen=True)
 class SolveFactorSnapshot:
-    """单次线性分解的强类型因子快照，用于杜绝隐式缩放/阻尼因子污染冻结步与 BDR 缓存。"""
+    """单次线性分解的强类型因子快照，用于杜绝隐式缩放/阻尼/原位复分解因子污染冻结步与 BDR 缓存。"""
 
     h_id: int
     solver: Any = None
     factor: Any = None
     is_unscaled_undamped: bool = False
     h_ref: Any = None
+    factor_version: Optional[int] = None
 
     def matches(self, H: Any, *, require_unscaled_undamped: bool = True) -> bool:
-        if H is None:
+        if H is None or self.factor is None:
             return False
         if self.h_ref is not None:
             if self.h_ref() is not H:
@@ -48,6 +49,10 @@ class SolveFactorSnapshot:
         elif int(self.h_id) != id(H):
             return False
         if require_unscaled_undamped and not self.is_unscaled_undamped:
+            return False
+        if bool(getattr(self.factor, "_closed", False)) or not bool(getattr(self.factor, "_factorized", True)):
+            return False
+        if self.factor_version is not None and getattr(self.factor, "_numeric_version", None) != self.factor_version:
             return False
         return True
 
@@ -71,12 +76,14 @@ def make_factor_snapshot(
         h_ref = weakref.ref(H)
     except TypeError:
         h_ref = None
+    fac_ver = getattr(factor, "_numeric_version", None)
     return SolveFactorSnapshot(
         h_id=id(H),
         solver=solver,
         factor=factor,
         is_unscaled_undamped=bool(is_unscaled_undamped),
         h_ref=h_ref,
+        factor_version=int(fac_ver) if fac_ver is not None else None,
     )
 
 
@@ -225,6 +232,7 @@ def solve_aat_with_lm_guard(
             and bool(accept_undamped_fn(dx))
         )
         if not undamped_override_ok:
+            last_call_matched = True
             for beta_try in lm_guard_ladder:
                 dx_lm, _ = aat_solver.solve(
                     solve_operand,
@@ -240,8 +248,17 @@ def solve_aat_with_lm_guard(
                     cur_damp = float(beta_try)
                     solved_ok = True
                     used_lm_guard = True
+                    last_call_matched = True
                     if not needs_lm_guard_fn(dx, strict_step=False):
                         break
+                else:
+                    last_call_matched = False
+            if not last_call_matched:
+                # 后续更高阻尼档失败时已覆盖共享求解器的最近因子缓存，必须失效防污染返回的前档结果
+                if hasattr(aat_solver, "last_linear_factor"):
+                    aat_solver.last_linear_factor = None
+                if hasattr(aat_solver, "last_cholmod_factor"):
+                    aat_solver.last_cholmod_factor = None
     return dx, normal_factor_diag, float(cur_damp), solved_ok, undamped_spd_failed, used_lm_guard
 
 
@@ -313,6 +330,11 @@ def solve_pdas_box_step(
         else np.empty(0, dtype=np.intp)
     )
     used_pin = cur_pin.size > 0
+    eff_cm = (
+        align_constraint_col_mask(constraint_col_mask, int(solve_operand.shape[1]))
+        if (auto_scale and solve_operand is not None and hasattr(solve_operand, "shape"))
+        else None
+    )
 
     # Step 1：在初始活跃集上求主解（原生 auto_scale=False 零填充支持 (G + mu I)）
     if cur_pin.size > 0:
@@ -324,11 +346,11 @@ def solve_pdas_box_step(
             damping=mu,
             solver_cache=box_pin_cache,
             auto_scale=auto_scale,
+            constraint_col_mask=eff_cm,
         )
         if not ok or dx is None or dx.size != n_state or not np.all(np.isfinite(dx)):
             return None, cur_pin, True, False
     elif solve_operand is not None and aat_solver is not None:
-        eff_cm = align_constraint_col_mask(constraint_col_mask, int(solve_operand.shape[1])) if auto_scale else None
         dx, _ = aat_solver.solve(
             solve_operand,
             rhs_arr,
@@ -402,6 +424,7 @@ def solve_pdas_box_step(
             damping=mu,
             solver_cache=box_pin_cache,
             auto_scale=auto_scale,
+            constraint_col_mask=eff_cm,
         )
         if not ok_p or dx_free is None or dx_free.size != n_state or not np.all(np.isfinite(dx_free)):
             return dx, cur_pin, used_pin, True
@@ -631,13 +654,18 @@ def finalize_electric_estimate_result(
         cached_factor = cached_cholmod_factor_override
         lin_fac_cur = None
         cf_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
-        if H_orig is not None and match_obj_cache_entry(cf_entry, H_orig):
+        cf_matched = bool(H_orig is not None and match_obj_cache_entry(cf_entry, H_orig))
+        if cf_matched:
             # 将缓存键重绑定到独立浅克隆对象 H_out（附弱引用守卫），确保外部以 result.H 命中本轮因子且跨轮零撞键
             estimator._last_estimate_cholmod_factor = make_obj_cache_entry(H_out, cf_entry[1])
             if cached_factor is None:
                 cached_factor = cf_entry[1]
+        elif cached_cholmod_factor_override is not None and H_out is not None:
+            estimator._last_estimate_cholmod_factor = make_obj_cache_entry(H_out, cached_cholmod_factor_override)
+        else:
+            estimator._last_estimate_cholmod_factor = None
         if H_orig is not None and not factor_deferred and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
-            if match_obj_cache_entry(cf_entry, H_orig):
+            if cf_matched:
                 lin_fac_cur = cf_entry[1]
             elif aat_solver is not None and aat_solver.last_linear_factor is not None:
                 lin_fac_cur = aat_solver.last_linear_factor
@@ -648,8 +676,11 @@ def finalize_electric_estimate_result(
         )
         estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
+        # 回退至存在非零位移的历史线性因子时严禁误标 is_unscaled_undamped=True
+        factor_at_final_x = (cached_factor is not None) or (float(last_factor_x_disp) <= 1.0e-12)
         snap_clean = bool(
             snap_fac is not None
+            and factor_at_final_x
             and not factor_deferred
             and not coarse_stopped
             and not alm_did_update_x
@@ -751,7 +782,7 @@ def retract_complex_voltage_step(
     if other_v is not None and other_v.size > 0:
         prev_ov = x_old[other_v]
         ov_lo = np.maximum(float(v_min) + 1.0e-4, 0.5 * prev_ov)
-        ov_hi = np.minimum(float(v_max) - 1.0e-4, 1.5 * prev_ov)
+        ov_hi = np.maximum(ov_lo, np.minimum(float(v_max) - 1.0e-4, 1.5 * prev_ov))
         xn[other_v] = np.clip(xn[other_v], ov_lo, ov_hi)
     return xn
 
@@ -1025,8 +1056,9 @@ def run_frozen_h0_plbfgs_polish(
         def _try_polish_step(d_vec: np.ndarray, al_p: float) -> Tuple[bool, float]:
             nonlocal x_c, z_c, r_c, o_c, improved, cached_grad
             xn = x_c + al_p * d_vec
+            wrapped_ang = False
             if wrap_angles_fn is not None:
-                wrap_angles_fn(xn)
+                wrapped_ang = bool(wrap_angles_fn(xn))
             if retract_fn is not None:
                 retract_fn(x_c, xn)
             if v_cols.size > 0:
@@ -1038,6 +1070,8 @@ def run_frozen_h0_plbfgs_polish(
                 x_c, z_c, r_c, o_c = xn, zn, rn, on
                 improved = True
                 cached_grad = None
+                if wrapped_ang:
+                    lb.reset()
                 return True, float(on)
             return False, float(on)
 
@@ -1072,6 +1106,11 @@ def run_frozen_h0_plbfgs_polish(
             else:
                 Hk_csr, rhsk, dgk = cached_grad
             gk = -rhsk
+            # 动态刷新活跃盒约束掩码（与 H_0 初始自由集交集保证冻结预条件器子空间相容，新贴边时清空旧割线）
+            free_step = free & _active_box_free_mask(x_c, rhsk, n_st)
+            if not np.array_equal(free_step, free):
+                free = free_step
+                lb.reset()
             last_va_kkt, last_kkt = _compute_va_all_kkt(rhsk, dgk, free)
             if _step == 0:
                 kkt0 = last_kkt
@@ -1133,6 +1172,10 @@ def run_frozen_h0_plbfgs_polish(
             try:
                 gp_out = gp_fn(x_c, o_c)
                 if gp_out is not None and np.isfinite(gp_out[3]) and gp_out[3] < o_c:
+                    dx_gp = gp_out[0] - x_c
+                    mv_gp = float(np.max(np.abs(dx_gp[v_cols]))) if v_cols.size else 0.0
+                    ma_gp = float(np.max(np.abs(dx_gp[a_cols]))) if a_cols.size else 0.0
+                    last_core_dx = max(mv_gp, ma_gp)
                     x_c, z_c, r_c, o_c = gp_out
                     improved = True
                     cached_grad = None

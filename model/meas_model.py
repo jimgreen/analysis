@@ -148,6 +148,7 @@ def mark_measurement_invalid(measurement) -> None:
 
 
 def mark_measurement_pseudo(measurement) -> None:
+    measurement.valid = True
     measurement.status = MEAS_STATUS_PSEUDO
 
 
@@ -188,9 +189,13 @@ class Measurement:
         self.device_name = device_name
         self.meas_type = meas_type
         self.weight = weight
-        self.valid = valid
+        self.valid = bool(valid)
         self.value = value
-        self.status = normalize_measurement_status(status, valid=valid)
+        # 当调用方显式传入 valid=False 且 status=NORMAL(0) 时自动修正为 INVALID，防止 valid/status 自相矛盾
+        if (not self.valid) and status in (None, MEAS_STATUS_NORMAL, "NORMAL", "normal"):
+            self.status = MEAS_STATUS_INVALID
+        else:
+            self.status = normalize_measurement_status(status, valid=self.valid)
         self.device_type_code = int(device_type_code)
         self.meas_type_code = int(meas_type_code)
         self.device_pos = int(device_pos)
@@ -348,7 +353,9 @@ def populate_bad_data_device_names(items, device_names_fn) -> None:
         return
     try:
         names_by_code = device_names_fn(needed_codes)
-    except Exception:
+    except Exception as exc:
+        import warnings as _warnings
+        _warnings.warn(f"populate_bad_data_device_names 回调异常: {type(exc).__name__}: {exc}", RuntimeWarning, stacklevel=2)
         return
     if not names_by_code:
         return
@@ -420,6 +427,42 @@ class TableBackedMeasurementList(MeasurementList):
                 return pos
         raise ValueError(f"{item!r} is not in measurement table")
 
+    def _materialize_to_list(self) -> None:
+        """遇到破坏性写操作（clear/pop/remove/insert/__setitem__/__delitem__）时物化全量元素并失效旧表，防止尾指针错位与新元素消失。"""
+        items = list(self)
+        list.clear(self)
+        list.extend(self, items)
+        self.table = None
+        self._table_prefix_size = 0
+
+    def clear(self) -> None:
+        list.clear(self)
+        self.table = None
+        self._table_prefix_size = 0
+
+    def pop(self, index: int = -1):
+        self._materialize_to_list()
+        return list.pop(self, index)
+
+    def remove(self, value) -> None:
+        self._materialize_to_list()
+        list.remove(self, value)
+
+    def insert(self, index: int, value) -> None:
+        self._materialize_to_list()
+        list.insert(self, index, value)
+
+    def __setitem__(self, index, value) -> None:
+        self._materialize_to_list()
+        list.__setitem__(self, index, value)
+
+    def __delitem__(self, index) -> None:
+        self._materialize_to_list()
+        list.__delitem__(self, index)
+
+    def extend(self, iterable) -> None:
+        list.extend(self, iterable)
+
 
 class MeasurementView(MeasurementList):
     """A table-backed row view over an existing measurement sequence."""
@@ -464,6 +507,11 @@ class MeasurementView(MeasurementList):
             if measurement is item or measurement == item:
                 return pos
         raise ValueError(f"{item!r} is not in measurement view")
+
+    def _readonly_error(self, *_args, **_kwargs):
+        raise TypeError("MeasurementView is read-only; mutate the underlying sequence or convert to list")
+
+    append = extend = insert = pop = remove = clear = __setitem__ = __delitem__ = _readonly_error
 
 
 def measurement_status_from_measurement(measurement: Measurement) -> int:
@@ -535,10 +583,15 @@ def measurement_table_from_measurements(
     if table is not None:
         table_size = int(table.idx.size)
         measurement_count = len(measurements)
-        if measurement_count == table_size:
+        # 对非 TableBackedMeasurementList 且非 MeasurementTableView/MeasurementView 的普通 list（如 MeasurementList），
+        # 若调用方直接修改/替换了元素，不盲信旧 table；仅在确定为 table-backed 视图或元素未替换时直接复用
+        can_reuse_table = isinstance(measurements, (TableBackedMeasurementList, MeasurementTableView)) or (
+            isinstance(measurements, MeasurementView) and table_size == measurement_count
+        )
+        if measurement_count == table_size and can_reuse_table:
             measurement_table_status_code(table)
             return table
-        if table_size < measurement_count:
+        if table_size < measurement_count and isinstance(measurements, TableBackedMeasurementList):
             if isinstance(measurements, TableBackedMeasurementList):
                 incorporated = measurements._incorporated_tail_size()
                 tail_measurements = list.__getitem__(
@@ -635,7 +688,7 @@ def measurement_table_from_measurements(
         device_pos_values[pos] = dev_pos
         has_meas_type_code = has_meas_type_code or meas_code > 0
         has_device_pos = has_device_pos or dev_pos >= 0
-    return MeasurementTable(
+    rebuilt = MeasurementTable(
         idx=np.asarray(idx_list, dtype=np.int64),
         name=np.asarray(name_list, dtype=object),
         device_type=np.asarray(device_type_list, dtype=object),
@@ -650,13 +703,64 @@ def measurement_table_from_measurements(
         meas_type_code=np.asarray(meas_type_code_values, dtype=np.int16) if has_meas_type_code else None,
         device_pos=np.asarray(device_pos_values, dtype=np.int64) if has_device_pos else None,
     )
+    if isinstance(measurements, MeasurementList) and not isinstance(measurements, (TableBackedMeasurementList, MeasurementView)):
+        try:
+            measurements.table = rebuilt
+        except AttributeError:
+            pass
+    return rebuilt
+
+
+def _materialize_optional_object_field(table: MeasurementTable, field_name: str) -> np.ndarray:
+    """当紧凑表未物化某字符串列但拼接另一侧存在该列时，按编码表准确还原字符串而非填 None。"""
+    n = int(table.idx.size)
+    arr = np.asarray(getattr(table, field_name), dtype=object)
+    if arr.size == n:
+        return arr
+    if n == 0:
+        return np.asarray([], dtype=object)
+    if field_name == "name":
+        return np.asarray([f"m{int(v)}" for v in table.idx], dtype=object)
+    if field_name == "device_type":
+        dt_codes = np.asarray(table.device_type_code, dtype=np.int64)
+        return np.asarray([DEVICE_TYPE_NAMES.get(int(c), "") for c in dt_codes], dtype=object)
+    if field_name == "device_name":
+        dn_id = getattr(table, "device_name_id", None)
+        dn_dict = getattr(table, "device_names", None)
+        if dn_id is not None and dn_dict is not None:
+            id_arr = np.asarray(dn_id, dtype=np.int64)
+            dict_arr = np.asarray(dn_dict, dtype=object)
+            if id_arr.size == n and dict_arr.size > 0:
+                valid_id = (id_arr >= 0) & (id_arr < dict_arr.size)
+                out = np.full(n, "", dtype=object)
+                if np.any(valid_id):
+                    out[valid_id] = dict_arr[id_arr[valid_id]]
+                return out
+        dpos = getattr(table, "device_pos", None)
+        if dpos is not None:
+            dpos_arr = np.asarray(dpos, dtype=np.int64)
+            if dpos_arr.size == n:
+                return np.asarray([f"pos:{int(p)}" if int(p) >= 0 else "" for p in dpos_arr], dtype=object)
+        return np.full(n, "", dtype=object)
+    if field_name == "meas_type":
+        mt_codes = getattr(table, "meas_type_code", None)
+        if mt_codes is not None:
+            mt_arr = np.asarray(mt_codes, dtype=np.int64)
+            if mt_arr.size == n:
+                return np.asarray([MEAS_TYPE_NAMES.get(int(c), "") for c in mt_arr], dtype=object)
+        return np.full(n, "", dtype=object)
+    return np.full(n, None, dtype=object)
 
 
 def _concat_optional_object_field(head: MeasurementTable, tail: MeasurementTable, field_name: str) -> np.ndarray:
     head_values = np.asarray(getattr(head, field_name), dtype=object)
     tail_values = np.asarray(getattr(tail, field_name), dtype=object)
-    if head_values.size != head.idx.size or tail_values.size != tail.idx.size:
+    if head_values.size == 0 and tail_values.size == 0:
         return np.asarray([], dtype=object)
+    if head_values.size != head.idx.size:
+        head_values = _materialize_optional_object_field(head, field_name)
+    if tail_values.size != tail.idx.size:
+        tail_values = _materialize_optional_object_field(tail, field_name)
     return np.concatenate((head_values, tail_values))
 
 
@@ -665,14 +769,16 @@ def _concat_optional_int_field(head: MeasurementTable, tail: MeasurementTable, f
     tail_values = getattr(tail, field_name, None)
     if head_values is None and tail_values is None:
         return None
+    fill_val = 0 if field_name == "meas_type_code" else -1
+    out_dtype = np.int16 if field_name == "meas_type_code" else np.int64
     if head_values is None:
-        head_array = np.full(head.idx.size, -1, dtype=np.int64)
+        head_array = np.full(head.idx.size, fill_val, dtype=out_dtype)
     else:
-        head_array = np.asarray(head_values, dtype=np.int64)
+        head_array = np.asarray(head_values, dtype=out_dtype)
     if tail_values is None:
-        tail_array = np.full(tail.idx.size, -1, dtype=np.int64)
+        tail_array = np.full(tail.idx.size, fill_val, dtype=out_dtype)
     else:
-        tail_array = np.asarray(tail_values, dtype=np.int64)
+        tail_array = np.asarray(tail_values, dtype=out_dtype)
     return np.concatenate((head_array, tail_array))
 
 

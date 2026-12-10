@@ -65,7 +65,9 @@ def switching_status_columns(table_rows, columns):
 
     legacy = overlay(legacy, ("status",))
     closed_status = overlay(legacy, ("closed_status",))
-    closed_status_set = overlay(legacy, ("closed_status_set", "status_set"))
+    # 当未提供 closed_status_set/status_set 但提供了 closed_status=0 时，必须以 closed_status 为默认基准，
+    # 避免 apply_lf_closed_status_boundaries 将断开开关静默强制合闸
+    closed_status_set = overlay(closed_status, ("closed_status_set", "status_set"))
     return legacy, closed_status_set, closed_status
 
 

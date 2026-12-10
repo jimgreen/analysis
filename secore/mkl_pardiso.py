@@ -1051,6 +1051,7 @@ class MKLPardisoFactor:
         self._closed = False
         self._factorized = False
         self._pt_dirty = False
+        self._numeric_version: int = 0
         self._lock = threading.RLock()
         self._last_aat_operand = None
         self._last_damping: float = 0.0
@@ -1149,6 +1150,7 @@ class MKLPardisoFactor:
         self._pt.fill(0)
         self._pt_dirty = True
         self._factorized = False
+        self._numeric_version += 1
 
     @property
     def shape(self) -> Tuple[int, int]:
@@ -1232,6 +1234,7 @@ class MKLPardisoFactor:
             else:
                 self._base_diag = None
             self._cholmod_materialized = None
+            self._numeric_version += 1
             if assume_failure:
                 self._factorized = False
                 raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization skipped: predicted not positive definite")
@@ -1240,6 +1243,7 @@ class MKLPardisoFactor:
                 self._release_dirty_pt()
                 raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
             self._factorized = True
+            self._numeric_version += 1
 
     def can_update_damping_inplace(self) -> bool:
         """判断当前因子是否支持直接原位更新对角阻尼项而跳过 A·A^T 重算。"""
@@ -1265,6 +1269,7 @@ class MKLPardisoFactor:
             if aat_operand is not None:
                 self._last_aat_operand = aat_operand
             self._cholmod_materialized = None
+            self._numeric_version += 1
             if assume_failure:
                 self._factorized = False
                 raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization skipped: predicted not positive definite")
@@ -1275,6 +1280,7 @@ class MKLPardisoFactor:
                 self._release_dirty_pt()
                 raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
             self._factorized = True
+            self._numeric_version += 1
 
     def update_diagonal_damping_and_factorize(
         self,
@@ -1303,6 +1309,7 @@ class MKLPardisoFactor:
             if aat_operand is not None:
                 self._last_aat_operand = aat_operand
             self._cholmod_materialized = None
+            self._numeric_version += 1
             if self._pt_dirty:
                 self._run_symbolic_analysis()
             err = self._call_pardiso(22, 1, self._dummy, self._dummy, a_arr=self._a)
@@ -1310,6 +1317,7 @@ class MKLPardisoFactor:
                 self._release_dirty_pt()
                 raise MKLPardisoFactorizationError(f"MKL PARDISO numerical factorization failed with error={err}")
             self._factorized = True
+            self._numeric_version += 1
 
     def unregularized_diagonal(self) -> Optional[np.ndarray]:
         """O(n) 返回无阻尼正规方程对角元 diag(A·A^T)，避免稀疏矩阵逐元平方求和与反复加减漂移。"""
@@ -1363,6 +1371,7 @@ class MKLPardisoFactor:
                 self._a = None
                 self._base_diag = None
                 self._factorized = False
+                self._numeric_version += 1
                 self._closed = False
                 self._has_nonuniform_damping = False
                 self._cholmod_symbolic_factor = None
@@ -1440,47 +1449,54 @@ class MKLPardisoFactor:
         同稀疏模式下持久缓存 CHOLMOD 符号分析因子（``_cholmod_symbolic_factor``），
         坏数据多轮迭代重估后仅执行 ``cholesky_inplace`` 数值复分解，免去每轮重复图排序。
         """
-        if self._cholmod_materialized is not None:
-            return self._cholmod_materialized
-        if CHOLMOD_ANALYZE is None and CHOLMOD_CHOLESKY is None:
+        with self._get_lock():
+            if self._closed or not self._factorized:
+                return None
+            if self._cholmod_materialized is not None:
+                return self._cholmod_materialized
+            if CHOLMOD_ANALYZE is None and CHOLMOD_CHOLESKY is None:
+                return None
+            try:
+                # 优先直接利用缓存的上三角 CSR 还原对称 CSC 矩阵（包含均匀与非均匀对角阻尼）
+                if self._a is not None:
+                    Gu = SP_CSR_MATRIX(
+                        (self._a, self._ja.astype(np.intp, copy=False), self._ia.astype(np.intp, copy=False)),
+                        shape=(self._n, self._n),
+                    )
+                    # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
+                    G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
+                    if CHOLMOD_ANALYZE is not None:
+                        fac = self._cholmod_symbolic_factor
+                        if fac is None or self._cholmod_symbolic_ordering != ordering_method:
+                            try:
+                                fac = CHOLMOD_ANALYZE(G_full, ordering_method=ordering_method)
+                            except Exception:
+                                fac = CHOLMOD_ANALYZE(G_full)
+                            self._cholmod_symbolic_factor = fac
+                            self._cholmod_symbolic_ordering = ordering_method
+                        fac.cholesky_inplace(G_full)
+                    else:
+                        fac = CHOLMOD_CHOLESKY(G_full)
+                    self._cholmod_materialized = fac
+                    return fac
+                if (
+                    not self._has_nonuniform_damping
+                    and self._last_aat_operand is not None
+                    and CHOLMOD_ANALYZE_AAT is not None
+                ):
+                    try:
+                        fac = CHOLMOD_ANALYZE_AAT(self._last_aat_operand, ordering_method=ordering_method)
+                    except Exception:
+                        fac = CHOLMOD_ANALYZE_AAT(self._last_aat_operand)
+                    if self._last_damping > 0.0:
+                        fac.cholesky_AAt_inplace(self._last_aat_operand, beta=self._last_damping)
+                    else:
+                        fac.cholesky_AAt_inplace(self._last_aat_operand)
+                    self._cholmod_materialized = fac
+                    return fac
+            except Exception:
+                return None
             return None
-        try:
-            # 优先直接利用缓存的上三角 CSR 还原对称 CSC 矩阵（比 AAt 快 ~24%）
-            if self._a is not None:
-                Gu = SP_CSR_MATRIX(
-                    (self._a, self._ja.astype(np.intp, copy=False), self._ia.astype(np.intp, copy=False)),
-                    shape=(self._n, self._n),
-                )
-                # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
-                G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
-                if CHOLMOD_ANALYZE is not None:
-                    fac = self._cholmod_symbolic_factor
-                    if fac is None or self._cholmod_symbolic_ordering != ordering_method:
-                        try:
-                            fac = CHOLMOD_ANALYZE(G_full, ordering_method=ordering_method)
-                        except Exception:
-                            fac = CHOLMOD_ANALYZE(G_full)
-                        self._cholmod_symbolic_factor = fac
-                        self._cholmod_symbolic_ordering = ordering_method
-                    fac.cholesky_inplace(G_full)
-                else:
-                    fac = CHOLMOD_CHOLESKY(G_full)
-                self._cholmod_materialized = fac
-                return fac
-            if self._last_aat_operand is not None and CHOLMOD_ANALYZE_AAT is not None:
-                try:
-                    fac = CHOLMOD_ANALYZE_AAT(self._last_aat_operand, ordering_method=ordering_method)
-                except Exception:
-                    fac = CHOLMOD_ANALYZE_AAT(self._last_aat_operand)
-                if self._last_damping > 0.0:
-                    fac.cholesky_AAt_inplace(self._last_aat_operand, beta=self._last_damping)
-                else:
-                    fac.cholesky_AAt_inplace(self._last_aat_operand)
-                self._cholmod_materialized = fac
-                return fac
-        except Exception:
-            return None
-        return None
 
     def close(self) -> None:
         with self._get_lock():
@@ -1493,6 +1509,9 @@ class MKLPardisoFactor:
                 self._closed = True
                 self._pt_dirty = False
                 self._factorized = False
+                self._numeric_version += 1
+                self._a = None
+                self._a_owned = False
                 self._base_diag = None
                 self._cholmod_materialized = None
                 self._cholmod_symbolic_factor = None

@@ -11,6 +11,8 @@ from model.meas_model import (
     MeasurementTableView,
     TableBackedMeasurementList,
     MeasurementView,
+    _concat_optional_int_field as _model_concat_optional_int_field,
+    _concat_optional_object_field as _model_concat_optional_object_field,
     measurement_table_from_measurements,
     measurement_table_status_code,
 )
@@ -45,8 +47,71 @@ class MeasurementPlanTable:
     handled: np.ndarray
 
 
+def _merge_device_names_vocab(
+    head: MeasurementTable,
+    tail: MeasurementTable,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """合并两张量测表的 device_names 词典并重映射 tail 的 device_name_id 偏移，杜绝词典截断或串号。"""
+    h_vocab = getattr(head, "device_names", None)
+    t_vocab = getattr(tail, "device_names", None)
+    h_id = getattr(head, "device_name_id", None)
+    t_id = getattr(tail, "device_name_id", None)
+    if h_vocab is None and t_vocab is None:
+        return None, _concat_optional_int_field(head, tail, "device_name_id")
+    vocab_list = []
+    vocab_map: Dict[str, int] = {}
+
+    def _intern(name_str: str) -> int:
+        idx_v = vocab_map.get(name_str)
+        if idx_v is None:
+            idx_v = len(vocab_list)
+            vocab_map[name_str] = idx_v
+            vocab_list.append(name_str)
+        return idx_v
+
+    def _remap_side(tbl: MeasurementTable, vocab_arr, id_arr) -> np.ndarray:
+        n_s = int(tbl.idx.size)
+        out = np.full(n_s, -1, dtype=np.int64)
+        if n_s == 0:
+            return out
+        if vocab_arr is not None and id_arr is not None:
+            v_list = [str(x) for x in np.asarray(vocab_arr, dtype=object).tolist()]
+            ids = np.asarray(id_arr, dtype=np.int64)
+            if ids.size == n_s and v_list:
+                remap = np.asarray([_intern(s) for s in v_list], dtype=np.int64)
+                ok = (ids >= 0) & (ids < remap.size)
+                if np.any(ok):
+                    out[ok] = remap[ids[ok]]
+                return out
+        dn_obj = np.asarray(getattr(tbl, "device_name", ()), dtype=object)
+        if dn_obj.size == n_s:
+            for k_i, val in enumerate(dn_obj.tolist()):
+                if val is not None and str(val) != "":
+                    out[k_i] = _intern(str(val))
+        return out
+
+    h_out = _remap_side(head, h_vocab, h_id)
+    t_out = _remap_side(tail, t_vocab, t_id)
+    return np.asarray(vocab_list, dtype=object), np.concatenate((h_out, t_out))
+
+
+def _concat_prefilter_reason(head: MeasurementTable, tail: MeasurementTable) -> Optional[np.ndarray]:
+    h_r = getattr(head, "prefilter_reason", None)
+    t_r = getattr(tail, "prefilter_reason", None)
+    if h_r is None and t_r is None:
+        return None
+    h_arr = np.asarray(h_r, dtype=object) if h_r is not None else np.full(int(head.idx.size), "", dtype=object)
+    t_arr = np.asarray(t_r, dtype=object) if t_r is not None else np.full(int(tail.idx.size), "", dtype=object)
+    if h_arr.size != int(head.idx.size):
+        h_arr = np.full(int(head.idx.size), "", dtype=object)
+    if t_arr.size != int(tail.idx.size):
+        t_arr = np.full(int(tail.idx.size), "", dtype=object)
+    return np.concatenate((h_arr, t_arr))
+
+
 def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) -> MeasurementTable:
-    return MeasurementTable(
+    merged_vocab, merged_dn_id = _merge_device_names_vocab(head, tail)
+    out = MeasurementTable(
         idx=np.concatenate((head.idx, tail.idx)),
         name=_concat_optional_object_field(head, tail, "name"),
         device_type=_concat_optional_object_field(head, tail, "device_type"),
@@ -59,38 +124,27 @@ def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) ->
         angle_mask=np.concatenate((head.angle_mask, tail.angle_mask)),
         status_code=np.concatenate((measurement_table_status_code(head), measurement_table_status_code(tail))),
         rows_by_device_type_code=None,
-        device_name_id=_concat_optional_int_field(head, tail, "device_name_id"),
+        device_name_id=merged_dn_id,
         meas_type_code=_concat_optional_int_field(head, tail, "meas_type_code"),
         device_pos=(
             _concat_optional_int_field(head, tail, "device_pos")
             if (getattr(head, "device_pos", None) is not None and getattr(tail, "device_pos", None) is not None)
             else None
         ),
+        device_names=merged_vocab,
     )
+    merged_reason = _concat_prefilter_reason(head, tail)
+    if merged_reason is not None:
+        setattr(out, "prefilter_reason", merged_reason)
+    return out
 
 
 def _concat_optional_object_field(head: MeasurementTable, tail: MeasurementTable, field_name: str) -> np.ndarray:
-    head_values = np.asarray(getattr(head, field_name), dtype=object)
-    tail_values = np.asarray(getattr(tail, field_name), dtype=object)
-    if head_values.size != head.idx.size or tail_values.size != tail.idx.size:
-        return np.asarray([], dtype=object)
-    return np.concatenate((head_values, tail_values))
+    return _model_concat_optional_object_field(head, tail, field_name)
 
 
 def _concat_optional_int_field(head: MeasurementTable, tail: MeasurementTable, field_name: str):
-    head_values = getattr(head, field_name, None)
-    tail_values = getattr(tail, field_name, None)
-    if head_values is None and tail_values is None:
-        return None
-    if head_values is None:
-        head_array = np.full(head.idx.size, -1, dtype=np.int64)
-    else:
-        head_array = np.asarray(head_values, dtype=np.int64)
-    if tail_values is None:
-        tail_array = np.full(tail.idx.size, -1, dtype=np.int64)
-    else:
-        tail_array = np.asarray(tail_values, dtype=np.int64)
-    return np.concatenate((head_array, tail_array))
+    return _model_concat_optional_int_field(head, tail, field_name)
 
 
 def _take_optional_int_field(table: MeasurementTable, row_idx: np.ndarray, field_name: str):
@@ -161,7 +215,7 @@ def measurement_table_take(
             row_idx,
         )
     )
-    return MeasurementTable(
+    out = MeasurementTable(
         idx=table.idx[row_idx],
         name=_take_optional_object_field(table, row_idx, "name"),
         device_type=_take_optional_object_field(table, row_idx, "device_type"),
@@ -177,7 +231,14 @@ def measurement_table_take(
         device_name_id=_take_optional_int_field(table, row_idx, "device_name_id"),
         meas_type_code=_take_optional_int_field(table, row_idx, "meas_type_code"),
         device_pos=_take_optional_int_field(table, row_idx, "device_pos"),
+        device_names=getattr(table, "device_names", None),
     )
+    pref_reason = getattr(table, "prefilter_reason", None)
+    if pref_reason is not None:
+        pr_arr = np.asarray(pref_reason, dtype=object)
+        if pr_arr.size == int(table.idx.size):
+            setattr(out, "prefilter_reason", pr_arr[row_idx])
+    return out
 
 
 def measurement_table_for(
@@ -274,6 +335,21 @@ def _mapping_identity_key(mapping: Mapping[int, Mapping[str, int]]) -> Tuple[Tup
     return tuple(sorted((int(code), id(values)) for code, values in mapping.items()))
 
 
+def _mapping_value_refs(mapping: Optional[Mapping[int, object]]) -> Tuple[Tuple[int, object], ...]:
+    if not mapping:
+        return ()
+    return tuple(sorted(((int(code), values) for code, values in mapping.items()), key=lambda kv: kv[0]))
+
+
+def _refs_identity_match(
+    cached_refs: Tuple[Tuple[int, object], ...],
+    cur_refs: Tuple[Tuple[int, object], ...],
+) -> bool:
+    if len(cached_refs) != len(cur_refs):
+        return False
+    return all(a[0] == b[0] and a[1] is b[1] for a, b in zip(cached_refs, cur_refs))
+
+
 def _cached_measurement_device_pos(
     table: MeasurementTable,
     device_pos_by_type_code: Mapping[int, Mapping[str, int]],
@@ -287,6 +363,8 @@ def _cached_measurement_device_pos(
         else tuple(sorted((int(code), id(values)) for code, values in device_pos_by_type_code_id.items()))
     )
     key = (_mapping_identity_key(device_pos_by_type_code), id_key, bool(require_index_arrays))
+    map_refs = _mapping_value_refs(device_pos_by_type_code)
+    id_refs = _mapping_value_refs(device_pos_by_type_code_id)
     precomputed = getattr(table, "device_pos", None)
     if precomputed is not None:
         precomputed = np.asarray(precomputed, dtype=np.int64)
@@ -294,9 +372,15 @@ def _cached_measurement_device_pos(
             return precomputed
     cache = getattr(table, "_device_pos_plan_cache", None)
     if cache is not None:
-        cached = cache.get(key)
-        if cached is not None and cached.size == table.idx.size:
-            return cached
+        entry = cache.get(key)
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 3
+            and entry[0].size == table.idx.size
+            and _refs_identity_match(entry[1], map_refs)
+            and _refs_identity_match(entry[2], id_refs)
+        ):
+            return entry[0]
     device_pos = np.empty(table.idx.size, dtype=np.int64)
     device_pos.fill(-1)
     device_name_id = getattr(table, "device_name_id", None)
@@ -332,7 +416,7 @@ def _cached_measurement_device_pos(
             setattr(table, "_device_pos_plan_cache", cache)
         if len(cache) > 16:
             cache.clear()
-        cache[key] = device_pos
+        cache[key] = (device_pos, map_refs, id_refs)
         return device_pos
     for code_int, code_rows in rows_by_device_type_code(table).items():
         rows = np.asarray(code_rows, dtype=np.int64)
@@ -355,7 +439,7 @@ def _cached_measurement_device_pos(
         setattr(table, "_device_pos_plan_cache", cache)
     if len(cache) > 16:
         cache.clear()
-    cache[key] = device_pos
+    cache[key] = (device_pos, map_refs, id_refs)
     return device_pos
 
 
@@ -372,11 +456,19 @@ def _cached_measurement_kind(
         else tuple(sorted((int(code), id(values)) for code, values in meas_kind_code_by_type_code.items()))
     )
     key = (_mapping_identity_key(meas_kind_by_type_code), code_key, bool(require_index_arrays))
+    map_refs = _mapping_value_refs(meas_kind_by_type_code)
+    code_refs = _mapping_value_refs(meas_kind_code_by_type_code)
     cache = getattr(table, "_meas_kind_plan_cache", None)
     if cache is not None:
-        cached = cache.get(key)
-        if cached is not None and cached.size == table.idx.size:
-            return cached
+        entry = cache.get(key)
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 3
+            and entry[0].size == table.idx.size
+            and _refs_identity_match(entry[1], map_refs)
+            and _refs_identity_match(entry[2], code_refs)
+        ):
+            return entry[0]
     meas_kind = np.empty(table.idx.size, dtype=np.int16)
     meas_kind.fill(-1)
     meas_type_code = getattr(table, "meas_type_code", None)
@@ -411,7 +503,7 @@ def _cached_measurement_kind(
             setattr(table, "_meas_kind_plan_cache", cache)
         if len(cache) > 16:
             cache.clear()
-        cache[key] = meas_kind
+        cache[key] = (meas_kind, map_refs, code_refs)
         return meas_kind
     for code_int, code_rows in rows_by_device_type_code(table).items():
         rows = np.asarray(code_rows, dtype=np.int64)
@@ -430,7 +522,7 @@ def _cached_measurement_kind(
         setattr(table, "_meas_kind_plan_cache", cache)
     if len(cache) > 16:
         cache.clear()
-    cache[key] = meas_kind
+    cache[key] = (meas_kind, map_refs, code_refs)
     return meas_kind
 
 
@@ -701,22 +793,22 @@ def extend_measurement_partitions(
     else:
         offset = int(row_offset)
     fallback = side_by_device_type or {}
-    side_additions: Dict[str, list] = {side: [] for side in sides}
+    side_local_rows: Dict[str, list] = {side: [] for side in sides}
     for local_row, code in enumerate(np.asarray(additions_table.device_type_code, dtype=np.int16)):
         side = side_by_device_type_code.get(int(code))
         if side is None and fallback and int(additions_table.device_type.size) > local_row:
             side = fallback.get(str(additions_table.device_type[local_row]))
         if side in rows:
             rows[side].append(offset + local_row)
-            side_additions[side].append(additions[local_row])
+            side_local_rows[side].append(local_row)
     normalized = getattr(additions, "normalized", False)
     measurement_views: Dict[str, MeasurementList] = {}
     row_arrays: Dict[str, np.ndarray] = {}
     for side in sides:
         row_arrays[side] = np.asarray(rows[side], dtype=np.int64)
         current = partitions.measurements[side]
-        if side_additions[side]:
-            addition_table = measurement_table_for(side_additions[side], table_builder)
+        if side_local_rows[side]:
+            addition_table = measurement_table_take(additions_table, side_local_rows[side])
             measurement_views[side] = TableBackedMeasurementList(
                 concat_measurement_tables(current.table, addition_table),
                 normalized=getattr(current, "normalized", normalized),

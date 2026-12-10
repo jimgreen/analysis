@@ -718,6 +718,7 @@ def build_hybrid_ppc_from_efile_rows(file_path, rows):
         "_effective_run_state_overrides": overrides,
     }
     sanitize_dcac_voltage_setpoints(ppc)
+    ppc["_setpoints_preverified"] = True
     ac_ppc["_effective_run_state_overrides"] = overrides
     dc_ppc["_effective_run_state_overrides"] = overrides
     network = build_hybrid_model_from_ppc(ppc)
@@ -774,6 +775,7 @@ def build_hybrid_ppc_from_model(file_path, model):
         "_device_limits": {"dcac": dcac_limits} if dcac_limits else {},
     }
     sanitize_dcac_voltage_setpoints(ppc)
+    ppc["_setpoints_preverified"] = True
     network = build_hybrid_model_from_ppc(ppc)
     return network, ppc
 
@@ -787,8 +789,14 @@ def build_hybrid_model_from_ppc(ppc: Dict):
         from ac_model import ACACConverter
         from hybrid_model import DCACConverter, HybridPowerNetwork
 
-    ac_network = ppc["ac_network"]
-    dc_network = ppc["dc_network"]
+    ac_network = ppc.get("ac_network")
+    if ac_network is None:
+        ac_network = _build_ac_network_from_ppc(ppc["ac"])
+        ac_network.ppc = ppc["ac"]
+    dc_network = ppc.get("dc_network")
+    if dc_network is None:
+        dc_network = _build_dc_network_from_ppc(ppc["dc"])
+        dc_network.ppc = ppc["dc"]
     dcac = list(ppc.get("dcac_objects") or ())
     if not dcac:
         dcac = [

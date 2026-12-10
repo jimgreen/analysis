@@ -830,3 +830,256 @@ def test_fluid_lf_microflow_jacobian_fd_exact_and_indptr_crc_cache_hits(tmp_path
     arr_hp = np.asarray(rcalc.lf_result.arrays["source_heat_power"], dtype=np.float64)
     obj_hp = np.asarray([rcalc.lf_result.sources[nm].heat_power for nm in rnet.source_name.tolist()], dtype=np.float64)
     assert np.allclose(arr_hp, obj_hp, rtol=1e-12, atol=1e-12)
+
+
+def test_audit3_model_parsers_switching_and_table_backed_list(tmp_path: Path) -> None:
+    """回归第三轮审计（model/ + unit_system）：
+    1) 仅提供 closed_status=0 的开关不被 legacy=1.0 强合；
+    2) DCDCConverter j 侧定电流 i_set 按 j_node 电流基准标幺化；
+    3) 量测回退解析器在 status 列位于靠后位置时不被 split_limit 提前截断；
+    4) TableBackedMeasurementList 删后再增与 concat_measurement_tables 词典重映射不丢名/不串号。
+    """
+    from types import SimpleNamespace
+    from model.dc_array_model import build_dc_ppc_from_e_file
+    from model.meas_array_model import build_meas_ppc_from_e_file
+    from model.meas_model import (
+        MEAS_STATUS_INVALID,
+        MEAS_STATUS_NORMAL,
+        MEAS_STATUS_PSEUDO,
+        Measurement,
+        MeasurementTable,
+        TableBackedMeasurementList,
+        mark_measurement_pseudo,
+        measurement_table_from_measurements,
+    )
+    from model.switching_status import normalize_switching_device_fields, switching_status_columns
+    from secore.se_array_plan import concat_measurement_tables, measurement_table_take
+
+    # 1) 仅提供 closed_status=0 的开关应保持断开，不被 legacy=1.0 强合
+    _leg, cs_set, cs = switching_status_columns([["0"], ["1"]], {"closed_status": 0})
+    assert cs_set.tolist() == [0.0, 1.0] and cs.tolist() == [0.0, 1.0]
+    sw_open = SimpleNamespace(closed_status=0)
+    normalize_switching_device_fields(sw_open)
+    assert sw_open.closed_status_set == 0 and sw_open.closed_status == 0
+
+    # 2) DCDCConverter j_control=I, i_control=NONE 时 i_set 按 j_node 电流基准标幺化
+    dcdc_txt = """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+<DCNode>
+@ idx name vbase voltage isl run_stat
+# 1 d1 100.0 100.0 1 1
+# 2 d2 50.0 50.0 1 1
+</DCNode>
+<DCGenerator>
+@ idx name node control_type p_set v_set i_set run_stat
+# 1 g1 1 V 0.0 100.0 0.0 1
+</DCGenerator>
+<DCDCConverter>
+@ idx name i_node j_node r i_control_type j_control_type p_set v_set i_set run_stat
+# 1 dc1 1 2 0.01 NONE I 0.0 0.0 1.0 1
+</DCDCConverter>
+"""
+    dcdc_path = tmp_path / "dcdc_j_ctrl_i.e"
+    dcdc_path.write_text(dcdc_txt, encoding="utf-8")
+    dc_ppc = build_dc_ppc_from_e_file(dcdc_path)
+    # p_base=100 MW, j_node vbase=50 kV -> I_base_j = 100 / 50 = 2.0 kA -> i_set=1.0 kA == 0.5 p.u.
+    dcdc_arr = dc_ppc["dcdc"]
+    col_i_set = dc_ppc["dcdc_cols"]["i_set"]
+    assert abs(float(dcdc_arr[0, col_i_set]) - 0.5) < 1e-9
+
+    # 3) 回退量测解析器（含前导自定义列，使 status 位于索引 12）不截断 status
+    meas_txt = (
+        "<Measurement>\n"
+        "@ idx name dev_type dev_name meas_type weight valid value extra1 extra2 extra3 extra4 status\n"
+        "# 1 m1 ACNode n1 V 100.0 1 110.0 a b c d 2\n"
+        "# 2 m2 ACNode n1 P_FROM 100.0 1 10.0 a b c d 0\n"
+        "</Measurement>\n"
+    )
+    meas_path = tmp_path / "wide_status.meas"
+    meas_path.write_text(meas_txt, encoding="utf-8")
+    m_ppc = build_meas_ppc_from_e_file(meas_path)
+    st_col = m_ppc["meas_cols"]["status"]
+    assert int(m_ppc["meas"][0, st_col]) == MEAS_STATUS_PSEUDO
+    assert int(m_ppc["meas"][1, st_col]) == MEAS_STATUS_NORMAL
+
+    # 4) Measurement(valid=False, status=NORMAL) 自动转 INVALID，mark_measurement_pseudo 同步 valid=True
+    m_bad = Measurement(1, "m1", "ACNode", "n1", "V", 10.0, False, 1.0, status=MEAS_STATUS_NORMAL)
+    assert m_bad.status == MEAS_STATUS_INVALID
+    mark_measurement_pseudo(m_bad)
+    assert m_bad.valid is True and m_bad.status == MEAS_STATUS_PSEUDO
+
+    # 5) TableBackedMeasurementList pop + append 不丢元素，且词典拼接不串号
+    base_tbl = MeasurementTable(
+        idx=np.asarray([1, 2], dtype=np.int64),
+        name=np.asarray([], dtype=object),
+        device_type=np.asarray([], dtype=object),
+        device_name=np.asarray([], dtype=object),
+        meas_type=np.asarray([], dtype=object),
+        weight=np.asarray([10.0, 10.0], dtype=np.float64),
+        valid=np.asarray([True, True], dtype=bool),
+        value=np.asarray([1.0, 2.0], dtype=np.float64),
+        device_type_code=np.asarray([1, 1], dtype=np.int16),
+        angle_mask=np.asarray([False, False], dtype=bool),
+        status_code=np.asarray([0, 0], dtype=np.int16),
+        device_name_id=np.asarray([0, 1], dtype=np.int64),
+        device_names=np.asarray(["bus_a", "bus_b"], dtype=object),
+        meas_type_code=np.asarray([1, 1], dtype=np.int16),
+    )
+    tlist = TableBackedMeasurementList(base_tbl)
+    popped = tlist.pop()
+    assert popped.idx == 2
+    tlist.append(Measurement(3, "m3", "ACNode", "bus_c", "V", 5.0, True, 1.02))
+    assert len(tlist) == 2 and [m.idx for m in tlist] == [1, 3]
+    rebuilt = measurement_table_from_measurements(tlist)
+    assert rebuilt.idx.tolist() == [1, 3]
+
+    # concat_measurement_tables 词典重映射 + measurement_table_take 保留 device_names
+    tail_tbl = MeasurementTable(
+        idx=np.asarray([10], dtype=np.int64),
+        name=np.asarray([], dtype=object),
+        device_type=np.asarray([], dtype=object),
+        device_name=np.asarray([], dtype=object),
+        meas_type=np.asarray([], dtype=object),
+        weight=np.asarray([5.0], dtype=np.float64),
+        valid=np.asarray([True], dtype=bool),
+        value=np.asarray([1.05], dtype=np.float64),
+        device_type_code=np.asarray([1], dtype=np.int16),
+        angle_mask=np.asarray([False], dtype=bool),
+        status_code=np.asarray([0], dtype=np.int16),
+        device_name_id=np.asarray([0], dtype=np.int64),
+        device_names=np.asarray(["bus_c"], dtype=object),
+        meas_type_code=np.asarray([1], dtype=np.int16),
+    )
+    merged = concat_measurement_tables(base_tbl, tail_tbl)
+    assert merged.device_names is not None
+    assert merged.device_names[merged.device_name_id[2]] == "bus_c"
+    taken = measurement_table_take(merged, [0, 2])
+    assert taken.device_names is not None and taken.device_names[taken.device_name_id[1]] == "bus_c"
+
+
+def test_audit3_secore_and_lfcore_math_invariants(tmp_path: Path) -> None:
+    """回归第三轮审计（secore/ + lfcore/）：
+    1) SolveFactorSnapshot 校验原位版本 _numeric_version 与 _closed/_factorized 状态；
+    2) check_device_bounds_violation 对 symmetric_upper=True 的零下界允许双向反向潮流且跳过 only_lo 零占位；
+    3) select_safe_zero_impedance_edges 逐条贪心接纳安全 PQ 小阻边而不连坐全拒；
+    4) build_compressed_pattern_from_raw_coords 校验越界/负坐标，apply_raw_sum_plan 清零未映射槽并防别名；
+    5) steam_lf 零流端焓连续与反向吸汽源采用节点真实比焓。
+    """
+    from lfcore._sparse_pattern import (
+        apply_raw_sum_plan,
+        build_compressed_pattern_from_raw_coords,
+        build_raw_sum_plan,
+    )
+    from lfcore.common import select_safe_zero_impedance_edges
+    from lfcore.steam_lf import SteamPowerFlowCalc
+    from model.steam_model import load_steam_network_from_e_file
+    from algorithm_parameters import PowerFlowParameters
+    from secore.meas_prefilter import check_device_bounds_violation
+    from secore.se_wls_solver import make_factor_snapshot
+
+    # 1) SolveFactorSnapshot 检测原位版本变动与关闭状态
+    class _DummyH:
+        pass
+
+    class _DummyFac:
+        def __init__(self) -> None:
+            self._numeric_version = 1
+            self._factorized = True
+            self._closed = False
+
+    H_obj = _DummyH()
+    fac_obj = _DummyFac()
+    snap = make_factor_snapshot(H_obj, None, fac_obj, is_unscaled_undamped=True)
+    assert snap is not None and snap.matches(H_obj) is True
+    fac_obj._numeric_version = 2
+    assert snap.matches(H_obj) is False
+    fac_obj._numeric_version = 1
+    fac_obj._closed = True
+    assert snap.matches(H_obj) is False
+
+    # 2) check_device_bounds_violation 对称零下界放行反向潮流、only_lo 零占位不误杀负值
+    v_bi = np.asarray([-35.0, -120.0, 20.0], dtype=np.float64)
+    lo_bi = np.asarray([0.0, 0.0, 0.0], dtype=np.float64)
+    hi_bi = np.asarray([40.0, 40.0, 40.0], dtype=np.float64)
+    viol_bi = check_device_bounds_violation(v_bi, lo_bi, hi_bi, factor=2.0, symmetric_upper=True)
+    assert viol_bi.tolist() == [False, True, False]
+    viol_lo = check_device_bounds_violation(
+        np.asarray([-10.0, 5.0], dtype=np.float64),
+        np.asarray([0.0, 0.0], dtype=np.float64),
+        None,
+        factor=2.0,
+    )
+    assert viol_lo.tolist() == [False, False]
+
+    # 3) select_safe_zero_impedance_edges：边 0(0-1) 连接两台电压源必须拒绝，边 1(1-2) 仅挂 PQ 节点应接纳
+    accepted = select_safe_zero_impedance_edges(
+        n_nodes=3,
+        controlled_mask=np.asarray([True, True, False], dtype=bool),
+        existing_a=np.empty(0, dtype=np.int32),
+        existing_b=np.empty(0, dtype=np.int32),
+        cand_a=np.asarray([0, 1], dtype=np.int32),
+        cand_b=np.asarray([1, 2], dtype=np.int32),
+    )
+    assert accepted.tolist() == [False, True]
+
+    # 4) _sparse_pattern 负坐标/越界抛 ValueError；apply_raw_sum_plan 清零未映射槽并防别名
+    for bad_major, bad_minor in (([-1, 0], [0, 1]), ([0, 3], [0, 1])):
+        raised = False
+        try:
+            build_compressed_pattern_from_raw_coords(bad_major, bad_minor, 2)
+        except ValueError:
+            raised = True
+        assert raised is True
+    plan = build_raw_sum_plan(np.asarray([0, 2, 2], dtype=np.intp), 3)
+    buf = np.asarray([99.0, 88.0, 77.0], dtype=np.float64)
+    apply_raw_sum_plan(buf, buf, plan)
+    # 槽 0 取原 buf[0]=99，槽 1 无映射应清零为 0，槽 2 取 buf[1]+buf[2]=88+77=165（未受别名覆盖污染）
+    assert np.allclose(buf, [99.0, 0.0, 165.0], atol=1e-12)
+
+    # 5) steam_lf 反向吸汽源按节点真实比焓算热功率 + 零流管段端焓等于本端节点比焓
+    steam_txt = """<SteamMedium>
+@ density heat_capacity ambient_temperature reference_temperature ambient_enthalpy feedwater_enthalpy
+# 4.0 2.08 20.0 100.0 2500.0 420.0
+</SteamMedium>
+<SteamNode>
+@ idx name pressure enthalpy run_stat
+# 1 sn1 1.0 2800.0 1
+# 2 sn2 1.0 2750.0 1
+# 3 sn3 1.0 2700.0 1
+</SteamNode>
+<SteamSource>
+@ idx name node control_type pressure_set flow_set enthalpy_set run_stat
+# 1 ss1 1 PRESSURE 1.0 0.0 2900.0 1
+# 2 ss2 2 FLOW 1.0 5.0 2650.0 1
+</SteamSource>
+<SteamLoad>
+@ idx name node flow_set condensate_enthalpy run_stat
+# 1 sl1 2 1.0 420.0 1
+</SteamLoad>
+<SteamPipe>
+@ idx name i_node j_node conductance heat_loss run_stat
+# 1 sp1 1 2 10.0 0.02 1
+# 2 sp2 2 3 10.0 0.02 1
+</SteamPipe>
+"""
+    sp = tmp_path / "steam_rev_zero.e"
+    sp.write_text(steam_txt, encoding="utf-8")
+    snet = load_steam_network_from_e_file(sp)
+    scalc = SteamPowerFlowCalc(
+        snet,
+        parameters=PowerFlowParameters(tol=1e-9, max_iter=50, min_voltage=0.05, divergence_threshold=1e6),
+        verbose=False,
+    )
+    scalc.prepare()
+    assert scalc.run(result_mode="full") == 0 and scalc.converged
+    # ss1 处于反向吸汽（source_flow < 0），其 source_enthalpy 应为节点 1 真实比焓（而非设定值 2900.0）
+    assert float(scalc.source_flow[0]) < -1.0
+    assert abs(float(scalc.lf_result.arrays["source_enthalpy"][0]) - float(scalc.enthalpy[0])) < 1e-9
+    assert abs(float(scalc.lf_result.arrays["source_enthalpy"][0]) - 2900.0) > 1.0
+    # sp2 末端无负荷零流，两端比焓应分别等于本端节点比焓
+    assert abs(float(scalc.edge_flow[1])) < 1e-9
+    assert abs(float(scalc.lf_result.arrays["edge_i_enthalpy"][1]) - float(scalc.enthalpy[1])) < 1e-9
+    assert abs(float(scalc.lf_result.arrays["edge_j_enthalpy"][1]) - float(scalc.enthalpy[2])) < 1e-9
+

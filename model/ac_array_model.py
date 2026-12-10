@@ -944,7 +944,7 @@ def _build_ac_ppc_from_rows_dict(rows: Dict, source) -> Dict:
         br_columns,
         get_current_scale_by_node,
         prefix="break",
-        scale_optional_power=False,
+        scale_optional_power=True,
         p_base=p_base,
     )
 
@@ -1462,13 +1462,40 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
         pd[comp] += row[LOAD_COLS["pbase"]] * (row[LOAD_COLS["pv0"]] + row[LOAD_COLS["pv1"]] + row[LOAD_COLS["pv2"]]) * base_mva
         qd[comp] += row[LOAD_COLS["qbase"]] * (row[LOAD_COLS["qv0"]] + row[LOAD_COLS["qv1"]] + row[LOAD_COLS["qv2"]]) * base_mva
 
+    shunt_v_gen_rows = []
     for row in _active_rows(shunt0, SHUNT_COLS["run_stat"]):
         bus_row = row_by_node.get(int(row[SHUNT_COLS["node"]]))
         if bus_row is None or row_to_comp[bus_row] < 0:
             continue
         comp = int(row_to_comp[bus_row])
-        gs[comp] += row[SHUNT_COLS["g_set"]] * base_mva
-        bs[comp] += row[SHUNT_COLS["b_set"]] * base_mva
+        ctrl_code = int(round(row[SHUNT_COLS["control_type"]]))
+        if ctrl_code == SHUNT_Q:
+            # 定无功并联补偿器向母线注入 q_set，等价于减少母线无功负荷 qd
+            qd[comp] -= row[SHUNT_COLS["q_set"]] * base_mva
+            if abs(row[SHUNT_COLS["g_set"]]) > 1e-12:
+                gs[comp] += row[SHUNT_COLS["g_set"]] * base_mva
+        elif ctrl_code == SHUNT_V:
+            # 定压无功补偿器导出为零有功调相机（PV 源）
+            v_set_sh = float(row[SHUNT_COLS["v_set"]])
+            if bus_type[comp] == MP_PQ:
+                bus_type[comp] = MP_PV
+                if np.isfinite(v_set_sh) and v_set_sh > 0.0:
+                    vm0[comp] = v_set_sh
+            gen_s = np.zeros(21, dtype=np.float64)
+            gen_s[MP_GEN_BUS] = row_to_bus_id[bus_row]
+            gen_s[MP_PG] = 0.0
+            gen_s[MP_QG] = row[SHUNT_COLS["q_set"]] * base_mva
+            gen_s[MP_QMAX] = 1e9
+            gen_s[MP_QMIN] = -1e9
+            gen_s[MP_VG] = v_set_sh if (np.isfinite(v_set_sh) and v_set_sh > 0.0) else vm0[comp]
+            gen_s[MP_MBASE] = base_mva
+            gen_s[MP_GEN_STATUS] = 1
+            gen_s[MP_PMAX] = 0.0
+            gen_s[MP_PMIN] = 0.0
+            shunt_v_gen_rows.append(gen_s)
+        else:
+            gs[comp] += row[SHUNT_COLS["g_set"]] * base_mva
+            bs[comp] += row[SHUNT_COLS["b_set"]] * base_mva
 
     for row in _active_rows(transformer0, TRANSFORMER_COLS["run_stat"]):
         bus_row = row_by_node.get(int(row[TRANSFORMER_COLS["i_node"]]))
@@ -1651,6 +1678,7 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
         gen_row[MP_PMIN] = p_min * base_mva if np.isfinite(p_min) else -1e9
         gen_rows.append(gen_row)
     gen_rows.extend(acac_gen_rows)
+    gen_rows.extend(shunt_v_gen_rows)
     gen = np.vstack(gen_rows) if gen_rows else np.zeros((0, 21), dtype=np.float64)
 
     branch_rows = []
@@ -1903,6 +1931,8 @@ def _make_node_lookup_and_unique(bus_ids_32: np.ndarray) -> Tuple[Any, bool]:
 def _assemble_ac_ppc_from_matpower_dict(mpc: Dict[str, Any], source_str: str) -> Dict:
     """将 MATPOWER/PYPOWER 字典向量化组装为本项目 AC PPC（列主序分配并融合拓扑输入）。"""
     base_mva = _matpower_scalar(mpc.get("baseMVA"), 1.0)
+    if not np.isfinite(base_mva) or base_mva <= 0.0:
+        raise ValueError(f"MATPOWER baseMVA 必须为正有限值，当前为 {base_mva!r} ({source_str})")
     bus_mp = _matpower_matrix(mpc.get("bus"), 13, required=True)
     gen_mp = _matpower_matrix(mpc.get("gen"), 10)
     branch_mp = _matpower_matrix(mpc.get("branch"), 13)

@@ -565,23 +565,27 @@ class FluidNetwork:
             self.sources = [
                 item
                 for item in self.sources
-                if int(item.run_stat) == 1 and int(item.node) in self.node_pos_by_idx
+                if int(item.run_stat) == 1 and item.node is not None and int(item.node) in self.node_pos_by_idx
             ]
             self.loads = [
                 item
                 for item in self.loads
-                if int(item.run_stat) == 1 and int(item.node) in self.node_pos_by_idx
+                if int(item.run_stat) == 1 and item.node is not None and int(item.node) in self.node_pos_by_idx
             ]
             self.heat_exchangers = []
         self.storages = [
             item for item in self.sources if isinstance(item, FluidStorage)
         ]
         all_edges = [*self.pipes, *self.valves, *self.controllers]
+        # 过滤自环边 (i_node == j_node) 及空端点，防止无效零贡献边混入水力/热力求解
         self.edges = [
             edge
             for edge in all_edges
             if int(edge.run_stat) == 1
             and normalize_control_type(edge.control_type) != CLOSED_CONTROL
+            and edge.i_node is not None
+            and edge.j_node is not None
+            and int(edge.i_node) != int(edge.j_node)
             and int(edge.i_node) in self.node_pos_by_idx
             and int(edge.j_node) in self.node_pos_by_idx
         ]
@@ -1271,21 +1275,23 @@ class FluidNetwork:
 
 def _medium_from_model(model, prefix: str, thermal: bool, steam: bool = False) -> FluidMedium:
     is_liquid = bool(thermal or prefix == "Water")
+    default_density = 998.0 if is_liquid else (4.0 if steam else (0.08375 if prefix == "Hydro" else 0.8))
+    default_heat_capacity = 2.08 if steam else 4.186
     rows = list(getattr(model, f"{prefix}Medium", ()) or ())
     if not rows:
         return FluidMedium(
-            density=998.0 if is_liquid else (4.0 if steam else (0.08375 if prefix == "Hydro" else 0.8)),
+            density=default_density,
             molar_mass=0.002016 if prefix == "Hydro" else 0.018,
-            heat_capacity=2.08 if steam else 4.186,
+            heat_capacity=default_heat_capacity,
         )
     row = rows[0]
     flow_factor_value = getattr(row, "flow_factor", None)
     return FluidMedium(
-        density=_float(row, "density", 998.0 if is_liquid else 0.8),
+        density=_float(row, "density", default_density),
         compressibility=_float(row, "compressibility", 1.0),
         molar_mass=_float(row, "molar_mass", 0.002016 if prefix == "Hydro" else 0.018),
         temperature=_float(row, "temperature", 288.15),
-        heat_capacity=_float(row, "heat_capacity", 4.186),
+        heat_capacity=_float(row, "heat_capacity", default_heat_capacity),
         ambient_temperature=_float(row, "ambient_temperature", 20.0),
         flow_factor=None if flow_factor_value in (None, "", "-") else float(flow_factor_value),
         reference_temperature=_float(row, "reference_temperature", 100.0),

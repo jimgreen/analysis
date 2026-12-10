@@ -1466,9 +1466,7 @@ class ACPowerNetwork:
             if j_ctrl not in ACAC_SIDE_CONTROL_TYPES:
                 errors.append(f"ACACConverter[{conv.idx}] {getattr(conv, 'name', '')} j_control_type {j_ctrl} 不支持")
             if i_ctrl in ACAC_SIDE_CONTROL_TYPES and j_ctrl in ACAC_SIDE_CONTROL_TYPES:
-                try:
-                    acac_legacy_control_label(i_ctrl, j_ctrl)
-                except ValueError:
+                if i_ctrl == "NONE" and j_ctrl == "NONE":
                     errors.append(
                         f"ACACConverter[{conv.idx}] {getattr(conv, 'name', '')} 控制组合 "
                         f"({i_ctrl}, {j_ctrl}) 当前程序不支持"
@@ -1528,6 +1526,7 @@ class ACPowerNetwork:
                 str_info = f" 断路器 {dev.idx} {dev.name} 两端节点的电压碁值不同:{dev.i_node_obj.vbase} {dev.j_node_obj.vbase}"
                 errors.append(str_info)
 
+        # 背靠背 ACACConverter 允许跨电压等级连接，仅校验两端节点电压基值为正
         for dev in self.acac_converters:
             if dev.run_stat != 1:
                 continue
@@ -1535,9 +1534,9 @@ class ACPowerNetwork:
                 continue
             if dev.i_node_obj.run_stat != 1 or dev.j_node_obj.run_stat != 1:
                 continue
-            if abs(dev.i_node_obj.vbase - dev.j_node_obj.vbase) > 0.1:
+            if dev.i_node_obj.vbase <= 0.0 or dev.j_node_obj.vbase <= 0.0:
                 str_info = (
-                    f" ACACConverter {dev.idx} {dev.name} 两端节点的电压碁值不同:"
+                    f" ACACConverter {dev.idx} {dev.name} 两端节点的电压基值非法:"
                     f"{dev.i_node_obj.vbase} {dev.j_node_obj.vbase}"
                 )
                 errors.append(str_info)
@@ -1554,13 +1553,21 @@ class ACPowerNetwork:
             if len(isl.slack_nodes)  == 0:
                 warns.append(f"岛屿 {isl.idx} , 无平衡节点，跳过潮流计算")
 
-        # 检查平衡节点与定V发电机的一致性
-        slack_node_set = {slack_node for isl in self.islands for slack_node in isl.slack_nodes}
+        # 检查平衡节点与定V发电机的一致性（slack_nodes 存 ACBus，故同时比对 bus_obj 与 node）
+        slack_bus_set = {slack_node for isl in self.islands for slack_node in isl.slack_nodes}
         for node in self.nodes:
             if node.run_stat != 1:
                 continue
-            has_slack_gen = any(gen.control_type in ['V', 'SLACK', 'PH'] for gen in getattr(node, 'v_gens', []))
-            if node in slack_node_set and not has_slack_gen:
+            bus_obj = getattr(node, "bus_obj", None)
+            is_slack_member = (node in slack_bus_set) or (bus_obj is not None and bus_obj in slack_bus_set)
+            has_slack_gen = any(
+                str(getattr(gen, "control_type", "")).upper() in ("V", "SLACK", "PH", "VTHETA")
+                for gen in getattr(bus_obj if bus_obj is not None else node, "v_gens", [])
+            ) or any(
+                str(getattr(gen, "control_type", "")).upper() in ("V", "SLACK", "PH", "VTHETA")
+                for gen in getattr(node, "v_gens", [])
+            )
+            if is_slack_member and not has_slack_gen and not getattr(self, "_auto_slack_generators", ()):
                 errors.append(f"平衡节点 {node.idx} {node.name} 未关联任何平衡发电机设备")
 
         return warns, errors

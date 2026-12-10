@@ -280,7 +280,11 @@ def normalize_model_named_units(model) -> float:
         if scale_base is not None:
             _scale_attr_in_dict(sc, "current", scale_base)
 
-    ac_zero_switches = [*getattr(model, "ACZeroBranch", []), *getattr(model, "ACSwitch", [])]
+    ac_zero_switches = [
+        *getattr(model, "ACZeroBranch", []),
+        *getattr(model, "ACSwitch", []),
+        *getattr(model, "ACBreak", []),
+    ]
     if _any_attr_value(ac_zero_switches, ("p", "q", "current")):
         for dev in ac_zero_switches:
             _scale_power_attrs_in_dict(dev, ("p", "q"), p_base)
@@ -334,7 +338,11 @@ def normalize_model_named_units(model) -> float:
             for i_attr in ("i_min", "i_max", "rated_current"):
                 _scale_attr_in_dict(gen, i_attr, scale_base)
 
-    dc_zero_switches = [*getattr(model, "DCZeroBranch", []), *getattr(model, "DCSwitch", [])]
+    dc_zero_switches = [
+        *getattr(model, "DCZeroBranch", []),
+        *getattr(model, "DCSwitch", []),
+        *getattr(model, "DCBreak", []),
+    ]
     if _any_attr_value(dc_zero_switches, ("p", "current", "p_min", "p_max", "i_min", "i_max", "rated_current")):
         for dev in dc_zero_switches:
             _scale_power_attrs_in_dict(dev, ("p", "p_min", "p_max"), p_base)
@@ -364,12 +372,15 @@ def normalize_model_named_units(model) -> float:
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
             _scale_voltage_attr(conv, v_attr, i_node, settings)
         i_scale_base = dc_current_scales.get(conv.i_node)
+        j_scale_base = dc_current_scales.get(conv.j_node)
+        # j 侧定电流控制时，i_set 对应 j 端物理电流，必须按 j_node 电流基准标幺化
+        i_set_scale_base = j_scale_base if (j_ctrl == "I" and i_ctrl == "NONE") else i_scale_base
+        if i_set_scale_base is not None:
+            _scale_attr_in_dict(conv, "i_set", i_set_scale_base)
         if i_scale_base is not None:
-            _scale_attr_in_dict(conv, "i_set", i_scale_base)
             _scale_attr_in_dict(conv, "i_c", i_scale_base)
             for i_attr in ("i_min", "i_max", "rated_current"):
                 _scale_attr_in_dict(conv, i_attr, i_scale_base)
-        j_scale_base = dc_current_scales.get(conv.j_node)
         if j_scale_base is not None:
             _scale_attr_in_dict(conv, "j_c", j_scale_base)
 

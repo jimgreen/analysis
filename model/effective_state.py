@@ -225,11 +225,18 @@ def propagate_composite_run_states(rows):
             state_cache[key] = result
             return result
         if key in visiting:
-            return True, None
+            # 环回边仅返回临时结果，绝不写入 state_cache，避免外层节点在未遍历全部父节点前将环内节点永久错缓存为在线
+            return True, None, True
         visiting.add(key)
+        saw_cycle = False
         try:
             for parent_key in parents_by_child.get(key, ()):
-                parent_online, blocker = effective_state(parent_key, visiting)
+                parent_res = effective_state(parent_key, visiting)
+                if len(parent_res) == 3:
+                    parent_online, blocker, child_cycle = parent_res
+                    saw_cycle = saw_cycle or child_cycle
+                else:
+                    parent_online, blocker = parent_res
                 if not parent_online:
                     result = (False, blocker or parent_key)
                     state_cache[key] = result
@@ -237,12 +244,15 @@ def propagate_composite_run_states(rows):
         finally:
             visiting.discard(key)
         result = (True, None)
-        state_cache[key] = result
-        return result
+        if not saw_cycle:
+            state_cache[key] = result
+            return result
+        return True, None, True
 
     changes = []
     for key, node in nodes.items():
-        online, blocker_key = effective_state(key, set())
+        res_k = effective_state(key, set())
+        online, blocker_key = res_k[0], res_k[1]
         if online or not node.own_online or node.run_stat_col is None or blocker_key is None:
             continue
         blocker = nodes[blocker_key]
@@ -264,6 +274,8 @@ def propagate_composite_run_states(rows):
             effective_rows[node.table] = table_copy
             copied_table_rows[node.table] = table_rows
         row_copy = list(table_rows[node.row_pos])
+        if node.run_stat_col >= len(row_copy):
+            row_copy.extend([None] * (node.run_stat_col - len(row_copy) + 1))
         row_copy[node.run_stat_col] = 0
         table_rows[node.row_pos] = row_copy
         overrides.append(

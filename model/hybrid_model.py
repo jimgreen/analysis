@@ -523,6 +523,23 @@ class HybridPowerNetwork:
                 generator_count += 1
                 if str(getattr(gen, "control_type", "")).upper() == "V":
                     balance_count += 1
+            # 补计混合岛内 DCDC(V) 与 ACAC(PH) 换流器定压/平衡支撑
+            for conv in hybrid_island.dcdc_converters:
+                if getattr(conv, "run_stat", 0) != 1:
+                    continue
+                if (
+                    str(getattr(conv, "i_control_type", "")).upper() == "V"
+                    or str(getattr(conv, "j_control_type", "")).upper() == "V"
+                ):
+                    balance_count += 1
+            for conv in hybrid_island.acac_converters:
+                if getattr(conv, "run_stat", 0) != 1:
+                    continue
+                if (
+                    str(getattr(conv, "i_control_type", "")).upper() == "PH"
+                    or str(getattr(conv, "j_control_type", "")).upper() == "PH"
+                ):
+                    balance_count += 1
 
             for loads, node_dict in (
                 (self.ac.loads, self.ac.node_dict),
@@ -760,9 +777,7 @@ class HybridPowerNetwork:
             if j_ctrl not in ACAC_SIDE_CONTROL_TYPES:
                 errors.append(f"ACACConverter[{conv.idx}] {getattr(conv, 'name', '')} j_control_type {j_ctrl} 不支持")
             if i_ctrl in ACAC_SIDE_CONTROL_TYPES and j_ctrl in ACAC_SIDE_CONTROL_TYPES:
-                try:
-                    acac_legacy_control_label(i_ctrl, j_ctrl)
-                except ValueError:
+                if i_ctrl == "NONE" and j_ctrl == "NONE":
                     errors.append(
                         f"ACACConverter[{conv.idx}] {getattr(conv, 'name', '')} 控制组合 "
                         f"({i_ctrl}, {j_ctrl}) 当前程序不支持"

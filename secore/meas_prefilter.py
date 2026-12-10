@@ -312,9 +312,15 @@ def check_device_bounds_violation(
             if np.any(degenerate):
                 span = np.where(degenerate, np.maximum(np.abs(lo_b), np.abs(hi_b)), span)
             margin = (k - 1.0) * span
-            # 对非负物理量下界（lo == 0 且 hi > 0），仅放宽上界而保持下界不侵入大幅负区
-            lo_eff = np.where((lo_b >= 0.0) & (lo_b <= 1e-12) & (hi_b > 0.0), -1e-9, lo_b - margin)
             hi_eff = hi_b + margin
+            zero_lo_mask = (lo_b >= 0.0) & (lo_b <= 1e-12) & (hi_b > 0.0)
+            if symmetric_upper:
+                # 双向对称量测（如支路潮流/电流）遇到下界 0 占位时，对称放宽下界至 -k*hi，严禁锁死在 -1e-9 误杀反向潮流
+                lo_zero_eff = -k * hi_b
+            else:
+                # 非负单向物理量允许 0 附近极小负测量噪声，避免正常零点高斯微扰被误判
+                lo_zero_eff = -np.maximum(1e-6, 1e-3 * hi_b)
+            lo_eff = np.where(zero_lo_mask, lo_zero_eff, lo_b - margin)
             bad_b = non_placeholder & ((~np.isfinite(val_b)) | (val_b < lo_eff) | (val_b > hi_eff))
             if np.any(bad_b):
                 violated[np.flatnonzero(both)[bad_b]] = True
@@ -332,12 +338,12 @@ def check_device_bounds_violation(
         if np.any(bad_o):
             violated[np.flatnonzero(only_hi)[bad_o]] = True
 
-    only_lo = has_lo & (~has_hi)
+    # 仅下界且下界非 0 占位时检查（与 docstring 一致：abs(lo) <= 1e-12 视作未配置占位跳过）
+    only_lo = has_lo & (~has_hi) & (np.abs(lo) > 1e-12)
     if np.any(only_lo):
         lo_o = lo[only_lo]
         val_o = vals[only_lo]
-        is_zero_nonneg = (lo_o >= 0.0) & (lo_o <= 1e-12)
-        lo_eff = np.where(is_zero_nonneg, -1e-9, np.where(lo_o < 0.0, k * lo_o, lo_o / k))
+        lo_eff = np.where(lo_o < 0.0, k * lo_o, lo_o / k)
         bad_o = (~np.isfinite(val_o)) | (val_o < lo_eff)
         if np.any(bad_o):
             violated[np.flatnonzero(only_lo)[bad_o]] = True
@@ -630,14 +636,25 @@ def prefilter_electric_measurements(
             d_rows = cand_rows[dead_hit]
             d_mtypes = mt_code[d_rows]
             d_raw = raw_val_arr[d_rows]
-            # 对死岛/停运设备：电压按设备基准电压归一，功率按 p_base 归一，其余按原始值检查是否明显不为 0
+            # 对死岛/停运设备：若值已标幺化则不再重复除以基准；否则电压按 V_base、功率按 S_base、电流按 I_base 归一
+            already_pu = (raw_values is None) and bool(getattr(table, "normalized", False))
             d_scales = np.ones(d_rows.size, dtype=np.float64)
-            is_v = np.isin(d_mtypes, _ELECTRIC_VOLTAGE_CODES)
-            if np.any(is_v):
-                d_scales[is_v] = dead_scales[dead_hit][is_v]
-            is_p = np.isin(d_mtypes, _ELECTRIC_POWER_CODES)
-            if np.any(is_p) and math.isfinite(float(dead_power_scale)) and abs(float(dead_power_scale)) > 1e-12:
-                d_scales[is_p] = abs(float(dead_power_scale))
+            if not already_pu:
+                v_base_dead = dead_scales[dead_hit]
+                is_v = np.isin(d_mtypes, _ELECTRIC_VOLTAGE_CODES)
+                if np.any(is_v):
+                    d_scales[is_v] = v_base_dead[is_v]
+                p_scale_ok = math.isfinite(float(dead_power_scale)) and abs(float(dead_power_scale)) > 1e-12
+                is_p = np.isin(d_mtypes, _ELECTRIC_POWER_CODES)
+                if np.any(is_p) and p_scale_ok:
+                    d_scales[is_p] = abs(float(dead_power_scale))
+                is_i = np.isin(d_mtypes, _ELECTRIC_CURRENT_CODES)
+                if np.any(is_i) and p_scale_ok:
+                    vb_i = np.abs(v_base_dead[is_i])
+                    is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES)
+                    denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
+                    i_base = np.where(denom_i > 1e-12, abs(float(dead_power_scale)) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
+                    d_scales[is_i] = i_base
             d_norm = np.divide(d_raw, d_scales, out=d_raw.copy(), where=np.abs(d_scales) > 1e-12)
             # 电压/功率/电流若明显不为 0（或非有限）则标 dead_island_nonzero，否则标 dead_island
             nonzero_dead = (~np.isfinite(d_norm)) | (np.abs(d_norm) > dead_tol)
@@ -945,8 +962,10 @@ def apply_electric_cross_measurement_prefilter(
                 tol = max(float(pvi_rel) * scale, float(pvi_abs))
                 if err <= tol:
                     continue
-                # 1) 电压明确远离标称 1.0 p.u.：仅剔除偏离 > 0.35 的坏电压表
-                v_bad = [r_v for r_v in v_list if abs(float(value[r_v]) - 1.0) > 0.35]
+                # 1) 电压明确超出合理电压窗（优先复用参数电压界并至少放宽至 [0.55, 1.45] 避免重负荷低压误杀）
+                v_lo_chk = min(0.55, float(v_min_pu) if v_min_pu is not None else 0.55)
+                v_hi_chk = max(1.45, float(v_max_pu) if v_max_pu is not None else 1.45)
+                v_bad = [r_v for r_v in v_list if (float(value[r_v]) < v_lo_chk or float(value[r_v]) > v_hi_chk)]
                 if v_bad:
                     bad_pvi_rows.extend(v_bad)
                     continue
@@ -954,16 +973,12 @@ def apply_electric_cross_measurement_prefilter(
                 #    禁止反杀健康的非零端，交由全网 BDR 结合拓扑潮流辨识
                 if min(abs(p_med), abs(vi_med)) <= float(pvi_abs):
                     continue
-                # 3) 两端均显著非零且存在极端倍率（>5x）或异号冲突：仅剔除幅值更极端的尖峰端
+                # 3) 两端均显著非零且存在极端倍率（>5x）：仅剔除幅值更极端的尖峰端；
+                #    若仅是幅值相近的异号冲突（如功率或电流表反接），单端口不可辨识，交由下游全网 BDR 利用网络冗余精判
                 if abs(p_med) > 5.0 * abs(vi_med):
                     bad_pvi_rows.extend([r_p for r_p in p_list if abs(float(value[r_p])) > 5.0 * abs(vi_med)])
                 elif abs(vi_med) > 5.0 * abs(p_med):
                     bad_pvi_rows.extend([r_i for r_i in i_list if abs(v_med * float(value[r_i])) > 5.0 * abs(p_med)])
-                elif (p_med * vi_med < 0.0) and abs(p_med) > float(pvi_abs) * 2.0 and abs(vi_med) > float(pvi_abs) * 2.0:
-                    if abs(p_med) >= abs(vi_med):
-                        bad_pvi_rows.extend(p_list)
-                    else:
-                        bad_pvi_rows.extend(i_list)
         if bad_pvi_rows:
             b_arr = np.asarray(sorted(set(bad_pvi_rows)), dtype=np.intp)
             valid[b_arr] = False
@@ -1298,8 +1313,10 @@ def prefilter_multi_energy_coupling_measurements(
             continue
         sp = getattr(plan, "controlled_setpoint", None)
         has_sp = sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6
+        # 若双端实测本身能量守恒自洽（p_hi / p_lo <= 1.5），说明处于相对设定值的真实反向工况而非坏数据，禁止误删
+        ends_self_consistent = (p_lo > 1.0e-4) and ((p_hi / p_lo) <= 1.5)
         sign_conflict = False
-        if has_sp and p_lo > 1.0e-2:
+        if has_sp and p_lo > 1.0e-2 and not ends_self_consistent:
             med_c_signed = float(np.median(zc_vals))
             if med_c_signed * float(sp) < 0.0 and abs(med_c_signed) * s_c > 0.1 * abs(float(sp)) * s_c:
                 sign_conflict = True
@@ -1459,13 +1476,24 @@ def tag_dead_island_unavailable_rows(
     d_rows = cand_rows[dead_hit]
     d_mtypes = mt_code[d_rows]
     d_raw = raw_vals[d_rows]
+    already_pu_r = bool(getattr(table, "normalized", False))
     d_scales = np.ones(d_rows.size, dtype=np.float64)
-    is_v = np.isin(d_mtypes, _ELECTRIC_VOLTAGE_CODES)
-    if np.any(is_v):
-        d_scales[is_v] = dead_scales[dead_hit][is_v]
-    is_p = np.isin(d_mtypes, _ELECTRIC_POWER_CODES)
-    if np.any(is_p) and math.isfinite(float(dead_power_scale)) and abs(float(dead_power_scale)) > 1e-12:
-        d_scales[is_p] = abs(float(dead_power_scale))
+    if not already_pu_r:
+        v_base_dead = dead_scales[dead_hit]
+        is_v = np.isin(d_mtypes, _ELECTRIC_VOLTAGE_CODES)
+        if np.any(is_v):
+            d_scales[is_v] = v_base_dead[is_v]
+        p_scale_ok = math.isfinite(float(dead_power_scale)) and abs(float(dead_power_scale)) > 1e-12
+        is_p = np.isin(d_mtypes, _ELECTRIC_POWER_CODES)
+        if np.any(is_p) and p_scale_ok:
+            d_scales[is_p] = abs(float(dead_power_scale))
+        is_i = np.isin(d_mtypes, _ELECTRIC_CURRENT_CODES)
+        if np.any(is_i) and p_scale_ok:
+            vb_i = np.abs(v_base_dead[is_i])
+            is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES)
+            denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
+            i_base = np.where(denom_i > 1e-12, abs(float(dead_power_scale)) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
+            d_scales[is_i] = i_base
     d_norm = np.divide(d_raw, d_scales, out=d_raw.copy(), where=np.abs(d_scales) > 1e-12)
     nonzero_dead = (~np.isfinite(d_norm)) | (np.abs(d_norm) > dead_tol)
 
