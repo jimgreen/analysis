@@ -12,15 +12,24 @@ from paths import resolve_project_file
 _QUOTED_SPLIT_RE = re.compile(r"\s+(?=(?:[^']*'[^']*')*[^']*$)")
 
 
+_MISSING_CELL_TOKENS = frozenset({"", "-", "none", "null", "n/a", "na"})
+_SPECIAL_FLOAT_TOKENS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
+
+
 def _looks_numeric_cell(value):
     if not isinstance(value, str) or not value:
         return False
-    return value[0] in "+-.0123456789"
+    if value[0] in "+-.0123456789":
+        return True
+    return value.strip().lower() in _SPECIAL_FLOAT_TOKENS
 
 
 def _numeric_cell_kind(value):
     if not _looks_numeric_cell(value):
         return None
+    low = value.strip().lower()
+    if low in _SPECIAL_FLOAT_TOKENS:
+        return float
     return float if "." in value or "e" in value or "E" in value else int
 
 
@@ -53,7 +62,13 @@ def _split_data_row(text):
     """Split one E-file data row, using the regex path only when quotes exist."""
     if "'" not in text:
         return text.split()
-    return _QUOTED_SPLIT_RE.split(text.lstrip())
+    stripped = text.strip()
+    if not stripped:
+        return []
+    # 若单引号未成对闭合，回退常规空白切分避免正则整行粘连
+    if stripped.count("'") % 2 != 0:
+        return stripped.split()
+    return _QUOTED_SPLIT_RE.split(stripped)
 
 
 def _convert_cell(value):
@@ -81,12 +96,14 @@ class SingletonType(type):
     _instance_ref = weakref.WeakValueDictionary()
 
     def __call__(cls, *args, **kwargs):
-        if cls not in cls._instance_ref:
+        instance = cls._instance_ref.get(cls)
+        if instance is None:
             with SingletonType._instance_lock:
-                if cls not in cls._instance_ref:
+                instance = cls._instance_ref.get(cls)
+                if instance is None:
                     instance = super(SingletonType, cls).__call__(*args, **kwargs)
                     cls._instance_ref[cls] = instance
-        return cls._instance_ref[cls]
+        return instance
 
 class EBlock(object):
     """Represents a block."""
@@ -151,15 +168,26 @@ class EBook():
                 first = line[0]
                 if first == '<':
                     if line.startswith('</'):  # block end
+                        if block_read is None:
+                            raise SyntaxError(f"Unexpected closing tag at line {idx + 1} {line} in {file_path}")
                         data[block_read.name] = block_read
+                        block_read = None
                         continue
+                    if block_read is not None:
+                        data[block_read.name] = block_read
                     block_read = EBlock(line[1:-1])
                 elif first == '@':  # header
+                    if block_read is None:
+                        raise SyntaxError(f"Header outside block at line {idx + 1} in {file_path}")
                     block_read.header_list = line[1:].split()
                 elif first == '#':
+                    if block_read is None:
+                        raise SyntaxError(f"Data row outside block at line {idx + 1} in {file_path}")
                     block_read.AddRow(split_data_row(line[1:]))
                 else:
                     raise SyntaxError(f"Invalid row at line {idx + 1} {line} in {file_path}")
+        if block_read is not None:
+            data[block_read.name] = block_read
     
     def _tab_name_check(self, tab_name):
         if not self.data.get(tab_name, None):
@@ -175,30 +203,27 @@ class EBook():
                 data_dict[key] = block.to_dict() | {'lv': 0}
         return data_dict
 
-    def _read_dict_(self,data_dict):
-
-        for key,v in data_dict.items():
+    def _read_dict_(self, data_dict):
+        for key, v in data_dict.items():
             self.data[key] = EBlock(key)
-            self.data[key].header_list = list(v[0].keys()) if v else []
+            header = list(v[0].keys()) if v else []
+            self.data[key].header_list = header
             for d in v:
-                self.data[key].AddRow(d.values())
+                self.data[key].AddRow([d.get(col, "") for col in header])
 
-
-    def apply_to_file(self,file_path=None):
-        
-        """将当前内容写入文件
-        """
+    def apply_to_file(self, file_path=None, *, encoding: str = 'utf-8'):
+        """将当前内容写入文件（默认统一使用 UTF-8，与读取路径编码一致）。"""
         if file_path:
             write_file_path = file_path
         else:
             write_file_path = self.file_path
-        with open(write_file_path, mode='w', encoding='gb18030') as fp:
+        with open(write_file_path, mode='w', encoding=encoding) as fp:
             parts = []
             for e in self.data.values():
                 parts.append('<' + e.name + '>\n')
                 parts.append('@ ' + '\t'.join(e.header_list) + '\n')
                 for row in e.data:
-                    parts.append('# ' + '\t'.join(str(item) for item in row.values()) + '\n')
+                    parts.append('# ' + '\t'.join(str(row.get(col, "")) for col in e.header_list) + '\n')
                 parts.append('</' + e.name + '>\n')
             fp.write(''.join(parts))
 
@@ -311,6 +336,8 @@ class _FlatTableRows:
         col_b = self.column_bytes_tokens(col_idx)
         if col_b is None:
             return None
+        if not col_b:
+            return []
         return b"\n".join(col_b).decode("utf8").split("\n")
 
     def __len__(self) -> int:
@@ -389,8 +416,10 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
             if stride <= 1:
                 return None
             nrows = data_part.count(b"\n") + 1
-            # 校验每行均以 '#' 紧贴行首开头，且首行与末行列宽与表头匹配
-            if not data_part.startswith(b"#") or data_part.count(b"\n#") != nrows - 1:
+            # 校验每行均以 '#' 加空白符（空格或制表符）开头，杜绝 '#2 ...' 缺空格行导致 np.loadtxt 静默列左移
+            has_sep_first = data_part.startswith(b"# ") or data_part.startswith(b"#\t")
+            sep_rest = data_part.count(b"\n# ") + data_part.count(b"\n#\t")
+            if (not has_sep_first) or sep_rest != nrows - 1:
                 return None
             first_nl = data_part.find(b"\n")
             first_line = data_part if first_nl < 0 else data_part[:first_nl]
@@ -563,6 +592,8 @@ def _read_efile_rows(file_path):
             rows_append(body.split() if (not has_quotes or "'" not in body) else split_data_row(body))
         else:
             raise SyntaxError(f"Invalid row at line {idx + 1} {line} in {file_path}")
+    if block_name is not None:
+        finish_block()
     return data
 
 
@@ -701,7 +732,9 @@ def _infer_row_converters(header, rows):
     if unresolved:
         for row in rows:
             for idx, sample in enumerate(row[: len(header)]):
-                if converters[idx] is not None or sample == "":
+                if converters[idx] is not None:
+                    continue
+                if isinstance(sample, str) and sample.strip().lower() in _MISSING_CELL_TOKENS:
                     continue
                 kind = _numeric_cell_kind(sample)
                 if kind is float:
@@ -747,7 +780,7 @@ def efile_factory(data):
                     if converters[idx] is not None:
                         continue
                     sample = item.get(attr, "")
-                    if sample == "":
+                    if isinstance(sample, str) and sample.strip().lower() in _MISSING_CELL_TOKENS:
                         continue
                     kind = _numeric_cell_kind(sample)
                     if kind is float:

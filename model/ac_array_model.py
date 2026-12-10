@@ -339,7 +339,7 @@ def sanitize_ac_voltage_setpoints(ppc: Dict) -> list[dict]:
         if auto_slack.size:
             valid = auto_slack[(auto_slack >= 0) & (auto_slack < gen.shape[0])]
             voltage_control[valid] = active[valid]
-        _, items = sanitize_fixed_setpoints(
+        gen[:, GEN_COLS["v_set"]], items = sanitize_fixed_setpoints(
             gen[:, GEN_COLS["v_set"]],
             voltage_control,
             device_type="ACGenerator",
@@ -354,7 +354,7 @@ def sanitize_ac_voltage_setpoints(ppc: Dict) -> list[dict]:
             (shunt[:, SHUNT_COLS["run_stat"]] == 1)
             & (shunt[:, SHUNT_COLS["control_type"]].astype(np.int8, copy=False) == SHUNT_V)
         )
-        _, items = sanitize_fixed_setpoints(
+        shunt[:, SHUNT_COLS["v_set"]], items = sanitize_fixed_setpoints(
             shunt[:, SHUNT_COLS["v_set"]],
             voltage_control,
             device_type="ACShuntCompensator",
@@ -372,7 +372,7 @@ def sanitize_ac_voltage_setpoints(ppc: Dict) -> list[dict]:
                 acac[:, ACAC_COLS[f"{side}_control_type"]].astype(np.int8, copy=False),
                 voltage_codes,
             )
-            _, items = sanitize_fixed_setpoints(
+            acac[:, ACAC_COLS[f"{side}_v_set"]], items = sanitize_fixed_setpoints(
                 acac[:, ACAC_COLS[f"{side}_v_set"]],
                 voltage_control,
                 device_type="ACACConverter",

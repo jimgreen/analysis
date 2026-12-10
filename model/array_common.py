@@ -96,7 +96,7 @@ class EFileTableRows:
         col_idx = int(col)
         cached = self._num_cache.get(col_idx)
         if cached is not None:
-            return cached
+            return cached.copy()
         col_bytes = self.rows.column_bytes_tokens(col_idx) if hasattr(self.rows, "column_bytes_tokens") else None
         col_tokens = col_bytes if col_bytes is not None else (
             self.rows.column_tokens(col_idx) if hasattr(self.rows, "column_tokens") else None
@@ -139,12 +139,11 @@ class EFileTableRows:
                 count=n,
             )
         except (IndexError, TypeError, ValueError):
-            return (
-                self.raw_column(col, default)
-                .astype(np.float64, copy=False)
-                .astype(np.int64, copy=False)
-                .astype(np.float64)
-            )
+            fvals = self.raw_column(col, default).astype(np.float64, copy=True)
+            bad_f = ~np.isfinite(fvals)
+            if np.any(bad_f):
+                fvals[bad_f] = float(default)
+            return np.trunc(fvals)
 
     def flat_bytes_column(self, col):
         """当底层为二进制批量块视图时，直接返回未解码的 bytes token 列表。"""
@@ -192,8 +191,12 @@ class EFileTableRows:
         def load_strs():
             col_b = load_bytes()
             if col_b is not None:
+                if not col_b:
+                    return []
                 return b"\n".join(col_b).decode("utf8").split("\n")
-            return None
+            # 字节快路径列宽异常时回退物化行逐行提取真实名称，严禁返回 None 伪造假名
+            mat_rows = rows_ref._materialize() if hasattr(rows_ref, "_materialize") else list(rows_ref)
+            return [str(r[col_idx]) if col_idx < len(r) else "" for r in mat_rows]
 
         return load_strs, load_bytes
 
@@ -204,7 +207,7 @@ class EFileTableRows:
         key = (int(col), default)
         cached = self._raw_cache.get(key)
         if cached is not None:
-            return cached
+            return cached.copy()
 
         col_idx = int(col)
         col_tokens = self.rows.column_tokens(col_idx) if hasattr(self.rows, "column_tokens") else None
@@ -229,7 +232,7 @@ class EFileTableRows:
                     value = row[col_idx]
                     values[i] = default if value in (None, "") else value
         self._raw_cache[key] = values
-        return values
+        return values.copy()
 
 
 class LazyNameArray:
@@ -435,7 +438,20 @@ def _code_value(value, mapping: Dict[str, int], default_label: str) -> int:
         return int(value)
     if isinstance(value, (float, np.floating)) and float(value).is_integer():
         return int(value)
-    return mapping.get(str(value).upper(), mapping[default_label])
+    text = str(value).strip()
+    hit = mapping.get(text.upper())
+    if hit is not None:
+        return hit
+    # 兼容 E 文件数组快路径中以数字字符串（如 "2" / "3" / "2.0"）表示的合法枚举编码
+    try:
+        num = float(text)
+    except ValueError:
+        return mapping[default_label]
+    if math.isfinite(num) and num.is_integer():
+        code_int = int(num)
+        if code_int in mapping.values():
+            return code_int
+    return mapping[default_label]
 
 
 def _preload_numeric_columns(table_rows, columns, attrs) -> None:
@@ -570,16 +586,17 @@ def _current_scale_by_node(node_ids, voltage_bases, power_base_kW, i_scale, *, a
     """
     voltage = np.abs(np.asarray(voltage_bases, dtype=np.float64))
     factor = 1000.0 * math.sqrt(3.0) if ac else 1000.0
+    valid_v = np.isfinite(voltage) & (voltage > 1e-12)
     current = np.divide(
-        power_base_kW, factor * voltage, out=np.ones_like(voltage),
-        where=~(voltage <= 1e-12),
+        power_base_kW, factor * voltage, out=np.zeros_like(voltage),
+        where=valid_v,
     )
     current *= i_scale
     return dict(zip(map(int, np.asarray(node_ids).tolist()), current.tolist()))
 
 
 class _DenseNodeFloatLookup:
-    """稠密节点 ID 到浮点值的向量化查表结构，兼容器字典 .get() 接口。"""
+    """稠密节点 ID 到浮点值的向量化查表结构，兼容字典 .get() 接口。"""
 
     __slots__ = ("_values", "_present", "_default")
 
@@ -589,11 +606,13 @@ class _DenseNodeFloatLookup:
         self._default = float(default)
 
     def get(self, node_id, default=None):
-        fallback = self._default if default is None else default
-        idx = int(node_id)
+        try:
+            idx = int(node_id)
+        except (TypeError, ValueError):
+            return default
         if 0 <= idx < self._values.size and self._present[idx]:
             return float(self._values[idx])
-        return fallback
+        return default
 
     def lookup_array(self, node_values: np.ndarray, default: float = 0.0) -> np.ndarray:
         nodes = np.asarray(node_values, dtype=np.int64)

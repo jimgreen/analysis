@@ -1,4 +1,5 @@
 import importlib
+import importlib.util
 
 import numpy as np
 from scipy.sparse import diags
@@ -90,12 +91,19 @@ class CallableFactor:
 class ReusableUmfpackFactor:
     """Reuse UMFPACK symbolic analysis when repeated matrices share a pattern."""
 
-    __slots__ = ("_ctx", "_matrix", "_umfpack")
+    __slots__ = ("_ctx", "_matrix", "_umfpack", "_family", "_shape", "_indptr_ref", "_indices_ref")
 
     def __init__(self, matrix):
         self._umfpack = importlib.import_module("scikits.umfpack")
         matrix = as_solver_csc(matrix)
+        self._init_symbolic(matrix)
+
+    def _init_symbolic(self, matrix):
         family = self._family_for_matrix(matrix)
+        self._family = family
+        self._shape = matrix.shape
+        self._indptr_ref = matrix.indptr.copy()
+        self._indices_ref = matrix.indices.copy()
         self._ctx = self._umfpack.UmfpackContext(family)
         self._matrix = None
         self._ctx.symbolic(matrix)
@@ -110,6 +118,17 @@ class ReusableUmfpackFactor:
 
     def factor(self, matrix):
         matrix = as_solver_csc(matrix)
+        family = self._family_for_matrix(matrix)
+        pattern_ok = (
+            family == self._family
+            and matrix.shape == self._shape
+            and matrix.indptr.shape == self._indptr_ref.shape
+            and matrix.indices.shape == self._indices_ref.shape
+            and np.array_equal(matrix.indptr, self._indptr_ref)
+            and np.array_equal(matrix.indices, self._indices_ref)
+        )
+        if not pattern_ok:
+            self._init_symbolic(matrix)
         self._ctx.numeric(matrix)
         self._matrix = matrix
         return self
@@ -226,12 +245,13 @@ class AdaptiveNewtonFactor:
         return False
 
     def solve_reused(self, rhs: np.ndarray, x_current: np.ndarray, norm_f: float) -> np.ndarray:
+        sol = self._factor.solve(rhs)
         self._x_before_reuse = x_current.copy()
         self._norm_before_reuse = float(norm_f)
         self._last_was_reuse = True
         self._reuses += 1
         self._prev_norm = float(norm_f)
-        return self._factor.solve(rhs)
+        return sol
 
     def update_factor(self, factor, norm_f: float) -> None:
         self._factor = None if isinstance(factor, CallableFactor) else factor
@@ -291,7 +311,7 @@ def run_sparse_lm_fallback(
         if angle_indices is not None
         else np.empty(0, dtype=np.int64)
     )
-    v_floor = max(float(min_voltage), 0.05)
+    v_floor = float(min_voltage) if (np.isfinite(float(min_voltage)) and float(min_voltage) > 0.0) else 0.05
 
     def _check_conv(f_vec: np.ndarray, nf: float) -> bool:
         if not np.isfinite(nf):
@@ -312,18 +332,30 @@ def run_sparse_lm_fallback(
             if np.any(viol):
                 dec = viol & (dv < 0.0)
                 if np.any(dec):
-                    # 仅保留至可行边界距离的 80%，避免贴边奇异
-                    margin = np.maximum(v_cur[dec] - v_floor, 0.0)
+                    # 仅保留至可行边界距离的 80%，避免贴边奇异；若已贴边/低于下界则严格阻断继续向负方向穿零
+                    margin = v_cur[dec] - v_floor
+                    if np.any(margin <= 0.0):
+                        return 0.0
                     cand_s = 0.8 * float(np.min(margin / (-dv[dec])))
-                    if cand_s > 0.0:
-                        scale = min(scale, cand_s)
-                    else:
-                        scale = min(scale, 0.1)
+                    scale = min(scale, max(cand_s, 0.0))
         if a_idx.size and max_angle_step > 0.0:
             max_da = float(np.max(np.abs(dx[a_idx])))
             if max_da > max_angle_step:
                 scale = min(scale, float(max_angle_step) / max_da)
         return scale
+
+    def _voltage_step_forbidden(x_cur: np.ndarray, x_try: np.ndarray) -> bool:
+        if not v_idx.size:
+            return False
+        v_try = x_try[v_idx]
+        if np.any(~np.isfinite(v_try)) or np.any(v_try <= 0.0):
+            return True
+        low_mask = v_try < v_floor * 0.5
+        if not np.any(low_mask):
+            return False
+        # 若该节点原本就低于 v_floor*0.5 但本步正向抬高朝可行域恢复，则放行；否则拒绝
+        v_old = x_cur[v_idx]
+        return bool(np.any(v_try[low_mask] <= v_old[low_mask]))
 
     def _solve_spd_or_lu(mat_csc, rhs: np.ndarray):
         try:
@@ -366,29 +398,30 @@ def run_sparse_lm_fallback(
                     nr_accepted = False
                     alpha = s_nr
                     f2_cur = float(np.dot(F, F))
-                    for _ in range(5):
-                        x_try = x + alpha * dx_nr
-                        if candidate_projector is not None:
-                            x_try = np.asarray(candidate_projector(x_try), dtype=np.float64)
-                        if v_idx.size and float(np.min(x_try[v_idx])) < v_floor * 0.5:
+                    if s_nr > 0.0:
+                        for _ in range(5):
+                            x_try = x + alpha * dx_nr
+                            if candidate_projector is not None:
+                                x_try = np.asarray(candidate_projector(x_try), dtype=np.float64)
+                            if _voltage_step_forbidden(x, x_try):
+                                alpha *= 0.5
+                                continue
+                            F_try = _safe_eval_f(x_try)
+                            nf_try = float(np.linalg.norm(F_try, np.inf)) if F_try.size else 0.0
+                            if _check_conv(F_try, nf_try):
+                                if verbose:
+                                    print(f"[{tag} LM-NR] 收敛于第 {it} 次迭代 (|F|={nf_try:.2e})")
+                                return True, x_try, F_try, nf_try, it
+                            f2_try = float(np.dot(F_try, F_try)) if np.all(np.isfinite(F_try)) else np.inf
+                            if np.isfinite(f2_try) and f2_try < 0.9 * f2_cur:
+                                x, F, norm_f = x_try, F_try, nf_try
+                                if nf_try < best_norm:
+                                    best_x, best_F, best_norm = x.copy(), F.copy(), norm_f
+                                lam = max(lam * 0.25, lam_min)
+                                stagnation_steps = 0
+                                nr_accepted = True
+                                break
                             alpha *= 0.5
-                            continue
-                        F_try = _safe_eval_f(x_try)
-                        nf_try = float(np.linalg.norm(F_try, np.inf)) if F_try.size else 0.0
-                        if _check_conv(F_try, nf_try):
-                            if verbose:
-                                print(f"[{tag} LM-NR] 收敛于第 {it} 次迭代 (|F|={nf_try:.2e})")
-                            return True, x_try, F_try, nf_try, it
-                        f2_try = float(np.dot(F_try, F_try)) if np.all(np.isfinite(F_try)) else np.inf
-                        if np.isfinite(f2_try) and f2_try < 0.9 * f2_cur:
-                            x, F, norm_f = x_try, F_try, nf_try
-                            if nf_try < best_norm:
-                                best_x, best_F, best_norm = x.copy(), F.copy(), norm_f
-                            lam = max(lam * 0.25, lam_min)
-                            stagnation_steps = 0
-                            nr_accepted = True
-                            break
-                        alpha *= 0.5
                     if nr_accepted:
                         continue
             except Exception:
@@ -427,10 +460,15 @@ def run_sparse_lm_fallback(
                 continue
 
             step_scale = _clip_step_to_domain(x, dx)
+            if step_scale <= 0.0:
+                lam = min(lam * 5.0, lam_max)
+                if lam >= lam_max:
+                    break
+                continue
             x_try = x + step_scale * dx
             if candidate_projector is not None:
                 x_try = np.asarray(candidate_projector(x_try), dtype=np.float64)
-            if v_idx.size and float(np.min(x_try[v_idx])) < v_floor * 0.5:
+            if _voltage_step_forbidden(x, x_try):
                 lam = min(lam * 5.0, lam_max)
                 if lam >= lam_max:
                     break
@@ -453,18 +491,21 @@ def run_sparse_lm_fallback(
             cost_try = 0.5 * float(np.dot(F_s_try, F_s_try))
             if np.isfinite(cost_try) and (cost_try < cost_s or nf_try < 0.95 * norm_f):
                 rel_drop = (cost_s - cost_try) / max(cost_s, 1.0e-30)
+                nf_rel_drop = (norm_f - nf_try) / max(norm_f, 1.0e-30)
+                dx_eff = step_scale * dx
+                pred_drop = -float(np.dot(grad, dx_eff)) - 0.5 * float(np.dot(dx_eff, JTJ.dot(dx_eff)))
+                rho = (cost_s - cost_try) / pred_drop if (np.isfinite(pred_drop) and pred_drop > 1.0e-30) else 0.0
                 x, F, norm_f = x_try, F_try, nf_try
                 if nf_try < best_norm:
                     best_x, best_F, best_norm = x.copy(), F.copy(), norm_f
-                # 当步长被可行域护栏严重截断（顶边撞墙）时增大 lam，迫使方向转向可行域内部，
-                # 防止在低电压边界附近反复微步空转。
-                if step_scale >= 0.8:
+                # 结合步长截断与信赖域增益比 rho 更新阻尼 lam
+                if step_scale >= 0.8 and (rho >= 0.25 or nf_rel_drop >= 0.05):
                     lam = max(lam * 0.3, lam_min)
-                elif step_scale >= 0.25:
+                elif step_scale >= 0.25 and (rho >= 0.05 or nf_rel_drop >= 0.02):
                     lam = max(lam * 0.7, lam_min)
                 else:
                     lam = min(max(lam * 2.0, 1.0e-3), lam_max)
-                stagnation_steps = 0 if rel_drop > 1.0e-4 else (stagnation_steps + 1)
+                stagnation_steps = 0 if (rel_drop > 1.0e-4 or nf_rel_drop > 1.0e-3) else (stagnation_steps + 1)
                 accepted = True
                 if verbose:
                     print(f"[{tag} LM] Iter {it}: |F| = {norm_f:.2e}, lam = {lam:.1e}")

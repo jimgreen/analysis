@@ -600,10 +600,15 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         supplied_network = getattr(self, "_prepare_network", None)
         if supplied_network is not None:
             self.network = supplied_network
+            supplied_me_ctx = None
             if isinstance(supplied_network, dict):
                 if supplied_network.get('format') != 'hybrid_ppc_v1':
                     raise TypeError('Hybrid SE network dictionary must be a hybrid PPC')
-                self.network = _build_hybrid_se_network_from_ppc(deepcopy(supplied_network))
+                supplied_me_ctx = supplied_network.get("multi_energy")
+                ppc_copy = deepcopy(supplied_network)
+                if supplied_me_ctx is not None and ppc_copy.get("multi_energy") is None:
+                    ppc_copy["multi_energy"] = supplied_me_ctx
+                self.network = _build_hybrid_se_network_from_ppc(ppc_copy)
             if not hasattr(self.network, 'ac') or not hasattr(self.network, 'dc'):
                 raise TypeError('Hybrid SE network must expose AC and DC sides')
             has_ac = _side_has_alive_nodes(getattr(self.network, "ac", None))
@@ -618,7 +623,11 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                 rows_kind = "ac"
             else:
                 rows_kind = "dc"
-            self.multi_energy = getattr(self.network, "multi_energy", MultiEnergyContext())
+            self.multi_energy = getattr(
+                self.network,
+                "multi_energy",
+                supplied_me_ctx if supplied_me_ctx is not None else MultiEnergyContext(),
+            )
         else:
             efile_rows = _read_efile_rows(self.e_file)
             self.multi_energy = build_multi_energy_context_from_rows(
@@ -698,6 +707,14 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             self._ac_sub_estimator = None
             self._dc_sub_estimator = None
             self._delegate_estimator = None
+            max_raw_fl = 0
+            for cand_tbl_fl in (
+                getattr(self, "_source_measurement_table", None),
+                getattr(getattr(self, "measurements", None), "table", None),
+            ):
+                if cand_tbl_fl is not None and getattr(cand_tbl_fl, "idx", None) is not None and int(np.asarray(cand_tbl_fl.idx).size) > 0:
+                    max_raw_fl = max(max_raw_fl, int(np.max(cand_tbl_fl.idx)))
+            self._raw_input_max_idx = max_raw_fl
             if not hasattr(self, "dcac_converters"):
                 self.dcac_converters = ()
             self._prepared = not self._prepare_defer_finalize
@@ -763,9 +780,22 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             self._adopt_delegate(delegate, side)
             self._build_device_maps(install_views=False)
             self.meas_ppc = getattr(delegate, 'meas_ppc', self.meas_ppc)
+            self._raw_input_max_idx = max(
+                int(getattr(self, "_raw_input_max_idx", 0)),
+                int(getattr(delegate, "_raw_input_max_idx", 0)),
+                int(np.max(self._source_measurement_table.idx))
+                if (
+                    getattr(self, "_source_measurement_table", None) is not None
+                    and int(np.asarray(self._source_measurement_table.idx).size) > 0
+                )
+                else 0,
+            )
             self._prepared = True
         elif not self._fluid_only:
-            self._finalize_electric_prepare(time.perf_counter())
+            if self._try_delegate_uncoupled_single_side():
+                self._prepared = True
+            else:
+                self._finalize_electric_prepare(time.perf_counter())
         else:
             self._prepared = True
         self._defer_prepare_finalize_pending = False
@@ -849,7 +879,7 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         self._sub_measurement_summary_attrs_by_side = {}
         self._sub_measurement_global_summary_attrs = None
         self._sub_measurements_converted_by_side = {"ac": False, "dc": False}
-        self._measurements_normalized = False
+        self._measurements_normalized = bool(getattr(self.measurements, "normalized", False))
         self._sub_estimators_enabled = False
         self._delegate_estimator = None
         self._initial_observability_cache = None
@@ -914,6 +944,14 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         stage_start = time.perf_counter()
         self._adopt_delegate(delegate, side)
         self.meas_ppc = getattr(delegate, "meas_ppc", self.meas_ppc)
+        max_raw_dir = int(getattr(delegate, "_raw_input_max_idx", 0))
+        for cand_tbl_d in (
+            getattr(self, "_source_measurement_table", None),
+            getattr(getattr(self, "measurements", None), "table", None),
+        ):
+            if cand_tbl_d is not None and getattr(cand_tbl_d, "idx", None) is not None and int(np.asarray(cand_tbl_d.idx).size) > 0:
+                max_raw_dir = max(max_raw_dir, int(np.max(cand_tbl_d.idx)))
+        self._raw_input_max_idx = max_raw_dir
         self._record_profile_time("init.adopt_delegate", time.perf_counter() - stage_start)
         self._prepared = True
         self._record_profile_time("init.total", time.perf_counter() - profile_start)

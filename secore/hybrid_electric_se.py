@@ -470,6 +470,8 @@ def _build_hybrid_se_network_from_ppc(ppc: Dict) -> _SELightweightHybridNetwork:
     network.p_scale = float(base["p_scale"])
     network.i_scale = float(base["i_scale"])
     network.p_base_kW = float(base["p_base_kW"])
+    if ppc.get("multi_energy") is not None:
+        network.multi_energy = ppc["multi_energy"]
     _assign_se_converter_topology(network)
     return network
 
@@ -6366,12 +6368,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
     ) -> EstimateResult:
         if not self._prepared:
             self.prepare()
+        if not self._prepare_active_measurements and measurements is None:
+            self.finalize_prepare(prepare_active_measurements=True)
         if self.fluid_estimators and measurements is None:
             return self._estimate_multi_energy(
                 x0=x0,
                 verbose=verbose,
                 final_diagnostics=final_diagnostics,
                 observability=observability,
+                _hint_lm_damping=_hint_lm_damping,
+                _max_iter_cap=_max_iter_cap,
+                _skip_terminal_alm=_skip_terminal_alm,
+                _allow_curvature_stall_handoff=_allow_curvature_stall_handoff,
             )
         solve_profile_start = time.perf_counter() if self.profile_enabled else None
         delegate = self._delegate()
@@ -10238,6 +10246,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
     ) -> Optional[SEResult]:
         if not self._prepared:
             self.prepare()
+        if not self._prepare_active_measurements:
+            self.finalize_prepare(prepare_active_measurements=True)
         if self.fluid_estimators:
             return self._run_multi_energy(
                 result_mode=result_mode,
@@ -12631,11 +12641,53 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         return final_res, removed
 
     def print_state(self, x: np.ndarray, limit: int = 20) -> None:
+        x_arr = np.asarray(x, dtype=np.float64)
+        if getattr(self, "fluid_estimators", None) and (
+            getattr(self, "_fluid_only", False)
+            or x_arr.size == int(getattr(self, "multi_energy_state_count", -1))
+        ):
+            if not getattr(self, "_fluid_only", False) and int(getattr(self, "electric_state_count", 0)) > 0:
+                el_x = x_arr[self.electric_state_slice]
+                delegate = self._delegate()
+                if delegate is not None:
+                    delegate.print_state(el_x, limit=limit)
+                else:
+                    ac_x, dc_x, hybrid_x = self._split_state(el_x)
+                    if self._ac_sub_estimator is not None:
+                        print("Estimated AC subsystem state:")
+                        self._ac_sub_estimator.print_state(ac_x, limit=limit)
+                    if self._dc_sub_estimator is not None:
+                        print("Estimated DC subsystem state:")
+                        self._dc_sub_estimator.print_state(dc_x, limit=limit)
+                    if self.dcac_converters:
+                        print("Estimated DCAC converter states:")
+                        for k, conv in enumerate(self.dcac_converters[:limit]):
+                            base = 3 * k
+                            print(
+                                f"  {conv.name:14s} "
+                                f"P_DC={hybrid_x[base]:.9f} P_AC={hybrid_x[base + 1]:.9f} Q_AC={hybrid_x[base + 2]:.9f}"
+                            )
+            for fname, fest in self.fluid_estimators.items():
+                f_sl = getattr(self, "fluid_state_slices", {}).get(fname)
+                if f_sl is not None and f_sl.stop <= x_arr.size:
+                    fx = x_arr[f_sl]
+                    print(f"Estimated {fname} subsystem state (first {min(limit, fx.size)}/{fx.size}):")
+                    labels = getattr(fest, "state_labels", None) or []
+                    for idx_s in range(min(limit, fx.size)):
+                        lbl = labels[idx_s] if idx_s < len(labels) else f"x[{idx_s}]"
+                        print(f"  {lbl:24s} = {float(fx[idx_s]):.9f}")
+            c_sl = getattr(self, "multi_energy_coupling_state_slice", slice(0, 0))
+            if c_sl.stop > c_sl.start and c_sl.stop <= x_arr.size:
+                cx = x_arr[c_sl]
+                print(f"Estimated coupling states ({cx.size}):")
+                for idx_c in range(min(limit, cx.size)):
+                    print(f"  coupling_state[{idx_c}] = {float(cx[idx_c]):.9f}")
+            return
         delegate = self._delegate()
         if delegate is not None:
-            delegate.print_state(x, limit=limit)
+            delegate.print_state(x_arr, limit=limit)
             return
-        ac_x, dc_x, hybrid_x = self._split_state(x)
+        ac_x, dc_x, hybrid_x = self._split_state(x_arr)
         if self._ac_sub_estimator is not None:
             print("Estimated AC subsystem state:")
             self._ac_sub_estimator.print_state(ac_x, limit=limit)

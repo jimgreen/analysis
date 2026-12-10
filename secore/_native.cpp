@@ -707,6 +707,9 @@ static bool run_supernodal_selected_inverse(
                     ++re;
                 }
                 const int32_t k_seg = re - rs;
+                if (t_sid <= sid || z_blocks[t_sid].empty()) {
+                    return false;
+                }
                 const int32_t t_a = sn_starts[t_sid];
                 const int64_t ts0 = indptr[t_a];
                 const int64_t te0 = indptr[t_a + 1];
@@ -1112,6 +1115,9 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
                 for (int32_t a = 0; a < ku; ++a) {
                     const int32_t ca = cols_buf[a];
                     const double va = vals_buf[a];
+                    if (va == 0.0) {
+                        continue;
+                    }
                     if (ca < 0 || ca >= n_z) {
                         ++missing_count;
                         continue;
@@ -1130,6 +1136,10 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
                         int64_t lo = 0;
                         double cross = 0.0;
                         for (int32_t b = a + 1; b < ku; ++b) {
+                            const double vb = vals_buf[b];
+                            if (vb == 0.0) {
+                                continue;
+                            }
                             const int32_t cb = cols_buf[b];
                             int64_t hi_b = z_len;
                             while (lo < hi_b) {
@@ -1141,7 +1151,7 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
                                 }
                             }
                             if (lo < z_len && z_col_idx[lo] == cb) {
-                                cross += vals_buf[b] * z_col_val[lo];
+                                cross += vb * z_col_val[lo];
                                 ++lo;
                             } else {
                                 ++missing_count;
@@ -2852,6 +2862,9 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
                         continue;
                     }
                     const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                    if (!(std::isnan(w_up) || w_up > 0.0)) {
+                        continue;
+                    }
                     const int64_t k = he_k.ptr[idx];
                     const double u_self = x[self_col.ptr[k]];
                     const double u_other = x[other_col.ptr[idx]];
@@ -2882,6 +2895,9 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
                         continue;
                     }
                     const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                    if (!(std::isnan(w_up) || w_up > 0.0)) {
+                        continue;
+                    }
                     const int64_t k = he_k.ptr[idx];
                     const double u_self = x[self_col.ptr[k]];
                     const double u_other = x[other_col.ptr[idx]];

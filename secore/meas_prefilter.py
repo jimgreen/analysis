@@ -338,15 +338,21 @@ def check_device_bounds_violation(
         if np.any(bad_o):
             violated[np.flatnonzero(only_hi)[bad_o]] = True
 
-    # 仅下界且下界非 0 占位时检查（与 docstring 一致：abs(lo) <= 1e-12 视作未配置占位跳过）
-    only_lo = has_lo & (~has_hi) & (np.abs(lo) > 1e-12)
-    if np.any(only_lo):
-        lo_o = lo[only_lo]
-        val_o = vals[only_lo]
+    # 仅下界检查：非零下界按比例放宽；明确零下界（lo == 0 且非双向对称量测）禁止明显负值与 NaN
+    only_lo_nz = has_lo & (~has_hi) & (np.abs(lo) > 1e-12)
+    if np.any(only_lo_nz):
+        lo_o = lo[only_lo_nz]
+        val_o = vals[only_lo_nz]
         lo_eff = np.where(lo_o < 0.0, k * lo_o, lo_o / k)
         bad_o = (~np.isfinite(val_o)) | (val_o < lo_eff)
         if np.any(bad_o):
-            violated[np.flatnonzero(only_lo)[bad_o]] = True
+            violated[np.flatnonzero(only_lo_nz)[bad_o]] = True
+    only_lo_zero = has_lo & (~has_hi) & (np.abs(lo) <= 1e-12)
+    if np.any(only_lo_zero) and not symmetric_upper:
+        val_z = vals[only_lo_zero]
+        bad_z = (~np.isfinite(val_z)) | (val_z < -1e-6)
+        if np.any(bad_z):
+            violated[np.flatnonzero(only_lo_zero)[bad_z]] = True
 
     return violated
 
@@ -905,6 +911,8 @@ def apply_electric_cross_measurement_prefilter(
     # 7b. DC 端口 |P - V * I| 极端矛盾预检（仅针对含直流端口的网络）
     pvi_rel = _opt_finite_limit(params, "prefilter_dc_pvi_rel_tol")
     pvi_abs = _opt_finite_limit(params, "prefilter_dc_pvi_abs_tol")
+    v_min_pu = _opt_finite_limit(params, "prefilter_voltage_min_pu")
+    v_max_pu = _opt_finite_limit(params, "prefilter_voltage_max_pu")
     if side != "ac" and pvi_rel is not None and pvi_abs is not None and pvi_rel > 0.0 and pvi_abs > 0.0:
         # (device_type_code, P_code, V_codes, I_code) —— 覆盖直流支路、零阻支路、断路器、DCDC、电源、负荷与 VSC 直流端
         dc_port_specs = (
@@ -1278,15 +1286,90 @@ def prefilter_multi_energy_coupling_measurements(
         d_rows = _valid_real_rows(getattr(plan, "dependent_measurement_rows", ()) or ())
         if not c_rows or not d_rows:
             continue
-        # 跳过非简单单标量比例耦合（热网定功率温差耦合、以及直耦氢/气/汽转电计划其 t1_scale=t2_scale=1.0 依赖热值/焓差函数）
-        if (
+        is_direct = (
             bool(getattr(plan, "electric_heat", False))
             or bool(getattr(plan, "gas_heat", False))
             or bool(getattr(plan, "hydrogen_electric", False))
             or bool(getattr(plan, "gas_electric", False))
             or bool(getattr(plan, "steam_electric", False))
             or bool(getattr(plan, "water_electric", False))
-        ):
+        )
+        if is_direct:
+            # 6 类直控耦合：仅当 plan 携带真实物理 coupling 参数时按真实换算方程校验一致性；
+            # 若缺少物理系数（如极简桩对象）则安全跳过，杜绝错量纲比值误杀健康表
+            cpl_obj = getattr(plan, "coupling", None)
+            if cpl_obj is None:
+                continue
+            p_scale = float(getattr(plan, "power_scale", 0.0) or 0.0)
+            ctrl_type = str(getattr(cpl_obj, "control_type", "") or "").upper()
+            zc_vals = z_vec[c_rows]
+            zd_vals = z_vec[d_rows]
+            zc_med = float(np.median(zc_vals))
+            zd_med = float(np.median(zd_vals))
+            d_exp_from_c: Optional[float] = None
+            sp_c = getattr(plan, "controlled_setpoint", None)
+            has_sp_c = sp_c is not None and np.isfinite(float(sp_c)) and abs(float(sp_c)) > 1.0e-6
+            d_exp_from_sp: Optional[float] = None
+            if bool(getattr(plan, "hydrogen_electric", False)) or bool(getattr(plan, "gas_electric", False)) or bool(getattr(plan, "water_electric", False)):
+                if bool(getattr(plan, "hydrogen_electric", False)):
+                    coeff_d = getattr(cpl_obj, "hydrogen_electric_coeff", None)
+                    dir_d = str(getattr(cpl_obj, "hydrogen_electric_direction", "") or "").upper()
+                    e2f_tag = "E2H"
+                elif bool(getattr(plan, "gas_electric", False)):
+                    coeff_d = getattr(cpl_obj, "gas_electric_coeff", None)
+                    dir_d = str(getattr(cpl_obj, "gas_electric_direction", "") or "").upper()
+                    e2f_tag = "E2G"
+                else:
+                    coeff_d = getattr(cpl_obj, "water_electric_coeff", None)
+                    dir_d = str(getattr(cpl_obj, "water_electric_direction", "") or "").upper()
+                    e2f_tag = "E2W"
+                if coeff_d is None or float(coeff_d) <= 0.0 or p_scale <= 0.0:
+                    continue
+                c_val_f = float(coeff_d)
+                if ctrl_type == "P":
+                    conv_gain = (p_scale * c_val_f) if dir_d == e2f_tag else (p_scale / c_val_f)
+                elif ctrl_type == "FLOW":
+                    conv_gain = (1.0 / (c_val_f * p_scale)) if dir_d == e2f_tag else (c_val_f / p_scale)
+                else:
+                    continue
+                d_exp_from_c = abs(zc_med) * conv_gain
+                if has_sp_c:
+                    d_exp_from_sp = abs(float(sp_c)) * conv_gain
+            elif bool(getattr(plan, "steam_electric", False)):
+                coeff_s = getattr(cpl_obj, "steam_electric_coeff", None)
+                dir_s = str(getattr(cpl_obj, "steam_electric_direction", "") or "").upper()
+                if coeff_s is None or float(coeff_s) <= 0.0 or p_scale <= 0.0:
+                    continue
+                # 采用典型汽-凝结水比焓差或 plan 设定值参考（仅做大倍率极端冲突初筛）
+                dh_kw_ref = max(2500.0 - float(getattr(plan, "condensate_enthalpy", 419.0) or 419.0), 500.0) / 3.6
+                c_val_s = float(coeff_s)
+                if ctrl_type == "P":
+                    conv_gain = (p_scale * c_val_s / dh_kw_ref) if dir_s == "E2S" else (p_scale / (dh_kw_ref * c_val_s))
+                elif ctrl_type == "FLOW":
+                    conv_gain = (dh_kw_ref / (c_val_s * p_scale)) if dir_s == "E2S" else (dh_kw_ref * c_val_s / p_scale)
+                else:
+                    continue
+                d_exp_from_c = abs(zc_med) * conv_gain
+                if has_sp_c:
+                    d_exp_from_sp = abs(float(sp_c)) * conv_gain
+            else:
+                # electric_heat / gas_heat 依赖实时热网流量与回温，前置仅拦截极端符号/明显越界异常
+                continue
+            if d_exp_from_c is None or not np.isfinite(d_exp_from_c):
+                continue
+            d_meas_abs = abs(zd_med)
+            v_hi = max(d_exp_from_c, d_meas_abs)
+            v_lo = min(d_exp_from_c, d_meas_abs)
+            # 对直控物理换算采用更宽松的 1.5x 安全缓冲避免热焓/工况漂移误杀
+            eff_dir_thr = max(float(ratio_thr), 4.0) * (1.5 if bool(getattr(plan, "steam_electric", False)) else 1.0)
+            if v_hi <= 1.0e-2 or v_lo <= 1.0e-4 or (v_hi / v_lo) <= eff_dir_thr:
+                continue
+            if d_exp_from_sp is not None and np.isfinite(d_exp_from_sp) and d_exp_from_sp > 1.0e-4:
+                err_c = abs(d_exp_from_c - d_exp_from_sp)
+                err_d = abs(d_meas_abs - d_exp_from_sp)
+                target_rows_d = c_rows if err_c >= err_d else d_rows
+                for r_bad in target_rows_d:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
             continue
         s1 = abs(float(getattr(plan, "t1_scale", 0.0) or 0.0))
         s2 = abs(float(getattr(plan, "t2_scale", 0.0) or 0.0))

@@ -186,9 +186,8 @@ def _check_device_range(
     )
 
 
-def _node_voltage(network, side: str, node_idx) -> float:
-    grid = network.ac if side == "ac" else network.dc
-    node = getattr(grid, "node_dict", {}).get(int(node_idx))
+def _node_voltage(network, side: str, node_idx, node_map=None) -> float:
+    node = _terminal_node(network, side, node_idx, node_map=node_map)
     return _physical_voltage(network, node)
 
 
@@ -206,17 +205,29 @@ def _physical_voltage(network, node) -> float:
     )
 
 
-def _physical_current(network, value: float, node=None) -> float:
+def _physical_current(network, value: float, node=None, *, ac: bool = False) -> float:
+    i_scale = _as_float(getattr(network, "i_scale", 1.0), 1.0)
     if node is not None:
         vbase = _as_float(getattr(node, "vbase", 0.0))
         if vbase > 0.0:
-            return _as_float(value) * _as_float(getattr(network, "p_base_kW", getattr(network, "p_base", 1.0)), 1.0) / vbase
-    return _as_float(value) * _as_float(getattr(network, "i_scale", 1.0), 1.0)
+            p_base_kw = _as_float(getattr(network, "p_base_kW", getattr(network, "p_base", 1.0)), 1.0)
+            phase_factor = 1000.0 * math.sqrt(3.0) if ac else 1000.0
+            return _as_float(value) * (p_base_kw / (phase_factor * vbase)) * i_scale
+    return _as_float(value) * i_scale
 
 
-def _terminal_node(network, side: str, node_idx):
+def _terminal_node(network, side: str, node_idx, node_map=None):
+    key = int(node_idx)
+    if node_map is not None:
+        hit = node_map.get(key)
+        if hit is not None:
+            return hit
     grid = network.ac if side == "ac" else network.dc
-    return getattr(grid, "node_dict", {}).get(int(node_idx))
+    return getattr(grid, "node_dict", {}).get(key)
+
+
+def _is_device_in_service(device) -> bool:
+    return int(getattr(device, "run_stat", 1) or 0) == 1 and bool(getattr(device, "is_alive", True))
 
 
 def _active_load_power(result) -> float:
@@ -235,39 +246,62 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
     if not constraints:
         return risks
     network = result.network
+    # 轻量化网络对象未填充 network.*.node_dict，统一从潮流结果节点列表构建查表映射
+    ac_nodes_map = {
+        int(getattr(node, "idx", -1)): node
+        for node in getattr(result.ac_network, "nodes", [])
+    }
+    dc_nodes_map = {
+        int(getattr(node, "idx", -1)): node
+        for node in getattr(result.dc_network, "nodes", [])
+    }
 
     if constraints.get("ACNode"):
         for node in getattr(result.ac_network, "nodes", []):
+            if not _is_device_in_service(node):
+                continue
             _check_device_range(risks, constraints, "ACNode", node, "v", _physical_voltage(network, node), source)
     if constraints.get("DCNode"):
         for node in getattr(result.dc_network, "nodes", []):
+            if not _is_device_in_service(node):
+                continue
             _check_device_range(risks, constraints, "DCNode", node, "v", _physical_voltage(network, node), source)
 
     if constraints.get("ACUnit"):
         for gen in getattr(result.ac_network, "generators", []):
+            if not _is_device_in_service(gen):
+                continue
             _check_device_range(risks, constraints, "ACUnit", gen, "p", _physical_power(network, getattr(gen, "p", 0.0)), source)
-            _check_device_range(risks, constraints, "ACUnit", gen, "v", _node_voltage(network, "ac", gen.node), source)
+            _check_device_range(risks, constraints, "ACUnit", gen, "v", _node_voltage(network, "ac", gen.node, ac_nodes_map), source)
     if constraints.get("DCUnit"):
         for gen in getattr(result.dc_network, "generators", []):
+            if not _is_device_in_service(gen):
+                continue
             _check_device_range(risks, constraints, "DCUnit", gen, "p", _physical_power(network, getattr(gen, "p", 0.0)), source)
-            _check_device_range(risks, constraints, "DCUnit", gen, "v", _node_voltage(network, "dc", gen.node), source)
+            _check_device_range(risks, constraints, "DCUnit", gen, "v", _node_voltage(network, "dc", gen.node, dc_nodes_map), source)
 
     if constraints.get("ACLoad"):
         for load in getattr(result.ac_network, "loads", []):
+            if not _is_device_in_service(load):
+                continue
             _check_device_range(risks, constraints, "ACLoad", load, "p", abs(_physical_power(network, getattr(load, "p", 0.0))), source)
-            _check_device_range(risks, constraints, "ACLoad", load, "v", _node_voltage(network, "ac", load.node), source)
+            _check_device_range(risks, constraints, "ACLoad", load, "v", _node_voltage(network, "ac", load.node, ac_nodes_map), source)
     if constraints.get("DCLoad"):
         for load in getattr(result.dc_network, "loads", []):
+            if not _is_device_in_service(load):
+                continue
             _check_device_range(risks, constraints, "DCLoad", load, "p", abs(_physical_power(network, getattr(load, "p", 0.0))), source)
-            _check_device_range(risks, constraints, "DCLoad", load, "v", _node_voltage(network, "dc", load.node), source)
+            _check_device_range(risks, constraints, "DCLoad", load, "v", _node_voltage(network, "dc", load.node, dc_nodes_map), source)
 
     if constraints.get("ACBranch"):
         for branch in getattr(result.ac_network, "branches", []):
-            i_node = _terminal_node(network, "ac", branch.i_node)
-            j_node = _terminal_node(network, "ac", branch.j_node)
+            if not _is_device_in_service(branch):
+                continue
+            i_node = _terminal_node(network, "ac", branch.i_node, ac_nodes_map)
+            j_node = _terminal_node(network, "ac", branch.j_node, ac_nodes_map)
             current = max(
-                abs(_physical_current(network, getattr(branch, "i_c", 0.0), i_node)),
-                abs(_physical_current(network, getattr(branch, "j_c", 0.0), j_node)),
+                abs(_physical_current(network, getattr(branch, "i_c", 0.0), i_node, ac=True)),
+                abs(_physical_current(network, getattr(branch, "j_c", 0.0), j_node, ac=True)),
             )
             power = max(
                 _physical_power(network, math.hypot(_as_float(getattr(branch, "i_p", 0.0)), _as_float(getattr(branch, "i_q", 0.0)))),
@@ -275,43 +309,71 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
             )
             _check_device_range(risks, constraints, "ACBranch", branch, "i", current, source)
             _check_device_range(risks, constraints, "ACBranch", branch, "p", power, source)
+    if constraints.get("ACTransformer"):
+        for tr in getattr(result.ac_network, "transformers", []):
+            if not _is_device_in_service(tr):
+                continue
+            i_node = _terminal_node(network, "ac", tr.i_node, ac_nodes_map)
+            j_node = _terminal_node(network, "ac", tr.j_node, ac_nodes_map)
+            current = max(
+                abs(_physical_current(network, getattr(tr, "i_c", 0.0), i_node, ac=True)),
+                abs(_physical_current(network, getattr(tr, "j_c", 0.0), j_node, ac=True)),
+            )
+            power = max(
+                _physical_power(network, math.hypot(_as_float(getattr(tr, "i_p", 0.0)), _as_float(getattr(tr, "i_q", 0.0)))),
+                _physical_power(network, math.hypot(_as_float(getattr(tr, "j_p", 0.0)), _as_float(getattr(tr, "j_q", 0.0)))),
+            )
+            _check_device_range(risks, constraints, "ACTransformer", tr, "i", current, source)
+            _check_device_range(risks, constraints, "ACTransformer", tr, "p", power, source)
     if constraints.get("DCBranch"):
         for branch in getattr(result.dc_network, "branches", []):
-            i_node = _terminal_node(network, "dc", branch.i_node)
-            current = abs(_physical_current(network, getattr(branch, "current", 0.0), i_node))
+            if not _is_device_in_service(branch):
+                continue
+            i_node = _terminal_node(network, "dc", branch.i_node, dc_nodes_map)
+            current = abs(_physical_current(network, getattr(branch, "current", 0.0), i_node, ac=False))
             power = max(abs(_physical_power(network, getattr(branch, "i_p", 0.0))), abs(_physical_power(network, getattr(branch, "j_p", 0.0))))
             _check_device_range(risks, constraints, "DCBranch", branch, "i", current, source)
             _check_device_range(risks, constraints, "DCBranch", branch, "p", power, source)
 
     if constraints.get("ACBreaker"):
         for brk in getattr(result.ac_network, "breakers", []):
-            _check_device_range(risks, constraints, "ACBreaker", brk, "i", abs(_physical_current(network, getattr(brk, "current", 0.0), _terminal_node(network, "ac", brk.i_node))), source)
-            voltage = max(_node_voltage(network, "ac", brk.i_node), _node_voltage(network, "ac", brk.j_node))
+            if not _is_device_in_service(brk):
+                continue
+            _check_device_range(risks, constraints, "ACBreaker", brk, "i", abs(_physical_current(network, getattr(brk, "current", 0.0), _terminal_node(network, "ac", brk.i_node, ac_nodes_map), ac=True)), source)
+            voltage = max(_node_voltage(network, "ac", brk.i_node, ac_nodes_map), _node_voltage(network, "ac", brk.j_node, ac_nodes_map))
             _check_device_range(risks, constraints, "ACBreaker", brk, "v", voltage, source)
     if constraints.get("DCBreaker"):
         for brk in getattr(result.dc_network, "breakers", []):
-            _check_device_range(risks, constraints, "DCBreaker", brk, "i", abs(_physical_current(network, getattr(brk, "current", 0.0), _terminal_node(network, "dc", brk.i_node))), source)
-            voltage = max(_node_voltage(network, "dc", brk.i_node), _node_voltage(network, "dc", brk.j_node))
+            if not _is_device_in_service(brk):
+                continue
+            _check_device_range(risks, constraints, "DCBreaker", brk, "i", abs(_physical_current(network, getattr(brk, "current", 0.0), _terminal_node(network, "dc", brk.i_node, dc_nodes_map), ac=False)), source)
+            voltage = max(_node_voltage(network, "dc", brk.i_node, dc_nodes_map), _node_voltage(network, "dc", brk.j_node, dc_nodes_map))
             _check_device_range(risks, constraints, "DCBreaker", brk, "v", voltage, source)
 
     if constraints.get("DCDCConver"):
         for conv in getattr(result.dc_network, "dcdc_converters", []):
-            _check_device_range(risks, constraints, "DCDCConver", conv, "i_c", _physical_current(network, getattr(conv, "i_c", 0.0), _terminal_node(network, "dc", conv.i_node)), source)
-            _check_device_range(risks, constraints, "DCDCConver", conv, "j_c", _physical_current(network, getattr(conv, "j_c", 0.0), _terminal_node(network, "dc", conv.j_node)), source)
-            _check_device_range(risks, constraints, "DCDCConver", conv, "i_v", _node_voltage(network, "dc", conv.i_node), source)
-            _check_device_range(risks, constraints, "DCDCConver", conv, "j_v", _node_voltage(network, "dc", conv.j_node), source)
+            if not _is_device_in_service(conv):
+                continue
+            _check_device_range(risks, constraints, "DCDCConver", conv, "i_c", abs(_physical_current(network, getattr(conv, "i_c", 0.0), _terminal_node(network, "dc", conv.i_node, dc_nodes_map), ac=False)), source)
+            _check_device_range(risks, constraints, "DCDCConver", conv, "j_c", abs(_physical_current(network, getattr(conv, "j_c", 0.0), _terminal_node(network, "dc", conv.j_node, dc_nodes_map), ac=False)), source)
+            _check_device_range(risks, constraints, "DCDCConver", conv, "i_v", _node_voltage(network, "dc", conv.i_node, dc_nodes_map), source)
+            _check_device_range(risks, constraints, "DCDCConver", conv, "j_v", _node_voltage(network, "dc", conv.j_node, dc_nodes_map), source)
     if constraints.get("DCACConver"):
         for conv in getattr(network, "dcac_converters", []):
-            _check_device_range(risks, constraints, "DCACConver", conv, "i_c", _physical_current(network, getattr(conv, "dc_i", 0.0), _terminal_node(network, "dc", conv.dc_node)), source)
-            _check_device_range(risks, constraints, "DCACConver", conv, "j_c", _physical_current(network, getattr(conv, "ac_i", 0.0), _terminal_node(network, "ac", conv.ac_node)), source)
-            _check_device_range(risks, constraints, "DCACConver", conv, "i_v", _node_voltage(network, "dc", conv.dc_node), source)
-            _check_device_range(risks, constraints, "DCACConver", conv, "j_v", _node_voltage(network, "ac", conv.ac_node), source)
+            if not _is_device_in_service(conv):
+                continue
+            _check_device_range(risks, constraints, "DCACConver", conv, "i_c", abs(_physical_current(network, getattr(conv, "dc_i", 0.0), _terminal_node(network, "dc", conv.dc_node, dc_nodes_map), ac=False)), source)
+            _check_device_range(risks, constraints, "DCACConver", conv, "j_c", abs(_physical_current(network, getattr(conv, "ac_i", 0.0), _terminal_node(network, "ac", conv.ac_node, ac_nodes_map), ac=True)), source)
+            _check_device_range(risks, constraints, "DCACConver", conv, "i_v", _node_voltage(network, "dc", conv.dc_node, dc_nodes_map), source)
+            _check_device_range(risks, constraints, "DCACConver", conv, "j_v", _node_voltage(network, "ac", conv.ac_node, ac_nodes_map), source)
     if constraints.get("ACACConver"):
         for conv in getattr(network, "acac_converters", []):
-            _check_device_range(risks, constraints, "ACACConver", conv, "i_c", _physical_current(network, getattr(conv, "i_i", 0.0), _terminal_node(network, "ac", conv.i_node)), source)
-            _check_device_range(risks, constraints, "ACACConver", conv, "j_c", _physical_current(network, getattr(conv, "j_i", 0.0), _terminal_node(network, "ac", conv.j_node)), source)
-            _check_device_range(risks, constraints, "ACACConver", conv, "i_v", _node_voltage(network, "ac", conv.i_node), source)
-            _check_device_range(risks, constraints, "ACACConver", conv, "j_v", _node_voltage(network, "ac", conv.j_node), source)
+            if not _is_device_in_service(conv):
+                continue
+            _check_device_range(risks, constraints, "ACACConver", conv, "i_c", abs(_physical_current(network, getattr(conv, "i_i", 0.0), _terminal_node(network, "ac", conv.i_node, ac_nodes_map), ac=True)), source)
+            _check_device_range(risks, constraints, "ACACConver", conv, "j_c", abs(_physical_current(network, getattr(conv, "j_i", 0.0), _terminal_node(network, "ac", conv.j_node, ac_nodes_map), ac=True)), source)
+            _check_device_range(risks, constraints, "ACACConver", conv, "i_v", _node_voltage(network, "ac", conv.i_node, ac_nodes_map), source)
+            _check_device_range(risks, constraints, "ACACConver", conv, "j_v", _node_voltage(network, "ac", conv.j_node, ac_nodes_map), source)
 
     return risks
 
@@ -449,7 +511,14 @@ def append_calc_info(
             block = EBook(info_path).data.get("ca_calc_info")
             if block is not None and block.header_list == header:
                 rows.extend(block.data)
-        except Exception:
+        except Exception as exc:
+            import warnings as _warnings
+            bak_path = info_path.with_suffix(info_path.suffix + ".bak")
+            try:
+                bak_path.write_bytes(info_path.read_bytes())
+            except Exception:
+                pass
+            _warnings.warn(f"读取历史 ca_calc_info 失败，已备份至 {bak_path}: {exc}", RuntimeWarning, stacklevel=2)
             rows = []
     rows.append(
         {
@@ -482,7 +551,9 @@ def run_hybrid_ca(
 
     try:
         lf_params = load_lf_parameters()
-    except Exception:
+    except Exception as exc:
+        import warnings as _warnings
+        _warnings.warn(f"加载潮流参数失败，回退默认参数: {exc}", RuntimeWarning, stacklevel=2)
         lf_params = None
 
     model_path = Path(model_file)
@@ -541,29 +612,72 @@ def run_hybrid_ca(
                         f"loss={_fmt(load_loss)};base_load={_fmt(base_load)}",
                     )
         else:
-            with tempfile.TemporaryDirectory(prefix="hybrid_ca_") as tmp_dir:
-                tmp_path = Path(tmp_dir)
-                for table, source_table, idx, display_name in _contingency_rows(model_file):
-                    n1_scan_count += 1
-                    source = f"N-1:{source_table}.{display_name}"
-                    outage_file = tmp_path / f"{table}_{idx}.e"
-                    _write_outage_case(model_file, outage_file, table, idx)
-                    result, error = _run_case(outage_file, parameters=lf_params)
-                    if error is not None or result is None or not result.converged:
-                        detail = str(error) if error is not None else "hybrid_power_flow_not_converged"
-                        _add_risk(n1_risks, source, "HybridPowerFlow", "潮流发散", 1, detail.replace(" ", "_"))
+            # 非 E 文件（如 MATPOWER .m/.mat）直接在内存 PPC 字典副本上按支路/发电机/负荷逐一停运扫描，避免误调 EBook 崩溃
+            from copy import deepcopy as _deepcopy
+            base_ppc = getattr(base_result.network, "ppc", None)
+            if isinstance(base_ppc, dict) and isinstance(base_ppc.get("ac"), dict):
+                ac_ppc = base_ppc["ac"]
+                for key_arr, col_key, src_tbl in (
+                    ("branch", "status", "ACBranch"),
+                    ("gen", "status", "ACUnit"),
+                ):
+                    arr = ac_ppc.get(key_arr)
+                    cols_map = ac_ppc.get(f"{key_arr}_cols", {})
+                    st_c = cols_map.get(col_key)
+                    if arr is None or st_c is None or arr.ndim != 2:
                         continue
-                    n1_risks.extend(collect_limit_risks(result, constraints, source))
-                    load_loss = max(0.0, base_load - _active_load_power(result))
-                    if load_loss > 1e-6:
-                        _add_risk(
-                            n1_risks,
-                            source,
-                            "Load",
-                            "负荷损失",
-                            load_loss,
-                            f"loss={_fmt(load_loss)};base_load={_fmt(base_load)}",
-                        )
+                    for r_i in range(int(arr.shape[0])):
+                        if float(arr[r_i, st_c]) <= 0.0:
+                            continue
+                        n1_scan_count += 1
+                        source = f"N-1:{src_tbl}.{src_tbl}_{r_i + 1}"
+                        trial_ppc = _deepcopy(base_ppc)
+                        trial_ppc["ac"][key_arr][r_i, st_c] = 0.0
+                        try:
+                            calc_n1 = HybridPowerFlowCalc(trial_ppc, parameters=lf_params, verbose=False, result_mode="full")
+                            calc_n1.run()
+                            result, error = calc_n1.lf_result, None
+                        except Exception as exc:
+                            result, error = None, exc
+                        if error is not None or result is None or not result.converged:
+                            detail = str(error) if error is not None else "hybrid_power_flow_not_converged"
+                            _add_risk(n1_risks, source, "HybridPowerFlow", "潮流发散", 1, detail.replace(" ", "_"))
+                            continue
+                        n1_risks.extend(collect_limit_risks(result, constraints, source))
+                        load_loss = max(0.0, base_load - _active_load_power(result))
+                        if load_loss > 1e-6:
+                            _add_risk(
+                                n1_risks,
+                                source,
+                                "Load",
+                                "负荷损失",
+                                load_loss,
+                                f"loss={_fmt(load_loss)};base_load={_fmt(base_load)}",
+                            )
+            else:
+                with tempfile.TemporaryDirectory(prefix="hybrid_ca_") as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    for table, source_table, idx, display_name in _contingency_rows(model_file):
+                        n1_scan_count += 1
+                        source = f"N-1:{source_table}.{display_name}"
+                        outage_file = tmp_path / f"{table}_{idx}.e"
+                        _write_outage_case(model_file, outage_file, table, idx)
+                        result, error = _run_case(outage_file, parameters=lf_params)
+                        if error is not None or result is None or not result.converged:
+                            detail = str(error) if error is not None else "hybrid_power_flow_not_converged"
+                            _add_risk(n1_risks, source, "HybridPowerFlow", "潮流发散", 1, detail.replace(" ", "_"))
+                            continue
+                        n1_risks.extend(collect_limit_risks(result, constraints, source))
+                        load_loss = max(0.0, base_load - _active_load_power(result))
+                        if load_loss > 1e-6:
+                            _add_risk(
+                                n1_risks,
+                                source,
+                                "Load",
+                                "负荷损失",
+                                load_loss,
+                                f"loss={_fmt(load_loss)};base_load={_fmt(base_load)}",
+                            )
 
     write_risk_result(n0_risks, n0_result_file)
     write_risk_result(n1_risks, n1_result_file)

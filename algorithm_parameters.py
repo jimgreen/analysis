@@ -57,8 +57,9 @@ def resolve_bad_data_limits(
     else:
         eff_total = default_total
 
-    if max_remove_per_round is not None and int(max_remove_per_round) > 0:
-        eff_per_round = int(max_remove_per_round)
+    if max_remove_per_round is not None:
+        raw_round = int(max_remove_per_round)
+        eff_per_round = raw_round if raw_round > 0 else default_per_round
     elif param_max_remove_per_round is not None and int(param_max_remove_per_round) > 0:
         eff_per_round = int(param_max_remove_per_round)
     else:
@@ -67,6 +68,15 @@ def resolve_bad_data_limits(
     if eff_total <= 0:
         return 0, 0
     return eff_total, min(eff_per_round, eff_total)
+
+
+def _has_explicit_cap(override: Optional[int], param_val: Optional[int], *, allow_zero: bool) -> bool:
+    """只要调用方显式传入覆盖值，即以调用方语义为准（负值表示恢复自动弹性），屏蔽参数文件值。"""
+    if override is not None:
+        return int(override) >= 0 if allow_zero else int(override) > 0
+    if param_val is not None:
+        return int(param_val) >= 0 if allow_zero else int(param_val) > 0
+    return False
 
 
 def resolve_auto_extreme_bad_data_caps(
@@ -91,12 +101,8 @@ def resolve_auto_extreme_bad_data_caps(
     if base_total <= 0:
         return 0, 0
     n_meas = max(0, int(measurement_count))
-    explicit_total = (max_remove is not None and int(max_remove) >= 0) or (
-        param_max_remove is not None and int(param_max_remove) >= 0
-    )
-    explicit_round = (max_remove_per_round is not None and int(max_remove_per_round) > 0) or (
-        param_max_remove_per_round is not None and int(param_max_remove_per_round) > 0
-    )
+    explicit_total = _has_explicit_cap(max_remove, param_max_remove, allow_zero=True)
+    explicit_round = _has_explicit_cap(max_remove_per_round, param_max_remove_per_round, allow_zero=False)
     ext_total = base_total if explicit_total else max(base_total, min(400, int(n_meas * 0.035)))
     ext_round = base_round if explicit_round else max(base_round, min(40, int(n_meas * 0.004)))
     return ext_total, min(ext_round, ext_total)
@@ -125,12 +131,8 @@ def resolve_adaptive_bad_data_caps(
     if base_total <= 0:
         return 0, 0
     n_meas = max(0, int(measurement_count))
-    explicit_total = (max_remove is not None and int(max_remove) >= 0) or (
-        param_max_remove is not None and int(param_max_remove) >= 0
-    )
-    explicit_round = (max_remove_per_round is not None and int(max_remove_per_round) > 0) or (
-        param_max_remove_per_round is not None and int(param_max_remove_per_round) > 0
-    )
+    explicit_total = _has_explicit_cap(max_remove, param_max_remove, allow_zero=True)
+    explicit_round = _has_explicit_cap(max_remove_per_round, param_max_remove_per_round, allow_zero=False)
     if explicit_total:
         adapt_total = base_total
     elif n_meas <= 4000:
@@ -168,12 +170,8 @@ def resolve_severe_bad_data_burst_caps(
     if adapt_total <= 0:
         return 0, 0
     n_meas = max(0, int(measurement_count))
-    explicit_total = (max_remove is not None and int(max_remove) >= 0) or (
-        param_max_remove is not None and int(param_max_remove) >= 0
-    )
-    explicit_round = (max_remove_per_round is not None and int(max_remove_per_round) > 0) or (
-        param_max_remove_per_round is not None and int(param_max_remove_per_round) > 0
-    )
+    explicit_total = _has_explicit_cap(max_remove, param_max_remove, allow_zero=True)
+    explicit_round = _has_explicit_cap(max_remove_per_round, param_max_remove_per_round, allow_zero=False)
     burst_total = adapt_total if explicit_total else max(adapt_total, min(60000, max(4, int(math.ceil(n_meas * 0.24)))))
     burst_round = adapt_round if explicit_round else max(adapt_round, min(8192, max(8, int(math.ceil(n_meas * 0.05)))))
     return burst_total, min(burst_round, burst_total)
@@ -476,22 +474,18 @@ def load_lf_parameters(path: Optional[Path] = None) -> PowerFlowParameters:
 def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters:
     parameter_file = resolve_project_file(path) if path is not None else DEFAULT_SE_PARAMETER_FILE
     values = _load_key_value_block(parameter_file, "StateEstimationParameter")
-    raw_max_remove = values.get("max_remove")
-    parsed_max_remove = (
-        int(raw_max_remove)
-        if (raw_max_remove is not None and str(raw_max_remove).strip() != "" and int(raw_max_remove) >= 0)
-        else None
-    )
-    raw_max_remove_per_round = values.get("max_remove_per_round")
-    parsed_max_remove_per_round = (
-        int(raw_max_remove_per_round)
-        if (
-            raw_max_remove_per_round is not None
-            and str(raw_max_remove_per_round).strip() != ""
-            and int(raw_max_remove_per_round) > 0
-        )
-        else None
-    )
+    def _parse_opt_int(key: str, *, min_valid: int) -> Optional[int]:
+        raw = values.get(key)
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text or text.lower() in {"none", "null", "off", "-"}:
+            return None
+        val = int(text)
+        return val if val >= min_valid else None
+
+    parsed_max_remove = _parse_opt_int("max_remove", min_valid=0)
+    parsed_max_remove_per_round = _parse_opt_int("max_remove_per_round", min_valid=1)
     def _parse_opt_float(key: str, default: Optional[float]) -> Optional[float]:
         raw = values.get(key)
         if raw is None:
@@ -565,6 +559,14 @@ def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters
             "prefilter_heat_min", None if heat_max is None else -abs(heat_max)
         ),
         prefilter_heat_max=heat_max,
+        enable_cross_measurement_prefilter=_to_bool(
+            values.get("enable_cross_measurement_prefilter", "true")
+        ),
+        prefilter_voltage_conflict_pu=_parse_opt_float("prefilter_voltage_conflict_pu", 0.20),
+        prefilter_dc_pvi_rel_tol=_parse_opt_float("prefilter_dc_pvi_rel_tol", 0.25),
+        prefilter_dc_pvi_abs_tol=_parse_opt_float("prefilter_dc_pvi_abs_tol", 0.05),
+        prefilter_heat_ts_tr_margin=_parse_opt_float("prefilter_heat_ts_tr_margin", 2.0),
+        prefilter_coupling_conflict_ratio=_parse_opt_float("prefilter_coupling_conflict_ratio", 3.0),
         zero_impedance_threshold=float(
             values.get("zero_impedance_threshold", str(DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
         ),

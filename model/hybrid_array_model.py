@@ -182,7 +182,7 @@ def sanitize_dcac_voltage_setpoints(ppc: Dict) -> list[dict]:
         ),
     )
     for side, field, mask in controls:
-        _, items = sanitize_fixed_setpoints(
+        dcac[:, DCAC_COLS[field]], items = sanitize_fixed_setpoints(
             dcac[:, DCAC_COLS[field]],
             mask,
             device_type="DCACConverter",

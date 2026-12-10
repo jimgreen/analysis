@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 
 @dataclass(frozen=True)
@@ -100,23 +101,21 @@ def simulate_primary_frequency_response(
 
     diesel_units, storage_units = _normalize_units(diesel, storage, diesels, storages)
     _validate_inputs(system, diesel_units, storage_units, disturbance, duration_s, dt_s)
-    steps = int(round(duration_s / dt_s))
+    steps = 0 if duration_s <= 0.0 else max(1, int(math.ceil(duration_s / dt_s - 1.0e-12)))
     n_points = steps + 1
     f_nom = system.f_nom_hz
     f_hz = f_nom
     damping = system.damping_mw_per_hz
-    dfdt_scale = f_nom / (2.0 * system.inertia_s * system.s_base_mw)
+    m_sys = 2.0 * system.inertia_s * system.s_base_mw / f_nom
     dist_start = disturbance.start_s
     dist_end = disturbance.end_s
     dist_deficit = disturbance.deficit_mw
-    dt_h = dt_s / 3600.0
 
     n_diesel = len(diesel_units)
     n_storage = len(storage_units)
     diesel_powers = [0.0] * n_diesel
     storage_powers = [0.0] * n_storage
     storage_socs = [unit.initial_soc for unit in storage_units]
-    previous_dfdt = 0.0
     diesel_names = _unit_names(diesel_units, "diesel")
     storage_names = _unit_names(storage_units, "bess")
 
@@ -131,39 +130,6 @@ def simulate_primary_frequency_response(
     storage_units_power_mw: list[list[float]] = [[0.0] * n_points for _ in range(n_storage)]
     storage_units_soc: list[list[float]] = [[0.0] * n_points for _ in range(n_storage)]
 
-    # Pre-extract per-unit constants and output buffers to avoid attribute lookups and helper calls in the hot loop.
-    diesel_specs = [
-        (
-            u_idx,
-            unit.reserve_mw,
-            unit.droop_mw_per_hz,
-            dt_s / unit.time_constant_s,
-            unit.ramp_mw_per_s * dt_s,
-            unit.deadband_hz,
-            diesel_units_power_mw[u_idx],
-        )
-        for u_idx, unit in enumerate(diesel_units)
-    ]
-    storage_specs = [
-        (
-            u_idx,
-            unit.discharge_limit_mw,
-            -unit.charge_limit_mw,
-            unit.droop_mw_per_hz,
-            unit.inertia_mw_s_per_hz,
-            1.0 if dt_s >= unit.response_time_s else dt_s / unit.response_time_s,
-            unit.energy_mwh,
-            unit.energy_mwh / dt_h,
-            dt_h / unit.energy_mwh,
-            unit.min_soc,
-            unit.max_soc,
-            unit.deadband_hz,
-            storage_units_power_mw[u_idx],
-            storage_units_soc[u_idx],
-        )
-        for u_idx, unit in enumerate(storage_units)
-    ]
-
     total_storage_energy = sum(unit.energy_mwh for unit in storage_units)
     inv_total_storage_energy = (1.0 / total_storage_energy) if total_storage_energy > 0.0 else 0.0
 
@@ -175,15 +141,16 @@ def simulate_primary_frequency_response(
         else 0.0
     )
 
+    t_s = 0.0
     for idx in range(n_points):
-        t_s = round(idx * dt_s, 12)
-        if t_s < dist_start or (dist_end is not None and t_s >= dist_end):
+        t_rec = round(t_s, 12)
+        if t_rec < dist_start or (dist_end is not None and t_rec >= dist_end):
             deficit = 0.0
         else:
             deficit = dist_deficit
 
         delta_f = f_hz - f_nom
-        time_s[idx] = t_s
+        time_s[idx] = t_rec
         frequency_hz[idx] = f_hz
         delta_frequency_hz[idx] = delta_f
         diesel_power_mw[idx] = diesel_total
@@ -200,23 +167,31 @@ def simulate_primary_frequency_response(
         if idx == steps:
             break
 
+        dt_step = min(dt_s, duration_s - t_s) if (idx == steps - 1 and duration_s > t_s) else dt_s
+        if dt_step <= 0.0:
+            dt_step = dt_s
+        dt_h_step = dt_step / 3600.0
         abs_df = -delta_f if delta_f < 0.0 else delta_f
 
         new_diesel_total = 0.0
-        for u_idx, reserve, droop, dt_over_tau, max_step, deadband, _out_p in diesel_specs:
+        for u_idx, unit in enumerate(diesel_units):
+            deadband = unit.deadband_hz
             if abs_df <= deadband:
                 eff_df = 0.0
             elif delta_f > 0.0:
                 eff_df = delta_f - deadband
             else:
                 eff_df = delta_f + deadband
-            ref = -droop * eff_df
+            ref = -unit.droop_mw_per_hz * eff_df
             if ref < 0.0:
                 ref = 0.0
-            elif ref > reserve:
-                ref = reserve
+            elif ref > unit.reserve_mw:
+                ref = unit.reserve_mw
             cur_p = diesel_powers[u_idx]
-            step_p = (ref - cur_p) * dt_over_tau
+            # 钳位一阶滞后比例系数 <= 1.0，防止 dt_step > tau 时显式欧拉过冲发散
+            alpha_d = 1.0 if dt_step >= unit.time_constant_s else (dt_step / unit.time_constant_s)
+            step_p = (ref - cur_p) * alpha_d
+            max_step = unit.ramp_mw_per_s * dt_step
             if step_p < -max_step:
                 step_p = -max_step
             elif step_p > max_step:
@@ -224,71 +199,85 @@ def simulate_primary_frequency_response(
             new_p = cur_p + step_p
             if new_p < 0.0:
                 new_p = 0.0
-            elif new_p > reserve:
-                new_p = reserve
+            elif new_p > unit.reserve_mw:
+                new_p = unit.reserve_mw
             diesel_powers[u_idx] = new_p
             new_diesel_total += new_p
         diesel_total = new_diesel_total
 
-        new_storage_total = 0.0
-        weighted_soc_num = 0.0
-        for (
-            u_idx,
-            discharge_lim,
-            neg_charge_lim,
-            droop,
-            inertia_coeff,
-            alpha,
-            energy_mwh,
-            energy_over_dt_h,
-            dt_h_over_energy,
-            min_soc,
-            max_soc,
-            deadband,
-            _out_p,
-            _out_s,
-        ) in storage_specs:
+        # 构网储能虚拟惯量与摇摆方程隐式联立求解：
+        # M_sys * dfdt = diesel_total + sum_i P_i(dfdt) - deficit - damping * delta_f
+        # 因每台储能 P_i(dfdt) 为分段线性非增函数，该方程存在全局唯一根，彻底消除显式滞后特征根 |lambda|>=1 发散。
+        st_params = []
+        base_num = diesel_total - deficit - damping * delta_f
+        m_lin = m_sys
+        for u_idx, unit in enumerate(storage_units):
+            deadband = unit.deadband_hz
             if abs_df <= deadband:
                 eff_df = 0.0
             elif delta_f > 0.0:
                 eff_df = delta_f - deadband
             else:
                 eff_df = delta_f + deadband
-            ref = -droop * eff_df - inertia_coeff * previous_dfdt
+            alpha = 1.0 if dt_step >= unit.response_time_s else (dt_step / unit.response_time_s)
             cur_p = storage_powers[u_idx]
-            p = cur_p + (ref - cur_p) * alpha
-            if p < neg_charge_lim:
-                p = neg_charge_lim
-            elif p > discharge_lim:
-                p = discharge_lim
             soc = storage_socs[u_idx]
-            if p > 0.0:
-                max_dis = (soc - min_soc) * energy_over_dt_h
-                if max_dis < 0.0:
-                    max_dis = 0.0
-                if p > max_dis:
-                    p = max_dis
-            elif p < 0.0:
-                max_chg = (max_soc - soc) * energy_over_dt_h
-                if max_chg < 0.0:
-                    max_chg = 0.0
-                if p < -max_chg:
-                    p = -max_chg
+            p_base_i = cur_p + (-unit.droop_mw_per_hz * eff_df - cur_p) * alpha
+            slope_i = alpha * unit.inertia_mw_s_per_hz
+            max_dis = max(0.0, (soc - unit.min_soc) * unit.energy_mwh / dt_h_step)
+            max_chg = max(0.0, (unit.max_soc - soc) * unit.energy_mwh / dt_h_step)
+            p_hi = min(unit.discharge_limit_mw, max_dis)
+            p_lo = max(-unit.charge_limit_mw, -max_chg)
+            if p_lo > p_hi:
+                p_lo = p_hi = 0.0
+            st_params.append((u_idx, unit, p_base_i, slope_i, p_lo, p_hi))
+            base_num += p_base_i
+            m_lin += slope_i
+
+        dfdt_cur = base_num / m_lin
+        if n_storage > 0:
+            for _ in range(n_storage + 4):
+                num_a = diesel_total - deficit - damping * delta_f
+                den_a = m_sys
+                for _u_idx, _unit, p_base_i, slope_i, p_lo, p_hi in st_params:
+                    p_raw = p_base_i - slope_i * dfdt_cur
+                    if p_raw <= p_lo:
+                        num_a += p_lo
+                    elif p_raw >= p_hi:
+                        num_a += p_hi
+                    else:
+                        num_a += p_base_i
+                        den_a += slope_i
+                dfdt_next = num_a / den_a
+                if abs(dfdt_next - dfdt_cur) <= 1.0e-12 * max(1.0, abs(dfdt_next)):
+                    dfdt_cur = dfdt_next
+                    break
+                dfdt_cur = dfdt_next
+
+        new_storage_total = 0.0
+        weighted_soc_num = 0.0
+        for u_idx, unit, p_base_i, slope_i, p_lo, p_hi in st_params:
+            p = p_base_i - slope_i * dfdt_cur
+            if p < p_lo:
+                p = p_lo
+            elif p > p_hi:
+                p = p_hi
             storage_powers[u_idx] = p
-            soc = soc - p * dt_h_over_energy
-            if soc < min_soc:
-                soc = min_soc
-            elif soc > max_soc:
-                soc = max_soc
+            soc = storage_socs[u_idx] - p * (dt_h_step / unit.energy_mwh)
+            if soc < unit.min_soc:
+                soc = unit.min_soc
+            elif soc > unit.max_soc:
+                soc = unit.max_soc
             storage_socs[u_idx] = soc
             new_storage_total += p
-            weighted_soc_num += soc * energy_mwh
+            weighted_soc_num += soc * unit.energy_mwh
         storage_total = new_storage_total
         weighted_storage_soc = weighted_soc_num * inv_total_storage_energy
 
         power_balance = diesel_total + storage_total - deficit - damping * delta_f
-        previous_dfdt = dfdt_scale * power_balance
-        f_hz = f_hz + previous_dfdt * dt_s
+        current_dfdt = power_balance / m_sys
+        f_hz = max(0.0, f_hz + current_dfdt * dt_step)
+        t_s += dt_step
 
     return FrequencyResponseResult(
         time_s=time_s,
@@ -314,6 +303,11 @@ def _disturbance_power(disturbance: Disturbance, t_s: float) -> float:
     return disturbance.deficit_mw
 
 
+def _require_finite(value: float, name: str) -> None:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+
+
 def _validate_inputs(
     system: SystemFrequencyModel,
     diesels: list[DieselGovernor],
@@ -322,6 +316,16 @@ def _validate_inputs(
     duration_s: float,
     dt_s: float,
 ) -> None:
+    _require_finite(dt_s, "dt_s")
+    _require_finite(duration_s, "duration_s")
+    _require_finite(system.f_nom_hz, "system.f_nom_hz")
+    _require_finite(system.s_base_mw, "system.s_base_mw")
+    _require_finite(system.inertia_s, "system.inertia_s")
+    _require_finite(system.damping_mw_per_hz, "system.damping_mw_per_hz")
+    _require_finite(disturbance.start_s, "disturbance.start_s")
+    _require_finite(disturbance.deficit_mw, "disturbance.deficit_mw")
+    if disturbance.end_s is not None:
+        _require_finite(disturbance.end_s, "disturbance.end_s")
     if dt_s <= 0.0:
         raise ValueError("dt_s must be positive")
     if duration_s < 0.0:
@@ -336,6 +340,11 @@ def _validate_inputs(
         raise ValueError("system.damping_mw_per_hz must be non-negative")
     for idx, diesel in enumerate(diesels, start=1):
         prefix = f"diesels[{idx}]"
+        _require_finite(diesel.reserve_mw, f"{prefix}.reserve_mw")
+        _require_finite(diesel.droop_mw_per_hz, f"{prefix}.droop_mw_per_hz")
+        _require_finite(diesel.time_constant_s, f"{prefix}.time_constant_s")
+        _require_finite(diesel.ramp_mw_per_s, f"{prefix}.ramp_mw_per_s")
+        _require_finite(diesel.deadband_hz, f"{prefix}.deadband_hz")
         if diesel.reserve_mw < 0.0:
             raise ValueError(f"{prefix}.reserve_mw must be non-negative")
         if diesel.droop_mw_per_hz < 0.0:
@@ -348,6 +357,16 @@ def _validate_inputs(
             raise ValueError(f"{prefix}.deadband_hz must be non-negative")
     for idx, storage in enumerate(storages, start=1):
         prefix = f"storages[{idx}]"
+        _require_finite(storage.discharge_limit_mw, f"{prefix}.discharge_limit_mw")
+        _require_finite(storage.charge_limit_mw, f"{prefix}.charge_limit_mw")
+        _require_finite(storage.droop_mw_per_hz, f"{prefix}.droop_mw_per_hz")
+        _require_finite(storage.inertia_mw_s_per_hz, f"{prefix}.inertia_mw_s_per_hz")
+        _require_finite(storage.response_time_s, f"{prefix}.response_time_s")
+        _require_finite(storage.energy_mwh, f"{prefix}.energy_mwh")
+        _require_finite(storage.min_soc, f"{prefix}.min_soc")
+        _require_finite(storage.initial_soc, f"{prefix}.initial_soc")
+        _require_finite(storage.max_soc, f"{prefix}.max_soc")
+        _require_finite(storage.deadband_hz, f"{prefix}.deadband_hz")
         if storage.discharge_limit_mw < 0.0:
             raise ValueError(f"{prefix}.discharge_limit_mw must be non-negative")
         if storage.charge_limit_mw < 0.0:
@@ -387,12 +406,18 @@ def _normalize_units(
 
 def _unit_names(units: list[DieselGovernor] | list[GridFormingStorage], prefix: str) -> list[str]:
     names: list[str] = []
+    used: set[str] = set()
     counts: dict[str, int] = {}
     for idx, unit in enumerate(units, start=1):
         base_name = unit.name.strip() if unit.name else f"{prefix}_{idx}"
         count = counts.get(base_name, 0) + 1
+        cand = base_name if count == 1 else f"{base_name}_{count}"
+        while cand in used:
+            count += 1
+            cand = f"{base_name}_{count}"
         counts[base_name] = count
-        names.append(base_name if count == 1 else f"{base_name}_{count}")
+        used.add(cand)
+        names.append(cand)
     return names
 
 

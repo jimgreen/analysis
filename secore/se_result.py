@@ -41,12 +41,27 @@ def normalize_seresult_result_mode(result_mode: str) -> str:
 
 
 def _sanitize_e_text(text: str) -> str:
-    """将字符串转换为 E 文件单个 token（空串转 '-'，含空白符时以 '_' 连接）。"""
+    """将字符串转换为 E 文件单个 token（空串或纯空白转 '-'，含空白符时以 '_' 连接）。"""
     if not text:
         return "-"
-    if " " not in text and "\t" not in text and "\n" not in text and "\r" not in text:
-        return text
-    return "_".join(text.split())
+    parts = text.split()
+    return "_".join(parts) if parts else "-"
+
+
+def _slice_reasons(reasons_all, start: int, chunk_len: int, default: str = "") -> List[str]:
+    """安全切片原因数组并在长度不足时按 default 补齐，防止 zip 静默截断尾部行。"""
+    if reasons_all is None:
+        return [default] * chunk_len
+    r_slice = list(reasons_all[start : start + chunk_len])
+    if len(r_slice) < chunk_len:
+        r_slice.extend([default] * (chunk_len - len(r_slice)))
+    return r_slice
+
+
+def _decode_text_scalar(val) -> str:
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
+        return bytes(val).decode("utf-8", errors="replace")
+    return str(val)
 
 
 # 预先清洗静态设备类型与量测类型映射表，供大批量 E 文件导出直接查表
@@ -70,13 +85,16 @@ def _extract_table_columns_chunk(
     def text_column(values, fallback):
         if values.size > max_pos:
             selected = values[positions]
-            if values.dtype.kind in "OUS":
+            if values.dtype.kind == "S":
+                return [bytes(x).decode("utf-8", errors="replace") for x in selected.tolist()]
+            if values.dtype.kind in "OU":
                 selected = selected.tolist()
                 # 绝大多数元素已经是 str，避免不必要的逐个 str() 调用
                 if all(type(x) is str for x in selected):
                     return selected
+                return [_decode_text_scalar(x) for x in selected]
             return list(map(str, selected))
-        return [str(values[p]) if p < values.size else fallback(int(p)) for p in positions.tolist()]
+        return [_decode_text_scalar(values[p]) if p < values.size else fallback(int(p)) for p in positions.tolist()]
 
     def coded_text(values, codes, names_map):
         if values.size == 0 and codes is not None and len(codes) > max_pos:
@@ -277,7 +295,7 @@ class _MeasurementResultTable:
                 est_iter = repeat(None, chunk_len) if estimates is None else estimates
                 res_iter = repeat(None, chunk_len) if residuals is None else residuals
                 nrm_iter = repeat(None, chunk_len) if normalized_values is None else normalized_values
-                rsn_iter = repeat("", chunk_len) if reasons_all is None else reasons_all[start : start + chunk_len]
+                rsn_iter = repeat("", chunk_len) if reasons_all is None else _slice_reasons(reasons_all, start, chunk_len, "")
                 out_extend(
                     {
                         "idx": idx,
@@ -407,10 +425,13 @@ class SEResult:
             source: str = "",
         ) -> "SEResult.MeasurementRow":
             pos = int(row)
+            n_rows_t = int(table.idx.size)
+            if pos < 0 or pos >= n_rows_t:
+                raise IndexError(f"row index {pos} out of bounds for measurement table of size {n_rows_t}")
             idx = int(table.idx[pos])
-            name = str(table.name[pos]) if int(table.name.size) > pos else f"m{idx}"
+            name = _decode_text_scalar(table.name[pos]) if int(table.name.size) > pos else f"m{idx}"
             if int(table.device_type.size) > pos:
-                device_type = str(table.device_type[pos])
+                device_type = _decode_text_scalar(table.device_type[pos])
             else:
                 dt_code = getattr(table, "device_type_code", None)
                 dt_code = None if dt_code is None else np.asarray(dt_code)
@@ -420,7 +441,7 @@ class SEResult:
                     else ""
                 )
             if int(table.device_name.size) > pos:
-                device_name = str(table.device_name[pos])
+                device_name = _decode_text_scalar(table.device_name[pos])
             else:
                 device_pos = getattr(table, "device_pos", None)
                 device_pos = None if device_pos is None else np.asarray(device_pos)
@@ -430,7 +451,7 @@ class SEResult:
                     else ""
                 )
             if int(table.meas_type.size) > pos:
-                meas_type = str(table.meas_type[pos])
+                meas_type = _decode_text_scalar(table.meas_type[pos])
             else:
                 meas_type_code = getattr(table, "meas_type_code", None)
                 meas_type_code = None if meas_type_code is None else np.asarray(meas_type_code)
@@ -701,14 +722,16 @@ class SEResult:
             def _extract_sanitized_text_col(values, pos_chunk, max_pos, fallback_fn):
                 if values.size > max_pos:
                     selected = values[pos_chunk]
-                    if values.dtype.kind in "OUS":
+                    if values.dtype.kind == "S":
+                        raw_list = [bytes(x).decode("utf-8", errors="replace") for x in selected.tolist()]
+                    elif values.dtype.kind in "OU":
                         raw_list = selected.tolist()
                         if not all(type(x) is str for x in raw_list):
-                            raw_list = list(map(str, raw_list))
+                            raw_list = [_decode_text_scalar(x) for x in raw_list]
                     else:
                         raw_list = list(map(str, selected))
                 else:
-                    raw_list = [str(values[p]) if p < values.size else fallback_fn(int(p)) for p in pos_chunk.tolist()]
+                    raw_list = [_decode_text_scalar(values[p]) if p < values.size else fallback_fn(int(p)) for p in pos_chunk.tolist()]
                 uniq = {s: sanitize(s) for s in dict.fromkeys(raw_list)}
                 return list(map(uniq.__getitem__, raw_list))
 
@@ -854,7 +877,7 @@ class SEResult:
                                     for idx, dt, dp, mt, w, vld, val in zip(ids, dt_s, dp_list, mt_s, weights, valid, values)
                                 ]
                         else:
-                            rsn_raw = reasons_all[start : start + chunk_len]
+                            rsn_raw = _slice_reasons(reasons_all, start, chunk_len, "")
                             rsn_map = {s: sanitize(s) for s in dict.fromkeys(rsn_raw)}
                             rsn_chunk = list(map(rsn_map.__getitem__, rsn_raw))
                             if all_valid_false:
@@ -892,7 +915,7 @@ class SEResult:
                                 )
                             ]
                         else:
-                            rsn_raw = reasons_all[start : start + chunk_len]
+                            rsn_raw = _slice_reasons(reasons_all, start, chunk_len, "")
                             rsn_map = {s: sanitize(s) for s in dict.fromkeys(rsn_raw)}
                             rsn_chunk = list(map(rsn_map.__getitem__, rsn_raw))
                             lines = [
@@ -916,7 +939,7 @@ class SEResult:
                     rsn_iter = (
                         repeat("-", chunk_len)
                         if reasons_all is None
-                        else [sanitize(s) for s in reasons_all[start : start + chunk_len]]
+                        else [sanitize(s) for s in _slice_reasons(reasons_all, start, chunk_len, "")]
                     )
                     lines = [
                         (
@@ -975,10 +998,11 @@ class SEResult:
             return str(int(value))
         if isinstance(value, (float, np.floating)):
             return format(float(value), ".12g")
-        text = str(value)
+        text = _decode_text_scalar(value)
         if not text:
             return "-"
-        return "_".join(text.split())
+        parts = text.split()
+        return "_".join(parts) if parts else "-"
 
 
 def _active_source_mask(table: MeasurementTable, active_source_rows: Optional[Sequence[int]]) -> np.ndarray:
@@ -1093,7 +1117,7 @@ def _compute_prefiltered_rows_from_table(
     if source_reasons is None:
         is_internal_pseudo = is_internal_pseudo | (all_status == MEAS_STATUS_PSEUDO)
 
-    is_bdr_removed = (all_status == MEAS_STATUS_REMOVED) & (~has_pf_reason)
+    is_bdr_removed = np.zeros(n_all, dtype=bool)
     if bad_items:
         bad_ids = [
             int(item.measurement.idx)
@@ -1101,10 +1125,10 @@ def _compute_prefiltered_rows_from_table(
             if getattr(item, "measurement", None) is not None and getattr(item.measurement, "idx", None) is not None
         ]
         if bad_ids:
-            is_bdr_removed = is_bdr_removed | np.isin(
+            is_bdr_removed = np.isin(
                 np.asarray(all_measurement_table.idx, dtype=np.int64),
                 np.asarray(bad_ids, dtype=np.int64),
-            )
+            ) & (~has_pf_reason)
 
     excluded_non_pf = is_internal_pseudo | is_bdr_removed
     prefiltered_mask = (
@@ -1132,8 +1156,16 @@ def _seresult_statistics_from_table(
     status_code = measurement_table_status_code(table)
     pseudo_mask = status_code == MEAS_STATUS_PSEUDO
     pseudo_count = int(np.count_nonzero(pseudo_mask))
-    bad_count = len(bad_items or ())
-    bad_positions = _bad_row_positions(bad_items, int(table.idx.size), table_idx=table.idx)
+    n_active_t = int(table.idx.size)
+    table_idx_t = np.asarray(table.idx, dtype=np.int64)
+    bad_count = 0
+    for item in bad_items or ():
+        row_pos = int(getattr(item, "row_pos", -1))
+        meas_obj = getattr(item, "measurement", None)
+        pos_ok = 0 <= row_pos < n_active_t and (meas_obj is None or int(table_idx_t[row_pos]) == int(meas_obj.idx))
+        if pos_ok or meas_obj is not None:
+            bad_count += 1
+    bad_positions = _bad_row_positions(bad_items, n_active_t, table_idx=table_idx_t)
     if bad_positions:
         normal_mask = ~pseudo_mask
         normal_mask[list(bad_positions)] = False

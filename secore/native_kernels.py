@@ -18,26 +18,32 @@ _NATIVE_MOD = None
 _NATIVE_READY = False
 _NATIVE_INIT_DONE = False
 _NATIVE_INIT_LOCK = threading.Lock()
+_NATIVE_STATS_LOCK = threading.Lock()
 _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
 
 
-def _record_native_fallback(kernel_name: str, exc: Optional[BaseException] = None) -> None:
+def _record_native_fallback(kernel_name: str, exc: Optional[object] = None) -> None:
     """记录原生微内核回退至纯 Python 路径的次数与最近异常信息，避免问题被完全静默掩盖。"""
-    _NATIVE_FALLBACK_COUNTS[kernel_name] = int(_NATIVE_FALLBACK_COUNTS.get(kernel_name, 0)) + 1
-    if exc is not None:
-        _NATIVE_FALLBACK_LAST_ERROR[kernel_name] = f"{type(exc).__name__}: {exc}"
+    with _NATIVE_STATS_LOCK:
+        _NATIVE_FALLBACK_COUNTS[kernel_name] = int(_NATIVE_FALLBACK_COUNTS.get(kernel_name, 0)) + 1
+        if exc is not None:
+            if isinstance(exc, BaseException):
+                _NATIVE_FALLBACK_LAST_ERROR[kernel_name] = f"{type(exc).__name__}: {exc}"
+            else:
+                _NATIVE_FALLBACK_LAST_ERROR[kernel_name] = str(exc)
 
 
 def get_native_fallback_stats() -> Dict[str, Dict[str, object]]:
     """返回各原生微内核的回退计数与最近一次错误摘要，供诊断和回归断言使用。"""
-    return {
-        name: {
-            "count": int(cnt),
-            "last_error": _NATIVE_FALLBACK_LAST_ERROR.get(name, ""),
+    with _NATIVE_STATS_LOCK:
+        return {
+            name: {
+                "count": int(cnt),
+                "last_error": _NATIVE_FALLBACK_LAST_ERROR.get(name, ""),
+            }
+            for name, cnt in _NATIVE_FALLBACK_COUNTS.items()
         }
-        for name, cnt in _NATIVE_FALLBACK_COUNTS.items()
-    }
 
 
 def get_native_kernels_preference() -> str:
@@ -86,11 +92,25 @@ def _init_native_module() -> bool:
 
 def is_native_kernels_available() -> bool:
     """判断当前环境与环境变量配置下是否启用原生 C++17/OpenMP 微内核。"""
-    if _NATIVE_INIT_DONE and not _NATIVE_READY:
+    pref = get_native_kernels_preference()
+    if pref == "off":
         return False
-    if get_native_kernels_preference() == "off":
-        return False
-    return _init_native_module()
+    ready = _init_native_module()
+    if pref == "on" and not ready:
+        raise RuntimeError("SE_NATIVE_KERNELS=on requested, but native module secore._native is unavailable")
+    return ready
+
+
+def _as_contig_int_index(arr) -> np.ndarray:
+    """保留 int32/int64 原位宽，交由 C++ Int32View 检查溢出而非 NumPy 静默截断。"""
+    a = np.asarray(arr)
+    if a.dtype in (np.int32, np.int64):
+        return np.ascontiguousarray(a)
+    return np.ascontiguousarray(a, dtype=np.int64)
+
+
+def _as_contig_slots(slots):
+    return None if slots is None else np.ascontiguousarray(slots, dtype=np.int64)
 
 
 def supernodal_selected_inverse_native(L_csc) -> Optional[np.ndarray]:
@@ -128,7 +148,7 @@ def leverage_from_selected_inv_native(
         h_indptr = np.ascontiguousarray(H_csr.indptr)
         h_indices = np.ascontiguousarray(H_csr.indices)
         h_data = np.ascontiguousarray(H_csr.data, dtype=np.float64)
-        inv_p_arr = np.ascontiguousarray(inv_P, dtype=np.int32)
+        inv_p_arr = _as_contig_int_index(inv_P)
         z_indptr = np.ascontiguousarray(Z_low_csc.indptr)
         z_indices = np.ascontiguousarray(Z_low_csc.indices)
         z_data = np.ascontiguousarray(Z_low_csc.data, dtype=np.float64)
@@ -143,7 +163,7 @@ def leverage_from_selected_inv_native(
             return None
         return lev
     except Exception as exc:
-        _record_native_fallback("leverage_from_selected_inv", f"exc:{type(exc).__name__}")
+        _record_native_fallback("leverage_from_selected_inv", exc)
         return None
 
 
@@ -158,14 +178,14 @@ def build_csc_transpose_map_native(A_csc):
         n = int(A_csc.shape[0])
         nnz = int(A_csc.nnz)
         ap = np.ascontiguousarray(A_csc.indptr, dtype=np.int64)
-        ai = np.ascontiguousarray(A_csc.indices, dtype=np.int32)
+        ai = _as_contig_int_index(A_csc.indices)
         r_ptr = np.empty(n + 1, dtype=np.int64)
         r_col = np.empty(nnz, dtype=np.int32)
         r_src = np.empty(nnz, dtype=np.int64)
         col_sorted = bool(fn(n, ap, ai, r_ptr, r_col, r_src))
         return r_ptr, r_col, r_src, col_sorted
     except Exception as exc:
-        _record_native_fallback("build_csc_transpose_map", f"exc:{type(exc).__name__}")
+        _record_native_fallback("build_csc_transpose_map", exc)
         return None
 
 
@@ -185,10 +205,12 @@ def assemble_aat_upper_csr_native(
         ap = np.ascontiguousarray(A_csc.indptr)
         ai = np.ascontiguousarray(A_csc.indices)
         ad = np.ascontiguousarray(A_csc.data, dtype=np.float64)
-        ia_c = np.ascontiguousarray(ia, dtype=np.int32)
-        ja_c = np.ascontiguousarray(ja, dtype=np.int32)
+        ia_c = _as_contig_int_index(ia)
+        ja_c = _as_contig_int_index(ja)
         a_out = np.empty(int(ja_c.size), dtype=np.float64)
         cached_fn = getattr(_NATIVE_MOD, "assemble_aat_upper_csr_cached", None)
+        if transpose_map is None and cached_fn is not None:
+            transpose_map = build_csc_transpose_map_native(A_csc)
         if transpose_map is not None and cached_fn is not None:
             r_ptr, r_col, r_src, col_sorted = transpose_map
             ok = bool(
@@ -207,19 +229,15 @@ def assemble_aat_upper_csr_native(
                     1 if col_sorted else 0,
                 )
             )
-            if ok:
+            if ok and np.all(np.isfinite(a_out)):
                 return a_out
-            # 缓存核返回 False 表示发现超出 (ia, ja) 超集模式的非零耦合项，必须返回 None 触发上层重建超集模式，
-            # 严禁跌落不做超集检测的旧核 assemble_aat_upper_csr 静默产出残缺正规方程。
-            _record_native_fallback("assemble_aat_upper_csr_cached", "pattern_miss")
+            # 缓存核返回 False 或出现非有限值时返回 None 触发上层重建超集模式，严禁跌落不做超集检测的旧核
+            _record_native_fallback("assemble_aat_upper_csr_cached", "pattern_miss" if not ok else "nonfinite_output")
             return None
-        ok = bool(_NATIVE_MOD.assemble_aat_upper_csr(n, ap, ai, ad, ia_c, ja_c, a_out, float(damping)))
-        if not ok:
-            _record_native_fallback("assemble_aat_upper_csr", "returned_false")
-            return None
-        return a_out
+        _record_native_fallback("assemble_aat_upper_csr", "missing_cached_kernel")
+        return None
     except Exception as exc:
-        _record_native_fallback("assemble_aat_upper_csr", f"exc:{type(exc).__name__}")
+        _record_native_fallback("assemble_aat_upper_csr", exc)
         return None
 
 
@@ -319,14 +337,15 @@ def fill_ac_branch_power_jacobian_native(
                 np.ascontiguousarray(voltage, dtype=np.float64),
                 np.ascontiguousarray(voltage_complex, dtype=np.complex128),
                 1 if has_third else 0,
-                d0, s0, d1, s1, d2, s2, d3, s3, d4, s4, d5, s5,
+                d0, _as_contig_slots(s0), d1, _as_contig_slots(s1), d2, _as_contig_slots(s2),
+                d3, _as_contig_slots(s3), d4, _as_contig_slots(s4), d5, _as_contig_slots(s5),
             )
         )
         if not ok:
             _record_native_fallback("fill_ac_branch_power_jacobian", "returned_false")
         return ok
     except Exception as exc:
-        _record_native_fallback("fill_ac_branch_power_jacobian", f"exc:{type(exc).__name__}")
+        _record_native_fallback("fill_ac_branch_power_jacobian", exc)
         return False
 
 
@@ -358,20 +377,20 @@ def fill_ac_balance_jacobian_native(
                 np.ascontiguousarray(y_nodes, dtype=np.int64),
                 np.ascontiguousarray(y_pos, dtype=np.int64),
                 np.ascontiguousarray(y_conj, dtype=np.complex128),
-                np.ascontiguousarray(y_off_idx, dtype=np.int32),
+                _as_contig_int_index(y_off_idx),
                 np.ascontiguousarray(y_diag_conj, dtype=np.complex128),
                 np.ascontiguousarray(voltage, dtype=np.float64),
                 np.ascontiguousarray(voltage_complex, dtype=np.complex128),
                 int(n_off),
-                do0, so0, do1, so1, do2, so2, do3, so3,
-                dw0, sw0, dw1, sw1, dw2, sw2, dw3, sw3,
+                do0, _as_contig_slots(so0), do1, _as_contig_slots(so1), do2, _as_contig_slots(so2), do3, _as_contig_slots(so3),
+                dw0, _as_contig_slots(sw0), dw1, _as_contig_slots(sw1), dw2, _as_contig_slots(sw2), dw3, _as_contig_slots(sw3),
             )
         )
         if not ok:
             _record_native_fallback("fill_ac_balance_jacobian", "returned_false")
         return ok
     except Exception as exc:
-        _record_native_fallback("fill_ac_balance_jacobian", f"exc:{type(exc).__name__}")
+        _record_native_fallback("fill_ac_balance_jacobian", exc)
         return False
 
 
@@ -540,17 +559,17 @@ def eval_fluid_upwind_mix_native(
     if fn is None:
         return None
     try:
-        sc_c = np.ascontiguousarray(self_col, dtype=np.int32)
+        sc_c = _as_contig_int_index(self_col)
         out = np.empty(sc_c.size, dtype=np.float64)
         ok = bool(
             fn(
                 np.ascontiguousarray(x, dtype=np.float64),
                 np.ascontiguousarray(flow, dtype=np.float64),
-                np.ascontiguousarray(he_k, dtype=np.int32),
-                np.ascontiguousarray(he_edge, dtype=np.int32),
+                _as_contig_int_index(he_k),
+                _as_contig_int_index(he_edge),
                 np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
                 sc_c,
-                np.ascontiguousarray(he_other_col, dtype=np.int32),
+                _as_contig_int_index(he_other_col),
                 np.ascontiguousarray(he_loss, dtype=np.float64),
                 np.ascontiguousarray(he_amb, dtype=np.float64),
                 out,
@@ -564,5 +583,5 @@ def eval_fluid_upwind_mix_native(
         _record_native_fallback("eval_fluid_upwind_mix", "returned_false")
         return None
     except Exception as exc:
-        _record_native_fallback("eval_fluid_upwind_mix", f"exc:{type(exc).__name__}")
+        _record_native_fallback("eval_fluid_upwind_mix", exc)
         return None

@@ -8322,6 +8322,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         own, other, third, is_p, y_self_conj, y_mutual_conj, y_third_conj,
                         voltage, voltage_complex, has_third, channels,
                     )
+                    if not native_done and hasattr(H, "rollback_last_direct_scatter"):
+                        H.rollback_last_direct_scatter()
                 else:
                     v0 = np.empty(m_pow, dtype=np.float64)
                     v1 = np.empty(m_pow, dtype=np.float64)
@@ -9187,6 +9189,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     n_off,
                     channels,
                 )
+                if not native_bal_done and hasattr(H, "rollback_last_direct_scatter"):
+                    H.rollback_last_direct_scatter()
             else:
                 off_tp = np.empty(n_off, dtype=np.float64) if has_off else None
                 off_tq = np.empty(n_off, dtype=np.float64) if has_off else None

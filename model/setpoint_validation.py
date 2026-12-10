@@ -31,7 +31,7 @@ def sanitize_fixed_setpoints(
     remain untouched. ``fallback`` may be a scalar or an array matching values.
     """
 
-    array = np.asarray(values, dtype=np.float64)
+    array = np.array(values, dtype=np.float64, copy=True)
     active = np.asarray(active_mask, dtype=bool)
     if array.shape != active.shape:
         raise ValueError(
@@ -45,6 +45,8 @@ def sanitize_fixed_setpoints(
     )
     minimum_values = np.broadcast_to(np.asarray(minimum, dtype=np.float64), array.shape)
     maximum_values = np.broadcast_to(np.asarray(maximum, dtype=np.float64), array.shape)
+    if np.any(minimum_values > maximum_values):
+        raise ValueError("minimum setpoint bound must not exceed maximum setpoint bound")
     invalid = active & (
         ~np.isfinite(array)
         | (array < minimum_values)
@@ -66,19 +68,23 @@ def sanitize_fixed_setpoints(
         & (default_values >= minimum_values)
         & (default_values <= maximum_values)
     )
+    # 若 fallback 与 default_fallback 均不在合法区间内，夹紧至合法区间（避免硬写越界 1.0）
+    safe_clamped = np.clip(DEFAULT_VOLTAGE_SETPOINT, minimum_values, maximum_values)
     replacement = np.where(
         usable_fallback,
         fallback_values,
-        np.where(usable_default, default_values, DEFAULT_VOLTAGE_SETPOINT),
+        np.where(usable_default, default_values, safe_clamped),
     )
+    flat_arr = array.ravel()
+    flat_rep = replacement.ravel()
     positions = np.flatnonzero(invalid)
-    original = array[positions].copy()
-    array[positions] = replacement[positions]
+    original = flat_arr[positions].copy()
+    flat_arr[positions] = flat_rep[positions]
 
     if indices is None:
         index_values = positions
     else:
-        index_values = np.asarray(indices)[positions]
+        index_values = np.asarray(indices).ravel()[positions]
     corrections = []
     for pos, idx, old in zip(positions.tolist(), index_values.tolist(), original.tolist()):
         item = {
@@ -87,12 +93,18 @@ def sanitize_fixed_setpoints(
             "row": int(pos),
             "field": str(field),
             "original": float(old),
-            "replacement": float(array[pos]),
+            "replacement": float(flat_arr[pos]),
         }
         if side is not None:
             item["side"] = str(side)
         corrections.append(item)
     return array, corrections
+
+
+def _norm_corr_val(val):
+    if isinstance(val, float) and np.isnan(val):
+        return "__nan__"
+    return val
 
 
 def append_setpoint_corrections(target: dict, corrections) -> None:
@@ -108,8 +120,8 @@ def append_setpoint_corrections(target: dict, corrections) -> None:
             item.get("index"),
             item.get("field"),
             item.get("side"),
-            item.get("original"),
-            item.get("replacement"),
+            _norm_corr_val(item.get("original")),
+            _norm_corr_val(item.get("replacement")),
         )
         for item in existing
     }
@@ -119,8 +131,8 @@ def append_setpoint_corrections(target: dict, corrections) -> None:
             item.get("index"),
             item.get("field"),
             item.get("side"),
-            item.get("original"),
-            item.get("replacement"),
+            _norm_corr_val(item.get("original")),
+            _norm_corr_val(item.get("replacement")),
         )
         if key not in known:
             existing.append(item)

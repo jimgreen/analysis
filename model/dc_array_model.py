@@ -219,7 +219,7 @@ def sanitize_dc_voltage_setpoints(ppc: Dict) -> list[dict]:
             (gen[:, GEN_COLS["run_stat"]] == 1)
             & (gen[:, GEN_COLS["control_type"]].astype(np.int8, copy=False) == CTRL_V)
         )
-        _, items = sanitize_fixed_setpoints(
+        gen[:, GEN_COLS["v_set"]], items = sanitize_fixed_setpoints(
             gen[:, GEN_COLS["v_set"]],
             voltage_control,
             device_type="DCGenerator",
@@ -238,7 +238,7 @@ def sanitize_dc_voltage_setpoints(ppc: Dict) -> list[dict]:
             dcdc[:, DCDC_COLS["j_control_type"]].astype(np.int8, copy=False) == CTRL_V
         )
         voltage_control = active & (i_voltage | j_voltage)
-        _, items = sanitize_fixed_setpoints(
+        dcdc[:, DCDC_COLS["v_set"]], items = sanitize_fixed_setpoints(
             dcdc[:, DCDC_COLS["v_set"]],
             voltage_control,
             device_type="DCDCConverter",

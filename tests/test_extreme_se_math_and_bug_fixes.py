@@ -1005,13 +1005,23 @@ def test_audit3_secore_and_lfcore_math_invariants(tmp_path: Path) -> None:
     hi_bi = np.asarray([40.0, 40.0, 40.0], dtype=np.float64)
     viol_bi = check_device_bounds_violation(v_bi, lo_bi, hi_bi, factor=2.0, symmetric_upper=True)
     assert viol_bi.tolist() == [False, True, False]
+    # only_lo 零下界：单向非负物理量 (symmetric_upper=False) 拦截明显负值，双向物理量 (symmetric_upper=True) 放行负值
     viol_lo = check_device_bounds_violation(
         np.asarray([-10.0, 5.0], dtype=np.float64),
         np.asarray([0.0, 0.0], dtype=np.float64),
         None,
         factor=2.0,
+        symmetric_upper=False,
     )
-    assert viol_lo.tolist() == [False, False]
+    assert viol_lo.tolist() == [True, False]
+    viol_lo_sym = check_device_bounds_violation(
+        np.asarray([-10.0, 5.0], dtype=np.float64),
+        np.asarray([0.0, 0.0], dtype=np.float64),
+        None,
+        factor=2.0,
+        symmetric_upper=True,
+    )
+    assert viol_lo_sym.tolist() == [False, False]
 
     # 3) select_safe_zero_impedance_edges：边 0(0-1) 连接两台电压源必须拒绝，边 1(1-2) 仅挂 PQ 节点应接纳
     accepted = select_safe_zero_impedance_edges(
@@ -1082,4 +1092,381 @@ def test_audit3_secore_and_lfcore_math_invariants(tmp_path: Path) -> None:
     assert abs(float(scalc.edge_flow[1])) < 1e-9
     assert abs(float(scalc.lf_result.arrays["edge_i_enthalpy"][1]) - float(scalc.enthalpy[1])) < 1e-9
     assert abs(float(scalc.lf_result.arrays["edge_j_enthalpy"][1]) - float(scalc.enthalpy[2])) < 1e-9
+
+
+def test_audit4_infra_math_and_fluid_fixes(tmp_path: Path) -> None:
+    """回归第四轮审计（基础解析/一次调频/se_math/fluid_se）：
+    1) EBook UTF-8 中文往返与无空格 #2 跳过快路径不发生列左移；
+    2) sanitize_fixed_setpoints 区间夹紧不硬写越界 1.0，且 NaN 修正去重；
+    3) 一次调频构网储能高虚拟惯量隐式联立无振荡发散，非整除时长末步截齐；
+    4) CholmodAAtNormalEquationPlan.assemble_rhs_only 变权精确计算 H^T W_new r；
+       compute_active_column_degrees 过滤固定模式显式 0.0；
+    5) 隐式回水热网 TS_FROM/TS_TO/TR_FROM/TR_TO 迎风热损解析雅可比与中心差分一致。
+    """
+    from scipy.sparse import csc_matrix, csr_matrix
+    from efile_read import EBook, _read_efile_rows
+    from model.setpoint_validation import append_setpoint_corrections, sanitize_fixed_setpoints
+    from simu.primary_frequency_response import (
+        DieselGovernor,
+        Disturbance,
+        GridFormingStorage,
+        SystemFrequencyModel,
+        simulate_primary_frequency_response,
+    )
+    from secore.se_math import (
+        CholmodAAtNormalEquationPlan,
+        compute_active_column_degrees,
+    )
+    from model.heat_model import load_heat_network_from_e_file
+    from secore.heat_se import HeatStateEstimator
+    from algorithm_parameters import StateEstimationParameters
+
+    # 1) EBook UTF-8 中文往返 + #2 无空格不左移（同时验证 read_efile_rows 块读快路径降级）
+    e_path = tmp_path / "cn_roundtrip.e"
+    e_path.write_text(
+        "<ACNode>\n@ idx name vbase\n# 1 中文母线 110.0\n#2 紧邻编号 220.0\n</ACNode>\n",
+        encoding="utf-8",
+    )
+    eb = EBook(str(e_path))
+    rows = eb.to_dict()["ACNode"]["data"]
+    assert len(rows) == 2 and rows[0]["name"] == "中文母线" and rows[1]["name"] == "紧邻编号"
+    out_path = tmp_path / "cn_out.e"
+    eb.apply_to_file(str(out_path))
+    eb2 = EBook(str(out_path))
+    assert eb2.to_dict()["ACNode"]["data"][0]["name"] == "中文母线"
+    rr = _read_efile_rows(str(e_path))["ACNode"]["rows"]
+    assert len(rr) == 2 and rr[1][0] == "2" and rr[1][1] == "紧邻编号"
+
+    # 2) setpoint_validation 越界区间夹紧与 NaN 去重
+    vals = np.array([np.nan, 2.0], dtype=np.float64)
+    vals.setflags(write=False)
+    clean, corrs = sanitize_fixed_setpoints(
+        vals,
+        np.array([True, True], dtype=bool),
+        fallback=np.nan,
+        default_fallback=np.nan,
+        minimum=2.0,
+        maximum=3.0,
+        device_type="TestDev",
+        field="v_set",
+    )
+    assert clean[0] == 2.0 and clean[1] == 2.0 and len(corrs) == 1
+    tgt: dict = {}
+    append_setpoint_corrections(tgt, corrs)
+    append_setpoint_corrections(tgt, corrs)
+    assert len(tgt["_setpoint_corrections"]) == 1
+
+    # 3) 一次调频构网储能大虚拟惯量隐式求解无振荡发散，非整除时长精确截齐
+    res_pfr = simulate_primary_frequency_response(
+        system=SystemFrequencyModel(f_nom_hz=50.0, s_base_mw=50.0, inertia_s=4.0, damping_mw_per_hz=1.0),
+        diesels=[DieselGovernor(reserve_mw=20.0, droop_mw_per_hz=20.0, time_constant_s=0.01, ramp_mw_per_s=10.0, name="DG1")],
+        storages=[
+            GridFormingStorage(
+                discharge_limit_mw=30.0,
+                charge_limit_mw=30.0,
+                droop_mw_per_hz=25.0,
+                inertia_mw_s_per_hz=120.0,
+                response_time_s=0.05,
+                name="GFM1",
+            )
+        ],
+        disturbance=Disturbance(start_s=0.0, deficit_mw=5.0),
+        duration_s=1.05,
+        dt_s=0.1,
+    )
+    assert abs(float(res_pfr.time_s[-1]) - 1.05) < 1e-9
+    assert np.all(np.isfinite(res_pfr.frequency_hz))
+    assert float(np.min(res_pfr.frequency_hz)) > 45.0 and float(np.max(res_pfr.frequency_hz)) < 55.0
+
+    # 4) CholmodAAtNormalEquationPlan.assemble_rhs_only 变权不产生几何平均误差 + 列度过滤显式 0.0
+    H_sp = csr_matrix(np.array([[1.0, 2.0], [0.0, 3.0], [4.0, 0.0]], dtype=np.float64))
+    plan_aat = CholmodAAtNormalEquationPlan.from_jacobian(H_sp)
+    r_vec = np.array([0.5, -1.0, 2.0], dtype=np.float64)
+    w_old = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    w_new = np.array([100.0, 4.0, 25.0], dtype=np.float64)
+    plan_aat.assemble(H_sp, r_vec, w_old, assume_fixed_weights=False)
+    rhs_new = plan_aat.assemble_rhs_only(r_vec, w_new, assume_fixed_weights=False, copy_rhs=True)
+    rhs_exact = H_sp.T @ (w_new * r_vec)
+    assert np.allclose(rhs_new, rhs_exact, rtol=1e-12, atol=1e-12)
+
+    H_zero_explicit = csc_matrix(
+        (np.array([0.0, 1.0, 2.0]), np.array([0, 1, 1]), np.array([0, 2, 3])),
+        shape=(2, 2),
+    )
+    deg = compute_active_column_degrees(H_zero_explicit, np.array([True, True]), np.array([1.0, 1.0]))
+    assert deg.tolist() == [1, 1]
+
+    # 5) 隐式回水热网管段迎风热损解析雅可比中心差分核验（正/负流双检）
+    e_heat = tmp_path / "imp_heat_upwind.e"
+    m_heat = tmp_path / "imp_heat_upwind.meas"
+    e_heat.write_text(
+        "\n".join([
+            "<HeatMedium>",
+            "@ heat_capacity ambient_temperature",
+            "# 4.186 15.0",
+            "</HeatMedium>",
+            "<HeatNode>",
+            "@ idx name pressure supply_temperature return_temperature run_stat",
+            "# 1 hn1 0.80 95.0 52.0 1",
+            "# 2 hn2 0.72 91.0 48.0 1",
+            "</HeatNode>",
+            "<HeatSource>",
+            "@ idx name node control_type pressure_set flow_set supply_temperature_set return_temperature_set alpha run_stat",
+            "# 1 hs1 1 PRESSURE 0.80 0.0 95.0 52.0 1.0 1",
+            "</HeatSource>",
+            "<HeatLoad>",
+            "@ idx name node flow_set heat_power_set run_stat",
+            "# 1 hl2 2 10.0 1500.0 1",
+            "</HeatLoad>",
+            "<HeatPipe>",
+            "@ idx name i_node j_node conductance heat_loss run_stat",
+            "# 1 hp12 1 2 40.0 0.35 1",
+            "</HeatPipe>",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    m_heat.write_text(
+        "\n".join([
+            "<Measurement>",
+            "@ idx name dev_type dev_name meas_type weight valid value",
+            "# 1 m1 HeatNode hn1 PRESSURE 100.0 1 0.80",
+            "# 2 m2 HeatNode hn2 PRESSURE 100.0 1 0.72",
+            "# 3 m3 HeatPipe hp12 TS_FROM 50.0 1 95.0",
+            "# 4 m4 HeatPipe hp12 TS_TO 50.0 1 91.0",
+            "# 5 m5 HeatPipe hp12 TR_FROM 50.0 1 46.0",
+            "# 6 m6 HeatPipe hp12 TR_TO 50.0 1 48.0",
+            "</Measurement>",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    se_params = StateEstimationParameters(
+        tol=1e-6, max_iter=100, diff_step=1e-6, flat_start=False, bad_threshold=3.5,
+        max_remove=None, targeted_pseudo_measurement_max=100,
+        targeted_pseudo_measurement_redundancy_ratio=0.0, targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1, min_current_voltage=1e-3, power_flow_tol=1e-8,
+        power_flow_max_iter=80, power_flow_min_voltage=0.1,
+    )
+    hest = HeatStateEstimator(load_heat_network_from_e_file(e_heat), measurement_file=m_heat, parameters=se_params)
+    hest.prepare()
+    hest.analyze_observability(add_pseudo=True)
+    for p_pair in ([0.85, 0.72], [0.72, 0.85]):
+        hx = hest.initial_state(flat_start=False)
+        hx[:2] = np.asarray(p_pair, dtype=np.float64)
+        if hest._mixed_active():
+            hx[hest.base_passive_flow : hest.base_supply_temperature] = hest._classic_passive_flows(hx[:2])
+        J_an = hest.jacobian_sparse(hx).toarray()
+        fd = np.zeros_like(J_an)
+        for j in range(hx.size):
+            h_step = 1e-6 * max(1.0, abs(float(hx[j])))
+            xp, xm = hx.copy(), hx.copy()
+            xp[j] += h_step
+            xm[j] -= h_step
+            fd[:, j] = (hest.evaluate(xp) - hest.evaluate(xm)) / (2.0 * h_step)
+        assert np.allclose(J_an, fd, rtol=1e-6, atol=1e-7)
+
+
+def test_audit4_multi_energy_bidirectional_coupling_and_hybrid_fixes(tmp_path: Path) -> None:
+    """回归第四轮审计（项 E1/E2 跨能域双向实时耦合 + hybrid_se/hybrid_electric_se 修复）：
+    1) AcE2Heat(P/T_OUT) + AcE2Gas(P) + AcE2Steam(P) + AcE2Water(P) 启用受控端双向实时状态耦合，
+       解析雅可比与中心差分误差 < 1e-7，且不再清零受控端真实量测行；
+    2) _build_hybrid_se_network_from_ppc 透传 multi_energy 上下文；
+    3) HybridStateEstimator 直代路径正确设置 _raw_input_max_idx 且 print_state 支持多能流。
+    """
+    from algorithm_parameters import StateEstimationParameters
+    from secore.hybrid_electric_se import _build_hybrid_se_network_from_ppc
+    from secore.hybrid_se import HybridStateEstimator
+
+    se_params = StateEstimationParameters(
+        tol=1e-6, max_iter=100, diff_step=1e-6, flat_start=False, bad_threshold=3.5,
+        max_remove=None, targeted_pseudo_measurement_max=100,
+        targeted_pseudo_measurement_redundancy_ratio=0.0, targeted_pseudo_measurement_step=10,
+        voltage_floor=0.1, min_current_voltage=1e-3, power_flow_tol=1e-8,
+        power_flow_max_iter=80, power_flow_min_voltage=0.1,
+    )
+    e_me = tmp_path / "me_bidir.e"
+    m_me = tmp_path / "me_bidir.meas"
+    e_me.write_text(
+        "\n".join([
+            "<Model>",
+            "@ name p_base u_unit p_unit i_unit",
+            "# me_test 10.0 kV MW kA",
+            "</Model>",
+            "<ACNode>",
+            "@ idx name vbase v_init a_init v_min v_max island run_stat",
+            "# 1 ac1 10.0 10.1 0.0 9.0 11.0 1 1",
+            "# 2 ac2 10.0 10.0 -0.02 9.0 11.0 1 1",
+            "</ACNode>",
+            "<ACBranch>",
+            "@ idx name i_node j_node r x b run_stat",
+            "# 1 br12 1 2 0.01 0.05 0.0 1",
+            "</ACBranch>",
+            "<ACGenerator>",
+            "@ idx name node control_type p_set q_set v_set alpha run_stat",
+            "# 1 g1 1 SLACK 0.0 0.0 10.1 1.0 1",
+            "</ACGenerator>",
+            "<ACLoad>",
+            "@ idx name node p_set q_set run_stat",
+            "# 1 ld_eh 2 1.2 0.2 1",
+            "# 2 ld_eg 2 0.8 0.1 1",
+            "# 3 ld_es 2 1.0 0.1 1",
+            "# 4 ld_ew 2 0.6 0.1 1",
+            "</ACLoad>",
+            "<HeatMedium>",
+            "@ heat_capacity ambient_temperature",
+            "# 4.186 15.0",
+            "</HeatMedium>",
+            "<HeatNode>",
+            "@ idx name pressure supply_temperature return_temperature run_stat",
+            "# 1 hn1 0.80 95.0 55.0 1",
+            "# 2 hn2 0.72 90.0 50.0 1",
+            "</HeatNode>",
+            "<HeatSource>",
+            "@ idx name node control_type pressure_set flow_set supply_temperature_set return_temperature_set alpha run_stat",
+            "# 1 hs1 1 PRESSURE 0.80 0.0 95.0 55.0 1.0 1",
+            "</HeatSource>",
+            "<HeatLoad>",
+            "@ idx name node flow_set heat_power_set run_stat",
+            "# 1 hl2 2 8.0 1200.0 1",
+            "</HeatLoad>",
+            "<HeatPipe>",
+            "@ idx name i_node j_node conductance heat_loss run_stat",
+            "# 1 hp12 1 2 30.0 0.1 1",
+            "</HeatPipe>",
+            "<GasNode>",
+            "@ idx name pressure run_stat",
+            "# 1 gn1 5.0 1",
+            "# 2 gn2 4.6 1",
+            "</GasNode>",
+            "<GasSource>",
+            "@ idx name node control_type pressure_set flow_set alpha run_stat",
+            "# 1 gs1 1 PRESSURE 5.0 0.0 1.0 1",
+            "</GasSource>",
+            "<GasLoad>",
+            "@ idx name node flow_set run_stat",
+            "# 1 gl2 2 200.0 1",
+            "</GasLoad>",
+            "<GasPipe>",
+            "@ idx name i_node j_node conductance run_stat",
+            "# 1 gp12 1 2 120.0 1",
+            "</GasPipe>",
+            "<SteamMedium>",
+            "@ heat_capacity ambient_enthalpy feedwater_enthalpy reference_enthalpy reference_temperature",
+            "# 2.1 2500.0 419.0 2800.0 200.0",
+            "</SteamMedium>",
+            "<SteamNode>",
+            "@ idx name pressure enthalpy run_stat",
+            "# 1 sn1 10.0 3000.0 1",
+            "# 2 sn2 9.5 2960.0 1",
+            "</SteamNode>",
+            "<SteamSource>",
+            "@ idx name node control_type pressure_set flow_set enthalpy_set alpha run_stat",
+            "# 1 ss1 1 PRESSURE 10.0 0.0 3000.0 1.0 1",
+            "</SteamSource>",
+            "<SteamLoad>",
+            "@ idx name node flow_set condensate_enthalpy run_stat",
+            "# 1 sl2 2 1.2 419.0 1",
+            "</SteamLoad>",
+            "<SteamPipe>",
+            "@ idx name i_node j_node conductance heat_loss run_stat",
+            "# 1 sp12 1 2 2.0 0.01 1",
+            "</SteamPipe>",
+            "<WaterNode>",
+            "@ idx name pressure run_stat",
+            "# 1 wn1 0.60 1",
+            "# 2 wn2 0.50 1",
+            "</WaterNode>",
+            "<WaterSource>",
+            "@ idx name node control_type pressure_set flow_set alpha run_stat",
+            "# 1 ws1 1 PRESSURE 0.60 0.0 1.0 1",
+            "</WaterSource>",
+            "<WaterLoad>",
+            "@ idx name node flow_set run_stat",
+            "# 1 wl2 2 10.0 1",
+            "</WaterLoad>",
+            "<WaterPipe>",
+            "@ idx name i_node j_node conductance run_stat",
+            "# 1 wp12 1 2 40.0 1",
+            "</WaterPipe>",
+            "<AcE2Heat>",
+            "@ idx name idx_ac_load_t1 idx_heat_source_t2 control_type e2h_coeff run_stat",
+            "# 1 eh1 1 1 P 0.92 1",
+            "</AcE2Heat>",
+            "<AcE2Gas>",
+            "@ idx name idx_ac_load_t1 idx_gas_source_t2 control_type e2g_coeff run_stat",
+            "# 1 eg1 2 1 P 0.25 1",
+            "</AcE2Gas>",
+            "<AcE2Steam>",
+            "@ idx name idx_ac_load_t1 idx_steam_source_t2 control_type e2s_coeff run_stat",
+            "# 1 es1 3 1 P 0.85 1",
+            "</AcE2Steam>",
+            "<AcE2Water>",
+            "@ idx name idx_ac_load_t1 idx_water_source_t2 control_type e2w_coeff run_stat",
+            "# 1 ew1 4 1 P 0.02 1",
+            "</AcE2Water>",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    m_me.write_text(
+        "\n".join([
+            "<Measurement>",
+            "@ idx name dev_type dev_name meas_type weight valid value",
+            "# 1 m1 ACNode ac1 V 400.0 1 10.1",
+            "# 2 m2 ACNode ac2 V 400.0 1 10.0",
+            "# 3 m3 ACNode ac1 ANGLE 400.0 1 0.0",
+            "# 4 m4 ACLoad ld_eh P_LOAD 100.0 1 1.2",
+            "# 5 m5 ACLoad ld_eg P_LOAD 100.0 1 0.8",
+            "# 6 m6 ACLoad ld_es P_LOAD 100.0 1 1.0",
+            "# 7 m7 ACLoad ld_ew P_LOAD 100.0 1 0.6",
+            "# 8 m8 HeatNode hn1 PRESSURE 100.0 1 0.80",
+            "# 9 m9 HeatNode hn2 PRESSURE 100.0 1 0.72",
+            "# 10 m10 HeatNode hn1 T_SUPPLY 50.0 1 95.0",
+            "# 11 m11 HeatNode hn2 T_RETURN 50.0 1 50.0",
+            "# 12 m12 GasNode gn1 PRESSURE 100.0 1 5.0",
+            "# 13 m13 GasNode gn2 PRESSURE 100.0 1 4.6",
+            "# 14 m14 SteamNode sn1 PRESSURE 100.0 1 10.0",
+            "# 15 m15 SteamNode sn2 PRESSURE 100.0 1 9.5",
+            "# 16 m16 SteamNode sn1 ENTHALPY 50.0 1 3000.0",
+            "# 17 m17 WaterNode wn1 PRESSURE 100.0 1 0.60",
+            "# 18 m18 WaterNode wn2 PRESSURE 100.0 1 0.50",
+            "</Measurement>",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    est = HybridStateEstimator(e_me, m_me, parameters=se_params, flat_start=False)
+    est.prepare()
+    assert est._raw_input_max_idx >= 18
+    assert len(est.multi_energy_se_coupling_plans) == 4
+    x0 = est._multi_energy_initial_state()
+    H0 = est._multi_energy_jacobian_sparse(x0).toarray()
+    # 校验全部 4 类直控耦合均已启用双向实时状态耦合，且解析雅可比与中心差分一致
+    for pl in est.multi_energy_se_coupling_plans:
+        assert pl.controlled_has_state is True
+        # 受控端真实量测行雅可比未被清零
+        for cr in pl.controlled_measurement_rows:
+            assert float(np.max(np.abs(H0[int(cr)]))) > 0.0
+    fd = np.zeros_like(H0)
+    for j in range(x0.size):
+        h_step = 1e-6 * max(1.0, abs(float(x0[j])))
+        xp, xm = x0.copy(), x0.copy()
+        xp[j] += h_step
+        xm[j] -= h_step
+        fd[:, j] = (est._evaluate_multi_energy(xp) - est._evaluate_multi_energy(xm)) / (2.0 * h_step)
+    assert np.allclose(H0, fd, rtol=1e-6, atol=1e-6)
+    # print_state 对多能流状态向量分段输出不抛异常
+    est.print_state(x0, limit=5)
+
+    # _build_hybrid_se_network_from_ppc 透传 multi_energy 上下文
+    sentinel_me = object()
+    ppc_min = {
+        "format": "hybrid_ppc_v1",
+        "source": "",
+        "base": {"p_base": 100.0, "u_scale": 1.0, "p_scale": 1.0, "i_scale": 1.0, "p_base_kW": 100000.0},
+        "ac": None,
+        "dc": None,
+        "dcac": np.empty((0, 1), dtype=np.float64),
+        "multi_energy": sentinel_me,
+    }
+    net_ppc = _build_hybrid_se_network_from_ppc(ppc_min)
+    assert getattr(net_ppc, "multi_energy", None) is sentinel_me
+
 
