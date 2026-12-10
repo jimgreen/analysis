@@ -5472,6 +5472,27 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if not bool(np.all(bk_cov)):
                 return False
 
+        # 小阻抗直流支路归零后生成的 branch_zero_current 状态位须有对应支路功率/电流直测覆盖，
+        # 否则不能仅凭电压覆盖认证为满秩（避免跳过定向补盲导致 BDR 试算暴露零列奇异）。
+        small_br_pos = np.asarray(
+            getattr(self, "_small_r_branch_local_pos", np.empty(0, dtype=np.int64)),
+            dtype=np.int64,
+        )
+        if small_br_pos.size > 0:
+            n_br_total = int(self._branch_i_pos.size)
+            small_br_valid = small_br_pos[(small_br_pos >= 0) & (small_br_pos < n_br_total)]
+            if small_br_valid.size > 0:
+                m_sbr = ok_m & (dt_a == DEVICE_TYPE_DCBranch) & (
+                    (mt_a == MEAS_TYPE_P_FROM) | (mt_a == MEAS_TYPE_P_TO) | (mt_a == MEAS_TYPE_I_FROM) | (mt_a == MEAS_TYPE_I_TO)
+                )
+                if not np.any(m_sbr):
+                    return False
+                sbr_cov = np.zeros(n_br_total, dtype=bool)
+                dp_sbr = dp_a[m_sbr]
+                sbr_cov[dp_sbr[dp_sbr < n_br_total]] = True
+                if not bool(np.all(sbr_cov[small_br_valid])):
+                    return False
+
         n_dcdc = int(self._dcdc_names.size)
         if n_dcdc > 0:
             d_in = np.zeros(n_dcdc, dtype=bool)

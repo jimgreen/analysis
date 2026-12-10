@@ -4900,12 +4900,54 @@ def compute_adaptive_bad_threshold(
                 return m_pos_dof
         return cur_m
 
-    def _apply_scale_memory(mem_key: int, cur_ratio: float) -> float:
+    def _half_normal_quantile(p: float) -> float:
+        """标准半正态分位数 Phi_+^{-1}(p) = sqrt(2) * erfinv(p)（Winitzki 解析反误差近似）。"""
+        p_cl = min(max(float(p), 1.0e-4), 0.999)
+        ln_t = math.log(max(1.0 - p_cl * p_cl, 1.0e-15))
+        a_w = 0.147
+        b_w = 2.0 / (math.pi * a_w) + 0.5 * ln_t
+        erfinv_p = math.sqrt(max(math.sqrt(max(b_w * b_w - ln_t / a_w, 0.0)) - b_w, 0.0))
+        return math.sqrt(2.0) * erfinv_p
+
+    def _apply_scale_memory(mem_key: int, cur_ratio: float, sample_count: int = 0) -> float:
+        """带截尾半正态理论证伪机制的非递减尺度记忆。
+
+        数学原理：若删除占比 f = max(0, 1 - n_cur / n_ref) 的顶部尾部样本，
+        真实半正态分布的中位数最多萎缩至 rho_trunc(f) = Phi_+^{-1}(0.5*(1-f)) / Phi_+^{-1}(0.5)。
+        当实测无偏尺度 cur_ratio 骤降至 < 0.55 * rho_trunc(f) * mem_val 时，统计上严格证伪旧记忆来自
+        已被清除的粗差淹没污染（而非正常尾部剥洋葱），立即释放并刷新记忆；真高噪声剥洋葱保持全锁。
+        """
         eff_r = float(cur_ratio)
+        n_cur = max(0, int(sample_count))
+        n_key = ("__n__", int(mem_key))
         if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
-            eff_r = max(eff_r, 0.92 * float(bucket_scale_memory[mem_key]))
+            mem_val = float(bucket_scale_memory[mem_key])
+            n_ref = int(bucket_scale_memory.get(n_key, 0)) if isinstance(bucket_scale_memory, dict) else 0
+            if n_ref > 0 and n_cur > 0 and n_cur <= n_ref:
+                frac_rem = min(0.85, max(0.0, 1.0 - float(n_cur) / float(n_ref)))
+                rho_trunc = _half_normal_quantile(0.5 * (1.0 - frac_rem)) / 0.6744897501960817
+            else:
+                rho_trunc = 1.0
+            if (
+                n_ref > 0
+                and n_cur > 0
+                and n_cur < n_ref
+                and eff_r <= 1.05
+                and mem_val > 0.0
+                and eff_r < 0.55 * max(rho_trunc, 0.25) * mem_val
+            ):
+                # 删坏后剩余主体已回归标称 1σ 分布且降幅远超截尾半正态理论下界：释放已被粗差淹没污染的历史记忆
+                if update_scale_memory:
+                    bucket_scale_memory.pop(mem_key, None)
+                    bucket_scale_memory.pop(n_key, None)
+                return eff_r
+            eff_r = max(eff_r, 0.92 * mem_val)
         if bucket_scale_memory is not None and update_scale_memory and eff_r > inflate_gate:
-            bucket_scale_memory[mem_key] = max(bucket_scale_memory.get(mem_key, 0.0), min(eff_r, 5000.0))
+            prev_m = float(bucket_scale_memory.get(mem_key, 0.0))
+            if min(eff_r, 5000.0) >= prev_m:
+                bucket_scale_memory[mem_key] = min(eff_r, 5000.0)
+                if n_cur > 0:
+                    bucket_scale_memory[n_key] = n_cur
         return eff_r
 
     def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[Any]:
@@ -4929,8 +4971,11 @@ def compute_adaptive_bad_threshold(
                 p75_b = float(np.percentile(vals_b, 75.0))
                 q75_50 = p75_b / p50_b
                 # 1) 单峰连续异方差重尾判据（严格仅对非势变量的率/支路通道生效）：
-                #    势变量（标幺电压、流体压力、温度、比焓）属有界同量级势场，其 q75_50 > 1.72 源于 15%~20% 强粗差污染 P75
-                if (not is_pot_group) and 1.72 < q75_50 <= 6.0 and scale_raw > 1.6:
+                #    利用半正态 75% 崩溃点下四分位尺度 s25 = Q25 / 0.318639 区分“全桶真实重尾背景噪声”
+                #    与“洁净底噪遭少数粗差局部淹没引发的右偏假重尾”（后者 s25 <= 1.20，严禁按 Q75 放大）
+                p25_b_chk = float(np.percentile(vals_b, 25.0))
+                s25_b_chk = p25_b_chk / 0.31863936396437514
+                if (not is_pot_group) and 1.72 < q75_50 <= 6.0 and scale_raw > 1.6 and s25_b_chk > 1.20:
                     scale_q75 = p75_b / 1.150349380376008
                     scale_raw = max(scale_raw, min(scale_q75, 2.5 * scale_raw))
                 # 2) 高崩溃点幂等投影分解紧支集亚高斯包络判据：
@@ -4989,12 +5034,12 @@ def compute_adaptive_bad_threshold(
                             sub_gauss_phys = float(mult_subg * m_half_est)
                         else:
                             sub_gauss_thr = max(tau_scale, mult_subg * m_half_est)
-        eff_scale_b = _apply_scale_memory(int(b_key), scale_raw)
+        eff_scale_b = _apply_scale_memory(int(b_key), scale_raw, sample_count=int(vals_b.size))
         if eff_scale_b <= inflate_gate:
             return None
         thr_val = max(tau_scale, tau_scale * eff_scale_b)
         if sub_gauss_thr is not None:
-            subg_ratio = _apply_scale_memory(int(b_key) + 1_000_000, sub_gauss_thr / max(tau_scale, 1.0e-9))
+            subg_ratio = _apply_scale_memory(int(b_key) + 1_000_000, sub_gauss_thr / max(tau_scale, 1.0e-9), sample_count=int(vals_b.size))
             thr_val = max(tau_scale, min(thr_val, tau_scale * subg_ratio))
         if (
             signed_norm is not None
@@ -5184,6 +5229,20 @@ def compute_adaptive_bad_threshold(
         mu_arr = np.where(same_sign, np.minimum(np.abs(zv_arr), np.abs(ze_arr)), 0.0)
         rate_set = {int(g) for g in rate_group_ids} if rate_group_ids else set()
 
+        def _spearman_corr_fast(x_vec: np.ndarray, y_vec: np.ndarray) -> float:
+            """纯 NumPy O(n log n) Spearman 秩相关系数，用于检验乘性异方差单调递增可辨识性。"""
+            n_s = int(x_vec.size)
+            if n_s < 8:
+                return 0.0
+            rx = np.empty(n_s, dtype=np.float64)
+            ry = np.empty(n_s, dtype=np.float64)
+            rx[np.argsort(x_vec, kind="mergesort")] = np.arange(n_s, dtype=np.float64)
+            ry[np.argsort(y_vec, kind="mergesort")] = np.arange(n_s, dtype=np.float64)
+            rx -= rx.mean()
+            ry -= ry.mean()
+            denom = float(np.sqrt(np.dot(rx, rx) * np.dot(ry, ry)))
+            return float(np.dot(rx, ry) / denom) if denom > 1.0e-12 else 0.0
+
         def _calibrate_rate_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
             apply_c = chan_mask & (w_arr > 0.0)
@@ -5192,34 +5251,89 @@ def compute_adaptive_bad_threshold(
             hw_c = apply_c & (w_arr > 0.5)
             stat_base_c = hw_c if int(np.count_nonzero(hw_c)) >= 16 else apply_c
             stat_c = _eff_scale_mask(stat_base_c, min_req=16)
+            n_stat_c = int(np.count_nonzero(stat_c))
+            if n_stat_c < 16:
+                return
             mu_c = mu_arr[stat_c]
             q50_mu = float(np.median(mu_c))
             q88_mu = float(np.percentile(mu_c, 88.0))
             if q88_mu <= 1.0e-4 or q88_mu < 1.6 * max(q50_mu, 1.0e-6):
                 return
+            q45_mu = float(np.percentile(mu_c, 45.0))
             q65_mu = max(float(np.percentile(mu_c, 65.0)), 1.0e-4)
+            light_m = stat_c & (mu_arr <= q45_mu)
             heavy_m = stat_c & (mu_arr >= q65_mu)
-            if int(np.count_nonzero(heavy_m)) < 6:
+            if int(np.count_nonzero(heavy_m)) < 6 or int(np.count_nonzero(light_m)) < 6:
                 return
+
             sw_mu_h = sqrt_w_all[heavy_m] * mu_arr[heavy_m]
             norm_h = deatt_norm_arr[heavy_m]
-            rel_h = norm_h / np.maximum(sw_mu_h, 1.0e-9)
-            # 仅当重载集确实存在显著超标残差（P80 > 1.8）且混入大量准零自由度插值点（norm <= 0.02）时剥离零点稀释，
-            # 确保纯小高斯噪声算例（P80 << 1.8）严格保持零膨胀退化性。
-            if rel_h.size >= 16 and float(np.percentile(norm_h, 80.0)) > 1.8:
+            norm_l = deatt_norm_arr[light_m]
+            # 仅当重载集存在显著超标残差（P80 > 1.8）且混入大量准零自由度插值点时剥离零点稀释
+            if norm_h.size >= 16 and float(np.percentile(norm_h, 80.0)) > 1.8:
                 pos_h_m = norm_h > 2.0e-2
-                if int(np.count_nonzero(~pos_h_m)) * 4 >= rel_h.size and int(np.count_nonzero(pos_h_m)) >= 8:
-                    rel_h = rel_h[pos_h_m]
+                if int(np.count_nonzero(~pos_h_m)) * 4 >= norm_h.size and int(np.count_nonzero(pos_h_m)) >= 8:
+                    norm_h = norm_h[pos_h_m]
                     sw_mu_h = sw_mu_h[pos_h_m]
-            alpha_eff = min(robust_half_normal_scale(rel_h), 0.85)
+            if norm_l.size >= 16 and float(np.percentile(norm_l, 80.0)) > 1.8:
+                pos_l_m = norm_l > 2.0e-2
+                if int(np.count_nonzero(~pos_l_m)) * 4 >= norm_l.size and int(np.count_nonzero(pos_l_m)) >= 8:
+                    norm_l = norm_l[pos_l_m]
+
+            s_light = float(robust_half_normal_scale(norm_l))
+            s_heavy = float(robust_half_normal_scale(norm_h))
+            # 异方差单调可辨识检验：乘性模型 Var(r_tilde) = s0^2 + (alpha * sqrt(w) * mu)^2
+            # 必然满足重载层方差显著高于轻载层，且幅值与残差正相关（阻断粗差均匀/反向淹没伪造乘性噪声）
+            sw_mu_stat = sqrt_w_all[stat_c] * mu_c
+            norm_stat = deatt_norm_arr[stat_c]
+            rho_het = _spearman_corr_fast(sw_mu_stat, norm_stat)
+            het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (rho_het > 0.15)
+            if het_identifiable:
+                # 扣除轻载加性底噪 s_light，求净乘性增量 sqrt(max(0, norm_h^2 - s_light^2)) / (sqrt(w)*mu)
+                excess_h = np.sqrt(np.maximum(0.0, norm_h * norm_h - s_light * s_light))
+                rel_h = excess_h / np.maximum(sw_mu_h, 1.0e-9)
+                alpha_cur = min(robust_half_normal_scale(rel_h), 0.85)
+            else:
+                alpha_cur = 0.0
+
             het_mem_key = -20000 - int(g_key)
+            het_n_key = ("__n__", het_mem_key)
+            alpha_eff = alpha_cur
             if bucket_scale_memory is not None and het_mem_key in bucket_scale_memory:
-                alpha_eff = max(alpha_eff, 0.92 * float(bucket_scale_memory[het_mem_key]))
+                mem_a = float(bucket_scale_memory[het_mem_key])
+                n_ref_h = int(bucket_scale_memory.get(het_n_key, 0)) if isinstance(bucket_scale_memory, dict) else 0
+                if n_ref_h > 0 and n_stat_c <= n_ref_h:
+                    frac_h = min(0.85, max(0.0, 1.0 - float(n_stat_c) / float(n_ref_h)))
+                    rho_tr_h = _half_normal_quantile(0.5 * (1.0 - frac_h)) / 0.6744897501960817
+                else:
+                    rho_tr_h = 1.0
+                # 删坏后若净乘性系数骤降超截尾理论下界（或单调性被证伪），释放首轮粗差淹没污染的历史异方差记忆
+                if (
+                    n_ref_h > 0
+                    and n_stat_c < n_ref_h
+                    and (
+                        (not het_identifiable)
+                        or (mem_a > 0.0 and alpha_cur < 0.55 * max(rho_tr_h, 0.25) * mem_a)
+                    )
+                ):
+                    if update_scale_memory:
+                        if alpha_cur > 0.0 and alpha_cur * float(np.median(sw_mu_h)) > 1.35:
+                            bucket_scale_memory[het_mem_key] = alpha_cur
+                            bucket_scale_memory[het_n_key] = n_stat_c
+                        else:
+                            bucket_scale_memory.pop(het_mem_key, None)
+                            bucket_scale_memory.pop(het_n_key, None)
+                    alpha_eff = alpha_cur
+                else:
+                    alpha_eff = max(alpha_cur, 0.92 * mem_a)
             # 仅当重载集确实表现出显著超加性比例噪声（> 1.35）时激活异方差包络，保证纯高斯加性小噪声算例 100% 退化回原阈值
             if alpha_eff * float(np.median(sw_mu_h)) <= 1.35:
                 return
             if bucket_scale_memory is not None and update_scale_memory:
-                bucket_scale_memory[het_mem_key] = max(bucket_scale_memory.get(het_mem_key, 0.0), alpha_eff)
+                prev_a = float(bucket_scale_memory.get(het_mem_key, 0.0))
+                if alpha_eff >= prev_a:
+                    bucket_scale_memory[het_mem_key] = alpha_eff
+                    bucket_scale_memory[het_n_key] = n_stat_c
             # 统计估计优先采用高权子集，但包络补偿覆盖率通道内全部真实有效测点（含异构权重 w <= 0.5 的真实重载测点）
             idx_c = np.flatnonzero(apply_c)
             base_add = (
@@ -5373,6 +5487,12 @@ def compute_adaptive_bad_threshold(
                     high_j = stat_j & (nu_raw >= high_cut)
             if high_j is None or int(np.count_nonzero(high_j)) < 6:
                 return
+            low_j = stat_j & (~high_j)
+            s_low_j = (
+                float(robust_half_normal_scale(deatt_norm_arr[low_j]))
+                if int(np.count_nonzero(low_j)) >= 6
+                else 0.0
+            )
             sw_nu_h = sqrt_w_all[high_j] * nu_capped_all[high_j]
             norm_hj = deatt_norm_arr[high_j]
             if norm_hj.size >= 12 and float(np.percentile(norm_hj, 80.0)) > 1.8:
@@ -5380,8 +5500,17 @@ def compute_adaptive_bad_threshold(
                 if int(np.count_nonzero(~pos_hj)) * 4 >= norm_hj.size and int(np.count_nonzero(pos_hj)) >= 6:
                     norm_hj = norm_hj[pos_hj]
                     sw_nu_h = sw_nu_h[pos_hj]
-            sigma_x_ind = robust_half_normal_scale(norm_hj / np.maximum(sw_nu_h, 1.0e-12))
-            sigma_x_body = 0.0
+            s_high_j = float(robust_half_normal_scale(norm_hj))
+            # 状态微扰诱导异方差可辨识检验：高灵敏层残差尺度须显著高于低灵敏层，并扣除低灵敏加性本底求净诱导抖动
+            jac_identifiable = s_high_j > 1.25 * max(1.0, s_low_j)
+            if jac_identifiable:
+                excess_hj = np.sqrt(np.maximum(0.0, norm_hj * norm_hj - s_low_j * s_low_j))
+                sigma_x_ind_cur = robust_half_normal_scale(excess_hj / np.maximum(sw_nu_h, 1.0e-12))
+            else:
+                sigma_x_ind_cur = 0.0
+
+            sigma_x_body_cur = 0.0
+            n_body_j = 0
             if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 2.5 * med_sw_nu:
                 sw_body_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
                 body_j = (
@@ -5390,24 +5519,68 @@ def compute_adaptive_bad_threshold(
                     & (nu_raw <= 4.0 * med_nu)
                     & ((sqrt_w_all * nu_capped_all) >= sw_body_cut)
                 )
-                if int(np.count_nonzero(body_j)) >= 12 and float(np.median(deatt_norm_arr[body_j])) > 2.5:
-                    sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
-                    sigma_x_body = robust_half_normal_scale(deatt_norm_arr[body_j] / np.maximum(sw_nu_b, 1.0e-12))
+                n_body_j = int(np.count_nonzero(body_j))
+                if n_body_j >= 12 and float(np.median(deatt_norm_arr[body_j])) > 2.5:
+                    low_bj = stat_j & (~body_j)
+                    s_low_bj = (
+                        float(robust_half_normal_scale(deatt_norm_arr[low_bj]))
+                        if int(np.count_nonzero(low_bj)) >= 6
+                        else 0.0
+                    )
+                    norm_bj = deatt_norm_arr[body_j]
+                    if float(robust_half_normal_scale(norm_bj)) > 1.25 * max(1.0, s_low_bj):
+                        sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
+                        excess_bj = np.sqrt(np.maximum(0.0, norm_bj * norm_bj - s_low_bj * s_low_bj))
+                        sigma_x_body_cur = robust_half_normal_scale(excess_bj / np.maximum(sw_nu_b, 1.0e-12))
+
             jac_mem_key = -40000 - int(g_key)
             body_mem_key = -45000 - int(g_key)
-            if bucket_scale_memory is not None and jac_mem_key in bucket_scale_memory:
-                sigma_x_ind = max(sigma_x_ind, 0.92 * float(bucket_scale_memory[jac_mem_key]))
-            if bucket_scale_memory is not None and body_mem_key in bucket_scale_memory:
-                sigma_x_body = max(sigma_x_body, 0.92 * float(bucket_scale_memory[body_mem_key]))
-            has_ind_eff = sigma_x_ind * float(np.median(sw_nu_h)) > 1.65
+            n_stat_j = int(nu_s.size)
+
+            def _resolve_jac_mem(mkey: int, cur_v: float, identifiable: bool, n_now: int, min_prod_scale: float, gate_prod: float) -> float:
+                nkey = ("__n__", mkey)
+                if bucket_scale_memory is not None and mkey in bucket_scale_memory:
+                    mv = float(bucket_scale_memory[mkey])
+                    n_ref_j = int(bucket_scale_memory.get(nkey, 0)) if isinstance(bucket_scale_memory, dict) else 0
+                    if n_ref_j > 0 and n_now > 0 and n_now <= n_ref_j:
+                        fj = min(0.85, max(0.0, 1.0 - float(n_now) / float(n_ref_j)))
+                        rtr = _half_normal_quantile(0.5 * (1.0 - fj)) / 0.6744897501960817
+                    else:
+                        rtr = 1.0
+                    if (
+                        n_ref_j > 0
+                        and n_now > 0
+                        and n_now < n_ref_j
+                        and (
+                            (not identifiable)
+                            or (mv > 0.0 and cur_v < 0.55 * max(rtr, 0.25) * mv)
+                        )
+                    ):
+                        if update_scale_memory:
+                            if cur_v > 0.0 and cur_v * min_prod_scale > gate_prod:
+                                bucket_scale_memory[mkey] = cur_v
+                                bucket_scale_memory[nkey] = n_now
+                            else:
+                                bucket_scale_memory.pop(mkey, None)
+                                bucket_scale_memory.pop(nkey, None)
+                        return cur_v
+                    return max(cur_v, 0.92 * mv)
+                return cur_v
+
+            med_sw_h_j = float(np.median(sw_nu_h))
+            sigma_x_ind = _resolve_jac_mem(jac_mem_key, sigma_x_ind_cur, jac_identifiable, n_stat_j, med_sw_h_j, 1.65)
+            sigma_x_body = _resolve_jac_mem(body_mem_key, sigma_x_body_cur, sigma_x_body_cur > 0.0, n_stat_j, max(med_sw_nu, 1.0e-12), 0.65)
+            has_ind_eff = sigma_x_ind * med_sw_h_j > 1.65
             has_body_eff = sigma_x_body * max(med_sw_nu, 1.0e-12) > 0.65
             if not has_ind_eff and not has_body_eff:
                 return
             if bucket_scale_memory is not None and update_scale_memory:
-                if has_ind_eff:
-                    bucket_scale_memory[jac_mem_key] = max(bucket_scale_memory.get(jac_mem_key, 0.0), sigma_x_ind)
-                if has_body_eff:
-                    bucket_scale_memory[body_mem_key] = max(bucket_scale_memory.get(body_mem_key, 0.0), sigma_x_body)
+                if has_ind_eff and sigma_x_ind >= float(bucket_scale_memory.get(jac_mem_key, 0.0)):
+                    bucket_scale_memory[jac_mem_key] = sigma_x_ind
+                    bucket_scale_memory[("__n__", jac_mem_key)] = n_stat_j
+                if has_body_eff and sigma_x_body >= float(bucket_scale_memory.get(body_mem_key, 0.0)):
+                    bucket_scale_memory[body_mem_key] = sigma_x_body
+                    bucket_scale_memory[("__n__", body_mem_key)] = n_stat_j
             idx_j = np.flatnonzero(apply_j)
             base_cur = (
                 (per_row_thr[idx_j] / max(tau_scale, 1.0e-9))
