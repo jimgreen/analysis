@@ -210,7 +210,11 @@ def compute_electric_fast_row_thresholds(
             w_cur,
             fast_lev,
             is_pseudo=base_is_pseudo,
-            converged=bool(res_obj.converged),
+            converged=bool(
+            res_obj.converged
+            and not getattr(res_obj, "_iter_capped", False)
+            and not getattr(res_obj, "_coarse_stopped", False)
+        ),
         )
     else:
         fast_norm = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
@@ -252,7 +256,11 @@ def compute_electric_fast_row_thresholds(
         jacobian_row_norms=jac_norms_fast,
         bucket_scale_memory=bucket_scale_memory,
         update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
-        converged=bool(res_obj.converged),
+        converged=bool(
+            res_obj.converged
+            and not getattr(res_obj, "_iter_capped", False)
+            and not getattr(res_obj, "_coarse_stopped", False)
+        ),
         min_bucket_size=12 if group_ids is not None else 30,
     )
     return r_thr, fast_norm, fast_lev, fast_crit, z_vals_fast, z_est_thr_fast
@@ -536,7 +544,8 @@ def collect_kkt_boundary_certificate_candidates(
         tol_rel=float(tol_rel),
     )
     out: List[Tuple[float, int, Measurement]] = []
-    gate = max(float(score_floor), 3.0)
+    sf_val = float(score_floor)
+    gate = max(sf_val, 3.0) if np.isfinite(sf_val) else 3.0
     for r_i in cert_rows:
         if int(mt_arr[r_i]) in voltage_pseudo_codes:
             continue
@@ -565,6 +574,7 @@ def run_post_bdr_re_inclusion_stage(
     objective_scale: float = 0.5,
     ratio: float = 0.55,
     max_u_ratio: float = 0.85,
+    row_thresholds: Optional[np.ndarray] = None,
 ) -> Tuple[bool, Any, List[Any], np.ndarray, np.ndarray]:
     """统一终解后验一致性事务性重纳入引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -604,8 +614,13 @@ def run_post_bdr_re_inclusion_stage(
         except Exception as _ra_exc:  # noqa: BLE001
             warn_suppressed_exception("稳健终解一致性重纳入", _ra_exc)
             return False, result, removed, masked_weights, masked_values
-        tau_r = max(float(base_threshold), 3.0)
-        gate_r = float(ratio) * tau_r
+        bt_r = float(base_threshold)
+        tau_r = max(bt_r, 3.0) if np.isfinite(bt_r) else 3.0
+        rt_arr_r = (
+            np.asarray(row_thresholds, dtype=np.float64).ravel()
+            if (row_thresholds is not None and int(np.asarray(row_thresholds).size) == n_base)
+            else None
+        )
         ra_pos_r: List[int] = []
         ra_rows_r: List[int] = []
         seen_r: Set[int] = set()
@@ -614,7 +629,12 @@ def run_post_bdr_re_inclusion_stage(
                 continue
             w_o = float(w_base_arr[r_int])
             rp = float(r_post_all[r_int])
-            if np.isfinite(w_o) and w_o > 0.0 and np.isfinite(rp) and math.sqrt(w_o) * abs(rp) <= gate_r:
+            tau_i_r = (
+                float(rt_arr_r[r_int])
+                if (rt_arr_r is not None and np.isfinite(rt_arr_r[r_int]) and float(rt_arr_r[r_int]) > 0.0)
+                else tau_r
+            )
+            if np.isfinite(w_o) and w_o > 0.0 and np.isfinite(rp) and math.sqrt(w_o) * abs(rp) <= float(ratio) * tau_i_r:
                 ra_pos_r.append(pos_i)
                 if r_int not in seen_r:
                     seen_r.add(r_int)
@@ -629,6 +649,9 @@ def run_post_bdr_re_inclusion_stage(
         res_vec = getattr(result, "residual", None)
         if res_vec is not None and int(np.asarray(res_vec).size) == n_base:
             res_vec[ra_rows_r] = r_post_all[ra_rows_r]
+            z_est_vec = getattr(result, "z_est", None)
+            if z_est_vec is not None and int(np.asarray(z_est_vec).size) == n_base:
+                z_est_vec[ra_rows_r] = z_base_arr[ra_rows_r] - r_post_all[ra_rows_r]
             if np.isfinite(float(getattr(result, "objective", np.nan))):
                 result.objective = float(result.objective) + float(objective_scale) * float(
                     np.dot(w_base_arr[ra_rows_r], r_post_all[ra_rows_r] ** 2)
@@ -681,6 +704,7 @@ def run_post_bdr_re_inclusion_stage(
         objective_scale=objective_scale,
         ratio=ratio,
         max_u_ratio=max_u_ratio,
+        row_thresholds=row_thresholds,
     )
     if ok and ra_rows:
         active_mask[ra_rows] = True
@@ -990,6 +1014,7 @@ def run_transactional_post_bdr_re_inclusion(
     objective_scale: float = 0.5,
     ratio: float = 0.55,
     max_u_ratio: float = 0.85,
+    row_thresholds: Optional[np.ndarray] = None,
 ) -> Tuple[bool, Any, List[int], List[int]]:
     """通用事务性终解后验一致性重纳入编排（五路统一核心）。
 
@@ -1011,7 +1036,8 @@ def run_transactional_post_bdr_re_inclusion(
         if _bdr_ug_reinc():
             # 终轮由割线/Huber 降权收敛时，原始权重 WLS 本身发散，跳过必败的原始权重重纳入试探
             return False, result, [], []
-    tau = max(float(base_threshold), 3.0)
+    bt_val = float(base_threshold)
+    tau = max(bt_val, 3.0) if np.isfinite(bt_val) else 3.0
     w_arr = np.asarray(orig_weights, dtype=np.float64)
     z_arr = np.asarray(orig_z, dtype=np.float64)
     excl = excluded_rows if excluded_rows is not None else set()
@@ -1023,10 +1049,14 @@ def run_transactional_post_bdr_re_inclusion(
             r_post_vec = None
             z_post = np.asarray(eval_z_post_fn(result.x), dtype=np.float64)
         n_vec = int(r_post_vec.size if r_post_vec is not None else z_post.size)
+        rt_arr_t = (
+            np.asarray(row_thresholds, dtype=np.float64).ravel()
+            if (row_thresholds is not None and int(np.asarray(row_thresholds).size) >= n_vec)
+            else None
+        )
         ra_pos: List[int] = []
         ra_rows: List[int] = []
         seen_ra_rows: Set[int] = set()
-        gate = float(ratio) * tau
         for pos_i, row_i in enumerate(removed_rows_by_pos):
             r_int = int(row_i)
             if r_int < 0 or r_int >= n_vec or r_int >= w_arr.size or r_int in excl:
@@ -1035,7 +1065,12 @@ def run_transactional_post_bdr_re_inclusion(
             if not np.isfinite(w_orig) or w_orig <= 0.0:
                 continue
             rp = float(r_post_vec[r_int]) if r_post_vec is not None else (float(z_arr[r_int]) - float(z_post[r_int]))
-            if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= gate:
+            tau_i_t = (
+                float(rt_arr_t[r_int])
+                if (rt_arr_t is not None and np.isfinite(rt_arr_t[r_int]) and float(rt_arr_t[r_int]) > 0.0)
+                else tau
+            )
+            if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= float(ratio) * tau_i_t:
                 ra_pos.append(pos_i)
                 if r_int not in seen_ra_rows:
                     seen_ra_rows.add(r_int)
@@ -1057,14 +1092,20 @@ def run_transactional_post_bdr_re_inclusion(
                     u_new = np.sqrt(np.maximum(w_arr[ra_rows], 0.0)) * np.abs(np.asarray(trial_r_sub, dtype=np.float64))
                     orig_obj = float(getattr(result, "objective", float("inf")))
                     trial_obj = float(getattr(trial_res, "objective", float("inf")))
-                    # 按 objective_scale 对齐目标增幅上界：0.5 口径为 0.8*tau^2/行，1.0 口径（fluid_se）对称放宽为 1.6*tau^2/行
-                    obj_cap = max(
-                        orig_obj * 1.5 + 1.0e-2,
-                        orig_obj + (1.6 * max(float(objective_scale), 0.25)) * float(len(ra_rows)) * (tau * tau),
-                    )
+                    if rt_arr_t is not None:
+                        _rt_sub = rt_arr_t[np.asarray(ra_rows, dtype=np.intp)]
+                        tau_sub = np.where(np.isfinite(_rt_sub) & (_rt_sub > 0.0), _rt_sub, tau)
+                    else:
+                        tau_sub = np.full(len(ra_rows), tau, dtype=np.float64)
+                    # 按 objective_scale 对齐目标增幅上界：orig_obj 非有限时不绕过护栏，改以纯增幅上限约束
+                    add_cap = (1.6 * max(float(objective_scale), 0.25)) * float(np.dot(tau_sub, tau_sub))
+                    if np.isfinite(orig_obj):
+                        obj_cap = max(orig_obj * 1.5 + 1.0e-2, orig_obj + add_cap)
+                    else:
+                        obj_cap = add_cap + 1.0e-2
                     if (
                         np.all(np.isfinite(u_new))
-                        and float(np.max(u_new)) <= float(max_u_ratio) * tau
+                        and bool(np.all(u_new <= float(max_u_ratio) * tau_sub))
                         and np.isfinite(trial_obj)
                         and trial_obj <= obj_cap
                     ):
@@ -1138,66 +1179,79 @@ def run_terminal_huber_fallback_stage(
             getattr(estimator, "_last_estimate_aat_runtime", None),
             getattr(estimator, "_last_factor_snapshot", None),
         )
-
-    for seed in seeds:
-        if seed is None:
-            continue
-        try:
-            warm_hb = run_huber_irls_warmup(
-                evaluate_fn,
-                residual_fn,
-                jacobian_fn,
-                seed,
-                w_base,
-                prot,
-                **warmup_kwargs,
-            )
-        except Exception:
-            warm_hb = None
-        if warm_hb is None:
-            continue
-        x_hb, r_hb, _ = warm_hb
-        if (
-            not np.all(np.isfinite(x_hb))
-            or int(r_hb.size) != int(w_base.size)
-            or not np.all(np.isfinite(r_hb))
-        ):
-            continue
-        w_hb_eff = w_base.copy()
-        weights_modified = False
-        if np.any(real_m):
-            u_hb = np.sqrt(np.maximum(w_hb_eff[real_m], 0.0)) * np.abs(r_hb[real_m])
-            fin_u = u_hb[np.isfinite(u_hb)]
-            bg_hb = max(1.0, float(robust_half_normal_scale(fin_u))) if fin_u.size else 1.0
-            c_hb = float(huber_k) * bg_hb
-            over_hb = u_hb > c_hb
-            if np.any(over_hb):
-                idx_hb = np.flatnonzero(real_m)[over_hb]
-                w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
-                weights_modified = True
-        try:
-            hb_fin = estimate_final_fn(x_hb, w_hb_eff)
-        except Exception:
-            hb_fin = None
-        if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
-            if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
-                hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
-            hb_fin._robust_reweighted_converged = True
+    shared_factor_dirty = False
+    succeeded = False
+    try:
+        for seed in seeds:
+            if seed is None:
+                continue
+            try:
+                warm_hb = run_huber_irls_warmup(
+                    evaluate_fn,
+                    residual_fn,
+                    jacobian_fn,
+                    seed,
+                    w_base,
+                    prot,
+                    **warmup_kwargs,
+                )
+            except Exception:
+                warm_hb = None
+            if warm_hb is None:
+                continue
+            x_hb, r_hb, _ = warm_hb
+            if (
+                not np.all(np.isfinite(x_hb))
+                or int(r_hb.size) != int(w_base.size)
+                or not np.all(np.isfinite(r_hb))
+            ):
+                continue
+            w_hb_eff = w_base.copy()
+            weights_modified = False
+            if np.any(real_m):
+                u_hb = np.sqrt(np.maximum(w_hb_eff[real_m], 0.0)) * np.abs(r_hb[real_m])
+                fin_u = u_hb[np.isfinite(u_hb)]
+                bg_hb = max(1.0, float(robust_half_normal_scale(fin_u))) if fin_u.size else 1.0
+                c_hb = float(huber_k) * bg_hb
+                over_hb = u_hb > c_hb
+                if np.any(over_hb):
+                    idx_hb = np.flatnonzero(real_m)[over_hb]
+                    w_hb_eff[idx_hb] *= np.maximum(c_hb / np.maximum(u_hb[over_hb], 1.0e-12), 1.0e-4)
+                    weights_modified = True
             if weights_modified:
-                # 软化权重收敛的因子与原始权重口径不一致：失效缓存并延迟精确刷新，避免杠杆率失真
-                hb_fin._factor_deferred = True
-                hb_fin.gain = None
-                if estimator is not None:
-                    estimator._last_estimate_cholmod_factor = None
-                    estimator._last_estimate_linear_factor = None
-                    estimator._last_factor_snapshot = None
-            return True, hb_fin
-    if estimator is not None and saved_est_snap is not None:
-        estimator._last_estimate_cholmod_factor = saved_est_snap[0]
-        estimator._last_estimate_linear_factor = saved_est_snap[1]
-        estimator._last_estimate_aat_runtime = saved_est_snap[2]
-        estimator._last_factor_snapshot = saved_est_snap[3]
-    return False, result
+                shared_factor_dirty = True
+            try:
+                hb_fin = estimate_final_fn(x_hb, w_hb_eff)
+            except Exception:
+                hb_fin = None
+            if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
+                if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
+                    hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
+                hb_fin._robust_reweighted_converged = True
+                if weights_modified:
+                    # 软化权重收敛的因子与原始权重口径不一致：失效缓存并延迟精确刷新，避免杠杆率失真
+                    hb_fin._factor_deferred = True
+                    hb_fin.gain = None
+                    if estimator is not None:
+                        estimator._last_estimate_cholmod_factor = None
+                        estimator._last_estimate_linear_factor = None
+                        estimator._last_factor_snapshot = None
+                succeeded = True
+                return True, hb_fin
+        return False, result
+    finally:
+        if (not succeeded) and estimator is not None and saved_est_snap is not None:
+            if shared_factor_dirty:
+                # 软权精解可能已原位改写共享 CHOLMOD/PARDISO 句柄，失败回滚时强制失效缓存，绝不复挂失配旧因子
+                estimator._last_estimate_cholmod_factor = None
+                estimator._last_estimate_linear_factor = None
+                estimator._last_estimate_aat_runtime = saved_est_snap[2]
+                estimator._last_factor_snapshot = None
+            else:
+                estimator._last_estimate_cholmod_factor = saved_est_snap[0]
+                estimator._last_estimate_linear_factor = saved_est_snap[1]
+                estimator._last_estimate_aat_runtime = saved_est_snap[2]
+                estimator._last_factor_snapshot = saved_est_snap[3]
 
 
 def remap_bad_items_for_sliced_result(
@@ -1348,6 +1402,7 @@ class WoodburyAnchorState:
 
     __slots__ = (
         "factor",
+        "factor_version",
         "H",
         "weights",
         "x",
@@ -1358,12 +1413,29 @@ class WoodburyAnchorState:
 
     def __init__(self) -> None:
         self.factor: Any = None
+        self.factor_version: Optional[int] = None
         self.H: Any = None
         self.weights: Optional[np.ndarray] = None
         self.x: Optional[np.ndarray] = None
         self.leverage: Optional[np.ndarray] = None
         self.removed_rows: List[int] = []
         self.u_cache: Dict[Any, Any] = {}
+
+    @staticmethod
+    def _dedup_rows(rows: Sequence[int]) -> List[int]:
+        seen: Set[int] = set()
+        out: List[int] = []
+        for r in rows:
+            ri = int(r)
+            if ri not in seen:
+                seen.add(ri)
+                out.append(ri)
+        return out
+
+    def _factor_version_matches(self, fac: Any) -> bool:
+        if fac is None or fac is not self.factor:
+            return False
+        return getattr(fac, "_numeric_version", None) == self.factor_version
 
     def reset(
         self,
@@ -1383,6 +1455,7 @@ class WoodburyAnchorState:
             and getattr(res_obj, "x", None) is not None
         ):
             self.factor = exact_fac
+            self.factor_version = getattr(exact_fac, "_numeric_version", None)
             self.H = clone_csr_data_shallow(res_obj.H)
             self.weights = weights_arr.copy()
             self.x = res_obj.x.copy()
@@ -1390,6 +1463,7 @@ class WoodburyAnchorState:
             self.removed_rows = []
         else:
             self.factor = None
+            self.factor_version = None
             self.H = None
             self.weights = None
             self.x = None
@@ -1399,6 +1473,7 @@ class WoodburyAnchorState:
     def clear(self) -> None:
         """彻底清空锚点及列缓存（用于试算失败回滚或软化权重重解后的强制失效）。"""
         self.factor = None
+        self.factor_version = None
         self.H = None
         self.weights = None
         self.x = None
@@ -1420,18 +1495,20 @@ class WoodburyAnchorState:
     ) -> None:
         """在延迟低秩 Woodbury 步被接受后，延续已有锚点累计删行，或固化当前精确因子为新锚点。"""
         if used_anchor_wb and wb_cum_rows is not None:
-            self.removed_rows = [int(r) for r in wb_cum_rows]
+            self.removed_rows = self._dedup_rows(wb_cum_rows)
         else:
             self.u_cache.clear()
             self.factor = cur_factor
+            self.factor_version = getattr(cur_factor, "_numeric_version", None)
             self.H = prev_H
             self.weights = prev_weights.copy()
             self.x = prev_x.copy()
             self.leverage = cur_leverage
-            self.removed_rows = [int(r) for r in add_rows]
+            self.removed_rows = self._dedup_rows(add_rows)
 
     def can_direct_propagate(self, trial_factor: Any, result_x_size: int) -> bool:
         """判断是否可直接基于持久锚点执行低秩 Woodbury 增量杠杆传播。"""
+        base_fac = getattr(trial_factor, "_factor", None)
         return (
             self.leverage is not None
             and self.factor is not None
@@ -1439,7 +1516,7 @@ class WoodburyAnchorState:
             and self.weights is not None
             and self.x is not None
             and len(self.removed_rows) > 0
-            and getattr(trial_factor, "_factor", None) is self.factor
+            and self._factor_version_matches(base_fac)
             and int(self.x.size) == int(result_x_size)
         )
 
@@ -1467,24 +1544,27 @@ class WoodburyAnchorState:
         wb_max_rank: int,
     ) -> Tuple[Optional[List[int]], Optional[np.ndarray], Any, bool, bool]:
         """决定本轮是否复用跨轮持久锚点低秩 Woodbury（累计移除 <= wb_max_rank 且相对锚点位移受控）。"""
-        add_list = [int(r) for r in add_rows]
+        add_list = self._dedup_rows(add_rows)
+        if not add_list:
+            return None, None, None, False, False
         if (
             self.factor is not None
             and self.H is not None
             and self.weights is not None
             and self.x is not None
             and shared_aat_solver is not None
-            and shared_aat_solver.last_cholmod_factor is self.factor
-            and 1 <= len(self.removed_rows) + len(add_list) <= int(wb_max_rank)
+            and self._factor_version_matches(shared_aat_solver.last_cholmod_factor)
             and prev_x.size == self.x.size
         ):
-            diff_anc = prev_x - self.x
-            disp = float(np.max(np.abs(diff_anc))) if diff_anc.size else 0.0
-            rms_disp = float(np.sqrt(float(np.dot(diff_anc, diff_anc)) / diff_anc.size)) if diff_anc.size else 0.0
-            if disp <= 5e-2:
-                return self.removed_rows + add_list, self.weights, self.H, True, True
-            if rms_disp <= 2e-3 and disp <= 0.35:
-                return self.removed_rows + add_list, self.weights, self.H, False, True
+            cum_rows = self._dedup_rows((*self.removed_rows, *add_list))
+            if 1 <= len(cum_rows) <= int(wb_max_rank):
+                diff_anc = prev_x - self.x
+                disp = float(np.max(np.abs(diff_anc))) if diff_anc.size else 0.0
+                rms_disp = float(np.sqrt(float(np.dot(diff_anc, diff_anc)) / diff_anc.size)) if diff_anc.size else 0.0
+                if disp <= 5e-2:
+                    return cum_rows, self.weights, self.H, True, True
+                if rms_disp <= 2e-3 and disp <= 0.35:
+                    return cum_rows, self.weights, self.H, False, True
         if (
             cur_factor is not None
             and not getattr(cur_factor, "is_woodbury_solver", False)
@@ -1607,15 +1687,20 @@ def finalize_masked_electric_result(
             (obj_id_key(final_res), exact_fac_only) if exact_fac_only is not None else None
         )
     prev_lin_p = getattr(estimator, "_last_estimate_linear_factor", None)
+    cur_deferred = bool(getattr(cur_res, "_factor_deferred", False))
     if (
-        isinstance(prev_lin_p, tuple)
+        not cur_deferred
+        and isinstance(prev_lin_p, tuple)
         and len(prev_lin_p) == 2
         and prev_lin_p[0] == id(cur_res)
         and prev_lin_p[1] is not None
+        and not getattr(prev_lin_p[1], "is_woodbury_solver", False)
     ):
         estimator._last_estimate_linear_factor = (obj_id_key(final_res), prev_lin_p[1])
-    elif exact_fac_only is not None:
+    elif exact_fac_only is not None and not cur_deferred:
         estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
+    else:
+        estimator._last_estimate_linear_factor = None
 
     prev_snap = getattr(estimator, "_last_factor_snapshot", None)
     if (
@@ -1806,7 +1891,7 @@ def apply_electric_bdr_screen_outcome(
 
     thr_relaxed = bool(
         fast_r_thr is not None
-        and np.any(np.asarray(fast_r_thr, dtype=np.float64) > float(threshold) + 1.0e-12)
+        and np.any(np.abs(np.asarray(fast_r_thr, dtype=np.float64) - float(threshold)) > 1.0e-12)
     )
     if status in ("fast_clean", "verified_clean") and not trial_coarse and bool(result.converged):
         if not trial_deferred:
@@ -1904,7 +1989,10 @@ def apply_electric_bdr_screen_outcome(
     if isinstance(thr_pair_scr, tuple) and len(thr_pair_scr) == 3 and thr_pair_scr[0] == id(sliced_res):
         has_updated_row_thr = True
         if thr_pair_scr[2] is not None and int(np.asarray(thr_pair_scr[2]).size) == int(keep_rows_cur.size):
-            full_thr_scr = np.full(n_base, float(thr_pair_scr[1]), dtype=np.float64)
+            if fast_r_thr is not None and int(np.asarray(fast_r_thr).size) == n_base:
+                full_thr_scr = np.asarray(fast_r_thr, dtype=np.float64).copy()
+            else:
+                full_thr_scr = np.full(n_base, float(thr_pair_scr[1]), dtype=np.float64)
             full_thr_scr[keep_rows_cur] = np.asarray(thr_pair_scr[2], dtype=np.float64)
             updated_row_thr = full_thr_scr
         else:
@@ -2412,7 +2500,11 @@ def run_electric_identify_bad_data(
         jacobian_row_norms=jac_norms,
         bucket_scale_memory=getattr(estimator, "_bdr_bucket_scale_memory", None),
         update_scale_memory=update_mem,
-        converged=bool(thr_conv),
+        converged=bool(
+            thr_conv
+            and not getattr(result, "_iter_capped", False)
+            and not getattr(result, "_coarse_stopped", False)
+        ),
         min_bucket_size=12 if elec_group_ids is not None else 30,
     )
     per_row_thr = apply_envelope_fn(

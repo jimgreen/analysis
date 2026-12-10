@@ -301,6 +301,13 @@ def check_device_bounds_violation(
     has_hi = np.isfinite(hi)
 
     both = has_lo & has_hi & (lo <= hi + 1e-12)
+    # 若存在倒置限值 (lo > hi)，仅拦截非有限量测值，不误入单边限值分支
+    inverted_limits = has_lo & has_hi & (lo > hi + 1e-12)
+    if np.any(inverted_limits):
+        inv_vals = vals[inverted_limits]
+        bad_inv = ~np.isfinite(inv_vals)
+        if np.any(bad_inv):
+            violated[np.flatnonzero(inverted_limits)[bad_inv]] = True
     if np.any(both):
         lo_b = lo[both]
         hi_b = hi[both]
@@ -603,6 +610,9 @@ def prefilter_electric_measurements(
 
     zero_weight = scope & valid & np.isfinite(weight) & (weight <= 0.0)
     if np.any(zero_weight):
+        valid[zero_weight] = False
+        status[zero_weight] = MEAS_STATUS_INVALID
+        invalidated[zero_weight] = True
         set_prefilter_reasons(reasons, zero_weight, REASON_ZERO_WEIGHT)
 
     enable_pf = bool(getattr(params, "enable_measurement_prefilter", True)) if params is not None else True
@@ -657,7 +667,9 @@ def prefilter_electric_measurements(
                 is_i = np.isin(d_mtypes, _ELECTRIC_CURRENT_CODES)
                 if np.any(is_i) and p_scale_ok:
                     vb_i = np.abs(v_base_dead[is_i])
-                    is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES)
+                    is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES) | (
+                        d_mtypes[is_i] == MEAS_TYPE_I_DC
+                    )
                     denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
                     i_base = np.where(denom_i > 1e-12, abs(float(dead_power_scale)) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
                     d_scales[is_i] = i_base
@@ -1205,8 +1217,9 @@ def apply_fluid_cross_measurement_prefilter(
                     t_cfg_lo = _opt_finite_limit(params, "prefilter_temperature_min")
                     t_cfg_hi = _opt_finite_limit(params, "prefilter_temperature_max")
                     if t_cfg_lo is None and t_cfg_hi is None:
-                        # 未显式配置温限时自动识别温标：若两测点均处于典型开尔文热网温区 (> 220K) 则按开尔文界限校验
-                        if max(t_s, t_r) > 220.0 and min(t_s, t_r) > 200.0:
+                        # 未显式配置温限时自动识别温标：若较高测点落入典型开尔文热网温区 (273.15~500K) 则按开尔文界限校验，
+                        # 防止开尔文系统出现低温坏供水表（如 100K）时错判为摄氏度反杀健康回水表（如 320K）
+                        if 273.15 <= max(t_s, t_r) <= 500.0:
                             lo_lim, hi_lim = 273.15, 500.0
                         else:
                             lo_lim, hi_lim = 0.0, 220.0
@@ -1323,7 +1336,7 @@ def prefilter_multi_energy_coupling_measurements(
                     coeff_d = getattr(cpl_obj, "water_electric_coeff", None)
                     dir_d = str(getattr(cpl_obj, "water_electric_direction", "") or "").upper()
                     e2f_tag = "E2W"
-                if coeff_d is None or float(coeff_d) <= 0.0 or p_scale <= 0.0:
+                if coeff_d is None or not np.isfinite(float(coeff_d)) or float(coeff_d) <= 0.0 or not np.isfinite(p_scale) or p_scale <= 0.0:
                     continue
                 c_val_f = float(coeff_d)
                 if ctrl_type == "P":
@@ -1338,7 +1351,7 @@ def prefilter_multi_energy_coupling_measurements(
             elif bool(getattr(plan, "steam_electric", False)):
                 coeff_s = getattr(cpl_obj, "steam_electric_coeff", None)
                 dir_s = str(getattr(cpl_obj, "steam_electric_direction", "") or "").upper()
-                if coeff_s is None or float(coeff_s) <= 0.0 or p_scale <= 0.0:
+                if coeff_s is None or not np.isfinite(float(coeff_s)) or float(coeff_s) <= 0.0 or not np.isfinite(p_scale) or p_scale <= 0.0:
                     continue
                 # 采用典型汽-凝结水比焓差或 plan 设定值参考（仅做大倍率极端冲突初筛）
                 dh_kw_ref = max(2500.0 - float(getattr(plan, "condensate_enthalpy", 419.0) or 419.0), 500.0) / 3.6
@@ -1367,18 +1380,37 @@ def prefilter_multi_energy_coupling_measurements(
             if d_exp_from_sp is not None and np.isfinite(d_exp_from_sp) and d_exp_from_sp > 1.0e-4:
                 err_c = abs(d_exp_from_c - d_exp_from_sp)
                 err_d = abs(d_meas_abs - d_exp_from_sp)
-                target_rows_d = c_rows if err_c >= err_d else d_rows
-                for r_bad in target_rows_d:
-                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                if err_c >= err_d:
+                    # 仅剔除偏离参考设定值的异常表，避免多表冗余时连坐同端健康表
+                    sp_ref = abs(float(sp_c))
+                    bad_c = [
+                        r_i for r_i in c_rows
+                        if not np.isfinite(float(z_vec[r_i]))
+                        or max(abs(float(z_vec[r_i])), sp_ref) / max(min(abs(float(z_vec[r_i])), sp_ref), 1.0e-6) > eff_dir_thr
+                    ]
+                    for r_bad in (bad_c if bad_c else c_rows):
+                        _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                else:
+                    bad_d = [
+                        r_i for r_i in d_rows
+                        if not np.isfinite(float(z_vec[r_i]))
+                        or max(abs(float(z_vec[r_i])), d_exp_from_sp) / max(min(abs(float(z_vec[r_i])), d_exp_from_sp), 1.0e-6) > eff_dir_thr
+                    ]
+                    for r_bad in (bad_d if bad_d else d_rows):
+                        _drop_row(r_bad, REASON_COUPLING_CONFLICT)
             continue
         s1 = abs(float(getattr(plan, "t1_scale", 0.0) or 0.0))
         s2 = abs(float(getattr(plan, "t2_scale", 0.0) or 0.0))
         if not (np.isfinite(s1) and np.isfinite(s2) and s1 > 1.0e-12 and s2 > 1.0e-12):
             continue
         cpl_obj = getattr(plan, "coupling", None)
-        eta = abs(float(getattr(cpl_obj, "efficiency", 1.0) or 1.0)) if cpl_obj is not None else 1.0
-        if not (np.isfinite(eta) and eta > 1.0e-6):
+        raw_eta = getattr(cpl_obj, "efficiency", None) if cpl_obj is not None else None
+        if raw_eta is None:
             eta = 1.0
+        else:
+            eta = abs(float(raw_eta))
+            if not (np.isfinite(eta) and eta > 1.0e-6):
+                continue
         # 精确对齐受控端与从属端对应的物理缩放与效率：|t2|*s2 == eta * |t1|*s1
         ctrl_is_t1 = (getattr(plan, "controlled", None) is getattr(plan, "t1", None)) or (
             getattr(plan, "controlled", None) is None
@@ -1573,7 +1605,9 @@ def tag_dead_island_unavailable_rows(
         is_i = np.isin(d_mtypes, _ELECTRIC_CURRENT_CODES)
         if np.any(is_i) and p_scale_ok:
             vb_i = np.abs(v_base_dead[is_i])
-            is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES)
+            is_dc_dev = np.isin(dt_code[d_rows[is_i]], _DC_DEVICE_CODES) | (
+                d_mtypes[is_i] == MEAS_TYPE_I_DC
+            )
             denom_i = np.where(is_dc_dev, vb_i, math.sqrt(3.0) * vb_i)
             i_base = np.where(denom_i > 1e-12, abs(float(dead_power_scale)) / np.where(denom_i > 1e-12, denom_i, 1.0), 1.0)
             d_scales[is_i] = i_base
@@ -1615,10 +1649,17 @@ def _coalesce_limit_vecs(*vecs: Optional[np.ndarray]) -> Optional[np.ndarray]:
     for v in vecs:
         if v is None:
             continue
-        arr = np.asarray(v, dtype=np.float64)
+        arr = np.asarray(v, dtype=np.float64).reshape(-1)
         if out is None:
             out = arr.copy()
         else:
+            if arr.size != out.size:
+                n_min = min(arr.size, out.size)
+                if n_min > 0:
+                    fill = (~np.isfinite(out[:n_min])) & np.isfinite(arr[:n_min])
+                    if np.any(fill):
+                        out[:n_min][fill] = arr[:n_min][fill]
+                continue
             fill = (~np.isfinite(out)) & np.isfinite(arr)
             if np.any(fill):
                 out[fill] = arr[fill]

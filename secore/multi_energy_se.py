@@ -5627,6 +5627,110 @@ class MultiEnergyEstimatorMixin:
                     ):
                         converged = True
 
+        # 跨能域平启动未收敛兜底：分域解耦热重锚（Block-Decoupled Domain Warm Re-Anchor）
+        # 当电-流体共享全局步长与全局阻尼导致某域早期大步长将另一域扭入高残差局部极小或阻尼慢爬通道时，
+        # 先分别独立求解电域与未删测流体域投影至各自物理吸引域，再执行 1 次全耦合联合精算并严格按目标单调验收。
+        # 对已收敛算例零触发、零开销。
+        if (
+            (not converged)
+            and (not getattr(self, "_in_me_decoupled_escape", False))
+            and (not self._fluid_only)
+            and bool(self.fluid_estimators)
+            and (not me_bdr_was_inexact)
+            and (not me_curv_stall_exited)
+            and (_max_iter_cap is None)
+            and (_huber_irls_k is None)
+            and (not _allow_bdr_inexact_stop)
+            and (not _allow_curvature_stall_handoff)
+            and (not _skip_terminal_alm)
+            and np.isfinite(objective)
+        ):
+            try:
+                x_dec = x.copy()
+                dec_updated = False
+                el_sl_d = self.electric_state_slice
+                el_len_d = int(el_sl_d.stop - el_sl_d.start)
+                deleg_d = self._delegate()
+                n_el_meas_d = len(self.active_measurements)
+                if deleg_d is not None and el_len_d > 0 and n_el_meas_d > 0:
+                    el_rows_d = rows[rows < n_el_meas_d]
+                    if el_rows_d.size > 0:
+                        el_meas_d = None
+                        if el_rows_d.size == n_el_meas_d and np.array_equal(el_rows_d, np.arange(n_el_meas_d, dtype=np.intp)):
+                            el_meas_d = self.active_measurements
+                        else:
+                            # 必须从电侧自有 active_measurements.table 切片（保留完整 device_pos 与标幺口径），
+                            # 严禁从缺少 device_pos 的多能合并表切片，避免触发 AC SE 未处理行跳过警告
+                            src_el_tbl = getattr(self.active_measurements, "table", None)
+                            if src_el_tbl is not None and int(src_el_tbl.idx.size) == n_el_meas_d:
+                                el_tbl_d = measurement_table_take(src_el_tbl, el_rows_d)
+                                el_meas_d = TableBackedMeasurementList(
+                                    el_tbl_d,
+                                    normalized=bool(getattr(self.active_measurements, "normalized", True)),
+                                )
+                        el_res_d = (
+                            deleg_d.estimate(el_meas_d, x0=None, verbose=False, final_diagnostics=False)
+                            if el_meas_d is not None
+                            else None
+                        )
+                        if (
+                            el_res_d is not None
+                            and el_res_d.x.size == el_len_d
+                            and np.all(np.isfinite(el_res_d.x))
+                        ):
+                            x_dec[el_sl_d] = el_res_d.x
+                            dec_updated = True
+                for fk_d, fest_d in self.fluid_estimators.items():
+                    f_sl_d = self.fluid_state_slices.get(fk_d)
+                    f_ms_d = self.fluid_measurement_slices.get(fk_d)
+                    if f_sl_d is None or f_ms_d is None:
+                        continue
+                    f_len_d = int(f_sl_d.stop - f_sl_d.start)
+                    f_rows_d = rows[(rows >= int(f_ms_d.start)) & (rows < int(f_ms_d.stop))]
+                    if f_len_d > 0 and f_rows_d.size == int(f_ms_d.stop - f_ms_d.start):
+                        snap_d = fest_d.snapshot_runtime_state()
+                        try:
+                            f_res_d = fest_d.estimate(_max_iter_cap=60, _skip_terminal_alm=True)
+                        finally:
+                            fest_d.restore_runtime_state(snap_d)
+                        if (
+                            f_res_d is not None
+                            and f_res_d.x.size == f_len_d
+                            and np.all(np.isfinite(f_res_d.x))
+                        ):
+                            x_dec[f_sl_d] = f_res_d.x
+                            dec_updated = True
+                if dec_updated:
+                    x_dec = self._apply_multi_energy_state_bounds(x_dec)
+                    self._in_me_decoupled_escape = True
+                    try:
+                        esc_me = self._estimate_multi_energy(
+                            measurement_rows=measurement_rows,
+                            x0=x_dec,
+                            verbose=verbose,
+                            final_diagnostics=final_diagnostics,
+                            observability=observability,
+                        )
+                    finally:
+                        self._in_me_decoupled_escape = False
+                    if (
+                        esc_me is not None
+                        and esc_me.converged
+                        and np.isfinite(esc_me.objective)
+                        and esc_me.objective <= objective + max(1.0e-8, 1.0e-6 * (abs(objective) + 1.0))
+                    ):
+                        if not me_pin_cache_is_shared:
+                            _me_pin_s = me_pin_solver_cache.get("solver")
+                            if _me_pin_s is not None and hasattr(_me_pin_s, "_reset_pardiso"):
+                                try:
+                                    _me_pin_s._reset_pardiso()
+                                except Exception:
+                                    pass
+                            me_pin_solver_cache.clear()
+                        return esc_me
+            except Exception as exc:
+                warn_suppressed_exception("MultiEnergyStateEstimator.decoupled_escape", exc)
+
         # 若未在最终点求雅可比且需要诊断，则在最终点补求 H 与 gain（无阻尼收敛时直接复用 aat 因子）
         if not evaluated_at_final_x:
             if final_diagnostics or H is None:

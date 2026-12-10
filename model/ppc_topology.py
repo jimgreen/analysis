@@ -323,44 +323,70 @@ def ensure_hybrid_ppc_topology(ppc: Dict) -> Dict:
     rebuild_both = ppc.get("_hybrid_converter_topology_signature") != hybrid_signature
     if rebuild_both:
         ppc["_hybrid_converter_topology_signature"] = hybrid_signature
-    if ac_ppc is not None:
-        ac_ppc["_defer_operational_island_filter"] = True
-        ensure_ac_ppc_gen_columns(ac_ppc)
-    if dc_ppc is not None:
-        dc_ppc["_defer_operational_island_filter"] = True
-    if dc_ppc is not None:
-        _attach_hybrid_dc_reference_nodes(ppc)
-    if ac_ppc is not None:
-        _attach_hybrid_ac_reference_nodes(ppc)
-    ac_signature = None
-    if ac_ppc is not None:
-        ac_signature = _ac_topology_signature(ac_ppc)
-        rebuild_both = rebuild_both or (
-            ac_ppc.get("_topology_arrays") is None
-            or ac_ppc.get("_ac_topology_signature") != ac_signature
-        )
-    dc_signature = None
-    if dc_ppc is not None:
-        dc_signature = _dc_topology_signature(dc_ppc)
-        rebuild_both = rebuild_both or (
-            dc_ppc.get("_topology_arrays") is None
-            or dc_ppc.get("_dc_topology_signature") != dc_signature
-        )
-    applied_signature = (hybrid_signature, ac_signature, dc_signature)
-    if not rebuild_both and ppc.get("_hybrid_topology_applied_signature") == applied_signature:
-        return ppc
-    if rebuild_both:
+    prev_ac_defer = (
+        ("_defer_operational_island_filter" in ac_ppc, ac_ppc.get("_defer_operational_island_filter"))
+        if ac_ppc is not None
+        else None
+    )
+    prev_dc_defer = (
+        ("_defer_operational_island_filter" in dc_ppc, dc_ppc.get("_defer_operational_island_filter"))
+        if dc_ppc is not None
+        else None
+    )
+    try:
         if ac_ppc is not None:
-            ac_ppc.pop("_topology_arrays", None)
+            ac_ppc["_defer_operational_island_filter"] = True
+            ensure_ac_ppc_gen_columns(ac_ppc)
         if dc_ppc is not None:
-            dc_ppc.pop("_topology_arrays", None)
-    if dc_ppc is not None:
-        _ensure_dc_ppc_topology_with_signature(dc_ppc, dc_signature)
-    if ac_ppc is not None:
-        _ensure_ac_ppc_topology_with_signature(ac_ppc, ac_signature)
-    _apply_hybrid_operational_island_filter(ppc)
-    ppc["_hybrid_topology_applied_signature"] = applied_signature
-    return ppc
+            dc_ppc["_defer_operational_island_filter"] = True
+        if dc_ppc is not None:
+            _attach_hybrid_dc_reference_nodes(ppc)
+        if ac_ppc is not None:
+            _attach_hybrid_ac_reference_nodes(ppc)
+        ac_signature = None
+        if ac_ppc is not None:
+            ac_signature = _ac_topology_signature(ac_ppc)
+            rebuild_both = rebuild_both or (
+                ac_ppc.get("_topology_arrays") is None
+                or ac_ppc.get("_ac_topology_signature") != ac_signature
+            )
+        dc_signature = None
+        if dc_ppc is not None:
+            dc_signature = _dc_topology_signature(dc_ppc)
+            rebuild_both = rebuild_both or (
+                dc_ppc.get("_topology_arrays") is None
+                or dc_ppc.get("_dc_topology_signature") != dc_signature
+            )
+        applied_signature = (hybrid_signature, ac_signature, dc_signature)
+        if not rebuild_both and ppc.get("_hybrid_topology_applied_signature") == applied_signature:
+            return ppc
+        if rebuild_both:
+            if ac_ppc is not None:
+                ac_ppc.pop("_topology_arrays", None)
+            if dc_ppc is not None:
+                dc_ppc.pop("_topology_arrays", None)
+        if dc_ppc is not None:
+            _ensure_dc_ppc_topology_with_signature(dc_ppc, dc_signature)
+        if ac_ppc is not None:
+            _ensure_ac_ppc_topology_with_signature(ac_ppc, ac_signature)
+        _apply_hybrid_operational_island_filter(ppc)
+        ppc["_hybrid_topology_applied_signature"] = applied_signature
+        return ppc
+    finally:
+        if ac_ppc is not None and prev_ac_defer is not None:
+            if prev_ac_defer[0]:
+                ac_ppc["_defer_operational_island_filter"] = prev_ac_defer[1]
+            else:
+                ac_ppc.pop("_defer_operational_island_filter", None)
+            if ac_ppc.get("_topology_arrays") is not None:
+                ac_ppc["_ac_topology_signature"] = _ac_topology_signature(ac_ppc)
+        if dc_ppc is not None and prev_dc_defer is not None:
+            if prev_dc_defer[0]:
+                dc_ppc["_defer_operational_island_filter"] = prev_dc_defer[1]
+            else:
+                dc_ppc.pop("_defer_operational_island_filter", None)
+            if dc_ppc.get("_topology_arrays") is not None:
+                dc_ppc["_dc_topology_signature"] = _dc_topology_signature(dc_ppc)
 
 
 def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
@@ -419,6 +445,55 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
             if auto_slack_rows.size:
                 balance_rows |= np.isin(ac_gen_rows, auto_slack_rows)
             ac_balance_islands = ac_gen_islands[balance_rows]
+        # 补计 ACAC PH 侧与外部角度参考节点所在交流孤岛
+        extra_ac_bal = []
+        ac_acac = np.asarray(ac_ppc.get("acac", np.zeros((0, 0), dtype=np.float64)), dtype=np.float64)
+        acac_in = ac_input.terminals.get("acac")
+        if ac_acac.size and acac_in is not None and acac_in.run_mask.size == ac_acac.shape[0]:
+            from .ac_array_model import ACAC_COLS as AC_ACAC_COLS, ACAC_SIDE_CONTROL_CODE as AC_ACAC_CTRL
+            valid_acac = (
+                np.asarray(acac_in.run_mask, dtype=bool)
+                & (acac_in.i_node_pos >= 0)
+                & (acac_in.j_node_pos >= 0)
+                & (acac_in.i_node_pos < ac_topology.node_ids.size)
+                & (acac_in.j_node_pos < ac_topology.node_ids.size)
+            )
+            if np.any(valid_acac):
+                vr = np.flatnonzero(valid_acac)
+                valid_acac[vr] &= (
+                    ac_topology.node_run_mask[acac_in.i_node_pos[vr]]
+                    & ac_topology.node_run_mask[acac_in.j_node_pos[vr]]
+                )
+            for n_pos, c_col in (
+                (acac_in.i_node_pos, AC_ACAC_COLS["i_control_type"]),
+                (acac_in.j_node_pos, AC_ACAC_COLS["j_control_type"]),
+            ):
+                ph_m = valid_acac & (ac_acac[:, c_col].astype(np.int64, copy=False) == AC_ACAC_CTRL["PH"])
+                if np.any(ph_m):
+                    isls = ac_topology.node_to_island_pos[n_pos[ph_m]]
+                    isls = isls[isls >= 0]
+                    if isls.size:
+                        extra_ac_bal.append(isls.astype(np.int32, copy=False))
+        ext_ac_nodes, _ = network_topology._merged_reference_metadata(
+            ac_ppc,
+            "_external_angle_reference_node_ids",
+            "_external_voltage_reference_pu",
+            network_topology.HYBRID_DCAC_AC_REFERENCE_NODE_IDS_KEY,
+            network_topology.HYBRID_DCAC_AC_REFERENCE_VALUES_KEY,
+        )
+        if ext_ac_nodes.size and ac_topology.node_ids.size:
+            ac_lookup = network_topology._make_node_pos_lookup(ac_topology.node_ids)
+            ext_pos = network_topology._map_node_positions(ext_ac_nodes, ac_lookup)
+            ext_pos = ext_pos[(ext_pos >= 0) & (ext_pos < ac_topology.node_ids.size)]
+            if ext_pos.size:
+                ext_pos = ext_pos[ac_topology.node_run_mask[ext_pos]]
+                ext_isls = ac_topology.node_to_island_pos[ext_pos]
+                ext_isls = ext_isls[ext_isls >= 0]
+                if ext_isls.size:
+                    extra_ac_bal.append(ext_isls.astype(np.int32, copy=False))
+        if extra_ac_bal:
+            ac_balance_islands = np.concatenate((ac_balance_islands, *extra_ac_bal)).astype(np.int32, copy=False)
+            ac_gen_islands = np.concatenate((ac_gen_islands, *extra_ac_bal)).astype(np.int32, copy=False)
 
     dc_gen_rows = np.empty(0, dtype=np.int32)
     dc_gen_islands = np.empty(0, dtype=np.int32)
@@ -443,32 +518,56 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 == DC_CTRL_V
             )
             dc_balance_islands = dc_gen_islands[balance_rows]
-        # 补计 DCDC 定压控制侧（V 控制）所在直流孤岛，与纯 DC 拓扑存活口径对齐
+        # 补计 DCDC 定压控制侧（V 控制）与直流外部电压参考节点所在直流孤岛，与纯 DC 拓扑存活口径对齐
         dc_dcdc = np.asarray(dc_ppc.get("dcdc", np.zeros((0, 0), dtype=np.float64)), dtype=np.float64)
         dcdc_in = dc_input.terminals.get("dcdc")
+        extra_dc_bal = []
         if dc_dcdc.size and dcdc_in is not None and dcdc_in.run_mask.size == dc_dcdc.shape[0]:
             dcdc_run = np.asarray(dcdc_in.run_mask, dtype=bool)
-            extra_dc_bal = []
-            for side_col, ctrl_col in (
-                (DC_DCDC_COLS["i_node"], DC_DCDC_COLS["i_control_type"]),
-                (DC_DCDC_COLS["j_node"], DC_DCDC_COLS["j_control_type"]),
+            valid_dcdc = (
+                dcdc_run
+                & (dcdc_in.i_node_pos >= 0)
+                & (dcdc_in.j_node_pos >= 0)
+                & (dcdc_in.i_node_pos < dc_topology.node_ids.size)
+                & (dcdc_in.j_node_pos < dc_topology.node_ids.size)
+                & (dcdc_in.i_node_pos != dcdc_in.j_node_pos)
+            )
+            if np.any(valid_dcdc):
+                vr = np.flatnonzero(valid_dcdc)
+                valid_dcdc[vr] &= (
+                    dc_topology.node_run_mask[dcdc_in.i_node_pos[vr]]
+                    & dc_topology.node_run_mask[dcdc_in.j_node_pos[vr]]
+                )
+            for side_pos_arr, ctrl_col in (
+                (dcdc_in.i_node_pos, DC_DCDC_COLS["i_control_type"]),
+                (dcdc_in.j_node_pos, DC_DCDC_COLS["j_control_type"]),
             ):
-                side_v = dcdc_run & (dc_dcdc[:, ctrl_col].astype(np.int64, copy=False) == DC_CTRL_V)
+                side_v = valid_dcdc & (dc_dcdc[:, ctrl_col].astype(np.int64, copy=False) == DC_CTRL_V)
                 if np.any(side_v):
-                    side_nodes = dc_dcdc[side_v, side_col].astype(np.int64, copy=False)
-                    side_pos = np.searchsorted(dc_topology.node_ids, side_nodes)
-                    in_b = (side_pos >= 0) & (side_pos < dc_topology.node_ids.size)
-                    if np.any(in_b):
-                        side_pos = side_pos[in_b]
-                        matched = dc_topology.node_ids[side_pos] == side_nodes[in_b]
-                        side_pos = side_pos[matched]
-                        if side_pos.size:
-                            side_isls = dc_topology.node_to_island_pos[side_pos]
-                            side_isls = side_isls[side_isls >= 0]
-                            if side_isls.size:
-                                extra_dc_bal.append(side_isls.astype(np.int32, copy=False))
-            if extra_dc_bal:
-                dc_balance_islands = np.concatenate((dc_balance_islands, *extra_dc_bal))
+                    side_isls = dc_topology.node_to_island_pos[side_pos_arr[side_v]]
+                    side_isls = side_isls[side_isls >= 0]
+                    if side_isls.size:
+                        extra_dc_bal.append(side_isls.astype(np.int32, copy=False))
+        ext_dc_nodes, _ = network_topology._merged_reference_metadata(
+            dc_ppc,
+            "_external_voltage_reference_node_ids",
+            "_external_voltage_reference_pu",
+            network_topology.HYBRID_DCAC_DC_REFERENCE_NODE_IDS_KEY,
+            network_topology.HYBRID_DCAC_DC_REFERENCE_VALUES_KEY,
+        )
+        if ext_dc_nodes.size and dc_topology.node_ids.size:
+            dc_lookup = network_topology._make_node_pos_lookup(dc_topology.node_ids)
+            ext_pos = network_topology._map_node_positions(ext_dc_nodes, dc_lookup)
+            ext_pos = ext_pos[(ext_pos >= 0) & (ext_pos < dc_topology.node_ids.size)]
+            if ext_pos.size:
+                ext_pos = ext_pos[dc_topology.node_run_mask[ext_pos]]
+                ext_isls = dc_topology.node_to_island_pos[ext_pos]
+                ext_isls = ext_isls[ext_isls >= 0]
+                if ext_isls.size:
+                    extra_dc_bal.append(ext_isls.astype(np.int32, copy=False))
+        if extra_dc_bal:
+            dc_balance_islands = np.concatenate((dc_balance_islands, *extra_dc_bal)).astype(np.int32, copy=False)
+            dc_gen_islands = np.concatenate((dc_gen_islands, *extra_dc_bal)).astype(np.int32, copy=False)
 
     ac_operational, dc_operational = network_topology.hybrid_operational_island_masks(
         ac_topology,

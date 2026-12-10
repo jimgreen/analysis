@@ -126,6 +126,7 @@ from ac_array_model import (
     BRANCH_COLS as AC_BRANCH_COLS,
     BREAK_COLS as AC_BREAK_COLS,
     BUS_COLS as AC_BUS_COLS,
+    CTRL_SLACK as AC_CTRL_SLACK,
     GEN_COLS as AC_GEN_COLS,
     LOAD_COLS as AC_LOAD_COLS,
     SHUNT_COLS as AC_SHUNT_COLS,
@@ -140,6 +141,7 @@ from dc_array_model import (
     BRANCH_COLS as DC_BRANCH_COLS,
     BREAK_COLS as DC_BREAK_COLS,
     BUS_COLS as DC_BUS_COLS,
+    CTRL_V as DC_CTRL_V,
     DCDC_COLS as DC_DCDC_COLS,
     DCDC_SIDE_CONTROL_LABEL,
     GEN_COLS as DC_GEN_COLS,
@@ -1469,7 +1471,7 @@ class HybridPowerFlowCalc:
                     continue
                 electric, reason = self._resolve_energy_endpoint(
                     electric_terminal,
-                    adjustable=False,
+                    adjustable=(coupling.control_type == "T_OUT"),
                 )
                 if electric is None:
                     self._add_multi_energy_warning(f"{coupling.table_name}:{coupling.name}: {reason}")
@@ -1506,10 +1508,11 @@ class HybridPowerFlowCalc:
                 supply_node = int(heat_network.source_supply_node_pos[source_pos])
                 return_node = int(heat_network.source_return_node_pos[source_pos])
                 heat_state_slice = self.fluid_state_slices["heat"]
+                supply_state_idx = int(heat_network.supply_temperature_state_by_node[supply_node])
                 supply_temperature_col = (
                     heat_state_slice.start
                     + heat_calc.base_temperature
-                    + int(heat_network.supply_temperature_state_by_node[supply_node])
+                    + supply_state_idx
                 )
                 return_temperature_col = (
                     heat_state_slice.start
@@ -1519,7 +1522,11 @@ class HybridPowerFlowCalc:
                 heat_temperature_eq_row = (
                     self.fluid_eq_slices["heat"].start
                     + heat_calc.hydraulic_state_count
-                    + int(heat_network.supply_temperature_state_by_node[supply_node])
+                    + supply_state_idx
+                )
+                heat_temperature_is_fixed_state = bool(
+                    heat_network.fixed_temperature_state_pos.size
+                    and np.any(heat_network.fixed_temperature_state_pos == supply_state_idx)
                 )
                 electric_setpoint = self._energy_endpoint_setpoint(electric)
                 source_flow, _flow_cols, _flow_derivatives = (
@@ -1583,6 +1590,7 @@ class HybridPowerFlowCalc:
                         supply_temperature_col=supply_temperature_col,
                         return_temperature_col=return_temperature_col,
                         heat_temperature_eq_row=heat_temperature_eq_row,
+                        heat_temperature_is_fixed_state=heat_temperature_is_fixed_state,
                         heat_capacity=heat_capacity,
                         power_scale=power_scale,
                         state_col=state_offset + plan_pos,
@@ -1648,10 +1656,11 @@ class HybridPowerFlowCalc:
                 supply_node = int(heat_network.source_supply_node_pos[source_pos])
                 return_node = int(heat_network.source_return_node_pos[source_pos])
                 heat_state_slice = self.fluid_state_slices["heat"]
+                supply_state_idx = int(heat_network.supply_temperature_state_by_node[supply_node])
                 supply_temperature_col = (
                     heat_state_slice.start
                     + heat_calc.base_temperature
-                    + int(heat_network.supply_temperature_state_by_node[supply_node])
+                    + supply_state_idx
                 )
                 return_temperature_col = (
                     heat_state_slice.start
@@ -1661,7 +1670,11 @@ class HybridPowerFlowCalc:
                 heat_temperature_eq_row = (
                     self.fluid_eq_slices["heat"].start
                     + heat_calc.hydraulic_state_count
-                    + int(heat_network.supply_temperature_state_by_node[supply_node])
+                    + supply_state_idx
+                )
+                heat_temperature_is_fixed_state = bool(
+                    heat_network.fixed_temperature_state_pos.size
+                    and np.any(heat_network.fixed_temperature_state_pos == supply_state_idx)
                 )
                 gas_setpoint = self._energy_endpoint_setpoint(gas)
                 heat_flow, _flow_cols, _flow_derivatives = (
@@ -1723,6 +1736,7 @@ class HybridPowerFlowCalc:
                         supply_temperature_col=supply_temperature_col,
                         return_temperature_col=return_temperature_col,
                         heat_temperature_eq_row=heat_temperature_eq_row,
+                        heat_temperature_is_fixed_state=heat_temperature_is_fixed_state,
                         heat_capacity=heat_capacity,
                         state_col=state_offset + plan_pos,
                         eq_row=eq_offset + plan_pos,
@@ -2030,9 +2044,13 @@ class HybridPowerFlowCalc:
                     residual[plan.electric.balance_row] += (
                         plan.electric.correction_sign * (electric_target - electric_base)
                     )
-                if plan.coupling.control_type == "P" and source_flow > 1.0e-10:
-                    boundary_delta = controlled_value - plan.supply_temperature_set
-                    residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
+                if plan.coupling.control_type == "P":
+                    if getattr(plan, "heat_temperature_is_fixed_state", False):
+                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        residual[plan.heat_temperature_eq_row] -= boundary_delta
+                    elif source_flow > 1.0e-10:
+                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
                 residual[plan.eq_row] = electric_heat_balance_residual(
                     plan.coupling,
                     electric_power,
@@ -2055,17 +2073,22 @@ class HybridPowerFlowCalc:
                         cols.append(plan.state_col)
                         data.append(plan.electric.correction_sign)
 
-                if plan.coupling.control_type == "P" and source_flow > 1.0e-10:
-                    rows.append(plan.heat_temperature_eq_row)
-                    cols.append(plan.state_col)
-                    data.append(-source_flow)
-                    for column, derivative in zip(flow_cols, flow_derivatives):
+                if plan.coupling.control_type == "P":
+                    if getattr(plan, "heat_temperature_is_fixed_state", False):
                         rows.append(plan.heat_temperature_eq_row)
-                        cols.append(int(column))
-                        data.append(
-                            -(controlled_value - plan.supply_temperature_set)
-                            * float(derivative)
-                        )
+                        cols.append(plan.state_col)
+                        data.append(-1.0)
+                    elif source_flow > 1.0e-10:
+                        rows.append(plan.heat_temperature_eq_row)
+                        cols.append(plan.state_col)
+                        data.append(-source_flow)
+                        for column, derivative in zip(flow_cols, flow_derivatives):
+                            rows.append(plan.heat_temperature_eq_row)
+                            cols.append(int(column))
+                            data.append(
+                                -(controlled_value - plan.supply_temperature_set)
+                                * float(derivative)
+                            )
 
                 thermal_gap = t_out - t_return
                 for column, derivative in zip(flow_cols, flow_derivatives):
@@ -2111,9 +2134,13 @@ class HybridPowerFlowCalc:
                     residual[plan.gas.balance_row] += (
                         plan.gas.correction_sign * (gas_target - gas_base)
                     )
-                if plan.coupling.control_type == "FLOW" and heat_flow > 1.0e-10:
-                    boundary_delta = controlled_value - plan.supply_temperature_set
-                    residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
+                if plan.coupling.control_type == "FLOW":
+                    if getattr(plan, "heat_temperature_is_fixed_state", False):
+                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        residual[plan.heat_temperature_eq_row] -= boundary_delta
+                    elif heat_flow > 1.0e-10:
+                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
                 residual[plan.eq_row] = gas_heat_balance_residual(
                     plan.coupling,
                     gas_flow,
@@ -2134,17 +2161,22 @@ class HybridPowerFlowCalc:
                         rows.append(plan.gas.balance_row)
                         cols.append(plan.state_col)
                         data.append(plan.gas.correction_sign)
-                if plan.coupling.control_type == "FLOW" and heat_flow > 1.0e-10:
-                    rows.append(plan.heat_temperature_eq_row)
-                    cols.append(plan.state_col)
-                    data.append(-heat_flow)
-                    for column, derivative in zip(flow_cols, flow_derivatives):
+                if plan.coupling.control_type == "FLOW":
+                    if getattr(plan, "heat_temperature_is_fixed_state", False):
                         rows.append(plan.heat_temperature_eq_row)
-                        cols.append(int(column))
-                        data.append(
-                            -(controlled_value - plan.supply_temperature_set)
-                            * float(derivative)
-                        )
+                        cols.append(plan.state_col)
+                        data.append(-1.0)
+                    elif heat_flow > 1.0e-10:
+                        rows.append(plan.heat_temperature_eq_row)
+                        cols.append(plan.state_col)
+                        data.append(-heat_flow)
+                        for column, derivative in zip(flow_cols, flow_derivatives):
+                            rows.append(plan.heat_temperature_eq_row)
+                            cols.append(int(column))
+                            data.append(
+                                -(controlled_value - plan.supply_temperature_set)
+                                * float(derivative)
+                            )
                 thermal_gap = t_out - t_return
                 for column, derivative in zip(flow_cols, flow_derivatives):
                     rows.append(plan.eq_row)
@@ -2247,6 +2279,11 @@ class HybridPowerFlowCalc:
                         float(x[plan.steam_enthalpy_col])
                         - plan.condensate_enthalpy
                     )
+                    safe_gap = (
+                        enthalpy_gap
+                        if abs(enthalpy_gap) > 1.0e-9
+                        else (1.0e-9 if enthalpy_gap >= 0.0 else -1.0e-9)
+                    )
                     expected = steam_electric_dependent_value(
                         plan.coupling,
                         plan.controlled_setpoint,
@@ -2258,9 +2295,9 @@ class HybridPowerFlowCalc:
                     rows.append(plan.eq_row)
                     cols.append(plan.steam_enthalpy_col)
                     enthalpy_derivative = (
-                        expected / enthalpy_gap
+                        expected / safe_gap
                         if plan.coupling.control_type == "P"
-                        else -expected / enthalpy_gap
+                        else -expected / safe_gap
                     )
                     data.append(enthalpy_derivative / plan.normalization)
                 continue
@@ -2345,10 +2382,63 @@ class HybridPowerFlowCalc:
     def _apply_final_energy_endpoint_value(self, endpoint, value, ac_result, dc_result) -> None:
         value = float(value)
         if endpoint.domain in {"ac", "dc"}:
-            endpoint.table[endpoint.row, endpoint.columns["p"]] = value
             result = ac_result if endpoint.domain == "ac" else dc_result
             if isinstance(result, dict) and endpoint.table_key in result:
-                result[endpoint.table_key][endpoint.row, endpoint.columns["p"]] = value
+                res_tbl = result[endpoint.table_key]
+                old_p = float(res_tbl[endpoint.row, endpoint.columns["p"]])
+                res_tbl[endpoint.row, endpoint.columns["p"]] = value
+                # 同步刷新耦合电侧端点的电流幅值（绝不原地篡改调用方原始 PPC 输入表）
+                if "current" in endpoint.columns and "bus" in result:
+                    node_col = endpoint.columns.get("node")
+                    if node_col is not None:
+                        node_id = int(res_tbl[endpoint.row, node_col])
+                        bus_tbl = result["bus"]
+                        bus_idx_col = AC_BUS_COLS["idx"] if endpoint.domain == "ac" else DC_BUS_COLS["idx"]
+                        bus_v_col = AC_BUS_COLS["voltage"] if endpoint.domain == "ac" else DC_BUS_COLS["voltage"]
+                        matches = np.flatnonzero(bus_tbl[:, bus_idx_col].astype(np.int64, copy=False) == node_id)
+                        if matches.size:
+                            vm = float(bus_tbl[int(matches[0]), bus_v_col])
+                            if vm > 1.0e-6:
+                                q_val = float(res_tbl[endpoint.row, endpoint.columns["q"]]) if "q" in endpoint.columns else 0.0
+                                res_tbl[endpoint.row, endpoint.columns["current"]] = float(np.hypot(value, q_val) / vm)
+                # 同步修正同节点 Slack 发电机的平衡有功及电流，确保耦合功率更新后节点功率严格守恒
+                delta_p = value - old_p
+                if abs(delta_p) > 1.0e-12 and "gen" in result and "bus" in result:
+                    node_col = endpoint.columns.get("node")
+                    calc = self.ac_calc if endpoint.domain == "ac" else self.dc_calc
+                    if node_col is not None and calc is not None:
+                        node_id = int(res_tbl[endpoint.row, node_col])
+                        gen_tbl = result["gen"]
+                        gen_cols = AC_GEN_COLS if endpoint.domain == "ac" else DC_GEN_COLS
+                        bus_tbl = result["bus"]
+                        bus_idx_col = AC_BUS_COLS["idx"] if endpoint.domain == "ac" else DC_BUS_COLS["idx"]
+                        bus_v_col = AC_BUS_COLS["voltage"] if endpoint.domain == "ac" else DC_BUS_COLS["voltage"]
+                        # 负荷增加 (+delta_p) 时同节点平衡机需多发 +delta_p；非平衡机发电增加 (+delta_p) 时平衡机少发 -delta_p
+                        slack_sign = 1.0 if endpoint.kind == "load" else -1.0
+                        if endpoint.domain == "ac":
+                            slack_rows = np.flatnonzero(
+                                (gen_tbl[:, gen_cols["node"]].astype(np.int64, copy=False) == node_id)
+                                & (gen_tbl[:, gen_cols["run_stat"]] == 1)
+                                & (gen_tbl[:, gen_cols["control_type"]].astype(np.int64, copy=False) == AC_CTRL_SLACK)
+                            )
+                        else:
+                            slack_rows = np.flatnonzero(
+                                (gen_tbl[:, gen_cols["node"]].astype(np.int64, copy=False) == node_id)
+                                & (gen_tbl[:, gen_cols["run_stat"]] == 1)
+                                & (gen_tbl[:, gen_cols["control_type"]].astype(np.int64, copy=False) == DC_CTRL_V)
+                            )
+                        if endpoint.kind == "gen":
+                            slack_rows = slack_rows[slack_rows != endpoint.row]
+                        if slack_rows.size:
+                            share = slack_sign * delta_p / float(slack_rows.size)
+                            matches = np.flatnonzero(bus_tbl[:, bus_idx_col].astype(np.int64, copy=False) == node_id)
+                            vm = float(bus_tbl[int(matches[0]), bus_v_col]) if matches.size else 1.0
+                            for s_row in slack_rows.tolist():
+                                new_sp = float(gen_tbl[s_row, gen_cols["p"]]) + share
+                                gen_tbl[s_row, gen_cols["p"]] = new_sp
+                                if "current" in gen_cols and vm > 1.0e-6:
+                                    sq = float(gen_tbl[s_row, gen_cols["q"]]) if "q" in gen_cols else 0.0
+                                    gen_tbl[s_row, gen_cols["current"]] = float(np.hypot(new_sp, sq) / vm)
             return
 
         calc = self.fluid_calcs[endpoint.domain]
@@ -2431,16 +2521,26 @@ class HybridPowerFlowCalc:
                     ac_result,
                     dc_result,
                 )
-                heat_result = self.fluid_calcs["heat"].lf_result
+                heat_calc = self.fluid_calcs["heat"]
+                heat_result = heat_calc.lf_result
                 source_pos = int(plan.heat.device_pos)
-                heat_result.arrays.setdefault(
-                    "source_t_out",
-                    np.full(
-                        len(self.fluid_calcs["heat"].network.sources),
-                        np.nan,
-                        dtype=np.float64,
-                    ),
-                )[source_pos] = t_out
+                if heat_result is not None:
+                    heat_result.arrays.setdefault(
+                        "source_t_out",
+                        np.full(
+                            len(heat_calc.network.sources),
+                            np.nan,
+                            dtype=np.float64,
+                        ),
+                    )[source_pos] = t_out
+                    source_name = str(heat_calc.network.source_name[source_pos])
+                    collection = (
+                        heat_result.storages
+                        if plan.heat.kind == "storage"
+                        else heat_result.sources
+                    )
+                    if source_name in collection:
+                        collection[source_name].t_out = t_out
                 continue
             if plan.hydrogen_electric or plan.gas_electric or plan.steam_electric or plan.water_electric:
                 self._apply_final_energy_endpoint_value(
@@ -4570,10 +4670,18 @@ class HybridPowerFlowCalc:
                         maximum_enthalpy,
                     )
             if self.energy_coupling_state_slice.stop > self.energy_coupling_state_slice.start:
-                candidate[self.energy_coupling_state_slice] = np.maximum(
-                    candidate[self.energy_coupling_state_slice],
-                    0.0,
-                )
+                for plan in self.energy_coupling_plans:
+                    # 仅对单向非负功率/流量型耦合施加下界 0.0；允许储能/双向自定义耦合与温度状态自由收敛
+                    if (
+                        plan.hydrogen_electric
+                        or plan.gas_electric
+                        or plan.steam_electric
+                        or plan.water_electric
+                        or (plan.electric_heat and plan.coupling.control_type == "T_OUT")
+                        or (plan.gas_heat and plan.coupling.control_type == "T_OUT")
+                    ):
+                        if candidate[plan.state_col] < 0.0:
+                            candidate[plan.state_col] = 0.0
             return candidate
 
         adaptive_factor = _AdaptiveNewtonFactor() if not self.fluid_calcs else None
@@ -4608,8 +4716,9 @@ class HybridPowerFlowCalc:
         # 1) 蒸汽/热力能量传输及热耦合方程采用有名值 kW，双线性乘积 q*h 在机器精度下的固有舍入底噪约为 1e-6~1e-4 kW；
         # 2) 高压可压缩气网（u = P^2 ~ 10^13 Pa^2）等流体水力方程受 Higham 一阶向后误差条件数 |J|max(|x|,1)*eps 制约。
         p_base_mw = float(
-            getattr(getattr(self, "ac_net", None), "p_base", 0.0)
-            or getattr(getattr(self, "dc_net", None), "p_base", 0.0)
+            getattr(self.network, "p_base_kW", 0.0) / 1.0e3
+            or getattr(getattr(self.network, "ac", None), "p_base", 0.0)
+            or getattr(getattr(self.network, "dc", None), "p_base", 0.0)
             or 100.0
         )
         kw_to_pu_scale = 1.0 / max(p_base_mw * 1.0e3, 1.0e3)
@@ -4629,9 +4738,13 @@ class HybridPowerFlowCalc:
             for plan in self.energy_coupling_plans:
                 eq_r = int(plan.eq_row)
                 if 0 <= eq_r < int(self.total_eq):
-                    if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False):
+                    if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False) or getattr(plan, "steam_electric", False):
                         t_mask[eq_r] = True
-                    elif getattr(plan, "gas_turbine", False) or getattr(plan, "p2g", False) or getattr(plan, "water_pump", False):
+                    elif (
+                        getattr(plan, "gas_electric", False)
+                        or getattr(plan, "hydrogen_electric", False)
+                        or getattr(plan, "water_electric", False)
+                    ):
                         h_mask[eq_r] = True
             if np.any(t_mask):
                 thermal_kw_mask = t_mask
@@ -4992,6 +5105,22 @@ class HybridPowerFlowCalc:
                 self._write_back()
                 return -1
 
+        # 退出循环前评估末步更新态 x 的真实残差，避免已收敛解误判失败及 self.x / self.normF 错位
+        if self.max_iter > 0:
+            F_end, _ = self._build_newton_system(x, return_jacobian=False)
+            if F_end.size:
+                F = F_end
+                self.normF = float(np.linalg.norm(F, np.inf))
+                if (
+                    (np.isfinite(self.normF) and self.normF < self.tol)
+                    or (self.fluid_calcs and _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor))
+                ):
+                    sync_sub_norms(F)
+                    self.converged = True
+                    self.x = x
+                    self._write_back()
+                    return 0
+
         F_saved_end = F.copy()
         if int(self.max_iter) >= 3 and self._try_sparse_lm_fallback(
             x_start if not self.fluid_calcs else x,
@@ -5342,16 +5471,31 @@ class HybridPowerFlowCalc:
                                         ) + 1.0e-6
                                         x_ref_wb[h_s:h_e] = np.maximum(x_ref_wb[h_s:h_e], min_h_p)
                                 if self.energy_coupling_state_slice.stop > self.energy_coupling_state_slice.start:
-                                    x_ref_wb[self.energy_coupling_state_slice] = np.maximum(
-                                        x_ref_wb[self.energy_coupling_state_slice], 0.0
-                                    )
+                                    for plan_p in self.energy_coupling_plans:
+                                        if (
+                                            plan_p.hydrogen_electric
+                                            or plan_p.gas_electric
+                                            or plan_p.steam_electric
+                                            or plan_p.water_electric
+                                            or (plan_p.electric_heat and plan_p.coupling.control_type == "T_OUT")
+                                            or (plan_p.gas_heat and plan_p.coupling.control_type == "T_OUT")
+                                        ):
+                                            if x_ref_wb[plan_p.state_col] < 0.0:
+                                                x_ref_wb[plan_p.state_col] = 0.0
                                 f_ref_wb = self.get_f(x_ref_wb)
                                 new_th_inf = float(np.linalg.norm(f_ref_wb[th_r_arr], np.inf))
-                                if np.isfinite(new_th_inf) and new_th_inf < old_th_inf:
+                                old_glob_inf = float(np.linalg.norm(global_f, np.inf)) if global_f.size else 0.0
+                                new_glob_inf = float(np.linalg.norm(f_ref_wb, np.inf)) if f_ref_wb.size else 0.0
+                                if (
+                                    np.isfinite(new_th_inf)
+                                    and new_th_inf < old_th_inf
+                                    and np.isfinite(new_glob_inf)
+                                    and new_glob_inf <= max(old_glob_inf * 1.05, float(self.tol))
+                                ):
                                     x = x_ref_wb
                                     self.x = x
                                     global_f = f_ref_wb
-                                    self.normF = float(np.linalg.norm(global_f, np.inf)) if global_f.size else 0.0
+                                    self.normF = new_glob_inf
             except (RuntimeError, ValueError, ArithmeticError):
                 pass
         fp_fl_wb = getattr(self, "_last_row_fp_floor", None)
@@ -5366,12 +5510,19 @@ class HybridPowerFlowCalc:
             if (not hyd_fp_ok) and n_hyd_sub > 0 and fp_fl_wb is not None and fp_fl_wb.size == global_f.size:
                 hyd_allow_wb = np.maximum(float(self.tol), fp_fl_wb[eq_sl_wb][:n_hyd_sub])
                 hyd_fp_ok = bool(np.all(np.abs(fluid_f[:n_hyd_sub]) <= hyd_allow_wb))
-            is_thermal_net = bool(getattr(calc.network, "steam", False) or getattr(calc.network, "thermal", False))
+            th_fp_ok = True
+            if n_hyd_sub < fluid_f.size:
+                th_f_sub = fluid_f[n_hyd_sub:]
+                th_norm_sub = float(np.linalg.norm(th_f_sub, np.inf))
+                th_fp_ok = th_norm_sub < self.tol
+                if (not th_fp_ok) and fp_fl_wb is not None and fp_fl_wb.size == global_f.size:
+                    th_allow_wb = np.maximum(float(self.tol), fp_fl_wb[eq_sl_wb][n_hyd_sub:])
+                    th_fp_ok = bool(np.all(np.abs(th_f_sub) <= th_allow_wb))
             sub_conv = bool(
                 self.converged
                 and (
                     fluid_norm < self.tol
-                    or (hyd_fp_ok and (is_thermal_net or n_hyd_sub == fluid_f.size))
+                    or (hyd_fp_ok and th_fp_ok)
                 )
             )
             calc.result_mode = self.result_mode

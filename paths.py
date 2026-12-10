@@ -2,9 +2,10 @@
 
 from pathlib import Path
 
+_THIS_FILE = Path(__file__).resolve()
 PROJECT_ROOT = next(
-    (path for path in Path(__file__).resolve().parents if (path / "pyproject.toml").exists()),
-    Path(__file__).resolve().parents[2],
+    (path for path in _THIS_FILE.parents if (path / "pyproject.toml").exists()),
+    _THIS_FILE.parent,
 )
 DATA_DIR = PROJECT_ROOT / "data"
 MODEL_DATA_DIR = DATA_DIR / "model"

@@ -52,9 +52,12 @@ def _write_meas_file(path: Path, meas_list: list[Measurement]) -> None:
 
 
 def _extract_ac_truth(lf: HybridPowerFlowCalc) -> tuple[np.ndarray, float, float]:
+    from model.ac_array_model import BUS_COLS
+
     ac = lf.ac_calc
-    vm = np.asarray(ac.ppc_node_voltage, dtype=np.float64)
-    va = np.asarray(ac.ppc_node_angle, dtype=np.float64)
+    bus_res = ac.result["bus"][ac.active_bus_rows]
+    vm = np.asarray(bus_res[:, BUS_COLS["voltage"]], dtype=np.float64)
+    va = np.asarray(bus_res[:, BUS_COLS["angle"]], dtype=np.float64)
     vb = np.asarray(ac.ppc_node_vbase, dtype=np.float64)
     v_complex = vm * np.exp(1j * va)
     bi = int(ac.branch_i[0])

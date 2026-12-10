@@ -704,11 +704,21 @@ def finalize_electric_estimate_result(
         else:
             cached_factor = None
         lin_fac_cur = cached_factor
-        if lin_fac_cur is None and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
+        if (
+            lin_fac_cur is None
+            and not factor_deferred
+            and not alm_did_update_x
+            and factor_is_current_weights
+            and last_factor_x_disp <= 0.15
+        ):
             if aat_solver is not None and aat_solver.last_linear_factor is not None:
-                lin_fac_cur = aat_solver.last_linear_factor
+                cand_lf = aat_solver.last_linear_factor
+                if not getattr(cand_lf, "is_woodbury_solver", False):
+                    lin_fac_cur = cand_lf
             elif normal_solver is not None and normal_solver.last_linear_factor is not None:
-                lin_fac_cur = normal_solver.last_linear_factor
+                cand_lf = normal_solver.last_linear_factor
+                if not getattr(cand_lf, "is_woodbury_solver", False):
+                    lin_fac_cur = cand_lf
         estimator._last_estimate_cholmod_factor = (
             make_obj_cache_entry(estimate_result, cached_factor) if cached_factor is not None else None
         )
@@ -905,6 +915,8 @@ class PreconditionedLBFGS:
             if diff_i != 0.0:
                 np.multiply(self._s[i], diff_i, out=buf)
                 r_arr += buf
+        if inv_mask is not None:
+            r_arr[inv_mask] = 0.0
         if not np.all(np.isfinite(r_arr)):
             return None
         # 严格验证下降性：(-grad)^T (-r_arr) = grad^T r_arr > 0
@@ -1116,6 +1128,7 @@ def run_frozen_h0_plbfgs_polish(
                 kkt0 = last_kkt
             lb.observe(x_c, gk, active_mask=free)
             d_dir = lb.compute_direction(gk, _h0_apply, active_mask=free)
+            used_lbfgs_dir = d_dir is not None
             if d_dir is None:
                 d_dir = _h0_apply(rhsk)
             if d_dir is None or not np.all(np.isfinite(d_dir)):
@@ -1134,7 +1147,7 @@ def run_frozen_h0_plbfgs_polish(
             if ma > 0.75:
                 sc = min(sc, 0.75 / ma)
             acc_p = False
-            using_lbfgs_dir = lb.pair_count >= 2
+            using_lbfgs_dir = used_lbfgs_dir and lb.pair_count >= 2
             ls_slope_p = -float(np.dot(rhsk, d_dir))
             if using_lbfgs_dir:
                 for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):

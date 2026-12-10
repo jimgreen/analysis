@@ -463,8 +463,8 @@ def _three_winding_star_impedances(table_rows, columns):
             for part in ("r", "x")
         )
 
-    z_ij = _aliased_float_column(table_rows, columns, ("ij_r", "r_ij")) + 1j * _aliased_float_column(
-        table_rows, columns, ("ij_x", "x_ij")
+    z_ij = _aliased_float_column(table_rows, columns, ("ij_r", "ji_r", "r_ij", "r_ji")) + 1j * _aliased_float_column(
+        table_rows, columns, ("ij_x", "ji_x", "x_ij", "x_ji")
     )
     z_ik = _aliased_float_column(table_rows, columns, ("ik_r", "ki_r", "r_ik", "r_ki")) + 1j * _aliased_float_column(
         table_rows, columns, ("ik_x", "ki_x", "x_ik", "x_ki")
@@ -536,12 +536,34 @@ def _build_acac_from_rows(
     out[:, ACAC_COLS["r1"]] = _float_column(table_rows, columns, "r1")
     out[:, ACAC_COLS["r2"]] = _float_column(table_rows, columns, "r2")
     if "i_control_type" in columns or "j_control_type" in columns:
-        out[:, ACAC_COLS["i_control_type"]] = _code_column(
-            table_rows, columns, "i_control_type", ACAC_SIDE_CONTROL_PARSE_CODE, "PQ"
-        )
-        out[:, ACAC_COLS["j_control_type"]] = _code_column(
-            table_rows, columns, "j_control_type", ACAC_SIDE_CONTROL_PARSE_CODE, "PQ"
-        )
+        i_codes = np.empty(len(table_rows), dtype=np.float64)
+        j_codes = np.empty(len(table_rows), dtype=np.float64)
+        i_col_idx = columns.get("i_control_type")
+        j_col_idx = columns.get("j_control_type")
+        legacy_col_idx = columns.get("control_type")
+        for r_idx, row in enumerate(table_rows):
+            raw_i = _cell(row, i_col_idx, None)
+            raw_j = _cell(row, j_col_idx, None)
+            if raw_i in (None, "") or raw_j in (None, ""):
+                leg_i, leg_j = acac_control_pair_from_legacy(_cell(row, legacy_col_idx, "PQQ"))
+                if raw_i in (None, ""):
+                    raw_i = leg_i
+                if raw_j in (None, ""):
+                    raw_j = leg_j
+            key_i = str(raw_i).strip().upper()
+            key_j = str(raw_j).strip().upper()
+            if key_i not in ACAC_SIDE_CONTROL_PARSE_CODE:
+                raise ValueError(f"未知 ACACConverter 交流端控制类型: {raw_i}")
+            if key_j not in ACAC_SIDE_CONTROL_PARSE_CODE:
+                raise ValueError(f"未知 ACACConverter 交流端控制类型: {raw_j}")
+            ci = ACAC_SIDE_CONTROL_PARSE_CODE[key_i]
+            cj = ACAC_SIDE_CONTROL_PARSE_CODE[key_j]
+            if ci == ACAC_SIDE_CONTROL_CODE["NONE"] and cj == ACAC_SIDE_CONTROL_CODE["NONE"]:
+                raise ValueError("不支持的 ACACConverter 控制组合: (NONE, NONE)")
+            i_codes[r_idx] = ci
+            j_codes[r_idx] = cj
+        out[:, ACAC_COLS["i_control_type"]] = i_codes
+        out[:, ACAC_COLS["j_control_type"]] = j_codes
     else:
         pairs = [acac_control_pair_from_legacy(_cell(row, columns.get("control_type"), "PQQ")) for row in table_rows]
         out[:, ACAC_COLS["i_control_type"]] = np.asarray(
@@ -1560,7 +1582,7 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
         control = int(row[GEN_COLS["control_type"]])
         if control == CTRL_SLACK:
             bus_type[comp] = MP_REF
-        elif bus_type[comp] != MP_REF and control in (CTRL_PV, CTRL_P):
+        elif bus_type[comp] != MP_REF and control == CTRL_PV:
             bus_type[comp] = MP_PV
 
     acac_gen_rows = []
@@ -2617,13 +2639,23 @@ def build_ac_ppc_from_network(network) -> Dict:
         i_ctrl = _value(dev, "i_control_type", None)
         j_ctrl = _value(dev, "j_control_type", None)
         if i_ctrl in (None, "") or j_ctrl in (None, ""):
-            i_ctrl, j_ctrl = acac_control_pair_from_legacy(_value(dev, "control_type", "PQQ"))
-        acac[row, ACAC_COLS["i_control_type"]] = _code_value(
-            i_ctrl, ACAC_SIDE_CONTROL_PARSE_CODE, "PQ"
-        )
-        acac[row, ACAC_COLS["j_control_type"]] = _code_value(
-            j_ctrl, ACAC_SIDE_CONTROL_PARSE_CODE, "PQ"
-        )
+            leg_i, leg_j = acac_control_pair_from_legacy(_value(dev, "control_type", "PQQ"))
+            if i_ctrl in (None, ""):
+                i_ctrl = leg_i
+            if j_ctrl in (None, ""):
+                j_ctrl = leg_j
+        key_i = str(i_ctrl).strip().upper()
+        key_j = str(j_ctrl).strip().upper()
+        if key_i not in ACAC_SIDE_CONTROL_PARSE_CODE:
+            raise ValueError(f"未知 ACACConverter 交流端控制类型: {i_ctrl}")
+        if key_j not in ACAC_SIDE_CONTROL_PARSE_CODE:
+            raise ValueError(f"未知 ACACConverter 交流端控制类型: {j_ctrl}")
+        ci = ACAC_SIDE_CONTROL_PARSE_CODE[key_i]
+        cj = ACAC_SIDE_CONTROL_PARSE_CODE[key_j]
+        if ci == ACAC_SIDE_CONTROL_CODE["NONE"] and cj == ACAC_SIDE_CONTROL_CODE["NONE"]:
+            raise ValueError("不支持的 ACACConverter 控制组合: (NONE, NONE)")
+        acac[row, ACAC_COLS["i_control_type"]] = ci
+        acac[row, ACAC_COLS["j_control_type"]] = cj
         acac[row, ACAC_COLS["p_set"]] = _float_value(dev, "p_set")
         acac[row, ACAC_COLS["i_q_set"]] = _float_value(dev, "i_q_set")
         acac[row, ACAC_COLS["j_q_set"]] = _float_value(dev, "j_q_set")

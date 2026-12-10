@@ -801,7 +801,8 @@ class DCPowerNetwork:
             if dcdc.i_node_obj.isl_obj is None or dcdc.j_node_obj.isl_obj is None:
                 continue
             dcdc.i_node_obj.isl_obj.dcdc_converters.append(dcdc)
-            dcdc.j_node_obj.isl_obj.dcdc_converters.append(dcdc)
+            if dcdc.j_node_obj.isl_obj is not dcdc.i_node_obj.isl_obj:
+                dcdc.j_node_obj.isl_obj.dcdc_converters.append(dcdc)
             if dcdc.i_control_type == "V":
                 node = dcdc.i_node_obj
             elif dcdc.j_control_type == "V":
@@ -975,7 +976,8 @@ class DCPowerNetwork:
         # 辅助函数：检查节点是否存在，并增加引用计数
         def check_node(node_idx, dev_type, dev):
             if node_idx not in self.node_dict:
-                errors.append(f"设备 {dev_type}[{dev.idx}] {dev.name} 引用的节点 {node_idx} 不存在")
+                dev_name = getattr(dev, "name", f"{dev_type}_{getattr(dev, 'idx', '?')}")
+                errors.append(f"设备 {dev_type}[{dev.idx}] {dev_name} 引用的节点 {node_idx} 不存在")
             elif self.node_dict[node_idx].run_stat == 1:
                 node_ref_count[node_idx] += 1
 

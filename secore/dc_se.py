@@ -66,6 +66,7 @@ from model.meas_type import (
     MEAS_TYPE_P_FROM,
     MEAS_TYPE_P_GEN,
     MEAS_TYPE_P_LOAD,
+    MEAS_TYPE_P_LOSS_BALANCE,
     MEAS_TYPE_P_TO,
     MEAS_TYPE_V,
     MEAS_TYPE_V_FROM,
@@ -112,6 +113,7 @@ from secore.se_bdr_engine import (
     resolve_electric_batch_rejection_split,
     resolve_electric_bdr_caps,
     restore_electric_bdr_runtime,
+    run_electric_bdr_final_restart,
     run_electric_identify_bad_data,
     run_electric_secant_convexification,
     run_electric_terminal_alm_projection,
@@ -1073,6 +1075,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             stage_start = time.perf_counter()
             self._add_pseudo_power_measurements()
             self._add_power_balance_constraint_measurements()
+            self._add_dcdc_loss_balance_constraints()
             self._record_profile_time("init.add_pseudo_measurements", time.perf_counter() - stage_start)
             stage_start = time.perf_counter()
             self._refresh_active_measurement_indexes()
@@ -1270,7 +1273,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ("gen_kind", MEAS_TYPE_I_GEN),
             ("gen_ctrl", 2),
             ("switch_kind", MEAS_TYPE_I_TO),
-            ("dcdc_kind", MEAS_TYPE_I_TO),
+            ("dcdc_kind", max(MEAS_TYPE_I_TO, MEAS_TYPE_P_LOSS_BALANCE)),
         ):
             kind = plan.get(key)
             if kind is None:
@@ -1439,6 +1442,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 MEAS_TYPE_P_TO,
                 MEAS_TYPE_V_TO,
                 MEAS_TYPE_I_TO,
+                MEAS_TYPE_P_LOSS_BALANCE,
             ):
                 idx = np.flatnonzero(d_masks[k]).astype(np.intp, copy=False)
                 if idx.size == 0:
@@ -1460,6 +1464,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     2 * conv_k,
                     2 * conv_k + 1,
                     const_k,
+                    conv_k,
                 )
             slices["dcdc"] = d_entries
 
@@ -2183,6 +2188,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._dcdc_plan_pos = np.arange(self._dcdc_names.size, dtype=np.int64)
         self._dcdc_plan_p_col = self.dcdc_start + 2 * self._dcdc_plan_pos
         self._dcdc_plan_q_col = self._dcdc_plan_p_col + 1
+        dcdc_tbl_p = self._dc_ppc.get("dcdc", np.zeros((0, len(DC_DCDC_COLS)), dtype=np.float64))
+        if self._dcdc_rows.size and dcdc_tbl_p.size:
+            d_r_idx = self._dcdc_rows.astype(np.intp, copy=False)
+            self._dcdc_plan_r1 = np.asarray(dcdc_tbl_p[d_r_idx, DC_DCDC_COLS["r1"]], dtype=np.float64)
+            self._dcdc_plan_r2 = np.asarray(dcdc_tbl_p[d_r_idx, DC_DCDC_COLS["r2"]], dtype=np.float64)
+        else:
+            self._dcdc_plan_r1 = np.zeros(self._dcdc_names.size, dtype=np.float64)
+            self._dcdc_plan_r2 = np.zeros(self._dcdc_names.size, dtype=np.float64)
 
         # 预构建直流母线节点电流守恒稀疏算子: I_bal = G_kcl @ V + A_sw @ I_sw = 0（纯线性常系数）
         n_nd = int(self.n_nodes)
@@ -2797,6 +2810,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 | (kind == MEAS_TYPE_V_TO)
                 | (kind == MEAS_TYPE_I_FROM)
                 | (kind == MEAS_TYPE_I_TO)
+                | (kind == MEAS_TYPE_P_LOSS_BALANCE)
             )
             if not np.any(supported):
                 return
@@ -2807,7 +2821,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
             from_pos[selected] = selected_i
             to_pos[selected] = selected_j
             available[selected] = True
-            power_mask = (selected_kind == MEAS_TYPE_P_FROM) | (selected_kind == MEAS_TYPE_P_TO)
+            power_mask = (
+                (selected_kind == MEAS_TYPE_P_FROM)
+                | (selected_kind == MEAS_TYPE_P_TO)
+                | (selected_kind == MEAS_TYPE_P_LOSS_BALANCE)
+            )
             scale[selected[power_mask]] = self.p_base
             mask = selected_kind == MEAS_TYPE_V_FROM
             if np.any(mask):
@@ -3081,6 +3099,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 out=value[processable].copy(),
                 where=np.abs(scale[processable]) > 1e-12,
             )
+        table._normalized_row_mask = processable.copy()
         dead_names_by_type = None
         dead_scales_by_type = None
         if np.any(unavailable):
@@ -3752,6 +3771,63 @@ class DCStateEstimator(BaseElectricStateEstimator):
             device_pos=zi_pos,
         )
         self._append_pseudo_measurement_table(balance_table, record_summary=False)
+
+    def _add_dcdc_loss_balance_constraints(self) -> None:
+        """为所有存活 DCDC 换流器追加双端口有功损耗守恒物理等式约束：
+        P_i + P_j - r1 * (P_i / V_i)^2 - r2 * (P_j / V_j)^2 = 0。
+        """
+        n_dcdc = int(getattr(self, "n_dcdc", 0))
+        if n_dcdc <= 0:
+            return
+        base_table = _measurement_table_from_array_view(self.measurements)
+        base_count = int(base_table.idx.size)
+        existing_mask = np.zeros(n_dcdc, dtype=bool)
+        if base_count > 0:
+            bdt = np.asarray(base_table.device_type_code, dtype=np.int16)
+            bmt = np.asarray(base_table.meas_type_code, dtype=np.int16)
+            bval = np.asarray(base_table.valid, dtype=bool)
+            bdp = getattr(base_table, "device_pos", None)
+            if bdp is not None and np.asarray(bdp).size == base_count:
+                hit = np.flatnonzero(bval & (bdt == DEVICE_TYPE_DCDCConverter) & (bmt == MEAS_TYPE_P_LOSS_BALANCE))
+                if hit.size:
+                    dp_hit = np.asarray(bdp, dtype=np.int64)[hit]
+                    dp_hit = dp_hit[(dp_hit >= 0) & (dp_hit < n_dcdc)]
+                    if dp_hit.size:
+                        existing_mask[dp_hit] = True
+        add_pos = np.flatnonzero(~existing_mask).astype(np.int64)
+        if add_pos.size == 0:
+            return
+        # 权重取直流常规实测权重中位数的 100 倍（范围 [1e4, 1e6]），既确保强物理守恒又避免病态挤压
+        loss_w = 1.0e5
+        if base_count > 0:
+            bw = np.asarray(base_table.weight, dtype=np.float64)
+            bv = np.asarray(base_table.valid, dtype=bool)
+            bst = measurement_table_status_code(base_table)
+            bdt = np.asarray(base_table.device_type_code, dtype=np.int16)
+            real_w = bw[bv & (bst == MEAS_STATUS_NORMAL) & (bdt != DEVICE_TYPE_DCPowerBalance) & np.isfinite(bw) & (bw > 0.0)]
+            if real_w.size:
+                loss_w = float(np.clip(100.0 * float(np.median(real_w)), 1.0e4, 1.0e6))
+        next_idx = self._next_measurement_idx()
+        row_count = int(add_pos.size)
+        empty_obj = np.asarray([], dtype=object)
+        loss_table = MeasurementTable(
+            idx=np.arange(next_idx, next_idx + row_count, dtype=np.int64),
+            name=empty_obj,
+            device_type=empty_obj,
+            device_name=empty_obj,
+            meas_type=empty_obj,
+            weight=np.full(row_count, loss_w, dtype=np.float64),
+            valid=np.ones(row_count, dtype=bool),
+            value=np.zeros(row_count, dtype=np.float64),
+            device_type_code=np.full(row_count, DEVICE_TYPE_DCDCConverter, dtype=np.int16),
+            angle_mask=np.zeros(row_count, dtype=bool),
+            status_code=np.full(row_count, MEAS_STATUS_NORMAL, dtype=np.int16),
+            rows_by_device_type_code={int(DEVICE_TYPE_DCDCConverter): np.arange(row_count, dtype=np.int64)},
+            device_name_id=np.full(row_count, -1, dtype=np.int64),
+            meas_type_code=np.full(row_count, MEAS_TYPE_P_LOSS_BALANCE, dtype=np.int16),
+            device_pos=add_pos,
+        )
+        self._append_pseudo_measurement_table(loss_table, record_summary=False)
 
     def _add_targeted_observability_pseudo_measurements(self) -> int:
         """Patch DC rank deficiencies and optional post-observability redundancy."""
@@ -4935,6 +5011,25 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if valid.any():
                         tmp[valid] = p_t[valid] / v_t[valid]
                     values[k_rows] = tmp
+            entry = d_entries.get(MEAS_TYPE_P_LOSS_BALANCE)
+            if entry is not None:
+                k_rows = entry[0]
+                v_f = voltage[entry[1]]
+                v_t = voltage[entry[2]]
+                p_f = dcdc_power[entry[7]]
+                p_t = dcdc_power[entry[8]]
+                conv_k = entry[10]
+                r1 = self._dcdc_plan_r1[conv_k]
+                r2 = self._dcdc_plan_r2[conv_k]
+                ok_f = np.abs(v_f) > self.min_current_voltage
+                ok_t = np.abs(v_t) > self.min_current_voltage
+                loss1 = np.zeros(k_rows.size, dtype=np.float64)
+                loss2 = np.zeros(k_rows.size, dtype=np.float64)
+                if np.any(ok_f):
+                    loss1[ok_f] = r1[ok_f] * (p_f[ok_f] * p_f[ok_f]) / (v_f[ok_f] * v_f[ok_f])
+                if np.any(ok_t):
+                    loss2[ok_t] = r2[ok_t] * (p_t[ok_t] * p_t[ok_t]) / (v_t[ok_t] * v_t[ok_t])
+                values[k_rows] = p_f + p_t - loss1 - loss2
 
         bal_rows = plan.get("balance_rows")
         if bal_rows is not None and bal_rows.size:
@@ -5162,7 +5257,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 self._add_indexed_values(H, entry[0], entry[3], entry[9])
             entry = d_entries.get(MEAS_TYPE_I_FROM)
             if entry is not None:
-                k_rows, di, _, ic, _, pc, _, p_idx, _, _ = entry
+                k_rows, di, _, ic, _, pc, _, p_idx, _, _, _ = entry
                 v_from = voltage[di]
                 p_from = dcdc_power[p_idx]
                 ok_vf = np.abs(v_from) > self.min_current_voltage
@@ -5180,7 +5275,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 self._add_indexed_values(H, entry[0], entry[4], entry[9])
             entry = d_entries.get(MEAS_TYPE_I_TO)
             if entry is not None:
-                k_rows, _, dj, _, jc, _, qc, _, q_idx, _ = entry
+                k_rows, _, dj, _, jc, _, qc, _, q_idx, _, _ = entry
                 v_to = voltage[dj]
                 p_to = dcdc_power[q_idx]
                 ok_vt = np.abs(v_to) > self.min_current_voltage
@@ -5190,6 +5285,33 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 np.divide(-p_to, v_to * v_to, out=neg_pt_v2, where=ok_vt)
                 self._add_indexed_values(H, k_rows, qc, inv_vt)
                 self._add_indexed_values(H, k_rows, jc, neg_pt_v2)
+            entry = d_entries.get(MEAS_TYPE_P_LOSS_BALANCE)
+            if entry is not None:
+                k_rows, di, dj, ic, jc, pc, qc, p_idx, q_idx, _, conv_k = entry
+                v_f = voltage[di]
+                v_t = voltage[dj]
+                p_f = dcdc_power[p_idx]
+                p_t = dcdc_power[q_idx]
+                r1 = self._dcdc_plan_r1[conv_k]
+                r2 = self._dcdc_plan_r2[conv_k]
+                ok_vf = np.abs(v_f) > self.min_current_voltage
+                ok_vt = np.abs(v_t) > self.min_current_voltage
+                dh_dpf = np.ones_like(p_f)
+                dh_dpt = np.ones_like(p_t)
+                dh_dvf = np.zeros_like(v_f)
+                dh_dvt = np.zeros_like(v_t)
+                if np.any(ok_vf):
+                    vf2 = v_f[ok_vf] * v_f[ok_vf]
+                    dh_dpf[ok_vf] -= 2.0 * r1[ok_vf] * p_f[ok_vf] / vf2
+                    dh_dvf[ok_vf] = 2.0 * r1[ok_vf] * p_f[ok_vf] * p_f[ok_vf] / (vf2 * v_f[ok_vf])
+                if np.any(ok_vt):
+                    vt2 = v_t[ok_vt] * v_t[ok_vt]
+                    dh_dpt[ok_vt] -= 2.0 * r2[ok_vt] * p_t[ok_vt] / vt2
+                    dh_dvt[ok_vt] = 2.0 * r2[ok_vt] * p_t[ok_vt] * p_t[ok_vt] / (vt2 * v_t[ok_vt])
+                self._add_indexed_values(H, k_rows, pc, dh_dpf)
+                self._add_indexed_values(H, k_rows, qc, dh_dpt)
+                self._add_indexed_values(H, k_rows, ic, dh_dvf)
+                self._add_indexed_values(H, k_rows, jc, dh_dvt)
 
         bal_j_rows = plan.get("balance_jac_rows")
         if bal_j_rows is not None and bal_j_rows.size:
@@ -5866,7 +5988,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 )
                 if np.any(_cm_dc) and not np.all(_cm_dc):
                     dc_constraint_col_mask = _cm_dc
-        v_min_bound = float(self.voltage_min)
+        v_min_bound = float(self._effective_voltage_min())
         v_max_bound = float(self.voltage_max)
 
         def _dc_dx_needs_lm_guard(dx_vec: np.ndarray, *, strict_step: bool = True) -> bool:
@@ -7458,9 +7580,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             cur_res._alm_skipped = False
             return cur_res
         dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
+        mt_arr_alm = np.asarray(tbl.meas_type_code, dtype=np.int16)
         val_arr = np.asarray(tbl.valid, dtype=bool)
         eq_rows = select_tight_equality_rows(
-            (dt_arr == DEVICE_TYPE_DCPowerBalance) & val_arr,
+            ((dt_arr == DEVICE_TYPE_DCPowerBalance) | (mt_arr_alm == MEAS_TYPE_P_LOSS_BALANCE)) & val_arr,
             weight_vec,
             min_hard_weight=1.0e4,
         )
@@ -8534,7 +8657,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
                     if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(final_res):
                         if thr_pair[2] is not None:
-                            full_thr = np.full(n_base, float(thr_pair[1]), dtype=np.float64)
+                            if cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
+                                full_thr = np.asarray(cur_row_thr, dtype=np.float64).copy()
+                            else:
+                                full_thr = np.full(n_base, float(thr_pair[1]), dtype=np.float64)
                             full_thr[keep_rows_cur] = thr_pair[2]
                             cur_row_thr = full_thr
                         else:
@@ -8693,7 +8819,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 full_normalized_valid = out_scr["full_normalized_valid"]
                 last_dc_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
-                    cur_row_thr = out_scr["cur_row_thr"]
+                    _new_rt = out_scr["cur_row_thr"]
+                    if (
+                        _new_rt is not None
+                        and cur_row_thr is not None
+                        and int(np.asarray(_new_rt).size) == n_base
+                        and int(np.asarray(cur_row_thr).size) == n_base
+                    ):
+                        _merged_rt = np.asarray(cur_row_thr, dtype=np.float64).copy()
+                        _merged_rt[active_mask] = np.asarray(_new_rt, dtype=np.float64)[active_mask]
+                        cur_row_thr = _merged_rt
+                    else:
+                        cur_row_thr = _new_rt
                 return out_scr["early_done"]
 
             accepted_removal = False
@@ -9217,33 +9354,34 @@ class DCStateEstimator(BaseElectricStateEstimator):
             and bool(getattr(result, "_robust_reweighted_converged", False))
             and removed
         ):
-            # 终轮平启动重解（与 ac_se 对齐）：在清洗后的量测集上从平启动重做割线稳健求解，收敛即采用，否则保留原解
-            saved_res_rs_d = result
-            seed_rs_d = self.estimate(
-                base_plan_tables,
-                x0=self.initial_state(flat=True),
-                verbose=verbose,
-                _defer_observability=True,
-                _weight_override=masked_weights,
-                _value_override=masked_values,
-                _shared_aat_solver=shared_aat_solver,
-                _shared_aat_plan=shared_aat_plan,
-                _skip_terminal_alm=True,
-                _max_iter_cap=28,
+            # 终轮平启动重解（统一复用 se_bdr_engine.run_electric_bdr_final_restart，带目标劣化保护且允许终端 ALM）
+            dt_rs_d = np.asarray(base_table.device_type_code, dtype=np.int16)
+            mt_rs_d = np.asarray(base_table.meas_type_code, dtype=np.int16)
+            real_rs_d = (
+                active_mask
+                & (~base_is_pseudo)
+                & (dt_rs_d != DEVICE_TYPE_DCPowerBalance)
+                & (mt_rs_d != MEAS_TYPE_P_LOSS_BALANCE)
+                & (masked_weights > 1.0e-3)
+                & (masked_weights <= 1.0e8)
             )
-            new_rs_d = seed_rs_d
-            if not seed_rs_d.converged:
-                dt_rs_d = np.asarray(base_table.device_type_code, dtype=np.int16)
-                real_rs_d = (
-                    active_mask
-                    & (~base_is_pseudo)
-                    & (dt_rs_d != DEVICE_TYPE_DCPowerBalance)
-                    & (masked_weights > 1.0e-3)
-                    & (masked_weights <= 1.0e8)
-                )
-                ok_rs_d, new_rs_d = run_electric_secant_convexification(
+            rs_adopted_d, rs_res_d = run_electric_bdr_final_restart(
+                result,
+                flat_seed_estimate_fn=lambda: self.estimate(
+                    base_plan_tables,
+                    x0=self.initial_state(flat=True),
+                    verbose=verbose,
+                    _defer_observability=True,
+                    _weight_override=masked_weights,
+                    _value_override=masked_values,
+                    _shared_aat_solver=shared_aat_solver,
+                    _shared_aat_plan=shared_aat_plan,
+                    _skip_terminal_alm=False,
+                    _max_iter_cap=28,
+                ),
+                secant_retry_fn=lambda seed_in, _prefer_zi: run_electric_secant_convexification(
                     self,
-                    seed_rs_d,
+                    seed_in,
                     masked_weights=masked_weights,
                     real_mask=real_rs_d,
                     estimate_stage_fn=lambda cx, w_s, _i: self.estimate(
@@ -9262,17 +9400,21 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     c_mult_seq=(3.8, 2.5),
                     min_real_rows=8,
                     min_bucket_size=6,
-                )
-                if not ok_rs_d:
-                    new_rs_d = saved_res_rs_d
-            result = new_rs_d if new_rs_d.converged else saved_res_rs_d
-            if _can_warm_start_from(result):
-                x0 = result.x.copy()
-            cur_factor = None
-            cur_leverage = None
-            normalized = None
-            full_normalized_valid = False
-            _reset_anchor(result, None, None)
+                ),
+                real_mask=real_rs_d,
+                weights=masked_weights,
+                already_flat_origin=bool(self.flat_start),
+                prefer_flat_zi_on_seed_fail=False,
+            )
+            if rs_adopted_d:
+                result = rs_res_d
+                if _can_warm_start_from(result):
+                    x0 = result.x.copy()
+                cur_factor = None
+                cur_leverage = None
+                normalized = None
+                full_normalized_valid = False
+                _reset_anchor(result, None, None)
         if not result.converged:
             # DC 终轮未收敛 Huber IRLS (k=4.5) 温/平双启稳健兜底（统一调用 se_bdr_engine）
             eff_z_dc_hb = masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)
@@ -9357,12 +9499,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
             snapshot_fn=_snap_dc_ra,
             rollback_fn=_rollback_dc_ra,
             objective_scale=0.5,
+            row_thresholds=cur_row_thr,
         )
         if ra_dc_ok:
             cur_factor = _extract_dc_factor(result)
             need_slice_finalize = True
             full_normalized_valid = False
-        if not full_normalized_valid and result.converged:
+        if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         cached_bad_items_dc = (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -84,23 +85,22 @@ class EnergyCoupling:
 
     @property
     def supports_energy_balance(self) -> bool:
+        def _pos_finite(v: Optional[float]) -> bool:
+            return v is not None and bool(math.isfinite(float(v))) and float(v) > 0.0
+
         if self.is_electric_heat_control:
-            return self.e2h_coeff is not None and self.e2h_coeff > 0.0
+            return _pos_finite(self.e2h_coeff)
         if self.is_hydrogen_electric_control:
-            coefficient = self.hydrogen_electric_coeff
-            return coefficient is not None and coefficient > 0.0
+            return _pos_finite(self.hydrogen_electric_coeff)
         if self.is_gas_electric_control:
-            coefficient = self.gas_electric_coeff
-            return coefficient is not None and coefficient > 0.0
+            return _pos_finite(self.gas_electric_coeff)
         if self.is_steam_electric_control:
-            coefficient = self.steam_electric_coeff
-            return coefficient is not None and coefficient > 0.0
+            return _pos_finite(self.steam_electric_coeff)
         if self.is_water_electric_control:
-            coefficient = self.water_electric_coeff
-            return coefficient is not None and coefficient > 0.0
+            return _pos_finite(self.water_electric_coeff)
         if self.is_gas_heat_control:
-            return self.g2h_coeff is not None and self.g2h_coeff > 0.0
-        return self.energy_factor is not None
+            return _pos_finite(self.g2h_coeff)
+        return self.energy_factor is not None and bool(math.isfinite(float(self.energy_factor)))
 
     @property
     def hydrogen_electric_direction(self) -> Optional[str]:
@@ -401,12 +401,12 @@ def hydrogen_electric_dependent_value(
     coefficient = coupling.hydrogen_electric_coeff
     power_base = float(p_base_kw)
     value = float(controlled_value)
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2h_coeff" if coupling.hydrogen_electric_direction == "E2H" else "h2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
-    if power_base <= 0.0:
+    if not math.isfinite(power_base) or power_base <= 0.0:
         raise ValueError("electric power base must be positive")
-    if value < 0.0:
+    if not math.isfinite(value) or value < 0.0:
         raise ValueError(f"{coupling.table_name}:{coupling.name} setpoint must be non-negative")
 
     if coupling.control_type == "P":
@@ -434,7 +434,7 @@ def hydrogen_electric_balance_residual(
     power_kw = float(electric_power_pu) * float(p_base_kw)
     flow = float(hydro_flow)
     coefficient = coupling.hydrogen_electric_coeff
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2h_coeff" if coupling.hydrogen_electric_direction == "E2H" else "h2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
     if coupling.hydrogen_electric_direction == "E2H":
@@ -455,12 +455,12 @@ def gas_electric_dependent_value(
     coefficient = coupling.gas_electric_coeff
     power_base = float(p_base_kw)
     value = float(controlled_value)
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2g_coeff" if coupling.gas_electric_direction == "E2G" else "g2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
-    if power_base <= 0.0:
+    if not math.isfinite(power_base) or power_base <= 0.0:
         raise ValueError("electric power base must be positive")
-    if value < 0.0:
+    if not math.isfinite(value) or value < 0.0:
         raise ValueError(f"{coupling.table_name}:{coupling.name} setpoint must be non-negative")
 
     if coupling.control_type == "P":
@@ -487,7 +487,7 @@ def gas_electric_balance_residual(
     power_kw = float(electric_power_pu) * float(p_base_kw)
     flow = float(gas_flow)
     coefficient = coupling.gas_electric_coeff
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2g_coeff" if coupling.gas_electric_direction == "E2G" else "g2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
     if coupling.gas_electric_direction == "E2G":
@@ -512,12 +512,12 @@ def water_electric_dependent_value(
     coefficient = coupling.water_electric_coeff
     power_base = float(p_base_kw)
     value = float(controlled_value)
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2w_coeff" if coupling.water_electric_direction == "E2W" else "w2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
-    if power_base <= 0.0:
+    if not math.isfinite(power_base) or power_base <= 0.0:
         raise ValueError("electric power base must be positive")
-    if value < 0.0:
+    if not math.isfinite(value) or value < 0.0:
         raise ValueError(f"{coupling.table_name}:{coupling.name} setpoint must be non-negative")
 
     if coupling.control_type == "P":
@@ -544,7 +544,7 @@ def water_electric_balance_residual(
     power_kw = float(electric_power_pu) * float(p_base_kw)
     flow = float(water_flow)
     coefficient = coupling.water_electric_coeff
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2w_coeff" if coupling.water_electric_direction == "E2W" else "w2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
     if coupling.water_electric_direction == "E2W":
@@ -574,16 +574,16 @@ def steam_electric_dependent_value(
     enthalpy_power = (
         float(steam_enthalpy) - float(condensate_enthalpy)
     ) / 3.6
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2s_coeff" if coupling.steam_electric_direction == "E2S" else "s2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
-    if power_base <= 0.0:
+    if not math.isfinite(power_base) or power_base <= 0.0:
         raise ValueError("electric power base must be positive")
-    if enthalpy_power <= 0.0:
+    if not math.isfinite(enthalpy_power) or enthalpy_power <= 0.0:
         raise ValueError(
             f"{coupling.table_name}:{coupling.name} steam enthalpy must exceed condensate enthalpy"
         )
-    if value < 0.0:
+    if not math.isfinite(value) or value < 0.0:
         raise ValueError(f"{coupling.table_name}:{coupling.name} setpoint must be non-negative")
 
     if coupling.control_type == "P":
@@ -616,7 +616,7 @@ def steam_electric_balance_residual(
         / 3.6
     )
     coefficient = coupling.steam_electric_coeff
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         field = "e2s_coeff" if coupling.steam_electric_direction == "E2S" else "s2e_coeff"
         raise ValueError(f"{coupling.table_name}:{coupling.name} {field} must be positive")
     if coupling.steam_electric_direction == "E2S":
@@ -638,7 +638,7 @@ def gas_heat_balance_residual(
     if not coupling.is_gas_heat_control:
         raise ValueError(f"{coupling.table_name}:{coupling.name} is not gas/heat controlled")
     coefficient = coupling.g2h_coeff
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         raise ValueError(f"{coupling.table_name}:{coupling.name} g2h_coeff must be positive")
     return (
         float(gas_flow) * float(coefficient)
@@ -661,7 +661,7 @@ def electric_heat_balance_residual(
     if not coupling.is_electric_heat_control:
         raise ValueError(f"{coupling.table_name}:{coupling.name} is not an electric/heat coupling")
     coefficient = coupling.e2h_coeff
-    if coefficient is None or coefficient <= 0.0:
+    if coefficient is None or not math.isfinite(float(coefficient)) or float(coefficient) <= 0.0:
         raise ValueError(f"{coupling.table_name}:{coupling.name} e2h_coeff must be positive")
     return (
         float(electric_power_pu) * float(p_base_kw) * float(coefficient)
@@ -700,6 +700,10 @@ def _endpoint_device_type(domain: str, reference_field: str) -> str:
     if domain == "dc":
         return "DCLoad" if "load" in token else "DCGenerator"
     prefix = "Hydro" if domain == "hydro" else domain.capitalize()
+    if domain == "heat" and "load2" in token:
+        return "HeatLoad2"
+    if domain == "heat" and "source2" in token:
+        return "HeatSource2"
     if "load" in token:
         return f"{prefix}Load"
     if "storage" in token or "tank" in token:
@@ -728,7 +732,15 @@ def _endpoint_reference_fields(row) -> Tuple[Optional[str], Optional[str]]:
 def _device_row_by_idx(model, device_type: str, device_idx: int):
     table_names = {
         "HeatSource": ("HeatSource", "HeatSource2"),
+        "HeatSource2": ("HeatSource2", "HeatSource"),
         "HeatLoad": ("HeatLoad", "HeatLoad2"),
+        "HeatLoad2": ("HeatLoad2", "HeatLoad"),
+        "HydroSource": ("HydroSource", "H2Source", "HydrogenSource", "HydroUnit"),
+        "HydroLoad": ("HydroLoad", "H2Load", "HydrogenLoad"),
+        "HydroStorage": ("HydroStorage", "H2Storage", "HydrogenStorage"),
+        "GasSource": ("GasSource", "GasUnit"),
+        "SteamSource": ("SteamSource", "SteamUnit"),
+        "WaterSource": ("WaterSource", "WaterUnit"),
     }.get(device_type, (device_type,))
     for table_name in table_names:
         for row in getattr(model, table_name, ()) or ():
@@ -832,7 +844,11 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 or (electric_heat and control_type in ELECTRIC_HEAT_CONTROL_TYPES)
                 or (gas_heat and control_type in GAS_HEAT_CONTROL_TYPES)
             )
-            if direct_control and (coefficient is None or coefficient <= 0.0):
+            if direct_control and (
+                coefficient is None
+                or not math.isfinite(float(coefficient))
+                or float(coefficient) <= 0.0
+            ):
                 unit = (
                     "kWh/kWh"
                     if electric_heat

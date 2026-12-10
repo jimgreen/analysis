@@ -820,7 +820,11 @@ class DCPowerFlowCalc:
                             mapped = mapped[mapped >= 0]
                             if mapped.size:
                                 controlled_dc[mapped] = True
-                for ext_key in ("_external_voltage_control_node_ids", "_external_dc_voltage_control_node_ids"):
+                for ext_key in (
+                    "_external_voltage_reference_node_ids",
+                    "_external_voltage_control_node_ids",
+                    "_external_dc_voltage_control_node_ids",
+                ):
                     ext_ids = np.asarray(self.ppc.get(ext_key, ()), dtype=np.int64)
                     if ext_ids.size:
                         mapped = self._map_nodes_with_lookup(ext_ids, node_lookup)
@@ -837,8 +841,12 @@ class DCPowerFlowCalc:
                     ex_j,
                     self.branch_i[cand_pos],
                     self.branch_j[cand_pos],
-                    force_zero_mask=force_zero_dc,
+                    force_zero_mask=np.zeros(force_zero_dc.size, dtype=bool),
                 )
+                if np.any(force_zero_dc & ~accepted_dc):
+                    raise ValueError(
+                        "检测到精确零电阻直流线路直接短接两个独立定压母线，拓扑过约束不可解"
+                    )
                 if np.any(accepted_dc):
                     as_zero_pos = cand_pos[accepted_dc]
                     zero_code_parts.append(np.full(as_zero_pos.size, 3, dtype=np.int8))
@@ -1102,16 +1110,36 @@ class DCPowerFlowCalc:
             self.dcdc_j_v_share_mask,
             self.dcdc_j_v_ref_idx,
         ) = _build_group_share_metadata(self.dcdc_j, self.dcdc_v_set, self.dcdc_j_ctrl_v_mask)
-        # 校验 DCDC 跨侧（i 侧与 j 侧）定压控同一母线冲突，防止雅可比出现重复定压方程必奇异
-        if self.N_dcdc and np.any(self.dcdc_i_ctrl_v_mask) and np.any(self.dcdc_j_ctrl_v_mask):
-            cross_dc_v = np.intersect1d(
-                self.dcdc_i[self.dcdc_i_ctrl_v_mask],
-                self.dcdc_j[self.dcdc_j_ctrl_v_mask],
-            )
-            if cross_dc_v.size:
+        # 校验 DCDC 自环、跨侧重复定压以及 DCDC 定压端与直流平衡母线冲突，防止雅可比出现重复定压方程必奇异
+        if self.N_dcdc:
+            self_loop = self.dcdc_i == self.dcdc_j
+            if np.any(self_loop):
+                bad_k = int(np.flatnonzero(self_loop)[0])
                 raise ValueError(
-                    f"DCDCConverter 跨侧（i 侧与 j 侧）对同一 DC 母线 pos={int(cross_dc_v[0])} 施加重复定压控制"
+                    f"DCDCConverter 存在自环（i_node == j_node, pos={int(self.dcdc_i[bad_k])}）"
                 )
+            if np.any(self.dcdc_i_ctrl_v_mask) and np.any(self.dcdc_j_ctrl_v_mask):
+                cross_dc_v = np.intersect1d(
+                    self.dcdc_i[self.dcdc_i_ctrl_v_mask],
+                    self.dcdc_j[self.dcdc_j_ctrl_v_mask],
+                )
+                if cross_dc_v.size:
+                    raise ValueError(
+                        f"DCDCConverter 跨侧（i 侧与 j 侧）对同一 DC 母线 pos={int(cross_dc_v[0])} 施加重复定压控制"
+                    )
+            if self.slack_node_arr.size:
+                dcdc_v_nodes = np.concatenate(
+                    (
+                        self.dcdc_i[self.dcdc_i_ctrl_v_mask],
+                        self.dcdc_j[self.dcdc_j_ctrl_v_mask],
+                    )
+                )
+                if dcdc_v_nodes.size:
+                    slack_conflict = np.intersect1d(dcdc_v_nodes, self.slack_node_arr)
+                    if slack_conflict.size:
+                        raise ValueError(
+                            f"DCDCConverter 定压控制端与 DC 平衡母线冲突 (pos={int(slack_conflict[0])})"
+                        )
         if self.N_dcdc:
             if np.any(self.dcdc_i_ctrl_v_mask):
                 i_nodes, inverse = np.unique(self.dcdc_i[self.dcdc_i_ctrl_v_mask], return_inverse=True)
@@ -2579,6 +2607,17 @@ class DCPowerFlowCalc:
                 print(f"Iter {it + 1}: |F| = {self.normF:.2e}")
 
             if self.normF < self.tol:
+                dcdc_infeasible = (
+                    getattr(self, "dcdc_eliminate_pj", False)
+                    and self.N_dcdc > 0
+                    and np.any(getattr(self, "last_dcdc_loss_infeasible_mask", False))
+                )
+                if dcdc_infeasible:
+                    self.converged = False
+                    self.failure_reason = "DCDC 换流器传输功率超出损耗二次方程实根极限（判别式 < 0），无法满足能量守恒"
+                    self.x = x
+                    self._write_back()
+                    return -1
                 if self.verbose:
                     print(f"收敛于第 {it + 1} 次迭代")
                 self.converged = True
@@ -2640,6 +2679,28 @@ class DCPowerFlowCalc:
 
             # 与 AC 潮流一致：方程定义为 F(x)=0，使用 x_new = x - J^{-1}F。
             x -= delta
+
+        # 退出前评估末步更新态 x_{k+1} 的真实残差，避免已收敛解被误判失败及 self.x / self.normF 错位
+        if self.max_iter > 0:
+            terms_end = self._eval_newton_terms(self.G, x)
+            F_end = self._get_f_from_terms(x, terms_end)
+            self.normF = float(np.linalg.norm(F_end, np.inf)) if F_end.size else 0.0
+            if np.isfinite(self.normF) and self.normF < self.tol:
+                dcdc_infeasible = (
+                    getattr(self, "dcdc_eliminate_pj", False)
+                    and self.N_dcdc > 0
+                    and np.any(getattr(self, "last_dcdc_loss_infeasible_mask", False))
+                )
+                if dcdc_infeasible:
+                    self.converged = False
+                    self.failure_reason = "DCDC 换流器传输功率超出损耗二次方程实根极限（判别式 < 0），无法满足能量守恒"
+                    self.x = x
+                    self._write_back()
+                    return -1
+                self.converged = True
+                self.x = x
+                self._write_back()
+                return 0
 
         self.failure_reason = f"未在最大迭代次数 {self.max_iter} 内收敛 (|F|={self.normF:.2e})"
         if self.verbose:

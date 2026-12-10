@@ -333,10 +333,12 @@ def acac_control_pair_from_legacy(control_type):
 def acac_legacy_control_label(i_control_type, j_control_type):
     i_label = _normalize_acac_side_control(i_control_type)
     j_label = _normalize_acac_side_control(j_control_type)
-    legacy = ACAC_PAIR_TO_LEGACY.get((i_label, j_label))
-    if legacy is None:
+    if i_label == "NONE" and j_label == "NONE":
         raise ValueError(f"不支持的 ACACConverter 控制组合: ({i_label}, {j_label})")
-    return legacy
+    legacy = ACAC_PAIR_TO_LEGACY.get((i_label, j_label))
+    if legacy is not None:
+        return legacy
+    return f"{i_label}/{j_label}"
 
 
 class ACACConverter:
@@ -721,16 +723,22 @@ def _coerce_ac_rows(rows, table_name):
             _normalize_three_winding_row_values(row_values, obj.__dict__)
         elif table_name == "ACACConverter":
             values = obj.__dict__
-            if "i_control_type" not in row_values or "j_control_type" not in row_values:
-                i_ctrl, j_ctrl = acac_control_pair_from_legacy(values.get("control_type", "PQQ"))
-                values.setdefault("i_control_type", i_ctrl)
-                values.setdefault("j_control_type", j_ctrl)
+            has_i = row_values.get("i_control_type") not in (None, "")
+            has_j = row_values.get("j_control_type") not in (None, "")
+            if not has_i or not has_j:
+                legacy_i, legacy_j = acac_control_pair_from_legacy(values.get("control_type", "PQQ"))
+                if not has_i:
+                    values["i_control_type"] = legacy_i
+                if not has_j:
+                    values["j_control_type"] = legacy_j
             values["i_control_type"] = _normalize_acac_side_control(
                 values.get("i_control_type", "PQ")
             )
             values["j_control_type"] = _normalize_acac_side_control(
                 values.get("j_control_type", "PQ")
             )
+            if values["i_control_type"] == "NONE" and values["j_control_type"] == "NONE":
+                raise ValueError("不支持的 ACACConverter 控制组合: (NONE, NONE)")
         output.append(obj)
     return output
 
@@ -1395,7 +1403,8 @@ class ACPowerNetwork:
         # 辅助函数：检查节点是否存在，并增加引用计数
         def check_node(node_idx, dev_type, dev):
             if node_idx not in self.node_dict:
-                errors.append(f"设备 {dev_type}[{dev.idx}] {dev.name} 引用的节点 {node_idx} 不存在")
+                dev_name = getattr(dev, "name", f"{dev_type}_{getattr(dev, 'idx', '?')}")
+                errors.append(f"设备 {dev_type}[{dev.idx}] {dev_name} 引用的节点 {node_idx} 不存在")
             elif self.node_dict[node_idx].run_stat == 1:
                 node_ref_count[node_idx] += 1
 

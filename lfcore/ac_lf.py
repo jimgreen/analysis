@@ -1228,7 +1228,7 @@ class ACPowerFlowCalc:
                 )
                 np.add.at(theta_set_count, slack_pos, 1)
 
-            pv_control_mask = controls == CTRL_PV
+            pv_control_mask = (controls == CTRL_PV) & (~auto_slack_mask)
             if np.any(pv_control_mask):
                 pv_pos = self.ppc_gen_pos[pv_control_mask]
                 np.add.at(self.P_spec, pv_pos, live_gen[pv_control_mask, GEN_COLS["p_set"]])
@@ -1305,11 +1305,25 @@ class ACPowerFlowCalc:
 
         external_refs = np.asarray(self.ppc.get("_external_angle_reference_node_ids", []), dtype=np.int64)
         if self.slack_node == -1 and external_refs.size == 0:
-            pv_indices = np.where(self.node_type == AC_NODE_TYPE_PV)[0]
-            if pv_indices.size:
-                self.slack_node = int(pv_indices[0])
+            # 优先从挂有发电机的 PV 节点提升为自动平衡机，避免误选仅挂无源 SHUNT_V 的节点
+            gen_pv_indices = (
+                self.ppc_gen_pos[self.ppc_gen_control == CTRL_PV]
+                if self.ppc_gen_rows.size
+                else np.empty(0, dtype=np.int32)
+            )
+            if gen_pv_indices.size:
+                self.slack_node = int(gen_pv_indices[0])
+            else:
+                pv_indices = np.where(self.node_type == AC_NODE_TYPE_PV)[0]
+                if pv_indices.size:
+                    self.slack_node = int(pv_indices[0])
+            if self.slack_node != -1:
                 self.node_type[self.slack_node] = AC_NODE_TYPE_SLACK
                 self.theta_spec[self.slack_node] = self.ppc["bus"][self.active_bus_rows[self.slack_node], BUS_COLS["angle"]]
+                if self.ppc_gen_rows.size:
+                    promoted_gen_mask = (self.ppc_gen_pos == self.slack_node) & (self.ppc_gen_control == CTRL_PV)
+                    if np.any(promoted_gen_mask):
+                        self.ppc_auto_slack_mask = self.ppc_auto_slack_mask | promoted_gen_mask
         if self.slack_node == -1:
             if external_refs.size == 0:
                 raise RuntimeError("电网中无平衡节点，无法进行潮流计算")
@@ -1490,8 +1504,12 @@ class ACPowerFlowCalc:
                 ex_b,
                 cand_a,
                 cand_b,
-                force_zero_mask=force_all,
+                force_zero_mask=np.zeros(force_all.size, dtype=bool),
             )
+            if np.any(force_all & ~accepted):
+                raise ValueError(
+                    "检测到精确零阻抗普通线路/单位变比变压器直接短接两个独立定压受控母线，拓扑过约束不可解"
+                )
             n_br_cand = int(br_cand_pos.size)
             if n_br_cand:
                 br_as_zero[br_cand_pos[accepted[:n_br_cand]]] = True
@@ -1619,8 +1637,12 @@ class ACPowerFlowCalc:
         if shunt.size and self.ppc_shunt_rows.size:
             shunt_live = shunt[self.ppc_shunt_rows]
             control = shunt_live[:, SHUNT_COLS["control_type"]].astype(np.int32)
-            y_sh = shunt_live[:, SHUNT_COLS["g_set"]] + 1j * shunt_live[:, SHUNT_COLS["b_set"]]
-            mask = ((control == SHUNT_B) | (control == SHUNT_Z) | (shunt_live[:, SHUNT_COLS["g_set"]] != 0.0)) & (y_sh != 0.0)
+            g_vals = shunt_live[:, SHUNT_COLS["g_set"]]
+            b_vals = shunt_live[:, SHUNT_COLS["b_set"]]
+            is_admittance_ctrl = (control == SHUNT_B) | (control == SHUNT_Z)
+            # SHUNT_Q / SHUNT_V 的无功已由 Q_spec 或定压控制体现，切勿在 g_set != 0 时将 b_set 再次并入导纳矩阵造成无功双算
+            y_sh = np.where(is_admittance_ctrl, g_vals + 1j * b_vals, g_vals + 0j)
+            mask = (is_admittance_ctrl | (g_vals != 0.0)) & (y_sh != 0.0)
             if np.any(mask):
                 shunt_pos = self.ppc_shunt_pos[mask]
                 row_parts.append(shunt_pos)
@@ -3382,7 +3404,7 @@ class ACPowerFlowCalc:
                     valid_v = np.isfinite(v_init) & (v_init > self.min_voltage) & (v_init < 2.5)
                     x_warm[self.n_theta:self.n_theta + self.n_V] = np.where(valid_v, v_init, 1.0)
                 if self.N_acac > 0:
-                    x_warm[self.base_acac:self.base_acac + self.N_acac * 4] = self._initial_acac_x()
+                    x_warm[self.acac_start:self.acac_start + self.N_acac * 4] = self._initial_acac_x()
                 saved_x = self.x.copy()
                 saved_iter = self.iterations
                 saved_norm = self.normF
@@ -3431,7 +3453,7 @@ class ACPowerFlowCalc:
             if self.n_V > 0:
                 x_flat[self.n_theta:self.n_theta + self.n_V] = 1.0
             if self.N_acac > 0:
-                x_flat[self.base_acac:self.base_acac + self.N_acac * 4] = self._initial_acac_x()
+                x_flat[self.acac_start:self.acac_start + self.N_acac * 4] = self._initial_acac_x()
             if float(np.linalg.norm(x_start - x_flat, np.inf)) > 0.15:
                 lm_starts.append(x_flat)
             for lm_x0 in lm_starts:
@@ -3576,6 +3598,18 @@ class ACPowerFlowCalc:
                 delta = spsolve(J, F)
             # 方程定义为 F(x)=0，这里使用新数组 x_new = x - J^{-1}F，确保不与上一步 _state_x_obj 产生对象身份假命中。
             x = x - delta
+
+        # 退出前评估末步更新态 x_{k+1} 的真实残差，避免已收敛解被误判失败及 self.x / self.normF 错位
+        if self.max_iter > 0:
+            theta_end, V_end, phi_re_end, phi_im_end = self._extract_state_vars(x, update_cache=True)
+            dP_end, dQ_end = self._calc_power_balance(theta_end, V_end, phi_re_end, phi_im_end)
+            F_end = self._fill_residual(theta_end, V_end, phi_re_end, phi_im_end, dP_end, dQ_end)
+            self.normF = float(np.linalg.norm(F_end, np.inf)) if F_end.size else 0.0
+            if np.isfinite(self.normF) and self.normF < self.tol:
+                self.converged = True
+                self.x = x
+                self._write_back()
+                return 0
 
         # 未收敛
         self.failure_reason = f"未在最大迭代次数 {self.max_iter} 内收敛 (|F|={self.normF:.2e})"

@@ -128,11 +128,18 @@ class FluidMedium:
         if potential_power != 2:
             return 1.0
         if self.flow_factor is not None:
-            return max(float(self.flow_factor), 1e-12)
-        z = max(float(self.compressibility), 1e-12)
-        temperature = max(float(self.temperature), 1e-12)
-        molar_mass = max(float(self.molar_mass), 1e-12)
-        return float(np.sqrt((molar_mass / 0.018) * (288.15 / temperature) / z))
+            ff = float(self.flow_factor)
+            if not np.isfinite(ff) or ff <= 0.0:
+                raise ValueError(f"FluidMedium.flow_factor must be finite and positive, got {self.flow_factor!r}")
+            return max(ff, 1e-12)
+        z = float(self.compressibility)
+        temperature = float(self.temperature)
+        molar_mass = float(self.molar_mass)
+        if not (np.isfinite(z) and z > 0.0 and np.isfinite(temperature) and temperature > 0.0 and np.isfinite(molar_mass) and molar_mass > 0.0):
+            raise ValueError(
+                f"FluidMedium parameters (compressibility={z!r}, temperature={temperature!r}, molar_mass={molar_mass!r}) must be finite and positive"
+            )
+        return float(np.sqrt((molar_mass / 0.018) * (288.15 / max(temperature, 1e-12)) / max(z, 1e-12)))
 
 
 @dataclass(slots=True)
@@ -483,6 +490,12 @@ class FluidNetwork:
         live_nodes = [node for node in self.nodes if int(node.run_stat) == 1]
         if not live_nodes:
             raise RuntimeError(f"{self.prefix} network has no live nodes")
+        seen_node_idx = set()
+        for node in live_nodes:
+            n_idx = int(node.idx)
+            if n_idx in seen_node_idx:
+                raise ValueError(f"{self.prefix} network contains duplicate live node idx {n_idx}")
+            seen_node_idx.add(n_idx)
         self._sanitize_node_initial_boundaries(live_nodes)
         self.nodes = live_nodes
         self.node_idx = np.asarray([node.idx for node in live_nodes], dtype=np.int64)
@@ -507,11 +520,14 @@ class FluidNetwork:
                 and (
                     (
                         _source_uses_explicit_return(item)
+                        and item.supply_node is not None
+                        and item.return_node is not None
                         and int(item.supply_node) in self.node_pos_by_idx
                         and int(item.return_node) in self.node_pos_by_idx
                     )
                     or (
                         not _source_uses_explicit_return(item)
+                        and item.node is not None
                         and int(item.node) in self.node_pos_by_idx
                     )
                 )
@@ -523,44 +539,38 @@ class FluidNetwork:
                 and (
                     (
                         _load_uses_explicit_return(item)
+                        and item.supply_node is not None
+                        and item.return_node is not None
                         and int(item.supply_node) in self.node_pos_by_idx
                         and int(item.return_node) in self.node_pos_by_idx
                     )
                     or (
                         not _load_uses_explicit_return(item)
+                        and item.node is not None
                         and int(item.node) in self.node_pos_by_idx
                     )
                 )
             ]
-            self.heat_exchangers = [
-                item
-                for item in self.heat_exchangers
-                if int(item.run_stat) == 1
-                and int(
-                    item.primary_supply_node
-                    if _exchanger_primary_is_explicit(item)
-                    else item.i_node
-                )
-                in self.node_pos_by_idx
-                and int(
-                    item.primary_return_node
-                    if _exchanger_primary_is_explicit(item)
-                    else item.i_node
-                )
-                in self.node_pos_by_idx
-                and int(
-                    item.secondary_return_node
-                    if _exchanger_secondary_is_explicit(item)
-                    else item.j_node
-                )
-                in self.node_pos_by_idx
-                and int(
-                    item.secondary_supply_node
-                    if _exchanger_secondary_is_explicit(item)
-                    else item.j_node
-                )
-                in self.node_pos_by_idx
-            ]
+            valid_exchangers = []
+            for item in self.heat_exchangers:
+                if int(item.run_stat) != 1:
+                    continue
+                p_sup = item.primary_supply_node if _exchanger_primary_is_explicit(item) else item.i_node
+                p_ret = item.primary_return_node if _exchanger_primary_is_explicit(item) else item.i_node
+                s_ret = item.secondary_return_node if _exchanger_secondary_is_explicit(item) else item.j_node
+                s_sup = item.secondary_supply_node if _exchanger_secondary_is_explicit(item) else item.j_node
+                if (
+                    p_sup is not None
+                    and p_ret is not None
+                    and s_ret is not None
+                    and s_sup is not None
+                    and int(p_sup) in self.node_pos_by_idx
+                    and int(p_ret) in self.node_pos_by_idx
+                    and int(s_ret) in self.node_pos_by_idx
+                    and int(s_sup) in self.node_pos_by_idx
+                ):
+                    valid_exchangers.append(item)
+            self.heat_exchangers = valid_exchangers
         else:
             self.sources = [
                 item
@@ -630,6 +640,10 @@ class FluidNetwork:
         self.edge_control_type = np.asarray(
             [normalize_control_type(edge.control_type) for edge in self.edges], dtype=object
         )
+        known_edge_controls = {PASSIVE_CONTROL, FLOW_CONTROL, RATIO_CONTROL, GAIN_CONTROL, CLOSED_CONTROL}
+        for edge, ctrl in zip(self.edges, self.edge_control_type.tolist()):
+            if ctrl not in known_edge_controls:
+                raise ValueError(f"{self.prefix} edge {edge.name} has unknown control_type {edge.control_type!r}")
         self.edge_i = np.asarray(
             [self.node_pos_by_idx[int(edge.i_node)] for edge in self.edges], dtype=np.int64
         )
@@ -637,13 +651,39 @@ class FluidNetwork:
             [self.node_pos_by_idx[int(edge.j_node)] for edge in self.edges], dtype=np.int64
         )
         factor = self.medium.conductance_factor(potential_power=self.potential_power)
+
+        def _finite_ge(val: float, floor: float, label: str) -> float:
+            vf = float(val)
+            if not np.isfinite(vf):
+                raise ValueError(f"{self.prefix} {label} must be finite, got {val!r}")
+            return max(vf, floor)
+
+        def _finite_clamp(val: float, lo: float, hi: float, label: str) -> float:
+            vf = float(val)
+            if not np.isfinite(vf):
+                raise ValueError(f"{self.prefix} {label} must be finite, got {val!r}")
+            return min(max(vf, lo), hi)
+
         self.edge_conductance = np.asarray(
-            [max(float(edge.conductance) * factor, 1e-12) for edge in self.edges], dtype=np.float64
+            [_finite_ge(float(edge.conductance) * factor, 1e-12, f"edge {edge.name} conductance") for edge in self.edges],
+            dtype=np.float64,
         )
-        self.edge_flow_set = np.asarray([edge.flow_set for edge in self.edges], dtype=np.float64)
-        self.edge_ratio = np.asarray([max(edge.ratio, 1e-12) for edge in self.edges], dtype=np.float64)
-        self.edge_pressure_gain = np.asarray([edge.pressure_gain for edge in self.edges], dtype=np.float64)
-        self.edge_heat_loss = np.asarray([max(edge.heat_loss, 0.0) for edge in self.edges], dtype=np.float64)
+        self.edge_flow_set = np.asarray(
+            [_finite_ge(edge.flow_set, -np.inf, f"edge {edge.name} flow_set") for edge in self.edges],
+            dtype=np.float64,
+        )
+        self.edge_ratio = np.asarray(
+            [_finite_ge(edge.ratio, 1e-12, f"edge {edge.name} ratio") for edge in self.edges],
+            dtype=np.float64,
+        )
+        self.edge_pressure_gain = np.asarray(
+            [_finite_ge(edge.pressure_gain, -np.inf, f"edge {edge.name} pressure_gain") for edge in self.edges],
+            dtype=np.float64,
+        )
+        self.edge_heat_loss = np.asarray(
+            [_finite_ge(edge.heat_loss, 0.0, f"edge {edge.name} heat_loss") for edge in self.edges],
+            dtype=np.float64,
+        )
         self.edge_pos_by_name = {str(name): pos for pos, name in enumerate(self.edge_name.tolist())}
 
         self.passive_edge_pos = np.flatnonzero(self.edge_control_type == PASSIVE_CONTROL).astype(np.int64)
@@ -752,8 +792,9 @@ class FluidNetwork:
                     register_node_mode(int(item.secondary_supply_node), True, item.name)
                 else:
                     register_node_mode(int(item.j_node), False, item.name)
+            default_island_explicit = bool(island_modes) and all(island_modes.values())
             self.node_explicit_return = np.asarray(
-                [island_modes.get(int(island), False) for island in self.node_island.tolist()],
+                [island_modes.get(int(island), default_island_explicit) for island in self.node_island.tolist()],
                 dtype=bool,
             )
             self.explicit_return = bool(np.any(self.node_explicit_return))
@@ -872,7 +913,10 @@ class FluidNetwork:
             self.source_is_pressure_controlled |= self.source_is_storage
         self.source_pressure_set = np.asarray([item.pressure_set for item in self.sources], dtype=np.float64)
         self.source_flow_set = np.asarray([item.flow_set for item in self.sources], dtype=np.float64)
-        self.source_alpha = np.asarray([max(item.alpha, 0.0) for item in self.sources], dtype=np.float64)
+        self.source_alpha = np.asarray(
+            [_finite_ge(item.alpha, 0.0, f"source {item.name} alpha") for item in self.sources],
+            dtype=np.float64,
+        )
         self.source_flow_min = np.asarray([item.flow_min for item in self.sources], dtype=np.float64)
         self.source_flow_max = np.asarray([item.flow_max for item in self.sources], dtype=np.float64)
         self.source_supply_temperature_set = np.asarray(
@@ -885,8 +929,14 @@ class FluidNetwork:
         self.source_supply_temperature = self.source_supply_temperature_set
         self.source_enthalpy_set = np.asarray([item.enthalpy_set for item in self.sources], dtype=np.float64)
         self._sanitize_source_boundaries()
-        self.load_flow_set = np.asarray([max(item.flow_set, 0.0) for item in self.loads], dtype=np.float64)
-        self.load_heat_power = np.asarray([max(item.heat_power, 0.0) for item in self.loads], dtype=np.float64)
+        self.load_flow_set = np.asarray(
+            [_finite_ge(item.flow_set, 0.0, f"load {item.name} flow_set") for item in self.loads],
+            dtype=np.float64,
+        )
+        self.load_heat_power = np.asarray(
+            [_finite_ge(item.heat_power, 0.0, f"load {item.name} heat_power") for item in self.loads],
+            dtype=np.float64,
+        )
         self.load_condensate_enthalpy = np.asarray(
             [item.condensate_enthalpy for item in self.loads], dtype=np.float64
         )
@@ -960,19 +1010,24 @@ class FluidNetwork:
             [str(item.control_type).strip().upper() for item in self.heat_exchangers], dtype=object
         )
         self.exchanger_primary_flow = np.asarray(
-            [max(item.primary_flow, 0.0) for item in self.heat_exchangers], dtype=np.float64
+            [_finite_ge(item.primary_flow, 0.0, f"exchanger {item.name} primary_flow") for item in self.heat_exchangers],
+            dtype=np.float64,
         )
         self.exchanger_secondary_flow = np.asarray(
-            [max(item.secondary_flow, 0.0) for item in self.heat_exchangers], dtype=np.float64
+            [_finite_ge(item.secondary_flow, 0.0, f"exchanger {item.name} secondary_flow") for item in self.heat_exchangers],
+            dtype=np.float64,
         )
         self.exchanger_heat_set = np.asarray(
-            [max(item.heat_set, 0.0) for item in self.heat_exchangers], dtype=np.float64
+            [_finite_ge(item.heat_set, 0.0, f"exchanger {item.name} heat_set") for item in self.heat_exchangers],
+            dtype=np.float64,
         )
         self.exchanger_effectiveness = np.asarray(
-            [min(max(item.effectiveness, 0.0), 1.0) for item in self.heat_exchangers], dtype=np.float64
+            [_finite_clamp(item.effectiveness, 0.0, 1.0, f"exchanger {item.name} effectiveness") for item in self.heat_exchangers],
+            dtype=np.float64,
         )
         self.exchanger_heat_loss = np.asarray(
-            [min(max(item.heat_loss, 0.0), 1.0) for item in self.heat_exchangers], dtype=np.float64
+            [_finite_clamp(item.heat_loss, 0.0, 1.0, f"exchanger {item.name} heat_loss") for item in self.heat_exchangers],
+            dtype=np.float64,
         )
 
         self.warnings = [
@@ -1312,7 +1367,11 @@ def _parse_nodes(model, prefix: str, thermal: bool) -> List[FluidNode]:
                 supply_temperature=_float(row, "supply_temperature", 80.0 if thermal else 20.0),
                 return_temperature=_float(row, "return_temperature", 50.0 if thermal else 20.0),
                 enthalpy=_float(row, "enthalpy", 2800.0),
-                temperature=_float(row, "temperature", 100.0),
+                temperature=_float(
+                    row,
+                    "temperature",
+                    _float(row, "supply_temperature", 80.0) if thermal else 100.0,
+                ),
                 run_stat=_int(row, "run_stat", 1),
                 pressure_min=_optional_float_alias(row, "pressure_min", "p_min"),
                 pressure_max=_optional_float_alias(row, "pressure_max", "p_max"),
@@ -1421,7 +1480,7 @@ def _parse_storages(model, prefix: str, thermal: bool) -> List[FluidStorage]:
         )
         if not np.isfinite(pressure_set) or pressure_set <= 0.0:
             pressure_node_idx = (
-                _optional_int(row, "supply_node")
+                _optional_int_alias(row, "supply_node", "i_node")
                 if node_idx is None
                 else node_idx
             )
@@ -1445,8 +1504,8 @@ def _parse_storages(model, prefix: str, thermal: bool) -> List[FluidStorage]:
                 return_temperature_set=return_temperature_set,
                 enthalpy_set=_float(row, "enthalpy_set", _float(row, "h_set", 3000.0)),
                 run_stat=_int(row, "run_stat", 1),
-                supply_node=_optional_int(row, "supply_node"),
-                return_node=_optional_int(row, "return_node"),
+                supply_node=_optional_int_alias(row, "supply_node", "i_node"),
+                return_node=_optional_int_alias(row, "return_node", "j_node"),
                 pressure_min=_optional_float_alias(row, "pressure_min", "p_min"),
                 pressure_max=_optional_float_alias(row, "pressure_max", "p_max"),
                 temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min"),
@@ -1572,14 +1631,18 @@ def _validate_heat_ports(
 
     def register(name: str, implicit_ports, explicit_ports) -> None:
         nonlocal any_explicit
-        implicit = all(value is not None for value in implicit_ports)
-        explicit = all(value is not None for value in explicit_ports)
-        if implicit == explicit:
+        any_implicit = any(value is not None for value in implicit_ports)
+        all_implicit = all(value is not None for value in implicit_ports)
+        any_explicit_port = any(value is not None for value in explicit_ports)
+        all_explicit = all(value is not None for value in explicit_ports)
+        valid_implicit = all_implicit and not any_explicit_port
+        valid_explicit = all_explicit and not any_implicit
+        if valid_implicit == valid_explicit:
             raise ValueError(
                 f"{name} must define exactly one complete heat-port layout: "
                 "node/i_node+j_node for implicit return, or explicit supply/return ports"
             )
-        any_explicit = any_explicit or explicit
+        any_explicit = any_explicit or valid_explicit
 
     for item in sources:
         if int(item.run_stat) == 1:

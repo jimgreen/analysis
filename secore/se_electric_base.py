@@ -130,8 +130,7 @@ class _PackedMeasurementKeyCache:
         return bool(keys) if keys is not None else bool(self._key_array().size)
 
     def __len__(self) -> int:
-        keys = self._keys
-        return len(keys) if keys is not None else int(self._key_array().size)
+        return len(self._materialize())
 
     def __iter__(self):
         return iter(self._materialize())
@@ -1155,12 +1154,19 @@ class BaseElectricStateEstimator:
         next_idx = self._next_measurement_idx()
         w_arr = np.asarray(table.weight, dtype=np.float64)
         v_arr = np.asarray(table.value, dtype=np.float64)
-        invalid_rows = np.flatnonzero(
+        invalid_mask = (
             (~np.asarray(table.valid, dtype=bool))
             & np.isfinite(w_arr)
             & (w_arr > 0.0)
             & np.isfinite(v_arr)
         )
+        # 排除已被预过滤拦截的物理异常/超限/非有限/死岛行，禁止将其当作健康历史量测拉回补秩
+        pf_reasons = getattr(self, "_prefilter_reasons", None)
+        if pf_reasons is not None and len(pf_reasons) == v_arr.size:
+            pf_arr = np.asarray(pf_reasons, dtype=object)
+            has_pf_reason = (pf_arr != None) & (pf_arr != "")  # noqa: E711
+            invalid_mask &= ~has_pf_reason
+        invalid_rows = np.flatnonzero(invalid_mask)
         if invalid_rows.size == 0:
             return _empty_view()
         available, scale, _from_pos, _to_pos = self._measurement_scale_for_codes(
@@ -1196,12 +1202,26 @@ class BaseElectricStateEstimator:
         if rows.size == 0:
             return _empty_view()
         scale_rows = scale[candidate_mask][keep]
-        values = np.divide(
-            np.asarray(table.value, dtype=np.float64)[rows],
-            scale_rows,
-            out=np.zeros(rows.size, dtype=np.float64),
-            where=np.abs(scale_rows) > 1e-12,
-        )
+        raw_vals = np.asarray(table.value, dtype=np.float64)[rows]
+        norm_row_mask = getattr(table, "_normalized_row_mask", None)
+        if bool(getattr(table, "normalized", False)):
+            values = raw_vals.copy()
+        elif norm_row_mask is not None and len(norm_row_mask) == v_arr.size:
+            already_norm = np.asarray(norm_row_mask, dtype=bool)[rows]
+            scaled_vals = np.divide(
+                raw_vals,
+                scale_rows,
+                out=np.zeros(rows.size, dtype=np.float64),
+                where=np.abs(scale_rows) > 1e-12,
+            )
+            values = np.where(already_norm, raw_vals, scaled_vals)
+        else:
+            values = np.divide(
+                raw_vals,
+                scale_rows,
+                out=np.zeros(rows.size, dtype=np.float64),
+                where=np.abs(scale_rows) > 1e-12,
+            )
         empty_obj = np.asarray([], dtype=object)
         candidate_table = self._pseudo_measurement_table(
             empty_obj,

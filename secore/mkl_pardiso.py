@@ -1215,6 +1215,8 @@ class MKLPardisoFactor:
         但跳过 phase=22 并直接以 :class:`MKLPardisoFactorizationError` 失败返回；未调用 MKL 故句柄不受污染，无需释放 pt。
         """
         with self._get_lock():
+            if self._closed:
+                raise RuntimeError("MKLPardisoFactor is closed")
             if self._pt_dirty and not assume_failure:
                 self._run_symbolic_analysis()
             a_c = np.ascontiguousarray(a, dtype=np.float64)
@@ -1336,6 +1338,8 @@ class MKLPardisoFactor:
     def cholesky_AAt_inplace(self, A_csc, beta: float = 0.0) -> None:
         """兼容 CHOLMOD ``factor.cholesky_AAt_inplace(A, beta=...)`` 协议，供冻结因子终轮原位刷新复用。"""
         with self._get_lock():
+            if self._closed:
+                raise RuntimeError("MKLPardisoFactor is closed")
             new_n = int(A_csc.shape[0])
             if new_n <= 0:
                 raise ValueError("MKLPardisoFactor requires positive matrix dimension")
@@ -1459,8 +1463,10 @@ class MKLPardisoFactor:
             try:
                 # 优先直接利用缓存的上三角 CSR 还原对称 CSC 矩阵（包含均匀与非均匀对角阻尼）
                 if self._a is not None:
+                    ja_idx = self._ja.astype(np.intp, copy=False)
+                    ia_idx = self._ia.astype(np.intp, copy=False)
                     Gu = SP_CSR_MATRIX(
-                        (self._a, self._ja.astype(np.intp, copy=False), self._ia.astype(np.intp, copy=False)),
+                        (self._a, ja_idx, ia_idx),
                         shape=(self._n, self._n),
                     )
                     # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
@@ -1468,13 +1474,29 @@ class MKLPardisoFactor:
                     if CHOLMOD_ANALYZE is not None:
                         fac = self._cholmod_symbolic_factor
                         if fac is None or self._cholmod_symbolic_ordering != ordering_method:
+                            # 基于全一超集结构矩阵做符号分析，防止首轮显式零被 Gu+Gu.T 消零导致后续原零位变非零时 cholesky_inplace 失配
+                            Gu_pat = SP_CSR_MATRIX(
+                                (np.ones(self._a.size, dtype=np.float64), ja_idx, ia_idx),
+                                shape=(self._n, self._n),
+                            )
+                            G_pat = (Gu_pat + SP_TRIU(Gu_pat, k=1).T).tocsc()
+                            try:
+                                fac = CHOLMOD_ANALYZE(G_pat, ordering_method=ordering_method)
+                            except Exception:
+                                fac = CHOLMOD_ANALYZE(G_pat)
+                            self._cholmod_symbolic_factor = fac
+                            self._cholmod_symbolic_ordering = ordering_method
+                        try:
+                            fac.cholesky_inplace(G_full)
+                        except Exception:
+                            # 若外部结构变更导致符号因子不兼容，按当前矩阵重建符号因子并重试一次
                             try:
                                 fac = CHOLMOD_ANALYZE(G_full, ordering_method=ordering_method)
                             except Exception:
                                 fac = CHOLMOD_ANALYZE(G_full)
                             self._cholmod_symbolic_factor = fac
                             self._cholmod_symbolic_ordering = ordering_method
-                        fac.cholesky_inplace(G_full)
+                            fac.cholesky_inplace(G_full)
                     else:
                         fac = CHOLMOD_CHOLESKY(G_full)
                     self._cholmod_materialized = fac

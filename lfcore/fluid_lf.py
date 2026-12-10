@@ -823,6 +823,7 @@ class FluidPowerFlowCalc:
                 static_cols.append(state_col)
                 static_vals.append(1.0)
 
+        gain_dynamic_meta = []
         for local_pos, edge_pos in enumerate(net.regulated_edge_pos.tolist()):
             row = n_balance + local_pos
             i = int(net.edge_i[edge_pos])
@@ -842,10 +843,14 @@ class FluidPowerFlowCalc:
                     static_vals.append(1.0)
             elif control == GAIN_CONTROL:
                 if i_col >= 0:
+                    if net.potential_power == 2:
+                        gain_dynamic_meta.append((len(static_vals), i, -1.0))
                     static_rows.append(row)
                     static_cols.append(i_col)
                     static_vals.append(-1.0)
                 if j_col >= 0:
+                    if net.potential_power == 2:
+                        gain_dynamic_meta.append((len(static_vals), j, 1.0))
                     static_rows.append(row)
                     static_cols.append(j_col)
                     static_vals.append(1.0)
@@ -904,6 +909,7 @@ class FluidPowerFlowCalc:
             "p_edges": p_edges,
             "p_signs": p_signs,
             "n_passive": n_passive_entries,
+            "gain_dynamic_meta": gain_dynamic_meta,
             "group_offset": n_passive_entries + n_static_entries,
             "group_meta": group_meta,
             "indices": indices,
@@ -964,7 +970,13 @@ class FluidPowerFlowCalc:
                     ratio2 = float(net.edge_ratio[edge_pos] ** net.potential_power)
                     residual[row] = potential[j] - ratio2 * potential[i]
                 elif control == GAIN_CONTROL:
-                    residual[row] = potential[j] - potential[i] - net.edge_pressure_gain[edge_pos]
+                    if net.potential_power == 2:
+                        # 可压缩管网状态势变量为 u = P^2，压升控制约束为 sqrt(u_j) - sqrt(u_i) - dP = 0
+                        pi_val = float(np.sqrt(max(float(potential[i]), 1e-12)))
+                        pj_val = float(np.sqrt(max(float(potential[j]), 1e-12)))
+                        residual[row] = pj_val - pi_val - net.edge_pressure_gain[edge_pos]
+                    else:
+                        residual[row] = potential[j] - potential[i] - net.edge_pressure_gain[edge_pos]
                 else:
                     residual[row] = edge_flow[edge_pos] - net.edge_flow_set[edge_pos]
 
@@ -976,6 +988,11 @@ class FluidPowerFlowCalc:
         n_passive = plan["n_passive"]
         if n_passive:
             np.multiply(plan["p_signs"], derivative[plan["p_edges"]], out=raw_buf[:n_passive])
+        gain_dynamic_meta = plan.get("gain_dynamic_meta")
+        if gain_dynamic_meta:
+            for static_idx, node_pos, sign in gain_dynamic_meta:
+                p_node = float(np.sqrt(max(float(potential[node_pos]), 1e-12)))
+                raw_buf[n_passive + static_idx] = sign / (2.0 * p_node)
         group_meta = plan["group_meta"]
         if group_meta:
             offset = plan["group_offset"]
@@ -1721,7 +1738,7 @@ class FluidPowerFlowCalc:
 
         steam_inflow_terms = {} if return_jacobian else None
         for edge_pos, flow in enumerate(edge_flow.tolist()):
-            if abs(flow) <= 1e-12:
+            if abs(flow) <= THERMAL_ZERO_FLOW_TOLERANCE:
                 continue
             if flow > 0.0:
                 upstream = int(net.edge_i[edge_pos])
@@ -1758,7 +1775,7 @@ class FluidPowerFlowCalc:
 
         source_state = net.source_node_pos
         for source_pos, flow in enumerate(source_flow.tolist()):
-            if flow <= 1e-12:
+            if flow <= THERMAL_ZERO_FLOW_TOLERANCE:
                 continue
             node = int(net.source_node_pos[source_pos])
             gap = float(enthalpy[node] - net.source_enthalpy_set[source_pos])

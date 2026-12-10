@@ -6627,6 +6627,133 @@ class FluidStateEstimator:
         zi_mid_bridged = False
         zi_bridge_start_iter = 0
 
+        tbal_plan_est = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
+        has_tbal_est = tbal_plan_est is not None and int(tbal_plan_est["rows"].size) > 0
+        tbal_row_mask_est: Optional[np.ndarray] = None
+        if has_tbal_est and self.n_potential > 0:
+            tbal_row_mask_est = np.zeros(len(self.active_measurements), dtype=bool)
+            tb_r_valid = tbal_plan_est["rows"]
+            tb_r_valid = tb_r_valid[(tb_r_valid >= 0) & (tb_r_valid < tbal_row_mask_est.size)]
+            tbal_row_mask_est[tb_r_valid] = True
+
+        def _reproject_thermal_balance_manifold() -> None:
+            """紧零注入激活前：若软启动阶段造成盲热节点温度/比焓大幅偏离迎风混温守恒流形，按当前水力流量做精确稀疏线性重投影。"""
+            nonlocal x
+            if not has_tbal_est or tbal_plan_est is None:
+                return
+            base_th = int(self.base_supply_temperature)
+            n_th = int(self.state_count - base_th)
+            if n_th <= 0 or x.size != self.state_count:
+                return
+            tb_rows = tbal_plan_est["rows"]
+            valid_tb = (tb_rows >= 0) & (tb_rows < z.size)
+            if not np.any(valid_tb):
+                return
+            eval_before = self.evaluate(x)
+            r_tb_cur = z[tb_rows[valid_tb]] - eval_before[tb_rows[valid_tb]]
+            if (not np.all(np.isfinite(r_tb_cur))) or float(np.max(np.abs(r_tb_cur))) <= 10.0:
+                return
+            _, flow_cur, _ = self._flow_state_arrays(x, need_derivative=False)
+            if not np.all(np.isfinite(flow_cur)):
+                return
+            K_tb = int(tb_rows.size)
+            he_k = tbal_plan_est["he_k"]
+            eps_q = float(FluidStateEstimator.TBAL_EPS_Q)
+            eps_gate = float(FluidStateEstimator.TBAL_EPS_GATE)
+            m_reg = float(FluidStateEstimator.TBAL_M_REG)
+            q_in = flow_cur[tbal_plan_est["he_edge"]] * tbal_plan_est["he_inflow_sign"]
+            w_up = np.where(
+                q_in <= 0.0,
+                0.0,
+                np.where(q_in >= eps_q, q_in - 0.5 * eps_q, (q_in * q_in) / (2.0 * eps_q)),
+            )
+            W_up = np.bincount(he_k, weights=w_up, minlength=K_tb)
+            W_node = W_up + eps_gate
+            act_k = valid_tb & (W_up > 1.0e-6) & (weight[tb_rows] > 0.0)
+            if not np.any(act_k):
+                return
+            q_pos = np.maximum(q_in, 0.0)
+            m_tilde = np.where(q_pos >= m_reg, q_pos, 0.5 * m_reg * (1.0 + (q_pos * q_pos) / (m_reg * m_reg)))
+            em1 = np.expm1(-tbal_plan_est["he_loss"] / m_tilde)
+            alpha_he = 1.0 + em1
+            amb_rhs_k = np.bincount(
+                he_k,
+                weights=np.where(w_up > 0.0, w_up * (-em1) * tbal_plan_est["he_amb"], 0.0),
+                minlength=K_tb,
+            )
+
+            row_chunks: List[np.ndarray] = []
+            col_chunks: List[np.ndarray] = []
+            val_chunks: List[np.ndarray] = []
+            rhs_chunks: List[np.ndarray] = []
+            w_chunks: List[np.ndarray] = []
+
+            act_idx = np.flatnonzero(act_k)
+            k_to_local = np.full(K_tb, -1, dtype=np.int64)
+            k_to_local[act_idx] = np.arange(act_idx.size, dtype=np.int64)
+            n_eq = int(act_idx.size)
+            self_c_act = tbal_plan_est["self_col"][act_idx] - base_th
+            ok_self = (self_c_act >= 0) & (self_c_act < n_th)
+            row_chunks.append(np.arange(n_eq, dtype=np.int64)[ok_self])
+            col_chunks.append(self_c_act[ok_self].astype(np.int64))
+            val_chunks.append((W_up[act_idx] / W_node[act_idx])[ok_self])
+
+            he_loc = k_to_local[he_k]
+            he_other_c = tbal_plan_est["he_other_col"] - base_th
+            he_ok = (he_loc >= 0) & (w_up > 0.0) & (he_other_c >= 0) & (he_other_c < n_th)
+            if np.any(he_ok):
+                row_chunks.append(he_loc[he_ok])
+                col_chunks.append(he_other_c[he_ok].astype(np.int64))
+                val_chunks.append(-(w_up[he_ok] * alpha_he[he_ok]) / W_node[he_k[he_ok]])
+
+            rhs_chunks.append(z[tb_rows[act_idx]] + amb_rhs_k[act_idx] / W_node[act_idx])
+            w_chunks.append(np.asarray(weight[tb_rows[act_idx]], dtype=np.float64))
+
+            # 同步纳入直测温度/比焓线性测点，防止热平衡重投影拉偏有实测锚定的源/负荷节点
+            plan_cur = self._get_compiled_meas_plan(self.active_measurements)
+            lin_rows = plan_cur["lin_rows"]
+            if lin_rows.size:
+                lin_cols = plan_cur["lin_cols"] - base_th
+                lin_ok = (lin_cols >= 0) & (lin_cols < n_th) & (weight[lin_rows] > 1.0e-4)
+                if np.any(lin_ok):
+                    n_lin = int(np.count_nonzero(lin_ok))
+                    row_chunks.append(np.arange(n_eq, n_eq + n_lin, dtype=np.int64))
+                    col_chunks.append(lin_cols[lin_ok].astype(np.int64))
+                    val_chunks.append(np.asarray(plan_cur["lin_scale"][lin_ok], dtype=np.float64))
+                    rhs_chunks.append(z[lin_rows[lin_ok]] - plan_cur["lin_offset"][lin_ok])
+                    w_chunks.append(np.asarray(weight[lin_rows[lin_ok]], dtype=np.float64))
+                    n_eq += n_lin
+
+            try:
+                from scipy.sparse.linalg import spsolve as _spsolve_th
+
+                A_th = coo_matrix(
+                    (np.concatenate(val_chunks), (np.concatenate(row_chunks), np.concatenate(col_chunks))),
+                    shape=(n_eq, n_th),
+                ).tocsr()
+                w_th = np.concatenate(w_chunks)
+                b_th = np.concatenate(rhs_chunks)
+                reg_th = 1.0e-8
+                G_th = (A_th.T @ (diags(w_th) @ A_th)).tocsc() + diags(np.full(n_th, reg_th, dtype=np.float64), format="csc")
+                rhs_th = np.asarray(A_th.T @ (w_th * b_th), dtype=np.float64) + reg_th * x[base_th:]
+                u_new = np.asarray(_spsolve_th(G_th, rhs_th), dtype=np.float64)
+                if u_new.size != n_th or not np.all(np.isfinite(u_new)):
+                    return
+                x_cand = x.copy()
+                x_cand[base_th:] = u_new
+                x_cand = np.clip(x_cand, state_lo, state_hi)
+                if self.n_potential > 0:
+                    x_cand[: self.n_potential] = np.maximum(x_cand[: self.n_potential], pot_floor)
+                x_cand = self._apply_state_ties(x_cand)
+                r_before = z - eval_before
+                obj_before = float(np.dot(weight, r_before * r_before))
+                r_after = z - self.evaluate(x_cand)
+                obj_after = float(np.dot(weight, r_after * r_after))
+                if np.isfinite(obj_after) and obj_after < obj_before:
+                    x = x_cand
+            except Exception as exc:
+                warn_suppressed_exception("FluidStateEstimator.tbal_reproject", exc)
+
         def _activate_tight_zi(cur_iter: int = 0) -> None:
             """从软启动阶段切换至目标零注入紧权重（若平启动奇异导数曾将软权重压至近似零且零注入失衡显著，先经普通测点权重级温和桥接预对齐）。"""
             nonlocal weight, zi_softened, zi_mid_bridged, zi_bridge_start_iter, tr_ctrl, lm_damping, curvature_damping_active
@@ -6662,6 +6789,7 @@ class FluidStateEstimator:
             else:
                 weight = target_weight
                 zi_softened = False
+            _reproject_thermal_balance_manifold()
             aa_accel.reset()
             tr_ctrl = NielsenTrustRegionController()
             lm_damping = 0.0
@@ -6703,15 +6831,7 @@ class FluidStateEstimator:
                 except Exception:
                     pass
 
-        tbal_plan_est = self._get_compiled_meas_plan(self.active_measurements).get("tbal_plan")
-        has_tbal_est = tbal_plan_est is not None and int(tbal_plan_est["rows"].size) > 0
-        tbal_row_mask_est: Optional[np.ndarray] = None
-        if has_tbal_est and self.n_potential > 0:
-            tbal_row_mask_est = np.zeros(len(self.active_measurements), dtype=bool)
-            tb_r_valid = tbal_plan_est["rows"]
-            tb_r_valid = tb_r_valid[(tb_r_valid >= 0) & (tb_r_valid < tbal_row_mask_est.size)]
-            tbal_row_mask_est[tb_r_valid] = True
-
+        tbal_causal_active = True
         _solve_state_f: Dict[str, Any] = {"clean_unscaled": False, "H_eff": None, "causal_truncated": False}
 
         def _solve_step(H_cur: csr_matrix, res_cur: np.ndarray, damping_val: float, x_cur: Optional[np.ndarray] = None):
@@ -6722,7 +6842,8 @@ class FluidStateEstimator:
             _solve_state_f["causal_truncated"] = False
             x_ref = x if x_cur is None else x_cur
             if (
-                tbal_row_mask_est is not None
+                tbal_causal_active
+                and tbal_row_mask_est is not None
                 and H_cur.nnz > 0
                 and int(H_cur.shape[0]) == tbal_row_mask_est.size
             ):
@@ -7430,6 +7551,27 @@ class FluidStateEstimator:
                         evaluated_at_final_x = True
                         break
                     tried_undamped_escape = False
+                if (
+                    tbal_causal_active
+                    and _solve_state_f["causal_truncated"]
+                    and (not zi_softened)
+                    and iteration < eff_fluid_max_iter
+                ):
+                    # 单向因果截断雅可比在微流/大热偏离邻域失去严格一阶下降性：
+                    # 先按当前水力流量重投影热混合守恒流形，并切回完整解析雅可比恢复严格一阶下降
+                    _reproject_thermal_balance_manifold()
+                    tbal_causal_active = False
+                    lm_damping = 0.0
+                    curvature_damping_active = False
+                    tried_undamped_escape = False
+                    backtrack_streak = 0
+                    prev_factor_clean_unscaled_f = False
+                    last_H_eff_frozen_f = None
+                    prev_step_clean_undamped_f = False
+                    aa_accel.reset()
+                    tr_ctrl = NielsenTrustRegionController()
+                    cached_z_est = cached_residual = cached_objective = None
+                    continue
                 if lm_damping < 100.0:
                     lm_damping = min(100.0, max(lm_damping * 10.0, 1e-2))
                     backtrack_streak = 0
@@ -8730,6 +8872,11 @@ class FluidStateEstimator:
             jacobian_row_norms=jac_row_norms_f,
             bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
             update_scale_memory=bool(getattr(self, "_bdr_update_scale_memory", False)),
+            converged=bool(
+                result.converged
+                and not getattr(result, "_iter_capped", False)
+                and not getattr(result, "_coarse_stopped", False)
+            ),
             min_bucket_size=8,
         )
         # 势-流跨通道非线性方差传播包络：当本流体域压力背景噪声显著超标 (>1.5σ) 时，
@@ -10369,6 +10516,7 @@ class FluidStateEstimator:
                     snapshot_fn=self.snapshot_runtime_state,
                     rollback_fn=self.restore_runtime_state,
                     objective_scale=1.0,
+                    row_thresholds=getattr(self, "_last_fluid_per_row_thr", None),
                 )
                 if ra_f_ok:
                     cur_weight = _w_ra_holder["w"]

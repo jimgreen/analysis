@@ -294,7 +294,12 @@ def _three_terminal_device_arrays(
         & (ij.i_island_pos == ik.j_island_pos)
         & (ij.i_island_pos >= 0)
     )
-    alive = ij.alive_mask & ik.alive_mask & same_island
+    distinct_terminals = (
+        (ij.i_node_pos != ij.j_node_pos)
+        & (ij.i_node_pos != ik.j_node_pos)
+        & (ij.j_node_pos != ik.j_node_pos)
+    )
+    alive = ij.alive_mask & ik.alive_mask & same_island & distinct_terminals
     island_pos = np.where(alive, ij.i_island_pos, -1).astype(np.int32, copy=False)
     return ThreeTerminalDeviceTopologyArrays(
         ij.i_node_pos,
@@ -1532,6 +1537,7 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         acac_i_nodes = _EMPTY_INT
         acac_j_nodes = _EMPTY_INT
         acac_run_mask = _EMPTY_BOOL
+    ac_extra_balance_islands = []
     if acac_count:
         valid_acac = (
             acac_run_mask
@@ -1560,6 +1566,8 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             ref_islands = topology.node_to_island_pos[ref_node_pos]
             ref_buses = topology.node_to_bus_pos[ref_node_pos]
             valid_ref = (ref_islands >= 0) & (ref_buses >= 0)
+            if np.any(valid_ref):
+                ac_extra_balance_islands.append(ref_islands[valid_ref].astype(np.int32, copy=False))
             topology.island_alive_mask[ref_islands[valid_ref]] = True
             for island_pos, bus_pos in zip(ref_islands[valid_ref], ref_buses[valid_ref]):
                 _mark_reference_bus(
@@ -1588,6 +1596,8 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             ref_islands = topology.node_to_island_pos[ref_node_pos]
             ref_buses = topology.node_to_bus_pos[ref_node_pos]
             valid_island = ref_islands >= 0
+            if np.any(valid_island):
+                ac_extra_balance_islands.append(ref_islands[valid_island].astype(np.int32, copy=False))
             topology.island_alive_mask[ref_islands[valid_island]] = True
             for island_pos, bus_pos in zip(ref_islands[valid_island], ref_buses[valid_island]):
                 _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
@@ -1740,11 +1750,19 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         ]
         balance_rows[valid_auto] = True
         online_balance_islands = online_gen_islands[balance_rows[online_gen_rows]]
+        online_source_islands = online_gen_islands
+        if ac_extra_balance_islands:
+            online_balance_islands = np.concatenate(
+                (online_balance_islands, *ac_extra_balance_islands)
+            ).astype(np.int32, copy=False)
+            online_source_islands = np.concatenate(
+                (online_source_islands, *ac_extra_balance_islands)
+            ).astype(np.int32, copy=False)
         operational, _unused_dc = hybrid_operational_island_masks(
             topology,
             None,
             ac_balance_generator_islands=online_balance_islands,
-            ac_generator_islands=online_gen_islands,
+            ac_generator_islands=online_source_islands,
             ac_load_islands=online_load_islands,
             ac_linked_terminals=(terminals.get("acac"),),
         )
@@ -2010,6 +2028,7 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         for island_pos, bus_pos in zip(dcdc_j_islands[j_v_mask], dcdc_j_buses[j_v_mask]):
             _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
 
+    dc_external_balance_islands = _EMPTY_INT
     external_ref_nodes, _external_ref_values = _merged_reference_metadata(
         ppc,
         "_external_voltage_reference_node_ids",
@@ -2029,6 +2048,8 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             ref_islands = topology.node_to_island_pos[ref_node_pos]
             ref_buses = topology.node_to_bus_pos[ref_node_pos]
             valid_island = ref_islands >= 0
+            if np.any(valid_island):
+                dc_external_balance_islands = ref_islands[valid_island].astype(np.int32, copy=False)
             topology.island_alive_mask[ref_islands[valid_island]] = True
             for island_pos, bus_pos in zip(ref_islands[valid_island], ref_buses[valid_island]):
                 _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
@@ -2122,12 +2143,17 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
                 dcdc_balance_islands = controlled_islands[
                     controlled_islands >= 0
                 ].astype(np.int32, copy=False)
+        extra_dc_bal = []
         if dcdc_balance_islands.size:
+            extra_dc_bal.append(dcdc_balance_islands)
+        if dc_external_balance_islands.size:
+            extra_dc_bal.append(dc_external_balance_islands)
+        if extra_dc_bal:
             online_balance_islands = np.concatenate(
-                (online_balance_islands, dcdc_balance_islands)
+                (online_balance_islands, *extra_dc_bal)
             ).astype(np.int32, copy=False)
             online_source_islands = np.concatenate(
-                (online_gen_islands, dcdc_balance_islands)
+                (online_gen_islands, *extra_dc_bal)
             ).astype(np.int32, copy=False)
         else:
             online_source_islands = online_gen_islands
@@ -2252,11 +2278,11 @@ def _select_object_ac_auto_slack_generators(islands):
         def rank(item):
             gen, capacity = item
             try:
-                alpha = float(getattr(gen, "alpha", 0.0))
+                alpha = float(getattr(gen, "alpha", 1.0))
             except (TypeError, ValueError):
-                alpha = 0.0
+                alpha = 1.0
             if not np.isfinite(alpha):
-                alpha = 0.0
+                alpha = 1.0
             return (-capacity, -alpha, int(getattr(gen, "idx", 0)))
 
         gen = min(ranked, key=rank)[0]
@@ -2276,6 +2302,7 @@ def _object_operational_island_ids(
     linked_devices,
     balance_control_types,
     additional_balance_generators=(),
+    extra_balance_island_ids=(),
 ):
     """Apply the same device-composition rule to object topology islands."""
 
@@ -2374,6 +2401,13 @@ def _object_operational_island_ids(
                     ip_d = island_pos_by_id.get(int(dn.isl_obj.idx))
                     if ip_d is not None:
                         balance_count[int(component_by_island[ip_d])] += 1
+
+    for island_id in extra_balance_island_ids:
+        ip_ext = island_pos_by_id.get(int(island_id))
+        if ip_ext is not None:
+            comp_ext = int(component_by_island[ip_ext])
+            balance_count[comp_ext] += 1
+            generator_count[comp_ext] += 1
 
     component_alive = (reference_count > 0) & (balance_count > 0)
     component_alive &= ~(
@@ -2599,6 +2633,7 @@ def apply_ac_topology_arrays(
         network.zero_branche_dict = network.zero_branch_dict
         network.switch_dict = {}
         network.break_dict = {}
+        network.acac_converter_dict = {}
         network.branche_dict = network.branch_dict
     else:
         network.branch_dict = {int(dev.idx): dev for dev in branches}
@@ -2614,6 +2649,7 @@ def apply_ac_topology_arrays(
         network.zero_branche_dict = network.zero_branch_dict
         network.switch_dict = {int(dev.idx): dev for dev in switches}
         network.break_dict = {int(dev.idx): dev for dev in breakers}
+        network.acac_converter_dict = {int(dev.idx): dev for dev in acac_converters}
 
     if not compact:
         for node in nodes:
@@ -2626,6 +2662,7 @@ def apply_ac_topology_arrays(
             node.transformers = []
             node.three_winding_transformers = []
             node.shunt_compensators = []
+            node.acac_converters = []
             node.v_gens = []
 
     if not populate_device_links:
@@ -2642,6 +2679,7 @@ def apply_ac_topology_arrays(
         _apply_topology_alive_flags(zero_branches, topology, "zero_branch")
         _apply_topology_alive_flags(switches, topology, "switch")
         _apply_topology_alive_flags(breakers, topology, "break")
+        _apply_topology_alive_flags(acac_converters, topology, "acac")
         finalize_alive_maps()
         return
 
@@ -3220,7 +3258,11 @@ def prepare_ac_topology(network) -> None:
                 gen.node_obj.bus_obj.v_gens.append(gen)
             island.v_gens.append(gen)
 
-    for node_id in getattr(network, "_hybrid_angle_reference_node_ids", ()):
+    ext_ref_island_ids = set()
+    for node_id in (
+        *getattr(network, "_hybrid_angle_reference_node_ids", ()),
+        *getattr(network, "_external_angle_reference_node_ids", ()),
+    ):
         node = node_dict.get(int(node_id))
         if (
             node is not None
@@ -3228,6 +3270,24 @@ def prepare_ac_topology(network) -> None:
             and node.isl_obj is not None
         ):
             node.isl_obj.is_alive = True
+            ext_ref_island_ids.add(int(node.isl_obj.idx))
+
+    for conv in acac_converters:
+        if getattr(conv, "run_stat", 0) != 1:
+            continue
+        ni = node_dict.get(int(conv.i_node))
+        nj = node_dict.get(int(conv.j_node))
+        if (
+            ni is None
+            or nj is None
+            or getattr(ni, "run_stat", 0) != 1
+            or getattr(nj, "run_stat", 0) != 1
+        ):
+            continue
+        for nd, c_attr in ((ni, "i_control_type"), (nj, "j_control_type")):
+            if str(getattr(conv, c_attr, "") or "").upper() == "PH" and nd.isl_obj is not None:
+                nd.isl_obj.is_alive = True
+                ext_ref_island_ids.add(int(nd.isl_obj.idx))
 
     network._auto_slack_generators = _select_object_ac_auto_slack_generators(
         network.islands,
@@ -3246,6 +3306,7 @@ def prepare_ac_topology(network) -> None:
             acac_converters,
             {"V", "SLACK", "PH"},
             network._auto_slack_generators,
+            extra_balance_island_ids=ext_ref_island_ids,
         )
         for island in network.islands:
             island.is_alive = island.idx in operational_islands
@@ -3280,6 +3341,7 @@ def prepare_ac_topology(network) -> None:
         dev.is_alive = (
             dev.i_node_obj is not None
             and dev.j_node_obj is not None
+            and dev.i_node_obj is not dev.j_node_obj
             and dev.run_stat == 1
             and closed
             and dev.i_node_obj.is_alive
@@ -3287,7 +3349,7 @@ def prepare_ac_topology(network) -> None:
         )
         if dev.i_node_obj is not None:
             getattr(dev.i_node_obj, attr_name).append(dev)
-        if dev.j_node_obj is not None:
+        if dev.j_node_obj is not None and dev.j_node_obj is not dev.i_node_obj:
             getattr(dev.j_node_obj, attr_name).append(dev)
         if dev.is_alive and dev.i_node_obj.isl_obj is dev.j_node_obj.isl_obj:
             getattr(dev.i_node_obj.isl_obj, attr_name).append(dev)
@@ -3305,11 +3367,16 @@ def prepare_ac_topology(network) -> None:
         dev.is_alive = (
             dev.run_stat == 1
             and all(node is not None and node.is_alive for node in terminal_nodes)
+            and terminal_nodes[0] is not terminal_nodes[1]
+            and terminal_nodes[0] is not terminal_nodes[2]
+            and terminal_nodes[1] is not terminal_nodes[2]
             and terminal_nodes[0].isl_obj is terminal_nodes[1].isl_obj
             and terminal_nodes[0].isl_obj is terminal_nodes[2].isl_obj
         )
+        seen_t_nodes = set()
         for node in terminal_nodes:
-            if node is not None:
+            if node is not None and id(node) not in seen_t_nodes:
+                seen_t_nodes.add(id(node))
                 node.three_winding_transformers.append(dev)
         if dev.is_alive and terminal_nodes[0].isl_obj is not None:
             terminal_nodes[0].isl_obj.three_winding_transformers.append(dev)
@@ -3600,6 +3667,16 @@ def prepare_dc_topology(network) -> None:
     for island in network.islands:
         island.is_alive = len(island.slack_nodes) + len(island.v_dcdcs) >= 1
 
+    ext_dc_ref_island_ids = set()
+    for node_id in (
+        *getattr(network, "_hybrid_voltage_reference_node_ids", ()),
+        *getattr(network, "_external_voltage_reference_node_ids", ()),
+    ):
+        node = node_dict.get(int(node_id))
+        if node is not None and node.run_stat == 1 and node.isl_obj is not None:
+            node.isl_obj.is_alive = True
+            ext_dc_ref_island_ids.add(int(node.isl_obj.idx))
+
     operational_override = getattr(network, "_operational_island_ids_override", None)
     if operational_override is not None:
         operational_islands = {int(island_id) for island_id in operational_override}
@@ -3613,6 +3690,7 @@ def prepare_dc_topology(network) -> None:
             loads,
             dcdc_converters,
             {"V"},
+            extra_balance_island_ids=ext_dc_ref_island_ids,
         )
         for island in network.islands:
             island.is_alive = island.idx in operational_islands
@@ -3635,6 +3713,7 @@ def prepare_dc_topology(network) -> None:
         dev.is_alive = (
             dev.i_node_obj is not None
             and dev.j_node_obj is not None
+            and dev.i_node_obj is not dev.j_node_obj
             and dev.run_stat == 1
             and dev.i_node_obj.is_alive
             and dev.j_node_obj.is_alive
@@ -3643,6 +3722,7 @@ def prepare_dc_topology(network) -> None:
         dev.is_alive = (
             dev.i_node_obj is not None
             and dev.j_node_obj is not None
+            and dev.i_node_obj is not dev.j_node_obj
             and dev.run_stat == 1
             and dev.i_node_obj.is_alive
             and dev.j_node_obj.is_alive
@@ -3651,6 +3731,7 @@ def prepare_dc_topology(network) -> None:
         dev.is_alive = (
             dev.i_node_obj is not None
             and dev.j_node_obj is not None
+            and dev.i_node_obj is not dev.j_node_obj
             and dev.run_stat == 1
             and _device_closed_status(dev) == 1
             and dev.i_node_obj.is_alive
@@ -3660,6 +3741,7 @@ def prepare_dc_topology(network) -> None:
         dev.is_alive = (
             dev.i_node_obj is not None
             and dev.j_node_obj is not None
+            and dev.i_node_obj is not dev.j_node_obj
             and _device_closed_status(dev) == 1
             and dev.run_stat == 1
             and dev.i_node_obj.is_alive
@@ -3669,6 +3751,7 @@ def prepare_dc_topology(network) -> None:
         conv.is_alive = (
             conv.i_node_obj is not None
             and conv.j_node_obj is not None
+            and conv.i_node_obj is not conv.j_node_obj
             and conv.run_stat == 1
             and conv.i_node_obj.is_alive
             and conv.j_node_obj.is_alive

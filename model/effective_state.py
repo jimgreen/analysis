@@ -131,7 +131,7 @@ def propagate_composite_run_states(rows):
         if not isinstance(table, Mapping):
             continue
         for column_name in table.get("header_list", ()):
-            name_str = str(column_name)
+            name_str = str(column_name).strip()
             if len(name_str) > 4 and name_str[:4].lower() == "idx_":
                 has_idx_ref = True
                 break
@@ -160,6 +160,7 @@ def propagate_composite_run_states(rows):
         return rows, []
 
     nodes: Dict[Tuple[str, Hashable], _RowNode] = {}
+    row_positions_by_key: Dict[Tuple[str, Hashable], list[int]] = {}
 
     for raw_table_name, table in rows.items():
         if not isinstance(table, Mapping):
@@ -187,17 +188,27 @@ def propagate_composite_run_states(rows):
                 else f"{table_name}[{index}]"
             )
             own_online = _online(row[run_stat_col]) if run_stat_col is not None and run_stat_col < len(row) else True
-            nodes.setdefault(
-                (table_name, index),
-                _RowNode(
+            key = (table_name, index)
+            row_positions_by_key.setdefault(key, []).append(row_pos)
+            existing = nodes.get(key)
+            if existing is None:
+                nodes[key] = _RowNode(
                     table=table_name,
                     row_pos=row_pos,
                     index=index,
                     name=name,
                     own_online=own_online,
                     run_stat_col=run_stat_col,
-                ),
-            )
+                )
+            elif not own_online and existing.own_online:
+                nodes[key] = _RowNode(
+                    table=existing.table,
+                    row_pos=existing.row_pos,
+                    index=existing.index,
+                    name=existing.name,
+                    own_online=False,
+                    run_stat_col=existing.run_stat_col,
+                )
 
     parents_by_child: Dict[Tuple[str, Hashable], list[Tuple[str, Hashable]]] = {}
     for parent_key, parent in nodes.items():
@@ -253,7 +264,7 @@ def propagate_composite_run_states(rows):
     for key, node in nodes.items():
         res_k = effective_state(key, set())
         online, blocker_key = res_k[0], res_k[1]
-        if online or not node.own_online or node.run_stat_col is None or blocker_key is None:
+        if online or not node.own_online or blocker_key is None:
             continue
         blocker = nodes[blocker_key]
         changes.append((node, blocker))
@@ -263,21 +274,35 @@ def propagate_composite_run_states(rows):
 
     effective_rows = dict(rows)
     copied_table_rows: Dict[str, list] = {}
+    effective_run_stat_col: Dict[str, int] = {}
     overrides = []
     for node, blocker in changes:
         table_rows = copied_table_rows.get(node.table)
         if table_rows is None:
             source_table = rows[node.table]
             table_copy = dict(source_table)
+            header_copy = list(source_table.get("header_list", ()))
             table_rows = list(source_table.get("rows", ()))
+            rs_col = node.run_stat_col
+            if rs_col is None:
+                rs_col = len(header_copy)
+                header_copy.append("run_stat")
+                table_copy["header_list"] = header_copy
+                table_rows = [
+                    [*list(r), *([None] * max(0, rs_col - len(r))), 1]
+                    for r in table_rows
+                ]
             table_copy["rows"] = table_rows
             effective_rows[node.table] = table_copy
             copied_table_rows[node.table] = table_rows
-        row_copy = list(table_rows[node.row_pos])
-        if node.run_stat_col >= len(row_copy):
-            row_copy.extend([None] * (node.run_stat_col - len(row_copy) + 1))
-        row_copy[node.run_stat_col] = 0
-        table_rows[node.row_pos] = row_copy
+            effective_run_stat_col[node.table] = rs_col
+        rs_col = effective_run_stat_col[node.table]
+        for target_row_pos in row_positions_by_key.get((node.table, node.index), [node.row_pos]):
+            row_copy = list(table_rows[target_row_pos])
+            if rs_col >= len(row_copy):
+                row_copy.extend([None] * (rs_col - len(row_copy) + 1))
+            row_copy[rs_col] = 0
+            table_rows[target_row_pos] = row_copy
         overrides.append(
             {
                 "dev_type": node.table,

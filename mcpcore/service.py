@@ -117,6 +117,45 @@ def _default_se_parameters() -> StateEstimationParameters:
     )
 
 
+def _allowed_mcp_roots() -> Tuple[Path, ...]:
+    """返回 MCP 文件读写/扫描允许访问的根目录白名单（项目根、data、系统临时目录及显式环境变量授权目录）。"""
+    import os
+
+    roots: List[Path] = [PROJECT_ROOT.resolve(), DATA_DIR.resolve(), Path(tempfile.gettempdir()).resolve()]
+    extra_env = os.environ.get("HYBRID_MCP_ALLOWED_DIRS", "").strip()
+    if extra_env:
+        for chunk in extra_env.split(os.pathsep):
+            part = chunk.strip()
+            if part:
+                try:
+                    roots.append(Path(part).expanduser().resolve())
+                except OSError:
+                    continue
+    dedup: List[Path] = []
+    seen = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            dedup.append(r)
+    return tuple(dedup)
+
+
+def _validate_mcp_path(path: str | Path, *, label: str, resolve_project: bool = True) -> Path:
+    """校验 MCP 工具读写路径位于允许访问目录白名单内，防止 Path Traversal 越界访问。"""
+    candidate = resolve_project_file(path) if resolve_project else Path(path)
+    try:
+        resolved = candidate.expanduser().resolve(strict=False)
+    except OSError as exc:
+        raise ValueError(f"{label}路径非法: {path}") from exc
+    for root in _allowed_mcp_roots():
+        try:
+            if resolved.is_relative_to(root):
+                return resolved
+        except ValueError:
+            continue
+    raise PermissionError(f"{label}路径越出允许访问目录范围: {path}")
+
+
 def _resolve_lf_parameters(
     parameter_file: Optional[str] = None,
     *,
@@ -126,7 +165,7 @@ def _resolve_lf_parameters(
 ) -> Tuple[PowerFlowParameters, str]:
     """加载潮流参数并应用覆盖项；默认参数文件不存在时自动回退内置默认值。"""
     if parameter_file:
-        p = resolve_project_file(parameter_file)
+        p = _validate_mcp_path(parameter_file, label="潮流参数文件")
         if not p.exists():
             raise FileNotFoundError(f"未找到潮流参数文件: {parameter_file}")
         base = load_lf_parameters(p)
@@ -161,7 +200,7 @@ def _resolve_se_parameters(
 ) -> Tuple[StateEstimationParameters, str]:
     """加载状态估计参数并应用覆盖项；默认参数文件不存在时自动回退内置默认值。"""
     if parameter_file:
-        p = resolve_project_file(parameter_file)
+        p = _validate_mcp_path(parameter_file, label="状态估计参数文件")
         if not p.exists():
             raise FileNotFoundError(f"未找到状态估计参数文件: {parameter_file}")
         base = load_se_parameters(p)
@@ -203,7 +242,7 @@ def _materialize_input_file(
     if file_path and inline_text is not None:
         raise ValueError(f"{label} 不能同时指定文件路径与内联文本，请二选一。")
     if file_path:
-        resolved = resolve_project_file(file_path)
+        resolved = _validate_mcp_path(file_path, label=label)
         if not resolved.exists():
             raise FileNotFoundError(f"未找到{label}: {file_path} (解析路径: {resolved})")
         yield resolved
@@ -283,7 +322,7 @@ def list_project_data_files(
     max_files: int = 200,
 ) -> Dict[str, Any]:
     """扫描项目 data 目录或指定目录下可用的 E-file 模型、量测、参数与限值文件。"""
-    base_dir = resolve_project_file(directory) if directory else DATA_DIR
+    base_dir = _validate_mcp_path(directory, label="扫描目录") if directory else DATA_DIR
     limit = _clamp_max_rows(max_files, default=200, upper=2000)
     ext_set = (
         {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
@@ -604,7 +643,7 @@ def run_state_estimation(
 
         exported_path: Optional[str] = None
         if output_e_file and se_result is not None:
-            out_p = Path(output_e_file)
+            out_p = _validate_mcp_path(output_e_file, label="状态估计输出文件", resolve_project=False)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             se_result.write_e_file(out_p)
             exported_path = str(out_p.resolve())
@@ -724,54 +763,79 @@ def analyze_observability_and_prefilter(
         def _collect_prefilter_from_est(est_obj: Any, domain_tag: str) -> None:
             table = getattr(est_obj, "measurement_table", None)
             reasons_arr = getattr(est_obj, "_prefilter_reasons", None)
-            if table is None:
+            if table is not None:
+                n_rows = int(len(table.idx))
+                if n_rows == 0:
+                    return
+                valid_arr = np.asarray(table.valid, dtype=bool)
+                weight_arr = np.asarray(table.weight, dtype=np.float64)
+                n_reasons = int(len(reasons_arr)) if reasons_arr is not None else 0
+                for pos in range(n_rows):
+                    r_text = str(reasons_arr[pos]) if pos < n_reasons else ""
+                    if not r_text:
+                        if not bool(valid_arr[pos]):
+                            r_text = "invalid"
+                        elif float(weight_arr[pos]) <= 0.0:
+                            r_text = "zero weight"
+                    if not r_text:
+                        continue
+                    reason_counter[r_text] += 1
+                    if len(prefiltered_items) < limit:
+                        dt_str = (
+                            str(table.device_type[pos])
+                            if len(table.device_type) > pos
+                            else str(int(table.device_type_code[pos]))
+                        )
+                        mt_str = (
+                            str(table.meas_type[pos])
+                            if len(table.meas_type) > pos
+                            else str(int(table.meas_type_code[pos]))
+                        )
+                        prefiltered_items.append(
+                            {
+                                "domain": domain_tag,
+                                "idx": int(table.idx[pos]),
+                                "name": str(table.name[pos]) if len(table.name) > pos else "",
+                                "device_type": dt_str,
+                                "meas_type": mt_str,
+                                "value": float(table.value[pos]),
+                                "reason": r_text,
+                            }
+                        )
                 return
-            n_rows = int(len(table.idx))
-            if n_rows == 0:
+
+            # 兼容 FluidStateEstimator：从 prefiltered_measurements 或快路径 _prefilter_reason_counts 采集流体预过滤结果
+            pf_list = getattr(est_obj, "prefiltered_measurements", None)
+            if pf_list:
+                for meas_obj, r_text in pf_list:
+                    r_str = str(r_text or "invalid")
+                    reason_counter[r_str] += 1
+                    if len(prefiltered_items) < limit:
+                        prefiltered_items.append(
+                            {
+                                "domain": domain_tag,
+                                "idx": int(getattr(meas_obj, "idx", -1)),
+                                "name": str(getattr(meas_obj, "name", "")),
+                                "device_type": str(getattr(meas_obj, "device_type", "")),
+                                "meas_type": str(getattr(meas_obj, "meas_type", "")),
+                                "value": float(getattr(meas_obj, "value", float("nan"))),
+                                "reason": r_str,
+                            }
+                        )
                 return
-            valid_arr = np.asarray(table.valid, dtype=bool)
-            weight_arr = np.asarray(table.weight, dtype=np.float64)
-            n_reasons = int(len(reasons_arr)) if reasons_arr is not None else 0
-            for pos in range(n_rows):
-                r_text = str(reasons_arr[pos]) if pos < n_reasons else ""
-                if not r_text:
-                    if not bool(valid_arr[pos]):
-                        r_text = "invalid"
-                    elif float(weight_arr[pos]) <= 0.0:
-                        r_text = "zero weight"
-                if not r_text:
-                    continue
-                reason_counter[r_text] += 1
-                if len(prefiltered_items) < limit:
-                    dt_str = (
-                        str(table.device_type[pos])
-                        if len(table.device_type) > pos
-                        else str(int(table.device_type_code[pos]))
-                    )
-                    mt_str = (
-                        str(table.meas_type[pos])
-                        if len(table.meas_type) > pos
-                        else str(int(table.meas_type_code[pos]))
-                    )
-                    prefiltered_items.append(
-                        {
-                            "domain": domain_tag,
-                            "idx": int(table.idx[pos]),
-                            "name": str(table.name[pos]) if len(table.name) > pos else "",
-                            "device_type": dt_str,
-                            "meas_type": mt_str,
-                            "value": float(table.value[pos]),
-                            "reason": r_text,
-                        }
-                    )
+            pf_counts = getattr(est_obj, "_prefilter_reason_counts", None)
+            if isinstance(pf_counts, dict) and pf_counts:
+                for r_key, r_cnt in pf_counts.items():
+                    reason_counter[str(r_key)] += int(r_cnt)
 
         target_est = estimator._delegate() if callable(getattr(estimator, "_delegate", None)) else None
         if target_est is not None:
             _collect_prefilter_from_est(target_est, "electric")
         else:
             _collect_prefilter_from_est(estimator, "electric")
-            for fname, fest in (getattr(estimator, "fluid_estimators", None) or {}).items():
-                _collect_prefilter_from_est(fest, str(fname))
+        # 无论电侧是否走单侧直代，始终收集全部流体子估计器的预过滤结果
+        for fname, fest in (getattr(estimator, "fluid_estimators", None) or {}).items():
+            _collect_prefilter_from_est(fest, str(fname))
 
         total_prefiltered = sum(reason_counter.values())
         return _clean_json(
@@ -823,9 +887,9 @@ def run_contingency_analysis(
         tempfile.TemporaryDirectory(prefix="ca_mcp_") as tmp_dir,
     ):
         tmp = Path(tmp_dir)
-        out_n0 = Path(n0_output_file) if n0_output_file else (tmp / "n0.rslt")
-        out_n1 = Path(n1_output_file) if n1_output_file else (tmp / "n1.rslt")
-        out_info = Path(calc_info_file) if calc_info_file else (tmp / "calc_info.e")
+        out_n0 = _validate_mcp_path(n0_output_file, label="N-0结果输出文件", resolve_project=False) if n0_output_file else (tmp / "n0.rslt")
+        out_n1 = _validate_mcp_path(n1_output_file, label="N-1结果输出文件", resolve_project=False) if n1_output_file else (tmp / "n1.rslt")
+        out_info = _validate_mcp_path(calc_info_file, label="计算信息输出文件", resolve_project=False) if calc_info_file else (tmp / "calc_info.e")
 
         n0_risks, n1_risks = run_hybrid_ca(
             m_path,
@@ -917,11 +981,19 @@ def simulate_frequency_response(
         for s in (storages or ())
     ]
 
+    dur_f = float(duration_s)
+    dt_f = float(dt_s)
+    if not (math.isfinite(dur_f) and dur_f > 0.0 and math.isfinite(dt_f) and dt_f > 0.0):
+        raise ValueError(f"仿真时长 duration_s ({duration_s!r}) 与步长 dt_s ({dt_s!r}) 必须为正有限数")
+    max_sim_steps = 200_000
+    if dur_f / dt_f > max_sim_steps:
+        raise ValueError(f"仿真总步数 ({int(math.ceil(dur_f / dt_f))}) 超过安全上限 {max_sim_steps}")
+
     res = simulate_primary_frequency_response(
         system=sys_model,
         disturbance=dist,
-        duration_s=float(duration_s),
-        dt_s=float(dt_s),
+        duration_s=dur_f,
+        dt_s=dt_f,
         diesels=diesel_objs if diesel_objs else None,
         storages=storage_objs if storage_objs else None,
     )
@@ -933,8 +1005,12 @@ def simulate_frequency_response(
     elif total_pts <= cap:
         indices = list(range(total_pts))
     else:
-        # 均匀降采样并强制保留首尾与最低频率点
-        nadir_idx = res.frequency_hz.index(res.nadir_hz)
+        # 均匀降采样并强制保留首尾与最低频率点（免疫 NaN 频率引发 list.index(nan) 崩溃）
+        freq_arr = np.asarray(res.frequency_hz, dtype=np.float64)
+        if freq_arr.size and np.any(np.isfinite(freq_arr)):
+            nadir_idx = int(np.nanargmin(freq_arr))
+        else:
+            nadir_idx = 0
         lin = np.linspace(0, total_pts - 1, cap, dtype=int).tolist()
         idx_set = set(lin)
         idx_set.add(nadir_idx)
@@ -990,7 +1066,7 @@ def render_station_svg(
 
         saved_path: Optional[str] = None
         if output_svg_file:
-            out_p = Path(output_svg_file)
+            out_p = _validate_mcp_path(output_svg_file, label="SVG输出文件", resolve_project=False)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(svg_text, encoding="utf-8")
             saved_path = str(out_p.resolve())

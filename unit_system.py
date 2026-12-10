@@ -119,24 +119,34 @@ def dc_current_base_ka(power_base_kW: float, vbase_kv: float) -> float:
 
 def _scale_attr(obj, attr: str, scale: float) -> None:
     value = getattr(obj, attr, None)
-    if value is None:
+    if value is None or value == "" or value == "-":
         return
-    setattr(obj, attr, float(value) / scale)
+    scale_f = float(scale)
+    if not math.isfinite(scale_f) or abs(scale_f) <= 1e-12:
+        return
+    setattr(obj, attr, float(value) / scale_f)
 
 
 def _scale_attr_in_dict(obj, attr: str, scale: float) -> None:
     values = obj.__dict__
     value = values.get(attr)
-    if value is not None:
-        values[attr] = float(value) / scale
+    if value is None or value == "" or value == "-":
+        return
+    scale_f = float(scale)
+    if not math.isfinite(scale_f) or abs(scale_f) <= 1e-12:
+        return
+    values[attr] = float(value) / scale_f
 
 
 def _scale_power_attrs_in_dict(obj, attrs, p_base: float) -> None:
+    scale_f = float(p_base)
+    if not math.isfinite(scale_f) or abs(scale_f) <= 1e-12:
+        return
     values = obj.__dict__
     for attr in attrs:
         value = values.get(attr)
-        if value is not None:
-            values[attr] = float(value) / p_base
+        if value is not None and value != "" and value != "-":
+            values[attr] = float(value) / scale_f
 
 
 def _any_attr_value(devices, attrs) -> bool:
@@ -151,7 +161,13 @@ def _any_attr_value(devices, attrs) -> bool:
 def _scale_voltage_attr(obj, attr: str, node, settings: UnitSettings) -> None:
     if node is None:
         return
-    _scale_attr(obj, attr, settings.u_scale * float(node.vbase))
+    raw_vbase = getattr(node, "vbase", None)
+    if raw_vbase is None or raw_vbase == "" or raw_vbase == "-":
+        return
+    vbase_f = float(raw_vbase)
+    if not math.isfinite(vbase_f) or abs(vbase_f) <= 1e-12:
+        return
+    _scale_attr(obj, attr, settings.u_scale * vbase_f)
 
 def _angle_deg_to_rad(obj, attr: str) -> None:
     value = getattr(obj, attr, None)
@@ -246,7 +262,7 @@ def normalize_model_named_units(model) -> float:
             load.pbase = 1.0
         if not hasattr(load, "qbase"):
             load.qbase = 1.0
-        _scale_power_attrs_in_dict(load, ("pbase", "qbase", "p", "q", "p_min", "p_max", "q_min", "q_max", "s_max", "rated_capacity"), p_base)
+        _scale_power_attrs_in_dict(load, ("pbase", "p_set", "qbase", "p", "q", "p_min", "p_max", "q_min", "q_max", "s_max", "rated_capacity"), p_base)
         node = ac_nodes.get(load.node)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
             _scale_voltage_attr(load, v_attr, node, settings)
@@ -315,7 +331,7 @@ def normalize_model_named_units(model) -> float:
     for load in getattr(model, "DCLoad", []):
         if not hasattr(load, "pbase"):
             load.pbase = 1.0
-        _scale_power_attrs_in_dict(load, ("pbase", "p", "p_min", "p_max", "s_max", "rated_capacity"), p_base)
+        _scale_power_attrs_in_dict(load, ("pbase", "p_set", "p", "p_min", "p_max", "s_max", "rated_capacity"), p_base)
         node = dc_nodes.get(load.node)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
             _scale_voltage_attr(load, v_attr, node, settings)

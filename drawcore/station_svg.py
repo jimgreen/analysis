@@ -116,8 +116,11 @@ class RenderResult:
 
 def _as_int(value, default=0) -> int:
     try:
-        return int(float(value))
-    except (TypeError, ValueError):
+        fv = float(value)
+        if not math.isfinite(fv):
+            return default
+        return int(fv)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -640,9 +643,12 @@ def _route_station_edge(
     source_node = graph.nodes[edge.source]
     target_node = graph.nodes[edge.target]
     if edge.source in bus_by_side.values() or edge.target in bus_by_side.values():
-        bus = source_node if _is_bus_node(source_node) else target_node
-        other_x, other_y = (x2, y2) if _is_bus_node(source_node) else (x1, y1)
+        source_is_bus = _is_bus_node(source_node)
+        bus = source_node if source_is_bus else target_node
+        other_x, other_y = (x2, y2) if source_is_bus else (x1, y1)
         bus_y = positions[bus.key][1]
+        if source_is_bus:
+            return [(other_x, bus_y), (other_x, other_y)]
         return [(other_x, other_y), (other_x, bus_y)]
     if abs(x1 - x2) < 1e-9 or abs(y1 - y2) < 1e-9:
         return [(x1, y1), (x2, y2)]
@@ -692,9 +698,18 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
     }
 
     center_x = width / 2
+    side_bus_rank: dict[str, int] = {}
+    for side in ("AC", "DC"):
+        side_buses = sorted(
+            (n for n in graph.nodes.values() if n.side == side and _is_bus_node(n)),
+            key=lambda n: (n.idx, n.key),
+        )
+        for b_rank, b_node in enumerate(side_buses):
+            side_bus_rank[b_node.key] = b_rank
     for key, node in graph.nodes.items():
         if _is_bus_node(node):
-            y = ac_bus_y if node.side == "AC" else dc_bus_y
+            rank = side_bus_rank.get(key, 0)
+            y = (ac_bus_y - rank * 34.0) if node.side == "AC" else (dc_bus_y + rank * 34.0)
             positions[key] = (center_x, y)
             continue
         distance = side_distances.get(node.side, {}).get(key)

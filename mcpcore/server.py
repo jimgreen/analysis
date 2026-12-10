@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import json
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, TypeVar
 
 from mcp.server.fastmcp import FastMCP
@@ -19,12 +20,27 @@ from mcp.server.fastmcp import FastMCP
 from mcpcore import service
 
 _T = TypeVar("_T")
+_STDOUT_REDIRECT_LOCK = threading.RLock()
+_STDOUT_REDIRECT_DEPTH = 0
+_STDOUT_ORIGINAL: Any = None
 
 
 def _run_silent_stdout(func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    """将底层求解器可能产生的标准输出重定向至 stderr，防止污染 stdio 模式 JSON-RPC 通道。"""
-    with contextlib.redirect_stdout(sys.stderr):
+    """线程安全地将底层求解器标准输出重定向至 stderr，防止并发竞态导致 sys.stdout 永久偏移。"""
+    global _STDOUT_REDIRECT_DEPTH, _STDOUT_ORIGINAL
+    with _STDOUT_REDIRECT_LOCK:
+        if _STDOUT_REDIRECT_DEPTH == 0:
+            _STDOUT_ORIGINAL = sys.stdout
+            sys.stdout = sys.stderr
+        _STDOUT_REDIRECT_DEPTH += 1
+    try:
         return func(*args, **kwargs)
+    finally:
+        with _STDOUT_REDIRECT_LOCK:
+            _STDOUT_REDIRECT_DEPTH -= 1
+            if _STDOUT_REDIRECT_DEPTH == 0 and _STDOUT_ORIGINAL is not None:
+                sys.stdout = _STDOUT_ORIGINAL
+                _STDOUT_ORIGINAL = None
 
 
 def create_mcp_server(

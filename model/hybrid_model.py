@@ -681,6 +681,10 @@ class HybridPowerNetwork:
             if sw.run_stat:
                 add(sw.i_node)
                 add(sw.j_node)
+        for brk in getattr(self.ac, "breakers", ()):
+            if brk.run_stat and getattr(brk, "closed_status", getattr(brk, "status", 1)) == 1:
+                add(brk.i_node)
+                add(brk.j_node)
         for load in self.ac.loads:
             if load.run_stat:
                 add(load.node)
@@ -712,6 +716,10 @@ class HybridPowerNetwork:
             if sw.run_stat:
                 add(sw.i_node)
                 add(sw.j_node)
+        for brk in getattr(self.dc, "breakers", ()):
+            if brk.run_stat and getattr(brk, "closed_status", getattr(brk, "status", 1)) == 1:
+                add(brk.i_node)
+                add(brk.j_node)
         for load in self.dc.loads:
             if load.run_stat:
                 add(load.node)
