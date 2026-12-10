@@ -4738,6 +4738,90 @@ def deleted_prediction_magnitude_proxy(
     return np.where(same, np.sign(ze) * np.minimum(np.abs(ze), np.abs(z_loo)), 0.0)
 
 
+def _half_normal_quantile_fast(p: float) -> float:
+    """标准半正态分位数 Phi_+^{-1}(p) = sqrt(2) * erfinv(p)（Winitzki 解析反误差近似）。"""
+    p_cl = min(max(float(p), 1.0e-4), 0.999)
+    ln_t = math.log(max(1.0 - p_cl * p_cl, 1.0e-15))
+    a_w = 0.147
+    b_w = 2.0 / (math.pi * a_w) + 0.5 * ln_t
+    erfinv_p = math.sqrt(max(math.sqrt(max(b_w * b_w - ln_t / a_w, 0.0)) - b_w, 0.0))
+    return math.sqrt(2.0) * erfinv_p
+
+
+def _spearman_corr_fast(x_vec: np.ndarray, y_vec: np.ndarray) -> float:
+    """纯 NumPy O(n log n) Spearman 秩相关系数，用于检验异方差单调递增可辨识性。"""
+    n_s = int(x_vec.size)
+    if n_s < 8:
+        return 0.0
+    rx = np.empty(n_s, dtype=np.float64)
+    ry = np.empty(n_s, dtype=np.float64)
+    rx[np.argsort(x_vec, kind="mergesort")] = np.arange(n_s, dtype=np.float64)
+    ry[np.argsort(y_vec, kind="mergesort")] = np.arange(n_s, dtype=np.float64)
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = float(np.sqrt(np.dot(rx, rx) * np.dot(ry, ry)))
+    return float(np.dot(rx, ry) / denom) if denom > 1.0e-12 else 0.0
+
+
+def apply_falsifiable_scale_memory(
+    bucket_scale_memory: Optional[Dict[Any, Any]],
+    mem_key: int,
+    cur_val: float,
+    sample_count: int,
+    *,
+    update_scale_memory: bool = False,
+    min_store_gate: float = 0.0,
+    max_store_val: float = 5000.0,
+    require_cur_le: Optional[float] = None,
+    decay: float = 0.92,
+) -> float:
+    """带截尾半正态理论证伪机制的非递减尺度记忆统一算子。
+
+    若删除占比 f = max(0, 1 - n_cur / n_ref) 的顶部尾部样本，真实半正态分布的中位数
+    最多萎缩至 rho_trunc(f) = Phi_+^{-1}(0.5*(1-f)) / Phi_+^{-1}(0.5)。
+    当实测尺度 cur_val 骤降至 < 0.55 * max(rho_trunc(f), 0.25) * mem_val（且满足可选上界）时，
+    统计上严格证伪旧记忆源于已被清除的粗差淹没污染，立即释放并按新尺度刷新；
+    真高噪声剥洋葱（降幅落在截尾理论界内）保持 0.92 * mem_val 锁定。
+    """
+    eff_v = float(cur_val)
+    n_cur = max(0, int(sample_count))
+    n_key = ("__n__", int(mem_key))
+    if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
+        mem_val = float(bucket_scale_memory[mem_key])
+        n_ref = int(bucket_scale_memory.get(n_key, 0)) if isinstance(bucket_scale_memory, dict) else 0
+        if n_ref > 0 and n_cur > 0 and n_cur <= n_ref:
+            frac_rem = min(0.85, max(0.0, 1.0 - float(n_cur) / float(n_ref)))
+            rho_trunc = _half_normal_quantile_fast(0.5 * (1.0 - frac_rem)) / 0.6744897501960817
+        else:
+            rho_trunc = 1.0
+        cur_ok_for_release = (require_cur_le is None) or (eff_v <= float(require_cur_le))
+        if (
+            n_ref > 0
+            and n_cur > 0
+            and n_cur < n_ref
+            and cur_ok_for_release
+            and mem_val > 0.0
+            and eff_v < 0.55 * max(rho_trunc, 0.25) * mem_val
+        ):
+            if update_scale_memory:
+                if eff_v > float(min_store_gate):
+                    bucket_scale_memory[mem_key] = min(eff_v, float(max_store_val))
+                    bucket_scale_memory[n_key] = n_cur
+                else:
+                    bucket_scale_memory.pop(mem_key, None)
+                    bucket_scale_memory.pop(n_key, None)
+            return eff_v
+        eff_v = max(eff_v, float(decay) * mem_val)
+    if bucket_scale_memory is not None and update_scale_memory and eff_v > float(min_store_gate):
+        prev_m = float(bucket_scale_memory.get(mem_key, 0.0))
+        stored_v = min(eff_v, float(max_store_val))
+        if stored_v >= prev_m:
+            bucket_scale_memory[mem_key] = stored_v
+            if n_cur > 0:
+                bucket_scale_memory[n_key] = n_cur
+    return eff_v
+
+
 def compute_adaptive_bad_threshold(
     base_threshold: float,
     n_effective: int,
@@ -4834,12 +4918,19 @@ def compute_adaptive_bad_threshold(
         w_max = float(w_chk.max())
         if (w_min <= 0.0 or (w_max / w_min) < float(hetero_weight_ratio)) and not has_bi_mag:
             # 即便真实权重同构（如 fixed_scada），若整体 50% 崩溃点背景噪声显著膨胀（>1.35），仍统一校准防正常测点误删
-            bg_all = robust_half_normal_scale(norm_arr[real_w_mask if int(np.count_nonzero(real_w_mask)) >= 10 else valid])
-            if bucket_scale_memory is not None and -99999 in bucket_scale_memory:
-                bg_all = max(bg_all, 0.92 * float(bucket_scale_memory[-99999]))
+            bg_mask_all = real_w_mask if int(np.count_nonzero(real_w_mask)) >= 10 else valid
+            bg_all = robust_half_normal_scale(norm_arr[bg_mask_all])
+            bg_all = apply_falsifiable_scale_memory(
+                bucket_scale_memory,
+                -99999,
+                bg_all,
+                int(np.count_nonzero(bg_mask_all)),
+                update_scale_memory=bool(update_scale_memory),
+                min_store_gate=1.35,
+                max_store_val=25.0,
+                require_cur_le=1.05,
+            )
             if bg_all > 1.35:
-                if bucket_scale_memory is not None and update_scale_memory:
-                    bucket_scale_memory[-99999] = max(bucket_scale_memory.get(-99999, 0.0), min(bg_all, 25.0))
                 return float(tau_scale * bg_all), None
             return tau_scale, None
 
@@ -4905,54 +4996,19 @@ def compute_adaptive_bad_threshold(
         return cur_m
 
     def _half_normal_quantile(p: float) -> float:
-        """标准半正态分位数 Phi_+^{-1}(p) = sqrt(2) * erfinv(p)（Winitzki 解析反误差近似）。"""
-        p_cl = min(max(float(p), 1.0e-4), 0.999)
-        ln_t = math.log(max(1.0 - p_cl * p_cl, 1.0e-15))
-        a_w = 0.147
-        b_w = 2.0 / (math.pi * a_w) + 0.5 * ln_t
-        erfinv_p = math.sqrt(max(math.sqrt(max(b_w * b_w - ln_t / a_w, 0.0)) - b_w, 0.0))
-        return math.sqrt(2.0) * erfinv_p
+        return _half_normal_quantile_fast(p)
 
     def _apply_scale_memory(mem_key: int, cur_ratio: float, sample_count: int = 0) -> float:
-        """带截尾半正态理论证伪机制的非递减尺度记忆。
-
-        数学原理：若删除占比 f = max(0, 1 - n_cur / n_ref) 的顶部尾部样本，
-        真实半正态分布的中位数最多萎缩至 rho_trunc(f) = Phi_+^{-1}(0.5*(1-f)) / Phi_+^{-1}(0.5)。
-        当实测无偏尺度 cur_ratio 骤降至 < 0.55 * rho_trunc(f) * mem_val 时，统计上严格证伪旧记忆来自
-        已被清除的粗差淹没污染（而非正常尾部剥洋葱），立即释放并刷新记忆；真高噪声剥洋葱保持全锁。
-        """
-        eff_r = float(cur_ratio)
-        n_cur = max(0, int(sample_count))
-        n_key = ("__n__", int(mem_key))
-        if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
-            mem_val = float(bucket_scale_memory[mem_key])
-            n_ref = int(bucket_scale_memory.get(n_key, 0)) if isinstance(bucket_scale_memory, dict) else 0
-            if n_ref > 0 and n_cur > 0 and n_cur <= n_ref:
-                frac_rem = min(0.85, max(0.0, 1.0 - float(n_cur) / float(n_ref)))
-                rho_trunc = _half_normal_quantile(0.5 * (1.0 - frac_rem)) / 0.6744897501960817
-            else:
-                rho_trunc = 1.0
-            if (
-                n_ref > 0
-                and n_cur > 0
-                and n_cur < n_ref
-                and eff_r <= 1.05
-                and mem_val > 0.0
-                and eff_r < 0.55 * max(rho_trunc, 0.25) * mem_val
-            ):
-                # 删坏后剩余主体已回归标称 1σ 分布且降幅远超截尾半正态理论下界：释放已被粗差淹没污染的历史记忆
-                if update_scale_memory:
-                    bucket_scale_memory.pop(mem_key, None)
-                    bucket_scale_memory.pop(n_key, None)
-                return eff_r
-            eff_r = max(eff_r, 0.92 * mem_val)
-        if bucket_scale_memory is not None and update_scale_memory and eff_r > inflate_gate:
-            prev_m = float(bucket_scale_memory.get(mem_key, 0.0))
-            if min(eff_r, 5000.0) >= prev_m:
-                bucket_scale_memory[mem_key] = min(eff_r, 5000.0)
-                if n_cur > 0:
-                    bucket_scale_memory[n_key] = n_cur
-        return eff_r
+        return apply_falsifiable_scale_memory(
+            bucket_scale_memory,
+            int(mem_key),
+            float(cur_ratio),
+            int(sample_count),
+            update_scale_memory=bool(update_scale_memory),
+            min_store_gate=float(inflate_gate),
+            max_store_val=5000.0,
+            require_cur_le=1.05,
+        )
 
     def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[Any]:
         eff_b = _eff_scale_mask(mask_b, min_req=max(4, min_b // 2))
@@ -5054,18 +5110,22 @@ def compute_adaptive_bad_threshold(
         ):
             s_sub = signed_norm[eff_b]
             med_s = float(np.median(s_sub))
-            scale_c = robust_half_normal_scale(np.abs(s_sub - med_s))
+            scale_c = robust_half_normal_scale(np.abs(s_sub - med_s), zero_floor=-1.0)
             if abs(med_s) > 2.5 * max(1.0, scale_c):
                 # 共模平移不变上界：仅在大样本桶确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀
                 thr_cm = abs(med_s) + tau_scale * max(1.0, scale_c * 1.25)
                 thr_val = max(tau_scale, min(thr_val, thr_cm))
         if sub_gauss_phys is not None and _w_b_hetero_pot:
-            # 异权重势变量桶逐行物理去权还原亚高斯上界，并保持单调尺度记忆防剥洋葱
+            # 异权重势变量桶逐行物理去权还原亚高斯上界，并纳入截尾半正态证伪尺度记忆
             p_mem_k = int(b_key) + 2_000_000
-            if bucket_scale_memory is not None and p_mem_k in bucket_scale_memory:
-                sub_gauss_phys = max(sub_gauss_phys, 0.92 * float(bucket_scale_memory[p_mem_k]))
-            if bucket_scale_memory is not None and update_scale_memory and sub_gauss_phys > 0.0:
-                bucket_scale_memory[p_mem_k] = max(bucket_scale_memory.get(p_mem_k, 0.0), sub_gauss_phys)
+            sub_gauss_phys = apply_falsifiable_scale_memory(
+                bucket_scale_memory,
+                p_mem_k,
+                float(sub_gauss_phys),
+                int(vals_b.size),
+                update_scale_memory=bool(update_scale_memory),
+                min_store_gate=0.0,
+            )
             sw_bm = np.sqrt(np.maximum(w_arr[mask_b], 1.0e-12))
             if phys_scale_b is not None and phys_scale_b > 0.0:
                 thr_upper = np.maximum(thr_val, tau_scale * phys_scale_b * sw_bm)
@@ -5138,8 +5198,14 @@ def compute_adaptive_bad_threshold(
                 loc_norm_scale = float(u_norm_s[k_ord]) / z_half_q
                 loc_phys_scale = float(u_phys_s[k_ord]) / z_half_q
                 sm_mem_key = -30000 - int(g_code if g_code is not None else 0)
-                if bucket_scale_memory is not None and sm_mem_key in bucket_scale_memory:
-                    loc_phys_scale = max(loc_phys_scale, 0.92 * float(bucket_scale_memory[sm_mem_key]))
+                loc_phys_scale = apply_falsifiable_scale_memory(
+                    bucket_scale_memory,
+                    sm_mem_key,
+                    loc_phys_scale,
+                    n_s,
+                    update_scale_memory=False,
+                    min_store_gate=0.0,
+                )
                 # 采用异能域留一独立先验 (Cross-Domain Leave-One-Domain-Out Prior)：
                 # 仅从物理状态解耦的异能域通道 (og_v // 10 != g_code // 10) 或大样本稳定通道 (>= max(min_b, 16)) 提取背景先验，
                 # 严格杜绝同能域小网络内单点强粗差跨势-流耦合同时涂抹本域两个小桶产生自举掩蔽。
@@ -5159,9 +5225,26 @@ def compute_adaptive_bad_threshold(
                             if og_sc > other_bg_prior:
                                 other_bg_prior = og_sc
                 if other_bg_prior <= inflate_gate or loc_norm_scale <= inflate_gate:
+                    if bucket_scale_memory is not None and update_scale_memory:
+                        # 独立背景已回落标称水平时，若历史记忆存在则按截尾证伪刷新
+                        apply_falsifiable_scale_memory(
+                            bucket_scale_memory,
+                            sm_mem_key,
+                            float(u_phys_s[k_ord]) / z_half_q,
+                            n_s,
+                            update_scale_memory=True,
+                            min_store_gate=1.0e9,
+                        )
                     return
                 if bucket_scale_memory is not None and update_scale_memory and loc_phys_scale > 0.0:
-                    bucket_scale_memory[sm_mem_key] = max(bucket_scale_memory.get(sm_mem_key, 0.0), loc_phys_scale)
+                    apply_falsifiable_scale_memory(
+                        bucket_scale_memory,
+                        sm_mem_key,
+                        loc_phys_scale,
+                        n_s,
+                        update_scale_memory=True,
+                        min_store_gate=0.0,
+                    )
                 lam_eb = float(n_s - 1) / float(n_s + 3)
                 kappa_t = 1.0 + 1.5 / float(n_s + 1)
                 sp_sw = sqrt_w_all[sparse_mask]
@@ -5185,10 +5268,14 @@ def compute_adaptive_bad_threshold(
             phys_abs = deatt_norm_arr[use_ref] / sqrt_w_all[use_ref]
             phys_scale = robust_half_normal_scale(phys_abs)
             sp_mem_key = -10000 - int(g_code if g_code is not None else 0)
-            if bucket_scale_memory is not None and sp_mem_key in bucket_scale_memory:
-                phys_scale = max(phys_scale, 0.92 * float(bucket_scale_memory[sp_mem_key]))
-            if bucket_scale_memory is not None and update_scale_memory and phys_scale > 0.0:
-                bucket_scale_memory[sp_mem_key] = max(bucket_scale_memory.get(sp_mem_key, 0.0), phys_scale)
+            phys_scale = apply_falsifiable_scale_memory(
+                bucket_scale_memory,
+                sp_mem_key,
+                phys_scale,
+                int(phys_abs.size),
+                update_scale_memory=bool(update_scale_memory),
+                min_store_gate=0.0,
+            )
             sp_sqrt_w = sqrt_w_all[sparse_mask]
             sp_scale = phys_scale * sp_sqrt_w
             thr_sp = np.maximum(tau_scale, tau_scale * sp_scale)
@@ -5201,7 +5288,7 @@ def compute_adaptive_bad_threshold(
             ):
                 s_phys = signed_norm[use_ref] / sqrt_w_all[use_ref]
                 med_p = float(np.median(s_phys))
-                sc_p = robust_half_normal_scale(np.abs(s_phys - med_p))
+                sc_p = robust_half_normal_scale(np.abs(s_phys - med_p), zero_floor=-1.0)
                 if abs(med_p) > 2.5 * sc_p:
                     thr_cm_sp = np.abs(med_p) * sp_sqrt_w + tau_scale * np.maximum(1.0, sc_p * sp_sqrt_w * 1.25)
                     thr_sp = np.maximum(tau_scale, np.minimum(thr_sp, thr_cm_sp))
@@ -5232,20 +5319,6 @@ def compute_adaptive_bad_threshold(
         same_sign = np.isfinite(zv_arr) & np.isfinite(ze_arr) & ((zv_arr * ze_arr) > 0.0)
         mu_arr = np.where(same_sign, np.minimum(np.abs(zv_arr), np.abs(ze_arr)), 0.0)
         rate_set = {int(g) for g in rate_group_ids} if rate_group_ids else set()
-
-        def _spearman_corr_fast(x_vec: np.ndarray, y_vec: np.ndarray) -> float:
-            """纯 NumPy O(n log n) Spearman 秩相关系数，用于检验乘性异方差单调递增可辨识性。"""
-            n_s = int(x_vec.size)
-            if n_s < 8:
-                return 0.0
-            rx = np.empty(n_s, dtype=np.float64)
-            ry = np.empty(n_s, dtype=np.float64)
-            rx[np.argsort(x_vec, kind="mergesort")] = np.arange(n_s, dtype=np.float64)
-            ry[np.argsort(y_vec, kind="mergesort")] = np.arange(n_s, dtype=np.float64)
-            rx -= rx.mean()
-            ry -= ry.mean()
-            denom = float(np.sqrt(np.dot(rx, rx) * np.dot(ry, ry)))
-            return float(np.dot(rx, ry) / denom) if denom > 1.0e-12 else 0.0
 
         def _calibrate_rate_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
@@ -5401,12 +5474,17 @@ def compute_adaptive_bad_threshold(
                                     if sup_sig >= 0.015:
                                         sig_rel_p = max(sig_rel_p, 0.65 * sup_sig)
                                 p_mem_key = -25000 - g_int
-                                if bucket_scale_memory is not None and p_mem_key in bucket_scale_memory:
-                                    sig_rel_p = max(sig_rel_p, 0.92 * float(bucket_scale_memory[p_mem_key]))
+                                sig_rel_p = apply_falsifiable_scale_memory(
+                                    bucket_scale_memory,
+                                    p_mem_key,
+                                    sig_rel_p,
+                                    int(np.count_nonzero(stat_pm)),
+                                    update_scale_memory=bool(update_scale_memory),
+                                    min_store_gate=0.015,
+                                    max_store_val=0.25,
+                                )
                                 if sig_rel_p >= 0.015:
                                     pot_sig_rel_map[g_int] = sig_rel_p
-                                    if bucket_scale_memory is not None and update_scale_memory:
-                                        bucket_scale_memory[p_mem_key] = max(bucket_scale_memory.get(p_mem_key, 0.0), sig_rel_p)
                                     idx_pm = np.flatnonzero(apply_band_p)
                                     gam_p = float(_gam_c)
                                     s_pm = rel_red_c[idx_pm] if rel_red_c is not None else np.full(idx_pm.size, 0.5)
@@ -5428,14 +5506,19 @@ def compute_adaptive_bad_threshold(
             _calibrate_rate_hetero(valid, 0)
             if per_row_thr is None:
                 real_w_m2 = valid & (w_arr > 0.5)
-                bg_all2 = robust_half_normal_scale(
-                    deatt_norm_arr[real_w_m2 if int(np.count_nonzero(real_w_m2)) >= 10 else valid]
+                bg_m2 = real_w_m2 if int(np.count_nonzero(real_w_m2)) >= 10 else valid
+                bg_all2 = robust_half_normal_scale(deatt_norm_arr[bg_m2])
+                bg_all2 = apply_falsifiable_scale_memory(
+                    bucket_scale_memory,
+                    -99998,
+                    bg_all2,
+                    int(np.count_nonzero(bg_m2)),
+                    update_scale_memory=bool(update_scale_memory),
+                    min_store_gate=1.35,
+                    max_store_val=25.0,
+                    require_cur_le=1.05,
                 )
-                if bucket_scale_memory is not None and -99998 in bucket_scale_memory:
-                    bg_all2 = max(bg_all2, 0.92 * float(bucket_scale_memory[-99998]))
                 if bg_all2 > 1.35:
-                    if bucket_scale_memory is not None and update_scale_memory:
-                        bucket_scale_memory[-99998] = max(bucket_scale_memory.get(-99998, 0.0), min(bg_all2, 25.0))
                     return float(tau_scale * bg_all2), None
 
     # 雅可比状态微扰诱导异方差正交包络（Jacobian-Induced State-Noise Studentization）：
@@ -5506,8 +5589,23 @@ def compute_adaptive_bad_threshold(
                     norm_hj = norm_hj[pos_hj]
                     sw_nu_h = sw_nu_h[pos_hj]
             s_high_j = float(robust_half_normal_scale(norm_hj))
-            # 状态微扰诱导异方差可辨识检验：高灵敏层残差尺度须显著高于低灵敏层，并扣除低灵敏加性本底求净诱导抖动
-            jac_identifiable = s_high_j > 1.25 * max(1.0, s_low_j)
+            # 状态微扰诱导异方差可辨识检验：
+            # 1) 高灵敏层残差尺度须显著高于低灵敏层；
+            # 2) 非尾部孤簇情形下须满足无量纲灵敏度 sqrt(w)*nu 与残差单调正相关 (Spearman > 0.15)；
+            # 3) 物理顶尖高灵敏层（sw*nu 最高的 Top-1/3，至少 4 点）必须同样呈超底噪残差，
+            #    若最顶尖高灵敏支路残差接近 0，直接证伪全局状态微扰假设（防中段单点粗差伪造全网导纳异方差）。
+            rho_jac = _spearman_corr_fast(sw_nu_s, deatt_norm_arr[stat_j])
+            top_tier_ok = True
+            if norm_hj.size >= 6 and sw_nu_h.size == norm_hj.size:
+                k_top = max(4, norm_hj.size // 3)
+                top_pos = np.argsort(sw_nu_h)[-k_top:]
+                s_top_j = float(robust_half_normal_scale(norm_hj[top_pos]))
+                top_tier_ok = s_top_j > 1.15 * max(1.0, s_low_j)
+            jac_identifiable = (
+                (s_high_j > 1.25 * max(1.0, s_low_j))
+                and top_tier_ok
+                and (tail_cluster_only or rho_jac > 0.15)
+            )
             if jac_identifiable:
                 excess_hj = np.sqrt(np.maximum(0.0, norm_hj * norm_hj - s_low_j * s_low_j))
                 sigma_x_ind_cur = robust_half_normal_scale(
@@ -5536,8 +5634,14 @@ def compute_adaptive_bad_threshold(
                         else 0.0
                     )
                     norm_bj = deatt_norm_arr[body_j]
-                    if float(robust_half_normal_scale(norm_bj)) > 1.25 * max(1.0, s_low_bj):
-                        sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
+                    sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
+                    k_top_b = max(4, norm_bj.size // 3)
+                    s_top_bj = float(robust_half_normal_scale(norm_bj[np.argsort(sw_nu_b)[-k_top_b:]]))
+                    if (
+                        float(robust_half_normal_scale(norm_bj)) > 1.25 * max(1.0, s_low_bj)
+                        and s_top_bj > 1.15 * max(1.0, s_low_bj)
+                        and rho_jac > 0.15
+                    ):
                         excess_bj = np.sqrt(np.maximum(0.0, norm_bj * norm_bj - s_low_bj * s_low_bj))
                         sigma_x_body_cur = robust_half_normal_scale(
                             excess_bj / np.maximum(sw_nu_b, 1.0e-12),
@@ -5823,19 +5927,65 @@ def apply_ac_jacobian_potential_to_flow_envelope(
     sigma_v_ac = float(robust_half_normal_scale(np.abs(np.asarray(residual, dtype=np.float64)[ac_v_use])))
     k_bg = int(mem_key_base) - 1
     k_sig = int(mem_key_base) - 2
-    if bucket_scale_memory is not None:
-        if k_bg in bucket_scale_memory:
-            av_bg_scale = max(av_bg_scale, 0.92 * float(bucket_scale_memory[k_bg]))
-        if k_sig in bucket_scale_memory:
-            sigma_v_ac = max(sigma_v_ac, 0.92 * float(bucket_scale_memory[k_sig]))
+    n_av_use = int(norm_av.size)
+    av_bg_scale = apply_falsifiable_scale_memory(
+        bucket_scale_memory,
+        k_bg,
+        av_bg_scale,
+        n_av_use,
+        update_scale_memory=False,
+        max_store_val=5000.0,
+        require_cur_le=1.05,
+    )
+    sigma_v_ac = apply_falsifiable_scale_memory(
+        bucket_scale_memory,
+        k_sig,
+        sigma_v_ac,
+        n_av_use,
+        update_scale_memory=False,
+    )
 
     ref_v_1sigma = max(float(phys_v_gate) / 1.50, 1.0e-6)
     eff_av_scale = max(av_bg_scale, sigma_v_ac / ref_v_1sigma)
     if not (eff_av_scale > 1.50 and np.isfinite(sigma_v_ac) and sigma_v_ac > 1.0e-4):
+        if bucket_scale_memory is not None and update_scale_memory:
+            # 电压通道已回归标称噪声水平时，允许截尾证伪释放旧污染记忆
+            apply_falsifiable_scale_memory(
+                bucket_scale_memory,
+                k_bg,
+                float(robust_half_normal_scale(norm_av)),
+                n_av_use,
+                update_scale_memory=True,
+                min_store_gate=1.50,
+                require_cur_le=1.05,
+            )
+            apply_falsifiable_scale_memory(
+                bucket_scale_memory,
+                k_sig,
+                float(robust_half_normal_scale(np.abs(np.asarray(residual, dtype=np.float64)[ac_v_use]))),
+                n_av_use,
+                update_scale_memory=True,
+                min_store_gate=1.0e9,
+            )
         return per_row_thr
     if bucket_scale_memory is not None and update_scale_memory:
-        bucket_scale_memory[k_bg] = max(bucket_scale_memory.get(k_bg, 0.0), min(av_bg_scale, 5000.0))
-        bucket_scale_memory[k_sig] = max(bucket_scale_memory.get(k_sig, 0.0), sigma_v_ac)
+        apply_falsifiable_scale_memory(
+            bucket_scale_memory,
+            k_bg,
+            av_bg_scale,
+            n_av_use,
+            update_scale_memory=True,
+            min_store_gate=0.0,
+            max_store_val=5000.0,
+        )
+        apply_falsifiable_scale_memory(
+            bucket_scale_memory,
+            k_sig,
+            sigma_v_ac,
+            n_av_use,
+            update_scale_memory=True,
+            min_store_gate=0.0,
+        )
 
     n_cols = int(H.shape[1])
     if n_cols <= 0:
@@ -8600,6 +8750,38 @@ def cholmod_lower_csc_available() -> bool:
     )
 
 
+class _DenseCholeskyFactorAdapter:
+    """将 LAPACK DPOSV / cho_factor 产出的稠密下三角 Cholesky 因子封装为可复用线性求解因子。
+
+    直接复用求解器已完成的 Cholesky 分解，零重复分解开销且支持半边三角前代
+    ``solve_L_unpermuted``，使稠密路径与 CHOLMOD / PARDISO 共享同一精确因子契约。
+    """
+
+    is_superlu_factor: bool = False
+    is_dense_cholesky_factor: bool = True
+    is_woodbury_solver: bool = False
+    is_mkl_pardiso_factor: bool = False
+
+    def __init__(self, cho_lower: np.ndarray):
+        self._L = np.asarray(cho_lower, dtype=np.float64)
+        n_s = int(self._L.shape[0])
+        self.shape = (n_s, n_s)
+
+    def solve_L_unpermuted(self, rhs: np.ndarray) -> np.ndarray:
+        from scipy.linalg import solve_triangular as _solve_tri
+
+        return np.asarray(
+            _solve_tri(self._L, np.asarray(rhs, dtype=np.float64), lower=True, check_finite=False),
+            dtype=np.float64,
+        )
+
+    def __call__(self, rhs: np.ndarray) -> np.ndarray:
+        return np.asarray(
+            CHO_SOLVE((self._L, True), np.asarray(rhs, dtype=np.float64), check_finite=False),
+            dtype=np.float64,
+        )
+
+
 class _SuperLUFactorAdapter:
     """将 SciPy SuperLU 稀疏分解对象封装为支持单/多右端批量回代的通用可调用因子。
 
@@ -8782,7 +8964,10 @@ class NormalEquationSolver:
                 gain_csc, rhs_solve, return_factor_diag, return_lu_factor=True
             )
             if beta == 0.0 and col_scale is None and lu_fac is not None:
-                self._last_superlu_factor = _SuperLUFactorAdapter(lu_fac, int(gain_csc.shape[0]))
+                if callable(lu_fac):
+                    self._last_superlu_factor = lu_fac
+                else:
+                    self._last_superlu_factor = _SuperLUFactorAdapter(lu_fac, int(gain_csc.shape[0]))
             if col_scale is not None:
                 sol = np.asarray(sol, dtype=np.float64) * col_scale
             return sol, fdiag
@@ -8802,7 +8987,22 @@ class NormalEquationSolver:
             else:
                 gain_arr = gain_arr.copy()
                 gain_arr[np.diag_indices_from(gain_arr)] += beta
-        sol, fdiag = _solve_dense_normal_equations(gain_arr, rhs_solve, return_factor_diag)
+        if beta == 0.0 and col_scale is None:
+            sol, fdiag, dense_fac = _solve_dense_normal_equations(
+                gain_arr,
+                rhs_solve,
+                return_factor_diag,
+                return_factor=True,
+            )
+            if dense_fac is not None:
+                self._last_superlu_factor = dense_fac
+        else:
+            sol, fdiag = _solve_dense_normal_equations(
+                gain_arr,
+                rhs_solve,
+                return_factor_diag,
+                return_factor=False,
+            )
         if col_scale is not None:
             sol = np.asarray(sol, dtype=np.float64) * col_scale
         return sol, fdiag
@@ -8819,8 +9019,13 @@ def _solve_normal_equations_no_cholmod(
         gain_csc = full_normal_equation_from_lower(gain_csc)
     n_dim = int(gain_csc.shape[0])
     if n_dim <= 192:
-        sol_d, fdiag_d = _solve_dense_normal_equations(gain_csc.toarray(), rhs, return_factor_diag)
-        return (sol_d, fdiag_d, None) if return_lu_factor else (sol_d, fdiag_d)
+        sol_d, fdiag_d, dense_fac = _solve_dense_normal_equations(
+            gain_csc.toarray(),
+            rhs,
+            return_factor_diag,
+            return_factor=bool(return_lu_factor),
+        )
+        return (sol_d, fdiag_d, dense_fac) if return_lu_factor else (sol_d, fdiag_d)
     for kw_lu in ({"diag_pivot_thresh": 0.0, "permc_spec": "MMD_AT_PLUS_A"}, {}):
         try:
             lu = SP_SPLU(gain_csc, **kw_lu)
@@ -8881,11 +9086,15 @@ def _solve_dense_normal_equations(
     gain: np.ndarray,
     rhs: np.ndarray,
     return_factor_diag: bool,
-) -> Tuple[np.ndarray, np.ndarray]:
+    *,
+    return_factor: bool = False,
+):
     try:
         factor, dx, info = DPOSV(gain, rhs.copy(), lower=True, overwrite_a=False, overwrite_b=True)
         if info == 0:
             factor_diag = np.diag(factor).copy() if return_factor_diag else None
+            if return_factor:
+                return dx, factor_diag, _DenseCholeskyFactorAdapter(factor)
             return dx, factor_diag
     except Exception:
         pass
@@ -8893,6 +9102,8 @@ def _solve_dense_normal_equations(
         factor = CHO_FACTOR(gain, lower=True, check_finite=False)
         dx = CHO_SOLVE(factor, rhs, check_finite=False)
         factor_diag = np.diag(factor[0]).copy() if return_factor_diag else None
+        if return_factor:
+            return dx, factor_diag, _DenseCholeskyFactorAdapter(factor[0])
         return dx, factor_diag
     except Exception:
         pass
@@ -8909,9 +9120,11 @@ def _solve_dense_normal_equations(
         else gain
     )
     try:
-        return np.linalg.solve(gain_full, rhs), None
+        sol_g = np.linalg.solve(gain_full, rhs)
+        return (sol_g, None, None) if return_factor else (sol_g, None)
     except np.linalg.LinAlgError:
-        return np.linalg.pinv(gain_full) @ rhs, None
+        sol_p = np.linalg.pinv(gain_full) @ rhs
+        return (sol_p, None, None) if return_factor else (sol_p, None)
 
 
 def build_normal_equations(

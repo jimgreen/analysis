@@ -124,6 +124,7 @@ try:
         factor_jacobian as _factor_jacobian,
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
+        run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
 except ImportError:  # pragma: no cover - direct script import path
     from solver_common import (
@@ -133,6 +134,7 @@ except ImportError:  # pragma: no cover - direct script import path
         factor_jacobian as _factor_jacobian,
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
+        run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
 
 
@@ -3349,10 +3351,12 @@ class ACPowerFlowCalc:
         return self._run_newton_raphson()
 
     def _run_newton_raphson(self) -> int:
-        """执行牛顿-拉夫逊迭代求解（平直启动失败且存在有效 E-file 初值断面时自动尝试热启动回退）。"""
+        """执行牛顿-拉夫逊迭代求解（平直启动失败时依次尝试热启动与稀疏 LM 信赖域回退）。"""
+        x_start = self.x.copy()
         rc = self._run_newton_raphson_core()
         if rc == 0:
             return 0
+        x_warm = None
         if self.N > 0 and self.ppc_node_angle.size == self.N and self.ppc_node_voltage.size == self.N:
             has_warm_angle = bool(np.any(np.abs(self.ppc_node_angle) > 1e-4))
             has_warm_voltage = bool(
@@ -3386,6 +3390,71 @@ class ACPowerFlowCalc:
                     self.normF = saved_norm
                     self.failure_reason = saved_reason
                     self._write_back()
+
+        # 稀疏行均衡 Levenberg-Marquardt 信赖域回退：解决大移相器/非标变比/极小阻抗与零阻抗支路耦合下
+        # 无阻尼牛顿一步电压穿零发散问题（仅在常规牛顿失败时触发，常规算例零开销）。
+        # 严格尊重调用方显式极小 max_iter 预算与首步初始残差超 divergence_threshold 的提前终止契约。
+        initial_diverged = (
+            self.iterations <= 1
+            and np.isfinite(self.normF)
+            and self.normF > float(self.params.divergence_threshold)
+        )
+        if int(self.max_iter) >= 3 and (not initial_diverged) and self.total_vars > 0 and self.total_vars == self.total_eq:
+            saved_x = self.x.copy()
+            saved_iter = self.iterations
+            saved_norm = self.normF
+            saved_reason = self.failure_reason
+
+            def _eval_res(cand_x: np.ndarray) -> np.ndarray:
+                th, v, pr, pi = self._extract_state_vars(cand_x, update_cache=True)
+                dp, dq = self._calc_power_balance(th, v, pr, pi)
+                return self._fill_residual(th, v, pr, pi, dp, dq)
+
+            def _eval_jac(cand_x: np.ndarray):
+                _, jac = self._build_newton_system(cand_x, return_jacobian=True, jacobian_format="csc")
+                return jac
+
+            v_idx = np.arange(self.n_theta, self.n_theta + self.n_V, dtype=np.int64)
+            a_idx = np.arange(0, self.n_theta, dtype=np.int64)
+            lm_starts = [x_start]
+            if x_warm is not None:
+                lm_starts.append(x_warm)
+            # 若调用方传入了严重偏离高电压平直区的初值（如低电压或大相角不良初值），追加标准平直高电压起点防止掉入低电压分支
+            x_flat = np.zeros(self.total_vars, dtype=np.float64)
+            if self.n_V > 0:
+                x_flat[self.n_theta:self.n_theta + self.n_V] = 1.0
+            if float(np.linalg.norm(x_start - x_flat, np.inf)) > 0.15:
+                lm_starts.append(x_flat)
+            for lm_x0 in lm_starts:
+                lm_ok, lm_x, _lm_F, lm_norm, lm_iters = _run_sparse_lm_fallback(
+                    lm_x0,
+                    _eval_res,
+                    _eval_jac,
+                    tol=float(self.tol),
+                    max_iter=max(int(self.max_iter) * 2, 60),
+                    voltage_indices=v_idx,
+                    angle_indices=a_idx,
+                    min_voltage=float(self.min_voltage),
+                    verbose=bool(self.verbose),
+                    tag="ac_lf",
+                )
+                if lm_ok:
+                    self.converged = True
+                    self.x = lm_x
+                    self.normF = float(lm_norm)
+                    self.iterations = int(saved_iter + lm_iters)
+                    self.failure_reason = ""
+                    self._write_back()
+                    return 0
+                if np.isfinite(lm_norm) and (not np.isfinite(saved_norm) or lm_norm < saved_norm):
+                    saved_x = lm_x
+                    saved_norm = float(lm_norm)
+                    saved_iter = int(saved_iter + lm_iters)
+            self.x = saved_x
+            self.iterations = saved_iter
+            self.normF = saved_norm
+            self.failure_reason = saved_reason
+            self._write_back()
         return rc
 
     def _run_newton_raphson_core(self) -> int:

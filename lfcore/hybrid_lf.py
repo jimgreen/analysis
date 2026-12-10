@@ -61,6 +61,7 @@ try:
         factor_jacobian as _factor_jacobian,
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
+        run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
 except ImportError:  # pragma: no cover - direct script import path
     from solver_common import (
@@ -70,6 +71,7 @@ except ImportError:  # pragma: no cover - direct script import path
         factor_jacobian as _factor_jacobian,
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
+        run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
 from scipy.sparse.linalg import spsolve as _scipy_spsolve
 try:
@@ -4489,6 +4491,7 @@ class HybridPowerFlowCalc:
         self.converged = False
         self.iterations = 0
         self.failure_reason = ""
+        x_start = self.x.copy()
         x = self.x.copy()
         resolved_name = self._linear_solver_resolved
         solver_fn = self._linear_solver_fn
@@ -4722,6 +4725,22 @@ class HybridPowerFlowCalc:
             else:
                 is_diverged = (not np.isfinite(self.normF)) or (self.normF > div_thr)
             if is_diverged:
+                initial_diverged = (it == 0)
+                if (
+                    (not initial_diverged)
+                    and int(self.max_iter) >= 3
+                    and self._try_sparse_lm_fallback(
+                        x_start,
+                        bounded_candidate=bounded_candidate if self.fluid_calcs else None,
+                        sync_sub_norms=sync_sub_norms,
+                        is_converged_fn=(
+                            (lambda f_vec: _is_physically_converged(f_vec, cached_row_inv_scale, cached_row_fp_floor))
+                            if self.fluid_calcs
+                            else None
+                        ),
+                    )
+                ):
+                    return 0
                 sync_sub_norms(F)
                 self.failure_reason = f"第 {it + 1} 次迭代残差发散 (|F|={self.normF:.2e})"
                 if self.verbose:
@@ -4923,10 +4942,33 @@ class HybridPowerFlowCalc:
                     self.x = x
                     self._write_back()
                     return 0
+                if self._try_sparse_lm_fallback(
+                    x,
+                    bounded_candidate=bounded_candidate if self.fluid_calcs else None,
+                    sync_sub_norms=sync_sub_norms,
+                    is_converged_fn=(
+                        (lambda f_vec: _is_physically_converged(f_vec, cached_row_inv_scale, cached_row_fp_floor))
+                        if self.fluid_calcs
+                        else None
+                    ),
+                ):
+                    return 0
                 self.failure_reason = "global Newton line search could not reduce the residual"
                 self.x = x
                 self._write_back()
                 return -1
+
+        if int(self.max_iter) >= 3 and self._try_sparse_lm_fallback(
+            x_start if not self.fluid_calcs else x,
+            bounded_candidate=bounded_candidate if self.fluid_calcs else None,
+            sync_sub_norms=sync_sub_norms,
+            is_converged_fn=(
+                (lambda f_vec: _is_physically_converged(f_vec, cached_row_inv_scale, cached_row_fp_floor))
+                if self.fluid_calcs
+                else None
+            ),
+        ):
+            return 0
 
         sync_sub_norms(F)
         self.failure_reason = f"未在最大迭代次数 {self.max_iter} 内收敛 (|F|={self.normF:.2e})"
@@ -4935,6 +4977,80 @@ class HybridPowerFlowCalc:
         self.x = x
         self._write_back()
         return -1
+
+    def _try_sparse_lm_fallback(
+        self,
+        x_init: np.ndarray,
+        *,
+        bounded_candidate=None,
+        sync_sub_norms=None,
+        is_converged_fn=None,
+    ) -> bool:
+        """在常规全局牛顿发散或线搜索停滞时，调用稀疏行均衡 LM 信赖域回退求解。"""
+        if x_init.size == 0 or int(self.total_vars) != int(self.total_eq):
+            return False
+        v_parts = []
+        a_parts = []
+        if self.ac_calc is not None and self.ac_size > 0:
+            if self.ac_calc.n_theta > 0:
+                a_parts.append(np.arange(0, self.ac_calc.n_theta, dtype=np.int64))
+            if self.ac_calc.n_V > 0:
+                v_parts.append(np.arange(self.ac_calc.n_theta, self.ac_calc.n_theta + self.ac_calc.n_V, dtype=np.int64))
+        if self.dc_calc is not None and self.dc_size > 0:
+            dc_v = (
+                np.asarray(self.dc_calc.unknown_nodes, dtype=np.int64)
+                if hasattr(self.dc_calc, "unknown_nodes")
+                else np.arange(self.dc_calc.N, dtype=np.int64)
+            )
+            if dc_v.size:
+                v_parts.append(int(self.ac_size) + dc_v)
+        v_idx = np.concatenate(v_parts) if v_parts else np.empty(0, dtype=np.int64)
+        a_idx = np.concatenate(a_parts) if a_parts else np.empty(0, dtype=np.int64)
+
+        def _eval_res(cand_x: np.ndarray) -> np.ndarray:
+            f_vec, _ = self._build_newton_system(cand_x, return_jacobian=False)
+            return f_vec
+
+        def _eval_jac(cand_x: np.ndarray):
+            _, j_mat = self._build_newton_system(cand_x, return_jacobian=True)
+            return j_mat
+
+        lm_starts = [x_init]
+        if v_idx.size or a_idx.size:
+            x_flat = x_init.copy()
+            if a_idx.size:
+                x_flat[a_idx] = 0.0
+            if v_idx.size:
+                x_flat[v_idx] = 1.0
+            if float(np.linalg.norm(x_init - x_flat, np.inf)) > 0.15:
+                lm_starts.append(x_flat)
+
+        for lm_x0 in lm_starts:
+            lm_ok, lm_x, lm_F, lm_norm, lm_iters = _run_sparse_lm_fallback(
+                lm_x0,
+                _eval_res,
+                _eval_jac,
+                tol=float(self.tol),
+                max_iter=max(int(self.max_iter) * 2, 60),
+                voltage_indices=v_idx,
+                angle_indices=a_idx,
+                min_voltage=float(getattr(self.params, "min_voltage", 0.05)),
+                candidate_projector=bounded_candidate,
+                is_converged_fn=is_converged_fn,
+                verbose=bool(self.verbose),
+                tag="hybrid_lf",
+            )
+            if lm_ok:
+                self.converged = True
+                self.x = lm_x
+                self.normF = float(lm_norm)
+                self.iterations = int(self.iterations + lm_iters)
+                self.failure_reason = ""
+                if sync_sub_norms is not None:
+                    sync_sub_norms(lm_F)
+                self._write_back()
+                return True
+        return False
 
     def _validate_initial_jacobian_columns(self, jacobian, tol=1e-14):
         """Reject states missing from the complete coupled Newton system.

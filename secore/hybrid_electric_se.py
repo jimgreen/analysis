@@ -10696,14 +10696,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             iter_cap: Optional[int] = None,
             *,
             allow_handoff: bool = False,
+            skip_alm: bool = False,
             allow_coarse_stop: Optional[bool] = None,
         ) -> bool:
-            """若当前解来自前期粗收敛早停或中间批删步数截断，则立即按原 tol 与用户指定 max_iter 严格精算，确保终轮零精度损失。"""
+            """若当前解来自前期粗收敛早停、步数截断或跳过终端 ALM 投影，则立即严格精算，确保终轮零精度损失。"""
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
             need_refine = (
                 getattr(result, "_coarse_stopped", False)
                 or getattr(result, "_iter_capped", False)
                 or ((not allow_handoff) and getattr(result, "_curv_stall_exited", False))
+                or ((not skip_alm) and getattr(result, "_alm_skipped", False))
             )
             if not need_refine:
                 return False
@@ -10717,7 +10719,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
                 _shared_aat_plan=shared_aat_plan,
-                _skip_terminal_alm=True,
+                _skip_terminal_alm=bool(skip_alm),
                 _max_iter_cap=iter_cap,
                 _allow_curvature_stall_handoff=allow_handoff,
                 _allow_bdr_coarse_stop=(not is_final_exact),
@@ -11606,6 +11608,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         )
                     ])
                     if not candidates:
+                        if getattr(result, "_alm_skipped", False) and last_hyb_exact_checked_len != len(removed):
+                            last_hyb_exact_checked_len = len(removed)
+                            _ensure_exact_result(iter_cap=None, allow_handoff=True, skip_alm=False)
+                            bad_items = []
+                            continue
                         if result.converged:
                             if removed:
                                 break
@@ -11666,13 +11673,23 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 candidates = [it for it in candidates if _pass_hyb_ext(it)]
                 if not candidates:
                     if (
-                        (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
+                        (
+                            getattr(result, "_coarse_stopped", False)
+                            or getattr(result, "_iter_capped", False)
+                            or getattr(result, "_alm_skipped", False)
+                        )
                         and last_hyb_exact_checked_len != len(removed)
                     ):
                         last_hyb_exact_checked_len = len(removed)
+                        need_alm_hyb = bool(getattr(result, "_alm_skipped", False))
                         _ensure_exact_result(
-                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
+                            iter_cap=(
+                                None
+                                if need_alm_hyb
+                                else rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter))
+                            ),
                             allow_handoff=True,
+                            skip_alm=(not need_alm_hyb),
                         )
                         bad_items = []
                         continue
@@ -11755,10 +11772,15 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 return out_scr["early_done"]
             accepted_removal = False
             early_clean_done = False
+            hyb_dec_factor = (
+                cur_factor
+                if cur_factor is not None
+                else extract_electric_bdr_factor(self, result, key_by_H=True, allow_superlu=True)
+            )
             if (
                 full_normalized_valid
                 and len(candidates) >= 2
-                and cur_factor is not None
+                and hyb_dec_factor is not None
                 and result.H is not None
                 and int(result.H.shape[0]) == n_base
             ):
@@ -11776,7 +11798,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         masked_weights,
                         hyb_in_rows,
                         hyb_in_norms,
-                        cur_factor,
+                        hyb_dec_factor,
                         threshold,
                         is_pseudo=base_is_pseudo,
                         row_thresholds=cur_row_thr,

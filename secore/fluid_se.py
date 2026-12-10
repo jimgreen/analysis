@@ -8129,6 +8129,15 @@ class FluidStateEstimator:
             res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
             res.H = self.jacobian_sparse(x_p)
             res.gain = (res.H.T @ (diags(w_cur) @ res.H)).tocsr() if self.state_count <= 5000 else None
+            # 原地更新 res.x / residual / H 后主动失效绑定旧 id(res) 的阈值与割线缓存，防止下游命中投影前脏缓存
+            self._last_fluid_per_row_thr = None
+            self._last_fluid_group_ids = None
+            _sec_f = getattr(self, "_last_bdr_secant_H", None)
+            if isinstance(_sec_f, tuple) and len(_sec_f) >= 1 and _sec_f[0] == id(res):
+                self._last_bdr_secant_H = None
+            _eq_f = getattr(self, "_last_bdr_equil_factor", None)
+            if isinstance(_eq_f, tuple) and len(_eq_f) >= 1 and _eq_f[0] == id(res):
+                self._last_bdr_equil_factor = None
             if (not res.converged) and int(self.max_iter) >= 5 and res.H is not None:
                 H_chk_p = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
                 sc_arr = np.asarray(state_scales, dtype=np.float64)

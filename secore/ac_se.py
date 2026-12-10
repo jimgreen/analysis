@@ -13921,6 +13921,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 getattr(result, "_coarse_stopped", False)
                 or getattr(result, "_iter_capped", False)
                 or ((not allow_handoff) and getattr(result, "_curv_stall_exited", False))
+                or ((not skip_alm) and getattr(result, "_alm_skipped", False))
             )
             if not need_refine:
                 return False
@@ -14974,6 +14975,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         and not (0 <= int(getattr(item, "row_pos", -1)) < n_base and bool(base_is_pseudo[int(item.row_pos)]))
                     ])
                     if not candidates:
+                        if getattr(result, "_alm_skipped", False) and last_ext_exact_checked_len != len(removed):
+                            last_ext_exact_checked_len = len(removed)
+                            _ensure_exact_result(
+                                iter_cap=None,
+                                allow_handoff=True,
+                                skip_alm=False,
+                            )
+                            bad_items = []
+                            continue
                         if result.converged:
                             if removed:
                                 # 已有被删测点时交由循环外统一执行终解后验重纳入与终端投影，不得提前绕过
@@ -15035,14 +15045,23 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 candidates = [it for it in candidates if _pass_ac_ext(it)]
                 if not candidates:
                     if (
-                        (getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False))
+                        (
+                            getattr(result, "_coarse_stopped", False)
+                            or getattr(result, "_iter_capped", False)
+                            or getattr(result, "_alm_skipped", False)
+                        )
                         and last_ext_exact_checked_len != len(removed)
                     ):
                         last_ext_exact_checked_len = len(removed)
+                        need_alm_exit = bool(getattr(result, "_alm_skipped", False))
                         _ensure_exact_result(
-                            iter_cap=rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter)),
+                            iter_cap=(
+                                None
+                                if need_alm_exit
+                                else rm_profile.resolve_iter_cap(rm_profile.bdr_rescue_iter_cap, int(self.max_iter))
+                            ),
                             allow_handoff=True,
-                            skip_alm=True,
+                            skip_alm=(not need_alm_exit),
                         )
                         bad_items = []
                         continue
@@ -15127,10 +15146,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
             accepted_removal = False
             early_clean_done = False
+            ac_dec_factor = cur_factor if cur_factor is not None else extract_electric_bdr_factor(self, result, allow_superlu=True)
             if (
                 full_normalized_valid
                 and len(candidates) >= 2
-                and cur_factor is not None
+                and ac_dec_factor is not None
                 and result.H is not None
                 and int(result.H.shape[0]) == n_base
             ):
@@ -15148,7 +15168,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         masked_weights,
                         ac_in_rows,
                         ac_in_norms,
-                        cur_factor,
+                        ac_dec_factor,
                         threshold,
                         is_pseudo=base_is_pseudo,
                         row_thresholds=cur_row_thr,

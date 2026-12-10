@@ -145,6 +145,7 @@ try:
         factor_jacobian as _factor_jacobian,
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
+        run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
 except ImportError:  # pragma: no cover - direct script import path
     from solver_common import (
@@ -154,6 +155,7 @@ except ImportError:  # pragma: no cover - direct script import path
         factor_jacobian as _factor_jacobian,
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
+        run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
 
 
@@ -2448,7 +2450,78 @@ class DCPowerFlowCalc:
         return self._run_newton_raphson()
 
     def _run_newton_raphson(self) -> int:
-        """执行牛顿-拉夫逊迭代求解。"""
+        """执行牛顿-拉夫逊迭代求解（常规裸牛顿失败时自动启用稀疏 LM 信赖域回退）。"""
+        x_start = self.x.copy()
+        rc = self._run_newton_raphson_core()
+        if rc == 0:
+            return 0
+        initial_diverged = (
+            self.iterations <= 1
+            and np.isfinite(self.normF)
+            and self.normF > float(self.params.divergence_threshold)
+        )
+        if int(self.max_iter) >= 3 and (not initial_diverged) and self.total_vars > 0 and self.total_vars == self.total_eq:
+            saved_x = self.x.copy()
+            saved_iter = self.iterations
+            saved_norm = self.normF
+            saved_reason = self.failure_reason
+
+            def _eval_res(cand_x: np.ndarray) -> np.ndarray:
+                terms_lm = self._eval_newton_terms(self.G, cand_x)
+                return self._get_f_from_terms(cand_x, terms_lm)
+
+            def _eval_jac(cand_x: np.ndarray):
+                terms_lm = self._eval_newton_terms(self.G, cand_x)
+                return self._get_jacobi_from_terms(
+                    self.G,
+                    cand_x,
+                    terms_lm,
+                    matrix_format="csc",
+                    build_matrix=True,
+                )
+
+            v_idx = np.asarray(self.unknown_nodes, dtype=np.int64) if hasattr(self, "unknown_nodes") else np.arange(self.N, dtype=np.int64)
+            lm_starts = [x_start]
+            x_flat = x_start.copy()
+            if v_idx.size:
+                x_flat[v_idx] = 1.0
+            if self.N < self.total_vars:
+                x_flat[self.N:] = 0.0
+            if float(np.linalg.norm(x_start - x_flat, np.inf)) > 0.15:
+                lm_starts.append(x_flat)
+            for lm_x0 in lm_starts:
+                lm_ok, lm_x, _lm_F, lm_norm, lm_iters = _run_sparse_lm_fallback(
+                    lm_x0,
+                    _eval_res,
+                    _eval_jac,
+                    tol=float(self.tol),
+                    max_iter=max(int(self.max_iter) * 2, 60),
+                    voltage_indices=v_idx,
+                    min_voltage=float(self.min_voltage),
+                    verbose=bool(self.verbose),
+                    tag="dc_lf",
+                )
+                if lm_ok:
+                    self.converged = True
+                    self.x = lm_x
+                    self.normF = float(lm_norm)
+                    self.iterations = int(saved_iter + lm_iters)
+                    self.failure_reason = ""
+                    self._write_back()
+                    return 0
+                if np.isfinite(lm_norm) and (not np.isfinite(saved_norm) or lm_norm < saved_norm):
+                    saved_x = lm_x
+                    saved_norm = float(lm_norm)
+                    saved_iter = int(saved_iter + lm_iters)
+            self.x = saved_x
+            self.iterations = saved_iter
+            self.normF = saved_norm
+            self.failure_reason = saved_reason
+            self._write_back()
+        return rc
+
+    def _run_newton_raphson_core(self) -> int:
+        """执行单轮牛顿-拉夫逊迭代求解。"""
         self.converged = False
         self.iterations = 0
         self.failure_reason = ""

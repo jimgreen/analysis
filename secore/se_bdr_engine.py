@@ -2113,8 +2113,9 @@ def extract_electric_bdr_factor(
     res_obj: Optional[EstimateResult],
     *,
     key_by_H: bool = False,
+    allow_superlu: bool = False,
 ) -> Any:
-    """从电侧估计器实例提取与指定 EstimateResult（或 key_by_H=True 时的 result.H）严格绑定的 CHOLMOD 或非 SuperLU 线性因子。"""
+    """从电侧估计器实例提取与指定 EstimateResult（或 key_by_H=True 时的 result.H）严格绑定的精确线性因子。"""
     if res_obj is None:
         return None
     fp = getattr(estimator, "_last_estimate_cholmod_factor", None)
@@ -2129,7 +2130,7 @@ def extract_electric_bdr_factor(
         and len(lp) == 2
         and lp[0] == id(res_obj)
         and lp[1] is not None
-        and not getattr(lp[1], "is_superlu_factor", False)
+        and (allow_superlu or not getattr(lp[1], "is_superlu_factor", False))
     ):
         return lp[1]
     return None

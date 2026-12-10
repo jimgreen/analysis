@@ -6134,6 +6134,14 @@ class MultiEnergyEstimatorMixin:
                     refreshed_me_fac = None
             self._last_estimate_cholmod_factor = (obj_id_key(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
             self._last_estimate_linear_factor = (obj_id_key(res), refreshed_me_fac) if refreshed_me_fac is not None else None
+            # 原地更新 res.x / residual / H 后必须失效绑定旧 id(res) 的阈值与杠杆缓存，防止下游命中投影前脏缓存
+            for _cache_attr in ("_last_adaptive_bad_threshold", "_last_adaptive_bad_groups", "_last_leverage_cache"):
+                _c_val = getattr(self, _cache_attr, None)
+                if isinstance(_c_val, tuple) and len(_c_val) >= 1 and _c_val[0] == id(res):
+                    setattr(self, _cache_attr, None)
+            _sec_c = getattr(self, "_last_me_bdr_secant_cache", None)
+            if isinstance(_sec_c, tuple) and len(_sec_c) >= 1 and _sec_c[0] == id(res):
+                self._last_me_bdr_secant_cache = None
             self._last_factor_snapshot = (
                 make_factor_snapshot(
                     res.H,

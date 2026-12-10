@@ -7893,6 +7893,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 getattr(result, "_iter_capped", False)
                 or getattr(result, "_coarse_stopped", False)
                 or getattr(result, "_curv_stall_exited", False)
+                or ((not skip_alm) and getattr(result, "_alm_skipped", False))
             ):
                 return False
             refined = self.estimate(
@@ -8528,6 +8529,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         and not (0 <= int(getattr(item, "row_pos", -1)) < n_base and bool(base_is_pseudo[int(item.row_pos)]))
                     ])
                     if not candidates:
+                        if getattr(result, "_alm_skipped", False) and last_dc_exact_checked_len != len(removed):
+                            last_dc_exact_checked_len = len(removed)
+                            _ensure_dc_exact_result(iter_cap=None, skip_alm=False)
+                            bad_items = []
+                            continue
                         if result.converged:
                             if removed:
                                 break
@@ -8564,18 +8570,40 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 )
                 if severe_burst_only_dc:
                     cur_dc_ext_floor = max(cur_dc_ext_floor, 10.0, 2.5 * float(threshold))
-                candidates = [
-                    it
-                    for it in candidates
-                    if float(it.normalized_residual) >= cur_dc_ext_floor
-                ]
+
+                def _pass_dc_ext(it_d: BadDataItem) -> bool:
+                    rn_d = float(it_d.normalized_residual)
+                    rp_d = int(getattr(it_d, "row_pos", -1))
+                    rt_d = (
+                        float(cur_row_thr[rp_d])
+                        if (cur_row_thr is not None and 0 <= rp_d < cur_row_thr.size)
+                        else float(threshold)
+                    )
+                    eff_rn_d = rn_d * (float(threshold) / rt_d) if rt_d > float(threshold) else rn_d
+                    floor_d_use = min(cur_dc_ext_floor, ext_norm_floor) if rt_d > float(threshold) else cur_dc_ext_floor
+                    if eff_rn_d >= floor_d_use:
+                        return True
+                    return bool(
+                        (not severe_burst_only_dc)
+                        and base_elec_groups is not None
+                        and 0 <= rp_d < base_elec_groups.size
+                        and int(base_elec_groups[rp_d]) in (11, 13)
+                        and (rn_d / max(rt_d, float(threshold), 1.0e-12)) >= 1.15
+                    )
+
+                candidates = [it for it in candidates if _pass_dc_ext(it)]
                 if not candidates:
                     if (
-                        (getattr(result, "_iter_capped", False) or getattr(result, "_coarse_stopped", False))
+                        (
+                            getattr(result, "_iter_capped", False)
+                            or getattr(result, "_coarse_stopped", False)
+                            or getattr(result, "_alm_skipped", False)
+                        )
                         and last_dc_exact_checked_len != len(removed)
                     ):
                         last_dc_exact_checked_len = len(removed)
-                        _ensure_dc_exact_result(skip_alm=True)
+                        need_alm_dc = bool(getattr(result, "_alm_skipped", False))
+                        _ensure_dc_exact_result(skip_alm=(not need_alm_dc))
                         bad_items = []
                         continue
                     if not full_normalized_valid:
@@ -8650,10 +8678,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
             accepted_removal = False
             early_clean_done = False
+            dc_dec_factor = cur_factor if cur_factor is not None else extract_electric_bdr_factor(self, result, allow_superlu=True)
             if (
                 full_normalized_valid
                 and len(candidates) >= 2
-                and cur_factor is not None
+                and dc_dec_factor is not None
                 and result.H is not None
                 and int(result.H.shape[0]) == n_base
             ):
@@ -8671,7 +8700,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         masked_weights,
                         dc_in_rows,
                         dc_in_norms,
-                        cur_factor,
+                        dc_dec_factor,
                         threshold,
                         is_pseudo=base_is_pseudo,
                         row_thresholds=cur_row_thr,

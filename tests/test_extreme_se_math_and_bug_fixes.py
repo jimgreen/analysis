@@ -29,7 +29,12 @@ from algorithm_parameters import PowerFlowParameters, StateEstimationParameters
 from lfcore.dc_lf import DCPowerFlowCalc
 from model.dc_array_model import build_dc_ppc_from_e_file
 from secore.dc_se import DCStateEstimator
-from secore.se_math import compute_adaptive_bad_threshold, robust_half_normal_scale
+from secore.se_math import (
+    NormalEquationSolver,
+    apply_falsifiable_scale_memory,
+    compute_adaptive_bad_threshold,
+    robust_half_normal_scale,
+)
 
 
 def _make_se_params() -> StateEstimationParameters:
@@ -353,3 +358,298 @@ def test_fluid_and_multi_energy_exact_alm_recheck_before_bdr_exit(tmp_path: Path
     assert suppressed_first["done"] is True
     assert exact_alm_calls["count"] >= 1
     assert bad_idx in {int(it.measurement.idx) for it in (est.removed_bad_data or ())}
+
+
+def test_jacobian_induced_hetero_rejects_flat_top_tier_single_outliers() -> None:
+    """顶尖高灵敏度支路（nu 最大 Top-1/3）实测残差趋近于零时，即使中段混入强单点粗差，
+    _calibrate_jacobian_induced_hetero 也必须证伪状态微扰异方差假设；
+    而真实状态微扰诱导异方差（残差随 sqrt(w)*nu 单调放大且顶尖层显著超标）须继续正常包络。"""
+    rng = np.random.default_rng(20261213)
+    n = 64
+    w = np.full(n, 250.0, dtype=np.float64)
+    g = np.full(n, 32, dtype=np.int64)
+    # 复现 s0712_heat_S03：nu 跨度大（中位 ~165，顶尖 ~4317），但顶尖 8 条高灵敏管道残差仅 0.02~0.55
+    nu = np.concatenate([
+        rng.uniform(40.0, 260.0, size=48),
+        rng.uniform(300.0, 950.0, size=10),
+        np.array([960.0, 970.0, 1170.0, 1180.0, 4310.0, 4320.0]),
+    ])
+    norm = np.concatenate([
+        rng.uniform(0.05, 0.90, size=48),
+        np.array([4.6, 5.5, 6.2, 7.1, 8.0, 9.5, 11.2, 28.7, 32.1, 35.9]),
+        np.array([0.02, 0.22, 0.03, 0.05, 0.54, 0.07]),
+    ])
+    mem_false: dict = {}
+    eff, thr = compute_adaptive_bad_threshold(
+        3.5, n, normalized=norm, weights=w, group_ids=g,
+        jacobian_row_norms=nu, bucket_scale_memory=mem_false, update_scale_memory=True, min_bucket_size=8,
+    )
+    assert -40032 not in mem_false
+    row_thr_bad = float(thr[57]) if thr is not None else eff
+    assert row_thr_bad < 10.0 and 35.9 > row_thr_bad
+
+    # 对照正例：真实状态微扰 sigma_x = 0.002，残差随 sqrt(w)*nu 严格单调放大
+    norm_true = np.abs(rng.normal(0.0, np.sqrt(1.0 + (0.002 * np.sqrt(w) * nu) ** 2)))
+    mem_true: dict = {}
+    eff_t, thr_t = compute_adaptive_bad_threshold(
+        3.5, n, normalized=norm_true, weights=w, group_ids=g,
+        jacobian_row_norms=nu, bucket_scale_memory=mem_true, update_scale_memory=True, min_bucket_size=8,
+    )
+    assert -40032 in mem_true and mem_true[-40032] > 0.0
+    assert thr_t is not None and float(thr_t[-1]) > 10.0 * eff_t
+
+
+def test_dense_normal_equation_solver_reuses_cholesky_factor() -> None:
+    """验证 NormalEquationSolver 在无阻尼未缩放求解中小稀疏矩阵（n<=192）与稠密矩阵时，
+    直接暴露可复用的稠密 Cholesky 因子（is_superlu_factor=False，支持 solve_L_unpermuted），
+    且阻尼求解（damping>0）时严格不暴露脏因子。"""
+    from scipy import sparse
+
+    rng = np.random.default_rng(20261214)
+    n = 32
+    A = rng.normal(size=(n, n))
+    G_dense = A.T @ A + np.eye(n) * 2.0
+    rhs = rng.normal(size=n)
+
+    # 1) 稀疏输入 (n <= 192 走稠密路径)
+    solver_sp = NormalEquationSolver()
+    dx_sp, _ = solver_sp.solve(sparse.csc_matrix(G_dense), rhs, return_factor_diag=True, damping=0.0)
+    fac_sp = solver_sp.last_linear_factor
+    assert fac_sp is not None
+    assert getattr(fac_sp, "is_superlu_factor", False) is False
+    assert getattr(fac_sp, "is_dense_cholesky_factor", False) is True
+    assert np.allclose(fac_sp(rhs), dx_sp, rtol=1e-11, atol=1e-12)
+    # 验证半边三角回代 Y = L^{-1} B 满足 Y^T Y = B^T G^{-1} B
+    B = rng.normal(size=(n, 4))
+    Y = fac_sp.solve_L_unpermuted(B)
+    assert np.allclose(Y.T @ Y, B.T @ np.linalg.solve(G_dense, B), rtol=1e-11, atol=1e-12)
+
+    # 2) 稠密输入
+    solver_dn = NormalEquationSolver()
+    dx_dn, _ = solver_dn.solve(G_dense, rhs, return_factor_diag=True, damping=0.0)
+    fac_dn = solver_dn.last_linear_factor
+    assert fac_dn is not None and np.allclose(fac_dn(rhs), dx_dn, rtol=1e-11, atol=1e-12)
+
+    # 3) 阻尼求解严格不暴露因子
+    solver_dn.solve(G_dense, rhs, return_factor_diag=False, damping=1.0e-3)
+    assert solver_dn.last_linear_factor is None
+
+
+def test_falsifiable_scale_memory_releases_on_collapse_and_locks_on_peeling() -> None:
+    """验证统一算子 apply_falsifiable_scale_memory 对所有记忆键（如全局 -99999、稀疏桶、AC 跨通道）
+    在删坏坍塌时释放旧污染记忆、在真高噪声剥洋葱时保持锁定。"""
+    mem_peel: dict = {}
+    v1 = apply_falsifiable_scale_memory(mem_peel, -99999, 4.0, 100, update_scale_memory=True, min_store_gate=1.35, require_cur_le=1.05)
+    assert v1 == 4.0 and mem_peel[-99999] == 4.0
+    # 剥洋葱 5%：实测略降至 3.5 -> 保持 0.92 * 4.0 = 3.68 锁定
+    v2 = apply_falsifiable_scale_memory(mem_peel, -99999, 3.5, 95, update_scale_memory=True, min_store_gate=1.35, require_cur_le=1.05)
+    assert v2 >= 3.68 - 1e-9
+
+    # 粗差淹没污染坍塌：删掉 4 条后实测骤降至 0.45（远低于截尾理论下界）-> 立即释放记忆
+    v3 = apply_falsifiable_scale_memory(mem_peel, -99999, 0.45, 91, update_scale_memory=True, min_store_gate=1.35, require_cur_le=1.05)
+    assert v3 == 0.45
+    assert -99999 not in mem_peel
+
+
+def test_ac_lf_sparse_lm_fallback_converges_on_phase_shifter_zero_branch_chain(tmp_path: Path) -> None:
+    """验证大型环链 AC 网络在同时含大移相非标变比变压器、极小阻抗与零阻抗支路导致裸牛顿电压穿零发散时，
+    ACPowerFlowCalc 通过稀疏行均衡 LM 信赖域回退精确收敛至双精度高电压解。"""
+    from algorithm_parameters import PowerFlowParameters
+    from lfcore.ac_lf import ACPowerFlowCalc
+    from model.ac_array_model import build_ac_ppc_from_e_file
+
+    n_bus = 60
+    lines = [
+        "<Model>",
+        "@ p_base u_unit p_unit i_unit",
+        "# 100.0 kV MW kA",
+        "</Model>",
+        "<ACNode>",
+        "@ idx name vbase voltage angle isl run_stat",
+    ]
+    for i in range(1, n_bus + 1):
+        lines.append(f"# {i} b_{i} 110.0 110.0 0.0 1 1")
+    lines.append("</ACNode>")
+
+    br_lines = ["<ACBranch>", "@ idx name i_node j_node r x b run_stat"]
+    tx_lines = [
+        "<ACTransformer>",
+        "@ idx name i_node j_node r x gt bt tap shift run_stat",
+    ]
+    zb_lines = ["<ACZeroBranch>", "@ idx name i_node j_node run_stat"]
+    b_idx = t_idx = z_idx = 1
+    edges = [(i, i + 1) for i in range(1, n_bus)] + [(n_bus, 1), (10, 35), (20, 50)]
+    for k, (u, v) in enumerate(edges):
+        if k % 11 == 3:
+            zb_lines.append(f"# {z_idx} zb_{z_idx} {u} {v} 1")
+            z_idx += 1
+        elif k % 7 == 2:
+            tap = 1.09 if (t_idx % 2 == 0) else 0.91
+            shift = 13.5 if (t_idx % 2 == 0) else -13.5
+            tx_lines.append(f"# {t_idx} tx_{t_idx} {u} {v} 0.004 0.032 0.0 0.0 {tap:.4f} {shift:.2f} 1")
+            t_idx += 1
+        else:
+            r_val = 6.0e-5 if (k % 9 == 1) else 0.006
+            x_val = 1.2e-4 if (k % 9 == 1) else 0.025
+            br_lines.append(f"# {b_idx} br_{b_idx} {u} {v} {r_val:.6f} {x_val:.6f} 0.008 1")
+            b_idx += 1
+    lines.extend(br_lines + ["</ACBranch>"])
+    lines.extend(tx_lines + ["</ACTransformer>"])
+    lines.extend(zb_lines + ["</ACZeroBranch>"])
+
+    lines.extend([
+        "<ACGenerator>",
+        "@ idx name node control_type p_set q_set v_set alpha run_stat",
+        "# 1 g_1 1 SLACK 0.0 0.0 112.2 0.0 1",
+        "# 2 g_2 25 PV 35.0 0.0 111.1 0.0 1",
+        "# 3 g_3 45 PV 30.0 0.0 110.5 0.0 1",
+        "</ACGenerator>",
+        "<ACLoad>",
+        "@ idx name node pbase pv0 pv1 pv2 qbase qv0 qv1 qv2 run_stat",
+    ])
+    ld_idx = 1
+    for i in range(2, n_bus + 1):
+        if i in (25, 45):
+            continue
+        lines.append(f"# {ld_idx} ld_{ld_idx} {i} 1.6 1.0 0.0 0.0 0.6 1.0 0.0 0.0 1")
+        ld_idx += 1
+    lines.append("</ACLoad>\n")
+
+    e_path = tmp_path / "ac_lm_chain.e"
+    e_path.write_text("\n".join(lines), encoding="utf-8")
+    ppc = build_ac_ppc_from_e_file(e_path)
+    params = PowerFlowParameters(tol=1e-9, max_iter=30, min_voltage=1e-6, divergence_threshold=1e6)
+    calc = ACPowerFlowCalc(ppc, parameters=params, keep_node_objects=False, verbose=False)
+    calc.prepare()
+    # 即使故意从严重偏离解域的初值出发使裸牛顿发散，LM 信赖域回退仍须稳定收敛至高电压解
+    calc.x[: calc.n_theta] = 0.75 * np.sin(np.arange(calc.n_theta))
+    calc.x[calc.n_theta : calc.n_theta + calc.n_V] = 0.45
+    rc = calc.run(result_mode="array")
+    assert rc == 0 and calc.converged
+    assert calc.normF < 1e-9
+    v_pu = np.asarray(calc.result["bus"][:, 2], dtype=np.float64)
+    assert float(np.min(v_pu)) > 0.75
+
+
+def test_dc_and_hybrid_lf_sparse_lm_fallback_converges_from_adverse_init(tmp_path: Path) -> None:
+    """验证 DCPowerFlowCalc 与 HybridPowerFlowCalc 在不良低电压初值触发裸牛顿穿零发散时，
+    经稀疏 LM 信赖域回退均精确收敛至物理正电压解。"""
+    from algorithm_parameters import PowerFlowParameters
+    from lfcore.dc_lf import DCPowerFlowCalc
+    from lfcore.hybrid_lf import HybridPowerFlowCalc
+    from model.dc_array_model import build_dc_ppc_from_e_file
+    from model.hybrid_array_model import build_hybrid_ppc_from_e_file
+
+    params = PowerFlowParameters(tol=1e-9, max_iter=25, min_voltage=1e-6, divergence_threshold=1e6)
+
+    # 1) 纯 DC 重载恒功率负荷 + 零阻抗支路，从极低电压初值出发
+    dc_txt = """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+<DCNode>
+@ idx name vbase voltage isl run_stat
+# 1 d1 10.0 10.0 1 1
+# 2 d2 10.0 10.0 1 1
+# 3 d3 10.0 10.0 1 1
+# 4 d4 10.0 10.0 1 1
+# 5 d5 10.0 10.0 1 1
+</DCNode>
+<DCBranch>
+@ idx name i_node j_node r run_stat
+# 1 db1 1 2 0.015 1
+# 2 db2 2 3 0.018 1
+# 3 db3 4 5 0.012 1
+# 4 db4 1 5 0.020 1
+</DCBranch>
+<DCZeroBranch>
+@ idx name i_node j_node run_stat
+# 1 dz1 3 4 1
+</DCZeroBranch>
+<DCGenerator>
+@ idx name node control_type p_set v_set i_set run_stat
+# 1 dg1 1 V 0.0 10.2 0.0 1
+</DCGenerator>
+<DCLoad>
+@ idx name node pbase pv0 pv1 pv2 run_stat
+# 1 dl1 2 18.0 1.0 0.0 0.0 1
+# 2 dl2 3 20.0 1.0 0.0 0.0 1
+# 3 dl3 5 16.0 1.0 0.0 0.0 1
+</DCLoad>
+"""
+    dc_path = tmp_path / "dc_lm_adverse.e"
+    dc_path.write_text(dc_txt, encoding="utf-8")
+    dc_ppc = build_dc_ppc_from_e_file(dc_path)
+    dc_calc = DCPowerFlowCalc(dc_ppc, parameters=params, keep_node_objects=False, verbose=False)
+    dc_calc.prepare()
+    # 故意设置近电压崩溃初值触发常规裸牛顿发散
+    dc_calc.x[dc_calc.unknown_nodes] = 0.22
+    rc_dc = dc_calc.run(result_mode="array")
+    assert rc_dc == 0 and dc_calc.converged
+    assert dc_calc.normF < 1e-9
+    assert float(np.min(dc_calc.result["bus"][:, 2])) > 0.80
+
+    # 2) 纯交直流混联（not self.fluid_calcs 分支）从不良低电压与大相角初值出发
+    hyb_txt = """<Model>
+@ p_base u_unit p_unit i_unit
+# 100.0 kV MW kA
+</Model>
+<ACNode>
+@ idx name vbase voltage angle isl run_stat
+# 1 a1 110.0 110.0 0.0 1 1
+# 2 a2 110.0 110.0 0.0 1 1
+# 3 a3 110.0 110.0 0.0 1 1
+</ACNode>
+<ACBranch>
+@ idx name i_node j_node r x b run_stat
+# 1 ab1 1 2 0.008 0.035 0.004 1
+</ACBranch>
+<ACTransformer>
+@ idx name i_node j_node r x gt bt tap shift run_stat
+# 1 at1 2 3 0.005 0.030 0.0 0.0 1.08 14.0 1
+</ACTransformer>
+<ACGenerator>
+@ idx name node control_type p_set q_set v_set alpha run_stat
+# 1 ag1 1 SLACK 0.0 0.0 111.0 0.0 1
+</ACGenerator>
+<ACLoad>
+@ idx name node pbase pv0 pv1 pv2 qbase qv0 qv1 qv2 run_stat
+# 1 al1 2 25.0 1.0 0.0 0.0 8.0 1.0 0.0 0.0 1
+# 2 al2 3 22.0 1.0 0.0 0.0 7.0 1.0 0.0 0.0 1
+</ACLoad>
+<DCNode>
+@ idx name vbase voltage isl run_stat
+# 101 d1 10.0 10.0 1 1
+# 102 d2 10.0 10.0 1 1
+</DCNode>
+<DCBranch>
+@ idx name i_node j_node r run_stat
+# 1 db1 101 102 0.02 1
+</DCBranch>
+<DCGenerator>
+@ idx name node control_type p_set v_set i_set run_stat
+# 1 dg1 101 V 0.0 10.1 0.0 1
+</DCGenerator>
+<DCLoad>
+@ idx name node pbase pv0 pv1 pv2 run_stat
+# 1 dl1 102 12.0 1.0 0.0 0.0 1
+</DCLoad>
+<DCACConverter>
+@ idx name ac_node dc_node r1 r2 ac_control_type dc_control_type p_ac_set p_dc_set q_ac_set v_ac_set v_dc_set run_stat
+# 1 conv1 3 101 0.005 0.005 PQ NONE 10.0 0.0 2.0 0.0 0.0 1
+</DCACConverter>
+"""
+    hyb_path = tmp_path / "hyb_lm_adverse.e"
+    hyb_path.write_text(hyb_txt, encoding="utf-8")
+    hnet, _ = build_hybrid_ppc_from_e_file(str(hyb_path))
+    hcalc = HybridPowerFlowCalc(hnet, parameters=params, keep_node_objects=False, verbose=False)
+    hcalc.prepare()
+    # 施加严重低电压与大相角初值触发裸牛顿发散，检验 LM 回退恢复收敛
+    hcalc.x[: hcalc.ac_calc.n_theta] = 1.2
+    hcalc.x[hcalc.ac_calc.n_theta : hcalc.ac_calc.n_theta + hcalc.ac_calc.n_V] = 0.28
+    hcalc.x[hcalc.ac_size + hcalc.dc_calc.unknown_nodes] = 0.25
+    rc_h = hcalc.run(result_mode="array")
+    assert rc_h == 0 and hcalc.converged
+    assert hcalc.normF < 1e-9
+    assert float(np.min(hcalc.ac_calc.result["bus"][:, 2])) > 0.75
+    assert float(np.min(hcalc.dc_calc.result["bus"][:, 2])) > 0.75

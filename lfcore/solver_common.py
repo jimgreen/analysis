@@ -1,6 +1,7 @@
 import importlib
 
 import numpy as np
+from scipy.sparse import diags
 from scipy.sparse.linalg import splu, spsolve
 
 
@@ -239,3 +240,241 @@ class AdaptiveNewtonFactor:
         self._last_was_reuse = False
         self._x_before_reuse = None
         self._norm_before_reuse = np.inf
+
+
+def run_sparse_lm_fallback(
+    x0: np.ndarray,
+    eval_residual,
+    eval_jacobian,
+    *,
+    tol: float,
+    max_iter: int = 80,
+    voltage_indices=None,
+    angle_indices=None,
+    min_voltage: float = 0.05,
+    max_angle_step: float = 1.0,
+    candidate_projector=None,
+    is_converged_fn=None,
+    verbose: bool = False,
+    tag: str = "lf",
+):
+    """通用稀疏行均衡 Levenberg-Marquardt 信赖域 + 末期牛顿精修回退求解器。
+
+    数学原理：
+    1. 对非线性方程组 F(x) = 0 施加行二范数均衡 D_r，消除大移相器/极小阻抗/零阻抗拉格朗日乘子
+       及多能跨量纲方程间的尺度失配：J_s = D_r J, F_s = D_r F；
+    2. 求解 Marquardt 自适应对角缩放信赖域正规方程 (J_s^T J_s + lam * D) dx = -J_s^T F_s，
+       在高曲率窄谷内平滑插值于缩放最速下降与高斯-牛顿方向之间；
+    3. 对电压幅值变量施加 fraction-to-the-boundary 正界护栏，严防一步穿零落入非物理负电压分支；
+    4. 当进入局部吸引域（||F||_inf 足够小或连续接受步且 lam 极小）时切入纯牛顿二次精修步，
+       绕开 J^T J 条件数平方的末期舍入误差，直达 ||F||_inf < tol。
+
+    Returns:
+        (converged, x, F, norm_f, iterations)
+    """
+    x = np.asarray(x0, dtype=np.float64).copy()
+    if candidate_projector is not None:
+        x = np.asarray(candidate_projector(x), dtype=np.float64).copy()
+
+    n = int(x.size)
+    if n == 0:
+        f_empty = np.zeros(0, dtype=np.float64)
+        return True, x, f_empty, 0.0, 0
+
+    v_idx = (
+        np.asarray(voltage_indices, dtype=np.int64).ravel()
+        if voltage_indices is not None
+        else np.empty(0, dtype=np.int64)
+    )
+    a_idx = (
+        np.asarray(angle_indices, dtype=np.int64).ravel()
+        if angle_indices is not None
+        else np.empty(0, dtype=np.int64)
+    )
+    v_floor = max(float(min_voltage), 0.05)
+
+    def _check_conv(f_vec: np.ndarray, nf: float) -> bool:
+        if not np.isfinite(nf):
+            return False
+        if is_converged_fn is not None:
+            return bool(is_converged_fn(f_vec))
+        return nf < tol
+
+    def _safe_eval_f(cand: np.ndarray) -> np.ndarray:
+        return np.asarray(eval_residual(cand), dtype=np.float64).copy()
+
+    def _clip_step_to_domain(x_cur: np.ndarray, dx: np.ndarray) -> float:
+        scale = 1.0
+        if v_idx.size:
+            v_cur = x_cur[v_idx]
+            dv = dx[v_idx]
+            viol = (v_cur + dv) < v_floor
+            if np.any(viol):
+                dec = viol & (dv < 0.0)
+                if np.any(dec):
+                    # 仅保留至可行边界距离的 80%，避免贴边奇异
+                    margin = np.maximum(v_cur[dec] - v_floor, 0.0)
+                    cand_s = 0.8 * float(np.min(margin / (-dv[dec])))
+                    if cand_s > 0.0:
+                        scale = min(scale, cand_s)
+                    else:
+                        scale = min(scale, 0.1)
+        if a_idx.size and max_angle_step > 0.0:
+            max_da = float(np.max(np.abs(dx[a_idx])))
+            if max_da > max_angle_step:
+                scale = min(scale, float(max_angle_step) / max_da)
+        return scale
+
+    def _solve_spd_or_lu(mat_csc, rhs: np.ndarray):
+        try:
+            lu = splu(mat_csc, permc_spec="MMD_AT_PLUS_A")
+            return np.asarray(lu.solve(rhs), dtype=np.float64)
+        except Exception:
+            return np.asarray(spsolve(mat_csc, rhs), dtype=np.float64)
+
+    F = _safe_eval_f(x)
+    norm_f = float(np.linalg.norm(F, np.inf)) if F.size else 0.0
+    if _check_conv(F, norm_f):
+        return True, x, F, norm_f, 0
+    if not np.all(np.isfinite(F)):
+        return False, x, F, norm_f, 0
+
+    best_x = x.copy()
+    best_F = F.copy()
+    best_norm = norm_f
+
+    lam = 1.0e-2
+    lam_min = 1.0e-12
+    lam_max = 1.0e12
+    stagnation_steps = 0
+    iters_done = 0
+
+    for it in range(1, int(max_iter) + 1):
+        iters_done = it
+        J = eval_jacobian(x)
+        if J is None:
+            break
+        J_csc = as_solver_csc(J)
+
+        # 1) 进入局部收敛邻域且阻尼已充分放松时，优先尝试 1 步精确纯牛顿二次精修，
+        #    避开正规方程条件数平方瓶颈，实现 1e-10~1e-12 级精确收敛。
+        if norm_f < max(5.0e-2, 1.0e4 * tol) and lam <= 1.0e-4:
+            try:
+                dx_nr = -np.asarray(spsolve(J_csc, F), dtype=np.float64)
+                if np.all(np.isfinite(dx_nr)):
+                    s_nr = _clip_step_to_domain(x, dx_nr)
+                    nr_accepted = False
+                    alpha = s_nr
+                    f2_cur = float(np.dot(F, F))
+                    for _ in range(5):
+                        x_try = x + alpha * dx_nr
+                        if candidate_projector is not None:
+                            x_try = np.asarray(candidate_projector(x_try), dtype=np.float64)
+                        if v_idx.size and float(np.min(x_try[v_idx])) < v_floor * 0.5:
+                            alpha *= 0.5
+                            continue
+                        F_try = _safe_eval_f(x_try)
+                        nf_try = float(np.linalg.norm(F_try, np.inf)) if F_try.size else 0.0
+                        if _check_conv(F_try, nf_try):
+                            if verbose:
+                                print(f"[{tag} LM-NR] 收敛于第 {it} 次迭代 (|F|={nf_try:.2e})")
+                            return True, x_try, F_try, nf_try, it
+                        f2_try = float(np.dot(F_try, F_try)) if np.all(np.isfinite(F_try)) else np.inf
+                        if np.isfinite(f2_try) and f2_try < 0.9 * f2_cur:
+                            x, F, norm_f = x_try, F_try, nf_try
+                            if nf_try < best_norm:
+                                best_x, best_F, best_norm = x.copy(), F.copy(), norm_f
+                            lam = max(lam * 0.25, lam_min)
+                            stagnation_steps = 0
+                            nr_accepted = True
+                            break
+                        alpha *= 0.5
+                    if nr_accepted:
+                        continue
+            except Exception:
+                pass
+
+        # 2) 行二范数均衡（消除不同物理方程与零阻抗乘子块间的量纲跨度）
+        row_sq = np.asarray(J_csc.power(2).sum(axis=1)).ravel()
+        r_inv = 1.0 / np.maximum(np.sqrt(np.maximum(row_sq, 0.0)), 1.0e-6)
+        # 在局部残差已经很小时逐步混合未缩放代价函数，确保压低真实残差范数
+        J_s = J_csc.copy()
+        if J_s.nnz > 0:
+            J_s.data *= r_inv[J_s.indices]
+        F_s = F * r_inv
+        cost_s = 0.5 * float(np.dot(F_s, F_s))
+        if not np.isfinite(cost_s):
+            break
+
+        JTJ = (J_s.T @ J_s).tocsc()
+        grad = np.asarray(J_s.T @ F_s, dtype=np.float64).ravel()
+        diag_scale = np.maximum(np.asarray(JTJ.diagonal(), dtype=np.float64), 1.0)
+
+        accepted = False
+        for _ in range(16):
+            A = (JTJ + diags(lam * diag_scale, format="csc")).tocsc()
+            try:
+                dx = -_solve_spd_or_lu(A, grad)
+            except Exception:
+                lam = min(lam * 10.0, lam_max)
+                if lam >= lam_max:
+                    break
+                continue
+            if not np.all(np.isfinite(dx)):
+                lam = min(lam * 10.0, lam_max)
+                if lam >= lam_max:
+                    break
+                continue
+
+            step_scale = _clip_step_to_domain(x, dx)
+            x_try = x + step_scale * dx
+            if candidate_projector is not None:
+                x_try = np.asarray(candidate_projector(x_try), dtype=np.float64)
+            if v_idx.size and float(np.min(x_try[v_idx])) < v_floor * 0.5:
+                lam = min(lam * 5.0, lam_max)
+                if lam >= lam_max:
+                    break
+                continue
+
+            F_try = _safe_eval_f(x_try)
+            if not np.all(np.isfinite(F_try)):
+                lam = min(lam * 5.0, lam_max)
+                if lam >= lam_max:
+                    break
+                continue
+
+            nf_try = float(np.linalg.norm(F_try, np.inf)) if F_try.size else 0.0
+            if _check_conv(F_try, nf_try):
+                if verbose:
+                    print(f"[{tag} LM] 收敛于第 {it} 次迭代 (|F|={nf_try:.2e})")
+                return True, x_try, F_try, nf_try, it
+
+            F_s_try = F_try * r_inv
+            cost_try = 0.5 * float(np.dot(F_s_try, F_s_try))
+            if np.isfinite(cost_try) and (cost_try < cost_s or nf_try < 0.95 * norm_f):
+                rel_drop = (cost_s - cost_try) / max(cost_s, 1.0e-30)
+                x, F, norm_f = x_try, F_try, nf_try
+                if nf_try < best_norm:
+                    best_x, best_F, best_norm = x.copy(), F.copy(), norm_f
+                # 当步长被可行域护栏严重截断（顶边撞墙）时增大 lam，迫使方向转向可行域内部，
+                # 防止在低电压边界附近反复微步空转。
+                if step_scale >= 0.8:
+                    lam = max(lam * 0.3, lam_min)
+                elif step_scale >= 0.25:
+                    lam = max(lam * 0.7, lam_min)
+                else:
+                    lam = min(max(lam * 2.0, 1.0e-3), lam_max)
+                stagnation_steps = 0 if rel_drop > 1.0e-4 else (stagnation_steps + 1)
+                accepted = True
+                if verbose:
+                    print(f"[{tag} LM] Iter {it}: |F| = {norm_f:.2e}, lam = {lam:.1e}")
+                break
+
+            lam = min(lam * 5.0, lam_max)
+            if lam >= lam_max:
+                break
+
+        if not accepted or stagnation_steps >= 8:
+            break
+
+    return _check_conv(best_F, best_norm), best_x, best_F, best_norm, iters_done
