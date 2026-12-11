@@ -586,6 +586,7 @@ def run_post_bdr_re_inclusion_stage(
     ratio: float = 0.55,
     max_u_ratio: float = 0.85,
     row_thresholds: Optional[np.ndarray] = None,
+    removed_row_thresholds: Optional[Dict[int, float]] = None,
 ) -> Tuple[bool, Any, List[Any], np.ndarray, np.ndarray]:
     """统一终解后验一致性事务性重纳入引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -605,6 +606,7 @@ def run_post_bdr_re_inclusion_stage(
     act_arr = np.asarray(active_mask, dtype=bool)
     removed_rows_by_pos: List[int] = []
     excluded_rows: Set[int] = set()
+    frozen_thr_map: Dict[int, float] = dict(removed_row_thresholds) if removed_row_thresholds else {}
     for it in removed:
         r_idx = getattr(it, "row_pos", getattr(it, "row", None))
         if r_idx is None:
@@ -612,6 +614,10 @@ def run_post_bdr_re_inclusion_stage(
             continue
         r_int = int(r_idx)
         removed_rows_by_pos.append(r_int)
+        _it_thr = getattr(it, "_effective_threshold", None)
+        if _it_thr is not None and np.isfinite(float(_it_thr)) and float(_it_thr) > 0.0:
+            prev_f = frozen_thr_map.get(r_int)
+            frozen_thr_map[r_int] = min(prev_f, float(_it_thr)) if prev_f is not None else float(_it_thr)
         if r_int < 0 or r_int >= n_base or bool(act_arr[r_int]):
             excluded_rows.add(r_int)
 
@@ -645,6 +651,8 @@ def run_post_bdr_re_inclusion_stage(
                 if (rt_arr_r is not None and np.isfinite(rt_arr_r[r_int]) and float(rt_arr_r[r_int]) > 0.0)
                 else tau_r
             )
+            if r_int in frozen_thr_map:
+                tau_i_r = min(tau_i_r, float(frozen_thr_map[r_int]))
             if np.isfinite(w_o) and w_o > 0.0 and np.isfinite(rp) and math.sqrt(w_o) * abs(rp) <= float(ratio) * tau_i_r:
                 ra_pos_r.append(pos_i)
                 if r_int not in seen_r:
@@ -716,6 +724,7 @@ def run_post_bdr_re_inclusion_stage(
         ratio=ratio,
         max_u_ratio=max_u_ratio,
         row_thresholds=row_thresholds,
+        removed_row_thresholds=frozen_thr_map if frozen_thr_map else None,
     )
     if ok and ra_rows:
         active_mask[ra_rows] = True
@@ -1031,6 +1040,7 @@ def run_transactional_post_bdr_re_inclusion(
     ratio: float = 0.55,
     max_u_ratio: float = 0.85,
     row_thresholds: Optional[np.ndarray] = None,
+    removed_row_thresholds: Optional[Dict[int, float]] = None,
 ) -> Tuple[bool, Any, List[int], List[int]]:
     """通用事务性终解后验一致性重纳入编排（五路统一核心）。
 
@@ -1086,6 +1096,10 @@ def run_transactional_post_bdr_re_inclusion(
                 if (rt_arr_t is not None and np.isfinite(rt_arr_t[r_int]) and float(rt_arr_t[r_int]) > 0.0)
                 else tau
             )
+            if removed_row_thresholds and r_int in removed_row_thresholds:
+                _ft_v = float(removed_row_thresholds[r_int])
+                if np.isfinite(_ft_v) and _ft_v > 0.0:
+                    tau_i_t = min(tau_i_t, _ft_v)
             if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= float(ratio) * tau_i_t:
                 ra_pos.append(pos_i)
                 if r_int not in seen_ra_rows:
@@ -1113,6 +1127,12 @@ def run_transactional_post_bdr_re_inclusion(
                         tau_sub = np.where(np.isfinite(_rt_sub) & (_rt_sub > 0.0), _rt_sub, tau)
                     else:
                         tau_sub = np.full(len(ra_rows), tau, dtype=np.float64)
+                    if removed_row_thresholds:
+                        for _k_ra, _r_ra in enumerate(ra_rows):
+                            if _r_ra in removed_row_thresholds:
+                                _ft_sub = float(removed_row_thresholds[_r_ra])
+                                if np.isfinite(_ft_sub) and _ft_sub > 0.0:
+                                    tau_sub[_k_ra] = min(float(tau_sub[_k_ra]), _ft_sub)
                     # 按 objective_scale 对齐目标增幅上界：orig_obj 非有限时不绕过护栏，改以纯增幅上限约束
                     add_cap = (1.6 * max(float(objective_scale), 0.25)) * float(np.dot(tau_sub, tau_sub))
                     if np.isfinite(orig_obj):

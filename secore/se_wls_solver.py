@@ -1158,13 +1158,21 @@ def run_frozen_h0_plbfgs_polish(
                 ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
                 last_core_dx = max(mv, ma)
                 if endgame_mode or (last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4):
-                    # 贴墙变量在投影步后可能需释放，早停前必须按完整活跃盒集复验 KKT，杜绝假收敛中断重锚定
+                    # 贴墙变量在投影步后可能需释放，早停前必须按完整活跃盒集复验 KKT；
+                    # 若 full_free 相比当前收缩集 free 新增了待出墙释放变量，严禁误标 endgame_hit=True 中断外层重锚定
                     full_free = _active_box_free_mask(x_c, rhsk, n_st)
                     full_va_kkt, full_kkt = _compute_va_all_kkt(rhsk, dgk, full_free)
-                    if endgame_mode and full_va_kkt <= va_kkt_lim and full_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
+                    has_new_release = bool(np.any(full_free & (~free)))
+                    if (
+                        endgame_mode
+                        and (not has_new_release)
+                        and full_va_kkt <= va_kkt_lim
+                        and full_kkt <= all_kkt_lim
+                        and last_core_dx <= 5.0e-3
+                    ):
                         endgame_hit = True
                         break
-                    if full_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
+                    if (not has_new_release) and full_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
                         break
                 sc = 1.0
                 if mv > 0.35:
@@ -1212,6 +1220,8 @@ def run_frozen_h0_plbfgs_polish(
                     slv._reset_pardiso()
                 except Exception:
                     pass
+            if hasattr(slv, "_cholmod_factor"):
+                slv._cholmod_factor = None
 
         if gp_fn is not None and np.isfinite(o_c) and not endgame_hit:
             try:

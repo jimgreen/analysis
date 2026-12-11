@@ -2082,8 +2082,8 @@ static PyObject* py_fill_ac_branch_power_jacobian(PyObject*, PyObject* args) {
 
         const double v_own_mag = voltage[io];
         const double v_other_mag = voltage[it];
-        const double inv_vo = 1.0 / (v_own_mag > 1e-12 ? v_own_mag : 1e-12);
-        const double inv_vt = 1.0 / (v_other_mag > 1e-12 ? v_other_mag : 1e-12);
+        const double inv_vo = std::isnan(v_own_mag) ? v_own_mag : (1.0 / (v_own_mag > 1e-12 ? v_own_mag : 1e-12));
+        const double inv_vt = std::isnan(v_other_mag) ? v_other_mag : (1.0 / (v_other_mag > 1e-12 ? v_other_mag : 1e-12));
 
         const double dvo_r = 2.0 * ysc[2 * k] * v_own_mag + off_r * inv_vo;
         const double dvo_i = 2.0 * ysc[2 * k + 1] * v_own_mag + off_i * inv_vo;
@@ -2097,7 +2097,7 @@ static PyObject* py_fill_ac_branch_power_jacobian(PyObject*, PyObject* args) {
             c4.write(k, dvt_r);
             if (has_third) {
                 const double v3_mag = voltage[third.ptr[k]];
-                const double inv_v3 = 1.0 / (v3_mag > 1e-12 ? v3_mag : 1e-12);
+                const double inv_v3 = std::isnan(v3_mag) ? v3_mag : (1.0 / (v3_mag > 1e-12 ? v3_mag : 1e-12));
                 c2.write(k, o3_i);
                 c5.write(k, o3_r * inv_v3);
             }
@@ -2108,7 +2108,7 @@ static PyObject* py_fill_ac_branch_power_jacobian(PyObject*, PyObject* args) {
             c4.write(k, dvt_i);
             if (has_third) {
                 const double v3_mag = voltage[third.ptr[k]];
-                const double inv_v3 = 1.0 / (v3_mag > 1e-12 ? v3_mag : 1e-12);
+                const double inv_v3 = std::isnan(v3_mag) ? v3_mag : (1.0 / (v3_mag > 1e-12 ? v3_mag : 1e-12));
                 c2.write(k, -o3_r);
                 c5.write(k, o3_i * inv_v3);
             }
@@ -2231,7 +2231,7 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
             const int64_t p = y_pos.ptr[k];
             const int64_t nd = y_nodes.ptr[k];
             const double vp_mag = voltage[p];
-            const double inv_vp = 1.0 / (vp_mag > 1e-12 ? vp_mag : 1e-12);
+            const double inv_vp = std::isnan(vp_mag) ? vp_mag : (1.0 / (vp_mag > 1e-12 ? vp_mag : 1e-12));
             const double vu_r = vc[2 * p] * inv_vp;
             const double vu_i = vc[2 * p + 1] * inv_vp;
             const double vn_r = vc[2 * nd];
@@ -2256,7 +2256,7 @@ static PyObject* py_fill_ac_balance_jacobian(PyObject*, PyObject* args) {
                 off_sum_i += term_i;
 
                 const double vn_mag = voltage[nd];
-                const double inv_vn = 1.0 / (vn_mag > 1e-12 ? vn_mag : 1e-12);
+                const double inv_vn = std::isnan(vn_mag) ? vn_mag : (1.0 / (vn_mag > 1e-12 ? vn_mag : 1e-12));
                 // theta_values = -1j * term = (term_i, -term_r)
                 co0.write(o, term_i);
                 co1.write(o, -term_r);

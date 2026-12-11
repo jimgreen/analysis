@@ -1246,14 +1246,18 @@ def apply_fluid_cross_measurement_prefilter(
                     if s_extreme and r_extreme:
                         bad_rows.append(r_s)
                         bad_rows.append(r_r)
-                    elif err_s > err_r:
+                    elif s_extreme and not r_extreme:
                         bad_rows.append(r_s)
-                    elif err_r > err_s:
+                    elif r_extreme and not s_extreme:
+                        bad_rows.append(r_r)
+                    elif err_s > 2.5 * err_r and t_s < ts_med - max(15.0, eff_margin):
+                        bad_rows.append(r_s)
+                    elif err_r > 2.5 * err_s and t_r > tr_med + max(15.0, eff_margin):
                         bad_rows.append(r_r)
                 else:
                     # 无全网供/回水中位数锚定时，优先依据参数配置的物理温区判断；
-                    # 若未显式配置温限，先尝试用同网其他温度量测中位数推断温标，
-                    # 若仍无外部锚定且处于摄氏/开尔文歧义区（0~220 vs 273.15~500），跳过预筛交下游 BDR 辨识，避免反杀健康供水表。
+                    # 若未显式配置温限，先尝试用同网其他温度量测中位数推断温标（开尔文上限 1000 K 覆盖过热蒸汽），
+                    # 若仍无外部锚定且处于摄氏/开尔文歧义区（0~220 vs 273.15~1000），跳过预筛交下游 BDR 辨识，避免反杀健康供水表。
                     t_cfg_lo = _opt_finite_limit(params, "prefilter_temperature_min")
                     t_cfg_hi = _opt_finite_limit(params, "prefilter_temperature_max")
                     if t_cfg_lo is None and t_cfg_hi is None:
@@ -1266,17 +1270,15 @@ def apply_fluid_cross_measurement_prefilter(
                         other_t_mask[r_r] = False
                         if int(np.count_nonzero(other_t_mask)) >= 1:
                             t_scale_med = float(np.median(vals[other_t_mask]))
-                            if 273.15 <= t_scale_med <= 500.0:
-                                lo_lim, hi_lim = 273.15, 500.0
+                            if 273.15 <= t_scale_med <= 1000.0:
+                                lo_lim, hi_lim = 273.15, 1000.0
                             else:
                                 lo_lim, hi_lim = 0.0, 220.0
                         else:
-                            # 单节点无外部锚定：若 t_s 落在摄氏度正常区 [0, 220] 而 t_r 落在开尔文温区 [273.15, 500]，
-                            # 属于“摄氏度超温坏回水表”与“开尔文低温坏供水表”不可辨识歧义区，禁止盲目反杀
-                            if (0.0 <= t_s <= 220.0) and (273.15 <= t_r <= 500.0):
+                            if (0.0 <= t_s <= 220.0) and (273.15 <= t_r <= 1000.0):
                                 continue
-                            if (273.15 <= t_s <= 500.0) and (273.15 <= t_r <= 500.0):
-                                lo_lim, hi_lim = 273.15, 500.0
+                            if (273.15 <= t_s <= 1000.0) and (273.15 <= t_r <= 1000.0):
+                                lo_lim, hi_lim = 273.15, 1000.0
                             else:
                                 lo_lim, hi_lim = 0.0, 220.0
                     else:
@@ -2219,7 +2221,8 @@ def build_fluid_device_limits_lookup(
                     if pa.size:
                         p_ref_max = max(p_ref_max, float(np.max(pa)))
             if pressure_meas_upper_hint is not None and math.isfinite(float(pressure_meas_upper_hint)) and float(pressure_meas_upper_hint) > 0.0:
-                p_ref_max = max(p_ref_max, min(float(pressure_meas_upper_hint), 1.0e4))
+                # 不硬钳位 1e4，兼容 Pa 单位制高压气/水网（1e5~1e7 Pa），以 1e9 Pa 防御非物理巨值溢出
+                p_ref_max = max(p_ref_max, min(float(pressure_meas_upper_hint), 1.0e9))
             pot_pw = max(int(getattr(network, "potential_power", 1) or 1), 1)
             p_phys_hi = max(3.5 * p_ref_max, p_ref_max + 20.0)
             try:
@@ -2295,7 +2298,9 @@ def build_fluid_device_limits_lookup(
         sh_lo = _coalesce_limit_vecs(src_lim.get("enthalpy_min"), _by_pos(node_lim, "enthalpy_min", src_nodes))
         sh_hi = _coalesce_limit_vecs(src_lim.get("enthalpy_max"), _by_pos(node_lim, "enthalpy_max", src_nodes))
         for sdt in src_dts:
-            _register_lookup(lookup, sdt, (MEAS_TYPE_FLOW,), src_lim.get("flow_min"), src_lim.get("flow_max"), symmetric_upper=False)
+            # 储能设备（Storage）天然支持双向充/放能流量，必须 symmetric_upper=True 防止合法负充能流量被误杀
+            _is_storage_dt = (sto_dt >= 0 and sdt == sto_dt)
+            _register_lookup(lookup, sdt, (MEAS_TYPE_FLOW,), src_lim.get("flow_min"), src_lim.get("flow_max"), symmetric_upper=_is_storage_dt)
             _register_lookup(lookup, sdt, (MEAS_TYPE_PRESSURE,), sp_lo, sp_hi)
             _register_lookup(lookup, sdt, (MEAS_TYPE_TEMPERATURE,), st_lo, st_hi)
             _register_lookup(lookup, sdt, (MEAS_TYPE_T_SUPPLY,), sts_lo, sts_hi)

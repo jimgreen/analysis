@@ -4918,13 +4918,54 @@ class HybridPowerFlowCalc:
         # 构建跨量纲热功率方程掩码、流体水力方程掩码与电功率基准折算因子（1 pu = p_base_mw * 1e3 kW）：
         # 1) 蒸汽/热力能量传输及热耦合方程采用有名值 kW，双线性乘积 q*h 在机器精度下的固有舍入底噪约为 1e-6~1e-4 kW；
         # 2) 高压可压缩气网（u = P^2 ~ 10^13 Pa^2）等流体水力方程受 Higham 一阶向后误差条件数 |J|max(|x|,1)*eps 制约。
-        p_base_mw = float(
-            getattr(self.network, "p_base_kW", 0.0) / 1.0e3
-            or getattr(getattr(self.network, "ac", None), "p_base", 0.0)
-            or getattr(getattr(self.network, "dc", None), "p_base", 0.0)
-            or 100.0
-        )
+        p_base_kw = float(getattr(self.network, "p_base_kW", 0.0) or 0.0)
+        if p_base_kw <= 0.0:
+            for sub_net in (getattr(self.network, "ac", None), getattr(self.network, "dc", None)):
+                if sub_net is None:
+                    continue
+                sub_kw = float(getattr(sub_net, "p_base_kW", 0.0) or 0.0)
+                if sub_kw > 0.0:
+                    p_base_kw = sub_kw
+                    break
+                sub_pb = float(getattr(sub_net, "p_base", 0.0) or 0.0)
+                sub_ps = float(getattr(sub_net, "p_scale", 1.0) or 1.0)
+                if sub_pb > 0.0 and sub_ps > 0.0:
+                    p_base_kw = sub_pb / sub_ps
+                    break
+        p_base_mw = (p_base_kw / 1.0e3) if p_base_kw > 0.0 else 100.0
         kw_to_pu_scale = 1.0 / max(p_base_mw * 1.0e3, 1.0e3)
+        elec_v_floor = max(float(getattr(self.params, "min_voltage", 0.05)), 1.0e-6)
+
+        def _electric_voltages_valid(x_vec: np.ndarray) -> bool:
+            if self.ac_calc is not None and self.ac_size > 0 and self.ac_calc.n_V > 0:
+                v_ac = x_vec[self.ac_calc.n_theta : self.ac_calc.n_theta + self.ac_calc.n_V]
+                if not np.all(np.isfinite(v_ac)) or bool(np.any(v_ac <= elec_v_floor)):
+                    return False
+            if self.dc_calc is not None and self.dc_size > 0 and self.dc_calc.N > 0:
+                v_dc = x_vec[self.ac_size : self.ac_size + self.dc_calc.N]
+                if not np.all(np.isfinite(v_dc)) or bool(np.any(v_dc <= elec_v_floor)):
+                    return False
+            return True
+
+        def _apply_electric_positive_step(x_cur: np.ndarray, d_vec: np.ndarray) -> np.ndarray:
+            step_scale = 1.0
+            if self.ac_calc is not None and self.ac_size > 0 and self.ac_calc.n_V > 0:
+                s0 = int(self.ac_calc.n_theta)
+                s1 = s0 + int(self.ac_calc.n_V)
+                vc = x_cur[s0:s1]
+                dv = d_vec[s0:s1]
+                cr = (vc > elec_v_floor) & ((vc - dv) <= elec_v_floor) & (dv > 0.0)
+                if np.any(cr):
+                    step_scale = min(step_scale, float(np.clip(0.85 * float(np.min((vc[cr] - elec_v_floor) / dv[cr])), 1.0e-3, 1.0)))
+            if self.dc_calc is not None and self.dc_size > 0 and self.dc_calc.N > 0:
+                d0 = int(self.ac_size)
+                d1 = d0 + int(self.dc_calc.N)
+                vc = x_cur[d0:d1]
+                dv = d_vec[d0:d1]
+                cr = (vc > elec_v_floor) & ((vc - dv) <= elec_v_floor) & (dv > 0.0)
+                if np.any(cr):
+                    step_scale = min(step_scale, float(np.clip(0.85 * float(np.min((vc[cr] - elec_v_floor) / dv[cr])), 1.0e-3, 1.0)))
+            return x_cur - step_scale * d_vec
         thermal_kw_mask: Optional[np.ndarray] = None
         fluid_hyd_mask: Optional[np.ndarray] = None
         if self.fluid_calcs and self.total_eq > 0:
@@ -5039,9 +5080,11 @@ class HybridPowerFlowCalc:
 
             if it == 0 and not self._validate_initial_jacobian_columns(J):
                 sync_sub_norms(F)
+                self.converged = False
                 self.x = x
                 if self.verbose:
                     print(self.failure_reason)
+                self._write_back()
                 return -1
 
             if self.verbose:
@@ -5057,6 +5100,13 @@ class HybridPowerFlowCalc:
                 )
 
             if _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor):
+                if not _electric_voltages_valid(x):
+                    sync_sub_norms(F)
+                    self.converged = False
+                    self.x = x
+                    self.failure_reason = "electric voltage fell below min_voltage (non-physical negative/collapsed root)"
+                    self._write_back()
+                    return -1
                 if _has_dcdc_loss_infeasible():
                     sync_sub_norms(F)
                     self.converged = False
@@ -5115,7 +5165,7 @@ class HybridPowerFlowCalc:
                 try:
                     delta = adaptive_factor.solve_reused(F, x, self.normF)
                     if np.all(np.isfinite(delta)):
-                        x = x - delta
+                        x = _apply_electric_positive_step(x, delta)
                         continue
                 except (RuntimeError, ValueError, ArithmeticError):
                     pass
@@ -5172,11 +5222,14 @@ class HybridPowerFlowCalc:
                 solver_fn = _scipy_spsolve
                 self._linear_solver_resolved = "scipy"
                 self._linear_solver_fn = _scipy_spsolve
-                delta = _scipy_spsolve(J_solve, F_solve)
+                try:
+                    delta = _scipy_spsolve(J_solve, F_solve)
+                except Exception:
+                    delta = np.full(F_solve.shape, np.nan, dtype=np.float64)
                 if col_eq_scale is not None:
                     delta = np.asarray(delta, dtype=np.float64) * col_eq_scale
             if not self.fluid_calcs:
-                x = x - delta
+                x = _apply_electric_positive_step(x, delta)
                 continue
             # 方程定义为 F(x)=0，Newton 方向为 -J^{-1}F。针对多能耦合中蒸汽/热力热焓方程（10^3 kW 级）
             # 与质量/标幺电功率方程（10^-2 级）并存的跨量纲失配，构建雅可比行二范数均衡价值函数做线搜索。
@@ -5298,8 +5351,12 @@ class HybridPowerFlowCalc:
                     break
                 step *= 0.5
             if not accepted:
-                # 若刷新最新雅可比行条件数后当前点已抵达双精度向后误差底噪收敛域，则认证收敛而非误判线搜索失败
-                if _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor):
+                # 若刷新最新雅可比行条件数后当前点已抵达双精度向后误差底噪收敛域，需同步通过电侧正压与 DCDC 损耗可行性门控
+                if (
+                    _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor)
+                    and _electric_voltages_valid(x)
+                    and (not _has_dcdc_loss_infeasible())
+                ):
                     sync_sub_norms(F)
                     self.converged = True
                     self.x = x
@@ -5334,6 +5391,13 @@ class HybridPowerFlowCalc:
                     (np.isfinite(self.normF) and self.normF < self.tol)
                     or (self.fluid_calcs and _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor))
                 ):
+                    if not _electric_voltages_valid(x):
+                        sync_sub_norms(F)
+                        self.converged = False
+                        self.x = x
+                        self.failure_reason = "electric voltage fell below min_voltage (non-physical negative/collapsed root)"
+                        self._write_back()
+                        return -1
                     if _has_dcdc_loss_infeasible():
                         sync_sub_norms(F)
                         self.converged = False
@@ -5435,6 +5499,9 @@ class HybridPowerFlowCalc:
                 tag="hybrid_lf",
             )
             if lm_ok:
+                v_floor_lm = max(float(getattr(self.params, "min_voltage", 0.05)), 1.0e-6)
+                if v_idx.size and (not np.all(np.isfinite(lm_x[v_idx])) or bool(np.any(lm_x[v_idx] <= v_floor_lm))):
+                    continue
                 _eval_res(lm_x)
                 dc_inf_m = getattr(self.dc_calc, "last_dcdc_loss_infeasible_mask", None) if self.dc_calc is not None else None
                 if dc_inf_m is not None and bool(np.any(dc_inf_m)):

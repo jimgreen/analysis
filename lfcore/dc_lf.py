@@ -165,6 +165,7 @@ class DCLFResult:
     branches: Dict[str, SimpleNamespace] = field(default_factory=dict)
     nodes: Dict[str, SimpleNamespace] = field(default_factory=dict)
     zero_branches: Dict[str, SimpleNamespace] = field(default_factory=dict)
+    switches: Dict[str, SimpleNamespace] = field(default_factory=dict)
     breakers: Dict[str, SimpleNamespace] = field(default_factory=dict)
     dcdc_converters: Dict[str, SimpleNamespace] = field(default_factory=dict)
     generators: Dict[str, SimpleNamespace] = field(default_factory=dict)
@@ -2412,6 +2413,17 @@ class DCPowerFlowCalc:
             DC_ZERO_BRANCH_COLS["current"],
             DC_ZERO_BRANCH_COLS["i_node"],
         )
+        result.switches = _make_single_port_dict(
+            result.arrays.get("switch"),
+            "switch_name",
+            DC_SWITCH_COLS["p"],
+            DC_SWITCH_COLS["current"],
+            DC_SWITCH_COLS["i_node"],
+            status_cols=(
+                DC_SWITCH_COLS["closed_status_set"],
+                DC_SWITCH_COLS["closed_status"],
+            ),
+        )
         result.breakers = _make_single_port_dict(
             result.arrays.get("break"),
             "break_name",
@@ -2588,6 +2600,9 @@ class DCPowerFlowCalc:
                     tag="dc_lf",
                 )
                 if lm_ok:
+                    v_lm = lm_x[:self.N]
+                    if v_lm.size and (not np.all(np.isfinite(v_lm)) or bool(np.any(v_lm <= float(self.min_voltage)))):
+                        continue
                     # 严格复检 DCDC 二次损耗方程判别式可行性：禁止将超传输极限钳位假残差判为收敛
                     _eval_res(lm_x)
                     infeasible_mask = getattr(self, "last_dcdc_loss_infeasible_mask", None)
@@ -2619,6 +2634,21 @@ class DCPowerFlowCalc:
             self.failure_reason = saved_reason
             self._write_back()
         return rc
+
+    def _apply_dc_voltage_positive_step(self, x_cur: np.ndarray, delta: np.ndarray) -> np.ndarray:
+        """牛顿更新前施加直流节点电压正界步长阻尼，防止穿零落入负电压非物理解。"""
+        if self.N <= 0:
+            return x_cur - delta
+        v_cur = x_cur[:self.N]
+        dv = delta[:self.N]
+        v_cand = v_cur - dv
+        v_floor = max(float(self.min_voltage), 1.0e-6)
+        step_scale = 1.0
+        crossing = (v_cur > v_floor) & (v_cand <= v_floor) & (dv > 0.0)
+        if np.any(crossing):
+            ratios = (v_cur[crossing] - v_floor) / dv[crossing]
+            step_scale = float(np.clip(0.85 * float(np.min(ratios)), 1.0e-3, 1.0))
+        return x_cur - step_scale * delta
 
     def _run_newton_raphson_core(self) -> int:
         """执行单轮牛顿-拉夫逊迭代求解。"""
@@ -2655,6 +2685,15 @@ class DCPowerFlowCalc:
                 print(f"Iter {it + 1}: |F| = {self.normF:.2e}")
 
             if self.normF < self.tol:
+                v_cur_chk = x[:self.N]
+                if v_cur_chk.size and (
+                    not np.all(np.isfinite(v_cur_chk)) or bool(np.any(v_cur_chk <= float(self.min_voltage)))
+                ):
+                    self.converged = False
+                    self.failure_reason = f"第 {it + 1} 次迭代出现非物理负/过低直流电压解 (minV={float(np.min(v_cur_chk)):.4g})"
+                    self.x = x
+                    self._write_back()
+                    return -1
                 dcdc_infeasible = (
                     getattr(self, "dcdc_eliminate_pj", False)
                     and self.N_dcdc > 0
@@ -2686,7 +2725,7 @@ class DCPowerFlowCalc:
                 try:
                     delta = adaptive_factor.solve_reused(F, x, self.normF)
                     if np.all(np.isfinite(delta)):
-                        x -= delta
+                        x = self._apply_dc_voltage_positive_step(x, delta)
                         continue
                 except (RuntimeError, ValueError, ArithmeticError):
                     pass
@@ -2723,10 +2762,13 @@ class DCPowerFlowCalc:
                 resolved_name, solver_fn = "scipy", spsolve
                 self._linear_solver_resolved = "scipy"
                 self._linear_solver_fn = spsolve
-                delta = spsolve(J, F)
+                try:
+                    delta = spsolve(J, F)
+                except Exception:
+                    delta = np.full(F.shape, np.nan, dtype=np.float64)
 
-            # 与 AC 潮流一致：方程定义为 F(x)=0，使用 x_new = x - J^{-1}F。
-            x -= delta
+            # 与 AC 潮流一致：方程定义为 F(x)=0，使用新数组并施加电压正界步长阻尼。
+            x = self._apply_dc_voltage_positive_step(x, delta)
 
         # 退出前评估末步更新态 x_{k+1} 的真实残差，避免已收敛解被误判失败及 self.x / self.normF 错位
         if self.max_iter > 0:
@@ -2734,6 +2776,15 @@ class DCPowerFlowCalc:
             F_end = self._get_f_from_terms(x, terms_end)
             self.normF = float(np.linalg.norm(F_end, np.inf)) if F_end.size else 0.0
             if np.isfinite(self.normF) and self.normF < self.tol:
+                v_end_chk = x[:self.N]
+                if v_end_chk.size and (
+                    not np.all(np.isfinite(v_end_chk)) or bool(np.any(v_end_chk <= float(self.min_voltage)))
+                ):
+                    self.converged = False
+                    self.failure_reason = f"末步迭代出现非物理负/过低直流电压解 (minV={float(np.min(v_end_chk)):.4g})"
+                    self.x = x
+                    self._write_back()
+                    return -1
                 dcdc_infeasible = (
                     getattr(self, "dcdc_eliminate_pj", False)
                     and self.N_dcdc > 0

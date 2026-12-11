@@ -48,6 +48,7 @@ _DEVICE_TYPE_CODES_BYTES = {name.encode("utf8"): int(code) for name, code in DEV
 _MEAS_TYPE_CODES_BYTES = {name.encode("utf8"): int(code) for name, code in MEAS_TYPE_CODES.items()}
 for _ang_nm in AC_ANGLE_MEAS_TYPE_NAMES:
     _MEAS_TYPE_CODES_BYTES[_ang_nm.lower().encode("utf8")] = int(MEAS_TYPE_AC_ANGLE_IGNORED)
+    _MEAS_TYPE_CODES_BYTES[_ang_nm.upper().encode("utf8")] = int(MEAS_TYPE_AC_ANGLE_IGNORED)
 _STATUS_BYTES_FAST_MAP = {
     b"0": MEAS_STATUS_NORMAL,
     b"NORMAL": MEAS_STATUS_NORMAL,
@@ -589,9 +590,9 @@ def _measurement_block_name(line: str) -> Optional[str]:
     name = line[1:-1].strip()
     if name.startswith("/"):
         name = name[1:].strip()
-    if " lv " in name:
-        name = name.split(" lv ", 1)[0].strip()
-    return name
+    if not name:
+        return name
+    return name.split(None, 1)[0]
 
 
 def _measurement_block_name_bytes(line: bytes) -> Optional[bytes]:
@@ -600,10 +601,9 @@ def _measurement_block_name_bytes(line: bytes) -> Optional[bytes]:
     name = line[1:-1].strip()
     if name.startswith(b"/"):
         name = name[1:].strip()
-    marker = b" lv "
-    if marker in name:
-        name = name.split(marker, 1)[0].strip()
-    return name
+    if not name:
+        return name
+    return name.split(None, 1)[0]
 
 
 def _initial_measurement_capacity(source: Path) -> int:
@@ -676,9 +676,32 @@ def _try_parse_meas_ppc_bulk_bytes(
         search_pos = cand_tag + 13
     if start_tag < 0:
         return None
-    end_tag = raw.find(b"</Measurement>", start_tag + 13)
+    # 跳过 // 注释行查找闭合标签 </Measurement>
+    end_tag = -1
+    end_search = start_tag + 13
+    while True:
+        cand_end = raw.find(b"</Measurement>", end_search)
+        if cand_end < 0:
+            break
+        end_ls = raw.rfind(b"\n", 0, cand_end) + 1
+        if not raw[end_ls:cand_end].lstrip().startswith(b"//"):
+            end_tag = cand_end
+            break
+        end_search = cand_end + 14
     if end_tag < 0:
         return None
+    # 若文件包含多个非注释 <Measurement...> 块（含带属性标签如 <Measurement lv=0>），回退完整多块合并慢路径避免漏读后续块
+    next_search_pos = end_tag + 14
+    while True:
+        next_tag = raw.find(b"<Measurement", next_search_pos)
+        if next_tag < 0:
+            break
+        after_ch = raw[next_tag + 12 : next_tag + 13]
+        if after_ch in (b">", b" ", b"\t", b"\r", b"\n"):
+            next_line_start = raw.rfind(b"\n", 0, next_tag) + 1
+            if not raw[next_line_start:next_tag].lstrip().startswith(b"//"):
+                return None
+        next_search_pos = next_tag + 12
     body = raw[start_tag + 13 : end_tag]
     at_pos = body.find(b"@")
     if at_pos < 0:
@@ -1067,6 +1090,8 @@ def _build_meas_ppc_from_measurement_file_array_only(
     last_meas_type_code = 0
     in_measurement = False
 
+    in_measurement = False
+    saw_measurement = False
     try:
         with open(source, mode="rb") as fp:
             for line_no, raw_line in enumerate(fp, start=1):
@@ -1084,11 +1109,10 @@ def _build_meas_ppc_from_measurement_file_array_only(
                         block_name = _measurement_block_name_bytes(line)
                         if not line.startswith(b"</") and block_name == b"Measurement":
                             in_measurement = True
+                            saw_measurement = True
                             header = ()
-                        elif line.startswith(b"</") and block_name == b"Measurement" and in_measurement:
-                            break
-                        elif in_measurement and line.startswith(b"</"):
-                            break
+                        elif line.startswith(b"</") and in_measurement:
+                            in_measurement = False
                         continue
                     if first == b"@" and in_measurement:
                         header = tuple(line[1:].split())
@@ -1280,7 +1304,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
     except (IndexError, TypeError, ValueError) as exc:
         raise RuntimeError(f"Malformed Measurement row in {source}") from exc
 
-    if not header:
+    if not saw_measurement or not header:
         raise RuntimeError(f"{source} does not contain a <Measurement> block")
     if row_count == 0:
         return _empty_meas_ppc(source, include_matrix=include_matrix)
@@ -1372,6 +1396,7 @@ def _build_meas_ppc_from_measurement_file(
     device_names_list_append = device_names_list.append
     status_is_active = measurement_status_is_active
     in_measurement = False
+    saw_measurement = False
 
     try:
         with open(source, mode="rt", encoding="utf-8-sig") as fp:
@@ -1388,11 +1413,10 @@ def _build_meas_ppc_from_measurement_file(
                         block_name = _measurement_block_name(line)
                         if not line.startswith("</") and block_name == "Measurement":
                             in_measurement = True
+                            saw_measurement = True
                             header = ()
-                        elif line.startswith("</") and block_name == "Measurement" and in_measurement:
-                            break
-                        elif in_measurement and line.startswith("</"):
-                            break
+                        elif line.startswith("</") and in_measurement:
+                            in_measurement = False
                         continue
                     if first == "@" and in_measurement:
                         header = tuple(line[1:].split())
@@ -1479,7 +1503,7 @@ def _build_meas_ppc_from_measurement_file(
     except (IndexError, TypeError, ValueError) as exc:
         raise RuntimeError(f"Malformed Measurement row in {source}") from exc
 
-    if not header:
+    if not saw_measurement or not header:
         raise RuntimeError(f"{source} does not contain a <Measurement> block")
     if not idx_values:
         return _empty_meas_ppc(source, include_matrix=include_matrix)

@@ -101,7 +101,7 @@ def _ac_topology_signature(ppc: Dict) -> bytes:
         digest,
         ppc,
         "shunt",
-        [AC_SHUNT_COLS["node"], AC_SHUNT_COLS["run_stat"]],
+        [AC_SHUNT_COLS["node"], AC_SHUNT_COLS["control_type"], AC_SHUNT_COLS["run_stat"]],
     )
     _update_signature_table(
         digest,
@@ -169,6 +169,12 @@ def _ac_topology_signature(ppc: Dict) -> bytes:
         digest,
         ppc,
         "_external_angle_reference_node_ids",
+        np.int64,
+    )
+    _update_signature_array(
+        digest,
+        ppc,
+        "_external_voltage_control_node_ids",
         np.int64,
     )
     _update_signature_array(
@@ -260,6 +266,18 @@ def _dc_topology_signature(ppc: Dict) -> bytes:
         digest,
         ppc,
         "_external_voltage_reference_node_ids",
+        np.int64,
+    )
+    _update_signature_array(
+        digest,
+        ppc,
+        "_external_voltage_control_node_ids",
+        np.int64,
+    )
+    _update_signature_array(
+        digest,
+        ppc,
+        "_external_dc_voltage_control_node_ids",
         np.int64,
     )
     _update_signature_array(
@@ -634,19 +652,25 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 if not src_alive:
                     continue
                 if dst_dc:
-                    if not dc_reach[di]:
+                    was_alive_d = bool(dc_reach[di])
+                    if not was_alive_d:
                         dc_reach[di] = True
                         changed_fp = True
-                    network_topology._mark_reference_bus(
-                        dc_topology.island_reference_bus_pos, di, db, dc_topology.bus_ids
-                    )
+                    # 仅当目标孤岛原先无原生参考母线（首次由跨网构网点亮或参考为空）时才设置，禁止覆盖岛内原生物理定压源
+                    if (not was_alive_d) or int(dc_topology.island_reference_bus_pos[di]) < 0:
+                        network_topology._mark_reference_bus(
+                            dc_topology.island_reference_bus_pos, di, db, dc_topology.bus_ids
+                        )
                 else:
-                    if not ac_reach[di]:
+                    was_alive_a = bool(ac_reach[di])
+                    if not was_alive_a:
                         ac_reach[di] = True
                         changed_fp = True
-                    network_topology._mark_reference_bus(
-                        ac_topology.island_reference_bus_pos, di, db, ac_topology.bus_ids
-                    )
+                    # 仅当目标孤岛原先无原生参考母线时才设置，禁止覆盖岛内原生物理平衡机 SLACK 母线
+                    if (not was_alive_a) or int(ac_topology.island_reference_bus_pos[di]) < 0:
+                        network_topology._mark_reference_bus(
+                            ac_topology.island_reference_bus_pos, di, db, ac_topology.bus_ids
+                        )
     if ac_topology is not None:
         ac_topology.island_alive_mask[:] = ac_reach
     if dc_topology is not None:

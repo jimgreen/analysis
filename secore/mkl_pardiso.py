@@ -643,18 +643,22 @@ def _upper_csr_from_symmetric_csr(
 
 
 def _cached_a_pattern_matches(cached_pattern: Optional[dict], A_csc_use, beta: float) -> bool:
-    """判断 A_csc 稀疏拓扑是否与缓存超集创建时完全一致（阻尼 > 0 时还要求超集含完整对角）。"""
+    """判断 A_csc 稀疏拓扑是否与缓存超集创建时完全一致（阻尼 > 0 时还要求超集含完整对角）。
+
+    仅在数组显式标记为只读不可变（``not arr.flags.writeable``）时才允许 ``is`` 身份短路，
+    防止调用方原地 ``sort_indices()`` 或覆写缓冲导致旧下标错读新数据。
+    """
     return bool(
         cached_pattern is not None
         and cached_pattern.get("a_shape") == A_csc_use.shape
         and cached_pattern.get("a_nnz") == int(A_csc_use.nnz)
         and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
         and (
-            cached_pattern.get("a_indptr_ref") is A_csc_use.indptr
+            (not A_csc_use.indptr.flags.writeable and cached_pattern.get("a_indptr_ref") is A_csc_use.indptr)
             or np.array_equal(cached_pattern["a_indptr"], A_csc_use.indptr)
         )
         and (
-            cached_pattern.get("a_indices_ref") is A_csc_use.indices
+            (not A_csc_use.indices.flags.writeable and cached_pattern.get("a_indices_ref") is A_csc_use.indices)
             or np.array_equal(cached_pattern["a_indices"], A_csc_use.indices)
         )
     )
@@ -783,8 +787,14 @@ def build_upper_csr_from_aat(
             last_sub_tm is not None
             and last_sub_tm[0] == A_csc_use.shape
             and last_sub_tm[1] == int(A_csc_use.nnz)
-            and (last_sub_tm[2] is A_csc_use.indptr or np.array_equal(last_sub_tm[3], A_csc_use.indptr))
-            and (last_sub_tm[4] is A_csc_use.indices or np.array_equal(last_sub_tm[5], A_csc_use.indices))
+            and (
+                (not A_csc_use.indptr.flags.writeable and last_sub_tm[2] is A_csc_use.indptr)
+                or np.array_equal(last_sub_tm[3], A_csc_use.indptr)
+            )
+            and (
+                (not A_csc_use.indices.flags.writeable and last_sub_tm[4] is A_csc_use.indices)
+                or np.array_equal(last_sub_tm[5], A_csc_use.indices)
+            )
         ):
             t_map_cur = last_sub_tm[6]
         else:
@@ -1044,29 +1054,19 @@ class MKLPardisoFactor:
 
     is_mkl_pardiso_factor: bool = True
 
-    def __init__(
-        self,
-        n: int,
-        ia: np.ndarray,
-        ja: np.ndarray,
-        *,
-        parallel_metis: bool = True,
-        upper_pattern: Optional[dict] = None,
-    ):
-        if not is_mkl_pardiso_available() or _MKL_PARDISO_FN is None:
-            raise RuntimeError("MKL PARDISO is not available")
-        self._pardiso = _MKL_PARDISO_FN
-        self._lib = _MKL_LIB
-        self._n = int(n)
-        if self._n <= 0:
-            raise ValueError(f"MKLPardisoFactor requires positive matrix dimension n, got {self._n}")
-        if self._n > int(np.iinfo(np.int32).max):
-            raise OverflowError(f"MKLPardisoFactor dimension n={self._n} exceeds int32 limit")
+    @staticmethod
+    def _validate_and_pack_csr_structure(n: int, ia: np.ndarray, ja: np.ndarray) -> Tuple[int, np.ndarray, np.ndarray]:
+        """校验上三角 CSR 结构完整性与 int32 边界并打包为连续 int32 数组。"""
+        n_int = int(n)
+        if n_int <= 0:
+            raise ValueError(f"MKLPardisoFactor requires positive matrix dimension n, got {n_int}")
+        if n_int > int(np.iinfo(np.int32).max):
+            raise OverflowError(f"MKLPardisoFactor dimension n={n_int} exceeds int32 limit")
         ia_arr = np.asarray(ia)
         ja_arr = np.asarray(ja)
-        if ia_arr.ndim != 1 or ia_arr.size != self._n + 1:
+        if ia_arr.ndim != 1 or ia_arr.size != n_int + 1:
             raise ValueError(
-                f"MKLPardisoFactor expects 1D ia of length {self._n + 1}, got shape {ia_arr.shape}"
+                f"MKLPardisoFactor expects 1D ia of length {n_int + 1}, got shape {ia_arr.shape}"
             )
         if ja_arr.ndim != 1:
             raise ValueError(f"MKLPardisoFactor expects 1D ja, got shape {ja_arr.shape}")
@@ -1080,11 +1080,29 @@ class MKLPardisoFactor:
             )
         if nnz_upper > 0:
             ja64 = ja_arr[:nnz_upper].astype(np.int64, copy=False)
-            if int(ja64.min()) < 0 or int(ja64.max()) >= self._n:
+            if int(ja64.min()) < 0 or int(ja64.max()) >= n_int:
                 raise ValueError("MKLPardisoFactor column indices ja out of [0, n)")
+        return (
+            n_int,
+            np.ascontiguousarray(ia64, dtype=np.int32),
+            np.ascontiguousarray(ja_arr[:nnz_upper], dtype=np.int32),
+        )
+
+    def __init__(
+        self,
+        n: int,
+        ia: np.ndarray,
+        ja: np.ndarray,
+        *,
+        parallel_metis: bool = True,
+        upper_pattern: Optional[dict] = None,
+    ):
+        if not is_mkl_pardiso_available() or _MKL_PARDISO_FN is None:
+            raise RuntimeError("MKL PARDISO is not available")
+        self._pardiso = _MKL_PARDISO_FN
+        self._lib = _MKL_LIB
+        self._n, self._ia, self._ja = self._validate_and_pack_csr_structure(n, ia, ja)
         self._parallel_metis = bool(parallel_metis)
-        self._ia = np.ascontiguousarray(ia64, dtype=np.int32)
-        self._ja = np.ascontiguousarray(ja_arr[:nnz_upper], dtype=np.int32)
         self._upper_pattern = upper_pattern
         self._a: Optional[np.ndarray] = None
         self._a_owned: bool = False
@@ -1451,15 +1469,21 @@ class MKLPardisoFactor:
                 )
             )
             if not same_struct:
-                # 稀疏结构变化时原位重建 PARDISO 符号分析上下文并清空旧数值缓存
+                # 先校验新 CSR 结构与 int32 边界，再释放旧 PARDISO 句柄并立即清零 _pt 杜绝异常路径 Double-Free
+                new_n_v, ia_v, ja_v = self._validate_and_pack_csr_structure(new_n, ia, ja)
                 if not self._closed and not self._pt_dirty:
                     try:
                         self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
                     except Exception:
                         pass
-                self._n = new_n
-                self._ia = np.ascontiguousarray(ia, dtype=np.int32)
-                self._ja = np.ascontiguousarray(ja, dtype=np.int32)
+                    finally:
+                        self._pt.fill(0)
+                        self._pt_dirty = True
+                        self._closed = True
+                        self._factorized = False
+                self._n = new_n_v
+                self._ia = ia_v
+                self._ja = ja_v
                 self._upper_pattern = new_pattern
                 self._perm = np.zeros(self._n, dtype=np.int32)
                 self._perm_valid = False
@@ -1468,13 +1492,23 @@ class MKLPardisoFactor:
                 self._base_diag = None
                 self._factorized = False
                 self._numeric_version += 1
-                self._closed = False
                 self._has_nonuniform_damping = False
                 self._cholmod_symbolic_factor = None
                 self._cholmod_symbolic_ordering = None
                 self._cholmod_materialized = None
                 self._refresh_diag_index()
-                self._run_symbolic_analysis()
+                # 必须先复位句柄状态标志再执行新符号分析（否则 _call_pardiso(11) 首行 _closed 守卫必抛 RuntimeError）；
+                # 包裹强异常安全恢复块，防止符号分析失败遗留半初始化句柄。
+                self._closed = False
+                self._pt_dirty = False
+                try:
+                    self._run_symbolic_analysis()
+                except Exception:
+                    self._pt.fill(0)
+                    self._closed = True
+                    self._pt_dirty = True
+                    self._factorized = False
+                    raise
             self._upper_pattern = new_pattern
             self.factorize_inplace(a, aat_operand=A_csc, damping=float(beta))
 

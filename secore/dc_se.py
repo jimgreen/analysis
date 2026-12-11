@@ -6160,7 +6160,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             v_end_chk = min(int(self.n_voltage), int(rhs_vec.size))
             dx_tol = max(5e-4, float(step_tol_mul) * float(self.tol))
             if float(step_damp_cur) <= 1e-4:
-                return True, 0.0
+                # 低/无阻尼态严禁盲目返回 True：必须执行真实切空间回代核验（包含电压与辅助状态）
+                pass
             try:
                 pin_c = detect_active_box_pinned_cols(
                     x_vec, rhs_vec, v_cols_box, v_min_bound, v_max_bound, margin=1e-4
@@ -6196,7 +6197,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if dx_u is None or not np.all(np.isfinite(dx_u)):
                     return False, float("inf")
                 v_dx_u = float(np.max(np.abs(dx_u[:v_end_chk]))) if v_end_chk > 0 else float(np.max(np.abs(dx_u)))
-                return bool(v_dx_u <= dx_tol), v_dx_u
+                aux_ok_u = True
+                if v_end_chk < dx_u.size:
+                    aux_scale_u = np.maximum(np.abs(x_vec[v_end_chk:]), 1.0)
+                    aux_dx_u = float(np.max(np.abs(dx_u[v_end_chk:]) / aux_scale_u))
+                    aux_ok_u = bool(aux_dx_u <= max(5e-3, 10.0 * dx_tol))
+                return bool(v_dx_u <= dx_tol and aux_ok_u), v_dx_u
             except Exception:
                 return False, float("inf")
 
@@ -7497,9 +7503,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if v_pin_hi.size:
                         rhs_chk[v_pin_hi] = 0.0
                     sv_chk = np.abs(rhs_chk[vc_chk]) / np.maximum(dg_chk[vc_chk], 1.0)
-                    if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol):
-                        if normal_operand is None and gain is None:
-                            normal_operand = build_weighted_aat_operand(H, weight)
+                    aux_g_ok = True
+                    if self.n_voltage < rhs_chk.size:
+                        aux_sv_chk = np.abs(rhs_chk[self.n_voltage :]) / np.maximum(dg_chk[self.n_voltage :], 1.0)
+                        aux_g_ok = bool(float(np.max(aux_sv_chk)) <= max(5e-3, 5000.0 * self.tol))
+                    if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol) and aux_g_ok:
+                        if normal_operand is None and gain is None and H is not None:
+                            sw_dc_fin = np.sqrt(np.maximum(weight, 0.0))
+                            normal_operand = (diags(sw_dc_fin) @ H).T.tocsc()
                         tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
                             x,
                             np.asarray(H.T @ (weight * residual), dtype=np.float64),
@@ -8089,13 +8100,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
         # 严重污染热启动（flat_start=False）首轮未收敛时，立即在原始全量测集上试探 1 次平启动，
         # 避免陷入错误局部盆地后在 BDR 中耗尽配额误删健康量测
         if (not self.flat_start) and (not result.converged):
+            _snap_fi_dc = snapshot_electric_bdr_runtime(self)
             x_flat_init = self.initial_state(flat=True)
             flat_init_res = self.estimate(
                 base_plan_tables,
                 x0=x_flat_init,
                 verbose=verbose,
                 observability=initial_obs,
-                _shared_aat_solver=init_aat_solver,
+                _shared_aat_solver=None,
                 _skip_terminal_alm=(max_remove > 0),
                 _max_iter_cap=init_dc_iter_cap,
             )
@@ -8104,6 +8116,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if flat_init_res.converged or (np.isfinite(flat_obj_i) and flat_obj_i < 0.5 * prev_obj_i):
                 result = flat_init_res
                 x0 = x_flat_init.copy()
+            else:
+                restore_electric_bdr_runtime(self, _snap_fi_dc)
         huber_warmup_items: Optional[List[BadDataItem]] = None
         init_rt_dc = getattr(self, "_last_estimate_aat_runtime", None)
         hub_solver_dc = (
@@ -8844,6 +8858,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 full_thr = np.full(n_base, float(thr_pair[1]), dtype=np.float64)
                             full_thr[keep_rows_cur] = thr_pair[2]
                             cur_row_thr = full_thr
+                        elif cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
+                            full_thr = np.asarray(cur_row_thr, dtype=np.float64).copy()
+                            full_thr[keep_rows_cur] = float(thr_pair[1])
+                            cur_row_thr = full_thr
                         else:
                             cur_row_thr = None
                     _reset_anchor(result, cur_factor, cur_leverage)
@@ -9013,6 +9031,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     ):
                         _merged_rt = np.asarray(cur_row_thr, dtype=np.float64).copy()
                         _merged_rt[active_mask] = np.asarray(_new_rt, dtype=np.float64)[active_mask]
+                        cur_row_thr = _merged_rt
+                    elif _new_rt is None and cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
+                        _merged_rt = np.asarray(cur_row_thr, dtype=np.float64).copy()
+                        _merged_rt[active_mask] = float(base_threshold)
                         cur_row_thr = _merged_rt
                     else:
                         cur_row_thr = _new_rt

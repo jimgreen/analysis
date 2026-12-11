@@ -164,10 +164,18 @@ class EBook():
             if existing is None:
                 data[blk.name] = blk
                 return
-            # 与 _read_efile_rows 保持同名块合并语义一致，禁止静默覆盖前面同名块数据
-            for col in blk.header_list:
-                if col not in existing.header_list:
-                    existing.header_list.append(col)
+            # 与 _read_efile_rows 保持同名块合并语义一致，禁止静默覆盖前面同名块数据；
+            # 若后续块新增列，同步给旧行补齐默认空值防止写出/读取触发 KeyError。
+            added_cols = [col for col in blk.header_list if col not in existing.header_list]
+            if added_cols:
+                existing.header_list.extend(added_cols)
+                for old_r in existing.data:
+                    for c_new in added_cols:
+                        old_r.setdefault(c_new, "")
+            if existing.header_list:
+                for new_r in blk.data:
+                    for c_ex in existing.header_list:
+                        new_r.setdefault(c_ex, "")
             existing.data.extend(blk.data)
 
         # efile 解析：绝大多数文件没有带空格的引号字段，优先走 str.split 快路径；自动剥离 UTF-8 BOM 并跳过 // 注释。
@@ -181,8 +189,10 @@ class EBook():
                     if line.startswith('</'):  # block end
                         if block_read is None:
                             raise SyntaxError(f"Unexpected closing tag at line {idx + 1} {line} in {file_path}")
-                        _commit_block(block_read)
-                        block_read = None
+                        close_name = line[2:-1].strip() if line.endswith('>') else line[2:].strip()
+                        if not close_name or close_name == block_read.name.split()[0]:
+                            _commit_block(block_read)
+                            block_read = None
                         continue
                     if block_read is not None:
                         _commit_block(block_read)
@@ -209,7 +219,12 @@ class EBook():
         for key, block in self.data.items():
             if ' lv ' in key:
                 key_list = key.split(' lv ')
-                data_dict[key_list[0]] = block.to_dict() | {'lv': int(key_list[1].strip().split('=')[1])}
+                lv_val = 0
+                try:
+                    lv_val = int(key_list[1].strip().split('=')[1])
+                except (IndexError, ValueError):
+                    lv_val = 0
+                data_dict[key_list[0]] = block.to_dict() | {'lv': lv_val}
             else:
                 data_dict[key] = block.to_dict() | {'lv': 0}
         return data_dict
@@ -376,6 +391,10 @@ class _FlatTableRows:
     def __getitem__(self, item):
         return self._materialize()[item]
 
+    def __setitem__(self, item, value):
+        rows = self._materialize()
+        rows[item] = value
+
     def __eq__(self, other):
         if isinstance(other, _FlatTableRows):
             return self._materialize() == other._materialize()
@@ -400,18 +419,34 @@ def _merge_efile_block(data: dict, table_name: str, header: list, rows, lv: int)
     if not rows:
         return
     if not existing["rows"]:
+        if header:
+            existing["header_list"] = list(header)
         existing["rows"] = rows
         return
     prev_list = list(existing["rows"])
     new_list = list(rows)
     if header and prev_header and header != prev_header:
-        pos_map = {col: idx for idx, col in enumerate(header)}
-        aligned = []
-        for r in new_list:
-            aligned.append([r[pos_map[c]] if c in pos_map and pos_map[c] < len(r) else "" for c in prev_header])
-        prev_list.extend(aligned)
-    else:
-        prev_list.extend(new_list)
+        # 两个同名块表头不同时取保序并集，保留新增列并对齐旧行与新行
+        merged_header = list(prev_header)
+        seen_cols = set(merged_header)
+        for col in header:
+            if col not in seen_cols:
+                merged_header.append(col)
+                seen_cols.add(col)
+        prev_pos = {col: idx for idx, col in enumerate(prev_header)}
+        new_pos = {col: idx for idx, col in enumerate(header)}
+        aligned_prev = [
+            [r[prev_pos[c]] if c in prev_pos and prev_pos[c] < len(r) else "" for c in merged_header]
+            for r in prev_list
+        ]
+        aligned_new = [
+            [r[new_pos[c]] if c in new_pos and new_pos[c] < len(r) else "" for c in merged_header]
+            for r in new_list
+        ]
+        existing["header_list"] = merged_header
+        existing["rows"] = aligned_prev + aligned_new
+        return
+    prev_list.extend(new_list)
     existing["rows"] = prev_list
 
 
@@ -596,7 +631,10 @@ def _read_efile_rows(file_path):
         if " lv " in block_name:
             key_list = block_name.split(" lv ")
             table_name = key_list[0]
-            lv = int(key_list[1].strip().split("=")[1])
+            try:
+                lv = int(key_list[1].strip().split("=")[1])
+            except (IndexError, ValueError):
+                lv = 0
         _merge_efile_block(data, table_name, header or [], rows or [], lv)
 
     has_quotes = "'" in text
@@ -622,8 +660,10 @@ def _read_efile_rows(file_path):
         first = line[0]
         if first == "<":
             if line.startswith("</"):
-                finish_block()
-                block_name = header = rows = rows_append = None
+                close_name = line[2:-1].strip() if line.endswith(">") else line[2:].strip()
+                if block_name is not None and (not close_name or close_name == block_name.split()[0]):
+                    finish_block()
+                    block_name = header = rows = rows_append = None
                 continue
             if block_name is not None:
                 finish_block()
@@ -732,7 +772,7 @@ def _row_class_factory(class_name, attrs, converters=None):
         "    values = self.__dict__",
     ]
     for idx, (attr, convert) in enumerate(zip(attrs, converters)):
-        source_expr = f"row[{idx}]"
+        source_expr = f"(row[{idx}] if {idx} < len(row) else '')"
         if convert is _identity_cell:
             init_lines.append(f"    values[{attr!r}] = {source_expr}")
         elif convert is _safe_int_cell:

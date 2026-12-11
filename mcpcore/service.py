@@ -118,9 +118,26 @@ def _default_se_parameters() -> StateEstimationParameters:
 
 
 _PROTECTED_SOURCE_SUBDIRS = frozenset(
-    {".git", "secore", "lfcore", "cacore", "model", "mcpcore", "drawcore", "tests", "scripts"}
+    {
+        ".git",
+        "secore",
+        "lfcore",
+        "cacore",
+        "model",
+        "mcpcore",
+        "drawcore",
+        "simu",
+        "tests",
+        "scripts",
+        "benchmarks",
+        "docs",
+        "__pycache__",
+    }
 )
 _MCP_WRITE_SUFFIXES = frozenset({".e", ".svg", ".rslt", ".n0rslt", ".n1rslt", ".txt", ".json", ".csv"})
+_MCP_FORBIDDEN_READ_SUFFIXES = frozenset(
+    {".py", ".pyc", ".pyo", ".pyd", ".cpp", ".c", ".h", ".hpp", ".dll", ".so", ".env", ".pem", ".key", ".p12"}
+)
 
 
 def _allowed_mcp_roots() -> Tuple[Path, ...]:
@@ -182,7 +199,8 @@ def _validate_mcp_path(
     candidate = resolve_project_file(path) if resolve_project else Path(path)
     raw_expanded = candidate.expanduser()
     try:
-        if for_write and raw_expanded.exists() and raw_expanded.is_symlink():
+        # 悬空符号链接 exists() 返回 False，直接判断 is_symlink() 防止先建悬空链接再写入目标外文件
+        if for_write and raw_expanded.is_symlink():
             raise PermissionError(f"{label}禁止通过符号链接写入: {path}")
         resolved = raw_expanded.resolve(strict=False)
     except OSError as exc:
@@ -200,16 +218,18 @@ def _validate_mcp_path(
     if not in_root:
         raise PermissionError(f"{label}路径越出允许{'写入' if for_write else '访问'}目录范围: {path}")
 
+    proj_root = PROJECT_ROOT.resolve()
+    try:
+        rel_proj = resolved.relative_to(proj_root)
+    except ValueError:
+        rel_proj = None
+
     if for_write:
-        proj_root = PROJECT_ROOT.resolve()
-        try:
-            rel_proj = resolved.relative_to(proj_root)
-            if rel_proj.parts and rel_proj.parts[0] in _PROTECTED_SOURCE_SUBDIRS:
+        if rel_proj is not None:
+            if rel_proj.parts and rel_proj.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
                 raise PermissionError(f"{label}禁止写入受保护项目目录: {path}")
             if len(rel_proj.parts) == 1:
                 raise PermissionError(f"{label}禁止直接写入项目根目录: {path}")
-        except ValueError:
-            pass
         suffix = resolved.suffix.lower()
         valid_suffixes = (
             {s.lower() if s.startswith(".") else f".{s.lower()}" for s in allowed_suffixes}
@@ -218,6 +238,12 @@ def _validate_mcp_path(
         )
         if suffix not in valid_suffixes:
             raise PermissionError(f"{label}输出文件扩展名 {suffix!r} 不在允许列表 {sorted(valid_suffixes)} 内")
+    else:
+        # 只读路径同步拦截 .git/源码目录与非数据敏感文件，防止通过只读工具读取仓库源码或敏感凭据
+        if rel_proj is not None and rel_proj.parts and rel_proj.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
+            raise PermissionError(f"{label}禁止读取受保护项目目录: {path}")
+        if resolved.suffix.lower() in _MCP_FORBIDDEN_READ_SUFFIXES:
+            raise PermissionError(f"{label}禁止读取非数据文件类型 {resolved.suffix!r}: {path}")
     return resolved
 
 
@@ -563,6 +589,22 @@ def run_power_flow(
             "subsystems": {},
         }
 
+        def _sum_alive_p(items) -> float:
+            total = 0.0
+            for obj in items:
+                if int(getattr(obj, "run_stat", 1) or 0) != 1 or not bool(getattr(obj, "is_alive", True)):
+                    continue
+                p_val = getattr(obj, "p", None)
+                if p_val is None:
+                    continue
+                try:
+                    pf = float(p_val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(pf):
+                    total += pf
+            return float(total)
+
         if res is not None:
             if res.ac_calc is not None:
                 ac_nodes = list(res.ac_network.nodes) if res.ac_network is not None else []
@@ -573,8 +615,8 @@ def run_power_flow(
                     "iterations": int(res.ac_calc.iterations),
                     "norm_f": float(res.ac_calc.normF),
                     "node_count": len(ac_nodes),
-                    "total_gen_p_pu": float(sum(float(getattr(g, "p", 0.0)) for g in ac_gens)),
-                    "total_load_p_pu": float(sum(float(getattr(ld, "p", 0.0)) for ld in ac_loads)),
+                    "total_gen_p_pu": _sum_alive_p(ac_gens),
+                    "total_load_p_pu": _sum_alive_p(ac_loads),
                     "nodes_preview": [
                         {
                             "idx": getattr(n, "idx", None),
@@ -595,8 +637,8 @@ def run_power_flow(
                     "iterations": int(res.dc_calc.iterations),
                     "norm_f": float(res.dc_calc.normF),
                     "node_count": len(dc_nodes),
-                    "total_gen_p_pu": float(sum(float(getattr(g, "p", 0.0)) for g in dc_gens)),
-                    "total_load_p_pu": float(sum(float(getattr(ld, "p", 0.0)) for ld in dc_loads)),
+                    "total_gen_p_pu": _sum_alive_p(dc_gens),
+                    "total_load_p_pu": _sum_alive_p(dc_loads),
                     "nodes_preview": [
                         {
                             "idx": getattr(n, "idx", None),
@@ -725,6 +767,19 @@ def run_state_estimation(
         enable_measurement_prefilter=enable_measurement_prefilter,
     )
 
+    # 输出路径校验前移至计算前，非法输出路径立即拒绝零浪费
+    validated_out_e: Optional[Path] = (
+        _validate_mcp_path(
+            output_e_file,
+            label="状态估计输出文件",
+            resolve_project=False,
+            for_write=True,
+            allowed_suffixes=(".e",),
+        )
+        if output_e_file
+        else None
+    )
+
     with (
         _materialize_input_file(model_file, model_text, suffix=".e", label="状态估计模型文件") as m_path,
         _materialize_input_file(meas_file, meas_text, suffix=".meas", label="状态估计量测文件") as z_path,
@@ -752,17 +807,10 @@ def run_state_estimation(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         exported_path: Optional[str] = None
-        if output_e_file and se_result is not None:
-            out_p = _validate_mcp_path(
-                output_e_file,
-                label="状态估计输出文件",
-                resolve_project=False,
-                for_write=True,
-                allowed_suffixes=(".e",),
-            )
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            se_result.write_e_file(out_p)
-            exported_path = str(out_p.resolve())
+        if validated_out_e is not None and se_result is not None:
+            validated_out_e.parent.mkdir(parents=True, exist_ok=True)
+            se_result.write_e_file(validated_out_e)
+            exported_path = str(validated_out_e.resolve())
 
         est_res = estimator.estimate_result
         me_res = getattr(estimator, "multi_energy_result", None)
@@ -1205,23 +1253,28 @@ def render_station_svg(
         render_station_svg as _render_svg_text,
     )
 
+    validated_out_svg: Optional[Path] = (
+        _validate_mcp_path(
+            output_svg_file,
+            label="SVG输出文件",
+            resolve_project=False,
+            for_write=True,
+            allowed_suffixes=(".svg",),
+        )
+        if output_svg_file
+        else None
+    )
+
     with _materialize_input_file(model_file, model_text, suffix=".e", label="厂站 E-file") as path:
         graph = parse_station_graph(path)
         layout = layout_station_graph(graph)
         svg_text = _render_svg_text(graph, layout, title=title)
 
         saved_path: Optional[str] = None
-        if output_svg_file:
-            out_p = _validate_mcp_path(
-                output_svg_file,
-                label="SVG输出文件",
-                resolve_project=False,
-                for_write=True,
-                allowed_suffixes=(".svg",),
-            )
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(svg_text, encoding="utf-8")
-            saved_path = str(out_p.resolve())
+        if validated_out_svg is not None:
+            validated_out_svg.parent.mkdir(parents=True, exist_ok=True)
+            validated_out_svg.write_text(svg_text, encoding="utf-8")
+            saved_path = str(validated_out_svg.resolve())
 
         return _clean_json(
             {

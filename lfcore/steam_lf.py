@@ -60,17 +60,32 @@ class SteamPowerFlowCalc(FluidPowerFlowCalc):
         edge_j_heat_power = -self.edge_flow * (edge_j_enthalpy - feedwater) / 3.6
         edge_heat_loss = edge_i_heat_power + edge_j_heat_power
         # 当汽源/储汽设备处于反向吸汽（source_flow < 0）时，按所在节点真实比焓计算出口比焓与热功率
-        source_node_enthalpy = self.enthalpy[net.source_node_pos]
-        source_enthalpy = np.where(self.source_flow >= 0.0, net.source_enthalpy_set, source_node_enthalpy).astype(
-            np.float64, copy=True
-        )
-        source_temperature = self._steam_temperature(source_enthalpy)
-        source_heat_power = self.source_flow * (source_enthalpy - feedwater) / 3.6
-        load_enthalpy = self.enthalpy[net.load_node_pos].copy()
-        load_temperature = self.temperature[net.load_node_pos].copy()
-        load_heat_power = (
-            net.load_flow_set * (load_enthalpy - net.load_condensate_enthalpy) / 3.6
-        )
+        if net.source_node_pos.size:
+            source_node_enthalpy = self.enthalpy[net.source_node_pos]
+            source_enthalpy = np.where(self.source_flow >= 0.0, net.source_enthalpy_set, source_node_enthalpy).astype(
+                np.float64, copy=True
+            )
+            source_temperature = self._steam_temperature(source_enthalpy)
+            source_heat_power = self.source_flow * (source_enthalpy - feedwater) / 3.6
+        else:
+            source_enthalpy = np.empty(0, dtype=np.float64)
+            source_temperature = np.empty(0, dtype=np.float64)
+            source_heat_power = np.empty(0, dtype=np.float64)
+        if net.load_node_pos.size:
+            load_enthalpy = self.enthalpy[net.load_node_pos].copy()
+            load_temperature = self.temperature[net.load_node_pos].copy()
+            load_flow = (
+                np.asarray(self.lf_result.arrays.get("load_flow", net.load_flow_set), dtype=np.float64)
+                if self.lf_result is not None
+                else np.asarray(net.load_flow_set, dtype=np.float64)
+            )
+            load_heat_power = load_flow * (load_enthalpy - net.load_condensate_enthalpy) / 3.6
+        else:
+            load_enthalpy = np.empty(0, dtype=np.float64)
+            load_temperature = np.empty(0, dtype=np.float64)
+            load_heat_power = np.empty(0, dtype=np.float64)
+        if self.lf_result is None:
+            return
         self.lf_result.arrays.update(
             node_enthalpy=self.enthalpy.copy(),
             node_temperature=self.temperature.copy(),

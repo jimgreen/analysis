@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional, Sequence
@@ -404,7 +405,10 @@ class FluidPowerFlowCalc:
         return devices
 
     def _compact_thermal_network(self, active_islands: Sequence[int]) -> None:
-        net = self.network
+        # 浅拷贝隔离输入 network 对象（保留 warnings 引用以透传告警），避免死岛压缩破坏调用方原始网络
+        orig_net = self.network
+        net = copy.copy(orig_net)
+        self.network = net
         active_islands = np.asarray(active_islands, dtype=np.int64)
         keep_nodes = np.isin(net.node_island, active_islands)
         keep_node_indices = {
@@ -429,6 +433,8 @@ class FluidPowerFlowCalc:
         net.prepare()
 
     def _prepare_empty_thermal_block(self, metadata: dict) -> "FluidPowerFlowCalc":
+        # 浅拷贝隔离输入 network 对象（保留 warnings 引用以透传告警），避免清空破坏调用方原始网络
+        self.network = copy.copy(self.network)
         self.network.nodes = []
         self.network.sources = []
         self.network.storages = []
@@ -767,13 +773,21 @@ class FluidPowerFlowCalc:
         return potential, edge_flow, derivative
 
     def _get_hydraulic_jac_plan(self, net, n_balance: int, n_reg: int, residual_size: int):
-        # 结合弱引用身份校验与拓扑/压比内容摘要，防止 id(net) ABA 复用与原地改参导致脏水力计划命中
+        # 结合弱引用身份校验与完整拓扑/控制类型/节点映射/压力源组内容摘要，防止 ABA 复用或原地改参命中脏水力计划
+        ctrl_sig = tuple(str(c) for c in net.edge_control_type)
+        grp_sig = tuple(tuple(int(s) for s in g) for g in getattr(net, "pressure_source_groups", ()))
         edge_sig = (
             zlib.crc32(np.ascontiguousarray(net.edge_i)),
             zlib.crc32(np.ascontiguousarray(net.edge_j)),
             zlib.crc32(np.ascontiguousarray(net.edge_ratio, dtype=np.float64)),
             zlib.crc32(np.ascontiguousarray(net.passive_edge_pos)),
             zlib.crc32(np.ascontiguousarray(net.regulated_edge_pos)),
+            zlib.crc32(np.ascontiguousarray(net.balance_row_by_node)),
+            zlib.crc32(np.ascontiguousarray(net.free_state_by_node)),
+            zlib.crc32(np.ascontiguousarray(net.source_return_node_pos)) if getattr(net, "source_return_node_pos", None) is not None else 0,
+            zlib.crc32(np.ascontiguousarray(net.source_supply_node_pos)) if getattr(net, "source_supply_node_pos", None) is not None else 0,
+            ctrl_sig,
+            grp_sig,
         )
         key = (id(net), int(n_balance), int(n_reg), int(residual_size), int(self.hydraulic_state_count), edge_sig)
         cached_ref = getattr(self, "_hydraulic_jac_plan_net_ref", None)
@@ -1525,7 +1539,7 @@ class FluidPowerFlowCalc:
                 int(net.supply_temperature_state_by_node[downstream_node]),
                 flow,
             )
-            if not net.node_explicit_return[upstream_node]:
+            if (not net.node_explicit_return[upstream_node]) and (not net.node_explicit_return[downstream_node]):
                 add_transport(
                     edge_pos,
                     int(net.return_temperature_state_by_node[downstream_node]),
@@ -2640,7 +2654,7 @@ class FluidPowerFlowCalc:
         if count > 0:
             ei = net.edge_i
             ej = net.edge_j
-            exp_m = np.asarray(net.node_explicit_return[ei], dtype=bool)
+            exp_m = np.asarray(net.node_explicit_return[ei], dtype=bool) | np.asarray(net.node_explicit_return[ej], dtype=bool)
             if np.any(exp_m):
                 idx_e = np.flatnonzero(exp_m)
                 fe = flow[idx_e]
@@ -3141,7 +3155,7 @@ class FluidPowerFlowCalc:
                     heat_edge_arrays["edge_thermal_active"][edge_pos]
                 )
                 values["thermal_active"] = thermal_active
-                if net.node_explicit_return[i]:
+                if net.node_explicit_return[i] or net.node_explicit_return[j]:
                     values.update(
                         i_temperature=float(
                             heat_edge_arrays["edge_i_temperature"][edge_pos]

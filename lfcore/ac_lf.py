@@ -1340,8 +1340,18 @@ class ACPowerFlowCalc:
             if gen_pv_indices.size:
                 self.slack_node = int(gen_pv_indices[0])
             else:
-                pv_indices = np.where(self.node_type == AC_NODE_TYPE_PV)[0]
-                if pv_indices.size:
+                # 仅挂无有功调节能力 SHUNT_V 的节点禁止被提升为有功平衡机
+                gen_node_set = set(int(p) for p in self.ppc_gen_pos.tolist()) if self.ppc_gen_rows.size else set()
+                shunt_v_only_set = set()
+                if self.ppc_shunt_rows.size:
+                    shunt_ctrls = shunt[self.ppc_shunt_rows, SHUNT_COLS["control_type"]].astype(np.int32, copy=False)
+                    shunt_v_pos = self.ppc_shunt_pos[shunt_ctrls == SHUNT_V]
+                    shunt_v_only_set = {int(p) for p in shunt_v_pos.tolist()} - gen_node_set
+                pv_indices = [
+                    int(p) for p in np.where(self.node_type == AC_NODE_TYPE_PV)[0].tolist()
+                    if int(p) not in shunt_v_only_set
+                ]
+                if pv_indices:
                     self.slack_node = int(pv_indices[0])
             if self.slack_node != -1:
                 self.node_type[self.slack_node] = AC_NODE_TYPE_SLACK
@@ -1991,6 +2001,7 @@ class ACPowerFlowCalc:
             ph_code = int(ACAC_SIDE_CONTROL_CODE["PH"])
             none_code = int(ACAC_SIDE_CONTROL_CODE["NONE"])
             ctrl_list = []
+            seen_ph_nodes = set()
             for p in range(run_rows.size):
                 idx = int(cand[p, ACAC_COLS["idx"]])
                 i_ctrl = ACAC_SIDE_CONTROL_LABEL.get(int(i_code[p]), "PQ")
@@ -2003,6 +2014,14 @@ class ACPowerFlowCalc:
                     raise ValueError(f"不支持的 ACACConverter 控制组合: i={i_ctrl}, j={j_ctrl}")
                 if (i_ctrl == "NONE" and j_ctrl != "PH") or (j_ctrl == "NONE" and i_ctrl != "PH"):
                     raise ValueError(f"不支持的 ACACConverter 控制组合: i={i_ctrl}, j={j_ctrl}")
+                if i_ctrl == "PH":
+                    if int(i_sol[p]) in seen_ph_nodes:
+                        raise ValueError(f"ACACConverter[{idx}] i 侧 PH 构网控制与另一台 ACACConverter PH 端重复")
+                    seen_ph_nodes.add(int(i_sol[p]))
+                if j_ctrl == "PH":
+                    if int(j_sol[p]) in seen_ph_nodes:
+                        raise ValueError(f"ACACConverter[{idx}] j 侧 PH 构网控制与另一台 ACACConverter PH 端重复")
+                    seen_ph_nodes.add(int(j_sol[p]))
                 self._validate_acac_terminal_control(idx, "i", int(i_sol[p]), i_ctrl)
                 self._validate_acac_terminal_control(idx, "j", int(j_sol[p]), j_ctrl)
                 i_v = 1 if i_ctrl in ("PV", "PH") else 0
@@ -3591,6 +3610,9 @@ class ACPowerFlowCalc:
                     tag="ac_lf",
                 )
                 if lm_ok:
+                    _, v_lm, _, _ = self._extract_state_vars(lm_x, update_cache=False)
+                    if v_lm.size and (not np.all(np.isfinite(v_lm)) or bool(np.any(v_lm <= float(self.min_voltage)))):
+                        continue
                     self.converged = True
                     self.x = lm_x
                     self.normF = float(lm_norm)
@@ -3608,6 +3630,42 @@ class ACPowerFlowCalc:
             self.failure_reason = saved_reason
             self._write_back()
         return rc
+
+    def _apply_ac_voltage_positive_step(self, x_cur: np.ndarray, delta: np.ndarray) -> np.ndarray:
+        """牛顿更新前施加极坐标电压幅值正界阻尼与负幅值 (|V|, θ+π) 折叠，杜绝电压穿零落入负幅值伪根。"""
+        if self.n_V <= 0:
+            return x_cur - delta
+        v_start = int(self.n_theta)
+        v_end = v_start + int(self.n_V)
+        v_cur = x_cur[v_start:v_end]
+        dv = delta[v_start:v_end]
+        v_cand = v_cur - dv
+        v_floor = max(float(self.min_voltage), 1.0e-6)
+        step_scale = 1.0
+        crossing = (v_cur > v_floor) & (v_cand <= v_floor) & (dv > 0.0)
+        if np.any(crossing):
+            # 沿全方向按最小安全比例回缩，保证步后全部正电压节点严格停留在正界之上
+            ratios = (v_cur[crossing] - v_floor) / dv[crossing]
+            step_scale = float(np.clip(0.85 * float(np.min(ratios)), 1.0e-3, 1.0))
+        x_next = x_cur - step_scale * delta
+        v_next = x_next[v_start:v_end]
+        neg_mask = v_next < 0.0
+        if np.any(neg_mask):
+            # 极坐标恒等映射：(-|V|, θ) ≡ (|V|, θ + π)
+            v_next[neg_mask] = -v_next[neg_mask]
+            if self.n_theta > 0:
+                neg_nodes = self.V_unknown[neg_mask]
+                theta_pos_map = getattr(self, "_theta_pos_by_node", None)
+                if theta_pos_map is None or theta_pos_map.size != self.N:
+                    theta_pos_map = np.full(self.N, -1, dtype=np.int32)
+                    theta_pos_map[self.theta_unknown] = np.arange(self.n_theta, dtype=np.int32)
+                    self._theta_pos_by_node = theta_pos_map
+                th_cols = theta_pos_map[neg_nodes]
+                valid_th = th_cols >= 0
+                if np.any(valid_th):
+                    cols_upd = th_cols[valid_th]
+                    x_next[cols_upd] = (x_next[cols_upd] + np.pi + np.pi) % (2.0 * np.pi) - np.pi
+        return x_next
 
     def _run_newton_raphson_core(self) -> int:
         """执行单轮牛顿-拉夫逊迭代求解。"""
@@ -3645,8 +3703,13 @@ class ACPowerFlowCalc:
             if self.verbose:
                 print(f"Iter {it + 1}: |F| = {self.normF:.2e}")
 
-            # 收敛判断
+            # 收敛判断（同时强制全部有效节点电压有限且严格大于 min_voltage，杜绝负电压伪解假收敛）
             if self.normF < self.tol:
+                if V.size and (not np.all(np.isfinite(V)) or bool(np.any(V <= float(self.min_voltage)))):
+                    self.failure_reason = f"第 {it + 1} 次迭代出现非物理负/过低电压解 (minV={float(np.min(V)):.4g})"
+                    self.x = x
+                    self._write_back()
+                    return -1
                 if self.verbose:
                     print(f"收敛于第 {it + 1} 次迭代")
                 self.converged = True
@@ -3668,7 +3731,7 @@ class ACPowerFlowCalc:
                     delta = adaptive_factor.solve_reused(F, x, self.normF)
                     if np.all(np.isfinite(delta)):
                         # 使用新数组对象而非原地 x -= delta，防止 _write_back_ppc 中 self._state_x_obj is self.x 误命中旧缓存
-                        x = x - delta
+                        x = self._apply_ac_voltage_positive_step(x, delta)
                         continue
                 except (RuntimeError, ValueError, ArithmeticError):
                     pass
@@ -3716,9 +3779,12 @@ class ACPowerFlowCalc:
                 adaptive_factor.reset()
                 resolved_name, solver_fn = "scipy", spsolve
                 self._linear_solver_resolved, self._linear_solver_fn = "scipy", spsolve
-                delta = spsolve(J, F)
-            # 方程定义为 F(x)=0，这里使用新数组 x_new = x - J^{-1}F，确保不与上一步 _state_x_obj 产生对象身份假命中。
-            x = x - delta
+                try:
+                    delta = spsolve(J, F)
+                except Exception:
+                    delta = np.full(F.shape, np.nan, dtype=np.float64)
+            # 方程定义为 F(x)=0，使用新数组并施加电压幅值正界保护，确保不与上一步 _state_x_obj 产生对象身份假命中。
+            x = self._apply_ac_voltage_positive_step(x, delta)
 
         # 退出前评估末步更新态 x_{k+1} 的真实残差，避免已收敛解被误判失败及 self.x / self.normF 错位
         if self.max_iter > 0:
@@ -3727,6 +3793,11 @@ class ACPowerFlowCalc:
             F_end = self._fill_residual(theta_end, V_end, phi_re_end, phi_im_end, dP_end, dQ_end)
             self.normF = float(np.linalg.norm(F_end, np.inf)) if F_end.size else 0.0
             if np.isfinite(self.normF) and self.normF < self.tol:
+                if V_end.size and (not np.all(np.isfinite(V_end)) or bool(np.any(V_end <= float(self.min_voltage)))):
+                    self.failure_reason = f"末步迭代出现非物理负/过低电压解 (minV={float(np.min(V_end)):.4g})"
+                    self.x = x
+                    self._write_back()
+                    return -1
                 self.converged = True
                 self.x = x
                 self._write_back()

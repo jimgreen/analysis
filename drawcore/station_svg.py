@@ -103,6 +103,7 @@ class StationLayout:
     width: int
     height: int
     crossing_count: int
+    bus_keys: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -702,7 +703,8 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
     adjacency = _station_graph_adjacency(graph)
     components = _station_bay_components(graph, adjacency)
     x_margin = 75.0
-    x_step = min(70.0, 1050.0 / max(1, len(components) - 1))
+    # 设定最小水平间距 70px，间隔增多时动态扩宽画布，杜绝多间隔节点挤叠
+    x_step = max(70.0, min(90.0, 1050.0 / max(1, len(components) - 1)))
     component_x = {
         frozenset(component): x_margin + index * x_step
         for index, component in enumerate(components)
@@ -712,7 +714,7 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         for component, x in component_x.items()
         for key in component
     }
-    width = int(max(920.0, 2 * x_margin + max(0, len(components) - 1) * x_step))
+    width = int(max(920.0, 2 * x_margin + max(0, len(components) - 1) * x_step + 240.0))
     ac_bus_count = sum(1 for n in graph.nodes.values() if n.side == "AC" and _is_bus_node(n))
     dc_bus_count = sum(1 for n in graph.nodes.values() if n.side == "DC" and _is_bus_node(n))
     extra_ac_top = max(0, ac_bus_count - 1) * 34.0
@@ -799,7 +801,15 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         shift_x = 40.0 - min_x
         positions = {k: (px + shift_x, py) for k, (px, py) in positions.items()}
     max_x = max((pos[0] for pos in positions.values()), default=float(width))
-    width = int(max(float(width), max_x + x_margin))
+    # 在最右侧节点之外预留 240px 图例安全净空，防止设备与图例重叠
+    width = int(max(float(width), max_x + x_margin + 240.0))
+
+    # 统计同端点平行重边，按组序号施加对称正交偏置，防止平行双回线完全重合
+    pair_edge_indices: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for idx, edge in enumerate(graph.edges):
+        if edge.source in positions and edge.target in positions:
+            pair_key = (edge.source, edge.target) if edge.source <= edge.target else (edge.target, edge.source)
+            pair_edge_indices[pair_key].append(idx)
 
     routes = {}
     channel_index = 0
@@ -807,6 +817,21 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         if edge.source not in positions or edge.target not in positions:
             continue
         route = _route_station_edge(edge, graph, positions, bus_by_side, channel_index)
+        pair_key = (edge.source, edge.target) if edge.source <= edge.target else (edge.target, edge.source)
+        group = pair_edge_indices.get(pair_key, (idx,))
+        if len(group) > 1:
+            rank = group.index(idx)
+            offset = (rank - (len(group) - 1) / 2.0) * 14.0
+            if abs(offset) > 1e-6 and len(route) >= 2:
+                p0, p1 = route[0], route[-1]
+                if len(route) == 2:
+                    if abs(p0[0] - p1[0]) < 1e-9:
+                        route = [p0, (p0[0] + offset, p0[1]), (p1[0] + offset, p1[1]), p1]
+                    elif abs(p0[1] - p1[1]) < 1e-9:
+                        route = [p0, (p0[0], p0[1] + offset), (p1[0], p1[1] + offset), p1]
+                else:
+                    # 偏移中间正交折线段
+                    route = [route[0]] + [(px + offset, py + offset) for px, py in route[1:-1]] + [route[-1]]
         routes[idx] = route
         if len(route) > 2:
             channel_index += 1
@@ -837,23 +862,30 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         width=width,
         height=height,
         crossing_count=_count_crossings(routes),
+        bus_keys=frozenset(key for key, node in graph.nodes.items() if _is_bus_node(node)),
     )
 
 
 def layout_station_graph(graph: StationGraph) -> StationLayout:
+    # 浅拷贝 nodes 字典隔离布局过程，严禁原地修改调用方传入的 StationGraph.nodes
+    work_graph = StationGraph(
+        nodes=dict(graph.nodes),
+        edges=graph.edges,
+        injections=graph.injections,
+    )
     for side in ("AC", "DC"):
         side_keys = {
             key
-            for key, node in graph.nodes.items()
+            for key, node in work_graph.nodes.items()
             if node.side == side
         }
-        if not side_keys or any(graph.nodes[key].is_bus for key in side_keys):
+        if not side_keys or any(work_graph.nodes[key].is_bus for key in side_keys):
             continue
-        adjacency = _build_adjacency(graph, side)
-        root = _choose_root(graph, side_keys, adjacency)
-        graph.nodes[root] = replace(graph.nodes[root], is_bus=True)
+        adjacency = _build_adjacency(work_graph, side)
+        root = _choose_root(work_graph, side_keys, adjacency)
+        work_graph.nodes[root] = replace(work_graph.nodes[root], is_bus=True)
 
-    return _layout_station_bays(graph)
+    return _layout_station_bays(work_graph)
 
 
 def _svg_points(points: list[tuple[float, float]]) -> str:
@@ -926,19 +958,23 @@ def _device_symbol(edge: StationEdge, placement) -> str:
             rect = f'<rect x="{x - 23:.1f}" y="{y - 12:.1f}" width="46" height="24" rx="3" class="converter"/>'
         else:
             rect = f'<rect x="{x - 16:.1f}" y="{y - 24:.1f}" width="32" height="48" rx="3" class="converter"/>'
+        text_el = f'<text x="{x:.1f}" y="{y:.1f}" class="symbol-label">{html.escape(label)}</text>'
         return (
             f'<g class="converter-device" data-device-name="{html.escape(edge.name)}">'
             f'{rect}'
+            f'{text_el}'
             f'</g>'
         )
     if orientation == "horizontal":
         rect = f'<rect x="{x - 11:.1f}" y="{y - 8:.1f}" width="22" height="16" class="breaker"/>'
     else:
         rect = f'<rect x="{x - 8:.1f}" y="{y - 11:.1f}" width="16" height="22" class="breaker"/>'
+    text_el = f'<text x="{x:.1f}" y="{y:.1f}" class="symbol-label">{html.escape(label)}</text>'
     return (
         f'<g class="two-terminal-device" data-device-name="{html.escape(edge.name)}">'
         f'{terminal_markup}'
         f'{rect}'
+        f'{text_el}'
         f'</g>'
     )
 
@@ -996,6 +1032,7 @@ def _injection_symbol(
         f'<polyline class="injection-lead" points="{_svg_points([source, terminal, lead_end])}" stroke="{color}"/>'
         f'<circle cx="{terminal[0]:.1f}" cy="{terminal[1]:.1f}" r="3.2" class="injection-terminal"/>'
         f'{body}'
+        f'<text x="{symbol[0]:.1f}" y="{symbol[1]:.1f}" class="symbol-label">{html.escape(label)}</text>'
         f'</g>'
     )
 
@@ -1032,9 +1069,12 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         f'<text x="32" y="58" class="subtitle">正交布线：横平竖直；节点数 {len(graph.nodes)}，连接数 {len(graph.edges)}，检测交叉 {layout.crossing_count}</text>',
     ]
 
+    def _is_layout_bus(key: str, node: StationNode) -> bool:
+        return _is_bus_node(node) or key in layout.bus_keys
+
     bus_extents: dict[str, tuple[float, float]] = {}
     for key, node in graph.nodes.items():
-        if not _is_bus_node(node) or key not in layout.positions:
+        if not _is_layout_bus(key, node) or key not in layout.positions:
             continue
         connected_x = []
         for edge in graph.edges:
@@ -1056,9 +1096,9 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         for edge in graph.edges
         if "Converter" in edge.table
         for endpoint in (edge.source, edge.target)
-        if endpoint in graph.nodes and not _is_bus_node(graph.nodes[endpoint])
+        if endpoint in graph.nodes and not _is_layout_bus(endpoint, graph.nodes[endpoint])
     }
-    converter_connection_points: dict[str, tuple[float, float]] = {}
+    converter_connection_points: dict[str, list[tuple[float, float]]] = defaultdict(list)
     converter_placements = {}
     for idx, edge in enumerate(graph.edges):
         if "Converter" not in edge.table:
@@ -1071,10 +1111,16 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
             continue
         converter_placements[idx] = placement
         _segment_index, _center, terminal_a, terminal_b, _orientation = placement
-        if edge.source in graph.nodes and not _is_bus_node(graph.nodes[edge.source]):
-            converter_connection_points[edge.source] = terminal_a
-        if edge.target in graph.nodes and not _is_bus_node(graph.nodes[edge.target]):
-            converter_connection_points[edge.target] = terminal_b
+        if edge.source in graph.nodes and not _is_layout_bus(edge.source, graph.nodes[edge.source]):
+            converter_connection_points[edge.source].append(terminal_a)
+        if edge.target in graph.nodes and not _is_layout_bus(edge.target, graph.nodes[edge.target]):
+            converter_connection_points[edge.target].append(terminal_b)
+
+    def _nearest_converter_anchor(node_key: str, ref_pt: tuple[float, float]) -> tuple[float, float]:
+        anchors = converter_connection_points[node_key]
+        if len(anchors) == 1:
+            return anchors[0]
+        return min(anchors, key=lambda pt: abs(pt[0] - ref_pt[0]) + abs(pt[1] - ref_pt[1]))
 
     def _snap_endpoint_orthogonally(pts: list[tuple[float, float]], new_pt: tuple[float, float], *, at_start: bool) -> list[tuple[float, float]]:
         """将折线首/尾端点改接至换流器端子并保持相邻线段严格正交，杜绝出现斜线。"""
@@ -1145,9 +1191,11 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
             continue
         route = list(route)
         if edge.source in converter_connection_points:
-            route = _snap_endpoint_orthogonally(route, converter_connection_points[edge.source], at_start=True)
+            anchor_s = _nearest_converter_anchor(edge.source, route[1] if len(route) > 1 else route[0])
+            route = _snap_endpoint_orthogonally(route, anchor_s, at_start=True)
         if edge.target in converter_connection_points:
-            route = _snap_endpoint_orthogonally(route, converter_connection_points[edge.target], at_start=False)
+            anchor_t = _nearest_converter_anchor(edge.target, route[-2] if len(route) > 1 else route[-1])
+            route = _snap_endpoint_orthogonally(route, anchor_t, at_start=False)
         route = _simplify_route(route)
         split = _split_route_for_device(edge, route)
         if split is None:
@@ -1184,7 +1232,7 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         if key not in layout.positions:
             continue
         x, y = layout.positions[key]
-        if _is_bus_node(node):
+        if _is_layout_bus(key, node):
             cls = "busbar-ac" if node.side == "AC" else "busbar-dc"
             bus_left, bus_right = bus_extents.get(key, (x - 42.0, x + 42.0))
             parts.append(f'<line x1="{bus_left:.1f}" y1="{y:.1f}" x2="{bus_right:.1f}" y2="{y:.1f}" class="{cls}"/>')

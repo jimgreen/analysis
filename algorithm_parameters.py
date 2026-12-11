@@ -231,18 +231,20 @@ class PowerFlowParameters:
     zero_impedance_threshold: float = DEFAULT_ZERO_IMPEDANCE_THRESHOLD
 
     def __post_init__(self) -> None:
-        if not (isinstance(self.tol, (int, float)) and math.isfinite(self.tol) and self.tol > 0.0):
+        if not (isinstance(self.tol, (int, float)) and not isinstance(self.tol, bool) and math.isfinite(self.tol) and self.tol > 0.0):
             raise ValueError(f"PowerFlowParameters.tol 必须为有限正数，收到 {self.tol!r}")
         if not (isinstance(self.max_iter, int) and not isinstance(self.max_iter, bool) and self.max_iter >= 1):
             raise ValueError(f"PowerFlowParameters.max_iter 必须为 >= 1 的整数，收到 {self.max_iter!r}")
         if not (
             isinstance(self.min_voltage, (int, float))
+            and not isinstance(self.min_voltage, bool)
             and math.isfinite(self.min_voltage)
             and self.min_voltage > 0.0
         ):
             raise ValueError(f"PowerFlowParameters.min_voltage 必须为有限正数，收到 {self.min_voltage!r}")
         if not (
             isinstance(self.divergence_threshold, (int, float))
+            and not isinstance(self.divergence_threshold, bool)
             and math.isfinite(self.divergence_threshold)
             and self.divergence_threshold > 0.0
         ):
@@ -251,6 +253,7 @@ class PowerFlowParameters:
             )
         if not (
             isinstance(self.zero_impedance_threshold, (int, float))
+            and not isinstance(self.zero_impedance_threshold, bool)
             and math.isfinite(self.zero_impedance_threshold)
             and self.zero_impedance_threshold >= 0.0
         ):
@@ -364,18 +367,94 @@ class StateEstimationParameters:
             val = getattr(self, name)
             if not (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0.0):
                 raise ValueError(f"StateEstimationParameters.{name} 必须为有限非负数，收到 {val!r}")
-        if not (math.isfinite(self.voltage_min) and math.isfinite(self.voltage_max) and self.voltage_min < self.voltage_max):
+        if not (
+            isinstance(self.voltage_min, (int, float))
+            and not isinstance(self.voltage_min, bool)
+            and isinstance(self.voltage_max, (int, float))
+            and not isinstance(self.voltage_max, bool)
+            and math.isfinite(self.voltage_min)
+            and math.isfinite(self.voltage_max)
+            and self.voltage_min < self.voltage_max
+        ):
             raise ValueError(
                 f"StateEstimationParameters 要求 voltage_min < voltage_max 且均为有限数，收到 ({self.voltage_min!r}, {self.voltage_max!r})"
             )
         if not (
-            math.isfinite(self.angle_min_deg)
+            isinstance(self.angle_min_deg, (int, float))
+            and not isinstance(self.angle_min_deg, bool)
+            and isinstance(self.angle_max_deg, (int, float))
+            and not isinstance(self.angle_max_deg, bool)
+            and math.isfinite(self.angle_min_deg)
             and math.isfinite(self.angle_max_deg)
             and self.angle_min_deg < self.angle_max_deg
         ):
             raise ValueError(
                 f"StateEstimationParameters 要求 angle_min_deg < angle_max_deg 且均为有限数，收到 ({self.angle_min_deg!r}, {self.angle_max_deg!r})"
             )
+        # 校验预过滤阈值有限性、非负性及上下界有序性
+        if not (
+            isinstance(self.prefilter_dead_island_zero_tol, (int, float))
+            and not isinstance(self.prefilter_dead_island_zero_tol, bool)
+            and math.isfinite(self.prefilter_dead_island_zero_tol)
+            and self.prefilter_dead_island_zero_tol >= 0.0
+        ):
+            raise ValueError(
+                f"StateEstimationParameters.prefilter_dead_island_zero_tol 必须为有限非负数，收到 {self.prefilter_dead_island_zero_tol!r}"
+            )
+        for name in (
+            "prefilter_device_limit_factor",
+            "prefilter_voltage_conflict_pu",
+            "prefilter_dc_pvi_rel_tol",
+            "prefilter_dc_pvi_abs_tol",
+            "prefilter_heat_ts_tr_margin",
+            "prefilter_coupling_conflict_ratio",
+        ):
+            val = getattr(self, name)
+            if val is not None and not (
+                isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0.0
+            ):
+                raise ValueError(f"StateEstimationParameters.{name} 必须为 None 或有限非负数，收到 {val!r}")
+        for name in (
+            "prefilter_voltage_min_pu",
+            "prefilter_voltage_max_pu",
+            "prefilter_power_min_pu",
+            "prefilter_power_max_pu",
+            "prefilter_ac_current_min_pu",
+            "prefilter_dc_current_min_pu",
+            "prefilter_current_max_pu",
+            "prefilter_pressure_min",
+            "prefilter_pressure_max",
+            "prefilter_flow_min",
+            "prefilter_flow_max",
+            "prefilter_temperature_min",
+            "prefilter_temperature_max",
+            "prefilter_enthalpy_min",
+            "prefilter_enthalpy_max",
+            "prefilter_heat_min",
+            "prefilter_heat_max",
+        ):
+            val = getattr(self, name)
+            if val is not None and not (
+                isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+            ):
+                raise ValueError(f"StateEstimationParameters.{name} 必须为 None 或有限数，收到 {val!r}")
+        for lo_name, hi_name in (
+            ("prefilter_voltage_min_pu", "prefilter_voltage_max_pu"),
+            ("prefilter_power_min_pu", "prefilter_power_max_pu"),
+            ("prefilter_ac_current_min_pu", "prefilter_current_max_pu"),
+            ("prefilter_dc_current_min_pu", "prefilter_current_max_pu"),
+            ("prefilter_pressure_min", "prefilter_pressure_max"),
+            ("prefilter_flow_min", "prefilter_flow_max"),
+            ("prefilter_temperature_min", "prefilter_temperature_max"),
+            ("prefilter_enthalpy_min", "prefilter_enthalpy_max"),
+            ("prefilter_heat_min", "prefilter_heat_max"),
+        ):
+            lo_val = getattr(self, lo_name)
+            hi_val = getattr(self, hi_name)
+            if lo_val is not None and hi_val is not None and lo_val > hi_val:
+                raise ValueError(
+                    f"StateEstimationParameters 要求 {lo_name} <= {hi_name}，收到 ({lo_val!r}, {hi_val!r})"
+                )
 
     @property
     def pseudo_measurement_weight(self) -> float:

@@ -186,121 +186,158 @@ def simulate_primary_frequency_response(
         dt_h_step = dt_step / 3600.0
         abs_df = -delta_f if delta_f < 0.0 else delta_f
 
-        new_diesel_total = 0.0
+        # 全隐式向后欧拉分段线性联立求解（无条件 A-稳定）：
+        # 令 x = df/dt，隐式下一步频差 df_next(x) = delta_f + dt_step * x。
+        # 摇摆方程：g(x) = (m_sys + damping * dt_step) * x + damping * delta_f + deficit
+        #                 - sum_j P_diesel_j(x) - sum_i P_storage_i(x) = 0。
+        # 因每台柴发与构网储能功率函数关于 x 均为连续非增分段线性函数，故 g(x) 严格单调递增
+        # （斜率 >= m_sys + damping * dt_step > 0）且存在全局唯一精确根，彻底消除大步长/高下垂数值振荡。
+        diesel_params = []
         for u_idx, unit in enumerate(diesel_units):
-            deadband = unit.deadband_hz
-            if abs_df <= deadband:
-                eff_df = 0.0
-            elif delta_f > 0.0:
-                eff_df = delta_f - deadband
-            else:
-                eff_df = delta_f + deadband
-            ref = -unit.droop_mw_per_hz * eff_df
-            if ref < 0.0:
-                ref = 0.0
-            elif ref > unit.reserve_mw:
-                ref = unit.reserve_mw
             cur_p = diesel_powers[u_idx]
-            # 钳位一阶滞后比例系数 <= 1.0，防止 dt_step > tau 时显式欧拉过冲发散
             alpha_d = 1.0 if dt_step >= unit.time_constant_s else (dt_step / unit.time_constant_s)
-            step_p = (ref - cur_p) * alpha_d
             max_step = unit.ramp_mw_per_s * dt_step
-            if step_p < -max_step:
-                step_p = -max_step
-            elif step_p > max_step:
-                step_p = max_step
-            new_p = cur_p + step_p
-            if new_p < 0.0:
-                new_p = 0.0
-            elif new_p > unit.reserve_mw:
-                new_p = unit.reserve_mw
-            diesel_powers[u_idx] = new_p
-            new_diesel_total += new_p
-        diesel_total = new_diesel_total
+            p_lo_d = max(0.0, cur_p - max_step)
+            p_hi_d = min(unit.reserve_mw, cur_p + max_step)
+            if p_lo_d > p_hi_d:
+                p_lo_d = p_hi_d = min(max(cur_p, 0.0), unit.reserve_mw)
+            diesel_params.append((u_idx, unit, cur_p, alpha_d, p_lo_d, p_hi_d))
 
-        # 构网储能虚拟惯量与摇摆方程隐式联立求解：
-        # M_sys * dfdt = diesel_total + sum_i P_i(dfdt) - deficit - damping * delta_f
-        # 因每台储能 P_i(dfdt) 为分段线性非增函数，该方程存在全局唯一根，彻底消除显式滞后特征根 |lambda|>=1 发散。
         st_params = []
-        base_num = diesel_total - deficit - damping * delta_f
-        m_lin = m_sys
         for u_idx, unit in enumerate(storage_units):
-            deadband = unit.deadband_hz
-            if abs_df <= deadband:
-                eff_df = 0.0
-            elif delta_f > 0.0:
-                eff_df = delta_f - deadband
-            else:
-                eff_df = delta_f + deadband
             alpha = 1.0 if dt_step >= unit.response_time_s else (dt_step / unit.response_time_s)
             cur_p = storage_powers[u_idx]
             soc = storage_socs[u_idx]
-            p_base_i = cur_p + (-unit.droop_mw_per_hz * eff_df - cur_p) * alpha
-            slope_i = alpha * unit.inertia_mw_s_per_hz
             max_dis = max(0.0, (soc - unit.min_soc) * unit.energy_mwh / dt_h_step)
             max_chg = max(0.0, (unit.max_soc - soc) * unit.energy_mwh / dt_h_step)
             p_hi = min(unit.discharge_limit_mw, max_dis)
             p_lo = max(-unit.charge_limit_mw, -max_chg)
             if p_lo > p_hi:
                 p_lo = p_hi = 0.0
-            st_params.append((u_idx, unit, p_base_i, slope_i, p_lo, p_hi))
-            base_num += p_base_i
-            m_lin += slope_i
+            st_params.append((u_idx, unit, cur_p, alpha, p_lo, p_hi))
 
-        # 构网储能虚拟惯量与摇摆方程隐式联立精确解析求解（O(N log N) 分段断点扫描）：
-        # 求解 g(x) = m_sys * x - (base_c + sum_i clip(p_base_i - slope_i * x, p_lo_i, p_hi_i)) = 0
-        # 因 m_sys > 0 且每项 -clip(...) 连续非减，g(x) 严格单调递增且存在全局唯一精确根，彻底杜绝多机 Active-Set 2-周期震荡。
-        base_c = diesel_total - deficit - damping * delta_f
-        if n_storage == 0:
-            dfdt_cur = base_c / m_sys
-        else:
-            # 从 x = -inf 开始：所有 slope_i > 0 的储能均处于上饱和 p_hi_i，slope_i == 0 的储能恒为 clip(p_base_i, p_lo_i, p_hi_i)
-            num_cur = base_c
-            den_cur = m_sys
-            events: list[tuple[float, float, float]] = []
-            for _u_idx, _unit, p_base_i, slope_i, p_lo, p_hi in st_params:
-                if slope_i <= 0.0:
-                    p_const = p_lo if p_base_i < p_lo else (p_hi if p_base_i > p_hi else p_base_i)
-                    num_cur += p_const
-                elif p_hi <= p_lo:
-                    num_cur += p_lo
-                else:
-                    num_cur += p_hi
-                    x_hi = (p_base_i - p_hi) / slope_i
-                    x_lo = (p_base_i - p_lo) / slope_i
-                    # 跨过 x_hi：退出上饱和 (num += p_base_i - p_hi, den += slope_i)
-                    events.append((x_hi, p_base_i - p_hi, slope_i))
-                    # 跨过 x_lo：进入下饱和 (num += p_lo - p_base_i, den -= slope_i)
-                    events.append((x_lo, p_lo - p_base_i, -slope_i))
-            if not events:
-                dfdt_cur = num_cur / den_cur
+        def _eval_diesel_p(x_val: float, cur_p: float, alpha_d: float, p_lo_d: float, p_hi_d: float, unit) -> float:
+            df_n = delta_f + dt_step * x_val
+            db = unit.deadband_hz
+            if df_n > db:
+                eff_df = df_n - db
+            elif df_n < -db:
+                eff_df = df_n + db
             else:
-                events.sort(key=lambda item: item[0])
-                dfdt_cur = None
-                n_ev = len(events)
-                ev_i = 0
-                while ev_i < n_ev:
-                    x_bp = events[ev_i][0]
-                    # 检查根是否位于当前断点左侧（含端点）：den_cur * x_bp >= num_cur
-                    if den_cur * x_bp >= num_cur:
-                        dfdt_cur = num_cur / den_cur
-                        break
-                    # 合并同一坐标 x_bp 处的全部重合断点事件
-                    while ev_i < n_ev and events[ev_i][0] == x_bp:
-                        num_cur += events[ev_i][1]
-                        den_cur += events[ev_i][2]
-                        ev_i += 1
-                if dfdt_cur is None:
-                    dfdt_cur = num_cur / den_cur
+                eff_df = 0.0
+            ref = -unit.droop_mw_per_hz * eff_df
+            if ref < 0.0:
+                ref = 0.0
+            elif ref > unit.reserve_mw:
+                ref = unit.reserve_mw
+            new_p = cur_p + (ref - cur_p) * alpha_d
+            if new_p < p_lo_d:
+                return p_lo_d
+            if new_p > p_hi_d:
+                return p_hi_d
+            return new_p
+
+        def _eval_storage_p(x_val: float, cur_p: float, alpha: float, p_lo: float, p_hi: float, unit) -> float:
+            df_n = delta_f + dt_step * x_val
+            db = unit.deadband_hz
+            if df_n > db:
+                eff_df = df_n - db
+            elif df_n < -db:
+                eff_df = df_n + db
+            else:
+                eff_df = 0.0
+            p_raw = cur_p + (-unit.droop_mw_per_hz * eff_df - unit.inertia_mw_s_per_hz * x_val - cur_p) * alpha
+            if p_raw < p_lo:
+                return p_lo
+            if p_raw > p_hi:
+                return p_hi
+            return p_raw
+
+        def _eval_swing_g(x_val: float) -> float:
+            total_gen = 0.0
+            for _u_idx, unit, cur_p, alpha_d, p_lo_d, p_hi_d in diesel_params:
+                total_gen += _eval_diesel_p(x_val, cur_p, alpha_d, p_lo_d, p_hi_d, unit)
+            for _u_idx, unit, cur_p, alpha, p_lo, p_hi in st_params:
+                total_gen += _eval_storage_p(x_val, cur_p, alpha, p_lo, p_hi, unit)
+            return (m_sys + damping * dt_step) * x_val + damping * delta_f + deficit - total_gen
+
+        # 收集全部可能的精确分段线性折点（死区、饱和、限幅边界）
+        breakpoints: list[float] = [0.0]
+        for _u_idx, unit, cur_p, alpha_d, p_lo_d, p_hi_d in diesel_params:
+            db = unit.deadband_hz
+            breakpoints.append((db - delta_f) / dt_step)
+            breakpoints.append((-db - delta_f) / dt_step)
+            if unit.droop_mw_per_hz > 0.0:
+                breakpoints.append((-db - unit.reserve_mw / unit.droop_mw_per_hz - delta_f) / dt_step)
+                if alpha_d > 0.0:
+                    for bnd in (p_lo_d, p_hi_d):
+                        ref_t = cur_p + (bnd - cur_p) / alpha_d
+                        if 0.0 < ref_t < unit.reserve_mw:
+                            breakpoints.append((-db - ref_t / unit.droop_mw_per_hz - delta_f) / dt_step)
+        for _u_idx, unit, cur_p, alpha, p_lo, p_hi in st_params:
+            db = unit.deadband_hz
+            breakpoints.append((db - delta_f) / dt_step)
+            breakpoints.append((-db - delta_f) / dt_step)
+            if alpha > 0.0:
+                # 3 个死区线性段各自解 p_raw(x) = p_lo / p_hi
+                for sign_db, k_eff in ((0.0, 0.0), (1.0, unit.droop_mw_per_hz), (-1.0, unit.droop_mw_per_hz)):
+                    slope_s = alpha * (unit.inertia_mw_s_per_hz + k_eff * dt_step)
+                    if slope_s > 0.0:
+                        c_s = (1.0 - alpha) * cur_p - alpha * k_eff * (delta_f - sign_db * db)
+                        breakpoints.append((c_s - p_lo) / slope_s)
+                        breakpoints.append((c_s - p_hi) / slope_s)
+
+        breakpoints.sort()
+        uniq_bp = [breakpoints[0]]
+        for bp in breakpoints[1:]:
+            if math.isfinite(bp) and bp - uniq_bp[-1] > 1e-13:
+                uniq_bp.append(bp)
+
+        g_first = _eval_swing_g(uniq_bp[0])
+        g_last = _eval_swing_g(uniq_bp[-1])
+        if g_first >= 0.0:
+            # 根位于最左折点左侧（该半直线无其他折点，g 严格线性）
+            x_left = uniq_bp[0] - max(1.0, abs(g_first) / (m_sys + damping * dt_step) * 2.0)
+            g_left = _eval_swing_g(x_left)
+            denom = g_first - g_left
+            dfdt_cur = uniq_bp[0] if abs(denom) <= 1e-15 else (x_left - g_left * (uniq_bp[0] - x_left) / denom)
+        elif g_last <= 0.0:
+            # 根位于最右折点右侧（该半直线无其他折点，g 严格线性）
+            x_right = uniq_bp[-1] + max(1.0, abs(g_last) / (m_sys + damping * dt_step) * 2.0)
+            g_right = _eval_swing_g(x_right)
+            denom = g_right - g_last
+            dfdt_cur = uniq_bp[-1] if abs(denom) <= 1e-15 else (uniq_bp[-1] - g_last * (x_right - uniq_bp[-1]) / denom)
+        else:
+            # 二分定位唯一相邻折点区间 [x_lo_i, x_hi_i] 满足 g(x_lo_i) <= 0 <= g(x_hi_i)，区间内一步线性插值即得精确根
+            lo_i = 0
+            hi_i = len(uniq_bp) - 1
+            g_lo = g_first
+            g_hi = g_last
+            while hi_i - lo_i > 1:
+                mid_i = (lo_i + hi_i) // 2
+                g_mid = _eval_swing_g(uniq_bp[mid_i])
+                if g_mid <= 0.0:
+                    lo_i = mid_i
+                    g_lo = g_mid
+                else:
+                    hi_i = mid_i
+                    g_hi = g_mid
+            x_l = uniq_bp[lo_i]
+            x_r = uniq_bp[hi_i]
+            denom = g_hi - g_lo
+            dfdt_cur = x_l if abs(denom) <= 1e-15 else (x_l - g_lo * (x_r - x_l) / denom)
+
+        new_diesel_total = 0.0
+        for u_idx, unit, cur_p, alpha_d, p_lo_d, p_hi_d in diesel_params:
+            new_p = _eval_diesel_p(dfdt_cur, cur_p, alpha_d, p_lo_d, p_hi_d, unit)
+            diesel_powers[u_idx] = new_p
+            new_diesel_total += new_p
+        diesel_total = new_diesel_total
 
         new_storage_total = 0.0
         weighted_soc_num = 0.0
-        for u_idx, unit, p_base_i, slope_i, p_lo, p_hi in st_params:
-            p = p_base_i - slope_i * dfdt_cur
-            if p < p_lo:
-                p = p_lo
-            elif p > p_hi:
-                p = p_hi
+        for u_idx, unit, cur_p, alpha, p_lo, p_hi in st_params:
+            p = _eval_storage_p(dfdt_cur, cur_p, alpha, p_lo, p_hi, unit)
             storage_powers[u_idx] = p
             soc = storage_socs[u_idx] - p * (dt_h_step / unit.energy_mwh)
             if soc < unit.min_soc:
@@ -313,8 +350,7 @@ def simulate_primary_frequency_response(
         storage_total = new_storage_total
         weighted_storage_soc = weighted_soc_num * inv_total_storage_energy
 
-        power_balance = diesel_total + storage_total - deficit - damping * delta_f
-        current_dfdt = power_balance / m_sys
+        current_dfdt = dfdt_cur
         f_hz = max(0.0, f_hz + current_dfdt * dt_step)
         t_s += dt_step
 

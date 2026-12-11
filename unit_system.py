@@ -141,35 +141,35 @@ def dc_current_base_ka(power_base_kW: float, vbase_kv: float) -> float:
 
 
 def _scale_attr(obj, attr: str, scale: float) -> None:
-    value = getattr(obj, attr, None)
-    if value is None or value == "" or value == "-":
+    value = _safe_float_value(getattr(obj, attr, None), default=None)
+    if value is None:
         return
-    scale_f = float(scale)
-    if not math.isfinite(scale_f) or abs(scale_f) <= 1e-12:
+    scale_f = _safe_float_value(scale, default=None)
+    if scale_f is None or abs(scale_f) <= 1e-12:
         return
-    setattr(obj, attr, float(value) / scale_f)
+    setattr(obj, attr, value / scale_f)
 
 
 def _scale_attr_in_dict(obj, attr: str, scale: float) -> None:
     values = obj.__dict__
-    value = values.get(attr)
-    if value is None or value == "" or value == "-":
+    value = _safe_float_value(values.get(attr), default=None)
+    if value is None:
         return
-    scale_f = float(scale)
-    if not math.isfinite(scale_f) or abs(scale_f) <= 1e-12:
+    scale_f = _safe_float_value(scale, default=None)
+    if scale_f is None or abs(scale_f) <= 1e-12:
         return
-    values[attr] = float(value) / scale_f
+    values[attr] = value / scale_f
 
 
 def _scale_power_attrs_in_dict(obj, attrs, p_base: float) -> None:
-    scale_f = float(p_base)
-    if not math.isfinite(scale_f) or abs(scale_f) <= 1e-12:
+    scale_f = _safe_float_value(p_base, default=None)
+    if scale_f is None or abs(scale_f) <= 1e-12:
         return
     values = obj.__dict__
     for attr in attrs:
-        value = values.get(attr)
-        if value is not None and value != "" and value != "-":
-            values[attr] = float(value) / scale_f
+        value = _safe_float_value(values.get(attr), default=None)
+        if value is not None:
+            values[attr] = value / scale_f
 
 
 def _any_attr_value(devices, attrs) -> bool:
@@ -184,19 +184,16 @@ def _any_attr_value(devices, attrs) -> bool:
 def _scale_voltage_attr(obj, attr: str, node, settings: UnitSettings) -> None:
     if node is None:
         return
-    raw_vbase = getattr(node, "vbase", None)
-    if raw_vbase is None or raw_vbase == "" or raw_vbase == "-":
-        return
-    vbase_f = float(raw_vbase)
-    if not math.isfinite(vbase_f) or abs(vbase_f) <= 1e-12:
+    vbase_f = _safe_float_value(getattr(node, "vbase", None), default=None)
+    if vbase_f is None or abs(vbase_f) <= 1e-12:
         return
     _scale_attr(obj, attr, settings.u_scale * vbase_f)
 
 def _angle_deg_to_rad(obj, attr: str) -> None:
-    value = getattr(obj, attr, None)
-    if value is None or value == "" or value == "-":
+    value = _safe_float_value(getattr(obj, attr, None), default=None)
+    if value is None:
         return
-    setattr(obj, attr, math.radians(float(value)))
+    setattr(obj, attr, math.radians(value))
 
 
 def normalize_model_named_units(model) -> float:
@@ -440,14 +437,14 @@ def normalize_model_named_units(model) -> float:
             j_ctrl = "NONE"
         i_ctrl = _DCDC_TERMINAL_CONTROL_ALIASES.get(i_ctrl, i_ctrl)
         j_ctrl = _DCDC_TERMINAL_CONTROL_ALIASES.get(j_ctrl, j_ctrl)
-        v_node = j_node if j_ctrl == "V" and i_ctrl == "NONE" else i_node
+        v_node = j_node if (j_ctrl == "V" and i_ctrl != "V") else i_node
         _scale_voltage_attr(conv, "v_set", v_node, settings)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
             _scale_voltage_attr(conv, v_attr, v_node, settings)
         i_scale_base = dc_current_scales.get(conv.i_node)
         j_scale_base = dc_current_scales.get(conv.j_node)
-        # j 侧定电流控制时，i_set 及关联电流限值对应 j 端物理电流，按 j_node 电流基准标幺化
-        i_set_scale_base = j_scale_base if (j_ctrl == "I" and i_ctrl == "NONE") else i_scale_base
+        # j 侧定电流控制（含 i 侧非定流组合）时，i_set 及关联电流限值按 j_node 电流基准标幺化
+        i_set_scale_base = j_scale_base if (j_ctrl == "I" and i_ctrl != "I") else i_scale_base
         if i_set_scale_base is not None:
             _scale_attr_in_dict(conv, "i_set", i_set_scale_base)
             for i_attr in ("i_min", "i_max", "imin", "imax", "rated_current"):
