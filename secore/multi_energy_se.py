@@ -109,8 +109,10 @@ from secore.se_bdr_engine import (
     build_bucketed_cauchy_secant_weights,
     detect_converged_residual_anomaly,
     extract_bound_factor,
+    restore_electric_bdr_runtime,
     run_fast_bdr_screen_stage,
     run_transactional_post_bdr_re_inclusion,
+    snapshot_electric_bdr_runtime,
     try_scaled_woodbury_tail_warm_start,
 )
 from secore.se_math import (
@@ -747,6 +749,22 @@ class MultiEnergyEstimatorMixin:
                 heat_estimator = self.fluid_estimators["heat"]
                 heat_network = heat_estimator.network
                 source_pos = int(heat_flow.device_pos)
+                supply_node = int(heat_network.source_supply_node_pos[source_pos])
+                # 仅当该供水节点为纯源端单热源节点（无多热源共点且无上游混流管道，节点度 <= 1）时，
+                # 热源出口温度严格等于节点混合供温；中间汇流节点（度 >= 2）保持独立耦合出口温度列
+                _ht_deg_supply = int(
+                    np.count_nonzero(np.asarray(heat_network.edge_i, dtype=np.int64) == supply_node)
+                    + np.count_nonzero(np.asarray(heat_network.edge_j, dtype=np.int64) == supply_node)
+                )
+                supply_node_single_source = (
+                    int(
+                        np.count_nonzero(
+                            np.asarray(heat_network.source_supply_node_pos, dtype=np.int64) == supply_node
+                        )
+                    )
+                    == 1
+                    and _ht_deg_supply <= 1
+                )
                 return_node = int(heat_network.source_return_node_pos[source_pos])
                 return_temperature_col = (
                     self.fluid_state_slices["heat"].start
@@ -787,6 +805,7 @@ class MultiEnergyEstimatorMixin:
                         controlled_setpoint=src_setpoint if fixed_src_ctrl else supply_temperature_set,
                         dependent_setpoint=0.0,
                         return_temperature_col=return_temperature_col,
+                        supply_node_single_source=supply_node_single_source,
                         heat_capacity=max(
                             float(heat_network.medium.heat_capacity),
                             1.0e-12,
@@ -1031,6 +1050,7 @@ class MultiEnergyEstimatorMixin:
         self.multi_energy_coupling_prior_weight = float(np.clip(real_w_med, 1.0, 200.0))
         control_measurements = MeasurementList()
         control_initial = []
+        used_heat_ctrl_cols = set()
         prepared = []
         for item in pending:
             coupling = item.coupling
@@ -1096,8 +1116,17 @@ class MultiEnergyEstimatorMixin:
                         control_col = self.multi_energy_state_count + len(control_initial)
                         control_initial.append(float(dependent_setpoint))
                 else:
-                    control_col = self.multi_energy_state_count + len(control_initial)
-                    control_initial.append(float(dependent_setpoint))
+                    reused_t_col = direct_endpoint_state_col(item.heat_temperature)
+                    if (
+                        reused_t_col >= 0
+                        and bool(getattr(item, "supply_node_single_source", False))
+                        and reused_t_col not in used_heat_ctrl_cols
+                    ):
+                        control_col = reused_t_col
+                        used_heat_ctrl_cols.add(reused_t_col)
+                    else:
+                        control_col = self.multi_energy_state_count + len(control_initial)
+                        control_initial.append(float(dependent_setpoint))
                 is_new_coupling_col = control_col >= self.multi_energy_state_count
                 controlled_measurement_rows = (
                     self._multi_energy_endpoint_measurement_rows(item.controlled)
@@ -1222,6 +1251,16 @@ class MultiEnergyEstimatorMixin:
             if direct_fluid_electric and item.controlled is not None:
                 ctrl_ep_row_d = endpoint_jacobians[item.controlled.provider].getrow(item.controlled.row)
                 ctrl_has_state = bool(ctrl_ep_row_d.nnz > 0)
+            controlled_measurement_rows = (
+                self._multi_energy_endpoint_measurement_rows(item.controlled)
+                if item.controlled is not None
+                else ()
+            )
+            dependent_measurement_rows = (
+                self._multi_energy_endpoint_measurement_rows(item.dependent)
+                if item.dependent is not None
+                else ()
+            )
             control_col = -1
             prior_measurement_row = -1
             reused_unit_state_col = direct_endpoint_state_col(endpoint) if direct_fluid_electric else -1
@@ -1234,7 +1273,8 @@ class MultiEnergyEstimatorMixin:
                 control_initial.append(
                     dependent_setpoint if direct_fluid_electric else t1_value
                 )
-                if not direct_fluid_electric:
+                if (not direct_fluid_electric) and (not controlled_measurement_rows):
+                    # 通用耦合（如 Gas2Hydro）与电/气-热保持一致：已有真实测点时跳过静态假先验，无测点时仅挂极微保秩权重
                     prior_measurement_row = measurement_offset + len(control_measurements)
                     control_measurements.append(
                         Measurement(
@@ -1243,22 +1283,12 @@ class MultiEnergyEstimatorMixin:
                             str(coupling.table_name),
                             str(coupling.name),
                             "T1_CONTROL",
-                            self.multi_energy_coupling_prior_weight,
+                            min(float(self.multi_energy_coupling_prior_weight), 1.0e-7),
                             True,
                             t1_value,
                             status=MEAS_STATUS_PSEUDO,
                         )
                     )
-            controlled_measurement_rows = (
-                self._multi_energy_endpoint_measurement_rows(item.controlled)
-                if item.controlled is not None
-                else ()
-            )
-            dependent_measurement_rows = (
-                self._multi_energy_endpoint_measurement_rows(item.dependent)
-                if item.dependent is not None
-                else ()
-            )
             prior_state_col = -1
             if (
                 direct_fluid_electric
@@ -1650,7 +1680,8 @@ class MultiEnergyEstimatorMixin:
             max_f_raw = int(getattr(estimator, "_raw_input_max_idx", 0))
             internal_pseudo_chunks.append((f_st == MEAS_STATUS_PSEUDO) & (f_idx > max_f_raw))
         ctrl_tbl = self._multi_energy_coupling_measurements.table
-        internal_pseudo_chunks.append(np.zeros(int(ctrl_tbl.idx.size), dtype=bool))
+        # 多能耦合内部合成行（ENERGY_BALANCE / T1_CONTROL / COUPLING_STATE_PRIOR）全部标记为内部受保护行
+        internal_pseudo_chunks.append(np.ones(int(ctrl_tbl.idx.size), dtype=bool))
         tables.append(ctrl_tbl)
         combined = _measurement_table_from_measurements(MeasurementList())
         for table in tables:
@@ -2167,9 +2198,9 @@ class MultiEnergyEstimatorMixin:
         ):
             raw_clr: List[int] = []
             st_ov_r: List[int] = []
-            st_ov_c: List[int] = []
-            st_ov_d: List[float] = []
-            hp_plans = []
+            # 按 plans_cur 顺序采用“后者覆写”映射去重（与 _evaluate_multi_energy 覆写语义逐行严格一阶一致，杜绝 COO 累加翻倍）
+            st_ov_map: Dict[int, Tuple[int, float]] = {}
+            hp_owner: Dict[int, Any] = {}
             for plan in plans_cur:
                 is_new_col = self._is_new_coupling_control_col(plan.control_col)
                 if plan.electric_heat or plan.gas_heat:
@@ -2180,19 +2211,22 @@ class MultiEnergyEstimatorMixin:
                             raw_clr.extend(plan.heat_supply_measurement_rows)
                             c_col_i = int(plan.control_col)
                             for row in plan.heat_supply_measurement_rows:
-                                st_ov_r.append(int(row))
-                                st_ov_c.append(c_col_i)
-                                st_ov_d.append(1.0)
+                                r_int = int(row)
+                                hp_owner.pop(r_int, None)
+                                st_ov_map[r_int] = (c_col_i, 1.0)
                         if plan.heat_power_measurement_rows:
                             raw_clr.extend(plan.heat_power_measurement_rows)
-                            hp_plans.append(plan)
+                            for row in plan.heat_power_measurement_rows:
+                                r_int = int(row)
+                                st_ov_map.pop(r_int, None)
+                                hp_owner[r_int] = plan
                     elif is_new_col and plan.dependent_measurement_rows:
                         raw_clr.extend(plan.dependent_measurement_rows)
                         c_col_i = int(plan.control_col)
                         for row in plan.dependent_measurement_rows:
-                            st_ov_r.append(int(row))
-                            st_ov_c.append(c_col_i)
-                            st_ov_d.append(1.0)
+                            r_int = int(row)
+                            hp_owner.pop(r_int, None)
+                            st_ov_map[r_int] = (c_col_i, 1.0)
                 elif (
                     plan.hydrogen_electric
                     or plan.gas_electric
@@ -2203,16 +2237,26 @@ class MultiEnergyEstimatorMixin:
                         raw_clr.extend(plan.dependent_measurement_rows)
                         c_col_i = int(plan.control_col)
                         for row in plan.dependent_measurement_rows:
-                            st_ov_r.append(int(row))
-                            st_ov_c.append(c_col_i)
-                            st_ov_d.append(1.0)
+                            r_int = int(row)
+                            hp_owner.pop(r_int, None)
+                            st_ov_map[r_int] = (c_col_i, 1.0)
                 elif is_new_col and plan.controlled_measurement_rows:
                     raw_clr.extend(plan.controlled_measurement_rows)
                     c_col_i = int(plan.control_col)
                     for row in plan.controlled_measurement_rows:
-                        st_ov_r.append(int(row))
-                        st_ov_c.append(c_col_i)
-                        st_ov_d.append(1.0)
+                        r_int = int(row)
+                        hp_owner.pop(r_int, None)
+                        st_ov_map[r_int] = (c_col_i, 1.0)
+            st_ov_r = list(st_ov_map.keys())
+            st_ov_c = [st_ov_map[r][0] for r in st_ov_r]
+            st_ov_d = [st_ov_map[r][1] for r in st_ov_r]
+            hp_by_plan: Dict[int, Tuple[Any, List[int]]] = {}
+            for r_hp, pl_hp in hp_owner.items():
+                pid = id(pl_hp)
+                if pid not in hp_by_plan:
+                    hp_by_plan[pid] = (pl_hp, [])
+                hp_by_plan[pid][1].append(r_hp)
+            hp_plans = list(hp_by_plan.values())
             valid_clr = sorted({int(r) for r in raw_clr if 0 <= int(r) < n_lj_rows})
             hp_tuple = tuple(hp_plans)
             st_ov_csr = None
@@ -2254,7 +2298,7 @@ class MultiEnergyEstimatorMixin:
                 ov_rows = list(st_cache["st_ov_r"])
                 ov_cols = list(st_cache["st_ov_c"])
                 ov_data = list(st_cache["st_ov_d"])
-                for plan in hp_plans_t:
+                for plan, owned_hp_rows in hp_plans_t:
                     source_flow = float(
                         endpoint_values[plan.heat_flow.provider][plan.heat_flow.row]
                     )
@@ -2281,7 +2325,7 @@ class MultiEnergyEstimatorMixin:
                         * (t_out - t_return)
                         * ep_jac.data[flow_start:flow_stop]
                     ).tolist()
-                    for row in plan.heat_power_measurement_rows:
+                    for row in owned_hp_rows:
                         r_int = int(row)
                         ov_rows.extend([r_int] * (len(flow_cols) + (2 if variable_outlet else 1)))
                         ov_cols.extend(flow_cols)
@@ -2878,870 +2922,884 @@ class MultiEnergyEstimatorMixin:
         _allow_bdr_inexact_stop: bool = False,
         _allow_curvature_stall_handoff: bool = False,
     ) -> EstimateResult:
-        self._prepare_multi_energy_se_layout()
-        x = self._multi_energy_initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
-        if x.size != self.multi_energy_state_count:
-            raise ValueError(
-                f"multi-energy initial state has {x.size} values; expected {self.multi_energy_state_count}"
-            )
-        if measurement_rows is None:
-            cpl_dropped = getattr(self, "_multi_energy_coupling_prefilter_dropped", ())
-            if cpl_dropped:
-                w_all_me = np.asarray(self._multi_energy_weight, dtype=np.float64)
-                rows = np.flatnonzero(np.isfinite(w_all_me) & (w_all_me > 0.0)).astype(np.int64, copy=False)
-            else:
-                rows = np.arange(self.multi_energy_measurement_count, dtype=np.int64)
-        else:
-            rows = np.asarray(measurement_rows, dtype=np.int64)
-        observability = observability or self._multi_energy_observability_analysis(
-            x,
-            measurement_rows=rows,
-        )
-        cached_H = None
-        cache = self._multi_energy_observability_cache
-        if cache is not None and cache.get("result") is observability:
-            cached_x = np.asarray(cache.get("x"), dtype=np.float64)
-            cached_rows = np.asarray(cache.get("measurement_rows"), dtype=np.int64)
-            if (
-                cached_x.shape == x.shape
-                and np.array_equal(cached_x, x)
-                and np.array_equal(cached_rows, rows)
-            ):
-                cached_H = cache.get("H")
-
-        n_me_state = int(self.multi_energy_state_count)
-        target_me_weight = np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
-        weight = target_me_weight
-        me_dt_slice = np.asarray(self._multi_energy_measurement_table.device_type_code, dtype=np.int16)[rows]
-        me_mt_slice = np.asarray(self._multi_energy_measurement_table.meas_type_code, dtype=np.int16)[rows]
-        me_zi_local = np.flatnonzero((me_mt_slice == MEAS_TYPE_FLOW_BALANCE) & (target_me_weight > 100.0))
-        me_elec_zi_local = np.flatnonzero(
-            (
-                np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
-                & (target_me_weight >= 1.0e4)
-            )
-            | (
-                (me_dt_slice == DEVICE_TYPE_DCACConverter)
-                & (me_mt_slice == MEAS_TYPE_P_LOSS_BALANCE)
-                & (target_me_weight > 100.0)
-            )
-        )
-        me_cpl_sl = getattr(self, "multi_energy_coupling_measurement_slice", slice(0, 0))
-        me_cpl_zi_local = (
-            np.flatnonzero((rows >= int(me_cpl_sl.start)) & (rows < int(me_cpl_sl.stop)) & (target_me_weight > 100.0))
-            if int(me_cpl_sl.stop) > int(me_cpl_sl.start)
-            else np.empty(0, dtype=np.int64)
-        )
-        me_bdr_prot_local = (
-            self._bad_data_protected_mask(
-                measurement_table_take(self._multi_energy_measurement_table, rows),
-                is_multi_energy=True,
-            )
-            if (_allow_bdr_inexact_stop or _allow_curvature_stall_handoff)
-            else None
-        )
-        me_tight_local_mask: Optional[np.ndarray] = None
-        if _allow_curvature_stall_handoff:
-            me_tight_local_mask = np.zeros(rows.size, dtype=bool)
-            if me_zi_local.size > 0:
-                me_tight_local_mask[me_zi_local] = True
-            if me_elec_zi_local.size > 0:
-                me_tight_local_mask[me_elec_zi_local] = True
-            if me_cpl_zi_local.size > 0:
-                me_tight_local_mask[me_cpl_zi_local] = True
-            if me_bdr_prot_local is not None and me_bdr_prot_local.size == rows.size:
-                me_tight_local_mask |= me_bdr_prot_local
-        me_curv_stall_streak = 0
-        me_curv_stall_exited = False
-        me_obj_window: List[float] = []
-        me_zi_softened = bool(me_zi_local.size > 0)
-        if me_zi_softened and x0 is not None and _huber_irls_k is None:
-            # 外部热启动（如 BDR 中间批删重估）若流体势场已拉开压差且零注入基本闭合，
-            # 严禁将全网数万个已闭合零注入一刀切降权 500 倍破坏守恒流形导致限步试算目标暴涨误拒
-            warm_pot_spread = True
-            warm_zi_ok = True
-            for fk_w, fest_w in self.fluid_estimators.items():
-                sl_w = self.fluid_state_slices.get(fk_w)
-                if sl_w is not None and fest_w.n_potential > 1:
-                    pot_w = x[sl_w][: fest_w.n_potential]
-                    if float(np.ptp(pot_w)) <= 1.0e-6 * max(float(np.median(np.abs(pot_w))), 1.0):
-                        warm_pot_spread = False
-                        break
-            if warm_pot_spread:
-                ze_w_chk = self._evaluate_multi_energy(x)[rows]
-                res_w_chk = np.empty(rows.size, dtype=np.float64)
-                self._multi_energy_measurement_residual(ze_w_chk, measurement_rows=rows, out=res_w_chk)
-                f_ref_w = 1.0
-                for fk_w, fest_w in self.fluid_estimators.items():
-                    sl_w = self.fluid_state_slices.get(fk_w)
-                    if sl_w is not None:
-                        _, fl_w_arr, _ = fest_w._flow_state_arrays(x[sl_w], need_derivative=False)
-                        if fl_w_arr.size:
-                            f_ref_w = max(f_ref_w, float(np.percentile(np.abs(fl_w_arr), 80)))
-                max_zi_w_rel = float(np.max(np.abs(res_w_chk[me_zi_local]))) / max(f_ref_w, 1.0)
-                if np.isfinite(max_zi_w_rel) and max_zi_w_rel <= 0.25:
-                    me_zi_softened = False
-                else:
-                    warm_zi_ok = False
-            if not warm_pot_spread or not warm_zi_ok:
-                me_zi_softened = True
-        if me_zi_softened:
-            weight = target_me_weight.copy()
-            weight[me_zi_local] = np.minimum(
-                target_me_weight[me_zi_local],
-                np.maximum(50.0, 2.0e-3 * target_me_weight[me_zi_local]),
-            )
-        uniform_weight = self._uniform_weight(weight)
-        weights_are_uniform = uniform_weight is not None
-        weighted_residual = None if weights_are_uniform else np.empty_like(weight)
-        # CholmodAAtNormalEquationSolver 内部已遵守 get_linear_solver_preference() 并在无 MKL/CHOLMOD 时
-        # 自动回退至标幺列均衡 SuperLU，因此 n>=64 始终启用该标幺管线以维持多能数值条件数
-        use_aat = n_me_state >= 64
-        shared_aat_holder = getattr(self, "_bdr_shared_aat_holder", None)
-        if use_aat and isinstance(shared_aat_holder, dict):
-            aat_solver = shared_aat_holder.get("solver")
-            if aat_solver is None or not aat_solver.has_usable_backend():
-                if aat_solver is not None and hasattr(aat_solver, "_reset_pardiso"):
-                    try:
-                        aat_solver._reset_pardiso()
-                    except Exception:
-                        pass
-                aat_solver = CholmodAAtNormalEquationSolver(
-                    assume_fixed_pattern=False, ordering_method="auto", multi_solve=True
+        _saved_fl_snaps = {
+            fk_e: fest_e.snapshot_runtime_state()
+            for fk_e, fest_e in getattr(self, "fluid_estimators", {}).items()
+            if hasattr(fest_e, "snapshot_runtime_state")
+        }
+        try:
+            self._prepare_multi_energy_se_layout()
+            x = self._multi_energy_initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
+            if x.size != self.multi_energy_state_count:
+                raise ValueError(
+                    f"multi-energy initial state has {x.size} values; expected {self.multi_energy_state_count}"
                 )
-                shared_aat_holder["solver"] = aat_solver
-            elif hasattr(aat_solver, "reset_undamped_prediction_state"):
-                aat_solver.reset_undamped_prediction_state()
-        else:
-            aat_solver = (
-                CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto", multi_solve=True)
-                if use_aat
+            if measurement_rows is None:
+                cpl_dropped = getattr(self, "_multi_energy_coupling_prefilter_dropped", ())
+                if cpl_dropped:
+                    w_all_me = np.asarray(self._multi_energy_weight, dtype=np.float64)
+                    rows = np.flatnonzero(np.isfinite(w_all_me) & (w_all_me > 0.0)).astype(np.int64, copy=False)
+                else:
+                    rows = np.arange(self.multi_energy_measurement_count, dtype=np.int64)
+            else:
+                rows = np.asarray(measurement_rows, dtype=np.int64)
+            observability = observability or self._multi_energy_observability_analysis(
+                x,
+                measurement_rows=rows,
+            )
+            cached_H = None
+            cache = self._multi_energy_observability_cache
+            if cache is not None and cache.get("result") is observability:
+                cached_x = np.asarray(cache.get("x"), dtype=np.float64)
+                cached_rows = np.asarray(cache.get("measurement_rows"), dtype=np.int64)
+                if (
+                    cached_x.shape == x.shape
+                    and np.array_equal(cached_x, x)
+                    and np.array_equal(cached_rows, rows)
+                ):
+                    cached_H = cache.get("H")
+
+            n_me_state = int(self.multi_energy_state_count)
+            target_me_weight = np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
+            weight = target_me_weight
+            me_dt_slice = np.asarray(self._multi_energy_measurement_table.device_type_code, dtype=np.int16)[rows]
+            me_mt_slice = np.asarray(self._multi_energy_measurement_table.meas_type_code, dtype=np.int16)[rows]
+            me_zi_local = np.flatnonzero((me_mt_slice == MEAS_TYPE_FLOW_BALANCE) & (target_me_weight > 100.0))
+            me_elec_zi_local = np.flatnonzero(
+                (
+                    np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
+                    & (target_me_weight >= 1.0e4)
+                )
+                | (
+                    np.isin(me_dt_slice, (DEVICE_TYPE_DCACConverter, DEVICE_TYPE_DCDCConverter))
+                    & (me_mt_slice == MEAS_TYPE_P_LOSS_BALANCE)
+                    & (target_me_weight > 100.0)
+                )
+            )
+            me_cpl_sl = getattr(self, "multi_energy_coupling_measurement_slice", slice(0, 0))
+            me_cpl_zi_local = (
+                np.flatnonzero((rows >= int(me_cpl_sl.start)) & (rows < int(me_cpl_sl.stop)) & (target_me_weight > 100.0))
+                if int(me_cpl_sl.stop) > int(me_cpl_sl.start)
+                else np.empty(0, dtype=np.int64)
+            )
+            me_bdr_prot_local = (
+                self._bad_data_protected_mask(
+                    measurement_table_take(self._multi_energy_measurement_table, rows),
+                    is_multi_energy=True,
+                )
+                if (_allow_bdr_inexact_stop or _allow_curvature_stall_handoff)
                 else None
             )
-        aat_plan: Optional[CholmodAAtNormalEquationPlan] = None
-        normal_solver = NormalEquationSolver(assume_fixed_pattern=False)
-        normal_pattern = None
-        z_est = np.empty(rows.size, dtype=np.float64)
-        residual = np.empty_like(z_est)
-        candidate_z_est = np.empty_like(z_est)
-        candidate_residual = np.empty_like(z_est)
-        converged = False
-        objective = np.inf
-        residual_inf = np.inf
-        max_correction = np.inf
-        scaled_correction = np.inf
-        iteration = 0
-        H = None
-        gain = None
-        evaluated_at_final_x = False
-        z_est_valid = False
-        if verbose:
-            _print_iteration_header()
-
-        me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
-        me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
-        me_v_min = float(self.voltage_min)
-        me_v_max = float(self.voltage_max)
-        me_a_min = float(self.angle_min_rad)
-        me_a_max = float(self.angle_max_rad)
-
-        me_fluid_bound_slices: List[Tuple[slice, np.ndarray, np.ndarray]] = []
-        for fname, estimator in self.fluid_estimators.items():
-            sl = self.fluid_state_slices.get(fname)
-            bounds_fn = getattr(estimator, "state_bounds", None)
-            if sl is not None and callable(bounds_fn):
-                lo_f, hi_f = bounds_fn()
-                if lo_f.size == (sl.stop - sl.start):
-                    me_fluid_bound_slices.append((sl, lo_f, hi_f))
-        me_box_lo = np.full(n_me_state, -np.inf, dtype=np.float64)
-        me_box_hi = np.full(n_me_state, np.inf, dtype=np.float64)
-        if me_v_cols.size:
-            me_box_lo[me_v_cols] = float(self.voltage_floor)
-            me_box_hi[me_v_cols] = float(self.voltage_max)
-        me_ang_box = getattr(self, "_multi_energy_angle_cols", None)
-        if me_ang_box is not None and me_ang_box.size:
-            if not (float(self.angle_min_rad) <= -np.pi + 1.0e-9 and float(self.angle_max_rad) >= np.pi - 1.0e-9):
-                me_box_lo[me_ang_box] = float(self.angle_min_rad)
-                me_box_hi[me_ang_box] = float(self.angle_max_rad)
-        cpl_t_box = getattr(self, "_multi_energy_coupling_temp_cols", None)
-        if cpl_t_box is not None and cpl_t_box.size:
-            c_lo_b, c_hi_b = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
-            me_box_lo[cpl_t_box] = float(c_lo_b)
-            me_box_hi[cpl_t_box] = float(c_hi_b)
-        for sl_b, lo_fb, hi_fb in me_fluid_bound_slices:
-            me_box_lo[sl_b] = np.maximum(me_box_lo[sl_b], lo_fb)
-            me_box_hi[sl_b] = np.minimum(me_box_hi[sl_b], hi_fb)
-        if self._multi_energy_fluid_potential_cols.size:
-            me_box_lo[self._multi_energy_fluid_potential_cols] = np.maximum(
-                me_box_lo[self._multi_energy_fluid_potential_cols], 1.0e-12
-            )
-        x = self._apply_multi_energy_state_bounds(x)
-        me_state_scales = self._multi_energy_state_base_scales(x)
-        if (not self.flat_start) and (x0 is None):
-            severe_warm = False
-            if me_v_cols.size:
-                vp_w = x[me_v_cols]
-                if float(vp_w.min()) < 0.88 or float(vp_w.max()) > 1.12:
-                    severe_warm = True
-            if (not severe_warm) and me_a_cols.size:
-                ap_w = x[me_a_cols]
-                if float(np.max(np.abs(ap_w))) > 0.20:
-                    severe_warm = True
-            x_flat_me = x.copy()
-            el_sl = getattr(self, "electric_state_slice", slice(0, 0))
-            if el_sl.stop > el_sl.start and not self._fluid_only:
-                deleg_f = self._delegate()
-                x_flat_me[el_sl] = (
-                    deleg_f.initial_state(flat=True)
-                    if deleg_f is not None
-                    else self.initial_state(flat=True)
-                )
-            for fname, f_est in self.fluid_estimators.items():
-                f_sl = self.fluid_state_slices.get(fname)
-                if f_sl is not None and f_sl.stop > f_sl.start:
-                    x_flat_me[f_sl] = f_est.initial_state(flat_start=True)
-                    if not severe_warm:
-                        fl_diff = np.max(np.abs(x[f_sl] - x_flat_me[f_sl]) / np.maximum(me_state_scales[f_sl], 1.0))
-                        if float(fl_diff) > 0.25:
-                            severe_warm = True
-            if severe_warm:
-                x_flat_me = self._apply_multi_energy_state_bounds(x_flat_me)
-                real_m = (
-                    (target_me_weight > 0.0)
-                    & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
-                    & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
-                    & (target_me_weight <= 1.0e6)
-                )
-                if np.any(real_m):
-                    r_w = self._multi_energy_measurement_residual(self._evaluate_multi_energy(x)[rows], measurement_rows=rows)
-                    r_f = self._multi_energy_measurement_residual(self._evaluate_multi_energy(x_flat_me)[rows], measurement_rows=rows)
-                    w_rm = target_me_weight[real_m]
-                    obj_w_r = float(np.dot(w_rm, r_w[real_m] * r_w[real_m]))
-                    obj_f_r = float(np.dot(w_rm, r_f[real_m] * r_f[real_m]))
-                    wr_w = np.sqrt(w_rm) * np.abs(r_w[real_m])
-                    wr_f = np.sqrt(w_rm) * np.abs(r_f[real_m])
-                    q75_w = float(np.percentile(wr_w, 75))
-                    q75_f = float(np.percentile(wr_f, 75))
-                    med_w = float(np.median(wr_w))
-                    med_f = float(np.median(wr_f))
-                    k85_me = max(1, int(0.85 * wr_w.size))
-                    trim_w = float(np.mean(np.partition(wr_w, k85_me - 1)[:k85_me] ** 2))
-                    trim_f = float(np.mean(np.partition(wr_f, k85_me - 1)[:k85_me] ** 2))
-                    if np.isfinite(obj_f_r) and (
-                        (obj_w_r > 8.0 * max(obj_f_r, 1.0) and obj_w_r > 1.0e3)
-                        or (q75_w > 1.8 * max(q75_f, 1.5) and q75_w > 6.0)
-                        or (trim_w > 3.0 * max(trim_f, 1.5) and trim_w > 12.0)
-                        or (med_w > 1.45 * max(med_f, 1.0) and med_w > 3.0)
-                    ):
-                        x = x_flat_me
-                        me_state_scales = self._multi_energy_state_base_scales(x)
-                        cached_H = None
-
-        for _fk_m0, _fest_m0 in self.fluid_estimators.items():
-            _fest_m0._frozen_restore_mask = None
-            _fest_m0._pipe_law_cliff_guard = None
-            _fest_m0._cur_solve_iter = 1
-            _fsl_m0 = self.fluid_state_slices.get(_fk_m0)
-            if _fsl_m0 is not None and _fest_m0._mixed_active():
-                _fest_m0._refresh_pipe_law_sigma(x[_fsl_m0])
-                cached_H = None
-
-        me_non_pot_mask = np.ones(n_me_state, dtype=bool)
-        if self._multi_energy_fluid_potential_cols.size:
-            me_non_pot_mask[self._multi_energy_fluid_potential_cols] = False
-        c_sl_np = getattr(self, "multi_energy_coupling_state_slice", slice(0, 0))
-        if c_sl_np.stop > c_sl_np.start:
-            me_non_pot_mask[c_sl_np] = False
-        me_flat_abs_ref = np.maximum(np.maximum(1.0, me_state_scales), np.abs(x))
-        for _fk_r, _fest_r in self.fluid_estimators.items():
-            _fsl_r = self.fluid_state_slices.get(_fk_r)
-            if _fsl_r is not None and _fsl_r.stop > _fsl_r.start:
-                _f_flat_r = _fest_r.initial_state(flat_start=True)
-                if _f_flat_r.size == (_fsl_r.stop - _fsl_r.start):
-                    me_flat_abs_ref[_fsl_r] = np.maximum(
-                        np.maximum(1.0, me_state_scales[_fsl_r]),
-                        np.abs(_f_flat_r),
-                    )
-
-        def _me_pot_dyn_ratio(state_vec: np.ndarray) -> np.ndarray:
-            grow_r = np.abs(state_vec) / me_flat_abs_ref
-            for _fk_s, _fest_s in self.fluid_estimators.items():
-                _sl_s = self.fluid_state_slices.get(_fk_s)
-                if _sl_s is not None and _fest_s.n_potential > 0:
-                    _pot_sl = slice(_sl_s.start, _sl_s.start + _fest_s.n_potential)
-                    _sub_max_g = float(np.max(grow_r[_pot_sl]))
-                    if _sub_max_g > 2.0:
-                        grow_r[_pot_sl] = np.maximum(grow_r[_pot_sl], 0.5 * _sub_max_g)
-            return grow_r
-
-        cpl_t_cols_me = getattr(self, "_multi_energy_coupling_temp_cols", np.empty(0, dtype=np.int64))
-        cpl_t_lo_me, cpl_t_hi_me = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
-        me_th_col_mask = np.zeros(n_me_state, dtype=bool)
-        me_pf_col_mask = np.zeros(n_me_state, dtype=bool)
-        # 逐支路水力本构物理通流不变量步长底线：对混合列式无源支路 q_e，取 c_e * sqrt(pi_base)，
-        # 保证无论管径相差多少数量级，单步流量变化引发的本构压降增量恒为 Δ(q²/c²) ≤ O(pi_base)
-        me_flow_step_floor = np.zeros(n_me_state, dtype=np.float64)
-        for _fk_th, _fest_th in self.fluid_estimators.items():
-            _sl_th = self.fluid_state_slices.get(_fk_th)
-            _th_off = int(getattr(_fest_th, "base_supply_temperature", _fest_th.n_potential))
-            if _sl_th is not None:
-                if _fest_th.state_count > _th_off:
-                    me_th_col_mask[_sl_th.start + _th_off : _sl_th.stop] = True
-                _n_pf_th = int(getattr(_fest_th, "n_passive_flow", 0))
-                if _n_pf_th > 0 and _fest_th._mixed_active():
-                    _fnet_th = _fest_th.network
-                    _pe_th = np.asarray(_fnet_th.passive_edge_pos, dtype=np.int64)
-                    if _pe_th.size == _n_pf_th:
-                        _pi_b_th, _ = _fest_th._pipe_law_parameters()
-                        _c_th = np.maximum(np.asarray(_fnet_th.edge_conductance[_pe_th], dtype=np.float64), 1.0e-12)
-                        # 与 alm_projection_state_scales 对齐物理额定压降系数 0.1*pi_base，
-                        # 严格保证 1.5 倍单步流量增量引起的本构压降 <= 0.225*pi_base，杜绝高压气/汽网首步过冲穿零
-                        _q_phys_th = _c_th * float(np.sqrt(max(0.1 * float(_pi_b_th), 1.0e-6)))
-                        _pf_c0 = _sl_th.start + int(getattr(_fest_th, "base_passive_flow", _fest_th.n_potential))
-                        me_flow_step_floor[_pf_c0 : _pf_c0 + _n_pf_th] = _q_phys_th
-                        me_pf_col_mask[_pf_c0 : _pf_c0 + _n_pf_th] = True
-        if cpl_t_cols_me.size > 0:
-            me_th_col_mask[cpl_t_cols_me[(cpl_t_cols_me >= 0) & (cpl_t_cols_me < n_me_state)]] = True
-        me_core_step_mask = (~me_th_col_mask) & (~me_pf_col_mask)
-        # 预提取多能流电侧线性辅助子块（零阻抗开关电流 + 发荷/负荷显式功率），供受阻时新点精确 Golub-Pereyra 变分投影
-        me_el_pq_cols = np.empty(0, dtype=np.int64)
-        me_el_sw_n = 0
-        me_el_sw_re0 = 0
-        me_el_sw_im0 = 0
-        me_el_sw_i_pos = np.empty(0, dtype=np.int64)
-        me_ac_sub_gp = getattr(self, "_ac_sub_estimator", None) if (not self._fluid_only and int(self.electric_state_slice.start) == 0) else None
-        if me_ac_sub_gp is not None:
-            _pq_parts_me = []
-            _ac_pq0 = int(getattr(me_ac_sub_gp, "base_switch_re", getattr(me_ac_sub_gp, "base_gen_p", me_ac_sub_gp.n_state)))
-            if int(me_ac_sub_gp.n_state) > _ac_pq0:
-                _pq_parts_me.append(np.arange(_ac_pq0, int(me_ac_sub_gp.n_state), dtype=np.int64))
-            _el_end_gp = int(self.electric_state_slice.stop)
-            _hyb_s_gp = int(getattr(self, "hybrid_state_start", _el_end_gp))
-            if _el_end_gp > _hyb_s_gp and self._delegate() is None:
-                _pq_parts_me.append(np.arange(_hyb_s_gp, _el_end_gp, dtype=np.int64))
-            if _pq_parts_me:
-                me_el_pq_cols = np.concatenate(_pq_parts_me)
-            me_el_sw_n = int(getattr(me_ac_sub_gp, "n_switch_current", 0))
-            me_el_sw_re0 = int(getattr(me_ac_sub_gp, "base_switch_re", 0))
-            me_el_sw_im0 = int(getattr(me_ac_sub_gp, "base_switch_im", 0))
-            if me_el_sw_n > 0:
-                me_el_sw_i_pos = np.asarray(getattr(me_ac_sub_gp, "zero_current_i", ()), dtype=np.int64)
-        me_el_gp_solver: Optional[CholmodAAtNormalEquationSolver] = None
-        tbal_g_me = getattr(self, "_multi_energy_tbal_global_mask", None)
-        hyd_c_me = getattr(self, "_multi_energy_fluid_hyd_col_mask", None)
-        me_tbal_row_mask: Optional[np.ndarray] = None
-        if (
-            tbal_g_me is not None
-            and hyd_c_me is not None
-            and tbal_g_me.size == self.multi_energy_measurement_count
-            and hyd_c_me.size == n_me_state
-        ):
-            sub_tb = tbal_g_me[rows]
-            if bool(np.any(sub_tb)) and bool(np.any(hyd_c_me)):
-                me_tbal_row_mask = sub_tb
-
-        def _me_state_out_of_bounds(state_vec: np.ndarray) -> bool:
-            if not np.all(np.isfinite(state_vec)):
-                return True
-            if me_v_cols.size:
-                v_part = state_vec[me_v_cols]
-                if float(v_part.min()) < me_v_min or float(v_part.max()) > me_v_max:
-                    return True
-            if me_a_cols.size:
-                a_part = state_vec[me_a_cols]
-                if float(a_part.min()) < me_a_min or float(a_part.max()) > me_a_max:
-                    return True
-            if cpl_t_cols_me.size:
-                ct_part = state_vec[cpl_t_cols_me]
-                if float(ct_part.min()) < cpl_t_lo_me - 1e-6 or float(ct_part.max()) > cpl_t_hi_me + 1e-6:
-                    return True
-            for sl, lo_f, hi_f in me_fluid_bound_slices:
-                f_part = state_vec[sl]
-                if bool(np.any(f_part < lo_f - 1e-6)) or bool(np.any(f_part > hi_f + 1e-6)):
-                    return True
-            return False
-        if me_zi_softened or me_elec_zi_local.size > 0:
-            H_me_init = cached_H if cached_H is not None else self._multi_energy_jacobian_sparse(x)[rows]
-            H_me_csr = H_me_init if getattr(H_me_init, "format", None) == "csr" else H_me_init.tocsr()
-            H_me_pu = H_me_csr.copy()
-            if H_me_pu.nnz > 0:
-                H_me_pu.data = H_me_csr.data * me_state_scales[H_me_csr.indices]
-            me_init_sq = sparse_row_sq_sum(H_me_pu)
-            me_ctrl_s_init = int(self.multi_energy_control_measurement_slice.start)
-            me_real_mask = (rows < me_ctrl_s_init) & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
-            if me_zi_local.size > 0:
-                me_real_mask[me_zi_local] = False
-            if me_elec_zi_local.size > 0:
-                me_real_mask[me_elec_zi_local] = False
-            me_real_e = target_me_weight[me_real_mask] * me_init_sq[me_real_mask]
-            me_valid_e = me_real_e[np.isfinite(me_real_e) & (me_real_e > 1e-12) & (me_real_e < 1e13)]
-            me_soft_ref_e = (
-                max(float(np.percentile(me_valid_e, 85)), 0.25 * float(np.max(me_valid_e)))
-                if me_valid_e.size
-                else 100.0
-            )
-            # 跨能域法方程条件数安全封顶：仅限制超低阻电侧紧平衡罚项在主牛顿循环中的标幺刚度比（流体零注入平启动含零压差瞬态高导数，严禁永久压低其目标紧权重）
-            me_el_zi_capped = False
-            if me_elec_zi_local.size > 0:
-                me_cond_e_cap = min(max(1.0e5 * max(me_soft_ref_e, 100.0), 1.0e8), 2.5e10)
-                el_zi_sq = np.maximum(me_init_sq[me_elec_zi_local], 1.0e-12)
-                over_cond_m = (target_me_weight[me_elec_zi_local] * el_zi_sq) > me_cond_e_cap
-                if np.any(over_cond_m):
-                    ov_loc = me_elec_zi_local[over_cond_m]
-                    target_me_weight[ov_loc] = np.minimum(
-                        target_me_weight[ov_loc],
-                        np.maximum(1.0, me_cond_e_cap / el_zi_sq[over_cond_m]),
-                    )
-                    me_el_zi_capped = True
-                    if not me_zi_softened:
-                        weight = target_me_weight
-            elec_flat_soft_loc = np.empty(0, dtype=np.int64)
-            if x0 is None and _huber_irls_k is None and me_elec_zi_local.size > 0:
-                el_sq_init = np.maximum(me_init_sq[me_elec_zi_local], 1.0e-12)
-                el_spike_m = (target_me_weight[me_elec_zi_local] * el_sq_init) > (500.0 * max(me_soft_ref_e, 100.0))
-                if np.any(el_spike_m):
-                    elec_flat_soft_loc = me_elec_zi_local[el_spike_m]
-            if me_zi_softened:
-                me_zi_max_e = float(np.max(target_me_weight[me_zi_local] * me_init_sq[me_zi_local]))
-                is_me_short_alm_polish = (
-                    (x0 is not None)
-                    and (_max_iter_cap is not None and int(_max_iter_cap) <= 6)
-                    and (not _skip_terminal_alm)
-                    and (_huber_irls_k is None)
-                )
-                if is_me_short_alm_polish or ((x0 is not None) and np.isfinite(me_zi_max_e) and me_zi_max_e <= 5000.0 * max(me_soft_ref_e, 100.0)):
-                    weight = target_me_weight
-                    me_zi_softened = False
-                elif x0 is not None:
-                    # 外部热启动仅对自身刚度超阈的极少数近零压差奇异零注入行做局部封顶软化，保持其余正常零注入紧权重不变
-                    me_zi_sq = np.maximum(me_init_sq[me_zi_local], 1e-12)
-                    me_zi_row_e = target_me_weight[me_zi_local] * me_zi_sq
-                    me_spike_cap = 5000.0 * max(me_soft_ref_e, 100.0)
-                    me_spike_m = me_zi_row_e > me_spike_cap
-                    if np.any(me_spike_m):
-                        weight = target_me_weight.copy()
-                        sp_loc = me_zi_local[me_spike_m]
-                        weight[sp_loc] = np.minimum(
-                            target_me_weight[sp_loc],
-                            np.maximum(1.0, (500.0 * max(me_soft_ref_e, 100.0)) / me_zi_sq[me_spike_m]),
-                        )
-                    else:
-                        weight = target_me_weight
+            me_tight_local_mask: Optional[np.ndarray] = None
+            if _allow_curvature_stall_handoff:
+                me_tight_local_mask = np.zeros(rows.size, dtype=bool)
+                if me_zi_local.size > 0:
+                    me_tight_local_mask[me_zi_local] = True
+                if me_elec_zi_local.size > 0:
+                    me_tight_local_mask[me_elec_zi_local] = True
+                if me_cpl_zi_local.size > 0:
+                    me_tight_local_mask[me_cpl_zi_local] = True
+                if me_bdr_prot_local is not None and me_bdr_prot_local.size == rows.size:
+                    me_tight_local_mask |= me_bdr_prot_local
+            me_curv_stall_streak = 0
+            me_curv_stall_exited = False
+            me_obj_window: List[float] = []
+            me_zi_softened = bool(me_zi_local.size > 0)
+            if me_zi_softened and x0 is not None and _huber_irls_k is None:
+                # 外部热启动（如 BDR 中间批删重估）若流体势场已拉开压差且零注入基本闭合，
+                # 严禁将全网数万个已闭合零注入一刀切降权 500 倍破坏守恒流形导致限步试算目标暴涨误拒
+                warm_pot_spread = True
+                warm_zi_ok = True
+                for fk_w, fest_w in self.fluid_estimators.items():
+                    sl_w = self.fluid_state_slices.get(fk_w)
+                    if sl_w is not None and fest_w.n_potential > 1:
+                        pot_w = x[sl_w][: fest_w.n_potential]
+                        if float(np.ptp(pot_w)) <= 1.0e-6 * max(float(np.median(np.abs(pot_w))), 1.0):
+                            warm_pot_spread = False
+                            break
+                if warm_pot_spread:
+                    ze_w_chk = self._evaluate_multi_energy(x)[rows]
+                    res_w_chk = np.empty(rows.size, dtype=np.float64)
+                    self._multi_energy_measurement_residual(ze_w_chk, measurement_rows=rows, out=res_w_chk)
+                    f_ref_w = 1.0
+                    for fk_w, fest_w in self.fluid_estimators.items():
+                        sl_w = self.fluid_state_slices.get(fk_w)
+                        if sl_w is not None:
+                            _, fl_w_arr, _ = fest_w._flow_state_arrays(x[sl_w], need_derivative=False)
+                            if fl_w_arr.size:
+                                f_ref_w = max(f_ref_w, float(np.percentile(np.abs(fl_w_arr), 80)))
+                    max_zi_w_rel = float(np.max(np.abs(res_w_chk[me_zi_local]))) / max(f_ref_w, 1.0)
+                    if np.isfinite(max_zi_w_rel) and max_zi_w_rel <= 0.25:
                         me_zi_softened = False
-                else:
-                    weight = target_me_weight.copy()
-                    weight[me_zi_local] = np.minimum(
-                        target_me_weight[me_zi_local],
-                        np.maximum(1e-12, (0.15 * me_soft_ref_e) / np.maximum(me_init_sq[me_zi_local], 1e-12)),
-                    )
-                    if elec_flat_soft_loc.size > 0:
-                        weight[elec_flat_soft_loc] = np.minimum(
-                            target_me_weight[elec_flat_soft_loc],
-                            np.maximum(1.0, (50.0 * max(me_soft_ref_e, 100.0)) / np.maximum(me_init_sq[elec_flat_soft_loc], 1e-12)),
-                        )
-            elif elec_flat_soft_loc.size > 0:
+                    else:
+                        warm_zi_ok = False
+                if not warm_pot_spread or not warm_zi_ok:
+                    me_zi_softened = True
+            if me_zi_softened:
                 weight = target_me_weight.copy()
-                weight[elec_flat_soft_loc] = np.minimum(
-                    target_me_weight[elec_flat_soft_loc],
-                    np.maximum(1.0, (50.0 * max(me_soft_ref_e, 100.0)) / np.maximum(me_init_sq[elec_flat_soft_loc], 1e-12)),
+                weight[me_zi_local] = np.minimum(
+                    target_me_weight[me_zi_local],
+                    np.maximum(50.0, 2.0e-3 * target_me_weight[me_zi_local]),
                 )
-                me_zi_softened = True
             uniform_weight = self._uniform_weight(weight)
             weights_are_uniform = uniform_weight is not None
             weighted_residual = None if weights_are_uniform else np.empty_like(weight)
-
-        me_pipe_law_mask = me_mt_slice == MEAS_TYPE_PIPE_LAW
-        has_me_pipe_law = bool(np.any(me_pipe_law_mask))
-        me_hard_eq_base = (
-            me_pipe_law_mask
-            | (me_mt_slice == MEAS_TYPE_FLOW_BALANCE)
-            | np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
-        )
-
-        # 按物理同质子块切分多能状态切片，用于约束感知阻尼度量的分域标幺量测中位曲率底线（杜绝 50% 盲区零注入列阻尼塌缩致千亿步长核爆）
-        me_damp_blocks: List[slice] = []
-        if int(self.electric_state_slice.stop) > int(self.electric_state_slice.start):
-            me_damp_blocks.append(self.electric_state_slice)
-        for _fk_db, _fest_db in self.fluid_estimators.items():
-            _sl_db = self.fluid_state_slices.get(_fk_db)
-            if _sl_db is None:
-                continue
-            _b0 = int(_sl_db.start)
-            _n_pot = int(_fest_db.n_potential)
-            if _n_pot > 0:
-                me_damp_blocks.append(slice(_b0, _b0 + _n_pot))
-            _b_pf = int(getattr(_fest_db, "base_passive_flow", _n_pot))
-            _b_ts = int(getattr(_fest_db, "base_supply_temperature", _fest_db.state_count))
-            if _b_pf > _n_pot:
-                me_damp_blocks.append(slice(_b0 + _n_pot, _b0 + _b_pf))
-            if _b_ts > _b_pf:
-                me_damp_blocks.append(slice(_b0 + _b_pf, _b0 + _b_ts))
-            if int(_fest_db.state_count) > _b_ts:
-                me_damp_blocks.append(slice(_b0 + _b_ts, int(_sl_db.stop)))
-        if int(self.multi_energy_coupling_state_slice.stop) > int(self.multi_energy_coupling_state_slice.start):
-            me_damp_blocks.append(self.multi_energy_coupling_state_slice)
-
-        def _me_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
-            """约束感知分域一致阻尼度量：
-            1) 有真实量测或伪量测支撑的列（d_m > 1e-6）严格保留其真实量测曲率 d_m，绝不被硬约束罚权放大锁喉，也不抬升伪量测；
-            2) 完全无量测覆盖的纯硬约束盲区列（d_m <= 1e-6 且活跃）按同物理子块受测列的中位量测曲率施加统一标幺信赖域底线
-               （若整块纯盲则优先参考所属流体子域势能块的中位量测曲率），彻底杜绝盲区近奇异节点/管道因阻尼塌缩或硬罚权锁喉。
-            """
-            out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
-            fluid_pot_ref: Dict[str, Optional[float]] = {}
-            for _fk_pr, _fest_pr in self.fluid_estimators.items():
-                _sl_pr = self.fluid_state_slices.get(_fk_pr)
-                _np_pr = int(getattr(_fest_pr, "n_potential", 0))
-                if _sl_pr is None or _np_pr <= 0:
-                    continue
-                _dm_p = d_m_in[int(_sl_pr.start) : min(n_me_state, int(_sl_pr.start) + _np_pr)]
-                _pos_p = _dm_p > 1.0e-6
-                fluid_pot_ref[_fk_pr] = float(np.median(_dm_p[_pos_p])) if bool(np.any(_pos_p)) else None
-            for _sl_b in me_damp_blocks:
-                _dm_s = d_m_in[_sl_b]
-                _dg_s = diag_full_in[_sl_b]
-                if _dm_s.size == 0:
-                    continue
-                _blind = (_dm_s <= 1.0e-6) & (_dg_s > 1.0e-12)
-                if not bool(np.any(_blind)):
-                    continue
-                _pos = _dm_s > 1.0e-6
-                if bool(np.any(_pos)):
-                    _d_flr = 0.25 * float(np.median(_dm_s[_pos]))
-                    out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
-                else:
-                    _ref_p_b: Optional[float] = None
-                    _b_st = int(_sl_b.start or 0)
-                    for _fk_pr, _sl_pr in self.fluid_state_slices.items():
-                        if int(_sl_pr.start) <= _b_st < int(_sl_pr.stop):
-                            _ref_p_b = fluid_pot_ref.get(_fk_pr)
-                            break
-                    if _ref_p_b is not None:
-                        out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], 0.25 * _ref_p_b), out_d[_sl_b])
-                    else:
-                        out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
-            return _me_passive_flow_damp_floor(out_d, d_m_in)
-
-        def _me_passive_flow_damp_floor(d_in: np.ndarray, d_m_ref: Optional[np.ndarray] = None) -> np.ndarray:
-            """零流奇异被动管道列物理信赖域底线（按同子域量测中位曲率封顶，杜绝非零流切向锁死）。"""
-            if not has_me_pipe_law:
-                return d_in
-            out_d = d_in.copy()
-            for _fk_pf, _fest_pf in self.fluid_estimators.items():
-                _sl_pf = self.fluid_state_slices.get(_fk_pf)
-                _n_pf = int(getattr(_fest_pf, "n_passive_flow", 0))
-                if _sl_pf is None or not _fest_pf._mixed_active() or _n_pf <= 0:
-                    continue
-                _c0 = int(_sl_pf.start + _fest_pf.base_passive_flow)
-                _c1 = int(_sl_pf.start + _fest_pf.base_supply_temperature)
-                if _c1 > n_me_state or (_c1 - _c0) != _n_pf:
-                    continue
-                _meas_ref_pf: Optional[float] = None
-                if d_m_ref is not None and int(_fest_pf.n_potential) > 0:
-                    _p0 = int(_sl_pf.start)
-                    _p1 = min(n_me_state, _p0 + int(_fest_pf.n_potential))
-                    if _p1 > _p0:
-                        _dm_pot_me = d_m_ref[_p0:_p1]
-                        _pos_pot_me = _dm_pot_me > 1.0e-6
-                        if bool(np.any(_pos_pot_me)):
-                            _meas_ref_pf = float(np.median(_dm_pot_me[_pos_pot_me]))
-                _q_cur = np.asarray(x[_c0:_c1], dtype=np.float64)
-                _sc_q = me_state_scales[_c0:_c1]
-                _d_ref = _fest_pf.passive_flow_damping_floor(_q_cur, _sc_q, meas_ref_diag=_meas_ref_pf)
-                out_d[_c0:_c1] = np.maximum(out_d[_c0:_c1], _d_ref)
-            return out_d
-
-        _me_solve_state: Dict[str, Any] = {
-            "clean_unscaled": False,
-            "H_eff": None,
-            "causal_truncated": False,
-            "h0_scale": None,
-            "fallback_damping": 0.0,
-        }
-
-        # 预提取多能流电侧全系电流幅值测点（零阻/支路/变压器/负荷/发电机/ACAC/换流器 I_AC），
-        # 在标幺联合正规方程中注入精确半正定二阶锥曲率 V_pu @ V_pu^T，消除电-气/电-热/电-氢联合网稀疏盲区曲率失配
-        me_ac_sub = None
-        me_ac_curv_specs: Dict[str, object] = {}
-        me_conv_i_ac_spec = None
-        if (
-            not self._fluid_only
-            and int(self.electric_state_slice.start) == 0
-            and getattr(self, "_ac_sub_estimator", None) is not None
-        ):
-            _ac_sub_c = self._ac_sub_estimator
-            _n_el_meas = len(self.active_measurements)
-            if _n_el_meas > 0 and int(getattr(_ac_sub_c, "n_state", 0)) > 0:
-                _el_g2l = np.full(_n_el_meas, -1, dtype=np.int64)
-                _el_in_rows = rows < _n_el_meas
-                if bool(np.any(_el_in_rows)):
-                    _el_g2l[rows[_el_in_rows]] = np.flatnonzero(_el_in_rows)
-                    _raw_specs: Dict[str, object] = {}
-                    _deleg_c = self._delegate()
-                    if _deleg_c is _ac_sub_c:
-                        _ac_pt_me = _ac_sub_c._measurement_plan_tables_for(self.active_measurements)
-                        _raw_specs = _ac_sub_c._extract_ac_current_curvature_specs(_ac_pt_me, row_map=_el_g2l)
-                    else:
-                        _hyb_blk_me = self._measurement_blocks_for(self.active_measurements)
-                        _ac_blk_me = _hyb_blk_me["ac"]
-                        if len(_ac_blk_me.measurements) > 0:
-                            _ac_pt_me = _ac_sub_c._measurement_plan_tables_for(
-                                self._sub_measurement_runtime_input(_ac_blk_me)
-                            )
-                            _ac_rm_me = _el_g2l[np.asarray(_ac_blk_me.rows, dtype=np.int64)]
-                            _raw_specs = _ac_sub_c._extract_ac_current_curvature_specs(_ac_pt_me, row_map=_ac_rm_me)
-                        _conv_bkt = self._hybrid_measurement_plan_for(self.active_measurements, _hyb_blk_me).dcac_i_ac
-                        if _conv_bkt.rows.size > 0:
-                            _conv_loc = _el_g2l[np.asarray(_conv_bkt.rows, dtype=np.int64)]
-                            _conv_ok = _conv_loc >= 0
-                            if bool(np.any(_conv_ok)):
-                                me_conv_i_ac_spec = (_conv_bkt, _conv_loc, _conv_ok)
-                    if _raw_specs.get("has_any", False):
-                        _filt_specs: Dict[str, object] = {"switch": None, "branch": None, "pq_current": None}
-                        _sw_s = _raw_specs.get("switch")
-                        if _sw_s is not None:
-                            _r, _c1, _c2 = _sw_s
-                            _m = _r >= 0
-                            if bool(np.any(_m)):
-                                _filt_specs["switch"] = (_r[_m], _c1[_m], _c2[_m])
-                        _bt_s = _raw_specs.get("branch")
-                        if _bt_s is not None:
-                            _r = _bt_s["rows"]
-                            _m = _r >= 0
-                            if bool(np.any(_m)):
-                                _filt_specs["branch"] = {
-                                    k: (v[_m] if isinstance(v, np.ndarray) and v.shape[0] == _r.shape[0] else v)
-                                    for k, v in _bt_s.items()
-                                }
-                        _pq_s = _raw_specs.get("pq_current")
-                        if _pq_s is not None:
-                            _r, _cp, _cq, _np_pos = _pq_s
-                            _m = _r >= 0
-                            if bool(np.any(_m)):
-                                _filt_specs["pq_current"] = (_r[_m], _cp[_m], _cq[_m], _np_pos[_m])
-                        _filt_specs["has_any"] = bool(
-                            _filt_specs["switch"] is not None
-                            or _filt_specs["branch"] is not None
-                            or _filt_specs["pq_current"] is not None
-                        )
-                        if _filt_specs["has_any"]:
-                            me_ac_curv_specs = _filt_specs
-                            me_ac_sub = _ac_sub_c
-
-        has_me_ac_curv = bool(me_ac_curv_specs.get("has_any", False) or me_conv_i_ac_spec is not None)
-
-        def _build_me_ac_curvature_pu(
-            state_vec: np.ndarray,
-            res_cur: np.ndarray,
-            damping_val: float,
-            pinned_mask: Optional[np.ndarray],
-        ):
-            """在标幺状态空间构造多能流电侧精确半正定电流锥曲率因子 V_pu = D_x * V_curv。"""
-            if not has_me_ac_curv:
-                return None, None
-            include_reg = bool(iteration >= 3 or damping_val > 0.0 or backtrack_streak > 0)
-            parts = []
-            if me_ac_sub is not None and me_ac_curv_specs.get("has_any", False):
-                V_ac, ok_ac = me_ac_sub._build_ac_current_curvature_matrix(
-                    me_ac_curv_specs,
-                    state_vec,
-                    res_cur,
-                    weight,
-                    n_state=n_me_state,
-                    include_regular_ac_curv=include_reg,
-                )
-                if ok_ac and V_ac is not None:
-                    parts.append(V_ac)
-            if me_conv_i_ac_spec is not None:
-                _cb, _cloc, _cok = me_conv_i_ac_spec
-                _ac_xc, _dc_xc, _hyb_xc = self._split_state(state_vec[self.electric_state_slice])
-                _vac_c = _cb.v_default.copy()
-                if _cb.v_any_x:
-                    _vac_c[_cb.v_use_x] = _ac_xc[_cb.v_x_index]
-                V_cv, ok_cv = build_converter_current_curvature_columns(
-                    n_me_state,
-                    _cloc[_cok],
-                    _cb.jcol_p[_cok],
-                    _cb.jcol_q[_cok],
-                    _vac_c[_cok],
-                    _hyb_xc[_cb.hx_p[_cok]],
-                    _hyb_xc[_cb.hx_q[_cok]],
-                    res_cur,
-                    weight,
-                    min_v=float(self.min_current_voltage),
-                    min_curv=1e-8 if include_reg else 10.0,
-                    min_rel_neg=0.0 if include_reg else 0.85,
-                    light_i_gate=0.0,
-                )
-                if ok_cv and V_cv is not None:
-                    parts.append(V_cv)
-            if not parts:
-                return None, None
-            V_mat = parts[0].copy() if len(parts) == 1 else sp_hstack(parts, format="csc")
-            if getattr(V_mat, "format", None) != "csc":
-                V_mat = V_mat.tocsc()
-            if V_mat.nnz == 0:
-                return None, None
-            has_p = pinned_mask is not None and bool(np.any(pinned_mask))
-            sc_v = np.where(pinned_mask, 0.0, me_state_scales) if has_p else me_state_scales
-            V_mat.data = V_mat.data * sc_v[V_mat.indices]
-            curv_d = np.bincount(V_mat.indices, weights=V_mat.data * V_mat.data, minlength=n_me_state)
-            return V_mat, curv_d
-
-        def _solve_me_step(
-            H_cur,
-            res_cur: np.ndarray,
-            damping_val: float,
-            pinned_mask: Optional[np.ndarray] = None,
-        ):
-            """在电-气-热-水统一无量纲标幺状态空间 x_pu = x / D_x 下组装求解正规方程，再还原物理增量 dx = D_x * dx_pu。"""
-            nonlocal aat_plan, normal_pattern, gain
-            _me_solve_state["clean_unscaled"] = False
-            _me_solve_state["H_eff"] = None
-            _me_solve_state["causal_truncated"] = False
-            _me_solve_state["h0_scale"] = None
-            _me_solve_state["fallback_damping"] = 0.0
-            has_pin = pinned_mask is not None and bool(np.any(pinned_mask))
-            V_curv_pu, curv_diag_pu = _build_me_ac_curvature_pu(x, res_cur, damping_val, pinned_mask)
-            has_curv_cols = V_curv_pu is not None and curv_diag_pu is not None
-            if (
-                tbal_causal_active
-                and me_tbal_row_mask is not None
-                and hyd_c_me is not None
-                and is_sparse_matrix(H_cur)
-                and H_cur.nnz > 0
-                and int(H_cur.shape[0]) == me_tbal_row_mask.size
-                and int(H_cur.shape[1]) == hyd_c_me.size
-            ):
-                # 物理单向因果 Gauss-Newton 算子（Hydraulic -> Thermal Causal Decoupling）：
-                # 与单域 FluidStateEstimator 对齐，阻断多能联合雅可比中热/汽节点混合守恒残差对水力压力势能列的反向寄生导数，
-                # 消除偏置初值微流奇点拖垮多侧 10 万维联合正规方程及蒸汽压力漂移，且保持稀疏 indices/indptr 恒定零重编译
-                H_csr_c = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
-                _hc_cache = _me_solve_state.get("_hyd_cross_cache")
-                if (
-                    _hc_cache is not None
-                    and _hc_cache[0] == H_csr_c.shape
-                    and _hc_cache[1] == int(H_csr_c.nnz)
-                    and (_hc_cache[2] is H_csr_c.indptr or np.array_equal(_hc_cache[2], H_csr_c.indptr))
-                    and (_hc_cache[3] is H_csr_c.indices or np.array_equal(_hc_cache[3], H_csr_c.indices))
-                ):
-                    hyd_cross_me, _has_hyd_cross = _hc_cache[4], _hc_cache[5]
-                else:
-                    row_ids_me = np.repeat(np.arange(int(H_csr_c.shape[0]), dtype=np.intp), np.diff(H_csr_c.indptr))
-                    hyd_cross_me = me_tbal_row_mask[row_ids_me] & hyd_c_me[H_csr_c.indices]
-                    _has_hyd_cross = bool(np.any(hyd_cross_me))
-                    _me_solve_state["_hyd_cross_cache"] = (
-                        H_csr_c.shape,
-                        int(H_csr_c.nnz),
-                        H_csr_c.indptr.copy(),
-                        H_csr_c.indices.copy(),
-                        hyd_cross_me,
-                        _has_hyd_cross,
+            # CholmodAAtNormalEquationSolver 内部已遵守 get_linear_solver_preference() 并在无 MKL/CHOLMOD 时
+            # 自动回退至标幺列均衡 SuperLU，因此 n>=64 始终启用该标幺管线以维持多能数值条件数
+            use_aat = n_me_state >= 64
+            shared_aat_holder = getattr(self, "_bdr_shared_aat_holder", None)
+            if use_aat and isinstance(shared_aat_holder, dict):
+                aat_solver = shared_aat_holder.get("solver")
+                if aat_solver is None or not aat_solver.has_usable_backend():
+                    if aat_solver is not None and hasattr(aat_solver, "_reset_pardiso"):
+                        try:
+                            aat_solver._reset_pardiso()
+                        except Exception:
+                            pass
+                    aat_solver = CholmodAAtNormalEquationSolver(
+                        assume_fixed_pattern=False, ordering_method="auto", multi_solve=True
                     )
-                if _has_hyd_cross:
-                    H_cur = H_csr_c.copy()
-                    H_cur.data[hyd_cross_me] = 0.0
-                    _me_solve_state["causal_truncated"] = True
-            if use_aat and aat_solver is not None and is_sparse_matrix(H_cur) and H_cur.nnz > 0:
-                H_csr = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
-                if not H_csr.has_sorted_indices:
-                    H_csr.sort_indices()
-                if aat_plan is None or not aat_plan.matches(H_csr):
-                    aat_plan = CholmodAAtNormalEquationPlan.from_jacobian(H_csr)
-                A_csc, rhs_vec = aat_plan.assemble(
-                    H_csr,
-                    res_cur,
-                    weight,
-                    assume_fixed_weights=False,
-                    copy_rhs=False,
-                    assume_pattern_matches=True,
+                    shared_aat_holder["solver"] = aat_solver
+                elif hasattr(aat_solver, "reset_undamped_prediction_state"):
+                    aat_solver.reset_undamped_prediction_state()
+            else:
+                aat_solver = (
+                    CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto", multi_solve=True)
+                    if use_aat
+                    else None
                 )
-                # 统一标幺化：A_pu = D_x * A_csc，rhs_pu = D_x * rhs_vec（无阻尼步与阻尼步全程消除跨能域尺度差）
-                A_pu = A_csc.copy()
-                A_pu.data = A_csc.data * me_state_scales[A_csc.indices]
-                rhs_pu = rhs_vec * me_state_scales
-                pinned_cols_me = np.flatnonzero(pinned_mask).astype(np.intp, copy=False) if has_pin else np.empty(0, dtype=np.intp)
-                if has_pin:
-                    A_pu.data[pinned_mask[A_pu.indices]] = 0.0
-                    rhs_pu = np.where(pinned_mask, 0.0, rhs_pu)
-                diag_pu = np.bincount(
-                    A_pu.indices,
-                    weights=A_pu.data * A_pu.data,
-                    minlength=n_me_state,
+            aat_plan: Optional[CholmodAAtNormalEquationPlan] = None
+            normal_solver = NormalEquationSolver(assume_fixed_pattern=False)
+            normal_pattern = None
+            z_est = np.empty(rows.size, dtype=np.float64)
+            residual = np.empty_like(z_est)
+            candidate_z_est = np.empty_like(z_est)
+            candidate_residual = np.empty_like(z_est)
+            converged = False
+            objective = np.inf
+            residual_inf = np.inf
+            max_correction = np.inf
+            scaled_correction = np.inf
+            iteration = 0
+            H = None
+            gain = None
+            evaluated_at_final_x = False
+            z_est_valid = False
+            if verbose:
+                _print_iteration_header()
+
+            me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
+            me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
+            me_v_min = float(self.voltage_min)
+            me_v_max = float(self.voltage_max)
+            me_a_min = float(self.angle_min_rad)
+            me_a_max = float(self.angle_max_rad)
+
+            me_fluid_bound_slices: List[Tuple[slice, np.ndarray, np.ndarray]] = []
+            for fname, estimator in self.fluid_estimators.items():
+                sl = self.fluid_state_slices.get(fname)
+                bounds_fn = getattr(estimator, "state_bounds", None)
+                if sl is not None and callable(bounds_fn):
+                    lo_f, hi_f = bounds_fn()
+                    if lo_f.size == (sl.stop - sl.start):
+                        me_fluid_bound_slices.append((sl, lo_f, hi_f))
+            me_box_lo = np.full(n_me_state, -np.inf, dtype=np.float64)
+            me_box_hi = np.full(n_me_state, np.inf, dtype=np.float64)
+            if me_v_cols.size:
+                me_box_lo[me_v_cols] = float(self.voltage_floor)
+                me_box_hi[me_v_cols] = float(self.voltage_max)
+            me_ang_box = getattr(self, "_multi_energy_angle_cols", None)
+            if me_ang_box is not None and me_ang_box.size:
+                if not (float(self.angle_min_rad) <= -np.pi + 1.0e-9 and float(self.angle_max_rad) >= np.pi - 1.0e-9):
+                    me_box_lo[me_ang_box] = float(self.angle_min_rad)
+                    me_box_hi[me_ang_box] = float(self.angle_max_rad)
+            cpl_t_box = getattr(self, "_multi_energy_coupling_temp_cols", None)
+            if cpl_t_box is not None and cpl_t_box.size:
+                c_lo_b, c_hi_b = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
+                me_box_lo[cpl_t_box] = float(c_lo_b)
+                me_box_hi[cpl_t_box] = float(c_hi_b)
+            for sl_b, lo_fb, hi_fb in me_fluid_bound_slices:
+                me_box_lo[sl_b] = np.maximum(me_box_lo[sl_b], lo_fb)
+                me_box_hi[sl_b] = np.minimum(me_box_hi[sl_b], hi_fb)
+            if self._multi_energy_fluid_potential_cols.size:
+                me_box_lo[self._multi_energy_fluid_potential_cols] = np.maximum(
+                    me_box_lo[self._multi_energy_fluid_potential_cols], 1.0e-12
                 )
-                # 全硬等式约束感知阻尼度量：排除本构 PIPE_LAW、高权零注入及耦合硬等式行，盲区列由分域中位量测曲率统一保底
-                me_hard_eq_cur = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
-                if int(A_pu.shape[1]) == me_hard_eq_cur.size and bool(np.any(me_hard_eq_cur)):
-                    _ac_cache = _me_solve_state.get("_a_col_of_cache")
-                    if (
-                        _ac_cache is not None
-                        and _ac_cache[0] == A_pu.shape
-                        and _ac_cache[1] == int(A_pu.nnz)
-                        and (_ac_cache[2] is A_pu.indptr or np.array_equal(_ac_cache[2], A_pu.indptr))
-                    ):
-                        col_of_m = _ac_cache[3]
+            x = self._apply_multi_energy_state_bounds(x)
+            me_state_scales = self._multi_energy_state_base_scales(x)
+            if (not self.flat_start) and (x0 is None):
+                severe_warm = False
+                if me_v_cols.size:
+                    vp_w = x[me_v_cols]
+                    if float(vp_w.min()) < 0.88 or float(vp_w.max()) > 1.12:
+                        severe_warm = True
+                if (not severe_warm) and me_a_cols.size:
+                    ap_w = x[me_a_cols]
+                    if float(np.max(np.abs(ap_w))) > 0.20:
+                        severe_warm = True
+                x_flat_me = x.copy()
+                el_sl = getattr(self, "electric_state_slice", slice(0, 0))
+                if el_sl.stop > el_sl.start and not self._fluid_only:
+                    deleg_f = self._delegate()
+                    x_flat_me[el_sl] = (
+                        deleg_f.initial_state(flat=True)
+                        if deleg_f is not None
+                        else self.initial_state(flat=True)
+                    )
+                for fname, f_est in self.fluid_estimators.items():
+                    f_sl = self.fluid_state_slices.get(fname)
+                    if f_sl is not None and f_sl.stop > f_sl.start:
+                        x_flat_me[f_sl] = f_est.initial_state(flat_start=True)
+                        if not severe_warm:
+                            fl_diff = np.max(np.abs(x[f_sl] - x_flat_me[f_sl]) / np.maximum(me_state_scales[f_sl], 1.0))
+                            if float(fl_diff) > 0.25:
+                                severe_warm = True
+                if severe_warm:
+                    x_flat_me = self._apply_multi_energy_state_bounds(x_flat_me)
+                    real_m = (
+                        (target_me_weight > 0.0)
+                        & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
+                        & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+                        & (target_me_weight <= 1.0e6)
+                    )
+                    if np.any(real_m):
+                        r_w = self._multi_energy_measurement_residual(self._evaluate_multi_energy(x)[rows], measurement_rows=rows)
+                        r_f = self._multi_energy_measurement_residual(self._evaluate_multi_energy(x_flat_me)[rows], measurement_rows=rows)
+                        w_rm = target_me_weight[real_m]
+                        obj_w_r = float(np.dot(w_rm, r_w[real_m] * r_w[real_m]))
+                        obj_f_r = float(np.dot(w_rm, r_f[real_m] * r_f[real_m]))
+                        wr_w = np.sqrt(w_rm) * np.abs(r_w[real_m])
+                        wr_f = np.sqrt(w_rm) * np.abs(r_f[real_m])
+                        q75_w = float(np.percentile(wr_w, 75))
+                        q75_f = float(np.percentile(wr_f, 75))
+                        med_w = float(np.median(wr_w))
+                        med_f = float(np.median(wr_f))
+                        k85_me = max(1, int(0.85 * wr_w.size))
+                        trim_w = float(np.mean(np.partition(wr_w, k85_me - 1)[:k85_me] ** 2))
+                        trim_f = float(np.mean(np.partition(wr_f, k85_me - 1)[:k85_me] ** 2))
+                        if np.isfinite(obj_f_r) and (
+                            (obj_w_r > 8.0 * max(obj_f_r, 1.0) and obj_w_r > 1.0e3)
+                            or (q75_w > 1.8 * max(q75_f, 1.5) and q75_w > 6.0)
+                            or (trim_w > 3.0 * max(trim_f, 1.5) and trim_w > 12.0)
+                            or (med_w > 1.45 * max(med_f, 1.0) and med_w > 3.0)
+                        ):
+                            x = x_flat_me
+                            me_state_scales = self._multi_energy_state_base_scales(x)
+                            cached_H = None
+
+            for _fk_m0, _fest_m0 in self.fluid_estimators.items():
+                _fest_m0._frozen_restore_mask = None
+                _fest_m0._pipe_law_cliff_guard = None
+                _fest_m0._cur_solve_iter = 1
+                _fsl_m0 = self.fluid_state_slices.get(_fk_m0)
+                if _fsl_m0 is not None and _fest_m0._mixed_active():
+                    _fest_m0._refresh_pipe_law_sigma(x[_fsl_m0])
+                    cached_H = None
+
+            me_non_pot_mask = np.ones(n_me_state, dtype=bool)
+            if self._multi_energy_fluid_potential_cols.size:
+                me_non_pot_mask[self._multi_energy_fluid_potential_cols] = False
+            c_sl_np = getattr(self, "multi_energy_coupling_state_slice", slice(0, 0))
+            if c_sl_np.stop > c_sl_np.start:
+                me_non_pot_mask[c_sl_np] = False
+            me_flat_abs_ref = np.maximum(np.maximum(1.0, me_state_scales), np.abs(x))
+            for _fk_r, _fest_r in self.fluid_estimators.items():
+                _fsl_r = self.fluid_state_slices.get(_fk_r)
+                if _fsl_r is not None and _fsl_r.stop > _fsl_r.start:
+                    _f_flat_r = _fest_r.initial_state(flat_start=True)
+                    if _f_flat_r.size == (_fsl_r.stop - _fsl_r.start):
+                        me_flat_abs_ref[_fsl_r] = np.maximum(
+                            np.maximum(1.0, me_state_scales[_fsl_r]),
+                            np.abs(_f_flat_r),
+                        )
+
+            def _me_pot_dyn_ratio(state_vec: np.ndarray) -> np.ndarray:
+                grow_r = np.abs(state_vec) / me_flat_abs_ref
+                for _fk_s, _fest_s in self.fluid_estimators.items():
+                    _sl_s = self.fluid_state_slices.get(_fk_s)
+                    if _sl_s is not None and _fest_s.n_potential > 0:
+                        _pot_sl = slice(_sl_s.start, _sl_s.start + _fest_s.n_potential)
+                        _sub_max_g = float(np.max(grow_r[_pot_sl]))
+                        if _sub_max_g > 2.0:
+                            grow_r[_pot_sl] = np.maximum(grow_r[_pot_sl], 0.5 * _sub_max_g)
+                return grow_r
+
+            cpl_t_cols_me = getattr(self, "_multi_energy_coupling_temp_cols", np.empty(0, dtype=np.int64))
+            cpl_t_lo_me, cpl_t_hi_me = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
+            me_th_col_mask = np.zeros(n_me_state, dtype=bool)
+            me_pf_col_mask = np.zeros(n_me_state, dtype=bool)
+            # 逐支路水力本构物理通流不变量步长底线：对混合列式无源支路 q_e，取 c_e * sqrt(pi_base)，
+            # 保证无论管径相差多少数量级，单步流量变化引发的本构压降增量恒为 Δ(q²/c²) ≤ O(pi_base)
+            me_flow_step_floor = np.zeros(n_me_state, dtype=np.float64)
+            for _fk_th, _fest_th in self.fluid_estimators.items():
+                _sl_th = self.fluid_state_slices.get(_fk_th)
+                _th_off = int(getattr(_fest_th, "base_supply_temperature", _fest_th.n_potential))
+                if _sl_th is not None:
+                    if _fest_th.state_count > _th_off:
+                        me_th_col_mask[_sl_th.start + _th_off : _sl_th.stop] = True
+                    _n_pf_th = int(getattr(_fest_th, "n_passive_flow", 0))
+                    if _n_pf_th > 0 and _fest_th._mixed_active():
+                        _fnet_th = _fest_th.network
+                        _pe_th = np.asarray(_fnet_th.passive_edge_pos, dtype=np.int64)
+                        if _pe_th.size == _n_pf_th:
+                            _pi_b_th, _ = _fest_th._pipe_law_parameters()
+                            _c_th = np.maximum(np.asarray(_fnet_th.edge_conductance[_pe_th], dtype=np.float64), 1.0e-12)
+                            # 与 alm_projection_state_scales 对齐物理额定压降系数 0.1*pi_base，
+                            # 严格保证 1.5 倍单步流量增量引起的本构压降 <= 0.225*pi_base，杜绝高压气/汽网首步过冲穿零
+                            _q_phys_th = _c_th * float(np.sqrt(max(0.1 * float(_pi_b_th), 1.0e-6)))
+                            _pf_c0 = _sl_th.start + int(getattr(_fest_th, "base_passive_flow", _fest_th.n_potential))
+                            me_flow_step_floor[_pf_c0 : _pf_c0 + _n_pf_th] = _q_phys_th
+                            me_pf_col_mask[_pf_c0 : _pf_c0 + _n_pf_th] = True
+            if cpl_t_cols_me.size > 0:
+                me_th_col_mask[cpl_t_cols_me[(cpl_t_cols_me >= 0) & (cpl_t_cols_me < n_me_state)]] = True
+            me_core_step_mask = (~me_th_col_mask) & (~me_pf_col_mask)
+            # 预提取多能流电侧线性辅助子块（零阻抗开关电流 + 发荷/负荷显式功率），供受阻时新点精确 Golub-Pereyra 变分投影
+            me_el_pq_cols = np.empty(0, dtype=np.int64)
+            me_el_sw_n = 0
+            me_el_sw_re0 = 0
+            me_el_sw_im0 = 0
+            me_el_sw_i_pos = np.empty(0, dtype=np.int64)
+            me_ac_sub_gp = getattr(self, "_ac_sub_estimator", None) if (not self._fluid_only and int(self.electric_state_slice.start) == 0) else None
+            if me_ac_sub_gp is not None:
+                _pq_parts_me = []
+                _ac_pq0 = int(getattr(me_ac_sub_gp, "base_switch_re", getattr(me_ac_sub_gp, "base_gen_p", me_ac_sub_gp.n_state)))
+                if int(me_ac_sub_gp.n_state) > _ac_pq0:
+                    _pq_parts_me.append(np.arange(_ac_pq0, int(me_ac_sub_gp.n_state), dtype=np.int64))
+                _el_end_gp = int(self.electric_state_slice.stop)
+                _hyb_s_gp = int(getattr(self, "hybrid_state_start", _el_end_gp))
+                if _el_end_gp > _hyb_s_gp and self._delegate() is None:
+                    _pq_parts_me.append(np.arange(_hyb_s_gp, _el_end_gp, dtype=np.int64))
+                if _pq_parts_me:
+                    me_el_pq_cols = np.concatenate(_pq_parts_me)
+                me_el_sw_n = int(getattr(me_ac_sub_gp, "n_switch_current", 0))
+                me_el_sw_re0 = int(getattr(me_ac_sub_gp, "base_switch_re", 0))
+                me_el_sw_im0 = int(getattr(me_ac_sub_gp, "base_switch_im", 0))
+                if me_el_sw_n > 0:
+                    me_el_sw_i_pos = np.asarray(getattr(me_ac_sub_gp, "zero_current_i", ()), dtype=np.int64)
+            me_el_gp_solver: Optional[CholmodAAtNormalEquationSolver] = None
+            tbal_g_me = getattr(self, "_multi_energy_tbal_global_mask", None)
+            hyd_c_me = getattr(self, "_multi_energy_fluid_hyd_col_mask", None)
+            me_tbal_row_mask: Optional[np.ndarray] = None
+            if (
+                tbal_g_me is not None
+                and hyd_c_me is not None
+                and tbal_g_me.size == self.multi_energy_measurement_count
+                and hyd_c_me.size == n_me_state
+            ):
+                sub_tb = tbal_g_me[rows]
+                if bool(np.any(sub_tb)) and bool(np.any(hyd_c_me)):
+                    me_tbal_row_mask = sub_tb
+
+            def _me_state_out_of_bounds(state_vec: np.ndarray) -> bool:
+                if not np.all(np.isfinite(state_vec)):
+                    return True
+                if me_v_cols.size:
+                    v_part = state_vec[me_v_cols]
+                    if float(v_part.min()) < me_v_min or float(v_part.max()) > me_v_max:
+                        return True
+                if me_a_cols.size:
+                    a_part = state_vec[me_a_cols]
+                    if float(a_part.min()) < me_a_min or float(a_part.max()) > me_a_max:
+                        return True
+                if cpl_t_cols_me.size:
+                    ct_part = state_vec[cpl_t_cols_me]
+                    if float(ct_part.min()) < cpl_t_lo_me - 1e-6 or float(ct_part.max()) > cpl_t_hi_me + 1e-6:
+                        return True
+                for sl, lo_f, hi_f in me_fluid_bound_slices:
+                    f_part = state_vec[sl]
+                    if bool(np.any(f_part < lo_f - 1e-6)) or bool(np.any(f_part > hi_f + 1e-6)):
+                        return True
+                return False
+            if me_zi_softened or me_elec_zi_local.size > 0:
+                H_me_init = cached_H if cached_H is not None else self._multi_energy_jacobian_sparse(x)[rows]
+                H_me_csr = H_me_init if getattr(H_me_init, "format", None) == "csr" else H_me_init.tocsr()
+                H_me_pu = H_me_csr.copy()
+                if H_me_pu.nnz > 0:
+                    H_me_pu.data = H_me_csr.data * me_state_scales[H_me_csr.indices]
+                me_init_sq = sparse_row_sq_sum(H_me_pu)
+                me_ctrl_s_init = int(self.multi_energy_control_measurement_slice.start)
+                me_real_mask = (rows < me_ctrl_s_init) & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
+                if me_zi_local.size > 0:
+                    me_real_mask[me_zi_local] = False
+                if me_elec_zi_local.size > 0:
+                    me_real_mask[me_elec_zi_local] = False
+                me_real_e = target_me_weight[me_real_mask] * me_init_sq[me_real_mask]
+                me_valid_e = me_real_e[np.isfinite(me_real_e) & (me_real_e > 1e-12) & (me_real_e < 1e13)]
+                me_soft_ref_e = (
+                    max(float(np.percentile(me_valid_e, 85)), 0.25 * float(np.max(me_valid_e)))
+                    if me_valid_e.size
+                    else 100.0
+                )
+                # 跨能域法方程条件数安全封顶：仅限制超低阻电侧紧平衡罚项在主牛顿循环中的标幺刚度比（流体零注入平启动含零压差瞬态高导数，严禁永久压低其目标紧权重）
+                me_el_zi_capped = False
+                if me_elec_zi_local.size > 0:
+                    me_cond_e_cap = min(max(1.0e5 * max(me_soft_ref_e, 100.0), 1.0e8), 2.5e10)
+                    el_zi_sq = np.maximum(me_init_sq[me_elec_zi_local], 1.0e-12)
+                    over_cond_m = (target_me_weight[me_elec_zi_local] * el_zi_sq) > me_cond_e_cap
+                    if np.any(over_cond_m):
+                        ov_loc = me_elec_zi_local[over_cond_m]
+                        target_me_weight[ov_loc] = np.minimum(
+                            target_me_weight[ov_loc],
+                            np.maximum(1.0, me_cond_e_cap / el_zi_sq[over_cond_m]),
+                        )
+                        me_el_zi_capped = True
+                        if not me_zi_softened:
+                            weight = target_me_weight
+                elec_flat_soft_loc = np.empty(0, dtype=np.int64)
+                if x0 is None and _huber_irls_k is None and me_elec_zi_local.size > 0:
+                    el_sq_init = np.maximum(me_init_sq[me_elec_zi_local], 1.0e-12)
+                    el_spike_m = (target_me_weight[me_elec_zi_local] * el_sq_init) > (500.0 * max(me_soft_ref_e, 100.0))
+                    if np.any(el_spike_m):
+                        elec_flat_soft_loc = me_elec_zi_local[el_spike_m]
+                if me_zi_softened:
+                    me_zi_max_e = float(np.max(target_me_weight[me_zi_local] * me_init_sq[me_zi_local]))
+                    is_me_short_alm_polish = (
+                        (x0 is not None)
+                        and (_max_iter_cap is not None and int(_max_iter_cap) <= 6)
+                        and (not _skip_terminal_alm)
+                        and (_huber_irls_k is None)
+                    )
+                    if is_me_short_alm_polish or ((x0 is not None) and np.isfinite(me_zi_max_e) and me_zi_max_e <= 5000.0 * max(me_soft_ref_e, 100.0)):
+                        weight = target_me_weight
+                        me_zi_softened = False
+                    elif x0 is not None:
+                        # 外部热启动仅对自身刚度超阈的极少数近零压差奇异零注入行做局部封顶软化，保持其余正常零注入紧权重不变
+                        me_zi_sq = np.maximum(me_init_sq[me_zi_local], 1e-12)
+                        me_zi_row_e = target_me_weight[me_zi_local] * me_zi_sq
+                        me_spike_cap = 5000.0 * max(me_soft_ref_e, 100.0)
+                        me_spike_m = me_zi_row_e > me_spike_cap
+                        if np.any(me_spike_m):
+                            weight = target_me_weight.copy()
+                            sp_loc = me_zi_local[me_spike_m]
+                            weight[sp_loc] = np.minimum(
+                                target_me_weight[sp_loc],
+                                np.maximum(1.0, (500.0 * max(me_soft_ref_e, 100.0)) / me_zi_sq[me_spike_m]),
+                            )
+                        else:
+                            weight = target_me_weight
+                            me_zi_softened = False
                     else:
-                        col_of_m = np.repeat(np.arange(int(A_pu.shape[1]), dtype=np.int64), np.diff(A_pu.indptr))
-                        _me_solve_state["_a_col_of_cache"] = (A_pu.shape, int(A_pu.nnz), A_pu.indptr.copy(), col_of_m)
-                    keep_m = ~me_hard_eq_cur[col_of_m]
-                    d_m_pu = np.bincount(
-                        A_pu.indices[keep_m],
-                        weights=A_pu.data[keep_m] * A_pu.data[keep_m],
+                        weight = target_me_weight.copy()
+                        weight[me_zi_local] = np.minimum(
+                            target_me_weight[me_zi_local],
+                            np.maximum(1e-12, (0.15 * me_soft_ref_e) / np.maximum(me_init_sq[me_zi_local], 1e-12)),
+                        )
+                        if elec_flat_soft_loc.size > 0:
+                            weight[elec_flat_soft_loc] = np.minimum(
+                                target_me_weight[elec_flat_soft_loc],
+                                np.maximum(1.0, (50.0 * max(me_soft_ref_e, 100.0)) / np.maximum(me_init_sq[elec_flat_soft_loc], 1e-12)),
+                            )
+                elif elec_flat_soft_loc.size > 0:
+                    weight = target_me_weight.copy()
+                    weight[elec_flat_soft_loc] = np.minimum(
+                        target_me_weight[elec_flat_soft_loc],
+                        np.maximum(1.0, (50.0 * max(me_soft_ref_e, 100.0)) / np.maximum(me_init_sq[elec_flat_soft_loc], 1e-12)),
+                    )
+                    me_zi_softened = True
+                uniform_weight = self._uniform_weight(weight)
+                weights_are_uniform = uniform_weight is not None
+                weighted_residual = None if weights_are_uniform else np.empty_like(weight)
+
+            me_pipe_law_mask = me_mt_slice == MEAS_TYPE_PIPE_LAW
+            has_me_pipe_law = bool(np.any(me_pipe_law_mask))
+            me_hard_eq_base = (
+                me_pipe_law_mask
+                | (me_mt_slice == MEAS_TYPE_FLOW_BALANCE)
+                | np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
+            )
+
+            # 按物理同质子块切分多能状态切片，用于约束感知阻尼度量的分域标幺量测中位曲率底线（杜绝 50% 盲区零注入列阻尼塌缩致千亿步长核爆）
+            me_damp_blocks: List[slice] = []
+            if int(self.electric_state_slice.stop) > int(self.electric_state_slice.start):
+                me_damp_blocks.append(self.electric_state_slice)
+            for _fk_db, _fest_db in self.fluid_estimators.items():
+                _sl_db = self.fluid_state_slices.get(_fk_db)
+                if _sl_db is None:
+                    continue
+                _b0 = int(_sl_db.start)
+                _n_pot = int(_fest_db.n_potential)
+                if _n_pot > 0:
+                    me_damp_blocks.append(slice(_b0, _b0 + _n_pot))
+                _b_pf = int(getattr(_fest_db, "base_passive_flow", _n_pot))
+                _b_ts = int(getattr(_fest_db, "base_supply_temperature", _fest_db.state_count))
+                if _b_pf > _n_pot:
+                    me_damp_blocks.append(slice(_b0 + _n_pot, _b0 + _b_pf))
+                if _b_ts > _b_pf:
+                    me_damp_blocks.append(slice(_b0 + _b_pf, _b0 + _b_ts))
+                if int(_fest_db.state_count) > _b_ts:
+                    me_damp_blocks.append(slice(_b0 + _b_ts, int(_sl_db.stop)))
+            if int(self.multi_energy_coupling_state_slice.stop) > int(self.multi_energy_coupling_state_slice.start):
+                me_damp_blocks.append(self.multi_energy_coupling_state_slice)
+
+            def _me_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
+                """约束感知分域一致阻尼度量：
+                1) 有真实量测或伪量测支撑的列（d_m > 1e-6）严格保留其真实量测曲率 d_m，绝不被硬约束罚权放大锁喉，也不抬升伪量测；
+                2) 完全无量测覆盖的纯硬约束盲区列（d_m <= 1e-6 且活跃）按同物理子块受测列的中位量测曲率施加统一标幺信赖域底线
+                   （若整块纯盲则优先参考所属流体子域势能块的中位量测曲率），彻底杜绝盲区近奇异节点/管道因阻尼塌缩或硬罚权锁喉。
+                """
+                out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
+                fluid_pot_ref: Dict[str, Optional[float]] = {}
+                for _fk_pr, _fest_pr in self.fluid_estimators.items():
+                    _sl_pr = self.fluid_state_slices.get(_fk_pr)
+                    _np_pr = int(getattr(_fest_pr, "n_potential", 0))
+                    if _sl_pr is None or _np_pr <= 0:
+                        continue
+                    _dm_p = d_m_in[int(_sl_pr.start) : min(n_me_state, int(_sl_pr.start) + _np_pr)]
+                    _pos_p = _dm_p > 1.0e-6
+                    fluid_pot_ref[_fk_pr] = float(np.median(_dm_p[_pos_p])) if bool(np.any(_pos_p)) else None
+                for _sl_b in me_damp_blocks:
+                    _dm_s = d_m_in[_sl_b]
+                    _dg_s = diag_full_in[_sl_b]
+                    if _dm_s.size == 0:
+                        continue
+                    _blind = (_dm_s <= 1.0e-6) & (_dg_s > 1.0e-12)
+                    if not bool(np.any(_blind)):
+                        continue
+                    _pos = _dm_s > 1.0e-6
+                    if bool(np.any(_pos)):
+                        _d_flr = 0.25 * float(np.median(_dm_s[_pos]))
+                        out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
+                    else:
+                        _ref_p_b: Optional[float] = None
+                        _b_st = int(_sl_b.start or 0)
+                        for _fk_pr, _sl_pr in self.fluid_state_slices.items():
+                            if int(_sl_pr.start) <= _b_st < int(_sl_pr.stop):
+                                _ref_p_b = fluid_pot_ref.get(_fk_pr)
+                                break
+                        if _ref_p_b is not None:
+                            out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], 0.25 * _ref_p_b), out_d[_sl_b])
+                        else:
+                            out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
+                return _me_passive_flow_damp_floor(out_d, d_m_in)
+
+            def _me_passive_flow_damp_floor(d_in: np.ndarray, d_m_ref: Optional[np.ndarray] = None) -> np.ndarray:
+                """零流奇异被动管道列物理信赖域底线（按同子域量测中位曲率封顶，杜绝非零流切向锁死）。"""
+                if not has_me_pipe_law:
+                    return d_in
+                out_d = d_in.copy()
+                for _fk_pf, _fest_pf in self.fluid_estimators.items():
+                    _sl_pf = self.fluid_state_slices.get(_fk_pf)
+                    _n_pf = int(getattr(_fest_pf, "n_passive_flow", 0))
+                    if _sl_pf is None or not _fest_pf._mixed_active() or _n_pf <= 0:
+                        continue
+                    _c0 = int(_sl_pf.start + _fest_pf.base_passive_flow)
+                    _c1 = int(_sl_pf.start + _fest_pf.base_supply_temperature)
+                    if _c1 > n_me_state or (_c1 - _c0) != _n_pf:
+                        continue
+                    _meas_ref_pf: Optional[float] = None
+                    if d_m_ref is not None and int(_fest_pf.n_potential) > 0:
+                        _p0 = int(_sl_pf.start)
+                        _p1 = min(n_me_state, _p0 + int(_fest_pf.n_potential))
+                        if _p1 > _p0:
+                            _dm_pot_me = d_m_ref[_p0:_p1]
+                            _pos_pot_me = _dm_pot_me > 1.0e-6
+                            if bool(np.any(_pos_pot_me)):
+                                _meas_ref_pf = float(np.median(_dm_pot_me[_pos_pot_me]))
+                    _q_cur = np.asarray(x[_c0:_c1], dtype=np.float64)
+                    _sc_q = me_state_scales[_c0:_c1]
+                    _d_ref = _fest_pf.passive_flow_damping_floor(_q_cur, _sc_q, meas_ref_diag=_meas_ref_pf)
+                    out_d[_c0:_c1] = np.maximum(out_d[_c0:_c1], _d_ref)
+                return out_d
+
+            _me_solve_state: Dict[str, Any] = {
+                "clean_unscaled": False,
+                "H_eff": None,
+                "causal_truncated": False,
+                "h0_scale": None,
+                "fallback_damping": 0.0,
+            }
+
+            # 预提取多能流电侧全系电流幅值测点（零阻/支路/变压器/负荷/发电机/ACAC/换流器 I_AC），
+            # 在标幺联合正规方程中注入精确半正定二阶锥曲率 V_pu @ V_pu^T，消除电-气/电-热/电-氢联合网稀疏盲区曲率失配
+            me_ac_sub = None
+            me_ac_curv_specs: Dict[str, object] = {}
+            me_conv_i_ac_spec = None
+            if (
+                not self._fluid_only
+                and int(self.electric_state_slice.start) == 0
+                and getattr(self, "_ac_sub_estimator", None) is not None
+            ):
+                _ac_sub_c = self._ac_sub_estimator
+                _n_el_meas = len(self.active_measurements)
+                if _n_el_meas > 0 and int(getattr(_ac_sub_c, "n_state", 0)) > 0:
+                    _el_g2l = np.full(_n_el_meas, -1, dtype=np.int64)
+                    _el_in_rows = rows < _n_el_meas
+                    if bool(np.any(_el_in_rows)):
+                        _el_g2l[rows[_el_in_rows]] = np.flatnonzero(_el_in_rows)
+                        _raw_specs: Dict[str, object] = {}
+                        _deleg_c = self._delegate()
+                        if _deleg_c is _ac_sub_c:
+                            _ac_pt_me = _ac_sub_c._measurement_plan_tables_for(self.active_measurements)
+                            _raw_specs = _ac_sub_c._extract_ac_current_curvature_specs(_ac_pt_me, row_map=_el_g2l)
+                        else:
+                            _hyb_blk_me = self._measurement_blocks_for(self.active_measurements)
+                            _ac_blk_me = _hyb_blk_me["ac"]
+                            if len(_ac_blk_me.measurements) > 0:
+                                _ac_pt_me = _ac_sub_c._measurement_plan_tables_for(
+                                    self._sub_measurement_runtime_input(_ac_blk_me)
+                                )
+                                _ac_rm_me = _el_g2l[np.asarray(_ac_blk_me.rows, dtype=np.int64)]
+                                _raw_specs = _ac_sub_c._extract_ac_current_curvature_specs(_ac_pt_me, row_map=_ac_rm_me)
+                            _conv_bkt = self._hybrid_measurement_plan_for(self.active_measurements, _hyb_blk_me).dcac_i_ac
+                            if _conv_bkt.rows.size > 0:
+                                _conv_loc = _el_g2l[np.asarray(_conv_bkt.rows, dtype=np.int64)]
+                                _conv_ok = _conv_loc >= 0
+                                if bool(np.any(_conv_ok)):
+                                    me_conv_i_ac_spec = (_conv_bkt, _conv_loc, _conv_ok)
+                        if _raw_specs.get("has_any", False):
+                            _filt_specs: Dict[str, object] = {"switch": None, "branch": None, "pq_current": None}
+                            _sw_s = _raw_specs.get("switch")
+                            if _sw_s is not None:
+                                _r, _c1, _c2 = _sw_s
+                                _m = _r >= 0
+                                if bool(np.any(_m)):
+                                    _filt_specs["switch"] = (_r[_m], _c1[_m], _c2[_m])
+                            _bt_s = _raw_specs.get("branch")
+                            if _bt_s is not None:
+                                _r = _bt_s["rows"]
+                                _m = _r >= 0
+                                if bool(np.any(_m)):
+                                    _filt_specs["branch"] = {
+                                        k: (v[_m] if isinstance(v, np.ndarray) and v.shape[0] == _r.shape[0] else v)
+                                        for k, v in _bt_s.items()
+                                    }
+                            _pq_s = _raw_specs.get("pq_current")
+                            if _pq_s is not None:
+                                _r, _cp, _cq, _np_pos = _pq_s
+                                _m = _r >= 0
+                                if bool(np.any(_m)):
+                                    _filt_specs["pq_current"] = (_r[_m], _cp[_m], _cq[_m], _np_pos[_m])
+                            _filt_specs["has_any"] = bool(
+                                _filt_specs["switch"] is not None
+                                or _filt_specs["branch"] is not None
+                                or _filt_specs["pq_current"] is not None
+                            )
+                            if _filt_specs["has_any"]:
+                                me_ac_curv_specs = _filt_specs
+                                me_ac_sub = _ac_sub_c
+
+            has_me_ac_curv = bool(me_ac_curv_specs.get("has_any", False) or me_conv_i_ac_spec is not None)
+
+            def _build_me_ac_curvature_pu(
+                state_vec: np.ndarray,
+                res_cur: np.ndarray,
+                damping_val: float,
+                pinned_mask: Optional[np.ndarray],
+            ):
+                """在标幺状态空间构造多能流电侧精确半正定电流锥曲率因子 V_pu = D_x * V_curv。"""
+                if not has_me_ac_curv:
+                    return None, None
+                include_reg = bool(iteration >= 3 or damping_val > 0.0 or backtrack_streak > 0)
+                parts = []
+                if me_ac_sub is not None and me_ac_curv_specs.get("has_any", False):
+                    V_ac, ok_ac = me_ac_sub._build_ac_current_curvature_matrix(
+                        me_ac_curv_specs,
+                        state_vec,
+                        res_cur,
+                        weight,
+                        n_state=n_me_state,
+                        include_regular_ac_curv=include_reg,
+                    )
+                    if ok_ac and V_ac is not None:
+                        parts.append(V_ac)
+                if me_conv_i_ac_spec is not None:
+                    _cb, _cloc, _cok = me_conv_i_ac_spec
+                    _ac_xc, _dc_xc, _hyb_xc = self._split_state(state_vec[self.electric_state_slice])
+                    _vac_c = _cb.v_default.copy()
+                    if _cb.v_any_x:
+                        _vac_c[_cb.v_use_x] = _ac_xc[_cb.v_x_index]
+                    V_cv, ok_cv = build_converter_current_curvature_columns(
+                        n_me_state,
+                        _cloc[_cok],
+                        _cb.jcol_p[_cok],
+                        _cb.jcol_q[_cok],
+                        _vac_c[_cok],
+                        _hyb_xc[_cb.hx_p[_cok]],
+                        _hyb_xc[_cb.hx_q[_cok]],
+                        res_cur,
+                        weight,
+                        min_v=float(self.min_current_voltage),
+                        min_curv=1e-8 if include_reg else 10.0,
+                        min_rel_neg=0.0 if include_reg else 0.85,
+                        light_i_gate=0.0,
+                    )
+                    if ok_cv and V_cv is not None:
+                        parts.append(V_cv)
+                if not parts:
+                    return None, None
+                V_mat = parts[0].copy() if len(parts) == 1 else sp_hstack(parts, format="csc")
+                if getattr(V_mat, "format", None) != "csc":
+                    V_mat = V_mat.tocsc()
+                if V_mat.nnz == 0:
+                    return None, None
+                has_p = pinned_mask is not None and bool(np.any(pinned_mask))
+                sc_v = np.where(pinned_mask, 0.0, me_state_scales) if has_p else me_state_scales
+                V_mat.data = V_mat.data * sc_v[V_mat.indices]
+                curv_d = np.bincount(V_mat.indices, weights=V_mat.data * V_mat.data, minlength=n_me_state)
+                return V_mat, curv_d
+
+            def _solve_me_step(
+                H_cur,
+                res_cur: np.ndarray,
+                damping_val: float,
+                pinned_mask: Optional[np.ndarray] = None,
+            ):
+                """在电-气-热-水统一无量纲标幺状态空间 x_pu = x / D_x 下组装求解正规方程，再还原物理增量 dx = D_x * dx_pu。"""
+                nonlocal aat_plan, normal_pattern, gain
+                _me_solve_state["clean_unscaled"] = False
+                _me_solve_state["H_eff"] = None
+                _me_solve_state["causal_truncated"] = False
+                _me_solve_state["h0_scale"] = None
+                _me_solve_state["fallback_damping"] = 0.0
+                has_pin = pinned_mask is not None and bool(np.any(pinned_mask))
+                V_curv_pu, curv_diag_pu = _build_me_ac_curvature_pu(x, res_cur, damping_val, pinned_mask)
+                has_curv_cols = V_curv_pu is not None and curv_diag_pu is not None
+                if (
+                    tbal_causal_active
+                    and me_tbal_row_mask is not None
+                    and hyd_c_me is not None
+                    and is_sparse_matrix(H_cur)
+                    and H_cur.nnz > 0
+                    and int(H_cur.shape[0]) == me_tbal_row_mask.size
+                    and int(H_cur.shape[1]) == hyd_c_me.size
+                ):
+                    # 物理单向因果 Gauss-Newton 算子（Hydraulic -> Thermal Causal Decoupling）：
+                    # 与单域 FluidStateEstimator 对齐，阻断多能联合雅可比中热/汽节点混合守恒残差对水力压力势能列的反向寄生导数，
+                    # 消除偏置初值微流奇点拖垮多侧 10 万维联合正规方程及蒸汽压力漂移，且保持稀疏 indices/indptr 恒定零重编译
+                    H_csr_c = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
+                    _hc_cache = _me_solve_state.get("_hyd_cross_cache")
+                    if (
+                        _hc_cache is not None
+                        and _hc_cache[0] == H_csr_c.shape
+                        and _hc_cache[1] == int(H_csr_c.nnz)
+                        and (_hc_cache[2] is H_csr_c.indptr or np.array_equal(_hc_cache[2], H_csr_c.indptr))
+                        and (_hc_cache[3] is H_csr_c.indices or np.array_equal(_hc_cache[3], H_csr_c.indices))
+                    ):
+                        hyd_cross_me, _has_hyd_cross = _hc_cache[4], _hc_cache[5]
+                    else:
+                        row_ids_me = np.repeat(np.arange(int(H_csr_c.shape[0]), dtype=np.intp), np.diff(H_csr_c.indptr))
+                        hyd_cross_me = me_tbal_row_mask[row_ids_me] & hyd_c_me[H_csr_c.indices]
+                        _has_hyd_cross = bool(np.any(hyd_cross_me))
+                        _me_solve_state["_hyd_cross_cache"] = (
+                            H_csr_c.shape,
+                            int(H_csr_c.nnz),
+                            H_csr_c.indptr.copy(),
+                            H_csr_c.indices.copy(),
+                            hyd_cross_me,
+                            _has_hyd_cross,
+                        )
+                    if _has_hyd_cross:
+                        H_cur = H_csr_c.copy()
+                        H_cur.data[hyd_cross_me] = 0.0
+                        _me_solve_state["causal_truncated"] = True
+                if use_aat and aat_solver is not None and is_sparse_matrix(H_cur) and H_cur.nnz > 0:
+                    H_csr = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
+                    if not H_csr.has_sorted_indices:
+                        H_csr.sort_indices()
+                    if aat_plan is None or not aat_plan.matches(H_csr):
+                        aat_plan = CholmodAAtNormalEquationPlan.from_jacobian(H_csr)
+                    A_csc, rhs_vec = aat_plan.assemble(
+                        H_csr,
+                        res_cur,
+                        weight,
+                        assume_fixed_weights=False,
+                        copy_rhs=False,
+                        assume_pattern_matches=True,
+                    )
+                    # 统一标幺化：A_pu = D_x * A_csc，rhs_pu = D_x * rhs_vec（无阻尼步与阻尼步全程消除跨能域尺度差）
+                    A_pu = A_csc.copy()
+                    A_pu.data = A_csc.data * me_state_scales[A_csc.indices]
+                    rhs_pu = rhs_vec * me_state_scales
+                    pinned_cols_me = np.flatnonzero(pinned_mask).astype(np.intp, copy=False) if has_pin else np.empty(0, dtype=np.intp)
+                    if has_pin:
+                        A_pu.data[pinned_mask[A_pu.indices]] = 0.0
+                        rhs_pu = np.where(pinned_mask, 0.0, rhs_pu)
+                    diag_pu = np.bincount(
+                        A_pu.indices,
+                        weights=A_pu.data * A_pu.data,
                         minlength=n_me_state,
                     )
-                    if has_curv_cols:
-                        diag_pu = diag_pu + curv_diag_pu
-                        d_m_pu = d_m_pu + curv_diag_pu
-                    damp_diag_pu = _me_domain_consistent_damp_diag(d_m_pu, diag_pu)
-                else:
-                    if has_curv_cols:
-                        diag_pu = diag_pu + curv_diag_pu
-                    damp_diag_pu = diag_pu
-                if has_curv_cols:
-                    A_pu = sp_hstack([A_pu, V_curv_pu], format="csc")
-                diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
-                dead_th_mask = me_th_col_mask & (diag_pu <= 1.0e-6)
-                weak_th_mask = me_th_col_mask & (diag_pu <= 1.0e-3)
-                # 无阻尼步 SPD 分解失败时，SuperLU 慢速回退解出的步长必被下方“非有限/超大步长”检查判废并转入
-                # 阻尼重试；大网直接返回 NaN 进入同一重试路径，免除无效的数百毫秒级 SuperLU 分解
-                allow_slow_undamped = n_me_state < 500
-                eff_me_damp = damping_val
-                _deg_pf_cols = np.flatnonzero(me_pf_col_mask & (diag_pu <= 1.0e-10))
-                if eff_me_damp <= 0.0 and _deg_pf_cols.size > 0:
-                    # 零流无源管段已被黎曼流形精确回拉接管，仅对其自身追加极小局部对角柱 (+1e-6) 保持因子正定，
-                    # 严禁因此给全网健康电/水/气自由度误施 eff_me_damp=1e-4 全局阻尼导致蜗牛慢爬
-                    _n_dpf = int(_deg_pf_cols.size)
-                    _E_dpf = csc_matrix(
-                        (
-                            np.full(_n_dpf, 1.0e-3, dtype=np.float64),
-                            _deg_pf_cols.astype(np.int32, copy=False),
-                            np.arange(_n_dpf + 1, dtype=np.int32),
-                        ),
-                        shape=(n_me_state, _n_dpf),
-                    )
-                    A_pu = sp_hstack([A_pu, _E_dpf], format="csc")
-                    has_curv_cols = True
-                tag_aat_operand_version(A_pu)
-                if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (~me_pf_col_mask) & (diag_pu <= 1e-10))):
-                    eff_me_damp = 1e-4
-                if eff_me_damp > 0.0:
-                    zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
-                    col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
-                    A_scaled = A_pu.copy()
-                    A_scaled.data = A_pu.data * col_scale[A_pu.indices]
-                    tag_aat_operand_version(A_scaled)
-                    rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
-                    if pinned_cols_me.size > 0:
-                        dx_scaled, ok_pin_me = solve_box_pinned_normal_equations(
-                            A_scaled,
-                            None,
-                            rhs_scaled,
-                            pinned_cols_me,
-                            damping=eff_me_damp,
-                            solver_cache=me_pin_solver_cache,
-                            auto_scale=False,
+                    # 全硬等式约束感知阻尼度量：排除本构 PIPE_LAW、高权零注入及耦合硬等式行，盲区列由分域中位量测曲率统一保底
+                    me_hard_eq_cur = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
+                    if int(A_pu.shape[1]) == me_hard_eq_cur.size and bool(np.any(me_hard_eq_cur)):
+                        _ac_cache = _me_solve_state.get("_a_col_of_cache")
+                        if (
+                            _ac_cache is not None
+                            and _ac_cache[0] == A_pu.shape
+                            and _ac_cache[1] == int(A_pu.nnz)
+                            and (_ac_cache[2] is A_pu.indptr or np.array_equal(_ac_cache[2], A_pu.indptr))
+                        ):
+                            col_of_m = _ac_cache[3]
+                        else:
+                            col_of_m = np.repeat(np.arange(int(A_pu.shape[1]), dtype=np.int64), np.diff(A_pu.indptr))
+                            _me_solve_state["_a_col_of_cache"] = (A_pu.shape, int(A_pu.nnz), A_pu.indptr.copy(), col_of_m)
+                        keep_m = ~me_hard_eq_cur[col_of_m]
+                        d_m_pu = np.bincount(
+                            A_pu.indices[keep_m],
+                            weights=A_pu.data[keep_m] * A_pu.data[keep_m],
+                            minlength=n_me_state,
                         )
-                        if not ok_pin_me:
+                        if has_curv_cols:
+                            diag_pu = diag_pu + curv_diag_pu
+                            d_m_pu = d_m_pu + curv_diag_pu
+                        damp_diag_pu = _me_domain_consistent_damp_diag(d_m_pu, diag_pu)
+                    else:
+                        if has_curv_cols:
+                            diag_pu = diag_pu + curv_diag_pu
+                        damp_diag_pu = diag_pu
+                    if has_curv_cols:
+                        A_pu = sp_hstack([A_pu, V_curv_pu], format="csc")
+                    diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
+                    dead_th_mask = me_th_col_mask & (diag_pu <= 1.0e-6)
+                    weak_th_mask = me_th_col_mask & (diag_pu <= 1.0e-3)
+                    # 无阻尼步 SPD 分解失败时，SuperLU 慢速回退解出的步长必被下方“非有限/超大步长”检查判废并转入
+                    # 阻尼重试；大网直接返回 NaN 进入同一重试路径，免除无效的数百毫秒级 SuperLU 分解
+                    allow_slow_undamped = n_me_state < 500
+                    eff_me_damp = damping_val
+                    _deg_pf_cols = np.flatnonzero(me_pf_col_mask & (diag_pu <= 1.0e-10))
+                    if eff_me_damp <= 0.0 and _deg_pf_cols.size > 0:
+                        # 零流无源管段已被黎曼流形精确回拉接管，仅对其自身追加极小局部对角柱 (+1e-6) 保持因子正定，
+                        # 严禁因此给全网健康电/水/气自由度误施 eff_me_damp=1e-4 全局阻尼导致蜗牛慢爬
+                        _n_dpf = int(_deg_pf_cols.size)
+                        _E_dpf = csc_matrix(
+                            (
+                                np.full(_n_dpf, 1.0e-3, dtype=np.float64),
+                                _deg_pf_cols.astype(np.int32, copy=False),
+                                np.arange(_n_dpf + 1, dtype=np.int32),
+                            ),
+                            shape=(n_me_state, _n_dpf),
+                        )
+                        A_pu = sp_hstack([A_pu, _E_dpf], format="csc")
+                        has_curv_cols = True
+                    tag_aat_operand_version(A_pu)
+                    if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (~me_pf_col_mask) & (diag_pu <= 1e-10))):
+                        eff_me_damp = 1e-4
+                    if eff_me_damp > 0.0:
+                        zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
+                        col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
+                        A_scaled = A_pu.copy()
+                        A_scaled.data = A_pu.data * col_scale[A_pu.indices]
+                        tag_aat_operand_version(A_scaled)
+                        rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
+                        if pinned_cols_me.size > 0:
+                            dx_scaled, ok_pin_me = solve_box_pinned_normal_equations(
+                                A_scaled,
+                                None,
+                                rhs_scaled,
+                                pinned_cols_me,
+                                damping=eff_me_damp,
+                                solver_cache=me_pin_solver_cache,
+                                auto_scale=False,
+                            )
+                            if not ok_pin_me:
+                                dx_scaled, _ = aat_solver.solve(
+                                    A_scaled,
+                                    rhs_scaled,
+                                    return_factor_diag=False,
+                                    damping=eff_me_damp,
+                                    auto_scale=False,
+                                )
+                        else:
                             dx_scaled, _ = aat_solver.solve(
                                 A_scaled,
                                 rhs_scaled,
@@ -3749,1482 +3807,1527 @@ class MultiEnergyEstimatorMixin:
                                 damping=eff_me_damp,
                                 auto_scale=False,
                             )
+                        dx_pu = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
+                        if pinned_cols_me.size == 0:
+                            _me_solve_state["h0_scale"] = np.where(zero_mask_me, 0.0, me_state_scales * col_scale)
+                        if bool(np.any(weak_th_mask & (~zero_mask_me))):
+                            wth = weak_th_mask & (~zero_mask_me)
+                            sh_w = diag_pu[wth] / (diag_pu[wth] + 1.0e-2)
+                            dx_pu[wth] *= sh_w
+                            rhs_vec = rhs_vec.copy()
+                            rhs_vec[wth] *= sh_w
                     else:
-                        dx_scaled, _ = aat_solver.solve(
-                            A_scaled,
-                            rhs_scaled,
-                            return_factor_diag=False,
-                            damping=eff_me_damp,
-                            auto_scale=False,
-                        )
-                    dx_pu = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
-                    if pinned_cols_me.size == 0:
-                        _me_solve_state["h0_scale"] = np.where(zero_mask_me, 0.0, me_state_scales * col_scale)
-                    if bool(np.any(weak_th_mask & (~zero_mask_me))):
-                        wth = weak_th_mask & (~zero_mask_me)
-                        sh_w = diag_pu[wth] / (diag_pu[wth] + 1.0e-2)
-                        dx_pu[wth] *= sh_w
-                        rhs_vec = rhs_vec.copy()
-                        rhs_vec[wth] *= sh_w
-                else:
-                    if pinned_cols_me.size > 0:
-                        dx_raw, ok_pin_me = solve_box_pinned_normal_equations(
-                            A_pu,
-                            None,
-                            rhs_pu,
-                            pinned_cols_me,
-                            damping=0.0,
-                            solver_cache=me_pin_solver_cache,
-                            auto_scale=False,
-                        )
-                        if not ok_pin_me:
+                        if pinned_cols_me.size > 0:
+                            dx_raw, ok_pin_me = solve_box_pinned_normal_equations(
+                                A_pu,
+                                None,
+                                rhs_pu,
+                                pinned_cols_me,
+                                damping=0.0,
+                                solver_cache=me_pin_solver_cache,
+                                auto_scale=False,
+                            )
+                            if not ok_pin_me:
+                                dx_raw, _ = aat_solver.solve(
+                                    A_pu,
+                                    rhs_pu,
+                                    return_factor_diag=False,
+                                    damping=1.0e-8,
+                                )
+                        else:
                             dx_raw, _ = aat_solver.solve(
                                 A_pu,
                                 rhs_pu,
                                 return_factor_diag=False,
-                                damping=1.0e-8,
+                                damping=0.0,
+                                allow_slow_fallback=allow_slow_undamped,
                             )
-                    else:
-                        dx_raw, _ = aat_solver.solve(
-                            A_pu,
-                            rhs_pu,
-                            return_factor_diag=False,
-                            damping=0.0,
-                            allow_slow_fallback=allow_slow_undamped,
-                        )
-                        _me_solve_state["h0_scale"] = me_state_scales
-                        if (
-                            (not has_pin)
-                            and (not has_curv_cols)
-                            and (not bool(np.any(weak_th_mask)))
-                            and (not bool(np.any(dead_th_mask)))
-                        ):
-                            _me_solve_state["clean_unscaled"] = True
-                            _me_solve_state["H_eff"] = H_csr
-                    dx_pu = np.asarray(dx_raw, dtype=np.float64)
-                    if dx_pu.size and bool(np.any(weak_th_mask)):
-                        dx_pu = dx_pu.copy()
-                        dx_pu[dead_th_mask] = 0.0
-                        wth = weak_th_mask & (~dead_th_mask)
-                        if bool(np.any(wth)):
-                            sh_w = diag_pu[wth] / (diag_pu[wth] + 1.0e-2)
-                            dx_pu[wth] *= sh_w
-                        rhs_vec = rhs_vec.copy()
-                        rhs_vec[dead_th_mask] = 0.0
-                        if bool(np.any(wth)):
-                            rhs_vec[wth] *= sh_w
-                    # 仅对确已由本构恢复 (_restore_pipe_law) 覆写接管的无源管段或零列退化管段放宽检查；
-                    # 严禁将环状微流未恢复管段的奇异爆冲暴力 clip 成 ±24 kg/s 虚假环流，此类爆冲必须进入微阻尼重算安全方向
-                    _deg_pf_mask = np.zeros(n_me_state, dtype=bool)
-                    if _deg_pf_cols.size > 0:
-                        _deg_pf_mask[_deg_pf_cols] = True
-                    _restored_pf_mask = np.zeros(n_me_state, dtype=bool)
-                    if bool(np.any(me_pf_col_mask)):
-                        for _fk_rm, _fest_rm in self.fluid_estimators.items():
-                            _sl_rm = self.fluid_state_slices.get(_fk_rm)
-                            if _sl_rm is None or not _fest_rm._mixed_active():
-                                continue
-                            _c0_rm = int(_sl_rm.start + _fest_rm.base_passive_flow)
-                            _c1_rm = int(_sl_rm.start + _fest_rm.base_supply_temperature)
-                            if _c1_rm <= n_me_state and _c1_rm > _c0_rm:
-                                _q_cl_rm, _d_cl_rm = _fest_rm._classic_passive_flow_and_deriv(
-                                    x[int(_sl_rm.start) : int(_sl_rm.start) + int(_fest_rm.n_potential)]
-                                )
-                                _rm_vec = _fest_rm._pipe_law_restore_mask(_q_cl_rm, _d_cl_rm)
-                                if _rm_vec.size == (_c1_rm - _c0_rm):
-                                    _restored_pf_mask[_c0_rm:_c1_rm] = _rm_vec
-                    _skip_pf_chk = _deg_pf_mask | _restored_pf_mask
-                    _has_skip_pf = bool(np.any(_skip_pf_chk))
-                    _chk_m = ~_skip_pf_chk if _has_skip_pf else slice(None)
-                    if dx_pu.size and _has_skip_pf and np.all(np.isfinite(dx_pu[_chk_m])):
-                        if bool(np.any(_deg_pf_mask)):
-                            if not np.all(np.isfinite(dx_pu[_deg_pf_mask])) or bool(np.any(np.abs(dx_pu[_deg_pf_mask]) > 10.0)):
-                                dx_pu = dx_pu.copy()
-                                dx_pu[_deg_pf_mask] = 0.0
-                        if bool(np.any(_restored_pf_mask)):
-                            _pf_cap_pu = np.maximum(
-                                10.0,
-                                2.0 * me_flow_step_floor[_restored_pf_mask] / np.maximum(me_state_scales[_restored_pf_mask], 1.0e-12),
-                            )
-                            if not np.all(np.isfinite(dx_pu[_restored_pf_mask])) or bool(np.any(np.abs(dx_pu[_restored_pf_mask]) > _pf_cap_pu)):
-                                dx_pu = dx_pu.copy()
-                                dx_pu[_restored_pf_mask] = np.clip(
-                                    np.where(np.isfinite(dx_pu[_restored_pf_mask]), dx_pu[_restored_pf_mask], 0.0),
-                                    -_pf_cap_pu,
-                                    _pf_cap_pu,
-                                )
-                    _dyn_den = np.maximum(1.0, _me_pot_dyn_ratio(x))
-                    _core_blowup = bool(
-                        dx_pu.size
-                        and (
-                            (not np.all(np.isfinite(dx_pu[_chk_m])))
-                            or float(np.max(np.abs(dx_pu[_chk_m]) / _dyn_den[_chk_m])) > 200.0
-                        )
-                    )
-                    if _core_blowup:
-                        _me_solve_state["clean_unscaled"] = False
-                        _me_solve_state["H_eff"] = None
-                        zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
-                        col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
-                        A_scaled = A_pu.copy()
-                        A_scaled.data = A_pu.data * col_scale[A_pu.indices]
-                        tag_aat_operand_version(A_scaled)
-                        rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
-                        for _fb_d in (1.0e-5, 1.0e-3):
-                            dx_scaled, _ = aat_solver.solve(
-                                A_scaled,
-                                rhs_scaled,
-                                return_factor_diag=False,
-                                damping=_fb_d,
-                                auto_scale=False,
-                            )
-                            dx_pu_fb = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
-                            if np.all(np.isfinite(dx_pu_fb)) and (
-                                _fb_d >= 1.0e-3 or float(np.max(np.abs(dx_pu_fb[_chk_m]) / _dyn_den[_chk_m])) <= 200.0
+                            _me_solve_state["h0_scale"] = me_state_scales
+                            if (
+                                (not has_pin)
+                                and (not has_curv_cols)
+                                and (not bool(np.any(weak_th_mask)))
+                                and (not bool(np.any(dead_th_mask)))
                             ):
-                                dx_pu = dx_pu_fb
-                                _me_solve_state["h0_scale"] = np.where(zero_mask_me, 0.0, me_state_scales * col_scale)
-                                _me_solve_state["fallback_damping"] = float(_fb_d)
-                                break
-                if bool(np.any(dead_th_mask)):
-                    rhs_vec = np.where(dead_th_mask, 0.0, rhs_vec)
-                dx_out = dx_pu * me_state_scales
-                return dx_out, rhs_vec, diag_g
-
-            # 中小规模同样在标幺状态空间 H_pu = H * D_x 组装良态正规方程
-            if is_sparse_matrix(H_cur):
-                H_csr_s = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
-                H_pu = H_csr_s.copy()
-                if H_pu.nnz > 0:
-                    sc_eff = np.where(pinned_mask, 0.0, me_state_scales) if has_pin else me_state_scales
-                    H_pu.data = H_csr_s.data * sc_eff[H_csr_s.indices]
-            else:
-                sc_eff = np.where(pinned_mask, 0.0, me_state_scales) if has_pin else me_state_scales
-                H_pu = np.asarray(H_cur, dtype=np.float64) * sc_eff[None, :]
-            if weighted_residual is not None:
-                np.multiply(weight, res_cur, out=weighted_residual)
-            gain_pu, rhs_pu = build_normal_equations(
-                H_pu,
-                res_cur,
-                weight,
-                uniform_weight=uniform_weight,
-                weights_are_uniform=weights_are_uniform,
-                weighted_residual=weighted_residual,
-                normal_pattern=None,
-                assume_normal_pattern_matches=False,
-            )
-            rhs_vec = rhs_pu / np.maximum(me_state_scales, 1e-12)
-            gain = None
-            d_m_pu_s: Optional[np.ndarray] = None
-            me_hard_eq_cur_s = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
-            if int(H_pu.shape[0]) == me_hard_eq_cur_s.size and bool(np.any(me_hard_eq_cur_s)):
-                w_m_sub = np.where(me_hard_eq_cur_s, 0.0, weight)
-                if is_sparse_matrix(H_pu):
-                    d_m_pu_s = sparse_col_sq_sum(H_pu, w_m_sub)
-                else:
-                    d_m_pu_s = np.sum((np.asarray(H_pu, dtype=np.float64) ** 2) * w_m_sub[:, None], axis=0)
-            if has_curv_cols:
-                curv_g_pu = (V_curv_pu @ V_curv_pu.T)
-                if is_sparse_matrix(gain_pu):
-                    gain_pu = (gain_pu + curv_g_pu).tocsc()
-                else:
-                    gain_pu = np.asarray(gain_pu, dtype=np.float64) + curv_g_pu.toarray()
-                if d_m_pu_s is not None:
-                    d_m_pu_s = d_m_pu_s + curv_diag_pu
-            if is_sparse_matrix(gain_pu):
-                diag_pu = np.asarray(gain_pu.diagonal(), dtype=np.float64)
-                damp_diag_pu = (
-                    _me_domain_consistent_damp_diag(d_m_pu_s, diag_pu)
-                    if d_m_pu_s is not None
-                    else diag_pu
-                )
-                diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
-                dead_th_s = me_th_col_mask & (diag_pu <= 1.0e-6)
-                if bool(np.any(dead_th_s)):
-                    rhs_vec = np.where(dead_th_s, 0.0, rhs_vec)
-                zero_diag_mask = (diag_pu <= 1e-12) | dead_th_s | (pinned_mask if has_pin else False)
-                if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
-                    col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
-                    g_csc = gain_pu if getattr(gain_pu, "format", None) == "csc" else gain_pu.tocsc()
-                    scaled_g = g_csc.copy()
-                    if scaled_g.nnz > 0:
-                        col_of_g = np.repeat(np.arange(int(scaled_g.shape[1]), dtype=np.intp), np.diff(scaled_g.indptr))
-                        scaled_g.data = g_csc.data * col_scale[g_csc.indices] * col_scale[col_of_g]
-                    eff_damp = float(damping_val) if damping_val > 0.0 else 0.0
-                    diag_add = np.where(zero_diag_mask, 1.0 + eff_damp, eff_damp)
-                    damped_g = (scaled_g + diags(diag_add, format="csc")).tocsc()
-                    rhs_scaled = np.where(zero_diag_mask, 0.0, rhs_pu * col_scale)
-                    dx_scaled, _ = normal_solver.solve(damped_g, rhs_scaled, return_factor_diag=False)
-                    dx_pu = np.where(zero_diag_mask, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
-                else:
-                    dx_pu, _ = normal_solver.solve(gain_pu, rhs_pu, return_factor_diag=False)
-                    if (not has_pin) and (not has_curv_cols):
-                        _me_solve_state["clean_unscaled"] = True
-            else:
-                diag_pu = np.asarray(np.diag(gain_pu), dtype=np.float64)
-                damp_diag_pu = (
-                    _me_domain_consistent_damp_diag(d_m_pu_s, diag_pu)
-                    if d_m_pu_s is not None
-                    else diag_pu
-                )
-                diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
-                dead_th_s = me_th_col_mask & (diag_pu <= 1.0e-6)
-                if bool(np.any(dead_th_s)):
-                    rhs_vec = np.where(dead_th_s, 0.0, rhs_vec)
-                zero_diag_mask = (diag_pu <= 1e-12) | dead_th_s | (pinned_mask if has_pin else False)
-                if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
-                    col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
-                    scaled_g = np.asarray(gain_pu, dtype=np.float64) * col_scale[:, None] * col_scale[None, :]
-                    eff_damp = float(damping_val) if damping_val > 0.0 else 0.0
-                    scaled_g[np.diag_indices_from(scaled_g)] += np.where(zero_diag_mask, 1.0 + eff_damp, eff_damp)
-                    rhs_scaled = np.where(zero_diag_mask, 0.0, rhs_pu * col_scale)
-                    dx_scaled, _ = normal_solver.solve(scaled_g, rhs_scaled, return_factor_diag=False)
-                    dx_pu = np.where(zero_diag_mask, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
-                else:
-                    dx_pu, _ = normal_solver.solve(gain_pu, rhs_pu, return_factor_diag=False)
-                    if (not has_pin) and (not has_curv_cols):
-                        _me_solve_state["clean_unscaled"] = True
-            dx_raw = np.asarray(dx_pu, dtype=np.float64) * me_state_scales
-            return dx_raw, rhs_vec, diag_g
-
-        tbal_causal_active = True
-        force_lm_damping = max(0.0, float(_hint_lm_damping))
-        last_used_damping = 0.0
-        backtrack_streak = 0
-        fullstep_osc_streak = 0
-        stagnation_streak = 0
-        high_damp_stagnation_streak = 0
-        high_damp_slow_streak = 0
-        low_progress_streak = 0
-        damp_cycle_count = 0
-        min_cycle_damping = 0.0
-        singular_wall_hits = 0
-        singular_wall_floor = 0.0
-        cycle_slow_streak = 0
-        healthy_fullstep_streak = 0
-        me_aa = AndersonAccelerator(m=5)
-        me_tr_ctrl = NielsenTrustRegionController()
-        shared_me_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
-        me_pin_cache_is_shared = isinstance(shared_me_pin_cache, dict)
-        me_pin_solver_cache: Dict = shared_me_pin_cache if me_pin_cache_is_shared else {}
-        if (
-            use_aat
-            and aat_solver is not None
-            and n_me_state >= 3000
-            and getattr(aat_solver, "_pardiso_upper_pattern", None) is None
-        ):
-            from secore.mkl_pardiso import is_mkl_pardiso_available as _me_mkl_ok, pardiso_superset_reuse_enabled as _me_sup_ok
-            if _me_sup_ok() and _me_mkl_ok():
-                # 首次大网多能求解一次性以全正联合结构超集预种 PARDISO 符号因子（覆盖电侧零导数结构位与
-                # 气/水/热混合列式动态本构恢复及对流换向），并向盒约束求解器共享拓扑模式，消除运行期重复 phase=11
-                try:
-                    H_me_sup = self._build_multi_energy_superset_jacobian(x)
-                    if aat_solver.seed_pardiso_upper_pattern(H_me_sup.T.tocsc()):
-                        seeded_pat = getattr(aat_solver, "_pardiso_upper_pattern", None)
-                        if seeded_pat is not None and "solver" not in me_pin_solver_cache:
-                            pin_seed_me = CholmodAAtNormalEquationSolver(
-                                assume_fixed_pattern=False, ordering_method="auto"
+                                _me_solve_state["clean_unscaled"] = True
+                                _me_solve_state["H_eff"] = H_csr
+                        dx_pu = np.asarray(dx_raw, dtype=np.float64)
+                        if dx_pu.size and bool(np.any(weak_th_mask)):
+                            dx_pu = dx_pu.copy()
+                            dx_pu[dead_th_mask] = 0.0
+                            wth = weak_th_mask & (~dead_th_mask)
+                            if bool(np.any(wth)):
+                                sh_w = diag_pu[wth] / (diag_pu[wth] + 1.0e-2)
+                                dx_pu[wth] *= sh_w
+                            rhs_vec = rhs_vec.copy()
+                            rhs_vec[dead_th_mask] = 0.0
+                            if bool(np.any(wth)):
+                                rhs_vec[wth] *= sh_w
+                        # 仅对确已由本构恢复 (_restore_pipe_law) 覆写接管的无源管段或零列退化管段放宽检查；
+                        # 严禁将环状微流未恢复管段的奇异爆冲暴力 clip 成 ±24 kg/s 虚假环流，此类爆冲必须进入微阻尼重算安全方向
+                        _deg_pf_mask = np.zeros(n_me_state, dtype=bool)
+                        if _deg_pf_cols.size > 0:
+                            _deg_pf_mask[_deg_pf_cols] = True
+                        _restored_pf_mask = np.zeros(n_me_state, dtype=bool)
+                        if bool(np.any(me_pf_col_mask)):
+                            for _fk_rm, _fest_rm in self.fluid_estimators.items():
+                                _sl_rm = self.fluid_state_slices.get(_fk_rm)
+                                if _sl_rm is None or not _fest_rm._mixed_active():
+                                    continue
+                                _c0_rm = int(_sl_rm.start + _fest_rm.base_passive_flow)
+                                _c1_rm = int(_sl_rm.start + _fest_rm.base_supply_temperature)
+                                if _c1_rm <= n_me_state and _c1_rm > _c0_rm:
+                                    _q_cl_rm, _d_cl_rm = _fest_rm._classic_passive_flow_and_deriv(
+                                        x[int(_sl_rm.start) : int(_sl_rm.start) + int(_fest_rm.n_potential)]
+                                    )
+                                    _rm_vec = _fest_rm._pipe_law_restore_mask(_q_cl_rm, _d_cl_rm)
+                                    if _rm_vec.size == (_c1_rm - _c0_rm):
+                                        _restored_pf_mask[_c0_rm:_c1_rm] = _rm_vec
+                        _skip_pf_chk = _deg_pf_mask | _restored_pf_mask
+                        _has_skip_pf = bool(np.any(_skip_pf_chk))
+                        _chk_m = ~_skip_pf_chk if _has_skip_pf else slice(None)
+                        if dx_pu.size and _has_skip_pf and np.all(np.isfinite(dx_pu[_chk_m])):
+                            if bool(np.any(_deg_pf_mask)):
+                                if not np.all(np.isfinite(dx_pu[_deg_pf_mask])) or bool(np.any(np.abs(dx_pu[_deg_pf_mask]) > 10.0)):
+                                    dx_pu = dx_pu.copy()
+                                    dx_pu[_deg_pf_mask] = 0.0
+                            if bool(np.any(_restored_pf_mask)):
+                                _pf_cap_pu = np.maximum(
+                                    10.0,
+                                    2.0 * me_flow_step_floor[_restored_pf_mask] / np.maximum(me_state_scales[_restored_pf_mask], 1.0e-12),
+                                )
+                                if not np.all(np.isfinite(dx_pu[_restored_pf_mask])) or bool(np.any(np.abs(dx_pu[_restored_pf_mask]) > _pf_cap_pu)):
+                                    dx_pu = dx_pu.copy()
+                                    dx_pu[_restored_pf_mask] = np.clip(
+                                        np.where(np.isfinite(dx_pu[_restored_pf_mask]), dx_pu[_restored_pf_mask], 0.0),
+                                        -_pf_cap_pu,
+                                        _pf_cap_pu,
+                                    )
+                        _dyn_den = np.maximum(1.0, _me_pot_dyn_ratio(x))
+                        _core_blowup = bool(
+                            dx_pu.size
+                            and (
+                                (not np.all(np.isfinite(dx_pu[_chk_m])))
+                                or float(np.max(np.abs(dx_pu[_chk_m]) / _dyn_den[_chk_m])) > 200.0
                             )
-                            if pin_seed_me.seed_pardiso_upper_pattern(upper_pattern=seeded_pat):
-                                me_pin_solver_cache["key"] = (None, int(n_me_state))
-                                me_pin_solver_cache["solver"] = pin_seed_me
-                except Exception:
-                    pass
-        me_lbfgs_s: List[np.ndarray] = []
-        me_lbfgs_y: List[np.ndarray] = []
-        me_lbfgs_prev_x: Optional[np.ndarray] = None
-        me_lbfgs_prev_g: Optional[np.ndarray] = None
-        me_lbfgs_mem = 10
+                        )
+                        if _core_blowup:
+                            _me_solve_state["clean_unscaled"] = False
+                            _me_solve_state["H_eff"] = None
+                            zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
+                            col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
+                            A_scaled = A_pu.copy()
+                            A_scaled.data = A_pu.data * col_scale[A_pu.indices]
+                            tag_aat_operand_version(A_scaled)
+                            rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
+                            for _fb_d in (1.0e-5, 1.0e-3):
+                                dx_scaled, _ = aat_solver.solve(
+                                    A_scaled,
+                                    rhs_scaled,
+                                    return_factor_diag=False,
+                                    damping=_fb_d,
+                                    auto_scale=False,
+                                )
+                                dx_pu_fb = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
+                                if np.all(np.isfinite(dx_pu_fb)) and (
+                                    _fb_d >= 1.0e-3 or float(np.max(np.abs(dx_pu_fb[_chk_m]) / _dyn_den[_chk_m])) <= 200.0
+                                ):
+                                    dx_pu = dx_pu_fb
+                                    _me_solve_state["h0_scale"] = np.where(zero_mask_me, 0.0, me_state_scales * col_scale)
+                                    _me_solve_state["fallback_damping"] = float(_fb_d)
+                                    break
+                    if bool(np.any(dead_th_mask)):
+                        rhs_vec = np.where(dead_th_mask, 0.0, rhs_vec)
+                    dx_out = dx_pu * me_state_scales
+                    return dx_out, rhs_vec, diag_g
 
-        def _try_me_el_so2_gp(x_old: np.ndarray, cand_base: np.ndarray, cur_obj: float):
-            """多能流电侧 SO(2) 开关电流协变旋转 + 新状态精确 H_pq(x_new) 变分投影择优。"""
-            nonlocal me_el_gp_solver
-            if me_el_pq_cols.size == 0:
-                return None
-            x_w = cand_base.copy()
-            if me_ac_sub_gp is not None and me_el_sw_n > 0 and me_el_sw_i_pos.size == me_el_sw_n:
-                th_o, _ = me_ac_sub_gp._unpack_state(x_old[: me_ac_sub_gp.n_state])
-                th_n, _ = me_ac_sub_gp._unpack_state(x_w[: me_ac_sub_gp.n_state])
-                dth = th_n[me_el_sw_i_pos] - th_o[me_el_sw_i_pos]
-                if bool(np.any(np.abs(dth) > 1.0e-6)):
-                    c_r, s_r = np.cos(dth), np.sin(dth)
-                    ire0 = x_old[me_el_sw_re0 : me_el_sw_re0 + me_el_sw_n]
-                    iim0 = x_old[me_el_sw_im0 : me_el_sw_im0 + me_el_sw_n]
-                    x_w[me_el_sw_re0 : me_el_sw_re0 + me_el_sw_n] = ire0 * c_r - iim0 * s_r
-                    x_w[me_el_sw_im0 : me_el_sw_im0 + me_el_sw_n] = ire0 * s_r + iim0 * c_r
-            if _me_state_out_of_bounds(x_w):
-                return None
-            z_w = self._evaluate_multi_energy(x_w)[rows]
-            r_w = np.empty_like(candidate_residual)
-            self._multi_energy_measurement_residual(z_w, measurement_rows=rows, out=r_w)
-            obj_w = self._weighted_objective(weight, r_w)
-            best_t = (x_w, z_w, r_w, obj_w) if (np.isfinite(obj_w) and obj_w < cur_obj) else None
-            try:
-                H_new = self._multi_energy_jacobian_sparse(x_w)[rows]
-                if not is_sparse_matrix(H_new) or int(H_new.shape[1]) != n_me_state:
-                    return best_t
-                H_pq_m = H_new.tocsc()[:, me_el_pq_cols]
-                w_pos_m = np.maximum(weight, 0.0)
-                rhs_pq_m = np.asarray(H_pq_m.T @ (w_pos_m * r_w), dtype=np.float64).ravel()
-                if me_el_gp_solver is None:
-                    me_el_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
-                sw_m = np.sqrt(w_pos_m)
-                A_pq_m = H_pq_m.T.multiply(sw_m[None, :]).tocsc()
-                dx_pq_m, _ = me_el_gp_solver.solve(
-                    A_pq_m,
-                    rhs_pq_m,
-                    return_factor_diag=False,
-                    damping=1.0e-12,
-                    auto_scale=False,
-                )
-                dx_pq_m = np.asarray(dx_pq_m, dtype=np.float64).ravel()
-                if dx_pq_m.size == me_el_pq_cols.size and np.all(np.isfinite(dx_pq_m)):
-                    ref_b = best_t[3] if best_t is not None else cur_obj
-                    for a_gp in (1.0, 0.5):
-                        x_p = x_w.copy()
-                        x_p[me_el_pq_cols] += a_gp * dx_pq_m
-                        if _me_state_out_of_bounds(x_p):
-                            continue
-                        z_p = self._evaluate_multi_energy(x_p)[rows]
-                        r_p = np.empty_like(candidate_residual)
-                        self._multi_energy_measurement_residual(z_p, measurement_rows=rows, out=r_p)
-                        obj_p = self._weighted_objective(weight, r_p)
-                        if np.isfinite(obj_p) and obj_p < ref_b:
-                            best_t = (x_p, z_p, r_p, obj_p)
-                            break
-            except Exception:
-                pass
-            return best_t
-        curvature_damping_active = force_lm_damping > 0.0
-        tried_undamped_escape = False
-        undamped_escape_cycles = 0
-        prev_scaled_correction = np.inf
-        prev_step_damping = 0.0
-        prev_accepted_step_pu: Optional[np.ndarray] = None
-        self._last_estimate_cholmod_factor = None
-        self._last_factor_snapshot = None
-
-        me_zi_mid_bridged = False
-        me_zi_bridge_start_iter = 0
-
-        def _activate_me_tight_zi(cur_iter: int = 0) -> None:
-            """从多能软启动阶段切换至目标零注入紧权重（若平启动奇异导数曾将流体软权重压至近似零且零注入失衡显著，先经温和桥接预对齐）。"""
-            nonlocal weight, uniform_weight, weights_are_uniform, weighted_residual, me_zi_softened, me_zi_mid_bridged, me_zi_bridge_start_iter
-            nonlocal force_lm_damping, curvature_damping_active, backtrack_streak, fullstep_osc_streak
-            nonlocal stagnation_streak, high_damp_stagnation_streak
-            nonlocal high_damp_slow_streak, low_progress_streak, cycle_slow_streak, tried_undamped_escape, undamped_escape_cycles
-            nonlocal z_est_valid, prev_accepted_step_pu, healthy_fullstep_streak, min_cycle_damping
-            nonlocal singular_wall_hits, singular_wall_floor
-            if (
-                not me_zi_mid_bridged
-                and (_max_iter_cap is None or int(_max_iter_cap) > 24)
-                and me_zi_local.size > 0
-                and float(np.min(weight[me_zi_local])) < 1e-2
-            ):
-                cur_me_eval = self._evaluate_multi_energy(x)[rows]
-                cur_me_res = self._multi_energy_measurement_residual(cur_me_eval, measurement_rows=rows)
-                low_zi_mask = weight[me_zi_local] < 1e-2
-                low_zi_rows = me_zi_local[low_zi_mask]
-                if low_zi_rows.size > 0 and np.all(np.isfinite(cur_me_res[low_zi_rows])) and float(np.max(np.abs(cur_me_res[low_zi_rows]))) > 1.0:
-                    me_zi_mid_bridged = True
-                    me_zi_bridge_start_iter = int(cur_iter) if cur_iter > 0 else int(iteration)
-                    me_zi_softened = True
-                    me_real_b = np.ones(target_me_weight.size, dtype=bool)
-                    me_real_b[me_zi_local] = False
-                    pos_me_w = target_me_weight[me_real_b & (target_me_weight > 0.0) & (target_me_weight <= 1e6)]
-                    mid_me_w = float(np.clip(np.median(pos_me_w), 1.0, 100.0)) if pos_me_w.size else 10.0
-                    prev_me_zi_w = weight[low_zi_rows].copy()
-                    weight = target_me_weight.copy()
-                    weight[low_zi_rows] = np.minimum(
-                        target_me_weight[low_zi_rows],
-                        np.maximum(prev_me_zi_w, mid_me_w),
-                    )
+                # 中小规模同样在标幺状态空间 H_pu = H * D_x 组装良态正规方程
+                if is_sparse_matrix(H_cur):
+                    H_csr_s = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
+                    H_pu = H_csr_s.copy()
+                    if H_pu.nnz > 0:
+                        sc_eff = np.where(pinned_mask, 0.0, me_state_scales) if has_pin else me_state_scales
+                        H_pu.data = H_csr_s.data * sc_eff[H_csr_s.indices]
                 else:
-                    weight = target_me_weight
-                    me_zi_softened = False
-            else:
-                weight = target_me_weight
-                me_zi_softened = False
-            uniform_weight = self._uniform_weight(weight)
-            weights_are_uniform = uniform_weight is not None
-            weighted_residual = None if weights_are_uniform else np.empty_like(weight)
-            force_lm_damping = 0.0
-            min_cycle_damping = 0.0
-            singular_wall_hits = 0
-            singular_wall_floor = 0.0
-            healthy_fullstep_streak = 0
-            me_aa.reset()
-            me_tr_ctrl.reset()
-            curvature_damping_active = False
+                    sc_eff = np.where(pinned_mask, 0.0, me_state_scales) if has_pin else me_state_scales
+                    H_pu = np.asarray(H_cur, dtype=np.float64) * sc_eff[None, :]
+                if weighted_residual is not None:
+                    np.multiply(weight, res_cur, out=weighted_residual)
+                gain_pu, rhs_pu = build_normal_equations(
+                    H_pu,
+                    res_cur,
+                    weight,
+                    uniform_weight=uniform_weight,
+                    weights_are_uniform=weights_are_uniform,
+                    weighted_residual=weighted_residual,
+                    normal_pattern=None,
+                    assume_normal_pattern_matches=False,
+                )
+                rhs_vec = rhs_pu / np.maximum(me_state_scales, 1e-12)
+                gain = None
+                d_m_pu_s: Optional[np.ndarray] = None
+                me_hard_eq_cur_s = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
+                if int(H_pu.shape[0]) == me_hard_eq_cur_s.size and bool(np.any(me_hard_eq_cur_s)):
+                    w_m_sub = np.where(me_hard_eq_cur_s, 0.0, weight)
+                    if is_sparse_matrix(H_pu):
+                        d_m_pu_s = sparse_col_sq_sum(H_pu, w_m_sub)
+                    else:
+                        d_m_pu_s = np.sum((np.asarray(H_pu, dtype=np.float64) ** 2) * w_m_sub[:, None], axis=0)
+                if has_curv_cols:
+                    curv_g_pu = (V_curv_pu @ V_curv_pu.T)
+                    if is_sparse_matrix(gain_pu):
+                        gain_pu = (gain_pu + curv_g_pu).tocsc()
+                    else:
+                        gain_pu = np.asarray(gain_pu, dtype=np.float64) + curv_g_pu.toarray()
+                    if d_m_pu_s is not None:
+                        d_m_pu_s = d_m_pu_s + curv_diag_pu
+                if is_sparse_matrix(gain_pu):
+                    diag_pu = np.asarray(gain_pu.diagonal(), dtype=np.float64)
+                    damp_diag_pu = (
+                        _me_domain_consistent_damp_diag(d_m_pu_s, diag_pu)
+                        if d_m_pu_s is not None
+                        else diag_pu
+                    )
+                    diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
+                    dead_th_s = me_th_col_mask & (diag_pu <= 1.0e-6)
+                    if bool(np.any(dead_th_s)):
+                        rhs_vec = np.where(dead_th_s, 0.0, rhs_vec)
+                    zero_diag_mask = (diag_pu <= 1e-12) | dead_th_s | (pinned_mask if has_pin else False)
+                    if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
+                        col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
+                        g_csc = gain_pu if getattr(gain_pu, "format", None) == "csc" else gain_pu.tocsc()
+                        scaled_g = g_csc.copy()
+                        if scaled_g.nnz > 0:
+                            col_of_g = np.repeat(np.arange(int(scaled_g.shape[1]), dtype=np.intp), np.diff(scaled_g.indptr))
+                            scaled_g.data = g_csc.data * col_scale[g_csc.indices] * col_scale[col_of_g]
+                        eff_damp = float(damping_val) if damping_val > 0.0 else 0.0
+                        diag_add = np.where(zero_diag_mask, 1.0 + eff_damp, eff_damp)
+                        damped_g = (scaled_g + diags(diag_add, format="csc")).tocsc()
+                        rhs_scaled = np.where(zero_diag_mask, 0.0, rhs_pu * col_scale)
+                        dx_scaled, _ = normal_solver.solve(damped_g, rhs_scaled, return_factor_diag=False)
+                        dx_pu = np.where(zero_diag_mask, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
+                    else:
+                        dx_pu, _ = normal_solver.solve(gain_pu, rhs_pu, return_factor_diag=False)
+                        if (not has_pin) and (not has_curv_cols):
+                            _me_solve_state["clean_unscaled"] = True
+                else:
+                    diag_pu = np.asarray(np.diag(gain_pu), dtype=np.float64)
+                    damp_diag_pu = (
+                        _me_domain_consistent_damp_diag(d_m_pu_s, diag_pu)
+                        if d_m_pu_s is not None
+                        else diag_pu
+                    )
+                    diag_g = damp_diag_pu / np.maximum(me_state_scales * me_state_scales, 1e-24)
+                    dead_th_s = me_th_col_mask & (diag_pu <= 1.0e-6)
+                    if bool(np.any(dead_th_s)):
+                        rhs_vec = np.where(dead_th_s, 0.0, rhs_vec)
+                    zero_diag_mask = (diag_pu <= 1e-12) | dead_th_s | (pinned_mask if has_pin else False)
+                    if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
+                        col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
+                        scaled_g = np.asarray(gain_pu, dtype=np.float64) * col_scale[:, None] * col_scale[None, :]
+                        eff_damp = float(damping_val) if damping_val > 0.0 else 0.0
+                        scaled_g[np.diag_indices_from(scaled_g)] += np.where(zero_diag_mask, 1.0 + eff_damp, eff_damp)
+                        rhs_scaled = np.where(zero_diag_mask, 0.0, rhs_pu * col_scale)
+                        dx_scaled, _ = normal_solver.solve(scaled_g, rhs_scaled, return_factor_diag=False)
+                        dx_pu = np.where(zero_diag_mask, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
+                    else:
+                        dx_pu, _ = normal_solver.solve(gain_pu, rhs_pu, return_factor_diag=False)
+                        if (not has_pin) and (not has_curv_cols):
+                            _me_solve_state["clean_unscaled"] = True
+                dx_raw = np.asarray(dx_pu, dtype=np.float64) * me_state_scales
+                return dx_raw, rhs_vec, diag_g
+
+            tbal_causal_active = True
+            force_lm_damping = max(0.0, float(_hint_lm_damping))
+            last_used_damping = 0.0
             backtrack_streak = 0
             fullstep_osc_streak = 0
             stagnation_streak = 0
             high_damp_stagnation_streak = 0
             high_damp_slow_streak = 0
             low_progress_streak = 0
-            cycle_slow_streak = 0
-            tried_undamped_escape = False
-            undamped_escape_cycles = 0
-            prev_accepted_step_pu = None
-            z_est_valid = False
-
-        def _release_tbal_causal_if_inconsistent(cur_iter: int) -> bool:
-            """单向因果截断雅可比 (J_th=0) 收敛前核验热平衡自洽性：若仍存在显著热平衡违背，解除截断恢复完整精确解析雅可比。"""
-            nonlocal tbal_causal_active, force_lm_damping, min_cycle_damping, curvature_damping_active
-            nonlocal stagnation_streak, high_damp_stagnation_streak, high_damp_slow_streak
-            nonlocal low_progress_streak, cycle_slow_streak, tried_undamped_escape, backtrack_streak
-            if (
-                not tbal_causal_active
-                or me_tbal_row_mask is None
-                or not bool(np.any(me_tbal_row_mask))
-                or cur_iter >= eff_me_limit_ref
-            ):
-                return False
-            tbal_r = residual[me_tbal_row_mask]
-            tbal_w = weight[me_tbal_row_mask]
-            if tbal_r.size == 0 or not np.all(np.isfinite(tbal_r)):
-                return False
-            tbal_u = np.sqrt(np.maximum(tbal_w, 0.0)) * np.abs(tbal_r)
-            tbal_u_max = float(np.max(tbal_u))
-            has_steam_fl = "steam" in (self.fluid_estimators or {})
-            if (not has_steam_fl) and tbal_u.size >= 20:
-                # 不可压缩大型热网水力独立于温度场：仅在热混合出现大面积系统性流向失配 (P90 > 3.0) 时释放单向因果，
-                # 避免被个别测点高斯尾部噪声或未剔除温度粗差触发，将温度误差反向倒灌进已收敛的水力流场引发振荡
-                if float(np.percentile(tbal_u, 90.0)) <= 3.0:
-                    return False
-            elif tbal_u_max <= 2.0:
-                return False
-            tbal_causal_active = False
-            force_lm_damping = 0.0
+            damp_cycle_count = 0
             min_cycle_damping = 0.0
-            curvature_damping_active = False
-            stagnation_streak = 0
-            high_damp_stagnation_streak = 0
-            high_damp_slow_streak = 0
-            low_progress_streak = 0
+            singular_wall_hits = 0
+            singular_wall_floor = 0.0
             cycle_slow_streak = 0
-            tried_undamped_escape = False
-            backtrack_streak = 0
-            me_aa.reset()
-            return True
-
-        eff_me_limit_ref = (
-            min(int(self.max_iter), max(1, int(_max_iter_cap)))
-            if _max_iter_cap is not None
-            else int(self.max_iter)
-        )
-
-        me_huber_base_w: Optional[np.ndarray] = None
-        me_huber_real_mask: Optional[np.ndarray] = None
-        if _huber_irls_k is not None and float(_huber_irls_k) > 0.0:
-            me_huber_base_w = target_me_weight.copy()
-            ctrl_s_me = int(self.multi_energy_control_measurement_slice.start)
-            sub_tbl_hub = measurement_table_take(self._multi_energy_measurement_table, rows)
-            st_slice_me = measurement_table_status_code(sub_tbl_hub)
-            mt_slice_hub = np.asarray(sub_tbl_hub.meas_type_code, dtype=np.int16)
-            dt_slice_hub = np.asarray(sub_tbl_hub.device_type_code, dtype=np.int16)
-            th_bal_me = tuple(
-                int(MEAS_TYPE_CODES[k]) for k in ("TS_BALANCE", "TR_BALANCE", "H_BALANCE") if k in MEAS_TYPE_CODES
-            )
-            non_zi_hub = (
-                (mt_slice_hub != MEAS_TYPE_FLOW_BALANCE)
-                & (~np.isin(dt_slice_hub, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
-                & (mt_slice_hub != MEAS_TYPE_P_LOSS_BALANCE)
-                & (~np.isin(mt_slice_hub, th_bal_me) if th_bal_me else True)
-            )
-            me_huber_real_mask = (
-                (rows < ctrl_s_me)
-                & non_zi_hub
-                & (st_slice_me != MEAS_STATUS_PSEUDO)
-                & (me_huber_base_w > 1.0e-3)
-                & (me_huber_base_w <= 4.0e4)
-            )
-        eff_hyb_max_iter = (
-            min(int(self.max_iter), max(1, int(_max_iter_cap)))
-            if _max_iter_cap is not None
-            else int(self.max_iter)
-        )
-        step_damping = 0.0
-        me_irls_frozen = False
-        me_irls_warmup_cap = 14
-        me_frozen_steps = 0
-        me_frozen_fail_count = 0
-        me_last_factor_x_disp = 0.0
-        me_prev_step_clean_undamped = False
-        me_prev_factor_clean_unscaled = False
-        me_last_H_frozen = None
-        me_last_H_eff_frozen = None
-        me_last_diag_g_frozen: Optional[np.ndarray] = None
-        _bdr_plateau_state: dict = {"domain": "multi_energy"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
-        for iteration in range(1, eff_hyb_max_iter + 1):
-            if _me_state_out_of_bounds(x):
-                break
-            me_mixed_refreshed = False
-            for _fk_it, _fest_it in self.fluid_estimators.items():
-                _fest_it._cur_solve_iter = iteration
-                if _fest_it._mixed_active() and iteration in (2, 4):
-                    _fsl_it = self.fluid_state_slices.get(_fk_it)
-                    if _fsl_it is not None:
-                        _fest_it._refresh_pipe_law_sigma(x[_fsl_it])
-                        z_est_valid = False
-                        me_mixed_refreshed = True
-            H = None
-            if not z_est_valid:
-                z_est[:] = self._evaluate_multi_energy(x)[rows]
-                self._multi_energy_measurement_residual(
-                    z_est,
-                    measurement_rows=rows,
-                    out=residual,
-                )
-                objective = self._weighted_objective(weight, residual)
-                residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                z_est_valid = True
+            healthy_fullstep_streak = 0
+            me_aa = AndersonAccelerator(m=5)
+            me_tr_ctrl = NielsenTrustRegionController()
+            shared_me_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
+            me_pin_cache_is_shared = isinstance(shared_me_pin_cache, dict)
+            me_pin_solver_cache: Dict = shared_me_pin_cache if me_pin_cache_is_shared else {}
             if (
-                me_huber_base_w is not None
-                and me_huber_real_mask is not None
-                and not me_irls_frozen
-            ):
-                if me_zi_softened or iteration <= me_irls_warmup_cap:
-                    hk_m = float(_huber_irls_k)
-                    if iteration == 1 and cached_H is not None:
-                        H = cached_H
-                        cached_H = None
-                    else:
-                        H = self._multi_energy_jacobian_sparse(x)[rows]
-                    H_mgm = H
-                    if is_sparse_matrix(H) and H.nnz > 0 and me_state_scales.size == int(H.shape[1]):
-                        H_csr_m = H if getattr(H, "format", None) == "csr" else H.tocsr()
-                        H_mgm = H_csr_m.copy()
-                        H_mgm.data = H_csr_m.data * me_state_scales[H_csr_m.indices]
-                    base_cur_mw = weight if me_zi_softened else me_huber_base_w
-                    w_mgm_eff, w_mgm_changed = compute_schweppe_gm_weights(
-                        H_mgm,
-                        residual,
-                        me_huber_base_w,
-                        me_huber_real_mask,
-                        hk_m,
-                        current_weights=base_cur_mw,
-                    )
-                    if w_mgm_changed and not np.array_equal(w_mgm_eff, weight):
-                        weight = w_mgm_eff
-                        uniform_weight = None
-                        weights_are_uniform = False
-                        if weighted_residual is None:
-                            weighted_residual = np.empty_like(weight)
-                        objective = self._weighted_objective(weight, residual)
-                else:
-                    # 两阶段定权 IRLS：热身步结束后冻结鲁棒权重为定权光滑 WLS，释放前期变权重遗留的周期微阻尼锁
-                    me_irls_frozen = True
-                    min_cycle_damping = 0.0
-                    singular_wall_hits = 0
-                    singular_wall_floor = 0.0
-                    damp_cycle_count = 0
-                    force_lm_damping = min(force_lm_damping, 1.0e-4)
-            step_damping = float(force_lm_damping)
-            dx = None
-            rhs = None
-            diag_g = None
-            used_me_frozen_step = False
-            # 主迭代冻结因子（严格限定上步为无缩放无阻尼纯净分解、沿用因果一致化 H_eff 且核验盒边界无外推贴边）
-            if (
-                H is None
-                and use_aat
+                use_aat
                 and aat_solver is not None
-                and n_me_state >= 500
-                and step_damping == 0.0
-                and me_huber_base_w is None
-                and not me_mixed_refreshed
-                and not me_zi_softened
-                and me_prev_factor_clean_unscaled
-                and me_last_H_frozen is not None
-                and me_last_H_eff_frozen is not None
-                and me_prev_step_clean_undamped
-                and prev_scaled_correction < 5e-2
-                and me_last_factor_x_disp < 0.12
-                and me_frozen_steps < 3
-                and me_frozen_fail_count < 2
+                and n_me_state >= 3000
+                and getattr(aat_solver, "_pardiso_upper_pattern", None) is None
             ):
-                rhs_me_try = np.asarray(me_last_H_eff_frozen.T @ (weight * residual), dtype=np.float64).ravel()
-                if rhs_me_try.size == n_me_state:
-                    dx_pu_me_try = aat_solver.solve_with_cached_factor(rhs_me_try * me_state_scales)
-                    if dx_pu_me_try is not None and dx_pu_me_try.size == n_me_state and np.all(np.isfinite(dx_pu_me_try)):
-                        dx_me_try = dx_pu_me_try * me_state_scales
-                        me_fixed_sc_f = np.maximum(1.0, me_state_scales)
-                        bt_f = 1.0e-5 * me_fixed_sc_f
-                        pin_out_f = (
-                            (np.isfinite(me_box_lo) & (x <= me_box_lo + bt_f) & (dx_me_try < 0.0))
-                            | (np.isfinite(me_box_hi) & (x >= me_box_hi - bt_f) & (dx_me_try > 0.0))
-                        )
-                        if not bool(np.any(pin_out_f)):
-                            sc_me_try = float(np.max(np.abs(dx_me_try) / me_fixed_sc_f))
-                            if sc_me_try < self.tol or sc_me_try <= 0.45 * prev_scaled_correction:
-                                H = me_last_H_frozen
-                                dx = dx_me_try
-                                rhs = rhs_me_try
-                                diag_g = me_last_diag_g_frozen
-                                used_me_frozen_step = True
-                            else:
-                                me_frozen_fail_count += 1
-            if not used_me_frozen_step:
-                if H is None:
-                    if iteration == 1 and cached_H is not None:
-                        H = cached_H
-                        cached_H = None
-                    else:
-                        H = self._multi_energy_jacobian_sparse(x)[rows]
-                try:
-                    dx, rhs, diag_g = _solve_me_step(H, residual, step_damping)
-                except Exception:
-                    dx = None
-            if dx is None or (dx.size and not np.all(np.isfinite(dx))):
-                for beta_try in (1e-4, 1e-2, 1e-1, 1.0, 10.0):
-                    if beta_try <= step_damping:
-                        continue
+                from secore.mkl_pardiso import is_mkl_pardiso_available as _me_mkl_ok, pardiso_superset_reuse_enabled as _me_sup_ok
+                if _me_sup_ok() and _me_mkl_ok():
+                    # 首次大网多能求解一次性以全正联合结构超集预种 PARDISO 符号因子（覆盖电侧零导数结构位与
+                    # 气/水/热混合列式动态本构恢复及对流换向），并向盒约束求解器共享拓扑模式，消除运行期重复 phase=11
                     try:
-                        dx_try, rhs_try, diag_try = _solve_me_step(H, residual, beta_try)
-                        if dx_try.size == n_me_state and np.all(np.isfinite(dx_try)):
-                            dx, rhs, diag_g = dx_try, rhs_try, diag_try
-                            step_damping = beta_try
-                            force_lm_damping = beta_try
-                            break
-                    except Exception:
-                        continue
-            if dx is None or (dx.size and not np.all(np.isfinite(dx))):
-                break
-
-            last_used_damping = step_damping
-            me_fixed_scale = np.maximum(1.0, me_state_scales)
-            # 全能域盒约束积极集消元与投影 KKT 清零：
-            # 当任意电/气/热/水状态已紧贴物理上下界且搜索方向继续推向界外时，固定贴墙列重解一步使相邻自由节点真实接管守恒配平，
-            # 并将贴墙分量的投影步长与墙外投影梯度置 0，根除僵尸常数步长触发的阻尼锯齿极限环与零注入截断破缺。
-            box_tol_me = 1.0e-5 * me_fixed_scale
-            at_box_lo = np.isfinite(me_box_lo) & (x <= me_box_lo + box_tol_me)
-            at_box_hi = np.isfinite(me_box_hi) & (x >= me_box_hi - box_tol_me)
-            active_box_pin = np.zeros(n_me_state, dtype=bool)
-            if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
-                raw_bp_mask = (at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0))
-                n_raw_bp = int(np.count_nonzero(raw_bp_mask))
-                raw_scaled_step = float(np.max(np.abs(dx) / me_fixed_scale)) if dx.size else 0.0
-                is_mid_bdr_fast = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
-                # 贴边集规模可控（<=5%）且处于局部细化/阻尼受阻阶段时启用积极集约化重解（全尺度一致，避免早期大步长无谓重解）
-                allow_bp_resolve = (
-                    n_raw_bp > 0
-                    and n_raw_bp < n_me_state
-                    and n_raw_bp <= max(64, int(0.05 * n_me_state))
-                    and (
-                        (not is_mid_bdr_fast and (raw_scaled_step < 0.5 or step_damping > 0.0 or backtrack_streak >= 1))
-                        or (is_mid_bdr_fast and (raw_scaled_step < 0.05 or backtrack_streak >= 2))
-                    )
-                )
-                if allow_bp_resolve:
-                    for _bp_pass in range(2):
-                        new_bp = (~active_box_pin) & ((at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0)))
-                        if not bool(np.any(new_bp)):
-                            break
-                        active_box_pin |= new_bp
-                        if int(np.count_nonzero(active_box_pin)) >= n_me_state:
-                            break
-                        try:
-                            dx_bp, _, _ = _solve_me_step(H, residual, step_damping, pinned_mask=active_box_pin)
-                            if dx_bp is not None and dx_bp.size == n_me_state and np.all(np.isfinite(dx_bp)):
-                                dx = dx_bp
-                            else:
-                                break
-                        except Exception:
-                            break
-            eff_dx = dx
-            eff_rhs = rhs
-            if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
-                pinned_dx = active_box_pin | (at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0))
-                if bool(np.any(pinned_dx)):
-                    eff_dx = dx.copy()
-                    eff_dx[pinned_dx] = 0.0
-                if rhs is not None and rhs.size == n_me_state:
-                    pinned_rhs = (at_box_lo & (rhs < 0.0)) | (at_box_hi & (rhs > 0.0))
-                    if bool(np.any(pinned_rhs)):
-                        eff_rhs = rhs.copy()
-                        eff_rhs[pinned_rhs] = 0.0
-            max_correction = float(np.max(np.abs(eff_dx))) if eff_dx.size else 0.0
-            scaled_correction = (
-                float(np.max(np.abs(eff_dx) / me_fixed_scale))
-                if eff_dx.size
-                else 0.0
-            )
-            if rhs is not None and diag_g is not None and rhs.size > 0:
-                _, kkt_inf = projected_box_kkt_residual(
-                    x,
-                    rhs,
-                    diag_g,
-                    np.arange(n_me_state, dtype=np.intp),
-                    me_box_lo,
-                    me_box_hi,
-                    margin=box_tol_me,
-                    state_scales=me_fixed_scale,
-                    diag_floor=1e-12,
-                )
-            else:
-                kkt_inf = np.inf
-            pred_drop_me = (
-                float(np.dot(eff_rhs, eff_dx))
-                if (eff_rhs is not None and eff_rhs.size == eff_dx.size and np.all(np.isfinite(eff_dx)))
-                else 0.0
-            )
-            conv_obj_tol_me = max(1e-12, 1e-9 * (abs(objective) + 1.0))
-            me_soft_gate = max(5e-4, 50.0 * self.tol) if me_zi_mid_bridged else max(1.0e-5, 10.0 * self.tol)
-            me_soft_limit_base = max(6, min(12, int(0.22 * eff_hyb_max_iter)))
-            # 当大跨度平启动仍处于高速下降主干道（scaled_correction > 1.0 且近 4 步降幅 > 10%）时，
-            # 延后紧零注入/本构硬切至多至 0.45*cap（至多 18 步），避免中途拉满 1e8 权重触发弯曲流形 Maratos 死锁
-            me_soft_fast_drop = bool(
-                scaled_correction > 1.0
-                and len(me_obj_window) >= 4
-                and np.isfinite(objective)
-                and (me_obj_window[-4] - float(objective)) > 0.10 * max(abs(me_obj_window[-4]), 1.0)
-            )
-            me_soft_limit_eff = (
-                max(me_soft_limit_base, min(18, int(0.45 * eff_hyb_max_iter)))
-                if me_soft_fast_drop
-                else me_soft_limit_base
-            )
-            me_soft_init_done = bool(
-                me_zi_softened and (not me_zi_mid_bridged) and iteration >= me_soft_limit_eff
-            )
-            me_bridge_done = bool(
-                me_zi_mid_bridged and me_zi_softened and (iteration - me_zi_bridge_start_iter) >= max(8, min(14, int(0.25 * eff_hyb_max_iter)))
-            )
-            if me_soft_init_done or me_bridge_done or (
-                me_zi_softened
-                and iteration >= 2
-                and pred_drop_me <= max(1e-6, (1e-3 if me_zi_mid_bridged else 1e-4) * (abs(objective) + 1.0))
-                and (
-                    (scaled_correction < me_soft_gate and kkt_inf <= max(1e-3, 500.0 * self.tol))
-                    or (
-                        step_damping > 0.0
-                        and scaled_correction < max(me_soft_gate, 5e-5, 50.0 * self.tol)
-                        and kkt_inf <= max(1e-3, 500.0 * self.tol)
-                    )
-                )
-            ):
-                _activate_me_tight_zi(iteration)
-                continue
-            if (
-                step_damping == 0.0
-                and scaled_correction < self.tol
-                and kkt_inf <= max(1e-5, 10.0 * self.tol)
-                and pred_drop_me <= conv_obj_tol_me
-            ):
-                if me_zi_softened and iteration < eff_hyb_max_iter:
-                    _activate_me_tight_zi(iteration)
-                    continue
-                if _release_tbal_causal_if_inconsistent(iteration):
-                    continue
-                converged = True
-                evaluated_at_final_x = not used_me_frozen_step
-                if verbose:
-                    _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
-                break
-            if (
-                step_damping <= 1.0e-5
-                and (not me_zi_softened)
-                and np.isfinite(pred_drop_me)
-                and 0.0 <= pred_drop_me <= 5.0e-4
-                and scaled_correction < max(5.0e-3, 500.0 * self.tol)
-                and kkt_inf <= max(1.0e-3, 1000.0 * self.tol)
-            ):
-                # Mahalanobis 统计驻点证书（与单域 FluidStateEstimator 对齐）：
-                # 全步预测卡方降幅 rhs^T dx <= 5e-4（不足 0.022σ）时认证统计收敛，避免在极弱可观方向无效空转
-                if _release_tbal_causal_if_inconsistent(iteration):
-                    continue
-                converged = True
-                evaluated_at_final_x = not used_me_frozen_step
-                if verbose:
-                    _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
-                break
-            if (
-                not me_zi_softened
-                and iteration >= 8
-                and scaled_correction < self.tol
-                and pred_drop_me <= max(1.0e-2, 2.0e-4 * (abs(objective) + 1.0))
-            ) or (
-                step_damping > 0.0
-                and scaled_correction < max(1.0e-5, 10.0 * self.tol)
-                and kkt_inf <= max(1.0e-4, 100.0 * self.tol)
-                and pred_drop_me <= max(1.0e-8, 1.0e-7 * (abs(objective) + 1.0))
-            ):
-                if me_zi_softened and iteration < eff_hyb_max_iter:
-                    _activate_me_tight_zi(iteration)
-                    continue
-                if _release_tbal_causal_if_inconsistent(iteration):
-                    continue
-                converged = True
-                evaluated_at_final_x = not used_me_frozen_step
-                if verbose:
-                    _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
-                break
-
-            accepted = False
-            stationary = False
-            used_cross_zero_halving = False
-            step_scale = 1.0
-            if me_v_cols.size and dx.size:
-                max_v_dx = float(np.max(np.abs(dx[me_v_cols])))
-                if max_v_dx > 0.35:
-                    step_scale = min(step_scale, 0.35 / max_v_dx)
-            if me_a_cols.size and dx.size:
-                max_a_dx = float(np.max(np.abs(dx[me_a_cols])))
-                if max_a_dx > 0.75:
-                    step_scale = min(step_scale, 0.75 / max_a_dx)
-            if dx.size:
-                grow_ratio_me = _me_pot_dyn_ratio(x)
-                dyn_step_scale = np.maximum(
-                    np.where(
-                        grow_ratio_me > 1.15,
-                        3.0 * grow_ratio_me * me_flat_abs_ref,
-                        me_fixed_scale,
-                    ),
-                    me_flow_step_floor,
-                )
-                if bool(np.any(me_th_col_mask)):
-                    th_scaled_dx = float(np.max(np.abs(dx[me_th_col_mask]) / dyn_step_scale[me_th_col_mask]))
-                    if th_scaled_dx > 1.5:
-                        dx = dx.copy()
-                        dx[me_th_col_mask] *= 1.5 / th_scaled_dx
-                dyn_scaled_correction = (
-                    float(np.max(np.abs(dx[me_core_step_mask]) / dyn_step_scale[me_core_step_mask]))
-                    if bool(np.any(me_core_step_mask))
-                    else float(np.max(np.abs(dx) / dyn_step_scale))
-                )
-                if dyn_scaled_correction > 1.5:
-                    step_scale = min(step_scale, 1.5 / dyn_scaled_correction)
-
-            # 识别可压缩管网零流量死胡同 sign(du)*sqrt(|du|)=0 的 2x 跨零过冲翻转，施加 0.5 阻尼步直落根邻域
-            cur_dx_pu = (dx / me_fixed_scale) if dx.size else np.empty(0, dtype=np.float64)
-            if prev_accepted_step_pu is not None and cur_dx_pu.size == prev_accepted_step_pu.size and cur_dx_pu.size > 0:
-                n_cur_pu = float(np.linalg.norm(cur_dx_pu))
-                n_prev_pu = float(np.linalg.norm(prev_accepted_step_pu))
-                if (
-                    n_cur_pu > 1e-6
-                    and n_prev_pu > 1e-6
-                    and 0.35 * n_prev_pu <= n_cur_pu <= 2.8 * n_prev_pu
-                    and float(np.dot(cur_dx_pu, prev_accepted_step_pu)) < -0.70 * n_cur_pu * n_prev_pu
-                ):
-                    step_scale = min(step_scale, 0.5)
-                    used_cross_zero_halving = True
-                    if force_lm_damping > 0.1:
-                        force_lm_damping = 0.05
-
-            previous_objective = objective
-            obj_tol = max(1e-12, 1e-10 * (abs(objective) + 1.0))
-            ls_slope = -float(np.dot(rhs, dx)) if (rhs is not None and rhs.size == dx.size) else 0.0
-            init_step_scale = float(step_scale)
-            ls_backtracked = False
-            nonfinite_trials = 0
-            causal_sync_tried = False
-            best_core_cand = None
-            best_core_obj = np.inf
-            has_tbal_causal = (
-                tbal_causal_active
-                and me_tbal_row_mask is not None
-                and bool(np.any(me_tbal_row_mask))
-                and bool(np.any(me_th_col_mask))
-            )
-            core_obj_base = (
-                float(np.dot(weight[~me_tbal_row_mask], residual[~me_tbal_row_mask] ** 2))
-                if has_tbal_causal
-                else np.inf
-            )
-            has_mixed_fluid_retract = any(
-                bool(getattr(fe_r, "_mixed_active", lambda: False)()) and int(getattr(fe_r, "n_passive_flow", 0)) > 0
-                for fe_r in self.fluid_estimators.values()
-            )
-            # 更新 P-LBFGS 历史（仅在非软化定权光滑阶段记录真实梯度差 y_k = (-rhs_k) - (-rhs_{k-1})）
-            _me_has_pf_lb = bool(np.any(me_pf_col_mask))
-            if me_zi_softened or (me_huber_base_w is not None and not me_irls_frozen):
-                me_lbfgs_s.clear()
-                me_lbfgs_y.clear()
-                me_lbfgs_prev_x = None
-                me_lbfgs_prev_g = None
-            elif rhs is not None and rhs.size == n_me_state and np.all(np.isfinite(rhs)):
-                cur_g_lbfgs = -rhs
-                if me_lbfgs_prev_x is not None and me_lbfgs_prev_g is not None:
-                    s_lb = x - me_lbfgs_prev_x
-                    y_lb = cur_g_lbfgs - me_lbfgs_prev_g
-                    # 屏蔽已被黎曼流形精确回拉接管的混合列式无源管段列，防止零流奇异列污染割线内积
-                    if _me_has_pf_lb:
-                        s_lb = np.where(me_pf_col_mask, 0.0, s_lb)
-                        y_lb = np.where(me_pf_col_mask, 0.0, y_lb)
-                    sy_lb = float(np.dot(s_lb, y_lb))
-                    sn_lb = float(np.linalg.norm(s_lb))
-                    yn_lb = float(np.linalg.norm(y_lb))
-                    if np.isfinite(sy_lb) and sy_lb > 1.0e-10 * sn_lb * yn_lb and sn_lb > 1.0e-12:
-                        me_lbfgs_s.append(s_lb)
-                        me_lbfgs_y.append(y_lb)
-                        if len(me_lbfgs_s) > me_lbfgs_mem:
-                            me_lbfgs_s.pop(0)
-                            me_lbfgs_y.pop(0)
-                me_lbfgs_prev_x = x.copy()
-                me_lbfgs_prev_g = cur_g_lbfgs.copy()
-
-            # 受阻强弯曲谷 P-LBFGS 拟二阶方向加速（零额外分解：直接复用当前步 CHOLMOD/PARDISO 因子作为精确预条件器 H_0）
-            h0_sc_lb = _me_solve_state.get("h0_scale")
-            if (
-                not me_zi_softened
-                and iteration >= 10
-                and use_aat
-                and aat_solver is not None
-                and h0_sc_lb is not None
-                and len(me_lbfgs_s) >= 2
-                and (
-                    step_damping > 0.0
-                    or backtrack_streak > 0
-                    or cycle_slow_streak >= 3
-                    or (iteration >= 18 and np.isfinite(last_accepted_max_correction) and last_accepted_max_correction > 1.0e-3)
-                )
-                and (not bool(np.any(active_box_pin)))
-                and rhs is not None
-                and rhs.size == n_me_state
-            ):
-                try:
-                    q_lb = np.where(me_pf_col_mask, 0.0, -rhs) if _me_has_pf_lb else (-rhs.copy())
-                    m_lb = len(me_lbfgs_s)
-                    a_lb = [0.0] * m_lb
-                    rho_lb = [0.0] * m_lb
-                    for _i_lb in range(m_lb - 1, -1, -1):
-                        _sy = float(np.dot(me_lbfgs_s[_i_lb], me_lbfgs_y[_i_lb]))
-                        if _sy > 1.0e-14:
-                            rho_lb[_i_lb] = 1.0 / _sy
-                            _ai = rho_lb[_i_lb] * float(np.dot(me_lbfgs_s[_i_lb], q_lb))
-                            a_lb[_i_lb] = _ai
-                            q_lb = q_lb - _ai * me_lbfgs_y[_i_lb]
-                    z_lb_raw = aat_solver.solve_with_cached_factor_scaled(q_lb * h0_sc_lb)
-                    if z_lb_raw is not None and z_lb_raw.size == n_me_state and np.all(np.isfinite(z_lb_raw)):
-                        z_lb = np.asarray(z_lb_raw, dtype=np.float64) * h0_sc_lb
-                        if _me_has_pf_lb:
-                            z_lb = np.where(me_pf_col_mask, 0.0, z_lb)
-                        for _i_lb in range(m_lb):
-                            if rho_lb[_i_lb] > 0.0:
-                                _bi = rho_lb[_i_lb] * float(np.dot(me_lbfgs_y[_i_lb], z_lb))
-                                z_lb = z_lb + me_lbfgs_s[_i_lb] * (a_lb[_i_lb] - _bi)
-                        dx_lb = -z_lb
-                        if _me_has_pf_lb:
-                            dx_lb[me_pf_col_mask] = 0.0
-                        # 严格下降性校验：rhs^T dx_lb = -g^T dx_lb > 0，且比普通步明显更有潜力时做快速线搜索择优
-                        if np.all(np.isfinite(dx_lb)) and float(np.dot(rhs, dx_lb)) > 1.0e-12 * max(1.0, abs(pred_drop_me)):
-                            lb_sc = 1.0
-                            if me_v_cols.size:
-                                _mv_lb = float(np.max(np.abs(dx_lb[me_v_cols])))
-                                if _mv_lb > 0.35:
-                                    lb_sc = min(lb_sc, 0.35 / _mv_lb)
-                            if me_a_cols.size:
-                                _ma_lb = float(np.max(np.abs(dx_lb[me_a_cols])))
-                                if _ma_lb > 0.75:
-                                    lb_sc = min(lb_sc, 0.75 / _ma_lb)
-
-                            def _retract_lb_cand(cand_vec: np.ndarray) -> np.ndarray:
-                                if not has_mixed_fluid_retract:
-                                    return cand_vec
-                                out_v = cand_vec.copy()
-                                for _fk_r, _fest_r in self.fluid_estimators.items():
-                                    _sl_r = self.fluid_state_slices.get(_fk_r)
-                                    _rfn = getattr(_fest_r, "_retract_all_pipe_flows_exact", None)
-                                    if _sl_r is not None and _rfn is not None and _fest_r._mixed_active():
-                                        _sub_r = out_v[_sl_r].copy()
-                                        _bfn_r = getattr(_fest_r, "state_bounds", None)
-                                        _lo_r, _hi_r = _bfn_r() if callable(_bfn_r) else (None, None)
-                                        out_v[_sl_r] = _rfn(_sub_r, state_lo=_lo_r, state_hi=_hi_r)
-                                return self._apply_multi_energy_state_bounds(out_v, ref_x=x)
-
-                            # 先算普通步在首试探点目标，再与 P-LBFGS 步择优（不抢占常规快收步，只在显著更优时采用）
-                            cand_std0 = _retract_lb_cand(self._apply_multi_energy_state_bounds(x + step_scale * dx, ref_x=x))
-                            obj_std0 = np.inf
-                            if not _me_state_out_of_bounds(cand_std0):
-                                _z0 = self._evaluate_multi_energy(cand_std0)[rows]
-                                _r0 = np.empty_like(candidate_residual)
-                                self._multi_energy_measurement_residual(_z0, measurement_rows=rows, out=_r0)
-                                obj_std0 = self._weighted_objective(weight, _r0)
-                            best_lb_cand = None
-                            best_lb_obj = min(objective, obj_std0) if np.isfinite(obj_std0) else objective
-                            for _al_lb in (lb_sc, 0.5 * lb_sc, 0.25 * lb_sc):
-                                c_lb = _retract_lb_cand(self._apply_multi_energy_state_bounds(x + _al_lb * dx_lb, ref_x=x))
-                                if _me_state_out_of_bounds(c_lb):
-                                    continue
-                                z_lb_e = self._evaluate_multi_energy(c_lb)[rows]
-                                r_lb_e = np.empty_like(candidate_residual)
-                                self._multi_energy_measurement_residual(z_lb_e, measurement_rows=rows, out=r_lb_e)
-                                o_lb_e = self._weighted_objective(weight, r_lb_e)
-                                if np.isfinite(o_lb_e) and o_lb_e < best_lb_obj - max(1e-12, 1e-6 * (abs(objective) + 1.0)):
-                                    best_lb_obj = o_lb_e
-                                    best_lb_cand = (c_lb, z_lb_e, r_lb_e, o_lb_e, _al_lb)
-                                    break
-                            if best_lb_cand is not None:
-                                c_lb, z_lb_e, r_lb_e, o_lb_e, _al_lb = best_lb_cand
-                                actual_abs_dx = float(np.max(np.abs(c_lb - x))) if x.size else 0.0
-                                actual_scaled_dx = (
-                                    float(np.max(np.abs(c_lb - x) / np.maximum(np.abs(x), 1.0)))
-                                    if x.size
-                                    else 0.0
+                        H_me_sup = self._build_multi_energy_superset_jacobian(x)
+                        if aat_solver.seed_pardiso_upper_pattern(H_me_sup.T.tocsc()):
+                            seeded_pat = getattr(aat_solver, "_pardiso_upper_pattern", None)
+                            if seeded_pat is not None and "solver" not in me_pin_solver_cache:
+                                pin_seed_me = CholmodAAtNormalEquationSolver(
+                                    assume_fixed_pattern=False, ordering_method="auto"
                                 )
-                                last_accepted_max_correction = actual_abs_dx
-                                prev_accepted_step_pu = (c_lb - x) / me_fixed_scale if x.size else None
-                                x = c_lb
-                                z_est[:] = z_lb_e
-                                residual[:] = r_lb_e
-                                objective = o_lb_e
-                                residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                                step_scale = float(_al_lb)
-                                accepted = True
-                                ls_backtracked = False
+                                if pin_seed_me.seed_pardiso_upper_pattern(upper_pattern=seeded_pat):
+                                    me_pin_solver_cache["key"] = (None, int(n_me_state))
+                                    me_pin_solver_cache["solver"] = pin_seed_me
+                    except Exception:
+                        pass
+            me_lbfgs_s: List[np.ndarray] = []
+            me_lbfgs_y: List[np.ndarray] = []
+            me_lbfgs_prev_x: Optional[np.ndarray] = None
+            me_lbfgs_prev_g: Optional[np.ndarray] = None
+            me_lbfgs_mem = 10
+
+            me_so2_gp_calls = 0
+            me_so2_gp_fail_streak = 0
+            me_so2_gp_cooldown = 0
+            me_so2_gp_norot_fail = 0
+            me_so2_gp_max_calls = 4 if _max_iter_cap is not None else 12
+
+            def _try_me_el_so2_gp(x_old: np.ndarray, cand_base: np.ndarray, cur_obj: float):
+                """多能流电侧 SO(2) 开关电流协变旋转 + 新状态精确 H_pq(x_new) 变分投影择优（带收益冷却与预算上限）。"""
+                nonlocal me_el_gp_solver, me_so2_gp_calls, me_so2_gp_fail_streak, me_so2_gp_cooldown, me_so2_gp_norot_fail
+                if me_el_pq_cols.size == 0 or me_so2_gp_calls >= me_so2_gp_max_calls or me_so2_gp_cooldown > 0:
+                    return None
+                x_w = cand_base.copy()
+                has_sw_rot = False
+                if me_ac_sub_gp is not None and me_el_sw_n > 0 and me_el_sw_i_pos.size == me_el_sw_n:
+                    th_o, _ = me_ac_sub_gp._unpack_state(x_old[: me_ac_sub_gp.n_state])
+                    th_n, _ = me_ac_sub_gp._unpack_state(x_w[: me_ac_sub_gp.n_state])
+                    dth = th_n[me_el_sw_i_pos] - th_o[me_el_sw_i_pos]
+                    if bool(np.any(np.abs(dth) > 1.0e-6)):
+                        has_sw_rot = bool(np.max(np.abs(dth)) > 1.0e-3)
+                        c_r, s_r = np.cos(dth), np.sin(dth)
+                        ire0 = x_old[me_el_sw_re0 : me_el_sw_re0 + me_el_sw_n]
+                        iim0 = x_old[me_el_sw_im0 : me_el_sw_im0 + me_el_sw_n]
+                        x_w[me_el_sw_re0 : me_el_sw_re0 + me_el_sw_n] = ire0 * c_r - iim0 * s_r
+                        x_w[me_el_sw_im0 : me_el_sw_im0 + me_el_sw_n] = ire0 * s_r + iim0 * c_r
+                if (not has_sw_rot) and me_so2_gp_norot_fail >= 2:
+                    return None
+                if _me_state_out_of_bounds(x_w):
+                    return None
+                me_so2_gp_calls += 1
+                z_w = self._evaluate_multi_energy(x_w)[rows]
+                r_w = np.empty_like(candidate_residual)
+                self._multi_energy_measurement_residual(z_w, measurement_rows=rows, out=r_w)
+                obj_w = self._weighted_objective(weight, r_w)
+                best_t = (x_w, z_w, r_w, obj_w) if (np.isfinite(obj_w) and obj_w < cur_obj) else None
+                try:
+                    H_new = self._multi_energy_jacobian_sparse(x_w)[rows]
+                    if not is_sparse_matrix(H_new) or int(H_new.shape[1]) != n_me_state:
+                        if best_t is None or best_t[3] > cur_obj * 0.995:
+                            me_so2_gp_fail_streak += 1
+                            if not has_sw_rot:
+                                me_so2_gp_norot_fail += 1
+                            if me_so2_gp_fail_streak >= 2:
+                                me_so2_gp_cooldown = 6
+                                me_so2_gp_fail_streak = 0
+                        else:
+                            me_so2_gp_fail_streak = 0
+                            me_so2_gp_norot_fail = 0
+                        return best_t
+                    H_pq_m = H_new.tocsc()[:, me_el_pq_cols]
+                    w_pos_m = np.maximum(weight, 0.0)
+                    rhs_pq_m = np.asarray(H_pq_m.T @ (w_pos_m * r_w), dtype=np.float64).ravel()
+                    if me_el_gp_solver is None:
+                        me_el_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+                    sw_m = np.sqrt(w_pos_m)
+                    A_pq_m = H_pq_m.T.multiply(sw_m[None, :]).tocsc()
+                    dx_pq_m, _ = me_el_gp_solver.solve(
+                        A_pq_m,
+                        rhs_pq_m,
+                        return_factor_diag=False,
+                        damping=1.0e-12,
+                        auto_scale=False,
+                    )
+                    dx_pq_m = np.asarray(dx_pq_m, dtype=np.float64).ravel()
+                    if dx_pq_m.size == me_el_pq_cols.size and np.all(np.isfinite(dx_pq_m)):
+                        ref_b = best_t[3] if best_t is not None else cur_obj
+                        for a_gp in (1.0, 0.5):
+                            x_p = x_w.copy()
+                            x_p[me_el_pq_cols] += a_gp * dx_pq_m
+                            if _me_state_out_of_bounds(x_p):
+                                continue
+                            z_p = self._evaluate_multi_energy(x_p)[rows]
+                            r_p = np.empty_like(candidate_residual)
+                            self._multi_energy_measurement_residual(z_p, measurement_rows=rows, out=r_p)
+                            obj_p = self._weighted_objective(weight, r_p)
+                            if np.isfinite(obj_p) and obj_p < ref_b:
+                                best_t = (x_p, z_p, r_p, obj_p)
+                                break
                 except Exception:
                     pass
+                if best_t is not None and np.isfinite(cur_obj) and best_t[3] < cur_obj * 0.995:
+                    me_so2_gp_fail_streak = 0
+                    me_so2_gp_norot_fail = 0
+                else:
+                    me_so2_gp_fail_streak += 1
+                    if not has_sw_rot:
+                        me_so2_gp_norot_fail += 1
+                    if me_so2_gp_fail_streak >= 2:
+                        me_so2_gp_cooldown = 6
+                        me_so2_gp_fail_streak = 0
+                return best_t
+            curvature_damping_active = force_lm_damping > 0.0
+            tried_undamped_escape = False
+            undamped_escape_cycles = 0
+            prev_scaled_correction = np.inf
+            prev_step_damping = 0.0
+            prev_accepted_step_pu: Optional[np.ndarray] = None
+            self._last_estimate_cholmod_factor = None
+            self._last_factor_snapshot = None
 
-            if not accepted:
-              for _attempt in range(20):
-                raw_candidate = x + step_scale * dx
-                if not np.all(np.isfinite(raw_candidate)):
-                    nonfinite_trials += 1
-                    if nonfinite_trials >= 10:
-                        break
-                    step_scale *= 0.5
-                    continue
-                # 先投影下界（如 voltage_floor / 流体势能防穿零下界 / 蒸汽焓下界），避免电压贴近下界轻碰时在 it=1 误判越界
-                candidate = self._apply_multi_energy_state_bounds(raw_candidate, ref_x=x)
-                if _me_state_out_of_bounds(candidate):
-                    step_scale *= 0.5
-                    continue
-                candidate_z_est[:] = self._evaluate_multi_energy(candidate)[rows]
-                self._multi_energy_measurement_residual(
-                    candidate_z_est,
-                    measurement_rows=rows,
-                    out=candidate_residual,
-                )
-                candidate_objective = self._weighted_objective(weight, candidate_residual)
-                # 多能流流体子块黎曼流形精确回拉择优：消除可压缩气/氢/水管道 10^8 罚函数四次壁垒
-                if has_mixed_fluid_retract and (
-                    (not np.isfinite(candidate_objective))
-                    or candidate_objective > objective + obj_tol
-                    or (step_scale >= 0.5 and candidate_objective > 0.5 * objective and objective > 1.0e-6)
-                ):
-                    cand_ret_me = candidate.copy()
-                    retracted_any = False
-                    for fname_r, fest_r in self.fluid_estimators.items():
-                        sl_r = self.fluid_state_slices.get(fname_r)
-                        rfn = getattr(fest_r, "_retract_all_pipe_flows_exact", None)
-                        if sl_r is not None and callable(rfn) and getattr(fest_r, "_mixed_active", lambda: False)():
-                            bfn_r = getattr(fest_r, "state_bounds", None)
-                            lo_r, hi_r = bfn_r() if callable(bfn_r) else (None, None)
-                            cand_ret_me[sl_r] = rfn(cand_ret_me[sl_r], state_lo=lo_r, state_hi=hi_r)
-                            retracted_any = True
-                    if retracted_any:
-                        ret_z_me = self._evaluate_multi_energy(cand_ret_me)[rows]
-                        ret_res_me = np.empty_like(candidate_residual)
-                        self._multi_energy_measurement_residual(ret_z_me, measurement_rows=rows, out=ret_res_me)
-                        ret_obj_me = self._weighted_objective(weight, ret_res_me)
-                        if np.isfinite(ret_obj_me) and (
-                            (not np.isfinite(candidate_objective)) or ret_obj_me < candidate_objective
-                        ):
-                            candidate = cand_ret_me
-                            candidate_z_est[:] = ret_z_me
-                            candidate_residual[:] = ret_res_me
-                            candidate_objective = ret_obj_me
-                # 电侧线性子块 SO(2) 旋转 + 新点精确 Golub-Pereyra 变分投影择优（仅在受阻前 2 次试探时触发）
+            me_zi_mid_bridged = False
+            me_zi_bridge_start_iter = 0
+
+            def _activate_me_tight_zi(cur_iter: int = 0) -> None:
+                """从多能软启动阶段切换至目标零注入紧权重（若平启动奇异导数曾将流体软权重压至近似零且零注入失衡显著，先经温和桥接预对齐）。"""
+                nonlocal weight, uniform_weight, weights_are_uniform, weighted_residual, me_zi_softened, me_zi_mid_bridged, me_zi_bridge_start_iter
+                nonlocal force_lm_damping, curvature_damping_active, backtrack_streak, fullstep_osc_streak
+                nonlocal stagnation_streak, high_damp_stagnation_streak
+                nonlocal high_damp_slow_streak, low_progress_streak, cycle_slow_streak, tried_undamped_escape, undamped_escape_cycles
+                nonlocal z_est_valid, prev_accepted_step_pu, healthy_fullstep_streak, min_cycle_damping
+                nonlocal singular_wall_hits, singular_wall_floor
                 if (
-                    me_el_pq_cols.size > 0
-                    and _attempt <= 1
-                    and (
-                        (not np.isfinite(candidate_objective))
-                        or candidate_objective > objective + obj_tol
-                    )
+                    not me_zi_mid_bridged
+                    and (_max_iter_cap is None or int(_max_iter_cap) > 24)
+                    and me_zi_local.size > 0
+                    and float(np.min(weight[me_zi_local])) < 1e-2
                 ):
-                    gp_me_res = _try_me_el_so2_gp(
-                        x,
-                        candidate,
-                        min(objective + obj_tol, candidate_objective) if np.isfinite(candidate_objective) else (objective + obj_tol),
+                    cur_me_eval = self._evaluate_multi_energy(x)[rows]
+                    cur_me_res = self._multi_energy_measurement_residual(cur_me_eval, measurement_rows=rows)
+                    low_zi_mask = weight[me_zi_local] < 1e-2
+                    low_zi_rows = me_zi_local[low_zi_mask]
+                    if low_zi_rows.size > 0 and np.all(np.isfinite(cur_me_res[low_zi_rows])) and float(np.max(np.abs(cur_me_res[low_zi_rows]))) > 1.0:
+                        me_zi_mid_bridged = True
+                        me_zi_bridge_start_iter = int(cur_iter) if cur_iter > 0 else int(iteration)
+                        me_zi_softened = True
+                        me_real_b = np.ones(target_me_weight.size, dtype=bool)
+                        me_real_b[me_zi_local] = False
+                        pos_me_w = target_me_weight[me_real_b & (target_me_weight > 0.0) & (target_me_weight <= 1e6)]
+                        mid_me_w = float(np.clip(np.median(pos_me_w), 1.0, 100.0)) if pos_me_w.size else 10.0
+                        prev_me_zi_w = weight[low_zi_rows].copy()
+                        weight = target_me_weight.copy()
+                        weight[low_zi_rows] = np.minimum(
+                            target_me_weight[low_zi_rows],
+                            np.maximum(prev_me_zi_w, mid_me_w),
+                        )
+                    else:
+                        weight = target_me_weight
+                        me_zi_softened = False
+                else:
+                    weight = target_me_weight
+                    me_zi_softened = False
+                uniform_weight = self._uniform_weight(weight)
+                weights_are_uniform = uniform_weight is not None
+                weighted_residual = None if weights_are_uniform else np.empty_like(weight)
+                force_lm_damping = 0.0
+                min_cycle_damping = 0.0
+                singular_wall_hits = 0
+                singular_wall_floor = 0.0
+                healthy_fullstep_streak = 0
+                me_aa.reset()
+                me_tr_ctrl.reset()
+                curvature_damping_active = False
+                backtrack_streak = 0
+                fullstep_osc_streak = 0
+                stagnation_streak = 0
+                high_damp_stagnation_streak = 0
+                high_damp_slow_streak = 0
+                low_progress_streak = 0
+                cycle_slow_streak = 0
+                tried_undamped_escape = False
+                undamped_escape_cycles = 0
+                prev_accepted_step_pu = None
+                z_est_valid = False
+
+            def _release_tbal_causal_if_inconsistent(cur_iter: int) -> bool:
+                """单向因果截断雅可比 (J_th=0) 收敛前核验热平衡自洽性：若仍存在显著热平衡违背，解除截断恢复完整精确解析雅可比。"""
+                nonlocal tbal_causal_active, force_lm_damping, min_cycle_damping, curvature_damping_active
+                nonlocal stagnation_streak, high_damp_stagnation_streak, high_damp_slow_streak
+                nonlocal low_progress_streak, cycle_slow_streak, tried_undamped_escape, backtrack_streak
+                if (
+                    not tbal_causal_active
+                    or me_tbal_row_mask is None
+                    or not bool(np.any(me_tbal_row_mask))
+                    or cur_iter >= eff_me_limit_ref
+                ):
+                    return False
+                tbal_r = residual[me_tbal_row_mask]
+                tbal_w = weight[me_tbal_row_mask]
+                if tbal_r.size == 0 or not np.all(np.isfinite(tbal_r)):
+                    return False
+                tbal_u = np.sqrt(np.maximum(tbal_w, 0.0)) * np.abs(tbal_r)
+                tbal_u_max = float(np.max(tbal_u))
+                has_steam_fl = "steam" in (self.fluid_estimators or {})
+                if (not has_steam_fl) and tbal_u.size >= 20:
+                    # 不可压缩大型热网水力独立于温度场：仅在热混合出现大面积系统性流向失配 (P90 > 3.0) 时释放单向因果，
+                    # 避免被个别测点高斯尾部噪声或未剔除温度粗差触发，将温度误差反向倒灌进已收敛的水力流场引发振荡
+                    if float(np.percentile(tbal_u, 90.0)) <= 3.0:
+                        return False
+                elif tbal_u_max <= 2.0:
+                    return False
+                tbal_causal_active = False
+                force_lm_damping = 0.0
+                min_cycle_damping = 0.0
+                curvature_damping_active = False
+                stagnation_streak = 0
+                high_damp_stagnation_streak = 0
+                high_damp_slow_streak = 0
+                low_progress_streak = 0
+                cycle_slow_streak = 0
+                tried_undamped_escape = False
+                backtrack_streak = 0
+                me_aa.reset()
+                return True
+
+            eff_me_limit_ref = (
+                min(int(self.max_iter), max(1, int(_max_iter_cap)))
+                if _max_iter_cap is not None
+                else int(self.max_iter)
+            )
+
+            me_huber_base_w: Optional[np.ndarray] = None
+            me_huber_real_mask: Optional[np.ndarray] = None
+            if _huber_irls_k is not None and float(_huber_irls_k) > 0.0:
+                me_huber_base_w = target_me_weight.copy()
+                ctrl_s_me = int(self.multi_energy_control_measurement_slice.start)
+                sub_tbl_hub = measurement_table_take(self._multi_energy_measurement_table, rows)
+                st_slice_me = measurement_table_status_code(sub_tbl_hub)
+                mt_slice_hub = np.asarray(sub_tbl_hub.meas_type_code, dtype=np.int16)
+                dt_slice_hub = np.asarray(sub_tbl_hub.device_type_code, dtype=np.int16)
+                th_bal_me = tuple(
+                    int(MEAS_TYPE_CODES[k]) for k in ("TS_BALANCE", "TR_BALANCE", "H_BALANCE") if k in MEAS_TYPE_CODES
+                )
+                non_zi_hub = (
+                    (mt_slice_hub != MEAS_TYPE_FLOW_BALANCE)
+                    & (~np.isin(dt_slice_hub, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+                    & (mt_slice_hub != MEAS_TYPE_P_LOSS_BALANCE)
+                    & (~np.isin(mt_slice_hub, th_bal_me) if th_bal_me else True)
+                )
+                me_huber_real_mask = (
+                    (rows < ctrl_s_me)
+                    & non_zi_hub
+                    & (st_slice_me != MEAS_STATUS_PSEUDO)
+                    & (me_huber_base_w > 1.0e-3)
+                    & (me_huber_base_w <= 4.0e4)
+                )
+            eff_hyb_max_iter = (
+                min(int(self.max_iter), max(1, int(_max_iter_cap)))
+                if _max_iter_cap is not None
+                else int(self.max_iter)
+            )
+            step_damping = 0.0
+            me_irls_frozen = False
+            me_irls_warmup_cap = 14
+            me_frozen_steps = 0
+            me_frozen_fail_count = 0
+            me_last_factor_x_disp = 0.0
+            me_prev_step_clean_undamped = False
+            me_prev_factor_clean_unscaled = False
+            me_last_H_frozen = None
+            me_last_H_eff_frozen = None
+            me_last_diag_g_frozen: Optional[np.ndarray] = None
+            _bdr_plateau_state: dict = {"domain": "multi_energy"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
+            for iteration in range(1, eff_hyb_max_iter + 1):
+                if me_so2_gp_cooldown > 0:
+                    me_so2_gp_cooldown -= 1
+                if _me_state_out_of_bounds(x):
+                    break
+                me_mixed_refreshed = False
+                for _fk_it, _fest_it in self.fluid_estimators.items():
+                    _fest_it._cur_solve_iter = iteration
+                    if _fest_it._mixed_active() and iteration in (2, 4):
+                        _fsl_it = self.fluid_state_slices.get(_fk_it)
+                        if _fsl_it is not None:
+                            _fest_it._refresh_pipe_law_sigma(x[_fsl_it])
+                            z_est_valid = False
+                            me_mixed_refreshed = True
+                H = None
+                if not z_est_valid:
+                    z_est[:] = self._evaluate_multi_energy(x)[rows]
+                    self._multi_energy_measurement_residual(
+                        z_est,
+                        measurement_rows=rows,
+                        out=residual,
                     )
-                    if gp_me_res is not None and gp_me_res[3] < (candidate_objective if np.isfinite(candidate_objective) else np.inf):
-                        candidate, z_gpm, r_gpm, candidate_objective = gp_me_res
-                        candidate_z_est[:] = z_gpm
-                        candidate_residual[:] = r_gpm
-                if has_tbal_causal and np.isfinite(candidate_objective):
-                    cand_core_obj = float(
-                        np.dot(weight[~me_tbal_row_mask], candidate_residual[~me_tbal_row_mask] ** 2)
-                    )
-                    if np.isfinite(cand_core_obj) and cand_core_obj < core_obj_base - max(1e-12, 1e-8 * (abs(core_obj_base) + 1.0)):
-                        if cand_core_obj < best_core_obj:
-                            best_core_obj = cand_core_obj
-                            best_core_cand = (candidate.copy(), float(step_scale), candidate_residual.copy())
-                if np.isfinite(candidate_objective) and candidate_objective <= objective + obj_tol:
-                    relative_objective_change = abs(objective - candidate_objective) / max(1.0, abs(objective))
-                    actual_abs_dx = float(np.max(np.abs(candidate - x))) if x.size else 0.0
-                    actual_scaled_dx = (
-                        float(np.max(np.abs(candidate - x) / np.maximum(np.abs(x), 1.0)))
-                        if x.size
-                        else 0.0
-                    )
-                    last_accepted_max_correction = actual_abs_dx
-                    prev_accepted_step_pu = (candidate - x) / me_fixed_scale if x.size else None
-                    x = candidate
-                    z_est, candidate_z_est = candidate_z_est, z_est
-                    residual, candidate_residual = candidate_residual, residual
-                    objective = candidate_objective
+                    objective = self._weighted_objective(weight, residual)
                     residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                    accepted = True
-                    ls_backtracked = bool(_attempt > 0)
-                    # 仅当有效步长未坍塌 (step_scale >= 0.1) 且接近驻点邻域或梯度已消散时才认证 stationary，
-                    # 严防 20 次回溯缩至 2^-20 的高梯度线搜索受阻点被误报为 converged=True
-                    stationary = bool(
-                        step_damping == 0.0
-                        and step_scale >= 0.1
-                        and relative_objective_change < self.tol
-                        and scaled_correction < np.sqrt(self.tol)
+                    z_est_valid = True
+                if (
+                    me_huber_base_w is not None
+                    and me_huber_real_mask is not None
+                    and not me_irls_frozen
+                ):
+                    if me_zi_softened or iteration <= me_irls_warmup_cap:
+                        hk_m = float(_huber_irls_k)
+                        if iteration == 1 and cached_H is not None:
+                            H = cached_H
+                            cached_H = None
+                        else:
+                            H = self._multi_energy_jacobian_sparse(x)[rows]
+                        H_mgm = H
+                        if is_sparse_matrix(H) and H.nnz > 0 and me_state_scales.size == int(H.shape[1]):
+                            H_csr_m = H if getattr(H, "format", None) == "csr" else H.tocsr()
+                            H_mgm = H_csr_m.copy()
+                            H_mgm.data = H_csr_m.data * me_state_scales[H_csr_m.indices]
+                        base_cur_mw = weight if me_zi_softened else me_huber_base_w
+                        w_mgm_eff, w_mgm_changed = compute_schweppe_gm_weights(
+                            H_mgm,
+                            residual,
+                            me_huber_base_w,
+                            me_huber_real_mask,
+                            hk_m,
+                            current_weights=base_cur_mw,
+                        )
+                        if w_mgm_changed and not np.array_equal(w_mgm_eff, weight):
+                            weight = w_mgm_eff
+                            uniform_weight = None
+                            weights_are_uniform = False
+                            if weighted_residual is None:
+                                weighted_residual = np.empty_like(weight)
+                            objective = self._weighted_objective(weight, residual)
+                    else:
+                        # 两阶段定权 IRLS：热身步结束后冻结鲁棒权重为定权光滑 WLS，释放前期变权重遗留的周期微阻尼锁
+                        me_irls_frozen = True
+                        min_cycle_damping = 0.0
+                        singular_wall_hits = 0
+                        singular_wall_floor = 0.0
+                        damp_cycle_count = 0
+                        force_lm_damping = min(force_lm_damping, 1.0e-4)
+                step_damping = float(force_lm_damping)
+                dx = None
+                rhs = None
+                diag_g = None
+                used_me_frozen_step = False
+                # 主迭代冻结因子（严格限定上步为无缩放无阻尼纯净分解、沿用因果一致化 H_eff 且核验盒边界无外推贴边）
+                if (
+                    H is None
+                    and use_aat
+                    and aat_solver is not None
+                    and n_me_state >= 500
+                    and step_damping == 0.0
+                    and me_huber_base_w is None
+                    and not me_mixed_refreshed
+                    and not me_zi_softened
+                    and me_prev_factor_clean_unscaled
+                    and me_last_H_frozen is not None
+                    and me_last_H_eff_frozen is not None
+                    and me_prev_step_clean_undamped
+                    and prev_scaled_correction < 5e-2
+                    and me_last_factor_x_disp < 0.12
+                    and me_frozen_steps < 3
+                    and me_frozen_fail_count < 2
+                ):
+                    rhs_me_try = np.asarray(me_last_H_eff_frozen.T @ (weight * residual), dtype=np.float64).ravel()
+                    if rhs_me_try.size == n_me_state:
+                        dx_pu_me_try = aat_solver.solve_with_cached_factor(rhs_me_try * me_state_scales)
+                        if dx_pu_me_try is not None and dx_pu_me_try.size == n_me_state and np.all(np.isfinite(dx_pu_me_try)):
+                            dx_me_try = dx_pu_me_try * me_state_scales
+                            me_fixed_sc_f = np.maximum(1.0, me_state_scales)
+                            bt_f = 1.0e-5 * me_fixed_sc_f
+                            pin_out_f = (
+                                (np.isfinite(me_box_lo) & (x <= me_box_lo + bt_f) & (dx_me_try < 0.0))
+                                | (np.isfinite(me_box_hi) & (x >= me_box_hi - bt_f) & (dx_me_try > 0.0))
+                            )
+                            if not bool(np.any(pin_out_f)):
+                                sc_me_try = float(np.max(np.abs(dx_me_try) / me_fixed_sc_f))
+                                if sc_me_try < self.tol or sc_me_try <= 0.45 * prev_scaled_correction:
+                                    H = me_last_H_frozen
+                                    dx = dx_me_try
+                                    rhs = rhs_me_try
+                                    diag_g = me_last_diag_g_frozen
+                                    used_me_frozen_step = True
+                                else:
+                                    me_frozen_fail_count += 1
+                if not used_me_frozen_step:
+                    if H is None:
+                        if iteration == 1 and cached_H is not None:
+                            H = cached_H
+                            cached_H = None
+                        else:
+                            H = self._multi_energy_jacobian_sparse(x)[rows]
+                    try:
+                        dx, rhs, diag_g = _solve_me_step(H, residual, step_damping)
+                    except Exception:
+                        dx = None
+                if dx is None or (dx.size and not np.all(np.isfinite(dx))):
+                    for beta_try in (1e-4, 1e-2, 1e-1, 1.0, 10.0):
+                        if beta_try <= step_damping:
+                            continue
+                        try:
+                            dx_try, rhs_try, diag_try = _solve_me_step(H, residual, beta_try)
+                            if dx_try.size == n_me_state and np.all(np.isfinite(dx_try)):
+                                dx, rhs, diag_g = dx_try, rhs_try, diag_try
+                                step_damping = beta_try
+                                force_lm_damping = beta_try
+                                break
+                        except Exception:
+                            continue
+                if dx is None or (dx.size and not np.all(np.isfinite(dx))):
+                    break
+
+                last_used_damping = step_damping
+                me_fixed_scale = np.maximum(1.0, me_state_scales)
+                # 全能域盒约束积极集消元与投影 KKT 清零：
+                # 当任意电/气/热/水状态已紧贴物理上下界且搜索方向继续推向界外时，固定贴墙列重解一步使相邻自由节点真实接管守恒配平，
+                # 并将贴墙分量的投影步长与墙外投影梯度置 0，根除僵尸常数步长触发的阻尼锯齿极限环与零注入截断破缺。
+                box_tol_me = 1.0e-5 * me_fixed_scale
+                at_box_lo = np.isfinite(me_box_lo) & (x <= me_box_lo + box_tol_me)
+                at_box_hi = np.isfinite(me_box_hi) & (x >= me_box_hi - box_tol_me)
+                active_box_pin = np.zeros(n_me_state, dtype=bool)
+                if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
+                    raw_bp_mask = (at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0))
+                    n_raw_bp = int(np.count_nonzero(raw_bp_mask))
+                    raw_scaled_step = float(np.max(np.abs(dx) / me_fixed_scale)) if dx.size else 0.0
+                    is_mid_bdr_fast = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
+                    # 贴边集规模可控（<=5%）且处于局部细化/阻尼受阻阶段时启用积极集约化重解（全尺度一致，避免早期大步长无谓重解）
+                    allow_bp_resolve = (
+                        n_raw_bp > 0
+                        and n_raw_bp < n_me_state
+                        and n_raw_bp <= max(64, int(0.05 * n_me_state))
                         and (
-                            scaled_correction < 10.0 * self.tol
-                            or kkt_inf <= max(1.0e-4, 100.0 * self.tol)
+                            (not is_mid_bdr_fast and (raw_scaled_step < 0.5 or step_damping > 0.0 or backtrack_streak >= 1))
+                            or (is_mid_bdr_fast and (raw_scaled_step < 0.05 or backtrack_streak >= 2))
                         )
                     )
-                    break
-                if ls_slope < 0.0 and np.isfinite(candidate_objective):
-                    denom = 2.0 * (candidate_objective - objective - ls_slope * step_scale)
-                    if np.isfinite(denom) and denom > 1e-30:
-                        s_quad = (-ls_slope * step_scale * step_scale) / denom
-                        step_scale = float(np.clip(s_quad, 0.1 * step_scale, 0.5 * step_scale))
-                    else:
-                        step_scale *= 0.5
+                    if allow_bp_resolve:
+                        for _bp_pass in range(2):
+                            new_bp = (~active_box_pin) & ((at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0)))
+                            if not bool(np.any(new_bp)):
+                                break
+                            active_box_pin |= new_bp
+                            if int(np.count_nonzero(active_box_pin)) >= n_me_state:
+                                break
+                            try:
+                                dx_bp, _, _ = _solve_me_step(H, residual, step_damping, pinned_mask=active_box_pin)
+                                if dx_bp is not None and dx_bp.size == n_me_state and np.all(np.isfinite(dx_bp)):
+                                    dx = dx_bp
+                                else:
+                                    break
+                            except Exception:
+                                break
+                eff_dx = dx
+                eff_rhs = rhs
+                if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
+                    pinned_dx = active_box_pin | (at_box_lo & (dx < 0.0)) | (at_box_hi & (dx > 0.0))
+                    if bool(np.any(pinned_dx)):
+                        eff_dx = dx.copy()
+                        eff_dx[pinned_dx] = 0.0
+                    if rhs is not None and rhs.size == n_me_state:
+                        pinned_rhs = (at_box_lo & (rhs < 0.0)) | (at_box_hi & (rhs > 0.0))
+                        if bool(np.any(pinned_rhs)):
+                            eff_rhs = rhs.copy()
+                            eff_rhs[pinned_rhs] = 0.0
+                max_correction = float(np.max(np.abs(eff_dx))) if eff_dx.size else 0.0
+                scaled_correction = (
+                    float(np.max(np.abs(eff_dx) / me_fixed_scale))
+                    if eff_dx.size
+                    else 0.0
+                )
+                if rhs is not None and diag_g is not None and rhs.size > 0:
+                    _, kkt_inf = projected_box_kkt_residual(
+                        x,
+                        rhs,
+                        diag_g,
+                        np.arange(n_me_state, dtype=np.intp),
+                        me_box_lo,
+                        me_box_hi,
+                        margin=box_tol_me,
+                        state_scales=me_fixed_scale,
+                        diag_floor=1e-12,
+                    )
                 else:
-                    step_scale *= 0.5
+                    kkt_inf = np.inf
+                pred_drop_me = (
+                    float(np.dot(eff_rhs, eff_dx))
+                    if (eff_rhs is not None and eff_rhs.size == eff_dx.size and np.all(np.isfinite(eff_dx)))
+                    else 0.0
+                )
+                conv_obj_tol_me = max(1e-12, 1e-9 * (abs(objective) + 1.0))
+                me_soft_gate = max(5e-4, 50.0 * self.tol) if me_zi_mid_bridged else max(1.0e-5, 10.0 * self.tol)
+                me_soft_limit_base = max(6, min(12, int(0.22 * eff_hyb_max_iter)))
+                # 当大跨度平启动仍处于高速下降主干道（scaled_correction > 1.0 且近 4 步降幅 > 10%）时，
+                # 延后紧零注入/本构硬切至多至 0.45*cap（至多 18 步），避免中途拉满 1e8 权重触发弯曲流形 Maratos 死锁
+                me_soft_fast_drop = bool(
+                    scaled_correction > 1.0
+                    and len(me_obj_window) >= 4
+                    and np.isfinite(objective)
+                    and (me_obj_window[-4] - float(objective)) > 0.10 * max(abs(me_obj_window[-4]), 1.0)
+                )
+                me_soft_limit_eff = (
+                    max(me_soft_limit_base, min(18, int(0.45 * eff_hyb_max_iter)))
+                    if me_soft_fast_drop
+                    else me_soft_limit_base
+                )
+                me_soft_init_done = bool(
+                    me_zi_softened and (not me_zi_mid_bridged) and iteration >= me_soft_limit_eff
+                )
+                me_bridge_done = bool(
+                    me_zi_mid_bridged and me_zi_softened and (iteration - me_zi_bridge_start_iter) >= max(8, min(14, int(0.25 * eff_hyb_max_iter)))
+                )
+                if me_soft_init_done or me_bridge_done or (
+                    me_zi_softened
+                    and iteration >= 2
+                    and pred_drop_me <= max(1e-6, (1e-3 if me_zi_mid_bridged else 1e-4) * (abs(objective) + 1.0))
+                    and (
+                        (scaled_correction < me_soft_gate and kkt_inf <= max(1e-3, 500.0 * self.tol))
+                        or (
+                            step_damping > 0.0
+                            and scaled_correction < max(me_soft_gate, 5e-5, 50.0 * self.tol)
+                            and kkt_inf <= max(1e-3, 500.0 * self.tol)
+                        )
+                    )
+                ):
+                    _activate_me_tight_zi(iteration)
+                    continue
+                if (
+                    step_damping == 0.0
+                    and scaled_correction < self.tol
+                    and kkt_inf <= max(1e-5, 10.0 * self.tol)
+                    and pred_drop_me <= conv_obj_tol_me
+                ):
+                    if me_zi_softened and iteration < eff_hyb_max_iter:
+                        _activate_me_tight_zi(iteration)
+                        continue
+                    if _release_tbal_causal_if_inconsistent(iteration):
+                        continue
+                    converged = True
+                    evaluated_at_final_x = not used_me_frozen_step
+                    if verbose:
+                        _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
+                    break
+                if (
+                    step_damping <= 1.0e-5
+                    and (not me_zi_softened)
+                    and np.isfinite(pred_drop_me)
+                    and 0.0 <= pred_drop_me <= 5.0e-4
+                    and scaled_correction < max(5.0e-3, 500.0 * self.tol)
+                    and kkt_inf <= max(1.0e-3, 1000.0 * self.tol)
+                ):
+                    # Mahalanobis 统计驻点证书（与单域 FluidStateEstimator 对齐）：
+                    # 全步预测卡方降幅 rhs^T dx <= 5e-4（不足 0.022σ）时认证统计收敛，避免在极弱可观方向无效空转
+                    if _release_tbal_causal_if_inconsistent(iteration):
+                        continue
+                    converged = True
+                    evaluated_at_final_x = not used_me_frozen_step
+                    if verbose:
+                        _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
+                    break
+                if (
+                    not me_zi_softened
+                    and iteration >= 8
+                    and scaled_correction < self.tol
+                    and pred_drop_me <= max(1.0e-2, 2.0e-4 * (abs(objective) + 1.0))
+                ) or (
+                    step_damping > 0.0
+                    and scaled_correction < max(1.0e-5, 10.0 * self.tol)
+                    and kkt_inf <= max(1.0e-4, 100.0 * self.tol)
+                    and pred_drop_me <= max(1.0e-8, 1.0e-7 * (abs(objective) + 1.0))
+                ):
+                    if me_zi_softened and iteration < eff_hyb_max_iter:
+                        _activate_me_tight_zi(iteration)
+                        continue
+                    if _release_tbal_causal_if_inconsistent(iteration):
+                        continue
+                    converged = True
+                    evaluated_at_final_x = not used_me_frozen_step
+                    if verbose:
+                        _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
+                    break
 
-            # 块下三角因果前向热力同步（Exact Block Lower-Triangular Forward-Substitution）：
-            # 当单向因果解耦令水力/电侧核心目标严格下降、但热平衡交叉敏感度 J_th·Δx_h 暂时抬高标量总目标致线搜索受阻时，
-            # 固定新水力状态 x_h + αΔx_h 对热力温度子块做 1 步精确线性前代重解以吸收到达温度变化，恢复严格全局下降性。
-            if (
-                has_tbal_causal
-                and best_core_cand is not None
-                and ((not accepted) or step_scale < 0.05)
-                and not causal_sync_tried
-            ):
-                causal_sync_tried = True
-                try:
-                    cand_h_sync, step_h_sync, res_h_sync = best_core_cand
-                    th_cols_sync = np.flatnonzero(me_th_col_mask)
-                    if th_cols_sync.size > 0:
-                        H_sync_full = self._multi_energy_jacobian_sparse(cand_h_sync)[rows]
-                        H_th_sync = H_sync_full[:, th_cols_sync].tocsc()
-                        w_sync_diag = diags(weight, 0, format="csc")
-                        G_th = (H_th_sync.T @ (w_sync_diag @ H_th_sync)).tocsc()
-                        rhs_th = np.asarray(H_th_sync.T @ (weight * res_h_sync), dtype=np.float64).ravel()
-                        # 轻微对角正则护航零流死节点温度列，不改变活跃节点精度
-                        g_th_diag = np.asarray(G_th.diagonal(), dtype=np.float64)
-                        reg_th = np.where(g_th_diag <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(g_th_diag, 1.0))
-                        G_th_reg = (G_th + diags(reg_th, 0, format="csc")).tocsc()
-                        d_th = spsolve(G_th_reg, rhs_th)
-                        if np.all(np.isfinite(d_th)):
-                            # 严格限幅防近零流盲节点温度飞升
-                            d_th_cap = np.minimum(25.0, 0.25 * me_fixed_scale[th_cols_sync])
-                            d_th = np.clip(d_th, -d_th_cap, d_th_cap)
-                            for a_th in (1.0, 0.5):
-                                cand_sync = cand_h_sync.copy()
-                                cand_sync[th_cols_sync] = cand_h_sync[th_cols_sync] + a_th * d_th
-                                cand_sync = self._apply_multi_energy_state_bounds(cand_sync, ref_x=cand_h_sync)
-                                if _me_state_out_of_bounds(cand_sync):
-                                    continue
-                                candidate_z_est[:] = self._evaluate_multi_energy(cand_sync)[rows]
-                                self._multi_energy_measurement_residual(
-                                    candidate_z_est,
-                                    measurement_rows=rows,
-                                    out=candidate_residual,
-                                )
-                                sync_obj = self._weighted_objective(weight, candidate_residual)
-                                ref_cmp_obj = objective if accepted else previous_objective
-                                if np.isfinite(sync_obj) and sync_obj < ref_cmp_obj * (0.995 if accepted else 1.0) - max(1e-12, 1e-10 * (abs(ref_cmp_obj) + 1.0)):
-                                    base_x_sync = x if not accepted else cand_h_sync
-                                    actual_abs_dx = float(np.max(np.abs(cand_sync - x))) if x.size else 0.0
+                accepted = False
+                stationary = False
+                used_cross_zero_halving = False
+                step_scale = 1.0
+                if me_v_cols.size and dx.size:
+                    max_v_dx = float(np.max(np.abs(dx[me_v_cols])))
+                    if max_v_dx > 0.35:
+                        step_scale = min(step_scale, 0.35 / max_v_dx)
+                if me_a_cols.size and dx.size:
+                    max_a_dx = float(np.max(np.abs(dx[me_a_cols])))
+                    if max_a_dx > 0.75:
+                        step_scale = min(step_scale, 0.75 / max_a_dx)
+                if dx.size:
+                    grow_ratio_me = _me_pot_dyn_ratio(x)
+                    dyn_step_scale = np.maximum(
+                        np.where(
+                            grow_ratio_me > 1.15,
+                            3.0 * grow_ratio_me * me_flat_abs_ref,
+                            me_fixed_scale,
+                        ),
+                        me_flow_step_floor,
+                    )
+                    if bool(np.any(me_th_col_mask)):
+                        th_scaled_dx = float(np.max(np.abs(dx[me_th_col_mask]) / dyn_step_scale[me_th_col_mask]))
+                        if th_scaled_dx > 1.5:
+                            dx = dx.copy()
+                            dx[me_th_col_mask] *= 1.5 / th_scaled_dx
+                    dyn_scaled_correction = (
+                        float(np.max(np.abs(dx[me_core_step_mask]) / dyn_step_scale[me_core_step_mask]))
+                        if bool(np.any(me_core_step_mask))
+                        else float(np.max(np.abs(dx) / dyn_step_scale))
+                    )
+                    if dyn_scaled_correction > 1.5:
+                        step_scale = min(step_scale, 1.5 / dyn_scaled_correction)
+
+                # 识别可压缩管网零流量死胡同 sign(du)*sqrt(|du|)=0 的 2x 跨零过冲翻转，施加 0.5 阻尼步直落根邻域
+                cur_dx_pu = (dx / me_fixed_scale) if dx.size else np.empty(0, dtype=np.float64)
+                if prev_accepted_step_pu is not None and cur_dx_pu.size == prev_accepted_step_pu.size and cur_dx_pu.size > 0:
+                    n_cur_pu = float(np.linalg.norm(cur_dx_pu))
+                    n_prev_pu = float(np.linalg.norm(prev_accepted_step_pu))
+                    if (
+                        n_cur_pu > 1e-6
+                        and n_prev_pu > 1e-6
+                        and 0.35 * n_prev_pu <= n_cur_pu <= 2.8 * n_prev_pu
+                        and float(np.dot(cur_dx_pu, prev_accepted_step_pu)) < -0.70 * n_cur_pu * n_prev_pu
+                    ):
+                        step_scale = min(step_scale, 0.5)
+                        used_cross_zero_halving = True
+                        if force_lm_damping > 0.1:
+                            force_lm_damping = 0.05
+
+                previous_objective = objective
+                obj_tol = max(1e-12, 1e-10 * (abs(objective) + 1.0))
+                ls_slope = -float(np.dot(rhs, dx)) if (rhs is not None and rhs.size == dx.size) else 0.0
+                init_step_scale = float(step_scale)
+                ls_backtracked = False
+                nonfinite_trials = 0
+                causal_sync_tried = False
+                best_core_cand = None
+                best_core_obj = np.inf
+                has_tbal_causal = (
+                    tbal_causal_active
+                    and me_tbal_row_mask is not None
+                    and bool(np.any(me_tbal_row_mask))
+                    and bool(np.any(me_th_col_mask))
+                )
+                core_obj_base = (
+                    float(np.dot(weight[~me_tbal_row_mask], residual[~me_tbal_row_mask] ** 2))
+                    if has_tbal_causal
+                    else np.inf
+                )
+                has_mixed_fluid_retract = any(
+                    bool(getattr(fe_r, "_mixed_active", lambda: False)()) and int(getattr(fe_r, "n_passive_flow", 0)) > 0
+                    for fe_r in self.fluid_estimators.values()
+                )
+                # 更新 P-LBFGS 历史（仅在非软化定权光滑阶段记录真实梯度差 y_k = (-rhs_k) - (-rhs_{k-1})）
+                _me_has_pf_lb = bool(np.any(me_pf_col_mask))
+                if me_zi_softened or (me_huber_base_w is not None and not me_irls_frozen):
+                    me_lbfgs_s.clear()
+                    me_lbfgs_y.clear()
+                    me_lbfgs_prev_x = None
+                    me_lbfgs_prev_g = None
+                elif rhs is not None and rhs.size == n_me_state and np.all(np.isfinite(rhs)):
+                    cur_g_lbfgs = -rhs
+                    if me_lbfgs_prev_x is not None and me_lbfgs_prev_g is not None:
+                        s_lb = x - me_lbfgs_prev_x
+                        y_lb = cur_g_lbfgs - me_lbfgs_prev_g
+                        # 屏蔽已被黎曼流形精确回拉接管的混合列式无源管段列，防止零流奇异列污染割线内积
+                        if _me_has_pf_lb:
+                            s_lb = np.where(me_pf_col_mask, 0.0, s_lb)
+                            y_lb = np.where(me_pf_col_mask, 0.0, y_lb)
+                        sy_lb = float(np.dot(s_lb, y_lb))
+                        sn_lb = float(np.linalg.norm(s_lb))
+                        yn_lb = float(np.linalg.norm(y_lb))
+                        if np.isfinite(sy_lb) and sy_lb > 1.0e-10 * sn_lb * yn_lb and sn_lb > 1.0e-12:
+                            me_lbfgs_s.append(s_lb)
+                            me_lbfgs_y.append(y_lb)
+                            if len(me_lbfgs_s) > me_lbfgs_mem:
+                                me_lbfgs_s.pop(0)
+                                me_lbfgs_y.pop(0)
+                    me_lbfgs_prev_x = x.copy()
+                    me_lbfgs_prev_g = cur_g_lbfgs.copy()
+
+                # 受阻强弯曲谷 P-LBFGS 拟二阶方向加速（零额外分解：直接复用当前步 CHOLMOD/PARDISO 因子作为精确预条件器 H_0）
+                h0_sc_lb = _me_solve_state.get("h0_scale")
+                if (
+                    not me_zi_softened
+                    and iteration >= 10
+                    and use_aat
+                    and aat_solver is not None
+                    and h0_sc_lb is not None
+                    and len(me_lbfgs_s) >= 2
+                    and (
+                        step_damping > 0.0
+                        or backtrack_streak > 0
+                        or cycle_slow_streak >= 3
+                        or (iteration >= 18 and np.isfinite(last_accepted_max_correction) and last_accepted_max_correction > 1.0e-3)
+                    )
+                    and (not bool(np.any(active_box_pin)))
+                    and rhs is not None
+                    and rhs.size == n_me_state
+                ):
+                    try:
+                        q_lb = np.where(me_pf_col_mask, 0.0, -rhs) if _me_has_pf_lb else (-rhs.copy())
+                        m_lb = len(me_lbfgs_s)
+                        a_lb = [0.0] * m_lb
+                        rho_lb = [0.0] * m_lb
+                        for _i_lb in range(m_lb - 1, -1, -1):
+                            _sy = float(np.dot(me_lbfgs_s[_i_lb], me_lbfgs_y[_i_lb]))
+                            if _sy > 1.0e-14:
+                                rho_lb[_i_lb] = 1.0 / _sy
+                                _ai = rho_lb[_i_lb] * float(np.dot(me_lbfgs_s[_i_lb], q_lb))
+                                a_lb[_i_lb] = _ai
+                                q_lb = q_lb - _ai * me_lbfgs_y[_i_lb]
+                        z_lb_raw = aat_solver.solve_with_cached_factor_scaled(q_lb * h0_sc_lb)
+                        if z_lb_raw is not None and z_lb_raw.size == n_me_state and np.all(np.isfinite(z_lb_raw)):
+                            z_lb = np.asarray(z_lb_raw, dtype=np.float64) * h0_sc_lb
+                            if _me_has_pf_lb:
+                                z_lb = np.where(me_pf_col_mask, 0.0, z_lb)
+                            for _i_lb in range(m_lb):
+                                if rho_lb[_i_lb] > 0.0:
+                                    _bi = rho_lb[_i_lb] * float(np.dot(me_lbfgs_y[_i_lb], z_lb))
+                                    z_lb = z_lb + me_lbfgs_s[_i_lb] * (a_lb[_i_lb] - _bi)
+                            dx_lb = -z_lb
+                            if _me_has_pf_lb:
+                                dx_lb[me_pf_col_mask] = 0.0
+                            # 严格下降性校验：rhs^T dx_lb = -g^T dx_lb > 0，且比普通步明显更有潜力时做快速线搜索择优
+                            if np.all(np.isfinite(dx_lb)) and float(np.dot(rhs, dx_lb)) > 1.0e-12 * max(1.0, abs(pred_drop_me)):
+                                lb_sc = 1.0
+                                if me_v_cols.size:
+                                    _mv_lb = float(np.max(np.abs(dx_lb[me_v_cols])))
+                                    if _mv_lb > 0.35:
+                                        lb_sc = min(lb_sc, 0.35 / _mv_lb)
+                                if me_a_cols.size:
+                                    _ma_lb = float(np.max(np.abs(dx_lb[me_a_cols])))
+                                    if _ma_lb > 0.75:
+                                        lb_sc = min(lb_sc, 0.75 / _ma_lb)
+
+                                def _retract_lb_cand(cand_vec: np.ndarray) -> np.ndarray:
+                                    if not has_mixed_fluid_retract:
+                                        return cand_vec
+                                    out_v = cand_vec.copy()
+                                    for _fk_r, _fest_r in self.fluid_estimators.items():
+                                        _sl_r = self.fluid_state_slices.get(_fk_r)
+                                        _rfn = getattr(_fest_r, "_retract_all_pipe_flows_exact", None)
+                                        if _sl_r is not None and _rfn is not None and _fest_r._mixed_active():
+                                            _sub_r = out_v[_sl_r].copy()
+                                            _bfn_r = getattr(_fest_r, "state_bounds", None)
+                                            _lo_r, _hi_r = _bfn_r() if callable(_bfn_r) else (None, None)
+                                            out_v[_sl_r] = _rfn(_sub_r, state_lo=_lo_r, state_hi=_hi_r)
+                                    return self._apply_multi_energy_state_bounds(out_v, ref_x=x)
+
+                                # 先算普通步在首试探点目标，再与 P-LBFGS 步择优（不抢占常规快收步，只在显著更优时采用）
+                                cand_std0 = _retract_lb_cand(self._apply_multi_energy_state_bounds(x + step_scale * dx, ref_x=x))
+                                obj_std0 = np.inf
+                                if not _me_state_out_of_bounds(cand_std0):
+                                    _z0 = self._evaluate_multi_energy(cand_std0)[rows]
+                                    _r0 = np.empty_like(candidate_residual)
+                                    self._multi_energy_measurement_residual(_z0, measurement_rows=rows, out=_r0)
+                                    obj_std0 = self._weighted_objective(weight, _r0)
+                                best_lb_cand = None
+                                best_lb_obj = min(objective, obj_std0) if np.isfinite(obj_std0) else objective
+                                for _al_lb in (lb_sc, 0.5 * lb_sc, 0.25 * lb_sc):
+                                    c_lb = _retract_lb_cand(self._apply_multi_energy_state_bounds(x + _al_lb * dx_lb, ref_x=x))
+                                    if _me_state_out_of_bounds(c_lb):
+                                        continue
+                                    z_lb_e = self._evaluate_multi_energy(c_lb)[rows]
+                                    r_lb_e = np.empty_like(candidate_residual)
+                                    self._multi_energy_measurement_residual(z_lb_e, measurement_rows=rows, out=r_lb_e)
+                                    o_lb_e = self._weighted_objective(weight, r_lb_e)
+                                    if np.isfinite(o_lb_e) and o_lb_e < best_lb_obj - max(1e-12, 1e-6 * (abs(objective) + 1.0)):
+                                        best_lb_obj = o_lb_e
+                                        best_lb_cand = (c_lb, z_lb_e, r_lb_e, o_lb_e, _al_lb)
+                                        break
+                                if best_lb_cand is not None:
+                                    c_lb, z_lb_e, r_lb_e, o_lb_e, _al_lb = best_lb_cand
+                                    actual_abs_dx = float(np.max(np.abs(c_lb - x))) if x.size else 0.0
                                     actual_scaled_dx = (
-                                        float(np.max(np.abs(cand_sync - x) / np.maximum(np.abs(x), 1.0)))
+                                        float(np.max(np.abs(c_lb - x) / np.maximum(np.abs(x), 1.0)))
                                         if x.size
                                         else 0.0
                                     )
                                     last_accepted_max_correction = actual_abs_dx
-                                    prev_accepted_step_pu = (cand_sync - x) / me_fixed_scale if x.size else None
-                                    x = cand_sync
-                                    z_est, candidate_z_est = candidate_z_est, z_est
-                                    residual, candidate_residual = candidate_residual, residual
-                                    objective = sync_obj
+                                    prev_accepted_step_pu = (c_lb - x) / me_fixed_scale if x.size else None
+                                    x = c_lb
+                                    z_est[:] = z_lb_e
+                                    residual[:] = r_lb_e
+                                    objective = o_lb_e
                                     residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                                    step_scale = max(step_scale, step_h_sync)
+                                    step_scale = float(_al_lb)
                                     accepted = True
-                                    stationary = False
-                                    break
-                except Exception as _sup_exc:
-                    warn_suppressed_exception("多能热力因果同步试探", _sup_exc)
+                                    ls_backtracked = False
+                    except Exception:
+                        pass
 
-            if not accepted:
-                prev_accepted_step_pu = None
-                healthy_fullstep_streak = 0
-                me_aa.reset()
-                if prev_step_damping > 0.0 and step_damping < prev_step_damping:
-                    damp_cycle_count += 1
+                if not accepted:
+                  for _attempt in range(20):
+                    raw_candidate = x + step_scale * dx
+                    if not np.all(np.isfinite(raw_candidate)):
+                        nonfinite_trials += 1
+                        if nonfinite_trials >= 10:
+                            break
+                        step_scale *= 0.5
+                        continue
+                    # 先投影下界（如 voltage_floor / 流体势能防穿零下界 / 蒸汽焓下界），避免电压贴近下界轻碰时在 it=1 误判越界
+                    candidate = self._apply_multi_energy_state_bounds(raw_candidate, ref_x=x)
+                    if _me_state_out_of_bounds(candidate):
+                        step_scale *= 0.5
+                        continue
+                    candidate_z_est[:] = self._evaluate_multi_energy(candidate)[rows]
+                    self._multi_energy_measurement_residual(
+                        candidate_z_est,
+                        measurement_rows=rows,
+                        out=candidate_residual,
+                    )
+                    candidate_objective = self._weighted_objective(weight, candidate_residual)
+                    # 多能流流体子块黎曼流形精确回拉择优：消除可压缩气/氢/水管道 10^8 罚函数四次壁垒
+                    if has_mixed_fluid_retract and (
+                        (not np.isfinite(candidate_objective))
+                        or candidate_objective > objective + obj_tol
+                        or (step_scale >= 0.5 and candidate_objective > 0.5 * objective and objective > 1.0e-6)
+                    ):
+                        cand_ret_me = candidate.copy()
+                        retracted_any = False
+                        for fname_r, fest_r in self.fluid_estimators.items():
+                            sl_r = self.fluid_state_slices.get(fname_r)
+                            rfn = getattr(fest_r, "_retract_all_pipe_flows_exact", None)
+                            if sl_r is not None and callable(rfn) and getattr(fest_r, "_mixed_active", lambda: False)():
+                                bfn_r = getattr(fest_r, "state_bounds", None)
+                                lo_r, hi_r = bfn_r() if callable(bfn_r) else (None, None)
+                                cand_ret_me[sl_r] = rfn(cand_ret_me[sl_r], state_lo=lo_r, state_hi=hi_r)
+                                retracted_any = True
+                        if retracted_any:
+                            ret_z_me = self._evaluate_multi_energy(cand_ret_me)[rows]
+                            ret_res_me = np.empty_like(candidate_residual)
+                            self._multi_energy_measurement_residual(ret_z_me, measurement_rows=rows, out=ret_res_me)
+                            ret_obj_me = self._weighted_objective(weight, ret_res_me)
+                            if np.isfinite(ret_obj_me) and (
+                                (not np.isfinite(candidate_objective)) or ret_obj_me < candidate_objective
+                            ):
+                                candidate = cand_ret_me
+                                candidate_z_est[:] = ret_z_me
+                                candidate_residual[:] = ret_res_me
+                                candidate_objective = ret_obj_me
+                    # 电侧线性子块 SO(2) 旋转 + 新点精确 Golub-Pereyra 变分投影择优（仅在受阻前 2 次试探时触发）
+                    if (
+                        me_el_pq_cols.size > 0
+                        and _attempt <= 1
+                        and (
+                            (not np.isfinite(candidate_objective))
+                            or candidate_objective > objective + obj_tol
+                        )
+                    ):
+                        gp_me_res = _try_me_el_so2_gp(
+                            x,
+                            candidate,
+                            min(objective + obj_tol, candidate_objective) if np.isfinite(candidate_objective) else (objective + obj_tol),
+                        )
+                        if gp_me_res is not None and gp_me_res[3] < (candidate_objective if np.isfinite(candidate_objective) else np.inf):
+                            candidate, z_gpm, r_gpm, candidate_objective = gp_me_res
+                            candidate_z_est[:] = z_gpm
+                            candidate_residual[:] = r_gpm
+                    if has_tbal_causal and np.isfinite(candidate_objective):
+                        cand_core_obj = float(
+                            np.dot(weight[~me_tbal_row_mask], candidate_residual[~me_tbal_row_mask] ** 2)
+                        )
+                        if np.isfinite(cand_core_obj) and cand_core_obj < core_obj_base - max(1e-12, 1e-8 * (abs(core_obj_base) + 1.0)):
+                            if cand_core_obj < best_core_obj:
+                                best_core_obj = cand_core_obj
+                                best_core_cand = (candidate.copy(), float(step_scale), candidate_residual.copy())
+                    if np.isfinite(candidate_objective) and candidate_objective <= objective + obj_tol:
+                        relative_objective_change = abs(objective - candidate_objective) / max(1.0, abs(objective))
+                        actual_abs_dx = float(np.max(np.abs(candidate - x))) if x.size else 0.0
+                        actual_scaled_dx = (
+                            float(np.max(np.abs(candidate - x) / np.maximum(np.abs(x), 1.0)))
+                            if x.size
+                            else 0.0
+                        )
+                        last_accepted_max_correction = actual_abs_dx
+                        prev_accepted_step_pu = (candidate - x) / me_fixed_scale if x.size else None
+                        x = candidate
+                        z_est, candidate_z_est = candidate_z_est, z_est
+                        residual, candidate_residual = candidate_residual, residual
+                        objective = candidate_objective
+                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                        accepted = True
+                        ls_backtracked = bool(_attempt > 0)
+                        # 仅当有效步长未坍塌 (step_scale >= 0.1) 且接近驻点邻域或梯度已消散时才认证 stationary，
+                        # 严防 20 次回溯缩至 2^-20 的高梯度线搜索受阻点被误报为 converged=True
+                        stationary = bool(
+                            step_damping == 0.0
+                            and step_scale >= 0.1
+                            and relative_objective_change < self.tol
+                            and scaled_correction < np.sqrt(self.tol)
+                            and (
+                                scaled_correction < 10.0 * self.tol
+                                or kkt_inf <= max(1.0e-4, 100.0 * self.tol)
+                            )
+                        )
+                        break
+                    if ls_slope < 0.0 and np.isfinite(candidate_objective):
+                        denom = 2.0 * (candidate_objective - objective - ls_slope * step_scale)
+                        if np.isfinite(denom) and denom > 1e-30:
+                            s_quad = (-ls_slope * step_scale * step_scale) / denom
+                            step_scale = float(np.clip(s_quad, 0.1 * step_scale, 0.5 * step_scale))
+                        else:
+                            step_scale *= 0.5
+                    else:
+                        step_scale *= 0.5
+
+                # 块下三角因果前向热力同步（Exact Block Lower-Triangular Forward-Substitution）：
+                # 当单向因果解耦令水力/电侧核心目标严格下降、但热平衡交叉敏感度 J_th·Δx_h 暂时抬高标量总目标致线搜索受阻时，
+                # 固定新水力状态 x_h + αΔx_h 对热力温度子块做 1 步精确线性前代重解以吸收到达温度变化，恢复严格全局下降性。
                 if (
-                    iteration >= 30
-                    and damp_cycle_count >= 2
-                    and step_damping == 0.0
-                    and scaled_correction > 200.0
+                    has_tbal_causal
+                    and best_core_cand is not None
+                    and ((not accepted) or step_scale < 0.05)
+                    and not causal_sync_tried
                 ):
-                    # 仅在经历多轮周期阻尼放松后仍反复在无阻尼步撞上近似奇异墙（线搜索全败且方向爆冲 >200）时，
-                    # 锁定温和安全阻尼底线 2e-4（不干扰平启动，也不以大阻尼压偏低阻支路）
-                    singular_wall_hits += 1
-                    if singular_wall_hits >= 2:
-                        singular_wall_floor = max(singular_wall_floor, 2.0e-4)
-                        min_cycle_damping = max(min_cycle_damping, singular_wall_floor)
-                if tried_undamped_escape:
+                    causal_sync_tried = True
+                    try:
+                        cand_h_sync, step_h_sync, res_h_sync = best_core_cand
+                        th_cols_sync = np.flatnonzero(me_th_col_mask)
+                        if th_cols_sync.size > 0:
+                            H_sync_full = self._multi_energy_jacobian_sparse(cand_h_sync)[rows]
+                            H_th_sync = H_sync_full[:, th_cols_sync].tocsc()
+                            w_sync_diag = diags(weight, 0, format="csc")
+                            G_th = (H_th_sync.T @ (w_sync_diag @ H_th_sync)).tocsc()
+                            rhs_th = np.asarray(H_th_sync.T @ (weight * res_h_sync), dtype=np.float64).ravel()
+                            # 轻微对角正则护航零流死节点温度列，不改变活跃节点精度
+                            g_th_diag = np.asarray(G_th.diagonal(), dtype=np.float64)
+                            reg_th = np.where(g_th_diag <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(g_th_diag, 1.0))
+                            G_th_reg = (G_th + diags(reg_th, 0, format="csc")).tocsc()
+                            d_th = spsolve(G_th_reg, rhs_th)
+                            if np.all(np.isfinite(d_th)):
+                                # 严格限幅防近零流盲节点温度飞升
+                                d_th_cap = np.minimum(25.0, 0.25 * me_fixed_scale[th_cols_sync])
+                                d_th = np.clip(d_th, -d_th_cap, d_th_cap)
+                                for a_th in (1.0, 0.5):
+                                    cand_sync = cand_h_sync.copy()
+                                    cand_sync[th_cols_sync] = cand_h_sync[th_cols_sync] + a_th * d_th
+                                    cand_sync = self._apply_multi_energy_state_bounds(cand_sync, ref_x=cand_h_sync)
+                                    if _me_state_out_of_bounds(cand_sync):
+                                        continue
+                                    candidate_z_est[:] = self._evaluate_multi_energy(cand_sync)[rows]
+                                    self._multi_energy_measurement_residual(
+                                        candidate_z_est,
+                                        measurement_rows=rows,
+                                        out=candidate_residual,
+                                    )
+                                    sync_obj = self._weighted_objective(weight, candidate_residual)
+                                    ref_cmp_obj = objective if accepted else previous_objective
+                                    if np.isfinite(sync_obj) and sync_obj < ref_cmp_obj * (0.995 if accepted else 1.0) - max(1e-12, 1e-10 * (abs(ref_cmp_obj) + 1.0)):
+                                        base_x_sync = x if not accepted else cand_h_sync
+                                        actual_abs_dx = float(np.max(np.abs(cand_sync - x))) if x.size else 0.0
+                                        actual_scaled_dx = (
+                                            float(np.max(np.abs(cand_sync - x) / np.maximum(np.abs(x), 1.0)))
+                                            if x.size
+                                            else 0.0
+                                        )
+                                        last_accepted_max_correction = actual_abs_dx
+                                        prev_accepted_step_pu = (cand_sync - x) / me_fixed_scale if x.size else None
+                                        x = cand_sync
+                                        z_est, candidate_z_est = candidate_z_est, z_est
+                                        residual, candidate_residual = candidate_residual, residual
+                                        objective = sync_obj
+                                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                                        step_scale = max(step_scale, step_h_sync)
+                                        accepted = True
+                                        stationary = False
+                                        break
+                    except Exception as _sup_exc:
+                        warn_suppressed_exception("多能热力因果同步试探", _sup_exc)
+
+                if not accepted:
+                    prev_accepted_step_pu = None
+                    healthy_fullstep_streak = 0
+                    me_aa.reset()
+                    if prev_step_damping > 0.0 and step_damping < prev_step_damping:
+                        damp_cycle_count += 1
+                    if (
+                        iteration >= 30
+                        and damp_cycle_count >= 2
+                        and step_damping == 0.0
+                        and scaled_correction > 200.0
+                    ):
+                        # 仅在经历多轮周期阻尼放松后仍反复在无阻尼步撞上近似奇异墙（线搜索全败且方向爆冲 >200）时，
+                        # 锁定温和安全阻尼底线 2e-4（不干扰平启动，也不以大阻尼压偏低阻支路）
+                        singular_wall_hits += 1
+                        if singular_wall_hits >= 2:
+                            singular_wall_floor = max(singular_wall_floor, 2.0e-4)
+                            min_cycle_damping = max(min_cycle_damping, singular_wall_floor)
+                    if tried_undamped_escape:
+                        if me_zi_softened and iteration < eff_hyb_max_iter:
+                            _activate_me_tight_zi()
+                            continue
+                        # 投影可行步与 Clarke 次微分驻点准则：
+                        # 1) BDR 中间限步轮次 (_skip_terminal_alm 且 _max_iter_cap 非空) 若未达紧邻域，标为非精确截断移交外层清扫，杜绝未收敛态误开分位数批删；
+                        # 2) 终轮完整精算 (_max_iter_cap 为空) 在经历高阻尼负梯度驻点后，若无阻尼二阶脱困连 2^-20 微步均无法下降，
+                        #    证明已抵达平方根流量/迎风开关的分段光滑 Clarke 次微分局部极小驻点 (0 in partial_C f)，予以认证并交终末投影闭合守恒
+                        is_mid_bdr_capped = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
+                        proj_probe_me = (
+                            self._apply_multi_energy_state_bounds(x + dx, ref_x=x)
+                            if (dx is not None and dx.size == x.size and np.all(np.isfinite(dx)))
+                            else None
+                        )
+                        proj_scaled_corr = (
+                            float(np.max(np.abs(proj_probe_me - x) / me_fixed_scale))
+                            if (proj_probe_me is not None and x.size > 0)
+                            else scaled_correction
+                        )
+                        if (
+                            proj_scaled_corr <= max(5e-3, 500.0 * self.tol)
+                            or (
+                                kkt_inf <= max(2e-3, 2000.0 * self.tol)
+                                and proj_scaled_corr <= 5.0
+                            )
+                        ):
+                            converged = True
+                            last_acc_dx = locals().get("last_accepted_max_correction", None)
+                            if last_acc_dx is not None and np.isfinite(last_acc_dx):
+                                max_correction = float(last_acc_dx)
+                            elif proj_probe_me is not None and x.size > 0:
+                                max_correction = float(np.max(np.abs(proj_probe_me - x)))
+                            evaluated_at_final_x = True
+                            break
+                        if (
+                            _allow_bdr_inexact_stop
+                            and is_mid_bdr_capped
+                            and iteration >= 8
+                            and scaled_correction <= 0.5
+                            and max_correction <= 10.0
+                        ):
+                            me_bdr_inexact_stopped = True
+                            evaluated_at_final_x = True
+                            break
+                        if (
+                            has_tbal_causal
+                            and tbal_causal_active
+                            and step_damping == 0.0
+                            and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
+                        ):
+                            # 单向因果截断雅可比在微流热-水耦合邻域失去下降性：切回完整解析雅可比恢复严格一阶下降，同时清空旧因果冻结因子
+                            tbal_causal_active = False
+                            force_lm_damping = 0.0
+                            min_cycle_damping = 0.0
+                            curvature_damping_active = False
+                            tried_undamped_escape = False
+                            backtrack_streak = 0
+                            me_prev_factor_clean_unscaled = False
+                            me_last_H_frozen = None
+                            me_last_H_eff_frozen = None
+                            me_prev_step_clean_undamped = False
+                            me_aa.reset()
+                            continue
+                        # 无阻尼逃逸未达一阶驻点（如流体微流支路跨零），恢复自适应阻尼继续推进，严禁在一阶梯度未消散时虚假报收敛
+                        tried_undamped_escape = False
+                    if force_lm_damping < 100.0:
+                        force_lm_damping = min(100.0, max(force_lm_damping * 10.0, 1e-2))
+                        curvature_damping_active = True
+                        backtrack_streak = 0
+                        continue
                     if me_zi_softened and iteration < eff_hyb_max_iter:
                         _activate_me_tight_zi()
                         continue
-                    # 投影可行步与 Clarke 次微分驻点准则：
-                    # 1) BDR 中间限步轮次 (_skip_terminal_alm 且 _max_iter_cap 非空) 若未达紧邻域，标为非精确截断移交外层清扫，杜绝未收敛态误开分位数批删；
-                    # 2) 终轮完整精算 (_max_iter_cap 为空) 在经历高阻尼负梯度驻点后，若无阻尼二阶脱困连 2^-20 微步均无法下降，
-                    #    证明已抵达平方根流量/迎风开关的分段光滑 Clarke 次微分局部极小驻点 (0 in partial_C f)，予以认证并交终末投影闭合守恒
-                    is_mid_bdr_capped = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
-                    proj_probe_me = (
-                        self._apply_multi_energy_state_bounds(x + dx, ref_x=x)
-                        if (dx is not None and dx.size == x.size and np.all(np.isfinite(dx)))
-                        else None
-                    )
-                    proj_scaled_corr = (
-                        float(np.max(np.abs(proj_probe_me - x) / me_fixed_scale))
-                        if (proj_probe_me is not None and x.size > 0)
-                        else scaled_correction
-                    )
-                    if (
-                        proj_scaled_corr <= max(5e-3, 500.0 * self.tol)
-                        or (
-                            kkt_inf <= max(2e-3, 2000.0 * self.tol)
-                            and proj_scaled_corr <= 5.0
-                        )
+                    if scaled_correction <= max(5e-3, 500.0 * self.tol) or (
+                        kkt_inf <= max(2e-3, 2000.0 * self.tol) and scaled_correction <= 5.0
                     ):
                         converged = True
-                        last_acc_dx = locals().get("last_accepted_max_correction", None)
-                        if last_acc_dx is not None and np.isfinite(last_acc_dx):
-                            max_correction = float(last_acc_dx)
-                        elif proj_probe_me is not None and x.size > 0:
-                            max_correction = float(np.max(np.abs(proj_probe_me - x)))
-                        evaluated_at_final_x = True
-                        break
-                    if (
-                        _allow_bdr_inexact_stop
-                        and is_mid_bdr_capped
-                        and iteration >= 8
-                        and scaled_correction <= 0.5
-                        and max_correction <= 10.0
-                    ):
-                        me_bdr_inexact_stopped = True
-                        evaluated_at_final_x = True
-                        break
-                    if (
-                        has_tbal_causal
-                        and tbal_causal_active
-                        and step_damping == 0.0
-                        and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
-                    ):
-                        # 单向因果截断雅可比在微流热-水耦合邻域失去下降性：切回完整解析雅可比恢复严格一阶下降，同时清空旧因果冻结因子
-                        tbal_causal_active = False
-                        force_lm_damping = 0.0
-                        min_cycle_damping = 0.0
-                        curvature_damping_active = False
-                        tried_undamped_escape = False
-                        backtrack_streak = 0
-                        me_prev_factor_clean_unscaled = False
-                        me_last_H_frozen = None
-                        me_last_H_eff_frozen = None
-                        me_prev_step_clean_undamped = False
-                        me_aa.reset()
-                        continue
-                    # 无阻尼逃逸未达一阶驻点（如流体微流支路跨零），恢复自适应阻尼继续推进，严禁在一阶梯度未消散时虚假报收敛
-                    tried_undamped_escape = False
-                if force_lm_damping < 100.0:
-                    force_lm_damping = min(100.0, max(force_lm_damping * 10.0, 1e-2))
-                    curvature_damping_active = True
-                    backtrack_streak = 0
-                    continue
-                if me_zi_softened and iteration < eff_hyb_max_iter:
-                    _activate_me_tight_zi()
-                    continue
-                if scaled_correction <= max(5e-3, 500.0 * self.tol) or (
-                    kkt_inf <= max(2e-3, 2000.0 * self.tol) and scaled_correction <= 5.0
+                    evaluated_at_final_x = True
+                    break
+
+                obj_change = abs(previous_objective - objective)
+                pure_me_gn_drop = float(previous_objective - objective)
+                dyn_aa_scale_me = np.maximum(me_fixed_scale, np.abs(x))
+                dyn_aa_rel_me = float(np.max(np.abs(eff_dx) / dyn_aa_scale_me)) if eff_dx.size else 0.0
+                # 满步 Anderson 二阶外推：打破紧零注入零空间与非零残差 [tol, 10*tol] 尾部线性慢爬
+                if (
+                    step_scale >= 0.95
+                    and not used_cross_zero_halving
+                    and scaled_correction > self.tol
+                    and dyn_aa_rel_me < 0.5
                 ):
-                    converged = True
-                evaluated_at_final_x = True
-                break
-
-            obj_change = abs(previous_objective - objective)
-            pure_me_gn_drop = float(previous_objective - objective)
-            dyn_aa_scale_me = np.maximum(me_fixed_scale, np.abs(x))
-            dyn_aa_rel_me = float(np.max(np.abs(eff_dx) / dyn_aa_scale_me)) if eff_dx.size else 0.0
-            # 满步 Anderson 二阶外推：打破紧零注入零空间与非零残差 [tol, 10*tol] 尾部线性慢爬
-            if (
-                step_scale >= 0.95
-                and not used_cross_zero_halving
-                and scaled_correction > self.tol
-                and dyn_aa_rel_me < 0.5
-            ):
-                aa_ratio_me = (
-                    (scaled_correction / prev_scaled_correction)
-                    if (np.isfinite(prev_scaled_correction) and prev_scaled_correction > 0.0)
-                    else 0.0
-                )
-                # 直接使用本轮起点：上方已将 x 更新为新状态，故用 prev_accepted_step_pu 还原步前状态
-                if prev_accepted_step_pu is not None and prev_accepted_step_pu.size == x.size:
-                    x_prev_me = x - prev_accepted_step_pu * me_fixed_scale
-
-                    def _eval_aa_me(x_try: np.ndarray) -> float:
-                        candidate_z_est[:] = self._evaluate_multi_energy(x_try)[rows]
-                        self._multi_energy_measurement_residual(
-                            candidate_z_est,
-                            measurement_rows=rows,
-                            out=candidate_residual,
-                        )
-                        return float(self._weighted_objective(weight, candidate_residual))
-
-                    aa_me_res = try_anderson_extrapolation_step(
-                        me_aa,
-                        x_prev_me,
-                        x,
-                        cur_objective=objective,
-                        step_ratio=aa_ratio_me,
-                        damping=step_damping,
-                        eval_obj_fn=_eval_aa_me,
-                        allow_propose=True,
-                        dyn_scale=dyn_aa_scale_me,
-                        project_fn=lambda x_prop: self._apply_multi_energy_state_bounds(x_prop, ref_x=x),
-                        out_of_bounds_fn=_me_state_out_of_bounds,
+                    aa_ratio_me = (
+                        (scaled_correction / prev_scaled_correction)
+                        if (np.isfinite(prev_scaled_correction) and prev_scaled_correction > 0.0)
+                        else 0.0
                     )
-                    if aa_me_res is not None:
-                        x, objective = aa_me_res
-                        z_est, candidate_z_est = candidate_z_est, z_est
-                        residual, candidate_residual = candidate_residual, residual
-                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                        obj_change = abs(previous_objective - objective)
-            else:
-                me_aa.reset()
+                    # 直接使用本轮起点：上方已将 x 更新为新状态，故用 prev_accepted_step_pu 还原步前状态
+                    if prev_accepted_step_pu is not None and prev_accepted_step_pu.size == x.size:
+                        x_prev_me = x - prev_accepted_step_pu * me_fixed_scale
 
-            # 线性不可压缩流体子网（水/热网 potential_power == 1.0）势能差零空间共模精确对齐步：
-            # 消除跨能域联合阻尼下热网/水网恢复本构差分项对全子网基准压力共模模态的压制效应
-            if (step_damping > 0.0 or step_scale < 0.9) and H is not None and z_est_valid:
-                for _fk_cm, _fest_cm in self.fluid_estimators.items():
-                    _sl_cm = self.fluid_state_slices.get(_fk_cm)
-                    if (
-                        _sl_cm is None
-                        or _fest_cm.n_potential < 2
-                        or float(_fest_cm.network.potential_power) != 1.0
-                    ):
-                        continue
-                    _c0_cm = int(_sl_cm.start)
-                    _c1_cm = _c0_cm + int(_fest_cm.n_potential)
-                    _px_cm = x[_c0_cm:_c1_cm]
-                    _lo_cm = np.maximum(me_box_lo[_c0_cm:_c1_cm], 1.0e-12) + 1.0e-5 * me_fixed_scale[_c0_cm:_c1_cm]
-                    _hi_cm = me_box_hi[_c0_cm:_c1_cm] - 1.0e-5 * me_fixed_scale[_c0_cm:_c1_cm]
-                    if int(np.count_nonzero((_px_cm > _lo_cm) & (_px_cm < _hi_cm))) < 2:
-                        continue
-                    _v_cm = np.zeros(n_me_state, dtype=np.float64)
-                    _v_cm[_c0_cm:_c1_cm] = 1.0
-                    _hv_cm = np.asarray(H @ _v_cm, dtype=np.float64).ravel()
-                    _c_cm = float(np.dot(weight, _hv_cm * _hv_cm))
-                    _g_cm = float(np.dot(weight * residual, _hv_cm))
-                    _sc_cm = max(float(np.median(me_fixed_scale[_c0_cm:_c1_cm])), 1.0)
-                    if _c_cm > 1.0e-12 and abs(_g_cm / _c_cm) / _sc_cm > max(1.0e-5, 10.0 * self.tol):
-                        _d_cm = float(np.clip(_g_cm / _c_cm, -0.5 * _sc_cm, 0.5 * _sc_cm))
-                        for _a_cm in (1.0, 0.5):
-                            _cand_cm = self._apply_multi_energy_state_bounds(x + (_a_cm * _d_cm) * _v_cm, ref_x=x)
-                            if _me_state_out_of_bounds(_cand_cm):
-                                continue
-                            candidate_z_est[:] = self._evaluate_multi_energy(_cand_cm)[rows]
-                            self._multi_energy_measurement_residual(candidate_z_est, measurement_rows=rows, out=candidate_residual)
-                            _cm_obj = self._weighted_objective(weight, candidate_residual)
-                            if np.isfinite(_cm_obj) and _cm_obj < objective - max(1.0e-12, 1.0e-10 * (abs(objective) + 1.0)):
-                                x = _cand_cm
-                                z_est, candidate_z_est = candidate_z_est, z_est
-                                residual, candidate_residual = candidate_residual, residual
-                                objective = _cm_obj
-                                residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                                obj_change = abs(previous_objective - objective)
-                                break
+                        def _eval_aa_me(x_try: np.ndarray) -> float:
+                            candidate_z_est[:] = self._evaluate_multi_energy(x_try)[rows]
+                            self._multi_energy_measurement_residual(
+                                candidate_z_est,
+                                measurement_rows=rows,
+                                out=candidate_residual,
+                            )
+                            return float(self._weighted_objective(weight, candidate_residual))
 
-            # actual_scaled_dx 已在投影后按 ||candidate - x|| 精确计算，准确识别贴墙零位移驻点
-            # 自适应阻尼调节：识别香蕉谷交替回溯与满步慢发散，并按阻尼放松倍率归一化 LM 负曲率极点共振守卫
-            # （未陷入阻尼周期震荡且减半阻尼后目标实质下降时，||dx|| 合理翻倍属正常正则释放，绝不误触发共振自锁；
-            #   一旦出现阻尼放松-回溯周期震荡 damp_cycle_count >= 2，则立即恢复严格共振守卫以根除负曲率极限环）
-            damp_relax_factor_me = (
-                min(2.5, max(1.0, float(prev_step_damping) / max(float(step_damping), 1.0e-12)))
-                if (
-                    damp_cycle_count < 2
-                    and prev_step_damping > 0.0
-                    and step_damping < prev_step_damping
-                    and step_scale >= 0.9
-                    and (not ls_backtracked)
-                    and objective < previous_objective
-                    and obj_change > 1e-4 * (abs(previous_objective) + 1.0)
-                )
-                else 1.0
-            )
-            dx_is_growing_me = bool(
-                np.isfinite(prev_scaled_correction)
-                and prev_scaled_correction > max(self.tol, 1.0e-5)
-                and scaled_correction > (1.15 * damp_relax_factor_me) * prev_scaled_correction
-            )
-            if step_damping > 0.0:
-                # 多能联合目标继承 0.5 * sum(w * r^2) 口径，信赖域预测降幅必须传 half_obj=True 对齐
-                me_lm_drop = clamp_favorable_lm_drop(
-                    pure_me_gn_drop,
-                    eff_rhs,
-                    eff_dx,
-                    diag_g,
-                    step_scale=step_scale,
-                    step_damping=step_damping,
-                    half_obj=True,
-                )
-                # 高权本构流形 (PIPE_LAW) Marquardt 过阻尼死锁优先切空间脱困
-                if (
-                    step_damping >= 100.0
-                    and step_scale < 1e-2
-                    and bool(np.any(me_pipe_law_mask))
-                    and obj_change <= max(1e-10, 5e-3 * (abs(previous_objective) + 1.0))
-                    and (not tried_undamped_escape)
-                    and undamped_escape_cycles < 3
-                ):
-                    force_lm_damping = 0.0
-                    min_cycle_damping = 0.0
-                    me_tr_ctrl.reset()
-                    curvature_damping_active = False
-                    tried_undamped_escape = True
-                    backtrack_streak = 0
+                        aa_me_res = try_anderson_extrapolation_step(
+                            me_aa,
+                            x_prev_me,
+                            x,
+                            cur_objective=objective,
+                            step_ratio=aa_ratio_me,
+                            damping=step_damping,
+                            eval_obj_fn=_eval_aa_me,
+                            allow_propose=True,
+                            dyn_scale=dyn_aa_scale_me,
+                            project_fn=lambda x_prop: self._apply_multi_energy_state_bounds(x_prop, ref_x=x),
+                            out_of_bounds_fn=_me_state_out_of_bounds,
+                        )
+                        if aa_me_res is not None:
+                            x, objective = aa_me_res
+                            z_est, candidate_z_est = candidate_z_est, z_est
+                            residual, candidate_residual = candidate_residual, residual
+                            residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                            obj_change = abs(previous_objective - objective)
                 else:
-                    eff_damp_floor = max(min_cycle_damping, singular_wall_floor)
-                    force_lm_damping, _rho_me = me_tr_ctrl.update(
-                        step_damping,
+                    me_aa.reset()
+
+                # 线性不可压缩流体子网（水/热网 potential_power == 1.0）势能差零空间共模精确对齐步：
+                # 消除跨能域联合阻尼下热网/水网恢复本构差分项对全子网基准压力共模模态的压制效应
+                if (step_damping > 0.0 or step_scale < 0.9) and H is not None and z_est_valid:
+                    for _fk_cm, _fest_cm in self.fluid_estimators.items():
+                        _sl_cm = self.fluid_state_slices.get(_fk_cm)
+                        if (
+                            _sl_cm is None
+                            or _fest_cm.n_potential < 2
+                            or float(_fest_cm.network.potential_power) != 1.0
+                        ):
+                            continue
+                        _c0_cm = int(_sl_cm.start)
+                        _c1_cm = _c0_cm + int(_fest_cm.n_potential)
+                        _px_cm = x[_c0_cm:_c1_cm]
+                        _lo_cm = np.maximum(me_box_lo[_c0_cm:_c1_cm], 1.0e-12) + 1.0e-5 * me_fixed_scale[_c0_cm:_c1_cm]
+                        _hi_cm = me_box_hi[_c0_cm:_c1_cm] - 1.0e-5 * me_fixed_scale[_c0_cm:_c1_cm]
+                        if int(np.count_nonzero((_px_cm > _lo_cm) & (_px_cm < _hi_cm))) < 2:
+                            continue
+                        _v_cm = np.zeros(n_me_state, dtype=np.float64)
+                        _v_cm[_c0_cm:_c1_cm] = 1.0
+                        _hv_cm = np.asarray(H @ _v_cm, dtype=np.float64).ravel()
+                        _c_cm = float(np.dot(weight, _hv_cm * _hv_cm))
+                        _g_cm = float(np.dot(weight * residual, _hv_cm))
+                        _sc_cm = max(float(np.median(me_fixed_scale[_c0_cm:_c1_cm])), 1.0)
+                        if _c_cm > 1.0e-12 and abs(_g_cm / _c_cm) / _sc_cm > max(1.0e-5, 10.0 * self.tol):
+                            _d_cm = float(np.clip(_g_cm / _c_cm, -0.5 * _sc_cm, 0.5 * _sc_cm))
+                            for _a_cm in (1.0, 0.5):
+                                _cand_cm = self._apply_multi_energy_state_bounds(x + (_a_cm * _d_cm) * _v_cm, ref_x=x)
+                                if _me_state_out_of_bounds(_cand_cm):
+                                    continue
+                                candidate_z_est[:] = self._evaluate_multi_energy(_cand_cm)[rows]
+                                self._multi_energy_measurement_residual(candidate_z_est, measurement_rows=rows, out=candidate_residual)
+                                _cm_obj = self._weighted_objective(weight, candidate_residual)
+                                if np.isfinite(_cm_obj) and _cm_obj < objective - max(1.0e-12, 1.0e-10 * (abs(objective) + 1.0)):
+                                    x = _cand_cm
+                                    z_est, candidate_z_est = candidate_z_est, z_est
+                                    residual, candidate_residual = candidate_residual, residual
+                                    objective = _cm_obj
+                                    residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                                    obj_change = abs(previous_objective - objective)
+                                    break
+
+                # actual_scaled_dx 已在投影后按 ||candidate - x|| 精确计算，准确识别贴墙零位移驻点
+                # 自适应阻尼调节：识别香蕉谷交替回溯与满步慢发散，并按阻尼放松倍率归一化 LM 负曲率极点共振守卫
+                # （未陷入阻尼周期震荡且减半阻尼后目标实质下降时，||dx|| 合理翻倍属正常正则释放，绝不误触发共振自锁；
+                #   一旦出现阻尼放松-回溯周期震荡 damp_cycle_count >= 2，则立即恢复严格共振守卫以根除负曲率极限环）
+                damp_relax_factor_me = (
+                    min(2.5, max(1.0, float(prev_step_damping) / max(float(step_damping), 1.0e-12)))
+                    if (
+                        damp_cycle_count < 2
+                        and prev_step_damping > 0.0
+                        and step_damping < prev_step_damping
+                        and step_scale >= 0.9
+                        and (not ls_backtracked)
+                        and objective < previous_objective
+                        and obj_change > 1e-4 * (abs(previous_objective) + 1.0)
+                    )
+                    else 1.0
+                )
+                dx_is_growing_me = bool(
+                    np.isfinite(prev_scaled_correction)
+                    and prev_scaled_correction > max(self.tol, 1.0e-5)
+                    and scaled_correction > (1.15 * damp_relax_factor_me) * prev_scaled_correction
+                )
+                if step_damping > 0.0:
+                    # 多能联合目标继承 0.5 * sum(w * r^2) 口径，信赖域预测降幅必须传 half_obj=True 对齐
+                    me_lm_drop = clamp_favorable_lm_drop(
+                        pure_me_gn_drop,
                         eff_rhs,
                         eff_dx,
-                        me_lm_drop,
-                        step_scale,
-                        current_obj=objective,
+                        diag_g,
+                        step_scale=step_scale,
+                        step_damping=step_damping,
                         half_obj=True,
-                        diag_reg=diag_g,
-                        min_damping=eff_damp_floor,
-                        max_damping=100.0,
-                        zero_cutoff=1e-4 if curvature_damping_active else 1e-6,
-                        dx_growing=dx_is_growing_me,
-                        cliff_step=1e-2,
-                        cliff_bump=10.0,
-                        rel_step_norm=scaled_correction,
                     )
-                    if force_lm_damping <= 0.0:
+                    # 高权本构流形 (PIPE_LAW) Marquardt 过阻尼死锁优先切空间脱困
+                    if (
+                        step_damping >= 100.0
+                        and step_scale < 1e-2
+                        and bool(np.any(me_pipe_law_mask))
+                        and obj_change <= max(1e-10, 5e-3 * (abs(previous_objective) + 1.0))
+                        and (not tried_undamped_escape)
+                        and undamped_escape_cycles < 3
+                    ):
+                        force_lm_damping = 0.0
+                        min_cycle_damping = 0.0
+                        me_tr_ctrl.reset()
                         curvature_damping_active = False
+                        tried_undamped_escape = True
                         backtrack_streak = 0
-                    elif step_scale >= 0.9 and not used_cross_zero_halving and objective < previous_objective and not dx_is_growing_me:
-                        healthy_fullstep_streak += 1
-                        if min_cycle_damping > singular_wall_floor and healthy_fullstep_streak >= 4:
-                            min_cycle_damping = max(singular_wall_floor, min_cycle_damping * 0.1)
-                            healthy_fullstep_streak = 0
-                            if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
-                                min_cycle_damping = 0.0
                     else:
-                        healthy_fullstep_streak = 0
+                        eff_damp_floor = max(min_cycle_damping, singular_wall_floor)
+                        force_lm_damping, _rho_me = me_tr_ctrl.update(
+                            step_damping,
+                            eff_rhs,
+                            eff_dx,
+                            me_lm_drop,
+                            step_scale,
+                            current_obj=objective,
+                            half_obj=True,
+                            diag_reg=diag_g,
+                            min_damping=eff_damp_floor,
+                            max_damping=100.0,
+                            zero_cutoff=1e-4 if curvature_damping_active else 1e-6,
+                            dx_growing=dx_is_growing_me,
+                            cliff_step=1e-2,
+                            cliff_bump=10.0,
+                            rel_step_norm=scaled_correction,
+                        )
+                        if force_lm_damping <= 0.0:
+                            curvature_damping_active = False
+                            backtrack_streak = 0
+                        elif step_scale >= 0.9 and not used_cross_zero_halving and objective < previous_objective and not dx_is_growing_me:
+                            healthy_fullstep_streak += 1
+                            if min_cycle_damping > singular_wall_floor and healthy_fullstep_streak >= 4:
+                                min_cycle_damping = max(singular_wall_floor, min_cycle_damping * 0.1)
+                                healthy_fullstep_streak = 0
+                                if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
+                                    min_cycle_damping = 0.0
+                        else:
+                            healthy_fullstep_streak = 0
+                        if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
+                            backtrack_streak = max(0, backtrack_streak - 1)
+                            if (
+                                scaled_correction > max(self.tol, 1e-5)
+                                and scaled_correction >= 0.95 * prev_scaled_correction
+                                and obj_change <= 1e-4 * (abs(previous_objective) + 1.0)
+                            ):
+                                fullstep_osc_streak += 1
+                                if fullstep_osc_streak >= 4:
+                                    force_lm_damping = min(100.0, max(force_lm_damping * 5.0, 0.1))
+                                    curvature_damping_active = True
+                                    fullstep_osc_streak = 0
+                            else:
+                                fullstep_osc_streak = 0
+                        else:
+                            backtrack_streak += 2
+                            fullstep_osc_streak = 0
+                            if prev_step_damping > 0.0 and step_damping < prev_step_damping:
+                                damp_cycle_count += 1
+                else:
                     if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
                         backtrack_streak = max(0, backtrack_streak - 1)
                         if (
@@ -5234,743 +5337,791 @@ class MultiEnergyEstimatorMixin:
                         ):
                             fullstep_osc_streak += 1
                             if fullstep_osc_streak >= 4:
-                                force_lm_damping = min(100.0, max(force_lm_damping * 5.0, 0.1))
+                                force_lm_damping = 0.1
+                                me_tr_ctrl.notify_damping_activated(force_lm_damping, objective)
                                 curvature_damping_active = True
                                 fullstep_osc_streak = 0
                         else:
                             fullstep_osc_streak = 0
                     else:
-                        backtrack_streak += 2
                         fullstep_osc_streak = 0
-                        if prev_step_damping > 0.0 and step_damping < prev_step_damping:
-                            damp_cycle_count += 1
-            else:
-                if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
-                    backtrack_streak = max(0, backtrack_streak - 1)
-                    if (
-                        scaled_correction > max(self.tol, 1e-5)
-                        and scaled_correction >= 0.95 * prev_scaled_correction
-                        and obj_change <= 1e-4 * (abs(previous_objective) + 1.0)
-                    ):
-                        fullstep_osc_streak += 1
-                        if fullstep_osc_streak >= 4:
-                            force_lm_damping = 0.1
+                        healthy_fullstep_streak = 0
+                        backtrack_streak += 2
+                        if backtrack_streak >= 4 or step_scale < 1e-2:
+                            force_lm_damping = min(100.0, max(1e-2, min_cycle_damping, singular_wall_floor))
                             me_tr_ctrl.notify_damping_activated(force_lm_damping, objective)
                             curvature_damping_active = True
-                            fullstep_osc_streak = 0
-                    else:
-                        fullstep_osc_streak = 0
+                            backtrack_streak = 0
+                prev_scaled_correction = scaled_correction
+                prev_step_damping = float(step_damping)
+                for _fk_up, _fest_up in self.fluid_estimators.items():
+                    if _fest_up._mixed_active():
+                        _fsl_up = self.fluid_state_slices.get(_fk_up)
+                        if _fsl_up is not None:
+                            _fest_up._update_pipe_law_restore_mask(x[_fsl_up])
+                if used_me_frozen_step:
+                    me_frozen_steps += 1
+                    me_last_factor_x_disp += actual_scaled_dx
                 else:
-                    fullstep_osc_streak = 0
-                    healthy_fullstep_streak = 0
-                    backtrack_streak += 2
-                    if backtrack_streak >= 4 or step_scale < 1e-2:
-                        force_lm_damping = min(100.0, max(1e-2, min_cycle_damping, singular_wall_floor))
-                        me_tr_ctrl.notify_damping_activated(force_lm_damping, objective)
-                        curvature_damping_active = True
-                        backtrack_streak = 0
-            prev_scaled_correction = scaled_correction
-            prev_step_damping = float(step_damping)
-            for _fk_up, _fest_up in self.fluid_estimators.items():
-                if _fest_up._mixed_active():
-                    _fsl_up = self.fluid_state_slices.get(_fk_up)
-                    if _fsl_up is not None:
-                        _fest_up._update_pipe_law_restore_mask(x[_fsl_up])
-            if used_me_frozen_step:
-                me_frozen_steps += 1
-                me_last_factor_x_disp += actual_scaled_dx
-            else:
-                me_frozen_steps = 0
-                me_last_factor_x_disp = 0.0
-                me_prev_factor_clean_unscaled = bool(_me_solve_state["clean_unscaled"])
-                me_last_H_frozen = H if me_prev_factor_clean_unscaled else None
-                me_last_H_eff_frozen = _me_solve_state["H_eff"] if me_prev_factor_clean_unscaled else None
-                if diag_g is not None:
-                    me_last_diag_g_frozen = diag_g
-            me_prev_step_clean_undamped = bool(
-                step_damping == 0.0
-                and step_scale >= 0.95
-                and not bool(np.any(active_box_pin))
-                and not me_zi_softened
-                and not used_cross_zero_halving
-                and me_prev_factor_clean_unscaled
-            )
+                    me_frozen_steps = 0
+                    me_last_factor_x_disp = 0.0
+                    me_prev_factor_clean_unscaled = bool(_me_solve_state["clean_unscaled"])
+                    me_last_H_frozen = H if me_prev_factor_clean_unscaled else None
+                    me_last_H_eff_frozen = _me_solve_state["H_eff"] if me_prev_factor_clean_unscaled else None
+                    if diag_g is not None:
+                        me_last_diag_g_frozen = diag_g
+                me_prev_step_clean_undamped = bool(
+                    step_damping == 0.0
+                    and step_scale >= 0.95
+                    and not bool(np.any(active_box_pin))
+                    and not me_zi_softened
+                    and not used_cross_zero_halving
+                    and me_prev_factor_clean_unscaled
+                )
 
-            # 带阻尼稳态停滞、平底谷与高阻尼非光滑脊线脱困检测（与单域流体求解器保持一致）
-            rel_obj_tol_high_damp = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
-            rel_obj_tol_slow = max(1e-12, 5e-4 * (abs(previous_objective) + 1.0))
-            rel_obj_tol_flat = max(1e-12, 1e-6 * (abs(previous_objective) + 1.0))
-            if obj_change <= rel_obj_tol_flat:
-                low_progress_streak += 1
-            else:
-                low_progress_streak = 0
-            if (step_damping > 0.0 or min_cycle_damping > 0.0 or step_scale < 0.9) and obj_change <= max(
-                1e-10, 2e-3 * (abs(previous_objective) + 1.0)
-            ):
-                cycle_slow_streak += 1
-            else:
-                cycle_slow_streak = 0
-            if tried_undamped_escape:
-                if (
-                    obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
-                    or (step_scale < 0.5 and obj_change <= max(1e-10, 5e-3 * (abs(previous_objective) + 1.0)))
+                # 带阻尼稳态停滞、平底谷与高阻尼非光滑脊线脱困检测（与单域流体求解器保持一致）
+                rel_obj_tol_high_damp = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
+                rel_obj_tol_slow = max(1e-12, 5e-4 * (abs(previous_objective) + 1.0))
+                rel_obj_tol_flat = max(1e-12, 1e-6 * (abs(previous_objective) + 1.0))
+                if obj_change <= rel_obj_tol_flat:
+                    low_progress_streak += 1
+                else:
+                    low_progress_streak = 0
+                if (step_damping > 0.0 or min_cycle_damping > 0.0 or step_scale < 0.9) and obj_change <= max(
+                    1e-10, 2e-3 * (abs(previous_objective) + 1.0)
                 ):
-                    is_mid_bdr_acc = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
-                    undamped_escape_cycles += 1
-                    ref_me_esc = me_obj_window[-8] if len(me_obj_window) >= 8 else (me_obj_window[0] if me_obj_window else float(objective))
-                    esc_win_drop = abs(ref_me_esc - float(objective)) / max(abs(ref_me_esc), 1.0)
-                    proj_probe_acc = (
-                        self._apply_multi_energy_state_bounds(x + dx, ref_x=x)
-                        if (dx is not None and dx.size == x.size and np.all(np.isfinite(dx)))
-                        else None
-                    )
-                    proj_scaled_acc = (
-                        float(np.max(np.abs(proj_probe_acc - x) / me_fixed_scale))
-                        if (proj_probe_acc is not None and x.size > 0)
-                        else scaled_correction
-                    )
+                    cycle_slow_streak += 1
+                else:
+                    cycle_slow_streak = 0
+                if tried_undamped_escape:
                     if (
-                        proj_scaled_acc <= max(5e-3, 500.0 * self.tol)
-                        or kkt_inf <= max(2e-3, 2000.0 * self.tol)
-                        or (
-                            (undamped_escape_cycles >= 2 or (iteration >= 28 and esc_win_drop <= 5.0e-3))
-                            and not me_zi_softened
-                            and not _allow_bdr_inexact_stop
-                            and _max_iter_cap is None
-                            and obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
-                        )
+                        obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
+                        or (step_scale < 0.5 and obj_change <= max(1e-10, 5e-3 * (abs(previous_objective) + 1.0)))
                     ):
+                        is_mid_bdr_acc = bool(_allow_bdr_inexact_stop and _max_iter_cap is not None)
+                        undamped_escape_cycles += 1
+                        ref_me_esc = me_obj_window[-8] if len(me_obj_window) >= 8 else (me_obj_window[0] if me_obj_window else float(objective))
+                        esc_win_drop = abs(ref_me_esc - float(objective)) / max(abs(ref_me_esc), 1.0)
+                        proj_probe_acc = (
+                            self._apply_multi_energy_state_bounds(x + dx, ref_x=x)
+                            if (dx is not None and dx.size == x.size and np.all(np.isfinite(dx)))
+                            else None
+                        )
+                        proj_scaled_acc = (
+                            float(np.max(np.abs(proj_probe_acc - x) / me_fixed_scale))
+                            if (proj_probe_acc is not None and x.size > 0)
+                            else scaled_correction
+                        )
                         if (
-                            _allow_curvature_stall_handoff
-                            and int(_allow_curvature_stall_handoff) <= 2
-                            and (
-                                (undamped_escape_cycles == 1 and proj_scaled_acc > max(5e-3, 500.0 * self.tol))
-                                or (
-                                    int(_allow_curvature_stall_handoff) == 1
-                                    and iteration <= 12
-                                    and proj_scaled_acc > 1.0
-                                    and kkt_inf > 1.0
-                                )
+                            proj_scaled_acc <= max(5e-3, 500.0 * self.tol)
+                            or kkt_inf <= max(2e-3, 2000.0 * self.tol)
+                            or (
+                                (undamped_escape_cycles >= 2 or (iteration >= 28 and esc_win_drop <= 5.0e-3))
+                                and not me_zi_softened
+                                and not _allow_bdr_inexact_stop
+                                and _max_iter_cap is None
+                                and obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
                             )
                         ):
-                            me_curv_stall_exited = True
+                            if (
+                                _allow_curvature_stall_handoff
+                                and int(_allow_curvature_stall_handoff) <= 2
+                                and (
+                                    (undamped_escape_cycles == 1 and proj_scaled_acc > max(5e-3, 500.0 * self.tol))
+                                    or (
+                                        int(_allow_curvature_stall_handoff) == 1
+                                        and iteration <= 12
+                                        and proj_scaled_acc > 1.0
+                                        and kkt_inf > 1.0
+                                    )
+                                )
+                            ):
+                                me_curv_stall_exited = True
+                                break
+                            stationary = True
+                        elif (
+                            _allow_bdr_inexact_stop
+                            and is_mid_bdr_acc
+                            and iteration >= 8
+                            and scaled_correction <= 0.5
+                            and max_correction <= 10.0
+                        ):
+                            me_bdr_inexact_stopped = True
                             break
-                        stationary = True
-                    elif (
-                        _allow_bdr_inexact_stop
-                        and is_mid_bdr_acc
-                        and iteration >= 8
-                        and scaled_correction <= 0.5
-                        and max_correction <= 10.0
-                    ):
-                        me_bdr_inexact_stopped = True
-                        break
+                        else:
+                            tried_undamped_escape = False
+                            force_lm_damping = max(force_lm_damping, 1e-2)
+                            curvature_damping_active = True
                     else:
                         tried_undamped_escape = False
-                        force_lm_damping = max(force_lm_damping, 1e-2)
-                        curvature_damping_active = True
-                else:
-                    tried_undamped_escape = False
+                        stagnation_streak = 0
+                        high_damp_stagnation_streak = 0
+                        high_damp_slow_streak = 0
+                        low_progress_streak = 0
+                        cycle_slow_streak = 0
+                elif (
+                    step_damping > 0.0
+                    and scaled_correction < 1e-3
+                    and kkt_inf <= max(5e-4, 500.0 * self.tol)
+                    and obj_change <= max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
+                ):
+                    stationary = True
+                elif (
+                    obj_change <= max(1e-12, 1e-8 * (abs(previous_objective) + 1.0))
+                    and actual_scaled_dx <= max(1e-5, 10.0 * self.tol)
+                ):
+                    stagnation_streak += 1
+                    if stagnation_streak >= 3:
+                        if step_damping > 0.0:
+                            force_lm_damping = 0.0
+                            curvature_damping_active = False
+                            tried_undamped_escape = True
+                            stagnation_streak = 0
+                            high_damp_stagnation_streak = 0
+                            high_damp_slow_streak = 0
+                        else:
+                            stationary = True
+                elif step_damping >= 1.0 and obj_change <= rel_obj_tol_high_damp:
+                    stagnation_streak = 0
+                    high_damp_stagnation_streak += 1
+                    high_damp_slow_streak += 1
+                    if high_damp_stagnation_streak >= 6:
+                        force_lm_damping = 0.0
+                        curvature_damping_active = False
+                        tried_undamped_escape = True
+                        high_damp_stagnation_streak = 0
+                        high_damp_slow_streak = 0
+                elif (step_damping >= 1.0 or (curvature_damping_active and step_damping >= 0.1)) and obj_change <= rel_obj_tol_slow:
                     stagnation_streak = 0
                     high_damp_stagnation_streak = 0
-                    high_damp_slow_streak = 0
+                    high_damp_slow_streak += 1
+                    slow_limit = 12 if step_damping >= 1.0 else 16
+                    if high_damp_slow_streak >= slow_limit:
+                        force_lm_damping = 0.0
+                        curvature_damping_active = False
+                        tried_undamped_escape = True
+                        high_damp_slow_streak = 0
+                elif low_progress_streak >= 10 or cycle_slow_streak >= 8:
+                    # 连续 10 步目标函数 6 位以上无实质变化，或阻尼/回溯护栏下连续 8 步缓慢停滞，触发脱困确认
                     low_progress_streak = 0
                     cycle_slow_streak = 0
-            elif (
-                step_damping > 0.0
-                and scaled_correction < 1e-3
-                and kkt_inf <= max(5e-4, 500.0 * self.tol)
-                and obj_change <= max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
-            ):
-                stationary = True
-            elif (
-                obj_change <= max(1e-12, 1e-8 * (abs(previous_objective) + 1.0))
-                and actual_scaled_dx <= max(1e-5, 10.0 * self.tol)
-            ):
-                stagnation_streak += 1
-                if stagnation_streak >= 3:
                     if step_damping > 0.0:
                         force_lm_damping = 0.0
                         curvature_damping_active = False
                         tried_undamped_escape = True
-                        stagnation_streak = 0
-                        high_damp_stagnation_streak = 0
-                        high_damp_slow_streak = 0
                     else:
                         stationary = True
-            elif step_damping >= 1.0 and obj_change <= rel_obj_tol_high_damp:
-                stagnation_streak = 0
-                high_damp_stagnation_streak += 1
-                high_damp_slow_streak += 1
-                if high_damp_stagnation_streak >= 6:
-                    force_lm_damping = 0.0
-                    curvature_damping_active = False
-                    tried_undamped_escape = True
+                else:
+                    stagnation_streak = 0
                     high_damp_stagnation_streak = 0
                     high_damp_slow_streak = 0
-            elif (step_damping >= 1.0 or (curvature_damping_active and step_damping >= 0.1)) and obj_change <= rel_obj_tol_slow:
-                stagnation_streak = 0
-                high_damp_stagnation_streak = 0
-                high_damp_slow_streak += 1
-                slow_limit = 12 if step_damping >= 1.0 else 16
-                if high_damp_slow_streak >= slow_limit:
-                    force_lm_damping = 0.0
-                    curvature_damping_active = False
-                    tried_undamped_escape = True
-                    high_damp_slow_streak = 0
-            elif low_progress_streak >= 10 or cycle_slow_streak >= 8:
-                # 连续 10 步目标函数 6 位以上无实质变化，或阻尼/回溯护栏下连续 8 步缓慢停滞，触发脱困确认
-                low_progress_streak = 0
-                cycle_slow_streak = 0
-                if step_damping > 0.0:
-                    force_lm_damping = 0.0
-                    curvature_damping_active = False
-                    tried_undamped_escape = True
-                else:
-                    stationary = True
-            else:
-                stagnation_streak = 0
-                high_damp_stagnation_streak = 0
-                high_damp_slow_streak = 0
 
-            if stationary:
-                if me_zi_softened and iteration < eff_hyb_max_iter:
-                    _activate_me_tight_zi()
-                    continue
-                if _release_tbal_causal_if_inconsistent(iteration):
-                    stationary = False
-                    continue
-                # 防止单向因果微步卡死或 BDR 中间限步轮次将未消散的大梯度状态误报为 converged=True
+                # 严格容差 (tol < 1e-6) 弱谷底能量加权驻点判据：当所有强量测支撑列步长已收敛且目标函数与 KKT 均达双精度平台时，
+                # 消除仅由弱伪量测/微流零空间数值舍入引起的 150~199 步无效慢爬
                 if (
-                    step_scale < 1e-3
-                    and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
+                    (not stationary)
+                    and self.tol < 1.0e-6
+                    and iteration >= 25
+                    and step_damping == 0.0
+                    and step_scale >= 0.9
+                    and (not me_zi_softened)
+                    and (_huber_irls_k is None or me_irls_frozen)
+                    and diag_g is not None
+                    and diag_g.size == x.size
+                    and actual_scaled_dx <= max(1.0e-5, 100.0 * self.tol)
+                    and obj_change <= max(1.0e-12, 1.0e-11 * (abs(previous_objective) + 1.0))
+                    and kkt_inf <= max(1.0e-6, 100.0 * self.tol)
                 ):
-                    if has_tbal_causal and tbal_causal_active and iteration < eff_hyb_max_iter:
-                        # 解除单向因果截断、恢复完整精确耦合雅可比，消除热-水耦合微步梯度冲突
-                        tbal_causal_active = False
-                        stationary = False
-                        force_lm_damping = 0.0
-                        min_cycle_damping = 0.0
-                        curvature_damping_active = False
-                        stagnation_streak = 0
-                        low_progress_streak = 0
-                        cycle_slow_streak = 0
-                        tried_undamped_escape = False
-                        me_aa.reset()
+                    strong_cols_me = np.isfinite(diag_g) & (diag_g >= 1.0)
+                    if bool(np.any(strong_cols_me)):
+                        strong_denom_me = np.maximum(
+                            np.maximum(me_state_scales[strong_cols_me], np.abs(x[strong_cols_me])),
+                            1.0,
+                        )
+                        strong_dx_me = float(np.max(np.abs(eff_dx[strong_cols_me]) / strong_denom_me))
+                        if strong_dx_me <= max(self.tol, 1.0e-7):
+                            stationary = True
+
+                if stationary:
+                    if me_zi_softened and iteration < eff_hyb_max_iter:
+                        _activate_me_tight_zi()
                         continue
-                    if _allow_bdr_inexact_stop or _max_iter_cap is not None:
+                    if _release_tbal_causal_if_inconsistent(iteration):
                         stationary = False
-                        if _allow_bdr_inexact_stop and _max_iter_cap is not None and iteration >= 8 and scaled_correction <= 0.5:
-                            me_bdr_inexact_stopped = True
-                        break
-                if step_scale < 1.0:
-                    last_acc_dx_s = locals().get("last_accepted_max_correction", None)
-                    if last_acc_dx_s is not None and np.isfinite(last_acc_dx_s):
-                        max_correction = float(last_acc_dx_s)
-                converged = True
-                if verbose:
-                    _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, True)
-                break
-            if verbose:
-                _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, False)
-
-            if np.isfinite(objective):
-                me_obj_window.append(float(objective))
-
-            if (
-                _allow_bdr_inexact_stop
-                and (_huber_irls_k is None or me_irls_frozen)
-                and (not me_zi_softened)
-                and z_est_valid
-            ):
-                rel_rms_me = (
-                    float(np.sqrt(np.mean((dx / np.maximum(me_state_scales, 1.0)) ** 2)))
-                    if (dx is not None and dx.size > 0)
-                    else scaled_correction
-                )
-                me_real_bdr_m = (
-                    (target_me_weight > 2.0e-3)
-                    & (target_me_weight <= 1.0e9)
-                    & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
-                    & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
-                    & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
-                )
-                if me_bdr_prot_local is not None and me_bdr_prot_local.size == target_me_weight.size:
-                    me_real_bdr_m &= ~me_bdr_prot_local
-                if check_inexact_bdr_newton_stop(
-                    iteration,
-                    actual_scaled_dx,
-                    rel_rms_me,
-                    obj_change,
-                    objective,
-                    residual,
-                    target_me_weight,
-                    non_protected_mask=me_real_bdr_m,
-                    base_threshold=float(self.params.bad_threshold),
-                    min_iter=12,
-                    plateau_state=_bdr_plateau_state,
-                ):
-                    me_bdr_inexact_streak = locals().get("me_bdr_inexact_streak", 0) + 1
-                    if me_bdr_inexact_streak >= 2:
-                        me_bdr_inexact_stopped = True
-                        break
-                else:
-                    me_bdr_inexact_streak = 0
-            elif (
-                _allow_curvature_stall_handoff
-                and (_huber_irls_k is None or me_irls_frozen)
-                and (not me_zi_softened)
-                and z_est_valid
-                and np.isfinite(objective)
-            ):
-                me_rel_chg = abs(float(obj_change)) / max(abs(float(objective)), 1.0)
-                if me_rel_chg <= 1.0e-2:
-                    me_curv_stall_streak += 1
-                elif me_rel_chg <= 0.15:
-                    # 漏桶衰减：防止 Anderson 每隔 2~3 步抠掉 2%~10% 目标将停滞计数清零、导致高残差锯齿慢爬上百步
-                    me_curv_stall_streak = max(0, me_curv_stall_streak - 1)
-                else:
-                    me_curv_stall_streak = 0
-                ref_me_w = me_obj_window[-11] if len(me_obj_window) >= 11 else me_obj_window[0]
-                me_win_rel_drop = abs(ref_me_w - float(objective)) / max(abs(ref_me_w), 1.0)
-                eff_curv_streak = me_curv_stall_streak
-                if (
-                    _huber_irls_k is None
-                    and int(_allow_curvature_stall_handoff) == 1
-                    and iteration >= 40
-                    and len(me_obj_window) >= 17
-                ):
-                    ref_me_16 = me_obj_window[-17]
-                    win16_drop = abs(ref_me_16 - float(objective)) / max(abs(ref_me_16), 1.0)
-                    if win16_drop <= 2.0e-2:
-                        eff_curv_streak = max(eff_curv_streak, 8)
-                        me_win_rel_drop = min(me_win_rel_drop, win16_drop)
-                    if iteration >= 48 and len(me_obj_window) >= 25:
-                        ref_me_24 = me_obj_window[-25]
-                        win24_drop = abs(ref_me_24 - float(objective)) / max(abs(ref_me_24), 1.0)
-                        if win24_drop <= 5.0e-3 and scaled_correction > max(1.0e-4, 100.0 * self.tol):
-                            me_curv_stall_exited = True
+                        continue
+                    # 防止单向因果微步卡死或 BDR 中间限步轮次将未消散的大梯度状态误报为 converged=True
+                    if (
+                        step_scale < 1e-3
+                        and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
+                    ):
+                        if has_tbal_causal and tbal_causal_active and iteration < eff_hyb_max_iter:
+                            # 解除单向因果截断、恢复完整精确耦合雅可比，消除热-水耦合微步梯度冲突
+                            tbal_causal_active = False
+                            stationary = False
+                            force_lm_damping = 0.0
+                            min_cycle_damping = 0.0
+                            curvature_damping_active = False
+                            stagnation_streak = 0
+                            low_progress_streak = 0
+                            cycle_slow_streak = 0
+                            tried_undamped_escape = False
+                            me_aa.reset()
+                            continue
+                        if _allow_bdr_inexact_stop or _max_iter_cap is not None:
+                            stationary = False
+                            if _allow_bdr_inexact_stop and _max_iter_cap is not None and iteration >= 8 and scaled_correction <= 0.5:
+                                me_bdr_inexact_stopped = True
                             break
-                        # 热启动渐近超慢线性爬行与微步拖尾停滞移交：当下游仍有平启动/割线/Huber 兜底且连续 24 步带阻尼/回溯
-                        # 目标降幅不足 5.0%（含微步 1e-5 < dx <= 1e-3 阻尼拖尾停滞）时，果断移交消除 200 步无效空转
-                        if (
-                            x0 is not None
-                            and iteration >= 56
-                            and win24_drop <= 5.0e-2
-                            and scaled_correction > max(1.0e-5, 10.0 * self.tol)
-                            and (step_damping > 0.0 or step_scale < 0.9)
-                        ):
-                            me_curv_stall_exited = True
-                            break
-                skip_handoff3_healthy = False
-                if int(_allow_curvature_stall_handoff) >= 3 and len(me_obj_window) >= 17:
-                    ref_me_h3 = me_obj_window[-17]
-                    win16_h3 = (ref_me_h3 - float(objective)) / max(abs(ref_me_h3), 1.0)
-                    if np.isfinite(win16_h3) and win16_h3 > 2.5e-1:
-                        skip_handoff3_healthy = True
-                if (not skip_handoff3_healthy) and check_residual_curvature_damping_stall(
-                    iteration,
-                    scaled_correction,
-                    self.tol,
-                    step_damping,
-                    step_scale,
-                    eff_curv_streak,
-                    me_win_rel_drop,
-                    residual,
-                    target_me_weight,
-                    tight_mask=me_tight_local_mask,
-                    min_iter=(60 if int(_allow_curvature_stall_handoff) >= 3 else 30),
-                    min_streak=8,
-                    snr_gate=7.0,
-                    min_outlier_u=11.0,
-                    already_convexified_stage=(int(_allow_curvature_stall_handoff) >= 2),
-                ):
-                    me_curv_stall_exited = True
+                    if step_scale < 1.0:
+                        last_acc_dx_s = locals().get("last_accepted_max_correction", None)
+                        if last_acc_dx_s is not None and np.isfinite(last_acc_dx_s):
+                            max_correction = float(last_acc_dx_s)
+                    converged = True
+                    if verbose:
+                        _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, True)
                     break
+                if verbose:
+                    _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, False)
 
-        for _fk_end, _fest_end in self.fluid_estimators.items():
-            _fest_end._cur_solve_iter = 99
-            _fsl_end = self.fluid_state_slices.get(_fk_end)
-            if _fsl_end is not None and _fest_end._mixed_active():
-                _fest_end._freeze_pipe_law_restore_mask(x[_fsl_end])
+                if np.isfinite(objective):
+                    me_obj_window.append(float(objective))
+
+                if (
+                    _allow_bdr_inexact_stop
+                    and (_huber_irls_k is None or me_irls_frozen)
+                    and (not me_zi_softened)
+                    and z_est_valid
+                ):
+                    rel_rms_me = (
+                        float(np.sqrt(np.mean((dx / np.maximum(me_state_scales, 1.0)) ** 2)))
+                        if (dx is not None and dx.size > 0)
+                        else scaled_correction
+                    )
+                    me_real_bdr_m = (
+                        (target_me_weight > 2.0e-3)
+                        & (target_me_weight <= 1.0e9)
+                        & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
+                        & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
+                        & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+                    )
+                    if me_bdr_prot_local is not None and me_bdr_prot_local.size == target_me_weight.size:
+                        me_real_bdr_m &= ~me_bdr_prot_local
+                    if check_inexact_bdr_newton_stop(
+                        iteration,
+                        actual_scaled_dx,
+                        rel_rms_me,
+                        obj_change,
+                        objective,
+                        residual,
+                        target_me_weight,
+                        non_protected_mask=me_real_bdr_m,
+                        base_threshold=float(self.params.bad_threshold),
+                        min_iter=12,
+                        plateau_state=_bdr_plateau_state,
+                    ):
+                        me_bdr_inexact_streak = locals().get("me_bdr_inexact_streak", 0) + 1
+                        if me_bdr_inexact_streak >= 2:
+                            me_bdr_inexact_stopped = True
+                            break
+                    else:
+                        me_bdr_inexact_streak = 0
+                elif (
+                    _allow_curvature_stall_handoff
+                    and (_huber_irls_k is None or me_irls_frozen)
+                    and (not me_zi_softened)
+                    and z_est_valid
+                    and np.isfinite(objective)
+                ):
+                    me_rel_chg = abs(float(obj_change)) / max(abs(float(objective)), 1.0)
+                    if me_rel_chg <= 1.0e-2:
+                        me_curv_stall_streak += 1
+                    elif me_rel_chg <= 0.15:
+                        # 漏桶衰减：防止 Anderson 每隔 2~3 步抠掉 2%~10% 目标将停滞计数清零、导致高残差锯齿慢爬上百步
+                        me_curv_stall_streak = max(0, me_curv_stall_streak - 1)
+                    else:
+                        me_curv_stall_streak = 0
+                    ref_me_w = me_obj_window[-11] if len(me_obj_window) >= 11 else me_obj_window[0]
+                    me_win_rel_drop = abs(ref_me_w - float(objective)) / max(abs(ref_me_w), 1.0)
+                    eff_curv_streak = me_curv_stall_streak
+                    if (
+                        _huber_irls_k is None
+                        and int(_allow_curvature_stall_handoff) == 1
+                        and iteration >= 40
+                        and len(me_obj_window) >= 17
+                    ):
+                        ref_me_16 = me_obj_window[-17]
+                        win16_drop = abs(ref_me_16 - float(objective)) / max(abs(ref_me_16), 1.0)
+                        if win16_drop <= 2.0e-2:
+                            eff_curv_streak = max(eff_curv_streak, 8)
+                            me_win_rel_drop = min(me_win_rel_drop, win16_drop)
+                        if iteration >= 48 and len(me_obj_window) >= 25:
+                            ref_me_24 = me_obj_window[-25]
+                            win24_drop = abs(ref_me_24 - float(objective)) / max(abs(ref_me_24), 1.0)
+                            if win24_drop <= 5.0e-3 and scaled_correction > max(1.0e-4, 100.0 * self.tol):
+                                me_curv_stall_exited = True
+                                break
+                            # 热启动渐近超慢线性爬行与微步拖尾停滞移交：当下游仍有平启动/割线/Huber 兜底且连续 24 步带阻尼/回溯
+                            # 目标降幅不足 5.0%（含微步 1e-5 < dx <= 1e-3 阻尼拖尾停滞）时，果断移交消除 200 步无效空转
+                            if (
+                                x0 is not None
+                                and iteration >= 56
+                                and win24_drop <= 5.0e-2
+                                and scaled_correction > max(1.0e-5, 10.0 * self.tol)
+                                and (step_damping > 0.0 or step_scale < 0.9)
+                            ):
+                                me_curv_stall_exited = True
+                                break
+                    skip_handoff3_healthy = False
+                    if int(_allow_curvature_stall_handoff) >= 3 and len(me_obj_window) >= 17:
+                        ref_me_h3 = me_obj_window[-17]
+                        win16_h3 = (ref_me_h3 - float(objective)) / max(abs(ref_me_h3), 1.0)
+                        if np.isfinite(win16_h3) and win16_h3 > 2.5e-1:
+                            skip_handoff3_healthy = True
+                    if (not skip_handoff3_healthy) and check_residual_curvature_damping_stall(
+                        iteration,
+                        scaled_correction,
+                        self.tol,
+                        step_damping,
+                        step_scale,
+                        eff_curv_streak,
+                        me_win_rel_drop,
+                        residual,
+                        target_me_weight,
+                        tight_mask=me_tight_local_mask,
+                        min_iter=(60 if int(_allow_curvature_stall_handoff) >= 3 else 30),
+                        min_streak=8,
+                        snr_gate=7.0,
+                        min_outlier_u=11.0,
+                        already_convexified_stage=(int(_allow_curvature_stall_handoff) >= 2),
+                    ):
+                        me_curv_stall_exited = True
+                        break
+
+            for _fk_end, _fest_end in self.fluid_estimators.items():
+                _fest_end._cur_solve_iter = 99
+                _fsl_end = self.fluid_state_slices.get(_fk_end)
+                if _fsl_end is not None and _fest_end._mixed_active():
+                    _fest_end._freeze_pipe_law_restore_mask(x[_fsl_end])
+                    z_est_valid = False
+                    evaluated_at_final_x = False
+
+            if me_zi_softened:
+                weight = target_me_weight
+                uniform_weight = self._uniform_weight(weight)
+                weights_are_uniform = uniform_weight is not None
+                weighted_residual = None if weights_are_uniform else np.empty_like(weight)
                 z_est_valid = False
                 evaluated_at_final_x = False
-
-        if me_zi_softened:
-            weight = target_me_weight
-            uniform_weight = self._uniform_weight(weight)
-            weights_are_uniform = uniform_weight is not None
-            weighted_residual = None if weights_are_uniform else np.empty_like(weight)
-            z_est_valid = False
-            evaluated_at_final_x = False
-            last_used_damping = max(last_used_damping, 1e-6)
-        if not z_est_valid:
-            z_est[:] = self._evaluate_multi_energy(x)[rows]
-            self._multi_energy_measurement_residual(
-                z_est,
-                measurement_rows=rows,
-                out=residual,
-            )
-            objective = self._weighted_objective(weight, residual)
-            residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-        me_bdr_was_inexact = bool(locals().get("me_bdr_inexact_stopped", False))
-        if (
-            (not me_bdr_was_inexact)
-            and (not me_curv_stall_exited)
-            and (not me_zi_softened)
-            and (_huber_irls_k is None or me_irls_frozen)
-            and (last_used_damping == 0.0)
-            and scaled_correction < self.tol
-        ):
-            converged = True
-
-        # 多能子系统（流体流量平衡 + 电侧纯联络零注入）逐行刚度均衡增广拉格朗日守恒流形投影
-        me_alm_ready = (
-            (not me_bdr_was_inexact)
-            and (not me_curv_stall_exited)
-            and (
-                converged
-                or (
-                    (_huber_irls_k is None or me_irls_frozen)
-                    and iteration >= min(8, eff_hyb_max_iter)
-                    and np.isfinite(objective)
-                    and scaled_correction <= 0.25
-                    and np.all(np.isfinite(x))
-                )
-            )
-        )
-        if me_alm_ready and (me_zi_local.size > 0 or me_elec_zi_local.size > 0 or me_cpl_zi_local.size > 0):
-            f_ref_me = 1.0
-            for fk_a, fest_a in self.fluid_estimators.items():
-                sl_a = self.fluid_state_slices.get(fk_a)
-                if sl_a is not None:
-                    _, fl_a, _ = fest_a._flow_state_arrays(x[sl_a], need_derivative=False)
-                    if fl_a.size:
-                        f_ref_me = max(f_ref_me, float(np.percentile(np.abs(fl_a), 80)))
-            alm_zi_parts = []
-            alm_zi_scales = []
-            need_me_alm = False
-            if me_zi_local.size > 0:
-                fl_zi_err = float(np.max(np.abs(residual[me_zi_local])))
-                if np.isfinite(fl_zi_err) and fl_zi_err > 1.0e-5 * f_ref_me:
-                    need_me_alm = True
-                alm_zi_parts.append(me_zi_local)
-                alm_zi_scales.append(np.full(me_zi_local.size, f_ref_me, dtype=np.float64))
-            if me_elec_zi_local.size > 0:
-                el_zi_err = float(np.max(np.abs(residual[me_elec_zi_local])))
-                if np.isfinite(el_zi_err) and el_zi_err > 5.0e-5:
-                    need_me_alm = True
-                alm_zi_parts.append(me_elec_zi_local)
-                alm_zi_scales.append(np.ones(me_elec_zi_local.size, dtype=np.float64))
-            if me_cpl_zi_local.size > 0:
-                cpl_ref_me = self._coupling_row_alm_scales(x, rows[me_cpl_zi_local])
-                cpl_zi_err = float(np.max(np.abs(residual[me_cpl_zi_local]) / np.maximum(cpl_ref_me, 1.0e-12)))
-                if np.isfinite(cpl_zi_err) and cpl_zi_err > 1.0e-5:
-                    need_me_alm = True
-                alm_zi_parts.append(me_cpl_zi_local)
-                alm_zi_scales.append(cpl_ref_me)
-            alm_zi_rows = np.concatenate(alm_zi_parts) if alm_zi_parts else np.empty(0, dtype=np.int64)
-            alm_zi_ref = np.concatenate(alm_zi_scales) if alm_zi_scales else np.empty(0, dtype=np.float64)
-            best_me_zi = float(np.max(np.abs(residual[alm_zi_rows]) / alm_zi_ref)) if alm_zi_rows.size else 0.0
-            if need_me_alm and alm_zi_rows.size > 0 and np.isfinite(best_me_zi) and _skip_terminal_alm:
-                need_me_alm = False
-                me_alm_skipped = True
-            else:
-                me_alm_skipped = False
-            if need_me_alm and alm_zi_rows.size > 0 and np.isfinite(best_me_zi):
-                _me_cand_valid, _clip_me_alm, _eval_me_alm, _jac_me_alm = self._build_multi_energy_alm_callbacks(
-                    rows,
-                    v_cols=me_v_cols,
-                    a_cols=me_a_cols,
-                    v_lo=float(self.voltage_floor),
-                    v_hi=me_v_max,
-                    a_lo=float(self.angle_min_rad),
-                    a_hi=float(self.angle_max_rad),
-                    sub_tbal_mask=me_tbal_row_mask,
-                    hyd_col_mask=hyd_c_me,
-                    relative_potential_floor=0.10,
-                )
-                x_mp, ze_mp, res_mp, did_mp, final_me_zi = run_equilibrated_alm_manifold_projection(
-                    x,
+                last_used_damping = max(last_used_damping, 1e-6)
+            if not z_est_valid:
+                z_est[:] = self._evaluate_multi_energy(x)[rows]
+                self._multi_energy_measurement_residual(
                     z_est,
-                    residual,
-                    weight,
-                    alm_zi_rows,
-                    evaluate_fn=_eval_me_alm,
-                    jacobian_fn=_jac_me_alm,
-                    eq_scales=alm_zi_ref,
-                    state_scales=me_state_scales,
-                    clip_bounds_fn=_clip_me_alm,
-                    valid_state_fn=_me_cand_valid,
-                    tol_eq=1.0e-6,
-                    gamma=5.0e3,
-                    max_outer=5,
-                    max_inner=3,
+                    measurement_rows=rows,
+                    out=residual,
                 )
-                if did_mp:
-                    x = x_mp
-                    any_fl_refrozen = False
-                    for fk_rf, fest_rf in self.fluid_estimators.items():
-                        sl_rf = self.fluid_state_slices.get(fk_rf)
-                        if sl_rf is not None and fest_rf._mixed_active():
-                            if fest_rf._freeze_pipe_law_restore_mask(x[sl_rf], preserve_existing=False):
-                                any_fl_refrozen = True
-                    if any_fl_refrozen:
-                        ze_mp, res_mp = _eval_me_alm(x)
-                    z_est[:] = ze_mp
-                    residual[:] = res_mp
-                    objective = self._weighted_objective(weight, residual)
-                    residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                    evaluated_at_final_x = False
-                    last_used_damping = max(last_used_damping, 1e-6)
-                    if (
-                        not converged
-                        and not me_bdr_was_inexact
-                        and not me_curv_stall_exited
-                        and _max_iter_cap is None
-                        and iteration >= 8
-                        and scaled_correction <= max(10.0 * self.tol, 1.0e-4)
-                        and max_correction <= max(100.0 * self.tol, 1.0e-2)
-                        and final_me_zi <= 1.0e-4
-                    ):
-                        converged = True
+                objective = self._weighted_objective(weight, residual)
+                residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+            me_bdr_was_inexact = bool(locals().get("me_bdr_inexact_stopped", False))
+            if (
+                (not me_bdr_was_inexact)
+                and (not me_curv_stall_exited)
+                and (not me_zi_softened)
+                and (_huber_irls_k is None or me_irls_frozen)
+                and (last_used_damping == 0.0)
+                and scaled_correction < self.tol
+            ):
+                converged = True
 
-        # 跨能域平启动未收敛兜底：分域解耦热重锚（Block-Decoupled Domain Warm Re-Anchor）
-        # 当电-流体共享全局步长与全局阻尼导致某域早期大步长将另一域扭入高残差局部极小或阻尼慢爬通道时，
-        # 先分别独立求解电域与未删测流体域投影至各自物理吸引域，再执行 1 次全耦合联合精算并严格按目标单调验收。
-        # 对已收敛算例零触发、零开销。
-        if (
-            (not converged)
-            and (not getattr(self, "_in_me_decoupled_escape", False))
-            and (not self._fluid_only)
-            and bool(self.fluid_estimators)
-            and (not me_bdr_was_inexact)
-            and (not me_curv_stall_exited)
-            and (_max_iter_cap is None)
-            and (_huber_irls_k is None)
-            and (not _allow_bdr_inexact_stop)
-            and (not _allow_curvature_stall_handoff)
-            and (not _skip_terminal_alm)
-            and np.isfinite(objective)
-        ):
-            try:
-                x_dec = x.copy()
-                dec_updated = False
-                el_sl_d = self.electric_state_slice
-                el_len_d = int(el_sl_d.stop - el_sl_d.start)
-                deleg_d = self._delegate()
-                n_el_meas_d = len(self.active_measurements)
-                if deleg_d is not None and el_len_d > 0 and n_el_meas_d > 0:
-                    el_rows_d = rows[rows < n_el_meas_d]
-                    if el_rows_d.size > 0:
-                        el_meas_d = None
-                        if el_rows_d.size == n_el_meas_d and np.array_equal(el_rows_d, np.arange(n_el_meas_d, dtype=np.intp)):
-                            el_meas_d = self.active_measurements
-                        else:
-                            # 必须从电侧自有 active_measurements.table 切片（保留完整 device_pos 与标幺口径），
-                            # 严禁从缺少 device_pos 的多能合并表切片，避免触发 AC SE 未处理行跳过警告
-                            src_el_tbl = getattr(self.active_measurements, "table", None)
-                            if src_el_tbl is not None and int(src_el_tbl.idx.size) == n_el_meas_d:
-                                el_tbl_d = measurement_table_take(src_el_tbl, el_rows_d)
-                                el_meas_d = TableBackedMeasurementList(
-                                    el_tbl_d,
-                                    normalized=bool(getattr(self.active_measurements, "normalized", True)),
-                                )
-                        el_res_d = (
-                            deleg_d.estimate(el_meas_d, x0=None, verbose=False, final_diagnostics=False)
-                            if el_meas_d is not None
-                            else None
-                        )
-                        if (
-                            el_res_d is not None
-                            and el_res_d.x.size == el_len_d
-                            and np.all(np.isfinite(el_res_d.x))
-                        ):
-                            x_dec[el_sl_d] = el_res_d.x
-                            dec_updated = True
-                for fk_d, fest_d in self.fluid_estimators.items():
-                    f_sl_d = self.fluid_state_slices.get(fk_d)
-                    f_ms_d = self.fluid_measurement_slices.get(fk_d)
-                    if f_sl_d is None or f_ms_d is None:
-                        continue
-                    f_len_d = int(f_sl_d.stop - f_sl_d.start)
-                    f_rows_d = rows[(rows >= int(f_ms_d.start)) & (rows < int(f_ms_d.stop))]
-                    if f_len_d > 0 and f_rows_d.size == int(f_ms_d.stop - f_ms_d.start):
-                        snap_d = fest_d.snapshot_runtime_state()
-                        try:
-                            f_res_d = fest_d.estimate(_max_iter_cap=60, _skip_terminal_alm=True, _write_back=False)
-                        finally:
-                            fest_d.restore_runtime_state(snap_d)
-                        if (
-                            f_res_d is not None
-                            and f_res_d.x.size == f_len_d
-                            and np.all(np.isfinite(f_res_d.x))
-                        ):
-                            x_dec[f_sl_d] = f_res_d.x
-                            dec_updated = True
-                if dec_updated:
-                    x_dec = self._apply_multi_energy_state_bounds(x_dec)
-                    dec_fl_snaps = {
-                        _fk_ds: _fe_ds.snapshot_runtime_state()
-                        for _fk_ds, _fe_ds in self.fluid_estimators.items()
-                    }
-                    dec_saved_fs = getattr(self, "_last_factor_snapshot", None)
-                    dec_saved_cf = getattr(self, "_last_estimate_cholmod_factor", None)
-                    dec_saved_lf = getattr(self, "_last_estimate_linear_factor", None)
-                    dec_saved_er = getattr(self, "multi_energy_estimate_result", None)
-                    self._in_me_decoupled_escape = True
-                    esc_me = None
-                    try:
-                        esc_me = self._estimate_multi_energy(
-                            measurement_rows=measurement_rows,
-                            x0=x_dec,
-                            verbose=verbose,
-                            final_diagnostics=final_diagnostics,
-                            observability=observability,
-                        )
-                    finally:
-                        self._in_me_decoupled_escape = False
-                    if (
-                        esc_me is not None
-                        and esc_me.converged
-                        and np.isfinite(esc_me.objective)
-                        and esc_me.objective <= objective + max(1.0e-8, 1.0e-6 * (abs(objective) + 1.0))
-                    ):
-                        if not me_pin_cache_is_shared:
-                            _me_pin_s = me_pin_solver_cache.get("solver")
-                            if _me_pin_s is not None and hasattr(_me_pin_s, "_reset_pardiso"):
-                                try:
-                                    _me_pin_s._reset_pardiso()
-                                except Exception:
-                                    pass
-                            me_pin_solver_cache.clear()
-                        return esc_me
-                    # 解耦逃逸被拒或失败时无条件回滚各流体掩码与多能因子缓存
-                    for _fk_ds, _st_ds in dec_fl_snaps.items():
-                        _fe_ds = self.fluid_estimators.get(_fk_ds)
-                        if _fe_ds is not None:
-                            _fe_ds.restore_runtime_state(_st_ds)
-                    self._last_factor_snapshot = dec_saved_fs
-                    self._last_estimate_cholmod_factor = dec_saved_cf
-                    self._last_estimate_linear_factor = dec_saved_lf
-                    self.multi_energy_estimate_result = dec_saved_er
-            except Exception as exc:
-                warn_suppressed_exception("MultiEnergyStateEstimator.decoupled_escape", exc)
-
-        # 若未在最终点求雅可比且需要诊断，则在最终点补求 H 与 gain（无阻尼收敛时直接复用 aat 因子）
-        if not evaluated_at_final_x:
-            if final_diagnostics or H is None:
-                H = self._multi_energy_jacobian_sparse(x)[rows]
-                gain = None
-        _me_fac_exact_full_h = bool(
-            _huber_irls_k is None
-            and last_used_damping == 0.0
-            and evaluated_at_final_x
-            and me_frozen_steps == 0
-            and _me_solve_state["clean_unscaled"]
-            and (not _me_solve_state["causal_truncated"])
-            and H is not None
-        )
-        lin_fac_me = None
-        if _huber_irls_k is not None:
-            gain = None
-            lin_fac_me = None
-            _me_fac_exact_full_h = False
-        if _me_fac_exact_full_h:
-            if use_aat and aat_solver is not None and aat_solver.last_linear_factor is not None:
-                lin_fac_me = aat_solver.last_linear_factor
-            elif (not use_aat) and normal_solver.last_linear_factor is not None:
-                lin_fac_me = normal_solver.last_linear_factor
-        if (_huber_irls_k is None) and final_diagnostics and gain is None and H is not None and lin_fac_me is None:
-            if not (use_aat and aat_solver is not None and _me_fac_exact_full_h and aat_solver.last_cholmod_factor is not None):
-                normal_pattern = _normal_equation_structural_pattern(H)
-                if weighted_residual is not None:
-                    np.multiply(weight, residual, out=weighted_residual)
-                gain, _rhs = build_normal_equations(
-                    H,
-                    residual,
-                    weight,
-                    uniform_weight=uniform_weight,
-                    weights_are_uniform=weights_are_uniform,
-                    weighted_residual=weighted_residual,
-                    normal_pattern=normal_pattern,
-                    assume_normal_pattern_matches=False,
+            # 多能子系统（流体流量平衡 + 电侧纯联络零注入）逐行刚度均衡增广拉格朗日守恒流形投影
+            me_alm_ready = (
+                (not me_bdr_was_inexact)
+                and (not me_curv_stall_exited)
+                and (
+                    converged
+                    or (
+                        (_huber_irls_k is None or me_irls_frozen)
+                        and iteration >= min(8, eff_hyb_max_iter)
+                        and np.isfinite(objective)
+                        and scaled_correction <= 0.25
+                        and np.all(np.isfinite(x))
+                    )
                 )
-        if use_aat and aat_solver is not None:
-            self._last_estimate_aat_runtime = (aat_solver, aat_plan)
-        if use_aat and aat_solver is not None and _me_fac_exact_full_h:
-            _me_cached_fac = aat_solver.last_cholmod_factor
-            if _me_cached_fac is None:
-                _me_cached_fac = aat_solver.last_linear_factor
-            self._last_estimate_cholmod_factor = (obj_id_key(H), _me_cached_fac) if _me_cached_fac is not None else None
-            self._last_factor_snapshot = (
-                make_factor_snapshot(H, aat_solver, _me_cached_fac, is_unscaled_undamped=True)
-                if _me_cached_fac is not None
-                else None
             )
-        else:
-            self._last_estimate_cholmod_factor = None
-            self._last_factor_snapshot = None
+            if me_alm_ready and (me_zi_local.size > 0 or me_elec_zi_local.size > 0 or me_cpl_zi_local.size > 0):
+                f_ref_me = 1.0
+                for fk_a, fest_a in self.fluid_estimators.items():
+                    sl_a = self.fluid_state_slices.get(fk_a)
+                    if sl_a is not None:
+                        _, fl_a, _ = fest_a._flow_state_arrays(x[sl_a], need_derivative=False)
+                        if fl_a.size:
+                            f_ref_me = max(f_ref_me, float(np.percentile(np.abs(fl_a), 80)))
+                alm_zi_parts = []
+                alm_zi_scales = []
+                need_me_alm = False
+                if me_zi_local.size > 0:
+                    fl_zi_err = float(np.max(np.abs(residual[me_zi_local])))
+                    if np.isfinite(fl_zi_err) and fl_zi_err > 1.0e-5 * f_ref_me:
+                        need_me_alm = True
+                    alm_zi_parts.append(me_zi_local)
+                    alm_zi_scales.append(np.full(me_zi_local.size, f_ref_me, dtype=np.float64))
+                if me_elec_zi_local.size > 0:
+                    el_zi_err = float(np.max(np.abs(residual[me_elec_zi_local])))
+                    if np.isfinite(el_zi_err) and el_zi_err > 5.0e-5:
+                        need_me_alm = True
+                    alm_zi_parts.append(me_elec_zi_local)
+                    alm_zi_scales.append(np.ones(me_elec_zi_local.size, dtype=np.float64))
+                if me_cpl_zi_local.size > 0:
+                    cpl_ref_me = self._coupling_row_alm_scales(x, rows[me_cpl_zi_local])
+                    cpl_zi_err = float(np.max(np.abs(residual[me_cpl_zi_local]) / np.maximum(cpl_ref_me, 1.0e-12)))
+                    if np.isfinite(cpl_zi_err) and cpl_zi_err > 1.0e-5:
+                        need_me_alm = True
+                    alm_zi_parts.append(me_cpl_zi_local)
+                    alm_zi_scales.append(cpl_ref_me)
+                alm_zi_rows = np.concatenate(alm_zi_parts) if alm_zi_parts else np.empty(0, dtype=np.int64)
+                alm_zi_ref = np.concatenate(alm_zi_scales) if alm_zi_scales else np.empty(0, dtype=np.float64)
+                best_me_zi = float(np.max(np.abs(residual[alm_zi_rows]) / alm_zi_ref)) if alm_zi_rows.size else 0.0
+                if need_me_alm and alm_zi_rows.size > 0 and np.isfinite(best_me_zi) and _skip_terminal_alm:
+                    need_me_alm = False
+                    me_alm_skipped = True
+                else:
+                    me_alm_skipped = False
+                if need_me_alm and alm_zi_rows.size > 0 and np.isfinite(best_me_zi):
+                    _me_cand_valid, _clip_me_alm, _eval_me_alm, _jac_me_alm = self._build_multi_energy_alm_callbacks(
+                        rows,
+                        v_cols=me_v_cols,
+                        a_cols=me_a_cols,
+                        v_lo=float(self.voltage_floor),
+                        v_hi=me_v_max,
+                        a_lo=float(self.angle_min_rad),
+                        a_hi=float(self.angle_max_rad),
+                        sub_tbal_mask=me_tbal_row_mask,
+                        hyd_col_mask=hyd_c_me,
+                        relative_potential_floor=0.10,
+                    )
+                    x_mp, ze_mp, res_mp, did_mp, final_me_zi = run_equilibrated_alm_manifold_projection(
+                        x,
+                        z_est,
+                        residual,
+                        weight,
+                        alm_zi_rows,
+                        evaluate_fn=_eval_me_alm,
+                        jacobian_fn=_jac_me_alm,
+                        eq_scales=alm_zi_ref,
+                        state_scales=me_state_scales,
+                        clip_bounds_fn=_clip_me_alm,
+                        valid_state_fn=_me_cand_valid,
+                        tol_eq=1.0e-6,
+                        gamma=5.0e3,
+                        max_outer=5,
+                        max_inner=3,
+                    )
+                    if did_mp:
+                        x = x_mp
+                        any_fl_refrozen = False
+                        for fk_rf, fest_rf in self.fluid_estimators.items():
+                            sl_rf = self.fluid_state_slices.get(fk_rf)
+                            if sl_rf is not None and fest_rf._mixed_active():
+                                if fest_rf._freeze_pipe_law_restore_mask(x[sl_rf], preserve_existing=False):
+                                    any_fl_refrozen = True
+                        if any_fl_refrozen:
+                            ze_mp, res_mp = _eval_me_alm(x)
+                        z_est[:] = ze_mp
+                        residual[:] = res_mp
+                        objective = self._weighted_objective(weight, residual)
+                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                        evaluated_at_final_x = False
+                        last_used_damping = max(last_used_damping, 1e-6)
+                        if (
+                            not converged
+                            and not me_bdr_was_inexact
+                            and not me_curv_stall_exited
+                            and _max_iter_cap is None
+                            and iteration >= 8
+                            and scaled_correction <= max(10.0 * self.tol, 1.0e-4)
+                            and max_correction <= max(100.0 * self.tol, 1.0e-2)
+                            and final_me_zi <= 1.0e-4
+                        ):
+                            converged = True
 
-        if not me_pin_cache_is_shared:
-            _me_pin_s = me_pin_solver_cache.get("solver")
-            if _me_pin_s is not None and hasattr(_me_pin_s, "_reset_pardiso"):
+            # 跨能域平启动未收敛兜底：分域解耦热重锚（Block-Decoupled Domain Warm Re-Anchor）
+            # 当电-流体共享全局步长与全局阻尼导致某域早期大步长将另一域扭入高残差局部极小或阻尼慢爬通道时，
+            # 先分别独立求解电域与未删测流体域投影至各自物理吸引域，再执行 1 次全耦合联合精算并严格按目标单调验收。
+            # 对已收敛算例零触发、零开销。
+            if (
+                (not converged)
+                and (not getattr(self, "_in_me_decoupled_escape", False))
+                and (not self._fluid_only)
+                and bool(self.fluid_estimators)
+                and (not me_bdr_was_inexact)
+                and (not me_curv_stall_exited)
+                and (_max_iter_cap is None)
+                and (_huber_irls_k is None)
+                and (not _allow_bdr_inexact_stop)
+                and (not _allow_curvature_stall_handoff)
+                and (not _skip_terminal_alm)
+                and np.isfinite(objective)
+            ):
                 try:
-                    _me_pin_s._reset_pardiso()
-                except Exception:
-                    pass
-            me_pin_solver_cache.clear()
+                    x_dec = x.copy()
+                    dec_updated = False
+                    el_sl_d = self.electric_state_slice
+                    el_len_d = int(el_sl_d.stop - el_sl_d.start)
+                    deleg_d = self._delegate()
+                    n_el_meas_d = len(self.active_measurements)
+                    if deleg_d is not None and el_len_d > 0 and n_el_meas_d > 0:
+                        el_rows_d = rows[rows < n_el_meas_d]
+                        if el_rows_d.size > 0:
+                            el_meas_d = None
+                            if el_rows_d.size == n_el_meas_d and np.array_equal(el_rows_d, np.arange(n_el_meas_d, dtype=np.intp)):
+                                el_meas_d = self.active_measurements
+                            else:
+                                # 必须从电侧自有 active_measurements.table 切片（保留完整 device_pos 与标幺口径），
+                                # 严禁从缺少 device_pos 的多能合并表切片，避免触发 AC SE 未处理行跳过警告
+                                src_el_tbl = getattr(self.active_measurements, "table", None)
+                                if src_el_tbl is not None and int(src_el_tbl.idx.size) == n_el_meas_d:
+                                    el_tbl_d = measurement_table_take(src_el_tbl, el_rows_d)
+                                    el_meas_d = TableBackedMeasurementList(
+                                        el_tbl_d,
+                                        normalized=bool(getattr(self.active_measurements, "normalized", True)),
+                                    )
+                            el_w_d = np.asarray(self._multi_energy_weight[el_rows_d], dtype=np.float64)
+                            el_z_d = np.asarray(self._multi_energy_z[el_rows_d], dtype=np.float64)
+                            el_snap_d = snapshot_electric_bdr_runtime(deleg_d)
+                            el_saved_res_d = getattr(deleg_d, "estimate_result", None)
+                            try:
+                                el_res_d = (
+                                    deleg_d.estimate(
+                                        el_meas_d,
+                                        x0=None,
+                                        verbose=False,
+                                        final_diagnostics=False,
+                                        _weight_override=el_w_d,
+                                        _value_override=el_z_d,
+                                    )
+                                    if el_meas_d is not None
+                                    else None
+                                )
+                            finally:
+                                restore_electric_bdr_runtime(deleg_d, el_snap_d)
+                                if hasattr(deleg_d, "estimate_result"):
+                                    deleg_d.estimate_result = el_saved_res_d
+                            if (
+                                el_res_d is not None
+                                and el_res_d.x.size == el_len_d
+                                and np.all(np.isfinite(el_res_d.x))
+                            ):
+                                x_dec[el_sl_d] = el_res_d.x
+                                dec_updated = True
+                    for fk_d, fest_d in self.fluid_estimators.items():
+                        f_sl_d = self.fluid_state_slices.get(fk_d)
+                        f_ms_d = self.fluid_measurement_slices.get(fk_d)
+                        if f_sl_d is None or f_ms_d is None:
+                            continue
+                        f_len_d = int(f_sl_d.stop - f_sl_d.start)
+                        f_start_d, f_stop_d = int(f_ms_d.start), int(f_ms_d.stop)
+                        f_cnt_d = f_stop_d - f_start_d
+                        f_rows_d = rows[(rows >= f_start_d) & (rows < f_stop_d)]
+                        if f_len_d > 0 and f_cnt_d > 0 and f_rows_d.size > 0:
+                            f_w_ov = np.zeros(f_cnt_d, dtype=np.float64)
+                            f_loc_d = (f_rows_d - f_start_d).astype(np.intp, copy=False)
+                            f_w_ov[f_loc_d] = np.asarray(self._multi_energy_weight[f_rows_d], dtype=np.float64)
+                            f_tbl_d = getattr(getattr(fest_d, "active_measurements", None), "table", None)
+                            f_z_saved = None
+                            if f_tbl_d is not None and int(f_tbl_d.value.size) == f_cnt_d:
+                                f_z_me = np.asarray(self._multi_energy_z[f_start_d:f_stop_d], dtype=np.float64)
+                                if not np.array_equal(f_tbl_d.value, f_z_me):
+                                    f_z_saved = f_tbl_d.value.copy()
+                                    f_tbl_d.value[:] = f_z_me
+                            snap_d = fest_d.snapshot_runtime_state()
+                            try:
+                                f_res_d = fest_d.estimate(
+                                    _weight_override=f_w_ov,
+                                    _max_iter_cap=60,
+                                    _skip_terminal_alm=True,
+                                    _write_back=False,
+                                )
+                            finally:
+                                if f_z_saved is not None and f_tbl_d is not None:
+                                    f_tbl_d.value[:] = f_z_saved
+                                fest_d.restore_runtime_state(snap_d)
+                            if (
+                                f_res_d is not None
+                                and f_res_d.x.size == f_len_d
+                                and np.all(np.isfinite(f_res_d.x))
+                            ):
+                                x_dec[f_sl_d] = f_res_d.x
+                                dec_updated = True
+                    if dec_updated:
+                        x_dec = self._apply_multi_energy_state_bounds(x_dec)
+                        dec_fl_snaps = {
+                            _fk_ds: _fe_ds.snapshot_runtime_state()
+                            for _fk_ds, _fe_ds in self.fluid_estimators.items()
+                        }
+                        dec_saved_fs = getattr(self, "_last_factor_snapshot", None)
+                        dec_saved_cf = getattr(self, "_last_estimate_cholmod_factor", None)
+                        dec_saved_lf = getattr(self, "_last_estimate_linear_factor", None)
+                        dec_saved_er = getattr(self, "multi_energy_estimate_result", None)
+                        self._in_me_decoupled_escape = True
+                        esc_me = None
+                        try:
+                            esc_me = self._estimate_multi_energy(
+                                measurement_rows=measurement_rows,
+                                x0=x_dec,
+                                verbose=verbose,
+                                final_diagnostics=final_diagnostics,
+                                observability=observability,
+                            )
+                        finally:
+                            self._in_me_decoupled_escape = False
+                        if (
+                            esc_me is not None
+                            and esc_me.converged
+                            and np.isfinite(esc_me.objective)
+                            and esc_me.objective <= objective + max(1.0e-8, 1.0e-6 * (abs(objective) + 1.0))
+                        ):
+                            if not me_pin_cache_is_shared:
+                                _me_pin_s = me_pin_solver_cache.get("solver")
+                                if _me_pin_s is not None and hasattr(_me_pin_s, "_reset_pardiso"):
+                                    try:
+                                        _me_pin_s._reset_pardiso()
+                                    except Exception:
+                                        pass
+                                me_pin_solver_cache.clear()
+                            return esc_me
+                        # 解耦逃逸被拒或失败时无条件回滚各流体掩码与多能因子缓存
+                        for _fk_ds, _st_ds in dec_fl_snaps.items():
+                            _fe_ds = self.fluid_estimators.get(_fk_ds)
+                            if _fe_ds is not None:
+                                _fe_ds.restore_runtime_state(_st_ds)
+                        self._last_factor_snapshot = dec_saved_fs
+                        self._last_estimate_cholmod_factor = dec_saved_cf
+                        self._last_estimate_linear_factor = dec_saved_lf
+                        self.multi_energy_estimate_result = dec_saved_er
+                except Exception as exc:
+                    warn_suppressed_exception("MultiEnergyStateEstimator.decoupled_escape", exc)
 
-        me_res_table = measurement_table_take(self._multi_energy_measurement_table, rows)
-        # 同步 BDR 期间可能生效的局部覆写权重与量测值，确保 result.measurement_table.value - z_est == residual
-        # 若求解期启用了电侧条件数封顶，则使 gain/因子与 me_res_table.weight 严格保持同口径
-        eff_res_weight = (
-            np.asarray(target_me_weight, dtype=np.float64).copy()
-            if (locals().get("me_el_zi_capped", False) and _huber_irls_k is None)
-            else np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
-        )
-        me_res_table.weight = eff_res_weight
-        me_res_table.value = np.asarray(self._multi_energy_z[rows], dtype=np.float64).copy()
-        result = EstimateResult(
-            converged=bool(converged and observability.observable),
-            iterations=int(iteration),
-            objective=float(objective),
-            max_correction=float(max_correction),
-            residual_inf=float(residual_inf),
-            x=x,
-            z_est=z_est.copy(),
-            residual=residual.copy(),
-            H=H,
-            gain=gain,
-            measurements=[],
-            observability=observability,
-            measurement_table=me_res_table,
-        )
-        result._is_multi_energy = True
-        if locals().get("me_alm_skipped", False):
-            result._alm_skipped = True
-        if me_bdr_was_inexact or (
-            _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap)))
-        ):
-            result._iter_capped = True
-        if me_obj_window and np.isfinite(objective):
-            ref_tail_obj = float(me_obj_window[-8] if len(me_obj_window) >= 8 else me_obj_window[0])
-            if np.isfinite(ref_tail_obj) and ref_tail_obj > float(objective):
-                result._last_window_rel_drop = (ref_tail_obj - float(objective)) / max(abs(ref_tail_obj), 1.0)
+            # 若未在最终点求雅可比且需要诊断，则在最终点补求 H 与 gain（无阻尼收敛时直接复用 aat 因子）
+            if not evaluated_at_final_x:
+                if final_diagnostics or H is None:
+                    H = self._multi_energy_jacobian_sparse(x)[rows]
+                    gain = None
+            _me_fac_exact_full_h = bool(
+                _huber_irls_k is None
+                and last_used_damping == 0.0
+                and evaluated_at_final_x
+                and me_frozen_steps == 0
+                and _me_solve_state["clean_unscaled"]
+                and (not _me_solve_state["causal_truncated"])
+                and H is not None
+            )
+            lin_fac_me = None
+            if _huber_irls_k is not None:
+                gain = None
+                lin_fac_me = None
+                _me_fac_exact_full_h = False
+            if _me_fac_exact_full_h:
+                if use_aat and aat_solver is not None and aat_solver.last_linear_factor is not None:
+                    lin_fac_me = aat_solver.last_linear_factor
+                elif (not use_aat) and normal_solver.last_linear_factor is not None:
+                    lin_fac_me = normal_solver.last_linear_factor
+            if (_huber_irls_k is None) and final_diagnostics and gain is None and H is not None and lin_fac_me is None:
+                if not (use_aat and aat_solver is not None and _me_fac_exact_full_h and aat_solver.last_cholmod_factor is not None):
+                    normal_pattern = _normal_equation_structural_pattern(H)
+                    if weighted_residual is not None:
+                        np.multiply(weight, residual, out=weighted_residual)
+                    gain, _rhs = build_normal_equations(
+                        H,
+                        residual,
+                        weight,
+                        uniform_weight=uniform_weight,
+                        weights_are_uniform=weights_are_uniform,
+                        weighted_residual=weighted_residual,
+                        normal_pattern=normal_pattern,
+                        assume_normal_pattern_matches=False,
+                    )
+            if use_aat and aat_solver is not None:
+                self._last_estimate_aat_runtime = (aat_solver, aat_plan)
+            if use_aat and aat_solver is not None and _me_fac_exact_full_h:
+                _me_cached_fac = aat_solver.last_cholmod_factor
+                if _me_cached_fac is None:
+                    _me_cached_fac = aat_solver.last_linear_factor
+                self._last_estimate_cholmod_factor = (obj_id_key(H), _me_cached_fac) if _me_cached_fac is not None else None
+                self._last_factor_snapshot = (
+                    make_factor_snapshot(H, aat_solver, _me_cached_fac, is_unscaled_undamped=True)
+                    if _me_cached_fac is not None
+                    else None
+                )
+            else:
+                self._last_estimate_cholmod_factor = None
+                self._last_factor_snapshot = None
+
+            if not me_pin_cache_is_shared:
+                _me_pin_s = me_pin_solver_cache.get("solver")
+                if _me_pin_s is not None and hasattr(_me_pin_s, "_reset_pardiso"):
+                    try:
+                        _me_pin_s._reset_pardiso()
+                    except Exception:
+                        pass
+                me_pin_solver_cache.clear()
+
+            me_res_table = measurement_table_take(self._multi_energy_measurement_table, rows)
+            # 同步 BDR 期间可能生效的局部覆写权重与量测值，确保 result.measurement_table.value - z_est == residual
+            # 若求解期启用了电侧条件数封顶，则使 gain/因子与 me_res_table.weight 严格保持同口径
+            eff_res_weight = (
+                np.asarray(target_me_weight, dtype=np.float64).copy()
+                if (locals().get("me_el_zi_capped", False) and _huber_irls_k is None)
+                else np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
+            )
+            me_res_table.weight = eff_res_weight
+            me_res_table.value = np.asarray(self._multi_energy_z[rows], dtype=np.float64).copy()
+            result = EstimateResult(
+                converged=bool(converged and observability.observable),
+                iterations=int(iteration),
+                objective=float(objective),
+                max_correction=float(max_correction),
+                residual_inf=float(residual_inf),
+                x=x,
+                z_est=z_est.copy(),
+                residual=residual.copy(),
+                H=H,
+                gain=gain,
+                measurements=[],
+                observability=observability,
+                measurement_table=me_res_table,
+            )
+            result._is_multi_energy = True
+            if locals().get("me_alm_skipped", False):
+                result._alm_skipped = True
+            if me_bdr_was_inexact or (
+                _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap)))
+            ):
+                result._iter_capped = True
+            if me_obj_window and np.isfinite(objective):
+                ref_tail_obj = float(me_obj_window[-8] if len(me_obj_window) >= 8 else me_obj_window[0])
+                if np.isfinite(ref_tail_obj) and ref_tail_obj > float(objective):
+                    result._last_window_rel_drop = (ref_tail_obj - float(objective)) / max(abs(ref_tail_obj), 1.0)
+                else:
+                    result._last_window_rel_drop = 0.0
             else:
                 result._last_window_rel_drop = 0.0
-        else:
-            result._last_window_rel_drop = 0.0
-        self._last_estimate_linear_factor = (obj_id_key(result), lin_fac_me) if lin_fac_me is not None else None
-        result.multi_energy_rows = rows.copy()
-        result._final_lm_damping = float(force_lm_damping)
-        result._state_base_scales = me_state_scales
-        self.multi_energy_estimate_result = result
-        _bdr_acc = getattr(self, "_bdr_iter_accum", None)
-        if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
-            _bdr_acc[0] += int(iteration)
-            _bdr_acc[1] += 1
-        return result
+            self._last_estimate_linear_factor = (obj_id_key(result), lin_fac_me) if lin_fac_me is not None else None
+            result.multi_energy_rows = rows.copy()
+            result._final_lm_damping = float(force_lm_damping)
+            result._state_base_scales = me_state_scales
+            self.multi_energy_estimate_result = result
+            _bdr_acc = getattr(self, "_bdr_iter_accum", None)
+            if isinstance(_bdr_acc, list) and len(_bdr_acc) == 2:
+                _bdr_acc[0] += int(iteration)
+                _bdr_acc[1] += 1
+            return result
+
+        except BaseException:
+            for fk_e, snap_e in _saved_fl_snaps.items():
+                fest_e = self.fluid_estimators.get(fk_e)
+                if fest_e is not None and hasattr(fest_e, "restore_runtime_state"):
+                    fest_e.restore_runtime_state(snap_e)
+            raise
 
     def _coupling_row_alm_scales(self, x: np.ndarray, global_rows: np.ndarray) -> np.ndarray:
         """为跨能域 ENERGY_BALANCE 耦合行计算与物理能量/流量量纲对齐的 ALM 等式尺度。"""
@@ -6111,7 +6262,6 @@ class MultiEnergyEstimatorMixin:
             return H_m
 
         return _valid_fn, _clip_fn, _eval_fn, _jac_fn
-
     def _apply_multi_energy_terminal_projection(
         self,
         res: EstimateResult,
@@ -6120,671 +6270,700 @@ class MultiEnergyEstimatorMixin:
         allow_robust_kkt_cert: bool = False,
     ) -> EstimateResult:
         """独立作用于多能已收敛解的守恒流形投影算子（同时闭合各流体流量平衡与电侧零注入，保持 converged 不丢失）。"""
-        n_me_st = int(self.multi_energy_state_count)
-        if res is None or res.x is None or res.x.size != n_me_st or not np.all(np.isfinite(res.x)):
-            return res
-        rows_arr = np.asarray(rows, dtype=np.int64)
-        w_cur = np.asarray(self._multi_energy_weight[rows_arr], dtype=np.float64)
-        tbl_slice = measurement_table_take(self._multi_energy_measurement_table, rows_arr)
-        mt_s = np.asarray(tbl_slice.meas_type_code, dtype=np.int16)
-        dt_s = np.asarray(tbl_slice.device_type_code, dtype=np.int16)
-        val_s = np.asarray(tbl_slice.valid, dtype=bool)
-        fl_zi = np.flatnonzero((mt_s == MEAS_TYPE_FLOW_BALANCE) & val_s & (w_cur > 100.0))
-        el_zi = np.flatnonzero(
-            val_s
-            & (
-                (
-                    np.isin(dt_s, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
-                    & (w_cur >= 1.0e4)
+        _saved_it_w = {
+            fk_w: getattr(fest_w, "_cur_solve_iter", 99)
+            for fk_w, fest_w in getattr(self, "fluid_estimators", {}).items()
+        }
+        _saved_snaps_w = {
+            fk_w: fest_w.snapshot_runtime_state()
+            for fk_w, fest_w in getattr(self, "fluid_estimators", {}).items()
+            if hasattr(fest_w, "snapshot_runtime_state")
+        }
+        try:
+            n_me_st = int(self.multi_energy_state_count)
+            if res is None or res.x is None or res.x.size != n_me_st or not np.all(np.isfinite(res.x)):
+                return res
+            rows_arr = np.asarray(rows, dtype=np.int64)
+            w_cur = np.asarray(self._multi_energy_weight[rows_arr], dtype=np.float64)
+            tbl_slice = measurement_table_take(self._multi_energy_measurement_table, rows_arr)
+            mt_s = np.asarray(tbl_slice.meas_type_code, dtype=np.int16)
+            dt_s = np.asarray(tbl_slice.device_type_code, dtype=np.int16)
+            val_s = np.asarray(tbl_slice.valid, dtype=bool)
+            fl_zi = np.flatnonzero((mt_s == MEAS_TYPE_FLOW_BALANCE) & val_s & (w_cur > 100.0))
+            el_zi = np.flatnonzero(
+                val_s
+                & (
+                    (
+                        np.isin(dt_s, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
+                        & (w_cur >= 1.0e4)
+                    )
+                    | (
+                        np.isin(dt_s, (DEVICE_TYPE_DCACConverter, DEVICE_TYPE_DCDCConverter))
+                        & (mt_s == MEAS_TYPE_P_LOSS_BALANCE)
+                        & (w_cur > 100.0)
+                    )
                 )
-                | (
-                    np.isin(dt_s, (DEVICE_TYPE_DCACConverter, DEVICE_TYPE_DCDCConverter))
-                    & (mt_s == MEAS_TYPE_P_LOSS_BALANCE)
+            )
+            cpl_sl_p = getattr(self, "multi_energy_coupling_measurement_slice", slice(0, 0))
+            cpl_zi = (
+                np.flatnonzero(
+                    val_s
+                    & (rows_arr >= int(cpl_sl_p.start))
+                    & (rows_arr < int(cpl_sl_p.stop))
                     & (w_cur > 100.0)
                 )
+                if int(cpl_sl_p.stop) > int(cpl_sl_p.start)
+                else np.empty(0, dtype=np.int64)
             )
-        )
-        cpl_sl_p = getattr(self, "multi_energy_coupling_measurement_slice", slice(0, 0))
-        cpl_zi = (
-            np.flatnonzero(
-                val_s
-                & (rows_arr >= int(cpl_sl_p.start))
-                & (rows_arr < int(cpl_sl_p.stop))
-                & (w_cur > 100.0)
+            if fl_zi.size == 0 and el_zi.size == 0 and cpl_zi.size == 0:
+                res._alm_skipped = False
+                return res
+
+            row_f_scale = np.ones(rows_arr.size, dtype=np.float64)
+            any_mixed_frozen = False
+            saved_fluid_iters = {
+                fk_p: getattr(fest_p, "_cur_solve_iter", 99)
+                for fk_p, fest_p in self.fluid_estimators.items()
+            }
+            saved_fluid_snaps = {
+                fk_p: fest_p.snapshot_runtime_state()
+                for fk_p, fest_p in self.fluid_estimators.items()
+                if fest_p._mixed_active()
+            }
+            for fk_p, fest_p in self.fluid_estimators.items():
+                fest_p._cur_solve_iter = 99
+                sl_p = self.fluid_state_slices.get(fk_p)
+                ms_p = self.fluid_measurement_slices.get(fk_p)
+                if sl_p is not None and fest_p._mixed_active():
+                    fest_p._freeze_pipe_law_restore_mask(res.x[sl_p])
+                    any_mixed_frozen = True
+                if sl_p is not None and ms_p is not None:
+                    _, fl_v, _ = fest_p._flow_state_arrays(res.x[sl_p], need_derivative=False)
+                    f_dom = min(max(float(np.median(np.abs(fl_v))) if fl_v.size else 1.0, 1.0e-2), 10.0)
+                    dom_m = (rows_arr >= ms_p.start) & (rows_arr < ms_p.stop)
+                    row_f_scale[dom_m] = f_dom
+            parts, scales = [], []
+            if fl_zi.size > 0:
+                parts.append(fl_zi)
+                scales.append(row_f_scale[fl_zi])
+            if el_zi.size > 0:
+                parts.append(el_zi)
+                scales.append(np.ones(el_zi.size, dtype=np.float64))
+            if cpl_zi.size > 0:
+                parts.append(cpl_zi)
+                scales.append(self._coupling_row_alm_scales(res.x, rows_arr[cpl_zi]))
+            eq_rows = np.concatenate(parts)
+            eq_sc = np.concatenate(scales)
+
+            me_scales = getattr(res, "_state_base_scales", None)
+            if me_scales is None or np.asarray(me_scales).size != n_me_st:
+                me_scales = np.ones(n_me_st, dtype=np.float64)
+                for fk_s, fest_s in self.fluid_estimators.items():
+                    sl_s = self.fluid_state_slices.get(fk_s)
+                    if sl_s is not None:
+                        me_scales[sl_s] = fest_s.state_base_scales()
+
+            me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", ()), dtype=np.int64)
+            me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", ()), dtype=np.int64)
+            v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+            a_lo, a_hi = float(self.angle_min_rad), float(self.angle_max_rad)
+
+            # 冻结混合列式恢复掩码后必须按同一冻结模型重算基线 ze0，严禁复用旧掩码缓存导致 ALM 线搜索失配
+            ze0 = (
+                self._evaluate_multi_energy(res.x)[rows_arr]
+                if (any_mixed_frozen or res.z_est is None or res.z_est.size != rows_arr.size)
+                else res.z_est
             )
-            if int(cpl_sl_p.stop) > int(cpl_sl_p.start)
-            else np.empty(0, dtype=np.int64)
-        )
-        if fl_zi.size == 0 and el_zi.size == 0 and cpl_zi.size == 0:
-            res._alm_skipped = False
-            return res
+            r0 = np.empty(rows_arr.size, dtype=np.float64)
+            self._multi_energy_measurement_residual(ze0, measurement_rows=rows_arr, out=r0)
 
-        row_f_scale = np.ones(rows_arr.size, dtype=np.float64)
-        any_mixed_frozen = False
-        saved_fluid_iters = {
-            fk_p: getattr(fest_p, "_cur_solve_iter", 99)
-            for fk_p, fest_p in self.fluid_estimators.items()
-        }
-        saved_fluid_snaps = {
-            fk_p: fest_p.snapshot_runtime_state()
-            for fk_p, fest_p in self.fluid_estimators.items()
-            if fest_p._mixed_active()
-        }
-        for fk_p, fest_p in self.fluid_estimators.items():
-            fest_p._cur_solve_iter = 99
-            sl_p = self.fluid_state_slices.get(fk_p)
-            ms_p = self.fluid_measurement_slices.get(fk_p)
-            if sl_p is not None and fest_p._mixed_active():
-                fest_p._freeze_pipe_law_restore_mask(res.x[sl_p])
-                any_mixed_frozen = True
-            if sl_p is not None and ms_p is not None:
-                _, fl_v, _ = fest_p._flow_state_arrays(res.x[sl_p], need_derivative=False)
-                f_dom = min(max(float(np.median(np.abs(fl_v))) if fl_v.size else 1.0, 1.0e-2), 10.0)
-                dom_m = (rows_arr >= ms_p.start) & (rows_arr < ms_p.stop)
-                row_f_scale[dom_m] = f_dom
-        parts, scales = [], []
-        if fl_zi.size > 0:
-            parts.append(fl_zi)
-            scales.append(row_f_scale[fl_zi])
-        if el_zi.size > 0:
-            parts.append(el_zi)
-            scales.append(np.ones(el_zi.size, dtype=np.float64))
-        if cpl_zi.size > 0:
-            parts.append(cpl_zi)
-            scales.append(self._coupling_row_alm_scales(res.x, rows_arr[cpl_zi]))
-        eq_rows = np.concatenate(parts)
-        eq_sc = np.concatenate(scales)
-
-        me_scales = getattr(res, "_state_base_scales", None)
-        if me_scales is None or np.asarray(me_scales).size != n_me_st:
-            me_scales = np.ones(n_me_st, dtype=np.float64)
-            for fk_s, fest_s in self.fluid_estimators.items():
-                sl_s = self.fluid_state_slices.get(fk_s)
-                if sl_s is not None:
-                    me_scales[sl_s] = fest_s.state_base_scales()
-
-        me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", ()), dtype=np.int64)
-        me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", ()), dtype=np.int64)
-        v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
-        a_lo, a_hi = float(self.angle_min_rad), float(self.angle_max_rad)
-
-        # 冻结混合列式恢复掩码后必须按同一冻结模型重算基线 ze0，严禁复用旧掩码缓存导致 ALM 线搜索失配
-        ze0 = (
-            self._evaluate_multi_energy(res.x)[rows_arr]
-            if (any_mixed_frozen or res.z_est is None or res.z_est.size != rows_arr.size)
-            else res.z_est
-        )
-        r0 = np.empty(rows_arr.size, dtype=np.float64)
-        self._multi_energy_measurement_residual(ze0, measurement_rows=rows_arr, out=r0)
-
-        tbal_g_p = getattr(self, "_multi_energy_tbal_global_mask", None)
-        hyd_c_p = getattr(self, "_multi_energy_fluid_hyd_col_mask", None)
-        sub_tbal_p = (
-            tbal_g_p[rows_arr]
-            if (
-                tbal_g_p is not None
-                and hyd_c_p is not None
-                and tbal_g_p.size == self.multi_energy_measurement_count
-                and hyd_c_p.size == n_me_st
-                and bool(np.any(tbal_g_p[rows_arr]))
-                and bool(np.any(hyd_c_p))
-            )
-            else None
-        )
-        _valid_fn, _clip_fn, _eval_fn, _jac_term_p = self._build_multi_energy_alm_callbacks(
-            rows_arr,
-            v_cols=me_v_cols,
-            a_cols=me_a_cols,
-            v_lo=v_lo,
-            v_hi=v_hi,
-            a_lo=a_lo,
-            a_hi=a_hi,
-            sub_tbal_mask=sub_tbal_p,
-            hyd_col_mask=hyd_c_p,
-            relative_potential_floor=0.0,
-        )
-
-        init_eq_err = float(np.max(np.abs(r0[eq_rows]) / np.maximum(eq_sc, 1.0e-12))) if eq_rows.size > 0 else 0.0
-        if np.isfinite(init_eq_err) and init_eq_err <= 1.0e-6:
-            x_p, ze_p, r_p, did_p, final_me_zi = res.x, ze0, r0, False, init_eq_err
-        else:
-            x_p, ze_p, r_p, did_p, final_me_zi = run_equilibrated_alm_manifold_projection(
-                res.x,
-                ze0,
-                r0,
-                w_cur,
-                eq_rows,
-                evaluate_fn=_eval_fn,
-                jacobian_fn=_jac_term_p,
-                eq_scales=eq_sc,
-                state_scales=me_scales,
-                clip_bounds_fn=_clip_fn,
-                valid_state_fn=_valid_fn,
-                tol_eq=1.0e-6,
-                gamma=5.0e3,
-                max_outer=6,
-                max_inner=4,
-            )
-        # 跨能域耦合感知块可分流形投影（Coupling-Aware Block-Separable Manifold Projection）：
-        # 1) 电侧子块投影显式纳入所有触碰电侧状态列的跨能域耦合方程（如电制气/燃气轮机/电锅炉），在保持跨能域能量转换守恒的切空间上闭合 AC/DC 紧零注入；
-        # 2) 各子块采用局部影响域单调接受准则（仅校验因当前切片更新而实际发生残差变化的等式约束不恶化），杜绝异能域既有卡墙残差连坐否决本域精确闭合。
-        cur_x_blk = x_p if did_p else res.x
-        cur_ze_blk = ze_p if did_p else ze0
-        cur_r_blk = r_p if did_p else r0
-        if el_zi.size > 0 and fl_zi.size > 0 and self.electric_state_slice.stop > self.electric_state_slice.start:
-            el_err_cur = float(np.max(np.abs(cur_r_blk[el_zi])))
-            if np.isfinite(el_err_cur) and el_err_cur > 1.0e-5:
-                el_sl_p = self.electric_state_slice
-                el_m_stop = int(self.electric_measurement_slice.stop)
-                el_mask_p = rows_arr < el_m_stop
-                H_el_chk = _jac_term_p(cur_x_blk)
-                if getattr(H_el_chk, "format", None) != "csr":
-                    H_el_chk = H_el_chk.tocsr()
-                if H_el_chk.nnz > 0 and int(H_el_chk.shape[0]) == rows_arr.size:
-                    r_id_e = np.repeat(np.arange(int(H_el_chk.shape[0]), dtype=np.intp), np.diff(H_el_chk.indptr))
-                    m_el_nz = (H_el_chk.indices >= int(el_sl_p.start)) & (H_el_chk.indices < int(el_sl_p.stop)) & (np.abs(H_el_chk.data) > 0.0)
-                    if np.any(m_el_nz):
-                        el_mask_p[r_id_e[m_el_nz]] = True
-                el_mask_p[el_zi] = True
-                el_loc_rows = np.flatnonzero(el_mask_p)
-                el_zi_loc = np.searchsorted(el_loc_rows, el_zi)
-                el_g_rows = rows_arr[el_loc_rows]
-                x_el_buf = cur_x_blk.copy()
-                v_loc_cols = me_v_cols[(me_v_cols >= el_sl_p.start) & (me_v_cols < el_sl_p.stop)] - el_sl_p.start
-                a_loc_cols = me_a_cols[(me_a_cols >= el_sl_p.start) & (me_a_cols < el_sl_p.stop)] - el_sl_p.start
-
-                el_s1_wrap = (a_lo <= -np.pi + 1.0e-9) and (a_hi >= np.pi - 1.0e-9)
-
-                def _clip_el_sub(_xb_e: np.ndarray, raw_e: np.ndarray) -> np.ndarray:
-                    out_e = raw_e.copy()
-                    if v_loc_cols.size:
-                        out_e[v_loc_cols] = np.clip(out_e[v_loc_cols], v_lo, v_hi)
-                    if a_loc_cols.size:
-                        if el_s1_wrap:
-                            av_e = out_e[a_loc_cols]
-                            over_e = np.isfinite(av_e) & ((av_e < -1.25 * np.pi) | (av_e > 1.25 * np.pi))
-                            if np.any(over_e):
-                                av_e = av_e.copy()
-                                av_e[over_e] = np.remainder(av_e[over_e] + np.pi, 2.0 * np.pi) - np.pi
-                                out_e[a_loc_cols] = av_e
-                        else:
-                            out_e[a_loc_cols] = np.clip(out_e[a_loc_cols], a_lo, a_hi)
-                    return out_e
-
-                def _valid_el_sub(cand_e: np.ndarray) -> bool:
-                    if not np.all(np.isfinite(cand_e)):
-                        return False
-                    if v_loc_cols.size and (float(np.min(cand_e[v_loc_cols])) < v_lo or float(np.max(cand_e[v_loc_cols])) > v_hi):
-                        return False
-                    if a_loc_cols.size and (not el_s1_wrap) and (float(np.min(cand_e[a_loc_cols])) < a_lo or float(np.max(cand_e[a_loc_cols])) > a_hi):
-                        return False
-                    return True
-
-                def _eval_el_sub(cand_e: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                    x_el_buf[el_sl_p] = cand_e
-                    ze_e = self._evaluate_multi_energy(x_el_buf)[el_g_rows]
-                    r_e = np.empty(el_g_rows.size, dtype=np.float64)
-                    self._multi_energy_measurement_residual(ze_e, measurement_rows=el_g_rows, out=r_e)
-                    return ze_e, r_e
-
-                def _jac_el_sub(cand_e: np.ndarray):
-                    x_el_buf[el_sl_p] = cand_e
-                    H_e = self._multi_energy_jacobian_sparse(x_el_buf)[el_g_rows]
-                    H_e_csr = H_e if getattr(H_e, "format", None) == "csr" else H_e.tocsr()
-                    return H_e_csr[:, el_sl_p].tocsr()
-
-                x_el_sub, _, _, did_el_p, fin_el_zi = run_equilibrated_alm_manifold_projection(
-                    cur_x_blk[el_sl_p],
-                    cur_ze_blk[el_loc_rows],
-                    cur_r_blk[el_loc_rows],
-                    w_cur[el_loc_rows],
-                    el_zi_loc,
-                    evaluate_fn=_eval_el_sub,
-                    jacobian_fn=_jac_el_sub,
-                    eq_scales=np.ones(el_zi.size, dtype=np.float64),
-                    state_scales=me_scales[el_sl_p],
-                    clip_bounds_fn=_clip_el_sub,
-                    valid_state_fn=_valid_el_sub,
-                    tol_eq=1.0e-6,
-                    gamma=5.0e3,
-                    max_outer=6,
-                    max_inner=4,
+            tbal_g_p = getattr(self, "_multi_energy_tbal_global_mask", None)
+            hyd_c_p = getattr(self, "_multi_energy_fluid_hyd_col_mask", None)
+            sub_tbal_p = (
+                tbal_g_p[rows_arr]
+                if (
+                    tbal_g_p is not None
+                    and hyd_c_p is not None
+                    and tbal_g_p.size == self.multi_energy_measurement_count
+                    and hyd_c_p.size == n_me_st
+                    and bool(np.any(tbal_g_p[rows_arr]))
+                    and bool(np.any(hyd_c_p))
                 )
-                if did_el_p and fin_el_zi < el_err_cur * 0.90:
-                    x_el_p = cur_x_blk.copy()
-                    x_el_p[el_sl_p] = x_el_sub
-                    ze_el_p, r_el_p = _eval_fn(x_el_p)
-                    fl_sc_chk = np.maximum(row_f_scale[fl_zi], 1.0e-12)
-                    fl_before_v = np.abs(cur_r_blk[fl_zi]) / fl_sc_chk
-                    fl_after_v = np.abs(r_el_p[fl_zi]) / fl_sc_chk
-                    changed_fl = np.abs(fl_after_v - fl_before_v) > 1.0e-9
-                    fl_ok = True
-                    if np.any(changed_fl):
-                        fl_ok = bool(
-                            np.all(np.isfinite(fl_after_v[changed_fl]))
-                            and float(np.max(fl_after_v[changed_fl])) <= max(float(np.max(fl_before_v[changed_fl])) * 1.05 + 1.0e-5, 1.0e-4)
-                        )
-                    if fl_ok and cpl_zi.size > 0:
-                        cpl_sc_e = np.maximum(self._coupling_row_alm_scales(cur_x_blk, rows_arr[cpl_zi]), 1.0e-12)
-                        cpl_before_e = np.abs(cur_r_blk[cpl_zi]) / cpl_sc_e
-                        cpl_after_e = np.abs(r_el_p[cpl_zi]) / cpl_sc_e
-                        changed_cpl_e = np.abs(cpl_after_e - cpl_before_e) > 1.0e-9
-                        if np.any(changed_cpl_e):
-                            fl_ok = bool(
-                                np.all(np.isfinite(cpl_after_e[changed_cpl_e]))
-                                and float(np.max(cpl_after_e[changed_cpl_e])) <= max(float(np.max(cpl_before_e[changed_cpl_e])) * 1.05 + 1.0e-5, 1.0e-4)
-                            )
-                    if fl_ok:
-                        cur_x_blk, cur_ze_blk, cur_r_blk = x_el_p, ze_el_p, r_el_p
-                        x_p, ze_p, r_p, did_p = x_el_p, ze_el_p, r_el_p, True
-                        final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
-        # 逐流体子网水-热块下三角解耦流形投影：
-        # 剥离异能域无关测量行与本域热力/比焓平衡行（T_BALANCE / ENTHALPY）对滤子的干扰，
-        # 仅在该流体子域纯水力状态切片与纯水力（含关联耦合）测量子集上独立闭合紧流量守恒。
-        if fl_zi.size > 0 and len(self.fluid_estimators) >= 1:
-            for fk_b, fest_b in self.fluid_estimators.items():
-                ms_b = self.fluid_measurement_slices.get(fk_b)
-                sl_b = self.fluid_state_slices.get(fk_b)
-                if ms_b is None or sl_b is None:
-                    continue
-                dom_fl_zi = fl_zi[(rows_arr[fl_zi] >= ms_b.start) & (rows_arr[fl_zi] < ms_b.stop)]
-                if dom_fl_zi.size == 0:
-                    continue
-                # 大流量域 (f_dom > 1) 按绝对尺度 1.0 考核防止绝对残差漏过 1e-5，微流域 (f_dom < 1) 维持相对高精度
-                dom_sc = np.minimum(np.maximum(row_f_scale[dom_fl_zi], 1.0e-12), 1.0)
-                dom_err_cur = float(np.max(np.abs(cur_r_blk[dom_fl_zi]) / dom_sc))
-                if not np.isfinite(dom_err_cur) or dom_err_cur <= 1.0e-5:
-                    continue
-                n_hyd_b = min(
-                    int(getattr(fest_b, "base_supply_temperature", fest_b.n_potential)),
-                    max(0, int(sl_b.stop - sl_b.start)),
-                )
-                if n_hyd_b <= 0:
-                    continue
-                hyd_c0 = int(sl_b.start)
-                hyd_c1 = hyd_c0 + n_hyd_b
-                th_c1 = int(sl_b.stop)
-                H_blk_csr = _jac_term_p(cur_x_blk)
-                if getattr(H_blk_csr, "format", None) != "csr":
-                    H_blk_csr = H_blk_csr.tocsr()
-                n_r_blk = int(H_blk_csr.shape[0])
-                touches_hyd = np.zeros(n_r_blk, dtype=bool)
-                touches_th = np.zeros(n_r_blk, dtype=bool)
-                if H_blk_csr.nnz > 0:
-                    r_id_b = np.repeat(np.arange(n_r_blk, dtype=np.intp), np.diff(H_blk_csr.indptr))
-                    c_id_b = H_blk_csr.indices
-                    m_hyd_nz = (c_id_b >= hyd_c0) & (c_id_b < hyd_c1) & (np.abs(H_blk_csr.data) > 0.0)
-                    if np.any(m_hyd_nz):
-                        touches_hyd[r_id_b[m_hyd_nz]] = True
-                    if th_c1 > hyd_c1:
-                        m_th_nz = (c_id_b >= hyd_c1) & (c_id_b < th_c1) & (np.abs(H_blk_csr.data) > 0.0)
-                        if np.any(m_th_nz):
-                            touches_th[r_id_b[m_th_nz]] = True
-                loc_mask_b = touches_hyd & (~touches_th)
-                if sub_tbal_p is not None and sub_tbal_p.size == n_r_blk:
-                    loc_mask_b &= ~sub_tbal_p
-                loc_mask_b[dom_fl_zi] = True
-                loc_rows_b = np.flatnonzero(loc_mask_b)
-                dom_zi_loc = np.searchsorted(loc_rows_b, dom_fl_zi)
-                hyd_sl_b = slice(hyd_c0, hyd_c1)
-                x_buf_b = cur_x_blk.copy()
-                lo_b, hi_b = fest_b.state_bounds()
-                hyd_lo_b = lo_b[:n_hyd_b].copy()
-                hyd_hi_b = hi_b[:n_hyd_b].copy()
-                if fest_b.n_potential > 0:
-                    hyd_lo_b[: fest_b.n_potential] = np.maximum(hyd_lo_b[: fest_b.n_potential], 1.0e-12)
-                sub_global_rows_b = rows_arr[loc_rows_b]
-
-                def _clip_dom_hyd(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
-                    out_d = fest_b._apply_state_ties(np.clip(raw_d, hyd_lo_b, hyd_hi_b), restore_pipe_law=False)
-                    if fest_b.n_potential > 0:
-                        out_d[: fest_b.n_potential] = np.maximum(out_d[: fest_b.n_potential], 1.0e-12)
-                    return out_d
-
-                def _eval_dom_hyd(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-                    x_buf_b[hyd_sl_b] = cand_d
-                    ze_d = self._evaluate_multi_energy(x_buf_b)[sub_global_rows_b]
-                    r_d = np.empty(sub_global_rows_b.size, dtype=np.float64)
-                    self._multi_energy_measurement_residual(ze_d, measurement_rows=sub_global_rows_b, out=r_d)
-                    return ze_d, r_d
-
-                def _jac_dom_hyd(cand_d: np.ndarray):
-                    x_buf_b[hyd_sl_b] = cand_d
-                    H_d = self._multi_energy_jacobian_sparse(x_buf_b)[sub_global_rows_b]
-                    H_d_csr = H_d if getattr(H_d, "format", None) == "csr" else H_d.tocsr()
-                    return H_d_csr[:, hyd_sl_b].tocsr()
-
-                dom_hyd_scales = (
-                    fest_b.alm_projection_state_scales(cur_x_blk[sl_b])[:n_hyd_b]
-                    if hasattr(fest_b, "alm_projection_state_scales")
-                    else me_scales[hyd_sl_b]
-                )
-                x_hyd_res, _, _, did_fl_p, fin_dom_zi = run_equilibrated_alm_manifold_projection(
-                    cur_x_blk[hyd_sl_b],
-                    cur_ze_blk[loc_rows_b],
-                    cur_r_blk[loc_rows_b],
-                    w_cur[loc_rows_b],
-                    dom_zi_loc,
-                    evaluate_fn=_eval_dom_hyd,
-                    jacobian_fn=_jac_dom_hyd,
-                    eq_scales=dom_sc,
-                    state_scales=dom_hyd_scales,
-                    clip_bounds_fn=_clip_dom_hyd,
-                    tol_eq=1.0e-6,
-                    gamma=5.0e3,
-                    max_outer=6,
-                    max_inner=4,
-                )
-                if did_fl_p and fin_dom_zi < dom_err_cur * 0.90:
-                    x_fl_p = cur_x_blk.copy()
-                    x_fl_p[hyd_sl_b] = x_hyd_res
-                    ze_fl_p, r_fl_p = _eval_fn(x_fl_p)
-                    other_mask = ~np.isin(eq_rows, dom_fl_zi)
-                    other_ok = True
-                    if np.any(other_mask):
-                        oth_rows = eq_rows[other_mask]
-                        oth_sc = np.maximum(eq_sc[other_mask], 1.0e-12)
-                        oth_before_v = np.abs(cur_r_blk[oth_rows]) / oth_sc
-                        oth_after_v = np.abs(r_fl_p[oth_rows]) / oth_sc
-                        changed_oth = np.abs(oth_after_v - oth_before_v) > 1.0e-9
-                        if np.any(changed_oth):
-                            other_ok = bool(
-                                np.all(np.isfinite(oth_after_v[changed_oth]))
-                                and float(np.max(oth_after_v[changed_oth])) <= max(float(np.max(oth_before_v[changed_oth])) * 1.05 + 1.0e-5, 1.0e-4)
-                            )
-                    if other_ok:
-                        cur_x_blk, cur_ze_blk, cur_r_blk = x_fl_p, ze_fl_p, r_fl_p
-                        x_p, ze_p, r_p, did_p = x_fl_p, ze_fl_p, r_fl_p, True
-                        final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
-        # 跨能域耦合能量平衡终态微调收口：若前置分域水力/电侧子块投影轻微带动热网回水温度、流量或蒸汽比焓，
-        # 导致专属耦合控制列上的 ENERGY_BALANCE 偏离 1e-6，则按耦合等式切空间一步精确闭合（仅接受不恶化电/流体守恒的更新）。
-        if cpl_zi.size > 0:
-            cpl_sc_post = self._coupling_row_alm_scales(cur_x_blk, rows_arr[cpl_zi])
-            cpl_err_post = float(np.max(np.abs(cur_r_blk[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
-            if np.isfinite(cpl_err_post) and cpl_err_post > 1.0e-6:
-                x_cpl_p = cur_x_blk.copy()
-                cpl_moved = False
-                H_cpl_chk = _jac_term_p(cur_x_blk)
-                if getattr(H_cpl_chk, "format", None) != "csc":
-                    H_cpl_chk = H_cpl_chk.tocsc()
-                for idx_cl, cpl_loc in enumerate(cpl_zi.tolist()):
-                    if abs(float(cur_r_blk[cpl_loc])) <= 1.0e-6 * max(float(cpl_sc_post[idx_cl]), 1.0e-12):
-                        continue
-                    g_row_c = int(rows_arr[cpl_loc])
-                    for plan_c in getattr(self, "multi_energy_se_coupling_plans", ()):
-                        if int(plan_c.measurement_row) != g_row_c or int(plan_c.control_col) < 0:
-                            continue
-                        cc = int(plan_c.control_col)
-                        col_c = H_cpl_chk.getcol(cc)
-                        h_diag_c = float(H_cpl_chk[cpl_loc, cc])
-                        # 专属自由控制列（仅连接耦合方程与可选的极弱先验/派生表项，且不连接任何电/流体紧守恒行）一步精确闭合
-                        touches_other_eq = bool(np.any(np.isin(col_c.indices, eq_rows[eq_rows != cpl_loc])))
-                        if (not touches_other_eq) and abs(h_diag_c) > 1.0e-12:
-                            dx_c = float(cur_r_blk[cpl_loc]) / h_diag_c
-                            if np.isfinite(dx_c) and abs(dx_c) > 0.0:
-                                x_cpl_p[cc] += dx_c
-                                cpl_moved = True
-                        break
-                if cpl_moved:
-                    x_cpl_p = _clip_fn(cur_x_blk, x_cpl_p)
-                    if _valid_fn(x_cpl_p):
-                        ze_cpl_p, r_cpl_p = _eval_fn(x_cpl_p)
-                        new_cpl_err = float(np.max(np.abs(r_cpl_p[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
-                        non_cpl_ok = True
-                        non_cpl_eq = np.setdiff1d(eq_rows, cpl_zi)
-                        if non_cpl_eq.size > 0:
-                            nc_sc = np.maximum(row_f_scale[non_cpl_eq], 1.0e-12)
-                            nc_before = np.abs(cur_r_blk[non_cpl_eq]) / nc_sc
-                            nc_after = np.abs(r_cpl_p[non_cpl_eq]) / nc_sc
-                            nc_chg = np.abs(nc_after - nc_before) > 1.0e-9
-                            if np.any(nc_chg):
-                                non_cpl_ok = bool(
-                                    np.all(np.isfinite(nc_after[nc_chg]))
-                                    and float(np.max(nc_after[nc_chg])) <= max(float(np.max(nc_before[nc_chg])) * 1.05 + 1.0e-5, 1.0e-4)
-                                )
-                        if non_cpl_ok and np.isfinite(new_cpl_err) and new_cpl_err < cpl_err_post:
-                            cur_x_blk, cur_ze_blk, cur_r_blk = x_cpl_p, ze_cpl_p, r_cpl_p
-                            x_p, ze_p, r_p, did_p = x_cpl_p, ze_cpl_p, r_cpl_p, True
-                            final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
-        res._alm_skipped = False
-        if not did_p:
-            for fk_rs, snap_rs in saved_fluid_snaps.items():
-                fest_rs = self.fluid_estimators.get(fk_rs)
-                if fest_rs is not None:
-                    fest_rs.restore_runtime_state(snap_rs)
-        if did_p:
-            mask_changed_me = False
-            for fk_fp, fest_fp in self.fluid_estimators.items():
-                sl_fp = self.fluid_state_slices.get(fk_fp)
-                if sl_fp is not None and fest_fp._mixed_active():
-                    if fest_fp._freeze_pipe_law_restore_mask(x_p[sl_fp], preserve_existing=False):
-                        mask_changed_me = True
-            if mask_changed_me:
-                ze_p, r_p = _eval_fn(x_p)
-                final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12))) if eq_rows.size else 0.0
-            res.x = x_p
-            res.z_est = ze_p
-            res.residual = r_p
-            res.objective = float(self._weighted_objective(w_cur, r_p))
-            res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
-            res.H = self._multi_energy_jacobian_sparse(x_p)[rows_arr]
-            res.gain = None
-            refreshed_me_fac = None
-            rt_me = getattr(self, "_last_estimate_aat_runtime", None)
-            if isinstance(rt_me, tuple) and len(rt_me) == 2 and rt_me[0] is not None and res.H is not None:
-                try:
-                    H_csr_p = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
-                    H_pu_p = H_csr_p.copy()
-                    if H_pu_p.nnz > 0:
-                        H_pu_p.data = H_csr_p.data * me_scales[H_csr_p.indices]
-                    w_fac_p = w_cur.copy()
-                    if eq_rows.size > 0:
-                        h_sq_p = np.maximum(sparse_row_sq_sum(H_pu_p), 1.0e-12)
-                        non_eq_f = np.ones(rows_arr.size, dtype=bool)
-                        non_eq_f[eq_rows] = False
-                        re_e_p = w_fac_p[non_eq_f] * h_sq_p[non_eq_f]
-                        re_v_p = re_e_p[np.isfinite(re_e_p) & (re_e_p > 1.0e-12) & (re_e_p < 1.0e13)]
-                        ref_e_p = max(float(np.percentile(re_v_p, 85)), 100.0) if re_v_p.size else 100.0
-                        cap_e_p = min(max(1.0e6 * ref_e_p, 1.0e8), 2.5e10)
-                        w_fac_p[eq_rows] = np.minimum(w_fac_p[eq_rows], np.maximum(1.0, cap_e_p / h_sq_p[eq_rows]))
-                    sqrt_w_p = np.sqrt(np.maximum(w_fac_p, 0.0))
-                    A_csr_p = H_pu_p.T.tocsr(copy=True)
-                    if A_csr_p.nnz > 0:
-                        A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
-                    if rt_me[0].refresh_unregularized_factor(A_csr_p.tocsc()):
-                        refreshed_me_fac = rt_me[0].last_cholmod_factor
-                        if refreshed_me_fac is None:
-                            refreshed_me_fac = rt_me[0].last_linear_factor
-                except Exception:
-                    refreshed_me_fac = None
-            self._last_estimate_cholmod_factor = (obj_id_key(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
-            self._last_estimate_linear_factor = (obj_id_key(res), refreshed_me_fac) if refreshed_me_fac is not None else None
-            # 原地更新 res.x / residual / H 后必须失效绑定旧 id(res) 的阈值、杠杆、临界掩码与割线缓存，防止下游命中投影前脏缓存
-            for _cache_attr in ("_last_adaptive_bad_threshold", "_last_adaptive_bad_groups", "_last_leverage_cache", "_last_me_critical_mask"):
-                _c_val = getattr(self, _cache_attr, None)
-                if isinstance(_c_val, tuple) and len(_c_val) >= 1 and _c_val[0] == id(res):
-                    setattr(self, _cache_attr, None)
-            _sec_c = getattr(self, "_last_me_bdr_secant_cache", None)
-            if isinstance(_sec_c, tuple) and len(_sec_c) >= 1 and _sec_c[0] == id(res):
-                self._last_me_bdr_secant_cache = None
-            self._last_factor_snapshot = (
-                make_factor_snapshot(
-                    res.H,
-                    rt_me[0] if (isinstance(rt_me, tuple) and len(rt_me) == 2) else None,
-                    refreshed_me_fac,
-                    is_unscaled_undamped=True,
-                )
-                if (res.H is not None and refreshed_me_fac is not None)
                 else None
             )
-            self.multi_energy_estimate_result = res
-        if (
-            (not res.converged)
-            and int(self.max_iter) >= 5
-            and np.isfinite(final_me_zi)
-            and final_me_zi <= 2.0e-3
-            and _valid_fn(res.x)
-        ):
-            H_chk_m = res.H if res.H is not None else self._multi_energy_jacobian_sparse(res.x)[rows_arr]
-            r_chk_m = res.residual if (res.residual is not None and res.residual.size == rows_arr.size) else r0
-            if H_chk_m is not None and int(H_chk_m.shape[0]) == rows_arr.size and int(H_chk_m.shape[1]) == n_me_st:
-                H_csr_m = H_chk_m if getattr(H_chk_m, "format", None) == "csr" else H_chk_m.tocsr()
-                sc_m = np.maximum(np.asarray(me_scales, dtype=np.float64), 1.0e-9)
-                w_kkt_m = w_cur.copy()
-                if allow_robust_kkt_cert:
-                    non_eq_m = np.ones(rows_arr.size, dtype=bool)
-                    non_eq_m[eq_rows] = False
-                    cand_k_m = non_eq_m & np.isfinite(w_kkt_m) & (w_kkt_m > 0.0) & (w_kkt_m <= 1.0e7) & np.isfinite(r_chk_m)
-                    if int(np.count_nonzero(cand_k_m)) >= 12:
-                        hw_k = cand_k_m & (w_kkt_m > 0.5)
-                        st_k = hw_k if int(np.count_nonzero(hw_k)) >= max(12, int(0.25 * np.count_nonzero(cand_k_m))) else cand_k_m
-                        u_k = np.sqrt(w_kkt_m[cand_k_m]) * np.abs(r_chk_m[cand_k_m])
-                        bg_k = max(1.0, robust_half_normal_scale(np.sqrt(w_kkt_m[st_k]) * np.abs(r_chk_m[st_k])))
-                        c_k = 2.8 * bg_k
-                        out_k = u_k > c_k
-                        if np.any(out_k):
-                            idx_k = np.flatnonzero(cand_k_m)[out_k]
-                            w_kkt_m[idx_k] *= np.maximum(1.0 / (1.0 + (u_k[out_k] / np.maximum(c_k, 1.0e-12)) ** 2), 1.0e-4)
-                # 若含热力/蒸汽温度或比焓列且存在迎风跨零停滞残余梯度，在水力冻结态执行 2 步纯线性热力子空间精确消元
-                th_free_m = np.zeros(n_me_st, dtype=bool)
-                for fk_t, fest_t in self.fluid_estimators.items():
-                    sl_t = self.fluid_state_slices.get(fk_t)
-                    n_hyd_t = int(getattr(fest_t, "base_temperature", fest_t.state_count))
-                    if sl_t is not None and fest_t.state_count > n_hyd_t:
-                        th_free_m[sl_t.start + n_hyd_t : sl_t.stop] = True
-                if np.any(th_free_m):
-                    th_cols = np.flatnonzero(th_free_m)
-                    for _th_it in range(2):
-                        H_th = H_csr_m[:, th_cols].tocsc()
-                        if H_th.nnz == 0:
-                            break
-                        sc_th = sc_m[th_cols]
-                        H_th_pu = H_th.copy()
-                        H_th_pu.data *= np.repeat(sc_th, np.diff(H_th_pu.indptr))
-                        rhs_th = np.asarray(H_th_pu.T @ (w_kkt_m * r_chk_m), dtype=np.float64).ravel()
-                        dg_th = sparse_col_sq_sum(H_th_pu, w_kkt_m)
-                        if float(np.max(np.abs(rhs_th) / np.maximum(dg_th, 1.0))) <= 1.0e-5:
-                            break
-                        G_th = (H_th_pu.T @ H_th_pu.multiply(w_kkt_m[:, None])).tocsc()
-                        G_th = G_th + diags(np.maximum(1.0e-8 * dg_th, 1.0e-10), format="csc")
-                        try:
-                            du_th, _ = NormalEquationSolver(assume_fixed_pattern=False).solve(G_th, rhs_th, return_factor_diag=False)
-                            if du_th is not None and du_th.size == th_cols.size and np.all(np.isfinite(du_th)):
-                                base_th_obj = float(np.dot(w_kkt_m, r_chk_m * r_chk_m))
-                                th_acc = False
-                                for a_th in (1.0, 0.5, 0.25, 0.1):
-                                    cand_th = res.x.copy()
-                                    cand_th[th_cols] += a_th * du_th * sc_th
-                                    cand_th = _clip_fn(res.x, cand_th)
-                                    if not _valid_fn(cand_th):
-                                        continue
-                                    ze_th, r_th = _eval_fn(cand_th)
-                                    eq_th_ok = (
-                                        eq_rows.size == 0
-                                        or float(np.max(np.abs(r_th[eq_rows]))) <= max(2.0e-3, float(np.max(np.abs(r_chk_m[eq_rows]))) * 1.05)
-                                    )
-                                    if eq_th_ok and float(np.dot(w_kkt_m, r_th * r_th)) < base_th_obj:
-                                        res.x = cand_th
-                                        res.z_est = ze_th
-                                        res.residual = r_th
-                                        res.objective = float(self._weighted_objective(w_cur, r_th))
-                                        res.residual_inf = float(np.linalg.norm(r_th, np.inf)) if r_th.size else 0.0
-                                        res.H = self._multi_energy_jacobian_sparse(cand_th)[rows_arr]
-                                        res.gain = None
-                                        res._factor_deferred = True
-                                        if eq_rows.size > 0:
-                                            final_me_zi = float(np.max(np.abs(r_th[eq_rows])))
-                                        # 热力子空间消元原地更新了 res.x / res.H，必须同步失效所有绑定旧 id(res) 的因子、阈值、杠杆与割线缓存
-                                        self._last_estimate_cholmod_factor = None
-                                        self._last_estimate_linear_factor = None
-                                        self._last_factor_snapshot = None
-                                        for _th_ca in (
-                                            "_last_adaptive_bad_threshold",
-                                            "_last_adaptive_bad_groups",
-                                            "_last_leverage_cache",
-                                            "_last_me_critical_mask",
-                                            "_last_me_bdr_secant_cache",
-                                        ):
-                                            _th_cv = getattr(self, _th_ca, None)
-                                            if isinstance(_th_cv, tuple) and len(_th_cv) >= 1 and _th_cv[0] == id(res):
-                                                setattr(self, _th_ca, None)
-                                        H_csr_m = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
-                                        r_chk_m = r_th
-                                        th_acc = True
-                                        break
-                                if th_acc:
-                                    continue
-                        except Exception as _sup_exc:
-                            warn_suppressed_exception("多能热力子空间 KKT 修正试探", _sup_exc)
-                        break
-                H_pu_m = H_csr_m.copy()
-                if H_pu_m.nnz > 0:
-                    H_pu_m.data = H_csr_m.data * sc_m[H_csr_m.indices]
-                # 计算带等式约束流形上的真实拉格朗日 KKT 残差 g_L = H_neq^T W_neq r_neq + H_eq^T lambda*：
-                # 求解稀疏正定正规对偶系统 (H_eq H_eq^T + delta * I) lambda* = -H_eq g_neq，消除 5,000 行截断以支撑十万维全能域流形认证
-                w_neq_m = w_kkt_m.copy()
-                w_neq_m[eq_rows] = 0.0
-                rhs_pu_m = np.asarray(H_pu_m.T @ (w_neq_m * r_chk_m), dtype=np.float64).ravel()
-                if eq_rows.size > 0:
-                    try:
-                        H_eq_pu = H_pu_m[eq_rows].tocsr()
-                        if H_eq_pu.nnz > 0:
-                            rhs_eq_dual = -np.asarray(H_eq_pu @ rhs_pu_m, dtype=np.float64).ravel()
-                            G_dual = (H_eq_pu @ H_eq_pu.T).tocsc()
-                            reg_dual = np.maximum(1.0e-9 * np.asarray(G_dual.diagonal(), dtype=np.float64), 1.0e-10)
-                            G_dual = G_dual + diags(reg_dual, format="csc")
-                            lam_star, _ = NormalEquationSolver(assume_fixed_pattern=False).solve(
-                                G_dual, rhs_eq_dual, return_factor_diag=False
+            _valid_fn, _clip_fn, _eval_fn, _jac_term_p = self._build_multi_energy_alm_callbacks(
+                rows_arr,
+                v_cols=me_v_cols,
+                a_cols=me_a_cols,
+                v_lo=v_lo,
+                v_hi=v_hi,
+                a_lo=a_lo,
+                a_hi=a_hi,
+                sub_tbal_mask=sub_tbal_p,
+                hyd_col_mask=hyd_c_p,
+                relative_potential_floor=0.0,
+            )
+
+            init_eq_err = float(np.max(np.abs(r0[eq_rows]) / np.maximum(eq_sc, 1.0e-12))) if eq_rows.size > 0 else 0.0
+            if np.isfinite(init_eq_err) and init_eq_err <= 1.0e-6:
+                x_p, ze_p, r_p, did_p, final_me_zi = res.x, ze0, r0, False, init_eq_err
+            else:
+                x_p, ze_p, r_p, did_p, final_me_zi = run_equilibrated_alm_manifold_projection(
+                    res.x,
+                    ze0,
+                    r0,
+                    w_cur,
+                    eq_rows,
+                    evaluate_fn=_eval_fn,
+                    jacobian_fn=_jac_term_p,
+                    eq_scales=eq_sc,
+                    state_scales=me_scales,
+                    clip_bounds_fn=_clip_fn,
+                    valid_state_fn=_valid_fn,
+                    tol_eq=1.0e-6,
+                    gamma=5.0e3,
+                    max_outer=6,
+                    max_inner=4,
+                )
+            # 跨能域耦合感知块可分流形投影（Coupling-Aware Block-Separable Manifold Projection）：
+            # 1) 电侧子块投影显式纳入所有触碰电侧状态列的跨能域耦合方程（如电制气/燃气轮机/电锅炉），在保持跨能域能量转换守恒的切空间上闭合 AC/DC 紧零注入；
+            # 2) 各子块采用局部影响域单调接受准则（仅校验因当前切片更新而实际发生残差变化的等式约束不恶化），杜绝异能域既有卡墙残差连坐否决本域精确闭合。
+            cur_x_blk = x_p if did_p else res.x
+            cur_ze_blk = ze_p if did_p else ze0
+            cur_r_blk = r_p if did_p else r0
+            if el_zi.size > 0 and fl_zi.size > 0 and self.electric_state_slice.stop > self.electric_state_slice.start:
+                el_err_cur = float(np.max(np.abs(cur_r_blk[el_zi])))
+                if np.isfinite(el_err_cur) and el_err_cur > 1.0e-5:
+                    el_sl_p = self.electric_state_slice
+                    el_m_stop = int(self.electric_measurement_slice.stop)
+                    el_mask_p = rows_arr < el_m_stop
+                    H_el_chk = _jac_term_p(cur_x_blk)
+                    if getattr(H_el_chk, "format", None) != "csr":
+                        H_el_chk = H_el_chk.tocsr()
+                    if H_el_chk.nnz > 0 and int(H_el_chk.shape[0]) == rows_arr.size:
+                        r_id_e = np.repeat(np.arange(int(H_el_chk.shape[0]), dtype=np.intp), np.diff(H_el_chk.indptr))
+                        m_el_nz = (H_el_chk.indices >= int(el_sl_p.start)) & (H_el_chk.indices < int(el_sl_p.stop)) & (np.abs(H_el_chk.data) > 0.0)
+                        if np.any(m_el_nz):
+                            el_mask_p[r_id_e[m_el_nz]] = True
+                    el_mask_p[el_zi] = True
+                    el_loc_rows = np.flatnonzero(el_mask_p)
+                    el_zi_loc = np.searchsorted(el_loc_rows, el_zi)
+                    el_g_rows = rows_arr[el_loc_rows]
+                    x_el_buf = cur_x_blk.copy()
+                    v_loc_cols = me_v_cols[(me_v_cols >= el_sl_p.start) & (me_v_cols < el_sl_p.stop)] - el_sl_p.start
+                    a_loc_cols = me_a_cols[(me_a_cols >= el_sl_p.start) & (me_a_cols < el_sl_p.stop)] - el_sl_p.start
+
+                    el_s1_wrap = (a_lo <= -np.pi + 1.0e-9) and (a_hi >= np.pi - 1.0e-9)
+
+                    def _clip_el_sub(_xb_e: np.ndarray, raw_e: np.ndarray) -> np.ndarray:
+                        out_e = raw_e.copy()
+                        if v_loc_cols.size:
+                            out_e[v_loc_cols] = np.clip(out_e[v_loc_cols], v_lo, v_hi)
+                        if a_loc_cols.size:
+                            if el_s1_wrap:
+                                av_e = out_e[a_loc_cols]
+                                over_e = np.isfinite(av_e) & ((av_e < -1.25 * np.pi) | (av_e > 1.25 * np.pi))
+                                if np.any(over_e):
+                                    av_e = av_e.copy()
+                                    av_e[over_e] = np.remainder(av_e[over_e] + np.pi, 2.0 * np.pi) - np.pi
+                                    out_e[a_loc_cols] = av_e
+                            else:
+                                out_e[a_loc_cols] = np.clip(out_e[a_loc_cols], a_lo, a_hi)
+                        return out_e
+
+                    def _valid_el_sub(cand_e: np.ndarray) -> bool:
+                        if not np.all(np.isfinite(cand_e)):
+                            return False
+                        if v_loc_cols.size and (float(np.min(cand_e[v_loc_cols])) < v_lo or float(np.max(cand_e[v_loc_cols])) > v_hi):
+                            return False
+                        if a_loc_cols.size and (not el_s1_wrap) and (float(np.min(cand_e[a_loc_cols])) < a_lo or float(np.max(cand_e[a_loc_cols])) > a_hi):
+                            return False
+                        return True
+
+                    def _eval_el_sub(cand_e: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                        x_el_buf[el_sl_p] = cand_e
+                        ze_e = self._evaluate_multi_energy(x_el_buf)[el_g_rows]
+                        r_e = np.empty(el_g_rows.size, dtype=np.float64)
+                        self._multi_energy_measurement_residual(ze_e, measurement_rows=el_g_rows, out=r_e)
+                        return ze_e, r_e
+
+                    def _jac_el_sub(cand_e: np.ndarray):
+                        x_el_buf[el_sl_p] = cand_e
+                        H_e = self._multi_energy_jacobian_sparse(x_el_buf)[el_g_rows]
+                        H_e_csr = H_e if getattr(H_e, "format", None) == "csr" else H_e.tocsr()
+                        return H_e_csr[:, el_sl_p].tocsr()
+
+                    x_el_sub, _, _, did_el_p, fin_el_zi = run_equilibrated_alm_manifold_projection(
+                        cur_x_blk[el_sl_p],
+                        cur_ze_blk[el_loc_rows],
+                        cur_r_blk[el_loc_rows],
+                        w_cur[el_loc_rows],
+                        el_zi_loc,
+                        evaluate_fn=_eval_el_sub,
+                        jacobian_fn=_jac_el_sub,
+                        eq_scales=np.ones(el_zi.size, dtype=np.float64),
+                        state_scales=me_scales[el_sl_p],
+                        clip_bounds_fn=_clip_el_sub,
+                        valid_state_fn=_valid_el_sub,
+                        tol_eq=1.0e-6,
+                        gamma=5.0e3,
+                        max_outer=6,
+                        max_inner=4,
+                    )
+                    if did_el_p and fin_el_zi < el_err_cur * 0.90:
+                        x_el_p = cur_x_blk.copy()
+                        x_el_p[el_sl_p] = x_el_sub
+                        ze_el_p, r_el_p = _eval_fn(x_el_p)
+                        fl_sc_chk = np.maximum(row_f_scale[fl_zi], 1.0e-12)
+                        fl_before_v = np.abs(cur_r_blk[fl_zi]) / fl_sc_chk
+                        fl_after_v = np.abs(r_el_p[fl_zi]) / fl_sc_chk
+                        changed_fl = np.abs(fl_after_v - fl_before_v) > 1.0e-9
+                        fl_ok = True
+                        if np.any(changed_fl):
+                            fl_ok = bool(
+                                np.all(np.isfinite(fl_after_v[changed_fl]))
+                                and float(np.max(fl_after_v[changed_fl])) <= max(float(np.max(fl_before_v[changed_fl])) * 1.05 + 1.0e-5, 1.0e-4)
                             )
-                            if lam_star is not None and lam_star.size == eq_rows.size and np.all(np.isfinite(lam_star)):
-                                rhs_pu_m = rhs_pu_m + np.asarray(H_eq_pu.T @ lam_star, dtype=np.float64).ravel()
+                        if fl_ok and cpl_zi.size > 0:
+                            cpl_sc_e = np.maximum(self._coupling_row_alm_scales(cur_x_blk, rows_arr[cpl_zi]), 1.0e-12)
+                            cpl_before_e = np.abs(cur_r_blk[cpl_zi]) / cpl_sc_e
+                            cpl_after_e = np.abs(r_el_p[cpl_zi]) / cpl_sc_e
+                            changed_cpl_e = np.abs(cpl_after_e - cpl_before_e) > 1.0e-9
+                            if np.any(changed_cpl_e):
+                                fl_ok = bool(
+                                    np.all(np.isfinite(cpl_after_e[changed_cpl_e]))
+                                    and float(np.max(cpl_after_e[changed_cpl_e])) <= max(float(np.max(cpl_before_e[changed_cpl_e])) * 1.05 + 1.0e-5, 1.0e-4)
+                                )
+                        if fl_ok:
+                            cur_x_blk, cur_ze_blk, cur_r_blk = x_el_p, ze_el_p, r_el_p
+                            x_p, ze_p, r_p, did_p = x_el_p, ze_el_p, r_el_p, True
+                            final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
+            # 逐流体子网水-热块下三角解耦流形投影：
+            # 剥离异能域无关测量行与本域热力/比焓平衡行（T_BALANCE / ENTHALPY）对滤子的干扰，
+            # 仅在该流体子域纯水力状态切片与纯水力（含关联耦合）测量子集上独立闭合紧流量守恒。
+            if fl_zi.size > 0 and len(self.fluid_estimators) >= 1:
+                for fk_b, fest_b in self.fluid_estimators.items():
+                    ms_b = self.fluid_measurement_slices.get(fk_b)
+                    sl_b = self.fluid_state_slices.get(fk_b)
+                    if ms_b is None or sl_b is None:
+                        continue
+                    dom_fl_zi = fl_zi[(rows_arr[fl_zi] >= ms_b.start) & (rows_arr[fl_zi] < ms_b.stop)]
+                    if dom_fl_zi.size == 0:
+                        continue
+                    # 大流量域 (f_dom > 1) 按绝对尺度 1.0 考核防止绝对残差漏过 1e-5，微流域 (f_dom < 1) 维持相对高精度
+                    dom_sc = np.minimum(np.maximum(row_f_scale[dom_fl_zi], 1.0e-12), 1.0)
+                    dom_err_cur = float(np.max(np.abs(cur_r_blk[dom_fl_zi]) / dom_sc))
+                    if not np.isfinite(dom_err_cur) or dom_err_cur <= 1.0e-5:
+                        continue
+                    n_hyd_b = min(
+                        int(getattr(fest_b, "base_supply_temperature", fest_b.n_potential)),
+                        max(0, int(sl_b.stop - sl_b.start)),
+                    )
+                    if n_hyd_b <= 0:
+                        continue
+                    hyd_c0 = int(sl_b.start)
+                    hyd_c1 = hyd_c0 + n_hyd_b
+                    th_c1 = int(sl_b.stop)
+                    H_blk_csr = _jac_term_p(cur_x_blk)
+                    if getattr(H_blk_csr, "format", None) != "csr":
+                        H_blk_csr = H_blk_csr.tocsr()
+                    n_r_blk = int(H_blk_csr.shape[0])
+                    touches_hyd = np.zeros(n_r_blk, dtype=bool)
+                    touches_th = np.zeros(n_r_blk, dtype=bool)
+                    if H_blk_csr.nnz > 0:
+                        r_id_b = np.repeat(np.arange(n_r_blk, dtype=np.intp), np.diff(H_blk_csr.indptr))
+                        c_id_b = H_blk_csr.indices
+                        m_hyd_nz = (c_id_b >= hyd_c0) & (c_id_b < hyd_c1) & (np.abs(H_blk_csr.data) > 0.0)
+                        if np.any(m_hyd_nz):
+                            touches_hyd[r_id_b[m_hyd_nz]] = True
+                        if th_c1 > hyd_c1:
+                            m_th_nz = (c_id_b >= hyd_c1) & (c_id_b < th_c1) & (np.abs(H_blk_csr.data) > 0.0)
+                            if np.any(m_th_nz):
+                                touches_th[r_id_b[m_th_nz]] = True
+                    loc_mask_b = touches_hyd & (~touches_th)
+                    if sub_tbal_p is not None and sub_tbal_p.size == n_r_blk:
+                        loc_mask_b &= ~sub_tbal_p
+                    loc_mask_b[dom_fl_zi] = True
+                    loc_rows_b = np.flatnonzero(loc_mask_b)
+                    dom_zi_loc = np.searchsorted(loc_rows_b, dom_fl_zi)
+                    hyd_sl_b = slice(hyd_c0, hyd_c1)
+                    x_buf_b = cur_x_blk.copy()
+                    lo_b, hi_b = fest_b.state_bounds()
+                    hyd_lo_b = lo_b[:n_hyd_b].copy()
+                    hyd_hi_b = hi_b[:n_hyd_b].copy()
+                    if fest_b.n_potential > 0:
+                        hyd_lo_b[: fest_b.n_potential] = np.maximum(hyd_lo_b[: fest_b.n_potential], 1.0e-12)
+                    sub_global_rows_b = rows_arr[loc_rows_b]
+
+                    def _clip_dom_hyd(_xb_d: np.ndarray, raw_d: np.ndarray) -> np.ndarray:
+                        out_d = fest_b._apply_state_ties(np.clip(raw_d, hyd_lo_b, hyd_hi_b), restore_pipe_law=False)
+                        if fest_b.n_potential > 0:
+                            out_d[: fest_b.n_potential] = np.maximum(out_d[: fest_b.n_potential], 1.0e-12)
+                        return out_d
+
+                    def _eval_dom_hyd(cand_d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                        x_buf_b[hyd_sl_b] = cand_d
+                        ze_d = self._evaluate_multi_energy(x_buf_b)[sub_global_rows_b]
+                        r_d = np.empty(sub_global_rows_b.size, dtype=np.float64)
+                        self._multi_energy_measurement_residual(ze_d, measurement_rows=sub_global_rows_b, out=r_d)
+                        return ze_d, r_d
+
+                    def _jac_dom_hyd(cand_d: np.ndarray):
+                        x_buf_b[hyd_sl_b] = cand_d
+                        H_d = self._multi_energy_jacobian_sparse(x_buf_b)[sub_global_rows_b]
+                        H_d_csr = H_d if getattr(H_d, "format", None) == "csr" else H_d.tocsr()
+                        return H_d_csr[:, hyd_sl_b].tocsr()
+
+                    dom_hyd_scales = (
+                        fest_b.alm_projection_state_scales(cur_x_blk[sl_b])[:n_hyd_b]
+                        if hasattr(fest_b, "alm_projection_state_scales")
+                        else me_scales[hyd_sl_b]
+                    )
+                    x_hyd_res, _, _, did_fl_p, fin_dom_zi = run_equilibrated_alm_manifold_projection(
+                        cur_x_blk[hyd_sl_b],
+                        cur_ze_blk[loc_rows_b],
+                        cur_r_blk[loc_rows_b],
+                        w_cur[loc_rows_b],
+                        dom_zi_loc,
+                        evaluate_fn=_eval_dom_hyd,
+                        jacobian_fn=_jac_dom_hyd,
+                        eq_scales=dom_sc,
+                        state_scales=dom_hyd_scales,
+                        clip_bounds_fn=_clip_dom_hyd,
+                        tol_eq=1.0e-6,
+                        gamma=5.0e3,
+                        max_outer=6,
+                        max_inner=4,
+                    )
+                    if did_fl_p and fin_dom_zi < dom_err_cur * 0.90:
+                        x_fl_p = cur_x_blk.copy()
+                        x_fl_p[hyd_sl_b] = x_hyd_res
+                        ze_fl_p, r_fl_p = _eval_fn(x_fl_p)
+                        other_mask = ~np.isin(eq_rows, dom_fl_zi)
+                        other_ok = True
+                        if np.any(other_mask):
+                            oth_rows = eq_rows[other_mask]
+                            oth_sc = np.maximum(eq_sc[other_mask], 1.0e-12)
+                            oth_before_v = np.abs(cur_r_blk[oth_rows]) / oth_sc
+                            oth_after_v = np.abs(r_fl_p[oth_rows]) / oth_sc
+                            changed_oth = np.abs(oth_after_v - oth_before_v) > 1.0e-9
+                            if np.any(changed_oth):
+                                other_ok = bool(
+                                    np.all(np.isfinite(oth_after_v[changed_oth]))
+                                    and float(np.max(oth_after_v[changed_oth])) <= max(float(np.max(oth_before_v[changed_oth])) * 1.05 + 1.0e-5, 1.0e-4)
+                                )
+                        if other_ok:
+                            cur_x_blk, cur_ze_blk, cur_r_blk = x_fl_p, ze_fl_p, r_fl_p
+                            x_p, ze_p, r_p, did_p = x_fl_p, ze_fl_p, r_fl_p, True
+                            final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
+            # 跨能域耦合能量平衡终态微调收口：若前置分域水力/电侧子块投影轻微带动热网回水温度、流量或蒸汽比焓，
+            # 导致专属耦合控制列上的 ENERGY_BALANCE 偏离 1e-6，则按耦合等式切空间一步精确闭合（仅接受不恶化电/流体守恒的更新）。
+            if cpl_zi.size > 0:
+                cpl_sc_post = self._coupling_row_alm_scales(cur_x_blk, rows_arr[cpl_zi])
+                cpl_err_post = float(np.max(np.abs(cur_r_blk[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
+                if np.isfinite(cpl_err_post) and cpl_err_post > 1.0e-6:
+                    x_cpl_p = cur_x_blk.copy()
+                    cpl_moved = False
+                    H_cpl_chk = _jac_term_p(cur_x_blk)
+                    if getattr(H_cpl_chk, "format", None) != "csc":
+                        H_cpl_chk = H_cpl_chk.tocsc()
+                    for idx_cl, cpl_loc in enumerate(cpl_zi.tolist()):
+                        if abs(float(cur_r_blk[cpl_loc])) <= 1.0e-6 * max(float(cpl_sc_post[idx_cl]), 1.0e-12):
+                            continue
+                        g_row_c = int(rows_arr[cpl_loc])
+                        for plan_c in getattr(self, "multi_energy_se_coupling_plans", ()):
+                            if int(plan_c.measurement_row) != g_row_c or int(plan_c.control_col) < 0:
+                                continue
+                            cc = int(plan_c.control_col)
+                            col_c = H_cpl_chk.getcol(cc)
+                            h_diag_c = float(H_cpl_chk[cpl_loc, cc])
+                            # 专属自由控制列（仅连接耦合方程与可选的极弱先验/派生表项，且不连接任何电/流体紧守恒行）一步精确闭合
+                            touches_other_eq = bool(np.any(np.isin(col_c.indices, eq_rows[eq_rows != cpl_loc])))
+                            if (not touches_other_eq) and abs(h_diag_c) > 1.0e-12:
+                                dx_c = float(cur_r_blk[cpl_loc]) / h_diag_c
+                                if np.isfinite(dx_c) and abs(dx_c) > 0.0:
+                                    x_cpl_p[cc] += dx_c
+                                    cpl_moved = True
+                            break
+                    if cpl_moved:
+                        x_cpl_p = _clip_fn(cur_x_blk, x_cpl_p)
+                        if _valid_fn(x_cpl_p):
+                            ze_cpl_p, r_cpl_p = _eval_fn(x_cpl_p)
+                            new_cpl_err = float(np.max(np.abs(r_cpl_p[cpl_zi]) / np.maximum(cpl_sc_post, 1.0e-12)))
+                            non_cpl_ok = True
+                            non_cpl_eq = np.setdiff1d(eq_rows, cpl_zi)
+                            if non_cpl_eq.size > 0:
+                                nc_sc = np.maximum(row_f_scale[non_cpl_eq], 1.0e-12)
+                                nc_before = np.abs(cur_r_blk[non_cpl_eq]) / nc_sc
+                                nc_after = np.abs(r_cpl_p[non_cpl_eq]) / nc_sc
+                                nc_chg = np.abs(nc_after - nc_before) > 1.0e-9
+                                if np.any(nc_chg):
+                                    non_cpl_ok = bool(
+                                        np.all(np.isfinite(nc_after[nc_chg]))
+                                        and float(np.max(nc_after[nc_chg])) <= max(float(np.max(nc_before[nc_chg])) * 1.05 + 1.0e-5, 1.0e-4)
+                                    )
+                            if non_cpl_ok and np.isfinite(new_cpl_err) and new_cpl_err < cpl_err_post:
+                                cur_x_blk, cur_ze_blk, cur_r_blk = x_cpl_p, ze_cpl_p, r_cpl_p
+                                x_p, ze_p, r_p, did_p = x_cpl_p, ze_cpl_p, r_cpl_p, True
+                                final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12)))
+            res._alm_skipped = False
+            if not did_p:
+                for fk_rs, snap_rs in saved_fluid_snaps.items():
+                    fest_rs = self.fluid_estimators.get(fk_rs)
+                    if fest_rs is not None:
+                        fest_rs.restore_runtime_state(snap_rs)
+            if did_p:
+                mask_changed_me = False
+                for fk_fp, fest_fp in self.fluid_estimators.items():
+                    sl_fp = self.fluid_state_slices.get(fk_fp)
+                    if sl_fp is not None and fest_fp._mixed_active():
+                        if fest_fp._freeze_pipe_law_restore_mask(x_p[sl_fp], preserve_existing=False):
+                            mask_changed_me = True
+                if mask_changed_me:
+                    ze_p, r_p = _eval_fn(x_p)
+                    final_me_zi = float(np.max(np.abs(r_p[eq_rows]) / np.maximum(eq_sc, 1.0e-12))) if eq_rows.size else 0.0
+                res.x = x_p
+                res.z_est = ze_p
+                res.residual = r_p
+                res.objective = float(self._weighted_objective(w_cur, r_p))
+                res.residual_inf = float(np.linalg.norm(r_p, np.inf)) if r_p.size else 0.0
+                res.H = self._multi_energy_jacobian_sparse(x_p)[rows_arr]
+                res.gain = None
+                refreshed_me_fac = None
+                rt_me = getattr(self, "_last_estimate_aat_runtime", None)
+                if isinstance(rt_me, tuple) and len(rt_me) == 2 and rt_me[0] is not None and res.H is not None:
+                    try:
+                        H_csr_p = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
+                        H_pu_p = H_csr_p.copy()
+                        if H_pu_p.nnz > 0:
+                            H_pu_p.data = H_csr_p.data * me_scales[H_csr_p.indices]
+                        w_fac_p = w_cur.copy()
+                        if eq_rows.size > 0:
+                            h_sq_p = np.maximum(sparse_row_sq_sum(H_pu_p), 1.0e-12)
+                            non_eq_f = np.ones(rows_arr.size, dtype=bool)
+                            non_eq_f[eq_rows] = False
+                            re_e_p = w_fac_p[non_eq_f] * h_sq_p[non_eq_f]
+                            re_v_p = re_e_p[np.isfinite(re_e_p) & (re_e_p > 1.0e-12) & (re_e_p < 1.0e13)]
+                            ref_e_p = max(float(np.percentile(re_v_p, 85)), 100.0) if re_v_p.size else 100.0
+                            cap_e_p = min(max(1.0e6 * ref_e_p, 1.0e8), 2.5e10)
+                            w_fac_p[eq_rows] = np.minimum(w_fac_p[eq_rows], np.maximum(1.0, cap_e_p / h_sq_p[eq_rows]))
+                        sqrt_w_p = np.sqrt(np.maximum(w_fac_p, 0.0))
+                        A_csr_p = H_pu_p.T.tocsr(copy=True)
+                        if A_csr_p.nnz > 0:
+                            A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
+                        if rt_me[0].refresh_unregularized_factor(A_csr_p.tocsc()):
+                            refreshed_me_fac = rt_me[0].last_cholmod_factor
+                            if refreshed_me_fac is None:
+                                refreshed_me_fac = rt_me[0].last_linear_factor
                     except Exception:
-                        pass
-                # 分子与分母严格采用一致的稳健权重 w_kkt_m，杜绝 Cauchy 降权分子配未降权大权重分母人为压小 KKT 梯度比
-                diag_pu_m = sparse_col_sq_sum(H_pu_m, w_kkt_m)
-                if me_v_cols.size:
-                    vp_m = res.x[me_v_cols]
-                    v_pin_m = me_v_cols[((vp_m <= v_lo + 1.0e-4) & (rhs_pu_m[me_v_cols] < 0.0)) | ((vp_m >= v_hi - 1.0e-4) & (rhs_pu_m[me_v_cols] > 0.0))]
-                    if v_pin_m.size:
-                        rhs_pu_m[v_pin_m] = 0.0
-                if me_a_cols.size:
-                    ap_m = res.x[me_a_cols]
-                    a_pin_m = me_a_cols[((ap_m <= a_lo + 1.0e-4) & (rhs_pu_m[me_a_cols] < 0.0)) | ((ap_m >= a_hi - 1.0e-4) & (rhs_pu_m[me_a_cols] > 0.0))]
-                    if a_pin_m.size:
-                        rhs_pu_m[a_pin_m] = 0.0
-                cpl_t_k = getattr(self, "_multi_energy_coupling_temp_cols", np.empty(0, dtype=np.int64))
-                if cpl_t_k.size:
-                    ct_lo_k, ct_hi_k = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
-                    ct_v_k = res.x[cpl_t_k]
-                    ct_tol_k = 1.0e-4 * sc_m[cpl_t_k]
-                    ct_pin_k = cpl_t_k[((ct_v_k <= float(ct_lo_k) + ct_tol_k) & (rhs_pu_m[cpl_t_k] < 0.0)) | ((ct_v_k >= float(ct_hi_k) - ct_tol_k) & (rhs_pu_m[cpl_t_k] > 0.0))]
-                    if ct_pin_k.size:
-                        rhs_pu_m[ct_pin_k] = 0.0
-                for fk_k, fest_k in self.fluid_estimators.items():
-                    sl_k = self.fluid_state_slices.get(fk_k)
-                    b_fn_k = getattr(fest_k, "state_bounds", None)
-                    if sl_k is not None and callable(b_fn_k):
-                        lo_k, hi_k = b_fn_k()
-                        if lo_k.size == (sl_k.stop - sl_k.start):
-                            lo_eff_k = lo_k.copy()
-                            if fest_k.n_potential > 0:
-                                lo_eff_k[: fest_k.n_potential] = np.maximum(lo_eff_k[: fest_k.n_potential], 1.0e-12)
-                            xf_k = res.x[sl_k]
-                            tol_k = 1.0e-4 * sc_m[sl_k]
-                            f_pin_k = ((xf_k <= lo_eff_k + tol_k) & (rhs_pu_m[sl_k] < 0.0)) | ((xf_k >= hi_k - tol_k) & (rhs_pu_m[sl_k] > 0.0))
-                            if np.any(f_pin_k):
-                                rhs_pu_m[sl_k][f_pin_k] = 0.0
-                kkt_me_sc = float(np.max(np.abs(rhs_pu_m) / np.maximum(diag_pu_m, 1.0))) if rhs_pu_m.size else 0.0
-                obs_me_kkt = getattr(res, "observability", None)
-                if kkt_me_sc <= max(5.0e-4, 500.0 * float(self.tol)) and (obs_me_kkt is None or bool(obs_me_kkt.observable)):
-                    res.converged = True
-                    res.max_correction = min(float(res.max_correction), kkt_me_sc)
-                    self.multi_energy_estimate_result = res
-        for fk_p, old_it_p in saved_fluid_iters.items():
-            fest_p = self.fluid_estimators.get(fk_p)
-            if fest_p is not None:
-                fest_p._cur_solve_iter = old_it_p
-        return res
+                        refreshed_me_fac = None
+                self._last_estimate_cholmod_factor = (obj_id_key(res.H), refreshed_me_fac) if refreshed_me_fac is not None else None
+                self._last_estimate_linear_factor = (obj_id_key(res), refreshed_me_fac) if refreshed_me_fac is not None else None
+                # 原地更新 res.x / residual / H 后必须失效绑定旧 id(res) 的阈值、杠杆、临界掩码与割线缓存，防止下游命中投影前脏缓存
+                for _cache_attr in ("_last_adaptive_bad_threshold", "_last_adaptive_bad_groups", "_last_leverage_cache", "_last_me_critical_mask"):
+                    _c_val = getattr(self, _cache_attr, None)
+                    if isinstance(_c_val, tuple) and len(_c_val) >= 1 and _c_val[0] == id(res):
+                        setattr(self, _cache_attr, None)
+                _sec_c = getattr(self, "_last_me_bdr_secant_cache", None)
+                if isinstance(_sec_c, tuple) and len(_sec_c) >= 1 and _sec_c[0] == id(res):
+                    self._last_me_bdr_secant_cache = None
+                self._last_factor_snapshot = (
+                    make_factor_snapshot(
+                        res.H,
+                        rt_me[0] if (isinstance(rt_me, tuple) and len(rt_me) == 2) else None,
+                        refreshed_me_fac,
+                        is_unscaled_undamped=True,
+                    )
+                    if (res.H is not None and refreshed_me_fac is not None)
+                    else None
+                )
+                self.multi_energy_estimate_result = res
+            if (
+                (not res.converged)
+                and int(self.max_iter) >= 5
+                and np.isfinite(final_me_zi)
+                and final_me_zi <= 2.0e-3
+                and _valid_fn(res.x)
+            ):
+                H_chk_m = res.H if res.H is not None else self._multi_energy_jacobian_sparse(res.x)[rows_arr]
+                r_chk_m = res.residual if (res.residual is not None and res.residual.size == rows_arr.size) else r0
+                if H_chk_m is not None and int(H_chk_m.shape[0]) == rows_arr.size and int(H_chk_m.shape[1]) == n_me_st:
+                    H_csr_m = H_chk_m if getattr(H_chk_m, "format", None) == "csr" else H_chk_m.tocsr()
+                    sc_m = np.maximum(np.asarray(me_scales, dtype=np.float64), 1.0e-9)
+                    w_kkt_m = w_cur.copy()
+                    if allow_robust_kkt_cert:
+                        non_eq_m = np.ones(rows_arr.size, dtype=bool)
+                        non_eq_m[eq_rows] = False
+                        cand_k_m = non_eq_m & np.isfinite(w_kkt_m) & (w_kkt_m > 0.0) & (w_kkt_m <= 1.0e7) & np.isfinite(r_chk_m)
+                        if int(np.count_nonzero(cand_k_m)) >= 12:
+                            hw_k = cand_k_m & (w_kkt_m > 0.5)
+                            st_k = hw_k if int(np.count_nonzero(hw_k)) >= max(12, int(0.25 * np.count_nonzero(cand_k_m))) else cand_k_m
+                            u_k = np.sqrt(w_kkt_m[cand_k_m]) * np.abs(r_chk_m[cand_k_m])
+                            bg_k = max(1.0, robust_half_normal_scale(np.sqrt(w_kkt_m[st_k]) * np.abs(r_chk_m[st_k])))
+                            c_k = 2.8 * bg_k
+                            out_k = u_k > c_k
+                            if np.any(out_k):
+                                idx_k = np.flatnonzero(cand_k_m)[out_k]
+                                w_kkt_m[idx_k] *= np.maximum(1.0 / (1.0 + (u_k[out_k] / np.maximum(c_k, 1.0e-12)) ** 2), 1.0e-4)
+                    # 若含热力/蒸汽温度或比焓列且存在迎风跨零停滞残余梯度，在水力冻结态执行 2 步纯线性热力子空间精确消元
+                    th_free_m = np.zeros(n_me_st, dtype=bool)
+                    for fk_t, fest_t in self.fluid_estimators.items():
+                        sl_t = self.fluid_state_slices.get(fk_t)
+                        n_hyd_t = int(getattr(fest_t, "base_temperature", fest_t.state_count))
+                        if sl_t is not None and fest_t.state_count > n_hyd_t:
+                            th_free_m[sl_t.start + n_hyd_t : sl_t.stop] = True
+                    if np.any(th_free_m):
+                        th_cols = np.flatnonzero(th_free_m)
+                        for _th_it in range(2):
+                            H_th = H_csr_m[:, th_cols].tocsc()
+                            if H_th.nnz == 0:
+                                break
+                            sc_th = sc_m[th_cols]
+                            H_th_pu = H_th.copy()
+                            H_th_pu.data *= np.repeat(sc_th, np.diff(H_th_pu.indptr))
+                            rhs_th = np.asarray(H_th_pu.T @ (w_kkt_m * r_chk_m), dtype=np.float64).ravel()
+                            dg_th = sparse_col_sq_sum(H_th_pu, w_kkt_m)
+                            if float(np.max(np.abs(rhs_th) / np.maximum(dg_th, 1.0))) <= 1.0e-5:
+                                break
+                            G_th = (H_th_pu.T @ H_th_pu.multiply(w_kkt_m[:, None])).tocsc()
+                            G_th = G_th + diags(np.maximum(1.0e-8 * dg_th, 1.0e-10), format="csc")
+                            try:
+                                du_th, _ = NormalEquationSolver(assume_fixed_pattern=False).solve(G_th, rhs_th, return_factor_diag=False)
+                                if du_th is not None and du_th.size == th_cols.size and np.all(np.isfinite(du_th)):
+                                    base_th_obj = float(np.dot(w_kkt_m, r_chk_m * r_chk_m))
+                                    th_acc = False
+                                    for a_th in (1.0, 0.5, 0.25, 0.1):
+                                        cand_th = res.x.copy()
+                                        cand_th[th_cols] += a_th * du_th * sc_th
+                                        cand_th = _clip_fn(res.x, cand_th)
+                                        if not _valid_fn(cand_th):
+                                            continue
+                                        ze_th, r_th = _eval_fn(cand_th)
+                                        eq_sc_safe = np.maximum(eq_sc, 1.0e-12) if eq_rows.size > 0 else np.empty(0, dtype=np.float64)
+                                        eq_th_max = (
+                                            float(np.max(np.abs(r_th[eq_rows]) / eq_sc_safe))
+                                            if eq_rows.size > 0
+                                            else 0.0
+                                        )
+                                        eq_cur_max = (
+                                            float(np.max(np.abs(r_chk_m[eq_rows]) / eq_sc_safe))
+                                            if eq_rows.size > 0
+                                            else 0.0
+                                        )
+                                        eq_th_ok = eq_rows.size == 0 or eq_th_max <= max(2.0e-3, eq_cur_max * 1.05)
+                                        if eq_th_ok and float(np.dot(w_kkt_m, r_th * r_th)) < base_th_obj:
+                                            res.x = cand_th
+                                            res.z_est = ze_th
+                                            res.residual = r_th
+                                            res.objective = float(self._weighted_objective(w_cur, r_th))
+                                            res.residual_inf = float(np.linalg.norm(r_th, np.inf)) if r_th.size else 0.0
+                                            res.H = self._multi_energy_jacobian_sparse(cand_th)[rows_arr]
+                                            res.gain = None
+                                            res._factor_deferred = True
+                                            if eq_rows.size > 0:
+                                                final_me_zi = eq_th_max
+                                            # 热力子空间消元原地更新了 res.x / res.H，必须同步失效所有绑定旧 id(res) 的因子、阈值、杠杆与割线缓存
+                                            self._last_estimate_cholmod_factor = None
+                                            self._last_estimate_linear_factor = None
+                                            self._last_factor_snapshot = None
+                                            for _th_ca in (
+                                                "_last_adaptive_bad_threshold",
+                                                "_last_adaptive_bad_groups",
+                                                "_last_leverage_cache",
+                                                "_last_me_critical_mask",
+                                                "_last_me_bdr_secant_cache",
+                                            ):
+                                                _th_cv = getattr(self, _th_ca, None)
+                                                if isinstance(_th_cv, tuple) and len(_th_cv) >= 1 and _th_cv[0] == id(res):
+                                                    setattr(self, _th_ca, None)
+                                            H_csr_m = res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr()
+                                            r_chk_m = r_th
+                                            th_acc = True
+                                            break
+                                    if th_acc:
+                                        continue
+                            except Exception as _sup_exc:
+                                warn_suppressed_exception("多能热力子空间 KKT 修正试探", _sup_exc)
+                            break
+                    H_pu_m = H_csr_m.copy()
+                    if H_pu_m.nnz > 0:
+                        H_pu_m.data = H_csr_m.data * sc_m[H_csr_m.indices]
+                    # 计算带等式约束流形上的真实拉格朗日 KKT 残差 g_L = H_neq^T W_neq r_neq + H_eq^T lambda*：
+                    # 求解稀疏正定正规对偶系统 (H_eq H_eq^T + delta * I) lambda* = -H_eq g_neq，消除 5,000 行截断以支撑十万维全能域流形认证
+                    w_neq_m = w_kkt_m.copy()
+                    w_neq_m[eq_rows] = 0.0
+                    rhs_pu_m = np.asarray(H_pu_m.T @ (w_neq_m * r_chk_m), dtype=np.float64).ravel()
+                    if eq_rows.size > 0:
+                        try:
+                            H_eq_pu = H_pu_m[eq_rows].tocsr()
+                            if H_eq_pu.nnz > 0:
+                                rhs_eq_dual = -np.asarray(H_eq_pu @ rhs_pu_m, dtype=np.float64).ravel()
+                                G_dual = (H_eq_pu @ H_eq_pu.T).tocsc()
+                                reg_dual = np.maximum(1.0e-9 * np.asarray(G_dual.diagonal(), dtype=np.float64), 1.0e-10)
+                                G_dual = G_dual + diags(reg_dual, format="csc")
+                                lam_star, _ = NormalEquationSolver(assume_fixed_pattern=False).solve(
+                                    G_dual, rhs_eq_dual, return_factor_diag=False
+                                )
+                                if lam_star is not None and lam_star.size == eq_rows.size and np.all(np.isfinite(lam_star)):
+                                    rhs_pu_m = rhs_pu_m + np.asarray(H_eq_pu.T @ lam_star, dtype=np.float64).ravel()
+                        except Exception:
+                            pass
+                    # 切空间 KKT 分子与分母严格同口径采用非等式权重 w_neq_m，杜绝硬等式权重 1e6~1e8 人为压小 KKT 梯度比误翻收敛
+                    diag_pu_m = sparse_col_sq_sum(H_pu_m, w_neq_m)
+                    if me_v_cols.size:
+                        vp_m = res.x[me_v_cols]
+                        v_pin_m = me_v_cols[((vp_m <= v_lo + 1.0e-4) & (rhs_pu_m[me_v_cols] < 0.0)) | ((vp_m >= v_hi - 1.0e-4) & (rhs_pu_m[me_v_cols] > 0.0))]
+                        if v_pin_m.size:
+                            rhs_pu_m[v_pin_m] = 0.0
+                    if me_a_cols.size:
+                        ap_m = res.x[me_a_cols]
+                        a_pin_m = me_a_cols[((ap_m <= a_lo + 1.0e-4) & (rhs_pu_m[me_a_cols] < 0.0)) | ((ap_m >= a_hi - 1.0e-4) & (rhs_pu_m[me_a_cols] > 0.0))]
+                        if a_pin_m.size:
+                            rhs_pu_m[a_pin_m] = 0.0
+                    cpl_t_k = getattr(self, "_multi_energy_coupling_temp_cols", np.empty(0, dtype=np.int64))
+                    if cpl_t_k.size:
+                        ct_lo_k, ct_hi_k = getattr(self, "_multi_energy_coupling_temp_bounds", (-40.0, 280.0))
+                        ct_v_k = res.x[cpl_t_k]
+                        ct_tol_k = 1.0e-4 * sc_m[cpl_t_k]
+                        ct_pin_k = cpl_t_k[((ct_v_k <= float(ct_lo_k) + ct_tol_k) & (rhs_pu_m[cpl_t_k] < 0.0)) | ((ct_v_k >= float(ct_hi_k) - ct_tol_k) & (rhs_pu_m[cpl_t_k] > 0.0))]
+                        if ct_pin_k.size:
+                            rhs_pu_m[ct_pin_k] = 0.0
+                    for fk_k, fest_k in self.fluid_estimators.items():
+                        sl_k = self.fluid_state_slices.get(fk_k)
+                        b_fn_k = getattr(fest_k, "state_bounds", None)
+                        if sl_k is not None and callable(b_fn_k):
+                            lo_k, hi_k = b_fn_k()
+                            if lo_k.size == (sl_k.stop - sl_k.start):
+                                lo_eff_k = lo_k.copy()
+                                if fest_k.n_potential > 0:
+                                    lo_eff_k[: fest_k.n_potential] = np.maximum(lo_eff_k[: fest_k.n_potential], 1.0e-12)
+                                xf_k = res.x[sl_k]
+                                tol_k = 1.0e-4 * sc_m[sl_k]
+                                f_pin_k = ((xf_k <= lo_eff_k + tol_k) & (rhs_pu_m[sl_k] < 0.0)) | ((xf_k >= hi_k - tol_k) & (rhs_pu_m[sl_k] > 0.0))
+                                if np.any(f_pin_k):
+                                    rhs_pu_m[sl_k][f_pin_k] = 0.0
+                    kkt_me_sc = float(np.max(np.abs(rhs_pu_m) / np.maximum(diag_pu_m, 1.0))) if rhs_pu_m.size else 0.0
+                    obs_me_kkt = getattr(res, "observability", None)
+                    if kkt_me_sc <= max(5.0e-4, 500.0 * float(self.tol)) and (obs_me_kkt is None or bool(obs_me_kkt.observable)):
+                        res.converged = True
+                        res.max_correction = min(float(res.max_correction), kkt_me_sc)
+                        self.multi_energy_estimate_result = res
+            for fk_p, old_it_p in saved_fluid_iters.items():
+                fest_p = self.fluid_estimators.get(fk_p)
+                if fest_p is not None:
+                    fest_p._cur_solve_iter = old_it_p
+            return res
+        except BaseException:
+            for fk_w, snap_w in _saved_snaps_w.items():
+                fest_w = self.fluid_estimators.get(fk_w)
+                if fest_w is not None and hasattr(fest_w, "restore_runtime_state"):
+                    fest_w.restore_runtime_state(snap_w)
+            raise
+        finally:
+            for fk_w, old_it_w in _saved_it_w.items():
+                fest_w = self.fluid_estimators.get(fk_w)
+                if fest_w is not None:
+                    fest_w._cur_solve_iter = old_it_w
 
     @staticmethod
     def _local_observability_result(H, state_count: int, measurement_count: int) -> ObservabilityResult:
@@ -6878,13 +7057,25 @@ class MultiEnergyEstimatorMixin:
                             int(non_empty.size),
                         )
                 if not observability.observable:
-                    # 仅当全部弱状态列均属于已验证的被动热力/蒸汽温度或比焓零流列（或在混合流形上由全局满秩保障的被动流量列）时豁免，
-                    # 严禁无条件覆写电侧/水力压头等真实不可观测缺秩
+                    # 仅对真正缺秩/近零奇异的弱状态列（按 deficiency 截断并辅以奇异值门槛，剔除附带的健康列）判定是否可豁免；
+                    # 仅允许豁免被动热力/蒸汽温度或比焓零流列（>= base_th_o），或在混合流形上由全局满秩保障的被动管段流量列（[base_pf_o, base_th_o)），
+                    # 严禁豁免电侧、水力压头（< n_pot_o）或受控源/压控支路流量列（[n_pot_o, base_pf_o)）的真实不可观测缺秩
                     weak_cols = list(getattr(observability, "weak_states", ()) or ())
-                    weak_col_ids = [
-                        int(c[0]) if isinstance(c, (tuple, list)) and len(c) > 0 else int(c)
-                        for c in weak_cols
-                    ]
+                    n_def_o = max(1, int(getattr(observability, "deficiency", 0) or 0))
+                    sv_all_o = np.asarray(getattr(observability, "singular_values", ()), dtype=np.float64)
+                    sv_max_o = float(np.max(sv_all_o)) if sv_all_o.size else 1.0
+                    sv_cut_o = max(1.0e-5, 1.0e-6 * sv_max_o)
+                    weak_col_ids: List[int] = []
+                    for _wi, _wc in enumerate(weak_cols):
+                        if isinstance(_wc, (tuple, list)) and len(_wc) >= 2:
+                            _col_i = int(_wc[0])
+                            _sv_i = float(_wc[1])
+                            if _wi < n_def_o or _sv_i <= sv_cut_o:
+                                weak_col_ids.append(_col_i)
+                        elif _wi < n_def_o:
+                            weak_col_ids.append(
+                                int(_wc[0]) if isinstance(_wc, (tuple, list)) and len(_wc) > 0 else int(_wc)
+                            )
                     exempt_passive_only = False
                     if weak_col_ids:
                         matched_fest = None
@@ -6894,13 +7085,19 @@ class MultiEnergyEstimatorMixin:
                                 break
                         if matched_fest is not None:
                             n_pot_o = int(getattr(matched_fest, "n_potential", 0))
-                            base_th_o = int(getattr(matched_fest, "base_supply_temperature", n_pot_o))
-                            # 允许豁免：热/汽迎风零流下游温度/比焓列（>= base_supply_temperature），或混合列式零流被动支路列
-                            exempt_passive_only = all(c >= n_pot_o for c in weak_col_ids) and (
-                                bool(getattr(matched_fest.network, "thermal", False))
-                                or bool(getattr(matched_fest.network, "steam", False))
-                                or bool(getattr(matched_fest, "_mixed_active", lambda: False)())
-                            ) and all(c >= base_th_o or bool(getattr(matched_fest, "_mixed_active", lambda: False)()) for c in weak_col_ids)
+                            base_pf_o = int(getattr(matched_fest, "base_passive_flow", n_pot_o))
+                            base_th_o = int(
+                                getattr(matched_fest, "base_supply_temperature", int(matched_fest.state_count))
+                            )
+                            is_th_or_st = bool(getattr(matched_fest.network, "thermal", False)) or bool(
+                                getattr(matched_fest.network, "steam", False)
+                            )
+                            is_mixed_o = bool(getattr(matched_fest, "_mixed_active", lambda: False)())
+                            exempt_passive_only = all(
+                                (is_th_or_st and c >= base_th_o)
+                                or (is_mixed_o and base_pf_o <= c < base_th_o)
+                                for c in weak_col_ids
+                            )
                     if exempt_passive_only:
                         observability = ObservabilityResult(
                             True,
@@ -7300,10 +7497,35 @@ class MultiEnergyEstimatorMixin:
                     self._last_factor_snapshot = None
                 if _fe_res is not None and bool(getattr(_fe_res, "converged", False)):
                     if int(_fe_res.residual.size) == int(self._multi_energy_measurement_table.idx.size):
-                        _fe_res._is_multi_energy = True
-                        _fe_res.multi_energy_rows = np.arange(int(_fe_res.residual.size), dtype=np.int64)
-                        self.multi_energy_estimate_result = _fe_res
-                        result = _fe_res
+                        # 对齐多能重编 idx 的测量表、0.5*sum(w*r^2) 目标口径与保护掩码契约
+                        _me_wrapped = EstimateResult(
+                            converged=_fe_res.converged,
+                            iterations=_fe_res.iterations,
+                            objective=0.5 * float(_fe_res.objective),
+                            max_correction=_fe_res.max_correction,
+                            residual_inf=_fe_res.residual_inf,
+                            x=_fe_res.x,
+                            z_est=_fe_res.z_est,
+                            residual=_fe_res.residual,
+                            H=_fe_res.H,
+                            gain=_fe_res.gain,
+                            measurements=TableBackedMeasurementList(
+                                self._multi_energy_measurement_table,
+                                normalized=False,
+                            ),
+                            observability=_fe_res.observability,
+                            measurement_table=self._multi_energy_measurement_table,
+                        )
+                        _me_wrapped._is_multi_energy = True
+                        _me_wrapped.multi_energy_rows = np.arange(int(_fe_res.residual.size), dtype=np.int64)
+                        _fe_scales_w = getattr(_fe_res, "_state_base_scales", None)
+                        if _fe_scales_w is not None:
+                            _me_wrapped._state_base_scales = np.asarray(_fe_scales_w, dtype=np.float64).copy()
+                        self._last_estimate_cholmod_factor = None
+                        self._last_estimate_linear_factor = None
+                        self._last_factor_snapshot = None
+                        self.multi_energy_estimate_result = _me_wrapped
+                        result = _me_wrapped
             if result is None:
                 result = self._estimate_multi_energy(
                     verbose=verbose,
@@ -7688,7 +7910,10 @@ class MultiEnergyEstimatorMixin:
                 "factor_snapshot": getattr(self, "_last_factor_snapshot", None),
                 "cholmod_factor": getattr(self, "_last_estimate_cholmod_factor", None),
                 "linear_factor": getattr(self, "_last_estimate_linear_factor", None),
+                "aat_runtime": getattr(self, "_last_estimate_aat_runtime", None),
                 "estimate_result": getattr(self, "multi_energy_estimate_result", None),
+                "obs_result": getattr(self, "multi_energy_observability_result", None),
+                "obs_cache": getattr(self, "_multi_energy_observability_cache", None),
             }
 
         def _restore_me_fluid_states(snap: Dict[str, Any]) -> None:
@@ -7712,11 +7937,17 @@ class MultiEnergyEstimatorMixin:
                     self._last_factor_snapshot = None
                     self._last_estimate_cholmod_factor = None
                     self._last_estimate_linear_factor = None
+                    self._last_estimate_aat_runtime = None
                 else:
                     self._last_factor_snapshot = saved_fs
                     self._last_estimate_cholmod_factor = snap.get("cholmod_factor")
                     self._last_estimate_linear_factor = snap.get("linear_factor")
+                    self._last_estimate_aat_runtime = snap.get("aat_runtime")
                 self.multi_energy_estimate_result = snap.get("estimate_result")
+                if "obs_result" in snap:
+                    self.multi_energy_observability_result = snap.get("obs_result")
+                if "obs_cache" in snap:
+                    self._multi_energy_observability_cache = snap.get("obs_cache")
             if "me_inc_state" in locals():
                 me_inc_state["ctx"] = None
 
@@ -7818,6 +8049,9 @@ class MultiEnergyEstimatorMixin:
                 )
             ):
                 result = rescue_res
+                for g_mod_ok in saved_rescue_rows:
+                    reanchored_me_global_rows.add(int(g_mod_ok))
+                    me_is_pseudo[int(g_mod_ok)] = True
                 need_identify = True
                 unconverged_streak = 0
                 if result.converged:
@@ -7985,11 +8219,135 @@ class MultiEnergyEstimatorMixin:
                     for pidx_l in np.flatnonzero(inc_leaf_e).tolist():
                         leaf_cols_c.add(int(sl_l.start + fest_l.base_passive_flow + pidx_l))
             pseudo_w_c = float(getattr(self, "pseudo_measurement_weight_pq", 0.01))
+            ts_code_c = int(MEAS_TYPE_CODES.get("T_SUPPLY", -9999))
+            tr_code_c = int(MEAS_TYPE_CODES.get("T_RETURN", -9999))
+            # 预构建热网邻域辅助映射，用于活跃盒约束（Active Box-KKT）下温度伪临界行的客观物理裁决
+            heat_box_ctx_c: List[Tuple[slice, slice, Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]] = []
+            for fk_ht, fest_ht in self.fluid_estimators.items():
+                if not bool(getattr(fest_ht.network, "thermal", False)):
+                    continue
+                sl_ht_s = self.fluid_state_slices.get(fk_ht)
+                sl_ht_m = self.fluid_measurement_slices.get(fk_ht)
+                if sl_ht_s is None or sl_ht_m is None:
+                    continue
+                net_ht = fest_ht.network
+                bt_ht = int(fest_ht.base_temperature)
+                bh_ht = int(fest_ht.base_enthalpy)
+                if bh_ht <= bt_ht:
+                    continue
+                t_state_ht = np.asarray(result.x[sl_ht_s.start + bt_ht : sl_ht_s.start + bh_ht], dtype=np.float64)
+                ts_idx_ht = np.asarray(net_ht.supply_temperature_state_by_node, dtype=np.int64)
+                tr_idx_ht = np.asarray(net_ht.return_temperature_state_by_node, dtype=np.int64)
+                ts_nodes_ht = t_state_ht[ts_idx_ht]
+                tr_nodes_ht = t_state_ht[tr_idx_ht]
+                med_ts_ht = float(np.median(ts_nodes_ht)) if ts_nodes_ht.size else 80.0
+                med_tr_ht = float(np.median(tr_nodes_ht)) if tr_nodes_ht.size else 50.0
+                mad_ts_ht = (
+                    max(1.4826 * float(np.median(np.abs(ts_nodes_ht - med_ts_ht))), 1.0)
+                    if ts_nodes_ht.size
+                    else 1.0
+                )
+                mad_tr_ht = (
+                    max(1.4826 * float(np.median(np.abs(tr_nodes_ht - med_tr_ht))), 1.0)
+                    if tr_nodes_ht.size
+                    else 1.0
+                )
+                heat_box_ctx_c.append(
+                    (sl_ht_s, sl_ht_m, fest_ht, ts_nodes_ht, tr_nodes_ht, ts_idx_ht, tr_idx_ht, mad_ts_ht, mad_tr_ht)
+                )
             for lp, nw in pairs_c:
                 gr = int(rows[lp])
                 reanchored_me_global_rows.add(gr)
                 row_cols_c = set(int(c) for c in H_c_csr.indices[H_c_csr.indptr[lp] : H_c_csr.indptr[lp + 1]].tolist())
-                if bool(getattr(self, "CERT_PSEUDO_PRIOR", True)) and flow_codes_c and int(mt_all_c[gr]) in flow_codes_c and (row_cols_c & leaf_cols_c):
+                mt_gr_c = int(mt_all_c[gr])
+                handled_thermal_box_c = False
+                if (
+                    heat_box_ctx_c
+                    and mt_gr_c in (ts_code_c, tr_code_c)
+                    and float(strength_c[lp]) >= max(10.0, 3.0 * float(threshold))
+                ):
+                    z_meas_c = float(self._multi_energy_z[gr])
+                    for (
+                        sl_ht_s,
+                        sl_ht_m,
+                        fest_ht,
+                        ts_nodes_ht,
+                        tr_nodes_ht,
+                        ts_idx_ht,
+                        tr_idx_ht,
+                        mad_ts_ht,
+                        mad_tr_ht,
+                    ) in heat_box_ctx_c:
+                        if not (int(sl_ht_m.start) <= gr < int(sl_ht_m.stop)):
+                            continue
+                        bt_ht = int(fest_ht.base_temperature)
+                        bh_ht = int(fest_ht.base_enthalpy)
+                        t_cols_hit = [
+                            c for c in row_cols_c if (int(sl_ht_s.start) + bt_ht) <= c < (int(sl_ht_s.start) + bh_ht)
+                        ]
+                        if len(t_cols_hit) != 1:
+                            continue
+                        t_col_g = int(t_cols_hit[0])
+                        t_loc_idx = t_col_g - (int(sl_ht_s.start) + bt_ht)
+                        is_tr_meas = mt_gr_c == tr_code_c
+                        match_nodes = np.flatnonzero((tr_idx_ht if is_tr_meas else ts_idx_ht) == t_loc_idx)
+                        if match_nodes.size == 0:
+                            continue
+                        node_p_ht = int(match_nodes[0])
+                        lo_col_ht = float(lo_me[t_col_g])
+                        hi_col_ht = float(hi_me[t_col_g])
+                        # 铁证 1：局域热力学顺序铁律（同节点回水温显著高于供水温，或供水温显著低于回水温）
+                        ts_self = float(ts_nodes_ht[node_p_ht])
+                        tr_self = float(tr_nodes_ht[node_p_ht])
+                        thermo_order_conflict = (
+                            (is_tr_meas and z_meas_c > ts_self + 5.0)
+                            or ((not is_tr_meas) and z_meas_c < tr_self - 5.0)
+                        )
+                        # 铁证 2：1 跳拓扑邻域与全网鲁棒一致性检验（单点孤立撞界 vs 连通片区真实集体温升）
+                        net_ht = fest_ht.network
+                        ei_ht = np.asarray(net_ht.edge_i, dtype=np.int64)
+                        ej_ht = np.asarray(net_ht.edge_j, dtype=np.int64)
+                        nb_nodes_ht = np.unique(
+                            np.concatenate((ej_ht[ei_ht == node_p_ht], ei_ht[ej_ht == node_p_ht]))
+                        )
+                        nb_nodes_ht = nb_nodes_ht[nb_nodes_ht != node_p_ht]
+                        ref_arr_ht = tr_nodes_ht if is_tr_meas else ts_nodes_ht
+                        mad_ref_ht = mad_tr_ht if is_tr_meas else mad_ts_ht
+                        nb_vals_ht = ref_arr_ht[nb_nodes_ht] if nb_nodes_ht.size else np.empty(0, dtype=np.float64)
+                        t_nb_med = float(np.median(nb_vals_ht)) if nb_vals_ht.size else float(np.median(ref_arr_ht))
+                        isolated_box_outlier = False
+                        if np.isfinite(lo_col_ht) and np.isfinite(hi_col_ht) and hi_col_ht > lo_col_ht:
+                            margin_ht = max(5.0, 0.08 * (hi_col_ht - lo_col_ht))
+                            if (lo_col_ht + margin_ht) <= t_nb_med <= (hi_col_ht - margin_ht):
+                                if abs(z_meas_c - t_nb_med) >= max(15.0, 6.0 * mad_ref_ht):
+                                    isolated_box_outlier = True
+                        if thermo_order_conflict or isolated_box_outlier:
+                            t_anchor = t_nb_med
+                            if np.isfinite(lo_col_ht) and np.isfinite(hi_col_ht) and hi_col_ht > lo_col_ht + 1.0e-2:
+                                t_anchor = float(np.clip(t_anchor, lo_col_ht + 1.0e-3, hi_col_ht - 1.0e-3))
+                            try:
+                                meas_obj_c = measurement_from_table_row(tbl_me_c, gr)
+                                removed.append(
+                                    BadDataItem(
+                                        measurement=meas_obj_c,
+                                        residual=float(result.residual[lp]),
+                                        normalized_residual=float(strength_c[lp]),
+                                        estimated_value=float(result.z_est[lp]) if result.z_est is not None else float("nan"),
+                                        measured_value=z_meas_c,
+                                        row_pos=int(lp),
+                                    )
+                                )
+                                removed_global_rows.append(-1)
+                            except Exception:
+                                pass
+                            self._multi_energy_z[gr] = t_anchor
+                            self._multi_energy_weight[gr] = min(float(self._multi_energy_weight[gr]), 1.0e-4)
+                            me_is_pseudo[gr] = True
+                            handled_thermal_box_c = True
+                        break
+                if handled_thermal_box_c:
+                    continue
+                if bool(getattr(self, "CERT_PSEUDO_PRIOR", True)) and flow_codes_c and mt_gr_c in flow_codes_c and (row_cols_c & leaf_cols_c):
                     try:
                         meas_obj_c = measurement_from_table_row(tbl_me_c, gr)
                         removed.append(
@@ -8030,15 +8388,22 @@ class MultiEnergyEstimatorMixin:
                 if (res_c.residual is not None and res_c.residual.size == rows.size and np.any(ext_m_c))
                 else float(res_c.objective)
             )
+            expected_cert_drop_c = max(50.0, 0.5 * len(pairs_c) * (float(threshold) ** 2))
             if (
                 np.isfinite(new_obj_c)
                 and res_c.x is not None
                 and np.all(np.isfinite(res_c.x))
-                and (not np.isfinite(prev_obj_c) or new_obj_c < 0.80 * prev_obj_c)
+                and (
+                    not np.isfinite(prev_obj_c)
+                    or new_obj_c < 0.85 * prev_obj_c
+                    or (prev_obj_c - new_obj_c) >= expected_cert_drop_c
+                )
             ):
                 result = res_c
                 if result.converged or bool(getattr(result, "_iter_capped", False)):
                     unconverged_streak = 0
+                me_capped_stall_streak = 0
+                me_micro_stall_streak = 0
                 consecutive_me_rejected = 0
                 failed_trial_solves = 0
                 me_inc_state["ctx"] = None
@@ -8057,6 +8422,8 @@ class MultiEnergyEstimatorMixin:
 
         me_micro_stall_streak = 0
         me_capped_stall_streak = 0
+        me_cert_early_rounds = 0
+        last_me_abs_drop = 0.0
         me_fast_screen_used = False
         me_need_final_full_verify = False
         me_global_row_thr = np.full(int(self.multi_energy_measurement_count), np.nan, dtype=np.float64)
@@ -8109,10 +8476,14 @@ class MultiEnergyEstimatorMixin:
             cur_x_me = seed_res.x
             cur_r_me = seed_res.residual
             out_res_me = seed_res
+            snap_sec_me_init = _snapshot_me_fluid_states()
+            sec_me_improved = False
             try:
                 c_mult_seq = (1.8,) if final_unbounded else (3.8, 2.5, 1.8)
                 sec_idx_me = np.flatnonzero(real_sec_me)
+                wb_me = np.floor(np.log10(np.maximum(saved_rows_w[sec_idx_me], 1.0e-12))).astype(np.int64)
                 for stg_me_i, c_mult_me in enumerate(c_mult_seq):
+                    w_prev_me = w_work_me.copy()
                     if not build_bucketed_cauchy_secant_weights(
                         w_work_me,
                         cur_r_me,
@@ -8123,8 +8494,10 @@ class MultiEnergyEstimatorMixin:
                         min_atten=1.0e-6,
                         stat_mask=stat_sec_me,
                         fallback_global=True,
+                        fixed_bucket_ids=wb_me,
                     ):
                         break
+                    snap_stg_me = _snapshot_me_fluid_states()
                     self._multi_energy_weight[rows] = w_work_me
                     sec_me_fin = self._estimate_multi_energy(
                         x0=cur_x_me,
@@ -8151,17 +8524,31 @@ class MultiEnergyEstimatorMixin:
                     if sec_me_fin.converged:
                         sec_me_fin._robust_reweighted_converged = True
                         out_res_me = sec_me_fin
+                        sec_me_improved = True
                         break
-                    if sec_me_fin.x is not None and np.all(np.isfinite(sec_me_fin.x)) and sec_me_fin.residual is not None:
+                    if (
+                        sec_me_fin.x is not None
+                        and np.all(np.isfinite(sec_me_fin.x))
+                        and sec_me_fin.residual is not None
+                        and np.isfinite(sec_me_fin.objective)
+                        and (not np.isfinite(out_res_me.objective) or sec_me_fin.objective < out_res_me.objective)
+                    ):
                         cur_x_me = sec_me_fin.x
                         cur_r_me = sec_me_fin.residual
                         out_res_me = sec_me_fin
+                        sec_me_improved = True
+                    else:
+                        w_work_me = w_prev_me
+                        _restore_me_fluid_states(snap_stg_me)
+                if not sec_me_improved:
+                    _restore_me_fluid_states(snap_sec_me_init)
             finally:
                 self._multi_energy_weight[rows] = saved_rows_w
             return out_res_me
 
         me_defer_recov = 0
         me_exact_exit_refinements = 0
+        me_spurious_flat_escape_tried = False
         # 缓存最近一次针对 (len(removed), id(result)) 执行过的无截断终端精算及其流体状态快照，
         # 避免 _try_me_exact_alm_before_exit 回滚或采纳后立刻在主循环外重复空跑一模一样的热启满迭代
         me_last_exact_exit_cache: Optional[Tuple[int, int, EstimateResult, Optional[Dict[str, Any]]]] = None
@@ -8169,7 +8556,7 @@ class MultiEnergyEstimatorMixin:
         def _try_me_exact_alm_before_exit() -> bool:
             """退出 BDR 主循环前，若当前解曾跳过终端 ALM 精确投影或受迭代步数截断，先精算复核再决定退出。"""
             nonlocal result, need_identify, me_fast_screen_used, me_need_final_full_verify, me_exact_exit_refinements, me_last_exact_exit_cache
-            if me_exact_exit_refinements >= 3:
+            if me_exact_exit_refinements >= 2:
                 return False
             if (
                 me_last_exact_exit_cache is not None
@@ -8191,13 +8578,15 @@ class MultiEnergyEstimatorMixin:
                 else np.nan
             )
             snap_ex_me = _snapshot_me_fluid_states()
+            # 若当前解已收敛仅缺终端 ALM 投影，限制热启复算最多 20 步（已收敛点 1~3 步即可进入 ALM 投影），避免 200 步空转
+            alm_only_cap = 20 if (result.converged and (not need_full_solve)) else None
             ex_res = self._estimate_multi_energy(
                 x0=_guarded_me_warm_start(result.x, rows)[0] if result.x is not None else None,
                 measurement_rows=rows,
                 verbose=verbose,
                 final_diagnostics=True,
                 observability=current_observability,
-                _max_iter_cap=None,
+                _max_iter_cap=alm_only_cap,
                 _skip_terminal_alm=False,
                 _allow_bdr_inexact_stop=False,
             )
@@ -8218,10 +8607,12 @@ class MultiEnergyEstimatorMixin:
                 me_last_exact_exit_cache = (len(removed), id(result), ex_res, snap_ex_after)
                 _restore_me_fluid_states(snap_ex_me)
                 return False
+            prev_obj_ex = float(result.objective) if np.isfinite(result.objective) else np.inf
             result = ex_res
             me_last_exact_exit_cache = (len(removed), id(result), result, None)
             cur_r = None if result.residual is None else np.asarray(result.residual, dtype=np.float64)
             # 若精算/ALM 投影显著降低了非保护量测的残差中位数（证明此前系半成品等式违约伪残差污染），释放脏尺度记忆
+            changed_meaningfully = True
             if (
                 prev_r is not None
                 and cur_r is not None
@@ -8236,6 +8627,61 @@ class MultiEnergyEstimatorMixin:
                     mem_bdr = getattr(self, "_bdr_bucket_scale_memory", None)
                     if isinstance(mem_bdr, dict):
                         mem_bdr.clear()
+                elif (
+                    alm_only_cap is not None
+                    and abs(float(result.objective) - prev_obj_ex) <= 1.0e-6 * (abs(prev_obj_ex) + 1.0)
+                    and cur_med_wr >= 0.995 * prev_med_wr
+                ):
+                    changed_meaningfully = False
+            me_inc_state["ctx"] = None
+            me_fast_screen_used = False
+            me_need_final_full_verify = True
+            if not changed_meaningfully:
+                return False
+            need_identify = True
+            return True
+
+        def _try_me_spurious_flat_escape() -> bool:
+            """删坏后热启动高残差伪局部极小值平启动逃逸：当删去严重粗差后热启残留巨幅目标且 BDR 停转时，
+            试探一次全平启动重算，仅当目标函数至少折半（< 0.5x）时采纳并重启新一轮 BDR 辨识。"""
+            nonlocal result, need_identify, me_fast_screen_used, me_need_final_full_verify, me_spurious_flat_escape_tried, me_last_exact_exit_cache
+            if me_spurious_flat_escape_tried or len(removed) <= 0:
+                return False
+            if result.x is None or (not np.isfinite(result.objective)):
+                return False
+            w_cur_sp = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+            n_real_sp = int(np.count_nonzero((w_cur_sp > 0.5) & (~me_is_pseudo[rows])))
+            if float(result.objective) <= max(500.0, 25.0 * max(n_real_sp, 1)):
+                return False
+            me_spurious_flat_escape_tried = True
+            snap_sp_me = _snapshot_me_fluid_states()
+            try:
+                esc_res = self._estimate_multi_energy(
+                    x0=self._multi_energy_initial_state(flat=True),
+                    measurement_rows=rows,
+                    verbose=verbose,
+                    final_diagnostics=True,
+                    observability=current_observability,
+                    _max_iter_cap=None,
+                    _skip_terminal_alm=False,
+                    _allow_bdr_inexact_stop=False,
+                )
+            except Exception:
+                _restore_me_fluid_states(snap_sp_me)
+                return False
+            if (
+                esc_res.x is None
+                or (not np.all(np.isfinite(esc_res.x)))
+                or (not np.isfinite(esc_res.objective))
+                or float(esc_res.objective) >= 0.5 * float(result.objective)
+            ):
+                _restore_me_fluid_states(snap_sp_me)
+                return False
+            result = esc_res
+            me_last_exact_exit_cache = (len(removed), id(result), result, None)
+            mem_bdr = getattr(self, "_bdr_bucket_scale_memory", None)
+            if isinstance(mem_bdr, dict):
+                mem_bdr.clear()
             me_inc_state["ctx"] = None
             me_fast_screen_used = False
             me_need_final_full_verify = True
@@ -8464,6 +8910,39 @@ class MultiEnergyEstimatorMixin:
                     cur_me_struct_rank = None
                     local_to_item = {int(it.row_pos): it for it in bad_items}
                     need_identify = False
+                    # 抢先解除活跃盒约束（Active Box-KKT）伪临界死残差底噪，防止单点贴盒粗差拖死全网目标与 BDR 相对降幅
+                    if (
+                        me_cert_early_rounds < 4
+                        and result.x is not None
+                        and result.residual is not None
+                        and np.isfinite(result.objective)
+                        and float(result.objective) >= 1.0e4
+                        and any(
+                            bool(getattr(fest_ec.network, "thermal", False))
+                            for fest_ec in self.fluid_estimators.values()
+                        )
+                    ):
+                        cm_early = getattr(self, "_last_me_critical_mask", None)
+                        crit_early = (
+                            cm_early[1]
+                            if (isinstance(cm_early, tuple) and len(cm_early) == 2 and cm_early[0] == id(result))
+                            else None
+                        )
+                        if crit_early is not None and int(np.asarray(crit_early).size) == int(rows.size):
+                            crit_real_e = (
+                                np.asarray(crit_early, dtype=bool)
+                                & (rows < ctrl_start)
+                                & (~me_is_pseudo[rows])
+                                & (cur_w > 0.0)
+                            )
+                            if np.any(crit_real_e):
+                                dead_crit_obj = 0.5 * float(
+                                    np.dot(cur_w[crit_real_e], result.residual[crit_real_e] ** 2)
+                                )
+                                if dead_crit_obj >= max(1.0e4, 0.15 * float(result.objective)):
+                                    me_cert_early_rounds += 1
+                                    if _try_me_feasibility_certificate():
+                                        continue
                 if not bad_items:
                     if me_fast_screen_used:
                         me_fast_screen_used = False
@@ -8476,6 +8955,8 @@ class MultiEnergyEstimatorMixin:
                     if _try_me_feasibility_certificate():
                         continue
                     if _try_me_exact_alm_before_exit():
+                        continue
+                    if _try_me_spurious_flat_escape():
                         continue
                     break
 
@@ -8550,6 +9031,8 @@ class MultiEnergyEstimatorMixin:
                     if _try_me_feasibility_certificate():
                         continue
                     if _try_me_exact_alm_before_exit():
+                        continue
+                    if _try_me_spurious_flat_escape():
                         continue
                     break
 
@@ -8744,24 +9227,31 @@ class MultiEnergyEstimatorMixin:
                 else:
                     cand_eff_ratios = [float(normalized[p]) / max(float(threshold), 1.0e-12) for p in cand_locals]
 
+                max_q_rem_cur = max(cand_eff_ratios) if cand_eff_ratios else 0.0
                 if auto_large_me_round_cap > 0 and (
                     result.converged
                     or bool(getattr(result, "_iter_capped", False))
                     or bool(getattr(result, "_coarse_stopped", False))
                     or me_round_idx > auto_large_me_round_cap
                 ):
-                    max_q_rem = max(cand_eff_ratios) if cand_eff_ratios else 0.0
-                    if me_round_idx > auto_large_me_round_cap or (me_round_idx > 25 and max_q_rem < 2.2):
+                    if me_round_idx > auto_large_me_round_cap or (me_round_idx > 25 and max_q_rem_cur < 2.2):
                         break
                 if (
                     (not result.converged)
                     and (
                         (me_round_idx >= 12 and me_micro_stall_streak >= 4)
-                        or (bdr_unconv_guard_enabled() and me_round_idx >= 5 and me_capped_stall_streak >= 2)
+                        or (
+                            bdr_unconv_guard_enabled()
+                            and me_round_idx >= 5
+                            and me_capped_stall_streak >= 2
+                            and not (max_q_rem_cur >= 10.0 and last_me_abs_drop >= 1.0)
+                        )
                     )
                 ):
-                    # 多能网限步态连续 2 轮目标降幅 <0.5%（或后半程连续 4 轮 <0.8%）时熔断冗余空转，
-                    # 立即移交终轮无截断精算 + 终端 ALM 投影与割线凸化（全尺度一致）
+                    # 停滞熔断前先排查是否存在未释放的活跃盒约束（Active Box-KKT）伪临界死底噪
+                    if _try_me_feasibility_certificate():
+                        continue
+                    # 多能网限步态连续停滞时移交终轮无截断精算 + 终端 ALM 投影与割线凸化（全尺度一致）
                     break
                 if (not result.converged) and me_round_idx >= 12:
                     strong_pairs = [(lp, rq) for lp, rq in zip(cand_locals, cand_eff_ratios) if rq >= 1.35]
@@ -9173,19 +9663,31 @@ class MultiEnergyEstimatorMixin:
                                 unconverged_streak = 0
                             else:
                                 unconverged_streak += 1
+                        me_abs_drop = (
+                            (prev_obj_accepted - float(result.objective))
+                            if (np.isfinite(prev_obj_accepted) and np.isfinite(result.objective))
+                            else 0.0
+                        )
+                        last_me_abs_drop = me_abs_drop
                         if not result.converged:
                             me_rel_drop = (
-                                (prev_obj_accepted - float(result.objective)) / max(abs(prev_obj_accepted), 1.0)
+                                me_abs_drop / max(abs(prev_obj_accepted), 1.0)
                                 if (np.isfinite(prev_obj_accepted) and np.isfinite(result.objective))
                                 else 0.0
                             )
+                            # 底噪平移不变 Woodbury 卡方改善下界：只要清除真粗差带来显著绝对卡方下降，绝不被高静态底噪误判停滞
+                            me_expected_chi2_drop = max(10.0, 0.5 * len(trial_locals) * (float(threshold) ** 2))
                             if bdr_unconv_guard_enabled():
-                                if bool(getattr(result, "_iter_capped", False)) and me_rel_drop < 0.005:
+                                if (
+                                    bool(getattr(result, "_iter_capped", False))
+                                    and me_rel_drop < 0.005
+                                    and me_abs_drop < me_expected_chi2_drop
+                                ):
                                     me_capped_stall_streak += 1
                                 else:
                                     me_capped_stall_streak = 0
                             if me_round_idx >= 10:
-                                if me_rel_drop < 0.008:
+                                if me_rel_drop < 0.008 and me_abs_drop < me_expected_chi2_drop:
                                     me_micro_stall_streak += 1
                                 else:
                                     me_micro_stall_streak = 0
@@ -9287,6 +9789,7 @@ class MultiEnergyEstimatorMixin:
                     break
             if (not result.converged) and me_rescue_rounds < 4 and _try_me_boundary_node_rescue():
                 me_rescue_rounds += 1
+            _try_me_feasibility_certificate()
 
             # 终轮精确求解严格服从用户指定的单轮迭代次数上限 self.max_iter（默认 200 次），不设人为硬截断；
             # 移除微型多能网 state_count >= 16 硬门槛，保证 4~15 维微型多能网同样享有完整的割线凸化与 Huber IRLS 稳健恢复链。
@@ -9446,6 +9949,10 @@ class MultiEnergyEstimatorMixin:
                         getattr(self, "_last_factor_snapshot", None),
                         getattr(self, "_last_estimate_cholmod_factor", None),
                         getattr(self, "_last_estimate_linear_factor", None),
+                        getattr(self, "_last_estimate_aat_runtime", None),
+                        getattr(self, "multi_energy_estimate_result", None),
+                        getattr(self, "multi_energy_observability_result", None),
+                        getattr(self, "_multi_energy_observability_cache", None),
                     )
 
                 def _run_me_ra_trial(ra_glob_rows: List[int]):
@@ -9473,7 +9980,7 @@ class MultiEnergyEstimatorMixin:
                     if ra_glob_rows:
                         self._multi_energy_weight[ra_glob_rows] = _me_ra_ctx["saved_w"]
                         self._multi_energy_z[ra_glob_rows] = _me_ra_ctx["saved_z"]
-                    fluid_snap_ra, saved_fs, saved_cf, saved_lf = snap_ra
+                    fluid_snap_ra, saved_fs, saved_cf, saved_lf, saved_rt, saved_er, saved_or, saved_oc = snap_ra
                     for _fk_ra, state_ra in fluid_snap_ra.items():
                         _fest_ra = self.fluid_estimators.get(_fk_ra)
                         if _fest_ra is not None:
@@ -9483,10 +9990,15 @@ class MultiEnergyEstimatorMixin:
                         self._last_factor_snapshot = None
                         self._last_estimate_cholmod_factor = None
                         self._last_estimate_linear_factor = None
+                        self._last_estimate_aat_runtime = None
                     else:
                         self._last_factor_snapshot = saved_fs
                         self._last_estimate_cholmod_factor = saved_cf
                         self._last_estimate_linear_factor = saved_lf
+                        self._last_estimate_aat_runtime = saved_rt
+                    self.multi_energy_estimate_result = saved_er
+                    self.multi_energy_observability_result = saved_or
+                    self._multi_energy_observability_cache = saved_oc
 
                 ra_me_ok, ra_me_res, ra_pos_list, _ = run_transactional_post_bdr_re_inclusion(
                     result,

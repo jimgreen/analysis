@@ -1265,8 +1265,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 and int(np.asarray(self._ac_sub_estimator.active_z).size) == 0
                 and len(getattr(self._ac_sub_estimator, "measurements", ()) or ()) > 0
             ):
-                if hasattr(self._ac_sub_estimator, "_prepare_measurements"):
-                    self._ac_sub_estimator._prepare_measurements()
+                if hasattr(self._ac_sub_estimator, "finalize_prepare"):
+                    self._ac_sub_estimator.finalize_prepare(prepare_active_measurements=True)
             self._adopt_delegate(self._ac_sub_estimator, "ac")
             return True
         if self._dc_sub_estimator is not None and self._ac_sub_estimator is None:
@@ -1275,8 +1275,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 and int(np.asarray(self._dc_sub_estimator.active_z).size) == 0
                 and len(getattr(self._dc_sub_estimator, "measurements", ()) or ()) > 0
             ):
-                if hasattr(self._dc_sub_estimator, "_prepare_measurements"):
-                    self._dc_sub_estimator._prepare_measurements()
+                if hasattr(self._dc_sub_estimator, "finalize_prepare"):
+                    self._dc_sub_estimator.finalize_prepare(prepare_active_measurements=True)
             self._adopt_delegate(self._dc_sub_estimator, "dc")
             return True
         return False
@@ -1356,6 +1356,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             self._active_dc_delegated_row_mask = np.array([], dtype=bool)
         else:
             self._adopt_delegate_active_partition(side)
+        self.active_measurement_rows = getattr(delegate, "active_measurement_rows", None)
+        self._prefilter_reasons = getattr(delegate, "_prefilter_reasons", None)
         if side == "ac":
             self.ac_state_cols = np.arange(self.n_state, dtype=np.int32)
             self.dc_state_cols = np.array([], dtype=np.int32)
@@ -1608,9 +1610,24 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         all_convs = getattr(getattr(self, "network", None), "dcac_converters", ()) or ()
         if all_convs:
             alive_names = {str(conv.name) for conv in getattr(self, "dcac_converters", ())}
-            dead_conv_names = {str(conv.name) for conv in all_convs if str(conv.name) not in alive_names}
-            if dead_conv_names:
+            dead_convs = [conv for conv in all_convs if str(conv.name) not in alive_names]
+            if dead_convs:
+                dead_conv_names = {str(conv.name) for conv in dead_convs}
                 dead_names.setdefault(int(DEVICE_TYPE_DCACConverter), set()).update(dead_conv_names)
+                ac_sub = getattr(self, "_ac_sub_estimator", None)
+                dc_sub = getattr(self, "_dc_sub_estimator", None)
+                ac_u_sc = float(getattr(ac_sub, "u_scale", getattr(self, "u_scale", 1.0))) if ac_sub is not None else float(getattr(self, "u_scale", 1.0))
+                dc_u_sc = float(getattr(dc_sub, "u_scale", getattr(self, "u_scale", 1.0))) if dc_sub is not None else float(getattr(self, "u_scale", 1.0))
+                ac_nids = np.asarray([int(conv.ac_node) for conv in dead_convs], dtype=np.int64)
+                dc_nids = np.asarray([int(conv.dc_node) for conv in dead_convs], dtype=np.int64)
+                ac_vbs = self._ac_voltage_base_array(ac_nids) * ac_u_sc
+                dc_vbs = self._dc_voltage_base_array(dc_nids) * dc_u_sc
+                sc_map = dead_scales.setdefault(int(DEVICE_TYPE_DCACConverter), {})
+                for conv_d, v_ac_s, v_dc_s in zip(dead_convs, ac_vbs.tolist(), dc_vbs.tolist()):
+                    sc_map[str(conv_d.name)] = (
+                        float(v_ac_s) if (np.isfinite(v_ac_s) and abs(v_ac_s) > 1e-12) else 1.0,
+                        float(v_dc_s) if (np.isfinite(v_dc_s) and abs(v_dc_s) > 1e-12) else 1.0,
+                    )
         return dead_names, dead_scales
 
     def _disable_unavailable_measurements(self) -> None:
@@ -2337,18 +2354,37 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     dc_rows = dc_rows[in_r]
                     node_ids = dcac_dc_node[d_idx[in_r].astype(np.intp, copy=False)]
                     dc = self._dc_sub_estimator
-                    dc_ids = np.asarray(getattr(dc, "_node_idx_by_pos", np.empty(0, dtype=np.int64)), dtype=np.int64)
-                    if dc_ids.size:
-                        order = np.argsort(dc_ids)
-                        sorted_ids = dc_ids[order]
-                        loc = np.searchsorted(sorted_ids, node_ids)
-                        ok = (loc >= 0) & (loc < sorted_ids.size)
+                    # 优先使用全存活原始直流节点映射表，确保经闭合开关/零阻抗支路合并的非代表节点也能匹配至 solver_pos
+                    dc_lookup_ids = np.asarray(
+                        getattr(dc, "_node_idx_lookup_ids", np.empty(0, dtype=np.int64)),
+                        dtype=np.int64,
+                    )
+                    dc_lookup_pos = np.asarray(
+                        getattr(dc, "_node_idx_lookup_pos", np.empty(0, dtype=np.int64)),
+                        dtype=np.int64,
+                    )
+                    if dc_lookup_ids.size and dc_lookup_pos.size == dc_lookup_ids.size:
+                        loc = np.searchsorted(dc_lookup_ids, node_ids)
+                        ok = (loc >= 0) & (loc < dc_lookup_ids.size)
                         if np.any(ok):
                             ok_locs = loc[ok].astype(np.intp, copy=False)
-                            ok[ok] = sorted_ids[ok_locs] == node_ids[ok]
+                            ok[ok] = dc_lookup_ids[ok_locs] == node_ids[ok]
                         if np.any(ok):
-                            dc._extra_voltage_sample_pos = order[loc[ok].astype(np.intp, copy=False)].astype(np.int32, copy=False)
+                            dc._extra_voltage_sample_pos = dc_lookup_pos[loc[ok].astype(np.intp, copy=False)].astype(np.int32, copy=False)
                             dc._extra_voltage_sample_val = val_arr[dc_rows[ok]].astype(np.float64, copy=False)
+                    else:
+                        dc_ids = np.asarray(getattr(dc, "_node_idx_by_pos", np.empty(0, dtype=np.int64)), dtype=np.int64)
+                        if dc_ids.size:
+                            order = np.argsort(dc_ids)
+                            sorted_ids = dc_ids[order]
+                            loc = np.searchsorted(sorted_ids, node_ids)
+                            ok = (loc >= 0) & (loc < sorted_ids.size)
+                            if np.any(ok):
+                                ok_locs = loc[ok].astype(np.intp, copy=False)
+                                ok[ok] = sorted_ids[ok_locs] == node_ids[ok]
+                            if np.any(ok):
+                                dc._extra_voltage_sample_pos = order[loc[ok].astype(np.intp, copy=False)].astype(np.int32, copy=False)
+                                dc._extra_voltage_sample_val = val_arr[dc_rows[ok]].astype(np.float64, copy=False)
 
     def _finalize_sub_estimators_after_measurement_prepare(self) -> None:
         self._attach_converter_voltage_samples_to_sub_estimators()
@@ -2641,10 +2677,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
     def _dc_current_base_array(self, node_idx: np.ndarray) -> np.ndarray:
         voltage_base = self._dc_voltage_base_array(node_idx)
         current = np.ones(voltage_base.size, dtype=np.float64)
+        dc_sub = getattr(self, "_dc_sub_estimator", None)
+        dc_p_base_kw = float(getattr(dc_sub, "p_base_kW", self.p_base_kW)) if dc_sub is not None else float(self.p_base_kW)
+        dc_i_scale = float(getattr(dc_sub, "i_scale", self.i_scale)) if dc_sub is not None else float(self.i_scale)
         valid = np.abs(voltage_base) > 1e-12
         if np.any(valid):
-            current[valid] = self.p_base_kW / (1000.0 * np.abs(voltage_base[valid]))
-        return self.i_scale * current
+            current[valid] = dc_p_base_kw / (1000.0 * np.abs(voltage_base[valid]))
+        return dc_i_scale * current
 
     def _ensure_hybrid_converter_node_cache(self) -> None:
         dcac_count = len(self.dcac_converters)
@@ -2662,18 +2701,27 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
 
     def _ensure_hybrid_converter_scale_cache(self) -> None:
         self._ensure_hybrid_converter_node_cache()
+        ac_sub = getattr(self, "_ac_sub_estimator", None)
+        dc_sub = getattr(self, "_dc_sub_estimator", None)
+        ac_u_scale = float(getattr(ac_sub, "u_scale", getattr(self, "u_scale", 1.0))) if ac_sub is not None else float(getattr(self, "u_scale", 1.0))
+        dc_u_scale = float(getattr(dc_sub, "u_scale", getattr(self, "u_scale", 1.0))) if dc_sub is not None else float(getattr(self, "u_scale", 1.0))
+        dc_p_base_kw = float(getattr(dc_sub, "p_base_kW", getattr(self, "p_base_kW", 1.0))) if dc_sub is not None else float(getattr(self, "p_base_kW", 1.0))
+        dc_i_scale = float(getattr(dc_sub, "i_scale", getattr(self, "i_scale", 1.0))) if dc_sub is not None else float(getattr(self, "i_scale", 1.0))
         cache_key = (
             int(self._dcac_count),
             float(getattr(self, "p_base_kW", 1.0)),
-            float(getattr(self, "u_scale", 1.0)),
+            ac_u_scale,
             float(getattr(self, "i_scale", 1.0)),
+            dc_p_base_kw,
+            dc_u_scale,
+            dc_i_scale,
         )
         if getattr(self, "_hybrid_converter_scale_cache_key", None) == cache_key:
             return
         dcac_dc_v = self._dc_voltage_base_array(self._dcac_dc_node)
         dcac_ac_v = self._ac_voltage_base_array(self._dcac_ac_node)
-        self._dcac_dc_v_file_scale_by_pos = self.u_scale * dcac_dc_v
-        self._dcac_ac_v_file_scale_by_pos = self.u_scale * dcac_ac_v
+        self._dcac_dc_v_file_scale_by_pos = dc_u_scale * dcac_dc_v
+        self._dcac_ac_v_file_scale_by_pos = ac_u_scale * dcac_ac_v
         self._dcac_dc_i_file_scale_by_pos = self._dc_current_base_array(self._dcac_dc_node)
         self._dcac_ac_i_file_scale_by_pos = self._ac_current_base_array(self._dcac_ac_node)
         self._hybrid_converter_scale_cache_key = cache_key
@@ -3585,6 +3633,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
 
         self.active_measurements = active_view.measurements
+        self.active_measurement_rows = active_view.source_rows
         self._active_measurement_source_count = len(self.measurements)
         self._active_measurement_source_table = active_view.source_table
         self.ac_meas_rows = partitions.rows["ac"].astype(np.int32, copy=False)
@@ -5369,25 +5418,29 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         anchored_parts.append(np.unique(H_v_sub.indices.astype(np.int64, copy=False)))
             # 排除含定电压参考母线（AC/DC 固定电压节点）所在拓扑岛，避免重复施加伪电压锚定
             if self._ac_sub_estimator is not None:
-                ac_fixed_v = getattr(self._ac_sub_estimator, "fixed_voltage_nodes", None)
+                ac_v_ref_nodes = np.asarray(getattr(self._ac_sub_estimator, "_voltage_ref_nodes", ()), dtype=np.int64)
+                ac_node_isl = np.asarray(getattr(self._ac_sub_estimator, "_ac_node_island_pos", ()), dtype=np.int64)
                 ac_v_col_ref = np.asarray(getattr(self, "ac_voltage_state_col", ()), dtype=np.int64)
-                if ac_fixed_v is not None and ac_v_col_ref.size > 0:
-                    ac_fix_arr = np.asarray(ac_fixed_v, dtype=bool)
-                    if ac_fix_arr.size == ac_v_col_ref.size and np.any(ac_fix_arr):
-                        ref_cols_ac = ac_v_col_ref[ac_fix_arr]
-                        ref_cols_ac = ref_cols_ac[ref_cols_ac >= 0]
-                        if ref_cols_ac.size:
-                            anchored_parts.append(ref_cols_ac)
+                if ac_v_ref_nodes.size > 0 and ac_node_isl.size > 0 and ac_v_col_ref.size > 0:
+                    ref_ok_a = ac_v_ref_nodes[(ac_v_ref_nodes >= 0) & (ac_v_ref_nodes < ac_node_isl.size)]
+                    ref_isls_a = {int(v) for v in ac_node_isl[ref_ok_a].tolist() if int(v) >= 0}
+                    if ref_isls_a:
+                        n_lim_a = min(ac_node_isl.size, ac_v_col_ref.size)
+                        in_ref_a = np.isin(ac_node_isl[:n_lim_a], list(ref_isls_a)) & (ac_v_col_ref[:n_lim_a] >= 0)
+                        if np.any(in_ref_a):
+                            anchored_parts.append(ac_v_col_ref[:n_lim_a][in_ref_a])
             if self._dc_sub_estimator is not None:
-                dc_fixed_v = getattr(self._dc_sub_estimator, "fixed_voltage_nodes", None)
+                dc_v_ref_nodes = np.asarray(getattr(self._dc_sub_estimator, "_voltage_ref_nodes", ()), dtype=np.int64)
+                dc_node_isl = np.asarray(getattr(self._dc_sub_estimator, "_dc_node_island_pos", ()), dtype=np.int64)
                 dc_v_col_ref = np.asarray(getattr(self, "dc_voltage_state_col", ()), dtype=np.int64)
-                if dc_fixed_v is not None and dc_v_col_ref.size > 0:
-                    dc_fix_arr = np.asarray(dc_fixed_v, dtype=bool)
-                    if dc_fix_arr.size == dc_v_col_ref.size and np.any(dc_fix_arr):
-                        ref_cols_dc = dc_v_col_ref[dc_fix_arr]
-                        ref_cols_dc = ref_cols_dc[ref_cols_dc >= 0]
-                        if ref_cols_dc.size:
-                            anchored_parts.append(ref_cols_dc)
+                if dc_v_ref_nodes.size > 0 and dc_node_isl.size > 0 and dc_v_col_ref.size > 0:
+                    ref_ok_d = dc_v_ref_nodes[(dc_v_ref_nodes >= 0) & (dc_v_ref_nodes < dc_node_isl.size)]
+                    ref_isls_d = {int(v) for v in dc_node_isl[ref_ok_d].tolist() if int(v) >= 0}
+                    if ref_isls_d:
+                        n_lim_d = min(dc_node_isl.size, dc_v_col_ref.size)
+                        in_ref_d = np.isin(dc_node_isl[:n_lim_d], list(ref_isls_d)) & (dc_v_col_ref[:n_lim_d] >= 0)
+                        if np.any(in_ref_d):
+                            anchored_parts.append(dc_v_col_ref[:n_lim_d][in_ref_d])
             anchored_v = np.unique(np.concatenate(anchored_parts)) if anchored_parts else np.empty(0, dtype=np.int64)
             unanchored_v_cols = unanchored_voltage_island_state_indices(H_obs_hyb, v_cols_all, anchored_v)
             if unanchored_v_cols:
@@ -5404,21 +5457,36 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 )
                 dc_v_prior = (
                     self._dc_sub_estimator._build_dc_voltage_prior_by_pos(
-                        default_values=getattr(self._dc_sub_estimator, "file_voltage", None)
+                        default_values=getattr(self._dc_sub_estimator, "_node_voltage_by_pos", None)
                     )
                     if (self._dc_sub_estimator is not None and hasattr(self._dc_sub_estimator, "_build_dc_voltage_prior_by_pos"))
                     else None
                 )
-                ac_node_names = (
+                ac_names_dict = (
                     self._ac_sub_estimator.measurement_device_names((DEVICE_TYPE_ACNode,))
                     if self._ac_sub_estimator is not None
-                    else ()
+                    else {}
                 )
-                dc_node_names = (
+                ac_node_names = np.asarray(ac_names_dict.get(DEVICE_TYPE_ACNode, ()), dtype=object) if isinstance(ac_names_dict, dict) else np.asarray(ac_names_dict, dtype=object)
+                dc_names_dict = (
                     self._dc_sub_estimator.measurement_device_names((DEVICE_TYPE_DCNode,))
                     if self._dc_sub_estimator is not None
-                    else ()
+                    else {}
                 )
+                dc_node_names = np.asarray(dc_names_dict.get(DEVICE_TYPE_DCNode, ()), dtype=object) if isinstance(dc_names_dict, dict) else np.asarray(dc_names_dict, dtype=object)
+                # 建立压缩 solver_pos -> 未压缩 device_pos (plan_pos) 反向映射，避免零阻合并后母线错位
+                ac_solver_to_dev = {}
+                if self._ac_sub_estimator is not None:
+                    ac_plan_pos = np.asarray(getattr(self._ac_sub_estimator, "_ac_node_plan_pos", ()), dtype=np.int64)
+                    for d_i, s_i in enumerate(ac_plan_pos.tolist()):
+                        if int(s_i) >= 0 and int(s_i) not in ac_solver_to_dev:
+                            ac_solver_to_dev[int(s_i)] = int(d_i)
+                dc_solver_to_dev = {}
+                if self._dc_sub_estimator is not None:
+                    dc_plan_pos = np.asarray(getattr(self._dc_sub_estimator, "_node_plan_node_pos", ()), dtype=np.int64)
+                    for d_i, s_i in enumerate(dc_plan_pos.tolist()):
+                        if int(s_i) >= 0 and int(s_i) not in dc_solver_to_dev:
+                            dc_solver_to_dev[int(s_i)] = int(d_i)
                 existing_keys = set(self._active_measurement_keys())
                 next_idx = self._next_measurement_idx()
                 anchor_objs: List[Measurement] = []
@@ -5428,29 +5496,31 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     c_int = int(st_col)
                     if c_int in ac_col_to_pos and self._ac_sub_estimator is not None:
                         npos = ac_col_to_pos[c_int]
-                        key = self._packed_measurement_key(DEVICE_TYPE_ACNode, npos, MEAS_TYPE_V)
+                        dev_pos = ac_solver_to_dev.get(npos, npos)
+                        key = self._packed_measurement_key(DEVICE_TYPE_ACNode, dev_pos, MEAS_TYPE_V)
                         if key < 0 or key in existing_keys:
                             continue
                         v_val = float(ac_v_prior[npos]) if (ac_v_prior is not None and npos < ac_v_prior.size and np.isfinite(ac_v_prior[npos]) and ac_v_prior[npos] > 0.0) else 1.0
-                        n_name = str(ac_node_names[npos]) if npos < len(ac_node_names) else f"ac_{npos}"
-                        m_obj = Measurement(next_idx, f"pseudo_island_v_ac_{npos}", "ACNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
+                        n_name = str(ac_node_names[dev_pos]) if 0 <= dev_pos < ac_node_names.size else f"ac_{dev_pos}"
+                        m_obj = Measurement(next_idx, f"pseudo_island_v_ac_{dev_pos}", "ACNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
                         m_obj.device_type_code = DEVICE_TYPE_ACNode
                         m_obj.meas_type_code = MEAS_TYPE_V
-                        m_obj.device_pos = npos
+                        m_obj.device_pos = dev_pos
                         next_idx += 1
                         anchor_objs.append(m_obj)
                         existing_keys.add(key)
                     elif c_int in dc_col_to_pos and self._dc_sub_estimator is not None:
                         npos = dc_col_to_pos[c_int]
-                        key = self._packed_measurement_key(DEVICE_TYPE_DCNode, npos, MEAS_TYPE_V)
+                        dev_pos = dc_solver_to_dev.get(npos, npos)
+                        key = self._packed_measurement_key(DEVICE_TYPE_DCNode, dev_pos, MEAS_TYPE_V)
                         if key < 0 or key in existing_keys:
                             continue
                         v_val = float(dc_v_prior[npos]) if (dc_v_prior is not None and npos < dc_v_prior.size and np.isfinite(dc_v_prior[npos]) and dc_v_prior[npos] > 0.0) else 1.0
-                        n_name = str(dc_node_names[npos]) if npos < len(dc_node_names) else f"dc_{npos}"
-                        m_obj = Measurement(next_idx, f"pseudo_island_v_dc_{npos}", "DCNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
+                        n_name = str(dc_node_names[dev_pos]) if 0 <= dev_pos < dc_node_names.size else f"dc_{dev_pos}"
+                        m_obj = Measurement(next_idx, f"pseudo_island_v_dc_{dev_pos}", "DCNode", n_name, "V", self.pseudo_measurement_weight_v, True, v_val, status=MEAS_STATUS_PSEUDO)
                         m_obj.device_type_code = DEVICE_TYPE_DCNode
                         m_obj.meas_type_code = MEAS_TYPE_V
-                        m_obj.device_pos = npos
+                        m_obj.device_pos = dev_pos
                         next_idx += 1
                         anchor_objs.append(m_obj)
                         existing_keys.add(key)
@@ -6946,7 +7016,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 else None
             )
             try:
-                _cc_h = getattr(self, "_cached_csr_matrix", None)
+                _jb_h = getattr(self, "_jacobian_builder", None)
+                _cc_h = getattr(_jb_h, "_cached_csr_matrix", None)
                 _sd_h = _cc_h.data.copy() if (_cc_h is not None and hasattr(_cc_h, "data")) else None
                 try:
                     H_new = self.jacobian_sparse(x_work, measurements)
@@ -8670,7 +8741,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             xn[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = br * sr_p + bi * cr_p
 
                 def _safe_jac_hyb_pol(xv: np.ndarray):
-                    _cc = getattr(self, "_cached_csr_matrix", None)
+                    _jb = getattr(self, "_jacobian_builder", None)
+                    _cc = getattr(_jb, "_cached_csr_matrix", None)
                     _sd = _cc.data.copy() if (_cc is not None and hasattr(_cc, "data")) else None
                     try:
                         hp = self.jacobian_sparse(xv, measurements)
@@ -8955,7 +9027,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             start = time.perf_counter() if self.profile_enabled else None
             self._measurement_residual(z, z_est, measurements, out=residual)
             objective = self._weighted_objective(weight, residual)
-            residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+            act_w_mask_fin = weight > 0.0
+            residual_inf = (
+                float(np.linalg.norm(residual[act_w_mask_fin], np.inf))
+                if (residual.size and np.any(act_w_mask_fin))
+                else 0.0
+            )
             if start is not None:
                 self._record_profile_time("solve.final_residual_objective", time.perf_counter() - start)
         # 有界约束 KKT 驻点核验：仅针对非限步截断退出且确有阻尼/贴墙停滞的驻点，
@@ -8983,12 +9060,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 or force_lm_damping >= 100.0
                 or (not eff_bdr_coarse_stop and prev_rms_correction <= 5.0e-3)
             )
-            and H is not None
             and not _hybrid_state_out_of_bounds(x)
         ):
-            if H.shape[0] == residual.size and weight.size == residual.size:
-                rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                dg_chk = sparse_col_sq_sum(H, weight)
+            H_kkt_hyb = H if (final_quantities_current and H is not None) else self.jacobian_sparse(x, measurements)
+            if H_kkt_hyb is not None and H_kkt_hyb.shape[0] == residual.size and weight.size == residual.size:
+                rhs_chk = np.asarray(H_kkt_hyb.T @ (weight * residual), dtype=np.float64)
+                dg_chk = sparse_col_sq_sum(H_kkt_hyb, weight)
                 if rhs_chk.size == x.size and dg_chk.size == x.size:
                     if v_cols.size:
                         v_pin_lo = v_cols[(x[v_cols] <= v_lo_eff_hfin + 1e-4) & (rhs_chk[v_cols] < 0.0)]
@@ -9046,7 +9123,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         xn[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = br * sr_p + bi * cr_p
 
             def _safe_jac_hyb_eg(xv: np.ndarray):
-                _cc = getattr(self, "_cached_csr_matrix", None)
+                _jb = getattr(self, "_jacobian_builder", None)
+                _cc = getattr(_jb, "_cached_csr_matrix", None)
                 _sd = _cc.data.copy() if (_cc is not None and hasattr(_cc, "data")) else None
                 try:
                     hp = self.jacobian_sparse(xv, measurements)
@@ -9198,7 +9276,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     & (hyb_mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
                 )
             )
-            hyb_zi_rows = np.flatnonzero(hyb_cons_mask & hyb_val_arr & (weight > 0.0))
+            hyb_zi_rows = select_tight_equality_rows(
+                hyb_cons_mask & hyb_val_arr,
+                weight,
+                min_hard_weight=1.0e4,
+            )
             if hyb_zi_rows.size > 0:
                 best_hyb_zi = float(np.max(np.abs(residual[hyb_zi_rows])))
                 if np.isfinite(best_hyb_zi) and best_hyb_zi > 5.0e-5:
@@ -10278,6 +10360,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         if mode in ("none", "array"):
             self.se_result = None
             return None
+        delegate = self._delegate()
+        if delegate is not None and not (self.fluid_estimators and result is self.multi_energy_estimate_result):
+            self.se_result = delegate.build_se_result(
+                result,
+                bad_items=bad_items,
+                normalized_residual=normalized_residual,
+                threshold=threshold,
+                result_mode=mode,
+            )
+            return self.se_result
         if self.fluid_estimators and result is self.multi_energy_estimate_result:
             if bad_items is None or normalized_residual is None:
                 computed_bad_items, computed_normalized = self.identify_bad_data(result, threshold)
@@ -10497,7 +10589,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             counts.update(self._ac_sub_estimator.measurement_device_counts())
         if self._dc_sub_estimator is not None:
             counts.update(self._dc_sub_estimator.measurement_device_counts())
-        counts[DEVICE_TYPE_DCACConverter] = int(getattr(self, "n_dcac", 0))
+        counts[DEVICE_TYPE_DCACConverter] = len(getattr(self, "dcac_converters", ()))
         return counts
 
     def measurement_device_names(self, requested_codes=None) -> Dict[int, np.ndarray]:
@@ -10709,18 +10801,24 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
         )
         cur_row_thr: Optional[np.ndarray] = None
+        cur_row_thr_key: Optional[Tuple[int, int, float]] = None
 
         def _extract_hyb_factor(res_obj: Optional[EstimateResult]):
             return extract_electric_bdr_factor(self, res_obj, key_by_H=True)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
-            nonlocal cur_row_thr
-            if cur_row_thr is not None:
+            nonlocal cur_row_thr, cur_row_thr_key
+            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)))
+            if cur_row_thr is not None and cur_row_thr_key == thr_key:
                 return cur_row_thr
             z_tbl_v = (
-                np.asarray(base_table.value, dtype=np.float64)
-                if (base_table is not None and int(base_table.value.size) == n_base)
-                else None
+                masked_values
+                if (masked_values is not None and int(masked_values.size) == n_base)
+                else (
+                    np.asarray(base_table.value, dtype=np.float64)
+                    if (base_table is not None and int(base_table.value.size) == n_base)
+                    else None
+                )
             )
             r_thr, fast_norm, fast_lev, fast_crit, z_vals_fast, z_est_thr_fast = (
                 compute_electric_fast_row_thresholds(
@@ -10736,6 +10834,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 )
             )
             if r_thr is None:
+                cur_row_thr = None
+                cur_row_thr_key = thr_key
                 return None
             r_thr = self._apply_cross_channel_envelopes(
                 r_thr,
@@ -10756,8 +10856,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 active_mask=act_cur,
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
             )
-            if r_thr is not None:
-                cur_row_thr = r_thr
+            cur_row_thr = r_thr
+            cur_row_thr_key = thr_key
             return r_thr
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round
         _meas_cap_base = n_real_meas if n_real_meas > 0 else n_base
@@ -12222,7 +12322,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             ):
                 _mt_hyb_c = np.asarray(base_table.meas_type_code, dtype=np.int16)
                 _dt_hyb_c = np.asarray(base_table.device_type_code, dtype=np.int16)
-                _zv_hyb_c = np.asarray(base_table.value, dtype=np.float64)
+                _zv_hyb_c = (
+                    masked_values
+                    if (masked_values is not None and int(masked_values.size) == n_base)
+                    else np.asarray(base_table.value, dtype=np.float64)
+                )
                 _ze_hyb_c = np.asarray(result.z_est, dtype=np.float64)
                 _ac_i_dt = (
                     int(DEVICE_TYPE_ACBranch),
@@ -12539,17 +12643,28 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     else float(threshold)
                                 )
                                 cur_peak_q = float(lead_it_b.normalized_residual) / max(rt_b0, float(threshold), 1.0e-12)
-                                obj_rel_drop = (
-                                    (prev_obj - cur_obj) / max(abs(prev_obj), 1.0)
+                                obj_abs_drop = (
+                                    (prev_obj - cur_obj)
                                     if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
                                     else 0.0
                                 )
-                                if len(batch_rows) <= 5 and obj_rel_drop < 0.005 and cur_peak_q >= 0.98 * best_tail_peak_q:
+                                obj_rel_drop = (
+                                    obj_abs_drop / max(abs(prev_obj), 1.0)
+                                    if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
+                                    else 0.0
+                                )
+                                expected_chi2_drop_h = max(10.0, 0.5 * len(batch_rows) * (float(threshold) ** 2))
+                                if (
+                                    len(batch_rows) <= 5
+                                    and obj_rel_drop < 0.005
+                                    and obj_abs_drop < expected_chi2_drop_h
+                                    and cur_peak_q >= 0.98 * best_tail_peak_q
+                                ):
                                     micro_stall_streak += 1
                                 else:
                                     if cur_peak_q < best_tail_peak_q:
                                         best_tail_peak_q = cur_peak_q
-                                    if len(batch_rows) > 5 or obj_rel_drop >= 0.01:
+                                    if len(batch_rows) > 5 or obj_rel_drop >= 0.01 or obj_abs_drop >= expected_chi2_drop_h:
                                         micro_stall_streak = 0
                             removed.extend(batch_items)
                             need_slice_finalize = True
@@ -12777,7 +12892,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             and removed
         ):
             # 终轮平启动重解（统一委托 se_bdr_engine，与 ac_se 对齐）
-            _hyb_real_rs = active_mask & (~base_is_pseudo) & (masked_weights > 1.0e-3) & (masked_weights <= 1.0e5)
+            _non_pseudo_rs = (~base_is_pseudo) if base_is_pseudo is not None else np.ones(n_base, dtype=bool)
+            _hyb_real_rs = active_mask & _non_pseudo_rs & (masked_weights > 1.0e-3) & (masked_weights <= 1.0e5)
 
             def _hyb_final_restart_secant(seed_in: EstimateResult, _prefer_zi: bool) -> Tuple[bool, EstimateResult]:
                 nonlocal result

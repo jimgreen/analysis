@@ -174,18 +174,25 @@ class DCLFResult:
 class _DenseNodePositionMap:
     """Dictionary-like node-id lookup backed by the dense PPC node map."""
 
-    __slots__ = ("lookup", "node_ids", "positions")
+    __slots__ = ("lookup", "node_ids", "positions", "_sparse_map")
 
     def __init__(self, lookup, node_ids, positions):
         self.lookup = lookup
         self.node_ids = node_ids
         self.positions = positions
+        self._sparse_map = (
+            {int(nid): int(pos) for nid, pos in zip(node_ids, positions)}
+            if (lookup is None or int(getattr(lookup, "size", 0)) == 0) and len(node_ids) > 0
+            else None
+        )
 
     def get(self, key, default=None):
         key = int(key)
         if self.lookup is not None and 0 <= key < self.lookup.size:
             pos = int(self.lookup[key])
             return pos if pos >= 0 else default
+        if self._sparse_map is not None:
+            return self._sparse_map.get(key, default)
         return default
 
     def __contains__(self, key):
@@ -341,20 +348,28 @@ class DCPowerFlowCalc:
         if np.any(self.alive_node_ids < 0):
             return None
         max_node_id = int(np.max(self.alive_node_ids))
+        if max_node_id > max(4 * int(self.alive_node_ids.size), 1_000_000):
+            return None
         lookup = np.full(max_node_id + 1, -1, dtype=np.int32)
         for node_id, pos in self.alive_node_dict.items():
             lookup[int(node_id)] = int(pos)
         self._alive_node_lookup = lookup
         return lookup
 
-    @staticmethod
-    def _map_nodes_with_lookup(node_ids, lookup):
+    def _map_nodes_with_lookup(self, node_ids, lookup):
         node_ids = np.asarray(node_ids, dtype=np.int64)
         mapped = np.full(node_ids.shape, -1, dtype=np.int32)
-        if lookup is None or lookup.size == 0:
+        if node_ids.size == 0:
             return mapped
-        valid = (node_ids >= 0) & (node_ids < lookup.size)
-        mapped[valid] = lookup[node_ids[valid]]
+        if lookup is not None and lookup.size > 0:
+            valid = (node_ids >= 0) & (node_ids < lookup.size)
+            mapped[valid] = lookup[node_ids[valid]]
+            return mapped
+        alive_dict = getattr(self, "alive_node_dict", None)
+        if alive_dict:
+            flat = mapped.ravel()
+            for i_n, nid in enumerate(node_ids.ravel().tolist()):
+                flat[i_n] = int(alive_dict.get(int(nid), -1))
         return mapped
 
     def _topology_terminal_solver_positions(self, key: str, count: int, *, require_distinct_solver: bool = False):
@@ -514,13 +529,31 @@ class DCPowerFlowCalc:
             return
 
         if self.keep_node_objects:
-            solver_node_ids = topology.node_ids[topology.node_alive_mask].astype(np.int32, copy=False)
-            self.alive_node_dict = {int(node_id): int(pos) for pos, node_id in enumerate(solver_node_ids)}
-            self.alive_node_ids = solver_node_ids.copy()
-            self.N = int(solver_node_ids.size)
-            if solver_node_ids.size and np.all(solver_node_ids >= 0):
+            # 对象网络路径同样对零阻抗直连的多定压源执行母线组缩并，避免双定压零阻短接引发奇异或矛盾
+            controlled_bus_positions = self._dc_voltage_control_bus_positions(topology)
+            groups = network_topology.build_lf_control_bus_groups(topology, controlled_bus_positions)
+            self._lf_control_bus_groups = groups
+            active_bus_pos = np.flatnonzero(topology.bus_alive_mask).astype(np.int32)
+            active_group_pos = np.unique(groups.bus_to_group_pos[active_bus_pos]).astype(np.int32, copy=False)
+            group_to_solver_pos = np.full(groups.group_ids.size, -1, dtype=np.int32)
+            group_to_solver_pos[active_group_pos] = np.arange(active_group_pos.size, dtype=np.int32)
+            self._active_bus_pos = active_bus_pos
+            self._bus_pos_to_solver_pos = group_to_solver_pos[groups.bus_to_group_pos]
+            node_bus_pos = topology.node_to_bus_pos.astype(np.int32, copy=False)
+            node_mask = topology.node_alive_mask & (node_bus_pos >= 0)
+            node_pos = np.flatnonzero(node_mask).astype(np.int32, copy=False)
+            alive_pos_values = self._bus_pos_to_solver_pos[node_bus_pos[node_pos]]
+            valid_n = alive_pos_values >= 0
+            node_pos = node_pos[valid_n]
+            alive_pos_values = alive_pos_values[valid_n].astype(np.int32, copy=False)
+            solver_node_ids = topology.node_ids[node_pos].astype(np.int64, copy=True)
+            self.alive_node_dict = {int(node_id): int(pos) for node_id, pos in zip(solver_node_ids.tolist(), alive_pos_values.tolist())}
+            self.alive_node_ids = solver_node_ids
+            self.N = int(active_group_pos.size)
+            _dc_cap1 = max(4 * int(solver_node_ids.size), 1_000_000)
+            if solver_node_ids.size and np.all(solver_node_ids >= 0) and int(solver_node_ids.max()) <= _dc_cap1:
                 self._alive_node_lookup = np.full(int(solver_node_ids.max()) + 1, -1, dtype=np.int32)
-                self._alive_node_lookup[solver_node_ids.astype(np.intp)] = np.arange(self.N, dtype=np.int32)
+                self._alive_node_lookup[solver_node_ids.astype(np.intp)] = alive_pos_values
             else:
                 self._alive_node_lookup = np.array([], dtype=np.int32)
         else:
@@ -541,9 +574,10 @@ class DCPowerFlowCalc:
                 valid = alive_pos_values >= 0
                 node_pos = node_pos[valid]
                 alive_pos_values = alive_pos_values[valid].astype(np.int32, copy=False)
-                self.alive_node_ids = topology.node_ids[node_pos].astype(np.int32, copy=True)
+                self.alive_node_ids = topology.node_ids[node_pos].astype(np.int64, copy=True)
                 self.N = int(active_group_pos.size)
-                if self.alive_node_ids.size and np.all(self.alive_node_ids >= 0):
+                _dc_cap2 = max(4 * int(self.alive_node_ids.size), 1_000_000)
+                if self.alive_node_ids.size and np.all(self.alive_node_ids >= 0) and int(self.alive_node_ids.max()) <= _dc_cap2:
                     self._alive_node_lookup = np.full(int(self.alive_node_ids.max()) + 1, -1, dtype=np.int32)
                     self._alive_node_lookup[self.alive_node_ids.astype(np.intp)] = alive_pos_values
                 else:

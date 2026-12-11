@@ -21,7 +21,7 @@ for path in (ROOT_DIR,):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from lfcore.common import dc_small_impedance_branch_mask
+from lfcore.common import dc_small_impedance_branch_mask, select_safe_zero_impedance_edges
 from lfcore.dc_lf import DCPowerFlowCalc
 from model import topology as network_topology
 from model.dc_array_model import (
@@ -215,6 +215,18 @@ DEFAULT_MEAS = measurement_file("dc", "dc_net_30.meas")
 
 _DC_TERMINAL_MEAS_TYPE_CODES = np.asarray(
     [MEAS_TYPE_P_FROM, MEAS_TYPE_V_FROM, MEAS_TYPE_I_FROM, MEAS_TYPE_P_TO, MEAS_TYPE_V_TO, MEAS_TYPE_I_TO],
+    dtype=np.int16,
+)
+_DC_DCDC_MEAS_TYPE_CODES = np.asarray(
+    [
+        MEAS_TYPE_P_FROM,
+        MEAS_TYPE_V_FROM,
+        MEAS_TYPE_I_FROM,
+        MEAS_TYPE_P_TO,
+        MEAS_TYPE_V_TO,
+        MEAS_TYPE_I_TO,
+        MEAS_TYPE_P_LOSS_BALANCE,
+    ],
     dtype=np.int16,
 )
 _DC_LOAD_MEAS_TYPE_CODES = np.asarray([MEAS_TYPE_P_LOAD, MEAS_TYPE_V_LOAD, MEAS_TYPE_I_LOAD], dtype=np.int16)
@@ -647,15 +659,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._branch_j_pos,
             self._branch_r,
         ) = terminal_context("branch", "branch_name", DC_BRANCH_COLS, "branch")
-        # 识别满足小阻抗阈值的直流线路（|r| < zero_impedance_threshold 且非自环），按零阻抗支路处理
-        dc_thr = float(getattr(self, "zero_impedance_threshold", 0.0))
-        self._small_r_branch_mask = (
-            dc_small_impedance_branch_mask(self._branch_r, dc_thr)
-            & (self._branch_i_pos >= 0)
-            & (self._branch_j_pos >= 0)
-            & (self._branch_i_pos != self._branch_j_pos)
-        )
-        self._small_r_branch_local_pos = np.flatnonzero(self._small_r_branch_mask).astype(np.int64, copy=False)
         (
             self._zero_branch_rows,
             self._zero_branch_names,
@@ -726,6 +729,91 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._dcdc_j_node = np.asarray([], dtype=np.int64)
             self._dcdc_i_pos = np.asarray([], dtype=np.int64)
             self._dcdc_j_pos = np.asarray([], dtype=np.int64)
+
+        # 与潮流引擎 DCPowerFlowCalc 严格对齐的小电阻直流支路安全归零筛选（防短接两个独立定压直流源）
+        dc_thr = float(getattr(self, "zero_impedance_threshold", 0.0))
+        cand_small_r = (
+            dc_small_impedance_branch_mask(self._branch_r, dc_thr)
+            & (self._branch_i_pos >= 0)
+            & (self._branch_j_pos >= 0)
+            & (self._branch_i_pos != self._branch_j_pos)
+        )
+        self._small_r_branch_mask = np.zeros(self._branch_r.size, dtype=bool)
+        if np.any(cand_small_r) and self.n_nodes > 0:
+            cand_pos_dc = np.flatnonzero(cand_small_r).astype(np.int64, copy=False)
+            controlled_dc = np.zeros(self.n_nodes, dtype=bool)
+            if self._generator_rows.size:
+                g_ctrl_dc = self._gen_table[self._generator_rows.astype(np.intp, copy=False), DC_GEN_COLS["control_type"]].astype(
+                    np.int8, copy=False
+                )
+                g_v_pos = self._generator_pos[g_ctrl_dc == DC_CTRL_V]
+                g_v_pos = g_v_pos[(g_v_pos >= 0) & (g_v_pos < self.n_nodes)]
+                if g_v_pos.size:
+                    controlled_dc[g_v_pos] = True
+            if self._dcdc_rows.size:
+                dcdc_sub = dcdc[self._dcdc_rows.astype(np.intp, copy=False)]
+                for pos_arr, c_col in ((self._dcdc_i_pos, "i_control_type"), (self._dcdc_j_pos, "j_control_type")):
+                    vm_dc = dcdc_sub[:, DC_DCDC_COLS[c_col]].astype(np.int8, copy=False) == DC_CTRL_V
+                    if np.any(vm_dc):
+                        vp_dc = pos_arr[vm_dc]
+                        vp_dc = vp_dc[(vp_dc >= 0) & (vp_dc < self.n_nodes)]
+                        if vp_dc.size:
+                            controlled_dc[vp_dc] = True
+            if self._node_idx_lookup_ids.size:
+                for ext_k in (
+                    "_external_voltage_reference_node_ids",
+                    "_external_voltage_control_node_ids",
+                    "_external_dc_voltage_control_node_ids",
+                ):
+                    ext_ids = np.asarray(ppc.get(ext_k, ()), dtype=np.int64)
+                    if not ext_ids.size:
+                        continue
+                    s_pos = np.searchsorted(self._node_idx_lookup_ids, ext_ids)
+                    ok_s = (s_pos >= 0) & (s_pos < self._node_idx_lookup_ids.size)
+                    ok_s[ok_s] &= self._node_idx_lookup_ids[s_pos[ok_s]] == ext_ids[ok_s]
+                    if np.any(ok_s):
+                        ep = self._node_idx_lookup_pos[s_pos[ok_s]]
+                        ep = ep[(ep >= 0) & (ep < self.n_nodes)]
+                        if ep.size:
+                            controlled_dc[ep] = True
+            ex_i_parts, ex_j_parts = [], []
+            for a_arr, b_arr in (
+                (self._zero_branch_i_pos, self._zero_branch_j_pos),
+                (self._break_i_pos, self._break_j_pos),
+            ):
+                if a_arr.size:
+                    vp = (a_arr >= 0) & (b_arr >= 0) & (a_arr != b_arr)
+                    if np.any(vp):
+                        ex_i_parts.append(a_arr[vp].astype(np.int32, copy=False))
+                        ex_j_parts.append(b_arr[vp].astype(np.int32, copy=False))
+            sw_topo_dc = topology_arrays.devices.get("switch")
+            if sw_topo_dc is not None:
+                sa = np.asarray(sw_topo_dc.alive_mask, dtype=bool)
+                si = np.asarray(sw_topo_dc.i_bus_pos, dtype=np.int32)
+                sj = np.asarray(sw_topo_dc.j_bus_pos, dtype=np.int32)
+                sv = sa & (si >= 0) & (sj >= 0) & (si < bus_solver_pos.size) & (sj < bus_solver_pos.size)
+                if np.any(sv):
+                    sip = bus_solver_pos[si[sv].astype(np.intp, copy=False)]
+                    sjp = bus_solver_pos[sj[sv].astype(np.intp, copy=False)]
+                    vp = (sip >= 0) & (sjp >= 0) & (sip != sjp)
+                    if np.any(vp):
+                        ex_i_parts.append(sip[vp].astype(np.int32, copy=False))
+                        ex_j_parts.append(sjp[vp].astype(np.int32, copy=False))
+            ex_i_dc = np.concatenate(ex_i_parts) if ex_i_parts else np.empty(0, dtype=np.int32)
+            ex_j_dc = np.concatenate(ex_j_parts) if ex_j_parts else np.empty(0, dtype=np.int32)
+            force_zero_dc = np.abs(self._branch_r[cand_pos_dc]) <= 1e-12
+            accepted_dc = select_safe_zero_impedance_edges(
+                self.n_nodes,
+                controlled_dc,
+                ex_i_dc,
+                ex_j_dc,
+                self._branch_i_pos[cand_pos_dc].astype(np.int32, copy=False),
+                self._branch_j_pos[cand_pos_dc].astype(np.int32, copy=False),
+                force_zero_mask=force_zero_dc,
+            )
+            if np.any(accepted_dc):
+                self._small_r_branch_mask[cand_pos_dc[accepted_dc]] = True
+        self._small_r_branch_local_pos = np.flatnonzero(self._small_r_branch_mask).astype(np.int64, copy=False)
 
     def prepare(
         self,
@@ -1007,6 +1095,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
         measurements_already_normalized: bool = False,
     ) -> "DCStateEstimator":
         self._defer_prepare_finalize_pending = False
+        if measurements_already_normalized:
+            if hasattr(self.measurements, "normalized"):
+                self.measurements.normalized = True
+            _dc_tbl_n = getattr(self.measurements, "table", None)
+            if _dc_tbl_n is not None:
+                setattr(_dc_tbl_n, "normalized", True)
         self._disable_unavailable_measurements()
         if not measurements_already_normalized:
             stage_start = time.perf_counter()
@@ -2319,7 +2413,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             DEVICE_TYPE_DCGenerator: _DC_GEN_MEAS_TYPE_CODES,
             DEVICE_TYPE_DCZeroBranch: _DC_TERMINAL_MEAS_TYPE_CODES,
             DEVICE_TYPE_DCBreak: _DC_TERMINAL_MEAS_TYPE_CODES,
-            DEVICE_TYPE_DCDCConverter: _DC_TERMINAL_MEAS_TYPE_CODES,
+            DEVICE_TYPE_DCDCConverter: _DC_DCDC_MEAS_TYPE_CODES,
             DEVICE_TYPE_DCPowerBalance: _DC_BALANCE_MEAS_TYPE_CODES,
         }
         self._measurement_plan_meas_kind_code_by_type_code = {
@@ -3821,7 +3915,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
         """为所有存活 DCDC 换流器追加双端口有功损耗守恒物理等式约束：
         P_i + P_j - r1 * (P_i / V_i)^2 - r2 * (P_j / V_j)^2 = 0。
         """
-        n_dcdc = int(getattr(self, "n_dcdc", 0))
+        n_dcdc = int(getattr(self, "_dcdc_names", np.empty(0)).size)
+        self.n_dcdc = n_dcdc
         if n_dcdc <= 0:
             return
         base_table = _measurement_table_from_array_view(self.measurements)
@@ -4076,12 +4171,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 H_v_dc = H_obs.tocsr()[v_rows, : self.n_voltage]
                 if H_v_dc.nnz > 0:
                     anchored_parts_dc.append(np.unique(H_v_dc.indices).astype(np.int64))
-            # 含定电压参考母线的直流活动岛天然具备电压绝对锚定
-            dc_fixed_v = getattr(self, "fixed_voltage_nodes", None)
-            if dc_fixed_v is not None:
-                dc_fix_arr = np.asarray(dc_fixed_v, dtype=bool)
-                if dc_fix_arr.size == int(self.n_voltage) and np.any(dc_fix_arr):
-                    anchored_parts_dc.append(np.flatnonzero(dc_fix_arr).astype(np.int64))
+            # 含定电压参考母线的直流活动岛天然具备电压绝对锚定（参考母线电压状态列为 -1，按岛号标记同岛状态列）
+            dc_v_ref_nodes = np.asarray(getattr(self, "_voltage_ref_nodes", ()), dtype=np.int64)
+            dc_node_isl = np.asarray(getattr(self, "_dc_node_island_pos", ()), dtype=np.int64)
+            dc_v_st_pos = np.asarray(getattr(self, "voltage_state_pos", ()), dtype=np.int64)
+            if dc_v_ref_nodes.size > 0 and dc_node_isl.size > 0 and dc_v_st_pos.size == int(self.n_voltage):
+                ref_v_ok = dc_v_ref_nodes[(dc_v_ref_nodes >= 0) & (dc_v_ref_nodes < dc_node_isl.size)]
+                ref_isls_dc = {int(x) for x in dc_node_isl[ref_v_ok].tolist() if int(x) >= 0}
+                if ref_isls_dc:
+                    st_isl_dc = dc_node_isl[dc_v_st_pos.astype(np.intp, copy=False)]
+                    in_ref_dc = np.isin(st_isl_dc, list(ref_isls_dc))
+                    if np.any(in_ref_dc):
+                        anchored_parts_dc.append(np.flatnonzero(in_ref_dc).astype(np.int64))
             anchored_v = (
                 np.unique(np.concatenate(anchored_parts_dc))
                 if anchored_parts_dc
@@ -7379,8 +7480,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             and max_correction <= 2e-2
             and not _dc_state_out_of_bounds(x)
         ):
-            if H is None:
+            if (not final_quantities_current) or H is None:
                 H = self.jacobian_sparse(x, measurement_plan_tables)
+                normal_operand = None
+                gain = None
             if H is not None and H.shape[0] == residual.size and weight.size == residual.size:
                 rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
                 dg_chk = sparse_col_sq_sum(H, weight)
@@ -7395,6 +7498,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         rhs_chk[v_pin_hi] = 0.0
                     sv_chk = np.abs(rhs_chk[vc_chk]) / np.maximum(dg_chk[vc_chk], 1.0)
                     if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol):
+                        if normal_operand is None and gain is None:
+                            normal_operand = build_weighted_aat_operand(H, weight)
                         tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
                             x,
                             np.asarray(H.T @ (weight * residual), dtype=np.float64),
@@ -7412,11 +7517,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
             dc_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
             if dc_tbl_alm is not None and int(dc_tbl_alm.idx.size) == n_meas:
                 dc_dt_alm = np.asarray(dc_tbl_alm.device_type_code, dtype=np.int16)
+                dc_mt_alm = np.asarray(
+                    getattr(dc_tbl_alm, "meas_type_code", np.zeros(n_meas, dtype=np.int16)),
+                    dtype=np.int16,
+                )
                 dc_val_alm = np.asarray(dc_tbl_alm.valid, dtype=bool)
-                dc_zi_rows = np.flatnonzero(
-                    (dc_dt_alm == DEVICE_TYPE_DCPowerBalance)
-                    & dc_val_alm
-                    & (weight > 0.0)
+                dc_cons_alm = (dc_dt_alm == DEVICE_TYPE_DCPowerBalance) | (
+                    (dc_dt_alm == DEVICE_TYPE_DCDCConverter) & (dc_mt_alm == MEAS_TYPE_P_LOSS_BALANCE)
+                )
+                dc_zi_rows = select_tight_equality_rows(
+                    dc_cons_alm & dc_val_alm,
+                    weight,
+                    min_hard_weight=1.0e4,
                 )
                 if dc_zi_rows.size > 0:
                     best_dc_zi = float(np.max(np.abs(residual[dc_zi_rows])))
@@ -7874,13 +7986,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
             n_real_meas if n_real_meas > 0 else n_base,
         )
         cur_row_thr: Optional[np.ndarray] = None
+        cur_row_thr_key: Optional[Tuple[int, int, float]] = None
 
         def _extract_dc_factor(res_obj: Optional[EstimateResult]):
             return extract_electric_bdr_factor(self, res_obj)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
-            nonlocal cur_row_thr
-            if cur_row_thr is not None:
+            nonlocal cur_row_thr, cur_row_thr_key
+            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)))
+            if cur_row_thr is not None and cur_row_thr_key == thr_key:
                 return cur_row_thr
             r_thr, fast_norm_dc, fast_lev_dc, fast_crit_dc, z_vals_fast_dc, z_est_thr_fast_dc = (
                 compute_electric_fast_row_thresholds(
@@ -7896,6 +8010,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 )
             )
             if r_thr is None:
+                cur_row_thr = None
+                cur_row_thr_key = thr_key
                 return None
             r_thr = self._apply_dc_potential_to_flow_envelope(
                 r_thr,
@@ -7913,8 +8029,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 active_mask=act_cur,
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
             )
-            if r_thr is not None:
-                cur_row_thr = r_thr
+            cur_row_thr = r_thr
+            cur_row_thr_key = thr_key
             return r_thr
 
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round

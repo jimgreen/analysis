@@ -2207,13 +2207,18 @@ def _assemble_ac_ppc_from_matpower_dict(mpc: Dict[str, Any], source_str: str) ->
             shunt[n_bus_shunt:, SHUNT_COLS["node"]] = transformer[xf_shunt_sub, TRANSFORMER_COLS["j_node"]]
             np.multiply(xf_ch[xf_shunt_sub], 0.5, out=shunt[n_bus_shunt:, SHUNT_COLS["b_set"]])
             shunt[n_bus_shunt:, SHUNT_COLS["run_stat"]] = transformer[xf_shunt_sub, TRANSFORMER_COLS["run_stat"]]
+            xfmr_shunt_rows = {int(xf_r): int(n_bus_shunt + k_s) for k_s, xf_r in enumerate(xf_shunt_sub.tolist())}
+        else:
+            xfmr_shunt_rows = {}
     else:
         shunt_idx = np.empty(0, dtype=np.int64)
         shunt = _empty(len(SHUNT_COLS))
+        xfmr_shunt_rows = {}
 
     ppc = {
         "format": "ac_ppc_v1",
         "source": source_str,
+        "_xfmr_shunt_rows": xfmr_shunt_rows,
         "base": {
             "p_base": float(base_mva),
             "u_scale": 1.0,

@@ -767,6 +767,9 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             return self.prepare()
         if measurements_already_normalized and not self._fluid_only:
             self.measurements.normalized = True
+            _hyb_tbl_n = getattr(self.measurements, "table", None)
+            if _hyb_tbl_n is not None:
+                setattr(_hyb_tbl_n, "normalized", True)
             self._measurements_normalized = True
             if isinstance(self.meas_ppc, dict):
                 self.meas_ppc['normalized'] = True

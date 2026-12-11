@@ -563,8 +563,22 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
             | (mt_arr == MEAS_TYPE_H_BALANCE)
             | (mt_arr == MEAS_TYPE_PIPE_LAW)
         )
+        for _cpl_mt_name in ("ENERGY_BALANCE", "T1_CONTROL", "COUPLING_STATE_PRIOR"):
+            _cpl_mt_code = MEAS_TYPE_CODES.get(_cpl_mt_name)
+            if _cpl_mt_code is not None:
+                balance_mt_mask = balance_mt_mask | (mt_arr == int(_cpl_mt_code))
         if np.any(balance_mt_mask):
             protected = protected | balance_mt_mask
+    mt_names = getattr(table, "meas_type", None)
+    if mt_names is not None and int(np.asarray(mt_names).size) == protected.size:
+        mt_obj = np.asarray(mt_names, dtype=object)
+        cpl_mt_str_mask = (
+            (mt_obj == "ENERGY_BALANCE")
+            | (mt_obj == "T1_CONTROL")
+            | (mt_obj == "COUPLING_STATE_PRIOR")
+        )
+        if np.any(cpl_mt_str_mask):
+            protected = protected | cpl_mt_str_mask
     dt_names = getattr(table, "device_type", None)
     if dt_names is not None and int(np.asarray(dt_names).size) == protected.size:
         dt_obj = np.asarray(dt_names, dtype=object)
@@ -795,6 +809,9 @@ class ObservabilityResult:
     pseudo_filled_state_count: int = 0
     redundancy_ratio: Optional[float] = None
     real_redundancy_ratio: Optional[float] = None
+    numeric_deficiency: int = 0
+    structural_certified: bool = False
+    pseudo_quota_exceeded: bool = False
 
 
 def enrich_observability_transparency(
@@ -803,6 +820,7 @@ def enrich_observability_transparency(
     measurement_table: Optional[MeasurementTable] = None,
     pseudo_count: Optional[int] = None,
     real_measurement_count: Optional[int] = None,
+    pseudo_quota_max: Optional[int] = None,
 ) -> ObservabilityResult:
     """为 ObservabilityResult 补充真实可观子空间、伪量测拼补盲区及冗余度透明指标（就地更新并返回）。"""
     n_state = max(0, int(obs.state_count))
@@ -838,6 +856,8 @@ def enrich_observability_transparency(
         eff_pseudo = max(0, n_meas - n_real)
 
     obs.real_redundancy_ratio = (float(n_real) / float(n_state)) if n_state > 0 else 0.0
+    if pseudo_quota_max is not None and int(pseudo_quota_max) > 0:
+        obs.pseudo_quota_exceeded = bool(eff_pseudo > int(pseudo_quota_max))
     rank_i = max(0, int(obs.rank))
     filled = min(rank_i, eff_pseudo)
     obs.pseudo_filled_state_count = int(filled)

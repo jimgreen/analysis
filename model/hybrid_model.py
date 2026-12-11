@@ -190,12 +190,14 @@ class HybridPowerNetwork:
         return reference_ids
 
     def _physical_dc_voltage_reference_node_ids(self):
+        ac_nodes = self.ac.node_dict or {int(node.idx): node for node in self.ac.nodes}
+        dc_nodes = self.dc.node_dict or {int(node.idx): node for node in self.dc.nodes}
         reference_ids = set()
         for conv in self.dcac_converters:
             if getattr(conv, "run_stat", 0) != 1:
                 continue
-            ac_node = self.ac.node_dict.get(conv.ac_node)
-            dc_node = self.dc.node_dict.get(conv.dc_node)
+            ac_node = ac_nodes.get(int(conv.ac_node))
+            dc_node = dc_nodes.get(int(conv.dc_node))
             if (
                 ac_node is None
                 or dc_node is None
@@ -281,36 +283,112 @@ class HybridPowerNetwork:
         self._build_hybrid_topo()
 
     def _local_reference_island_ids(self):
-        ac_ids = {id(island) for island in self.ac.islands if island.is_alive}
-        dc_ids = {id(island) for island in self.dc.islands if island.is_alive}
-        for conv in self.dcac_converters:
-            ac_node = self.ac.node_dict.get(conv.ac_node)
-            dc_node = self.dc.node_dict.get(conv.dc_node)
+        # 以物理平衡机/自动平衡机/调用方显式外部参考作为不动点种子，沿换流器构网边单调传播
+        ac_ids = set()
+        dc_ids = set()
+        ac_auto_ids = {id(gen) for gen in getattr(self.ac, "_auto_slack_generators", ())}
+        for gen in self.ac.generators:
+            node = getattr(gen, "node_obj", None)
             if (
-                conv.run_stat != 1
-                or ac_node is None
-                or dc_node is None
-                or ac_node.run_stat != 1
-                or dc_node.run_stat != 1
-                or ac_node.isl_obj is None
-                or dc_node.isl_obj is None
+                getattr(gen, "run_stat", 0) == 1
+                and node is not None
+                and getattr(node, "run_stat", 0) == 1
+                and node.isl_obj is not None
+                and (
+                    str(getattr(gen, "control_type", "") or "").upper() in {"V", "SLACK", "PH"}
+                    or id(gen) in ac_auto_ids
+                )
             ):
-                continue
-            if str(conv.ac_control_type).upper() == "PH":
-                ac_ids.add(id(ac_node.isl_obj))
-            if str(conv.dc_control_type).upper() == "V":
-                dc_ids.add(id(dc_node.isl_obj))
-        for conv in self.acac_converters:
-            i_node = self.ac.node_dict.get(conv.i_node)
-            j_node = self.ac.node_dict.get(conv.j_node)
-            if conv.run_stat != 1 or i_node is None or j_node is None:
-                continue
-            if i_node.run_stat != 1 or j_node.run_stat != 1:
-                continue
-            if i_node.isl_obj is not None and str(conv.i_control_type).upper() == "PH":
-                ac_ids.add(id(i_node.isl_obj))
-            if j_node.isl_obj is not None and str(conv.j_control_type).upper() == "PH":
-                ac_ids.add(id(j_node.isl_obj))
+                ac_ids.add(id(node.isl_obj))
+        for nid in getattr(self.ac, "_external_angle_reference_node_ids", ()):
+            nd = self.ac.node_dict.get(int(nid))
+            if nd is not None and getattr(nd, "run_stat", 0) == 1 and nd.isl_obj is not None:
+                ac_ids.add(id(nd.isl_obj))
+        for gen in self.dc.generators:
+            node = getattr(gen, "node_obj", None)
+            if (
+                getattr(gen, "run_stat", 0) == 1
+                and node is not None
+                and getattr(node, "run_stat", 0) == 1
+                and node.isl_obj is not None
+                and str(getattr(gen, "control_type", "") or "").upper() == "V"
+            ):
+                dc_ids.add(id(node.isl_obj))
+        for nid in getattr(self.dc, "_external_voltage_reference_node_ids", ()):
+            nd = self.dc.node_dict.get(int(nid))
+            if nd is not None and getattr(nd, "run_stat", 0) == 1 and nd.isl_obj is not None:
+                dc_ids.add(id(nd.isl_obj))
+
+        changed = True
+        while changed:
+            changed = False
+            for conv in self.dcac_converters:
+                ac_node = self.ac.node_dict.get(conv.ac_node)
+                dc_node = self.dc.node_dict.get(conv.dc_node)
+                if (
+                    conv.run_stat != 1
+                    or ac_node is None
+                    or dc_node is None
+                    or ac_node.run_stat != 1
+                    or dc_node.run_stat != 1
+                    or ac_node.isl_obj is None
+                    or dc_node.isl_obj is None
+                ):
+                    continue
+                if str(conv.ac_control_type).upper() == "PH" and id(dc_node.isl_obj) in dc_ids:
+                    if id(ac_node.isl_obj) not in ac_ids:
+                        ac_ids.add(id(ac_node.isl_obj))
+                        changed = True
+                if str(conv.dc_control_type).upper() == "V" and id(ac_node.isl_obj) in ac_ids:
+                    if id(dc_node.isl_obj) not in dc_ids:
+                        dc_ids.add(id(dc_node.isl_obj))
+                        changed = True
+            for conv in self.acac_converters:
+                i_node = self.ac.node_dict.get(conv.i_node)
+                j_node = self.ac.node_dict.get(conv.j_node)
+                if (
+                    conv.run_stat != 1
+                    or i_node is None
+                    or j_node is None
+                    or int(i_node.idx) == int(j_node.idx)
+                    or i_node.run_stat != 1
+                    or j_node.run_stat != 1
+                    or i_node.isl_obj is None
+                    or j_node.isl_obj is None
+                ):
+                    continue
+                if str(conv.i_control_type).upper() == "PH" and id(j_node.isl_obj) in ac_ids:
+                    if id(i_node.isl_obj) not in ac_ids:
+                        ac_ids.add(id(i_node.isl_obj))
+                        changed = True
+                if str(conv.j_control_type).upper() == "PH" and id(i_node.isl_obj) in ac_ids:
+                    if id(j_node.isl_obj) not in ac_ids:
+                        ac_ids.add(id(j_node.isl_obj))
+                        changed = True
+            for conv in self.dc.dcdc_converters:
+                i_node = self.dc.node_dict.get(conv.i_node)
+                j_node = self.dc.node_dict.get(conv.j_node)
+                if (
+                    getattr(conv, "run_stat", 0) != 1
+                    or i_node is None
+                    or j_node is None
+                    or int(i_node.idx) == int(j_node.idx)
+                    or i_node.run_stat != 1
+                    or j_node.run_stat != 1
+                    or i_node.isl_obj is None
+                    or j_node.isl_obj is None
+                ):
+                    continue
+                ic = str(getattr(conv, "i_control_type", "") or "").upper()
+                jc = str(getattr(conv, "j_control_type", "") or "").upper()
+                if ic == "V" and jc == "NONE" and id(j_node.isl_obj) in dc_ids:
+                    if id(i_node.isl_obj) not in dc_ids:
+                        dc_ids.add(id(i_node.isl_obj))
+                        changed = True
+                if jc == "V" and ic == "NONE" and id(i_node.isl_obj) in dc_ids:
+                    if id(j_node.isl_obj) not in dc_ids:
+                        dc_ids.add(id(j_node.isl_obj))
+                        changed = True
         return ac_ids, dc_ids
 
     def _build_hybrid_topo(self, evaluate_operational: bool = False):
@@ -555,31 +633,24 @@ class HybridPowerNetwork:
                 generator_count += 1
                 if str(getattr(gen, "control_type", "")).upper() == "V":
                     balance_count += 1
-            # 补计混合岛内 DCAC(PH/V)、DCDC(V) 与 ACAC(PH) 换流器定压/平衡支撑
-            for conv in hybrid_island.dcac_converters:
-                if getattr(conv, "run_stat", 0) != 1:
-                    continue
-                if str(getattr(conv, "ac_control_type", "") or "").upper() == "PH":
-                    balance_count += 1
-                    generator_count += 1
-                if str(getattr(conv, "dc_control_type", "") or "").upper() == "V":
-                    balance_count += 1
-                    generator_count += 1
-            for conv in hybrid_island.dcdc_converters:
-                if getattr(conv, "run_stat", 0) != 1:
-                    continue
+            # 补计调用方显式外部参考节点提供的平衡支撑（换流器本身不虚增物理平衡机计数）
+            for nid in getattr(self.ac, "_external_angle_reference_node_ids", ()):
+                nd = self.ac.node_dict.get(int(nid))
                 if (
-                    str(getattr(conv, "i_control_type", "")).upper() == "V"
-                    or str(getattr(conv, "j_control_type", "")).upper() == "V"
+                    nd is not None
+                    and getattr(nd, "run_stat", 0) == 1
+                    and nd.isl_obj is not None
+                    and nd.isl_obj.hybrid_isl_obj is hybrid_island
                 ):
                     balance_count += 1
                     generator_count += 1
-            for conv in hybrid_island.acac_converters:
-                if getattr(conv, "run_stat", 0) != 1:
-                    continue
+            for nid in getattr(self.dc, "_external_voltage_reference_node_ids", ()):
+                nd = self.dc.node_dict.get(int(nid))
                 if (
-                    str(getattr(conv, "i_control_type", "")).upper() == "PH"
-                    or str(getattr(conv, "j_control_type", "")).upper() == "PH"
+                    nd is not None
+                    and getattr(nd, "run_stat", 0) == 1
+                    and nd.isl_obj is not None
+                    and nd.isl_obj.hybrid_isl_obj is hybrid_island
                 ):
                     balance_count += 1
                     generator_count += 1

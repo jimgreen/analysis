@@ -2387,6 +2387,50 @@ def _env_nonneg_int(name: str, default: int) -> int:
     return val if val >= 0 else int(default)
 
 
+class VersionedCholmodFactor:
+    """为 sksparse.cholmod.Factor 提供单调递增数值版本号与生命周期标志的轻量代理。
+
+    CHOLMOD 原生 Cython 扩展因子在原位 ``cholesky_inplace`` / ``cholesky_AAt_inplace`` 覆写数值后
+    不带版本号，会导致快照/Woodbury/BDR 事务回滚无法感知脏因子。本代理在每次原位分解前后递增
+    ``_numeric_version`` 并在失败时置 ``_factorized = False``，其余协议透明委托至底层因子。
+    """
+
+    def __init__(self, factor: Any, *, factorized: bool = False) -> None:
+        self._factor = factor
+        self._numeric_version = 1 if factorized else 0
+        self._factorized = bool(factorized)
+        self._closed = False
+
+    def cholesky_AAt_inplace(self, *args, **kwargs):
+        self._numeric_version += 1
+        self._factorized = False
+        out = self._factor.cholesky_AAt_inplace(*args, **kwargs)
+        self._factorized = True
+        self._numeric_version += 1
+        return out
+
+    def cholesky_inplace(self, *args, **kwargs):
+        self._numeric_version += 1
+        self._factorized = False
+        out = self._factor.cholesky_inplace(*args, **kwargs)
+        self._factorized = True
+        self._numeric_version += 1
+        return out
+
+    def copy(self) -> "VersionedCholmodFactor":
+        copied = self._factor.copy()
+        wrap = VersionedCholmodFactor(copied, factorized=self._factorized)
+        wrap._numeric_version = self._numeric_version
+        wrap._closed = self._closed
+        return wrap
+
+    def __call__(self, *args, **kwargs):
+        return self._factor(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._factor, name)
+
+
 class CholmodAAtNormalEquationSolver:
     """正规方程稀疏正定求解器：中大规模优先使用多线程 MKL PARDISO，小规模或无 MKL 自动回退 CHOLMOD ``A A.T`` / SciPy。"""
 
@@ -2709,11 +2753,14 @@ class CholmodAAtNormalEquationSolver:
                 )
                 if eff_ordering and eff_ordering != "default":
                     try:
-                        self._cholmod_factor = CHOLMOD_ANALYZE_AAT(A_csc, ordering_method=eff_ordering)
+                        raw_fac = CHOLMOD_ANALYZE_AAT(A_csc, ordering_method=eff_ordering)
                     except Exception:
-                        self._cholmod_factor = CHOLMOD_ANALYZE_AAT(A_csc)
+                        raw_fac = CHOLMOD_ANALYZE_AAT(A_csc)
                 else:
-                    self._cholmod_factor = CHOLMOD_ANALYZE_AAT(A_csc)
+                    raw_fac = CHOLMOD_ANALYZE_AAT(A_csc)
+                self._cholmod_factor = (
+                    raw_fac if isinstance(raw_fac, VersionedCholmodFactor) else VersionedCholmodFactor(raw_fac)
+                )
                 self._cholmod_shape_nnz = shape_nnz
                 if not self.assume_fixed_pattern:
                     self._cholmod_pattern = self._sparse_pattern(A_csc)
@@ -2724,7 +2771,12 @@ class CholmodAAtNormalEquationSolver:
             self._last_normal_operand = A_csc
             return self._cholmod_factor(rhs), None
         if CHOLMOD_CHOLESKY_AAT is not None:
-            factor = CHOLMOD_CHOLESKY_AAT(A_csc, beta=beta) if beta > 0.0 else CHOLMOD_CHOLESKY_AAT(A_csc)
+            raw_fac = CHOLMOD_CHOLESKY_AAT(A_csc, beta=beta) if beta > 0.0 else CHOLMOD_CHOLESKY_AAT(A_csc)
+            factor = (
+                raw_fac
+                if isinstance(raw_fac, VersionedCholmodFactor)
+                else VersionedCholmodFactor(raw_fac, factorized=True)
+            )
             self._last_normal_operand = A_csc
             return factor(rhs), None
         raise RuntimeError("CHOLMOD AAt is not available")
@@ -3075,6 +3127,17 @@ class CholmodAAtNormalEquationSolver:
             return self._fallback_solver.last_linear_factor
         return None
 
+    def invalidate_cached_factor(self) -> None:
+        """安全失效最近缓存的线性因子与求解元数据（不直接写只读属性，不销毁可复用符号结构）。"""
+        self._active_backend = None
+        self._last_superlu_factor = None
+        self._last_scaled_fallback_factor = None
+        self._last_normal_operand = None
+        self._last_col_scale = None
+        self._last_unscaled_diag = None
+        self._last_factor_scaled = False
+        self._last_factor_damped = False
+
     def refresh_unregularized_factor(self, A_csc) -> bool:
         """在收敛点处对未缩放稀疏操作数 A_csc 原位刷新无阻尼精确因子（兼容此前曾触发列均衡缩放的情形）。"""
         if A_csc is None:
@@ -3146,16 +3209,24 @@ class CholmodAAtNormalEquationSolver:
                     )
                     if eff_ordering and eff_ordering != "default" and CHOLMOD_ANALYZE_AAT is not None:
                         try:
-                            self._cholmod_factor = CHOLMOD_ANALYZE_AAT(A_op, ordering_method=eff_ordering)
+                            raw_cf = CHOLMOD_ANALYZE_AAT(A_op, ordering_method=eff_ordering)
                         except Exception:
-                            self._cholmod_factor = CHOLMOD_ANALYZE_AAT(A_op)
+                            raw_cf = CHOLMOD_ANALYZE_AAT(A_op)
+                        self._cholmod_factor = VersionedCholmodFactor(raw_cf, factorized=False)
                     elif CHOLMOD_ANALYZE_AAT is not None:
-                        self._cholmod_factor = CHOLMOD_ANALYZE_AAT(A_op)
+                        self._cholmod_factor = VersionedCholmodFactor(CHOLMOD_ANALYZE_AAT(A_op), factorized=False)
+                    elif CHOLMOD_CHOLESKY_AAT is not None:
+                        self._cholmod_factor = VersionedCholmodFactor(CHOLMOD_CHOLESKY_AAT(A_op), factorized=True)
                     self._cholmod_shape_nnz = shape_nnz
                     if not self.assume_fixed_pattern and self._cholmod_factor is not None:
                         self._cholmod_pattern = self._sparse_pattern(A_op)
                 if self._cholmod_factor is not None:
-                    self._cholmod_factor.cholesky_AAt_inplace(A_op)
+                    if not isinstance(self._cholmod_factor, VersionedCholmodFactor):
+                        self._cholmod_factor = VersionedCholmodFactor(self._cholmod_factor, factorized=False)
+                    if CHOLMOD_ANALYZE_AAT is not None:
+                        self._cholmod_factor.cholesky_AAt_inplace(A_op)
+                    elif CHOLMOD_CHOLESKY_AAT is not None:
+                        self._cholmod_factor = VersionedCholmodFactor(CHOLMOD_CHOLESKY_AAT(A_op), factorized=True)
                     self._last_normal_operand = A_op
                     self._last_factor_scaled = False
                     self._last_factor_damped = False
@@ -4928,7 +4999,7 @@ def _spearman_corr_fast(x_vec: np.ndarray, y_vec: np.ndarray) -> float:
 
 def apply_falsifiable_scale_memory(
     bucket_scale_memory: Optional[Dict[Any, Any]],
-    mem_key: int,
+    mem_key: Any,
     cur_val: float,
     sample_count: int,
     *,
@@ -4949,7 +5020,14 @@ def apply_falsifiable_scale_memory(
     """
     eff_v = float(cur_val)
     n_cur = max(0, int(sample_count))
-    n_key = ("__n__", int(mem_key))
+    n_key = ("__n__", mem_key)
+    # 拦截 NaN / Inf 输入：绝不将非有限值写入持久记忆，也不允许 NaN 击穿既有记忆保护
+    if not math.isfinite(eff_v):
+        if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
+            mem_val = float(bucket_scale_memory[mem_key])
+            if math.isfinite(mem_val) and mem_val > 0.0:
+                return float(decay) * mem_val
+        return 0.0
     if bucket_scale_memory is not None and mem_key in bucket_scale_memory:
         mem_val = float(bucket_scale_memory[mem_key])
         n_ref = int(bucket_scale_memory.get(n_key, 0)) if isinstance(bucket_scale_memory, dict) else 0
@@ -5267,20 +5345,32 @@ def compute_adaptive_bad_threshold(
         if sub_gauss_thr is not None:
             subg_ratio = _apply_scale_memory(int(b_key) + 1_000_000, sub_gauss_thr / max(tau_scale, 1.0e-9), sample_count=int(vals_b.size))
             thr_val = max(tau_scale, min(thr_val, tau_scale * subg_ratio))
+        _scale_c_b = float(scale_raw)
         if (
             signed_norm is not None
-            and has_explicit_groups
-            and g_code is not None
-            and int(g_code) in pot_groups
-            and int(np.count_nonzero(eff_b)) >= 24
+            and int(np.count_nonzero(eff_b)) >= 12
         ):
-            s_sub = signed_norm[eff_b]
-            med_s = float(np.median(s_sub))
-            scale_c = robust_half_normal_scale(np.abs(s_sub - med_s), zero_floor=-1.0)
-            if abs(med_s) > 2.5 * max(1.0, scale_c):
+            s_sub_c = signed_norm[eff_b]
+            med_s_c = float(np.median(s_sub_c))
+            _scale_c_b = float(robust_half_normal_scale(np.abs(s_sub_c - med_s_c), zero_floor=-1.0))
+            if (
+                has_explicit_groups
+                and g_code is not None
+                and int(g_code) in pot_groups
+                and int(np.count_nonzero(eff_b)) >= 24
+                and abs(med_s_c) > 2.5 * max(1.0, _scale_c_b)
+            ):
                 # 共模平移不变上界：仅在大样本桶确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀
-                thr_cm = abs(med_s) + tau_scale * max(1.0, scale_c * 1.25)
+                thr_cm = abs(med_s_c) + tau_scale * max(1.0, _scale_c_b * 1.25)
                 thr_val = max(tau_scale, min(thr_val, thr_cm))
+        # 强粗差离散拖垮反掩蔽封顶：当去中心化离散度 _scale_c_b > 12（远超合理 4σ 高噪且非均匀共模平移）
+        # 且桶内确实存在远高于背景中位数的孤立极端粗差峰（max >= 3*median 且 >= 15*tau_scale）时，
+        # 严禁将阈值抬升至数百/数千倍掩蔽顶峰粗差
+        if scale_raw > 12.0 and _scale_c_b > 12.0 and vals_b.size > 0:
+            max_norm_b = float(np.max(norm_arr[mask_b]))
+            med_norm_b = float(np.median(vals_b))
+            if max_norm_b >= max(15.0 * tau_scale, 3.0 * med_norm_b):
+                thr_val = max(tau_scale, min(thr_val, max(12.0 * tau_scale, 0.85 * max_norm_b)))
         if sub_gauss_phys is not None and _w_b_hetero_pot:
             # 异权重势变量桶逐行物理去权还原亚高斯上界，并纳入截尾半正态证伪尺度记忆
             p_mem_k = int(b_key) + 2_000_000
@@ -5300,7 +5390,7 @@ def compute_adaptive_bad_threshold(
             return np.maximum(tau_scale, np.minimum(thr_upper, sub_gauss_phys * sw_bm))
         return thr_val
 
-    w_buckets = np.floor(np.log10(np.maximum(w_arr, 1e-12))).astype(np.int64)
+    w_buckets = np.clip(np.floor(np.log10(np.maximum(w_arr, 1e-12))).astype(np.int64), -32, 31)
     buckets = (g_arr * 64 + (w_buckets + 32)) if has_explicit_groups else w_buckets
     valid_buckets = np.unique(buckets[valid])
     per_row_thr: Optional[np.ndarray] = None
@@ -5631,9 +5721,14 @@ def compute_adaptive_bad_threshold(
                                 core_band_p = pm_c & (zv_arr >= 0.65 * med_pot) & (zv_arr <= 1.35 * med_pot)
                                 apply_band_p = pm_c & (zv_arr >= 0.70 * med_pot) & (zv_arr <= 1.30 * med_pot)
                                 mu_pot = np.where(apply_band_p, np.minimum(np.abs(zv_arr), 1.30 * med_pot), 0.0)
-                                anc_m = stat_pm & core_band_p & (res_abs_all_p > 2.0e-3 * med_pot)
+                                core_stat_p = stat_pm & core_band_p
+                                n_core_stat_p = int(np.count_nonzero(core_stat_p))
+                                anc_m = core_stat_p & (res_abs_all_p > 2.0e-3 * med_pot)
+                                n_anc_p = int(np.count_nonzero(anc_m))
                                 sig_rel_p = 0.0
-                                if int(np.count_nonzero(anc_m)) >= 12:
+                                # 仅当核心带内确有主体比例（>=40%）测点呈宏观连续不确定度时才按非零子集估计相对噪声；
+                                # 严禁过滤掉 60%+ 低残差正常点后仅拿少数粗差拖偏点算 MAD（否则把粗差本身抬成正常背景噪声掩蔽真粗差）
+                                if n_anc_p >= 12 and n_core_stat_p > 0 and n_anc_p >= int(0.40 * n_core_stat_p):
                                     rel_err_anc = res_abs_all_p[anc_m] / max(med_pot, 1.0)
                                     sig_rel_p = min(robust_half_normal_scale(rel_err_anc), 0.25)
                                 if g_int in (6, 36):
@@ -5947,6 +6042,8 @@ def compute_adaptive_bad_threshold(
             s0_eff_scalar: float,
             mem_seed: int,
             is_rate_chan: bool,
+            *,
+            commit_memory: bool = True,
         ) -> np.ndarray:
             """在欠标定桶内估计乘性幅值异方差与雅可比灵敏度异方差，并与加性底噪正交合成逐行 1σ。"""
             sig_sq = s0_vec_apply * s0_vec_apply
@@ -6004,13 +6101,13 @@ def compute_adaptive_bad_threshold(
                                         )
                                         if alpha_c > 1.0e-5:
                                             break
-                        am_key = -60000 - int(mem_seed)
+                        am_key = ("under_am", int(mem_seed))
                         alpha_eff = apply_falsifiable_scale_memory(
                             bucket_scale_memory,
                             am_key,
                             alpha_c,
                             int(np.count_nonzero(eff_m)),
-                            update_scale_memory=update_scale_memory,
+                            update_scale_memory=(update_scale_memory and commit_memory),
                             min_store_gate=1.0e-5,
                             max_store_val=0.15,
                             decay=0.90,
@@ -6070,13 +6167,13 @@ def compute_adaptive_bad_threshold(
                                             )
                                             if sx_c > 1.0e-6:
                                                 break
-                            jm_key = -65000 - int(mem_seed)
+                            jm_key = ("under_jm", int(mem_seed))
                             sx_eff = apply_falsifiable_scale_memory(
                                 bucket_scale_memory,
                                 jm_key,
                                 sx_c,
                                 int(np.count_nonzero(eff_m)),
-                                update_scale_memory=update_scale_memory,
+                                update_scale_memory=(update_scale_memory and commit_memory),
                                 min_store_gate=1.0e-6,
                                 max_store_val=0.05,
                                 decay=0.90,
@@ -6121,7 +6218,7 @@ def compute_adaptive_bad_threshold(
             ):
                 return
             # 多轮防剥洋葱可证伪记忆下界（首轮粗差涂抹在后续轮次骤降 5x 以上时自动证伪释放，同时守住 50% 收窄防线）
-            u_mem_key = -55000 - int(b_key_u)
+            u_mem_key = ("under_u", int(b_key_u))
             has_mem_u = (bucket_scale_memory is not None) and (u_mem_key in bucket_scale_memory)
             eff_sig_u = apply_falsifiable_scale_memory(
                 bucket_scale_memory,
@@ -6136,10 +6233,14 @@ def compute_adaptive_bad_threshold(
             )
             is_rate_u = (not has_explicit_groups) or (g_u is not None and int(g_u) in _rate_set_u)
             s0_vec = np.full(int(np.count_nonzero(bm_u)), eff_sig_u, dtype=np.float64)
-            sig_row_u = _estimate_under_ortho_sigma(bm_u, eff_u, s0_vec, eff_sig_u, int(b_key_u), is_rate_u)
+            sig_row_u = _estimate_under_ortho_sigma(
+                bm_u, eff_u, s0_vec, eff_sig_u, int(b_key_u), is_rate_u, commit_memory=False
+            )
             kappa_u = 1.0 + 2.5 / math.sqrt(float(n_u))
             thr_stu = sig_row_u * (kappa_u * _under_fwer)
-            # 最小物理残差下限护栏（叠加相对量测幅值下限，阻断有名值微噪与数值残差误报）
+            # 最小物理残差下限 + 标称统计安全地板：
+            # 防止高精度传感器通道（经验 σ_MAD 坍缩至 0.01~0.25）将原始 |r_N| 仅 0.02~0.35 的健康量测雪崩误杀；
+            # 仅当原始 |r_N| >= tau_nom_floor（或同时满足 >=15x 学生化极端孤峰且物理相对偏离 >=5%）时才允许降门限检出
             s_bm = (
                 np.maximum(rel_red_c[bm_u], 0.25)
                 if rel_red_c is not None
@@ -6151,11 +6252,37 @@ def compute_adaptive_bad_threshold(
                 else np.full(s0_vec.size, 1.0e-3, dtype=np.float64)
             )
             floor_norm_u = (phys_floor_u * sqrt_w_all[bm_u]) / np.sqrt(s_bm)
-            thr_row_u = np.minimum(tau_scale, np.maximum(thr_stu, floor_norm_u))
-            # 退化守恒：若桶内无任何超出学生化门限的真实离群点且未曾激活记忆，保持原标量阈值 tau_scale 零扰动
+            tau_nom_floor_u = max(0.45, 0.15 * tau_base)
+            raw_r_bm = (
+                np.abs(np.asarray(residual, dtype=np.float64).ravel()[bm_u])
+                if residual is not None
+                else (norm_bm_u / np.maximum(sqrt_w_all[bm_u], 1.0e-12))
+            )
+            ref_mag_bm = (
+                np.maximum(_mu_u[bm_u], 1.0)
+                if _mu_u is not None
+                else np.ones(s0_vec.size, dtype=np.float64)
+            )
+            extreme_spike_u = (
+                (norm_bm_u >= 20.0 * np.maximum(sig_row_u, 1.0e-9))
+                & (norm_bm_u >= 0.30)
+                & ((raw_r_bm / ref_mag_bm) >= 0.05)
+            )
+            # 仅当属于真正极少数孤立尖峰（<= 5% 桶长且至少 1 点）时才允许绕开标称统计安全地板；
+            # 若整簇 >5% 触发（说明属重尾漂移或局部收敛偏差），坚守 tau_nom_floor_u 阻断雪崩误杀与子域失秩
+            n_sp_u = int(np.count_nonzero(extreme_spike_u))
+            if n_sp_u > max(3, int(0.05 * s0_vec.size)):
+                extreme_spike_u = np.zeros(s0_vec.size, dtype=bool)
+            eff_floor_u = np.where(extreme_spike_u, floor_norm_u, np.maximum(floor_norm_u, tau_nom_floor_u))
+            thr_row_u = np.minimum(tau_scale, np.maximum(thr_stu, eff_floor_u))
+            # 退化守恒：若桶内无任何超出门限的真实离群点且未曾激活记忆，保持原标量阈值 tau_scale 零扰动；
+            # 若曾存有记忆，返回受标称统计安全地板 tau_nom_floor_u 护栏的门限，既保持防剥洋葱连续性又阻断 0.02~0.35σ 正常点误杀
             has_outlier_u = bool(np.any(norm_bm_u > thr_row_u))
             if (has_outlier_u or has_mem_u) and bool(np.any(thr_row_u < tau_scale - 1.0e-12)):
                 if bucket_scale_memory is not None and update_scale_memory:
+                    _estimate_under_ortho_sigma(
+                        bm_u, eff_u, s0_vec, eff_sig_u, int(b_key_u), is_rate_u, commit_memory=True
+                    )
                     apply_falsifiable_scale_memory(
                         bucket_scale_memory,
                         u_mem_key,
@@ -6217,7 +6344,7 @@ def compute_adaptive_bad_threshold(
                     and max_unc_u <= 5.0 * max(q80_unc_u, 1.0e-12)
                 ):
                     continue
-                g_mem_key = -58000 - int(g_val)
+                g_mem_key = ("under_g", int(g_val))
                 has_mem_gu = (bucket_scale_memory is not None) and (g_mem_key in bucket_scale_memory)
                 eff_sig_p = apply_falsifiable_scale_memory(
                     bucket_scale_memory,
@@ -6233,7 +6360,7 @@ def compute_adaptive_bad_threshold(
                 s0_gu_vec = eff_sig_p * sqrt_w_all[uncal_u]
                 is_rate_gu = int(g_val) in _rate_set_u
                 sig_row_gu = _estimate_under_ortho_sigma(
-                    uncal_u, eff_gu, s0_gu_vec, sig_norm_med, 1000 + int(g_val), is_rate_gu
+                    uncal_u, eff_gu, s0_gu_vec, sig_norm_med, 1000 + int(g_val), is_rate_gu, commit_memory=False
                 )
                 kappa_gu = 1.0 + 2.5 / math.sqrt(float(n_gu))
                 thr_stu_gu = sig_row_gu * (kappa_gu * _under_fwer)
@@ -6248,10 +6375,33 @@ def compute_adaptive_bad_threshold(
                     else np.full(s0_gu_vec.size, 1.0e-3, dtype=np.float64)
                 )
                 floor_norm_gu = (phys_floor_gu * sqrt_w_all[uncal_u]) / np.sqrt(s_gu)
-                thr_row_gu = np.minimum(tau_scale, np.maximum(thr_stu_gu, floor_norm_gu))
+                tau_nom_floor_gu = max(0.45, 0.15 * tau_base)
+                raw_r_gu = (
+                    np.abs(np.asarray(residual, dtype=np.float64).ravel()[uncal_u])
+                    if residual is not None
+                    else (norm_unc_u / np.maximum(sqrt_w_all[uncal_u], 1.0e-12))
+                )
+                ref_mag_gu = (
+                    np.maximum(_mu_u[uncal_u], 1.0)
+                    if _mu_u is not None
+                    else np.ones(s0_gu_vec.size, dtype=np.float64)
+                )
+                extreme_spike_gu = (
+                    (norm_unc_u >= 20.0 * np.maximum(sig_row_gu, 1.0e-9))
+                    & (norm_unc_u >= 0.30)
+                    & ((raw_r_gu / ref_mag_gu) >= 0.05)
+                )
+                n_sp_gu = int(np.count_nonzero(extreme_spike_gu))
+                if n_sp_gu > max(3, int(0.05 * s0_gu_vec.size)):
+                    extreme_spike_gu = np.zeros(s0_gu_vec.size, dtype=bool)
+                eff_floor_gu = np.where(extreme_spike_gu, floor_norm_gu, np.maximum(floor_norm_gu, tau_nom_floor_gu))
+                thr_row_gu = np.minimum(tau_scale, np.maximum(thr_stu_gu, eff_floor_gu))
                 has_outlier_gu = bool(np.any(norm_unc_u > thr_row_gu))
                 if (has_outlier_gu or has_mem_gu) and bool(np.any(thr_row_gu < tau_scale - 1.0e-12)):
                     if bucket_scale_memory is not None and update_scale_memory:
+                        _estimate_under_ortho_sigma(
+                            uncal_u, eff_gu, s0_gu_vec, sig_norm_med, 1000 + int(g_val), is_rate_gu, commit_memory=True
+                        )
                         apply_falsifiable_scale_memory(
                             bucket_scale_memory,
                             g_mem_key,
@@ -6668,7 +6818,8 @@ def compute_normalized_residuals_for_bad_data(
 
     lev = np.asarray(leverage, dtype=np.float64)
     raw_omega = R_diag - lev
-    critical_mask = valid_row & (raw_omega <= (float(critical_ratio) * R_diag))
+    # NaN / 非有限杠杆率不可被置 0 放大 7.07x，统一按临界保护屏蔽防误删健康测点
+    critical_mask = valid_row & ((~np.isfinite(lev)) | (~np.isfinite(raw_omega)) | (raw_omega <= (float(critical_ratio) * R_diag)))
     eff_min_gamma = (
         float(min_rel_redundancy)
         if converged
@@ -6919,6 +7070,11 @@ def exact_leverage_for_candidate_rows(
     """
     if H is None or cholmod_factor is None:
         return None
+    if bool(getattr(cholmod_factor, "_closed", False)) or (not bool(getattr(cholmod_factor, "_factorized", True))):
+        return None
+    _chk_base_v = getattr(cholmod_factor, "_is_base_valid", None)
+    if callable(_chk_base_v) and not _chk_base_v():
+        return None
     rows = np.asarray(candidate_rows, dtype=np.intp).ravel()
     if rows.size == 0:
         return np.empty(0, dtype=np.float64)
@@ -6937,6 +7093,9 @@ def exact_leverage_for_candidate_rows(
         # 快速路径 1：低秩 WoodburyRemovalSolver 半边前代恒等式（实测提速 ~2.6x，免分配 (n, k) 大矩阵）：
         # h_j^T (G_0^-1 + U M^-1 U^T) h_j = ||L_0^-1 (P h_j)||_2^2 + (h_j^T U) M^-1 (h_j^T U)^T
         if getattr(cholmod_factor, "is_woodbury_solver", False):
+            valid_wb_fn = getattr(cholmod_factor, "_is_base_valid", None)
+            if callable(valid_wb_fn) and not valid_wb_fn():
+                return None
             base_fac = getattr(cholmod_factor, "_factor", None)
             wb_U = getattr(cholmod_factor, "_U", None)
             if (
@@ -7095,6 +7254,11 @@ def exact_prediction_covariance_for_rows(
     """
     if H is None or cholmod_factor is None:
         return None
+    if bool(getattr(cholmod_factor, "_closed", False)) or (not bool(getattr(cholmod_factor, "_factorized", True))):
+        return None
+    _chk_base_c = getattr(cholmod_factor, "_is_base_valid", None)
+    if callable(_chk_base_c) and not _chk_base_c():
+        return None
     rows = np.asarray(candidate_rows, dtype=np.intp).ravel()
     k = int(rows.size)
     if k == 0 or k > int(max_rows):
@@ -7111,6 +7275,9 @@ def exact_prediction_covariance_for_rows(
 
         # 路径 1：低秩 WoodburyRemovalSolver 恒等式 H (G_0^-1 + U M^-1 U^T) H^T = C_0 + V M^-1 V^T
         if getattr(cholmod_factor, "is_woodbury_solver", False):
+            valid_wb_fn = getattr(cholmod_factor, "_is_base_valid", None)
+            if callable(valid_wb_fn) and not valid_wb_fn():
+                return None
             base_fac = getattr(cholmod_factor, "_factor", None)
             wb_U = getattr(cholmod_factor, "_U", None)
             if base_fac is not None and wb_U is not None:
@@ -8095,6 +8262,13 @@ def _strict_upper_bound_bad_data_cert(
     ub = abs_r / np.sqrt(np.maximum(ub_floor_ratio * R_diag, np.maximum(1e-30, 1e-12 * R_diag)))
     possible_rows = np.flatnonzero(active_w & (ub > (eff_row_thr if eff_row_thr is not None else thr)))
     if possible_rows.size == 0:
+        # 若存在弱伪量测残差显著（可能与盲区高权粗差配对），禁止 fast_clean 短路以放行下游配对粗差解封
+        if cur_is_pseudo is not None:
+            pseudo_chk = np.asarray(cur_is_pseudo, dtype=bool)
+            if pseudo_chk.size == res.size:
+                weak_p_mask = pseudo_chk & (w_arr > 0.0) & (w_arr <= 1.0) & np.isfinite(abs_r)
+                if np.any(weak_p_mask) and float(np.max(abs_r[weak_p_mask])) > 0.05:
+                    return "skip", None, None
         ub_out = np.where(active_w, ub, 0.0)
         return "fast_clean", np.empty(0, dtype=np.intp), ub_out
     if (
@@ -9591,15 +9765,17 @@ class NormalEquationSolver:
                 or self._cholmod_shape_nnz != shape_nnz
                 or (not self.assume_fixed_pattern and not self._same_sparse_pattern(self._cholmod_pattern, gain_csc))
             ):
-                self._cholmod_factor = CHOLMOD_ANALYZE(gain_csc)
+                self._cholmod_factor = VersionedCholmodFactor(CHOLMOD_ANALYZE(gain_csc), factorized=False)
                 self._cholmod_shape_nnz = shape_nnz
                 if not self.assume_fixed_pattern:
                     self._cholmod_pattern = self._sparse_pattern(gain_csc)
+            if not isinstance(self._cholmod_factor, VersionedCholmodFactor):
+                self._cholmod_factor = VersionedCholmodFactor(self._cholmod_factor, factorized=False)
             self._cholmod_factor.cholesky_inplace(gain_csc)
             self._active_backend = "cholmod"
             return self._cholmod_factor(rhs), None
         if CHOLMOD_CHOLESKY is not None:
-            factor = CHOLMOD_CHOLESKY(gain_csc)
+            factor = VersionedCholmodFactor(CHOLMOD_CHOLESKY(gain_csc), factorized=True)
             self._cholmod_factor = factor
             self._active_backend = "cholmod"
             return factor(rhs), None
@@ -9749,8 +9925,15 @@ def _solve_normal_equations_no_cholmod(
             lu = SP_SPLU(gain_csc, **kw_lu)
             sol_lu = np.asarray(lu.solve(rhs), dtype=np.float64)
             if np.all(np.isfinite(sol_lu)):
-                # SuperLU 的 U 对角元量纲为 ||G||，开方统一至 Cholesky L 对角元量纲 sqrt(||G||) 供可观测性 tol 判定
-                factor_diag = np.sqrt(np.abs(lu.U.diagonal())) if return_factor_diag else None
+                # SuperLU 的 U 主元为 G=H^T H 量纲：数值奇异主元 O(dim*eps*||G||) 开方后会膨胀至 O(sqrt(eps)*||H||) 击穿 tol；
+                # 故若存在相对主元落入 G 的数值奇异带（<= max(1e-12, 64*dim*eps)*max(|U|)），强制返回 None 交由精确秩判定
+                if return_factor_diag:
+                    u_abs_raw = np.abs(lu.U.diagonal())
+                    u_max = float(np.max(u_abs_raw)) if u_abs_raw.size else 0.0
+                    u_sing_tol = max(1.0e-12, 64.0 * float(n_dim) * np.finfo(np.float64).eps) * max(u_max, 1.0)
+                    factor_diag = None if (u_abs_raw.size == 0 or float(np.min(u_abs_raw)) <= u_sing_tol) else np.sqrt(u_abs_raw)
+                else:
+                    factor_diag = None
                 return (sol_lu, factor_diag, lu) if return_lu_factor else (sol_lu, factor_diag)
         except Exception:
             continue
@@ -9776,20 +9959,25 @@ def _solve_normal_equations_no_cholmod(
                     sol_eq = np.asarray(lu_eq.solve(rhs_eq), dtype=np.float64)
                     if np.all(np.isfinite(sol_eq)):
                         sol_out = (sol_eq * s_vec[:, None]) if sol_eq.ndim == 2 else (sol_eq * s_vec)
-                        if return_factor_diag:
-                            # 按 SuperLU 行列置换映射回原始缩放并开方至 Cholesky 量纲
-                            inv_s = 1.0 / np.maximum(s_vec, 1.0e-150)
-                            pr = getattr(lu_eq, "perm_r", None)
-                            pc = getattr(lu_eq, "perm_c", None)
+                        if return_factor_diag and ridge == 0.0:
+                            # 仅未加岭正则化（ridge==0）且无数值奇异主元时返回对角元；加岭分解强制返回 None 严防奇异阵误判满秩
                             u_abs = np.abs(lu_eq.U.diagonal())
-                            if pr is not None and pc is not None and len(pr) == n_dim and len(pc) == n_dim:
-                                inv_pr = np.empty(n_dim, dtype=np.intp)
-                                inv_pc = np.empty(n_dim, dtype=np.intp)
-                                inv_pr[np.asarray(pr, dtype=np.intp)] = np.arange(n_dim, dtype=np.intp)
-                                inv_pc[np.asarray(pc, dtype=np.intp)] = np.arange(n_dim, dtype=np.intp)
-                                fdiag_out = np.sqrt(u_abs * inv_s[inv_pr] * inv_s[inv_pc])
+                            u_max_e = float(np.max(u_abs)) if u_abs.size else 0.0
+                            u_sing_e = max(1.0e-12, 64.0 * float(n_dim) * np.finfo(np.float64).eps) * max(u_max_e, 1.0)
+                            if u_abs.size == 0 or float(np.min(u_abs)) <= u_sing_e:
+                                fdiag_out = None
                             else:
-                                fdiag_out = np.sqrt(u_abs) * inv_s
+                                inv_s = 1.0 / np.maximum(s_vec, 1.0e-150)
+                                pr = getattr(lu_eq, "perm_r", None)
+                                pc = getattr(lu_eq, "perm_c", None)
+                                if pr is not None and pc is not None and len(pr) == n_dim and len(pc) == n_dim:
+                                    inv_pr = np.empty(n_dim, dtype=np.intp)
+                                    inv_pc = np.empty(n_dim, dtype=np.intp)
+                                    inv_pr[np.asarray(pr, dtype=np.intp)] = np.arange(n_dim, dtype=np.intp)
+                                    inv_pc[np.asarray(pc, dtype=np.intp)] = np.arange(n_dim, dtype=np.intp)
+                                    fdiag_out = np.sqrt(u_abs * inv_s[inv_pr] * inv_s[inv_pc])
+                                else:
+                                    fdiag_out = np.sqrt(u_abs) * inv_s
                         else:
                             fdiag_out = None
                         return (sol_out, fdiag_out, None) if return_lu_factor else (sol_out, fdiag_out)

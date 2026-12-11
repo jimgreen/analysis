@@ -332,12 +332,18 @@ def run_sparse_lm_fallback(
             if np.any(viol):
                 dec = viol & (dv < 0.0)
                 if np.any(dec):
-                    # 仅保留至可行边界距离的 80%，避免贴边奇异；若已贴边/低于下界则严格阻断继续向负方向穿零
-                    margin = v_cur[dec] - v_floor
-                    if np.any(margin <= 0.0):
+                    # 若个别电压节点已贴边/低于下界且仍向负方向移动，仅投影清零该分量，避免全局 step_scale=0 锁死其余节点
+                    margin = v_cur - v_floor
+                    pinned_dec = dec & (margin <= 0.0)
+                    if np.any(pinned_dec):
+                        dx[v_idx[pinned_dec]] = 0.0
+                        dv = dx[v_idx]
+                        dec = dec & (~pinned_dec)
+                    if np.any(dec):
+                        cand_s = 0.8 * float(np.min(margin[dec] / (-dv[dec])))
+                        scale = min(scale, max(cand_s, 0.0))
+                    elif not np.any(np.abs(dx) > 0.0):
                         return 0.0
-                    cand_s = 0.8 * float(np.min(margin / (-dv[dec])))
-                    scale = min(scale, max(cand_s, 0.0))
         if a_idx.size and max_angle_step > 0.0:
             max_da = float(np.max(np.abs(dx[a_idx])))
             if max_da > max_angle_step:
@@ -496,7 +502,10 @@ def run_sparse_lm_fallback(
                 pred_drop = -float(np.dot(grad, dx_eff)) - 0.5 * float(np.dot(dx_eff, JTJ.dot(dx_eff)))
                 rho = (cost_s - cost_try) / pred_drop if (np.isfinite(pred_drop) and pred_drop > 1.0e-30) else 0.0
                 x, F, norm_f = x_try, F_try, nf_try
-                if nf_try < best_norm:
+                if nf_try < best_norm or (
+                    nf_try <= best_norm + 1.0e-12
+                    and float(np.dot(F_try, F_try)) < float(np.dot(best_F, best_F))
+                ):
                     best_x, best_F, best_norm = x.copy(), F.copy(), norm_f
                 # 结合步长截断与信赖域增益比 rho 更新阻尼 lam
                 if step_scale >= 0.8 and (rho >= 0.25 or nf_rel_drop >= 0.05):

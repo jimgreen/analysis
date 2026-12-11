@@ -55,8 +55,9 @@ class SteamPowerFlowCalc(FluidPowerFlowCalc):
             edge_j_enthalpy[edge_pos] = j_enthalpy
         edge_i_temperature = self._steam_temperature(edge_i_enthalpy)
         edge_j_temperature = self._steam_temperature(edge_j_enthalpy)
-        edge_i_heat_power = self.edge_flow * (edge_i_enthalpy - feedwater)
-        edge_j_heat_power = -self.edge_flow * (edge_j_enthalpy - feedwater)
+        # 蒸汽流量单位 t/h，比焓单位 kJ/kg：1 (t/h)*(kJ/kg) = (1000/3600) kW = (1/3.6) kW，与多能耦合方程同口径
+        edge_i_heat_power = self.edge_flow * (edge_i_enthalpy - feedwater) / 3.6
+        edge_j_heat_power = -self.edge_flow * (edge_j_enthalpy - feedwater) / 3.6
         edge_heat_loss = edge_i_heat_power + edge_j_heat_power
         # 当汽源/储汽设备处于反向吸汽（source_flow < 0）时，按所在节点真实比焓计算出口比焓与热功率
         source_node_enthalpy = self.enthalpy[net.source_node_pos]
@@ -64,11 +65,11 @@ class SteamPowerFlowCalc(FluidPowerFlowCalc):
             np.float64, copy=True
         )
         source_temperature = self._steam_temperature(source_enthalpy)
-        source_heat_power = self.source_flow * (source_enthalpy - feedwater)
+        source_heat_power = self.source_flow * (source_enthalpy - feedwater) / 3.6
         load_enthalpy = self.enthalpy[net.load_node_pos].copy()
         load_temperature = self.temperature[net.load_node_pos].copy()
-        load_heat_power = net.load_flow_set * (
-            load_enthalpy - net.load_condensate_enthalpy
+        load_heat_power = (
+            net.load_flow_set * (load_enthalpy - net.load_condensate_enthalpy) / 3.6
         )
         self.lf_result.arrays.update(
             node_enthalpy=self.enthalpy.copy(),

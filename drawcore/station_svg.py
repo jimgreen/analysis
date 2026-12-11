@@ -779,6 +779,28 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
             y = dc_bus_y + offset
         positions[key] = (node_x[key], y)
 
+    # 同 (x, y) 网格落点的非母线节点施加对称水平错位，避免多设备坐标完全重合
+    non_bus_buckets: dict[tuple[int, int], list[str]] = {}
+    for key, pos in positions.items():
+        if _is_bus_node(graph.nodes[key]):
+            continue
+        bucket = (int(round(pos[0] * 10.0)), int(round(pos[1] * 10.0)))
+        non_bus_buckets.setdefault(bucket, []).append(key)
+    for bucket_keys in non_bus_buckets.values():
+        if len(bucket_keys) <= 1:
+            continue
+        bucket_keys.sort(key=lambda k: (graph.nodes[k].idx, k))
+        mid = (len(bucket_keys) - 1) / 2.0
+        for rank, b_key in enumerate(bucket_keys):
+            bx, by = positions[b_key]
+            positions[b_key] = (bx + (rank - mid) * 34.0, by)
+    min_x = min((pos[0] for pos in positions.values()), default=x_margin)
+    if min_x < 40.0:
+        shift_x = 40.0 - min_x
+        positions = {k: (px + shift_x, py) for k, (px, py) in positions.items()}
+    max_x = max((pos[0] for pos in positions.values()), default=float(width))
+    width = int(max(float(width), max_x + x_margin))
+
     routes = {}
     channel_index = 0
     for idx, edge in enumerate(graph.edges):
@@ -789,8 +811,26 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         if len(route) > 2:
             channel_index += 1
 
-    max_y = max((pos[1] for pos in positions.values()), default=dc_bus_y)
-    height = int(max(660.0, max_y + 120.0, dc_bus_y + extra_dc_bot + 265.0))
+    # 统计全部节点、单端注入符号与折线路径点的全局纵向包围盒，若顶边越界则统一向下平移
+    all_ys = [pos[1] for pos in positions.values()]
+    for pts in routes.values():
+        all_ys.extend(pt[1] for pt in pts)
+    for inj in getattr(graph, "injections", ()):
+        if inj.node in positions and inj.node in graph.nodes:
+            iy = positions[inj.node][1]
+            node_side = graph.nodes[inj.node].side
+            upward = (inj.kind == "generator" and node_side == "AC") or (
+                inj.kind != "generator" and node_side == "DC"
+            )
+            all_ys.append(iy - 56.0 if upward else iy + 56.0)
+    min_y = min(all_ys, default=ac_bus_y)
+    top_padding = 48.0
+    shift_y = (top_padding - min_y) if min_y < top_padding else 0.0
+    if shift_y > 0.0:
+        positions = {k: (px, py + shift_y) for k, (px, py) in positions.items()}
+        routes = {idx: [(px, py + shift_y) for px, py in pts] for idx, pts in routes.items()}
+    max_y = max((y + shift_y for y in all_ys), default=dc_bus_y + shift_y)
+    height = int(max(660.0, max_y + 120.0, dc_bus_y + shift_y + extra_dc_bot + 265.0))
     return StationLayout(
         positions=positions,
         routes=routes,
@@ -840,6 +880,7 @@ def _device_placement(edge: StationEdge, route: list[tuple[float, float]]):
     cx = (left[0] + right[0]) / 2
     cy = (left[1] + right[1]) / 2
     half_gap = 26.0 if "Converter" in edge.table else 15.0
+    half_gap = min(half_gap, 0.4 * best_length)
     if horizontal:
         sign = 1.0 if right[0] >= left[0] else -1.0
         terminal_a = (cx - sign * half_gap, cy)
@@ -1035,6 +1076,48 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         if edge.target in graph.nodes and not _is_bus_node(graph.nodes[edge.target]):
             converter_connection_points[edge.target] = terminal_b
 
+    def _snap_endpoint_orthogonally(pts: list[tuple[float, float]], new_pt: tuple[float, float], *, at_start: bool) -> list[tuple[float, float]]:
+        """将折线首/尾端点改接至换流器端子并保持相邻线段严格正交，杜绝出现斜线。"""
+        if not pts:
+            return pts
+        if len(pts) == 1:
+            return [new_pt]
+        out = list(pts)
+        if at_start:
+            old_p, nxt_p = out[0], out[1]
+            dx = abs(old_p[0] - nxt_p[0])
+            dy = abs(old_p[1] - nxt_p[1])
+            out[0] = new_pt
+            if abs(new_pt[0] - nxt_p[0]) > 1e-6 and abs(new_pt[1] - nxt_p[1]) > 1e-6:
+                if dy <= dx:
+                    # 原首段为水平段：若后续段垂直则微调拐点 y，否则插入正交拐点
+                    if len(out) >= 3 and abs(out[1][0] - out[2][0]) <= 1e-6:
+                        out[1] = (out[1][0], new_pt[1])
+                    else:
+                        out.insert(1, (new_pt[0], nxt_p[1]))
+                else:
+                    if len(out) >= 3 and abs(out[1][1] - out[2][1]) <= 1e-6:
+                        out[1] = (new_pt[0], out[1][1])
+                    else:
+                        out.insert(1, (nxt_p[0], new_pt[1]))
+        else:
+            old_p, prv_p = out[-1], out[-2]
+            dx = abs(old_p[0] - prv_p[0])
+            dy = abs(old_p[1] - prv_p[1])
+            out[-1] = new_pt
+            if abs(new_pt[0] - prv_p[0]) > 1e-6 and abs(new_pt[1] - prv_p[1]) > 1e-6:
+                if dy <= dx:
+                    if len(out) >= 3 and abs(out[-2][0] - out[-3][0]) <= 1e-6:
+                        out[-2] = (out[-2][0], new_pt[1])
+                    else:
+                        out.insert(-1, (new_pt[0], prv_p[1]))
+                else:
+                    if len(out) >= 3 and abs(out[-2][1] - out[-3][1]) <= 1e-6:
+                        out[-2] = (new_pt[0], out[-2][1])
+                    else:
+                        out.insert(-1, (prv_p[0], new_pt[1]))
+        return out
+
     for idx, edge in enumerate(graph.edges):
         route = layout.routes.get(idx)
         if not route:
@@ -1042,14 +1125,29 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         color, _label = EDGE_STYLE.get(edge.table, ("#475569", edge.table))
         dash = ' stroke-dasharray="7 5"' if "Switch" in edge.table else ""
         if "Converter" in edge.table:
-            placement = converter_placements.get(idx) or _device_placement(edge, route)
+            # 补齐换流器端子两侧引线（避免端子悬空），再叠加换流器符号
+            conv_split = _split_route_for_device(edge, list(route))
+            if conv_split is not None:
+                placement, c_first, c_second = conv_split
+                if len(c_first) >= 2:
+                    parts.append(
+                        f'<polyline class="branch-route" data-name="{html.escape(edge.name)}" points="{_svg_points(c_first)}" '
+                        f'stroke="{color}"/>'
+                    )
+                if len(c_second) >= 2:
+                    parts.append(
+                        f'<polyline class="branch-route" data-name="{html.escape(edge.name)}" points="{_svg_points(c_second)}" '
+                        f'stroke="{color}"/>'
+                    )
+            else:
+                placement = converter_placements.get(idx) or _device_placement(edge, route)
             parts.append(_device_symbol(edge, placement))
             continue
         route = list(route)
         if edge.source in converter_connection_points:
-            route[0] = converter_connection_points[edge.source]
+            route = _snap_endpoint_orthogonally(route, converter_connection_points[edge.source], at_start=True)
         if edge.target in converter_connection_points:
-            route[-1] = converter_connection_points[edge.target]
+            route = _snap_endpoint_orthogonally(route, converter_connection_points[edge.target], at_start=False)
         route = _simplify_route(route)
         split = _split_route_for_device(edge, route)
         if split is None:

@@ -960,6 +960,7 @@ def run_scaled_fast_bdr_screen(
         state_delta_vec=state_delta_vec,
         allow_fast_final_verify=allow_fast_final_verify,
         prop_lev_out=prop_lev_out,
+        converged=converged,
     )
 
 
@@ -1348,6 +1349,7 @@ def run_electric_terminal_alm_projection(
         max_inner=int(max_inner),
     )
     cur_res._alm_skipped = False
+    cur_res._alm_updated = bool(did_p)
     if did_p:
         cur_res.x = x_p
         cur_res.z_est = ze_p
@@ -1601,8 +1603,17 @@ def finalize_masked_electric_result(
     """
     alm_updated = False
     if run_terminal_alm and terminal_alm_fn is not None:
+        prev_x_ref = cur_res.x
+        prev_r_ref = cur_res.residual
+        if hasattr(cur_res, "_alm_updated"):
+            cur_res._alm_updated = False
         new_res, new_fac = terminal_alm_fn(cur_res, cur_fac)
-        if new_res is not cur_res:
+        if (
+            (new_res is not cur_res)
+            or (new_res.x is not prev_x_ref)
+            or (new_res.residual is not prev_r_ref)
+            or bool(getattr(new_res, "_alm_updated", False))
+        ):
             alm_updated = True
         cur_res, cur_fac = new_res, new_fac
     if not need_slice_finalize:
@@ -1867,6 +1878,8 @@ def apply_electric_bdr_screen_outcome(
         if ok_ref:
             trial_factor = ref_fac
             trial_deferred = False
+            # 精确重估刷新 result 后同步刷新 fast_r_thr，防止二次快筛沿用刷新前陈旧阈值
+            fast_r_thr = current_fast_row_thr_fn(result, masked_weights, active_mask)
             if (
                 saved_anc_lev is not None
                 and saved_anc_H is not None
@@ -2370,13 +2383,17 @@ def run_electric_identify_bad_data(
         else:
             max_upper = 0.0
             max_lower = 0.0
-        if max_upper <= float(eff_threshold) and max_lower <= float(eff_threshold):
+        weak_pseudo_active = is_pseudo & (weights > 0.0) & (weights <= 1.0) & np.isfinite(weights)
+        has_large_pseudo_res = bool(
+            np.any(weak_pseudo_active) and float(np.max(np.abs(result.residual[weak_pseudo_active]))) > 0.05
+        )
+        if max_upper <= float(eff_threshold) and max_lower <= float(eff_threshold) and not has_large_pseudo_res:
             estimator._record_profile_time("bad_data.fast_residual_bound", 0.0)
             if profile_start is not None:
                 estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
             estimator._last_leverage_cache = None
             estimator._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), None)
-            clean_norm = np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
+            clean_norm = np.where(is_pseudo, 0.0, np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0)))
             return [], clean_norm
 
     res_deferred = bool(getattr(result, "_factor_deferred", False))
@@ -2943,6 +2960,19 @@ def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
         _extract_entry_factor_version(lin_entry),
         _extract_entry_factor_version(fac_snap),
     )
+    _missing = object()
+    extra_attrs: Dict[str, Any] = {}
+    for _aname in ("_last_unmasked_pseudo_rows", "_last_adaptive_bad_groups", "_last_me_critical_mask"):
+        if hasattr(estimator, _aname):
+            _aval = getattr(estimator, _aname)
+            if isinstance(_aval, set):
+                extra_attrs[_aname] = set(_aval)
+            elif isinstance(_aval, np.ndarray):
+                extra_attrs[_aname] = _aval.copy()
+            else:
+                extra_attrs[_aname] = _aval
+        else:
+            extra_attrs[_aname] = _missing
     return (
         chol_entry,
         lin_entry,
@@ -2954,6 +2984,7 @@ def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
         getattr(estimator, "_last_bad_data_cache", None),
         bmem_snap,
         fac_vers,
+        (extra_attrs, _missing),
     )
 
 
@@ -2997,6 +3028,22 @@ def restore_electric_bdr_runtime(
             cur_bmem.update(copy.deepcopy(saved_bmem))
         else:
             estimator._bdr_bucket_scale_memory = copy.deepcopy(saved_bmem) if isinstance(saved_bmem, dict) else saved_bmem
+    if len(snap) >= 11 and isinstance(snap[10], tuple) and len(snap[10]) == 2:
+        extra_attrs, _missing = snap[10]
+        if isinstance(extra_attrs, dict):
+            for _aname, _aval in extra_attrs.items():
+                if _aval is _missing:
+                    if hasattr(estimator, _aname):
+                        try:
+                            delattr(estimator, _aname)
+                        except Exception:
+                            setattr(estimator, _aname, None)
+                elif isinstance(_aval, set):
+                    setattr(estimator, _aname, set(_aval))
+                elif isinstance(_aval, np.ndarray):
+                    setattr(estimator, _aname, _aval.copy())
+                else:
+                    setattr(estimator, _aname, _aval)
 
 
 def run_electric_bdr_final_restart(

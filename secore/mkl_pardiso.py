@@ -1276,6 +1276,8 @@ class MKLPardisoFactor:
                 raise ValueError(
                     f"MKLPardisoFactor.factorize_inplace expects 1D a with size >= {req_nnz}, got shape {a_c.shape}"
                 )
+            if a_c.size > req_nnz:
+                a_c = np.ascontiguousarray(a_c[:req_nnz], dtype=np.float64)
             self._a = a_c
             self._a_owned = a_c is not a
             self._last_aat_operand = aat_operand
@@ -1296,6 +1298,9 @@ class MKLPardisoFactor:
                                     if getattr(aat_operand, "format", None) == "csc"
                                     else aat_operand.tocsc()
                                 )
+                                if not getattr(a_csc_op, "has_canonical_format", True):
+                                    a_csc_op = a_csc_op.copy()
+                                    a_csc_op.sum_duplicates()
                                 if getattr(a_csc_op, "shape", (0,))[0] == self._n:
                                     nnz_op = int(a_csc_op.indptr[-1])
                                     if nnz_op > 0:
@@ -1339,6 +1344,8 @@ class MKLPardisoFactor:
             if not self.can_update_damping_inplace():
                 raise RuntimeError("MKLPardisoFactor cannot update damping in place")
             beta = float(new_damping)
+            if not np.isfinite(beta) or beta < 0.0:
+                raise ValueError(f"MKLPardisoFactor damping must be finite and non-negative, got {new_damping!r}")
             if (self._has_nonuniform_damping or beta != self._last_damping) and self._diag_idx.size > 0:
                 if not self._a_owned:
                     self._a = self._a.copy()
@@ -1378,6 +1385,8 @@ class MKLPardisoFactor:
             d_vec = np.asarray(diag_damping, dtype=np.float64).ravel()
             if d_vec.size != self._diag_idx.size:
                 raise ValueError(f"Expected diag_damping size {self._diag_idx.size}, got {d_vec.size}")
+            if d_vec.size > 0 and (not np.all(np.isfinite(d_vec)) or bool(np.any(d_vec < 0.0))):
+                raise ValueError("MKLPardisoFactor diagonal damping must be finite and non-negative")
             if self._diag_idx.size > 0:
                 if not self._a_owned:
                     self._a = self._a.copy()
@@ -1385,6 +1394,8 @@ class MKLPardisoFactor:
                 base_d = self._base_diag
                 if base_d is None or base_d.size != self._diag_idx.size:
                     base_d = self.unregularized_diagonal()
+                if base_d is None or base_d.size != self._diag_idx.size:
+                    raise RuntimeError("MKLPardisoFactor base diagonal is unavailable for diagonal damping update")
                 self._a[self._diag_idx] = base_d + d_vec
             # 标记非均匀对角阻尼状态（严禁用 NaN 复写 _last_damping 污染回退分支）
             self._has_nonuniform_damping = True
@@ -1553,8 +1564,8 @@ class MKLPardisoFactor:
                     # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
                     G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
                     if CHOLMOD_ANALYZE is not None:
-                        fac = self._cholmod_symbolic_factor
-                        if fac is None or self._cholmod_symbolic_ordering != ordering_method:
+                        sym_fac = self._cholmod_symbolic_factor
+                        if sym_fac is None or self._cholmod_symbolic_ordering != ordering_method:
                             # 基于全一超集结构矩阵做符号分析，防止首轮显式零被 Gu+Gu.T 消零导致后续原零位变非零时 cholesky_inplace 失配
                             Gu_pat = SP_CSR_MATRIX(
                                 (np.ones(self._a.size, dtype=np.float64), ja_idx, ia_idx),
@@ -1562,21 +1573,24 @@ class MKLPardisoFactor:
                             )
                             G_pat = (Gu_pat + SP_TRIU(Gu_pat, k=1).T).tocsc()
                             try:
-                                fac = CHOLMOD_ANALYZE(G_pat, ordering_method=ordering_method)
+                                sym_fac = CHOLMOD_ANALYZE(G_pat, ordering_method=ordering_method)
                             except Exception:
-                                fac = CHOLMOD_ANALYZE(G_pat)
-                            self._cholmod_symbolic_factor = fac
+                                sym_fac = CHOLMOD_ANALYZE(G_pat)
+                            self._cholmod_symbolic_factor = sym_fac
                             self._cholmod_symbolic_ordering = ordering_method
+                        # 每次物化先拷贝独立 CHOLMOD 因子再原位分解，严禁直接暴露共享 _cholmod_symbolic_factor 句柄被后续轮次静默覆写
+                        fac = sym_fac.copy() if hasattr(sym_fac, "copy") else sym_fac
                         try:
                             fac.cholesky_inplace(G_full)
                         except Exception:
                             # 若外部结构变更导致符号因子不兼容，按当前矩阵重建符号因子并重试一次
                             try:
-                                fac = CHOLMOD_ANALYZE(G_full, ordering_method=ordering_method)
+                                sym_fac = CHOLMOD_ANALYZE(G_full, ordering_method=ordering_method)
                             except Exception:
-                                fac = CHOLMOD_ANALYZE(G_full)
-                            self._cholmod_symbolic_factor = fac
+                                sym_fac = CHOLMOD_ANALYZE(G_full)
+                            self._cholmod_symbolic_factor = sym_fac
                             self._cholmod_symbolic_ordering = ordering_method
+                            fac = sym_fac.copy() if hasattr(sym_fac, "copy") else sym_fac
                             fac.cholesky_inplace(G_full)
                     else:
                         fac = CHOLMOD_CHOLESKY(G_full)

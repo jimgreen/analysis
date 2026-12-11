@@ -542,7 +542,6 @@ def _build_dc_ppc_from_rows_dict(rows: Dict, source) -> Dict:
         ("zero_branch", "DCZeroBranch", zero_branch, ZERO_BRANCH_COLS, "i_node", "i_node"),
         ("switch", "DCSwitch", switch, SWITCH_COLS, "i_node", "i_node"),
         ("break", "DCBreak", breaker, BREAK_COLS, "i_node", "i_node"),
-        ("dcdc", "DCDCConverter", dcdc, DCDC_COLS, "i_node", "i_node"),
     ):
         if arr.shape[0]:
             c_m, r_m = _rows_for(rows, tbl_name)
@@ -557,6 +556,32 @@ def _build_dc_ppc_from_rows_dict(rows: Dict, source) -> Dict:
             )
             if lim:
                 device_limits[dev_key] = lim
+    if dcdc.shape[0]:
+        c_m, r_m = _rows_for(rows, "DCDCConverter")
+        # DCDCConverter 在 j 侧控制时，v_min/v_max 与 i_min/i_max 按 j_node 基准缩放，与 unit_system.py 保持一致
+        dcdc_j_ctrl = dcdc[:, DCDC_COLS["j_control_type"]].astype(np.int64, copy=False)
+        dcdc_i_ctrl = dcdc[:, DCDC_COLS["i_control_type"]].astype(np.int64, copy=False)
+        dcdc_v_nodes = np.where(
+            (dcdc_j_ctrl == CTRL_V) & (dcdc_i_ctrl == CTRL_NONE),
+            dcdc[:, DCDC_COLS["j_node"]],
+            dcdc[:, DCDC_COLS["i_node"]],
+        )
+        dcdc_i_nodes = np.where(
+            (dcdc_j_ctrl == CTRL_I) & (dcdc_i_ctrl == CTRL_NONE),
+            dcdc[:, DCDC_COLS["j_node"]],
+            dcdc[:, DCDC_COLS["i_node"]],
+        )
+        lim_dcdc = _extract_device_limits_from_rows(
+            r_m,
+            c_m,
+            p_base=p_base,
+            v_node_values=dcdc_v_nodes,
+            raw_vbase_by_idx=raw_vbase_by_idx,
+            i_node_values=dcdc_i_nodes,
+            current_scale_by_node=get_current_scale_by_node,
+        )
+        if lim_dcdc:
+            device_limits["dcdc"] = lim_dcdc
     if gen.shape[0]:
         c_g, r_g = _rows_for(rows, "DCGenerator")
         gen_lim = _extract_device_limits_from_rows(

@@ -1251,16 +1251,34 @@ def apply_fluid_cross_measurement_prefilter(
                     elif err_r > err_s:
                         bad_rows.append(r_r)
                 else:
-                    # 无全网中位数区分（如单节点双测点）时优先依据参数配置的物理温区判断，兼容摄氏度与开尔文单位
+                    # 无全网供/回水中位数锚定时，优先依据参数配置的物理温区判断；
+                    # 若未显式配置温限，先尝试用同网其他温度量测中位数推断温标，
+                    # 若仍无外部锚定且处于摄氏/开尔文歧义区（0~220 vs 273.15~500），跳过预筛交下游 BDR 辨识，避免反杀健康供水表。
                     t_cfg_lo = _opt_finite_limit(params, "prefilter_temperature_min")
                     t_cfg_hi = _opt_finite_limit(params, "prefilter_temperature_max")
                     if t_cfg_lo is None and t_cfg_hi is None:
-                        # 未显式配置温限时自动识别温标：若较高测点落入典型开尔文热网温区 (273.15~500K) 则按开尔文界限校验，
-                        # 防止开尔文系统出现低温坏供水表（如 100K）时错判为摄氏度反杀健康回水表（如 320K）
-                        if 273.15 <= max(t_s, t_r) <= 500.0:
-                            lo_lim, hi_lim = 273.15, 500.0
+                        other_t_mask = (
+                            keep
+                            & np.isin(mt_code, (MEAS_TYPE_T_SUPPLY, MEAS_TYPE_T_RETURN))
+                            & np.isfinite(vals)
+                        )
+                        other_t_mask[r_s] = False
+                        other_t_mask[r_r] = False
+                        if int(np.count_nonzero(other_t_mask)) >= 1:
+                            t_scale_med = float(np.median(vals[other_t_mask]))
+                            if 273.15 <= t_scale_med <= 500.0:
+                                lo_lim, hi_lim = 273.15, 500.0
+                            else:
+                                lo_lim, hi_lim = 0.0, 220.0
                         else:
-                            lo_lim, hi_lim = 0.0, 220.0
+                            # 单节点无外部锚定：若 t_s 落在摄氏度正常区 [0, 220] 而 t_r 落在开尔文温区 [273.15, 500]，
+                            # 属于“摄氏度超温坏回水表”与“开尔文低温坏供水表”不可辨识歧义区，禁止盲目反杀
+                            if (0.0 <= t_s <= 220.0) and (273.15 <= t_r <= 500.0):
+                                continue
+                            if (273.15 <= t_s <= 500.0) and (273.15 <= t_r <= 500.0):
+                                lo_lim, hi_lim = 273.15, 500.0
+                            else:
+                                lo_lim, hi_lim = 0.0, 220.0
                     else:
                         lo_lim = float(t_cfg_lo) if t_cfg_lo is not None else -np.inf
                         hi_lim = float(t_cfg_hi) if t_cfg_hi is not None else np.inf

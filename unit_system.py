@@ -21,6 +21,29 @@ class UnitSettings:
         return self.p_base / self.p_scale
 
 
+def _safe_float_value(val, default=None):
+    """安全解析浮点数，拦截 None/空串/占位符（'-'/'--'）与非有限值。"""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else default
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s in {"-", "--", "—", "none", "null", "n/a", "na", "None", "NULL", "N/A", "NA"}:
+            return default
+        try:
+            fval = float(s)
+        except ValueError:
+            return default
+        return fval if math.isfinite(fval) else default
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return default
+    return fval if math.isfinite(fval) else default
+
+
 def _positive_float(obj, attr: str, block_name: str) -> float:
     if not hasattr(obj, attr):
         raise RuntimeError(
@@ -203,10 +226,11 @@ def normalize_model_named_units(model) -> float:
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
             _scale_voltage_attr(node, v_attr, node, settings)
         _angle_deg_to_rad(node, "angle")
-    ac_current_scales = {
-        node_idx: i_scale * ac_current_base_ka(p_base_kW, float(node.vbase))
-        for node_idx, node in ac_nodes.items()
-    }
+    ac_current_scales = {}
+    for node_idx, node in ac_nodes.items():
+        vb = _safe_float_value(getattr(node, "vbase", None), None)
+        if vb is not None and vb > 0.0:
+            ac_current_scales[node_idx] = i_scale * ac_current_base_ka(p_base_kW, vb)
 
     ac_branches = getattr(model, "ACBranch", [])
     if _any_attr_value(
@@ -231,7 +255,8 @@ def normalize_model_named_units(model) -> float:
         if not hasattr(tr, "gt"):
             tr.gt = 0.0
         if not hasattr(tr, "bt") and hasattr(tr, "b"):
-            tr.bt = float(tr.b) / 2.0
+            b_val = _safe_float_value(getattr(tr, "b", None), 0.0)
+            tr.bt = float(b_val) / 2.0
         _scale_power_attrs_in_dict(tr, ("i_p", "i_q", "j_p", "j_q", "p_min", "p_max", "pmin", "pmax", "q_min", "q_max", "qmin", "qmax", "s_max", "smax", "rate_a", "rated_capacity"), p_base)
         i_node_tr = ac_nodes.get(tr.i_node)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
@@ -338,10 +363,11 @@ def normalize_model_named_units(model) -> float:
         _scale_voltage_attr(node, "voltage", node, settings)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
             _scale_voltage_attr(node, v_attr, node, settings)
-    dc_current_scales = {
-        node_idx: i_scale * dc_current_base_ka(p_base_kW, float(node.vbase))
-        for node_idx, node in dc_nodes.items()
-    }
+    dc_current_scales = {}
+    for node_idx, node in dc_nodes.items():
+        vb = _safe_float_value(getattr(node, "vbase", None), None)
+        if vb is not None and vb > 0.0:
+            dc_current_scales[node_idx] = i_scale * dc_current_base_ka(p_base_kW, vb)
 
     dc_branches = getattr(model, "DCBranch", [])
     if _any_attr_value(dc_branches, ("i_p", "j_p", "current", "p_min", "p_max", "pmin", "pmax", "s_max", "smax", "rate_a", "rated_capacity", "i_min", "i_max", "imin", "imax", "rated_current", "v_min", "v_max", "vmin", "vmax")):
@@ -417,17 +443,17 @@ def normalize_model_named_units(model) -> float:
         v_node = j_node if j_ctrl == "V" and i_ctrl == "NONE" else i_node
         _scale_voltage_attr(conv, "v_set", v_node, settings)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
-            _scale_voltage_attr(conv, v_attr, i_node, settings)
+            _scale_voltage_attr(conv, v_attr, v_node, settings)
         i_scale_base = dc_current_scales.get(conv.i_node)
         j_scale_base = dc_current_scales.get(conv.j_node)
-        # j 侧定电流控制时，i_set 对应 j 端物理电流，必须按 j_node 电流基准标幺化
+        # j 侧定电流控制时，i_set 及关联电流限值对应 j 端物理电流，按 j_node 电流基准标幺化
         i_set_scale_base = j_scale_base if (j_ctrl == "I" and i_ctrl == "NONE") else i_scale_base
         if i_set_scale_base is not None:
             _scale_attr_in_dict(conv, "i_set", i_set_scale_base)
+            for i_attr in ("i_min", "i_max", "imin", "imax", "rated_current"):
+                _scale_attr_in_dict(conv, i_attr, i_set_scale_base)
         if i_scale_base is not None:
             _scale_attr_in_dict(conv, "i_c", i_scale_base)
-            for i_attr in ("i_min", "i_max", "imin", "imax", "rated_current"):
-                _scale_attr_in_dict(conv, i_attr, i_scale_base)
         if j_scale_base is not None:
             _scale_attr_in_dict(conv, "j_c", j_scale_base)
 

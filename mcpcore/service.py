@@ -117,12 +117,42 @@ def _default_se_parameters() -> StateEstimationParameters:
     )
 
 
+_PROTECTED_SOURCE_SUBDIRS = frozenset(
+    {".git", "secore", "lfcore", "cacore", "model", "mcpcore", "drawcore", "tests", "scripts"}
+)
+_MCP_WRITE_SUFFIXES = frozenset({".e", ".svg", ".rslt", ".n0rslt", ".n1rslt", ".txt", ".json", ".csv"})
+
+
 def _allowed_mcp_roots() -> Tuple[Path, ...]:
-    """返回 MCP 文件读写/扫描允许访问的根目录白名单（项目根、data、系统临时目录及显式环境变量授权目录）。"""
+    """返回 MCP 文件只读/扫描允许访问的根目录白名单（项目根、data、系统临时目录及显式环境变量授权目录）。"""
     import os
 
     roots: List[Path] = [PROJECT_ROOT.resolve(), DATA_DIR.resolve(), Path(tempfile.gettempdir()).resolve()]
-    extra_env = os.environ.get("HYBRID_MCP_ALLOWED_DIRS", "").strip()
+    for env_key in ("HYBRID_MCP_ALLOWED_DIRS", "HYBRID_MCP_OUTPUT_DIRS"):
+        extra_env = os.environ.get(env_key, "").strip()
+        if extra_env:
+            for chunk in extra_env.split(os.pathsep):
+                part = chunk.strip()
+                if part:
+                    try:
+                        roots.append(Path(part).expanduser().resolve())
+                    except OSError:
+                        continue
+    dedup: List[Path] = []
+    seen = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            dedup.append(r)
+    return tuple(dedup)
+
+
+def _allowed_mcp_write_roots() -> Tuple[Path, ...]:
+    """返回 MCP 文件写入允许访问的目录白名单（仅限 data、系统临时目录及显式环境变量授权输出目录，严禁覆写源码与 .git）。"""
+    import os
+
+    roots: List[Path] = [DATA_DIR.resolve(), Path(tempfile.gettempdir()).resolve()]
+    extra_env = os.environ.get("HYBRID_MCP_OUTPUT_DIRS", "").strip()
     if extra_env:
         for chunk in extra_env.split(os.pathsep):
             part = chunk.strip()
@@ -140,20 +170,55 @@ def _allowed_mcp_roots() -> Tuple[Path, ...]:
     return tuple(dedup)
 
 
-def _validate_mcp_path(path: str | Path, *, label: str, resolve_project: bool = True) -> Path:
-    """校验 MCP 工具读写路径位于允许访问目录白名单内，防止 Path Traversal 越界访问。"""
+def _validate_mcp_path(
+    path: str | Path,
+    *,
+    label: str,
+    resolve_project: bool = True,
+    for_write: bool = False,
+    allowed_suffixes: Optional[Sequence[str]] = None,
+) -> Path:
+    """校验 MCP 工具读写路径位于对应白名单内，禁止 Path Traversal、符号链接逃逸与覆写项目源码。"""
     candidate = resolve_project_file(path) if resolve_project else Path(path)
+    raw_expanded = candidate.expanduser()
     try:
-        resolved = candidate.expanduser().resolve(strict=False)
+        if for_write and raw_expanded.exists() and raw_expanded.is_symlink():
+            raise PermissionError(f"{label}禁止通过符号链接写入: {path}")
+        resolved = raw_expanded.resolve(strict=False)
     except OSError as exc:
         raise ValueError(f"{label}路径非法: {path}") from exc
-    for root in _allowed_mcp_roots():
+
+    roots = _allowed_mcp_write_roots() if for_write else _allowed_mcp_roots()
+    in_root = False
+    for root in roots:
         try:
             if resolved.is_relative_to(root):
-                return resolved
+                in_root = True
+                break
         except ValueError:
             continue
-    raise PermissionError(f"{label}路径越出允许访问目录范围: {path}")
+    if not in_root:
+        raise PermissionError(f"{label}路径越出允许{'写入' if for_write else '访问'}目录范围: {path}")
+
+    if for_write:
+        proj_root = PROJECT_ROOT.resolve()
+        try:
+            rel_proj = resolved.relative_to(proj_root)
+            if rel_proj.parts and rel_proj.parts[0] in _PROTECTED_SOURCE_SUBDIRS:
+                raise PermissionError(f"{label}禁止写入受保护项目目录: {path}")
+            if len(rel_proj.parts) == 1:
+                raise PermissionError(f"{label}禁止直接写入项目根目录: {path}")
+        except ValueError:
+            pass
+        suffix = resolved.suffix.lower()
+        valid_suffixes = (
+            {s.lower() if s.startswith(".") else f".{s.lower()}" for s in allowed_suffixes}
+            if allowed_suffixes is not None
+            else _MCP_WRITE_SUFFIXES
+        )
+        if suffix not in valid_suffixes:
+            raise PermissionError(f"{label}输出文件扩展名 {suffix!r} 不在允许列表 {sorted(valid_suffixes)} 内")
+    return resolved
 
 
 def _resolve_lf_parameters(
@@ -342,10 +407,19 @@ def list_project_data_files(
         )
     matched: List[Dict[str, Any]] = []
     total = 0
+    resolved_base = base_dir.resolve()
     for path in sorted(base_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.suffix.lower() not in ext_set:
+        try:
+            if path.is_symlink():
+                target = path.resolve(strict=True)
+                if not target.is_relative_to(resolved_base):
+                    continue
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in ext_set:
+                continue
+            size_bytes = path.stat().st_size
+        except OSError:
             continue
         total += 1
         if len(matched) < limit:
@@ -358,7 +432,7 @@ def list_project_data_files(
                     "path": str(path),
                     "relative_path": rel,
                     "extension": path.suffix.lower(),
-                    "size_bytes": path.stat().st_size,
+                    "size_bytes": size_bytes,
                 }
             )
     return _clean_json(
@@ -679,7 +753,13 @@ def run_state_estimation(
 
         exported_path: Optional[str] = None
         if output_e_file and se_result is not None:
-            out_p = _validate_mcp_path(output_e_file, label="状态估计输出文件", resolve_project=False)
+            out_p = _validate_mcp_path(
+                output_e_file,
+                label="状态估计输出文件",
+                resolve_project=False,
+                for_write=True,
+                allowed_suffixes=(".e",),
+            )
             out_p.parent.mkdir(parents=True, exist_ok=True)
             se_result.write_e_file(out_p)
             exported_path = str(out_p.resolve())
@@ -923,9 +1003,39 @@ def run_contingency_analysis(
         tempfile.TemporaryDirectory(prefix="ca_mcp_") as tmp_dir,
     ):
         tmp = Path(tmp_dir)
-        out_n0 = _validate_mcp_path(n0_output_file, label="N-0结果输出文件", resolve_project=False) if n0_output_file else (tmp / "n0.rslt")
-        out_n1 = _validate_mcp_path(n1_output_file, label="N-1结果输出文件", resolve_project=False) if n1_output_file else (tmp / "n1.rslt")
-        out_info = _validate_mcp_path(calc_info_file, label="计算信息输出文件", resolve_project=False) if calc_info_file else (tmp / "calc_info.e")
+        out_n0 = (
+            _validate_mcp_path(
+                n0_output_file,
+                label="N-0结果输出文件",
+                resolve_project=False,
+                for_write=True,
+                allowed_suffixes=(".rslt", ".n0rslt", ".e", ".txt"),
+            )
+            if n0_output_file
+            else (tmp / "n0.rslt")
+        )
+        out_n1 = (
+            _validate_mcp_path(
+                n1_output_file,
+                label="N-1结果输出文件",
+                resolve_project=False,
+                for_write=True,
+                allowed_suffixes=(".rslt", ".n1rslt", ".e", ".txt"),
+            )
+            if n1_output_file
+            else (tmp / "n1.rslt")
+        )
+        out_info = (
+            _validate_mcp_path(
+                calc_info_file,
+                label="计算信息输出文件",
+                resolve_project=False,
+                for_write=True,
+                allowed_suffixes=(".e", ".txt", ".rslt"),
+            )
+            if calc_info_file
+            else (tmp / "calc_info.e")
+        )
 
         n0_risks, n1_risks = run_hybrid_ca(
             m_path,
@@ -1102,7 +1212,13 @@ def render_station_svg(
 
         saved_path: Optional[str] = None
         if output_svg_file:
-            out_p = _validate_mcp_path(output_svg_file, label="SVG输出文件", resolve_project=False)
+            out_p = _validate_mcp_path(
+                output_svg_file,
+                label="SVG输出文件",
+                resolve_project=False,
+                for_write=True,
+                allowed_suffixes=(".svg",),
+            )
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(svg_text, encoding="utf-8")
             saved_path = str(out_p.resolve())

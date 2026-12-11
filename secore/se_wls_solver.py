@@ -254,19 +254,17 @@ def solve_aat_with_lm_guard(
                 else:
                     last_call_matched = False
             if not last_call_matched:
-                # 后续更高阻尼档失败时已覆盖共享求解器的最近因子缓存，必须失效防污染返回的前档结果
-                if hasattr(aat_solver, "last_linear_factor"):
-                    aat_solver.last_linear_factor = None
-                if hasattr(aat_solver, "last_cholmod_factor"):
-                    aat_solver.last_cholmod_factor = None
-                if hasattr(aat_solver, "_active_backend"):
-                    aat_solver._active_backend = None
-                if hasattr(aat_solver, "_last_factor_scaled"):
-                    aat_solver._last_factor_scaled = False
-                if hasattr(aat_solver, "_last_factor_damped"):
-                    aat_solver._last_factor_damped = False
-                if hasattr(aat_solver, "_last_col_scale"):
-                    aat_solver._last_col_scale = None
+                # 后续更高阻尼档失败时已覆盖共享求解器的最近因子缓存，必须经安全接口失效防对只读 @property 赋值抛 AttributeError
+                inv_fn = getattr(aat_solver, "invalidate_cached_factor", None)
+                if callable(inv_fn):
+                    inv_fn()
+                else:
+                    for _priv_attr in ("_active_backend", "_last_col_scale", "_last_superlu_factor", "_last_scaled_fallback_factor"):
+                        if hasattr(aat_solver, _priv_attr):
+                            setattr(aat_solver, _priv_attr, None)
+                    for _bool_attr in ("_last_factor_scaled", "_last_factor_damped"):
+                        if hasattr(aat_solver, _bool_attr):
+                            setattr(aat_solver, _bool_attr, False)
     return dx, normal_factor_diag, float(cur_damp), solved_ok, undamped_spd_failed, used_lm_guard
 
 
@@ -1042,156 +1040,178 @@ def run_frozen_h0_plbfgs_polish(
                 cm0 = np.concatenate((np.asarray(cm0, dtype=bool).ravel(), np.zeros(int(pin_idx.size), dtype=bool)))
         slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
         try:
-            dx0, _ = slv.solve(
-                A0,
-                np.where(free, rhs0, 0.0),
-                return_factor_diag=False,
-                damping=float(beta),
-                auto_scale=True,
-                constraint_col_mask=cm0,
-            )
-            if dx0.size != n_st or not np.all(np.isfinite(dx0)):
+            try:
+                dx0, _ = slv.solve(
+                    A0,
+                    np.where(free, rhs0, 0.0),
+                    return_factor_diag=False,
+                    damping=float(beta),
+                    auto_scale=True,
+                    constraint_col_mask=cm0,
+                )
+                if dx0.size != n_st or not np.all(np.isfinite(dx0)):
+                    return None
+            except Exception:
                 return None
-        except Exception:
-            return None
 
-        def _h0_apply(vec: np.ndarray) -> Optional[np.ndarray]:
-            out = slv.solve_with_cached_factor_scaled(np.where(free, vec, 0.0))
-            if out is None or out.size != n_st or not np.all(np.isfinite(out)):
-                return None
-            return np.where(free, out, 0.0)
+            def _h0_apply(vec: np.ndarray) -> Optional[np.ndarray]:
+                out = slv.solve_with_cached_factor_scaled(np.where(free, vec, 0.0))
+                if out is None or out.size != n_st or not np.all(np.isfinite(out)):
+                    return None
+                return np.where(free, out, 0.0)
 
-        lb = PreconditionedLBFGS(memory=memory)
-        improved = False
-        endgame_hit = False
-        last_kkt = np.inf
-        last_va_kkt = np.inf
-        last_core_dx = np.inf
-        kkt0 = np.inf
-        base_steps = max(1, int(max_steps))
-        hard_steps = max(base_steps, int(max_extend_steps))
-        obj_hist: List[float] = [float(o_c)]
-        cached_grad: Optional[Tuple[Any, np.ndarray, np.ndarray]] = (H0_csr, rhs0, dg0)
+            lb = PreconditionedLBFGS(memory=memory)
+            improved = False
+            endgame_hit = False
+            last_kkt = np.inf
+            last_va_kkt = np.inf
+            last_core_dx = np.inf
+            kkt0 = np.inf
+            base_steps = max(1, int(max_steps))
+            hard_steps = max(base_steps, int(max_extend_steps))
+            obj_hist: List[float] = [float(o_c)]
+            kkt_hist: List[float] = []
+            cached_grad: Optional[Tuple[Any, np.ndarray, np.ndarray]] = (H0_csr, rhs0, dg0)
 
-        def _try_polish_step(d_vec: np.ndarray, al_p: float) -> Tuple[bool, float]:
-            nonlocal x_c, z_c, r_c, o_c, improved, cached_grad
-            xn = x_c + al_p * d_vec
-            wrapped_ang = False
-            if wrap_angles_fn is not None:
-                wrapped_ang = bool(wrap_angles_fn(xn))
-            if retract_fn is not None:
-                retract_fn(x_c, xn)
-            if v_cols.size > 0:
-                xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
-            if oob_fn(xn):
-                return False, float("nan")
-            zn, rn, on = eval_zr_fn(xn)
-            if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
-                x_c, z_c, r_c, o_c = xn, zn, rn, on
-                improved = True
-                cached_grad = None
-                if wrapped_ang:
+            def _try_polish_step(d_vec: np.ndarray, al_p: float) -> Tuple[bool, float]:
+                nonlocal x_c, z_c, r_c, o_c, improved, cached_grad
+                xn = x_c + al_p * d_vec
+                wrapped_ang = False
+                if wrap_angles_fn is not None:
+                    wrapped_ang = bool(wrap_angles_fn(xn))
+                if retract_fn is not None:
+                    retract_fn(x_c, xn)
+                if v_cols.size > 0:
+                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+                if oob_fn(xn):
+                    return False, float("nan")
+                zn, rn, on = eval_zr_fn(xn)
+                if np.isfinite(on) and on < o_c - max(1.0e-13, 1.0e-11 * (abs(o_c) + 1.0)):
+                    x_c, z_c, r_c, o_c = xn, zn, rn, on
+                    improved = True
+                    cached_grad = None
+                    if wrapped_ang:
+                        lb.reset()
+                    return True, float(on)
+                return False, float(on)
+
+            for _step in range(hard_steps):
+                if _step >= base_steps:
+                    win_ref = obj_hist[-11] if len(obj_hist) >= 11 else obj_hist[0]
+                    recent_ref = obj_hist[-6] if len(obj_hist) >= 6 else obj_hist[0]
+                    near_valley = bool(
+                        np.isfinite(last_kkt)
+                        and last_kkt <= 5.0e-2
+                        and np.isfinite(last_core_dx)
+                        and last_core_dx <= 0.35
+                    )
+                    still_dropping = near_valley and ((win_ref - o_c) > max(1.0e-6, 1.0e-4 * (abs(o_c) + 1.0)))
+                    kkt_sprinting = (
+                        near_valley
+                        and np.isfinite(kkt0)
+                        and kkt0 > 0.0
+                        and last_kkt <= 0.5 * kkt0
+                        and (recent_ref - o_c) > max(1.0e-10, 1.0e-7 * (abs(o_c) + 1.0))
+                    )
+                    if not (still_dropping or kkt_sprinting):
+                        break
+                if cached_grad is None:
+                    Hk = jac_fn(x_c)
+                    if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
+                        break
+                    Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
+                    rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+                    dgk = _weighted_jac_diag(Hk_csr, w_pos, n_st)
+                    cached_grad = (Hk_csr, rhsk, dgk)
+                else:
+                    Hk_csr, rhsk, dgk = cached_grad
+                gk = -rhsk
+                # 动态刷新活跃盒约束掩码（与 H_0 初始自由集交集保证冻结预条件器子空间相容，新贴边时清空旧割线）
+                free_step = free & _active_box_free_mask(x_c, rhsk, n_st)
+                if not np.array_equal(free_step, free):
+                    free = free_step
                     lb.reset()
-                return True, float(on)
-            return False, float(on)
-
-        for _step in range(hard_steps):
-            if _step >= base_steps:
-                win_ref = obj_hist[-11] if len(obj_hist) >= 11 else obj_hist[0]
-                recent_ref = obj_hist[-6] if len(obj_hist) >= 6 else obj_hist[0]
-                near_valley = bool(
-                    np.isfinite(last_kkt)
-                    and last_kkt <= 5.0e-2
-                    and np.isfinite(last_core_dx)
-                    and last_core_dx <= 0.35
-                )
-                still_dropping = near_valley and ((win_ref - o_c) > max(1.0e-6, 1.0e-4 * (abs(o_c) + 1.0)))
-                kkt_sprinting = (
-                    near_valley
-                    and np.isfinite(kkt0)
-                    and kkt0 > 0.0
-                    and last_kkt <= 0.5 * kkt0
-                    and (recent_ref - o_c) > max(1.0e-10, 1.0e-7 * (abs(o_c) + 1.0))
-                )
-                if not (still_dropping or kkt_sprinting):
-                    break
-            if cached_grad is None:
-                Hk = jac_fn(x_c)
-                if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
-                    break
-                Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
-                rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
-                dgk = _weighted_jac_diag(Hk_csr, w_pos, n_st)
-                cached_grad = (Hk_csr, rhsk, dgk)
-            else:
-                Hk_csr, rhsk, dgk = cached_grad
-            gk = -rhsk
-            # 动态刷新活跃盒约束掩码（与 H_0 初始自由集交集保证冻结预条件器子空间相容，新贴边时清空旧割线）
-            free_step = free & _active_box_free_mask(x_c, rhsk, n_st)
-            if not np.array_equal(free_step, free):
-                free = free_step
-                lb.reset()
-            last_va_kkt, last_kkt = _compute_va_all_kkt(rhsk, dgk, free)
-            if _step == 0:
-                kkt0 = last_kkt
-            lb.observe(x_c, gk, active_mask=free)
-            d_dir = lb.compute_direction(gk, _h0_apply, active_mask=free)
-            used_lbfgs_dir = d_dir is not None
-            if d_dir is None:
-                d_dir = _h0_apply(rhsk)
-            if d_dir is None or not np.all(np.isfinite(d_dir)):
-                break
-            mv = float(np.max(np.abs(d_dir[v_cols]))) if v_cols.size else 0.0
-            ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
-            last_core_dx = max(mv, ma)
-            if endgame_mode or (last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4):
-                # 贴墙变量在投影步后可能需释放，早停前必须按完整活跃盒集复验 KKT，杜绝假收敛中断重锚定
-                full_free = _active_box_free_mask(x_c, rhsk, n_st)
-                full_va_kkt, full_kkt = _compute_va_all_kkt(rhsk, dgk, full_free)
-                if endgame_mode and full_va_kkt <= va_kkt_lim and full_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
-                    endgame_hit = True
-                    break
-                if full_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
-                    break
-            sc = 1.0
-            if mv > 0.35:
-                sc = min(sc, 0.35 / mv)
-            if ma > 0.75:
-                sc = min(sc, 0.75 / ma)
-            acc_p = False
-            using_lbfgs_dir = used_lbfgs_dir and lb.pair_count >= 2
-            ls_slope_p = -float(np.dot(rhsk, d_dir))
-            if using_lbfgs_dir:
-                for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):
-                    acc_p, _ = _try_polish_step(d_dir, al_p)
-                    if acc_p:
+                last_va_kkt, last_kkt = _compute_va_all_kkt(rhsk, dgk, free)
+                kkt_hist.append(float(last_kkt))
+                if _step == 0:
+                    kkt0 = last_kkt
+                # 停滞早停门控：连续 6 步目标几乎无下降（<1e-5）且 KKT 未实质衰减时立刻退出，避免白跑 40~100 次雅可比与回代
+                if _step >= 10 and len(obj_hist) >= 7 and len(kkt_hist) >= 7:
+                    o_prev6 = obj_hist[-7]
+                    k_prev6 = kkt_hist[-7]
+                    if (
+                        np.isfinite(o_prev6)
+                        and np.isfinite(o_c)
+                        and (o_prev6 - o_c) <= max(1.0e-12, 1.0e-5 * (abs(o_c) + 1.0))
+                        and np.isfinite(k_prev6)
+                        and last_kkt >= 0.85 * k_prev6
+                    ):
                         break
-            else:
-                al_p = float(sc)
-                for _ls_p in range(8):
-                    acc_p, on = _try_polish_step(d_dir, al_p)
-                    if acc_p:
+                lb.observe(x_c, gk, active_mask=free)
+                d_dir = lb.compute_direction(gk, _h0_apply, active_mask=free)
+                used_lbfgs_dir = d_dir is not None
+                if d_dir is None:
+                    d_dir = _h0_apply(rhsk)
+                if d_dir is None or not np.all(np.isfinite(d_dir)):
+                    break
+                mv = float(np.max(np.abs(d_dir[v_cols]))) if v_cols.size else 0.0
+                ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
+                last_core_dx = max(mv, ma)
+                if endgame_mode or (last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4):
+                    # 贴墙变量在投影步后可能需释放，早停前必须按完整活跃盒集复验 KKT，杜绝假收敛中断重锚定
+                    full_free = _active_box_free_mask(x_c, rhsk, n_st)
+                    full_va_kkt, full_kkt = _compute_va_all_kkt(rhsk, dgk, full_free)
+                    if endgame_mode and full_va_kkt <= va_kkt_lim and full_kkt <= all_kkt_lim and last_core_dx <= 5.0e-3:
+                        endgame_hit = True
                         break
-                    if np.isnan(on):
-                        al_p *= 0.5
-                    elif np.isfinite(on) and ls_slope_p < 0.0:
-                        denom_p = 2.0 * (on - o_c - ls_slope_p * al_p)
-                        if np.isfinite(denom_p) and denom_p > 1.0e-30:
-                            al_q = (-ls_slope_p * al_p * al_p) / denom_p
-                            min_frac_p = 0.1 if _ls_p < 2 else 1.0e-5
-                            al_p = float(np.clip(al_q, min_frac_p * al_p, 0.5 * al_p))
+                    if full_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4:
+                        break
+                sc = 1.0
+                if mv > 0.35:
+                    sc = min(sc, 0.35 / mv)
+                if ma > 0.75:
+                    sc = min(sc, 0.75 / ma)
+                acc_p = False
+                using_lbfgs_dir = used_lbfgs_dir and lb.pair_count >= 2
+                ls_slope_p = -float(np.dot(rhsk, d_dir))
+                if using_lbfgs_dir:
+                    for al_p in (sc, 0.5 * sc, 0.25 * sc, 0.1 * sc):
+                        acc_p, _ = _try_polish_step(d_dir, al_p)
+                        if acc_p:
+                            break
+                else:
+                    al_p = float(sc)
+                    for _ls_p in range(8):
+                        acc_p, on = _try_polish_step(d_dir, al_p)
+                        if acc_p:
+                            break
+                        if np.isnan(on):
+                            al_p *= 0.5
+                        elif np.isfinite(on) and ls_slope_p < 0.0:
+                            denom_p = 2.0 * (on - o_c - ls_slope_p * al_p)
+                            if np.isfinite(denom_p) and denom_p > 1.0e-30:
+                                al_q = (-ls_slope_p * al_p * al_p) / denom_p
+                                min_frac_p = 0.1 if _ls_p < 2 else 1.0e-5
+                                al_p = float(np.clip(al_q, min_frac_p * al_p, 0.5 * al_p))
+                            else:
+                                al_p *= 0.25
                         else:
                             al_p *= 0.25
-                    else:
-                        al_p *= 0.25
-                    if al_p < 1.0e-10:
-                        break
-            if not acc_p:
-                if lb.pair_count > 0:
-                    lb.reset()
-                    continue
-                break
-            obj_hist.append(float(o_c))
+                        if al_p < 1.0e-10:
+                            break
+                if not acc_p:
+                    # 仅当失败方向确实来自 L-BFGS 时才清空割线历史并回退重试 H_0 方向，避免 pair_count==1 原位白跑
+                    if used_lbfgs_dir and lb.pair_count > 0:
+                        lb.reset()
+                        continue
+                    break
+                obj_hist.append(float(o_c))
+        finally:
+            if hasattr(slv, "_reset_pardiso"):
+                try:
+                    slv._reset_pardiso()
+                except Exception:
+                    pass
 
         if gp_fn is not None and np.isfinite(o_c) and not endgame_hit:
             try:
@@ -1241,7 +1261,7 @@ def run_frozen_h0_plbfgs_polish(
         if float(res_r[4]) <= max(5.0e-5, float(kkt_tol)) and float(res_r[5]) <= 5.0e-3:
             break
         if endgame_mode:
-            if drop_r < max(1.0e-4, 1.0e-4 * abs(cur_o)):
+            if drop_r < max(1.0e-3, 1.0e-3 * abs(cur_o)):
                 break
         else:
             # 仅当已进入近谷底高曲率区间且本轮产生实质目标下降时重锚 H_0 续抛，防止远端大步长区白耗重分解

@@ -662,7 +662,18 @@ def _try_parse_meas_ppc_bulk_bytes(
         raw = raw[3:]
     if b"'" in raw:
         return None
-    start_tag = raw.find(b"<Measurement>")
+    start_tag = -1
+    search_pos = 0
+    while True:
+        cand_tag = raw.find(b"<Measurement>", search_pos)
+        if cand_tag < 0:
+            break
+        line_start = raw.rfind(b"\n", 0, cand_tag) + 1
+        prefix_line = raw[line_start:cand_tag].lstrip()
+        if not prefix_line.startswith(b"//"):
+            start_tag = cand_tag
+            break
+        search_pos = cand_tag + 13
     if start_tag < 0:
         return None
     end_tag = raw.find(b"</Measurement>", start_tag + 13)
@@ -816,8 +827,9 @@ def _try_parse_meas_ppc_bulk_bytes(
             if all_valid_chunk:
                 valid_values[row_off:row_end] = True
             else:
+                _valid_true_set = {b"1", b"1.0", b"true", b"True", b"TRUE"}
                 valid_values[row_off:row_end] = np.fromiter(
-                    map(b"1".__eq__, valid_toks), dtype=bool, count=c_rows
+                    (tok in _valid_true_set for tok in valid_toks), dtype=bool, count=c_rows
                 )
 
             if status_pos >= 0:
@@ -1697,21 +1709,31 @@ def sync_meas_ppc_from_measurement_table(ppc: Dict, table: MeasurementTable) -> 
             new_meas[:, cols["status"]] = st_arr.astype(np.float64)
             new_meas[:, cols["angle_mask"]] = ang_arr.astype(np.float64)
             ppc["meas"] = new_meas
-            # 同步更新所有平行数组字段与索引，避免旧长度数组与扩容后的 table 失配
-            ppc["idx_array"] = np.asarray(table.idx, dtype=np.int64)
-            ppc["device_type_code_array"] = np.asarray(table.device_type_code, dtype=np.int16)
-            if table.device_name_id is not None:
-                ppc["device_name_id_array"] = np.asarray(table.device_name_id, dtype=np.int32)
-            if table.meas_type_code is not None:
-                ppc["meas_type_code_array"] = np.asarray(table.meas_type_code, dtype=np.int16)
-            if getattr(table, "device_pos", None) is not None:
-                ppc["device_pos"] = np.asarray(table.device_pos, dtype=np.int32)
-            if getattr(table, "device_names", None) is not None:
-                ppc["device_names"] = table.device_names
-            if getattr(table, "rows_by_device_type_code", None) is not None:
-                ppc["rows_by_device_type_code"] = table.rows_by_device_type_code
-            if getattr(table, "source_row", None) is not None:
-                ppc["source_row"] = np.asarray(table.source_row, dtype=np.int64)
+    # 无论 include_matrix=True 还是 False，只要 table 行数/内容变化都必须同步全部平行数组字段与索引，杜绝长度失配
+    n_tbl_rows = int(table.idx.size)
+    old_idx_arr = ppc.get("idx_array")
+    size_changed = (old_idx_arr is None) or (int(np.asarray(old_idx_arr).size) != n_tbl_rows)
+    ppc["idx_array"] = np.asarray(table.idx, dtype=np.int64)
+    ppc["device_type_code_array"] = np.asarray(table.device_type_code, dtype=np.int16)
+    if table.device_name_id is not None:
+        ppc["device_name_id_array"] = np.asarray(table.device_name_id, dtype=np.int32)
+    if table.meas_type_code is not None:
+        ppc["meas_type_code_array"] = np.asarray(table.meas_type_code, dtype=np.int16)
+    if getattr(table, "device_pos", None) is not None:
+        ppc["device_pos"] = np.asarray(table.device_pos, dtype=np.int32)
+    if getattr(table, "device_names", None) is not None:
+        ppc["device_names"] = table.device_names
+    if getattr(table, "rows_by_device_type_code", None) is not None:
+        ppc["rows_by_device_type_code"] = table.rows_by_device_type_code
+    elif size_changed and "rows_by_device_type_code" in ppc:
+        dt_sync = np.asarray(table.device_type_code, dtype=np.int16)
+        rebuilt_rows_by_dt: Dict[int, np.ndarray] = {}
+        if dt_sync.size > 0:
+            for code_v in np.unique(dt_sync).tolist():
+                rebuilt_rows_by_dt[int(code_v)] = np.flatnonzero(dt_sync == code_v).astype(np.int64, copy=False)
+        ppc["rows_by_device_type_code"] = rebuilt_rows_by_dt
+    if getattr(table, "source_row", None) is not None:
+        ppc["source_row"] = np.asarray(table.source_row, dtype=np.int64)
     ppc["weight_array"] = w_arr
     ppc["valid_array"] = v_bool
     ppc["value_array"] = val_arr

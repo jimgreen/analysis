@@ -63,11 +63,24 @@ class FrequencyResponseResult:
 
     @property
     def nadir_hz(self) -> float:
-        return min(self.frequency_hz)
+        finite_vals = [v for v in self.frequency_hz if math.isfinite(v)]
+        if finite_vals:
+            return min(finite_vals)
+        return float("nan") if self.frequency_hz else float("nan")
 
     @property
     def nadir_time_s(self) -> float:
-        return self.time_s[self.frequency_hz.index(self.nadir_hz)]
+        if not self.frequency_hz or not self.time_s:
+            return float("nan")
+        best_idx = -1
+        best_val = math.inf
+        for i, v in enumerate(self.frequency_hz):
+            if math.isfinite(v) and v < best_val:
+                best_val = v
+                best_idx = i
+        if best_idx < 0:
+            return float("nan")
+        return self.time_s[best_idx]
 
     @property
     def final_frequency_hz(self) -> float:
@@ -234,25 +247,51 @@ def simulate_primary_frequency_response(
             base_num += p_base_i
             m_lin += slope_i
 
-        dfdt_cur = base_num / m_lin
-        if n_storage > 0:
-            for _ in range(n_storage + 4):
-                num_a = diesel_total - deficit - damping * delta_f
-                den_a = m_sys
-                for _u_idx, _unit, p_base_i, slope_i, p_lo, p_hi in st_params:
-                    p_raw = p_base_i - slope_i * dfdt_cur
-                    if p_raw <= p_lo:
-                        num_a += p_lo
-                    elif p_raw >= p_hi:
-                        num_a += p_hi
-                    else:
-                        num_a += p_base_i
-                        den_a += slope_i
-                dfdt_next = num_a / den_a
-                if abs(dfdt_next - dfdt_cur) <= 1.0e-12 * max(1.0, abs(dfdt_next)):
-                    dfdt_cur = dfdt_next
-                    break
-                dfdt_cur = dfdt_next
+        # 构网储能虚拟惯量与摇摆方程隐式联立精确解析求解（O(N log N) 分段断点扫描）：
+        # 求解 g(x) = m_sys * x - (base_c + sum_i clip(p_base_i - slope_i * x, p_lo_i, p_hi_i)) = 0
+        # 因 m_sys > 0 且每项 -clip(...) 连续非减，g(x) 严格单调递增且存在全局唯一精确根，彻底杜绝多机 Active-Set 2-周期震荡。
+        base_c = diesel_total - deficit - damping * delta_f
+        if n_storage == 0:
+            dfdt_cur = base_c / m_sys
+        else:
+            # 从 x = -inf 开始：所有 slope_i > 0 的储能均处于上饱和 p_hi_i，slope_i == 0 的储能恒为 clip(p_base_i, p_lo_i, p_hi_i)
+            num_cur = base_c
+            den_cur = m_sys
+            events: list[tuple[float, float, float]] = []
+            for _u_idx, _unit, p_base_i, slope_i, p_lo, p_hi in st_params:
+                if slope_i <= 0.0:
+                    p_const = p_lo if p_base_i < p_lo else (p_hi if p_base_i > p_hi else p_base_i)
+                    num_cur += p_const
+                elif p_hi <= p_lo:
+                    num_cur += p_lo
+                else:
+                    num_cur += p_hi
+                    x_hi = (p_base_i - p_hi) / slope_i
+                    x_lo = (p_base_i - p_lo) / slope_i
+                    # 跨过 x_hi：退出上饱和 (num += p_base_i - p_hi, den += slope_i)
+                    events.append((x_hi, p_base_i - p_hi, slope_i))
+                    # 跨过 x_lo：进入下饱和 (num += p_lo - p_base_i, den -= slope_i)
+                    events.append((x_lo, p_lo - p_base_i, -slope_i))
+            if not events:
+                dfdt_cur = num_cur / den_cur
+            else:
+                events.sort(key=lambda item: item[0])
+                dfdt_cur = None
+                n_ev = len(events)
+                ev_i = 0
+                while ev_i < n_ev:
+                    x_bp = events[ev_i][0]
+                    # 检查根是否位于当前断点左侧（含端点）：den_cur * x_bp >= num_cur
+                    if den_cur * x_bp >= num_cur:
+                        dfdt_cur = num_cur / den_cur
+                        break
+                    # 合并同一坐标 x_bp 处的全部重合断点事件
+                    while ev_i < n_ev and events[ev_i][0] == x_bp:
+                        num_cur += events[ev_i][1]
+                        den_cur += events[ev_i][2]
+                        ev_i += 1
+                if dfdt_cur is None:
+                    dfdt_cur = num_cur / den_cur
 
         new_storage_total = 0.0
         weighted_soc_num = 0.0
@@ -409,7 +448,8 @@ def _unit_names(units: list[DieselGovernor] | list[GridFormingStorage], prefix: 
     used: set[str] = set()
     counts: dict[str, int] = {}
     for idx, unit in enumerate(units, start=1):
-        base_name = unit.name.strip() if unit.name else f"{prefix}_{idx}"
+        stripped_name = unit.name.strip() if unit.name else ""
+        base_name = stripped_name or f"{prefix}_{idx}"
         count = counts.get(base_name, 0) + 1
         cand = base_name if count == 1 else f"{base_name}_{count}"
         while cand in used:

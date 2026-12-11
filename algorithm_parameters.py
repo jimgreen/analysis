@@ -230,6 +230,34 @@ class PowerFlowParameters:
     divergence_threshold: float
     zero_impedance_threshold: float = DEFAULT_ZERO_IMPEDANCE_THRESHOLD
 
+    def __post_init__(self) -> None:
+        if not (isinstance(self.tol, (int, float)) and math.isfinite(self.tol) and self.tol > 0.0):
+            raise ValueError(f"PowerFlowParameters.tol 必须为有限正数，收到 {self.tol!r}")
+        if not (isinstance(self.max_iter, int) and not isinstance(self.max_iter, bool) and self.max_iter >= 1):
+            raise ValueError(f"PowerFlowParameters.max_iter 必须为 >= 1 的整数，收到 {self.max_iter!r}")
+        if not (
+            isinstance(self.min_voltage, (int, float))
+            and math.isfinite(self.min_voltage)
+            and self.min_voltage > 0.0
+        ):
+            raise ValueError(f"PowerFlowParameters.min_voltage 必须为有限正数，收到 {self.min_voltage!r}")
+        if not (
+            isinstance(self.divergence_threshold, (int, float))
+            and math.isfinite(self.divergence_threshold)
+            and self.divergence_threshold > 0.0
+        ):
+            raise ValueError(
+                f"PowerFlowParameters.divergence_threshold 必须为有限正数，收到 {self.divergence_threshold!r}"
+            )
+        if not (
+            isinstance(self.zero_impedance_threshold, (int, float))
+            and math.isfinite(self.zero_impedance_threshold)
+            and self.zero_impedance_threshold >= 0.0
+        ):
+            raise ValueError(
+                f"PowerFlowParameters.zero_impedance_threshold 必须为有限非负数，收到 {self.zero_impedance_threshold!r}"
+            )
+
     def with_overrides(
         self,
         tol: Optional[float] = None,
@@ -304,6 +332,50 @@ class StateEstimationParameters:
     prefilter_coupling_conflict_ratio: Optional[float] = 4.0
     zero_impedance_threshold: float = DEFAULT_ZERO_IMPEDANCE_THRESHOLD
     _explicit_pseudo_max: bool = False
+
+    def __post_init__(self) -> None:
+        for name in (
+            "tol",
+            "diff_step",
+            "bad_threshold",
+            "voltage_floor",
+            "min_current_voltage",
+            "power_flow_tol",
+            "power_flow_min_voltage",
+            "pseudo_measurement_weight_v",
+            "pseudo_measurement_weight_pq",
+        ):
+            val = getattr(self, name)
+            if not (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0):
+                raise ValueError(f"StateEstimationParameters.{name} 必须为有限正数，收到 {val!r}")
+        for name in ("max_iter", "targeted_pseudo_measurement_step", "power_flow_max_iter"):
+            val = getattr(self, name)
+            if not (isinstance(val, int) and not isinstance(val, bool) and val >= 1):
+                raise ValueError(f"StateEstimationParameters.{name} 必须为 >= 1 的整数，收到 {val!r}")
+        if not (
+            isinstance(self.targeted_pseudo_measurement_max, int)
+            and not isinstance(self.targeted_pseudo_measurement_max, bool)
+            and self.targeted_pseudo_measurement_max >= 0
+        ):
+            raise ValueError(
+                f"StateEstimationParameters.targeted_pseudo_measurement_max 必须为非负整数，收到 {self.targeted_pseudo_measurement_max!r}"
+            )
+        for name in ("targeted_pseudo_measurement_redundancy_ratio", "zero_impedance_threshold"):
+            val = getattr(self, name)
+            if not (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0.0):
+                raise ValueError(f"StateEstimationParameters.{name} 必须为有限非负数，收到 {val!r}")
+        if not (math.isfinite(self.voltage_min) and math.isfinite(self.voltage_max) and self.voltage_min < self.voltage_max):
+            raise ValueError(
+                f"StateEstimationParameters 要求 voltage_min < voltage_max 且均为有限数，收到 ({self.voltage_min!r}, {self.voltage_max!r})"
+            )
+        if not (
+            math.isfinite(self.angle_min_deg)
+            and math.isfinite(self.angle_max_deg)
+            and self.angle_min_deg < self.angle_max_deg
+        ):
+            raise ValueError(
+                f"StateEstimationParameters 要求 angle_min_deg < angle_max_deg 且均为有限数，收到 ({self.angle_min_deg!r}, {self.angle_max_deg!r})"
+            )
 
     @property
     def pseudo_measurement_weight(self) -> float:

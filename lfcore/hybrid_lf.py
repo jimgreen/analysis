@@ -564,7 +564,30 @@ class _PpcConverterList:
         if alive_mask is not None and pos < len(alive_mask):
             values["is_alive"] = bool(alive_mask[pos])
         else:
-            values["is_alive"] = int(row[self.cols["run_stat"]]) == 1
+            is_run = int(row[self.cols["run_stat"]]) == 1
+            if is_run and self.table_key == "dcac":
+                # 混合 ppc 模式下联合校验 AC 侧与 DC 侧节点拓扑带电状态，任一侧死岛即判不存活
+                ac_topo = self.ppc.get("ac", {}).get("_topology_arrays") if isinstance(self.ppc.get("ac"), dict) else None
+                dc_topo = self.ppc.get("dc", {}).get("_topology_arrays") if isinstance(self.ppc.get("dc"), dict) else None
+                if ac_topo is not None and "ac_node" in self.cols:
+                    ac_id = int(row[self.cols["ac_node"]])
+                    ac_pos_m = getattr(ac_topo, "node_id_to_pos", {}).get(ac_id)
+                    ac_alive_arr = getattr(ac_topo, "node_alive", None)
+                    if ac_pos_m is None or (
+                        ac_alive_arr is not None
+                        and (ac_pos_m < 0 or ac_pos_m >= len(ac_alive_arr) or not bool(ac_alive_arr[ac_pos_m]))
+                    ):
+                        is_run = False
+                if is_run and dc_topo is not None and "dc_node" in self.cols:
+                    dc_id = int(row[self.cols["dc_node"]])
+                    dc_pos_m = getattr(dc_topo, "node_id_to_pos", {}).get(dc_id)
+                    dc_alive_arr = getattr(dc_topo, "node_alive", None)
+                    if dc_pos_m is None or (
+                        dc_alive_arr is not None
+                        and (dc_pos_m < 0 or dc_pos_m >= len(dc_alive_arr) or not bool(dc_alive_arr[dc_pos_m]))
+                    ):
+                        is_run = False
+            values["is_alive"] = is_run
         return _array_device(row[self.cols["idx"]], name, **values)
 
     def __iter__(self):
@@ -1422,6 +1445,11 @@ class HybridPowerFlowCalc:
 
         if domain == "dc":
             if endpoint.kind == "source":
+                ctrl_dc = int(endpoint.table[endpoint.row, endpoint.columns["control_type"]])
+                if ctrl_dc == DC_CTRL_I:
+                    value_v = float(x[self.ac_size + endpoint.solver_pos])
+                    i_set = float(endpoint.table[endpoint.row, endpoint.columns["i_set"]])
+                    return i_set * value_v, (endpoint.state_voltage_col,), (i_set,)
                 return float(endpoint.table[endpoint.row, endpoint.columns["p_set"]]), (), ()
             value_v = float(x[self.ac_size + endpoint.solver_pos])
             row = endpoint.table[endpoint.row]
@@ -1905,29 +1933,9 @@ class HybridPowerFlowCalc:
                     )
                 if dependent.domain not in {"ac", "dc"} and dependent.balance_row < 0 and not coupling.is_steam_electric_control:
                     self._set_fixed_fluid_endpoint_value(dependent, dependent_initial)
+                # steam_electric / gas_electric / hydrogen_electric / water_electric 残差均为 (controlled_value - expected)（pu 或 t/h），
+                # 归一化必须采用与残差同量纲的 (dependent_initial)，严禁混用 kW 有名值导致残差缩小 1000~10000 倍假收敛
                 normalization = max(1.0, abs(float(dependent_initial)))
-                if coupling.is_steam_electric_control:
-                    electric_value = (
-                        controlled_setpoint
-                        if controlled.domain in {"ac", "dc"}
-                        else dependent_initial
-                    )
-                    steam_flow = (
-                        controlled_setpoint
-                        if controlled.domain == "steam"
-                        else dependent_initial
-                    )
-                    steam_enthalpy = float(uncoupled_state[steam_enthalpy_col])
-                    steam_kw = (
-                        steam_flow
-                        * (steam_enthalpy - condensate_enthalpy)
-                        / 3.6
-                    )
-                    normalization = max(
-                        1.0,
-                        abs(electric_value * power_scale),
-                        abs(steam_kw * float(coupling.steam_electric_coeff)),
-                    )
                 plan_pos = len(self.energy_coupling_plans)
                 self.energy_coupling_plans.append(
                     SimpleNamespace(
@@ -2443,9 +2451,13 @@ class HybridPowerFlowCalc:
                         if matches.size:
                             vm = float(bus_tbl[int(matches[0]), bus_v_col])
                             if vm > 1.0e-6:
-                                q_val = float(res_tbl[endpoint.row, endpoint.columns["q"]]) if "q" in endpoint.columns else 0.0
-                                res_tbl[endpoint.row, endpoint.columns["current"]] = float(np.hypot(value, q_val) / vm)
-                # 同步修正同节点 Slack 发电机的平衡有功及电流，确保耦合功率更新后节点功率严格守恒
+                                if endpoint.domain == "dc":
+                                    # 直流电流保持有符号约定 I = P / V
+                                    res_tbl[endpoint.row, endpoint.columns["current"]] = float(value / vm)
+                                else:
+                                    q_val = float(res_tbl[endpoint.row, endpoint.columns["q"]]) if "q" in endpoint.columns else 0.0
+                                    res_tbl[endpoint.row, endpoint.columns["current"]] = float(np.hypot(value, q_val) / vm)
+                # 同步修正同母线（含经闭合开关/零阻抗支路合并后的拓扑母线）Slack 发电机的平衡有功及电流，确保节点功率严格守恒
                 delta_p = value - old_p
                 if abs(delta_p) > 1.0e-12 and "gen" in result and "bus" in result:
                     node_col = endpoint.columns.get("node")
@@ -2457,7 +2469,23 @@ class HybridPowerFlowCalc:
                         bus_tbl = result["bus"]
                         bus_idx_col = AC_BUS_COLS["idx"] if endpoint.domain == "ac" else DC_BUS_COLS["idx"]
                         bus_v_col = AC_BUS_COLS["voltage"] if endpoint.domain == "ac" else DC_BUS_COLS["voltage"]
-                        # 负荷增加 (+delta_p) 时同节点平衡机需多发 +delta_p；非平衡机发电增加 (+delta_p) 时平衡机少发 -delta_p
+                        # 解析与 node_id 同属同一拓扑合并母线的全部原始节点 ID 集合
+                        same_bus_node_ids = {node_id}
+                        topo_dom = (getattr(self.network, "ppc", {}) or {}).get(endpoint.domain, {}).get("_topology_arrays")
+                        if topo_dom is not None and hasattr(topo_dom, "node_ids") and hasattr(topo_dom, "node_to_bus_pos"):
+                            t_nids = np.asarray(topo_dom.node_ids, dtype=np.int64)
+                            t_bpos = np.asarray(topo_dom.node_to_bus_pos, dtype=np.int64)
+                            m_nid = np.flatnonzero(t_nids == node_id)
+                            if m_nid.size and t_bpos[int(m_nid[0])] >= 0:
+                                target_bp = int(t_bpos[int(m_nid[0])])
+                                same_bus_node_ids = {int(v) for v in t_nids[t_bpos == target_bp].tolist()}
+                        gen_node_ids = gen_tbl[:, gen_cols["node"]].astype(np.int64, copy=False)
+                        on_same_bus = (
+                            np.isin(gen_node_ids, np.asarray(list(same_bus_node_ids), dtype=np.int64))
+                            if len(same_bus_node_ids) > 1
+                            else (gen_node_ids == node_id)
+                        )
+                        # 负荷增加 (+delta_p) 时同母线平衡机需多发 +delta_p；非平衡机发电增加 (+delta_p) 时平衡机少发 -delta_p
                         slack_sign = 1.0 if endpoint.kind == "load" else -1.0
                         if endpoint.domain == "ac":
                             auto_slack_rows = set()
@@ -2471,28 +2499,37 @@ class HybridPowerFlowCalc:
                                 is_auto_mask = np.isin(np.arange(gen_tbl.shape[0], dtype=np.int64), list(auto_slack_rows))
                                 is_slack_ctrl = is_slack_ctrl | is_auto_mask
                             slack_rows = np.flatnonzero(
-                                (gen_tbl[:, gen_cols["node"]].astype(np.int64, copy=False) == node_id)
+                                on_same_bus
                                 & (gen_tbl[:, gen_cols["run_stat"]] == 1)
                                 & is_slack_ctrl
                             )
                         else:
                             slack_rows = np.flatnonzero(
-                                (gen_tbl[:, gen_cols["node"]].astype(np.int64, copy=False) == node_id)
+                                on_same_bus
                                 & (gen_tbl[:, gen_cols["run_stat"]] == 1)
                                 & (gen_tbl[:, gen_cols["control_type"]].astype(np.int64, copy=False) == DC_CTRL_V)
                             )
                         if endpoint.kind in {"source", "gen"}:
                             slack_rows = slack_rows[slack_rows != endpoint.row]
                         if slack_rows.size:
-                            share = slack_sign * delta_p / float(slack_rows.size)
                             matches = np.flatnonzero(bus_tbl[:, bus_idx_col].astype(np.int64, copy=False) == node_id)
                             vm = float(bus_tbl[int(matches[0]), bus_v_col]) if matches.size else 1.0
-                            for s_row in slack_rows.tolist():
-                                new_sp = float(gen_tbl[s_row, gen_cols["p"]]) + share
+                            alpha_col = gen_cols.get("alpha")
+                            if alpha_col is not None:
+                                alphas = np.maximum(gen_tbl[slack_rows, alpha_col].astype(np.float64, copy=False), 0.0)
+                                a_sum = float(np.sum(alphas))
+                                weights_s = (alphas / a_sum) if a_sum > 1.0e-12 else np.full(slack_rows.size, 1.0 / float(slack_rows.size))
+                            else:
+                                weights_s = np.full(slack_rows.size, 1.0 / float(slack_rows.size))
+                            for s_row, w_s in zip(slack_rows.tolist(), weights_s.tolist()):
+                                new_sp = float(gen_tbl[s_row, gen_cols["p"]]) + slack_sign * delta_p * float(w_s)
                                 gen_tbl[s_row, gen_cols["p"]] = new_sp
                                 if "current" in gen_cols and vm > 1.0e-6:
-                                    sq = float(gen_tbl[s_row, gen_cols["q"]]) if "q" in gen_cols else 0.0
-                                    gen_tbl[s_row, gen_cols["current"]] = float(np.hypot(new_sp, sq) / vm)
+                                    if endpoint.domain == "dc":
+                                        gen_tbl[s_row, gen_cols["current"]] = float(new_sp / vm)
+                                    else:
+                                        sq = float(gen_tbl[s_row, gen_cols["q"]]) if "q" in gen_cols else 0.0
+                                        gen_tbl[s_row, gen_cols["current"]] = float(np.hypot(new_sp, sq) / vm)
             return
 
         calc = self.fluid_calcs[endpoint.domain]
@@ -2712,10 +2749,7 @@ class HybridPowerFlowCalc:
                 )
 
     def _clear_converter_outputs(self):
-        ppc = getattr(self.network, "ppc", {}) or {}
-        dcac = ppc.get("dcac")
-        if dcac is not None and getattr(dcac, "size", 0):
-            dcac[:, [DCAC_COLS[name] for name in ("dc_p", "ac_p", "ac_q", "dc_i", "ac_i")]] = 0.0
+        # 绝不原地篡改调用方输入 ppc["dcac"]，仅重置对象模式设备缓存
         if not self._converter_ppc_mode:
             for conv in getattr(self.network, "dcac_converters", ()):
                 conv.is_alive = False
@@ -3021,17 +3055,27 @@ class HybridPowerFlowCalc:
         return p_rows, q_rows
 
     def _validate_dcac_ac_terminal_control(self, converter_idx, ac_pos, ac_control_type):
-        """Reject only duplicate AC voltage controls after topology grouping."""
+        """Reject only duplicate AC voltage controls after topology grouping (including ACAC PV/PH)."""
         if ac_control_type not in {"PV", "PH"}:
             return
-        node_type = self.ac_calc.node_type[int(ac_pos)]
-        if node_type == AC_NODE_TYPE_PQ:
-            return
-        current_type = ac_node_type_label(node_type)
-        raise ValueError(
-            f"DCACConverter[{converter_idx}] 的 AC 端 {ac_control_type} 控制与"
-            f"拓扑后母线已有的 {current_type} 控制重复"
-        )
+        ac_pos_i = int(ac_pos)
+        node_type = self.ac_calc.node_type[ac_pos_i]
+        if node_type != AC_NODE_TYPE_PQ:
+            current_type = ac_node_type_label(node_type)
+            raise ValueError(
+                f"DCACConverter[{converter_idx}] 的 AC 端 {ac_control_type} 控制与"
+                f"拓扑后母线已有的 {current_type} 控制重复"
+            )
+        if getattr(self.ac_calc, "N_acac", 0) > 0:
+            v_i_m = getattr(self.ac_calc, "acac_v_i_mask", None)
+            v_j_m = getattr(self.ac_calc, "acac_v_j_mask", None)
+            conflict_i = v_i_m is not None and np.any(v_i_m) and np.any(self.ac_calc.acac_i_pos[v_i_m] == ac_pos_i)
+            conflict_j = v_j_m is not None and np.any(v_j_m) and np.any(self.ac_calc.acac_j_pos[v_j_m] == ac_pos_i)
+            if conflict_i or conflict_j:
+                raise ValueError(
+                    f"DCACConverter[{converter_idx}] 的 AC 端 {ac_control_type} 控制与"
+                    f"母线 pos={ac_pos_i} 上 ACACConverter 的定压(PV/PH)控制重复"
+                )
 
     def _validate_dcac_dc_terminal_control(self, converter_idx, dc_pos, dc_control_type):
         """Reject duplicate DC voltage controls on DC Slack or DCDC voltage-controlled buses."""
@@ -4897,11 +4941,12 @@ class HybridPowerFlowCalc:
             for plan in self.energy_coupling_plans:
                 eq_r = int(plan.eq_row)
                 if 0 <= eq_r < int(self.total_eq):
-                    if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False) or getattr(plan, "steam_electric", False):
+                    if getattr(plan, "electric_heat", False) or getattr(plan, "gas_heat", False):
                         t_mask[eq_r] = True
                     elif (
                         getattr(plan, "gas_electric", False)
                         or getattr(plan, "hydrogen_electric", False)
+                        or getattr(plan, "steam_electric", False)
                         or getattr(plan, "water_electric", False)
                     ):
                         h_mask[eq_r] = True
@@ -5788,6 +5833,29 @@ class HybridPowerFlowCalc:
             }
             self.lf_result = None
             return
+        # 无论 array 还是 full 模式、无论 N_dcac 是否为 0，在 PPC 模式下始终构建 19 列 DCAC_COLS 完整结果副本，
+        # 先清零全部结果列（覆盖停运与死岛行）再填入活跃换流器解，并通过正确属性 dcac_list.ppc 绑定只读副本，绝不原地污染输入 ppc["dcac"]
+        self._dcac_result_table = None
+        if self._converter_ppc_mode and isinstance(getattr(self.network, "ppc", None), dict):
+            raw_dcac_tbl = self.network.ppc.get("dcac")
+            if raw_dcac_tbl is not None and raw_dcac_tbl.size:
+                dcac_out = raw_dcac_tbl.copy()
+                dcac_out[:, DCAC_COLS["dc_p"]] = 0.0
+                dcac_out[:, DCAC_COLS["ac_p"]] = 0.0
+                dcac_out[:, DCAC_COLS["ac_q"]] = 0.0
+                dcac_out[:, DCAC_COLS["dc_i"]] = 0.0
+                dcac_out[:, DCAC_COLS["ac_i"]] = 0.0
+                if self.N_dcac and self.dcac_row_pos.size:
+                    dcac_out[self.dcac_row_pos, DCAC_COLS["dc_p"]] = dcac_result[:, 0]
+                    dcac_out[self.dcac_row_pos, DCAC_COLS["ac_p"]] = dcac_result[:, 1]
+                    dcac_out[self.dcac_row_pos, DCAC_COLS["ac_q"]] = dcac_result[:, 2]
+                    dcac_out[self.dcac_row_pos, DCAC_COLS["dc_i"]] = dcac_result[:, 3]
+                    dcac_out[self.dcac_row_pos, DCAC_COLS["ac_i"]] = dcac_result[:, 4]
+                self._dcac_result_table = dcac_out
+                dcac_list = getattr(self.network, "dcac_converters", None)
+                if dcac_list is not None and hasattr(dcac_list, "ppc") and isinstance(dcac_list.ppc, dict):
+                    dcac_list.ppc = {**dcac_list.ppc, "dcac": dcac_out}
+
         if self.result_mode == "array":
             self._set_array_result(ac_result, dc_result, dcac_result)
             self.lf_result = None
@@ -5799,39 +5867,25 @@ class HybridPowerFlowCalc:
             self._write_ac_ppc_result_to_network()
         if self.dc_calc is not None:
             self._write_dc_ppc_result_to_network()
-        if self.N_dcac:
-            dcac = dcac_x.reshape(self.N_dcac, 3)
-            dc_p = dcac[:, 0]
-            ac_p = dcac[:, 1]
-            ac_q = dcac[:, 2]
+        if self.N_dcac and not self._converter_ppc_mode:
+            dc_p = dcac_result[:, 0]
+            ac_p = dcac_result[:, 1]
+            ac_q = dcac_result[:, 2]
+            dc_i = dcac_result[:, 3]
+            ac_i = dcac_result[:, 4]
             dc_v = dc_V[self.dcac_dc_pos]
             ac_v = ac_V[self.dcac_ac_pos]
-            dc_i = np.divide(dc_p, dc_v, out=np.zeros_like(dc_p), where=np.abs(dc_v) > self.params.min_voltage)
-            ac_i = np.divide(
-                np.hypot(ac_p, ac_q),
-                ac_v,
-                out=np.zeros_like(ac_p),
-                where=np.abs(ac_v) > self.params.min_voltage,
-            )
-            if self._converter_ppc_mode and self.dcac_row_pos.size:
-                dcac_table = self.network.ppc["dcac"]
-                dcac_table[self.dcac_row_pos, DCAC_COLS["dc_p"]] = dc_p
-                dcac_table[self.dcac_row_pos, DCAC_COLS["ac_p"]] = ac_p
-                dcac_table[self.dcac_row_pos, DCAC_COLS["ac_q"]] = ac_q
-                dcac_table[self.dcac_row_pos, DCAC_COLS["dc_i"]] = dc_i
-                dcac_table[self.dcac_row_pos, DCAC_COLS["ac_i"]] = ac_i
-            if not self._converter_ppc_mode:
-                for conv, p_dc, p_ac, q_ac, i_dc, i_ac in zip(self.dcac_devices, dc_p, ac_p, ac_q, dc_i, ac_i):
-                    conv.dc_p = float(p_dc)
-                    conv.ac_p = float(p_ac)
-                    conv.ac_q = float(q_ac)
-                    conv.dc_i = float(i_dc)
-                    conv.ac_i = float(i_ac)
-                for conv, dcv, acv in zip(self.dcac_devices, dc_v, ac_v):
-                    if getattr(conv, "dc_node_obj", None) is not None:
-                        conv.dc_node_obj.voltage = float(dcv)
-                    if getattr(conv, "ac_node_obj", None) is not None:
-                        conv.ac_node_obj.voltage = float(acv)
+            for conv, p_dc, p_ac, q_ac, i_dc, i_ac in zip(self.dcac_devices, dc_p, ac_p, ac_q, dc_i, ac_i):
+                conv.dc_p = float(p_dc)
+                conv.ac_p = float(p_ac)
+                conv.ac_q = float(q_ac)
+                conv.dc_i = float(i_dc)
+                conv.ac_i = float(i_ac)
+            for conv, dcv, acv in zip(self.dcac_devices, dc_v, ac_v):
+                if getattr(conv, "dc_node_obj", None) is not None:
+                    conv.dc_node_obj.voltage = float(dcv)
+                if getattr(conv, "ac_node_obj", None) is not None:
+                    conv.ac_node_obj.voltage = float(acv)
         if skip_lf_result:
             self.lf_result = None
         else:
@@ -5885,7 +5939,9 @@ class HybridPowerFlowCalc:
             ac_x, dc_x, _dcac_x = self._split_x(self.x)
             _theta, ac_V, dc_V = self._cached_state_values(ac_x, dc_x)
 
-        dcac_table = ppc.get("dcac")
+        dcac_table = getattr(self, "_dcac_result_table", None)
+        if dcac_table is None:
+            dcac_table = ppc.get("dcac")
         if dcac_table is not None and dcac_table.size:
             dc_v_by_row = np.zeros(dcac_table.shape[0], dtype=np.float64)
             ac_v_by_row = np.zeros(dcac_table.shape[0], dtype=np.float64)

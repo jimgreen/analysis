@@ -138,9 +138,12 @@ def supernodal_selected_inverse_native(L_csc) -> Optional[np.ndarray]:
         indptr = _as_contig_int_index(L_csc.indptr)
         indices = _as_contig_int_index(L_csc.indices)
         ldata = np.ascontiguousarray(L_csc.data, dtype=np.float64)
-        zdata = np.empty_like(ldata)
+        eff_nnz = int(indptr[n]) if n > 0 else 0
+        if eff_nnz < 0 or eff_nnz > int(ldata.size) or (n > 0 and int(indptr[0]) != 0):
+            return None
+        zdata = np.zeros_like(ldata)
         ok = bool(_NATIVE_MOD.supernodal_selected_inverse(n, indptr, indices, ldata, zdata))
-        if not ok or not np.all(np.isfinite(zdata)):
+        if not ok or not np.all(np.isfinite(zdata[:eff_nnz])):
             _record_native_fallback("supernodal_selected_inverse")
             return None
         return zdata
@@ -191,6 +194,9 @@ def build_csc_transpose_map_native(A_csc):
     if fn is None:
         return None
     try:
+        if not getattr(A_csc, "has_canonical_format", True):
+            A_csc = A_csc.copy()
+            A_csc.sum_duplicates()
         n = int(A_csc.shape[0])
         nnz = int(A_csc.nnz)
         ap = np.ascontiguousarray(A_csc.indptr, dtype=np.int64)
@@ -217,13 +223,22 @@ def assemble_aat_upper_csr_native(
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
     try:
+        if not getattr(A_csc, "has_canonical_format", True):
+            A_csc = A_csc.copy()
+            A_csc.sum_duplicates()
+            transpose_map = None
         n = int(A_csc.shape[0])
         ap = _as_contig_int_index(A_csc.indptr)
         ai = _as_contig_int_index(A_csc.indices)
         ad = np.ascontiguousarray(A_csc.data, dtype=np.float64)
         ia_c = _as_contig_int_index(ia)
         ja_c = _as_contig_int_index(ja)
-        a_out = np.empty(int(ja_c.size), dtype=np.float64)
+        if ia_c.size != n + 1 or (n > 0 and int(ia_c[0]) != 0):
+            return None
+        eff_nnz = int(ia_c[n]) if n > 0 else 0
+        if eff_nnz < 0 or eff_nnz > int(ja_c.size):
+            return None
+        a_out = np.zeros(int(ja_c.size), dtype=np.float64)
         cached_fn = getattr(_NATIVE_MOD, "assemble_aat_upper_csr_cached", None)
         if transpose_map is None and cached_fn is not None:
             transpose_map = build_csc_transpose_map_native(A_csc)
@@ -245,7 +260,7 @@ def assemble_aat_upper_csr_native(
                     1 if col_sorted else 0,
                 )
             )
-            if ok and np.all(np.isfinite(a_out)):
+            if ok and np.all(np.isfinite(a_out[:eff_nnz])):
                 return a_out
             # 缓存核返回 False 或出现非有限值时返回 None 触发上层重建超集模式，严禁跌落不做超集检测的旧核
             _record_native_fallback("assemble_aat_upper_csr_cached", "pattern_miss" if not ok else "nonfinite_output")
@@ -457,7 +472,7 @@ def parse_meas_bulk_bytes_native(
             and _is_native_c_writable(weight_values, np.float64)
             and _is_native_c_writable(value_values, np.float64)
             and _is_native_c_writable(valid_values, np.bool_)
-            and _is_native_c_writable(status_values, np.int8)
+            and _is_native_c_writable(status_values, np.int16)
             and _is_native_c_writable(device_type_code_array, np.int16)
             and _is_native_c_writable(meas_type_code_array, np.int16)
             and _is_native_c_writable(device_name_id, np.int32)

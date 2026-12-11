@@ -155,6 +155,16 @@ def _check_range(
         return
     max_key = f"{field}_max"
     min_key = f"{field}_min"
+    if not math.isfinite(float(value)):
+        _add_risk(
+            risks,
+            source,
+            f"{table}.{display_name}.{field}",
+            "非有限值",
+            value,
+            f"{field}={value}",
+        )
+        return
     if max_key in limit and value > limit[max_key]:
         _add_risk(
             risks,
@@ -368,6 +378,26 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
             )
             _check_device_range(risks, constraints, "ACTransformer", tr, "i", current, source)
             _check_device_range(risks, constraints, "ACTransformer", tr, "p", power, source)
+    for tw_key in ("ACThreeWindingTransformer", "AC3WTransformer"):
+        if constraints.get(tw_key):
+            for tr3 in getattr(result.ac_network, "three_winding_transformers", []):
+                if not _is_device_in_service(tr3):
+                    continue
+                i_node = _terminal_node(network, "ac", tr3.i_node, ac_nodes_map)
+                j_node = _terminal_node(network, "ac", tr3.j_node, ac_nodes_map)
+                k_node = _terminal_node(network, "ac", tr3.k_node, ac_nodes_map)
+                current = max(
+                    abs(_physical_current(network, getattr(tr3, "i_c", 0.0), i_node, ac=True)),
+                    abs(_physical_current(network, getattr(tr3, "j_c", 0.0), j_node, ac=True)),
+                    abs(_physical_current(network, getattr(tr3, "k_c", 0.0), k_node, ac=True)),
+                )
+                power = max(
+                    _physical_power(network, math.hypot(_as_float(getattr(tr3, "i_p", 0.0)), _as_float(getattr(tr3, "i_q", 0.0)))),
+                    _physical_power(network, math.hypot(_as_float(getattr(tr3, "j_p", 0.0)), _as_float(getattr(tr3, "j_q", 0.0)))),
+                    _physical_power(network, math.hypot(_as_float(getattr(tr3, "k_p", 0.0)), _as_float(getattr(tr3, "k_q", 0.0)))),
+                )
+                _check_device_range(risks, constraints, tw_key, tr3, "i", current, source)
+                _check_device_range(risks, constraints, tw_key, tr3, "p", power, source)
     if constraints.get("DCBranch"):
         for branch in getattr(result.dc_network, "branches", []):
             if not _is_device_in_service(branch):
@@ -427,6 +457,7 @@ _CONTINGENCY_TABLES = (
     ("ACBranch", "ACBranch"),
     ("ACBreak", "ACBreaker"),
     ("ACTransformer", "ACTransformer"),
+    ("ACThreeWindingTransformer", "ACThreeWindingTransformer"),
     ("DCGenerator", "DCUnit"),
     ("DCLoad", "DCLoad"),
     ("DCBranch", "DCBranch"),
@@ -475,14 +506,32 @@ def _contingency_entries_from_rows(efile_rows: dict):
         block = efile_rows.get(table)
         if not block:
             continue
-        header = block.get("header_list") or []
-        if "run_stat" not in header:
+        header = block.get("header_list")
+        if not header:
             continue
+        rows = block.get("rows") or []
+        if "run_stat" not in header:
+            # 省略 run_stat 列按全模型默认在运(1)处理，并在副本表头与行尾先按表头长度补齐再追加该列，防止缺尾列行错位
+            orig_hdr_len = len(header)
+            header.append("run_stat")
+            for r_i, row in enumerate(rows):
+                row_l = row if isinstance(row, list) else list(row)
+                if len(row_l) < orig_hdr_len:
+                    row_l.extend([""] * (orig_hdr_len - len(row_l)))
+                row_l.append("1")
+                rows[r_i] = row_l
         run_stat_col = header.index("run_stat")
         idx_col = header.index("idx") if "idx" in header else None
         name_col = header.index("name") if "name" in header else None
-        for row in block.get("rows") or ():
-            raw_stat = row[run_stat_col] if run_stat_col < len(row) else 1
+        for r_i, row in enumerate(rows):
+            if not isinstance(row, list):
+                row = list(row)
+                rows[r_i] = row
+            if len(row) <= run_stat_col:
+                # 已有 run_stat 表头但该数据行缺少尾部列：补齐至 run_stat_col 并默认置为在运 "1"，防 N-1 赋值 IndexError
+                row.extend([""] * (run_stat_col - len(row)))
+                row.append("1")
+            raw_stat = row[run_stat_col]
             if int(_as_float(raw_stat, 1)) == 1:
                 raw_idx = row[idx_col] if (idx_col is not None and idx_col < len(row)) else None
                 idx = _as_idx(raw_idx)
@@ -672,6 +721,7 @@ def run_hybrid_ca(
                 for key_arr, src_tbl in (
                     ("branch", "ACBranch"),
                     ("transformer", "ACTransformer"),
+                    ("three_winding_transformer", "ACThreeWindingTransformer"),
                     ("gen", "ACUnit"),
                 ):
                     arr = ac_ppc.get(key_arr)
@@ -692,6 +742,16 @@ def run_hybrid_ca(
                         source = f"N-1:{src_tbl}.{dev_disp}"
                         trial_ac_ppc = _deepcopy(ac_ppc)
                         trial_ac_ppc[key_arr][r_i, st_c] = 0.0
+                        # MATPOWER 变压器开断时同步停运拆出的 j 端附加充电电纳行，消除残留幽灵无功补偿
+                        if key_arr == "transformer":
+                            xf_shunt_map = trial_ac_ppc.get("_xfmr_shunt_rows")
+                            sh_arr = trial_ac_ppc.get("shunt")
+                            sh_cols = trial_ac_ppc.get("shunt_cols", {})
+                            sh_st = sh_cols.get("run_stat", sh_cols.get("status"))
+                            if isinstance(xf_shunt_map, dict) and sh_arr is not None and sh_st is not None:
+                                sh_row = xf_shunt_map.get(r_i)
+                                if sh_row is not None and 0 <= int(sh_row) < int(sh_arr.shape[0]):
+                                    sh_arr[int(sh_row), sh_st] = 0.0
                         trial_ac_ppc.pop("_topology_arrays", None)
                         trial_ac_ppc.pop("_topology_signature", None)
                         try:

@@ -12,7 +12,7 @@ from paths import resolve_project_file
 _QUOTED_SPLIT_RE = re.compile(r"\s+(?=(?:[^']*'[^']*')*[^']*$)")
 
 
-_MISSING_CELL_TOKENS = frozenset({"", "-", "none", "null", "n/a", "na"})
+_MISSING_CELL_TOKENS = frozenset({"", "-", "--", "—", "none", "null", "n/a", "na"})
 _SPECIAL_FLOAT_TOKENS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
 
 
@@ -159,6 +159,17 @@ class EBook():
         data = self.data
         block_read = None
         split_data_row = _split_data_row
+        def _commit_block(blk: EBlock) -> None:
+            existing = data.get(blk.name)
+            if existing is None:
+                data[blk.name] = blk
+                return
+            # 与 _read_efile_rows 保持同名块合并语义一致，禁止静默覆盖前面同名块数据
+            for col in blk.header_list:
+                if col not in existing.header_list:
+                    existing.header_list.append(col)
+            existing.data.extend(blk.data)
+
         # efile 解析：绝大多数文件没有带空格的引号字段，优先走 str.split 快路径；自动剥离 UTF-8 BOM 并跳过 // 注释。
         with open(file_path, mode='rt', encoding='utf-8-sig') as fp:
             for idx, line in enumerate(fp):
@@ -170,11 +181,11 @@ class EBook():
                     if line.startswith('</'):  # block end
                         if block_read is None:
                             raise SyntaxError(f"Unexpected closing tag at line {idx + 1} {line} in {file_path}")
-                        data[block_read.name] = block_read
+                        _commit_block(block_read)
                         block_read = None
                         continue
                     if block_read is not None:
-                        data[block_read.name] = block_read
+                        _commit_block(block_read)
                     block_read = EBlock(line[1:-1])
                 elif first == '@':  # header
                     if block_read is None:
@@ -187,7 +198,7 @@ class EBook():
                 else:
                     raise SyntaxError(f"Invalid row at line {idx + 1} {line} in {file_path}")
         if block_read is not None:
-            data[block_read.name] = block_read
+            _commit_block(block_read)
     
     def _tab_name_check(self, tab_name):
         if not self.data.get(tab_name, None):
@@ -220,7 +231,7 @@ class EBook():
             return "-"
         if len(text) >= 2 and text[0] == "'" and text[-1] == "'" and "'" not in text[1:-1]:
             return text
-        if any(ch.isspace() for ch in text) or text.startswith("#") or text.startswith("'") or text.startswith("//"):
+        if any(ch.isspace() for ch in text) or "'" in text or text.startswith("#") or text.startswith("//"):
             return "'" + text.replace("'", "_") + "'"
         return text
 
@@ -371,6 +382,39 @@ class _FlatTableRows:
         return self._materialize() == other
 
 
+def _merge_efile_block(data: dict, table_name: str, header: list, rows, lv: int) -> None:
+    """将同名 E-file 数据块合并而非静默覆盖；表头一致时直接拼接行数据。"""
+    existing = data.get(table_name)
+    if existing is None:
+        data[table_name] = {
+            "table_name": table_name,
+            "header_list": header,
+            "rows": rows,
+            "lv": lv,
+        }
+        return
+    prev_header = existing["header_list"]
+    if not prev_header and header:
+        existing["header_list"] = header
+        prev_header = header
+    if not rows:
+        return
+    if not existing["rows"]:
+        existing["rows"] = rows
+        return
+    prev_list = list(existing["rows"])
+    new_list = list(rows)
+    if header and prev_header and header != prev_header:
+        pos_map = {col: idx for idx, col in enumerate(header)}
+        aligned = []
+        for r in new_list:
+            aligned.append([r[pos_map[c]] if c in pos_map and pos_map[c] < len(r) else "" for c in prev_header])
+        prev_list.extend(aligned)
+    else:
+        prev_list.extend(new_list)
+    existing["rows"] = prev_list
+
+
 def _try_read_efile_rows_bulk_bytes(raw: bytes):
     """二进制零切分块解析器：仅切出标准无引号无注释 E 文件的表体原始字节，延迟到列读取阶段按需解析。"""
     if raw.startswith(b"\xef\xbb\xbf") or b"'" in raw or b"//" in raw:
@@ -444,14 +488,13 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
                 last_toks = data_part[last_nl + 1 :].split()
                 if len(last_toks) != stride or last_toks[0] != b"#":
                     return None
+                # 校验全表总 token 数及每行首 token 均为 '#'，杜绝中间行缺列/多列导致列错位
+                all_toks = data_part.split()
+                if len(all_toks) != nrows * stride or all_toks[0::stride].count(b"#") != nrows:
+                    return None
             rows = _FlatTableRows(None, stride, nrows, raw_bytes=data_part)
         table_name = table_name_b.decode("utf8")
-        data[table_name] = {
-            "table_name": table_name,
-            "header_list": header,
-            "rows": rows,
-            "lv": lv,
-        }
+        _merge_efile_block(data, table_name, header, rows, lv)
         pos = end_pos + len(end_tag)
     return data
 
@@ -519,12 +562,7 @@ def _try_read_efile_rows_bulk(text: str):
             if tokens[0::stride].count("#") != nrows:
                 return None
             rows = _FlatTableRows(tokens, stride, nrows)
-        data[table_name] = {
-            "table_name": table_name,
-            "header_list": header,
-            "rows": rows,
-            "lv": lv,
-        }
+        _merge_efile_block(data, table_name, header, rows, lv)
         pos = end_pos + len(end_tag)
     return data
 
@@ -559,12 +597,7 @@ def _read_efile_rows(file_path):
             key_list = block_name.split(" lv ")
             table_name = key_list[0]
             lv = int(key_list[1].strip().split("=")[1])
-        data[table_name] = {
-            "table_name": table_name,
-            "header_list": header or [],
-            "rows": rows or [],
-            "lv": lv,
-        }
+        _merge_efile_block(data, table_name, header or [], rows or [], lv)
 
     has_quotes = "'" in text
     for idx, raw_line in enumerate(text.splitlines()):
@@ -744,26 +777,45 @@ def _row_class_factory(class_name, attrs, converters=None):
 
 
 def _infer_row_converters(header, rows):
-    converters = [None] * len(header)
-    unresolved = len(header)
-    if unresolved:
-        for row in rows:
-            for idx, sample in enumerate(row[: len(header)]):
-                if converters[idx] is not None:
-                    continue
-                if isinstance(sample, str) and sample.strip().lower() in _MISSING_CELL_TOKENS:
-                    continue
-                kind = _numeric_cell_kind(sample)
-                if kind is float:
-                    converters[idx] = _safe_float_cell
-                elif kind is int:
-                    converters[idx] = _safe_int_cell
-                else:
-                    converters[idx] = _identity_cell
+    n_cols = len(header)
+    if n_cols == 0:
+        return []
+    # 抽样前若干非缺失行综合推断列类型，防止首行出现未知占位文本（如 "TBD"/"--"）将整列数值永久锁死为字符串
+    col_seen_int = [False] * n_cols
+    col_seen_float = [False] * n_cols
+    col_seen_str = [False] * n_cols
+    col_samples = [0] * n_cols
+    max_samples_per_col = 8
+    unresolved = n_cols
+    for row in rows:
+        for idx, sample in enumerate(row[:n_cols]):
+            if col_samples[idx] >= max_samples_per_col:
+                continue
+            if isinstance(sample, str) and sample.strip().lower() in _MISSING_CELL_TOKENS:
+                continue
+            kind = _numeric_cell_kind(sample)
+            if kind is float:
+                col_seen_float[idx] = True
+            elif kind is int:
+                col_seen_int[idx] = True
+            else:
+                col_seen_str[idx] = True
+            col_samples[idx] += 1
+            if col_samples[idx] >= max_samples_per_col:
                 unresolved -= 1
-            if unresolved == 0:
-                break
-    return [_identity_cell if converter is None else converter for converter in converters]
+        if unresolved == 0:
+            break
+    converters = []
+    for idx in range(n_cols):
+        if col_seen_float[idx]:
+            converters.append(_safe_float_cell)
+        elif col_seen_int[idx]:
+            converters.append(_safe_int_cell)
+        elif col_seen_str[idx]:
+            converters.append(_identity_cell)
+        else:
+            converters.append(_convert_cell)
+    return converters
 
 
 def efile_factory_from_rows(data):

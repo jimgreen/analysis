@@ -908,20 +908,35 @@ class ACPowerFlowCalc:
     def get_current(self, v: float, p: float, q: float):
         return abs(np.conj(complex(p, q)) / v) if abs(v) > self.min_voltage else 0.0
 
-    def _ppc_node_rows(self, node_ids) -> np.ndarray:
+    def _ppc_node_rows(self, node_ids, *, allow_missing: bool = False) -> np.ndarray:
         node_ids = np.asarray(node_ids, dtype=np.int64)
         if self._ppc_sequential_node_ids:
-            return node_ids.astype(np.int32)
+            n_bus = int(self.ppc["bus"].shape[0])
+            rows = node_ids.astype(np.int32)
+            bad = (node_ids < 0) | (node_ids >= n_bus)
+            if np.any(bad):
+                if allow_missing:
+                    rows = rows.copy()
+                    rows[bad] = -1
+                else:
+                    raise KeyError(int(node_ids[np.flatnonzero(bad)[0]]))
+            return rows
         lookup = getattr(self, "_ppc_node_row_lookup", None)
         if isinstance(lookup, np.ndarray) and lookup.size:
             rows = np.full(node_ids.shape, -1, dtype=np.int32)
             valid = (node_ids >= 0) & (node_ids < lookup.size)
             if np.any(valid):
                 rows[valid] = lookup[node_ids[valid].astype(np.intp, copy=False)]
-            if np.any(rows < 0):
+            if (not allow_missing) and np.any(rows < 0):
                 missing = int(node_ids[np.flatnonzero(rows < 0)[0]])
                 raise KeyError(missing)
             return rows
+        if allow_missing:
+            return np.fromiter(
+                (self._ppc_node_row_by_id.get(int(node_id), -1) for node_id in node_ids),
+                dtype=np.int32,
+                count=node_ids.size,
+            )
         return np.fromiter(
             (self._ppc_node_row_by_id[int(node_id)] for node_id in node_ids),
             dtype=np.int32,
@@ -979,7 +994,8 @@ class ACPowerFlowCalc:
         self._ppc_node_row_lookup = np.array([], dtype=np.int32)
         self._ppc_node_row_by_id = {}
         if not self._ppc_sequential_node_ids:
-            if bus_ids.size and np.all(bus_ids >= 0):
+            _dense_cap = max(4 * n_bus_all, 1_000_000)
+            if bus_ids.size and np.all(bus_ids >= 0) and int(np.max(bus_ids)) <= _dense_cap:
                 self._ppc_node_row_lookup = np.full(int(np.max(bus_ids)) + 1, -1, dtype=np.int32)
                 self._ppc_node_row_lookup[bus_ids.astype(np.intp, copy=False)] = np.arange(
                     n_bus_all,
@@ -1005,7 +1021,8 @@ class ACPowerFlowCalc:
         self.ppc_node_voltage = self._solver_initial_voltage.astype(np.float64, copy=True)
         self.ppc_node_angle = self._solver_initial_angle.astype(np.float64, copy=True)
         active_node_ids = bus[self.active_node_rows, BUS_COLS["idx"]].astype(np.int64, copy=False)
-        if active_node_ids.size and np.all(active_node_ids >= 0):
+        _active_dense_cap = max(4 * int(active_node_ids.size), 1_000_000)
+        if active_node_ids.size and np.all(active_node_ids >= 0) and int(np.max(active_node_ids)) <= _active_dense_cap:
             self._active_node_solver_lookup = np.full(int(np.max(active_node_ids)) + 1, -1, dtype=np.int32)
             self._active_node_solver_lookup[active_node_ids.astype(np.intp, copy=False)] = self.active_node_solver_pos
         else:
@@ -1103,7 +1120,7 @@ class ACPowerFlowCalc:
                 mask = run & np.isin(control, voltage_codes)
                 if not np.any(mask):
                     continue
-                node_rows = self._ppc_node_rows(acac[mask, ACAC_COLS[node_column]])
+                node_rows = self._ppc_node_rows(acac[mask, ACAC_COLS[node_column]], allow_missing=True)
                 valid = (node_rows >= 0) & (node_rows < topology.node_to_bus_pos.size)
                 if np.any(valid):
                     controlled_bus_parts.append(
@@ -1114,7 +1131,7 @@ class ACPowerFlowCalc:
             node_ids = np.asarray(self.ppc.get(key, ()), dtype=np.int64)
             if not node_ids.size:
                 continue
-            node_rows = self._ppc_node_rows(node_ids)
+            node_rows = self._ppc_node_rows(node_ids, allow_missing=True)
             valid = (node_rows >= 0) & (node_rows < topology.node_to_bus_pos.size)
             if np.any(valid):
                 controlled_bus_parts.append(
@@ -1192,7 +1209,7 @@ class ACPowerFlowCalc:
         theta_set_sum = np.zeros(self.N, dtype=np.float64)
         theta_set_count = np.zeros(self.N, dtype=np.int32)
         if gen.size:
-            gen_rows = self._ppc_node_rows(gen[:, GEN_COLS["node"]])
+            gen_rows = self._ppc_node_rows(gen[:, GEN_COLS["node"]], allow_missing=True)
             gen_valid = (gen_rows >= 0) & (gen_rows < active_bus.size)
             gen_live = (gen[:, GEN_COLS["run_stat"]] == 1) & gen_valid
             if np.any(gen_live):
@@ -1263,7 +1280,7 @@ class ACPowerFlowCalc:
             self.ppc_gen_control = np.array([], dtype=np.int32)
 
         if shunt.size:
-            shunt_rows = self._ppc_node_rows(shunt[:, SHUNT_COLS["node"]])
+            shunt_rows = self._ppc_node_rows(shunt[:, SHUNT_COLS["node"]], allow_missing=True)
             shunt_valid = (shunt_rows >= 0) & (shunt_rows < active_bus.size)
             shunt_live = (shunt[:, SHUNT_COLS["run_stat"]] == 1) & shunt_valid
             if np.any(shunt_live):
@@ -1293,7 +1310,7 @@ class ACPowerFlowCalc:
             self.theta_spec[theta_mask] = theta_set_sum[theta_mask] / theta_set_count[theta_mask]
 
         if load.size:
-            load_rows = self._ppc_node_rows(load[:, LOAD_COLS["node"]])
+            load_rows = self._ppc_node_rows(load[:, LOAD_COLS["node"]], allow_missing=True)
             load_valid = (load_rows >= 0) & (load_rows < active_bus.size)
             load_live = (load[:, LOAD_COLS["run_stat"]] == 1) & load_valid
             if np.any(load_live):
@@ -1344,7 +1361,7 @@ class ACPowerFlowCalc:
             node_ids = np.asarray(self.ppc.get(key, ()), dtype=np.int64)
             if not node_ids.size:
                 continue
-            rows = self._ppc_node_rows(node_ids)
+            rows = self._ppc_node_rows(node_ids, allow_missing=True)
             valid = (rows >= 0) & (rows < self.row_to_pos.size)
             if np.any(valid):
                 pos = self.row_to_pos[rows[valid]]
@@ -1358,7 +1375,7 @@ class ACPowerFlowCalc:
                 ctrl = acac[:, ACAC_COLS[ctrl_col]].astype(np.int8, copy=False)
                 mask = run & np.isin(ctrl, voltage_codes)
                 if np.any(mask):
-                    rows = self._ppc_node_rows(acac[mask, ACAC_COLS[node_col]])
+                    rows = self._ppc_node_rows(acac[mask, ACAC_COLS[node_col]], allow_missing=True)
                     valid = (rows >= 0) & (rows < self.row_to_pos.size)
                     if np.any(valid):
                         pos = self.row_to_pos[rows[valid]]
@@ -1378,8 +1395,8 @@ class ACPowerFlowCalc:
         ):
             if table is None or not table.size:
                 continue
-            i_rows = self._ppc_node_rows(table[:, cols["i_node"]])
-            j_rows = self._ppc_node_rows(table[:, cols["j_node"]])
+            i_rows = self._ppc_node_rows(table[:, cols["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(table[:, cols["j_node"]], allow_missing=True)
             live = (table[:, cols["run_stat"]] == 1) & (i_rows >= 0) & (j_rows >= 0)
             if require_closed:
                 live &= table[:, cols["closed_status"]] == 1
@@ -1447,8 +1464,8 @@ class ACPowerFlowCalc:
         br_cand_pos = empty_i32
         br_force_zero = np.zeros(0, dtype=bool)
         if branch.size:
-            i_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["i_node"]])
-            j_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["j_node"]])
+            i_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["j_node"]], allow_missing=True)
             live = (
                 (branch[:, BRANCH_COLS["run_stat"]] == 1)
                 & (i_rows >= 0)
@@ -1473,8 +1490,8 @@ class ACPowerFlowCalc:
         tr_cand_pos = empty_i32
         tr_force_zero = np.zeros(0, dtype=bool)
         if transformer.size:
-            i_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["i_node"]])
-            j_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["j_node"]])
+            i_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["j_node"]], allow_missing=True)
             live = (
                 (transformer[:, TRANSFORMER_COLS["run_stat"]] == 1)
                 & (i_rows >= 0)
@@ -1600,9 +1617,9 @@ class ACPowerFlowCalc:
 
         if three_winding_transformer.size:
             cols3 = THREE_WINDING_TRANSFORMER_COLS
-            i_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["i_node"]])
-            j_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["j_node"]])
-            k_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["k_node"]])
+            i_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["j_node"]], allow_missing=True)
+            k_rows = self._ppc_node_rows(three_winding_transformer[:, cols3["k_node"]], allow_missing=True)
             n_r2p = self.row_to_pos.size
             in_bounds = (
                 (i_rows >= 0) & (i_rows < n_r2p)
@@ -1684,8 +1701,8 @@ class ACPowerFlowCalc:
         def collect_table(table, cols, type_code: int, require_closed: bool):
             if table is None or not table.size:
                 return
-            i_rows = self._ppc_node_rows(table[:, cols["i_node"]])
-            j_rows = self._ppc_node_rows(table[:, cols["j_node"]])
+            i_rows = self._ppc_node_rows(table[:, cols["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(table[:, cols["j_node"]], allow_missing=True)
             live = (table[:, cols["run_stat"]] == 1) & (i_rows >= 0) & (j_rows >= 0)
             if require_closed:
                 live &= table[:, cols["closed_status"]] == 1
@@ -1840,6 +1857,14 @@ class ACPowerFlowCalc:
         self.acac_i_pos = np.array([], dtype=np.int32)
         self.acac_j_pos = np.array([], dtype=np.int32)
         self.acac_ctrl_code = np.array([], dtype=np.int8)
+        self.acac_i_side_code = np.array([], dtype=np.int8)
+        self.acac_j_side_code = np.array([], dtype=np.int8)
+        self.acac_ph_i_mask = np.array([], dtype=bool)
+        self.acac_ph_j_mask = np.array([], dtype=bool)
+        self.acac_p_ctrl_mask = np.array([], dtype=bool)
+        self.acac_i_theta_col = np.array([], dtype=np.int32)
+        self.acac_j_theta_col = np.array([], dtype=np.int32)
+        self.acac_ph_theta_ref = np.array([], dtype=np.float64)
         self.acac_r1 = np.array([], dtype=np.float64)
         self.acac_r2 = np.array([], dtype=np.float64)
         self.acac_p_set = np.array([], dtype=np.float64)
@@ -1911,8 +1936,8 @@ class ACPowerFlowCalc:
         if run_rows.size == 0:
             return
         cand = table[run_rows]
-        i_rows = self._ppc_node_rows(cand[:, ACAC_COLS["i_node"]])
-        j_rows = self._ppc_node_rows(cand[:, ACAC_COLS["j_node"]])
+        i_rows = self._ppc_node_rows(cand[:, ACAC_COLS["i_node"]], allow_missing=True)
+        j_rows = self._ppc_node_rows(cand[:, ACAC_COLS["j_node"]], allow_missing=True)
         valid_ij = (i_rows >= 0) & (j_rows >= 0)
         if not np.any(valid_ij):
             return
@@ -1960,7 +1985,11 @@ class ACPowerFlowCalc:
                         int(cand[p, ACAC_COLS["idx"]]), "j", int(j_sol[p]), "PV"
                     )
             ctrl_arr = (i_is_pv.astype(np.int8) + 2 * j_is_pv.astype(np.int8)).astype(np.int8, copy=False)
+            i_ctrl_codes_arr = i_code.astype(np.int8, copy=True)
+            j_ctrl_codes_arr = j_code.astype(np.int8, copy=True)
         else:
+            ph_code = int(ACAC_SIDE_CONTROL_CODE["PH"])
+            none_code = int(ACAC_SIDE_CONTROL_CODE["NONE"])
             ctrl_list = []
             for p in range(run_rows.size):
                 idx = int(cand[p, ACAC_COLS["idx"]])
@@ -1970,10 +1999,20 @@ class ACPowerFlowCalc:
                     raise ValueError(f"未知 ACACConverter i_control_type: {i_ctrl}")
                 if j_ctrl not in ACAC_SIDE_CONTROL_TYPES:
                     raise ValueError(f"未知 ACACConverter j_control_type: {j_ctrl}")
+                if (i_ctrl == "PH" and j_ctrl == "PH") or (i_ctrl == "NONE" and j_ctrl == "NONE"):
+                    raise ValueError(f"不支持的 ACACConverter 控制组合: i={i_ctrl}, j={j_ctrl}")
+                if (i_ctrl == "NONE" and j_ctrl != "PH") or (j_ctrl == "NONE" and i_ctrl != "PH"):
+                    raise ValueError(f"不支持的 ACACConverter 控制组合: i={i_ctrl}, j={j_ctrl}")
                 self._validate_acac_terminal_control(idx, "i", int(i_sol[p]), i_ctrl)
                 self._validate_acac_terminal_control(idx, "j", int(j_sol[p]), j_ctrl)
-                ctrl_list.append(acac_combined_control_code(i_ctrl, j_ctrl))
+                i_v = 1 if i_ctrl in ("PV", "PH") else 0
+                j_v = 1 if j_ctrl in ("PV", "PH") else 0
+                ctrl_list.append(i_v + 2 * j_v)
             ctrl_arr = np.asarray(ctrl_list, dtype=np.int8)
+            i_ctrl_codes_arr = i_code.astype(np.int8, copy=True)
+            j_ctrl_codes_arr = j_code.astype(np.int8, copy=True)
+        self.acac_i_side_code = i_ctrl_codes_arr
+        self.acac_j_side_code = j_ctrl_codes_arr
 
         self.N_acac = int(run_rows.size)
         self.acac_row_pos = run_rows.astype(np.int32, copy=False)
@@ -2050,6 +2089,20 @@ class ACPowerFlowCalc:
         self.acac_v_i_mask = ~self.acac_q_i_mask
         self.acac_q_j_mask = (self.acac_ctrl_code == 0) | (self.acac_ctrl_code == 1)
         self.acac_v_j_mask = ~self.acac_q_j_mask
+        ph_code_ac = int(ACAC_SIDE_CONTROL_CODE["PH"])
+        self.acac_ph_i_mask = self.acac_i_side_code == ph_code_ac
+        self.acac_ph_j_mask = self.acac_j_side_code == ph_code_ac
+        self.acac_p_ctrl_mask = (~self.acac_ph_i_mask) & (~self.acac_ph_j_mask)
+        theta_col_by_pos = np.full(self.N, -1, dtype=np.int32)
+        if self.theta_unknown.size:
+            theta_col_by_pos[self.theta_unknown] = np.arange(self.n_theta, dtype=np.int32)
+        self.acac_i_theta_col = theta_col_by_pos[self.acac_i_pos]
+        self.acac_j_theta_col = theta_col_by_pos[self.acac_j_pos]
+        self.acac_ph_theta_ref = np.zeros(self.N_acac, dtype=np.float64)
+        if np.any(self.acac_ph_i_mask):
+            self.acac_ph_theta_ref[self.acac_ph_i_mask] = self._solver_initial_angle[self.acac_i_pos[self.acac_ph_i_mask]]
+        if np.any(self.acac_ph_j_mask):
+            self.acac_ph_theta_ref[self.acac_ph_j_mask] = self._solver_initial_angle[self.acac_j_pos[self.acac_ph_j_mask]]
         (
             self.acac_i_v_avg_set,
             self.acac_i_v_rep_mask,
@@ -2072,6 +2125,20 @@ class ACPowerFlowCalc:
                 raise ValueError(
                     f"ACACConverter 跨侧（i 侧与 j 侧）对同一母线 pos={int(cross_v_buses[0])} 施加重复定压控制"
                 )
+        # 校验同母线重复 PH 相角约束（同侧多台或跨侧多台对同一母线施加 PH 控制均构造严格奇异雅可比）
+        ph_buses_list = []
+        if np.any(self.acac_ph_i_mask):
+            ph_buses_list.append(self.acac_i_pos[self.acac_ph_i_mask])
+        if np.any(self.acac_ph_j_mask):
+            ph_buses_list.append(self.acac_j_pos[self.acac_ph_j_mask])
+        if ph_buses_list:
+            all_ph_buses = np.concatenate(ph_buses_list)
+            uniq_ph, cnt_ph = np.unique(all_ph_buses, return_counts=True)
+            dup_ph = uniq_ph[cnt_ph > 1]
+            if dup_ph.size:
+                raise ValueError(
+                    f"ACACConverter 对同一母线 pos={int(dup_ph[0])} 施加重复 PH 相角控制"
+                )
         self._build_acac_control_jacobian_plan()
         self._cache_full_jacobian_pattern()
 
@@ -2084,9 +2151,24 @@ class ACPowerFlowCalc:
         return x
 
     def _build_acac_control_jacobian_plan(self):
-        ctrl_rows = [self.acac_eq_ctrl_1]
-        ctrl_cols = [self.acac_i_p_col]
-        ctrl_data = [np.ones(self.N_acac, dtype=np.float64)]
+        ctrl_rows = []
+        ctrl_cols = []
+        ctrl_data = []
+        if np.any(self.acac_p_ctrl_mask):
+            sel_p = np.flatnonzero(self.acac_p_ctrl_mask).astype(np.int32, copy=False)
+            ctrl_rows.append(self.acac_eq_ctrl_1[sel_p])
+            ctrl_cols.append(self.acac_i_p_col[sel_p])
+            ctrl_data.append(np.ones(sel_p.size, dtype=np.float64))
+        if np.any(self.acac_ph_i_mask):
+            sel_phi = np.flatnonzero(self.acac_ph_i_mask).astype(np.int32, copy=False)
+            ctrl_rows.append(self.acac_eq_ctrl_1[sel_phi])
+            ctrl_cols.append(self.acac_i_theta_col[sel_phi])
+            ctrl_data.append(np.ones(sel_phi.size, dtype=np.float64))
+        if np.any(self.acac_ph_j_mask):
+            sel_phj = np.flatnonzero(self.acac_ph_j_mask).astype(np.int32, copy=False)
+            ctrl_rows.append(self.acac_eq_ctrl_1[sel_phj])
+            ctrl_cols.append(self.acac_j_theta_col[sel_phj])
+            ctrl_data.append(np.ones(sel_phj.size, dtype=np.float64))
         for q_mask, rep_mask, share_mask, ref_idx, eq_rows, q_cols, v_cols in (
             (
                 self.acac_q_i_mask,
@@ -2764,7 +2846,7 @@ class ACPowerFlowCalc:
         source = self._state_x_obj if x is None else x
         return source[self.acac_start:self.total_vars].reshape(self.N_acac, 4)
 
-    def _append_acac_residuals(self, ac_f, acac, voltage, out):
+    def _append_acac_residuals(self, ac_f, acac, voltage, out, theta=None):
         i_p = acac[:, 0]
         i_q = acac[:, 1]
         j_p = acac[:, 2]
@@ -2787,7 +2869,17 @@ class ACPowerFlowCalc:
             - self.acac_r1 * (i_p * i_p + i_q * i_q) * vj2
             - self.acac_r2 * (j_p * j_p + j_q * j_q) * vi2
         )
-        out[1::4] = i_p - self.acac_p_set
+        p_ctrl_out = out[1::4]
+        if np.any(self.acac_p_ctrl_mask):
+            p_ctrl_out[self.acac_p_ctrl_mask] = i_p[self.acac_p_ctrl_mask] - self.acac_p_set[self.acac_p_ctrl_mask]
+        if np.any(self.acac_ph_i_mask):
+            p_ctrl_out[self.acac_ph_i_mask] = (
+                theta[self.acac_i_pos[self.acac_ph_i_mask]] - self.acac_ph_theta_ref[self.acac_ph_i_mask]
+            )
+        if np.any(self.acac_ph_j_mask):
+            p_ctrl_out[self.acac_ph_j_mask] = (
+                theta[self.acac_j_pos[self.acac_ph_j_mask]] - self.acac_ph_theta_ref[self.acac_ph_j_mask]
+            )
         i_control = out[2::4]
         j_control = out[3::4]
         i_control[self.acac_q_i_mask] = i_q[self.acac_q_i_mask] - self.acac_i_q_set[self.acac_q_i_mask]
@@ -2842,6 +2934,7 @@ class ACPowerFlowCalc:
                 self._acac_state_view(),
                 V,
                 F[self.acac_eq_start:self.total_eq],
+                theta=theta,
             )
 
         return F

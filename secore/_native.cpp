@@ -246,12 +246,13 @@ static PyObject* py_register_blas_capsules(PyObject*, PyObject* args) {
         return nullptr;
     }
     void* p_dgemm = extract_capsule_ptr(cap_dgemm, "dgemm");
+    if (!p_dgemm) return nullptr;
     void* p_dsyrk = extract_capsule_ptr(cap_dsyrk, "dsyrk");
+    if (!p_dsyrk) return nullptr;
     void* p_dtrsm = extract_capsule_ptr(cap_dtrsm, "dtrsm");
+    if (!p_dtrsm) return nullptr;
     void* p_dtrtri = extract_capsule_ptr(cap_dtrtri, "dtrtri");
-    if (!p_dgemm || !p_dsyrk || !p_dtrsm || !p_dtrtri) {
-        return nullptr;
-    }
+    if (!p_dtrtri) return nullptr;
     g_blas.dgemm = reinterpret_cast<dgemm_fn_t>(p_dgemm);
     g_blas.dsyrk = reinterpret_cast<dsyrk_fn_t>(p_dsyrk);
     g_blas.dtrsm = reinterpret_cast<dtrsm_fn_t>(p_dtrsm);
@@ -1048,17 +1049,23 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
     const int n_threads = (n_meas >= 2048) ? resolve_openmp_threads() : 1;
     #pragma omp parallel num_threads(n_threads) reduction(+:missing_count)
     {
+        std::vector<int32_t> cols_buf;
+        std::vector<double> vals_buf;
+        bool thread_ok = true;
         try {
-            std::vector<int32_t> cols_buf;
-            std::vector<double> vals_buf;
             cols_buf.reserve(32);
             vals_buf.reserve(32);
+        } catch (const std::bad_alloc&) {
+            alloc_failed.store(true, std::memory_order_relaxed);
+            thread_ok = false;
+        }
 
-            #pragma omp for schedule(static, 256)
-            for (int64_t r = 0; r < n_meas; ++r) {
-                if (alloc_failed.load(std::memory_order_relaxed)) {
-                    continue;
-                }
+        #pragma omp for schedule(static, 256)
+        for (int64_t r = 0; r < n_meas; ++r) {
+            if (!thread_ok || alloc_failed.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            try {
                 int64_t s = hp.ptr[r];
                 int64_t e = hp.ptr[r + 1];
                 int64_t deg = e - s;
@@ -1187,9 +1194,10 @@ static PyObject* py_leverage_from_selected_inv(PyObject*, PyObject* args) {
                     }
                 }
                 lev[r] = acc;
+            } catch (const std::bad_alloc&) {
+                alloc_failed.store(true, std::memory_order_relaxed);
+                thread_ok = false;
             }
-        } catch (const std::bad_alloc&) {
-            alloc_failed.store(true, std::memory_order_relaxed);
         }
     }
     Py_END_ALLOW_THREADS
@@ -1313,9 +1321,15 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                     double v = ad[p];
                     if (v != 0.0) {
                         int32_t row = ai.ptr[p];
-                        int64_t dst = cur_pos[row]++;
-                        r_col[dst] = col;
-                        r_val[dst] = v;
+                        int64_t dst = cur_pos[row];
+                        // 合并非规范 CSC 同列重复行索引，避免漏算对角交叉项 2*v1*v2 或非对角双指针跳项
+                        if (dst > r_ptr[row] && r_col[dst - 1] == col) {
+                            r_val[dst - 1] += v;
+                        } else {
+                            r_col[dst] = col;
+                            r_val[dst] = v;
+                            cur_pos[row] = dst + 1;
+                        }
                     }
                 }
             }
@@ -1327,7 +1341,7 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                 const int32_t gs = ia.ptr[i];
                 const int32_t ge = ia.ptr[i + 1];
                 const int64_t is = r_ptr[i];
-                const int64_t ie = r_ptr[i + 1];
+                const int64_t ie = cur_pos[i];
                 const int32_t* ci = r_col.data() + is;
                 const double* vi = r_val.data() + is;
                 const int64_t li = ie - is;
@@ -1346,7 +1360,7 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                         a_out[gp] = acc;
                     } else {
                         const int64_t js = r_ptr[j];
-                        const int64_t je = r_ptr[j + 1];
+                        const int64_t je = cur_pos[j];
                         const int32_t* cj = r_col.data() + js;
                         const double* vj = r_val.data() + js;
                         const int64_t lj = je - js;
@@ -1576,71 +1590,113 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
     const int n_threads = (n >= 2048) ? resolve_openmp_threads() : 1;
     #pragma omp parallel num_threads(n_threads)
     {
+        std::vector<int32_t> slot;
+        bool thread_ok = true;
         try {
-            std::vector<int32_t> slot(static_cast<size_t>(n), -1);
-            #pragma omp for schedule(dynamic, 128)
-            for (int32_t i = 0; i < n; ++i) {
-                if (bounds_failed.load(std::memory_order_relaxed) || alloc_failed.load(std::memory_order_relaxed)) {
-                    continue;
+            slot.assign(static_cast<size_t>(n), -1);
+        } catch (const std::bad_alloc&) {
+            alloc_failed.store(true, std::memory_order_relaxed);
+            thread_ok = false;
+        }
+        #pragma omp for schedule(dynamic, 128)
+        for (int32_t i = 0; i < n; ++i) {
+            if (!thread_ok || bounds_failed.load(std::memory_order_relaxed) || alloc_failed.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            const int32_t gs = ia.ptr[i];
+            const int32_t ge = ia.ptr[i + 1];
+            if (gs < 0 || ge < gs || ge > ja.size || ge > aout_len) {
+                bounds_failed.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            bool row_bad = false;
+            bool has_diag = false;
+            for (int32_t gp = gs; gp < ge; ++gp) {
+                const int32_t j = ja.ptr[gp];
+                if (j < 0 || j >= n) {
+                    row_bad = true;
+                    break;
                 }
-                const int32_t gs = ia.ptr[i];
-                const int32_t ge = ia.ptr[i + 1];
-                if (gs < 0 || ge < gs || ge > ja.size || ge > aout_len) {
-                    bounds_failed.store(true, std::memory_order_relaxed);
-                    continue;
+                if (j == i) {
+                    has_diag = true;
+                    a_out[gp] = damping;
+                } else {
+                    a_out[gp] = 0.0;
                 }
-                bool row_bad = false;
-                bool has_diag = false;
+                slot[j] = gp;
+            }
+            if (!row_bad && damping != 0.0 && !has_diag) {
+                pattern_miss.store(true, std::memory_order_relaxed);
+            }
+            const int64_t rs = rptr.ptr[i];
+            const int64_t re = rptr.ptr[i + 1];
+            if (row_bad || rs < 0 || re < rs || re > rcol.size || re > rsrc.size) {
+                bounds_failed.store(true, std::memory_order_relaxed);
                 for (int32_t gp = gs; gp < ge; ++gp) {
                     const int32_t j = ja.ptr[gp];
-                    if (j < 0 || j >= n) {
-                        row_bad = true;
+                    if (j >= 0 && j < n) slot[j] = -1;
+                }
+                continue;
+            }
+            if (col_sorted) {
+                for (int64_t rk = rs; rk < re; ++rk) {
+                    const int64_t p0 = rsrc.ptr[rk];
+                    const int32_t col = rcol.ptr[rk];
+                    if (p0 < 0 || p0 >= max_p || col < 0 || col >= m_cols) {
+                        bounds_failed.store(true, std::memory_order_relaxed);
                         break;
                     }
-                    if (j == i) {
-                        has_diag = true;
-                        a_out[gp] = damping;
-                    } else {
-                        a_out[gp] = 0.0;
+                    const double vi = ad[p0];
+                    if (vi == 0.0) {
+                        continue;
                     }
-                    slot[j] = gp;
-                }
-                if (!row_bad && damping != 0.0 && !has_diag) {
-                    pattern_miss.store(true, std::memory_order_relaxed);
-                }
-                const int64_t rs = rptr.ptr[i];
-                const int64_t re = rptr.ptr[i + 1];
-                if (row_bad || rs < 0 || re < rs || re > rcol.size || re > rsrc.size) {
-                    bounds_failed.store(true, std::memory_order_relaxed);
-                    for (int32_t gp = gs; gp < ge; ++gp) {
-                        const int32_t j = ja.ptr[gp];
-                        if (j >= 0 && j < n) slot[j] = -1;
+                    const int64_t ce = ap.ptr[col + 1];
+                    if (ce < p0 || ce > max_p) {
+                        bounds_failed.store(true, std::memory_order_relaxed);
+                        break;
                     }
-                    continue;
-                }
-                if (col_sorted) {
-                    for (int64_t rk = rs; rk < re; ++rk) {
-                        const int64_t p0 = rsrc.ptr[rk];
-                        const int32_t col = rcol.ptr[rk];
-                        if (p0 < 0 || p0 >= max_p || col < 0 || col >= m_cols) {
+                    for (int64_t p = p0; p < ce; ++p) {
+                        const int32_t j = ai.ptr[p];
+                        if (j < 0 || j >= n) {
                             bounds_failed.store(true, std::memory_order_relaxed);
                             break;
                         }
-                        const double vi = ad[p0];
-                        if (vi == 0.0) {
-                            continue;
-                        }
-                        const int64_t ce = ap.ptr[col + 1];
-                        if (ce < p0 || ce > max_p) {
-                            bounds_failed.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                        for (int64_t p = p0; p < ce; ++p) {
-                            const int32_t j = ai.ptr[p];
-                            if (j < 0 || j >= n) {
-                                bounds_failed.store(true, std::memory_order_relaxed);
-                                break;
+                        const double vj = ad[p];
+                        if (vj != 0.0) {
+                            const int32_t gp = slot[j];
+                            if (gp >= 0) {
+                                a_out[gp] += vi * vj;
+                            } else {
+                                pattern_miss.store(true, std::memory_order_relaxed);
                             }
+                        }
+                    }
+                }
+            } else {
+                for (int64_t rk = rs; rk < re; ++rk) {
+                    const int64_t p0 = rsrc.ptr[rk];
+                    const int32_t col = rcol.ptr[rk];
+                    if (p0 < 0 || p0 >= max_p || col < 0 || col >= m_cols) {
+                        bounds_failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    const double vi = ad[p0];
+                    if (vi == 0.0) {
+                        continue;
+                    }
+                    const int64_t cs = ap.ptr[col];
+                    const int64_t ce = ap.ptr[col + 1];
+                    if (cs < 0 || ce < cs || ce > max_p) {
+                        bounds_failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    for (int64_t p = cs; p < ce; ++p) {
+                        const int32_t j = ai.ptr[p];
+                        if (j < 0 || j >= n) {
+                            bounds_failed.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        if (j >= i) {
                             const double vj = ad[p];
                             if (vj != 0.0) {
                                 const int32_t gp = slot[j];
@@ -1652,50 +1708,11 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                             }
                         }
                     }
-                } else {
-                    for (int64_t rk = rs; rk < re; ++rk) {
-                        const int64_t p0 = rsrc.ptr[rk];
-                        const int32_t col = rcol.ptr[rk];
-                        if (p0 < 0 || p0 >= max_p || col < 0 || col >= m_cols) {
-                            bounds_failed.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                        const double vi = ad[p0];
-                        if (vi == 0.0) {
-                            continue;
-                        }
-                        const int64_t cs = ap.ptr[col];
-                        const int64_t ce = ap.ptr[col + 1];
-                        if (cs < 0 || ce < cs || ce > max_p) {
-                            bounds_failed.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                        for (int64_t p = cs; p < ce; ++p) {
-                            const int32_t j = ai.ptr[p];
-                            if (j < 0 || j >= n) {
-                                bounds_failed.store(true, std::memory_order_relaxed);
-                                break;
-                            }
-                            if (j >= i) {
-                                const double vj = ad[p];
-                                if (vj != 0.0) {
-                                    const int32_t gp = slot[j];
-                                    if (gp >= 0) {
-                                        a_out[gp] += vi * vj;
-                                    } else {
-                                        pattern_miss.store(true, std::memory_order_relaxed);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                for (int32_t gp = gs; gp < ge; ++gp) {
-                    slot[ja.ptr[gp]] = -1;
                 }
             }
-        } catch (const std::bad_alloc&) {
-            alloc_failed.store(true, std::memory_order_relaxed);
+            for (int32_t gp = gs; gp < ge; ++gp) {
+                slot[ja.ptr[gp]] = -1;
+            }
         }
     }
     Py_END_ALLOW_THREADS
@@ -2351,9 +2368,14 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
     }
 
     std::unordered_map<std::string, int16_t> dt_map, mt_map, st_map;
-    if (!extract_bytes_code_map(obj_dt_map, dt_map) ||
-        !extract_bytes_code_map(obj_mt_map, mt_map) ||
-        !extract_bytes_code_map(obj_st_map, st_map)) {
+    try {
+        if (!extract_bytes_code_map(obj_dt_map, dt_map) ||
+            !extract_bytes_code_map(obj_mt_map, mt_map) ||
+            !extract_bytes_code_map(obj_st_map, st_map)) {
+            return nullptr;
+        }
+    } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
         return nullptr;
     }
 

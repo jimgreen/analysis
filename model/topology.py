@@ -1538,46 +1538,6 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         acac_j_nodes = _EMPTY_INT
         acac_run_mask = _EMPTY_BOOL
     ac_extra_balance_islands = []
-    if acac_count:
-        valid_acac = (
-            acac_run_mask
-            & (acac_i_nodes >= 0)
-            & (acac_j_nodes >= 0)
-            & (acac_i_nodes < topology.node_ids.size)
-            & (acac_j_nodes < topology.node_ids.size)
-            & (acac_i_nodes != acac_j_nodes)
-        )
-        if np.any(valid_acac):
-            valid_rows = np.flatnonzero(valid_acac)
-            valid_acac[valid_rows] &= (
-                topology.node_run_mask[acac_i_nodes[valid_rows]]
-                & topology.node_run_mask[acac_j_nodes[valid_rows]]
-            )
-        for node_positions, control_col in (
-            (acac_i_nodes, ACAC_COLS["i_control_type"]),
-            (acac_j_nodes, ACAC_COLS["j_control_type"]),
-        ):
-            ph_mask = valid_acac & (
-                acac[:, control_col].astype(np.int64, copy=False)
-                == ACAC_SIDE_CONTROL_CODE["PH"]
-            )
-            if not np.any(ph_mask):
-                continue
-            ref_node_pos = node_positions[ph_mask]
-            ref_islands = topology.node_to_island_pos[ref_node_pos]
-            ref_buses = topology.node_to_bus_pos[ref_node_pos]
-            valid_ref = (ref_islands >= 0) & (ref_buses >= 0)
-            if np.any(valid_ref):
-                ac_extra_balance_islands.append(ref_islands[valid_ref].astype(np.int32, copy=False))
-            topology.island_alive_mask[ref_islands[valid_ref]] = True
-            for island_pos, bus_pos in zip(ref_islands[valid_ref], ref_buses[valid_ref]):
-                _mark_reference_bus(
-                    topology.island_reference_bus_pos,
-                    int(island_pos),
-                    int(bus_pos),
-                    topology.bus_ids,
-                )
-
     external_ref_nodes, _external_ref_values = _merged_reference_metadata(
         ppc,
         "_external_angle_reference_node_ids",
@@ -1619,6 +1579,57 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         topology.island_alive_mask[auto_islands] = True
         for island_pos, bus_pos in zip(auto_islands, auto_buses):
             _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
+
+    # 沿 ACAC(PH) 有向构网边做最小不动点传播：仅当供能对侧孤岛存活时才为受端孤岛提供参考支撑
+    if acac_count:
+        valid_acac = (
+            acac_run_mask
+            & (acac_i_nodes >= 0)
+            & (acac_j_nodes >= 0)
+            & (acac_i_nodes < topology.node_ids.size)
+            & (acac_j_nodes < topology.node_ids.size)
+            & (acac_i_nodes != acac_j_nodes)
+        )
+        if np.any(valid_acac):
+            valid_rows = np.flatnonzero(valid_acac)
+            valid_acac[valid_rows] &= (
+                topology.node_run_mask[acac_i_nodes[valid_rows]]
+                & topology.node_run_mask[acac_j_nodes[valid_rows]]
+            )
+        ph_edges: List[Tuple[int, int, int]] = []
+        for dst_nodes, src_nodes, control_col in (
+            (acac_i_nodes, acac_j_nodes, ACAC_COLS["i_control_type"]),
+            (acac_j_nodes, acac_i_nodes, ACAC_COLS["j_control_type"]),
+        ):
+            ph_mask = valid_acac & (
+                acac[:, control_col].astype(np.int64, copy=False)
+                == ACAC_SIDE_CONTROL_CODE["PH"]
+            )
+            if not np.any(ph_mask):
+                continue
+            dst_pos = dst_nodes[ph_mask]
+            src_pos = src_nodes[ph_mask]
+            dst_isls = topology.node_to_island_pos[dst_pos]
+            src_isls = topology.node_to_island_pos[src_pos]
+            dst_buses = topology.node_to_bus_pos[dst_pos]
+            ok = (dst_isls >= 0) & (src_isls >= 0) & (dst_buses >= 0)
+            for s_isl, d_isl, d_bus in zip(src_isls[ok], dst_isls[ok], dst_buses[ok]):
+                ph_edges.append((int(s_isl), int(d_isl), int(d_bus)))
+        if ph_edges:
+            changed = True
+            while changed:
+                changed = False
+                for s_isl, d_isl, d_bus in ph_edges:
+                    if topology.island_alive_mask[s_isl]:
+                        if not topology.island_alive_mask[d_isl]:
+                            topology.island_alive_mask[d_isl] = True
+                            changed = True
+                        _mark_reference_bus(
+                            topology.island_reference_bus_pos,
+                            d_isl,
+                            d_bus,
+                            topology.bus_ids,
+                        )
 
     valid_bus = topology.bus_to_island_pos >= 0
     if np.any(valid_bus):
@@ -1974,6 +1985,32 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         for island_pos, bus_pos in zip(gen_islands[v_mask], gen_buses[v_mask]):
             _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
 
+    dc_external_balance_islands = _EMPTY_INT
+    external_ref_nodes, _external_ref_values = _merged_reference_metadata(
+        ppc,
+        "_external_voltage_reference_node_ids",
+        "_external_voltage_reference_pu",
+        HYBRID_DCAC_DC_REFERENCE_NODE_IDS_KEY,
+        HYBRID_DCAC_DC_REFERENCE_VALUES_KEY,
+    )
+    if external_ref_nodes.size:
+        external_ref_pos = _map_node_positions(external_ref_nodes, node_lookup)
+        valid_ref = external_ref_pos >= 0
+        if np.any(valid_ref):
+            ref_node_pos = external_ref_pos[valid_ref]
+            valid_ref_indices = np.flatnonzero(valid_ref)
+            valid_ref[valid_ref_indices] &= topology.node_run_mask[ref_node_pos]
+        if np.any(valid_ref):
+            ref_node_pos = external_ref_pos[valid_ref]
+            ref_islands = topology.node_to_island_pos[ref_node_pos]
+            ref_buses = topology.node_to_bus_pos[ref_node_pos]
+            valid_island = ref_islands >= 0
+            if np.any(valid_island):
+                dc_external_balance_islands = ref_islands[valid_island].astype(np.int32, copy=False)
+            topology.island_alive_mask[ref_islands[valid_island]] = True
+            for island_pos, bus_pos in zip(ref_islands[valid_island], ref_buses[valid_island]):
+                _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
+
     dcdc_input = terminals.get("dcdc")
     dcdc_count = dcdc.shape[0] if dcdc.size else 0
     if _compatible_terminal_input(dcdc_input, dcdc_count):
@@ -2030,41 +2067,29 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             & (j_control == CTRL_V)
             & (i_control == CTRL_NONE)
         )
-        linked_v_mask = i_v_mask | j_v_mask
-        linked_i_alive = linked_v_mask & valid_i_island
-        linked_j_alive = linked_v_mask & valid_j_island
-        topology.island_alive_mask[dcdc_i_islands[linked_i_alive]] = True
-        topology.island_alive_mask[dcdc_j_islands[linked_j_alive]] = True
-        for island_pos, bus_pos in zip(dcdc_i_islands[i_v_mask], dcdc_i_buses[i_v_mask]):
-            _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
-        for island_pos, bus_pos in zip(dcdc_j_islands[j_v_mask], dcdc_j_buses[j_v_mask]):
-            _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
-
-    dc_external_balance_islands = _EMPTY_INT
-    external_ref_nodes, _external_ref_values = _merged_reference_metadata(
-        ppc,
-        "_external_voltage_reference_node_ids",
-        "_external_voltage_reference_pu",
-        HYBRID_DCAC_DC_REFERENCE_NODE_IDS_KEY,
-        HYBRID_DCAC_DC_REFERENCE_VALUES_KEY,
-    )
-    if external_ref_nodes.size:
-        external_ref_pos = _map_node_positions(external_ref_nodes, node_lookup)
-        valid_ref = external_ref_pos >= 0
-        if np.any(valid_ref):
-            ref_node_pos = external_ref_pos[valid_ref]
-            valid_ref_indices = np.flatnonzero(valid_ref)
-            valid_ref[valid_ref_indices] &= topology.node_run_mask[ref_node_pos]
-        if np.any(valid_ref):
-            ref_node_pos = external_ref_pos[valid_ref]
-            ref_islands = topology.node_to_island_pos[ref_node_pos]
-            ref_buses = topology.node_to_bus_pos[ref_node_pos]
-            valid_island = ref_islands >= 0
-            if np.any(valid_island):
-                dc_external_balance_islands = ref_islands[valid_island].astype(np.int32, copy=False)
-            topology.island_alive_mask[ref_islands[valid_island]] = True
-            for island_pos, bus_pos in zip(ref_islands[valid_island], ref_buses[valid_island]):
-                _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
+        # 沿 DCDC(V) 有向构网边执行最小不动点传播：仅当送端孤岛存活时才激活定压受端孤岛
+        v_edges: List[Tuple[int, int, int]] = []
+        for s_isl, d_isl, d_bus in zip(dcdc_j_islands[i_v_mask], dcdc_i_islands[i_v_mask], dcdc_i_buses[i_v_mask]):
+            if d_bus >= 0:
+                v_edges.append((int(s_isl), int(d_isl), int(d_bus)))
+        for s_isl, d_isl, d_bus in zip(dcdc_i_islands[j_v_mask], dcdc_j_islands[j_v_mask], dcdc_j_buses[j_v_mask]):
+            if d_bus >= 0:
+                v_edges.append((int(s_isl), int(d_isl), int(d_bus)))
+        if v_edges:
+            changed = True
+            while changed:
+                changed = False
+                for s_isl, d_isl, d_bus in v_edges:
+                    if topology.island_alive_mask[s_isl]:
+                        if not topology.island_alive_mask[d_isl]:
+                            topology.island_alive_mask[d_isl] = True
+                            changed = True
+                        _mark_reference_bus(
+                            topology.island_reference_bus_pos,
+                            d_isl,
+                            d_bus,
+                            topology.bus_ids,
+                        )
 
     valid_bus = topology.bus_to_island_pos >= 0
     if np.any(valid_bus):
@@ -2143,21 +2168,7 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             online_balance_islands = online_gen_islands[balance_mask]
         else:
             online_balance_islands = _EMPTY_INT
-        dcdc_balance_islands = _EMPTY_INT
-        if dcdc_nodes.size:
-            dcdc_v_mask = dcdc_run_mask & valid_dcdc & (i_v_mask | j_v_mask)
-            if np.any(dcdc_v_mask):
-                controlled_islands = np.where(
-                    i_v_mask[dcdc_v_mask],
-                    dcdc_i_islands[dcdc_v_mask],
-                    dcdc_j_islands[dcdc_v_mask],
-                )
-                dcdc_balance_islands = controlled_islands[
-                    controlled_islands >= 0
-                ].astype(np.int32, copy=False)
         extra_dc_bal = []
-        if dcdc_balance_islands.size:
-            extra_dc_bal.append(dcdc_balance_islands)
         if dc_external_balance_islands.size:
             extra_dc_bal.append(dc_external_balance_islands)
         if extra_dc_bal:
@@ -2408,38 +2419,8 @@ def _object_operational_island_ids(
         if island_pos is not None:
             load_count[int(component_by_island[island_pos])] += 1
 
-    # 补计定压 DCDC(V) / 定参考 ACAC(PH) 换流器提供的平衡支撑（要求双端在线非自环，并与 extra_balance_island_ids 去重防双算）
+    # 仅计入已授权的外部参考平衡孤岛（不再将无源换流器误计为独立物理平衡电源）
     extra_balance_set = {int(island_id) for island_id in extra_balance_island_ids}
-    for dev in linked_devices:
-        if getattr(dev, "run_stat", 0) != 1:
-            continue
-        i_id = int(getattr(dev, "i_node", -1))
-        j_id = int(getattr(dev, "j_node", -1))
-        if i_id == j_id:
-            continue
-        dn_i = node_dict.get(i_id)
-        dn_j = node_dict.get(j_id)
-        if (
-            dn_i is None
-            or dn_j is None
-            or getattr(dn_i, "run_stat", 0) != 1
-            or getattr(dn_j, "run_stat", 0) != 1
-            or dn_i.isl_obj is None
-            or dn_j.isl_obj is None
-        ):
-            continue
-        for dn, c_attr in ((dn_i, "i_control_type"), (dn_j, "j_control_type")):
-            ctrl_u = str(getattr(dev, c_attr, "") or "").upper()
-            if ctrl_u in balance_control_types:
-                isl_id_d = int(dn.isl_obj.idx)
-                if isl_id_d in extra_balance_set:
-                    continue
-                ip_d = island_pos_by_id.get(isl_id_d)
-                if ip_d is not None:
-                    comp_d = int(component_by_island[ip_d])
-                    balance_count[comp_d] += 1
-                    generator_count[comp_d] += 1
-
     for island_id in extra_balance_set:
         ip_ext = island_pos_by_id.get(int(island_id))
         if ip_ext is not None:
@@ -3310,6 +3291,12 @@ def prepare_ac_topology(network) -> None:
             node.isl_obj.is_alive = True
             ext_ref_island_ids.add(int(node.isl_obj.idx))
 
+    network._auto_slack_generators = _select_object_ac_auto_slack_generators(
+        network.islands,
+    )
+
+    # 沿 ACAC(PH) 有向构网边做最小不动点传播：仅当供能对侧孤岛存活时点亮受端孤岛
+    acac_ph_edges = []
     for conv in acac_converters:
         if getattr(conv, "run_stat", 0) != 1:
             continue
@@ -3318,18 +3305,25 @@ def prepare_ac_topology(network) -> None:
         if (
             ni is None
             or nj is None
+            or int(ni.idx) == int(nj.idx)
             or getattr(ni, "run_stat", 0) != 1
             or getattr(nj, "run_stat", 0) != 1
+            or ni.isl_obj is None
+            or nj.isl_obj is None
         ):
             continue
-        for nd, c_attr in ((ni, "i_control_type"), (nj, "j_control_type")):
-            if str(getattr(conv, c_attr, "") or "").upper() == "PH" and nd.isl_obj is not None:
-                nd.isl_obj.is_alive = True
-                ext_ref_island_ids.add(int(nd.isl_obj.idx))
-
-    network._auto_slack_generators = _select_object_ac_auto_slack_generators(
-        network.islands,
-    )
+        if str(getattr(conv, "i_control_type", "") or "").upper() == "PH":
+            acac_ph_edges.append((nj.isl_obj, ni.isl_obj))
+        if str(getattr(conv, "j_control_type", "") or "").upper() == "PH":
+            acac_ph_edges.append((ni.isl_obj, nj.isl_obj))
+    if acac_ph_edges:
+        changed_ac = True
+        while changed_ac:
+            changed_ac = False
+            for src_isl, dst_isl in acac_ph_edges:
+                if src_isl.is_alive and not dst_isl.is_alive:
+                    dst_isl.is_alive = True
+                    changed_ac = True
     operational_override = getattr(network, "_operational_island_ids_override", None)
     if operational_override is not None:
         operational_islands = {int(island_id) for island_id in operational_override}
@@ -3699,11 +3693,11 @@ def prepare_dc_topology(network) -> None:
         if bus.isl_obj is None:
             continue
         bus.isl_obj.buses.append(bus)
-        if len(bus.v_gens) + len(bus.v_dcdcs) > 0:
+        if len(bus.v_gens) > 0:
             bus.isl_obj.slack_nodes.append(bus)
 
     for island in network.islands:
-        island.is_alive = len(island.slack_nodes) + len(island.v_dcdcs) >= 1
+        island.is_alive = len(island.slack_nodes) >= 1
 
     ext_dc_ref_island_ids = set()
     for node_id in (
@@ -3714,6 +3708,41 @@ def prepare_dc_topology(network) -> None:
         if node is not None and node.run_stat == 1 and node.isl_obj is not None:
             node.isl_obj.is_alive = True
             ext_dc_ref_island_ids.add(int(node.isl_obj.idx))
+
+    # 沿 DCDC(V) 有向构网边做最小不动点传播：仅当供能对侧孤岛存活时激活受端定压孤岛
+    dcdc_v_edges = []
+    for conv in dcdc_converters:
+        if getattr(conv, "run_stat", 0) != 1:
+            continue
+        ni = getattr(conv, "i_node_obj", None)
+        nj = getattr(conv, "j_node_obj", None)
+        if (
+            ni is None
+            or nj is None
+            or int(ni.idx) == int(nj.idx)
+            or getattr(ni, "run_stat", 0) != 1
+            or getattr(nj, "run_stat", 0) != 1
+            or ni.isl_obj is None
+            or nj.isl_obj is None
+        ):
+            continue
+        ic = str(getattr(conv, "i_control_type", "") or "").upper()
+        jc = str(getattr(conv, "j_control_type", "") or "").upper()
+        if ic == "V" and jc == "NONE":
+            dcdc_v_edges.append((nj.isl_obj, ni.isl_obj, ni.bus_obj))
+        elif jc == "V" and ic == "NONE":
+            dcdc_v_edges.append((ni.isl_obj, nj.isl_obj, nj.bus_obj))
+    if dcdc_v_edges:
+        changed_dc = True
+        while changed_dc:
+            changed_dc = False
+            for src_isl, dst_isl, dst_bus in dcdc_v_edges:
+                if src_isl.is_alive:
+                    if not dst_isl.is_alive:
+                        dst_isl.is_alive = True
+                        changed_dc = True
+                    if dst_bus is not None and dst_bus not in dst_isl.slack_nodes:
+                        dst_isl.slack_nodes.append(dst_bus)
 
     operational_override = getattr(network, "_operational_island_ids_override", None)
     if operational_override is not None:

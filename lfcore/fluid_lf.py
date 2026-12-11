@@ -443,11 +443,26 @@ class FluidPowerFlowCalc:
         self.network.node_idx = np.empty(0, dtype=np.int64)
         self.network.node_name = np.empty(0, dtype=object)
         self.network.node_explicit_return = np.empty(0, dtype=bool)
+        self.network.node_pressure = np.empty(0, dtype=np.float64)
+        self.network.fixed_node_pos = np.empty(0, dtype=np.int64)
+        self.network.fixed_potential = np.empty(0, dtype=np.float64)
         self.network.edge_i = np.empty(0, dtype=np.int64)
         self.network.edge_j = np.empty(0, dtype=np.int64)
         self.network.edge_heat_loss = np.empty(0, dtype=np.float64)
+        self.network.passive_edge_pos = np.empty(0, dtype=np.int64)
+        self.network.fixed_flow_edge_pos = np.empty(0, dtype=np.int64)
+        self.network.regulated_edge_pos = np.empty(0, dtype=np.int64)
+        self.network.edge_conductance = np.empty(0, dtype=np.float64)
+        self.network.edge_flow_set = np.empty(0, dtype=np.float64)
+        self.network.demand = np.empty(0, dtype=np.float64)
+        self.network.fixed_injection = np.empty(0, dtype=np.float64)
         self.network.incidence = csr_matrix((0, 0), dtype=np.float64)
         self.network.source_name = np.empty(0, dtype=object)
+        self.network.source_node_pos = np.empty(0, dtype=np.int64)
+        self.network.source_flow_set = np.empty(0, dtype=np.float64)
+        self.network.source_flow_min = np.empty(0, dtype=np.float64)
+        self.network.source_flow_max = np.empty(0, dtype=np.float64)
+        self.network.source_alpha = np.empty(0, dtype=np.float64)
         self.network.source_is_storage = np.empty(0, dtype=bool)
         self.network.source_is_pressure_controlled = np.empty(0, dtype=bool)
         self.network.storage_source_pos = np.empty(0, dtype=np.int64)
@@ -1952,6 +1967,17 @@ class FluidPowerFlowCalc:
         if not self.prepared:
             self.prepare()
         if self.total_vars == 0 and self.total_eq == 0:
+            if len(self.network.nodes) == 0:
+                self.potential = np.empty(0, dtype=np.float64)
+                self.pressure = np.empty(0, dtype=np.float64)
+                self.edge_flow = np.empty(0, dtype=np.float64)
+                self.source_flow = np.empty(0, dtype=np.float64)
+                self.converged = True
+                self.iterations = 0
+                self.normF = 0.0
+                self.failure_reason = ""
+                self._write_back()
+                return 0
             # 全定压源网络仍需由已知节点势能计算各被动管段/定流阀真实流量后再做源出力分摊
             potential, edge_flow, _ = self._state_potential_and_flow(
                 np.empty(0, dtype=np.float64),
@@ -2122,7 +2148,11 @@ class FluidPowerFlowCalc:
             if not np.all(np.isfinite(correction)):
                 self.failure_reason = "non-finite Newton correction"
                 break
-            fp_tol_cap = min(max(fp_floor, 0.0), max(self.tol * 200.0, 5.0e-4))
+            # 区分常规残差收敛与双精度前向不动点 + Wilkinson 后向误差收敛：
+            # 1) 常规容差仅允许极小浮点余量 min(fp_floor, 10*tol, 1e-5)，防止大残差伪收敛；
+            # 2) 当状态修正已达 IEEE 754 双精度极限（rel_corr_inf <= 1e-12，至少 12 位有效数字不动）
+            #    且残差位于理论后向误差底噪 fp_floor = 8*eps*max(|J||x|) 之内时，认证双精度极限收敛。
+            fp_tol_cap = min(max(fp_floor, 0.0), min(max(float(self.tol) * 10.0, 1.0e-12), 1.0e-5))
             eff_res_tol = max(float(self.tol), fp_tol_cap)
             corr_inf = float(np.linalg.norm(correction, np.inf)) if correction.size else 0.0
             rel_corr_inf = (
@@ -2130,19 +2160,40 @@ class FluidPowerFlowCalc:
                 if correction.size
                 else 0.0
             )
-            # 若水力已精确收敛且热力传输牛顿修正步已达双精度机器底噪，或势差残差与步长均已触及 IEEE-754 浮点抵消量子极限，认证精确收敛
+            at_machine_fixed_point = bool(
+                fp_floor > float(self.tol)
+                and self.normF <= fp_floor
+                and rel_corr_inf <= 1.0e-12
+            )
+            # 仅当残差落入严格容差或达到双精度前向不动点时，先试应用本步修正并复核残差再认证收敛
             if (
-                is_coupled_transport
-                and n_hyd > 0
-                and float(np.linalg.norm(residual[:n_hyd], np.inf)) <= eff_res_tol
-                and corr_inf < self.tol
-                and self.normF < max(self.tol * 100.0, 1.0e-5, eff_res_tol)
-            ) or (
-                self.normF <= eff_res_tol
-                and (corr_inf < self.tol or rel_corr_inf < 1.0e-9)
+                at_machine_fixed_point
+                or (
+                    is_coupled_transport
+                    and n_hyd > 0
+                    and float(np.linalg.norm(residual[:n_hyd], np.inf)) <= eff_res_tol
+                    and corr_inf < self.tol
+                    and self.normF <= eff_res_tol
+                )
+                or (
+                    self.normF <= eff_res_tol
+                    and (corr_inf < self.tol or rel_corr_inf < 1.0e-9)
+                )
             ):
-                self.converged = True
-                break
+                x_try_c = x + correction
+                if self.network.free_node_pos.size:
+                    x_try_c[: self.network.free_node_pos.size] = np.maximum(
+                        x_try_c[: self.network.free_node_pos.size], minimum
+                    )
+                r_try_c, _ = self._build_newton_system(x_try_c, return_jacobian=False)
+                n_try_c = float(np.linalg.norm(r_try_c, np.inf)) if r_try_c.size else 0.0
+                if np.isfinite(n_try_c) and n_try_c <= self.normF:
+                    x = x_try_c
+                    cached_residual = r_try_c
+                    self.normF = n_try_c
+                if self.normF <= eff_res_tol or (at_machine_fixed_point and self.normF <= fp_floor):
+                    self.converged = True
+                    break
             cur_norm2 = float(np.linalg.norm(residual, 2)) if residual.size else 0.0
             accepted = False
             step = 1.0
@@ -2165,13 +2216,14 @@ class FluidPowerFlowCalc:
                         cached_residual = candidate_residual
                         accepted = True
                         break
-                    # 二范数光滑势函数协同下降准则：仅在已进入双精度量子底噪邻域时容许无穷范数在 fp_tol_cap 内末位微抖
-                    if self.normF <= max(10.0 * eff_res_tol, 1.0e-4) and fp_tol_cap > 0.0:
+                    # 二范数光滑势函数协同下降准则：仅在已进入双精度量子底噪邻域时容许无穷范数末位微抖
+                    noise_band = max(fp_tol_cap, fp_floor if rel_corr_inf <= 1.0e-9 else 0.0)
+                    if noise_band > 0.0 and self.normF <= max(10.0 * eff_res_tol, 4.0 * noise_band):
                         cand_norm2 = float(np.linalg.norm(candidate_residual, 2)) if candidate_residual.size else 0.0
                         if (
                             np.isfinite(cand_norm2)
                             and cand_norm2 < cur_norm2 * (1.0 - 1.0e-12)
-                            and candidate_norm <= self.normF + fp_tol_cap
+                            and candidate_norm <= self.normF + noise_band
                         ):
                             x = candidate
                             cached_residual = candidate_residual
@@ -2179,7 +2231,7 @@ class FluidPowerFlowCalc:
                             break
                 step *= 0.5
             if not accepted:
-                if self.normF <= eff_res_tol and rel_corr_inf <= 1.0e-6:
+                if (self.normF <= float(self.tol) and rel_corr_inf <= 1.0e-6) or at_machine_fixed_point:
                     self.converged = True
                     break
                 self.failure_reason = "line search could not reduce the residual"
