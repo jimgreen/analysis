@@ -59,16 +59,43 @@ def _identity_cell(value):
 
 
 def _split_data_row(text):
-    """Split one E-file data row, using the regex path only when quotes exist."""
-    if "'" not in text:
+    """Split one E-file data row, preserving spaces inside paired single or double quotes."""
+    has_sq = "'" in text
+    has_dq = '"' in text
+    if not has_sq and not has_dq:
         return text.split()
     stripped = text.strip()
     if not stripped:
         return []
-    # 若单引号未成对闭合，回退常规空白切分避免正则整行粘连
-    if stripped.count("'") % 2 != 0:
+    if has_sq and not has_dq:
+        # 若单引号未成对闭合，回退常规空白切分避免正则整行粘连
+        if stripped.count("'") % 2 != 0:
+            return stripped.split()
+        return _QUOTED_SPLIT_RE.split(stripped)
+    # 含双引号或单双引号混合时使用线性状态机按引号外空白切分
+    tokens = []
+    cur = []
+    quote_ch = None
+    for ch in stripped:
+        if quote_ch is not None:
+            cur.append(ch)
+            if ch == quote_ch:
+                quote_ch = None
+        elif ch in ("'", '"'):
+            quote_ch = ch
+            cur.append(ch)
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if quote_ch is not None:
+        # 引号未成对闭合，回退常规空白切分
         return stripped.split()
-    return _QUOTED_SPLIT_RE.split(stripped)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
 
 
 def _convert_cell(value):
@@ -190,7 +217,9 @@ class EBook():
                         if block_read is None:
                             raise SyntaxError(f"Unexpected closing tag at line {idx + 1} {line} in {file_path}")
                         close_name = line[2:-1].strip() if line.endswith('>') else line[2:].strip()
-                        if not close_name or close_name == block_read.name.split()[0]:
+                        close_base = close_name.split()[0] if close_name else ""
+                        block_base = block_read.name.split()[0] if block_read.name.strip() else block_read.name
+                        if not close_base or close_base == block_base:
                             _commit_block(block_read)
                             block_read = None
                         continue
@@ -264,7 +293,8 @@ class EBook():
                 parts.append('@ ' + '\t'.join(e.header_list) + '\n')
                 for row in e.data:
                     parts.append('# ' + '\t'.join(self._format_efile_cell(row.get(col, "")) for col in e.header_list) + '\n')
-                parts.append('</' + e.name + '>\n')
+                close_tag = e.name.split()[0] if str(e.name).strip() else str(e.name)
+                parts.append('</' + close_tag + '>\n')
             fp.write(''.join(parts))
 
 

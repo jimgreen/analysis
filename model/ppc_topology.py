@@ -13,6 +13,7 @@ from model.ac_array_model import (
     BRANCH_COLS as AC_BRANCH_COLS,
     BREAK_COLS as AC_BREAK_COLS,
     BUS_COLS as AC_BUS_COLS,
+    CTRL_PV as AC_CTRL_PV,
     CTRL_SLACK as AC_CTRL_SLACK,
     GEN_COLS as AC_GEN_COLS,
     LOAD_COLS as AC_LOAD_COLS,
@@ -643,7 +644,16 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 ok = (s_isls >= 0) & (d_isls >= 0) & (d_buses >= 0)
                 for si, di, db in zip(s_isls[ok], d_isls[ok], d_buses[ok]):
                     forming_edges.append((True, int(si), False, int(di), int(db)))
-    if forming_edges:
+    ac_native_ref = ac_reach.copy()
+    dc_native_ref = dc_reach.copy()
+    if ac_topology is not None and ac_n_isl:
+        ac_topology.island_reference_bus_pos[~ac_native_ref] = -1
+    if dc_topology is not None and dc_n_isl:
+        dc_topology.island_reference_bus_pos[~dc_native_ref] = -1
+
+    def _run_forming_fixed_point() -> None:
+        if not forming_edges:
+            return
         changed_fp = True
         while changed_fp:
             changed_fp = False
@@ -652,25 +662,72 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 if not src_alive:
                     continue
                 if dst_dc:
-                    was_alive_d = bool(dc_reach[di])
-                    if not was_alive_d:
+                    if not dc_reach[di]:
                         dc_reach[di] = True
                         changed_fp = True
-                    # 仅当目标孤岛原先无原生参考母线（首次由跨网构网点亮或参考为空）时才设置，禁止覆盖岛内原生物理定压源
-                    if (not was_alive_d) or int(dc_topology.island_reference_bus_pos[di]) < 0:
+                    # 仅对无原生定压源的孤岛按确定性最小 bus_id 选定跨网构网参考母线，禁止覆盖原生物理定压源
+                    if (not dc_native_ref[di]) or int(dc_topology.island_reference_bus_pos[di]) < 0:
                         network_topology._mark_reference_bus(
                             dc_topology.island_reference_bus_pos, di, db, dc_topology.bus_ids
                         )
                 else:
-                    was_alive_a = bool(ac_reach[di])
-                    if not was_alive_a:
+                    if not ac_reach[di]:
                         ac_reach[di] = True
                         changed_fp = True
-                    # 仅当目标孤岛原先无原生参考母线时才设置，禁止覆盖岛内原生物理平衡机 SLACK 母线
-                    if (not was_alive_a) or int(ac_topology.island_reference_bus_pos[di]) < 0:
+                    # 仅对无原生平衡机的孤岛按确定性最小 bus_id 选定跨网构网参考母线，禁止覆盖原生物理平衡机
+                    if (not ac_native_ref[di]) or int(ac_topology.island_reference_bus_pos[di]) < 0:
                         network_topology._mark_reference_bus(
                             ac_topology.island_reference_bus_pos, di, db, ac_topology.bus_ids
                         )
+
+    _run_forming_fixed_point()
+
+    # 跨网构网不动点完成后，对仍无任何原生平衡机或存活跨网构网参考但含在线 PV 发电机的独立 AC 孤岛补选自动平衡机，
+    # 防止连死岛的 DCAC(PH) 提前占坑误杀独立 AC PV 孤岛；补选后再跑一轮跨网构网传播点亮其下游子岛。
+    if ac_topology is not None and ac_input is not None and ac_n_isl:
+        ac_gen_arr = np.asarray(ac_ppc.get("gen", ()), dtype=np.float64)
+        ac_gen_in = ac_input.singles.get("gen")
+        if ac_gen_arr.ndim == 2 and ac_gen_arr.shape[0] > 0 and ac_gen_in is not None:
+            g_nodes_h = ac_gen_in.node_pos
+            g_run_h = ac_gen_in.run_mask
+            g_valid_h = g_nodes_h >= 0
+            g_isls_h = np.full(ac_gen_arr.shape[0], -1, dtype=np.int32)
+            g_buses_h = np.full(ac_gen_arr.shape[0], -1, dtype=np.int32)
+            if np.any(g_valid_h):
+                g_isls_h[g_valid_h] = ac_topology.node_to_island_pos[g_nodes_h[g_valid_h]]
+                g_buses_h[g_valid_h] = ac_topology.node_to_bus_pos[g_nodes_h[g_valid_h]]
+            has_ref_now = ac_reach | (ac_topology.island_reference_bus_pos >= 0)
+            new_auto_slack = network_topology._select_ac_auto_slack_gen_rows(
+                ac_gen_arr,
+                g_isls_h,
+                g_run_h,
+                g_valid_h,
+                has_ref_now,
+                AC_GEN_COLS,
+                AC_CTRL_PV,
+            )
+            if new_auto_slack.size:
+                prev_auto = np.asarray(ac_ppc.get("_auto_slack_gen_rows", ()), dtype=np.int32)
+                merged_auto = (
+                    np.unique(np.concatenate((prev_auto, new_auto_slack)).astype(np.int32, copy=False))
+                    if prev_auto.size
+                    else new_auto_slack
+                )
+                ac_ppc["_auto_slack_gen_rows"] = merged_auto
+                auto_isls = g_isls_h[new_auto_slack]
+                auto_buses = g_buses_h[new_auto_slack]
+                valid_ai = (auto_isls >= 0) & (auto_isls < ac_n_isl)
+                if np.any(valid_ai):
+                    ac_reach[auto_isls[valid_ai]] = True
+                    ac_native_ref[auto_isls[valid_ai]] = True
+                    for isl_p, bus_p in zip(auto_isls[valid_ai], auto_buses[valid_ai]):
+                        network_topology._mark_reference_bus(
+                            ac_topology.island_reference_bus_pos, int(isl_p), int(bus_p), ac_topology.bus_ids
+                        )
+                    ac_balance_islands = np.concatenate(
+                        (ac_balance_islands, auto_isls[valid_ai].astype(np.int32, copy=False))
+                    ).astype(np.int32, copy=False)
+                    _run_forming_fixed_point()
     if ac_topology is not None:
         ac_topology.island_alive_mask[:] = ac_reach
     if dc_topology is not None:

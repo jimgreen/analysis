@@ -501,13 +501,12 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
     global _MKL_PROBE_DONE, _MKL_PROBE_PREF, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO
     pref = get_linear_solver_preference()
     if pref in ("cholmod", "scipy"):
+        base_info = _MKL_INFO
         return {
-            **_MKL_INFO,
+            **base_info,
             "available": False,
             "reason": f"disabled_by_env:{pref}",
         }
-    if _MKL_PROBE_DONE and _MKL_PROBE_PREF == pref and not force_reprobe:
-        return dict(_MKL_INFO)
     with _MKL_PROBE_LOCK:
         if _MKL_PROBE_DONE and _MKL_PROBE_PREF == pref and not force_reprobe:
             return dict(_MKL_INFO)
@@ -1082,6 +1081,14 @@ class MKLPardisoFactor:
             ja64 = ja_arr[:nnz_upper].astype(np.int64, copy=False)
             if int(ja64.min()) < 0 or int(ja64.max()) >= n_int:
                 raise ValueError("MKLPardisoFactor column indices ja out of [0, n)")
+            row_nnz_p = np.diff(ia64)
+            row_ids_p = np.repeat(np.arange(n_int, dtype=np.int64), row_nnz_p)
+            if bool(np.any(ja64 < row_ids_p)):
+                raise ValueError("MKLPardisoFactor requires upper-triangular CSR (ja >= row)")
+            if nnz_upper > 1:
+                same_row = row_ids_p[1:] == row_ids_p[:-1]
+                if bool(np.any(same_row & (ja64[1:] <= ja64[:-1]))):
+                    raise ValueError("MKLPardisoFactor requires strictly increasing column indices per row")
         return (
             n_int,
             np.ascontiguousarray(ia64, dtype=np.int32),
@@ -1097,6 +1104,13 @@ class MKLPardisoFactor:
         parallel_metis: bool = True,
         upper_pattern: Optional[dict] = None,
     ):
+        # 构造首行先初始化生命周期守卫字段，避免参数校验抛异常后 __del__ -> close() 触发 AttributeError
+        self._closed = True
+        self._factorized = False
+        self._pt_dirty = False
+        self._lock = threading.RLock()
+        self._pardiso = None
+        self._lib = None
         if not is_mkl_pardiso_available() or _MKL_PARDISO_FN is None:
             raise RuntimeError("MKL PARDISO is not available")
         self._pardiso = _MKL_PARDISO_FN
@@ -1117,11 +1131,7 @@ class MKLPardisoFactor:
         self._n_c = ctypes.c_int32(self._n)
         self._msglvl = ctypes.c_int32(0)
         self._dummy = np.zeros(1, dtype=np.float64)
-        self._closed = False
-        self._factorized = False
-        self._pt_dirty = False
         self._numeric_version: int = 0
-        self._lock = threading.RLock()
         self._last_aat_operand = None
         self._last_damping: float = 0.0
         self._has_nonuniform_damping: bool = False
@@ -1130,6 +1140,7 @@ class MKLPardisoFactor:
         self._cholmod_symbolic_ordering: Optional[str] = None
         self._diag_idx: Optional[np.ndarray] = None
         self._refresh_diag_index()
+        self._closed = False
 
         # 执行符号分析 phase=11
         self._run_symbolic_analysis()
@@ -1300,6 +1311,12 @@ class MKLPardisoFactor:
             if a_c.size > 0 and not np.all(np.isfinite(a_c)):
                 self._factorized = False
                 self._cholmod_materialized = None
+                self._a = None
+                self._base_diag = None
+                self._a_owned = False
+                self._last_aat_operand = None
+                self._has_nonuniform_damping = False
+                self._numeric_version += 1
                 raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization failed: non-finite matrix entry")
             if self._pt_dirty and not assume_failure:
                 self._run_symbolic_analysis()
@@ -1367,11 +1384,11 @@ class MKLPardisoFactor:
     def update_damping_and_factorize(self, new_damping: float, *, aat_operand=None, assume_failure: bool = False) -> None:
         """在同一 A_csc 矩阵下基于缓存无阻尼对角元原位更新阻尼并重新执行 phase=22 分解（``assume_failure`` 语义同 ``factorize_inplace``）。"""
         with self._get_lock():
-            if not self.can_update_damping_inplace():
-                raise RuntimeError("MKLPardisoFactor cannot update damping in place")
             beta = float(new_damping)
             if not np.isfinite(beta) or beta < 0.0:
                 raise ValueError(f"MKLPardisoFactor damping must be finite and non-negative, got {new_damping!r}")
+            if not self.can_update_damping_inplace():
+                raise RuntimeError("MKLPardisoFactor cannot update damping in place")
             if (self._has_nonuniform_damping or beta != self._last_damping) and self._diag_idx.size > 0:
                 if (not self._a_owned) or (not self._a.flags.writeable):
                     self._a = self._a.copy()

@@ -70,7 +70,7 @@ def _cell(value) -> str:
     text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     if not text:
         return "''"
-    if any(ch.isspace() for ch in text) or text.startswith("'") or text.startswith("#"):
+    if any(ch.isspace() for ch in text) or ("'" in text) or text.startswith("#") or text.startswith("//"):
         return "'" + text.replace("'", "_") + "'"
     return text
 
@@ -110,7 +110,8 @@ def _try_float(value) -> float | None:
 def read_constraints(limit_file: str | Path) -> dict[str, dict[int, dict[str, float]]]:
     book = EBook(limit_file)
     constraints: dict[str, dict[int, dict[str, float]]] = {}
-    for table_name, block in book.data.items():
+    for raw_table_name, block in book.data.items():
+        table_name = str(raw_table_name).split()[0] if str(raw_table_name).strip() else str(raw_table_name)
         table = constraints.setdefault(table_name, {})
         for row in block.data:
             if "idx" not in row:
@@ -267,7 +268,7 @@ def _active_load_map(result) -> dict[tuple[str, int], float]:
     loads_map: dict[tuple[str, int], float] = {}
     for side, net_obj in (("ac", result.ac_network), ("dc", result.dc_network)):
         for load in getattr(net_obj, "loads", []):
-            if getattr(load, "run_stat", 1) == 1 and getattr(load, "is_alive", True):
+            if _is_device_in_service(load):
                 l_idx = int(getattr(load, "idx", -1))
                 loads_map[(side, l_idx)] = abs(_physical_power(result.network, getattr(load, "p", 0.0)))
     return loads_map
@@ -478,6 +479,7 @@ _CONTINGENCY_TABLES = (
     ("ACBranch", "ACBranch"),
     ("ACSwitch", "ACSwitch"),
     ("ACBreak", "ACBreaker"),
+    ("ACShuntCompensator", "ACShunt"),
     ("ACShunt", "ACShunt"),
     ("ACTransformer", "ACTransformer"),
     ("ACThreeWindingTransformer", "ACThreeWindingTransformer"),
@@ -573,23 +575,28 @@ def _is_switch_closed_row(table: str, header: list[str], row: list) -> bool:
 
 def _contingency_rows(model_file: str | Path) -> Iterable[tuple[str, str, int, str]]:
     book = EBook(model_file)
+    blocks_by_base: dict[str, list] = {}
+    for raw_name, blk in book.data.items():
+        base_name = str(raw_name).split()[0] if str(raw_name).strip() else str(raw_name)
+        blocks_by_base.setdefault(base_name, []).append(blk)
     for table, source_table in _CONTINGENCY_TABLES:
-        block = book.data.get(table)
-        if block is None:
+        blocks = blocks_by_base.get(table)
+        if not blocks:
             continue
         is_sw = table in {"ACSwitch", "ACBreak", "DCSwitch", "DCBreak"}
-        for row in block.data:
-            if int(_as_float(row.get("run_stat", 1), 1)) == 1:
-                if is_sw:
-                    closed_ok = True
-                    for col in ("closed_status_set", "status_set", "closed_status", "status"):
-                        if col in row and str(row[col]).strip() != "":
-                            closed_ok = int(_as_float(row[col], 1)) != 0
-                            break
-                    if not closed_ok:
-                        continue
-                idx = _as_idx(row.get("idx"))
-                yield table, source_table, idx, str(row.get("name", idx))
+        for block in blocks:
+            for row in block.data:
+                if int(_as_float(row.get("run_stat", 1), 1)) == 1:
+                    if is_sw:
+                        closed_ok = True
+                        for col in ("closed_status_set", "status_set", "closed_status", "status"):
+                            if col in row and str(row[col]).strip() != "":
+                                closed_ok = int(_as_float(row[col], 1)) != 0
+                                break
+                        if not closed_ok:
+                            continue
+                    idx = _as_idx(row.get("idx"))
+                    yield table, source_table, idx, str(row.get("name", idx))
 
 
 def _contingency_entries_from_rows(efile_rows: dict):
@@ -631,16 +638,27 @@ def _contingency_entries_from_rows(efile_rows: dict):
 
 def _write_outage_case(src_file: str | Path, dst_file: str | Path, table: str, idx: int) -> None:
     book = EBook(src_file)
-    block = book.data[table]
-    if "run_stat" not in block.header_list:
-        block.header_list.append("run_stat")
-        for r_init in block.data:
-            r_init.setdefault("run_stat", 1)
-    for row in block.data:
-        if _as_idx(row.get("idx")) == idx:
-            row["run_stat"] = 0
+    matched_blocks = [
+        blk
+        for raw_name, blk in book.data.items()
+        if (str(raw_name).split()[0] if str(raw_name).strip() else str(raw_name)) == table
+    ]
+    if not matched_blocks:
+        raise ValueError(f"contingency table not found: {table}")
+    found = False
+    for block in matched_blocks:
+        for row in block.data:
+            if _as_idx(row.get("idx")) == idx:
+                if "run_stat" not in block.header_list:
+                    block.header_list.append("run_stat")
+                    for r_init in block.data:
+                        r_init.setdefault("run_stat", 1)
+                row["run_stat"] = 0
+                found = True
+                break
+        if found:
             break
-    else:
+    if not found:
         raise ValueError(f"contingency device not found: {table}.{idx}")
     book.apply_to_file(dst_file)
 
@@ -850,6 +868,8 @@ def run_hybrid_ca(
                                     sh_arr[int(sh_row), sh_st] = 0.0
                         trial_ac_ppc.pop("_topology_arrays", None)
                         trial_ac_ppc.pop("_topology_signature", None)
+                        trial_ac_ppc.pop("_ac_topology_signature", None)
+                        trial_ac_ppc.pop("_topology_input", None)
                         try:
                             trial_net = _build_single_ac_net(model_file, _ensure_ac_topo(trial_ac_ppc))
                             calc_n1 = HybridPowerFlowCalc(trial_net, parameters=lf_params, verbose=False, result_mode="full")

@@ -135,16 +135,32 @@ _PROTECTED_SOURCE_SUBDIRS = frozenset(
     }
 )
 _MCP_WRITE_SUFFIXES = frozenset({".e", ".svg", ".rslt", ".n0rslt", ".n1rslt", ".txt", ".json", ".csv"})
+_MCP_READ_SUFFIXES = frozenset(
+    {".e", ".meas", ".para", ".calmt", ".limit", ".mat", ".m", ".rslt", ".n0rslt", ".n1rslt", ".svg", ".txt", ".json", ".csv"}
+)
 _MCP_FORBIDDEN_READ_SUFFIXES = frozenset(
     {".py", ".pyc", ".pyo", ".pyd", ".cpp", ".c", ".h", ".hpp", ".dll", ".so", ".env", ".pem", ".key", ".p12"}
 )
 
 
 def _allowed_mcp_roots() -> Tuple[Path, ...]:
-    """返回 MCP 文件只读/扫描允许访问的根目录白名单（项目根、data、系统临时目录及显式环境变量授权目录）。"""
+    """返回 MCP 文件只读/扫描允许访问的根目录白名单（不含项目顶层源码根，仅开放 data、独立参数目录、临时目录及显式授权目录）。"""
     import os
 
-    roots: List[Path] = [PROJECT_ROOT.resolve(), DATA_DIR.resolve(), Path(tempfile.gettempdir()).resolve()]
+    proj_root = PROJECT_ROOT.resolve()
+    roots: List[Path] = [DATA_DIR.resolve()]
+    for param_dir in (LF_PARAMETER_DIR, SE_PARAMETER_DIR):
+        try:
+            rp = param_dir.resolve()
+        except OSError:
+            continue
+        if rp != proj_root:
+            roots.append(rp)
+    strict_temp = os.environ.get("HYBRID_MCP_STRICT_TEMP", "").strip().lower() in {"1", "true", "yes"}
+    if strict_temp:
+        roots.append((Path(tempfile.gettempdir()) / "hybrid_mcp_workspace").resolve())
+    else:
+        roots.append(Path(tempfile.gettempdir()).resolve())
     for env_key in ("HYBRID_MCP_ALLOWED_DIRS", "HYBRID_MCP_OUTPUT_DIRS"):
         extra_env = os.environ.get(env_key, "").strip()
         if extra_env:
@@ -164,11 +180,28 @@ def _allowed_mcp_roots() -> Tuple[Path, ...]:
     return tuple(dedup)
 
 
+def _allowed_mcp_exact_read_files() -> Tuple[Path, ...]:
+    """返回项目级默认参数文件的精确只读白名单（避免放开整个 PROJECT_ROOT 顶层目录）。"""
+    exact: List[Path] = []
+    for p in (DEFAULT_LF_PARAMETER_FILE, DEFAULT_SE_PARAMETER_FILE):
+        try:
+            exact.append(p.resolve())
+        except OSError:
+            continue
+    return tuple(exact)
+
+
 def _allowed_mcp_write_roots() -> Tuple[Path, ...]:
-    """返回 MCP 文件写入允许访问的目录白名单（仅限 data、系统临时目录及显式环境变量授权输出目录，严禁覆写源码与 .git）。"""
+    """返回 MCP 文件写入允许访问的目录白名单（仅限 data、临时目录及显式环境变量授权输出目录，严禁覆写源码与 .git）。"""
     import os
 
-    roots: List[Path] = [DATA_DIR.resolve(), Path(tempfile.gettempdir()).resolve()]
+    strict_temp = os.environ.get("HYBRID_MCP_STRICT_TEMP", "").strip().lower() in {"1", "true", "yes"}
+    temp_root = (
+        (Path(tempfile.gettempdir()) / "hybrid_mcp_workspace").resolve()
+        if strict_temp
+        else Path(tempfile.gettempdir()).resolve()
+    )
+    roots: List[Path] = [DATA_DIR.resolve(), temp_root]
     extra_env = os.environ.get("HYBRID_MCP_OUTPUT_DIRS", "").strip()
     if extra_env:
         for chunk in extra_env.split(os.pathsep):
@@ -187,15 +220,25 @@ def _allowed_mcp_write_roots() -> Tuple[Path, ...]:
     return tuple(dedup)
 
 
+def _has_forbidden_hidden_segment(rel_path: Path) -> bool:
+    """检查相对于允许根目录的子路径中是否包含隐藏点文件/目录或 .env 敏感名。"""
+    for part in rel_path.parts:
+        low = part.lower()
+        if low.startswith(".") or ".env" in low:
+            return True
+    return False
+
+
 def _validate_mcp_path(
     path: str | Path,
     *,
     label: str,
     resolve_project: bool = True,
     for_write: bool = False,
+    expect_dir: bool = False,
     allowed_suffixes: Optional[Sequence[str]] = None,
 ) -> Path:
-    """校验 MCP 工具读写路径位于对应白名单内，禁止 Path Traversal、符号链接逃逸与覆写项目源码。"""
+    """校验 MCP 工具读写路径位于对应白名单内，禁止 Path Traversal、符号链接逃逸、隐藏敏感文件(.env等)读取与覆写项目源码。"""
     candidate = resolve_project_file(path) if resolve_project else Path(path)
     raw_expanded = candidate.expanduser()
     try:
@@ -207,16 +250,30 @@ def _validate_mcp_path(
         raise ValueError(f"{label}路径非法: {path}") from exc
 
     roots = _allowed_mcp_write_roots() if for_write else _allowed_mcp_roots()
-    in_root = False
+    matched_root: Optional[Path] = None
     for root in roots:
         try:
             if resolved.is_relative_to(root):
-                in_root = True
+                matched_root = root
                 break
         except ValueError:
             continue
-    if not in_root:
+    is_exact_allowed_file = (
+        (not for_write)
+        and (not expect_dir)
+        and (resolved in _allowed_mcp_exact_read_files())
+    )
+    if matched_root is None and not is_exact_allowed_file:
         raise PermissionError(f"{label}路径越出允许{'写入' if for_write else '访问'}目录范围: {path}")
+
+    if matched_root is not None:
+        rel_from_root = resolved.relative_to(matched_root)
+        if _has_forbidden_hidden_segment(rel_from_root):
+            raise PermissionError(f"{label}禁止访问隐藏或敏感路径: {path}")
+
+    fname_low = resolved.name.lower()
+    if fname_low.startswith(".") or ".env" in fname_low:
+        raise PermissionError(f"{label}禁止访问隐藏或凭据文件: {path}")
 
     proj_root = PROJECT_ROOT.resolve()
     try:
@@ -239,11 +296,18 @@ def _validate_mcp_path(
         if suffix not in valid_suffixes:
             raise PermissionError(f"{label}输出文件扩展名 {suffix!r} 不在允许列表 {sorted(valid_suffixes)} 内")
     else:
-        # 只读路径同步拦截 .git/源码目录与非数据敏感文件，防止通过只读工具读取仓库源码或敏感凭据
+        # 只读路径同步拦截 .git/源码目录与非白名单敏感文件，防止通过只读工具读取仓库源码或无后缀/点文件凭据
         if rel_proj is not None and rel_proj.parts and rel_proj.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
             raise PermissionError(f"{label}禁止读取受保护项目目录: {path}")
-        if resolved.suffix.lower() in _MCP_FORBIDDEN_READ_SUFFIXES:
-            raise PermissionError(f"{label}禁止读取非数据文件类型 {resolved.suffix!r}: {path}")
+        if not expect_dir:
+            suffix = resolved.suffix.lower()
+            valid_read_suffixes = (
+                {s.lower() if s.startswith(".") else f".{s.lower()}" for s in allowed_suffixes}
+                if allowed_suffixes is not None
+                else _MCP_READ_SUFFIXES
+            )
+            if suffix in _MCP_FORBIDDEN_READ_SUFFIXES or suffix not in valid_read_suffixes:
+                raise PermissionError(f"{label}禁止读取非数据文件类型 {suffix!r}: {path}")
     return resolved
 
 
@@ -416,15 +480,15 @@ def list_project_data_files(
     """扫描项目 data 目录或指定目录下可用的 E-file 模型、量测、参数与限值文件。"""
     import os
 
-    base_dir = _validate_mcp_path(directory, label="扫描目录") if directory else DATA_DIR
+    base_dir = _validate_mcp_path(directory, label="扫描目录", expect_dir=True) if directory else DATA_DIR
     limit = _clamp_max_rows(max_files, default=200, upper=2000)
     raw_ext_set = (
         {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
         if extensions
         else {".e", ".meas", ".para", ".calmt", ".m", ".svg"}
     )
-    # 严禁通过 extensions 参数枚举源码、二进制或凭据等受禁后缀
-    ext_set = raw_ext_set - _MCP_FORBIDDEN_READ_SUFFIXES
+    # 严格限制在只读数据文件白名单内，禁止枚举源码、二进制、无后缀或凭据文件
+    ext_set = (raw_ext_set & _MCP_READ_SUFFIXES) - _MCP_FORBIDDEN_READ_SUFFIXES
     if not base_dir.exists() or not base_dir.is_dir():
         return _clean_json(
             {
@@ -446,7 +510,7 @@ def list_project_data_files(
         pruned_dirs: List[str] = []
         for dname in sorted(dir_names):
             dlow = dname.lower()
-            if dlow in {".git", "__pycache__", ".venv", "venv"}:
+            if dlow.startswith(".") or dlow in {"__pycache__", "venv"}:
                 continue
             cand_dir = root_path / dname
             try:
@@ -464,6 +528,9 @@ def list_project_data_files(
             pruned_dirs.append(dname)
         dir_names[:] = pruned_dirs
         for fname in sorted(file_names):
+            flow = fname.lower()
+            if flow.startswith(".") or ".env" in flow:
+                continue
             discovered.append(root_path / fname)
 
     for path in sorted(discovered):
@@ -471,6 +538,17 @@ def list_project_data_files(
             if path.is_symlink():
                 target = path.resolve(strict=True)
                 if not target.is_relative_to(resolved_base):
+                    continue
+                target_rel = target.relative_to(resolved_base)
+                if _has_forbidden_hidden_segment(target_rel) or ".env" in target.name.lower():
+                    continue
+                try:
+                    target_proj_rel = target.relative_to(proj_root)
+                    if target_proj_rel.parts and target_proj_rel.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
+                        continue
+                except ValueError:
+                    pass
+                if target.suffix.lower() in _MCP_FORBIDDEN_READ_SUFFIXES:
                     continue
             if not path.is_file():
                 continue
@@ -726,23 +804,33 @@ def run_power_flow(
             # result_mode="none" 或未构造完整 lf_result 时，直接从子计算器与数组字段提取分域收敛与规模摘要
             ac_calc_c = getattr(calc, "ac_calc", None)
             if ac_calc_c is not None:
-                ac_ppc_c = getattr(ac_calc_c, "result", None) or getattr(ac_calc_c, "ppc", None) or {}
-                ac_bus_c = ac_ppc_c.get("bus") if isinstance(ac_ppc_c, dict) else None
+                ac_res_c = getattr(ac_calc_c, "result", None)
+                ac_ppc_c = getattr(ac_calc_c, "ppc", None) or {}
+                ac_bus_c = ac_res_c.get("bus") if isinstance(ac_res_c, dict) else None
+                if ac_bus_c is None and isinstance(ac_res_c, dict):
+                    ac_bus_c = ac_res_c.get("node_id")
+                if ac_bus_c is None and isinstance(ac_ppc_c, dict):
+                    ac_bus_c = ac_ppc_c.get("bus")
                 summary["subsystems"]["ac"] = {
                     "converged": bool(getattr(ac_calc_c, "converged", False)),
                     "iterations": int(getattr(ac_calc_c, "iterations", 0)),
                     "norm_f": float(getattr(ac_calc_c, "normF", float("nan"))),
-                    "node_count": int(ac_bus_c.shape[0]) if hasattr(ac_bus_c, "shape") else 0,
+                    "node_count": int(ac_bus_c.shape[0]) if hasattr(ac_bus_c, "shape") else (len(ac_bus_c) if ac_bus_c is not None else 0),
                 }
             dc_calc_c = getattr(calc, "dc_calc", None)
             if dc_calc_c is not None:
-                dc_ppc_c = getattr(dc_calc_c, "result", None) or getattr(dc_calc_c, "ppc", None) or {}
-                dc_bus_c = dc_ppc_c.get("bus") if isinstance(dc_ppc_c, dict) else None
+                dc_res_c = getattr(dc_calc_c, "result", None)
+                dc_ppc_c = getattr(dc_calc_c, "ppc", None) or {}
+                dc_bus_c = dc_res_c.get("bus") if isinstance(dc_res_c, dict) else None
+                if dc_bus_c is None and isinstance(dc_res_c, dict):
+                    dc_bus_c = dc_res_c.get("node_id")
+                if dc_bus_c is None and isinstance(dc_ppc_c, dict):
+                    dc_bus_c = dc_ppc_c.get("bus")
                 summary["subsystems"]["dc"] = {
                     "converged": bool(getattr(dc_calc_c, "converged", False)),
                     "iterations": int(getattr(dc_calc_c, "iterations", 0)),
                     "norm_f": float(getattr(dc_calc_c, "normF", float("nan"))),
-                    "node_count": int(dc_bus_c.shape[0]) if hasattr(dc_bus_c, "shape") else 0,
+                    "node_count": int(dc_bus_c.shape[0]) if hasattr(dc_bus_c, "shape") else (len(dc_bus_c) if dc_bus_c is not None else 0),
                 }
             fluid_calcs_c = getattr(calc, "fluid_calcs", None) or {}
             if fluid_calcs_c:

@@ -1197,6 +1197,13 @@ class DCPowerFlowCalc:
                 pi_seed[self.dcdc_i_ctrl_i_mask] = (
                     self.dcdc_i_set[self.dcdc_i_ctrl_i_mask] * x[self.dcdc_i[self.dcdc_i_ctrl_i_mask]]
                 )
+            if self.dcdc_eliminate_pj:
+                if np.any(self.dcdc_j_ctrl_p_mask):
+                    pi_seed[self.dcdc_j_ctrl_p_mask] = -self.dcdc_p_set[self.dcdc_j_ctrl_p_mask]
+                if np.any(self.dcdc_j_ctrl_i_mask):
+                    pi_seed[self.dcdc_j_ctrl_i_mask] = -(
+                        self.dcdc_i_set[self.dcdc_j_ctrl_i_mask] * x[self.dcdc_j[self.dcdc_j_ctrl_i_mask]]
+                    )
             x[self.dcdc_p_col] = pi_seed
             if not self.dcdc_eliminate_pj:
                 q_seed = -pi_seed
@@ -2210,8 +2217,19 @@ class DCPowerFlowCalc:
                 device_iter = iter(devices)
             except Exception:
                 return
+            topo_alive_by_idx = None
+            topo = getattr(self, "_ppc_topology", None)
+            topo_devs = getattr(topo, "devices", None) if topo is not None else None
+            topo_rec = topo_devs.get(key) if isinstance(topo_devs, dict) else None
+            if topo_rec is not None and rows is not None and len(rows) == len(getattr(topo_rec, "alive_mask", ())):
+                topo_alive_by_idx = dict(zip(
+                    rows[:, idx_col].astype(np.int64).tolist(),
+                    np.asarray(topo_rec.alive_mask, dtype=bool).tolist(),
+                ))
+            is_switch_table = key in {"switch", "break", "breaker"}
             for dev in device_iter:
-                row = row_by_idx.get(int(getattr(dev, "idx", -1)))
+                dev_idx_i = int(getattr(dev, "idx", -1))
+                row = row_by_idx.get(dev_idx_i)
                 if row is None:
                     for attr, _col in attrs:
                         setattr(dev, attr, 0.0)
@@ -2219,10 +2237,16 @@ class DCPowerFlowCalc:
                     continue
                 for attr, value in zip(names, row):
                     setattr(dev, attr, value)
+                if topo_alive_by_idx is not None and dev_idx_i in topo_alive_by_idx:
+                    dev.is_alive = bool(topo_alive_by_idx[dev_idx_i])
+                    continue
                 run_stat = int(getattr(dev, "run_stat", 1)) == 1
-                status_ok = int(
-                    getattr(dev, "closed_status", getattr(dev, "status", 1))
-                ) == 1
+                if is_switch_table:
+                    status_ok = int(
+                        getattr(dev, "closed_status", getattr(dev, "status", 1))
+                    ) == 1
+                else:
+                    status_ok = True
                 i_node = getattr(dev, "i_node", getattr(dev, "node", None))
                 j_node = getattr(dev, "j_node", i_node)
                 dev.is_alive = (

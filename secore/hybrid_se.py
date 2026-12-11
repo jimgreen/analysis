@@ -770,6 +770,40 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         measurements_already_normalized: bool = False,
     ) -> "HybridStateEstimator":
         """Complete a deferred preparation without reading network files again."""
+        if getattr(self, "_prepared", False) and not getattr(self, "_defer_prepare_finalize_pending", False):
+            if (not bool(getattr(self, "_prepare_active_measurements", False))) and bool(prepare_active_measurements):
+                # 此前以 prepare_active_measurements=False 完成构造，如今补全电侧活跃量测与流体/多能估计器布局
+                self._prepare_active_measurements = True
+                if measurements_already_normalized and not self._fluid_only:
+                    self.measurements.normalized = True
+                    _hyb_tbl_n2 = getattr(self.measurements, "table", None)
+                    if _hyb_tbl_n2 is not None:
+                        setattr(_hyb_tbl_n2, "normalized", True)
+                    self._measurements_normalized = True
+                    if isinstance(self.meas_ppc, dict):
+                        self.meas_ppc["normalized"] = True
+                if not self._fluid_only:
+                    if getattr(self, "_direct_delegate_fast_path", False):
+                        side = self._direct_delegate_side
+                        delegate = self._ac_sub_estimator if side == "ac" else self._dc_sub_estimator
+                        delegate.finalize_prepare(
+                            prepare_active_measurements=True,
+                            measurements_already_normalized=bool(
+                                measurements_already_normalized or getattr(self, "_measurements_normalized", False)
+                            ),
+                        )
+                        self._adopt_delegate(delegate, side)
+                        self._build_device_maps(install_views=False)
+                        self.meas_ppc = getattr(delegate, "meas_ppc", self.meas_ppc)
+                    else:
+                        self._finalize_electric_prepare(time.perf_counter())
+                stage_start = time.perf_counter()
+                self._prepare_fluid_estimators()
+                self._record_profile_time("init.prepare_fluid_estimators", time.perf_counter() - stage_start)
+                stage_start = time.perf_counter()
+                self._prepare_multi_energy_se_layout()
+                self._record_profile_time("init.multi_energy_se_layout", time.perf_counter() - stage_start)
+            return self
         self._prepare_active_measurements = bool(prepare_active_measurements)
         self._prepare_defer_finalize = False
         if not hasattr(self, 'network'):

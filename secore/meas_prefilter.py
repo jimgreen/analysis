@@ -18,6 +18,7 @@ import numpy as np
 from model.meas_model import (
     MEAS_STATUS_INVALID,
     MEAS_STATUS_NORMAL,
+    MEAS_STATUS_PSEUDO,
     MeasurementTable,
     measurement_table_status_code,
 )
@@ -560,6 +561,7 @@ def prefilter_electric_measurements(
     reasons: Optional[np.ndarray] = None,
     device_limits_lookup: Optional[Mapping[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]]] = None,
     values_already_pu: Optional[bool] = None,
+    allow_pseudo: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """对电侧（AC / DC / Hybrid）标幺化后量测表执行统一预过滤。
 
@@ -621,8 +623,11 @@ def prefilter_electric_measurements(
         status[ac_angle_hit] = MEAS_STATUS_INVALID
         set_prefilter_reasons(reasons, ac_angle_hit, REASON_UNSUPPORTED_ANGLE)
 
-    # 1. 规则一：原始量测状态本身不正常（status != 0）一律不参与估计
-    non_normal_status = scope & (status != MEAS_STATUS_NORMAL)
+    # 1. 规则一：原始量测状态本身不正常（status != 0）一律不参与估计（allow_pseudo=True 时豁免内部伪量测）
+    if allow_pseudo:
+        non_normal_status = scope & (status != MEAS_STATUS_NORMAL) & (status != MEAS_STATUS_PSEUDO)
+    else:
+        non_normal_status = scope & (status != MEAS_STATUS_NORMAL)
     # 明确异常状态（status != 0 且（原 valid=True 或状态码不是默认 1/INVALID））记录为 abnormal_status
     explicit_abnormal = non_normal_status & (valid | (status != MEAS_STATUS_INVALID))
     if np.any(explicit_abnormal):
@@ -632,9 +637,12 @@ def prefilter_electric_measurements(
         valid[still_valid_abnormal] = False
         invalidated[still_valid_abnormal] = True
 
-    # 原始 valid=False 且未标注原因的量测保持 invalid
+    # 原始 valid=False 且未标注原因的量测保持 invalid，并同步 status_code=INVALID 消除 valid=False/status=0 矛盾态
     raw_invalid_no_reason = scope & (~valid) & (reasons == "")
     if np.any(raw_invalid_no_reason):
+        raw_norm_inv = raw_invalid_no_reason & (status == MEAS_STATUS_NORMAL)
+        if np.any(raw_norm_inv):
+            status[raw_norm_inv] = MEAS_STATUS_INVALID
         set_prefilter_reasons(reasons, raw_invalid_no_reason, REASON_INVALID)
 
     # 2. 权重非有限或 <= 0
@@ -1068,6 +1076,7 @@ def evaluate_fluid_measurement_prefilter(
     device_type_code: Optional[np.ndarray] = None,
     device_pos: Optional[np.ndarray] = None,
     device_limits_lookup: Optional[Mapping[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]]] = None,
+    allow_pseudo: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """对流体域（Gas/Hydro/Heat/Steam）量测数组执行向量化预过滤。
 
@@ -1090,8 +1099,11 @@ def evaluate_fluid_measurement_prefilter(
     if not math.isfinite(dead_tol) or dead_tol < 0.0:
         dead_tol = 0.0
 
-    # 1. 状态非 0 检查
-    abnormal = st != MEAS_STATUS_NORMAL
+    # 1. 状态非 0 检查（当 allow_pseudo=True 时放行伪量测状态码）
+    if bool(allow_pseudo):
+        abnormal = (st != MEAS_STATUS_NORMAL) & (st != MEAS_STATUS_PSEUDO)
+    else:
+        abnormal = st != MEAS_STATUS_NORMAL
     if np.any(abnormal):
         keep[abnormal] = False
         explicit_abn = abnormal & (vld | (st != MEAS_STATUS_INVALID))
@@ -1902,9 +1914,9 @@ def build_ac_device_limits_lookup(
                 _coalesce_limit_vecs(dv3_hi, nv_hi),
             )
 
-    # 发电机与负荷
+    # 发电机与负荷（发电机 p_min=0 占位需允许厂用电/可逆电源微负，避免在 0 与 1e-11 处不连续误杀）
     for dt_code, tbl_key, p_mt, q_mt, v_mt, i_mt, sym_p in (
-        (DEVICE_TYPE_ACGenerator, "gen", MEAS_TYPE_P_GEN, MEAS_TYPE_Q_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN, False),
+        (DEVICE_TYPE_ACGenerator, "gen", MEAS_TYPE_P_GEN, MEAS_TYPE_Q_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN, True),
         (DEVICE_TYPE_ACLoad, "load", MEAS_TYPE_P_LOAD, MEAS_TYPE_Q_LOAD, MEAS_TYPE_V_LOAD, MEAS_TYPE_I_LOAD, True),
     ):
         rows = np.asarray(plan_rows_by_type_code.get(dt_code, ()), dtype=np.int64)
@@ -2011,7 +2023,7 @@ def build_dc_device_limits_lookup(
         _register_lookup(lookup, dt_code, (MEAS_TYPE_V_TO,), _coalesce_limit_vecs(dv_lo, nj_lo), _coalesce_limit_vecs(dv_hi, nj_hi))
 
     for dt_code, tbl_key, p_mt, v_mt, i_mt, sym_p in (
-        (DEVICE_TYPE_DCGenerator, "gen", MEAS_TYPE_P_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN, False),
+        (DEVICE_TYPE_DCGenerator, "gen", MEAS_TYPE_P_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN, True),
         (DEVICE_TYPE_DCLoad, "load", MEAS_TYPE_P_LOAD, MEAS_TYPE_V_LOAD, MEAS_TYPE_I_LOAD, True),
     ):
         rows = np.asarray(plan_rows_by_type_code.get(dt_code, ()), dtype=np.int64)

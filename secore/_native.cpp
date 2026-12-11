@@ -1291,28 +1291,28 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
         }
     }
 
-    bool bounds_ok = true;
+    std::atomic<bool> bounds_ok{true};
     bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
     try {
         // Step 1: 跳过 0.0 权重元素，将 A_csc (n x m) 转为压缩行主序 (r_ptr, r_col, r_val)
         // 列号天然递增有序，每行内列索引无需排序
         std::vector<int64_t> r_ptr(static_cast<size_t>(n) + 1, 0);
-        for (int32_t col = 0; col < m_cols && bounds_ok; ++col) {
+        for (int32_t col = 0; col < m_cols && bounds_ok.load(std::memory_order_relaxed); ++col) {
             int64_t s = ap.ptr[col];
             int64_t e = ap.ptr[col + 1];
             for (int64_t p = s; p < e; ++p) {
                 if (ad[p] != 0.0) {
                     const int32_t row = ai.ptr[p];
                     if (row < 0 || row >= n) {
-                        bounds_ok = false;
+                        bounds_ok.store(false, std::memory_order_relaxed);
                         break;
                     }
                     r_ptr[static_cast<size_t>(row) + 1] += 1;
                 }
             }
         }
-        if (bounds_ok) {
+        if (bounds_ok.load(std::memory_order_relaxed)) {
             for (int32_t i = 0; i < n; ++i) {
                 r_ptr[static_cast<size_t>(i) + 1] += r_ptr[i];
             }
@@ -1356,7 +1356,7 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                 for (int32_t gp = gs; gp < ge; ++gp) {
                     const int32_t j = ja.ptr[gp];
                     if (j < 0 || j >= n) {
-                        bounds_ok = 0;
+                        bounds_ok.store(false, std::memory_order_relaxed);
                         a_out[gp] = 0.0;
                         continue;
                     }
@@ -1392,7 +1392,7 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                     }
                 }
                 if (damping != 0.0 && !saw_diag) {
-                    bounds_ok = 0;
+                    bounds_ok.store(false, std::memory_order_relaxed);
                 }
             }
         }
@@ -1403,7 +1403,7 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
     if (alloc_failed) {
         return PyErr_NoMemory();
     }
-    if (!bounds_ok) {
+    if (!bounds_ok.load(std::memory_order_relaxed)) {
         PyErr_SetString(PyExc_IndexError, "index out of bounds in assemble_aat_upper_csr");
         return nullptr;
     }
@@ -1594,6 +1594,20 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "output buffer too small or invalid ia[0] in assemble_aat_upper_csr_cached");
         return nullptr;
     }
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t gs = ia.ptr[i];
+        const int32_t ge = ia.ptr[i + 1];
+        if (gs < 0 || ge < gs || ge > ja.size || ge > aout_len) {
+            PyErr_SetString(PyExc_ValueError, "non-monotonic or out-of-bounds ia in assemble_aat_upper_csr_cached");
+            return nullptr;
+        }
+        const int64_t rs = rptr.ptr[i];
+        const int64_t re = rptr.ptr[i + 1];
+        if (rs < 0 || re < rs || re > rcol.size || re > rsrc.size) {
+            PyErr_SetString(PyExc_ValueError, "non-monotonic or out-of-bounds rptr in assemble_aat_upper_csr_cached");
+            return nullptr;
+        }
+    }
 
     std::atomic<bool> pattern_miss{false};
     std::atomic<bool> bounds_failed{false};
@@ -1662,8 +1676,9 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                     if (vi == 0.0) {
                         continue;
                     }
+                    const int64_t cs = ap.ptr[col];
                     const int64_t ce = ap.ptr[col + 1];
-                    if (ce < p0 || ce > max_p) {
+                    if (cs < 0 || p0 < cs || ce < p0 || ce > max_p) {
                         bounds_failed.store(true, std::memory_order_relaxed);
                         break;
                     }
@@ -2403,6 +2418,10 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
         !g_dnid.acquire(obj_dn_id, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
         return nullptr;
     }
+    if (g_data.view.ndim != 1 || g_data.view.itemsize != 1) {
+        PyErr_SetString(PyExc_ValueError, "data buffer must be 1D bytes in parse_meas_bulk_bytes");
+        return nullptr;
+    }
     if (!buf_is_1d_int64(g_idx.view) || !buf_is_1d_float64(g_w.view) || !buf_is_1d_float64(g_val.view) ||
         !buf_is_1d_bool_or_u8(g_valid.view) || !buf_is_1d_int16(g_st.view) ||
         !buf_is_1d_int16(g_dt.view) || !buf_is_1d_int16(g_mt.view) || !buf_is_1d_int32(g_dnid.view)) {
@@ -2720,6 +2739,7 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
     const double* inv_r = static_cast<const double*>(g_invr.view.buf);
     const double* v = static_cast<const double*>(g_v.view.buf);
     bool bounds_ok = true;
+    bool rows_strictly_inc = true;
     Py_BEGIN_ALLOW_THREADS
     for (int64_t k = 0; k < m; ++k) {
         const int64_t rk = rows.ptr[k];
@@ -2729,11 +2749,14 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
             bounds_ok = false;
             break;
         }
+        if (k > 0 && rk <= rows.ptr[k - 1]) {
+            rows_strictly_inc = false;
+        }
     }
     if (bounds_ok) {
 #ifdef _OPENMP
-        const int n_threads = (m >= 4096) ? resolve_openmp_threads() : 1;
-#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 4096)
+        const int n_threads = (m >= 4096 && rows_strictly_inc) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 4096 && rows_strictly_inc)
 #endif
         for (int64_t k = 0; k < m; ++k) {
             const double vi = v[bi.ptr[k]];
@@ -2809,15 +2832,18 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     const double* c_arr = static_cast<const double*>(g_c.view.buf);
     const double* se = static_cast<const double*>(g_se.view.buf);
     double* out = static_cast<double*>(g_out.view.buf);
-    bool bounds_ok = true;
+    bool bounds_ok = (base_pf <= x_len);
     Py_BEGIN_ALLOW_THREADS
-    for (int64_t k = 0; k < m; ++k) {
-        const int64_t ik = ei.ptr[k];
-        const int64_t jk = ej.ptr[k];
-        const int64_t qk = base_pf + pidx.ptr[k];
-        if (ik < 0 || ik >= x_len || jk < 0 || jk >= x_len || qk < 0 || qk >= x_len) {
-            bounds_ok = false;
-            break;
+    if (bounds_ok) {
+        const int64_t max_pk = x_len - base_pf;
+        for (int64_t k = 0; k < m; ++k) {
+            const int64_t ik = ei.ptr[k];
+            const int64_t jk = ej.ptr[k];
+            const int64_t pk = pidx.ptr[k];
+            if (ik < 0 || ik >= x_len || jk < 0 || jk >= x_len || pk < 0 || pk >= max_pk) {
+                bounds_ok = false;
+                break;
+            }
         }
     }
     if (bounds_ok) {

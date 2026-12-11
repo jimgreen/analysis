@@ -21,10 +21,12 @@ NODE_TABLES = ("ACNode", "DCNode")
 INJECTION_TABLES = ("ACGenerator", "DCGenerator", "ACLoad", "DCLoad", "ACUnit", "DCUnit")
 EDGE_TABLES = (
     "ACBranch",
+    "ACZeroBranch",
     "ACTransformer",
     "ACSwitch",
     "ACBreak",
     "DCBranch",
+    "DCZeroBranch",
     "DCSwitch",
     "DCBreak",
     "DCDCConverter",
@@ -34,10 +36,13 @@ EDGE_TABLES = (
 
 EDGE_STYLE = {
     "ACBranch": ("#1f5f9f", "交流线路"),
+    "ACZeroBranch": ("#3a7bbf", "交流零阻抗支路"),
     "ACTransformer": ("#7b61a8", "变压器"),
+    "ACThreeWindingTransformer": ("#6b4c9a", "三绕组变压器"),
     "ACSwitch": ("#4c78a8", "交流刀闸"),
     "ACBreak": ("#24476f", "交流断路器"),
     "DCBranch": ("#c46a17", "直流线路"),
+    "DCZeroBranch": ("#d88233", "直流零阻抗支路"),
     "DCSwitch": ("#d38a31", "直流刀闸"),
     "DCBreak": ("#9c4f0f", "直流断路器"),
     "DCDCConverter": ("#be6b00", "DC/DC"),
@@ -143,10 +148,13 @@ def _is_running(row: dict) -> bool:
     return _as_int(row.get("run_stat", 1), 1) == 1
 
 
+_SWITCH_TABLES = frozenset({"ACSwitch", "ACBreak", "DCSwitch", "DCBreak"})
+
+
 def _is_closed(row: dict) -> bool:
     if not _is_running(row):
         return False
-    for key in ("closed_status", "closed_status_set", "status"):
+    for key in ("closed_status_set", "status_set", "closed_status", "status"):
         if key in row and row.get(key) not in (None, "", "-"):
             return _as_int(row.get(key, 0), 0) == 1
     return True
@@ -171,7 +179,10 @@ def _add_edge(
     target_side: str,
     target_col: str,
 ) -> None:
-    if not _is_closed(row):
+    if table in _SWITCH_TABLES:
+        if not _is_closed(row):
+            return
+    elif not _is_running(row):
         return
     source = _node_key(source_side, row.get(source_col))
     target = _node_key(target_side, row.get(target_col))
@@ -180,10 +191,11 @@ def _add_edge(
     if source not in graph.nodes or target not in graph.nodes:
         return
     status_val = None
-    for st_k in ("closed_status", "closed_status_set", "status"):
-        if st_k in row and row.get(st_k) not in (None, "", "-"):
-            status_val = _as_optional_int(row.get(st_k))
-            break
+    if table in _SWITCH_TABLES:
+        for st_k in ("closed_status_set", "status_set", "closed_status", "status"):
+            if st_k in row and row.get(st_k) not in (None, "", "-"):
+                status_val = _as_optional_int(row.get(st_k))
+                break
     graph.edges.append(
         StationEdge(
             name=str(row.get("name", row.get("idx", table))),
@@ -249,10 +261,12 @@ def parse_station_graph(e_file: str | Path) -> StationGraph:
 
     edge_specs = {
         "ACBranch": ("AC", "i_node", "AC", "j_node"),
+        "ACZeroBranch": ("AC", "i_node", "AC", "j_node"),
         "ACTransformer": ("AC", "i_node", "AC", "j_node"),
         "ACSwitch": ("AC", "i_node", "AC", "j_node"),
         "ACBreak": ("AC", "i_node", "AC", "j_node"),
         "DCBranch": ("DC", "i_node", "DC", "j_node"),
+        "DCZeroBranch": ("DC", "i_node", "DC", "j_node"),
         "DCSwitch": ("DC", "i_node", "DC", "j_node"),
         "DCBreak": ("DC", "i_node", "DC", "j_node"),
         "DCDCConverter": ("DC", "i_node", "DC", "j_node"),
@@ -266,6 +280,11 @@ def parse_station_graph(e_file: str | Path) -> StationGraph:
         spec = edge_specs[table]
         for row in rows_tbl:
             _add_edge(graph, table, row, *spec)
+    # 补充三绕组主变（ACThreeWindingTransformer / AC3WTransformer）：展开为高-中与高-低两条连线
+    for tr3_tbl in ("ACThreeWindingTransformer", "AC3WTransformer"):
+        for row in _book_rows_for_table(book, tr3_tbl):
+            _add_edge(graph, "ACThreeWindingTransformer", row, "AC", "i_node", "AC", "j_node")
+            _add_edge(graph, "ACThreeWindingTransformer", row, "AC", "i_node", "AC", "k_node")
 
     injection_specs = {
         "ACGenerator": ("AC", "node"),

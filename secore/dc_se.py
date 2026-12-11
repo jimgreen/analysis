@@ -146,6 +146,7 @@ from secore.se_math import (
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
+    clone_csr_data_shallow,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_robust_outlier_norm_floor,
@@ -1641,11 +1642,24 @@ class DCStateEstimator(BaseElectricStateEstimator):
     def _dead_or_inactive_device_info(self) -> Tuple[Dict[int, set], Dict[int, Dict[str, float]]]:
         """按需返回原始 DC 模型中处于死岛或停运状态（未进入活岛求解计划）的设备名集合与电压基准。"""
         ppc = self._dc_ppc_dict()
+        # DCSwitch 不进入求解器计划表，直接从拓扑 alive_mask 推导存活刀闸名，避免把全部合闸活刀闸误判为死设备
+        _dc_topo_arr = ppc.get("_topology_arrays")
+        _dc_sw_all = np.asarray(ppc.get("switch_name", ()), dtype=object)
+        _dc_sw_alive_names: Any = ()
+        if (
+            _dc_topo_arr is not None
+            and hasattr(_dc_topo_arr, "devices")
+            and "switch" in _dc_topo_arr.devices
+            and _dc_sw_all.size > 0
+        ):
+            _dc_sw_mask = np.asarray(_dc_topo_arr.devices["switch"].alive_mask, dtype=bool)
+            if _dc_sw_mask.size == _dc_sw_all.size:
+                _dc_sw_alive_names = _dc_sw_all[_dc_sw_mask]
         alive_by_code = {
             DEVICE_TYPE_DCNode: ("bus_name", getattr(self, "_raw_node_names_alive", ())),
             DEVICE_TYPE_DCBranch: ("branch_name", getattr(self, "_branch_names", ())),
             DEVICE_TYPE_DCBreak: ("break_name", getattr(self, "_break_names", ())),
-            DEVICE_TYPE_DCSwitch: ("switch_name", getattr(self, "_switch_names", ())),
+            DEVICE_TYPE_DCSwitch: ("switch_name", _dc_sw_alive_names),
             DEVICE_TYPE_DCZeroBranch: ("zero_branch_name", getattr(self, "_zero_branch_names", ())),
             DEVICE_TYPE_DCGenerator: ("gen_name", getattr(self, "_generator_names", ())),
             DEVICE_TYPE_DCLoad: ("load_name", getattr(self, "_load_names", ())),
@@ -2498,19 +2512,47 @@ class DCStateEstimator(BaseElectricStateEstimator):
     ) -> np.ndarray:
         n_rows = int(table.idx.size)
         precomputed = getattr(table, "device_pos", None)
+        has_precomputed = False
         if precomputed is not None and np.asarray(precomputed).size == n_rows:
             device_pos = np.asarray(precomputed, dtype=np.int64).copy()
+            has_precomputed = True
         else:
             meas_ppc = getattr(self, "meas_ppc", None)
             ppc_device_pos = meas_ppc.get("device_pos") if isinstance(meas_ppc, dict) else None
             if isinstance(ppc_device_pos, np.ndarray) and int(ppc_device_pos.size) == n_rows:
                 device_pos = np.asarray(ppc_device_pos, dtype=np.int64).copy()
+                has_precomputed = True
             else:
                 device_pos = np.empty(n_rows, dtype=np.int64)
                 device_pos.fill(-1)
         if n_rows == 0 or np.all(device_pos >= 0):
             return device_pos
-        if np.any(device_pos < 0):
+        # 仅当 device_pos 缺失，或处于 valid & (weight > 0) 且属受支持 DC 设备类型的活跃行仍未解析时告警；
+        # 停运/死岛/已失活或 DCSwitch 行合法持有 device_pos == -1，严禁无差别误报刷屏。
+        warn_needed = not has_precomputed
+        if has_precomputed:
+            v_arr_dp = np.asarray(getattr(table, "valid", np.ones(n_rows, dtype=bool)), dtype=bool)
+            w_arr_dp = np.asarray(getattr(table, "weight", np.ones(n_rows, dtype=np.float64)), dtype=np.float64)
+            dt_arr_dp = np.asarray(getattr(table, "device_type_code", np.zeros(n_rows, dtype=np.int16)), dtype=np.int16)
+            sup_dt_dp = (
+                DEVICE_TYPE_DCNode,
+                DEVICE_TYPE_DCBranch,
+                DEVICE_TYPE_DCBreak,
+                DEVICE_TYPE_DCZeroBranch,
+                DEVICE_TYPE_DCDCConverter,
+                DEVICE_TYPE_DCGenerator,
+                DEVICE_TYPE_DCLoad,
+                DEVICE_TYPE_DCPowerBalance,
+            )
+            act_unresolved = (
+                (device_pos < 0)
+                & v_arr_dp
+                & np.isfinite(w_arr_dp)
+                & (w_arr_dp > 0.0)
+                & np.isin(dt_arr_dp, sup_dt_dp)
+            )
+            warn_needed = bool(np.any(act_unresolved))
+        if warn_needed:
             warnings.warn(
                 "DC SE measurement device_pos contains unresolved rows; name-id/string fallback is disabled.",
                 RuntimeWarning,
@@ -3013,6 +3055,20 @@ class DCStateEstimator(BaseElectricStateEstimator):
         apply_terminal(rows_for(DEVICE_TYPE_DCDCConverter), self._dcdc_i_pos, self._dcdc_j_pos)
         apply_single(rows_for(DEVICE_TYPE_DCGenerator), self._generator_pos, MEAS_TYPE_P_GEN, MEAS_TYPE_V_GEN, MEAS_TYPE_I_GEN)
         apply_single(rows_for(DEVICE_TYPE_DCLoad), self._load_pos, MEAS_TYPE_P_LOAD, MEAS_TYPE_V_LOAD, MEAS_TYPE_I_LOAD)
+        bal_rows_dc = rows_for(DEVICE_TYPE_DCPowerBalance)
+        if bal_rows_dc.size:
+            pos_b = device_pos[bal_rows_dc]
+            n_dc_nodes_b = int(
+                getattr(self, "n_nodes", 0)
+                or int(getattr(self, "_node_voltage_file_base_by_pos", np.empty(0)).size)
+                or len(getattr(self, "node_index_map", ()))
+            )
+            valid_b = (pos_b >= 0) & (pos_b < n_dc_nodes_b) & (meas_type_code[bal_rows_dc] == MEAS_TYPE_P_BALANCE)
+            if np.any(valid_b):
+                sel_b = bal_rows_dc[valid_b]
+                available[sel_b] = True
+                scale[sel_b] = self.p_base
+                from_pos[sel_b] = pos_b[valid_b]
         return available, scale, from_pos, to_pos
 
     def _measurement_voltage_node_positions_from_codes(
@@ -3357,9 +3413,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
             )
 
             dc_plan_rows_by_code = {
-                DEVICE_TYPE_DCNode: getattr(self, "_node_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCNode: getattr(self, "_raw_node_rows_alive", np.empty(0, dtype=np.int64)),
                 DEVICE_TYPE_DCBranch: getattr(self, "_branch_rows", np.empty(0, dtype=np.int64)),
-                DEVICE_TYPE_DCGenerator: getattr(self, "_gen_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCGenerator: getattr(self, "_generator_rows", np.empty(0, dtype=np.int64)),
                 DEVICE_TYPE_DCLoad: getattr(self, "_load_rows", np.empty(0, dtype=np.int64)),
                 DEVICE_TYPE_DCZeroBranch: getattr(self, "_zero_branch_rows", np.empty(0, dtype=np.int64)),
                 DEVICE_TYPE_DCBreak: getattr(self, "_break_rows", np.empty(0, dtype=np.int64)),
@@ -3367,10 +3423,19 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 DEVICE_TYPE_DCDCConverter: getattr(self, "_dcdc_rows", np.empty(0, dtype=np.int64)),
             }
             dc_device_limits = build_dc_device_limits_lookup(self._dc_ppc_dict(), dc_plan_rows_by_code)
+            avail_norm_dc, _, _, _ = self._measurement_scale_for_codes(
+                table.device_type_code,
+                table.device_pos,
+                table.meas_type_code,
+            )
+            dead_names_dc, dead_scales_dc = self._dead_or_inactive_device_info()
             _pf_inv, pf_reasons = prefilter_electric_measurements(
                 table,
                 self.params,
                 raw_values=table.value,
+                available_mask=avail_norm_dc,
+                dead_device_names_by_type=dead_names_dc,
+                dead_device_scales_by_type=dead_scales_dc,
                 dead_power_scale=float(self.p_base),
                 dead_current_unit_factor=(
                     float(self.i_scale) * float(self.u_scale) * float(self.p_base_kW)
@@ -3383,10 +3448,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._prefilter_reasons = pf_reasons
             if isinstance(getattr(self, "meas_ppc", None), dict):
                 self.meas_ppc["normalized"] = True
+                st_norm_dc = measurement_table_status_code(table)
                 if "valid_array" in self.meas_ppc and np.asarray(self.meas_ppc["valid_array"]).size == table.valid.size:
                     self.meas_ppc["valid_array"][:] = table.valid
                 if "status_array" in self.meas_ppc and np.asarray(self.meas_ppc["status_array"]).size == table.valid.size:
-                    self.meas_ppc["status_array"][:] = measurement_table_status_code(table)
+                    self.meas_ppc["status_array"][:] = st_norm_dc
+                meas_mat_dc = self.meas_ppc.get("meas")
+                if isinstance(meas_mat_dc, np.ndarray) and meas_mat_dc.ndim == 2 and meas_mat_dc.shape[0] == table.valid.size:
+                    cols_dc = self.meas_ppc.get("meas_cols") or MEAS_COLS
+                    if "valid" in cols_dc and cols_dc["valid"] < meas_mat_dc.shape[1]:
+                        meas_mat_dc[:, cols_dc["valid"]] = table.valid.astype(np.float64, copy=False)
+                    if "status" in cols_dc and cols_dc["status"] < meas_mat_dc.shape[1]:
+                        meas_mat_dc[:, cols_dc["status"]] = st_norm_dc.astype(np.float64, copy=False)
             self.measurement_table = table
             self._refresh_measurement_summary_cache()
             return
@@ -5949,6 +6022,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 ),
                 measurement_table=src_tbl_for_obs,
                 pseudo_count=pseudo_cnt_hint,
+                pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
             )
             if default_active_request:
                 self._initial_observability_cache = fast_res
@@ -5987,6 +6061,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     ),
                     measurement_table=src_tbl_for_obs,
                     pseudo_count=pseudo_cnt_hint,
+                    pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
                 )
                 if default_active_request:
                     self._initial_observability_cache = result
@@ -5999,10 +6074,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
             normal_matrix=normal_matrix,
             normal_factor_diag=normal_factor_diag,
         )
+        raw_dc_num_def = int(max(0, deficiency))
+        dc_struct_cert = False
         if deficiency > 0 and self._has_structural_observability_certificate(H):
             rank = self.n_state
             deficiency = 0
             weak_states = []
+            dc_struct_cert = True
         result = enrich_observability_transparency(
             ObservabilityResult(
                 observable=rank == self.n_state,
@@ -6012,9 +6090,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 deficiency=max(0, deficiency),
                 singular_values=s,
                 weak_states=weak_states,
+                numeric_deficiency=raw_dc_num_def,
+                structural_certified=dc_struct_cert,
             ),
             measurement_table=src_tbl_for_obs,
             pseudo_count=pseudo_cnt_hint,
+            pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
         )
         if default_active_request:
             self._initial_observability_cache = result
@@ -7643,6 +7724,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 self._measurement_residual(z, ze_d, measurement_plan_tables, out=res_d)
                                 return ze_d, res_d
 
+                            def _jac_dc_alm(xv: np.ndarray):
+                                # 隔离共享 CSR 缓冲 data，避免 ALM 内部试算未采纳时覆写外层复用 H.data
+                                H_alm_d = self.jacobian_sparse(xv, measurement_plan_tables)
+                                return clone_csr_data_shallow(H_alm_d) if is_sparse_matrix(H_alm_d) else H_alm_d
+
                             x_dp, ze_dp, res_dp, did_dp, _ = run_equilibrated_alm_manifold_projection(
                                 x,
                                 z_est,
@@ -7650,7 +7736,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 weight,
                                 dc_zi_rows,
                                 evaluate_fn=_eval_dc_alm,
-                                jacobian_fn=lambda xv: self.jacobian_sparse(xv, measurement_plan_tables),
+                                jacobian_fn=_jac_dc_alm,
                                 clip_bounds_fn=_clip_dc_alm,
                                 valid_state_fn=lambda xv: not _dc_state_out_of_bounds(xv),
                                 tol_eq=1.0e-5,
@@ -7667,6 +7753,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 final_quantities_current = False
                                 alm_did_update_x = True
                                 wb_solver = None
+                            else:
+                                # ALM 内部曾调用 _jacobian_builder，无论是否接受均强制终末刷新防止共享 CSR 污染
+                                final_quantities_current = False
         factor_deferred = False
         inplace_factor_modified = bool(aat_factor_touched or factor_is_current_weights)
         if final_diagnostics and aat_solver is not None and (
@@ -7717,6 +7806,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             final_quantities_current = True
                             aat_refreshed = True
                             inplace_factor_modified = True
+                            last_factor_x_disp = 0.0
+                            factor_is_current_weights = True
+                            step_damping = 0.0
+                            curvature_damping_active = False
+                            alm_did_update_x = False
                             if start is not None:
                                 self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
                     except Exception:
@@ -8460,8 +8554,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 vp = xv[: self.n_voltage]
                 if float(vp.min()) < float(self.voltage_min) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
                     return False
-            if xv.size > self.n_voltage and float(np.max(np.abs(xv[self.n_voltage :]))) > 20.0:
-                return False
+            if xv.size > self.n_voltage:
+                _dc_aux_lim = 1.0e3 if res_obj.converged else 200.0
+                if float(np.max(np.abs(xv[self.n_voltage :]))) > _dc_aux_lim:
+                    return False
             return True
 
         def _warm_start_x0(
@@ -8511,14 +8607,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
                         clean_x[: self.n_voltage][reset_mask] = v_nom
             if xv.size > self.n_voltage and xv.size == fallback_x0.size:
-                esc_m = np.abs(xv[self.n_voltage :]) > 20.0
+                _dc_aux_reset_lim = 1.0e3 if res_obj.converged else 200.0
+                esc_m = np.abs(xv[self.n_voltage :]) > _dc_aux_reset_lim
                 if np.any(esc_m):
                     if clean_x is None:
                         clean_x = xv.copy()
                     clean_x[self.n_voltage :][esc_m] = fallback_x0[self.n_voltage :][esc_m]
             if clean_x is not None:
                 return clean_x, True
-            if has_retained_wall:
+            if has_retained_wall or res_obj.converged or is_capped:
                 return xv, True
             return fallback_x0, True
 
@@ -8637,6 +8734,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         meas_dc = measurement_from_table_row(base_table, r_i)
                         masked_weights[r_i] = 0.0
                         active_mask[r_i] = False
+                        _dc_tr_snap = snapshot_electric_bdr_runtime(self)
                         trial_dc_res = self.estimate(
                             base_plan_tables,
                             x0=rescue_x0,
@@ -8656,7 +8754,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             masked_weights[r_i] = effective_base_weights[r_i]
                             active_mask[r_i] = True
                             protected_keys.add((int(meas_dc.idx), str(meas_dc.name)))
+                            restore_electric_bdr_runtime(
+                                self,
+                                _dc_tr_snap,
+                                invalidate_factors=bool(getattr(trial_dc_res, "_inplace_factor_modified", True)),
+                            )
                             cur_factor = None
+                            full_normalized_valid = False
                             _reset_anchor(result, None, None)
                             if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                                 shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
@@ -8734,6 +8838,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 return False
             weight_boosted = True
             need_slice_finalize = True
+            _dc_bst_snap = snapshot_electric_bdr_runtime(self)
             trial_res = self.estimate(
                 base_plan_tables,
                 x0=rescue_x0,
@@ -8766,7 +8871,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 masked_values = saved_mv_dc
                 weight_boosted = saved_wb_dc
                 need_slice_finalize = saved_nsf_dc
+                restore_electric_bdr_runtime(
+                    self,
+                    _dc_bst_snap,
+                    invalidate_factors=bool(getattr(trial_res, "_inplace_factor_modified", True)),
+                )
                 cur_factor = None
+                full_normalized_valid = False
                 _reset_anchor(result, None, None)
                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)
@@ -8793,11 +8904,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         def _try_dc_flat_start_fallback() -> bool:
             """热启动叠加坏数据未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
-            nonlocal flat_fallback_tried, cur_factor, shared_aat_solver
+            nonlocal flat_fallback_tried, cur_factor, shared_aat_solver, full_normalized_valid
             if result.converged or flat_fallback_tried:
                 return False
             flat_fallback_tried = True
             x_flat = self.initial_state(flat=True)
+            _dc_flat_snap = snapshot_electric_bdr_runtime(self)
             flat_res = self.estimate(
                 base_plan_tables,
                 x0=x_flat,
@@ -8812,7 +8924,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
             flat_obj = float(flat_res.objective) if np.isfinite(flat_res.objective) else float("inf")
             if not (flat_res.converged or (np.isfinite(flat_obj) and flat_obj < 0.8 * prev_obj)):
+                restore_electric_bdr_runtime(
+                    self,
+                    _dc_flat_snap,
+                    invalidate_factors=bool(getattr(flat_res, "_inplace_factor_modified", True)),
+                )
                 cur_factor = None
+                full_normalized_valid = False
                 _reset_anchor(result, None, None)
                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
                     shared_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True)

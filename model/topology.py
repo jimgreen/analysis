@@ -1538,13 +1538,25 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
         acac_j_nodes = _EMPTY_INT
         acac_run_mask = _EMPTY_BOOL
     ac_extra_balance_islands = []
-    external_ref_nodes, _external_ref_values = _merged_reference_metadata(
-        ppc,
-        "_external_angle_reference_node_ids",
-        "_external_voltage_reference_pu",
-        HYBRID_DCAC_AC_REFERENCE_NODE_IDS_KEY,
-        HYBRID_DCAC_AC_REFERENCE_VALUES_KEY,
-    )
+    if ppc.get("_defer_operational_island_filter"):
+        # 混联拓扑由 _apply_hybrid_operational_island_filter 跑跨网有向构网不动点，
+        # 此时只采信调用方显式外部参考，绝不把未验证的 DCAC(PH) 候选参考提前当作真实参考占位
+        _hyb_ac_st = ppc.get("_hybrid_dcac_ac_reference_state")
+        if isinstance(_hyb_ac_st, dict) and isinstance(_hyb_ac_st.get("caller"), dict):
+            external_ref_nodes = np.asarray(_hyb_ac_st["caller"].get("nodes", ()), dtype=np.int64).reshape(-1)
+        else:
+            external_ref_nodes = np.asarray(ppc.get("_external_angle_reference_node_ids", ()), dtype=np.int64).reshape(-1)
+            _hyb_cand_ac = np.asarray(ppc.get(HYBRID_DCAC_AC_REFERENCE_NODE_IDS_KEY, ()), dtype=np.int64).reshape(-1)
+            if external_ref_nodes.size and _hyb_cand_ac.size:
+                external_ref_nodes = external_ref_nodes[~np.isin(external_ref_nodes, _hyb_cand_ac)]
+    else:
+        external_ref_nodes, _external_ref_values = _merged_reference_metadata(
+            ppc,
+            "_external_angle_reference_node_ids",
+            "_external_voltage_reference_pu",
+            HYBRID_DCAC_AC_REFERENCE_NODE_IDS_KEY,
+            HYBRID_DCAC_AC_REFERENCE_VALUES_KEY,
+        )
     if external_ref_nodes.size:
         external_ref_pos = _map_node_positions(external_ref_nodes, node_lookup)
         valid_ref = external_ref_pos >= 0
@@ -1563,22 +1575,28 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             for island_pos, bus_pos in zip(ref_islands[valid_island], ref_buses[valid_island]):
                 _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
 
-    auto_slack_gen_rows = _select_ac_auto_slack_gen_rows(
-        gen,
-        gen_islands,
-        gen_run_mask,
-        valid_gen,
-        topology.island_reference_bus_pos >= 0,
-        GEN_COLS,
-        CTRL_PV,
-    )
-    ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
-    if auto_slack_gen_rows.size:
-        auto_islands = gen_islands[auto_slack_gen_rows]
-        auto_buses = gen_buses[auto_slack_gen_rows]
-        topology.island_alive_mask[auto_islands] = True
-        for island_pos, bus_pos in zip(auto_islands, auto_buses):
-            _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
+    if ppc.get("_defer_operational_island_filter"):
+        # 混联联合拓扑下延迟至跨网构网不动点完成后再为仍无参考的独立 AC PV 活岛补选自动平衡机，
+        # 防止连死岛的 DCAC(PH) 提前占坑误杀独立 AC PV 孤岛，或活 DCAC(PH) 岛被多余 PV 机抢占
+        auto_slack_gen_rows = _EMPTY_INT
+        ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
+    else:
+        auto_slack_gen_rows = _select_ac_auto_slack_gen_rows(
+            gen,
+            gen_islands,
+            gen_run_mask,
+            valid_gen,
+            topology.island_reference_bus_pos >= 0,
+            GEN_COLS,
+            CTRL_PV,
+        )
+        ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
+        if auto_slack_gen_rows.size:
+            auto_islands = gen_islands[auto_slack_gen_rows]
+            auto_buses = gen_buses[auto_slack_gen_rows]
+            topology.island_alive_mask[auto_islands] = True
+            for island_pos, bus_pos in zip(auto_islands, auto_buses):
+                _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
 
     # 沿 ACAC(PH) 有向构网边做最小不动点传播：仅当供能对侧孤岛存活时才为受端孤岛提供参考支撑
     if acac_count:
@@ -1986,13 +2004,23 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
 
     dc_external_balance_islands = _EMPTY_INT
-    external_ref_nodes, _external_ref_values = _merged_reference_metadata(
-        ppc,
-        "_external_voltage_reference_node_ids",
-        "_external_voltage_reference_pu",
-        HYBRID_DCAC_DC_REFERENCE_NODE_IDS_KEY,
-        HYBRID_DCAC_DC_REFERENCE_VALUES_KEY,
-    )
+    if ppc.get("_defer_operational_island_filter"):
+        _hyb_dc_st = ppc.get("_hybrid_dcac_dc_reference_state")
+        if isinstance(_hyb_dc_st, dict) and isinstance(_hyb_dc_st.get("caller"), dict):
+            external_ref_nodes = np.asarray(_hyb_dc_st["caller"].get("nodes", ()), dtype=np.int64).reshape(-1)
+        else:
+            external_ref_nodes = np.asarray(ppc.get("_external_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1)
+            _hyb_cand_dc = np.asarray(ppc.get(HYBRID_DCAC_DC_REFERENCE_NODE_IDS_KEY, ()), dtype=np.int64).reshape(-1)
+            if external_ref_nodes.size and _hyb_cand_dc.size:
+                external_ref_nodes = external_ref_nodes[~np.isin(external_ref_nodes, _hyb_cand_dc)]
+    else:
+        external_ref_nodes, _external_ref_values = _merged_reference_metadata(
+            ppc,
+            "_external_voltage_reference_node_ids",
+            "_external_voltage_reference_pu",
+            HYBRID_DCAC_DC_REFERENCE_NODE_IDS_KEY,
+            HYBRID_DCAC_DC_REFERENCE_VALUES_KEY,
+        )
     if external_ref_nodes.size:
         external_ref_pos = _map_node_positions(external_ref_nodes, node_lookup)
         valid_ref = external_ref_pos >= 0

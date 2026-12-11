@@ -226,8 +226,10 @@ class TestRound32DeepAuditFixes(unittest.TestCase):
         self.assertFalse(lst[1].is_alive)
 
     def test_p1_mcp_list_files_blocks_source_and_py(self):
-        """P1-15: MCP list_project_data_files 严禁枚举项目受保护源码目录及 .py/.env/.key 后缀。"""
-        res = mcp_service.list_project_data_files(directory=".", extensions=[".py", ".env", ".key"])
+        """P1-15 & R33 P0-12: MCP list_project_data_files 禁止扫描项目顶层源码根，并在数据目录严禁枚举 .py/.env/.key 后缀。"""
+        with self.assertRaises(PermissionError):
+            mcp_service.list_project_data_files(directory=".", extensions=[".py", ".env", ".key"])
+        res = mcp_service.list_project_data_files(extensions=[".py", ".env", ".key"])
         self.assertEqual(res["total_files"], 0)
         self.assertEqual(res["files"], [])
 

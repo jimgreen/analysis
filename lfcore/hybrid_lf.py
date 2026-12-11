@@ -141,6 +141,7 @@ from dc_array_model import (
     BRANCH_COLS as DC_BRANCH_COLS,
     BREAK_COLS as DC_BREAK_COLS,
     BUS_COLS as DC_BUS_COLS,
+    CTRL_I as DC_CTRL_I,
     CTRL_V as DC_CTRL_V,
     DCDC_COLS as DC_DCDC_COLS,
     DCDC_SIDE_CONTROL_LABEL,
@@ -1502,22 +1503,60 @@ class HybridPowerFlowCalc:
                     zip_sum = float(sum(float(endpoint.table[endpoint.row, c]) for c in pv_cols))
                     return pbase * zip_sum
                 return pbase
+            if endpoint.domain == "dc" and "control_type" in endpoint.columns and "i_set" in endpoint.columns:
+                if int(endpoint.table[endpoint.row, endpoint.columns["control_type"]]) == DC_CTRL_I:
+                    v_init = 1.0
+                    if self.dc_calc is not None and hasattr(self.dc_calc, "x") and self.dc_calc.x is not None:
+                        if 0 <= int(endpoint.solver_pos) < int(len(self.dc_calc.x)):
+                            v_cand = float(self.dc_calc.x[int(endpoint.solver_pos)])
+                            if np.isfinite(v_cand) and v_cand > 0.0:
+                                v_init = v_cand
+                    return float(endpoint.table[endpoint.row, endpoint.columns["i_set"]]) * v_init
             return float(endpoint.table[endpoint.row, endpoint.columns["p_set"]])
         network = self.fluid_calcs[endpoint.domain].network
         if endpoint.kind == "load":
             return float(network.load_flow_set[endpoint.device_pos])
         return float(network.source_flow_set[endpoint.device_pos])
 
+    def _restore_fixed_fluid_endpoint_values(self) -> None:
+        """恢复多能耦合准备阶段覆写过的流体固定端点初值，防止重复准备或二次求解污染原网络。"""
+        saved = getattr(self, "_saved_fluid_endpoint_values", None)
+        if not saved:
+            return
+        for (domain, kind, device_pos), (solver_pos, orig_val) in list(saved.items()):
+            calc = self.fluid_calcs.get(domain)
+            if calc is None:
+                continue
+            network = calc.network
+            if kind == "load":
+                cur_val = float(network.load_flow_set[device_pos])
+                network.load_flow_set[device_pos] = orig_val
+                network.demand[solver_pos] += orig_val - cur_val
+                network.loads[device_pos].flow_set = orig_val
+            else:
+                cur_val = float(network.source_flow_set[device_pos])
+                network.source_flow_set[device_pos] = orig_val
+                network.fixed_injection[solver_pos] += orig_val - cur_val
+                network.sources[device_pos].flow_set = orig_val
+        saved.clear()
+
     def _set_fixed_fluid_endpoint_value(self, endpoint, value: float) -> None:
         network = self.fluid_calcs[endpoint.domain].network
         value = float(value)
+        saved = getattr(self, "_saved_fluid_endpoint_values", None)
+        if saved is None:
+            saved = {}
+            self._saved_fluid_endpoint_values = saved
+        snap_key = (str(endpoint.domain), str(endpoint.kind), int(endpoint.device_pos))
         if endpoint.kind == "load":
             old_value = float(network.load_flow_set[endpoint.device_pos])
+            saved.setdefault(snap_key, (int(endpoint.solver_pos), old_value))
             network.load_flow_set[endpoint.device_pos] = value
             network.demand[endpoint.solver_pos] += value - old_value
             network.loads[endpoint.device_pos].flow_set = value
             return
         old_value = float(network.source_flow_set[endpoint.device_pos])
+        saved.setdefault(snap_key, (int(endpoint.solver_pos), old_value))
         network.source_flow_set[endpoint.device_pos] = value
         network.fixed_injection[endpoint.solver_pos] += value - old_value
         network.sources[endpoint.device_pos].flow_set = value
@@ -1528,6 +1567,7 @@ class HybridPowerFlowCalc:
         state_offset: int,
         eq_offset: int,
     ) -> np.ndarray:
+        self._restore_fixed_fluid_endpoint_values()
         self.energy_coupling_plans = []
         initial = []
         released_endpoints = set()
@@ -4726,7 +4766,7 @@ class HybridPowerFlowCalc:
                     plan.heat_capacity,
                 )
                 status = "balanced" if abs(residual) <= max(self.tol, 1e-9) else "mismatch"
-            elif coupling.active and coupling.is_hydrogen_electric_control:
+            elif coupling.active and coupling.is_hydrogen_electric_control and plan is not None:
                 electric_value = t1_value if coupling.t1.domain in {"ac", "dc"} else t2_value
                 hydro_value = t1_value if coupling.t1.domain == "hydro" else t2_value
                 residual = hydrogen_electric_balance_residual(
@@ -4736,7 +4776,7 @@ class HybridPowerFlowCalc:
                     float(getattr(self.network, "p_base_kW", 1.0)),
                 )
                 status = "balanced" if abs(residual) <= max(self.tol, 1e-9) else "mismatch"
-            elif coupling.active and coupling.is_gas_electric_control:
+            elif coupling.active and coupling.is_gas_electric_control and plan is not None:
                 electric_value = t1_value if coupling.t1.domain in {"ac", "dc"} else t2_value
                 gas_value = t1_value if coupling.t1.domain == "gas" else t2_value
                 residual = gas_electric_balance_residual(
@@ -4746,7 +4786,7 @@ class HybridPowerFlowCalc:
                     float(getattr(self.network, "p_base_kW", 1.0)),
                 )
                 status = "balanced" if abs(residual) <= max(self.tol, 1e-9) else "mismatch"
-            elif coupling.active and coupling.is_water_electric_control:
+            elif coupling.active and coupling.is_water_electric_control and plan is not None:
                 electric_value = t1_value if coupling.t1.domain in {"ac", "dc"} else t2_value
                 water_value = t1_value if coupling.t1.domain == "water" else t2_value
                 residual = water_electric_balance_residual(
@@ -4771,6 +4811,9 @@ class HybridPowerFlowCalc:
             elif coupling.active and (
                 coupling.is_electric_heat_control
                 or coupling.is_gas_heat_control
+                or coupling.is_hydrogen_electric_control
+                or coupling.is_gas_electric_control
+                or coupling.is_water_electric_control
                 or coupling.is_steam_electric_control
             ):
                 status = "unavailable"
@@ -5723,8 +5766,15 @@ class HybridPowerFlowCalc:
 
     def _write_back(self):
         """Write final global state back into AC, DC and converter model objects."""
-        # 纯电气混联的 none/summary 模式跳过昂贵的子网全表数组回写
+        # 纯电气混联的 none/summary 模式跳过昂贵的子网全表数组回写，但同步子求解器收敛态与迭代数
         if not self.fluid_calcs:
+            if self.result_mode in ("none", "summary"):
+                if self.ac_calc is not None:
+                    self.ac_calc.converged = self.converged
+                    self.ac_calc.iterations = self.iterations
+                if self.dc_calc is not None:
+                    self.dc_calc.converged = self.converged
+                    self.dc_calc.iterations = self.iterations
             if self.result_mode == "none":
                 self.result = {}
                 self.lf_result = None

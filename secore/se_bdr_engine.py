@@ -330,62 +330,81 @@ def run_initial_robust_warmup_stage(
     if not (((not result.converged) and coarse_ok) or conv_anomaly):
         return result, x0, None
 
+    if base_is_pseudo is None:
+        base_is_pseudo = np.zeros(base_weights.size, dtype=bool)
     prot_hub = base_is_pseudo | (base_weights > 1.0e5)
+    cur_state_healthy = False
+    if (
+        (not conv_anomaly)
+        and (not severe_init_state)
+        and result.x is not None
+        and result.residual is not None
+        and np.all(np.isfinite(result.x))
+        and np.all(np.isfinite(result.residual))
+        and np.isfinite(getattr(result, "objective", float("nan")))
+        and float(getattr(result, "max_correction", float("inf"))) <= 0.25
+    ):
+        v_cur_ok_chk = True
+        if v_chk_anom is not None and v_chk_anom.size > 0:
+            v_cur_ok_chk = (
+                float(np.min(v_chk_anom)) >= float(v_min) + 0.06
+                and float(np.max(v_chk_anom)) <= float(v_max) - 0.06
+            )
+        real_cur_m_chk = (~prot_hub) & (base_weights > 0.0)
+        n_extreme_chk = 0
+        if np.any(real_cur_m_chk):
+            u_cur_chk = np.sqrt(base_weights[real_cur_m_chk]) * np.abs(result.residual[real_cur_m_chk])
+            n_extreme_chk = int(np.count_nonzero(u_cur_chk > max(4.0 * float(threshold), 12.0)))
+        cur_state_healthy = bool(v_cur_ok_chk and n_extreme_chk < 15)
+
     # 若首轮因 _iter_capped（含健康步数截断或良性不精确早停）而未收敛，
     # 且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，优先从当前点短程续算至收敛，
     # 避免误送入 Huber 预热导致目标拉偏与假阳性错删。
     if (
         continue_healthy_fn is not None
         and (not result.converged)
-        and (not conv_anomaly)
-        and (not severe_init_state)
+        and cur_state_healthy
         and bool(getattr(result, "_iter_capped", False))
-        and result.x is not None
-        and result.residual is not None
-        and np.all(np.isfinite(result.x))
-        and np.all(np.isfinite(result.residual))
-        and float(getattr(result, "max_correction", float("inf"))) <= 0.25
     ):
-        v_cur_ok = True
-        if v_chk_anom is not None and v_chk_anom.size > 0:
-            v_cur_ok = (
-                float(np.min(v_chk_anom)) >= float(v_min) + 0.06
-                and float(np.max(v_chk_anom)) <= float(v_max) - 0.06
-            )
-        real_cur_m = (~prot_hub) & (base_weights > 0.0)
-        n_extreme_cur = 0
-        if np.any(real_cur_m):
-            u_cur_m = np.sqrt(base_weights[real_cur_m]) * np.abs(result.residual[real_cur_m])
-            n_extreme_cur = int(np.count_nonzero(u_cur_m > max(4.0 * float(threshold), 12.0)))
-        if v_cur_ok and n_extreme_cur < 15:
-            cont_res = continue_healthy_fn(result.x)
-            if cont_res is not None:
-                prev_o = float(result.objective) if np.isfinite(result.objective) else float("inf")
-                cont_o = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
-                if cont_res.converged or (np.isfinite(cont_o) and cont_o < prev_o):
-                    result = cont_res
-                if result.converged:
-                    v_chk_post = (
-                        result.x[v_cols]
-                        if (result.x is not None and v_cols.size > 0 and int(result.x.size) > int(np.max(v_cols)))
-                        else None
+        cont_res = continue_healthy_fn(result.x)
+        if cont_res is not None:
+            prev_o = float(result.objective) if np.isfinite(result.objective) else float("inf")
+            cont_o = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
+            if cont_res.converged or (np.isfinite(cont_o) and cont_o < prev_o):
+                result = cont_res
+            if result.converged:
+                v_chk_post = (
+                    result.x[v_cols]
+                    if (result.x is not None and v_cols.size > 0 and int(result.x.size) > int(np.max(v_cols)))
+                    else None
+                )
+                post_anom = bool(
+                    detect_converged_residual_anomaly(
+                        result.residual,
+                        base_weights,
+                        base_is_pseudo,
+                        float(threshold),
+                        v_values=v_chk_post,
+                        v_min=float(v_min),
+                        v_max=float(v_max),
                     )
-                    post_anom = bool(
-                        detect_converged_residual_anomaly(
-                            result.residual,
-                            base_weights,
-                            base_is_pseudo,
-                            float(threshold),
-                            v_values=v_chk_post,
-                            v_min=float(v_min),
-                            v_max=float(v_max),
-                        )
-                    )
-                    if not post_anom:
-                        return result, result.x.copy(), None
-                    conv_anomaly = True
-                elif bool(getattr(result, "_coarse_stopped", False)) and allow_coarse_skip:
-                    return result, x0, None
+                )
+                if not post_anom:
+                    return result, result.x.copy(), None
+                conv_anomaly = True
+            elif bool(getattr(result, "_coarse_stopped", False)) and allow_coarse_skip:
+                return result, x0, None
+            elif (
+                np.isfinite(prev_o)
+                and np.isfinite(cont_o)
+                and abs(cont_o - prev_o) <= 0.05 * (abs(prev_o) + 1.0)
+                and float(getattr(result, "max_correction", float("inf"))) <= 5.0e-2
+                and result.x is not None
+                and np.all(np.isfinite(result.x))
+            ):
+                # 续算后已稳定在健康真解谷底（仅因少量真坏数据与严苛 tol 未置 converged），
+                # 直接交回常规精确 BDR 剔除真坏数据，严禁强送 Huber IRLS 拉偏健康状态
+                return result, result.x.copy(), None
     warmup_kwargs: Dict[str, Any] = {
         "v_cols": v_cols,
         "a_cols": a_cols,
@@ -448,32 +467,56 @@ def run_initial_robust_warmup_stage(
         allow_partial_oob_usable and v_cols.size > 0 and n_v_oob_hub * 6 < int(v_cols.size)
     )
     x_hub_seed = x_hub if hub_healthy else x_hub_safe
+    cur_obj_before_hub = float(result.objective) if np.isfinite(getattr(result, "objective", float("nan"))) else float("inf")
+    hub_wls_obj = 0.5 * float(np.dot(base_weights, r_hub * r_hub)) if np.all(np.isfinite(r_hub)) else float("inf")
+    warm_rejected_as_worse = False
     if hub_usable:
         warm_res = estimate_warm_fn(x_hub_seed)
+        warm_obj_val = float(warm_res.objective) if np.isfinite(getattr(warm_res, "objective", float("nan"))) else float("inf")
         if not conv_anomaly:
             if warm_res.converged or (
-                np.isfinite(warm_res.objective)
-                and (not np.isfinite(result.objective) or warm_res.objective < result.objective)
+                np.isfinite(warm_obj_val)
+                and (not np.isfinite(cur_obj_before_hub) or warm_obj_val < cur_obj_before_hub)
             ):
                 result = warm_res
                 if warm_res.converged:
                     x0 = warm_res.x.copy()
             else:
-                x0 = x_hub_seed.copy()
-        elif warm_res.converged and np.isfinite(warm_res.objective) and warm_res.objective < 0.85 * float(result.objective):
+                # 仅当当前初态本身不健康（如电压越界/大发散）且 Huber 态健康并降低了目标值时，
+                # 允许以健康 Huber 态替换灾难 x0；若当前初态已健康，严禁反向覆写毒初值
+                warm_rejected_as_worse = True
+                if (
+                    (not cur_state_healthy)
+                    and hub_healthy
+                    and ((not np.isfinite(cur_obj_before_hub)) or hub_wls_obj < cur_obj_before_hub)
+                ):
+                    x0 = x_hub_seed.copy()
+        elif warm_res.converged and np.isfinite(warm_obj_val) and warm_obj_val < 0.85 * cur_obj_before_hub:
             result = warm_res
             x0 = warm_res.x.copy()
             # 已收敛且获得显著更优目标值的热启动解已消除初始收敛异常，清标志防止被下方退回 Huber 粗点覆写
             conv_anomaly = False
+        else:
+            warm_rejected_as_worse = True
 
     # 仅在 Huber 预热态处于物理健康域（或仅极少量局部越界且热启动确有进展）时采信其离群残差；
-    # 若预热态本身发生大面积电压贴墙坍塌，其残差已被非物理假平衡污染，严禁直接交付首轮硬删误斩正常主干测点。
+    # 若当前状态本身已物理健康、而 Huber 预热与热启重算落入显著更差盆地（warm_rejected_as_worse 且目标恶化），
+    # 严禁将漂移态假离群清单交付首轮硬删或覆写当前健康 result，防止大面积误杀高权健康测点。
+    hub_basin_degraded = bool(
+        warm_rejected_as_worse
+        and cur_state_healthy
+        and np.isfinite(cur_obj_before_hub)
+        and (hub_wls_obj > 2.0 * cur_obj_before_hub + 10.0)
+    )
     hub_items_trusted = bool(
-        hub_healthy
-        or (
-            hub_usable
-            and v_cols.size > 0
-            and n_v_oob_hub <= max(2, int(v_cols.size) // 50)
+        (not hub_basin_degraded)
+        and (
+            hub_healthy
+            or (
+                hub_usable
+                and v_cols.size > 0
+                and n_v_oob_hub <= max(2, int(v_cols.size) // 50)
+            )
         )
     )
     still_needs_items = ((not result.converged) and coarse_ok) or conv_anomaly
@@ -668,9 +711,12 @@ def run_post_bdr_re_inclusion_stage(
         active_mask[ra_rows_r] = True
         res_vec = getattr(result, "residual", None)
         if res_vec is not None and int(np.asarray(res_vec).size) == n_base:
+            res_vec = np.asarray(res_vec, dtype=np.float64).copy()
             res_vec[ra_rows_r] = r_post_all[ra_rows_r]
+            result.residual = res_vec
             z_est_vec = getattr(result, "z_est", None)
             if z_est_vec is not None and int(np.asarray(z_est_vec).size) == n_base:
+                z_est_vec = np.asarray(z_est_vec, dtype=np.float64).copy()
                 z_est_ra = None
                 if callable(eval_z_est_fn):
                     try:
@@ -681,6 +727,7 @@ def run_post_bdr_re_inclusion_stage(
                     z_est_vec[ra_rows_r] = z_est_ra[ra_rows_r]
                 else:
                     z_est_vec[ra_rows_r] = z_base_arr[ra_rows_r] - r_post_all[ra_rows_r]
+                result.z_est = z_est_vec
             if np.isfinite(float(getattr(result, "objective", np.nan))):
                 result.objective = float(result.objective) + float(objective_scale) * float(
                     np.dot(w_base_arr[ra_rows_r], r_post_all[ra_rows_r] ** 2)
@@ -1674,6 +1721,7 @@ def finalize_masked_electric_result(
     sliced_z_est = cur_res.z_est[keep_rows].copy()
     obs = cur_res.observability
     if obs is not None and obs.measurement_count != int(keep_rows.size):
+        _q_max_fin = int(getattr(getattr(estimator, "params", None), "targeted_pseudo_measurement_max", 0) or 0) or None
         obs = enrich_observability_transparency(
             ObservabilityResult(
                 observable=obs.observable,
@@ -1683,8 +1731,12 @@ def finalize_masked_electric_result(
                 deficiency=obs.deficiency,
                 singular_values=obs.singular_values,
                 weak_states=obs.weak_states,
+                numeric_deficiency=int(getattr(obs, "numeric_deficiency", 0) or 0),
+                structural_certified=bool(getattr(obs, "structural_certified", False)),
+                pseudo_quota_exceeded=bool(getattr(obs, "pseudo_quota_exceeded", False)),
             ),
             measurement_table=sliced_table,
+            pseudo_quota_max=_q_max_fin,
         )
 
     res_kwargs: Dict[str, Any] = {
@@ -1753,6 +1805,11 @@ def finalize_masked_electric_result(
         and prev_snap is not None
         and prev_snap.matches(cur_res.H)
     ):
+        # 同步保证 _last_estimate_linear_factor 与 _last_factor_snapshot.factor 指向同一已核验因子
+        if getattr(estimator, "_last_estimate_linear_factor", None) is not None:
+            _cur_lin_f = estimator._last_estimate_linear_factor[1]
+            if _cur_lin_f is not exact_fac_only:
+                estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
         estimator._last_factor_snapshot = make_factor_snapshot(
             sliced_H,
             prev_snap.solver,
@@ -1761,7 +1818,7 @@ def finalize_masked_electric_result(
         )
     else:
         estimator._last_factor_snapshot = None
-        if prev_snap is not None:
+        if prev_snap is not None and sliced_H is not None and not prev_snap.matches(cur_res.H):
             estimator._last_estimate_cholmod_factor = None
             estimator._last_estimate_linear_factor = None
     sliced_norm = (
@@ -2985,10 +3042,17 @@ def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
     chol_entry = getattr(estimator, "_last_estimate_cholmod_factor", None)
     lin_entry = getattr(estimator, "_last_estimate_linear_factor", None)
     fac_snap = getattr(estimator, "_last_factor_snapshot", None)
+    lev_cache = getattr(estimator, "_last_leverage_cache", None)
+    lev_fac_ver = (
+        getattr(lev_cache[2], "_numeric_version", None)
+        if (isinstance(lev_cache, tuple) and len(lev_cache) >= 3 and lev_cache[2] is not None)
+        else None
+    )
     fac_vers = (
         _extract_entry_factor_version(chol_entry),
         _extract_entry_factor_version(lin_entry),
         _extract_entry_factor_version(fac_snap),
+        lev_fac_ver,
     )
     _missing = object()
     extra_attrs: Dict[str, Any] = {}
@@ -3048,7 +3112,12 @@ def restore_electric_bdr_runtime(
     if isinstance(acc, list) and snap[4] is not None and len(acc) == len(snap[4]):
         acc[:] = snap[4]
     if len(snap) >= 9:
-        estimator._last_leverage_cache = snap[5]
+        lev_snap = snap[5]
+        if isinstance(lev_snap, tuple) and len(lev_snap) >= 3 and lev_snap[2] is not None:
+            lev_ver = fac_vers[3] if len(fac_vers) >= 4 else None
+            if not _entry_clean(lev_snap[2], lev_ver):
+                lev_snap = (lev_snap[0], lev_snap[1], None, *lev_snap[3:])
+        estimator._last_leverage_cache = lev_snap
         estimator._last_adaptive_bad_threshold = snap[6]
         estimator._last_bad_data_cache = snap[7]
         cur_bmem = getattr(estimator, "_bdr_bucket_scale_memory", None)

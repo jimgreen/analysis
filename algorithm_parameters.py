@@ -222,6 +222,18 @@ def _override_value(current, value):
     return current if value is None else value
 
 
+def _to_non_bool_float(value, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} 不允许传入布尔值 {value!r}")
+    return float(value)
+
+
+def _to_non_bool_int(value, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} 不允许传入布尔值 {value!r}")
+    return int(value)
+
+
 @dataclass(frozen=True)
 class PowerFlowParameters:
     tol: float
@@ -271,12 +283,16 @@ class PowerFlowParameters:
     ) -> "PowerFlowParameters":
         return replace(
             self,
-            tol=float(_override_value(self.tol, tol)),
-            max_iter=int(_override_value(self.max_iter, max_iter)),
-            min_voltage=float(_override_value(self.min_voltage, min_voltage)),
-            divergence_threshold=float(_override_value(self.divergence_threshold, divergence_threshold)),
-            zero_impedance_threshold=float(
-                _override_value(self.zero_impedance_threshold, zero_impedance_threshold)
+            tol=_to_non_bool_float(_override_value(self.tol, tol), "PowerFlowParameters.tol"),
+            max_iter=_to_non_bool_int(_override_value(self.max_iter, max_iter), "PowerFlowParameters.max_iter"),
+            min_voltage=_to_non_bool_float(_override_value(self.min_voltage, min_voltage), "PowerFlowParameters.min_voltage"),
+            divergence_threshold=_to_non_bool_float(
+                _override_value(self.divergence_threshold, divergence_threshold),
+                "PowerFlowParameters.divergence_threshold",
+            ),
+            zero_impedance_threshold=_to_non_bool_float(
+                _override_value(self.zero_impedance_threshold, zero_impedance_threshold),
+                "PowerFlowParameters.zero_impedance_threshold",
             ),
         )
 
@@ -355,6 +371,20 @@ class StateEstimationParameters:
             val = getattr(self, name)
             if not (isinstance(val, int) and not isinstance(val, bool) and val >= 1):
                 raise ValueError(f"StateEstimationParameters.{name} 必须为 >= 1 的整数，收到 {val!r}")
+        if self.max_remove is not None and not (
+            isinstance(self.max_remove, int) and not isinstance(self.max_remove, bool) and self.max_remove >= 0
+        ):
+            raise ValueError(
+                f"StateEstimationParameters.max_remove 必须为 None 或非负整数，收到 {self.max_remove!r}"
+            )
+        if self.max_remove_per_round is not None and not (
+            isinstance(self.max_remove_per_round, int)
+            and not isinstance(self.max_remove_per_round, bool)
+            and self.max_remove_per_round >= 1
+        ):
+            raise ValueError(
+                f"StateEstimationParameters.max_remove_per_round 必须为 None 或 >= 1 的整数，收到 {self.max_remove_per_round!r}"
+            )
         if not (
             isinstance(self.targeted_pseudo_measurement_max, int)
             and not isinstance(self.targeted_pseudo_measurement_max, bool)
@@ -516,38 +546,47 @@ class StateEstimationParameters:
         resolved_max_remove = (
             self.max_remove
             if max_remove is _UNSET
-            else (None if max_remove is None else int(max_remove))
+            else (None if max_remove is None else _to_non_bool_int(max_remove, "StateEstimationParameters.max_remove"))
         )
         resolved_per_round = (
             self.max_remove_per_round
             if max_remove_per_round is _UNSET
-            else (None if max_remove_per_round is None else int(max_remove_per_round))
+            else (
+                None
+                if max_remove_per_round is None
+                else _to_non_bool_int(max_remove_per_round, "StateEstimationParameters.max_remove_per_round")
+            )
         )
         return replace(
             self,
-            tol=float(_override_value(self.tol, tol)),
-            max_iter=int(_override_value(self.max_iter, max_iter)),
-            diff_step=float(_override_value(self.diff_step, diff_step)),
+            tol=_to_non_bool_float(_override_value(self.tol, tol), "StateEstimationParameters.tol"),
+            max_iter=_to_non_bool_int(_override_value(self.max_iter, max_iter), "StateEstimationParameters.max_iter"),
+            diff_step=_to_non_bool_float(_override_value(self.diff_step, diff_step), "StateEstimationParameters.diff_step"),
             flat_start=bool(_override_value(self.flat_start, flat_start)),
-            bad_threshold=float(_override_value(self.bad_threshold, bad_threshold)),
+            bad_threshold=_to_non_bool_float(_override_value(self.bad_threshold, bad_threshold), "StateEstimationParameters.bad_threshold"),
             max_remove=resolved_max_remove,
-            targeted_pseudo_measurement_max=int(
-                _override_value(self.targeted_pseudo_measurement_max, targeted_pseudo_measurement_max)
+            targeted_pseudo_measurement_max=_to_non_bool_int(
+                _override_value(self.targeted_pseudo_measurement_max, targeted_pseudo_measurement_max),
+                "StateEstimationParameters.targeted_pseudo_measurement_max",
             ),
-            targeted_pseudo_measurement_redundancy_ratio=float(
+            targeted_pseudo_measurement_redundancy_ratio=_to_non_bool_float(
                 _override_value(
                     self.targeted_pseudo_measurement_redundancy_ratio,
                     targeted_pseudo_measurement_redundancy_ratio,
-                )
+                ),
+                "StateEstimationParameters.targeted_pseudo_measurement_redundancy_ratio",
             ),
-            targeted_pseudo_measurement_step=int(
-                _override_value(self.targeted_pseudo_measurement_step, targeted_pseudo_measurement_step)
+            targeted_pseudo_measurement_step=_to_non_bool_int(
+                _override_value(self.targeted_pseudo_measurement_step, targeted_pseudo_measurement_step),
+                "StateEstimationParameters.targeted_pseudo_measurement_step",
             ),
-            pseudo_measurement_weight_v=float(
-                _override_value(self.pseudo_measurement_weight_v, pseudo_measurement_weight_v)
+            pseudo_measurement_weight_v=_to_non_bool_float(
+                _override_value(self.pseudo_measurement_weight_v, pseudo_measurement_weight_v),
+                "StateEstimationParameters.pseudo_measurement_weight_v",
             ),
-            pseudo_measurement_weight_pq=float(
-                _override_value(self.pseudo_measurement_weight_pq, pseudo_measurement_weight_pq)
+            pseudo_measurement_weight_pq=_to_non_bool_float(
+                _override_value(self.pseudo_measurement_weight_pq, pseudo_measurement_weight_pq),
+                "StateEstimationParameters.pseudo_measurement_weight_pq",
             ),
             voltage_min=float(_override_value(self.voltage_min, voltage_min)),
             voltage_max=float(_override_value(self.voltage_max, voltage_max)),

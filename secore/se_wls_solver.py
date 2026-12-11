@@ -541,7 +541,11 @@ def try_anderson_extrapolation_step(
     aa_obj = float(eval_obj_fn(cand))
     if np.isfinite(aa_obj) and aa_obj < float(cur_objective) - max(1e-12, 1e-10 * (abs(float(cur_objective)) + 1.0)):
         if x_cur.size:
-            jump = float(np.max(np.abs(cand - x_cur) / dyn_scale)) if dyn_scale is not None else float(np.max(np.abs(cand - x_cur)))
+            if dyn_scale is not None:
+                safe_dyn = np.maximum(np.asarray(dyn_scale, dtype=np.float64), 1.0e-12)
+                jump = float(np.max(np.abs(cand - x_cur) / safe_dyn))
+            else:
+                jump = float(np.max(np.abs(cand - x_cur)))
         else:
             jump = 0.0
         aa_accel.on_accepted(step_norm=jump)
@@ -558,6 +562,7 @@ def build_fast_full_rank_observability(
     use_targeted_pseudo_count: bool,
 ) -> ObservabilityResult:
     """基于满秩数值分解因子构造 0 ms 透明可观测性结果。"""
+    _q_max_fast = int(getattr(getattr(estimator, "params", None), "targeted_pseudo_measurement_max", 0) or 0) or None
     return enrich_observability_transparency(
         ObservabilityResult(
             observable=True,
@@ -574,6 +579,7 @@ def build_fast_full_rank_observability(
             if use_targeted_pseudo_count
             else None
         ),
+        pseudo_quota_max=_q_max_fast,
     )
 
 
@@ -684,8 +690,11 @@ def finalize_electric_estimate_result(
         )
         estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
-        # 回退至存在非零位移的历史线性因子时严禁误标 is_unscaled_undamped=True
-        factor_at_final_x = (cached_factor is not None) or (float(last_factor_x_disp) <= 1.0e-12)
+        # 回退至存在非零位移的历史线性因子或低秩 Woodbury 代理时，严禁误标 is_unscaled_undamped=True
+        factor_at_final_x = (
+            float(last_factor_x_disp) <= 1.0e-12
+            and not getattr(snap_fac, "is_woodbury_solver", False)
+        )
         snap_clean = bool(
             snap_fac is not None
             and factor_at_final_x
@@ -937,8 +946,13 @@ class PreconditionedLBFGS:
             r_arr[inv_mask] = 0.0
         if not np.all(np.isfinite(r_arr)):
             return None
-        # 严格验证下降性：(-grad)^T (-r_arr) = grad^T r_arr > 0
-        if float(np.dot(grad_cur, r_arr)) <= 0.0:
+        # 严格验证下降性：(-grad)^T (-r_arr) = grad^T r_arr > 0（掩蔽分量上避开 Inf * 0 = NaN 穿透 <= 0.0）
+        if inv_mask is not None:
+            act_m = ~inv_mask
+            dot_val = float(np.dot(grad_cur[act_m], r_arr[act_m])) if np.any(act_m) else 0.0
+        else:
+            dot_val = float(np.dot(grad_cur, r_arr))
+        if not (np.isfinite(dot_val) and dot_val > 0.0):
             return None
         r_arr *= -1.0
         return r_arr
@@ -1244,7 +1258,8 @@ def run_frozen_h0_plbfgs_polish(
                     dx_gp = gp_out[0] - x_c
                     mv_gp = float(np.max(np.abs(dx_gp[v_cols]))) if v_cols.size else 0.0
                     ma_gp = float(np.max(np.abs(dx_gp[a_cols]))) if a_cols.size else 0.0
-                    last_core_dx = max(mv_gp, ma_gp)
+                    if max(mv_gp, ma_gp) > 0.0:
+                        last_core_dx = max(last_core_dx, mv_gp, ma_gp)
                     x_c, z_c, r_c, o_c = gp_out
                     improved = True
                     cached_grad = None

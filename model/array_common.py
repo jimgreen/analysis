@@ -10,6 +10,15 @@ from paths import resolve_project_file
 _P_UNIT_TO_SCALE = {"W": 1000.0, "kW": 1.0, "MW": 0.001}
 _U_UNIT_TO_SCALE = {"mV": 1_000_000.0, "V": 1000.0, "kV": 1.0}
 _I_UNIT_TO_SCALE = {"mA": 1_000_000.0, "A": 1000.0, "kA": 1.0}
+_MISSING_CELL_TOKENS = frozenset({"", "-", "--", "—", "none", "null", "n/a", "na"})
+
+
+def _is_missing_cell_token(val) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in _MISSING_CELL_TOKENS
+    return False
 
 
 def file_cache_key(file_path) -> Tuple[Path, int, int]:
@@ -218,14 +227,14 @@ class EFileTableRows:
         col_tokens = self.rows.column_tokens(col_idx) if hasattr(self.rows, "column_tokens") else None
         if col_tokens is not None:
             values = np.array(col_tokens, dtype=object)
-            missing = (values == "") | (values == "-") | (values == None)
+            missing = np.fromiter((_is_missing_cell_token(v) for v in values), dtype=bool, count=n)
             if np.any(missing):
                 values[missing] = default
             self._raw_cache[key] = values
             return values.copy()
         try:
             values = np.array(list(map(operator.itemgetter(col_idx), self.rows)), dtype=object)
-            missing = (values == "") | (values == "-") | (values == None)
+            missing = np.fromiter((_is_missing_cell_token(v) for v in values), dtype=bool, count=n)
             if np.any(missing):
                 values[missing] = default
         except IndexError:
@@ -235,7 +244,7 @@ class EFileTableRows:
                     values[i] = default
                 else:
                     value = row[col_idx]
-                    values[i] = default if value in (None, "", "-") else value
+                    values[i] = default if _is_missing_cell_token(value) else value
         self._raw_cache[key] = values
         return values.copy()
 
@@ -551,7 +560,7 @@ def _base_from_rows(data: Dict) -> Tuple[float, float, float, float, float]:
     if "p_base" not in columns:
         raise RuntimeError(f"E file <{block_name}> must define p_base")
     p_base = float(_cell(row, columns["p_base"], 0.0))
-    if p_base <= 0.0:
+    if not math.isfinite(p_base) or p_base <= 0.0:
         raise RuntimeError(f"Invalid p_base in <{block_name}>: {p_base}")
 
     def unit_or_legacy_scale(unit_attr: str, scale_attr: str, mapping, default_unit: str) -> float:
@@ -564,7 +573,7 @@ def _base_from_rows(data: Dict) -> Tuple[float, float, float, float, float]:
         if scale_attr not in columns:
             raise RuntimeError(f"E file <{block_name}> must define p_base, u_unit, p_unit, and i_unit")
         value = float(_cell(row, columns[scale_attr], 0.0))
-        if value <= 0.0:
+        if not math.isfinite(value) or value <= 0.0:
             raise RuntimeError(f"Invalid {scale_attr} in <{block_name}>: {value}")
         return value
 

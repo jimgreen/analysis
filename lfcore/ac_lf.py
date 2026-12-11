@@ -162,6 +162,7 @@ class ACLFResult:
     nodes: Dict[str, SimpleNamespace] = field(default_factory=dict)
     zero_branches: Dict[str, SimpleNamespace] = field(default_factory=dict)
     breakers: Dict[str, SimpleNamespace] = field(default_factory=dict)
+    switches: Dict[str, SimpleNamespace] = field(default_factory=dict)
     generators: Dict[str, SimpleNamespace] = field(default_factory=dict)
     loads: Dict[str, SimpleNamespace] = field(default_factory=dict)
 
@@ -4003,6 +4004,18 @@ class ACPowerFlowCalc:
         result.breakers = _make_single_port_dict(
             result.arrays.get("break"),
             "break_name",
+            SWITCH_COLS["p"],
+            SWITCH_COLS["q"],
+            SWITCH_COLS["current"],
+            SWITCH_COLS["i_node"],
+            status_cols=(
+                SWITCH_COLS["closed_status_set"],
+                SWITCH_COLS["closed_status"],
+            ),
+        )
+        result.switches = _make_single_port_dict(
+            result.arrays.get("switch"),
+            "switch_name",
             SWITCH_COLS["p"],
             SWITCH_COLS["q"],
             SWITCH_COLS["current"],

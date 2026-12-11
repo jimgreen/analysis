@@ -10,8 +10,9 @@ import numpy as np
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import connected_components
 
-from efile_read import efile_factory_from_file
+from efile_read import _read_efile_rows, efile_factory_from_file, efile_factory_from_rows
 from paths import resolve_project_file
+from model.effective_state import propagate_composite_run_states
 from model.setpoint_validation import sanitize_fixed_setpoints
 
 
@@ -1741,7 +1742,9 @@ def load_fluid_network_from_e_file(
     controller_suffix: Optional[str] = None,
 ) -> FluidNetwork:
     path = resolve_project_file(file_name).resolve()
-    model = efile_factory_from_file(path)
+    raw_rows = _read_efile_rows(path)
+    effective_rows, _propagated = propagate_composite_run_states(raw_rows)
+    model = efile_factory_from_rows(effective_rows)
     return build_fluid_network_from_model(
         model,
         prefix=prefix,

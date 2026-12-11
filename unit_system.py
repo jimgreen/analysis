@@ -185,7 +185,7 @@ def _scale_voltage_attr(obj, attr: str, node, settings: UnitSettings) -> None:
     if node is None:
         return
     vbase_f = _safe_float_value(getattr(node, "vbase", None), default=None)
-    if vbase_f is None or abs(vbase_f) <= 1e-12:
+    if vbase_f is None or not math.isfinite(vbase_f) or vbase_f <= 1e-12:
         return
     _scale_attr(obj, attr, settings.u_scale * vbase_f)
 
@@ -271,7 +271,7 @@ def normalize_model_named_units(model) -> float:
             _scale_attr_in_dict(tr, "j_c", j_scale_base)
 
     three_winding_transformers = getattr(model, "ACThreeWindingTransformer", None)
-    if three_winding_transformers is None:
+    if not three_winding_transformers:
         three_winding_transformers = getattr(model, "AC3WTransformer", [])
     for tr in three_winding_transformers:
         _scale_power_attrs_in_dict(
