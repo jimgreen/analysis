@@ -210,14 +210,17 @@ def normalize_model_named_units(model) -> float:
     setattr(model, "u_unit", settings.u_unit)
     setattr(model, "i_unit", settings.i_unit)
 
-    ac_nodes = {node.idx: node for node in getattr(model, "ACNode", [])}
-    dc_nodes = {node.idx: node for node in getattr(model, "DCNode", [])}
+    ac_node_list = list(getattr(model, "ACNode", []))
+    dc_node_list = list(getattr(model, "DCNode", []))
+    ac_nodes = {node.idx: node for node in ac_node_list}
+    dc_nodes = {node.idx: node for node in dc_node_list}
     p_base = settings.p_base
     u_scale = settings.u_scale
     p_base_kW = settings.p_base_kW
     i_scale = settings.i_scale
 
-    for node in ac_nodes.values():
+    # 遍历全量节点列表执行标幺化，避免存在重复 idx 节点时先出现的节点被字典覆盖而遗漏缩放
+    for node in ac_node_list:
         _scale_attr_in_dict(node, "vbase", u_scale)
         _scale_voltage_attr(node, "voltage", node, settings)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):
@@ -355,7 +358,7 @@ def normalize_model_named_units(model) -> float:
                 for i_attr in ("i_min", "i_max", "imin", "imax", "rated_current"):
                     _scale_attr_in_dict(dev, i_attr, scale_base)
 
-    for node in dc_nodes.values():
+    for node in dc_node_list:
         _scale_attr_in_dict(node, "vbase", u_scale)
         _scale_voltage_attr(node, "voltage", node, settings)
         for v_attr in ("v_min", "v_max", "vmin", "vmax"):

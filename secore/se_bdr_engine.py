@@ -587,6 +587,7 @@ def run_post_bdr_re_inclusion_stage(
     max_u_ratio: float = 0.85,
     row_thresholds: Optional[np.ndarray] = None,
     removed_row_thresholds: Optional[Dict[int, float]] = None,
+    eval_z_est_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Tuple[bool, Any, List[Any], np.ndarray, np.ndarray]:
     """统一终解后验一致性事务性重纳入引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -670,7 +671,16 @@ def run_post_bdr_re_inclusion_stage(
             res_vec[ra_rows_r] = r_post_all[ra_rows_r]
             z_est_vec = getattr(result, "z_est", None)
             if z_est_vec is not None and int(np.asarray(z_est_vec).size) == n_base:
-                z_est_vec[ra_rows_r] = z_base_arr[ra_rows_r] - r_post_all[ra_rows_r]
+                z_est_ra = None
+                if callable(eval_z_est_fn):
+                    try:
+                        z_est_ra = np.asarray(eval_z_est_fn(result.x), dtype=np.float64)
+                    except Exception:
+                        z_est_ra = None
+                if z_est_ra is not None and z_est_ra.size == n_base:
+                    z_est_vec[ra_rows_r] = z_est_ra[ra_rows_r]
+                else:
+                    z_est_vec[ra_rows_r] = z_base_arr[ra_rows_r] - r_post_all[ra_rows_r]
             if np.isfinite(float(getattr(result, "objective", np.nan))):
                 result.objective = float(result.objective) + float(objective_scale) * float(
                     np.dot(w_base_arr[ra_rows_r], r_post_all[ra_rows_r] ** 2)

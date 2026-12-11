@@ -67,7 +67,7 @@ def _fmt(value) -> str:
 
 
 def _cell(value) -> str:
-    text = str(value)
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     if not text:
         return "''"
     if any(ch.isspace() for ch in text) or text.startswith("'") or text.startswith("#"):
@@ -425,7 +425,7 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
                 continue
             i_node = _terminal_node(network, "dc", branch.i_node, dc_nodes_map)
             current = abs(_physical_current(network, getattr(branch, "current", 0.0), i_node, ac=False))
-            power = max(abs(_physical_power(network, getattr(branch, "i_p", 0.0))), abs(_physical_power(network, getattr(branch, "j_p", 0.0))))
+            power = _max_propagate_nan(abs(_physical_power(network, getattr(branch, "i_p", 0.0))), abs(_physical_power(network, getattr(branch, "j_p", 0.0))))
             _check_device_range(risks, constraints, "DCBranch", branch, "i", current, source)
             _check_device_range(risks, constraints, "DCBranch", branch, "p", power, source)
 
@@ -434,14 +434,14 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
             if not _is_device_in_service(brk):
                 continue
             _check_device_range(risks, constraints, "ACBreaker", brk, "i", abs(_physical_current(network, getattr(brk, "current", 0.0), _terminal_node(network, "ac", brk.i_node, ac_nodes_map), ac=True)), source)
-            voltage = max(_node_voltage(network, "ac", brk.i_node, ac_nodes_map), _node_voltage(network, "ac", brk.j_node, ac_nodes_map))
+            voltage = _max_propagate_nan(_node_voltage(network, "ac", brk.i_node, ac_nodes_map), _node_voltage(network, "ac", brk.j_node, ac_nodes_map))
             _check_device_range(risks, constraints, "ACBreaker", brk, "v", voltage, source)
     if constraints.get("DCBreaker"):
         for brk in getattr(result.dc_network, "breakers", []):
             if not _is_device_in_service(brk):
                 continue
             _check_device_range(risks, constraints, "DCBreaker", brk, "i", abs(_physical_current(network, getattr(brk, "current", 0.0), _terminal_node(network, "dc", brk.i_node, dc_nodes_map), ac=False)), source)
-            voltage = max(_node_voltage(network, "dc", brk.i_node, dc_nodes_map), _node_voltage(network, "dc", brk.j_node, dc_nodes_map))
+            voltage = _max_propagate_nan(_node_voltage(network, "dc", brk.i_node, dc_nodes_map), _node_voltage(network, "dc", brk.j_node, dc_nodes_map))
             _check_device_range(risks, constraints, "DCBreaker", brk, "v", voltage, source)
 
     if constraints.get("DCDCConver"):

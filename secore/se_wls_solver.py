@@ -490,7 +490,9 @@ def clamp_favorable_lm_drop(
         d_arr = np.asarray(diag_reg, dtype=np.float64)
         if int(d_arr.size) != int(dx.size):
             return drop_val
-        reg_quad = float(np.dot(dx * dx, np.maximum(d_arr, 1e-12)))
+        # 与 nielsen_lm_damping_update 严格同口径：严禁对高压流体低对角元施加 1e-12 硬下界，且屏蔽 NaN
+        d_safe = np.where(np.isfinite(d_arr) & (d_arr > 0.0), d_arr, 0.0)
+        reg_quad = float(np.dot(dx * dx, d_safe))
     else:
         reg_quad = float(np.dot(dx, dx))
     a = float(step_scale)
@@ -701,6 +703,8 @@ def finalize_electric_estimate_result(
         elif (
             final_diagnostics
             and final_quantities_current
+            and factor_is_current_weights
+            and float(last_factor_x_disp) <= 1.0e-12
             and float(step_damping) == 0.0
             and not curvature_damping_active
             and aat_solver is not None
@@ -735,6 +739,8 @@ def finalize_electric_estimate_result(
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
         snap_clean = bool(
             cached_factor is not None
+            and factor_is_current_weights
+            and float(last_factor_x_disp) <= 1.0e-12
             and not factor_deferred
             and not coarse_stopped
             and not alm_did_update_x
@@ -858,6 +864,10 @@ class PreconditionedLBFGS:
         if not (np.all(np.isfinite(x_cur)) and np.all(np.isfinite(grad_cur))):
             self.reset()
             return
+        if (self._prev_x is not None and self._prev_x.size != x_cur.size) or (
+            self._s and self._s[-1].size != x_cur.size
+        ):
+            self.reset()
         if self._prev_x is not None and self._prev_g is not None and self._prev_x.size == x_cur.size:
             sk = x_cur - self._prev_x
             yk = grad_cur - self._prev_g
@@ -868,13 +878,15 @@ class PreconditionedLBFGS:
             sn = float(np.linalg.norm(sk))
             yn = float(np.linalg.norm(yk))
             if np.isfinite(sy) and sn > 1.0e-12 and sy > 1.0e-11 * sn * yn:
-                self._s.append(sk)
-                self._y.append(yk)
-                self._rho.append(1.0 / sy)
-                if len(self._s) > self.memory:
-                    self._s.pop(0)
-                    self._y.pop(0)
-                    self._rho.pop(0)
+                inv_sy = 1.0 / sy
+                if np.isfinite(inv_sy):
+                    self._s.append(sk)
+                    self._y.append(yk)
+                    self._rho.append(inv_sy)
+                    if len(self._s) > self.memory:
+                        self._s.pop(0)
+                        self._y.pop(0)
+                        self._rho.pop(0)
             elif sy <= 0.0:
                 # 仅在明显遇到负曲率反转时淘汰旧记忆，保留最新点作为下一对起点
                 self.shrink_oldest()
@@ -1208,8 +1220,10 @@ def run_frozen_h0_plbfgs_polish(
                         if al_p < 1.0e-10:
                             break
                 if not acc_p:
-                    # 仅当失败方向确实来自 L-BFGS 时才清空割线历史并回退重试 H_0 方向，避免 pair_count==1 原位白跑
+                    # 仅当失败方向确实来自 L-BFGS 时才清空割线历史并回退重试 H_0 方向，并弹出未配对的 kkt_hist 保持步号同步
                     if used_lbfgs_dir and lb.pair_count > 0:
+                        if kkt_hist:
+                            kkt_hist.pop()
                         lb.reset()
                         continue
                     break

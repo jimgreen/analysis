@@ -677,7 +677,13 @@ static bool run_supernodal_selected_inverse(
             std::memcpy(dst, src, static_cast<size_t>(w - c) * sizeof(double));
         }
 
-        // 计算 L11^{-1}（下三角列主序）
+        // 计算 L11^{-1}（下三角列主序）；统一预检对角元有限且非零，防 w>16 时 LAPACK dtrtri 遇 +Inf 返回 info=0 假逆矩阵
+        for (int32_t c = 0; c < w; ++c) {
+            const double diag_c = L11_buf[static_cast<size_t>(c) * static_cast<size_t>(w) + static_cast<size_t>(c)];
+            if (!(diag_c != 0.0 && std::isfinite(diag_c))) {
+                return false;
+            }
+        }
         L11_inv_buf = L11_buf;
         if (w <= 16) {
             if (!invert_lower_triangular_small(w, L11_inv_buf.data())) {
@@ -1346,13 +1352,16 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                 const double* vi = r_val.data() + is;
                 const int64_t li = ie - is;
 
+                bool saw_diag = false;
                 for (int32_t gp = gs; gp < ge; ++gp) {
                     const int32_t j = ja.ptr[gp];
                     if (j < 0 || j >= n) {
+                        bounds_ok = 0;
                         a_out[gp] = 0.0;
                         continue;
                     }
                     if (j == i) {
+                        saw_diag = true;
                         double acc = damping;
                         for (int64_t k = 0; k < li; ++k) {
                             acc += vi[k] * vi[k];
@@ -1381,6 +1390,9 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                         }
                         a_out[gp] = acc;
                     }
+                }
+                if (damping != 0.0 && !saw_diag) {
+                    bounds_ok = 0;
                 }
             }
         }
@@ -1578,8 +1590,8 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
     const int32_t n = static_cast<int32_t>(n_int);
     const int64_t m_cols = static_cast<int64_t>(ap.size - 1);
     const int64_t max_p = std::min(static_cast<int64_t>(ai.size), ad_len);
-    if (ia.ptr[n] < 0 || ia.ptr[n] > aout_len || ia.ptr[n] > ja.size) {
-        PyErr_SetString(PyExc_ValueError, "output buffer too small in assemble_aat_upper_csr_cached");
+    if ((n > 0 && ia.ptr[0] != 0) || ia.ptr[n] < 0 || ia.ptr[n] > aout_len || ia.ptr[n] > ja.size) {
+        PyErr_SetString(PyExc_ValueError, "output buffer too small or invalid ia[0] in assemble_aat_upper_csr_cached");
         return nullptr;
     }
 

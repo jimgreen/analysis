@@ -1286,8 +1286,9 @@ class MKLPardisoFactor:
         with self._get_lock():
             if self._closed:
                 raise RuntimeError("MKLPardisoFactor is closed")
-            if self._pt_dirty and not assume_failure:
-                self._run_symbolic_analysis()
+            beta = float(damping)
+            if not np.isfinite(beta):
+                raise ValueError(f"MKLPardisoFactor damping must be finite, got {damping!r}")
             a_c = np.ascontiguousarray(a, dtype=np.float64)
             req_nnz = int(self._ia[self._n])
             if a_c.ndim != 1 or a_c.size < req_nnz:
@@ -1296,10 +1297,17 @@ class MKLPardisoFactor:
                 )
             if a_c.size > req_nnz:
                 a_c = np.ascontiguousarray(a_c[:req_nnz], dtype=np.float64)
+            if a_c.size > 0 and not np.all(np.isfinite(a_c)):
+                self._factorized = False
+                self._cholmod_materialized = None
+                raise MKLPardisoFactorizationError("MKL PARDISO numerical factorization failed: non-finite matrix entry")
+            if self._pt_dirty and not assume_failure:
+                self._run_symbolic_analysis()
             self._a = a_c
-            self._a_owned = a_c is not a
+            # 严格以内存共享与可写标志判定所有权，避免 1D 切片视图误判 _a_owned=True 写穿外部数组
+            self._a_owned = bool((not np.shares_memory(a_c, a)) and a_c.flags.writeable)
             self._last_aat_operand = aat_operand
-            self._last_damping = float(damping)
+            self._last_damping = beta
             self._has_nonuniform_damping = False
             if self._diag_idx is not None:
                 if self._diag_idx.size > 0:
@@ -1365,7 +1373,7 @@ class MKLPardisoFactor:
             if not np.isfinite(beta) or beta < 0.0:
                 raise ValueError(f"MKLPardisoFactor damping must be finite and non-negative, got {new_damping!r}")
             if (self._has_nonuniform_damping or beta != self._last_damping) and self._diag_idx.size > 0:
-                if not self._a_owned:
+                if (not self._a_owned) or (not self._a.flags.writeable):
                     self._a = self._a.copy()
                     self._a_owned = True
                 if self._base_diag is not None and self._base_diag.size == self._diag_idx.size:
@@ -1406,7 +1414,7 @@ class MKLPardisoFactor:
             if d_vec.size > 0 and (not np.all(np.isfinite(d_vec)) or bool(np.any(d_vec < 0.0))):
                 raise ValueError("MKLPardisoFactor diagonal damping must be finite and non-negative")
             if self._diag_idx.size > 0:
-                if not self._a_owned:
+                if (not self._a_owned) or (not self._a.flags.writeable):
                     self._a = self._a.copy()
                     self._a_owned = True
                 base_d = self._base_diag
@@ -1616,12 +1624,20 @@ class MKLPardisoFactor:
                         fac = sym_fac.copy() if hasattr(sym_fac, "copy") else sym_fac
                         try:
                             fac.cholesky_inplace(G_full)
-                        except Exception:
-                            # 若外部结构变更导致符号因子不兼容，按当前矩阵重建符号因子并重试一次
+                        except Exception as exc:
+                            # 若为数值非正定错误则直接返回 None，严禁覆写全一超集符号缓存 _cholmod_symbolic_factor
+                            if "positive definite" in str(exc).lower() or type(exc).__name__ == "CholmodNotPositiveDefiniteError":
+                                return None
+                            # 仅在外部结构不兼容时基于全一超集 G_pat 重建符号因子并重试一次
+                            Gu_pat = SP_CSR_MATRIX(
+                                (np.ones(self._a.size, dtype=np.float64), ja_idx, ia_idx),
+                                shape=(self._n, self._n),
+                            )
+                            G_pat = (Gu_pat + SP_TRIU(Gu_pat, k=1).T).tocsc()
                             try:
-                                sym_fac = CHOLMOD_ANALYZE(G_full, ordering_method=ordering_method)
+                                sym_fac = CHOLMOD_ANALYZE(G_pat, ordering_method=ordering_method)
                             except Exception:
-                                sym_fac = CHOLMOD_ANALYZE(G_full)
+                                sym_fac = CHOLMOD_ANALYZE(G_pat)
                             self._cholmod_symbolic_factor = sym_fac
                             self._cholmod_symbolic_ordering = ordering_method
                             fac = sym_fac.copy() if hasattr(sym_fac, "copy") else sym_fac

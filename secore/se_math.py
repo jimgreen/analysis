@@ -568,7 +568,9 @@ def observability_weak_direction(
         if state_count <= dense_svd_limit:
             H_arr = H.toarray() if is_sparse_matrix(H) else np.asarray(H, dtype=np.float64)
             if H_arr.size:
-                _u, _s, vh = np.linalg.svd(H_arr, full_matrices=False)
+                # 欠定系统 (m < n) 必须 full_matrices=True，否则 vh 仅含行空间而丢失右零空间基向量
+                need_full_vh = bool(H_arr.ndim == 2 and H_arr.shape[0] < H_arr.shape[1])
+                _u, _s, vh = np.linalg.svd(H_arr, full_matrices=need_full_vh)
                 if vh.size:
                     direction = np.asarray(vh[-1, :], dtype=np.float64)
                     norm = float(np.linalg.norm(direction))
@@ -1190,8 +1192,7 @@ class SparseJacobianBuilder:
                             and int(slot.max()) < self._cached_pattern_linear.size
                             and np.array_equal(self._cached_pattern_linear[slot], linear)
                         ):
-                            # 先清零本轮标量目标槽位再累加，防止叠加上一轮刷新残留的旧值
-                            self._cached_csr_data[slot] = 0.0
+                            # 本轮所有向量块已完整覆写或经全零初始化，直接累加标量贡献，严禁先清零抹除同槽向量块数值
                             np.add.at(self._cached_csr_data, slot, np.asarray(self.data, dtype=np.float64))
                         elif slot.size:
                             raise RuntimeError("SparseJacobianBuilder fixed CSR data refresh scalar pattern changed")
@@ -1342,7 +1343,13 @@ def _normal_equation_structural_pattern(H, triangular: Optional[str] = None):
     h_indices = getattr(H, "indices", None) if h_fmt in ("csr", "csc") else None
     h_shape = H.shape
     h_nnz = int(H.nnz)
-    if h_indptr is not None and h_indices is not None:
+    h_id_ro = bool(
+        h_indptr is not None
+        and h_indices is not None
+        and (not getattr(h_indptr, "flags", None) or not h_indptr.flags.writeable)
+        and (not getattr(h_indices, "flags", None) or not h_indices.flags.writeable)
+    )
+    if h_id_ro:
         for c_fmt, c_shape, c_nnz, c_tri, c_indptr, c_indices, c_pattern in _NORMAL_EQUATION_PATTERN_IDENTITY_CACHE:
             if (
                 c_fmt == h_fmt
@@ -1362,7 +1369,7 @@ def _normal_equation_structural_pattern(H, triangular: Optional[str] = None):
     key = (H_csc.shape, int(H_csc.nnz), digest, triangular_mode)
     cached = _NORMAL_EQUATION_PATTERN_CACHE.get(key)
     if cached is not None:
-        if h_indptr is not None and h_indices is not None:
+        if h_id_ro:
             if len(_NORMAL_EQUATION_PATTERN_IDENTITY_CACHE) >= 8:
                 _NORMAL_EQUATION_PATTERN_IDENTITY_CACHE.pop(0)
             _NORMAL_EQUATION_PATTERN_IDENTITY_CACHE.append(
@@ -1378,7 +1385,7 @@ def _normal_equation_structural_pattern(H, triangular: Optional[str] = None):
     if len(_NORMAL_EQUATION_PATTERN_CACHE) > 16:
         _NORMAL_EQUATION_PATTERN_CACHE.clear()
     _NORMAL_EQUATION_PATTERN_CACHE[key] = pattern
-    if h_indptr is not None and h_indices is not None:
+    if h_id_ro:
         if len(_NORMAL_EQUATION_PATTERN_IDENTITY_CACHE) >= 8:
             _NORMAL_EQUATION_PATTERN_IDENTITY_CACHE.pop(0)
         _NORMAL_EQUATION_PATTERN_IDENTITY_CACHE.append(
@@ -1674,6 +1681,12 @@ class NormalEquationAssemblyPlan:
         dense_gain_limit: int = 1000,
     ) -> Tuple[np.ndarray, np.ndarray]:
         H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+        if not getattr(H_csr, "has_canonical_format", True):
+            H_csr = H_csr.copy()
+            H_csr.sum_duplicates()
+        if not getattr(H_csr, "has_sorted_indices", True):
+            H_csr = H_csr.copy()
+            H_csr.sort_indices()
         data = np.asarray(H_csr.data, dtype=np.float64)
         residual = np.asarray(residual, dtype=np.float64)
         weight = np.asarray(weight, dtype=np.float64)
@@ -1891,6 +1904,12 @@ class LowerNormalEquationCscPlan:
         copy_rhs: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray]:
         H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+        if not getattr(H_csr, "has_canonical_format", True):
+            H_csr = H_csr.copy()
+            H_csr.sum_duplicates()
+        if not getattr(H_csr, "has_sorted_indices", True):
+            H_csr = H_csr.copy()
+            H_csr.sort_indices()
         data = np.asarray(H_csr.data, dtype=np.float64)
         residual = np.asarray(residual, dtype=np.float64)
         weight = np.asarray(weight, dtype=np.float64)
@@ -2090,28 +2109,28 @@ class CholmodAAtNormalEquationPlan:
             sqrt_scale = 1.0
             weighted_residual_values = residual
         elif weights_are_uniform is True or uniform_weight is not None:
-            scale = float(weight[0] if uniform_weight is None else uniform_weight)
+            scale = max(float(weight[0] if uniform_weight is None else uniform_weight), 0.0)
             row_weight = None
-            sqrt_scale = math.sqrt(max(scale, 0.0))
+            sqrt_scale = math.sqrt(scale)
             weighted_residual_values = residual if scale == 1.0 else residual * scale
         else:
             if weights_are_uniform is None and weight.size:
-                first_weight = float(weight[0])
-                if np.all(weight == first_weight):
+                first_weight = max(float(weight[0]), 0.0)
+                if np.all(weight == float(weight[0])):
                     row_weight = None
-                    sqrt_scale = math.sqrt(max(first_weight, 0.0))
+                    sqrt_scale = math.sqrt(first_weight)
                     weighted_residual_values = residual if first_weight == 1.0 else residual * first_weight
                 else:
-                    row_weight = weight
+                    row_weight = np.maximum(weight, 0.0)
                     sqrt_scale = 1.0
                     weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
-                        weight * residual if weighted_residual is None else weighted_residual
+                        row_weight * residual if weighted_residual is None else weighted_residual
                     )
             else:
-                row_weight = weight
+                row_weight = np.maximum(weight, 0.0)
                 sqrt_scale = 1.0
                 weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
-                    weight * residual if weighted_residual is None else weighted_residual
+                    row_weight * residual if weighted_residual is None else weighted_residual
                 )
 
         if data.size:
@@ -2782,7 +2801,9 @@ class CholmodAAtNormalEquationSolver:
                 else VersionedCholmodFactor(raw_fac, factorized=True)
             )
             self._cholmod_factor = factor
-            self._cholmod_pattern_sig = self._pattern_signature(A_csc)
+            self._cholmod_shape_nnz = (A_csc.shape, int(A_csc.nnz))
+            if not self.assume_fixed_pattern:
+                self._cholmod_pattern = self._sparse_pattern(A_csc)
             self._last_normal_operand = A_csc
             return factor(rhs), None
         raise RuntimeError("CHOLMOD AAt is not available")
@@ -2812,6 +2833,7 @@ class CholmodAAtNormalEquationSolver:
         use_pardiso_scaled_opt = pardiso_scaled_damp_enabled()
         self._last_factor_scaled = False
         self._last_factor_damped = bool(float(damping) > 0.0)
+        self._last_scaled_fallback_factor = None
         self._last_unscaled_diag = None
         self._last_col_scale = None
         if auto_scale and float(damping) > 0.0 and int(A_csc.shape[0]) > 0 and A_csc.nnz > 0:
@@ -3098,9 +3120,10 @@ class CholmodAAtNormalEquationSolver:
         )
         if float(damping) > 0.0:
             # 将带阻尼 fallback 因子隔离保存于 _last_scaled_fallback_factor 专供 solve_with_cached_factor_scaled 复用，
-            # 同时清空 _last_superlu_factor 防止泄漏给无阻尼杠杆计算
+            # 同时清空 _fallback_solver 活跃后端与因子句柄防止泄漏给无阻尼杠杆计算
             self._last_scaled_fallback_factor = self._fallback_solver.last_linear_factor
             self._fallback_solver._last_superlu_factor = None
+            self._fallback_solver._active_backend = None
         if col_scale is not None:
             sol = np.asarray(sol, dtype=np.float64) * col_scale
         return sol, diag
@@ -3602,6 +3625,8 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                             pos2 = int(t_rows.searchsorted(r2))
                     else:
                         pos2 = int(row_map[r2 - r0_t])
+                if pos2 < 0 or pos2 >= t_rows.size or int(t_rows[pos2]) != int(r2):
+                    return None, None
                 if sn_is_1d[t_sid]:
                     z21_off = float(t_Z[pos2])
                 else:
@@ -3674,6 +3699,8 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                                 r_pos = t_rows.searchsorted(query)
                         else:
                             r_pos = row_map[query - r0_t]
+                    if np.any((r_pos < 0) | (r_pos >= t_rows.size)) or not np.array_equal(t_rows[r_pos], query):
+                        return None, None
                 if sn_is_1d[target_sid]:
                     col_vec = t_Z if exact_match else t_Z[r_pos]
                     z_21[rs:] -= col_vec * float(l_21[rs])
@@ -3807,6 +3834,8 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                                 r_pos = t_rows.searchsorted(query)
                         else:
                             r_pos = row_map[query - r0_t]
+                    if np.any((r_pos < 0) | (r_pos >= t_rows.size)) or not np.array_equal(t_rows[r_pos], query):
+                        return None, None
                 if sn_is_1d[target_sid]:
                     col_vec = t_Z if exact_match else t_Z[r_pos]
                     if use_z22:
@@ -4454,7 +4483,7 @@ def compute_electric_lookahead_conjunctive_residuals(
 
     la_fac = factor if callable(factor) else None
     la_gain = gain
-    if la_fac is None and la_gain is None and int(H.shape[1]) <= 50_000:
+    if la_fac is None and la_gain is None:
         try:
             la_gain, _ = build_normal_equations(H, residual, weights)
         except Exception:
@@ -4758,6 +4787,26 @@ def measurement_leverage_for_bad_data(
                     )
                     if leverage is not None and np.all(np.isfinite(leverage)):
                         return leverage
+        except Exception:
+            pass
+    # 若环境未安装 sksparse 导致 materialize_cholmod_factor 返回 None，但持有可用 MKL PARDISO 因子：
+    # 对中小规模（n_state <= min(dense_state_limit, 1024)）直接经 PARDISO 计算机器精度精确杠杆率，不回退返回 None
+    if (
+        is_cholmod_compatible
+        and getattr(cholmod_factor, "is_mkl_pardiso_factor", False)
+        and n_state <= min(int(dense_state_limit), 1024)
+    ):
+        try:
+            n_m_p = int(H.shape[0])
+            if n_m_p <= n_state:
+                lev_p = exact_leverage_for_candidate_rows(H, np.arange(n_m_p, dtype=np.intp), cholmod_factor)
+                if lev_p is not None and np.all(np.isfinite(lev_p)):
+                    return lev_p
+            gain_inv_p = np.asarray(cholmod_factor(np.eye(n_state, dtype=np.float64)), dtype=np.float64)
+            if gain_inv_p.shape == (n_state, n_state) and np.all(np.isfinite(gain_inv_p)):
+                lev_p = measurement_leverage(H, gain_inv_p)
+                if np.all(np.isfinite(lev_p)):
+                    return lev_p
         except Exception:
             pass
     # 无 CHOLMOD 的中大规模稀疏矩阵（n_state > 1024 或超出 dense_state_limit）：走 O(nnz) 混合精确杠杆率引擎
@@ -9532,12 +9581,59 @@ def observability_rank_details(
                 if len(cand_parts) == 1
                 else (np.concatenate(cand_parts) if cand_parts else np.empty(0, dtype=np.int64))
             )
-            if weak_arr.size < 10 and state_count > dense_svd_limit:
-                extra_top = np.argsort(diag_values)[: min(10 + int(weak_arr.size), diag_values.size)]
-                extra_new = extra_top[~seen_mask[extra_top]][: max(0, 10 - int(weak_arr.size))]
-                if extra_new.size > 0:
-                    weak_arr = np.concatenate((weak_arr, extra_new.astype(np.int64, copy=False)))
-            weak_states = list(zip(weak_arr.tolist(), diag_values[weak_arr].tolist())) if weak_arr.size > 0 else []
+            weak_states = []
+            # 当无结构零列且二分图满匹配（纯数值线性相关缺秩）时，避免对 Ruiz/列均衡后全为 1.0 的对角元做噪声排序：
+            # 在单位对角均衡相关阵 (G_eq + 1e-13 * I) 上执行确定性位移反迭代，精确提取右零空间主分量（与稠密 SVD 口径一致）。
+            if (
+                weak_arr.size == 0
+                and state_count > dense_svd_limit
+                and is_sparse_matrix(gram)
+                and not has_abs_zero_diag
+            ):
+                try:
+                    gram_eq_ns = _equilibrated_full_gram()
+                    if gram_eq_ns is not None:
+                        _ns_shift = 1.0e-13
+                        _A_ns = (gram_eq_ns + SP_DIAGS(np.full(state_count, _ns_shift, dtype=np.float64), format="csc")).tocsc()
+                        _solve_ns = None
+                        if CHOLMOD_CHOLESKY is not None:
+                            try:
+                                _fac_ns = CHOLMOD_CHOLESKY(_A_ns)
+                                _solve_ns = _fac_ns
+                            except Exception:
+                                _solve_ns = None
+                        if _solve_ns is None:
+                            _lu_ns = SP_SPLU(_A_ns)
+                            _solve_ns = _lu_ns.solve
+                        _rng_ns = np.random.default_rng(0)
+                        _u_ns = _rng_ns.standard_normal(state_count)
+                        _u_norm = float(np.linalg.norm(_u_ns))
+                        if _u_norm > 0.0:
+                            _u_ns /= _u_norm
+                        for _ in range(5):
+                            _u_ns = np.asarray(_solve_ns(_u_ns), dtype=np.float64).ravel()
+                            _u_norm = float(np.linalg.norm(_u_ns))
+                            if not np.isfinite(_u_norm) or _u_norm <= 0.0:
+                                _u_ns = None
+                                break
+                            _u_ns /= _u_norm
+                        if _u_ns is not None and np.all(np.isfinite(_u_ns)):
+                            _ray_ns = float(np.dot(_u_ns, gram_eq_ns @ _u_ns))
+                            _max_u = float(np.max(np.abs(_u_ns)))
+                            if np.isfinite(_ray_ns) and _ray_ns <= 1.0e-6 and _max_u > 0.0:
+                                _supp_ns = np.flatnonzero(np.abs(_u_ns) >= 0.1 * _max_u)
+                                if _supp_ns.size > 0:
+                                    _ord_ns = _supp_ns[np.argsort(-np.abs(_u_ns[_supp_ns]))][:10]
+                                    weak_states = [(int(idx), float(abs(_u_ns[idx]))) for idx in _ord_ns.tolist()]
+                except Exception:
+                    weak_states = []
+            if not weak_states:
+                if weak_arr.size < 10 and state_count > dense_svd_limit:
+                    extra_top = np.argsort(diag_values)[: min(10 + int(weak_arr.size), diag_values.size)]
+                    extra_new = extra_top[~seen_mask[extra_top]][: max(0, 10 - int(weak_arr.size))]
+                    if extra_new.size > 0:
+                        weak_arr = np.concatenate((weak_arr, extra_new.astype(np.int64, copy=False)))
+                weak_states = list(zip(weak_arr.tolist(), diag_values[weak_arr].tolist())) if weak_arr.size > 0 else []
             deficiency = max(1, int(zero_cols.size), int(unmatched_cols.size), min_deficiency)
         else:
             deficiency = state_count
@@ -9547,6 +9643,8 @@ def observability_rank_details(
     # 稠密 SVD 分支同样遵循矩阵秩的列缩放不变性定理：
     # 对跨量级多物理量纲小网（如气/蒸汽/热网 n <= 256，压势列与流量列相差 8~16 个量级），
     # 先对非零列执行 L2 列均衡 H_eq = H * D_c 再做 SVD，消除小网假缺秩冤杀（同时严格保留全零列缺秩判定）。
+    # 欠定系统 (m < n) 必须 full_matrices=True，使 vh 完整包含全部 n - m 维右零空间基向量
+    need_full_vh_svd = bool(H_for_svd.ndim == 2 and H_for_svd.shape[0] < H_for_svd.shape[1])
     if H_for_svd.ndim == 2 and H_for_svd.shape[1] == state_count and H_for_svd.size > 0:
         col_norms_svd = np.linalg.norm(H_for_svd, axis=0)
         nz_svd = np.isfinite(col_norms_svd) & (col_norms_svd > 1.0e-15)
@@ -9554,11 +9652,11 @@ def observability_rank_details(
             H_svd_eq = H_for_svd.copy()
             H_svd_eq[:, nz_svd] /= col_norms_svd[nz_svd][None, :]
             H_svd_eq[:, ~nz_svd] = 0.0
-            _, singular_values, vh = np.linalg.svd(H_svd_eq, full_matrices=False)
+            _, singular_values, vh = np.linalg.svd(H_svd_eq, full_matrices=need_full_vh_svd)
         else:
-            _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=False)
+            _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=need_full_vh_svd)
     else:
-        _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=False)
+        _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=need_full_vh_svd)
     rank, _ = _rank_from_singular_values(singular_values, H.shape)
     deficiency = state_count - rank
     if deficiency > 0 and vh.size:
@@ -9650,6 +9748,107 @@ def unanchored_voltage_island_state_indices(
     first_idx = np.searchsorted(sorted_labels, bad_comps)
     rep_local = order[first_idx]
     return [int(v_cols[i]) for i in rep_local.tolist()]
+
+
+def unanchored_potential_island_state_indices(
+    H,
+    n_potential: int,
+    *,
+    base_passive_flow: Optional[int] = None,
+    base_thermal: Optional[int] = None,
+    tol: float = 1.0e-8,
+) -> List[int]:
+    """O(nnz) 检测流体量测图中缺少绝对势能锚定的零行和连通分量，每岛返回 1 个代表势能状态列。
+
+    数学原理：
+    - 若某连通压势分量 C 上所有触及它的有效量测行均满足 |sum_{j in C} H_{ij}| <= tol * sum |H_{ij}|
+      （如仅含压差/流量/流量平衡的闭环三角形或受控隔离岛），则常数平移向量 1_C 恒在零空间 (H * 1_C = 0)，
+      即使二分图最大匹配呈结构满匹配，代数上仍严格缺 1 秩；
+    - 在混合列式中，仅出现于自身 PIPE_LAW 行的自由被动管段流量列（col_nnz == 1）消元后对势能提供零信息，
+      必须先将其对应单条 PIPE_LAW 行从势能约束图中剔除，避免自由桥接管产生假连通。
+    """
+    n_pot = int(n_potential)
+    if n_pot <= 0 or H is None or not is_sparse_matrix(H):
+        return []
+    H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+    m, n_cols = int(H_csr.shape[0]), int(H_csr.shape[1])
+    if m <= 0 or n_cols < n_pot or H_csr.nnz == 0:
+        return []
+
+    skip_rows = np.zeros(m, dtype=bool)
+    if (
+        base_passive_flow is not None
+        and base_thermal is not None
+        and int(base_passive_flow) >= n_pot
+        and int(base_thermal) > int(base_passive_flow)
+        and int(base_thermal) <= n_cols
+    ):
+        bpf = int(base_passive_flow)
+        bth = int(base_thermal)
+        H_csc = H_csr.tocsc()
+        if H_csc.nnz > 0:
+            H_csc.eliminate_zeros()
+        col_nnz = np.diff(H_csc.indptr)
+        free_pf_rel = np.flatnonzero(col_nnz[bpf:bth] == 1)
+        if free_pf_rel.size > 0:
+            free_pf_cols = bpf + free_pf_rel
+            free_rows = H_csc.indices[H_csc.indptr[free_pf_cols]]
+            skip_rows[free_rows] = True
+
+    row_nnz = np.diff(H_csr.indptr).astype(np.int64, copy=False)
+    entry_rows = np.repeat(np.arange(m, dtype=np.int64), row_nnz)
+    nz_mask = (
+        (H_csr.indices < n_pot)
+        & (np.abs(H_csr.data) > 0.0)
+        & (~skip_rows[entry_rows])
+    )
+    if not np.any(nz_mask):
+        return []
+
+    p_rows = entry_rows[nz_mask]
+    p_cols = H_csr.indices[nz_mask].astype(np.int64, copy=False)
+    p_vals = np.asarray(H_csr.data[nz_mask], dtype=np.float64)
+
+    # 判定打破势能平移不变性的绝对势能锚定行（PRESSURE / 非单位变比 / 单列势能约束等）
+    row_sum = np.bincount(p_rows, weights=p_vals, minlength=m)
+    row_abs = np.bincount(p_rows, weights=np.abs(p_vals), minlength=m)
+    anchor_row = (row_abs > 0.0) & (np.abs(row_sum) > float(tol) * row_abs)
+
+    # 星形边构造势能约束连通图
+    nnz_by_row = np.bincount(p_rows, minlength=m)
+    starts = np.empty(m + 1, dtype=np.int64)
+    starts[0] = 0
+    np.cumsum(nnz_by_row, out=starts[1:])
+    pos = np.arange(p_cols.size, dtype=np.int64)
+    first_pos = starts[p_rows]
+    nonfirst = pos > first_pos
+    if np.any(nonfirst):
+        edge_u = p_cols[first_pos[nonfirst]]
+        edge_v = p_cols[nonfirst]
+        adj = SP_CSR_MATRIX(
+            (np.ones(edge_u.size, dtype=np.int8), (edge_u, edge_v)),
+            shape=(n_pot, n_pot),
+        )
+        n_comp, labels = SP_CONNECTED_COMPONENTS(adj, directed=False, return_labels=True)
+    else:
+        n_comp = n_pot
+        labels = np.arange(n_pot, dtype=np.int64)
+
+    touched_comp = np.zeros(n_comp, dtype=bool)
+    touched_comp[labels[p_cols]] = True
+    anchored_comp = np.zeros(n_comp, dtype=bool)
+    anch_entries = anchor_row[p_rows]
+    if np.any(anch_entries):
+        anchored_comp[labels[p_cols[anch_entries]]] = True
+
+    bad_comps = np.flatnonzero(touched_comp & (~anchored_comp))
+    if bad_comps.size == 0:
+        return []
+    order = np.argsort(labels, kind="mergesort")
+    sorted_labels = labels[order]
+    first_idx = np.searchsorted(sorted_labels, bad_comps)
+    rep_cols = order[first_idx]
+    return [int(c) for c in rep_cols.tolist()]
 
 
 def unanchored_angle_state_indices(
@@ -10014,7 +10213,6 @@ class NormalEquationSolver:
         """求解正规方程，支持可选 Marquardt 对角阻尼与异构权重列均衡。"""
         self._last_factor_scaled = False
         self._last_factor_damped = float(damping) > 0.0
-        self._last_scaled_fallback_factor = None
         self._last_unscaled_diag = None
         self._last_superlu_factor = None
         self._active_backend = None
@@ -12166,6 +12364,13 @@ class AndersonAccelerator:
             self.reset()
             return None
         d_cur = float(damping)
+        if not np.isfinite(d_cur):
+            self.reset()
+            return None
+        if (self._last_x is not None and self._last_x.size != x_prev.size) or (
+            self._dx_hist and self._dx_hist[-1].size != x_prev.size
+        ):
+            self.reset()
         if self._last_damping is not None and abs(d_cur - self._last_damping) > max(5e-5, 0.25 * max(d_cur, self._last_damping)):
             # 阻尼发生显著量级变化时不动点映射已改变，重置切空间窗口
             self.reset()

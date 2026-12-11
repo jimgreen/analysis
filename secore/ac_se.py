@@ -879,6 +879,33 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and defer_prepare_finalize is None
         ):
             return self
+        if self._prepared:
+            # 已 prepare 实例在显式覆盖参数时原子重建干净状态，彻底隔离旧拓扑行号计划与求解因子缓存
+            replacement = type(self)(
+                e_file=self.e_file,
+                meas_file=self.meas_file,
+                parameters=self.params,
+                profile=self.profile_enabled,
+                network=network if network is not None else self._prepare_network,
+                measurements=measurements if measurements is not None else self._prepare_measurements,
+                prepare_active_measurements=(
+                    self._prepare_active_measurements
+                    if prepare_active_measurements is None
+                    else bool(prepare_active_measurements)
+                ),
+                defer_prepare_finalize=(
+                    self._prepare_defer_finalize
+                    if defer_prepare_finalize is None
+                    else bool(defer_prepare_finalize)
+                ),
+                auto_prepare=False,
+                matrix_dump_dir=self.matrix_dump_dir,
+                power_flow_linear_solver=self.power_flow_linear_solver,
+            )
+            replacement.prepare()
+            self.__dict__.clear()
+            self.__dict__.update(replacement.__dict__)
+            return self
         if network is None:
             network = self._prepare_network
         else:
@@ -1239,10 +1266,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
         measurements_already_normalized: bool = False,
     ) -> "ACStateEstimator":
         if measurements_already_normalized:
-            table = _measurement_table_from_measurements(self.measurements)
-            self._invalidate_ac_angle_measurements_in_table(table)
-            self.measurement_table = table
+            if hasattr(self.measurements, "normalized"):
+                self.measurements.normalized = True
+            _ac_tbl_n = getattr(self.measurements, "table", None)
+            if _ac_tbl_n is not None:
+                setattr(_ac_tbl_n, "normalized", True)
             self._record_profile_time("init.measurement_device_indexes", 0.0)
+            stage_start = time.perf_counter()
+            self._convert_measurements_to_pu()
+            self._record_profile_time("init.convert_measurements_to_pu", time.perf_counter() - stage_start)
+            table = getattr(self, "measurement_table", None)
+            if table is not None:
+                self._invalidate_ac_angle_measurements_in_table(table)
         else:
             self._record_profile_time("init.measurement_device_indexes", 0.0)
             stage_start = time.perf_counter()
@@ -3507,9 +3542,37 @@ class ACStateEstimator(BaseElectricStateEstimator):
         """Normalize file measurement values to the internal state-estimation units."""
         table = _measurement_table_from_measurements(self.measurements)
         if getattr(self.measurements, "normalized", False):
+            from secore.meas_prefilter import (
+                build_ac_device_limits_lookup,
+                prefilter_electric_measurements,
+            )
+
+            ac_device_limits = build_ac_device_limits_lookup(
+                self._ac_ppc_dict(),
+                getattr(self, "_ac_measurement_plan_rows_by_type_code", None),
+            )
+            _pf_inv, pf_reasons = prefilter_electric_measurements(
+                table,
+                self.params,
+                raw_values=table.value,
+                dead_power_scale=float(self.p_base),
+                dead_current_unit_factor=(
+                    float(self.i_scale) * float(self.u_scale) * float(self.p_base_kW)
+                    / (1000.0 * max(float(self.p_base), 1e-12))
+                ),
+                side="ac",
+                device_limits_lookup=ac_device_limits,
+                values_already_pu=True,
+            )
+            self._prefilter_reasons = pf_reasons
             self.measurement_table = table
+            if isinstance(getattr(self, "meas_ppc", None), dict):
+                self.meas_ppc["normalized"] = True
+                if "valid_array" in self.meas_ppc and np.asarray(self.meas_ppc["valid_array"]).size == table.valid.size:
+                    self.meas_ppc["valid_array"][:] = table.valid
+                if "status_array" in self.meas_ppc and np.asarray(self.meas_ppc["status_array"]).size == table.valid.size:
+                    self.meas_ppc["status_array"][:] = measurement_table_status_code(table)
             self._refresh_measurement_summary_cache()
-            self.meas_ppc["normalized"] = True
             return
         if self._normalize_measurements_to_pu_from_meas_ppc(table, self.meas_ppc):
             return
@@ -10363,6 +10426,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 else:
                     for src_r, dst_r in dup_bal_pairs:
                         H_out[dst_r, :] = H_out[src_r, :]
+            if self.n_voltage > 0:
+                raw_v_st = np.asarray(x[self.n_angle : self.n_angle + self.n_voltage], dtype=np.float64)
+                if np.any(raw_v_st < float(self.voltage_floor)):
+                    clamped_cols = self.n_angle + np.flatnonzero(raw_v_st < float(self.voltage_floor))
+                    if sparse:
+                        if H_out.nnz:
+                            H_out = H_out.copy()
+                            H_out.data[np.isin(H_out.indices, clamped_cols)] = 0.0
+                    else:
+                        H_out[:, clamped_cols] = 0.0
             return H_out
 
         if active_vectorized:
@@ -13920,10 +13993,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 )
                 _need_dc_esc = (
                     (_legacy_hi_obj and (_low_v_flag or _big_a_flag or _hi_res_flag))
-                    or (
-                        self.n_nodes >= 100
-                        and (_low_v_flag or _big_a_flag or _cluster_burst_flag)
-                    )
+                    or _low_v_flag
+                    or _big_a_flag
+                    or _cluster_burst_flag
                 )
                 if _need_dc_esc:
                     try:
@@ -16583,11 +16655,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         stacklevel=2,
                     )
                     final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
+                    cached_bad_early_ac = (
+                        remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)
+                        if full_normalized_valid
+                        else []
+                    )
                     self._last_bad_data_cache = (
                         (
                             obj_id_key(final_res),
                             float(base_threshold),
-                            list(bad_items),
+                            cached_bad_early_ac,
                             final_norm,
                             make_weakref_or_none(final_res),
                         )
@@ -16951,9 +17028,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
             rollback_fn=_rollback_ac_ra,
             objective_scale=0.5,
             row_thresholds=cur_row_thr,
+            eval_z_est_fn=lambda xv: self.evaluate(xv, base_plan_tables),
         )
         if ra_ac_ok:
-            cur_factor = _extract_ac_factor(result)
+            if bool(getattr(result, "_factor_deferred", False)):
+                cur_factor = None
+                self._last_estimate_cholmod_factor = None
+                self._last_estimate_linear_factor = None
+                self._last_factor_snapshot = None
+            else:
+                cur_factor = _extract_ac_factor(result)
             need_slice_finalize = True
             # 严禁以加权残差下界 sqrt(w)*|r| 冒充精确归一化残差（高杠杆测点放大 1/sqrt(1-h_ii)），统一交终轮精确认证
             full_normalized_valid = False

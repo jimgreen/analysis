@@ -830,8 +830,51 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
                     elif abs(p0[1] - p1[1]) < 1e-9:
                         route = [p0, (p0[0], p0[1] + offset), (p1[0], p1[1] + offset), p1]
                 else:
-                    # 偏移中间正交折线段
-                    route = [route[0]] + [(px + offset, py + offset) for px, py in route[1:-1]] + [route[-1]]
+                    # 严格保持多段正交折线横平竖直：U 形 4 点直接平移中段，一般多段补齐首尾正交过渡引线，杜绝斜线
+                    if (
+                        len(route) == 4
+                        and abs(route[0][0] - route[1][0]) < 1e-9
+                        and abs(route[1][1] - route[2][1]) < 1e-9
+                        and abs(route[2][0] - route[3][0]) < 1e-9
+                    ):
+                        route = [
+                            route[0],
+                            (route[1][0], route[1][1] + offset),
+                            (route[2][0], route[2][1] + offset),
+                            route[3],
+                        ]
+                    elif (
+                        len(route) == 4
+                        and abs(route[0][1] - route[1][1]) < 1e-9
+                        and abs(route[1][0] - route[2][0]) < 1e-9
+                        and abs(route[2][1] - route[3][1]) < 1e-9
+                    ):
+                        route = [
+                            route[0],
+                            (route[1][0] + offset, route[1][1]),
+                            (route[2][0] + offset, route[2][1]),
+                            route[3],
+                        ]
+                    else:
+                        shifted_mid = [(px + offset, py + offset) for px, py in route[1:-1]]
+                        ortho = [route[0]]
+                        first_vert = abs(route[0][0] - route[1][0]) < 1e-9
+                        if first_vert:
+                            ortho.append((shifted_mid[0][0], route[0][1]))
+                        else:
+                            ortho.append((route[0][0], shifted_mid[0][1]))
+                        ortho.extend(shifted_mid)
+                        last_vert = abs(route[-2][0] - route[-1][0]) < 1e-9
+                        if last_vert:
+                            ortho.append((shifted_mid[-1][0], route[-1][1]))
+                        else:
+                            ortho.append((route[-1][0], shifted_mid[-1][1]))
+                        ortho.append(route[-1])
+                        dedup_route = [ortho[0]]
+                        for pt in ortho[1:]:
+                            if abs(pt[0] - dedup_route[-1][0]) > 1e-9 or abs(pt[1] - dedup_route[-1][1]) > 1e-9:
+                                dedup_route.append(pt)
+                        route = dedup_route
         routes[idx] = route
         if len(route) > 2:
             channel_index += 1

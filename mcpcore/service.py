@@ -414,13 +414,17 @@ def list_project_data_files(
     max_files: int = 200,
 ) -> Dict[str, Any]:
     """扫描项目 data 目录或指定目录下可用的 E-file 模型、量测、参数与限值文件。"""
+    import os
+
     base_dir = _validate_mcp_path(directory, label="扫描目录") if directory else DATA_DIR
     limit = _clamp_max_rows(max_files, default=200, upper=2000)
-    ext_set = (
+    raw_ext_set = (
         {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
         if extensions
         else {".e", ".meas", ".para", ".calmt", ".m", ".svg"}
     )
+    # 严禁通过 extensions 参数枚举源码、二进制或凭据等受禁后缀
+    ext_set = raw_ext_set - _MCP_FORBIDDEN_READ_SUFFIXES
     if not base_dir.exists() or not base_dir.is_dir():
         return _clean_json(
             {
@@ -434,7 +438,35 @@ def list_project_data_files(
     matched: List[Dict[str, Any]] = []
     total = 0
     resolved_base = base_dir.resolve()
-    for path in sorted(base_dir.rglob("*")):
+    proj_root = PROJECT_ROOT.resolve()
+    discovered: List[Path] = []
+    for root_str, dir_names, file_names in os.walk(resolved_base):
+        root_path = Path(root_str)
+        # 实时剪枝跳过受保护源码目录及 .git / __pycache__，禁止遍历仓库源码
+        pruned_dirs: List[str] = []
+        for dname in sorted(dir_names):
+            dlow = dname.lower()
+            if dlow in {".git", "__pycache__", ".venv", "venv"}:
+                continue
+            cand_dir = root_path / dname
+            try:
+                if cand_dir.is_symlink():
+                    target_dir = cand_dir.resolve(strict=True)
+                    if not target_dir.is_relative_to(resolved_base):
+                        continue
+                rel_d = cand_dir.resolve(strict=False).relative_to(proj_root)
+                if rel_d.parts and rel_d.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
+                    continue
+            except ValueError:
+                pass
+            except OSError:
+                continue
+            pruned_dirs.append(dname)
+        dir_names[:] = pruned_dirs
+        for fname in sorted(file_names):
+            discovered.append(root_path / fname)
+
+    for path in sorted(discovered):
         try:
             if path.is_symlink():
                 target = path.resolve(strict=True)
@@ -442,7 +474,8 @@ def list_project_data_files(
                     continue
             if not path.is_file():
                 continue
-            if path.suffix.lower() not in ext_set:
+            suf = path.suffix.lower()
+            if suf in _MCP_FORBIDDEN_READ_SUFFIXES or suf not in ext_set:
                 continue
             size_bytes = path.stat().st_size
         except OSError:

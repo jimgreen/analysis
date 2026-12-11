@@ -2617,7 +2617,10 @@ def test_native_kernels_equivalence_and_env_fallback(monkeypatch):
 
     if not is_native_kernels_available():
         pytest.skip("当前环境未编译 secore._native 扩展")
-    from sksparse.cholmod import analyze_AAt
+    try:
+        from sksparse.cholmod import analyze_AAt
+    except ImportError:
+        pytest.skip("当前环境未安装 sksparse.cholmod")
 
     rng = np.random.default_rng(20261124)
     n = 180
@@ -4072,8 +4075,9 @@ def test_fluid_table_backed_runtime_and_pardiso_cholmod_symbolic_reuse(tmp_path)
     assert res_tbl.converged and res_obj.converged
     assert np.allclose(res_tbl.x, res_obj.x, rtol=1e-11, atol=1e-11)
 
-    # 3. 若 MKL PARDISO 可用，验证同稀疏模式下多次数值复分解复用 _cholmod_symbolic_factor
-    if is_mkl_pardiso_available():
+    # 3. 若 MKL PARDISO 与 CHOLMOD 均可用，验证同稀疏模式下多次数值复分解复用 _cholmod_symbolic_factor
+    from secore.mkl_pardiso import CHOLMOD_ANALYZE as _MP_CHOLMOD_ANALYZE
+    if is_mkl_pardiso_available() and _MP_CHOLMOD_ANALYZE is not None:
         rng = np.random.default_rng(20261125)
         n_s = 120
         rows, cols, vals = [], [], []
@@ -4099,7 +4103,8 @@ def test_fluid_table_backed_runtime_and_pardiso_cholmod_symbolic_reuse(tmp_path)
             assert pfac._cholmod_materialized is None
             assert pfac._cholmod_symbolic_factor is sym_ref
             f2 = pfac.materialize_cholmod_factor(ordering_method="amd")
-            assert f2 is sym_ref
+            assert f2 is not None
+            assert pfac._cholmod_symbolic_factor is sym_ref
             rhs = rng.normal(size=n_s)
             assert np.allclose(f2(rhs), pfac.solve(rhs), rtol=1e-11, atol=1e-11)
         finally:

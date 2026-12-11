@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.sparse import coo_matrix
+from copy import deepcopy
+from scipy.sparse import coo_matrix, diags
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.csgraph import maximum_bipartite_matching as sp_maximum_bipartite_matching
 
@@ -831,6 +832,33 @@ class DCStateEstimator(BaseElectricStateEstimator):
             and defer_prepare_finalize is None
         ):
             return self
+        if self._prepared:
+            # 已 prepare 实例在显式覆盖参数时原子重建干净状态，彻底隔离旧拓扑与求解因子缓存
+            replacement = type(self)(
+                e_file=self.e_file,
+                meas_file=self.meas_file,
+                parameters=self.params,
+                profile=self.profile_enabled,
+                network=network if network is not None else self._prepare_network,
+                measurements=measurements if measurements is not None else self._prepare_measurements,
+                prepare_active_measurements=(
+                    self._prepare_active_measurements
+                    if prepare_active_measurements is None
+                    else bool(prepare_active_measurements)
+                ),
+                defer_prepare_finalize=(
+                    self._prepare_defer_finalize
+                    if defer_prepare_finalize is None
+                    else bool(defer_prepare_finalize)
+                ),
+                auto_prepare=False,
+                matrix_dump_dir=self.matrix_dump_dir,
+                power_flow_linear_solver=self.power_flow_linear_solver,
+            )
+            replacement.prepare()
+            self.__dict__.clear()
+            self.__dict__.update(replacement.__dict__)
+            return self
         if network is None:
             network = self._prepare_network
         else:
@@ -877,16 +905,21 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 normalized=bool(self.meas_ppc.get("normalized", False)),
             )
         elif isinstance(measurements, MeasurementTable):
-            self.meas_ppc = None
-            self.measurements = self._measurement_sequence_from_table(measurements, normalized=False)
+            from model.meas_array_model import build_meas_ppc_from_table
+
+            table_copy = deepcopy(measurements)
+            is_norm = bool(getattr(measurements, "normalized", False))
+            self.meas_ppc = build_meas_ppc_from_table(table_copy, source=str(self.meas_file), normalized=is_norm)
+            self.measurements = self._measurement_sequence_from_table(table_copy, normalized=is_norm)
         else:
             table = getattr(measurements, "table", None)
             if isinstance(table, MeasurementTable):
-                self.meas_ppc = None
-                self.measurements = self._measurement_sequence_from_table(
-                    table,
-                    normalized=getattr(measurements, "normalized", False),
-                )
+                from model.meas_array_model import build_meas_ppc_from_table
+
+                table_copy = deepcopy(table)
+                is_norm = bool(getattr(measurements, "normalized", getattr(table, "normalized", False)))
+                self.meas_ppc = build_meas_ppc_from_table(table_copy, source=str(self.meas_file), normalized=is_norm)
+                self.measurements = self._measurement_sequence_from_table(table_copy, normalized=is_norm)
             else:
                 raise TypeError(
                     "DC SE measurements must be a meas PPC dict or MeasurementTable; "
@@ -1102,10 +1135,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if _dc_tbl_n is not None:
                 setattr(_dc_tbl_n, "normalized", True)
         self._disable_unavailable_measurements()
-        if not measurements_already_normalized:
-            stage_start = time.perf_counter()
-            self._convert_measurements_to_pu()
-            self._record_profile_time("init.convert_measurements_to_pu", time.perf_counter() - stage_start)
+        stage_start = time.perf_counter()
+        self._convert_measurements_to_pu()
+        self._record_profile_time("init.convert_measurements_to_pu", time.perf_counter() - stage_start)
         self.power_flow_seed_converged = False
         if not self.flat_start:
             seed_start = time.perf_counter()
@@ -3319,10 +3351,44 @@ class DCStateEstimator(BaseElectricStateEstimator):
     def _normalize_measurements_to_pu(self) -> None:
         table = _measurement_table_from_array_view(self.measurements)
         if getattr(self.measurements, "normalized", False):
-            self.measurement_table = table
-            self._refresh_measurement_summary_cache()
+            from secore.meas_prefilter import (
+                build_dc_device_limits_lookup,
+                prefilter_electric_measurements,
+            )
+
+            dc_plan_rows_by_code = {
+                DEVICE_TYPE_DCNode: getattr(self, "_node_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCBranch: getattr(self, "_branch_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCGenerator: getattr(self, "_gen_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCLoad: getattr(self, "_load_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCZeroBranch: getattr(self, "_zero_branch_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCBreak: getattr(self, "_break_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCSwitch: getattr(self, "_switch_rows", np.empty(0, dtype=np.int64)),
+                DEVICE_TYPE_DCDCConverter: getattr(self, "_dcdc_rows", np.empty(0, dtype=np.int64)),
+            }
+            dc_device_limits = build_dc_device_limits_lookup(self._dc_ppc_dict(), dc_plan_rows_by_code)
+            _pf_inv, pf_reasons = prefilter_electric_measurements(
+                table,
+                self.params,
+                raw_values=table.value,
+                dead_power_scale=float(self.p_base),
+                dead_current_unit_factor=(
+                    float(self.i_scale) * float(self.u_scale) * float(self.p_base_kW)
+                    / (1000.0 * max(float(self.p_base), 1e-12))
+                ),
+                side="dc",
+                device_limits_lookup=dc_device_limits,
+                values_already_pu=True,
+            )
+            self._prefilter_reasons = pf_reasons
             if isinstance(getattr(self, "meas_ppc", None), dict):
                 self.meas_ppc["normalized"] = True
+                if "valid_array" in self.meas_ppc and np.asarray(self.meas_ppc["valid_array"]).size == table.valid.size:
+                    self.meas_ppc["valid_array"][:] = table.valid
+                if "status_array" in self.meas_ppc and np.asarray(self.meas_ppc["status_array"]).size == table.valid.size:
+                    self.meas_ppc["status_array"][:] = measurement_table_status_code(table)
+            self.measurement_table = table
+            self._refresh_measurement_summary_cache()
             return
         if isinstance(getattr(self, "meas_ppc", None), dict) and self._normalize_measurements_to_pu_from_meas_ppc(table, self.meas_ppc):
             return
@@ -5520,8 +5586,22 @@ class DCStateEstimator(BaseElectricStateEstimator):
             dcdc_power,
             v_generator_power,
         )
+        def _finalize_dc_H(H_raw):
+            H_out = H_raw.to_csr() if sparse else H_raw
+            if self.n_voltage > 0:
+                raw_v_st = np.asarray(x[: self.n_voltage], dtype=np.float64)
+                if np.any(raw_v_st < float(self.voltage_floor)):
+                    clamped_cols = np.flatnonzero(raw_v_st < float(self.voltage_floor))
+                    if sparse:
+                        if H_out.nnz:
+                            H_out = H_out.copy()
+                            H_out.data[np.isin(H_out.indices, clamped_cols)] = 0.0
+                    else:
+                        H_out[:, clamped_cols] = 0.0
+            return H_out
+
         if active_vectorized:
-            return H.to_csr() if sparse else H
+            return _finalize_dc_H(H)
         if not np.all(vectorized_rows):
             missing = int(vectorized_rows.size - np.count_nonzero(vectorized_rows))
             warnings.warn(
@@ -5529,7 +5609,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 RuntimeWarning,
                 stacklevel=2,
             )
-        return H.to_csr() if sparse else H
+        return _finalize_dc_H(H)
 
     def jacobian_sparse(self, x: np.ndarray, measurements: Optional[object] = None):
         """Assemble analytical DC measurement sensitivities directly as sparse CSR."""
@@ -9386,11 +9466,16 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         stacklevel=2,
                     )
                     final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
+                    cached_bad_early_dc = (
+                        remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)
+                        if full_normalized_valid
+                        else []
+                    )
                     self._last_bad_data_cache = (
                         (
                             obj_id_key(final_res),
                             float(base_threshold),
-                            list(bad_items),
+                            cached_bad_early_dc,
                             final_norm,
                             make_weakref_or_none(final_res),
                         )
@@ -9708,9 +9793,16 @@ class DCStateEstimator(BaseElectricStateEstimator):
             rollback_fn=_rollback_dc_ra,
             objective_scale=0.5,
             row_thresholds=cur_row_thr,
+            eval_z_est_fn=lambda xv: self.evaluate(xv, base_plan_tables),
         )
         if ra_dc_ok:
-            cur_factor = _extract_dc_factor(result)
+            if bool(getattr(result, "_factor_deferred", False)):
+                cur_factor = None
+                self._last_estimate_cholmod_factor = None
+                self._last_estimate_linear_factor = None
+                self._last_factor_snapshot = None
+            else:
+                cur_factor = _extract_dc_factor(result)
             need_slice_finalize = True
             full_normalized_valid = False
         if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):

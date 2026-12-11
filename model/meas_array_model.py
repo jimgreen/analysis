@@ -357,13 +357,15 @@ def attach_device_pos_from_name_arrays(
             if None not in mapped:
                 touched_ids_arr = np.asarray(mapped, dtype=np.intp)
                 if touched_ids_arr.size and int(touched_ids_arr.min()) >= 0 and int(touched_ids_arr.max()) < lookup_size:
-                    shared_lookup[touched_ids_arr] = np.arange(n_q, dtype=np.int64)
+                    # 倒序赋值保证与 searchsorted(side='left') 严格一致的 first-wins 重名策略
+                    shared_lookup[touched_ids_arr[::-1]] = np.arange(n_q - 1, -1, -1, dtype=np.int64)
                 else:
                     valid_m = (touched_ids_arr >= 0) & (touched_ids_arr < lookup_size)
                     touched_ids_arr = touched_ids_arr[valid_m]
                     if touched_ids_arr.size == 0:
                         continue
-                    shared_lookup[touched_ids_arr] = np.flatnonzero(valid_m).astype(np.int64, copy=False)
+                    valid_pos_arr = np.flatnonzero(valid_m).astype(np.int64, copy=False)
+                    shared_lookup[touched_ids_arr[::-1]] = valid_pos_arr[::-1]
             else:
                 touched_ids = []
                 touched_pos = []
@@ -380,7 +382,8 @@ def attach_device_pos_from_name_arrays(
                 if not touched_ids:
                     continue
                 touched_ids_arr = np.asarray(touched_ids, dtype=np.intp)
-                shared_lookup[touched_ids_arr] = np.asarray(touched_pos, dtype=np.int64)
+                touched_pos_arr = np.asarray(touched_pos, dtype=np.int64)
+                shared_lookup[touched_ids_arr[::-1]] = touched_pos_arr[::-1]
 
             target_pos = shared_lookup[query_ids]
             shared_lookup[touched_ids_arr] = -1
@@ -489,7 +492,11 @@ def _build_meas_ppc_from_rows_dict(rows_dict: Dict, source: Path) -> Dict:
         valid_values = np.asarray(
             [
                 (not (allow_missing_trailing_value and len(fields) == value_col))
-                and (fields[valid_col] == "1" or fields[valid_col] == 1 or fields[valid_col] is True)
+                and (
+                    fields[valid_col] is True
+                    or fields[valid_col] == 1
+                    or (isinstance(fields[valid_col], str) and fields[valid_col] in _VALID_MEAS_TOKENS_STR)
+                )
                 for fields in rows
             ],
             dtype=bool,
@@ -1208,7 +1215,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
                         valid_values.append(False)
                         status_values.append(MEAS_STATUS_INVALID)
                     else:
-                        valid = fields[7] == b"1"
+                        valid = fields[7] in _VALID_MEAS_TOKENS_BYTES
                         value_values.append(fields[8])
                         valid_values.append(valid)
                         status_values.append(MEAS_STATUS_NORMAL if valid else MEAS_STATUS_INVALID)
@@ -1287,7 +1294,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
                     value_values.append(np.nan)
                     status = MEAS_STATUS_INVALID
                 else:
-                    valid = fields[valid_pos] == b"1"
+                    valid = fields[valid_pos] in _VALID_MEAS_TOKENS_BYTES
                     value_values.append(fields[value_pos])
                     if has_status and len(fields) > status_pos:
                         status = _normalize_status_bytes(fields[status_pos], valid)
@@ -1485,7 +1492,7 @@ def _build_meas_ppc_from_measurement_file(
                     value_append(np.nan)
                     status = MEAS_STATUS_INVALID
                 else:
-                    valid = fields[valid_col] == "1"
+                    valid = fields[valid_col] in _VALID_MEAS_TOKENS_STR
                     value_append(to_float(fields[value_col]))
                     if status_col >= 0 and len(fields) > status_col:
                         status = _normalize_status_text(fields[status_col], valid)
@@ -1558,6 +1565,121 @@ def build_meas_ppc_from_e_file(
         include_strings=include_strings,
         include_matrix=include_matrix,
     )
+
+
+_VALID_MEAS_TOKENS_BYTES = frozenset({b"1", b"1.0", b"true", b"True", b"TRUE"})
+_VALID_MEAS_TOKENS_STR = frozenset({"1", "1.0", "true", "True", "TRUE"})
+
+
+def build_meas_ppc_from_table(
+    table,
+    *,
+    source: str = "",
+    normalized: bool = False,
+) -> Dict:
+    """由 MeasurementTable 构建独立可变的 meas_ppc_v1 字典，确保内存量测表入口拥有完整的 device_pos/名称索引能力。"""
+    row_count = int(np.asarray(table.idx).size)
+    device_name_raw = getattr(table, "device_name", None)
+    device_name_array = (
+        np.asarray(device_name_raw, dtype=object).copy()
+        if device_name_raw is not None
+        else np.asarray([], dtype=object)
+    )
+    if row_count and int(device_name_array.size) == row_count:
+        device_names, device_name_id = np.unique(device_name_array, return_inverse=True)
+        device_name_id = device_name_id.astype(np.int64, copy=False)
+    elif row_count:
+        dn_id = getattr(table, "device_name_id", None)
+        if dn_id is not None and int(np.asarray(dn_id).size) == row_count:
+            device_name_id = np.asarray(dn_id, dtype=np.int64).copy()
+        else:
+            device_name_id = np.full(row_count, -1, dtype=np.int64)
+        device_names = np.asarray([], dtype=object)
+    else:
+        device_names = np.asarray([], dtype=object)
+        device_name_id = np.asarray([], dtype=np.int64)
+
+    device_type_code = np.asarray(table.device_type_code, dtype=np.int16).copy()
+    meas_type_code_raw = getattr(table, "meas_type_code", None)
+    if meas_type_code_raw is not None and int(np.asarray(meas_type_code_raw).size) == row_count:
+        meas_type_code = np.asarray(meas_type_code_raw, dtype=np.int16).copy()
+    else:
+        meas_type_code = np.zeros(row_count, dtype=np.int16)
+        mt_obj = getattr(table, "meas_type", None)
+        if mt_obj is not None and int(np.asarray(mt_obj).size) == row_count:
+            for r_i, mt_val in enumerate(mt_obj):
+                code_v = MEAS_TYPE_CODES.get(str(mt_val).strip().upper(), 0)
+                meas_type_code[r_i] = int(code_v)
+        table.meas_type_code = meas_type_code
+
+    valid_arr = np.asarray(table.valid, dtype=bool).copy()
+    status_raw = getattr(table, "status_code", None)
+    if status_raw is not None and int(np.asarray(status_raw).size) == row_count:
+        status_arr = np.asarray(status_raw, dtype=np.int16).copy()
+    else:
+        status_arr = np.where(valid_arr, MEAS_STATUS_NORMAL, MEAS_STATUS_INVALID).astype(np.int16, copy=False)
+        table.status_code = status_arr
+
+    angle_raw = getattr(table, "angle_mask", None)
+    if angle_raw is not None and int(np.asarray(angle_raw).size) == row_count:
+        angle_arr = np.asarray(angle_raw, dtype=bool).copy()
+    else:
+        angle_arr = np.zeros(row_count, dtype=bool)
+        table.angle_mask = angle_arr
+
+    idx_arr = np.asarray(table.idx, dtype=np.int64).copy()
+    weight_arr = np.asarray(table.weight, dtype=np.float64).copy()
+    value_arr = np.asarray(table.value, dtype=np.float64).copy()
+    meas = np.zeros((row_count, len(MEAS_COLS)), dtype=np.float64)
+    if row_count:
+        meas[:, MEAS_COLS["idx"]] = idx_arr.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["device_type_code"]] = device_type_code.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["device_name_id"]] = device_name_id.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["meas_type_code"]] = meas_type_code.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["weight"]] = weight_arr
+        meas[:, MEAS_COLS["valid"]] = valid_arr.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["value"]] = value_arr
+        meas[:, MEAS_COLS["status"]] = status_arr.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["angle_mask"]] = angle_arr.astype(np.float64, copy=False)
+        meas[:, MEAS_COLS["source_row"]] = np.arange(row_count, dtype=np.float64)
+
+    rows_by_code: Dict[int, np.ndarray] = {}
+    if row_count:
+        uniq_codes = np.unique(device_type_code)
+        for code_v in uniq_codes:
+            rows_by_code[int(code_v)] = np.flatnonzero(device_type_code == code_v).astype(np.int64, copy=False)
+
+    name_id_by_name = {str(nm): int(i) for i, nm in enumerate(device_names.tolist())}
+    table.device_name_id = device_name_id
+    out = {
+        "format": "meas_ppc_v1",
+        "source": str(source or ""),
+        "meas": meas,
+        "meas_cols": MEAS_COLS,
+        "meas_type_codes": MEAS_TYPE_CODES,
+        "idx_array": idx_arr,
+        "weight_array": weight_arr,
+        "valid_array": valid_arr,
+        "value_array": value_arr,
+        "status_array": status_arr,
+        "device_type_code_array": device_type_code,
+        "device_name_id_array": device_name_id,
+        "meas_type_code_array": meas_type_code,
+        "angle_mask_array": angle_arr,
+        "name": np.asarray(table.name, dtype=object).copy(),
+        "device_type": np.asarray(table.device_type, dtype=object).copy(),
+        "device_name": device_name_array,
+        "device_names": np.asarray(device_names, dtype=object),
+        "device_name_id_by_name": name_id_by_name,
+        "meas_type": np.asarray(table.meas_type, dtype=object).copy(),
+        "rows_by_device_type_code": rows_by_code,
+        "normalized": bool(normalized),
+        "_mutable_runtime_arrays": True,
+    }
+    dp_raw = getattr(table, "device_pos", None)
+    if dp_raw is not None and int(np.asarray(dp_raw).size) == row_count:
+        out["device_pos"] = np.asarray(dp_raw, dtype=np.int64).copy()
+    return out
 
 
 def copy_meas_ppc(ppc: Dict) -> Dict:

@@ -2151,6 +2151,28 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         """Delegate AC/DC normalization and normalize only converter rows locally."""
         self._invalidate_measurement_activity_summary()
         if getattr(self, "_measurements_normalized", False):
+            # 已标幺化量测同样必须执行幂等预过滤（仅跳过物理->标幺除法），拦截 NaN/极端越界/异常状态码
+            sources_n = self._initial_measurement_sources_by_side()
+            if self._ac_sub_estimator is not None and sources_n.get("ac") is not None:
+                if hasattr(sources_n["ac"], "normalized"):
+                    sources_n["ac"].normalized = True
+                self._call_sub_with_measurements(
+                    self._ac_sub_estimator,
+                    sources_n["ac"],
+                    "_convert_measurements_to_pu",
+                    refresh_summary=False,
+                )
+            if self._dc_sub_estimator is not None and sources_n.get("dc") is not None:
+                if hasattr(sources_n["dc"], "normalized"):
+                    sources_n["dc"].normalized = True
+                self._call_sub_with_measurements(
+                    self._dc_sub_estimator,
+                    sources_n["dc"],
+                    "_convert_measurements_to_pu",
+                    refresh_summary=False,
+                )
+            if sources_n.get("hybrid") is not None:
+                self._convert_hybrid_measurements_to_pu(sources_n["hybrid"], already_normalized=True)
             return
         sources = self._initial_measurement_sources_by_side()
         converted_by_sub = getattr(self, "_sub_measurements_converted_by_side", {})
@@ -2481,20 +2503,27 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         table.device_pos = device_pos
         return device_pos
 
-    def _convert_hybrid_measurements_to_pu(self, measurements: Sequence[Measurement]) -> None:
+    def _convert_hybrid_measurements_to_pu(
+        self,
+        measurements: Sequence[Measurement],
+        *,
+        already_normalized: bool = False,
+    ) -> None:
         table = getattr(measurements, "table", None)
         has_table = table is not None and len(table.idx) == len(measurements)
         if not has_table:
             self._warn_missing_device_pos("convert_hybrid_measurements_no_table", DEVICE_TYPE_DCACConverter)
             return
 
+        is_already_pu = bool(already_normalized or getattr(measurements, "normalized", False))
+        raw_values_before_scale = np.asarray(table.value, dtype=np.float64).copy()
         status = measurement_table_status_code(table)
         active = (
             np.asarray(table.valid, dtype=bool)
             & (np.asarray(table.weight, dtype=np.float64) > 0.0)
             & (status == MEAS_STATUS_NORMAL)
         )
-        if np.any(active):
+        if (not is_already_pu) and np.any(active):
             scale = np.ones(table.value.size, dtype=np.float64)
             code = np.asarray(table.device_type_code, dtype=np.int16)
             meas_code = np.asarray(getattr(table, "meas_type_code", np.asarray([], dtype=np.int16)), dtype=np.int16)
@@ -2552,13 +2581,33 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             dc_ppc,
             getattr(self, "dcac_converters", ()),
         )
+        ac_i_fac = 1.0e-3
+        dc_i_fac = 1.0e-3
+        ac_sub = getattr(self, "_ac_sub_estimator", None)
+        if ac_sub is not None:
+            ac_i_fac = (
+                float(getattr(ac_sub, "i_scale", 1.0))
+                * float(getattr(ac_sub, "u_scale", 1.0))
+                * float(getattr(ac_sub, "p_base_kW", 1000.0))
+                / (1000.0 * max(float(getattr(ac_sub, "p_base", 1.0)), 1e-12))
+            )
+        dc_sub = getattr(self, "_dc_sub_estimator", None)
+        if dc_sub is not None:
+            dc_i_fac = (
+                float(getattr(dc_sub, "i_scale", 1.0))
+                * float(getattr(dc_sub, "u_scale", 1.0))
+                * float(getattr(dc_sub, "p_base_kW", 1000.0))
+                / (1000.0 * max(float(getattr(dc_sub, "p_base", 1.0)), 1e-12))
+            )
         prefilter_electric_measurements(
             table,
             self.params,
-            raw_values=table.value,
+            raw_values=raw_values_before_scale,
             dead_power_scale=float(self._power_file_base()),
+            dead_current_unit_factor=(ac_i_fac, dc_i_fac),
             side="hybrid",
             device_limits_lookup=dcac_device_limits,
+            values_already_pu=is_already_pu,
         )
         object_count = list.__len__(measurements) if isinstance(measurements, list) else 0
         if object_count == table.value.size and object_count > 0:
@@ -10170,35 +10219,57 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else:
                 max_upper_h = 0.0
                 max_lower_h = 0.0
-            if max_upper_h <= float(eff_threshold) and max_lower_h <= float(eff_threshold):
+            # 若弱伪量测（w <= 1）存在显著残差，说明相邻高杠杆真实测点可能发生粗差成对掩蔽，禁止早退以进入解封检测
+            weak_pseudo_active_h = is_pseudo & (weights > 0.0) & (weights <= 1.0)
+            has_large_pseudo_res_h = (
+                bool(np.any(np.abs(result.residual[weak_pseudo_active_h]) > 0.05))
+                if np.any(weak_pseudo_active_h)
+                else False
+            )
+            if (not has_large_pseudo_res_h) and max_upper_h <= float(eff_threshold) and max_lower_h <= float(eff_threshold):
                 self._record_profile_time("bad_data.fast_residual_bound", 0.0)
                 if profile_start is not None:
                     self._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
                 self._last_leverage_cache = None
                 self._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), None)
-                return [], np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0))
+                return [], np.where(is_pseudo, 0.0, np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0)))
         cached_factor_entry = getattr(self, "_last_estimate_cholmod_factor", None)
         _snap_h = getattr(self, "_last_factor_snapshot", None)
+
+        def _valid_hyb_exact_factor(fac) -> bool:
+            if fac is None or getattr(fac, "is_woodbury_solver", False):
+                return False
+            if bool(getattr(fac, "_closed", False)):
+                return False
+            if not bool(getattr(fac, "_factorized", True)):
+                return False
+            return True
+
         _factor_entry_hit = False
         if (
             cached_factor_entry is not None
+            and _snap_h is not None
             and result.H is not None
             and not bool(getattr(result, "_factor_deferred", False))
-            and not getattr(cached_factor_entry[1], "is_woodbury_solver", False)
+            and _valid_hyb_exact_factor(cached_factor_entry[1])
+            and _snap_h.factor is cached_factor_entry[1]
+            and _snap_h.matches(result.H)
+            and (match_obj_cache_entry(cached_factor_entry, result.H) or match_obj_cache_entry(cached_factor_entry, result))
         ):
-            if match_obj_cache_entry(cached_factor_entry, result.H) or match_obj_cache_entry(cached_factor_entry, result):
-                if _snap_h is None or _snap_h.matches(result.H):
-                    _factor_entry_hit = True
+            _factor_entry_hit = True
         cached_factor = cached_factor_entry[1] if _factor_entry_hit else None
         lin_pair = getattr(self, "_last_estimate_linear_factor", None)
         cached_lin_factor = (
             lin_pair[1]
             if (
                 lin_pair is not None
+                and _snap_h is not None
+                and result.H is not None
                 and not bool(getattr(result, "_factor_deferred", False))
+                and _valid_hyb_exact_factor(lin_pair[1])
+                and _snap_h.factor is lin_pair[1]
+                and _snap_h.matches(result.H)
                 and match_obj_cache_entry(lin_pair, result)
-                and not getattr(lin_pair[1], "is_woodbury_solver", False)
-                and (_snap_h is None or result.H is None or _snap_h.matches(result.H))
             )
             else cached_factor
         )
@@ -12977,11 +13048,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         stacklevel=2,
                     )
                     final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
+                    cached_bad_early_hyb = (
+                        remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)
+                        if full_normalized_valid
+                        else []
+                    )
                     self._last_bad_data_cache = (
                         (
                             obj_id_key(final_res),
                             float(base_threshold),
-                            list(bad_items),
+                            cached_bad_early_hyb,
                             final_norm,
                             make_weakref_or_none(final_res),
                         )
@@ -13318,9 +13394,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 rollback_fn=_rollback_hy_ra,
                 objective_scale=0.5,
                 row_thresholds=cur_row_thr,
+                eval_z_est_fn=lambda xv: self.evaluate(xv, base_measurements),
             )
             if ra_h_ok:
-                cur_factor = _extract_hyb_factor(result)
+                if bool(getattr(result, "_factor_deferred", False)):
+                    cur_factor = None
+                    self._last_estimate_cholmod_factor = None
+                    self._last_estimate_linear_factor = None
+                    self._last_factor_snapshot = None
+                else:
+                    cur_factor = _extract_hyb_factor(result)
                 need_slice_finalize = True
                 # 严禁以加权残差下界 sqrt(w)*|r| 冒充精确归一化残差，统一交终轮精确认证
                 full_normalized_valid = False

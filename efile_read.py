@@ -241,7 +241,8 @@ class EBook():
     def _format_efile_cell(val) -> str:
         if val is None:
             return "-"
-        text = str(val)
+        # 剥离单元格内的换行符，避免单条 E-file 记录被截断成多行导致回读 SyntaxError
+        text = str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
         if text == "":
             return "-"
         if len(text) >= 2 and text[0] == "'" and text[-1] == "'" and "'" not in text[1:-1]:
@@ -881,27 +882,9 @@ def efile_factory(data):
     for key, value in data.items():
         header = value['header_list']
         rows = value["data"]
-        converters = [None] * len(header)
-        unresolved = len(header)
-        if unresolved:
-            for item in rows:
-                for idx, attr in enumerate(header):
-                    if converters[idx] is not None:
-                        continue
-                    sample = item.get(attr, "")
-                    if isinstance(sample, str) and sample.strip().lower() in _MISSING_CELL_TOKENS:
-                        continue
-                    kind = _numeric_cell_kind(sample)
-                    if kind is float:
-                        converters[idx] = _safe_float_cell
-                    elif kind is int:
-                        converters[idx] = _safe_int_cell
-                    else:
-                        converters[idx] = _identity_cell
-                    unresolved -= 1
-                if unresolved == 0:
-                    break
-        converters = [_identity_cell if converter is None else converter for converter in converters]
+        # 复用与 _infer_row_converters 一致的多行抽样类型推断，避免首行占位符将整列锁死为 str
+        row_tuples = [[item.get(attr, "") for attr in header] for item in rows]
+        converters = _infer_row_converters(header, row_tuples)
         Class_Def = _class_factory(key, header, converters)
         setattr(new_cls_dict, key, [Class_Def(item) for item in rows])
 

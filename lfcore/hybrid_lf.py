@@ -569,23 +569,37 @@ class _PpcConverterList:
                 # 混合 ppc 模式下联合校验 AC 侧与 DC 侧节点拓扑带电状态，任一侧死岛即判不存活
                 ac_topo = self.ppc.get("ac", {}).get("_topology_arrays") if isinstance(self.ppc.get("ac"), dict) else None
                 dc_topo = self.ppc.get("dc", {}).get("_topology_arrays") if isinstance(self.ppc.get("dc"), dict) else None
+
+                def _topo_node_alive(topo_obj, node_id_val: int) -> bool:
+                    # 兼容 GridTopologyArrays（字段为 node_ids / node_alive_mask）及历史映射接口
+                    id_map = getattr(topo_obj, "node_id_to_pos", None)
+                    if not isinstance(id_map, dict):
+                        id_map = getattr(topo_obj, "_cached_node_id_to_pos", None)
+                        if not isinstance(id_map, dict):
+                            raw_ids = getattr(topo_obj, "node_ids", None)
+                            if raw_ids is not None:
+                                id_map = {int(nid): idx for idx, nid in enumerate(np.asarray(raw_ids, dtype=np.int64).tolist())}
+                                try:
+                                    setattr(topo_obj, "_cached_node_id_to_pos", id_map)
+                                except Exception:
+                                    pass
+                            else:
+                                id_map = {}
+                    pos_m = id_map.get(int(node_id_val))
+                    if pos_m is None:
+                        return False
+                    alive_arr = getattr(topo_obj, "node_alive_mask", None)
+                    if alive_arr is None:
+                        alive_arr = getattr(topo_obj, "node_alive", None)
+                    if alive_arr is not None:
+                        return 0 <= pos_m < len(alive_arr) and bool(alive_arr[pos_m])
+                    return True
+
                 if ac_topo is not None and "ac_node" in self.cols:
-                    ac_id = int(row[self.cols["ac_node"]])
-                    ac_pos_m = getattr(ac_topo, "node_id_to_pos", {}).get(ac_id)
-                    ac_alive_arr = getattr(ac_topo, "node_alive", None)
-                    if ac_pos_m is None or (
-                        ac_alive_arr is not None
-                        and (ac_pos_m < 0 or ac_pos_m >= len(ac_alive_arr) or not bool(ac_alive_arr[ac_pos_m]))
-                    ):
+                    if not _topo_node_alive(ac_topo, int(row[self.cols["ac_node"]])):
                         is_run = False
                 if is_run and dc_topo is not None and "dc_node" in self.cols:
-                    dc_id = int(row[self.cols["dc_node"]])
-                    dc_pos_m = getattr(dc_topo, "node_id_to_pos", {}).get(dc_id)
-                    dc_alive_arr = getattr(dc_topo, "node_alive", None)
-                    if dc_pos_m is None or (
-                        dc_alive_arr is not None
-                        and (dc_pos_m < 0 or dc_pos_m >= len(dc_alive_arr) or not bool(dc_alive_arr[dc_pos_m]))
-                    ):
+                    if not _topo_node_alive(dc_topo, int(row[self.cols["dc_node"]])):
                         is_run = False
             values["is_alive"] = is_run
         return _array_device(row[self.cols["idx"]], name, **values)
@@ -1293,9 +1307,11 @@ class HybridPowerFlowCalc:
     ):
         domain = str(terminal.domain)
         device_type = str(terminal.device_type)
-        is_load = device_type.endswith("Load")
-        is_storage = device_type.endswith("Storage")
-        is_source = device_type.endswith(("Source", "Generator", "Unit")) or is_storage
+        # 归一化双管显式回水热网别名，防止 HeatSource2/HeatLoad2 因后缀 '2' 被拒接
+        norm_device_type = {"HeatSource2": "HeatSource", "HeatLoad2": "HeatLoad"}.get(device_type, device_type)
+        is_load = norm_device_type.endswith("Load")
+        is_storage = norm_device_type.endswith("Storage")
+        is_source = norm_device_type.endswith(("Source", "Generator", "Unit")) or is_storage
         if not is_load and not is_source:
             return None, f"unsupported endpoint type {device_type}"
 
@@ -2548,7 +2564,8 @@ class HybridPowerFlowCalc:
             if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.load_node_pos[pos_ld]):
                 h_node = float(calc.enthalpy[int(network.load_node_pos[pos_ld])])
                 h_cond = float(network.load_condensate_enthalpy[pos_ld])
-                new_ld_hp = float(value * (h_node - h_cond))
+                # 蒸汽流量 t/h、比焓 kJ/kg、热功率 kW：Q = m_dot * Δh / 3.6
+                new_ld_hp = float(value * (h_node - h_cond) / 3.6)
             elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
                 ts_ld = float(calc.supply_temperature[int(network.load_supply_node_pos[pos_ld])])
                 tr_ld = float(calc.return_temperature[int(network.load_return_node_pos[pos_ld])])
@@ -2578,9 +2595,29 @@ class HybridPowerFlowCalc:
                         if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[sp_i]):
                             fw = float(network.medium.feedwater_enthalpy)
                             hs = float(network.source_enthalpy_set[sp_i]) if new_sf >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[sp_i])])
-                            new_sp_hp = float(new_sf * (hs - fw))
-                        if new_sp_hp is not None and "source_heat_power" in result.arrays:
-                            result.arrays["source_heat_power"][sp_i] = new_sp_hp
+                            new_sp_hp = float(new_sf * (hs - fw) / 3.6)
+                        elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
+                            ts_sp_set = float(network.source_supply_temperature_set[sp_i]) if sp_i < len(network.source_supply_temperature_set) else float("nan")
+                            ts_sp = (
+                                ts_sp_set
+                                if (new_sf >= 0.0 and np.isfinite(ts_sp_set))
+                                else float(calc.supply_temperature[int(network.source_supply_node_pos[sp_i])])
+                            )
+                            tr_sp = float(calc.return_temperature[int(network.source_return_node_pos[sp_i])])
+                            if new_sf < -1.0e-10 and calc._reverse_source_returns_to_return_circuit(sp_i):
+                                tr_sp = float(network.source_return_temperature_set[sp_i])
+                            new_sp_hp = float(new_sf * float(network.medium.heat_capacity) * (ts_sp - tr_sp))
+                        if new_sp_hp is not None:
+                            if "source_heat_power" in result.arrays:
+                                result.arrays["source_heat_power"][sp_i] = new_sp_hp
+                            if bool(network.source_is_storage[sp_i]) and "storage_heat_power" in result.arrays:
+                                st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
+                                if st_rows_sp.size:
+                                    result.arrays["storage_heat_power"][int(st_rows_sp[0])] = new_sp_hp
+                        if bool(network.source_is_storage[sp_i]) and "storage_flow" in result.arrays:
+                            st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
+                            if st_rows_sp.size:
+                                result.arrays["storage_flow"][int(st_rows_sp[0])] = new_sf
                         s_nm = str(network.source_name[sp_i])
                         s_col = result.storages if bool(network.source_is_storage[sp_i]) else result.sources
                         if s_nm in s_col:
@@ -2604,9 +2641,19 @@ class HybridPowerFlowCalc:
         if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[pos_src]):
             feedwater = float(network.medium.feedwater_enthalpy)
             h_src = float(network.source_enthalpy_set[pos_src]) if value >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[pos_src])])
-            new_src_hp = float(value * (h_src - feedwater))
+            new_src_hp = float(value * (h_src - feedwater) / 3.6)
         elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
-            ts_src = float(calc.supply_temperature[int(network.source_supply_node_pos[pos_src])])
+            # 正向热源优先按自身出口供水设定温计算热功率，与 fluid_lf.py._write_back 严格同口径
+            ts_set_src = (
+                float(network.source_supply_temperature_set[pos_src])
+                if pos_src < len(network.source_supply_temperature_set)
+                else float("nan")
+            )
+            ts_src = (
+                ts_set_src
+                if (value >= 0.0 and np.isfinite(ts_set_src))
+                else float(calc.supply_temperature[int(network.source_supply_node_pos[pos_src])])
+            )
             tr_src = float(calc.return_temperature[int(network.source_return_node_pos[pos_src])])
             if value < -1.0e-10 and calc._reverse_source_returns_to_return_circuit(pos_src):
                 tr_src = float(network.source_return_temperature_set[pos_src])

@@ -567,11 +567,20 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
             table = getattr(source, "table", None)
             if table is None:
                 table = _measurement_table_from_measurements(list(source))
-        measurements = TableBackedMeasurementList(
-            deepcopy(table),
-            normalized=bool(getattr(source, "normalized", False)),
+        from model.meas_array_model import build_meas_ppc_from_table
+
+        table_copy = deepcopy(table)
+        is_norm = bool(getattr(source, "normalized", getattr(table, "normalized", False)))
+        meas_ppc = build_meas_ppc_from_table(
+            table_copy,
+            source=str(getattr(self, "meas_file", "") or ""),
+            normalized=is_norm,
         )
-        return None, measurements
+        measurements = TableBackedMeasurementList(
+            table_copy,
+            normalized=is_norm,
+        )
+        return meas_ppc, measurements
 
     @staticmethod
     def _snapshot_measurement_table(table: MeasurementTable) -> MeasurementTable:

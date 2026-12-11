@@ -195,7 +195,8 @@ def simulate_primary_frequency_response(
         diesel_params = []
         for u_idx, unit in enumerate(diesel_units):
             cur_p = diesel_powers[u_idx]
-            alpha_d = 1.0 if dt_step >= unit.time_constant_s else (dt_step / unit.time_constant_s)
+            # 与隐式摇摆方程一致的向后欧拉一阶惯性系数 dt / (T + dt)，杜绝 dt >= T 时退化为无惯性纯阶跃
+            alpha_d = dt_step / (unit.time_constant_s + dt_step) if unit.time_constant_s > 0.0 else 1.0
             max_step = unit.ramp_mw_per_s * dt_step
             p_lo_d = max(0.0, cur_p - max_step)
             p_hi_d = min(unit.reserve_mw, cur_p + max_step)
@@ -205,7 +206,7 @@ def simulate_primary_frequency_response(
 
         st_params = []
         for u_idx, unit in enumerate(storage_units):
-            alpha = 1.0 if dt_step >= unit.response_time_s else (dt_step / unit.response_time_s)
+            alpha = dt_step / (unit.response_time_s + dt_step) if unit.response_time_s > 0.0 else 1.0
             cur_p = storage_powers[u_idx]
             soc = storage_socs[u_idx]
             max_dis = max(0.0, (soc - unit.min_soc) * unit.energy_mwh / dt_h_step)
@@ -287,10 +288,14 @@ def simulate_primary_frequency_response(
                         breakpoints.append((c_s - p_lo) / slope_s)
                         breakpoints.append((c_s - p_hi) / slope_s)
 
-        breakpoints.sort()
-        uniq_bp = [breakpoints[0]]
-        for bp in breakpoints[1:]:
-            if math.isfinite(bp) and bp - uniq_bp[-1] > 1e-13:
+        # 先滤除非有限折点再排序去重，杜绝极小步长溢出产生的 -inf 排入首位污染 _eval_swing_g
+        finite_bp = [bp for bp in breakpoints if math.isfinite(bp)]
+        if not finite_bp:
+            finite_bp = [0.0]
+        finite_bp.sort()
+        uniq_bp = [finite_bp[0]]
+        for bp in finite_bp[1:]:
+            if bp - uniq_bp[-1] > 1e-13:
                 uniq_bp.append(bp)
 
         g_first = _eval_swing_g(uniq_bp[0])

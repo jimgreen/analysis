@@ -559,6 +559,7 @@ def prefilter_electric_measurements(
     row_subset_mask: Optional[np.ndarray] = None,
     reasons: Optional[np.ndarray] = None,
     device_limits_lookup: Optional[Mapping[Tuple[int, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]]] = None,
+    values_already_pu: Optional[bool] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """对电侧（AC / DC / Hybrid）标幺化后量测表执行统一预过滤。
 
@@ -689,7 +690,11 @@ def prefilter_electric_measurements(
             d_mtypes = mt_code[d_rows]
             d_raw = raw_val_arr[d_rows]
             # 对死岛/停运设备：若值已标幺化则不再重复除以基准；否则电压按 V_base、功率按 S_base、电流按 I_base 归一
-            already_pu = (raw_values is None) and bool(getattr(table, "normalized", False))
+            already_pu = (
+                bool(values_already_pu)
+                if values_already_pu is not None
+                else ((raw_values is None) and bool(getattr(table, "normalized", False)))
+            )
             d_scales = np.ones(d_rows.size, dtype=np.float64)
             if not already_pu:
                 v_base_dead = dead_scales[dead_hit]
