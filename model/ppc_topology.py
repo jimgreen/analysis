@@ -566,11 +566,16 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                     ac_topology.node_run_mask[acac_in.i_node_pos[vr]]
                     & ac_topology.node_run_mask[acac_in.j_node_pos[vr]]
                 )
-            for dst_arr, src_arr, c_col in (
-                (acac_in.i_node_pos, acac_in.j_node_pos, AC_ACAC_COLS["i_control_type"]),
-                (acac_in.j_node_pos, acac_in.i_node_pos, AC_ACAC_COLS["j_control_type"]),
+            for dst_arr, src_arr, c_col, other_col in (
+                (acac_in.i_node_pos, acac_in.j_node_pos, AC_ACAC_COLS["i_control_type"], AC_ACAC_COLS["j_control_type"]),
+                (acac_in.j_node_pos, acac_in.i_node_pos, AC_ACAC_COLS["j_control_type"], AC_ACAC_COLS["i_control_type"]),
             ):
-                ph_m = valid_acac & (ac_acac[:, c_col].astype(np.int64, copy=False) == AC_ACAC_CTRL["PH"])
+                # 构网侧为 PH 且对侧不同时处于 PH 构网冲突态时，才作为有源支撑边传播
+                ph_m = (
+                    valid_acac
+                    & (ac_acac[:, c_col].astype(np.int64, copy=False) == AC_ACAC_CTRL["PH"])
+                    & (ac_acac[:, other_col].astype(np.int64, copy=False) != AC_ACAC_CTRL["PH"])
+                )
                 if np.any(ph_m):
                     s_isls = ac_topology.node_to_island_pos[src_arr[ph_m]]
                     d_isls = ac_topology.node_to_island_pos[dst_arr[ph_m]]
@@ -628,7 +633,12 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
         if np.any(valid_dcac):
             ac_ctrl = dcac[:, DCAC_COLS["ac_control_type"]].astype(np.int64, copy=False)
             dc_ctrl = dcac[:, DCAC_COLS["dc_control_type"]].astype(np.int64, copy=False)
-            m_dc_v = valid_dcac & (dc_ctrl == DCAC_DC_CONTROL_CODE["V"])
+            # 仅当构网侧处于定压/构网模式且对侧非冲突构网态时才形成有效跨网支撑边
+            m_dc_v = (
+                valid_dcac
+                & (dc_ctrl == DCAC_DC_CONTROL_CODE["V"])
+                & (ac_ctrl != DCAC_AC_CONTROL_CODE["PH"])
+            )
             if np.any(m_dc_v):
                 s_isls = ac_topology.node_to_island_pos[ac_pos[m_dc_v]]
                 d_isls = dc_topology.node_to_island_pos[dc_pos[m_dc_v]]
@@ -636,7 +646,11 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
                 ok = (s_isls >= 0) & (d_isls >= 0) & (d_buses >= 0)
                 for si, di, db in zip(s_isls[ok], d_isls[ok], d_buses[ok]):
                     forming_edges.append((False, int(si), True, int(di), int(db)))
-            m_ac_ph = valid_dcac & (ac_ctrl == DCAC_AC_CONTROL_CODE["PH"])
+            m_ac_ph = (
+                valid_dcac
+                & (ac_ctrl == DCAC_AC_CONTROL_CODE["PH"])
+                & (dc_ctrl != DCAC_DC_CONTROL_CODE["V"])
+            )
             if np.any(m_ac_ph):
                 s_isls = dc_topology.node_to_island_pos[dc_pos[m_ac_ph]]
                 d_isls = ac_topology.node_to_island_pos[ac_pos[m_ac_ph]]
@@ -925,12 +939,24 @@ def _attach_hybrid_dc_reference_nodes(ppc: Dict) -> None:
     dcac = np.asarray(ppc.get("dcac", ()), dtype=np.float64)
     if ac_ppc is not None and dcac.ndim == 2 and dcac.size:
         ctrl = dcac[:, DCAC_COLS["dc_control_type"]].astype(np.int64, copy=False)
+        ac_ctrl = dcac[:, DCAC_COLS["ac_control_type"]].astype(np.int64, copy=False)
         run = dcac[:, DCAC_COLS["run_stat"]].astype(np.int64, copy=False) == 1
-        active_ac_ids = _running_node_ids(ac_ppc, AC_BUS_COLS)
-        active_dc_ids = _running_node_ids(dc_ppc, DC_BUS_COLS)
+        ac_topo_c = ac_ppc.get("_topology_arrays")
+        dc_topo_c = dc_ppc.get("_topology_arrays")
+        active_ac_ids = (
+            np.asarray(ac_topo_c.node_ids[ac_topo_c.node_alive_mask], dtype=np.int64)
+            if ac_topo_c is not None
+            else _running_node_ids(ac_ppc, AC_BUS_COLS)
+        )
+        active_dc_ids = (
+            np.asarray(dc_topo_c.node_ids[dc_topo_c.node_alive_mask], dtype=np.int64)
+            if dc_topo_c is not None
+            else _running_node_ids(dc_ppc, DC_BUS_COLS)
+        )
         dcv_mask = (
             run
             & (ctrl == DCAC_DC_CONTROL_CODE["V"])
+            & (ac_ctrl != DCAC_AC_CONTROL_CODE["PH"])
             & np.isin(
                 dcac[:, DCAC_COLS["ac_node"]].astype(np.int64, copy=False),
                 active_ac_ids,
@@ -974,12 +1000,24 @@ def _attach_hybrid_ac_reference_nodes(ppc: Dict) -> None:
     dcac = np.asarray(ppc.get("dcac", ()), dtype=np.float64)
     if dc_ppc is not None and dcac.ndim == 2 and dcac.size:
         ctrl = dcac[:, DCAC_COLS["ac_control_type"]].astype(np.int64, copy=False)
+        dc_ctrl = dcac[:, DCAC_COLS["dc_control_type"]].astype(np.int64, copy=False)
         run = dcac[:, DCAC_COLS["run_stat"]].astype(np.int64, copy=False) == 1
-        active_ac_ids = _running_node_ids(ac_ppc, AC_BUS_COLS)
-        active_dc_ids = _running_node_ids(dc_ppc, DC_BUS_COLS)
+        ac_topo_c = ac_ppc.get("_topology_arrays")
+        dc_topo_c = dc_ppc.get("_topology_arrays")
+        active_ac_ids = (
+            np.asarray(ac_topo_c.node_ids[ac_topo_c.node_alive_mask], dtype=np.int64)
+            if ac_topo_c is not None
+            else _running_node_ids(ac_ppc, AC_BUS_COLS)
+        )
+        active_dc_ids = (
+            np.asarray(dc_topo_c.node_ids[dc_topo_c.node_alive_mask], dtype=np.int64)
+            if dc_topo_c is not None
+            else _running_node_ids(dc_ppc, DC_BUS_COLS)
+        )
         acv_mask = (
             run
             & (ctrl == DCAC_AC_CONTROL_CODE["PH"])
+            & (dc_ctrl != DCAC_DC_CONTROL_CODE["V"])
             & np.isin(
                 dcac[:, DCAC_COLS["ac_node"]].astype(np.int64, copy=False),
                 active_ac_ids,

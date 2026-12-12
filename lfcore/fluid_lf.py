@@ -1020,8 +1020,12 @@ class FluidPowerFlowCalc:
         gain_dynamic_meta = plan.get("gain_dynamic_meta")
         if gain_dynamic_meta:
             for static_idx, node_pos, sign in gain_dynamic_meta:
-                p_node = float(np.sqrt(max(float(potential[node_pos]), 1e-12)))
-                raw_buf[n_passive + static_idx] = sign / (2.0 * p_node)
+                pot_val = float(potential[node_pos])
+                if pot_val <= 1e-12:
+                    raw_buf[n_passive + static_idx] = 0.0
+                else:
+                    p_node = float(np.sqrt(pot_val))
+                    raw_buf[n_passive + static_idx] = sign / (2.0 * p_node)
         group_meta = plan["group_meta"]
         if group_meta:
             offset = plan["group_offset"]
@@ -2142,7 +2146,13 @@ class FluidPowerFlowCalc:
                         correction = np.concatenate((dx_h, dx_t))
                         residual = np.concatenate((f_h, f_t))
                         hyd_cond_v = np.asarray(np.abs(j_hh) @ np.maximum(np.abs(hyd_x_cur), 1.0), dtype=np.float64)
-                        fp_floor = float(np.max(hyd_cond_v)) * (8.0 * np.finfo(np.float64).eps) if hyd_cond_v.size else 0.0
+                        th_x_cur = x[n_hyd:]
+                        th_cond_v = np.asarray(np.abs(j_tt_csc) @ np.maximum(np.abs(th_x_cur), 1.0), dtype=np.float64)
+                        max_cond_v = max(
+                            float(np.max(hyd_cond_v)) if hyd_cond_v.size else 0.0,
+                            float(np.max(th_cond_v)) if th_cond_v.size else 0.0,
+                        )
+                        fp_floor = max_cond_v * (8.0 * np.finfo(np.float64).eps)
                 except (MatrixRankWarning, RuntimeError, ValueError) as exc:
                     self.failure_reason = str(exc)
                     break

@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import math
 import os
+import threading
 import warnings
 import weakref
 import zlib
@@ -12,6 +13,8 @@ import numpy as np
 
 from scipy.linalg import cho_factor as CHO_FACTOR
 from scipy.linalg import cho_solve as CHO_SOLVE
+from scipy.linalg import lu_factor as LU_FACTOR
+from scipy.linalg import lu_solve as LU_SOLVE
 from scipy.linalg import solve_triangular as SOLVE_TRIANGULAR
 from scipy.linalg.lapack import dposv as DPOSV
 from scipy.linalg.lapack import dpotrf as DPOTRF
@@ -84,6 +87,7 @@ except Exception:
 _PARDISO_MIN_STATE_COUNT = 2000
 
 
+_SE_MATH_CACHE_LOCK = threading.RLock()
 _NORMAL_EQUATION_PATTERN_CACHE = {}
 _NORMAL_EQUATION_PATTERN_IDENTITY_CACHE = []
 _SPARSE_PATTERN_EXPANSION_CACHE = {}
@@ -1030,18 +1034,42 @@ class SparseJacobianBuilder:
             self.data.append(float(value))
 
     def add_many(self, rows: np.ndarray, cols: np.ndarray, values: np.ndarray, mask: np.ndarray = None) -> None:
-        # 固定稀疏模式刷新快路径：若 cols 与 mask 对象身份与录制期一致，直接跳过类型转换与 cols>=0/mask 过滤
+        # 固定稀疏模式刷新快路径：仅当对象身份一致且数组只读（或内容快照与录制期逐位一致）时才跳过坐标过滤，
+        # 防止调用方跨迭代复用并原地改写可写 cols/rows/mask 缓冲区时静默错写旧稀疏槽位。
         if self._add_many_fast_path_ok:
             specs = self._cached_add_many_specs
             cursor = self._add_many_call_cursor
             if specs is not None and cursor < len(specs):
                 spec_cur = specs[cursor]
-                if len(spec_cur) == 5:
-                    rec_rows, rec_cols, rec_mask, kind, rec_idx = spec_cur
+                if len(spec_cur) == 6:
+                    rec_rows, rec_cols, rec_mask, kind, rec_idx, rec_snaps = spec_cur
                     same_refs = (rows is rec_rows) and (cols is rec_cols) and (mask is rec_mask)
+                    if same_refs and rec_snaps is not None:
+                        snap_r, snap_c, snap_m = rec_snaps
+                        if snap_r is not None and not np.array_equal(rows, snap_r):
+                            same_refs = False
+                        if same_refs and snap_c is not None and not np.array_equal(cols, snap_c):
+                            same_refs = False
+                        if same_refs and snap_m is not None and not np.array_equal(mask, snap_m):
+                            same_refs = False
+                elif len(spec_cur) == 5:
+                    rec_rows, rec_cols, rec_mask, kind, rec_idx = spec_cur
+                    same_refs = (
+                        (rows is rec_rows)
+                        and (cols is rec_cols)
+                        and (mask is rec_mask)
+                        and (not (isinstance(rows, np.ndarray) and rows.flags.writeable))
+                        and (not (isinstance(cols, np.ndarray) and cols.flags.writeable))
+                        and (not (isinstance(mask, np.ndarray) and mask.flags.writeable))
+                    )
                 else:
                     rec_cols, rec_mask, kind, rec_idx = spec_cur
-                    same_refs = (cols is rec_cols) and (mask is rec_mask)
+                    same_refs = (
+                        (cols is rec_cols)
+                        and (mask is rec_mask)
+                        and (not (isinstance(cols, np.ndarray) and cols.flags.writeable))
+                        and (not (isinstance(mask, np.ndarray) and mask.flags.writeable))
+                    )
                 if same_refs:
                     self._add_many_call_cursor = cursor + 1
                     if kind == 0:
@@ -1060,6 +1088,13 @@ class SparseJacobianBuilder:
         raw_rows = rows
         raw_cols = cols
         raw_mask = mask
+
+        def _make_writeable_snaps():
+            sr = raw_rows.copy() if (isinstance(raw_rows, np.ndarray) and raw_rows.flags.writeable) else None
+            sc = raw_cols.copy() if (isinstance(raw_cols, np.ndarray) and raw_cols.flags.writeable) else None
+            sm = raw_mask.copy() if (isinstance(raw_mask, np.ndarray) and raw_mask.flags.writeable) else None
+            return None if (sr is None and sc is None and sm is None) else (sr, sc, sm)
+
         rows = _as_array_dtype(rows, np.int32)
         cols = _as_array_dtype(cols, np.int32)
         values = _as_array_dtype(values, np.float64)
@@ -1072,7 +1107,7 @@ class SparseJacobianBuilder:
         if mask.any():
             if mask.all():
                 if not self._data_only_refresh_active:
-                    self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 1, None))
+                    self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 1, None, _make_writeable_snaps()))
                 if self._append_data_only_chunk(values):
                     return
                 self._row_chunks.append(rows)
@@ -1081,7 +1116,7 @@ class SparseJacobianBuilder:
                 return
             if not self._data_only_refresh_active:
                 rec_idx = np.flatnonzero(mask).astype(np.intp, copy=False)
-                self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 2, rec_idx))
+                self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 2, rec_idx, _make_writeable_snaps()))
                 masked_values = values[rec_idx].astype(np.float64, copy=False)
                 if self._append_data_only_chunk(masked_values):
                     return
@@ -1096,15 +1131,16 @@ class SparseJacobianBuilder:
             self._col_chunks.append(cols[mask].astype(np.int32, copy=False))
             self._data_chunks.append(masked_values)
         elif not self._data_only_refresh_active:
-            self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 0, None))
+            self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 0, None, _make_writeable_snaps()))
 
     def try_claim_direct_scatter(
         self,
-        block_checks: Sequence[Tuple[object, object, int]],
+        block_checks: Sequence[Tuple[object, ...]],
     ) -> Optional[Tuple[np.ndarray, List[np.ndarray]]]:
         """固定稀疏模式直写协商：若接下来连续 K 块均无重复槽位且模式与录制期一致，
         直接返回 ``(target_csr_data, [slots_0, ..., slots_{K-1}])`` 供原生核原位写入并推进游标。
-        若任一条件不满足则保持游标不变并返回 ``None``，调用方无缝回退常规路径。
+        支持 3 元组 ``(cols_ref, mask_ref, arr_len)`` 与 4 元组 ``(rows_ref, cols_ref, mask_ref, arr_len)``；
+        若任一坐标数组可写且内容偏离录制快照或条件不满足则保持游标不变返回 ``None``。
         """
         if not self._add_many_fast_path_ok or not self._data_only_direct_active:
             return None
@@ -1122,14 +1158,33 @@ class SparseJacobianBuilder:
         slots_out: List[np.ndarray] = []
         empty_slots = np.empty(0, dtype=np.int64)
         for i in range(n_blocks):
-            cols_ref, mask_ref, arr_len = block_checks[i]
+            chk_i = block_checks[i]
+            if len(chk_i) == 4:
+                rows_ref, cols_ref, mask_ref, arr_len = chk_i
+                check_rows = True
+            else:
+                cols_ref, mask_ref, arr_len = chk_i
+                rows_ref = None
+                check_rows = False
             spec_i = specs[spec_cur + i]
-            if len(spec_i) == 5:
-                _rec_rows, rec_cols, rec_mask, kind, rec_idx = spec_i
+            rec_snaps = None
+            rec_rows = None
+            if len(spec_i) == 6:
+                rec_rows, rec_cols, rec_mask, kind, rec_idx, rec_snaps = spec_i
+            elif len(spec_i) == 5:
+                rec_rows, rec_cols, rec_mask, kind, rec_idx = spec_i
             else:
                 rec_cols, rec_mask, kind, rec_idx = spec_i
-            if cols_ref is not rec_cols or mask_ref is not rec_mask:
+            if (check_rows and rows_ref is not rec_rows) or cols_ref is not rec_cols or mask_ref is not rec_mask:
                 return None
+            if rec_snaps is not None:
+                snap_r, snap_c, snap_m = rec_snaps
+                if check_rows and snap_r is not None and not np.array_equal(rows_ref, snap_r):
+                    return None
+                if snap_c is not None and not np.array_equal(cols_ref, snap_c):
+                    return None
+                if snap_m is not None and not np.array_equal(mask_ref, snap_m):
+                    return None
             if kind == 0:
                 slots_out.append(empty_slots)
                 continue
@@ -3700,9 +3755,15 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                 target_sid = int(u_sn_get[rs])
                 t_rows = sn_rows[target_sid]
                 t_Z = z_blocks[target_sid]
+                if t_Z is None or t_rows is None or t_rows.size == 0:
+                    return None, None
                 r0_t = sn_row0[target_sid]
                 first_q = int(upd_get[rs])
-                exact_match = (u - rs) == t_rows.size and first_q == r0_t
+                exact_match = (
+                    (u - rs) == t_rows.size
+                    and first_q == r0_t
+                    and int(upd_get[u - 1]) == int(t_rows[-1])
+                )
                 if not exact_match:
                     query = upd_rows[rs:]
                     if sn_contig[target_sid] or last_upd_row < sn_starts[target_sid + 1]:
@@ -3841,9 +3902,15 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
                 target_sid = int(u_sn_get[rs])
                 t_rows = sn_rows[target_sid]
                 t_Z = z_blocks[target_sid]
+                if t_Z is None or t_rows is None or t_rows.size == 0:
+                    return None, None
                 r0_t = sn_row0[target_sid]
                 first_q = int(upd_get[rs])
-                exact_match = (u - rs) == t_rows.size and first_q == r0_t
+                exact_match = (
+                    (u - rs) == t_rows.size
+                    and first_q == r0_t
+                    and int(upd_get[u - 1]) == int(t_rows[-1])
+                )
                 if not exact_match:
                     query = upd_rows[rs:]
                     if sn_contig[target_sid] or last_upd_row < sn_starts[target_sid + 1]:
@@ -4265,12 +4332,13 @@ def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
     memo_key = n
     start = 0
     if _eq_lu_memo_enabled():
-        cnt = _EQ_LU_MEMO_COUNT.get(memo_key, 0) + 1
-        _EQ_LU_MEMO_COUNT[memo_key] = cnt
-        # 仅记忆无岭主元策略（0 或 1），严禁跨矩阵跳过 ridge=0.0 对良态矩阵强加人工岭正则
-        if cnt % 16 != 0:
-            saved_k = int(_EQ_LU_MEMO.get(memo_key, 0))
-            start = saved_k if saved_k <= 1 else 0
+        with _SE_MATH_CACHE_LOCK:
+            cnt = _EQ_LU_MEMO_COUNT.get(memo_key, 0) + 1
+            _EQ_LU_MEMO_COUNT[memo_key] = cnt
+            # 仅记忆无岭主元策略（0 或 1），严禁跨矩阵跳过 ridge=0.0 对良态矩阵强加人工岭正则
+            if cnt % 16 != 0:
+                saved_k = int(_EQ_LU_MEMO.get(memo_key, 0))
+                start = saved_k if saved_k <= 1 else 0
     order = list(range(start, len(attempts)))
     if start > 0:
         order = order[:1] + list(range(0, len(attempts)))  # 记忆档失败则回到完整原序列
@@ -4284,7 +4352,8 @@ def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
         try:
             lu_obj = SP_SPLU(G_try, **kw_lu)
             if k <= 1:
-                _EQ_LU_MEMO[memo_key] = k
+                with _SE_MATH_CACHE_LOCK:
+                    _EQ_LU_MEMO[memo_key] = k
             return _SuperLUFactorAdapter(lu_obj, n, sym_scale=s_vec)
         except Exception:
             continue
@@ -6183,11 +6252,12 @@ def compute_adaptive_bad_threshold(
             _n_all_u = int(np.count_nonzero(_g_all_u))
             _n_un_up_u = int(np.count_nonzero(_g_all_u & _un_up_u))
             _un_up_ok = (_n_un_up_u >= 16) and (float(_n_un_up_u) / float(max(_n_all_u, 1)) >= 0.80)
-        # 护栏 A（巨型粗差风暴优先剥离原则）：若当前活跃非保护实测中仍存在足以引发全局杠杆涂抹
-        # 或跨桶排序颠倒的巨型显性粗差（norm > max(3.0 * tau_scale, 15.0)），或已有子桶触发高噪上调且
-        # 存在标称超限粗差（norm > max(1.25 * tau_scale, 4.5)），本轮暂不激活欠标定向下压缩其它桶门限，
-        # 杜绝巨型粗差涂抹出的 0.5~2σ 邻域假阳性经 norm/thr_under 排序虚高抢在大粗差前面被误删；
-        # 同时对无巨型粗差污染的温和欠标定单桶（如 1~2x 相对偏离、norm ~ 1.5~8）保持 100% 灵敏检出。
+        # 护栏 A（标称粗差风暴优先剥离原则）：若当前活跃非保护实测中仍存在
+        # 1) 巨型显性粗差（norm > max(3.0 * tau_scale, 15.0)），或
+        # 2) 已有子桶触发高噪上调且存在标称超限粗差（norm > max(1.25 * tau_scale, 4.5)），或
+        # 3) 多点标称超限中等粗差未清零（>= 6 条 norm > tau_scale，如风暴残余涂抹态，典型如 case3120sp_acdc），
+        # 本轮暂不激活欠标定向下压缩其它桶门限，坚持先剥离标称层显性粗差、消除局部杠杆涂抹后再进入精细欠标定检出；
+        # 对无大面积涂抹的温和欠标定单桶（仅极少数 1~4 条离群）仍保持 100% 灵敏检出。
         _has_pending_nominal_gross = False
         if _un_up_ok and np.any(valid):
             _cur_up_thr = (
@@ -6201,6 +6271,10 @@ def compute_adaptive_bad_threshold(
             if (not _has_pending_nominal_gross) and _has_any_inflated_bucket:
                 _nom_gross_gate = np.maximum(_cur_up_thr, max(1.25 * tau_scale, 4.5))
                 _has_pending_nominal_gross = bool(np.any(norm_arr[valid] > _nom_gross_gate))
+            if not _has_pending_nominal_gross:
+                _n_above_tau_u = int(np.count_nonzero(norm_arr[valid] > np.maximum(_cur_up_thr, tau_scale)))
+                if _n_above_tau_u >= 6:
+                    _has_pending_nominal_gross = True
         # 护栏 B（盲区伪量测结构偏置检验）：若网络存在大片由弱伪量测支撑的盲区（弱伪量测占比 >= 25% 且
         # 弱伪量测 90% 分位物理残差 >= 0.05），盲区边界上的健康实测必然叠加结构性边界拉偏，
         # 残差不再服从均匀同方差欠标定高斯假设，严禁将门限从 tau_scale 向下压穿引发边界健康测点雪崩误删。
@@ -6483,7 +6557,8 @@ def compute_adaptive_bad_threshold(
                 if rel_red_c is not None
                 else np.ones(s0_vec.size, dtype=bool)
             )
-            _w_ok_bm = w_arr[bm_u] > 0.1
+            _w_bm_med = float(np.median(w_arr[eff_u])) if np.any(eff_u) else float(np.median(w_arr[bm_u]))
+            _w_ok_bm = w_arr[bm_u] >= 0.05 * max(_w_bm_med, 1.0e-12)
             # 当桶内无任何物理相对偏离 >= 25% 的真实大粗差时，严禁把标称 |r_N| 仅 0.3~1.2 的正常量测门限压低至 0.07
             extreme_spike_u = (
                 (norm_bm_u >= 30.0 * np.maximum(sig_row_u, 1.0e-9))
@@ -6630,7 +6705,8 @@ def compute_adaptive_bad_threshold(
                     if rel_red_c is not None
                     else np.ones(s0_gu_vec.size, dtype=bool)
                 )
-                _w_ok_gu = w_arr[uncal_u] > 0.1
+                _w_gu_med = float(np.median(w_arr[eff_gu])) if np.any(eff_gu) else float(np.median(w_arr[gm_u]))
+                _w_ok_gu = w_arr[uncal_u] >= 0.05 * max(_w_gu_med, 1.0e-12)
                 extreme_spike_gu = (
                     (norm_unc_u >= 30.0 * np.maximum(sig_row_gu, 1.0e-9))
                     & (norm_unc_u >= tau_nom_floor_gu)
@@ -7173,7 +7249,18 @@ def unmask_pseudo_paired_gross_errors(
     if int(H.shape[0]) != m or w.size != m or lev.size != m:
         return np.empty(0, dtype=np.intp)
     w_pos = np.maximum(w, 0.0)
-    low_mask = (w_pos > 0.0) & (w_pos <= 0.5)
+    has_explicit_pseudo = is_pseudo is not None and np.asarray(is_pseudo).size == m
+    prot = (
+        np.asarray(is_pseudo, dtype=bool).ravel()
+        if has_explicit_pseudo
+        else np.zeros(m, dtype=bool)
+    )
+    # 优先依据显式保护/伪量测掩码识别弱先验行与非保护真实测点，避免绝对权重硬编码 (0.5 / 1.0)
+    # 误伤有名值蒸汽比焓 (w ~ 0.01) 与 kW 级热功率 (w ~ 1e-5) 真实测点。
+    if has_explicit_pseudo:
+        low_mask = prot & (w_pos > 0.0) & (w_pos <= 1.0)
+    else:
+        low_mask = (w_pos > 0.0) & (w_pos <= 0.5)
     if not np.any(low_mask):
         return np.empty(0, dtype=np.intp)
 
@@ -7203,13 +7290,12 @@ def unmask_pseudo_paired_gross_errors(
     c_indptr = H_csc.indptr
     c_indices = H_csc.indices
     low_rows = np.flatnonzero(strained_low)
-    prot = (
-        np.asarray(is_pseudo, dtype=bool).ravel()
-        if (is_pseudo is not None and np.asarray(is_pseudo).size == m)
-        else np.zeros(m, dtype=bool)
-    )
     active_row_flag = w_pos > 0.0
-    real_cand_flag = critical_mask & (~prot) & (w_pos > 1.0)
+    real_cand_flag = (
+        critical_mask & (~prot) & (w_pos > 0.0)
+        if has_explicit_pseudo
+        else (critical_mask & (~prot) & (w_pos > 1.0))
+    )
     R_diag = 1.0 / np.maximum(w_pos, 1e-12)
     raw_omega = R_diag - lev
 
@@ -9815,13 +9901,19 @@ def observability_rank_details(
                                     _solve_blk = None
                         else:
                             _g_dense = np.asarray(_g_ns, dtype=np.float64)
-                            for _ns_shift in (1.0e-12, 1.0e-10):
+                            for _ns_shift in (1.0e-12, 1.0e-10, 1.0e-8):
+                                _A_d = _g_dense + _ns_shift * np.eye(state_count, dtype=np.float64)
                                 try:
-                                    _A_d = _g_dense + _ns_shift * np.eye(state_count, dtype=np.float64)
-                                    _solve_blk = lambda rhs, _M=_A_d: np.linalg.solve(_M, rhs)
+                                    _cf_ns = CHO_FACTOR(_A_d, lower=True, check_finite=False)
+                                    _solve_blk = lambda rhs, _cf=_cf_ns: CHO_SOLVE(_cf, rhs, check_finite=False)
                                     break
                                 except Exception:
-                                    _solve_blk = None
+                                    try:
+                                        _luf_ns = LU_FACTOR(_A_d, check_finite=False)
+                                        _solve_blk = lambda rhs, _lf=_luf_ns: LU_SOLVE(_lf, rhs, check_finite=False)
+                                        break
+                                    except Exception:
+                                        _solve_blk = None
                         _n_rem_blk = int(state_count - np.count_nonzero(seen_mask))
                         if _solve_blk is not None and _n_rem_blk > 0:
                             _k_blk = min(6, _n_rem_blk)
@@ -9892,10 +9984,10 @@ def observability_rank_details(
                     if extra_new.size > 0:
                         weak_arr = np.concatenate((weak_arr, extra_new.astype(np.int64, copy=False)))
                 weak_states = list(zip(weak_arr.tolist(), diag_values[weak_arr].tolist())) if weak_arr.size > 0 else []
+            _struct_def_cols = int(np.union1d(zero_cols, unmatched_cols).size) if (zero_cols.size or unmatched_cols.size) else 0
             deficiency = max(
                 1,
-                int(zero_cols.size) + int(num_null_dim),
-                int(unmatched_cols.size),
+                _struct_def_cols + int(num_null_dim),
                 min_deficiency,
             )
         else:
@@ -10873,6 +10965,8 @@ def select_island_fixed_voltage_reference_buses(
     node_degree: Optional[np.ndarray] = None,
     node_ids: Optional[np.ndarray] = None,
     *,
+    sample_weights: Optional[np.ndarray] = None,
+    min_measurements: int = 1,
     voltage_min: float = 0.1,
     voltage_max: float = 1.9,
     healthy_min: float = 0.8,
@@ -10900,6 +10994,11 @@ def select_island_fixed_voltage_reference_buses(
     val_arr = np.asarray(sample_val, dtype=np.float64)
     if pos_arr.size == 0 or val_arr.size != pos_arr.size:
         return {}
+    if sample_weights is not None and int(np.asarray(sample_weights).size) == pos_arr.size:
+        w_raw = np.asarray(sample_weights, dtype=np.float64).ravel()
+        w_arr_all = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 1.0)
+    else:
+        w_arr_all = np.ones(pos_arr.size, dtype=np.float64)
 
     isl_by_pos = np.asarray(node_island_pos, dtype=np.int64)
     if isl_by_pos.size != n_nodes:
@@ -10921,6 +11020,7 @@ def select_island_fixed_voltage_reference_buses(
         return {}
     pos_v = pos_arr[valid]
     val_v = val_arr[valid]
+    w_v = w_arr_all[valid]
     isl_v = isl_by_pos[pos_v]
     isl_valid = isl_v >= 0
     if island_alive_mask is not None:
@@ -10932,6 +11032,7 @@ def select_island_fixed_voltage_reference_buses(
         return {}
     pos_v = pos_v[isl_valid]
     val_v = val_v[isl_valid]
+    w_v = w_v[isl_valid]
     isl_v = isl_v[isl_valid]
     comp_v = comp_by_pos[pos_v]
     comp_ok = (comp_v >= 0) & (comp_v < n_comp)
@@ -10939,6 +11040,7 @@ def select_island_fixed_voltage_reference_buses(
         return {}
     pos_v = pos_v[comp_ok]
     val_v = val_v[comp_ok]
+    w_v = w_v[comp_ok]
     isl_v = isl_v[comp_ok]
     comp_v = comp_v[comp_ok]
 
@@ -10954,6 +11056,7 @@ def select_island_fixed_voltage_reference_buses(
             keep_mask = healthy_mask | (~isl_has_healthy[isl_v])
             pos_v = pos_v[keep_mask]
             val_v = val_v[keep_mask]
+            w_v = w_v[keep_mask]
             isl_v = isl_v[keep_mask]
             comp_v = comp_v[keep_mask]
             # 当岛内健康电压样本充足 (>=8) 时，避免仅含 <=3 条测点但同向大噪声偏离全岛中位数 >0.06pu 的母线借小 ID 破平当选硬锚点
@@ -10977,6 +11080,7 @@ def select_island_fixed_voltage_reference_buses(
                         band_keep = in_main_band | (~isl_has_band[isl_v])
                         pos_v = pos_v[band_keep]
                         val_v = val_v[band_keep]
+                        w_v = w_v[band_keep]
                         isl_v = isl_v[band_keep]
                         comp_v = comp_v[band_keep]
 
@@ -10985,7 +11089,8 @@ def select_island_fixed_voltage_reference_buses(
 
     # 3. 向量化统计每条拓扑母线的合理有效电压量测数、总关联度与最小节点 ID
     comp_counts = np.bincount(comp_v, minlength=n_comp)
-    cand_comps = np.flatnonzero(comp_counts > 0).astype(np.int64, copy=False)
+    min_req = max(1, int(min_measurements))
+    cand_comps = np.flatnonzero(comp_counts >= min_req).astype(np.int64, copy=False)
     if cand_comps.size == 0:
         return {}
 
@@ -11037,12 +11142,14 @@ def select_island_fixed_voltage_reference_buses(
     chosen_mask = chosen_lut[comp_v]
     sel_comps = comp_v[chosen_mask]
     sel_vals = val_v[chosen_mask]
+    sel_ws = w_v[chosen_mask]
     if sel_comps.size == 0:
         return {}
 
     order_v = np.argsort(sel_comps, kind="mergesort")
     sc = sel_comps[order_v]
     sv = sel_vals[order_v]
+    sw = sel_ws[order_v]
     change = np.empty(sc.size, dtype=bool)
     change[0] = True
     change[1:] = sc[1:] != sc[:-1]
@@ -11055,16 +11162,20 @@ def select_island_fixed_voltage_reference_buses(
 
     out: Dict[int, float] = {}
     tol = float(outlier_tol)
-    # 快速向量化路径：样本数 < 3（或 tol <= 0）直接通过前缀和一步算均值，零 Python np.mean 循环
+    # 快速向量化路径：样本数 < 3（或 tol <= 0）按权重前缀和一步算加权均值，避免异权同母线被低权偏置表拉偏
     small_mask = (group_counts < 3) if tol > 0.0 else np.ones(group_counts.size, dtype=bool)
     if np.any(small_mask):
-        csum = np.empty(sv.size + 1, dtype=np.float64)
-        csum[0] = 0.0
-        np.cumsum(sv, out=csum[1:])
+        w_csum = np.empty(sw.size + 1, dtype=np.float64)
+        w_csum[0] = 0.0
+        np.cumsum(sw, out=w_csum[1:])
+        wv_csum = np.empty(sv.size + 1, dtype=np.float64)
+        wv_csum[0] = 0.0
+        np.cumsum(sw * sv, out=wv_csum[1:])
         s_idx = np.flatnonzero(small_mask)
         s_starts = starts[s_idx]
         s_ends = ends[s_idx]
-        s_means = (csum[s_ends] - csum[s_starts]) / group_counts[s_idx]
+        s_wsum = np.maximum(w_csum[s_ends] - w_csum[s_starts], 1.0e-12)
+        s_means = (wv_csum[s_ends] - wv_csum[s_starts]) / s_wsum
         np.clip(s_means, v_lo, v_hi, out=s_means)
         for c_id, ref_v in zip(group_comps[s_idx].tolist(), s_means.tolist()):
             out[int(c_id)] = float(ref_v)
@@ -11072,10 +11183,22 @@ def select_island_fixed_voltage_reference_buses(
     if tol > 0.0 and not np.all(small_mask):
         large_idx = np.flatnonzero(~small_mask)
         for gi in large_idx.tolist():
-            vals = sv[int(starts[gi]) : int(ends[gi])]
-            med = float(np.median(vals))
-            inliers = vals[np.abs(vals - med) <= tol]
-            ref_v = float(np.mean(inliers)) if inliers.size > 0 else med
+            st_g, en_g = int(starts[gi]), int(ends[gi])
+            vals = sv[st_g:en_g]
+            ws_g = sw[st_g:en_g]
+            # 加权中位数（兼容异权同母线）+ outlier_tol 内点加权均值
+            ord_g = np.argsort(vals)
+            v_s = vals[ord_g]
+            w_s = ws_g[ord_g]
+            cum_w = np.cumsum(w_s)
+            med_pos = int(np.searchsorted(cum_w, 0.5 * float(cum_w[-1])))
+            med = float(v_s[min(med_pos, v_s.size - 1)])
+            in_m = np.abs(vals - med) <= tol
+            if np.any(in_m):
+                w_in = ws_g[in_m]
+                ref_v = float(np.dot(w_in, vals[in_m]) / max(float(np.sum(w_in)), 1.0e-12))
+            else:
+                ref_v = med
             out[int(group_comps[gi])] = min(max(ref_v, v_lo), v_hi)
     return out
 

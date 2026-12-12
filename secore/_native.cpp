@@ -2569,7 +2569,28 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
         val_out[parsed_rows] = val_v;
 
         const std::string_view valid_tok = row_toks[static_cast<size_t>(valid_pos)];
-        uint8_t is_valid = (valid_tok.size() == 1 && valid_tok[0] == '1') ? 1 : 0;
+        uint8_t is_valid = 0;
+        if (
+            (valid_tok.size() == 1 && valid_tok[0] == '1')
+            || valid_tok == "1.0"
+            || valid_tok == "true"
+            || valid_tok == "True"
+            || valid_tok == "TRUE"
+        ) {
+            is_valid = 1;
+        } else if (
+            (valid_tok.size() == 1 && valid_tok[0] == '0')
+            || valid_tok == "0.0"
+            || valid_tok == "false"
+            || valid_tok == "False"
+            || valid_tok == "FALSE"
+        ) {
+            is_valid = 0;
+        } else {
+            // 非常规 valid 标记回退 Python 解析器，严禁静默清空整表
+            ok = false;
+            break;
+        }
 
         if (st_pos >= 0) {
             const std::string_view st_tok = row_toks[static_cast<size_t>(st_pos)];
@@ -2594,6 +2615,9 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
                 last_st_tok = st_tok;
                 last_st_code = sc;
                 has_last_st = true;
+            }
+            if (!is_valid && sc == status_normal) {
+                sc = static_cast<int16_t>(status_invalid);
             }
             st_out[parsed_rows] = sc;
             if (sc == status_invalid || sc == status_removed) {
@@ -2931,10 +2955,26 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
     const double* he_amb = static_cast<const double*>(g_ha.view.buf);
     double* out = static_cast<double*>(g_out.view.buf);
 
-    const double inv_2eps = 1.0 / (2.0 * eps_q);
-    const double inv_mreg2 = 1.0 / (m_reg * m_reg);
     bool bounds_ok = true;
     bool alloc_failed = false;
+    // 无下溢、活跃区精确无偏 C^1 迎风权重与正则化热损流量：
+    //   q >= eps_q 时 w_up(q) == q（多入流汇合节点在真值处严格零偏置）；
+    //   0 < q < eps_q 时采用单调 C^1 三次 Hermite 过渡 w_up(q) = q * (3 t^2 - 2 t^3), t = q / eps_q；
+    //   m_tilde 改用无下溢比值 r = q / m_reg 防止 m_reg < 1e-154 时 1/(m_reg^2) 溢出产生 NaN。
+    auto calc_w_up = [eps_q](double q_in) -> double {
+        if (q_in >= eps_q) {
+            return q_in;
+        }
+        const double t = q_in / eps_q;
+        return q_in * t * t * (3.0 - 2.0 * t);
+    };
+    auto calc_m_tilde = [m_reg](double q_in) -> double {
+        if (q_in >= m_reg) {
+            return q_in;
+        }
+        const double r = q_in / m_reg;
+        return 0.5 * m_reg * (1.0 + r * r);
+    };
     Py_BEGIN_ALLOW_THREADS
     try {
         std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
@@ -2974,14 +3014,14 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
                     if (!(q_in > 0.0)) {
                         continue;
                     }
-                    const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                    const double w_up = calc_w_up(q_in);
                     if (!(std::isnan(w_up) || w_up > 0.0)) {
                         continue;
                     }
                     const int64_t k = he_k.ptr[idx];
                     const double u_self = x[self_col.ptr[k]];
                     const double u_other = x[other_col.ptr[idx]];
-                    const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
+                    const double m_tilde = calc_m_tilde(q_in);
                     const double em1 = std::expm1(-he_loss[idx] / m_tilde);
                     const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
                     he_w_buf[static_cast<size_t>(idx)] = w_up;
@@ -3007,14 +3047,14 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
                     if (!(q_in > 0.0)) {
                         continue;
                     }
-                    const double w_up = (q_in >= eps_q) ? (q_in - 0.5 * eps_q) : (q_in * q_in * inv_2eps);
+                    const double w_up = calc_w_up(q_in);
                     if (!(std::isnan(w_up) || w_up > 0.0)) {
                         continue;
                     }
                     const int64_t k = he_k.ptr[idx];
                     const double u_self = x[self_col.ptr[k]];
                     const double u_other = x[other_col.ptr[idx]];
-                    const double m_tilde = (q_in >= m_reg) ? q_in : (0.5 * m_reg * (1.0 + q_in * q_in * inv_mreg2));
+                    const double m_tilde = calc_m_tilde(q_in);
                     const double em1 = std::expm1(-he_loss[idx] / m_tilde);
                     const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
                     w_up_sum[static_cast<size_t>(k)] += w_up;

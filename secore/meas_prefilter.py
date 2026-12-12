@@ -457,25 +457,32 @@ def set_prefilter_reasons(
 
 
 def resolve_table_device_names_for_rows(table: MeasurementTable, rows: np.ndarray) -> Sequence[str]:
-    """按需解析 MeasurementTable 指定行的设备名称，兼容压缩词典列与对象字符串列。"""
+    """按需解析 MeasurementTable 指定行的设备名称，兼容压缩词典列与对象字符串列，严防负索引回绕。"""
     rows = np.asarray(rows, dtype=np.intp)
     if rows.size == 0:
         return ()
     dev_name_arr = getattr(table, "device_name", None)
-    if dev_name_arr is not None and int(np.asarray(dev_name_arr).size) > int(rows.max()):
-        return [str(x) for x in np.asarray(dev_name_arr)[rows].tolist()]
+    if dev_name_arr is not None:
+        dn_arr = np.asarray(dev_name_arr)
+        n_dn = int(dn_arr.size)
+        if n_dn > 0:
+            return [str(dn_arr[r]) if 0 <= int(r) < n_dn else "" for r in rows.tolist()]
     dn_id = getattr(table, "device_name_id", None)
     dn_vocab = getattr(table, "device_names", None)
-    if (
-        dn_id is not None
-        and dn_vocab is not None
-        and int(np.asarray(dn_id).size) > int(rows.max())
-        and int(np.asarray(dn_vocab).size) > 0
-    ):
+    if dn_id is not None and dn_vocab is not None and int(np.asarray(dn_vocab).size) > 0:
         vocab = [str(x) for x in np.asarray(dn_vocab, dtype=object).tolist()]
         n_vocab = len(vocab)
-        ids = np.asarray(dn_id, dtype=np.int64)[rows].tolist()
-        return [vocab[i] if 0 <= i < n_vocab else "" for i in ids]
+        id_arr = np.asarray(dn_id, dtype=np.int64)
+        n_id = int(id_arr.size)
+        out: List[str] = []
+        for r in rows.tolist():
+            ri = int(r)
+            if 0 <= ri < n_id:
+                vid = int(id_arr[ri])
+                out.append(vocab[vid] if 0 <= vid < n_vocab else "")
+            else:
+                out.append("")
+        return out
     return [""] * int(rows.size)
 
 
@@ -495,13 +502,16 @@ def match_dead_island_rows(
         return matched, scales
     names = resolve_table_device_names_for_rows(table, rows)
     rows_p = rows.astype(np.intp, copy=False)
-    codes = np.asarray(device_type_code, dtype=np.int16)[rows_p].tolist()
+    dt_arr = np.asarray(device_type_code, dtype=np.int16)
+    n_dt = int(dt_arr.size)
+    codes = [int(dt_arr[r]) if 0 <= int(r) < n_dt else 0 for r in rows_p.tolist()]
     raw_mt = getattr(table, "meas_type_code", None)
-    mtypes = (
-        np.asarray(raw_mt, dtype=np.int16)[rows_p].tolist()
-        if raw_mt is not None and int(np.asarray(raw_mt).size) > int(rows.max())
-        else [0] * n_cand
-    )
+    if raw_mt is not None:
+        mt_arr = np.asarray(raw_mt, dtype=np.int16)
+        n_mt = int(mt_arr.size)
+        mtypes = [int(mt_arr[r]) if 0 <= int(r) < n_mt else 0 for r in rows_p.tolist()]
+    else:
+        mtypes = [0] * n_cand
     for pos, (code, name, mt) in enumerate(zip(codes, names, mtypes)):
         if not name:
             continue
@@ -1033,9 +1043,11 @@ def apply_electric_cross_measurement_prefilter(
                 tol = max(float(pvi_rel) * scale, float(pvi_abs))
                 if err <= tol:
                     continue
-                # 1) 电压明确超出合理电压窗（优先复用参数电压界并至少放宽至 [0.55, 1.45] 避免重负荷低压误杀）
-                v_lo_chk = min(0.55, float(v_min_pu) if v_min_pu is not None else 0.55)
-                v_hi_chk = max(1.45, float(v_max_pu) if v_max_pu is not None else 1.45)
+                # 1) 电压明确超出合理内窗（取配置界与 [0.55, 1.45] 的交集防配置界过宽使检查失效；防止把坏电压引发的 P != V*I 归咎于健康功率表）
+                v_lo_chk = max(0.55, float(v_min_pu)) if v_min_pu is not None else 0.55
+                v_hi_chk = min(1.45, float(v_max_pu)) if v_max_pu is not None else 1.45
+                if v_lo_chk >= v_hi_chk:
+                    v_lo_chk, v_hi_chk = 0.55, 1.45
                 v_bad = [r_v for r_v in v_list if (float(value[r_v]) < v_lo_chk or float(value[r_v]) > v_hi_chk)]
                 if v_bad:
                     bad_pvi_rows.extend(v_bad)
@@ -1503,11 +1515,25 @@ def prefilter_multi_energy_coupling_measurements(
             continue
         sp = getattr(plan, "controlled_setpoint", None)
         has_sp = sp is not None and np.isfinite(float(sp)) and abs(float(sp)) > 1.0e-6
-        # 若双端实测本身能量守恒自洽（p_hi / p_lo <= 1.5），说明处于相对设定值的真实反向工况而非坏数据，禁止误删
-        ends_self_consistent = (p_lo > 1.0e-4) and ((p_hi / p_lo) <= 1.5)
+        # 仅当双端幅值守恒(p_hi/p_lo<=1.5)且受控端与从属端方向符号自洽时，才认定为真实反向运行工况；
+        # 若受控端相对设定值异号但从属端保持同向（如单端 CT/流量计极性反接），不得被幅值比自洽短路屏蔽！
+        med_c_signed = float(np.median(zc_vals))
+        med_d_signed = float(np.median(zd_vals))
+        dep_sp = getattr(plan, "dependent_setpoint", None)
+        has_dep_sp = dep_sp is not None and np.isfinite(float(dep_sp)) and abs(float(dep_sp)) > 1.0e-6
+        if has_sp and has_dep_sp:
+            expected_sign_rel = 1.0 if (float(sp) * float(dep_sp) >= 0.0) else -1.0
+        else:
+            raw_sign_rel = getattr(plan, "sign_relation", None)
+            expected_sign_rel = (
+                (1.0 if float(raw_sign_rel) >= 0.0 else -1.0)
+                if (raw_sign_rel is not None and np.isfinite(float(raw_sign_rel)) and float(raw_sign_rel) != 0.0)
+                else 1.0
+            )
+        signs_consistent = (med_c_signed * med_d_signed * expected_sign_rel) > 0.0
+        ends_self_consistent = (p_lo > 1.0e-4) and ((p_hi / p_lo) <= 1.5) and signs_consistent
         sign_conflict = False
         if has_sp and p_lo > 1.0e-2 and not ends_self_consistent:
-            med_c_signed = float(np.median(zc_vals))
             if med_c_signed * float(sp) < 0.0 and abs(med_c_signed) * s_c > 0.1 * abs(float(sp)) * s_c:
                 sign_conflict = True
         if sign_conflict and has_sp:
@@ -1546,10 +1572,11 @@ def check_single_fluid_measurement_prefilter(
     device_limit_lo: Optional[float] = None,
     device_limit_hi: Optional[float] = None,
     symmetric_upper: bool = False,
+    allow_pseudo: bool = True,
 ) -> str:
     """对象回退路径下的单条流体量测预过滤判定，返回空串表示通过，否则返回具体原因。"""
     st = int(status)
-    if st != MEAS_STATUS_NORMAL:
+    if st != MEAS_STATUS_NORMAL and not (allow_pseudo and st == MEAS_STATUS_PSEUDO):
         if bool(valid) or st != MEAS_STATUS_INVALID:
             return REASON_ABNORMAL_STATUS
         return REASON_INVALID
@@ -1636,6 +1663,9 @@ def tag_dead_island_unavailable_rows(
     if rows.size == 0 or not dead_device_names_by_type:
         return reasons
     n_rows = int(np.asarray(table.idx).size)
+    rows = rows[(rows >= 0) & (rows < n_rows)]
+    if rows.size == 0:
+        return reasons
     raw_dt = getattr(table, "device_type_code", None)
     dt_code = np.zeros(n_rows, dtype=np.int16) if raw_dt is None else np.asarray(raw_dt, dtype=np.int16)
     raw_mt = getattr(table, "meas_type_code", None)

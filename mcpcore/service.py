@@ -239,7 +239,13 @@ def _validate_mcp_path(
     allowed_suffixes: Optional[Sequence[str]] = None,
 ) -> Path:
     """校验 MCP 工具读写路径位于对应白名单内，禁止 Path Traversal、符号链接逃逸、隐藏敏感文件(.env等)读取与覆写项目源码。"""
-    candidate = resolve_project_file(path) if resolve_project else Path(path)
+    raw_p = Path(path)
+    if resolve_project:
+        candidate = resolve_project_file(path)
+    elif for_write and not raw_p.is_absolute():
+        candidate = PROJECT_ROOT / raw_p
+    else:
+        candidate = raw_p
     raw_expanded = candidate.expanduser()
     try:
         # 悬空符号链接 exists() 返回 False，直接判断 is_symlink() 防止先建悬空链接再写入目标外文件
@@ -404,6 +410,12 @@ def _materialize_input_file(
         yield resolved
         return
     if inline_text is not None:
+        if not isinstance(inline_text, str):
+            raise ValueError(f"{label} 内联文本必须为字符串。")
+        if "\x00" in inline_text:
+            raise ValueError(f"{label} 内联文本包含非法 NUL 字节。")
+        if len(inline_text.encode("utf-8")) > 64 * 1024 * 1024:
+            raise ValueError(f"{label} 内联文本超过 64 MB 安全上限。")
         with tempfile.TemporaryDirectory(prefix="energy_mcp_") as tmp_dir:
             tmp_path = Path(tmp_dir) / f"inline{suffix}"
             tmp_path.write_text(inline_text, encoding="utf-8")
@@ -703,7 +715,12 @@ def run_power_flow(
         def _sum_alive_p(items) -> float:
             total = 0.0
             for obj in items:
-                if int(getattr(obj, "run_stat", 1) or 0) != 1 or not bool(getattr(obj, "is_alive", True)):
+                raw_rs = getattr(obj, "run_stat", 1)
+                try:
+                    rs_int = int(float(1 if raw_rs in (None, "") else raw_rs))
+                except (TypeError, ValueError):
+                    rs_int = 0
+                if rs_int != 1 or not bool(getattr(obj, "is_alive", True)):
                     continue
                 p_val = getattr(obj, "p", None)
                 if p_val is None:

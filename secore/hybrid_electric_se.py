@@ -11200,14 +11200,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
         )
         cur_row_thr: Optional[np.ndarray] = None
-        cur_row_thr_key: Optional[Tuple[int, int, float]] = None
+        cur_row_thr_key: Optional[Tuple[int, int, float, int]] = None
+        cur_row_thr_epoch: int = 0
+        demoted_pseudo_rows_h: Set[int] = set()
 
         def _extract_hyb_factor(res_obj: Optional[EstimateResult]):
             return extract_electric_bdr_factor(self, res_obj, key_by_H=True)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
             nonlocal cur_row_thr, cur_row_thr_key
-            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)))
+            res_hash = int(np.sum(np.abs(res_obj.residual)) * 1e6) if (res_obj.residual is not None and res_obj.residual.size) else 0
+            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)), (cur_row_thr_epoch << 20) ^ (res_hash & 0xFFFFF))
             if cur_row_thr is not None and cur_row_thr_key == thr_key:
                 return cur_row_thr
             z_tbl_v = (
@@ -11410,8 +11413,24 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     hyb_severe_init_state = True
                 if (not hyb_severe_init_state) and a_chk_h.size and float(np.max(np.abs(result.x[a_chk_h]))) >= 0.45:
                     hyb_severe_init_state = True
-            elif a_chk_h.size and float(np.max(np.abs(result.x[a_chk_h]))) >= 1.20:
-                hyb_severe_init_state = True
+            elif a_chk_h.size:
+                # 消除对绝对参考相角的硬阈值 1.20 rad 误判：仅在逼近相角物理限幅或支路两端相角差超 pi/2 时判为严重畸变
+                ap_h_vals = result.x[a_chk_h]
+                if (
+                    float(ap_h_vals.min()) <= float(self.angle_min_rad) + 0.10
+                    or float(ap_h_vals.max()) >= float(self.angle_max_rad) - 0.10
+                ):
+                    hyb_severe_init_state = True
+                elif getattr(self, "_ac_branch_i_pos", None) is not None and getattr(self, "_ac_branch_j_pos", None) is not None:
+                    _bi_h = np.asarray(self._ac_branch_i_pos, dtype=np.int64)
+                    _bj_h = np.asarray(self._ac_branch_j_pos, dtype=np.int64)
+                    if _bi_h.size > 0 and _bi_h.size == _bj_h.size and raw_th_h.size > 0:
+                        _ci_h = raw_th_h[_bi_h]
+                        _cj_h = raw_th_h[_bj_h]
+                        _ti_h = np.where((_ci_h >= 0) & (_ci_h < result.x.size), result.x[np.clip(_ci_h, 0, result.x.size - 1)], 0.0)
+                        _tj_h = np.where((_cj_h >= 0) & (_cj_h < result.x.size), result.x[np.clip(_cj_h, 0, result.x.size - 1)], 0.0)
+                        if float(np.max(np.abs(_ti_h - _tj_h))) > (0.5 * np.pi):
+                            hyb_severe_init_state = True
         base_z_hyb_w = (
             np.asarray(base_table.value, dtype=np.float64)
             if base_table is not None
@@ -11672,7 +11691,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
 
             def _slice_hyb(keep_rows: np.ndarray):
                 s_meas = take_measurement_view(base_measurements, keep_rows)
-                return getattr(s_meas, "table", None), None, ([] if array_only_result else s_meas)
+                tbl_s = getattr(s_meas, "table", None)
+                if demoted_pseudo_rows_h and tbl_s is not None and hasattr(tbl_s, "status_code") and tbl_s.status_code is not None:
+                    st_s = np.asarray(tbl_s.status_code, dtype=np.int16).copy()
+                    for k_pos, orig_r in enumerate(keep_rows.tolist()):
+                        if int(orig_r) in demoted_pseudo_rows_h:
+                            st_s[k_pos] = MEAS_STATUS_PSEUDO
+                    tbl_s.status_code = st_s
+                return tbl_s, None, ([] if array_only_result else s_meas)
 
             return finalize_masked_electric_result(
                 self,
@@ -11804,6 +11830,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 cols_r = indices_h[indptr_h[r_i] : indptr_h[r_i + 1]]
                                 if cols_r.size > 0:
                                     touched_state[cols_r] = True
+                        # 同步把被删行触及的交流相角列映射回同母线交流电压列，防止相角耦合行关联的贴墙母线漏复位
+                        raw_ac_v_w = np.asarray(getattr(self, "ac_voltage_state_col", np.asarray([], dtype=np.int32)), dtype=np.int32)
+                        if raw_ac_th.size > 0 and raw_ac_v_w.size == raw_ac_th.size:
+                            _m_av_h = (raw_ac_th >= 0) & (raw_ac_th < touched_state.size) & (raw_ac_v_w >= 0) & (raw_ac_v_w < touched_state.size)
+                            if np.any(_m_av_h):
+                                _th_touched = touched_state[raw_ac_th[_m_av_h]]
+                                if np.any(_th_touched):
+                                    touched_state[raw_ac_v_w[_m_av_h][_th_touched]] = True
                         touched_v = touched_state[v_cols]
                         reset_mask = pin_mask & touched_v
                         has_retained_wall = bool(np.any(pin_mask & (~touched_v)))
@@ -11836,12 +11870,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             result = new_res
             if update_x0 and _can_warm_start_from(result):
                 x0 = result.x.copy()
-            fac_e = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = (
-                fac_e[1]
-                if (fac_e is not None and result.H is not None and fac_e[0] == id(result.H))
-                else None
-            )
+            cur_factor = _extract_hyb_factor(result)
             cur_leverage = None
             _reset_anchor(result, cur_factor, None)
             bad_items = []
@@ -12155,6 +12184,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     base_z_vec, _ = self._measurement_vectors(base_measurements)
                                     masked_values = np.asarray(base_z_vec, dtype=np.float64).copy()
                                 masked_values[r_i] = 1.0
+                                demoted_pseudo_rows_h.add(int(r_i))
                                 boosted = True
             if not boosted:
                 return False
@@ -12630,7 +12660,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             ):
                 """对已接受的批删/单删结果执行统一低成本筛查与精确复检兜底（委托公共 se_bdr_engine）。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid, cur_row_thr
-                nonlocal last_hyb_exact_checked_len
+                nonlocal last_hyb_exact_checked_len, cur_row_thr_epoch, cur_row_thr_key
 
                 def _ref_fac(tf):
                     nonlocal cur_factor, result
@@ -12685,6 +12715,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 last_hyb_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
                     _new_rt = out_scr["cur_row_thr"]
+                    _thr_pair_h = getattr(self, "_last_adaptive_bad_threshold", None)
+                    _eff_thr_h = (
+                        float(_thr_pair_h[1])
+                        if (isinstance(_thr_pair_h, tuple) and len(_thr_pair_h) >= 2 and np.isfinite(float(_thr_pair_h[1])))
+                        else float(threshold)
+                    )
                     if (
                         _new_rt is not None
                         and cur_row_thr is not None
@@ -12696,10 +12732,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         cur_row_thr = _merged_rt
                     elif _new_rt is None and cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
                         _merged_rt = np.asarray(cur_row_thr, dtype=np.float64).copy()
-                        _merged_rt[active_mask] = float(base_threshold)
+                        _merged_rt[active_mask] = _eff_thr_h
                         cur_row_thr = _merged_rt
                     else:
                         cur_row_thr = _new_rt
+                    cur_row_thr_epoch += 1
+                    cur_row_thr_key = None
                 return out_scr["early_done"]
             accepted_removal = False
             early_clean_done = False
@@ -12874,8 +12912,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                     result = re_res_h
                                     weight_boosted = True
                                     need_slice_finalize = True
-                                    fe_r = getattr(self, "_last_estimate_cholmod_factor", None)
-                                    cur_factor = fe_r[1] if (fe_r is not None and result.H is not None and fe_r[0] == id(result.H)) else None
+                                    cur_factor = _extract_hyb_factor(result)
                                     cur_leverage = None
                                     _reset_anchor(result, cur_factor, None)
                                     anchor_u_cache.clear()
@@ -12995,6 +13032,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 mid_hyb_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_mid_batch_iter_cap, int(self.max_iter))
                             else:
                                 mid_hyb_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_init_iter_cap, int(self.max_iter))
+                            _hyb_batch_snap = snapshot_electric_bdr_runtime(self)
                             trial_result = self.estimate(
                                 measurements=base_measurements,
                                 x0=trial_x0,
@@ -13031,10 +13069,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             batch_sing = _removal_causes_singularity(trial_result, result)
                             if batch_sing or trial_conv_rejected:
                                 for rp in batch_rows:
-                                    masked_weights[rp] = effective_base_weights[rp]
+                                    masked_weights[rp] = prev_weights[rp]
                                     active_mask[rp] = True
-                                if getattr(trial_result, "_inplace_factor_modified", True):
+                                _inv_hb = bool(getattr(trial_result, "_inplace_factor_modified", True))
+                                restore_electric_bdr_runtime(self, _hyb_batch_snap, invalidate_factors=_inv_hb)
+                                if _inv_hb:
                                     cur_factor = None
+                                    full_normalized_valid = False
                                     _reset_anchor(result, None, None)
                                     anchor_u_cache.clear()
                                 shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
@@ -13211,6 +13252,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     rm_profile.bdr_mid_single_iter_cap,
                     int(self.max_iter),
                 )
+                _hyb_single_snap = snapshot_electric_bdr_runtime(self)
                 trial_result = self.estimate(
                     measurements=base_measurements,
                     x0=trial_x0,
@@ -13249,8 +13291,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 )
                 single_sing = _removal_causes_singularity(trial_result, result)
                 if single_sing or single_conv_rejected:
-                    # O(1) 零拷贝回滚临界量测并标记保护，严防排除坏数据导致原问题奇异
-                    masked_weights[remove_pos] = effective_base_weights[remove_pos]
+                    # 事务回滚临界量测、历史权重与运行时因子缓存，严防残留失败试算因子
+                    masked_weights[remove_pos] = prev_weights[remove_pos]
                     active_mask[remove_pos] = True
                     fallback_cap_hopeless = (
                         _hybrid_fallback_cap_guard_enabled()
@@ -13263,8 +13305,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     )
                     if not fallback_cap_hopeless:
                         protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
-                    if getattr(trial_result, "_inplace_factor_modified", True):
+                    _inv_hs = bool(getattr(trial_result, "_inplace_factor_modified", True))
+                    restore_electric_bdr_runtime(self, _hyb_single_snap, invalidate_factors=_inv_hs)
+                    if _inv_hs:
                         cur_factor = None
+                        full_normalized_valid = False
                         _reset_anchor(result, None, None)
                         anchor_u_cache.clear()
                     shared_aat_solver = ensure_usable_aat_solver(shared_aat_solver, assume_fixed_pattern=True)
@@ -13505,7 +13550,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     _shared_aat_solver=None,
                     _shared_aat_plan=None,
                     _skip_terminal_alm=True,
-                    _max_iter_cap=min(int(self.max_iter), 20),
+                    _max_iter_cap=int(self.max_iter),
                     _allow_bdr_coarse_stop=False,
                 ),
                 snapshot_fn=_snap_hy_ra,

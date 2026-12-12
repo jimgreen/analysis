@@ -701,9 +701,11 @@ def _assign_current_if_present(
 def _voltage_set_column(table_rows, columns, attr: str, node_values: np.ndarray, raw_vbase_by_idx: Dict[int, float]) -> np.ndarray:
     if attr not in columns:
         return np.ones(len(table_rows), dtype=np.float64)
-    raw = _float_column(table_rows, columns, attr, 1.0)
+    # 缺失值读作 NaN 并直接回填标幺 1.0，避免按 1.0 kV 除以 vbase 产生 1/vbase 的错误标幺电压
+    raw = _float_column(table_rows, columns, attr, np.nan)
     raw_vbase = _raw_vbase_by_node(node_values.astype(np.int64, copy=False), raw_vbase_by_idx)
-    return np.divide(raw, raw_vbase, out=np.ones_like(raw), where=np.abs(raw_vbase) > 1e-12)
+    valid = np.isfinite(raw) & (np.abs(raw_vbase) > 1e-12)
+    return np.divide(raw, raw_vbase, out=np.ones_like(raw, dtype=np.float64), where=valid)
 
 
 def _value(obj, attr: str, default=0.0):

@@ -500,13 +500,28 @@ def run_initial_robust_warmup_stage(
             warm_rejected_as_worse = True
 
     # 仅在 Huber 预热态处于物理健康域（或仅极少量局部越界且热启动确有进展）时采信其离群残差；
-    # 若当前状态本身已物理健康、而 Huber 预热与热启重算落入显著更差盆地（warm_rejected_as_worse 且目标恶化），
-    # 严禁将漂移态假离群清单交付首轮硬删或覆写当前健康 result，防止大面积误杀高权健康测点。
+    # 若当前状态本身电压全在物理健康窗内且目标值有限，而 Huber 预热落入显著更差盆地（目标恶化 >1.5x 或新增贴墙电压节点），
+    # 严禁将劣化态假离群清单交付首轮硬删或反向覆写当前健康 result，防止大面积误杀高权健康测点。
+    _cur_v_wall_cnt = 0
+    _cur_v_ok_hard = False
+    if v_chk_anom is not None and v_chk_anom.size > 0 and np.all(np.isfinite(v_chk_anom)):
+        _cur_v_wall_cnt = int(
+            np.count_nonzero((v_chk_anom < float(v_min) + 0.05) | (v_chk_anom > float(v_max) - 0.05))
+        )
+        _cur_v_ok_hard = _cur_v_wall_cnt == 0
     hub_basin_degraded = bool(
-        warm_rejected_as_worse
-        and cur_state_healthy
-        and np.isfinite(cur_obj_before_hub)
-        and (hub_wls_obj > 2.0 * cur_obj_before_hub + 10.0)
+        np.isfinite(cur_obj_before_hub)
+        and (
+            (warm_rejected_as_worse and cur_state_healthy and (hub_wls_obj > 1.5 * cur_obj_before_hub + 10.0))
+            or (
+                _cur_v_ok_hard
+                and (not conv_anomaly)
+                and (
+                    (np.isfinite(hub_wls_obj) and hub_wls_obj > 1.5 * cur_obj_before_hub + 10.0)
+                    or (n_v_oob_hub > _cur_v_wall_cnt)
+                )
+            )
+        )
     )
     hub_items_trusted = bool(
         (not hub_basin_degraded)
@@ -1139,6 +1154,7 @@ def run_transactional_post_bdr_re_inclusion(
         )
         ra_pos: List[int] = []
         ra_rows: List[int] = []
+        ra_scores: List[float] = []
         seen_ra_rows: Set[int] = set()
         for pos_i, row_i in enumerate(removed_rows_by_pos):
             r_int = int(row_i)
@@ -1157,57 +1173,75 @@ def run_transactional_post_bdr_re_inclusion(
                 _ft_v = float(removed_row_thresholds[r_int])
                 if np.isfinite(_ft_v) and _ft_v > 0.0:
                     tau_i_t = min(tau_i_t, _ft_v)
+            u_rel_i = math.sqrt(w_orig) * abs(rp) / max(tau_i_t, 1.0e-12) if np.isfinite(rp) else float("inf")
             if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= float(ratio) * tau_i_t:
                 ra_pos.append(pos_i)
                 if r_int not in seen_ra_rows:
                     seen_ra_rows.add(r_int)
                     ra_rows.append(r_int)
+                    ra_scores.append(u_rel_i)
         if not ra_rows:
             return False, result, [], []
-        snap = snapshot_fn() if snapshot_fn is not None else None
-        accepted = False
-        try:
-            trial_res = run_trial_fn(ra_rows)
-            if (
-                trial_res is not None
-                and bool(getattr(trial_res, "converged", False))
-                and trial_res.x is not None
-                and np.all(np.isfinite(trial_res.x))
-            ):
-                trial_r_sub = extract_trial_residuals_fn(trial_res, ra_rows)
-                if trial_r_sub is not None and int(trial_r_sub.size) == len(ra_rows):
-                    u_new = np.sqrt(np.maximum(w_arr[ra_rows], 0.0)) * np.abs(np.asarray(trial_r_sub, dtype=np.float64))
-                    orig_obj = float(getattr(result, "objective", float("inf")))
-                    trial_obj = float(getattr(trial_res, "objective", float("inf")))
-                    if rt_arr_t is not None:
-                        _rt_sub = rt_arr_t[np.asarray(ra_rows, dtype=np.intp)]
-                        tau_sub = np.where(np.isfinite(_rt_sub) & (_rt_sub > 0.0), _rt_sub, tau)
-                    else:
-                        tau_sub = np.full(len(ra_rows), tau, dtype=np.float64)
-                    if removed_row_thresholds:
-                        for _k_ra, _r_ra in enumerate(ra_rows):
-                            if _r_ra in removed_row_thresholds:
-                                _ft_sub = float(removed_row_thresholds[_r_ra])
-                                if np.isfinite(_ft_sub) and _ft_sub > 0.0:
-                                    tau_sub[_k_ra] = min(float(tau_sub[_k_ra]), _ft_sub)
-                    # 按 objective_scale 对齐目标增幅上界：orig_obj 非有限时不绕过护栏，改以纯增幅上限约束
-                    add_cap = (1.6 * max(float(objective_scale), 0.25)) * float(np.dot(tau_sub, tau_sub))
-                    if np.isfinite(orig_obj):
-                        obj_cap = max(orig_obj * 1.5 + 1.0e-2, orig_obj + add_cap)
-                    else:
-                        obj_cap = add_cap + 1.0e-2
-                    if (
-                        np.all(np.isfinite(u_new))
-                        and bool(np.all(u_new <= float(max_u_ratio) * tau_sub))
-                        and np.isfinite(trial_obj)
-                        and trial_obj <= obj_cap
-                    ):
-                        accepted = True
-            if accepted:
-                return True, trial_res, ra_pos, ra_rows
-        finally:
-            if not accepted and rollback_fn is not None:
-                rollback_fn(snap)
+
+        def _try_reinclusion_subset(sub_pos: List[int], sub_rows: List[int]) -> Tuple[bool, Any]:
+            snap = snapshot_fn() if snapshot_fn is not None else None
+            acc_sub = False
+            trial_sub = None
+            try:
+                trial_sub = run_trial_fn(sub_rows)
+                if (
+                    trial_sub is not None
+                    and bool(getattr(trial_sub, "converged", False))
+                    and trial_sub.x is not None
+                    and np.all(np.isfinite(trial_sub.x))
+                ):
+                    trial_r_sub = extract_trial_residuals_fn(trial_sub, sub_rows)
+                    if trial_r_sub is not None and int(trial_r_sub.size) == len(sub_rows):
+                        u_new = np.sqrt(np.maximum(w_arr[sub_rows], 0.0)) * np.abs(np.asarray(trial_r_sub, dtype=np.float64))
+                        orig_obj = float(getattr(result, "objective", float("inf")))
+                        trial_obj = float(getattr(trial_sub, "objective", float("inf")))
+                        if rt_arr_t is not None:
+                            _rt_sub = rt_arr_t[np.asarray(sub_rows, dtype=np.intp)]
+                            tau_sub = np.where(np.isfinite(_rt_sub) & (_rt_sub > 0.0), _rt_sub, tau)
+                        else:
+                            tau_sub = np.full(len(sub_rows), tau, dtype=np.float64)
+                        if removed_row_thresholds:
+                            for _k_ra, _r_ra in enumerate(sub_rows):
+                                if _r_ra in removed_row_thresholds:
+                                    _ft_sub = float(removed_row_thresholds[_r_ra])
+                                    if np.isfinite(_ft_sub) and _ft_sub > 0.0:
+                                        tau_sub[_k_ra] = min(float(tau_sub[_k_ra]), _ft_sub)
+                        add_cap = (1.6 * max(float(objective_scale), 0.25)) * float(np.dot(tau_sub, tau_sub))
+                        if np.isfinite(orig_obj):
+                            obj_cap = max(orig_obj * 1.5 + 1.0e-2, orig_obj + add_cap)
+                        else:
+                            obj_cap = add_cap + 1.0e-2
+                        if (
+                            np.all(np.isfinite(u_new))
+                            and bool(np.all(u_new <= float(max_u_ratio) * tau_sub))
+                            and np.isfinite(trial_obj)
+                            and trial_obj <= obj_cap
+                        ):
+                            acc_sub = True
+                return acc_sub, trial_sub
+            finally:
+                if not acc_sub and rollback_fn is not None:
+                    rollback_fn(snap)
+
+        ok_full, res_full = _try_reinclusion_subset(ra_pos, ra_rows)
+        if ok_full:
+            return True, res_full, ra_pos, ra_rows
+        # 整批重纳入未收敛或个别边缘行超限时，按归一化残差升序截取前 50% 最一致子集做一次渐进恢复，
+        # 避免因少数临界行拖累而整批放弃数十条健康测点。
+        if len(ra_rows) >= 4:
+            half_n = max(1, len(ra_rows) // 2)
+            row_order = sorted(range(len(ra_rows)), key=lambda k: ra_scores[k])[:half_n]
+            sub_rows_h = [ra_rows[k] for k in row_order]
+            sub_row_set = set(sub_rows_h)
+            sub_pos_h = [pos_i for pos_i in ra_pos if int(removed_rows_by_pos[pos_i]) in sub_row_set]
+            ok_half, res_half = _try_reinclusion_subset(sub_pos_h, sub_rows_h)
+            if ok_half:
+                return True, res_half, sub_pos_h, sub_rows_h
     except Exception as _sup_exc:
         warn_suppressed_exception("终解后验一致性重纳入", _sup_exc)
     return False, result, [], []
@@ -3122,9 +3156,12 @@ def restore_electric_bdr_runtime(
         estimator._last_bad_data_cache = snap[7]
         cur_bmem = getattr(estimator, "_bdr_bucket_scale_memory", None)
         saved_bmem = snap[8]
-        if type(cur_bmem) is dict and type(saved_bmem) is dict:
-            cur_bmem.clear()
-            cur_bmem.update(copy.deepcopy(saved_bmem))
+        if isinstance(cur_bmem, dict) and isinstance(saved_bmem, dict) and type(cur_bmem) is type(saved_bmem):
+            try:
+                cur_bmem.clear()
+                cur_bmem.update(copy.deepcopy(saved_bmem))
+            except Exception:
+                estimator._bdr_bucket_scale_memory = copy.deepcopy(saved_bmem)
         else:
             estimator._bdr_bucket_scale_memory = copy.deepcopy(saved_bmem) if isinstance(saved_bmem, dict) else saved_bmem
     if len(snap) >= 11 and isinstance(snap[10], tuple) and len(snap[10]) == 2:

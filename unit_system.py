@@ -100,7 +100,13 @@ def _unit_scale(
             allowed = "/".join(mapping.keys())
             raise RuntimeError(f"Invalid {unit_attr} in <{block_name}>: {unit!r}; expected one of {allowed}")
         return float(mapping[unit]), unit
-    return _positive_float(obj, scale_attr, block_name), default_unit
+    scale_val = _positive_float(obj, scale_attr, block_name)
+    inferred_unit = default_unit
+    for cand_unit, cand_scale in mapping.items():
+        if abs(float(cand_scale) - scale_val) <= 1.0e-12 * max(1.0, abs(scale_val)):
+            inferred_unit = cand_unit
+            break
+    return scale_val, inferred_unit
 
 
 def get_unit_settings(model) -> UnitSettings:
@@ -270,9 +276,9 @@ def normalize_model_named_units(model) -> float:
         if j_scale_base is not None:
             _scale_attr_in_dict(tr, "j_c", j_scale_base)
 
-    three_winding_transformers = getattr(model, "ACThreeWindingTransformer", None)
-    if not three_winding_transformers:
-        three_winding_transformers = getattr(model, "AC3WTransformer", [])
+    three_winding_transformers = list(getattr(model, "ACThreeWindingTransformer", None) or ()) + list(
+        getattr(model, "AC3WTransformer", None) or ()
+    )
     for tr in three_winding_transformers:
         _scale_power_attrs_in_dict(
             tr,

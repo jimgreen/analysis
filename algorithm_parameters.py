@@ -538,10 +538,10 @@ class StateEstimationParameters:
         prefilter_coupling_conflict_ratio: Any = _UNSET,
         zero_impedance_threshold: Optional[float] = None,
     ) -> "StateEstimationParameters":
-        def _opt_float(current: Optional[float], override: Any) -> Optional[float]:
+        def _opt_float(current: Optional[float], override: Any, name: str = "StateEstimationParameters") -> Optional[float]:
             if override is _UNSET:
                 return current
-            return None if override is None else float(override)
+            return None if override is None else _to_non_bool_float(override, name)
 
         resolved_max_remove = (
             self.max_remove
@@ -588,10 +588,10 @@ class StateEstimationParameters:
                 _override_value(self.pseudo_measurement_weight_pq, pseudo_measurement_weight_pq),
                 "StateEstimationParameters.pseudo_measurement_weight_pq",
             ),
-            voltage_min=float(_override_value(self.voltage_min, voltage_min)),
-            voltage_max=float(_override_value(self.voltage_max, voltage_max)),
-            angle_min_deg=float(_override_value(self.angle_min_deg, angle_min_deg)),
-            angle_max_deg=float(_override_value(self.angle_max_deg, angle_max_deg)),
+            voltage_min=_to_non_bool_float(_override_value(self.voltage_min, voltage_min), "StateEstimationParameters.voltage_min"),
+            voltage_max=_to_non_bool_float(_override_value(self.voltage_max, voltage_max), "StateEstimationParameters.voltage_max"),
+            angle_min_deg=_to_non_bool_float(_override_value(self.angle_min_deg, angle_min_deg), "StateEstimationParameters.angle_min_deg"),
+            angle_max_deg=_to_non_bool_float(_override_value(self.angle_max_deg, angle_max_deg), "StateEstimationParameters.angle_max_deg"),
             max_remove_per_round=resolved_per_round,
             enable_measurement_prefilter=bool(
                 _override_value(self.enable_measurement_prefilter, enable_measurement_prefilter)
@@ -600,48 +600,50 @@ class StateEstimationParameters:
                 _override_value(self.enable_device_limit_prefilter, enable_device_limit_prefilter)
             ),
             prefilter_device_limit_factor=_opt_float(
-                self.prefilter_device_limit_factor, prefilter_device_limit_factor
+                self.prefilter_device_limit_factor, prefilter_device_limit_factor, "StateEstimationParameters.prefilter_device_limit_factor"
             ),
-            prefilter_dead_island_zero_tol=float(
-                _override_value(self.prefilter_dead_island_zero_tol, prefilter_dead_island_zero_tol)
+            prefilter_dead_island_zero_tol=_to_non_bool_float(
+                _override_value(self.prefilter_dead_island_zero_tol, prefilter_dead_island_zero_tol),
+                "StateEstimationParameters.prefilter_dead_island_zero_tol",
             ),
-            prefilter_voltage_min_pu=_opt_float(self.prefilter_voltage_min_pu, prefilter_voltage_min_pu),
-            prefilter_voltage_max_pu=_opt_float(self.prefilter_voltage_max_pu, prefilter_voltage_max_pu),
-            prefilter_power_min_pu=_opt_float(self.prefilter_power_min_pu, prefilter_power_min_pu),
-            prefilter_power_max_pu=_opt_float(self.prefilter_power_max_pu, prefilter_power_max_pu),
-            prefilter_ac_current_min_pu=_opt_float(self.prefilter_ac_current_min_pu, prefilter_ac_current_min_pu),
-            prefilter_dc_current_min_pu=_opt_float(self.prefilter_dc_current_min_pu, prefilter_dc_current_min_pu),
-            prefilter_current_max_pu=_opt_float(self.prefilter_current_max_pu, prefilter_current_max_pu),
-            prefilter_pressure_min=_opt_float(self.prefilter_pressure_min, prefilter_pressure_min),
-            prefilter_pressure_max=_opt_float(self.prefilter_pressure_max, prefilter_pressure_max),
-            prefilter_flow_min=_opt_float(self.prefilter_flow_min, prefilter_flow_min),
-            prefilter_flow_max=_opt_float(self.prefilter_flow_max, prefilter_flow_max),
-            prefilter_temperature_min=_opt_float(self.prefilter_temperature_min, prefilter_temperature_min),
-            prefilter_temperature_max=_opt_float(self.prefilter_temperature_max, prefilter_temperature_max),
-            prefilter_enthalpy_min=_opt_float(self.prefilter_enthalpy_min, prefilter_enthalpy_min),
-            prefilter_enthalpy_max=_opt_float(self.prefilter_enthalpy_max, prefilter_enthalpy_max),
-            prefilter_heat_min=_opt_float(self.prefilter_heat_min, prefilter_heat_min),
-            prefilter_heat_max=_opt_float(self.prefilter_heat_max, prefilter_heat_max),
+            prefilter_voltage_min_pu=_opt_float(self.prefilter_voltage_min_pu, prefilter_voltage_min_pu, "StateEstimationParameters.prefilter_voltage_min_pu"),
+            prefilter_voltage_max_pu=_opt_float(self.prefilter_voltage_max_pu, prefilter_voltage_max_pu, "StateEstimationParameters.prefilter_voltage_max_pu"),
+            prefilter_power_min_pu=_opt_float(self.prefilter_power_min_pu, prefilter_power_min_pu, "StateEstimationParameters.prefilter_power_min_pu"),
+            prefilter_power_max_pu=_opt_float(self.prefilter_power_max_pu, prefilter_power_max_pu, "StateEstimationParameters.prefilter_power_max_pu"),
+            prefilter_ac_current_min_pu=_opt_float(self.prefilter_ac_current_min_pu, prefilter_ac_current_min_pu, "StateEstimationParameters.prefilter_ac_current_min_pu"),
+            prefilter_dc_current_min_pu=_opt_float(self.prefilter_dc_current_min_pu, prefilter_dc_current_min_pu, "StateEstimationParameters.prefilter_dc_current_min_pu"),
+            prefilter_current_max_pu=_opt_float(self.prefilter_current_max_pu, prefilter_current_max_pu, "StateEstimationParameters.prefilter_current_max_pu"),
+            prefilter_pressure_min=_opt_float(self.prefilter_pressure_min, prefilter_pressure_min, "StateEstimationParameters.prefilter_pressure_min"),
+            prefilter_pressure_max=_opt_float(self.prefilter_pressure_max, prefilter_pressure_max, "StateEstimationParameters.prefilter_pressure_max"),
+            prefilter_flow_min=_opt_float(self.prefilter_flow_min, prefilter_flow_min, "StateEstimationParameters.prefilter_flow_min"),
+            prefilter_flow_max=_opt_float(self.prefilter_flow_max, prefilter_flow_max, "StateEstimationParameters.prefilter_flow_max"),
+            prefilter_temperature_min=_opt_float(self.prefilter_temperature_min, prefilter_temperature_min, "StateEstimationParameters.prefilter_temperature_min"),
+            prefilter_temperature_max=_opt_float(self.prefilter_temperature_max, prefilter_temperature_max, "StateEstimationParameters.prefilter_temperature_max"),
+            prefilter_enthalpy_min=_opt_float(self.prefilter_enthalpy_min, prefilter_enthalpy_min, "StateEstimationParameters.prefilter_enthalpy_min"),
+            prefilter_enthalpy_max=_opt_float(self.prefilter_enthalpy_max, prefilter_enthalpy_max, "StateEstimationParameters.prefilter_enthalpy_max"),
+            prefilter_heat_min=_opt_float(self.prefilter_heat_min, prefilter_heat_min, "StateEstimationParameters.prefilter_heat_min"),
+            prefilter_heat_max=_opt_float(self.prefilter_heat_max, prefilter_heat_max, "StateEstimationParameters.prefilter_heat_max"),
             enable_cross_measurement_prefilter=bool(
                 _override_value(self.enable_cross_measurement_prefilter, enable_cross_measurement_prefilter)
             ),
             prefilter_voltage_conflict_pu=_opt_float(
-                self.prefilter_voltage_conflict_pu, prefilter_voltage_conflict_pu
+                self.prefilter_voltage_conflict_pu, prefilter_voltage_conflict_pu, "StateEstimationParameters.prefilter_voltage_conflict_pu"
             ),
             prefilter_dc_pvi_rel_tol=_opt_float(
-                self.prefilter_dc_pvi_rel_tol, prefilter_dc_pvi_rel_tol
+                self.prefilter_dc_pvi_rel_tol, prefilter_dc_pvi_rel_tol, "StateEstimationParameters.prefilter_dc_pvi_rel_tol"
             ),
             prefilter_dc_pvi_abs_tol=_opt_float(
-                self.prefilter_dc_pvi_abs_tol, prefilter_dc_pvi_abs_tol
+                self.prefilter_dc_pvi_abs_tol, prefilter_dc_pvi_abs_tol, "StateEstimationParameters.prefilter_dc_pvi_abs_tol"
             ),
             prefilter_heat_ts_tr_margin=_opt_float(
-                self.prefilter_heat_ts_tr_margin, prefilter_heat_ts_tr_margin
+                self.prefilter_heat_ts_tr_margin, prefilter_heat_ts_tr_margin, "StateEstimationParameters.prefilter_heat_ts_tr_margin"
             ),
             prefilter_coupling_conflict_ratio=_opt_float(
-                self.prefilter_coupling_conflict_ratio, prefilter_coupling_conflict_ratio
+                self.prefilter_coupling_conflict_ratio, prefilter_coupling_conflict_ratio, "StateEstimationParameters.prefilter_coupling_conflict_ratio"
             ),
-            zero_impedance_threshold=float(
-                _override_value(self.zero_impedance_threshold, zero_impedance_threshold)
+            zero_impedance_threshold=_to_non_bool_float(
+                _override_value(self.zero_impedance_threshold, zero_impedance_threshold),
+                "StateEstimationParameters.zero_impedance_threshold",
             ),
             _explicit_pseudo_max=bool(self._explicit_pseudo_max or (targeted_pseudo_measurement_max is not None)),
         )

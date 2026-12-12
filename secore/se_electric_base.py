@@ -872,7 +872,9 @@ class BaseElectricStateEstimator:
         if idx_arr.size == prot.size:
             st_arr = measurement_table_status_code(table)
             if st_arr.size == prot.size:
-                prot = prot | ((st_arr == MEAS_STATUS_PSEUDO) & (idx_arr > max_raw))
+                w_arr_p = np.asarray(table.weight, dtype=np.float64)
+                demoted_mask = (st_arr == MEAS_STATUS_PSEUDO) & (w_arr_p > 0.0) & (w_arr_p <= 1.01e-4)
+                prot = prot | ((st_arr == MEAS_STATUS_PSEUDO) & (idx_arr > max_raw)) | demoted_mask
         return prot
 
     def build_se_result(

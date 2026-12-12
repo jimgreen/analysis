@@ -155,8 +155,11 @@ def _is_closed(row: dict) -> bool:
     if not _is_running(row):
         return False
     for key in ("closed_status_set", "status_set", "closed_status", "status"):
-        if key in row and row.get(key) not in (None, "", "-"):
-            return _as_int(row.get(key, 0), 0) == 1
+        val = row.get(key)
+        if key in row and val not in (None, "", "-", "--"):
+            if isinstance(val, str) and val.strip().lower() in ("", "-", "--", "none", "null", "nan"):
+                continue
+            return _as_int(val, 0) == 1
     return True
 
 
@@ -1089,9 +1092,15 @@ def _injection_symbol(
         body = (
             f'<polygon points="{points}" class="injection-load"/>'
         )
+    # 多注入引线走正交 4 点折线 (source -> (source.x, mid_y) -> (terminal.x, mid_y) -> terminal -> lead_end)，避免斜线穿模
+    if abs(source[0] - terminal[0]) > 1.0e-6:
+        mid_y = source[1] + direction * 9.0
+        lead_pts = [source, (source[0], mid_y), (terminal[0], mid_y), terminal, lead_end]
+    else:
+        lead_pts = [source, terminal, lead_end]
     return (
         f'<g class="single-terminal-injection" data-injection-name="{escaped_name}">'
-        f'<polyline class="injection-lead" points="{_svg_points([source, terminal, lead_end])}" stroke="{color}"/>'
+        f'<polyline class="injection-lead" points="{_svg_points(lead_pts)}" stroke="{color}"/>'
         f'<circle cx="{terminal[0]:.1f}" cy="{terminal[1]:.1f}" r="3.2" class="injection-terminal"/>'
         f'{body}'
         f'<text x="{symbol[0]:.1f}" y="{symbol[1]:.1f}" class="symbol-label">{html.escape(label)}</text>'

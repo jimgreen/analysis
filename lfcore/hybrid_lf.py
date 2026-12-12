@@ -720,7 +720,10 @@ def _detect_lf_rows_kind(rows) -> str:
         return "ac"
     if has_dc:
         return "dc"
-    if any(bool(rows.get(f"{prefix}Node", {}).get("rows")) for prefix in ("Heat", "Gas", "Hydro", "Steam", "Water")):
+    if any(
+        bool(rows.get(f"{prefix}Node", {}).get("rows"))
+        for prefix in ("Heat", "Gas", "Hydro", "H2", "Hydrogen", "Steam", "Water")
+    ):
         return "fluid"
     return "hybrid"
 
@@ -2158,6 +2161,16 @@ class HybridPowerFlowCalc:
                     elif source_flow > 1.0e-10:
                         boundary_delta = controlled_value - plan.supply_temperature_set
                         residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
+                    else:
+                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异
+                        residual[plan.eq_row] = (t_out - plan.supply_temperature_set) / max(
+                            abs(plan.supply_temperature_set), 1.0
+                        )
+                        if jacobian is not None:
+                            rows.append(plan.eq_row)
+                            cols.append(plan.state_col)
+                            data.append(1.0 / max(abs(plan.supply_temperature_set), 1.0))
+                        continue
                 residual[plan.eq_row] = electric_heat_balance_residual(
                     plan.coupling,
                     electric_power,
@@ -2249,6 +2262,16 @@ class HybridPowerFlowCalc:
                     elif heat_flow > 1.0e-10:
                         boundary_delta = controlled_value - plan.supply_temperature_set
                         residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
+                    else:
+                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异
+                        residual[plan.eq_row] = (t_out - plan.supply_temperature_set) / max(
+                            abs(plan.supply_temperature_set), 1.0
+                        )
+                        if jacobian is not None:
+                            rows.append(plan.eq_row)
+                            cols.append(plan.state_col)
+                            data.append(1.0 / max(abs(plan.supply_temperature_set), 1.0))
+                        continue
                 residual[plan.eq_row] = gas_heat_balance_residual(
                     plan.coupling,
                     gas_flow,
@@ -5046,7 +5069,7 @@ class HybridPowerFlowCalc:
                 dv = d_vec[s0:s1]
                 cr = (vc > elec_v_floor) & ((vc - dv) <= elec_v_floor) & (dv > 0.0)
                 if np.any(cr):
-                    step_scale = min(step_scale, float(np.clip(0.85 * float(np.min((vc[cr] - elec_v_floor) / dv[cr])), 1.0e-3, 1.0)))
+                    step_scale = min(step_scale, float(np.clip(0.85 * float(np.min((vc[cr] - elec_v_floor) / dv[cr])), 1.0e-12, 1.0)))
             if self.dc_calc is not None and self.dc_size > 0 and self.dc_calc.N > 0:
                 d0 = int(self.ac_size)
                 d1 = d0 + int(self.dc_calc.N)
@@ -5054,7 +5077,7 @@ class HybridPowerFlowCalc:
                 dv = d_vec[d0:d1]
                 cr = (vc > elec_v_floor) & ((vc - dv) <= elec_v_floor) & (dv > 0.0)
                 if np.any(cr):
-                    step_scale = min(step_scale, float(np.clip(0.85 * float(np.min((vc[cr] - elec_v_floor) / dv[cr])), 1.0e-3, 1.0)))
+                    step_scale = min(step_scale, float(np.clip(0.85 * float(np.min((vc[cr] - elec_v_floor) / dv[cr])), 1.0e-12, 1.0)))
             return x_cur - step_scale * d_vec
         thermal_kw_mask: Optional[np.ndarray] = None
         fluid_hyd_mask: Optional[np.ndarray] = None
@@ -5318,6 +5341,11 @@ class HybridPowerFlowCalc:
                     delta = np.full(F_solve.shape, np.nan, dtype=np.float64)
                 if col_eq_scale is not None:
                     delta = np.asarray(delta, dtype=np.float64) * col_eq_scale
+            if not np.all(np.isfinite(delta)):
+                self.failure_reason = f"第 {it + 1} 次迭代线性求解返回非有限修正量"
+                self.x = x
+                self._write_back()
+                return -1
             if not self.fluid_calcs:
                 x = _apply_electric_positive_step(x, delta)
                 continue

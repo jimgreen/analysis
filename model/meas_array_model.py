@@ -901,7 +901,16 @@ def _try_parse_meas_ppc_bulk_bytes(
             dev_toks = tokens[dev_type_pos::ncols]
             dt0 = dev_toks[0]
             if dev_toks.count(dt0) == c_rows:
-                dt_c0 = dt_code_map.get(dt0, 0)
+                dt_c0 = dt_code_map.get(dt0)
+                if dt_c0 is None:
+                    dt_c0 = dt_code_map.get(dt0.lower(), 0)
+                    if dt_c0 == 0:
+                        _low_t = dt0.decode("utf-8", errors="ignore").strip().lower()
+                        for _k_dt, _v_dt in DEVICE_TYPE_CODES.items():
+                            if _k_dt.lower() == _low_t:
+                                dt_c0 = int(_v_dt)
+                                break
+                    dt_code_map[dt0] = dt_c0
                 device_type_code_array[row_off:row_end] = dt_c0
                 if include_strings:
                     lid = dt_tok_to_local.get(dt0)
@@ -914,7 +923,14 @@ def _try_parse_meas_ppc_bulk_bytes(
                 dt_uniq_chunk = list(dict.fromkeys(dev_toks))
                 for tok in dt_uniq_chunk:
                     if tok not in dt_code_map:
-                        dt_code_map[tok] = 0
+                        _c_dt = dt_code_map.get(tok.lower(), 0)
+                        if _c_dt == 0:
+                            _low_t = tok.decode("utf-8", errors="ignore").strip().lower()
+                            for _k_dt, _v_dt in DEVICE_TYPE_CODES.items():
+                                if _k_dt.lower() == _low_t:
+                                    _c_dt = int(_v_dt)
+                                    break
+                        dt_code_map[tok] = _c_dt
                 device_type_code_array[row_off:row_end] = np.fromiter(
                     map(dt_code_map.__getitem__, dev_toks), dtype=np.int16, count=c_rows
                 )

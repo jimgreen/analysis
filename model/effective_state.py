@@ -217,18 +217,34 @@ def propagate_composite_run_states(rows):
                 )
 
     parents_by_child: Dict[Tuple[str, Hashable], list[Tuple[str, Hashable]]] = {}
-    for parent_key, parent in nodes.items():
-        table = rows[parent.table]
-        row = table.get("rows", ())[parent.row_pos]
-        for column_pos, child_table in relation_columns.get(parent.table, ()):
-            if column_pos >= len(row):
+    for table_name, table in rows.items():
+        rel_cols = relation_columns.get(table_name)
+        if not rel_cols:
+            continue
+        header_t = list(table.get("header_list") or ())
+        if "idx" not in header_t:
+            continue
+        idx_col_t = header_t.index("idx")
+        for row in table.get("rows", ()):
+            if idx_col_t >= len(row):
                 continue
-            child_index = _canonical_index(row[column_pos])
-            if child_index is None:
+            p_idx = _canonical_index(row[idx_col_t])
+            if p_idx is None:
                 continue
-            child_key = (child_table, child_index)
-            if child_key in nodes:
-                parents_by_child.setdefault(child_key, []).append(parent_key)
+            parent_key = (table_name, p_idx)
+            if parent_key not in nodes:
+                continue
+            for column_pos, child_table in rel_cols:
+                if column_pos >= len(row):
+                    continue
+                child_index = _canonical_index(row[column_pos])
+                if child_index is None:
+                    continue
+                child_key = (child_table, child_index)
+                if child_key in nodes:
+                    p_list = parents_by_child.setdefault(child_key, [])
+                    if parent_key not in p_list:
+                        p_list.append(parent_key)
 
     state_cache: Dict[Tuple[str, Hashable], Tuple[bool, Optional[Tuple[str, Hashable]]]] = {}
 

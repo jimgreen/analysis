@@ -16,21 +16,33 @@ _MISSING_CELL_TOKENS = frozenset({"", "-", "--", "—", "none", "null", "n/a", "
 _SPECIAL_FLOAT_TOKENS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
 
 
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+_STRICT_FLOAT_RE = re.compile(r"^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$")
+_STRING_NAME_COLS = frozenset({"name", "device_name", "station", "station_name", "substation", "area_name", "zone_name"})
+
+
 def _looks_numeric_cell(value):
     if not isinstance(value, str) or not value:
         return False
-    if value[0] in "+-.0123456789":
+    s = value.strip()
+    if not s:
+        return False
+    if _STRICT_INT_RE.match(s) or _STRICT_FLOAT_RE.match(s):
         return True
-    return value.strip().lower() in _SPECIAL_FLOAT_TOKENS
+    return s.lower() in _SPECIAL_FLOAT_TOKENS
 
 
 def _numeric_cell_kind(value):
-    if not _looks_numeric_cell(value):
+    if not isinstance(value, str) or not value:
         return None
-    low = value.strip().lower()
-    if low in _SPECIAL_FLOAT_TOKENS:
+    s = value.strip()
+    if not s:
+        return None
+    if _STRICT_INT_RE.match(s):
+        return int
+    if _STRICT_FLOAT_RE.match(s) or s.lower() in _SPECIAL_FLOAT_TOKENS:
         return float
-    return float if "." in value or "e" in value or "E" in value else int
+    return None
 
 
 def _safe_int_cell(value):
@@ -483,7 +495,7 @@ def _merge_efile_block(data: dict, table_name: str, header: list, rows, lv: int)
 
 def _try_read_efile_rows_bulk_bytes(raw: bytes):
     """二进制零切分块解析器：仅切出标准无引号无注释 E 文件的表体原始字节，延迟到列读取阶段按需解析。"""
-    if raw.startswith(b"\xef\xbb\xbf") or b"'" in raw or b"//" in raw:
+    if raw.startswith(b"\xef\xbb\xbf") or b"'" in raw or b'"' in raw or b"//" in raw:
         return None
     data = {}
     pos = 0
@@ -567,7 +579,7 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
 
 def _try_read_efile_rows_bulk(text: str):
     """Fast bulk-token parser for standard unquoted, comment-free E-files."""
-    if "'" in text or "//" in text:
+    if "'" in text or '"' in text or "//" in text:
         return None
     data = {}
     pos = 0
@@ -668,7 +680,7 @@ def _read_efile_rows(file_path):
                 lv = 0
         _merge_efile_block(data, table_name, header or [], rows or [], lv)
 
-    has_quotes = "'" in text
+    has_quotes = ("'" in text) or ('"' in text)
     for idx, raw_line in enumerate(text.splitlines()):
         if not raw_line:
             continue
@@ -683,7 +695,7 @@ def _read_efile_rows(file_path):
                     rows_append(raw_line[1:].split())
             else:
                 body = raw_line[1:]
-                rows_append(body.split() if "'" not in body else split_data_row(body))
+                rows_append(body.split() if ("'" not in body and '"' not in body) else split_data_row(body))
             continue
         line = raw_line.strip()
         if not line or line.startswith("//"):
@@ -710,7 +722,11 @@ def _read_efile_rows(file_path):
             if block_name is None:
                 raise SyntaxError(f"Data row outside block at line {idx + 1} in {file_path}")
             body = line[1:]
-            rows_append(body.split() if (not has_quotes or "'" not in body) else split_data_row(body))
+            rows_append(
+                body.split()
+                if (not has_quotes or ("'" not in body and '"' not in body))
+                else split_data_row(body)
+            )
         else:
             raise SyntaxError(f"Invalid row at line {idx + 1} {line} in {file_path}")
     if block_name is not None:
@@ -878,12 +894,16 @@ def _infer_row_converters(header, rows):
             break
     converters = []
     for idx in range(n_cols):
-        if col_seen_float[idx]:
+        col_name = str(header[idx]).strip().lower()
+        if col_name in _STRING_NAME_COLS:
+            converters.append(_identity_cell)
+        elif col_seen_float[idx]:
             converters.append(_safe_float_cell)
         elif col_seen_int[idx]:
             converters.append(_safe_int_cell)
         elif col_seen_str[idx]:
-            converters.append(_identity_cell)
+            # 首几行皆为字符串时仍保留按单元安全识别，防止后文出现的数值行被永久锁死为字符串
+            converters.append(_convert_cell)
         else:
             converters.append(_convert_cell)
     return converters

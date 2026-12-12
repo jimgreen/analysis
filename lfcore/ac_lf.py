@@ -3647,7 +3647,7 @@ class ACPowerFlowCalc:
         if np.any(crossing):
             # 沿全方向按最小安全比例回缩，保证步后全部正电压节点严格停留在正界之上
             ratios = (v_cur[crossing] - v_floor) / dv[crossing]
-            step_scale = float(np.clip(0.85 * float(np.min(ratios)), 1.0e-3, 1.0))
+            step_scale = float(np.clip(0.85 * float(np.min(ratios)), 1.0e-12, 1.0))
         x_next = x_cur - step_scale * delta
         v_next = x_next[v_start:v_end]
         neg_mask = v_next < 0.0
@@ -3784,6 +3784,11 @@ class ACPowerFlowCalc:
                     delta = spsolve(J, F)
                 except Exception:
                     delta = np.full(F.shape, np.nan, dtype=np.float64)
+            if not np.all(np.isfinite(delta)):
+                self.failure_reason = f"第 {it + 1} 次迭代线性求解返回非有限修正量"
+                self.x = x
+                self._write_back()
+                return -1
             # 方程定义为 F(x)=0，使用新数组并施加电压幅值正界保护，确保不与上一步 _state_x_obj 产生对象身份假命中。
             x = self._apply_ac_voltage_positive_step(x, delta)
 

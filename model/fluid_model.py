@@ -281,6 +281,7 @@ class FluidEdge:
     enthalpy_max: float = np.nan
     heat_min: float = np.nan
     heat_max: float = np.nan
+    flow: float = 0.0
 
 
 @dataclass(slots=True)

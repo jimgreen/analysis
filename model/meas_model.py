@@ -690,7 +690,10 @@ def measurement_table_from_measurements(
         weight_list[pos] = float(meas.weight)
         valid_list[pos] = bool(meas.valid)
         value_list[pos] = float(meas.value)
-        device_type_code_list[pos] = device_type_codes_get(meas.device_type, 0)
+        dev_code = int(getattr(meas, "device_type_code", 0) or 0)
+        if dev_code <= 0 and meas.device_type is not None:
+            dev_code = int(device_type_codes_get(meas.device_type, 0))
+        device_type_code_list[pos] = dev_code
         status_list[pos] = measurement_status_from_measurement(meas)
         meas_code = int(getattr(meas, "meas_type_code", 0) or 0)
         if meas_code <= 0 and meas.meas_type is not None:

@@ -8171,14 +8171,17 @@ class DCStateEstimator(BaseElectricStateEstimator):
             n_real_meas if n_real_meas > 0 else n_base,
         )
         cur_row_thr: Optional[np.ndarray] = None
-        cur_row_thr_key: Optional[Tuple[int, int, float]] = None
+        cur_row_thr_key: Optional[Tuple[int, int, float, int]] = None
+        cur_row_thr_epoch: int = 0
+        demoted_pseudo_rows_dc: Set[int] = set()
 
         def _extract_dc_factor(res_obj: Optional[EstimateResult]):
             return extract_electric_bdr_factor(self, res_obj)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
             nonlocal cur_row_thr, cur_row_thr_key
-            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)))
+            res_hash = int(np.sum(np.abs(res_obj.residual)) * 1e6) if (res_obj.residual is not None and res_obj.residual.size) else 0
+            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)), (cur_row_thr_epoch << 20) ^ (res_hash & 0xFFFFF))
             if cur_row_thr is not None and cur_row_thr_key == thr_key:
                 return cur_row_thr
             r_thr, fast_norm_dc, fast_lev_dc, fast_crit_dc, z_vals_fast_dc, z_est_thr_fast_dc = (
@@ -8484,7 +8487,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
         def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
             def _slice_dc(keep_rows: np.ndarray):
                 s_tables = self._slice_measurement_plan_tables(base_plan_tables, keep_rows)
-                return self._common_measurement_plan_table(s_tables).table, s_tables, ()
+                tbl_s = self._common_measurement_plan_table(s_tables).table
+                if demoted_pseudo_rows_dc and tbl_s is not None and hasattr(tbl_s, "status_code") and tbl_s.status_code is not None:
+                    st_s = np.asarray(tbl_s.status_code, dtype=np.int16).copy()
+                    for k_pos, orig_r in enumerate(keep_rows.tolist()):
+                        if int(orig_r) in demoted_pseudo_rows_dc:
+                            st_s[k_pos] = MEAS_STATUS_PSEUDO
+                    tbl_s.status_code = st_s
+                return tbl_s, s_tables, ()
 
             return finalize_masked_electric_result(
                 self,
@@ -8626,8 +8636,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             result = new_res
             if update_x0 and _can_warm_start_from(result):
                 x0 = result.x.copy()
-            fac_p = getattr(self, "_last_estimate_cholmod_factor", None)
-            cur_factor = fac_p[1] if (isinstance(fac_p, tuple) and len(fac_p) == 2 and fac_p[0] == id(result)) else None
+            cur_factor = _extract_dc_factor(result)
             cur_leverage = None
             _reset_anchor(result, cur_factor, None)
             bad_items = []
@@ -8833,6 +8842,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                     base_z_vec, _ = self._measurement_vectors(base_plan_tables)
                                     masked_values = np.asarray(base_z_vec, dtype=np.float64).copy()
                                 masked_values[r_i] = 1.0
+                                demoted_pseudo_rows_dc.add(int(r_i))
                                 boosted = True
             if not boosted:
                 return False
@@ -9173,7 +9183,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 """对已接受的批删/单删结果执行统一低成本筛查与精确复检兜底（委托公共 se_bdr_engine）。"""
                 nonlocal result, cur_factor, cur_leverage, bad_items, normalized, full_normalized_valid, cur_row_thr
-                nonlocal last_dc_exact_checked_len
+                nonlocal last_dc_exact_checked_len, cur_row_thr_epoch, cur_row_thr_key
 
                 def _ref_fac(tf):
                     nonlocal cur_factor, result
@@ -9221,6 +9231,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 last_dc_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
                     _new_rt = out_scr["cur_row_thr"]
+                    _thr_pair_d = getattr(self, "_last_adaptive_bad_threshold", None)
+                    _eff_thr_d = (
+                        float(_thr_pair_d[1])
+                        if (isinstance(_thr_pair_d, tuple) and len(_thr_pair_d) >= 2 and np.isfinite(float(_thr_pair_d[1])))
+                        else float(threshold)
+                    )
                     if (
                         _new_rt is not None
                         and cur_row_thr is not None
@@ -9232,10 +9248,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         cur_row_thr = _merged_rt
                     elif _new_rt is None and cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
                         _merged_rt = np.asarray(cur_row_thr, dtype=np.float64).copy()
-                        _merged_rt[active_mask] = float(base_threshold)
+                        _merged_rt[active_mask] = _eff_thr_d
                         cur_row_thr = _merged_rt
                     else:
                         cur_row_thr = _new_rt
+                    cur_row_thr_epoch += 1
+                    cur_row_thr_key = None
                 return out_scr["early_done"]
 
             accepted_removal = False
@@ -9349,6 +9367,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                     masked_weights[rc_i] = nw_i
                                     effective_base_weights[rc_i] = nw_i
                                 re_x0_d, _ = _warm_start_x0(result, x0)
+                                _dc_re_snap = snapshot_electric_bdr_runtime(self)
                                 re_res_dc = self.estimate(
                                     base_plan_tables,
                                     x0=re_x0_d,
@@ -9367,8 +9386,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                     result = re_res_dc
                                     weight_boosted = True
                                     need_slice_finalize = True
-                                    fac_p_d = getattr(self, "_last_estimate_cholmod_factor", None)
-                                    cur_factor = fac_p_d[1] if (isinstance(fac_p_d, tuple) and len(fac_p_d) == 2 and fac_p_d[0] == id(result)) else None
+                                    cur_factor = _extract_dc_factor(result)
                                     cur_leverage = None
                                     _reset_anchor(result, cur_factor, None)
                                     anchor_u_cache.clear()
@@ -9379,7 +9397,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 for rc_i, ow_m, ow_e in prev_dc_w:
                                     masked_weights[rc_i] = ow_m
                                     effective_base_weights[rc_i] = ow_e
+                                _inv_dr = bool(getattr(re_res_dc, "_inplace_factor_modified", True))
+                                restore_electric_bdr_runtime(self, _dc_re_snap, invalidate_factors=_inv_dr)
                                 cur_factor = None
+                                full_normalized_valid = False
                                 _reset_anchor(result, None, None)
                                 anchor_u_cache.clear()
                     valid_cands = [valid_cands[up_i] for up_i in usable_dc_p]
@@ -9462,6 +9483,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 if (round_idx <= 8 and rm_profile.bdr_skip_mid_alm and (len(valid_cands) - len(batch_rows)) >= 32)
                                 else None
                             )
+                            _dc_batch_snap = snapshot_electric_bdr_runtime(self)
                             trial_result = self.estimate(
                                 base_plan_tables,
                                 x0=trial_x0,
@@ -9495,10 +9517,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             batch_sing_dc = _removal_causes_singularity(trial_result, result)
                             if batch_sing_dc or trial_conv_rejected:
                                 for rp in batch_rows:
-                                    masked_weights[rp] = effective_base_weights[rp]
+                                    masked_weights[rp] = prev_weights[rp]
                                     active_mask[rp] = True
-                                if getattr(trial_result, "_inplace_factor_modified", True):
+                                _inv_db = bool(getattr(trial_result, "_inplace_factor_modified", True))
+                                restore_electric_bdr_runtime(self, _dc_batch_snap, invalidate_factors=_inv_db)
+                                if _inv_db:
                                     cur_factor = None
+                                    full_normalized_valid = False
                                     _reset_anchor(result, None, None)
                                     anchor_u_cache.clear()
                                 if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
@@ -9625,6 +9650,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
+                _dc_single_snap = snapshot_electric_bdr_runtime(self)
                 trial_result = self.estimate(
                     base_plan_tables,
                     x0=trial_x0,
@@ -9651,11 +9677,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     else ((not trial_result.converged and not single_capped_ok) and (not _unconv_obj_improved(prev_obj, cur_obj)))
                 )
                 if _removal_causes_singularity(trial_result, result) or single_conv_rejected:
-                    masked_weights[remove_pos] = effective_base_weights[remove_pos]
+                    masked_weights[remove_pos] = prev_weights[remove_pos]
                     active_mask[remove_pos] = True
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
-                    if getattr(trial_result, "_inplace_factor_modified", True):
+                    _inv_ds = bool(getattr(trial_result, "_inplace_factor_modified", True))
+                    restore_electric_bdr_runtime(self, _dc_single_snap, invalidate_factors=_inv_ds)
+                    if _inv_ds:
                         cur_factor = None
+                        full_normalized_valid = False
                         _reset_anchor(result, None, None)
                         anchor_u_cache.clear()
                     if shared_aat_solver is not None and not shared_aat_solver.has_usable_backend():
@@ -9905,7 +9934,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _shared_aat_plan=None,
                 _skip_terminal_alm=True,
                 _allow_bdr_coarse_stop=False,
-                _max_iter_cap=min(int(self.max_iter), 20),
+                _max_iter_cap=int(self.max_iter),
             ),
             snapshot_fn=_snap_dc_ra,
             rollback_fn=_rollback_dc_ra,

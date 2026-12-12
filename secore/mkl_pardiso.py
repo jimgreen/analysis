@@ -743,9 +743,15 @@ def build_upper_csr_from_aat(
     if not np.isfinite(beta) or beta < 0.0:
         raise ValueError(f"build_upper_csr_from_aat requires finite non-negative damping, got {damping!r}")
     A_csc_use = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
+    if A_csc_use.data.size and not bool(np.all(np.isfinite(A_csc_use.data))):
+        # 非有限数值入口直接报错，防止原生核因 NaN 返回 None 被误判为稀疏超集越界而销毁旧 PARDISO 句柄并构造大字典
+        raise ValueError("build_upper_csr_from_aat received non-finite entries in A_csc.data")
     if not getattr(A_csc_use, "has_canonical_format", True):
         A_csc_use = A_csc_use.copy()
         A_csc_use.sum_duplicates()
+    if not getattr(A_csc_use, "has_sorted_indices", True):
+        A_csc_use = A_csc_use.copy()
+        A_csc_use.sort_indices()
 
     n_rows = int(A_csc_use.shape[0])
     superset_reuse = pardiso_superset_reuse_enabled()
@@ -1700,6 +1706,8 @@ class MKLPardisoFactor:
                 self._cholmod_materialized = None
                 self._cholmod_symbolic_factor = None
                 self._cholmod_symbolic_ordering = None
+                self._upper_pattern = None
+                self._last_aat_operand = None
 
     def __del__(self) -> None:
         if sys.is_finalizing():

@@ -592,13 +592,19 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         keeping the fluid source isolated from electric-side mutations.
         """
         snapshot = copy(table)
-        for field_name in ("weight", "valid", "value"):
+        for field_name in (
+            "weight",
+            "valid",
+            "value",
+            "status_code",
+            "device_pos",
+            "device_type_code",
+            "prefilter_reason",
+            "device_names",
+        ):
             values = getattr(table, field_name, None)
             if values is not None:
                 setattr(snapshot, field_name, np.asarray(values).copy())
-        status_code = getattr(table, "status_code", None)
-        if status_code is not None:
-            snapshot.status_code = np.asarray(status_code).copy()
         return snapshot
 
     def _prepare_electric(self) -> "HybridStateEstimator":

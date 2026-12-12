@@ -276,9 +276,11 @@ def _normal_gain_matvec(solve_operand: Any, solve_gain: Any, vec: np.ndarray) ->
     if solve_gain is not None:
         if is_sparse_matrix(solve_gain):
             csc = solve_gain if getattr(solve_gain, "format", None) == "csc" else solve_gain.tocsc()
+            nnz_c = int(csc.indptr[-1]) if csc.indptr.size else 0
             counts = np.diff(csc.indptr).astype(np.int64, copy=False)
             cols = np.repeat(np.arange(int(csc.shape[1]), dtype=np.int64), counts)
-            g_sym = full_normal_equation_from_lower(csc) if (cols.size > 0 and bool(np.all(csc.indices >= cols))) else csc
+            idx_c = csc.indices[:nnz_c]
+            g_sym = full_normal_equation_from_lower(csc) if (cols.size > 0 and idx_c.size == cols.size and bool(np.all(idx_c >= cols))) else csc
             return np.asarray(g_sym.dot(v), dtype=np.float64).ravel()
         g_dense = np.asarray(solve_gain, dtype=np.float64)
         if (

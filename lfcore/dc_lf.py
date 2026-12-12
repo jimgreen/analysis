@@ -2671,7 +2671,7 @@ class DCPowerFlowCalc:
         crossing = (v_cur > v_floor) & (v_cand <= v_floor) & (dv > 0.0)
         if np.any(crossing):
             ratios = (v_cur[crossing] - v_floor) / dv[crossing]
-            step_scale = float(np.clip(0.85 * float(np.min(ratios)), 1.0e-3, 1.0))
+            step_scale = float(np.clip(0.85 * float(np.min(ratios)), 1.0e-12, 1.0))
         return x_cur - step_scale * delta
 
     def _run_newton_raphson_core(self) -> int:
@@ -2790,6 +2790,12 @@ class DCPowerFlowCalc:
                     delta = spsolve(J, F)
                 except Exception:
                     delta = np.full(F.shape, np.nan, dtype=np.float64)
+
+            if not np.all(np.isfinite(delta)):
+                self.failure_reason = f"第 {it + 1} 次迭代线性求解返回非有限修正量"
+                self.x = x
+                self._write_back()
+                return -1
 
             # 与 AC 潮流一致：方程定义为 F(x)=0，使用新数组并施加电压正界步长阻尼。
             x = self._apply_dc_voltage_positive_step(x, delta)

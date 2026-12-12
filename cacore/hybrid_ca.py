@@ -261,7 +261,7 @@ def _terminal_node(network, side: str, node_idx, node_map=None):
 
 
 def _is_device_in_service(device) -> bool:
-    return int(getattr(device, "run_stat", 1) or 0) == 1 and bool(getattr(device, "is_alive", True))
+    return int(_as_float(getattr(device, "run_stat", 1), 1.0)) == 1 and bool(getattr(device, "is_alive", True))
 
 
 def _active_load_map(result) -> dict[tuple[str, int], float]:
@@ -379,10 +379,16 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
                 continue
             i_node = _terminal_node(network, "ac", tr.i_node, ac_nodes_map)
             j_node = _terminal_node(network, "ac", tr.j_node, ac_nodes_map)
-            current = _max_propagate_nan(
-                abs(_physical_current(network, getattr(tr, "i_c", 0.0), i_node, ac=True)),
-                abs(_physical_current(network, getattr(tr, "j_c", 0.0), j_node, ac=True)),
+            i_cur_phys = abs(_physical_current(network, getattr(tr, "i_c", 0.0), i_node, ac=True))
+            j_cur_phys = abs(_physical_current(network, getattr(tr, "j_c", 0.0), j_node, ac=True))
+            # 单一 i_max 约束按绕组标幺电流取大后折算至参考端 (i_node) 物理电流，避免变比放大低压侧电流触发假越限；
+            # 若约束表提供了分端限值 (i_c / j_c)，同时独立校核各绕组物理电流。
+            max_i_pu = _max_propagate_nan(
+                abs(_as_float(getattr(tr, "i_c", 0.0))),
+                abs(_as_float(getattr(tr, "j_c", 0.0))),
             )
+            ref_node = i_node if i_node is not None else j_node
+            current = abs(_physical_current(network, max_i_pu, ref_node, ac=True))
             active_power = _max_propagate_nan(
                 abs(_physical_power(network, getattr(tr, "i_p", 0.0))),
                 abs(_physical_power(network, getattr(tr, "j_p", 0.0))),
@@ -392,6 +398,8 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
                 _physical_power(network, math.hypot(_as_float(getattr(tr, "j_p", 0.0)), _as_float(getattr(tr, "j_q", 0.0)))),
             )
             _check_device_range(risks, constraints, "ACTransformer", tr, "i", current, source)
+            _check_device_range(risks, constraints, "ACTransformer", tr, "i_c", i_cur_phys, source)
+            _check_device_range(risks, constraints, "ACTransformer", tr, "j_c", j_cur_phys, source)
             _check_device_range(risks, constraints, "ACTransformer", tr, "p", active_power, source)
             _check_device_range(risks, constraints, "ACTransformer", tr, "s", apparent_power, source)
     for tw_key in ("ACThreeWindingTransformer", "AC3WTransformer"):
@@ -402,11 +410,16 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
                 i_node = _terminal_node(network, "ac", tr3.i_node, ac_nodes_map)
                 j_node = _terminal_node(network, "ac", tr3.j_node, ac_nodes_map)
                 k_node = _terminal_node(network, "ac", tr3.k_node, ac_nodes_map)
-                current = _max_propagate_nan(
-                    abs(_physical_current(network, getattr(tr3, "i_c", 0.0), i_node, ac=True)),
-                    abs(_physical_current(network, getattr(tr3, "j_c", 0.0), j_node, ac=True)),
-                    abs(_physical_current(network, getattr(tr3, "k_c", 0.0), k_node, ac=True)),
+                i_cur_phys = abs(_physical_current(network, getattr(tr3, "i_c", 0.0), i_node, ac=True))
+                j_cur_phys = abs(_physical_current(network, getattr(tr3, "j_c", 0.0), j_node, ac=True))
+                k_cur_phys = abs(_physical_current(network, getattr(tr3, "k_c", 0.0), k_node, ac=True))
+                max_i_pu = _max_propagate_nan(
+                    abs(_as_float(getattr(tr3, "i_c", 0.0))),
+                    abs(_as_float(getattr(tr3, "j_c", 0.0))),
+                    abs(_as_float(getattr(tr3, "k_c", 0.0))),
                 )
+                ref_node = i_node if i_node is not None else (j_node if j_node is not None else k_node)
+                current = abs(_physical_current(network, max_i_pu, ref_node, ac=True))
                 active_power = _max_propagate_nan(
                     abs(_physical_power(network, getattr(tr3, "i_p", 0.0))),
                     abs(_physical_power(network, getattr(tr3, "j_p", 0.0))),
@@ -418,6 +431,9 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
                     _physical_power(network, math.hypot(_as_float(getattr(tr3, "k_p", 0.0)), _as_float(getattr(tr3, "k_q", 0.0)))),
                 )
                 _check_device_range(risks, constraints, tw_key, tr3, "i", current, source)
+                _check_device_range(risks, constraints, tw_key, tr3, "i_c", i_cur_phys, source)
+                _check_device_range(risks, constraints, tw_key, tr3, "j_c", j_cur_phys, source)
+                _check_device_range(risks, constraints, tw_key, tr3, "k_c", k_cur_phys, source)
                 _check_device_range(risks, constraints, tw_key, tr3, "p", active_power, source)
                 _check_device_range(risks, constraints, tw_key, tr3, "s", apparent_power, source)
     if constraints.get("DCBranch"):
@@ -600,40 +616,48 @@ def _contingency_rows(model_file: str | Path) -> Iterable[tuple[str, str, int, s
 
 
 def _contingency_entries_from_rows(efile_rows: dict):
+    # 支持带后缀/空白的基表名归一化匹配（如 "ACBranch::1" / " ACBranch "）
+    norm_blocks: dict[str, list[dict]] = {}
+    for raw_key, blk in (efile_rows or {}).items():
+        base_key = str(raw_key).split("::", 1)[0].split()[0].strip() if str(raw_key).strip() else str(raw_key)
+        norm_blocks.setdefault(base_key, []).append(blk)
     for table, source_table in _CONTINGENCY_TABLES:
-        block = efile_rows.get(table)
-        if not block:
+        blocks = norm_blocks.get(table)
+        if not blocks:
             continue
-        raw_header = block.get("header_list")
-        if not raw_header:
-            continue
-        # 显式物化 header 与 rows 为纯可变列表（兼容 _FlatTableRows），避免省略 run_stat 列时就地改行报错
-        header = list(raw_header)
-        block["header_list"] = header
-        rows = [row if isinstance(row, list) else list(row) for row in (block.get("rows") or [])]
-        block["rows"] = rows
-        if "run_stat" not in header:
-            # 省略 run_stat 列按全模型默认在运(1)处理，并在副本表头与行尾先按表头长度补齐再追加该列，防止缺尾列行错位
-            orig_hdr_len = len(header)
-            header.append("run_stat")
+        for block in blocks:
+            if not block:
+                continue
+            raw_header = block.get("header_list")
+            if not raw_header:
+                continue
+            # 显式物化 header 与 rows 为纯可变列表（兼容 _FlatTableRows），避免省略 run_stat 列时就地改行报错
+            header = list(raw_header)
+            block["header_list"] = header
+            rows = [row if isinstance(row, list) else list(row) for row in (block.get("rows") or [])]
+            block["rows"] = rows
+            if "run_stat" not in header:
+                # 省略 run_stat 列按全模型默认在运(1)处理，并在副本表头与行尾先按表头长度补齐再追加该列，防止缺尾列行错位
+                orig_hdr_len = len(header)
+                header.append("run_stat")
+                for row in rows:
+                    if len(row) < orig_hdr_len:
+                        row.extend([""] * (orig_hdr_len - len(row)))
+                    row.append("1")
+            run_stat_col = header.index("run_stat")
+            idx_col = header.index("idx") if "idx" in header else None
+            name_col = header.index("name") if "name" in header else None
             for row in rows:
-                if len(row) < orig_hdr_len:
-                    row.extend([""] * (orig_hdr_len - len(row)))
-                row.append("1")
-        run_stat_col = header.index("run_stat")
-        idx_col = header.index("idx") if "idx" in header else None
-        name_col = header.index("name") if "name" in header else None
-        for row in rows:
-            if len(row) <= run_stat_col:
-                # 已有 run_stat 表头但该数据行缺少尾部列：补齐至 run_stat_col 并默认置为在运 "1"，防 N-1 赋值 IndexError
-                row.extend([""] * (run_stat_col - len(row)))
-                row.append("1")
-            raw_stat = row[run_stat_col]
-            if int(_as_float(raw_stat, 1)) == 1 and _is_switch_closed_row(table, header, row):
-                raw_idx = row[idx_col] if (idx_col is not None and idx_col < len(row)) else None
-                idx = _as_idx(raw_idx)
-                raw_name = row[name_col] if (name_col is not None and name_col < len(row)) else idx
-                yield table, source_table, idx, str(raw_name), row, run_stat_col
+                if len(row) <= run_stat_col:
+                    # 已有 run_stat 表头但该数据行缺少尾部列：补齐至 run_stat_col 并默认置为在运 "1"，防 N-1 赋值 IndexError
+                    row.extend([""] * (run_stat_col - len(row)))
+                    row.append("1")
+                raw_stat = row[run_stat_col]
+                if int(_as_float(raw_stat, 1)) == 1 and _is_switch_closed_row(table, header, row):
+                    raw_idx = row[idx_col] if (idx_col is not None and idx_col < len(row)) else None
+                    idx = _as_idx(raw_idx)
+                    raw_name = row[name_col] if (name_col is not None and name_col < len(row)) else idx
+                    yield table, source_table, idx, str(raw_name), row, run_stat_col
 
 
 def _write_outage_case(src_file: str | Path, dst_file: str | Path, table: str, idx: int) -> None:

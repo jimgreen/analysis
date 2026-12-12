@@ -1101,8 +1101,13 @@ def hybrid_operational_island_masks(
     load_count = component_counts(ac_load_islands, ac_count, 0, ac_local)
     load_count += component_counts(dc_load_islands, dc_count, ac_count, dc_local)
 
+    component_island_count = np.bincount(component_by_island, minlength=component_count).astype(
+        np.int64,
+        copy=False,
+    )
     component_alive = (reference_count > 0) & (balance_count > 0)
-    source_only = (balance_count == 1) & (generator_count == 1) & (load_count == 0)
+    # 仅过滤单孤岛内孤立空挂单电源（跨岛互联分量即便无电侧显式负荷仍可能通过换流器/多能耦合供电，严禁误杀）
+    source_only = (component_island_count == 1) & (balance_count == 1) & (generator_count == 1) & (load_count == 0)
     component_alive &= ~source_only
     island_alive = local_eligible & component_alive[component_by_island]
     return island_alive[:ac_count], island_alive[ac_count:]
@@ -1151,6 +1156,8 @@ def apply_operational_island_filter(
                     run_mask[valid]
                     & topology.node_alive_mask[device.node_pos[valid]]
                 )
+            if hasattr(device, "island_pos") and device.island_pos.size == device.alive_mask.size:
+                device.island_pos[~device.alive_mask] = -1
         elif isinstance(device, TerminalDeviceTopologyArrays):
             raw = terminals.get(key)
             run_mask = (
@@ -1172,6 +1179,8 @@ def apply_operational_island_filter(
                     & topology.node_alive_mask[device.i_node_pos[valid]]
                     & topology.node_alive_mask[device.j_node_pos[valid]]
                 )
+            if hasattr(device, "island_pos") and device.island_pos.size == device.alive_mask.size:
+                device.island_pos[~device.alive_mask] = -1
         elif isinstance(device, ThreeTerminalDeviceTopologyArrays):
             raw_ij = terminals.get("three_winding_transformer_ij")
             raw_ik = terminals.get("three_winding_transformer_ik")
@@ -1634,6 +1643,7 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             for s_isl, d_isl, d_bus in zip(src_isls[ok], dst_isls[ok], dst_buses[ok]):
                 ph_edges.append((int(s_isl), int(d_isl), int(d_bus)))
         if ph_edges:
+            native_ref_ac = topology.island_reference_bus_pos >= 0
             changed = True
             while changed:
                 changed = False
@@ -1642,12 +1652,13 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
                         if not topology.island_alive_mask[d_isl]:
                             topology.island_alive_mask[d_isl] = True
                             changed = True
-                        _mark_reference_bus(
-                            topology.island_reference_bus_pos,
-                            d_isl,
-                            d_bus,
-                            topology.bus_ids,
-                        )
+                        if not native_ref_ac[d_isl]:
+                            _mark_reference_bus(
+                                topology.island_reference_bus_pos,
+                                d_isl,
+                                d_bus,
+                                topology.bus_ids,
+                            )
 
     valid_bus = topology.bus_to_island_pos >= 0
     if np.any(valid_bus):
@@ -2104,6 +2115,7 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             if d_bus >= 0:
                 v_edges.append((int(s_isl), int(d_isl), int(d_bus)))
         if v_edges:
+            native_ref_dc = topology.island_reference_bus_pos >= 0
             changed = True
             while changed:
                 changed = False
@@ -2112,12 +2124,13 @@ def prepare_dc_topology_ppc(ppc: Dict) -> GridTopologyArrays:
                         if not topology.island_alive_mask[d_isl]:
                             topology.island_alive_mask[d_isl] = True
                             changed = True
-                        _mark_reference_bus(
-                            topology.island_reference_bus_pos,
-                            d_isl,
-                            d_bus,
-                            topology.bus_ids,
-                        )
+                        if not native_ref_dc[d_isl]:
+                            _mark_reference_bus(
+                                topology.island_reference_bus_pos,
+                                d_isl,
+                                d_bus,
+                                topology.bus_ids,
+                            )
 
     valid_bus = topology.bus_to_island_pos >= 0
     if np.any(valid_bus):
@@ -3632,20 +3645,22 @@ def prepare_dc_topology(network) -> None:
         conv.j_node_obj = j_node
         if i_node is not None:
             i_node.dcdc_converters.append(conv)
-        if j_node is not None:
+        if j_node is not None and j_node is not i_node:
             j_node.dcdc_converters.append(conv)
-        if conv.run_stat == 0:
+        if int(getattr(conv, "run_stat", 1) or 0) != 1:
             continue
-        if i_node is None or j_node is None:
+        if i_node is None or j_node is None or i_node is j_node:
             continue
         if i_node.isl_obj is None or j_node.isl_obj is None:
             continue
         i_node.isl_obj.dcdc_converters.append(conv)
         if j_node.isl_obj is not i_node.isl_obj:
             j_node.isl_obj.dcdc_converters.append(conv)
-        if getattr(conv, "i_control_type", "") == "V":
+        ic_str = str(getattr(conv, "i_control_type", "") or "").strip().upper()
+        jc_str = str(getattr(conv, "j_control_type", "") or "").strip().upper()
+        if ic_str == "V":
             node = i_node
-        elif getattr(conv, "j_control_type", "") == "V":
+        elif jc_str == "V":
             node = j_node
         else:
             node = None
@@ -3660,7 +3675,7 @@ def prepare_dc_topology(network) -> None:
         load.node_obj = node
         if node is not None:
             node.loads.append(load)
-        if load.run_stat == 0:
+        if int(getattr(load, "run_stat", 1) or 0) != 1:
             continue
         if node is not None and node.isl_obj is not None:
             node.isl_obj.loads.append(load)
@@ -3671,9 +3686,9 @@ def prepare_dc_topology(network) -> None:
         dev.j_node_obj = j_node
         if i_node is not None:
             i_node.switches.append(dev)
-        if j_node is not None:
+        if j_node is not None and j_node is not i_node:
             j_node.switches.append(dev)
-        if i_node is None or j_node is None or dev.run_stat == 0 or _device_closed_status(dev) == 0:
+        if i_node is None or j_node is None or i_node is j_node or int(getattr(dev, "run_stat", 1) or 0) != 1 or _device_closed_status(dev) == 0:
             continue
         if i_node.isl_obj and j_node.isl_obj and i_node.isl_obj == j_node.isl_obj:
             i_node.isl_obj.switches.append(dev)
@@ -3684,9 +3699,9 @@ def prepare_dc_topology(network) -> None:
         dev.j_node_obj = j_node
         if i_node is not None:
             i_node.branches.append(dev)
-        if j_node is not None:
+        if j_node is not None and j_node is not i_node:
             j_node.branches.append(dev)
-        if i_node is None or j_node is None or dev.run_stat == 0:
+        if i_node is None or j_node is None or i_node is j_node or int(getattr(dev, "run_stat", 1) or 0) != 1:
             continue
         if i_node.isl_obj and j_node.isl_obj and i_node.isl_obj == j_node.isl_obj:
             i_node.isl_obj.branches.append(dev)
@@ -3697,9 +3712,9 @@ def prepare_dc_topology(network) -> None:
         dev.j_node_obj = j_node
         if i_node is not None:
             i_node.zero_branches.append(dev)
-        if j_node is not None:
+        if j_node is not None and j_node is not i_node:
             j_node.zero_branches.append(dev)
-        if i_node is None or j_node is None or dev.run_stat == 0:
+        if i_node is None or j_node is None or i_node is j_node or int(getattr(dev, "run_stat", 1) or 0) != 1:
             continue
         if i_node.isl_obj and j_node.isl_obj and i_node.isl_obj == j_node.isl_obj:
             i_node.isl_obj.zero_branches.append(dev)
@@ -3710,9 +3725,9 @@ def prepare_dc_topology(network) -> None:
         dev.j_node_obj = j_node
         if i_node is not None:
             i_node.breakers.append(dev)
-        if j_node is not None:
+        if j_node is not None and j_node is not i_node:
             j_node.breakers.append(dev)
-        if i_node is None or j_node is None or dev.run_stat == 0 or _device_closed_status(dev) == 0:
+        if i_node is None or j_node is None or i_node is j_node or int(getattr(dev, "run_stat", 1) or 0) != 1 or _device_closed_status(dev) == 0:
             continue
         if i_node.isl_obj and j_node.isl_obj and i_node.isl_obj == j_node.isl_obj:
             i_node.isl_obj.breakers.append(dev)
