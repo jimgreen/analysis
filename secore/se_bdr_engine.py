@@ -66,19 +66,74 @@ def ensure_usable_aat_solver(
     solver: Optional[CholmodAAtNormalEquationSolver],
     *,
     assume_fixed_pattern: bool = True,
+    estimator: Any = None,
+    plan: Any = None,
 ) -> Optional[CholmodAAtNormalEquationSolver]:
     """若共享 AAT 求解器实例已无任何可用快速后端（PARDISO 与 CHOLMOD 均不可用），则重建新实例；
     若在纯 MKL PARDISO 环境下仅 CHOLMOD 被禁用而 PARDISO 仍健康，直接复用原实例避免句柄反复销毁重建。
+    重建后若提供 ``estimator``，同步刷新 ``estimator._last_estimate_aat_runtime``，防止外层缓存残留失效句柄。
     """
     if solver is None:
         return None
+    need_rebuild = False
     if hasattr(solver, "has_usable_backend"):
-        if not solver.has_usable_backend():
-            return CholmodAAtNormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
+        need_rebuild = not solver.has_usable_backend()
+    elif getattr(solver, "_cholmod_disabled", False):
+        need_rebuild = True
+    if not need_rebuild:
         return solver
-    if getattr(solver, "_cholmod_disabled", False):
-        return CholmodAAtNormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
-    return solver
+    new_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
+    if estimator is not None:
+        cur_rt = getattr(estimator, "_last_estimate_aat_runtime", None)
+        plan_use = plan
+        if plan_use is None and isinstance(cur_rt, tuple) and len(cur_rt) == 2:
+            plan_use = cur_rt[1]
+        estimator._last_estimate_aat_runtime = (new_solver, plan_use)
+    return new_solver
+
+
+def _reset_robust_handoff_flags(target_result: Any) -> None:
+    """完整复位稳健预热交接后的 7 项状态与早停/阻尼诊断标志，杜绝伪收敛或跳过后续精确 BDR。"""
+    target_result.converged = False
+    if hasattr(target_result, "max_correction"):
+        target_result.max_correction = float("inf")
+    for _flag_name, _flag_val in (
+        ("_coarse_stopped", False),
+        ("_iter_capped", False),
+        ("_factor_deferred", False),
+        ("_undamped_spd_failed", False),
+        ("_final_lm_damping", 0.0),
+        ("_robust_reweighted_converged", False),
+        ("_curv_stall_exited", False),
+    ):
+        if hasattr(target_result, _flag_name) or _flag_name in ("_coarse_stopped", "_iter_capped"):
+            setattr(target_result, _flag_name, _flag_val)
+
+
+def _clone_result_for_robust_handoff(
+    result: Any,
+    *,
+    H: Any,
+    x: np.ndarray,
+    z_est: np.ndarray,
+    residual: np.ndarray,
+    base_weights: np.ndarray,
+) -> Any:
+    """浅拷贝构造稳健预热交接后的新 EstimateResult，并完整复位收敛与迭代/阻尼诊断标志。"""
+    cloned = copy.copy(result)
+    cloned.H = H
+    cloned.x = x
+    cloned.z_est = z_est
+    cloned.residual = residual
+    if hasattr(cloned, "gain"):
+        cloned.gain = None
+    if hasattr(cloned, "objective"):
+        cloned.objective = 0.5 * float(np.dot(base_weights, residual * residual))
+    if hasattr(cloned, "residual_inf"):
+        act_m = base_weights > 0.0
+        cloned.residual_inf = float(np.linalg.norm(residual[act_m], np.inf)) if np.any(act_m) else 0.0
+    _reset_robust_handoff_flags(cloned)
+    return cloned
 
 
 def prioritize_unconverged_candidates(
@@ -184,6 +239,352 @@ def detect_converged_residual_anomaly(
         (p85_u > max(6.0, 2.0 * tau) and med_u > max(2.2, 0.75 * tau))
         or (v_pin_anom and p85_u > max(4.0, 1.3 * tau))
     )
+
+
+def detect_hetero_weight_dominance_anomaly(
+    residual: Optional[np.ndarray],
+    weights: np.ndarray,
+    is_pseudo: np.ndarray,
+    group_ids: Optional[np.ndarray],
+    threshold: float,
+) -> bool:
+    """检测“同物理量纲组内存在显著异构超高权重跨度（>=16x）且伴随强多点残差冲突”的杠杆霸权掩蔽风险态。
+
+    典型场景：普通支路/负荷功率权重 w=1.5~4，而 5%~15% 支路/负荷权重高达 w=150~200；
+    当高权测点遭反号/归零大粗差污染时，其以 100:1 暴力绑架邻域相角并压小自身残差，
+    导致周围数十条健康普通权测点爆出 10~80σ 假残差被连坐误杀。
+    对权重同构/窄跨度或低冲突工况严格返回 False（零触发、零开销）。
+    """
+    if residual is None:
+        return False
+    r_arr = np.asarray(residual, dtype=np.float64).ravel()
+    w_arr = np.asarray(weights, dtype=np.float64).ravel()
+    p_arr = np.asarray(is_pseudo, dtype=bool).ravel()
+    n_m = int(w_arr.size)
+    if n_m < 24 or r_arr.size != n_m or p_arr.size != n_m:
+        return False
+    real_m = (~p_arr) & (w_arr > 0.5) & (w_arr <= 1.0e5) & np.isfinite(r_arr) & np.isfinite(w_arr)
+    if int(np.count_nonzero(real_m)) < 24:
+        return False
+    u_arr = np.sqrt(np.maximum(w_arr, 0.0)) * np.abs(r_arr)
+    g_arr = (
+        np.asarray(group_ids, dtype=np.int64).ravel()
+        if (group_ids is not None and int(np.asarray(group_ids).size) == n_m)
+        else np.zeros(n_m, dtype=np.int64)
+    )
+    tau = float(threshold)
+    conflict_gate = max(4.5, 1.1 * tau)
+    peak_gate = max(10.0, 2.5 * tau)
+    for g_val in np.unique(g_arr[real_m]).tolist():
+        mg = real_m & (g_arr == int(g_val))
+        n_g = int(np.count_nonzero(mg))
+        if n_g < 24:
+            continue
+        wg = w_arr[mg]
+        med_wg = float(np.median(wg))
+        if med_wg <= 0.0:
+            continue
+        n_hi_w = int(np.count_nonzero(wg >= 16.0 * med_wg))
+        if n_hi_w < 4 or n_hi_w * 50 < n_g:
+            continue
+        ug = u_arr[mg]
+        # 必须呈现显著的宏观冲突能量密度（mean(u^2) > 0.05）与多点冲突（>=6 条且峰值 > 2.5*tau），
+        # 严格排除整体极健康（如 10 万测点仅极少数孤立坏点、mean(u^2) ~ 0.015）的超大型电网，同时保留对千节点局部霸权拉偏的灵敏捕获。
+        mean_u2_g = float(np.mean(np.minimum(ug * ug, 1.0e8)))
+        if (
+            mean_u2_g > 0.05
+            and int(np.count_nonzero(ug > conflict_gate)) >= 6
+            and float(np.max(ug)) > peak_gate
+        ):
+            return True
+    return False
+
+
+def _build_group_equalized_weights(
+    base_weights: np.ndarray,
+    prot_mask: np.ndarray,
+    group_ids: Optional[np.ndarray],
+    cap_mult: float = 4.0,
+) -> np.ndarray:
+    """按物理量纲组中位权重封顶非保护实测权重，消除 50~100x 异构高权单点霸权；受保护等式与伪量测原权不变。"""
+    w_eq = np.asarray(base_weights, dtype=np.float64).copy()
+    n_m = int(w_eq.size)
+    real_m = (~prot_mask) & (w_eq > 0.5) & (w_eq <= 1.0e5)
+    if not np.any(real_m):
+        return w_eq
+    g_arr = (
+        np.asarray(group_ids, dtype=np.int64).ravel()
+        if (group_ids is not None and int(np.asarray(group_ids).size) == n_m)
+        else np.zeros(n_m, dtype=np.int64)
+    )
+    for g_val in np.unique(g_arr[real_m]).tolist():
+        mg = real_m & (g_arr == int(g_val))
+        if int(np.count_nonzero(mg)) >= 8:
+            med_wg = float(np.median(w_eq[mg]))
+            if med_wg > 0.0:
+                w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * med_wg)
+    return w_eq
+
+
+def detect_general_hetero_weight_dominance_anomaly(
+    residual: Optional[np.ndarray],
+    weights: np.ndarray,
+    protected_mask: np.ndarray,
+    group_ids: Optional[np.ndarray],
+    threshold: float,
+    *,
+    converged: bool = True,
+    objective: Optional[float] = None,
+    dof: int = 1,
+) -> Tuple[bool, np.ndarray]:
+    """通用异构高权杠杆霸权风险检测（适用于流体单域与多能全耦合系统，覆盖大中小型网络）。
+
+    当同物理量纲组内存在 >=10x 权重跨度（例如压力 w=100~1000 vs 10、流量 w=500 vs 5、
+    温度/比焓 w=800 vs 8、交流功率 w=150~200 vs 1.5~4），且初解出现未收敛、高目标值
+    或普通权测点成片/强残差冲突时，返回 ``(True, hi_weight_mask)``。
+    对权重同构或整体洁净（已收敛且无显著冲突）的工况微秒级返回 ``(False, empty_mask)``。
+    """
+    w_arr = np.asarray(weights, dtype=np.float64).ravel()
+    p_arr = np.asarray(protected_mask, dtype=bool).ravel()
+    n_m = int(w_arr.size)
+    empty_hi = np.zeros(n_m, dtype=bool)
+    if residual is None or n_m < 6 or p_arr.size != n_m:
+        return False, empty_hi
+    r_arr = np.asarray(residual, dtype=np.float64).ravel()
+    if r_arr.size != n_m:
+        return False, empty_hi
+    real_m = (~p_arr) & (w_arr > 1.0e-3) & (w_arr <= 1.0e5) & np.isfinite(r_arr) & np.isfinite(w_arr)
+    if int(np.count_nonzero(real_m)) < 6:
+        return False, empty_hi
+    u_arr = np.sqrt(np.maximum(w_arr, 0.0)) * np.where(real_m, np.abs(r_arr), 0.0)
+    tau = float(threshold)
+    jdof = (
+        (2.0 * float(objective)) / max(int(dof), 1)
+        if (objective is not None and np.isfinite(objective))
+        else 0.0
+    )
+    max_u_all = float(np.max(u_arr[real_m]))
+    # 洁净直返：已收敛、宏观卡方正常且无任何非保护实测超过 0.65*tau
+    if converged and jdof <= 0.5 and max_u_all <= max(2.5, 0.65 * tau):
+        return False, empty_hi
+
+    g_arr = (
+        np.asarray(group_ids, dtype=np.int64).ravel()
+        if (group_ids is not None and int(np.asarray(group_ids).size) == n_m)
+        else np.zeros(n_m, dtype=np.int64)
+    )
+    hi_mask = np.zeros(n_m, dtype=bool)
+    has_hetero_span = False
+    group_conflict = False
+    for g_val in np.unique(g_arr[real_m]).tolist():
+        mg = real_m & (g_arr == int(g_val))
+        n_g = int(np.count_nonzero(mg))
+        if n_g < 4:
+            continue
+        wg = w_arr[mg]
+        med_wg = float(np.median(wg))
+        if med_wg <= 0.0:
+            continue
+        hi_g = mg & (w_arr >= 10.0 * med_wg)
+        n_hi = int(np.count_nonzero(hi_g))
+        if n_hi <= 0 or n_hi * 2 >= n_g:
+            continue
+        has_hetero_span = True
+        hi_mask |= hi_g
+        norm_g = mg & (~hi_g)
+        ug = u_arr[mg]
+        u_norm = u_arr[norm_g] if np.any(norm_g) else ug
+        n_norm_conf = int(np.count_nonzero(u_norm > max(2.5, 0.65 * tau)))
+        max_norm_u = float(np.max(u_norm)) if u_norm.size else 0.0
+        max_ug = float(np.max(ug)) if ug.size else 0.0
+        if (
+            (n_norm_conf >= 2 and max_ug > max(3.0, 0.75 * tau))
+            or max_norm_u > max(4.5, 1.15 * tau)
+            or (n_g >= 24 and n_hi >= 4 and int(np.count_nonzero(ug > max(4.5, 1.1 * tau))) >= 6 and max_ug > max(10.0, 2.5 * tau))
+        ):
+            group_conflict = True
+
+    if not has_hetero_span:
+        return False, empty_hi
+    if group_conflict or (not converged) or (jdof > 1.5 and max_u_all > max(3.5, 0.85 * tau)):
+        return True, hi_mask
+    return False, empty_hi
+
+
+def run_general_hetero_dominance_gnc_screen(
+    init_result: Any,
+    x0_flat: np.ndarray,
+    *,
+    base_weights: np.ndarray,
+    protected_mask: np.ndarray,
+    group_ids: Optional[np.ndarray],
+    base_z: np.ndarray,
+    threshold: float,
+    dof: int,
+    estimate_weighted_fn: Callable[[np.ndarray, np.ndarray, int], Any],
+    snapshot_fn: Callable[[], Any],
+    restore_fn: Callable[[Any], None],
+    is_state_healthy_fn: Optional[Callable[[np.ndarray], bool]] = None,
+    cap_mult: float = 4.0,
+    max_gnc_rounds: int = 5,
+    time_budget_s: float = 8.0,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, List[int], Dict[int, float]]]:
+    """流体单域与多能耦合通用异构高权杠杆霸权去等权化 GNC Cauchy-IRLS 显影引擎。
+
+    全程无副作用运行于事务快照内，返回 ``(x_dom, r_dom, z_dom, cand_rows, cand_scores)``
+    或 ``None``（未触发/未证伪霸权拉偏）。仅当等权化红降稳健解严格通过有界截断二次损失
+    证伪验收时，才产出按综合显著度排序的粗差候选供主 BDR 优先事务试删。
+    """
+    if init_result is None or getattr(init_result, "residual", None) is None:
+        return None
+    w_base = np.asarray(base_weights, dtype=np.float64).ravel()
+    prot = np.asarray(protected_mask, dtype=bool).ravel()
+    r_init = np.asarray(init_result.residual, dtype=np.float64).ravel()
+    z_base = np.asarray(base_z, dtype=np.float64).ravel()
+    n_m = int(w_base.size)
+    if n_m < 6 or r_init.size != n_m or prot.size != n_m or z_base.size != n_m:
+        return None
+    triggered, hi_w_mask = detect_general_hetero_weight_dominance_anomaly(
+        r_init,
+        w_base,
+        prot,
+        group_ids,
+        float(threshold),
+        converged=bool(getattr(init_result, "converged", False)),
+        objective=getattr(init_result, "objective", None),
+        dof=int(dof),
+    )
+    if not triggered:
+        return None
+
+    real_m = (~prot) & (w_base > 1.0e-3) & (w_base <= 1.0e5)
+    if int(np.count_nonzero(real_m)) < 6:
+        return None
+    g_arr = (
+        np.asarray(group_ids, dtype=np.int64).ravel()
+        if (group_ids is not None and int(np.asarray(group_ids).size) == n_m)
+        else np.zeros(n_m, dtype=np.int64)
+    )
+    w_eq = w_base.copy()
+    for g_val in np.unique(g_arr[real_m]).tolist():
+        mg = real_m & (g_arr == int(g_val))
+        if int(np.count_nonzero(mg)) >= 4:
+            med_wg = float(np.median(w_eq[mg]))
+            if med_wg > 0.0:
+                w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * med_wg)
+
+    snap = snapshot_fn()
+    t0 = time.perf_counter()
+    x_dom = np.asarray(x0_flat, dtype=np.float64).copy()
+    w_dom = w_eq.copy()
+    r_dom: Optional[np.ndarray] = None
+    z_dom: Optional[np.ndarray] = None
+    prev_med = float("inf")
+    timed_out = False
+    try:
+        for ir in range(max(2, int(max_gnc_rounds))):
+            if ir >= 2 and (time.perf_counter() - t0) >= float(time_budget_s):
+                timed_out = True
+                break
+            iter_cap = 15 if ir == 0 else 12
+            try:
+                res_d = estimate_weighted_fn(x_dom, w_dom, iter_cap)
+            except Exception:
+                res_d = None
+            if (
+                res_d is None
+                or getattr(res_d, "x", None) is None
+                or getattr(res_d, "residual", None) is None
+                or not np.all(np.isfinite(res_d.x))
+                or not np.all(np.isfinite(res_d.residual))
+            ):
+                break
+            x_cand = np.asarray(res_d.x, dtype=np.float64).copy()
+            r_cand = np.asarray(res_d.residual, dtype=np.float64).ravel()
+            if r_cand.size != n_m:
+                break
+            x_dom = x_cand
+            r_dom = r_cand
+            z_dom = (
+                np.asarray(res_d.z_est, dtype=np.float64).ravel().copy()
+                if (getattr(res_d, "z_est", None) is not None and int(np.asarray(res_d.z_est).size) == n_m)
+                else (z_base - r_dom)
+            )
+            u_eq_d = np.sqrt(np.maximum(w_eq, 0.0)) * np.abs(r_dom)
+            cur_med = float(np.median(u_eq_d[real_m]))
+            if ir >= 2 and np.isfinite(cur_med) and abs(prev_med - cur_med) <= 0.02 * max(prev_med, 1.0e-3):
+                break
+            prev_med = cur_med
+            w_dom = w_eq.copy()
+            sig_global = max(0.5, float(robust_half_normal_scale(u_eq_d[real_m])))
+            for g_val in np.unique(g_arr[real_m]).tolist():
+                mg = real_m & (g_arr == int(g_val))
+                n_g = int(np.count_nonzero(mg))
+                sig_g = max(0.5, float(robust_half_normal_scale(u_eq_d[mg]))) if n_g >= 8 else sig_global
+                c_g = 2.5 * sig_g
+                w_dom[mg] = w_eq[mg] / (1.0 + (u_eq_d[mg] / c_g) ** 2)
+    finally:
+        # 严守无副作用原则：显影阶段结束后无条件还原外层求解器状态，由调用方按满秩与目标严格验收决定是否采纳
+        restore_fn(snap)
+
+    if timed_out or r_dom is None or z_dom is None or not np.all(np.isfinite(x_dom)):
+        return None
+    if is_state_healthy_fn is not None:
+        try:
+            if not bool(is_state_healthy_fn(x_dom)):
+                return None
+        except Exception:
+            return None
+
+    sw_eq = np.sqrt(np.maximum(w_eq, 0.0))
+    u_wls_eq = sw_eq * np.where(real_m, np.abs(r_init), 0.0)
+    u_rob_eq = sw_eq * np.where(real_m, np.abs(r_dom), 0.0)
+    u_wls_r = u_wls_eq[real_m]
+    u_rob_r = u_rob_eq[real_m]
+    med_wls = float(np.median(u_wls_r))
+    med_rob = float(np.median(u_rob_r))
+    cap_wls = float(np.sum(np.minimum(u_wls_r * u_wls_r, 16.0)))
+    cap_rob = float(np.sum(np.minimum(u_rob_r * u_rob_r, 16.0)))
+
+    tau = float(threshold)
+    hi_exposed = (
+        real_m
+        & hi_w_mask
+        & (u_rob_eq > max(4.5, 1.15 * tau))
+        & (u_rob_eq > 1.5 * np.maximum(u_wls_eq, 0.5))
+    )
+    global_falsified = bool(
+        med_rob < 0.70 * max(med_wls, 1.0e-6)
+        and cap_rob < 0.85 * max(cap_wls, 1.0e-9)
+    )
+    local_hi_falsified = bool(
+        np.any(hi_exposed)
+        and cap_rob < 0.88 * max(cap_wls, 1.0e-9)
+        and med_rob <= max(med_wls * 1.05, 0.5)
+    )
+    if not (global_falsified or local_hi_falsified):
+        return None
+
+    # 筛选清晰现形的强离群测点：高权真凶与显著超限测点
+    gate_eq = max(4.5, 1.15 * tau)
+    sig_all_rob = max(0.5, float(robust_half_normal_scale(u_rob_r)))
+    cand_m = real_m & (
+        hi_exposed
+        | ((u_rob_eq > max(gate_eq, 4.0 * sig_all_rob)) & (u_rob_eq > 0.8 * gate_eq))
+    )
+    cand_idx = np.flatnonzero(cand_m)
+    if cand_idx.size == 0:
+        return None
+    # 综合排序分：按原始权重标度（对高权真凶给予 1.5x 优先级加成，确保先摘霸主而非先碰邻居）
+    u_rob_orig = np.sqrt(np.maximum(w_base, 0.0)) * np.abs(r_dom)
+    scores: Dict[int, float] = {}
+    for ri in cand_idx.tolist():
+        sc = max(float(u_rob_eq[ri]), float(u_rob_orig[ri]))
+        if bool(hi_w_mask[ri]):
+            sc *= 1.5
+        scores[int(ri)] = sc
+    cand_rows = sorted(scores.keys(), key=lambda rk: scores[rk], reverse=True)
+    return x_dom, r_dom, z_dom, cand_rows, scores
 
 
 def compute_electric_fast_row_thresholds(
@@ -298,7 +699,9 @@ def run_initial_robust_warmup_stage(
     shared_aat_plan: Any = None,
     invalidate_factor_fn: Optional[Callable[[], None]] = None,
     continue_healthy_fn: Optional[Callable[[np.ndarray], Any]] = None,
+    estimate_weighted_fn: Optional[Callable[[np.ndarray, np.ndarray, int, Any], Any]] = None,
     init_iter_cap: Optional[int] = None,
+    estimator: Any = None,
 ) -> Tuple[Any, np.ndarray, Optional[List[Any]]]:
     """统一初算未收敛 / 收敛残差异常 Schweppe-GM/Huber IRLS 鲁棒预热编排引擎（ac_se / dc_se / hy-el 共享）。
 
@@ -327,12 +730,239 @@ def run_initial_robust_warmup_stage(
         )
     )
     coarse_ok = (not bool(getattr(result, "_coarse_stopped", False))) or bool(severe_init_state) or (not allow_coarse_skip)
-    if not (((not result.converged) and coarse_ok) or conv_anomaly):
-        return result, x0, None
-
     if base_is_pseudo is None:
         base_is_pseudo = np.zeros(base_weights.size, dtype=bool)
     prot_hub = base_is_pseudo | (base_weights > 1.0e5)
+
+    # 异构高权杠杆霸权去等权化 Cauchy-IRLS 粗差显影（全电侧统一生效，同构/低冲突工况零触发）：
+    # 当同物理量纲组内存在 >=16x 超高权跨度且首轮出现多点强冲突时，在按组 4x 封顶的等权化权重 w_eq 上
+    # 执行强红降 Cauchy IRLS；仅当稳健解物理健康且在 w_eq 下的 50% 崩溃点中位残差与标准 Huber 损失
+    # 同时显著优于原 WLS 解（严格证伪霸权拉偏）时采纳，优先剥离被霸权隐藏的高权真凶而不先误杀周围邻居。
+    hetero_dom_anom = bool(
+        detect_hetero_weight_dominance_anomaly(
+            getattr(result, "residual", None),
+            base_weights,
+            prot_hub,
+            group_ids,
+            float(threshold),
+        )
+    )
+    if (
+        hetero_dom_anom
+        and estimate_weighted_fn is not None
+        and result.residual is not None
+        and np.all(np.isfinite(result.residual))
+    ):
+        w_eq_dom = _build_group_equalized_weights(base_weights, prot_hub, group_ids, cap_mult=4.0)
+        g_dom_arr = (
+            np.asarray(group_ids, dtype=np.int64).ravel()
+            if (group_ids is not None and int(np.asarray(group_ids).size) == n_base)
+            else None
+        )
+        real_dom_m = (~prot_hub) & (base_weights > 0.5) & (base_weights <= 1.0e5)
+        # 渐进非凸化（GNC）工业级 6 轮外层 Cauchy-IRLS：
+        # 从无霸权偏见的初值 x0 起步：第 0 轮仅对平启动极端离群（如 10x 巨幅功率 u0 > 15 或 |V - 1| > 0.25）
+        # 施加温和预降权，保留所有正常重载支路全权重，4 步稳健拉入真实潮流吸引域而不炸电压；
+        # 第 1~5 轮按组稳健尺度更新红降 Cauchy 权重 1/(1+(u/c)^2)，彻底消除 50~100x 异构高权反号/归零霸主拉偏。
+        x_dom_cur = x0.copy()
+        w_dom_cur = w_eq_dom.copy()
+        try:
+            z0_dom = np.empty(n_base, dtype=np.float64)
+            r0_dom = np.empty(n_base, dtype=np.float64)
+            evaluate_fn(x_dom_cur, z0_dom)
+            residual_fn(z0_dom, r0_dom)
+            if np.all(np.isfinite(r0_dom)):
+                u0_dom = np.sqrt(np.maximum(w_eq_dom, 0.0)) * np.abs(r0_dom)
+                # 仅压制超过 15σ 的超极端平启动冲突（正常重载 500 MW 支路在 w_eq~8 下 u0~14 毫发无损），
+                # 以及电压量测偏离额定 1.0 p.u. 超过 0.25 p.u. 的极端粗差（如 1.60 p.u.）
+                ext0_m = real_dom_m & (u0_dom > 15.0)
+                if np.any(ext0_m):
+                    w_dom_cur[ext0_m] = w_eq_dom[ext0_m] / (1.0 + (u0_dom[ext0_m] / 15.0) ** 2)
+                if g_dom_arr is not None:
+                    v0_ext_m = real_dom_m & ((g_dom_arr == 11) | (g_dom_arr == 13)) & (np.abs(r0_dom) > 0.25)
+                    if np.any(v0_ext_m):
+                        w_dom_cur[v0_ext_m] = w_eq_dom[v0_ext_m] / (1.0 + (np.abs(r0_dom[v0_ext_m]) / 0.15) ** 2)
+        except Exception:
+            pass
+        r_dom_last: Optional[np.ndarray] = None
+        z_dom_last: Optional[np.ndarray] = None
+        dom_res_last: Any = None
+        prev_med_dom = float("inf")
+        # 独立局部共享符号分解句柄：6 轮外层 Cauchy-IRLS 仅做 1 次稀疏重排，既避免污染外层 shared_aat_solver，又消除超大网重复符号分解开销；
+        # 进入 GNC 前拍摄完整电侧运行时事务快照，finally 强制恢复 _last_estimate_aat_runtime，杜绝已释放的局部句柄污染外层 BDR。
+        _dom_rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
+        _dom_aat_solver = (
+            CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
+            if shared_aat_solver is not None
+            else None
+        )
+        _dom_t0 = time.perf_counter()
+        _dom_time_budget_s = 12.0
+        _dom_timed_out = False
+        _dom_adopted = False
+        try:
+            for _ir_dom in range(6):
+                if _ir_dom >= 2 and (time.perf_counter() - _dom_t0) >= _dom_time_budget_s:
+                    _dom_timed_out = True
+                    break
+                try:
+                    _cap_ir = 4 if _ir_dom == 0 else 12
+                    _res_d = estimate_weighted_fn(x_dom_cur, w_dom_cur, _cap_ir, _dom_aat_solver)
+                except Exception:
+                    _res_d = None
+                if (
+                    _res_d is None
+                    or getattr(_res_d, "x", None) is None
+                    or getattr(_res_d, "residual", None) is None
+                    or not np.all(np.isfinite(_res_d.x))
+                    or not np.all(np.isfinite(_res_d.residual))
+                ):
+                    break
+                x_dom_cur = np.asarray(_res_d.x, dtype=np.float64).copy()
+                r_dom_last = np.asarray(_res_d.residual, dtype=np.float64)
+                z_dom_last = (
+                    np.asarray(_res_d.z_est, dtype=np.float64)
+                    if getattr(_res_d, "z_est", None) is not None
+                    else None
+                )
+                dom_res_last = _res_d
+                u_eq_d = np.sqrt(np.maximum(w_eq_dom, 0.0)) * np.abs(r_dom_last)
+                cur_med_dom = float(np.median(u_eq_d[real_dom_m])) if np.any(real_dom_m) else float("inf")
+                if _ir_dom >= 3 and np.isfinite(cur_med_dom) and abs(prev_med_dom - cur_med_dom) <= 0.02 * max(prev_med_dom, 1.0e-3):
+                    break
+                prev_med_dom = cur_med_dom
+                w_dom_cur = w_eq_dom.copy()
+                if g_dom_arr is not None and np.any(real_dom_m):
+                    for _gv_d in np.unique(g_dom_arr[real_dom_m]).tolist():
+                        _mg_d = real_dom_m & (g_dom_arr == int(_gv_d))
+                        if int(np.count_nonzero(_mg_d)) >= 8:
+                            _sig_d = max(0.5, float(robust_half_normal_scale(u_eq_d[_mg_d])))
+                            _c_d = 2.5 * _sig_d
+                            w_dom_cur[_mg_d] = w_eq_dom[_mg_d] / (1.0 + (u_eq_d[_mg_d] / _c_d) ** 2)
+                elif np.any(real_dom_m):
+                    _sig_d = max(0.5, float(robust_half_normal_scale(u_eq_d[real_dom_m])))
+                    _c_d = 2.5 * _sig_d
+                    w_dom_cur[real_dom_m] = w_eq_dom[real_dom_m] / (1.0 + (u_eq_d[real_dom_m] / _c_d) ** 2)
+
+            if (not _dom_timed_out) and dom_res_last is not None and r_dom_last is not None and np.all(np.isfinite(x_dom_cur)):
+                x_dom = x_dom_cur
+                r_dom = r_dom_last
+                z_dom = z_dom_last if z_dom_last is not None else (base_z - r_dom)
+                v_dom_min = float(np.min(x_dom[v_cols])) if v_cols.size else 1.0
+                v_dom_max = float(np.max(x_dom[v_cols])) if v_cols.size else 1.0
+                dom_healthy = (
+                    v_dom_min >= float(v_min) + 0.10
+                    and v_dom_max <= float(v_max) - 0.10
+                )
+                if dom_healthy and int(np.count_nonzero(real_dom_m)) >= 16:
+                    sw_eq_d = np.sqrt(np.maximum(w_eq_dom[real_dom_m], 0.0))
+                    u_wls_d = sw_eq_d * np.abs(np.asarray(result.residual, dtype=np.float64)[real_dom_m])
+                    u_rob_d = sw_eq_d * np.abs(r_dom[real_dom_m])
+                    med_wls_d = float(np.median(u_wls_d))
+                    med_rob_d = float(np.median(u_rob_d))
+                    # 驻点性与局部尾部非退化联合护栏：仅当原 WLS 初解本身无电压贴墙且已接近平稳（max_dx <= 0.05）时，
+                    # 严禁采纳仍处于剧烈飞奔态（max_correction > 0.75 rad）或造成极端离群数局部塌方的未收敛 GNC 状态；
+                    # 若原 WLS 自身已发散（max_dx > 0.05，如高权霸主绑架致初算崩盘），绝不误拦能压降千倍目标的 GNC 救命解。
+                    wls_tail_guard_ok = True
+                    wls_max_dx_d = float(getattr(result, "max_correction", float("inf")))
+                    wls_v_ok_d = (
+                        v_chk_anom is None
+                        or v_chk_anom.size == 0
+                        or (
+                            np.all(np.isfinite(v_chk_anom))
+                            and float(np.min(v_chk_anom)) >= float(v_min) + 0.08
+                            and float(np.max(v_chk_anom)) <= float(v_max) - 0.08
+                        )
+                    )
+                    if wls_v_ok_d and np.isfinite(wls_max_dx_d) and wls_max_dx_d <= 0.05:
+                        _raw_dom_dx = getattr(dom_res_last, "max_correction", None)
+                        dom_settled = (
+                            bool(getattr(dom_res_last, "converged", False))
+                            or (_raw_dom_dx is None)
+                            or (np.isfinite(float(_raw_dom_dx)) and float(_raw_dom_dx) <= 0.75)
+                        )
+                        if not dom_settled:
+                            wls_tail_guard_ok = False
+                        else:
+                            ext_cut_d = max(4.0 * float(threshold), 16.0)
+                            n_ext_wls_d = int(np.count_nonzero(u_wls_d > ext_cut_d))
+                            n_ext_rob_d = int(np.count_nonzero(u_rob_d > ext_cut_d))
+                            if n_ext_rob_d > max(2 * n_ext_wls_d + 6, n_ext_wls_d + 12):
+                                wls_tail_guard_ok = False
+                    # 有界截断二次稳健损失 min(u^2, 16.0)：单点 1000σ 巨型粗差现形时损失严格封顶于 16，
+                    # 严禁像无界线性 Huber 那样被 1 条巨型粗差反杀数百条正常测点归零的压倒性收益。
+                    cap_wls_d = float(np.sum(np.minimum(u_wls_d * u_wls_d, 16.0)))
+                    cap_rob_d = float(np.sum(np.minimum(u_rob_d * u_rob_d, 16.0)))
+                    if (
+                        wls_tail_guard_ok
+                        and med_rob_d < 0.65 * max(med_wls_d, 1.0e-6)
+                        and cap_rob_d < 0.85 * max(cap_wls_d, 1.0e-9)
+                    ):
+                        cand_d, scores_d = screen_huber_warmup_outliers(
+                            r_dom,
+                            w_eq_dom,
+                            prot_hub,
+                            float(base_threshold),
+                            group_ids=group_ids,
+                            z_values=base_z,
+                            z_est=z_dom,
+                            hub_healthy=True,
+                            extreme_multiplier=1.2,
+                            min_score=max(float(threshold) * 1.15, 4.5),
+                        )
+                        if cand_d.size > 0:
+                            # 筛选严格在公平等权化 w_eq 上完成（杜绝正常高权误杀），
+                            # 排序时按原权重放大因子将已确证的高权霸主真凶置顶，首轮优先解除霸权绑架。
+                            rank_d = scores_d * np.sqrt(
+                                np.maximum(base_weights[cand_d] / np.maximum(w_eq_dom[cand_d], 1.0e-12), 1.0)
+                            )
+                            ord_d = np.argsort(-rank_d, kind="stable")
+                            cand_d = cand_d[ord_d]
+                            scores_d = np.maximum(scores_d[ord_d], rank_d[ord_d])
+                            huber_warmup_items = [
+                                make_bad_item_fn(int(rp), float(r_dom[int(rp)]), float(sc_val), float(z_dom[int(rp)]))
+                                for rp, sc_val in zip(cand_d.tolist(), scores_d.tolist())
+                            ]
+                            new_res_dom = _clone_result_for_robust_handoff(
+                                result,
+                                H=clone_csr_data_shallow(jacobian_fn(x_dom)),
+                                x=x_dom.copy(),
+                                z_est=z_dom.copy(),
+                                residual=r_dom.copy(),
+                                base_weights=base_weights,
+                            )
+                            _dom_adopted = True
+                            return new_res_dom, x_dom.copy(), huber_warmup_items
+        finally:
+            if _dom_aat_solver is not None and hasattr(_dom_aat_solver, "_reset_pardiso"):
+                try:
+                    _dom_aat_solver._reset_pardiso()
+                except Exception:
+                    pass
+            if estimator is not None and _dom_rt_snap is not None:
+                if not _dom_adopted:
+                    # GNC 未采纳或中途异常（含 KeyboardInterrupt）：无条件完整回滚原初算健康因子、杠杆缓存与迭代累加器
+                    restore_electric_bdr_runtime(estimator, _dom_rt_snap, invalidate_factors=False)
+                else:
+                    # GNC 已采纳：先摘除 _last_estimate_aat_runtime 再通知 invalidate_factor_fn，
+                    # 确保既完整执行外部因子缓存失效回调、又严禁对健康外层 AAT 句柄误调 invalidate_cached_factor；
+                    # 随后恢复健康外层 _last_estimate_aat_runtime 并清空 4 项因子/杠杆槽位与 3 项诊断缓存。
+                    estimator._last_estimate_aat_runtime = None
+                    if invalidate_factor_fn is not None:
+                        invalidate_factor_fn()
+                    estimator._last_estimate_aat_runtime = _dom_rt_snap[2]
+                    estimator._last_estimate_cholmod_factor = None
+                    estimator._last_estimate_linear_factor = None
+                    estimator._last_factor_snapshot = None
+                    estimator._last_leverage_cache = None
+                    estimator._last_adaptive_bad_threshold = None
+                    estimator._last_bad_data_cache = None
+                    estimator._last_unmasked_pseudo_rows = set()
+            elif _dom_adopted and invalidate_factor_fn is not None:
+                invalidate_factor_fn()
+
+    if not (((not result.converged) and coarse_ok) or conv_anomaly):
+        return result, x0, None
     cur_state_healthy = False
     if (
         (not conv_anomaly)
@@ -346,16 +976,29 @@ def run_initial_robust_warmup_stage(
     ):
         v_cur_ok_chk = True
         if v_chk_anom is not None and v_chk_anom.size > 0:
-            v_cur_ok_chk = (
-                float(np.min(v_chk_anom)) >= float(v_min) + 0.06
-                and float(np.max(v_chk_anom)) <= float(v_max) - 0.06
+            v_oob_cur_cnt = int(
+                np.count_nonzero(
+                    (v_chk_anom < float(v_min) + 0.06) | (v_chk_anom > float(v_max) - 0.06)
+                )
             )
+            # 规模无关电压健康判据：允许超大网中个别孤立坏电压表造成极稀疏（<= 0.2%）单点贴边，不因此误判整网崩盘
+            v_cur_ok_chk = v_oob_cur_cnt <= int(0.002 * int(v_chk_anom.size))
         real_cur_m_chk = (~prot_hub) & (base_weights > 0.0)
+        n_real_cur_chk = int(np.count_nonzero(real_cur_m_chk))
         n_extreme_chk = 0
-        if np.any(real_cur_m_chk):
+        med_u_cur_chk = 0.0
+        if n_real_cur_chk > 0:
             u_cur_chk = np.sqrt(base_weights[real_cur_m_chk]) * np.abs(result.residual[real_cur_m_chk])
             n_extreme_chk = int(np.count_nonzero(u_cur_chk > max(4.0 * float(threshold), 12.0)))
-        cur_state_healthy = bool(v_cur_ok_chk and n_extreme_chk < 15)
+            med_u_cur_chk = float(np.median(u_cur_chk))
+        # 规模无关异常占比门控：大网多坏数据风暴中 0.1%~5% 的真坏数据属于健康初解范畴，严禁用固定条数 (<15) 误判为发散态
+        ext_cap_cur_chk = max(15, int(0.05 * n_real_cur_chk))
+        cur_state_healthy = bool(
+            v_cur_ok_chk
+            and n_extreme_chk < ext_cap_cur_chk
+            and np.isfinite(med_u_cur_chk)
+            and med_u_cur_chk <= max(float(threshold), 3.0)
+        )
 
     # 若首轮因 _iter_capped（含健康步数截断或良性不精确早停）而未收敛，
     # 且状态点健康无贴墙、无大批极端离群点、步长已进入平稳收敛区，优先从当前点短程续算至收敛，
@@ -366,12 +1009,24 @@ def run_initial_robust_warmup_stage(
         and cur_state_healthy
         and bool(getattr(result, "_iter_capped", False))
     ):
-        cont_res = continue_healthy_fn(result.x)
+        _cont_rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
+        try:
+            cont_res = continue_healthy_fn(result.x)
+        except BaseException:
+            if estimator is not None and _cont_rt_snap is not None:
+                restore_electric_bdr_runtime(estimator, _cont_rt_snap, invalidate_factors=False)
+            raise
         if cont_res is not None:
             prev_o = float(result.objective) if np.isfinite(result.objective) else float("inf")
             cont_o = float(cont_res.objective) if np.isfinite(cont_res.objective) else float("inf")
             if cont_res.converged or (np.isfinite(cont_o) and cont_o < prev_o):
                 result = cont_res
+            elif estimator is not None and _cont_rt_snap is not None:
+                restore_electric_bdr_runtime(
+                    estimator,
+                    _cont_rt_snap,
+                    invalidate_factors=bool(getattr(cont_res, "_inplace_factor_modified", False)),
+                )
             if result.converged:
                 v_chk_post = (
                     result.x[v_cols]
@@ -471,7 +1126,13 @@ def run_initial_robust_warmup_stage(
     hub_wls_obj = 0.5 * float(np.dot(base_weights, r_hub * r_hub)) if np.all(np.isfinite(r_hub)) else float("inf")
     warm_rejected_as_worse = False
     if hub_usable:
-        warm_res = estimate_warm_fn(x_hub_seed)
+        _warm_rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
+        try:
+            warm_res = estimate_warm_fn(x_hub_seed)
+        except BaseException:
+            if estimator is not None and _warm_rt_snap is not None:
+                restore_electric_bdr_runtime(estimator, _warm_rt_snap, invalidate_factors=False)
+            raise
         warm_obj_val = float(warm_res.objective) if np.isfinite(getattr(warm_res, "objective", float("nan"))) else float("inf")
         if not conv_anomaly:
             if warm_res.converged or (
@@ -498,6 +1159,13 @@ def run_initial_robust_warmup_stage(
             conv_anomaly = False
         else:
             warm_rejected_as_worse = True
+        if warm_rejected_as_worse and estimator is not None and _warm_rt_snap is not None:
+            # 热启动试探被拒绝时回滚电侧运行时快照，防止脏因子/脏 AAT 句柄与废弃迭代计数污染后续 BDR
+            restore_electric_bdr_runtime(
+                estimator,
+                _warm_rt_snap,
+                invalidate_factors=bool(getattr(warm_res, "_inplace_factor_modified", False)),
+            )
 
     # 仅在 Huber 预热态处于物理健康域（或仅极少量局部越界且热启动确有进展）时采信其离群残差；
     # 若当前状态本身电压全在物理健康窗内且目标值有限，而 Huber 预热落入显著更差盆地（目标恶化 >1.5x 或新增贴墙电压节点），
@@ -508,14 +1176,44 @@ def run_initial_robust_warmup_stage(
         _cur_v_wall_cnt = int(
             np.count_nonzero((v_chk_anom < float(v_min) + 0.05) | (v_chk_anom > float(v_max) - 0.05))
         )
-        _cur_v_ok_hard = _cur_v_wall_cnt == 0
+        _cur_v_ok_hard = _cur_v_wall_cnt <= int(0.002 * int(v_chk_anom.size))
+    # 客观稳健统计证伪校验：当热启动复算被拒且 Huber 态 WLS 目标显著恶化时，
+    # 仅当 Huber 态在 50% 崩溃点中位残差与有界截断二次损失 min(u^2, 16) 上同时压倒性优于原解，才允许采信其离群清单；
+    # 否则判定 Huber 预热落入更差未收敛盆地（如大网 15 步截断甩飞局部相角），严禁反向覆写健康初解。
+    _hub_rob_disproved_cur = False
+    _real_cmp_h = (~prot_hub) & (base_weights > 0.0)
+    if (
+        np.any(_real_cmp_h)
+        and result.residual is not None
+        and np.all(np.isfinite(result.residual))
+        and np.all(np.isfinite(r_hub))
+    ):
+        _sw_cmp_h = np.sqrt(base_weights[_real_cmp_h])
+        _u_cur_cmp = _sw_cmp_h * np.abs(np.asarray(result.residual, dtype=np.float64)[_real_cmp_h])
+        _u_hub_cmp = _sw_cmp_h * np.abs(r_hub[_real_cmp_h])
+        _med_cur_cmp = float(np.median(_u_cur_cmp))
+        _med_hub_cmp = float(np.median(_u_hub_cmp))
+        _cap_cur_cmp = float(np.sum(np.minimum(_u_cur_cmp * _u_cur_cmp, 16.0)))
+        _cap_hub_cmp = float(np.sum(np.minimum(_u_hub_cmp * _u_hub_cmp, 16.0)))
+        _hub_rob_disproved_cur = bool(
+            _med_hub_cmp < 0.70 * max(_med_cur_cmp, 1.0e-6)
+            and _cap_hub_cmp < 0.85 * max(_cap_cur_cmp, 1.0e-9)
+        )
     hub_basin_degraded = bool(
         np.isfinite(cur_obj_before_hub)
         and (
-            (warm_rejected_as_worse and cur_state_healthy and (hub_wls_obj > 1.5 * cur_obj_before_hub + 10.0))
+            (
+                warm_rejected_as_worse
+                and (not _hub_rob_disproved_cur)
+                and (
+                    (cur_state_healthy and (hub_wls_obj > 1.5 * cur_obj_before_hub + 10.0))
+                    or (hub_wls_obj > 5.0 * cur_obj_before_hub + 100.0)
+                )
+            )
             or (
                 _cur_v_ok_hard
                 and (not conv_anomaly)
+                and (not _hub_rob_disproved_cur)
                 and (
                     (np.isfinite(hub_wls_obj) and hub_wls_obj > 1.5 * cur_obj_before_hub + 10.0)
                     or (n_v_oob_hub > _cur_v_wall_cnt)
@@ -564,8 +1262,6 @@ def run_initial_robust_warmup_stage(
                 result.x = x_hub_seed.copy()
                 result.z_est = z_seed
                 result.residual = r_seed
-                # 已将状态点覆写为未精解的 Huber 稳健点，必须同步清零 converged，避免后续删除全部失败时返回伪收敛态
-                result.converged = False
                 if hasattr(result, "gain"):
                     result.gain = None
                 if hasattr(result, "objective"):
@@ -573,6 +1269,7 @@ def run_initial_robust_warmup_stage(
                 if hasattr(result, "residual_inf"):
                     act_m_h = base_weights > 0.0
                     result.residual_inf = float(np.linalg.norm(r_seed[act_m_h], np.inf)) if np.any(act_m_h) else 0.0
+                _reset_robust_handoff_flags(result)
                 if invalidate_factor_fn is not None:
                     invalidate_factor_fn()
     return result, x0, huber_warmup_items
@@ -1399,6 +2096,9 @@ def run_terminal_huber_fallback_stage(
                         estimator._last_estimate_cholmod_factor = None
                         estimator._last_estimate_linear_factor = None
                         estimator._last_factor_snapshot = None
+                        estimator._last_leverage_cache = None
+                        estimator._last_adaptive_bad_threshold = None
+                        estimator._last_bad_data_cache = None
                 succeeded = True
                 return True, hb_fin
         return False, result
@@ -2412,6 +3112,9 @@ def run_electric_secant_convexification(
                 estimator._last_estimate_cholmod_factor = None
                 estimator._last_estimate_linear_factor = None
                 estimator._last_factor_snapshot = None
+                estimator._last_leverage_cache = None
+                estimator._last_adaptive_bad_threshold = None
+                estimator._last_bad_data_cache = None
                 converged_sec = True
                 return True, sec_res
             if sec_res.x is not None and np.all(np.isfinite(sec_res.x)) and sec_res.residual is not None:
@@ -2597,6 +3300,7 @@ def run_electric_identify_bad_data(
                 estimator._record_profile_time("bad_data.total", time.perf_counter() - profile_start)
             estimator._last_leverage_cache = None
             estimator._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), None)
+            estimator._last_unmasked_pseudo_rows = set()
             clean_norm = np.where(is_pseudo, 0.0, np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0)))
             return [], clean_norm
 
@@ -3184,7 +3888,12 @@ def snapshot_electric_bdr_runtime(estimator: Any) -> tuple:
     )
     _missing = object()
     extra_attrs: Dict[str, Any] = {}
-    for _aname in ("_last_unmasked_pseudo_rows", "_last_adaptive_bad_groups", "_last_me_critical_mask"):
+    for _aname in (
+        "_last_unmasked_pseudo_rows",
+        "_last_adaptive_bad_groups",
+        "_last_me_critical_mask",
+        "_last_decoupled_thermal_bad_rows",
+    ):
         if hasattr(estimator, _aname):
             _aval = getattr(estimator, _aname)
             if isinstance(_aval, set):
@@ -3312,15 +4021,29 @@ def run_electric_bdr_final_restart(
                 return False, result
 
     saved_res = result
+    saved_obj = float(getattr(saved_res, "objective", float("inf")))
+    saved_conv = bool(getattr(saved_res, "converged", False))
     rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
     adopted = False
+
+    def _restart_acceptable(cand_res: Any) -> bool:
+        if cand_res is None or not bool(getattr(cand_res, "converged", False)):
+            return False
+        cand_obj = float(getattr(cand_res, "objective", float("inf")))
+        if not np.isfinite(cand_obj):
+            return False
+        if (not saved_conv) or (not np.isfinite(saved_obj)):
+            return True
+        # 目标劣化保护：禁止表观收敛但落入更差局部极小的重解覆盖原更优终解
+        return cand_obj <= 1.05 * saved_obj + 1.0e-4
+
     try:
         seed_rs = flat_seed_estimate_fn()
-        if seed_rs.converged:
+        if _restart_acceptable(seed_rs):
             adopted = True
             return True, seed_rs
         ok_sec, sec_res = secant_retry_fn(seed_rs, bool(prefer_flat_zi_on_seed_fail))
-        if ok_sec and sec_res.converged:
+        if ok_sec and _restart_acceptable(sec_res):
             adopted = True
             return True, sec_res
         return False, saved_res

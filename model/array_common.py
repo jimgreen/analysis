@@ -11,6 +11,7 @@ _P_UNIT_TO_SCALE = {"W": 1000.0, "kW": 1.0, "MW": 0.001}
 _U_UNIT_TO_SCALE = {"mV": 1_000_000.0, "V": 1000.0, "kV": 1.0}
 _I_UNIT_TO_SCALE = {"mA": 1_000_000.0, "A": 1000.0, "kA": 1.0}
 _MISSING_CELL_TOKENS = frozenset({"", "-", "--", "—", "none", "null", "n/a", "na"})
+_MISSING_CELL_BYTES_TOKENS = frozenset(t.encode("utf8") for t in _MISSING_CELL_TOKENS)
 
 
 def _is_missing_cell_token(val) -> bool:
@@ -256,6 +257,8 @@ class LazyNameArray:
         "_raw_names",
         "_raw_list",
         "_raw_bytes_list",
+        "_raw_list_clean",
+        "_raw_bytes_clean",
         "_lazy_str_loader",
         "_lazy_bytes_loader",
         "_idx_values",
@@ -274,6 +277,8 @@ class LazyNameArray:
         lazy_bytes_loader=None,
     ):
         self._raw_bytes_list = None
+        self._raw_list_clean = None
+        self._raw_bytes_clean = None
         self._lazy_str_loader = lazy_str_loader
         self._lazy_bytes_loader = lazy_bytes_loader
         if lazy_str_loader is not None:
@@ -303,16 +308,22 @@ class LazyNameArray:
         if self._array is not None:
             return self._array
         self._ensure_lazy_strs()
+        prefix = self._prefix
         if self._raw_list is not None:
-            names = np.asarray(self._raw_list, dtype=object)
-        elif self._raw_names is None:
-            names = np.asarray([f"{self._prefix}_{int(idx)}" for idx in self._idx_values.tolist()], dtype=object)
-        else:
-            raw = self._raw_names
-            prefix = self._prefix
             names = np.asarray(
                 [
-                    str(v) if v not in (None, "") else f"{prefix}_{int(idx)}"
+                    f"{prefix}_{int(idx)}" if _is_missing_cell_token(v) else str(v)
+                    for v, idx in zip(self._raw_list, self._idx_values.tolist())
+                ],
+                dtype=object,
+            )
+        elif self._raw_names is None:
+            names = np.asarray([f"{prefix}_{int(idx)}" for idx in self._idx_values.tolist()], dtype=object)
+        else:
+            raw = self._raw_names
+            names = np.asarray(
+                [
+                    f"{prefix}_{int(idx)}" if _is_missing_cell_token(v) else str(v)
                     for v, idx in zip(raw.tolist(), self._idx_values.tolist())
                 ],
                 dtype=object,
@@ -324,9 +335,6 @@ class LazyNameArray:
         return self._materialize()[item]
 
     def __iter__(self):
-        self._ensure_lazy_strs()
-        if self._raw_list is not None and self._array is None:
-            return iter(self._raw_list)
         return iter(self._materialize())
 
     def __array__(self, dtype=None, copy=None):
@@ -346,11 +354,30 @@ class LazyNameArray:
     def astype(self, dtype, copy=True):
         return self._materialize().astype(dtype, copy=copy)
 
+    def _raw_list_is_clean(self) -> bool:
+        """检查底层字符串列表是否不含缺失占位符，含占位符时必须走归一化物化路径防前后不一致与键碰撞。"""
+        if self._raw_list is None:
+            return False
+        if self._raw_list_clean is None:
+            self._raw_list_clean = not any(_is_missing_cell_token(v) for v in self._raw_list)
+        return self._raw_list_clean
+
+    def _raw_bytes_is_clean(self) -> bool:
+        """检查底层字节名称列表是否不含缺失占位符。"""
+        if self._raw_bytes_list is None:
+            return False
+        if self._raw_bytes_clean is None:
+            self._raw_bytes_clean = not any(
+                (v is None) or (v.strip().lower() in _MISSING_CELL_BYTES_TOKENS)
+                for v in self._raw_bytes_list
+            )
+        return self._raw_bytes_clean
+
     def tolist(self):
         self._ensure_lazy_strs()
-        if self._raw_list is not None and self._array is None:
+        if self._raw_list is not None and self._array is None and self._raw_list_is_clean():
             return list(self._raw_list)
-        if self._raw_names is None and self._array is None:
+        if self._raw_names is None and self._raw_list is None and self._array is None:
             prefix = self._prefix
             if self._idx_values.dtype.kind in "iu":
                 return [f"{prefix}_{idx}" for idx in self._idx_values.tolist()]
@@ -358,23 +385,40 @@ class LazyNameArray:
         return self._materialize().tolist()
 
     def raw_str_list(self):
-        """返回只读底层字符串列表（若已就绪或可按需加载），供内部只读装配避免额外拷贝。"""
+        """返回底层字符串列表浅拷贝（仅在无缺失占位符且未物化时直通），防止外部原地修改破坏干净态缓存。"""
         self._ensure_lazy_strs()
-        if self._raw_list is not None and self._array is None:
-            return self._raw_list
+        if self._raw_list is not None and self._array is None and self._raw_list_is_clean():
+            return list(self._raw_list)
         return None
 
     def raw_bytes_list(self):
-        """返回只读底层 UTF-8 字节名称列表（若支持），供 SE 量测映射零解码直连。"""
-        if self._raw_bytes_list is not None:
-            return self._raw_bytes_list
-        if self._lazy_bytes_loader is not None:
+        """返回底层 UTF-8 字节名称列表浅拷贝（仅在无缺失占位符且未物化时直通），防止外部篡改缓存。"""
+        if self._array is not None:
+            return None
+        if self._raw_bytes_list is None and self._lazy_bytes_loader is not None:
             loaded = self._lazy_bytes_loader()
             self._lazy_bytes_loader = None
             if loaded is not None:
                 self._raw_bytes_list = loaded
-                return loaded
+                self._raw_bytes_clean = None
+        if self._raw_bytes_list is not None and self._raw_bytes_is_clean():
+            return list(self._raw_bytes_list)
         return None
+
+    def __copy__(self):
+        return LazyNameArray(
+            self.tolist(),
+            self._idx_values.copy(),
+            self._prefix,
+            verified_str_list=True,
+        )
+
+    def __deepcopy__(self, memo):
+        return self.__copy__()
+
+    def __reduce_ex__(self, protocol):
+        # 序列化前按标准名称列表物化，避免携带不可 pickle 的延迟加载闭包
+        return (LazyNameArray, (self.tolist(), self._idx_values.copy(), self._prefix))
 
 
 def _rows_for(data: Dict, table_name: str):

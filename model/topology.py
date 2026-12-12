@@ -2509,9 +2509,14 @@ def _object_operational_island_ids(
             balance_count[comp_ext] += 1
             generator_count[comp_ext] += 1
 
+    component_island_count = np.bincount(component_by_island, minlength=component_count).astype(
+        np.int64,
+        copy=False,
+    )
     component_alive = (reference_count > 0) & (balance_count > 0)
+    # 对齐数组拓扑路径：仅过滤单孤岛空挂单电源，保留跨岛互联分量（可能通过换流器/多能耦合供电）
     component_alive &= ~(
-        (balance_count == 1) & (generator_count == 1) & (load_count == 0)
+        (component_island_count == 1) & (balance_count == 1) & (generator_count == 1) & (load_count == 0)
     )
     return {
         int(islands[pos].idx)

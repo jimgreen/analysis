@@ -164,6 +164,9 @@ def leverage_from_selected_inv_native(
         n_meas = int(H_csr.shape[0])
         if n_meas == 0:
             return np.empty(0, dtype=np.float64)
+        if not getattr(Z_low_csc, "has_sorted_indices", True):
+            Z_low_csc = Z_low_csc.copy()
+            Z_low_csc.sort_indices()
         h_indptr = _as_contig_int_index(H_csr.indptr)
         h_indices = _as_contig_int_index(H_csr.indices)
         h_data = np.ascontiguousarray(H_csr.data, dtype=np.float64)

@@ -477,7 +477,12 @@ class DCPowerFlowCalc:
         disc = np.maximum(raw_disc, 0.0)
         sqrt_disc = np.sqrt(disc)
         pj_linear = np.divide(-c, b, out=np.zeros_like(c), where=np.abs(b) > 1e-12)
-        pj_quad = np.divide(b - sqrt_disc, 2.0 * a, out=pj_linear.copy(), where=np.abs(a) > 1e-12)
+        # 采用 Citardauq 稳健根公式 -2c / (b + sqrt(b^2 + 4ac)) 消除 b > 0 且 |4ac| << b^2 时的灾难性相消
+        citardauq_den = b + sqrt_disc
+        use_citardauq = quad_mask & (b > 0.0) & (citardauq_den > 1e-12)
+        pj_quad = np.divide(b - sqrt_disc, 2.0 * a, out=pj_linear.copy(), where=quad_mask & (~use_citardauq))
+        if np.any(use_citardauq):
+            pj_quad[use_citardauq] = (-2.0 * c[use_citardauq]) / citardauq_den[use_citardauq]
 
         denom = b - 2.0 * self.dcdc_r2 * pj_quad * vi2
         near_limit_mask = quad_mask & ~infeasible_mask & (np.abs(denom) <= denom_eps)
@@ -625,7 +630,16 @@ class DCPowerFlowCalc:
             if np.any(j_mask):
                 controlled_parts.append(np.asarray(dcdc_topology.j_bus_pos, dtype=np.int32)[j_mask])
 
-        external_nodes = np.asarray(self.ppc.get("_external_voltage_reference_node_ids", ()), dtype=np.int64)
+        ext_parts = []
+        for _ext_key in (
+            "_external_voltage_reference_node_ids",
+            "_external_voltage_control_node_ids",
+            "_external_dc_voltage_control_node_ids",
+        ):
+            _ext_arr = np.asarray(self.ppc.get(_ext_key, ()), dtype=np.int64).reshape(-1)
+            if _ext_arr.size:
+                ext_parts.append(_ext_arr)
+        external_nodes = np.unique(np.concatenate(ext_parts)) if ext_parts else np.empty(0, dtype=np.int64)
         if external_nodes.size:
             node_ids = np.asarray(topology.node_ids, dtype=np.int64)
             if node_ids.size:
@@ -1028,15 +1042,68 @@ class DCPowerFlowCalc:
                 f"j_control_type={int(self.dcdc_j_ctrl_code[bad_pos])}"
             )
 
-        # ---------- 4. 确定松弛节点（纯 NumPy 向量化求均值） ----------
+        # ---------- 4. 确定松弛节点（纯 NumPy 向量化求均值，并兼容外部电压参考节点） ----------
         gen = self.ppc["gen"]
+        v_counts = np.zeros(self.N, dtype=np.int64)
+        v_sums = np.zeros(self.N, dtype=np.float64)
         if self._slack_gen_nodes.size:
-            v_counts = np.bincount(self._slack_gen_nodes, minlength=self.N)
-            v_sums = np.bincount(
+            v_counts += np.bincount(self._slack_gen_nodes, minlength=self.N)
+            v_sums += np.bincount(
                 self._slack_gen_nodes,
                 weights=gen[self._slack_gen_rows, DC_GEN_COLS["v_set"]],
                 minlength=self.N,
             )
+        ext_ref_ids = np.asarray(self.ppc.get("_external_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1)
+        if ext_ref_ids.size and hasattr(self, "alive_node_ids") and self.alive_node_ids.size:
+            # 剔除混合 DCAC 换流器的 DC 定压控制节点，避免与 HybridPowerFlowCalc._validate_dcac_dc_terminal_control 发生 Slack 重复控制冲突
+            hyb_dc_ref_exclude = set(
+                int(x)
+                for x in np.concatenate(
+                    (
+                        np.asarray(self.ppc.get("_hybrid_dcac_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1),
+                        np.asarray(self.ppc.get("_external_dc_voltage_control_node_ids", ()), dtype=np.int64).reshape(-1),
+                    )
+                ).tolist()
+            )
+            ext_ref_pu_raw = self.ppc.get("_external_voltage_reference_pu")
+            ext_ref_pu_map: dict[int, float] = {}
+            if isinstance(ext_ref_pu_raw, dict):
+                for rk, rv in ext_ref_pu_raw.items():
+                    try:
+                        ext_ref_pu_map[int(rk)] = float(rv)
+                    except (TypeError, ValueError):
+                        pass
+            elif ext_ref_pu_raw is not None:
+                pu_arr = np.asarray(ext_ref_pu_raw, dtype=np.float64).reshape(-1)
+                if pu_arr.size == ext_ref_ids.size:
+                    for nid_i, pv_i in zip(ext_ref_ids.tolist(), pu_arr.tolist()):
+                        ext_ref_pu_map[int(nid_i)] = float(pv_i)
+            keep_ext_ids = np.asarray(
+                [int(nid) for nid in ext_ref_ids.tolist() if int(nid) not in hyb_dc_ref_exclude],
+                dtype=np.int64,
+            )
+            if keep_ext_ids.size:
+                ext_pos = self._map_nodes_with_lookup(keep_ext_ids, node_lookup)
+                valid_ext = (ext_pos >= 0) & (ext_pos < self.N)
+                if np.any(valid_ext):
+                    bus_arr_ref = self.ppc["bus"]
+                    bus_idx_to_v = (
+                        {
+                            int(bus_arr_ref[bi, DC_BUS_COLS["idx"]]): float(bus_arr_ref[bi, DC_BUS_COLS["voltage"]])
+                            for bi in range(bus_arr_ref.shape[0])
+                        }
+                        if (bus_arr_ref is not None and bus_arr_ref.ndim == 2 and bus_arr_ref.shape[0] > 0)
+                        else {}
+                    )
+                    for nid_i, ep_i in zip(keep_ext_ids[valid_ext].tolist(), ext_pos[valid_ext].tolist()):
+                        ep = int(ep_i)
+                        if v_counts[ep] == 0:
+                            v_ref = ext_ref_pu_map.get(int(nid_i), bus_idx_to_v.get(int(nid_i), 1.0))
+                            if not np.isfinite(v_ref) or v_ref <= 0.0:
+                                v_ref = 1.0
+                            v_counts[ep] = 1
+                            v_sums[ep] = float(v_ref)
+        if np.any(v_counts > 0):
             self.slack_node_arr = np.flatnonzero(v_counts).astype(np.int32, copy=False)
             self.slack_value_arr = (
                 v_sums[self.slack_node_arr] / v_counts[self.slack_node_arr]
@@ -2198,11 +2265,21 @@ class DCPowerFlowCalc:
             for node_id, pos in self.alive_node_dict.items()
             if int(pos) in slack_pos_set
         }
-        for node in getattr(network, "nodes", []):
-            row = bus_by_idx.get(int(getattr(node, "idx", -1)))
+        nodes_seq = getattr(network, "nodes", [])
+        for node in nodes_seq:
+            n_idx = int(getattr(node, "idx", -1))
+            row = bus_by_idx.get(n_idx)
             node.voltage = 0.0 if row is None else float(row[DC_BUS_COLS["voltage"]])
-            node.is_alive = int(getattr(node, "idx", -1)) in self.alive_node_dict
-            node.is_slack = int(getattr(node, "idx", -1)) in slack_node_ids
+            node.is_alive = n_idx in self.alive_node_dict
+            node.is_slack = n_idx in slack_node_ids
+        buses_seq = getattr(network, "buses", None)
+        if buses_seq is not None and buses_seq is not nodes_seq:
+            for bus_obj in buses_seq:
+                b_idx = int(getattr(bus_obj, "idx", -1))
+                row = bus_by_idx.get(b_idx)
+                bus_obj.voltage = 0.0 if row is None else float(row[DC_BUS_COLS["voltage"]])
+                bus_obj.is_alive = b_idx in self.alive_node_dict
+                bus_obj.is_slack = b_idx in slack_node_ids
 
         def assign_devices(devices, key, idx_col, attrs):
             rows = self.result.get(key)
@@ -2236,7 +2313,10 @@ class DCPowerFlowCalc:
                     dev.is_alive = False
                     continue
                 for attr, value in zip(names, row):
-                    setattr(dev, attr, value)
+                    if attr == "closed_status":
+                        setattr(dev, attr, int(round(float(value))) if np.isfinite(float(value)) else 0)
+                    else:
+                        setattr(dev, attr, value)
                 if topo_alive_by_idx is not None and dev_idx_i in topo_alive_by_idx:
                     dev.is_alive = bool(topo_alive_by_idx[dev_idx_i])
                     continue

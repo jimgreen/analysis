@@ -670,8 +670,10 @@ class HybridPowerNetwork:
                     ):
                         load_count += 1
 
+            # 对齐数组拓扑路径：仅过滤单孤岛空挂单电源，保留多岛互联混合分量
+            component_island_count = len(hybrid_island.ac_islands) + len(hybrid_island.dc_islands)
             source_only = (
-                balance_count == 1 and generator_count == 1 and load_count == 0
+                component_island_count == 1 and balance_count == 1 and generator_count == 1 and load_count == 0
             )
             hybrid_island.is_alive = (
                 has_reference and balance_count > 0 and not source_only

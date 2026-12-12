@@ -9,6 +9,8 @@ from paths import resolve_project_file
 from model.meas_type import (
     AC_ANGLE_MEAS_TYPE_NAMES,
     DEVICE_TYPE_CODES,
+    DEVICE_TYPE_CODES_LOWER,
+    lookup_device_type_code,
     MEAS_TYPE_AC_ANGLE_IGNORED,
     MEAS_TYPE_CODES,
     MEAS_TYPE_NAMES,
@@ -45,6 +47,7 @@ MEAS_COLS = {
 }
 
 _DEVICE_TYPE_CODES_BYTES = {name.encode("utf8"): int(code) for name, code in DEVICE_TYPE_CODES.items()}
+_DEVICE_TYPE_CODES_BYTES_LOWER = {name.lower().encode("utf8"): int(code) for name, code in DEVICE_TYPE_CODES.items()}
 _MEAS_TYPE_CODES_BYTES = {name.encode("utf8"): int(code) for name, code in MEAS_TYPE_CODES.items()}
 for _ang_nm in AC_ANGLE_MEAS_TYPE_NAMES:
     _MEAS_TYPE_CODES_BYTES[_ang_nm.lower().encode("utf8")] = int(MEAS_TYPE_AC_ANGLE_IGNORED)
@@ -89,10 +92,34 @@ def _device_type_codes_from_names(device_type_values: np.ndarray) -> Tuple[np.nd
         if rows.size:
             code_int = int(code)
             device_type_code_values[rows] = code_int
-            rows_by_code[code_int] = rows.astype(np.int64, copy=False)
+            prev_rows = rows_by_code.get(code_int)
+            rows_by_code[code_int] = (
+                np.sort(np.concatenate((prev_rows, rows.astype(np.int64, copy=False))))
+                if prev_rows is not None
+                else rows.astype(np.int64, copy=False)
+            )
     unknown_rows = np.flatnonzero(device_type_code_values == 0)
     if unknown_rows.size:
-        rows_by_code[0] = unknown_rows.astype(np.int64, copy=False)
+        # 对未精确命中的行执行大小写不敏感查表回退（支持 acnode / ACBRANCH 等非标准大小写输入）
+        still_unknown = []
+        extra_by_code: Dict[int, list] = {}
+        for r_pos in unknown_rows.tolist():
+            code_fb = lookup_device_type_code(device_type_values[r_pos], 0)
+            if code_fb > 0:
+                device_type_code_values[r_pos] = code_fb
+                extra_by_code.setdefault(code_fb, []).append(r_pos)
+            else:
+                still_unknown.append(r_pos)
+        for code_int, extra_list in extra_by_code.items():
+            extra_arr = np.asarray(extra_list, dtype=np.int64)
+            prev_rows = rows_by_code.get(code_int)
+            rows_by_code[code_int] = (
+                np.sort(np.concatenate((prev_rows, extra_arr)))
+                if prev_rows is not None
+                else extra_arr
+            )
+        if still_unknown:
+            rows_by_code[0] = np.asarray(still_unknown, dtype=np.int64)
     return device_type_code_values, rows_by_code
 
 
@@ -529,7 +556,10 @@ def _build_meas_ppc_from_rows_dict(rows_dict: Dict, source: Path) -> Dict:
     else:
         status_values = np.where(valid_values, MEAS_STATUS_NORMAL, MEAS_STATUS_INVALID).astype(np.int16, copy=False)
     device_type_code_values = np.asarray(
-        [DEVICE_TYPE_CODES.get(device_type, 0) for device_type in device_type_list],
+        [
+            DEVICE_TYPE_CODES.get(device_type) or lookup_device_type_code(device_type, 0)
+            for device_type in device_type_list
+        ],
         dtype=np.int16,
     )
     meas_type_code_values = np.asarray(
@@ -683,6 +713,18 @@ def _try_parse_meas_ppc_bulk_bytes(
         search_pos = cand_tag + 13
     if start_tag < 0:
         return None
+    # 若在首个 <Measurement> 之前已出现带属性的 <Measurement ...> 非注释块（如 <Measurement lv=0>），回退多块慢路径
+    pre_search_pos = 0
+    while True:
+        pre_tag = raw.find(b"<Measurement", pre_search_pos, start_tag)
+        if pre_tag < 0:
+            break
+        after_pre = raw[pre_tag + 12 : pre_tag + 13]
+        if after_pre in (b">", b" ", b"\t", b"\r", b"\n"):
+            pre_ls = raw.rfind(b"\n", 0, pre_tag) + 1
+            if not raw[pre_ls:pre_tag].lstrip().startswith(b"//"):
+                return None
+        pre_search_pos = pre_tag + 12
     # 跳过 // 注释行查找闭合标签 </Measurement>
     end_tag = -1
     end_search = start_tag + 13
@@ -753,6 +795,9 @@ def _try_parse_meas_ppc_bulk_bytes(
     device_name_id = np.empty(n_rows, dtype=np.int32)
 
     dt_code_map = dict(_DEVICE_TYPE_CODES_BYTES)
+    for _dt_k, _dt_v in _DEVICE_TYPE_CODES_BYTES.items():
+        dt_code_map.setdefault(_dt_k.lower(), _dt_v)
+        dt_code_map.setdefault(_dt_k.upper(), _dt_v)
     mt_code_map = dict(_MEAS_TYPE_CODES_BYTES)
     name_to_id: Dict[bytes, int] = {}
     unique_name_bytes = []
@@ -1101,6 +1146,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
 
     intern = sys.intern
     device_code_get = _DEVICE_TYPE_CODES_BYTES.get
+    device_code_lower_get = _DEVICE_TYPE_CODES_BYTES_LOWER.get
     meas_code_get = _MEAS_TYPE_CODES_BYTES.get
     device_name_lookup_get = device_name_lookup.get
     device_names_list_append = device_names_list.append
@@ -1202,7 +1248,10 @@ def _build_meas_ppc_from_measurement_file_array_only(
 
                     idx_values.append(fields[1])
                     device_type = fields[3]
-                    device_type_code_values.append(device_code_get(device_type, 0))
+                    _dc_fast = device_code_get(device_type, 0)
+                    if _dc_fast == 0:
+                        _dc_fast = device_code_lower_get(device_type.lower(), 0)
+                    device_type_code_values.append(_dc_fast)
 
                     device_name = fields[4]
                     if device_name == last_device_name:
@@ -1277,6 +1326,8 @@ def _build_meas_ppc_from_measurement_file_array_only(
                     device_code = last_device_type_code
                 else:
                     device_code = device_code_get(device_type, 0)
+                    if device_code == 0:
+                        device_code = device_code_lower_get(device_type.lower(), 0)
                     last_device_type = device_type
                     last_device_type_code = device_code
                 device_type_code_values.append(device_code)
@@ -1402,6 +1453,7 @@ def _build_meas_ppc_from_measurement_file(
     to_float = float
     split_data_row = _split_data_row
     device_code_get = DEVICE_TYPE_CODES.get
+    device_code_lower_get = DEVICE_TYPE_CODES_LOWER.get
     meas_code_get = MEAS_TYPE_CODES.get
     idx_append = idx_values.append
     name_append = name_values.append if include_strings else None
@@ -1482,6 +1534,8 @@ def _build_meas_ppc_from_measurement_file(
                     name_append(fields[name_col])
                 device_type = fields[device_type_col]
                 device_code = device_code_get(device_type, 0)
+                if device_code == 0:
+                    device_code = device_code_lower_get(device_type.strip().lower(), 0)
                 if include_strings:
                     device_type_append(intern(device_type))
                 device_name = fields[device_name_col]

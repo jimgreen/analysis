@@ -1049,7 +1049,8 @@ def run_frozen_h0_plbfgs_polish(
         if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st:
             return None
         H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
-        rhs0 = np.asarray(H0_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+        safe_r0 = np.where(w_pos > 0.0, r_c, 0.0)
+        rhs0 = np.asarray(H0_csr.T @ (w_pos * safe_r0), dtype=np.float64).ravel()
         dg0 = _weighted_jac_diag(H0_csr, w_pos, n_st)
         free = _active_box_free_mask(x_c, rhs0, n_st)
         A0 = (H0_csr.T.multiply(sw[None, :])).tocsc()
@@ -1148,7 +1149,8 @@ def run_frozen_h0_plbfgs_polish(
                     if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
                         break
                     Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
-                    rhsk = np.asarray(Hk_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+                    safe_rk = np.where(w_pos > 0.0, r_c, 0.0)
+                    rhsk = np.asarray(Hk_csr.T @ (w_pos * safe_rk), dtype=np.float64).ravel()
                     dgk = _weighted_jac_diag(Hk_csr, w_pos, n_st)
                     cached_grad = (Hk_csr, rhsk, dgk)
                 else:
@@ -1261,7 +1263,8 @@ def run_frozen_h0_plbfgs_polish(
                     mv_gp = float(np.max(np.abs(dx_gp[v_cols]))) if v_cols.size else 0.0
                     ma_gp = float(np.max(np.abs(dx_gp[a_cols]))) if a_cols.size else 0.0
                     if max(mv_gp, ma_gp) > 0.0:
-                        last_core_dx = max(last_core_dx, mv_gp, ma_gp)
+                        gp_dx = max(mv_gp, ma_gp)
+                        last_core_dx = gp_dx if not np.isfinite(last_core_dx) else max(last_core_dx, gp_dx)
                     x_c, z_c, r_c, o_c = gp_out
                     improved = True
                     cached_grad = None
@@ -1273,7 +1276,8 @@ def run_frozen_h0_plbfgs_polish(
             Hf = jac_fn(x_c)
             if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
                 Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
-                rhsf = np.asarray(Hf_csr.T @ (w_pos * r_c), dtype=np.float64).ravel()
+                safe_rf = np.where(w_pos > 0.0, r_c, 0.0)
+                rhsf = np.asarray(Hf_csr.T @ (w_pos * safe_rf), dtype=np.float64).ravel()
                 dgf = _weighted_jac_diag(Hf_csr, w_pos, n_st)
                 cached_grad = (Hf_csr, rhsf, dgf)
         if cached_grad is not None:

@@ -70,6 +70,8 @@ def _clean_json(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return _clean_json(asdict(value))
     if isinstance(value, dict):
+        if hasattr(value, "_ensure") and callable(value._ensure):
+            value._ensure()
         return {str(k): _clean_json(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_clean_json(v) for v in value]
@@ -286,6 +288,9 @@ def _validate_mcp_path(
         rel_proj = resolved.relative_to(proj_root)
     except ValueError:
         rel_proj = None
+
+    if not expect_dir and resolved.exists() and resolved.is_dir():
+        raise ValueError(f"{label}路径指向目录而非文件: {resolved.name}")
 
     if for_write:
         if rel_proj is not None:
@@ -506,11 +511,15 @@ def list_project_data_files(
 
     base_dir = _validate_mcp_path(directory, label="扫描目录", expect_dir=True) if directory else DATA_DIR
     limit = _clamp_max_rows(max_files, default=200, upper=2000)
-    raw_ext_set = (
-        {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
-        if extensions
-        else {".e", ".meas", ".para", ".calmt", ".m", ".svg"}
-    )
+    if extensions is None:
+        raw_ext_set = {".e", ".meas", ".para", ".calmt", ".m", ".svg"}
+    else:
+        ext_iter = [extensions] if isinstance(extensions, str) else list(extensions)
+        raw_ext_set = {
+            e.lower() if e.startswith(".") else f".{e.lower()}"
+            for e in ext_iter
+            if str(e).strip()
+        }
     # 严格限制在只读数据文件白名单内，禁止枚举源码、二进制、无后缀或凭据文件
     ext_set = (raw_ext_set & _MCP_READ_SUFFIXES) - _MCP_FORBIDDEN_READ_SUFFIXES
     if not base_dir.exists() or not base_dir.is_dir():
@@ -631,7 +640,12 @@ def inspect_efile(
 ) -> Dict[str, Any]:
     """解析 E-file 文件或内联文本，返回各数据表的字段列表、行数统计及前若干行预览。"""
     limit = _clamp_max_rows(preview_rows, default=10, upper=500)
-    want_tables = set(table_names) if table_names else None
+    if table_names is None:
+        want_tables = None
+    elif isinstance(table_names, str):
+        want_tables = {table_names}
+    else:
+        want_tables = set(table_names)
     with _materialize_input_file(file_path, efile_text, suffix=".e", label="E-file") as path:
         book = EBook(path)
         tables: List[Dict[str, Any]] = []
@@ -807,24 +821,46 @@ def run_power_flow(
             if res.fluid_calcs:
                 fluid_summary: Dict[str, Any] = {}
                 for fname, fcalc in res.fluid_calcs.items():
-                    fnodes = list(fcalc.network.nodes) if getattr(fcalc, "network", None) is not None else []
-                    fedges = list(fcalc.network.edges) if getattr(fcalc, "network", None) is not None else []
+                    fnet = getattr(fcalc, "network", None)
+                    fnodes = list(fnet.nodes) if fnet is not None else []
+                    fedges = list(fnet.edges) if fnet is not None else []
+                    p_arr = getattr(fcalc, "pressure", None)
+                    t_arr = getattr(fcalc, "temperature", None)
+                    ts_arr = getattr(fcalc, "supply_temperature", None)
+                    tr_arr = getattr(fcalc, "return_temperature", None)
+                    h_arr = getattr(fcalc, "enthalpy", None)
+
+                    def _arr_val(arr_v, pos_i: int, fallback_v):
+                        if arr_v is not None and pos_i < len(arr_v):
+                            try:
+                                fv = float(arr_v[pos_i])
+                                return fv if math.isfinite(fv) else fallback_v
+                            except (TypeError, ValueError):
+                                return fallback_v
+                        return fallback_v
+
+                    nodes_preview_f: List[Dict[str, Any]] = []
+                    for pos_n, n in enumerate(fnodes[:limit]):
+                        entry_f: Dict[str, Any] = {
+                            "idx": getattr(n, "idx", None),
+                            "name": getattr(n, "name", ""),
+                            "pressure": _arr_val(p_arr, pos_n, getattr(n, "pressure", getattr(n, "p", None))),
+                            "temperature": _arr_val(t_arr, pos_n, getattr(n, "temperature", getattr(n, "t", None))),
+                            "enthalpy": _arr_val(h_arr, pos_n, getattr(n, "enthalpy", getattr(n, "h", None))),
+                        }
+                        if ts_arr is not None and pos_n < len(ts_arr):
+                            entry_f["supply_temperature"] = _arr_val(ts_arr, pos_n, getattr(n, "supply_temperature", None))
+                        if tr_arr is not None and pos_n < len(tr_arr):
+                            entry_f["return_temperature"] = _arr_val(tr_arr, pos_n, getattr(n, "return_temperature", None))
+                        nodes_preview_f.append(entry_f)
+
                     fluid_summary[str(fname)] = {
                         "converged": bool(fcalc.converged),
                         "iterations": int(fcalc.iterations),
                         "norm_f": float(fcalc.normF),
                         "node_count": len(fnodes),
                         "edge_count": len(fedges),
-                        "nodes_preview": [
-                            {
-                                "idx": getattr(n, "idx", None),
-                                "name": getattr(n, "name", ""),
-                                "pressure": getattr(n, "pressure", getattr(n, "p", None)),
-                                "temperature": getattr(n, "temperature", getattr(n, "t", None)),
-                                "enthalpy": getattr(n, "enthalpy", getattr(n, "h", None)),
-                            }
-                            for n in fnodes[:limit]
-                        ],
+                        "nodes_preview": nodes_preview_f,
                         "nodes_truncated": len(fnodes) > limit,
                     }
                 summary["subsystems"]["fluid"] = fluid_summary
@@ -917,9 +953,10 @@ def run_state_estimation(
 
     t0 = time.perf_counter()
     limit = _clamp_max_rows(max_rows, default=100, upper=2000)
-    eff_mode = "full" if output_e_file else str(result_mode or "summary").strip().lower()
-    if eff_mode not in {"full", "summary", "array", "none"}:
+    raw_mode = str(result_mode or "summary").strip().lower()
+    if raw_mode not in {"full", "summary", "array", "none"}:
         raise ValueError(f"不支持的 result_mode: {result_mode!r}")
+    eff_mode = "full" if output_e_file else raw_mode
 
     se_params, para_src = _resolve_se_parameters(
         parameter_file,
@@ -1198,6 +1235,7 @@ def run_contingency_analysis(
     model_text: Optional[str] = None,
     limit_file: Optional[str] = None,
     limit_text: Optional[str] = None,
+    parameter_file: Optional[str] = None,
     scan_n1: bool = True,
     n0_output_file: Optional[str] = None,
     n1_output_file: Optional[str] = None,
@@ -1210,54 +1248,77 @@ def run_contingency_analysis(
     t0 = time.perf_counter()
     limit = _clamp_max_rows(max_rows, default=100, upper=2000)
 
+    # 先校验所有显式输出路径与参数路径，避免非法输出路径浪费物化输入临时文件
+    validated_out_n0 = (
+        _validate_mcp_path(
+            n0_output_file,
+            label="N-0结果输出文件",
+            resolve_project=False,
+            for_write=True,
+            allowed_suffixes=(".rslt", ".n0rslt", ".e", ".txt"),
+        )
+        if n0_output_file
+        else None
+    )
+    validated_out_n1 = (
+        _validate_mcp_path(
+            n1_output_file,
+            label="N-1结果输出文件",
+            resolve_project=False,
+            for_write=True,
+            allowed_suffixes=(".rslt", ".n1rslt", ".e", ".txt"),
+        )
+        if n1_output_file
+        else None
+    )
+    validated_out_info = (
+        _validate_mcp_path(
+            calc_info_file,
+            label="计算信息输出文件",
+            resolve_project=False,
+            for_write=True,
+            allowed_suffixes=(".e", ".txt", ".rslt"),
+        )
+        if calc_info_file
+        else None
+    )
+    validated_para_file = (
+        _validate_mcp_path(
+            parameter_file,
+            label="潮流参数文件",
+            resolve_project=True,
+            for_write=False,
+            allowed_suffixes=(".para", ".e", ".txt"),
+        )
+        if parameter_file
+        else None
+    )
+    if validated_para_file is not None and not validated_para_file.exists():
+        raise FileNotFoundError(f"潮流参数文件不存在: {validated_para_file}")
+
     with (
         _materialize_input_file(model_file, model_text, suffix=".e", label="事故分析模型文件") as m_path,
         _materialize_input_file(limit_file, limit_text, suffix=".calmt", label="安全约束限值文件") as l_path,
         tempfile.TemporaryDirectory(prefix="ca_mcp_") as tmp_dir,
     ):
         tmp = Path(tmp_dir)
-        out_n0 = (
-            _validate_mcp_path(
-                n0_output_file,
-                label="N-0结果输出文件",
-                resolve_project=False,
-                for_write=True,
-                allowed_suffixes=(".rslt", ".n0rslt", ".e", ".txt"),
-            )
-            if n0_output_file
-            else (tmp / "n0.rslt")
-        )
-        out_n1 = (
-            _validate_mcp_path(
-                n1_output_file,
-                label="N-1结果输出文件",
-                resolve_project=False,
-                for_write=True,
-                allowed_suffixes=(".rslt", ".n1rslt", ".e", ".txt"),
-            )
-            if n1_output_file
-            else (tmp / "n1.rslt")
-        )
-        out_info = (
-            _validate_mcp_path(
-                calc_info_file,
-                label="计算信息输出文件",
-                resolve_project=False,
-                for_write=True,
-                allowed_suffixes=(".e", ".txt", ".rslt"),
-            )
-            if calc_info_file
-            else (tmp / "calc_info.e")
-        )
+        out_n0 = validated_out_n0 if validated_out_n0 is not None else (tmp / "n0.rslt")
+        out_n1 = validated_out_n1 if validated_out_n1 is not None else (tmp / "n1.rslt")
+        out_info = validated_out_info if validated_out_info is not None else (tmp / "calc_info.e")
 
+        ca_kwargs: Dict[str, Any] = {
+            "scan_n1": bool(scan_n1),
+            "allow_info_backup": False,
+        }
+        if validated_para_file is not None:
+            ca_kwargs["parameter_file"] = validated_para_file
         n0_risks, n1_risks = run_hybrid_ca(
             m_path,
             l_path,
             out_n0,
             out_n1,
             out_info,
-            scan_n1=bool(scan_n1),
-            allow_info_backup=False,
+            **ca_kwargs,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -1302,47 +1363,78 @@ def simulate_frequency_response(
         simulate_primary_frequency_response,
     )
 
+    def _strict_float(val: Any, name: str) -> float:
+        if isinstance(val, bool):
+            raise ValueError(f"参数 {name} 不允许传入布尔值: {val!r}")
+        out_v = float(val)
+        if not math.isfinite(out_v):
+            raise ValueError(f"参数 {name} 必须为有限数值: {val!r}")
+        return out_v
+
+    if not isinstance(system, dict):
+        raise ValueError("system 必须为字典对象")
+    if not isinstance(disturbance, dict):
+        raise ValueError("disturbance 必须为字典对象")
+    if "deficit_mw" not in disturbance:
+        raise ValueError("disturbance 缺少必填键 'deficit_mw'")
+    diesels_seq = list(diesels or ())
+    storages_seq = list(storages or ())
+    if len(diesels_seq) > 256 or len(storages_seq) > 256:
+        raise ValueError("单次仿真柴发与储能机组数量均不得超过 256 台")
+
     sys_model = SystemFrequencyModel(
-        f_nom_hz=float(system.get("f_nom_hz", 50.0)),
-        s_base_mw=float(system.get("s_base_mw", 10.0)),
-        inertia_s=float(system.get("inertia_s", 4.0)),
-        damping_mw_per_hz=float(system.get("damping_mw_per_hz", 0.0)),
+        f_nom_hz=_strict_float(system.get("f_nom_hz", 50.0), "system.f_nom_hz"),
+        s_base_mw=_strict_float(system.get("s_base_mw", 10.0), "system.s_base_mw"),
+        inertia_s=_strict_float(system.get("inertia_s", 4.0), "system.inertia_s"),
+        damping_mw_per_hz=_strict_float(system.get("damping_mw_per_hz", 0.0), "system.damping_mw_per_hz"),
     )
     dist = Disturbance(
-        start_s=float(disturbance.get("start_s", 1.0)),
-        deficit_mw=float(disturbance["deficit_mw"]),
-        end_s=None if disturbance.get("end_s") is None else float(disturbance["end_s"]),
+        start_s=_strict_float(disturbance.get("start_s", 1.0), "disturbance.start_s"),
+        deficit_mw=_strict_float(disturbance["deficit_mw"], "disturbance.deficit_mw"),
+        end_s=None if disturbance.get("end_s") is None else _strict_float(disturbance["end_s"], "disturbance.end_s"),
     )
-    diesel_objs = [
-        DieselGovernor(
-            reserve_mw=float(d["reserve_mw"]),
-            droop_mw_per_hz=float(d["droop_mw_per_hz"]),
-            time_constant_s=float(d["time_constant_s"]),
-            ramp_mw_per_s=float(d["ramp_mw_per_s"]),
-            deadband_hz=float(d.get("deadband_hz", 0.03)),
-            name=str(d.get("name", "")),
+    diesel_objs = []
+    for idx_d, d in enumerate(diesels_seq):
+        if not isinstance(d, dict):
+            raise ValueError(f"diesels[{idx_d}] 必须为字典对象")
+        for req_k in ("reserve_mw", "droop_mw_per_hz", "time_constant_s", "ramp_mw_per_s"):
+            if req_k not in d:
+                raise ValueError(f"diesels[{idx_d}] 缺少必填键 {req_k!r}")
+        diesel_objs.append(
+            DieselGovernor(
+                reserve_mw=_strict_float(d["reserve_mw"], f"diesels[{idx_d}].reserve_mw"),
+                droop_mw_per_hz=_strict_float(d["droop_mw_per_hz"], f"diesels[{idx_d}].droop_mw_per_hz"),
+                time_constant_s=_strict_float(d["time_constant_s"], f"diesels[{idx_d}].time_constant_s"),
+                ramp_mw_per_s=_strict_float(d["ramp_mw_per_s"], f"diesels[{idx_d}].ramp_mw_per_s"),
+                deadband_hz=_strict_float(d.get("deadband_hz", 0.03), f"diesels[{idx_d}].deadband_hz"),
+                name=str(d.get("name", "")),
+            )
         )
-        for d in (diesels or ())
-    ]
-    storage_objs = [
-        GridFormingStorage(
-            discharge_limit_mw=float(s["discharge_limit_mw"]),
-            charge_limit_mw=float(s["charge_limit_mw"]),
-            droop_mw_per_hz=float(s["droop_mw_per_hz"]),
-            inertia_mw_s_per_hz=float(s.get("inertia_mw_s_per_hz", 0.0)),
-            response_time_s=float(s.get("response_time_s", 0.1)),
-            energy_mwh=float(s.get("energy_mwh", 1.0)),
-            initial_soc=float(s.get("initial_soc", 0.5)),
-            min_soc=float(s.get("min_soc", 0.1)),
-            max_soc=float(s.get("max_soc", 0.9)),
-            deadband_hz=float(s.get("deadband_hz", 0.01)),
-            name=str(s.get("name", "")),
+    storage_objs = []
+    for idx_s, s in enumerate(storages_seq):
+        if not isinstance(s, dict):
+            raise ValueError(f"storages[{idx_s}] 必须为字典对象")
+        for req_k in ("discharge_limit_mw", "charge_limit_mw", "droop_mw_per_hz"):
+            if req_k not in s:
+                raise ValueError(f"storages[{idx_s}] 缺少必填键 {req_k!r}")
+        storage_objs.append(
+            GridFormingStorage(
+                discharge_limit_mw=_strict_float(s["discharge_limit_mw"], f"storages[{idx_s}].discharge_limit_mw"),
+                charge_limit_mw=_strict_float(s["charge_limit_mw"], f"storages[{idx_s}].charge_limit_mw"),
+                droop_mw_per_hz=_strict_float(s["droop_mw_per_hz"], f"storages[{idx_s}].droop_mw_per_hz"),
+                inertia_mw_s_per_hz=_strict_float(s.get("inertia_mw_s_per_hz", 0.0), f"storages[{idx_s}].inertia_mw_s_per_hz"),
+                response_time_s=_strict_float(s.get("response_time_s", 0.1), f"storages[{idx_s}].response_time_s"),
+                energy_mwh=_strict_float(s.get("energy_mwh", 1.0), f"storages[{idx_s}].energy_mwh"),
+                initial_soc=_strict_float(s.get("initial_soc", 0.5), f"storages[{idx_s}].initial_soc"),
+                min_soc=_strict_float(s.get("min_soc", 0.1), f"storages[{idx_s}].min_soc"),
+                max_soc=_strict_float(s.get("max_soc", 0.9), f"storages[{idx_s}].max_soc"),
+                deadband_hz=_strict_float(s.get("deadband_hz", 0.01), f"storages[{idx_s}].deadband_hz"),
+                name=str(s.get("name", "")),
+            )
         )
-        for s in (storages or ())
-    ]
 
-    dur_f = float(duration_s)
-    dt_f = float(dt_s)
+    dur_f = _strict_float(duration_s, "duration_s")
+    dt_f = _strict_float(dt_s, "dt_s")
     if not (math.isfinite(dur_f) and dur_f > 0.0 and math.isfinite(dt_f) and dt_f > 0.0):
         raise ValueError(f"仿真时长 duration_s ({duration_s!r}) 与步长 dt_s ({dt_s!r}) 必须为正有限数")
     max_sim_steps = 200_000
@@ -1365,16 +1457,25 @@ def simulate_frequency_response(
     elif total_pts <= cap:
         indices = list(range(total_pts))
     else:
-        # 均匀降采样并强制保留首尾与最低频率点（免疫 NaN 频率引发 list.index(nan) 崩溃）
+        # 均匀降采样并强制保留首尾与最低频率点，同时保证返回点数严格不超过 cap（覆盖 cap == 1 边界）
         freq_arr = np.asarray(res.frequency_hz, dtype=np.float64)
         if freq_arr.size and np.any(np.isfinite(freq_arr)):
             nadir_idx = int(np.nanargmin(freq_arr))
         else:
             nadir_idx = 0
-        lin = np.linspace(0, total_pts - 1, cap, dtype=int).tolist()
-        idx_set = set(lin)
-        idx_set.add(nadir_idx)
-        indices = sorted(idx_set)
+        if cap == 1:
+            indices = [nadir_idx]
+        else:
+            lin = np.linspace(0, total_pts - 1, cap, dtype=int).tolist()
+            idx_set = set(lin)
+            if nadir_idx not in idx_set and len(idx_set) >= cap:
+                # 替换距 nadir_idx 最近的非端点采样点，确保总数不超过 cap 且保留首尾与最低频点
+                inner = [i for i in idx_set if i not in (0, total_pts - 1)]
+                if inner:
+                    drop_i = min(inner, key=lambda i: abs(i - nadir_idx))
+                    idx_set.discard(drop_i)
+            idx_set.add(nadir_idx)
+            indices = sorted(idx_set)[:cap]
 
     return _clean_json(
         {

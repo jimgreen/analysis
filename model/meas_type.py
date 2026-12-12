@@ -294,3 +294,21 @@ MEAS_TYPE_CODES.update(
         **{name: MEAS_TYPE_AC_ANGLE_IGNORED for name in AC_ANGLE_MEAS_TYPE_NAMES},
     }
 )
+
+DEVICE_TYPE_CODES_LOWER = {name.lower(): int(code) for name, code in DEVICE_TYPE_CODES.items()}
+
+
+def lookup_device_type_code(device_type, default: int = 0) -> int:
+    """精确优先、大小写不敏感回退地查找量测设备类型编码。"""
+    if device_type is None:
+        return int(default)
+    code = DEVICE_TYPE_CODES.get(device_type)
+    if code is not None:
+        return int(code)
+    text = str(device_type).strip()
+    if not text:
+        return int(default)
+    code = DEVICE_TYPE_CODES.get(text)
+    if code is not None:
+        return int(code)
+    return int(DEVICE_TYPE_CODES_LOWER.get(text.lower(), default))

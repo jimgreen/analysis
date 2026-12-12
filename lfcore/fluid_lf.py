@@ -2015,6 +2015,7 @@ class FluidPowerFlowCalc:
             return 0
         self.converged = False
         self.iterations = 0
+        self.failure_reason = ""
         x = self.x.copy()
         minimum = self._minimum_potential()
         cached_residual = None
@@ -2306,6 +2307,8 @@ class FluidPowerFlowCalc:
                 x = lm_x
                 self.normF = float(lm_norm)
                 self.iterations = int(self.iterations + lm_iters)
+        if not self.converged and not self.failure_reason:
+            self.failure_reason = f"未在最大迭代次数内收敛 (iterations={self.iterations}, normF={self.normF:.3e})"
         # 耦合热/蒸汽传输精确线性后代精修：
         # 固定已收敛的水力流量后，温度/比焓传输方程严格线性；当水力压差浮点底噪放宽 eff_res_tol
         # 或极微流支路质量加权导致 mass * ΔT 被压缩在容差下掩盖真实温差时，补做 1 步精确线性后代求解消除残余温差。

@@ -1361,6 +1361,8 @@ class ACPowerFlowCalc:
                     promoted_gen_mask = (self.ppc_gen_pos == self.slack_node) & (self.ppc_gen_control == CTRL_PV)
                     if np.any(promoted_gen_mask):
                         self.ppc_auto_slack_mask = self.ppc_auto_slack_mask | promoted_gen_mask
+                        if int(np.count_nonzero(promoted_gen_mask)) > 1:
+                            self.ppc_multi_slack_node_mask[self.slack_node] = True
         if self.slack_node == -1:
             if external_refs.size == 0:
                 raise RuntimeError("电网中无平衡节点，无法进行潮流计算")
@@ -3553,6 +3555,9 @@ class ACPowerFlowCalc:
                     self.normF = saved_norm
                     self.failure_reason = saved_reason
                     self._write_back()
+                elif self.iterations > 1 or (np.isfinite(self.normF) and self.normF <= float(self.params.divergence_threshold)):
+                    # 热启动已实质推进多步或残差回归发散门槛内，放行后续稀疏 LM 信赖域回退
+                    flat_initial_diverged = False
             else:
                 flat_initial_diverged = (
                     self.iterations <= 1
@@ -4108,9 +4113,13 @@ class ACPowerFlowCalc:
                     continue
                 bus.voltage = float(row[BUS_COLS["voltage"]])
                 bus.angle = float(row[BUS_COLS["angle"]])
+                bus.is_alive = node_alive_by_idx.get(int(row[BUS_COLS["idx"]]), False)
                 continue
-            bus.voltage = float(getattr(members[0], "voltage", 0.0) or 0.0)
-            bus.angle = float(getattr(members[0], "angle", 0.0) or 0.0)
+            alive_members = [node for node in members if bool(getattr(node, "is_alive", False))]
+            rep_node = alive_members[0] if alive_members else members[0]
+            bus.voltage = float(getattr(rep_node, "voltage", 0.0) or 0.0)
+            bus.angle = float(getattr(rep_node, "angle", 0.0) or 0.0)
+            bus.is_alive = bool(alive_members)
 
         def copy_fields(devices, row_map, fields, alive_map=None):
             if not row_map:
@@ -4120,7 +4129,8 @@ class ACPowerFlowCalc:
                 if row is None:
                     continue
                 for attr, col in fields:
-                    setattr(dev, attr, float(row[col]))
+                    val = float(row[col])
+                    setattr(dev, attr, int(round(val)) if attr == "closed_status" else val)
                 if alive_map is not None:
                     dev.is_alive = alive_map.get(int(row[0]), False)
 

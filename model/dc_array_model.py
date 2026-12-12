@@ -761,6 +761,16 @@ def build_dc_ppc_from_network(network) -> Dict:
             (LOAD_COLS["current"], "current", 0.0, _VALUE_FLOAT),
         ),
     )
+    # 若 DCLoad 对象携带显式 p_set，优先与 E-file 解析路径对齐使用 p_set 覆盖 pbase
+    for row_l, dev_l in enumerate(loads):
+        p_set_val = getattr(dev_l, "p_set", None)
+        if p_set_val not in (None, ""):
+            try:
+                p_set_f = float(p_set_val)
+                if np.isfinite(p_set_f):
+                    load[row_l, LOAD_COLS["pbase"]] = p_set_f
+            except (TypeError, ValueError):
+                pass
 
     gen = _device_array(
         generators,

@@ -18,6 +18,14 @@ from model.effective_state import propagate_composite_run_states
 
 
 FLUID_SYSTEM_PREFIXES = ("Heat", "Gas", "Hydro", "Steam", "Water")
+FLUID_SYSTEM_TABLE_PREFIXES = ("Heat", "Gas", "Hydro", "H2", "Hydrogen", "Steam", "Water")
+_FLUID_PREFIX_ALIASES = {
+    "Heat": ("Heat",),
+    "Gas": ("Gas",),
+    "Hydro": ("Hydro", "H2", "Hydrogen"),
+    "Steam": ("Steam",),
+    "Water": ("Water",),
+}
 FLUID_SYSTEM_KEYS = tuple(prefix.lower() for prefix in FLUID_SYSTEM_PREFIXES)
 HYDROGEN_ELECTRIC_CONTROL_TYPES = frozenset(("P", "FLOW"))
 GAS_ELECTRIC_CONTROL_TYPES = frozenset(("P", "FLOW"))
@@ -956,7 +964,8 @@ def build_multi_energy_context_from_model(model, source=None) -> MultiEnergyCont
     networks: Dict[str, object] = {}
     warnings: List[str] = []
     for key, prefix in zip(FLUID_SYSTEM_KEYS, FLUID_SYSTEM_PREFIXES):
-        if not (getattr(model, f"{prefix}Node", ()) or ()):
+        prefix_aliases = _FLUID_PREFIX_ALIASES.get(prefix, (prefix,))
+        if not any(getattr(model, f"{alias}Node", ()) or () for alias in prefix_aliases):
             continue
         try:
             networks[key] = _NETWORK_BUILDERS[key](model, source=source_path)
@@ -983,10 +992,10 @@ def build_multi_energy_context_from_rows(rows, source=None) -> MultiEnergyContex
             return bool(table.get("rows"))
         return bool(table)
 
-    # 快速检测：纯电网不含任何流体节点表或多能耦合表时直接短路，避免将全网电表物化为对象
+    # 快速检测：纯电网不含任何流体节点表（含 H2/Hydrogen 别名表）或多能耦合表时直接短路
     has_fluid = any(
-        f"{prefix}Node" in rows and _table_has_rows(rows[f"{prefix}Node"])
-        for prefix in FLUID_SYSTEM_PREFIXES
+        f"{alias}Node" in rows and _table_has_rows(rows[f"{alias}Node"])
+        for alias in FLUID_SYSTEM_TABLE_PREFIXES
     )
     has_coupling = any(
         _table_has_rows(table) and _COUPLING_TABLE_RE.match(str(name)) is not None
@@ -1001,7 +1010,7 @@ def build_multi_energy_context_from_rows(rows, source=None) -> MultiEnergyContex
         filtered_rows = {
             name: table
             for name, table in effective_rows.items()
-            if name in ("Model", "PowerBase") or str(name).startswith(FLUID_SYSTEM_PREFIXES)
+            if name in ("Model", "PowerBase") or str(name).startswith(FLUID_SYSTEM_TABLE_PREFIXES)
         }
     else:
         filtered_rows = effective_rows
@@ -1013,7 +1022,7 @@ def build_multi_energy_context_from_rows(rows, source=None) -> MultiEnergyContex
         f"{item['dev_type']}:{item['dev_name']} disabled by "
         f"{item['ancestor_type']}:{item['ancestor_name']}"
         for item in overrides
-        if str(item.get("dev_type", "")).startswith(FLUID_SYSTEM_PREFIXES)
+        if str(item.get("dev_type", "")).startswith(FLUID_SYSTEM_TABLE_PREFIXES)
     )
     return context
 

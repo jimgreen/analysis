@@ -1,3 +1,4 @@
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -107,11 +108,12 @@ class LazyResultDict(dict):
     设备表时一次性批量物化，避免为未读取的设备表创建数十万个 Python 对象。
     """
 
-    __slots__ = ("_builder", "_count", "_materialized")
+    __slots__ = ("_builder", "_count", "_materialized", "_lock")
 
     def __init__(self, builder, count: int) -> None:
         super().__init__()
         self._count = int(count)
+        self._lock = threading.RLock()
         if self._count <= 0 or builder is None:
             self._builder = None
             self._materialized = True
@@ -120,12 +122,17 @@ class LazyResultDict(dict):
             self._materialized = False
 
     def _ensure(self) -> None:
-        if not self._materialized:
+        if self._materialized:
+            return
+        with self._lock:
+            if self._materialized:
+                return
             builder = self._builder
+            if builder is not None:
+                built = builder()
+                super().update(built)
             self._builder = None
             self._materialized = True
-            if builder is not None:
-                super().update(builder())
 
     def __bool__(self) -> bool:
         if not self._materialized:
@@ -213,7 +220,12 @@ class LazyResultDict(dict):
         return super().__eq__(other)
 
     def __ne__(self, other) -> bool:
-        return not self.__eq__(other)
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else (not eq)
+
+    def __reduce_ex__(self, protocol):
+        self._ensure()
+        return (dict, (dict(super().items()),))
 
     def __or__(self, other):
         if isinstance(other, LazyResultDict):
@@ -230,6 +242,26 @@ class LazyResultDict(dict):
             other._ensure()
         self._ensure()
         return super().__ior__(other)
+
+    @classmethod
+    def _from_materialized(cls, items: dict) -> "LazyResultDict":
+        """反序列化构造器：从已物化字典重建 LazyResultDict，避免序列化不可 pickle 的局部构造闭包。"""
+        obj = cls(None, 0)
+        dict.update(obj, items)
+        return obj
+
+    def __reduce_ex__(self, protocol):
+        self._ensure()
+        return (self._from_materialized, (dict(self),))
+
+    def __copy__(self) -> "LazyResultDict":
+        self._ensure()
+        return self._from_materialized(dict(self))
+
+    def __deepcopy__(self, memo) -> "LazyResultDict":
+        import copy as _copy
+        self._ensure()
+        return self._from_materialized(_copy.deepcopy(dict(self), memo))
 
 
 def build_result_voltage_lookup(bus_rows, idx_col: int, voltage_col: int):

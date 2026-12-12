@@ -66,6 +66,8 @@ def _numeric_cell_kind(value):
 
 def _safe_int_cell(value):
     if isinstance(value, str):
+        if "_" in value:
+            return value
         try:
             return int(value)
         except ValueError:
@@ -78,6 +80,8 @@ def _safe_int_cell(value):
 
 def _safe_float_cell(value):
     if isinstance(value, str):
+        if "_" in value:
+            return value
         try:
             return float(value)
         except ValueError:
@@ -135,7 +139,7 @@ def _convert_cell(value):
     """Convert E-file scalar text to int/float only when it is numeric-like."""
     if not isinstance(value, str):
         return value
-    if not value:
+    if not value or "_" in value:
         return value
     first = value[0]
     if first not in "+-.0123456789":
@@ -345,7 +349,7 @@ class EBook():
             return "-"
         if len(text) >= 2 and text[0] == "'" and text[-1] == "'" and "'" not in text[1:-1]:
             return text
-        if any(ch.isspace() for ch in text) or "'" in text or text.startswith("#") or text.startswith("//"):
+        if any(ch.isspace() for ch in text) or "'" in text or '"' in text or text.startswith("#") or text.startswith("//"):
             return "'" + text.replace("'", "_") + "'"
         return text
 
@@ -522,6 +526,7 @@ def _merge_efile_block(data: dict, table_name: str, header: list, rows, lv: int)
         if header:
             existing["header_list"] = list(header)
         existing["rows"] = rows
+        existing["lv"] = lv
         return
     prev_list = list(existing["rows"])
     new_list = list(rows)
@@ -545,9 +550,11 @@ def _merge_efile_block(data: dict, table_name: str, header: list, rows, lv: int)
         ]
         existing["header_list"] = merged_header
         existing["rows"] = aligned_prev + aligned_new
+        existing["lv"] = max(int(existing.get("lv", 0)), int(lv))
         return
     prev_list.extend(new_list)
     existing["rows"] = prev_list
+    existing["lv"] = max(int(existing.get("lv", 0)), int(lv))
 
 
 def _try_read_efile_rows_bulk_bytes(raw: bytes):
@@ -825,7 +832,7 @@ def _class_factory(class_name, attrs, converters=None):
             init_lines.extend(
                 [
                     f"    {value_name} = {source_expr}",
-                    f"    if isinstance({value_name}, str):",
+                    f"    if isinstance({value_name}, str) and '_' not in {value_name}:",
                     "        try:",
                     f"            values[{attr!r}] = int({value_name})",
                     "        except ValueError:",
@@ -842,7 +849,7 @@ def _class_factory(class_name, attrs, converters=None):
             init_lines.extend(
                 [
                     f"    {value_name} = {source_expr}",
-                    f"    if isinstance({value_name}, str):",
+                    f"    if isinstance({value_name}, str) and '_' not in {value_name}:",
                     "        try:",
                     f"            values[{attr!r}] = float({value_name})",
                     "        except ValueError:",
@@ -885,7 +892,7 @@ def _row_class_factory(class_name, attrs, converters=None):
             init_lines.extend(
                 [
                     f"    {value_name} = {source_expr}",
-                    f"    if isinstance({value_name}, str):",
+                    f"    if isinstance({value_name}, str) and '_' not in {value_name}:",
                     "        try:",
                     f"            values[{attr!r}] = int({value_name})",
                     "        except ValueError:",
@@ -902,7 +909,7 @@ def _row_class_factory(class_name, attrs, converters=None):
             init_lines.extend(
                 [
                     f"    {value_name} = {source_expr}",
-                    f"    if isinstance({value_name}, str):",
+                    f"    if isinstance({value_name}, str) and '_' not in {value_name}:",
                     "        try:",
                     f"            values[{attr!r}] = float({value_name})",
                     "        except ValueError:",

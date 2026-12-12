@@ -33,6 +33,7 @@ from model.meas_type import (
     MEAS_TYPE_P_LOSS_BALANCE,
     MEAS_TYPE_P_OUT,
     MEAS_TYPE_P_THIRD,
+    lookup_device_type_code,
     MEAS_TYPE_P_TO,
     MEAS_TYPE_Q_AC,
     MEAS_TYPE_Q_BALANCE,
@@ -192,8 +193,10 @@ class Measurement:
         self.weight = weight
         self.valid = bool(valid)
         self.value = value
-        # 当调用方显式传入 valid=False 且 status=NORMAL(0) 时自动修正为 INVALID，防止 valid/status 自相矛盾
-        if (not self.valid) and status in (None, MEAS_STATUS_NORMAL, "NORMAL", "normal"):
+        # 当调用方显式传入 valid=False 且 status 等价于 NORMAL（含 "0"/"REAL"/"VALID" 等）时自动修正为 INVALID，防自相矛盾
+        if (not self.valid) and (
+            status is None or normalize_measurement_status(status, valid=True) == MEAS_STATUS_NORMAL
+        ):
             self.status = MEAS_STATUS_INVALID
         else:
             self.status = normalize_measurement_status(status, valid=self.valid)
@@ -415,14 +418,29 @@ class TableBackedMeasurementList(MeasurementList):
         incorporated = self._incorporated_tail_size()
         return list.__getitem__(self, incorporated + pos - table_size)
 
+    def __reversed__(self):
+        for pos in range(len(self) - 1, -1, -1):
+            yield self[pos]
+
     def __contains__(self, item) -> bool:
         return any(measurement is item or measurement == item for measurement in self)
 
     def index(self, item, start=0, stop=None) -> int:
         size = len(self)
-        start = max(0, int(start))
-        stop = size if stop is None else min(size, int(stop))
-        for pos in range(start, stop):
+        s = int(start)
+        if s < 0:
+            s = max(0, size + s)
+        else:
+            s = min(size, s)
+        if stop is None:
+            e = size
+        else:
+            e = int(stop)
+            if e < 0:
+                e = max(0, size + e)
+            else:
+                e = min(size, e)
+        for pos in range(s, e):
             measurement = self[pos]
             if measurement is item or measurement == item:
                 return pos
@@ -461,8 +479,116 @@ class TableBackedMeasurementList(MeasurementList):
         self._materialize_to_list()
         list.__delitem__(self, index)
 
+    def _sync_incorporated_tail_for(self, incoming_items) -> None:
+        """区分内部‘先扩表再 extend 同步’与外部独立扩表后的纯新增 append，兼顾去重与防吞没。"""
+        table = self.table
+        table_size = self._table_size()
+        if table is None or table_size <= self._table_prefix_size:
+            return
+        cur_list_len = list.__len__(self)
+        next_slot = self._table_prefix_size + cur_list_len
+        if next_slot < table_size and incoming_items:
+            first_item = incoming_items[0]
+            first_idx = getattr(first_item, "idx", None)
+            if first_idx is not None and int(table.idx[next_slot]) == int(first_idx):
+                # 该批次元素已先写入底层 table[next_slot:]，保留原 _table_prefix_size 以便去重
+                return
+        incorporated = min(cur_list_len, table_size - self._table_prefix_size)
+        if incorporated > 0:
+            list.__delitem__(self, slice(None, incorporated))
+        self._table_prefix_size = table_size
+
+    def append(self, item) -> None:
+        self._sync_incorporated_tail_for((item,))
+        list.append(self, item)
+
     def extend(self, iterable) -> None:
-        list.extend(self, iterable)
+        items = list(iterable)
+        if not items:
+            return
+        self._sync_incorporated_tail_for(items)
+        list.extend(self, items)
+
+    def copy(self) -> list:
+        return list(self)
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) == other_list
+
+    def __ne__(self, other) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else (not eq)
+
+    def __lt__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) < other_list
+
+    def __le__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) <= other_list
+
+    def __gt__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) > other_list
+
+    def __ge__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) >= other_list
+
+    def __add__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) + other_list
+
+    def __radd__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return other_list + list(self)
+
+    def __iadd__(self, other):
+        self.extend(other)
+        return self
+
+    def __mul__(self, n: int):
+        return list(self) * n
+
+    def __rmul__(self, n: int):
+        return n * list(self)
+
+    def __imul__(self, n: int):
+        self._materialize_to_list()
+        return list.__imul__(self, n)
+
+    def count(self, item) -> int:
+        return sum(1 for measurement in self if measurement is item or measurement == item)
+
+    def sort(self, *, key=None, reverse: bool = False) -> None:
+        self._materialize_to_list()
+        list.sort(self, key=key, reverse=reverse)
+
+    def reverse(self) -> None:
+        self._materialize_to_list()
+        list.reverse(self)
+
+    def __repr__(self) -> str:
+        return repr(list(self))
+
+    def __reduce_ex__(self, protocol):
+        # 序列化为完整物化的 Measurement 列表，避免直接按空底层 list 存储导致表元素丢失
+        return (list, (list(self),))
 
 
 class MeasurementView(MeasurementList):
@@ -494,16 +620,38 @@ class MeasurementView(MeasurementList):
     def __getitem__(self, index):
         if isinstance(index, slice):
             return [self.source[int(row)] for row in self.rows[index]]
-        return self.source[int(self.rows[index])]
+        pos = int(index)
+        size = int(self.rows.size)
+        if pos < 0:
+            pos += size
+        if pos < 0 or pos >= size:
+            raise IndexError("measurement view index out of range")
+        return self.source[int(self.rows[pos])]
+
+    def __reversed__(self):
+        source = self.source
+        for row in self.rows[::-1]:
+            yield source[int(row)]
 
     def __contains__(self, item) -> bool:
         return any(measurement is item or measurement == item for measurement in self)
 
     def index(self, item, start=0, stop=None) -> int:
         size = len(self)
-        start = max(0, int(start))
-        stop = size if stop is None else min(size, int(stop))
-        for pos in range(start, stop):
+        s = int(start)
+        if s < 0:
+            s = max(0, size + s)
+        else:
+            s = min(size, s)
+        if stop is None:
+            e = size
+        else:
+            e = int(stop)
+            if e < 0:
+                e = max(0, size + e)
+            else:
+                e = min(size, e)
+        for pos in range(s, e):
             measurement = self[pos]
             if measurement is item or measurement == item:
                 return pos
@@ -512,7 +660,71 @@ class MeasurementView(MeasurementList):
     def _readonly_error(self, *_args, **_kwargs):
         raise TypeError("MeasurementView is read-only; mutate the underlying sequence or convert to list")
 
-    append = extend = insert = pop = remove = clear = __setitem__ = __delitem__ = _readonly_error
+    append = extend = insert = pop = remove = clear = __setitem__ = __delitem__ = __iadd__ = __imul__ = sort = reverse = _readonly_error
+
+    def copy(self) -> list:
+        return list(self)
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) == other_list
+
+    def __ne__(self, other) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else (not eq)
+
+    def __lt__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) < other_list
+
+    def __le__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) <= other_list
+
+    def __gt__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) > other_list
+
+    def __ge__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) >= other_list
+
+    def __add__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return list(self) + other_list
+
+    def __radd__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        other_list = list(other) if isinstance(other, (TableBackedMeasurementList, MeasurementView)) else other
+        return other_list + list(self)
+
+    def __mul__(self, n: int):
+        return list(self) * n
+
+    def __rmul__(self, n: int):
+        return n * list(self)
+
+    def count(self, item) -> int:
+        return sum(1 for measurement in self if measurement is item or measurement == item)
+
+    def __repr__(self) -> str:
+        return repr(list(self))
+
+    def __reduce_ex__(self, protocol):
+        return (list, (list(self),))
 
 
 def measurement_status_from_measurement(measurement: Measurement) -> int:
@@ -695,6 +907,8 @@ def measurement_table_from_measurements(
         dev_code = int(getattr(meas, "device_type_code", 0) or 0)
         if dev_code <= 0 and meas.device_type is not None:
             dev_code = int(device_type_codes_get(meas.device_type, 0))
+            if dev_code <= 0:
+                dev_code = lookup_device_type_code(meas.device_type, 0)
         device_type_code_list[pos] = dev_code
         status_list[pos] = measurement_status_from_measurement(meas)
         meas_code = int(getattr(meas, "meas_type_code", 0) or 0)

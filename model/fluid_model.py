@@ -69,6 +69,12 @@ def _optional_int_alias(row, *names: str) -> Optional[int]:
     return None
 
 
+def _prefix_aliases(prefix: str) -> tuple[str, ...]:
+    if prefix == "Hydro":
+        return ("Hydro", "H2", "Hydrogen")
+    return (prefix,)
+
+
 def _model_rows(model, *table_names: str):
     for table_name in table_names:
         yield from getattr(model, table_name, ()) or ()
@@ -1350,7 +1356,7 @@ def _medium_from_model(model, prefix: str, thermal: bool, steam: bool = False) -
     is_liquid = bool(thermal or prefix == "Water")
     default_density = 998.0 if is_liquid else (4.0 if steam else (0.08375 if prefix == "Hydro" else 0.8))
     default_heat_capacity = 2.08 if steam else 4.186
-    rows = list(getattr(model, f"{prefix}Medium", ()) or ())
+    rows = list(_model_rows(model, *(f"{alias}Medium" for alias in _prefix_aliases(prefix))))
     if not rows:
         return FluidMedium(
             density=default_density,
@@ -1376,7 +1382,7 @@ def _medium_from_model(model, prefix: str, thermal: bool, steam: bool = False) -
 
 def _parse_nodes(model, prefix: str, thermal: bool) -> List[FluidNode]:
     nodes = []
-    for row in getattr(model, f"{prefix}Node", ()) or ():
+    for row in _model_rows(model, *(f"{alias}Node" for alias in _prefix_aliases(prefix))):
         nodes.append(
             FluidNode(
                 idx=_int(row, "idx"),
@@ -1408,7 +1414,9 @@ def _parse_nodes(model, prefix: str, thermal: bool) -> List[FluidNode]:
 
 def _parse_sources(model, prefix: str, thermal: bool) -> List[FluidSource]:
     sources = []
-    table_names = [f"{prefix}Source"]
+    table_names = [f"{alias}Source" for alias in _prefix_aliases(prefix)]
+    if prefix == "Hydro":
+        table_names.extend(["HydroUnit", "H2Unit", "HydrogenUnit"])
     if thermal and prefix == "Heat":
         table_names.append("HeatSource2")
     for row in _model_rows(model, *table_names):
@@ -1470,9 +1478,9 @@ def _parse_storages(model, prefix: str, thermal: bool) -> List[FluidStorage]:
             "pressure",
             _float(node, "p_set", 1.0),
         )
-        for node in getattr(model, f"{prefix}Node", ()) or ()
+        for node in _model_rows(model, *(f"{alias}Node" for alias in _prefix_aliases(prefix)))
     }
-    for row in getattr(model, f"{prefix}Storage", ()) or ():
+    for row in _model_rows(model, *(f"{alias}Storage" for alias in _prefix_aliases(prefix))):
         max_charge_flow = abs(_float(row, "max_charge_flow", np.inf))
         max_discharge_flow = abs(_float(row, "max_discharge_flow", np.inf))
         legacy_temperature = _float(
@@ -1543,7 +1551,7 @@ def _parse_storages(model, prefix: str, thermal: bool) -> List[FluidStorage]:
 
 def _parse_loads(model, prefix: str) -> List[FluidLoad]:
     loads = []
-    table_names = [f"{prefix}Load"]
+    table_names = [f"{alias}Load" for alias in _prefix_aliases(prefix)]
     if prefix == "Heat":
         table_names.append("HeatLoad2")
     for row in _model_rows(model, *table_names):
@@ -1579,7 +1587,7 @@ def _parse_loads(model, prefix: str) -> List[FluidLoad]:
 
 def _parse_edges(model, prefix: str, block_suffix: str, kind: str, default_control: str) -> List[FluidEdge]:
     edges = []
-    for row in getattr(model, f"{prefix}{block_suffix}", ()) or ():
+    for row in _model_rows(model, *(f"{alias}{block_suffix}" for alias in _prefix_aliases(prefix))):
         i_node = _optional_int(row, "i_node")
         j_node = _optional_int(row, "j_node")
         if i_node is None or j_node is None:

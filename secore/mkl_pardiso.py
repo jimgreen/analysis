@@ -1090,7 +1090,7 @@ class MKLPardisoFactor:
         if int(ia64[0]) != 0 or np.any(ia64[1:] < ia64[:-1]):
             raise ValueError("MKLPardisoFactor requires ia[0] == 0 and non-decreasing ia")
         nnz_upper = int(ia64[-1])
-        if nnz_upper > int(np.iinfo(np.int32).max) or nnz_upper > ja_arr.size:
+        if nnz_upper <= 0 or nnz_upper > int(np.iinfo(np.int32).max) or nnz_upper > ja_arr.size:
             raise ValueError(
                 f"MKLPardisoFactor invalid upper CSR nnz={nnz_upper} for ja.size={ja_arr.size}"
             )
@@ -1191,12 +1191,15 @@ class MKLPardisoFactor:
 
     def _run_symbolic_analysis(self) -> None:
         """执行 phase=11 符号分析；若已缓存有效置换（含跨实例同模式缓存）则经 iparm[4]=1 跳过重复 METIS 重排。"""
+        orig_cache_key = None
         cache_key = None
         if not (self._perm_valid and self._perm.size == self._n):
             try:
-                cache_key = _perm_cache_key(self._n, self._ia, self._ja)
-                cached_perm = _perm_cache_lookup(cache_key, self._ia, self._ja)
+                orig_cache_key = _perm_cache_key(self._n, self._ia, self._ja)
+                cache_key = orig_cache_key
+                cached_perm = _perm_cache_lookup(orig_cache_key, self._ia, self._ja)
             except Exception:
+                orig_cache_key = None
                 cache_key = None
                 cached_perm = None
             if cached_perm is not None and cached_perm.size == self._n:
@@ -1209,7 +1212,9 @@ class MKLPardisoFactor:
         self._iparm[4] = 1 if used_cached_perm else 2
         err = self._call_pardiso(11, 1, self._dummy, self._dummy, a_arr=self._dummy)
         if err != 0 and used_cached_perm:
-            # 缓存置换重用失败时清空并回退常规 METIS 符号分析
+            # 缓存置换重用失败时清空并回退常规 METIS 符号分析，同时保留原缓存键以便覆写修复损坏项
+            if orig_cache_key is not None:
+                cache_key = orig_cache_key
             try:
                 self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
             except Exception:
@@ -1220,6 +1225,12 @@ class MKLPardisoFactor:
             self._perm_valid = False
             err = self._call_pardiso(11, 1, self._dummy, self._dummy, a_arr=self._dummy)
         if err != 0:
+            if used_cached_perm and orig_cache_key is not None:
+                try:
+                    with _PERM_CACHE_LOCK:
+                        _PERM_CACHE.pop(orig_cache_key, None)
+                except Exception:
+                    pass
             try:
                 self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
             except Exception:
@@ -1231,7 +1242,7 @@ class MKLPardisoFactor:
         self._perm_valid = True
         self._pt_dirty = False
         if cache_key is not None and int(self._iparm[4]) == 2:
-            # 仅缓存本次由 METIS 实际计算并回写的置换
+            # 仅缓存本次由 METIS 实际计算并回写的置换（含回退修复后的最新置换）
             try:
                 _perm_cache_store(cache_key, self._ia, self._ja, self._perm)
             except Exception:

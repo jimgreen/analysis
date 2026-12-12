@@ -1088,11 +1088,17 @@ class BaseElectricStateEstimator:
         return max(v_floor, v_min)
 
     def _invalidate_estimate_factor_caches(self) -> None:
-        """清空估计器挂接的 CHOLMOD/线性因子与杠杆缓存（用于热启动原地覆盖 result 后防止复用脏因子）。"""
+        """清空估计器挂接的 CHOLMOD/线性因子、杠杆及全部 BDR 诊断缓存（用于热启动原地覆盖 result 后防止复用脏因子或撞键）。"""
         self._last_estimate_cholmod_factor = None
         self._last_estimate_linear_factor = None
         self._last_factor_snapshot = None
         self._last_leverage_cache = None
+        self._last_adaptive_bad_threshold = None
+        self._last_bad_data_cache = None
+        self._last_unmasked_pseudo_rows = set()
+        rt = getattr(self, "_last_estimate_aat_runtime", None)
+        if isinstance(rt, tuple) and len(rt) >= 1 and rt[0] is not None and hasattr(rt[0], "invalidate_cached_factor"):
+            rt[0].invalidate_cached_factor()
 
     _node_id_lookup_attr_pair: Tuple[str, str] = ("_node_idx_lookup_ids", "_node_idx_lookup_pos")
     _rank_restoring_node_device_type: int = -1
@@ -1638,6 +1644,11 @@ class BaseElectricStateEstimator:
         self._last_factor_snapshot = None
         self._last_bad_data_cache = None
         self._last_leverage_cache = None
+        self._last_adaptive_bad_threshold = None
+        self._last_estimate_aat_runtime = None
+        self._last_unmasked_pseudo_rows = set()
+        if hasattr(self, "_invalidate_active_key_caches"):
+            self._invalidate_active_key_caches()
         vector_plans = self._vector_plans_for_measurement_plan_tables(plan_tables)
         handled = np.zeros(len(measurements), dtype=bool)
         handled_valid = True

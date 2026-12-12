@@ -300,6 +300,12 @@ def check_device_bounds_violation(
     hi = np.full(n, np.nan, dtype=np.float64) if upper is None else np.asarray(upper, dtype=np.float64)
     has_lo = np.isfinite(lo)
     has_hi = np.isfinite(hi)
+    # 凡具备任一有效边界定义的行，非有限量测值（NaN/Inf）一律立即拦截，防止占位 (0, 0) 或单边 0 界漏放 NaN
+    has_any_bound = has_lo | has_hi
+    if np.any(has_any_bound):
+        nonfin_bound = has_any_bound & (~np.isfinite(vals))
+        if np.any(nonfin_bound):
+            violated[nonfin_bound] = True
 
     both = has_lo & has_hi & (lo <= hi + 1e-12)
     # 若存在倒置限值 (lo > hi)，仅拦截非有限量测值，不误入单边限值分支
@@ -358,7 +364,8 @@ def check_device_bounds_violation(
     only_lo_zero = has_lo & (~has_hi) & (np.abs(lo) <= 1e-12)
     if np.any(only_lo_zero) and not symmetric_upper:
         val_z = vals[only_lo_zero]
-        bad_z = (~np.isfinite(val_z)) | (val_z < -1e-6)
+        # 仅零下界的非负物理量允许 0 附近正常微小负测量噪声（如 -1e-3），仅拦截明显负值粗差与非有限值
+        bad_z = (~np.isfinite(val_z)) | (val_z < -1e-2)
         if np.any(bad_z):
             violated[np.flatnonzero(only_lo_zero)[bad_z]] = True
 
@@ -1413,15 +1420,15 @@ def prefilter_multi_energy_coupling_measurements(
             if bool(getattr(plan, "hydrogen_electric", False)) or bool(getattr(plan, "gas_electric", False)) or bool(getattr(plan, "water_electric", False)):
                 if bool(getattr(plan, "hydrogen_electric", False)):
                     coeff_d = getattr(cpl_obj, "hydrogen_electric_coeff", None)
-                    dir_d = str(getattr(cpl_obj, "hydrogen_electric_direction", "") or "").upper()
+                    dir_d = str(getattr(cpl_obj, "hydrogen_electric_direction", "") or "E2H").strip().upper() or "E2H"
                     e2f_tag = "E2H"
                 elif bool(getattr(plan, "gas_electric", False)):
                     coeff_d = getattr(cpl_obj, "gas_electric_coeff", None)
-                    dir_d = str(getattr(cpl_obj, "gas_electric_direction", "") or "").upper()
+                    dir_d = str(getattr(cpl_obj, "gas_electric_direction", "") or "E2G").strip().upper() or "E2G"
                     e2f_tag = "E2G"
                 else:
                     coeff_d = getattr(cpl_obj, "water_electric_coeff", None)
-                    dir_d = str(getattr(cpl_obj, "water_electric_direction", "") or "").upper()
+                    dir_d = str(getattr(cpl_obj, "water_electric_direction", "") or "E2W").strip().upper() or "E2W"
                     e2f_tag = "E2W"
                 if coeff_d is None or not np.isfinite(float(coeff_d)) or float(coeff_d) <= 0.0 or not np.isfinite(p_scale) or p_scale <= 0.0:
                     continue
@@ -1437,7 +1444,7 @@ def prefilter_multi_energy_coupling_measurements(
                     d_exp_from_sp = abs(float(sp_c)) * conv_gain
             elif bool(getattr(plan, "steam_electric", False)):
                 coeff_s = getattr(cpl_obj, "steam_electric_coeff", None)
-                dir_s = str(getattr(cpl_obj, "steam_electric_direction", "") or "").upper()
+                dir_s = str(getattr(cpl_obj, "steam_electric_direction", "") or "E2S").strip().upper() or "E2S"
                 if coeff_s is None or not np.isfinite(float(coeff_s)) or float(coeff_s) <= 0.0 or not np.isfinite(p_scale) or p_scale <= 0.0:
                     continue
                 # 采用典型汽-凝结水比焓差或 plan 设定值参考（仅做大倍率极端冲突初筛）
@@ -1544,15 +1551,33 @@ def prefilter_multi_energy_coupling_measurements(
                 else:
                     expected_sign_rel = 1.0
         signs_consistent = (med_c_signed * med_d_signed * expected_sign_rel) > 0.0
-        ends_self_consistent = (p_lo > 1.0e-4) and ((p_hi / p_lo) <= 1.5) and signs_consistent
-        sign_conflict = False
-        if has_sp and p_lo > 1.0e-2 and not ends_self_consistent:
-            if med_c_signed * float(sp) < 0.0 and abs(med_c_signed) * s_c > 0.1 * abs(float(sp)) * s_c:
-                sign_conflict = True
-        if sign_conflict and has_sp:
+        # 仅当双端测量符号本身违背设备端口方向约定时，才判定为单端极性反接；
+        # 若双端符号一致（真实反向运行工况），即使因损耗导致幅值比略超 1.5 也不得误杀健康受控端！
+        sign_conflict_ctrl = False
+        sign_conflict_dep = False
+        if has_sp and p_lo > 1.0e-2 and (not signs_consistent):
+            sp_f = float(sp)
+            expected_dep_sign_chk = (1.0 if sp_f > 0.0 else -1.0) * expected_sign_rel
+            if med_c_signed * sp_f < 0.0 and abs(med_c_signed) * s_c > 0.1 * abs(sp_f) * s_c:
+                sign_conflict_ctrl = True
+            elif (
+                med_c_signed == 0.0
+                and (med_d_signed * expected_dep_sign_chk > 0.0)
+                and bool(np.any((zc_vals * sp_f) < 0.0))
+            ):
+                # 受控端多表异号对冲归零且从属端与设定值同向时，精准识别受控端反极性坏表
+                sign_conflict_ctrl = True
+            elif med_c_signed * sp_f > 0.0:
+                sign_conflict_dep = True
+        if sign_conflict_ctrl and has_sp:
             sp_f = float(sp)
             for r_bad in c_rows:
                 if float(z_vec[r_bad]) * sp_f < 0.0:
+                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+        elif sign_conflict_dep and has_sp:
+            expected_dep_sign = (1.0 if float(sp) > 0.0 else -1.0) * expected_sign_rel
+            for r_bad in d_rows:
+                if float(z_vec[r_bad]) * expected_dep_sign < 0.0:
                     _drop_row(r_bad, REASON_COUPLING_CONFLICT)
         elif p_lo > 1.0e-4 and (p_hi / p_lo) > float(ratio_thr) and has_sp:
             p_ref = abs(float(sp)) * s_c
@@ -2122,7 +2147,11 @@ def build_hybrid_dcac_device_limits_lookup(
     rows = np.full(n_conv, -1, dtype=np.int64)
     dcac_arr = hybrid_ppc.get("dcac") if isinstance(hybrid_ppc, Mapping) else None
     if isinstance(dcac_arr, np.ndarray) and dcac_arr.ndim == 2 and dcac_arr.shape[0] > 0:
-        idx_to_row = {int(round(dcac_arr[r, 0])): r for r in range(dcac_arr.shape[0])}
+        idx_to_row = {
+            int(round(float(dcac_arr[r, 0]))): r
+            for r in range(dcac_arr.shape[0])
+            if np.isfinite(dcac_arr[r, 0])
+        }
         for pos, conv in enumerate(dcac_converters):
             rows[pos] = idx_to_row.get(int(getattr(conv, "idx", -1)), -1)
 
@@ -2409,24 +2438,57 @@ def build_fluid_device_limits_lookup(
         )
         _register_lookup(lookup, load_dt, (MEAS_TYPE_HEAT,), load_lim.get("heat_min"), load_lim.get("heat_max"), symmetric_upper=True)
 
-    # 5. 换热器
-    if exch_dt >= 0 and exch_lim:
+    # 5. 换热器（含 P_FROM/P_TO 别名及端节点压力/温度限值回退）
+    exch_i = np.asarray(getattr(network, "exchanger_i", ()), dtype=np.int64)
+    exch_j = np.asarray(getattr(network, "exchanger_j", ()), dtype=np.int64)
+    exch_ps = np.asarray(getattr(network, "exchanger_primary_supply", exch_i), dtype=np.int64)
+    exch_pr = np.asarray(getattr(network, "exchanger_primary_return", exch_i), dtype=np.int64)
+    exch_ss = np.asarray(getattr(network, "exchanger_secondary_supply", exch_j), dtype=np.int64)
+    exch_sr = np.asarray(getattr(network, "exchanger_secondary_return", exch_j), dtype=np.int64)
+    if exch_dt >= 0 and (exch_lim or exch_i.size > 0):
         _register_lookup(lookup, exch_dt, (MEAS_TYPE_FLOW, MEAS_TYPE_FLOW_FROM, MEAS_TYPE_FLOW_TO), exch_lim.get("flow_min"), exch_lim.get("flow_max"), symmetric_upper=True)
         _register_lookup(lookup, exch_dt, (MEAS_TYPE_HEAT,), exch_lim.get("heat_min"), exch_lim.get("heat_max"), symmetric_upper=True)
-        _register_lookup(lookup, exch_dt, (MEAS_TYPE_PRESSURE_FROM, MEAS_TYPE_PRESSURE_TO), exch_lim.get("pressure_min"), exch_lim.get("pressure_max"))
         _register_lookup(
             lookup,
             exch_dt,
-            (MEAS_TYPE_TEMPERATURE, MEAS_TYPE_T_FROM, MEAS_TYPE_T_TO, MEAS_TYPE_TS_FROM, MEAS_TYPE_TS_TO),
-            _coalesce_limit_vecs(exch_lim.get("supply_temperature_min"), exch_lim.get("temperature_min")),
-            _coalesce_limit_vecs(exch_lim.get("supply_temperature_max"), exch_lim.get("temperature_max")),
+            (MEAS_TYPE_PRESSURE_FROM, MEAS_TYPE_P_FROM),
+            _coalesce_limit_vecs(exch_lim.get("pressure_min"), _by_pos(node_lim, "pressure_min", exch_i)),
+            _coalesce_limit_vecs(exch_lim.get("pressure_max"), _by_pos(node_lim, "pressure_max", exch_i)),
         )
         _register_lookup(
             lookup,
             exch_dt,
-            (MEAS_TYPE_TR_FROM, MEAS_TYPE_TR_TO),
-            _coalesce_limit_vecs(exch_lim.get("return_temperature_min"), exch_lim.get("temperature_min")),
-            _coalesce_limit_vecs(exch_lim.get("return_temperature_max"), exch_lim.get("temperature_max")),
+            (MEAS_TYPE_PRESSURE_TO, MEAS_TYPE_P_TO),
+            _coalesce_limit_vecs(exch_lim.get("pressure_min"), _by_pos(node_lim, "pressure_min", exch_j)),
+            _coalesce_limit_vecs(exch_lim.get("pressure_max"), _by_pos(node_lim, "pressure_max", exch_j)),
+        )
+        _register_lookup(
+            lookup,
+            exch_dt,
+            (MEAS_TYPE_TEMPERATURE, MEAS_TYPE_T_FROM, MEAS_TYPE_TS_FROM),
+            _coalesce_limit_vecs(exch_lim.get("supply_temperature_min"), exch_lim.get("temperature_min"), _by_pos(node_lim, "supply_temperature_min", exch_ps), _by_pos(node_lim, "temperature_min", exch_ps)),
+            _coalesce_limit_vecs(exch_lim.get("supply_temperature_max"), exch_lim.get("temperature_max"), _by_pos(node_lim, "supply_temperature_max", exch_ps), _by_pos(node_lim, "temperature_max", exch_ps)),
+        )
+        _register_lookup(
+            lookup,
+            exch_dt,
+            (MEAS_TYPE_T_TO, MEAS_TYPE_TS_TO),
+            _coalesce_limit_vecs(exch_lim.get("supply_temperature_min"), exch_lim.get("temperature_min"), _by_pos(node_lim, "supply_temperature_min", exch_ss), _by_pos(node_lim, "temperature_min", exch_ss)),
+            _coalesce_limit_vecs(exch_lim.get("supply_temperature_max"), exch_lim.get("temperature_max"), _by_pos(node_lim, "supply_temperature_max", exch_ss), _by_pos(node_lim, "temperature_max", exch_ss)),
+        )
+        _register_lookup(
+            lookup,
+            exch_dt,
+            (MEAS_TYPE_TR_FROM,),
+            _coalesce_limit_vecs(exch_lim.get("return_temperature_min"), exch_lim.get("temperature_min"), _by_pos(node_lim, "return_temperature_min", exch_pr), _by_pos(node_lim, "temperature_min", exch_pr)),
+            _coalesce_limit_vecs(exch_lim.get("return_temperature_max"), exch_lim.get("temperature_max"), _by_pos(node_lim, "return_temperature_max", exch_pr), _by_pos(node_lim, "temperature_max", exch_pr)),
+        )
+        _register_lookup(
+            lookup,
+            exch_dt,
+            (MEAS_TYPE_TR_TO,),
+            _coalesce_limit_vecs(exch_lim.get("return_temperature_min"), exch_lim.get("temperature_min"), _by_pos(node_lim, "return_temperature_min", exch_sr), _by_pos(node_lim, "temperature_min", exch_sr)),
+            _coalesce_limit_vecs(exch_lim.get("return_temperature_max"), exch_lim.get("temperature_max"), _by_pos(node_lim, "return_temperature_max", exch_sr), _by_pos(node_lim, "temperature_max", exch_sr)),
         )
 
     return lookup

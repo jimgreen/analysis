@@ -293,6 +293,7 @@ _AC_SKIPPED_OBJECT_ATTRS = {
     "zero_branches": ("p", "q", "current"),
     "switches": ("p", "q", "current"),
     "breakers": ("p", "q", "current"),
+    "acac_converters": ("i_p", "i_q", "j_p", "j_q", "i_i", "j_i"),
 }
 
 _DC_SKIPPED_OBJECT_ATTRS = {
@@ -343,26 +344,48 @@ class _PpcACNodeList:
     def __len__(self):
         return int(self.ppc["bus"].shape[0])
 
+    def __bool__(self):
+        return len(self) > 0
+
+    def _row_device(self, pos: int, result, names, alive_mask):
+        row = result["bus"][pos]
+        is_alive_v = (
+            bool(alive_mask[pos])
+            if (alive_mask is not None and pos < len(alive_mask))
+            else (int(row[AC_BUS_COLS["run_stat"]]) == 1)
+        )
+        return _array_device(
+            row[AC_BUS_COLS["idx"]],
+            None if names is None else names[pos],
+            vbase=float(self.ppc["bus"][pos, AC_BUS_COLS["vbase"]]),
+            voltage=float(row[AC_BUS_COLS["voltage"]]),
+            angle=float(row[AC_BUS_COLS["angle"]]),
+            run_stat=int(row[AC_BUS_COLS["run_stat"]]),
+            is_alive=is_alive_v,
+        )
+
+    def __getitem__(self, index):
+        result = getattr(self.facade, "result", None) or self.ppc
+        names = self.ppc.get("bus_name")
+        topo = self.ppc.get("_topology_arrays")
+        alive_mask = getattr(topo, "node_alive_mask", None) if topo is not None else None
+        size = len(self)
+        if isinstance(index, slice):
+            return [self._row_device(pos, result, names, alive_mask) for pos in range(*index.indices(size))]
+        pos = int(index)
+        if pos < 0:
+            pos += size
+        if pos < 0 or pos >= size:
+            raise IndexError("AC node index out of range")
+        return self._row_device(pos, result, names, alive_mask)
+
     def __iter__(self):
         result = getattr(self.facade, "result", None) or self.ppc
         names = self.ppc.get("bus_name")
         topo = self.ppc.get("_topology_arrays")
         alive_mask = getattr(topo, "node_alive_mask", None) if topo is not None else None
-        for pos, row in enumerate(result["bus"]):
-            is_alive_v = (
-                bool(alive_mask[pos])
-                if (alive_mask is not None and pos < len(alive_mask))
-                else (int(row[AC_BUS_COLS["run_stat"]]) == 1)
-            )
-            yield _array_device(
-                row[AC_BUS_COLS["idx"]],
-                None if names is None else names[pos],
-                vbase=float(self.ppc["bus"][pos, AC_BUS_COLS["vbase"]]),
-                voltage=float(row[AC_BUS_COLS["voltage"]]),
-                angle=float(row[AC_BUS_COLS["angle"]]),
-                run_stat=int(row[AC_BUS_COLS["run_stat"]]),
-                is_alive=is_alive_v,
-            )
+        for pos in range(len(self)):
+            yield self._row_device(pos, result, names, alive_mask)
 
 
 class _PpcDCNodeList:
@@ -373,6 +396,44 @@ class _PpcDCNodeList:
     def __len__(self):
         return int(self.ppc["bus"].shape[0]) if self.ppc is not None else 0
 
+    def __bool__(self):
+        return len(self) > 0
+
+    def _row_device(self, pos: int, result, names, alive_mask):
+        row = result["bus"][pos]
+        is_alive_v = (
+            bool(alive_mask[pos])
+            if (alive_mask is not None and pos < len(alive_mask))
+            else (int(row[DC_BUS_COLS["run_stat"]]) == 1)
+        )
+        return _array_device(
+            row[DC_BUS_COLS["idx"]],
+            None if names is None else names[pos],
+            vbase=float(self.ppc["bus"][pos, DC_BUS_COLS["vbase"]]),
+            voltage=float(row[DC_BUS_COLS["voltage"]]),
+            run_stat=int(row[DC_BUS_COLS["run_stat"]]),
+            is_alive=is_alive_v,
+        )
+
+    def __getitem__(self, index):
+        size = len(self)
+        if self.ppc is None:
+            if isinstance(index, slice):
+                return []
+            raise IndexError("DC node index out of range")
+        result = getattr(self.facade, "result", None) or self.ppc
+        names = self.ppc.get("bus_name")
+        topo = self.ppc.get("_topology_arrays")
+        alive_mask = getattr(topo, "node_alive_mask", None) if topo is not None else None
+        if isinstance(index, slice):
+            return [self._row_device(pos, result, names, alive_mask) for pos in range(*index.indices(size))]
+        pos = int(index)
+        if pos < 0:
+            pos += size
+        if pos < 0 or pos >= size:
+            raise IndexError("DC node index out of range")
+        return self._row_device(pos, result, names, alive_mask)
+
     def __iter__(self):
         if self.ppc is None:
             return
@@ -380,20 +441,8 @@ class _PpcDCNodeList:
         names = self.ppc.get("bus_name")
         topo = self.ppc.get("_topology_arrays")
         alive_mask = getattr(topo, "node_alive_mask", None) if topo is not None else None
-        for pos, row in enumerate(result["bus"]):
-            is_alive_v = (
-                bool(alive_mask[pos])
-                if (alive_mask is not None and pos < len(alive_mask))
-                else (int(row[DC_BUS_COLS["run_stat"]]) == 1)
-            )
-            yield _array_device(
-                row[DC_BUS_COLS["idx"]],
-                None if names is None else names[pos],
-                vbase=float(self.ppc["bus"][pos, DC_BUS_COLS["vbase"]]),
-                voltage=float(row[DC_BUS_COLS["voltage"]]),
-                run_stat=int(row[DC_BUS_COLS["run_stat"]]),
-                is_alive=is_alive_v,
-            )
+        for pos in range(len(self)):
+            yield self._row_device(pos, result, names, alive_mask)
 
 
 class _PpcDeviceList:
@@ -1545,7 +1594,15 @@ class HybridPowerFlowCalc:
                 network.sources[device_pos].flow_set = orig_val
         saved.clear()
 
-    def _set_fixed_fluid_endpoint_value(self, endpoint, value: float) -> None:
+    def _reapply_fixed_fluid_endpoint_values(self) -> None:
+        """在同实例二次 run() 时重施准备阶段记录的固定流体端点目标值，确保复跑一致性。"""
+        targets = getattr(self, "_fixed_fluid_endpoint_targets", None)
+        if not targets:
+            return
+        for endpoint, target_val in targets.values():
+            self._set_fixed_fluid_endpoint_value(endpoint, target_val, record_target=False)
+
+    def _set_fixed_fluid_endpoint_value(self, endpoint, value: float, *, record_target: bool = True) -> None:
         network = self.fluid_calcs[endpoint.domain].network
         value = float(value)
         saved = getattr(self, "_saved_fluid_endpoint_values", None)
@@ -1553,6 +1610,12 @@ class HybridPowerFlowCalc:
             saved = {}
             self._saved_fluid_endpoint_values = saved
         snap_key = (str(endpoint.domain), str(endpoint.kind), int(endpoint.device_pos))
+        if record_target:
+            targets = getattr(self, "_fixed_fluid_endpoint_targets", None)
+            if targets is None:
+                targets = {}
+                self._fixed_fluid_endpoint_targets = targets
+            targets[snap_key] = (endpoint, value)
         if endpoint.kind == "load":
             old_value = float(network.load_flow_set[endpoint.device_pos])
             saved.setdefault(snap_key, (int(endpoint.solver_pos), old_value))
@@ -1573,6 +1636,7 @@ class HybridPowerFlowCalc:
         eq_offset: int,
     ) -> np.ndarray:
         self._restore_fixed_fluid_endpoint_values()
+        self._fixed_fluid_endpoint_targets = {}
         self.energy_coupling_plans = []
         initial = []
         released_endpoints = set()
@@ -1593,6 +1657,11 @@ class HybridPowerFlowCalc:
                 )
                 if electric is None:
                     self._add_multi_energy_warning(f"{coupling.table_name}:{coupling.name}: {reason}")
+                    continue
+                if coupling.control_type == "P" and electric.balance_row < 0:
+                    self._add_multi_energy_warning(
+                        f"{coupling.table_name}:{coupling.name}: P control requires a non-slack electric endpoint with balance row"
+                    )
                     continue
                 heat, reason = self._resolve_energy_endpoint(
                     heat_terminal,
@@ -1746,6 +1815,13 @@ class HybridPowerFlowCalc:
                 if gas is None:
                     self._add_multi_energy_warning(f"{coupling.table_name}:{coupling.name}: {reason}")
                     continue
+                if coupling.control_type == "FLOW" and gas.kind != "load":
+                    gas_net = self.fluid_calcs[gas.domain].network
+                    if bool(gas_net.source_is_pressure_controlled[gas.device_pos]):
+                        self._add_multi_energy_warning(
+                            f"{coupling.table_name}:{coupling.name}: FLOW control requires a flow-controlled gas endpoint"
+                        )
+                        continue
                 heat, reason = self._resolve_energy_endpoint(
                     heat_terminal,
                     adjustable=False,
@@ -2389,13 +2465,18 @@ class HybridPowerFlowCalc:
                     ) / plan.normalization
                 else:
                     steam_enthalpy = float(x[plan.steam_enthalpy_col])
-                    expected = steam_electric_dependent_value(
-                        plan.coupling,
-                        plan.controlled_setpoint,
-                        plan.power_scale,
-                        steam_enthalpy,
-                        plan.condensate_enthalpy,
-                    )
+                    try:
+                        expected = steam_electric_dependent_value(
+                            plan.coupling,
+                            plan.controlled_setpoint,
+                            plan.power_scale,
+                            steam_enthalpy,
+                            plan.condensate_enthalpy,
+                        )
+                    except ValueError:
+                        # 试探步比焓短暂跌穿凝结水焓时返回 NaN，让线搜索减半或 LM 回退安全收缩
+                        residual[plan.eq_row] = np.nan
+                        continue
                     residual[plan.eq_row] = (
                         controlled_value - expected
                     ) / plan.normalization
@@ -3031,10 +3112,35 @@ class HybridPowerFlowCalc:
             self.dc_calc.result_mode = "array"
             self.dc_calc.keep_node_objects = False
 
+    def _dcac_side_alive_node_id_sets(self) -> tuple[Optional[set[int]], Optional[set[int]]]:
+        """提取交直流两侧当前拓扑存活节点 ID 集合，防止将任一侧停运/失电的 DCAC 换流器误注册为定压控制源。"""
+        ac_alive: Optional[set[int]] = None
+        dc_alive: Optional[set[int]] = None
+        if self._converter_ppc_mode:
+            ac_ppc = self.network.ppc.get("ac") if isinstance(self.network.ppc, dict) else None
+            dc_ppc = self.network.ppc.get("dc") if isinstance(self.network.ppc, dict) else None
+            if isinstance(ac_ppc, dict):
+                ac_topo = ac_ppc.get("_topology_arrays")
+                if ac_topo is not None and hasattr(ac_topo, "node_ids") and hasattr(ac_topo, "alive_node_mask"):
+                    ac_alive = set(np.asarray(ac_topo.node_ids, dtype=np.int64)[np.asarray(ac_topo.alive_node_mask, dtype=bool)].tolist())
+            if isinstance(dc_ppc, dict):
+                dc_topo = dc_ppc.get("_topology_arrays")
+                if dc_topo is not None and hasattr(dc_topo, "node_ids") and hasattr(dc_topo, "alive_node_mask"):
+                    dc_alive = set(np.asarray(dc_topo.node_ids, dtype=np.int64)[np.asarray(dc_topo.alive_node_mask, dtype=bool)].tolist())
+        else:
+            ac_net = getattr(self.network, "ac", None)
+            dc_net = getattr(self.network, "dc", None)
+            if ac_net is not None and getattr(ac_net, "nodes", None):
+                ac_alive = {int(n.idx) for n in ac_net.nodes if bool(getattr(n, "is_alive", True))}
+            if dc_net is not None and getattr(dc_net, "nodes", None):
+                dc_alive = {int(n.idx) for n in dc_net.nodes if bool(getattr(n, "is_alive", True))}
+        return ac_alive, dc_alive
+
     def _install_ac_converter_voltage_control_nodes(self):
         """Expose converter V-control terminals to the AC topology-aware LF layout."""
         if self.ac_calc is None:
             return
+        ac_alive, dc_alive = self._dcac_side_alive_node_id_sets()
         controlled_nodes = []
         if self._converter_ppc_mode:
             dcac = np.asarray(self.network.ppc.get("dcac", ()), dtype=np.float64)
@@ -3046,11 +3152,25 @@ class HybridPowerFlowCalc:
                     (DCAC_AC_CONTROL_CODE["PV"], DCAC_AC_CONTROL_CODE["PH"]),
                 )
                 if np.any(mask):
-                    controlled_nodes.append(dcac[mask, DCAC_COLS["ac_node"]].astype(np.int64, copy=False))
+                    ac_ids = dcac[mask, DCAC_COLS["ac_node"]].astype(np.int64, copy=False)
+                    dc_ids = dcac[mask, DCAC_COLS["dc_node"]].astype(np.int64, copy=False)
+                    kept = [
+                        int(a_id)
+                        for a_id, d_id in zip(ac_ids.tolist(), dc_ids.tolist())
+                        if (ac_alive is None or int(a_id) in ac_alive)
+                        and (dc_alive is None or int(d_id) in dc_alive)
+                    ]
+                    if kept:
+                        controlled_nodes.append(np.asarray(kept, dtype=np.int64))
 
         else:
             for conv in self.network.dcac_converters:
-                if conv.run_stat == 1 and str(conv.ac_control_type).upper() in {"PV", "PH"}:
+                if (
+                    conv.run_stat == 1
+                    and str(conv.ac_control_type).upper() in {"PV", "PH"}
+                    and (ac_alive is None or int(conv.ac_node) in ac_alive)
+                    and (dc_alive is None or int(conv.dc_node) in dc_alive)
+                ):
                     controlled_nodes.append(np.asarray([conv.ac_node], dtype=np.int64))
 
         if controlled_nodes:
@@ -3059,6 +3179,46 @@ class HybridPowerFlowCalc:
             ).astype(np.int64, copy=False)
         else:
             self.ac_calc.ppc.pop("_external_voltage_control_node_ids", None)
+
+    def _install_dc_converter_voltage_control_nodes(self):
+        """将 DCAC 换流器 DC 侧定压控制节点注入 DC 子求解器，防止零阻抗母线组缩并合并受控定压端。"""
+        if self.dc_calc is None:
+            return
+        ac_alive, dc_alive = self._dcac_side_alive_node_id_sets()
+        controlled_nodes = []
+        if self._converter_ppc_mode:
+            dcac = np.asarray(self.network.ppc.get("dcac", ()), dtype=np.float64)
+            if dcac.size:
+                run = dcac[:, DCAC_COLS["run_stat"]].astype(np.int8, copy=False) == 1
+                dc_control = dcac[:, DCAC_COLS["dc_control_type"]].astype(np.int8, copy=False)
+                mask = run & (dc_control == DCAC_DC_CONTROL_CODE["V"])
+                if np.any(mask):
+                    ac_ids = dcac[mask, DCAC_COLS["ac_node"]].astype(np.int64, copy=False)
+                    dc_ids = dcac[mask, DCAC_COLS["dc_node"]].astype(np.int64, copy=False)
+                    kept = [
+                        int(d_id)
+                        for a_id, d_id in zip(ac_ids.tolist(), dc_ids.tolist())
+                        if (ac_alive is None or int(a_id) in ac_alive)
+                        and (dc_alive is None or int(d_id) in dc_alive)
+                    ]
+                    if kept:
+                        controlled_nodes.append(np.asarray(kept, dtype=np.int64))
+        else:
+            for conv in self.network.dcac_converters:
+                if (
+                    conv.run_stat == 1
+                    and str(getattr(conv, "dc_control_type", "")).upper() == "V"
+                    and (ac_alive is None or int(conv.ac_node) in ac_alive)
+                    and (dc_alive is None or int(conv.dc_node) in dc_alive)
+                ):
+                    controlled_nodes.append(np.asarray([conv.dc_node], dtype=np.int64))
+
+        if controlled_nodes:
+            self.dc_calc.ppc["_external_dc_voltage_control_node_ids"] = np.unique(
+                np.concatenate(controlled_nodes)
+            ).astype(np.int64, copy=False)
+        else:
+            self.dc_calc.ppc.pop("_external_dc_voltage_control_node_ids", None)
 
     def prepare(self) -> None:
         if self._prepared:
@@ -3152,6 +3312,7 @@ class HybridPowerFlowCalc:
             if not self.network.ppc.pop("_setpoints_preverified", False):
                 sanitize_dcac_voltage_setpoints(self.network.ppc)
         self._install_ac_converter_voltage_control_nodes()
+        self._install_dc_converter_voltage_control_nodes()
         parts = []
         coupled_subsolvers = bool(self.ac_calc is not None and self.dc_calc is not None)
         if self.ac_calc is not None:
@@ -4677,10 +4838,12 @@ class HybridPowerFlowCalc:
             self._set_array_result(ac_result, dc_result)
             self.lf_result = None
         elif self.result_mode == "summary":
+            summary = self._hybrid_summary()
             self.result = {
                 "ac": self._ac_array_summary(ac_result),
                 "dc": self._dc_array_summary(dc_result),
-                "hybrid": self._hybrid_summary(),
+                "hybrid": summary,
+                "summary": summary,
             }
             self.lf_result = None
         else:
@@ -4709,10 +4872,12 @@ class HybridPowerFlowCalc:
             self.result = {}
             self.lf_result = None
         elif self.result_mode == "summary":
+            summary = self._hybrid_summary()
             self.result = {
                 "ac": self._ac_array_summary(self._skipped_ac_result),
                 "dc": self._dc_array_summary(self._skipped_dc_result),
-                "hybrid": self._hybrid_summary(),
+                "hybrid": summary,
+                "summary": summary,
             }
             self.lf_result = None
         else:
@@ -4742,13 +4907,20 @@ class HybridPowerFlowCalc:
         self.converged = bool(subcalc.converged)
         self.iterations = int(subcalc.iterations)
         self.normF = float(subcalc.normF)
+        self.failure_reason = str(getattr(subcalc, "failure_reason", "") or "")
         self.last_jacobian_shape = (eq_count, var_count)
         self._sync_single_subsolver_result(kind)
         return rc
 
     def run(self, result_mode=None) -> int:
-        electric_rc = self._run_electric(result_mode=result_mode)
-        return self._finish_multi_energy_run(electric_rc)
+        try:
+            if self._prepared:
+                self._reapply_fixed_fluid_endpoint_values()
+            electric_rc = self._run_electric(result_mode=result_mode)
+            return self._finish_multi_energy_run(electric_rc)
+        finally:
+            # 求解结束或异常退出后恢复耦合准备阶段临时覆写的流体固定端点设定值，防止污染原网络对象
+            self._restore_fixed_fluid_endpoint_values()
 
     def _run_electric(self, result_mode=None) -> int:
         """Execute unified Newton iterations over the full hybrid state vector."""
@@ -4829,8 +5001,13 @@ class HybridPowerFlowCalc:
                     ):
                         return float(calc.source_flow[pos]), "flow"
             if norm_dt_tr.endswith("Load"):
+                lf_res_tr = getattr(calc, "lf_result", None)
+                lf_arrays_tr = getattr(lf_res_tr, "arrays", None) if lf_res_tr is not None else None
+                load_flow_res = lf_arrays_tr.get("load_flow") if isinstance(lf_arrays_tr, dict) else None
                 for pos, device in enumerate(network.loads):
                     if int(device.idx) == device_idx:
+                        if load_flow_res is not None and pos < len(load_flow_res):
+                            return float(load_flow_res[pos]), "flow"
                         return float(network.load_flow_set[pos]), "flow"
             if norm_dt_tr.endswith("Node"):
                 for pos, device in enumerate(network.nodes):
