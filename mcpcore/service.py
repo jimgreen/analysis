@@ -548,11 +548,11 @@ def list_project_data_files(
                     continue
                 cand_dir = root_path / dname
                 try:
-                    if cand_dir.is_symlink():
-                        target_dir = cand_dir.resolve(strict=True)
-                        if not target_dir.is_relative_to(resolved_base):
-                            continue
-                    rel_d = cand_dir.resolve(strict=False).relative_to(proj_root)
+                    # 无条件解析真实目标目录并验证位于允许根目录内，彻底阻断 symlink 与 Windows NTFS Junction 越界枚举
+                    target_dir = cand_dir.resolve(strict=False)
+                    if not target_dir.is_relative_to(resolved_base):
+                        continue
+                    rel_d = target_dir.relative_to(proj_root)
                     if rel_d.parts and rel_d.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
                         continue
                 except ValueError:
@@ -1257,6 +1257,7 @@ def run_contingency_analysis(
             out_n1,
             out_info,
             scan_n1=bool(scan_n1),
+            allow_info_backup=False,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

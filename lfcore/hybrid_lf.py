@@ -1505,7 +1505,8 @@ class HybridPowerFlowCalc:
                 pv_cols = [endpoint.columns[k] for k in ("pv0", "pv1", "pv2") if k in endpoint.columns]
                 if pv_cols:
                     zip_sum = float(sum(float(endpoint.table[endpoint.row, c]) for c in pv_cols))
-                    return pbase * zip_sum
+                    # 与 multi_energy_se.py 对齐：省略 ZIP 系数（pv0=pv1=pv2=0）时按 pbase 理解基准功率
+                    return pbase if abs(zip_sum) <= 1.0e-12 else (pbase * zip_sum)
                 return pbase
             if endpoint.domain == "dc" and "control_type" in endpoint.columns and "i_set" in endpoint.columns:
                 if int(endpoint.table[endpoint.row, endpoint.columns["control_type"]]) == DC_CTRL_I:
@@ -2155,16 +2156,9 @@ class HybridPowerFlowCalc:
                         plan.electric.correction_sign * (electric_target - electric_base)
                     )
                 if plan.coupling.control_type == "P":
-                    if getattr(plan, "heat_temperature_is_fixed_state", False):
-                        ref_t_fixed = float(getattr(plan, "fixed_temperature_value", plan.supply_temperature_set))
-                        boundary_delta = controlled_value - ref_t_fixed
-                        residual[plan.heat_temperature_eq_row] -= boundary_delta
-                    elif source_flow > 1.0e-10:
-                        boundary_delta = controlled_value - plan.supply_temperature_set
-                        residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
-                    else:
-                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异；
-                        # 同时必须写入已累加的电侧平衡行雅可比导数，防止残差与雅可比失配。
+                    if source_flow <= 1.0e-10:
+                        # 零流/反向充热时必须先进入固定出口设定温锚定保护（包含 HeatStorage），
+                        # 严禁因 heat_temperature_is_fixed_state=True 绕过零流保护引发严格奇异或非物理负温伪解
                         residual[plan.eq_row] = (t_out - plan.supply_temperature_set) / max(
                             abs(plan.supply_temperature_set), 1.0
                         )
@@ -2178,6 +2172,13 @@ class HybridPowerFlowCalc:
                             cols.append(plan.state_col)
                             data.append(1.0 / max(abs(plan.supply_temperature_set), 1.0))
                         continue
+                    if getattr(plan, "heat_temperature_is_fixed_state", False):
+                        ref_t_fixed = float(getattr(plan, "fixed_temperature_value", plan.supply_temperature_set))
+                        boundary_delta = controlled_value - ref_t_fixed
+                        residual[plan.heat_temperature_eq_row] -= boundary_delta
+                    else:
+                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
                 residual[plan.eq_row] = electric_heat_balance_residual(
                     plan.coupling,
                     electric_power,
@@ -2262,16 +2263,9 @@ class HybridPowerFlowCalc:
                         plan.gas.correction_sign * (gas_target - gas_base)
                     )
                 if plan.coupling.control_type == "FLOW":
-                    if getattr(plan, "heat_temperature_is_fixed_state", False):
-                        ref_t_fixed = float(getattr(plan, "fixed_temperature_value", plan.supply_temperature_set))
-                        boundary_delta = controlled_value - ref_t_fixed
-                        residual[plan.heat_temperature_eq_row] -= boundary_delta
-                    elif heat_flow > 1.0e-10:
-                        boundary_delta = controlled_value - plan.supply_temperature_set
-                        residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
-                    else:
-                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异；
-                        # 同时必须写入已累加的气侧平衡行雅可比导数，防止残差与雅可比失配。
+                    if heat_flow <= 1.0e-10:
+                        # 零流/反向充热时必须先进入固定出口设定温锚定保护（包含 HeatStorage），
+                        # 严禁因 heat_temperature_is_fixed_state=True 绕过零流保护引发严格奇异或非物理负温伪解
                         residual[plan.eq_row] = (t_out - plan.supply_temperature_set) / max(
                             abs(plan.supply_temperature_set), 1.0
                         )
@@ -2285,6 +2279,13 @@ class HybridPowerFlowCalc:
                             cols.append(plan.state_col)
                             data.append(1.0 / max(abs(plan.supply_temperature_set), 1.0))
                         continue
+                    if getattr(plan, "heat_temperature_is_fixed_state", False):
+                        ref_t_fixed = float(getattr(plan, "fixed_temperature_value", plan.supply_temperature_set))
+                        boundary_delta = controlled_value - ref_t_fixed
+                        residual[plan.heat_temperature_eq_row] -= boundary_delta
+                    else:
+                        boundary_delta = controlled_value - plan.supply_temperature_set
+                        residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
                 residual[plan.eq_row] = gas_heat_balance_residual(
                     plan.coupling,
                     gas_flow,
@@ -2444,6 +2445,68 @@ class HybridPowerFlowCalc:
                         else -expected / safe_gap
                     )
                     data.append(enthalpy_derivative / plan.normalization)
+                    # 定压蒸汽源节点（balance_row < 0）上的耦合流量增量已直接注入蒸汽水力-热力系统：
+                    # 补齐压控源分摊流量变化对节点混合比焓方程的精确解析偏导 dF_h / d(state_col)
+                    if (
+                        plan.dependent.domain == "steam"
+                        and plan.dependent.balance_row < 0
+                        and "steam" in self.fluid_calcs
+                        and "steam" in self.fluid_eq_slices
+                    ):
+                        steam_calc_j = self.fluid_calcs["steam"]
+                        steam_net_j = steam_calc_j.network
+                        if plan.dependent.kind == "load":
+                            node_p_j = int(steam_net_j.load_node_pos[int(plan.dependent.device_pos)])
+                            sign_dj = 1.0
+                        elif plan.dependent.kind in {"source", "storage"}:
+                            node_p_j = int(steam_net_j.source_node_pos[int(plan.dependent.device_pos)])
+                            sign_dj = -1.0
+                        else:
+                            node_p_j = -1
+                            sign_dj = 0.0
+                        if node_p_j >= 0 and sign_dj != 0.0:
+                            ps_all_j = np.flatnonzero(steam_net_j.source_is_pressure_controlled).astype(np.int64)
+                            if steam_net_j.pressure_source_groups:
+                                grp_set_j = {
+                                    int(sp_g)
+                                    for grp_arr_j in steam_net_j.pressure_source_groups
+                                    for sp_g in np.asarray(grp_arr_j, dtype=np.int64).tolist()
+                                }
+                                ps_all_j = np.asarray([sp for sp in ps_all_j.tolist() if sp not in grp_set_j], dtype=np.int64)
+                            pos_node_j = ps_all_j[steam_net_j.source_node_pos[ps_all_j] == node_p_j] if ps_all_j.size else np.empty(0, dtype=np.int64)
+                            if pos_node_j.size:
+                                steam_st_j = x[self.fluid_state_slices["steam"]]
+                                _, ef_j, _ = steam_calc_j._state_potential_and_flow(steam_st_j, return_derivative=False)
+                                neb_j = np.asarray(steam_net_j.incidence @ ef_j, dtype=np.float64)
+                                # 含所有同节点定压蒸汽-电耦合增量的当前净需求目标
+                                net_dem_j = float(steam_net_j.demand[node_p_j])
+                                net_fix_j = float(steam_net_j.fixed_injection[node_p_j])
+                                for p_other in self.energy_coupling_plans:
+                                    if p_other.steam_electric and p_other.dependent.domain == "steam" and p_other.dependent.balance_row < 0:
+                                        if p_other.dependent.kind == "load" and int(steam_net_j.load_node_pos[int(p_other.dependent.device_pos)]) == node_p_j:
+                                            base_o = float(steam_net_j.load_flow_set[int(p_other.dependent.device_pos)])
+                                            net_dem_j += float(x[p_other.state_col]) - base_o
+                                        elif p_other.dependent.kind in {"source", "storage"} and int(steam_net_j.source_node_pos[int(p_other.dependent.device_pos)]) == node_p_j:
+                                            base_o = float(steam_net_j.source_flow_set[int(p_other.dependent.device_pos)])
+                                            net_fix_j += float(x[p_other.state_col]) - base_o
+                                tgt_j = float(net_dem_j - net_fix_j - neb_j[node_p_j])
+                                alloc_j, shares_j = steam_calc_j._allocation_shares(
+                                    steam_net_j.source_flow_set[pos_node_j],
+                                    tgt_j,
+                                    steam_net_j.source_flow_min[pos_node_j],
+                                    steam_net_j.source_flow_max[pos_node_j],
+                                    steam_net_j.source_alpha[pos_node_j],
+                                )
+                                h_eq_row_j = self.fluid_eq_slices["steam"].stop - len(steam_net_j.nodes) + node_p_j
+                                h_node_j = float(x[plan.steam_enthalpy_col])
+                                deriv_h_q = 0.0
+                                for loc_k, sp_k in enumerate(pos_node_j.tolist()):
+                                    if float(alloc_j[loc_k]) > 1.0e-12:
+                                        deriv_h_q += sign_dj * float(shares_j[loc_k]) * (h_node_j - float(steam_net_j.source_enthalpy_set[sp_k]))
+                                if abs(deriv_h_q) > 0.0:
+                                    rows.append(h_eq_row_j)
+                                    cols.append(plan.state_col)
+                                    data.append(deriv_h_q)
                 continue
             base_value, base_cols, base_derivatives = (
                 self._energy_endpoint_value_and_derivative(plan.adjustable, x)
@@ -2710,9 +2773,18 @@ class HybridPowerFlowCalc:
                         if new_sp_hp is not None:
                             s_col[s_nm].heat_power = new_sp_hp
 
-            # 若该负荷与压控源同节点（balance_row < 0），负荷流量变化增量由同节点压控源按限幅分配承担
+            # 若该负荷与压控源同节点（balance_row < 0），负荷流量变化增量由同节点压控源按限幅分配承担；
+            # 若为 steam_electric 耦合，则该增量已在 commit_state 前的蒸汽水力-热力联立中精确计入 source_flow 与比焓，禁止二次重复叠加
             delta_ld = float(value) - old_ld_flow
-            if endpoint.balance_row < 0 and abs(delta_ld) > 1.0e-12:
+            already_in_steam_commit = bool(
+                network.steam
+                and any(
+                    getattr(p_ck, "steam_electric", False)
+                    and getattr(p_ck, "dependent", None) is endpoint
+                    for p_ck in getattr(self, "energy_coupling_plans", ())
+                )
+            )
+            if endpoint.balance_row < 0 and abs(delta_ld) > 1.0e-12 and not already_in_steam_commit:
                 _adjust_colocated_pressure_sources(int(network.load_node_pos[pos_ld]), delta_ld)
             return
 
@@ -4394,11 +4466,36 @@ class HybridPowerFlowCalc:
                 getattr(calc.network, "steam", False) or getattr(calc.network, "thermal", False)
             )
             need_fl_j = bool(return_jacobian and (not thermal_only_jacobian or is_th_calc))
-            residual, jacobian = calc._build_newton_system(
-                state,
-                return_jacobian=need_fl_j,
-                jacobian_format="csc",
-            )
+            # 定压蒸汽源节点（balance_row < 0）上的蒸汽-电耦合流量增量在牛顿评估期间临时同步至 demand/fixed_injection，
+            # 确保压控源出力与节点混流比焓方程在耦合求解期实时闭环（try/finally 原子还原，不污染基准网络）
+            _saved_steam_dem = None
+            _saved_steam_fix = None
+            if name == "steam" and self.energy_coupling_plans:
+                _s_net = calc.network
+                for _p_st in self.energy_coupling_plans:
+                    if _p_st.steam_electric and _p_st.dependent.domain == "steam" and _p_st.dependent.balance_row < 0:
+                        if _saved_steam_dem is None:
+                            _saved_steam_dem = _s_net.demand.copy()
+                            _saved_steam_fix = _s_net.fixed_injection.copy()
+                        _q_cur_st = float(x[_p_st.state_col])
+                        if _p_st.dependent.kind == "load":
+                            _lp_st = int(_p_st.dependent.device_pos)
+                            _np_st = int(_s_net.load_node_pos[_lp_st])
+                            _s_net.demand[_np_st] += _q_cur_st - float(_s_net.load_flow_set[_lp_st])
+                        elif _p_st.dependent.kind in {"source", "storage"}:
+                            _sp_st = int(_p_st.dependent.device_pos)
+                            _np_st = int(_s_net.source_node_pos[_sp_st])
+                            _s_net.fixed_injection[_np_st] += _q_cur_st - float(_s_net.source_flow_set[_sp_st])
+            try:
+                residual, jacobian = calc._build_newton_system(
+                    state,
+                    return_jacobian=need_fl_j,
+                    jacobian_format="csc",
+                )
+            finally:
+                if _saved_steam_dem is not None:
+                    calc.network.demand[:] = _saved_steam_dem
+                    calc.network.fixed_injection[:] = _saved_steam_fix
             residual_parts.append(np.asarray(residual, dtype=np.float64))
             if return_jacobian:
                 jacobian_blocks.append(
@@ -6059,12 +6156,35 @@ class HybridPowerFlowCalc:
             )
             calc.result_mode = self.result_mode
             calc.verbose = self.verbose
-            calc.commit_state(
-                state,
-                converged=sub_conv,
-                iterations=self.iterations,
-                normF=fluid_norm,
-            )
+            _wb_st_dem = None
+            _wb_st_fix = None
+            if name == "steam" and self.energy_coupling_plans:
+                _s_net_wb = calc.network
+                for _p_st_wb in self.energy_coupling_plans:
+                    if _p_st_wb.steam_electric and _p_st_wb.dependent.domain == "steam" and _p_st_wb.dependent.balance_row < 0:
+                        if _wb_st_dem is None:
+                            _wb_st_dem = _s_net_wb.demand.copy()
+                            _wb_st_fix = _s_net_wb.fixed_injection.copy()
+                        _q_fin_st = float(self.x[_p_st_wb.state_col])
+                        if _p_st_wb.dependent.kind == "load":
+                            _lp_wb = int(_p_st_wb.dependent.device_pos)
+                            _np_wb = int(_s_net_wb.load_node_pos[_lp_wb])
+                            _s_net_wb.demand[_np_wb] += _q_fin_st - float(_s_net_wb.load_flow_set[_lp_wb])
+                        elif _p_st_wb.dependent.kind in {"source", "storage"}:
+                            _sp_wb = int(_p_st_wb.dependent.device_pos)
+                            _np_wb = int(_s_net_wb.source_node_pos[_sp_wb])
+                            _s_net_wb.fixed_injection[_np_wb] += _q_fin_st - float(_s_net_wb.source_flow_set[_sp_wb])
+            try:
+                calc.commit_state(
+                    state,
+                    converged=sub_conv,
+                    iterations=self.iterations,
+                    normF=fluid_norm,
+                )
+            finally:
+                if _wb_st_dem is not None:
+                    calc.network.demand[:] = _wb_st_dem
+                    calc.network.fixed_injection[:] = _wb_st_fix
             # 汇总流体潮流物理一致性诊断告警到多能告警列表（先清除该流体上一轮的诊断告警）
             _pc_prefix = str(getattr(calc, "PHYSICAL_CHECK_PREFIX", "[physical-check] "))
             _fluid_tag = f"{name}: {_pc_prefix}"

@@ -1282,10 +1282,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
         self._real_voltage_observed_solver_pos_mask_cache = None
-        self._active_measurement_code_pos_cache = None
-        self._active_measurement_keys = None
-        self._active_measurement_key_cache = None
+        self._invalidate_active_key_caches()
         self._weak_direction_candidate_jacobian_cache = None
+        self._invalidate_estimate_factor_caches()
+        self._last_bad_data_cache = None
+        self._last_estimate_aat_runtime = None
         self._last_unmasked_pseudo_rows = set()
         self._measurement_plan_cache = {}
         self._active_measurement_plan_tables_cache = self._active_measurement_plan_tables(
@@ -3497,13 +3498,16 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _active_measurement_keys_ref(self) -> set:
         """Return active measurements as packed integer (device_type_code, device_pos, meas_type_code) keys."""
-        if hasattr(self, "_active_measurement_code_pos_cache"):
-            self._active_measurement_keys = self._active_measurement_code_pos_cache
-            self._active_measurement_key_cache = self._active_measurement_code_pos_cache
-            return self._active_measurement_code_pos_cache
-        if not hasattr(self, "_active_measurement_keys"):
+        code_cache = getattr(self, "_active_measurement_code_pos_cache", None)
+        if code_cache is not None:
+            self._active_measurement_keys = code_cache
+            self._active_measurement_key_cache = code_cache
+            return code_cache
+        keys = getattr(self, "_active_measurement_keys", None)
+        if keys is None:
             self._refresh_measurement_summary_cache()
-        return self._active_measurement_keys
+            keys = getattr(self, "_active_measurement_keys", None)
+        return keys if keys is not None else set()
 
     # 伪量测表构造/追加的公共实现位于 BaseElectricStateEstimator，此处仅提供 DC 差异钩子
     def _measurement_table_snapshot(self) -> MeasurementTable:
@@ -8269,6 +8273,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self.observability_result
             if (
                 self.observability_result is not None
+                and int(getattr(self.observability_result, "measurement_count", -1)) == n_base
                 and self._measurement_plan_tables_are_active(base_plan_tables)
             )
             else None
@@ -8544,6 +8549,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         unconverged_total_rounds = 0
         iter_capped_stall_rounds = 0
         consec_iter_capped_batch = 0
+        unconv_exact_probe_used = 0
         rescue_rounds = 0
         min_unconv_obj_drop = max(4.0, 0.5 * float(threshold) * float(threshold))
 
@@ -8821,6 +8827,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             saved_mv_dc = masked_values.copy() if masked_values is not None else None
             saved_wb_dc = bool(weight_boosted)
             saved_nsf_dc = bool(need_slice_finalize)
+            saved_demoted_dc = set(demoted_pseudo_rows_dc)
             boosted = False
             for c in ext_cols:
                 col_boosted = False
@@ -8901,6 +8908,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 masked_values = saved_mv_dc
                 weight_boosted = saved_wb_dc
                 need_slice_finalize = saved_nsf_dc
+                demoted_pseudo_rows_dc.clear()
+                demoted_pseudo_rows_dc.update(saved_demoted_dc)
                 restore_electric_bdr_runtime(
                     self,
                     _dc_bst_snap,
@@ -8995,7 +9004,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if _try_dc_flat_start_fallback():
                     continue
                 break
-            if (not result.converged) and iter_capped_stall_rounds >= 4:
+            if (not result.converged) and (
+                iter_capped_stall_rounds >= 4
+                or consec_iter_capped_batch >= 10
+                or (
+                    unconv_exact_probe_used >= 1
+                    and consec_iter_capped_batch >= 4
+                    and (iter_capped_stall_rounds >= 2 or unconv_exact_probe_failed)
+                )
+            ):
                 break
             if bdr_defer_unconv_enabled() and (not result.converged):
                 # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除
@@ -9285,6 +9302,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
             accepted_removal = False
             early_clean_done = False
+            started_with_full_norm = bool(full_normalized_valid)
             dc_dec_factor = cur_factor if cur_factor is not None else extract_electric_bdr_factor(self, result, allow_superlu=True)
             if (
                 full_normalized_valid
@@ -9515,8 +9533,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 if (round_idx <= 8 and rm_profile.bdr_skip_mid_alm and (len(valid_cands) - len(batch_rows)) >= 32)
                                 else None
                             )
-                            if consec_iter_capped_batch >= 3:
-                                mid_dc_iter_cap = None
+                            if consec_iter_capped_batch >= 3 and unconv_exact_probe_used == 0 and half_attempt == 0:
+                                mid_dc_iter_cap = min(int(self.max_iter), 64) if int(self.max_iter) > 64 else None
+                                unconv_exact_probe_used += 1
                             _dc_batch_snap = snapshot_electric_bdr_runtime(self)
                             trial_result = self.estimate(
                                 base_plan_tables,
@@ -9605,6 +9624,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 unconverged_total_rounds = 0
                                 iter_capped_stall_rounds = 0
                                 consec_iter_capped_batch = 0
+                                unconv_exact_probe_used = 0
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             elif trial_iter_capped:
@@ -9617,6 +9637,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             else:
+                                consec_iter_capped_batch += 1
                                 unconverged_total_rounds += 1
                                 unconverged_stall_rounds = (
                                     0
@@ -9764,17 +9785,23 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     unconverged_stall_rounds = 0
                     unconverged_total_rounds = 0
                     iter_capped_stall_rounds = 0
+                    consec_iter_capped_batch = 0
+                    unconv_exact_probe_used = 0
                     if _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 elif trial_single_capped:
+                    consec_iter_capped_batch += 1
                     unconverged_stall_rounds = 0
-                    if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                    if not result.converged:
+                        unconverged_total_rounds += 1
+                    if np.isfinite(cur_obj) and np.isfinite(prev_kept_s_dc) and cur_obj < 0.985 * prev_kept_s_dc:
                         iter_capped_stall_rounds = 0
                     else:
                         iter_capped_stall_rounds += 1
                     if _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 else:
+                    consec_iter_capped_batch += 1
                     unconverged_total_rounds += 1
                     unconverged_stall_rounds = (
                         0
@@ -9808,7 +9835,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if early_clean_done:
                 break
             if not accepted_removal:
-                if not full_normalized_valid:
+                if (not started_with_full_norm) and (not full_normalized_valid):
                     bad_items = []
                     continue
                 if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
@@ -10017,6 +10044,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 self._last_estimate_cholmod_factor = None
                 self._last_estimate_linear_factor = None
                 self._last_factor_snapshot = None
+                self._last_leverage_cache = None
+                self._last_adaptive_bad_threshold = None
             else:
                 cur_factor = _extract_dc_factor(result)
             need_slice_finalize = True

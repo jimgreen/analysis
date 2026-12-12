@@ -4339,7 +4339,9 @@ class ACPowerFlowCalc:
             shunt_q[admittance_control] = admittance_q[admittance_control]
 
             injection_control = ~admittance_control
-            shunt_p[injection_control] = -admittance_p[injection_control]
+            # SHUNT_Q/SHUNT_V 的 g_set 在 Y 矩阵中同样作为正电导并入（消耗有功 +V^2*g_set > 0），
+            # 统一保持消耗为正口径与 SHUNT_B/SHUNT_Z 及网损汇总 print_ac_result 严格自洽
+            shunt_p[injection_control] = admittance_p[injection_control]
             shunt_q_mask = shunt_control == SHUNT_Q
             shunt_v_mask = shunt_control == SHUNT_V
             shunt_control_q[shunt_q_mask] = shunt[rows[shunt_q_mask], SHUNT_COLS["q_set"]]

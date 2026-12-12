@@ -1,6 +1,8 @@
 import mmap
 import struct
 import sys
+import traceback
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -737,9 +739,36 @@ def _build_ac_ppc_from_rows_dict(rows: Dict, source) -> Dict:
         )
     transformer_names = _names_from_rows(table_rows, columns, "transformer", transformer[:, TRANSFORMER_COLS["idx"]])
 
-    columns, table_rows = _rows_for(rows, "ACThreeWindingTransformer")
-    if not table_rows:
-        columns, table_rows = _rows_for(rows, "AC3WTransformer")
+    def _merged_rows_for_aliases(alias_names: Tuple[str, ...]):
+        """合并同设备的多别名表（如 ACThreeWindingTransformer 与 AC3WTransformer 共存），杜绝静默丢弃。"""
+        present = []
+        for nm in alias_names:
+            c_m, r_m = _rows_for(rows, nm)
+            if r_m:
+                present.append((c_m, r_m))
+        if not present:
+            return {}, []
+        if len(present) == 1:
+            return present[0]
+        merged_cols: Dict[str, int] = {}
+        for c_m, _ in present:
+            for col_name, _col_i in sorted(c_m.items(), key=lambda kv: kv[1]):
+                if col_name not in merged_cols:
+                    merged_cols[col_name] = len(merged_cols)
+        n_merged_cols = len(merged_cols)
+        merged_rows = []
+        for c_m, r_m in present:
+            col_pairs = [(int(src_i), int(merged_cols[col_name])) for col_name, src_i in c_m.items()]
+            for row_item in r_m:
+                new_r = [""] * n_merged_cols
+                r_len = len(row_item)
+                for src_i, dst_i in col_pairs:
+                    if src_i < r_len:
+                        new_r[dst_i] = row_item[src_i]
+                merged_rows.append(new_r)
+        return merged_cols, merged_rows
+
+    columns, table_rows = _merged_rows_for_aliases(("ACThreeWindingTransformer", "AC3WTransformer"))
     three_winding_transformer = np.zeros(
         (len(table_rows), len(THREE_WINDING_TRANSFORMER_COLS)),
         dtype=np.float64,
@@ -1014,9 +1043,7 @@ def _build_ac_ppc_from_rows_dict(rows: Dict, source) -> Dict:
             if lim:
                 device_limits[dev_key] = lim
     if three_winding_transformer.shape[0]:
-        c_3, r_3 = _rows_for(rows, "ACThreeWindingTransformer")
-        if not r_3:
-            c_3, r_3 = _rows_for(rows, "AC3WTransformer")
+        c_3, r_3 = _merged_rows_for_aliases(("ACThreeWindingTransformer", "AC3WTransformer"))
         lim_3 = _extract_device_limits_from_rows(
             r_3,
             c_3,
@@ -1121,9 +1148,19 @@ def _build_ac_ppc_from_rows_dict(rows: Dict, source) -> Dict:
         and breaker.shape[0] == 0
         and acac.shape[0] == 0
     ):
-        bus_ids_32 = bus[:, BUS_COLS["idx"]].astype(np.int32, copy=False)
+        bus_ids_32 = bus[:, BUS_COLS["idx"]].astype(np.int64, copy=False)
         bus_run_col = bus[:, BUS_COLS["run_stat"]]
         bus_active = (bus_run_col >= 1.0) & (bus_run_col < 2.0)
+        if bus_ids_32.size > 1:
+            _act_b_ids = bus_ids_32[bus_active]
+            if _act_b_ids.size > 1:
+                _u_b, _c_b = np.unique(_act_b_ids, return_counts=True)
+                if np.any(_c_b > 1):
+                    warnings.warn(
+                        f"Duplicate in-service ACNode idx: {_u_b[_c_b > 1][:5].tolist()}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         node_lookup, _ = _make_node_lookup_and_unique(bus_ids_32)
         empty_term = TerminalDeviceTopologyInput(_EMPTY_INT, _EMPTY_INT, _EMPTY_BOOL)
         br_term = (
@@ -1981,9 +2018,19 @@ def _assemble_ac_ppc_from_matpower_dict(mpc: Dict[str, Any], source_str: str) ->
     bus = np.zeros((n_bus, len(BUS_COLS)), dtype=np.float64, order="F")
     if n_bus:
         bus_ids = bus_mp[:, MP_BUS_I].astype(np.int64)
-        bus_ids_32 = bus_ids.astype(np.int32)
+        bus_ids_32 = bus_ids
         bus_types = bus_mp[:, MP_BUS_TYPE].astype(np.int8)
         bus_active = bus_types != MP_NONE
+        if bus_ids.size > 1:
+            _act_mp_ids = bus_ids[bus_active]
+            if _act_mp_ids.size > 1:
+                _u_mp, _c_mp = np.unique(_act_mp_ids, return_counts=True)
+                if np.any(_c_mp > 1):
+                    warnings.warn(
+                        f"Duplicate in-service MATPOWER bus idx: {_u_mp[_c_mp > 1][:5].tolist()}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         bus[:, BUS_COLS["idx"]] = bus_ids
         bus[:, BUS_COLS["vbase"]] = bus_mp[:, MP_BASE_KV]
         bus[:, BUS_COLS["voltage"]] = bus_mp[:, MP_VM]
@@ -1991,7 +2038,7 @@ def _assemble_ac_ppc_from_matpower_dict(mpc: Dict[str, Any], source_str: str) ->
         bus[:, BUS_COLS["run_stat"]] = bus_active
     else:
         bus_ids = np.empty(0, dtype=np.int64)
-        bus_ids_32 = _EMPTY_INT
+        bus_ids_32 = np.empty(0, dtype=np.int64)
         bus_types = np.empty(0, dtype=np.int8)
         bus_active = _EMPTY_BOOL
     bus_names = LazyNameArray(None, bus_ids, "bus")
@@ -2417,8 +2464,12 @@ def _try_assemble_ac_ppc_from_mat_v5(path: Path, variable_name: str = "mpc") -> 
                 if selected_mpc is None:
                     return None
 
-                # 在 mmap 有效期内完成全部独立数组组装，退出前通过 finally 清理全部 buffer view
-                return _assemble_ac_ppc_from_matpower_dict(selected_mpc, str(path))
+                # 在 mmap 有效期内完成全部独立数组组装，异常路径同步清理 traceback 帧释放 mmap buffer 视图
+                try:
+                    return _assemble_ac_ppc_from_matpower_dict(selected_mpc, str(path))
+                except BaseException as exc:
+                    traceback.clear_frames(exc.__traceback__)
+                    raise
             finally:
                 selected_mpc = None
                 top_arrays.clear()

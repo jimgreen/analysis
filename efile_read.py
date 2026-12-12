@@ -10,6 +10,8 @@ from paths import resolve_project_file
 
 
 _QUOTED_SPLIT_RE = re.compile(r"\s+(?=(?:[^']*'[^']*')*[^']*$)")
+_LV_BLOCK_TAG_RE = re.compile(r"^(.*?)\s+lv\s*=\s*(\d+)\s*$")
+_LV_BLOCK_TAG_RE_B = re.compile(rb"^(.*?)\s+lv\s*=\s*(\d+)\s*$")
 
 
 _MISSING_CELL_TOKENS = frozenset({"", "-", "--", "—", "none", "null", "n/a", "na"})
@@ -287,16 +289,42 @@ class EBook():
     def to_dict(self):
         data_dict = {}
         for key, block in self.data.items():
-            if ' lv ' in key:
-                key_list = key.split(' lv ')
-                lv_val = 0
-                try:
-                    lv_val = int(key_list[1].strip().split('=')[1])
-                except (IndexError, ValueError):
-                    lv_val = 0
-                data_dict[key_list[0]] = block.to_dict() | {'lv': lv_val}
+            m_lv = _LV_BLOCK_TAG_RE.match(str(key).strip())
+            if m_lv:
+                base_key = m_lv.group(1).strip()
+                lv_val = int(m_lv.group(2))
             else:
-                data_dict[key] = block.to_dict() | {'lv': 0}
+                base_key = key
+                lv_val = 0
+            raw_blk = block.to_dict()
+            blk_dict = {
+                'table_name': base_key,
+                'header_list': list(raw_blk.get('header_list', [])),
+                'data': [dict(r) for r in raw_blk.get('data', [])],
+                'lv': lv_val,
+            }
+            existing = data_dict.get(base_key)
+            if existing is None:
+                data_dict[base_key] = blk_dict
+            else:
+                # 合并同名电压等级分块，避免后块静默覆盖前块数据
+                ex_hdr = list(existing.get('header_list', []))
+                new_hdr = list(blk_dict.get('header_list', []))
+                added_cols = [c for c in new_hdr if c not in ex_hdr]
+                if added_cols:
+                    ex_hdr.extend(added_cols)
+                    for old_r in existing.get('data', []):
+                        for c_new in added_cols:
+                            old_r.setdefault(c_new, "")
+                existing['header_list'] = ex_hdr
+                merged_new_rows = []
+                for new_r in blk_dict.get('data', []):
+                    row_copy = dict(new_r)
+                    for c_ex in ex_hdr:
+                        row_copy.setdefault(c_ex, "")
+                    merged_new_rows.append(row_copy)
+                existing.setdefault('data', []).extend(merged_new_rows)
+                existing['lv'] = lv_val
         return data_dict
 
     def _read_dict_(self, data_dict):
@@ -545,12 +573,12 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
             return None
         table_name_b = block_name_b
         lv = 0
-        if b" lv " in block_name_b:
-            key_list = block_name_b.split(b" lv ")
-            table_name_b = key_list[0]
+        m_lv_b = _LV_BLOCK_TAG_RE_B.match(block_name_b.strip())
+        if m_lv_b:
+            table_name_b = m_lv_b.group(1).strip()
             try:
-                lv = int(key_list[1].strip().split(b"=")[1])
-            except (IndexError, ValueError):
+                lv = int(m_lv_b.group(2))
+            except ValueError:
                 return None
         end_tag = b"</" + table_name_b + b">"
         end_pos = raw.find(end_tag, gt + 1)
@@ -629,12 +657,12 @@ def _try_read_efile_rows_bulk(text: str):
             return None
         table_name = block_name
         lv = 0
-        if " lv " in block_name:
-            key_list = block_name.split(" lv ")
-            table_name = key_list[0]
+        m_lv_s = _LV_BLOCK_TAG_RE.match(block_name.strip())
+        if m_lv_s:
+            table_name = m_lv_s.group(1).strip()
             try:
-                lv = int(key_list[1].strip().split("=")[1])
-            except (IndexError, ValueError):
+                lv = int(m_lv_s.group(2))
+            except ValueError:
                 return None
         end_tag = f"</{table_name}>"
         end_pos = text.find(end_tag, gt + 1)
@@ -700,12 +728,12 @@ def _read_efile_rows(file_path):
             return
         table_name = block_name
         lv = 0
-        if " lv " in block_name:
-            key_list = block_name.split(" lv ")
-            table_name = key_list[0]
+        m_lv_s = _LV_BLOCK_TAG_RE.match(block_name.strip())
+        if m_lv_s:
+            table_name = m_lv_s.group(1).strip()
             try:
-                lv = int(key_list[1].strip().split("=")[1])
-            except (IndexError, ValueError):
+                lv = int(m_lv_s.group(2))
+            except ValueError:
                 lv = 0
         _merge_efile_block(data, table_name, header or [], rows or [], lv)
 

@@ -496,6 +496,15 @@ class BaseElectricStateEstimator:
             np.asarray(meas_type_code, dtype=np.int16)[rows][valid_pos],
         ).astype(np.int64, copy=False)
 
+    def _invalidate_active_key_caches(self) -> None:
+        """统一清空活跃量测键的集合与数组缓存，防止索引刷新后残留旧键或触发 hasattr 判空陷阱。"""
+        self._active_measurement_code_pos_cache = None
+        self._active_measurement_keys = None
+        self._active_measurement_key_cache = None
+        self._active_measurement_key_array_cache = None
+        self._active_measurement_key_sorted_array_cache = None
+        self._active_measurement_key_set_cache = None
+
     def _active_measurement_key_array_ref(self) -> np.ndarray:
         """Return active measurement keys as an int64 array for vectorized membership checks."""
         code_cache = getattr(self, "_active_measurement_code_pos_cache", None)

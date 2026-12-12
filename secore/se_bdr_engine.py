@@ -594,6 +594,8 @@ def collect_kkt_boundary_certificate_candidates(
     score_floor: float,
     col_offset: int = 0,
     tol_rel: float = 0.02,
+    z_values: Optional[np.ndarray] = None,
+    z_est: Optional[np.ndarray] = None,
 ) -> List[Tuple[float, int, Measurement]]:
     """统一 KKT 边界物理可行性证书候选收集器（ac_se / dc_se / hy-el 共享）。
 
@@ -615,11 +617,27 @@ def collect_kkt_boundary_certificate_candidates(
     out: List[Tuple[float, int, Measurement]] = []
     sf_val = float(score_floor)
     gate = max(sf_val, 3.0) if np.isfinite(sf_val) else 3.0
+    n_res = int(np.asarray(residual).size)
+    z_arr_c = np.asarray(z_values, dtype=np.float64).ravel() if z_values is not None else None
+    ze_arr_c = np.asarray(z_est, dtype=np.float64).ravel() if z_est is not None else None
     for r_i in cert_rows:
         if int(mt_arr[r_i]) in voltage_pseudo_codes:
             continue
         sc_cert = float(cert_str[r_i])
         if sc_cert > gate:
+            # 过滤异构超高权重下相对物理偏差极微 (<2%) 的健康支路/节点测点，避免其因 w*r 梯度放大被误当成贴墙罪魁
+            if z_arr_c is not None and 0 <= int(r_i) < n_res and int(r_i) < z_arr_c.size:
+                r_abs_c = abs(float(residual[r_i]))
+                w_c = float(masked_weights[r_i]) if int(r_i) < masked_weights.size else 0.0
+                z_abs_c = abs(float(z_arr_c[r_i])) if np.isfinite(z_arr_c[r_i]) else 0.0
+                ze_abs_c = (
+                    abs(float(ze_arr_c[r_i]))
+                    if (ze_arr_c is not None and int(r_i) < ze_arr_c.size and np.isfinite(ze_arr_c[r_i]))
+                    else 0.0
+                )
+                ref_c = max(z_abs_c, ze_abs_c, 1.0)
+                if (r_abs_c / ref_c) < 0.02 and (r_abs_c * math.sqrt(max(w_c, 0.0))) < max(3.0 * gate, 15.0):
+                    continue
             meas_cand = measurement_from_table_row(base_table, r_i)
             if (int(meas_cand.idx), str(meas_cand.name)) not in protected_keys:
                 out.append((1.0e6 + sc_cert, int(r_i), meas_cand))
@@ -711,7 +729,9 @@ def run_post_bdr_re_inclusion_stage(
                 else tau_r
             )
             if r_int in frozen_thr_map:
-                tau_i_r = min(tau_i_r, float(frozen_thr_map[r_int]))
+                _ft_r = float(frozen_thr_map[r_int])
+                if np.isfinite(_ft_r) and _ft_r > 0.0:
+                    tau_i_r = min(tau_i_r, max(_ft_r, min(tau_i_r, tau_r)))
             if np.isfinite(w_o) and w_o > 0.0 and np.isfinite(rp) and math.sqrt(w_o) * abs(rp) <= float(ratio) * tau_i_r:
                 ra_pos_r.append(pos_i)
                 if r_int not in seen_r:
@@ -2456,10 +2476,41 @@ def prioritize_electric_bdr_candidates(
     threshold: float,
     cur_row_thr: Optional[np.ndarray],
 ) -> List[BadDataItem]:
-    """电侧三路（AC / DC / Hybrid）统一的未收敛显性优先排序与稳健态粗差过滤。"""
+    """电侧三路（AC / DC / Hybrid）统一的未收敛显性优先排序、异方差高权微偏因果序保护与稳健态粗差过滤。"""
     out_c = prioritize_unconverged_candidates(cands, result, masked_weights, n_base, threshold)
     if bdr_defer_unconv_enabled() and bool(getattr(result, "_robust_reweighted_converged", False)) and out_c:
         out_c = filter_robust_state_gross_candidates(out_c, cur_row_thr, float(threshold))
+    # 异方差高权微偏因果序保护：当网络存在 10x~100x 虚高权重错配（w >= 5 * med_w）时，
+    # 正常高权测点（物理相对偏差 < 5%）受邻近巨型粗差拉偏会放大出虚高 rn 而排在真正大幅偏离粗差（rel >= 20%）之前；
+    # 若同轮候选同时存在大幅物理偏离粗差（rel >= 20%）与高权微偏测点，优先仅剔除大幅物理偏离粗差，待其消除后再重估检验，
+    # 从根源阻断异方差坏数据风暴中“先杀高权无辜邻点”引发的雪崩误杀。
+    if len(out_c) >= 2:
+        w_arr = np.asarray(masked_weights, dtype=np.float64)
+        real_w = w_arr[(w_arr > 0.5) & (w_arr <= 1.0e5) & np.isfinite(w_arr)]
+        if real_w.size >= 8:
+            med_w = float(np.median(real_w))
+            if med_w > 0.0:
+                hi_w_gate = 5.0 * med_w
+                primary_c: List[BadDataItem] = []
+                deferred_hw_micro: List[BadDataItem] = []
+                has_large_phys_gross = False
+                for it in out_c:
+                    rp = int(getattr(it, "row_pos", -1))
+                    w_i = float(w_arr[rp]) if 0 <= rp < w_arr.size else float(getattr(it.measurement, "weight", 0.0))
+                    r_i = abs(float(getattr(it, "residual", 0.0)))
+                    z_i = abs(float(getattr(it, "measured_value", 0.0)))
+                    ze_i = abs(float(getattr(it, "estimated_value", 0.0)))
+                    ref_i = max(z_i, ze_i, 1.0)
+                    rel_i = r_i / ref_i
+                    if rel_i >= 0.20 and float(getattr(it, "normalized_residual", 0.0)) >= float(threshold):
+                        has_large_phys_gross = True
+                    if w_i >= hi_w_gate and rel_i < 0.05:
+                        deferred_hw_micro.append(it)
+                    else:
+                        primary_c.append(it)
+                if has_large_phys_gross and deferred_hw_micro and primary_c:
+                    # 仅保留非高权微偏候选进入本轮剥离；待真正的大幅物理粗差清除并重估后，高权健康测点残差自然回落
+                    out_c = primary_c
     return out_c
 
 

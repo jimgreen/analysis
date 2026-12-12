@@ -879,8 +879,10 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                 max_raw_hyb = max(max_raw_hyb, int(np.max(cand_tbl_h.idx)))
         self._raw_input_max_idx = max_raw_hyb
         stage_start = time.perf_counter()
+        self.converter_pseudo_measurement_count = 0
         if self._prepare_active_measurements:
-            self._add_pseudo_power_measurements()
+            conv_ps_added = self._add_pseudo_power_measurements()
+            self.converter_pseudo_measurement_count = int(conv_ps_added or 0)
             self._populate_measurement_device_pos_from_sub_estimators()
         self._record_profile_time("init.add_pseudo_measurements", time.perf_counter() - stage_start)
         stage_start = time.perf_counter()
@@ -906,9 +908,11 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         fast_observability = self._fast_active_observability_certificate()
         if fast_observability is not None:
             self._initial_observability_cache = fast_observability
-            self.required_pseudo_measurement_count = 0
+            self.required_pseudo_measurement_count = int(self.converter_pseudo_measurement_count)
         else:
-            self.required_pseudo_measurement_count = self._add_required_missing_pseudo_measurements()
+            self.required_pseudo_measurement_count = int(self.converter_pseudo_measurement_count) + int(
+                self._add_required_missing_pseudo_measurements()
+            )
         self._record_profile_time("init.required_missing_pseudo", time.perf_counter() - stage_start)
         stage_start = time.perf_counter()
         self.targeted_observability_pseudo_count = self._add_targeted_observability_pseudo_measurements()

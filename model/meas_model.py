@@ -873,16 +873,24 @@ def enrich_observability_transparency(
     else:
         n_real = n_meas
 
-    if pseudo_count is not None:
+    if pseudo_count is not None and n_pseudo_tbl is not None:
+        # 绝不允许未覆盖必补伪量测的 targeted 局部计数 0 覆写量测表中真实存在的 MEAS_STATUS_PSEUDO 行数
+        eff_pseudo = max(max(0, int(pseudo_count)), int(n_pseudo_tbl))
+    elif pseudo_count is not None:
         eff_pseudo = max(0, int(pseudo_count))
     elif n_pseudo_tbl is not None:
-        eff_pseudo = n_pseudo_tbl
+        eff_pseudo = int(n_pseudo_tbl)
     else:
         eff_pseudo = max(0, n_meas - n_real)
 
+    if real_measurement_count is None and n_real_tbl is not None and eff_pseudo > int(n_pseudo_tbl or 0):
+        n_real = min(n_real, max(0, n_meas - eff_pseudo))
+
     obs.real_redundancy_ratio = (float(n_real) / float(n_state)) if n_state > 0 else 0.0
     if pseudo_quota_max is not None and int(pseudo_quota_max) > 0:
-        obs.pseudo_quota_exceeded = bool(eff_pseudo > int(pseudo_quota_max))
+        obs.pseudo_quota_exceeded = bool(getattr(obs, "pseudo_quota_exceeded", False)) or bool(
+            eff_pseudo > int(pseudo_quota_max)
+        )
     rank_i = max(0, int(obs.rank))
     filled = min(rank_i, eff_pseudo)
     obs.pseudo_filled_state_count = int(filled)

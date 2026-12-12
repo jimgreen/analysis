@@ -3007,7 +3007,7 @@ class FluidStateEstimator:
                         if np.any(~eff_m):
                             r_f = r[~eff_m]
                             const_rows_chunks.append(r_f.astype(np.int32))
-                            const_vals_chunks.append(ex_hset[pos_arr[r_f]])
+                            const_vals_chunks.append(np.where(ex_zero[pos_arr[r_f]], 0.0, ex_hset[pos_arr[r_f]]))
                             handled[r_f] = True
                         if np.any(eff_m):
                             r_e = r[eff_m]
@@ -7194,7 +7194,7 @@ class FluidStateEstimator:
         lin_rows = plan_cur["lin_rows"]
         if lin_rows.size:
             lin_cols = plan_cur["lin_cols"] - base_th
-            lin_ok = (lin_cols >= 0) & (lin_cols < n_th) & (lin_rows >= 0) & (lin_rows < w_vec.size) & (w_vec[np.clip(lin_rows, 0, w_vec.size - 1)] > 1.0e-4)
+            lin_ok = (lin_cols >= 0) & (lin_cols < n_th) & (lin_rows >= 0) & (lin_rows < w_vec.size) & (w_vec[np.clip(lin_rows, 0, w_vec.size - 1)] >= 1.0e-4)
             if np.any(lin_ok):
                 n_lin = int(np.count_nonzero(lin_ok))
                 row_chunks.append(np.arange(n_eq, n_eq + n_lin, dtype=np.int64))
@@ -7225,15 +7225,233 @@ class FluidStateEstimator:
             if self.n_potential > 0:
                 x_cand[: self.n_potential] = np.maximum(x_cand[: self.n_potential], 1.0e-12)
             x_cand = self._apply_state_ties(x_cand)
-            r_before = z_vec - eval_before
-            obj_before = float(np.dot(w_vec, r_before * r_before))
-            r_after = z_vec - self.evaluate(x_cand)
-            obj_after = float(np.dot(w_vec, r_after * r_after))
+            act_w = np.isfinite(w_vec) & (w_vec > 0.0)
+            if not np.any(act_w):
+                return None
+            r_before = z_vec[act_w] - eval_before[act_w]
+            obj_before = float(np.dot(w_vec[act_w], r_before * r_before))
+            eval_after = self.evaluate(x_cand)
+            r_after = z_vec[act_w] - eval_after[act_w]
+            obj_after = float(np.dot(w_vec[act_w], r_after * r_after))
             if np.isfinite(obj_after) and obj_after < 0.90 * obj_before:
                 return x_cand
         except Exception as exc:
             warn_suppressed_exception("FluidStateEstimator.reproject_thermal_balance_for_state", exc)
         return None
+
+    def _decoupled_thermal_irls_bad_scores(
+        self,
+        x: np.ndarray,
+        z_in: np.ndarray,
+        w_in: np.ndarray,
+        protected_mask: np.ndarray,
+    ) -> tuple[Dict[int, float], set[int]]:
+        """在固定当前水力质量流量的纯热力线性子空间内，以强守恒权重执行 Huber-Cauchy 稳健 IRLS，
+        显影因水力解耦定权 (dim_w_cap) 或高权自掩蔽 (h_ii -> 1) 而隐身的温度/比焓粗差，
+        并标出与热力学混温守恒高度一致的精密健康测点以防抢先误杀。
+
+        全程只读、不修改耦合雅可比权重，对水力压力场零扰动；仅在热力守恒残差显著冲突时触发。
+        """
+        if not (self.network.thermal or self.network.steam):
+            return {}, set()
+        base_th = int(self.base_supply_temperature)
+        n_th = int(self.state_count - base_th)
+        if n_th <= 0:
+            return {}, set()
+        plan_cur = self._get_compiled_meas_plan(self.active_measurements)
+        tbal_plan = plan_cur.get("tbal_plan")
+        if tbal_plan is None or int(tbal_plan["rows"].size) == 0:
+            return {}, set()
+        x_arr = np.asarray(x, dtype=np.float64)
+        z_vec = np.asarray(z_in, dtype=np.float64)
+        w_vec = np.asarray(w_in, dtype=np.float64)
+        if x_arr.size != int(self.state_count) or z_vec.size != w_vec.size or z_vec.size == 0:
+            return {}, set()
+        tb_rows = np.asarray(tbal_plan["rows"], dtype=np.int64)
+        valid_tb = (tb_rows >= 0) & (tb_rows < z_vec.size) & (w_vec[np.clip(tb_rows, 0, z_vec.size - 1)] > 0.0)
+        if not np.any(valid_tb):
+            return {}, set()
+        eval_cur = self.evaluate(x_arr)
+        if eval_cur.size != z_vec.size:
+            return {}, set()
+        r_tb_cur = z_vec[tb_rows[valid_tb]] - eval_cur[tb_rows[valid_tb]]
+        is_steam = bool(self.network.steam)
+        gate_tb = 15.0 if is_steam else 1.5
+        if (not np.all(np.isfinite(r_tb_cur))) or float(np.max(np.abs(r_tb_cur))) <= gate_tb:
+            return {}, set()
+        _, flow_cur, _ = self._flow_state_arrays(x_arr, need_derivative=False)
+        if not np.all(np.isfinite(flow_cur)):
+            return {}, set()
+
+        K_tb = int(tb_rows.size)
+        he_k = tbal_plan["he_k"]
+        eps_q = float(tbal_plan.get("eps_q", FluidStateEstimator.TBAL_EPS_Q))
+        eps_gate = float(tbal_plan.get("eps_gate", FluidStateEstimator.TBAL_EPS_GATE))
+        m_reg = float(FluidStateEstimator.TBAL_M_REG)
+        q_in = flow_cur[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
+        t_q_rp = np.clip(q_in / eps_q, 0.0, 1.0)
+        w_up = np.where(
+            q_in <= 0.0,
+            0.0,
+            np.where(q_in >= eps_q, q_in, q_in * (t_q_rp * t_q_rp) * (3.0 - 2.0 * t_q_rp)),
+        )
+        W_up = np.bincount(he_k, weights=w_up, minlength=K_tb)
+        W_node = W_up + eps_gate
+        act_k = valid_tb & (W_up > 1.0e-6)
+        if not np.any(act_k):
+            return {}, set()
+        q_pos = np.maximum(q_in, 0.0)
+        r_m_rp = q_pos / m_reg
+        m_tilde = np.where(q_pos >= m_reg, q_pos, 0.5 * m_reg * (1.0 + r_m_rp * r_m_rp))
+        em1 = np.expm1(-tbal_plan["he_loss"] / m_tilde)
+        alpha_he = 1.0 + em1
+        amb_rhs_k = np.bincount(
+            he_k,
+            weights=np.where(w_up > 0.0, w_up * (-em1) * tbal_plan["he_amb"], 0.0),
+            minlength=K_tb,
+        )
+
+        act_idx = np.flatnonzero(act_k)
+        k_to_local = np.full(K_tb, -1, dtype=np.int64)
+        k_to_local[act_idx] = np.arange(act_idx.size, dtype=np.int64)
+        n_eq_tb = int(act_idx.size)
+        self_c_act = tbal_plan["self_col"][act_idx] - base_th
+        ok_self = (self_c_act >= 0) & (self_c_act < n_th)
+        row_tb_chunks = [np.arange(n_eq_tb, dtype=np.int64)[ok_self]]
+        col_tb_chunks = [self_c_act[ok_self].astype(np.int64)]
+        val_tb_chunks = [(W_up[act_idx] / W_node[act_idx])[ok_self]]
+        he_loc = k_to_local[he_k]
+        he_other_c = tbal_plan["he_other_col"] - base_th
+        he_ok = (he_loc >= 0) & (w_up > 0.0) & (he_other_c >= 0) & (he_other_c < n_th)
+        if np.any(he_ok):
+            row_tb_chunks.append(he_loc[he_ok])
+            col_tb_chunks.append(he_other_c[he_ok].astype(np.int64))
+            val_tb_chunks.append(-(w_up[he_ok] * alpha_he[he_ok]) / W_node[he_k[he_ok]])
+        tb_covered_cols = np.zeros(n_th, dtype=bool)
+        for c_chk in col_tb_chunks:
+            if c_chk.size:
+                tb_covered_cols[c_chk] = True
+
+        lin_rows_all = plan_cur["lin_rows"]
+        if lin_rows_all.size == 0:
+            return {}, set()
+        lin_cols_all = plan_cur["lin_cols"] - base_th
+        lin_ok = (
+            (lin_cols_all >= 0)
+            & (lin_cols_all < n_th)
+            & (lin_rows_all >= 0)
+            & (lin_rows_all < w_vec.size)
+            & (w_vec[np.clip(lin_rows_all, 0, w_vec.size - 1)] > 0.0)
+        )
+        if not np.any(lin_ok):
+            return {}, set()
+        l_rows = lin_rows_all[lin_ok].astype(np.int64)
+        l_cols = lin_cols_all[lin_ok].astype(np.int64)
+        l_scale = np.asarray(plan_cur["lin_scale"][lin_ok], dtype=np.float64)
+        l_off = np.asarray(plan_cur["lin_offset"][lin_ok], dtype=np.float64)
+        l_rhs = z_vec[l_rows] - l_off
+        l_w_orig = np.asarray(w_vec[l_rows], dtype=np.float64)
+        l_prot = np.asarray(protected_mask[l_rows], dtype=bool) if protected_mask.size == w_vec.size else np.zeros(l_rows.size, dtype=bool)
+        n_lin = int(l_rows.size)
+        if int(np.count_nonzero(~l_prot)) < 2:
+            return {}, set()
+
+        # 构造纯热力线性算子：前 n_eq_tb 行为近硬热力学守恒约束，后 n_lin 行为节点温度/比焓实测
+        A_tb = coo_matrix(
+            (np.concatenate(val_tb_chunks), (np.concatenate(row_tb_chunks), np.concatenate(col_tb_chunks))),
+            shape=(n_eq_tb, n_th),
+        ).tocsr()
+        b_tb = z_vec[tb_rows[act_idx]] + amb_rhs_k[act_idx] / W_node[act_idx]
+        A_lin = coo_matrix(
+            (l_scale, (np.arange(n_lin, dtype=np.int64), l_cols)),
+            shape=(n_lin, n_th),
+        ).tocsr()
+
+        # 消除高权单点霸权（如 w=800 坏点压垮周围 w=8 正常点）：IRLS 初始上限封顶至非受保护中位权重的 4 倍
+        non_prot_w = l_w_orig[~l_prot]
+        med_w_lin = float(np.median(non_prot_w)) if non_prot_w.size else 1.0
+        w_lin_base = np.where(l_prot, l_w_orig, np.minimum(l_w_orig, max(4.0 * med_w_lin, 1.0)))
+        w_bal_hard = max(1.0e4, 100.0 * float(np.max(w_lin_base)))
+        G_tb_hard = (A_tb.T @ (w_bal_hard * A_tb)).tocsc()
+        rhs_tb_hard = np.asarray(A_tb.T @ (w_bal_hard * b_tb), dtype=np.float64)
+        reg_eye = diags(np.full(n_th, 1.0e-6, dtype=np.float64), format="csc")
+        u_anchor = np.asarray(x_arr[base_th:], dtype=np.float64)
+
+        sig_min = 10.0 if is_steam else 0.5
+        abs_bad_gate = 80.0 if is_steam else 4.0
+        abs_quiet_gate = 15.0 if is_steam else 0.8
+        state_lo, state_hi = self.state_bounds()
+        th_lo = state_lo[base_th:]
+        th_hi = state_hi[base_th:]
+        # 节点线性实测的物理值（先消除明显超物理界限的 10x/归零粗差对第 0 步初值的拉扯）
+        u_est = u_anchor.copy()
+        w_irls = w_lin_base.copy()
+        try:
+            from scipy.sparse.linalg import spsolve as _spsolve_dec
+
+            # 第 0 步用中位数先验过滤极端离群实测（如 29990 kJ/kg 或 0°C），防初始线性解被单点拉爆
+            finite_np = (~l_prot) & np.isfinite(l_rhs) & (np.abs(l_scale) > 1.0e-12)
+            if int(np.count_nonzero(finite_np)) >= 4:
+                est_raw_vals = l_rhs[finite_np] / l_scale[finite_np]
+                med_val = float(np.median(est_raw_vals))
+                mad_val = float(np.median(np.abs(est_raw_vals - med_val))) * 1.4826
+                span_init = max(abs_bad_gate, 4.0 * mad_val, 0.25 * abs(med_val))
+                r0_med = np.abs(l_rhs / np.where(np.abs(l_scale) > 1.0e-12, l_scale, 1.0) - med_val)
+                w_irls = np.where(
+                    l_prot,
+                    w_lin_base,
+                    w_lin_base / (1.0 + (r0_med / max(span_init, 1.0e-6)) ** 2),
+                )
+
+            for _it_dec in range(6):
+                G_cur = G_tb_hard + (A_lin.T @ (diags(w_irls) @ A_lin)).tocsc() + reg_eye
+                rhs_cur = rhs_tb_hard + np.asarray(A_lin.T @ (w_irls * l_rhs), dtype=np.float64) + 1.0e-6 * u_anchor
+                u_next = np.asarray(_spsolve_dec(G_cur, rhs_cur), dtype=np.float64)
+                if u_next.size != n_th or not np.all(np.isfinite(u_next)):
+                    return {}, set()
+                u_est = np.clip(u_next, th_lo, th_hi)
+                r_lin = l_rhs - np.asarray(A_lin @ u_est, dtype=np.float64)
+                r_np = np.abs(r_lin[~l_prot])
+                sig_rob = max(sig_min, float(np.median(r_np)) * 1.4826) if r_np.size else sig_min
+                c_cauchy = 2.5 * sig_rob
+                w_irls = np.where(
+                    l_prot,
+                    w_lin_base,
+                    w_lin_base / (1.0 + (r_lin / max(c_cauchy, 1.0e-9)) ** 2),
+                )
+        except Exception as exc:
+            warn_suppressed_exception("FluidStateEstimator._decoupled_thermal_irls_bad_scores", exc)
+            return {}, set()
+
+        # 验证稳健解本身是否确实显著闭合了热力守恒方程（若连稳健解都闭合不了，说明水力流量方向本身失真，不强行显影）
+        r_tb_rob = b_tb - np.asarray(A_tb @ u_est, dtype=np.float64)
+        if (not np.all(np.isfinite(r_tb_rob))) or float(np.max(np.abs(r_tb_rob))) > 0.55 * float(np.max(np.abs(r_tb_cur))):
+            return {}, set()
+
+        pred_lin = np.asarray(A_lin @ u_est, dtype=np.float64)
+        r_final = np.abs(l_rhs - pred_lin)
+        r_np_fin = r_final[~l_prot]
+        sig_fin = max(sig_min, float(np.median(r_np_fin)) * 1.4826) if r_np_fin.size else sig_min
+
+        bad_scores: Dict[int, float] = {}
+        quiet_good: set[int] = set()
+        for k_l in range(n_lin):
+            if l_prot[k_l]:
+                continue
+            r_row = int(l_rows[k_l])
+            c_th = int(l_cols[k_l])
+            if not tb_covered_cols[c_th]:
+                continue
+            d_k = float(r_final[k_l])
+            ref_k = max(abs(float(pred_lin[k_l])), sig_min)
+            rel_k = d_k / ref_k
+            if d_k > max(6.0 * sig_fin, abs_bad_gate) and rel_k >= 0.08:
+                # 纯热力守恒显著度：兼顾无量纲稳健 Z 分数与标称加权残差，确保高杠杆 100x / 0°C / 10x 粗差稳居候选前列
+                score_k = max(d_k / max(sig_fin, 1.0e-9), math.sqrt(max(float(l_w_orig[k_l]), 1.0e-12)) * d_k)
+                bad_scores[r_row] = float(score_k)
+            elif d_k <= min(1.5 * sig_fin, abs_quiet_gate) and rel_k < 0.015:
+                quiet_good.add(r_row)
+        return bad_scores, quiet_good
 
     def estimate(
         self,
@@ -9999,6 +10217,27 @@ class FluidStateEstimator:
                 0.0,
             )
 
+        # 固定流量解耦纯热力稳健 IRLS 粗差显影：在不修改耦合雅可比 dim_w_cap 的前提下，
+        # 穿透高权自掩蔽与跨场杠杆隐身，显影违背热力学混温/混焓守恒的温度/比焓粗差，并保护与守恒场高度一致的精密好测点
+        thermal_quiet_good: set[int] = set()
+        if (self.network.thermal or self.network.steam) and result.x is not None:
+            z_vals_dec_th = (
+                np.asarray(table.value, dtype=np.float64)
+                if (table is not None and int(table.value.size) == n_meas)
+                else (result.z_est + result.residual if (result.z_est is not None and result.residual is not None) else None)
+            )
+            if z_vals_dec_th is not None and z_vals_dec_th.size == n_meas:
+                th_bad_scores, th_quiet = self._decoupled_thermal_irls_bad_scores(
+                    result.x, z_vals_dec_th, weights, is_protected
+                )
+                if th_bad_scores:
+                    for r_th_b, sc_th_b in th_bad_scores.items():
+                        if 0 <= r_th_b < n_meas and weights[r_th_b] > 0.0 and not is_protected[r_th_b]:
+                            critical_mask[r_th_b] = False
+                            if sc_th_b > float(normalized[r_th_b]):
+                                normalized[r_th_b] = float(sc_th_b)
+                    thermal_quiet_good = th_quiet
+
         self._last_fluid_critical_mask = (obj_id_key(result), np.asarray(critical_mask, dtype=bool).copy())
         n_eff = int(np.count_nonzero((weights > 0.0) & (~is_protected) & (~critical_mask)))
         # 按流体物理量纲（压力/流量/供水温度/比焓/热功率/回水温度）构造分组标识：
@@ -10106,6 +10345,11 @@ class FluidStateEstimator:
         self._last_fluid_per_row_thr = per_row_thr
         self._last_fluid_leverage = (obj_id_key(result), leverage) if leverage is not None else None
         self._last_fluid_group_ids = fluid_group_ids
+        if thermal_quiet_good:
+            # 当前存在已由热力学守恒显影的真粗差时，暂缓对与纯热力稳健守恒场完美吻合的精密正常测点下手（防高权好测点先被误杀）
+            for r_qg in thermal_quiet_good:
+                if 0 <= r_qg < n_meas:
+                    normalized[r_qg] = 0.0
         hit_pos = (
             np.flatnonzero(normalized > per_row_thr)
             if per_row_thr is not None
@@ -10575,6 +10819,7 @@ class FluidStateEstimator:
             row_to_item: Dict[int, BadDataItem] = {}
             structural_crit_rows_set: set = set()
             reanchored_crit_rows_set: set = set()
+            tried_reanchor_crit_rows_set: set = set()
             consecutive_rejected_rounds = 0
             unlocked_full_solve = False
             fluid_round_idx = 0
@@ -10608,7 +10853,7 @@ class FluidStateEstimator:
                     threshold_value,
                     row_thresholds=getattr(self, "_last_fluid_per_row_thr", None),
                     protected_mask=is_protected,
-                    already_reanchored=reanchored_crit_rows_set,
+                    already_reanchored=(reanchored_crit_rows_set | tried_reanchor_crit_rows_set),
                 )
                 if not re_pairs:
                     return False
@@ -10686,7 +10931,7 @@ class FluidStateEstimator:
                     or re_obj_rejected
                 ):
                     for rc_i, _ in re_pairs:
-                        reanchored_crit_rows_set.add(rc_i)
+                        tried_reanchor_crit_rows_set.add(rc_i)
                     self.restore_runtime_state(snap_re_f)
                     return False
                 if self.n_potential > 0:
@@ -10697,11 +10942,12 @@ class FluidStateEstimator:
                     med_new_r = float(np.median(p_new_r))
                     if med_prev_r > 1e-3 and (med_new_r < 0.08 * med_prev_r or float(np.percentile(p_new_r, 90)) > 20.0 * max(float(np.percentile(p_prev_r, 90)), med_prev_r, 1.0)):
                         for rc_i, _ in re_pairs:
-                            reanchored_crit_rows_set.add(rc_i)
+                            tried_reanchor_crit_rows_set.add(rc_i)
                         self.restore_runtime_state(snap_re_f)
                         return False
                 for rc_i, _ in re_pairs:
                     reanchored_crit_rows_set.add(rc_i)
+                    tried_reanchor_crit_rows_set.add(rc_i)
                 cur_weight = w_re
                 res = re_res
                 if res.converged or bool(getattr(res, "_iter_capped", False)):

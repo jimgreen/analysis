@@ -108,11 +108,48 @@ def _try_float(value) -> float | None:
     return out if math.isfinite(out) else None
 
 
+_CONSTRAINT_TABLE_ALIASES: dict[str, str] = {
+    "ACGenerator": "ACUnit",
+    "DCGenerator": "DCUnit",
+    "ACBreak": "ACBreaker",
+    "DCBreak": "DCBreaker",
+    "DCDCConverter": "DCDCConver",
+    "DCACConverter": "DCACConver",
+    "ACACConverter": "ACACConver",
+}
+
+
+def _normalize_constraint_table_name(table_name: str) -> str:
+    return _CONSTRAINT_TABLE_ALIASES.get(table_name, table_name)
+
+
+def _normalize_constraints_map(
+    constraints: dict[str, dict[int, dict[str, float]]],
+) -> dict[str, dict[int, dict[str, float]]]:
+    if not constraints:
+        return constraints
+    if not any(k in _CONSTRAINT_TABLE_ALIASES for k in constraints):
+        return constraints
+    merged: dict[str, dict[int, dict[str, float]]] = {}
+    for raw_k, rows_map in constraints.items():
+        canon_k = _normalize_constraint_table_name(str(raw_k))
+        dst = merged.setdefault(canon_k, {})
+        for dev_idx, lim in rows_map.items():
+            if dev_idx in dst:
+                merged_lim = dict(dst[dev_idx])
+                merged_lim.update(lim)
+                dst[dev_idx] = merged_lim
+            else:
+                dst[dev_idx] = dict(lim)
+    return merged
+
+
 def read_constraints(limit_file: str | Path) -> dict[str, dict[int, dict[str, float]]]:
     book = EBook(limit_file)
     constraints: dict[str, dict[int, dict[str, float]]] = {}
     for raw_table_name, block in book.data.items():
-        table_name = str(raw_table_name).split()[0] if str(raw_table_name).strip() else str(raw_table_name)
+        base_name = str(raw_table_name).split()[0] if str(raw_table_name).strip() else str(raw_table_name)
+        table_name = _normalize_constraint_table_name(base_name)
         table = constraints.setdefault(table_name, {})
         for row in block.data:
             if "idx" not in row:
@@ -300,6 +337,7 @@ def collect_limit_risks(result, constraints, source: str) -> list[CARisk]:
     risks: list[CARisk] = []
     if not constraints:
         return risks
+    constraints = _normalize_constraints_map(constraints)
     network = result.network
     # 轻量化网络对象未填充 network.*.node_dict，统一从潮流结果节点列表构建查表映射
     ac_nodes_map = {
@@ -577,16 +615,16 @@ def _max_propagate_nan(*vals: float) -> float:
 
 
 def _is_switch_closed_row(table: str, header: list[str], row: list) -> bool:
-    """校验开关/断路器行是否处于合闸态（常开开关不纳入 N-1 预想故障扫描）。"""
+    """校验开关/断路器行是否处于合闸态（常开开关不纳入 N-1 预想故障扫描，跳过 '-'/'--'/'None' 占位符）。"""
     if table not in {"ACSwitch", "ACBreak", "DCSwitch", "DCBreak"}:
         return True
     for col in ("closed_status_set", "status_set", "closed_status", "status"):
         if col in header:
             c_idx = header.index(col)
             if c_idx < len(row):
-                raw_s = str(row[c_idx]).strip()
-                if raw_s != "":
-                    return int(_as_float(raw_s, 1)) != 0
+                val = _try_float(row[c_idx])
+                if val is not None:
+                    return int(val) != 0
     return True
 
 
@@ -607,9 +645,11 @@ def _contingency_rows(model_file: str | Path) -> Iterable[tuple[str, str, int, s
                     if is_sw:
                         closed_ok = True
                         for col in ("closed_status_set", "status_set", "closed_status", "status"):
-                            if col in row and str(row[col]).strip() != "":
-                                closed_ok = int(_as_float(row[col], 1)) != 0
-                                break
+                            if col in row:
+                                val = _try_float(row[col])
+                                if val is not None:
+                                    closed_ok = int(val) != 0
+                                    break
                         if not closed_ok:
                             continue
                     idx = _as_idx(row.get("idx"))
@@ -736,6 +776,7 @@ def append_calc_info(
     n1_scan_count: int,
     n1_risk_count: int,
     risk_level: str,
+    allow_backup: bool = True,
 ) -> None:
     info_path = Path(info_file)
     info_path.parent.mkdir(parents=True, exist_ok=True)
@@ -756,11 +797,15 @@ def append_calc_info(
         except Exception as exc:
             import warnings as _warnings
             bak_path = info_path.with_suffix(info_path.suffix + ".bak")
-            try:
-                bak_path.write_bytes(info_path.read_bytes())
-            except Exception:
-                pass
-            _warnings.warn(f"读取历史 ca_calc_info 失败，已备份至 {bak_path}: {exc}", RuntimeWarning, stacklevel=2)
+            bak_note = ""
+            # 禁止跟随符号链接覆盖写入白名单外文件，并支持受控入口禁用 .bak 旁路写入
+            if allow_backup and not bak_path.is_symlink():
+                try:
+                    bak_path.write_bytes(info_path.read_bytes())
+                    bak_note = f"，已备份至 {bak_path}"
+                except Exception:
+                    pass
+            _warnings.warn(f"读取历史 ca_calc_info 失败{bak_note}: {exc}", RuntimeWarning, stacklevel=2)
             rows = []
     rows.append(
         {
@@ -783,6 +828,7 @@ def run_hybrid_ca(
     calc_info_file: str | Path = DEFAULT_CALC_INFO_FILE,
     *,
     scan_n1: bool = True,
+    allow_info_backup: bool = True,
 ) -> tuple[list[CARisk], list[CARisk]]:
     start_clock = time.perf_counter()
     calc_start_time = datetime.now().isoformat(timespec="seconds")
@@ -819,6 +865,7 @@ def run_hybrid_ca(
             n1_scan_count=n1_scan_count,
             n1_risk_count=len(n1_risks),
             risk_level=_risk_level(n0_risks, n1_risks),
+            allow_backup=allow_info_backup,
         )
         return n0_risks, n1_risks
 
@@ -972,6 +1019,7 @@ def run_hybrid_ca(
         n1_scan_count=n1_scan_count,
         n1_risk_count=len(n1_risks),
         risk_level=_risk_level(n0_risks, n1_risks),
+        allow_backup=allow_info_backup,
     )
     return n0_risks, n1_risks
 

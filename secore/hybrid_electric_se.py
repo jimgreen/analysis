@@ -3066,7 +3066,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 )
         return names
 
-    def _add_pseudo_power_measurements(self) -> None:
+    def _add_pseudo_power_measurements(self) -> int:
         """Delegate AC/DC pseudo rows, then add missing converter-device pseudo rows."""
         if self._ac_sub_estimator is not None:
             add_balance = getattr(self._ac_sub_estimator, "_add_power_balance_constraint_measurements", None)
@@ -3119,8 +3119,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             self._adopt_sub_measurement_update(captured_attrs)
             if callable(add_dc_balance):
                 self._disable_coupled_dc_power_balance_rows()
-        self._add_hybrid_pseudo_measurements()
+        conv_ps_cnt = int(self._add_hybrid_pseudo_measurements() or 0)
         self._add_dcac_loss_balance_constraints()
+        return conv_ps_cnt
 
     def _disable_coupled_ac_power_balance_rows(self) -> None:
         coupled_pos = self._converter_coupled_ac_device_positions()
@@ -3281,10 +3282,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
         self._invalidate_measurement_activity_summary(preserve_real_voltage_cache=True)
 
-    def _add_hybrid_pseudo_measurements(self) -> None:
+    def _add_hybrid_pseudo_measurements(self) -> int:
         n_conv = len(self.dcac_converters)
         if n_conv == 0:
-            return
+            self.converter_pseudo_measurement_count = 0
+            return 0
         measured_devices = self._active_hybrid_converter_measurement_devices()
         converter_keys = self._hybrid_converter_device_key_array()
         if converter_keys.size == n_conv and measured_devices:
@@ -3377,7 +3379,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
 
         count = len(dp_list)
         if count == 0:
-            return
+            self.converter_pseudo_measurement_count = 0
+            return 0
         next_idx = self._max_measurement_idx_fast(self.measurements) + 1
         mt_arr = np.asarray(mt_list, dtype=np.int16)
         dp_arr = np.asarray(dp_list, dtype=np.int64)
@@ -3436,6 +3439,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             normalized=getattr(self.measurements, "normalized", False),
         )
         self._invalidate_measurement_activity_summary(preserve_real_voltage_cache=True)
+        self.converter_pseudo_measurement_count = int(count)
+        return int(count)
 
     def _hybrid_converter_device_key_array(self) -> np.ndarray:
         cached = getattr(self, "_hybrid_converter_device_key_array_cache", None)
@@ -10568,6 +10573,61 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             z_values=z_vals_hyb,
         )
         self._last_unmasked_pseudo_rows = set(int(r) for r in unmasked_pp.tolist())
+        # 固定流量解耦纯热力稳健 IRLS 粗差显影（覆盖纯热网、纯蒸汽网及多能耦合网热/汽子网）：
+        # 不修改耦合雅可比 dim_w_cap，仅在纯热力线性子空间以强守恒权重穿透高权自掩蔽与跨场杠杆隐身
+        me_thermal_quiet_good: set[int] = set()
+        me_thermal_bad_lps: set[int] = set()
+        if is_multi_energy_result and result.x is not None and bool(getattr(self, "fluid_estimators", None)):
+            me_rows_dec = getattr(result, "multi_energy_rows", None)
+            if me_rows_dec is not None:
+                me_rows_arr = np.asarray(me_rows_dec, dtype=np.int64)
+            else:
+                me_rows_arr = np.arange(normalized.size, dtype=np.int64)
+            g_to_loc_dec = {int(gr): int(lp) for lp, gr in enumerate(me_rows_arr.tolist())}
+            for fk_dec, fest_dec in self.fluid_estimators.items():
+                if not (bool(getattr(fest_dec.network, "thermal", False)) or bool(getattr(fest_dec.network, "steam", False))):
+                    continue
+                f_sl_dec = self.fluid_state_slices.get(fk_dec)
+                f_ms_dec = self.fluid_measurement_slices.get(fk_dec)
+                if f_sl_dec is None or f_ms_dec is None:
+                    continue
+                f_start_d, f_stop_d = int(f_ms_dec.start), int(f_ms_dec.stop)
+                f_cnt_d = f_stop_d - f_start_d
+                if f_cnt_d <= 0 or int(f_sl_dec.stop) > int(result.x.size):
+                    continue
+                f_tbl_d = getattr(getattr(fest_dec, "active_measurements", None), "table", None)
+                if f_tbl_d is None or int(f_tbl_d.value.size) != f_cnt_d:
+                    continue
+                w_f_cur = np.zeros(f_cnt_d, dtype=np.float64)
+                z_f_cur = np.asarray(f_tbl_d.value, dtype=np.float64).copy()
+                prot_f_cur = np.ones(f_cnt_d, dtype=bool)
+                for r_loc_f in range(f_cnt_d):
+                    lp_me = g_to_loc_dec.get(f_start_d + r_loc_f)
+                    if lp_me is not None and 0 <= lp_me < normalized.size:
+                        w_f_cur[r_loc_f] = float(weights[lp_me])
+                        if z_vals_hyb is not None and lp_me < z_vals_hyb.size:
+                            z_f_cur[r_loc_f] = float(z_vals_hyb[lp_me])
+                        prot_f_cur[r_loc_f] = bool(is_pseudo[lp_me]) if is_pseudo is not None else False
+                th_bad_sc, th_quiet_loc = fest_dec._decoupled_thermal_irls_bad_scores(
+                    np.asarray(result.x[f_sl_dec], dtype=np.float64),
+                    z_f_cur,
+                    w_f_cur,
+                    prot_f_cur,
+                )
+                if th_bad_sc:
+                    for r_f_b, sc_f_b in th_bad_sc.items():
+                        lp_b = g_to_loc_dec.get(f_start_d + int(r_f_b))
+                        if lp_b is not None and 0 <= lp_b < normalized.size and weights[lp_b] > 0.0:
+                            if is_pseudo is None or not bool(is_pseudo[lp_b]):
+                                critical_mask[lp_b] = False
+                                me_thermal_bad_lps.add(lp_b)
+                                if sc_f_b > float(normalized[lp_b]):
+                                    normalized[lp_b] = float(sc_f_b)
+                    for r_f_q in th_quiet_loc:
+                        lp_q = g_to_loc_dec.get(f_start_d + int(r_f_q))
+                        if lp_q is not None and 0 <= lp_q < normalized.size:
+                            me_thermal_quiet_good.add(lp_q)
+        self._last_decoupled_thermal_bad_rows = (obj_id_key(result), me_thermal_bad_lps)
         self._last_me_critical_mask = (obj_id_key(result), np.asarray(critical_mask, dtype=bool).copy())
         n_eff_nc = (
             int(np.count_nonzero((~is_pseudo) & (weights > 0.0) & (~critical_mask)))
@@ -10700,6 +10760,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
         self._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), per_row_thr)
         self._last_adaptive_bad_groups = (obj_id_key(result), me_group_ids)
+        if me_thermal_quiet_good:
+            for _lp_qg in me_thermal_quiet_good:
+                if 0 <= _lp_qg < normalized.size:
+                    normalized[_lp_qg] = 0.0
         bad_items: List[BadDataItem] = []
         hit_indices = (
             np.where(normalized > per_row_thr)[0]
@@ -11354,7 +11418,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             or (q75_hw > 1.6 * max(q75_hf, 1.5) and q75_hw > 6.0)
                         ):
                             x0 = x_flat_hyb0
-        initial_obs = self.observability_result if self.observability_result is not None else None
+        initial_obs = (
+            self.observability_result
+            if (
+                self.observability_result is not None
+                and int(getattr(self.observability_result, "measurement_count", -1)) == n_base
+            )
+            else None
+        )
         init_profile = SEScaleProfile.for_problem(self.n_state, n_base, multi_solve=(max_remove > 0))
         coarse_thr = float(threshold) if (init_profile.bdr_coarse_screen_enabled and max_remove > 0) else None
         init_aat_solver = (
@@ -11755,6 +11826,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         unconverged_total_rounds = 0
         iter_capped_stall_rounds = 0
         consec_iter_capped_batch = 0
+        unconv_exact_probe_used = 0
+        unconv_exact_probe_failed = False
         rescue_rounds = 0
         min_unconv_obj_drop = max(4.0, 0.5 * float(threshold) * float(threshold))
 
@@ -12167,6 +12240,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             saved_mv_b = masked_values.copy() if masked_values is not None else None
             saved_wb_b = bool(weight_boosted)
             saved_nsf_b = bool(need_slice_finalize)
+            saved_demoted_h = set(demoted_pseudo_rows_h)
             boosted = False
             for c in ext_cols:
                 col_boosted = False
@@ -12252,6 +12326,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 masked_values = saved_mv_b
                 weight_boosted = saved_wb_b
                 need_slice_finalize = saved_nsf_b
+                demoted_pseudo_rows_h.clear()
+                demoted_pseudo_rows_h.update(saved_demoted_h)
                 restore_electric_bdr_runtime(
                     self,
                     _hbst_snap,
@@ -12460,8 +12536,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     rescue_rounds += 1
                     continue
                 break
-            if (not result.converged) and (iter_capped_stall_rounds >= 4 or consec_iter_capped_batch >= 10):
-                # 连续多轮被截断且目标无实质进展，或累计 10 轮未收敛截断/粗早停，立即退出盲删交由终局精确/稳健求解镇定
+            if (not result.converged) and (
+                iter_capped_stall_rounds >= 4
+                or consec_iter_capped_batch >= 10
+                or (
+                    unconv_exact_probe_used >= 1
+                    and consec_iter_capped_batch >= 4
+                    and (iter_capped_stall_rounds >= 2 or unconv_exact_probe_failed)
+                )
+            ):
+                # 连续多轮被截断且目标无实质进展、累计 10 轮未收敛，或中程精算探针已证失败仍持续未收敛达 4 轮，立即转终局稳健求解
                 break
             if (
                 (not result.converged)
@@ -12777,6 +12861,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 return out_scr["early_done"]
             accepted_removal = False
             early_clean_done = False
+            started_with_full_norm = bool(full_normalized_valid)
             hyb_dec_factor = (
                 cur_factor
                 if cur_factor is not None
@@ -13073,9 +13158,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 mid_hyb_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_mid_batch_iter_cap, int(self.max_iter))
                             else:
                                 mid_hyb_iter_cap = rm_profile.resolve_iter_cap(rm_profile.bdr_init_iter_cap, int(self.max_iter))
-                            if consec_iter_capped_batch >= 3:
-                                mid_hyb_iter_cap = None
+                            _used_hyb_probe = False
+                            if consec_iter_capped_batch >= 3 and unconv_exact_probe_used == 0 and half_attempt == 0:
+                                # 连续 3 轮未收敛截断后仅在首次试探执行 1 次中程精算探针（上限 64 步），避免二分回退与后续轮次反复 200 步空转
+                                mid_hyb_iter_cap = min(int(self.max_iter), 64) if int(self.max_iter) > 64 else None
                                 batch_coarse_thr = None
+                                unconv_exact_probe_used += 1
+                                _used_hyb_probe = True
                             _hyb_batch_snap = snapshot_electric_bdr_runtime(self)
                             trial_result = self.estimate(
                                 measurements=base_measurements,
@@ -13126,6 +13215,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             )
                             batch_sing = _removal_causes_singularity(trial_result, result)
                             if batch_sing or trial_conv_rejected:
+                                if _used_hyb_probe and not trial_result.converged:
+                                    unconv_exact_probe_failed = True
                                 for rp in batch_rows:
                                     masked_weights[rp] = prev_weights[rp]
                                     active_mask[rp] = True
@@ -13179,6 +13270,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 unconverged_total_rounds = 0
                                 iter_capped_stall_rounds = 0
                                 consec_iter_capped_batch = 0
+                                unconv_exact_probe_used = 0
+                                unconv_exact_probe_failed = False
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             elif trial_coarse_stopped or trial_iter_capped:
@@ -13197,6 +13290,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             else:
+                                consec_iter_capped_batch += 1
                                 unconverged_total_rounds += 1
                                 unconverged_stall_rounds = (
                                     0
@@ -13318,9 +13412,20 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     )
                 else:
                     wb_rows, wb_prev_w, wb_prev_H, wb_defer, wb_used_anc = None, None, None, False, False
-                single_hyb_iter_cap = rm_profile.resolve_iter_cap(
-                    rm_profile.bdr_mid_single_iter_cap,
-                    int(self.max_iter),
+                use_single_hyb_probe = (
+                    consec_iter_capped_batch >= 3
+                    and unconv_exact_probe_used == 0
+                    and single_rejects == 0
+                )
+                if use_single_hyb_probe:
+                    unconv_exact_probe_used += 1
+                single_hyb_iter_cap = (
+                    (min(int(self.max_iter), 64) if int(self.max_iter) > 64 else None)
+                    if use_single_hyb_probe
+                    else rm_profile.resolve_iter_cap(
+                        rm_profile.bdr_mid_single_iter_cap,
+                        int(self.max_iter),
+                    )
                 )
                 _hyb_single_snap = snapshot_electric_bdr_runtime(self)
                 trial_result = self.estimate(
@@ -13345,10 +13450,15 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 trial_iter_capped = bool(getattr(trial_result, "_iter_capped", False))
                 prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                 cur_obj = float(trial_result.objective) if np.isfinite(trial_result.objective) else float("inf")
+                if np.isfinite(prev_obj) and result.residual is not None and int(result.residual.size) == n_base:
+                    _rm_s_hyb = 0.5 * float(prev_weights[remove_pos]) * (float(result.residual[remove_pos]) ** 2)
+                    prev_kept_s_hyb = max(0.0, prev_obj - _rm_s_hyb) if np.isfinite(_rm_s_hyb) else prev_obj
+                else:
+                    prev_kept_s_hyb = prev_obj
                 single_capped_ok = (
                     trial_iter_capped
                     and np.isfinite(cur_obj)
-                    and (cur_obj <= prev_obj * 1.01 + 1e-6)
+                    and (cur_obj <= prev_kept_s_hyb * 1.01 + 1e-6)
                     and float(getattr(trial_result, "max_correction", float("inf"))) <= 5e-2
                 )
                 single_conv_rejected = (
@@ -13361,6 +13471,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 )
                 single_sing = _removal_causes_singularity(trial_result, result)
                 if single_sing or single_conv_rejected:
+                    if use_single_hyb_probe and not trial_result.converged:
+                        unconv_exact_probe_failed = True
                     # 事务回滚临界量测、历史权重与运行时因子缓存，严防残留失败试算因子
                     masked_weights[remove_pos] = prev_weights[remove_pos]
                     active_mask[remove_pos] = True
@@ -13398,6 +13510,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     unconverged_total_rounds = 0
                     iter_capped_stall_rounds = 0
                     consec_iter_capped_batch = 0
+                    unconv_exact_probe_used = 0
+                    unconv_exact_probe_failed = False
                     if _can_warm_start_from(trial_result):
                         x0 = trial_result.x.copy()
                 elif trial_coarse_stopped or trial_iter_capped:
@@ -13408,7 +13522,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if trial_coarse_stopped:
                         iter_capped_stall_rounds = 0
                     else:
-                        if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                        if np.isfinite(cur_obj) and np.isfinite(prev_kept_s_hyb) and cur_obj < 0.985 * prev_kept_s_hyb:
                             iter_capped_stall_rounds = 0
                         else:
                             iter_capped_stall_rounds += 1
@@ -13478,7 +13592,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if early_clean_done:
                 break
             if not accepted_removal:
-                if not full_normalized_valid:
+                if (not started_with_full_norm) and (not full_normalized_valid):
                     bad_items = []
                     continue
                 if rescue_rounds < 6 and _try_hybrid_boundary_node_rescue():
@@ -13490,7 +13604,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     continue
                 break
 
-        if not (bdr_defer_unconv_enabled() and defer_exact_failed):
+        if not (bdr_defer_unconv_enabled() and defer_exact_failed) and not unconv_exact_probe_failed:
             _ensure_exact_result(iter_cap=None, allow_handoff=True)
         _hyb_sec_tried_final = False
         if not result.converged:
@@ -13662,6 +13776,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     self._last_estimate_cholmod_factor = None
                     self._last_estimate_linear_factor = None
                     self._last_factor_snapshot = None
+                    self._last_leverage_cache = None
+                    self._last_adaptive_bad_threshold = None
                 else:
                     cur_factor = _extract_hyb_factor(result)
                 need_slice_finalize = True

@@ -868,14 +868,17 @@ def build_upper_csr_from_aat(
             G_csr.sort_indices()
 
     if G_csr is not None and cached_pattern is not None and cached_pattern.get("shape") == G_csr.shape:
+        nnz_g_fast = int(G_csr.indptr[-1]) if G_csr.indptr.size else 0
+        g_idx_fast = G_csr.indices[:nnz_g_fast]
+        g_dat_fast = G_csr.data[:nnz_g_fast]
         add_diag_beta = bool(beta > 0.0 and not g_has_beta and cached_pattern["ia"].size > 1)
         # 快速路径 1：稀疏拓扑完全一致（同轮 WLS 迭代），零拷贝抽取上三角数值
         if (
-            cached_pattern.get("nnz") == int(G_csr.nnz)
+            cached_pattern.get("nnz") == nnz_g_fast
             and np.array_equal(cached_pattern["g_indptr"], G_csr.indptr)
-            and np.array_equal(cached_pattern["g_indices"], G_csr.indices)
+            and np.array_equal(cached_pattern["g_indices"], g_idx_fast)
         ):
-            a = np.ascontiguousarray(G_csr.data[cached_pattern["upper_mask"]], dtype=np.float64)
+            a = np.ascontiguousarray(g_dat_fast[cached_pattern["upper_mask"]], dtype=np.float64)
             if add_diag_beta:
                 a[cached_pattern["ia"][:-1]] += beta
             return cached_pattern["ia"], cached_pattern["ja"], a, cached_pattern
@@ -884,12 +887,12 @@ def build_upper_csr_from_aat(
         last_sub = cached_pattern.get("last_sub")
         if (
             last_sub is not None
-            and last_sub["nnz"] == int(G_csr.nnz)
+            and last_sub["nnz"] == nnz_g_fast
             and np.array_equal(last_sub["g_indptr"], G_csr.indptr)
-            and np.array_equal(last_sub["g_indices"], G_csr.indices)
+            and np.array_equal(last_sub["g_indices"], g_idx_fast)
         ):
             a_sup = np.zeros(cached_pattern["sup_keys"].size, dtype=np.float64)
-            a_sup[last_sub["pos"]] = G_csr.data[last_sub["u_mask"]]
+            a_sup[last_sub["pos"]] = g_dat_fast[last_sub["u_mask"]]
             if add_diag_beta:
                 a_sup[cached_pattern["ia"][:-1]] += beta
             return cached_pattern["ia"], cached_pattern["ja"], a_sup, cached_pattern
@@ -997,11 +1000,12 @@ def build_upper_csr_from_aat(
             a_val[pos] = g_data_v[u_mask]
         if beta > 0.0 and not g_has_beta and has_full_diag and ia.size > 1:
             a_val[ia[:-1]] += beta
+    nnz_gsym = int(G_sym.indptr[-1]) if G_sym.indptr.size else 0
     new_pattern = {
         "shape": G_sym.shape,
-        "nnz": int(G_sym.nnz),
+        "nnz": nnz_gsym,
         "g_indptr": G_sym.indptr.copy(),
-        "g_indices": G_sym.indices.copy(),
+        "g_indices": G_sym.indices[:nnz_gsym].copy(),
         "upper_mask": upper_mask,
         "sup_keys": sup_keys,
         "ia": ia,

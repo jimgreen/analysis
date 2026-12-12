@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Sequence, Tuple
+import warnings
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -182,12 +183,12 @@ def build_lf_control_bus_groups(
     Multiple devices already on one topology bus need no additional contraction.
     """
 
-    bus_ids = np.asarray(topology.bus_ids, dtype=np.int32)
+    bus_ids = np.asarray(topology.bus_ids, dtype=np.int64)
     n_bus = int(bus_ids.size)
     if n_bus == 0:
         return LFControlBusGroups(
             bus_to_group_pos=np.asarray([], dtype=np.int32),
-            group_ids=np.asarray([], dtype=np.int32),
+            group_ids=np.asarray([], dtype=np.int64),
             group_bus_offsets=np.asarray([0], dtype=np.int32),
             group_bus_indices=np.asarray([], dtype=np.int32),
         )
@@ -248,7 +249,7 @@ def build_lf_control_bus_groups(
     raw_group = np.asarray(raw_group, dtype=np.int32)
     raw_count = int(_keys.size)
 
-    first_bus_id = np.full(raw_count, np.iinfo(np.int32).max, dtype=np.int32)
+    first_bus_id = np.full(raw_count, np.iinfo(np.int64).max, dtype=np.int64)
     np.minimum.at(first_bus_id, raw_group, bus_ids)
     group_order = np.argsort(first_bus_id, kind="stable").astype(np.int32, copy=False)
     raw_to_group = np.empty(raw_count, dtype=np.int32)
@@ -263,7 +264,7 @@ def build_lf_control_bus_groups(
     group_ids = first_bus_id[group_order]
     return LFControlBusGroups(
         bus_to_group_pos=bus_to_group.astype(np.int32, copy=False),
-        group_ids=group_ids.astype(np.int32, copy=False),
+        group_ids=group_ids.astype(np.int64, copy=False),
         group_bus_offsets=group_bus_offsets,
         group_bus_indices=group_bus_indices,
     )
@@ -622,6 +623,22 @@ def _component_position_groups(
     return groups
 
 
+def _validate_unique_running_node_ids(node_ids: np.ndarray, node_run_mask: np.ndarray) -> None:
+    """校验在运节点外部 ID 唯一性，发现重复 idx 时显式告警避免静默拓扑错连。"""
+    running_ids = np.asarray(node_ids, dtype=np.int64)[np.asarray(node_run_mask, dtype=bool)]
+    if running_ids.size <= 1:
+        return
+    uniq_ids, counts = np.unique(running_ids, return_counts=True)
+    dup = uniq_ids[counts > 1]
+    if dup.size > 0:
+        sample = ", ".join(str(int(v)) for v in dup[:8])
+        warnings.warn(
+            f"Duplicate running node idx detected in topology: [{sample}]",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
 def _component_position_group_arrays(
     node_ids: np.ndarray,
     node_run_mask: np.ndarray,
@@ -633,7 +650,7 @@ def _component_position_group_arrays(
     running_positions = np.flatnonzero(node_run_mask).astype(np.int32, copy=False)
     if running_positions.size == 0:
         return (
-            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int64),
             np.asarray([0], dtype=np.int32),
             _EMPTY_INT,
             item_to_group_pos,
@@ -661,7 +678,7 @@ def _component_position_group_arrays(
     if not left_chunks:
         order = np.argsort(node_ids[running_positions], kind="stable")
         indices = running_positions[order].astype(np.int32, copy=False)
-        group_ids = node_ids[indices].astype(np.int32, copy=False)
+        group_ids = node_ids[indices].astype(np.int64, copy=False)
         offsets = np.arange(indices.size + 1, dtype=np.int32)
         item_to_group_pos[indices] = np.arange(indices.size, dtype=np.int32)
         return group_ids, offsets, indices, item_to_group_pos
@@ -684,7 +701,7 @@ def _component_position_group_arrays(
     )
     counts = np.diff(boundaries).astype(np.int32, copy=False)
     first_positions = sorted_positions[boundaries[:-1]]
-    group_ids_unsorted = node_ids[first_positions].astype(np.int32, copy=False)
+    group_ids_unsorted = node_ids[first_positions].astype(np.int64, copy=False)
     group_order = np.argsort(group_ids_unsorted, kind="stable")
 
     old_group_for_sorted = np.repeat(np.arange(counts.size, dtype=np.int32), counts)
@@ -708,8 +725,9 @@ def _build_base_topology_arrays(
     island_edge_specs: Sequence[Tuple],
     node_lookup=None,
 ) -> GridTopologyArrays:
-    node_ids = np.asarray(node_ids, dtype=np.int32)
+    node_ids = np.asarray(node_ids, dtype=np.int64)
     node_run_mask = np.asarray(node_run_mask, dtype=bool)
+    _validate_unique_running_node_ids(node_ids, node_run_mask)
     n_nodes = int(node_ids.size)
     if node_lookup is None:
         node_lookup = _make_node_pos_lookup(node_ids)
@@ -1307,8 +1325,9 @@ def build_ac_topology_input_ppc(ppc: Dict) -> GridTopologyInput:
     switch = np.asarray(ppc["switch"], dtype=np.float64)
     breaker = np.asarray(ppc.get("break", _empty(len(BREAK_COLS))), dtype=np.float64)
     acac = np.asarray(ppc.get("acac", _empty(len(ACAC_COLS))), dtype=np.float64)
-    node_ids = bus[:, BUS_COLS["idx"]].astype(np.int32, copy=False)
+    node_ids = bus[:, BUS_COLS["idx"]].astype(np.int64, copy=False)
     node_run_mask = bus[:, BUS_COLS["run_stat"]].astype(np.int64, copy=False) == 1
+    _validate_unique_running_node_ids(node_ids, node_run_mask)
     node_lookup = _make_node_pos_lookup(node_ids)
     three_winding_ij, three_winding_ik = _three_terminal_topology_inputs(
         three_winding_transformer,
@@ -1870,8 +1889,9 @@ def build_dc_topology_input_ppc(ppc: Dict) -> GridTopologyInput:
     switch = np.asarray(ppc["switch"], dtype=np.float64)
     breaker = np.asarray(ppc.get("break", _empty(len(BREAK_COLS))), dtype=np.float64)
     dcdc = np.asarray(ppc["dcdc"], dtype=np.float64)
-    node_ids = bus[:, BUS_COLS["idx"]].astype(np.int32, copy=False)
+    node_ids = bus[:, BUS_COLS["idx"]].astype(np.int64, copy=False)
     node_run_mask = bus[:, BUS_COLS["run_stat"]].astype(np.int64, copy=False) == 1
+    _validate_unique_running_node_ids(node_ids, node_run_mask)
     node_lookup = _make_node_pos_lookup(node_ids)
     terminals = {
         "branch": _terminal_topology_input(
