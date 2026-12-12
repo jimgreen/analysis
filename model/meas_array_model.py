@@ -1642,7 +1642,7 @@ def build_meas_ppc_from_table(
     if angle_raw is not None and int(np.asarray(angle_raw).size) == row_count:
         angle_arr = np.asarray(angle_raw, dtype=bool).copy()
     else:
-        angle_arr = np.zeros(row_count, dtype=bool)
+        angle_arr = (meas_type_code == int(MEAS_TYPE_AC_ANGLE_IGNORED)).astype(bool, copy=False)
 
     idx_arr = np.asarray(table.idx, dtype=np.int64).copy()
     weight_arr = np.asarray(table.weight, dtype=np.float64).copy()

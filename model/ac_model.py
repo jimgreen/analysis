@@ -979,9 +979,15 @@ class ACPowerNetwork:
         self.breakers = _coerce_ac_rows(getattr(self.model, 'ACBreak', []), "ACBreak")
         self.zero_branches = _coerce_ac_rows(getattr(self.model, 'ACZeroBranch', []), "ACZeroBranch")
         self.transformers = _coerce_ac_rows(getattr(self.model, 'ACTransformer', []), "ACTransformer")
-        three_winding_rows = getattr(self.model, 'ACThreeWindingTransformer', None)
-        if three_winding_rows is None:
-            three_winding_rows = getattr(self.model, 'AC3WTransformer', [])
+        _raw_3w_a = getattr(self.model, 'ACThreeWindingTransformer', None) or ()
+        _raw_3w_b = getattr(self.model, 'AC3WTransformer', None) or ()
+        _seen_3w_m = set()
+        three_winding_rows = []
+        for _item_3w in (*_raw_3w_a, *_raw_3w_b):
+            _tid_m = id(_item_3w)
+            if _tid_m not in _seen_3w_m:
+                _seen_3w_m.add(_tid_m)
+                three_winding_rows.append(_item_3w)
         self.three_winding_transformers = _coerce_ac_rows(
             three_winding_rows,
             "ACThreeWindingTransformer",

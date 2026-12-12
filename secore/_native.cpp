@@ -2466,11 +2466,26 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     try {
     // 用 string_view 映射加速（底层 key 存储在 dt_map / mt_map / st_map 与 raw 中生命周期全程有效）
+    // 同时构建 device_type 的 ASCII 小写键表，确保混合大小写或小写设备类型名与 Python 路径行为 100% 一致
     std::unordered_map<std::string_view, int16_t> dt_sv, mt_sv, st_sv;
+    std::unordered_map<std::string, int16_t> dt_lower_map;
     dt_sv.reserve(dt_map.size() * 2 + 8);
+    dt_lower_map.reserve(dt_map.size() * 2 + 8);
     mt_sv.reserve(mt_map.size() * 2 + 8);
     st_sv.reserve(st_map.size() * 2 + 8);
-    for (const auto& kv : dt_map) dt_sv.emplace(kv.first, kv.second);
+    for (const auto& kv : dt_map) {
+        dt_sv.emplace(kv.first, kv.second);
+        std::string low_k;
+        low_k.resize(kv.first.size());
+        for (size_t i = 0; i < kv.first.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(kv.first[i]);
+            low_k[i] = static_cast<char>((ch >= 'A' && ch <= 'Z') ? (ch + 32) : ch);
+        }
+        dt_lower_map.emplace(std::move(low_k), kv.second);
+    }
+    std::unordered_map<std::string_view, int16_t> dt_lower_sv;
+    dt_lower_sv.reserve(dt_lower_map.size() * 2 + 8);
+    for (const auto& kv : dt_lower_map) dt_lower_sv.emplace(kv.first, kv.second);
     for (const auto& kv : mt_map) mt_sv.emplace(kv.first, kv.second);
     for (const auto& kv : st_map) st_sv.emplace(kv.first, kv.second);
 
@@ -2526,6 +2541,8 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
     bool has_last_dt = false, has_last_mt = false, has_last_st = false, has_last_dn = false;
     std::string upper_tmp;
     upper_tmp.reserve(32);
+    std::string lower_tmp;
+    lower_tmp.reserve(32);
 
     size_t pos = 0;
     while (pos < raw_len) {
@@ -2633,7 +2650,18 @@ static PyObject* py_parse_meas_bulk_bytes(PyObject*, PyObject* args) {
             dt_out[parsed_rows] = last_dt_code;
         } else {
             auto it = dt_sv.find(dt_tok);
-            const int16_t code = (it != dt_sv.end()) ? it->second : 0;
+            int16_t code = 0;
+            if (it != dt_sv.end()) {
+                code = it->second;
+            } else {
+                lower_tmp.resize(dt_tok.size());
+                for (size_t i = 0; i < dt_tok.size(); ++i) {
+                    unsigned char ch = static_cast<unsigned char>(dt_tok[i]);
+                    lower_tmp[i] = static_cast<char>((ch >= 'A' && ch <= 'Z') ? (ch + 32) : ch);
+                }
+                auto it2 = dt_lower_sv.find(lower_tmp);
+                code = (it2 != dt_lower_sv.end()) ? it2->second : 0;
+            }
             dt_out[parsed_rows] = code;
             last_dt_tok = dt_tok;
             last_dt_code = code;

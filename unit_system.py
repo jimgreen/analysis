@@ -276,9 +276,15 @@ def normalize_model_named_units(model) -> float:
         if j_scale_base is not None:
             _scale_attr_in_dict(tr, "j_c", j_scale_base)
 
-    three_winding_transformers = list(getattr(model, "ACThreeWindingTransformer", None) or ()) + list(
+    _seen_3w_ids = set()
+    three_winding_transformers = []
+    for _tr_3w in list(getattr(model, "ACThreeWindingTransformer", None) or ()) + list(
         getattr(model, "AC3WTransformer", None) or ()
-    )
+    ):
+        _tid = id(_tr_3w)
+        if _tid not in _seen_3w_ids:
+            _seen_3w_ids.add(_tid)
+            three_winding_transformers.append(_tr_3w)
     for tr in three_winding_transformers:
         _scale_power_attrs_in_dict(
             tr,

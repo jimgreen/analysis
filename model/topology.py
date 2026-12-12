@@ -1584,30 +1584,8 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             for island_pos, bus_pos in zip(ref_islands[valid_island], ref_buses[valid_island]):
                 _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
 
-    if ppc.get("_defer_operational_island_filter"):
-        # 混联联合拓扑下延迟至跨网构网不动点完成后再为仍无参考的独立 AC PV 活岛补选自动平衡机，
-        # 防止连死岛的 DCAC(PH) 提前占坑误杀独立 AC PV 孤岛，或活 DCAC(PH) 岛被多余 PV 机抢占
-        auto_slack_gen_rows = _EMPTY_INT
-        ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
-    else:
-        auto_slack_gen_rows = _select_ac_auto_slack_gen_rows(
-            gen,
-            gen_islands,
-            gen_run_mask,
-            valid_gen,
-            topology.island_reference_bus_pos >= 0,
-            GEN_COLS,
-            CTRL_PV,
-        )
-        ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
-        if auto_slack_gen_rows.size:
-            auto_islands = gen_islands[auto_slack_gen_rows]
-            auto_buses = gen_buses[auto_slack_gen_rows]
-            topology.island_alive_mask[auto_islands] = True
-            for island_pos, bus_pos in zip(auto_islands, auto_buses):
-                _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
-
-    # 沿 ACAC(PH) 有向构网边做最小不动点传播：仅当供能对侧孤岛存活时才为受端孤岛提供参考支撑
+    # 先沿 ACAC(PH) 有向构网边做最小不动点传播（严格过滤对侧同为 PH 的自举伪源），
+    # 再对仍无参考源的独立 AC PV 活岛补选自动平衡机，避免被上游构网的受端岛重复提拔 PV 平衡机。
     if acac_count:
         valid_acac = (
             acac_run_mask
@@ -1624,13 +1602,14 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
                 & topology.node_run_mask[acac_j_nodes[valid_rows]]
             )
         ph_edges: List[Tuple[int, int, int]] = []
-        for dst_nodes, src_nodes, control_col in (
-            (acac_i_nodes, acac_j_nodes, ACAC_COLS["i_control_type"]),
-            (acac_j_nodes, acac_i_nodes, ACAC_COLS["j_control_type"]),
+        for dst_nodes, src_nodes, control_col, other_control_col in (
+            (acac_i_nodes, acac_j_nodes, ACAC_COLS["i_control_type"], ACAC_COLS["j_control_type"]),
+            (acac_j_nodes, acac_i_nodes, ACAC_COLS["j_control_type"], ACAC_COLS["i_control_type"]),
         ):
-            ph_mask = valid_acac & (
-                acac[:, control_col].astype(np.int64, copy=False)
-                == ACAC_SIDE_CONTROL_CODE["PH"]
+            ph_mask = (
+                valid_acac
+                & (acac[:, control_col].astype(np.int64, copy=False) == ACAC_SIDE_CONTROL_CODE["PH"])
+                & (acac[:, other_control_col].astype(np.int64, copy=False) != ACAC_SIDE_CONTROL_CODE["PH"])
             )
             if not np.any(ph_mask):
                 continue
@@ -1659,6 +1638,47 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
                                 d_bus,
                                 topology.bus_ids,
                             )
+
+    if ppc.get("_defer_operational_island_filter"):
+        # 混联联合拓扑下延迟至跨网构网不动点完成后再为仍无参考的独立 AC PV 活岛补选自动平衡机，
+        # 防止连死岛的 DCAC(PH) 提前占坑误杀独立 AC PV 孤岛，或活 DCAC(PH) 岛被多余 PV 机抢占
+        auto_slack_gen_rows = _EMPTY_INT
+        ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
+    else:
+        auto_slack_gen_rows = _select_ac_auto_slack_gen_rows(
+            gen,
+            gen_islands,
+            gen_run_mask,
+            valid_gen,
+            topology.island_reference_bus_pos >= 0,
+            GEN_COLS,
+            CTRL_PV,
+        )
+        ppc["_auto_slack_gen_rows"] = auto_slack_gen_rows
+        if auto_slack_gen_rows.size:
+            auto_islands = gen_islands[auto_slack_gen_rows]
+            auto_buses = gen_buses[auto_slack_gen_rows]
+            topology.island_alive_mask[auto_islands] = True
+            for island_pos, bus_pos in zip(auto_islands, auto_buses):
+                _mark_reference_bus(topology.island_reference_bus_pos, int(island_pos), int(bus_pos), topology.bus_ids)
+            # 若自动平衡机新点亮了上游孤岛，再沿 ACAC(PH) 传播一次
+            if acac_count and ph_edges:
+                native_ref_ac2 = topology.island_reference_bus_pos >= 0
+                changed2 = True
+                while changed2:
+                    changed2 = False
+                    for s_isl, d_isl, d_bus in ph_edges:
+                        if topology.island_alive_mask[s_isl]:
+                            if not topology.island_alive_mask[d_isl]:
+                                topology.island_alive_mask[d_isl] = True
+                                changed2 = True
+                            if not native_ref_ac2[d_isl]:
+                                _mark_reference_bus(
+                                    topology.island_reference_bus_pos,
+                                    d_isl,
+                                    d_bus,
+                                    topology.bus_ids,
+                                )
 
     valid_bus = topology.bus_to_island_pos >= 0
     if np.any(valid_bus):
@@ -3332,11 +3352,8 @@ def prepare_ac_topology(network) -> None:
             node.isl_obj.is_alive = True
             ext_ref_island_ids.add(int(node.isl_obj.idx))
 
-    network._auto_slack_generators = _select_object_ac_auto_slack_generators(
-        network.islands,
-    )
-
-    # 沿 ACAC(PH) 有向构网边做最小不动点传播：仅当供能对侧孤岛存活时点亮受端孤岛
+    # 先沿 ACAC(PH) 有向构网边做最小不动点传播（严格过滤对侧同为 PH 的自举伪源），
+    # 再为仍无参考源的子岛提拔自动平衡机，并在提拔后再次传播 ACAC(PH)。
     acac_ph_edges = []
     for conv in acac_converters:
         if getattr(conv, "run_stat", 0) != 1:
@@ -3353,9 +3370,11 @@ def prepare_ac_topology(network) -> None:
             or nj.isl_obj is None
         ):
             continue
-        if str(getattr(conv, "i_control_type", "") or "").upper() == "PH":
+        i_ct = str(getattr(conv, "i_control_type", "") or "").upper()
+        j_ct = str(getattr(conv, "j_control_type", "") or "").upper()
+        if i_ct == "PH" and j_ct != "PH":
             acac_ph_edges.append((nj.isl_obj, ni.isl_obj))
-        if str(getattr(conv, "j_control_type", "") or "").upper() == "PH":
+        if j_ct == "PH" and i_ct != "PH":
             acac_ph_edges.append((ni.isl_obj, nj.isl_obj))
     if acac_ph_edges:
         changed_ac = True
@@ -3365,6 +3384,18 @@ def prepare_ac_topology(network) -> None:
                 if src_isl.is_alive and not dst_isl.is_alive:
                     dst_isl.is_alive = True
                     changed_ac = True
+
+    network._auto_slack_generators = _select_object_ac_auto_slack_generators(
+        network.islands,
+    )
+    if acac_ph_edges and network._auto_slack_generators:
+        changed_ac2 = True
+        while changed_ac2:
+            changed_ac2 = False
+            for src_isl, dst_isl in acac_ph_edges:
+                if src_isl.is_alive and not dst_isl.is_alive:
+                    dst_isl.is_alive = True
+                    changed_ac2 = True
     operational_override = getattr(network, "_operational_island_ids_override", None)
     if operational_override is not None:
         operational_islands = {int(island_id) for island_id in operational_override}

@@ -64,6 +64,7 @@ from model.meas_type import (
     DEVICE_TYPE_NAMES,
     MEAS_TYPE_FLOW_BALANCE,
     MEAS_TYPE_PIPE_LAW,
+    MEAS_TYPE_REG_LAW,
     MEAS_TYPE_P_GEN,
     MEAS_TYPE_P_LOAD,
     MEAS_TYPE_P_LOSS_BALANCE,
@@ -476,10 +477,16 @@ class MultiEnergyEstimatorMixin:
                 if int(device.idx) == int(terminal.device_idx)
             ]
         elif is_edge_ctrl:
+            target_edge_kind = (
+                "pump"
+                if device_type.endswith("Pump")
+                else ("pressure_reducer" if device_type.endswith("PressureReducer") else "compressor")
+            )
             positions = [
                 pos
                 for pos, edge in enumerate(estimator.network.edges)
-                if int(edge.idx) == int(terminal.device_idx)
+                if str(getattr(edge, "kind", "")) == target_edge_kind
+                and int(edge.idx) == int(terminal.device_idx)
             ]
         else:
             positions = [
@@ -595,10 +602,16 @@ class MultiEnergyEstimatorMixin:
                 raise ValueError(f"missing {device_type} idx={int(terminal.device_idx)}")
             return float(network.load_flow_set[int(positions[0])])
         if device_type.endswith(("Pump", "Compressor", "PressureReducer")):
+            target_edge_kind = (
+                "pump"
+                if device_type.endswith("Pump")
+                else ("pressure_reducer" if device_type.endswith("PressureReducer") else "compressor")
+            )
             positions = [
                 pos
                 for pos, edge in enumerate(network.edges)
-                if int(edge.idx) == int(terminal.device_idx)
+                if str(getattr(edge, "kind", "")) == target_edge_kind
+                and int(edge.idx) == int(terminal.device_idx)
             ]
             if not positions:
                 raise ValueError(f"missing {device_type} idx={int(terminal.device_idx)}")
@@ -1498,7 +1511,7 @@ class MultiEnergyEstimatorMixin:
                     self.multi_energy_coupling_weight,
                     True,
                     0.0,
-                    status=MEAS_STATUS_PSEUDO,
+                    status=MEAS_STATUS_NORMAL,
                 )
             )
         coupling_measurements = MeasurementList([*control_measurements, *energy_measurements])
@@ -1933,6 +1946,36 @@ class MultiEnergyEstimatorMixin:
             return False
         return int(c_sl.start) <= int(control_col) < int(c_sl.stop)
 
+    def _effective_heat_source_return_temperature(
+        self,
+        plan: _MultiEnergySECouplingPlan,
+        state: np.ndarray,
+        source_flow: float,
+    ) -> Tuple[float, bool]:
+        """返回电-热/气-热耦合热源端用于热功率计算的回水温度及是否为反向充热固定回水设定温（与 fluid_se 一致）。"""
+        t_ret = float(state[plan.return_temperature_col])
+        if source_flow < -1.0e-9 and plan.heat_flow is not None:
+            fest = self.fluid_estimators.get(plan.heat_flow.provider)
+            meas_hf = getattr(plan.heat_flow, "measurement", None)
+            pos = int(getattr(meas_hf, "device_pos", -1)) if meas_hf is not None else -1
+            if fest is not None and 0 <= pos < len(fest.network.sources):
+                net = fest.network
+                sn = int(net.source_supply_node_pos[pos])
+                rn = int(net.source_return_node_pos[pos])
+                is_rev_ret = (
+                    bool(net.source_explicit_return[pos])
+                    if bool(net.source_is_storage[pos])
+                    else (
+                        int(net.return_temperature_state_by_node[rn])
+                        != int(net.supply_temperature_state_by_node[sn])
+                    )
+                )
+                if is_rev_ret:
+                    t_rset = float(net.source_return_temperature_set[pos])
+                    if np.isfinite(t_rset):
+                        return t_rset, True
+        return t_ret, False
+
     def _evaluate_multi_energy(self, x: np.ndarray) -> np.ndarray:
         self._prepare_multi_energy_se_layout()
         state = np.asarray(x, dtype=np.float64)
@@ -1981,9 +2024,10 @@ class MultiEnergyEstimatorMixin:
                             np.asarray(plan.heat_supply_measurement_rows, dtype=np.int64)
                         ] = t_out
                     if plan.heat_power_measurement_rows:
+                        t_ret_hp, _ = self._effective_heat_source_return_temperature(plan, state, source_flow)
                         values[
                             np.asarray(plan.heat_power_measurement_rows, dtype=np.int64)
-                        ] = source_flow * plan.heat_capacity * (t_out - t_return)
+                        ] = source_flow * plan.heat_capacity * (t_out - t_ret_hp)
                 else:
                     if (
                         getattr(plan, "controlled_has_state", False)
@@ -2379,7 +2423,7 @@ class MultiEnergyEstimatorMixin:
                     source_flow = float(
                         endpoint_values[plan.heat_flow.provider][plan.heat_flow.row]
                     )
-                    t_return = float(state[plan.return_temperature_col])
+                    t_ret_hp, use_fixed_ret = self._effective_heat_source_return_temperature(plan, state, source_flow)
                     variable_outlet = (
                         plan.electric_heat and plan.coupling.control_type == "P"
                     ) or (
@@ -2399,16 +2443,18 @@ class MultiEnergyEstimatorMixin:
                     ).tolist()
                     flow_data = (
                         plan.heat_capacity
-                        * (t_out - t_return)
+                        * (t_out - t_ret_hp)
                         * ep_jac.data[flow_start:flow_stop]
                     ).tolist()
+                    extra_terms = (0 if use_fixed_ret else 1) + (1 if variable_outlet else 0)
                     for row in owned_hp_rows:
                         r_int = int(row)
-                        ov_rows.extend([r_int] * (len(flow_cols) + (2 if variable_outlet else 1)))
+                        ov_rows.extend([r_int] * (len(flow_cols) + extra_terms))
                         ov_cols.extend(flow_cols)
-                        ov_cols.append(int(plan.return_temperature_col))
                         ov_data.extend(flow_data)
-                        ov_data.append(-source_flow * plan.heat_capacity)
+                        if not use_fixed_ret:
+                            ov_cols.append(int(plan.return_temperature_col))
+                            ov_data.append(-source_flow * plan.heat_capacity)
                         if variable_outlet:
                             ov_cols.append(int(plan.control_col))
                             ov_data.append(source_flow * plan.heat_capacity)
@@ -3413,7 +3459,7 @@ class MultiEnergyEstimatorMixin:
                     H_me_pu.data = H_me_csr.data * me_state_scales[H_me_csr.indices]
                 me_init_sq = sparse_row_sq_sum(H_me_pu)
                 me_ctrl_s_init = int(self.multi_energy_control_measurement_slice.start)
-                me_real_mask = (rows < me_ctrl_s_init) & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
+                me_real_mask = (rows < me_ctrl_s_init) & (me_mt_slice != MEAS_TYPE_PIPE_LAW) & (me_mt_slice != MEAS_TYPE_REG_LAW)
                 if me_zi_local.size > 0:
                     me_real_mask[me_zi_local] = False
                 if me_elec_zi_local.size > 0:
@@ -4373,19 +4419,9 @@ class MultiEnergyEstimatorMixin:
                 prev_accepted_step_pu = None
                 z_est_valid = False
 
-            def _release_tbal_causal_if_inconsistent(cur_iter: int) -> bool:
-                """单向因果截断雅可比 (J_th=0) 收敛前核验热平衡自洽性：若仍存在显著热平衡违背，解除截断恢复完整精确解析雅可比。"""
-                nonlocal tbal_causal_active, force_lm_damping, min_cycle_damping, curvature_damping_active
-                nonlocal stagnation_streak, high_damp_stagnation_streak, high_damp_slow_streak
-                nonlocal low_progress_streak, cycle_slow_streak, tried_undamped_escape, backtrack_streak
-                nonlocal me_prev_factor_clean_unscaled, me_last_H_frozen, me_last_H_eff_frozen
-                nonlocal me_prev_step_clean_undamped, me_frozen_steps, me_last_factor_x_disp
-                if (
-                    not tbal_causal_active
-                    or me_tbal_row_mask is None
-                    or not bool(np.any(me_tbal_row_mask))
-                    or cur_iter >= eff_me_limit_ref
-                ):
+            def _need_release_tbal_causal() -> bool:
+                """统一判定热混合平衡单向因果截断是否需要释放及启用完整耦合 KKT 梯度。"""
+                if me_tbal_row_mask is None or not bool(np.any(me_tbal_row_mask)):
                     return False
                 tbal_r = residual[me_tbal_row_mask]
                 tbal_w = weight[me_tbal_row_mask]
@@ -4395,11 +4431,21 @@ class MultiEnergyEstimatorMixin:
                 tbal_u_max = float(np.max(tbal_u))
                 has_steam_fl = "steam" in (self.fluid_estimators or {})
                 if (not has_steam_fl) and tbal_u.size >= 20:
-                    # 不可压缩大型热网水力独立于温度场：在热混合出现大面积系统性流向失配 (P90 > 3.0)
-                    # 或局部极端流向矛盾 (max > 25.0) 时释放单向因果，兼顾大网防噪声倒灌与真反流闭环
-                    if float(np.percentile(tbal_u, 90.0)) <= 3.0 and tbal_u_max <= 25.0:
-                        return False
-                elif tbal_u_max <= 2.0:
+                    return not (float(np.percentile(tbal_u, 90.0)) <= 3.0 and tbal_u_max <= 25.0)
+                return tbal_u_max > 2.0
+
+            def _release_tbal_causal_if_inconsistent(cur_iter: int) -> bool:
+                """单向因果截断雅可比 (J_th=0) 收敛前核验热平衡自洽性：若仍存在显著热平衡违背，解除截断恢复完整精确解析雅可比。"""
+                nonlocal tbal_causal_active, force_lm_damping, min_cycle_damping, curvature_damping_active
+                nonlocal stagnation_streak, high_damp_stagnation_streak, high_damp_slow_streak
+                nonlocal low_progress_streak, cycle_slow_streak, tried_undamped_escape, backtrack_streak
+                nonlocal me_prev_factor_clean_unscaled, me_last_H_frozen, me_last_H_eff_frozen
+                nonlocal me_prev_step_clean_undamped, me_frozen_steps, me_last_factor_x_disp
+                if (
+                    not tbal_causal_active
+                    or cur_iter >= eff_me_limit_ref
+                    or not _need_release_tbal_causal()
+                ):
                     return False
                 tbal_causal_active = False
                 force_lm_damping = 0.0
@@ -4438,7 +4484,7 @@ class MultiEnergyEstimatorMixin:
                 mt_slice_hub = np.asarray(sub_tbl_hub.meas_type_code, dtype=np.int16)
                 dt_slice_hub = np.asarray(sub_tbl_hub.device_type_code, dtype=np.int16)
                 th_bal_me = tuple(
-                    int(MEAS_TYPE_CODES[k]) for k in ("TS_BALANCE", "TR_BALANCE", "H_BALANCE") if k in MEAS_TYPE_CODES
+                    int(MEAS_TYPE_CODES[k]) for k in ("TS_BALANCE", "TR_BALANCE", "H_BALANCE", "REG_LAW") if k in MEAS_TYPE_CODES
                 )
                 non_zi_hub = (
                     (mt_slice_hub != MEAS_TYPE_FLOW_BALANCE)
@@ -4671,24 +4717,14 @@ class MultiEnergyEstimatorMixin:
                 if (
                     tbal_causal_active
                     and H is not None
-                    and me_tbal_row_mask is not None
-                    and bool(np.any(me_tbal_row_mask))
                     and bool(np.any(me_th_col_mask))
+                    and _need_release_tbal_causal()
                 ):
-                    # 仅当热混合平衡存在显著非零失配 (tbal_u_max > 3.0) 时，才以完整耦合梯度检验全系统 KKT 并在因果子步收敛后释放截断；
-                    # 若热混合残差处处落入高斯微噪区 (<= 3.0)，单向因果投影不动点本身即物理精确解，保持求解器与 KKT 考卷严格一致杜绝死锁。
-                    _tb_r_c = residual[me_tbal_row_mask]
-                    _tb_w_c = weight[me_tbal_row_mask]
-                    _tb_u_max_c = (
-                        float(np.max(np.sqrt(np.maximum(_tb_w_c, 0.0)) * np.abs(_tb_r_c)))
-                        if (_tb_r_c.size > 0 and np.all(np.isfinite(_tb_r_c)))
-                        else 0.0
-                    )
-                    if _tb_u_max_c > 3.0:
-                        try:
-                            rhs_true_me = np.asarray(H.T @ (weight * residual), dtype=np.float64).ravel()
-                        except Exception:
-                            rhs_true_me = rhs
+                    # 与 _release_tbal_causal_if_inconsistent 共用同一判据，确保求解器与 KKT 考卷严格一致杜绝死锁
+                    try:
+                        rhs_true_me = np.asarray(H.T @ (weight * residual), dtype=np.float64).ravel()
+                    except Exception:
+                        rhs_true_me = rhs
                 eff_dx = dx
                 eff_rhs = rhs_true_me
                 if dx.size == n_me_state and (bool(np.any(at_box_lo)) or bool(np.any(at_box_hi))):
@@ -5753,7 +5789,19 @@ class MultiEnergyEstimatorMixin:
                                 and not _allow_bdr_inexact_stop
                                 and _max_iter_cap is None
                                 and obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
-                                and (proj_scaled_acc <= max(5e-2, 5000.0 * self.tol) or (np.isfinite(pred_drop_me) and pred_drop_me <= max(1e-2, 1e-3 * (abs(previous_objective) + 1.0))))
+                                and (
+                                    proj_scaled_acc <= max(5e-2, 5000.0 * self.tol)
+                                    or (
+                                        kkt_inf <= max(1.0e-2, 1000.0 * self.tol)
+                                        and np.isfinite(pred_drop_me)
+                                        and 0.0 <= pred_drop_me <= max(1e-2, 1e-3 * (abs(previous_objective) + 1.0))
+                                    )
+                                    or (
+                                        undamped_escape_cycles >= 3
+                                        and np.isfinite(pred_drop_me)
+                                        and 0.0 <= pred_drop_me <= 5.0e-3
+                                    )
+                                )
                             )
                         ):
                             if (
@@ -5872,10 +5920,29 @@ class MultiEnergyEstimatorMixin:
                         curvature_damping_active = False
                         tried_undamped_escape = True
                     elif (
-                        actual_scaled_dx <= max(2.0e-2, 2000.0 * self.tol)
-                        or (np.isfinite(pred_drop_me) and 0.0 <= pred_drop_me <= max(1.0e-2, 1.0e-3 * (abs(previous_objective) + 1.0)))
+                        (
+                            (step_scale >= 0.25 and scaled_correction <= max(2.0e-2, 2000.0 * self.tol))
+                            or (step_damping == 0.0 and actual_scaled_dx <= max(1.0e-3, 1000.0 * self.tol) and kkt_inf <= max(1.0e-2, 1000.0 * self.tol))
+                        )
+                        or (
+                            kkt_inf <= max(1.0e-2, 1000.0 * self.tol)
+                            and np.isfinite(pred_drop_me)
+                            and 0.0 <= pred_drop_me <= max(1.0e-2, 1.0e-3 * (abs(previous_objective) + 1.0))
+                        )
+                        or (
+                            step_damping == 0.0
+                            and np.isfinite(pred_drop_me)
+                            and 0.0 <= pred_drop_me <= 5.0e-3
+                        )
                     ):
                         stationary = True
+                    elif step_damping > 0.0 and iteration < eff_hyb_max_iter:
+                        # 阻尼态下梯度与未截断牛顿步仍远未消散：释放循环阻尼下界继续推进，严禁将小步长截断伪装为驻点收敛
+                        force_lm_damping = 0.0
+                        min_cycle_damping = 0.0
+                        me_tr_ctrl.reset()
+                        curvature_damping_active = False
+                        tried_undamped_escape = True
                 else:
                     stagnation_streak = 0
                     high_damp_stagnation_streak = 0
@@ -5916,9 +5983,9 @@ class MultiEnergyEstimatorMixin:
                     if _release_tbal_causal_if_inconsistent(iteration):
                         stationary = False
                         continue
-                    # 防止单向因果微步卡死或 BDR 中间限步轮次将未消散的大梯度状态误报为 converged=True
+                    # 防止单向因果微步卡死、高阻尼微步截断或 BDR 中间限步轮次将未消散的大梯度状态误报为 converged=True
                     if (
-                        step_scale < 1e-3
+                        (step_scale < 0.1 or (step_damping > 0.0 and scaled_correction > max(5.0e-2, 5000.0 * self.tol)))
                         and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
                     ):
                         if has_tbal_causal and tbal_causal_active and iteration < eff_hyb_max_iter:
@@ -5945,6 +6012,18 @@ class MultiEnergyEstimatorMixin:
                             if _allow_bdr_inexact_stop and _max_iter_cap is not None and iteration >= 8 and scaled_correction <= 0.5:
                                 me_bdr_inexact_stopped = True
                             break
+                        if step_damping > 0.0 and iteration < eff_hyb_max_iter and undamped_escape_cycles < 5:
+                            stationary = False
+                            force_lm_damping = 0.0
+                            min_cycle_damping = 0.0
+                            me_tr_ctrl.reset()
+                            curvature_damping_active = False
+                            tried_undamped_escape = True
+                            stagnation_streak = 0
+                            low_progress_streak = 0
+                            cycle_slow_streak = 0
+                            me_aa.reset()
+                            continue
                     if step_scale < 1.0:
                         last_acc_dx_s = locals().get("last_accepted_max_correction", None)
                         if last_acc_dx_s is not None and np.isfinite(last_acc_dx_s):
@@ -5975,6 +6054,7 @@ class MultiEnergyEstimatorMixin:
                         & (target_me_weight <= 1.0e9)
                         & (me_mt_slice != MEAS_TYPE_FLOW_BALANCE)
                         & (me_mt_slice != MEAS_TYPE_PIPE_LAW)
+                        & (me_mt_slice != MEAS_TYPE_REG_LAW)
                         & (~np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
                     )
                     if me_bdr_prot_local is not None and me_bdr_prot_local.size == target_me_weight.size:
@@ -6201,32 +6281,62 @@ class MultiEnergyEstimatorMixin:
                         max_inner=3,
                     )
                     if did_mp:
-                        x = x_mp
-                        any_fl_refrozen = False
-                        for fk_rf, fest_rf in self.fluid_estimators.items():
-                            sl_rf = self.fluid_state_slices.get(fk_rf)
-                            if sl_rf is not None and fest_rf._mixed_active():
-                                if fest_rf._freeze_pipe_law_restore_mask(x[sl_rf], preserve_existing=False):
-                                    any_fl_refrozen = True
-                        if any_fl_refrozen:
-                            ze_mp, res_mp = _eval_me_alm(x)
-                        z_est[:] = ze_mp
-                        residual[:] = res_mp
-                        objective = self._weighted_objective(weight, residual)
-                        residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-                        evaluated_at_final_x = False
-                        last_used_damping = max(last_used_damping, 1e-6)
-                        if (
-                            not converged
-                            and not me_bdr_was_inexact
-                            and not me_curv_stall_exited
-                            and _max_iter_cap is None
-                            and iteration >= 8
-                            and scaled_correction <= max(10.0 * self.tol, 1.0e-4)
-                            and max_correction <= max(100.0 * self.tol, 1.0e-2)
-                            and final_me_zi <= 1.0e-4
-                        ):
-                            converged = True
+                        # 若水力 ALM 投影微调流向导致热网/蒸汽网热平衡失配，沿新水力场执行精确线性热力重投影同步温度/比焓
+                        _obj_before_mp = float(self._weighted_objective(weight, residual))
+                        for _fk_tr, _fest_tr in self.fluid_estimators.items():
+                            _sl_tr = self.fluid_state_slices.get(_fk_tr)
+                            _msl_tr = self.fluid_measurement_slices.get(_fk_tr)
+                            if _sl_tr is not None and _msl_tr is not None and hasattr(_fest_tr, "reproject_thermal_balance_for_state"):
+                                _m_len_tr = int(_msl_tr.stop - _msl_tr.start)
+                                if _m_len_tr > 0:
+                                    _w_dom_tr = np.zeros(_m_len_tr, dtype=np.float64)
+                                    _z_dom_tr = np.asarray(self._multi_energy_z[_msl_tr], dtype=np.float64).copy()
+                                    _in_dom_m = (rows >= _msl_tr.start) & (rows < _msl_tr.stop)
+                                    if np.any(_in_dom_m):
+                                        _w_dom_tr[rows[_in_dom_m] - _msl_tr.start] = weight[_in_dom_m]
+                                    _x_th_re = _fest_tr.reproject_thermal_balance_for_state(
+                                        x_mp[_sl_tr], z_in=_z_dom_tr, w_in=_w_dom_tr
+                                    )
+                                    if _x_th_re is not None:
+                                        x_mp[_sl_tr] = _x_th_re
+                                        ze_mp, res_mp = _eval_me_alm(x_mp)
+                        _obj_after_mp = float(self._weighted_objective(weight, res_mp))
+                        # 破坏性投影防回退守卫：若投影前等式已近似闭合 (<= 5e-4) 或热力同步后总物理目标仍恶化爆炸，拒绝破坏性投影
+                        _mp_exploded = (
+                            (not np.isfinite(_obj_after_mp))
+                            or (
+                                np.isfinite(_obj_before_mp)
+                                and _obj_after_mp > max(_obj_before_mp * 5.0 + 50.0, _obj_before_mp + 500.0)
+                                and (best_me_zi <= 5.0e-4 or _obj_after_mp > _obj_before_mp * 50.0 + 1000.0)
+                            )
+                        )
+                        if not _mp_exploded:
+                            x = x_mp
+                            any_fl_refrozen = False
+                            for fk_rf, fest_rf in self.fluid_estimators.items():
+                                sl_rf = self.fluid_state_slices.get(fk_rf)
+                                if sl_rf is not None and fest_rf._mixed_active():
+                                    if fest_rf._freeze_pipe_law_restore_mask(x[sl_rf], preserve_existing=False):
+                                        any_fl_refrozen = True
+                            if any_fl_refrozen:
+                                ze_mp, res_mp = _eval_me_alm(x)
+                            z_est[:] = ze_mp
+                            residual[:] = res_mp
+                            objective = self._weighted_objective(weight, residual)
+                            residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                            evaluated_at_final_x = False
+                            last_used_damping = max(last_used_damping, 1e-6)
+                            if (
+                                not converged
+                                and not me_bdr_was_inexact
+                                and not me_curv_stall_exited
+                                and _max_iter_cap is None
+                                and iteration >= 8
+                                and scaled_correction <= max(10.0 * self.tol, 1.0e-4)
+                                and max_correction <= max(100.0 * self.tol, 1.0e-2)
+                                and final_me_zi <= 1.0e-4
+                            ):
+                                converged = True
 
             # 跨能域平启动未收敛兜底：分域解耦热重锚（Block-Decoupled Domain Warm Re-Anchor）
             # 当电-流体共享全局步长与全局阻尼导致某域早期大步长将另一域扭入高残差局部极小或阻尼慢爬通道时，
@@ -6252,8 +6362,9 @@ class MultiEnergyEstimatorMixin:
                     el_sl_d = self.electric_state_slice
                     el_len_d = int(el_sl_d.stop - el_sl_d.start)
                     deleg_d = self._delegate()
+                    el_est_d = deleg_d if deleg_d is not None else self
                     n_el_meas_d = len(self.active_measurements)
-                    if deleg_d is not None and el_len_d > 0 and n_el_meas_d > 0:
+                    if el_est_d is not None and el_len_d > 0 and n_el_meas_d > 0:
                         el_rows_d = rows[rows < n_el_meas_d]
                         if el_rows_d.size > 0:
                             el_meas_d = None
@@ -6271,11 +6382,11 @@ class MultiEnergyEstimatorMixin:
                                     )
                             el_w_d = np.asarray(self._multi_energy_weight[el_rows_d], dtype=np.float64)
                             el_z_d = np.asarray(self._multi_energy_z[el_rows_d], dtype=np.float64)
-                            el_snap_d = snapshot_electric_bdr_runtime(deleg_d)
-                            el_saved_res_d = getattr(deleg_d, "estimate_result", None)
+                            el_snap_d = snapshot_electric_bdr_runtime(el_est_d)
+                            el_saved_res_d = getattr(el_est_d, "estimate_result", None)
                             try:
                                 el_res_d = (
-                                    deleg_d.estimate(
+                                    el_est_d.estimate(
                                         el_meas_d,
                                         x0=None,
                                         verbose=False,
@@ -6287,9 +6398,9 @@ class MultiEnergyEstimatorMixin:
                                     else None
                                 )
                             finally:
-                                restore_electric_bdr_runtime(deleg_d, el_snap_d)
-                                if hasattr(deleg_d, "estimate_result"):
-                                    deleg_d.estimate_result = el_saved_res_d
+                                restore_electric_bdr_runtime(el_est_d, el_snap_d)
+                                if hasattr(el_est_d, "estimate_result"):
+                                    el_est_d.estimate_result = el_saved_res_d
                             if (
                                 el_res_d is not None
                                 and el_res_d.x.size == el_len_d
@@ -6319,7 +6430,11 @@ class MultiEnergyEstimatorMixin:
                                     f_tbl_d.value[:] = f_z_me
                             snap_d = fest_d.snapshot_runtime_state()
                             try:
+                                obs_f_d = getattr(fest_d, "observability", None)
+                                if obs_f_d is None:
+                                    obs_f_d = fest_d.analyze_observability(add_pseudo=False)
                                 f_res_d = fest_d.estimate(
+                                    observability=obs_f_d,
                                     _weight_override=f_w_ov,
                                     _max_iter_cap=60,
                                     _skip_terminal_alm=True,
@@ -6345,6 +6460,7 @@ class MultiEnergyEstimatorMixin:
                         dec_saved_fs = getattr(self, "_last_factor_snapshot", None)
                         dec_saved_cf = getattr(self, "_last_estimate_cholmod_factor", None)
                         dec_saved_lf = getattr(self, "_last_estimate_linear_factor", None)
+                        dec_saved_rt = getattr(self, "_last_estimate_aat_runtime", None)
                         dec_saved_er = getattr(self, "multi_energy_estimate_result", None)
                         self._in_me_decoupled_escape = True
                         esc_me = None
@@ -6387,7 +6503,13 @@ class MultiEnergyEstimatorMixin:
                         self._last_factor_snapshot = dec_saved_fs
                         self._last_estimate_cholmod_factor = dec_saved_cf
                         self._last_estimate_linear_factor = dec_saved_lf
+                        self._last_estimate_aat_runtime = dec_saved_rt
                         self.multi_energy_estimate_result = dec_saved_er
+                        if aat_solver is not None and hasattr(aat_solver, "invalidate"):
+                            try:
+                                aat_solver.invalidate()
+                            except Exception:
+                                pass
                 except Exception as exc:
                     warn_suppressed_exception("MultiEnergyStateEstimator.decoupled_escape", exc)
 
@@ -7029,10 +7151,33 @@ class MultiEnergyEstimatorMixin:
                     if did_fl_p and fin_dom_zi < dom_err_cur * 0.90:
                         x_fl_p = cur_x_blk.copy()
                         x_fl_p[hyd_sl_b] = x_hyd_res
+                        if hasattr(fest_b, "reproject_thermal_balance_for_state"):
+                            _m_len_b = int(ms_b.stop - ms_b.start)
+                            if _m_len_b > 0:
+                                _w_dom_b = np.zeros(_m_len_b, dtype=np.float64)
+                                _z_dom_b = np.asarray(self._multi_energy_z[ms_b], dtype=np.float64).copy()
+                                _in_b_m = (rows_arr >= ms_b.start) & (rows_arr < ms_b.stop)
+                                if np.any(_in_b_m):
+                                    _w_dom_b[rows_arr[_in_b_m] - ms_b.start] = w_cur[_in_b_m]
+                                _x_th_b = fest_b.reproject_thermal_balance_for_state(
+                                    x_fl_p[sl_b], z_in=_z_dom_b, w_in=_w_dom_b
+                                )
+                                if _x_th_b is not None:
+                                    x_fl_p[sl_b] = _x_th_b
                         ze_fl_p, r_fl_p = _eval_fn(x_fl_p)
+                        _obj_b_before = float(self._weighted_objective(w_cur, cur_r_blk))
+                        _obj_b_after = float(self._weighted_objective(w_cur, r_fl_p))
+                        _dom_obj_ok = bool(
+                            np.isfinite(_obj_b_after)
+                            and (
+                                (not np.isfinite(_obj_b_before))
+                                or _obj_b_after <= max(_obj_b_before * 3.0 + 25.0, _obj_b_before + 100.0)
+                                or (dom_err_cur > 5.0e-4 and _obj_b_after <= max(_obj_b_before * 10.0 + 200.0, _obj_b_before + 500.0))
+                            )
+                        )
                         other_mask = ~np.isin(eq_rows, dom_fl_zi)
-                        other_ok = True
-                        if np.any(other_mask):
+                        other_ok = _dom_obj_ok
+                        if other_ok and np.any(other_mask):
                             oth_rows = eq_rows[other_mask]
                             oth_sc = np.maximum(eq_sc[other_mask], 1.0e-12)
                             oth_before_v = np.abs(cur_r_blk[oth_rows]) / oth_sc
@@ -7296,7 +7441,7 @@ class MultiEnergyEstimatorMixin:
                     # 计算带等式约束流形上的真实拉格朗日 KKT 残差 g_L = H_neq^T W_neq r_neq + H_eq^T lambda*：
                     # 将高权 PIPE_LAW 管道本构行一并纳入等式流形集合，杜绝 1e6~1e8 本构权重撑爆 diag_pu_m 导致切空间 KKT 虚小；
                     # 求解稀疏正定正规对偶系统 (H_eq H_eq^T + delta * I) lambda* = -H_eq g_neq，消除 5,000 行截断以支撑十万维全能域流形认证
-                    law_kkt_rows_m = np.flatnonzero((mt_s == MEAS_TYPE_PIPE_LAW) & val_s & (w_cur > 100.0))
+                    law_kkt_rows_m = np.flatnonzero(((mt_s == MEAS_TYPE_PIPE_LAW) | (mt_s == MEAS_TYPE_REG_LAW)) & val_s & (w_cur > 100.0))
                     kkt_eq_rows_m = (
                         np.unique(np.concatenate((eq_rows, law_kkt_rows_m)).astype(np.int64))
                         if law_kkt_rows_m.size > 0
@@ -7491,12 +7636,16 @@ class MultiEnergyEstimatorMixin:
             col_scales=loc_col_scales,
         )
         if not observability.observable and global_obs_ok:
-            # 纳入跨能域耦合行与全局可观测性控制先验行（按实际 WLS 权重与状态尺度标幺化）复核局部子块可观测性
+            # 纳入跨能域耦合行与全局可观测性控制先验行（按实际 WLS 权重与状态尺度标幺化）复核局部子块可观测性；
+            # 取消原 non_empty.size >= selected_positions.size 的错误拦截（子域局部行含全零行时 non_empty 可小于 selected_positions）。
+            coupled_has_support = False
             if global_result.H is not None:
                 H_coupled_sub = global_result.H[:, state_slice].tocsr()
                 non_empty = np.flatnonzero(np.diff(H_coupled_sub.indptr) > 0)
-                if non_empty.size >= int(selected_positions.size) and non_empty.size > 0:
+                if non_empty.size > 0:
                     H_eff = H_coupled_sub[non_empty]
+                    col_nnz_eff = np.diff(H_eff.tocsc().indptr)
+                    coupled_has_support = bool(col_nnz_eff.size == state_len and np.all(col_nnz_eff > 0))
                     w_glob_all = None
                     if g_tbl is not None and getattr(g_tbl, "weight", None) is not None and int(g_tbl.weight.size) == int(global_result.H.shape[0]):
                         w_glob_all = np.asarray(g_tbl.weight, dtype=np.float64)[non_empty]
@@ -7509,6 +7658,20 @@ class MultiEnergyEstimatorMixin:
                         weights=w_glob_all,
                         col_scales=loc_col_scales,
                     )
+            if not observability.observable and coupled_has_support:
+                # 线性代数分块列满秩定理：若全局联合雅可比 H = [H_1, ..., H_K] 严格列满秩 (global_obs_ok=True)
+                # 且该子域列分块 H[:, C_k] 无全零列，则不存在非零局部零空间向量 v_k (否则 (0,v_k,0) 在 ker(H) 中矛盾)。
+                # 局部孤立复核若仅因跨能域量纲差异/剥离对侧列导致数值伪缺秩，继承全局联合可观测性认证。
+                observability = ObservabilityResult(
+                    True,
+                    state_len,
+                    state_len,
+                    max(int(selected_positions.size), state_len),
+                    0,
+                    observability.singular_values,
+                    [],
+                    numeric_deficiency=int(getattr(global_result.observability, "numeric_deficiency", 0) or 0),
+                )
             if not observability.observable:
                 # 仅对真正缺秩/近零奇异的弱状态列（按 deficiency 截断并辅以奇异值门槛，剔除附带的健康列）判定是否可豁免；
                 # 仅允许豁免被动热力/蒸汽温度或比焓零流列（>= base_th_o），或在混合流形上由全局满秩保障的被动管段流量列（[base_pf_o, base_th_o)），
@@ -8242,6 +8405,97 @@ class MultiEnergyEstimatorMixin:
                     return state_vec.copy(), False
             return cleaned_g, modified_g
 
+        # 电侧块坐标异常盆地自检与解耦热启恢复（Electric Block-Coordinate Basin Guard）：
+        # 多能联合平启动初期流体域高刚度残差（10^8~10^9）可能经耦合约束将电侧拉入局部错盆地；
+        # 仅当首解电侧实测残差成片显著偏高（>=8 条超限且局部目标 >=50）时，用独立电侧估计器快速验证：
+        # 若独立电侧收敛且目标远低于联合解电侧子目标（<0.35x 且降幅 >=40），确证为跨能域初始盆地拉偏（非电侧自身坏数据），
+        # 注入独立电侧解热启联合求解，仅在总目标严格下降 >=30% 时采纳，杜绝零坏数据电侧数十条假阳性雪崩误删。
+        if (
+            (not self._fluid_only)
+            and bool(self.fluid_estimators)
+            and int(self.electric_measurement_count) > 0
+            and result.x is not None
+            and np.all(np.isfinite(result.x))
+            and result.residual is not None
+            and int(result.residual.size) == int(rows.size)
+            and np.isfinite(result.objective)
+        ):
+            _el_sub_bg = self._delegate() if self._delegate() is not None else getattr(self, "_ac_sub_estimator", None)
+            _el_sl_bg = self.electric_state_slice
+            _el_n_bg = int(_el_sl_bg.stop - _el_sl_bg.start)
+            if (
+                _el_sub_bg is not None
+                and _el_n_bg > 0
+                and int(getattr(_el_sub_bg, "n_state", -1)) == _el_n_bg
+                and hasattr(_el_sub_bg, "active_measurements")
+            ):
+                _cur_w_bg = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                _el_real_bg = (rows < int(self.electric_measurement_count)) & (~me_is_pseudo[rows]) & (_cur_w_bg > 0.5)
+                if int(np.count_nonzero(_el_real_bg)) >= 12:
+                    _el_r_bg = np.asarray(result.residual[_el_real_bg], dtype=np.float64)
+                    _el_w_bg = _cur_w_bg[_el_real_bg]
+                    _el_u_bg = np.sqrt(_el_w_bg) * np.abs(_el_r_bg)
+                    _el_joint_obj = 0.5 * float(np.dot(_el_w_bg, _el_r_bg * _el_r_bg))
+                    if (
+                        np.isfinite(_el_joint_obj)
+                        and _el_joint_obj >= 50.0
+                        and int(np.count_nonzero(_el_u_bg > max(float(threshold), 3.0))) >= 8
+                    ):
+                        try:
+                            _el_sub_res = _el_sub_bg.estimate(
+                                _el_sub_bg.active_measurements,
+                                verbose=False,
+                                _max_iter_cap=min(int(self.max_iter), 25),
+                                _skip_terminal_alm=True,
+                            )
+                            _el_sub_obj = float(getattr(_el_sub_res, "objective", np.inf))
+                            if (
+                                _el_sub_res is not None
+                                and bool(getattr(_el_sub_res, "converged", False))
+                                and _el_sub_res.x is not None
+                                and int(_el_sub_res.x.size) == _el_n_bg
+                                and np.all(np.isfinite(_el_sub_res.x))
+                                and np.isfinite(_el_sub_obj)
+                                and _el_sub_obj < 0.35 * _el_joint_obj
+                                and (_el_joint_obj - _el_sub_obj) >= 40.0
+                            ):
+                                _snap_bg_fl = {
+                                    _fk_bg: _fe_bg.snapshot_runtime_state()
+                                    for _fk_bg, _fe_bg in self.fluid_estimators.items()
+                                }
+                                _x0_bg = result.x.copy()
+                                _x0_bg[_el_sl_bg] = np.asarray(_el_sub_res.x, dtype=np.float64)
+                                _res_bg = self._estimate_multi_energy(
+                                    x0=_x0_bg,
+                                    measurement_rows=rows,
+                                    verbose=verbose,
+                                    final_diagnostics=True,
+                                    observability=current_observability,
+                                    _hint_lm_damping=0.0,
+                                    _max_iter_cap=min(int(self.max_iter), 40),
+                                    _skip_terminal_alm=False,
+                                    _allow_bdr_inexact_stop=False,
+                                )
+                                if (
+                                    _res_bg is not None
+                                    and _res_bg.x is not None
+                                    and np.all(np.isfinite(_res_bg.x))
+                                    and np.isfinite(_res_bg.objective)
+                                    and _res_bg.objective < 0.70 * float(result.objective)
+                                    and (_res_bg.converged or not result.converged)
+                                ):
+                                    result = _res_bg
+                                    self._last_estimate_cholmod_factor = None
+                                    self._last_estimate_linear_factor = None
+                                    self._last_factor_snapshot = None
+                                else:
+                                    for _fk_bg, _st_bg in _snap_bg_fl.items():
+                                        _fe_bg = self.fluid_estimators.get(_fk_bg)
+                                        if _fe_bg is not None:
+                                            _fe_bg.restore_runtime_state(_st_bg)
+                        except Exception as _sup_exc:
+                            warn_suppressed_exception("多能电侧解耦热启恢复", _sup_exc)
+
         need_me_huber = (
             not result.converged
             and (
@@ -8644,7 +8898,7 @@ class MultiEnergyEstimatorMixin:
                 for lc in rows_loc_c:
                     reanchored_me_global_rows.add(int(rows[lc]))
                 return False
-            ext_m_c = me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW
+            ext_m_c = (me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW) & (me_mt_arr[rows] != MEAS_TYPE_REG_LAW)
             prev_obj_c = (
                 0.5 * float(np.dot(cur_w_c[ext_m_c], result.residual[ext_m_c] ** 2))
                 if (result.residual is not None and result.residual.size == rows.size and np.any(ext_m_c))
@@ -9009,6 +9263,7 @@ class MultiEnergyEstimatorMixin:
                     MEAS_TYPE_FLOW_BALANCE,
                     MEAS_TYPE_P_LOSS_BALANCE,
                     MEAS_TYPE_PIPE_LAW,
+                    MEAS_TYPE_REG_LAW,
                     MEAS_TYPE_CODES.get("TS_BALANCE"),
                     MEAS_TYPE_CODES.get("TR_BALANCE"),
                     MEAS_TYPE_CODES.get("H_BALANCE"),
@@ -9020,15 +9275,10 @@ class MultiEnergyEstimatorMixin:
                 & (~np.isin(mt_rows_cur, eq_mt_codes_sec))
                 & (~np.isin(dt_rows_cur, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
             )
-            real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 1.0e-3) & (w_rows_cur <= 1.0e7)
+            real_sec_me = non_zi_sec & (st_rows_cur != MEAS_STATUS_PSEUDO) & (w_rows_cur > 0.0) & (w_rows_cur <= 1.0e7)
             if int(np.count_nonzero(real_sec_me)) < 4:
                 return seed_res
-            high_w_me = real_sec_me & (w_rows_cur > 0.5)
-            stat_sec_me = (
-                high_w_me
-                if int(np.count_nonzero(high_w_me)) >= max(6, int(0.25 * np.count_nonzero(real_sec_me)))
-                else real_sec_me
-            )
+            stat_sec_me = real_sec_me
             saved_rows_w = w_rows_cur.copy()
             w_work_me = w_rows_cur.copy()
             cur_x_me = seed_res.x
@@ -9710,7 +9960,7 @@ class MultiEnergyEstimatorMixin:
                     )
                     if not re_me_pairs:
                         return False
-                    ext_m_re = me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW
+                    ext_m_re = (me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW) & (me_mt_arr[rows] != MEAS_TYPE_REG_LAW)
                     prev_me_obj = (
                         0.5 * float(np.dot(cur_w_loc[ext_m_re], result.residual[ext_m_re] ** 2))
                         if (result.residual is not None and result.residual.size == rows.size and np.any(ext_m_re))
@@ -10139,8 +10389,8 @@ class MultiEnergyEstimatorMixin:
                         if bool(getattr(result, "_from_huber_warmup", False))
                         else float(result.objective)
                     )
-                    ext_ref_m = keep_ref_mask & (me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW)
-                    ext_tri_m = me_mt_arr[trial_rows] != MEAS_TYPE_PIPE_LAW
+                    ext_ref_m = keep_ref_mask & (me_mt_arr[rows] != MEAS_TYPE_PIPE_LAW) & (me_mt_arr[rows] != MEAS_TYPE_REG_LAW)
+                    ext_tri_m = (me_mt_arr[trial_rows] != MEAS_TYPE_PIPE_LAW) & (me_mt_arr[trial_rows] != MEAS_TYPE_REG_LAW)
                     ext_ref_obj = (
                         0.5 * float(np.dot(self._multi_energy_weight[rows[ext_ref_m]], result.residual[ext_ref_m] ** 2))
                         if (result.residual is not None and result.residual.size == rows.size and np.any(ext_ref_m))
@@ -10594,13 +10844,45 @@ class MultiEnergyEstimatorMixin:
                             if not bool(np.any(_unprot_pr)):
                                 break
                             _u_unp_pr = np.where(_unprot_pr, _cur_u_pr, -1.0)
-                            _best_loc_pr = int(np.argmax(_u_unp_pr))
-                            _best_u_pr = float(_u_unp_pr[_best_loc_pr])
-                            if not (np.isfinite(_best_u_pr) and _best_u_pr > max(6.0, 2.0 * float(threshold))):
+                            _pr_gate = max(6.0, 2.0 * float(threshold))
+                            _cand_locs_pr = np.flatnonzero(np.isfinite(_u_unp_pr) & (_u_unp_pr > _pr_gate))
+                            if _cand_locs_pr.size == 0:
                                 break
+                            _cand_order_pr = _cand_locs_pr[np.argsort(-_u_unp_pr[_cand_locs_pr])]
+                            # 严格列覆盖 + 稀疏结构秩守卫：遍历候选找出首个删后保持满结构秩的测点
+                            _best_loc_pr = -1
+                            _h_pr_csr = (
+                                (result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr())
+                                if (result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == int(rows.size))
+                                else None
+                            )
+                            _act_pr = np.ones(rows.size, dtype=bool)
+                            _cd_pr = compute_active_column_degrees(_h_pr_csr, _act_pr, _cur_w_pr) if _h_pr_csr is not None else None
+                            _base_rank_pr = int(sparse_structural_rank(_h_pr_csr)) if _h_pr_csr is not None else 0
+                            for _loc_try in _cand_order_pr[:16].tolist():
+                                if _h_pr_csr is not None and _cd_pr is not None:
+                                    _safe_pr, _ = filter_batch_preserving_column_coverage(_h_pr_csr, [_loc_try], _cd_pr)
+                                    if not _safe_pr:
+                                        continue
+                                    _keep_try = np.ones(rows.size, dtype=bool)
+                                    _keep_try[_loc_try] = False
+                                    if int(sparse_structural_rank(_h_pr_csr[_keep_try])) < _base_rank_pr:
+                                        continue
+                                _best_loc_pr = int(_loc_try)
+                                break
+                            if _best_loc_pr < 0:
+                                break
+                            _best_u_pr = float(_u_unp_pr[_best_loc_pr])
                             _cand_g_pr = int(rows[_best_loc_pr])
                             _trial_rows_pr = np.delete(rows, _best_loc_pr)
                             _snap_pr = _snapshot_fluid_masks()
+                            _me_snap_pr = (
+                                getattr(self, "_last_factor_snapshot", None),
+                                getattr(self, "_last_estimate_cholmod_factor", None),
+                                getattr(self, "_last_estimate_linear_factor", None),
+                                getattr(self, "_last_estimate_aat_runtime", None),
+                                getattr(self, "multi_energy_estimate_result", None),
+                            )
                             _res_pr = self._estimate_multi_energy(
                                 x0=result.x.copy(),
                                 measurement_rows=_trial_rows_pr,
@@ -10612,10 +10894,14 @@ class MultiEnergyEstimatorMixin:
                                 _skip_terminal_alm=False,
                                 _allow_bdr_inexact_stop=False,
                             )
+                            # 同剩余子集基准目标验收：扣除被删行本身残差平方贡献，严禁机械删项放行残余恶化解
                             _obj_pr_cur = float(self._weighted_objective(_cur_w_pr, result.residual))
+                            _rm_pr_c = 0.5 * float(_cur_w_pr[_best_loc_pr]) * (float(result.residual[_best_loc_pr]) ** 2)
+                            _kept_pr_cur = max(0.0, _obj_pr_cur - _rm_pr_c) if np.isfinite(_rm_pr_c) else _obj_pr_cur
                             if (
                                 _res_pr.converged
                                 and np.isfinite(_res_pr.objective)
+                                and _res_pr.objective <= _kept_pr_cur * 1.005 + 1.0e-6
                                 and _res_pr.objective < _obj_pr_cur * 0.995
                             ):
                                 _m_obj_pr = measurement_from_table_row(self._multi_energy_measurement_table, _cand_g_pr)
@@ -10644,6 +10930,13 @@ class MultiEnergyEstimatorMixin:
                                         break
                             else:
                                 _restore_fluid_masks(_snap_pr)
+                                (
+                                    self._last_factor_snapshot,
+                                    self._last_estimate_cholmod_factor,
+                                    self._last_estimate_linear_factor,
+                                    self._last_estimate_aat_runtime,
+                                    self.multi_energy_estimate_result,
+                                ) = _me_snap_pr
                                 break
                 else:
                     _restore_fluid_masks(snap_me_final_all)
@@ -10689,7 +10982,7 @@ class MultiEnergyEstimatorMixin:
                         final_diagnostics=True,
                         observability=None,
                         _hint_lm_damping=0.0,
-                        _max_iter_cap=min(int(self.max_iter), 20),
+                        _max_iter_cap=min(int(self.max_iter), 60),
                         _skip_terminal_alm=True,
                         _allow_bdr_inexact_stop=False,
                     )
@@ -10729,26 +11022,44 @@ class MultiEnergyEstimatorMixin:
                     finally:
                         self._multi_energy_z = saved_z_ra
 
-                ra_me_ok, ra_me_res, ra_pos_list, _ = run_transactional_post_bdr_re_inclusion(
-                    result,
-                    removed_global_rows,
-                    orig_weights=orig_me_weights,
-                    orig_z=orig_me_z,
-                    base_threshold=float(threshold),
-                    eval_z_post_fn=self._evaluate_multi_energy,
-                    eval_residual_fn=_eval_me_ra_resid,
-                    run_trial_fn=_run_me_ra_trial,
-                    extract_trial_residuals_fn=lambda tr_r, r_rows: (
-                        tr_r.residual[np.searchsorted(_me_ra_ctx["trial_rows"], np.asarray(r_rows, dtype=np.int64))]
-                        if tr_r.residual is not None
-                        else None
-                    ),
-                    excluded_rows=reanchored_me_global_rows,
-                    snapshot_fn=_snap_me_ra,
-                    rollback_fn=_rollback_me_ra,
-                    row_thresholds=me_global_row_thr,
-                )
-                if ra_me_ok:
+                _ra_me_row_thr = None
+                if me_global_row_thr is not None:
+                    _rt_tmp_me = np.asarray(me_global_row_thr, dtype=np.float64).copy()
+                    _bad_rt_me = (~np.isfinite(_rt_tmp_me)) | (_rt_tmp_me <= 0.0)
+                    if np.any(_bad_rt_me):
+                        _rt_tmp_me[_bad_rt_me] = float(threshold)
+                    _ra_me_row_thr = _rt_tmp_me
+
+                for _ra_pass_me in range(2):
+                    if not (
+                        result.converged
+                        and removed
+                        and len(removed_global_rows) == len(removed)
+                        and result.x is not None
+                        and np.all(np.isfinite(result.x))
+                    ):
+                        break
+                    ra_me_ok, ra_me_res, ra_pos_list, _ = run_transactional_post_bdr_re_inclusion(
+                        result,
+                        removed_global_rows,
+                        orig_weights=orig_me_weights,
+                        orig_z=orig_me_z,
+                        base_threshold=float(threshold),
+                        eval_z_post_fn=self._evaluate_multi_energy,
+                        eval_residual_fn=_eval_me_ra_resid,
+                        run_trial_fn=_run_me_ra_trial,
+                        extract_trial_residuals_fn=lambda tr_r, r_rows: (
+                            tr_r.residual[np.searchsorted(_me_ra_ctx["trial_rows"], np.asarray(r_rows, dtype=np.int64))]
+                            if tr_r.residual is not None
+                            else None
+                        ),
+                        excluded_rows=reanchored_me_global_rows,
+                        snapshot_fn=_snap_me_ra,
+                        rollback_fn=_rollback_me_ra,
+                        row_thresholds=_ra_me_row_thr,
+                    )
+                    if not ra_me_ok:
+                        break
                     ra_drop = set(ra_pos_list)
                     removed = [it for idx_r, it in enumerate(removed) if idx_r not in ra_drop]
                     removed_global_rows = [gr_v for idx_r, gr_v in enumerate(removed_global_rows) if idx_r not in ra_drop]
@@ -11321,13 +11632,30 @@ class MultiEnergyEstimatorMixin:
                     sub_pseudo_sum += int(getattr(f_obs_q, "pseudo_filled_state_count", 0) or 0)
                     if bool(getattr(f_obs_q, "pseudo_quota_exceeded", False)):
                         cross_domain_quota_exceeded = True
-            # 若走统一联合求解，则叠加耦合/联合表统计中的伪量测实际数量
+            # 若走统一联合求解，则叠加耦合/联合表统计中的伪量测实际数量（排除物理等式行，仅统计真实补盲伪量测）
             me_tbl_q = getattr(self, "_multi_energy_measurement_table", None)
             if me_tbl_q is not None and int(me_tbl_q.idx.size) > 0:
                 v_q = np.asarray(me_tbl_q.valid, dtype=bool)
                 w_q = np.asarray(me_tbl_q.weight, dtype=np.float64)
                 st_q = measurement_table_status_code(me_tbl_q)
-                me_pseudo_cnt = int(np.count_nonzero(v_q & np.isfinite(w_q) & (w_q > 0.0) & (st_q == MEAS_STATUS_PSEUDO)))
+                is_ps_q = v_q & np.isfinite(w_q) & (w_q > 0.0) & (st_q == MEAS_STATUS_PSEUDO)
+                mt_q = getattr(me_tbl_q, "meas_type_code", None)
+                if mt_q is not None and int(np.asarray(mt_q).size) == is_ps_q.size:
+                    mt_qa = np.asarray(mt_q, dtype=np.int16)
+                    eq_q = (
+                        (mt_qa == MEAS_TYPE_FLOW_BALANCE)
+                        | (mt_qa == MEAS_TYPE_P_LOSS_BALANCE)
+                        | (mt_qa == MEAS_TYPE_PIPE_LAW)
+                        | (mt_qa == MEAS_TYPE_REG_LAW)
+                        | (mt_qa == int(MEAS_TYPE_CODES.get("TS_BALANCE", -999)))
+                        | (mt_qa == int(MEAS_TYPE_CODES.get("TR_BALANCE", -999)))
+                        | (mt_qa == int(MEAS_TYPE_CODES.get("H_BALANCE", -999)))
+                    )
+                    is_ps_q = is_ps_q & (~eq_q)
+                mt_qn = getattr(me_tbl_q, "meas_type", None)
+                if mt_qn is not None and int(np.asarray(mt_qn).size) == is_ps_q.size:
+                    is_ps_q = is_ps_q & (np.asarray(mt_qn, dtype=object) != "ENERGY_BALANCE")
+                me_pseudo_cnt = int(np.count_nonzero(is_ps_q))
                 sub_pseudo_sum = max(sub_pseudo_sum, me_pseudo_cnt)
             if me_obs_q is not None and bool(getattr(me_obs_q, "pseudo_quota_exceeded", False)):
                 cross_domain_quota_exceeded = True

@@ -827,18 +827,14 @@ def build_dc_ppc_from_network(network) -> Dict:
                 (SWITCH_COLS["current"], "current", 0.0, _VALUE_FLOAT),
             ),
         )
+        from types import SimpleNamespace as _SNS
+        from model.switching_status import normalize_switching_device_fields as _norm_sw
         for row, dev in enumerate(devices):
-            status = out[row, SWITCH_COLS["status"]]
-            out[row, SWITCH_COLS["closed_status_set"]] = _float_value(
-                dev,
-                "closed_status_set",
-                status,
-            )
-            out[row, SWITCH_COLS["closed_status"]] = _float_value(
-                dev,
-                "closed_status",
-                status,
-            )
+            _sw_tmp = _SNS()
+            _norm_sw(_sw_tmp, dev)
+            out[row, SWITCH_COLS["status"]] = float(_sw_tmp.status)
+            out[row, SWITCH_COLS["closed_status_set"]] = float(_sw_tmp.closed_status_set)
+            out[row, SWITCH_COLS["closed_status"]] = float(_sw_tmp.closed_status)
         return out
 
     dcdc = _device_array(

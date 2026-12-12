@@ -362,43 +362,54 @@ def ensure_hybrid_ppc_topology(ppc: Dict) -> Dict:
     try:
         if ac_ppc is not None:
             ensure_ac_ppc_gen_columns(ac_ppc)
-        if dc_ppc is not None:
-            _attach_hybrid_dc_reference_nodes(ppc)
-        if ac_ppc is not None:
-            _attach_hybrid_ac_reference_nodes(ppc)
-        # 在置入临时 _defer_operational_island_filter 之前计算稳态缓存签名，避免与退出 finally 复原后的签名失配导致每次全量重建
-        ac_steady_sig = _ac_topology_signature(ac_ppc) if ac_ppc is not None else None
-        dc_steady_sig = _dc_topology_signature(dc_ppc) if dc_ppc is not None else None
+        # 在调用 _attach_hybrid_* 之前检测基础签名是否已变更；若已变更，先清除陈旧 _topology_arrays，
+        # 防止挂载参考节点误读旧拓扑缓存里的过期存活状态。
+        ac_pre_sig = _ac_topology_signature(ac_ppc) if ac_ppc is not None else None
+        dc_pre_sig = _dc_topology_signature(dc_ppc) if dc_ppc is not None else None
         if ac_ppc is not None:
             rebuild_both = rebuild_both or (
                 ac_ppc.get("_topology_arrays") is None
-                or ac_ppc.get("_ac_topology_signature") != ac_steady_sig
+                or ac_ppc.get("_ac_topology_signature") != ac_pre_sig
             )
         if dc_ppc is not None:
             rebuild_both = rebuild_both or (
                 dc_ppc.get("_topology_arrays") is None
-                or dc_ppc.get("_dc_topology_signature") != dc_steady_sig
+                or dc_ppc.get("_dc_topology_signature") != dc_pre_sig
             )
-        applied_signature = (hybrid_signature, ac_steady_sig, dc_steady_sig)
+        applied_signature = (hybrid_signature, ac_pre_sig, dc_pre_sig)
         if not rebuild_both and ppc.get("_hybrid_topology_applied_signature") == applied_signature:
             return ppc
+        if ac_ppc is not None:
+            ac_ppc.pop("_topology_arrays", None)
+        if dc_ppc is not None:
+            dc_ppc.pop("_topology_arrays", None)
+        if dc_ppc is not None:
+            _attach_hybrid_dc_reference_nodes(ppc)
+        if ac_ppc is not None:
+            _attach_hybrid_ac_reference_nodes(ppc)
         if ac_ppc is not None:
             ac_ppc["_defer_operational_island_filter"] = True
         if dc_ppc is not None:
             dc_ppc["_defer_operational_island_filter"] = True
         ac_signature = _ac_topology_signature(ac_ppc) if ac_ppc is not None else None
         dc_signature = _dc_topology_signature(dc_ppc) if dc_ppc is not None else None
-        if rebuild_both:
-            if ac_ppc is not None:
-                ac_ppc.pop("_topology_arrays", None)
-            if dc_ppc is not None:
-                dc_ppc.pop("_topology_arrays", None)
         if dc_ppc is not None:
             _ensure_dc_ppc_topology_with_signature(dc_ppc, dc_signature)
         if ac_ppc is not None:
             _ensure_ac_ppc_topology_with_signature(ac_ppc, ac_signature)
         _apply_hybrid_operational_island_filter(ppc)
-        ppc["_hybrid_topology_applied_signature"] = applied_signature
+        # 跨网运行岛收口后，统一基于最新存活掩码重新同步 DCAC 外部参考节点元数据（保留已收口的 _topology_arrays）
+        if dc_ppc is not None:
+            _attach_hybrid_dc_reference_nodes(ppc, invalidate_topology=False)
+        if ac_ppc is not None:
+            _attach_hybrid_ac_reference_nodes(ppc, invalidate_topology=False)
+        if ac_ppc is not None:
+            ac_ppc.pop("_defer_operational_island_filter", None)
+        if dc_ppc is not None:
+            dc_ppc.pop("_defer_operational_island_filter", None)
+        ac_steady_sig = _ac_topology_signature(ac_ppc) if ac_ppc is not None else None
+        dc_steady_sig = _dc_topology_signature(dc_ppc) if dc_ppc is not None else None
+        ppc["_hybrid_topology_applied_signature"] = (hybrid_signature, ac_steady_sig, dc_steady_sig)
         return ppc
     finally:
         if ac_ppc is not None and prev_ac_defer is not None:
@@ -859,6 +870,8 @@ def _sync_hybrid_reference_metadata(
     state_key: str,
     ref_nodes,
     ref_values,
+    *,
+    invalidate_topology: bool = True,
 ) -> None:
     ref_nodes = np.asarray(ref_nodes, dtype=np.int64).reshape(-1)
     ref_values = np.asarray(ref_values, dtype=np.float64).reshape(-1)
@@ -925,11 +938,11 @@ def _sync_hybrid_reference_metadata(
             for key, value in effective_view.items()
         },
     }
-    if hybrid_changed or effective_changed:
+    if invalidate_topology and (hybrid_changed or effective_changed):
         child_ppc.pop("_topology_arrays", None)
 
 
-def _attach_hybrid_dc_reference_nodes(ppc: Dict) -> None:
+def _attach_hybrid_dc_reference_nodes(ppc: Dict, *, invalidate_topology: bool = True) -> None:
     ac_ppc = ppc.get("ac")
     dc_ppc = ppc.get("dc")
     if dc_ppc is None:
@@ -987,10 +1000,11 @@ def _attach_hybrid_dc_reference_nodes(ppc: Dict) -> None:
         _HYBRID_DCAC_DC_REFERENCE_STATE_KEY,
         ref_nodes,
         ref_values,
+        invalidate_topology=invalidate_topology,
     )
 
 
-def _attach_hybrid_ac_reference_nodes(ppc: Dict) -> None:
+def _attach_hybrid_ac_reference_nodes(ppc: Dict, *, invalidate_topology: bool = True) -> None:
     ac_ppc = ppc.get("ac")
     dc_ppc = ppc.get("dc")
     if ac_ppc is None:
@@ -1048,6 +1062,7 @@ def _attach_hybrid_ac_reference_nodes(ppc: Dict) -> None:
         _HYBRID_DCAC_AC_REFERENCE_STATE_KEY,
         ref_nodes,
         ref_values,
+        invalidate_topology=invalidate_topology,
     )
 
 

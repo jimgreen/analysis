@@ -222,9 +222,12 @@ def propagate_composite_run_states(rows):
         if not rel_cols:
             continue
         header_t = list(table.get("header_list") or ())
-        if "idx" not in header_t:
+        cols_t = _column_positions(header_t)
+        idx_col_t = cols_t.get("idx")
+        if idx_col_t is None:
+            idx_col_t = cols_t.get("id")
+        if idx_col_t is None:
             continue
-        idx_col_t = header_t.index("idx")
         for row in table.get("rows", ()):
             if idx_col_t >= len(row):
                 continue

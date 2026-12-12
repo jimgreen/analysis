@@ -1172,7 +1172,10 @@ def run_transactional_post_bdr_re_inclusion(
             if removed_row_thresholds and r_int in removed_row_thresholds:
                 _ft_v = float(removed_row_thresholds[r_int])
                 if np.isfinite(_ft_v) and _ft_v > 0.0:
-                    tau_i_t = min(tau_i_t, _ft_v)
+                    # 冻结门限仅用于防止后续粗差膨胀抬高终解门限时放回真坏点，
+                    # 严禁用中间轮次瞬态欠标定缩紧的极小门限 (< min(tau_i_t, tau)) 封杀终解健康测点
+                    _eff_ft = max(_ft_v, min(tau_i_t, tau))
+                    tau_i_t = min(tau_i_t, _eff_ft)
             u_rel_i = math.sqrt(w_orig) * abs(rp) / max(tau_i_t, 1.0e-12) if np.isfinite(rp) else float("inf")
             if np.isfinite(rp) and math.sqrt(w_orig) * abs(rp) <= float(ratio) * tau_i_t:
                 ra_pos.append(pos_i)
@@ -1183,7 +1186,14 @@ def run_transactional_post_bdr_re_inclusion(
         if not ra_rows:
             return False, result, [], []
 
-        def _try_reinclusion_subset(sub_pos: List[int], sub_rows: List[int]) -> Tuple[bool, Any]:
+        passed_subset_from_full: List[int] = []
+
+        def _try_reinclusion_subset(
+            sub_pos: List[int],
+            sub_rows: List[int],
+            *,
+            record_passed_rows: bool = False,
+        ) -> Tuple[bool, Any]:
             snap = snapshot_fn() if snapshot_fn is not None else None
             acc_sub = False
             trial_sub = None
@@ -1210,29 +1220,41 @@ def run_transactional_post_bdr_re_inclusion(
                                 if _r_ra in removed_row_thresholds:
                                     _ft_sub = float(removed_row_thresholds[_r_ra])
                                     if np.isfinite(_ft_sub) and _ft_sub > 0.0:
-                                        tau_sub[_k_ra] = min(float(tau_sub[_k_ra]), _ft_sub)
+                                        _cur_t_sub = float(tau_sub[_k_ra])
+                                        tau_sub[_k_ra] = min(_cur_t_sub, max(_ft_sub, min(_cur_t_sub, tau)))
                         add_cap = (1.6 * max(float(objective_scale), 0.25)) * float(np.dot(tau_sub, tau_sub))
                         if np.isfinite(orig_obj):
                             obj_cap = max(orig_obj * 1.5 + 1.0e-2, orig_obj + add_cap)
                         else:
                             obj_cap = add_cap + 1.0e-2
+                        row_ok_mask = np.isfinite(u_new) & (u_new <= float(max_u_ratio) * tau_sub)
                         if (
-                            np.all(np.isfinite(u_new))
-                            and bool(np.all(u_new <= float(max_u_ratio) * tau_sub))
+                            bool(np.all(row_ok_mask))
                             and np.isfinite(trial_obj)
                             and trial_obj <= obj_cap
                         ):
                             acc_sub = True
+                        elif record_passed_rows and bool(np.any(row_ok_mask)):
+                            passed_subset_from_full.extend(
+                                int(sub_rows[_k_ok])
+                                for _k_ok in np.flatnonzero(row_ok_mask).tolist()
+                            )
                 return acc_sub, trial_sub
             finally:
                 if not acc_sub and rollback_fn is not None:
                     rollback_fn(snap)
 
-        ok_full, res_full = _try_reinclusion_subset(ra_pos, ra_rows)
+        ok_full, res_full = _try_reinclusion_subset(ra_pos, ra_rows, record_passed_rows=True)
         if ok_full:
             return True, res_full, ra_pos, ra_rows
-        # 整批重纳入未收敛或个别边缘行超限时，按归一化残差升序截取前 50% 最一致子集做一次渐进恢复，
-        # 避免因少数临界行拖累而整批放弃数十条健康测点。
+        # 整批试算中部分行已精确通过试算后残差门限时，优先直接验证该达标子集，避免个别真实坏点一票否决整批健康测点
+        if passed_subset_from_full and len(passed_subset_from_full) < len(ra_rows):
+            pass_set = set(passed_subset_from_full)
+            pass_pos = [pos_i for pos_i in ra_pos if int(removed_rows_by_pos[pos_i]) in pass_set]
+            ok_pass, res_pass = _try_reinclusion_subset(pass_pos, passed_subset_from_full)
+            if ok_pass:
+                return True, res_pass, pass_pos, passed_subset_from_full
+        # 整批重纳入未收敛或达标子集复验未过时，按归一化残差升序截取前 50% 最一致子集做一次渐进恢复
         if len(ra_rows) >= 4:
             half_n = max(1, len(ra_rows) // 2)
             row_order = sorted(range(len(ra_rows)), key=lambda k: ra_scores[k])[:half_n]
@@ -2123,6 +2145,16 @@ def apply_electric_bdr_screen_outcome(
             sliced_res = finalize_for_identify_fn(result, trial_factor)
             bad_items, normalized_sliced = estimator.identify_bad_data(sliced_res, base_threshold)
 
+    # 将 identify_bad_data 在切片表上记录的伪量测配对解封行号映射回基础量测表行号，防止错位保护
+    raw_unmasked_sl = getattr(estimator, "_last_unmasked_pseudo_rows", None)
+    if raw_unmasked_sl:
+        n_keep_u = int(keep_rows_cur.size)
+        estimator._last_unmasked_pseudo_rows = {
+            int(keep_rows_cur[int(r_u)])
+            for r_u in raw_unmasked_sl
+            if 0 <= int(r_u) < n_keep_u
+        }
+
     lev_pair = getattr(estimator, "_last_leverage_cache", None)
     if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(sliced_res) and lev_pair[1] is not None:
         full_lev = np.zeros(n_base, dtype=np.float64)
@@ -2894,7 +2926,12 @@ def run_initial_electric_bad_data_screen(
     bad_items: List[BadDataItem] = []
     init_fast_done = False
 
-    def _screen_once(res_cur: EstimateResult, fac_cur: Any, *, allow_refresh: bool = False) -> Tuple[str, List[BadDataItem], Optional[np.ndarray], Any]:
+    def _screen_once(
+        res_cur: EstimateResult,
+        fac_cur: Any,
+        *,
+        allow_refresh: bool = False,
+    ) -> Tuple[str, List[BadDataItem], Optional[np.ndarray], Any, Optional[np.ndarray]]:
         if (
             allow_refresh
             and fac_cur is None
@@ -2911,7 +2948,7 @@ def run_initial_electric_bad_data_screen(
                 key_by_H=key_by_H,
             )
         if fac_cur is None or res_cur.H is None:
-            return "no_factor", [], None, fac_cur
+            return "no_factor", [], None, fac_cur, None
         t0_scr = time.perf_counter() if getattr(estimator, "profile_enabled", False) else None
         r_thr = current_fast_row_thr_fn(res_cur, base_weights, active_mask)
         st, rows_hit, norms_hit = screen_initial_bad_data_fast(
@@ -2927,7 +2964,7 @@ def run_initial_electric_bad_data_screen(
         if st == "fast_clean":
             if t0_scr is not None and not getattr(res_cur, "_coarse_stopped", False):
                 estimator._record_profile_time("bad_data.total", time.perf_counter() - t0_scr)
-            return "fast_clean", [], norms_hit, fac_cur
+            return "fast_clean", [], norms_hit, fac_cur, r_thr
         if st == "candidates":
             items: List[BadDataItem] = []
             for r_pos, r_norm in zip(rows_hit.tolist(), norms_hit.tolist()):
@@ -2953,8 +2990,8 @@ def run_initial_electric_bad_data_screen(
                 dt = time.perf_counter() - t0_scr
                 estimator._record_profile_time("bad_data.gain_inverse", dt)
                 estimator._record_profile_time("bad_data.total", dt)
-            return "candidates", items, None, fac_cur
-        return st, [], None, fac_cur
+            return "candidates", items, None, fac_cur, r_thr
+        return st, [], None, fac_cur, r_thr
 
     if huber_warmup_items:
         bad_items = huber_warmup_items
@@ -2962,11 +2999,13 @@ def run_initial_electric_bad_data_screen(
     elif fast_init_screen_enabled and max_remove > 0 and result.H is not None:
         had_clean_init_fac = cur_factor is not None
         is_coarse_init = bool(getattr(result, "_coarse_stopped", False))
-        st_init, items_init, norms_init, cur_factor = _screen_once(
+        st_init, items_init, norms_init, cur_factor, r_thr_init = _screen_once(
             result,
             cur_factor,
             allow_refresh=(not had_clean_init_fac and is_coarse_init),
         )
+        if r_thr_init is not None:
+            cur_row_thr = r_thr_init
         if st_init == "fast_clean" and (bool(result.converged) or is_coarse_init):
             if not is_coarse_init:
                 # fast_clean 返回的是快速残差上界而非精确归一化残差，不标 full_normalized_valid=True 防止伪值入缓存
@@ -2992,7 +3031,11 @@ def run_initial_electric_bad_data_screen(
             if refined_ok:
                 cur_row_thr = None
                 if fast_init_screen_enabled and max_remove > 0 and result.H is not None and result.converged:
-                    st_ref2, items_ref2, norms_ref2, cur_factor = _screen_once(result, cur_factor, allow_refresh=True)
+                    st_ref2, items_ref2, norms_ref2, cur_factor, r_thr_ref2 = _screen_once(
+                        result, cur_factor, allow_refresh=True
+                    )
+                    if r_thr_ref2 is not None:
+                        cur_row_thr = r_thr_ref2
                     if st_ref2 == "fast_clean" and bool(result.converged) and not getattr(result, "_coarse_stopped", False):
                         bad_items = []
                         normalized = None

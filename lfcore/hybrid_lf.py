@@ -39,6 +39,7 @@ try:
     from lfcore.common import (
         DCACPortResult,
         LazyResultDict,
+        allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
         device_key as _lf_device_key,
         normalize_result_mode as _normalize_lf_result_mode,
@@ -2162,11 +2163,17 @@ class HybridPowerFlowCalc:
                         boundary_delta = controlled_value - plan.supply_temperature_set
                         residual[plan.heat_temperature_eq_row] -= source_flow * boundary_delta
                     else:
-                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异
+                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异；
+                        # 同时必须写入已累加的电侧平衡行雅可比导数，防止残差与雅可比失配。
                         residual[plan.eq_row] = (t_out - plan.supply_temperature_set) / max(
                             abs(plan.supply_temperature_set), 1.0
                         )
                         if jacobian is not None:
+                            if plan.electric.balance_row >= 0:
+                                for column, derivative in zip(electric_cols, electric_derivatives):
+                                    rows.append(plan.electric.balance_row)
+                                    cols.append(int(column))
+                                    data.append(-plan.electric.correction_sign * float(derivative))
                             rows.append(plan.eq_row)
                             cols.append(plan.state_col)
                             data.append(1.0 / max(abs(plan.supply_temperature_set), 1.0))
@@ -2263,11 +2270,17 @@ class HybridPowerFlowCalc:
                         boundary_delta = controlled_value - plan.supply_temperature_set
                         residual[plan.heat_temperature_eq_row] -= heat_flow * boundary_delta
                     else:
-                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异
+                        # 零流/微流时以固定出口设定温锚定控制量，避免雅可比对角退化奇异；
+                        # 同时必须写入已累加的气侧平衡行雅可比导数，防止残差与雅可比失配。
                         residual[plan.eq_row] = (t_out - plan.supply_temperature_set) / max(
                             abs(plan.supply_temperature_set), 1.0
                         )
                         if jacobian is not None:
+                            if plan.gas.balance_row >= 0:
+                                for column, derivative in zip(gas_cols, gas_derivatives):
+                                    rows.append(plan.gas.balance_row)
+                                    cols.append(int(column))
+                                    data.append(-plan.gas.correction_sign * float(derivative))
                             rows.append(plan.eq_row)
                             cols.append(plan.state_col)
                             data.append(1.0 / max(abs(plan.supply_temperature_set), 1.0))
@@ -2640,56 +2653,71 @@ class HybridPowerFlowCalc:
                 result.loads[name].flow = value
                 if new_ld_hp is not None:
                     result.loads[name].heat_power = new_ld_hp
-            # 若该负荷与压控源同节点（balance_row < 0），负荷流量变化增量由同节点压控源承担，同步更新源流量与热功率
-            delta_ld = float(value) - old_ld_flow
-            if endpoint.balance_row < 0 and abs(delta_ld) > 1.0e-12:
-                ld_node = int(network.load_node_pos[pos_ld])
-                p_srcs = np.flatnonzero(
-                    (network.source_node_pos == ld_node) & network.source_is_pressure_controlled
+            # 辅助函数：将同节点净缺口增量按 alpha 与流量限幅精确分配到同节点压控源并同步写回热功率
+            def _adjust_colocated_pressure_sources(node_pos_adj: int, delta_demand: float, exclude_src_pos: int = -1) -> None:
+                p_mask = (network.source_node_pos == node_pos_adj) & network.source_is_pressure_controlled
+                if exclude_src_pos >= 0 and exclude_src_pos < p_mask.size:
+                    p_mask = p_mask.copy()
+                    p_mask[exclude_src_pos] = False
+                p_srcs = np.flatnonzero(p_mask)
+                if p_srcs.size == 0:
+                    return
+                cur_sf = np.asarray(calc.source_flow[p_srcs], dtype=np.float64)
+                target_total = float(np.sum(cur_sf)) + float(delta_demand)
+                new_sf_vec = allocate_limited_residual(
+                    cur_sf,
+                    target_total,
+                    lower=network.source_flow_min[p_srcs],
+                    upper=network.source_flow_max[p_srcs],
+                    alpha=network.source_alpha[p_srcs],
                 )
-                if p_srcs.size > 0:
-                    share = delta_ld / float(p_srcs.size)
-                    for sp_i in p_srcs.tolist():
-                        new_sf = float(calc.source_flow[sp_i]) + share
-                        calc.source_flow[sp_i] = new_sf
-                        if "source_flow" in result.arrays:
-                            result.arrays["source_flow"][sp_i] = new_sf
-                        new_sp_hp = None
-                        if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[sp_i]):
-                            fw = float(network.medium.feedwater_enthalpy)
-                            hs = float(network.source_enthalpy_set[sp_i]) if new_sf >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[sp_i])])
-                            new_sp_hp = float(new_sf * (hs - fw) / 3.6)
-                        elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
-                            ts_sp_set = float(network.source_supply_temperature_set[sp_i]) if sp_i < len(network.source_supply_temperature_set) else float("nan")
-                            ts_sp = (
-                                ts_sp_set
-                                if (new_sf >= 0.0 and np.isfinite(ts_sp_set))
-                                else float(calc.supply_temperature[int(network.source_supply_node_pos[sp_i])])
-                            )
-                            tr_sp = float(calc.return_temperature[int(network.source_return_node_pos[sp_i])])
-                            if new_sf < -1.0e-10 and calc._reverse_source_returns_to_return_circuit(sp_i):
-                                tr_sp = float(network.source_return_temperature_set[sp_i])
-                            new_sp_hp = float(new_sf * float(network.medium.heat_capacity) * (ts_sp - tr_sp))
-                        if new_sp_hp is not None:
-                            if "source_heat_power" in result.arrays:
-                                result.arrays["source_heat_power"][sp_i] = new_sp_hp
-                            if bool(network.source_is_storage[sp_i]) and "storage_heat_power" in result.arrays:
-                                st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
-                                if st_rows_sp.size:
-                                    result.arrays["storage_heat_power"][int(st_rows_sp[0])] = new_sp_hp
-                        if bool(network.source_is_storage[sp_i]) and "storage_flow" in result.arrays:
+                for sp_i, new_sf_val in zip(p_srcs.tolist(), new_sf_vec.tolist()):
+                    new_sf = float(new_sf_val)
+                    calc.source_flow[sp_i] = new_sf
+                    if "source_flow" in result.arrays:
+                        result.arrays["source_flow"][sp_i] = new_sf
+                    new_sp_hp = None
+                    if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[sp_i]):
+                        fw = float(network.medium.feedwater_enthalpy)
+                        hs = float(network.source_enthalpy_set[sp_i]) if new_sf >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[sp_i])])
+                        new_sp_hp = float(new_sf * (hs - fw) / 3.6)
+                    elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
+                        ts_sp_set = float(network.source_supply_temperature_set[sp_i]) if sp_i < len(network.source_supply_temperature_set) else float("nan")
+                        ts_sp = (
+                            ts_sp_set
+                            if (new_sf >= 0.0 and np.isfinite(ts_sp_set))
+                            else float(calc.supply_temperature[int(network.source_supply_node_pos[sp_i])])
+                        )
+                        tr_sp = float(calc.return_temperature[int(network.source_return_node_pos[sp_i])])
+                        if new_sf < -1.0e-10 and calc._reverse_source_returns_to_return_circuit(sp_i):
+                            tr_sp = float(network.source_return_temperature_set[sp_i])
+                        new_sp_hp = float(new_sf * float(network.medium.heat_capacity) * (ts_sp - tr_sp))
+                    if new_sp_hp is not None:
+                        if "source_heat_power" in result.arrays:
+                            result.arrays["source_heat_power"][sp_i] = new_sp_hp
+                        if bool(network.source_is_storage[sp_i]) and "storage_heat_power" in result.arrays:
                             st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
                             if st_rows_sp.size:
-                                result.arrays["storage_flow"][int(st_rows_sp[0])] = new_sf
-                        s_nm = str(network.source_name[sp_i])
-                        s_col = result.storages if bool(network.source_is_storage[sp_i]) else result.sources
-                        if s_nm in s_col:
-                            s_col[s_nm].flow = new_sf
-                            if new_sp_hp is not None:
-                                s_col[s_nm].heat_power = new_sp_hp
+                                result.arrays["storage_heat_power"][int(st_rows_sp[0])] = new_sp_hp
+                    if bool(network.source_is_storage[sp_i]) and "storage_flow" in result.arrays:
+                        st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
+                        if st_rows_sp.size:
+                            result.arrays["storage_flow"][int(st_rows_sp[0])] = new_sf
+                    s_nm = str(network.source_name[sp_i])
+                    s_col = result.storages if bool(network.source_is_storage[sp_i]) else result.sources
+                    if s_nm in s_col:
+                        s_col[s_nm].flow = new_sf
+                        if new_sp_hp is not None:
+                            s_col[s_nm].heat_power = new_sp_hp
+
+            # 若该负荷与压控源同节点（balance_row < 0），负荷流量变化增量由同节点压控源按限幅分配承担
+            delta_ld = float(value) - old_ld_flow
+            if endpoint.balance_row < 0 and abs(delta_ld) > 1.0e-12:
+                _adjust_colocated_pressure_sources(int(network.load_node_pos[pos_ld]), delta_ld)
             return
 
         pos_src = int(endpoint.device_pos)
+        old_src_flow = float(calc.source_flow[pos_src])
         calc.source_flow[pos_src] = value
         if "source_flow" in result.arrays:
             result.arrays["source_flow"][pos_src] = value
@@ -2732,6 +2760,63 @@ class HybridPowerFlowCalc:
             collection[name].flow = value
             if new_src_hp is not None:
                 collection[name].heat_power = new_src_hp
+        # 若从属流量源与同节点压控源并列（balance_row < 0），流量源注入增加量需从同节点其他压控源扣减以严守节点流量守恒
+        delta_src = float(value) - old_src_flow
+        if endpoint.balance_row < 0 and abs(delta_src) > 1.0e-12:
+            src_node = int(network.source_node_pos[pos_src])
+            p_mask_s = (network.source_node_pos == src_node) & network.source_is_pressure_controlled
+            if 0 <= pos_src < p_mask_s.size:
+                p_mask_s = p_mask_s.copy()
+                p_mask_s[pos_src] = False
+            p_srcs_s = np.flatnonzero(p_mask_s)
+            if p_srcs_s.size > 0:
+                cur_sf_s = np.asarray(calc.source_flow[p_srcs_s], dtype=np.float64)
+                target_total_s = float(np.sum(cur_sf_s)) - delta_src
+                new_sf_s_vec = allocate_limited_residual(
+                    cur_sf_s,
+                    target_total_s,
+                    lower=network.source_flow_min[p_srcs_s],
+                    upper=network.source_flow_max[p_srcs_s],
+                    alpha=network.source_alpha[p_srcs_s],
+                )
+                for sp_i, new_sf_val in zip(p_srcs_s.tolist(), new_sf_s_vec.tolist()):
+                    new_sf = float(new_sf_val)
+                    calc.source_flow[sp_i] = new_sf
+                    if "source_flow" in result.arrays:
+                        result.arrays["source_flow"][sp_i] = new_sf
+                    new_sp_hp = None
+                    if network.steam and getattr(calc, "enthalpy", None) is not None and calc.enthalpy.size > int(network.source_node_pos[sp_i]):
+                        fw = float(network.medium.feedwater_enthalpy)
+                        hs = float(network.source_enthalpy_set[sp_i]) if new_sf >= 0.0 else float(calc.enthalpy[int(network.source_node_pos[sp_i])])
+                        new_sp_hp = float(new_sf * (hs - fw) / 3.6)
+                    elif network.thermal and getattr(calc, "supply_temperature", None) is not None and getattr(calc, "return_temperature", None) is not None:
+                        ts_sp_set = float(network.source_supply_temperature_set[sp_i]) if sp_i < len(network.source_supply_temperature_set) else float("nan")
+                        ts_sp = (
+                            ts_sp_set
+                            if (new_sf >= 0.0 and np.isfinite(ts_sp_set))
+                            else float(calc.supply_temperature[int(network.source_supply_node_pos[sp_i])])
+                        )
+                        tr_sp = float(calc.return_temperature[int(network.source_return_node_pos[sp_i])])
+                        if new_sf < -1.0e-10 and calc._reverse_source_returns_to_return_circuit(sp_i):
+                            tr_sp = float(network.source_return_temperature_set[sp_i])
+                        new_sp_hp = float(new_sf * float(network.medium.heat_capacity) * (ts_sp - tr_sp))
+                    if new_sp_hp is not None:
+                        if "source_heat_power" in result.arrays:
+                            result.arrays["source_heat_power"][sp_i] = new_sp_hp
+                        if bool(network.source_is_storage[sp_i]) and "storage_heat_power" in result.arrays:
+                            st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
+                            if st_rows_sp.size:
+                                result.arrays["storage_heat_power"][int(st_rows_sp[0])] = new_sp_hp
+                    if bool(network.source_is_storage[sp_i]) and "storage_flow" in result.arrays:
+                        st_rows_sp = np.flatnonzero(network.storage_source_pos == sp_i)
+                        if st_rows_sp.size:
+                            result.arrays["storage_flow"][int(st_rows_sp[0])] = new_sf
+                    s_nm = str(network.source_name[sp_i])
+                    s_col = result.storages if bool(network.source_is_storage[sp_i]) else result.sources
+                    if s_nm in s_col:
+                        s_col[s_nm].flow = new_sf
+                        if new_sp_hp is not None:
+                            s_col[s_nm].heat_power = new_sp_hp
 
     def _apply_final_coupling_endpoint_controls(self, ac_result, dc_result) -> None:
         for plan in self.energy_coupling_plans:
@@ -4632,19 +4717,25 @@ class HybridPowerFlowCalc:
         if domain in self.fluid_calcs:
             calc = self.fluid_calcs[domain]
             network = calc.network
-            if device_type.endswith(("Source", "Storage")):
+            # 归一化双回路热网设备别名（HeatSource2/HeatLoad2/HeatNode2/HeatStorage2）
+            norm_dt_tr = (
+                device_type[:-1]
+                if device_type in ("HeatSource2", "HeatLoad2", "HeatNode2", "HeatStorage2")
+                else device_type
+            )
+            if norm_dt_tr.endswith(("Source", "Storage")):
                 for pos, device in enumerate(network.sources):
-                    is_storage = device_type.endswith("Storage")
+                    is_storage = norm_dt_tr.endswith("Storage")
                     if (
                         bool(network.source_is_storage[pos]) == is_storage
                         and int(device.idx) == device_idx
                     ):
                         return float(calc.source_flow[pos]), "flow"
-            if device_type.endswith("Load"):
+            if norm_dt_tr.endswith("Load"):
                 for pos, device in enumerate(network.loads):
                     if int(device.idx) == device_idx:
                         return float(network.load_flow_set[pos]), "flow"
-            if device_type.endswith("Node"):
+            if norm_dt_tr.endswith("Node"):
                 for pos, device in enumerate(network.nodes):
                     if int(device.idx) == device_idx:
                         return float(calc.pressure[pos]), "pressure"

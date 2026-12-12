@@ -1281,6 +1281,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._jacobian_builder._assume_fixed_pattern = True
         self._initial_observability_cache = None
         self._observability_matrix_cache = None
+        self._real_voltage_observed_solver_pos_mask_cache = None
+        self._active_measurement_code_pos_cache = None
+        self._active_measurement_keys = None
+        self._active_measurement_key_cache = None
+        self._weak_direction_candidate_jacobian_cache = None
+        self._last_unmasked_pseudo_rows = set()
         self._measurement_plan_cache = {}
         self._active_measurement_plan_tables_cache = self._active_measurement_plan_tables(
             self.active_measurement_table
@@ -6041,6 +6047,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 pseudo_count=0,
             )
 
+        known_sr_dc: Optional[int] = None
         if (
             normal_matrix is None
             and normal_factor_diag is None
@@ -6048,6 +6055,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             and int(H.shape[0]) >= int(self.n_state)
         ):
             structural_rank = sparse_structural_rank(H)
+            known_sr_dc = int(structural_rank)
             if structural_rank == self.n_state:
                 result = enrich_observability_transparency(
                     ObservabilityResult(
@@ -6073,6 +6081,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self.n_state,
             normal_matrix=normal_matrix,
             normal_factor_diag=normal_factor_diag,
+            known_structural_rank=known_sr_dc,
         )
         raw_dc_num_def = int(max(0, deficiency))
         dc_struct_cert = False
@@ -8174,13 +8183,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
         cur_row_thr_key: Optional[Tuple[int, int, float, int]] = None
         cur_row_thr_epoch: int = 0
         demoted_pseudo_rows_dc: Set[int] = set()
+        self._last_unmasked_pseudo_rows = set()
 
         def _extract_dc_factor(res_obj: Optional[EstimateResult]):
             return extract_electric_bdr_factor(self, res_obj)
 
         def _current_fast_row_thr(res_obj: EstimateResult, w_cur: np.ndarray, act_cur: np.ndarray) -> Optional[np.ndarray]:
             nonlocal cur_row_thr, cur_row_thr_key
-            res_hash = int(np.sum(np.abs(res_obj.residual)) * 1e6) if (res_obj.residual is not None and res_obj.residual.size) else 0
+            if res_obj.residual is not None and res_obj.residual.size:
+                _r_abs_sum_d = float(np.sum(np.abs(res_obj.residual)))
+                res_hash = int(_r_abs_sum_d * 1e6) if math.isfinite(_r_abs_sum_d) else 0
+            else:
+                res_hash = 0
             thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)), (cur_row_thr_epoch << 20) ^ (res_hash & 0xFFFFF))
             if cur_row_thr is not None and cur_row_thr_key == thr_key:
                 return cur_row_thr
@@ -8217,9 +8231,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 active_mask=act_cur,
                 update_scale_memory=bool(res_obj.converged or getattr(res_obj, "_coarse_stopped", False)),
             )
-            cur_row_thr = r_thr
+            if cur_row_thr is not None and int(cur_row_thr.size) == n_base and int(r_thr.size) == n_base:
+                merged_thr = cur_row_thr.copy()
+                merged_thr[act_cur] = r_thr[act_cur]
+                cur_row_thr = merged_thr
+            else:
+                cur_row_thr = r_thr
             cur_row_thr_key = thr_key
-            return r_thr
+            return cur_row_thr
 
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round
         _meas_cap_base = n_real_meas if n_real_meas > 0 else n_base
@@ -8524,6 +8543,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         unconverged_stall_rounds = 0
         unconverged_total_rounds = 0
         iter_capped_stall_rounds = 0
+        consec_iter_capped_batch = 0
         rescue_rounds = 0
         min_unconv_obj_drop = max(4.0, 0.5 * float(threshold) * float(threshold))
 
@@ -9046,6 +9066,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     bad_items, sliced_norm_dc = self.identify_bad_data(final_res, base_threshold)
                     full_normalized_valid = True
                     keep_rows_cur = np.flatnonzero(active_mask)
+                    _raw_um_dc = getattr(self, "_last_unmasked_pseudo_rows", None)
+                    if _raw_um_dc:
+                        self._last_unmasked_pseudo_rows = {
+                            int(keep_rows_cur[int(r_u)])
+                            for r_u in _raw_um_dc
+                            if 0 <= int(r_u) < int(keep_rows_cur.size)
+                        }
                     if sliced_norm_dc is not None and int(np.asarray(sliced_norm_dc).size) == int(keep_rows_cur.size):
                         full_norm_dc = np.zeros(n_base, dtype=np.float64)
                         full_norm_dc[keep_rows_cur] = np.asarray(sliced_norm_dc, dtype=np.float64)
@@ -9285,6 +9312,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         is_pseudo=base_is_pseudo,
                         row_thresholds=cur_row_thr,
                         preserve_exact_unmasked=True,
+                        converged=bool(
+                            result.converged
+                            and not getattr(result, "_iter_capped", False)
+                            and not getattr(result, "_coarse_stopped", False)
+                        ),
                     )
                     if dec_rows_dc.size > 0:
                         reordered_dc: List[BadDataItem] = []
@@ -9483,6 +9515,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 if (round_idx <= 8 and rm_profile.bdr_skip_mid_alm and (len(valid_cands) - len(batch_rows)) >= 32)
                                 else None
                             )
+                            if consec_iter_capped_batch >= 3:
+                                mid_dc_iter_cap = None
                             _dc_batch_snap = snapshot_electric_bdr_runtime(self)
                             trial_result = self.estimate(
                                 base_plan_tables,
@@ -9505,7 +9539,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             trial_iter_capped = bool(getattr(trial_result, "_iter_capped", False))
                             prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                             cur_obj = float(trial_result.objective) if np.isfinite(trial_result.objective) else float("inf")
-                            trial_capped_ok = trial_iter_capped and np.isfinite(cur_obj) and (cur_obj <= prev_obj * 1.02 + 1e-6)
+                            if np.isfinite(prev_obj) and result.residual is not None and int(result.residual.size) == n_base:
+                                _b_arr_dc = np.asarray(batch_rows, dtype=np.intp)
+                                _rm_c_dc = 0.5 * float(np.dot(prev_weights[_b_arr_dc], np.asarray(result.residual[_b_arr_dc], dtype=np.float64) ** 2))
+                                prev_kept_obj = max(0.0, prev_obj - _rm_c_dc) if np.isfinite(_rm_c_dc) else prev_obj
+                            else:
+                                prev_kept_obj = prev_obj
+                            trial_capped_ok = (
+                                trial_iter_capped
+                                and np.isfinite(cur_obj)
+                                and (cur_obj <= prev_kept_obj * 1.02 + 1e-6)
+                                and float(getattr(trial_result, "max_correction", float("inf"))) <= 5e-2
+                            )
                             trial_conv_rejected = (
                                 (not trial_result.converged and not trial_capped_ok)
                                 if result.converged
@@ -9559,11 +9604,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 unconverged_stall_rounds = 0
                                 unconverged_total_rounds = 0
                                 iter_capped_stall_rounds = 0
+                                consec_iter_capped_batch = 0
                                 if _can_warm_start_from(trial_result):
                                     x0 = trial_result.x.copy()
                             elif trial_iter_capped:
-                                unconverged_stall_rounds = 0
-                                if np.isfinite(cur_obj) and np.isfinite(prev_obj) and cur_obj < 0.985 * prev_obj:
+                                consec_iter_capped_batch += 1
+                                if np.isfinite(cur_obj) and np.isfinite(prev_kept_obj) and cur_obj < 0.985 * prev_kept_obj:
+                                    unconverged_stall_rounds = 0
                                     iter_capped_stall_rounds = 0
                                 else:
                                     iter_capped_stall_rounds += 1
@@ -9578,6 +9625,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                         and (cur_obj < 0.95 * prev_obj or (prev_obj - cur_obj) >= min_unconv_obj_drop)
                                     )
                                     else (unconverged_stall_rounds + 1)
+                                )
+                            for _it_f in batch_items:
+                                _rp_f = int(getattr(_it_f, "row_pos", -1))
+                                _it_f._effective_threshold = (
+                                    float(cur_row_thr[_rp_f])
+                                    if (cur_row_thr is not None and 0 <= _rp_f < cur_row_thr.size and np.isfinite(cur_row_thr[_rp_f]) and float(cur_row_thr[_rp_f]) > 0.0)
+                                    else float(threshold)
                                 )
                             removed.extend(batch_items)
                             need_slice_finalize = True
@@ -9670,7 +9724,17 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 trial_single_capped = bool(getattr(trial_result, "_iter_capped", False))
                 prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                 cur_obj = float(trial_result.objective) if np.isfinite(trial_result.objective) else float("inf")
-                single_capped_ok = trial_single_capped and np.isfinite(cur_obj) and (cur_obj <= prev_obj * 1.02 + 1e-6)
+                if np.isfinite(prev_obj) and result.residual is not None and int(result.residual.size) == n_base:
+                    _rm_s_dc = 0.5 * float(prev_weights[remove_pos]) * (float(result.residual[remove_pos]) ** 2)
+                    prev_kept_s_dc = max(0.0, prev_obj - _rm_s_dc) if np.isfinite(_rm_s_dc) else prev_obj
+                else:
+                    prev_kept_s_dc = prev_obj
+                single_capped_ok = (
+                    trial_single_capped
+                    and np.isfinite(cur_obj)
+                    and (cur_obj <= prev_kept_s_dc * 1.02 + 1e-6)
+                    and float(getattr(trial_result, "max_correction", float("inf"))) <= 5e-2
+                )
                 single_conv_rejected = (
                     (not trial_result.converged and not single_capped_ok)
                     if result.converged
@@ -9720,6 +9784,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         )
                         else (unconverged_stall_rounds + 1)
                     )
+                worst._effective_threshold = (
+                    float(cur_row_thr[remove_pos])
+                    if (cur_row_thr is not None and 0 <= remove_pos < cur_row_thr.size and np.isfinite(cur_row_thr[remove_pos]) and float(cur_row_thr[remove_pos]) > 0.0)
+                    else float(threshold)
+                )
                 removed.append(worst)
                 need_slice_finalize = True
                 result = trial_result
@@ -9919,7 +9988,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             active_mask=active_mask,
             effective_base_weights=effective_base_weights,
             z_meas_base=z_meas_dc_ra,
-            base_threshold=float(base_threshold),
+            base_threshold=float(threshold),
             eval_residual_fn=lambda xv: self._measurement_residual(
                 z_meas_dc_ra, self.evaluate(xv, base_plan_tables), base_plan_tables
             ),

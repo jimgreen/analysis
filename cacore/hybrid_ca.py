@@ -16,6 +16,7 @@ for path in (ROOT_DIR, LFCORE_DIR):
 
 from algorithm_parameters import load_lf_parameters
 from efile_read import EBook, _read_efile_rows
+from model.effective_state import propagate_composite_run_states
 from lfcore.hybrid_lf import (
     HybridPowerFlowCalc,
     _read_lf_network_from_efile_rows,
@@ -616,18 +617,28 @@ def _contingency_rows(model_file: str | Path) -> Iterable[tuple[str, str, int, s
 
 
 def _contingency_entries_from_rows(efile_rows: dict):
+    # 先执行组合父设备到子设备的级联停运传播，跳过已被父设备级联退运的子设备，杜绝伪 N-1 扫描
+    eff_rows_res = propagate_composite_run_states(efile_rows) if efile_rows else {}
+    eff_rows = eff_rows_res[0] if isinstance(eff_rows_res, tuple) else eff_rows_res
     # 支持带后缀/空白的基表名归一化匹配（如 "ACBranch::1" / " ACBranch "）
     norm_blocks: dict[str, list[dict]] = {}
+    eff_blocks: dict[str, list[dict]] = {}
     for raw_key, blk in (efile_rows or {}).items():
         base_key = str(raw_key).split("::", 1)[0].split()[0].strip() if str(raw_key).strip() else str(raw_key)
         norm_blocks.setdefault(base_key, []).append(blk)
+        eff_blocks.setdefault(base_key, []).append(eff_rows.get(raw_key, blk))
     for table, source_table in _CONTINGENCY_TABLES:
         blocks = norm_blocks.get(table)
+        e_blocks = eff_blocks.get(table) or []
         if not blocks:
             continue
-        for block in blocks:
+        for blk_pos, block in enumerate(blocks):
             if not block:
                 continue
+            eff_blk = e_blocks[blk_pos] if blk_pos < len(e_blocks) else block
+            eff_hdr = list(eff_blk.get("header_list") or ()) if eff_blk else []
+            eff_rs_col = eff_hdr.index("run_stat") if "run_stat" in eff_hdr else None
+            eff_rlist = eff_blk.get("rows") or [] if eff_blk else []
             raw_header = block.get("header_list")
             if not raw_header:
                 continue
@@ -647,12 +658,15 @@ def _contingency_entries_from_rows(efile_rows: dict):
             run_stat_col = header.index("run_stat")
             idx_col = header.index("idx") if "idx" in header else None
             name_col = header.index("name") if "name" in header else None
-            for row in rows:
+            for r_i, row in enumerate(rows):
                 if len(row) <= run_stat_col:
                     # 已有 run_stat 表头但该数据行缺少尾部列：补齐至 run_stat_col 并默认置为在运 "1"，防 N-1 赋值 IndexError
                     row.extend([""] * (run_stat_col - len(row)))
                     row.append("1")
                 raw_stat = row[run_stat_col]
+                if eff_rs_col is not None and r_i < len(eff_rlist) and eff_rs_col < len(eff_rlist[r_i]):
+                    if int(_as_float(eff_rlist[r_i][eff_rs_col], 1)) != 1:
+                        continue
                 if int(_as_float(raw_stat, 1)) == 1 and _is_switch_closed_row(table, header, row):
                     raw_idx = row[idx_col] if (idx_col is not None and idx_col < len(row)) else None
                     idx = _as_idx(raw_idx)

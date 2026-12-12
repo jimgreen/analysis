@@ -1519,17 +1519,30 @@ def prefilter_multi_energy_coupling_measurements(
         # 若受控端相对设定值异号但从属端保持同向（如单端 CT/流量计极性反接），不得被幅值比自洽短路屏蔽！
         med_c_signed = float(np.median(zc_vals))
         med_d_signed = float(np.median(zd_vals))
-        dep_sp = getattr(plan, "dependent_setpoint", None)
-        has_dep_sp = dep_sp is not None and np.isfinite(float(dep_sp)) and abs(float(dep_sp)) > 1.0e-6
-        if has_sp and has_dep_sp:
-            expected_sign_rel = 1.0 if (float(sp) * float(dep_sp) >= 0.0) else -1.0
+        # 优先采用设备物理端口方向约定的 t1_dir_sign * t2_dir_sign 计算双端同异号基准；
+        # 其次兼容显式 sign_relation；最后在无方向约定时退化由双端设定值推导
+        t1_ds = getattr(plan, "t1_dir_sign", None)
+        t2_ds = getattr(plan, "t2_dir_sign", None)
+        if (
+            t1_ds is not None
+            and t2_ds is not None
+            and np.isfinite(float(t1_ds))
+            and np.isfinite(float(t2_ds))
+            and float(t1_ds) != 0.0
+            and float(t2_ds) != 0.0
+        ):
+            expected_sign_rel = 1.0 if (float(t1_ds) * float(t2_ds) >= 0.0) else -1.0
         else:
             raw_sign_rel = getattr(plan, "sign_relation", None)
-            expected_sign_rel = (
-                (1.0 if float(raw_sign_rel) >= 0.0 else -1.0)
-                if (raw_sign_rel is not None and np.isfinite(float(raw_sign_rel)) and float(raw_sign_rel) != 0.0)
-                else 1.0
-            )
+            if raw_sign_rel is not None and np.isfinite(float(raw_sign_rel)) and float(raw_sign_rel) != 0.0:
+                expected_sign_rel = 1.0 if float(raw_sign_rel) >= 0.0 else -1.0
+            else:
+                dep_sp = getattr(plan, "dependent_setpoint", None)
+                has_dep_sp = dep_sp is not None and np.isfinite(float(dep_sp)) and abs(float(dep_sp)) > 1.0e-6
+                if has_sp and has_dep_sp:
+                    expected_sign_rel = 1.0 if (float(sp) * float(dep_sp) >= 0.0) else -1.0
+                else:
+                    expected_sign_rel = 1.0
         signs_consistent = (med_c_signed * med_d_signed * expected_sign_rel) > 0.0
         ends_self_consistent = (p_lo > 1.0e-4) and ((p_hi / p_lo) <= 1.5) and signs_consistent
         sign_conflict = False

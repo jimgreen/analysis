@@ -198,6 +198,8 @@ MEAS_TYPE_TR_BALANCE = 61
 MEAS_TYPE_H_BALANCE = 62
 # 无源管段本构等式约束（流量–势能混合列式：Δπ - q|q|/c² = 0），属等式型虚拟量测
 MEAS_TYPE_PIPE_LAW = 63
+# 受控支路水力本构等式约束（压比/压差控制：π_j - r^p*π_i = 0 或 p_j - p_i - Δp = 0），与无源管 PIPE_LAW 严格解耦
+MEAS_TYPE_REG_LAW = 64
 
 MEAS_TYPE_CODES = {
     "UNKNOWN": MEAS_TYPE_UNKNOWN,
@@ -259,6 +261,7 @@ MEAS_TYPE_CODES = {
     "TR_BALANCE": MEAS_TYPE_TR_BALANCE,
     "H_BALANCE": MEAS_TYPE_H_BALANCE,
     "PIPE_LAW": MEAS_TYPE_PIPE_LAW,
+    "REG_LAW": MEAS_TYPE_REG_LAW,
 }
 MEAS_TYPE_NAMES = {code: name for name, code in MEAS_TYPE_CODES.items()}
 AC_ANGLE_MEAS_TYPE_NAMES = (

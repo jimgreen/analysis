@@ -798,18 +798,70 @@ class BaseElectricStateEstimator:
         cache = getattr(self, "_weak_direction_candidate_jacobian_cache", None)
         table = getattr(candidates, "table", None)
         cache_key = (id(candidates), id(table), len(candidates), self.n_state)
+        candidate_h = None
         if cache is not None and cache.get("key") == cache_key and cache.get("candidates") is candidates:
             candidate_h = cache["H"]
-        else:
+        # 跨轮稳定内容键缓存复用：多轮弱方向补盲中初始状态 x 不变，且后续每轮新生成的 candidates
+        # 均为首轮候选池删去已采纳行后的严格子集；按 (device_type_code, meas_type_code, device_pos)
+        # 打包 64 位整数键做向量化 searchsorted 行切片，消除重复重建稀疏雅可比导致 0% 命中的性能退化。
+        cand_packed_keys = None
+        if (
+            candidate_h is None
+            and table is not None
+            and getattr(table, "device_type_code", None) is not None
+            and getattr(table, "meas_type_code", None) is not None
+            and getattr(table, "device_pos", None) is not None
+            and int(len(candidates)) > 0
+        ):
+            dt_c = np.asarray(table.device_type_code, dtype=np.int64).reshape(-1)
+            mt_c = np.asarray(table.meas_type_code, dtype=np.int64).reshape(-1)
+            dp_c = np.asarray(table.device_pos, dtype=np.int64).reshape(-1)
+            if dt_c.size == candidate_count and mt_c.size == candidate_count and dp_c.size == candidate_count:
+                cand_packed_keys = ((dt_c & 0xFFFF) << 44) | ((mt_c & 0xFFFF) << 28) | (dp_c & 0x0FFFFFFF)
+                if (
+                    cache is not None
+                    and cache.get("n_state") == self.n_state
+                    and cache.get("pool_sorted_keys") is not None
+                    and cache.get("pool_H") is not None
+                    and cache.get("x_snap") is not None
+                    and np.array_equal(x, cache["x_snap"])
+                ):
+                    pool_sk = cache["pool_sorted_keys"]
+                    pool_ord = cache["pool_order"]
+                    if pool_sk.size >= candidate_count:
+                        pos_hit = np.searchsorted(pool_sk, cand_packed_keys)
+                        in_b = pos_hit < pool_sk.size
+                        if bool(np.all(in_b)) and bool(np.array_equal(pool_sk[pos_hit], cand_packed_keys)):
+                            matched_rows = pool_ord[pos_hit]
+                            pool_h = cache["pool_H"]
+                            candidate_h = pool_h[matched_rows]
+                            self._weak_direction_candidate_jacobian_cache = {
+                                **cache,
+                                "key": cache_key,
+                                "candidates": candidates,
+                                "H": candidate_h,
+                            }
+        if candidate_h is None:
             start = time.perf_counter() if self.profile_enabled else None
             candidate_h = self.jacobian_sparse(x, candidates)
             if start is not None:
                 self._record_profile_time("init.weak_direction_candidate_jacobian", time.perf_counter() - start)
-            self._weak_direction_candidate_jacobian_cache = {
+            new_cache: Dict[str, Any] = {
                 "key": cache_key,
                 "candidates": candidates,
                 "H": candidate_h,
+                "n_state": self.n_state,
             }
+            if cand_packed_keys is not None and getattr(candidate_h, "format", None) == "csr":
+                order_p = np.argsort(cand_packed_keys, kind="mergesort")
+                sorted_k = cand_packed_keys[order_p]
+                # 仅在候选键无重复时启用精确键->行号映射，确保零歧义
+                if sorted_k.size <= 1 or bool(np.all(sorted_k[1:] > sorted_k[:-1])):
+                    new_cache["pool_sorted_keys"] = sorted_k
+                    new_cache["pool_order"] = order_p
+                    new_cache["pool_H"] = candidate_h
+                    new_cache["x_snap"] = np.asarray(x, dtype=np.float64).copy()
+            self._weak_direction_candidate_jacobian_cache = new_cache
         start = time.perf_counter() if self.profile_enabled else None
         scores = np.abs(candidate_h @ direction)
         scores = np.asarray(scores, dtype=np.float64).reshape(-1)

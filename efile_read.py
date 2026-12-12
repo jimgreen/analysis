@@ -18,7 +18,24 @@ _SPECIAL_FLOAT_TOKENS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf",
 
 _STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
 _STRICT_FLOAT_RE = re.compile(r"^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$")
-_STRING_NAME_COLS = frozenset({"name", "device_name", "station", "station_name", "substation", "area_name", "zone_name"})
+_STRING_NAME_COLS = frozenset(
+    {
+        "name",
+        "device_name",
+        "dev_name",
+        "bus_name",
+        "t1_name",
+        "t2_name",
+        "parent_name",
+        "parent_type",
+        "dev_type",
+        "station",
+        "station_name",
+        "substation",
+        "area_name",
+        "zone_name",
+    }
+)
 
 
 def _looks_numeric_cell(value):
@@ -71,42 +88,44 @@ def _identity_cell(value):
 
 
 def _split_data_row(text):
-    """Split one E-file data row, preserving spaces inside paired single or double quotes."""
-    has_sq = "'" in text
-    has_dq = '"' in text
-    if not has_sq and not has_dq:
+    """Split one E-file data row, preserving spaces inside paired single or double quotes.
+
+    仅在 token 起始处遇到引号、且闭合引号后紧邻空白或行尾时将其识别为带引号字段，
+    避免名称中的撇号（如 O'Brien / Bus'1）破坏列边界或吞并后续字段。
+    """
+    if "'" not in text and '"' not in text:
         return text.split()
     stripped = text.strip()
     if not stripped:
         return []
-    if has_sq and not has_dq:
-        # 若单引号未成对闭合，回退常规空白切分避免正则整行粘连
-        if stripped.count("'") % 2 != 0:
-            return stripped.split()
-        return _QUOTED_SPLIT_RE.split(stripped)
-    # 含双引号或单双引号混合时使用线性状态机按引号外空白切分
     tokens = []
-    cur = []
-    quote_ch = None
-    for ch in stripped:
-        if quote_ch is not None:
-            cur.append(ch)
-            if ch == quote_ch:
-                quote_ch = None
-        elif ch in ("'", '"'):
-            quote_ch = ch
-            cur.append(ch)
-        elif ch.isspace():
-            if cur:
-                tokens.append("".join(cur))
-                cur = []
-        else:
-            cur.append(ch)
-    if quote_ch is not None:
-        # 引号未成对闭合，回退常规空白切分
-        return stripped.split()
-    if cur:
-        tokens.append("".join(cur))
+    n_len = len(stripped)
+    i = 0
+    while i < n_len:
+        while i < n_len and stripped[i].isspace():
+            i += 1
+        if i >= n_len:
+            break
+        ch = stripped[i]
+        if ch in ("'", '"'):
+            # 向后查找最近的“闭合引号后紧邻空白或行尾”位置
+            q = ch
+            j = i + 1
+            closed_pos = -1
+            while j < n_len:
+                if stripped[j] == q and (j + 1 == n_len or stripped[j + 1].isspace()):
+                    closed_pos = j
+                    break
+                j += 1
+            if closed_pos >= 0:
+                tokens.append(stripped[i : closed_pos + 1])
+                i = closed_pos + 1
+                continue
+            # 未找到合法成对闭合引号，退化为常规空白切分当前 token
+        start = i
+        while i < n_len and not stripped[i].isspace():
+            i += 1
+        tokens.append(stripped[start:i])
     return tokens
 
 
@@ -118,6 +137,11 @@ def _convert_cell(value):
         return value
     first = value[0]
     if first not in "+-.0123456789":
+        if value.strip().lower() in _SPECIAL_FLOAT_TOKENS:
+            try:
+                return float(value)
+            except ValueError:
+                return value
         return value
     if "." in value or "e" in value or "E" in value:
         try:
@@ -127,6 +151,11 @@ def _convert_cell(value):
     try:
         return int(value)
     except ValueError:
+        if value.strip().lower() in _SPECIAL_FLOAT_TOKENS:
+            try:
+                return float(value)
+            except ValueError:
+                return value
         return value
 
 
@@ -704,7 +733,8 @@ def _read_efile_rows(file_path):
         if first == "<":
             if line.startswith("</"):
                 close_name = line[2:-1].strip() if line.endswith(">") else line[2:].strip()
-                if block_name is not None and (not close_name or close_name == block_name.split()[0]):
+                close_tok = close_name.split()[0] if close_name else ""
+                if block_name is not None and (not close_tok or close_tok == block_name.split()[0]):
                     finish_block()
                     block_name = header = rows = rows_append = None
                 continue
@@ -867,14 +897,18 @@ def _infer_row_converters(header, rows):
     n_cols = len(header)
     if n_cols == 0:
         return []
-    # 抽样前若干非缺失行综合推断列类型，防止首行出现未知占位文本（如 "TBD"/"--"）将整列数值永久锁死为字符串
+    # 抽样前若干非缺失行综合推断列类型（施加 256 行扫描上限防全空列 O(N) 扫描）
     col_seen_int = [False] * n_cols
     col_seen_float = [False] * n_cols
+    col_seen_special_float = [False] * n_cols
     col_seen_str = [False] * n_cols
     col_samples = [0] * n_cols
     max_samples_per_col = 8
+    max_scan_rows = 256
     unresolved = n_cols
-    for row in rows:
+    for row_i, row in enumerate(rows):
+        if row_i >= max_scan_rows:
+            break
         for idx, sample in enumerate(row[:n_cols]):
             if col_samples[idx] >= max_samples_per_col:
                 continue
@@ -882,7 +916,10 @@ def _infer_row_converters(header, rows):
                 continue
             kind = _numeric_cell_kind(sample)
             if kind is float:
-                col_seen_float[idx] = True
+                if isinstance(sample, str) and sample.strip().lower() in _SPECIAL_FLOAT_TOKENS:
+                    col_seen_special_float[idx] = True
+                else:
+                    col_seen_float[idx] = True
             elif kind is int:
                 col_seen_int[idx] = True
             else:
@@ -898,6 +935,11 @@ def _infer_row_converters(header, rows):
         if col_name in _STRING_NAME_COLS:
             converters.append(_identity_cell)
         elif col_seen_float[idx]:
+            converters.append(_safe_float_cell)
+        elif col_seen_special_float[idx] and col_seen_int[idx]:
+            # 混合 nan/inf 与整型列保留逐单元解析，避免合法整型单元被整列强转为 float
+            converters.append(_convert_cell)
+        elif col_seen_special_float[idx]:
             converters.append(_safe_float_cell)
         elif col_seen_int[idx]:
             converters.append(_safe_int_cell)

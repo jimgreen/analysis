@@ -2634,18 +2634,15 @@ def build_ac_ppc_from_network(network) -> Dict:
             out[row, SWITCH_COLS["idx"]] = _int_value(dev, "idx")
             out[row, SWITCH_COLS["i_node"]] = _int_value(dev, "i_node")
             out[row, SWITCH_COLS["j_node"]] = _int_value(dev, "j_node")
-            status = _float_value(dev, "status", 1.0)
-            out[row, SWITCH_COLS["status"]] = status
-            out[row, SWITCH_COLS["closed_status_set"]] = _float_value(
-                dev,
-                "closed_status_set",
-                status,
-            )
-            out[row, SWITCH_COLS["closed_status"]] = _float_value(
-                dev,
-                "closed_status",
-                status,
-            )
+            # 复用 switching_status 共享归一化优先级：若未显式提供 closed_status_set/status_set 但设置了 closed_status=0，
+            # 必须继承 closed_status，避免将仅设 closed_status=0 的断开开关静默强制合闸。
+            from types import SimpleNamespace as _SNS
+            from model.switching_status import normalize_switching_device_fields as _norm_sw
+            _sw_tmp = _SNS()
+            _norm_sw(_sw_tmp, dev)
+            out[row, SWITCH_COLS["status"]] = float(_sw_tmp.status)
+            out[row, SWITCH_COLS["closed_status_set"]] = float(_sw_tmp.closed_status_set)
+            out[row, SWITCH_COLS["closed_status"]] = float(_sw_tmp.closed_status)
             out[row, SWITCH_COLS["run_stat"]] = _float_value(dev, "run_stat", 1.0)
         for attr in ("p", "q", "current"):
             _fill_float_column_if_present(out, devices, SWITCH_COLS[attr], attr)

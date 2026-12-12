@@ -337,6 +337,9 @@ def _resolve_lf_parameters(
     else:
         base = _default_lf_parameters()
         src = "builtin_default"
+    for _pname, _pval in (("tol", tol), ("max_iter", max_iter), ("min_voltage", min_voltage)):
+        if isinstance(_pval, bool):
+            raise ValueError(f"潮流参数 {_pname} 必须为数值而非布尔值")
     return (
         PowerFlowParameters(
             tol=float(base.tol if tol is None else tol),
@@ -373,6 +376,15 @@ def _resolve_se_parameters(
     else:
         base = _default_se_parameters()
         src = "builtin_default"
+    for _pname, _pval in (
+        ("tol", tol),
+        ("max_iter", max_iter),
+        ("bad_threshold", bad_threshold),
+        ("max_remove", max_remove),
+        ("max_remove_per_round", max_remove_per_round),
+    ):
+        if isinstance(_pval, bool):
+            raise ValueError(f"状态估计参数 {_pname} 必须为数值而非布尔值")
     overrides: Dict[str, Any] = {}
     if tol is not None:
         overrides["tol"] = float(tol)
@@ -516,34 +528,49 @@ def list_project_data_files(
     resolved_base = base_dir.resolve()
     proj_root = PROJECT_ROOT.resolve()
     discovered: List[Path] = []
+    max_walk_depth = 8
+    max_walk_entries = 10000
+    walk_entries = 0
+    base_parts_len = len(resolved_base.parts)
     for root_str, dir_names, file_names in os.walk(resolved_base):
         root_path = Path(root_str)
+        cur_depth = len(root_path.parts) - base_parts_len
+        if cur_depth >= max_walk_depth or walk_entries >= max_walk_entries:
+            dir_names[:] = []
+            if walk_entries >= max_walk_entries:
+                break
         # 实时剪枝跳过受保护源码目录及 .git / __pycache__，禁止遍历仓库源码
         pruned_dirs: List[str] = []
-        for dname in sorted(dir_names):
-            dlow = dname.lower()
-            if dlow.startswith(".") or dlow in {"__pycache__", "venv"}:
-                continue
-            cand_dir = root_path / dname
-            try:
-                if cand_dir.is_symlink():
-                    target_dir = cand_dir.resolve(strict=True)
-                    if not target_dir.is_relative_to(resolved_base):
-                        continue
-                rel_d = cand_dir.resolve(strict=False).relative_to(proj_root)
-                if rel_d.parts and rel_d.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
+        if cur_depth < max_walk_depth:
+            for dname in sorted(dir_names):
+                dlow = dname.lower()
+                if dlow.startswith(".") or dlow in {"__pycache__", "venv"}:
                     continue
-            except ValueError:
-                pass
-            except OSError:
-                continue
-            pruned_dirs.append(dname)
+                cand_dir = root_path / dname
+                try:
+                    if cand_dir.is_symlink():
+                        target_dir = cand_dir.resolve(strict=True)
+                        if not target_dir.is_relative_to(resolved_base):
+                            continue
+                    rel_d = cand_dir.resolve(strict=False).relative_to(proj_root)
+                    if rel_d.parts and rel_d.parts[0].lower() in _PROTECTED_SOURCE_SUBDIRS:
+                        continue
+                except ValueError:
+                    pass
+                except OSError:
+                    continue
+                pruned_dirs.append(dname)
         dir_names[:] = pruned_dirs
         for fname in sorted(file_names):
+            walk_entries += 1
+            if walk_entries > max_walk_entries:
+                break
             flow = fname.lower()
             if flow.startswith(".") or ".env" in flow:
                 continue
             discovered.append(root_path / fname)
+        if walk_entries >= max_walk_entries:
+            break
 
     for path in sorted(discovered):
         try:
@@ -1405,6 +1432,10 @@ def render_station_svg(
 
     with _materialize_input_file(model_file, model_text, suffix=".e", label="厂站 E-file") as path:
         graph = parse_station_graph(path)
+        if len(graph.nodes) > 4000 or len(graph.edges) > 6000:
+            raise ValueError(
+                f"厂站图规模超限（nodes={len(graph.nodes)}, edges={len(graph.edges)}），超出单站 SVG 渲染上限"
+            )
         layout = layout_station_graph(graph)
         svg_text = _render_svg_text(graph, layout, title=title)
 

@@ -21,6 +21,7 @@ from model.meas_type import (
     MEAS_TYPE_FLOW_BALANCE,
     MEAS_TYPE_H_BALANCE,
     MEAS_TYPE_PIPE_LAW,
+    MEAS_TYPE_REG_LAW,
     MEAS_TYPE_NAMES,
     MEAS_TYPE_P_AC,
     MEAS_TYPE_P_BALANCE,
@@ -562,6 +563,7 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
             | (mt_arr == MEAS_TYPE_TR_BALANCE)
             | (mt_arr == MEAS_TYPE_H_BALANCE)
             | (mt_arr == MEAS_TYPE_PIPE_LAW)
+            | (mt_arr == MEAS_TYPE_REG_LAW)
         )
         for _cpl_mt_name in ("ENERGY_BALANCE", "T1_CONTROL", "COUPLING_STATE_PRIOR"):
             _cpl_mt_code = MEAS_TYPE_CODES.get(_cpl_mt_name)
@@ -839,6 +841,26 @@ def enrich_observability_transparency(
         act = v_arr & np.isfinite(w_arr) & (w_arr > 0.0)
         if act.size > 0:
             is_ps = act & (st_arr == MEAS_STATUS_PSEUDO)
+            # 物理守恒与本构等式（如 PIPE_LAW/REG_LAW/FLOW_BALANCE/ENERGY_BALANCE 等）不属于补盲伪量测
+            mt_c_t = getattr(measurement_table, "meas_type_code", None)
+            if mt_c_t is not None and int(np.asarray(mt_c_t).size) == act.size:
+                mt_a_t = np.asarray(mt_c_t, dtype=np.int16)
+                is_eq_t = (
+                    (mt_a_t == MEAS_TYPE_P_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_Q_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_FLOW_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_P_LOSS_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_TS_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_TR_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_H_BALANCE)
+                    | (mt_a_t == MEAS_TYPE_PIPE_LAW)
+                    | (mt_a_t == MEAS_TYPE_REG_LAW)
+                )
+                is_ps = is_ps & (~is_eq_t)
+            mt_n_t = getattr(measurement_table, "meas_type", None)
+            if mt_n_t is not None and int(np.asarray(mt_n_t).size) == act.size:
+                mt_o_t = np.asarray(mt_n_t, dtype=object)
+                is_ps = is_ps & (mt_o_t != "ENERGY_BALANCE")
             n_pseudo_tbl = int(np.count_nonzero(is_ps))
             n_real_tbl = int(np.count_nonzero(act & (~is_ps)))
 

@@ -615,8 +615,9 @@ def _upper_csr_from_symmetric_csr(
     if not G_csr.has_sorted_indices:
         G_csr.sort_indices()
     indptr = G_csr.indptr
-    indices = G_csr.indices
-    data = G_csr.data
+    nnz = int(indptr[-1]) if indptr.size else 0
+    indices = G_csr.indices[:nnz]
+    data = G_csr.data[:nnz]
     row_nnz = np.diff(indptr)
     row_idx = np.repeat(np.arange(n, dtype=indices.dtype), row_nnz)
     upper_mask = indices >= row_idx
@@ -897,10 +898,13 @@ def build_upper_csr_from_aat(
         sup_keys = cached_pattern.get("sup_keys")
         if sup_keys is not None and int(G_csr.nnz) <= 2 * int(sup_keys.size):
             n = int(G_csr.shape[0])
+            nnz_g = int(G_csr.indptr[-1]) if G_csr.indptr.size else 0
+            g_indices_v = G_csr.indices[:nnz_g]
+            g_data_v = G_csr.data[:nnz_g]
             row_nnz = np.diff(G_csr.indptr)
-            row_idx = np.repeat(np.arange(n, dtype=G_csr.indices.dtype), row_nnz)
-            u_mask = G_csr.indices >= row_idx
-            sub_keys = row_idx[u_mask].astype(np.int64) * np.int64(n) + G_csr.indices[u_mask].astype(np.int64)
+            row_idx = np.repeat(np.arange(n, dtype=g_indices_v.dtype), row_nnz)
+            u_mask = g_indices_v >= row_idx
+            sub_keys = row_idx[u_mask].astype(np.int64) * np.int64(n) + g_indices_v[u_mask].astype(np.int64)
             if sub_keys.size == 0:
                 a_sup = np.zeros(sup_keys.size, dtype=np.float64)
                 if add_diag_beta:
@@ -911,12 +915,12 @@ def build_upper_csr_from_aat(
                 cached_pattern["last_sub"] = {
                     "nnz": int(G_csr.nnz),
                     "g_indptr": G_csr.indptr.copy(),
-                    "g_indices": G_csr.indices.copy(),
+                    "g_indices": g_indices_v.copy(),
                     "u_mask": u_mask,
                     "pos": pos,
                 }
                 a_sup = np.zeros(sup_keys.size, dtype=np.float64)
-                a_sup[pos] = G_csr.data[u_mask]
+                a_sup[pos] = g_data_v[u_mask]
                 if add_diag_beta:
                     a_sup[cached_pattern["ia"][:-1]] += beta
                 return cached_pattern["ia"], cached_pattern["ja"], a_sup, cached_pattern
@@ -980,14 +984,17 @@ def build_upper_csr_from_aat(
                 G_csr.sort_indices()
             g_has_beta = True
         # 纯 Python 回退：将 G_csr 上三角精确映射回严格符号超集 sup_keys，对角阻尼原位叠加至 ia[:-1]
+        nnz_g = int(G_csr.indptr[-1]) if G_csr.indptr.size else 0
+        g_indices_v = G_csr.indices[:nnz_g]
+        g_data_v = G_csr.data[:nnz_g]
         row_nnz = np.diff(G_csr.indptr)
-        row_idx = np.repeat(np.arange(n_rows, dtype=G_csr.indices.dtype), row_nnz)
-        u_mask = G_csr.indices >= row_idx
-        sub_keys = row_idx[u_mask].astype(np.int64) * np.int64(n_rows) + G_csr.indices[u_mask].astype(np.int64)
+        row_idx = np.repeat(np.arange(n_rows, dtype=g_indices_v.dtype), row_nnz)
+        u_mask = g_indices_v >= row_idx
+        sub_keys = row_idx[u_mask].astype(np.int64) * np.int64(n_rows) + g_indices_v[u_mask].astype(np.int64)
         a_val = np.zeros(sup_keys.size, dtype=np.float64)
         if sub_keys.size:
             pos = np.searchsorted(sup_keys, sub_keys)
-            a_val[pos] = G_csr.data[u_mask]
+            a_val[pos] = g_data_v[u_mask]
         if beta > 0.0 and not g_has_beta and has_full_diag and ia.size > 1:
             a_val[ia[:-1]] += beta
     new_pattern = {

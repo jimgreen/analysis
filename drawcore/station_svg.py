@@ -614,6 +614,9 @@ def _count_crossings(routes: dict[int, list[tuple[float, float]]]) -> int:
     for idx, route in routes.items():
         for segment in _segments(route):
             segs.append((idx, segment))
+    # 超过 1200 条线段时跳过 O(E^2) 全对交叉计数，防止超大站图触发平方级延迟
+    if len(segs) > 1200:
+        return -1
     count = 0
     for i, (left_idx, left) in enumerate(segs):
         for right_idx, right in segs[i + 1:]:
@@ -901,18 +904,28 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         if len(route) > 2:
             channel_index += 1
 
-    # 统计全部节点、单端注入符号与折线路径点的全局纵向包围盒，若顶边越界则统一向下平移
+    # 统计全部节点、单端注入符号与折线路径点的全局水平与纵向包围盒，防止左/顶裁切与右侧溢出
+    all_xs = [pos[0] for pos in positions.values()]
     all_ys = [pos[1] for pos in positions.values()]
     for pts in routes.values():
+        all_xs.extend(pt[0] for pt in pts)
         all_ys.extend(pt[1] for pt in pts)
     for inj in getattr(graph, "injections", ()):
         if inj.node in positions and inj.node in graph.nodes:
-            iy = positions[inj.node][1]
+            ix, iy = positions[inj.node]
+            all_xs.extend((ix - 36.0, ix + 36.0))
             node_side = graph.nodes[inj.node].side
             upward = (inj.kind == "generator" and node_side == "AC") or (
                 inj.kind != "generator" and node_side == "DC"
             )
             all_ys.append(iy - 56.0 if upward else iy + 56.0)
+    min_x_all = min(all_xs, default=x_margin)
+    shift_x_all = (40.0 - min_x_all) if min_x_all < 40.0 else 0.0
+    if shift_x_all > 0.0:
+        positions = {k: (px + shift_x_all, py) for k, (px, py) in positions.items()}
+        routes = {idx: [(px + shift_x_all, py) for px, py in pts] for idx, pts in routes.items()}
+    max_x_all = max((x_v + shift_x_all for x_v in all_xs), default=float(width))
+    width = int(max(float(width), max_x_all + x_margin + 240.0))
     min_y = min(all_ys, default=ac_bus_y)
     top_padding = 48.0
     shift_y = (top_padding - min_y) if min_y < top_padding else 0.0
