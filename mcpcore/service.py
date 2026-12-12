@@ -648,26 +648,28 @@ def inspect_efile(
         want_tables = set(table_names)
     with _materialize_input_file(file_path, efile_text, suffix=".e", label="E-file") as path:
         book = EBook(path)
+        merged_blocks = book.to_dict()
         tables: List[Dict[str, Any]] = []
         total_rows = 0
-        for name, block in book.data.items():
-            row_count = len(block.data)
+        for name, blk in merged_blocks.items():
+            blk_rows = list(blk.get("data") or [])
+            row_count = len(blk_rows)
             total_rows += row_count
             if want_tables is not None and name not in want_tables:
                 continue
             tables.append(
                 {
                     "table_name": name,
-                    "headers": list(block.header_list),
+                    "headers": list(blk.get("header_list") or []),
                     "row_count": row_count,
-                    "preview_rows": list(block.data[:limit]) if limit > 0 else [],
+                    "preview_rows": blk_rows[:limit] if limit > 0 else [],
                     "truncated": row_count > limit,
                 }
             )
         return _clean_json(
             {
                 "source": str(path) if file_path else "<inline>",
-                "table_count": len(book.data),
+                "table_count": len(merged_blocks),
                 "total_rows": total_rows,
                 "filtered_table_count": len(tables),
                 "tables": tables,
@@ -1306,12 +1308,14 @@ def run_contingency_analysis(
         out_n1 = validated_out_n1 if validated_out_n1 is not None else (tmp / "n1.rslt")
         out_info = validated_out_info if validated_out_info is not None else (tmp / "calc_info.e")
 
+        lf_params_ca, _lf_para_src_ca = _resolve_lf_parameters(
+            str(validated_para_file) if validated_para_file is not None else None
+        )
         ca_kwargs: Dict[str, Any] = {
             "scan_n1": bool(scan_n1),
             "allow_info_backup": False,
+            "parameters": lf_params_ca,
         }
-        if validated_para_file is not None:
-            ca_kwargs["parameter_file"] = validated_para_file
         n0_risks, n1_risks = run_hybrid_ca(
             m_path,
             l_path,

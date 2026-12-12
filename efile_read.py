@@ -264,8 +264,12 @@ class EBook():
                         if block_read is None:
                             raise SyntaxError(f"Unexpected closing tag at line {idx + 1} {line} in {file_path}")
                         close_name = line[2:-1].strip() if line.endswith('>') else line[2:].strip()
-                        close_base = close_name.split()[0] if close_name else ""
-                        block_base = block_read.name.split()[0] if block_read.name.strip() else block_read.name
+                        close_base = close_name.split("::", 1)[0].split()[0] if close_name else ""
+                        block_base = (
+                            block_read.name.split("::", 1)[0].split()[0]
+                            if block_read.name.strip()
+                            else block_read.name
+                        )
                         if not close_base or close_base == block_base:
                             _commit_block(block_read)
                             block_read = None
@@ -767,9 +771,12 @@ def _read_efile_rows(file_path):
         first = line[0]
         if first == "<":
             if line.startswith("</"):
+                if block_name is None:
+                    raise SyntaxError(f"Unexpected closing tag at line {idx + 1} {line} in {file_path}")
                 close_name = line[2:-1].strip() if line.endswith(">") else line[2:].strip()
-                close_tok = close_name.split()[0] if close_name else ""
-                if block_name is not None and (not close_tok or close_tok == block_name.split()[0]):
+                close_tok = close_name.split("::", 1)[0].split()[0] if close_name else ""
+                open_tok = block_name.split("::", 1)[0].split()[0] if block_name.strip() else block_name
+                if not close_tok or close_tok == open_tok:
                     finish_block()
                     block_name = header = rows = rows_append = None
                 continue

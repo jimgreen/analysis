@@ -139,6 +139,7 @@ def solve_box_pinned_with_lm_guard(
         auto_scale=auto_scale,
         constraint_col_mask=eff_cm,
     )
+    last_call_matched = bool(pin_ok)
     if pin_ok and cur_damp == 0.0 and needs_lm_guard_fn(dx_pin, strict_step=True):
         undamped_override_ok = accept_undamped_fn is not None and bool(accept_undamped_fn(dx_pin))
         if not undamped_override_ok:
@@ -157,8 +158,11 @@ def solve_box_pinned_with_lm_guard(
                     dx_pin = dx_lm
                     cur_damp = float(beta_try)
                     used_lm_guard = True
+                    last_call_matched = True
                     if not needs_lm_guard_fn(dx_pin, strict_step=False):
                         break
+                else:
+                    last_call_matched = False
     if not pin_ok:
         for beta_try in fallback_ladder:
             dx_lm, lm_ok = solve_box_pinned_normal_equations(
@@ -175,7 +179,16 @@ def solve_box_pinned_with_lm_guard(
                 dx_pin = dx_lm
                 pin_ok = True
                 cur_damp = float(beta_try)
+                last_call_matched = True
                 break
+            last_call_matched = False
+    if (not last_call_matched) and isinstance(box_pin_cache, dict):
+        cached_s = box_pin_cache.get("solver")
+        if cached_s is not None and hasattr(cached_s, "invalidate_cached_factor"):
+            try:
+                cached_s.invalidate_cached_factor()
+            except Exception:
+                pass
     return (dx_pin if pin_ok else None), bool(pin_ok), float(cur_damp), bool(used_lm_guard)
 
 
@@ -680,7 +693,15 @@ def finalize_electric_estimate_result(
             estimator._last_estimate_cholmod_factor = make_obj_cache_entry(H_out, cached_cholmod_factor_override)
         else:
             estimator._last_estimate_cholmod_factor = None
-        if H_orig is not None and not factor_deferred and not alm_did_update_x and factor_is_current_weights and last_factor_x_disp <= 0.15:
+        if (
+            H_orig is not None
+            and not factor_deferred
+            and not alm_did_update_x
+            and factor_is_current_weights
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
+            and last_factor_x_disp <= 0.15
+        ):
             if cf_matched:
                 lin_fac_cur = cf_entry[1]
             elif aat_solver is not None and aat_solver.last_linear_factor is not None:
@@ -692,10 +713,12 @@ def finalize_electric_estimate_result(
         )
         estimator._last_estimate_aat_runtime = (aat_solver, aat_plan) if (aat_solver is not None and aat_plan is not None) else None
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
-        # 回退至存在非零位移的历史线性因子或低秩 Woodbury 代理时，严禁误标 is_unscaled_undamped=True
+        # 回退至存在非零位移的历史线性因子、经缩放/阻尼因子或低秩 Woodbury 代理时，严禁误标 is_unscaled_undamped=True
         factor_at_final_x = (
-            float(last_factor_x_disp) <= 1.0e-12
-            and not getattr(snap_fac, "is_woodbury_solver", False)
+            cached_factor is not None
+            and float(last_factor_x_disp) <= 1.0e-12
+            and not getattr(cached_factor, "is_woodbury_solver", False)
+            and not getattr(cached_factor, "is_scaled", False)
         )
         snap_clean = bool(
             snap_fac is not None
@@ -730,6 +753,8 @@ def finalize_electric_estimate_result(
             and not factor_deferred
             and not alm_did_update_x
             and factor_is_current_weights
+            and float(step_damping) == 0.0
+            and not curvature_damping_active
             and last_factor_x_disp <= 0.15
         ):
             if aat_solver is not None and aat_solver.last_linear_factor is not None:

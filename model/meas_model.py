@@ -812,10 +812,19 @@ def measurement_table_from_measurements(
         table_size = int(table.idx.size)
         measurement_count = len(measurements)
         # 对非 TableBackedMeasurementList 且非 MeasurementTableView/MeasurementView 的普通 list（如 MeasurementList），
-        # 若调用方直接修改/替换了元素，不盲信旧 table；仅在确定为 table-backed 视图或元素未替换时直接复用
-        can_reuse_table = isinstance(measurements, (TableBackedMeasurementList, MeasurementTableView)) or (
-            isinstance(measurements, MeasurementView) and table_size == measurement_count
-        )
+        # 若调用方直接修改/替换了元素，不盲信旧 table；
+        # 对 MeasurementView 若其 table 直接指向 source.table，必须严格校验 rows 为恒等排列 0..N-1，防重排视图静默复用错序原表。
+        if isinstance(measurements, MeasurementView):
+            src_tbl = getattr(measurements.source, "table", None)
+            if table is src_tbl:
+                can_reuse_table = (
+                    table_size == measurement_count
+                    and bool(np.array_equal(measurements.rows, np.arange(table_size, dtype=np.int64)))
+                )
+            else:
+                can_reuse_table = table_size == measurement_count
+        else:
+            can_reuse_table = isinstance(measurements, (TableBackedMeasurementList, MeasurementTableView))
         if measurement_count == table_size and can_reuse_table:
             measurement_table_status_code(table)
             return table

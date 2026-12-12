@@ -6300,12 +6300,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._last_factor_snapshot = None
         active_weight_mask = (weight > 0.0) if weight_masked else None
         dc_constraint_col_mask = None
-        if weight.size > 0 and float(np.max(weight)) >= 1.0e6:
+        if weight.size > 0 and float(np.max(weight)) >= 1.0e5:
             _dc_tbl_c = self._common_measurement_plan_table(measurement_plan_tables).table
             if _dc_tbl_c is not None and int(_dc_tbl_c.idx.size) == weight.size:
+                _dc_dt_c = np.asarray(_dc_tbl_c.device_type_code, dtype=np.int16)
+                _dc_mt_c = np.asarray(_dc_tbl_c.meas_type_code, dtype=np.int16)
                 _cm_dc = (
-                    (np.asarray(_dc_tbl_c.device_type_code, dtype=np.int16) == DEVICE_TYPE_DCPowerBalance)
-                    & (weight >= 1.0e6)
+                    ((_dc_dt_c == DEVICE_TYPE_DCPowerBalance) | (_dc_mt_c == MEAS_TYPE_P_LOSS_BALANCE))
+                    & (weight >= 1.0e5)
                 )
                 if np.any(_cm_dc) and not np.all(_cm_dc):
                     dc_constraint_col_mask = _cm_dc
@@ -6362,9 +6364,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         return_factor_diag=False,
                         damping=0.0,
                         allow_slow_fallback=False,
+                        auto_scale=False,
                     )
-                    if dx_a is not None and dx_a.size == rhs_vec.size:
+                    if dx_a is not None and dx_a.size == rhs_vec.size and np.all(np.isfinite(dx_a)):
                         dx_u = dx_a
+                    elif hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
                 elif gain_cur is not None:
                     dx_g, _ = normal_solver.solve(gain_cur, rhs_vec, return_factor_diag=False)
                     if dx_g is not None and dx_g.size == rhs_vec.size:
@@ -7242,7 +7247,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 ):
                     diag_g_st = (
                         aat_solver.unregularized_diagonal()
-                        if (normal_operand is not None and aat_solver is not None)
+                        if (
+                            normal_operand is not None
+                            and aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_frozen_step
+                        )
                         else None
                     )
                     if diag_g_st is None and normal_operand is not None:
@@ -7507,7 +7517,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if box_kkt_stagnation_streak >= 3:
                     diag_g_bk = None
                     if normal_operand is not None:
-                        diag_g_bk = aat_solver.unregularized_diagonal() if aat_solver is not None else None
+                        diag_g_bk = (
+                            aat_solver.unregularized_diagonal()
+                            if (
+                                aat_solver is not None
+                                and not used_box_pin_step
+                                and not used_frozen_step
+                            )
+                            else None
+                        )
                         if diag_g_bk is None:
                             diag_g_bk = sparse_row_sq_sum(normal_operand)
                     elif gain is not None:
@@ -8189,6 +8207,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         base_elec_groups = build_electric_measurement_group_ids(
             base_table,
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+            min_rows=1,
         )
         threshold, _ = compute_adaptive_bad_threshold(
             base_threshold,
@@ -9452,11 +9471,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 reordered_dc.append(it_d)
                         if reordered_dc:
                             candidates = _prioritize_unconverged_candidates(reordered_dc)
+            _n_strong_dc = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
             auto_burst_dc = (
                 (_raw_max_remove is None and self.params.max_remove is None)
                 and _meas_cap_base >= 300
                 and burst_max_per_round > max_remove_per_round
-                and sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor) > max_remove_per_round
+                and _n_strong_dc > max_remove_per_round
+            )
+            auto_round_burst_dc = (
+                (_raw_max_per_round is None and getattr(self.params, "max_remove_per_round", None) is None)
+                and (not auto_burst_dc)
+                and _meas_cap_base >= 80
+                and _n_strong_dc >= max(int(max_remove_per_round) + 1, 4)
             )
             eff_total_cap = (
                 burst_max_remove
@@ -9466,7 +9492,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
             eff_round_cap = (
                 burst_max_per_round
                 if auto_burst_dc
-                else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+                else (
+                    max(int(burst_max_per_round), int(max_remove_per_round), 10)
+                    if auto_round_burst_dc
+                    else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+                )
             )
             remaining_quota = eff_total_cap - len(removed)
             cur_H_csr = (

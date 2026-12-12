@@ -219,26 +219,32 @@ def sparse_row_sq_sum(
             return np.empty(0, dtype=np.float64)
         if int(M.nnz) <= 0:
             return np.zeros(n_rows, dtype=np.float64)
+        if not getattr(M, "has_canonical_format", True):
+            M = M.copy()
+            M.sum_duplicates()
         fmt = getattr(M, "format", None)
         cw = np.asarray(col_weights, dtype=np.float64).ravel() if col_weights is not None else None
         if fmt == "csr":
-            vals = np.asarray(M.data, dtype=np.float64)
+            indptr = M.indptr
+            nnz_used = int(indptr[-1])
+            vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
             vals = vals * vals
             if cw is not None:
-                vals = vals * cw[M.indices]
-            indptr = M.indptr
+                vals = vals * cw[M.indices[:nnz_used]]
             non_empty = np.diff(indptr) > 0
             out = np.zeros(n_rows, dtype=np.float64)
             if np.any(non_empty):
                 out[non_empty] = np.add.reduceat(vals, indptr[:-1][non_empty])
             return out
         if fmt == "csc":
-            vals = np.asarray(M.data, dtype=np.float64)
+            nnz_used = int(M.indptr[-1])
+            vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
             vals = vals * vals
+            idx_used = M.indices[:nnz_used]
             if cw is not None:
-                tmp = SP_CSC_MATRIX((vals, M.indices, M.indptr), shape=M.shape, copy=False)
+                tmp = SP_CSC_MATRIX((vals, idx_used, M.indptr), shape=M.shape, copy=False)
                 return np.asarray(tmp @ cw, dtype=np.float64).ravel()
-            return np.asarray(np.bincount(M.indices, weights=vals, minlength=n_rows), dtype=np.float64)
+            return np.asarray(np.bincount(idx_used, weights=vals, minlength=n_rows), dtype=np.float64)
         coo = M.tocoo()
         vals = np.asarray(coo.data, dtype=np.float64)
         vals = vals * vals
@@ -270,26 +276,32 @@ def sparse_col_sq_sum(
             return np.empty(0, dtype=np.float64)
         if int(M.nnz) <= 0:
             return np.zeros(n_cols, dtype=np.float64)
+        if not getattr(M, "has_canonical_format", True):
+            M = M.copy()
+            M.sum_duplicates()
         fmt = getattr(M, "format", None)
         rw = np.asarray(row_weights, dtype=np.float64).ravel() if row_weights is not None else None
         if fmt == "csc":
-            vals = np.asarray(M.data, dtype=np.float64)
+            indptr = M.indptr
+            nnz_used = int(indptr[-1])
+            vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
             vals = vals * vals
             if rw is not None:
-                vals = vals * rw[M.indices]
-            indptr = M.indptr
+                vals = vals * rw[M.indices[:nnz_used]]
             non_empty = np.diff(indptr) > 0
             out = np.zeros(n_cols, dtype=np.float64)
             if np.any(non_empty):
                 out[non_empty] = np.add.reduceat(vals, indptr[:-1][non_empty])
             return out
         if fmt == "csr":
-            vals = np.asarray(M.data, dtype=np.float64)
+            nnz_used = int(M.indptr[-1])
+            vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
             vals = vals * vals
+            idx_used = M.indices[:nnz_used]
             if rw is not None:
-                tmp = SP_CSR_MATRIX((vals, M.indices, M.indptr), shape=M.shape, copy=False)
+                tmp = SP_CSR_MATRIX((vals, idx_used, M.indptr), shape=M.shape, copy=False)
                 return np.asarray(tmp.T @ rw, dtype=np.float64).ravel()
-            return np.asarray(np.bincount(M.indices, weights=vals, minlength=n_cols), dtype=np.float64)
+            return np.asarray(np.bincount(idx_used, weights=vals, minlength=n_cols), dtype=np.float64)
         coo = M.tocoo()
         vals = np.asarray(coo.data, dtype=np.float64)
         vals = vals * vals
@@ -3164,7 +3176,7 @@ class CholmodAAtNormalEquationSolver:
                             ratio_c = diag_g / np.maximum(diag_metric, 1.0e-12)
                             if float(np.max(ratio_c)) > 1.0e3:
                                 use_constraint_aware = True
-                nz_diag = diag_g[diag_g > 1e-12]
+                nz_diag = diag_g[np.isfinite(diag_g) & (diag_g > 1e-12)]
                 diag_ratio = (float(nz_diag.max()) / float(nz_diag.min())) if nz_diag.size >= 2 else 1.0
                 cached_col_scale = None
                 if use_pardiso_scaled_opt and a_content_key is not None:
@@ -3212,7 +3224,8 @@ class CholmodAAtNormalEquationSolver:
                 if cached_col_scale is not None:
                     col_scale = cached_col_scale
                 else:
-                    col_scale = 1.0 / np.sqrt(np.maximum(diag_metric, 1e-12))
+                    safe_dm = np.where(np.isfinite(diag_metric) & (diag_metric > 1e-12), diag_metric, 1.0)
+                    col_scale = 1.0 / np.sqrt(safe_dm)
                     if use_pardiso_scaled_opt and a_content_key is not None and self._scaled_metric_cache is not None:
                         self._scaled_metric_cache = self._scaled_metric_cache[:6] + (col_scale,)
                 if use_pardiso_scaled_opt:
@@ -4322,20 +4335,25 @@ def _measurement_leverage_from_selected_inv(
                     lo = z_indptr[u_ca].astype(np.int64, copy=True)
                     hi = z_indptr[u_ca + 1].astype(np.int64, copy=True)
                     col_hi = hi.copy()
-                    max_span = int(np.max(hi - lo)) if lo.size else 0
-                    steps = int(max_span.bit_length()) if max_span > 0 else 0
-                    for _ in range(steps):
-                        mid = (lo + hi) >> 1
-                        safe_mid = np.minimum(mid, col_hi - 1)
-                        active_step = lo < hi
-                        lt = active_step & (z_indices[safe_mid] < u_cb)
-                        lo = np.where(lt, mid + 1, lo)
-                        hi = np.where(active_step & ~lt, mid, hi)
-                    u_pos = lo
-                    u_hit = u_pos < col_hi
-                    if np.any(u_hit):
-                        u_hit_idx = np.flatnonzero(u_hit)
-                        u_hit[u_hit_idx] = z_indices[u_pos[u_hit_idx]] == u_cb[u_hit_idx]
+                    if z_indices.size == 0:
+                        u_pos = lo
+                        u_hit = np.zeros(uniq_q.size, dtype=bool)
+                    else:
+                        max_z_idx = int(z_indices.size) - 1
+                        max_span = int(np.max(hi - lo)) if lo.size else 0
+                        steps = int(max_span.bit_length()) if max_span > 0 else 0
+                        for _ in range(steps):
+                            mid = (lo + hi) >> 1
+                            safe_mid = np.clip(mid, 0, max_z_idx)
+                            active_step = lo < hi
+                            lt = active_step & (z_indices[safe_mid] < u_cb)
+                            lo = np.where(lt, mid + 1, lo)
+                            hi = np.where(active_step & ~lt, mid, hi)
+                        u_pos = lo
+                        u_hit = u_pos < col_hi
+                        if np.any(u_hit):
+                            u_hit_idx = np.flatnonzero(u_hit)
+                            u_hit[u_hit_idx] = z_indices[u_pos[u_hit_idx]] == u_cb[u_hit_idx]
                 else:
                     z_cols = np.repeat(np.arange(n, dtype=np.int64), np.diff(Z_low.indptr))
                     z_keys = (z_cols << 32) | Z_low.indices.astype(np.int64)
@@ -4494,7 +4512,8 @@ def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
     diag_g = np.asarray(G.diagonal(), dtype=np.float64)
     pos_d = diag_g[np.isfinite(diag_g) & (diag_g > 0.0)]
     floor_d = float(np.min(pos_d)) * 1.0e-12 if pos_d.size else 1.0
-    s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > floor_d), diag_g, max(floor_d, 1.0e-300)))
+    eff_floor_d = max(floor_d, 1.0e-300)
+    s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > eff_floor_d), diag_g, eff_floor_d))
     S = SP_DIAGS(s_vec, format="csc")
     G_eq = (S @ G @ S).tocsc()
     attempts = [
@@ -5237,11 +5256,15 @@ def _jacobi_diagonal_leverage_bounds(H_csr, w_pos: np.ndarray) -> Tuple[np.ndarr
     if m <= 0 or n <= 0 or int(H_csr.nnz) == 0:
         z = np.zeros(max(0, m), dtype=np.float64)
         return z, z.copy()
+    if not getattr(H_csr, "has_canonical_format", True):
+        H_csr = H_csr.copy()
+        H_csr.sum_duplicates()
     indptr = H_csr.indptr
-    indices = H_csr.indices
+    nnz_used = int(indptr[-1])
+    indices = H_csr.indices[:nnz_used]
     row_counts = np.diff(indptr)
     entry_rows = np.repeat(np.arange(m, dtype=np.intp), row_counts)
-    h2 = np.asarray(H_csr.data, dtype=np.float64) ** 2
+    h2 = np.asarray(H_csr.data[:nnz_used], dtype=np.float64) ** 2
     wh2 = w_pos[entry_rows] * h2
     d_col = np.bincount(indices, weights=wh2, minlength=n).astype(np.float64, copy=False)
     elem_ratio = wh2 / np.maximum(d_col[indices], 1.0e-30)
@@ -6855,12 +6878,12 @@ def compute_adaptive_bad_threshold(
                 # 基于样本量极值统计 FWER 比值连续抬升率通道非孤峰地板（零规模硬门控），过滤超大网正常高斯尾部
                 non_sp_floor_u = np.minimum(0.55 * tau_base, non_sp_floor_u * _rate_fwer_mul_u)
                 if _has_mu_u:
-                    small_rel_rate_u = (norm_bm_u >= tau_nom_floor_u) & ((raw_r_bm / ref_mag_bm) < 0.08)
+                    small_rel_rate_u = np.isfinite(raw_r_bm) & (norm_bm_u >= tau_nom_floor_u) & ((raw_r_bm / ref_mag_bm) < 0.08)
                     non_sp_floor_u = np.where(small_rel_rate_u, np.maximum(non_sp_floor_u, tau_scale), non_sp_floor_u)
             elif _has_mu_u:
                 # 势变量通道（PRESSURE/V/T）欠标定下穿物理显著性护栏：
-                # 非极端孤峰且物理相对偏离 < 16% 的亚标称测点严禁下穿用户标称门限 tau_scale（杜绝水/气/氢管网 1.5~3.9σ 正常/轻扰压力误杀）
-                small_rel_pot_u = (norm_bm_u < tau_scale) & ((raw_r_bm / ref_mag_bm) < 0.16)
+                # 非极端孤峰且物理相对偏离 < 16% 的测点门限保底用户标称门限 tau_scale（连续单调，严禁在 tau_scale 处断崖跳跌）
+                small_rel_pot_u = np.isfinite(raw_r_bm) & (norm_bm_u >= tau_nom_floor_u) & ((raw_r_bm / ref_mag_bm) < 0.16)
                 non_sp_floor_u = np.where(small_rel_pot_u, np.maximum(non_sp_floor_u, tau_scale), non_sp_floor_u)
             eff_floor_u = np.where(
                 extreme_spike_u,
@@ -7062,10 +7085,10 @@ def compute_adaptive_bad_threshold(
                 if is_rate_gu:
                     non_sp_floor_gu = np.minimum(0.55 * tau_base, non_sp_floor_gu * _rate_fwer_mul_gu)
                     if _has_mu_u:
-                        small_rel_rate_gu = (norm_unc_u >= tau_nom_floor_gu) & ((raw_r_gu / ref_mag_gu) < 0.08)
+                        small_rel_rate_gu = np.isfinite(raw_r_gu) & (norm_unc_u >= tau_nom_floor_gu) & ((raw_r_gu / ref_mag_gu) < 0.08)
                         non_sp_floor_gu = np.where(small_rel_rate_gu, np.maximum(non_sp_floor_gu, tau_scale), non_sp_floor_gu)
                 elif _has_mu_u:
-                    small_rel_pot_gu = (norm_unc_u < tau_scale) & ((raw_r_gu / ref_mag_gu) < 0.16)
+                    small_rel_pot_gu = np.isfinite(raw_r_gu) & (norm_unc_u >= tau_nom_floor_gu) & ((raw_r_gu / ref_mag_gu) < 0.16)
                     non_sp_floor_gu = np.where(small_rel_pot_gu, np.maximum(non_sp_floor_gu, tau_scale), non_sp_floor_gu)
                 eff_floor_gu = np.where(
                     extreme_spike_gu,
@@ -7973,14 +7996,21 @@ def exact_leverage_for_candidate_rows(
                         Y_sp = cholmod_factor.solve_L(B_perm, use_LDLt_decomposition=False)
                         if is_sparse_matrix(Y_sp):
                             Y_csc = Y_sp if getattr(Y_sp, "format", None) == "csc" else Y_sp.tocsc()
-                            if Y_csc.shape == (n, k) and np.all(np.isfinite(Y_csc.data)):
-                                y_sq = Y_csc.data * Y_csc.data
-                                csum = np.empty(y_sq.size + 1, dtype=np.float64)
-                                csum[0] = 0.0
-                                if y_sq.size:
-                                    np.cumsum(y_sq, out=csum[1:])
-                                lev[:] = csum[Y_csc.indptr[1:]] - csum[Y_csc.indptr[:-1]]
-                                return lev
+                            if not getattr(Y_csc, "has_canonical_format", True):
+                                Y_csc = Y_csc.copy()
+                                Y_csc.sum_duplicates()
+                            if Y_csc.shape == (n, k):
+                                nnz_y = int(Y_csc.indptr[-1])
+                                y_dat = np.asarray(Y_csc.data[:nnz_y], dtype=np.float64)
+                                if np.all(np.isfinite(y_dat)):
+                                    # 独立列分段 reduceat 归约，彻底消除全局浮点 cumsum 差分跨列相消与 Inf-Inf=NaN 穿透
+                                    y_sq = y_dat * y_dat
+                                    lev[:] = 0.0
+                                    non_empty_y = np.diff(Y_csc.indptr) > 0
+                                    if np.any(non_empty_y):
+                                        lev[non_empty_y] = np.add.reduceat(y_sq, Y_csc.indptr[:-1][non_empty_y])
+                                    if np.all(np.isfinite(lev)):
+                                        return lev
                         else:
                             y_arr = np.asarray(Y_sp, dtype=np.float64)
                             if y_arr.ndim == 1:
@@ -10557,8 +10587,14 @@ def observability_rank_details(
             H_svd_eq[:, nz_svd] /= col_norms_svd[nz_svd][None, :]
             H_svd_eq[:, ~nz_svd] = 0.0
             _, singular_values, vh = np.linalg.svd(H_svd_eq, full_matrices=need_full_vh_svd)
+        elif not np.all(np.isfinite(H_for_svd)):
+            weak_nf = [(i, 1.0) for i in range(min(10, state_count))]
+            return 0, state_count, np.array([], dtype=np.float64), weak_nf
         else:
             _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=need_full_vh_svd)
+    elif not np.all(np.isfinite(H_for_svd)):
+        weak_nf = [(i, 1.0) for i in range(min(10, state_count))]
+        return 0, state_count, np.array([], dtype=np.float64), weak_nf
     else:
         _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=need_full_vh_svd)
     rank, _ = _rank_from_singular_values(singular_values, H.shape)
@@ -11474,7 +11510,8 @@ def _solve_normal_equations_no_cholmod(
         diag_g = np.asarray(gain_csc.diagonal(), dtype=np.float64)
         pos_d = diag_g[np.isfinite(diag_g) & (diag_g > 0.0)]
         floor_d = float(np.min(pos_d)) * 1.0e-12 if pos_d.size else 1.0
-        s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > floor_d), diag_g, max(floor_d, 1.0e-300)))
+        eff_floor_d = max(floor_d, 1.0e-300)
+        s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > eff_floor_d), diag_g, eff_floor_d))
         S_csc = SP_DIAGS(s_vec, format="csc")
         G_eq = (S_csc @ gain_csc @ S_csc).tocsc()
         rhs_arr = np.asarray(rhs, dtype=np.float64)
@@ -11935,17 +11972,12 @@ def select_island_fixed_voltage_reference_buses(
     # 快速向量化路径：样本数 < 3（或 tol <= 0）按权重前缀和一步算加权均值，避免异权同母线被低权偏置表拉偏
     small_mask = (group_counts < 3) if tol > 0.0 else np.ones(group_counts.size, dtype=bool)
     if np.any(small_mask):
-        w_csum = np.empty(sw.size + 1, dtype=np.float64)
-        w_csum[0] = 0.0
-        np.cumsum(sw, out=w_csum[1:])
-        wv_csum = np.empty(sv.size + 1, dtype=np.float64)
-        wv_csum[0] = 0.0
-        np.cumsum(sw * sv, out=wv_csum[1:])
+        # 按独立分组 reduceat 归约，彻底消除跨孤岛大权重差异引起的浮点 cumsum 差分相消归零
+        w_grp = np.add.reduceat(sw, starts)
+        wv_grp = np.add.reduceat(sw * sv, starts)
         s_idx = np.flatnonzero(small_mask)
-        s_starts = starts[s_idx]
-        s_ends = ends[s_idx]
-        s_wsum = np.maximum(w_csum[s_ends] - w_csum[s_starts], 1.0e-12)
-        s_means = (wv_csum[s_ends] - wv_csum[s_starts]) / s_wsum
+        s_wsum = np.maximum(w_grp[s_idx], 1.0e-12)
+        s_means = wv_grp[s_idx] / s_wsum
         np.clip(s_means, v_lo, v_hi, out=s_means)
         for c_id, ref_v in zip(group_comps[s_idx].tolist(), s_means.tolist()):
             out[int(c_id)] = float(ref_v)
@@ -12313,6 +12345,18 @@ def run_huber_irls_warmup(
                 aat_solver._reset_pardiso()
             except Exception:
                 pass
+        elif (not _owns_aat_solver) and aat_solver is not None:
+            # 外部共享求解器在 Huber 降权态上可能覆写数值因子并推进无阻尼失败计数，退出时仅清脏数值因子与预判状态（保留符号分析）
+            if hasattr(aat_solver, "invalidate_cached_factor"):
+                try:
+                    aat_solver.invalidate_cached_factor()
+                except Exception:
+                    pass
+            if hasattr(aat_solver, "reset_undamped_prediction_state"):
+                try:
+                    aat_solver.reset_undamped_prediction_state()
+                except Exception:
+                    pass
 
 
 def screen_huber_warmup_outliers(
@@ -13628,9 +13672,13 @@ class AndersonAccelerator:
         record_history: bool = True,
     ) -> Optional[np.ndarray]:
         """记录本步满步转移并按需通过列归一化薄 QR 构造 Anderson 外推候选点。"""
-        if x_prev.size == 0 or x_prev.size != x_next.size:
+        x_prev_arr = np.asarray(x_prev, dtype=np.float64)
+        x_next_arr = np.asarray(x_next, dtype=np.float64)
+        if x_prev_arr.ndim != 1 or x_next_arr.ndim != 1 or x_prev_arr.size == 0 or x_prev_arr.size != x_next_arr.size:
             self.reset()
             return None
+        x_prev = x_prev_arr
+        x_next = x_next_arr
         d_cur = float(damping)
         if not np.isfinite(d_cur):
             self.reset()
@@ -14203,16 +14251,22 @@ def compute_equilibrated_alm_weights(
     w_real_vec = np.where(real_mask, w_base, 0.0)
 
     if H_csr.nnz > 0:
+        if not getattr(H_csr, "has_canonical_format", True):
+            H_csr = H_csr.copy()
+            H_csr.sum_duplicates()
+        nnz_h = int(H_csr.indptr[-1])
+        h_dat = np.asarray(H_csr.data[:nnz_h], dtype=np.float64)
+        h_idx = H_csr.indices[:nnz_h]
         if state_scales is not None and np.asarray(state_scales).size == n:
             s_x = np.maximum(np.abs(np.asarray(state_scales, dtype=np.float64).ravel()), 1.0e-9)
-            d_pu = H_csr.data * s_x[H_csr.indices]
+            d_pu = h_dat * s_x[h_idx]
         else:
-            d_pu = H_csr.data
+            d_pu = h_dat
         d_pu_sq = d_pu * d_pu
         row_counts = np.diff(H_csr.indptr)
         row_ids = np.repeat(np.arange(m, dtype=np.intp), row_counts)
         row_sq = np.bincount(row_ids, weights=d_pu_sq, minlength=m)
-        col_stiff = np.bincount(H_csr.indices, weights=d_pu_sq * w_real_vec[row_ids], minlength=n)
+        col_stiff = np.bincount(h_idx, weights=d_pu_sq * w_real_vec[row_ids], minlength=n)
     else:
         row_sq = np.zeros(m, dtype=np.float64)
         col_stiff = np.zeros(n, dtype=np.float64)
@@ -14419,8 +14473,8 @@ def run_equilibrated_alm_manifold_projection(
             w_proj_base[bad_stiff_rows] = w_base[bad_stiff_rows] * np.maximum(1.0 / (1.0 + ratio_sq_stiff), 1.0e-8)
             any_outlier_softened = True
 
-    w_alm = w_proj_base.copy()
-    sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
+    w_alm = np.where(np.isfinite(w_proj_base) & (w_proj_base > 0.0), w_proj_base, 0.0)
+    sqrt_w_alm = np.sqrt(w_alm)
     use_aat = (
         CHOLMOD_ANALYZE_AAT is not None
         or CHOLMOD_CHOLESKY_AAT is not None
@@ -14451,8 +14505,8 @@ def run_equilibrated_alm_manifold_projection(
         if not np.any(direct_cols):
             orthogonal_inactive_mask = np.ones(n_state, dtype=bool)
             return
-        # 在有效非零权重行上执行稀疏二分图连通分量搜索，找出所有与 direct_cols 耦合的状态自由度
-        act_rows_m = w_proj_base > 0.0
+        # 在有效非零权重行与全部目标等式行上执行稀疏二分图连通分量搜索，找出所有与 direct_cols 耦合的状态自由度
+        act_rows_m = (np.isfinite(w_proj_base) & (w_proj_base > 0.0)) | (~non_eq_mask)
         H_act = H_nz[act_rows_m]
         H_act_csc = H_act.tocsc()
         visited_cols = direct_cols.copy()
@@ -14727,9 +14781,9 @@ def run_equilibrated_alm_manifold_projection(
     did_update = False
     # 滤子真实量测目标同时跟踪常规物理量测行与已健康闭合的高权本构行 (w_base > 1e7)，
     # 防止为了压榨极微小的等式残差 (如 1e-6 -> 3e-7) 而将原本已闭合的 PIPE_LAW 本构或热平衡撕裂数百倍
-    real_obj_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & (w_base <= 1.0e7)
+    real_obj_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & (w_base <= 1.0e7) & np.isfinite(res_best)
     if not bool(np.any(real_obj_mask)):
-        real_obj_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0)
+        real_obj_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 0.0) & np.isfinite(res_best)
     base_real_obj = (
         float(np.dot(w_proj_base[real_obj_mask], res_best[real_obj_mask] * res_best[real_obj_mask]))
         if bool(np.any(real_obj_mask))
@@ -14741,7 +14795,7 @@ def run_equilibrated_alm_manifold_projection(
         else 0.0
     )
     base_eq_energy = float(np.dot(w_base[eq_idx], res_best[eq_idx] * res_best[eq_idx])) if eq_idx.size else 0.0
-    stiff_law_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 1.0e7)
+    stiff_law_mask = non_eq_mask & np.isfinite(w_base) & (w_base > 1.0e7) & np.isfinite(res_best)
     base_stiff_obj = (
         float(np.dot(w_base[stiff_law_mask], res_best[stiff_law_mask] * res_best[stiff_law_mask]))
         if bool(np.any(stiff_law_mask))
@@ -14764,7 +14818,7 @@ def run_equilibrated_alm_manifold_projection(
         prev_row_err = np.abs(res_cur[eq_idx]) / s_eq
         prev_outer_res_eq = res_cur[eq_idx].copy()
         last_outer_tr_clipped = False
-        prev_alm_nnz = -1
+        prev_alm_pat_sig = None
         for outer_k in range(eff_max_outer):
             cur_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
             if not np.isfinite(cur_eq_err) or cur_eq_err <= float(tol_eq):
@@ -14772,10 +14826,18 @@ def run_equilibrated_alm_manifold_projection(
             H_outer = jacobian_fn(x_cur)
             if H_outer is None:
                 break
-            cur_alm_nnz = int(np.count_nonzero(H_outer.data)) if hasattr(H_outer, "data") else -1
-            if outer_k == 0 or (cur_alm_nnz >= 0 and cur_alm_nnz != prev_alm_nnz):
+            # 同时签名非零数与数值非零结构指纹，防止迎风一增一减总 nnz 不变导致正交冻结子空间陈旧
+            if hasattr(H_outer, "data") and hasattr(H_outer, "indices") and hasattr(H_outer, "indptr"):
+                nz_pos_m = H_outer.data != 0.0
+                cur_alm_pat_sig = (
+                    int(np.count_nonzero(nz_pos_m)),
+                    int(zlib.crc32(H_outer.indices[nz_pos_m].view(np.uint8))),
+                )
+            else:
+                cur_alm_pat_sig = None
+            if outer_k == 0 or (cur_alm_pat_sig is not None and cur_alm_pat_sig != prev_alm_pat_sig):
                 _build_active_alm_subspace(H_outer)
-                prev_alm_nnz = cur_alm_nnz
+                prev_alm_pat_sig = cur_alm_pat_sig
             gamma_k = float(gamma) * (5.0 ** min(outer_k, 5))
             w_proj_eff = w_proj_base if non_eq_scale >= 1.0 else (w_proj_base * non_eq_scale)
             w_alm = compute_equilibrated_alm_weights(
@@ -14790,7 +14852,8 @@ def run_equilibrated_alm_manifold_projection(
                 1.0e14,
                 np.maximum(w_alm[eq_idx], w_base[eq_idx] * (2.0 ** min(outer_k, 8))) * eq_row_boost,
             )
-            sqrt_w_alm = np.sqrt(np.maximum(w_alm, 0.0))
+            w_alm = np.where(np.isfinite(w_alm) & (w_alm > 0.0), w_alm, 0.0)
+            sqrt_w_alm = np.sqrt(w_alm)
             cur_res_eq = res_cur[eq_idx]
             if outer_k == 0:
                 # 大初始违背度（>5.0）时从零乘子起步，避免首轮灌入巨额历史积分引发跨零过冲
@@ -14816,6 +14879,7 @@ def run_equilibrated_alm_manifold_projection(
             w_alm_prev_eq = w_alm[eq_idx].copy()
             lam_shift = dual_lambda / np.maximum(w_alm_prev_eq, 1.0)
             last_outer_tr_clipped = False
+            any_inner_accepted = False
 
             for _inner_k in range(int(max_inner)):
                 res_s = res_cur.copy()
@@ -14941,10 +15005,13 @@ def run_equilibrated_alm_manifold_projection(
                         res_cur = cand_res
                         last_outer_tr_clipped = bool(step_tr_hit or step_a < 0.5)
                         step_accepted = True
+                        any_inner_accepted = True
                         break
                     step_a *= 0.5
                 if not step_accepted:
-                    last_outer_tr_clipped = True
+                    # 仅当本轮外迭代尚未接受任何内步（未到达当前 λ 子问题驻点）时才标记截断，防止已驻点停止误扣对偶乘子
+                    if not any_inner_accepted:
+                        last_outer_tr_clipped = True
                     break
 
             new_row_err = np.abs(res_cur[eq_idx]) / s_eq
@@ -14968,9 +15035,10 @@ def run_equilibrated_alm_manifold_projection(
             prev_row_err = new_row_err
             cand_real_obj = float(np.dot(w_proj_base[real_obj_mask], res_cur[real_obj_mask] * res_cur[real_obj_mask]))
             cand_raw_non_eq_obj = float(np.dot(w_base[real_obj_mask], res_cur[real_obj_mask] * res_cur[real_obj_mask]))
-            # Fletcher-Leyffer 双范数滤子准则：无穷范数严格下降，或卡墙点不恶化且均方根违背度实质下降（避免单卡墙点否决全网闭合）
+            # Fletcher-Leyffer 双范数滤子准则：无穷范数严格下降，或卡墙点不恶化且均方根违背度实质下降；
+            # RMS 分支强制受初始 init_eq_err * 1.05 硬上界约束，防止多轮 4% 累乘滚雪球反超初值。
             eq_improved = (new_eq_err < best_err * (1.0 - 1.0e-6)) or (
-                new_eq_err <= best_err * 1.05 + 1.0e-9 and new_rms_err < best_rms * 0.88
+                new_eq_err <= min(best_err, init_eq_err) * 1.05 + 1.0e-9 and new_rms_err < best_rms * 0.88
             )
             # 物理守恒闭合与非等式物理目标有界性联合滤子：
             # 1) 初始等式违背已极小 (<= 5e-5)：严格保护常规量测与热力/比焓平衡（<= 3x + 50/100），杜绝以撕裂热平衡换取微幅压降；
@@ -15001,10 +15069,18 @@ def run_equilibrated_alm_manifold_projection(
                 )
             if real_obj_ok and bool(np.any(stiff_law_mask)) and np.isfinite(base_stiff_obj) and base_stiff_obj <= 20.0:
                 cand_stiff_obj = float(np.dot(w_base[stiff_law_mask], res_cur[stiff_law_mask] * res_cur[stiff_law_mask]))
-                if (not np.isfinite(cand_stiff_obj)) or (
-                    init_eq_err <= 1.0e-4 and cand_stiff_obj > max(base_stiff_obj * 10.0 + 20.0, 50.0)
-                ):
+                if not np.isfinite(cand_stiff_obj):
                     real_obj_ok = False
+                elif init_eq_err <= 1.0e-4 and cand_stiff_obj > max(base_stiff_obj * 10.0 + 20.0, 50.0):
+                    real_obj_ok = False
+                elif init_eq_err > 1.0e-4:
+                    # 高权软约束刚度本身达 1e8~1e10，按 sum(w_stiff) 归一化为无量纲物理均方根残差，
+                    # 既防止千倍病态撕裂，又不因名义高权平方误杀宏观等式闭合合法投影步。
+                    w_stiff_sum = float(np.sum(w_base[stiff_law_mask]))
+                    rms_stiff_r = math.sqrt(max(cand_stiff_obj, 0.0) / max(w_stiff_sum, 1.0))
+                    rms_stiff_lim = max(5.0 * init_eq_err, 5.0e-2) if init_eq_err <= 1.0e-2 else max(10.0 * init_eq_err, 5.0)
+                    if rms_stiff_r > rms_stiff_lim:
+                        real_obj_ok = False
             dual_progressing = (
                 outer_k <= 3
                 and np.isfinite(new_eq_err)

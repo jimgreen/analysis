@@ -2707,7 +2707,14 @@ class HybridPowerFlowCalc:
                         bus_v_col = AC_BUS_COLS["voltage"] if endpoint.domain == "ac" else DC_BUS_COLS["voltage"]
                         # 解析与 node_id 同属同一拓扑合并母线的全部原始节点 ID 集合
                         same_bus_node_ids = {node_id}
-                        topo_dom = (getattr(self.network, "ppc", {}) or {}).get(endpoint.domain, {}).get("_topology_arrays")
+                        calc_ppc = getattr(calc, "ppc", None)
+                        topo_dom = (
+                            calc_ppc.get("_topology_arrays")
+                            if isinstance(calc_ppc, dict)
+                            else None
+                        )
+                        if topo_dom is None:
+                            topo_dom = (getattr(self.network, "ppc", {}) or {}).get(endpoint.domain, {}).get("_topology_arrays")
                         if topo_dom is not None and hasattr(topo_dom, "node_ids") and hasattr(topo_dom, "node_to_bus_pos"):
                             t_nids = np.asarray(topo_dom.node_ids, dtype=np.int64)
                             t_bpos = np.asarray(topo_dom.node_to_bus_pos, dtype=np.int64)
@@ -3121,12 +3128,12 @@ class HybridPowerFlowCalc:
             dc_ppc = self.network.ppc.get("dc") if isinstance(self.network.ppc, dict) else None
             if isinstance(ac_ppc, dict):
                 ac_topo = ac_ppc.get("_topology_arrays")
-                if ac_topo is not None and hasattr(ac_topo, "node_ids") and hasattr(ac_topo, "alive_node_mask"):
-                    ac_alive = set(np.asarray(ac_topo.node_ids, dtype=np.int64)[np.asarray(ac_topo.alive_node_mask, dtype=bool)].tolist())
+                if ac_topo is not None and hasattr(ac_topo, "node_ids") and hasattr(ac_topo, "node_alive_mask"):
+                    ac_alive = set(np.asarray(ac_topo.node_ids, dtype=np.int64)[np.asarray(ac_topo.node_alive_mask, dtype=bool)].tolist())
             if isinstance(dc_ppc, dict):
                 dc_topo = dc_ppc.get("_topology_arrays")
-                if dc_topo is not None and hasattr(dc_topo, "node_ids") and hasattr(dc_topo, "alive_node_mask"):
-                    dc_alive = set(np.asarray(dc_topo.node_ids, dtype=np.int64)[np.asarray(dc_topo.alive_node_mask, dtype=bool)].tolist())
+                if dc_topo is not None and hasattr(dc_topo, "node_ids") and hasattr(dc_topo, "node_alive_mask"):
+                    dc_alive = set(np.asarray(dc_topo.node_ids, dtype=np.int64)[np.asarray(dc_topo.node_alive_mask, dtype=bool)].tolist())
         else:
             ac_net = getattr(self.network, "ac", None)
             dc_net = getattr(self.network, "dc", None)
@@ -5729,6 +5736,8 @@ class HybridPowerFlowCalc:
                 getattr(c.network, "steam", False) or getattr(c.network, "thermal", False)
                 for c in self.fluid_calcs.values()
             )
+            # 进线搜索前缓存当前接受态 x 对应的 DCDC 损耗可行性标志，防止线搜索内 candidate 评估将其覆写
+            cur_dcdc_infeasible = bool(_has_dcdc_loss_infeasible())
             accepted = False
             step = 1.0
             for _ls_idx in range(24):
@@ -5838,7 +5847,7 @@ class HybridPowerFlowCalc:
                 if (
                     _is_physically_converged(F, cached_row_inv_scale, cached_row_fp_floor)
                     and _electric_voltages_valid(x)
-                    and (not _has_dcdc_loss_infeasible())
+                    and (not cur_dcdc_infeasible)
                 ):
                     sync_sub_norms(F)
                     self.converged = True
@@ -6120,6 +6129,42 @@ class HybridPowerFlowCalc:
             self.ac_calc.write_array_result_to_network(ac_net)
         if self.dc_calc is not None and dc_net is not None and self.dc_calc.result:
             self.dc_calc.write_array_result_to_network(dc_net)
+        # 同步回写 DCAC 换流器潮流解（同时覆盖 PPC 轻量化容器与对象列表双路径）
+        dcac_res_tbl = getattr(self, "_dcac_result_table", None)
+        dcac_target = getattr(target, "dcac_converters", None)
+        if dcac_res_tbl is not None and dcac_target is not None:
+            if hasattr(dcac_target, "ppc") and isinstance(dcac_target.ppc, dict):
+                dcac_target.ppc = {**dcac_target.ppc, "dcac": dcac_res_tbl.copy()}
+            elif isinstance(dcac_target, (list, tuple)):
+                by_idx = {int(dcac_res_tbl[r, DCAC_COLS["idx"]]): r for r in range(int(dcac_res_tbl.shape[0]))}
+                for pos_c, conv in enumerate(dcac_target):
+                    c_idx = getattr(conv, "idx", None)
+                    row_r = by_idx.get(int(c_idx)) if c_idx is not None else (pos_c if pos_c < int(dcac_res_tbl.shape[0]) else None)
+                    if row_r is not None:
+                        conv.dc_p = float(dcac_res_tbl[row_r, DCAC_COLS["dc_p"]])
+                        conv.ac_p = float(dcac_res_tbl[row_r, DCAC_COLS["ac_p"]])
+                        conv.ac_q = float(dcac_res_tbl[row_r, DCAC_COLS["ac_q"]])
+                        conv.dc_i = float(dcac_res_tbl[row_r, DCAC_COLS["dc_i"]])
+                        conv.ac_i = float(dcac_res_tbl[row_r, DCAC_COLS["ac_i"]])
+        elif self.N_dcac and isinstance(self.result, dict) and self.result.get("dcac") is not None and dcac_target is not None:
+            dcac_arr = np.asarray(self.result["dcac"], dtype=np.float64)
+            if dcac_arr.ndim == 2 and dcac_arr.shape[1] >= 5 and isinstance(dcac_target, (list, tuple)):
+                if len(dcac_target) == len(self.dcac_devices) and dcac_arr.shape[0] == len(self.dcac_devices):
+                    for conv, row_v in zip(dcac_target, dcac_arr):
+                        conv.dc_p = float(row_v[0])
+                        conv.ac_p = float(row_v[1])
+                        conv.ac_q = float(row_v[2])
+                        conv.dc_i = float(row_v[3])
+                        conv.ac_i = float(row_v[4])
+                elif hasattr(self, "dcac_row_pos") and self.dcac_row_pos.size == dcac_arr.shape[0]:
+                    for r_pos, row_v in zip(self.dcac_row_pos.tolist(), dcac_arr):
+                        if 0 <= int(r_pos) < len(dcac_target):
+                            conv = dcac_target[int(r_pos)]
+                            conv.dc_p = float(row_v[0])
+                            conv.ac_p = float(row_v[1])
+                            conv.ac_q = float(row_v[2])
+                            conv.dc_i = float(row_v[3])
+                            conv.ac_i = float(row_v[4])
         if getattr(target, "_lf_lightweight", False):
             target.result = self.result
 

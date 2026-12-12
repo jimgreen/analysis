@@ -192,10 +192,11 @@ class LazyResultDict(dict):
         return super().popitem()
 
     def clear(self) -> None:
-        self._builder = None
-        self._count = 0
-        self._materialized = True
-        super().clear()
+        with self._lock:
+            self._builder = None
+            self._count = 0
+            self._materialized = True
+            super().clear()
 
     def update(self, *args, **kwargs) -> None:
         self._ensure()

@@ -2558,7 +2558,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 dcac_pos = device_pos[dcac_rows].astype(np.intp, copy=False)
                 scale_vals = np.ones(dcac_rows.size, dtype=np.float64)
                 dcac_meas = meas_code[dcac_rows]
-                power_mask = (dcac_meas == MEAS_TYPE_P_DC) | (dcac_meas == MEAS_TYPE_P_AC) | (dcac_meas == MEAS_TYPE_Q_AC)
+                power_mask = (
+                    (dcac_meas == MEAS_TYPE_P_DC)
+                    | (dcac_meas == MEAS_TYPE_P_AC)
+                    | (dcac_meas == MEAS_TYPE_Q_AC)
+                    | (dcac_meas == MEAS_TYPE_P_LOSS_BALANCE)
+                )
                 scale_vals[power_mask] = self._power_file_base()
                 mask = dcac_meas == MEAS_TYPE_V_DC
                 scale_vals[mask] = self._dcac_dc_v_file_scale_by_pos[dcac_pos[mask]]
@@ -3310,8 +3315,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         dc_obs_nodes = self._real_voltage_observation_nodes("dc")
         ac_has_zero_ties = bool(getattr(self._ac_sub_estimator, "_has_zero_impedance_ties", False)) if self._ac_sub_estimator is not None else False
         dc_has_zero_ties = bool(getattr(self._dc_sub_estimator, "_has_zero_impedance_ties", False)) if self._dc_sub_estimator is not None else False
-        dcac_dc_nodes = np.asarray(getattr(self, "_dcac_dc_node", ()), dtype=np.int64)
-        dcac_ac_nodes = np.asarray(getattr(self, "_dcac_ac_node", ()), dtype=np.int64)
+        _raw_dcac_dc = getattr(self, "_dcac_dc_node", None)
+        _raw_dcac_ac = getattr(self, "_dcac_ac_node", None)
+        dcac_dc_nodes = (
+            np.asarray(_raw_dcac_dc, dtype=np.int64)
+            if (_raw_dcac_dc is not None and len(_raw_dcac_dc) == n_conv)
+            else np.asarray([int(getattr(conv, "dc_node", -1)) for conv in self.dcac_converters], dtype=np.int64)
+        )
+        dcac_ac_nodes = (
+            np.asarray(_raw_dcac_ac, dtype=np.int64)
+            if (_raw_dcac_ac is not None and len(_raw_dcac_ac) == n_conv)
+            else np.asarray([int(getattr(conv, "ac_node", -1)) for conv in self.dcac_converters], dtype=np.int64)
+        )
         voltage_covered = self._voltage_pseudo_is_covered_by_code
 
         # 复用 AC/DC 子估计器的 IQR 清洗 + 拓扑 BFS 实测电压波前传播先验，消除非标称电压工况下的 1.0 pu 系统偏置
@@ -3800,6 +3815,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         self._last_unmasked_pseudo_rows = set()
         self._invalidate_real_voltage_seed_cache()
         self._rebuild_initial_state_cache()
+
+    def _invalidate_estimate_factor_caches(self) -> None:
+        """清空基类全部估计因子/诊断缓存及混联/多能专属 4 项缓存槽位。"""
+        super()._invalidate_estimate_factor_caches()
+        self._last_adaptive_bad_groups = None
+        self._last_decoupled_thermal_bad_rows = None
+        self._last_me_bdr_secant_cache = None
+        self._last_me_critical_mask = None
 
     @staticmethod
     def _preserve_incremental_appended_string_fields(
@@ -6857,7 +6880,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return False
 
         def _hybrid_state_out_of_bounds(state_vec: np.ndarray) -> bool:
-            """检查交直流混合电网电压标幺值与交流相角是否超出物理允许范围。"""
+            """检查交直流混合电网全部状态（电压、相角及开关/换流器辅助状态）是否有限且在物理允许范围内。"""
+            if not np.all(np.isfinite(state_vec)):
+                return True
             if v_cols.size:
                 v_part = state_vec[v_cols]
                 if not np.all(np.isfinite(v_part)):
@@ -7366,8 +7391,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 cr_h, sr_h = np.cos(dth_h), np.sin(dth_h)
                                 ir0_h = x_h[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw]
                                 ii0_h = x_h[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw]
-                                xn_h[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] = ir0_h * cr_h - ii0_h * sr_h
-                                xn_h[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = ir0_h * sr_h + ii0_h * cr_h
+                                # 一阶切合 SO(2) 体坐标系协变回拉：完整保留 a_h * dx_h[sw] 切向步进
+                                dr_body_h = (xn_h[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] - ir0_h) + ii0_h * dth_h
+                                di_body_h = (xn_h[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] - ii0_h) - ir0_h * dth_h
+                                br_h = ir0_h + dr_body_h
+                                bi_h = ii0_h + di_body_h
+                                xn_h[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] = br_h * cr_h - bi_h * sr_h
+                                xn_h[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = br_h * sr_h + bi_h * cr_h
                             if _hybrid_state_out_of_bounds(xn_h):
                                 continue
                             self.evaluate(xn_h, measurements, out=cand_z_est)
@@ -7766,6 +7796,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         use_aat_normal_solver = False
                         aat_solver = None
                         aat_plan = None
+                        normal_operand = None
+                        active_step_solver_h = None
                         used_sw_curv = False
                         used_box_pin_step = False
                         pinned_cols = np.empty(0, dtype=np.intp)
@@ -7843,12 +7875,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         else:
                             pinned_cols = np.empty(0, dtype=np.intp)
                     if not used_box_pin_step:
+                        _prev_damp_ns_h = float(step_damping)
                         dx, normal_factor_diag = normal_solver.solve(
                             solve_gain,
                             rhs,
                             return_factor_diag=final_diagnostics,
                             damping=step_damping,
                         )
+                        _ns_undamped_ok = bool(dx.size == self.n_state and (dx.size == 0 or np.all(np.isfinite(dx))))
+                        if _prev_damp_ns_h == 0.0:
+                            last_undamped_spd_failed = not _ns_undamped_ok
                         if step_damping == 0.0 and _hybrid_dx_needs_lm_guard(dx, strict_step=True):
                             for beta_try in tr_ctrl.lm_guard_damping_ladder():
                                 dx_lm, diag_lm = normal_solver.solve(
@@ -7924,7 +7960,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if solved_via_aat and normal_operand is not None:
                     diag_g = (
                         aat_solver.unregularized_diagonal()
-                        if (aat_solver is not None and not used_box_pin_step)
+                        if (
+                            aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_sw_curv
+                            and not used_frozen_step
+                        )
                         else None
                     )
                     if diag_g is None:
@@ -8291,7 +8332,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     and rhs is not None
                     and rhs.size > 0
                 ):
-                    diag_g_st = aat_solver.unregularized_diagonal() if (solved_via_aat and aat_solver is not None) else None
+                    diag_g_st = (
+                        aat_solver.unregularized_diagonal()
+                        if (
+                            solved_via_aat
+                            and aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_sw_curv
+                            and not used_frozen_step
+                        )
+                        else None
+                    )
                     if diag_g_st is None and solved_via_aat and normal_operand is not None:
                         diag_g_st = sparse_row_sq_sum(normal_operand)
                     if diag_g_st is None and gain is not None:
@@ -8669,7 +8720,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     va_max_dx = max_correction
                 diag_g_fv = None
                 if solved_via_aat and normal_operand is not None:
-                    diag_g_fv = aat_solver.unregularized_diagonal() if aat_solver is not None else None
+                    diag_g_fv = (
+                        aat_solver.unregularized_diagonal()
+                        if (
+                            aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_sw_curv
+                            and not used_frozen_step
+                        )
+                        else None
+                    )
                     if diag_g_fv is None:
                         diag_g_fv = sparse_row_sq_sum(normal_operand)
                 elif gain is not None:
@@ -8753,7 +8813,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 if box_kkt_stagnation_streak >= need_bk_streak:
                     diag_g_bk = None
                     if solved_via_aat and normal_operand is not None:
-                        diag_g_bk = aat_solver.unregularized_diagonal() if aat_solver is not None else None
+                        diag_g_bk = (
+                            aat_solver.unregularized_diagonal()
+                            if (
+                                aat_solver is not None
+                                and not used_box_pin_step
+                                and not used_sw_curv
+                                and not used_frozen_step
+                            )
+                            else None
+                        )
                         if diag_g_bk is None:
                             diag_g_bk = sparse_row_sq_sum(normal_operand)
                     elif gain is not None:
@@ -8950,6 +9019,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     max_steps=60,
                     memory=14,
                 )
+                pol_updated_x_hyb = False
                 if pol_res_h is not None:
                     x_p, z_p, r_p, o_p, kkt_p, core_dx_p = pol_res_h
                     x = x_p
@@ -8960,6 +9030,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         residual_inf = float(np.linalg.norm(residual[active_weight_mask], np.inf)) if effective_n_meas else 0.0
                     else:
                         residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
+                    pol_updated_x_hyb = True
                     aa_accel.reset()
                     hyb_plbfgs.reset()
                     prev_step_accepted = False
@@ -8974,6 +9045,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
                         final_quantities_current = False
                         break
+            else:
+                pol_updated_x_hyb = False
             if (
                 in_hyb_coarse_phase
                 and not used_woodbury_step
@@ -9021,6 +9094,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         noise_floor_streak = 0
                 elif (
                     iteration >= 32
+                    and (not pol_updated_x_hyb)
                     and rel_obj_chg <= 5.0e-6
                     and prev_rms_correction <= 3.0e-4
                     and max_correction <= 2.5e-2
@@ -9036,7 +9110,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if va_dx_nf <= 3.0e-3:
                             dg_nf = (
                                 aat_solver.unregularized_diagonal()
-                                if (solved_via_aat and aat_solver is not None)
+                                if (
+                                    solved_via_aat
+                                    and aat_solver is not None
+                                    and not used_box_pin_step
+                                    and not used_sw_curv
+                                    and not used_frozen_step
+                                )
                                 else None
                             )
                             if dg_nf is None:
@@ -10493,6 +10573,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         lev_weights[ps_idx],
                         np.maximum(1.0, lev_e_cap / np.maximum(h_lev_sq[ps_idx], 1.0e-12)),
                     )
+                    # 权重已按伪量测杠杆上限截断：必须同步清空绑定旧权重的精确因子与增益缓存，
+                    # 确保杠杆矩阵 G_lev = H_lev^T W_lev H_lev 与 lev_weights 严格自洽
+                    cached_factor = None
+                    cached_lin_factor = None
+                    cached_aat_op = None
+                    gain = None
             if gain is not None:
                 if is_sparse_matrix(gain):
                     D_s = diags(s_vec, format="csc")
@@ -11352,6 +11438,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         base_hyb_groups = build_electric_measurement_group_ids(
             base_table,
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+            min_rows=1,
         )
         cur_row_thr: Optional[np.ndarray] = None
         cur_row_thr_key: Optional[Tuple[int, int, float, int]] = None
@@ -13193,11 +13280,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 reordered_hyb.append(it_d)
                         if reordered_hyb:
                             candidates = _prioritize_unconverged_candidates(reordered_hyb)
+            _n_strong_hyb = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
             auto_burst_hyb = (
                 (_raw_max_remove is None and self.params.max_remove is None)
                 and _meas_cap_base >= 300
                 and burst_max_per_round > max_remove_per_round
-                and sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor) > max_remove_per_round
+                and _n_strong_hyb > max_remove_per_round
+            )
+            auto_round_burst_hyb = (
+                (_raw_max_per_round is None and getattr(self.params, "max_remove_per_round", None) is None)
+                and (not auto_burst_hyb)
+                and _meas_cap_base >= 80
+                and _n_strong_hyb >= max(int(max_remove_per_round) + 1, 4)
             )
             eff_total_cap = (
                 burst_max_remove
@@ -13207,7 +13301,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             eff_round_cap = (
                 burst_max_per_round
                 if auto_burst_hyb
-                else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+                else (
+                    max(int(burst_max_per_round), int(max_remove_per_round), 10)
+                    if auto_round_burst_hyb
+                    else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+                )
             )
             remaining_quota = eff_total_cap - len(removed)
             cur_H_csr = (
@@ -13975,41 +14073,81 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             and not bool(getattr(result, "_flat_restarted_secant", False))
             and removed
         ):
-            # 终轮平启动重解（统一委托 se_bdr_engine，与 ac_se 对齐）
+            # 终轮平启动重解（统一委托 se_bdr_engine，与 ac_se 对齐）：对全部 BDR 闭包状态建立事务快照，
+            # 无论割线重解是否成功、是否被接受或抛出异常，未采纳时严格原子回滚闭包状态与锚点，杜绝半提交污染。
             _non_pseudo_rs = (~base_is_pseudo) if base_is_pseudo is not None else np.ones(n_base, dtype=bool)
             _hyb_real_rs = active_mask & _non_pseudo_rs & (masked_weights > 1.0e-3) & (masked_weights <= 1.0e5)
+            _rs_closure_snap_hyb = (
+                result,
+                cur_factor,
+                cur_leverage,
+                normalized,
+                full_normalized_valid,
+                x0.copy() if isinstance(x0, np.ndarray) else x0,
+                masked_values.copy() if isinstance(masked_values, np.ndarray) else masked_values,
+                bool(weight_boosted),
+                anchor_state.result,
+                anchor_state.factor,
+                anchor_state.x.copy() if isinstance(anchor_state.x, np.ndarray) else anchor_state.x,
+                dict(anchor_state.u_cache),
+            )
+
+            def _restore_hyb_rs_closure() -> None:
+                nonlocal result, cur_factor, cur_leverage, normalized, full_normalized_valid, x0, masked_values, weight_boosted
+                (
+                    result,
+                    cur_factor,
+                    cur_leverage,
+                    normalized,
+                    full_normalized_valid,
+                    x0,
+                    masked_values,
+                    weight_boosted,
+                    _anc_r,
+                    _anc_f,
+                    _anc_x,
+                    _anc_uc,
+                ) = _rs_closure_snap_hyb
+                anchor_state.result = _anc_r
+                anchor_state.factor = _anc_f
+                anchor_state.x = _anc_x
+                anchor_state.u_cache.clear()
+                anchor_state.u_cache.update(_anc_uc)
 
             def _hyb_final_restart_secant(seed_in: EstimateResult, prefer_zi: bool) -> Tuple[bool, EstimateResult]:
                 nonlocal result
-                saved_inner_h = result
                 result = seed_in
                 ok_rh = _try_hybrid_secant_convexification(prefer_flat_zi=prefer_zi)
                 out_rh = result
-                if not ok_rh:
-                    result = saved_inner_h
                 return ok_rh, out_rh
 
-            rs_h_adopted, rs_h_res = run_electric_bdr_final_restart(
-                result,
-                flat_seed_estimate_fn=lambda: self.estimate(
-                    measurements=base_measurements,
-                    x0=self.initial_state(flat=True),
-                    verbose=verbose,
-                    _defer_observability=True,
-                    _weight_override=masked_weights,
-                    _value_override=masked_values,
-                    _shared_aat_solver=None,
-                    _shared_aat_plan=None,
-                    _skip_terminal_alm=True,
-                    _max_iter_cap=28,
-                ),
-                secant_retry_fn=_hyb_final_restart_secant,
-                real_mask=_hyb_real_rs,
-                weights=masked_weights,
-                already_flat_origin=bool(self.flat_start),
-                prefer_flat_zi_on_seed_fail=True,
-                estimator=self,
-            )
+            rs_h_adopted = False
+            rs_h_res = result
+            try:
+                rs_h_adopted, rs_h_res = run_electric_bdr_final_restart(
+                    result,
+                    flat_seed_estimate_fn=lambda: self.estimate(
+                        measurements=base_measurements,
+                        x0=self.initial_state(flat=True),
+                        verbose=verbose,
+                        _defer_observability=True,
+                        _weight_override=masked_weights,
+                        _value_override=masked_values,
+                        _shared_aat_solver=None,
+                        _shared_aat_plan=None,
+                        _skip_terminal_alm=True,
+                        _max_iter_cap=28,
+                    ),
+                    secant_retry_fn=_hyb_final_restart_secant,
+                    real_mask=_hyb_real_rs,
+                    weights=masked_weights,
+                    already_flat_origin=bool(self.flat_start),
+                    prefer_flat_zi_on_seed_fail=True,
+                    estimator=self,
+                )
+            finally:
+                if not rs_h_adopted:
+                    _restore_hyb_rs_closure()
             if rs_h_adopted:
                 result = rs_h_res
                 if _can_warm_start_from(result):

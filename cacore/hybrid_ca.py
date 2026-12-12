@@ -14,7 +14,7 @@ for path in (ROOT_DIR, LFCORE_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from algorithm_parameters import load_lf_parameters
+from algorithm_parameters import PowerFlowParameters, load_lf_parameters
 from efile_read import EBook, _read_efile_rows
 from model.effective_state import propagate_composite_run_states
 from lfcore.hybrid_lf import (
@@ -310,13 +310,19 @@ def _is_device_in_service(device) -> bool:
     return int(_as_float(getattr(device, "run_stat", 1), 1.0)) == 1 and bool(getattr(device, "is_alive", True))
 
 
+def _normalize_load_name(idx: int, raw_name) -> str:
+    """统一负荷缺省/占位名规范：缺失或空白名均映射为 ``load_{idx}``，与 N-1 扫描及轻量化对象保持一致。"""
+    text = "" if raw_name is None else str(raw_name).strip()
+    return text if text else f"load_{int(idx)}"
+
+
 def _active_load_map(result) -> dict[tuple[str, int, str], float]:
     loads_map: dict[tuple[str, int, str], float] = {}
     for side, net_obj in (("ac", result.ac_network), ("dc", result.dc_network)):
-        for pos_i, load in enumerate(getattr(net_obj, "loads", [])):
+        for load in getattr(net_obj, "loads", []):
             if _is_device_in_service(load):
                 l_idx = int(getattr(load, "idx", -1))
-                l_name = str(getattr(load, "name", "") or f"pos_{pos_i}")
+                l_name = _normalize_load_name(l_idx, getattr(load, "name", ""))
                 loads_map[(side, l_idx, l_name)] = abs(_physical_power(result.network, getattr(load, "p", 0.0)))
     return loads_map
 
@@ -333,13 +339,34 @@ def _lost_load_power(
 ) -> float:
     """按负荷 (能域, idx, name) 精确对齐，统计基准在线、故障后失电或有功跌零（非自身开断目标）的基准有功损失。"""
     post_loads = _active_load_map(post_result)
+    # 统计 (domain, idx) 在基准中的出现频次：当无同名重复 idx 时允许按 (domain, idx) 兜底对齐排除项
+    base_idx_counts: dict[tuple[str, int], int] = {}
+    for k_b in base_loads:
+        pair_b = (k_b[0], k_b[1])
+        base_idx_counts[pair_b] = base_idx_counts.get(pair_b, 0) + 1
+    excl_exact_hit = False
+    if excluded_load is not None and len(excluded_load) >= 3:
+        excl_norm = (
+            excluded_load[0],
+            int(excluded_load[1]),
+            _normalize_load_name(int(excluded_load[1]), excluded_load[2]),
+        )
+        excl_exact_hit = (
+            (excluded_load[0], int(excluded_load[1]), str(excluded_load[2])) in base_loads
+            or excl_norm in base_loads
+        )
     loss = 0.0
     for key, base_p in base_loads.items():
         if excluded_load is not None:
+            ex_pair = (excluded_load[0], int(excluded_load[1]))
             if len(excluded_load) >= 3:
-                if key == (excluded_load[0], excluded_load[1], excluded_load[2]):
+                ex_name_raw = str(excluded_load[2])
+                ex_name_norm = _normalize_load_name(int(excluded_load[1]), excluded_load[2])
+                if key == (ex_pair[0], ex_pair[1], ex_name_raw) or key == (ex_pair[0], ex_pair[1], ex_name_norm):
                     continue
-            elif (key[0], key[1]) == (excluded_load[0], excluded_load[1]):
+                if (not excl_exact_hit) and (key[0], key[1]) == ex_pair and base_idx_counts.get(ex_pair, 0) == 1:
+                    continue
+            elif (key[0], key[1]) == ex_pair:
                 continue
         post_p = post_loads.get(key)
         if post_p is None or (base_p > 1.0e-9 and post_p <= 1.0e-9):
@@ -712,7 +739,13 @@ def _contingency_rows(model_file: str | Path) -> Iterable[tuple[str, str, int, s
                         if not closed_ok:
                             continue
                     idx = _as_idx(row.get("idx"))
-                    yield table, source_table, idx, str(row.get("name", idx))
+                    raw_nm = row.get("name")
+                    disp_nm = (
+                        _normalize_load_name(idx, raw_nm)
+                        if table in {"ACLoad", "DCLoad"}
+                        else (str(raw_nm).strip() if raw_nm is not None and str(raw_nm).strip() else str(idx))
+                    )
+                    yield table, source_table, idx, disp_nm
 
 
 def _contingency_entries_from_rows(efile_rows: dict):
@@ -769,8 +802,13 @@ def _contingency_entries_from_rows(efile_rows: dict):
                 if int(_as_float(raw_stat, 1)) == 1 and _is_switch_closed_row(table, header, row):
                     raw_idx = row[idx_col] if (idx_col is not None and idx_col < len(row)) else None
                     idx = _as_idx(raw_idx)
-                    raw_name = row[name_col] if (name_col is not None and name_col < len(row)) else idx
-                    yield table, source_table, idx, str(raw_name), row, run_stat_col
+                    raw_name = row[name_col] if (name_col is not None and name_col < len(row)) else None
+                    disp_name = (
+                        _normalize_load_name(idx, raw_name)
+                        if table in {"ACLoad", "DCLoad"}
+                        else (str(raw_name).strip() if raw_name is not None and str(raw_name).strip() else str(idx))
+                    )
+                    yield table, source_table, idx, disp_name, row, run_stat_col
 
 
 def _write_outage_case(src_file: str | Path, dst_file: str | Path, table: str, idx: int) -> None:
@@ -909,7 +947,12 @@ def run_hybrid_ca(
         except Exception as exc:
             import warnings as _warnings
             _warnings.warn(f"加载潮流参数失败，回退默认参数: {exc}", RuntimeWarning, stacklevel=2)
-            lf_params = None
+            lf_params = PowerFlowParameters(
+                tol=1e-6,
+                max_iter=50,
+                min_voltage=1e-6,
+                divergence_threshold=1e8,
+            )
 
     model_path = Path(model_file)
     use_in_memory_rows = model_path.suffix.lower() not in {".m", ".mat"}

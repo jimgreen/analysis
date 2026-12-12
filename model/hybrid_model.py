@@ -794,7 +794,7 @@ class HybridPowerNetwork:
                 add(zb.i_node)
                 add(zb.j_node)
         for sw in self.ac.switches:
-            if sw.run_stat:
+            if sw.run_stat and getattr(sw, "closed_status", getattr(sw, "status", 1)) == 1:
                 add(sw.i_node)
                 add(sw.j_node)
         for brk in getattr(self.ac, "breakers", ()):
@@ -829,7 +829,7 @@ class HybridPowerNetwork:
                 add(zb.i_node)
                 add(zb.j_node)
         for sw in self.dc.switches:
-            if sw.run_stat:
+            if sw.run_stat and getattr(sw, "closed_status", getattr(sw, "status", 1)) == 1:
                 add(sw.i_node)
                 add(sw.j_node)
         for brk in getattr(self.dc, "breakers", ()):

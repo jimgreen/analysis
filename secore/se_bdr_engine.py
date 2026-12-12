@@ -21,6 +21,27 @@ from algorithm_parameters import (
     resolve_bad_data_limits,
     resolve_severe_bad_data_burst_caps,
 )
+from model.meas_type import (
+    MEAS_TYPE_ENTHALPY,
+    MEAS_TYPE_FLOW,
+    MEAS_TYPE_FLOW_FROM,
+    MEAS_TYPE_FLOW_TO,
+    MEAS_TYPE_H_FROM,
+    MEAS_TYPE_H_TO,
+    MEAS_TYPE_HEAT,
+    MEAS_TYPE_PRESSURE,
+    MEAS_TYPE_PRESSURE_FROM,
+    MEAS_TYPE_PRESSURE_TO,
+    MEAS_TYPE_T_FROM,
+    MEAS_TYPE_T_RETURN,
+    MEAS_TYPE_T_SUPPLY,
+    MEAS_TYPE_T_TO,
+    MEAS_TYPE_TEMPERATURE,
+    MEAS_TYPE_TR_FROM,
+    MEAS_TYPE_TR_TO,
+    MEAS_TYPE_TS_FROM,
+    MEAS_TYPE_TS_TO,
+)
 from model.meas_model import (
     VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
     BadDataItem,
@@ -60,6 +81,43 @@ from secore.se_math import (
     warn_suppressed_exception,
 )
 from secore.se_wls_solver import make_factor_snapshot
+
+
+def build_fluid_physical_group_ids(meas_type_codes) -> np.ndarray:
+    """将流体量测类型编码归并为 6 大物理量纲组（供异构高权 GNC 显影按同物理量纲公平等权化）。
+
+    分组定义：
+    - 1: 压力势（PRESSURE / PRESSURE_FROM / PRESSURE_TO）
+    - 2: 质量/体积流量（FLOW / FLOW_FROM / FLOW_TO）
+    - 3: 供温/通用温度（T_SUPPLY / TS_FROM / TS_TO / TEMPERATURE / T_FROM / T_TO）
+    - 4: 回温（T_RETURN / TR_FROM / TR_TO）
+    - 5: 热功率（HEAT）
+    - 6: 比焓（ENTHALPY / H_FROM / H_TO）
+    其他特殊编码保留 ``100 + code`` 以免与 6 大物理量纲组混桶。
+    """
+    mt = np.asarray(meas_type_codes, dtype=np.int64).ravel()
+    out = mt + 100
+    if mt.size == 0:
+        return out
+    out[np.isin(mt, (MEAS_TYPE_PRESSURE, MEAS_TYPE_PRESSURE_FROM, MEAS_TYPE_PRESSURE_TO))] = 1
+    out[np.isin(mt, (MEAS_TYPE_FLOW, MEAS_TYPE_FLOW_FROM, MEAS_TYPE_FLOW_TO))] = 2
+    out[
+        np.isin(
+            mt,
+            (
+                MEAS_TYPE_T_SUPPLY,
+                MEAS_TYPE_TS_FROM,
+                MEAS_TYPE_TS_TO,
+                MEAS_TYPE_TEMPERATURE,
+                MEAS_TYPE_T_FROM,
+                MEAS_TYPE_T_TO,
+            ),
+        )
+    ] = 3
+    out[np.isin(mt, (MEAS_TYPE_T_RETURN, MEAS_TYPE_TR_FROM, MEAS_TYPE_TR_TO))] = 4
+    out[mt == MEAS_TYPE_HEAT] = 5
+    out[np.isin(mt, (MEAS_TYPE_ENTHALPY, MEAS_TYPE_H_FROM, MEAS_TYPE_H_TO))] = 6
+    return out
 
 
 def ensure_usable_aat_solver(
@@ -267,11 +325,13 @@ def detect_hetero_weight_dominance_anomaly(
     if int(np.count_nonzero(real_m)) < 24:
         return False
     u_arr = np.sqrt(np.maximum(w_arr, 0.0)) * np.abs(r_arr)
-    g_arr = (
-        np.asarray(group_ids, dtype=np.int64).ravel()
-        if (group_ids is not None and int(np.asarray(group_ids).size) == n_m)
-        else np.zeros(n_m, dtype=np.int64)
-    )
+    # 必须基于真实物理量纲分组检测同组异构权重跨度，严禁在 group_ids 缺失时退化为全网混桶
+    # 把高权电压幅值与中低权功率/电流误判为“16x 同组异构霸权”。
+    if group_ids is None:
+        return False
+    g_arr = np.asarray(group_ids, dtype=np.int64).ravel()
+    if g_arr.size != n_m:
+        return False
     tau = float(threshold)
     conflict_gate = max(4.5, 1.1 * tau)
     peak_gate = max(10.0, 2.5 * tau)
@@ -336,6 +396,7 @@ def detect_general_hetero_weight_dominance_anomaly(
     converged: bool = True,
     objective: Optional[float] = None,
     dof: int = 1,
+    objective_scale: float = 0.5,
 ) -> Tuple[bool, np.ndarray]:
     """通用异构高权杠杆霸权风险检测（适用于流体单域与多能全耦合系统，覆盖大中小型网络）。
 
@@ -343,6 +404,7 @@ def detect_general_hetero_weight_dominance_anomaly(
     温度/比焓 w=800 vs 8、交流功率 w=150~200 vs 1.5~4），且初解出现未收敛、高目标值
     或普通权测点成片/强残差冲突时，返回 ``(True, hi_weight_mask)``。
     对权重同构或整体洁净（已收敛且无显著冲突）的工况微秒级返回 ``(False, empty_mask)``。
+    ``objective_scale`` 表示目标函数中的系数（多能/电侧 ``0.5 * sum(w*r^2)`` 取 ``0.5``，流体单域 ``sum(w*r^2)`` 取 ``1.0``）。
     """
     w_arr = np.asarray(weights, dtype=np.float64).ravel()
     p_arr = np.asarray(protected_mask, dtype=bool).ravel()
@@ -358,8 +420,9 @@ def detect_general_hetero_weight_dominance_anomaly(
         return False, empty_hi
     u_arr = np.sqrt(np.maximum(w_arr, 0.0)) * np.where(real_m, np.abs(r_arr), 0.0)
     tau = float(threshold)
+    obj_sc = max(float(objective_scale), 1.0e-12)
     jdof = (
-        (2.0 * float(objective)) / max(int(dof), 1)
+        (float(objective) / obj_sc) / max(int(dof), 1)
         if (objective is not None and np.isfinite(objective))
         else 0.0
     )
@@ -428,6 +491,7 @@ def run_general_hetero_dominance_gnc_screen(
     cap_mult: float = 4.0,
     max_gnc_rounds: int = 5,
     time_budget_s: float = 8.0,
+    objective_scale: float = 0.5,
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, List[int], Dict[int, float]]]:
     """流体单域与多能耦合通用异构高权杠杆霸权去等权化 GNC Cauchy-IRLS 显影引擎。
 
@@ -453,6 +517,7 @@ def run_general_hetero_dominance_gnc_screen(
         converged=bool(getattr(init_result, "converged", False)),
         objective=getattr(init_result, "objective", None),
         dof=int(dof),
+        objective_scale=float(objective_scale),
     )
     if not triggered:
         return None
@@ -479,6 +544,7 @@ def run_general_hetero_dominance_gnc_screen(
     w_dom = w_eq.copy()
     r_dom: Optional[np.ndarray] = None
     z_dom: Optional[np.ndarray] = None
+    last_res_d: Any = None
     prev_med = float("inf")
     timed_out = False
     try:
@@ -503,6 +569,7 @@ def run_general_hetero_dominance_gnc_screen(
             r_cand = np.asarray(res_d.residual, dtype=np.float64).ravel()
             if r_cand.size != n_m:
                 break
+            last_res_d = res_d
             x_dom = x_cand
             r_dom = r_cand
             z_dom = (
@@ -535,6 +602,28 @@ def run_general_hetero_dominance_gnc_screen(
                 return None
         except Exception:
             return None
+
+    # 终态驻点门控（与电侧对称）：当原解已平稳收敛（max_correction <= 0.05）且物理健康时，
+    # 严禁采纳仍处于剧烈飞奔态（max_correction > 0.75）的未收敛 GNC 半成品。
+    init_x_g = getattr(init_result, "x", None)
+    init_settled = bool(getattr(init_result, "converged", False))
+    init_max_dx = getattr(init_result, "max_correction", None)
+    if init_settled and init_max_dx is not None and np.isfinite(float(init_max_dx)) and float(init_max_dx) <= 0.05:
+        init_healthy_g = True
+        if is_state_healthy_fn is not None and init_x_g is not None:
+            try:
+                init_healthy_g = bool(is_state_healthy_fn(np.asarray(init_x_g, dtype=np.float64)))
+            except Exception:
+                init_healthy_g = False
+        if init_healthy_g and last_res_d is not None:
+            raw_dom_dx = getattr(last_res_d, "max_correction", None)
+            dom_settled_g = (
+                bool(getattr(last_res_d, "converged", False))
+                or (raw_dom_dx is None)
+                or (np.isfinite(float(raw_dom_dx)) and float(raw_dom_dx) <= 0.75)
+            )
+            if not dom_settled_g:
+                return None
 
     sw_eq = np.sqrt(np.maximum(w_eq, 0.0))
     u_wls_eq = sw_eq * np.where(real_m, np.abs(r_init), 0.0)
@@ -802,7 +891,10 @@ def run_initial_robust_warmup_stage(
         _dom_adopted = False
         try:
             for _ir_dom in range(6):
-                if _ir_dom >= 2 and (time.perf_counter() - _dom_t0) >= _dom_time_budget_s:
+                _el_dom = time.perf_counter() - _dom_t0
+                if (_ir_dom >= 2 and _el_dom >= _dom_time_budget_s) or (
+                    _ir_dom == 1 and _el_dom >= 0.45 * _dom_time_budget_s
+                ):
                     _dom_timed_out = True
                     break
                 try:
@@ -891,13 +983,21 @@ def run_initial_robust_warmup_stage(
                                 wls_tail_guard_ok = False
                     # 有界截断二次稳健损失 min(u^2, 16.0)：单点 1000σ 巨型粗差现形时损失严格封顶于 16，
                     # 严禁像无界线性 Huber 那样被 1 条巨型粗差反杀数百条正常测点归零的压倒性收益。
+                    # 兼容“全局拉偏（全网中位降 >=35%）”与“局部子网高权霸权（全网中位不恶化且截断损失降 >=35% 且 Q90 降 >=30%）”。
                     cap_wls_d = float(np.sum(np.minimum(u_wls_d * u_wls_d, 16.0)))
                     cap_rob_d = float(np.sum(np.minimum(u_rob_d * u_rob_d, 16.0)))
-                    if (
-                        wls_tail_guard_ok
-                        and med_rob_d < 0.65 * max(med_wls_d, 1.0e-6)
+                    q90_wls_d = float(np.percentile(u_wls_d, 90.0))
+                    q90_rob_d = float(np.percentile(u_rob_d, 90.0))
+                    global_dom_ok = (
+                        med_rob_d < 0.65 * max(med_wls_d, 1.0e-6)
                         and cap_rob_d < 0.85 * max(cap_wls_d, 1.0e-9)
-                    ):
+                    )
+                    local_dom_ok = (
+                        med_rob_d <= 1.15 * max(med_wls_d, 0.25)
+                        and cap_rob_d < 0.65 * max(cap_wls_d, 1.0e-9)
+                        and q90_rob_d < 0.70 * max(q90_wls_d, 1.0e-6)
+                    )
+                    if wls_tail_guard_ok and (global_dom_ok or local_dom_ok):
                         cand_d, scores_d = screen_huber_warmup_outliers(
                             r_dom,
                             w_eq_dom,
@@ -2545,9 +2645,10 @@ def finalize_masked_electric_result(
         if hasattr(cur_res, diag_attr):
             setattr(final_res, diag_attr, getattr(cur_res, diag_attr))
 
+    cur_deferred = bool(getattr(cur_res, "_factor_deferred", False))
     exact_fac_only = (
         cur_fac
-        if (cur_fac is not None and not getattr(cur_fac, "is_woodbury_solver", False))
+        if ((not cur_deferred) and cur_fac is not None and not getattr(cur_fac, "is_woodbury_solver", False))
         else None
     )
     if cholmod_key_by_H:
@@ -2559,7 +2660,6 @@ def finalize_masked_electric_result(
             (obj_id_key(final_res), exact_fac_only) if exact_fac_only is not None else None
         )
     prev_lin_p = getattr(estimator, "_last_estimate_linear_factor", None)
-    cur_deferred = bool(getattr(cur_res, "_factor_deferred", False))
     if (
         not cur_deferred
         and isinstance(prev_lin_p, tuple)
@@ -2576,7 +2676,8 @@ def finalize_masked_electric_result(
 
     prev_snap = getattr(estimator, "_last_factor_snapshot", None)
     if (
-        exact_fac_only is not None
+        (not cur_deferred)
+        and exact_fac_only is not None
         and sliced_H is not None
         and prev_snap is not None
         and prev_snap.matches(cur_res.H)

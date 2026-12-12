@@ -993,7 +993,7 @@ class DCPowerNetwork:
             check_node(zb.i_node, 'ZeroBranch', zb)
             check_node(zb.j_node, 'ZeroBranch', zb)
         for sw in self.switches:
-            if sw.run_stat == 0:
+            if sw.run_stat == 0 or getattr(sw, "closed_status", getattr(sw, "status", 1)) == 0:
                 continue
             check_node(sw.i_node, 'Switch', sw)
             check_node(sw.j_node, 'Switch', sw)

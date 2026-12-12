@@ -243,8 +243,11 @@ def _check_bounds_violation(
     lower: Optional[float],
     upper: Optional[float],
 ) -> np.ndarray:
-    """检查数值是否越过用户配置的闭区间上下限 [lower, upper]；任一侧为 None 时不设限。"""
+    """检查数值是否越过用户配置的闭区间上下限 [lower, upper]；任一侧启用时同步拦截 NaN/Inf。"""
     violated = np.zeros(values.shape, dtype=bool)
+    if lower is None and upper is None:
+        return violated
+    violated |= ~np.isfinite(values)
     if lower is not None:
         violated |= values < lower
     if upper is not None:
@@ -1222,6 +1225,8 @@ def evaluate_fluid_measurement_prefilter(
             keep=keep,
             reasons=reasons,
             params=params,
+            raw_status=st,
+            weights=wgts,
         )
 
     return keep, reasons
@@ -1236,6 +1241,8 @@ def apply_fluid_cross_measurement_prefilter(
     keep: np.ndarray,
     reasons: np.ndarray,
     params: object,
+    raw_status: Optional[np.ndarray] = None,
+    weights: Optional[np.ndarray] = None,
 ) -> int:
     """流体跨测点轻量物理预过滤：拦截热网同节点/同设备供水温度严重低于回水温度（T_s < T_r - margin）的倒挂坏表。
 
@@ -1249,8 +1256,15 @@ def apply_fluid_cross_measurement_prefilter(
     n_rows = int(vals.size)
     if n_rows < 2 or dt_code.size != n_rows or device_pos.size != n_rows:
         return 0
-    ts_rows = np.flatnonzero(keep & (mt_code == MEAS_TYPE_T_SUPPLY) & (device_pos >= 0) & np.isfinite(vals))
-    tr_rows = np.flatnonzero(keep & (mt_code == MEAS_TYPE_T_RETURN) & (device_pos >= 0) & np.isfinite(vals))
+    # 对齐电侧与耦合侧守卫：仅对真实常规状态（MEAS_STATUS_NORMAL）且非高权物理约束（0 < w <= 1e5）测点做跨测点锚定与预删
+    real_norm_mask = np.ones(n_rows, dtype=bool)
+    if raw_status is not None and int(np.asarray(raw_status).size) == n_rows:
+        real_norm_mask &= np.asarray(raw_status, dtype=np.int16) == MEAS_STATUS_NORMAL
+    if weights is not None and int(np.asarray(weights).size) == n_rows:
+        w_f = np.asarray(weights, dtype=np.float64)
+        real_norm_mask &= np.isfinite(w_f) & (w_f > 0.0) & (w_f <= 1.0e5)
+    ts_rows = np.flatnonzero(keep & real_norm_mask & (mt_code == MEAS_TYPE_T_SUPPLY) & (device_pos >= 0) & np.isfinite(vals))
+    tr_rows = np.flatnonzero(keep & real_norm_mask & (mt_code == MEAS_TYPE_T_RETURN) & (device_pos >= 0) & np.isfinite(vals))
     if ts_rows.size == 0 or tr_rows.size == 0:
         return 0
 
@@ -1299,6 +1313,7 @@ def apply_fluid_cross_measurement_prefilter(
                     if t_cfg_lo is None and t_cfg_hi is None:
                         other_t_mask = (
                             keep
+                            & real_norm_mask
                             & np.isin(mt_code, (MEAS_TYPE_T_SUPPLY, MEAS_TYPE_T_RETURN))
                             & np.isfinite(vals)
                         )
@@ -1482,16 +1497,18 @@ def prefilter_multi_energy_coupling_measurements(
                         if not np.isfinite(float(z_vec[r_i]))
                         or max(abs(float(z_vec[r_i])), sp_ref) / max(min(abs(float(z_vec[r_i])), sp_ref), 1.0e-6) > eff_dir_thr
                     ]
-                    for r_bad in (bad_c if bad_c else c_rows):
-                        _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                    if bad_c:
+                        for r_bad in bad_c:
+                            _drop_row(r_bad, REASON_COUPLING_CONFLICT)
                 else:
                     bad_d = [
                         r_i for r_i in d_rows
                         if not np.isfinite(float(z_vec[r_i]))
                         or max(abs(float(z_vec[r_i])), d_exp_from_sp) / max(min(abs(float(z_vec[r_i])), d_exp_from_sp), 1.0e-6) > eff_dir_thr
                     ]
-                    for r_bad in (bad_d if bad_d else d_rows):
-                        _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                    if bad_d:
+                        for r_bad in bad_d:
+                            _drop_row(r_bad, REASON_COUPLING_CONFLICT)
             continue
         s1 = abs(float(getattr(plan, "t1_scale", 0.0) or 0.0))
         s2 = abs(float(getattr(plan, "t2_scale", 0.0) or 0.0))
@@ -2288,15 +2305,19 @@ def build_fluid_device_limits_lookup(
         )
         _register_lookup(lookup, node_dt, (MEAS_TYPE_ENTHALPY,), node_lim.get("enthalpy_min"), node_lim.get("enthalpy_max"))
 
+    def _opt_arr(attr_name: str, default_val, dtype) -> np.ndarray:
+        raw_v = getattr(network, attr_name, None)
+        return np.asarray(default_val if raw_v is None else raw_v, dtype=dtype)
+
     # 2. 边限值（Pipe / Valve / Pump / Compressor / PressureReducer 共享 edge_pos）
-    edge_i = np.asarray(getattr(network, "edge_i", ()), dtype=np.int64)
-    edge_j = np.asarray(getattr(network, "edge_j", ()), dtype=np.int64)
+    edge_i = _opt_arr("edge_i", (), np.int64)
+    edge_j = _opt_arr("edge_j", (), np.int64)
     edge_dts = tuple(c for c in (pipe_dt, valve_dt, ctrl_dt) if c >= 0)
     if edge_dts and edge_i.size:
         ef_lo, ef_hi = edge_lim.get("flow_min"), edge_lim.get("flow_max")
         # 无源管段物理容量上限：基于全网物理可达最大势差 π_max 与管段导纳 c_e 推导理论极限流量 c_e * sqrt(π_max)
-        passive_pos = np.asarray(getattr(network, "passive_edge_pos", ()), dtype=np.int64)
-        edge_cond = np.asarray(getattr(network, "edge_conductance", ()), dtype=np.float64)
+        passive_pos = _opt_arr("passive_edge_pos", (), np.int64)
+        edge_cond = _opt_arr("edge_conductance", (), np.float64)
         if passive_pos.size and edge_cond.size == edge_i.size:
             p_ref_max = 2.0
             for p_cand in (
@@ -2373,7 +2394,7 @@ def build_fluid_device_limits_lookup(
             _register_lookup(lookup, edt, (MEAS_TYPE_HEAT,), eq_lo, eq_hi, symmetric_upper=True)
 
     # 3. 源与储（Source / Storage 共享 source_pos）
-    src_nodes = np.asarray(getattr(network, "source_node_pos", ()), dtype=np.int64)
+    src_nodes = _opt_arr("source_node_pos", (), np.int64)
     src_dts = tuple(c for c in (src_dt, sto_dt) if c >= 0)
     if src_dts and src_nodes.size:
         sp_lo = _coalesce_limit_vecs(src_lim.get("pressure_min"), _by_pos(node_lim, "pressure_min", src_nodes))
@@ -2398,7 +2419,7 @@ def build_fluid_device_limits_lookup(
             _register_lookup(lookup, sdt, (MEAS_TYPE_HEAT,), src_lim.get("heat_min"), src_lim.get("heat_max"), symmetric_upper=True)
 
     # 4. 负荷
-    load_nodes = np.asarray(getattr(network, "load_node_pos", ()), dtype=np.int64)
+    load_nodes = _opt_arr("load_node_pos", (), np.int64)
     if load_dt >= 0 and load_nodes.size:
         _register_lookup(lookup, load_dt, (MEAS_TYPE_FLOW,), load_lim.get("flow_min"), load_lim.get("flow_max"), symmetric_upper=False)
         _register_lookup(
@@ -2439,12 +2460,12 @@ def build_fluid_device_limits_lookup(
         _register_lookup(lookup, load_dt, (MEAS_TYPE_HEAT,), load_lim.get("heat_min"), load_lim.get("heat_max"), symmetric_upper=True)
 
     # 5. 换热器（含 P_FROM/P_TO 别名及端节点压力/温度限值回退）
-    exch_i = np.asarray(getattr(network, "exchanger_i", ()), dtype=np.int64)
-    exch_j = np.asarray(getattr(network, "exchanger_j", ()), dtype=np.int64)
-    exch_ps = np.asarray(getattr(network, "exchanger_primary_supply", exch_i), dtype=np.int64)
-    exch_pr = np.asarray(getattr(network, "exchanger_primary_return", exch_i), dtype=np.int64)
-    exch_ss = np.asarray(getattr(network, "exchanger_secondary_supply", exch_j), dtype=np.int64)
-    exch_sr = np.asarray(getattr(network, "exchanger_secondary_return", exch_j), dtype=np.int64)
+    exch_i = _opt_arr("exchanger_i", (), np.int64)
+    exch_j = _opt_arr("exchanger_j", (), np.int64)
+    exch_ps = _opt_arr("exchanger_primary_supply", exch_i, np.int64)
+    exch_pr = _opt_arr("exchanger_primary_return", exch_i, np.int64)
+    exch_ss = _opt_arr("exchanger_secondary_supply", exch_j, np.int64)
+    exch_sr = _opt_arr("exchanger_secondary_return", exch_j, np.int64)
     if exch_dt >= 0 and (exch_lim or exch_i.size > 0):
         _register_lookup(lookup, exch_dt, (MEAS_TYPE_FLOW, MEAS_TYPE_FLOW_FROM, MEAS_TYPE_FLOW_TO), exch_lim.get("flow_min"), exch_lim.get("flow_max"), symmetric_upper=True)
         _register_lookup(lookup, exch_dt, (MEAS_TYPE_HEAT,), exch_lim.get("heat_min"), exch_lim.get("heat_max"), symmetric_upper=True)

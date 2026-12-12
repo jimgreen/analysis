@@ -3082,7 +3082,7 @@ def apply_dc_topology_arrays(
             i_node.dcdc_converters.append(conv)
         if not compact and j_node is not None:
             j_node.dcdc_converters.append(conv)
-        if int(getattr(conv, "run_stat", 1)) != 1 or i_node is None or j_node is None:
+        if (not conv.is_alive) or int(getattr(conv, "run_stat", 1)) != 1 or i_node is None or j_node is None:
             continue
         if not compact and i_node.isl_obj is not None:
             i_node.isl_obj.dcdc_converters.append(conv)
@@ -3121,7 +3121,7 @@ def apply_dc_topology_arrays(
         if node is not None:
             if not compact:
                 node.loads.append(load)
-                if int(getattr(load, "run_stat", 1)) == 1 and node.isl_obj is not None:
+                if load.is_alive and node.isl_obj is not None:
                     node.isl_obj.loads.append(load)
 
     def finalize_terminal(devices, key: str, node_attr: str, island_attr: str, append_to_both_islands: bool = False):
@@ -3363,11 +3363,22 @@ def prepare_ac_topology(network) -> None:
                 gen.node_obj.bus_obj.v_gens.append(gen)
             island.v_gens.append(gen)
 
+    defer_op_filter_ac = bool(getattr(network, "_defer_operational_island_filter", False))
     ext_ref_island_ids = set()
-    for node_id in (
-        *getattr(network, "_hybrid_angle_reference_node_ids", ()),
-        *getattr(network, "_external_angle_reference_node_ids", ()),
-    ):
+    if defer_op_filter_ac:
+        # 与数组路径对齐：混联延迟运行岛过滤时只采信调用方显式外部参考，绝不把未验证的 DCAC(PH) 候选参考提前当作真实参考占位
+        _hyb_cand_set = {int(v) for v in getattr(network, "_hybrid_angle_reference_node_ids", ())}
+        _ext_ref_iter = [
+            int(v)
+            for v in getattr(network, "_external_angle_reference_node_ids", ())
+            if int(v) not in _hyb_cand_set
+        ]
+    else:
+        _ext_ref_iter = (
+            *getattr(network, "_hybrid_angle_reference_node_ids", ()),
+            *getattr(network, "_external_angle_reference_node_ids", ()),
+        )
+    for node_id in _ext_ref_iter:
         node = node_dict.get(int(node_id))
         if (
             node is not None
@@ -3410,17 +3421,21 @@ def prepare_ac_topology(network) -> None:
                     dst_isl.is_alive = True
                     changed_ac = True
 
-    network._auto_slack_generators = _select_object_ac_auto_slack_generators(
-        network.islands,
-    )
-    if acac_ph_edges and network._auto_slack_generators:
-        changed_ac2 = True
-        while changed_ac2:
-            changed_ac2 = False
-            for src_isl, dst_isl in acac_ph_edges:
-                if src_isl.is_alive and not dst_isl.is_alive:
-                    dst_isl.is_alive = True
-                    changed_ac2 = True
+    if defer_op_filter_ac:
+        # 混联联合拓扑下延迟至跨网构网不动点完成后再补选自动平衡机，与数组路径严格对齐
+        network._auto_slack_generators = ()
+    else:
+        network._auto_slack_generators = _select_object_ac_auto_slack_generators(
+            network.islands,
+        )
+        if acac_ph_edges and network._auto_slack_generators:
+            changed_ac2 = True
+            while changed_ac2:
+                changed_ac2 = False
+                for src_isl, dst_isl in acac_ph_edges:
+                    if src_isl.is_alive and not dst_isl.is_alive:
+                        dst_isl.is_alive = True
+                        changed_ac2 = True
     operational_override = getattr(network, "_operational_island_ids_override", None)
     if operational_override is not None:
         operational_islands = {int(island_id) for island_id in operational_override}

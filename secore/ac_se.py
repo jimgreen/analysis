@@ -11189,7 +11189,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             return False
 
         def _state_out_of_bounds(state_vec: np.ndarray) -> bool:
-            """检查交流节点电压标幺值与相角是否超出物理允许范围。"""
+            """检查交流节点电压标幺值、相角及全部辅助状态（含开关支路电流）是否有限且在物理允许范围内。"""
+            if not np.all(np.isfinite(state_vec)):
+                return True
             v_part = state_vec[self.n_angle : self.base_switch_re]
             if v_part.size:
                 if not np.all(np.isfinite(v_part)):
@@ -11520,8 +11522,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         ac_constraint_col_mask = None
         if has_valid_tbl_nf and weight.size > 0 and float(np.max(weight)) >= 1.0e5:
+            _dt_cm_ac = np.asarray(cur_tbl_nf.device_type_code, dtype=np.int16)
+            _mt_cm_ac = np.asarray(cur_tbl_nf.meas_type_code, dtype=np.int16)
             _cm_ac = (
-                (np.asarray(cur_tbl_nf.device_type_code, dtype=np.int16) == DEVICE_TYPE_ACPowerBalance)
+                ((_dt_cm_ac == DEVICE_TYPE_ACPowerBalance) | (_mt_cm_ac == MEAS_TYPE_P_LOSS_BALANCE))
                 & (weight >= 1.0e5)
             )
             if np.any(_cm_ac) and not np.all(_cm_ac):
@@ -11687,8 +11691,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 cr_h, sr_h = np.cos(dth_h), np.sin(dth_h)
                                 ir0_h = x_h[ac_sw_re0 : ac_sw_re0 + ac_n_sw]
                                 ii0_h = x_h[ac_sw_im0 : ac_sw_im0 + ac_n_sw]
-                                xn_h[ac_sw_re0 : ac_sw_re0 + ac_n_sw] = ir0_h * cr_h - ii0_h * sr_h
-                                xn_h[ac_sw_im0 : ac_sw_im0 + ac_n_sw] = ir0_h * sr_h + ii0_h * cr_h
+                                # 一阶切合 SO(2) 体坐标系协变回拉：完整保留 a_h * dx_h[sw] 切向步进
+                                dr_body_h = (xn_h[ac_sw_re0 : ac_sw_re0 + ac_n_sw] - ir0_h) + ii0_h * dth_h
+                                di_body_h = (xn_h[ac_sw_im0 : ac_sw_im0 + ac_n_sw] - ii0_h) - ir0_h * dth_h
+                                br_h = ir0_h + dr_body_h
+                                bi_h = ii0_h + di_body_h
+                                xn_h[ac_sw_re0 : ac_sw_re0 + ac_n_sw] = br_h * cr_h - bi_h * sr_h
+                                xn_h[ac_sw_im0 : ac_sw_im0 + ac_n_sw] = br_h * sr_h + bi_h * cr_h
                             if _state_out_of_bounds(xn_h):
                                 continue
                             self.evaluate(xn_h, measurement_plan_tables, out=cand_z_est)
@@ -11823,6 +11832,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     corr_wb = float(np.max(np.abs(dx_wb))) if dx_wb.size else 0.0
                     dx = dx_wb
                     max_correction = corr_wb
+                    _va_end_wb = min(int(self.base_switch_re), int(dx.size))
+                    va_max_correction = float(np.max(np.abs(dx[:_va_end_wb]))) if _va_end_wb > 0 else max_correction
                     H = _woodbury_prev_H
                     wb_solver = wb_solver_cand
                     wb_steps = 1
@@ -11859,6 +11870,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if shrink_ok:
                         dx = dx_wb
                         max_correction = corr_wb
+                        _va_end_wb2 = min(int(self.base_switch_re), int(dx.size))
+                        va_max_correction = float(np.max(np.abs(dx[:_va_end_wb2]))) if _va_end_wb2 > 0 else max_correction
                         wb_steps += 1
                         if is_local_probe:
                             wb_local_shrunk = True
@@ -11912,6 +11925,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        _va_end_fr1 = min(int(self.base_switch_re), int(dx.size))
+                        va_max_correction = float(np.max(np.abs(dx[:_va_end_fr1]))) if _va_end_fr1 > 0 else max_correction
                         used_frozen_step = True
                         frozen_steps += 1
                         last_factor_x_disp += corr_try
@@ -11943,6 +11958,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        _va_end_fr2 = min(int(self.base_switch_re), int(dx.size))
+                        va_max_correction = float(np.max(np.abs(dx[:_va_end_fr2]))) if _va_end_fr2 > 0 else max_correction
                         used_frozen_step = True
                         frozen_steps += 1
                         last_factor_x_disp += corr_try
@@ -12267,7 +12284,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if normal_operand is not None:
                     diag_g = (
                         aat_solver.unregularized_diagonal()
-                        if (aat_solver is not None and not used_box_pin_step)
+                        if (
+                            aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_sw_curv
+                            and not used_frozen_step
+                        )
                         else None
                     )
                     if diag_g is None:
@@ -12759,7 +12781,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ):
                     diag_g_st = (
                         aat_solver.unregularized_diagonal()
-                        if (normal_operand is not None and aat_solver is not None)
+                        if (
+                            normal_operand is not None
+                            and aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_sw_curv
+                            and not used_frozen_step
+                        )
                         else None
                     )
                     if diag_g_st is None and normal_operand is not None:
@@ -12865,7 +12893,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     x, objective = aa_res
                     z_est, cand_z_est = cand_z_est, z_est
                     residual, cand_residual = cand_residual, residual
-                    residual_inf = float(np.max(np.abs(residual))) if residual.size else 0.0
+                    residual_inf = (
+                        float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                        if (active_weight_mask is not None and effective_n_meas)
+                        else (float(np.max(np.abs(residual))) if (active_weight_mask is None and residual.size) else 0.0)
+                    )
                     objective_change = abs(previous_objective - objective)
                     prev_step_accepted = False
             else:
@@ -13179,7 +13211,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 va_max_dx = float(np.max(np.abs(dx[:va_end]))) if va_end > 0 else max_correction
                 diag_g_fv = None
                 if normal_operand is not None:
-                    diag_g_fv = aat_solver.unregularized_diagonal() if aat_solver is not None else None
+                    diag_g_fv = (
+                        aat_solver.unregularized_diagonal()
+                        if (
+                            aat_solver is not None
+                            and not used_box_pin_step
+                            and not used_sw_curv
+                            and not used_frozen_step
+                        )
+                        else None
+                    )
                     if diag_g_fv is None:
                         diag_g_fv = sparse_row_sq_sum(normal_operand)
                 elif gain is not None:
@@ -13222,7 +13263,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if box_kkt_stagnation_streak >= need_bk_streak:
                     diag_g_bk = None
                     if normal_operand is not None:
-                        diag_g_bk = aat_solver.unregularized_diagonal() if aat_solver is not None else None
+                        diag_g_bk = (
+                            aat_solver.unregularized_diagonal()
+                            if (
+                                aat_solver is not None
+                                and not used_box_pin_step
+                                and not used_sw_curv
+                                and not used_frozen_step
+                            )
+                            else None
+                        )
                         if diag_g_bk is None:
                             diag_g_bk = sparse_row_sq_sum(normal_operand)
                     elif gain is not None:
@@ -13456,12 +13506,19 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     max_steps=45,
                     memory=12,
                 )
+                pol_updated_x_ac = False
                 if pol_res is not None:
                     x_p, z_p, r_p, o_p, kkt_p, core_dx_p = pol_res
                     x = x_p
                     z_est[:] = z_p
                     residual[:] = r_p
                     objective = o_p
+                    residual_inf = (
+                        float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                        if (active_weight_mask is not None and effective_n_meas)
+                        else (float(np.max(np.abs(residual))) if (active_weight_mask is None and residual.size) else 0.0)
+                    )
+                    pol_updated_x_ac = True
                     aa_accel.reset()
                     ac_plbfgs.reset()
                     prev_step_accepted = False
@@ -13476,6 +13533,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
                         final_quantities_current = False
                         break
+            else:
+                pol_updated_x_ac = False
             if (
                 in_bdr_coarse_phase
                 and (step_damping == 0.0 or v_cm_grad_kkt <= 5.0e-3)
@@ -13524,6 +13583,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         noise_floor_streak = 0
                 elif (
                     iteration >= 32
+                    and (not pol_updated_x_ac)
                     and rel_obj_chg <= 5.0e-6
                     and va_prev_rms_correction <= 3.0e-4
                     and va_max_correction <= 3.0e-3
@@ -13536,7 +13596,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if rhs is not None and rhs.size == x.size and H is not None and issparse(H):
                         dg_nf_ac = (
                             aat_solver.unregularized_diagonal()
-                            if (normal_operand is not None and aat_solver is not None)
+                            if (
+                                normal_operand is not None
+                                and aat_solver is not None
+                                and not used_box_pin_step
+                                and not used_sw_curv
+                                and not used_frozen_step
+                            )
                             else None
                         )
                         if dg_nf_ac is None:
@@ -13884,7 +13950,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             self.evaluate(x, measurement_plan_tables, out=z_est)
                             self._measurement_residual(z, z_est, measurement_plan_tables, out=residual)
                             objective = float(self._weighted_objective(weight, residual))
-                            residual_inf = float(np.max(np.abs(residual))) if residual.size else 0.0
+                            residual_inf = (
+                                float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                                if (active_weight_mask is not None and effective_n_meas)
+                                else (float(np.max(np.abs(residual))) if (active_weight_mask is None and residual.size) else 0.0)
+                            )
                             final_quantities_current = False
                             wb_solver = None
                             factor_is_current_weights = False
@@ -13897,10 +13967,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             factor_is_current_weights = False
                             last_factor_x_disp = float("inf")
                             wb_solver = None
-                            if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
-                                aat_solver.invalidate_cached_factor()
-                            if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
-                                normal_solver._last_superlu_factor = None
+                        if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                            aat_solver.invalidate_cached_factor()
+                        if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
+                            normal_solver._last_superlu_factor = None
                 if (not converged) and (not eg_tail_done) and (not _state_out_of_bounds(x)):
                     _run_eg_polish(reanchors=4)
 
@@ -14880,6 +14950,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         base_elec_groups = build_electric_measurement_group_ids(
             base_table,
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+            min_rows=1,
         )
         threshold, _ = compute_adaptive_bad_threshold(
             base_threshold,
@@ -16780,11 +16851,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 reordered_ac.append(it_d)
                         if reordered_ac:
                             candidates = _prioritize_unconverged_candidates(reordered_ac)
+            _n_strong_ac = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
             auto_burst_mode = (
                 (_raw_max_remove is None and self.params.max_remove is None)
                 and _meas_cap_base >= 300
                 and burst_max_per_round > max_remove_per_round
-                and sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor) > max_remove_per_round
+                and _n_strong_ac > max_remove_per_round
+            )
+            auto_round_burst_ac = (
+                (_raw_max_per_round is None and getattr(self.params, "max_remove_per_round", None) is None)
+                and (not auto_burst_mode)
+                and _meas_cap_base >= 80
+                and _n_strong_ac >= max(int(max_remove_per_round) + 1, 4)
             )
             eff_total_cap = (
                 burst_max_remove
@@ -16794,7 +16872,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
             eff_round_cap = (
                 burst_max_per_round
                 if auto_burst_mode
-                else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+                else (
+                    max(int(burst_max_per_round), int(max_remove_per_round), 10)
+                    if auto_round_burst_ac
+                    else (ext_max_per_round if extreme_only_mode else max_remove_per_round)
+                )
             )
             remaining_quota = eff_total_cap - len(removed)
             cur_H_csr = (
@@ -17635,39 +17717,79 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and removed
             and not _cap_hit_heavy_outliers
         ):
-            # 终轮平启动重解（统一委托 se_bdr_engine）：若源自平启动且残差已高度一致则跳过无谓重算；
-            # 若平启动短程重解未收敛则优先走零注入权同伦割线，跳过必败普通割线。
+            # 终轮平启动重解（统一委托 se_bdr_engine）：对全部 BDR 闭包状态建立事务快照，
+            # 无论割线重解是否成功、是否被接受或抛出异常，未采纳时严格原子回滚闭包状态与锚点，杜绝半提交污染。
+            _rs_closure_snap_ac = (
+                result,
+                cur_factor,
+                cur_leverage,
+                normalized,
+                full_normalized_valid,
+                x0.copy() if isinstance(x0, np.ndarray) else x0,
+                masked_values.copy() if isinstance(masked_values, np.ndarray) else masked_values,
+                bool(weight_boosted),
+                anchor_state.result,
+                anchor_state.factor,
+                anchor_state.x.copy() if isinstance(anchor_state.x, np.ndarray) else anchor_state.x,
+                dict(anchor_state.u_cache),
+            )
+
+            def _restore_ac_rs_closure() -> None:
+                nonlocal result, cur_factor, cur_leverage, normalized, full_normalized_valid, x0, masked_values, weight_boosted
+                (
+                    result,
+                    cur_factor,
+                    cur_leverage,
+                    normalized,
+                    full_normalized_valid,
+                    x0,
+                    masked_values,
+                    weight_boosted,
+                    _anc_r,
+                    _anc_f,
+                    _anc_x,
+                    _anc_uc,
+                ) = _rs_closure_snap_ac
+                anchor_state.result = _anc_r
+                anchor_state.factor = _anc_f
+                anchor_state.x = _anc_x
+                anchor_state.u_cache.clear()
+                anchor_state.u_cache.update(_anc_uc)
+
             def _ac_final_restart_secant(seed_in: EstimateResult, prefer_zi: bool) -> Tuple[bool, EstimateResult]:
                 nonlocal result
-                saved_inner = result
                 result = seed_in
                 ok_r = _try_ac_secant_convexification(prefer_flat_zi=prefer_zi)
                 out_r = result
-                if not ok_r:
-                    result = saved_inner
                 return ok_r, out_r
 
-            rs_adopted, rs_res = run_electric_bdr_final_restart(
-                result,
-                flat_seed_estimate_fn=lambda: self.estimate(
-                    base_plan_tables,
-                    x0=self.initial_state(flat=True),
-                    verbose=verbose,
-                    _defer_observability=True,
-                    _weight_override=masked_weights,
-                    _value_override=masked_values,
-                    _shared_aat_solver=None,
-                    _shared_aat_plan=None,
-                    _skip_terminal_alm=True,
-                    _max_iter_cap=28,
-                ),
-                secant_retry_fn=_ac_final_restart_secant,
-                real_mask=_build_active_real_mask(masked_weights),
-                weights=masked_weights,
-                already_flat_origin=bool(self.flat_start),
-                prefer_flat_zi_on_seed_fail=True,
-                estimator=self,
-            )
+            rs_adopted = False
+            rs_res = result
+            try:
+                rs_adopted, rs_res = run_electric_bdr_final_restart(
+                    result,
+                    flat_seed_estimate_fn=lambda: self.estimate(
+                        base_plan_tables,
+                        x0=self.initial_state(flat=True),
+                        verbose=verbose,
+                        _defer_observability=True,
+                        _weight_override=masked_weights,
+                        _value_override=masked_values,
+                        _shared_aat_solver=None,
+                        _shared_aat_plan=None,
+                        _skip_terminal_alm=True,
+                        _max_iter_cap=28,
+                    ),
+                    secant_retry_fn=_ac_final_restart_secant,
+                    real_mask=_build_active_real_mask(masked_weights),
+                    weights=masked_weights,
+                    already_flat_origin=bool(self.flat_start),
+                    prefer_flat_zi_on_seed_fail=True,
+                    estimator=self,
+                )
+            finally:
+                if not rs_adopted:
+                    _restore_ac_rs_closure()
             if rs_adopted:
                 result = rs_res
                 if _can_warm_start_from(result):

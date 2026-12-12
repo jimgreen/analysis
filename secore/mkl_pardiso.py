@@ -525,21 +525,27 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         }
         if not _is_x86_64_arch(arch):
             info["reason"] = f"unsupported_arch:{arch}"
+            _MKL_PARDISO_FN = None
             _MKL_INFO = info
             _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
             return dict(info)
 
-        lib, lib_path = _load_mkl_rt_library()
+        lib = _MKL_LIB
+        lib_path = _MKL_INFO.get("library_path") if lib is not None else None
+        is_first_load = lib is None
+        if lib is None:
+            lib, lib_path = _load_mkl_rt_library()
         if lib is None:
             info["reason"] = "mkl_rt_not_found"
+            _MKL_PARDISO_FN = None
             _MKL_INFO = info
             _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
             return dict(info)
 
-        # 条件数值可复现模式必须先于任何其他 MKL 调用（含版本查询）设置
-        info["cnr"] = _configure_mkl_cnr(lib)
+        # 条件数值可复现模式必须先于任何其他 MKL 调用（含版本查询）设置；重探测复用已加载库时不重复调用避免错误码
+        info["cnr"] = _configure_mkl_cnr(lib) if is_first_load else _MKL_INFO.get("cnr", "preserved")
         major, minor = _query_mkl_version(lib)
         info["library_path"] = lib_path
         info["mkl_major"] = major
@@ -553,6 +559,7 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         )
         if not allowed:
             info["reason"] = reason
+            _MKL_PARDISO_FN = None
             _MKL_INFO = info
             _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
@@ -583,6 +590,7 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
         ok, smoke_reason = _smoke_test_pardiso(pardiso_fn)
         if not ok:
             info["reason"] = smoke_reason
+            _MKL_PARDISO_FN = None
             _MKL_INFO = info
             _MKL_PROBE_PREF = pref
             _MKL_PROBE_DONE = True
@@ -1235,6 +1243,8 @@ class MKLPardisoFactor:
                 self._call_pardiso(-1, 1, self._dummy, self._dummy, a_arr=self._dummy)
             except Exception:
                 pass
+            self._pt.fill(0)
+            self._factorized = False
             self._closed = True
             self._pt_dirty = False
             self._perm_valid = False
@@ -1352,6 +1362,7 @@ class MKLPardisoFactor:
             # 严格以内存共享与可写标志判定所有权，避免 1D 切片视图误判 _a_owned=True 写穿外部数组
             self._a_owned = bool((not np.shares_memory(a_c, a)) and a_c.flags.writeable)
             self._last_aat_operand = aat_operand
+            self._factorized = False
             self._last_damping = beta
             self._has_nonuniform_damping = False
             if self._diag_idx is not None:
@@ -1425,6 +1436,7 @@ class MKLPardisoFactor:
                     self._a[self._diag_idx] = self._base_diag + beta
                 else:
                     self._a[self._diag_idx] += (beta - self._last_damping)
+            self._factorized = False
             self._last_damping = beta
             self._has_nonuniform_damping = False
             if aat_operand is not None:
@@ -1468,7 +1480,8 @@ class MKLPardisoFactor:
                 if base_d is None or base_d.size != self._diag_idx.size:
                     raise RuntimeError("MKLPardisoFactor base diagonal is unavailable for diagonal damping update")
                 self._a[self._diag_idx] = base_d + d_vec
-            # 标记非均匀对角阻尼状态（严禁用 NaN 复写 _last_damping 污染回退分支）
+            # 标记非均匀对角阻尼状态（严禁用 NaN 复写 _last_damping 污染回退分支），改写数值前先复位 _factorized
+            self._factorized = False
             self._has_nonuniform_damping = True
             self._last_damping = 0.0
             if aat_operand is not None:

@@ -58,6 +58,7 @@ from model.meas_type import (
 from secore.se_array_plan import concat_measurement_tables, measurement_table_take
 from secore.se_bdr_engine import (
     build_bucketed_cauchy_secant_weights,
+    build_fluid_physical_group_ids,
     detect_converged_residual_anomaly,
     extract_bound_factor,
     run_fast_bdr_screen_stage,
@@ -7412,11 +7413,8 @@ class FluidStateEstimator:
                 return None
             state_lo, state_hi = self.state_bounds()
             x_cand = x_arr.copy()
-            x_cand[base_th:] = u_new
-            x_cand = np.clip(x_cand, state_lo, state_hi)
-            if self.n_potential > 0:
-                x_cand[: self.n_potential] = np.maximum(x_cand[: self.n_potential], 1.0e-12)
-            x_cand = self._apply_state_ties(x_cand)
+            # 仅裁剪热力切片边界，严禁对水力切片调用 restore_pipe_law 覆盖 ALM 刚刚闭合的无源管流量状态
+            x_cand[base_th:] = np.clip(u_new, state_lo[base_th:], state_hi[base_th:])
             act_w = np.isfinite(w_vec) & (w_vec > 0.0)
             if not np.any(act_w):
                 return None
@@ -7634,8 +7632,15 @@ class FluidStateEstimator:
 
         pred_u = u_est[l_cols]
         r_final_u = np.abs(u_meas - pred_u)
-        r_np_fin = r_final_u[~l_prot]
+        # 仅在受活跃热力学混温/混焓守恒约束覆盖的节点上统计背景残差尺度，
+        # 严禁将无约束节点的零残差（u_est == u_meas）混入分母引发中位数/Q75 塌缩误杀。
+        bg_th_mask = (~l_prot) & tb_covered_cols[l_cols]
+        r_np_fin = r_final_u[bg_th_mask] if np.any(bg_th_mask) else r_final_u[~l_prot]
         sig_fin = max(sig_min, float(np.median(r_np_fin)) * 1.4826) if r_np_fin.size else sig_min
+        q75_fin = float(np.percentile(r_np_fin, 75.0)) if r_np_fin.size >= 4 else sig_fin
+        pred_bg = pred_u[bg_th_mask] if np.any(bg_th_mask) else pred_u[~l_prot]
+        rel_np_fin = r_np_fin / np.maximum(np.abs(pred_bg), sig_min) if r_np_fin.size else np.empty(0, dtype=np.float64)
+        rel_q75_fin = float(np.percentile(rel_np_fin, 75.0)) if rel_np_fin.size >= 4 else 1.0
 
         bad_scores: Dict[int, float] = {}
         quiet_good: set[int] = set()
@@ -7652,9 +7657,18 @@ class FluidStateEstimator:
             d_phys_k = abs(float(z_vec[r_row]) - pred_phys_k)
             ref_phys_k = max(abs(pred_phys_k), abs(float(l_scale[k_l])) * sig_min, 1.0e-9)
             rel_k = d_phys_k / ref_phys_k
-            # 标称方差守卫：在自身原始标称权重下至少偏离 4σ，防止轻载低精度正常热力仪表被全局高精背景误杀
+            # 标称方差守卫：在自身原始标称权重下至少偏离 4σ，防止轻载低精度正常热力仪表被全局高精背景误杀；
+            # 蒸汽比焓含 ~2500 kJ/kg 汽化潜热高基准：当背景比焓确实处于低噪稳态（rel_q75 < 1%）且单点呈现显著孤峰断层
+            # （d_u > max(8*sig_fin, 5*q75_fin, abs_bad_gate)）时，允许 2.5%~8% 中幅比焓粗差显影；全员 3% 大噪场绝不误杀。
             z_nom_k = math.sqrt(max(float(l_w_orig[k_l]), 0.0)) * d_phys_k
-            if d_u > max(6.0 * sig_fin, abs_bad_gate) and rel_k >= 0.08 and z_nom_k >= 4.0:
+            steam_low_noise_peak = (
+                is_steam
+                and ref_phys_k >= 1000.0
+                and rel_k >= 0.025
+                and rel_q75_fin < 0.01
+                and d_u > max(8.0 * sig_fin, 5.0 * q75_fin, abs_bad_gate)
+            )
+            if ((d_u > max(6.0 * sig_fin, abs_bad_gate) and rel_k >= 0.08) or steam_low_noise_peak) and z_nom_k >= 4.0:
                 # 纯热力守恒显著度：兼顾状态空间无量纲稳健 Z 分数与原始标称加权残差
                 score_k = max(d_u / max(sig_fin, 1.0e-9), z_nom_k)
                 bad_scores[r_row] = float(score_k)
@@ -8059,7 +8073,11 @@ class FluidStateEstimator:
                 )
                 W_up = np.bincount(he_k, weights=w_up, minlength=K_tb)
                 W_node = W_up + eps_gate
-                act_k = valid_tb & (W_up > 1.0e-6) & (weight[tb_rows] > 0.0)
+                tb_in_range = (tb_rows >= 0) & (tb_rows < weight.size)
+                w_tb_safe = np.zeros(K_tb, dtype=np.float64)
+                if np.any(tb_in_range):
+                    w_tb_safe[tb_in_range] = weight[tb_rows[tb_in_range]]
+                act_k = valid_tb & (W_up > 1.0e-6) & (w_tb_safe > 0.0)
                 if not np.any(act_k):
                     return
                 q_pos = np.maximum(q_in, 0.0)
@@ -8131,11 +8149,8 @@ class FluidStateEstimator:
                     if u_new.size != n_th or not np.all(np.isfinite(u_new)):
                         return
                     x_cand = x.copy()
-                    x_cand[base_th:] = u_new
-                    x_cand = np.clip(x_cand, state_lo, state_hi)
-                    if self.n_potential > 0:
-                        x_cand[: self.n_potential] = np.maximum(x_cand[: self.n_potential], minimum)
-                    x_cand = self._apply_state_ties(x_cand)
+                    # 仅裁剪热力切片边界，严禁调用默认 restore_pipe_law=True 的 _apply_state_ties 破坏水力状态
+                    x_cand[base_th:] = np.clip(u_new, state_lo[base_th:], state_hi[base_th:])
                     r_before = z - eval_before
                     obj_before = float(np.dot(weight, r_before * r_before))
                     r_after = z - self.evaluate(x_cand)
@@ -9756,17 +9771,7 @@ class FluidStateEstimator:
                                     x_proj, ze_proj, res_proj = _x_th_fe, _ze_th_fe, _res_th_fe
                                     _obj_hyd_fl_est = _obj_th_fe
                                     _zi_hyd_fl_est = _zi_th_fe
-                        _fl_est_exploded = (
-                            (not np.isfinite(_obj_hyd_fl_est))
-                            or (
-                                np.isfinite(_obj_before_fl_est)
-                                and _obj_hyd_fl_est > max(_obj_before_fl_est * 5.0 + 50.0, _obj_before_fl_est + 500.0)
-                                and (_init_zi_rel_fl_est <= 1.0e-2 or _obj_hyd_fl_est > _obj_before_fl_est * 20.0 + 1000.0)
-                            )
-                        )
-                        if _fl_est_exploded:
-                            did_proj = False
-                    if did_proj:
+                        _pre_rf_snap_f = None
                         if self._mixed_active():
                             _pre_rf_obj_f = float(np.dot(weight, res_proj * res_proj))
                             _pre_rf_zi_f = (
@@ -9792,8 +9797,26 @@ class FluidStateEstimator:
                                 ):
                                     ze_proj = ze_rf_f
                                     res_proj = res_rf_f
+                                    _obj_hyd_fl_est = _rf_obj_f
+                                    _zi_hyd_fl_est = _rf_zi_f
                                 else:
                                     self.restore_runtime_state(_pre_rf_snap_f)
+                                    _pre_rf_snap_f = None
+                            else:
+                                _pre_rf_snap_f = None
+                        _fl_est_exploded = (
+                            (not np.isfinite(_obj_hyd_fl_est))
+                            or (
+                                np.isfinite(_obj_before_fl_est)
+                                and _obj_hyd_fl_est > max(_obj_before_fl_est * 5.0 + 50.0, _obj_before_fl_est + 500.0)
+                                and (_init_zi_rel_fl_est <= 1.0e-2 or _obj_hyd_fl_est > _obj_before_fl_est * 20.0 + 1000.0)
+                            )
+                        )
+                        if _fl_est_exploded:
+                            if _pre_rf_snap_f is not None:
+                                self.restore_runtime_state(_pre_rf_snap_f)
+                            did_proj = False
+                    if did_proj:
                         x = x_proj
                         cached_z_est = ze_proj
                         cached_residual = res_proj
@@ -10059,11 +10082,41 @@ class FluidStateEstimator:
                 x_out[:n_hyd] = x_hyd_p
                 ze_out = self.evaluate(x_out)
                 r_out = z - ze_out
-                # 防止水力子空间 ALM 投影通过流向/流量耦合导致热力/比焓侧全量残差失控暴涨
+                # 水-热块下三角解耦闭环：水力 ALM 更新流量场后立即同步一次线性热力重投影，
+                # 消除旧温度场与新流向的瞬态错配，再执行非零注入全量目标防爆裁决。
                 non_zi_m_alm = np.ones(weight.size, dtype=bool)
                 non_zi_m_alm[zi_rows] = False
                 obj_non_zi_before = float(np.dot(weight[non_zi_m_alm], res_in[non_zi_m_alm] ** 2))
                 obj_non_zi_after = float(np.dot(weight[non_zi_m_alm], r_out[non_zi_m_alm] ** 2))
+                if (
+                    hasattr(self, "reproject_thermal_balance_for_state")
+                    and (
+                        (not np.isfinite(obj_non_zi_after))
+                        or (
+                            np.isfinite(obj_non_zi_before)
+                            and obj_non_zi_after > max(1.10 * obj_non_zi_before + 1.0, obj_non_zi_before + 10.0)
+                        )
+                    )
+                ):
+                    x_th_sync = self.reproject_thermal_balance_for_state(x_out, z_in=z, w_in=weight)
+                    if x_th_sync is not None:
+                        ze_th_sync = self.evaluate(x_th_sync)
+                        r_th_sync = z - ze_th_sync
+                        obj_non_zi_th = float(np.dot(weight[non_zi_m_alm], r_th_sync[non_zi_m_alm] ** 2))
+                        zi_th_sync = (
+                            float(np.max(np.abs(r_th_sync[zi_rows]) / np.maximum(eq_scales, 1.0e-12)))
+                            if zi_rows.size
+                            else final_zi
+                        )
+                        if (
+                            np.isfinite(obj_non_zi_th)
+                            and np.isfinite(zi_th_sync)
+                            and ((not np.isfinite(obj_non_zi_after)) or obj_non_zi_th < obj_non_zi_after)
+                            and zi_th_sync <= max(final_zi * 1.05 + 1.0e-5, 1.0e-4)
+                        ):
+                            x_out, ze_out, r_out = x_th_sync, ze_th_sync, r_th_sync
+                            obj_non_zi_after = obj_non_zi_th
+                            final_zi = zi_th_sync
                 if (
                     not np.isfinite(obj_non_zi_after)
                     or (
@@ -10113,11 +10166,13 @@ class FluidStateEstimator:
             return res
         mixed_frozen_t = False
         saved_rt_snap_t = None
-        if self._mixed_active():
-            saved_rt_snap_t = self.snapshot_runtime_state()
-            self._freeze_pipe_law_restore_mask(res.x)
-            mixed_frozen_t = True
+        _saved_cur_iter_t = getattr(self, "_cur_solve_iter", None)
+        self._cur_solve_iter = 99
         try:
+            if self._mixed_active():
+                saved_rt_snap_t = self.snapshot_runtime_state()
+                self._freeze_pipe_law_restore_mask(res.x)
+                mixed_frozen_t = True
             table = getattr(self.active_measurements, "table", None)
             if table is not None and int(table.value.size) == len(self.active_measurements):
                 z = np.asarray(table.value, dtype=np.float64)
@@ -10137,12 +10192,14 @@ class FluidStateEstimator:
                 res._alm_skipped = False
                 return res
             zi_plan_rows = np.asarray(self._get_compiled_meas_plan(self.active_measurements).get("zi_rows", ()), dtype=np.int64)
-            zi_rows = zi_plan_rows[(zi_plan_rows >= 0) & (zi_plan_rows < w_cur.size) & (w_cur[zi_plan_rows] > 100.0)]
+            zi_plan_rows = zi_plan_rows[(zi_plan_rows >= 0) & (zi_plan_rows < w_cur.size)]
+            zi_rows = zi_plan_rows[w_cur[zi_plan_rows] > 100.0]
             n_zi_only = int(zi_rows.size)
             law_plan_rows = np.asarray(self._get_compiled_meas_plan(self.active_measurements).get("law_rows", ()), dtype=np.int64)
             if self._mixed_active() and law_plan_rows.size and bool(self.PIPE_LAW_AS_ALM_EQUALITY):
                 # 本构作为精确等式时：与零注入行一并作为守恒流形等式约束
-                law_plan_rows = law_plan_rows[(law_plan_rows >= 0) & (law_plan_rows < w_cur.size) & (w_cur[law_plan_rows] > 100.0)]
+                law_plan_rows = law_plan_rows[(law_plan_rows >= 0) & (law_plan_rows < w_cur.size)]
+                law_plan_rows = law_plan_rows[w_cur[law_plan_rows] > 100.0]
                 zi_rows = np.concatenate((zi_rows, law_plan_rows)).astype(np.int64)
                 order_eq = np.argsort(zi_rows, kind="stable")
                 zi_rows = zi_rows[order_eq]
@@ -10286,11 +10343,12 @@ class FluidStateEstimator:
                     H_pu_chk = H_chk_p.copy()
                     if H_pu_chk.nnz > 0:
                         H_pu_chk.data = H_chk_p.data * sc_arr[H_chk_p.indices]
-                    law_kkt_rows_f = (
-                        law_plan_rows[(law_plan_rows >= 0) & (law_plan_rows < w_cur.size) & (w_cur[law_plan_rows] > 100.0)]
+                    _law_in_range = (
+                        law_plan_rows[(law_plan_rows >= 0) & (law_plan_rows < w_cur.size)]
                         if law_plan_rows.size > 0
                         else np.empty(0, dtype=np.int64)
                     )
+                    law_kkt_rows_f = _law_in_range[w_cur[_law_in_range] > 100.0] if _law_in_range.size > 0 else _law_in_range
                     kkt_eq_rows_f = (
                         np.unique(np.concatenate((zi_rows, law_kkt_rows_f)).astype(np.int64))
                         if law_kkt_rows_f.size > 0
@@ -10375,6 +10433,8 @@ class FluidStateEstimator:
             if mixed_frozen_t:
                 self.restore_runtime_state(saved_rt_snap_t)
             raise
+        finally:
+            self._cur_solve_iter = _saved_cur_iter_t
 
     def identify_bad_data(
         self,
@@ -11131,12 +11191,11 @@ class FluidStateEstimator:
             ):
                 _mt_gnc_f = getattr(table, "meas_type_code", None)
                 _grp_gnc_f = (
-                    np.asarray(_mt_gnc_f, dtype=np.int64)
+                    build_fluid_physical_group_ids(_mt_gnc_f)
                     if (_mt_gnc_f is not None and int(np.asarray(_mt_gnc_f).size) == n_meas)
                     else None
                 )
                 _z_gnc_f = np.asarray(table.value, dtype=np.float64)
-                _dof_gnc_f = max(1, int(np.count_nonzero(active_mask & (cur_weight > 0.0))) - int(self.state_count))
 
                 def _est_w_gnc_f(x_s: np.ndarray, w_ov: np.ndarray, m_cap: int):
                     return self.estimate(
@@ -11165,6 +11224,7 @@ class FluidStateEstimator:
                 for _gnc_f_pass in range(2):
                     if len(removed_items) >= int(total_cap):
                         break
+                    _dof_gnc_f = max(1, int(np.count_nonzero(active_mask & (cur_weight > 0.0))) - int(self.state_count))
                     _gnc_out_f = run_general_hetero_dominance_gnc_screen(
                         res,
                         self.initial_state(flat_start=True),
@@ -11174,6 +11234,7 @@ class FluidStateEstimator:
                         base_z=_z_gnc_f,
                         threshold=float(threshold_value),
                         dof=_dof_gnc_f,
+                        objective_scale=1.0,
                         estimate_weighted_fn=_est_w_gnc_f,
                         snapshot_fn=self.snapshot_runtime_state,
                         restore_fn=self.restore_runtime_state,
@@ -11198,7 +11259,10 @@ class FluidStateEstimator:
                         else None
                     )
                     _cd_gf = compute_active_column_degrees(_h_gf_csr, active_mask, cur_weight) if _h_gf_csr is not None else None
-                    _lim_gf = min(int(round_cap), int(total_cap) - len(removed_items), 6)
+                    # GNC 成团红降已显影整簇互掩蔽真凶：仅当调用方显式指定 max_remove_per_round 时受其限制；
+                    # 默认自动模式下放开至多 6 条保满秩事务剥离，杜绝中小网 0.001*N=1 强行拆散互掩蔽簇引发回滚或漏检。
+                    _gnc_round_lim_f = int(round_cap) if eff_max_per_round is not None else 6
+                    _lim_gf = min(_gnc_round_lim_f, int(total_cap) - len(removed_items), 6)
                     _safe_gf: List[int] = []
                     for _cand_gf in _gnc_rows_f[: max(_lim_gf * 3, 12)]:
                         if len(_safe_gf) >= _lim_gf:
@@ -11360,17 +11424,49 @@ class FluidStateEstimator:
                     _skip_terminal_alm=True,
                 )
                 if np.all(np.isfinite(hub_res.x)) and np.all(np.isfinite(hub_res.residual)):
-                    # 在 Huber 稳健状态点按原始 cur_weight 重新评估真实目标并清除降权 gain/因子缓存，防止误判伪临界
+                    # 在 Huber 稳健状态点按原始 cur_weight 重新评估真实目标并执行盆地劣化双证伪校验，
+                    # 若原解物理健康且 Huber 预热落入显著更差盆地且未在中位/有界截断损失上证伪原解，则原子回滚保健康初态。
                     wls_init_f_obj = float(res.objective) if np.isfinite(res.objective) else np.inf
-                    hub_res.objective = float(np.dot(cur_weight, hub_res.residual * hub_res.residual))
-                    hub_res.gain = None
-                    self._last_linear_factor = None
-                    self._last_linear_factor_entry = None
-                    self._last_estimate_aat_runtime = None
-                    self._last_factor_snapshot = None
-                    hub_res._from_huber_warmup = True
-                    hub_res._wls_init_obj = wls_init_f_obj
-                    res = hub_res
+                    hub_wls_f_obj = float(np.dot(cur_weight, hub_res.residual * hub_res.residual))
+                    _hub_f_disproved = False
+                    _real_f_cmp = active_mask & (~is_protected) & (cur_weight > 0.0)
+                    if (
+                        np.any(_real_f_cmp)
+                        and res.residual is not None
+                        and int(res.residual.size) == n_meas
+                        and np.all(np.isfinite(res.residual[_real_f_cmp]))
+                    ):
+                        _sw_f_cmp = np.sqrt(cur_weight[_real_f_cmp])
+                        _u_cur_f = _sw_f_cmp * np.abs(res.residual[_real_f_cmp])
+                        _u_hub_f = _sw_f_cmp * np.abs(hub_res.residual[_real_f_cmp])
+                        _hub_f_disproved = bool(
+                            float(np.median(_u_hub_f)) < 0.70 * max(float(np.median(_u_cur_f)), 1.0e-6)
+                            and float(np.sum(np.minimum(_u_hub_f * _u_hub_f, 16.0)))
+                            < 0.85 * max(float(np.sum(np.minimum(_u_cur_f * _u_cur_f, 16.0))), 1.0e-9)
+                        )
+                    _hub_f_degraded = bool(
+                        (not has_init_vacuum)
+                        and res.x is not None
+                        and np.all(np.isfinite(res.x))
+                        and np.isfinite(wls_init_f_obj)
+                        and (not _hub_f_disproved)
+                        and (
+                            (bool(res.converged) and hub_wls_f_obj > max(1.5 * wls_init_f_obj + 10.0, wls_init_f_obj + 50.0))
+                            or (hub_wls_f_obj > max(5.0 * wls_init_f_obj + 100.0, wls_init_f_obj + 500.0))
+                        )
+                    )
+                    if _hub_f_degraded:
+                        self.restore_runtime_state(snap_hi)
+                    else:
+                        hub_res.objective = hub_wls_f_obj
+                        hub_res.gain = None
+                        self._last_linear_factor = None
+                        self._last_linear_factor_entry = None
+                        self._last_estimate_aat_runtime = None
+                        self._last_factor_snapshot = None
+                        hub_res._from_huber_warmup = True
+                        hub_res._wls_init_obj = wls_init_f_obj
+                        res = hub_res
                 else:
                     self.restore_runtime_state(snap_hi)
             if total_cap <= 0 or (not res.converged and not (obs.observable and np.isfinite(res.objective))):
@@ -12140,11 +12236,23 @@ class FluidStateEstimator:
                     cand_rows = [cand_rows[k] for k in strong_f_idx]
                     cand_norms = [cand_norms[k] for k in strong_f_idx]
                     cand_f_ratios = [cand_f_ratios[k] for k in strong_f_idx]
+                _n_strong_f = sum(
+                    1 for rq in cand_f_ratios if rq >= max(1.8, ext_norm_floor / max(float(threshold_value), 1.0))
+                )
                 auto_burst_f = (
                     (max_remove is None and self.params.max_remove is None)
                     and n_real_valid >= 300
                     and burst_round_cap > round_cap
-                    and sum(1 for rq in cand_f_ratios if rq >= max(1.8, ext_norm_floor / max(float(threshold_value), 1.0))) > round_cap
+                    and _n_strong_f > round_cap
+                )
+                # 严格区分总配额与每轮安全独立批删：总配额 eff_total 绝对服从显式 max_remove；
+                # 仅在非微型管网（n_real_valid >= 80）且 max_remove_per_round 未显式限死、多条强粗差风暴并存时，
+                # 允许在 >=2-Hop 拓扑隔离+满秩护栏下启用安全批删（上限 4 < 8，严禁触发 1-Hop 松弛引发热网级联误删）。
+                auto_round_burst_f = (
+                    (eff_max_per_round is None)
+                    and (not auto_burst_f)
+                    and n_real_valid >= 80
+                    and _n_strong_f >= max(int(round_cap) + 1, 3)
                 )
                 eff_total = (
                     burst_total_cap
@@ -12154,7 +12262,11 @@ class FluidStateEstimator:
                 eff_round = (
                     burst_round_cap
                     if auto_burst_f
-                    else (ext_round_cap if extreme_only else round_cap)
+                    else (
+                        max(int(round_cap), 4)
+                        if auto_round_burst_f
+                        else (ext_round_cap if extreme_only else round_cap)
+                    )
                 )
                 if auto_burst_f and len(cand_rows) >= 64:
                     eff_round = max(eff_round, min(256, len(cand_rows) // 3))
