@@ -1276,9 +1276,53 @@ class ACPowerFlowCalc:
             slack_count = np.bincount(self.ppc_gen_pos[slack_mask], minlength=self.N) if np.any(slack_mask) else np.zeros(self.N, dtype=np.int32)
             self.ppc_multi_slack_node_mask = slack_count > 1
             self.ppc_gen_control = controls.copy()
+            # 校验零阻抗/闭合开关合入同一超级母线的不同原始物理节点定压源/平衡机设定值一致性
+            vctrl_gen_mask = slack_mask | pv_control_mask
+            if np.any(vctrl_gen_mask):
+                _vc_pos = self.ppc_gen_pos[vctrl_gen_mask]
+                _vc_orig = gen_rows[self.ppc_gen_rows[vctrl_gen_mask]]
+                _vc_v = live_gen[vctrl_gen_mask, GEN_COLS["v_set"]].astype(np.float64, copy=False)
+                _vc_is_sl = slack_mask[vctrl_gen_mask]
+                _vc_th = self.ppc["bus"][_vc_orig, BUS_COLS["angle"]].astype(np.float64, copy=False)
+                _by_pos_node_v: Dict[int, Dict[int, list]] = {}
+                _by_pos_node_sl: Dict[int, Dict[int, list]] = {}
+                for _p_i, _o_i, _v_i, _is_s, _th_i in zip(
+                    _vc_pos.tolist(),
+                    _vc_orig.tolist(),
+                    _vc_v.tolist(),
+                    _vc_is_sl.tolist(),
+                    _vc_th.tolist(),
+                ):
+                    _by_pos_node_v.setdefault(int(_p_i), {}).setdefault(int(_o_i), []).append(float(_v_i))
+                    if _is_s:
+                        _by_pos_node_sl.setdefault(int(_p_i), {}).setdefault(int(_o_i), []).append((float(_v_i), float(_th_i)))
+                _two_pi_sup = 2.0 * np.pi
+                for _p_i, _orig_sl_map in _by_pos_node_sl.items():
+                    if len(_orig_sl_map) >= 2:
+                        _sl_items = [
+                            (float(np.mean([pair[0] for pair in _pairs])), float(np.mean([pair[1] for pair in _pairs])))
+                            for _pairs in _orig_sl_map.values()
+                        ]
+                        _v0_s, _th0_s = _sl_items[0]
+                        for _vk_s, _thk_s in _sl_items[1:]:
+                            _dv_s = abs(_vk_s - _v0_s)
+                            _dth_s = abs(((_thk_s - _th0_s + np.pi) % _two_pi_sup) - np.pi)
+                            if _dv_s > 1.0e-10 or _dth_s > 1.0e-10:
+                                raise ValueError(
+                                    f"检测到零阻抗支路短接不同设定值的交流平衡机 (dV={_dv_s:.3e}, dTheta={_dth_s:.3e})，拓扑过约束不可解"
+                                )
+                for _p_i, _orig_v_map in _by_pos_node_v.items():
+                    if len(_orig_v_map) >= 2:
+                        _v_means = [float(np.mean(_vs)) for _vs in _orig_v_map.values()]
+                        _v_lo, _v_hi = min(_v_means), max(_v_means)
+                        if abs(_v_hi - _v_lo) > 1.0e-10:
+                            raise ValueError(
+                                f"检测到零阻抗支路短接不同电压设定值的交流定压母线 (V={_v_lo:.6g} vs {_v_hi:.6g})，拓扑过约束不可解"
+                            )
         else:
             self.ppc_multi_slack_node_mask = np.zeros(self.N, dtype=bool)
             self.ppc_gen_control = np.array([], dtype=np.int32)
+            _by_pos_node_v = {}
 
         if shunt.size:
             shunt_rows = self._ppc_node_rows(shunt[:, SHUNT_COLS["node"]], allow_missing=True)
@@ -1302,6 +1346,18 @@ class ACPowerFlowCalc:
                 pv_node_mask = self.node_type[v_pos] != AC_NODE_TYPE_SLACK
                 if np.any(pv_node_mask):
                     self.node_type[v_pos[pv_node_mask]] = AC_NODE_TYPE_PV
+                sh_orig_v = shunt_rows[self.ppc_shunt_rows[v_control_mask]]
+                for _p_i, _o_i, _v_i in zip(v_pos.tolist(), sh_orig_v.tolist(), v_set_values.tolist()):
+                    _by_pos_node_v.setdefault(int(_p_i), {}).setdefault(int(_o_i), []).append(float(_v_i))
+                for _p_i in set(int(p) for p in v_pos.tolist()):
+                    _orig_v_map = _by_pos_node_v.get(_p_i, {})
+                    if len(_orig_v_map) >= 2:
+                        _v_means = [float(np.mean(_vs)) for _vs in _orig_v_map.values()]
+                        _v_lo, _v_hi = min(_v_means), max(_v_means)
+                        if abs(_v_hi - _v_lo) > 1.0e-10:
+                            raise ValueError(
+                                f"检测到零阻抗支路短接不同电压设定值的交流定压母线 (V={_v_lo:.6g} vs {_v_hi:.6g})，拓扑过约束不可解"
+                            )
 
         v_mask = v_set_count > 0
         if np.any(v_mask):
@@ -3547,13 +3603,17 @@ class ACPowerFlowCalc:
     # --------------------------------------------------------------------------
     def run(self, result_mode=None) -> int:
         """执行所选潮流算法。"""
+        need_reprepare = False
         if result_mode is not None:
-            self.result_mode = self._normalize_result_mode(result_mode)
-            self._cache_csr_jacobian_pattern = False
-            self.keep_node_objects = False
-            self.node_list = []
-            self.node_pos = {}
-        if self.x.size == 0:
+            new_mode = self._normalize_result_mode(result_mode)
+            if new_mode != getattr(self, "result_mode", None):
+                self.result_mode = new_mode
+                self._cache_csr_jacobian_pattern = False
+                self.keep_node_objects = False
+                self.node_list = []
+                self.node_pos = {}
+                need_reprepare = True
+        if need_reprepare or self.x.size == 0:
             self.prepare()
         return self._run_newton_raphson()
 
@@ -4167,7 +4227,9 @@ class ACPowerFlowCalc:
                 n_idx = int(getattr(node, "idx", -1))
                 c_i = seen_n.get(n_idx, 0)
                 seen_n[n_idx] = c_i + 1
-                row = bus_row_by_occ.get((n_idx, c_i)) or bus_row_by_occ.get((n_idx, 0))
+                row = bus_row_by_occ.get((n_idx, c_i))
+                if row is None:
+                    row = bus_row_by_occ.get((n_idx, 0))
                 if row is None:
                     continue
                 node.voltage = float(row[BUS_COLS["voltage"]])
@@ -4181,7 +4243,9 @@ class ACPowerFlowCalc:
                 b_idx = int(getattr(bus, "idx", -1))
                 c_i = seen_bus.get(b_idx, 0)
                 seen_bus[b_idx] = c_i + 1
-                row = bus_row_by_occ.get((b_idx, c_i)) or bus_row_by_occ.get((b_idx, 0))
+                row = bus_row_by_occ.get((b_idx, c_i))
+                if row is None:
+                    row = bus_row_by_occ.get((b_idx, 0))
                 if row is None:
                     continue
                 bus.voltage = float(row[BUS_COLS["voltage"]])

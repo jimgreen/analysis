@@ -156,21 +156,28 @@ class HybridPowerNetwork:
             len(network.nodes) for network in self.fluid_networks.values()
         )
 
-    def _physical_ac_angle_reference_node_ids(self):
-        ac_nodes = {int(node.idx): node for node in self.ac.nodes}
-        dc_nodes = {int(node.idx): node for node in self.dc.nodes}
+    def _physical_ac_angle_reference_node_ids(self, *, active_ac_islands=None, active_dc_islands=None):
+        ac_nodes = self.ac.node_dict or {int(node.idx): node for node in self.ac.nodes}
+        dc_nodes = self.dc.node_dict or {int(node.idx): node for node in self.dc.nodes}
         reference_ids = set()
         for conv in self.dcac_converters:
             ac_node = ac_nodes.get(int(conv.ac_node))
             dc_node = dc_nodes.get(int(conv.dc_node))
+            ac_ctrl = str(getattr(conv, "ac_control_type", "") or "").upper()
+            dc_ctrl = str(getattr(conv, "dc_control_type", "") or "").upper()
             if (
                 conv.run_stat == 1
                 and ac_node is not None
                 and dc_node is not None
                 and ac_node.run_stat == 1
                 and dc_node.run_stat == 1
-                and str(conv.ac_control_type).upper() == "PH"
+                and ac_ctrl == "PH"
+                and dc_ctrl != "V"
             ):
+                if active_dc_islands is not None:
+                    dc_isl = getattr(dc_node, "isl_obj", None)
+                    if dc_isl is None or id(dc_isl) not in active_dc_islands:
+                        continue
                 reference_ids.add(int(ac_node.idx))
         for conv in self.acac_converters:
             i_node = ac_nodes.get(int(conv.i_node))
@@ -183,13 +190,19 @@ class HybridPowerNetwork:
                 or j_node.run_stat != 1
             ):
                 continue
-            if str(conv.i_control_type).upper() == "PH":
-                reference_ids.add(int(i_node.idx))
-            if str(conv.j_control_type).upper() == "PH":
-                reference_ids.add(int(j_node.idx))
+            i_ctrl = str(getattr(conv, "i_control_type", "") or "").upper()
+            j_ctrl = str(getattr(conv, "j_control_type", "") or "").upper()
+            if i_ctrl == "PH" and j_ctrl == "PH":
+                continue
+            if i_ctrl == "PH":
+                if active_ac_islands is None or (getattr(j_node, "isl_obj", None) is not None and id(j_node.isl_obj) in active_ac_islands):
+                    reference_ids.add(int(i_node.idx))
+            if j_ctrl == "PH":
+                if active_ac_islands is None or (getattr(i_node, "isl_obj", None) is not None and id(i_node.isl_obj) in active_ac_islands):
+                    reference_ids.add(int(j_node.idx))
         return reference_ids
 
-    def _physical_dc_voltage_reference_node_ids(self):
+    def _physical_dc_voltage_reference_node_ids(self, *, active_ac_islands=None):
         ac_nodes = self.ac.node_dict or {int(node.idx): node for node in self.ac.nodes}
         dc_nodes = self.dc.node_dict or {int(node.idx): node for node in self.dc.nodes}
         reference_ids = set()
@@ -205,7 +218,13 @@ class HybridPowerNetwork:
                 or getattr(dc_node, "run_stat", 0) != 1
             ):
                 continue
-            if str(getattr(conv, "dc_control_type", "") or "").upper() == "V":
+            ac_ctrl = str(getattr(conv, "ac_control_type", "") or "").upper()
+            dc_ctrl = str(getattr(conv, "dc_control_type", "") or "").upper()
+            if dc_ctrl == "V" and ac_ctrl != "PH":
+                if active_ac_islands is not None:
+                    ac_isl = getattr(ac_node, "isl_obj", None)
+                    if ac_isl is None or id(ac_isl) not in active_ac_islands:
+                        continue
                 reference_ids.add(int(dc_node.idx))
         return reference_ids
 
@@ -258,6 +277,14 @@ class HybridPowerNetwork:
 
         ac_operational, dc_operational = self._build_hybrid_topo(
             evaluate_operational=True,
+        )
+        # 第二趟子网拓扑前，撤回对端已判定为死岛的换流器参考占位，避免死岛 DCAC(PH) 擦除独立 PV 孤岛的自动平衡机
+        self.ac._hybrid_angle_reference_node_ids = self._physical_ac_angle_reference_node_ids(
+            active_ac_islands=ac_operational,
+            active_dc_islands=dc_operational,
+        )
+        self.dc._hybrid_voltage_reference_node_ids = self._physical_dc_voltage_reference_node_ids(
+            active_ac_islands=ac_operational,
         )
         overrides = ((self.ac, ac_operational), (self.dc, dc_operational))
         previous_overrides = {
@@ -336,11 +363,16 @@ class HybridPowerNetwork:
                         or dc_node.isl_obj is None
                     ):
                         continue
-                    if str(conv.ac_control_type).upper() == "PH" and id(dc_node.isl_obj) in dc_ids:
+                    ac_ctrl_d = str(conv.ac_control_type).upper()
+                    dc_ctrl_d = str(conv.dc_control_type).upper()
+                    # 拦截双侧同时构网的冲突 DCAC 换流器（对齐 ppc_topology.py）
+                    if ac_ctrl_d == "PH" and dc_ctrl_d == "V":
+                        continue
+                    if ac_ctrl_d == "PH" and id(dc_node.isl_obj) in dc_ids:
                         if id(ac_node.isl_obj) not in ac_ids:
                             ac_ids.add(id(ac_node.isl_obj))
                             changed = True
-                    if str(conv.dc_control_type).upper() == "V" and id(ac_node.isl_obj) in ac_ids:
+                    if dc_ctrl_d == "V" and id(ac_node.isl_obj) in ac_ids:
                         if id(dc_node.isl_obj) not in dc_ids:
                             dc_ids.add(id(dc_node.isl_obj))
                             changed = True
@@ -398,9 +430,8 @@ class HybridPowerNetwork:
 
         _run_forming_loop()
 
-        # 对齐 ppc_topology.py：撤回死岛 DCAC(PH) 后，对仍无任何参考但含在线 PV 发电机的独立 AC 孤岛补选自动平衡机，
-        # 再跑一轮构网传播以点亮其下游子岛
-        pv_best_by_isl = {}
+        # 对齐 topology.py / ppc_topology.py：撤回死岛 DCAC(PH) 后，对仍无任何参考但含在线 PV 发电机的独立 AC 孤岛补选自动平衡机
+        pv_cands_by_isl = {}
         for gen in self.ac.generators:
             node = getattr(gen, "node_obj", None)
             if (
@@ -411,17 +442,43 @@ class HybridPowerNetwork:
                 and id(node.isl_obj) not in ac_ids
                 and str(getattr(gen, "control_type", "") or "").upper() == "PV"
             ):
-                isl_id = id(node.isl_obj)
-                p_cap = float(getattr(gen, "p_max", getattr(gen, "p_set", 0.0)) or 0.0)
-                g_idx = int(getattr(gen, "idx", 0))
-                cand_key = (-p_cap, g_idx)
-                prev_pair = pv_best_by_isl.get(isl_id)
-                if prev_pair is None or cand_key < prev_pair[0]:
-                    pv_best_by_isl[isl_id] = (cand_key, gen)
-        if pv_best_by_isl:
+                pv_cands_by_isl.setdefault(id(node.isl_obj), []).append(gen)
+        if pv_cands_by_isl:
             cur_auto = list(getattr(self.ac, "_auto_slack_generators", ()) or ())
             cur_auto_ids = {id(g) for g in cur_auto}
-            for isl_id, (_ck, gen_pick) in pv_best_by_isl.items():
+            for isl_id, cands in pv_cands_by_isl.items():
+                finite_cap = []
+                for g in cands:
+                    try:
+                        cap = float(getattr(g, "p_max", float("nan")))
+                    except (TypeError, ValueError):
+                        cap = float("nan")
+                    if cap == cap and abs(cap) != float("inf"):
+                        finite_cap.append((g, cap))
+                if finite_cap:
+                    ranked = finite_cap
+                else:
+                    ranked = []
+                    for g in cands:
+                        try:
+                            cap = abs(float(getattr(g, "p_set", 0.0)))
+                        except (TypeError, ValueError):
+                            cap = float("-inf")
+                        if not (cap == cap and abs(cap) != float("inf")):
+                            cap = float("-inf")
+                        ranked.append((g, cap))
+
+                def _rank_pv(item):
+                    g_obj, cap_v = item
+                    try:
+                        al = float(getattr(g_obj, "alpha", 1.0))
+                    except (TypeError, ValueError):
+                        al = 1.0
+                    if not (al == al and abs(al) != float("inf")):
+                        al = 1.0
+                    return (-cap_v, -al, int(getattr(g_obj, "idx", 0)))
+
+                gen_pick = min(ranked, key=_rank_pv)[0]
                 ac_ids.add(isl_id)
                 if id(gen_pick) not in cur_auto_ids:
                     cur_auto.append(gen_pick)

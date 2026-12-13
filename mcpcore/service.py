@@ -396,7 +396,7 @@ def _resolve_se_parameters(
     if max_iter is not None:
         overrides["max_iter"] = int(max_iter)
     if flat_start is not None:
-        overrides["flat_start"] = bool(flat_start)
+        overrides["flat_start"] = flat_start
     if bad_threshold is not None:
         overrides["bad_threshold"] = float(bad_threshold)
     if max_remove is not None:
@@ -404,7 +404,7 @@ def _resolve_se_parameters(
     if max_remove_per_round is not None:
         overrides["max_remove_per_round"] = int(max_remove_per_round)
     if enable_measurement_prefilter is not None:
-        overrides["enable_measurement_prefilter"] = bool(enable_measurement_prefilter)
+        overrides["enable_measurement_prefilter"] = enable_measurement_prefilter
     eff = base.with_overrides(**overrides) if overrides else base
     return eff, src
 
@@ -928,7 +928,12 @@ def run_power_flow(
                     }
                 summary["subsystems"]["fluid"] = fluid_summary_c
             cpl_plans_c = getattr(calc, "energy_coupling_plans", None) or ()
-            net_cpls_c = getattr(getattr(calc, "network", None), "couplings", None) or ()
+            net_cpls_c = (
+                getattr(getattr(calc, "multi_energy", None), "couplings", None)
+                or getattr(getattr(calc, "network", None), "energy_couplings", None)
+                or getattr(getattr(calc, "network", None), "couplings", None)
+                or ()
+            )
             raw_cpls_c = [getattr(p, "coupling", p) for p in cpl_plans_c] if cpl_plans_c else list(net_cpls_c)
             if raw_cpls_c:
                 summary["couplings"] = [
@@ -1036,23 +1041,21 @@ def run_state_estimation(
         obs = estimator.observability_result
         removed_items = list(getattr(estimator, "removed_bad_data", None) or ())
         remaining_bad = list(getattr(estimator, "bad_items", None) or ())
-        if not removed_items:
-            me_rm = getattr(estimator, "multi_energy_removed_bad_data", None)
-            if me_rm:
-                removed_items = list(me_rm)
-        if not remaining_bad:
-            me_bd = getattr(estimator, "multi_energy_bad_data", None)
-            if me_bd:
-                remaining_bad = list(me_bd)
-            else:
-                seen_bd_keys = set()
-                for fest_b in (getattr(estimator, "fluid_estimators", None) or {}).values():
-                    for it_b in (getattr(fest_b, "bad_data", None) or ()):
-                        m_b = getattr(it_b, "measurement", None)
-                        bk = (getattr(m_b, "idx", None), getattr(m_b, "name", ""), getattr(m_b, "meas_type", ""))
-                        if bk not in seen_bd_keys:
-                            seen_bd_keys.add(bk)
-                            remaining_bad.append(it_b)
+        if not removed_items and not remaining_bad:
+            seen_bd_keys = set()
+            fallback_fluid_bad = []
+            for fest_b in (getattr(estimator, "fluid_estimators", None) or {}).values():
+                for it_b in (getattr(fest_b, "bad_data", None) or ()):
+                    m_b = getattr(it_b, "measurement", None)
+                    bk = (getattr(m_b, "idx", None), getattr(m_b, "name", ""), getattr(m_b, "meas_type", ""))
+                    if bk not in seen_bd_keys:
+                        seen_bd_keys.add(bk)
+                        fallback_fluid_bad.append(it_b)
+            if fallback_fluid_bad:
+                if remove_bad_data:
+                    removed_items = fallback_fluid_bad
+                else:
+                    remaining_bad = fallback_fluid_bad
 
         fluid_info: Dict[str, Any] = {}
         for fname, fest in (getattr(estimator, "fluid_estimators", None) or {}).items():

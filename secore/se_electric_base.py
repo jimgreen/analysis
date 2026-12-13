@@ -49,7 +49,9 @@ from secore.se_math import (
     full_normal_equation_from_lower,
     is_aat_normal_solver_available,
     is_sparse_matrix,
+    make_weakref_or_none,
     match_weakref_or_obj,
+    obj_id_key,
     observability_weak_direction,
 )
 from secore.se_result import (
@@ -1362,9 +1364,14 @@ class BaseElectricStateEstimator:
             base_table = getattr(act_m, "table", None) if act_m is not None else None
         if base_table is None or getattr(base_table, "idx", None) is None or int(base_table.idx.size) == 0:
             return base_w
-        cache_key = (id(base_table), int(base_table.idx.size), base_w)
+        cache_key = (obj_id_key(base_table), int(base_table.idx.size), base_w)
         cached = getattr(self, "_effective_pseudo_pq_weight_cache", None)
-        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and cached[0] == cache_key
+            and match_weakref_or_obj(cached[2], base_table)
+        ):
             return float(cached[1])
         eff_w = base_w
         mt_arr = getattr(base_table, "meas_type_code", None)
@@ -1407,7 +1414,7 @@ class BaseElectricStateEstimator:
                         and (np.sqrt(base_w) * s_eff) > 1.5
                     ):
                         eff_w = max(1.0e-6, min(base_w, (0.50 / s_eff) ** 2))
-        self._effective_pseudo_pq_weight_cache = (cache_key, float(eff_w))
+        self._effective_pseudo_pq_weight_cache = (cache_key, float(eff_w), make_weakref_or_none(base_table))
         return float(eff_w)
 
     def _pseudo_measurement_table(

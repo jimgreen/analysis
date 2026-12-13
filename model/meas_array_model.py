@@ -1180,7 +1180,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
                             in_measurement = True
                             saw_measurement = True
                             header = ()
-                        elif line.startswith(b"</") and in_measurement:
+                        elif in_measurement:
                             in_measurement = False
                         continue
                     if first == b"@" and in_measurement:
@@ -1491,7 +1491,7 @@ def _build_meas_ppc_from_measurement_file(
                             in_measurement = True
                             saw_measurement = True
                             header = ()
-                        elif line.startswith("</") and in_measurement:
+                        elif in_measurement:
                             in_measurement = False
                         continue
                     if first == "@" and in_measurement:

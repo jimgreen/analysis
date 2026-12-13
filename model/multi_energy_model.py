@@ -110,13 +110,20 @@ class EnergyCoupling:
             return _pos_finite(self.g2h_coeff)
         return self.energy_factor is not None and bool(math.isfinite(float(self.energy_factor)))
 
-    @property
-    def hydrogen_electric_direction(self) -> Optional[str]:
+    def _effective_domains(self) -> Tuple[Optional[str], Optional[str]]:
+        """优先依据实际端点域 t1.domain / t2.domain 推导耦合方向，缺失时回退表名正则解析。"""
+        d1 = _normalize_domain(getattr(self.t1, "domain", "")) if self.t1 is not None else None
+        d2 = _normalize_domain(getattr(self.t2, "domain", "")) if self.t2 is not None else None
+        if d1 and d2:
+            return d1, d2
         match = _COUPLING_TABLE_RE.match(self.table_name)
         if match is None:
-            return None
-        source_domain = _normalize_domain(match.group(1))
-        target_domain = _normalize_domain(match.group(2))
+            return d1, d2
+        return d1 or _normalize_domain(match.group(1)), d2 or _normalize_domain(match.group(2))
+
+    @property
+    def hydrogen_electric_direction(self) -> Optional[str]:
+        source_domain, target_domain = self._effective_domains()
         if source_domain in {"ac", "dc"} and target_domain == "hydro":
             return "E2H"
         if source_domain == "hydro" and target_domain in {"ac", "dc"}:
@@ -132,11 +139,7 @@ class EnergyCoupling:
 
     @property
     def gas_electric_direction(self) -> Optional[str]:
-        match = _COUPLING_TABLE_RE.match(self.table_name)
-        if match is None:
-            return None
-        source_domain = _normalize_domain(match.group(1))
-        target_domain = _normalize_domain(match.group(2))
+        source_domain, target_domain = self._effective_domains()
         if source_domain in {"ac", "dc"} and target_domain == "gas":
             return "E2G"
         if source_domain == "gas" and target_domain in {"ac", "dc"}:
@@ -152,11 +155,7 @@ class EnergyCoupling:
 
     @property
     def steam_electric_direction(self) -> Optional[str]:
-        match = _COUPLING_TABLE_RE.match(self.table_name)
-        if match is None:
-            return None
-        source_domain = _normalize_domain(match.group(1))
-        target_domain = _normalize_domain(match.group(2))
+        source_domain, target_domain = self._effective_domains()
         if source_domain in {"ac", "dc"} and target_domain == "steam":
             return "E2S"
         if source_domain == "steam" and target_domain in {"ac", "dc"}:
@@ -172,11 +171,7 @@ class EnergyCoupling:
 
     @property
     def water_electric_direction(self) -> Optional[str]:
-        match = _COUPLING_TABLE_RE.match(self.table_name)
-        if match is None:
-            return None
-        source_domain = _normalize_domain(match.group(1))
-        target_domain = _normalize_domain(match.group(2))
+        source_domain, target_domain = self._effective_domains()
         if source_domain in {"ac", "dc"} and target_domain == "water":
             return "E2W"
         if source_domain == "water" and target_domain in {"ac", "dc"}:
@@ -192,11 +187,7 @@ class EnergyCoupling:
 
     @property
     def electric_heat_direction(self) -> Optional[str]:
-        match = _COUPLING_TABLE_RE.match(self.table_name)
-        if match is None:
-            return None
-        source_domain = _normalize_domain(match.group(1))
-        target_domain = _normalize_domain(match.group(2))
+        source_domain, target_domain = self._effective_domains()
         if source_domain in {"ac", "dc"} and target_domain == "heat":
             return "E2HEAT"
         return None
@@ -210,11 +201,7 @@ class EnergyCoupling:
 
     @property
     def gas_heat_direction(self) -> Optional[str]:
-        match = _COUPLING_TABLE_RE.match(self.table_name)
-        if match is None:
-            return None
-        source_domain = _normalize_domain(match.group(1))
-        target_domain = _normalize_domain(match.group(2))
+        source_domain, target_domain = self._effective_domains()
         return "G2HEAT" if source_domain == "gas" and target_domain == "heat" else None
 
     @property

@@ -952,51 +952,114 @@ class DCPowerFlowCalc:
             self.zero_i = np.empty(0, dtype=np.int32)
             self.zero_j = np.empty(0, dtype=np.int32)
 
-        # 零阻抗网络跨节点定压源一致性与冗余过滤（含跨中间节点串接）：
+        # 零阻抗网络跨节点定压源一致性与冗余过滤（含跨中间节点串接、预缩并超级母线异压校验及外部电压参考节点）：
         # 同定压值冗余连接安全跳过，不同设定电压短接显式报错防过约束奇异。
-        if self.zero_i.size > 0 and self._slack_gen_nodes.size > 0 and self._slack_gen_rows.size > 0:
+        ext_ref_ids = np.asarray(self.ppc.get("_external_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1)
+        ext_ref_entries: list[tuple[int, int, float]] = []
+        if ext_ref_ids.size and hasattr(self, "alive_node_ids") and self.alive_node_ids.size:
+            hyb_dc_ref_exclude = set(
+                int(x)
+                for x in np.concatenate(
+                    (
+                        np.asarray(self.ppc.get("_hybrid_dcac_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1),
+                        np.asarray(self.ppc.get("_external_dc_voltage_control_node_ids", ()), dtype=np.int64).reshape(-1),
+                    )
+                ).tolist()
+            )
+            ext_ref_pu_raw = self.ppc.get("_external_voltage_reference_pu")
+            ext_ref_pu_map: dict[int, float] = {}
+            if isinstance(ext_ref_pu_raw, dict):
+                for rk, rv in ext_ref_pu_raw.items():
+                    try:
+                        ext_ref_pu_map[int(rk)] = float(rv)
+                    except (TypeError, ValueError):
+                        pass
+            elif ext_ref_pu_raw is not None:
+                pu_arr = np.asarray(ext_ref_pu_raw, dtype=np.float64).reshape(-1)
+                if pu_arr.size == ext_ref_ids.size:
+                    for nid_i, pv_i in zip(ext_ref_ids.tolist(), pu_arr.tolist()):
+                        ext_ref_pu_map[int(nid_i)] = float(pv_i)
+            keep_ext_ids = np.asarray(
+                [int(nid) for nid in ext_ref_ids.tolist() if int(nid) not in hyb_dc_ref_exclude],
+                dtype=np.int64,
+            )
+            if keep_ext_ids.size:
+                ext_pos = self._map_nodes_with_lookup(keep_ext_ids, node_lookup)
+                valid_ext = (ext_pos >= 0) & (ext_pos < self.N)
+                if np.any(valid_ext):
+                    bus_arr_ref = self.ppc["bus"]
+                    bus_idx_to_v = (
+                        {
+                            int(bus_arr_ref[bi, DC_BUS_COLS["idx"]]): float(bus_arr_ref[bi, DC_BUS_COLS["voltage"]])
+                            for bi in range(bus_arr_ref.shape[0])
+                        }
+                        if (bus_arr_ref is not None and bus_arr_ref.ndim == 2 and bus_arr_ref.shape[0] > 0)
+                        else {}
+                    )
+                    for nid_i, ep_i in zip(keep_ext_ids[valid_ext].tolist(), ext_pos[valid_ext].tolist()):
+                        v_ref = ext_ref_pu_map.get(int(nid_i), bus_idx_to_v.get(int(nid_i), 1.0))
+                        if not np.isfinite(v_ref) or v_ref <= 0.0:
+                            v_ref = 1.0
+                        ext_ref_entries.append((int(ep_i), int(nid_i), float(v_ref)))
+
+        _dc_sup_v_by_pos: Dict[int, Dict[int, list]] = {}
+        slack_v_map: Dict[int, float] = {}
+        if self._slack_gen_nodes.size > 0 and self._slack_gen_rows.size > 0:
             v_set_sl = np.asarray(gen[self._slack_gen_rows, DC_GEN_COLS["v_set"]], dtype=np.float64)
+            orig_n_sl = np.asarray(gen[self._slack_gen_rows, DC_GEN_COLS["node"]], dtype=np.int64)
+            for _sp_i, _on_i, _vs_i in zip(self._slack_gen_nodes.tolist(), orig_n_sl.tolist(), v_set_sl.tolist()):
+                _dc_sup_v_by_pos.setdefault(int(_sp_i), {}).setdefault(int(_on_i), []).append(float(_vs_i))
             v_cnt_sl = np.bincount(self._slack_gen_nodes, minlength=self.N)
             v_sum_sl = np.bincount(self._slack_gen_nodes, weights=v_set_sl, minlength=self.N)
-            slack_v_map: Dict[int, float] = {
-                int(sn_i): float(v_sum_sl[sn_i] / v_cnt_sl[sn_i])
-                for sn_i in np.flatnonzero(v_cnt_sl > 0).tolist()
-            }
-            if len(slack_v_map) >= 2:
-                dsu_p = list(range(self.N))
-                comp_ref = [n_i if n_i in slack_v_map else -1 for n_i in range(self.N)]
+            for sn_i in np.flatnonzero(v_cnt_sl > 0).tolist():
+                slack_v_map[int(sn_i)] = float(v_sum_sl[sn_i] / v_cnt_sl[sn_i])
+        for _ep_i, _on_i, _vr_i in ext_ref_entries:
+            _dc_sup_v_by_pos.setdefault(_ep_i, {}).setdefault(_on_i, []).append(_vr_i)
+            if _ep_i not in slack_v_map:
+                slack_v_map[_ep_i] = _vr_i
+        for _sp_i, _orig_map in _dc_sup_v_by_pos.items():
+            if len(_orig_map) >= 2:
+                _v_means_dc = [float(np.mean(_vs)) for _vs in _orig_map.values()]
+                _v_lo_dc, _v_hi_dc = min(_v_means_dc), max(_v_means_dc)
+                if abs(_v_hi_dc - _v_lo_dc) > 1.0e-10:
+                    raise ValueError(
+                        f"检测到零阻抗支路短接不同电压设定值的直流定压源 (V={_v_lo_dc:.6g} vs {_v_hi_dc:.6g})，拓扑过约束不可解"
+                    )
+        if self.zero_i.size > 0 and len(slack_v_map) >= 2:
+            dsu_p = list(range(self.N))
+            comp_ref = [n_i if n_i in slack_v_map else -1 for n_i in range(self.N)]
 
-                def _find_dc(u_i: int) -> int:
-                    while dsu_p[u_i] != u_i:
-                        dsu_p[u_i] = dsu_p[dsu_p[u_i]]
-                        u_i = dsu_p[u_i]
-                    return u_i
+            def _find_dc(u_i: int) -> int:
+                while dsu_p[u_i] != u_i:
+                    dsu_p[u_i] = dsu_p[dsu_p[u_i]]
+                    u_i = dsu_p[u_i]
+                return u_i
 
-                keep_z = np.ones(self.zero_i.size, dtype=bool)
-                for e_k in range(int(self.zero_i.size)):
-                    ra = _find_dc(int(self.zero_i[e_k]))
-                    rb = _find_dc(int(self.zero_j[e_k]))
-                    if ra == rb:
+            keep_z = np.ones(self.zero_i.size, dtype=bool)
+            for e_k in range(int(self.zero_i.size)):
+                ra = _find_dc(int(self.zero_i[e_k]))
+                rb = _find_dc(int(self.zero_j[e_k]))
+                if ra == rb:
+                    continue
+                ref_a = comp_ref[ra]
+                ref_b = comp_ref[rb]
+                if ref_a >= 0 and ref_b >= 0:
+                    va = slack_v_map[ref_a]
+                    vb = slack_v_map[ref_b]
+                    if abs(va - vb) <= 1.0e-10:
+                        keep_z[e_k] = False
                         continue
-                    ref_a = comp_ref[ra]
-                    ref_b = comp_ref[rb]
-                    if ref_a >= 0 and ref_b >= 0:
-                        va = slack_v_map[ref_a]
-                        vb = slack_v_map[ref_b]
-                        if abs(va - vb) <= 1.0e-10:
-                            keep_z[e_k] = False
-                            continue
-                        raise ValueError(
-                            f"检测到零阻抗支路短接不同电压设定值的直流定压源 (V={va:.6g} vs {vb:.6g})，拓扑过约束不可解"
-                        )
-                    dsu_p[rb] = ra
-                    if ref_a < 0 and ref_b >= 0:
-                        comp_ref[ra] = ref_b
-                if not np.all(keep_z):
-                    self._zero_type_code = self._zero_type_code[keep_z]
-                    self.zero_dev_idx = self.zero_dev_idx[keep_z]
-                    self.zero_i = self.zero_i[keep_z]
-                    self.zero_j = self.zero_j[keep_z]
+                    raise ValueError(
+                        f"检测到零阻抗支路短接不同电压设定值的直流定压源 (V={va:.6g} vs {vb:.6g})，拓扑过约束不可解"
+                    )
+                dsu_p[rb] = ra
+                if ref_a < 0 and ref_b >= 0:
+                    comp_ref[ra] = ref_b
+            if not np.all(keep_z):
+                self._zero_type_code = self._zero_type_code[keep_z]
+                self.zero_dev_idx = self.zero_dev_idx[keep_z]
+                self.zero_i = self.zero_i[keep_z]
+                self.zero_j = self.zero_j[keep_z]
 
         comp_res = build_zero_branch_components_fast(
             self.zero_i,
@@ -1099,56 +1162,10 @@ class DCPowerFlowCalc:
                 weights=gen[self._slack_gen_rows, DC_GEN_COLS["v_set"]],
                 minlength=self.N,
             )
-        ext_ref_ids = np.asarray(self.ppc.get("_external_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1)
-        if ext_ref_ids.size and hasattr(self, "alive_node_ids") and self.alive_node_ids.size:
-            # 剔除混合 DCAC 换流器的 DC 定压控制节点，避免与 HybridPowerFlowCalc._validate_dcac_dc_terminal_control 发生 Slack 重复控制冲突
-            hyb_dc_ref_exclude = set(
-                int(x)
-                for x in np.concatenate(
-                    (
-                        np.asarray(self.ppc.get("_hybrid_dcac_voltage_reference_node_ids", ()), dtype=np.int64).reshape(-1),
-                        np.asarray(self.ppc.get("_external_dc_voltage_control_node_ids", ()), dtype=np.int64).reshape(-1),
-                    )
-                ).tolist()
-            )
-            ext_ref_pu_raw = self.ppc.get("_external_voltage_reference_pu")
-            ext_ref_pu_map: dict[int, float] = {}
-            if isinstance(ext_ref_pu_raw, dict):
-                for rk, rv in ext_ref_pu_raw.items():
-                    try:
-                        ext_ref_pu_map[int(rk)] = float(rv)
-                    except (TypeError, ValueError):
-                        pass
-            elif ext_ref_pu_raw is not None:
-                pu_arr = np.asarray(ext_ref_pu_raw, dtype=np.float64).reshape(-1)
-                if pu_arr.size == ext_ref_ids.size:
-                    for nid_i, pv_i in zip(ext_ref_ids.tolist(), pu_arr.tolist()):
-                        ext_ref_pu_map[int(nid_i)] = float(pv_i)
-            keep_ext_ids = np.asarray(
-                [int(nid) for nid in ext_ref_ids.tolist() if int(nid) not in hyb_dc_ref_exclude],
-                dtype=np.int64,
-            )
-            if keep_ext_ids.size:
-                ext_pos = self._map_nodes_with_lookup(keep_ext_ids, node_lookup)
-                valid_ext = (ext_pos >= 0) & (ext_pos < self.N)
-                if np.any(valid_ext):
-                    bus_arr_ref = self.ppc["bus"]
-                    bus_idx_to_v = (
-                        {
-                            int(bus_arr_ref[bi, DC_BUS_COLS["idx"]]): float(bus_arr_ref[bi, DC_BUS_COLS["voltage"]])
-                            for bi in range(bus_arr_ref.shape[0])
-                        }
-                        if (bus_arr_ref is not None and bus_arr_ref.ndim == 2 and bus_arr_ref.shape[0] > 0)
-                        else {}
-                    )
-                    for nid_i, ep_i in zip(keep_ext_ids[valid_ext].tolist(), ext_pos[valid_ext].tolist()):
-                        ep = int(ep_i)
-                        if v_counts[ep] == 0:
-                            v_ref = ext_ref_pu_map.get(int(nid_i), bus_idx_to_v.get(int(nid_i), 1.0))
-                            if not np.isfinite(v_ref) or v_ref <= 0.0:
-                                v_ref = 1.0
-                            v_counts[ep] = 1
-                            v_sums[ep] = float(v_ref)
+        for ep, _nid_i, v_ref in ext_ref_entries:
+            if v_counts[ep] == 0:
+                v_counts[ep] = 1
+                v_sums[ep] = float(v_ref)
         if np.any(v_counts > 0):
             self.slack_node_arr = np.flatnonzero(v_counts).astype(np.int32, copy=False)
             self.slack_value_arr = (
@@ -2748,10 +2765,10 @@ class DCPowerFlowCalc:
             new_mode = self._normalize_result_mode(result_mode)
             if new_mode != getattr(self, "result_mode", None):
                 need_reprepare = True
-            self.result_mode = new_mode
-            self._cache_csr_jacobian_pattern = False
-            self.keep_node_objects = False
-            self.alive_nodes = []
+                self.result_mode = new_mode
+                self._cache_csr_jacobian_pattern = False
+                self.keep_node_objects = False
+                self.alive_nodes = []
         if need_reprepare or self.x.size == 0 or self.G is None:
             self.prepare()
         return self._run_newton_raphson()

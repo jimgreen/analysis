@@ -27,7 +27,9 @@ from secore.se_math import (
     is_sparse_matrix,
     make_obj_cache_entry,
     match_obj_cache_entry,
+    projected_box_kkt_residual,
     solve_box_pinned_normal_equations,
+    sparse_row_sq_sum,
 )
 
 
@@ -1037,7 +1039,8 @@ def verify_tangent_kkt_converged(
     if local_norm_op is None and gain is None:
         if H is None or not is_sparse_matrix(H) or int(H.shape[1]) != n_st:
             return False, float("inf")
-        w_pos = np.maximum(np.asarray(weight, dtype=np.float64).ravel(), 0.0)
+        w_raw = np.asarray(weight, dtype=np.float64).ravel()
+        w_pos = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
         if w_pos.size != int(H.shape[0]):
             return False, float("inf")
         H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
@@ -1124,6 +1127,7 @@ def verify_tangent_kkt_converged(
     else:
         c_idx = np.arange(n_st, dtype=np.intp)
     core_dx_u = float(np.max(np.abs(dx_u[c_idx]))) if c_idx.size else 0.0
+    aux_dx_u = 0.0
     aux_ok_u = True
     if c_idx.size < n_st:
         aux_mask = np.ones(n_st, dtype=bool)
@@ -1136,17 +1140,36 @@ def verify_tangent_kkt_converged(
         return True, core_dx_u
     # 二阶牛顿减量（Newton Decrement）尺度不变驻点证书：
     # 在极稀疏弱盲区或强偏置非零残差工况下，近零空间方向可将极微梯度放大为无物理代价的 dx_u 横跳；
-    # 若沿自由切空间无阻尼牛顿步的二次预测目标下降量 ΔJ_pred = 0.5 * g_F^T dx_F 相对当前目标微不足道，
-    # 说明当前点在能量意义下已达精确 KKT 驻点（外层一阶缩放梯度门控已先行通过）。
+    # 对 ΔJ_pred 施加绝对+相对双封顶及步长护栏，杜绝大目标/极小目标下大步长伪驻点被误放。
     if obj_cur is not None and np.isfinite(float(obj_cur)) and float(obj_cur) > 0.0:
+        obj_f = float(obj_cur)
         if pin_c.size > 0:
             free_m = np.ones(n_st, dtype=bool)
             free_m[pin_c] = False
             pred_drop = 0.5 * float(np.dot(rhs[free_m], dx_u[free_m])) if np.any(free_m) else 0.0
         else:
             pred_drop = 0.5 * float(np.dot(rhs, dx_u))
-        drop_tol = max(1.0e-3, 1.0e-5 * float(obj_cur))
-        if np.isfinite(pred_drop) and (-1.0e-9 <= pred_drop <= drop_tol):
+        drop_tol = min(max(5.0e-4, 1.0e-5 * obj_f), 2.0e-2, 0.05 * obj_f)
+        step_guard_ok = bool(
+            core_dx_u <= max(50.0 * dx_tol, 5.0e-2)
+            and (aux_ok_u or aux_dx_u <= max(20.0 * aux_tol, 0.5))
+        )
+        quasi_island_ok = False
+        if (
+            (not step_guard_ok)
+            and core_dx_u <= 5.0
+            and (aux_ok_u or aux_dx_u <= max(20.0 * aux_tol, 0.5))
+            and local_norm_op is not None
+            and np.isfinite(pred_drop)
+            and (-1.0e-9 <= pred_drop <= min(1.0e-4, 0.01 * obj_f))
+        ):
+            diag_op_v = sparse_row_sq_sum(local_norm_op)
+            if diag_op_v.size == n_st:
+                g_proj_v, _ = projected_box_kkt_residual(
+                    x, rhs, diag_op_v, np.asarray(v_cols, dtype=np.intp), float(v_min), float(v_max), core_cols=c_idx
+                )
+                quasi_island_ok = bool(np.isfinite(g_proj_v) and g_proj_v <= max(2.0e-4, 200.0 * float(tol)))
+        if (step_guard_ok or quasi_island_ok) and np.isfinite(pred_drop) and (-1.0e-9 <= pred_drop <= drop_tol):
             return True, min(core_dx_u, float(np.sqrt(max(pred_drop, 0.0))))
     return False, core_dx_u
 
@@ -1184,10 +1207,16 @@ def run_tangent_box_newton_polish(
     r_cur = np.asarray(res_start, dtype=np.float64).copy()
     obj_cur = float(obj_start)
     n_st = int(x_cur.size)
-    if n_st == 0 or not (np.isfinite(obj_cur) and np.all(np.isfinite(x_cur)) and np.all(np.isfinite(r_cur))):
+    w_raw = np.asarray(weight, dtype=np.float64).ravel()
+    w_pos = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
+    if n_st == 0 or w_pos.size != r_cur.size:
         return None
-    w_pos = np.maximum(np.asarray(weight, dtype=np.float64).ravel(), 0.0)
-    if w_pos.size != r_cur.size:
+    w_active = w_pos > 0.0
+    if not (
+        np.isfinite(obj_cur)
+        and np.all(np.isfinite(x_cur))
+        and (not np.any(w_active) or np.all(np.isfinite(r_cur[w_active])))
+    ):
         return None
     sw = np.sqrt(w_pos)
     vc = np.asarray(v_cols, dtype=np.intp).ravel()
@@ -1210,96 +1239,171 @@ def run_tangent_box_newton_polish(
     steps_done = 0
     last_core_dx = float("inf")
     hit_conv = False
+    ridge_lam = 0.0
     try:
         for _step in range(max(1, int(max_steps))):
             H_raw = jac_fn(x_cur)
             if H_raw is None or not is_sparse_matrix(H_raw) or int(H_raw.shape[1]) != n_st or int(H_raw.shape[0]) != r_cur.size:
                 break
             H_csr = H_raw if getattr(H_raw, "format", None) == "csr" else H_raw.tocsr()
-            rhs = np.asarray(H_csr.T @ (w_pos * r_cur), dtype=np.float64).ravel()
+            r_safe = np.where(w_active, r_cur, 0.0)
+            rhs = np.asarray(H_csr.T @ (w_pos * r_safe), dtype=np.float64).ravel()
             if rhs.size != n_st or not np.all(np.isfinite(rhs)):
                 break
             pin_c = detect_active_box_pinned_cols(
                 x_cur, rhs, vc, float(v_min), float(v_max), margin=float(pin_margin)
             )
             op = (H_csr.T.multiply(sw[None, :])).tocsc()
-            dx_u: Optional[np.ndarray] = None
-            for damp_try in (0.0, 1.0e-10):
+
+            def _solve_tangent_step(damp_val: float, use_scale: bool) -> Optional[np.ndarray]:
+                nonlocal free_solver
                 try:
                     if pin_c.size > 0:
                         dx_p, ok_p = solve_box_pinned_normal_equations(
-                            op, None, rhs, pin_c, damping=float(damp_try), solver_cache=pin_cache
+                            op, None, rhs, pin_c, damping=float(damp_val), solver_cache=pin_cache
                         )
                         if ok_p and dx_p is not None and dx_p.size == n_st and np.all(np.isfinite(dx_p)):
-                            dx_u = dx_p
-                            break
-                    else:
-                        if free_solver is None:
-                            free_solver = CholmodAAtNormalEquationSolver(
-                                assume_fixed_pattern=False, ordering_method="auto"
-                            )
-                        dx_a, _ = free_solver.solve(
-                            op,
-                            rhs,
-                            return_factor_diag=False,
-                            damping=float(damp_try),
-                            allow_slow_fallback=(n_st <= 2048),
-                            auto_scale=(damp_try > 0.0),
+                            return dx_p
+                        return None
+                    if free_solver is None:
+                        free_solver = CholmodAAtNormalEquationSolver(
+                            assume_fixed_pattern=False, ordering_method="auto"
                         )
-                        if dx_a is not None and dx_a.size == n_st and np.all(np.isfinite(dx_a)):
-                            dx_u = dx_a
-                            break
+                    dx_a, _ = free_solver.solve(
+                        op,
+                        rhs,
+                        return_factor_diag=False,
+                        damping=float(damp_val),
+                        allow_slow_fallback=(n_st <= 2048),
+                        auto_scale=bool(use_scale),
+                    )
+                    if dx_a is not None and dx_a.size == n_st and np.all(np.isfinite(dx_a)):
+                        return dx_a
                 except Exception:
-                    continue
+                    return None
+                return None
+
+            dx_u: Optional[np.ndarray] = None
+            used_ridge = False
+            if ridge_lam > 0.0:
+                dx_u = _solve_tangent_step(ridge_lam, True)
+                if dx_u is not None:
+                    used_ridge = True
+            if dx_u is None:
+                for damp_try in (0.0, 1.0e-10):
+                    dx_u = _solve_tangent_step(damp_try, damp_try > 0.0)
+                    if dx_u is not None:
+                        break
             if dx_u is None or not np.all(np.isfinite(dx_u)):
                 break
             core_dx = float(np.max(np.abs(dx_u[c_idx]))) if c_idx.size else 0.0
             last_core_dx = core_dx
+            aux_dx = 0.0
             aux_ok = True
             if has_aux:
                 aux_scale = np.maximum(np.abs(x_cur[aux_mask]), 1.0)
-                aux_ok = bool(float(np.max(np.abs(dx_u[aux_mask]) / aux_scale)) <= aux_tol)
+                aux_dx = float(np.max(np.abs(dx_u[aux_mask]) / aux_scale))
+                aux_ok = bool(aux_dx <= aux_tol)
             if pin_c.size > 0:
                 free_m = np.ones(n_st, dtype=bool)
                 free_m[pin_c] = False
                 pred_drop = 0.5 * float(np.dot(rhs[free_m], dx_u[free_m])) if np.any(free_m) else 0.0
             else:
                 pred_drop = 0.5 * float(np.dot(rhs, dx_u))
-            drop_ok = bool(
-                obj_cur > 0.0
-                and np.isfinite(pred_drop)
-                and (-1.0e-9 <= pred_drop <= max(1.0e-3, 1.0e-5 * obj_cur))
+            drop_tol_p = min(max(5.0e-4, 1.0e-5 * obj_cur), 2.0e-2, 0.05 * obj_cur) if obj_cur > 0.0 else 0.0
+            # 一阶投影梯度 + 步长护栏（兼容极弱伪量测准孤岛刚体相角近零空间模）：
+            # 杜绝未收敛大目标/小目标凭借宽松 pred_drop 误判收敛，同时不因准孤岛刚体鬼步阻断真驻点认证
+            step_guard_p = bool(
+                core_dx <= max(50.0 * dx_tol, 5.0e-2)
+                and (aux_ok or aux_dx <= max(20.0 * aux_tol, 0.5))
             )
-            if (core_dx <= dx_tol and aux_ok) or drop_ok:
+            quasi_island_p = False
+            grad_guard_p = False
+            if obj_cur > 0.0 and np.isfinite(pred_drop) and (-1.0e-9 <= pred_drop <= drop_tol_p):
+                need_grad_chk = step_guard_p or (
+                    core_dx <= 5.0
+                    and (aux_ok or aux_dx <= max(20.0 * aux_tol, 0.5))
+                    and pred_drop <= min(1.0e-4, 0.01 * obj_cur)
+                )
+                if need_grad_chk:
+                    diag_op = sparse_row_sq_sum(op)
+                    if diag_op.size == n_st:
+                        g_proj_c, _ = projected_box_kkt_residual(
+                            x_cur, rhs, diag_op, vc, float(v_min), float(v_max), core_cols=c_idx
+                        )
+                        if step_guard_p:
+                            grad_guard_p = bool(np.isfinite(g_proj_c) and g_proj_c <= max(1.0e-3, 1000.0 * float(tol)))
+                        else:
+                            quasi_island_p = bool(np.isfinite(g_proj_c) and g_proj_c <= max(2.0e-4, 200.0 * float(tol)))
+            drop_ok = bool(
+                ((step_guard_p and grad_guard_p) or quasi_island_p)
+                and (not used_ridge or ridge_lam <= 1.0e-2)
+                and obj_cur > 0.0
+                and np.isfinite(pred_drop)
+                and (-1.0e-9 <= pred_drop <= drop_tol_p)
+            )
+            if ((not used_ridge) and core_dx <= dx_tol and aux_ok) or drop_ok:
                 hit_conv = True
-                if drop_ok and not (core_dx <= dx_tol and aux_ok):
+                if drop_ok and not ((not used_ridge) and core_dx <= dx_tol and aux_ok):
                     last_core_dx = min(core_dx, float(np.sqrt(max(pred_drop, 0.0))))
                 break
 
-            alpha = 1.0
-            accepted = False
-            for _bt in range(18):
-                x_try = x_cur + alpha * dx_u
-                if vc.size:
-                    x_try[vc] = np.clip(x_try[vc], float(v_min), float(v_max))
-                if wrap_angles_fn is not None:
-                    wrap_angles_fn(x_try)
-                if retract_fn is not None:
-                    retract_fn(x_cur, x_try)
-                if oob_fn is not None and oob_fn(x_try):
-                    alpha *= 0.5
-                    continue
-                z_try, r_try, o_try = eval_zr_fn(x_try)
-                if np.isfinite(o_try) and o_try < obj_cur - 1.0e-12 * max(obj_cur, 1.0):
-                    x_cur = x_try
-                    z_cur = z_try
-                    r_cur = r_try
-                    obj_cur = float(o_try)
-                    steps_done += 1
-                    accepted = True
-                    break
-                alpha *= 0.5
-            if not accepted:
+            def _try_line_search_tpol(dx_cand: np.ndarray, max_bt: int = 18):
+                alpha_l = 1.0
+                for _bt_l in range(max_bt):
+                    x_try = x_cur + alpha_l * dx_cand
+                    if vc.size:
+                        x_try[vc] = np.clip(x_try[vc], float(v_min), float(v_max))
+                    if wrap_angles_fn is not None:
+                        wrap_angles_fn(x_try)
+                    if retract_fn is not None:
+                        retract_fn(x_cur, x_try)
+                    if oob_fn is not None and oob_fn(x_try):
+                        alpha_l *= 0.5
+                        continue
+                    z_try, r_try, o_try = eval_zr_fn(x_try)
+                    if np.isfinite(o_try) and o_try < obj_cur - 1.0e-12 * max(obj_cur, 1.0):
+                        return x_try, z_try, r_try, float(o_try), float(alpha_l)
+                    alpha_l *= 0.5
+                return None
+
+            ls_best = _try_line_search_tpol(dx_u, max_bt=12 if used_ridge else 18)
+            chosen_ridge = ridge_lam if used_ridge else 0.0
+            # 当无阻尼切空间步命中准孤岛刚体相角近零空间鬼步（core_dx > 0.35 且回溯失败或 alpha <= 0.125），
+            # 或当前微量岭步仍受阻时，自适应抬升标幺微量岭滤除近零空间平移并记忆岭值避免每步重复 3 次分解
+            if ((not used_ridge) and core_dx > 0.35 and (ls_best is None or ls_best[4] <= 0.125)) or (
+                used_ridge and (ls_best is None or ls_best[4] <= 0.125) and ridge_lam < 1.0e-2
+            ):
+                ridge_cands = (
+                    (min(1.0e-2, max(ridge_lam * 4.0, 1.0e-5)), min(1.0e-2, max(ridge_lam * 16.0, 1.0e-3)))
+                    if used_ridge
+                    else (1.0e-5, 1.0e-3)
+                )
+                for ridge_try in ridge_cands:
+                    if used_ridge and ridge_try <= ridge_lam * 1.01:
+                        continue
+                    dx_r = _solve_tangent_step(ridge_try, True)
+                    if dx_r is None:
+                        continue
+                    ls_r = _try_line_search_tpol(dx_r, max_bt=10)
+                    if ls_r is not None and (ls_best is None or ls_r[3] < ls_best[3]):
+                        ls_best = ls_r
+                        chosen_ridge = float(ridge_try)
+                        if ls_r[4] >= 0.5:
+                            break
+            if ls_best is not None:
+                x_cur, z_cur, r_cur, obj_cur, alpha_acc = ls_best
+                steps_done += 1
+                if chosen_ridge > 0.0:
+                    if alpha_acc >= 0.5:
+                        ridge_lam = chosen_ridge * 0.5
+                        if ridge_lam < 1.0e-8:
+                            ridge_lam = 0.0
+                    else:
+                        ridge_lam = min(1.0e-2, chosen_ridge * 2.0)
+                else:
+                    ridge_lam = 0.0
+            else:
                 break
     finally:
         if free_solver is not None:

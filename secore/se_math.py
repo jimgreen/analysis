@@ -2297,10 +2297,20 @@ class CholmodAAtNormalEquationPlan:
             h_cols=h_cols,
         )
 
+    @staticmethod
+    def _clean_nonneg_weight(weight: np.ndarray) -> np.ndarray:
+        w = np.asarray(weight, dtype=np.float64)
+        return np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+
+    @staticmethod
+    def _clean_nonneg_scalar(val: float) -> float:
+        f = float(val)
+        return f if (math.isfinite(f) and f > 0.0) else 0.0
+
     def prepare_fixed_weights(self, weight: np.ndarray) -> None:
-        weight = np.asarray(weight, dtype=np.float64)
-        self._fixed_weight_snapshot = weight.copy()
-        self._fixed_sqrt_row_weight = np.sqrt(np.maximum(weight, 0.0)).astype(np.float64, copy=True)
+        w_clean = self._clean_nonneg_weight(weight)
+        self._fixed_weight_snapshot = w_clean.copy()
+        self._fixed_sqrt_row_weight = np.sqrt(w_clean).astype(np.float64, copy=True)
         if self.h_rows.size:
             self._fixed_sqrt_weight = self._fixed_sqrt_row_weight[self.h_rows].astype(np.float64, copy=True)
         else:
@@ -2351,7 +2361,7 @@ class CholmodAAtNormalEquationPlan:
             sqrt_scale = 1.0
             weighted_residual_values = residual
         elif weights_are_uniform is True or uniform_weight is not None:
-            scale = max(float(weight[0] if uniform_weight is None else uniform_weight), 0.0)
+            scale = self._clean_nonneg_scalar(weight[0] if uniform_weight is None else uniform_weight)
             row_weight = None
             sqrt_scale = math.sqrt(scale)
             weighted_residual_values = (
@@ -2361,8 +2371,9 @@ class CholmodAAtNormalEquationPlan:
             )
         else:
             if weights_are_uniform is None and weight.size:
-                first_weight = max(float(weight[0]), 0.0)
-                if np.all(weight == float(weight[0])):
+                raw_w0 = float(weight[0])
+                if math.isfinite(raw_w0) and np.all(weight == raw_w0):
+                    first_weight = self._clean_nonneg_scalar(raw_w0)
                     row_weight = None
                     sqrt_scale = math.sqrt(first_weight)
                     weighted_residual_values = (
@@ -2371,13 +2382,13 @@ class CholmodAAtNormalEquationPlan:
                         else (residual if first_weight == 1.0 else residual * first_weight)
                     )
                 else:
-                    row_weight = np.maximum(weight, 0.0)
+                    row_weight = self._clean_nonneg_weight(weight)
                     sqrt_scale = 1.0
                     weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
                         (row_weight * np.where(row_weight > 0.0, residual, 0.0)) if weighted_residual is None else weighted_residual
                     )
             else:
-                row_weight = np.maximum(weight, 0.0)
+                row_weight = self._clean_nonneg_weight(weight)
                 sqrt_scale = 1.0
                 weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
                     (row_weight * np.where(row_weight > 0.0, residual, 0.0)) if weighted_residual is None else weighted_residual
@@ -2391,7 +2402,8 @@ class CholmodAAtNormalEquationPlan:
                 if assume_fixed_weights:
                     if self._fixed_sqrt_weight is None or self._fixed_sqrt_weight.shape[0] != self.h_rows.size:
                         self.prepare_fixed_weights(row_weight)
-                    np.multiply(data, self._fixed_sqrt_weight, out=self.a_data)
+                    sw_fix = self._fixed_sqrt_weight
+                    np.multiply(np.where(sw_fix > 0.0, data, 0.0), sw_fix, out=self.a_data)
                     self._last_a_row_weight = None
                     self._a_uses_fixed_weights = True
                 else:
@@ -2402,12 +2414,20 @@ class CholmodAAtNormalEquationPlan:
                         or not np.array_equal(self._dyn_weight_snapshot, row_weight)
                     ):
                         self._dyn_weight_snapshot = row_weight.copy()
-                        self._dyn_sqrt_row_weight = np.sqrt(np.maximum(row_weight, 0.0))
+                        self._dyn_sqrt_row_weight = np.sqrt(row_weight)
                         self._dyn_sqrt_weight = self._dyn_sqrt_row_weight[self.h_rows]
                     dyn_sqrt_row_w = self._dyn_sqrt_row_weight
-                    np.multiply(data, self._dyn_sqrt_weight, out=self.a_data)
+                    sw_dyn = self._dyn_sqrt_weight
+                    np.multiply(np.where(sw_dyn > 0.0, data, 0.0), sw_dyn, out=self.a_data)
                     self._last_a_row_weight = self._dyn_weight_snapshot
                     self._a_uses_fixed_weights = False
+            elif sqrt_scale == 0.0:
+                self.a_data.fill(0.0)
+                self._last_a_uniform_scale = 0.0
+                self._last_a_row_weight = None
+                self._a_uses_fixed_weights = False
+                self.rhs.fill(0.0)
+                return self.A, (self.rhs.copy() if copy_rhs else self.rhs)
             elif sqrt_scale != 1.0:
                 np.multiply(data, sqrt_scale, out=self.a_data)
                 self._last_a_uniform_scale = float(sqrt_scale * sqrt_scale)
@@ -2470,7 +2490,7 @@ class CholmodAAtNormalEquationPlan:
             if uniform_weight is None and int(np.asarray(weight).size) == 0:
                 self.rhs.fill(0.0)
                 return self.rhs.copy() if copy_rhs else self.rhs
-            scale = max(float(weight[0] if uniform_weight is None else uniform_weight), 0.0)
+            scale = self._clean_nonneg_scalar(weight[0] if uniform_weight is None else uniform_weight)
             if scale == 0.0:
                 self.rhs.fill(0.0)
                 return self.rhs.copy() if copy_rhs else self.rhs
@@ -2498,7 +2518,7 @@ class CholmodAAtNormalEquationPlan:
                 np.multiply(residual, sqrt_scale, out=self._sqrt_weighted_residual)
                 self.rhs[:] = self.A @ self._sqrt_weighted_residual
         else:
-            w_arr = np.asarray(weight, dtype=np.float64)
+            w_arr = self._clean_nonneg_weight(weight)
             fixed_matches_a = (
                 assume_fixed_weights
                 and self._a_uses_fixed_weights
@@ -2532,12 +2552,12 @@ class CholmodAAtNormalEquationPlan:
                 self.rhs[:] = self.A @ self._sqrt_weighted_residual
             elif self._last_h_data is not None:
                 # 动态权重已变更：基于原始 H 精确计算 H^T (W_new * r)，避免几何平均残差污染
-                w_pos_new = np.maximum(w_arr, 0.0)
-                wr = w_pos_new * np.where(w_pos_new > 0.0, residual, 0.0)
-                np.multiply(self._last_h_data, wr[self.h_rows], out=self._rhs_values)
+                wr = w_arr * np.where(w_arr > 0.0, residual, 0.0)
+                wr_rows = wr[self.h_rows]
+                np.multiply(np.where(wr_rows != 0.0, self._last_h_data, 0.0), wr_rows, out=self._rhs_values)
                 self.rhs[:] = np.bincount(self.h_cols, weights=self._rhs_values, minlength=self.shape[1])
             else:
-                sqrt_row_weight = np.sqrt(np.maximum(w_arr, 0.0))
+                sqrt_row_weight = np.sqrt(w_arr)
                 if self._sqrt_weighted_residual.shape[0] != residual.shape[0]:
                     self._sqrt_weighted_residual = np.empty(residual.shape[0], dtype=np.float64)
                 safe_r_fb = np.where(sqrt_row_weight > 0.0, residual, 0.0)
@@ -7274,6 +7294,47 @@ def compute_adaptive_bad_threshold(
                             min(max(12.0 * tau_scale, 3.0 * max(_am_med, 1.0)), 0.40 * _am_max),
                         )
                         per_row_thr[_am_idx] = np.minimum(per_row_thr[_am_idx], _am_cap)
+                if (
+                    _am_idx.size >= 6
+                    and _am_max >= max(8.0 * tau_scale, 20.0)
+                    and float(per_row_thr[_am_pk_row]) > 0.65 * _am_max
+                    and res_vec_safe is not None
+                    and has_bi_mag
+                ):
+                    # 带符号反对称共模拖拽反掩蔽定理（Signed Anti-Symmetric Common-Mode Drag Anti-Masking）：
+                    # 依据 WLS 残差零和平衡条件，少数极大粗差（如压力归零/断线）会把同连通岛多数健康势测点
+                    # 整体拖拽向反方向形成中等幅值共模偏移，致使无符号 Q50/Q25 被抬爆屏蔽顶峰本身。
+                    # 严格要求顶峰显著脱离主体与 85% 分位簇、物理相对畸变 >= 20%、同号占比 <= 30% 且反号占比 >= 50%、
+                    # 顶峰幅值 >= 2.2 * 反号极值，封顶于 1.5 * 反号极值以上以精准放行顶峰并零误杀健康反号测点。
+                    _am_med_s = float(np.median(_am_norms))
+                    _r_pk_s = float(res_vec_safe[_am_pk_row])
+                    _z_pk_s = float(np.asarray(z_values, dtype=np.float64).ravel()[_am_pk_row])
+                    _ze_pk_s = float(np.asarray(z_est, dtype=np.float64).ravel()[_am_pk_row])
+                    _ref_pk_s = max(abs(_z_pk_s) if np.isfinite(_z_pk_s) else 0.0, abs(_ze_pk_s) if np.isfinite(_ze_pk_s) else 0.0, 1.0)
+                    if (
+                        np.isfinite(_r_pk_s)
+                        and abs(_r_pk_s) > 0.0
+                        and (abs(_r_pk_s) / _ref_pk_s) >= 0.20
+                        and _am_max >= 3.0 * max(_am_med_s, 1.0)
+                    ):
+                        _am_res_sub = res_vec_safe[_am_idx]
+                        _pk_sgn = 1.0 if _r_pk_s > 0.0 else -1.0
+                        _nz_m = np.isfinite(_am_res_sub) & (_am_norms >= 0.5)
+                        _n_nz = int(np.count_nonzero(_nz_m))
+                        if _n_nz >= 5:
+                            _same_m = _nz_m & ((_am_res_sub * _pk_sgn) > 0.0)
+                            _opp_m = _nz_m & ((_am_res_sub * _pk_sgn) < 0.0)
+                            _n_same = int(np.count_nonzero(_same_m))
+                            _n_opp = int(np.count_nonzero(_opp_m))
+                            if _n_same <= int(0.30 * _n_nz) and _n_opp >= int(0.50 * _n_nz):
+                                _opp_max = float(np.max(_am_norms[_opp_m]))
+                                if _am_max >= 2.2 * max(_opp_max, 1.0):
+                                    _anti_cap = max(
+                                        tau_scale,
+                                        min(0.65 * _am_max, max(4.0 * tau_scale, 1.5 * _opp_max)),
+                                    )
+                                    if _anti_cap < float(per_row_thr[_am_pk_row]):
+                                        per_row_thr[_am_idx] = np.minimum(per_row_thr[_am_idx], _anti_cap)
                 if (
                     _am_idx.size <= 120
                     and _am_max >= max(2.2 * tau_scale, 6.0)
@@ -12977,20 +13038,29 @@ def select_dominant_critical_outliers_for_reanchor(
     abs_norm_floor = max(8.5, 2.6 * tau_b)
 
     def _row_q(r_idx: int) -> float:
-        thr_i = max(float(r_thr_arr[r_idx]), tau_b, 1.0e-12) if r_thr_arr is not None else tau_b
+        if r_thr_arr is not None:
+            raw_t = float(r_thr_arr[r_idx])
+            thr_i = max(tau_b, raw_t if math.isfinite(raw_t) else tau_b, 1.0e-12)
+        else:
+            thr_i = tau_b
         return float(norm_arr[r_idx]) / thr_i
 
-    # 统计每个状态列上可删候选行的最大有效超阈比，用于 1-hop 局部源头主导性认证
+    h_data_arr = np.asarray(H_csr.data, dtype=np.float64)
+    # 统计每个状态列上可删候选行的最大有效超阈比，用于 1-hop 局部源头主导性认证（跳过固定稀疏模式中的显式 0.0）
     col_max_usable_q = np.zeros(n_cols, dtype=np.float64)
     for raw_u in usable_rows:
         ru = int(raw_u)
         if not (0 <= ru < n_rows) or not np.isfinite(norm_arr[ru]) or w_arr[ru] <= 0.0:
             continue
         qu = _row_q(ru)
-        if qu <= 0.0:
+        if not math.isfinite(qu) or qu <= 0.0:
             continue
-        u_cols = indices[indptr[ru] : indptr[ru + 1]]
-        for c_val in u_cols:
+        u_start, u_end = int(indptr[ru]), int(indptr[ru + 1])
+        u_cols = indices[u_start:u_end]
+        u_vals = h_data_arr[u_start:u_end]
+        for c_val, v_val in zip(u_cols, u_vals):
+            if float(v_val) == 0.0:
+                continue
             c_i = int(c_val)
             if 0 <= c_i < n_cols and qu > col_max_usable_q[c_i]:
                 col_max_usable_q[c_i] = qu
@@ -13011,11 +13081,15 @@ def select_dominant_critical_outliers_for_reanchor(
         if not (np.isfinite(w_cur) and np.isfinite(n_cur)) or w_cur <= 1.0e-4 or n_cur < abs_norm_floor:
             continue
         qc = _row_q(rc)
-        if qc < float(min_eff_ratio):
+        if not math.isfinite(qc) or qc < float(min_eff_ratio):
             continue
-        c_cols = indices[indptr[rc] : indptr[rc + 1]]
+        c_start, c_end = int(indptr[rc]), int(indptr[rc + 1])
+        c_cols = indices[c_start:c_end]
+        c_vals = h_data_arr[c_start:c_end]
         max_nbr_q = 0.0
-        for c_val in c_cols:
+        for c_val, v_val in zip(c_cols, c_vals):
+            if float(v_val) == 0.0:
+                continue
             c_i = int(c_val)
             if 0 <= c_i < n_cols and col_max_usable_q[c_i] > max_nbr_q:
                 max_nbr_q = float(col_max_usable_q[c_i])
@@ -14960,12 +15034,16 @@ def run_equilibrated_alm_manifold_projection(
             H_outer = jacobian_fn(x_cur)
             if H_outer is None:
                 break
-            # 同时签名非零数与数值非零结构指纹，防止迎风一增一减总 nnz 不变导致正交冻结子空间陈旧
+            # 同时签名总非零数、有效列索引及每行有效非零计数，杜绝跨行非零迁移撞键致正交冻结子空间陈旧
             if hasattr(H_outer, "data") and hasattr(H_outer, "indices") and hasattr(H_outer, "indptr"):
                 nz_pos_m = H_outer.data != 0.0
+                row_nz_u32 = np.diff(
+                    np.concatenate(([0], np.cumsum(nz_pos_m, dtype=np.int64)))[H_outer.indptr]
+                ).astype(np.int32, copy=False)
                 cur_alm_pat_sig = (
                     int(np.count_nonzero(nz_pos_m)),
                     int(zlib.crc32(H_outer.indices[nz_pos_m].view(np.uint8))),
+                    int(zlib.crc32(row_nz_u32.view(np.uint8))),
                 )
             else:
                 cur_alm_pat_sig = None

@@ -190,6 +190,7 @@ from secore.se_wls_solver import (
     solve_box_pinned_with_lm_guard,
     solve_pdas_box_step,
     try_anderson_extrapolation_step,
+    verify_tangent_kkt_converged,
 )
 try:
     from secore.native_kernels import (
@@ -6332,59 +6333,30 @@ class DCStateEstimator(BaseElectricStateEstimator):
             step_damp_cur: float,
             *,
             step_tol_mul: float = 500.0,
+            H_cur=None,
+            obj_val: Optional[float] = None,
         ) -> Tuple[bool, float]:
-            """在高权零注入约束流形上通过无阻尼切空间牛顿步回代核验一阶最优性，杜绝 Jacobi 对角缩放假收敛。"""
+            """委托统一无阻尼切空间 KKT 核验（独立求解，绝不覆写外层共享 aat_solver）。"""
             v_end_chk = min(int(self.n_voltage), int(rhs_vec.size))
-            dx_tol = max(5e-4, float(step_tol_mul) * float(self.tol))
-            if float(step_damp_cur) <= 1e-4:
-                # 低/无阻尼态严禁盲目返回 True：必须执行真实切空间回代核验（包含电压与辅助状态）
-                pass
-            try:
-                pin_c = detect_active_box_pinned_cols(
-                    x_vec, rhs_vec, v_cols_box, v_min_bound, v_max_bound, margin=1e-4
-                )
-                dx_u = None
-                if pin_c.size > 0:
-                    dx_p, ok_p = solve_box_pinned_normal_equations(
-                        norm_op_cur,
-                        gain_cur,
-                        rhs_vec,
-                        pin_c,
-                        damping=0.0,
-                        solver_cache=box_pin_cache,
-                    )
-                    if ok_p and dx_p is not None and dx_p.size == rhs_vec.size:
-                        dx_u = dx_p
-                elif norm_op_cur is not None and aat_solver is not None:
-                    nonlocal aat_factor_touched
-                    aat_factor_touched = True
-                    dx_a, _ = aat_solver.solve(
-                        norm_op_cur,
-                        rhs_vec,
-                        return_factor_diag=False,
-                        damping=0.0,
-                        allow_slow_fallback=False,
-                        auto_scale=False,
-                    )
-                    if dx_a is not None and dx_a.size == rhs_vec.size and np.all(np.isfinite(dx_a)):
-                        dx_u = dx_a
-                    elif hasattr(aat_solver, "invalidate_cached_factor"):
-                        aat_solver.invalidate_cached_factor()
-                elif gain_cur is not None:
-                    dx_g, _ = normal_solver.solve(gain_cur, rhs_vec, return_factor_diag=False)
-                    if dx_g is not None and dx_g.size == rhs_vec.size:
-                        dx_u = dx_g
-                if dx_u is None or not np.all(np.isfinite(dx_u)):
-                    return False, float("inf")
-                v_dx_u = float(np.max(np.abs(dx_u[:v_end_chk]))) if v_end_chk > 0 else float(np.max(np.abs(dx_u)))
-                aux_ok_u = True
-                if v_end_chk < dx_u.size:
-                    aux_scale_u = np.maximum(np.abs(x_vec[v_end_chk:]), 1.0)
-                    aux_dx_u = float(np.max(np.abs(dx_u[v_end_chk:]) / aux_scale_u))
-                    aux_ok_u = bool(aux_dx_u <= max(5e-3, 10.0 * dx_tol))
-                return bool(v_dx_u <= dx_tol and aux_ok_u), v_dx_u
-            except Exception:
-                return False, float("inf")
+            core_c = np.arange(v_end_chk, dtype=np.intp) if v_end_chk > 0 else None
+            return verify_tangent_kkt_converged(
+                x_vec,
+                rhs_vec,
+                norm_op=norm_op_cur,
+                gain=gain_cur,
+                H=H_cur,
+                weight=weight,
+                v_cols=v_cols_box,
+                v_min=float(v_min_bound),
+                v_max=float(v_max_bound),
+                core_cols=core_c,
+                tol=self.tol,
+                step_tol_mul=float(step_tol_mul),
+                aux_tol_mul=10.0 * float(step_tol_mul),
+                pin_margin=1.0e-4,
+                box_pin_cache=box_pin_cache,
+                obj_cur=obj_val,
+            )
 
         def _dc_state_out_of_bounds(state_vec: np.ndarray) -> bool:
             """检查直流节点电压标幺值是否超出物理允许范围（辅助开关电流不设硬墙以免阻塞零注入功率导流）。"""
@@ -7275,7 +7247,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         v_g_st = float(np.max(scaled_vec_st[:v_end_st])) if v_end_st > 0 else 0.0
                         if v_g_st <= max(5e-4, 500.0 * self.tol):
                             tan_ok_st, _ = _verify_dc_tangent_kkt_converged(
-                                x, rhs, normal_operand, gain, step_damping, step_tol_mul=500.0
+                                x, rhs, normal_operand, gain, step_damping, step_tol_mul=500.0, obj_val=objective
                             )
                             if tan_ok_st:
                                 converged = True
@@ -7515,33 +7487,31 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 box_kkt_stagnation_streak += 1
                 if box_kkt_stagnation_streak >= 3:
-                    diag_g_bk = None
-                    if normal_operand is not None:
-                        diag_g_bk = (
-                            aat_solver.unregularized_diagonal()
-                            if (
-                                aat_solver is not None
-                                and not used_box_pin_step
-                                and not used_frozen_step
-                            )
-                            else None
-                        )
-                        if diag_g_bk is None:
-                            diag_g_bk = sparse_row_sq_sum(normal_operand)
-                    elif gain is not None:
-                        diag_g_bk = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
-                    if diag_g_bk is not None and diag_g_bk.size == rhs.size:
+                    # 线搜索已将 x 推进到新点：在当前 x 处现算 H(x) 与 rhs(x)，杜绝拿新点 x 混配旧点 H(x_old)/rhs(x_old)
+                    H_bk_cur = self.jacobian(x, measurement_plan_tables)
+                    w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                    r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
+                    rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
+                    diag_g_bk = sparse_col_sq_sum(H_bk_cur, w_pos_bk)
+                    if diag_g_bk is not None and diag_g_bk.size == rhs_bk_cur.size and np.all(np.isfinite(rhs_bk_cur)):
                         core_cols_bk = np.arange(v_end_bk, dtype=np.intp) if v_end_bk > 0 else None
                         v_g_bk, _ = projected_box_kkt_residual(
-                            x, rhs, diag_g_bk, v_cols_box, float(v_min_bound), float(v_max_bound), core_cols=core_cols_bk
+                            x, rhs_bk_cur, diag_g_bk, v_cols_box, float(v_min_bound), float(v_max_bound), core_cols=core_cols_bk
                         )
                         scaled_aux_ok = True
-                        if rhs.size > v_end_bk:
-                            scaled_aux_g = float(np.max(np.abs(rhs[v_end_bk:]) / np.maximum(diag_g_bk[v_end_bk:], 1.0)))
+                        if rhs_bk_cur.size > v_end_bk:
+                            scaled_aux_g = float(np.max(np.abs(rhs_bk_cur[v_end_bk:]) / np.maximum(diag_g_bk[v_end_bk:], 1.0)))
                             scaled_aux_ok = scaled_aux_g <= max(5e-3, 5000.0 * self.tol)
                         if v_g_bk <= max(1e-4, 100.0 * self.tol) and scaled_aux_ok:
                             tan_ok_bk, tan_dx_bk = _verify_dc_tangent_kkt_converged(
-                                x, rhs, normal_operand, gain, step_damping, step_tol_mul=500.0
+                                x,
+                                rhs_bk_cur,
+                                None,
+                                None,
+                                step_damping,
+                                step_tol_mul=500.0,
+                                H_cur=H_bk_cur,
+                                obj_val=objective,
                             )
                             if tan_ok_bk:
                                 damped_kkt_stagnation_ok = True
@@ -7719,6 +7689,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             gain,
                             max(float(step_damping), float(force_lm_damping)),
                             step_tol_mul=500.0,
+                            H_cur=H,
+                            obj_val=objective,
                         )
                         if tan_ok_fin:
                             converged = True
@@ -8229,7 +8201,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 res_hash = int(_r_abs_sum_d * 1e6) if math.isfinite(_r_abs_sum_d) else 0
             else:
                 res_hash = 0
-            thr_key = (id(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)), (cur_row_thr_epoch << 20) ^ (res_hash & 0xFFFFF))
+            thr_key = (obj_id_key(res_obj), int(np.count_nonzero(act_cur)), float(np.sum(w_cur)), (cur_row_thr_epoch << 20) ^ (res_hash & 0xFFFFF))
             if cur_row_thr is not None and cur_row_thr_key == thr_key:
                 return cur_row_thr
             r_thr, fast_norm_dc, fast_lev_dc, fast_crit_dc, z_vals_fast_dc, z_est_thr_fast_dc = (
@@ -9062,6 +9034,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         flat_fallback_tried = bool(self.flat_start)
         defer_unconv_recov = 0
+        defer_exact_failed = False
+        defer_last_rob_obj = float("inf")
 
         def _try_dc_flat_start_fallback() -> bool:
             """热启动叠加坏数据未收敛时，在当前活跃量测集上执行一次平启动兜底重算。"""
@@ -9150,8 +9124,23 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 # 未收敛态不依据未收敛残差删除：先无截断精确求解，仍不收敛则割线凸化稳健求解；均失败则停止删除
                 if defer_unconv_recov < 4:
                     defer_unconv_recov += 1
-                    _ensure_dc_exact_result(iter_cap=None, skip_alm=True)
+                    if not defer_exact_failed:
+                        _ensure_dc_exact_result(iter_cap=None, skip_alm=True)
+                        if not result.converged:
+                            defer_exact_failed = True
                     if not result.converged:
+                        _sec_pre_w_dc = masked_weights.copy()
+                        _sec_pre_orig_obj_dc = float("nan")
+                        _sec_pre_jdof_dc = float("inf")
+                        if (
+                            result.residual is not None
+                            and int(result.residual.size) == n_base
+                            and np.all(np.isfinite(result.residual))
+                        ):
+                            _sec_pre_r_dc = np.asarray(result.residual, dtype=np.float64)
+                            _sec_pre_orig_obj_dc = 0.5 * float(np.dot(_sec_pre_w_dc, _sec_pre_r_dc * _sec_pre_r_dc))
+                            _sec_dof_dc = max(1, int(np.count_nonzero(_sec_pre_w_dc > 0.0)) - int(self.n_state))
+                            _sec_pre_jdof_dc = (2.0 * _sec_pre_orig_obj_dc) / float(_sec_dof_dc)
                         dt_sec_dc_d = np.asarray(base_table.device_type_code, dtype=np.int16)
                         mt_sec_dc_d = np.asarray(base_table.meas_type_code, dtype=np.int16)
                         real_sec_dc_d = (
@@ -9189,12 +9178,34 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             cur_factor = None
                             cur_leverage = None
                             _reset_anchor(result, None, None)
+                            if (
+                                np.isfinite(_sec_pre_orig_obj_dc)
+                                and _sec_pre_jdof_dc < 0.25
+                                and result.residual is not None
+                                and int(result.residual.size) == n_base
+                                and np.all(np.isfinite(result.residual))
+                            ):
+                                _sec_new_r_dc = np.asarray(result.residual, dtype=np.float64)
+                                _sec_new_orig_obj_dc = 0.5 * float(np.dot(_sec_pre_w_dc, _sec_new_r_dc * _sec_new_r_dc))
+                                if _sec_new_orig_obj_dc > 1.35 * _sec_pre_orig_obj_dc + 1.0:
+                                    # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测
+                                    bad_items = []
+                                    normalized = None
+                                    full_normalized_valid = False
+                                    break
                     bad_items = []
                     normalized = None
                     full_normalized_valid = False
                     if result.converged:
                         if _can_warm_start_from(result):
                             x0 = result.x.copy()
+                        cur_rob_obj_dc = float(result.objective) if np.isfinite(result.objective) else float("inf")
+                        stalled_rob_dc = bool(
+                            np.isfinite(defer_last_rob_obj) and cur_rob_obj_dc > 0.97 * defer_last_rob_obj
+                        )
+                        defer_last_rob_obj = cur_rob_obj_dc
+                        if stalled_rob_dc:
+                            break
                         continue
                 break
             round_idx += 1

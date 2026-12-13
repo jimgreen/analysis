@@ -298,7 +298,8 @@ def check_device_bounds_violation(
     violated = np.zeros(n, dtype=bool)
     if n == 0 or (lower is None and upper is None):
         return violated
-    k = max(float(factor), 1.0)
+    f_val = float(factor)
+    k = max(f_val, 1.0) if math.isfinite(f_val) else 1.0
     lo = np.full(n, np.nan, dtype=np.float64) if lower is None else np.asarray(lower, dtype=np.float64)
     hi = np.full(n, np.nan, dtype=np.float64) if upper is None else np.asarray(upper, dtype=np.float64)
     has_lo = np.isfinite(lo)
@@ -1609,8 +1610,26 @@ def prefilter_multi_energy_coupling_measurements(
                     _drop_row(r_bad, REASON_COUPLING_CONFLICT)
                     dropped_any = True
             if not dropped_any:
-                for r_bad in target_rows:
-                    _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                if len(target_rows) <= 1:
+                    for r_bad in target_rows:
+                        _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                else:
+                    # 多表冗余兜底：仅剔除显著偏离设定值的异常表，严禁连坐与设定值吻合的健康传感器
+                    scored_rows = [
+                        (
+                            max(abs(float(z_vec[r_b])) * target_scale, p_ref)
+                            / max(min(abs(float(z_vec[r_b])) * target_scale, p_ref), 1.0e-6),
+                            r_b,
+                        )
+                        for r_b in target_rows
+                    ]
+                    outliers = [r_b for ratio_i, r_b in scored_rows if ratio_i > 1.25]
+                    if outliers:
+                        for r_bad in outliers:
+                            _drop_row(r_bad, REASON_COUPLING_CONFLICT)
+                    else:
+                        _, worst_r = max(scored_rows, key=lambda pair: pair[0])
+                        _drop_row(worst_r, REASON_COUPLING_CONFLICT)
 
     return len(dropped), dropped
 
@@ -1627,7 +1646,7 @@ def check_single_fluid_measurement_prefilter(
     device_limit_lo: Optional[float] = None,
     device_limit_hi: Optional[float] = None,
     symmetric_upper: bool = False,
-    allow_pseudo: bool = True,
+    allow_pseudo: bool = False,
 ) -> str:
     """对象回退路径下的单条流体量测预过滤判定，返回空串表示通过，否则返回具体原因。"""
     st = int(status)
