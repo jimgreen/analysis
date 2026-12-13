@@ -80,7 +80,7 @@ from secore.se_math import (
     unmask_pseudo_paired_gross_errors,
     warn_suppressed_exception,
 )
-from secore.se_wls_solver import make_factor_snapshot
+from secore.se_wls_solver import make_factor_snapshot, resolve_estimator_pseudo_quota_max
 
 
 def build_fluid_physical_group_ids(meas_type_codes) -> np.ndarray:
@@ -539,19 +539,15 @@ def run_general_hetero_dominance_gnc_screen(
                 w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * med_wg)
 
     snap = snapshot_fn()
-    t0 = time.perf_counter()
+    _ = time_budget_s  # 保留参数签名兼容；严禁使用墙钟时间截断迭代，确保任意 CPU 负载下 100% 确定性复现
     x_dom = np.asarray(x0_flat, dtype=np.float64).copy()
     w_dom = w_eq.copy()
     r_dom: Optional[np.ndarray] = None
     z_dom: Optional[np.ndarray] = None
     last_res_d: Any = None
     prev_med = float("inf")
-    timed_out = False
     try:
         for ir in range(max(2, int(max_gnc_rounds))):
-            if ir >= 2 and (time.perf_counter() - t0) >= float(time_budget_s):
-                timed_out = True
-                break
             iter_cap = 15 if ir == 0 else 12
             try:
                 res_d = estimate_weighted_fn(x_dom, w_dom, iter_cap)
@@ -594,7 +590,7 @@ def run_general_hetero_dominance_gnc_screen(
         # 严守无副作用原则：显影阶段结束后无条件还原外层求解器状态，由调用方按满秩与目标严格验收决定是否采纳
         restore_fn(snap)
 
-    if timed_out or r_dom is None or z_dom is None or not np.all(np.isfinite(x_dom)):
+    if r_dom is None or z_dom is None or not np.all(np.isfinite(x_dom)):
         return None
     if is_state_healthy_fn is not None:
         try:
@@ -885,18 +881,11 @@ def run_initial_robust_warmup_stage(
             if shared_aat_solver is not None
             else None
         )
-        _dom_t0 = time.perf_counter()
-        _dom_time_budget_s = 12.0
-        _dom_timed_out = False
+        # 纯确定性轮数与平稳收敛控制：严禁依赖墙钟 time.perf_counter() 早停截断，
+        # 杜绝多进程高负载下不同 CPU 速度导致 GNC 显影被随机丢弃的非确定性退化。
         _dom_adopted = False
         try:
             for _ir_dom in range(6):
-                _el_dom = time.perf_counter() - _dom_t0
-                if (_ir_dom >= 2 and _el_dom >= _dom_time_budget_s) or (
-                    _ir_dom == 1 and _el_dom >= 0.45 * _dom_time_budget_s
-                ):
-                    _dom_timed_out = True
-                    break
                 try:
                     _cap_ir = 4 if _ir_dom == 0 else 12
                     _res_d = estimate_weighted_fn(x_dom_cur, w_dom_cur, _cap_ir, _dom_aat_solver)
@@ -936,7 +925,7 @@ def run_initial_robust_warmup_stage(
                     _c_d = 2.5 * _sig_d
                     w_dom_cur[real_dom_m] = w_eq_dom[real_dom_m] / (1.0 + (u_eq_d[real_dom_m] / _c_d) ** 2)
 
-            if (not _dom_timed_out) and dom_res_last is not None and r_dom_last is not None and np.all(np.isfinite(x_dom_cur)):
+            if dom_res_last is not None and r_dom_last is not None and np.all(np.isfinite(x_dom_cur)):
                 x_dom = x_dom_cur
                 r_dom = r_dom_last
                 z_dom = z_dom_last if z_dom_last is not None else (base_z - r_dom)
@@ -2316,6 +2305,7 @@ def run_electric_terminal_alm_projection(
         estimator._last_leverage_cache = None
         estimator._last_adaptive_bad_threshold = None
         estimator._last_bad_data_cache = None
+        estimator._last_unmasked_pseudo_rows = set()
         refreshed_fac = None
         rt_pair = getattr(estimator, "_last_estimate_aat_runtime", None)
         if isinstance(rt_pair, tuple) and len(rt_pair) == 2 and rt_pair[0] is not None and cur_res.H is not None:
@@ -2435,6 +2425,41 @@ class WoodburyAnchorState:
         self.removed_rows = []
         self.u_cache.clear()
 
+    def snapshot(self) -> Tuple[Any, ...]:
+        """原子快照全部 8 个锚点槽位，供终轮试探失败时无损回滚。"""
+        return (
+            self.factor,
+            self.factor_version,
+            self.H,
+            self.weights.copy() if isinstance(self.weights, np.ndarray) else self.weights,
+            self.x.copy() if isinstance(self.x, np.ndarray) else self.x,
+            self.leverage.copy() if isinstance(self.leverage, np.ndarray) else self.leverage,
+            list(self.removed_rows),
+            dict(self.u_cache),
+        )
+
+    def restore(self, snap: Tuple[Any, ...]) -> None:
+        """从 ``snapshot()`` 原子恢复全部 8 个锚点槽位。"""
+        (
+            fac,
+            fac_ver,
+            h_mat,
+            w_arr,
+            x_arr,
+            lev_arr,
+            rem_rows,
+            uc_map,
+        ) = snap
+        self.factor = fac
+        self.factor_version = fac_ver
+        self.H = h_mat
+        self.weights = w_arr.copy() if isinstance(w_arr, np.ndarray) else w_arr
+        self.x = x_arr.copy() if isinstance(x_arr, np.ndarray) else x_arr
+        self.leverage = lev_arr.copy() if isinstance(lev_arr, np.ndarray) else lev_arr
+        self.removed_rows = list(rem_rows)
+        self.u_cache.clear()
+        self.u_cache.update(uc_map)
+
     def begin_or_extend_deferred(
         self,
         *,
@@ -2548,6 +2573,7 @@ def finalize_masked_electric_result(
     terminal_alm_fn: Optional[Callable[[EstimateResult, Any], Tuple[EstimateResult, Any]]] = None,
     sync_plan_tables_fn: Optional[Callable[[Any, Any, np.ndarray, Optional[np.ndarray], bool], None]] = None,
     cholmod_key_by_H: bool = False,
+    rebind_estimator_caches: bool = True,
 ) -> Tuple[EstimateResult, Optional[np.ndarray]]:
     """电侧三路（AC / DC / Hybrid）统一的掩码终态切片与因子重绑算子。
 
@@ -2597,7 +2623,7 @@ def finalize_masked_electric_result(
     sliced_z_est = cur_res.z_est[keep_rows].copy()
     obs = cur_res.observability
     if obs is not None and obs.measurement_count != int(keep_rows.size):
-        _q_max_fin = int(getattr(getattr(estimator, "params", None), "targeted_pseudo_measurement_max", 0) or 0) or None
+        _q_max_fin = resolve_estimator_pseudo_quota_max(estimator)
         obs = enrich_observability_transparency(
             ObservabilityResult(
                 observable=obs.observable,
@@ -2651,53 +2677,70 @@ def finalize_masked_electric_result(
         if ((not cur_deferred) and cur_fac is not None and not getattr(cur_fac, "is_woodbury_solver", False))
         else None
     )
-    if cholmod_key_by_H:
-        estimator._last_estimate_cholmod_factor = (
-            (obj_id_key(sliced_H), exact_fac_only) if (sliced_H is not None and exact_fac_only is not None) else None
-        )
-    else:
-        estimator._last_estimate_cholmod_factor = (
-            (obj_id_key(final_res), exact_fac_only) if exact_fac_only is not None else None
-        )
-    prev_lin_p = getattr(estimator, "_last_estimate_linear_factor", None)
-    if (
-        not cur_deferred
-        and isinstance(prev_lin_p, tuple)
-        and len(prev_lin_p) == 2
-        and prev_lin_p[0] == id(cur_res)
-        and prev_lin_p[1] is not None
-        and not getattr(prev_lin_p[1], "is_woodbury_solver", False)
-    ):
-        estimator._last_estimate_linear_factor = (obj_id_key(final_res), prev_lin_p[1])
-    elif exact_fac_only is not None and not cur_deferred:
-        estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
-    else:
-        estimator._last_estimate_linear_factor = None
-
     prev_snap = getattr(estimator, "_last_factor_snapshot", None)
-    if (
-        (not cur_deferred)
-        and exact_fac_only is not None
-        and sliced_H is not None
-        and prev_snap is not None
-        and prev_snap.matches(cur_res.H)
-    ):
-        # 同步保证 _last_estimate_linear_factor 与 _last_factor_snapshot.factor 指向同一已核验因子
-        if getattr(estimator, "_last_estimate_linear_factor", None) is not None:
-            _cur_lin_f = estimator._last_estimate_linear_factor[1]
-            if _cur_lin_f is not exact_fac_only:
-                estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
-        estimator._last_factor_snapshot = make_factor_snapshot(
-            sliced_H,
-            prev_snap.solver,
-            exact_fac_only,
-            is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
-        )
-    else:
-        estimator._last_factor_snapshot = None
-        if prev_snap is not None and sliced_H is not None and not prev_snap.matches(cur_res.H):
-            estimator._last_estimate_cholmod_factor = None
+    if rebind_estimator_caches:
+        if cholmod_key_by_H:
+            estimator._last_estimate_cholmod_factor = (
+                (obj_id_key(sliced_H), exact_fac_only) if (sliced_H is not None and exact_fac_only is not None) else None
+            )
+        else:
+            estimator._last_estimate_cholmod_factor = (
+                (obj_id_key(final_res), exact_fac_only) if exact_fac_only is not None else None
+            )
+        prev_lin_p = getattr(estimator, "_last_estimate_linear_factor", None)
+        if (
+            not cur_deferred
+            and isinstance(prev_lin_p, tuple)
+            and len(prev_lin_p) == 2
+            and prev_lin_p[0] == id(cur_res)
+            and prev_lin_p[1] is not None
+            and not getattr(prev_lin_p[1], "is_woodbury_solver", False)
+        ):
+            estimator._last_estimate_linear_factor = (obj_id_key(final_res), prev_lin_p[1])
+        elif exact_fac_only is not None and not cur_deferred:
+            estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
+        else:
             estimator._last_estimate_linear_factor = None
+
+        if (
+            (not cur_deferred)
+            and exact_fac_only is not None
+            and sliced_H is not None
+            and prev_snap is not None
+            and prev_snap.matches(cur_res.H)
+        ):
+            # 同步保证 _last_estimate_linear_factor 与 _last_factor_snapshot.factor 指向同一已核验因子
+            if getattr(estimator, "_last_estimate_linear_factor", None) is not None:
+                _cur_lin_f = estimator._last_estimate_linear_factor[1]
+                if _cur_lin_f is not exact_fac_only:
+                    estimator._last_estimate_linear_factor = (obj_id_key(final_res), exact_fac_only)
+            estimator._last_factor_snapshot = make_factor_snapshot(
+                sliced_H,
+                prev_snap.solver,
+                exact_fac_only,
+                is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
+            )
+        else:
+            estimator._last_factor_snapshot = None
+            if prev_snap is not None and sliced_H is not None and not prev_snap.matches(cur_res.H):
+                estimator._last_estimate_cholmod_factor = None
+                estimator._last_estimate_linear_factor = None
+    else:
+        # 临时中间切片复核：不覆写外层 estimator 因子缓存，改为挂载瞬态只读因子与快照供当次 identify_bad_data 零重分解复用
+        if (
+            (not cur_deferred)
+            and exact_fac_only is not None
+            and sliced_H is not None
+            and prev_snap is not None
+            and prev_snap.matches(cur_res.H)
+        ):
+            final_res._transient_exact_factor = exact_fac_only
+            final_res._transient_factor_snapshot = make_factor_snapshot(
+                sliced_H,
+                prev_snap.solver,
+                exact_fac_only,
+                is_unscaled_undamped=bool(prev_snap.is_unscaled_undamped),
+            )
     sliced_norm = (
         None
         if alm_updated
@@ -3406,7 +3449,9 @@ def run_electric_identify_bad_data(
             return [], clean_norm
 
     res_deferred = bool(getattr(result, "_factor_deferred", False))
-    snap = getattr(estimator, "_last_factor_snapshot", None)
+    transient_snap = getattr(result, "_transient_factor_snapshot", None)
+    transient_fac = getattr(result, "_transient_exact_factor", None)
+    snap = transient_snap if transient_snap is not None else getattr(estimator, "_last_factor_snapshot", None)
     snap_ok = bool(
         (not res_deferred)
         and snap is not None
@@ -3421,32 +3466,39 @@ def run_electric_identify_bad_data(
             return False
         return True
 
-    cached_pair = getattr(estimator, "_last_estimate_cholmod_factor", None)
-    cached_factor = (
-        cached_pair[1]
-        if (
-            snap_ok
-            and isinstance(cached_pair, tuple)
-            and len(cached_pair) == 2
-            and cached_pair[0] == id(result)
-            and _valid_exact_factor(cached_pair[1])
-            and (snap.factor is cached_pair[1])
+    if transient_snap is not None and snap_ok and _valid_exact_factor(transient_fac) and (snap.factor is transient_fac):
+        cached_factor = transient_fac
+        cached_lin_factor = transient_fac
+    else:
+        valid_ids = {id(result)}
+        if result.H is not None:
+            valid_ids.add(id(result.H))
+        cached_pair = getattr(estimator, "_last_estimate_cholmod_factor", None)
+        cached_factor = (
+            cached_pair[1]
+            if (
+                snap_ok
+                and isinstance(cached_pair, tuple)
+                and len(cached_pair) >= 2
+                and cached_pair[0] in valid_ids
+                and _valid_exact_factor(cached_pair[1])
+                and (snap.factor is cached_pair[1])
+            )
+            else None
         )
-        else None
-    )
-    lin_pair = getattr(estimator, "_last_estimate_linear_factor", None)
-    cached_lin_factor = (
-        lin_pair[1]
-        if (
-            snap_ok
-            and isinstance(lin_pair, tuple)
-            and len(lin_pair) == 2
-            and lin_pair[0] == id(result)
-            and _valid_exact_factor(lin_pair[1])
-            and (snap.factor is lin_pair[1])
+        lin_pair = getattr(estimator, "_last_estimate_linear_factor", None)
+        cached_lin_factor = (
+            lin_pair[1]
+            if (
+                snap_ok
+                and isinstance(lin_pair, tuple)
+                and len(lin_pair) >= 2
+                and lin_pair[0] in valid_ids
+                and _valid_exact_factor(lin_pair[1])
+                and (snap.factor is lin_pair[1])
+            )
+            else cached_factor
         )
-        else cached_factor
-    )
     if result.H is None:
         result.H = estimator.jacobian_sparse(result.x, plan_tables)
         cached_factor = None

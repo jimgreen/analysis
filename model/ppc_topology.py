@@ -299,18 +299,34 @@ def _dc_topology_signature(ppc: Dict) -> bytes:
 
 def _hybrid_converter_topology_signature(ppc: Dict) -> bytes:
     digest = hashlib.blake2b(digest_size=16)
+    dcac_sig_cols = [
+        DCAC_COLS["ac_node"],
+        DCAC_COLS["dc_node"],
+        DCAC_COLS["ac_control_type"],
+        DCAC_COLS["dc_control_type"],
+        DCAC_COLS["run_stat"],
+    ]
+    for opt_c in ("v_ac_set", "v_dc_set"):
+        if opt_c in DCAC_COLS:
+            dcac_sig_cols.append(DCAC_COLS[opt_c])
     _update_signature_table(
         digest,
         ppc,
         "dcac",
-        [
-            DCAC_COLS["ac_node"],
-            DCAC_COLS["dc_node"],
-            DCAC_COLS["ac_control_type"],
-            DCAC_COLS["dc_control_type"],
-            DCAC_COLS["run_stat"],
-        ],
+        dcac_sig_cols,
     )
+    if "acac" in ppc and ppc.get("acac") is not None:
+        acac_cols_map = ppc.get("acac_cols")
+        if not isinstance(acac_cols_map, dict):
+            from model.ac_array_model import ACAC_COLS as _ACAC_COLS
+            acac_cols_map = _ACAC_COLS
+        acac_sig_cols = [
+            acac_cols_map[k]
+            for k in ("i_node", "j_node", "i_control_type", "j_control_type", "i_v_set", "j_v_set", "run_stat")
+            if k in acac_cols_map
+        ]
+        if acac_sig_cols:
+            _update_signature_table(digest, ppc, "acac", acac_sig_cols)
     return digest.digest()
 
 

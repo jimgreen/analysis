@@ -1737,10 +1737,13 @@ class ACPowerFlowCalc:
                     & (self.node_type[b_arr] == AC_NODE_TYPE_SLACK)
                 )
                 if np.any(both_slack):
+                    d_th = np.abs(
+                        ((self.theta_spec[a_arr] - self.theta_spec[b_arr] + np.pi) % (2.0 * np.pi)) - np.pi
+                    )
                     redundant = (
                         both_slack
                         & (np.abs(self.V_spec[a_arr] - self.V_spec[b_arr]) <= 1e-10)
-                        & (np.abs(self.theta_spec[a_arr] - self.theta_spec[b_arr]) <= 1e-10)
+                        & (d_th <= 1e-10)
                     )
                     keep &= ~redundant
             if np.any(keep):
@@ -1768,6 +1771,52 @@ class ACPowerFlowCalc:
             self._zero_edge_type_arr = type_parts[0] if len(type_parts) == 1 else np.concatenate(type_parts)
             self._zero_edge_a_arr = a_parts[0] if len(a_parts) == 1 else np.concatenate(a_parts)
             self._zero_edge_b_arr = b_parts[0] if len(b_parts) == 1 else np.concatenate(b_parts)
+            # 零阻抗网络跨节点定压/平衡机一致性与冗余过滤（含跨中间节点串接与 2π 相角模归一）
+            if self._zero_edge_a_arr.size > 0 and self.node_type.size == self.N:
+                dsu_p = list(range(self.N))
+                comp_slack = [n_i if int(self.node_type[n_i]) == AC_NODE_TYPE_SLACK else -1 for n_i in range(self.N)]
+                comp_vctrl = [n_i if int(self.node_type[n_i]) != AC_NODE_TYPE_PQ else -1 for n_i in range(self.N)]
+
+                def _find_ac(u_i: int) -> int:
+                    while dsu_p[u_i] != u_i:
+                        dsu_p[u_i] = dsu_p[dsu_p[u_i]]
+                        u_i = dsu_p[u_i]
+                    return u_i
+
+                keep_z_ac = np.ones(self._zero_edge_a_arr.size, dtype=bool)
+                two_pi = 2.0 * np.pi
+                for e_k in range(int(self._zero_edge_a_arr.size)):
+                    ra = _find_ac(int(self._zero_edge_a_arr[e_k]))
+                    rb = _find_ac(int(self._zero_edge_b_arr[e_k]))
+                    if ra == rb:
+                        continue
+                    sa, sb = comp_slack[ra], comp_slack[rb]
+                    va_n, vb_n = comp_vctrl[ra], comp_vctrl[rb]
+                    if sa >= 0 and sb >= 0:
+                        dv_s = abs(float(self.V_spec[sa]) - float(self.V_spec[sb]))
+                        dth_s = abs(((float(self.theta_spec[sa]) - float(self.theta_spec[sb]) + np.pi) % two_pi) - np.pi)
+                        if dv_s <= 1.0e-10 and dth_s <= 1.0e-10:
+                            keep_z_ac[e_k] = False
+                            continue
+                        raise ValueError(
+                            f"检测到零阻抗支路短接不同设定值的交流平衡机 (dV={dv_s:.3e}, dTheta={dth_s:.3e})，拓扑过约束不可解"
+                        )
+                    if va_n >= 0 and vb_n >= 0:
+                        dv_c = abs(float(self.V_spec[va_n]) - float(self.V_spec[vb_n]))
+                        if dv_c > 1.0e-10:
+                            raise ValueError(
+                                f"检测到零阻抗支路短接不同电压设定值的交流定压母线 (V={self.V_spec[va_n]:.6g} vs {self.V_spec[vb_n]:.6g})，拓扑过约束不可解"
+                            )
+                    dsu_p[rb] = ra
+                    if sa < 0 and sb >= 0:
+                        comp_slack[ra] = sb
+                    if va_n < 0 and vb_n >= 0:
+                        comp_vctrl[ra] = vb_n
+                if not np.all(keep_z_ac):
+                    self._zero_edge_idx_arr = self._zero_edge_idx_arr[keep_z_ac]
+                    self._zero_edge_type_arr = self._zero_edge_type_arr[keep_z_ac]
+                    self._zero_edge_a_arr = self._zero_edge_a_arr[keep_z_ac]
+                    self._zero_edge_b_arr = self._zero_edge_b_arr[keep_z_ac]
         else:
             empty_i32 = np.empty(0, dtype=np.int32)
             self._zero_edge_idx_arr = empty_i32
@@ -4065,7 +4114,7 @@ class ACPowerFlowCalc:
 
         topology = getattr(self, "_ppc_topology", None)
 
-        def alive_by_idx(table_name, topology_key, columns):
+        def alive_mask_for(table_name, topology_key, columns):
             source_rows = np.asarray(
                 self.ppc.get(
                     table_name,
@@ -4074,46 +4123,70 @@ class ACPowerFlowCalc:
                 dtype=np.float64,
             )
             if topology is None:
-                return {}
+                return None, None
             if topology_key is None:
                 alive_mask = np.asarray(topology.node_alive_mask, dtype=bool)
             else:
                 device_topology = topology.devices.get(topology_key)
                 if device_topology is None:
-                    return {}
+                    return None, None
                 alive_mask = np.asarray(device_topology.alive_mask, dtype=bool)
             if len(source_rows) != len(alive_mask):
-                return {}
-            return {
-                int(row[columns["idx"]]): bool(alive)
-                for row, alive in zip(source_rows, alive_mask)
-            }
+                return None, None
+            return source_rows[:, columns["idx"]].astype(np.int64), alive_mask
 
-        def rows_by_idx(key, idx_col):
-            rows = self.result.get(key)
-            if rows is None or len(rows) == 0:
-                return {}
-            return {int(row[idx_col]): row for row in rows}
+        bus_rows = self.result.get("bus")
+        bus_src_ids, bus_alive_mask = alive_mask_for("bus", None, BUS_COLS)
+        bus_row_by_occ = {}
+        bus_alive_by_occ = {}
+        if bus_rows is not None and len(bus_rows):
+            occ_b = {}
+            for r_i, row in enumerate(bus_rows):
+                k_i = int(row[BUS_COLS["idx"]])
+                c_i = occ_b.get(k_i, 0)
+                bus_row_by_occ[(k_i, c_i)] = row
+                if bus_alive_mask is not None and r_i < len(bus_alive_mask):
+                    bus_alive_by_occ[(k_i, c_i)] = bool(bus_alive_mask[r_i])
+                occ_b[k_i] = c_i + 1
+        elif bus_src_ids is not None and bus_alive_mask is not None:
+            occ_b = {}
+            for k_i, al_v in zip(bus_src_ids.tolist(), bus_alive_mask.tolist()):
+                c_i = occ_b.get(k_i, 0)
+                bus_alive_by_occ[(k_i, c_i)] = bool(al_v)
+                occ_b[k_i] = c_i + 1
 
-        bus_by_idx = rows_by_idx("bus", BUS_COLS["idx"])
-        node_alive_by_idx = alive_by_idx("bus", None, BUS_COLS)
-        for node in getattr(network, "nodes", []):
-            row = bus_by_idx.get(int(getattr(node, "idx", -1)))
-            if row is None:
-                continue
-            node.voltage = float(row[BUS_COLS["voltage"]])
-            node.angle = float(row[BUS_COLS["angle"]])
-            node.is_alive = node_alive_by_idx.get(int(row[BUS_COLS["idx"]]), False)
+        nodes_seq_ac = list(getattr(network, "nodes", []))
+        if bus_rows is not None and len(bus_rows) == len(nodes_seq_ac) and [int(getattr(nd, "idx", -1)) for nd in nodes_seq_ac] == bus_rows[:, BUS_COLS["idx"]].astype(np.int64).tolist():
+            for pos_i, (node, row) in enumerate(zip(nodes_seq_ac, bus_rows)):
+                node.voltage = float(row[BUS_COLS["voltage"]])
+                node.angle = float(row[BUS_COLS["angle"]])
+                node.is_alive = bool(bus_alive_mask[pos_i]) if (bus_alive_mask is not None and pos_i < len(bus_alive_mask)) else False
+        else:
+            seen_n = {}
+            for node in nodes_seq_ac:
+                n_idx = int(getattr(node, "idx", -1))
+                c_i = seen_n.get(n_idx, 0)
+                seen_n[n_idx] = c_i + 1
+                row = bus_row_by_occ.get((n_idx, c_i)) or bus_row_by_occ.get((n_idx, 0))
+                if row is None:
+                    continue
+                node.voltage = float(row[BUS_COLS["voltage"]])
+                node.angle = float(row[BUS_COLS["angle"]])
+                node.is_alive = bool(bus_alive_by_occ.get((n_idx, c_i), bus_alive_by_occ.get((n_idx, 0), False)))
 
+        seen_bus = {}
         for bus in getattr(network, "buses", []):
             members = [node for node in getattr(bus, "nodes", []) if getattr(node, "voltage", None) is not None]
             if not members:
-                row = bus_by_idx.get(int(getattr(bus, "idx", -1)))
+                b_idx = int(getattr(bus, "idx", -1))
+                c_i = seen_bus.get(b_idx, 0)
+                seen_bus[b_idx] = c_i + 1
+                row = bus_row_by_occ.get((b_idx, c_i)) or bus_row_by_occ.get((b_idx, 0))
                 if row is None:
                     continue
                 bus.voltage = float(row[BUS_COLS["voltage"]])
                 bus.angle = float(row[BUS_COLS["angle"]])
-                bus.is_alive = node_alive_by_idx.get(int(row[BUS_COLS["idx"]]), False)
+                bus.is_alive = bool(bus_alive_by_occ.get((b_idx, c_i), bus_alive_by_occ.get((b_idx, 0), False)))
                 continue
             alive_members = [node for node in members if bool(getattr(node, "is_alive", False))]
             rep_node = alive_members[0] if alive_members else members[0]
@@ -4121,40 +4194,78 @@ class ACPowerFlowCalc:
             bus.angle = float(getattr(rep_node, "angle", 0.0) or 0.0)
             bus.is_alive = bool(alive_members)
 
-        def copy_fields(devices, row_map, fields, alive_map=None):
-            if not row_map:
+        def copy_fields(devices, table_key, idx_col, fields, topology_key=None, columns=None):
+            rows = self.result.get(table_key)
+            if rows is None or len(rows) == 0:
                 return
-            for dev in devices:
-                row = row_map.get(int(getattr(dev, "idx", -1)))
+            dev_list = list(devices)
+            if not dev_list:
+                return
+            _, alive_mask = alive_mask_for(table_key, topology_key, columns) if (topology_key is not None and columns is not None) else (None, None)
+            if len(rows) == len(dev_list) and [int(getattr(d, "idx", -1)) for d in dev_list] == rows[:, idx_col].astype(np.int64).tolist():
+                for pos_i, (dev, row) in enumerate(zip(dev_list, rows)):
+                    for attr, col in fields:
+                        val = float(row[col])
+                        setattr(dev, attr, int(round(val)) if attr == "closed_status" else val)
+                    if alive_mask is not None and pos_i < len(alive_mask):
+                        dev.is_alive = bool(alive_mask[pos_i])
+                return
+            row_by_occ = {}
+            alive_by_occ = {}
+            occ_d = {}
+            for pos_i, row in enumerate(rows):
+                k_i = int(row[idx_col])
+                c_i = occ_d.get(k_i, 0)
+                row_by_occ[(k_i, c_i)] = row
+                if alive_mask is not None and pos_i < len(alive_mask):
+                    alive_by_occ[(k_i, c_i)] = bool(alive_mask[pos_i])
+                occ_d[k_i] = c_i + 1
+            seen_d = {}
+            for dev in dev_list:
+                d_idx = int(getattr(dev, "idx", -1))
+                c_i = seen_d.get(d_idx, 0)
+                seen_d[d_idx] = c_i + 1
+                key_occ = (d_idx, c_i)
+                row = row_by_occ.get(key_occ)
+                if row is None:
+                    key_occ = (d_idx, 0)
+                    row = row_by_occ.get(key_occ)
                 if row is None:
                     continue
                 for attr, col in fields:
                     val = float(row[col])
                     setattr(dev, attr, int(round(val)) if attr == "closed_status" else val)
-                if alive_map is not None:
-                    dev.is_alive = alive_map.get(int(row[0]), False)
+                if alive_mask is not None:
+                    dev.is_alive = bool(alive_by_occ.get(key_occ, False))
 
         copy_fields(
             getattr(network, "generators", []),
-            rows_by_idx("gen", GEN_COLS["idx"]),
+            "gen",
+            GEN_COLS["idx"],
             (("p", GEN_COLS["p"]), ("q", GEN_COLS["q"]), ("current", GEN_COLS["current"])),
-            alive_by_idx("gen", "gen", GEN_COLS),
+            "gen",
+            GEN_COLS,
         )
         copy_fields(
             getattr(network, "loads", []),
-            rows_by_idx("load", LOAD_COLS["idx"]),
+            "load",
+            LOAD_COLS["idx"],
             (("p", LOAD_COLS["p"]), ("q", LOAD_COLS["q"]), ("current", LOAD_COLS["current"])),
-            alive_by_idx("load", "load", LOAD_COLS),
+            "load",
+            LOAD_COLS,
         )
         copy_fields(
             getattr(network, "shunt_compensators", []),
-            rows_by_idx("shunt", SHUNT_COLS["idx"]),
+            "shunt",
+            SHUNT_COLS["idx"],
             (("p", SHUNT_COLS["p"]), ("q", SHUNT_COLS["q"]), ("current", SHUNT_COLS["current"])),
-            alive_by_idx("shunt", "shunt", SHUNT_COLS),
+            "shunt",
+            SHUNT_COLS,
         )
         copy_fields(
             getattr(network, "branches", []),
-            rows_by_idx("branch", BRANCH_COLS["idx"]),
+            "branch",
+            BRANCH_COLS["idx"],
             (
                 ("i_p", BRANCH_COLS["i_p"]),
                 ("i_q", BRANCH_COLS["i_q"]),
@@ -4163,11 +4274,13 @@ class ACPowerFlowCalc:
                 ("j_q", BRANCH_COLS["j_q"]),
                 ("j_c", BRANCH_COLS["j_c"]),
             ),
-            alive_by_idx("branch", "branch", BRANCH_COLS),
+            "branch",
+            BRANCH_COLS,
         )
         copy_fields(
             getattr(network, "transformers", []),
-            rows_by_idx("transformer", TRANSFORMER_COLS["idx"]),
+            "transformer",
+            TRANSFORMER_COLS["idx"],
             (
                 ("i_p", TRANSFORMER_COLS["i_p"]),
                 ("i_q", TRANSFORMER_COLS["i_q"]),
@@ -4176,55 +4289,58 @@ class ACPowerFlowCalc:
                 ("j_q", TRANSFORMER_COLS["j_q"]),
                 ("j_c", TRANSFORMER_COLS["j_c"]),
             ),
-            alive_by_idx("transformer", "transformer", TRANSFORMER_COLS),
+            "transformer",
+            TRANSFORMER_COLS,
         )
         copy_fields(
             getattr(network, "three_winding_transformers", []),
-            rows_by_idx(
-                "three_winding_transformer",
-                THREE_WINDING_TRANSFORMER_COLS["idx"],
-            ),
+            "three_winding_transformer",
+            THREE_WINDING_TRANSFORMER_COLS["idx"],
             tuple(
                 (attr, THREE_WINDING_TRANSFORMER_COLS[attr])
                 for attr in ("i_p", "i_q", "i_c", "j_p", "j_q", "j_c", "k_p", "k_q", "k_c")
             ),
-            alive_by_idx(
-                "three_winding_transformer",
-                "three_winding_transformer",
-                THREE_WINDING_TRANSFORMER_COLS,
-            ),
+            "three_winding_transformer",
+            THREE_WINDING_TRANSFORMER_COLS,
         )
         copy_fields(
             getattr(network, "zero_branches", []),
-            rows_by_idx("zero_branch", ZERO_BRANCH_COLS["idx"]),
+            "zero_branch",
+            ZERO_BRANCH_COLS["idx"],
             (("p", ZERO_BRANCH_COLS["p"]), ("q", ZERO_BRANCH_COLS["q"]), ("current", ZERO_BRANCH_COLS["current"])),
-            alive_by_idx("zero_branch", "zero_branch", ZERO_BRANCH_COLS),
+            "zero_branch",
+            ZERO_BRANCH_COLS,
         )
         copy_fields(
             getattr(network, "switches", []),
-            rows_by_idx("switch", SWITCH_COLS["idx"]),
+            "switch",
+            SWITCH_COLS["idx"],
             (
                 ("p", SWITCH_COLS["p"]),
                 ("q", SWITCH_COLS["q"]),
                 ("current", SWITCH_COLS["current"]),
                 ("closed_status", SWITCH_COLS["closed_status"]),
             ),
-            alive_by_idx("switch", "switch", SWITCH_COLS),
+            "switch",
+            SWITCH_COLS,
         )
         copy_fields(
             getattr(network, "breakers", []),
-            rows_by_idx("break", SWITCH_COLS["idx"]),
+            "break",
+            SWITCH_COLS["idx"],
             (
                 ("p", SWITCH_COLS["p"]),
                 ("q", SWITCH_COLS["q"]),
                 ("current", SWITCH_COLS["current"]),
                 ("closed_status", SWITCH_COLS["closed_status"]),
             ),
-            alive_by_idx("break", "break", BREAK_COLS),
+            "break",
+            BREAK_COLS,
         )
         copy_fields(
             getattr(network, "acac_converters", []),
-            rows_by_idx("acac", ACAC_COLS["idx"]),
+            "acac",
+            ACAC_COLS["idx"],
             (
                 ("i_p", ACAC_COLS["i_p"]),
                 ("i_q", ACAC_COLS["i_q"]),
@@ -4235,7 +4351,8 @@ class ACPowerFlowCalc:
                 ("j_i", ACAC_COLS["j_i"]),
                 ("j_c", ACAC_COLS["j_i"]),
             ),
-            alive_by_idx("acac", "acac", ACAC_COLS),
+            "acac",
+            ACAC_COLS,
         )
 
     def _write_ppc_result_to_network(self) -> None:

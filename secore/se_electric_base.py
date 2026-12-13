@@ -19,6 +19,7 @@ from model.meas_model import (
     MEAS_STATUS_PSEUDO,
     MEAS_TYPE_NAMES,
     MEAS_TYPE_V,
+    POWER_PSEUDO_MEAS_TYPE_CODES,
     BadDataItem,
     EstimateResult,
     Measurement,
@@ -1087,6 +1088,17 @@ class BaseElectricStateEstimator:
         v_min = float(getattr(self, "voltage_min", v_floor) or v_floor)
         return max(v_floor, v_min)
 
+    def _effective_pseudo_quota_max(self) -> Optional[int]:
+        """统一读取估计器的伪量测配额上限（优先尊重实例覆写，其次 params 配置；<=0 返回 None）。"""
+        params = getattr(self, "params", None)
+        p_val = getattr(params, "targeted_pseudo_measurement_max", None) if params is not None else None
+        inst_val = getattr(self, "targeted_pseudo_measurement_max", None)
+        raw = inst_val if inst_val is not None else p_val
+        if raw is None:
+            return None
+        val = int(raw)
+        return val if val > 0 else None
+
     def _invalidate_estimate_factor_caches(self) -> None:
         """清空估计器挂接的 CHOLMOD/线性因子、杠杆及全部 BDR 诊断缓存（用于热启动原地覆盖 result 后防止复用脏因子或撞键）。"""
         self._last_estimate_cholmod_factor = None
@@ -1335,6 +1347,69 @@ class BaseElectricStateEstimator:
     def _after_pseudo_table_append(self) -> None:
         """伪量测追加完成后的缓存失效钩子（默认无操作）。"""
 
+    def _effective_pseudo_pq_weight(self) -> float:
+        """按当前实测有效功率量级计算无量纲归零功率伪量测安全弱权重，防止重载系统中 z=0 伪量测产生 >10σ 假拉力。"""
+        base_w = float(getattr(self, "pseudo_measurement_weight_pq", 0.01))
+        if not np.isfinite(base_w) or base_w <= 1.0e-6:
+            return base_w
+        base_table = None
+        try:
+            base_table = self._pseudo_append_base_table()
+        except Exception:
+            base_table = None
+        if base_table is None:
+            act_m = getattr(self, "active_measurements", None)
+            base_table = getattr(act_m, "table", None) if act_m is not None else None
+        if base_table is None or getattr(base_table, "idx", None) is None or int(base_table.idx.size) == 0:
+            return base_w
+        cache_key = (id(base_table), int(base_table.idx.size), base_w)
+        cached = getattr(self, "_effective_pseudo_pq_weight_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            return float(cached[1])
+        eff_w = base_w
+        mt_arr = getattr(base_table, "meas_type_code", None)
+        w_arr = getattr(base_table, "weight", None)
+        z_arr = getattr(base_table, "value", None)
+        v_arr = getattr(base_table, "valid", None)
+        if mt_arr is not None and w_arr is not None and z_arr is not None and v_arr is not None:
+            mt_i = np.asarray(mt_arr, dtype=np.int16)
+            w_f = np.asarray(w_arr, dtype=np.float64)
+            z_f = np.asarray(z_arr, dtype=np.float64)
+            v_b = np.asarray(v_arr, dtype=bool)
+            if mt_i.size == w_f.size == z_f.size == v_b.size and mt_i.size > 0:
+                st_arr = measurement_table_status_code(base_table)
+                non_pseudo = (
+                    (np.asarray(st_arr, dtype=np.int16) != MEAS_STATUS_PSEUDO)
+                    if (st_arr is not None and np.asarray(st_arr).size == mt_i.size)
+                    else np.ones(mt_i.size, dtype=bool)
+                )
+                pq_real = (
+                    v_b
+                    & non_pseudo
+                    & np.isfinite(w_f)
+                    & (w_f > 0.0)
+                    & (w_f < 1.0e5)
+                    & np.isfinite(z_f)
+                    & np.isin(mt_i, POWER_PSEUDO_MEAS_TYPE_CODES)
+                )
+                if int(np.count_nonzero(pq_real)) >= 4:
+                    abs_z = np.abs(z_f[pq_real])
+                    p90 = float(np.percentile(abs_z, 90.0))
+                    p98 = float(np.percentile(abs_z, 98.0))
+                    p99 = float(np.percentile(abs_z, 99.0))
+                    # 用 30×P90 封顶防止极少数单点粗差抬爆尺度；仅在真正重载系统（P98 > 12 且 √w·S_eff > 1.5σ）触发缩放，
+                    # 常规标幺网与一般高负荷多能稀疏网保持原 pseudo_measurement_weight_pq 恒等不变
+                    s_eff = min(p99, 30.0 * max(p90, 1.0))
+                    if (
+                        np.isfinite(p98)
+                        and np.isfinite(s_eff)
+                        and p98 > 12.0
+                        and (np.sqrt(base_w) * s_eff) > 1.5
+                    ):
+                        eff_w = max(1.0e-6, min(base_w, (0.50 / s_eff) ** 2))
+        self._effective_pseudo_pq_weight_cache = (cache_key, float(eff_w))
+        return float(eff_w)
+
     def _pseudo_measurement_table(
         self,
         names: Sequence[str],
@@ -1423,12 +1498,17 @@ class BaseElectricStateEstimator:
         )
         if weight_array.size != row_count:
             raise ValueError("pseudo measurement weight array size does not match row count")
+        eff_weight_pq = (
+            float(self.pseudo_measurement_weight_pq)
+            if explicit_weight_array
+            else self._effective_pseudo_pq_weight()
+        )
         value_array, weight_array = normalize_pseudo_measurement_arrays(
             meas_type_code,
             np.asarray(values, dtype=np.float64),
             weight_array,
             weight_v=self.pseudo_measurement_weight_v,
-            weight_pq=self.pseudo_measurement_weight_pq,
+            weight_pq=eff_weight_pq,
             preserve_explicit_pq_weight=explicit_weight_array,
             preserve_valid_v_prior=True,
         )

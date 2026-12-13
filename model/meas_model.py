@@ -491,8 +491,31 @@ class TableBackedMeasurementList(MeasurementList):
             first_item = incoming_items[0]
             first_idx = getattr(first_item, "idx", None)
             if first_idx is not None and int(table.idx[next_slot]) == int(first_idx):
-                # 该批次元素已先写入底层 table[next_slot:]，保留原 _table_prefix_size 以便去重
-                return
+                # 严禁仅凭 idx 去重：必须校验量测类型/设备标识或数值同样匹配才认定已先写入底层表
+                same_item = True
+                tbl_mtc = getattr(table, "meas_type_code", None)
+                item_mtc = getattr(first_item, "meas_type_code", 0)
+                if tbl_mtc is not None and next_slot < int(np.asarray(tbl_mtc).size) and item_mtc:
+                    if int(tbl_mtc[next_slot]) != int(item_mtc):
+                        same_item = False
+                tbl_mt = getattr(table, "meas_type", None)
+                item_mt = getattr(first_item, "meas_type", None)
+                if same_item and tbl_mt is not None and next_slot < int(np.asarray(tbl_mt).size) and item_mt:
+                    if str(tbl_mt[next_slot]).strip().upper() != str(item_mt).strip().upper():
+                        same_item = False
+                tbl_dt = getattr(table, "device_type", None)
+                item_dt = getattr(first_item, "device_type", None)
+                if same_item and tbl_dt is not None and next_slot < int(np.asarray(tbl_dt).size) and item_dt:
+                    if str(tbl_dt[next_slot]).strip() != str(item_dt).strip():
+                        same_item = False
+                tbl_nm = getattr(table, "name", None)
+                item_nm = getattr(first_item, "name", None)
+                if same_item and tbl_nm is not None and next_slot < int(np.asarray(tbl_nm).size) and item_nm:
+                    if str(tbl_nm[next_slot]).strip() != str(item_nm).strip():
+                        same_item = False
+                if same_item:
+                    # 该批次元素已先写入底层 table[next_slot:]，保留原 _table_prefix_size 以便去重
+                    return
         incorporated = min(cur_list_len, table_size - self._table_prefix_size)
         if incorporated > 0:
             list.__delitem__(self, slice(None, incorporated))
@@ -1064,7 +1087,7 @@ def enrich_observability_transparency(
         act = v_arr & np.isfinite(w_arr) & (w_arr > 0.0)
         if act.size > 0:
             is_ps = act & (st_arr == MEAS_STATUS_PSEUDO)
-            # 物理守恒与本构等式（如 PIPE_LAW/REG_LAW/FLOW_BALANCE/ENERGY_BALANCE 等）不属于补盲伪量测
+            # 物理守恒与本构等式（如 PIPE_LAW/REG_LAW/FLOW_BALANCE/ENERGY_BALANCE 等）与耦合保秩先验不属于补盲伪量测
             mt_c_t = getattr(measurement_table, "meas_type_code", None)
             if mt_c_t is not None and int(np.asarray(mt_c_t).size) == act.size:
                 mt_a_t = np.asarray(mt_c_t, dtype=np.int16)
@@ -1082,8 +1105,27 @@ def enrich_observability_transparency(
                 is_ps = is_ps & (~is_eq_t)
             mt_n_t = getattr(measurement_table, "meas_type", None)
             if mt_n_t is not None and int(np.asarray(mt_n_t).size) == act.size:
+                _non_blind_names = {
+                    "P_BALANCE",
+                    "Q_BALANCE",
+                    "FLOW_BALANCE",
+                    "P_LOSS_BALANCE",
+                    "TS_BALANCE",
+                    "TR_BALANCE",
+                    "H_BALANCE",
+                    "PIPE_LAW",
+                    "REG_LAW",
+                    "ENERGY_BALANCE",
+                    "T1_CONTROL",
+                    "COUPLING_STATE_PRIOR",
+                }
                 mt_o_t = np.asarray(mt_n_t, dtype=object)
-                is_ps = is_ps & (mt_o_t != "ENERGY_BALANCE")
+                is_non_blind_str = np.fromiter(
+                    (str(x).strip().upper() in _non_blind_names for x in mt_o_t.tolist()),
+                    dtype=bool,
+                    count=act.size,
+                )
+                is_ps = is_ps & (~is_non_blind_str)
             n_pseudo_tbl = int(np.count_nonzero(is_ps))
             n_real_tbl = int(np.count_nonzero(act & (~is_ps)))
 
@@ -1207,8 +1249,11 @@ def normalize_pseudo_measurement_object(
     weight_v: float,
     weight_pq: float,
 ) -> Measurement:
-    """统一规范单条伪量测对象的值与权重。"""
-    code = int(getattr(measurement, "meas_type_code", 0))
+    """统一规范单条伪量测对象的值与权重（meas_type_code 缺失/为 0 时回退解析 meas_type 字符串）。"""
+    code = int(getattr(measurement, "meas_type_code", 0) or 0)
+    if code <= 0:
+        mt_str = str(getattr(measurement, "meas_type", "") or "").strip().upper()
+        code = int(MEAS_TYPE_CODES.get(mt_str, 0))
     if code in _VOLTAGE_PSEUDO_CODE_SET:
         measurement.value = 1.0
         measurement.weight = float(weight_v)

@@ -6033,7 +6033,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 ),
                 measurement_table=src_tbl_for_obs,
                 pseudo_count=pseudo_cnt_hint,
-                pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
+                pseudo_quota_max=self._effective_pseudo_quota_max(),
             )
             if default_active_request:
                 self._initial_observability_cache = fast_res
@@ -6074,7 +6074,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     ),
                     measurement_table=src_tbl_for_obs,
                     pseudo_count=pseudo_cnt_hint,
-                    pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
+                    pseudo_quota_max=self._effective_pseudo_quota_max(),
                 )
                 if default_active_request:
                     self._initial_observability_cache = result
@@ -6109,7 +6109,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ),
             measurement_table=src_tbl_for_obs,
             pseudo_count=pseudo_cnt_hint,
-            pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
+            pseudo_quota_max=self._effective_pseudo_quota_max(),
         )
         if default_active_request:
             self._initial_observability_cache = result
@@ -8391,7 +8391,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             group_ids=base_elec_groups,
             v_cols=np.arange(0, self.n_voltage, dtype=np.intp),
             a_cols=None,
-            v_min=float(self.voltage_min),
+            v_min=float(self._effective_voltage_min()),
             v_max=float(self.voltage_max),
             threshold=float(threshold),
             base_threshold=float(base_threshold),
@@ -8569,7 +8569,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     cur_fac = _extract_dc_factor(cur_res)
             return cur_res, cur_fac
 
-        def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
+        def _finalize_masked_result(
+            cur_res: EstimateResult,
+            cur_fac,
+            norm_arr,
+            *,
+            run_terminal_alm: bool = True,
+            rebind_estimator_caches: bool = True,
+        ):
             def _slice_dc(keep_rows: np.ndarray):
                 s_tables = self._slice_measurement_plan_tables(base_plan_tables, keep_rows)
                 tbl_s = self._common_measurement_plan_table(s_tables).table
@@ -8597,6 +8604,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 terminal_alm_fn=_run_dc_terminal_alm,
                 sync_plan_tables_fn=None,
                 cholmod_key_by_H=False,
+                rebind_estimator_caches=rebind_estimator_caches,
             )
 
         last_dc_exact_checked_len = -1
@@ -8651,7 +8659,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 return False
             if self.n_voltage > 0:
                 vp = xv[: self.n_voltage]
-                if float(vp.min()) < float(self.voltage_min) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
+                if float(vp.min()) < float(self._effective_voltage_min()) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
                     return False
             if xv.size > self.n_voltage:
                 _dc_aux_lim = 1.0e3 if res_obj.converged else 200.0
@@ -8684,7 +8692,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             has_retained_wall = False
             if self.n_voltage > 0:
                 vp = xv[: self.n_voltage]
-                pin_mask = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
+                pin_mask = (vp < float(self._effective_voltage_min()) + 0.03) | (vp > float(self.voltage_max) - 0.03)
                 if np.any(pin_mask):
                     reset_mask = pin_mask
                     if res_obj.converged and removed_rows and H_csr is not None and is_sparse_matrix(H_csr):
@@ -8703,7 +8711,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         has_retained_wall = bool(np.any(pin_mask & (~touched)))
                     if np.any(reset_mask):
                         clean_x = xv.copy()
-                        v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
+                        v_nom = float(np.clip(1.0, float(self._effective_voltage_min()) + 0.05, float(self.voltage_max) - 0.05))
                         clean_x[: self.n_voltage][reset_mask] = v_nom
             if xv.size > self.n_voltage and xv.size == fallback_x0.size:
                 _dc_aux_reset_lim = 1.0e3 if res_obj.converged else 200.0
@@ -8757,7 +8765,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 return False
             vx = result.x[: self.n_voltage]
             ext_v_cols = np.flatnonzero(
-                (vx <= float(self.voltage_min) + 0.02) | (vx >= float(self.voltage_max) - 0.02)
+                (vx <= float(self._effective_voltage_min()) + 0.02) | (vx >= float(self.voltage_max) - 0.02)
             ).tolist()
             esc_aux_cols = (
                 (np.flatnonzero(np.abs(result.x[self.n_voltage :]) > 20.0) + self.n_voltage).tolist()
@@ -8796,7 +8804,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         result.residual,
                         masked_weights,
                         vx,
-                        np.full(self.n_voltage, float(self.voltage_min), dtype=np.float64),
+                        np.full(self.n_voltage, float(self._effective_voltage_min()), dtype=np.float64),
                         np.full(self.n_voltage, float(self.voltage_max), dtype=np.float64),
                         protected_mask=prot_cert_dc,
                         mt_arr=mt_arr,
@@ -8913,7 +8921,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ext_cols = ext_v_cols
             if not ext_cols:
                 return False
-            v_lo_phys = float(self.voltage_min)
+            v_lo_phys = float(self._effective_voltage_min())
             v_hi_phys = float(self.voltage_max)
             prev_obj_boost_dc = float(result.objective) if np.isfinite(result.objective) else float("inf")
             prev_wall_cnt_dc = len(ext_v_cols)
@@ -9205,7 +9213,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _ensure_dc_exact_result(skip_alm=True)
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
-                    final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
+                    final_res, _ = _finalize_masked_result(
+                        result, cur_factor, None, run_terminal_alm=False, rebind_estimator_caches=False
+                    )
                     bad_items, sliced_norm_dc = self.identify_bad_data(final_res, base_threshold)
                     full_normalized_valid = True
                     keep_rows_cur = np.flatnonzero(active_mask)
@@ -9386,7 +9396,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     extract_factor_fn=_extract_dc_factor,
                     current_fast_row_thr_fn=_current_fast_row_thr,
                     refresh_exact_factor_fn=_ref_fac,
-                    finalize_for_identify_fn=lambda r, f: _finalize_masked_result(r, f, None, run_terminal_alm=False)[0],
+                    finalize_for_identify_fn=lambda r, f: _finalize_masked_result(
+                        r, f, None, run_terminal_alm=False, rebind_estimator_caches=False
+                    )[0],
                     require_converged_for_fast_candidates=False,
                     last_exact_checked_len=last_dc_exact_checked_len,
                     removed_count=len(removed),
@@ -9467,8 +9479,16 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         for r_d, n_d in zip(dec_rows_dc.tolist(), dec_norms_dc.tolist()):
                             it_d = dc_cand_map.get(int(r_d))
                             if it_d is not None:
-                                it_d.normalized_residual = float(n_d)
-                                reordered_dc.append(it_d)
+                                reordered_dc.append(
+                                    BadDataItem(
+                                        measurement=it_d.measurement,
+                                        residual=it_d.residual,
+                                        normalized_residual=float(n_d),
+                                        estimated_value=it_d.estimated_value,
+                                        measured_value=it_d.measured_value,
+                                        row_pos=it_d.row_pos,
+                                    )
+                                )
                         if reordered_dc:
                             candidates = _prioritize_unconverged_candidates(reordered_dc)
             _n_strong_dc = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
@@ -9546,6 +9566,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 threshold,
                                 row_thresholds=cur_row_thr,
                                 protected_mask=base_is_pseudo,
+                                residual=result.residual,
                             )
                             if re_dc:
                                 prev_dc_obj = float(result.objective) if np.isfinite(result.objective) else np.inf
@@ -10214,7 +10235,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 reweight_real_mask=real_dc_hb,
                 v_cols=np.arange(0, self.n_voltage, dtype=np.intp),
                 a_cols=None,
-                v_min=float(self.voltage_min),
+                v_min=float(self._effective_voltage_min()),
                 v_max=float(self.voltage_max),
                 max_iter=int(self.max_iter),
                 huber_k=4.5,

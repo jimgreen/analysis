@@ -2509,7 +2509,7 @@ class FluidPowerFlowCalc:
             up = int(net.edge_i[edge_pos]) if flow > 0.0 else int(net.edge_j[edge_pos])
             dn = int(net.edge_j[edge_pos]) if flow > 0.0 else int(net.edge_i[edge_pos])
             receives[int(net.supply_temperature_state_by_node[dn])] = True
-            if not net.node_explicit_return[up]:
+            if (not net.node_explicit_return[up]) and (not net.node_explicit_return[dn]):
                 receives[int(net.return_temperature_state_by_node[up])] = True
         for load_pos in range(len(net.loads)):
             if float(net.load_flow_set[load_pos]) > THERMAL_ZERO_FLOW_TOLERANCE:
@@ -2753,7 +2753,9 @@ class FluidPowerFlowCalc:
             col_parts.append(up_sup)
             data_parts.append(-mass_e * fac_e)
 
-            imp_m = ~np.asarray(net.node_explicit_return[up_nodes], dtype=bool)
+            imp_m = (~np.asarray(net.node_explicit_return[up_nodes], dtype=bool)) & (
+                ~np.asarray(net.node_explicit_return[dn_nodes], dtype=bool)
+            )
             if np.any(imp_m):
                 up_ret = net.return_temperature_state_by_node[dn_nodes[imp_m]].astype(np.int64, copy=False)
                 dn_ret = net.return_temperature_state_by_node[up_nodes[imp_m]].astype(np.int64, copy=False)

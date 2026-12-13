@@ -73,7 +73,7 @@ class _MKLVersion(ctypes.Structure):
 
 _MKL_PROBE_DONE = False
 _MKL_PROBE_PREF: Optional[str] = None
-_MKL_PROBE_LOCK = threading.Lock()
+_MKL_PROBE_LOCK = threading.RLock()
 _MKL_LIB = None
 _MKL_PARDISO_FN = None
 _MKL_INFO: dict = {
@@ -381,6 +381,7 @@ def _configure_mkl_threads(lib: ctypes.CDLL, n_threads: int) -> None:
         except Exception:
             pass
     if not applied:
+        # Fortran 符号分别尝试线程局部与全局设定，不因 local 命中而短路 global 限流
         for fn_name in ("mkl_set_num_threads_local", "mkl_set_num_threads"):
             fn = getattr(lib, fn_name, None)
             if fn is None:
@@ -390,7 +391,6 @@ def _configure_mkl_threads(lib: ctypes.CDLL, n_threads: int) -> None:
                 fn.restype = ctypes.c_int
                 c_val = ctypes.c_int(int(safe_threads))
                 fn(ctypes.byref(c_val))
-                break
             except Exception:
                 pass
 
@@ -501,7 +501,8 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
     global _MKL_PROBE_DONE, _MKL_PROBE_PREF, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO
     pref = get_linear_solver_preference()
     if pref in ("cholmod", "scipy"):
-        base_info = _MKL_INFO
+        with _MKL_PROBE_LOCK:
+            base_info = dict(_MKL_INFO)
         return {
             **base_info,
             "available": False,
@@ -510,6 +511,10 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
     with _MKL_PROBE_LOCK:
         if _MKL_PROBE_DONE and _MKL_PROBE_PREF == pref and not force_reprobe:
             return dict(_MKL_INFO)
+        if force_reprobe:
+            _MKL_LIB = None
+            _MKL_PARDISO_FN = None
+            _MKL_PROBE_DONE = False
 
         arch = _detect_cpu_arch()
         vendor = _detect_cpu_vendor()
@@ -1136,10 +1141,11 @@ class MKLPardisoFactor:
         self._lock = threading.RLock()
         self._pardiso = None
         self._lib = None
-        if not is_mkl_pardiso_available() or _MKL_PARDISO_FN is None:
-            raise RuntimeError("MKL PARDISO is not available")
-        self._pardiso = _MKL_PARDISO_FN
-        self._lib = _MKL_LIB
+        with _MKL_PROBE_LOCK:
+            if not is_mkl_pardiso_available() or _MKL_PARDISO_FN is None:
+                raise RuntimeError("MKL PARDISO is not available")
+            self._pardiso = _MKL_PARDISO_FN
+            self._lib = _MKL_LIB
         self._n, self._ia, self._ja = self._validate_and_pack_csr_structure(n, ia, ja)
         self._parallel_metis = bool(parallel_metis)
         self._upper_pattern = upper_pattern
@@ -1477,6 +1483,8 @@ class MKLPardisoFactor:
                 base_d = self._base_diag
                 if base_d is None or base_d.size != self._diag_idx.size:
                     base_d = self.unregularized_diagonal()
+                    if base_d is not None and base_d.size == self._diag_idx.size:
+                        self._base_diag = base_d.copy()
                 if base_d is None or base_d.size != self._diag_idx.size:
                     raise RuntimeError("MKLPardisoFactor base diagonal is unavailable for diagonal damping update")
                 self._a[self._diag_idx] = base_d + d_vec
@@ -1587,7 +1595,7 @@ class MKLPardisoFactor:
             if rhs_arr.ndim == 1:
                 if rhs_arr.shape[0] != self._n:
                     raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
-                b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
+                b_c = np.array(rhs_arr, dtype=np.float64, order="C", copy=True)
                 x_c = np.empty(self._n, dtype=np.float64)
                 err = self._call_pardiso(33, 1, b_c, x_c)
                 if err != 0:
@@ -1599,7 +1607,7 @@ class MKLPardisoFactor:
                 k = int(rhs_arr.shape[1])
                 if k == 0:
                     return np.empty((self._n, 0), dtype=np.float64)
-                b_f = np.asfortranarray(rhs_arr, dtype=np.float64)
+                b_f = np.array(rhs_arr, dtype=np.float64, order="F", copy=True)
                 x_f = np.empty((self._n, k), dtype=np.float64, order="F")
                 err = self._call_pardiso(33, k, b_f, x_f)
                 if err != 0:
@@ -1616,7 +1624,7 @@ class MKLPardisoFactor:
             if rhs_arr.ndim == 1:
                 if rhs_arr.shape[0] != self._n:
                     raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
-                b_c = np.ascontiguousarray(rhs_arr, dtype=np.float64)
+                b_c = np.array(rhs_arr, dtype=np.float64, order="C", copy=True)
                 y_c = np.empty(self._n, dtype=np.float64)
                 err = self._call_pardiso(331, 1, b_c, y_c)
                 if err != 0:
@@ -1628,7 +1636,7 @@ class MKLPardisoFactor:
                 k = int(rhs_arr.shape[1])
                 if k == 0:
                     return np.empty((self._n, 0), dtype=np.float64)
-                b_f = np.asfortranarray(rhs_arr, dtype=np.float64)
+                b_f = np.array(rhs_arr, dtype=np.float64, order="F", copy=True)
                 y_f = np.empty((self._n, k), dtype=np.float64, order="F")
                 err = self._call_pardiso(331, k, b_f, y_f)
                 if err != 0:

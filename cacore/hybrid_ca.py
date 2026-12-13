@@ -311,8 +311,10 @@ def _is_device_in_service(device) -> bool:
 
 
 def _normalize_load_name(idx: int, raw_name) -> str:
-    """统一负荷缺省/占位名规范：缺失或空白名均映射为 ``load_{idx}``，与 N-1 扫描及轻量化对象保持一致。"""
+    """统一负荷缺省/占位名规范：剥离成对引号后缺失或空白名均映射为 ``load_{idx}``，与 N-1 扫描及轻量化对象保持一致。"""
     text = "" if raw_name is None else str(raw_name).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
     return text if text else f"load_{int(idx)}"
 
 
@@ -624,7 +626,7 @@ _CONTINGENCY_TABLES = (
     ("ACShunt", "ACShunt"),
     ("ACTransformer", "ACTransformer"),
     ("ACThreeWindingTransformer", "ACThreeWindingTransformer"),
-    ("AC3WTransformer", "AC3WTransformer"),
+    ("AC3WTransformer", "ACThreeWindingTransformer"),
     ("DCGenerator", "DCUnit"),
     ("DCLoad", "DCLoad"),
     ("DCBranch", "DCBranch"),

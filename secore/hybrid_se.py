@@ -244,6 +244,10 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         dcac_v_ac: "HybridStateEstimator._HybridCodeBucket"
         dcac_i_ac: "HybridStateEstimator._HybridCodeBucket"
         dcac_loss: "HybridStateEstimator._HybridLossBucket"
+        # 换流器耦合零注入母线精确 KCL 叠加桶（AC P/Q 功率平衡与 DC 电流平衡）
+        coupled_ac_p_bal: Optional["HybridStateEstimator._HybridCodeBucket"] = None
+        coupled_ac_q_bal: Optional["HybridStateEstimator._HybridCodeBucket"] = None
+        coupled_dc_i_bal: Optional["HybridStateEstimator._HybridCodeBucket"] = None
 
     @dataclass(frozen=True)
     class _HybridSeedMeasurementPlan:

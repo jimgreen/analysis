@@ -330,7 +330,7 @@ def check_device_bounds_violation(
                 span = np.where(degenerate, np.maximum(np.abs(lo_b), np.abs(hi_b)), span)
             margin = (k - 1.0) * span
             hi_eff = hi_b + margin
-            zero_lo_mask = (lo_b >= 0.0) & (lo_b <= 1e-12) & (hi_b > 0.0)
+            zero_lo_mask = (np.abs(lo_b) <= 1e-12) & (hi_b > 0.0)
             if symmetric_upper:
                 # 双向对称量测（如支路潮流/电流）遇到下界 0 占位时，对称放宽下界至 -k*hi，严禁锁死在 -1e-9 误杀反向潮流
                 lo_zero_eff = -k * hi_b
@@ -1658,7 +1658,7 @@ def check_single_fluid_measurement_prefilter(
     if not enable_pf:
         return ""
 
-    mt = str(meas_type).upper()
+    mt = str(meas_type).strip().upper()
     if mt in _FLUID_PRESSURE_NAMES:
         lo = _opt_finite_limit(params, "prefilter_pressure_min")
         hi = _opt_finite_limit(params, "prefilter_pressure_max")
@@ -1844,7 +1844,13 @@ def _node_limit_by_node_ids(
     if bus.ndim != 2 or bus.shape[0] == 0 or src.size == 0 or not np.any(np.isfinite(src)):
         return None
     n_bus = min(bus.shape[0], src.size)
-    ids = bus[:n_bus, 0].astype(np.int64, copy=False)
+    raw_ids = bus[:n_bus, 0]
+    fin_ids = np.isfinite(raw_ids)
+    if not np.any(fin_ids):
+        return None
+    valid_pos = np.flatnonzero(fin_ids)
+    ids = np.rint(raw_ids[valid_pos]).astype(np.int64, copy=False)
+    src_valid = src[valid_pos]
     order = np.argsort(ids)
     sorted_ids = ids[order]
     q = np.asarray(query_node_ids, dtype=np.int64)
@@ -1856,7 +1862,7 @@ def _node_limit_by_node_ids(
         matched = sorted_ids[loc[ok_idx]] == q[ok_idx]
         if np.any(matched):
             m_idx = ok_idx[matched]
-            out[m_idx] = src[order[loc[m_idx]]]
+            out[m_idx] = src_valid[order[loc[m_idx]]]
     return out if np.any(np.isfinite(out)) else None
 
 
@@ -1877,8 +1883,12 @@ def _ppc_device_node_v_limits(
     ok = (rows >= 0) & (rows < arr.shape[0])
     if not np.any(ok):
         return None, None
-    nids = np.full(rows.size, -1, dtype=np.int64)
-    nids[ok] = arr[rows[ok].astype(np.intp, copy=False), node_col].astype(np.int64, copy=False)
+    nids = np.full(rows.size, np.iinfo(np.int64).min, dtype=np.int64)
+    raw_nids = np.asarray(arr[rows[ok].astype(np.intp, copy=False), node_col], dtype=np.float64)
+    fin_nids = np.isfinite(raw_nids)
+    if np.any(fin_nids):
+        ok_pos = np.flatnonzero(ok)
+        nids[ok_pos[fin_nids]] = np.rint(raw_nids[fin_nids]).astype(np.int64, copy=False)
     return (
         _node_limit_by_node_ids(bus_table, bus_lim, "v_min", nids),
         _node_limit_by_node_ids(bus_table, bus_lim, "v_max", nids),

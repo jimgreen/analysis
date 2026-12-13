@@ -202,13 +202,20 @@ def _to_bool(value: Any) -> bool:
     raise ValueError(f"Invalid boolean parameter value: {value}")
 
 
+def _strip_paired_quotes(text: str) -> str:
+    s = str(text).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1].strip()
+    return s
+
+
 def _load_key_value_block(path: Path, block_name: str) -> Dict[str, str]:
     data = EBook(path).to_dict()
     if block_name not in data:
         raise RuntimeError(f"{path} does not contain a <{block_name}> block")
     values = {}
     for row in data[block_name]["data"]:
-        values[str(row["name"])] = str(row["value"])
+        values[_strip_paired_quotes(str(row["name"]))] = _strip_paired_quotes(str(row["value"]))
     return values
 
 
@@ -502,6 +509,11 @@ class StateEstimationParameters:
         targeted_pseudo_measurement_max: Optional[int] = None,
         targeted_pseudo_measurement_redundancy_ratio: Optional[float] = None,
         targeted_pseudo_measurement_step: Optional[int] = None,
+        voltage_floor: Optional[float] = None,
+        min_current_voltage: Optional[float] = None,
+        power_flow_tol: Optional[float] = None,
+        power_flow_max_iter: Optional[int] = None,
+        power_flow_min_voltage: Optional[float] = None,
         pseudo_measurement_weight_v: Optional[float] = None,
         pseudo_measurement_weight_pq: Optional[float] = None,
         voltage_min: Optional[float] = None,
@@ -557,12 +569,19 @@ class StateEstimationParameters:
                 else _to_non_bool_int(max_remove_per_round, "StateEstimationParameters.max_remove_per_round")
             )
         )
+        def _opt_bool(current: bool, override: Any) -> bool:
+            if override is None:
+                return current
+            if isinstance(override, bool):
+                return override
+            return _to_bool(override)
+
         return replace(
             self,
             tol=_to_non_bool_float(_override_value(self.tol, tol), "StateEstimationParameters.tol"),
             max_iter=_to_non_bool_int(_override_value(self.max_iter, max_iter), "StateEstimationParameters.max_iter"),
             diff_step=_to_non_bool_float(_override_value(self.diff_step, diff_step), "StateEstimationParameters.diff_step"),
-            flat_start=bool(_override_value(self.flat_start, flat_start)),
+            flat_start=_opt_bool(self.flat_start, flat_start),
             bad_threshold=_to_non_bool_float(_override_value(self.bad_threshold, bad_threshold), "StateEstimationParameters.bad_threshold"),
             max_remove=resolved_max_remove,
             targeted_pseudo_measurement_max=_to_non_bool_int(
@@ -580,6 +599,26 @@ class StateEstimationParameters:
                 _override_value(self.targeted_pseudo_measurement_step, targeted_pseudo_measurement_step),
                 "StateEstimationParameters.targeted_pseudo_measurement_step",
             ),
+            voltage_floor=_to_non_bool_float(
+                _override_value(self.voltage_floor, voltage_floor),
+                "StateEstimationParameters.voltage_floor",
+            ),
+            min_current_voltage=_to_non_bool_float(
+                _override_value(self.min_current_voltage, min_current_voltage),
+                "StateEstimationParameters.min_current_voltage",
+            ),
+            power_flow_tol=_to_non_bool_float(
+                _override_value(self.power_flow_tol, power_flow_tol),
+                "StateEstimationParameters.power_flow_tol",
+            ),
+            power_flow_max_iter=_to_non_bool_int(
+                _override_value(self.power_flow_max_iter, power_flow_max_iter),
+                "StateEstimationParameters.power_flow_max_iter",
+            ),
+            power_flow_min_voltage=_to_non_bool_float(
+                _override_value(self.power_flow_min_voltage, power_flow_min_voltage),
+                "StateEstimationParameters.power_flow_min_voltage",
+            ),
             pseudo_measurement_weight_v=_to_non_bool_float(
                 _override_value(self.pseudo_measurement_weight_v, pseudo_measurement_weight_v),
                 "StateEstimationParameters.pseudo_measurement_weight_v",
@@ -593,11 +632,11 @@ class StateEstimationParameters:
             angle_min_deg=_to_non_bool_float(_override_value(self.angle_min_deg, angle_min_deg), "StateEstimationParameters.angle_min_deg"),
             angle_max_deg=_to_non_bool_float(_override_value(self.angle_max_deg, angle_max_deg), "StateEstimationParameters.angle_max_deg"),
             max_remove_per_round=resolved_per_round,
-            enable_measurement_prefilter=bool(
-                _override_value(self.enable_measurement_prefilter, enable_measurement_prefilter)
+            enable_measurement_prefilter=_opt_bool(
+                self.enable_measurement_prefilter, enable_measurement_prefilter
             ),
-            enable_device_limit_prefilter=bool(
-                _override_value(self.enable_device_limit_prefilter, enable_device_limit_prefilter)
+            enable_device_limit_prefilter=_opt_bool(
+                self.enable_device_limit_prefilter, enable_device_limit_prefilter
             ),
             prefilter_device_limit_factor=_opt_float(
                 self.prefilter_device_limit_factor, prefilter_device_limit_factor, "StateEstimationParameters.prefilter_device_limit_factor"
@@ -623,8 +662,8 @@ class StateEstimationParameters:
             prefilter_enthalpy_max=_opt_float(self.prefilter_enthalpy_max, prefilter_enthalpy_max, "StateEstimationParameters.prefilter_enthalpy_max"),
             prefilter_heat_min=_opt_float(self.prefilter_heat_min, prefilter_heat_min, "StateEstimationParameters.prefilter_heat_min"),
             prefilter_heat_max=_opt_float(self.prefilter_heat_max, prefilter_heat_max, "StateEstimationParameters.prefilter_heat_max"),
-            enable_cross_measurement_prefilter=bool(
-                _override_value(self.enable_cross_measurement_prefilter, enable_cross_measurement_prefilter)
+            enable_cross_measurement_prefilter=_opt_bool(
+                self.enable_cross_measurement_prefilter, enable_cross_measurement_prefilter
             ),
             prefilter_voltage_conflict_pu=_opt_float(
                 self.prefilter_voltage_conflict_pu, prefilter_voltage_conflict_pu, "StateEstimationParameters.prefilter_voltage_conflict_pu"
@@ -671,10 +710,12 @@ def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters
         if raw is None:
             return None
         text = str(raw).strip()
-        if not text or text.lower() in {"none", "null", "off", "-"}:
+        if not text or text.lower() in {"none", "null", "off", "auto", "-"}:
             return None
         val = int(text)
-        return val if val >= min_valid else None
+        if val < min_valid:
+            raise ValueError(f"StateEstimationParameter.{key} 必须 >= {min_valid}（或设为 none/auto），收到 {raw!r}")
+        return val
 
     parsed_max_remove = _parse_opt_int("max_remove", min_valid=0)
     parsed_max_remove_per_round = _parse_opt_int("max_remove_per_round", min_valid=1)

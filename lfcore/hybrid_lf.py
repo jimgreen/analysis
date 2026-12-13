@@ -5741,7 +5741,8 @@ class HybridPowerFlowCalc:
             accepted = False
             step = 1.0
             for _ls_idx in range(24):
-                candidate = bounded_candidate(x - step * delta)
+                # 启用多能流体时同步对电侧切片施加正界电压阻尼，防单步跨越负压奇异区
+                candidate = bounded_candidate(_apply_electric_positive_step(x, step * delta))
                 candidate_f, _ = self._build_newton_system(
                     candidate,
                     return_jacobian=False,
@@ -5855,7 +5856,7 @@ class HybridPowerFlowCalc:
                     self._write_back()
                     return 0
                 F_saved_ls = F.copy()
-                if self._try_sparse_lm_fallback(
+                if int(self.max_iter) >= 3 and self._try_sparse_lm_fallback(
                     x,
                     bounded_candidate=bounded_candidate if self.fluid_calcs else None,
                     sync_sub_norms=sync_sub_norms,

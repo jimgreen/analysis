@@ -20,7 +20,9 @@ from model.meas_model import (
 )
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
+    NormalEquationSolver,
     clone_csr_data_shallow,
+    detect_active_box_pinned_cols,
     full_normal_equation_from_lower,
     is_sparse_matrix,
     make_obj_cache_entry,
@@ -569,6 +571,21 @@ def try_anderson_extrapolation_step(
     return None
 
 
+def resolve_estimator_pseudo_quota_max(estimator: Any) -> Optional[int]:
+    """统一读取任意估计器的伪量测配额上限（优先调用实例方法或实例覆写属性，其次 params 配置）。"""
+    fn = getattr(estimator, "_effective_pseudo_quota_max", None)
+    if callable(fn):
+        return fn()
+    params = getattr(estimator, "params", None)
+    p_val = getattr(params, "targeted_pseudo_measurement_max", None) if params is not None else None
+    inst_val = getattr(estimator, "targeted_pseudo_measurement_max", None)
+    raw = inst_val if inst_val is not None else p_val
+    if raw is None:
+        return None
+    val = int(raw)
+    return val if val > 0 else None
+
+
 def build_fast_full_rank_observability(
     estimator: Any,
     *,
@@ -577,7 +594,7 @@ def build_fast_full_rank_observability(
     use_targeted_pseudo_count: bool,
 ) -> ObservabilityResult:
     """基于满秩数值分解因子构造 0 ms 透明可观测性结果。"""
-    _q_max_fast = int(getattr(getattr(estimator, "params", None), "targeted_pseudo_measurement_max", 0) or 0) or None
+    _q_max_fast = resolve_estimator_pseudo_quota_max(estimator)
     return enrich_observability_transparency(
         ObservabilityResult(
             observable=True,
@@ -732,7 +749,9 @@ def finalize_electric_estimate_result(
             and final_quantities_current
         )
     else:
-        if factor_deferred and wb_solver is not None:
+        if cached_cholmod_factor_override is not None:
+            cached_factor = cached_cholmod_factor_override
+        elif factor_deferred and wb_solver is not None:
             cached_factor = wb_solver
         elif (
             final_diagnostics
@@ -985,6 +1004,328 @@ class PreconditionedLBFGS:
         return r_arr
 
 
+def verify_tangent_kkt_converged(
+    x: np.ndarray,
+    rhs: np.ndarray,
+    H: Any,
+    weight: np.ndarray,
+    v_cols: np.ndarray,
+    v_min: float,
+    v_max: float,
+    *,
+    core_cols: Optional[np.ndarray] = None,
+    tol: float = 1.0e-6,
+    norm_op: Any = None,
+    gain: Any = None,
+    box_pin_cache: Optional[Dict[str, Any]] = None,
+    step_tol_mul: float = 500.0,
+    aux_tol_mul: float = 5000.0,
+    pin_margin: float = 1.0e-4,
+    obj_cur: Optional[float] = None,
+) -> Tuple[bool, float]:
+    """在自由变量切空间上执行无阻尼（奇异时极微岭复核）精确牛顿步核验，杜绝 Jacobi 对角缩放假收敛。
+
+    对齐 ``dc_se._verify_dc_tangent_kkt_converged``：扣除有效贴墙盒约束变量后，在切空间内求解
+    ``G_FF dx_F = g_F``，核验核心变量绝对步长与辅助变量相对步长均落入容差内。
+    """
+    n_st = int(x.size)
+    if n_st == 0 or int(rhs.size) != n_st or not np.all(np.isfinite(rhs)):
+        return False, float("inf")
+    dx_tol = max(5.0e-4, float(step_tol_mul) * float(tol))
+    aux_tol = max(5.0e-3, float(aux_tol_mul) * float(tol))
+    local_norm_op = norm_op
+    if local_norm_op is None and gain is None:
+        if H is None or not is_sparse_matrix(H) or int(H.shape[1]) != n_st:
+            return False, float("inf")
+        w_pos = np.maximum(np.asarray(weight, dtype=np.float64).ravel(), 0.0)
+        if w_pos.size != int(H.shape[0]):
+            return False, float("inf")
+        H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+        sw = np.sqrt(w_pos)
+        local_norm_op = (H_csr.T.multiply(sw[None, :])).tocsc()
+
+    pin_c = detect_active_box_pinned_cols(
+        x,
+        rhs,
+        np.asarray(v_cols, dtype=np.intp),
+        float(v_min),
+        float(v_max),
+        margin=float(pin_margin),
+    )
+    dx_u: Optional[np.ndarray] = None
+    tmp_slv: Optional[CholmodAAtNormalEquationSolver] = None
+    tmp_pin_cache: Dict[str, Any] = box_pin_cache if isinstance(box_pin_cache, dict) else {}
+    owns_pin_cache = not isinstance(box_pin_cache, dict)
+    try:
+        for damp_try in (0.0, 1.0e-10):
+            try:
+                if pin_c.size > 0:
+                    dx_p, ok_p = solve_box_pinned_normal_equations(
+                        local_norm_op,
+                        gain,
+                        rhs,
+                        pin_c,
+                        damping=float(damp_try),
+                        solver_cache=tmp_pin_cache,
+                    )
+                    if ok_p and dx_p is not None and dx_p.size == n_st and np.all(np.isfinite(dx_p)):
+                        dx_u = dx_p
+                        break
+                elif local_norm_op is not None:
+                    if tmp_slv is None:
+                        tmp_slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+                    dx_a, _ = tmp_slv.solve(
+                        local_norm_op,
+                        rhs,
+                        return_factor_diag=False,
+                        damping=float(damp_try),
+                        allow_slow_fallback=(n_st <= 2048),
+                        auto_scale=(damp_try > 0.0),
+                    )
+                    if dx_a is not None and dx_a.size == n_st and np.all(np.isfinite(dx_a)):
+                        dx_u = dx_a
+                        break
+                elif gain is not None:
+                    dx_g, _ = NormalEquationSolver().solve(
+                        gain,
+                        rhs,
+                        return_factor_diag=False,
+                        damping=float(damp_try),
+                        auto_scale=(damp_try > 0.0),
+                    )
+                    if dx_g is not None and dx_g.size == n_st and np.all(np.isfinite(dx_g)):
+                        dx_u = dx_g
+                        break
+            except Exception:
+                continue
+    finally:
+        if tmp_slv is not None:
+            if hasattr(tmp_slv, "_reset_pardiso"):
+                try:
+                    tmp_slv._reset_pardiso()
+                except Exception:
+                    pass
+            if hasattr(tmp_slv, "_cholmod_factor"):
+                tmp_slv._cholmod_factor = None
+        if owns_pin_cache and tmp_pin_cache.get("solver") is not None:
+            _ps = tmp_pin_cache.get("solver")
+            if hasattr(_ps, "_reset_pardiso"):
+                try:
+                    _ps._reset_pardiso()
+                except Exception:
+                    pass
+            tmp_pin_cache.clear()
+
+    if dx_u is None or not np.all(np.isfinite(dx_u)):
+        return False, float("inf")
+    if core_cols is not None and np.asarray(core_cols).size > 0:
+        c_idx = np.asarray(core_cols, dtype=np.intp).ravel()
+        c_idx = c_idx[(c_idx >= 0) & (c_idx < n_st)]
+    else:
+        c_idx = np.arange(n_st, dtype=np.intp)
+    core_dx_u = float(np.max(np.abs(dx_u[c_idx]))) if c_idx.size else 0.0
+    aux_ok_u = True
+    if c_idx.size < n_st:
+        aux_mask = np.ones(n_st, dtype=bool)
+        aux_mask[c_idx] = False
+        if np.any(aux_mask):
+            aux_scale = np.maximum(np.abs(x[aux_mask]), 1.0)
+            aux_dx_u = float(np.max(np.abs(dx_u[aux_mask]) / aux_scale))
+            aux_ok_u = bool(aux_dx_u <= aux_tol)
+    if core_dx_u <= dx_tol and aux_ok_u:
+        return True, core_dx_u
+    # 二阶牛顿减量（Newton Decrement）尺度不变驻点证书：
+    # 在极稀疏弱盲区或强偏置非零残差工况下，近零空间方向可将极微梯度放大为无物理代价的 dx_u 横跳；
+    # 若沿自由切空间无阻尼牛顿步的二次预测目标下降量 ΔJ_pred = 0.5 * g_F^T dx_F 相对当前目标微不足道，
+    # 说明当前点在能量意义下已达精确 KKT 驻点（外层一阶缩放梯度门控已先行通过）。
+    if obj_cur is not None and np.isfinite(float(obj_cur)) and float(obj_cur) > 0.0:
+        if pin_c.size > 0:
+            free_m = np.ones(n_st, dtype=bool)
+            free_m[pin_c] = False
+            pred_drop = 0.5 * float(np.dot(rhs[free_m], dx_u[free_m])) if np.any(free_m) else 0.0
+        else:
+            pred_drop = 0.5 * float(np.dot(rhs, dx_u))
+        drop_tol = max(1.0e-3, 1.0e-5 * float(obj_cur))
+        if np.isfinite(pred_drop) and (-1.0e-9 <= pred_drop <= drop_tol):
+            return True, min(core_dx_u, float(np.sqrt(max(pred_drop, 0.0))))
+    return False, core_dx_u
+
+
+def run_tangent_box_newton_polish(
+    x_start: np.ndarray,
+    res_start: np.ndarray,
+    obj_start: float,
+    weight: np.ndarray,
+    *,
+    eval_zr_fn: Callable[[np.ndarray], Tuple[np.ndarray, np.ndarray, float]],
+    jac_fn: Callable[[np.ndarray], Any],
+    v_cols: np.ndarray,
+    v_min: float,
+    v_max: float,
+    core_cols: Optional[np.ndarray] = None,
+    oob_fn: Optional[Callable[[np.ndarray], bool]] = None,
+    wrap_angles_fn: Optional[Callable[[np.ndarray], None]] = None,
+    retract_fn: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
+    tol: float = 1.0e-8,
+    max_steps: int = 24,
+    step_tol_mul: float = 5000.0,
+    aux_tol_mul: float = 20000.0,
+    pin_margin: float = 1.0e-4,
+    box_pin_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, int, float, bool]]:
+    """自由切空间激活集无阻尼牛顿 + 盒投影 + SO(2) 李群回拉 + 单调回溯线搜索精修。
+
+    用于穿透高权零注入弯曲流形与 Maratos 效应导致的阻尼蠕动谷底：
+    每步在未贴墙自由变量子空间精确求解无阻尼（奇异时极微岭 1e-10）正规方程，
+    配合可选的开关电流 SO(2) 李群回拉与回溯线搜索，以二次收敛速度直达真 KKT 驻点。
+    返回 ``(x, z_est, res, obj, steps, core_dx, converged)``；若一步未进则返回 ``None``。
+    """
+    x_cur = np.asarray(x_start, dtype=np.float64).copy()
+    r_cur = np.asarray(res_start, dtype=np.float64).copy()
+    obj_cur = float(obj_start)
+    n_st = int(x_cur.size)
+    if n_st == 0 or not (np.isfinite(obj_cur) and np.all(np.isfinite(x_cur)) and np.all(np.isfinite(r_cur))):
+        return None
+    w_pos = np.maximum(np.asarray(weight, dtype=np.float64).ravel(), 0.0)
+    if w_pos.size != r_cur.size:
+        return None
+    sw = np.sqrt(w_pos)
+    vc = np.asarray(v_cols, dtype=np.intp).ravel()
+    vc = vc[(vc >= 0) & (vc < n_st)]
+    if core_cols is not None and np.asarray(core_cols).size > 0:
+        c_idx = np.asarray(core_cols, dtype=np.intp).ravel()
+        c_idx = c_idx[(c_idx >= 0) & (c_idx < n_st)]
+    else:
+        c_idx = np.arange(n_st, dtype=np.intp)
+    aux_mask = np.ones(n_st, dtype=bool)
+    aux_mask[c_idx] = False
+    has_aux = bool(np.any(aux_mask))
+    dx_tol = max(5.0e-4, float(step_tol_mul) * float(tol))
+    aux_tol = max(5.0e-3, float(aux_tol_mul) * float(tol))
+
+    z_cur: Optional[np.ndarray] = None
+    pin_cache: Dict[str, Any] = box_pin_cache if isinstance(box_pin_cache, dict) else {}
+    owns_cache = not isinstance(box_pin_cache, dict)
+    free_solver: Optional[CholmodAAtNormalEquationSolver] = None
+    steps_done = 0
+    last_core_dx = float("inf")
+    hit_conv = False
+    try:
+        for _step in range(max(1, int(max_steps))):
+            H_raw = jac_fn(x_cur)
+            if H_raw is None or not is_sparse_matrix(H_raw) or int(H_raw.shape[1]) != n_st or int(H_raw.shape[0]) != r_cur.size:
+                break
+            H_csr = H_raw if getattr(H_raw, "format", None) == "csr" else H_raw.tocsr()
+            rhs = np.asarray(H_csr.T @ (w_pos * r_cur), dtype=np.float64).ravel()
+            if rhs.size != n_st or not np.all(np.isfinite(rhs)):
+                break
+            pin_c = detect_active_box_pinned_cols(
+                x_cur, rhs, vc, float(v_min), float(v_max), margin=float(pin_margin)
+            )
+            op = (H_csr.T.multiply(sw[None, :])).tocsc()
+            dx_u: Optional[np.ndarray] = None
+            for damp_try in (0.0, 1.0e-10):
+                try:
+                    if pin_c.size > 0:
+                        dx_p, ok_p = solve_box_pinned_normal_equations(
+                            op, None, rhs, pin_c, damping=float(damp_try), solver_cache=pin_cache
+                        )
+                        if ok_p and dx_p is not None and dx_p.size == n_st and np.all(np.isfinite(dx_p)):
+                            dx_u = dx_p
+                            break
+                    else:
+                        if free_solver is None:
+                            free_solver = CholmodAAtNormalEquationSolver(
+                                assume_fixed_pattern=False, ordering_method="auto"
+                            )
+                        dx_a, _ = free_solver.solve(
+                            op,
+                            rhs,
+                            return_factor_diag=False,
+                            damping=float(damp_try),
+                            allow_slow_fallback=(n_st <= 2048),
+                            auto_scale=(damp_try > 0.0),
+                        )
+                        if dx_a is not None and dx_a.size == n_st and np.all(np.isfinite(dx_a)):
+                            dx_u = dx_a
+                            break
+                except Exception:
+                    continue
+            if dx_u is None or not np.all(np.isfinite(dx_u)):
+                break
+            core_dx = float(np.max(np.abs(dx_u[c_idx]))) if c_idx.size else 0.0
+            last_core_dx = core_dx
+            aux_ok = True
+            if has_aux:
+                aux_scale = np.maximum(np.abs(x_cur[aux_mask]), 1.0)
+                aux_ok = bool(float(np.max(np.abs(dx_u[aux_mask]) / aux_scale)) <= aux_tol)
+            if pin_c.size > 0:
+                free_m = np.ones(n_st, dtype=bool)
+                free_m[pin_c] = False
+                pred_drop = 0.5 * float(np.dot(rhs[free_m], dx_u[free_m])) if np.any(free_m) else 0.0
+            else:
+                pred_drop = 0.5 * float(np.dot(rhs, dx_u))
+            drop_ok = bool(
+                obj_cur > 0.0
+                and np.isfinite(pred_drop)
+                and (-1.0e-9 <= pred_drop <= max(1.0e-3, 1.0e-5 * obj_cur))
+            )
+            if (core_dx <= dx_tol and aux_ok) or drop_ok:
+                hit_conv = True
+                if drop_ok and not (core_dx <= dx_tol and aux_ok):
+                    last_core_dx = min(core_dx, float(np.sqrt(max(pred_drop, 0.0))))
+                break
+
+            alpha = 1.0
+            accepted = False
+            for _bt in range(18):
+                x_try = x_cur + alpha * dx_u
+                if vc.size:
+                    x_try[vc] = np.clip(x_try[vc], float(v_min), float(v_max))
+                if wrap_angles_fn is not None:
+                    wrap_angles_fn(x_try)
+                if retract_fn is not None:
+                    retract_fn(x_cur, x_try)
+                if oob_fn is not None and oob_fn(x_try):
+                    alpha *= 0.5
+                    continue
+                z_try, r_try, o_try = eval_zr_fn(x_try)
+                if np.isfinite(o_try) and o_try < obj_cur - 1.0e-12 * max(obj_cur, 1.0):
+                    x_cur = x_try
+                    z_cur = z_try
+                    r_cur = r_try
+                    obj_cur = float(o_try)
+                    steps_done += 1
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+    finally:
+        if free_solver is not None:
+            if hasattr(free_solver, "_reset_pardiso"):
+                try:
+                    free_solver._reset_pardiso()
+                except Exception:
+                    pass
+            if hasattr(free_solver, "_cholmod_factor"):
+                free_solver._cholmod_factor = None
+        if owns_cache and pin_cache.get("solver") is not None:
+            _ps = pin_cache.get("solver")
+            if hasattr(_ps, "_reset_pardiso"):
+                try:
+                    _ps._reset_pardiso()
+                except Exception:
+                    pass
+            pin_cache.clear()
+
+    if steps_done == 0 and not hit_conv:
+        return None
+    if z_cur is None:
+        z_cur, r_cur, obj_cur = eval_zr_fn(x_cur)
+    return x_cur, z_cur, r_cur, float(obj_cur), int(steps_done), float(last_core_dx), bool(hit_conv)
+
+
 def run_frozen_h0_plbfgs_polish(
     x_start: np.ndarray,
     obj_start: float,
@@ -1008,6 +1349,7 @@ def run_frozen_h0_plbfgs_polish(
     memory: int = 12,
     kkt_tol: float = 5.0e-6,
     va_end: Optional[int] = None,
+    core_cols: Optional[np.ndarray] = None,
     endgame_mode: bool = False,
     tol: float = 1.0e-6,
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]]:
@@ -1025,12 +1367,20 @@ def run_frozen_h0_plbfgs_polish(
     """
     va_kkt_lim = max(1.0e-4, 100.0 * float(tol))
     all_kkt_lim = max(5.0e-3, 5000.0 * float(tol))
+    core_cols_arr = (
+        np.asarray(core_cols, dtype=np.intp).ravel()
+        if core_cols is not None and np.asarray(core_cols).size > 0
+        else None
+    )
 
     def _compute_va_all_kkt(rhs_v: np.ndarray, dg_v: np.ndarray, free_m: np.ndarray) -> Tuple[float, float]:
         sc_g = np.abs(rhs_v) / np.maximum(dg_v, 1.0)
         sc_g = np.where(free_m, sc_g, 0.0)
         k_all = float(np.max(sc_g)) if sc_g.size else 0.0
-        if va_end is not None and 0 < int(va_end) < int(sc_g.size):
+        if core_cols_arr is not None:
+            valid_cc = core_cols_arr[(core_cols_arr >= 0) & (core_cols_arr < int(sc_g.size))]
+            k_va = float(np.max(sc_g[valid_cc])) if valid_cc.size else k_all
+        elif va_end is not None and 0 < int(va_end) < int(sc_g.size):
             k_va = float(np.max(sc_g[: int(va_end)]))
         else:
             k_va = k_all

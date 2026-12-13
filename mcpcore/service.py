@@ -927,6 +927,21 @@ def run_power_flow(
                         "edge_count": len(getattr(fnet_c, "edges", ())) if fnet_c is not None else 0,
                     }
                 summary["subsystems"]["fluid"] = fluid_summary_c
+            cpl_plans_c = getattr(calc, "energy_coupling_plans", None) or ()
+            net_cpls_c = getattr(getattr(calc, "network", None), "couplings", None) or ()
+            raw_cpls_c = [getattr(p, "coupling", p) for p in cpl_plans_c] if cpl_plans_c else list(net_cpls_c)
+            if raw_cpls_c:
+                summary["couplings"] = [
+                    {
+                        "name": getattr(c, "name", ""),
+                        "table_name": getattr(c, "table_name", ""),
+                        "control_type": getattr(c, "control_type", ""),
+                        "status": "active" if bool(getattr(c, "active", True)) else "inactive",
+                    }
+                    for c in raw_cpls_c[:limit]
+                ]
+                summary["couplings_total"] = len(raw_cpls_c)
+                summary["couplings_truncated"] = len(raw_cpls_c) > limit
 
         return _clean_json(summary)
 
@@ -1021,6 +1036,23 @@ def run_state_estimation(
         obs = estimator.observability_result
         removed_items = list(getattr(estimator, "removed_bad_data", None) or ())
         remaining_bad = list(getattr(estimator, "bad_items", None) or ())
+        if not removed_items:
+            me_rm = getattr(estimator, "multi_energy_removed_bad_data", None)
+            if me_rm:
+                removed_items = list(me_rm)
+        if not remaining_bad:
+            me_bd = getattr(estimator, "multi_energy_bad_data", None)
+            if me_bd:
+                remaining_bad = list(me_bd)
+            else:
+                seen_bd_keys = set()
+                for fest_b in (getattr(estimator, "fluid_estimators", None) or {}).values():
+                    for it_b in (getattr(fest_b, "bad_data", None) or ()):
+                        m_b = getattr(it_b, "measurement", None)
+                        bk = (getattr(m_b, "idx", None), getattr(m_b, "name", ""), getattr(m_b, "meas_type", ""))
+                        if bk not in seen_bd_keys:
+                            seen_bd_keys.add(bk)
+                            remaining_bad.append(it_b)
 
         fluid_info: Dict[str, Any] = {}
         for fname, fest in (getattr(estimator, "fluid_estimators", None) or {}).items():

@@ -319,76 +319,115 @@ class HybridPowerNetwork:
             if nd is not None and getattr(nd, "run_stat", 0) == 1 and nd.isl_obj is not None:
                 dc_ids.add(id(nd.isl_obj))
 
-        changed = True
-        while changed:
-            changed = False
-            for conv in self.dcac_converters:
-                ac_node = self.ac.node_dict.get(conv.ac_node)
-                dc_node = self.dc.node_dict.get(conv.dc_node)
-                if (
-                    conv.run_stat != 1
-                    or ac_node is None
-                    or dc_node is None
-                    or ac_node.run_stat != 1
-                    or dc_node.run_stat != 1
-                    or ac_node.isl_obj is None
-                    or dc_node.isl_obj is None
-                ):
-                    continue
-                if str(conv.ac_control_type).upper() == "PH" and id(dc_node.isl_obj) in dc_ids:
-                    if id(ac_node.isl_obj) not in ac_ids:
-                        ac_ids.add(id(ac_node.isl_obj))
-                        changed = True
-                if str(conv.dc_control_type).upper() == "V" and id(ac_node.isl_obj) in ac_ids:
-                    if id(dc_node.isl_obj) not in dc_ids:
-                        dc_ids.add(id(dc_node.isl_obj))
-                        changed = True
-            for conv in self.acac_converters:
-                i_node = self.ac.node_dict.get(conv.i_node)
-                j_node = self.ac.node_dict.get(conv.j_node)
-                if (
-                    conv.run_stat != 1
-                    or i_node is None
-                    or j_node is None
-                    or int(i_node.idx) == int(j_node.idx)
-                    or i_node.run_stat != 1
-                    or j_node.run_stat != 1
-                    or i_node.isl_obj is None
-                    or j_node.isl_obj is None
-                ):
-                    continue
-                if str(conv.i_control_type).upper() == "PH" and id(j_node.isl_obj) in ac_ids:
-                    if id(i_node.isl_obj) not in ac_ids:
-                        ac_ids.add(id(i_node.isl_obj))
-                        changed = True
-                if str(conv.j_control_type).upper() == "PH" and id(i_node.isl_obj) in ac_ids:
-                    if id(j_node.isl_obj) not in ac_ids:
-                        ac_ids.add(id(j_node.isl_obj))
-                        changed = True
-            for conv in self.dc.dcdc_converters:
-                i_node = self.dc.node_dict.get(conv.i_node)
-                j_node = self.dc.node_dict.get(conv.j_node)
-                if (
-                    getattr(conv, "run_stat", 0) != 1
-                    or i_node is None
-                    or j_node is None
-                    or int(i_node.idx) == int(j_node.idx)
-                    or i_node.run_stat != 1
-                    or j_node.run_stat != 1
-                    or i_node.isl_obj is None
-                    or j_node.isl_obj is None
-                ):
-                    continue
-                ic = str(getattr(conv, "i_control_type", "") or "").upper()
-                jc = str(getattr(conv, "j_control_type", "") or "").upper()
-                if ic == "V" and jc == "NONE" and id(j_node.isl_obj) in dc_ids:
-                    if id(i_node.isl_obj) not in dc_ids:
-                        dc_ids.add(id(i_node.isl_obj))
-                        changed = True
-                if jc == "V" and ic == "NONE" and id(i_node.isl_obj) in dc_ids:
-                    if id(j_node.isl_obj) not in dc_ids:
-                        dc_ids.add(id(j_node.isl_obj))
-                        changed = True
+        def _run_forming_loop() -> None:
+            changed = True
+            while changed:
+                changed = False
+                for conv in self.dcac_converters:
+                    ac_node = self.ac.node_dict.get(conv.ac_node)
+                    dc_node = self.dc.node_dict.get(conv.dc_node)
+                    if (
+                        conv.run_stat != 1
+                        or ac_node is None
+                        or dc_node is None
+                        or ac_node.run_stat != 1
+                        or dc_node.run_stat != 1
+                        or ac_node.isl_obj is None
+                        or dc_node.isl_obj is None
+                    ):
+                        continue
+                    if str(conv.ac_control_type).upper() == "PH" and id(dc_node.isl_obj) in dc_ids:
+                        if id(ac_node.isl_obj) not in ac_ids:
+                            ac_ids.add(id(ac_node.isl_obj))
+                            changed = True
+                    if str(conv.dc_control_type).upper() == "V" and id(ac_node.isl_obj) in ac_ids:
+                        if id(dc_node.isl_obj) not in dc_ids:
+                            dc_ids.add(id(dc_node.isl_obj))
+                            changed = True
+                for conv in self.acac_converters:
+                    i_node = self.ac.node_dict.get(conv.i_node)
+                    j_node = self.ac.node_dict.get(conv.j_node)
+                    if (
+                        conv.run_stat != 1
+                        or i_node is None
+                        or j_node is None
+                        or int(i_node.idx) == int(j_node.idx)
+                        or i_node.run_stat != 1
+                        or j_node.run_stat != 1
+                        or i_node.isl_obj is None
+                        or j_node.isl_obj is None
+                    ):
+                        continue
+                    i_ctrl_a = str(conv.i_control_type).upper()
+                    j_ctrl_a = str(conv.j_control_type).upper()
+                    # 拦截双侧同时设为 PH 构网的冲突 ACAC 换流器（双侧皆无原生相位锚时不得互相点亮）
+                    if i_ctrl_a == "PH" and j_ctrl_a == "PH":
+                        continue
+                    if i_ctrl_a == "PH" and id(j_node.isl_obj) in ac_ids:
+                        if id(i_node.isl_obj) not in ac_ids:
+                            ac_ids.add(id(i_node.isl_obj))
+                            changed = True
+                    if j_ctrl_a == "PH" and id(i_node.isl_obj) in ac_ids:
+                        if id(j_node.isl_obj) not in ac_ids:
+                            ac_ids.add(id(j_node.isl_obj))
+                            changed = True
+                for conv in self.dc.dcdc_converters:
+                    i_node = self.dc.node_dict.get(conv.i_node)
+                    j_node = self.dc.node_dict.get(conv.j_node)
+                    if (
+                        getattr(conv, "run_stat", 0) != 1
+                        or i_node is None
+                        or j_node is None
+                        or int(i_node.idx) == int(j_node.idx)
+                        or i_node.run_stat != 1
+                        or j_node.run_stat != 1
+                        or i_node.isl_obj is None
+                        or j_node.isl_obj is None
+                    ):
+                        continue
+                    ic = str(getattr(conv, "i_control_type", "") or "").upper()
+                    jc = str(getattr(conv, "j_control_type", "") or "").upper()
+                    if ic == "V" and jc == "NONE" and id(j_node.isl_obj) in dc_ids:
+                        if id(i_node.isl_obj) not in dc_ids:
+                            dc_ids.add(id(i_node.isl_obj))
+                            changed = True
+                    if jc == "V" and ic == "NONE" and id(i_node.isl_obj) in dc_ids:
+                        if id(j_node.isl_obj) not in dc_ids:
+                            dc_ids.add(id(j_node.isl_obj))
+                            changed = True
+
+        _run_forming_loop()
+
+        # 对齐 ppc_topology.py：撤回死岛 DCAC(PH) 后，对仍无任何参考但含在线 PV 发电机的独立 AC 孤岛补选自动平衡机，
+        # 再跑一轮构网传播以点亮其下游子岛
+        pv_best_by_isl = {}
+        for gen in self.ac.generators:
+            node = getattr(gen, "node_obj", None)
+            if (
+                getattr(gen, "run_stat", 0) == 1
+                and node is not None
+                and getattr(node, "run_stat", 0) == 1
+                and node.isl_obj is not None
+                and id(node.isl_obj) not in ac_ids
+                and str(getattr(gen, "control_type", "") or "").upper() == "PV"
+            ):
+                isl_id = id(node.isl_obj)
+                p_cap = float(getattr(gen, "p_max", getattr(gen, "p_set", 0.0)) or 0.0)
+                g_idx = int(getattr(gen, "idx", 0))
+                cand_key = (-p_cap, g_idx)
+                prev_pair = pv_best_by_isl.get(isl_id)
+                if prev_pair is None or cand_key < prev_pair[0]:
+                    pv_best_by_isl[isl_id] = (cand_key, gen)
+        if pv_best_by_isl:
+            cur_auto = list(getattr(self.ac, "_auto_slack_generators", ()) or ())
+            cur_auto_ids = {id(g) for g in cur_auto}
+            for isl_id, (_ck, gen_pick) in pv_best_by_isl.items():
+                ac_ids.add(isl_id)
+                if id(gen_pick) not in cur_auto_ids:
+                    cur_auto.append(gen_pick)
+                    cur_auto_ids.add(id(gen_pick))
+            self.ac._auto_slack_generators = cur_auto
+            _run_forming_loop()
         return ac_ids, dc_ids
 
     def _build_hybrid_topo(self, evaluate_operational: bool = False):

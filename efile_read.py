@@ -274,6 +274,8 @@ class EBook():
                             _commit_block(block_read)
                             block_read = None
                         continue
+                    if not line.endswith('>'):
+                        raise SyntaxError(f"Unclosed block tag at line {idx + 1} {line} in {file_path}")
                     if block_read is not None:
                         _commit_block(block_read)
                     block_read = EBlock(line[1:-1])
@@ -634,9 +636,16 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
                 last_toks = data_part[last_nl + 1 :].split()
                 if len(last_toks) != stride or last_toks[0] != b"#":
                     return None
-                # 校验全表总 token 数及每行首 token 均为 '#'，杜绝中间行缺列/多列导致列错位
+                # 校验全表总 token 数、每行首 token 为 '#' 且行内不含空白分隔 '#'，杜绝中间行缺列/多列或行内 '#' 造成错位
                 all_toks = data_part.split()
-                if len(all_toks) != nrows * stride or all_toks[0::stride].count(b"#") != nrows:
+                if (
+                    len(all_toks) != nrows * stride
+                    or all_toks[0::stride].count(b"#") != nrows
+                    or all_toks.count(b"#") != nrows
+                ):
+                    return None
+            else:
+                if first_toks.count(b"#") != 1:
                     return None
             rows = _FlatTableRows(None, stride, nrows, raw_bytes=data_part)
         table_name = table_name_b.decode("utf8")
@@ -704,8 +713,8 @@ def _try_read_efile_rows_bulk(text: str):
             stride = len(header) + 1
             if stride <= 1 or len(tokens) != nrows * stride:
                 return None
-            # 直接统计首列 '#' 个数，避免构造临时集合与字符串哈希
-            if tokens[0::stride].count("#") != nrows:
+            # 校验首列 '#' 个数且行内不含额外空白分隔 '#'
+            if tokens[0::stride].count("#") != nrows or tokens.count("#") != nrows:
                 return None
             rows = _FlatTableRows(tokens, stride, nrows)
         _merge_efile_block(data, table_name, header, rows, lv)
@@ -780,6 +789,8 @@ def _read_efile_rows(file_path):
                     finish_block()
                     block_name = header = rows = rows_append = None
                 continue
+            if not line.endswith(">"):
+                raise SyntaxError(f"Unclosed block tag at line {idx + 1} {line} in {file_path}")
             if block_name is not None:
                 finish_block()
             block_name = line[1:-1]

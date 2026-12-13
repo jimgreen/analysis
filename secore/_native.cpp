@@ -969,6 +969,12 @@ static bool run_supernodal_selected_inverse(
             }
         }
     }
+    const int64_t total_nnz = indptr[n];
+    for (int64_t k = 0; k < total_nnz; ++k) {
+        if (!std::isfinite(zdata[k])) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1460,12 +1466,14 @@ static PyObject* py_assemble_aat_upper_csr(PyObject*, PyObject* args) {
                     const int32_t ge = ia.ptr[i + 1];
                     bool row_bad = false;
                     bool saw_diag = false;
+                    int32_t prev_j = i - 1;
                     for (int32_t gp = gs; gp < ge; ++gp) {
                         const int32_t j = ja.ptr[gp];
-                        if (j < i || j >= n || slot[j] >= 0) {
+                        if (j <= prev_j || j >= n || slot[j] >= 0) {
                             row_bad = true;
                             break;
                         }
+                        prev_j = j;
                         if (j == i) {
                             saw_diag = true;
                             a_out[gp] = damping;
@@ -1769,12 +1777,14 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
             }
             bool row_bad = false;
             bool has_diag = false;
+            int32_t prev_j = i - 1;
             for (int32_t gp = gs; gp < ge; ++gp) {
                 const int32_t j = ja.ptr[gp];
-                if (j < i || j >= n || slot[j] >= 0) {
+                if (j <= prev_j || j >= n || slot[j] >= 0) {
                     row_bad = true;
                     break;
                 }
+                prev_j = j;
                 if (j == i) {
                     has_diag = true;
                     a_out[gp] = damping;

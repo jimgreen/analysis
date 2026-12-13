@@ -1185,6 +1185,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
                         continue
                     if first == b"@" and in_measurement:
                         header = tuple(line[1:].split())
+                        saw_any_header = True
                         header_index = {name: idx for idx, name in enumerate(header)}
                         missing = [name.decode("utf8") for name in _REQUIRED_COLUMNS_BYTES if name not in header_index]
                         if missing:
@@ -1378,7 +1379,7 @@ def _build_meas_ppc_from_measurement_file_array_only(
     except (IndexError, TypeError, ValueError) as exc:
         raise RuntimeError(f"Malformed Measurement row in {source}") from exc
 
-    if not saw_measurement or not header:
+    if not saw_measurement or (not header and not locals().get("saw_any_header", False)):
         raise RuntimeError(f"{source} does not contain a <Measurement> block")
     if row_count == 0:
         return _empty_meas_ppc(source, include_matrix=include_matrix)
@@ -1495,6 +1496,7 @@ def _build_meas_ppc_from_measurement_file(
                         continue
                     if first == "@" and in_measurement:
                         header = tuple(line[1:].split())
+                        saw_any_header = True
                         header_index = {name: idx for idx, name in enumerate(header)}
                         missing = [name for name in _REQUIRED_COLUMNS if name not in header_index]
                         if missing:
@@ -1580,7 +1582,7 @@ def _build_meas_ppc_from_measurement_file(
     except (IndexError, TypeError, ValueError) as exc:
         raise RuntimeError(f"Malformed Measurement row in {source}") from exc
 
-    if not saw_measurement or not header:
+    if not saw_measurement or (not header and not locals().get("saw_any_header", False)):
         raise RuntimeError(f"{source} does not contain a <Measurement> block")
     if not idx_values:
         return _empty_meas_ppc(source, include_matrix=include_matrix)
@@ -1938,10 +1940,16 @@ def sync_meas_ppc_from_measurement_table(ppc: Dict, table: MeasurementTable) -> 
     ppc["device_type_code_array"] = np.asarray(table.device_type_code, dtype=np.int16).copy()
     if table.device_name_id is not None:
         ppc["device_name_id_array"] = np.asarray(table.device_name_id, dtype=np.int64).copy()
+    elif size_changed:
+        ppc.pop("device_name_id_array", None)
     if table.meas_type_code is not None:
         ppc["meas_type_code_array"] = np.asarray(table.meas_type_code, dtype=np.int16).copy()
+    elif size_changed:
+        ppc.pop("meas_type_code_array", None)
     if getattr(table, "device_pos", None) is not None:
         ppc["device_pos"] = np.asarray(table.device_pos, dtype=np.int64).copy()
+    elif size_changed:
+        ppc.pop("device_pos", None)
     if getattr(table, "device_names", None) is not None:
         dev_names_sync = np.asarray(table.device_names, dtype=object).copy()
         ppc["device_names"] = dev_names_sync
@@ -1979,6 +1987,8 @@ def sync_meas_ppc_from_measurement_table(ppc: Dict, table: MeasurementTable) -> 
         ppc["rows_by_device_type_code"] = rebuilt_rows_by_dt
     if getattr(table, "source_row", None) is not None:
         ppc["source_row"] = np.asarray(table.source_row, dtype=np.int64).copy()
+    elif size_changed:
+        ppc.pop("source_row", None)
     ppc["weight_array"] = w_arr.copy()
     ppc["valid_array"] = v_bool.copy()
     ppc["value_array"] = val_arr.copy()
@@ -1987,18 +1997,27 @@ def sync_meas_ppc_from_measurement_table(ppc: Dict, table: MeasurementTable) -> 
     ppc["normalized"] = bool(getattr(table, "normalized", ppc.get("normalized", False)))
 
 
-def meas_ppc_active_mask(ppc: Dict) -> np.ndarray:
+def meas_ppc_active_mask(ppc: Dict, *, exclude_angle: bool = False) -> np.ndarray:
     meas = ppc.get("meas")
     if isinstance(meas, np.ndarray) and meas.ndim == 2:
         valid = meas[:, MEAS_COLS["valid"]] != 0.0
         weight = meas[:, MEAS_COLS["weight"]]
+        value = meas[:, MEAS_COLS["value"]]
         status = meas[:, MEAS_COLS["status"]].astype(np.int16, copy=False)
+        angle_mask = meas[:, MEAS_COLS["angle_mask"]] != 0.0
     else:
         valid = np.asarray(ppc.get("valid_array", ()), dtype=bool)
         weight = np.asarray(ppc.get("weight_array", ()), dtype=np.float64)
+        value = np.asarray(ppc.get("value_array", np.zeros_like(weight)), dtype=np.float64)
         status = np.asarray(ppc.get("status_array", ()), dtype=np.int16)
-    return (
+        angle_mask = np.asarray(ppc.get("angle_mask_array", np.zeros(valid.shape, dtype=bool)), dtype=bool)
+    mask = (
         valid
+        & np.isfinite(weight)
         & (weight > 0.0)
+        & np.isfinite(value)
         & ((status == MEAS_STATUS_NORMAL) | (status == MEAS_STATUS_PSEUDO))
     )
+    if exclude_angle and angle_mask.size == mask.size:
+        mask = mask & (~angle_mask)
+    return mask

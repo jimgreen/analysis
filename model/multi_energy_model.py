@@ -749,6 +749,10 @@ def _endpoint_reference_fields(row) -> Tuple[Optional[str], Optional[str]]:
 
 def _device_row_by_idx(model, device_type: str, device_idx: int):
     table_names = {
+        "ACGenerator": ("ACGenerator", "ACUnit"),
+        "ACUnit": ("ACUnit", "ACGenerator"),
+        "DCGenerator": ("DCGenerator", "DCUnit"),
+        "DCUnit": ("DCUnit", "DCGenerator"),
         "HeatSource": ("HeatSource", "HeatSource2"),
         "HeatSource2": ("HeatSource2", "HeatSource"),
         "HeatLoad": ("HeatLoad", "HeatLoad2"),
@@ -810,16 +814,18 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 endpoint is not None and _int(endpoint, "run_stat", 1) == 1
                 for endpoint in (t1_row, t2_row)
             )
+            eff_t1_dom = row_t1_domain or t1_domain
+            eff_t2_dom = row_t2_domain or t2_domain
             direction = None
             for fluid_domain, token in (("hydro", "H"), ("gas", "G"), ("steam", "S"), ("water", "W")):
-                if t1_domain in {"ac", "dc"} and t2_domain == fluid_domain:
+                if eff_t1_dom in {"ac", "dc"} and eff_t2_dom == fluid_domain:
                     direction = f"E2{token}"
                     break
-                if t1_domain == fluid_domain and t2_domain in {"ac", "dc"}:
+                if eff_t1_dom == fluid_domain and eff_t2_dom in {"ac", "dc"}:
                     direction = f"{token}2E"
                     break
-            electric_heat = t1_domain in {"ac", "dc"} and t2_domain == "heat"
-            gas_heat = t1_domain == "gas" and t2_domain == "heat"
+            electric_heat = eff_t1_dom in {"ac", "dc"} and eff_t2_dom == "heat"
+            gas_heat = eff_t1_dom == "gas" and eff_t2_dom == "heat"
             coefficient_field = {
                 "E2H": "e2h_coeff",
                 "H2E": "h2e_coeff",

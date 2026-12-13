@@ -952,6 +952,52 @@ class DCPowerFlowCalc:
             self.zero_i = np.empty(0, dtype=np.int32)
             self.zero_j = np.empty(0, dtype=np.int32)
 
+        # 零阻抗网络跨节点定压源一致性与冗余过滤（含跨中间节点串接）：
+        # 同定压值冗余连接安全跳过，不同设定电压短接显式报错防过约束奇异。
+        if self.zero_i.size > 0 and self._slack_gen_nodes.size > 0 and self._slack_gen_rows.size > 0:
+            v_set_sl = np.asarray(gen[self._slack_gen_rows, DC_GEN_COLS["v_set"]], dtype=np.float64)
+            v_cnt_sl = np.bincount(self._slack_gen_nodes, minlength=self.N)
+            v_sum_sl = np.bincount(self._slack_gen_nodes, weights=v_set_sl, minlength=self.N)
+            slack_v_map: Dict[int, float] = {
+                int(sn_i): float(v_sum_sl[sn_i] / v_cnt_sl[sn_i])
+                for sn_i in np.flatnonzero(v_cnt_sl > 0).tolist()
+            }
+            if len(slack_v_map) >= 2:
+                dsu_p = list(range(self.N))
+                comp_ref = [n_i if n_i in slack_v_map else -1 for n_i in range(self.N)]
+
+                def _find_dc(u_i: int) -> int:
+                    while dsu_p[u_i] != u_i:
+                        dsu_p[u_i] = dsu_p[dsu_p[u_i]]
+                        u_i = dsu_p[u_i]
+                    return u_i
+
+                keep_z = np.ones(self.zero_i.size, dtype=bool)
+                for e_k in range(int(self.zero_i.size)):
+                    ra = _find_dc(int(self.zero_i[e_k]))
+                    rb = _find_dc(int(self.zero_j[e_k]))
+                    if ra == rb:
+                        continue
+                    ref_a = comp_ref[ra]
+                    ref_b = comp_ref[rb]
+                    if ref_a >= 0 and ref_b >= 0:
+                        va = slack_v_map[ref_a]
+                        vb = slack_v_map[ref_b]
+                        if abs(va - vb) <= 1.0e-10:
+                            keep_z[e_k] = False
+                            continue
+                        raise ValueError(
+                            f"检测到零阻抗支路短接不同电压设定值的直流定压源 (V={va:.6g} vs {vb:.6g})，拓扑过约束不可解"
+                        )
+                    dsu_p[rb] = ra
+                    if ref_a < 0 and ref_b >= 0:
+                        comp_ref[ra] = ref_b
+                if not np.all(keep_z):
+                    self._zero_type_code = self._zero_type_code[keep_z]
+                    self.zero_dev_idx = self.zero_dev_idx[keep_z]
+                    self.zero_i = self.zero_i[keep_z]
+                    self.zero_j = self.zero_j[keep_z]
+
         comp_res = build_zero_branch_components_fast(
             self.zero_i,
             self.zero_j,
@@ -2252,13 +2298,42 @@ class DCPowerFlowCalc:
         if network is None or not self.result:
             return
 
-        def rows_by_idx(key, idx_col):
-            rows = self.result.get(key)
-            if rows is None or len(rows) == 0:
-                return {}
-            return {int(row[idx_col]): row for row in rows}
+        def assign_nodes(seq, rows_arr):
+            if not seq:
+                return
+            seq_list = list(seq)
+            if rows_arr is not None and len(rows_arr) == len(seq_list):
+                seq_ids = [int(getattr(nd, "idx", -1)) for nd in seq_list]
+                row_ids = rows_arr[:, DC_BUS_COLS["idx"]].astype(np.int64).tolist()
+                if seq_ids == row_ids:
+                    for nd, row in zip(seq_list, rows_arr):
+                        n_idx = int(getattr(nd, "idx", -1))
+                        nd.voltage = float(row[DC_BUS_COLS["voltage"]])
+                        nd.is_alive = n_idx in self.alive_node_dict
+                        nd.is_slack = n_idx in slack_node_ids
+                    return
+            # 长度不等或顺序不同时按 (idx, occurrence_order) 精确配对，杜绝重复 idx 互相覆写
+            occ_map: Dict[Tuple[int, int], Any] = {}
+            occ_cnt: Dict[int, int] = {}
+            if rows_arr is not None and len(rows_arr):
+                for row in rows_arr:
+                    k_i = int(row[DC_BUS_COLS["idx"]])
+                    c_i = occ_cnt.get(k_i, 0)
+                    occ_map[(k_i, c_i)] = row
+                    occ_cnt[k_i] = c_i + 1
+            seen_cnt: Dict[int, int] = {}
+            for nd in seq_list:
+                n_idx = int(getattr(nd, "idx", -1))
+                c_i = seen_cnt.get(n_idx, 0)
+                seen_cnt[n_idx] = c_i + 1
+                row = occ_map.get((n_idx, c_i))
+                if row is None:
+                    row = occ_map.get((n_idx, 0))
+                nd.voltage = 0.0 if row is None else float(row[DC_BUS_COLS["voltage"]])
+                nd.is_alive = n_idx in self.alive_node_dict
+                nd.is_slack = n_idx in slack_node_ids
 
-        bus_by_idx = rows_by_idx("bus", DC_BUS_COLS["idx"])
+        bus_rows = self.result.get("bus")
         slack_pos_set = set(self.slack_node_arr.tolist())
         slack_node_ids = {
             int(node_id)
@@ -2266,47 +2341,78 @@ class DCPowerFlowCalc:
             if int(pos) in slack_pos_set
         }
         nodes_seq = getattr(network, "nodes", [])
-        for node in nodes_seq:
-            n_idx = int(getattr(node, "idx", -1))
-            row = bus_by_idx.get(n_idx)
-            node.voltage = 0.0 if row is None else float(row[DC_BUS_COLS["voltage"]])
-            node.is_alive = n_idx in self.alive_node_dict
-            node.is_slack = n_idx in slack_node_ids
+        assign_nodes(nodes_seq, bus_rows)
         buses_seq = getattr(network, "buses", None)
         if buses_seq is not None and buses_seq is not nodes_seq:
-            for bus_obj in buses_seq:
-                b_idx = int(getattr(bus_obj, "idx", -1))
-                row = bus_by_idx.get(b_idx)
-                bus_obj.voltage = 0.0 if row is None else float(row[DC_BUS_COLS["voltage"]])
-                bus_obj.is_alive = b_idx in self.alive_node_dict
-                bus_obj.is_slack = b_idx in slack_node_ids
+            assign_nodes(buses_seq, bus_rows)
 
         def assign_devices(devices, key, idx_col, attrs):
             rows = self.result.get(key)
-            # Convert output columns in one NumPy operation, avoiding a NumPy
-            # scalar lookup/conversion for every attribute of every device.
             names, columns = zip(*attrs)
-            row_by_idx = {} if rows is None or not len(rows) else dict(zip(
-                rows[:, idx_col].astype(np.int64).tolist(),
-                rows[:, columns].tolist(),
-            ))
             try:
-                device_iter = iter(devices)
+                dev_list = list(devices)
             except Exception:
                 return
-            topo_alive_by_idx = None
+            if not dev_list:
+                return
             topo = getattr(self, "_ppc_topology", None)
             topo_devs = getattr(topo, "devices", None) if topo is not None else None
             topo_rec = topo_devs.get(key) if isinstance(topo_devs, dict) else None
-            if topo_rec is not None and rows is not None and len(rows) == len(getattr(topo_rec, "alive_mask", ())):
-                topo_alive_by_idx = dict(zip(
-                    rows[:, idx_col].astype(np.int64).tolist(),
-                    np.asarray(topo_rec.alive_mask, dtype=bool).tolist(),
-                ))
+            topo_alive_arr = (
+                np.asarray(topo_rec.alive_mask, dtype=bool).tolist()
+                if (topo_rec is not None and rows is not None and len(rows) == len(getattr(topo_rec, "alive_mask", ())))
+                else None
+            )
             is_switch_table = key in {"switch", "break", "breaker"}
-            for dev in device_iter:
+            if rows is not None and len(rows) == len(dev_list):
+                dev_ids = [int(getattr(dev, "idx", -1)) for dev in dev_list]
+                row_ids = rows[:, idx_col].astype(np.int64).tolist()
+                if dev_ids == row_ids:
+                    vals_2d = rows[:, columns].tolist()
+                    for pos_i, (dev, row_vals) in enumerate(zip(dev_list, vals_2d)):
+                        for attr, value in zip(names, row_vals):
+                            if attr == "closed_status":
+                                setattr(dev, attr, int(round(float(value))) if np.isfinite(float(value)) else 0)
+                            else:
+                                setattr(dev, attr, value)
+                        if topo_alive_arr is not None:
+                            dev.is_alive = bool(topo_alive_arr[pos_i])
+                            continue
+                        run_stat = int(getattr(dev, "run_stat", 1)) == 1
+                        status_ok = (
+                            int(getattr(dev, "closed_status", getattr(dev, "status", 1))) == 1
+                            if is_switch_table
+                            else True
+                        )
+                        i_node = getattr(dev, "i_node", getattr(dev, "node", None))
+                        j_node = getattr(dev, "j_node", None)
+                        i_ok = True if i_node is None else (int(i_node) in self.alive_node_dict)
+                        j_ok = True if j_node is None else (int(j_node) in self.alive_node_dict)
+                        dev.is_alive = bool(run_stat and status_ok and i_ok and j_ok)
+                    return
+
+            row_by_occ: Dict[Tuple[int, int], Any] = {}
+            alive_by_occ: Dict[Tuple[int, int], bool] = {}
+            occ_cnt: Dict[int, int] = {}
+            if rows is not None and len(rows):
+                r_ids = rows[:, idx_col].astype(np.int64).tolist()
+                r_vals = rows[:, columns].tolist()
+                for pos_i, (rid, rval) in enumerate(zip(r_ids, r_vals)):
+                    c_i = occ_cnt.get(rid, 0)
+                    row_by_occ[(rid, c_i)] = rval
+                    if topo_alive_arr is not None:
+                        alive_by_occ[(rid, c_i)] = bool(topo_alive_arr[pos_i])
+                    occ_cnt[rid] = c_i + 1
+            seen_cnt: Dict[int, int] = {}
+            for dev in dev_list:
                 dev_idx_i = int(getattr(dev, "idx", -1))
-                row = row_by_idx.get(dev_idx_i)
+                c_i = seen_cnt.get(dev_idx_i, 0)
+                seen_cnt[dev_idx_i] = c_i + 1
+                row = row_by_occ.get((dev_idx_i, c_i))
+                alive_key = (dev_idx_i, c_i)
+                if row is None:
+                    row = row_by_occ.get((dev_idx_i, 0))
+                    alive_key = (dev_idx_i, 0)
                 if row is None:
                     for attr, _col in attrs:
                         setattr(dev, attr, 0.0)
@@ -2317,8 +2423,8 @@ class DCPowerFlowCalc:
                         setattr(dev, attr, int(round(float(value))) if np.isfinite(float(value)) else 0)
                     else:
                         setattr(dev, attr, value)
-                if topo_alive_by_idx is not None and dev_idx_i in topo_alive_by_idx:
-                    dev.is_alive = bool(topo_alive_by_idx[dev_idx_i])
+                if alive_key in alive_by_occ:
+                    dev.is_alive = bool(alive_by_occ[alive_key])
                     continue
                 run_stat = int(getattr(dev, "run_stat", 1)) == 1
                 if is_switch_table:
@@ -2637,12 +2743,16 @@ class DCPowerFlowCalc:
 
     def run(self, result_mode=None) -> int:
         """执行直流 Newton 迭代并在收敛后回填结果。"""
+        need_reprepare = False
         if result_mode is not None:
-            self.result_mode = self._normalize_result_mode(result_mode)
+            new_mode = self._normalize_result_mode(result_mode)
+            if new_mode != getattr(self, "result_mode", None):
+                need_reprepare = True
+            self.result_mode = new_mode
             self._cache_csr_jacobian_pattern = False
             self.keep_node_objects = False
             self.alive_nodes = []
-        if self.x.size == 0 or self.G is None:
+        if need_reprepare or self.x.size == 0 or self.G is None:
             self.prepare()
         return self._run_newton_raphson()
 

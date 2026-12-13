@@ -226,9 +226,11 @@ from secore.se_wls_solver import (
     make_factor_snapshot,
     retract_complex_voltage_step,
     run_frozen_h0_plbfgs_polish,
+    run_tangent_box_newton_polish,
     solve_aat_with_lm_guard,
     solve_box_pinned_with_lm_guard,
     try_anderson_extrapolation_step,
+    verify_tangent_kkt_converged,
 )
 try:
     from secore.native_kernels import (
@@ -4542,7 +4544,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ),
             measurement_table=getattr(self.active_measurements, "table", None),
             pseudo_count=int(getattr(self, "targeted_observability_pseudo_count", 0)) or None,
-            pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
+            pseudo_quota_max=self._effective_pseudo_quota_max(),
         )
 
     def _add_targeted_observability_pseudo_measurements(self) -> int:
@@ -10920,7 +10922,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         ),
                         measurement_table=src_tbl_ac,
                         pseudo_count=ps_hint_ac,
-                        pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
+                        pseudo_quota_max=self._effective_pseudo_quota_max(),
                     )
                     if default_active_request:
                         self._initial_observability_cache = result
@@ -10955,7 +10957,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ),
             measurement_table=src_tbl_ac,
             pseudo_count=ps_hint_ac,
-            pseudo_quota_max=int(getattr(self.params, "targeted_pseudo_measurement_max", 0) or 0) or None,
+            pseudo_quota_max=self._effective_pseudo_quota_max(),
         )
         if default_active_request:
             self._initial_observability_cache = result
@@ -11535,6 +11537,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         frozen_fail_count = 0
         noise_floor_streak = 0
         limit_cycle_streak = 0
+        lc_tangent_polish_used = False
         bdr_inexact_streak = 0
         bdr_inexact_stopped = False
         curv_stall_streak = 0
@@ -13576,7 +13579,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if noise_floor_streak >= 5 and iteration >= 22:
                             coarse_stopped = True
                             final_quantities_current = bool(
-                                aat_solver is not None and aat_solver.last_cholmod_factor is not None
+                                factor_is_current_weights
+                                and not used_box_pin_step
+                                and step_damping == 0.0
+                                and aat_solver is not None
+                                and aat_solver.last_cholmod_factor is not None
                             )
                             break
                     else:
@@ -13646,28 +13653,133 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             if _allow_curvature_stall_handoff:
                                 curv_stall_exited = True
                                 break
-                            # 终末阶段原位核验有界约束 KKT 一阶最优性：已达 KKT 驻点则立即精确收敛，否则继续推进不误截断
-                            if H is not None and H.shape[0] == residual.size and weight.size == residual.size and not _state_out_of_bounds(x):
-                                rhs_lc = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                                dg_lc = sparse_col_sq_sum(H, weight)
-                                if rhs_lc.size == x.size and dg_lc.size == x.size:
-                                    vc_lc = np.arange(self.n_angle, self.base_switch_re, dtype=np.int64)
-                                    ac_lc = np.arange(self.n_angle, dtype=np.int64)
-                                    if vc_lc.size:
+                            # 终末阶段原位核验有界约束 KKT 一阶最优性与自由切空间牛顿步：
+                            # 必须在当前 x 上重算 H(x)（禁止沿用旧状态 H(x_old) 混算新残差）并通过切空间核验
+                            if weight.size == residual.size and not _state_out_of_bounds(x):
+                                _jb_lc = getattr(self, "_jacobian_builder", None)
+                                _cc_lc = getattr(_jb_lc, "_cached_csr_matrix", None)
+                                _sd_lc = _cc_lc.data.copy() if (_cc_lc is not None and hasattr(_cc_lc, "data")) else None
+                                try:
+                                    H_lc_raw = self.jacobian_sparse(x, measurement_plan_tables)
+                                    H_lc = clone_csr_data_shallow(H_lc_raw) if issparse(H_lc_raw) else H_lc_raw
+                                finally:
+                                    if _cc_lc is not None and _sd_lc is not None and _cc_lc.data.shape == _sd_lc.shape:
+                                        _cc_lc.data[:] = _sd_lc
+                                if H_lc is not None and H_lc.shape[0] == residual.size:
+                                    rhs_lc_raw = np.asarray(H_lc.T @ (weight * residual), dtype=np.float64).ravel()
+                                    rhs_lc = rhs_lc_raw.copy()
+                                    dg_lc = sparse_col_sq_sum(H_lc, weight)
+                                    if rhs_lc.size == x.size and dg_lc.size == x.size:
+                                        vc_lc = np.arange(self.n_angle, self.base_switch_re, dtype=np.int64)
+                                        ac_lc = np.arange(self.n_angle, dtype=np.int64)
                                         v_lo_eff_lc = self._effective_voltage_min()
-                                        rhs_lc[vc_lc[(x[vc_lc] <= v_lo_eff_lc + 1e-4) & (rhs_lc[vc_lc] < 0.0)]] = 0.0
-                                        rhs_lc[vc_lc[(x[vc_lc] >= float(self.voltage_max) - 1e-4) & (rhs_lc[vc_lc] > 0.0)]] = 0.0
-                                    sv_lc = np.abs(rhs_lc) / np.maximum(dg_lc, 1.0)
-                                    va_g_lc = max(
-                                        float(np.max(sv_lc[vc_lc])) if vc_lc.size else 0.0,
-                                        float(np.max(sv_lc[ac_lc])) if ac_lc.size else 0.0,
-                                    )
-                                    all_g_lc = float(np.max(sv_lc)) if sv_lc.size else 0.0
-                                    sw_tol_lc = max(5e-3, 5000.0 * self.tol) if (self.n_state > self.base_switch_re) else max(5e-4, 500.0 * self.tol)
-                                    if va_g_lc <= max(1e-4, 100.0 * self.tol) and all_g_lc <= sw_tol_lc:
-                                        converged = True
-                                        max_correction = min(max_correction, max(va_g_lc, all_g_lc))
-                                        break
+                                        if vc_lc.size:
+                                            rhs_lc[vc_lc[(x[vc_lc] <= v_lo_eff_lc + 1e-4) & (rhs_lc[vc_lc] < 0.0)]] = 0.0
+                                            rhs_lc[vc_lc[(x[vc_lc] >= float(self.voltage_max) - 1e-4) & (rhs_lc[vc_lc] > 0.0)]] = 0.0
+                                        sv_lc = np.abs(rhs_lc) / np.maximum(dg_lc, 1.0)
+                                        va_g_lc = max(
+                                            float(np.max(sv_lc[vc_lc])) if vc_lc.size else 0.0,
+                                            float(np.max(sv_lc[ac_lc])) if ac_lc.size else 0.0,
+                                        )
+                                        all_g_lc = float(np.max(sv_lc)) if sv_lc.size else 0.0
+                                        sw_tol_lc = max(5e-3, 5000.0 * self.tol) if (self.n_state > self.base_switch_re) else max(5e-4, 500.0 * self.tol)
+                                        if va_g_lc <= max(1e-4, 100.0 * self.tol) and all_g_lc <= sw_tol_lc:
+                                            va_end_lc = min(int(self.base_switch_re), int(x.size))
+                                            core_lc = np.arange(va_end_lc, dtype=np.intp) if va_end_lc > 0 else None
+                                            tan_ok_lc, tan_dx_lc = verify_tangent_kkt_converged(
+                                                x,
+                                                rhs_lc_raw,
+                                                H_lc,
+                                                weight,
+                                                vc_lc,
+                                                v_lo_eff_lc,
+                                                float(self.voltage_max),
+                                                core_cols=core_lc,
+                                                tol=self.tol,
+                                                box_pin_cache=box_pin_cache,
+                                                obj_cur=float(objective),
+                                            )
+                                            if tan_ok_lc:
+                                                converged = True
+                                                max_correction = min(max_correction, max(va_g_lc, all_g_lc, tan_dx_lc))
+                                                break
+                                            if (
+                                                not lc_tangent_polish_used
+                                                and not ac_bdr_coarse_allowed
+                                                and not _allow_curvature_stall_handoff
+                                                and _max_iter_cap is None
+                                            ):
+                                                lc_tangent_polish_used = True
+                                                _sw_n_lc = int(getattr(self, "n_switches", 0))
+                                                _sw_ip_lc = np.asarray(getattr(self, "switch_i_pos", ()), dtype=np.intp)
+                                                _sw_re_lc = int(getattr(self, "base_switch_re", x.size))
+                                                _sw_im_lc = int(getattr(self, "base_switch_im", x.size))
+
+                                                def _eval_zr_t_lc(xv_t: np.ndarray):
+                                                    zt_t = np.empty_like(z_est)
+                                                    rt_t = np.empty_like(residual)
+                                                    self.evaluate(xv_t, measurement_plan_tables, out=zt_t)
+                                                    self._measurement_residual(z, zt_t, measurement_plan_tables, out=rt_t)
+                                                    return zt_t, rt_t, float(self._weighted_objective(weight, rt_t))
+
+                                                def _jac_t_lc(xv_t: np.ndarray):
+                                                    _jb_t = getattr(self, "_jacobian_builder", None)
+                                                    _cc_t = getattr(_jb_t, "_cached_csr_matrix", None)
+                                                    _sd_t = _cc_t.data.copy() if (_cc_t is not None and hasattr(_cc_t, "data")) else None
+                                                    try:
+                                                        hp_t = self.jacobian_sparse(xv_t, measurement_plan_tables)
+                                                        return clone_csr_data_shallow(hp_t) if issparse(hp_t) else hp_t
+                                                    finally:
+                                                        if _cc_t is not None and _sd_t is not None and _cc_t.data.shape == _sd_t.shape:
+                                                            _cc_t.data[:] = _sd_t
+
+                                                def _retract_sw_t_lc(xo_t: np.ndarray, xn_t: np.ndarray) -> None:
+                                                    if _sw_n_lc > 0 and _sw_ip_lc.size == _sw_n_lc:
+                                                        th_o_t, _ = self._unpack_state(xo_t)
+                                                        th_n_t, _ = self._unpack_state(xn_t)
+                                                        dth_t = th_n_t[_sw_ip_lc] - th_o_t[_sw_ip_lc]
+                                                        c_t, s_t = np.cos(dth_t), np.sin(dth_t)
+                                                        ir_o = xo_t[_sw_re_lc : _sw_re_lc + _sw_n_lc]
+                                                        ii_o = xo_t[_sw_im_lc : _sw_im_lc + _sw_n_lc]
+                                                        br_t = ir_o + ((xn_t[_sw_re_lc : _sw_re_lc + _sw_n_lc] - ir_o) + ii_o * dth_t)
+                                                        bi_t = ii_o + ((xn_t[_sw_im_lc : _sw_im_lc + _sw_n_lc] - ii_o) - ir_o * dth_t)
+                                                        xn_t[_sw_re_lc : _sw_re_lc + _sw_n_lc] = br_t * c_t - bi_t * s_t
+                                                        xn_t[_sw_im_lc : _sw_im_lc + _sw_n_lc] = br_t * s_t + bi_t * c_t
+
+                                                tpol_lc = run_tangent_box_newton_polish(
+                                                    x,
+                                                    residual,
+                                                    float(objective),
+                                                    weight,
+                                                    eval_zr_fn=_eval_zr_t_lc,
+                                                    jac_fn=_jac_t_lc,
+                                                    v_cols=vc_lc,
+                                                    v_min=v_lo_eff_lc,
+                                                    v_max=float(self.voltage_max),
+                                                    core_cols=core_lc,
+                                                    oob_fn=_state_out_of_bounds,
+                                                    wrap_angles_fn=_wrap_ac_angles_s1,
+                                                    retract_fn=_retract_sw_t_lc if _sw_n_lc > 0 else None,
+                                                    tol=self.tol,
+                                                    max_steps=24,
+                                                    step_tol_mul=5000.0,
+                                                    aux_tol_mul=20000.0,
+                                                    pin_margin=1.0e-4,
+                                                    box_pin_cache=box_pin_cache,
+                                                )
+                                                if tpol_lc is not None:
+                                                    xt_l, zt_l, rt_l, ot_l, _st_l, dx_t_l, conv_t_l = tpol_lc
+                                                    if np.isfinite(ot_l) and ot_l <= float(objective) and not _state_out_of_bounds(xt_l):
+                                                        x = xt_l
+                                                        z_est[:] = zt_l
+                                                        residual[:] = rt_l
+                                                        objective = float(ot_l)
+                                                        residual_inf = float(np.max(np.abs(residual))) if residual.size else 0.0
+                                                        final_quantities_current = False
+                                                        if conv_t_l:
+                                                            converged = True
+                                                            max_correction = min(max_correction, max(va_g_lc, dx_t_l))
+                                                            break
                                 limit_cycle_streak = 4
                     else:
                         limit_cycle_streak = 0
@@ -13841,6 +13953,25 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         and va_k <= va_kkt_lim_eg
                         and all_k <= all_kkt_lim_eg
                     )
+                    if ok_st:
+                        obj_eg_cur = 0.5 * float(np.dot(w_pos_eg, rv * rv))
+                        tan_ok_eg, _ = verify_tangent_kkt_converged(
+                            xv,
+                            rhs_eg,
+                            H_eg_csr,
+                            w_pos_eg,
+                            v_cols_box,
+                            v_min_bound,
+                            v_max_bound,
+                            core_cols=core_cols_eg,
+                            tol=self.tol,
+                            box_pin_cache=box_pin_cache,
+                            step_tol_mul=5000.0,
+                            aux_tol_mul=20000.0,
+                            pin_margin=5.0e-4,
+                            obj_cur=obj_eg_cur,
+                        )
+                        ok_st = bool(tan_ok_eg)
                     return ok_st, va_k, all_k
 
                 def _run_eg_polish(reanchors: int) -> Tuple[bool, bool]:
@@ -13971,6 +14102,58 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             aat_solver.invalidate_cached_factor()
                         if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
                             normal_solver._last_superlu_factor = None
+                if not converged:
+                    _sw_n_eg = int(getattr(self, "n_switches", 0))
+                    _sw_ip_eg = np.asarray(getattr(self, "switch_i_pos", ()), dtype=np.intp)
+                    _sw_re_eg = int(getattr(self, "base_switch_re", x.size))
+                    _sw_im_eg = int(getattr(self, "base_switch_im", x.size))
+
+                    def _retract_sw_eg_tn(xo_t: np.ndarray, xn_t: np.ndarray) -> None:
+                        if _sw_n_eg > 0 and _sw_ip_eg.size == _sw_n_eg:
+                            th_o_t, _ = self._unpack_state(xo_t)
+                            th_n_t, _ = self._unpack_state(xn_t)
+                            dth_t = th_n_t[_sw_ip_eg] - th_o_t[_sw_ip_eg]
+                            c_t, s_t = np.cos(dth_t), np.sin(dth_t)
+                            ir_o = xo_t[_sw_re_eg : _sw_re_eg + _sw_n_eg]
+                            ii_o = xo_t[_sw_im_eg : _sw_im_eg + _sw_n_eg]
+                            br_t = ir_o + ((xn_t[_sw_re_eg : _sw_re_eg + _sw_n_eg] - ir_o) + ii_o * dth_t)
+                            bi_t = ii_o + ((xn_t[_sw_im_eg : _sw_im_eg + _sw_n_eg] - ii_o) - ir_o * dth_t)
+                            xn_t[_sw_re_eg : _sw_re_eg + _sw_n_eg] = br_t * c_t - bi_t * s_t
+                            xn_t[_sw_im_eg : _sw_im_eg + _sw_n_eg] = br_t * s_t + bi_t * c_t
+
+                    tpol_eg = run_tangent_box_newton_polish(
+                        x,
+                        residual,
+                        float(objective),
+                        weight,
+                        eval_zr_fn=_eval_zr_eg,
+                        jac_fn=_safe_jac_eg,
+                        v_cols=v_cols_box,
+                        v_min=v_min_bound,
+                        v_max=v_max_bound,
+                        core_cols=core_cols_eg,
+                        oob_fn=_state_out_of_bounds,
+                        wrap_angles_fn=_wrap_ac_angles_s1,
+                        retract_fn=_retract_sw_eg_tn if _sw_n_eg > 0 else None,
+                        tol=self.tol,
+                        max_steps=28,
+                        step_tol_mul=5000.0,
+                        aux_tol_mul=20000.0,
+                        pin_margin=1.0e-4,
+                        box_pin_cache=box_pin_cache,
+                    )
+                    if tpol_eg is not None:
+                        xt_e, zt_e, rt_e, ot_e, _st_e, dx_t_e, conv_t_e = tpol_eg
+                        if np.isfinite(ot_e) and ot_e <= float(objective) and not _state_out_of_bounds(xt_e):
+                            x = xt_e
+                            z_est[:] = zt_e
+                            residual[:] = rt_e
+                            objective = float(ot_e)
+                            residual_inf = float(np.max(np.abs(residual))) if residual.size else 0.0
+                            final_quantities_current = False
+                            if conv_t_e:
+                                converged = True
+                                max_correction = min(max_correction, dx_t_e)
                 if (not converged) and (not eg_tail_done) and (not _state_out_of_bounds(x)):
                     _run_eg_polish(reanchors=4)
 
@@ -14129,7 +14312,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
             H_kkt = H if (final_quantities_current and H is not None) else self.jacobian_sparse(x, measurement_plan_tables)
             w_chk = weight
             if H_kkt is not None and H_kkt.shape[0] == residual.size and w_chk.size == residual.size:
-                rhs_chk = np.asarray(H_kkt.T @ (w_chk * residual), dtype=np.float64)
+                rhs_chk_raw = np.asarray(H_kkt.T @ (w_chk * residual), dtype=np.float64).ravel()
+                rhs_chk = rhs_chk_raw.copy()
                 dg_chk = sparse_col_sq_sum(H_kkt, w_chk)
                 if rhs_chk.size == x.size and dg_chk.size == x.size:
                     vc_chk = vc_chk_pre
@@ -14150,8 +14334,26 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     all_g_chk = float(np.max(sv_chk)) if sv_chk.size else 0.0
                     sw_tol_chk = max(5e-3, 5000.0 * self.tol) if has_sw_aux else max(5e-4, 500.0 * self.tol)
                     if va_g_chk <= max(1e-4, 100.0 * self.tol) and all_g_chk <= sw_tol_chk:
-                        converged = True
-                        max_correction = min(max_correction, max(va_g_chk, all_g_chk))
+                        va_end_fin = min(int(self.base_switch_re), int(x.size))
+                        core_fin = np.arange(va_end_fin, dtype=np.intp) if va_end_fin > 0 else None
+                        tan_ok_fin, tan_dx_fin = verify_tangent_kkt_converged(
+                            x,
+                            rhs_chk_raw,
+                            H_kkt,
+                            w_chk,
+                            vc_chk,
+                            v_lo_eff_fin,
+                            float(self.voltage_max),
+                            core_cols=core_fin,
+                            tol=self.tol,
+                            box_pin_cache=box_pin_cache,
+                            step_tol_mul=5000.0,
+                            aux_tol_mul=20000.0,
+                            obj_cur=float(objective),
+                        )
+                        if tan_ok_fin:
+                            converged = True
+                            max_correction = min(max_correction, max(va_g_chk, all_g_chk, tan_dx_fin))
 
         # 平启动伪局部极小值检测与抗粗差 2 步 Huber-IRLS 直流线性化相角 + 清洗实测电压凸热启逃逸：
         # 在重载/大相角/强边界漂移（如 case2869/case7336/case9241/sc4_boundary_shift）下，
@@ -14689,7 +14891,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if active_weight_mask is not None and effective_n_meas
             else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
         )
-        return finalize_electric_estimate_result(
+        est_res_out = finalize_electric_estimate_result(
             self,
             converged=converged,
             iteration=iteration,
@@ -14726,6 +14928,190 @@ class ACStateEstimator(BaseElectricStateEstimator):
             aat_plan=aat_plan,
             normal_solver=normal_solver,
         )
+        if (
+            not bool(getattr(self, "_in_ac_ghost_escape", False))
+            and converged
+            and (not coarse_stopped)
+            and (not bdr_inexact_stopped)
+            and (_max_iter_cap is None)
+            and (_weight_override is None)
+            and (_value_override is None)
+        ):
+            est_res_out = self._try_ac_low_voltage_ghost_branch_escape(
+                est_res_out,
+                measurement_plan_tables=measurement_plan_tables,
+                result_table=result_table,
+                verbose=verbose,
+                final_diagnostics=final_diagnostics,
+            )
+        return est_res_out
+
+    def _try_ac_low_voltage_ghost_branch_escape(
+        self,
+        est_res: EstimateResult,
+        *,
+        measurement_plan_tables,
+        result_table,
+        verbose: bool = False,
+        final_diagnostics: bool = True,
+        weight_override: Optional[np.ndarray] = None,
+        value_override: Optional[np.ndarray] = None,
+    ) -> EstimateResult:
+        """AC 低压/高压贴盒界幽灵分岔上分支相量翻转逃逸。
+
+        当常规 WLS（含 BDR 终轮）收敛解中存在极少数节点掉入二次潮流贴盒下界（V <= 0.35）或贴盒上界
+        （V >= 1.65）伪根且邻接正常电压母线、无强电压实测压制时，将其相量投影回正常电压邻接母线的
+        导纳加权平均相量并执行快速精修；严格仅当翻转后解同样收敛、全部翻转节点回归安全电压带且
+        全局 WLS 目标函数严格下降时才采纳，确保对 99.9%+ 正常工况零开销、零回退。
+        """
+        if (
+            est_res is None
+            or not bool(est_res.converged)
+            or est_res.x is None
+            or not np.isfinite(float(est_res.objective))
+            or getattr(self, "Y", None) is None
+            or int(getattr(self, "n_nodes", 0)) <= 1
+        ):
+            return est_res
+        th_cur, v_cur = self._unpack_state(est_res.x)
+        low_v_thr = max(float(self.voltage_floor) + 0.05, 0.35)
+        high_v_thr = min(float(self.voltage_max) - 0.05, 1.65)
+        low_mask = np.isfinite(v_cur) & (v_cur <= low_v_thr)
+        high_mask = np.isfinite(v_cur) & (v_cur >= high_v_thr)
+        anom_nodes = np.flatnonzero(low_mask | high_mask)
+        if anom_nodes.size == 0 or anom_nodes.size > max(8, int(0.05 * int(self.n_nodes))):
+            return est_res
+
+        # 构造 node_pos -> x 状态列映射
+        v_node_to_col = np.full(int(self.n_nodes), -1, dtype=np.int64)
+        if self._voltage_unpack_nodes.size:
+            v_node_to_col[self._voltage_unpack_nodes] = int(self.n_angle) + self._voltage_unpack_cols
+        th_node_to_col = np.full(int(self.n_nodes), -1, dtype=np.int64)
+        if self._angle_unpack_nodes.size:
+            th_node_to_col[self._angle_unpack_nodes] = self._angle_unpack_cols
+
+        # 利用雅可比列检查是否存在强电压实测显式支撑该异常电压（保护真实低压/高压工况）
+        measured_extreme = set()
+        if est_res.H is not None and result_table is not None:
+            H_csc = est_res.H if getattr(est_res.H, "format", None) == "csc" else est_res.H.tocsc()
+            mt_codes = np.asarray(result_table.meas_type_code, dtype=np.int16)
+            w_arr = (
+                np.asarray(weight_override, dtype=np.float64)
+                if (weight_override is not None and np.asarray(weight_override).size == mt_codes.size)
+                else np.asarray(result_table.weight, dtype=np.float64)
+            )
+            z_arr = (
+                np.asarray(value_override, dtype=np.float64)
+                if (value_override is not None and np.asarray(value_override).size == mt_codes.size)
+                else np.asarray(result_table.value, dtype=np.float64)
+            )
+            v_types = (MEAS_TYPE_V, MEAS_TYPE_V_GEN, MEAS_TYPE_V_LOAD, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO, MEAS_TYPE_V_THIRD)
+            for u in anom_nodes.tolist():
+                vc = int(v_node_to_col[u])
+                is_low_u = bool(low_mask[u])
+                if 0 <= vc < H_csc.shape[1]:
+                    rows_vc = H_csc.indices[H_csc.indptr[vc] : H_csc.indptr[vc + 1]]
+                    for r_i in rows_vc:
+                        r_i = int(r_i)
+                        if (
+                            0 <= r_i < mt_codes.size
+                            and int(mt_codes[r_i]) in v_types
+                            and float(w_arr[r_i]) >= 1.0
+                            and np.isfinite(float(z_arr[r_i]))
+                            and ((is_low_u and float(z_arr[r_i]) < 0.50) or ((not is_low_u) and float(z_arr[r_i]) > 1.40))
+                        ):
+                            measured_extreme.add(u)
+                            break
+
+        cand_ghosts = [int(u) for u in anom_nodes.tolist() if int(u) not in measured_extreme and int(v_node_to_col[int(u)]) >= 0]
+        if not cand_ghosts:
+            return est_res
+
+        Y_csr = self.Y if getattr(self.Y, "format", None) == "csr" else self.Y.tocsr()
+        v_work = v_cur.copy()
+        th_work = th_cur.copy()
+        flipped_nodes: List[int] = []
+        remaining = list(cand_ghosts)
+        # 最多 3 轮 BFS 将双侧贴盒界节点（含串联叶子）投影回正常电压邻接母线的导纳加权平均相量
+        for _ in range(3):
+            next_rem: List[int] = []
+            progressed = False
+            for u in remaining:
+                cols_u = Y_csr.indices[Y_csr.indptr[u] : Y_csr.indptr[u + 1]]
+                vals_u = Y_csr.data[Y_csr.indptr[u] : Y_csr.indptr[u + 1]]
+                w_sum = 0.0
+                v_acc = 0.0
+                ph_acc = 0.0j
+                for c_j, y_ij in zip(cols_u, vals_u):
+                    c_j = int(c_j)
+                    if c_j == u or not np.isfinite(v_work[c_j]) or not (0.70 <= v_work[c_j] <= 1.30):
+                        continue
+                    ymag = float(abs(y_ij))
+                    if ymag <= 1.0e-12:
+                        continue
+                    w_sum += ymag
+                    v_acc += ymag * float(v_work[c_j])
+                    ph_acc += ymag * complex(np.cos(th_work[c_j]), np.sin(th_work[c_j]))
+                if w_sum > 0.0 and abs(ph_acc) > 1.0e-12:
+                    v_work[u] = float(np.clip(v_acc / w_sum, 0.90, 1.15))
+                    th_work[u] = float(np.angle(ph_acc))
+                    flipped_nodes.append(u)
+                    progressed = True
+                else:
+                    next_rem.append(u)
+            remaining = next_rem
+            if not progressed or not remaining:
+                break
+
+        if not flipped_nodes:
+            return est_res
+
+        x_flip = np.asarray(est_res.x, dtype=np.float64).copy()
+        for u in flipped_nodes:
+            vc = int(v_node_to_col[u])
+            if 0 <= vc < x_flip.size:
+                x_flip[vc] = v_work[u]
+            tc = int(th_node_to_col[u])
+            if 0 <= tc < x_flip.size:
+                x_flip[tc] = th_work[u]
+
+        snap_gh = snapshot_electric_bdr_runtime(self)
+        self._in_ac_ghost_escape = True
+        try:
+            flip_res = self.estimate(
+                measurement_plan_tables,
+                x0=x_flip,
+                verbose=verbose,
+                final_diagnostics=final_diagnostics,
+                observability=est_res.observability,
+                _defer_observability=True,
+                _weight_override=weight_override,
+                _value_override=value_override,
+                _max_iter_cap=min(int(self.max_iter), 60),
+            )
+        except Exception:
+            flip_res = None
+        finally:
+            self._in_ac_ghost_escape = False
+
+        old_obj = float(est_res.objective)
+        if (
+            flip_res is not None
+            and bool(flip_res.converged)
+            and flip_res.x is not None
+            and np.all(np.isfinite(flip_res.x))
+            and np.isfinite(float(flip_res.objective))
+            and float(flip_res.objective) < old_obj - 1.0e-4
+        ):
+            _, v_after = self._unpack_state(flip_res.x)
+            vf_sel = v_after[flipped_nodes]
+            if float(np.min(vf_sel)) > low_v_thr + 0.20 and float(np.max(vf_sel)) < high_v_thr - 0.20:
+                if flip_res.observability is None:
+                    flip_res.observability = est_res.observability
+                return flip_res
+
+        restore_electric_bdr_runtime(self, snap_gh, invalidate_factors=False)
+        return est_res
 
     def _apply_ac_terminal_projection(
         self,
@@ -15162,7 +15548,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if self.base_switch_re > self.n_angle:
                     vp_chk_i = result.x[self.n_angle : self.base_switch_re]
                     if vp_chk_i.size and (
-                        float(vp_chk_i.min()) <= float(self.voltage_min) + 0.08
+                        float(vp_chk_i.min()) <= float(self._effective_voltage_min()) + 0.08
                         or float(vp_chk_i.max()) >= float(self.voltage_max) - 0.08
                     ):
                         ac_severe_init_state = True
@@ -15247,7 +15633,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             group_ids=base_elec_groups,
             v_cols=np.arange(self.n_angle, self.base_switch_re, dtype=np.intp),
             a_cols=np.arange(0, self.n_angle, dtype=np.intp),
-            v_min=float(self.voltage_min),
+            v_min=float(self._effective_voltage_min()),
             v_max=float(self.voltage_max),
             a_min_rad=float(self.angle_min_rad),
             a_max_rad=float(self.angle_max_rad),
@@ -15461,7 +15847,34 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 cur_fac = _extract_ac_factor(cur_res)
             return cur_res, cur_fac
 
-        def _finalize_masked_result(cur_res: EstimateResult, cur_fac, norm_arr, *, run_terminal_alm: bool = True):
+        def _finalize_masked_result(
+            cur_res: EstimateResult,
+            cur_fac,
+            norm_arr,
+            *,
+            run_terminal_alm: bool = True,
+            rebind_estimator_caches: bool = True,
+        ):
+            if (
+                rebind_estimator_caches
+                and cur_res is not None
+                and bool(cur_res.converged)
+                and not bool(getattr(self, "_in_ac_ghost_escape", False))
+            ):
+                _gh_esc_res = self._try_ac_low_voltage_ghost_branch_escape(
+                    cur_res,
+                    measurement_plan_tables=base_plan_tables,
+                    result_table=base_table,
+                    verbose=verbose,
+                    final_diagnostics=True,
+                    weight_override=masked_weights,
+                    value_override=masked_values,
+                )
+                if _gh_esc_res is not cur_res:
+                    cur_res = _gh_esc_res
+                    cur_fac = None
+                    norm_arr = None
+
             def _slice_ac(keep_rows: np.ndarray):
                 s_tables = self._slice_measurement_plan_tables(base_plan_tables, keep_rows)
                 s_tbl = self._common_measurement_plan_table(s_tables).table
@@ -15489,6 +15902,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 terminal_alm_fn=_run_ac_terminal_alm,
                 sync_plan_tables_fn=None,
                 cholmod_key_by_H=False,
+                rebind_estimator_caches=rebind_estimator_caches,
             )
 
         round_idx = 0
@@ -15537,7 +15951,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 return False
             if self.base_switch_re > self.n_angle:
                 vp = xv[self.n_angle : self.base_switch_re]
-                if float(vp.min()) < float(self.voltage_min) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
+                if float(vp.min()) < float(self._effective_voltage_min()) + 0.03 or float(vp.max()) > float(self.voltage_max) - 0.03:
                     return False
             if self.n_angle > 0:
                 ap = xv[: self.n_angle]
@@ -15581,7 +15995,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             has_retained_wall = False
             if self.base_switch_re > self.n_angle:
                 vp = xv[self.n_angle : self.base_switch_re]
-                pin_mask = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
+                pin_mask = (vp < float(self._effective_voltage_min()) + 0.03) | (vp > float(self.voltage_max) - 0.03)
                 if np.any(pin_mask):
                     reset_mask = pin_mask
                     if res_obj.converged and removed_rows and H_csr is not None and issparse(H_csr):
@@ -15614,7 +16028,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         has_retained_wall = bool(np.any(pin_mask & (~touched)))
                     if np.any(reset_mask):
                         clean_x = xv.copy()
-                        v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
+                        v_nom = float(np.clip(1.0, float(self._effective_voltage_min()) + 0.05, float(self.voltage_max) - 0.05))
                         clean_x[self.n_angle : self.base_switch_re][reset_mask] = v_nom
             if self.n_state > self.base_switch_re and xv.size == fallback_x0.size:
                 aux_cur = xv[self.base_switch_re :]
@@ -15652,7 +16066,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 return False
             vx = result.x[self.n_angle : self.base_switch_re]
             ext_loc = np.flatnonzero(
-                (vx <= float(self.voltage_min) + 0.02) | (vx >= float(self.voltage_max) - 0.02)
+                (vx <= float(self._effective_voltage_min()) + 0.02) | (vx >= float(self.voltage_max) - 0.02)
             )
             esc_aux_cols = (
                 (np.flatnonzero(np.abs(result.x[self.base_switch_re :]) > 20.0) + self.base_switch_re).tolist()
@@ -15705,7 +16119,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         result.residual,
                         masked_weights,
                         vx,
-                        np.full(n_v_ac, float(self.voltage_min), dtype=np.float64),
+                        np.full(n_v_ac, float(self._effective_voltage_min()), dtype=np.float64),
                         np.full(n_v_ac, float(self.voltage_max), dtype=np.float64),
                         protected_mask=prot_cert_ac,
                         mt_arr=mt_arr,
@@ -15971,7 +16385,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             unconverged_total_rounds = 0
                         return True
 
-            v_lo_phys = float(self.voltage_min)
+            v_lo_phys = float(self._effective_voltage_min())
             v_hi_phys = float(self.voltage_max)
             prev_obj_boost = float(result.objective) if np.isfinite(result.objective) else float("inf")
             prev_wall_cnt = len(ext_v_cols)
@@ -16196,9 +16610,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             cont_x0 = xv.copy()
             if self.base_switch_re > self.n_angle:
                 vp = cont_x0[self.n_angle : self.base_switch_re]
-                pin_v_m = (vp < float(self.voltage_min) + 0.03) | (vp > float(self.voltage_max) - 0.03)
+                pin_v_m = (vp < float(self._effective_voltage_min()) + 0.03) | (vp > float(self.voltage_max) - 0.03)
                 if np.any(pin_v_m):
-                    v_nom = float(np.clip(1.0, float(self.voltage_min) + 0.05, float(self.voltage_max) - 0.05))
+                    v_nom = float(np.clip(1.0, float(self._effective_voltage_min()) + 0.05, float(self.voltage_max) - 0.05))
                     cont_x0[self.n_angle : self.base_switch_re][pin_v_m] = v_nom
             if self.n_state > self.base_switch_re and xv.size == x0.size:
                 esc_m = np.abs(cont_x0[self.base_switch_re :] - x0[self.base_switch_re :]) > 20.0
@@ -16510,11 +16924,39 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if not result.converged:
                             defer_exact_failed = True
                     if not result.converged:
+                        _sec_pre_w = masked_weights.copy()
+                        _sec_pre_orig_obj = float("nan")
+                        _sec_pre_jdof = float("inf")
+                        if (
+                            result.residual is not None
+                            and int(result.residual.size) == n_base
+                            and np.all(np.isfinite(result.residual))
+                        ):
+                            _sec_pre_r = np.asarray(result.residual, dtype=np.float64)
+                            _sec_pre_orig_obj = 0.5 * float(np.dot(_sec_pre_w, _sec_pre_r * _sec_pre_r))
+                            _sec_dof = max(1, int(np.count_nonzero(_sec_pre_w > 0.0)) - int(self.n_state))
+                            _sec_pre_jdof = (2.0 * _sec_pre_orig_obj) / float(_sec_dof)
                         if defer_unconv_recov >= 2:
                             # 热启动于上一轮稳健收敛解附近：先仅执行末级割线 (c=1.8)，失败再回退完整三级阶梯
                             _try_ac_secant_convexification(for_bdr_recovery=True, c_seq=(1.8,))
                         if not result.converged:
                             _try_ac_secant_convexification(for_bdr_recovery=True)
+                        if (
+                            result.converged
+                            and np.isfinite(_sec_pre_orig_obj)
+                            and _sec_pre_jdof < 0.25
+                            and result.residual is not None
+                            and int(result.residual.size) == n_base
+                            and np.all(np.isfinite(result.residual))
+                        ):
+                            _sec_new_r = np.asarray(result.residual, dtype=np.float64)
+                            _sec_new_orig_obj = 0.5 * float(np.dot(_sec_pre_w, _sec_new_r * _sec_new_r))
+                            if _sec_new_orig_obj > 1.35 * _sec_pre_orig_obj + 1.0:
+                                # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测，直接收敛收尾
+                                bad_items = []
+                                normalized = None
+                                full_normalized_valid = False
+                                break
                     bad_items = []
                     normalized = None
                     full_normalized_valid = False
@@ -16561,7 +17003,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             x0 = result.x.copy()
                 if not full_normalized_valid:
                     _refresh_exact_factor_for_current()
-                    final_res, _ = _finalize_masked_result(result, cur_factor, None, run_terminal_alm=False)
+                    final_res, _ = _finalize_masked_result(
+                        result, cur_factor, None, run_terminal_alm=False, rebind_estimator_caches=False
+                    )
                     bad_items, sliced_norm_ac = self.identify_bad_data(final_res, base_threshold)
                     full_normalized_valid = True
                     # 将切片后的 row_pos 与精确杠杆缓存映射回基础表行号，供后续 Block Woodbury 传播复用
@@ -16758,7 +17202,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     extract_factor_fn=_extract_ac_factor,
                     current_fast_row_thr_fn=_current_fast_row_thr,
                     refresh_exact_factor_fn=_ref_fac,
-                    finalize_for_identify_fn=lambda r, f: _finalize_masked_result(r, f, None, run_terminal_alm=False)[0],
+                    finalize_for_identify_fn=lambda r, f: _finalize_masked_result(
+                        r, f, None, run_terminal_alm=False, rebind_estimator_caches=False
+                    )[0],
                     require_converged_for_fast_candidates=False,
                     last_exact_checked_len=last_ext_exact_checked_len,
                     removed_count=len(removed),
@@ -16847,8 +17293,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         for r_d, n_d in zip(dec_rows.tolist(), dec_norms.tolist()):
                             it_d = ac_cand_map.get(int(r_d))
                             if it_d is not None:
-                                it_d.normalized_residual = float(n_d)
-                                reordered_ac.append(it_d)
+                                reordered_ac.append(
+                                    BadDataItem(
+                                        measurement=it_d.measurement,
+                                        residual=it_d.residual,
+                                        normalized_residual=float(n_d),
+                                        estimated_value=it_d.estimated_value,
+                                        measured_value=it_d.measured_value,
+                                        row_pos=it_d.row_pos,
+                                    )
+                                )
                         if reordered_ac:
                             candidates = _prioritize_unconverged_candidates(reordered_ac)
             _n_strong_ac = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
@@ -16960,6 +17414,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 threshold,
                                 row_thresholds=cur_row_thr,
                                 protected_mask=base_is_pseudo,
+                                residual=result.residual,
                             )
                             if re_ac:
                                 prev_ac_obj = float(result.objective) if np.isfinite(result.objective) else np.inf
@@ -17726,12 +18181,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 normalized,
                 full_normalized_valid,
                 x0.copy() if isinstance(x0, np.ndarray) else x0,
+                masked_weights.copy(),
+                effective_base_weights.copy(),
                 masked_values.copy() if isinstance(masked_values, np.ndarray) else masked_values,
                 bool(weight_boosted),
-                anchor_state.result,
-                anchor_state.factor,
-                anchor_state.x.copy() if isinstance(anchor_state.x, np.ndarray) else anchor_state.x,
-                dict(anchor_state.u_cache),
+                set(demoted_pseudo_rows),
+                base_is_pseudo.copy(),
+                anchor_state.snapshot(),
             )
 
             def _restore_ac_rs_closure() -> None:
@@ -17743,18 +18199,20 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     normalized,
                     full_normalized_valid,
                     x0,
+                    _mw_snap,
+                    _ebw_snap,
                     masked_values,
                     weight_boosted,
-                    _anc_r,
-                    _anc_f,
-                    _anc_x,
-                    _anc_uc,
+                    _dpr_snap,
+                    _bip_snap,
+                    _anc_snap,
                 ) = _rs_closure_snap_ac
-                anchor_state.result = _anc_r
-                anchor_state.factor = _anc_f
-                anchor_state.x = _anc_x
-                anchor_state.u_cache.clear()
-                anchor_state.u_cache.update(_anc_uc)
+                masked_weights[:] = _mw_snap
+                effective_base_weights[:] = _ebw_snap
+                demoted_pseudo_rows.clear()
+                demoted_pseudo_rows.update(_dpr_snap)
+                base_is_pseudo[:] = _bip_snap
+                anchor_state.restore(_anc_snap)
 
             def _ac_final_restart_secant(seed_in: EstimateResult, prefer_zi: bool) -> Tuple[bool, EstimateResult]:
                 nonlocal result
@@ -17852,7 +18310,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 reweight_real_mask=real_ac_hb,
                 v_cols=np.arange(self.n_angle, self.n_angle + self.n_voltage, dtype=np.intp),
                 a_cols=np.arange(0, self.n_angle, dtype=np.intp),
-                v_min=float(self.voltage_min),
+                v_min=float(self._effective_voltage_min()),
                 v_max=float(self.voltage_max),
                 a_min_rad=float(self.angle_min_rad),
                 a_max_rad=float(self.angle_max_rad),

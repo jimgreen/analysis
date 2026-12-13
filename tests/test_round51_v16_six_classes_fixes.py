@@ -269,8 +269,9 @@ class TestRound51V16SixClassesFixes(unittest.TestCase):
             se = HybridStateEstimator(str(bench_case / "model.e"), str(bench_case / "model.meas_2"), parameters=params)
             se.run(remove_bad_data=False)
             self.assertTrue(se.estimate_result.converged)
-            # 31 台换流器仅注入 3*31=93 条功率伪量测，不再错误多注 2*31=62 条 V_AC/V_DC 伪量测
-            self.assertEqual(int(se.converter_pseudo_measurement_count), 3 * len(se.dcac_converters))
+            # 第 53 轮升级：耦合母线已纳入换流器精确 KCL，满测点下换流器无需任何伪量测代管
+            self.assertEqual(int(se.converter_pseudo_measurement_count), 0)
+            self.assertEqual(int(se.estimate_result.observability.pseudo_filled_state_count), 0)
 
 
 if __name__ == "__main__":
