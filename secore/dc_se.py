@@ -2271,7 +2271,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             island_alive_mask=island_alive,
             node_degree=np.asarray(getattr(self, "_node_degree_by_pos", np.zeros(n_nodes, dtype=np.int64)), dtype=np.int64),
             node_ids=np.asarray(self._node_idx_by_pos, dtype=np.int64),
-            voltage_min=float(getattr(self, "voltage_min", self.voltage_floor)),
+            voltage_min=float(self._effective_voltage_min()),
             voltage_max=float(getattr(self, "voltage_max", 1.9)),
         )
 
@@ -7487,8 +7487,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 box_kkt_stagnation_streak += 1
                 if box_kkt_stagnation_streak >= 3:
-                    # 线搜索已将 x 推进到新点：在当前 x 处现算 H(x) 与 rhs(x)，杜绝拿新点 x 混配旧点 H(x_old)/rhs(x_old)
-                    H_bk_cur = self.jacobian(x, measurement_plan_tables)
+                    # 线搜索已将 x 推进到新点：在当前 x 处现算稀疏 H(x) 与 rhs(x)，杜绝稠密 OOM 与 is_sparse_matrix 失能
+                    H_bk_cur = self.jacobian_sparse(x, measurement_plan_tables)
                     w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
                     r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
                     rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
@@ -9188,7 +9188,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 _sec_new_r_dc = np.asarray(result.residual, dtype=np.float64)
                                 _sec_new_orig_obj_dc = 0.5 * float(np.dot(_sec_pre_w_dc, _sec_new_r_dc * _sec_new_r_dc))
                                 if _sec_new_orig_obj_dc > 1.35 * _sec_pre_orig_obj_dc + 1.0:
-                                    # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测
+                                    # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测，标记待终轮精确重解
+                                    setattr(result, "_secant_degraded_orig_wls", True)
                                     bad_items = []
                                     normalized = None
                                     full_normalized_valid = False
@@ -10140,7 +10141,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             bdr_final_restart_enabled()
             and result.converged
             and bool(getattr(result, "_robust_reweighted_converged", False))
-            and removed
+            and (removed or bool(getattr(result, "_secant_degraded_orig_wls", False)))
         ):
             # 终轮平启动重解（统一复用 se_bdr_engine.run_electric_bdr_final_restart，带目标劣化保护且允许终端 ALM）
             dt_rs_d = np.asarray(base_table.device_type_code, dtype=np.int16)

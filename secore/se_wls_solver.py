@@ -796,6 +796,8 @@ def finalize_electric_estimate_result(
         snap_fac = cached_factor if cached_factor is not None else lin_fac_cur
         snap_clean = bool(
             cached_factor is not None
+            and not getattr(cached_factor, "is_woodbury_solver", False)
+            and not getattr(cached_factor, "is_scaled", False)
             and factor_is_current_weights
             and float(last_factor_x_disp) <= 1.0e-12
             and not factor_deferred
@@ -851,17 +853,21 @@ def retract_complex_voltage_step(
         s0 = np.sin(th0)
         en = v0 * c0 + (dv * c0 - (v0 * dth) * s0)
         fn = v0 * s0 + (dv * s0 + (v0 * dth) * c0)
-        v_lo_safe = float(v_min) + 1.0e-4
-        v_hi_safe = float(v_max) - 1.0e-4
+        v_span_r = max(0.0, float(v_max) - float(v_min))
+        v_eps_r = min(1.0e-4, 0.25 * v_span_r)
+        v_lo_safe = float(v_min) + v_eps_r
+        v_hi_safe = float(v_max) - v_eps_r
         xn[pair_v] = np.clip(np.hypot(en, fn), v_lo_safe, v_hi_safe)
         th_new = np.arctan2(fn, en)
         if a_min is not None and a_max is not None:
-            th_new = np.clip(th_new, float(a_min) + 1.0e-6, float(a_max) - 1.0e-6)
+            a_eps_r = min(1.0e-6, 0.25 * max(0.0, float(a_max) - float(a_min)))
+            th_new = np.clip(th_new, float(a_min) + a_eps_r, float(a_max) - a_eps_r)
         xn[pair_th] = th_new
     if other_v is not None and other_v.size > 0:
         prev_ov = x_old[other_v]
-        ov_lo = np.maximum(float(v_min) + 1.0e-4, 0.5 * prev_ov)
-        ov_hi = np.maximum(ov_lo, np.minimum(float(v_max) - 1.0e-4, 1.5 * prev_ov))
+        v_eps_ov = min(1.0e-4, 0.25 * max(0.0, float(v_max) - float(v_min)))
+        ov_lo = np.maximum(float(v_min) + v_eps_ov, 0.5 * prev_ov)
+        ov_hi = np.maximum(ov_lo, np.minimum(float(v_max) - v_eps_ov, 1.5 * prev_ov))
         xn[other_v] = np.clip(xn[other_v], ov_lo, ov_hi)
     return xn
 
@@ -1518,14 +1524,15 @@ def run_frozen_h0_plbfgs_polish(
         n_st = int(x_in.size)
         if n_st == 0 or not np.isfinite(obj_in):
             return None
-        w_pos = np.maximum(np.asarray(weight, dtype=np.float64), 0.0)
+        w_raw = np.asarray(weight, dtype=np.float64).ravel()
+        w_pos = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
         sw = np.sqrt(w_pos)
         x_c = x_in.copy()
         z_c, r_c, o_c = eval_zr_fn(x_c)
         if not np.isfinite(o_c):
             return None
         H0 = jac_fn(x_c)
-        if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st:
+        if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st or int(H0.shape[0]) != w_pos.size:
             return None
         H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
         safe_r0 = np.where(w_pos > 0.0, r_c, 0.0)
@@ -1590,7 +1597,8 @@ def run_frozen_h0_plbfgs_polish(
                 if retract_fn is not None:
                     retract_fn(x_c, xn)
                 if v_cols.size > 0:
-                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + 1.0e-6, float(v_max) - 1.0e-6)
+                    _v_eps_p = min(1.0e-6, 0.25 * max(0.0, float(v_max) - float(v_min)))
+                    xn[v_cols] = np.clip(xn[v_cols], float(v_min) + _v_eps_p, float(v_max) - _v_eps_p)
                 if oob_fn(xn):
                     return False, float("nan")
                 zn, rn, on = eval_zr_fn(xn)

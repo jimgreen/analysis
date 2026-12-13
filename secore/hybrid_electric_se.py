@@ -5019,7 +5019,15 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         nodes = getattr(estimator, "nodes", None)
         if pos is None or component_by_pos is None or not components or nodes is None:
             return None
-        component = components[int(component_by_pos[int(pos)])]
+        cid_v = int(component_by_pos[int(pos)])
+        if isinstance(components, dict):
+            component = components.get(cid_v)
+        elif 0 <= cid_v < len(components):
+            component = components[cid_v]
+        else:
+            component = None
+        if not component:
+            return None
         for member_pos in component:
             member_idx = nodes[int(member_pos)].idx
             if member_idx in observed:
@@ -9048,23 +9056,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 box_kkt_stagnation_streak += 1
                 need_bk_streak = 3 if objective_change <= damped_obj_tol else 5
                 if box_kkt_stagnation_streak >= need_bk_streak:
-                    diag_g_bk = None
-                    if solved_via_aat and normal_operand is not None:
-                        diag_g_bk = (
-                            aat_solver.unregularized_diagonal()
-                            if (
-                                aat_solver is not None
-                                and not used_box_pin_step
-                                and not used_sw_curv
-                                and not used_frozen_step
-                            )
-                            else None
-                        )
-                        if diag_g_bk is None:
-                            diag_g_bk = sparse_row_sq_sum(normal_operand)
-                    elif gain is not None:
-                        diag_g_bk = np.asarray(gain.diagonal() if is_sparse_matrix(gain) else np.diag(gain), dtype=np.float64).ravel()
-                    if diag_g_bk is not None and diag_g_bk.size == rhs.size:
+                    # 在当前推进后的新状态 x 处现算稀疏 H(x) 与 rhs(x)，经独立切空间 KKT 核验（不污染共享 aat_solver 且覆盖辅助状态）
+                    H_bk_cur = self.jacobian_sparse(x, measurements)
+                    w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                    r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
+                    rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
+                    diag_g_bk = sparse_col_sq_sum(H_bk_cur, w_pos_bk)
+                    if diag_g_bk is not None and diag_g_bk.size == rhs_bk_cur.size and np.all(np.isfinite(rhs_bk_cur)):
                         core_cols_bk = (
                             np.concatenate([v_cols, a_cols])
                             if (v_cols.size and a_cols.size)
@@ -9072,41 +9070,30 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         )
                         v_lo_eff_bk = self._effective_voltage_min()
                         va_g_bk, _ = projected_box_kkt_residual(
-                            x, rhs, diag_g_bk, v_cols, v_lo_eff_bk, float(self.voltage_max), core_cols=core_cols_bk
+                            x, rhs_bk_cur, diag_g_bk, v_cols, v_lo_eff_bk, float(self.voltage_max), core_cols=core_cols_bk
                         )
-                        if va_g_bk <= max(1e-4, 100.0 * self.tol):
-                            hyb_tan_ok = True
-                            if step_damping > 1e-4:
-                                try:
-                                    pin_hyb = detect_active_box_pinned_cols(
-                                        x, rhs, v_cols, v_lo_eff_bk, float(self.voltage_max), margin=1e-4
-                                    )
-                                    dx_u_h = None
-                                    if pin_hyb.size > 0:
-                                        dx_p_h, ok_p_h = solve_box_pinned_normal_equations(
-                                            normal_operand, gain, rhs, pin_hyb, damping=0.0, solver_cache=box_pin_cache
-                                        )
-                                        if ok_p_h and dx_p_h is not None and dx_p_h.size == rhs.size:
-                                            dx_u_h = dx_p_h
-                                    elif solved_via_aat and normal_operand is not None and aat_solver is not None:
-                                        aat_factor_touched = True
-                                        dx_a_h, _ = aat_solver.solve(
-                                            normal_operand, rhs, return_factor_diag=False, damping=0.0, allow_slow_fallback=False
-                                        )
-                                        if dx_a_h is not None and dx_a_h.size == rhs.size:
-                                            dx_u_h = dx_a_h
-                                    elif gain is not None:
-                                        dx_g_h, _ = normal_solver.solve(gain, rhs, return_factor_diag=False)
-                                        if dx_g_h is not None and dx_g_h.size == rhs.size:
-                                            dx_u_h = dx_g_h
-                                    if dx_u_h is None or not np.all(np.isfinite(dx_u_h)):
-                                        hyb_tan_ok = False
-                                    else:
-                                        chk_idx_h = core_cols_bk if core_cols_bk is not None else np.arange(dx_u_h.size, dtype=np.intp)
-                                        va_u_h = float(np.max(np.abs(dx_u_h[chk_idx_h]))) if chk_idx_h.size else 0.0
-                                        hyb_tan_ok = bool(va_u_h <= max(5e-4, 500.0 * self.tol))
-                                except Exception:
-                                    hyb_tan_ok = False
+                        aux_ok_bk = True
+                        if core_cols_bk is not None and core_cols_bk.size < rhs_bk_cur.size:
+                            aux_mask_bk = np.ones(rhs_bk_cur.size, dtype=bool)
+                            aux_mask_bk[core_cols_bk] = False
+                            aux_g_bk = float(np.max(np.abs(rhs_bk_cur[aux_mask_bk]) / np.maximum(diag_g_bk[aux_mask_bk], 1.0)))
+                            aux_ok_bk = bool(aux_g_bk <= max(5e-3, 5000.0 * self.tol))
+                        if va_g_bk <= max(1e-4, 100.0 * self.tol) and aux_ok_bk:
+                            hyb_tan_ok, _ = verify_tangent_kkt_converged(
+                                x,
+                                rhs_bk_cur,
+                                H_bk_cur,
+                                w_pos_bk,
+                                v_cols,
+                                v_lo_eff_bk,
+                                float(self.voltage_max),
+                                core_cols=core_cols_bk,
+                                tol=self.tol,
+                                box_pin_cache=box_pin_cache,
+                                step_tol_mul=500.0,
+                                aux_tol_mul=5000.0,
+                                obj_cur=float(objective),
+                            )
                             if hyb_tan_ok:
                                 damped_kkt_stagnation_ok = True
             else:
@@ -10376,7 +10363,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             H_sub = est_res.H
         elif res_tbl is not None:
             try:
-                H_sub = self.jacobian(est_res.x, measurements)
+                H_sub = self.jacobian_sparse(est_res.x, measurements)
             except Exception:
                 H_sub = None
         built = ac_sub._build_ac_ghost_branch_escape_state(
@@ -12670,7 +12657,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     x0 = result.x.copy()
                     cur_factor = _extract_hyb_factor(result)
                 else:
-                    # 卸载后无法保持稳定收敛或目标改善：完整原子回滚尾行与锚点状态，杜绝半卸载脏态
+                    # 卸载后无法保持稳定收敛或目标改善：完整原子回滚尾行与状态，且因前置已销毁共享因子缓存，
+                    # 严禁将已失效僵尸因子句柄重新赋回 cur_factor / anchor_state.factor
                     restore_electric_bdr_runtime(self, snap_ul, invalidate_factors=True)
                     active_mask[n_orig_base:] = prev_act_tail
                     masked_weights[n_orig_base:] = prev_w_tail
@@ -12678,18 +12666,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     conv_reg_unloaded = False
                     need_slice_finalize = prev_need_slice or True
                     full_normalized_valid = prev_full_norm
-                    cur_factor = prev_cur_fac
+                    cur_factor = None
                     cur_leverage = prev_cur_lev
-                    anchor_state.u_cache.clear()
-                    (
-                        anchor_state.factor,
-                        anchor_state.factor_version,
-                        anchor_state.H,
-                        anchor_state.weights,
-                        anchor_state.x,
-                        anchor_state.leverage,
-                        anchor_state.removed_rows,
-                    ) = prev_anc_state
+                    anchor_state.reset(result, None, None, weights_arr=masked_weights)
 
         def _finalize_masked_result(
             cur_res: EstimateResult,
@@ -13721,7 +13700,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             _hsec_new_r = np.asarray(result.residual, dtype=np.float64)
                             _hsec_new_orig_obj = 0.5 * float(np.dot(_hsec_pre_w, _hsec_new_r * _hsec_new_r))
                             if _hsec_new_orig_obj > 1.35 * _hsec_pre_orig_obj + 1.0:
-                                # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测，直接收敛收尾
+                                # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测，标记待终轮精确重解
+                                setattr(result, "_secant_degraded_orig_wls", True)
                                 bad_items = []
                                 normalized = None
                                 full_normalized_valid = False
@@ -14893,7 +14873,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             and result.converged
             and bool(getattr(result, "_robust_reweighted_converged", False))
             and not bool(getattr(result, "_flat_restarted_secant", False))
-            and removed
+            and (removed or bool(getattr(result, "_secant_degraded_orig_wls", False)))
         ):
             # 终轮平启动重解（统一委托 se_bdr_engine，与 ac_se 对齐）：对全部 BDR 闭包状态建立事务快照，
             # 无论割线重解是否成功、是否被接受或抛出异常，未采纳时严格原子回滚闭包状态与锚点，杜绝半提交污染。

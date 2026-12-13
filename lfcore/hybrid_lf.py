@@ -1361,8 +1361,12 @@ class HybridPowerFlowCalc:
     ):
         domain = str(terminal.domain)
         device_type = str(terminal.device_type)
-        # 归一化双管显式回水热网别名，防止 HeatSource2/HeatLoad2 因后缀 '2' 被拒接
-        norm_device_type = {"HeatSource2": "HeatSource", "HeatLoad2": "HeatLoad"}.get(device_type, device_type)
+        # 归一化双管显式回水热网别名，防止 HeatSource2/HeatLoad2/HeatStorage2 因后缀 '2' 被拒接
+        norm_device_type = {
+            "HeatSource2": "HeatSource",
+            "HeatLoad2": "HeatLoad",
+            "HeatStorage2": "HeatStorage",
+        }.get(device_type, device_type)
         is_load = norm_device_type.endswith("Load")
         is_storage = norm_device_type.endswith("Storage")
         is_source = norm_device_type.endswith(("Source", "Generator", "Unit")) or is_storage
@@ -5245,6 +5249,8 @@ class HybridPowerFlowCalc:
                     e2s_coeff=coupling.e2s_coeff,
                     s2e_coeff=coupling.s2e_coeff,
                     g2h_coeff=coupling.g2h_coeff,
+                    e2w_coeff=coupling.e2w_coeff,
+                    w2e_coeff=coupling.w2e_coeff,
                     t1_value=t1_value,
                     t1_unit=t1_unit,
                     t2_value=t2_value,

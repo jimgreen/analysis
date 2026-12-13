@@ -1442,6 +1442,9 @@ class MKLPardisoFactor:
                     self._a[self._diag_idx] = self._base_diag + beta
                 else:
                     self._a[self._diag_idx] += (beta - self._last_damping)
+                if not np.all(np.isfinite(self._a[self._diag_idx])):
+                    self._factorized = False
+                    raise MKLPardisoFactorizationError("MKL PARDISO damping update overflowed to non-finite diagonal")
             self._factorized = False
             self._last_damping = beta
             self._has_nonuniform_damping = False
@@ -1488,6 +1491,9 @@ class MKLPardisoFactor:
                 if base_d is None or base_d.size != self._diag_idx.size:
                     raise RuntimeError("MKLPardisoFactor base diagonal is unavailable for diagonal damping update")
                 self._a[self._diag_idx] = base_d + d_vec
+                if not np.all(np.isfinite(self._a[self._diag_idx])):
+                    self._factorized = False
+                    raise MKLPardisoFactorizationError("MKL PARDISO diagonal damping update overflowed to non-finite diagonal")
             # 标记非均匀对角阻尼状态（严禁用 NaN 复写 _last_damping 污染回退分支），改写数值前先复位 _factorized
             self._factorized = False
             self._has_nonuniform_damping = True

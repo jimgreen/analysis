@@ -1688,10 +1688,14 @@ def _csr_row_index_for_data(matrix_csr) -> np.ndarray:
 def _row_weighted_sparse_matrix(matrix, weight: np.ndarray):
     """Return W*H with the same CSR structure, avoiding scipy's broadcast multiply path."""
     matrix_csr = matrix if getattr(matrix, "format", None) == "csr" else matrix.tocsr()
-    weight = np.asarray(weight, dtype=np.float64)
+    weight_raw = np.asarray(weight, dtype=np.float64)
+    weight_safe = np.where(np.isfinite(weight_raw) & (weight_raw > 0.0), weight_raw, 0.0)
     row_index = _csr_row_index_for_data(matrix_csr)
+    w_entries = weight_safe[row_index]
     weighted_data = np.empty(int(matrix_csr.nnz), dtype=np.float64)
-    np.multiply(matrix_csr.data, weight[row_index], out=weighted_data)
+    # 先屏蔽零权行数据再相乘，杜绝 0.0 * Inf = NaN 污染正规阵
+    safe_data = np.where(w_entries > 0.0, matrix_csr.data, 0.0)
+    np.multiply(safe_data, w_entries, out=weighted_data)
     return SP_CSR_MATRIX(
         (weighted_data, matrix_csr.indices, matrix_csr.indptr),
         shape=matrix_csr.shape,
@@ -2427,6 +2431,9 @@ class CholmodAAtNormalEquationPlan:
                 self._last_a_row_weight = None
                 self._a_uses_fixed_weights = False
                 self.rhs.fill(0.0)
+                # 全零权早退仍原地修改了 self.a_data，必须递增装配版本号，杜绝 PARDISO 与度量缓存键碰撞复用旧非零因子
+                self._assembly_version = _next_aat_assembly_version()
+                self.A._aat_assembly_version = self._assembly_version
                 return self.A, (self.rhs.copy() if copy_rhs else self.rhs)
             elif sqrt_scale != 1.0:
                 np.multiply(data, sqrt_scale, out=self.a_data)
@@ -4597,10 +4604,13 @@ def build_equilibrated_superlu_factor(gain_csc, ridge_rel: float = 1.0e-12):
     if _is_strictly_lower_csc(G):
         G = full_normal_equation_from_lower(G).tocsc()
     diag_g = np.asarray(G.diagonal(), dtype=np.float64)
-    pos_d = diag_g[np.isfinite(diag_g) & (diag_g > 0.0)]
-    floor_d = float(np.min(pos_d)) * 1.0e-12 if pos_d.size else 1.0
-    eff_floor_d = max(floor_d, 1.0e-300)
-    s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > eff_floor_d), diag_g, eff_floor_d))
+    pos_mask = np.isfinite(diag_g) & (diag_g > 0.0)
+    pos_d = diag_g[pos_mask]
+    # 零对角/非有限列采用中位正对角或 1.0 作为默认尺度并钳位 s_vec 上限 <= 1e75，杜绝极小正对角共存时零列缩放至 1e150 溢出 +Inf
+    med_d = float(np.median(pos_d)) if pos_d.size else 1.0
+    zero_d_ref = max(med_d, 1.0)
+    eff_d = np.where(pos_mask, np.maximum(diag_g, 1.0e-150), zero_d_ref)
+    s_vec = np.minimum(1.0 / np.sqrt(eff_d), 1.0e75)
     S = SP_DIAGS(s_vec, format="csc")
     G_eq = (S @ G @ S).tocsc()
     attempts = [
@@ -10503,13 +10513,16 @@ def observability_rank_details(
             try:
                 H_csc_pre = H.tocsc()
                 if H_csc_pre.nnz > 0:
+                    if not getattr(H_csc_pre, "has_canonical_format", True):
+                        H_csc_pre = H_csc_pre.copy()
+                        H_csc_pre.sum_duplicates()
                     H_csc_pre.eliminate_zeros()
                 if H_csc_pre.nnz > 0:
                     col_match_pre = SP_MAX_BIPARTITE_MATCHING(H_csc_pre, perm_type="row")
                     unmatched_cols_pre = np.flatnonzero(col_match_pre < 0)
             except Exception:
                 unmatched_cols_pre = np.empty(0, dtype=np.int64)
-        # 小规模稀疏系统若存在明确结构零覆盖或二分图未匹配列，直接一次性返回全部结构弱状态，免去多轮稠密 SVD
+        # 小规模稀疏系统若存在明确结构零覆盖或二分图未匹配列，仍允许进入稀疏路径并由后续块位移反迭代补检并存数值零空间
         if zero_cols_pre.size > 0 or unmatched_cols_pre.size > 0:
             use_sparse_structural = True
 
@@ -10530,6 +10543,9 @@ def observability_rank_details(
                         try:
                             H_csc = H.tocsc()
                             if H_csc.nnz > 0:
+                                if not getattr(H_csc, "has_canonical_format", True):
+                                    H_csc = H_csc.copy()
+                                    H_csc.sum_duplicates()
                                 H_csc.eliminate_zeros()
                             if H_csc.nnz > 0:
                                 col_match = SP_MAX_BIPARTITE_MATCHING(H_csc, perm_type="row")
@@ -10559,10 +10575,10 @@ def observability_rank_details(
             )
             weak_states = []
             num_null_dim = 0
-            # 当结构缺秩列不足 10 个且规模超出稠密 SVD 上限时，采用块位移反迭代（Block Inverse Iteration）
+            # 当结构缺秩列不足 10 个时（含小规模“结构盲点 + 数值零空间”并存场景），采用块位移反迭代（Block Inverse Iteration）
             # 在单位对角均衡相关阵 (G_eq + shift * I) 上同时提取多维数值右零空间（兼容稀疏/稠密与结构+数值并存缺秩），
             # 彻底避免对 Ruiz 均衡后全为 1.0 的对角元按浮点噪声排序，且防止小支撑零空间岛淹没大支撑岛。
-            if weak_arr.size < 10 and state_count > dense_svd_limit:
+            if weak_arr.size < 10:
                 _pd_ns_fac = None
                 try:
                     _g_ns = None
@@ -10786,6 +10802,11 @@ def unanchored_voltage_island_state_indices(
     H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
     if H_csr.nnz == 0:
         return []
+    if not getattr(H_csr, "has_canonical_format", True):
+        H_csr = H_csr.copy()
+        H_csr.sum_duplicates()
+    if H_csr.nnz == 0:
+        return []
     contiguous = bool(np.array_equal(v_cols, np.arange(n_v, dtype=np.int64)))
     nz_data = np.abs(H_csr.data) > 0.0
     if contiguous:
@@ -10976,6 +10997,7 @@ def unanchored_potential_island_state_indices(
         sub_id = np.full(n_pot, -1, dtype=np.int64)
         visited = np.zeros(n_pot, dtype=bool)
         next_sub = 0
+        anchored_sub_set: set = set()
         for start_node in pair_adj.keys():
             if visited[start_node]:
                 continue
@@ -11001,18 +11023,15 @@ def unanchored_potential_island_state_indices(
                         sub_id[nb_n] = cur_sub
                         node_scale[nb_n] = sc_exp
                         queue.append(nb_n)
-                    else:
+                    elif not loop_anchored:
                         sc_prev = float(node_scale[nb_n])
                         if (
                             not (math.isfinite(sc_exp) and math.isfinite(sc_prev))
                             or abs(sc_prev - sc_exp) > ratio_tol * max(abs(sc_prev), abs(sc_exp), 1.0e-300)
                         ):
                             loop_anchored = True
-                            break
-                if loop_anchored:
-                    break
             if loop_anchored:
-                anchored_comp[comp_id] = True
+                anchored_sub_set.add(cur_sub)
         # 未落入 pair_adj 的孤立节点各自成为独立超级节点（避免与其它子块共享未对齐的 1.0 尺度基准）
         if multi_rows.size > 0:
             for r_i in multi_rows.tolist():
@@ -11022,7 +11041,21 @@ def unanchored_potential_island_state_indices(
                     if sub_id[int(c_u)] < 0:
                         sub_id[int(c_u)] = next_sub
                         next_sub += 1
-            # 超级节点归约检验：将多端势能行归约到 pair_adj 子块超级节点空间，消除多子块各自独立 1.0 定标造成的跨块误判
+        # 对属于未锚定分量但未覆盖于 pair_adj / multi_rows 的其余活跃节点也分配独立超级节点，确保分量内所有节点均有 super_root
+        if next_sub > 0:
+            for cn_all in np.flatnonzero((sub_id < 0) & touched_comp[labels] & (~anchored_comp[labels])).tolist():
+                sub_id[int(cn_all)] = next_sub
+                next_sub += 1
+        anchored_sub = np.zeros(next_sub, dtype=bool)
+        if anchored_sub_set:
+            for sb_a in anchored_sub_set:
+                if 0 <= sb_a < next_sub:
+                    anchored_sub[sb_a] = True
+        super_scale = np.ones(next_sub, dtype=np.float64)
+        super_root = np.arange(next_sub, dtype=np.int64)
+        anchored_root = anchored_sub.copy()
+        if multi_rows.size > 0 and next_sub > 0:
+            # 超级节点归约检验：将多端势能行归约到 pair_adj 子块超级节点空间，锚定仅作用于对应超级节点/超级根
             super_adj: Dict[int, List[Tuple[int, float]]] = {}
             super_comp: Dict[int, int] = {}
             super_multi_rows: List[Tuple[int, List[Tuple[int, float]], float]] = []
@@ -11047,17 +11080,16 @@ def unanchored_potential_island_state_indices(
                     continue
                 nz_terms = [(sb, cv) for sb, cv in agg_c.items() if abs(cv) > float(tol) * agg_abs]
                 if len(nz_terms) == 1:
-                    anchored_comp[comp_id] = True
+                    anchored_sub[int(nz_terms[0][0])] = True
                 elif len(nz_terms) == 2:
                     (sb1, c1), (sb2, c2) = nz_terms
                     super_adj.setdefault(sb1, []).append((sb2, -c1 / c2))
                     super_adj.setdefault(sb2, []).append((sb1, -c2 / c1))
                 elif len(nz_terms) >= 3:
                     super_multi_rows.append((comp_id, nz_terms, agg_abs))
-            # 对二超级节点桥接边执行超级 BFS 环路增益校验与跨块尺码对齐
-            super_scale = np.ones(next_sub, dtype=np.float64)
-            super_root = np.arange(next_sub, dtype=np.int64)
+            # 对二超级节点桥接边执行超级 BFS 环路增益校验与跨块尺码对齐（严禁因单超级分量锚定而误标整连通分量）
             super_vis = np.zeros(next_sub, dtype=bool)
+            anchored_root = anchored_sub.copy()
             for s_start in super_adj.keys():
                 if super_vis[s_start]:
                     continue
@@ -11069,7 +11101,7 @@ def unanchored_potential_island_state_indices(
                 super_root[s_start] = s_start
                 s_q = [s_start]
                 sq_h = 0
-                s_loop = False
+                s_loop = bool(anchored_sub[s_start])
                 while sq_h < len(s_q):
                     cur_s = s_q[sq_h]
                     sq_h += 1
@@ -11080,19 +11112,24 @@ def unanchored_potential_island_state_indices(
                             super_vis[nb_s] = True
                             super_scale[nb_s] = sc_es
                             super_root[nb_s] = s_start
+                            if anchored_sub[nb_s]:
+                                s_loop = True
                             s_q.append(nb_s)
-                        else:
+                        elif not s_loop:
                             sc_ps = float(super_scale[nb_s])
                             if (
                                 not (math.isfinite(sc_es) and math.isfinite(sc_ps))
                                 or abs(sc_ps - sc_es) > ratio_tol * max(abs(sc_ps), abs(sc_es), 1.0e-300)
                             ):
                                 s_loop = True
-                                break
-                    if s_loop:
-                        break
-                if s_loop and cid_s >= 0:
-                    anchored_comp[cid_s] = True
+                if s_loop:
+                    anchored_root[s_start] = True
+                    for sb_q in s_q:
+                        anchored_sub[sb_q] = True
+            # 沿 super_root 汇总子块锚定态
+            for sb_i in range(next_sub):
+                if anchored_sub[sb_i]:
+                    anchored_root[int(super_root[sb_i])] = True
             comp_multi_rows: Dict[int, List[Dict[int, float]]] = {}
             for cid_m, nz_terms, _ in super_multi_rows:
                 if anchored_comp[cid_m]:
@@ -11108,29 +11145,32 @@ def unanchored_potential_island_state_indices(
                 if root_abs <= 0.0:
                     continue
                 nz_roots = {rt: val for rt, val in root_coeffs.items() if abs(val) > float(tol) * root_abs}
-                if len(nz_roots) == 1:
-                    anchored_comp[cid_m] = True
-                elif len(nz_roots) >= 2:
+                if nz_roots:
                     comp_multi_rows.setdefault(cid_m, []).append(nz_roots)
-            # 对仅由 nnz>=3 多端方程联立耦合的未锚定分量，在压缩超级根空间检验齐次方程组 A_root * alpha = 0 秩：
-            # 若列满秩（仅有零解），说明多端方程本身已完全锚定势场零空间，严禁误报为失锚孤岛。
+            # 在压缩超级根空间迭代剔除已锚定根（α_rt=0）并检验残余自由根齐次方程组 A_free * α_free = 0 秩
             for cid_m, row_dicts in comp_multi_rows.items():
                 if anchored_comp[cid_m]:
                     continue
-                comp_roots = sorted({rt for rd in row_dicts for rt in rd.keys()})
-                k_r = len(comp_roots)
-                m_r = len(row_dicts)
-                if k_r == 0 or m_r < k_r:
-                    continue
-                # 确认该分量全部活跃超级根均被纳入，避免未触及的游离超级根逃逸
-                comp_nodes_m = np.flatnonzero(labels == cid_m)
-                all_comp_roots = {int(super_root[int(sub_id[int(cn)])]) for cn in comp_nodes_m.tolist() if sub_id[int(cn)] >= 0}
-                if len(all_comp_roots) > k_r:
-                    continue
-                if k_r <= 256:
-                    r_map = {rt: idx for idx, rt in enumerate(comp_roots)}
+                changed = True
+                while changed:
+                    changed = False
+                    for rd in row_dicts:
+                        free_items = [(rt, val) for rt, val in rd.items() if not anchored_root[rt]]
+                        if len(free_items) == 1:
+                            anchored_root[int(free_items[0][0])] = True
+                            changed = True
+                free_rows = [
+                    {rt: val for rt, val in rd.items() if not anchored_root[rt]}
+                    for rd in row_dicts
+                ]
+                free_rows = [rd for rd in free_rows if rd]
+                free_roots = sorted({rt for rd in free_rows for rt in rd.keys()})
+                k_r = len(free_roots)
+                m_r = len(free_rows)
+                if k_r > 0 and m_r >= k_r and k_r <= 256:
+                    r_map = {rt: idx for idx, rt in enumerate(free_roots)}
                     A_rt = np.zeros((m_r, k_r), dtype=np.float64)
-                    for r_pos, rd in enumerate(row_dicts):
+                    for r_pos, rd in enumerate(free_rows):
                         row_nrm = max(math.sqrt(sum(v * v for v in rd.values())), 1.0e-300)
                         for rt, val in rd.items():
                             A_rt[r_pos, r_map[rt]] = val / row_nrm
@@ -11138,9 +11178,42 @@ def unanchored_potential_island_state_indices(
                         sv_rt = np.linalg.svd(A_rt, compute_uv=False)
                         if sv_rt.size == k_r and sv_rt[0] > 0.0:
                             if float(sv_rt[-1]) > max(float(tol), max(m_r, k_r) * np.finfo(float).eps) * float(sv_rt[0]):
-                                anchored_comp[cid_m] = True
+                                for rt_f in free_roots:
+                                    anchored_root[rt_f] = True
                     except Exception:
                         pass
+        # 仅当连通分量内全部超级根均已锚定时，才置 anchored_comp[cid] = True；否则按未锚定超级根逐一返回代表节点
+        if next_sub > 0:
+            unanchored_root_reps: List[int] = []
+            handled_comps: set = set()
+            for cid_chk in np.flatnonzero(touched_comp & (~anchored_comp)).tolist():
+                c_nodes = np.flatnonzero(labels == cid_chk)
+                c_subs = sub_id[c_nodes]
+                if not bool(np.any(c_subs >= 0)):
+                    continue
+                handled_comps.add(cid_chk)
+                c_roots = super_root[c_subs[c_subs >= 0]]
+                free_rt_seen: set = set()
+                for cn_i, sb_i in zip(c_nodes.tolist(), c_subs.tolist()):
+                    if sb_i < 0:
+                        continue
+                    rt_i = int(super_root[sb_i])
+                    if not anchored_root[rt_i] and rt_i not in free_rt_seen:
+                        free_rt_seen.add(rt_i)
+                        unanchored_root_reps.append(int(cn_i))
+                if not free_rt_seen:
+                    anchored_comp[cid_chk] = True
+            bad_comps_rem = [
+                cid_r
+                for cid_r in np.flatnonzero(touched_comp & (~anchored_comp)).tolist()
+                if cid_r not in handled_comps
+            ]
+            if bad_comps_rem:
+                order = np.argsort(labels, kind="mergesort")
+                sorted_labels = labels[order]
+                first_idx = np.searchsorted(sorted_labels, np.asarray(bad_comps_rem, dtype=np.int64))
+                unanchored_root_reps.extend(int(c) for c in order[first_idx].tolist())
+            return sorted(set(unanchored_root_reps))
 
     bad_comps = np.flatnonzero(touched_comp & (~anchored_comp))
     if bad_comps.size == 0:
@@ -11173,6 +11246,9 @@ def unanchored_angle_state_indices(
 
     if is_sparse_matrix(H):
         H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
+        if H_csr.nnz > 0 and not getattr(H_csr, "has_canonical_format", True):
+            H_csr = H_csr.copy()
+            H_csr.sum_duplicates()
         n = len(angle_cols)
         if np.array_equal(angle_cols_array, np.arange(n, dtype=np.int64)):
             mask = (H_csr.indices < n) & (np.abs(H_csr.data) > tol)
@@ -11668,10 +11744,12 @@ def _solve_normal_equations_no_cholmod(
     # 对称 Jacobi 对角均衡 + 递进相对微岭正则稀疏分解（严禁对大规模矩阵调用 .toarray() 导致数百 GiB MemoryError）
     try:
         diag_g = np.asarray(gain_csc.diagonal(), dtype=np.float64)
-        pos_d = diag_g[np.isfinite(diag_g) & (diag_g > 0.0)]
-        floor_d = float(np.min(pos_d)) * 1.0e-12 if pos_d.size else 1.0
-        eff_floor_d = max(floor_d, 1.0e-300)
-        s_vec = 1.0 / np.sqrt(np.where(np.isfinite(diag_g) & (diag_g > eff_floor_d), diag_g, eff_floor_d))
+        pos_mask = np.isfinite(diag_g) & (diag_g > 0.0)
+        pos_d = diag_g[pos_mask]
+        med_d = float(np.median(pos_d)) if pos_d.size else 1.0
+        zero_d_ref = max(med_d, 1.0)
+        eff_d = np.where(pos_mask, np.maximum(diag_g, 1.0e-150), zero_d_ref)
+        s_vec = np.minimum(1.0 / np.sqrt(eff_d), 1.0e75)
         S_csc = SP_DIAGS(s_vec, format="csc")
         G_eq = (S_csc @ gain_csc @ S_csc).tocsc()
         rhs_arr = np.asarray(rhs, dtype=np.float64)
@@ -11829,7 +11907,7 @@ def build_normal_equations(
         elif weights_are_uniform is True or uniform_weight is not None:
             if uniform_weight is None:
                 uniform_weight = float(weight[0])
-            if uniform_weight == 0.0:
+            if (not np.isfinite(uniform_weight)) or uniform_weight <= 0.0:
                 gain = SP_CSC_MATRIX((H.shape[1], H.shape[1]), dtype=np.float64)
                 rhs = np.zeros(H.shape[1], dtype=np.float64)
             else:
@@ -11839,16 +11917,20 @@ def build_normal_equations(
                     gain = uniform_weight * gain
                     rhs = uniform_weight * rhs
         elif weights_are_uniform is False:
+            w_safe = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+            sw_safe = np.sqrt(w_safe)
+            H_sw = _row_weighted_sparse_matrix(H, sw_safe)
+            gain = H_sw.T @ H_sw
             if weighted_residual is None:
-                safe_res = np.where(weight > 0.0, residual, 0.0)
-                weighted_residual = weight * safe_res
-            weighted_H = _row_weighted_sparse_matrix(H, weight)
-            gain = H.T @ weighted_H
-            rhs = H.T @ weighted_residual
+                safe_res = np.where(w_safe > 0.0, residual, 0.0)
+                rhs = H_sw.T @ (sw_safe * safe_res)
+            else:
+                rhs = H.T @ np.where(w_safe > 0.0, weighted_residual, 0.0)
         else:
-            first_weight = float(weight[0])
-            if np.all(weight == first_weight):
-                if first_weight == 0.0:
+            w_safe = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+            first_weight = float(w_safe[0])
+            if np.all(w_safe == first_weight):
+                if first_weight <= 0.0:
                     gain = SP_CSC_MATRIX((H.shape[1], H.shape[1]), dtype=np.float64)
                     rhs = np.zeros(H.shape[1], dtype=np.float64)
                 else:
@@ -11858,12 +11940,14 @@ def build_normal_equations(
                         gain = first_weight * gain
                         rhs = first_weight * rhs
             else:
+                sw_safe = np.sqrt(w_safe)
+                H_sw = _row_weighted_sparse_matrix(H, sw_safe)
+                gain = H_sw.T @ H_sw
                 if weighted_residual is None:
-                    safe_res = np.where(weight > 0.0, residual, 0.0)
-                    weighted_residual = weight * safe_res
-                weighted_H = _row_weighted_sparse_matrix(H, weight)
-                gain = H.T @ weighted_H
-                rhs = H.T @ weighted_residual
+                    safe_res = np.where(w_safe > 0.0, residual, 0.0)
+                    rhs = H_sw.T @ (sw_safe * safe_res)
+                else:
+                    rhs = H.T @ np.where(w_safe > 0.0, weighted_residual, 0.0)
         if is_sparse_matrix(gain):
             if triangular_mode == "lower":
                 gain = SP_TRIL(gain, format="csc")
@@ -13278,12 +13362,12 @@ def pad_curvature_columns_to_slots(V, slot_state: dict):
             grown = True
     else:
         if k > 0 and max_col_len > 8:
-            # 一旦退回通用变长字典表，同步把已有 slot_rows 补注册进 slot_of 以防混用
+            # 一旦退回通用变长字典表，同步把已有 slot_rows 补注册进 slot_of（统一 int64 字节宽防 int32/int64 键失配）
             slot_of = slot_state["slot_of"]
             if not slot_of and slot_rows:
                 occ_init: Dict[bytes, int] = {}
                 for s_i, r_arr in enumerate(slot_rows):
-                    sig_i = r_arr.tobytes()
+                    sig_i = np.asarray(r_arr, dtype=np.int64).tobytes()
                     o_i = occ_init.get(sig_i, 0)
                     occ_init[sig_i] = o_i + 1
                     slot_of[(sig_i, o_i)] = s_i
@@ -13293,7 +13377,7 @@ def pad_curvature_columns_to_slots(V, slot_state: dict):
         occ: Dict[bytes, int] = {}
         for j in range(k):
             rows_j = indices[indptr[j] : indptr[j + 1]]
-            sig = rows_j.tobytes()
+            sig = np.asarray(rows_j, dtype=np.int64).tobytes()
             o = occ.get(sig, 0)
             occ[sig] = o + 1
             key = (sig, o)
@@ -14128,8 +14212,14 @@ class NielsenTrustRegionController:
             return 0.0, float(rho)
 
         rho_eff = (rho if rho <= 1.0 else max(0.0, 2.0 - rho)) if np.isfinite(rho) else 0.0
-        is_backtrack = (alpha < 0.5) or (np.isfinite(rho) and rho <= 0.0) or ((not np.isfinite(rho)) and actual_drop <= 0.0)
-        is_poor_model = (alpha >= 0.8) and (rho_eff < 0.45)
+        is_backtrack = (
+            (not np.isfinite(alpha))
+            or (not np.isfinite(actual_drop))
+            or (alpha < 0.5)
+            or (np.isfinite(rho) and rho <= 0.0)
+            or ((not np.isfinite(rho)) and actual_drop <= 0.0)
+        )
+        is_poor_model = np.isfinite(alpha) and (alpha >= 0.8) and (rho_eff < 0.45)
 
         if is_backtrack or is_poor_model:
             self._good_streak = 0
@@ -14163,7 +14253,8 @@ class NielsenTrustRegionController:
                         bump = self.nu
                     bt_floor_u = 1e-3
                     if diag_reg is not None and diag_reg.size > 0:
-                        _d90_u = float(np.percentile(diag_reg, 90))
+                        _fin_du = diag_reg[np.isfinite(diag_reg) & (diag_reg > 0.0)]
+                        _d90_u = float(np.percentile(_fin_du, 90)) if _fin_du.size > 0 else 0.0
                         if np.isfinite(_d90_u) and _d90_u > 5e7:
                             bt_floor_u = min(1e-3, max(1e-6, 5e3 / _d90_u))
                     new_lam = min(d_max, max(eff_min, lam * bump, bt_floor_u))
@@ -14281,7 +14372,8 @@ def nielsen_lm_damping_update(
         # 采用 90 分位而非 max 避免被单个零注入/换流器极端权重节点误触发，对普通网络保持 100% 零扰动。
         eff_zero_cutoff = float(zero_cutoff)
         if diag_reg is not None and diag_reg.size > 0 and eff_zero_cutoff > 0.0:
-            d_reg_scale = float(np.percentile(diag_reg, 90))
+            _fin_dz = diag_reg[np.isfinite(diag_reg) & (diag_reg > 0.0)]
+            d_reg_scale = float(np.percentile(_fin_dz, 90)) if _fin_dz.size > 0 else 0.0
             if np.isfinite(d_reg_scale) and d_reg_scale > 5e7:
                 eff_zero_cutoff = min(eff_zero_cutoff, max(1e-7, 5e2 / d_reg_scale))
         if new_lam < eff_zero_cutoff and d_min <= 0.0 and (0.75 <= rho <= 1.25) and (not dx_growing or bool(damping_was_reduced and alpha >= 0.90)):
@@ -14290,13 +14382,20 @@ def nielsen_lm_damping_update(
             new_lam = min(d_max, max(d_min, new_lam))
         return float(new_lam), float(rho)
 
-    if alpha < 0.5 or (np.isfinite(rho) and rho <= 0.0) or ((not np.isfinite(rho)) and float(actual_drop) <= 0.0):
-        if lam > 0.0 and (0.15 <= alpha < 0.5) and float(actual_drop) > 0.0 and np.isfinite(rho) and float(rho) > 0.10:
+    if (
+        (not np.isfinite(alpha))
+        or (not np.isfinite(actual_drop))
+        or alpha < 0.5
+        or (np.isfinite(rho) and rho <= 0.0)
+        or ((not np.isfinite(rho)) and float(actual_drop) <= 0.0)
+    ):
+        if np.isfinite(alpha) and lam > 0.0 and (0.15 <= alpha < 0.5) and np.isfinite(actual_drop) and float(actual_drop) > 0.0 and np.isfinite(rho) and float(rho) > 0.10:
             new_lam = min(d_max, max(lam * 2.0, d_min))
             return float(new_lam), float(rho)
         bt_floor_n = 1e-3
         if diag_reg is not None and diag_reg.size > 0:
-            _d90_n = float(np.percentile(diag_reg, 90))
+            _fin_dn = diag_reg[np.isfinite(diag_reg) & (diag_reg > 0.0)]
+            _d90_n = float(np.percentile(_fin_dn, 90)) if _fin_dn.size > 0 else 0.0
             if np.isfinite(_d90_n) and _d90_n > 5e7:
                 bt_floor_n = min(1e-3, max(1e-6, 5e3 / _d90_n))
         new_lam = min(d_max, max(lam * 2.0, max(bt_floor_n, d_min)))
@@ -14474,7 +14573,13 @@ def compute_equilibrated_alm_weights(
         row_counts = np.diff(H_csr.indptr)
         row_ids = np.repeat(np.arange(m, dtype=np.intp), row_counts)
         row_sq = np.bincount(row_ids, weights=d_pu_sq, minlength=m)
-        col_stiff = np.bincount(h_idx, weights=d_pu_sq * w_real_vec[row_ids], minlength=n)
+        # 仅在有效正权实测行且有限导数上累加列刚度，先屏蔽再乘杜绝 0.0 * Inf = NaN 与 RuntimeWarning
+        w_row_e = w_real_vec[row_ids]
+        valid_stiff = (w_row_e > 0.0) & np.isfinite(d_pu_sq)
+        safe_d_sq = np.where(valid_stiff, d_pu_sq, 0.0)
+        stiff_w = safe_d_sq * np.where(valid_stiff, w_row_e, 0.0)
+        col_stiff = np.bincount(h_idx, weights=stiff_w, minlength=n)
+        col_stiff = np.where(np.isfinite(col_stiff) & (col_stiff > 0.0), col_stiff, 0.0)
     else:
         row_sq = np.zeros(m, dtype=np.float64)
         col_stiff = np.zeros(n, dtype=np.float64)
@@ -14494,7 +14599,9 @@ def compute_equilibrated_alm_weights(
         eq_valid = eq_idx[valid_eq_mask]
         h2_valid = h2_eq[valid_eq_mask]
         k_loc_arr = np.full(eq_valid.size, stiff_floor, dtype=np.float64)
-        H_eq = H_csr[eq_valid, :]
+        H_eq = H_csr[eq_valid, :].copy()
+        if H_eq.nnz > 0:
+            H_eq.eliminate_zeros()
         if H_eq.nnz > 0:
             eq_nnz_per_row = np.diff(H_eq.indptr)
             non_empty = eq_nnz_per_row > 0
@@ -14791,8 +14898,12 @@ def run_equilibrated_alm_manifold_projection(
                 if sub_aat_solver is not None and n_free >= 64:
                     A_s_csr = H_sub.T.tocsr(copy=True)
                     if A_s_csr.nnz > 0:
-                        A_s_csr.data *= sqrt_w_alm[A_s_csr.indices]
-                        A_s_csr.data *= np.repeat(c_sc_sub, np.diff(A_s_csr.indptr))
+                        _r_ids_s = np.repeat(np.arange(n_free, dtype=np.intp), np.diff(A_s_csr.indptr))
+                        _sw_s = sqrt_w_alm[A_s_csr.indices]
+                        # 先清零冻结非有限列与零权行底层数据，防止 Inf/NaN * 0.0 = NaN 击穿 sub_aat_solver
+                        A_s_csr.data = np.where(z_sub[_r_ids_s] | (_sw_s <= 0.0), 0.0, A_s_csr.data)
+                        A_s_csr.data *= _sw_s
+                        A_s_csr.data *= c_sc_sub[_r_ids_s]
                     A_s_csc = A_s_csr.tocsc()
                     zc_s = np.flatnonzero(z_sub)
                     if zc_s.size > 0:
@@ -14900,9 +15011,13 @@ def run_equilibrated_alm_manifold_projection(
         if aat_solver is not None:
             A_csr = H_work.T.tocsr(copy=True)
             if A_csr.nnz > 0:
-                A_csr.data *= sqrt_w_alm[A_csr.indices]
                 row_lens = np.diff(A_csr.indptr)
-                A_csr.data *= np.repeat(col_scale, row_lens)
+                _r_ids_a = np.repeat(np.arange(n_state, dtype=np.intp), row_lens)
+                _sw_a = sqrt_w_alm[A_csr.indices]
+                # 先清零冻结非有限列与零权行底层数据，防止 Inf/NaN * 0.0 = NaN 击穿 aat_solver
+                A_csr.data = np.where(zero_col[_r_ids_a] | (_sw_a <= 0.0), 0.0, A_csr.data)
+                A_csr.data *= _sw_a
+                A_csr.data *= col_scale[_r_ids_a]
             A_csc = A_csr.tocsc()
             z_cols = np.flatnonzero(zero_col)
             if z_cols.size > 0:
@@ -14941,10 +15056,15 @@ def run_equilibrated_alm_manifold_projection(
             if best_du is not None:
                 return _bound_alm_step(best_du, best_norm)
 
-        D_col = SP_CSC_MATRIX((col_scale, (np.arange(n_state), np.arange(n_state))), shape=(n_state, n_state))
-        H_jac = H_work @ D_col
-        G_jac, _ = build_normal_equations(H_jac, res_shifted, w_alm)
         z_cols = np.flatnonzero(zero_col)
+        H_work_ne = H_work
+        if z_cols.size > 0 and H_work_ne.nnz > 0:
+            H_work_ne = H_work.copy()
+            for c_z in z_cols.tolist():
+                H_work_ne.data[H_work_ne.indptr[c_z] : H_work_ne.indptr[c_z + 1]] = 0.0
+        D_col = SP_CSC_MATRIX((col_scale, (np.arange(n_state), np.arange(n_state))), shape=(n_state, n_state))
+        H_jac = H_work_ne @ D_col
+        G_jac, _ = build_normal_equations(H_jac, res_shifted, w_alm)
         if z_cols.size > 0:
             if SP_ISSPARSE(G_jac):
                 G_coo = G_jac.tocoo()

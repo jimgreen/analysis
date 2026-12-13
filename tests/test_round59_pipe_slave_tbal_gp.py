@@ -171,9 +171,9 @@ class TestRound59PipeSlaveSecantAndGP(unittest.TestCase):
         est.network.thermal = True
         est.network.steam = False
         est.active_measurements = ()
-        # 构造模拟编译计划：节点 1 存在激活的 TS_BALANCE 方程（管0连接0->1，管1连接1->2，均受节点1热平衡耦合）
+        # 使用生产环境真实编译计划键 tbal_plan["he_passive_idx"]（管0、管1均参与节点1热平衡混合）
         est._get_compiled_meas_plan = lambda active: {
-            "tbal_nodes": np.array([1], dtype=np.int64),
+            "tbal_plan": {"he_passive_idx": np.array([0, 1], dtype=np.int64)},
             "adv_passive_idx": np.array([], dtype=np.int64),
         }
         # 仅在 PIPE_LAW 行有非零元的模拟雅可比（模拟热网因果截断后 TS_BALANCE 对 q 偏导置0）

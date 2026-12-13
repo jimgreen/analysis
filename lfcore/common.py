@@ -224,10 +224,6 @@ class LazyResultDict(dict):
         eq = self.__eq__(other)
         return NotImplemented if eq is NotImplemented else (not eq)
 
-    def __reduce_ex__(self, protocol):
-        self._ensure()
-        return (dict, (dict(super().items()),))
-
     def __or__(self, other):
         if isinstance(other, LazyResultDict):
             other._ensure()

@@ -709,6 +709,8 @@ def _endpoint_device_type(domain: str, reference_field: str) -> str:
         return "HeatLoad2"
     if domain == "heat" and "source2" in token:
         return "HeatSource2"
+    if domain == "heat" and "storage2" in token:
+        return "HeatStorage2"
     if "load" in token:
         return f"{prefix}Load"
     if "storage" in token or "tank" in token:
@@ -744,9 +746,14 @@ def _device_row_by_idx(model, device_type: str, device_idx: int):
         "HeatSource2": ("HeatSource2", "HeatSource"),
         "HeatLoad": ("HeatLoad", "HeatLoad2"),
         "HeatLoad2": ("HeatLoad2", "HeatLoad"),
+        "HeatStorage": ("HeatStorage", "HeatStorage2"),
+        "HeatStorage2": ("HeatStorage2", "HeatStorage"),
         "HydroSource": ("HydroSource", "H2Source", "HydrogenSource", "HydroUnit"),
         "HydroLoad": ("HydroLoad", "H2Load", "HydrogenLoad"),
         "HydroStorage": ("HydroStorage", "H2Storage", "HydrogenStorage"),
+        "HydroCompressor": ("HydroCompressor", "H2Compressor", "HydrogenCompressor"),
+        "H2Compressor": ("H2Compressor", "HydroCompressor", "HydrogenCompressor"),
+        "HydrogenCompressor": ("HydrogenCompressor", "HydroCompressor", "H2Compressor"),
         "GasSource": ("GasSource", "GasUnit"),
         "SteamSource": ("SteamSource", "SteamUnit"),
         "WaterSource": ("WaterSource", "WaterUnit"),

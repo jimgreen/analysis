@@ -642,10 +642,11 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                 rows_kind = "ac"
             else:
                 rows_kind = "dc"
-            self.multi_energy = getattr(
-                self.network,
-                "multi_energy",
-                supplied_me_ctx if supplied_me_ctx is not None else MultiEnergyContext(),
+            net_me_ctx = getattr(self.network, "multi_energy", None)
+            self.multi_energy = (
+                net_me_ctx
+                if net_me_ctx is not None
+                else (supplied_me_ctx if supplied_me_ctx is not None else MultiEnergyContext())
             )
         else:
             efile_rows = _read_efile_rows(self.e_file)

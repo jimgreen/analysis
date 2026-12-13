@@ -367,7 +367,18 @@ class BaseElectricStateEstimator:
 
     @staticmethod
     def _weighted_objective(weight: np.ndarray, residual: np.ndarray) -> float:
-        return 0.5 * float(np.einsum("i,i,i->", weight, residual, residual, optimize=False))
+        val = 0.5 * float(np.einsum("i,i,i->", weight, residual, residual, optimize=False))
+        if np.isfinite(val):
+            return val
+        # 零权重掩码行含极大粗差 (|r|>1e154) 或非有限残差时，0.0 * inf = nan 会污染全局目标，回退至正有限权切片计算
+        w_arr = np.asarray(weight, dtype=np.float64)
+        r_arr = np.asarray(residual, dtype=np.float64)
+        act = np.isfinite(w_arr) & (w_arr > 0.0)
+        if not bool(np.any(act)):
+            return 0.0
+        w_act = w_arr[act]
+        r_act = r_arr[act]
+        return 0.5 * float(np.einsum("i,i,i->", w_act, r_act, r_act, optimize=False))
 
     def jacobian(self, x: np.ndarray, measurements: Optional[Sequence[Measurement]] = None) -> np.ndarray:
         sparse_h = self.jacobian_sparse(x, measurements)

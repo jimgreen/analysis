@@ -6330,7 +6330,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             island_alive_mask=np.asarray(getattr(self, "_ac_island_alive_mask", np.empty(0, dtype=bool)), dtype=bool),
             node_degree=np.asarray(getattr(self, "node_degree_array", np.empty(0, dtype=np.int32)), dtype=np.int64),
             node_ids=np.asarray(getattr(self, "_ac_node_ids", np.empty(0, dtype=np.int64)), dtype=np.int64),
-            voltage_min=float(getattr(self, "voltage_min", self.voltage_floor)),
+            voltage_min=float(self._effective_voltage_min()),
             voltage_max=float(getattr(self, "voltage_max", 1.9)),
         )
 
@@ -11574,7 +11574,33 @@ class ACStateEstimator(BaseElectricStateEstimator):
         frozen_polish_count = 0
         last_polish_iter = -100
 
-        def _try_ac_weak_pseudo_homotopy_continuation(cur_obj_ref: float, cur_iter_ref: int) -> Optional[EstimateResult]:
+        def _release_ac_local_pardiso() -> None:
+            nonlocal curv_aat_solver, gp_aat_solver
+            if box_pin_cache.get("solver") is not None:
+                try:
+                    box_pin_cache["solver"]._reset_pardiso()
+                except Exception:
+                    pass
+            box_pin_cache.clear()
+            if curv_aat_solver is not None:
+                try:
+                    curv_aat_solver._reset_pardiso()
+                except Exception:
+                    pass
+                curv_aat_solver = None
+            if gp_aat_solver is not None:
+                try:
+                    gp_aat_solver._reset_pardiso()
+                except Exception:
+                    pass
+                gp_aat_solver = None
+
+        def _try_ac_weak_pseudo_homotopy_continuation(
+            cur_obj_ref: float,
+            cur_iter_ref: int,
+            *,
+            require_converged: bool = False,
+        ) -> Optional[EstimateResult]:
             """按需极弱伪量测权重同伦续拓（Proximal Pseudo-Weight Continuation）。
 
             当严格平启动存在大比例极弱伪量测（status==PSEUDO 且 0<w<5e-3，如 pw=1e-4）并在高权零注入
@@ -11621,6 +11647,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             w_guide_ph[weak_p_mask & (~is_v_ph)] = np.maximum(w_guide_ph[weak_p_mask & (~is_v_ph)], 0.01)
 
             snap_ph = snapshot_electric_bdr_runtime(self)
+            _jb_ph = getattr(self, "_jacobian_builder", None)
+            _cached_csr_ph = getattr(_jb_ph, "_cached_csr_matrix", None) if _jb_ph is not None else None
+            _saved_csr_data_ph = _cached_csr_ph.data.copy() if (_cached_csr_ph is not None and _cached_csr_ph.nnz > 0) else None
             accepted_ph = False
             self._in_ac_pseudo_homotopy = True
             try:
@@ -11653,6 +11682,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 )
                 if res_mid is not None and res_mid.x is not None and np.all(np.isfinite(res_mid.x)):
                     x_warm = res_mid.x
+                # 传 _weight_override=None 保持真实原生权重口径，允许内部正常执行幽灵分岔逃逸检测
                 res_s2 = self.estimate(
                     measurement_plan_tables,
                     x0=x_warm,
@@ -11660,16 +11690,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     final_diagnostics=final_diagnostics,
                     observability=observability,
                     _defer_observability=True,
-                    _weight_override=weight,
+                    _weight_override=None,
                 )
                 if (
                     res_s2 is not None
                     and res_s2.x is not None
                     and np.all(np.isfinite(res_s2.x))
                     and np.isfinite(float(res_s2.objective))
+                    and (not _state_out_of_bounds(res_s2.x))
                     and (
                         bool(res_s2.converged)
-                        or float(res_s2.objective) < 0.85 * float(cur_obj_ref)
+                        or ((not require_converged) and float(res_s2.objective) < 0.85 * float(cur_obj_ref))
                     )
                 ):
                     if res_s2.observability is None:
@@ -11683,7 +11714,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
             finally:
                 self._in_ac_pseudo_homotopy = False
                 if not accepted_ph:
-                    restore_electric_bdr_runtime(self, snap_ph, invalidate_factors=False)
+                    if (
+                        _cached_csr_ph is not None
+                        and _saved_csr_data_ph is not None
+                        and _cached_csr_ph.data.shape == _saved_csr_data_ph.shape
+                    ):
+                        _cached_csr_ph.data[:] = _saved_csr_data_ph
+                    restore_electric_bdr_runtime(self, snap_ph, invalidate_factors=True)
 
         def _try_ac_zi_homotopy_restart(cur_full_obj: float):
             """按需两阶段零注入权重同伦续拓逃逸（w_zi: 20 -> 1e3 -> full）：
@@ -12797,6 +12834,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         tr_ctrl.reset()
                         aa_accel.reset()
                         ac_plbfgs.reset()
+                        if box_pin_cache.get("solver") is not None:
+                            try:
+                                box_pin_cache["solver"]._reset_pardiso()
+                            except Exception:
+                                pass
                         box_pin_cache.clear()
                         backtrack_streak = 0
                         micro_step_streak = 0
@@ -13376,60 +13418,38 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 box_kkt_stagnation_streak += 1
                 need_bk_streak = 3 if objective_change <= damped_obj_tol else 5
                 if box_kkt_stagnation_streak >= need_bk_streak:
-                    diag_g_bk = None
-                    if normal_operand is not None:
-                        diag_g_bk = (
-                            aat_solver.unregularized_diagonal()
-                            if (
-                                aat_solver is not None
-                                and not used_box_pin_step
-                                and not used_sw_curv
-                                and not used_frozen_step
-                            )
-                            else None
-                        )
-                        if diag_g_bk is None:
-                            diag_g_bk = sparse_row_sq_sum(normal_operand)
-                    elif gain is not None:
-                        diag_g_bk = np.asarray(gain.diagonal() if issparse(gain) else np.diag(gain), dtype=np.float64).ravel()
-                    if diag_g_bk is not None and diag_g_bk.size == rhs.size:
+                    # 在当前推进后的新状态 x 处现算稀疏 H(x) 与 rhs(x)，并通过独立切空间 KKT 核验（不污染外层共享 aat_solver 且兼顾辅助状态）
+                    H_bk_cur = self.jacobian_sparse(x, measurement_plan_tables)
+                    w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                    r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
+                    rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
+                    diag_g_bk = sparse_col_sq_sum(H_bk_cur, w_pos_bk)
+                    if diag_g_bk is not None and diag_g_bk.size == rhs_bk_cur.size and np.all(np.isfinite(rhs_bk_cur)):
                         core_cols_bk = np.arange(va_end_bk, dtype=np.intp) if va_end_bk > 0 else None
                         v_lo_eff_bk = self._effective_voltage_min()
                         va_g_bk, _ = projected_box_kkt_residual(
-                            x, rhs, diag_g_bk, v_cols_box, v_lo_eff_bk, float(self.voltage_max), core_cols=core_cols_bk
+                            x, rhs_bk_cur, diag_g_bk, v_cols_box, v_lo_eff_bk, float(self.voltage_max), core_cols=core_cols_bk
                         )
-                        if va_g_bk <= max(1e-4, 100.0 * self.tol) and cm_balanced_ok:
-                            ac_tan_ok = True
-                            if step_damping > 1e-4:
-                                try:
-                                    pin_ac = detect_active_box_pinned_cols(
-                                        x, rhs, v_cols_box, v_lo_eff_bk, float(self.voltage_max), margin=1e-4
-                                    )
-                                    dx_u_ac = None
-                                    if pin_ac.size > 0:
-                                        dx_p_ac, ok_p_ac = solve_box_pinned_normal_equations(
-                                            normal_operand, gain, rhs, pin_ac, damping=0.0, solver_cache=box_pin_cache
-                                        )
-                                        if ok_p_ac and dx_p_ac is not None and dx_p_ac.size == rhs.size:
-                                            dx_u_ac = dx_p_ac
-                                    elif normal_operand is not None and aat_solver is not None:
-                                        aat_factor_touched = True
-                                        dx_a_ac, _ = aat_solver.solve(
-                                            normal_operand, rhs, return_factor_diag=False, damping=0.0, allow_slow_fallback=False
-                                        )
-                                        if dx_a_ac is not None and dx_a_ac.size == rhs.size:
-                                            dx_u_ac = dx_a_ac
-                                    elif gain is not None:
-                                        dx_g_ac, _ = normal_solver.solve(gain, rhs, return_factor_diag=False)
-                                        if dx_g_ac is not None and dx_g_ac.size == rhs.size:
-                                            dx_u_ac = dx_g_ac
-                                    if dx_u_ac is None or not np.all(np.isfinite(dx_u_ac)):
-                                        ac_tan_ok = False
-                                    else:
-                                        va_u_ac = float(np.max(np.abs(dx_u_ac[:va_end_bk]))) if va_end_bk > 0 else float(np.max(np.abs(dx_u_ac)))
-                                        ac_tan_ok = bool(va_u_ac <= max(5e-4, 500.0 * self.tol))
-                                except Exception:
-                                    ac_tan_ok = False
+                        aux_ok_bk = True
+                        if rhs_bk_cur.size > va_end_bk:
+                            aux_g_bk = float(np.max(np.abs(rhs_bk_cur[va_end_bk:]) / np.maximum(diag_g_bk[va_end_bk:], 1.0)))
+                            aux_ok_bk = bool(aux_g_bk <= max(5e-3, 5000.0 * self.tol))
+                        if va_g_bk <= max(1e-4, 100.0 * self.tol) and aux_ok_bk and cm_balanced_ok:
+                            ac_tan_ok, _ = verify_tangent_kkt_converged(
+                                x,
+                                rhs_bk_cur,
+                                H_bk_cur,
+                                w_pos_bk,
+                                v_cols_box,
+                                v_lo_eff_bk,
+                                float(self.voltage_max),
+                                core_cols=core_cols_bk,
+                                tol=self.tol,
+                                box_pin_cache=box_pin_cache,
+                                step_tol_mul=500.0,
+                                aux_tol_mul=5000.0,
+                                obj_cur=float(objective),
+                            )
                             if ac_tan_ok:
                                 damped_kkt_stagnation_ok = True
             else:
@@ -13560,6 +13580,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     tr_ctrl.reset()
                     aa_accel.reset()
                     ac_plbfgs.reset()
+                    if box_pin_cache.get("solver") is not None:
+                        try:
+                            box_pin_cache["solver"]._reset_pardiso()
+                        except Exception:
+                            pass
                     box_pin_cache.clear()
                     backtrack_streak = 0
                     micro_step_streak = 0
@@ -13588,6 +13613,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ph_early = _try_ac_weak_pseudo_homotopy_continuation(float(objective), iteration)
                 if ph_early is not None:
                     if bool(ph_early.converged):
+                        _release_ac_local_pardiso()
                         return ph_early
                     if (
                         ph_early.x is not None
@@ -13613,6 +13639,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         aa_accel.reset()
                         ac_plbfgs.reset()
                         continue
+                else:
+                    # 未采纳同伦续拓后，显式失效局部因子状态避免与递归内部缓存残留错配
+                    factor_is_current_weights = False
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
             # 后期强弯曲阻尼乒乓慢降区：触发冻结稳定预条件器 H_0 的零分解 P-LBFGS 尾部抛光（带冷却间隔，最多 4 次）
             if (
                 frozen_polish_count < 4
@@ -14330,9 +14363,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _run_eg_polish(reanchors=4)
 
         if (not converged) and (not weak_pseudo_homotopy_done) and _max_iter_cap is None:
-            ph_tail = _try_ac_weak_pseudo_homotopy_continuation(float(objective), iteration)
+            ph_tail = _try_ac_weak_pseudo_homotopy_continuation(float(objective), iteration, require_converged=True)
             if ph_tail is not None and bool(ph_tail.converged):
+                _release_ac_local_pardiso()
                 return ph_tail
+            # 尾部同伦续拓未采纳时，强制使外层因子与缓存标志失效，杜绝下游复用脏雅可比/脏因子
+            final_quantities_current = False
+            factor_is_current_weights = False
+            last_factor_x_disp = float("inf")
+            if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                aat_solver.invalidate_cached_factor()
+            normal_solver._last_superlu_factor = None
 
         if not converged and flat_restart_enabled and _max_iter_cap is None:
             if box_pin_cache.get("solver") is not None:
@@ -14487,9 +14528,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and not _state_out_of_bounds(x)
         ):
             H_kkt = H if (final_quantities_current and H is not None) else self.jacobian_sparse(x, measurement_plan_tables)
-            w_chk = weight
+            w_chk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
             if H_kkt is not None and H_kkt.shape[0] == residual.size and w_chk.size == residual.size:
-                rhs_chk_raw = np.asarray(H_kkt.T @ (w_chk * residual), dtype=np.float64).ravel()
+                r_chk_safe = np.where(w_chk > 0.0, residual, 0.0)
+                rhs_chk_raw = np.asarray(H_kkt.T @ (w_chk * r_chk_safe), dtype=np.float64).ravel()
                 rhs_chk = rhs_chk_raw.copy()
                 dg_chk = sparse_col_sq_sum(H_kkt, w_chk)
                 if rhs_chk.size == x.size and dg_chk.size == x.size:
@@ -14815,18 +14857,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         if ac_alm_ready:
             _try_run_ac_terminal_alm(refresh_jacobian=False)
-        if box_pin_cache.get("solver") is not None:
-            try:
-                box_pin_cache["solver"]._reset_pardiso()
-            except Exception:
-                pass
-            box_pin_cache.clear()
-        if curv_aat_solver is not None:
-            try:
-                curv_aat_solver._reset_pardiso()
-            except Exception:
-                pass
-            curv_aat_solver = None
+        _release_ac_local_pardiso()
         # 平启动低电压-大相角分岔局部极小检测与重锚逃逸（置于终末因子刷新之前，避免先分解后逃逸浪费或失败回滚丢失终末因子）：
         if (
             self.flat_start
@@ -15172,7 +15203,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         H_eff = H_mat
         if H_eff is None and measurement_plan_tables is not None and result_table is not None:
             try:
-                H_eff = self.jacobian(x_sub, measurement_plan_tables)
+                H_eff = self.jacobian_sparse(x_sub, measurement_plan_tables)
             except Exception:
                 H_eff = None
         measured_extreme = set()
@@ -15218,7 +15249,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
         def _comp_members(u_i: int) -> List[int]:
             if comp_by_pos_arr is not None:
                 cid = int(comp_by_pos_arr[u_i])
-                mems = comp_dict.get(cid)
+                if isinstance(comp_dict, dict):
+                    mems = comp_dict.get(cid)
+                elif 0 <= cid < len(comp_dict):
+                    mems = comp_dict[cid]
+                else:
+                    mems = None
                 if mems is not None and len(mems) > 1:
                     return [int(m) for m in mems]
             return [int(u_i)]
@@ -17235,7 +17271,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             _sec_new_r = np.asarray(result.residual, dtype=np.float64)
                             _sec_new_orig_obj = 0.5 * float(np.dot(_sec_pre_w, _sec_new_r * _sec_new_r))
                             if _sec_new_orig_obj > 1.35 * _sec_pre_orig_obj + 1.0:
-                                # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测，直接收敛收尾
+                                # 低残差密度健康态被改权割线拉崩原始 WLS 目标：禁止拿割线假峰驱动 BDR 误删好量测，标记待终轮精确重解
+                                setattr(result, "_secant_degraded_orig_wls", True)
                                 bad_items = []
                                 normalized = None
                                 full_normalized_valid = False
@@ -18452,7 +18489,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and result.converged
             and bool(getattr(result, "_robust_reweighted_converged", False))
             and not bool(getattr(result, "_flat_restarted_secant", False))
-            and removed
+            and (removed or bool(getattr(result, "_secant_degraded_orig_wls", False)))
             and not _cap_hit_heavy_outliers
         ):
             # 终轮平启动重解（统一委托 se_bdr_engine）：对全部 BDR 闭包状态建立事务快照，

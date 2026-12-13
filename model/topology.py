@@ -3813,11 +3813,17 @@ def prepare_dc_topology(network) -> None:
     for island in network.islands:
         island.is_alive = len(island.slack_nodes) >= 1
 
+    defer_op_filter_dc = bool(getattr(network, "_defer_operational_island_filter", False))
     ext_dc_ref_island_ids = set()
-    for node_id in (
-        *getattr(network, "_hybrid_voltage_reference_node_ids", ()),
-        *getattr(network, "_external_voltage_reference_node_ids", ()),
-    ):
+    ref_node_iter_dc = (
+        tuple(getattr(network, "_external_voltage_reference_node_ids", ()))
+        if defer_op_filter_dc
+        else (
+            *getattr(network, "_hybrid_voltage_reference_node_ids", ()),
+            *getattr(network, "_external_voltage_reference_node_ids", ()),
+        )
+    )
+    for node_id in ref_node_iter_dc:
         node = node_dict.get(int(node_id))
         if node is not None and node.run_stat == 1 and node.isl_obj is not None:
             node.isl_obj.is_alive = True
