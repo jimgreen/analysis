@@ -281,13 +281,17 @@ def sparse_col_sq_sum(
             M.sum_duplicates()
         fmt = getattr(M, "format", None)
         rw = np.asarray(row_weights, dtype=np.float64).ravel() if row_weights is not None else None
+        rw_safe = np.where(np.isfinite(rw) & (rw > 0.0), rw, 0.0) if rw is not None else None
         if fmt == "csc":
             indptr = M.indptr
             nnz_used = int(indptr[-1])
             vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
-            vals = vals * vals
-            if rw is not None:
-                vals = vals * rw[M.indices[:nnz_used]]
+            if rw_safe is not None:
+                w_e = rw_safe[M.indices[:nnz_used]]
+                safe_v = np.where(w_e > 0.0, vals, 0.0)
+                vals = (safe_v * safe_v) * w_e
+            else:
+                vals = vals * vals
             non_empty = np.diff(indptr) > 0
             out = np.zeros(n_cols, dtype=np.float64)
             if np.any(non_empty):
@@ -296,27 +300,36 @@ def sparse_col_sq_sum(
         if fmt == "csr":
             nnz_used = int(M.indptr[-1])
             vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
-            vals = vals * vals
             idx_used = M.indices[:nnz_used]
-            if rw is not None:
-                tmp = SP_CSR_MATRIX((vals, idx_used, M.indptr), shape=M.shape, copy=False)
-                return np.asarray(tmp.T @ rw, dtype=np.float64).ravel()
+            if rw_safe is not None:
+                row_ids = np.repeat(np.arange(n_rows, dtype=np.intp), np.diff(M.indptr))
+                w_e = rw_safe[row_ids]
+                safe_v = np.where(w_e > 0.0, vals, 0.0)
+                vals = (safe_v * safe_v) * w_e
+                return np.asarray(np.bincount(idx_used, weights=vals, minlength=n_cols), dtype=np.float64)
+            vals = vals * vals
             return np.asarray(np.bincount(idx_used, weights=vals, minlength=n_cols), dtype=np.float64)
         coo = M.tocoo()
         vals = np.asarray(coo.data, dtype=np.float64)
-        vals = vals * vals
-        if rw is not None:
-            vals = vals * rw[coo.row]
+        if rw_safe is not None:
+            w_e = rw_safe[coo.row]
+            safe_v = np.where(w_e > 0.0, vals, 0.0)
+            vals = (safe_v * safe_v) * w_e
+        else:
+            vals = vals * vals
         return np.asarray(np.bincount(coo.col, weights=vals, minlength=n_cols), dtype=np.float64)
     arr = np.asarray(M, dtype=np.float64)
     if arr.ndim != 2:
         arr = np.atleast_2d(arr)
     if arr.shape[1] <= 0:
         return np.empty(0, dtype=np.float64)
-    sq = arr * arr
     if row_weights is None:
+        sq = arr * arr
         return np.asarray(sq.sum(axis=0), dtype=np.float64).ravel()
-    return np.asarray(sq.T @ np.asarray(row_weights, dtype=np.float64).ravel(), dtype=np.float64).ravel()
+    rw = np.asarray(row_weights, dtype=np.float64).ravel()
+    rw_safe = np.where(np.isfinite(rw) & (rw > 0.0), rw, 0.0)
+    safe_arr = np.where(rw_safe[:, None] > 0.0, arr, 0.0)
+    return np.asarray((safe_arr * safe_arr).T @ rw_safe, dtype=np.float64).ravel()
 
 
 @dataclass(frozen=True)
@@ -896,6 +909,37 @@ class SparseJacobianBuilder:
                     self._add_many_fast_path_ok = False
         return ok
 
+    def _assert_chunk_coords_match(self, rows: np.ndarray, cols: np.ndarray) -> None:
+        """固定稀疏模式刷新期间校验当前块坐标与录制槽位逐位一致，防止静默错写旧槽位。"""
+        if not self._data_only_refresh_active:
+            return
+        chunk_slices = self._cached_chunk_slices
+        if (
+            chunk_slices is None
+            or self._data_only_chunk_cursor >= len(chunk_slices)
+            or self._cached_pattern_linear is None
+            or self._cached_slot_positions is None
+        ):
+            return
+        start, end = chunk_slices[self._data_only_chunk_cursor]
+        expected = int(end) - int(start)
+        if int(rows.size) != expected or int(cols.size) != expected:
+            raise RuntimeError(
+                "SparseJacobianBuilder fixed CSR data refresh coordinate count changed"
+            )
+        n_cols = int(self.shape[1])
+        cur_linear = (
+            rows.astype(np.int64, copy=False) * np.int64(n_cols)
+            + cols.astype(np.int64, copy=False)
+        )
+        ref_linear = self._cached_pattern_linear[
+            self._cached_slot_positions[int(start) : int(end)]
+        ]
+        if not np.array_equal(cur_linear, ref_linear):
+            raise RuntimeError(
+                "SparseJacobianBuilder fixed CSR data refresh coordinate/pattern changed"
+            )
+
     def _append_arrays(self, rows: np.ndarray, cols: np.ndarray, values: np.ndarray) -> None:
         """Keep vectorized writes as NumPy chunks until final COO/CSR construction."""
         if rows.size == 0:
@@ -907,17 +951,23 @@ class SparseJacobianBuilder:
         if not mask.any():
             return
         if mask.all():
+            if self._data_only_refresh_active:
+                self._assert_chunk_coords_match(rows, cols)
             if self._append_data_only_chunk(values):
                 return
             self._row_chunks.append(rows)
             self._col_chunks.append(cols)
             self._data_chunks.append(values)
             return
+        masked_rows = rows[mask].astype(np.int32, copy=False)
+        masked_cols = cols[mask].astype(np.int32, copy=False)
         masked_values = values[mask].astype(np.float64, copy=False)
+        if self._data_only_refresh_active:
+            self._assert_chunk_coords_match(masked_rows, masked_cols)
         if self._append_data_only_chunk(masked_values):
             return
-        self._row_chunks.append(rows[mask].astype(np.int32, copy=False))
-        self._col_chunks.append(cols[mask].astype(np.int32, copy=False))
+        self._row_chunks.append(masked_rows)
+        self._col_chunks.append(masked_cols)
         self._data_chunks.append(masked_values)
 
     def _coo_arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -998,6 +1048,26 @@ class SparseJacobianBuilder:
                 values[duplicate_dest_slots] = 0.0
         if chunk_slices is None or len(chunk_slices) != len(self._data_chunks):
             # 回退路径由 _data_array() 一次性包含标量项与全部块项，严禁与前方标量增量累加叠加导致 2x 重复计入
+            if (
+                self._cached_pattern_linear is not None
+                and self._cached_slot_positions is not None
+                and (len(self.rows) > 0 or len(self._row_chunks) > 0)
+            ):
+                coo_r, coo_c, coo_d = self._coo_arrays()
+                if coo_d.size != self._cached_slot_positions.size:
+                    raise RuntimeError(
+                        f"SparseJacobianBuilder fixed CSR data refresh entry count changed "
+                        f"({int(coo_d.size)} != {int(self._cached_slot_positions.size)})"
+                    )
+                cur_lin_all = (
+                    coo_r.astype(np.int64, copy=False) * np.int64(self.shape[1])
+                    + coo_c.astype(np.int64, copy=False)
+                )
+                ref_lin_all = self._cached_pattern_linear[self._cached_slot_positions]
+                if not np.array_equal(cur_lin_all, ref_lin_all):
+                    raise RuntimeError(
+                        "SparseJacobianBuilder fixed CSR data refresh coordinate/pattern changed"
+                    )
             data = self._data_array()
             if data.size != self._cached_slot_positions.size:
                 raise RuntimeError(
@@ -1229,12 +1299,17 @@ class SparseJacobianBuilder:
         values = _as_array_dtype(values, np.float64)
         if mask is None:
             mask = cols >= 0
-            if mask.all() and self._try_append_fixed_data_chunk(values):
-                return
+            if mask.all():
+                if self._data_only_refresh_active:
+                    self._assert_chunk_coords_match(rows, cols)
+                if self._try_append_fixed_data_chunk(values):
+                    return
         else:
             mask = np.asarray(mask, dtype=bool) & (cols >= 0)
         if mask.any():
             if mask.all():
+                if self._data_only_refresh_active:
+                    self._assert_chunk_coords_match(rows, cols)
                 if not self._data_only_refresh_active:
                     self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 1, None, _make_writeable_snaps()))
                 if self._append_data_only_chunk(values):
@@ -1253,11 +1328,14 @@ class SparseJacobianBuilder:
                 self._col_chunks.append(cols[rec_idx].astype(np.int32, copy=False))
                 self._data_chunks.append(masked_values)
                 return
+            masked_rows = rows[mask].astype(np.int32, copy=False)
+            masked_cols = cols[mask].astype(np.int32, copy=False)
             masked_values = values[mask].astype(np.float64, copy=False)
+            self._assert_chunk_coords_match(masked_rows, masked_cols)
             if self._append_data_only_chunk(masked_values):
                 return
-            self._row_chunks.append(rows[mask].astype(np.int32, copy=False))
-            self._col_chunks.append(cols[mask].astype(np.int32, copy=False))
+            self._row_chunks.append(masked_rows)
+            self._col_chunks.append(masked_cols)
             self._data_chunks.append(masked_values)
         elif not self._data_only_refresh_active:
             self._recorded_add_many_specs.append((raw_rows, raw_cols, raw_mask, 0, None, _make_writeable_snaps()))
@@ -1927,7 +2005,7 @@ class NormalEquationAssemblyPlan:
                         safe_res = np.where(row_weight > 0.0, residual, 0.0)
                         weighted_residual_values = row_weight * safe_res
                     else:
-                        weighted_residual_values = weighted_residual
+                        weighted_residual_values = np.where(row_weight > 0.0, weighted_residual, 0.0)
             else:
                 scale = 1.0
                 row_weight = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
@@ -1935,7 +2013,7 @@ class NormalEquationAssemblyPlan:
                     safe_res = np.where(row_weight > 0.0, residual, 0.0)
                     weighted_residual_values = row_weight * safe_res
                 else:
-                    weighted_residual_values = weighted_residual
+                    weighted_residual_values = np.where(row_weight > 0.0, weighted_residual, 0.0)
 
         if row_weight is None and scale == 0.0:
             # 零权直返零阵与零右端，杜绝 0.0 * Inf 产生 NaN 污染增益系统
@@ -1943,11 +2021,16 @@ class NormalEquationAssemblyPlan:
             rhs = np.zeros(self.shape[1], dtype=np.float64)
         else:
             if self.pair_slot.size:
-                gain_values = data[self.pair_left_pos] * data[self.pair_right_pos]
                 if row_weight is not None:
-                    gain_values = gain_values * row_weight[self.pair_rows]
-                elif scale != 1.0:
-                    gain_values = gain_values * scale
+                    pw = row_weight[self.pair_rows]
+                    pw_pos = pw > 0.0
+                    lv = np.where(pw_pos, data[self.pair_left_pos], 0.0)
+                    rv = np.where(pw_pos, data[self.pair_right_pos], 0.0)
+                    gain_values = (lv * rv) * pw
+                else:
+                    gain_values = data[self.pair_left_pos] * data[self.pair_right_pos]
+                    if scale != 1.0:
+                        gain_values = gain_values * scale
                 gain_data = np.bincount(
                     self.pair_slot,
                     weights=gain_values,
@@ -1956,7 +2039,14 @@ class NormalEquationAssemblyPlan:
             else:
                 gain_data = np.array([], dtype=np.float64)
 
-            rhs_weights = data * weighted_residual_values[self.h_rows] if data.size else np.array([], dtype=np.float64)
+            if data.size:
+                if row_weight is not None:
+                    h_pos = row_weight[self.h_rows] > 0.0
+                    rhs_weights = np.where(h_pos, data, 0.0) * np.where(h_pos, weighted_residual_values[self.h_rows], 0.0)
+                else:
+                    rhs_weights = data * weighted_residual_values[self.h_rows]
+            else:
+                rhs_weights = np.array([], dtype=np.float64)
             rhs = np.bincount(self.h_cols, weights=rhs_weights, minlength=self.shape[1]).astype(np.float64, copy=False)
         gain = SP_CSC_MATRIX(
             (gain_data, self.gain_indices, self.gain_indptr),
@@ -2172,13 +2262,17 @@ class LowerNormalEquationCscPlan:
                     scale = 1.0
                     row_weight = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
                     weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
-                        (row_weight * np.where(row_weight > 0.0, residual, 0.0)) if weighted_residual is None else weighted_residual
+                        (row_weight * np.where(row_weight > 0.0, residual, 0.0))
+                        if weighted_residual is None
+                        else np.where(row_weight > 0.0, weighted_residual, 0.0)
                     )
             else:
                 scale = 1.0
                 row_weight = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
                 weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
-                    (row_weight * np.where(row_weight > 0.0, residual, 0.0)) if weighted_residual is None else weighted_residual
+                    (row_weight * np.where(row_weight > 0.0, residual, 0.0))
+                    if weighted_residual is None
+                    else np.where(row_weight > 0.0, weighted_residual, 0.0)
                 )
 
         if row_weight is None and scale == 0.0:
@@ -2187,16 +2281,22 @@ class LowerNormalEquationCscPlan:
             self.rhs.fill(0.0)
         else:
             if self.pair_slot.size:
-                np.multiply(data[self.pair_left_pos], data[self.pair_right_pos], out=self._pair_values)
                 if row_weight is not None:
                     if assume_fixed_weights:
                         if self._fixed_pair_weight is None or self._fixed_pair_weight.shape[0] != self.pair_rows.size:
                             self.prepare_fixed_weights(row_weight)
-                        np.multiply(self._pair_values, self._fixed_pair_weight, out=self._pair_values)
+                        pw_eff = self._fixed_pair_weight
                     else:
-                        np.multiply(self._pair_values, row_weight[self.pair_rows], out=self._pair_values)
-                elif scale != 1.0:
-                    self._pair_values *= scale
+                        pw_eff = row_weight[self.pair_rows]
+                    pw_pos = pw_eff > 0.0
+                    lv = np.where(pw_pos, data[self.pair_left_pos], 0.0)
+                    rv = np.where(pw_pos, data[self.pair_right_pos], 0.0)
+                    np.multiply(lv, rv, out=self._pair_values)
+                    np.multiply(self._pair_values, pw_eff, out=self._pair_values)
+                else:
+                    np.multiply(data[self.pair_left_pos], data[self.pair_right_pos], out=self._pair_values)
+                    if scale != 1.0:
+                        self._pair_values *= scale
                 self.gain_data[:] = np.bincount(
                     self.pair_slot,
                     weights=self._pair_values,
@@ -2209,10 +2309,17 @@ class LowerNormalEquationCscPlan:
                 if weighted_residual_values is None and row_weight is not None and assume_fixed_weights:
                     if self._fixed_h_weight is None or self._fixed_h_weight.shape[0] != self.h_rows.size:
                         self.prepare_fixed_weights(row_weight)
-                    # 按缓存的 _fixed_h_weight 统一屏蔽零权行，禁止混用新 row_weight 掩码与旧缓存权重
-                    safe_h_res = np.where(self._fixed_h_weight > 0.0, residual[self.h_rows], 0.0)
-                    np.multiply(data, safe_h_res, out=self._rhs_values)
+                    # 按缓存的 _fixed_h_weight 统一屏蔽零权行（含 H 与残差），杜绝 0.0 * Inf = NaN
+                    fh_pos = self._fixed_h_weight > 0.0
+                    safe_h_data = np.where(fh_pos, data, 0.0)
+                    safe_h_res = np.where(fh_pos, residual[self.h_rows], 0.0)
+                    np.multiply(safe_h_data, safe_h_res, out=self._rhs_values)
                     np.multiply(self._rhs_values, self._fixed_h_weight, out=self._rhs_values)
+                elif row_weight is not None:
+                    hw_pos = row_weight[self.h_rows] > 0.0
+                    safe_h_data = np.where(hw_pos, data, 0.0)
+                    safe_h_wr = np.where(hw_pos, weighted_residual_values[self.h_rows], 0.0)
+                    np.multiply(safe_h_data, safe_h_wr, out=self._rhs_values)
                 else:
                     np.multiply(data, weighted_residual_values[self.h_rows], out=self._rhs_values)
                 self.rhs[:] = np.bincount(
@@ -2389,13 +2496,17 @@ class CholmodAAtNormalEquationPlan:
                     row_weight = self._clean_nonneg_weight(weight)
                     sqrt_scale = 1.0
                     weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
-                        (row_weight * np.where(row_weight > 0.0, residual, 0.0)) if weighted_residual is None else weighted_residual
+                        (row_weight * np.where(row_weight > 0.0, residual, 0.0))
+                        if weighted_residual is None
+                        else np.where(row_weight > 0.0, weighted_residual, 0.0)
                     )
             else:
                 row_weight = self._clean_nonneg_weight(weight)
                 sqrt_scale = 1.0
                 weighted_residual_values = None if (assume_fixed_weights and weighted_residual is None) else (
-                    (row_weight * np.where(row_weight > 0.0, residual, 0.0)) if weighted_residual is None else weighted_residual
+                    (row_weight * np.where(row_weight > 0.0, residual, 0.0))
+                    if weighted_residual is None
+                    else np.where(row_weight > 0.0, weighted_residual, 0.0)
                 )
 
         if data.size:
@@ -2463,7 +2574,15 @@ class CholmodAAtNormalEquationPlan:
                 np.multiply(safe_res_d, dyn_sqrt_row_w, out=self._sqrt_weighted_residual)
                 self.rhs[:] = self.A @ self._sqrt_weighted_residual
             else:
-                np.multiply(data, weighted_residual_values[self.h_rows], out=self._rhs_values)
+                if row_weight is not None:
+                    hw_pos = row_weight[self.h_rows] > 0.0
+                    np.multiply(
+                        np.where(hw_pos, data, 0.0),
+                        np.where(hw_pos, weighted_residual_values[self.h_rows], 0.0),
+                        out=self._rhs_values,
+                    )
+                else:
+                    np.multiply(data, weighted_residual_values[self.h_rows], out=self._rhs_values)
                 self.rhs[:] = np.bincount(
                     self.h_cols,
                     weights=self._rhs_values,
@@ -4263,6 +4382,8 @@ def _supernodal_selected_inverse_from_cholmod(factor, *, aat_operand=None, _allo
         if ref_count[sid] > 0:
             z_blocks[sid] = Z_blk
 
+    if not np.all(np.isfinite(zdata)):
+        return None
     Z_low = SP_CSC_MATRIX((zdata, indices, indptr), shape=(n, n), copy=False)
     Z_low.has_sorted_indices = True
     return Z_low, factor.P()
@@ -7786,19 +7907,22 @@ def compute_normalized_residuals_for_bad_data(
         p_tmp = np.asarray(is_pseudo, dtype=bool)
         if p_tmp.size == res.size:
             pseudo_arr = p_tmp
+    res_safe = np.where(valid_row, res, 0.0)
     if leverage is None:
-        normalized = np.where(valid_row, np.abs(res) * sqrt_w_safe, 0.0)
+        normalized = np.abs(res_safe) * sqrt_w_safe
         if pseudo_arr is not None and np.any(pseudo_arr):
             normalized[pseudo_arr] = 0.0
         return normalized, np.zeros(res.size, dtype=bool)
 
     lev = np.asarray(leverage, dtype=np.float64)
+    lev_fin = np.isfinite(lev)
     # 统一采用无量纲帽子矩阵对角元 h_ii = w_i * lev_i 与相对冗余度 s_ii = 1 - h_ii，
-    # 避免 0 < w_i < 1e-12 时 1/max(w, 1e-12) 截断造成方差失真及与 is_critical_leverage_row 口径分裂
-    h_dimless = w_safe * lev
+    # 避免 0 < w_i < 1e-12 时 1/max(w, 1e-12) 截断造成方差失真及与 is_critical_leverage_row 口径分裂；
+    # 先屏蔽无效行/非有限杠杆再相乘，杜绝 0.0 * inf = NaN 警告
+    h_dimless = np.where(valid_row & lev_fin, w_safe, 0.0) * np.where(valid_row & lev_fin, lev, 0.0)
     rel_red = 1.0 - h_dimless
     # NaN / 非有限杠杆率不可被置 0 放大 7.07x，统一按临界保护屏蔽防误删健康测点
-    critical_mask = valid_row & ((~np.isfinite(lev)) | (~np.isfinite(rel_red)) | (rel_red <= float(critical_ratio)))
+    critical_mask = valid_row & ((~lev_fin) | (~np.isfinite(rel_red)) | (rel_red <= float(critical_ratio)))
     eff_min_gamma = (
         float(min_rel_redundancy)
         if converged
@@ -7813,7 +7937,7 @@ def compute_normalized_residuals_for_bad_data(
     )
     rel_red_pos = np.maximum(np.where(np.isfinite(rel_red), rel_red, 0.0), 0.0)
     eff_rel_var = np.maximum((1.0 - gamma) * rel_red_pos + gamma, 1.0e-12)
-    normalized = np.where(valid_row, (np.abs(res) * sqrt_w_safe) / np.sqrt(eff_rel_var), 0.0)
+    normalized = (np.abs(res_safe) * sqrt_w_safe) / np.sqrt(eff_rel_var)
     if np.any(critical_mask):
         # 结构临界量测不可删除（无伪量测备份时删去必致奇异），统一归零；配对伪量测强粗差由下游物理先验新息解封
         normalized[critical_mask] = 0.0
@@ -9292,7 +9416,9 @@ def _strict_upper_bound_bad_data_cert(
         else max(float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA), float(UNCONVERGED_RESIDUAL_SHRINKAGE_GAMMA))
     )
     ub_floor_ratio = max(eff_gamma_ub, float(DEFAULT_CRITICAL_REDUNDANCY_RATIO), 1.0e-12)
-    ub = (abs_r * np.sqrt(np.maximum(w_arr, 0.0))) / math.sqrt(ub_floor_ratio)
+    safe_abs_r = np.where(active_w, abs_r, 0.0)
+    safe_w_ub = np.where(active_w & np.isfinite(w_arr) & (w_arr > 0.0), w_arr, 0.0)
+    ub = (safe_abs_r * np.sqrt(safe_w_ub)) / math.sqrt(ub_floor_ratio)
     possible_rows = np.flatnonzero(active_w & (ub > (eff_row_thr if eff_row_thr is not None else thr)))
     if possible_rows.size == 0:
         # 若存在弱伪量测残差显著（可能与盲区高权粗差配对），禁止 fast_clean 短路以放行下游配对粗差解封
@@ -10522,7 +10648,8 @@ def observability_rank_details(
                     unmatched_cols_pre = np.flatnonzero(col_match_pre < 0)
             except Exception:
                 unmatched_cols_pre = np.empty(0, dtype=np.int64)
-        # 小规模稀疏系统若存在明确结构零覆盖或二分图未匹配列，仍允许进入稀疏路径并由后续块位移反迭代补检并存数值零空间
+        # 小规模稀疏系统若存在明确结构零覆盖或二分图未匹配列，进入稀疏路径（仅冻结全零列，
+        # 非零未匹配列完整保留于块反迭代，以 |Z| + num_null_dim 精确分解且绝不重复计秩）
         if zero_cols_pre.size > 0 or unmatched_cols_pre.size > 0:
             use_sparse_structural = True
 
@@ -10556,10 +10683,12 @@ def observability_rank_details(
                 zero_cols = zero_cols_pre
                 unmatched_cols = unmatched_cols_pre
             # 向量化保序合并全部结构零覆盖列与二分图未匹配列，取消 4096 截断以消除超大规模盲区 O(n^2) 循环修补
+            zero_mask = np.zeros(diag_values.size, dtype=bool)
             seen_mask = np.zeros(diag_values.size, dtype=bool)
             cand_parts: List[np.ndarray] = []
             if zero_cols.size > 0:
                 z_arr = np.asarray(zero_cols, dtype=np.int64)
+                zero_mask[z_arr] = True
                 seen_mask[z_arr] = True
                 cand_parts.append(z_arr)
             if unmatched_cols.size > 0:
@@ -10575,19 +10704,19 @@ def observability_rank_details(
             )
             weak_states = []
             num_null_dim = 0
-            # 当结构缺秩列不足 10 个时（含小规模“结构盲点 + 数值零空间”并存场景），采用块位移反迭代（Block Inverse Iteration）
-            # 在单位对角均衡相关阵 (G_eq + shift * I) 上同时提取多维数值右零空间（兼容稀疏/稠密与结构+数值并存缺秩），
-            # 彻底避免对 Ruiz 均衡后全为 1.0 的对角元按浮点噪声排序，且防止小支撑零空间岛淹没大支撑岛。
+            # 当结构缺秩列不足 10 个时，采用块位移反迭代（Block Inverse Iteration）在单位对角均衡相关阵
+            # (G_eq + shift * I) 上提取非零子空间真实数值右零空间：
+            # 严禁冻结非零的二分图未匹配列（仅冻结严格全零列 zero_mask），使 nullity(H) = |Z| + nullity(H_{:, ~Z})
+            # 严格成立且绝不与结构未匹配列重复叠加计数。
             if weak_arr.size < 10:
                 _pd_ns_fac = None
                 try:
                     _g_ns = None
-                    if (not has_abs_zero_diag) and (not np.any(seen_mask)):
+                    if (not has_abs_zero_diag) and (not np.any(zero_mask)):
                         _g_ns = _equilibrated_full_gram()
                     elif diag_values.size == state_count:
-                        # 存在结构零列或未匹配列时，统一冻结全部 seen_mask 列（行列解耦、对角置 1.0），
-                        # 仅在剩余活跃子空间上均衡以无干扰地探测并存的数值零空间。
-                        _act_d = (~seen_mask) & np.isfinite(diag_values) & (diag_values > abs_zero_diag_tol)
+                        # 仅冻结严格全零列 zero_mask（行列解耦、对角置 1.0），保留全部非零列（含非零未匹配列）参与均衡探测
+                        _act_d = (~zero_mask) & np.isfinite(diag_values) & (diag_values > abs_zero_diag_tol)
                         if int(np.count_nonzero(_act_d)) > 1:
                             _inv_s_ns = np.where(_act_d, 1.0 / np.sqrt(np.maximum(diag_values, abs_zero_diag_tol)), 0.0)
                             if is_sparse_matrix(gram):
@@ -10662,13 +10791,14 @@ def observability_rank_details(
                                         break
                                     except Exception:
                                         _solve_blk = None
-                        _n_rem_blk = int(state_count - np.count_nonzero(seen_mask))
+                        _n_rem_blk = int(state_count - np.count_nonzero(zero_mask))
                         if _solve_blk is not None and _n_rem_blk > 0:
-                            _k_blk = min(6, _n_rem_blk)
+                            _unmatched_nz_cnt = int(np.count_nonzero(seen_mask & (~zero_mask)))
+                            _k_blk = min(max(6, _unmatched_nz_cnt + 4), 16, _n_rem_blk)
                             _rng_ns = np.random.default_rng(0)
                             _U_blk = _rng_ns.standard_normal((state_count, _k_blk))
-                            if np.any(seen_mask):
-                                _U_blk[seen_mask, :] = 0.0
+                            if np.any(zero_mask):
+                                _U_blk[zero_mask, :] = 0.0
                             _U_blk, _ = np.linalg.qr(_U_blk, mode="reduced")
                             _ok_blk = True
                             for _ in range(4):
@@ -10678,8 +10808,8 @@ def observability_rank_details(
                                 if not np.all(np.isfinite(_U_next)):
                                     _ok_blk = False
                                     break
-                                if np.any(seen_mask):
-                                    _U_next[seen_mask, :] = 0.0
+                                if np.any(zero_mask):
+                                    _U_next[zero_mask, :] = 0.0
                                 _U_blk, _ = np.linalg.qr(_U_next, mode="reduced")
                             if _ok_blk and np.all(np.isfinite(_U_blk)):
                                 _GU = _g_ns @ _U_blk
@@ -10740,9 +10870,12 @@ def observability_rank_details(
                         weak_arr = np.concatenate((weak_arr, extra_new.astype(np.int64, copy=False)))
                 weak_states = list(zip(weak_arr.tolist(), diag_values[weak_arr].tolist())) if weak_arr.size > 0 else []
             _struct_def_cols = int(np.union1d(zero_cols, unmatched_cols).size) if (zero_cols.size or unmatched_cols.size) else 0
+            # num_null_dim 为完整非零列子空间（含非零未匹配列）的数值零空间维数，
+            # 故精确分解为 |zero_cols| + num_null_dim，并与结构缺秩下界 _struct_def_cols 取 max，杜绝重复计秩
             deficiency = max(
                 1,
-                _struct_def_cols + int(num_null_dim),
+                _struct_def_cols,
+                int(zero_cols.size) + int(num_null_dim),
                 min_deficiency,
             )
         else:
@@ -10961,19 +11094,36 @@ def unanchored_potential_island_state_indices(
     touched_comp = np.zeros(n_comp, dtype=bool)
     touched_comp[labels[p_cols]] = True
     anchored_comp = np.zeros(n_comp, dtype=bool)
-    # 1) 严格单势能列非零行（nnz == 1，如压力/电压单点量测）无条件锚定所属连通分量
+    pair_rows = np.flatnonzero(nnz_by_row == 2)
+    multi_rows = np.flatnonzero(nnz_by_row >= 3)
+    # 含多端势能行（nnz >= 3）的连通分量不可因单点行直接标死整分量：
+    # 单点行只能锚定自身及其二元边连通子块，避免同分量内通过多端行相连的自由子岛被漏判。
+    comp_has_multi = np.zeros(n_comp, dtype=bool)
+    if multi_rows.size > 0:
+        for r_m in multi_rows.tolist():
+            s0_m = int(starts[r_m])
+            comp_has_multi[int(labels[int(p_cols[s0_m])])] = True
+    single_anchored_nodes = np.zeros(n_pot, dtype=bool)
+    # 1) 严格单势能列非零行（nnz == 1，如压力/电压单点量测）
     single_rows = nnz_by_row == 1
     if np.any(single_rows):
         single_entries = single_rows[p_rows]
         if np.any(single_entries):
-            anchored_comp[labels[p_cols[single_entries]]] = True
+            s_cols = p_cols[single_entries]
+            if multi_rows.size == 0:
+                anchored_comp[labels[s_cols]] = True
+            else:
+                s_comps = labels[s_cols]
+                no_multi_mask = ~comp_has_multi[s_comps]
+                if np.any(no_multi_mask):
+                    anchored_comp[s_comps[no_multi_mask]] = True
+                if np.any(~no_multi_mask):
+                    single_anchored_nodes[s_cols[~no_multi_mask]] = True
 
     # 2) 二元势能约束行（nnz == 2，形如 a*p_u + b*p_v = z，即齐次关系 p_v = (-a/b)*p_u）：
     #    仅非单位比例树枝/桥边仍存在 1 维缩放零空间，不得视为锚定！
     #    沿连通分量执行 O(V+E) BFS 传播齐次缩放因子 scale，仅当检测到环路增益乘积 != 1，
     #    或存在多端行（nnz >= 3）在传播缩放矢量下非零和时，才认定该分量被数学锚定。
-    pair_rows = np.flatnonzero(nnz_by_row == 2)
-    multi_rows = np.flatnonzero(nnz_by_row >= 3)
     need_gain_check = np.any(touched_comp & (~anchored_comp)) and (pair_rows.size > 0 or multi_rows.size > 0)
     if need_gain_check:
         # 对含非单位比例二元行或三元及以上行的未锚定分量执行精确齐次零空间检验
@@ -11011,7 +11161,7 @@ def unanchored_potential_island_state_indices(
             node_scale[start_node] = 1.0
             queue = [start_node]
             q_head = 0
-            loop_anchored = False
+            loop_anchored = bool(single_anchored_nodes[start_node])
             while q_head < len(queue):
                 cur_n = queue[q_head]
                 q_head += 1
@@ -11022,6 +11172,8 @@ def unanchored_potential_island_state_indices(
                         visited[nb_n] = True
                         sub_id[nb_n] = cur_sub
                         node_scale[nb_n] = sc_exp
+                        if single_anchored_nodes[nb_n]:
+                            loop_anchored = True
                         queue.append(nb_n)
                     elif not loop_anchored:
                         sc_prev = float(node_scale[nb_n])
@@ -11040,11 +11192,15 @@ def unanchored_potential_island_state_indices(
                 for c_u in p_cols[s0:s1].tolist():
                     if sub_id[int(c_u)] < 0:
                         sub_id[int(c_u)] = next_sub
+                        if single_anchored_nodes[int(c_u)]:
+                            anchored_sub_set.add(next_sub)
                         next_sub += 1
         # 对属于未锚定分量但未覆盖于 pair_adj / multi_rows 的其余活跃节点也分配独立超级节点，确保分量内所有节点均有 super_root
         if next_sub > 0:
             for cn_all in np.flatnonzero((sub_id < 0) & touched_comp[labels] & (~anchored_comp[labels])).tolist():
                 sub_id[int(cn_all)] = next_sub
+                if single_anchored_nodes[int(cn_all)]:
+                    anchored_sub_set.add(next_sub)
                 next_sub += 1
         anchored_sub = np.zeros(next_sub, dtype=bool)
         if anchored_sub_set:
@@ -11147,7 +11303,10 @@ def unanchored_potential_island_state_indices(
                 nz_roots = {rt: val for rt, val in root_coeffs.items() if abs(val) > float(tol) * root_abs}
                 if nz_roots:
                     comp_multi_rows.setdefault(cid_m, []).append(nz_roots)
-            # 在压缩超级根空间迭代剔除已锚定根（α_rt=0）并检验残余自由根齐次方程组 A_free * α_free = 0 秩
+            # 在压缩超级根空间迭代剔除已锚定根（α_rt=0）并检验残余自由根齐次方程组 A_free * α_free = 0 精确右零空间：
+            # 无论欠定 (m_r < k_r) 还是部分满秩，均通过 SVD 右零空间列支撑识别被唯一锁死的超级根并按独立自由度选代表。
+            comp_selected_free_roots: Dict[int, set] = {}
+            comp_constrained_roots: Dict[int, set] = {}
             for cid_m, row_dicts in comp_multi_rows.items():
                 if anchored_comp[cid_m]:
                     continue
@@ -11167,7 +11326,7 @@ def unanchored_potential_island_state_indices(
                 free_roots = sorted({rt for rd in free_rows for rt in rd.keys()})
                 k_r = len(free_roots)
                 m_r = len(free_rows)
-                if k_r > 0 and m_r >= k_r and k_r <= 256:
+                if k_r > 0 and m_r > 0 and k_r <= 256:
                     r_map = {rt: idx for idx, rt in enumerate(free_roots)}
                     A_rt = np.zeros((m_r, k_r), dtype=np.float64)
                     for r_pos, rd in enumerate(free_rows):
@@ -11175,32 +11334,67 @@ def unanchored_potential_island_state_indices(
                         for rt, val in rd.items():
                             A_rt[r_pos, r_map[rt]] = val / row_nrm
                     try:
-                        sv_rt = np.linalg.svd(A_rt, compute_uv=False)
-                        if sv_rt.size == k_r and sv_rt[0] > 0.0:
-                            if float(sv_rt[-1]) > max(float(tol), max(m_r, k_r) * np.finfo(float).eps) * float(sv_rt[0]):
+                        _, sv_rt, vh_rt = np.linalg.svd(A_rt, full_matrices=True)
+                        if sv_rt.size > 0 and float(sv_rt[0]) > 0.0:
+                            sv_tol = max(float(tol), max(m_r, k_r) * np.finfo(float).eps) * float(sv_rt[0])
+                            rk = int(np.count_nonzero(sv_rt > sv_tol))
+                            if rk >= k_r:
                                 for rt_f in free_roots:
                                     anchored_root[rt_f] = True
+                            else:
+                                V_null = vh_rt[rk:, :]
+                                col_max = np.max(np.abs(V_null), axis=0)
+                                ns_zero_tol = max(1.0e-9, float(tol) * 10.0)
+                                for j_f, rt_f in enumerate(free_roots):
+                                    if float(col_max[j_f]) <= ns_zero_tol:
+                                        anchored_root[rt_f] = True
+                                # 按右零空间独立维数选出线性无关代表自由根，避免同维耦合根过度返回
+                                comp_constrained_roots[cid_m] = set(free_roots)
+                                V_rem = V_null.copy()
+                                picked_rts: set = set()
+                                d_null = int(V_null.shape[0])
+                                for _ in range(d_null):
+                                    c_norms = np.linalg.norm(V_rem, axis=0)
+                                    for j_f, rt_f in enumerate(free_roots):
+                                        if anchored_root[rt_f] or rt_f in picked_rts:
+                                            c_norms[j_f] = -1.0
+                                    best_j = int(np.argmax(c_norms))
+                                    if float(c_norms[best_j]) <= ns_zero_tol:
+                                        break
+                                    picked_rts.add(free_roots[best_j])
+                                    col_v = V_rem[:, best_j]
+                                    cn = float(np.linalg.norm(col_v))
+                                    if cn > 0.0:
+                                        u_vec = col_v / cn
+                                        V_rem = V_rem - np.outer(u_vec, u_vec @ V_rem)
+                                comp_selected_free_roots[cid_m] = picked_rts
                     except Exception:
                         pass
-        # 仅当连通分量内全部超级根均已锚定时，才置 anchored_comp[cid] = True；否则按未锚定超级根逐一返回代表节点
+        # 仅当连通分量内全部超级根均已锚定时，才置 anchored_comp[cid] = True；否则按独立未锚定超级根逐一返回代表节点
         if next_sub > 0:
             unanchored_root_reps: List[int] = []
             handled_comps: set = set()
+            _sel_map = comp_selected_free_roots if (multi_rows.size > 0) else {}
+            _con_map = comp_constrained_roots if (multi_rows.size > 0) else {}
             for cid_chk in np.flatnonzero(touched_comp & (~anchored_comp)).tolist():
                 c_nodes = np.flatnonzero(labels == cid_chk)
                 c_subs = sub_id[c_nodes]
                 if not bool(np.any(c_subs >= 0)):
                     continue
                 handled_comps.add(cid_chk)
-                c_roots = super_root[c_subs[c_subs >= 0]]
+                constrained_rts = _con_map.get(cid_chk)
+                picked_rts = _sel_map.get(cid_chk)
                 free_rt_seen: set = set()
                 for cn_i, sb_i in zip(c_nodes.tolist(), c_subs.tolist()):
                     if sb_i < 0:
                         continue
                     rt_i = int(super_root[sb_i])
-                    if not anchored_root[rt_i] and rt_i not in free_rt_seen:
-                        free_rt_seen.add(rt_i)
-                        unanchored_root_reps.append(int(cn_i))
+                    if anchored_root[rt_i] or rt_i in free_rt_seen:
+                        continue
+                    if constrained_rts is not None and rt_i in constrained_rts and rt_i not in picked_rts:
+                        continue
+                    free_rt_seen.add(rt_i)
+                    unanchored_root_reps.append(int(cn_i))
                 if not free_rt_seen:
                     anchored_comp[cid_chk] = True
             bad_comps_rem = [
@@ -11925,7 +12119,8 @@ def build_normal_equations(
                 safe_res = np.where(w_safe > 0.0, residual, 0.0)
                 rhs = H_sw.T @ (sw_safe * safe_res)
             else:
-                rhs = H.T @ np.where(w_safe > 0.0, weighted_residual, 0.0)
+                H_mask = _row_weighted_sparse_matrix(H, (w_safe > 0.0).astype(np.float64))
+                rhs = H_mask.T @ np.where(w_safe > 0.0, weighted_residual, 0.0)
         else:
             w_safe = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
             first_weight = float(w_safe[0])
@@ -11947,7 +12142,8 @@ def build_normal_equations(
                     safe_res = np.where(w_safe > 0.0, residual, 0.0)
                     rhs = H_sw.T @ (sw_safe * safe_res)
                 else:
-                    rhs = H.T @ np.where(w_safe > 0.0, weighted_residual, 0.0)
+                    H_mask = _row_weighted_sparse_matrix(H, (w_safe > 0.0).astype(np.float64))
+                    rhs = H_mask.T @ np.where(w_safe > 0.0, weighted_residual, 0.0)
         if is_sparse_matrix(gain):
             if triangular_mode == "lower":
                 gain = SP_TRIL(gain, format="csc")
@@ -11970,53 +12166,47 @@ def build_normal_equations(
         return gain, rhs
 
     if weights_are_uniform is True or uniform_weight is not None:
-        if uniform_weight is None:
-            uniform_weight = float(weight[0])
-        if uniform_weight == 0.0:
+        raw_uw = float(weight[0] if uniform_weight is None else uniform_weight)
+        if (not math.isfinite(raw_uw)) or raw_uw <= 0.0:
             gain = np.zeros((H.shape[1], H.shape[1]), dtype=np.float64)
             rhs = np.zeros(H.shape[1], dtype=np.float64)
             return gain, rhs
         gain = H.T @ H
         rhs = H.T @ residual
-        if uniform_weight != 1.0:
-            gain = uniform_weight * gain
-            rhs = uniform_weight * rhs
+        if raw_uw != 1.0:
+            gain = raw_uw * gain
+            rhs = raw_uw * rhs
         if triangular_mode == "lower":
             gain = np.tril(gain)
         return gain, rhs
 
-    if weights_are_uniform is False:
-        if weighted_residual is None:
-            safe_res = np.where(weight > 0.0, residual, 0.0)
-            weighted_residual = weight * safe_res
-        WH = weight[:, None] * H
-        gain = H.T @ WH
-        rhs = H.T @ weighted_residual
-        if triangular_mode == "lower":
-            gain = np.tril(gain)
-        return gain, rhs
-
-    first_weight = float(weight[0])
-    if np.all(weight == first_weight):
-        if first_weight == 0.0:
-            gain = np.zeros((H.shape[1], H.shape[1]), dtype=np.float64)
-            rhs = np.zeros(H.shape[1], dtype=np.float64)
+    w_safe_d = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+    if weights_are_uniform is None:
+        first_weight = float(w_safe_d[0])
+        if np.all(w_safe_d == first_weight):
+            if first_weight <= 0.0:
+                gain = np.zeros((H.shape[1], H.shape[1]), dtype=np.float64)
+                rhs = np.zeros(H.shape[1], dtype=np.float64)
+                return gain, rhs
+            gain = H.T @ H
+            rhs = H.T @ residual
+            if first_weight != 1.0:
+                gain = first_weight * gain
+                rhs = first_weight * rhs
+            if triangular_mode == "lower":
+                gain = np.tril(gain)
             return gain, rhs
-        gain = H.T @ H
-        rhs = H.T @ residual
-        if first_weight != 1.0:
-            gain = first_weight * gain
-            rhs = first_weight * rhs
-        if triangular_mode == "lower":
-            gain = np.tril(gain)
-        return gain, rhs
 
-    WH = weight[:, None] * H
-    gain = H.T @ WH
+    pos_row_d = w_safe_d > 0.0
+    H_safe_d = np.where(pos_row_d[:, None], H, 0.0)
     if weighted_residual is None:
-        safe_res = np.where(weight > 0.0, residual, 0.0)
-        weighted_residual = weight * safe_res
-    rhs = H.T @ weighted_residual
+        safe_res_d = np.where(pos_row_d, residual, 0.0)
+        wr_safe_d = w_safe_d * safe_res_d
+    else:
+        wr_safe_d = np.where(pos_row_d, weighted_residual, 0.0)
+    WH = w_safe_d[:, None] * H_safe_d
+    gain = H_safe_d.T @ WH
+    rhs = H_safe_d.T @ wr_safe_d
     if triangular_mode == "lower":
         gain = np.tril(gain)
     return gain, rhs
@@ -14876,7 +15066,8 @@ def run_equilibrated_alm_manifold_projection(
                 n_free = int(free_cols.size)
                 H_sub = H_pu_csc[:, free_cols].tocsc()
                 safe_res_sub = np.where(w_alm > 0.0, res_shifted, 0.0)
-                rhs_sub = np.asarray(H_sub.T @ (w_alm * safe_res_sub), dtype=np.float64).ravel()
+                H_sub_sw = _row_weighted_sparse_matrix(H_sub, sqrt_w_alm)
+                rhs_sub = np.asarray(H_sub_sw.T @ (sqrt_w_alm * safe_res_sub), dtype=np.float64).ravel()
                 diag_sub = sparse_col_sq_sum(H_sub, w_alm)
                 d_fl_sub = 1.0e-12
                 eq_dir_sub = eq_direct_col_mask[free_cols] if eq_direct_col_mask is not None else None
@@ -14965,7 +15156,8 @@ def run_equilibrated_alm_manifold_projection(
             for c_p in pin_cols.tolist():
                 H_work.data[H_work.indptr[c_p] : H_work.indptr[c_p + 1]] = 0.0
         safe_res_alm = np.where(w_alm > 0.0, res_shifted, 0.0)
-        rhs_pu = np.asarray(H_work.T @ (w_alm * safe_res_alm), dtype=np.float64).ravel()
+        H_work_sw = _row_weighted_sparse_matrix(H_work, sqrt_w_alm)
+        rhs_pu = np.asarray(H_work_sw.T @ (sqrt_w_alm * safe_res_alm), dtype=np.float64).ravel()
         if pin_cols is not None:
             rhs_pu[pin_cols] = 0.0
 

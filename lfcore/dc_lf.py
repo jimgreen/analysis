@@ -2299,6 +2299,19 @@ class DCPowerFlowCalc:
             gen[gen_refs, DC_GEN_COLS["p"]] = allocated
             gen[gen_refs, DC_GEN_COLS["current"]] = current
 
+        # 反算并回填因拓扑缩并被剔除出 zero_edges 的闭合直流零阻抗支路/开关/断路器潮流
+        self._backfill_collapsed_dc_zero_edges(
+            bus=bus,
+            branch=branch,
+            load=load,
+            gen=gen,
+            zero_branch=zero_branch,
+            switch=switch,
+            breaker=breaker,
+            dcdc=dcdc,
+            node_lookup=node_lookup,
+        )
+
         self.result = {
             "bus": bus,
             "branch": branch,
@@ -2309,6 +2322,162 @@ class DCPowerFlowCalc:
             "break": breaker,
             "dcdc": dcdc,
         }
+
+    def _backfill_collapsed_dc_zero_edges(
+        self,
+        *,
+        bus: np.ndarray,
+        branch: np.ndarray,
+        load: np.ndarray,
+        gen: np.ndarray,
+        zero_branch: np.ndarray,
+        switch: np.ndarray,
+        breaker: np.ndarray,
+        dcdc: np.ndarray,
+        node_lookup,
+    ) -> None:
+        """为缩并至同求解器母线的闭合直流开关/断路器/零阻支路反算精确 KCL 潮流与电流。"""
+        n_bus = int(bus.shape[0])
+        if n_bus == 0:
+            return
+        bus_ids = bus[:, DC_BUS_COLS["idx"]].astype(np.int64, copy=False)
+        bus_pos = self._map_nodes_with_lookup(bus_ids, node_lookup)
+        active_bus = bus_pos >= 0
+        id_to_bus_row = {int(bid): r for r, bid in enumerate(bus_ids.tolist())}
+
+        def _map_bus_rows(ids_col: np.ndarray) -> np.ndarray:
+            out = np.full(ids_col.size, -1, dtype=np.int64)
+            for k, val in enumerate(ids_col.astype(np.int64, copy=False).tolist()):
+                r = id_to_bus_row.get(int(val))
+                if r is not None:
+                    out[k] = r
+            return out
+
+        solved_by_type = {0: set(), 1: set(), 2: set()}
+        if self.zero_i.size and hasattr(self, "_zero_type_code"):
+            for z_t, z_r in zip(self._zero_type_code.tolist(), self.zero_dev_idx.tolist()):
+                if int(z_t) in solved_by_type:
+                    solved_by_type[int(z_t)].add(int(z_r))
+
+        miss_type: list[int] = []
+        miss_row: list[int] = []
+        miss_u: list[int] = []
+        miss_v: list[int] = []
+        for edge_code, table, cols, req_closed in (
+            (0, zero_branch, DC_ZERO_BRANCH_COLS, False),
+            (1, switch, DC_SWITCH_COLS, True),
+            (2, breaker, DC_BREAK_COLS, True),
+        ):
+            if table is None or not table.size:
+                continue
+            live = table[:, cols["run_stat"]] == 1
+            if req_closed:
+                live &= table[:, cols["closed_status"]] == 1
+            if not np.any(live):
+                continue
+            i_rows = _map_bus_rows(table[:, cols["i_node"]])
+            j_rows = _map_bus_rows(table[:, cols["j_node"]])
+            solved_set = solved_by_type[edge_code]
+            for r_idx in np.flatnonzero(live).tolist():
+                if r_idx in solved_set:
+                    continue
+                u_r = int(i_rows[r_idx])
+                v_r = int(j_rows[r_idx])
+                if u_r < 0 or v_r < 0 or u_r == v_r or not (active_bus[u_r] and active_bus[v_r]):
+                    continue
+                miss_type.append(edge_code)
+                miss_row.append(r_idx)
+                miss_u.append(u_r)
+                miss_v.append(v_r)
+        if not miss_row:
+            return
+
+        p_net = np.zeros(n_bus, dtype=np.float64)
+        if gen.size:
+            g_live = gen[:, DC_GEN_COLS["run_stat"]] == 1
+            if np.any(g_live):
+                gr = np.flatnonzero(g_live)
+                nb = _map_bus_rows(gen[gr, DC_GEN_COLS["node"]])
+                ok = nb >= 0
+                if np.any(ok):
+                    np.add.at(p_net, nb[ok], gen[gr[ok], DC_GEN_COLS["p"]])
+        if load.size:
+            l_live = load[:, DC_LOAD_COLS["run_stat"]] == 1
+            if np.any(l_live):
+                lr = np.flatnonzero(l_live)
+                nb = _map_bus_rows(load[lr, DC_LOAD_COLS["node"]])
+                ok = nb >= 0
+                if np.any(ok):
+                    np.add.at(p_net, nb[ok], -load[lr[ok], DC_LOAD_COLS["p"]])
+        if branch.size:
+            b_live = branch[:, DC_BRANCH_COLS["run_stat"]] == 1
+            if np.any(b_live):
+                br = np.flatnonzero(b_live)
+                ir = _map_bus_rows(branch[br, DC_BRANCH_COLS["i_node"]])
+                jr = _map_bus_rows(branch[br, DC_BRANCH_COLS["j_node"]])
+                oki = ir >= 0
+                okj = jr >= 0
+                if np.any(oki):
+                    np.add.at(p_net, ir[oki], -branch[br[oki], DC_BRANCH_COLS["i_p"]])
+                if np.any(okj):
+                    np.add.at(p_net, jr[okj], -branch[br[okj], DC_BRANCH_COLS["j_p"]])
+        if dcdc.size:
+            d_live = dcdc[:, DC_DCDC_COLS["run_stat"]] == 1
+            if np.any(d_live):
+                dr = np.flatnonzero(d_live)
+                ir = _map_bus_rows(dcdc[dr, DC_DCDC_COLS["i_node"]])
+                jr = _map_bus_rows(dcdc[dr, DC_DCDC_COLS["j_node"]])
+                oki = ir >= 0
+                okj = jr >= 0
+                if np.any(oki):
+                    np.add.at(p_net, ir[oki], -dcdc[dr[oki], DC_DCDC_COLS["i_p"]])
+                if np.any(okj):
+                    np.add.at(p_net, jr[okj], -dcdc[dr[okj], DC_DCDC_COLS["j_p"]])
+        ext_bus_p = getattr(self, "_external_dc_bus_p_injection", None)
+        if ext_bus_p is not None:
+            ep_arr = np.asarray(ext_bus_p, dtype=np.float64)
+            if ep_arr.size == n_bus:
+                p_net -= ep_arr
+        for edge_code, table, cols in (
+            (0, zero_branch, DC_ZERO_BRANCH_COLS),
+            (1, switch, DC_SWITCH_COLS),
+            (2, breaker, DC_BREAK_COLS),
+        ):
+            solved_rows = solved_by_type[edge_code]
+            if not solved_rows or table is None or not table.size:
+                continue
+            sr_arr = np.asarray(sorted(solved_rows), dtype=np.int64)
+            ir = _map_bus_rows(table[sr_arr, cols["i_node"]])
+            jr = _map_bus_rows(table[sr_arr, cols["j_node"]])
+            pz = table[sr_arr, cols["p"]]
+            oki = ir >= 0
+            okj = jr >= 0
+            if np.any(oki):
+                np.add.at(p_net, ir[oki], -pz[oki])
+            if np.any(okj):
+                np.add.at(p_net, jr[okj], pz[okj])
+
+        from lfcore.common import solve_collapsed_zero_edge_flows
+
+        u_arr = np.asarray(miss_u, dtype=np.int64)
+        v_arr = np.asarray(miss_v, dtype=np.int64)
+        p_flows = solve_collapsed_zero_edge_flows(u_arr, v_arr, p_net)
+        vu = bus[u_arr, DC_BUS_COLS["voltage"]]
+        i_flows = np.divide(
+            p_flows,
+            vu,
+            out=np.zeros(p_flows.size, dtype=np.float64),
+            where=np.abs(vu) > self.min_voltage,
+        )
+        tables_map = {
+            0: (zero_branch, DC_ZERO_BRANCH_COLS),
+            1: (switch, DC_SWITCH_COLS),
+            2: (breaker, DC_BREAK_COLS),
+        }
+        for k_idx, (ec, r_idx) in enumerate(zip(miss_type, miss_row)):
+            tbl, cols = tables_map[ec]
+            tbl[r_idx, cols["p"]] = float(p_flows[k_idx])
+            tbl[r_idx, cols["current"]] = float(i_flows[k_idx])
     def _write_ppc_result_to_network(self) -> None:
         """Copy ppc results back to an optional DCPowerNetwork object."""
         network = getattr(self, "_network_writeback", None)

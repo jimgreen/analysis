@@ -108,7 +108,7 @@ class EnergyCoupling:
             return _pos_finite(self.water_electric_coeff)
         if self.is_gas_heat_control:
             return _pos_finite(self.g2h_coeff)
-        return self.energy_factor is not None and bool(math.isfinite(float(self.energy_factor)))
+        return _pos_finite(self.energy_factor)
 
     def _effective_domains(self) -> Tuple[Optional[str], Optional[str]]:
         """优先依据实际端点域 t1.domain / t2.domain 推导耦合方向，缺失时回退表名正则解析。"""
@@ -862,11 +862,13 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                 or (electric_heat and control_type in ELECTRIC_HEAT_CONTROL_TYPES)
                 or (gas_heat and control_type in GAS_HEAT_CONTROL_TYPES)
             )
+            coeff_valid = True
             if direct_control and (
                 coefficient is None
                 or not math.isfinite(float(coefficient))
                 or float(coefficient) <= 0.0
             ):
+                coeff_valid = False
                 unit = (
                     "kWh/kWh"
                     if electric_heat
@@ -953,7 +955,7 @@ def _parse_couplings(model) -> Tuple[List[EnergyCoupling], List[str]]:
                         None,
                     ),
                     control_type=control_type,
-                    active=bool(row_alive and endpoints_alive),
+                    active=bool(row_alive and endpoints_alive and coeff_valid),
                 )
             )
     return couplings, warnings

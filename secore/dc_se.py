@@ -7487,11 +7487,23 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 box_kkt_stagnation_streak += 1
                 if box_kkt_stagnation_streak >= 3:
-                    # 线搜索已将 x 推进到新点：在当前 x 处现算稀疏 H(x) 与 rhs(x)，杜绝稠密 OOM 与 is_sparse_matrix 失能
-                    H_bk_cur = self.jacobian_sparse(x, measurement_plan_tables)
+                    # 线搜索已将 x 推进到新点：现算独立稀疏 H_bk_cur 并恢复外层 H 缓冲，防止原地覆写共享 CSR 污染后续快照
+                    from secore.se_math import _row_weighted_sparse_matrix as _rw_sp_dc_bk
+
+                    _dc_bk_saved = H.data.copy() if (H is not None and is_sparse_matrix(H)) else None
+                    H_bk_cur = clone_csr_data_shallow(self.jacobian_sparse(x, measurement_plan_tables))
+                    if (
+                        _dc_bk_saved is not None
+                        and H is not None
+                        and is_sparse_matrix(H)
+                        and H.data.size == _dc_bk_saved.size
+                    ):
+                        H.data[:] = _dc_bk_saved
                     w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                    sw_pos_bk = np.sqrt(w_pos_bk)
                     r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
-                    rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
+                    H_bk_sw = _rw_sp_dc_bk(H_bk_cur, sw_pos_bk)
+                    rhs_bk_cur = np.asarray(H_bk_sw.T @ (sw_pos_bk * r_safe_bk), dtype=np.float64).ravel()
                     diag_g_bk = sparse_col_sq_sum(H_bk_cur, w_pos_bk)
                     if diag_g_bk is not None and diag_g_bk.size == rhs_bk_cur.size and np.all(np.isfinite(rhs_bk_cur)):
                         core_cols_bk = np.arange(v_end_bk, dtype=np.intp) if v_end_bk > 0 else None
@@ -7662,8 +7674,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 normal_operand = None
                 gain = None
             if H is not None and H.shape[0] == residual.size and weight.size == residual.size:
-                rhs_chk = np.asarray(H.T @ (weight * residual), dtype=np.float64)
-                dg_chk = sparse_col_sq_sum(H, weight)
+                from secore.se_math import _row_weighted_sparse_matrix as _rw_sp_dc_fin
+
+                w_fin_pos = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                sw_fin_pos = np.sqrt(w_fin_pos)
+                r_fin_safe = np.where(w_fin_pos > 0.0, residual, 0.0)
+                H_fin_sw = _rw_sp_dc_fin(H, sw_fin_pos)
+                rhs_chk_orig = np.asarray(H_fin_sw.T @ (sw_fin_pos * r_fin_safe), dtype=np.float64).ravel()
+                rhs_chk = rhs_chk_orig.copy()
+                dg_chk = sparse_col_sq_sum(H, w_fin_pos)
                 if rhs_chk.size == x.size and dg_chk.size == x.size and self.n_voltage > 0:
                     vc_chk = np.arange(0, self.n_voltage, dtype=np.int64)
                     v_lo_eff = self._effective_voltage_min()
@@ -7680,20 +7699,27 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         aux_g_ok = bool(float(np.max(aux_sv_chk)) <= max(5e-3, 5000.0 * self.tol))
                     if float(np.max(sv_chk)) <= max(1e-4, 100.0 * self.tol) and aux_g_ok:
                         if normal_operand is None and gain is None and H is not None:
-                            sw_dc_fin = np.sqrt(np.maximum(weight, 0.0))
-                            normal_operand = (diags(sw_dc_fin) @ H).T.tocsc()
-                        tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
-                            x,
-                            np.asarray(H.T @ (weight * residual), dtype=np.float64),
-                            normal_operand,
-                            gain,
-                            max(float(step_damping), float(force_lm_damping)),
-                            step_tol_mul=500.0,
-                            H_cur=H,
-                            obj_val=objective,
-                        )
-                        if tan_ok_fin:
-                            converged = True
+                            normal_operand = H_fin_sw.T.tocsc()
+                        try:
+                            tan_ok_fin, _ = _verify_dc_tangent_kkt_converged(
+                                x,
+                                rhs_chk_orig,
+                                normal_operand,
+                                gain,
+                                max(float(step_damping), float(force_lm_damping)),
+                                step_tol_mul=500.0,
+                                H_cur=H,
+                                obj_val=objective,
+                            )
+                            if tan_ok_fin:
+                                converged = True
+                        finally:
+                            if box_pin_cache.get("solver") is not None:
+                                try:
+                                    box_pin_cache["solver"]._reset_pardiso()
+                                except Exception:
+                                    pass
+                                box_pin_cache.clear()
         alm_was_skipped = False
         alm_did_update_x = False
         # 直流全有效母线基尔霍夫功率守恒逐行刚度均衡增广拉格朗日守恒流形投影（置于终末因子刷新之前，确保交付与投影终态严格一致的因子/gain）

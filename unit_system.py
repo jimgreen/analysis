@@ -441,10 +441,10 @@ def normalize_model_named_units(model) -> float:
         i_node = dc_nodes.get(conv.i_node)
         j_node = dc_nodes.get(conv.j_node)
         _scale_power_attrs_in_dict(conv, ("p_set", "i_p", "j_p", "p_min", "p_max", "pmin", "pmax", "s_max", "smax", "rated_capacity"), p_base)
-        i_ctrl = str(getattr(conv, "i_control_type", "") or "").upper()
-        j_ctrl = str(getattr(conv, "j_control_type", "") or "").upper()
+        i_ctrl = str(getattr(conv, "i_control_type", "") or "").strip().upper()
+        j_ctrl = str(getattr(conv, "j_control_type", "") or "").strip().upper()
         if not i_ctrl and not j_ctrl:
-            i_ctrl = str(getattr(conv, "control_type", "P") or "P").upper()
+            i_ctrl = str(getattr(conv, "control_type", "P") or "P").strip().upper()
             j_ctrl = "NONE"
         elif not i_ctrl:
             i_ctrl = "NONE"

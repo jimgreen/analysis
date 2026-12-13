@@ -65,6 +65,7 @@ DEVICE_TYPE_WaterLoad = 62
 DEVICE_TYPE_WaterStorage = 63
 DEVICE_TYPE_HeatSource2 = 64
 DEVICE_TYPE_HeatLoad2 = 65
+DEVICE_TYPE_HeatStorage2 = 66
 
 DEVICE_TYPE_CODES = {
     "ACNode": DEVICE_TYPE_ACNode,
@@ -133,6 +134,7 @@ DEVICE_TYPE_CODES = {
     "WaterStorage": DEVICE_TYPE_WaterStorage,
     "HeatSource2": DEVICE_TYPE_HeatSource2,
     "HeatLoad2": DEVICE_TYPE_HeatLoad2,
+    "HeatStorage2": DEVICE_TYPE_HeatStorage2,
 }
 DEVICE_TYPE_NAMES = {code: name for name, code in DEVICE_TYPE_CODES.items()}
 

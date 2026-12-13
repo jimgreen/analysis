@@ -1207,7 +1207,8 @@ class ACPowerFlowCalc:
         """Convert live ppc device rows into compact node positions and specification arrays."""
         v_set_sum = np.zeros(self.N, dtype=np.float64)
         v_set_count = np.zeros(self.N, dtype=np.int32)
-        theta_set_sum = np.zeros(self.N, dtype=np.float64)
+        theta_sin_sum = np.zeros(self.N, dtype=np.float64)
+        theta_cos_sum = np.zeros(self.N, dtype=np.float64)
         theta_set_count = np.zeros(self.N, dtype=np.int32)
         if gen.size:
             gen_rows = self._ppc_node_rows(gen[:, GEN_COLS["node"]], allow_missing=True)
@@ -1242,11 +1243,9 @@ class ACPowerFlowCalc:
                 np.add.at(v_set_sum, slack_pos, live_gen[slack_mask, GEN_COLS["v_set"]])
                 np.add.at(v_set_count, slack_pos, 1)
                 slack_gen_rows = gen_rows[self.ppc_gen_rows[slack_mask]]
-                np.add.at(
-                    theta_set_sum,
-                    slack_pos,
-                    self.ppc["bus"][slack_gen_rows, BUS_COLS["angle"]],
-                )
+                slack_angles = self.ppc["bus"][slack_gen_rows, BUS_COLS["angle"]]
+                np.add.at(theta_sin_sum, slack_pos, np.sin(slack_angles))
+                np.add.at(theta_cos_sum, slack_pos, np.cos(slack_angles))
                 np.add.at(theta_set_count, slack_pos, 1)
 
             pv_control_mask = (controls == CTRL_PV) & (~auto_slack_mask)
@@ -1300,7 +1299,15 @@ class ACPowerFlowCalc:
                 for _p_i, _orig_sl_map in _by_pos_node_sl.items():
                     if len(_orig_sl_map) >= 2:
                         _sl_items = [
-                            (float(np.mean([pair[0] for pair in _pairs])), float(np.mean([pair[1] for pair in _pairs])))
+                            (
+                                float(np.mean([pair[0] for pair in _pairs])),
+                                float(
+                                    np.arctan2(
+                                        np.mean([np.sin(pair[1]) for pair in _pairs]),
+                                        np.mean([np.cos(pair[1]) for pair in _pairs]),
+                                    )
+                                ),
+                            )
                             for _pairs in _orig_sl_map.values()
                         ]
                         _v0_s, _th0_s = _sl_items[0]
@@ -1364,7 +1371,10 @@ class ACPowerFlowCalc:
             self.V_spec[v_mask] = v_set_sum[v_mask] / v_set_count[v_mask]
         theta_mask = theta_set_count > 0
         if np.any(theta_mask):
-            self.theta_spec[theta_mask] = theta_set_sum[theta_mask] / theta_set_count[theta_mask]
+            # 多平衡机相角采用圆均值 atan2(sum(sin), sum(cos))，杜绝跨 ±π 线性平均引发 180° 反相
+            self.theta_spec[theta_mask] = np.arctan2(
+                theta_sin_sum[theta_mask], theta_cos_sum[theta_mask]
+            )
 
         if load.size:
             load_rows = self._ppc_node_rows(load[:, LOAD_COLS["node"]], allow_missing=True)
@@ -2112,12 +2122,12 @@ class ACPowerFlowCalc:
             seen_ph_nodes = set()
             for p in range(run_rows.size):
                 idx = int(cand[p, ACAC_COLS["idx"]])
-                i_ctrl = ACAC_SIDE_CONTROL_LABEL.get(int(i_code[p]), "PQ")
-                j_ctrl = ACAC_SIDE_CONTROL_LABEL.get(int(j_code[p]), "PQ")
-                if i_ctrl not in ACAC_SIDE_CONTROL_TYPES:
-                    raise ValueError(f"未知 ACACConverter i_control_type: {i_ctrl}")
-                if j_ctrl not in ACAC_SIDE_CONTROL_TYPES:
-                    raise ValueError(f"未知 ACACConverter j_control_type: {j_ctrl}")
+                i_ctrl = ACAC_SIDE_CONTROL_LABEL.get(int(i_code[p]))
+                j_ctrl = ACAC_SIDE_CONTROL_LABEL.get(int(j_code[p]))
+                if i_ctrl is None or i_ctrl not in ACAC_SIDE_CONTROL_TYPES:
+                    raise ValueError(f"未知 ACACConverter i_control_type 编码: {int(i_code[p])}")
+                if j_ctrl is None or j_ctrl not in ACAC_SIDE_CONTROL_TYPES:
+                    raise ValueError(f"未知 ACACConverter j_control_type 编码: {int(j_code[p])}")
                 if (i_ctrl == "PH" and j_ctrl == "PH") or (i_ctrl == "NONE" and j_ctrl == "NONE"):
                     raise ValueError(f"不支持的 ACACConverter 控制组合: i={i_ctrl}, j={j_ctrl}")
                 if (i_ctrl == "NONE" and j_ctrl != "PH") or (j_ctrl == "NONE" and i_ctrl != "PH"):
@@ -4833,6 +4843,22 @@ class ACPowerFlowCalc:
             acac[rows, ACAC_COLS["i_i"]] = i_current
             acac[rows, ACAC_COLS["j_i"]] = j_current
 
+        # 反算并回填因拓扑缩并或同超级母线冗余被剔除出 zero_edges 的闭合零阻抗支路/开关/断路器潮流，
+        # 确保 N-1 安全分析可检测站内母联开关与断路器过载越限。
+        self._backfill_collapsed_ac_zero_edges(
+            bus=bus,
+            gen=gen,
+            load=load,
+            shunt=shunt,
+            branch=branch,
+            transformer=transformer,
+            three_winding_transformer=three_winding_transformer,
+            zero_branch=zero_branch,
+            switch=switch,
+            breaker=breaker,
+            acac=acac,
+        )
+
         self.result = {
             "bus": bus,
             "gen": gen,
@@ -4846,6 +4872,188 @@ class ACPowerFlowCalc:
             "break": breaker,
             "acac": acac,
         }
+
+    def _backfill_collapsed_ac_zero_edges(
+        self,
+        *,
+        bus: np.ndarray,
+        gen: np.ndarray,
+        load: np.ndarray,
+        shunt: np.ndarray,
+        branch: np.ndarray,
+        transformer: np.ndarray,
+        three_winding_transformer: np.ndarray,
+        zero_branch: np.ndarray,
+        switch: np.ndarray,
+        breaker: np.ndarray,
+        acac: np.ndarray,
+    ) -> None:
+        """为缩并至同求解器母线或未入零阻方程组的闭合零阻抗支路/开关/断路器反算精确 KCL 潮流。"""
+        n_bus = int(bus.shape[0])
+        if n_bus == 0:
+            return
+        active_bus = np.zeros(n_bus, dtype=bool)
+        if self.active_node_rows.size:
+            active_bus[self.active_node_rows] = True
+
+        solved_by_type = {0: set(), 1: set(), 2: set()}
+        if self.zero_idx.size and self.zero_type.size:
+            for z_t, z_r in zip(self.zero_type.tolist(), self.zero_idx.tolist()):
+                if z_t in solved_by_type:
+                    solved_by_type[z_t].add(int(z_r))
+
+        miss_type: list[int] = []
+        miss_row: list[int] = []
+        miss_u: list[int] = []
+        miss_v: list[int] = []
+        for edge_code, table, cols, req_closed in (
+            (0, zero_branch, ZERO_BRANCH_COLS, False),
+            (1, switch, SWITCH_COLS, True),
+            (2, breaker, SWITCH_COLS, True),
+        ):
+            if table is None or not table.size:
+                continue
+            i_rows = self._ppc_node_rows(table[:, cols["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(table[:, cols["j_node"]], allow_missing=True)
+            live = (table[:, cols["run_stat"]] == 1) & (i_rows >= 0) & (j_rows >= 0)
+            if req_closed:
+                live &= table[:, cols["closed_status"]] == 1
+            if not np.any(live):
+                continue
+            solved_set = solved_by_type[edge_code]
+            for r_idx in np.flatnonzero(live).tolist():
+                if r_idx in solved_set:
+                    continue
+                u_r = int(i_rows[r_idx])
+                v_r = int(j_rows[r_idx])
+                if u_r == v_r or not (active_bus[u_r] and active_bus[v_r]):
+                    continue
+                miss_type.append(edge_code)
+                miss_row.append(r_idx)
+                miss_u.append(u_r)
+                miss_v.append(v_r)
+        if not miss_row:
+            return
+
+        # 统计各原始物理节点向闭合零阻抗子网净注入的复功率 S_net = S_gen - S_load - S_consume - S_out
+        s_net = np.zeros(n_bus, dtype=np.complex128)
+        if gen.size and self.ppc_gen_rows.size:
+            g_rows = self._ppc_node_rows(gen[self.ppc_gen_rows, GEN_COLS["node"]], allow_missing=True)
+            ok = (g_rows >= 0) & (g_rows < n_bus)
+            if np.any(ok):
+                gr_ok = self.ppc_gen_rows[ok]
+                np.add.at(s_net, g_rows[ok], gen[gr_ok, GEN_COLS["p"]] + 1j * gen[gr_ok, GEN_COLS["q"]])
+        if load.size and self.ppc_load_rows.size:
+            l_rows = self._ppc_node_rows(load[self.ppc_load_rows, LOAD_COLS["node"]], allow_missing=True)
+            ok = (l_rows >= 0) & (l_rows < n_bus)
+            if np.any(ok):
+                lr_ok = self.ppc_load_rows[ok]
+                np.add.at(s_net, l_rows[ok], -(load[lr_ok, LOAD_COLS["p"]] + 1j * load[lr_ok, LOAD_COLS["q"]]))
+        if shunt.size and self.ppc_shunt_rows.size:
+            sh_rows = self._ppc_node_rows(shunt[self.ppc_shunt_rows, SHUNT_COLS["node"]], allow_missing=True)
+            ok = (sh_rows >= 0) & (sh_rows < n_bus)
+            if np.any(ok):
+                sr_ok = self.ppc_shunt_rows[ok]
+                sh_ctrl = shunt[sr_ok, SHUNT_COLS["control_type"]].astype(np.int32, copy=False)
+                is_adm = (sh_ctrl == SHUNT_B) | (sh_ctrl == SHUNT_Z)
+                sp = shunt[sr_ok, SHUNT_COLS["p"]]
+                sq = shunt[sr_ok, SHUNT_COLS["q"]]
+                # 导纳型 shunt_p/q 为消耗；SHUNT_Q/V 的 shunt_p 为消耗、shunt_q 为发出注入
+                s_sh = -sp + 1j * np.where(is_adm, -sq, sq)
+                np.add.at(s_net, sh_rows[ok], s_sh)
+        for tbl, cols in ((branch, BRANCH_COLS), (transformer, TRANSFORMER_COLS)):
+            if tbl is None or not tbl.size:
+                continue
+            live_e = tbl[:, cols["run_stat"]] == 1
+            if not np.any(live_e):
+                continue
+            er = np.flatnonzero(live_e)
+            ir = self._ppc_node_rows(tbl[er, cols["i_node"]], allow_missing=True)
+            jr = self._ppc_node_rows(tbl[er, cols["j_node"]], allow_missing=True)
+            oki = (ir >= 0) & (ir < n_bus)
+            okj = (jr >= 0) & (jr < n_bus)
+            if np.any(oki):
+                np.add.at(s_net, ir[oki], -(tbl[er[oki], cols["i_p"]] + 1j * tbl[er[oki], cols["i_q"]]))
+            if np.any(okj):
+                np.add.at(s_net, jr[okj], -(tbl[er[okj], cols["j_p"]] + 1j * tbl[er[okj], cols["j_q"]]))
+        if three_winding_transformer is not None and three_winding_transformer.size:
+            cols3 = THREE_WINDING_TRANSFORMER_COLS
+            live_3 = three_winding_transformer[:, cols3["run_stat"]] == 1
+            if np.any(live_3):
+                er3 = np.flatnonzero(live_3)
+                for term in ("i", "j", "k"):
+                    tr = self._ppc_node_rows(three_winding_transformer[er3, cols3[f"{term}_node"]], allow_missing=True)
+                    okt = (tr >= 0) & (tr < n_bus)
+                    if np.any(okt):
+                        np.add.at(
+                            s_net,
+                            tr[okt],
+                            -(
+                                three_winding_transformer[er3[okt], cols3[f"{term}_p"]]
+                                + 1j * three_winding_transformer[er3[okt], cols3[f"{term}_q"]]
+                            ),
+                        )
+        if acac is not None and acac.size and self.N_acac:
+            ar = self.acac_row_pos
+            ir = self._ppc_node_rows(acac[ar, ACAC_COLS["i_node"]], allow_missing=True)
+            jr = self._ppc_node_rows(acac[ar, ACAC_COLS["j_node"]], allow_missing=True)
+            oki = (ir >= 0) & (ir < n_bus)
+            okj = (jr >= 0) & (jr < n_bus)
+            if np.any(oki):
+                np.add.at(s_net, ir[oki], -(acac[ar[oki], ACAC_COLS["i_p"]] + 1j * acac[ar[oki], ACAC_COLS["i_q"]]))
+            if np.any(okj):
+                np.add.at(s_net, jr[okj], -(acac[ar[okj], ACAC_COLS["j_p"]] + 1j * acac[ar[okj], ACAC_COLS["j_q"]]))
+        # 计入已由外部混联换流器（如 DCAC）挂接在原始物理母线上的复功率
+        ext_bus_p = getattr(self, "_external_ac_bus_p_injection", None)
+        ext_bus_q = getattr(self, "_external_ac_bus_q_injection", None)
+        if ext_bus_p is not None and ext_bus_q is not None:
+            ep_arr = np.asarray(ext_bus_p, dtype=np.float64)
+            eq_arr = np.asarray(ext_bus_q, dtype=np.float64)
+            if ep_arr.size == n_bus and eq_arr.size == n_bus:
+                s_net -= ep_arr + 1j * eq_arr
+        # 计入已进入 zero_edges 并已解出的零阻抗边（edge_code 0/1/2）
+        for edge_code, table, cols in (
+            (0, zero_branch, ZERO_BRANCH_COLS),
+            (1, switch, SWITCH_COLS),
+            (2, breaker, SWITCH_COLS),
+        ):
+            solved_rows = solved_by_type[edge_code]
+            if not solved_rows or table is None or not table.size:
+                continue
+            sr_arr = np.asarray(sorted(solved_rows), dtype=np.int64)
+            ir = self._ppc_node_rows(table[sr_arr, cols["i_node"]], allow_missing=True)
+            jr = self._ppc_node_rows(table[sr_arr, cols["j_node"]], allow_missing=True)
+            s_z = table[sr_arr, cols["p"]] + 1j * table[sr_arr, cols["q"]]
+            oki = (ir >= 0) & (ir < n_bus)
+            okj = (jr >= 0) & (jr < n_bus)
+            if np.any(oki):
+                np.add.at(s_net, ir[oki], -s_z[oki])
+            if np.any(okj):
+                np.add.at(s_net, jr[okj], s_z[okj])
+
+        from lfcore.common import solve_collapsed_zero_edge_flows
+
+        u_arr = np.asarray(miss_u, dtype=np.int64)
+        v_arr = np.asarray(miss_v, dtype=np.int64)
+        s_flows = solve_collapsed_zero_edge_flows(u_arr, v_arr, s_net)
+        vm_u = bus[u_arr, BUS_COLS["voltage"]]
+        i_flows = np.divide(
+            np.abs(s_flows),
+            vm_u,
+            out=np.zeros(s_flows.size, dtype=np.float64),
+            where=vm_u > self.min_voltage,
+        )
+        tables_map = {
+            0: (zero_branch, ZERO_BRANCH_COLS["p"], ZERO_BRANCH_COLS["q"], ZERO_BRANCH_COLS["current"]),
+            1: (switch, SWITCH_COLS["p"], SWITCH_COLS["q"], SWITCH_COLS["current"]),
+            2: (breaker, SWITCH_COLS["p"], SWITCH_COLS["q"], SWITCH_COLS["current"]),
+        }
+        for k_idx, (ec, r_idx) in enumerate(zip(miss_type, miss_row)):
+            tbl, pc, qc, cc = tables_map[ec]
+            sf = s_flows[k_idx]
+            tbl[r_idx, pc] = float(sf.real)
+            tbl[r_idx, qc] = float(sf.imag)
+            tbl[r_idx, cc] = float(i_flows[k_idx])
 
 def print_ac_result(calc: ACPowerFlowCalc, rc: int) -> None:
     for isl in calc.skipped_islands:

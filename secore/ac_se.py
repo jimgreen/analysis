@@ -13418,11 +13418,23 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 box_kkt_stagnation_streak += 1
                 need_bk_streak = 3 if objective_change <= damped_obj_tol else 5
                 if box_kkt_stagnation_streak >= need_bk_streak:
-                    # 在当前推进后的新状态 x 处现算稀疏 H(x) 与 rhs(x)，并通过独立切空间 KKT 核验（不污染外层共享 aat_solver 且兼顾辅助状态）
-                    H_bk_cur = self.jacobian_sparse(x, measurement_plan_tables)
+                    # 在当前推进后的新状态 x 处现算独立稀疏 H_bk_cur 与 rhs(x)，不污染外层共享 CSR 缓冲与 aat_solver
+                    from secore.se_math import _row_weighted_sparse_matrix as _rw_sp_ac_bk
+
+                    _bk_saved_h_data = H.data.copy() if (H is not None and issparse(H)) else None
+                    H_bk_cur = clone_csr_data_shallow(self.jacobian_sparse(x, measurement_plan_tables))
+                    if (
+                        _bk_saved_h_data is not None
+                        and H is not None
+                        and issparse(H)
+                        and H.data.size == _bk_saved_h_data.size
+                    ):
+                        H.data[:] = _bk_saved_h_data
                     w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                    sw_pos_bk = np.sqrt(w_pos_bk)
                     r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
-                    rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
+                    H_bk_sw = _rw_sp_ac_bk(H_bk_cur, sw_pos_bk)
+                    rhs_bk_cur = np.asarray(H_bk_sw.T @ (sw_pos_bk * r_safe_bk), dtype=np.float64).ravel()
                     diag_g_bk = sparse_col_sq_sum(H_bk_cur, w_pos_bk)
                     if diag_g_bk is not None and diag_g_bk.size == rhs_bk_cur.size and np.all(np.isfinite(rhs_bk_cur)):
                         core_cols_bk = np.arange(va_end_bk, dtype=np.intp) if va_end_bk > 0 else None
@@ -14254,19 +14266,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if eg_gn_res.converged:
                             _eg_adopted = True
                             eg_gn_res.iterations = eg_total_iters
-                            _pin_s_eg = box_pin_cache.get("solver") if isinstance(box_pin_cache, dict) else None
-                            if _pin_s_eg is not None and hasattr(_pin_s_eg, "_reset_pardiso"):
-                                try:
-                                    _pin_s_eg._reset_pardiso()
-                                except Exception:
-                                    pass
-                                box_pin_cache.clear()
-                            if curv_aat_solver is not None and hasattr(curv_aat_solver, "_reset_pardiso"):
-                                try:
-                                    curv_aat_solver._reset_pardiso()
-                                except Exception:
-                                    pass
-                                curv_aat_solver = None
+                            _release_ac_local_pardiso()
                             if solve_profile_start is not None:
                                 self._record_profile_time("solve.total", time.perf_counter() - solve_profile_start)
                             return eg_gn_res
@@ -14376,18 +14376,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             normal_solver._last_superlu_factor = None
 
         if not converged and flat_restart_enabled and _max_iter_cap is None:
-            if box_pin_cache.get("solver") is not None:
-                try:
-                    box_pin_cache["solver"]._reset_pardiso()
-                except Exception:
-                    pass
-                box_pin_cache.clear()
-            if curv_aat_solver is not None:
-                try:
-                    curv_aat_solver._reset_pardiso()
-                except Exception:
-                    pass
-                curv_aat_solver = None
+            _release_ac_local_pardiso()
             restart_result = self.estimate(
                 measurements,
                 x0=self._file_state(),
@@ -14834,11 +14823,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
                                     normal_solver._last_superlu_factor = None
                             else:
-                                _pin_s_esc = box_pin_cache.get("solver") if isinstance(box_pin_cache, dict) else None
-                                if _pin_s_esc is not None and hasattr(_pin_s_esc, "_reset_pardiso"):
-                                    _pin_s_esc._reset_pardiso()
-                                if curv_aat_solver is not None and hasattr(curv_aat_solver, "_reset_pardiso"):
-                                    curv_aat_solver._reset_pardiso()
+                                _release_ac_local_pardiso()
                     except Exception as _esc_exc:
                         warn_suppressed_exception("ACStateEstimator.dc_hot_escape", _esc_exc)
 
@@ -14980,7 +14965,23 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 and aat_solver.last_cholmod_factor is not None
                 and int(
                     np.count_nonzero(
-                        (weight * (residual * residual) >= coarse_lb_sq) & coarse_non_pseudo_mask
+                        np.abs(
+                            residual[
+                                coarse_non_pseudo_mask
+                                & np.isfinite(weight)
+                                & (weight > 0.0)
+                                & np.isfinite(residual)
+                            ]
+                        )
+                        * np.sqrt(
+                            weight[
+                                coarse_non_pseudo_mask
+                                & np.isfinite(weight)
+                                & (weight > 0.0)
+                                & np.isfinite(residual)
+                            ]
+                        )
+                        >= math.sqrt(max(float(coarse_lb_sq), 0.0))
                     )
                 )
                 >= 10

@@ -375,7 +375,7 @@ def _build_dc_ppc_from_rows_dict(rows: Dict, source) -> Dict:
                 raw_voltage,
                 raw_vbase,
                 out=np.ones_like(raw_voltage),
-                where=np.abs(raw_vbase) > 1e-12,
+                where=raw_vbase > 1e-12,
             )
         else:
             # 节点表未提供 voltage 列时，默认按标幺 1.0 p.u.（物理电压等于基准电压）初始化

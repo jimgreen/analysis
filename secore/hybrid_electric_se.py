@@ -9056,11 +9056,26 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 box_kkt_stagnation_streak += 1
                 need_bk_streak = 3 if objective_change <= damped_obj_tol else 5
                 if box_kkt_stagnation_streak >= need_bk_streak:
-                    # 在当前推进后的新状态 x 处现算稀疏 H(x) 与 rhs(x)，经独立切空间 KKT 核验（不污染共享 aat_solver 且覆盖辅助状态）
-                    H_bk_cur = self.jacobian_sparse(x, measurements)
+                    # 在当前推进后的新状态 x 处现算独立稀疏 H_bk_cur 并恢复外层 H 缓冲，防止原地覆写共享 CSR 污染后续快照
+                    from secore.se_math import (
+                        _row_weighted_sparse_matrix as _rw_sp_hyb_bk,
+                        clone_csr_data_shallow as _clone_csr_hyb_bk,
+                    )
+
+                    _hyb_bk_saved = H.data.copy() if (H is not None and is_sparse_matrix(H)) else None
+                    H_bk_cur = _clone_csr_hyb_bk(self.jacobian_sparse(x, measurements))
+                    if (
+                        _hyb_bk_saved is not None
+                        and H is not None
+                        and is_sparse_matrix(H)
+                        and H.data.size == _hyb_bk_saved.size
+                    ):
+                        H.data[:] = _hyb_bk_saved
                     w_pos_bk = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                    sw_pos_bk = np.sqrt(w_pos_bk)
                     r_safe_bk = np.where(w_pos_bk > 0.0, residual, 0.0)
-                    rhs_bk_cur = np.asarray(H_bk_cur.T @ (w_pos_bk * r_safe_bk), dtype=np.float64).ravel()
+                    H_bk_sw = _rw_sp_hyb_bk(H_bk_cur, sw_pos_bk)
+                    rhs_bk_cur = np.asarray(H_bk_sw.T @ (sw_pos_bk * r_safe_bk), dtype=np.float64).ravel()
                     diag_g_bk = sparse_col_sq_sum(H_bk_cur, w_pos_bk)
                     if diag_g_bk is not None and diag_g_bk.size == rhs_bk_cur.size and np.all(np.isfinite(rhs_bk_cur)):
                         core_cols_bk = (
@@ -9158,6 +9173,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     tr_ctrl.reset()
                     aa_accel.reset()
                     hyb_plbfgs.reset()
+                    if box_pin_cache.get("solver") is not None:
+                        try:
+                            box_pin_cache["solver"]._reset_pardiso()
+                        except Exception:
+                            pass
                     box_pin_cache.clear()
                     backtrack_streak = 0
                     micro_step_streak = 0
@@ -10179,7 +10199,23 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     and aat_solver.last_cholmod_factor is not None
                     and int(
                         np.count_nonzero(
-                            (weight * (residual * residual) >= coarse_lb_sq) & coarse_non_pseudo_mask
+                            np.abs(
+                                residual[
+                                    coarse_non_pseudo_mask
+                                    & np.isfinite(weight)
+                                    & (weight > 0.0)
+                                    & np.isfinite(residual)
+                                ]
+                            )
+                            * np.sqrt(
+                                weight[
+                                    coarse_non_pseudo_mask
+                                    & np.isfinite(weight)
+                                    & (weight > 0.0)
+                                    & np.isfinite(residual)
+                                ]
+                            )
+                            >= math.sqrt(max(float(coarse_lb_sq), 0.0))
                         )
                     )
                     >= 10
@@ -12685,6 +12721,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     cur_res = result
                     cur_fac = cur_factor
                     norm_arr = None
+                else:
+                    # _unload_bdr_conv_reg 已失效共享因子缓存，即便未替换 result 也严禁将僵尸句柄 cur_fac 重新写回缓存
+                    cur_fac = None
             if (
                 rebind_estimator_caches
                 and cur_res is not None

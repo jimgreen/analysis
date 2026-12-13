@@ -1254,16 +1254,19 @@ class BaseElectricStateEstimator:
             & (w_arr > 0.0)
             & np.isfinite(v_arr)
         )
-        # 排除已被预过滤拦截的物理异常/超限/非有限/死岛行，禁止将其当作健康历史量测拉回补秩
+        # 排除已被预过滤拦截的物理异常/超限/非有限/死岛行，禁止将其当作健康历史量测拉回补秩；
+        # 但放行仅标记原始失活的 REASON_INVALID ("invalid")，保持历史失活量测补秩机制可用。
         pf_reasons = getattr(table, "prefilter_reason", None)
         if pf_reasons is None or len(pf_reasons) != v_arr.size:
             pf_reasons = getattr(self, "_prefilter_reasons", None)
         if pf_reasons is not None and len(pf_reasons) > 0:
+            from secore.meas_prefilter import REASON_INVALID as _PF_REASON_INVALID
+
             pf_arr = np.asarray(pf_reasons, dtype=object)
             n_pf = min(int(pf_arr.size), int(v_arr.size))
             if n_pf > 0:
                 pf_sub = pf_arr[:n_pf]
-                has_pf_reason = (pf_sub != None) & (pf_sub != "")  # noqa: E711
+                has_pf_reason = (pf_sub != None) & (pf_sub != "") & (pf_sub != _PF_REASON_INVALID)  # noqa: E711
                 invalid_mask[:n_pf] &= ~has_pf_reason
         invalid_rows = np.flatnonzero(invalid_mask)
         if invalid_rows.size == 0:

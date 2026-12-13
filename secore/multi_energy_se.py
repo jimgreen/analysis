@@ -456,6 +456,7 @@ class MultiEnergyEstimatorMixin:
     _FLUID_DEVICE_TYPE_ALIASES = {
         "HeatSource2": "HeatSource",
         "HeatLoad2": "HeatLoad",
+        "HeatStorage2": "HeatStorage",
     }
 
     @classmethod
@@ -603,12 +604,12 @@ class MultiEnergyEstimatorMixin:
                         and dc_bus_tbl.ndim == 2
                         and dc_bus_tbl.size > 0
                         and "idx" in DC_BUS_COLS
-                        and "vm" in DC_BUS_COLS
+                        and "voltage" in DC_BUS_COLS
                     ):
                         node_id_dc = int(table[row_idx, node_col])
                         b_rows = np.flatnonzero(dc_bus_tbl[:, DC_BUS_COLS["idx"]].astype(np.int64, copy=False) == node_id_dc)
                         if b_rows.size > 0:
-                            v_cand = float(dc_bus_tbl[int(b_rows[0]), DC_BUS_COLS["vm"]])
+                            v_cand = float(dc_bus_tbl[int(b_rows[0]), DC_BUS_COLS["voltage"]])
                             if np.isfinite(v_cand) and v_cand > 0.0:
                                 v_init = v_cand
                     return float(table[row_idx, columns["i_set"]]) * v_init
@@ -842,11 +843,17 @@ class MultiEnergyEstimatorMixin:
                 heat_network = heat_estimator.network
                 source_pos = int(heat_flow.device_pos)
                 supply_node = int(heat_network.source_supply_node_pos[source_pos])
-                # 仅当该供水节点为纯源端单热源节点（无多热源共点且无上游混流管道，节点度 <= 1）时，
-                # 热源出口温度严格等于节点混合供温；中间汇流节点（度 >= 2）保持独立耦合出口温度列
+                # 仅当该供水节点为纯源端单热源节点（无多热源共点、无上游混流管道、无换热器出口注入，节点度 <= 1）时，
+                # 热源出口温度严格等于节点混合供温；混流节点保持独立耦合出口温度列
                 _ht_deg_supply = int(
                     np.count_nonzero(np.asarray(heat_network.edge_i, dtype=np.int64) == supply_node)
                     + np.count_nonzero(np.asarray(heat_network.edge_j, dtype=np.int64) == supply_node)
+                )
+                _exch_sec_s = getattr(heat_network, "exchanger_secondary_supply", None)
+                _exch_pri_r = getattr(heat_network, "exchanger_primary_return", None)
+                _ht_exch_out_supply = (
+                    (int(np.count_nonzero(np.asarray(_exch_sec_s, dtype=np.int64) == supply_node)) if _exch_sec_s is not None and len(_exch_sec_s) > 0 else 0)
+                    + (int(np.count_nonzero(np.asarray(_exch_pri_r, dtype=np.int64) == supply_node)) if _exch_pri_r is not None and len(_exch_pri_r) > 0 else 0)
                 )
                 supply_node_single_source = (
                     int(
@@ -856,6 +863,7 @@ class MultiEnergyEstimatorMixin:
                     )
                     == 1
                     and _ht_deg_supply <= 1
+                    and _ht_exch_out_supply == 0
                 )
                 return_node = int(heat_network.source_return_node_pos[source_pos])
                 return_temperature_col = (
@@ -1219,9 +1227,15 @@ class MultiEnergyEstimatorMixin:
                 # - T_OUT 控制下若从动端为单位列复用单位列，若为多状态非线性端直接用子域实时函数（control_col=-1），
                 #   仅当从动端在子域为恒定常量（nnz==0，如恒流气负荷）时才分配耦合区独立列。
                 ctrl_ep_row = endpoint_jacobians[item.controlled.provider].getrow(item.controlled.row)
-                ctrl_has_state = bool(ctrl_ep_row.nnz > 0)
+                is_t_out_ctrl = str(coupling.control_type or "").strip().upper() == "T_OUT"
+                # T_OUT 控制下，仅当供水节点为单热源无混流纯源端节点时，节点温度才等于热源出口温度；
+                # 多热源或中间混流节点处须按热源自身设定温度 supply_temperature_set 参与耦合平衡。
+                ctrl_has_state = bool(
+                    ctrl_ep_row.nnz > 0
+                    and ((not is_t_out_ctrl) or bool(getattr(item, "supply_node_single_source", False)))
+                )
                 dep_ep_row = endpoint_jacobians[item.dependent.provider].getrow(item.dependent.row)
-                if str(coupling.control_type or "").strip().upper() == "T_OUT":
+                if is_t_out_ctrl:
                     reused_col = direct_endpoint_state_col(item.dependent)
                     if reused_col >= 0:
                         control_col = reused_col
@@ -1249,8 +1263,12 @@ class MultiEnergyEstimatorMixin:
                 dependent_measurement_rows = (
                     self._multi_energy_endpoint_measurement_rows(item.dependent)
                 )
+                # 仅在单热源无混流节点（未新辟独立出口温度列）时覆写节点供温量测行；
+                # 混流节点处节点供温与单源出口温不同，严禁覆写制造虚假残差。
                 heat_supply_measurement_rows = (
-                    self._multi_energy_endpoint_measurement_rows(item.heat_temperature)
+                    ()
+                    if is_new_coupling_col
+                    else self._multi_energy_endpoint_measurement_rows(item.heat_temperature)
                 )
                 heat_power_measurement_rows = (
                     self._multi_energy_endpoint_measurement_rows(
@@ -2113,7 +2131,7 @@ class MultiEnergyEstimatorMixin:
                     else:
                         src_val = plan.electric_setpoint if is_eh else plan.gas_setpoint
                     t_out = float(state[plan.control_col])
-                    if plan.heat_supply_measurement_rows:
+                    if (not is_new_col) and plan.heat_supply_measurement_rows:
                         values[
                             np.asarray(plan.heat_supply_measurement_rows, dtype=np.int64)
                         ] = t_out
@@ -2422,7 +2440,7 @@ class MultiEnergyEstimatorMixin:
                     is_eh = bool(plan.electric_heat)
                     fixed_src_ctrl = (str(plan.coupling.control_type or "").strip().upper() == ("P" if is_eh else "FLOW"))
                     if fixed_src_ctrl:
-                        if plan.heat_supply_measurement_rows:
+                        if (not is_new_col) and plan.heat_supply_measurement_rows:
                             raw_clr.extend(plan.heat_supply_measurement_rows)
                             c_col_i = int(plan.control_col)
                             for row in plan.heat_supply_measurement_rows:
@@ -5487,15 +5505,15 @@ class MultiEnergyEstimatorMixin:
                                     sync_obj = self._weighted_objective(weight, candidate_residual)
                                     ref_cmp_obj = objective if accepted else previous_objective
                                     if np.isfinite(sync_obj) and sync_obj < ref_cmp_obj * (0.995 if accepted else 1.0) - max(1e-12, 1e-10 * (abs(ref_cmp_obj) + 1.0)):
-                                        base_x_sync = x if not accepted else cand_h_sync
-                                        actual_abs_dx = float(np.max(np.abs(cand_sync - x))) if x.size else 0.0
+                                        _x_base_sync_me = x_iter_start if accepted else x
+                                        actual_abs_dx = float(np.max(np.abs(cand_sync - _x_base_sync_me))) if x.size else 0.0
                                         actual_scaled_dx = (
-                                            float(np.max(np.abs(cand_sync - x) / np.maximum(np.abs(x), 1.0)))
+                                            float(np.max(np.abs(cand_sync - _x_base_sync_me) / np.maximum(np.abs(_x_base_sync_me), 1.0)))
                                             if x.size
                                             else 0.0
                                         )
                                         last_accepted_max_correction = actual_abs_dx
-                                        prev_accepted_step_pu = (cand_sync - x) / me_fixed_scale if x.size else None
+                                        prev_accepted_step_pu = (cand_sync - _x_base_sync_me) / me_fixed_scale if x.size else None
                                         x = cand_sync
                                         z_est, candidate_z_est = candidate_z_est, z_est
                                         residual, candidate_residual = candidate_residual, residual
@@ -5504,6 +5522,11 @@ class MultiEnergyEstimatorMixin:
                                         step_scale = max(step_scale, step_h_sync)
                                         accepted = True
                                         stationary = False
+                                        me_prev_factor_clean_unscaled = False
+                                        me_last_H_frozen = None
+                                        me_last_H_eff_frozen = None
+                                        _me_solve_state["clean_unscaled"] = False
+                                        _me_solve_state["H_eff"] = None
                                         break
                     except Exception as _sup_exc:
                         warn_suppressed_exception("多能热力因果同步试探", _sup_exc)
@@ -5548,7 +5571,12 @@ class MultiEnergyEstimatorMixin:
                             candidate_z_est[:] = self._evaluate_multi_energy(_cand_gp_me)[rows]
                             self._multi_energy_measurement_residual(candidate_z_est, measurement_rows=rows, out=candidate_residual)
                             _gp_obj_me = self._weighted_objective(weight, candidate_residual)
-                            if np.isfinite(_gp_obj_me) and _gp_obj_me < _ref_gp_obj_me - max(1.0e-12, 1.0e-6 * (abs(_ref_gp_obj_me) + 1.0)):
+                            _gp_need_drop_me = (
+                                max(1.0e-12, 1.0e-3 * (abs(_ref_gp_obj_me) + 1.0))
+                                if accepted
+                                else max(1.0e-12, 1.0e-6 * (abs(_ref_gp_obj_me) + 1.0))
+                            )
+                            if np.isfinite(_gp_obj_me) and _gp_obj_me < _ref_gp_obj_me - _gp_need_drop_me:
                                 x_iter_start = _x_base_gp_me
                                 actual_abs_dx = float(np.max(np.abs(_cand_gp_me - _x_base_gp_me))) if x.size else 0.0
                                 actual_scaled_dx = (
@@ -5572,7 +5600,8 @@ class MultiEnergyEstimatorMixin:
                                 _me_solve_state["clean_unscaled"] = False
                                 _me_solve_state["H_eff"] = None
                                 break
-                        except Exception:
+                        except Exception as _gp_me_exc:
+                            warn_suppressed_exception("多能线搜索受阻GP热力投影", _gp_me_exc)
                             continue
 
                 # 多能联合混合列式二次本构奇点 Predictor-Corrector 精确割线重解：
@@ -12759,6 +12788,39 @@ class MultiEnergyEstimatorMixin:
                     _cand_g_pp = int(rows[_pick_loc_pp])
                     _trial_rows_pp = np.delete(rows, _pick_loc_pp)
                     _snap_pp = _snapshot_me_fluid_states()
+                    _snap_pp_fac = (
+                        self._last_factor_snapshot,
+                        self._last_estimate_cholmod_factor,
+                        self._last_estimate_linear_factor,
+                        self._last_estimate_aat_runtime,
+                        self.multi_energy_observability_result,
+                        self._multi_energy_observability_cache,
+                    )
+                    _snap_pp_res = self.multi_energy_estimate_result
+
+                    def _rollback_pp_th_trial() -> None:
+                        _restore_me_fluid_states(_snap_pp)
+                        _pp_sh_h = getattr(self, "_bdr_shared_aat_holder", None)
+                        if _pp_sh_h is not None:
+                            _pp_sh_s = _pp_sh_h.get("solver") if isinstance(_pp_sh_h, dict) else None
+                            if _pp_sh_s is not None and hasattr(_pp_sh_s, "invalidate_cached_factor"):
+                                _pp_sh_s.invalidate_cached_factor()
+                            self._last_factor_snapshot = None
+                            self._last_estimate_cholmod_factor = None
+                            self._last_estimate_linear_factor = None
+                            self._last_estimate_aat_runtime = None
+                        else:
+                            (
+                                self._last_factor_snapshot,
+                                self._last_estimate_cholmod_factor,
+                                self._last_estimate_linear_factor,
+                                self._last_estimate_aat_runtime,
+                            ) = _snap_pp_fac[:4]
+                        self.multi_energy_observability_result = _snap_pp_fac[4]
+                        self._multi_energy_observability_cache = _snap_pp_fac[5]
+                        self.multi_energy_estimate_result = _snap_pp_res
+                        me_inc_state["ctx"] = None
+
                     try:
                         _res_pp = self._estimate_multi_energy(
                             x0=result.x.copy(),
@@ -12768,7 +12830,7 @@ class MultiEnergyEstimatorMixin:
                             observability=None,
                             _hint_lm_damping=0.0,
                             _max_iter_cap=min(int(self.max_iter), 60),
-                            _skip_terminal_alm=False,
+                            _skip_terminal_alm=True,
                             _allow_bdr_inexact_stop=False,
                         )
                         if _res_pp is not None and np.isfinite(_res_pp.objective) and _res_pp.x is not None and np.all(np.isfinite(_res_pp.x)):
@@ -12778,8 +12840,7 @@ class MultiEnergyEstimatorMixin:
                                 allow_robust_kkt_cert=True,
                             )
                     except BaseException:
-                        _restore_me_fluid_states(_snap_pp)
-                        me_inc_state["ctx"] = None
+                        _rollback_pp_th_trial()
                         raise
                     _obj_pp_cur = float(result.objective) if np.isfinite(result.objective) else np.inf
                     _w_pp_row = float(self._multi_energy_weight[_cand_g_pp])
@@ -12815,8 +12876,7 @@ class MultiEnergyEstimatorMixin:
                         rows = _trial_rows_pp
                         result = _res_pp
                     else:
-                        _restore_me_fluid_states(_snap_pp)
-                        me_inc_state["ctx"] = None
+                        _rollback_pp_th_trial()
                         break
             # BDR 删后保秩弱先验补锚闭环（Post-BDR Lost-Anchor Sub-Island Closure）：
             # 置于终端守恒流形投影之后，确保投影闭合零流量/边界后新暴露的失锚孤岛也能被精确捕获；
@@ -13072,7 +13132,7 @@ class MultiEnergyEstimatorMixin:
                             observability=None,
                             _hint_lm_damping=0.0,
                             _max_iter_cap=None,
-                            _skip_terminal_alm=False,
+                            _skip_terminal_alm=True,
                             _allow_bdr_inexact_stop=False,
                         )
                         _proj_rk = None

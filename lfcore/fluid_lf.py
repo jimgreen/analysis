@@ -484,7 +484,37 @@ class FluidPowerFlowCalc:
         self.network.fixed_temperature_state_pos = np.empty(0, dtype=np.int64)
         self.network.fixed_temperature = np.empty(0, dtype=np.float64)
         self.network.free_node_pos = np.empty(0, dtype=np.int64)
+        self.network.free_state_by_node = np.empty(0, dtype=np.int64)
+        self.network.regulated_state_by_edge = np.empty(0, dtype=np.int64)
         self.network.pressure_source_group_nodes = np.empty(0, dtype=np.int64)
+        self.network.pressure_source_groups = []
+        self.network.pressure_source_group_by_source = np.empty(0, dtype=np.int64)
+        self.network.balance_node_pos = np.empty(0, dtype=np.int64)
+        self.network.balance_row_by_node = np.empty(0, dtype=np.int64)
+        self.network.source_explicit_return = np.empty(0, dtype=bool)
+        self.network.load_explicit_return = np.empty(0, dtype=bool)
+        self.network.supply_temperature_state_by_node = np.empty(0, dtype=np.int64)
+        self.network.return_temperature_state_by_node = np.empty(0, dtype=np.int64)
+        self.network.temperature_state_count = 0
+        self.network.initial_temperature_state = np.empty(0, dtype=np.float64)
+        self.network.source_supply_temperature_set = np.empty(0, dtype=np.float64)
+        self.network.source_return_temperature_set = np.empty(0, dtype=np.float64)
+        self.network.source_supply_temperature = np.empty(0, dtype=np.float64)
+        self.network.source_enthalpy_set = np.empty(0, dtype=np.float64)
+        self.network.load_condensate_enthalpy = np.empty(0, dtype=np.float64)
+        self.network.exchanger_name = np.empty(0, dtype=object)
+        self.network.exchanger_primary_supply = np.empty(0, dtype=np.int64)
+        self.network.exchanger_primary_return = np.empty(0, dtype=np.int64)
+        self.network.exchanger_secondary_return = np.empty(0, dtype=np.int64)
+        self.network.exchanger_secondary_supply = np.empty(0, dtype=np.int64)
+        self.network.exchanger_primary_flow = np.empty(0, dtype=np.float64)
+        self.network.exchanger_secondary_flow = np.empty(0, dtype=np.float64)
+        self.network.exchanger_heat_transfer = np.empty(0, dtype=np.float64)
+        self.network.node_pos_by_idx = {}
+        self.network.source_pos_by_name = {}
+        self.network.storage_pos_by_name = {}
+        self.network.load_pos_by_name = {}
+        self.network.exchanger_pos_by_name = {}
         self.hydraulic_state_count = 0
         self.base_pressure_source_group_flow = 0
         self.base_temperature = 0

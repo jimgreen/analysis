@@ -852,3 +852,112 @@ def select_safe_zero_impedance_edges(
             union(ra, rb)
             accepted[k] = True
     return accepted
+
+
+def solve_collapsed_zero_edge_flows(
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    node_net_injection: np.ndarray,
+) -> np.ndarray:
+    """按连通分量在闭合零阻抗边网络上求解最小二范数 KCL 支路流（支持实数与复数）。
+
+    对于树状或单开关拓扑给出唯一精确物理流；对于并联/环形闭合开关组给出等电导极限下的
+    图拉普拉斯最小二范数解（并联双断路器精确均分）。输入 ``node_net_injection[r]`` 为物理
+    节点 ``r`` 向缺失闭合零阻抗子网净注入的功率（或电流），返回每条边从 ``edge_u[e]`` 流向
+    ``edge_v[e]`` 的流量。
+    """
+    u_arr = np.asarray(edge_u, dtype=np.int64).ravel()
+    v_arr = np.asarray(edge_v, dtype=np.int64).ravel()
+    m = int(u_arr.size)
+    inj = np.asarray(node_net_injection)
+    out_dtype = np.complex128 if np.iscomplexobj(inj) else np.float64
+    flows = np.zeros(m, dtype=out_dtype)
+    if m == 0:
+        return flows
+
+    # 收集涉及节点并按并查集拆分连通分量
+    uniq_nodes = np.unique(np.concatenate((u_arr, v_arr)))
+    n_loc = int(uniq_nodes.size)
+    if n_loc < 2:
+        return flows
+    loc_u = np.searchsorted(uniq_nodes, u_arr)
+    loc_v = np.searchsorted(uniq_nodes, v_arr)
+
+    parent = list(range(n_loc))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in zip(loc_u.tolist(), loc_v.tolist()):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    comp_edges: dict[int, list[int]] = {}
+    for e_idx in range(m):
+        root = _find(int(loc_u[e_idx]))
+        comp_edges.setdefault(root, []).append(e_idx)
+
+    for e_list in comp_edges.values():
+        e_idx_arr = np.asarray(e_list, dtype=np.int64)
+        eu = loc_u[e_idx_arr]
+        ev = loc_v[e_idx_arr]
+        c_nodes = np.unique(np.concatenate((eu, ev)))
+        k = int(c_nodes.size)
+        if k < 2:
+            continue
+        b_vec = np.asarray(inj[uniq_nodes[c_nodes]], dtype=out_dtype)
+        # 扣除极小数值不平衡均值，保证右端严格处于图拉普拉斯值域
+        b_vec = b_vec - np.mean(b_vec)
+        if float(np.max(np.abs(b_vec))) <= 1.0e-15:
+            continue
+        cu = np.searchsorted(c_nodes, eu)
+        cv = np.searchsorted(c_nodes, ev)
+        if k == 2:
+            # 2 节点并联闭合开关 O(1) 精确均分
+            mc = float(e_idx_arr.size)
+            f01 = 0.5 * (b_vec[0] - b_vec[1]) / mc
+            flows[e_idx_arr] = np.where(cu == 0, f01, -f01)
+            continue
+        if k <= 128:
+            L = np.zeros((k, k), dtype=np.float64)
+            np.add.at(L, (cu, cu), 1.0)
+            np.add.at(L, (cv, cv), 1.0)
+            np.add.at(L, (cu, cv), -1.0)
+            np.add.at(L, (cv, cu), -1.0)
+            L_red = L[1:, 1:]
+            psi = np.zeros(k, dtype=out_dtype)
+            try:
+                if np.iscomplexobj(b_vec):
+                    psi[1:] = np.linalg.solve(L_red, b_vec[1:].real) + 1j * np.linalg.solve(L_red, b_vec[1:].imag)
+                else:
+                    psi[1:] = np.linalg.solve(L_red, b_vec[1:])
+            except np.linalg.LinAlgError:
+                psi[1:] = np.linalg.lstsq(L_red, b_vec[1:], rcond=None)[0]
+            flows[e_idx_arr] = psi[cu] - psi[cv]
+        else:
+            from scipy.sparse import coo_matrix
+            from scipy.sparse.linalg import spsolve
+
+            rows_l = np.concatenate((cu, cv, cu, cv))
+            cols_l = np.concatenate((cu, cv, cv, cu))
+            vals_l = np.concatenate(
+                (
+                    np.ones(cu.size, dtype=np.float64),
+                    np.ones(cv.size, dtype=np.float64),
+                    -np.ones(cu.size, dtype=np.float64),
+                    -np.ones(cv.size, dtype=np.float64),
+                )
+            )
+            L_sp = coo_matrix((vals_l, (rows_l, cols_l)), shape=(k, k)).tocsc()
+            L_red_sp = L_sp[1:, 1:].tocsc()
+            psi = np.zeros(k, dtype=out_dtype)
+            if np.iscomplexobj(b_vec):
+                psi[1:] = spsolve(L_red_sp, b_vec[1:].real) + 1j * spsolve(L_red_sp, b_vec[1:].imag)
+            else:
+                psi[1:] = spsolve(L_red_sp, b_vec[1:])
+            flows[e_idx_arr] = psi[cu] - psi[cv]
+    return flows

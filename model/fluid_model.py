@@ -936,7 +936,10 @@ class FluidNetwork:
             # balancing output required to hold that pressure.
             self.source_is_pressure_controlled |= self.source_is_storage
         self.source_pressure_set = np.asarray([item.pressure_set for item in self.sources], dtype=np.float64)
-        self.source_flow_set = np.asarray([item.flow_set for item in self.sources], dtype=np.float64)
+        self.source_flow_set = np.asarray(
+            [_finite_ge(item.flow_set, -np.inf, f"source {item.name} flow_set") for item in self.sources],
+            dtype=np.float64,
+        )
         self.source_alpha = np.asarray(
             [_finite_ge(item.alpha, 0.0, f"source {item.name} alpha") for item in self.sources],
             dtype=np.float64,
@@ -962,7 +965,11 @@ class FluidNetwork:
             dtype=np.float64,
         )
         self.load_condensate_enthalpy = np.asarray(
-            [item.condensate_enthalpy for item in self.loads], dtype=np.float64
+            [
+                _finite_ge(item.condensate_enthalpy, -np.inf, f"load {item.name} condensate_enthalpy")
+                for item in self.loads
+            ],
+            dtype=np.float64,
         )
         self.exchanger_name = np.asarray([item.name for item in self.heat_exchangers], dtype=object)
         self.exchanger_pos_by_name = {
@@ -1479,8 +1486,12 @@ def _parse_storages(model, prefix: str, thermal: bool) -> List[FluidStorage]:
             _float(node, "p_set", 1.0),
         )
         for node in _model_rows(model, *(f"{alias}Node" for alias in _prefix_aliases(prefix)))
+        if _int(node, "run_stat", 1) == 1
     }
-    for row in _model_rows(model, *(f"{alias}Storage" for alias in _prefix_aliases(prefix))):
+    storage_table_names = [f"{alias}Storage" for alias in _prefix_aliases(prefix)]
+    if thermal and prefix == "Heat":
+        storage_table_names.append("HeatStorage2")
+    for row in _model_rows(model, *storage_table_names):
         max_charge_flow = abs(_float(row, "max_charge_flow", np.inf))
         max_discharge_flow = abs(_float(row, "max_discharge_flow", np.inf))
         legacy_temperature = _float(

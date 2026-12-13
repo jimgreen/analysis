@@ -1035,10 +1035,7 @@ def _try_parse_meas_ppc_bulk_bytes(
             device_type_arr = dt_labels[dt_local_id_arr]
             device_name_arr = device_names_arr[device_name_id]
             mt_labels = np.asarray(
-                [
-                    tok.decode("utf8") if _MEAS_TYPE_CODES_BYTES.get(tok, 0) != 0 else tok.decode("utf8").upper()
-                    for tok in mt_local_tokens
-                ],
+                [tok.decode("utf8").strip().upper() for tok in mt_local_tokens],
                 dtype=object,
             )
             meas_type_arr = mt_labels[mt_local_id_arr]
@@ -1658,8 +1655,19 @@ def build_meas_ppc_from_table(
         else np.asarray([], dtype=object)
     )
     if row_count and int(device_name_array.size) == row_count:
-        device_names, device_name_id = np.unique(device_name_array, return_inverse=True)
-        device_name_id = device_name_id.astype(np.int64, copy=False)
+        # 兼容 device_name 混含 str/int 等异构类型：采用类型安全字典保序去重，避免 np.unique 比较 str/int 抛 TypeError
+        _name_to_id: Dict[Tuple[type, Any], int] = {}
+        _unique_names: List[Any] = []
+        device_name_id = np.empty(row_count, dtype=np.int64)
+        for _i, _raw_nm in enumerate(device_name_array.tolist()):
+            _k = (type(_raw_nm), _raw_nm)
+            _nid = _name_to_id.get(_k)
+            if _nid is None:
+                _nid = len(_unique_names)
+                _name_to_id[_k] = _nid
+                _unique_names.append(_raw_nm)
+            device_name_id[_i] = _nid
+        device_names = np.asarray(_unique_names, dtype=object)
     elif row_count:
         dn_id = getattr(table, "device_name_id", None)
         if dn_id is not None and int(np.asarray(dn_id).size) == row_count:

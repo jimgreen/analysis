@@ -149,7 +149,11 @@ def read_constraints(limit_file: str | Path) -> dict[str, dict[int, dict[str, fl
     book = EBook(limit_file)
     constraints: dict[str, dict[int, dict[str, float]]] = {}
     for raw_table_name, block in book.data.items():
-        base_name = str(raw_table_name).split()[0] if str(raw_table_name).strip() else str(raw_table_name)
+        base_name = (
+            str(raw_table_name).split("::", 1)[0].split()[0].strip()
+            if str(raw_table_name).strip()
+            else str(raw_table_name)
+        )
         table_name = _normalize_constraint_table_name(base_name)
         table = constraints.setdefault(table_name, {})
         for row in block.data:
@@ -720,7 +724,11 @@ def _contingency_rows(model_file: str | Path) -> Iterable[tuple[str, str, int, s
     book = EBook(model_file)
     blocks_by_base: dict[str, list] = {}
     for raw_name, blk in book.data.items():
-        base_name = str(raw_name).split()[0] if str(raw_name).strip() else str(raw_name)
+        base_name = (
+            str(raw_name).split("::", 1)[0].split()[0].strip()
+            if str(raw_name).strip()
+            else str(raw_name)
+        )
         blocks_by_base.setdefault(base_name, []).append(blk)
     for table, source_table in _CONTINGENCY_TABLES:
         blocks = blocks_by_base.get(table)
@@ -818,7 +826,12 @@ def _write_outage_case(src_file: str | Path, dst_file: str | Path, table: str, i
     matched_blocks = [
         blk
         for raw_name, blk in book.data.items()
-        if (str(raw_name).split()[0] if str(raw_name).strip() else str(raw_name)) == table
+        if (
+            str(raw_name).split("::", 1)[0].split()[0].strip()
+            if str(raw_name).strip()
+            else str(raw_name)
+        )
+        == table
     ]
     if not matched_blocks:
         raise ValueError(f"contingency table not found: {table}")

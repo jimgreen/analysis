@@ -158,6 +158,7 @@ SUPPORTED_MEASUREMENT_TYPES = frozenset(
 _DEVICE_TYPE_ALIASES = {
     "HeatSource2": "HeatSource",
     "HeatLoad2": "HeatLoad",
+    "HeatStorage2": "HeatStorage",
 }
 
 
@@ -1259,17 +1260,30 @@ class FluidStateEstimator:
         sel_arr = np.asarray(filtered_edges, dtype=np.int64)
         reg_law_mtc = int(MEAS_TYPE_CODES.get("REG_LAW", MEAS_TYPE_REG_LAW))
         ctrl_dt = self._controller_device_type()
-        ctrl_dtc = int(DEVICE_TYPE_CODES.get(ctrl_dt, 0))
+        valve_dt = f"{net.prefix}Valve"
+        pipe_dt = f"{net.prefix}Pipe"
+        dev_types_e: List[str] = []
+        dev_type_codes_e: List[int] = []
+        for ep in filtered_edges:
+            ek_u = str(net.edge_kind[ep]).upper()
+            if ek_u == "VALVE":
+                dt_ep = valve_dt
+            elif ek_u == "PIPE":
+                dt_ep = pipe_dt
+            else:
+                dt_ep = ctrl_dt
+            dev_types_e.append(dt_ep)
+            dev_type_codes_e.append(int(DEVICE_TYPE_CODES.get(dt_ep, 0)))
         names_e = [str(net.edge_name[ep]) for ep in filtered_edges]
         n_reg_law = len(filtered_edges)
         # 使用独立量测类型 REG_LAW（与无源管混合本构 PIPE_LAW 彻底解耦），权重 1e4 且受 BDR 硬保护
         self._append_virtual_constraint_measurements(
             names=[f"constraint_reg_law_{nm}" for nm in names_e],
-            device_types=[ctrl_dt] * n_reg_law,
+            device_types=dev_types_e,
             device_names=names_e,
             meas_types=["REG_LAW"] * n_reg_law,
             weights=np.full(n_reg_law, 1.0e4, dtype=np.float64),
-            device_type_codes=np.full(n_reg_law, ctrl_dtc, dtype=np.int16),
+            device_type_codes=np.asarray(dev_type_codes_e, dtype=np.int16),
             meas_type_codes=np.full(n_reg_law, reg_law_mtc, dtype=np.int16),
             device_pos=sel_arr,
         )
@@ -3926,7 +3940,13 @@ class FluidStateEstimator:
                             np.count_nonzero(np.asarray(net.edge_i, dtype=np.int64) == supply_node)
                             + np.count_nonzero(np.asarray(net.edge_j, dtype=np.int64) == supply_node)
                         )
-                        if n_src_at_sup > 1 or deg_sup >= 2:
+                        exch_sec_sup = getattr(net, "exchanger_secondary_supply", None)
+                        exch_pri_ret = getattr(net, "exchanger_primary_return", None)
+                        exch_out_sup = (
+                            (int(np.count_nonzero(np.asarray(exch_sec_sup, dtype=np.int64) == supply_node)) if exch_sec_sup is not None and len(exch_sec_sup) > 0 else 0)
+                            + (int(np.count_nonzero(np.asarray(exch_pri_ret, dtype=np.int64) == supply_node)) if exch_pri_ret is not None and len(exch_pri_ret) > 0 else 0)
+                        )
+                        if n_src_at_sup > 1 or deg_sup >= 2 or exch_out_sup > 0:
                             t_sset = float(net.source_supply_temperature_set[pos])
                             if np.isfinite(t_sset):
                                 t_sup_use = t_sset
@@ -4922,7 +4942,13 @@ class FluidStateEstimator:
                             np.count_nonzero(np.asarray(net.edge_i, dtype=np.int64) == supply_node)
                             + np.count_nonzero(np.asarray(net.edge_j, dtype=np.int64) == supply_node)
                         )
-                        if n_src_at_sup_j > 1 or deg_sup_j >= 2:
+                        exch_sec_sup_j = getattr(net, "exchanger_secondary_supply", None)
+                        exch_pri_ret_j = getattr(net, "exchanger_primary_return", None)
+                        exch_out_sup_j = (
+                            (int(np.count_nonzero(np.asarray(exch_sec_sup_j, dtype=np.int64) == supply_node)) if exch_sec_sup_j is not None and len(exch_sec_sup_j) > 0 else 0)
+                            + (int(np.count_nonzero(np.asarray(exch_pri_ret_j, dtype=np.int64) == supply_node)) if exch_pri_ret_j is not None and len(exch_pri_ret_j) > 0 else 0)
+                        )
+                        if n_src_at_sup_j > 1 or deg_sup_j >= 2 or exch_out_sup_j > 0:
                             t_sset_j = float(net.source_supply_temperature_set[pos])
                             if np.isfinite(t_sset_j):
                                 t_sup_j = t_sset_j
@@ -14033,7 +14059,7 @@ class FluidStateEstimator:
                             _weight_override=cur_weight,
                             _hint_lm_damping=0.0,
                             _max_iter_cap=min(int(self.max_iter), 60),
-                            _skip_terminal_alm=False,
+                            _skip_terminal_alm=True,
                             _allow_bdr_inexact_stop=False,
                         )
                         if _res_fpp is not None and np.isfinite(_res_fpp.objective) and _res_fpp.x is not None and np.all(np.isfinite(_res_fpp.x)):

@@ -168,6 +168,19 @@ def _reset_robust_handoff_flags(target_result: Any) -> None:
             setattr(target_result, _flag_name, _flag_val)
 
 
+def _safe_weighted_sq_sum(weights: np.ndarray, residual: np.ndarray) -> float:
+    """严格屏蔽非正/非有限权重行后计算 sum(w_i * r_i^2)，杜绝零权行 0.0 * inf = NaN 污染目标函数。"""
+    w_arr = np.asarray(weights, dtype=np.float64)
+    r_arr = np.asarray(residual, dtype=np.float64)
+    pos = np.isfinite(w_arr) & (w_arr > 0.0)
+    if not np.any(pos):
+        return 0.0
+    r_p = r_arr[pos]
+    if not np.all(np.isfinite(r_p)):
+        return float("inf")
+    return float(np.dot(w_arr[pos], r_p * r_p))
+
+
 def _clone_result_for_robust_handoff(
     result: Any,
     *,
@@ -186,9 +199,9 @@ def _clone_result_for_robust_handoff(
     if hasattr(cloned, "gain"):
         cloned.gain = None
     if hasattr(cloned, "objective"):
-        cloned.objective = 0.5 * float(np.dot(base_weights, residual * residual))
+        cloned.objective = 0.5 * _safe_weighted_sq_sum(base_weights, residual)
     if hasattr(cloned, "residual_inf"):
-        act_m = base_weights > 0.0
+        act_m = np.isfinite(base_weights) & (base_weights > 0.0)
         cloned.residual_inf = float(np.linalg.norm(residual[act_m], np.inf)) if np.any(act_m) else 0.0
     _reset_robust_handoff_flags(cloned)
     return cloned
@@ -213,7 +226,14 @@ def prioritize_unconverged_candidates(
         rp = int(getattr(item, "row_pos", -1))
         w_i = float(masked_weights[rp]) if 0 <= rp < n_base else float(getattr(item.measurement, "weight", 0.0))
         r_i = float(residual[rp]) if (residual is not None and 0 <= rp < residual.size) else float(item.residual)
-        scored.append((abs(r_i) * float(np.sqrt(max(w_i, 0.0))), item))
+        if np.isfinite(w_i) and w_i > 0.0 and np.isfinite(r_i):
+            sc_i = abs(r_i) * math.sqrt(w_i)
+        elif np.isfinite(w_i) and w_i > 0.0 and math.isinf(r_i):
+            sc_i = float("inf")
+        else:
+            # 清洗 NaN / 非正权重为明确有限下界 -1.0，杜绝 NaN 破坏 Timsort 严格弱序
+            sc_i = -1.0
+        scored.append((sc_i, item))
     strong = [pair for pair in scored if pair[0] > float(threshold)]
     chosen = strong if strong else scored
     chosen.sort(key=lambda pair: pair[0], reverse=True)
@@ -324,7 +344,8 @@ def detect_hetero_weight_dominance_anomaly(
     real_m = (~p_arr) & (w_arr > 0.5) & (w_arr <= 1.0e5) & np.isfinite(r_arr) & np.isfinite(w_arr)
     if int(np.count_nonzero(real_m)) < 24:
         return False
-    u_arr = np.sqrt(np.maximum(w_arr, 0.0)) * np.abs(r_arr)
+    u_arr = np.zeros(n_m, dtype=np.float64)
+    u_arr[real_m] = np.sqrt(w_arr[real_m]) * np.abs(r_arr[real_m])
     # 必须基于真实物理量纲分组检测同组异构权重跨度，严禁在 group_ids 缺失时退化为全网混桶
     # 把高权电压幅值与中低权功率/电流误判为“16x 同组异构霸权”。
     if group_ids is None:
@@ -418,7 +439,8 @@ def detect_general_hetero_weight_dominance_anomaly(
     real_m = (~p_arr) & (w_arr > 1.0e-3) & (w_arr <= 1.0e5) & np.isfinite(r_arr) & np.isfinite(w_arr)
     if int(np.count_nonzero(real_m)) < 6:
         return False, empty_hi
-    u_arr = np.sqrt(np.maximum(w_arr, 0.0)) * np.where(real_m, np.abs(r_arr), 0.0)
+    u_arr = np.zeros(n_m, dtype=np.float64)
+    u_arr[real_m] = np.sqrt(w_arr[real_m]) * np.abs(r_arr[real_m])
     tau = float(threshold)
     obj_sc = max(float(objective_scale), 1.0e-12)
     jdof = (
@@ -621,9 +643,12 @@ def run_general_hetero_dominance_gnc_screen(
             if not dom_settled_g:
                 return None
 
-    sw_eq = np.sqrt(np.maximum(w_eq, 0.0))
-    u_wls_eq = sw_eq * np.where(real_m, np.abs(r_init), 0.0)
-    u_rob_eq = sw_eq * np.where(real_m, np.abs(r_dom), 0.0)
+    u_wls_eq = np.zeros(w_eq.size, dtype=np.float64)
+    u_rob_eq = np.zeros(w_eq.size, dtype=np.float64)
+    if np.any(real_m):
+        sw_eq_r = np.sqrt(np.maximum(w_eq[real_m], 0.0))
+        u_wls_eq[real_m] = sw_eq_r * np.abs(r_init[real_m])
+        u_rob_eq[real_m] = sw_eq_r * np.abs(r_dom[real_m])
     u_wls_r = u_wls_eq[real_m]
     u_rob_r = u_rob_eq[real_m]
     med_wls = float(np.median(u_wls_r))
@@ -1212,7 +1237,7 @@ def run_initial_robust_warmup_stage(
     )
     x_hub_seed = x_hub if hub_healthy else x_hub_safe
     cur_obj_before_hub = float(result.objective) if np.isfinite(getattr(result, "objective", float("nan"))) else float("inf")
-    hub_wls_obj = 0.5 * float(np.dot(base_weights, r_hub * r_hub)) if np.all(np.isfinite(r_hub)) else float("inf")
+    hub_wls_obj = 0.5 * _safe_weighted_sq_sum(base_weights, r_hub)
     warm_rejected_as_worse = False
     if hub_usable:
         _warm_rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
@@ -1354,9 +1379,9 @@ def run_initial_robust_warmup_stage(
                 if hasattr(result, "gain"):
                     result.gain = None
                 if hasattr(result, "objective"):
-                    result.objective = 0.5 * float(np.dot(base_weights, r_seed * r_seed))
+                    result.objective = 0.5 * _safe_weighted_sq_sum(base_weights, r_seed)
                 if hasattr(result, "residual_inf"):
-                    act_m_h = base_weights > 0.0
+                    act_m_h = np.isfinite(base_weights) & (base_weights > 0.0)
                     result.residual_inf = float(np.linalg.norm(r_seed[act_m_h], np.inf)) if np.any(act_m_h) else 0.0
                 _reset_robust_handoff_flags(result)
                 if invalidate_factor_fn is not None:
@@ -1707,16 +1732,18 @@ def run_fast_bdr_screen_stage(
                             inc_rows_ok = True
         if inc_rows_ok:
             if sc is not None:
-                sc_prev = (
-                    np.asarray(prev_state_scales, dtype=np.float64)
-                    if (prev_state_scales is not None and int(np.asarray(prev_state_scales).size) == int(prev_H.shape[1]))
-                    else sc
-                )
-                prev_H_pu = prev_H.tocsr(copy=True)
-                if prev_H_pu.nnz > 0:
-                    prev_H_pu.data *= sc_prev[prev_H_pu.indices]
+                # 逆向 Woodbury 传播直接调用在当前尺度 sc 空间分解的 factor，
+                # 且杠杆率 h_ii = h^T G^-1 h 具备坐标缩放不变性；因此 prev_H 必须与当前 sc 保持同一标幺坐标系，
+                # 严禁混用旧尺度 sc_prev 造成 (sc_prev/sc)^2 坐标错配。
+                if int(sc.size) != int(prev_H.shape[1]):
+                    inc_rows_ok = False
+                else:
+                    prev_H_pu = prev_H.tocsr(copy=True)
+                    if prev_H_pu.nnz > 0:
+                        prev_H_pu.data *= sc[prev_H_pu.indices]
             else:
                 prev_H_pu = prev_H
+        if inc_rows_ok:
             dx_pu_vec = None
             dx_pu_inf = float("inf")
             if state_delta_vec is not None and int(np.asarray(state_delta_vec).size) == int(H.shape[1]):
@@ -1745,7 +1772,8 @@ def run_fast_bdr_screen_stage(
                 allow_fast_final_verify=bool(allow_fast_final_verify),
                 converged=bool(converged),
             )
-            if prop_lev is not None and prop_lev_out is not None:
+            # 仅在增量传播经数学认证通过（非 need_full）时才回写 prop_lev_out，杜绝未认证脏杠杆级联污染下轮基准
+            if st_inc != "need_full" and prop_lev is not None and prop_lev_out is not None:
                 prop_lev_out.append(prop_lev)
             if st_inc in ("fast_clean", "verified_clean"):
                 norm_out_c = (
@@ -1878,7 +1906,13 @@ def try_scaled_woodbury_tail_warm_start(
         w_trial = w_cur.copy()
         w_trial[list(removed_local_rows)] = 0.0
         r_arr = np.asarray(residual, dtype=np.float64)
-        rhs_pu = np.asarray(H_pu.T @ (w_trial * r_arr), dtype=np.float64).ravel()
+        w_trial_safe = np.where(np.isfinite(w_trial) & (w_trial > 0.0), w_trial, 0.0)
+        sw_trial = np.sqrt(w_trial_safe)
+        from secore.se_math import _row_weighted_sparse_matrix as _rw_sp_wb
+
+        H_pu_sw = _rw_sp_wb(H_pu, sw_trial)
+        safe_r_wb = np.where(w_trial_safe > 0.0, r_arr, 0.0)
+        rhs_pu = np.asarray(H_pu_sw.T @ (sw_trial * safe_r_wb), dtype=np.float64).ravel()
         dx_pu = solve_woodbury_after_row_removal(
             H_pu,
             w_cur,
@@ -1891,7 +1925,7 @@ def try_scaled_woodbury_tail_warm_start(
         cand_x = apply_bounds_fn(np.asarray(base_x, dtype=np.float64) + dx_pu * sc)
         if cand_x is None or not np.all(np.isfinite(cand_x)):
             return None
-        obj_pre = float(np.dot(w_trial, r_arr * r_arr))
+        obj_pre = _safe_weighted_sq_sum(w_trial_safe, r_arr)
         obj_post = float(eval_trial_obj_fn(cand_x))
         if np.isfinite(obj_post) and np.isfinite(obj_pre) and obj_post < obj_pre:
             return cand_x
@@ -1964,7 +1998,13 @@ def run_transactional_post_bdr_re_inclusion(
         seen_ra_rows: Set[int] = set()
         for pos_i, row_i in enumerate(removed_rows_by_pos):
             r_int = int(row_i)
-            if r_int < 0 or r_int >= n_vec or r_int >= w_arr.size or r_int in excl:
+            if (
+                r_int < 0
+                or r_int >= n_vec
+                or r_int >= w_arr.size
+                or (r_post_vec is None and r_int >= z_arr.size)
+                or r_int in excl
+            ):
                 continue
             w_orig = float(w_arr[r_int])
             if not np.isfinite(w_orig) or w_orig <= 0.0:
@@ -2175,7 +2215,7 @@ def run_terminal_huber_fallback_stage(
                 hb_fin = None
             if hb_fin is not None and bool(getattr(hb_fin, "converged", False)):
                 if getattr(hb_fin, "residual", None) is not None and int(hb_fin.residual.size) == int(w_base.size):
-                    hb_fin.objective = float(objective_scale) * float(np.dot(w_base, hb_fin.residual * hb_fin.residual))
+                    hb_fin.objective = float(objective_scale) * _safe_weighted_sq_sum(w_base, hb_fin.residual)
                 if weights_modified:
                     hb_fin._robust_reweighted_converged = True
                     # 软化权重收敛的因子与原始权重口径不一致：失效缓存并延迟精确刷新，避免杠杆率失真
@@ -2989,8 +3029,7 @@ def apply_electric_bdr_screen_outcome(
         }
 
     ok_ref2, ref_fac2 = _call_refresh_exact(trial_factor)
-    if ok_ref2:
-        trial_factor = ref_fac2
+    trial_factor = ref_fac2 if ok_ref2 else None
     keep_rows_cur = np.flatnonzero(active_mask)
     sliced_res = finalize_for_identify_fn(result, trial_factor)
     bad_items, normalized_sliced = estimator.identify_bad_data(sliced_res, base_threshold)
@@ -3247,7 +3286,7 @@ def run_electric_secant_convexification(
             if sec_res.converged and not zi_capped:
                 if sec_res.residual is not None and int(sec_res.residual.size) == n_base:
                     sec_res.objective = float(objective_scale) * float(
-                        np.dot(masked_weights, sec_res.residual * sec_res.residual)
+                        _safe_weighted_sq_sum(masked_weights, sec_res.residual)
                     )
                 if hasattr(sec_res, "gain"):
                     sec_res.gain = None
@@ -3445,7 +3484,10 @@ def run_electric_identify_bad_data(
             estimator._last_leverage_cache = None
             estimator._last_adaptive_bad_threshold = (obj_id_key(result), float(eff_threshold), None)
             estimator._last_unmasked_pseudo_rows = set()
-            clean_norm = np.where(is_pseudo, 0.0, np.abs(result.residual) * np.sqrt(np.maximum(weights, 0.0)))
+            clean_norm = np.zeros(weights.size, dtype=np.float64)
+            clean_valid = (~is_pseudo) & np.isfinite(weights) & (weights > 0.0) & np.isfinite(result.residual)
+            if np.any(clean_valid):
+                clean_norm[clean_valid] = np.abs(result.residual[clean_valid]) * np.sqrt(weights[clean_valid])
             return [], clean_norm
 
     res_deferred = bool(getattr(result, "_factor_deferred", False))
@@ -4160,6 +4202,7 @@ def run_electric_bdr_final_restart(
     """
     if (
         already_flat_origin
+        and not bool(getattr(result, "_secant_degraded_orig_wls", False))
         and result.residual is not None
         and real_mask is not None
         and weights is not None

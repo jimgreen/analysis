@@ -1441,7 +1441,15 @@ class HybridPowerFlowCalc:
                 and int(device.idx) == int(terminal.device_idx)
             ]
         if not positions:
-            if (device_type, int(terminal.device_idx)) in calc.excluded_device_keys:
+            norm_dt_excl = (
+                device_type[:-1]
+                if device_type in ("HeatSource2", "HeatLoad2", "HeatNode2", "HeatStorage2")
+                else device_type
+            )
+            if (
+                (device_type, int(terminal.device_idx)) in calc.excluded_device_keys
+                or (norm_dt_excl, int(terminal.device_idx)) in calc.excluded_device_keys
+            ):
                 return None, (
                     f"{device_type} idx={terminal.device_idx} was excluded with a "
                     "zero-flow heat hydraulic island before global load flow"
@@ -1644,6 +1652,15 @@ class HybridPowerFlowCalc:
         self.energy_coupling_plans = []
         initial = []
         released_endpoints = set()
+
+        def _norm_released_key(ep, control_dim: str) -> tuple[str, str, int, str]:
+            dt_raw = str(ep.device_type)
+            dt_norm = (
+                dt_raw[:-1]
+                if dt_raw in ("HeatSource2", "HeatLoad2", "HeatNode2", "HeatStorage2")
+                else dt_raw
+            )
+            return (str(ep.domain), dt_norm, int(ep.device_idx), str(control_dim))
         for coupling in self.multi_energy.couplings:
             if not coupling.active or not coupling.supports_energy_balance:
                 continue
@@ -1681,11 +1698,9 @@ class HybridPowerFlowCalc:
                     continue
                 adjustable_kind = "temperature" if coupling.control_type == "P" else "power"
                 adjustable = heat if adjustable_kind == "temperature" else electric
-                key = (
-                    adjustable.domain,
-                    adjustable.device_type,
-                    adjustable.device_idx,
-                    adjustable_kind,
+                key = _norm_released_key(
+                    adjustable,
+                    "temperature" if adjustable_kind == "temperature" else "flow_power",
                 )
                 if key in released_endpoints:
                     self._add_multi_energy_warning(
@@ -1842,11 +1857,9 @@ class HybridPowerFlowCalc:
                     "temperature" if coupling.control_type == "FLOW" else "gas_flow"
                 )
                 adjustable = heat if adjustable_kind == "temperature" else gas
-                key = (
-                    adjustable.domain,
-                    adjustable.device_type,
-                    adjustable.device_idx,
-                    adjustable_kind,
+                key = _norm_released_key(
+                    adjustable,
+                    "temperature" if adjustable_kind == "temperature" else "flow_power",
                 )
                 if key in released_endpoints:
                     self._add_multi_energy_warning(
@@ -2014,7 +2027,7 @@ class HybridPowerFlowCalc:
                             f"{coupling.table_name}:{coupling.name}: FLOW control requires a flow-controlled fluid endpoint"
                         )
                         continue
-                key = (dependent.domain, dependent.device_type, dependent.device_idx)
+                key = _norm_released_key(dependent, "flow_power")
                 if key in released_endpoints:
                     self._add_multi_energy_warning(
                         f"{coupling.table_name}:{coupling.name}: endpoint {key} is already controlled by another coupling"
@@ -2142,11 +2155,7 @@ class HybridPowerFlowCalc:
                     f"{coupling.table_name}:{coupling.name}: {detail}"
                 )
                 continue
-            key = (
-                adjustable.domain,
-                adjustable.device_type,
-                adjustable.device_idx,
-            )
+            key = _norm_released_key(adjustable, "flow_power")
             if key in released_endpoints:
                 self._add_multi_energy_warning(
                     f"{coupling.table_name}:{coupling.name}: endpoint {key} is already controlled by another coupling"
@@ -2759,18 +2768,39 @@ class HybridPowerFlowCalc:
                         if endpoint.kind in {"source", "gen"}:
                             slack_rows = slack_rows[slack_rows != endpoint.row]
                         if slack_rows.size:
+                            from lfcore.common import allocate_limited_residual, optional_ppc_vector
+
                             matches = np.flatnonzero(bus_tbl[:, bus_idx_col].astype(np.int64, copy=False) == node_id)
                             vm = float(bus_tbl[int(matches[0]), bus_v_col]) if matches.size else 1.0
-                            alpha_col = gen_cols.get("alpha")
-                            if alpha_col is not None:
-                                alphas = np.maximum(gen_tbl[slack_rows, alpha_col].astype(np.float64, copy=False), 0.0)
-                                a_sum = float(np.sum(alphas))
-                                weights_s = (alphas / a_sum) if a_sum > 1.0e-12 else np.full(slack_rows.size, 1.0 / float(slack_rows.size))
+                            cur_sp = gen_tbl[slack_rows, gen_cols["p"]].astype(np.float64, copy=True)
+                            target_sp = float(np.sum(cur_sp)) + slack_sign * delta_p
+                            if endpoint.domain == "dc":
+                                dc_ppc_ref = getattr(self.dc_calc, "ppc", None) if self.dc_calc is not None else self._dc_ppc
+                                p_lo = optional_ppc_vector(dc_ppc_ref, "_gen_p_min", gen_tbl.shape[0])[slack_rows]
+                                p_hi = optional_ppc_vector(dc_ppc_ref, "_gen_p_max", gen_tbl.shape[0])[slack_rows]
+                                alphas = optional_ppc_vector(dc_ppc_ref, "_gen_alpha", gen_tbl.shape[0], default=1.0)[slack_rows]
                             else:
-                                weights_s = np.full(slack_rows.size, 1.0 / float(slack_rows.size))
-                            for s_row, w_s in zip(slack_rows.tolist(), weights_s.tolist()):
-                                new_sp = float(gen_tbl[s_row, gen_cols["p"]]) + slack_sign * delta_p * float(w_s)
-                                gen_tbl[s_row, gen_cols["p"]] = new_sp
+                                ac_ppc_ref = getattr(self.ac_calc, "ppc", None) if self.ac_calc is not None else self._ac_ppc
+                                p_lo = optional_ppc_vector(ac_ppc_ref, "_gen_p_min", gen_tbl.shape[0])[slack_rows]
+                                p_hi = (
+                                    gen_tbl[slack_rows, gen_cols["p_max"]].astype(np.float64, copy=False)
+                                    if "p_max" in gen_cols
+                                    else np.full(slack_rows.size, np.inf, dtype=np.float64)
+                                )
+                                alphas = (
+                                    gen_tbl[slack_rows, gen_cols["alpha"]].astype(np.float64, copy=False)
+                                    if "alpha" in gen_cols
+                                    else np.ones(slack_rows.size, dtype=np.float64)
+                                )
+                            alloc_sp = allocate_limited_residual(
+                                cur_sp,
+                                target_sp,
+                                lower=p_lo,
+                                upper=p_hi,
+                                alpha=alphas,
+                            )
+                            for s_row, new_sp in zip(slack_rows.tolist(), alloc_sp.tolist()):
+                                gen_tbl[s_row, gen_cols["p"]] = float(new_sp)
                                 if "current" in gen_cols and vm > 1.0e-6:
                                     if endpoint.domain == "dc":
                                         gen_tbl[s_row, gen_cols["current"]] = float(new_sp / vm)
@@ -3603,9 +3633,15 @@ class HybridPowerFlowCalc:
                 candidates[:, DCAC_COLS["idx"]].tolist(), ac_pos.tolist(),
                 ac_control_values.tolist(), dc_control_values.tolist(),
             ):
+                ac_lbl_raw = DCAC_AC_CONTROL_LABEL.get(int(ac_control_code))
+                dc_lbl_raw = DCAC_DC_CONTROL_LABEL.get(int(dc_control_code))
+                if ac_lbl_raw is None:
+                    raise ValueError(f"未知 DCACConverter ac_control_type 编码: {int(ac_control_code)}")
+                if dc_lbl_raw is None:
+                    raise ValueError(f"未知 DCACConverter dc_control_type 编码: {int(dc_control_code)}")
                 ac_ctrl_label, dc_ctrl_label = validate_dcac_control_types(
-                    DCAC_AC_CONTROL_LABEL.get(int(ac_control_code), "NONE"),
-                    DCAC_DC_CONTROL_LABEL.get(int(dc_control_code), "NONE"),
+                    ac_lbl_raw,
+                    dc_lbl_raw,
                 )
                 self._validate_dcac_ac_terminal_control(int(idx), ac_solver_pos, ac_ctrl_label)
                 self._validate_dcac_dc_terminal_control(
@@ -5024,6 +5060,19 @@ class HybridPowerFlowCalc:
                 for pos, device in enumerate(network.nodes):
                     if int(device.idx) == device_idx:
                         return float(calc.pressure[pos]), "pressure"
+            # 支持受控流体边设备（*Pump / *Compressor / *PressureReducer / *Valve / *Pipe）结果查询
+            edge_kind_target = None
+            if norm_dt_tr.endswith(("Pump", "Compressor", "PressureReducer")):
+                edge_kind_target = "CONTROLLER"
+            elif norm_dt_tr.endswith("Valve"):
+                edge_kind_target = "VALVE"
+            elif norm_dt_tr.endswith("Pipe"):
+                edge_kind_target = "PIPE"
+            if edge_kind_target is not None:
+                for pos, edge in enumerate(network.edges):
+                    if str(getattr(edge, "kind", "")).upper() == edge_kind_target and int(edge.idx) == device_idx:
+                        if pos < len(calc.edge_flow):
+                            return float(calc.edge_flow[pos]), "flow"
             return None, ""
         if domain not in {"ac", "dc"}:
             return None, ""
@@ -6530,6 +6579,8 @@ class HybridPowerFlowCalc:
         if self.N_dcac == 0:
             self.ac_calc._external_ac_p_injection = None
             self.ac_calc._external_ac_q_injection = None
+            self.ac_calc._external_ac_bus_p_injection = None
+            self.ac_calc._external_ac_bus_q_injection = None
             return
 
         p = np.zeros(self.ac_calc.N, dtype=np.float64)
@@ -6540,6 +6591,25 @@ class HybridPowerFlowCalc:
 
         self.ac_calc._external_ac_p_injection = p
         self.ac_calc._external_ac_q_injection = q
+        # 同步记录原始物理母线行维度的换流器交流注入，供闭合开关潮流反算精确计入
+        ac_bus_tbl = self.ac_calc.ppc.get("bus")
+        dcac_tbl = (getattr(self.network, "ppc", {}) or {}).get("dcac")
+        if ac_bus_tbl is not None and ac_bus_tbl.size and dcac_tbl is not None and dcac_tbl.size:
+            n_ac_bus = int(ac_bus_tbl.shape[0])
+            ac_node_rows = self.ac_calc._ppc_node_rows(
+                dcac_tbl[self.dcac_row_pos, DCAC_COLS["ac_node"]], allow_missing=True
+            )
+            ok_ac = (ac_node_rows >= 0) & (ac_node_rows < n_ac_bus)
+            bp = np.zeros(n_ac_bus, dtype=np.float64)
+            bq = np.zeros(n_ac_bus, dtype=np.float64)
+            if np.any(ok_ac):
+                np.add.at(bp, ac_node_rows[ok_ac], dcac[ok_ac, 1])
+                np.add.at(bq, ac_node_rows[ok_ac], dcac[ok_ac, 2])
+            self.ac_calc._external_ac_bus_p_injection = bp
+            self.ac_calc._external_ac_bus_q_injection = bq
+        else:
+            self.ac_calc._external_ac_bus_p_injection = None
+            self.ac_calc._external_ac_bus_q_injection = None
 
     def _set_dc_converter_power_injections(self, dcac_x) -> None:
         """Expose final DC-side converter injections to DC result writeback."""
@@ -6547,6 +6617,7 @@ class HybridPowerFlowCalc:
             return
         if self.N_dcac == 0:
             self.dc_calc._external_dc_p_injection = None
+            self.dc_calc._external_dc_bus_p_injection = None
             return
 
         dcac = dcac_x.reshape(self.N_dcac, 3)
@@ -6555,6 +6626,20 @@ class HybridPowerFlowCalc:
             weights=dcac[:, 0],
             minlength=self.dc_calc.N,
         )
+        dc_bus_tbl = self.dc_calc.ppc.get("bus")
+        dcac_tbl = (getattr(self.network, "ppc", {}) or {}).get("dcac")
+        if dc_bus_tbl is not None and dc_bus_tbl.size and dcac_tbl is not None and dcac_tbl.size:
+            n_dc_bus = int(dc_bus_tbl.shape[0])
+            id_to_r = {int(bid): r for r, bid in enumerate(dc_bus_tbl[:, DC_BUS_COLS["idx"]].astype(np.int64, copy=False).tolist())}
+            dc_nids = dcac_tbl[self.dcac_row_pos, DCAC_COLS["dc_node"]].astype(np.int64, copy=False).tolist()
+            bp_dc = np.zeros(n_dc_bus, dtype=np.float64)
+            for k_d, nid in enumerate(dc_nids):
+                r_d = id_to_r.get(int(nid))
+                if r_d is not None:
+                    bp_dc[r_d] += float(dcac[k_d, 0])
+            self.dc_calc._external_dc_bus_p_injection = bp_dc
+        else:
+            self.dc_calc._external_dc_bus_p_injection = None
 
     @staticmethod
     def _ppc_converter_key(names, row_pos, idx) -> str:

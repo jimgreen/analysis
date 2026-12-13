@@ -1172,14 +1172,19 @@ def analyze_observability_and_prefilter(
                     return
                 valid_arr = np.asarray(table.valid, dtype=bool)
                 weight_arr = np.asarray(table.weight, dtype=np.float64)
+                val_arr = np.asarray(table.value, dtype=np.float64)
                 n_reasons = int(len(reasons_arr)) if reasons_arr is not None else 0
                 for pos in range(n_rows):
                     r_text = str(reasons_arr[pos]) if pos < n_reasons else ""
                     if not r_text:
+                        w_val = float(weight_arr[pos])
+                        v_val = float(val_arr[pos]) if pos < val_arr.size else 0.0
                         if not bool(valid_arr[pos]):
                             r_text = "invalid"
-                        elif float(weight_arr[pos]) <= 0.0:
-                            r_text = "zero weight"
+                        elif (not np.isfinite(w_val)) or w_val <= 0.0:
+                            r_text = "invalid weight" if not np.isfinite(w_val) else "zero weight"
+                        elif not np.isfinite(v_val):
+                            r_text = "non-finite value"
                     if not r_text:
                         continue
                     reason_counter[r_text] += 1
