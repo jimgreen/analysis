@@ -120,8 +120,13 @@ class RenderResult:
     crossing_count: int
 
 
+_MISSING_CELL_TOKENS = frozenset({"", "-", "--", "n/a", "na", "none", "null", "nan"})
+
+
 def _as_optional_int(value) -> int | None:
-    if value in (None, "", "-"):
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip().lower() in _MISSING_CELL_TOKENS:
         return None
     try:
         fv = float(value)
@@ -164,10 +169,10 @@ def _is_closed(row: dict) -> bool:
 
 
 def _book_rows_for_table(book: EBook, table: str) -> list[dict]:
-    """合并 EBook 中同名表及带 ' lv=...' 后缀的同类分块行。"""
+    """合并 EBook 中同名表、带 '::suffix' 分段及带 ' lv=...' 后缀的同类分块行。"""
     merged: list[dict] = []
     for block_name, block in book.data.items():
-        base_name = str(block_name).split(" ", 1)[0]
+        base_name = str(block_name).split(" ", 1)[0].split("::", 1)[0]
         if base_name == table:
             merged.extend(getattr(block, "data", []) or [])
     return merged

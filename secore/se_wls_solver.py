@@ -26,8 +26,10 @@ from secore.se_math import (
     full_normal_equation_from_lower,
     is_sparse_matrix,
     make_obj_cache_entry,
+    mask_inactive_csr_rows,
     match_obj_cache_entry,
     projected_box_kkt_residual,
+    scale_csr_transpose_to_csc_safe,
     solve_box_pinned_normal_equations,
     sparse_row_sq_sum,
 )
@@ -1056,7 +1058,7 @@ def verify_tangent_kkt_converged(
             return False, float("inf")
         H_csr = H if getattr(H, "format", None) == "csr" else H.tocsr()
         sw = np.sqrt(w_pos)
-        local_norm_op = (H_csr.T.multiply(sw[None, :])).tocsc()
+        local_norm_op = scale_csr_transpose_to_csc_safe(H_csr, sw)
 
     pin_c = detect_active_box_pinned_cols(
         x,
@@ -1257,14 +1259,15 @@ def run_tangent_box_newton_polish(
             if H_raw is None or not is_sparse_matrix(H_raw) or int(H_raw.shape[1]) != n_st or int(H_raw.shape[0]) != r_cur.size:
                 break
             H_csr = H_raw if getattr(H_raw, "format", None) == "csr" else H_raw.tocsr()
+            H_safe = mask_inactive_csr_rows(H_csr, w_active)
             r_safe = np.where(w_active, r_cur, 0.0)
-            rhs = np.asarray(H_csr.T @ (w_pos * r_safe), dtype=np.float64).ravel()
+            rhs = np.asarray(H_safe.T @ (w_pos * r_safe), dtype=np.float64).ravel()
             if rhs.size != n_st or not np.all(np.isfinite(rhs)):
                 break
             pin_c = detect_active_box_pinned_cols(
                 x_cur, rhs, vc, float(v_min), float(v_max), margin=float(pin_margin)
             )
-            op = (H_csr.T.multiply(sw[None, :])).tocsc()
+            op = scale_csr_transpose_to_csc_safe(H_safe, sw)
 
             def _solve_tangent_step(damp_val: float, use_scale: bool) -> Optional[np.ndarray]:
                 nonlocal free_solver
@@ -1540,11 +1543,12 @@ def run_frozen_h0_plbfgs_polish(
         if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st or int(H0.shape[0]) != w_pos.size:
             return None
         H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
+        H0_safe = mask_inactive_csr_rows(H0_csr, w_pos > 0.0)
         safe_r0 = np.where(w_pos > 0.0, r_c, 0.0)
-        rhs0 = np.asarray(H0_csr.T @ (w_pos * safe_r0), dtype=np.float64).ravel()
-        dg0 = _weighted_jac_diag(H0_csr, w_pos, n_st)
+        rhs0 = np.asarray(H0_safe.T @ (w_pos * safe_r0), dtype=np.float64).ravel()
+        dg0 = _weighted_jac_diag(H0_safe, w_pos, n_st)
         free = _active_box_free_mask(x_c, rhs0, n_st)
-        A0 = (H0_csr.T.multiply(sw[None, :])).tocsc()
+        A0 = scale_csr_transpose_to_csc_safe(H0_safe, sw)
         cm0 = None if endgame_mode else constraint_col_mask
         if not bool(np.all(free)):
             a0_d = A0.data.copy()

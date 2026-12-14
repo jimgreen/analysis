@@ -1548,6 +1548,7 @@ class ACPowerFlowCalc:
         live_br_j = empty_i32
         br_cand_pos = empty_i32
         br_force_zero = np.zeros(0, dtype=bool)
+        self._collapsed_zero_ac_branch_rows = empty_i32
         if branch.size:
             i_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["i_node"]], allow_missing=True)
             j_rows = self._ppc_node_rows(branch[:, BRANCH_COLS["j_node"]], allow_missing=True)
@@ -1561,7 +1562,6 @@ class ACPowerFlowCalc:
             live_br_rows = np.where(live)[0].astype(np.int32)
             live_br_i = self.row_to_pos[i_rows[live_br_rows]].astype(np.int32, copy=False)
             live_br_j = self.row_to_pos[j_rows[live_br_rows]].astype(np.int32, copy=False)
-            self._collapsed_zero_ac_branch_rows = empty_i32
             if live_br_rows.size:
                 br_r = branch[live_br_rows, BRANCH_COLS["r"]]
                 br_x = branch[live_br_rows, BRANCH_COLS["x"]]
@@ -4997,7 +4997,33 @@ class ACPowerFlowCalc:
                     continue
                 u_r = int(i_rows[r_idx])
                 v_r = int(j_rows[r_idx])
-                if u_r < 0 or v_r < 0 or u_r == v_r or not (active_bus[u_r] and active_bus[v_r]):
+                if u_r < 0 or v_r < 0 or not (active_bus[u_r] and active_bus[v_r]):
+                    continue
+                if u_r == v_r:
+                    # 自环零/小阻线路或单位变比变压器无穿越功率 (sf=0)，但构阵时已将对地导纳计入导纳阵 Y；
+                    # 直接写回对地功率与电流（不加入 skip_set，下文 s_net 汇总会自动扣除，防止污染同母线闭合开关 KCL）
+                    vu_sl = float(bus[u_r, BUS_COLS["voltage"]])
+                    if edge_code == 3:
+                        b_sl = float(branch[r_idx, BRANCH_COLS["b"]])
+                        s_end = -0.5j * b_sl * (vu_sl * vu_sl)
+                        c_end = float(abs(s_end) / vu_sl) if vu_sl > self.min_voltage else 0.0
+                        branch[r_idx, BRANCH_COLS["i_p"]] = float(s_end.real)
+                        branch[r_idx, BRANCH_COLS["i_q"]] = float(s_end.imag)
+                        branch[r_idx, BRANCH_COLS["j_p"]] = float(s_end.real)
+                        branch[r_idx, BRANCH_COLS["j_q"]] = float(s_end.imag)
+                        branch[r_idx, BRANCH_COLS["i_c"]] = c_end
+                        branch[r_idx, BRANCH_COLS["j_c"]] = c_end
+                    elif edge_code == 4:
+                        gt_sl = float(transformer[r_idx, TRANSFORMER_COLS["gt"]])
+                        bt_sl = float(transformer[r_idx, TRANSFORMER_COLS["bt"]])
+                        s_i_sl = (gt_sl - 1j * bt_sl) * (vu_sl * vu_sl)
+                        c_i_sl = float(abs(s_i_sl) / vu_sl) if vu_sl > self.min_voltage else 0.0
+                        transformer[r_idx, TRANSFORMER_COLS["i_p"]] = float(s_i_sl.real)
+                        transformer[r_idx, TRANSFORMER_COLS["i_q"]] = float(s_i_sl.imag)
+                        transformer[r_idx, TRANSFORMER_COLS["j_p"]] = 0.0
+                        transformer[r_idx, TRANSFORMER_COLS["j_q"]] = 0.0
+                        transformer[r_idx, TRANSFORMER_COLS["i_c"]] = c_i_sl
+                        transformer[r_idx, TRANSFORMER_COLS["j_c"]] = 0.0
                     continue
                 target_set.add(r_idx)
                 miss_type.append(edge_code)

@@ -79,14 +79,25 @@ def _canonical_index(value: Any) -> Optional[Hashable]:
     return text
 
 
+_MISSING_CELL_TOKENS = frozenset({"", "-", "--", "n/a", "na", "none", "null", "nan"})
+
+
+def _is_missing_cell(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _MISSING_CELL_TOKENS
+    return False
+
+
 def _online(value: Any) -> bool:
-    if value in (None, "", "-"):
+    if _is_missing_cell(value):
         return True
     try:
         num = float(value)
     except (TypeError, ValueError):
         text = str(value).strip()
-        if text in {"", "-"}:
+        if text.lower() in _MISSING_CELL_TOKENS:
             return True
         return text.lower() in {"true", "on", "online", "running"}
     if not math.isfinite(num):
@@ -98,32 +109,43 @@ def _column_positions(header) -> Dict[str, int]:
     return {str(name).strip().lower(): pos for pos, name in enumerate(header)}
 
 
-def _reference_target(column_name: str, aliases: Mapping[str, str]) -> Optional[str]:
+def _reference_targets(column_name: str, aliases: Mapping[str, Tuple[str, ...]]) -> Tuple[str, ...]:
     name = str(column_name).strip().lower()
     if not name.startswith("idx_"):
-        return None
+        return ()
     reference_name = _TERMINAL_SUFFIX.sub("", name[4:])
-    return aliases.get(_normalized_name(reference_name))
+    return aliases.get(_normalized_name(reference_name), ())
 
 
-def _table_aliases(rows: Mapping[str, Mapping[str, Any]]) -> Dict[str, str]:
-    aliases: Dict[str, str] = {}
+def _table_alias_groups(rows: Mapping[str, Mapping[str, Any]]) -> Dict[str, Tuple[str, ...]]:
+    grouped: Dict[str, list[str]] = {}
     for table_name in rows:
         t_str = str(table_name)
-        aliases.setdefault(_normalized_name(t_str), t_str)
+        norm_full = _normalized_name(t_str)
+        lst_full = grouped.setdefault(norm_full, [])
+        if t_str not in lst_full:
+            lst_full.append(t_str)
         if "::" in t_str:
             base_t = t_str.split("::", 1)[0].strip()
             if base_t:
-                aliases.setdefault(_normalized_name(base_t), t_str)
+                norm_base = _normalized_name(base_t)
+                lst_base = grouped.setdefault(norm_base, [])
+                if t_str not in lst_base:
+                    lst_base.append(t_str)
     for alias, candidates in _KNOWN_REFERENCE_ALIASES.items():
-        if alias in aliases:
+        if alias in grouped:
             continue
         for candidate in candidates:
-            target_table = aliases.get(_normalized_name(candidate))
-            if target_table is not None:
-                aliases[alias] = target_table
+            target_tables = grouped.get(_normalized_name(candidate))
+            if target_tables:
+                grouped[alias] = list(target_tables)
                 break
-    return aliases
+    return {k: tuple(v) for k, v in grouped.items()}
+
+
+def _table_aliases(rows: Mapping[str, Mapping[str, Any]]) -> Dict[str, str]:
+    """兼容旧单值接口：返回每个规范表别名映射的首段表名。"""
+    return {k: v[0] for k, v in _table_alias_groups(rows).items() if v}
 
 
 def propagate_composite_run_states(rows):
@@ -152,7 +174,7 @@ def propagate_composite_run_states(rows):
     if not has_idx_ref:
         return rows, []
 
-    aliases = _table_aliases(rows)
+    aliases = _table_alias_groups(rows)
     relation_columns: Dict[str, Tuple[Tuple[int, str], ...]] = {}
     relevant_tables = set()
     for raw_table_name, table in rows.items():
@@ -161,8 +183,8 @@ def propagate_composite_run_states(rows):
         table_name = str(raw_table_name)
         refs = []
         for pos, column_name in enumerate(table.get("header_list", ())):
-            target_table = _reference_target(column_name, aliases)
-            if target_table is not None:
+            target_tables = _reference_targets(column_name, aliases)
+            for target_table in target_tables:
                 refs.append((pos, target_table))
                 relevant_tables.add(target_table)
         if refs:

@@ -707,8 +707,12 @@ def _coerce_ac_rows(rows, table_name):
         obj.__dict__.update(row_values)
         if table_name in {"ACSwitch", "ACBreak"}:
             normalize_switching_device_fields(obj, row_values)
-        if table_name == "ACLoad" and row_values.get("p_set") not in (None, "", "-"):
-            obj.pbase = float(row_values["p_set"])
+        if table_name == "ACLoad":
+            _ps_v = row_values.get("p_set")
+            if _ps_v is not None and not (
+                isinstance(_ps_v, str) and _ps_v.strip().lower() in ("", "-", "--", "n/a", "na", "none", "null", "nan")
+            ):
+                obj.pbase = float(_ps_v)
         if table_name == "ACTransformer":
             # Compatibility for older E files/objects that used one total
             # shunt susceptance column b. The new transformer model is T-type

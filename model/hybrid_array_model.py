@@ -272,9 +272,12 @@ def _voltage_set_column(
 ) -> np.ndarray:
     if attr not in columns:
         return np.full(len(table_rows), default, dtype=np.float64)
-    raw = _float_column(table_rows, columns, attr, default)
+    # 缺失值先读作 NaN 并直接回填标幺 default（与 array_common._voltage_set_column 对齐），
+    # 防止缺失设定值按 1.0 kV 除以 raw_vbase 产生 1/raw_vbase 的错误标幺电压目标
+    raw = _float_column(table_rows, columns, attr, np.nan)
     raw_vbase = _raw_vbase_by_node(node_values.astype(np.int64, copy=False), raw_vbase_by_idx)
-    return np.divide(raw, raw_vbase, out=np.full_like(raw, default), where=np.abs(raw_vbase) > 1e-12)
+    valid = np.isfinite(raw) & (np.abs(raw_vbase) > 1e-12)
+    return np.divide(raw, raw_vbase, out=np.full_like(raw, default, dtype=np.float64), where=valid)
 
 
 def _power_column(table_rows, columns, attr: str, p_base: float) -> np.ndarray:

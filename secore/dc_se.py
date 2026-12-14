@@ -179,6 +179,7 @@ from secore.se_math import (
     select_tight_equality_rows,
     solve_box_pinned_normal_equations,
     solve_woodbury_after_row_removal,
+    clean_sparse_explicit_zeros,
     sparse_structural_rank,
     targeted_redundancy_count,
     unanchored_voltage_island_state_indices,
@@ -2207,6 +2208,24 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self.ref_voltages = {}
             self._ref_voltage_pos = np.array([], dtype=np.int64)
             self._ref_voltage_value = np.array([], dtype=np.float64)
+        # 同步暴露定压参考节点与 solver_pos -> island_pos 映射（供无压锚直流岛豁免与结构认证使用）
+        self._voltage_ref_nodes = self._ref_voltage_pos.copy()
+        dc_node_isl = np.full(int(self.n_nodes), -1, dtype=np.int64)
+        topo_arr = getattr(self, "_dc_topology_arrays", None)
+        bus_sp = np.asarray(getattr(self, "_bus_solver_pos", ()), dtype=np.int64)
+        if topo_arr is not None and bus_sp.size > 0:
+            isl_alive = np.asarray(topo_arr.island_alive_mask, dtype=bool)
+            n_isls = int(isl_alive.size)
+            offsets = np.asarray(topo_arr.island_bus_offsets, dtype=np.int64)
+            bus_indices = np.asarray(topo_arr.island_bus_indices, dtype=np.intp)
+            if n_isls > 0 and bus_indices.size > 0:
+                isl_counts = offsets[1 : n_isls + 1] - offsets[:n_isls]
+                ent_isl = np.repeat(np.arange(n_isls, dtype=np.int64), isl_counts)
+                ent_sp = bus_sp[bus_indices]
+                ok_sp = (ent_sp >= 0) & (ent_sp < int(self.n_nodes)) & isl_alive[ent_isl]
+                if np.any(ok_sp):
+                    dc_node_isl[ent_sp[ok_sp]] = ent_isl[ok_sp]
+        self._dc_node_island_pos = dc_node_isl
 
     def _select_dc_fixed_voltage_components(
         self,
@@ -4652,7 +4671,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         if combined_rank is None or combined_rank <= base_rank:
             return np.asarray([], dtype=np.int64)
 
-        matching = sp_maximum_bipartite_matching(combined_h, perm_type="row")
+        matching = sp_maximum_bipartite_matching(clean_sparse_explicit_zeros(combined_h), perm_type="row")
         base_rows = len(base_measurements)
         selected = np.asarray(matching, dtype=np.int64)
         selected = selected[selected >= base_rows] - int(base_rows)
@@ -5654,7 +5673,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 H.size = H.shape[0] * H.shape[1]
                 H.reset()
                 obs_cache = getattr(self, "_observability_matrix_cache", None)
-                if obs_cache is not None:
+                if obs_cache is not None and obs_cache.get("H") is getattr(H, "_cached_csr_matrix", None):
                     obs_cache["H"] = None
             else:
                 H = SparseJacobianBuilder((n_meas, self.n_state))
@@ -6063,7 +6082,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         ):
             structural_rank = sparse_structural_rank(H)
             known_sr_dc = int(structural_rank)
-            if structural_rank == self.n_state:
+            if structural_rank == self.n_state and not self._unanchored_dc_voltage_state_indices(H, measurements):
                 result = enrich_observability_transparency(
                     ObservabilityResult(
                         observable=True,
@@ -6092,7 +6111,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         )
         raw_dc_num_def = int(max(0, deficiency))
         dc_struct_cert = False
-        if deficiency > 0 and self._has_structural_observability_certificate(H):
+        if deficiency > 0 and self._has_structural_observability_certificate(H, measurements=measurements):
             rank = self.n_state
             deficiency = 0
             weak_states = []
@@ -6118,10 +6137,57 @@ class DCStateEstimator(BaseElectricStateEstimator):
         self._cache_observability_matrix(result, x, measurement_plan_tables, H)
         return result
 
-    def _has_structural_observability_certificate(self, H) -> bool:
-        """Certify DC observability when sparse structure covers every state."""
+    def _unanchored_dc_voltage_state_indices(self, H, measurements=None) -> List[int]:
+        """返回无电压量测且无定压参考母线锚定的直流拓扑岛代表电压状态列索引。"""
+        if self.n_voltage <= 0 or not is_sparse_matrix(H) or int(H.shape[1]) < int(self.n_voltage):
+            return []
+        H_csr = clean_sparse_explicit_zeros(H.tocsr())
+        n_rows_h = int(H_csr.shape[0])
+        anchored_parts: List[np.ndarray] = []
+        v_rows = None
+        src_m = measurements if measurements is not None else getattr(self, "active_measurements", None)
+        tbl = getattr(src_m, "table", None)
+        if tbl is not None and int(tbl.meas_type_code.size) == n_rows_h:
+            mt_arr = np.asarray(tbl.meas_type_code, dtype=np.int16)
+            v_rows = np.flatnonzero(np.isin(mt_arr, tuple(VOLTAGE_PSEUDO_MEAS_TYPE_CODES)))
+        elif src_m is not None and isinstance(src_m, (list, tuple)) and len(src_m) == n_rows_h:
+            v_names = {"V", "V_GEN", "V_LOAD", "V_FROM", "V_TO", "V_DC"}
+            v_rows = np.asarray(
+                [idx for idx, item in enumerate(src_m) if str(getattr(item, "meas_type", "")).upper() in v_names],
+                dtype=np.int64,
+            )
+        elif n_rows_h > 0:
+            # 外部仅传入裸 H 时兜底识别纯单节点电压量测行（仅在单电压列有非零元）
+            row_nnz = np.diff(H_csr.indptr)
+            one_rows = np.flatnonzero(row_nnz == 1)
+            if one_rows.size > 0:
+                one_cols = H_csr.indices[H_csr.indptr[one_rows]]
+                v_rows = one_rows[one_cols < int(self.n_voltage)]
+        if v_rows is not None and v_rows.size > 0:
+            H_v = H_csr[v_rows, : self.n_voltage]
+            if H_v.nnz > 0:
+                anchored_parts.append(np.unique(H_v.indices).astype(np.int64))
+        dc_v_ref_nodes = np.asarray(getattr(self, "_ref_voltage_pos", ()), dtype=np.int64)
+        dc_node_isl = np.asarray(getattr(self, "_dc_node_island_pos", ()), dtype=np.int64)
+        dc_v_st_pos = np.asarray(getattr(self, "voltage_state_pos", ()), dtype=np.int64)
+        if dc_v_ref_nodes.size > 0 and dc_node_isl.size > 0 and dc_v_st_pos.size == int(self.n_voltage):
+            ref_v_ok = dc_v_ref_nodes[(dc_v_ref_nodes >= 0) & (dc_v_ref_nodes < dc_node_isl.size)]
+            ref_isls = {int(v) for v in dc_node_isl[ref_v_ok].tolist() if int(v) >= 0}
+            if ref_isls:
+                st_isl = dc_node_isl[dc_v_st_pos.astype(np.intp, copy=False)]
+                in_ref = np.isin(st_isl, list(ref_isls))
+                if np.any(in_ref):
+                    anchored_parts.append(np.flatnonzero(in_ref).astype(np.int64))
+        anchored_v = np.unique(np.concatenate(anchored_parts)) if anchored_parts else np.empty(0, dtype=np.int64)
+        v_cols = np.arange(self.n_voltage, dtype=np.int64)
+        return unanchored_voltage_island_state_indices(H_csr, v_cols, anchored_v)
+
+    def _has_structural_observability_certificate(self, H, measurements=None) -> bool:
+        """Certify DC observability when sparse structure covers every state and every DC island is voltage-anchored."""
         rank = sparse_structural_rank(H)
-        return rank == self.n_state
+        if rank != self.n_state:
+            return False
+        return not bool(self._unanchored_dc_voltage_state_indices(H, measurements=measurements))
 
     def estimate(
         self,
@@ -7302,6 +7368,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     residual, cand_residual = cand_residual, residual
                     objective_change = abs(previous_objective - objective)
                     prev_step_accepted = False
+                    final_quantities_current = False
+                    factor_is_current_weights = False
+                    wb_solver = None
+                    gain = None
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
             else:
                 aa_accel.reset()
 
@@ -7597,7 +7671,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if dc_inexact_bdr_streak >= 2:
                         dc_bdr_inexact_stopped = True
                         final_quantities_current = bool(
-                            factor_is_current_weights and aat_solver is not None and aat_solver.last_cholmod_factor is not None
+                            factor_is_current_weights
+                            and last_factor_x_disp <= 5.0e-2
+                            and aat_solver is not None
+                            and aat_solver.last_cholmod_factor is not None
                         )
                         break
                 else:
@@ -10079,13 +10156,16 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _sa_dof_dc = max(int(np.count_nonzero(active_mask)) - int(self.n_state), 1)
                 _sa_drop_dc = (prev_obj - cur_obj) if (np.isfinite(prev_obj) and np.isfinite(cur_obj)) else float("inf")
                 _sa_rel_dc = _sa_drop_dc / max(abs(prev_obj), 1.0) if np.isfinite(_sa_drop_dc) else float("inf")
+                _sa_jdof_dc = (cur_obj / float(_sa_dof_dc)) if np.isfinite(cur_obj) else float("inf")
                 if (
                     trial_result.converged
                     and np.isfinite(cur_obj)
-                    and (cur_obj / float(_sa_dof_dc)) < 0.05
                     and float(worst.normalized_residual) < float(threshold)
-                    and _sa_drop_dc < max(1.0, 0.08 * (float(threshold) ** 2))
                     and _sa_rel_dc < 0.05
+                    and (
+                        (_sa_jdof_dc < 0.05 and _sa_drop_dc < max(1.0, 0.08 * (float(threshold) ** 2)))
+                        or (_sa_jdof_dc < 0.02 and _sa_drop_dc <= 0.55 * (float(threshold) ** 2))
+                    )
                 ):
                     clean_under_tiny_streak += 1
                 else:

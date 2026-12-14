@@ -418,8 +418,12 @@ def _coerce_dc_rows(rows, table_name):
         obj = row_cls.__new__(row_cls)
         obj.__dict__.update({key: value.copy() if isinstance(value, list) else value for key, value in defaults.items()})
         obj.__dict__.update(row_values)
-        if table_name == "DCLoad" and row_values.get("p_set") not in (None, "", "-"):
-            obj.pbase = float(row_values["p_set"])
+        if table_name == "DCLoad":
+            _ps_v = row_values.get("p_set")
+            if _ps_v is not None and not (
+                isinstance(_ps_v, str) and _ps_v.strip().lower() in ("", "-", "--", "n/a", "na", "none", "null", "nan")
+            ):
+                obj.pbase = float(_ps_v)
         if table_name == "DCDCConverter":
             _normalize_dcdc_converter_controls(obj)
         elif table_name in {"DCSwitch", "DCBreak"}:

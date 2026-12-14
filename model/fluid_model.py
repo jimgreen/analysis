@@ -24,16 +24,27 @@ GAIN_CONTROL = "GAIN"
 CLOSED_CONTROL = "CLOSED"
 
 
+_MISSING_CELL_TOKENS = frozenset({"", "-", "--", "n/a", "na", "none", "null", "nan"})
+
+
+def _is_missing_cell(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _MISSING_CELL_TOKENS
+    return False
+
+
 def _float(row, name: str, default: float = 0.0) -> float:
     value = getattr(row, name, default)
-    if value in (None, "", "-"):
+    if _is_missing_cell(value):
         return float(default)
     return float(value)
 
 
 def _int(row, name: str, default: int = 0) -> int:
     value = getattr(row, name, default)
-    if value in (None, "", "-"):
+    if _is_missing_cell(value):
         return int(default)
     if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
         return int(value)
@@ -48,7 +59,7 @@ def _int(row, name: str, default: int = 0) -> int:
 
 def _optional_int(row, name: str) -> Optional[int]:
     value = getattr(row, name, None)
-    if value in (None, "", "-"):
+    if _is_missing_cell(value):
         return None
     if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
         return int(value)
@@ -83,7 +94,7 @@ def _model_rows(model, *table_names: str):
 def _optional_float_alias(row, *names: str, default: float = np.nan) -> float:
     for name in names:
         value = getattr(row, name, None)
-        if value not in (None, "", "-"):
+        if not _is_missing_cell(value):
             return float(value)
     return float(default)
 
@@ -1232,6 +1243,47 @@ class FluidNetwork:
                         self.warnings.append(
                             f"island {island} has no pressure-controlled source; node {self.node_name[anchor]} is the pressure anchor"
                         )
+        # 显式回水热网单水力岛闭环满秩护栏：当供回水经旁通/循环泵等连通为同一水力岛，且岛内全部定压节点
+        # 均属显式回水定压源（导致其回水端也在同岛且全岛 100% 节点进入 balance_node_pos，ΣF_k≡0 恒等欠秩）时，
+        # 自动将首个显式回水定压源的回水端节点（与双岛回水锚定完全对称）锚定为回水基准压力节点。
+        if self.thermal and pressure_sources.size > 0 and n_isl > 0:
+            explicit_ps = pressure_sources[self.source_explicit_return[pressure_sources]]
+            if explicit_ps.size > 0:
+                ps_supply_set = {int(self.source_supply_node_pos[p]) for p in explicit_ps.tolist()}
+                fixed_by_isl: Dict[int, List[int]] = {}
+                for nd_p in fixed_pressure_by_node:
+                    isl_p = int(self.node_island[nd_p])
+                    fixed_by_isl.setdefault(isl_p, []).append(int(nd_p))
+                ps_by_isl: Dict[int, List[int]] = {}
+                for src_p in explicit_ps.tolist():
+                    s_nd = int(self.source_supply_node_pos[src_p])
+                    isl_s = int(self.node_island[s_nd])
+                    ps_by_isl.setdefault(isl_s, []).append(int(src_p))
+                for isl_id, src_list in ps_by_isl.items():
+                    isl_fixed = fixed_by_isl.get(isl_id, [])
+                    # 若岛内已有任何非显式定压源供水节点的定压锚点，则全岛不会全部进入 balance_node_pos，天然满秩
+                    if not isl_fixed or any(nd_f not in ps_supply_set for nd_f in isl_fixed):
+                        continue
+                    # 检查该岛所有显式定压源的回水端是否也全在本岛内（构成封闭质量守恒回路）
+                    if all(int(self.node_island[int(self.source_return_node_pos[sp])]) == isl_id for sp in src_list):
+                        ret_anchor = -1
+                        for sp in src_list:
+                            cand_r = int(self.source_return_node_pos[sp])
+                            if cand_r not in fixed_pressure_by_node:
+                                ret_anchor = cand_r
+                                break
+                        if ret_anchor < 0:
+                            isl_nodes = np.flatnonzero(self.node_island == isl_id).tolist()
+                            for cand_n in isl_nodes:
+                                if int(cand_n) not in fixed_pressure_by_node:
+                                    ret_anchor = int(cand_n)
+                                    break
+                        if ret_anchor >= 0:
+                            fixed_pressure_by_node[ret_anchor] = [float(self.node_pressure[ret_anchor])]
+                            self.warnings.append(
+                                f"island {isl_id} forms a closed explicit-return hydraulic loop; "
+                                f"node {self.node_name[ret_anchor]} is anchored as return pressure reference"
+                            )
         self.fixed_node_pos = np.asarray(sorted(fixed_pressure_by_node), dtype=np.int64)
         self.fixed_pressure = np.asarray(
             [np.mean(fixed_pressure_by_node[int(pos)]) for pos in self.fixed_node_pos], dtype=np.float64
@@ -1379,7 +1431,7 @@ def _medium_from_model(model, prefix: str, thermal: bool, steam: bool = False) -
         temperature=_float(row, "temperature", 288.15),
         heat_capacity=_float(row, "heat_capacity", default_heat_capacity),
         ambient_temperature=_float(row, "ambient_temperature", 20.0),
-        flow_factor=None if flow_factor_value in (None, "", "-") else float(flow_factor_value),
+        flow_factor=None if _is_missing_cell(flow_factor_value) else float(flow_factor_value),
         reference_temperature=_float(row, "reference_temperature", 100.0),
         reference_enthalpy=_float(row, "reference_enthalpy", 2676.0),
         ambient_enthalpy=_float(row, "ambient_enthalpy", 419.0),

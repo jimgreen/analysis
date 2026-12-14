@@ -814,7 +814,7 @@ class BaseElectricStateEstimator:
         x = self.initial_state()
         active_meas = self._weak_direction_active_measurements()
         cache = self._observability_matrix_cache_for(observability, active_meas, x)
-        H = cache.get("H") if cache is not None else self.jacobian_sparse(x, active_meas)
+        H = cache["H"] if (cache is not None and cache.get("H") is not None) else self.jacobian_sparse(x, active_meas)
         direction = observability_weak_direction(H, self.n_state, observability.weak_states)
         if direction.size != self.n_state or not np.any(direction):
             return np.arange(min(int(max_add), candidate_count), dtype=np.int64)
@@ -916,7 +916,8 @@ class BaseElectricStateEstimator:
         acc = [0, 0]
         self._bdr_iter_accum = acc
         self._bdr_bucket_scale_memory = new_bdr_scale_memory()
-        self._bdr_update_scale_memory = bool(self._bdr_enable_scale_memory)
+        # 尊重调用方/默认策略：仅收敛轮才写 scale_memory，严禁硬编码 True 导致未收敛轮畸变残差污染记忆
+        self._bdr_update_scale_memory = bool(prev_upd)
         try:
             res_out, rem_out = self._estimate_with_bad_data_removal_impl(
                 threshold=threshold,

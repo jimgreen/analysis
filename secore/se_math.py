@@ -107,6 +107,30 @@ def _next_aat_assembly_version() -> int:
     return next(_AAT_ASSEMBLY_VERSION_COUNTER)
 
 
+def build_canonical_csr_fast(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: Tuple[int, int],
+    *,
+    has_sorted_indices: bool = True,
+    has_canonical_format: bool = True,
+) -> SP_CSR_MATRIX:
+    """在已知 (data, indices, indptr) 为合法规范 CSR 数组时零校验快速构造 csr_matrix。
+
+    绕过 scipy.sparse.csr_matrix.__init__ 中高频重复执行的 get_index_dtype / check_format 扫描，
+    在严格保持矩阵语义按位一致的前提下显著降低中小型多能网迭代装配开销。
+    """
+    mat = SP_CSR_MATRIX.__new__(SP_CSR_MATRIX)
+    mat._shape = (int(shape[0]), int(shape[1]))
+    mat.data = data
+    mat.indices = indices
+    mat.indptr = indptr
+    mat._has_sorted_indices = bool(has_sorted_indices)
+    mat._has_canonical_format = bool(has_canonical_format)
+    return mat
+
+
 def tag_aat_operand_version(A_csc: Any):
     """为新构造的只读 CSC 正规方程操作数打上全局唯一装配版本号，激活原位阻尼更新与度量缓存。"""
     if A_csc is not None:
@@ -589,6 +613,7 @@ def observability_weak_direction(
     direction = np.zeros(state_count, dtype=np.float64)
     if weak_states:
         valid_positions: List[int] = []
+        zero_score_positions: List[int] = []
         for state_idx, score in weak_states:
             try:
                 pos = int(state_idx)
@@ -596,7 +621,16 @@ def observability_weak_direction(
                 continue
             if 0 <= pos < state_count:
                 valid_positions.append(pos)
-                direction[pos] = max(abs(float(score)), direction[pos])
+                sc_abs = abs(float(score))
+                if sc_abs <= 0.0:
+                    zero_score_positions.append(pos)
+                else:
+                    direction[pos] = max(sc_abs, direction[pos])
+        # 兼容外部直接以 (col, 0.0) 标记精确零列的调用方：若存在显式零列，赋予最高权重 1.0，杜绝被非零邻项淹没
+        if zero_score_positions:
+            max_nz = float(np.max(direction)) if direction.size else 0.0
+            z_w = max(1.0, max_nz * 2.0) if max_nz > 0.0 else 1.0
+            direction[np.asarray(zero_score_positions, dtype=np.intp)] = z_w
         norm = float(np.linalg.norm(direction))
         if norm > 0.0:
             return direction / norm
@@ -1592,11 +1626,73 @@ def clone_csr_data_shallow(matrix):
     return matrix.copy()
 
 
+def clean_sparse_explicit_zeros(matrix):
+    """剥离稀疏矩阵中显式存储的 0.0 / 非有限项并合并重复索引，返回安全副本（干净矩阵零拷贝直通）。"""
+    if not is_sparse_matrix(matrix):
+        return matrix
+    mat_work = matrix
+    if int(getattr(mat_work, "nnz", 0)) > 0:
+        data_arr = np.asarray(mat_work.data)
+        need_clean = (
+            (not bool(getattr(mat_work, "has_canonical_format", False)))
+            or bool(np.any((data_arr == 0.0) | (~np.isfinite(data_arr))))
+        )
+        if need_clean:
+            mat_work = mat_work.copy()
+            if not bool(getattr(mat_work, "has_canonical_format", False)):
+                mat_work.sum_duplicates()
+            if int(mat_work.nnz) > 0:
+                d_w = mat_work.data
+                bad_d = ~np.isfinite(d_w)
+                if bool(np.any(bad_d)):
+                    d_w[bad_d] = 0.0
+                mat_work.eliminate_zeros()
+    return mat_work
+
+
 def sparse_structural_rank(matrix) -> Optional[int]:
-    """Return sparse structural rank for sparse matrices."""
+    """Return sparse structural rank for sparse matrices.
+
+    剥离固定稀疏模式中显式存储的 0.0 / 非有限项并合并重复索引，
+    防止 scipy.sparse.csgraph.structural_rank 将显式零边编入满秩匹配基。
+    """
     if not is_sparse_matrix(matrix):
         return None
-    return int(SP_STRUCTURAL_RANK(matrix))
+    return int(SP_STRUCTURAL_RANK(clean_sparse_explicit_zeros(matrix)))
+
+
+def mask_inactive_csr_rows(H_csr, active_row_mask: np.ndarray):
+    """若稀疏矩阵 H_csr 在非激活（零权）行存在非有限元，安全将非激活行清零后返回副本，防止 0.0 * Inf = NaN 毒化。"""
+    if not is_sparse_matrix(H_csr):
+        return H_csr
+    H_c = H_csr if getattr(H_csr, "format", None) == "csr" else H_csr.tocsr()
+    nnz_h = int(H_c.nnz)
+    if nnz_h == 0:
+        return H_c
+    act = np.asarray(active_row_mask, dtype=bool).ravel()
+    if act.size != int(H_c.shape[0]) or bool(np.all(act)):
+        return H_c
+    # 仅在存在非有限元时才构造清洗副本，正常有限矩阵零拷贝直通
+    if bool(np.all(np.isfinite(H_c.data[:nnz_h]))):
+        return H_c
+    H_clean = H_c.copy()
+    row_ids = np.repeat(np.arange(int(H_clean.shape[0]), dtype=np.intp), np.diff(H_clean.indptr))
+    inact_e = ~act[row_ids]
+    if bool(np.any(inact_e)):
+        H_clean.data[: row_ids.size][inact_e] = 0.0
+        H_clean.eliminate_zeros()
+    return H_clean
+
+
+def scale_csr_transpose_to_csc_safe(H_csr, sqrt_w: np.ndarray):
+    """安全构造 (diag(sqrt_w) @ H)^T 的 CSC 矩阵：先清除零权行避免 0.0 * Inf = NaN。"""
+    sw = np.asarray(sqrt_w, dtype=np.float64).ravel()
+    sw_safe = np.where(np.isfinite(sw) & (sw > 0.0), sw, 0.0)
+    H_safe = mask_inactive_csr_rows(H_csr, sw_safe > 0.0)
+    A_csr = H_safe.T.tocsr(copy=True)
+    if A_csr.nnz > 0:
+        A_csr.data *= sw_safe[A_csr.indices]
+    return A_csr.tocsc()
 
 
 def matrix_is_empty(matrix) -> bool:
@@ -3288,13 +3384,29 @@ class CholmodAAtNormalEquationSolver:
                 and self._scaled_metric_cache is not None
                 and self._scaled_metric_cache[0] == a_content_key
                 and self._scaled_metric_cache[1] == cm_crc
+                and (
+                    (cm is None and self._scaled_metric_cache[7] is None)
+                    or (
+                        cm is not None
+                        and self._scaled_metric_cache[7] is not None
+                        and cm.shape == self._scaled_metric_cache[7].shape
+                        and bool(np.array_equal(cm, self._scaled_metric_cache[7]))
+                    )
+                )
             )
             if metric_hit:
-                _, _, diag_g, diag_metric, diag_ratio, use_constraint_aware, cached_col_scale = self._scaled_metric_cache
+                _, _, diag_g, diag_metric, diag_ratio, use_constraint_aware, cached_col_scale, _ = self._scaled_metric_cache
             else:
-                sq_data = A_csc.data * A_csc.data
+                A_diag_src = A_csc
+                if not bool(getattr(A_diag_src, "has_canonical_format", False)):
+                    A_diag_src = A_diag_src.copy()
+                    A_diag_src.sum_duplicates()
+                nnz_a = int(A_diag_src.indptr[-1])
+                a_data_s = A_diag_src.data[:nnz_a]
+                a_idx_s = A_diag_src.indices[:nnz_a]
+                sq_data = a_data_s * a_data_s
                 diag_g = np.bincount(
-                    A_csc.indices,
+                    a_idx_s,
                     weights=sq_data,
                     minlength=n_st,
                 )
@@ -3305,44 +3417,51 @@ class CholmodAAtNormalEquationSolver:
                         indptr_crc = None
                         if self.assume_fixed_pattern:
                             ip_cache = self._indptr_crc_cache
-                            # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_csc)，
-                            # 同时比对 id(A_csc.indptr) 彻底消除死缓存与 ABA 风险
+                            # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_diag_src)，
+                            # 同时比对 id(A_diag_src.indptr) 彻底消除死缓存与 ABA 风险
                             if (
                                 ip_cache is not None
-                                and ip_cache[0] == id(A_csc.indptr)
-                                and ip_cache[1] == tuple(A_csc.shape)
-                                and ip_cache[2] == int(A_csc.nnz)
-                                and match_weakref_or_obj(ip_cache[3], A_csc)
+                                and ip_cache[0] == id(A_diag_src.indptr)
+                                and ip_cache[1] == tuple(A_diag_src.shape)
+                                and ip_cache[2] == nnz_a
+                                and match_weakref_or_obj(ip_cache[3], A_diag_src)
                             ):
                                 indptr_crc = ip_cache[4]
                         if indptr_crc is None:
-                            indptr_crc = zlib.crc32(np.ascontiguousarray(A_csc.indptr))
+                            indptr_crc = zlib.crc32(np.ascontiguousarray(A_diag_src.indptr))
                             if self.assume_fixed_pattern:
                                 self._indptr_crc_cache = (
-                                    id(A_csc.indptr),
-                                    tuple(A_csc.shape),
-                                    int(A_csc.nnz),
-                                    make_weakref_or_none(A_csc),
+                                    id(A_diag_src.indptr),
+                                    tuple(A_diag_src.shape),
+                                    nnz_a,
+                                    make_weakref_or_none(A_diag_src),
                                     indptr_crc,
                                 )
                         indptr_sig = (
-                            tuple(A_csc.shape),
-                            int(A_csc.nnz),
+                            tuple(A_diag_src.shape),
+                            nnz_a,
                             indptr_crc,
                             cm_crc,
                         )
-                        if self._cm_expand_cache is not None and self._cm_expand_cache[0] == indptr_sig:
+                        if (
+                            self._cm_expand_cache is not None
+                            and self._cm_expand_cache[0] == indptr_sig
+                            and self._cm_expand_cache[2].shape == A_diag_src.indptr.shape
+                            and bool(np.array_equal(self._cm_expand_cache[2], A_diag_src.indptr))
+                            and self._cm_expand_cache[3].shape == cm.shape
+                            and bool(np.array_equal(self._cm_expand_cache[3], cm))
+                        ):
                             c_idx = self._cm_expand_cache[1]
                         else:
-                            c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_csc.indptr)))
-                            self._cm_expand_cache = (indptr_sig, c_idx)
-                        if c_idx.size < A_csc.nnz:
+                            c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_diag_src.indptr)))
+                            self._cm_expand_cache = (indptr_sig, c_idx, A_diag_src.indptr.copy(), cm.copy())
+                        if c_idx.size < nnz_a:
                             # 仅对约束非零元置零再求 bincount：既规避大数吃小数，又免除全量 indices/data 布尔拷贝
                             sq_m = sq_data.copy()
                             if c_idx.size > 0:
                                 sq_m[c_idx] = 0.0
                             diag_m = np.bincount(
-                                A_csc.indices,
+                                a_idx_s,
                                 weights=sq_m,
                                 minlength=n_st,
                             )
@@ -3359,11 +3478,11 @@ class CholmodAAtNormalEquationSolver:
                             if float(np.max(ratio_c)) > 1.0e3:
                                 use_constraint_aware = True
                     else:
-                        col_of = np.repeat(np.arange(A_csc.shape[1], dtype=np.int64), np.diff(A_csc.indptr))
+                        col_of = np.repeat(np.arange(A_diag_src.shape[1], dtype=np.int64), np.diff(A_diag_src.indptr))
                         keep_m = ~cm[col_of]
                         if np.any(keep_m):
                             diag_m = np.bincount(
-                                A_csc.indices[keep_m],
+                                a_idx_s[keep_m],
                                 weights=sq_data[keep_m],
                                 minlength=n_st,
                             )
@@ -3391,6 +3510,7 @@ class CholmodAAtNormalEquationSolver:
                         diag_ratio,
                         use_constraint_aware,
                         None,
+                        None if cm is None else cm.copy(),
                     )
             # 仅在约束刚度主导对角元、真正极端异构权重（跨度 > 5e7）或重阻尼慢爬（跨度 > 5e5 且 damping >= 0.5）时
             # 切入 Jacobi 列均衡 Marquardt；启用 SE_PARDISO_SCALED_DAMP 时复用同一 PARDISO 句柄并严格隔离缩放键
@@ -3432,7 +3552,7 @@ class CholmodAAtNormalEquationSolver:
                     safe_dm = np.where(np.isfinite(diag_metric) & (diag_metric > 1e-12), diag_metric, 1.0)
                     col_scale = 1.0 / np.sqrt(safe_dm)
                     if use_pardiso_scaled_opt and a_content_key is not None and self._scaled_metric_cache is not None:
-                        self._scaled_metric_cache = self._scaled_metric_cache[:6] + (col_scale,)
+                        self._scaled_metric_cache = self._scaled_metric_cache[:6] + (col_scale, self._scaled_metric_cache[7])
                 if use_pardiso_scaled_opt:
                     # 零拷贝共享 indptr/indices，仅重算缩放后的数值缓冲
                     A_sc = SP_CSC_MATRIX(
@@ -5120,10 +5240,7 @@ def _estimate_leverage_hybrid_superlu(
                 w_pos_init = np.where(np.isfinite(w_arr) & (w_arr > 0.0), w_arr, 0.0)
                 if np.any(w_pos_init > 0.0):
                     sqrt_w_init = np.sqrt(w_pos_init)
-                    A_csr_p = H_csr.T.tocsr(copy=True)
-                    if A_csr_p.nnz > 0:
-                        A_csr_p.data *= sqrt_w_init[A_csr_p.indices]
-                    A_csc_p = A_csr_p.tocsc()
+                    A_csc_p = scale_csr_transpose_to_csc_safe(H_csr, sqrt_w_init)
                     pardiso_ne = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd")
                     if pardiso_ne.refresh_unregularized_factor(A_csc_p):
                         fac = pardiso_ne.last_linear_factor
@@ -5151,13 +5268,14 @@ def _estimate_leverage_hybrid_superlu(
         z_rad = np.where(rng.integers(0, 2, size=(m, q), dtype=np.int8) == 1, scale_q, -scale_q)
         w_pos = np.where(np.isfinite(w_arr) & (w_arr > 0.0), w_arr, 0.0)
         sqrt_w = np.sqrt(w_pos)
-        B = np.asarray(H_csr.T @ (sqrt_w[:, None] * z_rad), dtype=np.float64)
+        H_safe = mask_inactive_csr_rows(H_csr, w_pos > 0.0)
+        B = np.asarray(H_safe.T @ (sqrt_w[:, None] * z_rad), dtype=np.float64)
         U = np.asarray(fac(B), dtype=np.float64)
         if U.ndim == 1:
             U = U[:, None]
         if U.shape != (n, q) or not np.all(np.isfinite(U)):
             return None
-        V = np.asarray(H_csr @ U, dtype=np.float64)
+        V = np.asarray(H_safe @ U, dtype=np.float64)
         raw_est_lev = np.einsum("ij,ij->i", V, V)
         if not np.all(np.isfinite(raw_est_lev)):
             return None
@@ -10961,7 +11079,21 @@ def observability_rank_details(
                     extra_new = extra_top[~seen_mask[extra_top]][: max(0, 10 - int(weak_arr.size))]
                     if extra_new.size > 0:
                         weak_arr = np.concatenate((weak_arr, extra_new.astype(np.int64, copy=False)))
-                weak_states = list(zip(weak_arr.tolist(), diag_values[weak_arr].tolist())) if weak_arr.size > 0 else []
+                # 统一 weak_states 数学契约与稠密 SVD 分支一致：第 2 项为右零空间显著度得分 in (0, 1]，
+                # 越缺秩越大（精确零列严格为 1.0，健康大对角列趋近 0.0），杜绝稀疏回退分支语义倒置
+                if weak_arr.size > 0:
+                    _nz_diag_all = diag_values[diag_values > 1.0e-12]
+                    _diag_ref_ws = float(np.median(_nz_diag_all)) if _nz_diag_all.size > 0 else 1.0
+                    _diag_ref_ws = max(_diag_ref_ws, 1.0e-12)
+                    _d_sub = np.maximum(diag_values[weak_arr], 0.0)
+                    _ws_scores = 1.0 / (1.0 + (_d_sub / _diag_ref_ws))
+                    if zero_cols.size > 0:
+                        _ws_scores = np.where(np.isin(weak_arr, zero_cols), 1.0, _ws_scores)
+                    if unmatched_cols.size > 0:
+                        _ws_scores = np.where(np.isin(weak_arr, unmatched_cols), np.maximum(_ws_scores, 0.95), _ws_scores)
+                    weak_states = list(zip(weak_arr.tolist(), _ws_scores.tolist()))
+                else:
+                    weak_states = []
             _struct_def_cols = int(np.union1d(zero_cols, unmatched_cols).size) if (zero_cols.size or unmatched_cols.size) else 0
             # num_null_dim 为完整非零列子空间（含非零未匹配列）的数值零空间维数，
             # 故精确分解为 |zero_cols| + num_null_dim，并与结构缺秩下界 _struct_def_cols 取 max，杜绝重复计秩
@@ -14077,9 +14209,14 @@ def solve_box_pinned_normal_equations(
         A_csc = normal_operand if getattr(normal_operand, "format", None) == "csc" else normal_operand.tocsc()
         pin_mask = np.zeros(n_state, dtype=bool)
         pin_mask[pinned_cols] = True
-        a_data = A_csc.data.copy()
-        a_data[pin_mask[A_csc.indices]] = 0.0
-        A_zero = SP_CSC_MATRIX((a_data, A_csc.indices, A_csc.indptr), shape=A_csc.shape, copy=False)
+        if not bool(getattr(A_csc, "has_canonical_format", False)):
+            A_csc = A_csc.copy()
+            A_csc.sum_duplicates()
+        nnz_pin = int(A_csc.indptr[-1])
+        a_indices_p = A_csc.indices[:nnz_pin]
+        a_data = A_csc.data[:nnz_pin].copy()
+        a_data[pin_mask[a_indices_p]] = 0.0
+        A_zero = SP_CSC_MATRIX((a_data, a_indices_p, A_csc.indptr), shape=A_csc.shape, copy=False)
         # 仅在显式提供 constraint_col_mask 时，使用非约束自由列的对角中位数平方根作为钉住列量级，
         # 既防止 1.0 扭曲普通量测 diag_ratio，又避免未提供掩码时抹平高权约束列与普通列的自然比值
         pin_entry = 1.0
@@ -14090,7 +14227,7 @@ def solve_box_pinned_normal_equations(
                 non_c = ~cm_arr[col_ids]
                 if bool(np.any(non_c)):
                     free_diag = np.bincount(
-                        A_csc.indices[non_c],
+                        a_indices_p[non_c],
                         weights=a_data[non_c] * a_data[non_c],
                         minlength=n_state,
                     )
@@ -14440,6 +14577,9 @@ class NielsenTrustRegionController:
                     self.bounce_ref_obj = min(self.bounce_ref_obj, float(current_obj))
         self._just_zeroed = False
         self._was_reduced = False
+        self._good_streak = 0
+        self._calm_streak = 0
+        self._plateau_fullstep_streak = 0
         if lam_v > 0.0:
             self._last_safe_nonzero = max(self._last_safe_nonzero, lam_v)
 
@@ -14521,6 +14661,9 @@ class NielsenTrustRegionController:
         )
         if lam <= 0.0:
             self._just_zeroed = False
+            self._good_streak = 0
+            self._calm_streak = 0
+            self._plateau_fullstep_streak = 0
             return 0.0, float(rho)
 
         rho_eff = (rho if rho <= 1.0 else max(0.0, 2.0 - rho)) if np.isfinite(rho) else 0.0

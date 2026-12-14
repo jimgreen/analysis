@@ -478,13 +478,17 @@ def _float_column(table_rows, columns, attr: str, default: float = 0.0) -> np.nd
     if hasattr(table_rows, "raw_column"):
         return table_rows.raw_column(col, default).astype(np.float64, copy=False)
     values = [None] * n
+    _miss_t = ("", "-", "--", "n/a", "na", "none", "null", "nan")
     for i in range(n):
         row = table_rows[i]
         if col >= len(row):
             values[i] = default
         else:
             v = row[col]
-            values[i] = default if v in (None, "") else float(v)
+            if v is None or (isinstance(v, str) and v.strip().lower() in _miss_t):
+                values[i] = default
+            else:
+                values[i] = float(v)
     return np.asarray(values, dtype=np.float64)
 
 
@@ -503,13 +507,17 @@ def _int_column(table_rows, columns, attr: str, default: int = 0) -> np.ndarray:
             .astype(np.float64)
         )
     values = [None] * n
+    _miss_t = ("", "-", "--", "n/a", "na", "none", "null", "nan")
     for i in range(n):
         row = table_rows[i]
         if col >= len(row):
             values[i] = default
         else:
             v = row[col]
-            values[i] = default if v in (None, "") else int(float(v))
+            if v is None or (isinstance(v, str) and v.strip().lower() in _miss_t):
+                values[i] = default
+            else:
+                values[i] = int(float(v))
     return np.asarray(values, dtype=np.float64)
 
 

@@ -68,6 +68,7 @@ from secore.se_bdr_engine import (
 )
 from secore.se_math import (
     apply_falsifiable_scale_memory,
+    build_canonical_csr_fast,
     new_bdr_scale_memory,
     AndersonAccelerator,
     NielsenTrustRegionController,
@@ -482,6 +483,10 @@ class FluidStateEstimator:
         f_typ = q_s / max(float(self.PIPE_LAW_FLOW_SMOOTH_RATIO), 1e-12)
         return float(self.PIPE_LAW_RESTORE_RATIO) * f_typ
 
+    def _invalidate_phys_eval_cache(self) -> None:
+        """清空单槽同状态物理内核缓存，防止掩码、状态布局或回滚后命中脏状态。"""
+        self._fluid_phys_eval_cache = None
+
     def _pipe_law_restore_mask(self, q_cl: np.ndarray, d_cl: np.ndarray) -> np.ndarray:
         """自适应恢复掩码：终端冻结态直接返回冻结掩码，主循环内按实时判定并叠加本构撕裂防跳崖单向锁。"""
         frozen = getattr(self, "_frozen_restore_mask", None)
@@ -508,6 +513,8 @@ class FluidStateEstimator:
         if x is None or not self._mixed_active():
             changed = getattr(self, "_pipe_law_cliff_guard", None) is not None
             self._pipe_law_cliff_guard = None
+            if changed:
+                self._invalidate_phys_eval_cache()
             return changed
         xv = np.asarray(x, dtype=np.float64)
         if xv.size < int(self.base_supply_temperature) or not np.all(np.isfinite(xv[: self.base_supply_temperature])):
@@ -531,6 +538,8 @@ class FluidStateEstimator:
             new_guard = (~raw) & unclosed
             changed = bool(np.any(new_guard))
         self._pipe_law_cliff_guard = new_guard if bool(np.any(new_guard)) else None
+        if changed:
+            self._invalidate_phys_eval_cache()
         return changed
 
     def _freeze_pipe_law_restore_mask(self, x: Optional[np.ndarray], *, preserve_existing: bool = True) -> bool:
@@ -538,6 +547,8 @@ class FluidStateEstimator:
         if x is None or not self._mixed_active():
             changed = getattr(self, "_frozen_restore_mask", None) is not None
             self._frozen_restore_mask = None
+            if changed:
+                self._invalidate_phys_eval_cache()
             return changed
         xv = np.asarray(x, dtype=np.float64)
         if xv.size < int(self.n_potential) or not np.all(np.isfinite(xv[: self.n_potential])):
@@ -561,6 +572,7 @@ class FluidStateEstimator:
         ref_mask = prev if (prev is not None and int(prev.size) == int(new_mask.size)) else raw_before_freeze
         changed = not bool(np.array_equal(ref_mask, new_mask))
         self._frozen_restore_mask = new_mask.copy()
+        self._invalidate_phys_eval_cache()
         return changed
 
     def _pipe_law_restore_mask_raw(self, q_cl: np.ndarray, d_cl: np.ndarray) -> np.ndarray:
@@ -2891,27 +2903,56 @@ class FluidStateEstimator:
         x_arr = np.asarray(x, dtype=np.float64)
         mixed_now = bool(self._mixed_active())
         secant_active = getattr(self, "_pipe_law_secant_q", None) is not None
+        frozen_mask = getattr(self, "_frozen_restore_mask", None) if mixed_now else None
+        cliff_guard = getattr(self, "_pipe_law_cliff_guard", None) if mixed_now else None
+        pipe_scale = getattr(self, "_pipe_law_scale", None) if mixed_now else None
         meta_key = (
             id(self.network),
             mixed_now,
             float(self._smooth_potential_delta()),
-            id(getattr(self, "_pipe_law_scale", None)),
         )
         entry = None if secant_active else getattr(self, "_fluid_phys_eval_cache", None)
+        cache_hit = False
         if (
-            entry is None
-            or entry["meta"] != meta_key
-            or entry["x"].shape != x_arr.shape
-            or not np.array_equal(entry["x"], x_arr)
+            entry is not None
+            and entry["meta"] == meta_key
+            and entry["x"].shape == x_arr.shape
+            and (entry["x"] is x_arr or np.array_equal(entry["x"], x_arr))
         ):
-            pot, flw, p_deriv = self._flow_state_arrays(x_arr, need_derivative=(need_derivative or need_flow_deriv or need_source_deriv))
-            mq_d = getattr(self, "_mixed_q_deriv", None) if mixed_now else None
+            e_fm = entry.get("frozen_mask")
+            e_cg = entry.get("cliff_guard")
+            e_ps = entry.get("pipe_scale")
+            fm_ok = (e_fm is None and frozen_mask is None) or (
+                e_fm is not None and frozen_mask is not None and e_fm.shape == frozen_mask.shape and bool(np.array_equal(e_fm, frozen_mask))
+            )
+            cg_ok = fm_ok and (
+                (e_cg is None and cliff_guard is None) or (
+                    e_cg is not None and cliff_guard is not None and e_cg.shape == cliff_guard.shape and bool(np.array_equal(e_cg, cliff_guard))
+                )
+            )
+            ps_ok = cg_ok and (
+                (e_ps is None and pipe_scale is None) or (
+                    e_ps is not None and pipe_scale is not None and e_ps.shape == pipe_scale.shape and bool(np.array_equal(e_ps, pipe_scale))
+                )
+            )
+            cache_hit = ps_ok
+        need_d = bool(need_derivative or need_flow_deriv or need_source_deriv)
+        if not cache_hit:
+            pot, flw, p_deriv = self._flow_state_arrays(x_arr, need_derivative=need_d)
+            mq_d = (
+                None
+                if (not mixed_now or not need_d or getattr(self, "_mixed_q_deriv", None) is None)
+                else np.asarray(self._mixed_q_deriv, dtype=np.float64).copy()
+            )
             entry = {
                 "meta": meta_key,
                 "x": x_arr.copy(),
+                "frozen_mask": None if frozen_mask is None else np.asarray(frozen_mask, dtype=bool).copy(),
+                "cliff_guard": None if cliff_guard is None else np.asarray(cliff_guard, dtype=bool).copy(),
+                "pipe_scale": None if pipe_scale is None else np.asarray(pipe_scale, dtype=np.float64).copy(),
                 "potential": pot,
                 "flow": flw,
-                "has_deriv": bool(need_derivative or need_flow_deriv or need_source_deriv),
+                "has_deriv": need_d,
                 "passive_deriv": p_deriv,
                 "mixed_q_deriv": mq_d,
                 "flow_derivative": None,
@@ -2921,13 +2962,20 @@ class FluidStateEstimator:
             if not secant_active:
                 self._fluid_phys_eval_cache = entry
         else:
-            if (need_derivative or need_flow_deriv or need_source_deriv) and not entry["has_deriv"]:
+            if need_d and not entry["has_deriv"]:
                 pot, flw, p_deriv = self._flow_state_arrays(x_arr, need_derivative=True)
                 entry["potential"] = pot
                 entry["flow"] = flw
                 entry["passive_deriv"] = p_deriv
-                entry["mixed_q_deriv"] = getattr(self, "_mixed_q_deriv", None) if mixed_now else None
+                entry["mixed_q_deriv"] = (
+                    None
+                    if (not mixed_now or getattr(self, "_mixed_q_deriv", None) is None)
+                    else np.asarray(self._mixed_q_deriv, dtype=np.float64).copy()
+                )
                 entry["has_deriv"] = True
+                entry["flow_derivative"] = None
+                entry["source_flow"] = None
+                entry["source_deriv_slices"] = None
             elif mixed_now and entry["mixed_q_deriv"] is not None:
                 self._mixed_q_deriv = entry["mixed_q_deriv"]
 
@@ -3895,12 +3943,12 @@ class FluidStateEstimator:
                 elif net.thermal and meas_type == "HEAT" and not self._is_heat_load_pure_leaf_return(net, pos):
                     const_rows.append(row)
                     const_vals.append(float(net.load_heat_power[pos]))
-                elif net.steam and meas_type == "ENTHALPY" and not self._is_steam_source_mixing_node(net, pos):
+                elif net.steam and meas_type == "ENTHALPY":
                     lin_rows.append(row)
                     lin_cols.append(self.base_enthalpy + sn)
                     lin_scale.append(1.0)
                     lin_offset.append(0.0)
-                elif net.steam and meas_type == "TEMPERATURE" and not self._is_steam_source_mixing_node(net, pos):
+                elif net.steam and meas_type == "TEMPERATURE":
                     lin_rows.append(row)
                     lin_cols.append(self.base_enthalpy + sn)
                     lin_scale.append(steam_t_scale)
@@ -3975,13 +4023,22 @@ class FluidStateEstimator:
             self._aux_compiled_meas_plan = plan
         return plan
 
-    def evaluate(self, x: np.ndarray, measurements: Optional[Sequence[Measurement]] = None) -> np.ndarray:
+    def evaluate(
+        self,
+        x: np.ndarray,
+        measurements: Optional[Sequence[Measurement]] = None,
+        *,
+        _phys_state: Optional[Dict[str, Any]] = None,
+    ) -> np.ndarray:
         if not self.prepared:
             self.prepare()
         active = self.active_measurements if measurements is None else measurements
         plan = self._get_compiled_meas_plan(active)
         need_src_ev = bool(plan["fallback_items"]) and bool(plan["has_source_meas"])
-        phys_ev = self._get_cached_phys_state(x, need_derivative=False, need_source=need_src_ev)
+        if _phys_state is not None and ((not need_src_ev) or _phys_state.get("source_flow") is not None):
+            phys_ev = _phys_state
+        else:
+            phys_ev = self._get_cached_phys_state(x, need_derivative=False, need_source=need_src_ev)
         potential = phys_ev["potential"]
         flow = phys_ev["flow"]
         pressure = np.maximum(potential, 1e-12) ** (1.0 / self.network.potential_power)
@@ -4239,8 +4296,7 @@ class FluidStateEstimator:
                     sf_st = float(source_flow[pos])
                     h_set_st = float(net.source_enthalpy_set[pos]) if pos < len(net.source_enthalpy_set) else float("nan")
                     if sf_st >= 0.0 and self._is_steam_source_mixing_node(net, pos) and np.isfinite(h_set_st):
-                        cp_st = max(float(net.medium.heat_capacity), 1.0e-12)
-                        values[row] = float(net.medium.ambient_temperature) + (h_set_st - float(net.medium.ambient_enthalpy)) / cp_st
+                        values[row] = float(self._steam_temperature(np.asarray([h_set_st], dtype=np.float64))[0])
                     else:
                         values[row] = steam_temperature[supply_node]
                 else:
@@ -4270,20 +4326,9 @@ class FluidStateEstimator:
                     else:
                         values[row] = net.load_heat_power[pos]
                 elif meas_type == "ENTHALPY" and enthalpy is not None:
-                    sf_st = float(source_flow[pos])
-                    h_set_st = float(net.source_enthalpy_set[pos]) if pos < len(net.source_enthalpy_set) else float("nan")
-                    if sf_st >= 0.0 and self._is_steam_source_mixing_node(net, pos) and np.isfinite(h_set_st):
-                        values[row] = h_set_st
-                    else:
-                        values[row] = enthalpy[supply_node]
+                    values[row] = enthalpy[supply_node]
                 elif meas_type == "TEMPERATURE" and steam_temperature is not None:
-                    sf_st = float(source_flow[pos])
-                    h_set_st = float(net.source_enthalpy_set[pos]) if pos < len(net.source_enthalpy_set) else float("nan")
-                    if sf_st >= 0.0 and self._is_steam_source_mixing_node(net, pos) and np.isfinite(h_set_st):
-                        cp_st = max(float(net.medium.heat_capacity), 1.0e-12)
-                        values[row] = float(net.medium.ambient_temperature) + (h_set_st - float(net.medium.ambient_enthalpy)) / cp_st
-                    else:
-                        values[row] = steam_temperature[supply_node]
+                    values[row] = steam_temperature[supply_node]
                 elif meas_type == "HEAT" and enthalpy is not None:
                     values[row] = (
                         net.load_flow_set[pos]
@@ -4726,10 +4771,14 @@ class FluidStateEstimator:
             else:
                 csr_data = np.empty(nnz, dtype=np.float64)
                 csr_data[slot] = d_all
-            mat = csr_matrix((csr_data, cache["indices"], cache["indptr"]), shape=shape_key, copy=False)
-            mat.has_sorted_indices = True
-            mat.has_canonical_format = True
-            return mat
+            return build_canonical_csr_fast(
+                csr_data,
+                cache["indices"],
+                cache["indptr"],
+                shape_key,
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
 
         # 首次或流向翻转/模式变化时直接用 SciPy C++ 级 COO->CSR 构造（零排序退化惩罚）
         mat = coo_matrix(
@@ -4753,19 +4802,35 @@ class FluidStateEstimator:
         }
         return mat
 
-    def jacobian_sparse(self, x: np.ndarray, measurements: Optional[Sequence[Measurement]] = None) -> csr_matrix:
+    def jacobian_sparse(
+        self,
+        x: np.ndarray,
+        measurements: Optional[Sequence[Measurement]] = None,
+        *,
+        _phys_state: Optional[Dict[str, Any]] = None,
+    ) -> csr_matrix:
         active = self.active_measurements if measurements is None else measurements
         plan = self._get_compiled_meas_plan(active)
         net = self.network
         has_fb_j = bool(plan["fallback_items"])
         need_fd_j = bool(plan["zi_rows"].size) or (has_fb_j and bool(plan["fallback_needs_flow_deriv"]))
         need_sd_j = has_fb_j and bool(plan["has_source_meas"])
-        phys_j = self._get_cached_phys_state(
-            x,
-            need_derivative=True,
-            need_flow_deriv=need_fd_j,
-            need_source_deriv=need_sd_j,
-        )
+        if (
+            _phys_state is not None
+            and bool(_phys_state.get("has_deriv", False))
+            and ((not need_fd_j) or _phys_state.get("flow_derivative") is not None)
+            and ((not need_sd_j) or _phys_state.get("source_deriv_slices") is not None)
+        ):
+            phys_j = _phys_state
+            if bool(self._mixed_active()) and phys_j.get("mixed_q_deriv") is not None:
+                self._mixed_q_deriv = phys_j["mixed_q_deriv"]
+        else:
+            phys_j = self._get_cached_phys_state(
+                x,
+                need_derivative=True,
+                need_flow_deriv=need_fd_j,
+                need_source_deriv=need_sd_j,
+            )
         potential = phys_j["potential"]
         flow = phys_j["flow"]
         passive_deriv = phys_j["passive_deriv"]
@@ -5302,17 +5367,13 @@ class FluidStateEstimator:
                         cols.append(return_col)
                         data.append(-source_value * heat_capacity)
                 elif net.steam and meas_type in {"ENTHALPY", "TEMPERATURE"}:
-                    sf_st_j = float(source_flow[pos])
-                    h_set_st_j = float(net.source_enthalpy_set[pos]) if pos < len(net.source_enthalpy_set) else float("nan")
-                    use_fixed_h_j = bool(sf_st_j >= 0.0 and self._is_steam_source_mixing_node(net, pos) and np.isfinite(h_set_st_j))
-                    if not use_fixed_h_j:
-                        rows.append(row)
-                        cols.append(self.base_enthalpy + supply_node)
-                        data.append(
-                            1.0
-                            if meas_type == "ENTHALPY"
-                            else 1.0 / max(float(net.medium.heat_capacity), 1e-12)
-                        )
+                    rows.append(row)
+                    cols.append(self.base_enthalpy + supply_node)
+                    data.append(
+                        1.0
+                        if meas_type == "ENTHALPY"
+                        else 1.0 / max(float(net.medium.heat_capacity), 1e-12)
+                    )
                 continue
             if device_type == f"{net.prefix}Load":
                 supply_node = int(net.load_supply_node_pos[pos])
@@ -5352,17 +5413,13 @@ class FluidStateEstimator:
                     )
                     data.extend((scale, -scale))
                 elif net.steam and meas_type in {"ENTHALPY", "TEMPERATURE"}:
-                    sf_st_j = float(source_flow[pos])
-                    h_set_st_j = float(net.source_enthalpy_set[pos]) if pos < len(net.source_enthalpy_set) else float("nan")
-                    use_fixed_h_j = bool(sf_st_j >= 0.0 and self._is_steam_source_mixing_node(net, pos) and np.isfinite(h_set_st_j))
-                    if not use_fixed_h_j:
-                        rows.append(row)
-                        cols.append(self.base_enthalpy + supply_node)
-                        data.append(
-                            1.0
-                            if meas_type == "ENTHALPY"
-                            else 1.0 / max(float(net.medium.heat_capacity), 1e-12)
-                        )
+                    rows.append(row)
+                    cols.append(self.base_enthalpy + supply_node)
+                    data.append(
+                        1.0
+                        if meas_type == "ENTHALPY"
+                        else 1.0 / max(float(net.medium.heat_capacity), 1e-12)
+                    )
                 elif net.steam and meas_type == "HEAT":
                     rows.append(row)
                     cols.append(self.base_enthalpy + supply_node)
@@ -8460,6 +8517,7 @@ class FluidStateEstimator:
             self._frozen_restore_mask = None
             self._pipe_law_cliff_guard = None
             self._pipe_law_secant_q = None
+            self._invalidate_phys_eval_cache()
             x = self.initial_state() if x0 is None else self._lift_state_to_layout(np.asarray(x0, dtype=np.float64).copy())
             if self._mixed_active():
                 # 本构不确定度按估计起点刷新，同一次迭代内冻结
@@ -12458,6 +12516,8 @@ class FluidStateEstimator:
                 usable_cands: Sequence[int],
                 crit_rows: Optional[Sequence[int]] = None,
                 norm_override: Optional[np.ndarray] = None,
+                *,
+                min_eff_ratio: float = 4.5,
             ) -> bool:
                 """对不可硬删但经 1-hop 局部主导性认证（或边界 KKT 物理可行性证书）为源头强粗差的临界行执行保秩软重锚。"""
                 nonlocal cur_weight, res, need_identify, unconverged_streak, unconverged_total_rounds, consecutive_rejected_rounds
@@ -12475,6 +12535,7 @@ class FluidStateEstimator:
                     row_thresholds=getattr(self, "_last_fluid_per_row_thr", None),
                     protected_mask=is_protected,
                     already_reanchored=(reanchored_crit_rows_set | tried_reanchor_crit_rows_set),
+                    min_eff_ratio=float(min_eff_ratio),
                     residual=res.residual,
                 )
                 if not re_pairs:
@@ -12823,7 +12884,12 @@ class FluidStateEstimator:
                                 act_tbl_c.status_code[rc_k] = replaced_st_c[rc_k]
                             tried_reanchor_crit_rows_set.add(rc_k)
                         self.restore_runtime_state(snap_cz)
-                return _try_reanchor_fluid_critical_outliers([], crit_rows=rows_c, norm_override=strength_c)
+                return _try_reanchor_fluid_critical_outliers(
+                    [],
+                    crit_rows=rows_c,
+                    norm_override=strength_c,
+                    min_eff_ratio=2.5,
+                )
 
             last_f_removed_rows: Optional[List[int]] = None
             fluid_exact_exit_refinements = 0
@@ -14471,6 +14537,215 @@ class FluidStateEstimator:
                         active_mask[_pick_f_pp] = True
                         self.restore_runtime_state(_snap_fpp)
                         break
+            # 单流体 Post-BDR Lost-Anchor 保秩补锚闭环（与多能 multi_energy_se.py 严格对称）：
+            # 若 BDR 剔除临界压表或流向翻转导致热/焓迎风导数归零，使终态暴露出真实结构缺秩（observable=False），
+            # 为缺秩弱列按“1) 复用已删槽位+安全平启动先验; 2) 动态追加极弱保秩伪量测”两级补锚，
+            # 在完整事务快照保护下无截断精算 + 终端投影，仅当满秩且收敛才提交，否则严格原子回滚。
+            if (
+                res is not None
+                and res.observability is not None
+                and not bool(res.observability.observable)
+                and res.H is not None
+                and res.x is not None
+                and np.all(np.isfinite(res.x))
+                and np.isfinite(float(getattr(res, "objective", np.nan)))
+            ):
+                _f_rk_obs = res.observability
+                _f_rk_def = max(1, int(getattr(_f_rk_obs, "deficiency", 0) or (int(self.state_count) - int(_f_rk_obs.rank))))
+                _f_rk_weak_cols: List[int] = []
+                # 1) 扫描有效雅可比精确零列
+                _f_rk_act_rows = np.isfinite(cur_weight) & (cur_weight > 0.0)
+                if np.any(_f_rk_act_rows):
+                    _f_rk_H_act = (res.H if getattr(res.H, "format", None) == "csr" else res.H.tocsr())[_f_rk_act_rows]
+                    _f_rk_col_abs = np.asarray(np.abs(_f_rk_H_act).sum(axis=0), dtype=np.float64).ravel()
+                    for _zc_f in np.flatnonzero((~np.isfinite(_f_rk_col_abs)) | (_f_rk_col_abs <= 1.0e-12)).tolist():
+                        _f_rk_weak_cols.append(int(_zc_f))
+                # 2) 按 deficiency 与右零空间显著度提取弱状态列（压势列优先锚定）
+                for _wi_f, _w_it_f in enumerate(getattr(_f_rk_obs, "weak_states", ()) or ()):
+                    if isinstance(_w_it_f, (list, tuple)) and len(_w_it_f) >= 2:
+                        _wc_f = int(_w_it_f[0])
+                        _ws_f = abs(float(_w_it_f[1]))
+                        if _wi_f >= _f_rk_def + 2 and _ws_f < 0.5 and _ws_f > 1.0e-12:
+                            continue
+                    else:
+                        if _wi_f >= _f_rk_def + 2:
+                            continue
+                        _wc_f = int(_w_it_f)
+                    if 0 <= _wc_f < int(self.state_count) and _wc_f not in _f_rk_weak_cols:
+                        _f_rk_weak_cols.append(_wc_f)
+                # 压势列优先于被动流量/温度/比焓列，确保优先固定单端/孤岛压力参考
+                _f_rk_weak_cols.sort(key=lambda c_i: (0 if c_i < int(self.n_potential) else 1, c_i))
+                if _f_rk_weak_cols:
+                    _f_rk_snap = self.snapshot_runtime_state()
+                    _f_rk_w_snap = cur_weight.copy()
+                    _f_rk_act_snap = active_mask.copy()
+                    _f_rk_prot_snap = is_protected.copy()
+                    _f_rk_n_all_before = len(self.measurements)
+                    _f_rk_n_act_before = len(self.active_measurements)
+                    _f_rk_act_tbl_b = getattr(self.active_measurements, "table", None)
+                    _f_rk_all_tbl_b = getattr(self.measurements, "table", None)
+                    _f_rk_val_patch: Dict[int, float] = {}
+                    _f_rk_st_patch: Dict[int, int] = {}
+                    _f_rk_added_pseudos: List[Measurement] = []
+                    _f_rk_reanchored_rows: List[int] = []
+                    _f_rk_adopted = False
+                    try:
+                        # 一级：尝试复用本轮被 BDR 删除的槽位（以平启动先验+极弱保秩权重锚，绝不复原坏数据值）
+                        _f_rk_x_flat = self.initial_state(flat_start=True)
+                        _f_rk_z_flat = self.evaluate(_f_rk_x_flat)
+                        _f_rk_H_flat = self.jacobian_sparse(_f_rk_x_flat).tocsr()
+                        _f_rk_covered: set = set()
+                        _f_rk_rem_pool = sorted(
+                            int(rp_i)
+                            for rp_i in removed_rows_set
+                            if 0 <= int(rp_i) < int(cur_weight.size)
+                            and float(base_weight[int(rp_i)]) > 0.0
+                        )
+                        for _wc_t in _f_rk_weak_cols:
+                            if len(_f_rk_covered) >= _f_rk_def or _wc_t in _f_rk_covered:
+                                continue
+                            _best_rp = -1
+                            _best_hv = 0.0
+                            for _rp_c in _f_rk_rem_pool:
+                                if _rp_c in _f_rk_reanchored_rows:
+                                    continue
+                                _hv_c = abs(float(_f_rk_H_flat[_rp_c, _wc_t]))
+                                if _hv_c > _best_hv + 1.0e-12:
+                                    _best_hv = _hv_c
+                                    _best_rp = _rp_c
+                            if _best_rp >= 0:
+                                _z_pr = float(_f_rk_z_flat[_best_rp]) if np.isfinite(_f_rk_z_flat[_best_rp]) else 0.0
+                                if _f_rk_act_tbl_b is not None and _best_rp < int(_f_rk_act_tbl_b.value.size):
+                                    _f_rk_val_patch[_best_rp] = float(_f_rk_act_tbl_b.value[_best_rp])
+                                    _f_rk_act_tbl_b.value[_best_rp] = _z_pr
+                                    _f_rk_act_tbl_b.valid[_best_rp] = True
+                                    if getattr(_f_rk_act_tbl_b, "status_code", None) is not None:
+                                        _f_rk_st_patch[_best_rp] = int(_f_rk_act_tbl_b.status_code[_best_rp])
+                                        _f_rk_act_tbl_b.status_code[_best_rp] = MEAS_STATUS_PSEUDO
+                                _m_rk_f = self.active_measurements[_best_rp]
+                                if id(_m_rk_f) not in _saved_meas_item_vals:
+                                    _saved_meas_item_vals[id(_m_rk_f)] = (_m_rk_f, float(_m_rk_f.value))
+                                _m_rk_f.value = _z_pr
+                                cur_weight[_best_rp] = 1.0e-4
+                                active_mask[_best_rp] = True
+                                is_protected[_best_rp] = True
+                                _f_rk_reanchored_rows.append(_best_rp)
+                                _f_rk_covered.add(_wc_t)
+                        # 二级：若已删槽位未覆盖全部缺秩列（如流向翻转新暴露的原始无压表节点），直接构造极弱保秩伪量测
+                        _f_rk_rem_need = max(0, _f_rk_def - len(_f_rk_covered))
+                        if _f_rk_rem_need > 0:
+                            _f_rk_ex_names = {
+                                (str(it_m.device_type), str(it_m.device_name), str(it_m.meas_type))
+                                for it_m in self.active_measurements
+                            }
+                            _f_rk_next_idx = (
+                                (int(np.max(_f_rk_all_tbl_b.idx)) + 1)
+                                if (_f_rk_all_tbl_b is not None and int(_f_rk_all_tbl_b.idx.size) > 0)
+                                else (max((int(it_m.idx) for it_m in self.measurements), default=0) + 1)
+                            )
+                            if _f_rk_act_tbl_b is not None and int(_f_rk_act_tbl_b.idx.size) > 0:
+                                _f_rk_next_idx = max(_f_rk_next_idx, int(np.max(_f_rk_act_tbl_b.idx)) + 1)
+                            _p_pr_rk, _ts_pr_rk, _tr_pr_rk, _h_pr_rk = self._propagate_measured_node_priors()
+                            _t_spec_rk = None
+                            if bool(getattr(self.network, "thermal", False)):
+                                _t_spec_rk = {}
+                                for _pt_rk in range(len(self.network.nodes)):
+                                    _ss_rk = int(self.network.supply_temperature_state_by_node[_pt_rk])
+                                    if self.network.node_explicit_return[_pt_rk]:
+                                        _tv_rk = float(_ts_pr_rk[_pt_rk]) if _ts_pr_rk is not None else float(self.network.node_temperature[_pt_rk])
+                                        _t_spec_rk.setdefault(_ss_rk, ("TEMPERATURE", _pt_rk, _tv_rk))
+                                    else:
+                                        _tsv_rk = float(_ts_pr_rk[_pt_rk]) if _ts_pr_rk is not None else float(self.network.node_supply_temperature[_pt_rk])
+                                        _trv_rk = float(_tr_pr_rk[_pt_rk]) if _tr_pr_rk is not None else float(self.network.node_return_temperature[_pt_rk])
+                                        _t_spec_rk.setdefault(_ss_rk, ("T_SUPPLY", _pt_rk, _tsv_rk))
+                                        _rs_rk = int(self.network.return_temperature_state_by_node[_pt_rk])
+                                        _t_spec_rk.setdefault(_rs_rk, ("T_RETURN", _pt_rk, _trv_rk))
+                            for _wc_t in _f_rk_weak_cols:
+                                if len(_f_rk_added_pseudos) >= _f_rk_rem_need or _wc_t in _f_rk_covered:
+                                    continue
+                                _cand_p = self._build_pseudo_measurement_for_state_col(
+                                    int(_wc_t),
+                                    _f_rk_next_idx,
+                                    _f_rk_ex_names,
+                                    temp_state_to_spec=_t_spec_rk,
+                                    pressure_priors=_p_pr_rk,
+                                    enthalpy_priors=_h_pr_rk,
+                                )
+                                if _cand_p is None:
+                                    continue
+                                _cand_p.weight = min(float(_cand_p.weight), 1.0e-4)
+                                _f_rk_ex_names.add((str(_cand_p.device_type), str(_cand_p.device_name), str(_cand_p.meas_type)))
+                                _f_rk_added_pseudos.append(_cand_p)
+                                _f_rk_next_idx += 1
+                                _f_rk_covered.add(_wc_t)
+                        if _f_rk_reanchored_rows or _f_rk_added_pseudos:
+                            if _f_rk_added_pseudos:
+                                self.measurements.extend(_f_rk_added_pseudos)
+                                self.active_measurements.extend(_f_rk_added_pseudos)
+                                self._rebuild_measurement_groups()
+                                _n_add_f = len(_f_rk_added_pseudos)
+                                _w_add_f = np.asarray([float(m_p.weight) for m_p in _f_rk_added_pseudos], dtype=np.float64)
+                                _w_rk_try = np.concatenate([cur_weight, _w_add_f])
+                            else:
+                                _w_rk_try = cur_weight.copy()
+                            _x0_f_rk = res.x.copy()
+                            for _wc_t in _f_rk_covered:
+                                if 0 <= int(_wc_t) < _x0_f_rk.size and float(abs(_x0_f_rk[int(_wc_t)])) <= 1.0e-9 * max(float(abs(_f_rk_x_flat[int(_wc_t)])), 1.0):
+                                    _x0_f_rk[int(_wc_t)] = float(_f_rk_x_flat[int(_wc_t)])
+                            _res_f_rk = self.estimate(
+                                x0=_x0_f_rk,
+                                observability=None,
+                                _weight_override=_w_rk_try,
+                                _hint_lm_damping=0.0,
+                                _max_iter_cap=None,
+                                _skip_terminal_alm=True,
+                                _allow_bdr_inexact_stop=False,
+                            )
+                            if (
+                                _res_f_rk is not None
+                                and _res_f_rk.x is not None
+                                and np.all(np.isfinite(_res_f_rk.x))
+                                and np.isfinite(float(getattr(_res_f_rk, "objective", np.nan)))
+                            ):
+                                _res_f_rk = self._apply_terminal_conservation_projection(
+                                    _res_f_rk,
+                                    weight_override=_w_rk_try,
+                                )
+                            if (
+                                _res_f_rk is not None
+                                and bool(_res_f_rk.converged)
+                                and _res_f_rk.observability is not None
+                                and bool(_res_f_rk.observability.observable)
+                            ):
+                                res = _res_f_rk
+                                self.observability = res.observability
+                                cur_weight = _w_rk_try
+                                if _f_rk_added_pseudos:
+                                    _n_add_f = len(_f_rk_added_pseudos)
+                                    active_mask = np.concatenate([active_mask, np.ones(_n_add_f, dtype=bool)])
+                                    is_protected = np.concatenate([is_protected, np.ones(_n_add_f, dtype=bool)])
+                                    _act_tbl_snap_f = getattr(self.active_measurements, "table", None)
+                                need_identify = True
+                                _f_rk_adopted = True
+                    except Exception:
+                        _f_rk_adopted = False
+                    if not _f_rk_adopted:
+                        for _rp_k, _old_v in _f_rk_val_patch.items():
+                            if _f_rk_act_tbl_b is not None and _rp_k < int(_f_rk_act_tbl_b.value.size):
+                                _f_rk_act_tbl_b.value[_rp_k] = _old_v
+                                _f_rk_act_tbl_b.valid[_rp_k] = False
+                                if _rp_k in _f_rk_st_patch and getattr(_f_rk_act_tbl_b, "status_code", None) is not None:
+                                    _f_rk_act_tbl_b.status_code[_rp_k] = _f_rk_st_patch[_rp_k]
+                            if _rp_k < len(self.active_measurements):
+                                self.active_measurements[_rp_k].value = _old_v
+                        if _f_rk_added_pseudos:
+                            del self.measurements[_f_rk_n_all_before:]
+                            del self.active_measurements[_f_rk_n_act_before:]
+                            self._rebuild_measurement_groups()
+                        cur_weight[:] = _f_rk_w_snap
+                        active_mask[:] = _f_rk_act_snap
+                        is_protected[:] = _f_rk_prot_snap
+                        self.restore_runtime_state(_f_rk_snap)
             self.bad_data = removed_items
             if need_identify:
                 self.identify_bad_data(res, threshold=threshold_value, weight_override=cur_weight)
@@ -14641,6 +14916,8 @@ class FluidStateEstimator:
                     setattr(self, fk, 99 if snap[fk] is None else int(snap[fk]))
                 else:
                     setattr(self, fk, snap[fk])
+        # 回滚任意掩码/尺度状态时无条件清空同状态物理缓存，防止 ABA 碰撞与脏状态复用
+        self._invalidate_phys_eval_cache()
         # 若试算期间复用了同一个可变 _last_aat_solver 实例并原位改写了底层因子，清空因子缓存防脏因子复用
         snap_aat = snap.get("_last_aat_solver", None)
         if snap_aat is not None and snap_aat is cur_aat and hasattr(snap_aat, "invalidate_cached_factor"):

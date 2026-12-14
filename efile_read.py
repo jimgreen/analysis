@@ -357,7 +357,7 @@ class EBook():
                         row_copy.setdefault(c_ex, "")
                     merged_new_rows.append(row_copy)
                 existing.setdefault('data', []).extend(merged_new_rows)
-                existing['lv'] = lv_val
+                existing['lv'] = max(int(existing.get('lv', 0)), int(lv_val))
         return data_dict
 
     def _read_dict_(self, data_dict):
@@ -550,12 +550,13 @@ def _merge_efile_block(data: dict, table_name: str, header: list, rows, lv: int)
         existing["header_list"] = header
         prev_header = header
     if not rows:
+        existing["lv"] = max(int(existing.get("lv", 0)), int(lv))
         return
     if not existing["rows"]:
         if header:
             existing["header_list"] = list(header)
         existing["rows"] = rows
-        existing["lv"] = lv
+        existing["lv"] = max(int(existing.get("lv", 0)), int(lv))
         return
     prev_list = list(existing["rows"])
     new_list = list(rows)
@@ -611,16 +612,22 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
             table_name_b, lv = _normalize_efile_table_tag_bytes(block_name_b)
         except ValueError:
             return None
-        # 兼容 </Table::Part> 与 </Table> 两种闭合标签写法
+        # 兼容 </Table::Part> 与 </Table> 两种闭合标签写法：同时查找两者并取最早出现的有效闭合位置，
+        # 防止前块短闭合 </Table> + 后块长闭合 </Table::Part> 跨块吞并中间整段表
         raw_head_b = block_name_b.strip()
         m_lv_raw = _LV_BLOCK_TAG_RE_B.match(raw_head_b)
         if m_lv_raw:
             raw_head_b = m_lv_raw.group(1).strip()
-        end_tag = b"</" + raw_head_b + b">"
-        end_pos = raw.find(end_tag, gt + 1)
-        if end_pos < 0 and raw_head_b != table_name_b:
-            end_tag = b"</" + table_name_b + b">"
-            end_pos = raw.find(end_tag, gt + 1)
+        end_tag_raw = b"</" + raw_head_b + b">"
+        end_pos_raw = raw.find(end_tag_raw, gt + 1)
+        end_tag = end_tag_raw
+        end_pos = end_pos_raw
+        if raw_head_b != table_name_b:
+            end_tag_short = b"</" + table_name_b + b">"
+            end_pos_short = raw.find(end_tag_short, gt + 1)
+            if end_pos_short >= 0 and (end_pos < 0 or end_pos_short < end_pos):
+                end_pos = end_pos_short
+                end_tag = end_tag_short
         if end_pos < 0:
             return None
         body = raw[gt + 1 : end_pos]
@@ -706,11 +713,16 @@ def _try_read_efile_rows_bulk(text: str):
         m_lv_raw_s = _LV_BLOCK_TAG_RE.match(raw_head_s)
         if m_lv_raw_s:
             raw_head_s = m_lv_raw_s.group(1).strip()
-        end_tag = f"</{raw_head_s}>"
-        end_pos = text.find(end_tag, gt + 1)
-        if end_pos < 0 and raw_head_s != table_name:
-            end_tag = f"</{table_name}>"
-            end_pos = text.find(end_tag, gt + 1)
+        end_tag_raw_s = f"</{raw_head_s}>"
+        end_pos_raw_s = text.find(end_tag_raw_s, gt + 1)
+        end_tag = end_tag_raw_s
+        end_pos = end_pos_raw_s
+        if raw_head_s != table_name:
+            end_tag_short_s = f"</{table_name}>"
+            end_pos_short_s = text.find(end_tag_short_s, gt + 1)
+            if end_pos_short_s >= 0 and (end_pos < 0 or end_pos_short_s < end_pos):
+                end_pos = end_pos_short_s
+                end_tag = end_tag_short_s
         if end_pos < 0:
             return None
         body = text[gt + 1 : end_pos]

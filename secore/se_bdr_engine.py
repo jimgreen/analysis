@@ -72,6 +72,7 @@ from secore.se_math import (
     robust_half_normal_scale,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
+    scale_csr_transpose_to_csc_safe,
     screen_bad_data_after_removal,
     screen_huber_warmup_outliers,
     screen_initial_bad_data_fast,
@@ -464,16 +465,27 @@ def detect_general_hetero_weight_dominance_anomaly(
     for g_val in np.unique(g_arr[real_m]).tolist():
         mg = real_m & (g_arr == int(g_val))
         n_g = int(np.count_nonzero(mg))
-        if n_g < 4:
+        if n_g < 2:
             continue
         wg = w_arr[mg]
-        med_wg = float(np.median(wg))
-        if med_wg <= 0.0:
-            continue
-        hi_g = mg & (w_arr >= 10.0 * med_wg)
-        n_hi = int(np.count_nonzero(hi_g))
-        if n_hi <= 0 or n_hi * 2 >= n_g:
-            continue
+        # 对 n_g >= 4 的常规组以中位权为基准；对仅 2~3 条测点的稀疏高权组（如小型水/气网 2 条压力表 w=10 vs w=1000），
+        # 中位权会被高权点拉偏至 505 致跨度失明，改以最小正权重为参考基准检出 >=10x 权重霸权
+        if n_g >= 4:
+            ref_wg = float(np.median(wg))
+            if ref_wg <= 0.0:
+                continue
+            hi_g = mg & (w_arr >= 10.0 * ref_wg)
+            n_hi = int(np.count_nonzero(hi_g))
+            if n_hi <= 0 or n_hi * 2 >= n_g:
+                continue
+        else:
+            ref_wg = float(np.min(wg))
+            if ref_wg <= 0.0:
+                continue
+            hi_g = mg & (w_arr >= 10.0 * ref_wg)
+            n_hi = int(np.count_nonzero(hi_g))
+            if n_hi <= 0 or n_hi >= n_g:
+                continue
         has_hetero_span = True
         hi_mask |= hi_g
         norm_g = mg & (~hi_g)
@@ -555,10 +567,16 @@ def run_general_hetero_dominance_gnc_screen(
     w_eq = w_base.copy()
     for g_val in np.unique(g_arr[real_m]).tolist():
         mg = real_m & (g_arr == int(g_val))
-        if int(np.count_nonzero(mg)) >= 4:
+        n_g_eq = int(np.count_nonzero(mg))
+        if n_g_eq >= 4:
             med_wg = float(np.median(w_eq[mg]))
             if med_wg > 0.0:
                 w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * med_wg)
+        elif n_g_eq >= 2:
+            min_wg = float(np.min(w_eq[mg]))
+            max_wg = float(np.max(w_eq[mg]))
+            if min_wg > 0.0 and max_wg >= 10.0 * min_wg:
+                w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * min_wg)
 
     snap = snapshot_fn()
     _ = time_budget_s  # 保留参数签名兼容；严禁使用墙钟时间截断迭代，确保任意 CPU 负载下 100% 确定性复现
@@ -645,10 +663,11 @@ def run_general_hetero_dominance_gnc_screen(
 
     u_wls_eq = np.zeros(w_eq.size, dtype=np.float64)
     u_rob_eq = np.zeros(w_eq.size, dtype=np.float64)
-    if np.any(real_m):
-        sw_eq_r = np.sqrt(np.maximum(w_eq[real_m], 0.0))
-        u_wls_eq[real_m] = sw_eq_r * np.abs(r_init[real_m])
-        u_rob_eq[real_m] = sw_eq_r * np.abs(r_dom[real_m])
+    all_pos_m = np.isfinite(w_eq) & (w_eq > 0.0) & np.isfinite(r_init) & np.isfinite(r_dom)
+    if np.any(all_pos_m):
+        sw_eq_a = np.sqrt(np.maximum(w_eq[all_pos_m], 0.0))
+        u_wls_eq[all_pos_m] = sw_eq_a * np.abs(r_init[all_pos_m])
+        u_rob_eq[all_pos_m] = sw_eq_a * np.abs(r_dom[all_pos_m])
     u_wls_r = u_wls_eq[real_m]
     u_rob_r = u_rob_eq[real_m]
     med_wls = float(np.median(u_wls_r))
@@ -667,10 +686,28 @@ def run_general_hetero_dominance_gnc_screen(
         med_rob < 0.70 * max(med_wls, 1.0e-6)
         and cap_rob < 0.85 * max(cap_wls, 1.0e-9)
     )
+    # 排除已确证显影的高权霸主自身后再评估普通测点与物理守恒方程（REG_LAW/PIPE_LAW/FLOW_BALANCE）的联合泄压：
+    # 避免把“成功揭露高权罪魁（从 u≈0 显影至 u>>4，在 cap_rob 中计 +16）”误当作惩罚项抵消掉物理守恒律的压倒性改善。
+    phys_non_hi_falsified = False
+    if bool(np.any(hi_exposed)) and med_rob <= max(med_wls * 1.05, 0.5):
+        non_hi_real = real_m & (~hi_exposed)
+        non_hi_all = all_pos_m & (~hi_exposed)
+        if np.any(non_hi_real) and np.any(non_hi_all):
+            cap_rn_w = float(np.sum(np.minimum(u_wls_eq[non_hi_real] ** 2, 16.0)))
+            cap_rn_r = float(np.sum(np.minimum(u_rob_eq[non_hi_real] ** 2, 16.0)))
+            cap_an_w = float(np.sum(np.minimum(u_wls_eq[non_hi_all] ** 2, 16.0)))
+            cap_an_r = float(np.sum(np.minimum(u_rob_eq[non_hi_all] ** 2, 16.0)))
+            phys_non_hi_falsified = bool(
+                cap_an_r < 0.85 * max(cap_an_w, 1.0e-9)
+                and cap_rn_r <= 0.98 * max(cap_rn_w, 1.0e-9)
+            )
     local_hi_falsified = bool(
         np.any(hi_exposed)
-        and cap_rob < 0.88 * max(cap_wls, 1.0e-9)
         and med_rob <= max(med_wls * 1.05, 0.5)
+        and (
+            cap_rob < 0.88 * max(cap_wls, 1.0e-9)
+            or phys_non_hi_falsified
+        )
     )
     if not (global_falsified or local_hi_falsified):
         return None
@@ -914,6 +951,10 @@ def run_initial_robust_warmup_stage(
         # 纯确定性轮数与平稳收敛控制：严禁依赖墙钟 time.perf_counter() 早停截断，
         # 杜绝多进程高负载下不同 CPU 速度导致 GNC 显影被随机丢弃的非确定性退化。
         _dom_adopted = False
+        v_collapse_thr = max(
+            float(v_min) + 0.10,
+            float(v_min) + 0.20 * max(float(v_max) - float(v_min), 0.0),
+        )
         try:
             for _ir_dom in range(6):
                 try:
@@ -954,16 +995,39 @@ def run_initial_robust_warmup_stage(
                     _sig_d = max(0.5, float(robust_half_normal_scale(u_eq_d[real_dom_m])))
                     _c_d = 2.5 * _sig_d
                     w_dom_cur[real_dom_m] = w_eq_dom[real_dom_m] / (1.0 + (u_eq_d[real_dom_m] / _c_d) ** 2)
+                # 鞍结高压分支重投影：若早期大步长将极稀疏孤立母线甩入低压伪根吸引域（< v_collapse_thr），
+                # 在更新完 Cauchy 权重后将其拉回高压安全初值 x0[v_cols]，避免后续 IRLS 永久困死在奇异脊低压侧。
+                if v_cols.size > 0:
+                    _v_cur_ir = x_dom_cur[v_cols]
+                    _coll_ir = _v_cur_ir < v_collapse_thr
+                    _n_coll_ir = int(np.count_nonzero(_coll_ir))
+                    if 0 < _n_coll_ir <= max(3, int(0.005 * int(v_cols.size))):
+                        x_dom_cur[v_cols[_coll_ir]] = x0[v_cols[_coll_ir]]
 
             if dom_res_last is not None and r_dom_last is not None and np.all(np.isfinite(x_dom_cur)):
                 x_dom = x_dom_cur
                 r_dom = r_dom_last
                 z_dom = z_dom_last if z_dom_last is not None else (base_z - r_dom)
-                v_dom_min = float(np.min(x_dom[v_cols])) if v_cols.size else 1.0
-                v_dom_max = float(np.max(x_dom[v_cols])) if v_cols.size else 1.0
+                v_dom_arr = x_dom[v_cols] if v_cols.size else np.empty(0, dtype=np.float64)
+                # 规模无关高压分支健康护栏（与下方 v_cur_ok_chk / _cur_v_ok_hard 同口径）：
+                # 对中小网 (<500 节点) 要求严格零贴边/零新增低压崩溃；对大型电网允许极稀疏 (<= 0.2%) 孤立贴边节点，
+                # 避免因个别孤立节点受零注入/坏表拉扯贴边而丢弃全网 99.9%+ 母线已归真压降千倍目标的 GNC 救命解。
+                n_dom_oob_mask = (
+                    (v_dom_arr < v_collapse_thr) | (v_dom_arr > float(v_max) - 0.10)
+                    if v_dom_arr.size
+                    else np.empty(0, dtype=bool)
+                )
+                n_dom_oob = int(np.count_nonzero(n_dom_oob_mask)) if v_dom_arr.size else 0
+                n_dom_coll = int(np.count_nonzero(v_dom_arr < v_collapse_thr)) if v_dom_arr.size else 0
+                n_orig_coll = (
+                    int(np.count_nonzero(v_chk_anom < v_collapse_thr))
+                    if (v_chk_anom is not None and v_chk_anom.size > 0 and np.all(np.isfinite(v_chk_anom)))
+                    else 0
+                )
+                sparse_oob_budget = int(0.002 * int(v_dom_arr.size)) if v_dom_arr.size else 0
                 dom_healthy = (
-                    v_dom_min >= float(v_min) + 0.10
-                    and v_dom_max <= float(v_max) - 0.10
+                    n_dom_oob <= sparse_oob_budget
+                    and n_dom_coll <= max(n_orig_coll, sparse_oob_budget)
                 )
                 if dom_healthy and int(np.count_nonzero(real_dom_m)) >= 16:
                     sw_eq_d = np.sqrt(np.maximum(w_eq_dom[real_dom_m], 0.0))
@@ -1042,16 +1106,32 @@ def run_initial_robust_warmup_stage(
                                 make_bad_item_fn(int(rp), float(r_dom[int(rp)]), float(sc_val), float(z_dom[int(rp)]))
                                 for rp, sc_val in zip(cand_d.tolist(), scores_d.tolist())
                             ]
+                            x_dom_out = x_dom.copy()
+                            z_dom_out = z_dom.copy()
+                            r_dom_out = r_dom.copy()
+                            if n_dom_oob > 0 and v_cols.size > 0:
+                                # 移交外层前将极稀疏孤立贴边母线安全复位回高压初值并同步刷新 (z, r)，防毒态带入常规 BDR
+                                x_dom_out[v_cols[n_dom_oob_mask]] = x0[v_cols[n_dom_oob_mask]]
+                                try:
+                                    _z_fix_d = np.empty(n_base, dtype=np.float64)
+                                    _r_fix_d = np.empty(n_base, dtype=np.float64)
+                                    evaluate_fn(x_dom_out, _z_fix_d)
+                                    residual_fn(_z_fix_d, _r_fix_d)
+                                    if np.all(np.isfinite(_z_fix_d)) and np.all(np.isfinite(_r_fix_d)):
+                                        z_dom_out = _z_fix_d
+                                        r_dom_out = _r_fix_d
+                                except Exception:
+                                    pass
                             new_res_dom = _clone_result_for_robust_handoff(
                                 result,
-                                H=clone_csr_data_shallow(jacobian_fn(x_dom)),
-                                x=x_dom.copy(),
-                                z_est=z_dom.copy(),
-                                residual=r_dom.copy(),
+                                H=clone_csr_data_shallow(jacobian_fn(x_dom_out)),
+                                x=x_dom_out,
+                                z_est=z_dom_out,
+                                residual=r_dom_out,
                                 base_weights=base_weights,
                             )
                             _dom_adopted = True
-                            return new_res_dom, x_dom.copy(), huber_warmup_items
+                            return new_res_dom, x_dom_out.copy(), huber_warmup_items
         finally:
             if _dom_aat_solver is not None and hasattr(_dom_aat_solver, "_reset_pardiso"):
                 try:
@@ -1781,19 +1861,26 @@ def run_fast_bdr_screen_stage(
             if st_inc != "need_full" and prop_lev is not None and prop_lev_out is not None:
                 prop_lev_out.append(prop_lev)
             if st_inc in ("fast_clean", "verified_clean"):
-                norm_out_c = (
-                    inc_norms
-                    if (inc_norms is not None and int(np.asarray(inc_norms).size) == n_rows)
-                    else compute_fast_clean_normalized_lower_bound(residual, weights, active_mask, is_protected)
-                )
                 chk_mask = ~np.asarray(is_protected, dtype=bool)
                 if active_mask is not None and int(np.asarray(active_mask).size) == n_rows:
                     chk_mask &= np.asarray(active_mask, dtype=bool)
-                thr_relaxed = bool(
-                    np.any(np.asarray(row_thresholds, dtype=np.float64)[chk_mask] > float(threshold) * (1.0 + 1e-6))
+                rt_arr = np.asarray(row_thresholds, dtype=np.float64)
+                thr_changed = (
+                    bool(np.any(np.abs(rt_arr[chk_mask] - float(threshold)) > float(threshold) * 1e-6))
+                    if bool(np.any(chk_mask))
+                    else False
                 )
-                # fast_clean / verified_clean 均为数学认证干净：仅当沿用的行门限曾自适应放宽时才强制终轮复核
-                return True, thr_relaxed, [], norm_out_c
+                # 当 verified_clean 仅由保守上界认证（prop_lev is None）且禁止免终轮复核时，
+                # 或行门限相对标量门限存在双向偏离时，强制终轮全量复核且不把保守上界伪装为精确 normalized
+                ub_only_verified = (st_inc == "verified_clean") and (prop_lev is None)
+                need_full_verify = thr_changed or (ub_only_verified and (not bool(allow_fast_final_verify)))
+                if ub_only_verified and need_full_verify:
+                    norm_out_c = None
+                elif st_inc == "verified_clean" and prop_lev is not None and inc_norms is not None and int(np.asarray(inc_norms).size) == n_rows:
+                    norm_out_c = inc_norms
+                else:
+                    norm_out_c = compute_fast_clean_normalized_lower_bound(residual, weights, active_mask, is_protected)
+                return True, need_full_verify, [], norm_out_c
             if st_inc == "candidates" and inc_rows is not None and inc_rows.size > 0:
                 norm_out = np.zeros(n_rows, dtype=np.float64)
                 norm_out[inc_rows] = inc_norms
@@ -1814,14 +1901,17 @@ def run_fast_bdr_screen_stage(
             converged=bool(converged),
         )
         if fs_status == "fast_clean":
-            norm_lb = compute_fast_clean_normalized_lower_bound(residual, weights, active_mask, is_protected)
             chk_mask = (~np.asarray(is_protected, dtype=bool))
             if active_mask is not None and int(np.asarray(active_mask).size) == n_rows:
                 chk_mask &= np.asarray(active_mask, dtype=bool)
-            thr_relaxed = bool(
-                np.any(np.asarray(row_thresholds, dtype=np.float64)[chk_mask] > float(threshold) * (1.0 + 1e-6))
+            rt_arr = np.asarray(row_thresholds, dtype=np.float64)
+            thr_changed = (
+                bool(np.any(np.abs(rt_arr[chk_mask] - float(threshold)) > float(threshold) * 1e-6))
+                if bool(np.any(chk_mask))
+                else False
             )
-            return True, thr_relaxed, [], norm_lb
+            norm_lb = compute_fast_clean_normalized_lower_bound(residual, weights, active_mask, is_protected)
+            return True, thr_changed, [], norm_lb
         if fs_status == "candidates" and fs_rows is not None and fs_rows.size > 0:
             norm_out = np.zeros(n_rows, dtype=np.float64)
             norm_out[fs_rows] = fs_norms
@@ -2355,11 +2445,10 @@ def run_electric_terminal_alm_projection(
         rt_pair = getattr(estimator, "_last_estimate_aat_runtime", None)
         if isinstance(rt_pair, tuple) and len(rt_pair) == 2 and rt_pair[0] is not None and cur_res.H is not None:
             try:
-                sqrt_w_p = np.sqrt(np.maximum(weight_vec, 0.0))
-                A_csr_p = cur_res.H.T.tocsr(copy=True)
-                if A_csr_p.nnz > 0:
-                    A_csr_p.data *= sqrt_w_p[A_csr_p.indices]
-                if rt_pair[0].refresh_unregularized_factor(A_csr_p.tocsc()):
+                w_safe_p = np.where(np.isfinite(weight_vec) & (weight_vec > 0.0), weight_vec, 0.0)
+                sqrt_w_p = np.sqrt(w_safe_p)
+                A_csc_p = scale_csr_transpose_to_csc_safe(cur_res.H, sqrt_w_p)
+                if rt_pair[0].refresh_unregularized_factor(A_csc_p):
                     refreshed_fac = rt_pair[0].last_cholmod_factor
             except Exception:
                 refreshed_fac = None
@@ -3110,7 +3199,7 @@ def apply_electric_bdr_screen_outcome(
             "cur_leverage": new_leverage,
             "bad_items": [],
             "normalized": None,
-            "full_normalized_valid": True,
+            "full_normalized_valid": False,
             "has_row_thr": has_updated_row_thr,
             "cur_row_thr": updated_row_thr,
             "last_exact_checked_len": last_exact_checked_len,
@@ -3735,6 +3824,7 @@ def try_refresh_aat_factor_inplace(
         and is_sparse_matrix(result.H)
         and tuple(result.H.shape) == shared_aat_plan.shape
         and int(result.H.nnz) == int(shared_aat_plan.h_indices.size)
+        and bool(shared_aat_plan.matches(result.H))
     ):
         return None
     try:
@@ -3774,6 +3864,11 @@ def try_refresh_aat_factor_inplace(
             return new_factor
     except Exception:
         pass
+    if hasattr(shared_aat_solver, "invalidate_cached_factor"):
+        try:
+            shared_aat_solver.invalidate_cached_factor()
+        except Exception:
+            pass
     estimator._last_estimate_cholmod_factor = None
     estimator._last_estimate_linear_factor = None
     estimator._last_factor_snapshot = None

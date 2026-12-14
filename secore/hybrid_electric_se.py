@@ -5801,7 +5801,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if np.any(in_ref_a):
                             anchored_parts.append(ac_v_col_ref[:n_lim_a][in_ref_a])
             if self._dc_sub_estimator is not None:
-                dc_v_ref_nodes = np.asarray(getattr(self._dc_sub_estimator, "_voltage_ref_nodes", ()), dtype=np.int64)
+                dc_v_ref_nodes = np.asarray(
+                    getattr(self._dc_sub_estimator, "_ref_voltage_pos", getattr(self._dc_sub_estimator, "_voltage_ref_nodes", ())),
+                    dtype=np.int64,
+                )
                 dc_node_isl = np.asarray(getattr(self._dc_sub_estimator, "_dc_node_island_pos", ()), dtype=np.int64)
                 dc_v_col_ref = np.asarray(getattr(self, "dc_voltage_state_col", ()), dtype=np.int64)
                 if dc_v_ref_nodes.size > 0 and dc_node_isl.size > 0 and dc_v_col_ref.size > 0:
@@ -6041,7 +6044,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return []
         x = self.initial_state()
         cache = self._observability_matrix_cache_for(observability, self.active_measurements, x)
-        H = cache.get("H") if cache is not None else self.jacobian_sparse(x, self.active_measurements)
+        H = cache["H"] if (cache is not None and cache.get("H") is not None) else self.jacobian_sparse(x, self.active_measurements)
         direction = observability_weak_direction(H, self.n_state, observability.weak_states)
         if direction.size != self.n_state or not np.any(direction):
             return list(candidates[:max_add])
@@ -6800,34 +6803,98 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             and int(H.shape[0]) >= int(self.n_state)
         ):
             structural_rank = sparse_structural_rank(H)
-            # 平启动交流 |I|=0 / |S|=0 导致假性零行时，对 AC 前缀状态做微小非零探测复核结构秩
+            # 平启动交流 |I|=0 / |S|=0 或 DCAC 换流器 |I_AC|=0 / |I_DC|=0 导致假性零行时，
+            # 对 AC 与换流器状态块做微小非零确定性探测复核结构秩
             if structural_rank < self.n_state and not external_H:
+                blks_obs = self._measurement_blocks_for(measurements)
                 ac_sub_obs = getattr(self, "_ac_sub_estimator", None)
+                has_ac_cur_obs = False
                 if ac_sub_obs is not None and int(self.ac_n_state) > 0:
-                    ac_blk_obs = self._measurement_blocks_for(measurements)["ac"]
+                    ac_blk_obs = blks_obs["ac"]
                     if len(ac_blk_obs.measurements) > 0:
                         ac_pt_obs = ac_sub_obs._measurement_plan_tables_for(
                             self._sub_measurement_runtime_input(ac_blk_obs)
                         )
-                        if ac_sub_obs._has_active_ac_current_measurements(ac_pt_obs):
-                            H_orig_hyb_obs = clone_csr_data_shallow(H)
-                            x_probe = x.copy()
-                            x_probe[: self.ac_n_state] = ac_sub_obs._perturbed_observability_probe_state(
-                                x[: self.ac_n_state]
-                            )
-                            H_probe = self.jacobian_sparse(x_probe, measurements)
-                            probe_rank = sparse_structural_rank(H_probe) if is_sparse_matrix(H_probe) else 0
-                            if probe_rank > structural_rank:
-                                H = clone_csr_data_shallow(H_probe)
-                                cache_x = x_probe
-                                structural_rank = probe_rank
-                            else:
-                                H = H_orig_hyb_obs
+                        has_ac_cur_obs = bool(ac_sub_obs._has_active_ac_current_measurements(ac_pt_obs))
+                has_hyb_cur_obs = False
+                hyb_blk_obs = blks_obs.get("hybrid")
+                if hyb_blk_obs is not None and len(hyb_blk_obs.measurements) > 0:
+                    hyb_tbl_o = getattr(hyb_blk_obs.measurements, "table", None)
+                    if hyb_tbl_o is not None and getattr(hyb_tbl_o, "meas_type_code", None) is not None:
+                        mt_hyb_o = np.asarray(hyb_tbl_o.meas_type_code, dtype=np.int16)
+                        has_hyb_cur_obs = bool(np.any((mt_hyb_o == MEAS_TYPE_I_AC) | (mt_hyb_o == MEAS_TYPE_I_DC)))
+                    else:
+                        has_hyb_cur_obs = any(
+                            str(getattr(m, "meas_type", "")).upper() in ("I_AC", "I_DC")
+                            for m in hyb_blk_obs.measurements
+                        )
+                if has_ac_cur_obs or has_hyb_cur_obs:
+                    H_orig_hyb_obs = clone_csr_data_shallow(H)
+                    x_probe = x.copy()
+                    if has_ac_cur_obs and ac_sub_obs is not None and int(self.ac_n_state) > 0:
+                        x_probe[: self.ac_n_state] = ac_sub_obs._perturbed_observability_probe_state(
+                            x[: self.ac_n_state]
+                        )
+                    if has_hyb_cur_obs and int(self.hybrid_state_start) < int(self.n_state):
+                        n_hs = int(self.n_state) - int(self.hybrid_state_start)
+                        hs_idx = np.arange(n_hs, dtype=np.float64)
+                        x_probe[self.hybrid_state_start :] = x_probe[self.hybrid_state_start :] + 1.0e-3 * (
+                            1.0 + 0.1 * ((hs_idx % 7.0) - 3.0)
+                        )
+                    H_probe = self.jacobian_sparse(x_probe, measurements)
+                    probe_rank = sparse_structural_rank(H_probe) if is_sparse_matrix(H_probe) else 0
+                    if probe_rank > structural_rank:
+                        H = clone_csr_data_shallow(H_probe)
+                        cache_x = x_probe
+                        structural_rank = probe_rank
+                    else:
+                        H = H_orig_hyb_obs
             known_sr_hyb = int(structural_rank)
             if structural_rank == self.n_state:
                 ac_angle_cols = np.asarray(getattr(self, "ac_theta_state_col", np.asarray([], dtype=np.int32)), dtype=np.int32)
                 unanchored_angles = unanchored_angle_state_indices(H, ac_angle_cols[ac_angle_cols >= 0])
-                if not unanchored_angles:
+                unanchored_dc_v: List[int] = []
+                dc_v_col_arr_obs = np.asarray(getattr(self, "dc_voltage_state_col", ()), dtype=np.int64)
+                dc_v_cols_valid = np.unique(dc_v_col_arr_obs[dc_v_col_arr_obs >= 0])
+                if dc_v_cols_valid.size > 0:
+                    H_csr_dc_chk = H.tocsr()
+                    anchored_dc_parts: List[np.ndarray] = []
+                    src_tbl_dc_chk = getattr(measurements, "table", None)
+                    v_rows_dc_chk = None
+                    if src_tbl_dc_chk is not None and int(src_tbl_dc_chk.meas_type_code.size) == int(H_csr_dc_chk.shape[0]):
+                        mt_dc_chk = np.asarray(src_tbl_dc_chk.meas_type_code, dtype=np.int16)
+                        v_rows_dc_chk = np.flatnonzero(np.isin(mt_dc_chk, tuple(VOLTAGE_PSEUDO_MEAS_TYPE_CODES)))
+                    elif isinstance(measurements, (list, tuple)) and len(measurements) == int(H_csr_dc_chk.shape[0]):
+                        v_names_h = {"V", "V_GEN", "V_LOAD", "V_FROM", "V_TO", "V_DC", "V_AC"}
+                        v_rows_dc_chk = np.asarray(
+                            [i for i, m in enumerate(measurements) if str(getattr(m, "meas_type", "")).upper() in v_names_h],
+                            dtype=np.int64,
+                        )
+                    if v_rows_dc_chk is not None and v_rows_dc_chk.size > 0:
+                        H_v_sub = H_csr_dc_chk[v_rows_dc_chk, :]
+                        if H_v_sub.nnz > 0:
+                            nz_v_cols = np.unique(H_v_sub.indices).astype(np.int64)
+                            in_dc_v = nz_v_cols[np.isin(nz_v_cols, dc_v_cols_valid)]
+                            if in_dc_v.size > 0:
+                                anchored_dc_parts.append(in_dc_v)
+                    if self._dc_sub_estimator is not None:
+                        dc_ref_p = np.asarray(getattr(self._dc_sub_estimator, "_ref_voltage_pos", ()), dtype=np.int64)
+                        dc_isl_p = np.asarray(getattr(self._dc_sub_estimator, "_dc_node_island_pos", ()), dtype=np.int64)
+                        if dc_ref_p.size > 0 and dc_isl_p.size > 0 and dc_v_col_arr_obs.size > 0:
+                            ref_ok_o = dc_ref_p[(dc_ref_p >= 0) & (dc_ref_p < dc_isl_p.size)]
+                            ref_isls_o = {int(v) for v in dc_isl_p[ref_ok_o].tolist() if int(v) >= 0}
+                            if ref_isls_o:
+                                n_lim_o = min(dc_isl_p.size, dc_v_col_arr_obs.size)
+                                in_ref_o = np.isin(dc_isl_p[:n_lim_o], list(ref_isls_o)) & (dc_v_col_arr_obs[:n_lim_o] >= 0)
+                                if np.any(in_ref_o):
+                                    anchored_dc_parts.append(dc_v_col_arr_obs[:n_lim_o][in_ref_o])
+                    anchored_dc_v = (
+                        np.unique(np.concatenate(anchored_dc_parts))
+                        if anchored_dc_parts
+                        else np.empty(0, dtype=np.int64)
+                    )
+                    unanchored_dc_v = unanchored_voltage_island_state_indices(H_csr_dc_chk, dc_v_cols_valid, anchored_dc_v)
+                if not unanchored_angles and not unanchored_dc_v:
                     src_tbl_hy = getattr(measurements, "table", None)
                     ps_hint_hy = int(getattr(self, "targeted_observability_pseudo_count", 0)) if default_active_request else None
                     result = enrich_observability_transparency(
@@ -8700,6 +8767,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     else:
                         residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                     prev_step_accepted = False
+                    final_quantities_current = False
+                    factor_is_current_weights = False
+                    wb_solver = None
+                    gain = None
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
             else:
                 aa_accel.reset()
 
@@ -9307,6 +9382,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     aa_accel.reset()
                     hyb_plbfgs.reset()
                     prev_step_accepted = False
+                    final_quantities_current = False
+                    factor_is_current_weights = False
+                    wb_solver = None
+                    gain = None
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
                     if (
                         np.isfinite(kkt_p)
                         and kkt_p <= max(5.0e-5, 50.0 * self.tol)
@@ -9316,7 +9399,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     ):
                         converged = True
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
-                        final_quantities_current = False
                         break
             else:
                 pol_updated_x_hyb = False
@@ -9343,7 +9425,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if hyb_bdr_inexact_streak >= 2:
                         hyb_bdr_inexact_stopped = True
                         final_quantities_current = bool(
-                            factor_is_current_weights
+                            (not pol_updated_x_hyb)
+                            and factor_is_current_weights
                             and last_solved_via_aat
                             and aat_solver is not None
                             and aat_solver.last_cholmod_factor is not None
@@ -9360,7 +9443,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if noise_floor_streak >= 5 and iteration >= 22:
                             coarse_stopped = True
                             final_quantities_current = bool(
-                                factor_is_current_weights
+                                (not pol_updated_x_hyb)
+                                and factor_is_current_weights
                                 and not used_box_pin_step
                                 and step_damping == 0.0
                                 and last_solved_via_aat
@@ -9787,6 +9871,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 else:
                     residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                 final_quantities_current = False
+                factor_is_current_weights = False
+                wb_solver = None
+                gain = None
+                last_factor_x_disp = float("inf")
+                if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                    aat_solver.invalidate_cached_factor()
+                normal_solver._last_superlu_factor = None
                 ok_st, va_k_st = _check_hyb_eg_stationary(x, residual, cdx_e)
                 if ok_st:
                     converged = True
@@ -13696,6 +13787,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return True
 
         micro_stall_streak = 0
+        clean_under_tiny_streak = 0
         best_tail_peak_q = float("inf")
         unconv_bdr_recovery_used = 0
         defer_unconv_recov = 0
@@ -13710,6 +13802,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     continue
                 break
             if round_idx >= 20 and micro_stall_streak >= 4:
+                break
+            if clean_under_tiny_streak >= 2:
                 break
             if (
                 (not result.converged)
@@ -14895,6 +14989,28 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         best_tail_peak_q = min(best_tail_peak_q, cur_s_q)
                         if s_rel_drop >= 0.02 or s_abs_drop >= max(4.5, 0.5 * (float(threshold) ** 2)):
                             micro_stall_streak = 0
+                # 交直流清洁态欠标定亚阈值尾部卡方止步（与 ac_se / dc_se 对齐 Woodbury 线性单点能量定理）
+                _hyb_dof_now = max(int(np.count_nonzero(active_mask)) - int(self.n_state), 1)
+                _hyb_drop_now = (
+                    (prev_obj - cur_obj)
+                    if (np.isfinite(prev_obj) and np.isfinite(cur_obj))
+                    else float("inf")
+                )
+                _hyb_rel_now = _hyb_drop_now / max(abs(prev_obj), 1.0) if np.isfinite(_hyb_drop_now) else float("inf")
+                _hyb_jdof_now = (cur_obj / float(_hyb_dof_now)) if np.isfinite(cur_obj) else float("inf")
+                if (
+                    trial_result.converged
+                    and np.isfinite(cur_obj)
+                    and float(worst.normalized_residual) < float(threshold)
+                    and _hyb_rel_now < 0.05
+                    and (
+                        (_hyb_jdof_now < 0.05 and _hyb_drop_now < max(1.0, 0.08 * (float(threshold) ** 2)))
+                        or (_hyb_jdof_now < 0.02 and _hyb_drop_now <= 0.55 * (float(threshold) ** 2))
+                    )
+                ):
+                    clean_under_tiny_streak += 1
+                else:
+                    clean_under_tiny_streak = 0
                 worst._effective_threshold = (
                     float(cur_row_thr[remove_pos])
                     if (cur_row_thr is not None and 0 <= remove_pos < cur_row_thr.size and np.isfinite(cur_row_thr[remove_pos]) and float(cur_row_thr[remove_pos]) > 0.0)

@@ -344,17 +344,28 @@ def _text(row, name: str, default: str = "") -> str:
     return str(default if value in (None, "") else value)
 
 
+_MISSING_CELL_TOKENS = frozenset({"", "-", "--", "n/a", "na", "none", "null", "nan"})
+
+
+def _is_missing_cell(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _MISSING_CELL_TOKENS
+    return False
+
+
 def _float(row, names: Sequence[str], default: Optional[float]) -> Optional[float]:
     for name in names:
         value = getattr(row, name, None)
-        if value not in (None, "", "-"):
+        if not _is_missing_cell(value):
             return float(value)
     return default
 
 
 def _int(row, name: str, default: int = 0) -> int:
     value = getattr(row, name, default)
-    if value in (None, "", "-"):
+    if _is_missing_cell(value):
         return int(default)
     if isinstance(value, int) and not isinstance(value, bool):
         return int(value)
@@ -994,13 +1005,20 @@ def build_multi_energy_context_from_rows(rows, source=None) -> MultiEnergyContex
             return bool(table.get("rows"))
         return bool(table)
 
-    # 快速检测：纯电网不含任何流体节点表（含 H2/Hydrogen 别名表）或多能耦合表时直接短路
+    def _base_table_name(raw_name: object) -> str:
+        s = str(raw_name).strip()
+        if "::" in s:
+            s = s.split("::", 1)[0].strip()
+        return s
+
+    fluid_node_names = frozenset(f"{alias}Node" for alias in FLUID_SYSTEM_TABLE_PREFIXES)
+    # 快速检测：纯电网不含任何流体节点表（含 H2/Hydrogen 别名表及 ::Part 分段表）或多能耦合表时直接短路
     has_fluid = any(
-        f"{alias}Node" in rows and _table_has_rows(rows[f"{alias}Node"])
-        for alias in FLUID_SYSTEM_TABLE_PREFIXES
+        _table_has_rows(table) and _base_table_name(name) in fluid_node_names
+        for name, table in rows.items()
     )
     has_coupling = any(
-        _table_has_rows(table) and _COUPLING_TABLE_RE.match(str(name)) is not None
+        _table_has_rows(table) and _COUPLING_TABLE_RE.match(_base_table_name(name)) is not None
         for name, table in rows.items()
     )
     if not has_fluid and not has_coupling:
@@ -1012,10 +1030,52 @@ def build_multi_energy_context_from_rows(rows, source=None) -> MultiEnergyContex
         filtered_rows = {
             name: table
             for name, table in effective_rows.items()
-            if name in ("Model", "PowerBase") or str(name).startswith(FLUID_SYSTEM_TABLE_PREFIXES)
+            if _base_table_name(name) in ("Model", "PowerBase")
+            or _base_table_name(name).startswith(FLUID_SYSTEM_TABLE_PREFIXES)
         }
     else:
         filtered_rows = effective_rows
+    # 若存在带 "::suffix" 分段键（如 WaterNode::Part1），按基表名合并后再实例化，防止 getattr(model, "WaterNode") 丢失分段行
+    if any("::" in str(k) for k in filtered_rows):
+        merged_rows: Dict[str, Dict[str, Any]] = {}
+        for raw_k, tbl in filtered_rows.items():
+            base_k = _base_table_name(raw_k)
+            if base_k not in merged_rows:
+                merged_rows[base_k] = {
+                    "header_list": list(tbl.get("header_list", ())),
+                    "rows": list(tbl.get("rows", ())),
+                    **(({"lv": tbl["lv"]}) if "lv" in tbl else {}),
+                }
+            else:
+                ex = merged_rows[base_k]
+                ex_h = ex["header_list"]
+                nw_h = list(tbl.get("header_list", ()))
+                nw_r = list(tbl.get("rows", ()))
+                if not ex_h and nw_h:
+                    ex["header_list"] = nw_h
+                    ex["rows"].extend(nw_r)
+                elif nw_h and ex_h != nw_h:
+                    uni_h = list(ex_h)
+                    seen_u = set(uni_h)
+                    for c in nw_h:
+                        if c not in seen_u:
+                            uni_h.append(c)
+                            seen_u.add(c)
+                    p_old = {c: i for i, c in enumerate(ex_h)}
+                    p_new = {c: i for i, c in enumerate(nw_h)}
+                    ex["rows"] = [
+                        [r[p_old[c]] if c in p_old and p_old[c] < len(r) else "" for c in uni_h]
+                        for r in ex["rows"]
+                    ] + [
+                        [r[p_new[c]] if c in p_new and p_new[c] < len(r) else "" for c in uni_h]
+                        for r in nw_r
+                    ]
+                    ex["header_list"] = uni_h
+                else:
+                    ex["rows"].extend(nw_r)
+                if "lv" in tbl:
+                    ex["lv"] = max(int(ex.get("lv", 0)), int(tbl["lv"]))
+        filtered_rows = merged_rows
     context = build_multi_energy_context_from_model(
         efile_factory_from_rows(filtered_rows),
         source=source,

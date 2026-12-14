@@ -93,6 +93,7 @@ from model.meas_type import (
     MEAS_TYPE_I_TO,
     MEAS_TYPE_P_THIRD,
     MEAS_TYPE_Q_THIRD,
+    MEAS_TYPE_V_AC,
     MEAS_TYPE_V_THIRD,
     MEAS_TYPE_I_THIRD,
     MEAS_TYPE_P_LOAD,
@@ -214,6 +215,7 @@ from secore.se_math import (
     select_tight_equality_rows,
     solve_box_pinned_normal_equations,
     solve_woodbury_after_row_removal,
+    clean_sparse_explicit_zeros,
     sparse_structural_rank,
     targeted_redundancy_count,
     unanchored_angle_state_indices,
@@ -662,6 +664,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
     _node_id_lookup_attr_pair: Tuple[str, str] = ("_ac_node_id_lookup_ids", "_ac_node_id_lookup_pos")
     _rank_restoring_node_device_type: int = DEVICE_TYPE_ACNode
     _rank_restoring_ignored_meas_type: Optional[int] = MEAS_TYPE_AC_ANGLE_IGNORED
+
+    def _weak_direction_active_measurements(self):
+        return self._active_measurement_plan_tables_ref()
 
     def __init__(
         self,
@@ -5158,7 +5163,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if combined_rank is None or combined_rank <= base_rank:
             return np.asarray([], dtype=np.int64)
 
-        matching = sp_maximum_bipartite_matching(combined_h, perm_type="row")
+        matching = sp_maximum_bipartite_matching(clean_sparse_explicit_zeros(combined_h), perm_type="row")
         base_rows = len(base_measurements)
         selected = np.asarray(matching, dtype=np.int64)
         selected = selected[selected >= base_rows] - int(base_rows)
@@ -10436,7 +10441,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 H.size = H.shape[0] * H.shape[1]
                 H.reset()
                 obs_cache = getattr(self, "_observability_matrix_cache", None)
-                if obs_cache is not None:
+                if obs_cache is not None and obs_cache.get("H") is getattr(H, "_cached_csr_matrix", None):
                     obs_cache["H"] = None
             else:
                 H = SparseJacobianBuilder((n_meas, self.n_state))
@@ -11374,6 +11379,21 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if ac_n_sw > 0
             else np.empty(0, dtype=np.int64)
         )
+
+        def _retract_ac_sw_currents(xo_r: np.ndarray, xn_r: np.ndarray) -> None:
+            if ac_n_sw > 0 and ac_sw_i_pos.size == ac_n_sw:
+                th_o_r, _ = self._unpack_state(xo_r)
+                th_n_r, _ = self._unpack_state(xn_r)
+                dth_r = th_n_r[ac_sw_i_pos] - th_o_r[ac_sw_i_pos]
+                c_r, s_r = np.cos(dth_r), np.sin(dth_r)
+                ir_o = xo_r[ac_sw_re0 : ac_sw_re0 + ac_n_sw]
+                ii_o = xo_r[ac_sw_im0 : ac_sw_im0 + ac_n_sw]
+                br_r = ir_o + ((xn_r[ac_sw_re0 : ac_sw_re0 + ac_n_sw] - ir_o) + ii_o * dth_r)
+                bi_r = ii_o + ((xn_r[ac_sw_im0 : ac_sw_im0 + ac_n_sw] - ii_o) - ir_o * dth_r)
+                xn_r[ac_sw_re0 : ac_sw_re0 + ac_n_sw] = br_r * c_r - bi_r * s_r
+                xn_r[ac_sw_im0 : ac_sw_im0 + ac_n_sw] = br_r * s_r + bi_r * c_r
+
+        ac_sw_retract_fn = _retract_ac_sw_currents if ac_n_sw > 0 else None
 
         so2_gp_calls = 0
         so2_gp_miss_streak = 0
@@ -12869,6 +12889,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         micro_damp_full_streak = 0
                         micro_damp_resets = 0
                         prev_step_accepted = False
+                        final_quantities_current = False
+                        factor_is_current_weights = False
+                        wb_solver = None
+                        gain = None
+                        last_factor_x_disp = float("inf")
+                        if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                            aat_solver.invalidate_cached_factor()
+                        normal_solver._last_superlu_factor = None
                         continue
                 # 阻尼已达上限 (100.0) 即将退出前，若未用完冻结 H_0 P-LBFGS 抛光额度，尝试零分解抛光逃逸
                 # 若距上次抛光较近，自动抬升预条件阻尼 β (0.01 -> 0.1) 以构造不同曲率尺度 H_0，避免重复失败
@@ -12913,6 +12941,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         v_max=v_max_bound,
                         oob_fn=_state_out_of_bounds,
                         wrap_angles_fn=_wrap_ac_angles_s1,
+                        retract_fn=ac_sw_retract_fn,
                         constraint_col_mask=ac_constraint_col_mask,
                         gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
                         beta=_esc_beta,
@@ -12931,6 +12960,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         aa_accel.reset()
                         ac_plbfgs.reset()
                         prev_step_accepted = False
+                        final_quantities_current = False
+                        factor_is_current_weights = False
+                        wb_solver = None
+                        gain = None
+                        last_factor_x_disp = float("inf")
+                        if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                            aat_solver.invalidate_cached_factor()
+                        normal_solver._last_superlu_factor = None
                         if (
                             np.isfinite(kkt_pe)
                             and kkt_pe <= max(5.0e-5, 50.0 * self.tol)
@@ -12940,7 +12977,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         ):
                             converged = True
                             max_correction = min(max_correction, max(kkt_pe, core_dx_pe))
-                            final_quantities_current = False
                             break
                         continue
                 # 阻尼已达上限 (100.0) 且任意微步均无法再降目标函数：若核心电压/相角处于健康边界内
@@ -13073,6 +13109,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     )
                     objective_change = abs(previous_objective - objective)
                     prev_step_accepted = False
+                    final_quantities_current = False
+                    factor_is_current_weights = False
+                    wb_solver = None
+                    gain = None
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
             else:
                 aa_accel.reset()
 
@@ -13721,6 +13765,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     v_max=v_max_bound,
                     oob_fn=_state_out_of_bounds,
                     wrap_angles_fn=_wrap_ac_angles_s1,
+                    retract_fn=ac_sw_retract_fn,
                     constraint_col_mask=ac_constraint_col_mask,
                     gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
                     beta=_pol_beta,
@@ -13743,6 +13788,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     aa_accel.reset()
                     ac_plbfgs.reset()
                     prev_step_accepted = False
+                    final_quantities_current = False
+                    factor_is_current_weights = False
+                    wb_solver = None
+                    gain = None
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
                     if (
                         np.isfinite(kkt_p)
                         and kkt_p <= max(5.0e-5, 50.0 * self.tol)
@@ -13752,7 +13805,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     ):
                         converged = True
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
-                        final_quantities_current = False
                         break
             else:
                 pol_updated_x_ac = False
@@ -13780,7 +13832,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if bdr_inexact_streak >= 2:
                         bdr_inexact_stopped = True
                         final_quantities_current = bool(
-                            factor_is_current_weights
+                            (not pol_updated_x_ac)
+                            and factor_is_current_weights
                             and aat_solver is not None
                             and aat_solver.last_cholmod_factor is not None
                         )
@@ -13797,7 +13850,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if noise_floor_streak >= 5 and iteration >= 22:
                             coarse_stopped = True
                             final_quantities_current = bool(
-                                factor_is_current_weights
+                                (not pol_updated_x_ac)
+                                and factor_is_current_weights
                                 and not used_box_pin_step
                                 and step_damping == 0.0
                                 and aat_solver is not None
@@ -13936,8 +13990,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                 and _max_iter_cap is None
                                             ):
                                                 lc_tangent_polish_used = True
-                                                _sw_n_lc = int(getattr(self, "n_switches", 0))
-                                                _sw_ip_lc = np.asarray(getattr(self, "switch_i_pos", ()), dtype=np.intp)
+                                                _sw_n_lc = int(getattr(self, "n_switch_current", 0))
+                                                _sw_ip_lc = np.asarray(getattr(self, "zero_current_i", ()), dtype=np.intp)
                                                 _sw_re_lc = int(getattr(self, "base_switch_re", x.size))
                                                 _sw_im_lc = int(getattr(self, "base_switch_im", x.size))
 
@@ -14217,7 +14271,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     return ok_st, va_k, all_k
 
                 def _run_eg_polish(reanchors: int) -> Tuple[bool, bool]:
-                    nonlocal x, objective, final_quantities_current, converged, max_correction
+                    nonlocal x, objective, final_quantities_current, converged, max_correction, factor_is_current_weights, wb_solver, gain, last_factor_x_disp
                     pol = run_frozen_h0_plbfgs_polish(
                         x,
                         float(objective),
@@ -14230,6 +14284,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         v_max=v_max_bound,
                         oob_fn=_state_out_of_bounds,
                         wrap_angles_fn=_wrap_ac_angles_s1,
+                        retract_fn=ac_sw_retract_fn,
                         constraint_col_mask=None,
                         gp_fn=None,
                         beta=2.0e-2,
@@ -14251,6 +14306,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     residual[:] = r_e
                     objective = float(o_e)
                     final_quantities_current = False
+                    factor_is_current_weights = False
+                    wb_solver = None
+                    gain = None
+                    last_factor_x_disp = float("inf")
+                    if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                        aat_solver.invalidate_cached_factor()
+                    normal_solver._last_superlu_factor = None
                     ok_st, va_k_st, _all_k_st = _check_eg_stationary(x, residual, cdx_e)
                     if ok_st:
                         converged = True
@@ -14333,8 +14395,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
                             normal_solver._last_superlu_factor = None
                 if not converged:
-                    _sw_n_eg = int(getattr(self, "n_switches", 0))
-                    _sw_ip_eg = np.asarray(getattr(self, "switch_i_pos", ()), dtype=np.intp)
+                    _sw_n_eg = int(getattr(self, "n_switch_current", 0))
+                    _sw_ip_eg = np.asarray(getattr(self, "zero_current_i", ()), dtype=np.intp)
                     _sw_re_eg = int(getattr(self, "base_switch_re", x.size))
                     _sw_im_eg = int(getattr(self, "base_switch_im", x.size))
 
@@ -15256,7 +15318,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if (value_override is not None and np.asarray(value_override).size == mt_codes.size)
                 else np.asarray(result_table.value, dtype=np.float64)
             )
-            v_types = (MEAS_TYPE_V, MEAS_TYPE_V_GEN, MEAS_TYPE_V_LOAD, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO, MEAS_TYPE_V_THIRD)
+            v_types = (
+                MEAS_TYPE_V,
+                MEAS_TYPE_V_GEN,
+                MEAS_TYPE_V_LOAD,
+                MEAS_TYPE_V_FROM,
+                MEAS_TYPE_V_TO,
+                MEAS_TYPE_V_THIRD,
+                MEAS_TYPE_V_AC,
+            )
             for u in anom_nodes.tolist():
                 vc = int(v_node_to_col[u])
                 is_low_u = bool(low_mask[u])
@@ -18380,9 +18450,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         best_tail_peak_q = min(best_tail_peak_q, cur_sa_q)
                         if sa_rel_drop >= 0.02 or sa_abs_drop >= max(4.5, 0.5 * (float(threshold) ** 2)):
                             micro_stall_streak = 0
-                # 清洁态欠标定亚阈值尾部卡方止步：全网已收敛且 J/dof < 0.05 处于极净本底，
-                # 若仅靠欠标定下穿放行（|r_N| < threshold）的单条删除连续 2 轮仅削减极微卡方贡献（<0.5 且 <2.5%），
-                # 立即收手，杜绝超大规模网络在高斯正常尾部连跑数十轮无效单删与误杀
+                # 清洁态欠标定亚阈值尾部卡方止步（对齐 Woodbury 线性单点能量定理 Delta_J = 0.5 * r_N^2）：
+                # 1) 常规净态 (J/dof < 0.05)：亚标称单删仅削减极微卡方 (<1.28 且 <5%) 连续 2 轮止步；
+                # 2) 极净大网拟合态 (J/dof < 0.02)：仅靠欠标定下穿放行 (|r_N| < threshold) 且单删相对总目标降幅 < 5%、
+                #    绝对降幅未超名义单点能量 0.55*tau^2（无非线性连锁粗差释放），连续 3 轮即收手阻断 20+ 条涂抹连坐误杀。
                 _sa_dof_now = max(int(np.count_nonzero(active_mask)) - int(self.n_state), 1)
                 _sa_drop_now = (
                     (prev_obj - cur_obj)
@@ -18390,13 +18461,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     else float("inf")
                 )
                 _sa_rel_now = _sa_drop_now / max(abs(prev_obj), 1.0) if np.isfinite(_sa_drop_now) else float("inf")
+                _sa_jdof_now = (cur_obj / float(_sa_dof_now)) if np.isfinite(cur_obj) else float("inf")
                 if (
                     trial_result.converged
                     and np.isfinite(cur_obj)
-                    and (cur_obj / float(_sa_dof_now)) < 0.05
                     and float(worst.normalized_residual) < float(threshold)
-                    and _sa_drop_now < max(1.0, 0.08 * (float(threshold) ** 2))
                     and _sa_rel_now < 0.05
+                    and (
+                        (_sa_jdof_now < 0.05 and _sa_drop_now < max(1.0, 0.08 * (float(threshold) ** 2)))
+                        or (_sa_jdof_now < 0.02 and _sa_drop_now <= 0.55 * (float(threshold) ** 2))
+                    )
                 ):
                     clean_under_tiny_streak += 1
                 else:
