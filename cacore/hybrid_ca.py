@@ -329,7 +329,9 @@ def _active_load_map(result) -> dict[tuple[str, int, str], float]:
             if _is_device_in_service(load):
                 l_idx = int(getattr(load, "idx", -1))
                 l_name = _normalize_load_name(l_idx, getattr(load, "name", ""))
-                loads_map[(side, l_idx, l_name)] = abs(_physical_power(result.network, getattr(load, "p", 0.0)))
+                key = (side, l_idx, l_name)
+                # 同名同 idx 重名负荷按功率累加，防止后项静默覆写前项负荷量
+                loads_map[key] = loads_map.get(key, 0.0) + abs(_physical_power(result.network, getattr(load, "p", 0.0)))
     return loads_map
 
 
@@ -836,6 +838,7 @@ def _write_outage_case(src_file: str | Path, dst_file: str | Path, table: str, i
     if not matched_blocks:
         raise ValueError(f"contingency table not found: {table}")
     found = False
+    # 扫描全部同名分段块中匹配 idx 的设备，避免多段分块漏停运
     for block in matched_blocks:
         for row in block.data:
             if _as_idx(row.get("idx")) == idx:
@@ -845,9 +848,6 @@ def _write_outage_case(src_file: str | Path, dst_file: str | Path, table: str, i
                         r_init.setdefault("run_stat", 1)
                 row["run_stat"] = 0
                 found = True
-                break
-        if found:
-            break
     if not found:
         raise ValueError(f"contingency device not found: {table}.{idx}")
     book.apply_to_file(dst_file)
@@ -1042,6 +1042,16 @@ def run_hybrid_ca(
             base_ppc = getattr(base_result.network, "ppc", None)
             if isinstance(base_ppc, dict) and isinstance(base_ppc.get("ac"), dict):
                 ac_ppc = base_ppc["ac"]
+                # 提取基准网络存活设备掩码，N-1 扫描自动跳过基准态本就处于死岛的设备
+                _base_topo = ac_ppc.get("_topology_arrays")
+                _base_alive_nodes: set[int] = set()
+                if _base_topo is not None and getattr(_base_topo, "node_alive_mask", None) is not None:
+                    _bus_arr_b = ac_ppc.get("bus")
+                    _bus_cols_b = ac_ppc.get("bus_cols", {})
+                    _bus_idx_c = _bus_cols_b.get("idx", 0)
+                    _alive_m = np.asarray(_base_topo.node_alive_mask, dtype=bool)
+                    if _bus_arr_b is not None and _bus_arr_b.ndim == 2 and _bus_arr_b.shape[0] == _alive_m.size:
+                        _base_alive_nodes = {int(v) for v in _bus_arr_b[_alive_m, _bus_idx_c].tolist()}
                 for key_arr, src_tbl in (
                     ("branch", "ACBranch"),
                     ("transformer", "ACTransformer"),
@@ -1054,9 +1064,17 @@ def run_hybrid_ca(
                     if arr is None or st_c is None or arr.ndim != 2 or arr.shape[0] == 0:
                         continue
                     names_arr = ac_ppc.get(f"{key_arr}_name")
+                    _term_cols = [
+                        cols_map[c_k]
+                        for c_k in ("node", "i_node", "j_node", "k_node")
+                        if c_k in cols_map
+                    ]
                     for r_i in range(int(arr.shape[0])):
                         if float(arr[r_i, st_c]) <= 0.0:
                             continue
+                        if _base_alive_nodes and _term_cols:
+                            if not all(int(arr[r_i, tc]) in _base_alive_nodes for tc in _term_cols):
+                                continue
                         n1_scan_count += 1
                         dev_disp = (
                             str(names_arr[r_i])
@@ -1080,6 +1098,9 @@ def run_hybrid_ca(
                         trial_ac_ppc.pop("_topology_signature", None)
                         trial_ac_ppc.pop("_ac_topology_signature", None)
                         trial_ac_ppc.pop("_topology_input", None)
+                        trial_ac_ppc.pop("_topology_preverified", None)
+                        trial_ac_ppc.pop("_setpoints_preverified", None)
+                        trial_ac_ppc.pop("_setpoint_corrections", None)
                         try:
                             trial_net = _build_single_ac_net(model_file, _ensure_ac_topo(trial_ac_ppc))
                             calc_n1 = HybridPowerFlowCalc(trial_net, parameters=lf_params, verbose=False, result_mode="full")

@@ -1751,6 +1751,9 @@ class BaseElectricStateEstimator:
         self._last_adaptive_bad_threshold = None
         self._last_estimate_aat_runtime = None
         self._last_unmasked_pseudo_rows = set()
+        self._effective_pseudo_pq_weight_cache = None
+        self._real_voltage_observed_solver_pos_mask_cache = None
+        self._real_voltage_observation_pos_mask_cache = None
         if hasattr(self, "_invalidate_active_key_caches"):
             self._invalidate_active_key_caches()
         vector_plans = self._vector_plans_for_measurement_plan_tables(plan_tables)

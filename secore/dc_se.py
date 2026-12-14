@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from copy import deepcopy
-from scipy.sparse import coo_matrix, diags
+from scipy.sparse import coo_matrix, csc_matrix, diags, issparse
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.csgraph import maximum_bipartite_matching as sp_maximum_bipartite_matching
 
@@ -6146,14 +6146,32 @@ class DCStateEstimator(BaseElectricStateEstimator):
         anchored_parts: List[np.ndarray] = []
         v_rows = None
         src_m = measurements if measurements is not None else getattr(self, "active_measurements", None)
-        tbl = getattr(src_m, "table", None)
+        if isinstance(src_m, dict):
+            try:
+                tbl = self._common_measurement_plan_table(src_m).table
+            except Exception:
+                tbl = None
+        else:
+            tbl = getattr(src_m, "table", None)
         if tbl is not None and int(tbl.meas_type_code.size) == n_rows_h:
             mt_arr = np.asarray(tbl.meas_type_code, dtype=np.int16)
-            v_rows = np.flatnonzero(np.isin(mt_arr, tuple(VOLTAGE_PSEUDO_MEAS_TYPE_CODES)))
+            act_v_m = np.ones(n_rows_h, dtype=bool)
+            if getattr(tbl, "valid", None) is not None and int(tbl.valid.size) == n_rows_h:
+                act_v_m &= np.asarray(tbl.valid, dtype=bool)
+            if getattr(tbl, "weight", None) is not None and int(tbl.weight.size) == n_rows_h:
+                w_v_m = np.asarray(tbl.weight, dtype=np.float64)
+                act_v_m &= np.isfinite(w_v_m) & (w_v_m > 0.0)
+            v_rows = np.flatnonzero(act_v_m & np.isin(mt_arr, tuple(VOLTAGE_PSEUDO_MEAS_TYPE_CODES)))
         elif src_m is not None and isinstance(src_m, (list, tuple)) and len(src_m) == n_rows_h:
             v_names = {"V", "V_GEN", "V_LOAD", "V_FROM", "V_TO", "V_DC"}
             v_rows = np.asarray(
-                [idx for idx, item in enumerate(src_m) if str(getattr(item, "meas_type", "")).upper() in v_names],
+                [
+                    idx
+                    for idx, item in enumerate(src_m)
+                    if bool(getattr(item, "valid", True))
+                    and float(getattr(item, "weight", 0.0)) > 0.0
+                    and str(getattr(item, "meas_type", "")).upper() in v_names
+                ],
                 dtype=np.int64,
             )
         elif n_rows_h > 0:
@@ -7929,8 +7947,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             alm_did_update_x = False
                             if start is not None:
                                 self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
+                        elif hasattr(aat_solver, "invalidate_cached_factor"):
+                            aat_solver.invalidate_cached_factor()
                     except Exception:
                         aat_refreshed = False
+                        if hasattr(aat_solver, "invalidate_cached_factor"):
+                            try:
+                                aat_solver.invalidate_cached_factor()
+                            except Exception:
+                                pass
                 if not aat_refreshed:
                     if weighted_residual is not None:
                         np.multiply(weight, residual, out=weighted_residual)
@@ -7994,7 +8019,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if active_weight_mask is not None and effective_n_meas
             else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
         )
-        return finalize_electric_estimate_result(
+        est_res_out = finalize_electric_estimate_result(
             self,
             converged=converged,
             iteration=iteration,
@@ -8030,6 +8055,295 @@ class DCStateEstimator(BaseElectricStateEstimator):
             aat_plan=aat_plan,
             normal_solver=normal_solver,
         )
+        if (
+            est_res_out.converged
+            and not bool(_allow_bdr_coarse_stop)
+            and not bool(getattr(self, "_in_dc_ghost_escape", False))
+            and not bool(getattr(self, "_suppress_dc_ghost_escape", False))
+        ):
+            est_res_out = self._try_dc_ghost_branch_escape(
+                est_res_out,
+                measurement_plan_tables=measurement_plan_tables,
+                verbose=verbose,
+                final_diagnostics=final_diagnostics,
+                weight_override=_weight_override,
+                value_override=_value_override,
+            )
+        return est_res_out
+
+    def _build_dc_ghost_branch_escape_state(
+        self,
+        x_sub: np.ndarray,
+        *,
+        H_mat=None,
+        col_offset: int = 0,
+        result_table: Optional[MeasurementTable] = None,
+        weight_override: Optional[np.ndarray] = None,
+        value_override: Optional[np.ndarray] = None,
+        anom_mode: str = "both",
+    ) -> Optional[Tuple[np.ndarray, List[int], float, float]]:
+        """构造直流子网双侧贴盒界幽灵分岔（V<=0.35 / V>=1.65）的上分支复位种子（纯 DC 与交直流共享）。"""
+        if self.n_nodes <= 0 or self.n_voltage <= 0 or x_sub.size < self.n_state:
+            return None
+        v_cur = np.asarray(self._unpack_state(x_sub)[0], dtype=np.float64)
+        if v_cur.size != int(self.n_nodes) or not np.all(np.isfinite(v_cur)):
+            return None
+        v_lo_box = float(self._effective_voltage_min())
+        v_hi_box = float(getattr(self, "voltage_max", 1.9))
+        low_v_thr = max(v_lo_box + 0.12, 0.35)
+        high_v_thr = min(v_hi_box - 0.12, 1.65)
+        low_mask = v_cur <= low_v_thr
+        high_mask = v_cur >= high_v_thr
+        if anom_mode == "low_only":
+            anom_mask = low_mask
+        elif anom_mode == "high_only":
+            anom_mask = high_mask
+        else:
+            anom_mask = low_mask | high_mask
+        anom_nodes = np.flatnonzero(anom_mask)
+        if anom_nodes.size == 0:
+            return None
+
+        v_node_to_col = np.asarray(self.voltage_col, dtype=np.int64)
+        if v_node_to_col.size != int(self.n_nodes):
+            return None
+
+        # 排除受强极端电压实测（w>=1.0 且 z<0.72 / z>1.40）显式支撑的真实异常节点
+        measured_extreme: Set[int] = set()
+        if H_mat is not None and result_table is not None:
+            H_csc = H_mat if getattr(H_mat, "format", None) == "csc" else (H_mat.tocsc() if issparse(H_mat) else csc_matrix(H_mat))
+            mt_codes = np.asarray(result_table.meas_type_code, dtype=np.int16)
+            w_arr = (
+                np.asarray(weight_override, dtype=np.float64)
+                if (weight_override is not None and np.asarray(weight_override).size == mt_codes.size)
+                else np.asarray(result_table.weight, dtype=np.float64)
+            )
+            z_arr = (
+                np.asarray(value_override, dtype=np.float64)
+                if (value_override is not None and np.asarray(value_override).size == mt_codes.size)
+                else np.asarray(result_table.value, dtype=np.float64)
+            )
+            v_types = (MEAS_TYPE_V, MEAS_TYPE_V_GEN, MEAS_TYPE_V_LOAD, MEAS_TYPE_V_FROM, MEAS_TYPE_V_TO)
+            for u in anom_nodes.tolist():
+                vc = int(v_node_to_col[u])
+                if vc < 0:
+                    continue
+                gcol = int(col_offset) + vc
+                if 0 <= gcol < H_csc.shape[1]:
+                    is_low_u = bool(low_mask[u])
+                    rows_vc = H_csc.indices[H_csc.indptr[gcol] : H_csc.indptr[gcol + 1]]
+                    for r_i in rows_vc:
+                        r_i = int(r_i)
+                        if (
+                            0 <= r_i < mt_codes.size
+                            and int(mt_codes[r_i]) in v_types
+                            and float(w_arr[r_i]) >= 1.0
+                            and np.isfinite(float(z_arr[r_i]))
+                            and ((is_low_u and float(z_arr[r_i]) < 0.72) or ((not is_low_u) and float(z_arr[r_i]) > 1.40))
+                        ):
+                            measured_extreme.add(int(u))
+                            break
+
+        # 按零阻抗合并分量分组
+        comp_by_pos = np.asarray(getattr(self, "zero_tie_component_by_pos", ()), dtype=np.int64)
+        comp_offsets = np.asarray(getattr(self, "zero_tie_component_offsets", ()), dtype=np.int64)
+        comp_indices = np.asarray(getattr(self, "zero_tie_component_indices", ()), dtype=np.int64)
+        has_comp = comp_by_pos.size == int(self.n_nodes) and comp_offsets.size >= 2
+
+        def _dc_comp_members(u_i: int) -> List[int]:
+            if has_comp:
+                cid = int(comp_by_pos[u_i])
+                if 0 <= cid + 1 < comp_offsets.size:
+                    s0, s1 = int(comp_offsets[cid]), int(comp_offsets[cid + 1])
+                    if s1 - s0 > 1:
+                        return [int(m) for m in comp_indices[s0:s1].tolist()]
+            return [int(u_i)]
+
+        seen_nodes: Set[int] = set()
+        cand_groups: List[List[int]] = []
+        for u in anom_nodes.tolist():
+            u_i = int(u)
+            if u_i in seen_nodes or int(v_node_to_col[u_i]) < 0:
+                continue
+            mems = _dc_comp_members(u_i)
+            seen_nodes.update(mems)
+            if any(m in measured_extreme for m in mems):
+                continue
+            cand_groups.append(mems)
+        if not cand_groups:
+            return None
+
+        # 构建直流电导邻接表（支路 + 零阻支路/开关）
+        adj: List[List[Tuple[int, float]]] = [[] for _ in range(int(self.n_nodes))]
+        bi = np.asarray(getattr(self, "_branch_i_pos", ()), dtype=np.int64)
+        bj = np.asarray(getattr(self, "_branch_j_pos", ()), dtype=np.int64)
+        br = np.asarray(getattr(self, "_branch_r", ()), dtype=np.float64)
+        for k_e in range(int(bi.size)):
+            u_e, v_e = int(bi[k_e]), int(bj[k_e])
+            if 0 <= u_e < self.n_nodes and 0 <= v_e < self.n_nodes and u_e != v_e:
+                rv = abs(float(br[k_e])) if k_e < br.size else 1.0
+                g_e = 1.0 / max(rv, 1.0e-4) if np.isfinite(rv) else 1.0
+                adj[u_e].append((v_e, g_e))
+                adj[v_e].append((u_e, g_e))
+        for ei_attr, ej_attr in (("_break_i_pos", "_break_j_pos"), ("_zero_branch_i_pos", "_zero_branch_j_pos")):
+            ai = np.asarray(getattr(self, ei_attr, ()), dtype=np.int64)
+            aj = np.asarray(getattr(self, ej_attr, ()), dtype=np.int64)
+            for k_e in range(min(int(ai.size), int(aj.size))):
+                u_e, v_e = int(ai[k_e]), int(aj[k_e])
+                if 0 <= u_e < self.n_nodes and 0 <= v_e < self.n_nodes and u_e != v_e:
+                    adj[u_e].append((v_e, 100.0))
+                    adj[v_e].append((u_e, 100.0))
+
+        v_work = v_cur.copy()
+        flipped_nodes: List[int] = []
+        remaining = list(cand_groups)
+        for _ in range(3):
+            next_rem: List[List[int]] = []
+            progressed = False
+            for mems in remaining:
+                mem_set = set(mems)
+                w_sum = 0.0
+                v_acc = 0.0
+                for u in mems:
+                    for nb, g_e in adj[u]:
+                        if nb in mem_set or not np.isfinite(v_work[nb]) or not (0.70 <= v_work[nb] <= 1.30):
+                            continue
+                        w_sum += g_e
+                        v_acc += g_e * float(v_work[nb])
+                if w_sum > 0.0:
+                    v_new = float(np.clip(v_acc / w_sum, 0.90, 1.15))
+                    for m in mems:
+                        v_work[m] = v_new
+                        flipped_nodes.append(m)
+                    progressed = True
+                else:
+                    next_rem.append(mems)
+            remaining = next_rem
+            if not progressed or not remaining:
+                break
+
+        # 独立全塌陷低压直流孤岛（如多端 HVDC 全部直流母线落入 0.10 pu 下分支）整体抬升至 1.0 pu
+        if remaining:
+            for mems in remaining:
+                if all(bool(low_mask[m]) for m in mems):
+                    for m in mems:
+                        v_work[m] = 1.0
+                        flipped_nodes.append(m)
+
+        if not flipped_nodes:
+            return None
+
+        x_flip = np.asarray(x_sub, dtype=np.float64).copy()
+        for m in flipped_nodes:
+            vc = int(v_node_to_col[m])
+            if 0 <= vc < self.n_voltage:
+                x_flip[vc] = float(v_work[m])
+        return x_flip, flipped_nodes, float(low_v_thr), float(high_v_thr)
+
+    def _try_dc_ghost_branch_escape(
+        self,
+        est_res: EstimateResult,
+        *,
+        measurement_plan_tables,
+        verbose: bool = False,
+        final_diagnostics: bool = True,
+        weight_override: Optional[np.ndarray] = None,
+        value_override: Optional[np.ndarray] = None,
+    ) -> EstimateResult:
+        """对纯直流已收敛解执行双侧贴盒界幽灵分岔上分支逃逸，严格事务验收否则 100% 原子回滚。"""
+        if (
+            est_res is None
+            or not bool(est_res.converged)
+            or est_res.x is None
+            or not np.isfinite(float(est_res.objective))
+        ):
+            return est_res
+        res_tbl = self._common_measurement_plan_table(measurement_plan_tables).table
+        H_eff = est_res.H
+        if H_eff is None and measurement_plan_tables is not None:
+            try:
+                H_eff = self.jacobian_sparse(est_res.x, measurement_plan_tables)
+            except Exception:
+                H_eff = None
+        built = self._build_dc_ghost_branch_escape_state(
+            est_res.x,
+            H_mat=H_eff,
+            result_table=res_tbl,
+            weight_override=weight_override,
+            value_override=value_override,
+            anom_mode="both",
+        )
+        if built is None:
+            return est_res
+        v_cur_gh = np.asarray(self._unpack_state(est_res.x)[0], dtype=np.float64)
+        candidates = [built]
+        if bool(np.any(v_cur_gh[built[1]] <= built[2])) and bool(np.any(v_cur_gh[built[1]] >= built[3])):
+            built_low = self._build_dc_ghost_branch_escape_state(
+                est_res.x,
+                H_mat=H_eff,
+                result_table=res_tbl,
+                weight_override=weight_override,
+                value_override=value_override,
+                anom_mode="low_only",
+            )
+            if built_low is not None:
+                candidates.append(built_low)
+
+        snap_gh = snapshot_electric_bdr_runtime(self)
+        accepted_gh = False
+        self._in_dc_ghost_escape = True
+        try:
+            old_obj = float(est_res.objective)
+            obj_drop_min = max(1.0e-5, 1.0e-6 * abs(old_obj))
+            for cand_i, (x_flip, flipped_nodes, low_v_thr, high_v_thr) in enumerate(candidates):
+                if cand_i > 0:
+                    restore_electric_bdr_runtime(self, snap_gh, invalidate_factors=False)
+                try:
+                    flip_res = self.estimate(
+                        measurements=measurement_plan_tables,
+                        x0=x_flip,
+                        verbose=verbose,
+                        final_diagnostics=final_diagnostics,
+                        observability=est_res.observability,
+                        _defer_observability=True,
+                        _weight_override=weight_override,
+                        _value_override=value_override,
+                        _max_iter_cap=min(int(self.max_iter), 60),
+                    )
+                except Exception:
+                    flip_res = None
+                if (
+                    flip_res is not None
+                    and bool(flip_res.converged)
+                    and flip_res.x is not None
+                    and np.all(np.isfinite(flip_res.x))
+                    and np.isfinite(float(flip_res.objective))
+                ):
+                    flip_obj = float(flip_res.objective)
+                    v_after = np.asarray(self._unpack_state(flip_res.x)[0], dtype=np.float64)
+                    vf_sel = v_after[flipped_nodes]
+                    v_old_sel = v_cur_gh[flipped_nodes]
+                    strictly_better = flip_obj < old_obj - obj_drop_min
+                    iso_upper_equiv = (
+                        bool(np.all(v_old_sel <= 0.72))
+                        and flip_obj <= old_obj + max(1.0e-4, 1.0e-4 * abs(old_obj))
+                        and float(np.min(vf_sel)) >= 0.75
+                        and float(np.max(vf_sel)) <= 1.25
+                    )
+                    if (
+                        (strictly_better or iso_upper_equiv)
+                        and float(np.min(vf_sel)) > max(low_v_thr + 0.20, 0.72)
+                        and float(np.max(vf_sel)) < high_v_thr - 0.20
+                    ):
+                        if flip_res.observability is None:
+                            flip_res.observability = est_res.observability
+                        accepted_gh = True
+                        return flip_res
+            return est_res
+        finally:
+            self._in_dc_ghost_escape = False
+            if not accepted_gh:
+                restore_electric_bdr_runtime(self, snap_gh, invalidate_factors=False)
 
     def _apply_dc_terminal_projection(
         self,
@@ -8548,6 +8862,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
         def _ensure_dc_exact_result(*, iter_cap: Optional[int] = None, skip_alm: bool = False) -> bool:
             nonlocal result, cur_factor, cur_leverage, full_normalized_valid, normalized
+            if bool(getattr(result, "_robust_reweighted_converged", False)):
+                return False
             if not (
                 getattr(result, "_iter_capped", False)
                 or getattr(result, "_coarse_stopped", False)
@@ -8569,6 +8885,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _allow_curvature_stall_handoff=False,
                 _allow_bdr_coarse_stop=False,
             )
+            if bool(result.converged) and not bool(refined.converged):
+                return False
             result = refined
             cur_factor = _extract_dc_factor(result)
             cur_leverage = None
@@ -8873,8 +9191,16 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 col_deg_dc = compute_active_column_degrees(H_csr, active_mask, masked_weights)
                 cand_dc_map: Dict[int, Tuple[float, int]] = {}
                 # 优先使用物理可行性（边界 KKT）证书定位拉死电压墙的临界/唯一支撑源头粗差
+                dt_dc_c = np.asarray(base_table.device_type_code, dtype=np.int16)
                 if ext_v_cols:
-                    prot_cert_dc = (~active_mask) | base_is_pseudo | (masked_weights <= 1e-3) | (masked_weights > 1.0e5)
+                    prot_cert_dc = (
+                        (~active_mask)
+                        | base_is_pseudo
+                        | (dt_dc_c == DEVICE_TYPE_DCPowerBalance)
+                        | (mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
+                        | (masked_weights <= 1e-3)
+                        | (masked_weights > 1.0e5)
+                    )
                     for sc_p, r_i, _ in collect_kkt_boundary_certificate_candidates(
                         H_csc,
                         result.residual,
@@ -8899,11 +9225,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         if (
                             not active_mask[r_i]
                             or bool(base_is_pseudo[r_i])
+                            or int(dt_dc_c[r_i]) == DEVICE_TYPE_DCPowerBalance
+                            or int(mt_arr[r_i]) == MEAS_TYPE_P_LOSS_BALANCE
                             or int(mt_arr[r_i]) in VOLTAGE_PSEUDO_MEAS_TYPE_CODES
                         ):
                             continue
                         w_r = float(masked_weights[r_i])
-                        if w_r <= 1e-3:
+                        if w_r <= 1e-3 or w_r > 1.0e5:
                             continue
                         res_abs_dc = abs(float(result.residual[r_i]))
                         wr_val = res_abs_dc * math.sqrt(w_r)
@@ -9192,8 +9520,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if len(removed) >= burst_max_remove:
                 if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                     rescue_rounds += 1
+                    clean_under_tiny_streak = 0
                     continue
                 if _try_dc_flat_start_fallback():
+                    clean_under_tiny_streak = 0
                     continue
                 break
             if clean_under_tiny_streak >= 2:
@@ -9210,8 +9540,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if (not result.converged) and (not bool(getattr(result, "_iter_capped", False))) and (unconverged_stall_rounds >= 8 or unconverged_total_rounds >= 20):
                 if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                     rescue_rounds += 1
+                    clean_under_tiny_streak = 0
                     continue
                 if _try_dc_flat_start_fallback():
+                    clean_under_tiny_streak = 0
                     continue
                 break
             if (not result.converged) and (
@@ -9253,7 +9585,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             & (dt_sec_dc_d != DEVICE_TYPE_DCPowerBalance)
                             & (mt_sec_dc_d != MEAS_TYPE_P_LOSS_BALANCE)
                             & (masked_weights > 1.0e-3)
-                            & (masked_weights <= 1.0e8)
+                            & (masked_weights <= 1.0e5)
                         )
                         ok_dc_d, new_dc_d = run_electric_secant_convexification(
                             self,
@@ -9464,8 +9796,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         continue
                     if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                         rescue_rounds += 1
+                        clean_under_tiny_streak = 0
                         continue
                     if _try_dc_flat_start_fallback():
+                        clean_under_tiny_streak = 0
                         continue
                     break
 
@@ -9496,7 +9830,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     prev_x_in=prev_x_in,
                     prev_H_in=prev_H_in,
                     prev_weights_in=prev_weights_in,
-                    trial_coarse=False,
+                    trial_coarse=bool(
+                        getattr(result, "_coarse_stopped", False) or getattr(result, "_iter_capped", False)
+                    ),
                     used_anchor_wb=used_anchor_wb,
                     wb_cum_rows=wb_cum_rows,
                     wb_max_rank=wb_max_rank,
@@ -10160,6 +10496,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 if (
                     trial_result.converged
                     and np.isfinite(cur_obj)
+                    and np.isfinite(_sa_drop_dc)
+                    and _sa_drop_dc >= 0.0
                     and float(worst.normalized_residual) < float(threshold)
                     and _sa_rel_dc < 0.05
                     and (
@@ -10199,11 +10537,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     continue
                 if rescue_rounds < 6 and _try_dc_boundary_node_rescue():
                     rescue_rounds += 1
+                    clean_under_tiny_streak = 0
                     continue
                 if _try_dc_flat_start_fallback():
+                    clean_under_tiny_streak = 0
                     continue
                 break
-        _ensure_dc_exact_result()
+        if not defer_exact_failed:
+            _ensure_dc_exact_result()
         if not result.converged and _try_dc_flat_start_fallback():
             _ensure_dc_exact_result()
         if not result.converged:
@@ -10215,7 +10556,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 & (dt_sec_dc != DEVICE_TYPE_DCPowerBalance)
                 & (mt_sec_dc != MEAS_TYPE_P_LOSS_BALANCE)
                 & (masked_weights > 1.0e-3)
-                & (masked_weights <= 1.0e8)
+                & (masked_weights <= 1.0e5)
             )
             ok_dc_sec, new_dc_res = run_electric_secant_convexification(
                 self,
@@ -10248,6 +10589,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             bdr_final_restart_enabled()
             and result.converged
             and bool(getattr(result, "_robust_reweighted_converged", False))
+            and not bool(getattr(result, "_flat_restarted_secant", False))
             and (removed or bool(getattr(result, "_secant_degraded_orig_wls", False)))
         ):
             # 终轮平启动重解（统一复用 se_bdr_engine.run_electric_bdr_final_restart，带目标劣化保护且允许终端 ALM）
@@ -10259,7 +10601,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 & (dt_rs_d != DEVICE_TYPE_DCPowerBalance)
                 & (mt_rs_d != MEAS_TYPE_P_LOSS_BALANCE)
                 & (masked_weights > 1.0e-3)
-                & (masked_weights <= 1.0e8)
+                & (masked_weights <= 1.0e5)
             )
             rs_adopted_d, rs_res_d = run_electric_bdr_final_restart(
                 result,
@@ -10409,10 +10751,28 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 self._last_factor_snapshot = None
                 self._last_leverage_cache = None
                 self._last_adaptive_bad_threshold = None
+                self._last_unmasked_pseudo_rows = set()
+                if shared_aat_solver is not None and hasattr(shared_aat_solver, "invalidate_cached_factor"):
+                    shared_aat_solver.invalidate_cached_factor()
+                anchor_state.clear()
             else:
                 cur_factor = _extract_dc_factor(result)
             need_slice_finalize = True
             full_normalized_valid = False
+        if result.converged and not bool(getattr(self, "_in_dc_ghost_escape", False)):
+            _gh_dc_res = self._try_dc_ghost_branch_escape(
+                result,
+                measurement_plan_tables=base_plan_tables,
+                verbose=verbose,
+                final_diagnostics=True,
+                weight_override=masked_weights,
+                value_override=masked_values,
+            )
+            if _gh_dc_res is not result:
+                result = _gh_dc_res
+                cur_factor = None if bool(getattr(result, "_factor_deferred", False)) else _extract_dc_factor(result)
+                need_slice_finalize = True
+                full_normalized_valid = False
         if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)

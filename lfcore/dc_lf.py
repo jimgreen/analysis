@@ -250,12 +250,23 @@ class DCPowerFlowCalc:
     ):
         self._network_writeback = None
         if isinstance(network, dict) and network.get("format") == "dc_ppc_v1":
-            self.ppc = network
+            # 隔离外层 dict 及预处理可能原地修改的数值表数组，严禁污染调用方输入 ppc
+            ppc_iso = dict(network)
+            for _mut_k in ("bus", "gen", "switch", "break", "dcdc"):
+                _arr_m = ppc_iso.get(_mut_k)
+                if isinstance(_arr_m, np.ndarray):
+                    ppc_iso[_mut_k] = _arr_m.copy()
+            self.ppc = ppc_iso
         elif island is None and hasattr(network, "nodes"):
             self._network_writeback = network
             existing_ppc = getattr(network, "ppc", None)
             if isinstance(existing_ppc, dict) and existing_ppc.get("format") == "dc_ppc_v1":
-                self.ppc = existing_ppc
+                ppc_iso = dict(existing_ppc)
+                for _mut_k in ("bus", "gen", "switch", "break", "dcdc"):
+                    _arr_m = ppc_iso.get(_mut_k)
+                    if isinstance(_arr_m, np.ndarray):
+                        ppc_iso[_mut_k] = _arr_m.copy()
+                self.ppc = ppc_iso
             else:
                 self.ppc = build_dc_ppc_from_network(network)
             if hasattr(network, "source") and "source" not in self.ppc:
@@ -896,18 +907,36 @@ class DCPowerFlowCalc:
                 ex_i = np.concatenate(zero_i_parts) if zero_i_parts else np.empty(0, dtype=np.int32)
                 ex_j = np.concatenate(zero_j_parts) if zero_j_parts else np.empty(0, dtype=np.int32)
                 force_zero_dc = np.abs(self.branch_r[cand_pos]) <= 1e-12
-                accepted_dc = select_safe_zero_impedance_edges(
-                    self.N,
-                    controlled_dc,
-                    ex_i,
-                    ex_j,
-                    self.branch_i[cand_pos],
-                    self.branch_j[cand_pos],
-                    force_zero_mask=np.zeros(force_zero_dc.size, dtype=bool),
-                )
-                if np.any(force_zero_dc & ~accepted_dc):
-                    raise ValueError(
-                        "检测到精确零电阻直流线路直接短接两个独立定压母线，拓扑过约束不可解"
+                accepted_dc = np.zeros(force_zero_dc.size, dtype=bool)
+                # 先独立检验精确零电阻直流边并合入显式零阻抗边集，再筛选普通小电阻边
+                if np.any(force_zero_dc):
+                    f_dc = np.flatnonzero(force_zero_dc)
+                    acc_f_dc = select_safe_zero_impedance_edges(
+                        self.N,
+                        controlled_dc,
+                        ex_i,
+                        ex_j,
+                        self.branch_i[cand_pos[f_dc]],
+                        self.branch_j[cand_pos[f_dc]],
+                        force_zero_mask=np.zeros(f_dc.size, dtype=bool),
+                    )
+                    if not np.all(acc_f_dc):
+                        raise ValueError(
+                            "检测到精确零电阻直流线路直接短接两个独立定压母线，拓扑过约束不可解"
+                        )
+                    accepted_dc[f_dc] = True
+                    ex_i = np.concatenate((ex_i, self.branch_i[cand_pos[f_dc]])).astype(np.int32, copy=False)
+                    ex_j = np.concatenate((ex_j, self.branch_j[cand_pos[f_dc]])).astype(np.int32, copy=False)
+                nf_dc = np.flatnonzero(~force_zero_dc)
+                if nf_dc.size:
+                    accepted_dc[nf_dc] = select_safe_zero_impedance_edges(
+                        self.N,
+                        controlled_dc,
+                        ex_i,
+                        ex_j,
+                        self.branch_i[cand_pos[nf_dc]],
+                        self.branch_j[cand_pos[nf_dc]],
+                        force_zero_mask=np.zeros(nf_dc.size, dtype=bool),
                     )
                 if np.any(accepted_dc):
                     as_zero_pos = cand_pos[accepted_dc]
@@ -1193,14 +1222,8 @@ class DCPowerFlowCalc:
         # 前 N 个变量是节点电压；随后是零阻抗连通分量的 phi。
         # array/summary/none 模式消去 DCDC j 端功率，j 端由损耗方程闭式回算。
         # 当存在多台 j 侧定压 DCDC 并联控同一母线时禁用消去，保证所有 result_mode 求解完全一致的 p_to 均分物理方程。
-        has_parallel_j_v_share = False
-        if self.N_dcdc > 1:
-            j_v_m0 = self.dcdc_j_ctrl_code == DC_CTRL_V
-            if int(np.count_nonzero(j_v_m0)) > 1:
-                has_parallel_j_v_share = np.unique(self.dcdc_j[j_v_m0]).size < int(np.count_nonzero(j_v_m0))
-        self.dcdc_eliminate_pj = bool(
-            self.N_dcdc and (not has_parallel_j_v_share) and self._should_eliminate_dcdc_j_power()
-        )
+        # 已补齐消元态下并联 j 侧定压 DCDC 的统一 p_to 均分方程与精确 6 项解析偏导，可无条件启用消元缩维
+        self.dcdc_eliminate_pj = bool(self.N_dcdc and self._should_eliminate_dcdc_j_power())
         dcdc_var_count = self.N_dcdc if self.dcdc_eliminate_pj else self.N_dcdc * 2
         self.total_vars = self.N + self.N_phi + dcdc_var_count
         x = np.zeros(self.total_vars, dtype=np.float64)
@@ -1487,18 +1510,15 @@ class DCPowerFlowCalc:
                     ctrl_static_rows.append(self.dcdc_eq_ctrl[j_v_rep])
                     ctrl_static_cols.append(self.dcdc_j[j_v_rep])
                     ctrl_static_data.append(np.ones(j_v_rep.size, dtype=np.float64))
-                if j_v_share.size:
+                if j_v_share.size and (not self.dcdc_eliminate_pj):
                     ref = self.dcdc_j_v_ref_idx[j_v_share]
                     rows = np.repeat(self.dcdc_eq_ctrl[j_v_share], 2)
                     cols = np.empty(2 * j_v_share.size, dtype=np.int32)
                     data = np.empty(2 * j_v_share.size, dtype=np.float64)
-                    cols[0::2] = self.dcdc_p_col[j_v_share]
-                    cols[1::2] = self.dcdc_p_col[ref]
+                    cols[0::2] = self.dcdc_q_col[j_v_share]
+                    cols[1::2] = self.dcdc_q_col[ref]
                     data[0::2] = 1.0
                     data[1::2] = -1.0
-                    if not self.dcdc_eliminate_pj:
-                        cols[0::2] = self.dcdc_q_col[j_v_share]
-                        cols[1::2] = self.dcdc_q_col[ref]
                     ctrl_static_rows.append(rows)
                     ctrl_static_cols.append(cols)
                     ctrl_static_data.append(data)
@@ -1543,11 +1563,31 @@ class DCPowerFlowCalc:
                     self.dcdc_ctrl_j_dynamic_i_mask = np.array([], dtype=bool)
                     self.dcdc_ctrl_j_dynamic_rows_jac = self.dcdc_ctrl_j_dynamic_cols_jac = np.array([], dtype=np.int32)
                     self.dcdc_ctrl_j_dynamic_data_jac = np.array([], dtype=np.float64)
+                # 消元态下 j 侧定压并联均分统一求解 p_to[k] - p_to[ref] = 0，构造 6 项精确解析偏导
+                self.dcdc_ctrl_j_share_dyn_idx = np.flatnonzero(self.dcdc_j_v_share_mask).astype(np.int32, copy=False)
+                if self.dcdc_ctrl_j_share_dyn_idx.size:
+                    s_idx = self.dcdc_ctrl_j_share_dyn_idx
+                    s_ref = self.dcdc_j_v_ref_idx[s_idx]
+                    self.dcdc_ctrl_j_share_dyn_ref = s_ref
+                    self.dcdc_ctrl_j_share_dyn_rows_jac = np.repeat(self.dcdc_eq_ctrl[s_idx], 6)
+                    self.dcdc_ctrl_j_share_dyn_cols_jac = np.empty(6 * s_idx.size, dtype=np.int32)
+                    self.dcdc_ctrl_j_share_dyn_cols_jac[0::6] = self.dcdc_p_col[s_idx]
+                    self.dcdc_ctrl_j_share_dyn_cols_jac[1::6] = self.dcdc_i[s_idx]
+                    self.dcdc_ctrl_j_share_dyn_cols_jac[2::6] = self.dcdc_j[s_idx]
+                    self.dcdc_ctrl_j_share_dyn_cols_jac[3::6] = self.dcdc_p_col[s_ref]
+                    self.dcdc_ctrl_j_share_dyn_cols_jac[4::6] = self.dcdc_i[s_ref]
+                    self.dcdc_ctrl_j_share_dyn_cols_jac[5::6] = self.dcdc_j[s_ref]
+                else:
+                    self.dcdc_ctrl_j_share_dyn_ref = np.array([], dtype=np.int32)
+                    self.dcdc_ctrl_j_share_dyn_rows_jac = self.dcdc_ctrl_j_share_dyn_cols_jac = np.array([], dtype=np.int32)
             else:
                 self.dcdc_ctrl_j_dynamic_idx = np.array([], dtype=np.int32)
                 self.dcdc_ctrl_j_dynamic_i_mask = np.array([], dtype=bool)
                 self.dcdc_ctrl_j_dynamic_rows_jac = self.dcdc_ctrl_j_dynamic_cols_jac = np.array([], dtype=np.int32)
                 self.dcdc_ctrl_j_dynamic_data_jac = np.array([], dtype=np.float64)
+                self.dcdc_ctrl_j_share_dyn_idx = np.array([], dtype=np.int32)
+                self.dcdc_ctrl_j_share_dyn_ref = np.array([], dtype=np.int32)
+                self.dcdc_ctrl_j_share_dyn_rows_jac = self.dcdc_ctrl_j_share_dyn_cols_jac = np.array([], dtype=np.int32)
             if self.dcdc_eliminate_pj:
                 self.dcdc_loss_rows_jac = np.array([], dtype=np.int32)
                 self.dcdc_loss_cols_jac = np.array([], dtype=np.int32)
@@ -1563,6 +1603,7 @@ class DCPowerFlowCalc:
             self.dcdc_ctrl_static_rows_jac = self.dcdc_ctrl_static_cols_jac = np.array([], dtype=np.int32)
             self.dcdc_ctrl_static_data_jac = np.array([], dtype=np.float64)
             self.dcdc_ctrl_j_dynamic_idx = np.array([], dtype=np.int32)
+            self.dcdc_ctrl_j_share_dyn_idx = np.array([], dtype=np.int32)
             self.dcdc_ctrl_j_dynamic_i_mask = np.array([], dtype=bool)
             self.dcdc_ctrl_j_dynamic_rows_jac = self.dcdc_ctrl_j_dynamic_cols_jac = np.array([], dtype=np.int32)
             self.dcdc_ctrl_j_dynamic_data_jac = np.array([], dtype=np.float64)
@@ -1658,6 +1699,11 @@ class DCPowerFlowCalc:
             "dcdc_ctrl_j_dynamic",
             self.dcdc_ctrl_j_dynamic_rows_jac if self.N_dcdc else [],
             self.dcdc_ctrl_j_dynamic_cols_jac if self.N_dcdc else [],
+        )
+        add_part(
+            "dcdc_ctrl_j_share_dyn",
+            self.dcdc_ctrl_j_share_dyn_rows_jac if (self.N_dcdc and hasattr(self, "dcdc_ctrl_j_share_dyn_rows_jac")) else [],
+            self.dcdc_ctrl_j_share_dyn_cols_jac if (self.N_dcdc and hasattr(self, "dcdc_ctrl_j_share_dyn_cols_jac")) else [],
         )
         add_part("dcdc_loss", self.dcdc_loss_rows_jac if self.N_dcdc else [], self.dcdc_loss_cols_jac if self.N_dcdc else [])
 
@@ -1799,6 +1845,17 @@ class DCPowerFlowCalc:
                 if np.any(self.dcdc_ctrl_j_dynamic_i_mask):
                     third = data[2::3]
                     third[self.dcdc_ctrl_j_dynamic_i_mask] -= self.dcdc_i_set[idx[self.dcdc_ctrl_j_dynamic_i_mask]]
+            part_slice = self._dc_jac_dcdc_ctrl_j_share_dyn_slice
+            if self._slice_len(part_slice):
+                s_idx = self.dcdc_ctrl_j_share_dyn_idx
+                s_ref = self.dcdc_ctrl_j_share_dyn_ref
+                data = raw[part_slice]
+                data[0::6] = terms["dcdc_dpj_dpi"][s_idx]
+                data[1::6] = terms["dcdc_dpj_dvi"][s_idx]
+                data[2::6] = terms["dcdc_dpj_dvj"][s_idx]
+                data[3::6] = -terms["dcdc_dpj_dpi"][s_ref]
+                data[4::6] = -terms["dcdc_dpj_dvi"][s_ref]
+                data[5::6] = -terms["dcdc_dpj_dvj"][s_ref]
 
             if not getattr(self, "dcdc_eliminate_pj", False):
                 vi = terms["dcdc_vi"]
@@ -2002,6 +2059,19 @@ class DCPowerFlowCalc:
                 rows_parts.append(self.dcdc_ctrl_j_dynamic_rows_jac)
                 cols_parts.append(self.dcdc_ctrl_j_dynamic_cols_jac)
                 data_parts.append(data)
+            if getattr(self, "dcdc_ctrl_j_share_dyn_idx", None) is not None and self.dcdc_ctrl_j_share_dyn_idx.size:
+                s_idx = self.dcdc_ctrl_j_share_dyn_idx
+                s_ref = self.dcdc_ctrl_j_share_dyn_ref
+                s_data = np.empty(6 * s_idx.size, dtype=np.float64)
+                s_data[0::6] = terms["dcdc_dpj_dpi"][s_idx]
+                s_data[1::6] = terms["dcdc_dpj_dvi"][s_idx]
+                s_data[2::6] = terms["dcdc_dpj_dvj"][s_idx]
+                s_data[3::6] = -terms["dcdc_dpj_dpi"][s_ref]
+                s_data[4::6] = -terms["dcdc_dpj_dvi"][s_ref]
+                s_data[5::6] = -terms["dcdc_dpj_dvj"][s_ref]
+                rows_parts.append(self.dcdc_ctrl_j_share_dyn_rows_jac)
+                cols_parts.append(self.dcdc_ctrl_j_share_dyn_cols_jac)
+                data_parts.append(s_data)
 
             if not getattr(self, "dcdc_eliminate_pj", False):
                 vi = terms["dcdc_vi"]
@@ -2092,8 +2162,8 @@ class DCPowerFlowCalc:
             if np.any(self.dcdc_j_v_share_mask):
                 share_idx = np.flatnonzero(self.dcdc_j_v_share_mask).astype(np.int32, copy=False)
                 ref = self.dcdc_j_v_ref_idx[share_idx]
-                share_values = p_from if self.dcdc_eliminate_pj else p_to
-                ctrl_values[share_idx] = share_values[share_idx] - share_values[ref]
+                # 无论是否消去 p_j，j 侧定压并联组均严格按受端功率 p_to 均分，保持两种求解模式物理完全等价
+                ctrl_values[share_idx] = p_to[share_idx] - p_to[ref]
             ctrl_values[self.dcdc_j_ctrl_i_mask] = (
                 p_to[self.dcdc_j_ctrl_i_mask]
                 - self.dcdc_i_set[self.dcdc_j_ctrl_i_mask] * vj[self.dcdc_j_ctrl_i_mask]

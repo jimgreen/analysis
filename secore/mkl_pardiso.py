@@ -496,9 +496,12 @@ def _smoke_test_pardiso(pardiso_fn) -> Tuple[bool, str]:
         return False, f"smoke_exception:{type(exc).__name__}"
 
 
+_MKL_CNR_CONFIGURED = False
+
+
 def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
     """探测并初始化 MKL PARDISO 后端（进程级缓存，线程安全回退，兼容动态偏好切换）。"""
-    global _MKL_PROBE_DONE, _MKL_PROBE_PREF, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO
+    global _MKL_PROBE_DONE, _MKL_PROBE_PREF, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO, _MKL_CNR_CONFIGURED
     pref = get_linear_solver_preference()
     if pref in ("cholmod", "scipy"):
         with _MKL_PROBE_LOCK:
@@ -549,8 +552,12 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
             _MKL_PROBE_DONE = True
             return dict(info)
 
-        # 条件数值可复现模式必须先于任何其他 MKL 调用（含版本查询）设置；重探测复用已加载库时不重复调用避免错误码
-        info["cnr"] = _configure_mkl_cnr(lib) if is_first_load else _MKL_INFO.get("cnr", "preserved")
+        # 条件数值可复现模式必须先于任何其他 MKL 调用（含版本查询）设置；进程内已初始化 MKL 后重探测不再重复调用避免错误码
+        if not _MKL_CNR_CONFIGURED:
+            info["cnr"] = _configure_mkl_cnr(lib)
+            _MKL_CNR_CONFIGURED = True
+        else:
+            info["cnr"] = _MKL_INFO.get("cnr", "preserved")
         major, minor = _query_mkl_version(lib)
         info["library_path"] = lib_path
         info["mkl_major"] = major
@@ -1598,6 +1605,8 @@ class MKLPardisoFactor:
             if not self._factorized:
                 raise RuntimeError("MKLPardisoFactor is not factorized")
             rhs_arr = np.asarray(rhs, dtype=np.float64)
+            if rhs_arr.size > 0 and not np.all(np.isfinite(rhs_arr)):
+                raise ValueError("MKLPardisoFactor.solve received non-finite rhs")
             if rhs_arr.ndim == 1:
                 if rhs_arr.shape[0] != self._n:
                     raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")
@@ -1627,6 +1636,8 @@ class MKLPardisoFactor:
             if not self._factorized:
                 raise RuntimeError("MKLPardisoFactor is not factorized")
             rhs_arr = np.asarray(rhs, dtype=np.float64)
+            if rhs_arr.size > 0 and not np.all(np.isfinite(rhs_arr)):
+                raise ValueError("MKLPardisoFactor.solve_L_unpermuted received non-finite rhs")
             if rhs_arr.ndim == 1:
                 if rhs_arr.shape[0] != self._n:
                     raise ValueError(f"Expected rhs length {self._n}, got {rhs_arr.shape[0]}")

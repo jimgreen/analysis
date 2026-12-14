@@ -172,7 +172,7 @@ def _book_rows_for_table(book: EBook, table: str) -> list[dict]:
     """合并 EBook 中同名表、带 '::suffix' 分段及带 ' lv=...' 后缀的同类分块行。"""
     merged: list[dict] = []
     for block_name, block in book.data.items():
-        base_name = str(block_name).split(" ", 1)[0].split("::", 1)[0]
+        base_name = str(block_name).strip().split(" ", 1)[0].split("::", 1)[0]
         if base_name == table:
             merged.extend(getattr(block, "data", []) or [])
     return merged
@@ -201,8 +201,13 @@ def _add_edge(
     status_val = None
     if table in _SWITCH_TABLES:
         for st_k in ("closed_status_set", "status_set", "closed_status", "status"):
-            if st_k in row and row.get(st_k) not in (None, "", "-"):
-                status_val = _as_optional_int(row.get(st_k))
+            if st_k in row:
+                raw_st = row.get(st_k)
+                if raw_st in (None, "", "-", "--"):
+                    continue
+                if isinstance(raw_st, str) and raw_st.strip().lower() in _MISSING_CELL_TOKENS:
+                    continue
+                status_val = _as_optional_int(raw_st)
                 break
     graph.edges.append(
         StationEdge(
@@ -782,6 +787,8 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
         )
         for b_rank, b_node in enumerate(side_buses):
             side_bus_rank[b_node.key] = b_rank
+    ac_top_bus_y = ac_bus_y - max(0, ac_bus_count - 1) * 34.0
+    dc_bot_bus_y = dc_bus_y + max(0, dc_bus_count - 1) * 34.0
     for key, node in graph.nodes.items():
         if _is_bus_node(node):
             rank = side_bus_rank.get(key, 0)
@@ -798,7 +805,8 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
                 offset = 65.0
             else:
                 offset = 108.0
-            y = ac_bus_y - offset
+            # 多母线（ac_bus_count >= 3）时基于最高母线抬高非母线间隔区，杜绝与上层母线重叠
+            y = ac_top_bus_y - offset
         else:
             if distance is not None:
                 offset = min(160.0, 36.0 + max(0, distance - 1) * 42.0)
@@ -808,7 +816,7 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
                 offset = 78.0
             else:
                 offset = 110.0
-            y = dc_bus_y + offset
+            y = dc_bot_bus_y + offset
         positions[key] = (node_x[key], y)
 
     # 同 (x, y) 网格落点的非母线节点施加对称水平错位，避免多设备坐标完全重合
@@ -915,10 +923,16 @@ def _layout_station_bays(graph: StationGraph) -> StationLayout:
     for pts in routes.values():
         all_xs.extend(pt[0] for pt in pts)
         all_ys.extend(pt[1] for pt in pts)
+    inj_counts_by_node: dict[str, int] = defaultdict(int)
+    for inj in getattr(graph, "injections", ()):
+        if inj.node in positions:
+            inj_counts_by_node[inj.node] += 1
     for inj in getattr(graph, "injections", ()):
         if inj.node in positions and inj.node in graph.nodes:
             ix, iy = positions[inj.node]
-            all_xs.extend((ix - 36.0, ix + 36.0))
+            # 多注入节点按实际展开宽度计算水平包围盒（每项间距 24px），防止边缘符号被画布裁切
+            half_span_x = max(36.0, ((inj_counts_by_node[inj.node] - 1) / 2.0) * 24.0 + 36.0)
+            all_xs.extend((ix - half_span_x, ix + half_span_x))
             node_side = graph.nodes[inj.node].side
             upward = (inj.kind == "generator" and node_side == "AC") or (
                 inj.kind != "generator" and node_side == "DC"
@@ -1155,7 +1169,7 @@ def render_station_svg(graph: StationGraph, layout: StationLayout, title: str = 
         styles,
         f'<rect class="background" x="0" y="0" width="{layout.width}" height="{layout.height}"/>',
         f'<text x="32" y="36" class="title">{html.escape(title)}</text>',
-        f'<text x="32" y="58" class="subtitle">正交布线：横平竖直；节点数 {len(graph.nodes)}，连接数 {len(graph.edges)}，检测交叉 {layout.crossing_count}</text>',
+        f'<text x="32" y="58" class="subtitle">正交布线：横平竖直；节点数 {len(graph.nodes)}，连接数 {len(graph.edges)}，检测交叉 {"已跳过（线段过多）" if layout.crossing_count < 0 else layout.crossing_count}</text>',
     ]
 
     def _is_layout_bus(key: str, node: StationNode) -> bool:

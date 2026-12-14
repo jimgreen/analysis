@@ -48,6 +48,8 @@ from model.meas_type import (
     DEVICE_TYPE_ACNode,
     DEVICE_TYPE_ACACConverter,
     DEVICE_TYPE_ACPowerBalance,
+    DEVICE_TYPE_ACSwitch,
+    DEVICE_TYPE_ACSwitchConstraint,
     DEVICE_TYPE_ACTransformer,
     DEVICE_TYPE_ACThreeWindingTransformer,
     DEVICE_TYPE_ACZeroBranch,
@@ -61,6 +63,8 @@ from model.meas_type import (
     DEVICE_TYPE_DCLoad,
     DEVICE_TYPE_DCNode,
     DEVICE_TYPE_DCPowerBalance,
+    DEVICE_TYPE_DCSwitch,
+    DEVICE_TYPE_DCSwitchConstraint,
     DEVICE_TYPE_DCZeroBranch,
     DEVICE_TYPE_DCZeroBranchConstraint,
     MEAS_TYPE_I_AC,
@@ -133,18 +137,22 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         DEVICE_TYPE_ACTransformer: "ac",
         DEVICE_TYPE_ACThreeWindingTransformer: "ac",
         DEVICE_TYPE_ACBreak: "ac",
+        DEVICE_TYPE_ACSwitch: "ac",
         DEVICE_TYPE_ACZeroBranch: "ac",
         DEVICE_TYPE_ACGenerator: "ac",
         DEVICE_TYPE_ACLoad: "ac",
         DEVICE_TYPE_ACPowerBalance: "ac",
         DEVICE_TYPE_ACZeroBranchConstraint: "ac",
+        DEVICE_TYPE_ACSwitchConstraint: "ac",
         DEVICE_TYPE_ACBreakConstraint: "ac",
         DEVICE_TYPE_ACACConverter: "ac",
         DEVICE_TYPE_DCNode: "dc",
         DEVICE_TYPE_DCBranch: "dc",
         DEVICE_TYPE_DCBreak: "dc",
+        DEVICE_TYPE_DCSwitch: "dc",
         DEVICE_TYPE_DCZeroBranch: "dc",
         DEVICE_TYPE_DCZeroBranchConstraint: "dc",
+        DEVICE_TYPE_DCSwitchConstraint: "dc",
         DEVICE_TYPE_DCBreakConstraint: "dc",
         DEVICE_TYPE_DCGenerator: "dc",
         DEVICE_TYPE_DCLoad: "dc",
@@ -568,9 +576,9 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         if isinstance(source, MeasurementTable):
             table = source
         else:
-            table = getattr(source, "table", None)
-            if table is None:
-                table = _measurement_table_from_measurements(list(source))
+            # 统一通过 measurement_table_from_measurements 合并 TableBackedMeasurementList 的内存修改、尾部追加及切片视图
+            from model.meas_model import measurement_table_from_measurements
+            table = measurement_table_from_measurements(source)
         from model.meas_array_model import build_meas_ppc_from_table
 
         table_copy = deepcopy(table)
@@ -806,6 +814,9 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                         self._adopt_delegate(delegate, side)
                         self._build_device_maps(install_views=False)
                         self.meas_ppc = getattr(delegate, "meas_ppc", self.meas_ppc)
+                        _del_raw_max = int(getattr(delegate, "_raw_input_max_idx", 0) or 0)
+                        if _del_raw_max > int(getattr(self, "_raw_input_max_idx", 0) or 0):
+                            self._raw_input_max_idx = _del_raw_max
                     else:
                         if not self._try_delegate_uncoupled_single_side():
                             self._finalize_electric_prepare(time.perf_counter())

@@ -1700,6 +1700,8 @@ class MultiEnergyEstimatorMixin:
                 val_t = float(getattr(plan, "dependent_setpoint", np.nan))
             if np.isfinite(val_t):
                 cpl_init_vals.append(val_t)
+        # 仅当存在低温耦合热源（如真实制冷/低温源）时才下压热网温度物理下界，避免默认 -40°C 冲毁供/回水离散最小值原理
+        cpl_t_lo_for_heat: Optional[float] = None
         if cpl_init_vals:
             max_cpl_t = float(max(cpl_init_vals))
             min_cpl_t = float(min(cpl_init_vals))
@@ -1712,6 +1714,8 @@ class MultiEnergyEstimatorMixin:
                     cpl_t_hi = max(cpl_t_hi, min(350.0, max_cpl_t * 1.25))
             if np.isfinite(min_cpl_t):
                 cpl_t_lo = min(cpl_t_lo, max(-100.0, min_cpl_t - 40.0))
+                if min_cpl_t < 40.0:
+                    cpl_t_lo_for_heat = max(-100.0, min_cpl_t - 40.0)
         self._multi_energy_coupling_temp_bounds = (cpl_t_lo, cpl_t_hi)
         # 若存在任意定功率电制热 / 定流量气制热等变温耦合热源（含单热源复用热网列），同步耦合源温上下界给热网子估计器
         if heat_est_ref is not None and var_temp_cpl_plans and np.isfinite(cpl_t_hi):
@@ -1721,8 +1725,12 @@ class MultiEnergyEstimatorMixin:
             if prev_cpl_hi is None or abs(float(prev_cpl_hi) - float(cpl_t_hi)) > 1e-9:
                 heat_est_ref._coupling_temperature_upper = float(cpl_t_hi)
                 changed_heat_bnd = True
-            if np.isfinite(cpl_t_lo) and (prev_cpl_lo is None or abs(float(prev_cpl_lo) - float(cpl_t_lo)) > 1e-9):
-                heat_est_ref._coupling_temperature_lower = float(cpl_t_lo)
+            if cpl_t_lo_for_heat is not None and np.isfinite(cpl_t_lo_for_heat):
+                if prev_cpl_lo is None or abs(float(prev_cpl_lo) - float(cpl_t_lo_for_heat)) > 1e-9:
+                    heat_est_ref._coupling_temperature_lower = float(cpl_t_lo_for_heat)
+                    changed_heat_bnd = True
+            elif prev_cpl_lo is not None:
+                heat_est_ref._coupling_temperature_lower = None
                 changed_heat_bnd = True
             if changed_heat_bnd:
                 heat_est_ref._cached_state_bounds = None
@@ -2291,9 +2299,10 @@ class MultiEnergyEstimatorMixin:
             (
                 int(b.shape[0]),
                 int(b.shape[1]),
-                int(b.nnz),
+                int(b.indptr[-1]) if b.indptr.size > 0 else 0,
                 int(b.data.size),
                 bool(getattr(b, "has_sorted_indices", False)),
+                bool(getattr(b, "has_canonical_format", False)),
                 int(b.indptr.__array_interface__["data"][0]),
                 int(b.indices.__array_interface__["data"][0]),
             )
@@ -2316,7 +2325,7 @@ class MultiEnergyEstimatorMixin:
             )
 
         total_rows = sum(int(b.shape[0]) for b in csr_blocks)
-        total_nnz = sum(int(b.nnz) for b in csr_blocks)
+        total_nnz = sum(int(b.indptr[-1]) if b.indptr.size > 0 else 0 for b in csr_blocks)
         indptr = np.empty(total_rows + 1, dtype=np.int32)
         indices = np.empty(total_nnz, dtype=np.int32)
         out_data = np.empty(total_nnz, dtype=np.float64)
@@ -2329,18 +2338,21 @@ class MultiEnergyEstimatorMixin:
         all_canonical = True
         for b in csr_blocks:
             nr, nc = int(b.shape[0]), int(b.shape[1])
-            nnz_b = int(b.nnz)
+            nnz_b = int(b.indptr[-1]) if b.indptr.size > 0 else 0
             if nr > 0:
                 indptr[row_off + 1 : row_off + nr + 1] = b.indptr[1:] + nnz_off
             if nnz_b > 0:
-                indices[nnz_off : nnz_off + nnz_b] = b.indices + col_off
-                out_data[nnz_off : nnz_off + nnz_b] = b.data
+                indices[nnz_off : nnz_off + nnz_b] = b.indices[:nnz_b] + col_off
+                out_data[nnz_off : nnz_off + nnz_b] = b.data[:nnz_b]
             data_slices.append((nnz_off, nnz_off + nnz_b))
             all_sorted = all_sorted and bool(getattr(b, "has_sorted_indices", False))
             all_canonical = all_canonical and bool(getattr(b, "has_canonical_format", False))
             row_off += nr
             col_off += nc
             nnz_off += nnz_b
+        # 冻结全局缓存 CSR 索引，防止调用方原地修改污染后续迭代
+        indptr.setflags(write=False)
+        indices.setflags(write=False)
         # 持有子块底层结构数组引用，防止临时数组 GC 后内存地址被复用导致签名碰撞
         src_refs = tuple(
             (
@@ -7306,7 +7318,7 @@ class MultiEnergyEstimatorMixin:
         verbose: bool = False,
         final_diagnostics: bool = True,
     ) -> EstimateResult:
-        """多能耦合交流子域双侧贴盒界幽灵分岔上分支相量翻转逃逸（对齐 AC / Hybrid）。"""
+        """多能耦合交流与直流子域双侧贴盒界幽灵分岔上分支翻转逃逸（对齐 AC / DC / Hybrid）。"""
         if (
             est_res is None
             or not bool(est_res.converged)
@@ -7324,41 +7336,101 @@ class MultiEnergyEstimatorMixin:
             return est_res
         deleg = self._delegate() if hasattr(self, "_delegate") else None
         ac_sub = None
-        if deleg is not None and hasattr(deleg, "_build_ac_ghost_branch_escape_state"):
-            ac_sub = deleg
-        elif getattr(self, "_ac_sub_estimator", None) is not None and hasattr(
-            self._ac_sub_estimator, "_build_ac_ghost_branch_escape_state"
-        ):
-            ac_sub = self._ac_sub_estimator
-        if ac_sub is None:
+        ac_start = el_start
+        dc_sub = None
+        dc_start = el_start
+        if deleg is not None:
+            if hasattr(deleg, "_build_ac_ghost_branch_escape_state"):
+                ac_sub = deleg
+            if hasattr(deleg, "_build_dc_ghost_branch_escape_state"):
+                dc_sub = deleg
+        else:
+            if getattr(self, "_ac_sub_estimator", None) is not None and hasattr(
+                self._ac_sub_estimator, "_build_ac_ghost_branch_escape_state"
+            ):
+                ac_sub = self._ac_sub_estimator
+            if getattr(self, "_dc_sub_estimator", None) is not None and hasattr(
+                self._dc_sub_estimator, "_build_dc_ghost_branch_escape_state"
+            ):
+                dc_sub = self._dc_sub_estimator
+                dc_sl_h = getattr(self, "dc_state_slice", None)
+                dc_rel = int(dc_sl_h.start) if dc_sl_h is not None else int(getattr(self, "dc_state_start", 0))
+                dc_start = el_start + dc_rel
+
+        ac_n = int(getattr(ac_sub, "n_state", 0)) if ac_sub is not None else 0
+        has_ac = ac_sub is not None and ac_n > 0 and (ac_start + ac_n) <= el_stop
+        dc_n = int(getattr(dc_sub, "n_state", 0)) if dc_sub is not None else 0
+        has_dc = dc_sub is not None and dc_n > 0 and (dc_start + dc_n) <= el_stop
+        if not has_ac and not has_dc:
             return est_res
-        ac_n = int(getattr(ac_sub, "n_state", 0))
-        if ac_n <= 0 or (el_start + ac_n) > el_stop:
-            return est_res
+
         res_tbl = getattr(est_res, "measurement_table", None)
-        H_sub = est_res.H[:, el_start : el_start + ac_n] if (est_res.H is not None and int(est_res.H.shape[1]) >= el_start + ac_n) else None
-        built = ac_sub._build_ac_ghost_branch_escape_state(
-            est_res.x[el_start : el_start + ac_n],
-            H_mat=H_sub,
-            result_table=res_tbl,
-            anom_mode="both",
-        )
-        if built is None:
-            return est_res
-        candidates = [built]
-        _, v_cur_gh = ac_sub._unpack_state(est_res.x[el_start : el_start + ac_n])
-        if (
-            bool(np.any(v_cur_gh[built[1]] <= built[2]))
-            and bool(np.any(v_cur_gh[built[1]] >= built[3]))
-        ):
-            built_low = ac_sub._build_ac_ghost_branch_escape_state(
-                est_res.x[el_start : el_start + ac_n],
-                H_mat=H_sub,
-                result_table=res_tbl,
-                anom_mode="low_only",
+        ac_built = None
+        ac_built_low = None
+        v_ac_cur = None
+        if has_ac:
+            H_ac = (
+                est_res.H[:, ac_start : ac_start + ac_n]
+                if (est_res.H is not None and int(est_res.H.shape[1]) >= ac_start + ac_n)
+                else None
             )
-            if built_low is not None:
-                candidates.append(built_low)
+            ac_built = ac_sub._build_ac_ghost_branch_escape_state(
+                est_res.x[ac_start : ac_start + ac_n],
+                H_mat=H_ac,
+                result_table=res_tbl,
+                anom_mode="both",
+            )
+            if ac_built is not None:
+                _, v_ac_cur = ac_sub._unpack_state(est_res.x[ac_start : ac_start + ac_n])
+                if bool(np.any(v_ac_cur[ac_built[1]] <= ac_built[2])) and bool(np.any(v_ac_cur[ac_built[1]] >= ac_built[3])):
+                    ac_built_low = ac_sub._build_ac_ghost_branch_escape_state(
+                        est_res.x[ac_start : ac_start + ac_n],
+                        H_mat=H_ac,
+                        result_table=res_tbl,
+                        anom_mode="low_only",
+                    )
+
+        dc_built = None
+        dc_built_low = None
+        v_dc_cur = None
+        if has_dc:
+            H_dc_full = est_res.H if (est_res.H is not None and int(est_res.H.shape[1]) >= dc_start + dc_n) else None
+            dc_built = dc_sub._build_dc_ghost_branch_escape_state(
+                est_res.x[dc_start : dc_start + dc_n],
+                H_mat=H_dc_full,
+                col_offset=dc_start,
+                result_table=res_tbl,
+                anom_mode="both",
+            )
+            if dc_built is not None:
+                v_dc_cur = np.asarray(dc_sub._unpack_state(est_res.x[dc_start : dc_start + dc_n])[0], dtype=np.float64)
+                if bool(np.any(v_dc_cur[dc_built[1]] <= dc_built[2])) and bool(np.any(v_dc_cur[dc_built[1]] >= dc_built[3])):
+                    dc_built_low = dc_sub._build_dc_ghost_branch_escape_state(
+                        est_res.x[dc_start : dc_start + dc_n],
+                        H_mat=H_dc_full,
+                        col_offset=dc_start,
+                        result_table=res_tbl,
+                        anom_mode="low_only",
+                    )
+
+        if ac_built is None and dc_built is None:
+            return est_res
+
+        candidates = []
+        if ac_built is not None and dc_built is not None:
+            candidates.append((ac_built, dc_built))
+            if ac_built_low is not None or dc_built_low is not None:
+                candidates.append((ac_built_low or ac_built, dc_built_low or dc_built))
+            candidates.append((ac_built, None))
+            candidates.append((None, dc_built))
+        elif ac_built is not None:
+            candidates.append((ac_built, None))
+            if ac_built_low is not None:
+                candidates.append((ac_built_low, None))
+        else:
+            candidates.append((None, dc_built))
+            if dc_built_low is not None:
+                candidates.append((None, dc_built_low))
 
         snap_fl = {
             _fk: _fe.snapshot_runtime_state()
@@ -7378,14 +7450,17 @@ class MultiEnergyEstimatorMixin:
         try:
             old_obj = float(est_res.objective)
             obj_drop_min = max(1.0e-5, 1.0e-6 * abs(old_obj))
-            for cand_i, (x_ac_flip, flipped_nodes, low_v_thr, high_v_thr) in enumerate(candidates):
+            for cand_i, (ac_c, dc_c) in enumerate(candidates):
                 if cand_i > 0:
                     for _fk, _st in snap_fl.items():
                         _fe = self.fluid_estimators.get(_fk)
                         if _fe is not None:
                             _fe.restore_runtime_state(_st)
                 x_flip = np.asarray(est_res.x, dtype=np.float64).copy()
-                x_flip[el_start : el_start + ac_n] = x_ac_flip
+                if ac_c is not None:
+                    x_flip[ac_start : ac_start + ac_n] = ac_c[0]
+                if dc_c is not None:
+                    x_flip[dc_start : dc_start + dc_n] = dc_c[0]
                 try:
                     flip_res = self._estimate_multi_energy(
                         x0=x_flip,
@@ -7406,11 +7481,48 @@ class MultiEnergyEstimatorMixin:
                     and flip_res.x is not None
                     and np.all(np.isfinite(flip_res.x))
                     and np.isfinite(float(flip_res.objective))
-                    and float(flip_res.objective) < old_obj - obj_drop_min
                 ):
-                    _, v_after = ac_sub._unpack_state(flip_res.x[el_start : el_start + ac_n])
-                    vf_sel = v_after[flipped_nodes]
-                    if float(np.min(vf_sel)) > low_v_thr + 0.20 and float(np.max(vf_sel)) < high_v_thr - 0.20:
+                    flip_obj = float(flip_res.objective)
+                    strictly_better = flip_obj < old_obj - obj_drop_min
+                    all_old_low = True
+                    all_new_iso_band = True
+                    all_new_safe = True
+                    if ac_c is not None:
+                        _, v_ac_after = ac_sub._unpack_state(flip_res.x[ac_start : ac_start + ac_n])
+                        vf_ac = v_ac_after[ac_c[1]]
+                        vo_ac = v_ac_cur[ac_c[1]]
+                        all_old_low = all_old_low and bool(np.all(vo_ac <= 0.72))
+                        all_new_iso_band = (
+                            all_new_iso_band
+                            and float(np.min(vf_ac)) >= 0.75
+                            and float(np.max(vf_ac)) <= 1.25
+                        )
+                        all_new_safe = (
+                            all_new_safe
+                            and float(np.min(vf_ac)) > max(ac_c[2] + 0.20, 0.72)
+                            and float(np.max(vf_ac)) < ac_c[3] - 0.20
+                        )
+                    if dc_c is not None:
+                        v_dc_after = np.asarray(dc_sub._unpack_state(flip_res.x[dc_start : dc_start + dc_n])[0], dtype=np.float64)
+                        vf_dc = v_dc_after[dc_c[1]]
+                        vo_dc = v_dc_cur[dc_c[1]]
+                        all_old_low = all_old_low and bool(np.all(vo_dc <= 0.72))
+                        all_new_iso_band = (
+                            all_new_iso_band
+                            and float(np.min(vf_dc)) >= 0.75
+                            and float(np.max(vf_dc)) <= 1.25
+                        )
+                        all_new_safe = (
+                            all_new_safe
+                            and float(np.min(vf_dc)) > max(dc_c[2] + 0.20, 0.72)
+                            and float(np.max(vf_dc)) < dc_c[3] - 0.20
+                        )
+                    iso_upper_equiv = (
+                        all_old_low
+                        and flip_obj <= old_obj + max(1.0e-4, 1.0e-4 * abs(old_obj))
+                        and all_new_iso_band
+                    )
+                    if (strictly_better or iso_upper_equiv) and all_new_safe:
                         if flip_res.observability is None:
                             flip_res.observability = est_res.observability
                         accepted_gh = True
@@ -8491,14 +8603,28 @@ class MultiEnergyEstimatorMixin:
                     H_eq.data[zero_w_rows[r_ids_z]] = 0.0
                     H_eq.eliminate_zeros()
             if H_eq.nnz > 0:
+                H_eq.sum_duplicates()
+                H_eq.eliminate_zeros()
+            if H_eq.nnz > 0:
                 n_r_eq, n_c_eq = int(H_eq.shape[0]), int(H_eq.shape[1])
                 r_ids_eq = np.repeat(np.arange(n_r_eq, dtype=np.intp), np.diff(H_eq.indptr))
                 for _ in range(2):
-                    r_sq = np.bincount(r_ids_eq, weights=H_eq.data * H_eq.data, minlength=n_r_eq)
-                    r_inv = np.where(r_sq > 0.0, 1.0 / np.sqrt(np.maximum(r_sq, 1.0e-300)), 0.0)
+                    # 缩放 L2 范数防 >=1e155 平方上溢为 inf 后清零失秩
+                    abs_d = np.abs(H_eq.data)
+                    r_max = np.zeros(n_r_eq, dtype=np.float64)
+                    np.maximum.at(r_max, r_ids_eq, abs_d)
+                    r_scale = np.where(r_max > 0.0, r_max, 1.0)
+                    r_u = abs_d / r_scale[r_ids_eq]
+                    r_norm = r_scale * np.sqrt(np.bincount(r_ids_eq, weights=r_u * r_u, minlength=n_r_eq))
+                    r_inv = np.where((r_max > 0.0) & np.isfinite(r_norm) & (r_norm > 0.0), 1.0 / np.maximum(r_norm, 1.0e-300), 0.0)
                     H_eq.data *= r_inv[r_ids_eq]
-                    c_sq = np.bincount(H_eq.indices, weights=H_eq.data * H_eq.data, minlength=n_c_eq)
-                    c_inv = np.where(c_sq > 0.0, 1.0 / np.sqrt(np.maximum(c_sq, 1.0e-300)), 0.0)
+                    abs_d2 = np.abs(H_eq.data)
+                    c_max = np.zeros(n_c_eq, dtype=np.float64)
+                    np.maximum.at(c_max, H_eq.indices, abs_d2)
+                    c_scale = np.where(c_max > 0.0, c_max, 1.0)
+                    c_u = abs_d2 / c_scale[H_eq.indices]
+                    c_norm = c_scale * np.sqrt(np.bincount(H_eq.indices, weights=c_u * c_u, minlength=n_c_eq))
+                    c_inv = np.where((c_max > 0.0) & np.isfinite(c_norm) & (c_norm > 0.0), 1.0 / np.maximum(c_norm, 1.0e-300), 0.0)
                     H_eq.data *= c_inv[H_eq.indices]
                 H_eval = H_eq
         rank, deficiency, singular_values, weak_states = observability_rank_details(H_eval, state_count)
@@ -12340,6 +12466,397 @@ class MultiEnergyEstimatorMixin:
                 me_rescue_rounds += 1
             _try_me_feasibility_certificate()
 
+            def _try_me_rank_reanchor(
+                target_res: EstimateResult,
+                *,
+                allow_unconverged: bool = False,
+            ) -> Tuple[bool, EstimateResult]:
+                """事务性流体子域失锚缺秩检测与安全标称伪先验重锚闭环。
+
+                在发现某流体子域终态雅可比出现真实数值缺秩时，按无源管段连通分量扩展失锚子岛，
+                用安全标称/零压降邻域先验以极弱伪量测权 (1e-4) 补锚并无截断精算收口；
+                若全子域已满秩则毫秒直返，若试算未收敛或仍缺秩则 100% 原子回滚。
+                """
+                nonlocal rows, removed, removed_global_rows
+                if (
+                    target_res is None
+                    or target_res.H is None
+                    or target_res.x is None
+                    or not np.all(np.isfinite(target_res.x))
+                    or not self.fluid_estimators
+                ):
+                    return False, target_res
+                if not allow_unconverged:
+                    obs_ok_entry = (
+                        bool(target_res.converged)
+                        or (
+                            target_res.observability is not None
+                            and not bool(target_res.observability.observable)
+                            and (
+                                bool(getattr(target_res, "_solver_converged", False))
+                                or np.isfinite(float(getattr(target_res, "objective", np.nan)))
+                            )
+                        )
+                    )
+                    if not obs_ok_entry:
+                        return False, target_res
+
+                _rk_rows_snap = rows.copy()
+                _rk_removed_len = len(removed)
+                _rk_rem_gr_len = len(removed_global_rows)
+                _rk_w_snap = self._multi_energy_weight.copy()
+                _rk_z_snap = self._multi_energy_z.copy()
+                _rk_pseudo_snap = me_is_pseudo.copy()
+                _rk_reanch_snap = set(reanchored_me_global_rows)
+                _rk_fluid_snap = _snapshot_me_fluid_states()
+                _rk_me_res_snap = getattr(self, "multi_energy_estimate_result", None)
+
+                _cpl_pf_drop = {
+                    int(g_d[0]) if isinstance(g_d, (tuple, list)) else int(g_d)
+                    for g_d in (getattr(self, "_multi_energy_coupling_prefilter_dropped", ()) or ())
+                }
+                _tbl_rk_all = self._multi_energy_measurement_table
+                _mt_rk_all = (
+                    np.asarray(_tbl_rk_all.meas_type_code, dtype=np.int16)
+                    if (_tbl_rk_all is not None and getattr(_tbl_rk_all, "meas_type_code", None) is not None)
+                    else None
+                )
+                _p_codes_rk = {
+                    int(MEAS_TYPE_CODES[k])
+                    for k in ("PRESSURE", "PRESSURE_FROM", "PRESSURE_TO")
+                    if k in MEAS_TYPE_CODES
+                }
+                rem_valid_pool = sorted(
+                    {
+                        int(gr_p)
+                        for gr_p in removed_global_rows
+                        if 0 <= int(gr_p) < ctrl_start
+                        and int(gr_p) not in _cpl_pf_drop
+                        and float(orig_me_weights[int(gr_p)]) > 0.0
+                    }
+                )
+                added_rank_anchors: List[int] = []
+                patched_flat_rows: set = set()
+                reset_state_cols: List[Any] = []
+                x_flat_anchor: Optional[np.ndarray] = None
+                z_flat_anchor: Optional[np.ndarray] = None
+                H_full_flat_anchor = None
+                H_full_cur_anchor = None
+                _g_sc_rk = getattr(target_res, "_state_base_scales", None)
+                for _fk_rk, _fest_rk in self.fluid_estimators.items():
+                    _fsl_rk = self.fluid_state_slices.get(_fk_rk)
+                    _msl_rk = self.fluid_measurement_slices.get(_fk_rk)
+                    if _fsl_rk is None or _msl_rk is None:
+                        continue
+                    _st_len_rk = int(_fsl_rk.stop - _fsl_rk.start)
+                    if _st_len_rk <= 0:
+                        continue
+                    _loc_sc_rk = (
+                        np.asarray(_g_sc_rk, dtype=np.float64)[_fsl_rk]
+                        if (_g_sc_rk is not None and int(np.asarray(_g_sc_rk).size) >= int(_fsl_rk.stop))
+                        else None
+                    )
+                    _n_pot_rk = int(getattr(_fest_rk, "n_potential", 0))
+                    _net_rk = _fest_rk.network
+                    for _rk_pass in range(6):
+                        if not added_rank_anchors:
+                            _H_cur_rk = target_res.H
+                        else:
+                            if H_full_cur_anchor is None:
+                                H_full_cur_anchor = self._multi_energy_jacobian_sparse(target_res.x).tocsr()
+                            if patched_flat_rows and H_full_flat_anchor is not None:
+                                _patch_mask_rk = np.isin(rows, np.fromiter(patched_flat_rows, dtype=np.int64))
+                                if np.any(_patch_mask_rk):
+                                    _keep_diag_rk = diags((~_patch_mask_rk).astype(np.float64), format="csr")
+                                    _patch_diag_rk = diags(_patch_mask_rk.astype(np.float64), format="csr")
+                                    _H_cur_rk = (_keep_diag_rk @ H_full_cur_anchor[rows] + _patch_diag_rk @ H_full_flat_anchor[rows]).tocsr()
+                                else:
+                                    _H_cur_rk = H_full_cur_anchor[rows]
+                            else:
+                                _H_cur_rk = H_full_cur_anchor[rows]
+                        _H_sub_rk = _H_cur_rk[:, _fsl_rk].tocsr()
+                        _ne_rk = np.flatnonzero(np.diff(_H_sub_rk.indptr) > 0)
+                        _w_sub_rk = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)[_ne_rk] if _ne_rk.size else np.empty(0, dtype=np.float64)
+                        _obs_rk = self._local_observability_result(
+                            _H_sub_rk[_ne_rk] if _ne_rk.size else _H_sub_rk,
+                            _st_len_rk,
+                            int(_ne_rk.size),
+                            weights=_w_sub_rk,
+                            col_scales=_loc_sc_rk,
+                        )
+                        if _obs_rk.observable:
+                            break
+                        if H_full_flat_anchor is None:
+                            x_flat_anchor = self._multi_energy_initial_state(flat=True)
+                            z_flat_anchor = self._evaluate_multi_energy(x_flat_anchor)
+                            H_full_flat_anchor = self._multi_energy_jacobian_sparse(x_flat_anchor).tocsr()
+                        _weak_vec = np.zeros(_st_len_rk, dtype=np.float64)
+                        _weak_pot_seeds: List[int] = []
+                        _col_abs_sum_rk = np.asarray(np.abs(_H_sub_rk).sum(axis=0), dtype=np.float64).ravel()
+                        if _col_abs_sum_rk.size == _st_len_rk:
+                            _true_zcols_rk = np.flatnonzero((~np.isfinite(_col_abs_sum_rk)) | (_col_abs_sum_rk <= 1.0e-12))
+                            for _zc_i in _true_zcols_rk.tolist():
+                                _weak_vec[int(_zc_i)] = 1.0
+                                if int(_zc_i) < _n_pot_rk:
+                                    _weak_pot_seeds.append(int(_zc_i))
+                        _n_def_rk = max(1, int(getattr(_obs_rk, "deficiency", 0) or (_st_len_rk - int(_obs_rk.rank))))
+                        for _w_idx_rk, _w_item in enumerate(getattr(_obs_rk, "weak_states", ()) or ()):
+                            if isinstance(_w_item, (list, tuple)) and len(_w_item) >= 2:
+                                _wc_i = int(_w_item[0])
+                                _raw_sc = abs(float(_w_item[1]))
+                                if _w_idx_rk >= _n_def_rk and _raw_sc < 0.5 and _raw_sc > 1.0e-12:
+                                    continue
+                                _wv_i = 1.0 if _raw_sc <= 1.0e-12 else _raw_sc
+                            else:
+                                if _w_idx_rk >= _n_def_rk:
+                                    continue
+                                _wc_i = int(_w_item)
+                                _wv_i = 1.0
+                            if 0 <= _wc_i < _st_len_rk:
+                                _weak_vec[_wc_i] = max(_weak_vec[_wc_i], _wv_i)
+                                if _wc_i < _n_pot_rk:
+                                    _weak_pot_seeds.append(_wc_i)
+                        _comp_nodes: List[int] = []
+                        if _weak_pot_seeds and _n_pot_rk > 0:
+                            _adj_rk: List[List[int]] = [[] for _ in range(_n_pot_rk)]
+                            _pe_rk = np.asarray(getattr(_net_rk, "passive_edge_pos", ()), dtype=np.int64)
+                            _ei_rk = np.asarray(_net_rk.edge_i, dtype=np.int64)
+                            _ej_rk = np.asarray(_net_rk.edge_j, dtype=np.int64)
+                            for _pe_i in _pe_rk.tolist():
+                                _u_r, _v_r = int(_ei_rk[_pe_i]), int(_ej_rk[_pe_i])
+                                if 0 <= _u_r < _n_pot_rk and 0 <= _v_r < _n_pot_rk:
+                                    _adj_rk[_u_r].append(_v_r)
+                                    _adj_rk[_v_r].append(_u_r)
+                            _vis_rk = set(_weak_pot_seeds)
+                            _q_rk = list(_weak_pot_seeds)
+                            while _q_rk:
+                                _u_r = _q_rk.pop()
+                                for _v_r in _adj_rk[_u_r]:
+                                    if _v_r not in _vis_rk:
+                                        _vis_rk.add(_v_r)
+                                        _q_rk.append(_v_r)
+                            _comp_nodes = sorted(_vis_rk)
+                            _direct_weak_mask_rk = _weak_vec > 0.0
+                            if np.any(_direct_weak_mask_rk):
+                                _weak_vec[_direct_weak_mask_rk] *= 100.0
+                            for _cn_i in _comp_nodes:
+                                if _weak_vec[_cn_i] <= 0.0:
+                                    _weak_vec[_cn_i] = 0.05
+                        if not np.any(_weak_vec > 0.0):
+                            break
+                        _cands_rk_set = {
+                            gr_c for gr_c in rem_valid_pool
+                            if int(_msl_rk.start) <= gr_c < int(_msl_rk.stop)
+                            and gr_c not in added_rank_anchors
+                        }
+                        _has_collapsed_pot = any(
+                            float(target_res.x[int(_fsl_rk.start) + _cn_i])
+                            <= 1.0e-9 * max(float(abs(x_flat_anchor[int(_fsl_rk.start) + _cn_i])), 1.0)
+                            for _cn_i in _comp_nodes
+                        )
+                        if _has_collapsed_pot and _mt_rk_all is not None:
+                            _cur_nnz_sub = np.diff(_H_sub_rk.indptr)
+                            _zero_loc_sub = np.flatnonzero(_cur_nnz_sub == 0)
+                            for _zl_i in _zero_loc_sub.tolist():
+                                _gr_z = int(rows[_zl_i])
+                                if (
+                                    int(_msl_rk.start) <= _gr_z < int(_msl_rk.stop)
+                                    and _gr_z not in added_rank_anchors
+                                    and not bool(me_is_pseudo[_gr_z])
+                                    and int(_mt_rk_all[_gr_z]) in _p_codes_rk
+                                ):
+                                    _cands_rk_set.add(_gr_z)
+                        _cands_rk = sorted(_cands_rk_set)
+                        if not _cands_rk:
+                            break
+                        _H_cand_sub = H_full_flat_anchor[_cands_rk, _fsl_rk].tocsr()
+                        _scores_rk = np.asarray(np.abs(_H_cand_sub) @ _weak_vec, dtype=np.float64).ravel()
+                        _nnz_cands = np.diff(_H_cand_sub.indptr)
+                        _best_i = -1
+                        _best_sc = 0.0
+                        for _ci_rk in range(len(_cands_rk)):
+                            _sc_v = float(_scores_rk[_ci_rk])
+                            if _sc_v <= 1.0e-12:
+                                continue
+                            _bonus = 10.0 if int(_nnz_cands[_ci_rk]) == 1 else 1.0
+                            if _sc_v * _bonus > _best_sc:
+                                _best_sc = _sc_v * _bonus
+                                _best_i = _ci_rk
+                        if _best_i < 0:
+                            break
+                        _gr_pick = int(_cands_rk[_best_i])
+                        _was_active_zero = bool(_gr_pick in set(rows.tolist()))
+                        if _was_active_zero:
+                            try:
+                                _meas_rk_obj = measurement_from_table_row(_tbl_rk_all, _gr_pick)
+                                removed.append(
+                                    BadDataItem(
+                                        measurement=_meas_rk_obj,
+                                        residual=0.0,
+                                        normalized_residual=float(max(threshold * 2.0, 10.0)),
+                                        estimated_value=float(z_flat_anchor[_gr_pick]) if z_flat_anchor is not None else 0.0,
+                                        measured_value=float(self._multi_energy_z[_gr_pick]),
+                                        row_pos=-1,
+                                    )
+                                )
+                                removed_global_rows.append(-1)
+                            except Exception:
+                                pass
+                        _z_prior = float(z_flat_anchor[_gr_pick]) if (z_flat_anchor is not None and np.isfinite(z_flat_anchor[_gr_pick])) else 0.0
+                        _picked_cols_rk = H_full_flat_anchor.indices[
+                            H_full_flat_anchor.indptr[_gr_pick] : H_full_flat_anchor.indptr[_gr_pick + 1]
+                        ]
+                        _picked_loc_pots = [
+                            int(c_p) - int(_fsl_rk.start)
+                            for c_p in _picked_cols_rk.tolist()
+                            if int(_fsl_rk.start) <= int(c_p) < int(_fsl_rk.start) + _n_pot_rk
+                        ]
+                        _reset_override_val: Dict[int, float] = {}
+                        if len(_picked_loc_pots) == 1 and _mt_rk_all is not None and int(_mt_rk_all[_gr_pick]) in _p_codes_rk:
+                            _lp_pot = _picked_loc_pots[0]
+                            _g_pot_col = int(_fsl_rk.start) + _lp_pot
+                            _pe_nb = np.asarray(getattr(_net_rk, "passive_edge_pos", ()), dtype=np.int64)
+                            _ei_nb = np.asarray(_net_rk.edge_i, dtype=np.int64)
+                            _ej_nb = np.asarray(_net_rk.edge_j, dtype=np.int64)
+                            _nb_pots = []
+                            for _pei in _pe_nb.tolist():
+                                _ui, _vj = int(_ei_nb[_pei]), int(_ej_nb[_pei])
+                                if _ui == _lp_pot and 0 <= _vj < _n_pot_rk:
+                                    _nb_pots.append(_vj)
+                                elif _vj == _lp_pot and 0 <= _ui < _n_pot_rk:
+                                    _nb_pots.append(_ui)
+                            _healthy_nb_vals = [
+                                float(target_res.x[int(_fsl_rk.start) + _nbi])
+                                for _nbi in _nb_pots
+                                if float(_weak_vec[_nbi]) < 1.0
+                                and np.isfinite(target_res.x[int(_fsl_rk.start) + _nbi])
+                                and float(target_res.x[int(_fsl_rk.start) + _nbi]) > 1.0e-6
+                            ]
+                            if _healthy_nb_vals:
+                                _pot_nb_med = float(np.median(_healthy_nb_vals))
+                                _reset_override_val[_g_pot_col] = _pot_nb_med
+                                _x_tmp_p = target_res.x.copy()
+                                _x_tmp_p[_g_pot_col] = _pot_nb_med
+                                try:
+                                    _z_tmp_p = self._evaluate_multi_energy(_x_tmp_p)
+                                    if _z_tmp_p is not None and _gr_pick < _z_tmp_p.size and np.isfinite(_z_tmp_p[_gr_pick]):
+                                        _z_prior = float(_z_tmp_p[_gr_pick])
+                                except Exception:
+                                    pass
+                        self._multi_energy_z[_gr_pick] = _z_prior
+                        self._multi_energy_weight[_gr_pick] = 1.0e-4
+                        me_is_pseudo[_gr_pick] = True
+                        reanchored_me_global_rows.add(_gr_pick)
+                        added_rank_anchors.append(_gr_pick)
+                        if not _was_active_zero:
+                            rows = np.unique(np.concatenate([rows, np.asarray([_gr_pick], dtype=np.int64)]))
+                        for _cn_i in _comp_nodes:
+                            _g_col_cn = int(_fsl_rk.start) + _cn_i
+                            if float(target_res.x[_g_col_cn]) <= 1.0e-9 * max(float(abs(x_flat_anchor[_g_col_cn])), 1.0):
+                                reset_state_cols.append((_g_col_cn, float(x_flat_anchor[_g_col_cn])))
+                        for _g_col_ov, _v_ov in _reset_override_val.items():
+                            reset_state_cols.append((_g_col_ov, _v_ov))
+                        if H_full_cur_anchor is None:
+                            H_full_cur_anchor = self._multi_energy_jacobian_sparse(target_res.x).tocsr()
+                        patched_flat_rows.add(_gr_pick)
+                if not added_rank_anchors:
+                    return False, target_res
+                _rk_fac_snap = (
+                    getattr(self, "_last_factor_snapshot", None),
+                    getattr(self, "_last_estimate_cholmod_factor", None),
+                    getattr(self, "_last_estimate_linear_factor", None),
+                    getattr(self, "_last_estimate_aat_runtime", None),
+                    getattr(self, "multi_energy_observability_result", None),
+                    getattr(self, "_multi_energy_observability_cache", None),
+                )
+                _x0_rk = target_res.x.copy()
+                if reset_state_cols and x_flat_anchor is not None:
+                    _reset_col_set = set()
+                    for _rc_item in reset_state_cols:
+                        if isinstance(_rc_item, tuple):
+                            _rc_i, _rc_v = int(_rc_item[0]), float(_rc_item[1])
+                        else:
+                            _rc_i, _rc_v = int(_rc_item), float(x_flat_anchor[int(_rc_item)])
+                        _x0_rk[_rc_i] = _rc_v
+                        _reset_col_set.add(_rc_i)
+                    for _fn_r, _fe_r in self.fluid_estimators.items():
+                        _fsl_r = self.fluid_state_slices.get(_fn_r)
+                        if (
+                            _fsl_r is not None
+                            and _fe_r._mixed_active()
+                            and hasattr(_fe_r, "_retract_all_pipe_flows_exact")
+                            and any(_fsl_r.start <= _rc_i < _fsl_r.stop for _rc_i in _reset_col_set)
+                        ):
+                            _flo_r, _fhi_r = _fe_r.state_bounds()
+                            _x0_rk[_fsl_r] = _fe_r._retract_all_pipe_flows_exact(
+                                _x0_rk[_fsl_r], state_lo=_flo_r, state_hi=_fhi_r
+                            )
+                _rk_adopted = False
+                _rk_out_res = target_res
+                try:
+                    for _seed_idx_rk, _x_seed_rk in enumerate((_x0_rk, x_flat_anchor)):
+                        if _x_seed_rk is None:
+                            continue
+                        _proj_rk = None
+                        if _seed_idx_rk > 0:
+                            _restore_me_fluid_states(_rk_fluid_snap)
+                        _res_rk = self._estimate_multi_energy(
+                            x0=_x_seed_rk,
+                            measurement_rows=rows,
+                            verbose=verbose,
+                            final_diagnostics=True,
+                            observability=None,
+                            _hint_lm_damping=0.0,
+                            _max_iter_cap=None,
+                            _skip_terminal_alm=True,
+                            _allow_bdr_inexact_stop=False,
+                        )
+                        if _res_rk is not None and np.isfinite(_res_rk.objective) and _res_rk.x is not None and np.all(np.isfinite(_res_rk.x)):
+                            _proj_rk = self._apply_multi_energy_terminal_projection(
+                                _res_rk,
+                                rows,
+                                allow_robust_kkt_cert=True,
+                            )
+                        if (
+                            _proj_rk is not None
+                            and bool(getattr(_proj_rk, "converged", False))
+                            and (_proj_rk.observability is None or bool(_proj_rk.observability.observable))
+                        ):
+                            _rk_out_res = _proj_rk
+                            _rk_adopted = True
+                            break
+                finally:
+                    if not _rk_adopted:
+                        rows = _rk_rows_snap
+                        del removed[_rk_removed_len:]
+                        del removed_global_rows[_rk_rem_gr_len:]
+                        self._multi_energy_weight[:] = _rk_w_snap
+                        self._multi_energy_z[:] = _rk_z_snap
+                        me_is_pseudo[:] = _rk_pseudo_snap
+                        reanchored_me_global_rows.clear()
+                        reanchored_me_global_rows.update(_rk_reanch_snap)
+                        _restore_me_fluid_states(_rk_fluid_snap)
+                        _rk_sh_h = getattr(self, "_bdr_shared_aat_holder", None)
+                        if _rk_sh_h is not None:
+                            _rk_sh_s = _rk_sh_h.get("solver") if isinstance(_rk_sh_h, dict) else None
+                            if _rk_sh_s is not None and hasattr(_rk_sh_s, "invalidate_cached_factor"):
+                                _rk_sh_s.invalidate_cached_factor()
+                            self._last_factor_snapshot = None
+                            self._last_estimate_cholmod_factor = None
+                            self._last_estimate_linear_factor = None
+                            self._last_estimate_aat_runtime = None
+                        else:
+                            (
+                                self._last_factor_snapshot,
+                                self._last_estimate_cholmod_factor,
+                                self._last_estimate_linear_factor,
+                                self._last_estimate_aat_runtime,
+                            ) = _rk_fac_snap[:4]
+                        self.multi_energy_observability_result = _rk_fac_snap[4]
+                        self._multi_energy_observability_cache = _rk_fac_snap[5]
+                        self.multi_energy_estimate_result = _rk_me_res_snap
+                return _rk_adopted, _rk_out_res
+
             # 终轮精确求解严格服从用户指定的单轮迭代次数上限 self.max_iter（默认 200 次），不设人为硬截断；
             # 移除微型多能网 state_count >= 16 硬门槛，保证 4~15 维微型多能网同样享有完整的割线凸化与 Huber IRLS 稳健恢复链。
             if getattr(result, "_iter_capped", False) or (not result.converged):
@@ -12386,6 +12903,12 @@ class MultiEnergyEstimatorMixin:
                         return seed_in
                     return _res_sec
 
+                # 优先检测是否因 BDR 剔除临界量测引发局部流体子域数值缺秩：若确已缺秩，
+                # 立即先补弱锚点恢复满秩收敛，免除在奇异欠秩系统上徒劳空跑平启动/Huber/割线 4 轮满迭代。
+                if not alm_me_res.converged:
+                    _rk_early_ok, _rk_early_res = _try_me_rank_reanchor(alm_me_res, allow_unconverged=True)
+                    if _rk_early_ok:
+                        alm_me_res = _rk_early_res
                 # 若温启动终解本身存在越界/奇点坑污染，跳过脏温启动上的 3 级割线空转，先试平启动再做单次割线凸化
                 _, _warm_dirty_fin = (
                     _sanitize_me_warm_start(alm_me_res.x, strict_voltage=True)
@@ -12665,7 +13188,11 @@ class MultiEnergyEstimatorMixin:
                 self._multi_energy_weight[ra_glob_rows] = orig_me_weights[ra_glob_rows]
                 self._multi_energy_z[ra_glob_rows] = orig_me_z[ra_glob_rows]
                 _tr_ra = self._estimate_multi_energy(
-                    x0=result.x.copy(),
+                    x0=(
+                        np.asarray(_me_ra_ctx["x0_override"], dtype=np.float64).copy()
+                        if _me_ra_ctx.get("x0_override") is not None
+                        else result.x.copy()
+                    ),
                     measurement_rows=trial_ra_rows,
                     verbose=verbose,
                     final_diagnostics=True,
@@ -12746,13 +13273,19 @@ class MultiEnergyEstimatorMixin:
                     rows,
                     allow_robust_kkt_cert=True,
                 )
-            if (
-                result.converged
-                and removed
-                and len(removed_global_rows) == len(removed)
-                and result.x is not None
-                and np.all(np.isfinite(result.x))
-            ):
+            def _run_me_post_bdr_reinclusion(*, exclude_reanchored: bool = False) -> bool:
+                """对当前已收敛多能解执行最多 2 轮事务性终解后验一致性重纳入。"""
+                nonlocal result, removed, removed_global_rows, rows
+                if not (
+                    result.converged
+                    and removed
+                    and len(removed_global_rows) == len(removed)
+                    and result.x is not None
+                    and np.all(np.isfinite(result.x))
+                ):
+                    return False
+                excl_set = set(reanchored_me_global_rows) if (exclude_reanchored and reanchored_me_global_rows) else None
+                any_accepted = False
                 for _ra_pass_me in range(2):
                     if not (
                         result.converged
@@ -12776,19 +13309,25 @@ class MultiEnergyEstimatorMixin:
                             if tr_r.residual is not None
                             else None
                         ),
-                        excluded_rows=None,
+                        excluded_rows=excl_set,
                         snapshot_fn=_snap_me_ra,
                         rollback_fn=_rollback_me_ra,
                         row_thresholds=_ra_me_row_thr,
                     )
                     if not ra_me_ok:
                         break
+                    any_accepted = True
                     ra_drop = set(ra_pos_list)
                     reanchored_me_global_rows.difference_update(ra_glob_acc)
                     removed = [it for idx_r, it in enumerate(removed) if idx_r not in ra_drop]
                     removed_global_rows = [gr_v for idx_r, gr_v in enumerate(removed_global_rows) if idx_r not in ra_drop]
                     rows = _me_ra_ctx["trial_rows"]
                     result = ra_me_res
+                return any_accepted
+
+            me_reinc_attempted = bool(result.converged and removed)
+            _run_me_post_bdr_reinclusion(exclude_reanchored=bool(reanchored_me_global_rows))
+            _pp_th_adopted = False
             # 终端水力守恒流形投影后热力/蒸汽守恒残余粗差闭环：
             # 当水力流形投影闭合零流/微流后，原先被弱流掩蔽的高杠杆温度/比焓粗差会瞬间暴露出显著
             # TS_BALANCE/TR_BALANCE/H_BALANCE 违约；若解耦热力 IRLS 检出此类确定性粗差且移除后保持满秩并显著降目标，
@@ -12962,397 +13501,350 @@ class MultiEnergyEstimatorMixin:
                         removed_global_rows.append(_cand_g_pp)
                         rows = _trial_rows_pp
                         result = _res_pp
+                        _pp_th_adopted = True
                     else:
                         _rollback_pp_th_trial()
                         break
-            # BDR 删后保秩弱先验补锚闭环（Post-BDR Lost-Anchor Sub-Island Closure）：
-            # 置于终端守恒流形投影之后，确保投影闭合零流量/边界后新暴露的失锚孤岛也能被精确捕获；
-            # 若多轮 BDR 剔除临界对/受控隔离岛上的坏压力量测，或零压坏数据导致压势塌陷至 1e-12 致使雅可比行退化为空，
-            # 造成某流体子域出现真实结构缺秩，按无源管段连通分量扩展失锚子岛，在安全平启动点雅可比上精准匹配失锚槽位，
-            # 以物理安全标称先验值（严禁使用原坏数据值）+ 极弱伪量测权 (1e-4) 保秩重锚并无截断温启精算收口。
+            # 多能热网终态热力学第二定律严重倒挂（T_s < T_r - 5°C）事务性消缺闭环：
+            # 对齐单流体路径，针对无换热器/无储热的常规供热子域清剿叶端/微流高权供回水温度粗差
             if (
-                (
-                    result.converged
-                    or (
-                        result.observability is not None
-                        and not bool(result.observability.observable)
-                        and (
-                            bool(getattr(result, "_solver_converged", False))
-                            or np.isfinite(float(getattr(result, "objective", np.nan)))
+                result.converged
+                and result.x is not None
+                and np.all(np.isfinite(result.x))
+                and result.residual is not None
+                and int(result.residual.size) == int(rows.size)
+                and len(removed) < int(ext_remove_limit)
+                and self.fluid_estimators
+            ):
+                _tried_inv_me: set = set()
+                for _inv_me_pass in range(8):
+                    if len(removed) >= int(ext_remove_limit):
+                        break
+                    _rows_pos_inv = {int(gr_i): int(lp_i) for lp_i, gr_i in enumerate(rows.tolist())}
+                    _me_inv_cands = []
+                    for _fk_inv, _fest_inv in self.fluid_estimators.items():
+                        if not bool(getattr(_fest_inv.network, "thermal", False)):
+                            continue
+                        _fsl_inv = self.fluid_state_slices.get(_fk_inv)
+                        _fms_inv = self.fluid_measurement_slices.get(_fk_inv)
+                        if _fsl_inv is None or _fms_inv is None or int(_fsl_inv.stop) > int(result.x.size):
+                            continue
+                        _fs_inv, _fe_inv = int(_fms_inv.start), int(_fms_inv.stop)
+                        _fc_inv = _fe_inv - _fs_inv
+                        if _fc_inv <= 0:
+                            continue
+                        _act_loc_inv = np.asarray(
+                            [(_fs_inv + _li) in _rows_pos_inv for _li in range(_fc_inv)],
+                            dtype=bool,
                         )
+                        _w_loc_inv = np.asarray(self._multi_energy_weight[_fs_inv:_fe_inv], dtype=np.float64)
+                        _z_loc_inv = np.asarray(self._multi_energy_z[_fs_inv:_fe_inv], dtype=np.float64)
+                        _ps_loc_inv = np.asarray(me_is_pseudo[_fs_inv:_fe_inv], dtype=bool)
+                        _sub_cands = _fest_inv._find_terminal_ts_tr_inversion_bad_rows(
+                            np.asarray(result.x[_fsl_inv], dtype=np.float64),
+                            active_mask=_act_loc_inv,
+                            weight_vec=_w_loc_inv,
+                            is_pseudo_mask=_ps_loc_inv,
+                            z_vec=_z_loc_inv,
+                            min_inversion_c=5.0,
+                        )
+                        for _r_loc_i, _dep_i, _t_anc_i, _scol_loc_i, _nd_i, _is_sup_i in _sub_cands:
+                            _gr_i = _fs_inv + int(_r_loc_i)
+                            if _gr_i in _tried_inv_me or _gr_i in reanchored_me_global_rows:
+                                continue
+                            _lp_i = _rows_pos_inv.get(_gr_i, -1)
+                            if _lp_i < 0:
+                                continue
+                            _me_inv_cands.append(
+                                (
+                                    float(_dep_i),
+                                    int(_gr_i),
+                                    int(_lp_i),
+                                    float(_t_anc_i),
+                                    int(_fsl_inv.start) + int(_scol_loc_i),
+                                    _fk_inv,
+                                    int(_nd_i),
+                                )
+                            )
+                    if not _me_inv_cands:
+                        break
+                    _me_inv_cands.sort(key=lambda item: item[0], reverse=True)
+                    _old_dep_m, _gr_inv_m, _lp_inv_m, _t_anc_m, _g_scol_m, _fk_inv_m, _nd_inv_m = _me_inv_cands[0]
+                    _tried_inv_me.add(_gr_inv_m)
+                    _h_inv_m_csr = (
+                        (result.H if getattr(result.H, "format", None) == "csr" else result.H.tocsr())
+                        if (result.H is not None and is_sparse_matrix(result.H) and int(result.H.shape[0]) == int(rows.size))
+                        else None
                     )
-                )
-                and result.H is not None
+                    _can_del_inv_m = True
+                    if _h_inv_m_csr is not None:
+                        _act_m_inv = np.ones(rows.size, dtype=bool)
+                        _w_m_inv = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                        _cd_m_inv = compute_active_column_degrees(_h_inv_m_csr, _act_m_inv, _w_m_inv)
+                        _ok_cm, _ = filter_batch_preserving_column_coverage(_h_inv_m_csr, [_lp_inv_m], _cd_m_inv)
+                        if not _ok_cm:
+                            _can_del_inv_m = False
+                        else:
+                            _ok_rm, _ = filter_batch_preserving_structural_rank(
+                                _h_inv_m_csr,
+                                _act_m_inv,
+                                _w_m_inv,
+                                [_lp_inv_m],
+                                baseline_col_deg=_cd_m_inv,
+                            )
+                            if not _ok_rm:
+                                _can_del_inv_m = False
+                    _w_inv_m_save = float(self._multi_energy_weight[_gr_inv_m])
+                    _z_inv_m_save = float(self._multi_energy_z[_gr_inv_m])
+                    _ps_inv_m_save = bool(me_is_pseudo[_gr_inv_m])
+                    _snap_fl_inv_m = _snapshot_me_fluid_states()
+                    _snap_res_inv_m = (
+                        self.multi_energy_estimate_result,
+                        self._last_factor_snapshot,
+                        self._last_estimate_cholmod_factor,
+                        self._last_estimate_linear_factor,
+                        self._last_estimate_aat_runtime,
+                    )
+
+                    def _rollback_inv_m_trial() -> None:
+                        self._multi_energy_weight[_gr_inv_m] = _w_inv_m_save
+                        self._multi_energy_z[_gr_inv_m] = _z_inv_m_save
+                        me_is_pseudo[_gr_inv_m] = _ps_inv_m_save
+                        _restore_me_fluid_states(_snap_fl_inv_m)
+                        (
+                            self.multi_energy_estimate_result,
+                            self._last_factor_snapshot,
+                            self._last_estimate_cholmod_factor,
+                            self._last_estimate_linear_factor,
+                            self._last_estimate_aat_runtime,
+                        ) = _snap_res_inv_m
+                        _sh_im = getattr(self, "_bdr_shared_aat_holder", None)
+                        if isinstance(_sh_im, dict) and _sh_im.get("solver") is not None:
+                            _sh_im["solver"].invalidate_cached_factor()
+                        me_inc_state["ctx"] = None
+
+                    _obj_inv_m_cur = float(result.objective) if np.isfinite(result.objective) else np.inf
+                    _rm_inv_mc = 0.5 * _w_inv_m_save * (float(result.residual[_lp_inv_m]) ** 2)
+                    _kept_inv_m = max(0.0, _obj_inv_m_cur - _rm_inv_mc) if (np.isfinite(_obj_inv_m_cur) and np.isfinite(_rm_inv_mc)) else _obj_inv_m_cur
+                    _x_seed_inv_m = np.asarray(result.x, dtype=np.float64).copy()
+                    if 0 <= _g_scol_m < int(_x_seed_inv_m.size):
+                        _x_seed_inv_m[_g_scol_m] = float(_t_anc_m)
+                    if _can_del_inv_m:
+                        _trial_rows_inv_m = np.delete(rows, _lp_inv_m)
+                    else:
+                        _trial_rows_inv_m = rows
+                        self._multi_energy_weight[_gr_inv_m] = min(_w_inv_m_save, 1.0e-4)
+                        self._multi_energy_z[_gr_inv_m] = float(_t_anc_m)
+                        me_is_pseudo[_gr_inv_m] = True
+                    try:
+                        _res_inv_m = self._estimate_multi_energy(
+                            x0=_x_seed_inv_m,
+                            measurement_rows=_trial_rows_inv_m,
+                            verbose=verbose,
+                            final_diagnostics=True,
+                            observability=None,
+                            _hint_lm_damping=0.0,
+                            _max_iter_cap=int(self.max_iter),
+                            _skip_terminal_alm=True,
+                            _allow_bdr_inexact_stop=False,
+                        )
+                        if _res_inv_m is not None and np.isfinite(_res_inv_m.objective) and _res_inv_m.x is not None and np.all(np.isfinite(_res_inv_m.x)):
+                            _res_inv_m = self._apply_multi_energy_terminal_projection(
+                                _res_inv_m,
+                                _trial_rows_inv_m,
+                                allow_robust_kkt_cert=True,
+                            )
+                    except BaseException:
+                        _rollback_inv_m_trial()
+                        raise
+                    _inv_m_accept = False
+                    if (
+                        _res_inv_m is not None
+                        and bool(_res_inv_m.converged)
+                        and _res_inv_m.x is not None
+                        and np.all(np.isfinite(_res_inv_m.x))
+                        and np.isfinite(_res_inv_m.objective)
+                        and float(_res_inv_m.objective) <= _kept_inv_m * 1.01 + 1.0e-4
+                    ):
+                        _fest_chk = self.fluid_estimators[_fk_inv_m]
+                        _fsl_chk = self.fluid_state_slices[_fk_inv_m]
+                        _x_f_after = _res_inv_m.x[_fsl_chk]
+                        _t_f_after = _x_f_after[_fest_chk.base_temperature : _fest_chk.base_enthalpy]
+                        _new_dep_m = float(
+                            _t_f_after[_fest_chk.network.return_temperature_state_by_node[_nd_inv_m]]
+                            - _t_f_after[_fest_chk.network.supply_temperature_state_by_node[_nd_inv_m]]
+                        )
+                        if _new_dep_m <= max(2.0, 0.25 * _old_dep_m):
+                            _inv_m_accept = True
+                    if _inv_m_accept:
+                        _m_inv_m = measurement_from_table_row(self._multi_energy_measurement_table, _gr_inv_m)
+                        _ze_inv_m = (
+                            float(result.z_est[_lp_inv_m])
+                            if (result.z_est is not None and _lp_inv_m < result.z_est.size)
+                            else float(_t_anc_m)
+                        )
+                        removed.append(
+                            BadDataItem(
+                                measurement=_m_inv_m,
+                                residual=float(_z_inv_m_save - float(_t_anc_m)),
+                                normalized_residual=float(max(float(threshold) + 1.0, abs(_z_inv_m_save - float(_t_anc_m)) * float(np.sqrt(max(_w_inv_m_save, 1.0e-12))))),
+                                estimated_value=_ze_inv_m,
+                                measured_value=float(_z_inv_m_save),
+                                row_pos=int(_lp_inv_m),
+                            )
+                        )
+                        if _can_del_inv_m:
+                            removed_global_rows.append(_gr_inv_m)
+                            rows = _trial_rows_inv_m
+                        else:
+                            removed_global_rows.append(-1)
+                            reanchored_me_global_rows.add(_gr_inv_m)
+                        result = _res_inv_m
+                        _pp_th_adopted = True
+                    else:
+                        _rollback_inv_m_trial()
+            # BDR 删后保秩弱先验补锚闭环（Post-BDR Lost-Anchor Sub-Island Closure）：
+            # 置于终端守恒流形投影之后，确保投影闭合零流量/边界后新暴露的失锚孤岛也能被精确捕获。
+            _rk_post_adopted, result = _try_me_rank_reanchor(result, allow_unconverged=False)
+            # BDR 终态水力无锚漂浮空洞图拉普拉斯调和复位 + 事务性 Post-BDR 复苏闭环：
+            # 根治高权坏压先误杀邻域好压/好流、后删自身导致整片负荷子图失锚滞留于爆管伪态并锁死重纳入的隐患。
+            _hv_post_adopted = False
+            if (
+                result.converged
+                and removed
+                and len(removed_global_rows) == len(removed)
                 and result.x is not None
                 and np.all(np.isfinite(result.x))
                 and self.fluid_estimators
             ):
-                # 严格事务快照：任何增补重锚在试算失败时完整回滚，杜绝 result.measurement_table / fluid 状态污染
-                _rk_rows_snap = rows.copy()
-                _rk_removed_len = len(removed)
-                _rk_rem_gr_len = len(removed_global_rows)
-                _rk_w_snap = self._multi_energy_weight.copy()
-                _rk_z_snap = self._multi_energy_z.copy()
-                _rk_pseudo_snap = me_is_pseudo.copy()
-                _rk_reanch_snap = set(reanchored_me_global_rows)
-                _rk_fluid_snap = _snapshot_me_fluid_states()
-                _rk_me_res_snap = getattr(self, "multi_energy_estimate_result", None)
-
-                _cpl_pf_drop = {
-                    int(g_d[0]) if isinstance(g_d, (tuple, list)) else int(g_d)
-                    for g_d in (getattr(self, "_multi_energy_coupling_prefilter_dropped", ()) or ())
-                }
-                _tbl_rk_all = self._multi_energy_measurement_table
-                _mt_rk_all = (
-                    np.asarray(_tbl_rk_all.meas_type_code, dtype=np.int16)
-                    if (_tbl_rk_all is not None and getattr(_tbl_rk_all, "meas_type_code", None) is not None)
-                    else None
-                )
-                _p_codes_rk = {
-                    int(MEAS_TYPE_CODES[k])
-                    for k in ("PRESSURE", "PRESSURE_FROM", "PRESSURE_TO")
-                    if k in MEAS_TYPE_CODES
-                }
-                # 仅纳入本轮 BDR 实际剔除且原始权重有效、未被耦合预过滤禁用的合法槽位
-                rem_valid_pool = sorted(
-                    {
-                        int(gr_p)
-                        for gr_p in removed_global_rows
-                        if 0 <= int(gr_p) < ctrl_start
-                        and int(gr_p) not in _cpl_pf_drop
-                        and float(orig_me_weights[int(gr_p)]) > 0.0
-                    }
-                )
-                added_rank_anchors: List[int] = []
-                patched_flat_rows: set = set()
-                reset_state_cols: List[int] = []
-                x_flat_anchor: Optional[np.ndarray] = None
-                z_flat_anchor: Optional[np.ndarray] = None
-                H_full_flat_anchor = None
-                H_full_cur_anchor = None
-                _g_sc_rk = getattr(result, "_state_base_scales", None)
-                for _fk_rk, _fest_rk in self.fluid_estimators.items():
-                    _fsl_rk = self.fluid_state_slices.get(_fk_rk)
-                    _msl_rk = self.fluid_measurement_slices.get(_fk_rk)
-                    if _fsl_rk is None or _msl_rk is None:
-                        continue
-                    _st_len_rk = int(_fsl_rk.stop - _fsl_rk.start)
-                    if _st_len_rk <= 0:
-                        continue
-                    _loc_sc_rk = (
-                        np.asarray(_g_sc_rk, dtype=np.float64)[_fsl_rk]
-                        if (_g_sc_rk is not None and int(np.asarray(_g_sc_rk).size) >= int(_fsl_rk.stop))
-                        else None
-                    )
-                    _n_pot_rk = int(getattr(_fest_rk, "n_potential", 0))
-                    _net_rk = _fest_rk.network
-                    for _rk_pass in range(6):
-                        if not added_rank_anchors:
-                            _H_cur_rk = result.H
-                        else:
-                            if H_full_cur_anchor is None:
-                                H_full_cur_anchor = self._multi_energy_jacobian_sparse(result.x).tocsr()
-                            # 仅对已重锚的特定行用标称雅可比对应行替换（向量化零逐行 sp_vstack），严禁覆写全网或其它子域的真实终态雅可比
-                            if patched_flat_rows and H_full_flat_anchor is not None:
-                                _patch_mask_rk = np.isin(rows, np.fromiter(patched_flat_rows, dtype=np.int64))
-                                if np.any(_patch_mask_rk):
-                                    _keep_diag_rk = diags((~_patch_mask_rk).astype(np.float64), format="csr")
-                                    _patch_diag_rk = diags(_patch_mask_rk.astype(np.float64), format="csr")
-                                    _H_cur_rk = (_keep_diag_rk @ H_full_cur_anchor[rows] + _patch_diag_rk @ H_full_flat_anchor[rows]).tocsr()
-                                else:
-                                    _H_cur_rk = H_full_cur_anchor[rows]
-                            else:
-                                _H_cur_rk = H_full_cur_anchor[rows]
-                        _H_sub_rk = _H_cur_rk[:, _fsl_rk].tocsr()
-                        _ne_rk = np.flatnonzero(np.diff(_H_sub_rk.indptr) > 0)
-                        _w_sub_rk = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)[_ne_rk] if _ne_rk.size else np.empty(0, dtype=np.float64)
-                        _obs_rk = self._local_observability_result(
-                            _H_sub_rk[_ne_rk] if _ne_rk.size else _H_sub_rk,
-                            _st_len_rk,
-                            int(_ne_rk.size),
-                            weights=_w_sub_rk,
-                            col_scales=_loc_sc_rk,
-                        )
-                        if _obs_rk.observable:
-                            break
-                        if H_full_flat_anchor is None:
-                            x_flat_anchor = self._multi_energy_initial_state(flat=True)
-                            z_flat_anchor = self._evaluate_multi_energy(x_flat_anchor)
-                            H_full_flat_anchor = self._multi_energy_jacobian_sparse(x_flat_anchor).tocsr()
-                        _weak_vec = np.zeros(_st_len_rk, dtype=np.float64)
-                        _weak_pot_seeds: List[int] = []
-                        # 1) 直接扫描子域终态雅可比中的真实零列（显式 0.0 / 空列），赋予最高权重 1.0
-                        _col_abs_sum_rk = np.asarray(np.abs(_H_sub_rk).sum(axis=0), dtype=np.float64).ravel()
-                        if _col_abs_sum_rk.size == _st_len_rk:
-                            _true_zcols_rk = np.flatnonzero((~np.isfinite(_col_abs_sum_rk)) | (_col_abs_sum_rk <= 1.0e-12))
-                            for _zc_i in _true_zcols_rk.tolist():
-                                _weak_vec[int(_zc_i)] = 1.0
-                                if int(_zc_i) < _n_pot_rk:
-                                    _weak_pot_seeds.append(int(_zc_i))
-                        # 2) 按 deficiency 截断取主缺秩列（以及右零空间得分 >= 0.5 或显式 0.0 的列），避免非缺秩弱列淹没真零列
-                        _n_def_rk = max(1, int(getattr(_obs_rk, "deficiency", 0) or (_st_len_rk - int(_obs_rk.rank))))
-                        for _w_idx_rk, _w_item in enumerate(getattr(_obs_rk, "weak_states", ()) or ()):
-                            if isinstance(_w_item, (list, tuple)) and len(_w_item) >= 2:
-                                _wc_i = int(_w_item[0])
-                                _raw_sc = abs(float(_w_item[1]))
-                                if _w_idx_rk >= _n_def_rk and _raw_sc < 0.5 and _raw_sc > 1.0e-12:
-                                    continue
-                                _wv_i = 1.0 if _raw_sc <= 1.0e-12 else _raw_sc
-                            else:
-                                if _w_idx_rk >= _n_def_rk:
-                                    continue
-                                _wc_i = int(_w_item)
-                                _wv_i = 1.0
-                            if 0 <= _wc_i < _st_len_rk:
-                                _weak_vec[_wc_i] = max(_weak_vec[_wc_i], _wv_i)
-                                if _wc_i < _n_pot_rk:
-                                    _weak_pot_seeds.append(_wc_i)
-                        # 对缺秩压势列沿无源管段做 BFS 连通分量扩展，覆盖整个受控隔离失锚子岛
-                        _comp_nodes: List[int] = []
-                        if _weak_pot_seeds and _n_pot_rk > 0:
-                            _adj_rk: List[List[int]] = [[] for _ in range(_n_pot_rk)]
-                            _pe_rk = np.asarray(getattr(_net_rk, "passive_edge_pos", ()), dtype=np.int64)
-                            _ei_rk = np.asarray(_net_rk.edge_i, dtype=np.int64)
-                            _ej_rk = np.asarray(_net_rk.edge_j, dtype=np.int64)
-                            for _pe_i in _pe_rk.tolist():
-                                _u_r, _v_r = int(_ei_rk[_pe_i]), int(_ej_rk[_pe_i])
-                                if 0 <= _u_r < _n_pot_rk and 0 <= _v_r < _n_pot_rk:
-                                    _adj_rk[_u_r].append(_v_r)
-                                    _adj_rk[_v_r].append(_u_r)
-                            _vis_rk = set(_weak_pot_seeds)
-                            _q_rk = list(_weak_pot_seeds)
-                            while _q_rk:
-                                _u_r = _q_rk.pop()
-                                for _v_r in _adj_rk[_u_r]:
-                                    if _v_r not in _vis_rk:
-                                        _vis_rk.add(_v_r)
-                                        _q_rk.append(_v_r)
-                            _comp_nodes = sorted(_vis_rk)
-                            # 保持直接缺秩右零空间列（_weak_vec > 0）拥有压倒性优先级（100x），
-                            # 连通分量内其余非零空间节点仅作为“直接缺秩列无已删槽位”时的次级备选（0.05），
-                            # 严禁全连通主干网的 BFS 扩展将数百个健康节点填为 1.0 淹没真正失锚的叶子节点。
-                            _direct_weak_mask_rk = _weak_vec > 0.0
-                            if np.any(_direct_weak_mask_rk):
-                                _weak_vec[_direct_weak_mask_rk] *= 100.0
-                            for _cn_i in _comp_nodes:
-                                if _weak_vec[_cn_i] <= 0.0:
-                                    _weak_vec[_cn_i] = 0.05
-                        if not np.any(_weak_vec > 0.0):
-                            break
-                        # 候选槽位池：1) 该子域内 BDR 已删坏数据行；2) 压势塌陷至 1e-12 致雅可比退化为空的直接压力量测行（严禁误杀健康零流支路测点）
-                        _cands_rk_set = {
-                            gr_c for gr_c in rem_valid_pool
-                            if int(_msl_rk.start) <= gr_c < int(_msl_rk.stop)
-                            and gr_c not in added_rank_anchors
-                        }
-                        _has_collapsed_pot = any(
-                            float(result.x[int(_fsl_rk.start) + _cn_i])
-                            <= 1.0e-9 * max(float(abs(x_flat_anchor[int(_fsl_rk.start) + _cn_i])), 1.0)
-                            for _cn_i in _comp_nodes
-                        )
-                        if _has_collapsed_pot and _mt_rk_all is not None:
-                            _cur_nnz_sub = np.diff(_H_sub_rk.indptr)
-                            _zero_loc_sub = np.flatnonzero(_cur_nnz_sub == 0)
-                            for _zl_i in _zero_loc_sub.tolist():
-                                _gr_z = int(rows[_zl_i])
-                                if (
-                                    int(_msl_rk.start) <= _gr_z < int(_msl_rk.stop)
-                                    and _gr_z not in added_rank_anchors
-                                    and not bool(me_is_pseudo[_gr_z])
-                                    and int(_mt_rk_all[_gr_z]) in _p_codes_rk
-                                ):
-                                    _cands_rk_set.add(_gr_z)
-                        _cands_rk = sorted(_cands_rk_set)
-                        if not _cands_rk:
-                            break
-                        _H_cand_sub = H_full_flat_anchor[_cands_rk, _fsl_rk].tocsr()
-                        _scores_rk = np.abs(np.asarray(_H_cand_sub @ _weak_vec, dtype=np.float64).ravel())
-                        _nnz_cands = np.diff(_H_cand_sub.indptr)
-                        _best_i = -1
-                        _best_sc = 0.0
-                        for _ci_rk in range(len(_cands_rk)):
-                            _sc_v = float(_scores_rk[_ci_rk])
-                            if _sc_v <= 1.0e-12:
-                                continue
-                            _bonus = 10.0 if int(_nnz_cands[_ci_rk]) == 1 else 1.0
-                            if _sc_v * _bonus > _best_sc:
-                                _best_sc = _sc_v * _bonus
-                                _best_i = _ci_rk
-                        if _best_i < 0:
-                            break
-                        _gr_pick = int(_cands_rk[_best_i])
-                        _was_active_zero = bool(_gr_pick in set(rows.tolist()))
-                        if _was_active_zero:
-                            try:
-                                _meas_rk_obj = measurement_from_table_row(_tbl_rk_all, _gr_pick)
-                                removed.append(
-                                    BadDataItem(
-                                        measurement=_meas_rk_obj,
-                                        residual=0.0,
-                                        normalized_residual=float(max(threshold * 2.0, 10.0)),
-                                        estimated_value=float(z_flat_anchor[_gr_pick]) if z_flat_anchor is not None else 0.0,
-                                        measured_value=float(self._multi_energy_z[_gr_pick]),
-                                        row_pos=-1,
-                                    )
-                                )
-                                removed_global_rows.append(-1)
-                            except Exception:
-                                pass
-                        _z_prior = float(z_flat_anchor[_gr_pick]) if (z_flat_anchor is not None and np.isfinite(z_flat_anchor[_gr_pick])) else 0.0
-                        # 若被重锚槽位对应单端/局部失锚压势列（且存在健康邻接主网节点），采用邻接健康节点的终态势能
-                        # 作为零压降物理先验（p_leaf = p_neighbor => q = 0），彻底消除失锚飘飞与 PIPE_LAW 四次壁垒。
-                        _picked_cols_rk = H_full_flat_anchor.indices[
-                            H_full_flat_anchor.indptr[_gr_pick] : H_full_flat_anchor.indptr[_gr_pick + 1]
+                for _hv_pass in range(2):
+                    if not (result.converged and removed and len(removed_global_rows) == len(removed)):
+                        break
+                    x_harm_me = result.x.copy()
+                    any_hv_void = False
+                    _rows_set_hv = set(int(gr_v) for gr_v in rows.tolist())
+                    for _fk_hv, _fest_hv in self.fluid_estimators.items():
+                        _fsl_hv = self.fluid_state_slices.get(_fk_hv)
+                        _fms_hv = self.fluid_measurement_slices.get(_fk_hv)
+                        if _fsl_hv is None or _fms_hv is None or int(_fsl_hv.stop) > int(x_harm_me.size):
+                            continue
+                        _fs_hv, _fe_hv = int(_fms_hv.start), int(_fms_hv.stop)
+                        _fc_hv = _fe_hv - _fs_hv
+                        if _fc_hv <= 0:
+                            continue
+                        _rem_loc_hv = [
+                            int(gr_v) - _fs_hv
+                            for gr_v in removed_global_rows
+                            if _fs_hv <= int(gr_v) < _fe_hv
                         ]
-                        _picked_loc_pots = [
-                            int(c_p) - int(_fsl_rk.start)
-                            for c_p in _picked_cols_rk.tolist()
-                            if int(_fsl_rk.start) <= int(c_p) < int(_fsl_rk.start) + _n_pot_rk
-                        ]
-                        _reset_override_val: Dict[int, float] = {}
-                        if len(_picked_loc_pots) == 1 and _mt_rk_all is not None and int(_mt_rk_all[_gr_pick]) in _p_codes_rk:
-                            _lp_pot = _picked_loc_pots[0]
-                            _g_pot_col = int(_fsl_rk.start) + _lp_pot
-                            _pe_nb = np.asarray(getattr(_net_rk, "passive_edge_pos", ()), dtype=np.int64)
-                            _ei_nb = np.asarray(_net_rk.edge_i, dtype=np.int64)
-                            _ej_nb = np.asarray(_net_rk.edge_j, dtype=np.int64)
-                            _nb_pots = []
-                            for _pei in _pe_nb.tolist():
-                                _ui, _vj = int(_ei_nb[_pei]), int(_ej_nb[_pei])
-                                if _ui == _lp_pot and 0 <= _vj < _n_pot_rk:
-                                    _nb_pots.append(_vj)
-                                elif _vj == _lp_pot and 0 <= _ui < _n_pot_rk:
-                                    _nb_pots.append(_ui)
-                            _healthy_nb_vals = [
-                                float(result.x[int(_fsl_rk.start) + _nbi])
-                                for _nbi in _nb_pots
-                                if float(_weak_vec[_nbi]) < 1.0
-                                and np.isfinite(result.x[int(_fsl_rk.start) + _nbi])
-                                and float(result.x[int(_fsl_rk.start) + _nbi]) > 1.0e-6
-                            ]
-                            if _healthy_nb_vals:
-                                _pot_nb_med = float(np.median(_healthy_nb_vals))
-                                _reset_override_val[_g_pot_col] = _pot_nb_med
-                                _x_tmp_p = result.x.copy()
-                                _x_tmp_p[_g_pot_col] = _pot_nb_med
-                                try:
-                                    _z_tmp_p = self._evaluate_multi_energy(_x_tmp_p)
-                                    if _z_tmp_p is not None and _gr_pick < _z_tmp_p.size and np.isfinite(_z_tmp_p[_gr_pick]):
-                                        _z_prior = float(_z_tmp_p[_gr_pick])
-                                except Exception:
-                                    pass
-                        self._multi_energy_z[_gr_pick] = _z_prior
-                        self._multi_energy_weight[_gr_pick] = 1.0e-4
-                        me_is_pseudo[_gr_pick] = True
-                        reanchored_me_global_rows.add(_gr_pick)
-                        added_rank_anchors.append(_gr_pick)
-                        if not _was_active_zero:
-                            rows = np.unique(np.concatenate([rows, np.asarray([_gr_pick], dtype=np.int64)]))
-                        for _g_col_ov, _v_ov in _reset_override_val.items():
-                            reset_state_cols.append((_g_col_ov, _v_ov))
-                        for _cn_i in _comp_nodes:
-                            _g_col_cn = int(_fsl_rk.start) + _cn_i
-                            if float(result.x[_g_col_cn]) <= 1.0e-9 * max(float(abs(x_flat_anchor[_g_col_cn])), 1.0):
-                                reset_state_cols.append((_g_col_cn, float(x_flat_anchor[_g_col_cn])))
-                        # 无论原本在行内归零还是由已删行捞回，均登记到 patched_flat_rows 防重复 6 轮重锚
-                        if H_full_cur_anchor is None:
-                            H_full_cur_anchor = self._multi_energy_jacobian_sparse(result.x).tocsr()
-                        patched_flat_rows.add(_gr_pick)
-                if added_rank_anchors:
-                    _rk_fac_snap = (
-                        getattr(self, "_last_factor_snapshot", None),
-                        getattr(self, "_last_estimate_cholmod_factor", None),
-                        getattr(self, "_last_estimate_linear_factor", None),
-                        getattr(self, "_last_estimate_aat_runtime", None),
-                        getattr(self, "multi_energy_observability_result", None),
-                        getattr(self, "_multi_energy_observability_cache", None),
-                    )
-                    _x0_rk = result.x.copy()
-                    if reset_state_cols and x_flat_anchor is not None:
-                        _reset_col_set = set()
-                        for _rc_item in reset_state_cols:
-                            if isinstance(_rc_item, tuple):
-                                _rc_i, _rc_v = int(_rc_item[0]), float(_rc_item[1])
-                            else:
-                                _rc_i, _rc_v = int(_rc_item), float(x_flat_anchor[int(_rc_item)])
-                            _x0_rk[_rc_i] = _rc_v
-                            _reset_col_set.add(_rc_i)
-                        # 势能重置后，对受影响的混合列式流体子域执行精确无源流量回拉，消除本构四次罚壁垒
-                        for _fn_r, _fe_r in self.fluid_estimators.items():
-                            _fsl_r = self.fluid_state_slices.get(_fn_r)
-                            if (
-                                _fsl_r is not None
-                                and _fe_r._mixed_active()
-                                and hasattr(_fe_r, "_retract_all_pipe_flows_exact")
-                                and any(_fsl_r.start <= _rc_i < _fsl_r.stop for _rc_i in _reset_col_set)
-                            ):
-                                _flo_r, _fhi_r = _fe_r.state_bounds()
-                                _x0_rk[_fsl_r] = _fe_r._retract_all_pipe_flows_exact(
-                                    _x0_rk[_fsl_r], state_lo=_flo_r, state_hi=_fhi_r
-                                )
-                    _rk_adopted = False
+                        if not _rem_loc_hv:
+                            continue
+                        _act_loc_hv = np.asarray(
+                            [(_fs_hv + _li) in _rows_set_hv for _li in range(_fc_hv)],
+                            dtype=bool,
+                        )
+                        _w_loc_hv = np.asarray(self._multi_energy_weight[_fs_hv:_fe_hv], dtype=np.float64)
+                        _ps_loc_hv = np.asarray(me_is_pseudo[_fs_hv:_fe_hv], dtype=bool)
+                        _hv_out = _fest_hv.build_hydraulic_void_harmonic_seed(
+                            x_harm_me[_fsl_hv],
+                            active_mask=_act_loc_hv,
+                            removed_local_rows=_rem_loc_hv,
+                            weight_vec=_w_loc_hv,
+                            is_pseudo_mask=_ps_loc_hv,
+                        )
+                        if _hv_out is not None:
+                            _xh_dom, _, _ = _hv_out
+                            x_harm_me[_fsl_hv] = _xh_dom
+                            any_hv_void = True
+                    if not any_hv_void:
+                        break
+                    # 1) 优先以调和复位种子驱动事务性 Post-BDR 重纳入，救回被爆管伪态遮蔽的空洞健康压力/流量测点
+                    _hv_probe_res = copy(result)
+                    _hv_probe_res.x = x_harm_me
+                    _hv_excl = set(reanchored_me_global_rows) if reanchored_me_global_rows else None
+                    _me_ra_ctx["x0_override"] = x_harm_me
                     try:
-                        _proj_rk = None
-                        for _x_seed_rk in (_x0_rk, x_flat_anchor):
-                            if _x_seed_rk is None:
-                                continue
-                            _res_rk = self._estimate_multi_energy(
-                                x0=_x_seed_rk,
-                                measurement_rows=rows,
-                                verbose=verbose,
-                                final_diagnostics=True,
-                                observability=None,
-                                _hint_lm_damping=0.0,
-                                _max_iter_cap=None,
-                                _skip_terminal_alm=True,
-                                _allow_bdr_inexact_stop=False,
-                            )
-                            if _res_rk is not None and np.isfinite(_res_rk.objective) and _res_rk.x is not None and np.all(np.isfinite(_res_rk.x)):
-                                _proj_rk = self._apply_multi_energy_terminal_projection(
-                                    _res_rk,
-                                    rows,
-                                    allow_robust_kkt_cert=True,
-                                )
-                            if (
-                                _proj_rk is not None
-                                and bool(getattr(_proj_rk, "converged", False))
-                                and (_proj_rk.observability is None or bool(_proj_rk.observability.observable))
-                            ):
-                                result = _proj_rk
-                                _rk_adopted = True
-                                break
+                        _hv_ra_ok, _hv_ra_res, _hv_ra_pos, _hv_ra_glob = run_transactional_post_bdr_re_inclusion(
+                            _hv_probe_res,
+                            removed_global_rows,
+                            orig_weights=orig_me_weights,
+                            orig_z=orig_me_z,
+                            base_threshold=float(threshold),
+                            eval_z_post_fn=self._evaluate_multi_energy,
+                            eval_residual_fn=_eval_me_ra_resid,
+                            run_trial_fn=_run_me_ra_trial,
+                            extract_trial_residuals_fn=lambda tr_r, r_rows: (
+                                tr_r.residual[np.searchsorted(_me_ra_ctx["trial_rows"], np.asarray(r_rows, dtype=np.int64))]
+                                if tr_r.residual is not None
+                                else None
+                            ),
+                            excluded_rows=_hv_excl,
+                            snapshot_fn=_snap_me_ra,
+                            rollback_fn=_rollback_me_ra,
+                            ratio=0.70,
+                            row_thresholds=_ra_me_row_thr,
+                        )
                     finally:
-                        if not _rk_adopted:
-                            # 试算未收敛、发散或异常：原子回滚全部状态、因子缓存与流体运行时，严禁将已收敛终解退化或污染
-                            rows = _rk_rows_snap
-                            del removed[_rk_removed_len:]
-                            del removed_global_rows[_rk_rem_gr_len:]
-                            self._multi_energy_weight[:] = _rk_w_snap
-                            self._multi_energy_z[:] = _rk_z_snap
-                            me_is_pseudo[:] = _rk_pseudo_snap
-                            reanchored_me_global_rows.clear()
-                            reanchored_me_global_rows.update(_rk_reanch_snap)
-                            _restore_me_fluid_states(_rk_fluid_snap)
-                            _rk_sh_h = getattr(self, "_bdr_shared_aat_holder", None)
-                            if _rk_sh_h is not None:
-                                _rk_sh_s = _rk_sh_h.get("solver") if isinstance(_rk_sh_h, dict) else None
-                                if _rk_sh_s is not None and hasattr(_rk_sh_s, "invalidate_cached_factor"):
-                                    _rk_sh_s.invalidate_cached_factor()
-                                self._last_factor_snapshot = None
-                                self._last_estimate_cholmod_factor = None
-                                self._last_estimate_linear_factor = None
-                                self._last_estimate_aat_runtime = None
-                            else:
-                                (
-                                    self._last_factor_snapshot,
-                                    self._last_estimate_cholmod_factor,
-                                    self._last_estimate_linear_factor,
-                                    self._last_estimate_aat_runtime,
-                                ) = _rk_fac_snap[:4]
-                            self.multi_energy_observability_result = _rk_fac_snap[4]
-                            self._multi_energy_observability_cache = _rk_fac_snap[5]
-                            self.multi_energy_estimate_result = _rk_me_res_snap
+                        _me_ra_ctx.pop("x0_override", None)
+                    if _hv_ra_ok:
+                        _hv_drop = set(_hv_ra_pos)
+                        reanchored_me_global_rows.difference_update(_hv_ra_glob)
+                        removed = [it for idx_r, it in enumerate(removed) if idx_r not in _hv_drop]
+                        removed_global_rows = [gr_v for idx_r, gr_v in enumerate(removed_global_rows) if idx_r not in _hv_drop]
+                        rows = _me_ra_ctx["trial_rows"]
+                        result = _hv_ra_res
+                        _hv_post_adopted = True
+                        continue
+                    # 2) 若空洞内无被误杀测点，以调和复位种子精算当前保留集合，脱离高流爆管滞留伪谷
+                    _snap_hv_clean = _snap_me_ra()
+                    _me_ra_ctx["rows"] = []
+                    _hv_clean_ok = False
+                    try:
+                        _res_hv_c = self._estimate_multi_energy(
+                            x0=x_harm_me.copy(),
+                            measurement_rows=rows,
+                            verbose=verbose,
+                            final_diagnostics=True,
+                            observability=None,
+                            _hint_lm_damping=0.0,
+                            _max_iter_cap=min(int(self.max_iter), 60),
+                            _skip_terminal_alm=True,
+                            _allow_bdr_inexact_stop=False,
+                        )
+                        if (
+                            _res_hv_c is not None
+                            and _res_hv_c.x is not None
+                            and np.all(np.isfinite(_res_hv_c.x))
+                            and (_res_hv_c.converged or np.isfinite(_res_hv_c.objective))
+                        ):
+                            _res_hv_c = self._apply_multi_energy_terminal_projection(
+                                _res_hv_c,
+                                rows,
+                                allow_robust_kkt_cert=True,
+                            )
+                        _obj_cur_hv = float(result.objective) if np.isfinite(result.objective) else float("inf")
+                        _obs_ok_hv = (
+                            _res_hv_c is not None
+                            and (_res_hv_c.observability is None or bool(_res_hv_c.observability.observable))
+                        )
+                        if (
+                            _res_hv_c is not None
+                            and bool(_res_hv_c.converged)
+                            and _obs_ok_hv
+                            and np.isfinite(_res_hv_c.objective)
+                            and float(_res_hv_c.objective) <= _obj_cur_hv * 1.002 + 1.0e-4
+                        ):
+                            result = _res_hv_c
+                            _hv_post_adopted = True
+                            _hv_clean_ok = True
+                    except Exception as _hv_exc:  # noqa: BLE001
+                        warn_suppressed_exception("多能水力无锚空洞调和复位精算", _hv_exc)
+                    finally:
+                        if not _hv_clean_ok:
+                            _rollback_me_ra(_snap_hv_clean)
+                    break
             # BDR 终态接入对称的交流子域双侧贴盒界幽灵分岔上分支翻转逃逸
+            _res_before_gh = result
             if (
                 result.converged
                 and (not self._fluid_only)
@@ -13364,6 +13856,13 @@ class MultiEnergyEstimatorMixin:
                     verbose=verbose,
                     final_diagnostics=True,
                 )
+            _gh_post_adopted = result is not _res_before_gh
+            # 若终态热力投影/水力空洞复位/重锚/AC幽灵逃逸显著跃迁、或此前跳过后验重纳入，
+            # 在最终稳态上补跑事务性 Post-BDR 重纳入，救回中期被连坐误删的终态健康量测。
+            if result.converged and removed and (
+                _pp_th_adopted or _hv_post_adopted or _rk_post_adopted or _gh_post_adopted or (not me_reinc_attempted)
+            ):
+                _run_me_post_bdr_reinclusion(exclude_reanchored=True)
             # 在 finally 复原 self._multi_energy_weight / z 之前，将最终生效的权重、量测值与伪量测状态
             # 原子同步到 result.measurement_table，保证导出表 value - z_est == residual 严格自洽
             self._multi_energy_reanchored_pseudo_ids = set()
@@ -13588,8 +14087,15 @@ class MultiEnergyEstimatorMixin:
                 )
                 if is_kw_residual and plan.power_scale > 1.0:
                     e_kw = abs(float(electric_value)) * float(plan.power_scale)
-                    # FLOW 控制或 kW 残差下，将 p.u. 归一化基准同步换算到 kW 尺度，消除轻载 p.u. vs kW 错配误报 mismatch
-                    phys_norm = max(phys_norm, e_kw, float(plan.power_scale) * float(plan.normalization))
+                    # 仅当 plan.normalization 为电功率 p.u. 尺度（dependent 为电侧端，如 FLOW 控模式）时才乘 power_scale；
+                    # 若为 P 控模式，dependent 为流体流量，plan.normalization 已经是流量尺度，绝不可乘 power_scale 虚放大容差！
+                    dep_is_electric = bool(
+                        plan.dependent is not None and getattr(plan.dependent, "domain", None) in {"ac", "dc"}
+                    )
+                    if dep_is_electric:
+                        phys_norm = max(phys_norm, e_kw, float(plan.power_scale) * float(plan.normalization))
+                    else:
+                        phys_norm = max(e_kw, float(plan.power_scale))
                 elif (plan.gas_electric or plan.hydrogen_electric or plan.water_electric) and not is_kw_residual:
                     phys_norm = max(phys_norm, abs(float(fluid_value)))
                 tolerance = max(1.0e-7, normalized_tolerance * phys_norm)

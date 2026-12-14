@@ -1,7 +1,7 @@
 from pathlib import Path
 import math
 import operator
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -97,7 +97,11 @@ class EFileTableRows:
         if arr is None:
             return
         for pos, col_idx in enumerate(pending):
-            self._num_cache[col_idx] = arr[:, pos]
+            col_arr = arr[:, pos]
+            # 若列中存在 >= 2^53 的超大数值，float64 会损失低位整数精度，跳过缓存以便 int_column/int64_column 精确解析
+            if np.any(np.isfinite(col_arr) & (np.abs(col_arr) >= 9007199254740992.0)):
+                continue
+            self._num_cache[col_idx] = col_arr
 
     def float_column(self, col: int, default: float = 0.0) -> np.ndarray:
         n = len(self.rows)
@@ -125,6 +129,44 @@ class EFileTableRows:
         except (IndexError, TypeError, ValueError):
             return self.raw_column(col, default).astype(np.float64, copy=False)
 
+    def int64_column(self, col: int, default: int = 0) -> np.ndarray:
+        """精确解析 64 位整数列，严禁经 float64 中转导致 > 2^53 的大整数 ID 截断碰撞。"""
+        n = len(self.rows)
+        if col is None or n == 0:
+            return np.full(n, int(default), dtype=np.int64) if n else np.empty(0, dtype=np.int64)
+        col_idx = int(col)
+        col_bytes = self.rows.column_bytes_tokens(col_idx) if hasattr(self.rows, "column_bytes_tokens") else None
+        col_tokens = col_bytes if col_bytes is not None else (
+            self.rows.column_tokens(col_idx) if hasattr(self.rows, "column_tokens") else None
+        )
+        try:
+            if col_tokens is not None:
+                first = col_tokens[0]
+                if col_tokens.count(first) == n:
+                    return np.full(n, int(first), dtype=np.int64)
+                return np.fromiter(map(int, col_tokens), dtype=np.int64, count=n)
+            return np.fromiter(
+                map(int, map(operator.itemgetter(col_idx), self.rows)),
+                dtype=np.int64,
+                count=n,
+            )
+        except (IndexError, TypeError, ValueError, OverflowError):
+            out = np.full(n, int(default), dtype=np.int64)
+            raw_col = self.raw_column(col, default)
+            for i_r, v_r in enumerate(raw_col.tolist()):
+                if _is_missing_cell_token(v_r):
+                    continue
+                try:
+                    out[i_r] = int(v_r)
+                except (TypeError, ValueError):
+                    try:
+                        fv = float(v_r)
+                        if math.isfinite(fv):
+                            out[i_r] = int(fv)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            return out
+
     def int_column(self, col: int, default: int = 0) -> np.ndarray:
         n = len(self.rows)
         if col is None or n == 0:
@@ -146,14 +188,21 @@ class EFileTableRows:
             if col_tokens is not None:
                 first = col_tokens[0]
                 if col_tokens.count(first) == n:
-                    return np.full(n, float(int(first)), dtype=np.float64)
-                return np.fromiter(map(int, col_tokens), dtype=np.float64, count=n)
-            return np.fromiter(
-                map(int, map(operator.itemgetter(col_idx), self.rows)),
-                dtype=np.float64,
-                count=n,
-            )
-        except (IndexError, TypeError, ValueError):
+                    val0 = int(first)
+                    if abs(val0) >= 9007199254740992:
+                        return np.full(n, val0, dtype=np.int64)
+                    return np.full(n, float(val0), dtype=np.float64)
+                arr_i64 = np.fromiter(map(int, col_tokens), dtype=np.int64, count=n)
+            else:
+                arr_i64 = np.fromiter(
+                    map(int, map(operator.itemgetter(col_idx), self.rows)),
+                    dtype=np.int64,
+                    count=n,
+                )
+            if np.any(np.abs(arr_i64) >= 9007199254740992):
+                return arr_i64
+            return arr_i64.astype(np.float64)
+        except (IndexError, TypeError, ValueError, OverflowError):
             fvals = self.raw_column(col, default).astype(np.float64, copy=True)
             bad_f = ~np.isfinite(fvals)
             if np.any(bad_f):

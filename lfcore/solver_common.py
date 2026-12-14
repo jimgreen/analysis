@@ -433,9 +433,18 @@ def run_sparse_lm_fallback(
             except Exception:
                 pass
 
-        # 2) 行二范数均衡（消除不同物理方程与零阻抗乘子块间的量纲跨度）
-        row_sq = np.asarray(J_csc.power(2).sum(axis=1)).ravel()
-        r_inv = 1.0 / np.maximum(np.sqrt(np.maximum(row_sq, 0.0)), 1.0e-6)
+        # 2) 缩放行二范数均衡（先按行最大绝对值缩放再求 L2，消除量纲跨度同时防 >=1e155 平方上溢归零）
+        n_rows_j = int(J_csc.shape[0])
+        if J_csc.nnz > 0:
+            abs_jd = np.abs(J_csc.data)
+            r_max = np.zeros(n_rows_j, dtype=np.float64)
+            np.maximum.at(r_max, J_csc.indices, abs_jd)
+            r_scale = np.where(r_max > 0.0, r_max, 1.0)
+            r_u = abs_jd / r_scale[J_csc.indices]
+            row_norm = r_scale * np.sqrt(np.bincount(J_csc.indices, weights=r_u * r_u, minlength=n_rows_j))
+        else:
+            row_norm = np.zeros(n_rows_j, dtype=np.float64)
+        r_inv = 1.0 / np.maximum(np.where(np.isfinite(row_norm), row_norm, 0.0), 1.0e-6)
         # 在局部残差已经很小时逐步混合未缩放代价函数，确保压低真实残差范数
         J_s = J_csc.copy()
         if J_s.nnz > 0:

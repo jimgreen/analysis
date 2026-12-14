@@ -79,7 +79,9 @@ def _clean_json(value: Any) -> Any:
 
 
 def _clamp_max_rows(max_rows: int, *, default: int = 100, upper: int = 2000) -> int:
-    """限制返回行数避免万节点算例撑爆 AI 上下文窗口。"""
+    """限制返回行数避免万节点算例撑爆 AI 上下文窗口；显式拒绝布尔值伪装整数。"""
+    if isinstance(max_rows, bool):
+        raise ValueError("max_rows 必须为整数而非布尔值")
     try:
         n = int(max_rows)
     except (TypeError, ValueError):
@@ -345,10 +347,13 @@ def _resolve_lf_parameters(
     for _pname, _pval in (("tol", tol), ("max_iter", max_iter), ("min_voltage", min_voltage)):
         if isinstance(_pval, bool):
             raise ValueError(f"潮流参数 {_pname} 必须为数值而非布尔值")
+    eff_max_iter = int(base.max_iter if max_iter is None else max_iter)
+    if eff_max_iter < 1 or eff_max_iter > 10_000:
+        raise ValueError(f"潮流参数 max_iter 超出安全范围 [1, 10000]: {eff_max_iter}")
     return (
         PowerFlowParameters(
             tol=float(base.tol if tol is None else tol),
-            max_iter=int(base.max_iter if max_iter is None else max_iter),
+            max_iter=eff_max_iter,
             min_voltage=float(base.min_voltage if min_voltage is None else min_voltage),
             divergence_threshold=float(base.divergence_threshold),
             zero_impedance_threshold=float(base.zero_impedance_threshold),
@@ -394,7 +399,10 @@ def _resolve_se_parameters(
     if tol is not None:
         overrides["tol"] = float(tol)
     if max_iter is not None:
-        overrides["max_iter"] = int(max_iter)
+        _se_mi = int(max_iter)
+        if _se_mi < 1 or _se_mi > 10_000:
+            raise ValueError(f"状态估计参数 max_iter 超出安全范围 [1, 10000]: {_se_mi}")
+        overrides["max_iter"] = _se_mi
     if flat_start is not None:
         overrides["flat_start"] = flat_start
     if bad_threshold is not None:
@@ -1252,14 +1260,25 @@ def analyze_observability_and_prefilter(
                 "meas_source": str(z_path) if meas_file else "<inline>",
                 "parameter_source": para_src,
                 "elapsed_ms": round(elapsed_ms, 2),
-                "observability": {
-                    "observable": bool(obs.observable),
-                    "rank": int(obs.rank),
-                    "state_count": int(obs.state_count),
-                    "measurement_count": int(obs.measurement_count),
-                    "deficiency": int(obs.deficiency),
-                    "weak_states_preview": list(getattr(obs, "weak_states", ()) or ())[:limit],
-                },
+                "observability": (
+                    {
+                        "observable": bool(obs.observable),
+                        "rank": int(obs.rank),
+                        "state_count": int(obs.state_count),
+                        "measurement_count": int(obs.measurement_count),
+                        "deficiency": int(obs.deficiency),
+                        "weak_states_preview": list(getattr(obs, "weak_states", ()) or ())[:limit],
+                    }
+                    if obs is not None
+                    else {
+                        "observable": False,
+                        "rank": 0,
+                        "state_count": 0,
+                        "measurement_count": 0,
+                        "deficiency": 0,
+                        "weak_states_preview": [],
+                    }
+                ),
                 "prefilter": {
                     "enabled": bool(se_params.enable_measurement_prefilter),
                     "total_prefiltered": int(total_prefiltered),
@@ -1509,6 +1528,9 @@ def simulate_frequency_response(
             nadir_idx = 0
         if cap == 1:
             indices = [nadir_idx]
+        elif cap == 2:
+            # 仅允许返回 2 点时明确保留首尾边界点，防止 sorted[:2] 丢弃末态点
+            indices = [0, total_pts - 1]
         else:
             lin = np.linspace(0, total_pts - 1, cap, dtype=int).tolist()
             idx_set = set(lin)

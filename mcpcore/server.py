@@ -315,6 +315,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="服务端日志级别（默认: WARNING）。",
     )
     args = parser.parse_args(argv)
+    if args.port < 1 or args.port > 65535:
+        parser.error(f"--port 必须在 [1, 65535] 范围内，当前为: {args.port}")
 
     server = create_mcp_server(host=args.host, port=args.port, log_level=args.log_level)
     server.run(transport=args.transport)

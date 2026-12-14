@@ -225,9 +225,16 @@ class EBlock(object):
         :type attr_list: ['attr1','attr2',...]
         """
         header = self.header_list
-        if len(attr_list) != len(header):
-            raise TypeError(f'attr_list length {len(attr_list)} {attr_list} not equal to header_list {header} length {len(header)}')
-        self.data.append(dict(zip(header, attr_list)))
+        n_attr = len(attr_list)
+        n_hdr = len(header)
+        if n_attr > n_hdr:
+            raise TypeError(f'attr_list length {n_attr} {attr_list} exceeds header_list {header} length {n_hdr}')
+        if n_attr < n_hdr:
+            # 与 _read_efile_rows 对齐：尾部缺省列自动补空串而非直接崩抛
+            padded = list(attr_list) + [""] * (n_hdr - n_attr)
+            self.data.append(dict(zip(header, padded)))
+        else:
+            self.data.append(dict(zip(header, attr_list)))
     
     def to_dict(self):
         return {'table_name':self.name,'header_list':self.header_list,'data':self.data}
@@ -311,6 +318,11 @@ class EBook():
                 elif first == '@':  # header
                     if block_read is None:
                         raise SyntaxError(f"Header outside block at line {idx + 1} in {file_path}")
+                    # 同块已有数据行后再次遇到 @ 新表头时，先提交旧分段并开启同名新分段，防止列错位
+                    if block_read.data:
+                        cur_name = block_read.name
+                        _commit_block(block_read)
+                        block_read = EBlock(cur_name)
                     block_read.header_list = line[1:].split()
                 elif first == '#':
                     if block_read is None:
@@ -363,7 +375,14 @@ class EBook():
     def _read_dict_(self, data_dict):
         for key, v in data_dict.items():
             self.data[key] = EBlock(key)
-            header = list(v[0].keys()) if v else []
+            # 取全部行字典键的保序并集，防止首行缺失的可选列在后续行中被静默丢弃
+            header = []
+            seen = set()
+            for d in v:
+                for col in d.keys():
+                    if col not in seen:
+                        seen.add(col)
+                        header.append(col)
             self.data[key].header_list = header
             for d in v:
                 self.data[key].AddRow([d.get(col, "") for col in header])
@@ -378,6 +397,9 @@ class EBook():
             return "-"
         if len(text) >= 2 and text[0] == "'" and text[-1] == "'" and "'" not in text[1:-1]:
             return text
+        if len(text) >= 2 and text[0] == '"' and text[-1] == '"' and '"' not in text[1:-1] and "'" not in text[1:-1]:
+            # 已成对双引号包裹的字段规范化为单引号，避免往返重复嵌套外层引号
+            return "'" + text[1:-1] + "'"
         if any(ch.isspace() for ch in text) or "'" in text or '"' in text or text.startswith("#") or text.startswith("//"):
             return "'" + text.replace("'", "_") + "'"
         return text
@@ -829,6 +851,10 @@ def _read_efile_rows(file_path):
         elif first == "@":
             if block_name is None:
                 raise SyntaxError(f"Header outside block at line {idx + 1} in {file_path}")
+            if rows:
+                finish_block()
+                rows = []
+                rows_append = rows.append
             header = line[1:].split()
         elif first == "#":
             if block_name is None:

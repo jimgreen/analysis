@@ -1368,10 +1368,10 @@ def run_tangent_box_newton_polish(
                     x_try = x_cur + alpha_l * dx_cand
                     if vc.size:
                         x_try[vc] = np.clip(x_try[vc], float(v_min), float(v_max))
-                    if wrap_angles_fn is not None:
-                        wrap_angles_fn(x_try)
                     if retract_fn is not None:
                         retract_fn(x_cur, x_try)
+                    if wrap_angles_fn is not None:
+                        wrap_angles_fn(x_try)
                     if oob_fn is not None and oob_fn(x_try):
                         alpha_l *= 0.5
                         continue
@@ -1520,8 +1520,18 @@ def run_frozen_h0_plbfgs_polish(
     def _weighted_jac_diag(H_csr: Any, w_pos: np.ndarray, n_st: int) -> np.ndarray:
         if H_csr.nnz == 0:
             return np.zeros(n_st, dtype=np.float64)
-        row_w = np.repeat(w_pos, np.diff(H_csr.indptr))
-        return np.bincount(H_csr.indices, weights=(H_csr.data * H_csr.data) * row_w, minlength=n_st)
+        H_use = H_csr
+        if not getattr(H_use, "has_canonical_format", True):
+            H_use = H_use.copy()
+            H_use.sum_duplicates()
+        nnz_h = int(H_use.indptr[-1])
+        if nnz_h == 0:
+            return np.zeros(n_st, dtype=np.float64)
+        row_w = np.repeat(w_pos, np.diff(H_use.indptr))
+        h_d = H_use.data[:nnz_h]
+        h_i = H_use.indices[:nnz_h]
+        safe_sq = np.where(row_w > 0.0, h_d * h_d, 0.0)
+        return np.bincount(h_i, weights=safe_sq * row_w, minlength=n_st)
 
     def _single_h0_polish(
         x_in: np.ndarray,
@@ -1600,11 +1610,11 @@ def run_frozen_h0_plbfgs_polish(
             def _try_polish_step(d_vec: np.ndarray, al_p: float) -> Tuple[bool, float]:
                 nonlocal x_c, z_c, r_c, o_c, improved, cached_grad
                 xn = x_c + al_p * d_vec
+                if retract_fn is not None:
+                    retract_fn(x_c, xn)
                 wrapped_ang = False
                 if wrap_angles_fn is not None:
                     wrapped_ang = bool(wrap_angles_fn(xn))
-                if retract_fn is not None:
-                    retract_fn(x_c, xn)
                 if v_cols.size > 0:
                     _v_eps_p = min(1.0e-6, 0.25 * max(0.0, float(v_max) - float(v_min)))
                     xn[v_cols] = np.clip(xn[v_cols], float(v_min) + _v_eps_p, float(v_max) - _v_eps_p)
@@ -1645,10 +1655,11 @@ def run_frozen_h0_plbfgs_polish(
                     if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
                         break
                     Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
+                    Hk_safe = mask_inactive_csr_rows(Hk_csr, w_pos > 0.0)
                     safe_rk = np.where(w_pos > 0.0, r_c, 0.0)
-                    rhsk = np.asarray(Hk_csr.T @ (w_pos * safe_rk), dtype=np.float64).ravel()
-                    dgk = _weighted_jac_diag(Hk_csr, w_pos, n_st)
-                    cached_grad = (Hk_csr, rhsk, dgk)
+                    rhsk = np.asarray(Hk_safe.T @ (w_pos * safe_rk), dtype=np.float64).ravel()
+                    dgk = _weighted_jac_diag(Hk_safe, w_pos, n_st)
+                    cached_grad = (Hk_safe, rhsk, dgk)
                 else:
                     Hk_csr, rhsk, dgk = cached_grad
                 gk = -rhsk
@@ -1772,10 +1783,11 @@ def run_frozen_h0_plbfgs_polish(
             Hf = jac_fn(x_c)
             if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
                 Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
+                Hf_safe = mask_inactive_csr_rows(Hf_csr, w_pos > 0.0)
                 safe_rf = np.where(w_pos > 0.0, r_c, 0.0)
-                rhsf = np.asarray(Hf_csr.T @ (w_pos * safe_rf), dtype=np.float64).ravel()
-                dgf = _weighted_jac_diag(Hf_csr, w_pos, n_st)
-                cached_grad = (Hf_csr, rhsf, dgf)
+                rhsf = np.asarray(Hf_safe.T @ (w_pos * safe_rf), dtype=np.float64).ravel()
+                dgf = _weighted_jac_diag(Hf_safe, w_pos, n_st)
+                cached_grad = (Hf_safe, rhsf, dgf)
         if cached_grad is not None:
             _, rhsf, dgf = cached_grad
             free_f = _active_box_free_mask(x_c, rhsf, n_st)

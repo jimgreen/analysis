@@ -2093,6 +2093,11 @@ class FluidPowerFlowCalc:
                         saved_pot = self.potential
                         saved_ef = self.edge_flow
                         saved_sf = self.source_flow
+                        saved_h = getattr(self, "enthalpy", None)
+                        saved_t = getattr(self, "temperature", None)
+                        saved_hts = getattr(self, "heat_temperature_state", None)
+                        saved_ts = getattr(self, "supply_temperature", None)
+                        saved_tr = getattr(self, "return_temperature", None)
                         try:
                             x_warm = x.copy()
                             x_warm[: self.hydraulic_state_count] = hyd_x
@@ -2118,6 +2123,16 @@ class FluidPowerFlowCalc:
                             self.potential = saved_pot
                             self.edge_flow = saved_ef
                             self.source_flow = saved_sf
+                            if saved_h is not None:
+                                self.enthalpy = saved_h
+                            if saved_t is not None:
+                                self.temperature = saved_t
+                            if saved_hts is not None:
+                                self.heat_temperature_state = saved_hts
+                            if saved_ts is not None:
+                                self.supply_temperature = saved_ts
+                            if saved_tr is not None:
+                                self.return_temperature = saved_tr
                 except Exception:
                     pass
         is_coupled_transport = bool(self.network.thermal or self.network.steam)
@@ -2389,7 +2404,7 @@ class FluidPowerFlowCalc:
             iterations=self.iterations,
             normF=self.normF,
         )
-        return 0 if self.converged else 1
+        return 0 if self.converged else -1
 
     def commit_state(
         self,

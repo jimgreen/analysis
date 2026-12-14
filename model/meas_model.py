@@ -193,9 +193,9 @@ class Measurement:
         self.weight = weight
         self.valid = bool(valid)
         self.value = value
-        # 当调用方显式传入 valid=False 且 status 等价于 NORMAL（含 "0"/"REAL"/"VALID" 等）时自动修正为 INVALID，防自相矛盾
+        # 当调用方显式传入 valid=False 时，状态不得为任何活跃状态（含 NORMAL 与 PSEUDO），防止 valid/status 自相矛盾
         if (not self.valid) and (
-            status is None or normalize_measurement_status(status, valid=True) == MEAS_STATUS_NORMAL
+            status is None or measurement_status_is_active(normalize_measurement_status(status, valid=True))
         ):
             self.status = MEAS_STATUS_INVALID
         else:
@@ -240,6 +240,7 @@ class MeasurementTable:
     # per-row object/string columns but can still materialize a row without
     # rereading the measurement file.
     device_names: Optional[np.ndarray] = None
+    prefilter_reason: Optional[np.ndarray] = None
 
 
 class MeasurementList(list):
@@ -808,18 +809,46 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
             protected = protected | balance_mt_mask
     mt_names = getattr(table, "meas_type", None)
     if mt_names is not None and int(np.asarray(mt_names).size) == protected.size:
+        _prot_mt_str_set = {
+            "P_BALANCE",
+            "Q_BALANCE",
+            "FLOW_BALANCE",
+            "P_LOSS_BALANCE",
+            "TS_BALANCE",
+            "TR_BALANCE",
+            "H_BALANCE",
+            "PIPE_LAW",
+            "REG_LAW",
+            "ENERGY_BALANCE",
+            "T1_CONTROL",
+            "COUPLING_STATE_PRIOR",
+        }
         mt_obj = np.asarray(mt_names, dtype=object)
-        cpl_mt_str_mask = (
-            (mt_obj == "ENERGY_BALANCE")
-            | (mt_obj == "T1_CONTROL")
-            | (mt_obj == "COUPLING_STATE_PRIOR")
+        cpl_mt_str_mask = np.fromiter(
+            (str(x).strip().upper() in _prot_mt_str_set for x in mt_obj.tolist()),
+            dtype=bool,
+            count=protected.size,
         )
         if np.any(cpl_mt_str_mask):
             protected = protected | cpl_mt_str_mask
     dt_names = getattr(table, "device_type", None)
     if dt_names is not None and int(np.asarray(dt_names).size) == protected.size:
+        _prot_dt_str_set = {
+            "ACPowerBalance",
+            "DCPowerBalance",
+            "ACZeroBranchConstraint",
+            "ACSwitchConstraint",
+            "ACBreakConstraint",
+            "DCZeroBranchConstraint",
+            "DCSwitchConstraint",
+            "DCBreakConstraint",
+        }
         dt_obj = np.asarray(dt_names, dtype=object)
-        dc_balance_mask = (dt_obj == "ACPowerBalance") | (dt_obj == "DCPowerBalance")
+        dc_balance_mask = np.fromiter(
+            (str(x).strip() in _prot_dt_str_set for x in dt_obj.tolist()),
+            dtype=bool,
+            count=protected.size,
+        )
         if np.any(dc_balance_mask):
             protected = protected | dc_balance_mask
     return protected
@@ -882,6 +911,21 @@ def measurement_table_from_measurements(
                 merged_dn_id = np.concatenate((np.asarray(table.device_name_id, dtype=np.int64), tail_ids))
             else:
                 merged_dn_id = _concat_optional_int_field(table, tail_table, "device_name_id")
+            old_pf_m = getattr(table, "prefilter_reason", None)
+            tail_pf_m = getattr(tail_table, "prefilter_reason", None)
+            merged_pf_m = None
+            if old_pf_m is not None or tail_pf_m is not None:
+                p1 = (
+                    np.asarray(old_pf_m, dtype=object)
+                    if old_pf_m is not None
+                    else np.full(int(table.idx.size), "", dtype=object)
+                )
+                p2 = (
+                    np.asarray(tail_pf_m, dtype=object)
+                    if tail_pf_m is not None
+                    else np.full(int(tail_table.idx.size), "", dtype=object)
+                )
+                merged_pf_m = np.concatenate((p1, p2))
             table = MeasurementTable(
                 idx=np.concatenate((table.idx, tail_table.idx)),
                 name=_concat_optional_object_field(table, tail_table, "name"),
@@ -899,6 +943,7 @@ def measurement_table_from_measurements(
                 meas_type_code=_concat_optional_int_field(table, tail_table, "meas_type_code"),
                 device_pos=_concat_optional_int_field(table, tail_table, "device_pos"),
                 device_names=merged_dn_dict,
+                prefilter_reason=merged_pf_m,
             )
             try:
                 measurements.table = table
@@ -1102,6 +1147,10 @@ def enrich_observability_transparency(
                     | (mt_a_t == MEAS_TYPE_PIPE_LAW)
                     | (mt_a_t == MEAS_TYPE_REG_LAW)
                 )
+                for _cpl_mt_name_o in ("ENERGY_BALANCE", "T1_CONTROL", "COUPLING_STATE_PRIOR"):
+                    _cpl_mt_code_o = MEAS_TYPE_CODES.get(_cpl_mt_name_o)
+                    if _cpl_mt_code_o is not None:
+                        is_eq_t = is_eq_t | (mt_a_t == int(_cpl_mt_code_o))
                 is_ps = is_ps & (~is_eq_t)
             mt_n_t = getattr(measurement_table, "meas_type", None)
             if mt_n_t is not None and int(np.asarray(mt_n_t).size) == act.size:

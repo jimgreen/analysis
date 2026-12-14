@@ -1508,7 +1508,7 @@ class HybridPowerFlowCalc:
         if domain == "ac":
             if endpoint.kind == "source":
                 return float(endpoint.table[endpoint.row, endpoint.columns["p_set"]]), (), ()
-            ac_x = x[: self.electric_vars]
+            ac_x = x[: self.ac_size]
             _theta, voltage, _phi_re, _phi_im = self.ac_calc._extract_state_vars(
                 ac_x,
                 update_cache=False,
@@ -3888,6 +3888,16 @@ class HybridPowerFlowCalc:
                 _theta_share,
                 _theta_ref,
             ) = _build_group_share_metadata(self.dcac_ac_pos, self.dcac_ac_theta_set, self.dcac_ctrl_ac_v_mask)
+            # 对并联 AC 定压定相角换流器组的相角设定值改用圆均值 atan2(sum(sin), sum(cos))，杜绝跨 ±π 线性均值反相 180°
+            if np.any(self.dcac_ctrl_ac_v_mask):
+                _acv_g_map: Dict[int, List[int]] = {}
+                for _gi_t in np.flatnonzero(self.dcac_ctrl_ac_v_mask).tolist():
+                    _acv_g_map.setdefault(int(self.dcac_ac_pos[_gi_t]), []).append(int(_gi_t))
+                for _g_members in _acv_g_map.values():
+                    if len(_g_members) >= 2:
+                        _th_arr = self.dcac_ac_theta_set[_g_members]
+                        _th_circ = float(np.arctan2(np.sum(np.sin(_th_arr)), np.sum(np.cos(_th_arr))))
+                        self.dcac_acv_theta_avg_set[_g_members] = _th_circ
             self.dcac_acv_rep_mask = self.dcac_acv_rep_mask | _theta_rep
             self.dcac_acv_share_mask = self.dcac_acv_share_mask | _theta_share
             self.dcac_acv_ref_idx = _theta_ref

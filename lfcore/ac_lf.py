@@ -455,12 +455,23 @@ class ACPowerFlowCalc:
         )
         self._network_writeback = None
         if isinstance(network, dict) and network.get("format") == "ac_ppc_v1":
-            self.ppc = network
+            # 隔离外层 dict 及预处理可能原地修改的数值表数组，严禁污染调用方输入 ppc
+            ppc_iso = dict(network)
+            for _mut_k in ("bus", "gen", "shunt", "switch", "break", "acac"):
+                _arr_m = ppc_iso.get(_mut_k)
+                if isinstance(_arr_m, np.ndarray):
+                    ppc_iso[_mut_k] = _arr_m.copy()
+            self.ppc = ppc_iso
         elif island is None and hasattr(network, "nodes"):
             self._network_writeback = network
             existing_ppc = getattr(network, "ppc", None)
             if isinstance(existing_ppc, dict) and existing_ppc.get("format") == "ac_ppc_v1":
-                self.ppc = existing_ppc
+                ppc_iso = dict(existing_ppc)
+                for _mut_k in ("bus", "gen", "shunt", "switch", "break", "acac"):
+                    _arr_m = ppc_iso.get(_mut_k)
+                    if isinstance(_arr_m, np.ndarray):
+                        ppc_iso[_mut_k] = _arr_m.copy()
+                self.ppc = ppc_iso
             else:
                 self.ppc = build_ac_ppc_from_network(network)
             if hasattr(network, "source") and "source" not in self.ppc:
@@ -1216,6 +1227,8 @@ class ACPowerFlowCalc:
         theta_sin_sum = np.zeros(self.N, dtype=np.float64)
         theta_cos_sum = np.zeros(self.N, dtype=np.float64)
         theta_set_count = np.zeros(self.N, dtype=np.int32)
+        slack_v_sum = np.zeros(self.N, dtype=np.float64)
+        slack_v_count = np.zeros(self.N, dtype=np.int32)
         if gen.size:
             gen_rows = self._ppc_node_rows(gen[:, GEN_COLS["node"]], allow_missing=True)
             gen_valid = (gen_rows >= 0) & (gen_rows < active_bus.size)
@@ -1248,6 +1261,8 @@ class ACPowerFlowCalc:
                 self.slack_node = int(slack_pos[-1])
                 np.add.at(v_set_sum, slack_pos, live_gen[slack_mask, GEN_COLS["v_set"]])
                 np.add.at(v_set_count, slack_pos, 1)
+                np.add.at(slack_v_sum, slack_pos, live_gen[slack_mask, GEN_COLS["v_set"]])
+                np.add.at(slack_v_count, slack_pos, 1)
                 slack_gen_rows = gen_rows[self.ppc_gen_rows[slack_mask]]
                 slack_angles = self.ppc["bus"][slack_gen_rows, BUS_COLS["angle"]]
                 np.add.at(theta_sin_sum, slack_pos, np.sin(slack_angles))
@@ -1375,6 +1390,10 @@ class ACPowerFlowCalc:
         v_mask = v_set_count > 0
         if np.any(v_mask):
             self.V_spec[v_mask] = v_set_sum[v_mask] / v_set_count[v_mask]
+        # 同一节点同时挂有 SLACK 与 PV/SHUNT_V 时，节点电压目标优先服从 SLACK，不被后者均值拉偏
+        sl_v_mask = slack_v_count > 0
+        if np.any(sl_v_mask):
+            self.V_spec[sl_v_mask] = slack_v_sum[sl_v_mask] / slack_v_count[sl_v_mask]
         theta_mask = theta_set_count > 0
         if np.any(theta_mask):
             # 多平衡机相角采用圆均值 atan2(sum(sin), sum(cos))，杜绝跨 ±π 线性平均引发 180° 反相
@@ -1648,19 +1667,38 @@ class ACPowerFlowCalc:
             cand_a = np.concatenate((live_br_i[br_cand_pos], live_tr_i[tr_cand_pos])).astype(np.int32, copy=False)
             cand_b = np.concatenate((live_br_j[br_cand_pos], live_tr_j[tr_cand_pos])).astype(np.int32, copy=False)
             force_all = np.concatenate((br_force_zero, tr_force_zero))
-            accepted = select_safe_zero_impedance_edges(
-                self.N,
-                controlled,
-                ex_a,
-                ex_b,
-                cand_a,
-                cand_b,
-                force_zero_mask=np.zeros(force_all.size, dtype=bool),
-            )
-            if np.any(force_all & ~accepted):
-                raise ValueError(
-                    "检测到精确零阻抗普通线路/单位变比变压器直接短接两个独立定压受控母线，拓扑过约束不可解"
+            accepted = np.zeros(force_all.size, dtype=bool)
+            # 先独立检验精确零阻抗边并合入显式零阻抗并查集，再筛选普通小阻抗候选边，防止后者抢占连通块误杀精确零阻边
+            if np.any(force_all):
+                f_idx = np.flatnonzero(force_all)
+                acc_force = select_safe_zero_impedance_edges(
+                    self.N,
+                    controlled,
+                    ex_a,
+                    ex_b,
+                    cand_a[f_idx],
+                    cand_b[f_idx],
+                    force_zero_mask=np.zeros(f_idx.size, dtype=bool),
                 )
+                if not np.all(acc_force):
+                    raise ValueError(
+                        "检测到精确零阻抗普通线路/单位变比变压器直接短接两个独立定压受控母线，拓扑过约束不可解"
+                    )
+                accepted[f_idx] = True
+                ex_a = np.concatenate((ex_a, cand_a[f_idx])).astype(np.int32, copy=False)
+                ex_b = np.concatenate((ex_b, cand_b[f_idx])).astype(np.int32, copy=False)
+            non_force_idx = np.flatnonzero(~force_all)
+            if non_force_idx.size:
+                acc_nf = select_safe_zero_impedance_edges(
+                    self.N,
+                    controlled,
+                    ex_a,
+                    ex_b,
+                    cand_a[non_force_idx],
+                    cand_b[non_force_idx],
+                    force_zero_mask=np.zeros(non_force_idx.size, dtype=bool),
+                )
+                accepted[non_force_idx] = acc_nf
             n_br_cand = int(br_cand_pos.size)
             if n_br_cand:
                 br_as_zero[br_cand_pos[accepted[:n_br_cand]]] = True
@@ -4595,6 +4633,8 @@ class ACPowerFlowCalc:
             shunt_q[injection_control] = 0.0
 
         gen = self.ppc["gen"].copy()
+        slack_v_sum = np.zeros(self.N, dtype=np.float64)
+        slack_v_count = np.zeros(self.N, dtype=np.int32)
         if gen.size:
             gen[:, [GEN_COLS["p"], GEN_COLS["q"], GEN_COLS["current"]]] = 0.0
         has_shunt_v = bool(np.any(shunt_v_mask))
