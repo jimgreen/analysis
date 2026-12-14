@@ -1182,13 +1182,19 @@ class ACPowerFlowCalc:
             weights=bus[self.active_node_rows, BUS_COLS["voltage"]],
             minlength=self.N,
         )
-        angle_sum = np.bincount(
+        bus_angles = bus[self.active_node_rows, BUS_COLS["angle"]]
+        angle_sin_sum = np.bincount(
             self.active_node_solver_pos,
-            weights=bus[self.active_node_rows, BUS_COLS["angle"]],
+            weights=np.sin(bus_angles),
+            minlength=self.N,
+        )
+        angle_cos_sum = np.bincount(
+            self.active_node_solver_pos,
+            weights=np.cos(bus_angles),
             minlength=self.N,
         )
         self._solver_initial_voltage = voltage_sum / count
-        self._solver_initial_angle = angle_sum / count
+        self._solver_initial_angle = np.arctan2(angle_sin_sum, angle_cos_sum)
 
         vbase = bus[self.active_node_rows, BUS_COLS["vbase"]]
         vbase_min = np.full(self.N, np.inf, dtype=np.float64)
@@ -1555,10 +1561,30 @@ class ACPowerFlowCalc:
             live_br_rows = np.where(live)[0].astype(np.int32)
             live_br_i = self.row_to_pos[i_rows[live_br_rows]].astype(np.int32, copy=False)
             live_br_j = self.row_to_pos[j_rows[live_br_rows]].astype(np.int32, copy=False)
+            self._collapsed_zero_ac_branch_rows = empty_i32
             if live_br_rows.size:
                 br_r = branch[live_br_rows, BRANCH_COLS["r"]]
                 br_x = branch[live_br_rows, BRANCH_COLS["x"]]
-                cand_mask = ac_small_impedance_branch_mask(br_r, br_x, thr) & (live_br_i != live_br_j)
+                br_small_all = ac_small_impedance_branch_mask(br_r, br_x, thr)
+                # 两端已被闭合开关缩并至同超级母线的零/小阻线路先剥离，保留其对地充电电纳并在回填阶段与并行闭合开关联合分流
+                br_collapsed = br_small_all & (live_br_i == live_br_j)
+                if np.any(br_collapsed):
+                    self._collapsed_zero_ac_branch_rows = live_br_rows[br_collapsed].astype(np.int32, copy=False)
+                    b_col = branch[self._collapsed_zero_ac_branch_rows, BRANCH_COLS["b"]]
+                    nz_bc = np.abs(b_col) > 1e-12
+                    if np.any(nz_bc):
+                        za_c = live_br_i[br_collapsed][nz_bc]
+                        row_parts.append(za_c)
+                        col_parts.append(za_c)
+                        data_parts.append(1j * b_col[nz_bc])
+                    keep_nc = ~br_collapsed
+                    live_br_rows = live_br_rows[keep_nc]
+                    live_br_i = live_br_i[keep_nc]
+                    live_br_j = live_br_j[keep_nc]
+                    br_r = br_r[keep_nc]
+                    br_x = br_x[keep_nc]
+                    br_small_all = br_small_all[keep_nc]
+                cand_mask = br_small_all & (live_br_i != live_br_j)
                 if np.any(cand_mask):
                     br_cand_pos = np.flatnonzero(cand_mask).astype(np.int32)
                     br_force_zero = (np.abs(br_r[br_cand_pos]) <= 1e-12) & (np.abs(br_x[br_cand_pos]) <= 1e-12)
@@ -1568,6 +1594,7 @@ class ACPowerFlowCalc:
         live_tr_j = empty_i32
         tr_cand_pos = empty_i32
         tr_force_zero = np.zeros(0, dtype=bool)
+        self._collapsed_zero_ac_transformer_rows = empty_i32
         if transformer.size:
             i_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["i_node"]], allow_missing=True)
             j_rows = self._ppc_node_rows(transformer[:, TRANSFORMER_COLS["j_node"]], allow_missing=True)
@@ -1586,9 +1613,28 @@ class ACPowerFlowCalc:
                 tr_x = transformer[live_tr_rows, TRANSFORMER_COLS["x"]]
                 tr_tap = transformer[live_tr_rows, TRANSFORMER_COLS["tap"]]
                 tr_shift = transformer[live_tr_rows, TRANSFORMER_COLS["shift"]]
-                cand_mask = ac_small_impedance_transformer_mask(tr_r, tr_x, tr_tap, tr_shift, thr) & (
-                    live_tr_i != live_tr_j
-                )
+                tr_small_all = ac_small_impedance_transformer_mask(tr_r, tr_x, tr_tap, tr_shift, thr)
+                tr_collapsed = tr_small_all & (live_tr_i == live_tr_j)
+                if np.any(tr_collapsed):
+                    self._collapsed_zero_ac_transformer_rows = live_tr_rows[tr_collapsed].astype(np.int32, copy=False)
+                    y_sh_col = (
+                        transformer[self._collapsed_zero_ac_transformer_rows, TRANSFORMER_COLS["gt"]]
+                        + 1j * transformer[self._collapsed_zero_ac_transformer_rows, TRANSFORMER_COLS["bt"]]
+                    )
+                    nz_shc = np.abs(y_sh_col) > 1e-12
+                    if np.any(nz_shc):
+                        za_tc = live_tr_i[tr_collapsed][nz_shc]
+                        row_parts.append(za_tc)
+                        col_parts.append(za_tc)
+                        data_parts.append(y_sh_col[nz_shc])
+                    keep_tnc = ~tr_collapsed
+                    live_tr_rows = live_tr_rows[keep_tnc]
+                    live_tr_i = live_tr_i[keep_tnc]
+                    live_tr_j = live_tr_j[keep_tnc]
+                    tr_r = tr_r[keep_tnc]
+                    tr_x = tr_x[keep_tnc]
+                    tr_small_all = tr_small_all[keep_tnc]
+                cand_mask = tr_small_all & (live_tr_i != live_tr_j)
                 if np.any(cand_mask):
                     tr_cand_pos = np.flatnonzero(cand_mask).astype(np.int32)
                     tr_force_zero = (np.abs(tr_r[tr_cand_pos]) <= 1e-12) & (np.abs(tr_x[tr_cand_pos]) <= 1e-12)
@@ -4896,7 +4942,7 @@ class ACPowerFlowCalc:
         if self.active_node_rows.size:
             active_bus[self.active_node_rows] = True
 
-        solved_by_type = {0: set(), 1: set(), 2: set()}
+        solved_by_type = {0: set(), 1: set(), 2: set(), 3: set(), 4: set()}
         if self.zero_idx.size and self.zero_type.size:
             for z_t, z_r in zip(self.zero_type.tolist(), self.zero_idx.tolist()):
                 if z_t in solved_by_type:
@@ -4932,8 +4978,63 @@ class ACPowerFlowCalc:
                 miss_row.append(r_idx)
                 miss_u.append(u_r)
                 miss_v.append(v_r)
+        # 纳入两端缩并至同超级母线的零/小阻线路 (edge_code=3) 与单位变比变压器 (edge_code=4)，与闭合开关联合分流
+        collapsed_br_set: set[int] = set()
+        collapsed_tr_set: set[int] = set()
+        for edge_code, col_attr, tbl, cols, target_set in (
+            (3, "_collapsed_zero_ac_branch_rows", branch, BRANCH_COLS, collapsed_br_set),
+            (4, "_collapsed_zero_ac_transformer_rows", transformer, TRANSFORMER_COLS, collapsed_tr_set),
+        ):
+            col_rows = getattr(self, col_attr, None)
+            if col_rows is None or len(col_rows) == 0 or tbl is None or not tbl.size:
+                continue
+            i_rows = self._ppc_node_rows(tbl[:, cols["i_node"]], allow_missing=True)
+            j_rows = self._ppc_node_rows(tbl[:, cols["j_node"]], allow_missing=True)
+            for r_idx in np.asarray(col_rows, dtype=np.int64).tolist():
+                if r_idx < 0 or r_idx >= tbl.shape[0] or r_idx in solved_by_type[edge_code]:
+                    continue
+                if tbl[r_idx, cols["run_stat"]] != 1:
+                    continue
+                u_r = int(i_rows[r_idx])
+                v_r = int(j_rows[r_idx])
+                if u_r < 0 or v_r < 0 or u_r == v_r or not (active_bus[u_r] and active_bus[v_r]):
+                    continue
+                target_set.add(r_idx)
+                miss_type.append(edge_code)
+                miss_row.append(r_idx)
+                miss_u.append(u_r)
+                miss_v.append(v_r)
         if not miss_row:
             return
+
+        # 幂等清零本次待反算的缩并零阻边旧潮流列，避免多能耦合重调时残留旧值
+        for ec, r_idx in zip(miss_type, miss_row):
+            if ec == 0:
+                zero_branch[r_idx, ZERO_BRANCH_COLS["p"]] = 0.0
+                zero_branch[r_idx, ZERO_BRANCH_COLS["q"]] = 0.0
+                zero_branch[r_idx, ZERO_BRANCH_COLS["current"]] = 0.0
+            elif ec == 1:
+                switch[r_idx, SWITCH_COLS["p"]] = 0.0
+                switch[r_idx, SWITCH_COLS["q"]] = 0.0
+                switch[r_idx, SWITCH_COLS["current"]] = 0.0
+            elif ec == 2:
+                breaker[r_idx, SWITCH_COLS["p"]] = 0.0
+                breaker[r_idx, SWITCH_COLS["q"]] = 0.0
+                breaker[r_idx, SWITCH_COLS["current"]] = 0.0
+            elif ec == 3:
+                branch[r_idx, BRANCH_COLS["i_p"]] = 0.0
+                branch[r_idx, BRANCH_COLS["i_q"]] = 0.0
+                branch[r_idx, BRANCH_COLS["j_p"]] = 0.0
+                branch[r_idx, BRANCH_COLS["j_q"]] = 0.0
+                branch[r_idx, BRANCH_COLS["i_c"]] = 0.0
+                branch[r_idx, BRANCH_COLS["j_c"]] = 0.0
+            elif ec == 4:
+                transformer[r_idx, TRANSFORMER_COLS["i_p"]] = 0.0
+                transformer[r_idx, TRANSFORMER_COLS["i_q"]] = 0.0
+                transformer[r_idx, TRANSFORMER_COLS["j_p"]] = 0.0
+                transformer[r_idx, TRANSFORMER_COLS["j_q"]] = 0.0
+                transformer[r_idx, TRANSFORMER_COLS["i_c"]] = 0.0
+                transformer[r_idx, TRANSFORMER_COLS["j_c"]] = 0.0
 
         # 统计各原始物理节点向闭合零阻抗子网净注入的复功率 S_net = S_gen - S_load - S_consume - S_out
         s_net = np.zeros(n_bus, dtype=np.complex128)
@@ -4961,10 +5062,17 @@ class ACPowerFlowCalc:
                 # 导纳型 shunt_p/q 为消耗；SHUNT_Q/V 的 shunt_p 为消耗、shunt_q 为发出注入
                 s_sh = -sp + 1j * np.where(is_adm, -sq, sq)
                 np.add.at(s_net, sh_rows[ok], s_sh)
-        for tbl, cols in ((branch, BRANCH_COLS), (transformer, TRANSFORMER_COLS)):
+        for tbl, cols, skip_set in (
+            (branch, BRANCH_COLS, collapsed_br_set),
+            (transformer, TRANSFORMER_COLS, collapsed_tr_set),
+        ):
             if tbl is None or not tbl.size:
                 continue
             live_e = tbl[:, cols["run_stat"]] == 1
+            if skip_set:
+                live_e = live_e.copy()
+                for c_r in skip_set:
+                    live_e[c_r] = False
             if not np.any(live_e):
                 continue
             er = np.flatnonzero(live_e)
@@ -4976,6 +5084,18 @@ class ACPowerFlowCalc:
                 np.add.at(s_net, ir[oki], -(tbl[er[oki], cols["i_p"]] + 1j * tbl[er[oki], cols["i_q"]]))
             if np.any(okj):
                 np.add.at(s_net, jr[okj], -(tbl[er[okj], cols["j_p"]] + 1j * tbl[er[okj], cols["j_q"]]))
+        # 缩并零/小阻线路的对地充电电纳 b/2 与单位变比变压器的励磁导纳 gt+j*bt 已计入主潮流导纳，在此扣除其对节点净注入
+        for ec, r_idx, u_r, v_r in zip(miss_type, miss_row, miss_u, miss_v):
+            if ec == 3:
+                b_val = float(branch[r_idx, BRANCH_COLS["b"]])
+                if abs(b_val) > 1e-12:
+                    s_net[u_r] += 0.5j * b_val * (float(bus[u_r, BUS_COLS["voltage"]]) ** 2)
+                    s_net[v_r] += 0.5j * b_val * (float(bus[v_r, BUS_COLS["voltage"]]) ** 2)
+            elif ec == 4:
+                gt_val = float(transformer[r_idx, TRANSFORMER_COLS["gt"]])
+                bt_val = float(transformer[r_idx, TRANSFORMER_COLS["bt"]])
+                if abs(gt_val) > 1e-12 or abs(bt_val) > 1e-12:
+                    s_net[u_r] -= (gt_val - 1j * bt_val) * (float(bus[u_r, BUS_COLS["voltage"]]) ** 2)
         if three_winding_transformer is not None and three_winding_transformer.size:
             cols3 = THREE_WINDING_TRANSFORMER_COLS
             live_3 = three_winding_transformer[:, cols3["run_stat"]] == 1
@@ -5048,12 +5168,38 @@ class ACPowerFlowCalc:
             1: (switch, SWITCH_COLS["p"], SWITCH_COLS["q"], SWITCH_COLS["current"]),
             2: (breaker, SWITCH_COLS["p"], SWITCH_COLS["q"], SWITCH_COLS["current"]),
         }
-        for k_idx, (ec, r_idx) in enumerate(zip(miss_type, miss_row)):
-            tbl, pc, qc, cc = tables_map[ec]
+        for k_idx, (ec, r_idx, u_r, v_r) in enumerate(zip(miss_type, miss_row, miss_u, miss_v)):
             sf = s_flows[k_idx]
-            tbl[r_idx, pc] = float(sf.real)
-            tbl[r_idx, qc] = float(sf.imag)
-            tbl[r_idx, cc] = float(i_flows[k_idx])
+            if ec in tables_map:
+                tbl, pc, qc, cc = tables_map[ec]
+                tbl[r_idx, pc] = float(sf.real)
+                tbl[r_idx, qc] = float(sf.imag)
+                tbl[r_idx, cc] = float(i_flows[k_idx])
+            elif ec == 3:
+                b_val = float(branch[r_idx, BRANCH_COLS["b"]])
+                vu_v = float(bus[u_r, BUS_COLS["voltage"]])
+                vv_v = float(bus[v_r, BUS_COLS["voltage"]])
+                s_ij = sf - 0.5j * b_val * (vu_v * vu_v)
+                s_ji = -sf - 0.5j * b_val * (vv_v * vv_v)
+                branch[r_idx, BRANCH_COLS["i_p"]] = float(s_ij.real)
+                branch[r_idx, BRANCH_COLS["i_q"]] = float(s_ij.imag)
+                branch[r_idx, BRANCH_COLS["j_p"]] = float(s_ji.real)
+                branch[r_idx, BRANCH_COLS["j_q"]] = float(s_ji.imag)
+                branch[r_idx, BRANCH_COLS["i_c"]] = float(abs(s_ij) / vu_v) if vu_v > self.min_voltage else 0.0
+                branch[r_idx, BRANCH_COLS["j_c"]] = float(abs(s_ji) / vv_v) if vv_v > self.min_voltage else 0.0
+            elif ec == 4:
+                gt_val = float(transformer[r_idx, TRANSFORMER_COLS["gt"]])
+                bt_val = float(transformer[r_idx, TRANSFORMER_COLS["bt"]])
+                vu_v = float(bus[u_r, BUS_COLS["voltage"]])
+                vv_v = float(bus[v_r, BUS_COLS["voltage"]])
+                s_ij = sf + (gt_val - 1j * bt_val) * (vu_v * vu_v)
+                s_ji = -sf
+                transformer[r_idx, TRANSFORMER_COLS["i_p"]] = float(s_ij.real)
+                transformer[r_idx, TRANSFORMER_COLS["i_q"]] = float(s_ij.imag)
+                transformer[r_idx, TRANSFORMER_COLS["j_p"]] = float(s_ji.real)
+                transformer[r_idx, TRANSFORMER_COLS["j_q"]] = float(s_ji.imag)
+                transformer[r_idx, TRANSFORMER_COLS["i_c"]] = float(abs(s_ij) / vu_v) if vu_v > self.min_voltage else 0.0
+                transformer[r_idx, TRANSFORMER_COLS["j_c"]] = float(abs(s_ji) / vv_v) if vv_v > self.min_voltage else 0.0
 
 def print_ac_result(calc: ACPowerFlowCalc, rc: int) -> None:
     for isl in calc.skipped_islands:

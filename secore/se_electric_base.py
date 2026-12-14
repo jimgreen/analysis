@@ -1306,9 +1306,9 @@ class BaseElectricStateEstimator:
         scale_rows = scale[candidate_mask][keep]
         raw_vals = np.asarray(table.value, dtype=np.float64)[rows]
         norm_row_mask = getattr(table, "_normalized_row_mask", None)
-        if bool(getattr(table, "normalized", False) or getattr(self.measurements, "normalized", False)):
-            values = raw_vals.copy()
-        elif norm_row_mask is not None and len(norm_row_mask) > 0:
+        if norm_row_mask is not None and len(norm_row_mask) > 0:
+            # 优先核验逐行标幺化掩码：容器 normalized=True 仅表示在线有效行已完成标幺化，
+            # 历史失活（valid=False）行仍可能是原始有名值，必须逐行按 _normalized_row_mask 区分缩放
             nm_arr = np.asarray(norm_row_mask, dtype=bool)
             already_norm = np.zeros(rows.size, dtype=bool)
             in_nm = rows < int(nm_arr.size)
@@ -1321,6 +1321,8 @@ class BaseElectricStateEstimator:
                 where=np.abs(scale_rows) > 1e-12,
             )
             values = np.where(already_norm, raw_vals, scaled_vals)
+        elif bool(getattr(table, "normalized", False) or getattr(self.measurements, "normalized", False)):
+            values = raw_vals.copy()
         else:
             values = np.divide(
                 raw_vals,

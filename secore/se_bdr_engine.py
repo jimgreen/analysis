@@ -729,7 +729,12 @@ def compute_electric_fast_row_thresholds(
         ),
         )
     else:
-        fast_norm = np.abs(np.asarray(res_obj.residual, dtype=np.float64)) * np.sqrt(np.maximum(w_cur, 0.0))
+        w_cur_safe = np.where(np.isfinite(w_cur) & (w_cur > 0.0), w_cur, 0.0)
+        fast_norm = np.where(
+            w_cur_safe > 0.0,
+            np.abs(np.asarray(res_obj.residual, dtype=np.float64)),
+            0.0,
+        ) * np.sqrt(w_cur_safe)
         fast_crit = None
     not_crit = (~fast_crit) if fast_crit is not None else True
     if base_is_pseudo is not None:
@@ -3542,7 +3547,8 @@ def run_electric_identify_bad_data(
             else cached_factor
         )
     if result.H is None:
-        result.H = estimator.jacobian_sparse(result.x, plan_tables)
+        H_recomp = estimator.jacobian_sparse(result.x, plan_tables)
+        result.H = clone_csr_data_shallow(H_recomp) if issparse(H_recomp) else H_recomp
         cached_factor = None
         cached_lin_factor = None
     if result.gain is None and cached_factor is None and cached_lin_factor is None:

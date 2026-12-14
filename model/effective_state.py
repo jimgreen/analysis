@@ -25,7 +25,8 @@ _KNOWN_REFERENCE_ALIASES = {
     "heatsource2": ("HeatSource2", "HeatSource"),
     "heatload": ("HeatLoad", "HeatLoad2"),
     "heatload2": ("HeatLoad2", "HeatLoad"),
-    "heatstorage": ("HeatStorage",),
+    "heatstorage": ("HeatStorage", "HeatStorage2"),
+    "heatstorage2": ("HeatStorage2", "HeatStorage"),
     "gasunit": ("GasUnit", "GasSource"),
     "gassource": ("GasSource",),
     "gasload": ("GasLoad",),
@@ -108,7 +109,12 @@ def _reference_target(column_name: str, aliases: Mapping[str, str]) -> Optional[
 def _table_aliases(rows: Mapping[str, Mapping[str, Any]]) -> Dict[str, str]:
     aliases: Dict[str, str] = {}
     for table_name in rows:
-        aliases.setdefault(_normalized_name(table_name), str(table_name))
+        t_str = str(table_name)
+        aliases.setdefault(_normalized_name(t_str), t_str)
+        if "::" in t_str:
+            base_t = t_str.split("::", 1)[0].strip()
+            if base_t:
+                aliases.setdefault(_normalized_name(base_t), t_str)
     for alias, candidates in _KNOWN_REFERENCE_ALIASES.items():
         if alias in aliases:
             continue

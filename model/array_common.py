@@ -423,10 +423,34 @@ class LazyNameArray:
 
 def _rows_for(data: Dict, table_name: str):
     table = data.get(table_name)
-    if not table:
+    seg_prefix = f"{table_name}::"
+    seg_tables = [tbl for k, tbl in data.items() if isinstance(k, str) and k.startswith(seg_prefix) and tbl]
+    if not table and not seg_tables:
         return {}, []
-    columns = {str(name): pos for pos, name in enumerate(table.get("header_list", []))}
-    return columns, EFileTableRows(table.get("rows", []), columns)
+    if not seg_tables:
+        columns = {str(name): pos for pos, name in enumerate(table.get("header_list", []))}
+        return columns, EFileTableRows(table.get("rows", []), columns)
+    all_tables = ([table] if table else []) + seg_tables
+    merged_hdr: List[str] = []
+    hdr_set = set()
+    for tbl in all_tables:
+        for col in tbl.get("header_list", []):
+            cs = str(col)
+            if cs not in hdr_set:
+                hdr_set.add(cs)
+                merged_hdr.append(cs)
+    columns = {name: pos for pos, name in enumerate(merged_hdr)}
+    merged_rows: List[List[Any]] = []
+    for tbl in all_tables:
+        t_hdr = [str(c) for c in tbl.get("header_list", [])]
+        t_rows = tbl.get("rows", [])
+        if t_hdr == merged_hdr:
+            merged_rows.extend(list(r) for r in t_rows)
+        else:
+            pos_map = [t_hdr.index(c) if c in t_hdr else -1 for c in merged_hdr]
+            for r in t_rows:
+                merged_rows.append([r[p] if 0 <= p < len(r) else "" for p in pos_map])
+    return columns, EFileTableRows(merged_rows, columns)
 
 
 def _cell(row, col, default=""):

@@ -1731,8 +1731,8 @@ class MultiEnergyEstimatorMixin:
         for plan_inj in self.multi_energy_se_coupling_plans:
             for ep_inj in (getattr(plan_inj, "t1", None), getattr(plan_inj, "t2", None), getattr(plan_inj, "dependent", None)):
                 dom_inj = getattr(ep_inj, "domain", None)
-                dt_inj = str(getattr(ep_inj, "device_type", "") or "").strip()
-                if dom_inj in self.fluid_estimators and dt_inj.endswith(("Source", "Unit", "Generator", "Pump", "Compressor", "Electrolyzer")):
+                dt_inj = self._normalize_fluid_device_type(str(getattr(ep_inj, "device_type", "") or "").strip())
+                if dom_inj in self.fluid_estimators and dt_inj.endswith(("Source", "Unit", "Generator", "Pump", "Compressor", "Electrolyzer", "Storage")):
                     inj_fluid_domains.add(dom_inj)
         for fname_inj, fest_inj in self.fluid_estimators.items():
             want_inj = fname_inj in inj_fluid_domains
@@ -9035,6 +9035,9 @@ class MultiEnergyEstimatorMixin:
                     self._last_estimate_cholmod_factor = None
                     self._last_estimate_linear_factor = None
                     self._last_factor_snapshot = None
+                    self._last_estimate_aat_runtime = None
+                    self._me_local_block_csr_cache = None
+                    self._multi_energy_observability_cache = None
                 if _fe_res is not None and bool(getattr(_fe_res, "converged", False)):
                     if int(_fe_res.residual.size) == int(self._multi_energy_measurement_table.idx.size):
                         # 对齐多能重编 idx 的测量表、0.5*sum(w*r^2) 目标口径与保护掩码契约
@@ -9064,6 +9067,9 @@ class MultiEnergyEstimatorMixin:
                         self._last_estimate_cholmod_factor = None
                         self._last_estimate_linear_factor = None
                         self._last_factor_snapshot = None
+                        self._last_estimate_aat_runtime = None
+                        self._me_local_block_csr_cache = None
+                        self._multi_energy_observability_cache = None
                         self.multi_energy_estimate_result = _me_wrapped
                         result = _me_wrapped
             if result is None:
@@ -9871,6 +9877,15 @@ class MultiEnergyEstimatorMixin:
                     self._last_estimate_cholmod_factor = None
                     self._last_estimate_linear_factor = None
                     self._last_factor_snapshot = None
+                    self._last_estimate_aat_runtime = None
+                    if getattr(self, "_bdr_shared_aat_holder", None) is not None:
+                        _sh_hm0 = self._bdr_shared_aat_holder
+                        if isinstance(_sh_hm0, dict):
+                            _s_hm0 = _sh_hm0.get("solver")
+                            if _s_hm0 is not None and hasattr(_s_hm0, "invalidate_cached_factor"):
+                                _s_hm0.invalidate_cached_factor()
+                        elif hasattr(_sh_hm0, "invalidate_cached_factor"):
+                            _sh_hm0.invalidate_cached_factor()
                     hub_me_res._from_huber_warmup = True
                     hub_me_res._wls_init_obj = wls_init_obj
                     result = hub_me_res
@@ -10637,6 +10652,15 @@ class MultiEnergyEstimatorMixin:
                     self._last_estimate_cholmod_factor = None
                     self._last_estimate_linear_factor = None
                     self._last_factor_snapshot = None
+                    self._last_estimate_aat_runtime = None
+                    if getattr(self, "_bdr_shared_aat_holder", None) is not None:
+                        _sh_sm = self._bdr_shared_aat_holder
+                        if isinstance(_sh_sm, dict):
+                            _s_sm = _sh_sm.get("solver")
+                            if _s_sm is not None and hasattr(_s_sm, "invalidate_cached_factor"):
+                                _s_sm.invalidate_cached_factor()
+                        elif hasattr(_sh_sm, "invalidate_cached_factor"):
+                            _sh_sm.invalidate_cached_factor()
                     if sec_me_fin.converged:
                         sec_me_fin._robust_reweighted_converged = True
                         out_res_me = sec_me_fin
@@ -12385,6 +12409,14 @@ class MultiEnergyEstimatorMixin:
                             self._last_estimate_linear_factor = None
                             self._last_factor_snapshot = None
                             self._last_estimate_aat_runtime = None
+                            if getattr(self, "_bdr_shared_aat_holder", None) is not None:
+                                _sh_hmf = self._bdr_shared_aat_holder
+                                if isinstance(_sh_hmf, dict):
+                                    _s_hmf = _sh_hmf.get("solver")
+                                    if _s_hmf is not None and hasattr(_s_hmf, "invalidate_cached_factor"):
+                                        _s_hmf.invalidate_cached_factor()
+                                elif hasattr(_sh_hmf, "invalidate_cached_factor"):
+                                    _sh_hmf.invalidate_cached_factor()
                             alm_me_res = hub_me_fin
                             break
                         _restore_fluid_masks(snap_me_hub)

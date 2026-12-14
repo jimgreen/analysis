@@ -850,9 +850,22 @@ class DCPowerFlowCalc:
         append_zero_edges("break", self.ppc.get("break"), DC_BREAK_COLS, 2)
 
         # 将满足 |r| < zero_impedance_threshold 的直流支路安全纳入零阻抗支路体系 (type_code=3)
+        self._collapsed_zero_branch_rows = np.empty(0, dtype=np.int32)
         dc_thr = float(getattr(self, "zero_impedance_threshold", 0.0))
         if self.branch_idx.size:
-            small_r_cand = dc_small_impedance_branch_mask(self.branch_r, dc_thr) & (self.branch_i != self.branch_j)
+            small_r_all = dc_small_impedance_branch_mask(self.branch_r, dc_thr)
+            # 两端已因闭合开关缩并至同一超级母线的零/小电阻线路直接剥离并记录，
+            # 防止进入 1/r 或触发 ValueError(r=0.0)，后在回填阶段与并行闭合开关联合分流
+            collapsed_small_r = small_r_all & (self.branch_i == self.branch_j)
+            if np.any(collapsed_small_r):
+                self._collapsed_zero_branch_rows = self.branch_idx[collapsed_small_r].astype(np.int32, copy=False)
+                keep_nc = ~collapsed_small_r
+                self.branch_idx = self.branch_idx[keep_nc]
+                self.branch_i = self.branch_i[keep_nc]
+                self.branch_j = self.branch_j[keep_nc]
+                self.branch_r = self.branch_r[keep_nc]
+                small_r_all = small_r_all[keep_nc]
+            small_r_cand = small_r_all & (self.branch_i != self.branch_j)
             if np.any(small_r_cand):
                 cand_pos = np.flatnonzero(small_r_cand).astype(np.int32)
                 controlled_dc = np.zeros(self.N, dtype=bool)
@@ -2353,7 +2366,7 @@ class DCPowerFlowCalc:
                     out[k] = r
             return out
 
-        solved_by_type = {0: set(), 1: set(), 2: set()}
+        solved_by_type = {0: set(), 1: set(), 2: set(), 3: set()}
         if self.zero_i.size and hasattr(self, "_zero_type_code"):
             for z_t, z_r in zip(self._zero_type_code.tolist(), self.zero_dev_idx.tolist()):
                 if int(z_t) in solved_by_type:
@@ -2389,8 +2402,44 @@ class DCPowerFlowCalc:
                 miss_row.append(r_idx)
                 miss_u.append(u_r)
                 miss_v.append(v_r)
+        # 纳入两端缩并至同超级母线的零/小电阻直流线路，与并联闭合开关联合分流
+        collapsed_br_set: set[int] = set()
+        col_br_rows = getattr(self, "_collapsed_zero_branch_rows", None)
+        if col_br_rows is not None and len(col_br_rows) > 0 and branch.size:
+            bi_all = _map_bus_rows(branch[:, DC_BRANCH_COLS["i_node"]])
+            bj_all = _map_bus_rows(branch[:, DC_BRANCH_COLS["j_node"]])
+            for r_idx in np.asarray(col_br_rows, dtype=np.int64).tolist():
+                if r_idx < 0 or r_idx >= branch.shape[0] or r_idx in solved_by_type[3]:
+                    continue
+                if branch[r_idx, DC_BRANCH_COLS["run_stat"]] != 1:
+                    continue
+                u_r = int(bi_all[r_idx])
+                v_r = int(bj_all[r_idx])
+                if u_r < 0 or v_r < 0 or u_r == v_r or not (active_bus[u_r] and active_bus[v_r]):
+                    continue
+                collapsed_br_set.add(r_idx)
+                miss_type.append(3)
+                miss_row.append(r_idx)
+                miss_u.append(u_r)
+                miss_v.append(v_r)
         if not miss_row:
             return
+
+        # 幂等清零本次待反算的缩并零阻边旧潮流列，避免多能耦合重调时叠加历史残留
+        for ec, r_idx in zip(miss_type, miss_row):
+            if ec == 0:
+                zero_branch[r_idx, DC_ZERO_BRANCH_COLS["p"]] = 0.0
+                zero_branch[r_idx, DC_ZERO_BRANCH_COLS["current"]] = 0.0
+            elif ec == 1:
+                switch[r_idx, DC_SWITCH_COLS["p"]] = 0.0
+                switch[r_idx, DC_SWITCH_COLS["current"]] = 0.0
+            elif ec == 2:
+                breaker[r_idx, DC_BREAK_COLS["p"]] = 0.0
+                breaker[r_idx, DC_BREAK_COLS["current"]] = 0.0
+            elif ec == 3:
+                branch[r_idx, DC_BRANCH_COLS["i_p"]] = 0.0
+                branch[r_idx, DC_BRANCH_COLS["j_p"]] = 0.0
+                branch[r_idx, DC_BRANCH_COLS["current"]] = 0.0
 
         p_net = np.zeros(n_bus, dtype=np.float64)
         if gen.size:
@@ -2411,6 +2460,10 @@ class DCPowerFlowCalc:
                     np.add.at(p_net, nb[ok], -load[lr[ok], DC_LOAD_COLS["p"]])
         if branch.size:
             b_live = branch[:, DC_BRANCH_COLS["run_stat"]] == 1
+            if collapsed_br_set:
+                b_live = b_live.copy()
+                for c_r in collapsed_br_set:
+                    b_live[c_r] = False
             if np.any(b_live):
                 br = np.flatnonzero(b_live)
                 ir = _map_bus_rows(branch[br, DC_BRANCH_COLS["i_node"]])
@@ -2475,9 +2528,15 @@ class DCPowerFlowCalc:
             2: (breaker, DC_BREAK_COLS),
         }
         for k_idx, (ec, r_idx) in enumerate(zip(miss_type, miss_row)):
-            tbl, cols = tables_map[ec]
-            tbl[r_idx, cols["p"]] = float(p_flows[k_idx])
-            tbl[r_idx, cols["current"]] = float(i_flows[k_idx])
+            if ec in tables_map:
+                tbl, cols = tables_map[ec]
+                tbl[r_idx, cols["p"]] = float(p_flows[k_idx])
+                tbl[r_idx, cols["current"]] = float(i_flows[k_idx])
+            elif ec == 3:
+                pf = float(p_flows[k_idx])
+                branch[r_idx, DC_BRANCH_COLS["i_p"]] = pf
+                branch[r_idx, DC_BRANCH_COLS["j_p"]] = -pf
+                branch[r_idx, DC_BRANCH_COLS["current"]] = float(i_flows[k_idx])
     def _write_ppc_result_to_network(self) -> None:
         """Copy ppc results back to an optional DCPowerNetwork object."""
         network = getattr(self, "_network_writeback", None)

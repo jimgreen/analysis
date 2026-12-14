@@ -807,7 +807,8 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
                         self._build_device_maps(install_views=False)
                         self.meas_ppc = getattr(delegate, "meas_ppc", self.meas_ppc)
                     else:
-                        self._finalize_electric_prepare(time.perf_counter())
+                        if not self._try_delegate_uncoupled_single_side():
+                            self._finalize_electric_prepare(time.perf_counter())
                 stage_start = time.perf_counter()
                 self._prepare_fluid_estimators()
                 self._record_profile_time("init.prepare_fluid_estimators", time.perf_counter() - stage_start)

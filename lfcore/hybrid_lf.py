@@ -2954,9 +2954,18 @@ class HybridPowerFlowCalc:
             collection[name].flow = value
             if new_src_hp is not None:
                 collection[name].heat_power = new_src_hp
-        # 若从属流量源与同节点压控源并列（balance_row < 0），流量源注入增加量需从同节点其他压控源扣减以严守节点流量守恒
+        # 若从属流量源与同节点压控源并列（balance_row < 0），流量源注入增加量需从同节点其他压控源扣减以严守节点流量守恒；
+        # 若为 steam_electric 耦合，该增量已在蒸汽水力-热力联立 commit_state 中计入，严禁二次重复扣减
         delta_src = float(value) - old_src_flow
-        if endpoint.balance_row < 0 and abs(delta_src) > 1.0e-12:
+        already_in_steam_commit_src = bool(
+            network.steam
+            and any(
+                getattr(p_ck, "steam_electric", False)
+                and getattr(p_ck, "dependent", None) is endpoint
+                for p_ck in getattr(self, "energy_coupling_plans", ())
+            )
+        )
+        if endpoint.balance_row < 0 and abs(delta_src) > 1.0e-12 and not already_in_steam_commit_src:
             src_node = int(network.source_node_pos[pos_src])
             p_mask_s = (network.source_node_pos == src_node) & network.source_is_pressure_controlled
             if 0 <= pos_src < p_mask_s.size:
@@ -5061,16 +5070,20 @@ class HybridPowerFlowCalc:
                     if int(device.idx) == device_idx:
                         return float(calc.pressure[pos]), "pressure"
             # 支持受控流体边设备（*Pump / *Compressor / *PressureReducer / *Valve / *Pipe）结果查询
-            edge_kind_target = None
-            if norm_dt_tr.endswith(("Pump", "Compressor", "PressureReducer")):
-                edge_kind_target = "CONTROLLER"
+            edge_kind_targets = None
+            if norm_dt_tr.endswith("Pump"):
+                edge_kind_targets = {"PUMP", "CONTROLLER"}
+            elif norm_dt_tr.endswith("Compressor"):
+                edge_kind_targets = {"COMPRESSOR", "CONTROLLER"}
+            elif norm_dt_tr.endswith("PressureReducer"):
+                edge_kind_targets = {"PRESSURE_REDUCER", "PRESSUREREDUCER", "CONTROLLER"}
             elif norm_dt_tr.endswith("Valve"):
-                edge_kind_target = "VALVE"
+                edge_kind_targets = {"VALVE"}
             elif norm_dt_tr.endswith("Pipe"):
-                edge_kind_target = "PIPE"
-            if edge_kind_target is not None:
+                edge_kind_targets = {"PIPE"}
+            if edge_kind_targets is not None:
                 for pos, edge in enumerate(network.edges):
-                    if str(getattr(edge, "kind", "")).upper() == edge_kind_target and int(edge.idx) == device_idx:
+                    if str(getattr(edge, "kind", "")).upper() in edge_kind_targets and int(edge.idx) == device_idx:
                         if pos < len(calc.edge_flow):
                             return float(calc.edge_flow[pos]), "flow"
             return None, ""
@@ -6475,6 +6488,36 @@ class HybridPowerFlowCalc:
 
         self._apply_final_coupling_endpoint_controls(ac_result, dc_result)
 
+        # 多能耦合终态端点控制可能改写 ac_result / dc_result 的 gen / load 及同母线平衡机出力，
+        # 需重算缩并闭合开关/断路器/零阻抗支路 KCL 潮流，确保耦合功率在物理母线间严格守恒。
+        if self.energy_coupling_plans:
+            if self.ac_calc is not None and isinstance(ac_result, dict) and ac_result:
+                self.ac_calc._backfill_collapsed_ac_zero_edges(
+                    bus=ac_result["bus"],
+                    gen=ac_result["gen"],
+                    load=ac_result["load"],
+                    shunt=ac_result["shunt"],
+                    branch=ac_result["branch"],
+                    transformer=ac_result["transformer"],
+                    three_winding_transformer=ac_result["three_winding_transformer"],
+                    zero_branch=ac_result["zero_branch"],
+                    switch=ac_result["switch"],
+                    breaker=ac_result["break"],
+                    acac=ac_result["acac"],
+                )
+            if self.dc_calc is not None and isinstance(dc_result, dict) and dc_result:
+                self.dc_calc._backfill_collapsed_dc_zero_edges(
+                    bus=dc_result["bus"],
+                    branch=dc_result["branch"],
+                    load=dc_result["load"],
+                    gen=dc_result["gen"],
+                    zero_branch=dc_result["zero_branch"],
+                    switch=dc_result["switch"],
+                    breaker=dc_result["break"],
+                    dcdc=dc_result["dcdc"],
+                    node_lookup=self.dc_calc._build_node_lookup(),
+                )
+
         self._write_skipped_results_to_network()
 
         dcac_result = np.zeros((self.N_dcac, 5), dtype=np.float64)
@@ -6591,22 +6634,29 @@ class HybridPowerFlowCalc:
 
         self.ac_calc._external_ac_p_injection = p
         self.ac_calc._external_ac_q_injection = q
-        # 同步记录原始物理母线行维度的换流器交流注入，供闭合开关潮流反算精确计入
+        # 同步记录原始物理母线行维度的换流器交流注入（兼容 PPC 与对象双模式），供闭合开关潮流反算精确计入
         ac_bus_tbl = self.ac_calc.ppc.get("bus")
-        dcac_tbl = (getattr(self.network, "ppc", {}) or {}).get("dcac")
-        if ac_bus_tbl is not None and ac_bus_tbl.size and dcac_tbl is not None and dcac_tbl.size:
+        dcac_tbl = (getattr(self.network, "ppc", {}) or {}).get("dcac") if self._converter_ppc_mode else None
+        if ac_bus_tbl is not None and ac_bus_tbl.size:
             n_ac_bus = int(ac_bus_tbl.shape[0])
-            ac_node_rows = self.ac_calc._ppc_node_rows(
-                dcac_tbl[self.dcac_row_pos, DCAC_COLS["ac_node"]], allow_missing=True
-            )
-            ok_ac = (ac_node_rows >= 0) & (ac_node_rows < n_ac_bus)
-            bp = np.zeros(n_ac_bus, dtype=np.float64)
-            bq = np.zeros(n_ac_bus, dtype=np.float64)
-            if np.any(ok_ac):
-                np.add.at(bp, ac_node_rows[ok_ac], dcac[ok_ac, 1])
-                np.add.at(bq, ac_node_rows[ok_ac], dcac[ok_ac, 2])
-            self.ac_calc._external_ac_bus_p_injection = bp
-            self.ac_calc._external_ac_bus_q_injection = bq
+            ac_node_ids_arr = None
+            if self._converter_ppc_mode and dcac_tbl is not None and dcac_tbl.size and self.dcac_row_pos.size == self.N_dcac:
+                ac_node_ids_arr = dcac_tbl[self.dcac_row_pos, DCAC_COLS["ac_node"]]
+            elif not self._converter_ppc_mode and len(getattr(self, "dcac_devices", ())) == self.N_dcac:
+                ac_node_ids_arr = np.asarray([int(c.ac_node) for c in self.dcac_devices], dtype=np.int64)
+            if ac_node_ids_arr is not None:
+                ac_node_rows = self.ac_calc._ppc_node_rows(ac_node_ids_arr, allow_missing=True)
+                ok_ac = (ac_node_rows >= 0) & (ac_node_rows < n_ac_bus)
+                bp = np.zeros(n_ac_bus, dtype=np.float64)
+                bq = np.zeros(n_ac_bus, dtype=np.float64)
+                if np.any(ok_ac):
+                    np.add.at(bp, ac_node_rows[ok_ac], dcac[ok_ac, 1])
+                    np.add.at(bq, ac_node_rows[ok_ac], dcac[ok_ac, 2])
+                self.ac_calc._external_ac_bus_p_injection = bp
+                self.ac_calc._external_ac_bus_q_injection = bq
+            else:
+                self.ac_calc._external_ac_bus_p_injection = None
+                self.ac_calc._external_ac_bus_q_injection = None
         else:
             self.ac_calc._external_ac_bus_p_injection = None
             self.ac_calc._external_ac_bus_q_injection = None
@@ -6627,17 +6677,24 @@ class HybridPowerFlowCalc:
             minlength=self.dc_calc.N,
         )
         dc_bus_tbl = self.dc_calc.ppc.get("bus")
-        dcac_tbl = (getattr(self.network, "ppc", {}) or {}).get("dcac")
-        if dc_bus_tbl is not None and dc_bus_tbl.size and dcac_tbl is not None and dcac_tbl.size:
+        dcac_tbl = (getattr(self.network, "ppc", {}) or {}).get("dcac") if self._converter_ppc_mode else None
+        if dc_bus_tbl is not None and dc_bus_tbl.size:
             n_dc_bus = int(dc_bus_tbl.shape[0])
-            id_to_r = {int(bid): r for r, bid in enumerate(dc_bus_tbl[:, DC_BUS_COLS["idx"]].astype(np.int64, copy=False).tolist())}
-            dc_nids = dcac_tbl[self.dcac_row_pos, DCAC_COLS["dc_node"]].astype(np.int64, copy=False).tolist()
-            bp_dc = np.zeros(n_dc_bus, dtype=np.float64)
-            for k_d, nid in enumerate(dc_nids):
-                r_d = id_to_r.get(int(nid))
-                if r_d is not None:
-                    bp_dc[r_d] += float(dcac[k_d, 0])
-            self.dc_calc._external_dc_bus_p_injection = bp_dc
+            dc_nids = None
+            if self._converter_ppc_mode and dcac_tbl is not None and dcac_tbl.size and self.dcac_row_pos.size == self.N_dcac:
+                dc_nids = dcac_tbl[self.dcac_row_pos, DCAC_COLS["dc_node"]].astype(np.int64, copy=False).tolist()
+            elif not self._converter_ppc_mode and len(getattr(self, "dcac_devices", ())) == self.N_dcac:
+                dc_nids = [int(c.dc_node) for c in self.dcac_devices]
+            if dc_nids is not None:
+                id_to_r = {int(bid): r for r, bid in enumerate(dc_bus_tbl[:, DC_BUS_COLS["idx"]].astype(np.int64, copy=False).tolist())}
+                bp_dc = np.zeros(n_dc_bus, dtype=np.float64)
+                for k_d, nid in enumerate(dc_nids):
+                    r_d = id_to_r.get(int(nid))
+                    if r_d is not None:
+                        bp_dc[r_d] += float(dcac[k_d, 0])
+                self.dc_calc._external_dc_bus_p_injection = bp_dc
+            else:
+                self.dc_calc._external_dc_bus_p_injection = None
         else:
             self.dc_calc._external_dc_bus_p_injection = None
 

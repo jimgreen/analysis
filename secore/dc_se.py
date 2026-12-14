@@ -148,6 +148,7 @@ from secore.se_math import (
     check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
     clone_csr_data_shallow,
+    safe_weighted_normal_rhs,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_robust_outlier_norm_floor,
@@ -6492,7 +6493,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 woodbury_tried = True
                 start = time.perf_counter() if self.profile_enabled else None
-                rhs_wb = np.asarray(_woodbury_prev_H.T @ (weight * residual), dtype=np.float64).ravel()
+                rhs_wb = safe_weighted_normal_rhs(_woodbury_prev_H, weight, residual)
                 dx_wb, wb_solver_cand = solve_woodbury_after_row_removal(
                     _woodbury_prev_H,
                     _woodbury_prev_weights,
@@ -6532,7 +6533,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ):
                 is_local_probe = (wb_steps == 1 and prev_max_correction >= 5e-2)
                 start = time.perf_counter() if self.profile_enabled else None
-                rhs_wb = np.asarray(H.T @ (weight * residual), dtype=np.float64).ravel()
+                rhs_wb = safe_weighted_normal_rhs(H, weight, residual)
                 dx_wb = wb_solver.solve(rhs_wb)
                 if start is not None:
                     self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
@@ -6624,7 +6625,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 )
             ):
                 start = time.perf_counter() if self.profile_enabled else None
-                rhs_try = np.asarray(H.T @ (weight * residual), dtype=np.float64).ravel()
+                rhs_try = safe_weighted_normal_rhs(H, weight, residual)
                 dx_try = normal_solver.last_linear_factor(rhs_try)
                 if start is not None:
                     self._record_profile_time("solve.linear_solve", time.perf_counter() - start)

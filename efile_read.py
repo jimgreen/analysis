@@ -14,6 +14,35 @@ _LV_BLOCK_TAG_RE = re.compile(r"^(.*?)\s+lv\s*=\s*(\d+)\s*$")
 _LV_BLOCK_TAG_RE_B = re.compile(rb"^(.*?)\s+lv\s*=\s*(\d+)\s*$")
 
 
+def _normalize_efile_table_tag(raw_tag: str):
+    """剥离块标签中的 `lv=N` 与 `::suffix` 分段后缀，返回 `(base_table_name, lv)`。"""
+    s = str(raw_tag).strip()
+    lv = 0
+    m_lv = _LV_BLOCK_TAG_RE.match(s)
+    if m_lv:
+        s = m_lv.group(1).strip()
+        try:
+            lv = int(m_lv.group(2))
+        except ValueError:
+            lv = 0
+    if "::" in s:
+        s = s.split("::", 1)[0].strip()
+    return s, lv
+
+
+def _normalize_efile_table_tag_bytes(raw_tag: bytes):
+    """字节版块标签归并：剥离 `lv=N` 与 `::suffix` 分段后缀，返回 `(base_table_bytes, lv)`。"""
+    s = raw_tag.strip()
+    lv = 0
+    m_lv = _LV_BLOCK_TAG_RE_B.match(s)
+    if m_lv:
+        s = m_lv.group(1).strip()
+        lv = int(m_lv.group(2))
+    if b"::" in s:
+        s = s.split(b"::", 1)[0].strip()
+    return s, lv
+
+
 _MISSING_CELL_TOKENS = frozenset({"", "-", "--", "—", "none", "null", "n/a", "na"})
 _SPECIAL_FLOAT_TOKENS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
 
@@ -299,13 +328,7 @@ class EBook():
     def to_dict(self):
         data_dict = {}
         for key, block in self.data.items():
-            m_lv = _LV_BLOCK_TAG_RE.match(str(key).strip())
-            if m_lv:
-                base_key = m_lv.group(1).strip()
-                lv_val = int(m_lv.group(2))
-            else:
-                base_key = key
-                lv_val = 0
+            base_key, lv_val = _normalize_efile_table_tag(str(key))
             raw_blk = block.to_dict()
             blk_dict = {
                 'table_name': base_key,
@@ -584,17 +607,20 @@ def _try_read_efile_rows_bulk_bytes(raw: bytes):
         block_name_b = raw[lt + 1 : gt]
         if not block_name_b or block_name_b.startswith(b"/"):
             return None
-        table_name_b = block_name_b
-        lv = 0
-        m_lv_b = _LV_BLOCK_TAG_RE_B.match(block_name_b.strip())
-        if m_lv_b:
-            table_name_b = m_lv_b.group(1).strip()
-            try:
-                lv = int(m_lv_b.group(2))
-            except ValueError:
-                return None
-        end_tag = b"</" + table_name_b + b">"
+        try:
+            table_name_b, lv = _normalize_efile_table_tag_bytes(block_name_b)
+        except ValueError:
+            return None
+        # 兼容 </Table::Part> 与 </Table> 两种闭合标签写法
+        raw_head_b = block_name_b.strip()
+        m_lv_raw = _LV_BLOCK_TAG_RE_B.match(raw_head_b)
+        if m_lv_raw:
+            raw_head_b = m_lv_raw.group(1).strip()
+        end_tag = b"</" + raw_head_b + b">"
         end_pos = raw.find(end_tag, gt + 1)
+        if end_pos < 0 and raw_head_b != table_name_b:
+            end_tag = b"</" + table_name_b + b">"
+            end_pos = raw.find(end_tag, gt + 1)
         if end_pos < 0:
             return None
         body = raw[gt + 1 : end_pos]
@@ -675,17 +701,16 @@ def _try_read_efile_rows_bulk(text: str):
         block_name = text[lt + 1 : gt]
         if not block_name or block_name.startswith("/"):
             return None
-        table_name = block_name
-        lv = 0
-        m_lv_s = _LV_BLOCK_TAG_RE.match(block_name.strip())
-        if m_lv_s:
-            table_name = m_lv_s.group(1).strip()
-            try:
-                lv = int(m_lv_s.group(2))
-            except ValueError:
-                return None
-        end_tag = f"</{table_name}>"
+        table_name, lv = _normalize_efile_table_tag(block_name)
+        raw_head_s = block_name.strip()
+        m_lv_raw_s = _LV_BLOCK_TAG_RE.match(raw_head_s)
+        if m_lv_raw_s:
+            raw_head_s = m_lv_raw_s.group(1).strip()
+        end_tag = f"</{raw_head_s}>"
         end_pos = text.find(end_tag, gt + 1)
+        if end_pos < 0 and raw_head_s != table_name:
+            end_tag = f"</{table_name}>"
+            end_pos = text.find(end_tag, gt + 1)
         if end_pos < 0:
             return None
         body = text[gt + 1 : end_pos]
@@ -746,15 +771,7 @@ def _read_efile_rows(file_path):
     def finish_block():
         if block_name is None:
             return
-        table_name = block_name
-        lv = 0
-        m_lv_s = _LV_BLOCK_TAG_RE.match(block_name.strip())
-        if m_lv_s:
-            table_name = m_lv_s.group(1).strip()
-            try:
-                lv = int(m_lv_s.group(2))
-            except ValueError:
-                lv = 0
+        table_name, lv = _normalize_efile_table_tag(block_name)
         _merge_efile_block(data, table_name, header or [], rows or [], lv)
 
     has_quotes = ("'" in text) or ('"' in text)

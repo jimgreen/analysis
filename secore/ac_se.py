@@ -183,6 +183,8 @@ from secore.se_math import (
     check_residual_curvature_damping_stall,
     cholmod_lower_csc_available,
     clone_csr_data_shallow,
+    _row_weighted_sparse_matrix,
+    safe_weighted_normal_rhs,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_robust_outlier_norm_floor,
@@ -11452,13 +11454,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         and _cached_csr_so2.data.shape == _saved_csr_data_so2.shape
                     ):
                         _cached_csr_so2.data[:] = _saved_csr_data_so2
-                w_pos = np.maximum(weight, 0.0)
+                w_pos = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
                 n_pq = int(self.n_state - ac_pq_start)
-                rhs_pq = np.asarray(H_pq.T @ (w_pos * r_w), dtype=np.float64).ravel()
+                rhs_pq = safe_weighted_normal_rhs(H_pq, w_pos, r_w)
                 if gp_aat_solver is None:
                     gp_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
                 sw_pos = np.sqrt(w_pos)
-                A_pq = H_pq.T.multiply(sw_pos[None, :]).tocsc()
+                A_pq = _row_weighted_sparse_matrix(H_pq, sw_pos).T.tocsc()
                 dx_pq, _ = gp_aat_solver.solve(
                     A_pq,
                     rhs_pq,
@@ -11731,6 +11733,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if homotopy_restart_done or ac_constraint_col_mask is None:
                 return None
             homotopy_restart_done = True
+            _jb_hm = getattr(self, "_jacobian_builder", None)
+            _cc_hm = getattr(_jb_hm, "_cached_csr_matrix", None)
+            _sd_hm = _cc_hm.data.copy() if (_cc_hm is not None and hasattr(_cc_hm, "data")) else None
+            accepted_hm = False
             try:
                 x_h = self.initial_state(flat=True)
                 if _state_out_of_bounds(x_h):
@@ -11756,9 +11762,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if not issparse(H_t) or int(H_t.shape[1]) != n_st_h:
                         return xv, zt, rt, o_c
                     H_pq_t = H_t.tocsc()[:, ac_pq_start:]
-                    sw_t = np.sqrt(np.maximum(w_c, 0.0))
-                    A_pq_t = H_pq_t.T.multiply(sw_t[None, :]).tocsc()
-                    rhs_pq_t = np.asarray(H_pq_t.T @ (w_c * rt), dtype=np.float64).ravel()
+                    w_c_safe = np.where(np.isfinite(w_c) & (w_c > 0.0), w_c, 0.0)
+                    sw_t = np.sqrt(w_c_safe)
+                    A_pq_t = _row_weighted_sparse_matrix(H_pq_t, sw_t).T.tocsc()
+                    rhs_pq_t = safe_weighted_normal_rhs(H_pq_t, w_c_safe, rt)
                     dy_t, _ = hom_gp_solver.solve(A_pq_t, rhs_pq_t, return_factor_diag=False, damping=1.0e-10, auto_scale=False)
                     dy_t = np.asarray(dy_t, dtype=np.float64).ravel()
                     if dy_t.size == n_st_h - ac_pq_start and np.all(np.isfinite(dy_t)):
@@ -11792,8 +11799,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if not issparse(H_h):
                             break
                         H_h = H_h.tocsr()
-                        A_h = H_h.T.multiply(sw_stage[None, :]).tocsc()
-                        rhs_h = np.asarray(H_h.T @ (w_stage * r_h), dtype=np.float64).ravel()
+                        A_h = _row_weighted_sparse_matrix(H_h, sw_stage).T.tocsc()
+                        rhs_h = safe_weighted_normal_rhs(H_h, w_stage, r_h)
                         use_c_h = False
                         if has_ac_curv_specs:
                             Vc_h, okc_h = self._build_ac_current_curvature_matrix(
@@ -11887,9 +11894,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if gp_fin is not None and np.isfinite(gp_fin[3]) and gp_fin[3] < (obj_full_h if np.isfinite(obj_full_h) else np.inf):
                         x_h, z_h, r_h, obj_full_h = gp_fin
                 if np.isfinite(obj_full_h) and obj_full_h < 0.85 * cur_full_obj and not _state_out_of_bounds(x_h):
+                    accepted_hm = True
                     return x_h, z_h, r_h, obj_full_h
             except Exception:
                 return None
+            finally:
+                if (
+                    (not accepted_hm)
+                    and _cc_hm is not None
+                    and _sd_hm is not None
+                    and _cc_hm.data.shape == _sd_hm.shape
+                ):
+                    _cc_hm.data[:] = _sd_hm
             return None
 
         # 严格平启动存在显式功率/零阻抗开关线性子块时，先做 1 次 Golub-Pereyra 精确线性子块变分初始化，
@@ -11967,7 +11983,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ):
                 woodbury_tried = True
                 start = time.perf_counter() if self.profile_enabled else None
-                rhs_wb = np.asarray(_woodbury_prev_H.T @ (weight * residual), dtype=np.float64).ravel()
+                rhs_wb = safe_weighted_normal_rhs(_woodbury_prev_H, weight, residual)
                 dx_wb, wb_solver_cand = solve_woodbury_after_row_removal(
                     _woodbury_prev_H,
                     _woodbury_prev_weights,
@@ -12008,7 +12024,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ):
                 is_local_probe = (wb_steps == 1 and prev_max_correction >= 5e-2)
                 start = time.perf_counter() if self.profile_enabled else None
-                rhs_wb = np.asarray(H.T @ (weight * residual), dtype=np.float64).ravel()
+                rhs_wb = safe_weighted_normal_rhs(H, weight, residual)
                 dx_wb = wb_solver.solve(rhs_wb)
                 if start is not None:
                     self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
@@ -12100,7 +12116,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 )
             ):
                 start = time.perf_counter() if self.profile_enabled else None
-                rhs_try = np.asarray(H.T @ (weight * residual), dtype=np.float64).ravel()
+                rhs_try = safe_weighted_normal_rhs(H, weight, residual)
                 dx_try = normal_solver.last_linear_factor(rhs_try)
                 if start is not None:
                     self._record_profile_time("solve.linear_solve", time.perf_counter() - start)
@@ -13683,8 +13699,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     return zt, rt, float(self._weighted_objective(weight, rt))
 
                 def _jac_ac_pol_safe(xv: np.ndarray):
-                    H_pol_a = self.jacobian_sparse(xv, measurement_plan_tables)
-                    return clone_csr_data_shallow(H_pol_a) if issparse(H_pol_a) else H_pol_a
+                    _jb_pa = getattr(self, "_jacobian_builder", None)
+                    _cc_pa = getattr(_jb_pa, "_cached_csr_matrix", None)
+                    _sd_pa = _cc_pa.data.copy() if (_cc_pa is not None and hasattr(_cc_pa, "data")) else None
+                    try:
+                        H_pol_a = self.jacobian_sparse(xv, measurement_plan_tables)
+                        return clone_csr_data_shallow(H_pol_a) if issparse(H_pol_a) else H_pol_a
+                    finally:
+                        if _cc_pa is not None and _sd_pa is not None and _cc_pa.data.shape == _sd_pa.shape:
+                            _cc_pa.data[:] = _sd_pa
 
                 pol_res = run_frozen_h0_plbfgs_polish(
                     x,
@@ -13861,7 +13884,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                     if _cc_lc is not None and _sd_lc is not None and _cc_lc.data.shape == _sd_lc.shape:
                                         _cc_lc.data[:] = _sd_lc
                                 if H_lc is not None and H_lc.shape[0] == residual.size:
-                                    rhs_lc_raw = np.asarray(H_lc.T @ (weight * residual), dtype=np.float64).ravel()
+                                    rhs_lc_raw = safe_weighted_normal_rhs(H_lc, weight, residual)
                                     rhs_lc = rhs_lc_raw.copy()
                                     dg_lc = sparse_col_sq_sum(H_lc, weight)
                                     if rhs_lc.size == x.size and dg_lc.size == x.size:
@@ -13977,7 +14000,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                         z_est[:] = zt_l
                                                         residual[:] = rt_l
                                                         objective = float(ot_l)
-                                                        residual_inf = float(np.max(np.abs(residual))) if residual.size else 0.0
+                                                        residual_inf = (
+                                                            float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                                                            if (active_weight_mask is not None and effective_n_meas)
+                                                            else (float(np.max(np.abs(residual))) if (active_weight_mask is None and residual.size) else 0.0)
+                                                        )
                                                         final_quantities_current = False
                                                         wb_solver = None
                                                         factor_is_current_weights = False
@@ -14053,10 +14080,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     or (normal_solver.last_linear_factor is not None)
                 )
             ):
-                # 前期仍存在大批显性大坏数据时，主体已稳定即可安全提前结束注定被废弃的尾部磨步
+                # 前期仍存在大批显性大坏数据时，主体已稳定即可安全提前结束注定被废弃的尾部磨步；
+                # 改用 sqrt(w) * |r| >= sqrt(coarse_lb_sq) 避免超大残差平方上溢与 0.0 * Inf = NaN
+                _w_cs_ac = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                _r_cs_ac = np.where(_w_cs_ac > 0.0, np.abs(residual), 0.0)
+                _lb_cs_ac = math.sqrt(max(float(coarse_lb_sq), 0.0))
                 strong_bad_cnt = int(
                     np.count_nonzero(
-                        (weight * (residual * residual) >= coarse_lb_sq) & coarse_non_pseudo_mask
+                        (np.sqrt(_w_cs_ac) * _r_cs_ac >= _lb_cs_ac) & coarse_non_pseudo_mask
                     )
                 )
                 if strong_bad_cnt >= 10:
@@ -14348,7 +14379,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             z_est[:] = zt_e
                             residual[:] = rt_e
                             objective = float(ot_e)
-                            residual_inf = float(np.max(np.abs(residual))) if residual.size else 0.0
+                            residual_inf = (
+                                float(np.linalg.norm(residual[active_weight_mask], np.inf))
+                                if (active_weight_mask is not None and effective_n_meas)
+                                else (float(np.max(np.abs(residual))) if (active_weight_mask is None and residual.size) else 0.0)
+                            )
                             final_quantities_current = False
                             wb_solver = None
                             factor_is_current_weights = False

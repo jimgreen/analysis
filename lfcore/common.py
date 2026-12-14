@@ -917,10 +917,12 @@ def solve_collapsed_zero_edge_flows(
         cu = np.searchsorted(c_nodes, eu)
         cv = np.searchsorted(c_nodes, ev)
         if k == 2:
-            # 2 节点并联闭合开关 O(1) 精确均分
-            mc = float(e_idx_arr.size)
-            f01 = 0.5 * (b_vec[0] - b_vec[1]) / mc
-            flows[e_idx_arr] = np.where(cu == 0, f01, -f01)
+            # 2 节点并联闭合开关 O(1) 精确均分（滤除自环边 cu == cv，防止稀释并联条数及给自环赋值）
+            non_self = cu != cv
+            mc = float(np.count_nonzero(non_self))
+            if mc > 0.0:
+                f01 = 0.5 * (b_vec[0] - b_vec[1]) / mc
+                flows[e_idx_arr[non_self]] = np.where(cu[non_self] == 0, f01, -f01)
             continue
         if k <= 128:
             L = np.zeros((k, k), dtype=np.float64)

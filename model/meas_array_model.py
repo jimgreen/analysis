@@ -1655,17 +1655,18 @@ def build_meas_ppc_from_table(
         else np.asarray([], dtype=object)
     )
     if row_count and int(device_name_array.size) == row_count:
-        # 兼容 device_name 混含 str/int 等异构类型：采用类型安全字典保序去重，避免 np.unique 比较 str/int 抛 TypeError
-        _name_to_id: Dict[Tuple[type, Any], int] = {}
+        # 兼容 device_name 混含 str/int 等异构类型：统一按 str(_raw_nm) 去重，
+        # 确保 device_name_id 与下方 device_name_id_by_name = {str(nm): i} 严格 1-to-1 无键覆写失联
+        _name_to_id: Dict[str, int] = {}
         _unique_names: List[Any] = []
         device_name_id = np.empty(row_count, dtype=np.int64)
         for _i, _raw_nm in enumerate(device_name_array.tolist()):
-            _k = (type(_raw_nm), _raw_nm)
+            _k = str(_raw_nm)
             _nid = _name_to_id.get(_k)
             if _nid is None:
                 _nid = len(_unique_names)
                 _name_to_id[_k] = _nid
-                _unique_names.append(_raw_nm)
+                _unique_names.append(_k)
             device_name_id[_i] = _nid
         device_names = np.asarray(_unique_names, dtype=object)
     elif row_count:

@@ -550,25 +550,30 @@ def try_anderson_extrapolation_step(
     )
     if x_prop is None or not np.all(np.isfinite(x_prop)):
         return None
-    cand = project_fn(x_prop) if project_fn is not None else x_prop
-    if cand is None or not np.all(np.isfinite(cand)):
-        aa_accel.on_rejected()
-        return None
-    if out_of_bounds_fn is not None and out_of_bounds_fn(cand):
-        aa_accel.on_rejected()
-        return None
-    aa_obj = float(eval_obj_fn(cand))
-    if np.isfinite(aa_obj) and aa_obj < float(cur_objective) - max(1e-12, 1e-10 * (abs(float(cur_objective)) + 1.0)):
-        if x_cur.size:
-            if dyn_scale is not None:
-                safe_dyn = np.maximum(np.asarray(dyn_scale, dtype=np.float64), 1.0e-12)
-                jump = float(np.max(np.abs(cand - x_cur) / safe_dyn))
+    base_obj = float(cur_objective)
+    drop_tol = max(1e-12, 1e-10 * (abs(base_obj) + 1.0))
+    disp_aa = x_prop - x_cur
+    # 阻尼 Anderson 折半试探（Walker & Ni 2011）：满步外推在弯曲谷过冲时追加 0.5 / 0.25 阻尼外推，
+    # 严格受投影、边界与目标单调下降检验保护，避免一步过冲即清空全部 Krylov 切空间窗口
+    for beta_aa in (1.0, 0.5, 0.25):
+        prop_try = x_prop if beta_aa == 1.0 else (x_cur + beta_aa * disp_aa)
+        cand = project_fn(prop_try) if project_fn is not None else prop_try
+        if cand is None or not np.all(np.isfinite(cand)):
+            continue
+        if out_of_bounds_fn is not None and out_of_bounds_fn(cand):
+            continue
+        aa_obj = float(eval_obj_fn(cand))
+        if np.isfinite(aa_obj) and aa_obj < base_obj - drop_tol:
+            if x_cur.size:
+                if dyn_scale is not None:
+                    safe_dyn = np.maximum(np.asarray(dyn_scale, dtype=np.float64), 1.0e-12)
+                    jump = float(np.max(np.abs(cand - x_cur) / safe_dyn))
+                else:
+                    jump = float(np.max(np.abs(cand - x_cur)))
             else:
-                jump = float(np.max(np.abs(cand - x_cur)))
-        else:
-            jump = 0.0
-        aa_accel.on_accepted(step_norm=jump)
-        return cand, aa_obj
+                jump = 0.0
+            aa_accel.on_accepted(step_norm=jump)
+            return cand, aa_obj
     aa_accel.on_rejected()
     return None
 
