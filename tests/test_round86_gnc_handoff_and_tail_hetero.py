@@ -108,7 +108,10 @@ class TestRound86GncHandoffAndTailHetero(unittest.TestCase):
 
         self.assertIn('"_gnc_dom_handoff"', bdr_src)
         self.assertIn("_v_phys_gate", bdr_src)
+        self.assertIn("_r_phys_gate", bdr_src)
+        self.assertIn("best_settled_dom", bdr_src)
         self.assertIn("_is_gnc_handoff_ac", ac_src)
+        self.assertIn("_is_gnc_handoff_hyb", hyb_src)
         self.assertIn('"_gnc_dom_handoff"', dc_src)
         self.assertIn('"_gnc_dom_handoff"', hyb_src)
 
@@ -118,9 +121,12 @@ class TestRound86GncHandoffAndTailHetero(unittest.TestCase):
             self.skipTest("D:\\codex\\se_benchmarks 不存在，跳过真实算例回归")
 
         cases = [
-            ("ac_grid/case89_pegase/scenarios/sc2_light_reverse", "model.meas_4", 25),
+            ("ac_grid/case89_pegase/scenarios/sc2_light_reverse", "model.meas_4", 22),
             ("ac_grid/case240_pserc/scenarios/sc1_heavy_load", "model.meas_4", 55),
             ("ac_grid/csee_fs_hflf/scenarios/sc4_boundary_shift", "model.meas_4", 35),
+            ("acdc_grid/case588_sdet_acdc/scenarios/sc2_light_reverse", "model.meas_4", 15),
+            ("dc_grid/dc_ieee300/scenarios/sc1_heavy_load", "model.meas_4", 25),
+            ("acdc_grid/north_sea_mtdc_acdc/scenarios/sc4_boundary_shift", "model.meas_4", 26),
         ]
         checked = 0
         for rel_dir, meas_name, max_rem_bound in cases:

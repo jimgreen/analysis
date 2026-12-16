@@ -14414,9 +14414,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 else None
             )
             # 未收敛态交流支路电流幅值因果序保护（与 ac_se 对齐，严格限定交流支路/变压器非负幅值测点）
+            _is_gnc_handoff_hyb = bool(getattr(result, "_gnc_dom_handoff", False))
             if (
                 bdr_unconv_guard_enabled()
                 and (not result.converged)
+                and (not _is_gnc_handoff_hyb)
                 and len(candidates) >= 2
                 and result.z_est is not None
                 and int(np.asarray(result.z_est).size) == n_base
@@ -14437,6 +14439,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     int(DEVICE_TYPE_ACThreeWindingTransformer),
                 )
                 _ac_i_mt = (int(MEAS_TYPE_I_FROM), int(MEAS_TYPE_I_TO), int(MEAS_TYPE_I_THIRD))
+                _rw_pi_hyb = masked_weights[active_mask & (masked_weights > 0.5) & (masked_weights <= 1.0e5)]
+                _med_w_pi_hyb = float(np.median(_rw_pi_hyb)) if _rw_pi_hyb.size >= 8 else 0.0
                 _non_passive_hi = [
                     it_c
                     for it_c in candidates
@@ -14446,7 +14450,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         and int(_dt_hyb_c[int(it_c.row_pos)]) in _ac_i_dt
                         and int(_mt_hyb_c[int(it_c.row_pos)]) in _ac_i_mt
                         and float(_ze_hyb_c[int(it_c.row_pos)]) >= 0.25
-                        and 0.0 <= float(_zv_hyb_c[int(it_c.row_pos)]) < 0.25 * float(_ze_hyb_c[int(it_c.row_pos)])
+                        and 1.0e-6 < float(_zv_hyb_c[int(it_c.row_pos)]) < 0.25 * float(_ze_hyb_c[int(it_c.row_pos)])
+                        and not (_med_w_pi_hyb > 0.0 and float(masked_weights[int(it_c.row_pos)]) >= 10.0 * _med_w_pi_hyb)
                     )
                 ]
                 if _non_passive_hi and len(_non_passive_hi) < len(candidates):

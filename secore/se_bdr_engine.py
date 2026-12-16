@@ -947,6 +947,8 @@ def run_initial_robust_warmup_stage(
         r_dom_last: Optional[np.ndarray] = None
         z_dom_last: Optional[np.ndarray] = None
         dom_res_last: Any = None
+        # 追踪外层 GNC 迭代过程中最佳平稳健康快照（防止前轮已完美收敛而末轮单步震荡导致整组救命解被拒采）
+        best_settled_dom: Optional[Tuple[float, np.ndarray, np.ndarray, Optional[np.ndarray], Any]] = None
         prev_med_dom = float("inf")
         # 独立局部共享符号分解句柄：6 轮外层 Cauchy-IRLS 仅做 1 次稀疏重排，既避免污染外层 shared_aat_solver，又消除超大网重复符号分解开销；
         # 进入 GNC 前拍摄完整电侧运行时事务快照，finally 强制恢复 _last_estimate_aat_runtime，杜绝已释放的局部句柄污染外层 BDR。
@@ -989,6 +991,29 @@ def run_initial_robust_warmup_stage(
                 dom_res_last = _res_d
                 u_eq_d = np.sqrt(np.maximum(w_eq_dom, 0.0)) * np.abs(r_dom_last)
                 cur_med_dom = float(np.median(u_eq_d[real_dom_m])) if np.any(real_dom_m) else float("inf")
+                if _ir_dom >= 1 and np.any(real_dom_m):
+                    _dx_ir = getattr(_res_d, "max_correction", None)
+                    _ir_settled = bool(getattr(_res_d, "converged", False)) or (
+                        _dx_ir is not None and np.isfinite(float(_dx_ir)) and float(_dx_ir) <= 0.75
+                    )
+                    if _ir_settled:
+                        _v_ir_s = x_dom_last[v_cols] if v_cols.size else np.empty(0, dtype=np.float64)
+                        _oob_ir_s = (
+                            int(np.count_nonzero((_v_ir_s < v_collapse_thr) | (_v_ir_s > float(v_max) - 0.10)))
+                            if _v_ir_s.size
+                            else 0
+                        )
+                        _sp_b_s = int(0.002 * int(_v_ir_s.size)) if _v_ir_s.size else 0
+                        if _oob_ir_s <= _sp_b_s:
+                            _cap_ir_s = float(np.sum(np.minimum(u_eq_d[real_dom_m] ** 2, 16.0)))
+                            if best_settled_dom is None or _cap_ir_s <= best_settled_dom[0]:
+                                best_settled_dom = (
+                                    _cap_ir_s,
+                                    x_dom_last.copy(),
+                                    r_dom_last.copy(),
+                                    z_dom_last.copy() if z_dom_last is not None else None,
+                                    _res_d,
+                                )
                 if _ir_dom >= 3 and np.isfinite(cur_med_dom) and abs(prev_med_dom - cur_med_dom) <= 0.02 * max(prev_med_dom, 1.0e-3):
                     break
                 prev_med_dom = cur_med_dom
@@ -998,8 +1023,9 @@ def run_initial_robust_warmup_stage(
                         _mg_d = real_dom_m & (g_dom_arr == int(_gv_d))
                         if int(np.count_nonzero(_mg_d)) >= 8:
                             _is_v_grp = int(_gv_d) in (11, 13)
-                            _sig_floor = 0.15 if _is_v_grp else 0.5
-                            _sig_d = max(_sig_floor, float(robust_half_normal_scale(u_eq_d[_mg_d])))
+                            # 保持统一安全尺度地板 0.5 防止误砍正常电压锚定引发大网贴边/步长抖动；
+                            # 对远离额定域（|z - 1.0| > 0.35）的极端假电压由下方 _v_ext_ir 精准物理红降封顶。
+                            _sig_d = max(0.5, float(robust_half_normal_scale(u_eq_d[_mg_d])))
                             _c_d = 2.5 * _sig_d
                             w_dom_cur[_mg_d] = w_eq_dom[_mg_d] / (1.0 + (u_eq_d[_mg_d] / _c_d) ** 2)
                             if _is_v_grp:
@@ -1024,6 +1050,13 @@ def run_initial_robust_warmup_stage(
                         x_dom_cur[v_cols[_coll_ir]] = x0[v_cols[_coll_ir]]
 
             if dom_res_last is not None and x_dom_last is not None and r_dom_last is not None and np.all(np.isfinite(x_dom_last)):
+                # 若末轮出现单步步长飞跃（未平稳）而前序轮次已存在物理健康平稳快照，优先回退至最佳平稳健康快照
+                _last_dx_chk = getattr(dom_res_last, "max_correction", None)
+                _last_settled_chk = bool(getattr(dom_res_last, "converged", False)) or (
+                    _last_dx_chk is None
+                ) or (np.isfinite(float(_last_dx_chk)) and float(_last_dx_chk) <= 0.75)
+                if (not _last_settled_chk) and best_settled_dom is not None:
+                    _, x_dom_last, r_dom_last, z_dom_last, dom_res_last = best_settled_dom
                 x_dom = x_dom_last
                 r_dom = r_dom_last
                 z_dom = z_dom_last if z_dom_last is not None else (base_z - r_dom)
@@ -1112,29 +1145,56 @@ def run_initial_robust_warmup_stage(
                             extreme_multiplier=1.2,
                             min_score=max(float(threshold) * 1.15, 4.5),
                         )
-                        # 等权化砍权补偿：当电压通道中位权重较低（如大量 w=10）导致 w=1000 正常精度电压表被封顶压至 w_eq=40 时，
-                        # 即使物理残差高达 0.40~0.65 p.u.，在 w_eq 下也会因 sqrt(40)*|r| < hard_thr 而漏检并在回归原权 WLS 后瞬间拉爆母线；
-                        # 对在稳健解下物理残差 >= 0.20 p.u. 且显著超越通道背景噪声 (>= 6*sigma_V) 与原权门槛的高权电压巨幅粗差予以回收。
+                        # 全通道对称等权化砍权补偿：当通道中位权重较低导致正常高精度高权表（如电压 w=1000 或功率/电流 w=200~250）
+                        # 被封顶压低 20~25 倍至 w_eq 后，即使物理残差已极其巨大，在 w_eq 下仍可能因 sqrt(w_eq)*|r| < hard_thr 而漏检，
+                        # 回归原权 WLS 后瞬间反噬屠杀周边正常邻居。按电压与率通道分别以严格物理/背景倍数/相对偏差护栏予以回收。
                         if g_dom_arr is not None:
+                            _rec_add_rows: List[int] = []
+                            _existing_c = set(int(r_c) for r_c in cand_d.tolist())
+                            _u_orig_all = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_dom)
+                            _u_eq_all = np.sqrt(np.maximum(w_eq_dom, 0.0)) * np.abs(r_dom)
+                            # 1) 电压通道（gid in (11, 13)）：物理残差 >= max(0.20, 6*sigma_V) 且原权 >= max(2*thr, 8)
                             _v_rec_m = real_dom_m & ((g_dom_arr == 11) | (g_dom_arr == 13)) & (base_weights > w_eq_dom * 1.5)
                             if np.any(_v_rec_m):
                                 _v_all_m = real_dom_m & ((g_dom_arr == 11) | (g_dom_arr == 13))
                                 _sig_v_phys = float(robust_half_normal_scale(np.abs(r_dom[_v_all_m]))) if int(np.count_nonzero(_v_all_m)) >= 6 else 0.01
                                 _v_phys_gate = max(0.20, 6.0 * _sig_v_phys)
-                                _v_u_orig = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_dom)
                                 _v_hit = np.flatnonzero(
                                     _v_rec_m
                                     & (np.abs(r_dom) >= _v_phys_gate)
-                                    & (_v_u_orig >= max(2.0 * float(threshold), 8.0))
+                                    & (_u_orig_all >= max(2.0 * float(threshold), 8.0))
                                 )
-                                if _v_hit.size > 0:
-                                    _existing_c = set(int(r_c) for r_c in cand_d.tolist())
-                                    _add_v = [int(r_v) for r_v in _v_hit.tolist() if int(r_v) not in _existing_c]
-                                    if _add_v:
-                                        _add_v_arr = np.asarray(_add_v, dtype=np.intp)
-                                        _add_sc_arr = np.sqrt(np.maximum(w_eq_dom[_add_v_arr], 0.0)) * np.abs(r_dom[_add_v_arr])
-                                        cand_d = np.concatenate([cand_d, _add_v_arr]) if cand_d.size else _add_v_arr
-                                        scores_d = np.concatenate([scores_d, _add_sc_arr]) if scores_d.size else _add_sc_arr
+                                for _r_v in _v_hit.tolist():
+                                    if int(_r_v) not in _existing_c:
+                                        _rec_add_rows.append(int(_r_v))
+                                        _existing_c.add(int(_r_v))
+                            # 2) 功率/电流率通道（gid in (12, 14)）：砍权后仍 u_eq >= 2.5、原权 >= max(3*thr, 12)、
+                            #    物理残差 >= max(0.50, 12*sigma_phys) 且相对偏差 >= 15%（严防误伤大值正常比例噪声）
+                            for _rg_code in (12, 14):
+                                _r_rec_m = real_dom_m & (g_dom_arr == _rg_code) & (base_weights > w_eq_dom * 1.5)
+                                if not np.any(_r_rec_m):
+                                    continue
+                                _r_all_m = real_dom_m & (g_dom_arr == _rg_code)
+                                _sig_r_phys = float(robust_half_normal_scale(np.abs(r_dom[_r_all_m]))) if int(np.count_nonzero(_r_all_m)) >= 8 else 0.05
+                                _r_phys_gate = max(0.50, 12.0 * _sig_r_phys)
+                                _r_ref_mag = np.maximum(np.maximum(np.abs(base_z), np.abs(z_dom)), 1.0)
+                                _r_rel_err = np.abs(r_dom) / _r_ref_mag
+                                _r_hit = np.flatnonzero(
+                                    _r_rec_m
+                                    & (_u_eq_all >= 2.5)
+                                    & (_u_orig_all >= max(3.0 * float(threshold), 12.0))
+                                    & (np.abs(r_dom) >= _r_phys_gate)
+                                    & (_r_rel_err >= 0.15)
+                                )
+                                for _r_i in _r_hit.tolist():
+                                    if int(_r_i) not in _existing_c:
+                                        _rec_add_rows.append(int(_r_i))
+                                        _existing_c.add(int(_r_i))
+                            if _rec_add_rows:
+                                _add_rec_arr = np.asarray(_rec_add_rows, dtype=np.intp)
+                                _add_sc_arr = _u_eq_all[_add_rec_arr]
+                                cand_d = np.concatenate([cand_d, _add_rec_arr]) if cand_d.size else _add_rec_arr
+                                scores_d = np.concatenate([scores_d, _add_sc_arr]) if scores_d.size else _add_sc_arr
                         if cand_d.size > 0:
                             # 筛选严格在公平等权化 w_eq 上完成（杜绝正常高权误杀），
                             # 排序时按原权重放大因子将已确证的高权霸主真凶置顶，首轮优先解除霸权绑架。
