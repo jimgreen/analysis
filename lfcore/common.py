@@ -1,3 +1,4 @@
+import hashlib
 import threading
 from dataclasses import dataclass
 from typing import Optional
@@ -5,6 +6,58 @@ from typing import Optional
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+
+
+_LF_INPUT_TABLES = (
+    "bus", "load", "gen", "branch", "shunt", "transformer", "three_winding_transformer",
+    "zero_branch", "switch", "break", "acac", "dcdc", "dcac",
+    "_gen_p_min", "_gen_p_max", "_gen_q_min", "_gen_q_max", "_gen_alpha",
+    "_external_angle_reference_node_ids", "_external_voltage_control_node_ids",
+    "_external_voltage_reference_node_ids", "_external_dc_voltage_control_node_ids",
+)
+
+
+def isolated_lf_ppc(ppc):
+    """Keep a consistent input snapshot. Topology caches and metadata stay shared."""
+    result = dict(ppc)
+    for key in _LF_INPUT_TABLES:
+        value = ppc.get(key)
+        if isinstance(value, np.ndarray):
+            result[key] = value.copy()
+    return result
+
+
+def lf_input_signature(ppc):
+    """Include numerical inputs omitted by topology-only signatures, including in-place edits."""
+    digest = hashlib.blake2b(digest_size=16)
+    for key in _LF_INPUT_TABLES:
+        value = ppc.get(key)
+        if value is None:
+            continue
+        arr = np.ascontiguousarray(value, dtype=np.float64)
+        digest.update(f"{key}{arr.shape}".encode("ascii"))
+        if arr.size:
+            digest.update(arr)
+    return digest.digest()
+
+
+def invalidate_lf_solution(calc):
+    """Make previous success and device results unavailable during a rebuild or after an error."""
+    calc.converged = False
+    calc.normF = np.inf
+    calc.iterations = 0
+    calc.failure_reason = ""
+    calc.result = {}
+    calc.lf_result = None
+
+
+def require_finite_lf_values(domain, **arrays):
+    """Check only coefficients used by live devices, never optional limit placeholders."""
+    for name, values in arrays.items():
+        valid = np.isfinite(values)
+        if not np.all(valid):
+            pos = int(np.flatnonzero(~valid)[0])
+            raise ValueError(f"{domain} 潮流 {name} 存在非有限数值 (pos={pos})")
 
 
 @dataclass(slots=True)
@@ -497,6 +550,11 @@ def allocate_limited_residual(
     if not np.any(alpha_values > 0.0):
         alpha_values.fill(1.0)
 
+    # A zero net mismatch can still hide a participant outside its limits.
+    # Start at feasible setpoints so the directional headroom pass can move
+    # the excess to another participant before resorting to overflow.
+    valid = (lower_values <= upper_values) & (lower_values < np.inf) & (upper_values > -np.inf)
+    np.clip(result, lower_values, upper_values, out=result, where=valid)
     remaining = float(target_total) - float(np.sum(result))
 
     # With no finite limits there can be no saturation pass.  This is common

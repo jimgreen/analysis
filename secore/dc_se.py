@@ -149,6 +149,7 @@ from secore.se_math import (
     cholmod_lower_csc_available,
     clone_csr_data_shallow,
     safe_weighted_normal_rhs,
+    refine_weighted_step,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_robust_outlier_norm_floor,
@@ -163,9 +164,11 @@ from secore.se_math import (
     matrix_is_empty,
     obj_id_key,
     observability_rank_details,
+    observability_rank_rows,
     partition_single_degree_critical_rows,
     propagate_iqr_cleaned_voltage_prior,
     robust_half_normal_scale,
+    ElectricProjectionCheck,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,  # noqa: F401  兼容测试 monkeypatch
     screen_initial_bad_data_fast,
@@ -2236,34 +2239,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
         n_nodes = int(self._node_idx_by_pos.size)
         if n_nodes == 0 or n_components <= 0:
             return {}
-        base_pos = np.asarray(getattr(self, "_real_voltage_sample_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        base_val = np.asarray(getattr(self, "_real_voltage_sample_val", np.empty(0, dtype=np.float64)), dtype=np.float64)
-        extra_pos = np.asarray(getattr(self, "_extra_voltage_sample_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        extra_val = np.asarray(getattr(self, "_extra_voltage_sample_val", np.empty(0, dtype=np.float64)), dtype=np.float64)
-        pos_parts = []
-        val_parts = []
-        if base_pos.size and base_val.size == base_pos.size:
-            pos_parts.append(base_pos)
-            val_parts.append(base_val)
-        if extra_pos.size and extra_val.size == extra_pos.size:
-            pos_parts.append(extra_pos)
-            val_parts.append(extra_val)
-        # 若断路器/开关/零阻抗支路两端分属不同拓扑母线，将其电压量测同时计入对端母线
-        dual_src = np.asarray(getattr(self, "_dual_tie_voltage_src_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        dual_oth = np.asarray(getattr(self, "_dual_tie_voltage_oth_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        dual_val = np.asarray(getattr(self, "_dual_tie_voltage_val", np.empty(0, dtype=np.float64)), dtype=np.float64)
-        if dual_src.size and dual_oth.size == dual_src.size and dual_val.size == dual_src.size:
-            comp_arr = np.asarray(component_by_pos, dtype=np.int64)
-            valid_d = (dual_src >= 0) & (dual_src < comp_arr.size) & (dual_oth >= 0) & (dual_oth < comp_arr.size)
-            if np.any(valid_d):
-                diff_comp = comp_arr[dual_src[valid_d]] != comp_arr[dual_oth[valid_d]]
-                if np.any(diff_comp):
-                    pos_parts.append(dual_oth[valid_d][diff_comp])
-                    val_parts.append(dual_val[valid_d][diff_comp])
-        if not pos_parts:
+        sample_pos, sample_val, sample_weights = self._voltage_reference_samples(component_by_pos)
+        if not sample_pos.size:
             return {}
-        sample_pos = pos_parts[0] if len(pos_parts) == 1 else np.concatenate(pos_parts)
-        sample_val = val_parts[0] if len(val_parts) == 1 else np.concatenate(val_parts)
 
         # 构建每个 DC 求解节点所属的活动拓扑岛编号数组
         topology_arrays = getattr(self, "_dc_topology_arrays", None)
@@ -2288,6 +2266,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             component_by_pos,
             n_components,
             node_island_pos,
+            sample_weights=sample_weights,
             island_alive_mask=island_alive,
             node_degree=np.asarray(getattr(self, "_node_degree_by_pos", np.zeros(n_nodes, dtype=np.int64)), dtype=np.int64),
             node_ids=np.asarray(self._node_idx_by_pos, dtype=np.int64),
@@ -3127,12 +3106,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
         node_best_value = np.zeros(n_nodes, dtype=np.float64)
         real_best_weight = np.full(n_nodes, -np.inf, dtype=np.float64)
         real_best_value = np.zeros(n_nodes, dtype=np.float64)
+        real_mask = self._reference_sample_mask(table, real_mask)
         row_index = np.arange(int(table.idx.size), dtype=np.int64)
         weight = np.asarray(table.weight, dtype=np.float64)
         value = np.asarray(table.value, dtype=np.float64)
 
         sample_pos_chunks = []
         sample_val_chunks = []
+        sample_weight_chunks = []
 
         def update(
             rows: np.ndarray,
@@ -3154,7 +3135,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             values = value[rows_valid]
             if collect_samples:
                 sample_pos_chunks.append(pos_valid.astype(np.int32, copy=False))
-                sample_val_chunks.append(values.astype(np.float64, copy=False))
+                sample_val_chunks.append(values)
+                sample_weight_chunks.append(weights)
             np.maximum.at(best_weight, pos_valid, weights)
             keep = weights >= best_weight[pos_valid]
             if np.any(keep):
@@ -3182,6 +3164,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         dual_src_chunks = []
         dual_oth_chunks = []
         dual_val_chunks = []
+        dual_weight_chunks = []
         tbl_dev_pos = getattr(table, "device_pos", None)
         if tbl_dev_pos is not None and int(np.asarray(tbl_dev_pos).size) == int(table.idx.size):
             dev_pos_arr = np.asarray(tbl_dev_pos, dtype=np.int64)
@@ -3207,6 +3190,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         dual_src_chunks.append(s_pos[ok].astype(np.int32, copy=False))
                         dual_oth_chunks.append(o_pos[ok].astype(np.int32, copy=False))
                         dual_val_chunks.append(value[tie_rows[ok]].astype(np.float64, copy=False))
+                        dual_weight_chunks.append(weight[tie_rows[ok]])
         self._dual_tie_voltage_src_pos = (
             dual_src_chunks[0] if len(dual_src_chunks) == 1 else (np.concatenate(dual_src_chunks) if dual_src_chunks else np.empty(0, dtype=np.int32))
         )
@@ -3215,6 +3199,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
         )
         self._dual_tie_voltage_val = (
             dual_val_chunks[0] if len(dual_val_chunks) == 1 else (np.concatenate(dual_val_chunks) if dual_val_chunks else np.empty(0, dtype=np.float64))
+        )
+        self._dual_tie_voltage_weight = np.concatenate(dual_weight_chunks) if dual_weight_chunks else np.empty(0)
+        self._real_voltage_sample_weight = (
+            sample_weight_chunks[0] if len(sample_weight_chunks) == 1
+            else np.concatenate(sample_weight_chunks) if sample_weight_chunks else np.empty(0)
         )
         if sample_pos_chunks:
             self._real_voltage_sample_pos = (
@@ -5716,10 +5705,6 @@ class DCStateEstimator(BaseElectricStateEstimator):
             )
         return _finalize_dc_H(H)
 
-    def jacobian_sparse(self, x: np.ndarray, measurements: Optional[object] = None):
-        """Assemble analytical DC measurement sensitivities directly as sparse CSR."""
-        return self._assemble_jacobian(x, measurements, sparse=True)
-
     def _fast_constructive_observability_certificate(self, measurements: Optional[object] = None) -> bool:
         """0 ms 严格充分条件直流构造性可观测性快检证书：
         仅当满足以下严格充分条件（零漏判）时返回 True：
@@ -6080,42 +6065,19 @@ class DCStateEstimator(BaseElectricStateEstimator):
             and is_sparse_matrix(H)
             and int(H.shape[0]) >= int(self.n_state)
         ):
-            structural_rank = sparse_structural_rank(H)
+            structural_rank = sparse_structural_rank(observability_rank_rows(H))
             known_sr_dc = int(structural_rank)
-            if structural_rank == self.n_state and not self._unanchored_dc_voltage_state_indices(H, measurements):
-                result = enrich_observability_transparency(
-                    ObservabilityResult(
-                        observable=True,
-                        rank=self.n_state,
-                        state_count=self.n_state,
-                        measurement_count=measurement_count,
-                        deficiency=0,
-                        singular_values=np.array([], dtype=np.float64),
-                        weak_states=[],
-                    ),
-                    measurement_table=src_tbl_for_obs,
-                    pseudo_count=pseudo_cnt_hint,
-                    pseudo_quota_max=self._effective_pseudo_quota_max(),
-                )
-                if default_active_request:
-                    self._initial_observability_cache = result
-                self._cache_observability_matrix(result, x, measurement_plan_tables, H)
-                return result
 
+        rank_H = observability_rank_rows(H)
+        if known_sr_dc is None and rank_H.shape[0] < H.shape[0]:
+            known_sr_dc = sparse_structural_rank(rank_H)
         rank, deficiency, s, weak_states = observability_rank_details(
-            H,
+            rank_H,
             self.n_state,
             normal_matrix=normal_matrix,
             normal_factor_diag=normal_factor_diag,
             known_structural_rank=known_sr_dc,
         )
-        raw_dc_num_def = int(max(0, deficiency))
-        dc_struct_cert = False
-        if deficiency > 0 and self._has_structural_observability_certificate(H, measurements=measurements):
-            rank = self.n_state
-            deficiency = 0
-            weak_states = []
-            dc_struct_cert = True
         result = enrich_observability_transparency(
             ObservabilityResult(
                 observable=rank == self.n_state,
@@ -6125,8 +6087,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 deficiency=max(0, deficiency),
                 singular_values=s,
                 weak_states=weak_states,
-                numeric_deficiency=raw_dc_num_def,
-                structural_certified=dc_struct_cert,
+                numeric_deficiency=max(0, deficiency),
             ),
             measurement_table=src_tbl_for_obs,
             pseudo_count=pseudo_cnt_hint,
@@ -6202,7 +6163,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _has_structural_observability_certificate(self, H, measurements=None) -> bool:
         """Certify DC observability when sparse structure covers every state and every DC island is voltage-anchored."""
-        rank = sparse_structural_rank(H)
+        rank = sparse_structural_rank(observability_rank_rows(H))
         if rank != self.n_state:
             return False
         return not bool(self._unanchored_dc_voltage_state_indices(H, measurements=measurements))
@@ -6295,6 +6256,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         iteration = 0
         H = None
         gain = None
+        stopped_at_linearization = False
         final_quantities_current = False
         normal_solver = NormalEquationSolver(assume_fixed_pattern=active_measurement_run)
         lower_normal_plan = self._active_lower_normal_plan if active_measurement_run else None
@@ -6729,7 +6691,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     cached_initial_H = None
                 else:
                     start = time.perf_counter() if self.profile_enabled else None
-                    H = self.jacobian_sparse(x, measurement_plan_tables)
+                    H = self._jacobian_sparse_work(x, measurement_plan_tables)
                     if start is not None:
                         self._record_profile_time("solve.jacobian", time.perf_counter() - start)
                 if normal_assembly_plan is not None and not normal_assembly_plan.matches(H):
@@ -7077,6 +7039,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 frozen_steps = 0
                 wb_solver = None
                 factor_is_current_weights = (not used_box_pin_step) and (step_damping == 0.0)
+                if factor_is_current_weights and not used_iso_tr_step:
+                    refined = refine_weighted_step(
+                        H, weight, residual, dx,
+                        reject=lambda d: _dc_dx_needs_lm_guard(d) or _dc_state_out_of_bounds(x + d),
+                    )
+                    if refined is not dx:
+                        dx = refined
+                        factor_is_current_weights = False
                 max_correction = float(np.max(np.abs(dx))) if dx.size else 0.0
                 last_factor_x_disp = max_correction
 
@@ -7107,7 +7077,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 damped_kkt_ok = cur_rhs_inf <= max(1e-4, 100.0 * self.tol)
             if max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok):
                 converged = True
-                final_quantities_current = factor_is_current_weights and ((not used_frozen_step) or (last_factor_x_disp <= 5e-2))
+                # 只有刚在 x 处组装且尚未应用修正量的迭代，才能直接交付该线性化。
+                stopped_at_linearization = not used_frozen_step and factor_is_current_weights
+                final_quantities_current = stopped_at_linearization
+                if stopped_at_linearization:
+                    last_factor_x_disp = 0.0
                 if verbose:
                     _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
                 break
@@ -7736,7 +7710,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     dc_curv_stall_exited = True
                     break
 
-        if not final_quantities_current and z_est_dirty:
+        if z_est_dirty:
             start = time.perf_counter() if self.profile_enabled else None
             self.evaluate(x, measurement_plan_tables, out=z_est)
             if start is not None:
@@ -7818,6 +7792,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 box_pin_cache.clear()
         alm_was_skipped = False
         alm_did_update_x = False
+        projection_check = None
         # 直流全有效母线基尔霍夫功率守恒逐行刚度均衡增广拉格朗日守恒流形投影（置于终末因子刷新之前，确保交付与投影终态严格一致的因子/gain）
         if converged and not dc_bdr_was_inexact:
             dc_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
@@ -7863,6 +7838,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 H_alm_d = self.jacobian_sparse(xv, measurement_plan_tables)
                                 return clone_csr_data_shallow(H_alm_d) if is_sparse_matrix(H_alm_d) else H_alm_d
 
+                            projection_check = ElectricProjectionCheck()
                             x_dp, ze_dp, res_dp, did_dp, _ = run_equilibrated_alm_manifold_projection(
                                 x,
                                 z_est,
@@ -7871,6 +7847,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 dc_zi_rows,
                                 evaluate_fn=_eval_dc_alm,
                                 jacobian_fn=_jac_dc_alm,
+                                electric_check=projection_check,
                                 clip_bounds_fn=_clip_dc_alm,
                                 valid_state_fn=lambda xv: not _dc_state_out_of_bounds(xv),
                                 tol_eq=1.0e-5,
@@ -7892,10 +7869,13 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 final_quantities_current = False
         factor_deferred = False
         inplace_factor_modified = bool(aat_factor_touched or factor_is_current_weights)
-        if final_diagnostics and aat_solver is not None and (
-            bool(getattr(aat_solver, "_last_factor_scaled", False)) or float(step_damping) > 0.0
+        # 冻结迭代的位移容差不能证明 H、增益和因子对应终态。
+        if final_diagnostics and (
+            not stopped_at_linearization or not final_quantities_current or H is None
+            or bool(getattr(aat_solver, "_last_factor_scaled", False)) or step_damping > 0.0
         ):
             final_quantities_current = False
+            gain = None
         if final_diagnostics and not final_quantities_current:
             start = time.perf_counter() if self.profile_enabled else None
             H = self.jacobian_sparse(x, measurement_plan_tables)
@@ -7994,7 +7974,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if start is not None:
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
         if observability is None:
-            if converged and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
+            if (converged and final_quantities_current and not factor_deferred
+                    and aat_solver is not None and aat_solver.last_cholmod_factor is not None):
                 observability = build_fast_full_rank_observability(
                     self,
                     effective_n_meas=effective_n_meas,
@@ -8041,6 +8022,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             step_damping=step_damping,
             force_lm_damping=force_lm_damping,
             curvature_damping_active=curvature_damping_active,
+            projection_check=projection_check,
             alm_was_skipped=alm_was_skipped,
             alm_did_update_x=alm_did_update_x,
             iter_capped=bool(dc_bdr_was_inexact or (_max_iter_cap is not None and not converged and iteration >= eff_dc_max_iter)),

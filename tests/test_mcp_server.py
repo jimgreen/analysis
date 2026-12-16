@@ -73,8 +73,8 @@ def _build_ac4_meas_text(tmp_path: Path, *, inject_bad: bool = True, inject_pf_p
     calc.prepare()
     assert calc.run(result_mode="array") == 0
 
-    bus_res = calc.ppc["bus"]
-    br_res = calc.ppc["branch"]
+    bus_res = calc.result["bus"]
+    br_res = calc.result["branch"]
     p_base = float(calc.ppc["base"]["p_base"])
 
     lines = ["<Measurement>", "@ idx name dev_type dev_name meas_type weight valid value"]

@@ -480,10 +480,7 @@ def _apply_hybrid_operational_island_filter(ppc: Dict) -> None:
             ac_topology,
             ac_input.singles.get("gen"),
         )
-        _ac_load_rows, ac_load_islands = network_topology._online_single_device_rows_and_islands(
-            ac_topology,
-            ac_input.singles.get("load"),
-        )
+        ac_load_islands = network_topology._ac_load_and_shunt_islands(ac_topology, ac_input.singles)
         if ac_gen_rows.size:
             ac_gen = np.asarray(ac_ppc["gen"], dtype=np.float64)
             balance_rows = (

@@ -21,7 +21,6 @@ from model.meas_model import (
 from secore.se_math import (
     CholmodAAtNormalEquationSolver,
     NormalEquationSolver,
-    clone_csr_data_shallow,
     detect_active_box_pinned_cols,
     full_normal_equation_from_lower,
     is_sparse_matrix,
@@ -647,6 +646,7 @@ def finalize_electric_estimate_result(
     step_damping: float = 0.0,
     force_lm_damping: float = 0.0,
     curvature_damping_active: bool = False,
+    projection_check=None,
     alm_was_skipped: bool = False,
     alm_did_update_x: bool = False,
     iter_capped: bool = False,
@@ -666,10 +666,9 @@ def finalize_electric_estimate_result(
     require_current_weights_for_snap: bool = False,
 ) -> EstimateResult:
     """电侧三路（AC / DC / Hybrid）统一的 EstimateResult 构建、诊断标志、因子缓存与快照写入核。"""
-    # 浅克隆 CSR.data，防止后续 SparseJacobianBuilder 固定模式原地刷新覆写本结果 H，
-    # 同时保证每份 EstimateResult.H 具有独立对象标识，杜绝跨轮次 id(H) 因子缓存撞键。
+    # 结果独占数值和 CSR 索引。调用方做 eliminate_zeros 等原地操作也不能破坏组装器。
     H_orig = H
-    H_out = clone_csr_data_shallow(H_orig)
+    H_out = H_orig.copy() if H_orig is not None else None
     estimate_result = EstimateResult(
         converged=bool(converged),
         iterations=int(iteration),
@@ -695,6 +694,8 @@ def finalize_electric_estimate_result(
     eff_end_damp = max(float(step_damping), float(force_lm_damping) if curvature_damping_active else 0.0)
     if eff_end_damp > 0.0:
         estimate_result._final_lm_damping = eff_end_damp
+    if projection_check is not None:
+        projection_check.apply(estimate_result)
     if alm_was_skipped:
         estimate_result._alm_skipped = True
     if iter_capped:
@@ -726,7 +727,8 @@ def finalize_electric_estimate_result(
             and factor_is_current_weights
             and float(step_damping) == 0.0
             and not curvature_damping_active
-            and last_factor_x_disp <= 0.15
+            and final_quantities_current and not coarse_stopped
+            and last_factor_x_disp <= 1.0e-12
         ):
             if cf_matched:
                 lin_fac_cur = cf_entry[1]
@@ -783,7 +785,8 @@ def finalize_electric_estimate_result(
             and factor_is_current_weights
             and float(step_damping) == 0.0
             and not curvature_damping_active
-            and last_factor_x_disp <= 0.15
+            and final_quantities_current and not coarse_stopped
+            and last_factor_x_disp <= 1.0e-12
         ):
             if aat_solver is not None and aat_solver.last_linear_factor is not None:
                 cand_lf = aat_solver.last_linear_factor

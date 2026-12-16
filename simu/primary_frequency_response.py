@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
+from itertools import chain
 import math
 
 
@@ -47,6 +49,14 @@ class Disturbance:
 
 
 @dataclass(frozen=True)
+class _EventSample:
+    time_s: float
+    frequency_hz: float
+    diesel_power_mw: float
+    storage_power_mw: float
+
+
+@dataclass(frozen=True)
 class FrequencyResponseResult:
     time_s: list[float]
     frequency_hz: list[float]
@@ -61,26 +71,24 @@ class FrequencyResponseResult:
     storage_units_power_mw: list[list[float]] = field(default_factory=list)
     storage_units_soc: list[list[float]] = field(default_factory=list)
 
+    # Keep off-grid extrema without changing the regular time series.
+    _event_samples: tuple[_EventSample, ...] = field(default=(), repr=False)
+
+    def _nadir(self) -> tuple[float, float]:
+        samples = zip(self.frequency_hz, self.time_s)
+        events = ((e.frequency_hz, e.time_s) for e in self._event_samples)
+        return min(
+            ((f, t) for f, t in chain(samples, events) if math.isfinite(f)),
+            default=(math.nan, math.nan),
+        )
+
     @property
     def nadir_hz(self) -> float:
-        finite_vals = [v for v in self.frequency_hz if math.isfinite(v)]
-        if finite_vals:
-            return min(finite_vals)
-        return float("nan") if self.frequency_hz else float("nan")
+        return self._nadir()[0]
 
     @property
     def nadir_time_s(self) -> float:
-        if not self.frequency_hz or not self.time_s:
-            return float("nan")
-        best_idx = -1
-        best_val = math.inf
-        for i, v in enumerate(self.frequency_hz):
-            if math.isfinite(v) and v < best_val:
-                best_val = v
-                best_idx = i
-        if best_idx < 0:
-            return float("nan")
-        return self.time_s[best_idx]
+        return self._nadir()[1]
 
     @property
     def final_frequency_hz(self) -> float:
@@ -92,11 +100,28 @@ class FrequencyResponseResult:
 
     @property
     def max_diesel_power_mw(self) -> float:
-        return max(self.diesel_power_mw)
+        return max(chain(self.diesel_power_mw, (e.diesel_power_mw for e in self._event_samples)))
 
     @property
     def max_storage_power_mw(self) -> float:
-        return max(self.storage_power_mw)
+        return max(chain(self.storage_power_mw, (e.storage_power_mw for e in self._event_samples)))
+
+
+def _sample_times(duration_s: float, dt_s: float) -> list[float]:
+    """Build the requested grid without accumulating drift or rounding away short steps."""
+    steps = math.ceil(duration_s / dt_s)
+    times = []
+    for i in range(steps):
+        t = i * dt_s
+        # Snap binary rounding noise such as 3 * 0.1 to a decimal event boundary.
+        rounded = round(t, 12)
+        if abs(t - rounded) <= math.ulp(t):
+            t = rounded
+        if t >= duration_s:
+            break
+        times.append(t)
+    times.append(duration_s)
+    return times
 
 
 def simulate_primary_frequency_response(
@@ -109,20 +134,35 @@ def simulate_primary_frequency_response(
     storage: GridFormingStorage | None = None,
     diesels: list[DieselGovernor] | None = None,
     storages: list[GridFormingStorage] | None = None,
+    include_event_points: bool = False,
 ) -> FrequencyResponseResult:
-    """Simulate primary frequency response after a power deficit disturbance."""
+    """Integrate at disturbance boundaries and report extrema over all integration points.
+
+    The default series follows the requested grid. Set include_event_points to
+    include off-grid start/end times in the returned series as well.
+    """
 
     diesel_units, storage_units = _normalize_units(diesel, storage, diesels, storages)
     _validate_inputs(system, diesel_units, storage_units, disturbance, duration_s, dt_s)
-    steps = 0 if duration_s <= 0.0 else max(1, int(math.ceil(duration_s / dt_s - 1.0e-12)))
-    n_points = steps + 1
+    time_s = _sample_times(duration_s, dt_s)
+    integration_times = time_s
+    if disturbance.deficit_mw and disturbance.start_s != disturbance.end_s:
+        for event in (disturbance.start_s, disturbance.end_s):
+            if event is None or not 0.0 < event < duration_s:
+                continue
+            pos = bisect_left(integration_times, event)
+            if integration_times[pos] != event:
+                if integration_times is time_s:
+                    integration_times = time_s.copy()
+                integration_times.insert(pos, event)
+    if include_event_points:
+        time_s = integration_times
+    n_points = len(time_s)
+    event_samples = []
     f_nom = system.f_nom_hz
     f_hz = f_nom
     damping = system.damping_mw_per_hz
     m_sys = 2.0 * system.inertia_s * system.s_base_mw / f_nom
-    dist_start = disturbance.start_s
-    dist_end = disturbance.end_s
-    dist_deficit = disturbance.deficit_mw
 
     n_diesel = len(diesel_units)
     n_storage = len(storage_units)
@@ -132,7 +172,6 @@ def simulate_primary_frequency_response(
     diesel_names = _unit_names(diesel_units, "diesel")
     storage_names = _unit_names(storage_units, "bess")
 
-    time_s: list[float] = [0.0] * n_points
     frequency_hz: list[float] = [0.0] * n_points
     delta_frequency_hz: list[float] = [0.0] * n_points
     diesel_power_mw: list[float] = [0.0] * n_points
@@ -154,35 +193,30 @@ def simulate_primary_frequency_response(
         else 0.0
     )
 
-    t_s = 0.0
-    for idx in range(n_points):
-        t_rec = round(t_s, 12)
-        if t_rec < dist_start or (dist_end is not None and t_rec >= dist_end):
-            deficit = 0.0
-        else:
-            deficit = dist_deficit
-
+    idx = 0
+    for step, t_s in enumerate(integration_times):
+        deficit = _disturbance_power(disturbance, t_s)
         delta_f = f_hz - f_nom
-        time_s[idx] = t_rec
-        frequency_hz[idx] = f_hz
-        delta_frequency_hz[idx] = delta_f
-        diesel_power_mw[idx] = diesel_total
-        storage_power_mw[idx] = storage_total
-        storage_soc_values[idx] = weighted_storage_soc
-        power_deficit_mw[idx] = deficit
+        if t_s == time_s[idx]:
+            frequency_hz[idx] = f_hz
+            delta_frequency_hz[idx] = delta_f
+            diesel_power_mw[idx] = diesel_total
+            storage_power_mw[idx] = storage_total
+            storage_soc_values[idx] = weighted_storage_soc
+            power_deficit_mw[idx] = deficit
 
-        for u_idx in range(n_diesel):
-            diesel_units_power_mw[u_idx][idx] = diesel_powers[u_idx]
-        for u_idx in range(n_storage):
-            storage_units_power_mw[u_idx][idx] = storage_powers[u_idx]
-            storage_units_soc[u_idx][idx] = storage_socs[u_idx]
+            for u_idx in range(n_diesel):
+                diesel_units_power_mw[u_idx][idx] = diesel_powers[u_idx]
+            for u_idx in range(n_storage):
+                storage_units_power_mw[u_idx][idx] = storage_powers[u_idx]
+                storage_units_soc[u_idx][idx] = storage_socs[u_idx]
+            idx += 1
+        else:
+            event_samples.append(_EventSample(t_s, f_hz, diesel_total, storage_total))
 
-        if idx == steps:
+        if step == len(integration_times) - 1:
             break
-
-        dt_step = min(dt_s, duration_s - t_s) if (idx == steps - 1 and duration_s > t_s) else dt_s
-        if dt_step <= 0.0:
-            dt_step = dt_s
+        dt_step = integration_times[step + 1] - t_s
         dt_h_step = dt_step / 3600.0
         abs_df = -delta_f if delta_f < 0.0 else delta_f
 
@@ -357,7 +391,6 @@ def simulate_primary_frequency_response(
 
         current_dfdt = dfdt_cur
         f_hz = max(0.0, f_hz + current_dfdt * dt_step)
-        t_s += dt_step
 
     return FrequencyResponseResult(
         time_s=time_s,
@@ -372,6 +405,7 @@ def simulate_primary_frequency_response(
         storage_unit_names=storage_names,
         storage_units_power_mw=storage_units_power_mw,
         storage_units_soc=storage_units_soc,
+        _event_samples=tuple(event_samples),
     )
 
 

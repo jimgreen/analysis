@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Dict, Optional, Sequence, Tuple
 import warnings
 
@@ -918,6 +919,13 @@ def _online_single_device_rows_and_islands(
     return rows, island_pos[rows]
 
 
+def _ac_load_and_shunt_islands(topology: GridTopologyArrays, singles: Dict) -> np.ndarray:
+    """空挂电源判别须同时计入在运负荷和并联设备，且不能依赖尚未定稿的带电掩码。"""
+    _, loads = _online_single_device_rows_and_islands(topology, singles.get("load"))
+    _, shunts = _online_single_device_rows_and_islands(topology, singles.get("shunt"))
+    return np.concatenate((loads, shunts)) if shunts.size else loads
+
+
 def _local_reference_island_mask(topology: Optional[GridTopologyArrays]) -> np.ndarray:
     if topology is None:
         return np.zeros(0, dtype=bool)
@@ -1124,8 +1132,14 @@ def hybrid_operational_island_masks(
         copy=False,
     )
     component_alive = (reference_count > 0) & (balance_count > 0)
-    # 仅过滤单孤岛内孤立空挂单电源（跨岛互联分量即便无电侧显式负荷仍可能通过换流器/多能耦合供电，严禁误杀）
+    # 多母线网络即使没有显式负荷，也可能有线路充电或变压器励磁。仅剔除空挂的单母线电源。
     source_only = (component_island_count == 1) & (balance_count == 1) & (generator_count == 1) & (load_count == 0)
+    if np.any(source_only):
+        for grid, offset in ((ac_topology, 0), (dc_topology, ac_count)):
+            if grid is None:
+                continue
+            connected = np.flatnonzero(np.diff(grid.island_bus_offsets) > 1)
+            source_only[component_by_island[connected + offset]] = False
     component_alive &= ~source_only
     island_alive = local_eligible & component_alive[component_by_island]
     return island_alive[:ac_count], island_alive[ac_count:]
@@ -1815,10 +1829,7 @@ def prepare_ac_topology_ppc(ppc: Dict) -> GridTopologyArrays:
             topology,
             singles.get("gen"),
         )
-        _online_load_rows, online_load_islands = _online_single_device_rows_and_islands(
-            topology,
-            singles.get("load"),
-        )
+        online_load_islands = _ac_load_and_shunt_islands(topology, singles)
         balance_rows = np.zeros(gen_count, dtype=bool)
         if gen_count:
             balance_rows |= gen[:, GEN_COLS["control_type"]].astype(
@@ -2514,10 +2525,11 @@ def _object_operational_island_ids(
         copy=False,
     )
     component_alive = (reference_count > 0) & (balance_count > 0)
-    # 对齐数组拓扑路径：仅过滤单孤岛空挂单电源，保留跨岛互联分量（可能通过换流器/多能耦合供电）
-    component_alive &= ~(
-        (component_island_count == 1) & (balance_count == 1) & (generator_count == 1) & (load_count == 0)
-    )
+    source_only = (component_island_count == 1) & (balance_count == 1) & (generator_count == 1) & (load_count == 0)
+    for pos, island in enumerate(islands):
+        if len(getattr(island, "buses", ())) > 1:
+            source_only[component_by_island[pos]] = False
+    component_alive &= ~source_only
     return {
         int(islands[pos].idx)
         for pos in range(island_count)
@@ -3446,7 +3458,7 @@ def prepare_ac_topology(network) -> None:
             network.islands,
             node_dict,
             generators,
-            loads,
+            chain(loads, shunts),
             acac_converters,
             {"V", "SLACK", "PH"},
             network._auto_slack_generators,

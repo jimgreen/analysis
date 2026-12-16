@@ -85,6 +85,10 @@ try:
         ac_small_impedance_branch_mask,
         ac_small_impedance_transformer_mask,
         allocate_grouped_residual,
+        invalidate_lf_solution,
+        isolated_lf_ppc,
+        lf_input_signature,
+        require_finite_lf_values,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
         build_result_voltage_lookup,
@@ -106,6 +110,10 @@ except ImportError:  # pragma: no cover - direct script import path
         ac_small_impedance_branch_mask,
         ac_small_impedance_transformer_mask,
         allocate_grouped_residual,
+        invalidate_lf_solution,
+        isolated_lf_ppc,
+        lf_input_signature,
+        require_finite_lf_values,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
         build_result_voltage_lookup,
@@ -456,22 +464,12 @@ class ACPowerFlowCalc:
         self._network_writeback = None
         if isinstance(network, dict) and network.get("format") == "ac_ppc_v1":
             # 隔离外层 dict 及预处理可能原地修改的数值表数组，严禁污染调用方输入 ppc
-            ppc_iso = dict(network)
-            for _mut_k in ("bus", "gen", "shunt", "switch", "break", "acac"):
-                _arr_m = ppc_iso.get(_mut_k)
-                if isinstance(_arr_m, np.ndarray):
-                    ppc_iso[_mut_k] = _arr_m.copy()
-            self.ppc = ppc_iso
+            self.ppc = isolated_lf_ppc(network)
         elif island is None and hasattr(network, "nodes"):
             self._network_writeback = network
             existing_ppc = getattr(network, "ppc", None)
             if isinstance(existing_ppc, dict) and existing_ppc.get("format") == "ac_ppc_v1":
-                ppc_iso = dict(existing_ppc)
-                for _mut_k in ("bus", "gen", "shunt", "switch", "break", "acac"):
-                    _arr_m = ppc_iso.get(_mut_k)
-                    if isinstance(_arr_m, np.ndarray):
-                        ppc_iso[_mut_k] = _arr_m.copy()
-                self.ppc = ppc_iso
+                self.ppc = isolated_lf_ppc(existing_ppc)
             else:
                 self.ppc = build_ac_ppc_from_network(network)
             if hasattr(network, "source") and "source" not in self.ppc:
@@ -1086,6 +1084,8 @@ class ACPowerFlowCalc:
             acac=acac,
         )
         self._prepare_ppc_zero_edges(zero_branch, switch, active_node, breaker)
+        # 上次计算可能有换流器。本次若为空，稀疏模式会在准备换流器之前立即生成。
+        self.N_acac = 0
         has_acac_rows = bool(acac is not None and acac.size > 0)
         self._finalize_prepared_arrays(defer_full_pattern=has_acac_rows)
         self._prepare_acac_converters(acac)
@@ -1348,6 +1348,10 @@ class ACPowerFlowCalc:
                                 f"检测到零阻抗支路短接不同电压设定值的交流定压母线 (V={_v_lo:.6g} vs {_v_hi:.6g})，拓扑过约束不可解"
                             )
         else:
+            self.ppc_gen_rows = self.ppc_gen_pos = np.empty(0, dtype=np.int32)
+            self.ppc_gen_share = np.empty(0, dtype=np.float64)
+            self.ppc_auto_slack_mask = np.empty(0, dtype=bool)
+            self.ppc_gen_p_min = self.ppc_gen_q_min = self.ppc_gen_q_max = np.empty(0, dtype=np.float64)
             self.ppc_multi_slack_node_mask = np.zeros(self.N, dtype=bool)
             self.ppc_gen_control = np.array([], dtype=np.int32)
             _by_pos_node_v = {}
@@ -1387,6 +1391,9 @@ class ACPowerFlowCalc:
                                 f"检测到零阻抗支路短接不同电压设定值的交流定压母线 (V={_v_lo:.6g} vs {_v_hi:.6g})，拓扑过约束不可解"
                             )
 
+        else:
+            self.ppc_shunt_rows = self.ppc_shunt_pos = np.empty(0, dtype=np.int32)
+
         v_mask = v_set_count > 0
         if np.any(v_mask):
             self.V_spec[v_mask] = v_set_sum[v_mask] / v_set_count[v_mask]
@@ -1409,6 +1416,10 @@ class ACPowerFlowCalc:
                 load_live[load_live] &= active_bus[load_rows[load_live]]
             self.ppc_load_rows = np.where(load_live)[0].astype(np.int32)
             self.ppc_load_pos = self.row_to_pos[load_rows[self.ppc_load_rows]]
+            require_finite_lf_values(
+                "AC", pbase=load[self.ppc_load_rows, LOAD_COLS["pbase"]],
+                qbase=load[self.ppc_load_rows, LOAD_COLS["qbase"]],
+            )
             self.load_info = np.column_stack(
                 (
                     self.ppc_load_pos,
@@ -1420,6 +1431,10 @@ class ACPowerFlowCalc:
                     load[self.ppc_load_rows, LOAD_COLS["qbase"]] * load[self.ppc_load_rows, LOAD_COLS["qv2"]],
                 )
             )
+
+            require_finite_lf_values("AC", load_coefficients=self.load_info[:, 1:])
+        else:
+            self.ppc_load_rows = self.ppc_load_pos = np.empty(0, dtype=np.int32)
 
         external_refs = np.asarray(self.ppc.get("_external_angle_reference_node_ids", []), dtype=np.int64)
         if self.slack_node == -1 and external_refs.size == 0:
@@ -1854,6 +1869,7 @@ class ACPowerFlowCalc:
             data = np.array([], dtype=np.complex128)
         self.Y = csr_matrix((data, (rows, cols)), shape=(self.N, self.N))
         self.Y.sum_duplicates()
+        require_finite_lf_values("AC", P_spec=self.P_spec, Q_spec=self.Q_spec, Y=self.Y.data)
 
     def _prepare_ppc_zero_edges(self, zero_branch, switch, active_bus, breaker=None):
         idx_parts = []
@@ -2473,6 +2489,7 @@ class ACPowerFlowCalc:
             if self.load_pos.size:
                 self._const_p_load = np.bincount(self.load_pos, weights=self.load_pv0, minlength=self.N)
                 self._const_q_load = np.bincount(self.load_pos, weights=self.load_qv0, minlength=self.N)
+                require_finite_lf_values("AC", P_load=self._const_p_load, Q_load=self._const_q_load)
             else:
                 self._const_p_load = np.zeros(self.N, dtype=np.float64)
                 self._const_q_load = np.zeros(self.N, dtype=np.float64)
@@ -2969,7 +2986,15 @@ class ACPowerFlowCalc:
         调用方无需先对 ACPowerNetwork 显式执行 `topo()`；prepare() 会基于
         当前 PPC 数据自动补齐所需的拓扑信息。
         """
-        self._prepare_from_ppc()
+        self._prepared_input_signature = None
+        invalidate_lf_solution(self)
+        try:
+            self._prepare_from_ppc()
+            self._prepared_input_signature = lf_input_signature(self.ppc)
+        except Exception as exc:
+            self.x = np.empty(0, dtype=np.float64)
+            self.failure_reason = str(exc)
+            raise
 
     def _prepare_zero_branch_components(self):
         """基于稀疏连通分量分析与无环快路径建立零阻抗连通块、生成树约束和 phi 映射。"""
@@ -3056,7 +3081,11 @@ class ACPowerFlowCalc:
         return True
 
     def get_f(self, x: np.ndarray) -> np.ndarray:
-        """计算残差向量 F"""
+        """Return a residual snapshot independent of subsequent evaluations."""
+        return self._get_f_work(x).copy()
+
+    def _get_f_work(self, x: np.ndarray) -> np.ndarray:
+        """Borrow the residual workspace until the next evaluation."""
         theta, V, phi_re, phi_im = self._extract_state_vars(x)
         dP, dQ = self._calc_power_balance(theta, V, phi_re, phi_im)
         return self._fill_residual(theta, V, phi_re, phi_im, dP, dQ)
@@ -3538,7 +3567,11 @@ class ACPowerFlowCalc:
             cursor = next_cursor
 
     def get_jacobi(self, x: np.ndarray) -> csr_matrix:
-        """计算雅可比矩阵。标准AC部分使用稀疏矩阵批量公式，零阻抗扩展按块追加。"""
+        """Return a Jacobian snapshot independent of subsequent evaluations."""
+        return self._get_jacobi_work(x).copy()
+
+    def _get_jacobi_work(self, x: np.ndarray) -> csr_matrix:
+        """Borrow the Jacobian workspace until the next evaluation."""
         # 公开接口始终按传入 x 重新提取状态，避免外部原地修改 x 后因对象身份相同命中脏缓存
         theta, V, phi_re, phi_im = self._extract_state_vars(x, update_cache=True)
         return self._get_jacobi_from_cached_state(theta, V, phi_re, phi_im)
@@ -3707,9 +3740,17 @@ class ACPowerFlowCalc:
                 self.node_list = []
                 self.node_pos = {}
                 need_reprepare = True
-        if need_reprepare or self.x.size == 0:
-            self.prepare()
-        return self._run_newton_raphson()
+        try:
+            if (
+                need_reprepare or self.x.size == 0
+                or getattr(self, "_prepared_input_signature", None) != lf_input_signature(self.ppc)
+            ):
+                self.prepare()
+            return self._run_newton_raphson()
+        except Exception as exc:
+            invalidate_lf_solution(self)
+            self.failure_reason = str(exc)
+            raise
 
     def _run_newton_raphson(self) -> int:
         """执行牛顿-拉夫逊迭代求解（平直启动失败时依次尝试热启动与稀疏 LM 信赖域回退）。"""
@@ -3717,6 +3758,7 @@ class ACPowerFlowCalc:
         rc = self._run_newton_raphson_core()
         if rc == 0:
             return 0
+        total_nr_iterations = self.iterations
         x_warm = None
         if self.N > 0 and self.ppc_node_angle.size == self.N and self.ppc_node_voltage.size == self.N:
             has_warm_angle = bool(np.any(np.abs(self.ppc_node_angle) > 1e-4))
@@ -3750,7 +3792,9 @@ class ACPowerFlowCalc:
                 )
                 self.x = x_warm
                 rc_warm = self._run_newton_raphson_core()
+                total_nr_iterations += self.iterations
                 if rc_warm == 0:
+                    self.iterations = total_nr_iterations
                     return 0
                 if not np.isfinite(self.normF) or (np.isfinite(saved_norm) and saved_norm < self.normF):
                     self.x = saved_x
@@ -3779,7 +3823,7 @@ class ACPowerFlowCalc:
         # 严格尊重调用方显式极小 max_iter 预算与平启动首步初始残差超 divergence_threshold 的提前终止契约。
         if int(self.max_iter) >= 3 and (not flat_initial_diverged) and self.total_vars > 0 and self.total_vars == self.total_eq:
             saved_x = self.x.copy()
-            saved_iter = self.iterations
+            saved_iter = total_nr_iterations
             saved_norm = self.normF
             saved_reason = self.failure_reason
 
@@ -3818,6 +3862,7 @@ class ACPowerFlowCalc:
                     verbose=bool(self.verbose),
                     tag="ac_lf",
                 )
+                saved_iter += int(lm_iters)
                 if lm_ok:
                     _, v_lm, _, _ = self._extract_state_vars(lm_x, update_cache=False)
                     if v_lm.size and (not np.all(np.isfinite(v_lm)) or bool(np.any(v_lm <= float(self.min_voltage)))):
@@ -3825,14 +3870,14 @@ class ACPowerFlowCalc:
                     self.converged = True
                     self.x = lm_x
                     self.normF = float(lm_norm)
-                    self.iterations = int(saved_iter + lm_iters)
+                    self.iterations = saved_iter
                     self.failure_reason = ""
                     self._write_back()
                     return 0
                 if np.isfinite(lm_norm) and (not np.isfinite(saved_norm) or lm_norm < saved_norm):
                     saved_x = lm_x
                     saved_norm = float(lm_norm)
-                    saved_iter = int(saved_iter + lm_iters)
+                    saved_reason = f"牛顿及 LM 回退未收敛，最佳残差 |F|={saved_norm:.2e}"
             self.x = saved_x
             self.iterations = saved_iter
             self.normF = saved_norm
@@ -4528,12 +4573,19 @@ class ACPowerFlowCalc:
         q += np.bincount(self.acac_j_pos, weights=state[:, 3], minlength=self.N)
         return p, q
 
+    def _validate_summary_state(self, x):
+        # 精简输出跳过设备表回写，仍需检查未进入牛顿残差的平衡节点注入。
+        dp, dq = self._calc_power_balance(*self._extract_state_vars(x))
+        require_finite_lf_values("AC", state=x, P_balance=dp, Q_balance=dq)
+
     def _write_back_ppc(self):
         """Write array-mode results to self.result without mutating the input ppc."""
         # ``summary`` and ``none`` never expose device result tables.  Keep the
         # compatibility call to this method, but avoid copying and rebuilding
         # every PPC table when only the state summary (or no result) is needed.
         if self.result_mode in {"summary", "none"}:
+            if self.converged:
+                self._validate_summary_state(self.x)
             self.result = {}
             return
         if (
@@ -4945,6 +4997,11 @@ class ACPowerFlowCalc:
             acac=acac,
         )
 
+        if self.converged:
+            require_finite_lf_values(
+                "AC", state=self.x, gen_p=gen[:, GEN_COLS["p"]], gen_q=gen[:, GEN_COLS["q"]],
+                load_p=load[:, LOAD_COLS["p"]], load_q=load[:, LOAD_COLS["q"]],
+            )
         self.result = {
             "bus": bus,
             "gen": gen,

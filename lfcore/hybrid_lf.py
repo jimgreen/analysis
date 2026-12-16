@@ -39,6 +39,9 @@ try:
     from lfcore.common import (
         DCACPortResult,
         LazyResultDict,
+        invalidate_lf_solution,
+        lf_input_signature,
+        require_finite_lf_values,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
         device_key as _lf_device_key,
@@ -49,6 +52,9 @@ except ImportError:  # pragma: no cover - direct script import path
     from common import (
         DCACPortResult,
         LazyResultDict,
+        invalidate_lf_solution,
+        lf_input_signature,
+        require_finite_lf_values,
         build_group_share_metadata as _build_group_share_metadata,
         device_key as _lf_device_key,
         normalize_result_mode as _normalize_lf_result_mode,
@@ -909,6 +915,11 @@ def _build_lf_network_from_single_dc_file(file_name, rows=None) -> _LightweightH
 
 def _build_lf_network_from_hybrid_rows(file_name, rows) -> _LightweightHybridNetwork:
     ppc = build_hybrid_ppc_only_from_efile_rows(file_name, rows)
+    return _build_lf_network_from_hybrid_ppc(ppc)
+
+
+def _build_lf_network_from_hybrid_ppc(ppc) -> _LightweightHybridNetwork:
+    """Prepare topology on a private, writable hybrid snapshot."""
     apply_lf_closed_status_boundaries(ppc["ac"], AC_SWITCH_COLS)
     apply_lf_closed_status_boundaries(ppc["dc"], DC_SWITCH_COLS)
     ensure_hybrid_ppc_topology(ppc)
@@ -1127,14 +1138,10 @@ class HybridPowerFlowCalc:
         self.verbose = bool(verbose)
         self.result_mode = self._normalize_result_mode(result_mode)
         self.keep_node_objects = False
-        self._topology_verified_in_init = False
         hybrid_ppc = getattr(network, "ppc", None)
         if isinstance(hybrid_ppc, dict) and ("ac" in hybrid_ppc or "dc" in hybrid_ppc):
-            if hybrid_ppc.pop("_fresh_hybrid_topology", False):
-                self._topology_verified_in_init = True
-            else:
+            if not hybrid_ppc.pop("_fresh_hybrid_topology", False):
                 ensure_hybrid_ppc_topology(hybrid_ppc)
-                self._topology_verified_in_init = True
         elif not getattr(network, "_lf_lightweight", False):
             topo = getattr(network, "topo", None)
             if callable(topo):
@@ -1195,6 +1202,7 @@ class HybridPowerFlowCalc:
             getattr(network, "_lf_lightweight", False)
             and isinstance(getattr(network, "ppc", None), dict)
         )
+        self._source_signatures = self._electric_source_signatures()
         self._clear_converter_outputs()
         needs_ac_node_lookup = (
             not self._converter_ppc_mode
@@ -3270,9 +3278,69 @@ class HybridPowerFlowCalc:
         else:
             self.dc_calc.ppc.pop("_external_dc_voltage_control_node_ids", None)
 
-    def prepare(self) -> None:
-        if self._prepared:
+    def _electric_source_signatures(self):
+        if not self._converter_ppc_mode:
             return None
+        ppc = self.network.ppc
+        return tuple(lf_input_signature(t) if t is not None else None
+                     for t in (ppc.get("ac"), ppc.get("dc"), ppc))
+
+    def _refresh_electric_sources(self, signatures):
+        """An edited outer side supersedes its local snapshot, including skipped islands."""
+        ppc = self.network.ppc
+        ensure_hybrid_ppc_topology(ppc)
+        ac, dc = ppc.get("ac"), ppc.get("dc")
+        has_ac = ac is not None and _ppc_has_operational_nodes(ac, self.network.ac)
+        has_dc = dc is not None and _ppc_has_operational_nodes(dc, self.network.dc)
+        if signatures[0] != self._source_signatures[0] or has_ac != self.has_ac:
+            self._ac_ppc, self.has_ac = ac, has_ac
+            self._skipped_ac_result = None if has_ac else _zero_subgrid_result(ac, _AC_ZERO_RESULT_TABLE_SPECS)
+            self.ac_calc = self._build_ac_subcalc()
+        if signatures[1] != self._source_signatures[1] or has_dc != self.has_dc:
+            self._dc_ppc, self.has_dc = dc, has_dc
+            self._skipped_dc_result = None if has_dc else _zero_subgrid_result(dc, _DC_ZERO_RESULT_TABLE_SPECS)
+            self.dc_calc = self._build_dc_subcalc()
+        self._source_signatures = self._electric_source_signatures()
+
+    def _electric_input_signature(self, *, prepared=False):
+        # 联立求解不调用子求解器的 run()，必须在此处检测电侧输入变化。
+        sides = tuple(
+            sub._prepared_input_signature if prepared else lf_input_signature(sub.ppc)
+            for sub in (self.ac_calc, self.dc_calc) if sub is not None
+        )
+        return sides
+
+    def _invalidate_electric_solution(self, exc):
+        invalidate_lf_solution(self)
+        self.electric_converged = False
+        self.failure_reason = str(exc)
+        for sub in (self.ac_calc, self.dc_calc):
+            if sub is not None:
+                invalidate_lf_solution(sub)
+                sub.failure_reason = str(exc)
+
+    def prepare(self) -> None:
+        try:
+            sources = self._electric_source_signatures()
+            changed = sources != self._source_signatures
+            if not changed and self._prepared and self._prepared_electric_signature == self._electric_input_signature():
+                return
+            self._prepared = False
+            invalidate_lf_solution(self)
+            self.electric_converged = False
+            if changed:
+                self._refresh_electric_sources(sources)
+            self._prepare_system()
+            self._source_signatures = self._electric_source_signatures()
+            self._prepared_electric_signature = self._electric_input_signature(prepared=True)
+            self._prepared = True
+        except Exception as exc:
+            self._prepared = False
+            self.x = np.empty(0, dtype=np.float64)
+            self._invalidate_electric_solution(exc)
+            raise
+
+    def _prepare_system(self) -> None:
         electric_x = self._prepare_electric().copy()
         self.electric_vars = int(self.total_vars)
         self.electric_eq = int(self.total_eq)
@@ -3333,8 +3401,6 @@ class HybridPowerFlowCalc:
                 f"total_vars={self.total_vars}",
                 f"total_eq={self.total_eq}",
             )
-        self._prepared = True
-        return None
 
     def _prepare_electric(self):
         """Build the global hybrid state vector and block equation layout.
@@ -3343,24 +3409,22 @@ class HybridPowerFlowCalc:
         HybridPowerFlowCalc.prepare() 会直接准备 AC/DC 子求解器和全局状态布局。
         """
         self._sync_sub_result_modes()
+        self.ac_size = self.ac_eq = self.dc_size = self.dc_eq = 0
+        self.dc_G = None
+        self._single_ac_newton_block = self._single_dc_newton_block = False
         if self._converter_ppc_mode:
-            if not self._topology_verified_in_init:
-                if self.network.ppc.get("ac") is not None:
-                    apply_lf_closed_status_boundaries(
-                        self.network.ppc["ac"],
-                        AC_SWITCH_COLS,
-                    )
-                if self.network.ppc.get("dc") is not None:
-                    apply_lf_closed_status_boundaries(
-                        self.network.ppc["dc"],
-                        DC_SWITCH_COLS,
-                    )
-                ensure_hybrid_ppc_topology(self.network.ppc)
-            else:
-                # 消费一次性初始化校验标记，避免重复全表哈希；后续再次 prepare 将重新校验
-                self._topology_verified_in_init = False
-            if not self.network.ppc.pop("_setpoints_preverified", False):
-                sanitize_dcac_voltage_setpoints(self.network.ppc)
+            # 构造后到首次 prepare 之间也允许修改输入。用实际子表校验拓扑签名，
+            # 避免在替换表或变更投运状态后沿用构造时的设备行号。
+            topology_ppc = dict(self.network.ppc)
+            for key, sub, cols in (("ac", self.ac_calc, AC_SWITCH_COLS), ("dc", self.dc_calc, DC_SWITCH_COLS)):
+                if sub is not None:
+                    topology_ppc[key] = sub.ppc
+                    sub.ppc.pop("_setpoints_preverified", None)
+                if topology_ppc.get(key) is not None:
+                    apply_lf_closed_status_boundaries(topology_ppc[key], cols)
+            ensure_hybrid_ppc_topology(topology_ppc)
+            self.network.ppc.pop("_setpoints_preverified", None)
+            sanitize_dcac_voltage_setpoints(self.network.ppc)
         self._install_ac_converter_voltage_control_nodes()
         self._install_dc_converter_voltage_control_nodes()
         parts = []
@@ -3386,6 +3450,9 @@ class HybridPowerFlowCalc:
             parts.append(dc_x.copy())
         self._prepare_dcac_converters()
         if not parts:
+            self.dcac_start = self.dcac_eq_start = 0
+            self._clear_converter_jacobian_structure()
+            self._clear_global_jacobian_pattern()
             self.x = np.empty(0, dtype=np.float64)
             self.total_vars = 0
             self.total_eq = 0
@@ -3448,6 +3515,7 @@ class HybridPowerFlowCalc:
     def _prepare_dcac_converters(self):
         """Validate live DCAC converters and map terminal nodes to AC/DC solver indices."""
         self.dcac_converters = []
+        self.N_dcac = 0
         self._clear_dcac_arrays()
         if not self.has_ac or not self.has_dc:
             return
@@ -4301,16 +4369,16 @@ class HybridPowerFlowCalc:
         """Assemble AC/DC residuals and DCAC coupling equations."""
         # 纯 AC/纯 DC 文件没有跨域耦合时，直接复用子求解器残差，避免全局向量拆装。
         if self._single_ac_newton_block:
-            return self.ac_calc.get_f(x)
+            return self.ac_calc._get_f_work(x)
         if self._single_dc_newton_block:
-            return self.dc_calc.get_f(x)
+            return self.dc_calc._get_f_work(x)
         ac_x, dc_x, dcac_x = self._split_x(x)
         ac_f = None
         dc_f = None
         if self.ac_calc is not None:
-            ac_f = self.ac_calc.get_f(ac_x)
+            ac_f = self.ac_calc._get_f_work(ac_x)
         if self.dc_calc is not None:
-            dc_f = self.dc_calc.get_f(dc_x)
+            dc_f = self.dc_calc._get_f_work(dc_x)
         ac_theta = ac_V = dc_V = None
         if self.N_dcac:
             ac_theta, ac_V, dc_V = self._cached_state_values(ac_x, dc_x)
@@ -4320,11 +4388,11 @@ class HybridPowerFlowCalc:
         """Build the global sparse Jacobian from sub-solver blocks plus converter couplings."""
         # 单块 Newton 的 Jacobian 与子系统完全一致，不需要再包一层 hybrid CSR。
         if self._single_ac_newton_block:
-            jac = self.ac_calc.get_jacobi(x)
+            jac = self.ac_calc._get_jacobi_work(x)
             self.last_jacobian_shape = jac.shape
             return jac
         if self._single_dc_newton_block:
-            jac = self.dc_calc.get_jacobi(x)
+            jac = self.dc_calc._get_jacobi_work(x)
             self.last_jacobian_shape = jac.shape
             return jac
         _residual, jac = self._build_electric_newton_system(
@@ -4512,7 +4580,7 @@ class HybridPowerFlowCalc:
                     jacobian_format=ac_sub_fmt,
                 )
             else:
-                ac_f = self.ac_calc.get_f(ac_x)
+                ac_f = self.ac_calc._get_f_work(ac_x)
             if return_jacobian and ac_j is None and self._slice_len(self.global_jac_ac_slice):
                 ac_j = self._sub_jacobian_cached_values(self.ac_calc, is_dc=False)
             if return_jacobian and (
@@ -4522,7 +4590,7 @@ class HybridPowerFlowCalc:
                     and getattr(ac_j, "tocoo", None) is None
                 )
             ):
-                ac_j = self.ac_calc.get_jacobi(ac_x)
+                ac_j = self.ac_calc._get_jacobi_work(ac_x)
         if self.dc_calc is not None:
             if return_jacobian:
                 dc_sub_fmt = "raw" if getattr(self, "_global_jac_dc_uses_raw", False) else "csc"
@@ -4532,7 +4600,7 @@ class HybridPowerFlowCalc:
                     jacobian_format=dc_sub_fmt,
                 )
             else:
-                dc_f = self.dc_calc.get_f(dc_x)
+                dc_f = self.dc_calc._get_f_work(dc_x)
             if return_jacobian and dc_j is None and self._slice_len(self.global_jac_dc_slice):
                 dc_j = self._sub_jacobian_cached_values(self.dc_calc, is_dc=True)
             if return_jacobian and (
@@ -4542,7 +4610,7 @@ class HybridPowerFlowCalc:
                     and getattr(dc_j, "tocoo", None) is None
                 )
             ):
-                dc_j = self.dc_calc.get_jacobi(dc_x)
+                dc_j = self.dc_calc._get_jacobi_work(dc_x)
 
         ac_theta = ac_V = dc_V = None
         if self.N_dcac:
@@ -4619,7 +4687,7 @@ class HybridPowerFlowCalc:
             if ac_j is None and self._slice_len(self.global_jac_ac_slice):
                 ac_j = self._sub_jacobian_cached_values(ac, is_dc=False)
             if ac_j is None or (need_matrix and getattr(ac_j, "tocoo", None) is None):
-                ac_j = ac.get_jacobi(ac_x)
+                ac_j = ac._get_jacobi_work(ac_x)
         if self.dc_calc is not None:
             dc = self.dc_calc
             need_matrix = self.global_jac_raw_data.size == 0
@@ -4637,7 +4705,7 @@ class HybridPowerFlowCalc:
             if dc_j is None and self._slice_len(self.global_jac_dc_slice):
                 dc_j = self._sub_jacobian_cached_values(dc, is_dc=True)
             if dc_j is None or (need_matrix and getattr(dc_j, "tocoo", None) is None):
-                dc_j = dc.get_jacobi(dc_x)
+                dc_j = dc._get_jacobi_work(dc_x)
 
         ac_V = dc_V = None
         if self.N_dcac:
@@ -4763,14 +4831,13 @@ class HybridPowerFlowCalc:
         return residual, jacobian
 
     def get_f(self, x: np.ndarray) -> np.ndarray:
-        return self._build_newton_system(x, return_jacobian=False)[0]
+        """Return a residual snapshot independent of the Newton workspace."""
+        return self._build_newton_system(x, return_jacobian=False)[0].copy()
 
     def get_jacobi(self, x: np.ndarray) -> csr_matrix:
-        return self._build_newton_system(
-            x,
-            return_jacobian=True,
-            jacobian_format="csr",
-        )[1]
+        """Return an independent CSR snapshot, including its index arrays."""
+        _, jac = self._build_newton_system(x, return_jacobian=True, jacobian_format="csr")
+        return jac.copy()
 
     def _append_dcac_jacobian_terms(self, row_parts, col_parts, data_parts, dcac_x, ac_V, dc_V):
         """Append DC/AC converter Jacobian entries to global COO buffers."""
@@ -4984,6 +5051,9 @@ class HybridPowerFlowCalc:
                 self._reapply_fixed_fluid_endpoint_values()
             electric_rc = self._run_electric(result_mode=result_mode)
             return self._finish_multi_energy_run(electric_rc)
+        except Exception as exc:
+            self._invalidate_electric_solution(exc)
+            raise
         finally:
             # 求解结束或异常退出后恢复耦合准备阶段临时覆写的流体固定端点设定值，防止污染原网络对象
             self._restore_fixed_fluid_endpoint_values()
@@ -4993,8 +5063,7 @@ class HybridPowerFlowCalc:
         if result_mode is not None:
             self.result_mode = self._normalize_result_mode(result_mode)
             self._sync_sub_result_modes()
-        if self.x.size == 0:
-            self.prepare()
+        self.prepare()
         if (
             self.total_vars == 0
             and self.total_eq == 0
@@ -5612,12 +5681,6 @@ class HybridPowerFlowCalc:
             eq_inf = float(np.linalg.norm(vec * row_inv_sc, np.inf))
             return bool(np.isfinite(eq_inf) and eq_inf < self.tol)
 
-        def _has_dcdc_loss_infeasible() -> bool:
-            if self.dc_calc is None:
-                return False
-            inf_m = getattr(self.dc_calc, "last_dcdc_loss_infeasible_mask", None)
-            return bool(inf_m is not None and np.any(inf_m))
-
         for it in range(self.max_iter):
             if it == 0:
                 F, J = self._build_newton_system(x)
@@ -5670,7 +5733,7 @@ class HybridPowerFlowCalc:
                     self.failure_reason = "electric voltage fell below min_voltage (non-physical negative/collapsed root)"
                     self._write_back()
                     return -1
-                if _has_dcdc_loss_infeasible():
+                if self._has_dcdc_loss_infeasible():
                     sync_sub_norms(F)
                     self.converged = False
                     self.x = x
@@ -5815,7 +5878,7 @@ class HybridPowerFlowCalc:
                 for c in self.fluid_calcs.values()
             )
             # 进线搜索前缓存当前接受态 x 对应的 DCDC 损耗可行性标志，防止线搜索内 candidate 评估将其覆写
-            cur_dcdc_infeasible = bool(_has_dcdc_loss_infeasible())
+            cur_dcdc_infeasible = bool(self._has_dcdc_loss_infeasible())
             accepted = False
             step = 1.0
             for _ls_idx in range(24):
@@ -5969,7 +6032,7 @@ class HybridPowerFlowCalc:
                         self.failure_reason = "electric voltage fell below min_voltage (non-physical negative/collapsed root)"
                         self._write_back()
                         return -1
-                    if _has_dcdc_loss_infeasible():
+                    if self._has_dcdc_loss_infeasible():
                         sync_sub_norms(F)
                         self.converged = False
                         self.x = x
@@ -6003,6 +6066,9 @@ class HybridPowerFlowCalc:
         self.x = x
         self._write_back()
         return -1
+
+    def _has_dcdc_loss_infeasible(self) -> bool:
+        return self.dc_calc is not None and self.dc_calc.has_infeasible_dcdc_loss()
 
     def _try_sparse_lm_fallback(
         self,
@@ -6074,8 +6140,7 @@ class HybridPowerFlowCalc:
                 if v_idx.size and (not np.all(np.isfinite(lm_x[v_idx])) or bool(np.any(lm_x[v_idx] <= v_floor_lm))):
                     continue
                 _eval_res(lm_x)
-                dc_inf_m = getattr(self.dc_calc, "last_dcdc_loss_infeasible_mask", None) if self.dc_calc is not None else None
-                if dc_inf_m is not None and bool(np.any(dc_inf_m)):
+                if self._has_dcdc_loss_infeasible():
                     self.converged = False
                     self.x = lm_x
                     self.normF = float(lm_norm)
@@ -6283,6 +6348,14 @@ class HybridPowerFlowCalc:
 
     def _write_back(self):
         """Write final global state back into AC, DC and converter model objects."""
+        if self.converged:
+            require_finite_lf_values("Hybrid", state=self.x)
+            if not self.fluid_calcs and self.result_mode in ("none", "summary"):
+                ac_x, dc_x, _ = self._split_x(self.x)
+                if self.ac_calc is not None:
+                    self.ac_calc._validate_summary_state(ac_x)
+                if self.dc_calc is not None:
+                    self.dc_calc._validate_summary_state(dc_x)
         # 纯电气混联的 none/summary 模式跳过昂贵的子网全表数组回写，但同步子求解器收敛态与迭代数
         if not self.fluid_calcs:
             if self.result_mode in ("none", "summary"):

@@ -171,8 +171,10 @@ def test_coupling_heat_source_maximum_principle_temperature_upper(tmp_path: Path
     assert float(ts_true[1]) > 130.0
 
     ac = lf.ac_calc
-    vm = np.asarray(ac.ppc_node_voltage, dtype=np.float64)
-    va = np.asarray(ac.ppc_node_angle, dtype=np.float64)
+    from model.ac_array_model import BUS_COLS
+    bus_res = ac.result["bus"][ac.active_bus_rows]
+    vm = np.asarray(bus_res[:, BUS_COLS["voltage"]], dtype=np.float64)
+    va = np.asarray(bus_res[:, BUS_COLS["angle"]], dtype=np.float64)
     vb = np.asarray(ac.ppc_node_vbase, dtype=np.float64)
     v_c = vm * np.exp(1j * va)
     bi, bj = int(ac.branch_i[0]), int(ac.branch_j[0])
@@ -214,7 +216,10 @@ def test_fluid_early_stationary_blocks_fake_convergence_on_locked_step() -> None
 
     src = inspect.getsource(FluidStateEstimator.estimate)
     assert "accepted_step < 1e-3" in src
-    assert "proj_rel_es > max(5e-3, 500.0 * self.tol)" in src
+    assert (
+        "proj_rel_es > max(5e-3, 500.0 * self.tol)" in src
+        or "proj_rel_es > max(5e-3, 500.0 * tol_guard_f)" in src
+    )
     assert "_pipe_law_secant_q" in src
 
 

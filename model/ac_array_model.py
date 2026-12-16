@@ -1470,8 +1470,9 @@ def _build_matpower_components(ac_ppc: Dict) -> Tuple[np.ndarray, List[List[int]
     row_to_comp = np.full(bus.shape[0], -1, dtype=np.int64)
     for comp, rows in enumerate(comp_rows):
         row_to_comp[rows] = comp
-    comp_to_bus_id = np.arange(1, len(comp_rows) + 1, dtype=np.int64)
-    row_to_bus_id = np.where(row_to_comp >= 0, comp_to_bus_id[np.maximum(row_to_comp, 0)], -1)
+    # MATPOWER numbers components from one. Inactive rows retain the -1 sentinel
+    # even when the network has no active components.
+    row_to_bus_id = np.where(row_to_comp >= 0, row_to_comp + 1, -1)
     return row_to_comp, comp_rows, row_by_node, row_to_bus_id
 
 
@@ -1479,7 +1480,8 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
     """Project this project's AC ppc into a MATPOWER/PYPOWER v2 ppc.
 
     Zero branches, closed switches, and closed breakers are collapsed into one
-    MATPOWER bus. ZIP loads are exported as static P/Q at V=1. Transformer
+    MATPOWER bus. Bypassed line charging and tapped series admittance are
+    retained as bus shunts. ZIP loads are exported as static P/Q at V=1. Transformer
     ``gt/bt`` grounding admittance is converted to an equivalent i-side bus
     shunt referred through the tap magnitude. ACAC converter terminal powers
     are projected to MATPOWER bus loads or generator rows: positive terminal
@@ -1757,6 +1759,14 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
 
     branch_rows = []
 
+    def add_collapsed_winding(bus_id: int, z: complex, tap_i: complex, tap_j: complex = 1.0) -> None:
+        # For equal terminal voltages the four series entries sum to |1/ti - 1/tj|² / z.
+        # Grounding admittance is already included above. Match the LF zero-Z cutoff.
+        if abs(z) > 1e-12:
+            admittance = abs(1.0 / tap_i - 1.0 / tap_j) ** 2 / z
+            bus[bus_id - 1, MP_GS] += admittance.real * base_mva
+            bus[bus_id - 1, MP_BS] += admittance.imag * base_mva
+
     def add_branch_devices(devices: np.ndarray, cols: Dict[str, int], is_transformer: bool) -> None:
         for row in devices:
             if int(row[cols["run_stat"]]) != 1:
@@ -1768,6 +1778,14 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
             i_bus = row_to_bus_id[i_row]
             j_bus = row_to_bus_id[j_row]
             if i_bus == j_bus:
+                if is_transformer:
+                    tap = row[cols["tap"]]
+                    tap_mag = tap if abs(tap) > 1e-12 else 1.0
+                    tap_complex = tap_mag * np.exp(1j * np.deg2rad(row[cols["shift"]]))
+                    add_collapsed_winding(i_bus, complex(row[cols["r"]], row[cols["x"]]), tap_complex)
+                else:
+                    # Both B/2 charging shunts end up on the same bus.
+                    bus[i_bus - 1, MP_BS] += row[cols["b"]] * base_mva
                 continue
             branch_row = np.zeros(13, dtype=np.float64)
             branch_row[MP_F_BUS] = i_bus
@@ -1817,7 +1835,10 @@ def build_matpower_ppc_from_ac_ppc(ac_ppc: Dict) -> Dict[str, Any]:
         for terminal in range(3):
             if terminal == anchor:
                 continue
-            if int(terminal_bus_ids[anchor]) == int(terminal_bus_ids[terminal]):
+            if terminal_bus_ids[anchor] == terminal_bus_ids[terminal]:
+                add_collapsed_winding(
+                    terminal_bus_ids[anchor], winding_z[terminal], anchor_tap, tap_complex[terminal],
+                )
                 continue
             equivalent_z = winding_z[terminal] * abs(tap_complex[terminal]) ** 2
             equivalent_tap = anchor_tap / tap_complex[terminal]

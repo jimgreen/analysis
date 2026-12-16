@@ -3616,6 +3616,8 @@ class MultiEnergyEstimatorMixin:
                     if bool(np.any(f_part < lo_f - 1e-6)) or bool(np.any(f_part > hi_f + 1e-6)):
                         return True
                 return False
+            # 辅助护栏与倍增驻点门限基准容差：防止用户放宽 tol（如 1e-5）时被 10x~5000x 倍率线性放大引发粗态伪收敛或早退
+            tol_guard = min(float(self.tol), 1.0e-7)
             if me_zi_softened or me_elec_zi_local.size > 0:
                 H_me_init = cached_H if cached_H is not None else self._multi_energy_jacobian_sparse(x)[rows]
                 H_me_csr = H_me_init if getattr(H_me_init, "format", None) == "csr" else H_me_init.tocsr()
@@ -5025,7 +5027,7 @@ class MultiEnergyEstimatorMixin:
                     else 0.0
                 )
                 conv_obj_tol_me = max(1e-12, 1e-9 * (abs(objective) + 1.0))
-                me_soft_gate = max(5e-4, 50.0 * self.tol) if me_zi_mid_bridged else max(1.0e-5, 10.0 * self.tol)
+                me_soft_gate = max(5e-4, 50.0 * tol_guard) if me_zi_mid_bridged else max(1.0e-5, 10.0 * tol_guard)
                 me_soft_limit_base = max(6, min(12, int(0.22 * eff_hyb_max_iter)))
                 # 当大跨度平启动仍处于高速下降主干道（scaled_correction > 1.0 且近 4 步降幅 > 10%）时，
                 # 延后紧零注入/本构硬切至多至 0.45*cap（至多 18 步），避免中途拉满 1e8 权重触发弯曲流形 Maratos 死锁
@@ -5051,11 +5053,11 @@ class MultiEnergyEstimatorMixin:
                     and iteration >= 2
                     and pred_drop_me <= max(1e-6, (1e-3 if me_zi_mid_bridged else 1e-4) * (abs(objective) + 1.0))
                     and (
-                        (scaled_correction < me_soft_gate and kkt_inf <= max(1e-3, 500.0 * self.tol))
+                        (scaled_correction < me_soft_gate and kkt_inf <= max(1e-3, 500.0 * tol_guard))
                         or (
                             step_damping > 0.0
-                            and scaled_correction < max(me_soft_gate, 5e-5, 50.0 * self.tol)
-                            and kkt_inf <= max(1e-3, 500.0 * self.tol)
+                            and scaled_correction < max(me_soft_gate, 5e-5, 50.0 * tol_guard)
+                            and kkt_inf <= max(1e-3, 500.0 * tol_guard)
                         )
                     )
                 ):
@@ -5064,7 +5066,7 @@ class MultiEnergyEstimatorMixin:
                 if (
                     step_damping == 0.0
                     and scaled_correction < self.tol
-                    and kkt_inf <= max(1e-5, 10.0 * self.tol)
+                    and kkt_inf <= max(1e-5, 10.0 * tol_guard)
                     and pred_drop_me <= conv_obj_tol_me
                 ):
                     if me_zi_softened and iteration < eff_hyb_max_iter:
@@ -5082,7 +5084,7 @@ class MultiEnergyEstimatorMixin:
                     and (not me_zi_softened)
                     and np.isfinite(pred_drop_me)
                     and 0.0 <= pred_drop_me <= 5.0e-4
-                    and kkt_inf <= max(1.0e-3, 1000.0 * self.tol)
+                    and kkt_inf <= max(1.0e-3, 1000.0 * tol_guard)
                 ):
                     # Mahalanobis 统计驻点证书（Fisher 信息 SNR² 核心子空间守卫，与 FluidStateEstimator 严格对齐）：
                     # 全步预测卡方降幅 rhs^T dx <= 5e-4（不足 0.022σ）时，仅校验有有效观测支撑的核心状态（G_jj * scale_j^2 >= 1.0），
@@ -5094,9 +5096,9 @@ class MultiEnergyEstimatorMixin:
                         strong_me = snr2_me >= 1.0
                         if np.any(strong_me):
                             core_rel_me = float(np.max(np.abs(dx[strong_me]) / me_fixed_scale[strong_me]))
-                            core_rel_ok_me = bool(core_rel_me <= max(5.0e-2, 5000.0 * self.tol))
+                            core_rel_ok_me = bool(core_rel_me <= max(5.0e-2, 5000.0 * tol_guard))
                     else:
-                        core_rel_ok_me = bool(scaled_correction < max(5.0e-3, 500.0 * self.tol))
+                        core_rel_ok_me = bool(scaled_correction < max(5.0e-3, 500.0 * tol_guard))
                     if core_rel_ok_me:
                         if _release_tbal_causal_if_inconsistent(iteration):
                             continue
@@ -5113,8 +5115,8 @@ class MultiEnergyEstimatorMixin:
                     and pred_drop_me <= max(1.0e-2, 2.0e-4 * (abs(objective) + 1.0))
                 ) or (
                     step_damping > 0.0
-                    and scaled_correction < max(1.0e-5, 10.0 * self.tol)
-                    and kkt_inf <= max(1.0e-4, 100.0 * self.tol)
+                    and scaled_correction < max(1.0e-5, 10.0 * tol_guard)
+                    and kkt_inf <= max(1.0e-4, 100.0 * tol_guard)
                     and pred_drop_me <= max(1.0e-8, 1.0e-7 * (abs(objective) + 1.0))
                 ):
                     if me_zi_softened and iteration < eff_hyb_max_iter:
@@ -5476,11 +5478,11 @@ class MultiEnergyEstimatorMixin:
                         stationary = bool(
                             step_damping == 0.0
                             and step_scale >= 0.1
-                            and relative_objective_change < self.tol
-                            and scaled_correction < np.sqrt(self.tol)
+                            and relative_objective_change < tol_guard
+                            and scaled_correction < np.sqrt(tol_guard)
                             and (
-                                scaled_correction < 10.0 * self.tol
-                                or kkt_inf <= max(1.0e-4, 100.0 * self.tol)
+                                scaled_correction < max(self.tol, 10.0 * tol_guard)
+                                or kkt_inf <= max(1.0e-4, 100.0 * tol_guard)
                             )
                         )
                         break
@@ -5808,9 +5810,9 @@ class MultiEnergyEstimatorMixin:
                             else scaled_correction
                         )
                         if (
-                            proj_scaled_corr <= max(5e-3, 500.0 * self.tol)
+                            proj_scaled_corr <= max(5e-3, 500.0 * tol_guard)
                             or (
-                                kkt_inf <= max(2e-3, 2000.0 * self.tol)
+                                kkt_inf <= max(2e-3, 2000.0 * tol_guard)
                                 and proj_scaled_corr <= 5.0
                             )
                         ):
@@ -5836,7 +5838,7 @@ class MultiEnergyEstimatorMixin:
                             has_tbal_causal
                             and tbal_causal_active
                             and step_damping == 0.0
-                            and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
+                            and kkt_inf > max(1.0e-2, 1000.0 * tol_guard)
                         ):
                             # 单向因果截断雅可比在微流热-水耦合邻域失去下降性：切回完整解析雅可比恢复严格一阶下降，同时清空旧因果冻结因子
                             tbal_causal_active = False
@@ -5861,8 +5863,8 @@ class MultiEnergyEstimatorMixin:
                     if me_zi_softened and iteration < eff_hyb_max_iter:
                         _activate_me_tight_zi()
                         continue
-                    if scaled_correction <= max(5e-3, 500.0 * self.tol) or (
-                        kkt_inf <= max(2e-3, 2000.0 * self.tol) and scaled_correction <= 5.0
+                    if scaled_correction <= max(5e-3, 500.0 * tol_guard) or (
+                        kkt_inf <= max(2e-3, 2000.0 * tol_guard) and scaled_correction <= 5.0
                     ):
                         converged = True
                     evaluated_at_final_x = True
@@ -6286,8 +6288,8 @@ class MultiEnergyEstimatorMixin:
                             else scaled_correction
                         )
                         if (
-                            proj_scaled_acc <= max(5e-3, 500.0 * self.tol)
-                            or kkt_inf <= max(2e-3, 2000.0 * self.tol)
+                            proj_scaled_acc <= max(5e-3, 500.0 * tol_guard)
+                            or kkt_inf <= max(2e-3, 2000.0 * tol_guard)
                             or (
                                 (undamped_escape_cycles >= 2 or (iteration >= 28 and esc_win_drop <= 5.0e-3))
                                 and not me_zi_softened
@@ -6295,9 +6297,9 @@ class MultiEnergyEstimatorMixin:
                                 and _max_iter_cap is None
                                 and obj_change <= max(1e-10, 5e-4 * (abs(previous_objective) + 1.0))
                                 and (
-                                    proj_scaled_acc <= max(5e-2, 5000.0 * self.tol)
+                                    proj_scaled_acc <= max(5e-2, 5000.0 * tol_guard)
                                     or (
-                                        kkt_inf <= max(1.0e-2, 1000.0 * self.tol)
+                                        kkt_inf <= max(1.0e-2, 1000.0 * tol_guard)
                                         and np.isfinite(pred_drop_me)
                                         and 0.0 <= pred_drop_me <= max(1e-2, 1e-3 * (abs(previous_objective) + 1.0))
                                     )
@@ -6313,7 +6315,7 @@ class MultiEnergyEstimatorMixin:
                                 _allow_curvature_stall_handoff
                                 and int(_allow_curvature_stall_handoff) <= 2
                                 and (
-                                    (undamped_escape_cycles == 1 and proj_scaled_acc > max(5e-3, 500.0 * self.tol))
+                                    (undamped_escape_cycles == 1 and proj_scaled_acc > max(5e-3, 500.0 * tol_guard))
                                     or (
                                         int(_allow_curvature_stall_handoff) == 1
                                         and iteration <= 12
@@ -6348,14 +6350,14 @@ class MultiEnergyEstimatorMixin:
                 elif (
                     step_damping > 0.0
                     and scaled_correction < 1e-3
-                    and kkt_inf <= max(5e-4, 500.0 * self.tol)
+                    and kkt_inf <= max(5e-4, 500.0 * tol_guard)
                     and obj_change <= max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
                 ):
                     stationary = True
                 elif (
                     not (step_scale < 0.05 and force_lm_damping > step_damping)
                     and obj_change <= max(1e-12, 1e-8 * (abs(previous_objective) + 1.0))
-                    and actual_scaled_dx <= max(1e-5, 10.0 * self.tol)
+                    and actual_scaled_dx <= max(1e-5, 10.0 * tol_guard)
                 ):
                     stagnation_streak += 1
                     if stagnation_streak >= 3:
@@ -6389,7 +6391,7 @@ class MultiEnergyEstimatorMixin:
                                 and _max_iter_cap is None
                                 and not _allow_bdr_inexact_stop
                                 and _win_hd <= 1.0e-3
-                                and actual_scaled_dx <= max(1.0e-3, 1000.0 * self.tol)
+                                and actual_scaled_dx <= max(1.0e-3, 1000.0 * tol_guard)
                             ):
                                 stationary = True
                             high_damp_stagnation_streak = 0
@@ -6412,7 +6414,7 @@ class MultiEnergyEstimatorMixin:
                                 and _max_iter_cap is None
                                 and not _allow_bdr_inexact_stop
                                 and _win_hs <= 1.0e-3
-                                and actual_scaled_dx <= max(1.0e-3, 1000.0 * self.tol)
+                                and actual_scaled_dx <= max(1.0e-3, 1000.0 * tol_guard)
                             ):
                                 stationary = True
                         high_damp_slow_streak = 0
@@ -6426,11 +6428,11 @@ class MultiEnergyEstimatorMixin:
                         tried_undamped_escape = True
                     elif (
                         (
-                            (step_scale >= 0.25 and scaled_correction <= max(2.0e-2, 2000.0 * self.tol))
-                            or (step_damping == 0.0 and actual_scaled_dx <= max(1.0e-3, 1000.0 * self.tol) and kkt_inf <= max(1.0e-2, 1000.0 * self.tol))
+                            (step_scale >= 0.25 and scaled_correction <= max(2.0e-2, 2000.0 * tol_guard))
+                            or (step_damping == 0.0 and actual_scaled_dx <= max(1.0e-3, 1000.0 * tol_guard) and kkt_inf <= max(1.0e-2, 1000.0 * tol_guard))
                         )
                         or (
-                            kkt_inf <= max(1.0e-2, 1000.0 * self.tol)
+                            kkt_inf <= max(1.0e-2, 1000.0 * tol_guard)
                             and np.isfinite(pred_drop_me)
                             and 0.0 <= pred_drop_me <= max(1.0e-2, 1.0e-3 * (abs(previous_objective) + 1.0))
                         )
@@ -6453,11 +6455,10 @@ class MultiEnergyEstimatorMixin:
                     high_damp_stagnation_streak = 0
                     high_damp_slow_streak = 0
 
-                # 严格容差 (tol < 1e-6) 弱谷底能量加权驻点判据：当所有强量测支撑列步长已收敛且目标函数与 KKT 均达双精度平台时，
-                # 消除仅由弱伪量测/微流零空间数值舍入引起的 150~199 步无效慢爬
+                # 弱谷底能量加权驻点判据：当所有强量测支撑列步长已收敛且目标函数与 KKT 均达双精度平台时，
+                # 消除仅由弱伪量测/微流零空间数值舍入引起的长尾无效慢爬
                 if (
                     (not stationary)
-                    and self.tol < 1.0e-6
                     and iteration >= 25
                     and step_damping == 0.0
                     and step_scale >= 0.9
@@ -6465,9 +6466,9 @@ class MultiEnergyEstimatorMixin:
                     and (_huber_irls_k is None or me_irls_frozen)
                     and diag_g is not None
                     and diag_g.size == x.size
-                    and actual_scaled_dx <= max(1.0e-5, 100.0 * self.tol)
+                    and actual_scaled_dx <= max(1.0e-5, 100.0 * tol_guard)
                     and obj_change <= max(1.0e-12, 1.0e-11 * (abs(previous_objective) + 1.0))
-                    and kkt_inf <= max(1.0e-6, 100.0 * self.tol)
+                    and kkt_inf <= max(1.0e-6, 100.0 * tol_guard)
                 ):
                     # 必须在标幺缩放空间 (diag_g * me_state_scales^2) 判别强量测列，防止高压气/氢/蒸汽压头列被物理量纲误踢出
                     diag_pu_wv = diag_g * np.maximum(me_state_scales * me_state_scales, 1.0)
@@ -6523,8 +6524,8 @@ class MultiEnergyEstimatorMixin:
                     # 防止单向因果微步卡死、高阻尼微步截断或 BDR 中间限步轮次将未消散的大梯度状态误报为 converged=True
                     if (
                         (not asym_large_res_stationary)
-                        and (step_scale < 0.1 or (step_damping > 0.0 and scaled_correction > max(5.0e-2, 5000.0 * self.tol)))
-                        and kkt_inf > max(1.0e-2, 1000.0 * self.tol)
+                        and (step_scale < 0.1 or (step_damping > 0.0 and scaled_correction > max(5.0e-2, 5000.0 * tol_guard)))
+                        and kkt_inf > max(1.0e-2, 1000.0 * tol_guard)
                     ):
                         if has_tbal_causal and tbal_causal_active and iteration < eff_hyb_max_iter:
                             # 解除单向因果截断、恢复完整精确耦合雅可比，消除热-水耦合微步梯度冲突
@@ -6562,7 +6563,21 @@ class MultiEnergyEstimatorMixin:
                             cycle_slow_streak = 0
                             me_aa.reset()
                             continue
-                        # 无阻尼微步卡死或 5 次脱困耗尽后仍存大梯度未消散：严禁穿透至 converged=True，交由后续兜底链路接管
+                        if iteration < eff_hyb_max_iter and undamped_escape_cycles < 8:
+                            # 仍有迭代预算时切换温和 LM 阻尼重整而非中途断气返回 converged=False
+                            stationary = False
+                            force_lm_damping = max(1.0e-2, 0.1 * float(step_damping)) if step_damping > 0.0 else 1.0e-2
+                            min_cycle_damping = 0.0
+                            me_tr_ctrl.reset()
+                            curvature_damping_active = True
+                            tried_undamped_escape = False
+                            undamped_escape_cycles += 1
+                            stagnation_streak = 0
+                            low_progress_streak = 0
+                            cycle_slow_streak = 0
+                            me_aa.reset()
+                            continue
+                        # 无阻尼微步卡死或脱困耗尽后仍存大梯度未消散：严禁穿透至 converged=True，交由后续兜底链路接管
                         stationary = False
                         break
                     if step_scale < 1.0:
@@ -6657,7 +6672,7 @@ class MultiEnergyEstimatorMixin:
                                 np.any(_non_t_curv_m)
                                 and float(np.max(np.sqrt(target_me_weight[_non_t_curv_m]) * np.abs(residual[_non_t_curv_m]))) > 11.0
                             )
-                            if _has_curv_outlier and win24_drop <= 5.0e-3 and scaled_correction > max(1.0e-4, 100.0 * self.tol):
+                            if _has_curv_outlier and win24_drop <= 5.0e-3 and scaled_correction > max(1.0e-4, 100.0 * tol_guard):
                                 me_curv_stall_exited = True
                                 break
                             # 热启动渐近超慢线性爬行与微步拖尾停滞移交：仅在存在显著残差曲率或仍处高目标值时移交下游兜底
@@ -6666,7 +6681,7 @@ class MultiEnergyEstimatorMixin:
                                 and _has_curv_outlier
                                 and iteration >= 56
                                 and win24_drop <= 5.0e-2
-                                and scaled_correction > max(1.0e-5, 10.0 * self.tol)
+                                and scaled_correction > max(1.0e-5, 10.0 * tol_guard)
                                 and (step_damping > 0.0 or step_scale < 0.9)
                             ):
                                 me_curv_stall_exited = True
@@ -6932,8 +6947,8 @@ class MultiEnergyEstimatorMixin:
                                 and not me_curv_stall_exited
                                 and _max_iter_cap is None
                                 and iteration >= 8
-                                and scaled_correction <= max(10.0 * self.tol, 1.0e-4)
-                                and max_correction <= max(100.0 * self.tol, 1.0e-2)
+                                and scaled_correction <= max(10.0 * tol_guard, 1.0e-4)
+                                and max_correction <= max(100.0 * tol_guard, 1.0e-2)
                                 and final_me_zi <= 1.0e-4
                             ):
                                 converged = True
@@ -7083,11 +7098,11 @@ class MultiEnergyEstimatorMixin:
                                 final_diagnostics=final_diagnostics,
                                 observability=observability,
                             )
-                            # 当前主求解未收敛而解耦逃逸已严格收敛时，允许其目标处于同量级可行邻域内 (<= 1.15 * obj + 1.0)
-                            # 即予以采纳，防止未收敛半成品以微弱目标差否决严格收敛的物理可行解（同时拒绝劣化局部极小值）
+                            # 当前主求解未收敛而解耦逃逸已严格收敛时，允许其目标处于同量级可行邻域内 (<= 1.50 * obj + 10.0)
+                            # 即予以采纳，防止未收敛半成品否决严格收敛的物理可行解（同时拒绝劣化局部极小值）
                             _esc_obj_cap = max(
                                 objective + max(1.0e-8, 1.0e-6 * (abs(objective) + 1.0)),
-                                1.15 * float(objective) + 1.0,
+                                1.50 * float(objective) + 10.0,
                             )
                             if (
                                 esc_me is not None

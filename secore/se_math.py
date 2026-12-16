@@ -6,6 +6,7 @@ import threading
 import warnings
 import weakref
 import zlib
+from array import array
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -34,7 +35,9 @@ from scipy.sparse.csgraph import structural_rank as SP_STRUCTURAL_RANK
 from scipy.sparse.linalg import MatrixRankWarning as SP_MATRIX_RANK_WARNING
 from scipy.sparse.linalg import eigsh as SP_EIGSH
 from scipy.sparse.linalg import splu as SP_SPLU
+from scipy.sparse.linalg import lsmr as SP_LSMR
 from scipy.sparse.linalg import spsolve as SP_SPSOLVE
+from scipy.sparse.linalg import spsolve_triangular as SP_SPSOLVE_TRIANGULAR
 
 try:
     from sksparse.cholmod import cholesky as CHOLMOD_CHOLESKY
@@ -1677,6 +1680,44 @@ def sparse_structural_rank(matrix) -> Optional[int]:
     return int(SP_STRUCTURAL_RANK(clean_sparse_explicit_zeros(matrix)))
 
 
+def observability_rank_rows(H):
+    """Collapse proportional measurement directions for rank tests only.
+
+    Matching the original pattern can assign different states to two copies of
+    the same equation. Compare both the column indices and the signed, scaled
+    coefficients. Single-column rows cannot increase a matching twice.
+    The actual measurement table, weights and cached Jacobian remain intact.
+    """
+    if not is_sparse_matrix(H):
+        return H
+    h = clean_sparse_explicit_zeros(H.tocsr())
+    widths = np.diff(h.indptr)
+    rows = np.flatnonzero(widths >= 2)
+    if rows.size < 2:
+        return h
+    ordered = rows[np.argsort(widths[rows], kind="stable")]
+    groups = np.split(ordered, np.flatnonzero(np.diff(widths[ordered])) + 1)
+    keep = np.ones(h.shape[0], dtype=bool)
+    for group in groups:
+        if group.size < 2:
+            continue
+        width = int(widths[group[0]])
+        pos = h.indptr[group, None] + np.arange(width)
+        values = np.asarray(h.data[pos], dtype=np.float64)
+        scale = np.max(np.abs(values), axis=1)
+        scale = np.copysign(scale, values[:, 0])
+        # Avoid equating extreme rows whose small entries would underflow.
+        with np.errstate(under="ignore"):
+            values /= scale[:, None]
+        valid = np.all(values != 0.0, axis=1)
+        keys = np.concatenate((h.indices[pos], values), axis=1)
+        packed = keys.view(np.dtype((np.void, keys.strides[0]))).ravel()
+        _, first = np.unique(packed, return_index=True)
+        keep[group[valid]] = False
+        keep[group[first]] = True
+    return h if np.all(keep) else h[keep]
+
+
 def mask_inactive_csr_rows(H_csr, active_row_mask: np.ndarray):
     """若稀疏矩阵 H_csr 在非激活（零权）行存在非有限元，安全将非激活行清零后返回副本，防止 0.0 * Inf = NaN 毒化。"""
     if not is_sparse_matrix(H_csr):
@@ -1912,6 +1953,104 @@ def _row_weighted_sparse_matrix(matrix, weight: np.ndarray):
         shape=matrix_csr.shape,
         copy=False,
     )
+
+
+def _verified_weak_gain(a, d, residual, scale, old, new):
+    """Verify a small decrease when noise dominates the residual norm.
+
+    For an LS correction d, the decrease in squared error equals ||A d||²
+    by orthogonality. Check the projected and independently recomputed gains
+    before trusting a small change in a weak direction.
+    """
+    if not new < old:
+        return False
+    change = (a @ d) / scale
+    magnitude = np.linalg.norm(d / scale)
+    energy = float(change @ change)
+    if not 0. < energy < (1.e-4 * magnitude)**2:
+        return False
+    predicted = 2.*float((residual / scale) @ change) - energy
+    measured = (old-new) * (old+new)
+    # Reject changes at the cancellation floor of the sparse product.
+    floor = 64.*np.finfo(float).eps * old * (old + np.linalg.norm(abs(a) @ np.abs(d / scale)))
+    return (energy > floor and .5*energy < predicted < 1.5*energy
+            and .5*energy < measured < 1.5*energy)
+
+
+def refine_weighted_step(H, weight, residual, step, *, reject=None):
+    """Recover weak directions hidden by squaring the weighted Jacobian.
+
+    Only use on a fresh, unpinned, undamped WLS linearization. A nearly
+    exact fit can retain a large state error even with a tiny normal RHS.
+    Test the new direction against the original weighted measurements.
+    """
+    if H is None or step.ndim != 1 or step.size == 0 or not np.all(np.isfinite(step)):
+        return step
+    w = np.asarray(weight, dtype=float).ravel()
+    r = np.asarray(residual, dtype=float).ravel()
+    if H.shape != (r.size, step.size) or w.size != r.size:
+        return step
+    if not np.isfinite(w).all() or np.any(w < 0.):
+        return step
+    valid = w > 0.
+    if np.count_nonzero(valid) < step.size or not np.isfinite(r[valid]).all():
+        return step
+    sw = np.sqrt(w[valid])
+    sw /= sw.max()
+    b = sw * r[valid]
+    error = b - sw * np.asarray(H @ step).ravel()[valid]
+    scale = float(np.max(np.abs(b)))
+    if not np.isfinite(scale) or scale == 0. or not np.max(np.abs(error)) <= scale:
+        return step
+    initial = old = np.linalg.norm(error / scale)
+    rhs_norm = np.linalg.norm(b / scale)
+    rel = old / rhs_norm
+    # Include mildly noisy fits. A small objective decrease needs an
+    # independent projection check, even inside the near-exact range.
+    if not 64. * np.finfo(float).eps < rel < 1e-2:
+        return step
+    try:
+        h = H.tocsr()[valid] if is_sparse_matrix(H) else SP_CSR_MATRIX(H[valid])
+        a = h.multiply(sw[:, None]).tocsr()
+        maxima = np.zeros(step.size)
+        np.maximum.at(maxima, a.indices, np.abs(a.data))
+        if not np.all(np.isfinite(maxima)) or np.any(maxima == 0.):
+            return step
+        a.data /= maxima[a.indices]
+        small = step.size <= 128 and a.shape[0] * step.size <= 500_000
+        # Bound the extra sparse work on large networks. A second correction
+        # uses the true residual if the Krylov residual lost weak directions.
+        budget = min(384, max(48, 24_000_000 // a.nnz))
+        best = step
+        for _ in range(1 if small else 2):
+            if small:
+                d, _, rank, _ = np.linalg.lstsq(a.toarray(), error, rcond=None)
+                if rank != step.size:
+                    break
+                stop = 1
+            else:
+                d, stop, *_ = SP_LSMR(a, error, atol=0., btol=1e-11, conlim=1e13, maxiter=budget)
+                if stop not in (1, 2, 4, 5, 7):
+                    break
+            trial = best + d / maxima
+            if not np.isfinite(trial).all() or (reject is not None and reject(trial)):
+                break
+            after = b - sw * np.asarray(h @ trial).ravel()
+            new = np.linalg.norm(after / scale)
+            if stop == 7 and new >= .001 * initial:
+                break
+            if not new < .5 * old:
+                if stop != 7 and _verified_weak_gain(a, d, error, scale, old, new):
+                    return trial
+                break
+            best = trial
+            if new <= 4. * np.finfo(float).eps * rhs_norm:
+                break
+            error, old = after, new
+        return best
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+        pass
+    return step
 
 
 def safe_weighted_normal_rhs(matrix, weight: np.ndarray, residual: np.ndarray) -> np.ndarray:
@@ -10656,6 +10795,223 @@ def _rank_from_singular_values(singular_values: np.ndarray, shape: Tuple[int, in
     return rank, float(tol)
 
 
+def _scale_rank_rows_and_columns(h, live, maxima):
+    """Equilibrate private CSR data without squaring measurement scales."""
+    h.data /= np.repeat(maxima, np.diff(h.indptr)[live])
+    scale = np.zeros(h.shape[1])
+    np.maximum.at(scale, h.indices, np.abs(h.data))
+    h.data /= np.where(scale > 0., scale, 1.)[h.indices]
+
+
+def _sparse_echelon_deficiency(H):
+    """Resolve simultaneous dependencies beyond the width of inverse iteration.
+
+    Read original rows from CSR only when their leading column is reached.
+    Store just the live elimination front in dictionaries and completed
+    pivots in compact arrays. Bound actual fill and work, not network size.
+    """
+    h = clean_sparse_explicit_zeros(H.tocsr())
+    m, n = h.shape
+    order = np.argsort(np.bincount(h.indices, minlength=n), kind="stable")
+    h = h[:, order].astype(np.float64, copy=False)
+    h.sort_indices()
+    live = np.flatnonzero(np.diff(h.indptr))
+    if not live.size:
+        return order
+    # Equilibrate both measurement units and state units before elimination.
+    maxima = np.maximum.reduceat(np.abs(h.data), h.indptr[live])
+    _scale_rank_rows_and_columns(h, live, maxima)
+    leading = h.indices[h.indptr[live]]
+    offsets = np.r_[0, np.cumsum(np.bincount(leading, minlength=n))]
+    ids = live[np.argsort(leading, kind="stable")]
+
+    tol = max(m, n) * np.finfo(float).eps
+    budget = max(2_000_000, 16 * h.nnz)
+    fill_limit = max(250_000, 4 * h.nnz)
+    pending = {}
+    front_size = 0
+    free = []
+    ptr = np.zeros(n + 1, dtype=np.int64)
+    indices = array("q")
+    values = array("d")
+    for j in range(n):
+        rows = pending.pop(j, [])
+        front_size -= sum(map(len, rows))
+        for i in ids[offsets[j]:offsets[j+1]]:
+            start, end = h.indptr[i], h.indptr[i+1]
+            rows.append(dict(zip(h.indices[start:end].tolist(), h.data[start:end].tolist())))
+        pivot = max(rows, key=lambda r: (abs(r[j]), -len(r)), default=None)
+        if pivot is None or abs(pivot[j]) <= tol:
+            free.append(j)
+            pivot = None
+            indices.append(j)
+            values.append(1.)
+        else:
+            indices.extend(pivot.keys())
+            values.extend(pivot.values())
+        ptr[j+1] = len(indices)
+        for row in rows:
+            if row is pivot:
+                continue
+            coeff = row.pop(j)
+            budget -= len(row) + (len(pivot) if pivot is not None else 1)
+            if budget < 0:
+                return None
+            if pivot is not None:
+                ratio = coeff / pivot[j]
+                for k, val in pivot.items():
+                    if k != j:
+                        updated = row.get(k, 0.) - ratio * val
+                        if abs(updated) > 1e8:
+                            return None
+                        if updated:
+                            row[k] = updated
+                        else:
+                            row.pop(k, None)
+            if row:
+                front_size += len(row)
+                if front_size + len(indices) > fill_limit:
+                    return None
+                pending.setdefault(min(row), []).append(row)
+
+    if not free:
+        return None
+    # Free columns get identity rows. Check several independent mixtures
+    # against H itself, with a separate residual scale for each equation.
+    upper = SP_CSR_MATRIX((np.frombuffer(values, dtype=np.float64),
+                           np.frombuffer(indices, dtype=np.int64), ptr), shape=(n, n))
+    upper.sort_indices()
+    rhs = np.zeros((n, 3))
+    rhs[free] = np.random.default_rng(73).standard_normal((len(free), 3))
+    try:
+        x = SP_SPSOLVE_TRIANGULAR(upper, rhs, lower=False)
+    except (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError):
+        return None
+    if not np.isfinite(x).all():
+        return None
+    error = np.abs(h @ x)
+    scale = np.maximum(1., abs(h) @ np.abs(x))
+    if not np.all(error <= 10. * tol * scale):
+        return None
+    return order[free]
+
+
+def _equilibrated_rank_svd(a):
+    """Equilibrate a private dense block in place, then retain its full right nullspace."""
+    row_max = np.max(np.abs(a), axis=1, keepdims=True)
+    a /= np.where(row_max > 0, row_max, 1.0)
+    col_max = np.max(np.abs(a), axis=0)
+    a /= np.where(col_max > 0, col_max, 1.0)
+    a /= np.maximum(np.linalg.norm(a, axis=0), 1.0)
+    _, sigma, vh = np.linalg.svd(a, full_matrices=a.shape[0] < a.shape[1])
+    rank, _ = _rank_from_singular_values(sigma, a.shape)
+    return rank, sigma, vh[rank:]
+
+
+def _dense_observability_rank(H):
+    a = H.toarray().astype(np.float64, copy=False) if is_sparse_matrix(H) else np.array(H, dtype=np.float64, copy=True)
+    n = a.shape[1]
+    if not np.all(np.isfinite(a)):
+        return 0, n, np.empty(0), [(i, 1.0) for i in range(min(10, n))]
+    rank, sigma, null = _equilibrated_rank_svd(a)
+    weak = []
+    if rank < n:
+        scores = np.max(np.abs(null), axis=0)
+        weak = [(int(i), float(scores[i])) for i in np.argsort(scores)[::-1][:10]]
+    return rank, n - rank, sigma, weak
+
+
+def _component_observability_rank(H, dense_limit):
+    """Count independent null directions on the Jacobian before forming H.T @ H.
+
+    Each singleton row fixes one coordinate of every null vector to zero.
+    Removing those columns often separates many local ambiguities that a
+    fixed-width inverse iteration on the full network cannot count. Use only
+    bounded dense blocks and keep a large irreducible remainder sparse.
+    """
+    h = clean_sparse_explicit_zeros(SP_CSR_MATRIX(H, dtype=np.float64))
+    n = h.shape[1]
+    columns = np.arange(n)
+    # Bound the number of whole-matrix passes on very long radial networks.
+    for _ in range(16):
+        single = np.diff(h.indptr) == 1
+        if not np.any(single):
+            break
+        keep = np.ones(columns.size, dtype=bool)
+        keep[h.indices[h.indptr[:-1][single]]] = False
+        columns = columns[keep]
+        if not columns.size:
+            return n, 0, np.empty(0), []
+        h = h[:, keep]
+
+    covered = np.bincount(h.indices, minlength=columns.size) > 0
+    weak = [(int(j), 1.0) for j in columns[~covered]]
+    missing = len(weak)
+    if not np.any(covered):
+        return n - missing, missing, np.empty(0), weak
+    if missing:
+        columns = columns[covered]
+        h = h[:, covered]
+    nonempty = np.diff(h.indptr) > 0
+    if not nonempty.all():
+        h = h[nonempty]
+
+    # Dense fill in the Gram factor can dominate the entire rank check.
+    # Test short local equations before splitting off isolated components.
+    if columns.size > dense_limit:
+        from .se_band_qr import disjoint_row_rank
+        try:
+            local_rank = disjoint_row_rank(h)
+        except (ArithmeticError, np.linalg.LinAlgError):
+            local_rank = None
+        if local_rank is not None:
+            _, deficit, _, local = local_rank
+            missing += deficit
+            weak.extend((int(columns[j]), weight) for j, weight in local)
+            return n - missing, missing, np.empty(0), weak
+
+    # A star per equation has linear storage even for dense measurement rows.
+    first = h.indices[h.indptr[:-1]]
+    graph = SP_CSR_MATRIX(
+        (np.ones(h.nnz, dtype=np.int8), (np.repeat(first, np.diff(h.indptr)), h.indices)),
+        shape=(columns.size, columns.size),
+    )
+    count, labels = SP_CONNECTED_COMPONENTS(graph, directed=False)
+    if count == 1 and columns.size == n and (n > dense_limit or h.shape[0] * n > 2_000_000):
+        return None  # Use the existing sparse path, including any cached normal matrix.
+
+    def groups(ids):
+        offsets = np.cumsum(np.bincount(ids))[:-1]
+        return np.split(np.argsort(ids, kind="stable"), offsets)
+
+    local_columns = np.empty(columns.size, dtype=np.intp)
+    for rows, cols in zip(groups(labels[first]), groups(labels)):
+        width = cols.size
+        original = columns[cols]
+        if width > dense_limit or rows.size * width > 2_000_000:
+            # A reduced block has different dimensions from the cached factors.
+            block = h[rows][:, cols]
+            _, deficit, _, local = _normal_observability_rank(
+                block, width, dense_svd_limit=dense_limit,
+                known_structural_rank=sparse_structural_rank(block),
+            )
+            missing += deficit
+            weak.extend((int(original[j]), weight) for j, weight in local)
+            continue
+
+        # Avoid allocating an n-column index map on every small CSR slice.
+        local_columns[cols] = np.arange(width)
+        sub = h[rows]
+        a = np.zeros((rows.size, width))
+        a[np.repeat(np.arange(rows.size), np.diff(sub.indptr)), local_columns[sub.indices]] = sub.data
+        rank, _, null = _equilibrated_rank_svd(a)
+        if rank < width:
+            missing += width - rank
+            strength = np.minimum(1.0, np.linalg.norm(null, axis=0))
+            weak.extend((int(original[j]), float(strength[j])) for j in np.flatnonzero(strength > 1e-10))
+    return n - missing, missing, np.empty(0), weak
+
+
 def observability_rank_details(
     H: np.ndarray,
     state_count: int,
@@ -10664,23 +11020,46 @@ def observability_rank_details(
     dense_svd_limit: int = 256,
     known_structural_rank: Optional[int] = None,
 ) -> Tuple[int, int, np.ndarray, List[Tuple[int, float]]]:
-    """Fast rank analysis for tall state-estimation Jacobians.
+    """Check the Jacobian itself before considering the normal equations.
 
-    Well-conditioned observable systems are the common path; a Cholesky factor of
-    a positive-definite normal matrix proves full column rank without computing a
-    full spectral decomposition. `estimate()` passes its already assembled
-    H.T @ W @ H here, which has the same rank test outcome when measurement
-    weights are positive. For medium/large deficient sparse systems
-    (``state_count > dense_svd_limit``), an O(nnz) two-stage sparse diagnostic
-    (normal diagonal + maximum bipartite matching) locates blind and
-    structurally unmatched states without dense SVD blowup.
+    A structural matching is an upper bound. A cached factor diagonal may
+    include damping, so it is retained for API compatibility only. Rank is
+    unchanged by positive row weights, even if the Gram matrix loses digits.
     """
     state_count = int(state_count)
     if state_count <= 0:
-        return 0, 0, np.array([], dtype=np.float64), []
+        return 0, 0, np.empty(0), []
+    if H.shape[0] <= 0:
+        return 0, state_count, np.empty(0), [(idx, 1.0) for idx in range(state_count)]
+    if not is_sparse_matrix(H) and state_count <= dense_svd_limit and H.size <= 2_000_000:
+        return _dense_observability_rank(H)
+    if is_sparse_matrix(H):
+        details = _component_observability_rank(H, dense_svd_limit)
+        if details is not None:
+            return details
+    return _normal_observability_rank(
+        H, state_count, normal_matrix=normal_matrix,
+        dense_svd_limit=dense_svd_limit, known_structural_rank=known_structural_rank,
+    )
+
+
+def _normal_observability_rank(
+    H, state_count, normal_matrix=None, dense_svd_limit=256, known_structural_rank=None,
+):
+    """Use sparse factorizations and nullspace probes for large connected systems."""
+    if is_sparse_matrix(H):
+        # A large ratio of measurement units can turn a fully restored
+        # Jacobian into a numerically singular Gram matrix. Even a cached
+        # Gram then needs rebuilding on the equilibrated Jacobian.
+        h = clean_sparse_explicit_zeros(H.tocsr())
+        live = np.flatnonzero(np.diff(h.indptr))
+        if live.size:
+            maxima = np.maximum.reduceat(np.abs(h.data), h.indptr[live])
+            if np.min(maxima) < 1e-5 * np.max(maxima):
+                H = h.astype(np.float64, copy=True)
+                _scale_rank_rows_and_columns(H, live, maxima)
+                normal_matrix = None
     measurement_count = int(H.shape[0])
-    if measurement_count <= 0:
-        return 0, state_count, np.array([], dtype=np.float64), [(idx, 0.0) for idx in range(min(state_count, 4096))]
     min_deficiency = max(0, state_count - measurement_count)
     full_column_rank_possible = measurement_count >= state_count
     if known_structural_rank is not None and int(known_structural_rank) < state_count:
@@ -10737,11 +11116,6 @@ def observability_rank_details(
         diag_values.size and np.any((~np.isfinite(diag_values)) | (diag_values <= abs_zero_diag_tol))
     )
     has_zero_diag = bool(diag_values.size and np.any((~np.isfinite(diag_values)) | (diag_values <= tol_sq)))
-    if full_column_rank_possible and not has_zero_diag and normal_factor_diag is not None:
-        diag = np.asarray(normal_factor_diag, dtype=np.float64)
-        if diag.size == state_count and np.all(np.isfinite(diag)) and float(np.min(diag)) > tol:
-            return state_count, 0, np.array([], dtype=np.float64), weak_states
-
     # 构造列均衡相关矩阵的惰性辅助函数（仅在未均衡快检未通过且无绝对零列时启用）
     def _equilibrated_full_gram():
         if diag_values.size != state_count or has_abs_zero_diag:
@@ -10923,7 +11297,7 @@ def observability_rank_details(
         gram_csc = gram.tocsc()
         if _is_strictly_lower_csc(gram_csc):
             gram_csc = full_normal_equation_from_lower(gram_csc).tocsc()
-        if not has_zero_diag and normal_factor_diag is None:
+        if not has_zero_diag:
             gram_scale = max_diag
             tol_lu = max(H.shape) * np.finfo(float).eps * max(gram_scale, 1.0)
             try:
@@ -10967,7 +11341,7 @@ def observability_rank_details(
         and not sparse_certified_singular
         and not is_sparse_matrix(gram)
     ):
-        if not has_zero_diag and normal_factor_diag is None:
+        if not has_zero_diag:
             chol, info = DPOTRF(gram, lower=True, clean=False, overwrite_a=False)
             if info == 0:
                 diag = np.diag(chol)
@@ -11255,43 +11629,31 @@ def observability_rank_details(
                 int(zero_cols.size) + int(num_null_dim),
                 min_deficiency,
             )
+            # A finite set of probe vectors only supplies a lower bound when
+            # all of them lie in the nullspace. Matching can miss further
+            # numerical dependencies even if it already found many holes.
+            if is_sparse_matrix(H) and state_count > dense_svd_limit and (
+                num_null_dim >= 6 or unmatched_cols.size >= 10
+            ):
+                # Near dependence can exhaust all inverse probes after the
+                # Gram product squares the condition number. Check the
+                # original sparse design before reporting a rank loss.
+                if not _struct_def_cols and full_column_rank_possible:
+                    from .se_band_qr import ordered_band_qr, local_left_inverse_certifies
+                    try:
+                        if ordered_band_qr(H) is not None or local_left_inverse_certifies(H):
+                            return state_count, 0, np.empty(0), []
+                    except (ArithmeticError, np.linalg.LinAlgError):
+                        pass
+                free = _sparse_echelon_deficiency(H)
+                if free is not None and free.size > deficiency:
+                    deficiency = int(free.size)
+                    weak_states = [(int(j), 1.0 if zero_mask[j] else 0.95) for j in free]
         else:
             deficiency = state_count
         return max(0, state_count - deficiency), deficiency, np.array([], dtype=np.float64), weak_states
 
-    H_for_svd = H.toarray() if is_sparse_matrix(H) else np.asarray(H, dtype=np.float64)
-    # 稠密 SVD 分支同样遵循矩阵秩的列缩放不变性定理：
-    # 对跨量级多物理量纲小网（如气/蒸汽/热网 n <= 256，压势列与流量列相差 8~16 个量级），
-    # 先对非零列执行 L2 列均衡 H_eq = H * D_c 再做 SVD，消除小网假缺秩冤杀（同时严格保留全零列缺秩判定）。
-    # 欠定系统 (m < n) 必须 full_matrices=True，使 vh 完整包含全部 n - m 维右零空间基向量
-    need_full_vh_svd = bool(H_for_svd.ndim == 2 and H_for_svd.shape[0] < H_for_svd.shape[1])
-    if not np.all(np.isfinite(H_for_svd)):
-        weak_nf = [(i, 1.0) for i in range(min(10, state_count))]
-        return 0, state_count, np.array([], dtype=np.float64), weak_nf
-    if H_for_svd.ndim == 2 and H_for_svd.shape[1] == state_count and H_for_svd.size > 0:
-        # 缩放 L2 列范数：先按每列最大绝对值归一化再算欧氏范数，彻底消除 >=1e155 平方上溢误清零满秩列
-        col_max_svd = np.max(np.abs(H_for_svd), axis=0)
-        nz_svd = col_max_svd > 1.0e-15
-        if np.any(nz_svd):
-            H_svd_eq = H_for_svd.copy()
-            H_scaled_nz = H_svd_eq[:, nz_svd] / col_max_svd[nz_svd][None, :]
-            col_unit_norms = np.linalg.norm(H_scaled_nz, axis=0)
-            H_svd_eq[:, nz_svd] = H_scaled_nz / np.maximum(col_unit_norms, 1.0e-30)[None, :]
-            H_svd_eq[:, ~nz_svd] = 0.0
-            _, singular_values, vh = np.linalg.svd(H_svd_eq, full_matrices=need_full_vh_svd)
-        else:
-            _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=need_full_vh_svd)
-    else:
-        _, singular_values, vh = np.linalg.svd(H_for_svd, full_matrices=need_full_vh_svd)
-    rank, _ = _rank_from_singular_values(singular_values, H.shape)
-    deficiency = state_count - rank
-    if deficiency > 0 and vh.size:
-        null_vectors = vh[-deficiency:, :]
-        scores = np.max(np.abs(null_vectors), axis=0)
-        top = np.argsort(scores)[::-1][: min(10, scores.size)]
-        weak_states = [(int(idx), float(scores[idx])) for idx in top]
-
-    return rank, max(0, deficiency), singular_values, weak_states
+    return _dense_observability_rank(H)
 
 
 def unanchored_voltage_island_state_indices(
@@ -12633,7 +12995,7 @@ def select_island_fixed_voltage_reference_buses(
     - ``node_island_pos`` / ``island_alive_mask``: 节点所属电气岛编号与活动岛掩码。
     - 合理性筛选严格采用 ``[max(voltage_min, healthy_min), min(voltage_max, healthy_max)]``（默认 ``[0.8, 1.2]``）；
       若某电气岛无落入健康区间的样本，则该岛不提升任何不可变定电压参考母线，保留全部电压变量参与 WLS 求解与 BDR 辨识。
-    - 当选定母线的合理有效电压量测数 ``>= 3`` 时，先剔除与中位数偏差超过 ``outlier_tol`` 的离群坏数据后再取算术平均，
+    - 当选定母线的合理有效电压量测数 ``>= 3`` 时，先剔除与加权中位数偏差超过 ``outlier_tol`` 的离群坏数据后再取加权平均，
       既拉平随机偏差，又免疫坏数据污染定电压基准。
     """
     n_comp = int(n_components)
@@ -12645,9 +13007,10 @@ def select_island_fixed_voltage_reference_buses(
     val_arr = np.asarray(sample_val, dtype=np.float64)
     if pos_arr.size == 0 or val_arr.size != pos_arr.size:
         return {}
-    if sample_weights is not None and int(np.asarray(sample_weights).size) == pos_arr.size:
-        w_raw = np.asarray(sample_weights, dtype=np.float64).ravel()
-        w_arr_all = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 1.0)
+    if sample_weights is not None:
+        w_arr_all = np.asarray(sample_weights, dtype=np.float64).ravel()
+        if w_arr_all.size != pos_arr.size:
+            raise ValueError("sample_weights and sample_pos must have the same length")
     else:
         w_arr_all = np.ones(pos_arr.size, dtype=np.float64)
 
@@ -12664,6 +13027,8 @@ def select_island_fixed_voltage_reference_buses(
         (pos_arr >= 0)
         & (pos_arr < n_nodes)
         & np.isfinite(val_arr)
+        & np.isfinite(w_arr_all)
+        & (w_arr_all > 0.0)
         & (val_arr >= v_lo)
         & (val_arr <= v_hi)
     )
@@ -12700,40 +13065,40 @@ def select_island_fixed_voltage_reference_buses(
     # 而是让该岛全部母线电压保留在 WLS 状态向量中正常参与估计与 BDR 坏数据辨识（真实非常规电压岛亦保持无偏求解）。
     h_lo = max(v_lo, float(healthy_min))
     h_hi = min(v_hi, float(healthy_max))
-    if h_lo <= h_hi:
-        healthy_mask = (val_v >= h_lo) & (val_v <= h_hi)
-        if not np.any(healthy_mask):
-            return {}
-        pos_v = pos_v[healthy_mask]
-        val_v = val_v[healthy_mask]
-        w_v = w_v[healthy_mask]
-        isl_v = isl_v[healthy_mask]
-        comp_v = comp_v[healthy_mask]
-        # 当岛内健康电压样本充足 (>=8) 时，避免仅含 <=3 条测点但同向大噪声偏离全岛中位数 >0.06pu 的母线借小 ID 破平当选硬锚点
-        if val_v.size >= 8:
-            comp_raw_cnt = np.bincount(comp_v, minlength=n_comp)
-            order_isl_med = np.argsort(isl_v, kind="mergesort")
-            s_isl_m = isl_v[order_isl_med]
-            s_val_m = val_v[order_isl_med]
-            u_isl_m, idx_start_m, cnt_isl_m = np.unique(s_isl_m, return_index=True, return_counts=True)
-            isl_med_arr = np.full(int(isl_v.max()) + 1, np.nan, dtype=np.float64)
-            for ui, st_i, cn_i in zip(u_isl_m.tolist(), idx_start_m.tolist(), cnt_isl_m.tolist()):
-                if cn_i >= 8:
-                    isl_med_arr[int(ui)] = float(np.median(s_val_m[int(st_i) : int(st_i + cn_i)]))
-            med_per_row = isl_med_arr[isl_v]
-            has_med = np.isfinite(med_per_row)
-            if np.any(has_med):
-                in_main_band = (~has_med) | (comp_raw_cnt[comp_v] >= 4) | (np.abs(val_v - med_per_row) <= 0.06)
-                if np.any(in_main_band):
-                    isl_has_band = np.zeros(int(isl_v.max()) + 1, dtype=bool)
-                    isl_has_band[isl_v[in_main_band]] = True
-                    band_keep = in_main_band | (~isl_has_band[isl_v])
-                    pos_v = pos_v[band_keep]
-                    val_v = val_v[band_keep]
-                    w_v = w_v[band_keep]
-                    isl_v = isl_v[band_keep]
-                    comp_v = comp_v[band_keep]
-
+    if h_lo > h_hi:
+        return {}
+    healthy_mask = (val_v >= h_lo) & (val_v <= h_hi)
+    if not np.any(healthy_mask):
+        return {}
+    pos_v = pos_v[healthy_mask]
+    val_v = val_v[healthy_mask]
+    w_v = w_v[healthy_mask]
+    isl_v = isl_v[healthy_mask]
+    comp_v = comp_v[healthy_mask]
+    # 当岛内健康电压样本充足 (>=8) 时，避免仅含 <=3 条测点但同向大噪声偏离全岛中位数 >0.06pu 的母线借小 ID 破平当选硬锚点
+    if val_v.size >= 8:
+        comp_raw_cnt = np.bincount(comp_v, minlength=n_comp)
+        order_isl_med = np.argsort(isl_v, kind="mergesort")
+        s_isl_m = isl_v[order_isl_med]
+        s_val_m = val_v[order_isl_med]
+        u_isl_m, idx_start_m, cnt_isl_m = np.unique(s_isl_m, return_index=True, return_counts=True)
+        isl_med_arr = np.full(int(isl_v.max()) + 1, np.nan, dtype=np.float64)
+        for ui, st_i, cn_i in zip(u_isl_m.tolist(), idx_start_m.tolist(), cnt_isl_m.tolist()):
+            if cn_i >= 8:
+                isl_med_arr[int(ui)] = float(np.median(s_val_m[int(st_i) : int(st_i + cn_i)]))
+        med_per_row = isl_med_arr[isl_v]
+        has_med = np.isfinite(med_per_row)
+        if np.any(has_med):
+            in_main_band = (~has_med) | (comp_raw_cnt[comp_v] >= 4) | (np.abs(val_v - med_per_row) <= 0.06)
+            if np.any(in_main_band):
+                isl_has_band = np.zeros(int(isl_v.max()) + 1, dtype=bool)
+                isl_has_band[isl_v[in_main_band]] = True
+                band_keep = in_main_band | (~isl_has_band[isl_v])
+                pos_v = pos_v[band_keep]
+                val_v = val_v[band_keep]
+                w_v = w_v[band_keep]
+                isl_v = isl_v[band_keep]
+                comp_v = comp_v[band_keep]
     if comp_v.size == 0:
         return {}
 
@@ -12812,14 +13177,16 @@ def select_island_fixed_voltage_reference_buses(
 
     out: Dict[int, float] = {}
     tol = float(outlier_tol)
-    # 快速向量化路径：样本数 < 3（或 tol <= 0）按权重前缀和一步算加权均值，避免异权同母线被低权偏置表拉偏
+    # 每个母线组独立缩放到最大权重为 1，保持组内权重比例，避免极值求和溢出。
+    if sample_weights is not None:
+        sw /= np.repeat(np.maximum.reduceat(sw, starts), group_counts)
     small_mask = (group_counts < 3) if tol > 0.0 else np.ones(group_counts.size, dtype=bool)
     if np.any(small_mask):
         # 按独立分组 reduceat 归约，彻底消除跨孤岛大权重差异引起的浮点 cumsum 差分相消归零
         w_grp = np.add.reduceat(sw, starts)
         wv_grp = np.add.reduceat(sw * sv, starts)
         s_idx = np.flatnonzero(small_mask)
-        s_wsum = np.maximum(w_grp[s_idx], 1.0e-12)
+        s_wsum = w_grp[s_idx]
         s_means = wv_grp[s_idx] / s_wsum
         np.clip(s_means, v_lo, v_hi, out=s_means)
         for c_id, ref_v in zip(group_comps[s_idx].tolist(), s_means.tolist()):
@@ -12841,7 +13208,7 @@ def select_island_fixed_voltage_reference_buses(
             in_m = np.abs(vals - med) <= tol
             if np.any(in_m):
                 w_in = ws_g[in_m]
-                ref_v = float(np.dot(w_in, vals[in_m]) / max(float(np.sum(w_in)), 1.0e-12))
+                ref_v = float(np.dot(w_in, vals[in_m]) / float(np.sum(w_in)))
             else:
                 ref_v = med
             out[int(group_comps[gi])] = min(max(ref_v, v_lo), v_hi)
@@ -15317,6 +15684,149 @@ def _alm_beta_ladder_search(
     return None, tried[best_idx][0], best_norm
 
 
+@dataclass
+class ElectricProjectionCheck:
+    """Quality of the terminal state, separate from the last main WLS step."""
+    max_step: float = 0.0
+    eq_error: Optional[float] = None
+    eq_tolerance: Optional[float] = None
+    free_relative_drop: float = 0.0
+
+    def apply(self, result):
+        result.projection_max_correction = self.max_step
+        result.projection_eq_error = self.eq_error
+        result.projection_eq_tolerance = self.eq_tolerance
+        result.projection_free_relative_drop = self.free_relative_drop
+        if self.eq_error is not None and not (
+            self.eq_error <= self.eq_tolerance and self.free_relative_drop <= 1.0e-6
+        ):
+            result.converged = False
+
+
+def _polish_electric_projection(
+    check, x, ze, res, weights, eq, scales, evaluate, jacobian, clip, valid,
+):
+    """Polish nearly feasible equalities, then refit unconstrained electrical states."""
+    active = weights > 0.0
+
+    def cost(r):
+        return float(0.5 * np.dot(weights[active] * r[active], r[active]))
+
+    def eq_error(r):
+        return float(np.max(np.abs(r[eq]) / scales))
+
+    def trial(delta):
+        candidate = x + delta
+        if clip is not None:
+            candidate = clip(x, candidate)
+        if not np.all(np.isfinite(candidate)) or (valid is not None and not valid(candidate)):
+            return None
+        z_new, r_new = evaluate(candidate)
+        if not np.all(np.isfinite(r_new[active])):
+            return None
+        return candidate, z_new, r_new
+
+    # A small row-equilibrated least-norm Newton correction is enough when the
+    # last ALM update has stalled close to the target. Reject large state moves
+    # and any material regression in the original (unsoftened) WLS objective.
+    err = eq_error(res)
+    if check.eq_tolerance < err <= 100 * check.eq_tolerance:
+        J = SP_CSR_MATRIX(jacobian(x))[eq]
+        row_norm = np.sqrt(np.asarray(J.power(2).sum(axis=1)).ravel())
+        inv = 1.0 / np.maximum(row_norm, 1.0e-12)
+        B = SP_DIAGS(inv) @ J
+        gram = (B @ B.T + 1.0e-10 * SP_EYE(len(eq))).tocsc()
+        try:
+            dual = SP_SPSOLVE(gram, res[eq] * inv, permc_spec="MMD_AT_PLUS_A")
+            dx = B.T @ dual
+        except (RuntimeError, np.linalg.LinAlgError):
+            dx = None
+        if dx is not None and np.max(np.abs(dx)) <= 1.0e-2:
+            candidate = trial(dx)
+            before = cost(res)
+            if (candidate is not None and eq_error(candidate[2]) < err
+                    and cost(candidate[2]) <= before + 1.0e-6 * max(1.0, before)):
+                x, ze, res = candidate
+
+    # Only change columns outside the hard rows' structural support. Even
+    # derivatives that vanish at a flat start may reappear after a voltage step.
+    H = SP_CSR_MATRIX(jacobian(x))
+    free = np.ones(x.size, dtype=bool)
+    free[H[eq].indices] = False
+    columns = np.flatnonzero(free)
+    # Near voltage limits, current-magnitude rows can need several damped
+    # steps. Leave the final pass for checking the actual returned state.
+    max_steps = 64
+    for attempt in range(max_steps + 1):
+        if not columns.size:
+            break
+        mat = H[:, columns]
+        mat.eliminate_zeros()
+        rows = active & (np.diff(mat.indptr) > 0)
+        if not np.any(rows):
+            check.free_relative_drop = 0.0
+            break
+        root_w = np.sqrt(weights[rows])
+        A = mat[rows].multiply(root_w[:, None]).tocsr()
+        rhs = root_w * res[rows]
+        diag = np.asarray(A.power(2).sum(axis=0)).ravel()
+        grad = np.asarray(A.T @ rhs).ravel()
+        step = np.divide(grad, diag, out=np.zeros_like(grad), where=diag > 0)
+        # The projected coordinate decrease accounts for active V/angle bounds.
+        dx = np.zeros_like(x)
+        dx[columns] = step
+        if clip is not None:
+            step = (clip(x, x + dx) - x)[columns]
+        drops = (grad - 0.5 * diag * step) * step
+        before = cost(res)
+        check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
+        if check.free_relative_drop <= 1.0e-14 or attempt == max_steps:
+            break
+
+        # Solve a scaled Gauss-Newton step for all unpinned states together.
+        # Avoid materializing the normal matrix for very dense local couplings.
+        moving = (diag > 0) & ((step != 0) | (grad == 0))
+        inv = 1.0 / np.sqrt(diag[moving])
+        B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
+        widths = np.diff(B.indptr).astype(np.int64)
+        if widths @ widths > 8_000_000:
+            du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
+        else:
+            normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
+            try:
+                du = SP_SPSOLVE(normal, B.T @ rhs, permc_spec="MMD_AT_PLUS_A")
+            except (RuntimeError, np.linalg.LinAlgError):
+                du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
+        dx.fill(0)
+        dx[columns[moving]] = inv * du
+        # Backtrack against the actual nonlinear residual. On a poor joint
+        # direction, try the strongest feasible single coordinate with backtracking.
+        accepted_polish = False
+        for factor in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
+            candidate = trial(factor * dx)
+            if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
+                    and cost(candidate[2]) < before):
+                x, ze, res = candidate
+                H = SP_CSR_MATRIX(jacobian(x))
+                accepted_polish = True
+                break
+        if not accepted_polish:
+            i = int(np.argmax(drops))
+            dx.fill(0)
+            dx[columns[i]] = step[i]
+            for factor in (1.0, 0.5, 0.25, 0.125):
+                candidate = trial(factor * dx)
+                if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
+                        and cost(candidate[2]) < before):
+                    x, ze, res = candidate
+                    H = SP_CSR_MATRIX(jacobian(x))
+                    accepted_polish = True
+                    break
+        if not accepted_polish:
+            break
+    return x, ze, res, eq_error(res)
+
+
 def run_equilibrated_alm_manifold_projection(
     x0: np.ndarray,
     z_est0: np.ndarray,
@@ -15335,6 +15845,7 @@ def run_equilibrated_alm_manifold_projection(
     max_outer: int = 4,
     max_inner: int = 3,
     trust_radius_pu: float = 0.35,
+    electric_check: Optional[ElectricProjectionCheck] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool, float]:
     """独立于主循环的逐行刚度均衡增广拉格朗日守恒流形投影算子（含级联积极集消元与 Fletcher-Leyffer 滤子准则）。
 
@@ -15355,6 +15866,9 @@ def run_equilibrated_alm_manifold_projection(
         s_eq = np.ones(eq_idx.size, dtype=np.float64)
 
     best_err = float(np.max(np.abs(res_best[eq_idx]) / s_eq))
+    if electric_check is not None:
+        electric_check.eq_error = best_err
+        electric_check.eq_tolerance = float(tol_eq)
     if not np.isfinite(best_err) or best_err <= float(tol_eq):
         return x_best, ze_best, res_best, False, best_err
 
@@ -16092,6 +16606,13 @@ def run_equilibrated_alm_manifold_projection(
                 except Exception:
                     pass
 
+    if electric_check is not None and did_update:
+        x_best, ze_best, res_best, best_err = _polish_electric_projection(
+            electric_check, x_best, ze_best, res_best, w_base, eq_idx, s_eq,
+            evaluate_fn, jacobian_fn, clip_bounds_fn, valid_state_fn,
+        )
+        electric_check.eq_error = best_err
+        electric_check.max_step = float(np.max(np.abs(x_best - x0)))
     return x_best, ze_best, res_best, did_update, best_err
 
 

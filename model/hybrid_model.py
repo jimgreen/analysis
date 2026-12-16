@@ -753,6 +753,7 @@ class HybridPowerNetwork:
 
             for loads, node_dict in (
                 (self.ac.loads, self.ac.node_dict),
+                (self.ac.shunt_compensators, self.ac.node_dict),
                 (self.dc.loads, self.dc.node_dict),
             ):
                 for load in loads:
@@ -770,6 +771,7 @@ class HybridPowerNetwork:
             component_island_count = len(hybrid_island.ac_islands) + len(hybrid_island.dc_islands)
             source_only = (
                 component_island_count == 1 and balance_count == 1 and generator_count == 1 and load_count == 0
+                and all(len(isl.buses) <= 1 for isl in (*hybrid_island.ac_islands, *hybrid_island.dc_islands))
             )
             hybrid_island.is_alive = (
                 has_reference and balance_count > 0 and not source_only

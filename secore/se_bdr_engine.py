@@ -59,6 +59,7 @@ from secore.se_math import (
     build_electric_measurement_group_ids,
     build_normal_equations,
     check_active_structural_full_rank,
+    observability_rank_details,
     clone_csr_data_shallow,
     compute_adaptive_bad_threshold,
     compute_electric_lookahead_conjunctive_residuals,
@@ -70,6 +71,7 @@ from secore.se_math import (
     measurement_leverage_for_bad_data,
     obj_id_key,
     robust_half_normal_scale,
+    ElectricProjectionCheck,
     run_equilibrated_alm_manifold_projection,
     run_huber_irls_warmup,
     scale_csr_transpose_to_csc_safe,
@@ -2510,7 +2512,7 @@ def run_electric_terminal_alm_projection(
 ) -> Any:
     """电侧三路（AC / DC / Hybrid）统一的终端基尔霍夫守恒流形 ALM 投影算子。
 
-    在保持原 ``cur_res.converged`` 与迭代步数不丢失的前提下，对 ``eq_rows`` 执行平衡增广拉格朗日
+    保留主循环迭代步数，按投影终态复核收敛性。对 ``eq_rows`` 执行平衡增广拉格朗日
     流形投影；若投影更新了状态，则原子同步 ``x / z_est / residual / objective / residual_inf / H``，
     清零陈旧诊断缓存，并重装配刷新未正则化因子与 ``SolveFactorSnapshot``。
     """
@@ -2528,6 +2530,7 @@ def run_electric_terminal_alm_projection(
     )
     r0 = residual_from_z_est_fn(z_vec, ze0)
 
+    check = ElectricProjectionCheck()
     x_p, ze_p, r_p, did_p, _ = run_equilibrated_alm_manifold_projection(
         cur_res.x,
         ze0,
@@ -2536,6 +2539,7 @@ def run_electric_terminal_alm_projection(
         eq_rows,
         evaluate_fn=evaluate_and_residual_fn,
         jacobian_fn=jacobian_fn,
+        electric_check=check,
         clip_bounds_fn=clip_bounds_fn,
         valid_state_fn=valid_state_fn,
         tol_eq=float(tol_eq),
@@ -2544,6 +2548,7 @@ def run_electric_terminal_alm_projection(
         max_inner=int(max_inner),
     )
     cur_res._alm_skipped = False
+    check.apply(cur_res)
     cur_res._alm_updated = bool(did_p)
     if did_p:
         cur_res.x = x_p
@@ -4278,6 +4283,11 @@ def check_electric_removal_singularity(
         if H_chk is not None and int(H_chk.shape[0]) == int(n_base):
             if not check_active_structural_full_rank(H_chk, active_mask, masked_weights):
                 return True
+            if is_sparse_matrix(H_chk) and H_chk.shape[1] == n_state:
+                keep = np.asarray(active_mask, dtype=bool) & (np.asarray(masked_weights) > 0)
+                active_h = H_chk.tocsr()[keep]
+                if observability_rank_details(active_h, n_state)[1]:
+                    return True
     if trial_spd_bad and not prev_spd_bad:
         return True
     return False

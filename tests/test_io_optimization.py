@@ -305,7 +305,7 @@ def test_build_ac_ppc_from_mat_file_vectorized_equivalence(tmp_path: Path, spars
     calc_full = ACPowerFlowCalc(build_ac_ppc_from_mat_file(mat_path), parameters=LF_PARAMS, result_mode="full")
     calc_full.prepare()
     assert calc_full.run() == 0 and calc_full.converged
-    assert np.allclose(calc_arr.ppc["bus"][:, BUS_COLS["voltage"]], calc_full.ppc["bus"][:, BUS_COLS["voltage"]])
+    assert np.allclose(calc_arr.result["bus"][:, BUS_COLS["voltage"]], calc_full.result["bus"][:, BUS_COLS["voltage"]])
     assert list(calc_full.lf_result.nodes.keys()) == [f"bus_{i}" for i in ids]
 
 

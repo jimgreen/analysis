@@ -188,6 +188,7 @@ from secore.se_math import (
     clone_csr_data_shallow,
     _row_weighted_sparse_matrix,
     safe_weighted_normal_rhs,
+    refine_weighted_step,
     compute_active_column_degrees,
     compute_adaptive_bad_threshold,
     compute_robust_outlier_norm_floor,
@@ -203,8 +204,10 @@ from secore.se_math import (
     NormalEquationSolver,
     _normal_equation_structural_pattern,
     observability_rank_details,
+    observability_rank_rows,
     partition_single_degree_critical_rows,
     propagate_iqr_cleaned_voltage_prior,
+    ElectricProjectionCheck,
     run_equilibrated_alm_manifold_projection,
     screen_initial_bad_data_fast,
     select_dominant_critical_outliers_for_reanchor,
@@ -3162,6 +3165,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         to_pos: np.ndarray,
     ) -> Tuple[Dict[int, float], Dict[int, float]]:
         _node_valid, _node_voltage_scale, _node_current_scale, node_idx_by_pos = self._node_scale_arrays_by_pos()
+        real_mask = self._reference_sample_mask(table, real_mask)
         row_index = np.arange(int(table.idx.size), dtype=np.int64)
         node_best_weight = np.full(int(node_idx_by_pos.size), -np.inf, dtype=np.float64)
         node_best_value = np.zeros(int(node_idx_by_pos.size), dtype=np.float64)
@@ -3172,6 +3176,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
         sample_pos_chunks = []
         sample_val_chunks = []
+        sample_weight_chunks = []
 
         def update_best_arrays(
             rows: np.ndarray,
@@ -3199,7 +3204,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
             values = table_value[rows_valid]
             if collect_samples:
                 sample_pos_chunks.append(pos_valid.astype(np.int32, copy=False))
-                sample_val_chunks.append(values.astype(np.float64, copy=False))
+                sample_val_chunks.append(values)
+                sample_weight_chunks.append(weights)
             np.maximum.at(best_weight, pos_valid, weights)
             keep = weights >= best_weight[pos_valid]
             if np.any(keep):
@@ -3256,6 +3262,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         dual_src_chunks = []
         dual_oth_chunks = []
         dual_val_chunks = []
+        dual_weight_chunks = []
         tbl_dev_pos = getattr(table, "device_pos", None)
         if tbl_dev_pos is not None and int(np.asarray(tbl_dev_pos).size) == int(table.idx.size):
             dev_pos_arr = np.asarray(tbl_dev_pos, dtype=np.int64)
@@ -3288,6 +3295,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         dual_src_chunks.append(s_pos[ok].astype(np.int32, copy=False))
                         dual_oth_chunks.append(o_pos[ok].astype(np.int32, copy=False))
                         dual_val_chunks.append(table_value[tie_rows[ok]].astype(np.float64, copy=False))
+                        dual_weight_chunks.append(table_weight[tie_rows[ok]])
         self._dual_tie_voltage_src_pos = (
             dual_src_chunks[0] if len(dual_src_chunks) == 1 else (np.concatenate(dual_src_chunks) if dual_src_chunks else np.empty(0, dtype=np.int32))
         )
@@ -3296,6 +3304,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         self._dual_tie_voltage_val = (
             dual_val_chunks[0] if len(dual_val_chunks) == 1 else (np.concatenate(dual_val_chunks) if dual_val_chunks else np.empty(0, dtype=np.float64))
+        )
+        self._dual_tie_voltage_weight = np.concatenate(dual_weight_chunks) if dual_weight_chunks else np.empty(0)
+        self._real_voltage_sample_weight = (
+            sample_weight_chunks[0] if len(sample_weight_chunks) == 1
+            else np.concatenate(sample_weight_chunks) if sample_weight_chunks else np.empty(0)
         )
         if sample_pos_chunks:
             self._real_voltage_sample_pos = (
@@ -6302,40 +6315,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
         n_components: int,
     ) -> Dict[int, float]:
         """针对每个活动 AC 拓扑岛，选出合理有效电压量测数最多的拓扑母线并求稳健均值。"""
-        base_pos = np.asarray(getattr(self, "_real_voltage_sample_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        base_val = np.asarray(getattr(self, "_real_voltage_sample_val", np.empty(0, dtype=np.float64)), dtype=np.float64)
-        extra_pos = np.asarray(getattr(self, "_extra_voltage_sample_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        extra_val = np.asarray(getattr(self, "_extra_voltage_sample_val", np.empty(0, dtype=np.float64)), dtype=np.float64)
-        pos_parts = []
-        val_parts = []
-        if base_pos.size and base_val.size == base_pos.size:
-            pos_parts.append(base_pos)
-            val_parts.append(base_val)
-        if extra_pos.size and extra_val.size == extra_pos.size:
-            pos_parts.append(extra_pos)
-            val_parts.append(extra_val)
-        # 若断路器/开关/零阻抗支路两端分属不同拓扑母线，将其电压量测同时计入对端母线
-        dual_src = np.asarray(getattr(self, "_dual_tie_voltage_src_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        dual_oth = np.asarray(getattr(self, "_dual_tie_voltage_oth_pos", np.empty(0, dtype=np.int32)), dtype=np.int64)
-        dual_val = np.asarray(getattr(self, "_dual_tie_voltage_val", np.empty(0, dtype=np.float64)), dtype=np.float64)
-        if dual_src.size and dual_oth.size == dual_src.size and dual_val.size == dual_src.size:
-            comp_arr = np.asarray(component_by_pos, dtype=np.int64)
-            valid_d = (dual_src >= 0) & (dual_src < comp_arr.size) & (dual_oth >= 0) & (dual_oth < comp_arr.size)
-            if np.any(valid_d):
-                diff_comp = comp_arr[dual_src[valid_d]] != comp_arr[dual_oth[valid_d]]
-                if np.any(diff_comp):
-                    pos_parts.append(dual_oth[valid_d][diff_comp])
-                    val_parts.append(dual_val[valid_d][diff_comp])
-        if not pos_parts:
+        sample_pos, sample_val, sample_weights = self._voltage_reference_samples(component_by_pos)
+        if not sample_pos.size:
             return {}
-        sample_pos = pos_parts[0] if len(pos_parts) == 1 else np.concatenate(pos_parts)
-        sample_val = val_parts[0] if len(val_parts) == 1 else np.concatenate(val_parts)
         return select_island_fixed_voltage_reference_buses(
             sample_pos,
             sample_val,
             component_by_pos,
             n_components,
             np.asarray(getattr(self, "_ac_node_island_pos", np.empty(0, dtype=np.int32)), dtype=np.int64),
+            sample_weights=sample_weights,
             island_alive_mask=np.asarray(getattr(self, "_ac_island_alive_mask", np.empty(0, dtype=bool)), dtype=bool),
             node_degree=np.asarray(getattr(self, "node_degree_array", np.empty(0, dtype=np.int32)), dtype=np.int64),
             node_ids=np.asarray(getattr(self, "_ac_node_ids", np.empty(0, dtype=np.int64)), dtype=np.int64),
@@ -10543,10 +10532,6 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         return _finalize_H_out(H)
 
-    def jacobian_sparse(self, x: np.ndarray, measurements: Optional[object] = None):
-        """Assemble the WLS measurement Jacobian directly as sparse CSR triplets."""
-        return self._assemble_jacobian(x, measurements, sparse=True)
-
     def _has_active_ac_current_measurements(self, measurement_plan_tables) -> bool:
         """判断当前量测计划表中是否存在任意交流电流量测行。"""
         vector_plans = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables)
@@ -10897,7 +10882,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and issparse(H)
             and int(H.shape[0]) >= int(self.n_state)
         ):
-            structural_rank = sparse_structural_rank(H)
+            structural_rank = sparse_structural_rank(observability_rank_rows(H))
             # 平启动 |I|=0 / |S|=0 导致交流电流量测雅可比假性零行时，用确定性微小非零探测点复核结构秩
             if (
                 structural_rank < self.n_state
@@ -10908,7 +10893,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 H_orig_obs = clone_csr_data_shallow(H)
                 x_probe = self._perturbed_observability_probe_state(x)
                 H_probe = self.jacobian_sparse(x_probe, measurement_plan_tables)
-                probe_rank = sparse_structural_rank(H_probe) if issparse(H_probe) else 0
+                probe_rank = sparse_structural_rank(observability_rank_rows(H_probe)) if issparse(H_probe) else 0
                 if probe_rank > structural_rank:
                     H = clone_csr_data_shallow(H_probe)
                     cache_x = x_probe
@@ -10916,42 +10901,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 else:
                     H = H_orig_obs
             known_sr_ac = int(structural_rank)
-            if structural_rank == self.n_state:
-                unanchored_angles = unanchored_angle_state_indices(H, self.angle_col[self.angle_col >= 0])
-                if not unanchored_angles:
-                    result = enrich_observability_transparency(
-                        ObservabilityResult(
-                            observable=True,
-                            rank=self.n_state,
-                            state_count=self.n_state,
-                            measurement_count=measurement_count,
-                            deficiency=0,
-                            singular_values=np.array([], dtype=np.float64),
-                            weak_states=[],
-                        ),
-                        measurement_table=src_tbl_ac,
-                        pseudo_count=ps_hint_ac,
-                        pseudo_quota_max=self._effective_pseudo_quota_max(),
-                    )
-                    if default_active_request:
-                        self._initial_observability_cache = result
-                    self._cache_observability_matrix(result, cache_x, measurement_plan_tables, H)
-                    return result
 
+        rank_H = observability_rank_rows(H)
+        if known_sr_ac is None and rank_H.shape[0] < H.shape[0]:
+            known_sr_ac = sparse_structural_rank(rank_H)
         rank, deficiency, s, weak_states = observability_rank_details(
-            H,
+            rank_H,
             self.n_state,
             normal_matrix=normal_matrix,
             normal_factor_diag=normal_factor_diag,
             known_structural_rank=known_sr_ac,
         )
-        raw_numeric_deficiency = int(max(0, deficiency))
-        structural_certified = False
-        if deficiency > 0 and self._has_structural_observability_certificate(H):
-            rank = self.n_state
-            deficiency = 0
-            weak_states = []
-            structural_certified = True
         result = enrich_observability_transparency(
             ObservabilityResult(
                 observable=rank == self.n_state,
@@ -10961,8 +10921,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 deficiency=max(0, deficiency),
                 singular_values=s,
                 weak_states=weak_states,
-                numeric_deficiency=raw_numeric_deficiency,
-                structural_certified=structural_certified,
+                numeric_deficiency=max(0, deficiency),
             ),
             measurement_table=src_tbl_ac,
             pseudo_count=ps_hint_ac,
@@ -10975,7 +10934,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _has_structural_observability_certificate(self, H) -> bool:
         """Certify large sparse AC cases when numeric LU is conservative but structure is anchored."""
-        rank = sparse_structural_rank(H)
+        rank = sparse_structural_rank(observability_rank_rows(H))
         if rank != self.n_state:
             return False
         return not unanchored_angle_state_indices(H, self.angle_col[self.angle_col >= 0])
@@ -11066,6 +11025,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         iteration = 0
         H = None
         gain = None
+        stopped_at_linearization = False
         final_quantities_current = False
         normal_solver = NormalEquationSolver(assume_fixed_pattern=active_measurement_run)
         lower_normal_plan = (self._active_lower_normal_plan if active_measurement_run else None)
@@ -12160,7 +12120,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     cached_initial_H = None
                 else:
                     start = time.perf_counter() if self.profile_enabled else None
-                    H = self.jacobian_sparse(x, measurement_plan_tables)
+                    H = self._jacobian_sparse_work(x, measurement_plan_tables)
                     if start is not None:
                         self._record_profile_time("solve.jacobian", time.perf_counter() - start)
                 if normal_assembly_plan is not None and not normal_assembly_plan.matches(H):
@@ -12454,6 +12414,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 frozen_steps = 0
                 wb_solver = None
                 factor_is_current_weights = (not used_sw_curv) and (not used_box_pin_step) and (step_damping == 0.0)
+                if factor_is_current_weights:
+                    refined = refine_weighted_step(
+                        H, weight, residual, dx,
+                        reject=lambda d: _dx_needs_lm_guard(d) or _state_out_of_bounds(x + d),
+                    )
+                    if refined is not dx:
+                        dx = refined
+                        factor_is_current_weights = False
                 if dx.size and not np.all(np.isfinite(dx)):
                     final_quantities_current = False
                     break
@@ -12494,7 +12462,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 damped_kkt_ok = cur_rhs_inf <= max(1e-4, 100.0 * self.tol)
             if max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok):
                 converged = True
-                final_quantities_current = factor_is_current_weights and ((not used_frozen_step) or (last_factor_x_disp <= 5e-2))
+                # 只有刚在 x 处组装且尚未应用修正量的迭代，才能直接交付该线性化。
+                stopped_at_linearization = not used_frozen_step and factor_is_current_weights
+                final_quantities_current = stopped_at_linearization
+                if stopped_at_linearization:
+                    last_factor_x_disp = 0.0
                 if verbose:
                     _print_iteration(iteration, objective, residual_inf, max_correction, None, True)
                 break
@@ -14489,7 +14461,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             restart_result.iterations += iteration
             return restart_result
 
-        if not final_quantities_current and z_est_dirty:
+        if z_est_dirty:
             start = time.perf_counter() if self.profile_enabled else None
             self.evaluate(x, measurement_plan_tables, out=z_est)
             if start is not None:
@@ -14501,10 +14473,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 self._record_profile_time("solve.final_residual_objective", time.perf_counter() - start)
         alm_was_skipped = False
         alm_did_update_x = False
+        projection_check = None
 
         def _try_run_ac_terminal_alm(*, refresh_jacobian: bool = False) -> None:
             nonlocal x, objective, residual_inf, final_quantities_current
-            nonlocal alm_was_skipped, alm_did_update_x, wb_solver, H, gain
+            nonlocal alm_was_skipped, alm_did_update_x, wb_solver, H, gain, projection_check
             ac_tbl_alm = self._common_measurement_plan_table(measurement_plan_tables).table
             if ac_tbl_alm is None or int(ac_tbl_alm.idx.size) != n_meas:
                 return
@@ -14556,6 +14529,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 H_alm_a = self.jacobian_sparse(xv, measurement_plan_tables)
                 return clone_csr_data_shallow(H_alm_a) if issparse(H_alm_a) else H_alm_a
 
+            projection_check = ElectricProjectionCheck()
             x_ap, ze_ap, res_ap, did_ap, _final_ac_zi = run_equilibrated_alm_manifold_projection(
                 x,
                 z_est,
@@ -14564,6 +14538,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ac_zi_rows,
                 evaluate_fn=_eval_ac_alm,
                 jacobian_fn=_jac_ac_alm_safe,
+                electric_check=projection_check,
                 clip_bounds_fn=_clip_ac_alm,
                 valid_state_fn=lambda xv: not _state_out_of_bounds(xv),
                 tol_eq=1.0e-5,
@@ -15032,10 +15007,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 warn_suppressed_exception("交流低电压分岔局部极小重锚逃逸", _esc_exc)
         factor_deferred = False
         inplace_factor_modified = bool(aat_factor_touched or factor_is_current_weights)
-        if final_diagnostics and aat_solver is not None and (
-            bool(getattr(aat_solver, "_last_factor_scaled", False)) or float(step_damping) > 0.0
+        # 冻结迭代的位移容差不能证明 H、增益和因子对应终态。
+        if final_diagnostics and (
+            not stopped_at_linearization or not final_quantities_current or H is None
+            or bool(getattr(aat_solver, "_last_factor_scaled", False)) or step_damping > 0.0
         ):
             final_quantities_current = False
+            gain = None
         if final_diagnostics and not final_quantities_current:
             start = time.perf_counter() if self.profile_enabled else None
             H = self.jacobian_sparse(x, measurement_plan_tables)
@@ -15134,49 +15112,34 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             except Exception:
                                 pass
                 if not aat_refreshed:
-                    can_reuse_lin_fac = (
-                        not alm_did_update_x
-                        and factor_is_current_weights
-                        and step_damping == 0.0
-                        and not curvature_damping_active
-                        and not bool(getattr(aat_solver, "_last_factor_scaled", False))
-                        and last_factor_x_disp <= 0.15
-                        and (
-                            normal_solver.last_linear_factor is not None
-                            or (aat_solver is not None and aat_solver.last_linear_factor is not None)
+                    if weighted_residual is not None:
+                        np.multiply(weight, residual, out=weighted_residual)
+                    start = time.perf_counter() if self.profile_enabled else None
+                    if lower_normal_plan is not None:
+                        gain, _ = lower_normal_plan.assemble(
+                            H,
+                            residual,
+                            weight,
+                            uniform_weight=uniform_weight,
+                            weights_are_uniform=weights_are_uniform,
+                            weighted_residual=weighted_residual,
+                            dense_gain_limit=0,
+                            assume_fixed_weights=active_measurement_run and not weight_masked,
+                            copy_rhs=False,
                         )
-                    )
-                    if can_reuse_lin_fac:
-                        gain = None
                     else:
-                        if weighted_residual is not None:
-                            np.multiply(weight, residual, out=weighted_residual)
-                        start = time.perf_counter() if self.profile_enabled else None
-                        if lower_normal_plan is not None:
-                            gain, _ = lower_normal_plan.assemble(
-                                H,
-                                residual,
-                                weight,
-                                uniform_weight=uniform_weight,
-                                weights_are_uniform=weights_are_uniform,
-                                weighted_residual=weighted_residual,
-                                dense_gain_limit=0,
-                                assume_fixed_weights=active_measurement_run and not weight_masked,
-                                copy_rhs=False,
-                            )
-                        else:
-                            gain, _ = build_normal_equations(
-                                H,
-                                residual,
-                                weight,
-                                uniform_weight=uniform_weight,
-                                weights_are_uniform=weights_are_uniform,
-                                weighted_residual=weighted_residual,
-                                normal_pattern=normal_pattern,
-                                normal_assembly_plan=normal_assembly_plan,
-                            )
-                        if start is not None:
-                            self._record_profile_time("solve.normal_equations", time.perf_counter() - start)
+                        gain, _ = build_normal_equations(
+                            H,
+                            residual,
+                            weight,
+                            uniform_weight=uniform_weight,
+                            weights_are_uniform=weights_are_uniform,
+                            weighted_residual=weighted_residual,
+                            normal_pattern=normal_pattern,
+                            normal_assembly_plan=normal_assembly_plan,
+                        )
+                    if start is not None:
+                        self._record_profile_time("solve.normal_equations", time.perf_counter() - start)
         elif not final_diagnostics:
             H = None
             gain = None
@@ -15187,7 +15150,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
 
         if observability is None:
-            if (converged or coarse_stopped) and aat_solver is not None and aat_solver.last_cholmod_factor is not None:
+            if (converged and final_quantities_current and not coarse_stopped and not factor_deferred
+                    and aat_solver is not None and aat_solver.last_cholmod_factor is not None):
                 observability = build_fast_full_rank_observability(
                     self,
                     effective_n_meas=effective_n_meas,
@@ -15234,6 +15198,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             step_damping=step_damping,
             force_lm_damping=force_lm_damping,
             curvature_damping_active=curvature_damping_active,
+            projection_check=projection_check,
             alm_was_skipped=alm_was_skipped,
             alm_did_update_x=alm_did_update_x,
             iter_capped=bool(bdr_inexact_stopped or (_max_iter_cap is not None and not converged and iteration >= eff_iter_limit)),

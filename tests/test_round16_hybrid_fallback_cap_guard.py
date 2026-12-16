@@ -37,6 +37,7 @@ def test_hybrid_fallback_cap_guard_wired_in_batch_and_single():
 def test_hybrid_bdr_consistent_with_guard_on_and_off(monkeypatch, tmp_path: Path):
     """交直流混合网带坏数据算例在守卫开启与关闭下均正常收敛、检出一致且残差一致。"""
     from lfcore.hybrid_lf import HybridPowerFlowCalc
+    from model.dc_array_model import BRANCH_COLS as DC_BRANCH_COLS
     from model.hybrid_array_model import build_hybrid_ppc_from_e_file
     from secore.hybrid_se import HybridStateEstimator
     from tests.test_ac_current_measurements import (
@@ -97,10 +98,10 @@ def test_hybrid_bdr_consistent_with_guard_on_and_off(monkeypatch, tmp_path: Path
     dc_br = dc_res["branch"]
     for r in range(dc_br.shape[0]):
         # 注入 1 条明显坏数据
-        bad_p = float(dc_br[r, 4]) * p_base + 50.0
+        bad_p = float(dc_br[r, DC_BRANCH_COLS['i_p']]) * p_base + 50.0
         rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_FROM 100.0 1 {bad_p:.12g} 0")
         mid += 1
-        rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_TO 100.0 1 {float(dc_br[r, 6]) * p_base:.12g} 0")
+        rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_TO 100.0 1 {float(dc_br[r, DC_BRANCH_COLS['j_p']]) * p_base:.12g} 0")
         mid += 1
     m_path = _write_meas_file(tmp_path / "hyb_guard.meas", rows)
 

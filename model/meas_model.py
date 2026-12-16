@@ -1230,6 +1230,10 @@ class EstimateResult:
     measurement_table: Optional[MeasurementTable] = None
     total_iterations: int = 0
     bdr_rounds: int = 0
+    projection_max_correction: float = 0.0
+    projection_eq_error: Optional[float] = None
+    projection_eq_tolerance: Optional[float] = None
+    projection_free_relative_drop: float = 0.0
 
     def __post_init__(self) -> None:
         if int(self.total_iterations) <= 0:

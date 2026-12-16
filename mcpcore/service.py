@@ -1511,6 +1511,7 @@ def simulate_frequency_response(
         dt_s=dt_f,
         diesels=diesel_objs if diesel_objs else None,
         storages=storage_objs if storage_objs else None,
+        include_event_points=True,  # 降采样须能保留位于两个常规采样点之间的最低频率点。
     )
 
     total_pts = len(res.time_s)

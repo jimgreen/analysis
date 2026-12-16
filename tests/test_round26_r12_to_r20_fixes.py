@@ -297,10 +297,12 @@ def test_hybrid_unconverged_bdr_recovery_reenters_bdr(tmp_path: Path, monkeypatc
 
     ac = lf.ac_calc
     dc = lf.dc_calc
-    ac_v = np.asarray(ac.ppc_node_voltage, dtype=np.float64) * np.asarray(ac.ppc_node_vbase, dtype=np.float64)
-    dc_vm = np.asarray(dc.ppc["bus"][:, 2], dtype=np.float64)
-    dc_v = dc_vm * np.asarray(dc.ppc["bus"][:, 1], dtype=np.float64)
-    vc = np.asarray(ac.ppc_node_voltage, dtype=np.float64) * np.exp(1j * np.asarray(ac.ppc_node_angle, dtype=np.float64))
+    from model.ac_array_model import BUS_COLS
+    bus_res = ac.result["bus"][ac.active_bus_rows]
+    ac_v = np.asarray(bus_res[:, BUS_COLS["voltage"]], dtype=np.float64) * np.asarray(ac.ppc_node_vbase, dtype=np.float64)
+    dc_vm = np.asarray(dc.result["bus"][:, 2], dtype=np.float64)
+    dc_v = dc_vm * np.asarray(dc.result["bus"][:, 1], dtype=np.float64)
+    vc = np.asarray(bus_res[:, BUS_COLS["voltage"]], dtype=np.float64) * np.exp(1j * np.asarray(bus_res[:, BUS_COLS["angle"]], dtype=np.float64))
     s_base = float(ac.ppc["base"]["p_base"])
 
     meas: list[Measurement] = [

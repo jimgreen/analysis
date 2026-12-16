@@ -183,4 +183,7 @@ def test_round33_estimator_dual_layer_lookahead_and_me_fluid_huber_contracts() -
 
     me_est_src = inspect.getsource(HybridStateEstimator._estimate_multi_energy)
     assert "win24_drop <= 5.0e-2" in me_est_src
-    assert "scaled_correction > max(1.0e-5, 10.0 * self.tol)" in me_est_src
+    assert (
+        "scaled_correction > max(1.0e-5, 10.0 * self.tol)" in me_est_src
+        or "scaled_correction > max(1.0e-5, 10.0 * tol_guard)" in me_est_src
+    )

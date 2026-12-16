@@ -262,6 +262,30 @@ class AdaptiveNewtonFactor:
         self._norm_before_reuse = np.inf
 
 
+def _solve_damped_normal(matrix, rhs):
+    """Solve only the SPD system J_s.T J_s + lambda D with lambda,D > 0."""
+    if matrix.shape[0] >= 512:
+        # Row pivoting on the weak columns of a network normal matrix can
+        # destroy sparsity. Keep the symmetric ordering, but check the actual
+        # linear residual before using the trial direction.
+        try:
+            factor = splu(matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                          options={"SymmetricMode": True})
+            step = np.asarray(factor.solve(rhs), dtype=np.float64)
+            if np.all(np.isfinite(step)):
+                error = np.abs(matrix @ step - rhs)
+                scale = np.abs(matrix) @ np.abs(step) + np.abs(rhs)
+                if np.all(np.isfinite(scale)) and np.all(error <= 1.0e-9 * scale):
+                    return step
+        except (ValueError, RuntimeError, ArithmeticError):
+            pass
+    # Retain pivoting for small systems and when rounding defeats the SPD solve.
+    try:
+        return np.asarray(splu(matrix, permc_spec="MMD_AT_PLUS_A").solve(rhs), dtype=np.float64)
+    except (ValueError, RuntimeError, ArithmeticError):
+        return np.asarray(spsolve(matrix, rhs), dtype=np.float64)
+
+
 def run_sparse_lm_fallback(
     x0: np.ndarray,
     eval_residual,
@@ -363,13 +387,6 @@ def run_sparse_lm_fallback(
         v_old = x_cur[v_idx]
         return bool(np.any(v_try[low_mask] <= v_old[low_mask]))
 
-    def _solve_spd_or_lu(mat_csc, rhs: np.ndarray):
-        try:
-            lu = splu(mat_csc, permc_spec="MMD_AT_PLUS_A")
-            return np.asarray(lu.solve(rhs), dtype=np.float64)
-        except Exception:
-            return np.asarray(spsolve(mat_csc, rhs), dtype=np.float64)
-
     F = _safe_eval_f(x)
     norm_f = float(np.linalg.norm(F, np.inf)) if F.size else 0.0
     if _check_conv(F, norm_f):
@@ -462,7 +479,7 @@ def run_sparse_lm_fallback(
         for _ in range(16):
             A = (JTJ + diags(lam * diag_scale, format="csc")).tocsc()
             try:
-                dx = -_solve_spd_or_lu(A, grad)
+                dx = -_solve_damped_normal(A, grad)
             except Exception:
                 lam = min(lam * 10.0, lam_max)
                 if lam >= lam_max:

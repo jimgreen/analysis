@@ -17,8 +17,8 @@ import algorithm_parameters
 from lfcore.ac_lf import ACPowerFlowCalc
 from lfcore.dc_lf import DCPowerFlowCalc
 from lfcore.hybrid_lf import HybridPowerFlowCalc
-from model.ac_array_model import build_ac_ppc_from_e_file
-from model.dc_array_model import build_dc_ppc_from_e_file
+from model.ac_array_model import BRANCH_COLS as AC_BRANCH_COLS, build_ac_ppc_from_e_file
+from model.dc_array_model import BRANCH_COLS as DC_BRANCH_COLS, build_dc_ppc_from_e_file
 from secore.ac_se import ACStateEstimator
 from secore.dc_se import DCStateEstimator
 from secore.hybrid_se import HybridStateEstimator
@@ -100,7 +100,7 @@ def _generate_ac_case(n_bus: int, out_dir: Path, *, seed: int = 101, inject_bad:
     calc = ACPowerFlowCalc(ppc, parameters=LF_PARAMS, keep_node_objects=False, verbose=False)
     calc.prepare()
     assert calc.run(result_mode="array") == 0
-    bus_res, br_res = calc.ppc["bus"], calc.ppc["branch"]
+    bus_res, br_res = calc.result["bus"], calc.result["branch"]
     p_base = float(calc.ppc["base"]["p_base"])
 
     mlines = ["<Measurement>", "@ idx name dev_type dev_name meas_type weight valid value"]
@@ -110,7 +110,10 @@ def _generate_ac_case(n_bus: int, out_dir: Path, *, seed: int = 101, inject_bad:
         mlines.append(f"# {m_idx} m_{m_idx} ACNode bus_{i + 1} V 100.0 1 {bus_res[i, 2] * bus_res[i, 1] + err:.6f}")
         m_idx += 1
     for i in range(br_res.shape[0]):
-        for mtype, col in (("P_FROM", 7), ("Q_FROM", 8), ("P_TO", 10), ("Q_TO", 11)):
+        for mtype, col in (
+            ("P_FROM", AC_BRANCH_COLS["i_p"]), ("Q_FROM", AC_BRANCH_COLS["i_q"]),
+            ("P_TO", AC_BRANCH_COLS["j_p"]), ("Q_TO", AC_BRANCH_COLS["j_q"]),
+        ):
             mlines.append(f"# {m_idx} m_{m_idx} ACBranch br_{i + 1} {mtype} 25.0 1 {br_res[i, col] * p_base:.6f}")
             m_idx += 1
     mlines.append("</Measurement>")
@@ -158,7 +161,7 @@ def _generate_dc_case(n_bus: int, out_dir: Path, *, seed: int = 102, inject_bad:
     calc = DCPowerFlowCalc(ppc, parameters=LF_PARAMS, keep_node_objects=False, verbose=False)
     calc.prepare()
     assert calc.run(result_mode="array") == 0
-    bus_res, br_res = calc.ppc["bus"], calc.ppc["branch"]
+    bus_res, br_res = calc.result["bus"], calc.result["branch"]
     p_base = float(calc.ppc["base"]["p_base"])
 
     mlines = ["<Measurement>", "@ idx name dev_type dev_name meas_type weight valid value"]
@@ -168,7 +171,7 @@ def _generate_dc_case(n_bus: int, out_dir: Path, *, seed: int = 102, inject_bad:
         mlines.append(f"# {m_idx} m_{m_idx} DCNode dcbus_{i + 1} V 100.0 1 {bus_res[i, 2] * bus_res[i, 1] + err:.6f}")
         m_idx += 1
     for i in range(br_res.shape[0]):
-        for mtype, col in (("P_FROM", 5), ("P_TO", 6)):
+        for mtype, col in (("P_FROM", DC_BRANCH_COLS["i_p"]), ("P_TO", DC_BRANCH_COLS["j_p"])):
             mlines.append(f"# {m_idx} m_{m_idx} DCBranch dcbr_{i + 1} {mtype} 25.0 1 {br_res[i, col] * p_base:.6f}")
             m_idx += 1
     mlines.append("</Measurement>")
@@ -201,26 +204,29 @@ def _generate_hybrid_case(n_ac: int, n_dc: int, out_dir: Path, *, inject_bad: bo
     hcalc = HybridPowerFlowCalc.from_file_fast(hyb_e, parameters=LF_PARAMS, verbose=False)
     hcalc.prepare()
     assert hcalc.run(result_mode="array") == 0
-    ac_ppc, dc_ppc = hcalc.ac_calc.ppc, hcalc.dc_calc.ppc
-    p_base = float(ac_ppc["base"]["p_base"])
+    ac_res, dc_res = hcalc.result["ac"], hcalc.result["dc"]
+    p_base = float(hcalc.ac_calc.ppc["base"]["p_base"])
 
     mlines = ["<Measurement>", "@ idx name dev_type dev_name meas_type weight valid value"]
     m_idx = 1
-    ab, abr = ac_ppc["bus"], ac_ppc["branch"]
+    ab, abr = ac_res["bus"], ac_res["branch"]
     for i in range(n_ac):
         err = 35.0 if (inject_bad and i == n_ac // 2) else 0.0
         mlines.append(f"# {m_idx} m_{m_idx} ACNode bus_{i + 1} V 100.0 1 {ab[i, 2] * ab[i, 1] + err:.6f}")
         m_idx += 1
     for i in range(abr.shape[0]):
-        for mtype, col in (("P_FROM", 7), ("Q_FROM", 8), ("P_TO", 10), ("Q_TO", 11)):
+        for mtype, col in (
+            ("P_FROM", AC_BRANCH_COLS["i_p"]), ("Q_FROM", AC_BRANCH_COLS["i_q"]),
+            ("P_TO", AC_BRANCH_COLS["j_p"]), ("Q_TO", AC_BRANCH_COLS["j_q"]),
+        ):
             mlines.append(f"# {m_idx} m_{m_idx} ACBranch br_{i + 1} {mtype} 25.0 1 {abr[i, col] * p_base:.6f}")
             m_idx += 1
-    db, dbr = dc_ppc["bus"], dc_ppc["branch"]
+    db, dbr = dc_res["bus"], dc_res["branch"]
     for i in range(n_dc):
         mlines.append(f"# {m_idx} m_{m_idx} DCNode dcbus_{i + 1} V 100.0 1 {db[i, 2] * db[i, 1]:.6f}")
         m_idx += 1
     for i in range(dbr.shape[0]):
-        for mtype, col in (("P_FROM", 5), ("P_TO", 6)):
+        for mtype, col in (("P_FROM", DC_BRANCH_COLS["i_p"]), ("P_TO", DC_BRANCH_COLS["j_p"])):
             mlines.append(f"# {m_idx} m_{m_idx} DCBranch dcbr_{i + 1} {mtype} 25.0 1 {dbr[i, col] * p_base:.6f}")
             m_idx += 1
     mlines.append(f"# {m_idx} m_{m_idx} DCACConverter dcac_1 P_AC 25.0 1 0.5")
@@ -3155,7 +3161,7 @@ def test_pseudo_measurement_split_weights_and_default_values(tmp_path):
     assert overridden.pseudo_measurement_weight_v == pytest.approx(0.25)
     assert overridden.pseudo_measurement_weight_pq == pytest.approx(0.02)
 
-    # 2. 端到端 AC 盲区验证：移除部分节点的真实 V 与 P/Q 量测，确认生成的电压伪量测为 1.0@0.25、有功无功伪量测为 0.0@0.02
+    # 2. 端到端 AC 盲区验证：移除部分节点的真实 V 与 P/Q 量测，确认电压伪量测使用相邻实测均值且权重为 0.25、有功无功伪量测为 0.0@0.02
     ac_dir = tmp_path / "ac_pseudo_split"
     ac_dir.mkdir(parents=True, exist_ok=True)
     ac_e, ac_m = _generate_ac_case(9, ac_dir, seed=2030)
@@ -3180,7 +3186,11 @@ def test_pseudo_measurement_split_weights_and_default_values(tmp_path):
     pq_pseudo = is_pseudo & np.isin(mt, POWER_PSEUDO_MEAS_TYPE_CODES)
     assert np.any(v_pseudo)
     assert np.any(pq_pseudo)
-    assert np.allclose(tbl.value[v_pseudo], 1.0)
+    # 3×3 网格中 6 的邻居为 3、5、9，7 的邻居为 4、8。只用未遮蔽的实测值计算先验。
+    measured = {int(row[1]): float(row[-1]) / 110 for row in map(str.split, filtered)
+                if row and row[0] == "#" and row[3] == "ACNode"}
+    expected = [np.mean([measured[i] for i in neighbors]) for neighbors in ((3, 5, 9), (4, 8))]
+    np.testing.assert_allclose(np.sort(tbl.value[v_pseudo]), np.sort(expected), rtol=1e-9)
     assert np.allclose(tbl.weight[v_pseudo], 0.25)
     assert np.allclose(tbl.value[pq_pseudo], 0.0)
     assert np.allclose(tbl.weight[pq_pseudo], 0.02)
@@ -4379,8 +4389,8 @@ def test_multi_energy_ac_fluid_identify_bad_data_no_delegate_crash_and_fast_conv
     ac_m_tmp.write_text("\n".join(ac_tpl) + "\n", encoding="utf-8")
     ac_ref = ACStateEstimator(str(e_path), str(ac_m_tmp), parameters=SE_PARAMS, flat_start=True, auto_prepare=False)
     ac_ref.prepare()
-    ac_ref.file_voltage = np.asarray(lf_ac.ppc["bus"][:, lf_ac.ppc["bus_cols"]["voltage"]], dtype=np.float64).copy()
-    ac_ref.file_theta = np.asarray(lf_ac.ppc["bus"][:, lf_ac.ppc["bus_cols"]["angle"]], dtype=np.float64).copy()
+    ac_ref.file_voltage = np.asarray(lf_ac.result["bus"][:, lf_ac.ppc["bus_cols"]["voltage"]], dtype=np.float64).copy()
+    ac_ref.file_theta = np.asarray(lf_ac.result["bus"][:, lf_ac.ppc["bus_cols"]["angle"]], dtype=np.float64).copy()
     h_ac = ac_ref.evaluate(ac_ref.initial_state(flat=False))
 
     g_net = load_gas_network_from_e_file(str(e_path))

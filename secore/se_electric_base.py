@@ -13,6 +13,7 @@ import warnings
 
 import numpy as np
 
+from model.meas_array_model import copy_meas_ppc
 from model.meas_model import (
     DEVICE_TYPE_CODES,
     DEVICE_TYPE_NAMES,
@@ -26,6 +27,7 @@ from model.meas_model import (
     MeasurementList,
     MeasurementTable,
     MeasurementTableView,
+    TableBackedMeasurementList,
     ObservabilityResult,
     measurement_from_table_row,
     measurement_table_bad_data_protected_mask,
@@ -379,6 +381,14 @@ class BaseElectricStateEstimator:
         w_act = w_arr[act]
         r_act = r_arr[act]
         return 0.5 * float(np.einsum("i,i,i->", w_act, r_act, r_act, optimize=False))
+
+    def jacobian_sparse(self, x: np.ndarray, measurements: Optional[object] = None):
+        """返回独立的 CSR 快照。调用方可保留或修改数值和索引，不影响下一次求值。"""
+        return self._jacobian_sparse_work(x, measurements).copy()
+
+    def _jacobian_sparse_work(self, x: np.ndarray, measurements: Optional[object] = None):
+        """迭代内部借用工作矩阵，仅在下一次组装前有效。"""
+        return self._assemble_jacobian(x, measurements, sparse=True)
 
     def jacobian(self, x: np.ndarray, measurements: Optional[Sequence[Measurement]] = None) -> np.ndarray:
         sparse_h = self.jacobian_sparse(x, measurements)
@@ -903,6 +913,71 @@ class BaseElectricStateEstimator:
             return selected
         return np.arange(min(int(max_add), candidate_count), dtype=np.int64)
 
+    def _reference_sample_mask(self, table: MeasurementTable, valid: np.ndarray) -> np.ndarray:
+        """只排除参考选择的样本，保留原始量测和预筛统计。"""
+        excluded = getattr(self, "_excluded_reference_idx", None)
+        if excluded is None:
+            return valid
+        return valid & ~np.isin(table.idx, excluded)
+
+    def _restore_reference_inputs(self) -> bool:
+        # 上一次剔除后的状态布局供结果回代使用。新一轮求解从原始输入开始。
+        if getattr(self, "_excluded_reference_idx", None) is None:
+            return False
+        self.prepare(network=self.network, measurements=copy_meas_ppc(self.meas_ppc))
+        return True
+
+    def _fixed_voltage_references(self):
+        return tuple(
+            getattr(side, "ref_voltages", {})
+            for side in (self, getattr(self, "_ac_sub_estimator", None), getattr(self, "_dc_sub_estimator", None))
+        )
+
+    def _refit_after_reference_removal(self, result, removed, verbose):
+        """参考变化时重建状态列、量测计划和因子，并以最终保留的行重新估计。"""
+        if result is None or not removed:
+            return result
+        voltage_types = {"V", "V_GEN", "V_LOAD", "V_FROM", "V_TO", "V_THIRD", "V_AC", "V_DC"}
+        excluded = [item.measurement.idx for item in removed if item.measurement.meas_type in voltage_types]
+        if not excluded or not any(self._fixed_voltage_references()):
+            return result
+
+        # 从已归一化的内存输入重建，避免重读文件，不能沿用旧状态列或旧可观测性。
+        replacement = type(self)(
+            e_file=self.e_file, meas_file=self.meas_file, parameters=self.params,
+            profile=self.profile_enabled, matrix_dump_dir=self.matrix_dump_dir,
+            power_flow_linear_solver=self.power_flow_linear_solver, auto_prepare=False,
+            network=self.network, measurements=copy_meas_ppc(self.meas_ppc),
+        )
+        replacement._excluded_reference_idx = np.asarray(excluded, dtype=np.int64)
+        replacement.prepare()
+        if replacement._fixed_voltage_references() == self._fixed_voltage_references():
+            return result
+        replacement._array_only_estimate_result = getattr(self, "_array_only_estimate_result", False)
+        retained = TableBackedMeasurementList(result.measurement_table, normalized=True)
+        refit = replacement.estimate(measurements=retained, verbose=verbose)
+        if (
+            not bool(getattr(refit, "converged", False))
+            and refit.x is not None
+            and np.all(np.isfinite(refit.x))
+        ):
+            # 若平启动单轮精算偶发未达收敛，以当前最佳解为初值再做一次全步收口
+            refit_warm = replacement.estimate(measurements=retained, x0=refit.x.copy(), verbose=verbose)
+            if refit_warm is not None and (
+                bool(refit_warm.converged)
+                or (
+                    np.isfinite(float(refit_warm.objective))
+                    and (not np.isfinite(float(refit.objective)) or float(refit_warm.objective) < float(refit.objective))
+                )
+            ):
+                refit_warm.iterations = int(refit.iterations) + int(refit_warm.iterations)
+                refit = refit_warm
+        refit.total_iterations = result.total_iterations + refit.iterations
+        refit.bdr_rounds = result.bdr_rounds
+        self.__dict__.clear()
+        self.__dict__.update(replacement.__dict__)
+        return refit
+
     def estimate_with_bad_data_removal(
         self,
         threshold: Optional[float] = None,
@@ -910,6 +985,7 @@ class BaseElectricStateEstimator:
         max_remove_per_round: Optional[int] = None,
         verbose: bool = False,
     ) -> Tuple[EstimateResult, List[BadDataItem]]:
+        self._restore_reference_inputs()
         prev_acc = getattr(self, "_bdr_iter_accum", None)
         prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
         prev_upd = getattr(self, "_bdr_update_scale_memory", False)
@@ -928,11 +1004,11 @@ class BaseElectricStateEstimator:
             if res_out is not None:
                 res_out.total_iterations = max(int(res_out.iterations), int(acc[0]))
                 res_out.bdr_rounds = max(1, int(acc[1]))
-            return res_out, rem_out
         finally:
             self._bdr_iter_accum = prev_acc
             self._bdr_bucket_scale_memory = prev_mem
             self._bdr_update_scale_memory = prev_upd
+        return self._refit_after_reference_removal(res_out, rem_out, verbose), rem_out
 
     def _bad_data_protected_mask(
         self,
@@ -1040,6 +1116,8 @@ class BaseElectricStateEstimator:
         keep_array_only_runtime: bool = False,
     ) -> Optional[SEResult]:
         """执行电侧估计统一主流程（可观测性分析 -> WLS/BDR -> 坏数据复用 -> 写回结果）。"""
+        if self._restore_reference_inputs():
+            observability = None
         needs_bad_data = not skip_bad_data
         if observability is None:
             observability = self.observability_analysis()
@@ -1095,6 +1173,32 @@ class BaseElectricStateEstimator:
             threshold=threshold,
             result_mode=mode,
         )
+
+    def _voltage_reference_samples(
+        self, component_by_pos: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """合并本域、换流器与跨母线联络设备的定压样本，保持位置、值和权重同序。"""
+        parts = []
+        for prefix in ("_real_voltage_sample", "_extra_voltage_sample"):
+            pos = np.asarray(getattr(self, prefix + "_pos", ()), dtype=np.int64)
+            if pos.size:
+                parts.append((pos, getattr(self, prefix + "_val"), getattr(self, prefix + "_weight")))
+
+        # 同一拓扑母线只计一次，跨母线时对端沿用原量测权重。
+        src = np.asarray(getattr(self, "_dual_tie_voltage_src_pos", ()), dtype=np.int64)
+        if src.size:
+            other = self._dual_tie_voltage_oth_pos
+            comp = np.asarray(component_by_pos, dtype=np.int64)
+            valid = np.flatnonzero((src >= 0) & (src < comp.size) & (other >= 0) & (other < comp.size))
+            rows = valid[comp[src[valid]] != comp[other[valid]]]
+            if rows.size:
+                parts.append((other[rows], self._dual_tie_voltage_val[rows], self._dual_tie_voltage_weight[rows]))
+        if not parts:
+            return np.empty(0, dtype=np.int64), np.empty(0), np.empty(0)
+        if len(parts) == 1:
+            return parts[0]
+        positions, values, weights = zip(*parts)
+        return np.concatenate(positions), np.concatenate(values), np.concatenate(weights)
 
     def _effective_voltage_min(self) -> float:
         """统一有效电压盒下界（取 voltage_floor 与 voltage_min 的较大者，防止活跃集、KKT 与 ALM 口径分裂）。"""

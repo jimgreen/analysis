@@ -107,6 +107,10 @@ try:
         DCTwoPortResult,
         LazyResultDict,
         allocate_grouped_residual,
+        invalidate_lf_solution,
+        isolated_lf_ppc,
+        lf_input_signature,
+        require_finite_lf_values,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
         build_result_voltage_lookup,
@@ -126,6 +130,10 @@ except ImportError:  # pragma: no cover - direct script import path
         DCTwoPortResult,
         LazyResultDict,
         allocate_grouped_residual,
+        invalidate_lf_solution,
+        isolated_lf_ppc,
+        lf_input_signature,
+        require_finite_lf_values,
         allocate_limited_residual,
         build_group_share_metadata as _build_group_share_metadata,
         build_result_voltage_lookup,
@@ -251,22 +259,12 @@ class DCPowerFlowCalc:
         self._network_writeback = None
         if isinstance(network, dict) and network.get("format") == "dc_ppc_v1":
             # 隔离外层 dict 及预处理可能原地修改的数值表数组，严禁污染调用方输入 ppc
-            ppc_iso = dict(network)
-            for _mut_k in ("bus", "gen", "switch", "break", "dcdc"):
-                _arr_m = ppc_iso.get(_mut_k)
-                if isinstance(_arr_m, np.ndarray):
-                    ppc_iso[_mut_k] = _arr_m.copy()
-            self.ppc = ppc_iso
+            self.ppc = isolated_lf_ppc(network)
         elif island is None and hasattr(network, "nodes"):
             self._network_writeback = network
             existing_ppc = getattr(network, "ppc", None)
             if isinstance(existing_ppc, dict) and existing_ppc.get("format") == "dc_ppc_v1":
-                ppc_iso = dict(existing_ppc)
-                for _mut_k in ("bus", "gen", "switch", "break", "dcdc"):
-                    _arr_m = ppc_iso.get(_mut_k)
-                    if isinstance(_arr_m, np.ndarray):
-                        ppc_iso[_mut_k] = _arr_m.copy()
-                self.ppc = ppc_iso
+                self.ppc = isolated_lf_ppc(existing_ppc)
             else:
                 self.ppc = build_dc_ppc_from_network(network)
             if hasattr(network, "source") and "source" not in self.ppc:
@@ -437,6 +435,12 @@ class DCPowerFlowCalc:
 
     def _should_eliminate_dcdc_j_power(self) -> bool:
         return bool(not self.keep_node_objects)
+
+    def has_infeasible_dcdc_loss(self) -> bool:
+        return bool(
+            self.N_dcdc and self.dcdc_eliminate_pj
+            and np.any(self.last_dcdc_loss_infeasible_mask)
+        )
 
     def _warn_dcdc_loss_condition(self, tag: str, count: int, detail_value: float) -> None:
         if count <= 0:
@@ -707,7 +711,20 @@ class DCPowerFlowCalc:
         调用方无需先对 DCPowerNetwork 显式执行 `topo()`；prepare() 会基于
         当前 PPC 数据自动补齐所需的拓扑信息。
         """
-        self._prepare_from_ppc()
+        self._prepared_input_signature = None
+        # A retired converter will never enter the loss evaluation again.
+        self.last_dcdc_loss_discriminant = np.empty(0, dtype=np.float64)
+        self.last_dcdc_loss_infeasible_mask = np.empty(0, dtype=bool)
+        self.last_dcdc_loss_limited_mask = np.empty(0, dtype=bool)
+        self._dcdc_loss_warning_tags = set()
+        invalidate_lf_solution(self)
+        try:
+            self._prepare_from_ppc()
+            self._prepared_input_signature = lf_input_signature(self.ppc)
+        except Exception as exc:
+            self.x = np.empty(0, dtype=np.float64)
+            self.failure_reason = str(exc)
+            raise
 
     def _prepare_from_ppc(self):
         """Prepare a Newton system from an already arrayized DC ppc dictionary."""
@@ -767,9 +784,11 @@ class DCPowerFlowCalc:
                 load_mask = (load[:, DC_LOAD_COLS["run_stat"]] == 1) & (load_pos_all >= 0)
                 load_pos = load_pos_all[load_mask]
             load_pbase = load[load_mask, DC_LOAD_COLS["pbase"]].astype(np.float64, copy=False)
+            require_finite_lf_values("DC", pbase=load_pbase)
             load_pv0 = load_pbase * load[load_mask, DC_LOAD_COLS["pv0"]]
             load_pv1 = load_pbase * load[load_mask, DC_LOAD_COLS["pv1"]]
             load_pv2 = load_pbase * load[load_mask, DC_LOAD_COLS["pv2"]]
+            require_finite_lf_values("DC", pv0=load_pv0, pv1=load_pv1, pv2=load_pv2)
             self.P_const += np.bincount(load_pos, weights=-load_pv0, minlength=self.P_const.size)
             self.I_shunt += np.bincount(load_pos, weights=load_pv1, minlength=self.I_shunt.size)
             nz_load = load_pv2 != 0.0
@@ -1381,6 +1400,7 @@ class DCPowerFlowCalc:
                     )
                 x[self.dcdc_q_col] = q_seed
         self.dcdc_ones = np.ones(self.N_dcdc, dtype=np.float64)
+        require_finite_lf_values("DC", P_const=self.P_const, I_shunt=self.I_shunt, G=self.G.data)
         self._prepare_static_jacobian_indices()
         self.G = G
         self.x = x
@@ -2103,7 +2123,11 @@ class DCPowerFlowCalc:
         return jac.tocsc() if matrix_format == "csc" else jac
 
     def get_jacobi(self, x: np.ndarray) -> csr_matrix:
-        """Public Jacobian API for tests and external callers."""
+        """Return a Jacobian snapshot independent of subsequent evaluations."""
+        return self._get_jacobi_work(x).copy()
+
+    def _get_jacobi_work(self, x: np.ndarray) -> csr_matrix:
+        """Borrow the Jacobian workspace until the next evaluation."""
         terms = self._eval_newton_terms(self.G, x)
         return self._get_jacobi_from_terms(self.G, x, terms)
 
@@ -2183,15 +2207,26 @@ class DCPowerFlowCalc:
         return F
 
     def get_f(self, x: np.ndarray) -> np.ndarray:
-        """Public residual API for tests and external callers."""
+        """Return a residual snapshot independent of subsequent evaluations."""
+        return self._get_f_work(x).copy()
+
+    def _get_f_work(self, x: np.ndarray) -> np.ndarray:
+        """Borrow the residual workspace until the next evaluation."""
         terms = self._eval_newton_terms(self.G, x)
         return self._get_f_from_terms(x, terms)
+
+    def _validate_summary_state(self, x):
+        voltage = x[:self.N]
+        injection = voltage * (self.G.dot(voltage) + self.I_shunt) - self.P_const
+        require_finite_lf_values("DC", state=x, P_balance=injection)
 
     def _write_back_ppc(self):
         """Write array-mode DC LF results to self.result without object topology."""
         # Preserve the private compatibility hook used by callers/tests while
         # skipping large table copies for modes that do not expose device rows.
         if self.result_mode in {"summary", "none"}:
+            if self.converged:
+                self._validate_summary_state(self.x)
             self.result = {}
             return
         x = self.x
@@ -2395,6 +2430,10 @@ class DCPowerFlowCalc:
             node_lookup=node_lookup,
         )
 
+        if self.converged:
+            require_finite_lf_values(
+                "DC", state=self.x, gen_p=gen[:, DC_GEN_COLS["p"]], load_p=load[:, DC_LOAD_COLS["p"]],
+            )
         self.result = {
             "bus": bus,
             "branch": branch,
@@ -3067,9 +3106,17 @@ class DCPowerFlowCalc:
                 self._cache_csr_jacobian_pattern = False
                 self.keep_node_objects = False
                 self.alive_nodes = []
-        if need_reprepare or self.x.size == 0 or self.G is None:
-            self.prepare()
-        return self._run_newton_raphson()
+        try:
+            if (
+                need_reprepare or self.x.size == 0 or self.G is None
+                or getattr(self, "_prepared_input_signature", None) != lf_input_signature(self.ppc)
+            ):
+                self.prepare()
+            return self._run_newton_raphson()
+        except Exception as exc:
+            invalidate_lf_solution(self)
+            self.failure_reason = str(exc)
+            raise
 
     def _run_newton_raphson(self) -> int:
         """执行牛顿-拉夫逊迭代求解（常规裸牛顿失败时自动启用稀疏 LM 信赖域回退）。"""
@@ -3128,18 +3175,17 @@ class DCPowerFlowCalc:
                     verbose=bool(self.verbose),
                     tag="dc_lf",
                 )
+                saved_iter += int(lm_iters)
                 if lm_ok:
                     v_lm = lm_x[:self.N]
                     if v_lm.size and (not np.all(np.isfinite(v_lm)) or bool(np.any(v_lm <= float(self.min_voltage)))):
                         continue
                     # 严格复检 DCDC 二次损耗方程判别式可行性：禁止将超传输极限钳位假残差判为收敛
                     _eval_res(lm_x)
-                    infeasible_mask = getattr(self, "last_dcdc_loss_infeasible_mask", None)
-                    if infeasible_mask is not None and bool(np.any(infeasible_mask)):
+                    if self.has_infeasible_dcdc_loss():
                         self.converged = False
                         saved_x = lm_x
                         saved_norm = float(lm_norm)
-                        saved_iter = int(saved_iter + lm_iters)
                         saved_reason = "DCDC loss equation has no real root (power transfer exceeds limit)"
                         self.x = saved_x
                         self.normF = saved_norm
@@ -3149,14 +3195,14 @@ class DCPowerFlowCalc:
                     self.converged = True
                     self.x = lm_x
                     self.normF = float(lm_norm)
-                    self.iterations = int(saved_iter + lm_iters)
+                    self.iterations = saved_iter
                     self.failure_reason = ""
                     self._write_back()
                     return 0
                 if np.isfinite(lm_norm) and (not np.isfinite(saved_norm) or lm_norm < saved_norm):
                     saved_x = lm_x
                     saved_norm = float(lm_norm)
-                    saved_iter = int(saved_iter + lm_iters)
+                    saved_reason = f"牛顿及 LM 回退未收敛，最佳残差 |F|={saved_norm:.2e}"
             self.x = saved_x
             self.iterations = saved_iter
             self.normF = saved_norm
@@ -3223,12 +3269,7 @@ class DCPowerFlowCalc:
                     self.x = x
                     self._write_back()
                     return -1
-                dcdc_infeasible = (
-                    getattr(self, "dcdc_eliminate_pj", False)
-                    and self.N_dcdc > 0
-                    and np.any(getattr(self, "last_dcdc_loss_infeasible_mask", False))
-                )
-                if dcdc_infeasible:
+                if self.has_infeasible_dcdc_loss():
                     self.converged = False
                     self.failure_reason = "DCDC 换流器传输功率超出损耗二次方程实根极限（判别式 < 0），无法满足能量守恒"
                     self.x = x
@@ -3320,12 +3361,7 @@ class DCPowerFlowCalc:
                     self.x = x
                     self._write_back()
                     return -1
-                dcdc_infeasible = (
-                    getattr(self, "dcdc_eliminate_pj", False)
-                    and self.N_dcdc > 0
-                    and np.any(getattr(self, "last_dcdc_loss_infeasible_mask", False))
-                )
-                if dcdc_infeasible:
+                if self.has_infeasible_dcdc_loss():
                     self.converged = False
                     self.failure_reason = "DCDC 换流器传输功率超出损耗二次方程实根极限（判别式 < 0），无法满足能量守恒"
                     self.x = x

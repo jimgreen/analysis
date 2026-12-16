@@ -21,6 +21,7 @@ from model.ac_array_model import (
     TRANSFORMER_COLS,
     build_ac_ppc_from_e_file,
 )
+from model.dc_array_model import BRANCH_COLS as DC_BRANCH_COLS
 from model.hybrid_array_model import build_hybrid_ppc_from_e_file
 from model.meas_type import (
     MEAS_TYPE_I_FROM,
@@ -479,9 +480,9 @@ def test_hybrid_se_enables_5dev_ac_current_measurements(tmp_path: Path):
         mid += 1
     dc_br = dc_res["branch"]
     for r in range(dc_br.shape[0]):
-        rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_FROM 100.0 1 {float(dc_br[r, 4]) * p_base:.12g} 0")
+        rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_FROM 100.0 1 {float(dc_br[r, DC_BRANCH_COLS['i_p']]) * p_base:.12g} 0")
         mid += 1
-        rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_TO 100.0 1 {float(dc_br[r, 6]) * p_base:.12g} 0")
+        rows.append(f"# {mid} m{mid} DCBranch {dc_ppc['branch_name'][r]} P_TO 100.0 1 {float(dc_br[r, DC_BRANCH_COLS['j_p']]) * p_base:.12g} 0")
         mid += 1
     m_path = _write_meas_file(tmp_path / "hyb_5dev.meas", rows)
 

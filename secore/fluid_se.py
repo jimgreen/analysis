@@ -10057,6 +10057,8 @@ class FluidStateEstimator:
             prev_rel_correction_f = np.inf
             last_diag_g_frozen_f: Optional[np.ndarray] = None
             _bdr_plateau_state: dict = {"domain": "fluid"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
+            # 辅助护栏与倍增驻点门限基准容差：防止放宽 tol（如 1e-5）时被 10x~5000x 放大引发粗态伪收敛
+            tol_guard_f = min(float(self.tol), 1.0e-7)
             last_loop_iter_f = 99
             try:
                 for iteration in range(1, eff_fluid_max_iter + 1):
@@ -10293,7 +10295,7 @@ class FluidStateEstimator:
                         prev_step_clean_undamped_f = False
                         continue
                     conv_obj_tol = max(1e-12, 1e-9 * (abs(objective) + 1.0))
-                    soft_rel_gate = max(5e-4, 50.0 * self.tol) if zi_mid_bridged else max(1.0e-5, 10.0 * self.tol)
+                    soft_rel_gate = max(5e-4, 50.0 * tol_guard_f) if zi_mid_bridged else max(1.0e-5, 10.0 * tol_guard_f)
                     soft_init_done = bool(
                         zi_softened and (not zi_mid_bridged) and iteration >= max(6, min(12, int(0.22 * eff_fluid_max_iter)))
                     )
@@ -10306,13 +10308,13 @@ class FluidStateEstimator:
                         and pred_drop <= max(1e-6, (1e-3 if zi_mid_bridged else 1e-4) * (abs(objective) + 1.0))
                         and (
                             (
-                                (rel_correction < soft_rel_gate or (step_damping == 0.0 and max_correction < 10.0 * self.tol))
-                                and kkt_inf <= max(1e-3, 500.0 * self.tol)
+                                (rel_correction < soft_rel_gate or (step_damping == 0.0 and max_correction < 10.0 * tol_guard_f))
+                                and kkt_inf <= max(1e-3, 500.0 * tol_guard_f)
                             )
                             or (
                                 step_damping > 0.0
-                                and rel_correction < max(soft_rel_gate, 5e-5, 50.0 * self.tol)
-                                and kkt_inf <= max(1e-3, 500.0 * self.tol)
+                                and rel_correction < max(soft_rel_gate, 5e-5, 50.0 * tol_guard_f)
+                                and kkt_inf <= max(1e-3, 500.0 * tol_guard_f)
                             )
                         )
                     ):
@@ -10349,7 +10351,7 @@ class FluidStateEstimator:
                     if (
                         step_damping == 0.0
                         and (max_correction < self.tol or rel_correction < self.tol)
-                        and kkt_inf <= max(1e-5, 10.0 * self.tol)
+                        and kkt_inf <= max(1e-5, 10.0 * tol_guard_f)
                         and pred_drop <= conv_obj_tol
                     ):
                         if zi_softened and iteration < eff_fluid_max_iter:
@@ -10376,9 +10378,9 @@ class FluidStateEstimator:
                             strong_m_f = snr2_f >= 1.0
                             if np.any(strong_m_f):
                                 core_rel_f = float(np.max(np.abs(dx[strong_m_f]) / fixed_scale[strong_m_f]))
-                                core_rel_ok_f = bool(core_rel_f <= max(5.0e-2, 5000.0 * self.tol))
+                                core_rel_ok_f = bool(core_rel_f <= max(5.0e-2, 5000.0 * tol_guard_f))
                         else:
-                            core_rel_ok_f = bool(rel_correction <= max(5.0e-2, 5000.0 * self.tol))
+                            core_rel_ok_f = bool(rel_correction <= max(5.0e-2, 5000.0 * tol_guard_f))
                         if core_rel_ok_f:
                             stepped_end = _try_apply_final_dx()
                             converged = True
@@ -10389,8 +10391,8 @@ class FluidStateEstimator:
                         and cm_pot_balanced_ok
                         and (
                             (
-                                rel_correction < max(2e-5, 20.0 * self.tol)
-                                and kkt_inf <= max(3e-4, 300.0 * self.tol)
+                                rel_correction < max(2e-5, 20.0 * tol_guard_f)
+                                and kkt_inf <= max(3e-4, 300.0 * tol_guard_f)
                                 and pred_drop <= max(1e-8, 1e-6 * (abs(objective) + 1.0), float(self.STATIONARITY_CERT_CHI2))
                             )
                             or (
@@ -10398,7 +10400,7 @@ class FluidStateEstimator:
                                 and iteration >= 8
                                 and step_damping <= 5e-5
                                 and rel_correction < 0.05 * self.tol
-                                and kkt_inf <= max(5e-4, 500.0 * self.tol)
+                                and kkt_inf <= max(5e-4, 500.0 * tol_guard_f)
                                 and pred_drop <= 5e-3 * (abs(objective) + 1.0)
                             )
                         )
@@ -10688,8 +10690,8 @@ class FluidStateEstimator:
                                 else rel_correction
                             )
                             if (
-                                proj_rel_f <= max(5e-3, 500.0 * self.tol)
-                                or kkt_inf <= max(2e-3, 2000.0 * self.tol)
+                                proj_rel_f <= max(5e-3, 500.0 * tol_guard_f)
+                                or kkt_inf <= max(2e-3, 2000.0 * tol_guard_f)
                             ):
                                 # 连续停滞后尝试无阻尼脱困且投影步/KKT 已达驻点邻域，确认到达非光滑边界极小点
                                 if np.isfinite(pre_escape_max_correction):
@@ -10730,7 +10732,7 @@ class FluidStateEstimator:
                         if zi_softened and iteration < eff_fluid_max_iter:
                             _activate_tight_zi()
                             continue
-                        if kkt_inf <= max(1e-3, 1000.0 * self.tol) and rel_correction < 1e-3:
+                        if kkt_inf <= max(1e-3, 1000.0 * tol_guard_f) and rel_correction < 1e-3:
                             converged = True
                         evaluated_at_final_x = True
                         break
@@ -10979,7 +10981,7 @@ class FluidStateEstimator:
                         and (not cm_accepted_this_iter)
                         and cm_pot_balanced_ok
                         and rel_correction < 1e-3
-                        and kkt_inf <= max(1e-4, 100.0 * self.tol)
+                        and kkt_inf <= max(1e-4, 100.0 * tol_guard_f)
                         and obj_change <= max(1e-12, 1e-7 * (abs(prev_objective) + 1.0))
                     ):
                         early_stationary = True
@@ -11026,8 +11028,8 @@ class FluidStateEstimator:
                             # 仅当无量纲相对步长或仿射不变牛顿减量已接近驻点时才认证 early_stationary；
                             # 避开带物理量纲的原始 kkt_inf，防止大水网/高压气网被量纲误杀
                             if (
-                                rel_correction <= max(2.0e-2, 2000.0 * self.tol)
-                                or (np.isfinite(pre_escape_max_correction) and pre_escape_max_correction <= max(2.0e-2, 2000.0 * self.tol))
+                                rel_correction <= max(2.0e-2, 2000.0 * tol_guard_f)
+                                or (np.isfinite(pre_escape_max_correction) and pre_escape_max_correction <= max(2.0e-2, 2000.0 * tol_guard_f))
                                 or (np.isfinite(pred_drop) and 0.0 <= pred_drop <= 1.0e-2)
                             ):
                                 if np.isfinite(pre_escape_max_correction):
@@ -11203,12 +11205,12 @@ class FluidStateEstimator:
                         )
                         far_from_stationarity_es = bool(
                             accepted_step < 1e-3
-                            and proj_rel_es > max(5e-3, 500.0 * self.tol)
+                            and proj_rel_es > max(5e-3, 500.0 * tol_guard_f)
                             and (
                                 is_zero_flow_locked_es
                                 or _allow_bdr_inexact_stop
                                 or (
-                                    kkt_inf > max(5e-3, 5000.0 * self.tol)
+                                    kkt_inf > max(5e-3, 5000.0 * tol_guard_f)
                                     and np.isfinite(pred_drop)
                                     and pred_drop > 1.0
                                     and rel_pred_drop_es > 1.0e-3
