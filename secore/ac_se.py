@@ -17832,9 +17832,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             # 未收敛态交流电流幅值因果序保护：
             # 在超低阻交流网未收敛畸变态下，两端电压/相角撕裂会在轻载低阻支路上诱导出虚假巨额电流幅值 z_est >> z；
             # 若同轮仍存在功率/电压或爆冲型粗差元凶，暂缓删除此类被动轻载电流幅值候选，待元凶清除、相角收敛后再复检。
+            # 豁免两类非被动真凶：
+            # 1) 已通过有界截断损失证伪的健康 GNC 稳健移交态（_gnc_dom_handoff=True，非撕裂发散态）；
+            # 2) 精确死表归零（|z| <= 1e-6）或同组超高权异构主凶（w >= 10*med_w），杜绝归零高权电流霸主被无限期雪藏而连杀周边好表。
+            _is_gnc_handoff_ac = bool(getattr(result, "_gnc_dom_handoff", False))
             if (
                 bdr_unconv_guard_enabled()
                 and (not result.converged)
+                and (not _is_gnc_handoff_ac)
                 and len(candidates) >= 2
                 and result.z_est is not None
                 and int(np.asarray(result.z_est).size) == n_base
@@ -17850,6 +17855,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     int(MEAS_TYPE_I_GEN),
                     int(MEAS_TYPE_I_LOAD),
                 )
+                _rw_pi_ac = masked_weights[active_mask & (masked_weights > 0.5) & (masked_weights <= 1.0e5)]
+                _med_w_pi_ac = float(np.median(_rw_pi_ac)) if _rw_pi_ac.size >= 8 else 0.0
                 _non_passive_i = [
                     it_c
                     for it_c in candidates
@@ -17857,7 +17864,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         0 <= int(getattr(it_c, "row_pos", -1)) < n_base
                         and int(_mt_ac_c[int(it_c.row_pos)]) in _i_mag_codes
                         and float(_ze_ac_c[int(it_c.row_pos)]) >= 0.25
-                        and 0.0 <= float(_zv_ac_c[int(it_c.row_pos)]) < 0.25 * float(_ze_ac_c[int(it_c.row_pos)])
+                        and 1.0e-6 < float(_zv_ac_c[int(it_c.row_pos)]) < 0.25 * float(_ze_ac_c[int(it_c.row_pos)])
+                        and not (_med_w_pi_ac > 0.0 and float(masked_weights[int(it_c.row_pos)]) >= 10.0 * _med_w_pi_ac)
                     )
                 ]
                 if _non_passive_i and len(_non_passive_i) < len(candidates):
@@ -17972,11 +17980,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         or (_raw_max_remove is None and self.params.max_remove is None)
                         or (remaining_quota >= 6 and eff_round_cap >= 4)
                     )
-                    # 批删严格守住 min_hops >= 2 的安全拓扑隔离底线，防止超大规模网络中 1 跳激进批删因紧邻坏数据残差涂抹引发连环误删
+                    # 常规 WLS 批删严格守住 min_hops >= 2 防紧邻残差涂抹；
+                    # 唯对已通过有界截断损失证伪的强红降 GNC 去涂抹稳健移交态（_gnc_dom_handoff=True），
+                    # 红降权重已消除粗差涂抹，允许 min_hops=1（依然严格阻断共享同一状态列并受列覆盖/拟阵满秩/二分回退三重护栏保护），
+                    # 一次性联合清除全部已证伪高权霸主，杜绝漏网霸主在紧随其后的原权 WLS 中复辟反噬。
                     batch_hops = (
-                        2
-                        if (use_fast_hops and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
-                        else 3
+                        1
+                        if _is_gnc_handoff_ac
+                        else (
+                            2
+                            if (use_fast_hops and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
+                            else 3
+                        )
                     )
                     batch_max = min(eff_round_cap, remaining_quota)
                     if dynamic_batch_cap is not None:

@@ -6699,6 +6699,7 @@ def compute_adaptive_bad_threshold(
                 rho_het = _spearman_corr_fast(sw_mu_stat, norm_stat)
             het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (rho_het > 0.15)
             alpha_cap_het = 0.15 if is_pot_het else 0.85
+            ref_sw_mu_med = float(np.median(sw_mu_h))
             if het_identifiable:
                 # 扣除轻载加性底噪 s_light，求净乘性增量 sqrt(max(0, norm_h^2 - s_light^2)) / (sqrt(w)*mu)
                 # 严禁剔除无超额正常点产生的精确 0.0（zero_floor=-1.0），避免零值截断选择偏差
@@ -6707,6 +6708,27 @@ def compute_adaptive_bad_threshold(
                 alpha_cur = min(robust_half_normal_scale(rel_h, zero_floor=-1.0), alpha_cap_het)
             else:
                 alpha_cur = 0.0
+                # 长尾超重载尺度不变异方差检验（Long-Tail Heavy-Rate Heteroscedasticity）：
+                # 当率通道跨 2~3 个数量级（如大网 99% 支路在 0.5~5 p.u. 而顶部 <1% 特高压/大机组达 500~700 p.u.）
+                # 且标称底噪远大于轻中载真实误差（s_light, s_heavy << 1.0）时，Q65 层级无法触及 1.25，
+                # 但长尾区同号双端下界 mu >= max(20, 10*Q65) 上 0.5%~1.5% 的正常仪表比例噪声会爆出 5~15σ 假峰；
+                # 仅在 >= 6 条长尾测点呈现一致 <=3% 级 50% 崩溃点比例噪声且主导残差时激活，对虚高/归零/反号粗差严格零膨胀。
+                if not is_pot_het:
+                    tail_mu_cut = max(20.0, 10.0 * q65_mu)
+                    tail_m = stat_c & (mu_arr >= tail_mu_cut)
+                    if int(np.count_nonzero(tail_m)) >= 6:
+                        norm_t = deatt_norm_arr[tail_m]
+                        s_tail = float(robust_half_normal_scale(norm_t))
+                        if s_tail > 1.35 * max(1.0, s_light):
+                            sw_mu_t = sqrt_w_all[tail_m] * mu_arr[tail_m]
+                            excess_t = np.sqrt(np.maximum(0.0, norm_t * norm_t - s_light * s_light))
+                            rel_t = excess_t / np.maximum(sw_mu_t, 1.0e-9)
+                            alpha_t = float(robust_half_normal_scale(rel_t, zero_floor=-1.0))
+                            med_sw_t = float(np.median(sw_mu_t))
+                            if 0.0 < alpha_t <= 0.03 and alpha_t * med_sw_t > 1.35:
+                                het_identifiable = True
+                                alpha_cur = alpha_t
+                                ref_sw_mu_med = med_sw_t
 
             het_mem_key = -20000 - int(g_key)
             het_n_key = ("__n__", het_mem_key)
@@ -6729,7 +6751,7 @@ def compute_adaptive_bad_threshold(
                     )
                 ):
                     if update_scale_memory:
-                        if alpha_cur > 0.0 and alpha_cur * float(np.median(sw_mu_h)) > 1.35:
+                        if alpha_cur > 0.0 and alpha_cur * ref_sw_mu_med > 1.35:
                             bucket_scale_memory[het_mem_key] = alpha_cur
                             bucket_scale_memory[het_n_key] = n_stat_c
                         else:
@@ -6739,7 +6761,7 @@ def compute_adaptive_bad_threshold(
                 else:
                     alpha_eff = max(alpha_cur, 0.92 * mem_a)
             # 仅当重载集确实表现出显著超加性比例噪声（> 1.35）时激活异方差包络，保证纯高斯加性小噪声算例 100% 退化回原阈值
-            if alpha_eff * float(np.median(sw_mu_h)) <= 1.35:
+            if alpha_eff * ref_sw_mu_med <= 1.35:
                 return
             if bucket_scale_memory is not None and update_scale_memory:
                 prev_a = float(bucket_scale_memory.get(het_mem_key, 0.0))

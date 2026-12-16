@@ -10068,11 +10068,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         or (_raw_max_remove is None and self.params.max_remove is None)
                         or (remaining_quota >= 6 and eff_round_cap >= 4)
                     )
-                    # 批删严格守住 min_hops >= 2 的安全拓扑隔离底线，防止超大规模网络中 1 跳激进批删引发紧邻坏数据涂抹误删
+                    # 常规 WLS 批删严格守住 min_hops >= 2；对已去涂抹证伪的 GNC 稳健移交态允许 min_hops=1 联合清除全部已证伪高权霸主
                     batch_hops = (
-                        2
-                        if (use_fast_hops_dc and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
-                        else 3
+                        1
+                        if bool(getattr(result, "_gnc_dom_handoff", False))
+                        else (
+                            2
+                            if (use_fast_hops_dc and len(valid_cands) >= 6 and cands_norms[0] >= max(4.5, 1.2 * float(threshold)))
+                            else 3
+                        )
                     )
                     batch_max = min(eff_round_cap, remaining_quota)
                     if dynamic_batch_cap is not None:

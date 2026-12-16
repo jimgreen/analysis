@@ -997,9 +997,19 @@ def run_initial_robust_warmup_stage(
                     for _gv_d in np.unique(g_dom_arr[real_dom_m]).tolist():
                         _mg_d = real_dom_m & (g_dom_arr == int(_gv_d))
                         if int(np.count_nonzero(_mg_d)) >= 8:
-                            _sig_d = max(0.5, float(robust_half_normal_scale(u_eq_d[_mg_d])))
+                            _is_v_grp = int(_gv_d) in (11, 13)
+                            _sig_floor = 0.15 if _is_v_grp else 0.5
+                            _sig_d = max(_sig_floor, float(robust_half_normal_scale(u_eq_d[_mg_d])))
                             _c_d = 2.5 * _sig_d
                             w_dom_cur[_mg_d] = w_eq_dom[_mg_d] / (1.0 + (u_eq_d[_mg_d] / _c_d) ** 2)
+                            if _is_v_grp:
+                                # 弱支撑终端母线超高权坏电压表防正反馈自举护栏：
+                                # 仅对标称值本身远离额定域（|z - 1.0| > 0.35）且在当前稳健解下仍存在显著物理偏差（|r| > 0.12 p.u.）
+                                # 的极端坏电压表施加物理红降封顶，防止其跨轮逐步拖偏孤立母线电压后隐身逃逸。
+                                _v_ext_ir = _mg_d & (np.abs(base_z - 1.0) > 0.35) & (np.abs(r_dom_last) > 0.12)
+                                if np.any(_v_ext_ir):
+                                    _w_v_phys = w_eq_dom[_v_ext_ir] / (1.0 + (np.abs(r_dom_last[_v_ext_ir]) / 0.10) ** 2)
+                                    w_dom_cur[_v_ext_ir] = np.minimum(w_dom_cur[_v_ext_ir], _w_v_phys)
                 elif np.any(real_dom_m):
                     _sig_d = max(0.5, float(robust_half_normal_scale(u_eq_d[real_dom_m])))
                     _c_d = 2.5 * _sig_d
@@ -1102,6 +1112,29 @@ def run_initial_robust_warmup_stage(
                             extreme_multiplier=1.2,
                             min_score=max(float(threshold) * 1.15, 4.5),
                         )
+                        # 等权化砍权补偿：当电压通道中位权重较低（如大量 w=10）导致 w=1000 正常精度电压表被封顶压至 w_eq=40 时，
+                        # 即使物理残差高达 0.40~0.65 p.u.，在 w_eq 下也会因 sqrt(40)*|r| < hard_thr 而漏检并在回归原权 WLS 后瞬间拉爆母线；
+                        # 对在稳健解下物理残差 >= 0.20 p.u. 且显著超越通道背景噪声 (>= 6*sigma_V) 与原权门槛的高权电压巨幅粗差予以回收。
+                        if g_dom_arr is not None:
+                            _v_rec_m = real_dom_m & ((g_dom_arr == 11) | (g_dom_arr == 13)) & (base_weights > w_eq_dom * 1.5)
+                            if np.any(_v_rec_m):
+                                _v_all_m = real_dom_m & ((g_dom_arr == 11) | (g_dom_arr == 13))
+                                _sig_v_phys = float(robust_half_normal_scale(np.abs(r_dom[_v_all_m]))) if int(np.count_nonzero(_v_all_m)) >= 6 else 0.01
+                                _v_phys_gate = max(0.20, 6.0 * _sig_v_phys)
+                                _v_u_orig = np.sqrt(np.maximum(base_weights, 0.0)) * np.abs(r_dom)
+                                _v_hit = np.flatnonzero(
+                                    _v_rec_m
+                                    & (np.abs(r_dom) >= _v_phys_gate)
+                                    & (_v_u_orig >= max(2.0 * float(threshold), 8.0))
+                                )
+                                if _v_hit.size > 0:
+                                    _existing_c = set(int(r_c) for r_c in cand_d.tolist())
+                                    _add_v = [int(r_v) for r_v in _v_hit.tolist() if int(r_v) not in _existing_c]
+                                    if _add_v:
+                                        _add_v_arr = np.asarray(_add_v, dtype=np.intp)
+                                        _add_sc_arr = np.sqrt(np.maximum(w_eq_dom[_add_v_arr], 0.0)) * np.abs(r_dom[_add_v_arr])
+                                        cand_d = np.concatenate([cand_d, _add_v_arr]) if cand_d.size else _add_v_arr
+                                        scores_d = np.concatenate([scores_d, _add_sc_arr]) if scores_d.size else _add_sc_arr
                         if cand_d.size > 0:
                             # 筛选严格在公平等权化 w_eq 上完成（杜绝正常高权误杀），
                             # 排序时按原权重放大因子将已确证的高权霸主真凶置顶，首轮优先解除霸权绑架。
@@ -1144,6 +1177,7 @@ def run_initial_robust_warmup_stage(
                                     residual=r_dom_out,
                                     base_weights=base_weights,
                                 )
+                                setattr(new_res_dom, "_gnc_dom_handoff", True)
                                 _dom_adopted = True
                                 return new_res_dom, x_dom_out.copy(), huber_warmup_items
         finally:

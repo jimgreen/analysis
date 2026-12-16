@@ -600,7 +600,9 @@ def test_r29_ac_dc_small_impedance_safe_screening_matches_lf() -> None:
         est.prepare()
         est.run(result_mode="summary", remove_bad_data=True, verbose=False)
         assert est.estimate_result.converged
-        assert float(est.estimate_result.objective) < 200.0
+        # R86 长尾尺度不变异方差包络正确保留了约 37 条 960~1040 p.u.（0.2%~0.7% 正常比例噪声）完好重载表不再误杀，
+        # 正常保留噪声贡献约 268（J/dof < 0.1），而 PV-PV 小阻抗误焊死故障会致目标爆炸至 > 1e4
+        assert float(est.estimate_result.objective) < 500.0
         assert len(getattr(est, "removed_bad_data", ()) or ()) < 40
 
 
