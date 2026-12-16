@@ -12944,20 +12944,23 @@ class FluidStateEstimator:
                         _allow_bdr_inexact_stop=False,
                     )
 
-                def _healthy_gnc_f(xv: np.ndarray) -> bool:
+                def _viol_cnt_gnc_f(xv: np.ndarray) -> int:
                     if not np.all(np.isfinite(xv)):
-                        return False
+                        return 10**9
+                    cnt_v = 0
                     if self.n_potential > 0:
                         lo_h, hi_h = self.state_bounds()
                         pot_v = xv[: self.n_potential]
-                        if np.any(pot_v <= np.maximum(lo_h[: self.n_potential], 0.0) + 1.0e-10):
-                            return False
+                        cnt_v += int(np.count_nonzero(pot_v <= np.maximum(lo_h[: self.n_potential], 0.0) + 1.0e-10))
                         fin_hi = np.isfinite(hi_h[: self.n_potential])
-                        if np.any(fin_hi) and np.any(pot_v[fin_hi] >= hi_h[: self.n_potential][fin_hi] - 1.0e-9):
-                            return False
-                    return True
+                        if np.any(fin_hi):
+                            cnt_v += int(np.count_nonzero(pot_v[fin_hi] >= hi_h[: self.n_potential][fin_hi] - 1.0e-9))
+                    return cnt_v
 
-                for _gnc_f_pass in range(2):
+                def _healthy_gnc_f(xv: np.ndarray) -> bool:
+                    return _viol_cnt_gnc_f(xv) == 0
+
+                for _gnc_f_pass in range(4):
                     if len(removed_items) >= int(total_cap):
                         break
                     _dof_gnc_f = max(1, int(np.count_nonzero(active_mask & (cur_weight > 0.0))) - int(self.state_count))
@@ -12975,6 +12978,7 @@ class FluidStateEstimator:
                         snapshot_fn=self.snapshot_runtime_state,
                         restore_fn=self.restore_runtime_state,
                         is_state_healthy_fn=_healthy_gnc_f,
+                        state_violation_count_fn=_viol_cnt_gnc_f,
                     )
                     if _gnc_out_f is None:
                         break

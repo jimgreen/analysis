@@ -9754,26 +9754,34 @@ class MultiEnergyEstimatorMixin:
                     g_out[cpl_m_g] = 900000 + g_out[cpl_m_g]
                 return g_out
 
-            def _is_me_gnc_healthy(xv_g: np.ndarray) -> bool:
+            def _me_gnc_viol_cnt(xv_g: np.ndarray) -> Tuple[int, ...]:
                 if not np.all(np.isfinite(xv_g)):
-                    return False
+                    return (10**9,)
+                el_v = 0
                 if v_cols_me.size > 0 and int(xv_g.size) > int(np.max(v_cols_me)):
                     vp_g = xv_g[v_cols_me]
-                    if float(np.min(vp_g)) < float(self.voltage_min) + 0.05 or float(np.max(vp_g)) > float(self.voltage_max) - 0.05:
-                        return False
+                    v_lo_safe = max(float(self.voltage_min) + 0.05, 0.45)
+                    el_v += int(np.count_nonzero(vp_g < v_lo_safe))
+                    el_v += int(np.count_nonzero(vp_g > float(self.voltage_max) - 0.05))
+                fl_vs: List[int] = []
                 for _fk_hg, _fest_hg in self.fluid_estimators.items():
                     _sl_hg = self.fluid_state_slices.get(_fk_hg)
+                    fv_i = 0
                     if _sl_hg is not None and _fest_hg.n_potential > 0:
                         _lo_hg, _hi_hg = _fest_hg.state_bounds()
                         _pot_hg = xv_g[_sl_hg][: _fest_hg.n_potential]
-                        if np.any(_pot_hg <= np.maximum(_lo_hg[: _fest_hg.n_potential], 0.0) + 1.0e-10):
-                            return False
+                        fv_i += int(np.count_nonzero(_pot_hg <= np.maximum(_lo_hg[: _fest_hg.n_potential], 0.0) + 1.0e-10))
                         _fin_hi_hg = np.isfinite(_hi_hg[: _fest_hg.n_potential])
-                        if np.any(_fin_hi_hg) and np.any(_pot_hg[_fin_hi_hg] >= _hi_hg[: _fest_hg.n_potential][_fin_hi_hg] - 1.0e-9):
-                            return False
-                return True
+                        if np.any(_fin_hi_hg):
+                            fv_i += int(np.count_nonzero(_pot_hg[_fin_hi_hg] >= _hi_hg[: _fest_hg.n_potential][_fin_hi_hg] - 1.0e-9))
+                    fl_vs.append(fv_i)
+                return (el_v, *fl_vs)
 
-            for _gnc_me_pass in range(2):
+            def _is_me_gnc_healthy(xv_g: np.ndarray) -> bool:
+                return sum(_me_gnc_viol_cnt(xv_g)) == 0
+
+            _me_gnc_handoff = False
+            for _gnc_me_pass in range(4):
                 if len(removed) >= int(remove_limit) or result.residual is None or int(result.residual.size) != int(rows.size):
                     break
                 _w_me_gnc = np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
@@ -9813,6 +9821,7 @@ class MultiEnergyEstimatorMixin:
                     snapshot_fn=_snapshot_me_fluid_states,
                     restore_fn=_restore_me_fluid_states,
                     is_state_healthy_fn=_is_me_gnc_healthy,
+                    state_violation_count_fn=_me_gnc_viol_cnt,
                     time_budget_s=8.0,
                 )
                 if _gnc_out_me is None:
@@ -9889,11 +9898,33 @@ class MultiEnergyEstimatorMixin:
                         _restore_me_fluid_states(_snap_gm)
                         raise
                     _tr_obj_gm = float(_tr_gm.objective) if (_tr_gm is not None and np.isfinite(_tr_gm.objective)) else float("inf")
+                    _v_collapse_gm = False
+                    if (
+                        _tr_gm is not None
+                        and _tr_gm.x is not None
+                        and result.x is not None
+                        and v_cols_me.size > 0
+                        and int(_tr_gm.x.size) > int(np.max(v_cols_me))
+                        and int(result.x.size) > int(np.max(v_cols_me))
+                    ):
+                        _pre_min_v_gm = float(np.min(result.x[v_cols_me]))
+                        _post_min_v_gm = float(np.min(_tr_gm.x[v_cols_me]))
+                        # 严禁因 GNC 批量试删把电侧正常电压踹入低压分岔伪根（如 0.45 -> 0.14）
+                        if _pre_min_v_gm >= 0.40 and _post_min_v_gm < min(0.45, _pre_min_v_gm - 0.15):
+                            _v_collapse_gm = True
+                        # 若 GNC 稳健解已将电侧极端过压（> 1.40 p.u.）救回正常区，但本批删完后电侧仍残留极端过压，
+                        # 说明批删漏掉了电侧真正过压霸主而可能误伤邻居，拒采本批（交由后续单条试删或常规 BDR 处理）
+                        if (not _v_collapse_gm) and int(_x_dom_me.size) > int(np.max(v_cols_me)):
+                            _dom_max_v_gm = float(np.max(_x_dom_me[v_cols_me]))
+                            _post_max_v_gm = float(np.max(_tr_gm.x[v_cols_me]))
+                            if _dom_max_v_gm <= 1.25 and _post_max_v_gm >= 1.45:
+                                _v_collapse_gm = True
                     _ok_gm = (
                         _tr_gm is not None
                         and _tr_gm.x is not None
                         and np.all(np.isfinite(_tr_gm.x))
                         and np.isfinite(_tr_obj_gm)
+                        and (not _v_collapse_gm)
                         and (
                             (not np.isfinite(_ref_obj_gm))
                             or _tr_obj_gm < 0.88 * _ref_obj_gm
@@ -9918,6 +9949,7 @@ class MultiEnergyEstimatorMixin:
                         result = _tr_gm
                         current_observability = _tr_gm.observability
                         _gnc_me_adopted = True
+                        _me_gnc_handoff = True
                         break
                     _restore_me_fluid_states(_snap_gm)
                 if not _gnc_me_adopted:
@@ -11869,6 +11901,14 @@ class MultiEnergyEstimatorMixin:
                                 if c is not None
                             )
                             if _ac_i_dt_me and _ac_i_mt_me:
+                                _ac_i_w_pool = [
+                                    float(self._multi_energy_weight[int(rows[lp_m])])
+                                    for lp_m in cand_locals
+                                    if int(_me_dt_all[int(rows[lp_m])]) in _ac_i_dt_me
+                                    and int(me_mt_arr[int(rows[lp_m])]) in _ac_i_mt_me
+                                ]
+                                _ac_i_w_med = float(np.median(_ac_i_w_pool)) if _ac_i_w_pool else 2.0
+                                # 对称对齐 ac_se / hybrid_electric_se：死表归零电流（z <= 1e-4）与高权电流主凶严禁被动保护豁免
                                 _non_pass_me_i = [
                                     k_m
                                     for k_m, lp_m in enumerate(cand_locals)
@@ -11876,7 +11916,8 @@ class MultiEnergyEstimatorMixin:
                                         int(_me_dt_all[int(rows[lp_m])]) in _ac_i_dt_me
                                         and int(me_mt_arr[int(rows[lp_m])]) in _ac_i_mt_me
                                         and float(result.z_est[lp_m]) >= 0.25
-                                        and 0.0 <= float(self._multi_energy_z[int(rows[lp_m])]) < 0.25 * float(result.z_est[lp_m])
+                                        and 1.0e-4 < float(self._multi_energy_z[int(rows[lp_m])]) < 0.25 * float(result.z_est[lp_m])
+                                        and float(self._multi_energy_weight[int(rows[lp_m])]) < max(50.0, 10.0 * _ac_i_w_med)
                                     )
                                 ]
                                 if _non_pass_me_i and len(_non_pass_me_i) < len(cand_locals):

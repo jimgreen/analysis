@@ -525,6 +525,7 @@ def run_general_hetero_dominance_gnc_screen(
     snapshot_fn: Callable[[], Any],
     restore_fn: Callable[[Any], None],
     is_state_healthy_fn: Optional[Callable[[np.ndarray], bool]] = None,
+    state_violation_count_fn: Optional[Callable[[np.ndarray], Any]] = None,
     cap_mult: float = 4.0,
     max_gnc_rounds: int = 5,
     time_budget_s: float = 8.0,
@@ -568,19 +569,63 @@ def run_general_hetero_dominance_gnc_screen(
         else np.zeros(n_m, dtype=np.int64)
     )
     w_eq = w_base.copy()
+    group_ref_w = np.zeros(n_m, dtype=np.float64)
     for g_val in np.unique(g_arr[real_m]).tolist():
         mg = real_m & (g_arr == int(g_val))
         n_g_eq = int(np.count_nonzero(mg))
         if n_g_eq >= 4:
             med_wg = float(np.median(w_eq[mg]))
             if med_wg > 0.0:
-                w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * med_wg)
+                group_ref_w[mg] = med_wg
+                n_hi_eq = int(np.count_nonzero(w_eq[mg] >= 10.0 * med_wg))
+                n_lo_eq = n_g_eq - n_hi_eq
+                # 若同组高权少数派封顶后总权仍可压倒低权多数派，退化为 1:1 真等权化以打破高权碾压
+                cap_eff = 1.0 if (n_hi_eq > 0 and n_lo_eq > 0 and float(n_hi_eq) * float(cap_mult) >= float(n_lo_eq)) else float(cap_mult)
+                w_eq[mg] = np.minimum(w_eq[mg], cap_eff * med_wg)
         elif n_g_eq >= 2:
             min_wg = float(np.min(w_eq[mg]))
             max_wg = float(np.max(w_eq[mg]))
             n_hi_eq = int(np.count_nonzero(w_eq[mg] >= 10.0 * min_wg)) if min_wg > 0.0 else 0
+            n_lo_eq = n_g_eq - n_hi_eq
+            if min_wg > 0.0:
+                group_ref_w[mg] = min_wg
             if min_wg > 0.0 and max_wg >= 10.0 * min_wg and (n_g_eq == 2 or n_hi_eq * 2 < n_g_eq):
-                w_eq[mg] = np.minimum(w_eq[mg], float(cap_mult) * min_wg)
+                # 稀疏组（2~3 条测点含 1 条超高权表）必须 1:1 真等权化，避免 4:1 或 4:2 仍由单条坏表劫持
+                cap_eff = 1.0 if (n_lo_eq > 0 and float(n_hi_eq) * float(cap_mult) >= float(n_lo_eq)) else float(cap_mult)
+                w_eq[mg] = np.minimum(w_eq[mg], cap_eff * min_wg)
+
+    def _state_viol_vec(xv: Optional[np.ndarray]) -> Tuple[int, ...]:
+        if xv is None or not np.all(np.isfinite(xv)):
+            return (10**9,)
+        if state_violation_count_fn is not None:
+            try:
+                raw_v = state_violation_count_fn(np.asarray(xv, dtype=np.float64))
+                if isinstance(raw_v, (tuple, list)):
+                    return tuple(max(0, int(c)) for c in raw_v)
+                return (max(0, int(raw_v)),)
+            except Exception:
+                return (10**9,)
+        if is_state_healthy_fn is not None:
+            try:
+                return (0,) if bool(is_state_healthy_fn(np.asarray(xv, dtype=np.float64))) else (1,)
+            except Exception:
+                return (10**9,)
+        return (0,)
+
+    init_x_g = getattr(init_result, "x", None)
+    init_viol_vec = _state_viol_vec(np.asarray(init_x_g, dtype=np.float64)) if init_x_g is not None else (0,)
+    init_viol_g = int(sum(init_viol_vec))
+
+    def _is_dom_acceptable_health(xv: np.ndarray) -> bool:
+        v_dom = _state_viol_vec(xv)
+        if any(c >= 10**9 for c in v_dom):
+            return False
+        if state_violation_count_fn is not None:
+            # 按子域逐项不恶化：原解健康子域保持零容忍，严禁以流体子域配额抵消电侧电压塌陷
+            if len(v_dom) == len(init_viol_vec):
+                return all(int(a) <= int(b) for a, b in zip(v_dom, init_viol_vec))
+            return sum(v_dom) <= init_viol_g
+        return sum(v_dom) == 0
 
     snap = snapshot_fn()
     _ = time_budget_s  # 保留参数签名兼容；严禁使用墙钟时间截断迭代，确保任意 CPU 负载下 100% 确定性复现
@@ -589,6 +634,7 @@ def run_general_hetero_dominance_gnc_screen(
     r_dom: Optional[np.ndarray] = None
     z_dom: Optional[np.ndarray] = None
     last_res_d: Any = None
+    best_settled_dom: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Any, np.ndarray]] = None
     prev_med = float("inf")
     try:
         for ir in range(max(2, int(max_gnc_rounds))):
@@ -617,6 +663,14 @@ def run_general_hetero_dominance_gnc_screen(
                 if (getattr(res_d, "z_est", None) is not None and int(np.asarray(res_d.z_est).size) == n_m)
                 else (z_base - r_dom)
             )
+            raw_dx_cur = getattr(res_d, "max_correction", None)
+            cur_settled = (
+                bool(getattr(res_d, "converged", False))
+                or (raw_dx_cur is None)
+                or (np.isfinite(float(raw_dx_cur)) and float(raw_dx_cur) <= 0.75)
+            )
+            if cur_settled and _is_dom_acceptable_health(x_dom):
+                best_settled_dom = (x_dom.copy(), r_dom.copy(), z_dom.copy(), res_d, w_dom.copy())
             u_eq_d = np.sqrt(np.maximum(w_eq, 0.0)) * np.abs(r_dom)
             cur_med = float(np.median(u_eq_d[real_m]))
             if ir >= 2 and np.isfinite(cur_med) and abs(prev_med - cur_med) <= 0.02 * max(prev_med, 1.0e-3):
@@ -636,25 +690,18 @@ def run_general_hetero_dominance_gnc_screen(
 
     if r_dom is None or z_dom is None or not np.all(np.isfinite(x_dom)):
         return None
-    if is_state_healthy_fn is not None:
-        try:
-            if not bool(is_state_healthy_fn(x_dom)):
-                return None
-        except Exception:
-            return None
+    w_dom_used = w_dom
+    if (not _is_dom_acceptable_health(x_dom)) and best_settled_dom is not None:
+        x_dom, r_dom, z_dom, last_res_d, w_dom_used = best_settled_dom
+    if not _is_dom_acceptable_health(x_dom):
+        return None
 
     # 终态驻点门控（与电侧对称）：当原解已平稳收敛（max_correction <= 0.05）且物理健康时，
     # 严禁采纳仍处于剧烈飞奔态（max_correction > 0.75）的未收敛 GNC 半成品。
-    init_x_g = getattr(init_result, "x", None)
     init_settled = bool(getattr(init_result, "converged", False))
     init_max_dx = getattr(init_result, "max_correction", None)
     if init_settled and init_max_dx is not None and np.isfinite(float(init_max_dx)) and float(init_max_dx) <= 0.05:
-        init_healthy_g = True
-        if is_state_healthy_fn is not None and init_x_g is not None:
-            try:
-                init_healthy_g = bool(is_state_healthy_fn(np.asarray(init_x_g, dtype=np.float64)))
-            except Exception:
-                init_healthy_g = False
+        init_healthy_g = (init_viol_g == 0)
         if init_healthy_g and last_res_d is not None:
             raw_dom_dx = getattr(last_res_d, "max_correction", None)
             dom_settled_g = (
@@ -662,6 +709,9 @@ def run_general_hetero_dominance_gnc_screen(
                 or (raw_dom_dx is None)
                 or (np.isfinite(float(raw_dom_dx)) and float(raw_dom_dx) <= 0.75)
             )
+            if (not dom_settled_g) and best_settled_dom is not None:
+                x_dom, r_dom, z_dom, last_res_d, w_dom_used = best_settled_dom
+                dom_settled_g = True
             if not dom_settled_g:
                 return None
 
@@ -680,12 +730,32 @@ def run_general_hetero_dominance_gnc_screen(
     cap_rob = float(np.sum(np.minimum(u_rob_r * u_rob_r, 16.0)))
 
     tau = float(threshold)
+    u_rob_orig = np.sqrt(np.maximum(w_base, 0.0)) * np.abs(r_dom)
+    # 顶壁饱和高权直暴露：当原解已被极端高权坏表拉到边界壁上（init_viol_g > 0）时，
+    # 该坏表自身在原解就已因贴墙爆出巨型残差（u_wls_eq > max(12, 4*tau)），无需再要求相对原解翻倍即可直接认定显影。
+    hi_wall_saturated = (
+        real_m
+        & hi_w_mask
+        & (init_viol_g > 0)
+        & (u_rob_eq > max(12.0, 4.0 * tau))
+        & (u_wls_eq > max(12.0, 4.0 * tau))
+    )
+    # 高权缩尺补偿显影：当 w_base 被等权化压低 10~100 倍（sqrt 缩小 3~10 倍）后，
+    # 若该高权表在等权稳健解下相对原解大幅暴露（> 1.8x）且原始权重标度残差已达巨型（u_rob_orig > max(12, 4*tau)）
+    # 且等权残差亦显著（u_rob_eq > max(2.0, 0.7*tau)），避免被缩尺后的 gate=4.5 漏检（如 0.83 p.u. 坏电压 w=1000）。
+    hi_orig_scale_exposed = (
+        real_m
+        & hi_w_mask
+        & (u_rob_orig > max(12.0, 4.0 * tau))
+        & (u_rob_eq > max(2.0, 0.7 * tau))
+        & (u_rob_eq > 1.8 * np.maximum(u_wls_eq, 0.5))
+    )
     hi_exposed = (
         real_m
         & hi_w_mask
         & (u_rob_eq > max(4.5, 1.15 * tau))
         & (u_rob_eq > 1.5 * np.maximum(u_wls_eq, 0.5))
-    )
+    ) | hi_wall_saturated | hi_orig_scale_exposed
     global_falsified = bool(
         med_rob < 0.70 * max(med_wls, 1.0e-6)
         and cap_rob < 0.85 * max(cap_wls, 1.0e-9)
@@ -708,29 +778,43 @@ def run_general_hetero_dominance_gnc_screen(
                 and cap_an_r < 0.85 * cap_an_w
                 and rn_non_worse
             )
+    wall_hi_falsified = bool(
+        np.any(hi_wall_saturated)
+        and med_rob <= max(med_wls * 1.05, 0.5)
+        and cap_rob <= 1.02 * max(cap_wls, 1.0e-9)
+    )
     local_hi_falsified = bool(
         np.any(hi_exposed)
         and med_rob <= max(med_wls * 1.05, 0.5)
         and (
             cap_rob < 0.88 * max(cap_wls, 1.0e-9)
             or phys_non_hi_falsified
+            or wall_hi_falsified
         )
     )
     if not (global_falsified or local_hi_falsified):
         return None
 
-    # 筛选清晰现形的强离群测点：高权真凶与显著超限测点
+    # 筛选清晰现形的强离群测点：高权真凶、等权砍权高权回收与显著超限测点
     gate_eq = max(4.5, 1.15 * tau)
     sig_all_rob = max(0.5, float(robust_half_normal_scale(u_rob_r)))
+    hi_reclaimed = (
+        real_m
+        & hi_w_mask
+        & (group_ref_w > 0.0)
+        & (w_base >= 20.0 * group_ref_w)
+        & (w_dom_used <= 0.25 * np.maximum(w_eq, 1.0e-12))
+        & (u_rob_eq > max(3.5, tau))
+    )
     cand_m = real_m & (
         hi_exposed
+        | hi_reclaimed
         | ((u_rob_eq > max(gate_eq, 4.0 * sig_all_rob)) & (u_rob_eq > 0.8 * gate_eq))
     )
     cand_idx = np.flatnonzero(cand_m)
     if cand_idx.size == 0:
         return None
     # 综合排序分：按原始权重标度（对高权真凶给予 1.5x 优先级加成，确保先摘霸主而非先碰邻居）
-    u_rob_orig = np.sqrt(np.maximum(w_base, 0.0)) * np.abs(r_dom)
     scores: Dict[int, float] = {}
     for ri in cand_idx.tolist():
         sc = max(float(u_rob_eq[ri]), float(u_rob_orig[ri]))
