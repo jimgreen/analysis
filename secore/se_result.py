@@ -13,10 +13,23 @@ from model.meas_model import (
     EstimateResult,
     Measurement,
     MeasurementTable,
+    classify_convergence_mode,
     is_pseudo_measurement,
     measurement_table_status_code,
 )
 from model.meas_type import DEVICE_TYPE_NAMES, MEAS_TYPE_NAMES
+
+
+def _result_convergence_mode(result) -> str:
+    """从估计结果对象提取收敛质量分级；旧式/替身结果对象缺少分级信息时按 converged 标志回退。"""
+    mode = getattr(result, "convergence_mode", None)
+    if isinstance(mode, str):
+        return mode
+    return classify_convergence_mode(
+        bool(getattr(result, "converged", False)),
+        getattr(result, "final_step_rel", float("nan")),
+        getattr(result, "convergence_tol", float("nan")),
+    )
 
 
 def normalize_seresult_result_mode(result_mode: str) -> str:
@@ -368,6 +381,8 @@ class SEResult:
         normal_measurement_count: int = 0
         total_iterations: int = 0
         bdr_rounds: int = 0
+        # 收敛质量分级：strict（末步修正量<=tol）/ stationary（驻点判据接受）/ none（未收敛）
+        convergence_mode: str = ""
 
     @dataclass(slots=True)
     class MeasurementRow:
@@ -520,6 +535,7 @@ class SEResult:
         "pseudo_measurement_count",
         "bad_data_count",
         "normal_measurement_count",
+        "convergence_mode",
     )
     _MEASUREMENT_COLUMNS = (
         "idx",
@@ -621,6 +637,7 @@ class SEResult:
                 1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
                 int(getattr(result, "bdr_rounds", 0)),
             ),
+            convergence_mode=_result_convergence_mode(result),
         )
         return se_result
 
@@ -1204,6 +1221,7 @@ def _seresult_statistics_from_table(
             1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
             int(getattr(result, "bdr_rounds", 0)),
         ),
+        convergence_mode=_result_convergence_mode(result),
     )
 
 
@@ -1416,5 +1434,6 @@ def build_seresult_full_from_table(
             1 if (int(result.iterations) > 0 or bool(result.converged)) else 0,
             int(getattr(result, "bdr_rounds", 0)),
         ),
+        convergence_mode=_result_convergence_mode(result),
     )
     return se_result

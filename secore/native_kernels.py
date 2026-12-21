@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
@@ -21,6 +23,7 @@ _NATIVE_INIT_LOCK = threading.Lock()
 _NATIVE_STATS_LOCK = threading.Lock()
 _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
+_NATIVE_STALE_REASON: list = [""]  # 过期二进制被拒绝时的原因（单元素列表便于原地更新）
 
 
 def _record_native_fallback(kernel_name: str, exc: Optional[object] = None) -> None:
@@ -57,6 +60,35 @@ def get_native_kernels_preference() -> str:
     return "auto"
 
 
+def native_source_digest(path: Optional[Path] = None) -> Optional[str]:
+    """计算 ``_native.cpp`` 源码摘要（统一 LF 换行后 SHA-256 前 16 位，加前缀 ``h``），与 setup.py 注入规则一致。
+
+    源码文件不存在（如仅部署二进制）时返回 ``None``，此时跳过一致性校验。
+    """
+    p = Path(path) if path is not None else Path(__file__).resolve().with_name("_native.cpp")
+    try:
+        data = p.read_bytes().replace(b"\r\n", b"\n")
+    except OSError:
+        return None
+    return "h" + hashlib.sha256(data).hexdigest()[:16]
+
+
+def check_native_source_match(native_mod, expected: Optional[str] = None) -> Tuple[bool, str]:
+    """校验已编译原生模块与当前源码是否一致，防止源码更新后过期 ``.pyd/.so`` 与纯 Python 路径数值不一致。
+
+    返回 ``(是否可用, 原因)``：源码缺失时视为可用；模块缺少摘要（旧版构建）或摘要不符时判为过期。
+    """
+    exp = native_source_digest() if expected is None else expected
+    if exp is None:
+        return True, "source_unavailable"
+    got = getattr(native_mod, "SOURCE_SHA256", None)
+    if got is None:
+        return False, "stale native binary: missing SOURCE_SHA256 (rebuild with setup.py build_ext)"
+    if str(got) != exp:
+        return False, f"stale native binary: SOURCE_SHA256 {got} != source {exp} (rebuild with setup.py build_ext)"
+    return True, "match"
+
+
 def _init_native_module() -> bool:
     global _NATIVE_MOD, _NATIVE_READY, _NATIVE_INIT_DONE
     if _NATIVE_INIT_DONE:
@@ -69,6 +101,15 @@ def _init_native_module() -> bool:
             from scipy.linalg import cython_lapack as cl
 
             from . import _native as native_mod
+
+            src_ok, src_reason = check_native_source_match(native_mod)
+            if not src_ok:
+                # 过期二进制：拒绝启用并记录原因，自动回退纯 Python 实现（保证与源码数值一致）
+                _NATIVE_MOD = None
+                _NATIVE_READY = False
+                _NATIVE_STALE_REASON[0] = src_reason
+                _record_native_fallback("_init_native_module", src_reason)
+                return False
 
             cap_dgemm = cb.__pyx_capi__["dgemm"]
             cap_dsyrk = cb.__pyx_capi__["dsyrk"]
@@ -97,7 +138,8 @@ def is_native_kernels_available() -> bool:
         return False
     ready = _init_native_module()
     if pref == "on" and not ready:
-        raise RuntimeError("SE_NATIVE_KERNELS=on requested, but native module secore._native is unavailable")
+        detail = f" ({_NATIVE_STALE_REASON[0]})" if _NATIVE_STALE_REASON[0] else ""
+        raise RuntimeError("SE_NATIVE_KERNELS=on requested, but native module secore._native is unavailable" + detail)
     return ready
 
 

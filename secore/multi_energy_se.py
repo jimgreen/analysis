@@ -74,6 +74,8 @@ from model.meas_type import (
     MEAS_TYPE_NAMES,
 )
 from model.meas_model import (
+    CONVERGENCE_MODE_NONE,
+    CONVERGENCE_MODE_STRICT,
     BadDataItem,
     EstimateResult,
     MEAS_STATUS_INVALID,
@@ -86,6 +88,7 @@ from model.meas_model import (
     MeasurementTable,
     ObservabilityResult,
     enrich_observability_transparency,
+    worst_convergence_mode,
     TableBackedMeasurementList,
     measurement_from_table_row,
     populate_bad_data_device_names,
@@ -222,6 +225,18 @@ class MultiEnergySEResult:
     @property
     def removed_bad_data_count(self) -> int:
         return int(getattr(self, "_removed_bad_data_count", 0))
+
+    @property
+    def convergence_mode(self) -> str:
+        """全系统收敛质量分级：未收敛为 ``none``，否则取电气与各流体子结果分级的最差者。"""
+        if not bool(self.converged):
+            return CONVERGENCE_MODE_NONE
+        modes = []
+        if self.electric is not None:
+            modes.append(getattr(getattr(self.electric, "statistics", None), "convergence_mode", ""))
+        for sr in self.fluids.values():
+            modes.append(getattr(getattr(sr, "statistics", None), "convergence_mode", ""))
+        return worst_convergence_mode(modes)
 
 
 @dataclass(frozen=True)
@@ -3365,6 +3380,7 @@ class MultiEnergyEstimatorMixin:
             objective = np.inf
             residual_inf = np.inf
             max_correction = np.inf
+            conv_tag_me = [None]  # 收敛判据分类：False=严格判据（修正量/统计驻点证书）接受，True=驻点/停滞判据接受
             scaled_correction = np.inf
             iteration = 0
             H = None
@@ -5074,6 +5090,7 @@ class MultiEnergyEstimatorMixin:
                         continue
                     if _release_tbal_causal_if_inconsistent(iteration):
                         continue
+                    conv_tag_me[0] = False
                     converged = True
                     evaluated_at_final_x = not used_me_frozen_step
                     if verbose:
@@ -5102,6 +5119,7 @@ class MultiEnergyEstimatorMixin:
                     if core_rel_ok_me:
                         if _release_tbal_causal_if_inconsistent(iteration):
                             continue
+                        conv_tag_me[0] = False
                         converged = True
                         evaluated_at_final_x = not used_me_frozen_step
                         if verbose:
@@ -5124,6 +5142,7 @@ class MultiEnergyEstimatorMixin:
                         continue
                     if _release_tbal_causal_if_inconsistent(iteration):
                         continue
+                    conv_tag_me[0] = False
                     converged = True
                     evaluated_at_final_x = not used_me_frozen_step
                     if verbose:
@@ -5816,6 +5835,7 @@ class MultiEnergyEstimatorMixin:
                                 and proj_scaled_corr <= 5.0
                             )
                         ):
+                            conv_tag_me[0] = True
                             converged = True
                             last_acc_dx = locals().get("last_accepted_max_correction", None)
                             if last_acc_dx is not None and np.isfinite(last_acc_dx):
@@ -5866,6 +5886,7 @@ class MultiEnergyEstimatorMixin:
                     if scaled_correction <= max(5e-3, 500.0 * tol_guard) or (
                         kkt_inf <= max(2e-3, 2000.0 * tol_guard) and scaled_correction <= 5.0
                     ):
+                        conv_tag_me[0] = True
                         converged = True
                     evaluated_at_final_x = True
                     break
@@ -6584,6 +6605,7 @@ class MultiEnergyEstimatorMixin:
                         last_acc_dx_s = locals().get("last_accepted_max_correction", None)
                         if last_acc_dx_s is not None and np.isfinite(last_acc_dx_s):
                             max_correction = float(last_acc_dx_s)
+                    conv_tag_me[0] = True
                     converged = True
                     if verbose:
                         _print_iteration(iteration, objective, residual_inf, max_correction, step_scale, True)
@@ -6751,6 +6773,7 @@ class MultiEnergyEstimatorMixin:
                 and (last_used_damping == 0.0)
                 and scaled_correction < self.tol
             ):
+                conv_tag_me[0] = False
                 converged = True
 
             # 多能子系统（流体流量平衡 + 电侧纯联络零注入）逐行刚度均衡增广拉格朗日守恒流形投影
@@ -6951,6 +6974,7 @@ class MultiEnergyEstimatorMixin:
                                 and max_correction <= max(100.0 * tol_guard, 1.0e-2)
                                 and final_me_zi <= 1.0e-4
                             ):
+                                conv_tag_me[0] = True
                                 converged = True
 
             # 跨能域平启动未收敛兜底：分域解耦热重锚（Block-Decoupled Domain Warm Re-Anchor）
@@ -7252,6 +7276,10 @@ class MultiEnergyEstimatorMixin:
                 measurements=[],
                 observability=observability,
                 measurement_table=me_res_table,
+                # 收敛质量分级：联合迭代末次计算的尺度归一 GN 修正量（与主/尾部严格判据同口径）
+                final_step_rel=float(locals().get("scaled_correction", np.inf)),
+                convergence_tol=float(self.tol),
+                stall_accepted=conv_tag_me[0],
             )
             result._is_multi_energy = True
             result._solver_converged = bool(converged)
@@ -8574,6 +8602,7 @@ class MultiEnergyEstimatorMixin:
                     if pipe_law_kkt_ok_m and kkt_me_sc <= max(5.0e-4, 500.0 * float(self.tol)) and (obs_me_kkt is None or bool(obs_me_kkt.observable)):
                         res.converged = True
                         res.max_correction = min(float(res.max_correction), kkt_me_sc)
+                        res.stall_accepted = True  # 终端 KKT 驻点认证接受（非修正量严格判据）
                         self.multi_energy_estimate_result = res
             for fk_p, old_it_p in saved_fluid_iters.items():
                 fest_p = self.fluid_estimators.get(fk_p)
@@ -8829,6 +8858,9 @@ class MultiEnergyEstimatorMixin:
             measurement_table=local_table,
             total_iterations=int(getattr(global_result, "total_iterations", global_result.iterations)),
             bdr_rounds=int(getattr(global_result, "bdr_rounds", 1)),
+            final_step_rel=float(getattr(global_result, "final_step_rel", float("nan"))),
+            convergence_tol=float(getattr(global_result, "convergence_tol", float("nan"))),
+            stall_accepted=getattr(global_result, "stall_accepted", None),
         )
         g_scales = getattr(global_result, "_state_base_scales", None)
         if g_scales is not None and np.asarray(g_scales).size >= state_slice.stop:
@@ -9216,38 +9248,46 @@ class MultiEnergyEstimatorMixin:
                     self._last_estimate_aat_runtime = None
                     self._me_local_block_csr_cache = None
                     self._multi_energy_observability_cache = None
+
+                def _wrap_native_fluid_result(fe_res_w):
+                    """把原生单域结果包装为多能口径结果（重编 idx 测量表、0.5*sum(w*r^2) 目标与保护掩码契约）。"""
+                    wrapped = EstimateResult(
+                        converged=fe_res_w.converged,
+                        iterations=fe_res_w.iterations,
+                        objective=0.5 * float(fe_res_w.objective),
+                        max_correction=fe_res_w.max_correction,
+                        residual_inf=fe_res_w.residual_inf,
+                        x=fe_res_w.x,
+                        z_est=fe_res_w.z_est,
+                        residual=fe_res_w.residual,
+                        H=fe_res_w.H,
+                        gain=fe_res_w.gain,
+                        measurements=TableBackedMeasurementList(
+                            self._multi_energy_measurement_table,
+                            normalized=False,
+                        ),
+                        observability=fe_res_w.observability,
+                        measurement_table=self._multi_energy_measurement_table,
+                        final_step_rel=float(getattr(fe_res_w, "final_step_rel", float("nan"))),
+                        convergence_tol=float(getattr(fe_res_w, "convergence_tol", float("nan"))),
+                        stall_accepted=getattr(fe_res_w, "stall_accepted", None),
+                    )
+                    wrapped._is_multi_energy = True
+                    wrapped.multi_energy_rows = np.arange(int(fe_res_w.residual.size), dtype=np.int64)
+                    fe_scales_w = getattr(fe_res_w, "_state_base_scales", None)
+                    if fe_scales_w is not None:
+                        wrapped._state_base_scales = np.asarray(fe_scales_w, dtype=np.float64).copy()
+                    self._last_estimate_cholmod_factor = None
+                    self._last_estimate_linear_factor = None
+                    self._last_factor_snapshot = None
+                    self._last_estimate_aat_runtime = None
+                    self._me_local_block_csr_cache = None
+                    self._multi_energy_observability_cache = None
+                    return wrapped
+
                 if _fe_res is not None and bool(getattr(_fe_res, "converged", False)):
                     if int(_fe_res.residual.size) == int(self._multi_energy_measurement_table.idx.size):
-                        # 对齐多能重编 idx 的测量表、0.5*sum(w*r^2) 目标口径与保护掩码契约
-                        _me_wrapped = EstimateResult(
-                            converged=_fe_res.converged,
-                            iterations=_fe_res.iterations,
-                            objective=0.5 * float(_fe_res.objective),
-                            max_correction=_fe_res.max_correction,
-                            residual_inf=_fe_res.residual_inf,
-                            x=_fe_res.x,
-                            z_est=_fe_res.z_est,
-                            residual=_fe_res.residual,
-                            H=_fe_res.H,
-                            gain=_fe_res.gain,
-                            measurements=TableBackedMeasurementList(
-                                self._multi_energy_measurement_table,
-                                normalized=False,
-                            ),
-                            observability=_fe_res.observability,
-                            measurement_table=self._multi_energy_measurement_table,
-                        )
-                        _me_wrapped._is_multi_energy = True
-                        _me_wrapped.multi_energy_rows = np.arange(int(_fe_res.residual.size), dtype=np.int64)
-                        _fe_scales_w = getattr(_fe_res, "_state_base_scales", None)
-                        if _fe_scales_w is not None:
-                            _me_wrapped._state_base_scales = np.asarray(_fe_scales_w, dtype=np.float64).copy()
-                        self._last_estimate_cholmod_factor = None
-                        self._last_estimate_linear_factor = None
-                        self._last_factor_snapshot = None
-                        self._last_estimate_aat_runtime = None
-                        self._me_local_block_csr_cache = None
-                        self._multi_energy_observability_cache = None
+                        _me_wrapped = _wrap_native_fluid_result(_fe_res)
                         self.multi_energy_estimate_result = _me_wrapped
                         result = _me_wrapped
             if result is None:
@@ -9256,6 +9296,27 @@ class MultiEnergyEstimatorMixin:
                     final_diagnostics=final_diagnostics or not skip_bad_data,
                     observability=observability,
                 )
+                # 兜底择优：原生单域未收敛而回退联合求解时，若联合结果并非严格收敛（驻点/停滞接受或未收敛）
+                # 且其目标函数（同一权重口径）劣于原生结果，则保留原生更优解并如实标注未收敛，杜绝"更差解被判收敛"。
+                _fe_nat = locals().get("_fe_res")
+                if (
+                    _fe_nat is not None
+                    and (not bool(getattr(_fe_nat, "converged", False)))
+                    and result is not None
+                    and getattr(result, "convergence_mode", "") != CONVERGENCE_MODE_STRICT
+                    and getattr(_fe_nat, "residual", None) is not None
+                    and getattr(result, "residual", None) is not None
+                    and int(_fe_nat.residual.size) == int(self._multi_energy_measurement_table.idx.size)
+                    and int(np.asarray(result.residual).size) == int(_fe_nat.residual.size)
+                ):
+                    _w_cmp = np.asarray(self._multi_energy_measurement_table.weight, dtype=np.float64)
+                    _j_nat = 0.5 * float(np.sum(_w_cmp * np.asarray(_fe_nat.residual, dtype=np.float64) ** 2))
+                    _j_me = 0.5 * float(np.sum(_w_cmp * np.asarray(result.residual, dtype=np.float64) ** 2))
+                    if np.isfinite(_j_nat) and ((not np.isfinite(_j_me)) or _j_nat < _j_me * (1.0 - 1.0e-9)):
+                        _nat_wrapped = _wrap_native_fluid_result(_fe_nat)
+                        _nat_wrapped._fallback_rejected_objective = float(_j_me)
+                        self.multi_energy_estimate_result = _nat_wrapped
+                        result = _nat_wrapped
         return self._commit_multi_energy_results(
             result,
             result_mode=result_mode,

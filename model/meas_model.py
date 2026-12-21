@@ -1212,6 +1212,42 @@ def enrich_observability_transparency(
     return obs
 
 
+CONVERGENCE_MODE_STRICT = "strict"
+CONVERGENCE_MODE_STATIONARY = "stationary"
+CONVERGENCE_MODE_NONE = "none"
+_CONVERGENCE_MODE_RANK = {CONVERGENCE_MODE_STRICT: 0, CONVERGENCE_MODE_STATIONARY: 1, CONVERGENCE_MODE_NONE: 2}
+
+
+def classify_convergence_mode(converged: bool, final_step_rel: float, tol: float) -> str:
+    """收敛质量分级：
+
+    - ``strict``：已收敛，且最后一次计算的（按状态尺度归一的）Gauss-Newton 修正量 ``<= tol``；
+    - ``stationary``：已收敛，但末步修正量仍大于 ``tol``（由 KKT/统计驻点证书、目标函数停滞、
+      非光滑边界或阻尼停滞等驻点判据接受）；
+    - ``none``：未收敛；
+    - ``""``：估计器未提供末步修正量信息，无法分级。
+    """
+    if not bool(converged):
+        return CONVERGENCE_MODE_NONE
+    try:
+        step = float(final_step_rel)
+        tol_f = float(tol)
+    except (TypeError, ValueError):
+        return ""
+    if not (np.isfinite(tol_f) and tol_f > 0.0) or np.isnan(step):
+        return ""
+    return CONVERGENCE_MODE_STRICT if step <= tol_f * (1.0 + 1e-9) else CONVERGENCE_MODE_STATIONARY
+
+
+def worst_convergence_mode(modes) -> str:
+    """多个子估计器收敛分级的最差者（none > stationary > strict），忽略未分级的空值。"""
+    worst = ""
+    for m in modes:
+        if m in _CONVERGENCE_MODE_RANK and (not worst or _CONVERGENCE_MODE_RANK[m] > _CONVERGENCE_MODE_RANK[worst]):
+            worst = m
+    return worst
+
+
 @dataclass
 class EstimateResult:
     converged: bool
@@ -1234,6 +1270,25 @@ class EstimateResult:
     projection_eq_error: Optional[float] = None
     projection_eq_tolerance: Optional[float] = None
     projection_free_relative_drop: float = 0.0
+    # 末次计算的（按状态尺度归一）Gauss-Newton 修正量及收敛容差，用于收敛质量分级（不受驻点判据改写 max_correction 影响）
+    final_step_rel: float = float("nan")
+    convergence_tol: float = float("nan")
+    # 收敛判据分类：False=严格判据（修正量 / 统计驻点证书）接受；True=KKT/切向驻点、目标停滞、非光滑或阻尼停滞判据接受；None=未标注
+    stall_accepted: Optional[bool] = None
+
+    @property
+    def convergence_mode(self) -> str:
+        """收敛质量分级（``strict`` / ``stationary`` / ``none``），始终与当前 ``converged`` 标志一致。
+
+        优先依据接受判据标签 ``stall_accepted``；未标注时按末步修正量与容差判定。
+        """
+        if not bool(self.converged):
+            return CONVERGENCE_MODE_NONE
+        if self.stall_accepted is True:
+            return CONVERGENCE_MODE_STATIONARY
+        if self.stall_accepted is False:
+            return CONVERGENCE_MODE_STRICT
+        return classify_convergence_mode(self.converged, self.final_step_rel, self.convergence_tol)
 
     def __post_init__(self) -> None:
         if int(self.total_iterations) <= 0:

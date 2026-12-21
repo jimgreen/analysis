@@ -11020,6 +11020,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         weighted_residual = None if (weights_are_uniform or (active_measurement_run and not weight_masked)) else np.empty_like(weight)
         converged = False
         max_correction = np.inf
+        gn_step_raw = np.inf  # 末次计算的 GN 修正量（收敛质量分级用，不受驻点判据改写影响）
+        conv_tag_e = [None]  # 收敛判据分类：False=严格判据（修正量/统计驻点证书）接受，True=驻点/停滞判据接受
         va_max_correction = np.inf
         objective = np.inf
         iteration = 0
@@ -11982,6 +11984,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     corr_wb = float(np.max(np.abs(dx_wb))) if dx_wb.size else 0.0
                     dx = dx_wb
                     max_correction = corr_wb
+                    gn_step_raw = max_correction
                     _va_end_wb = min(int(self.base_switch_re), int(dx.size))
                     va_max_correction = float(np.max(np.abs(dx[:_va_end_wb]))) if _va_end_wb > 0 else max_correction
                     H = _woodbury_prev_H
@@ -12020,6 +12023,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if shrink_ok:
                         dx = dx_wb
                         max_correction = corr_wb
+                        gn_step_raw = max_correction
                         _va_end_wb2 = min(int(self.base_switch_re), int(dx.size))
                         va_max_correction = float(np.max(np.abs(dx[:_va_end_wb2]))) if _va_end_wb2 > 0 else max_correction
                         wb_steps += 1
@@ -12075,6 +12079,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        gn_step_raw = max_correction
                         _va_end_fr1 = min(int(self.base_switch_re), int(dx.size))
                         va_max_correction = float(np.max(np.abs(dx[:_va_end_fr1]))) if _va_end_fr1 > 0 else max_correction
                         used_frozen_step = True
@@ -12108,6 +12113,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        gn_step_raw = max_correction
                         _va_end_fr2 = min(int(self.base_switch_re), int(dx.size))
                         va_max_correction = float(np.max(np.abs(dx[:_va_end_fr2]))) if _va_end_fr2 > 0 else max_correction
                         used_frozen_step = True
@@ -12426,6 +12432,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     final_quantities_current = False
                     break
                 max_correction = float(np.max(np.abs(dx))) if dx.size else 0.0
+                gn_step_raw = max_correction
                 va_end_corr = min(int(self.base_switch_re), int(dx.size))
                 va_max_correction = float(np.max(np.abs(dx[:va_end_corr]))) if va_end_corr > 0 else max_correction
                 last_factor_x_disp = max_correction
@@ -12461,6 +12468,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     cur_rhs_inf = float(np.max(np.abs(rhs_kkt) / np.maximum(diag_g, 1.0)))
                 damped_kkt_ok = cur_rhs_inf <= max(1e-4, 100.0 * self.tol)
             if max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok):
+                conv_tag_e[0] = False
                 converged = True
                 # 只有刚在 x 处组装且尚未应用修正量的迭代，才能直接交付该线性化。
                 stopped_at_linearization = not used_frozen_step and factor_is_current_weights
@@ -12949,6 +12957,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             and core_dx_pe <= 5.0e-3
                             and not _state_out_of_bounds(x)
                         ):
+                            conv_tag_e[0] = True
                             converged = True
                             max_correction = min(max_correction, max(kkt_pe, core_dx_pe))
                             break
@@ -12994,6 +13003,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         va_g_st = float(np.max(scaled_vec_st[:va_end_st])) if va_end_st > 0 else 0.0
                         sw_g_st = float(np.max(scaled_vec_st[va_end_st:])) if va_end_st < int(scaled_vec_st.size) else 0.0
                         if va_g_st <= max(1e-4, 100.0 * self.tol) and sw_g_st <= max(5e-3, 5000.0 * self.tol):
+                            conv_tag_e[0] = True
                             converged = True
                             max_correction = min(max_correction, max(va_g_st, sw_g_st))
                         elif (
@@ -13014,6 +13024,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 if _zi_r_st.size > 0 and float(np.max(np.abs(residual[_zi_r_st]))) > 1.0e-2:
                                     zi_ok_st = False
                             if zi_ok_st:
+                                conv_tag_e[0] = True
                                 converged = True
                 final_quantities_current = factor_is_current_weights
                 break
@@ -13556,6 +13567,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 weak_valley_converged = True
 
             if (max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok)) or practically_converged or weak_valley_converged:
+                conv_tag_e[0] = not (max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok))
                 converged = True
                 if (
                     factor_is_current_weights
@@ -13777,6 +13789,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         and core_dx_p <= 5.0e-3
                         and not _state_out_of_bounds(x)
                     ):
+                        conv_tag_e[0] = True
                         converged = True
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
                         break
@@ -13876,6 +13889,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if nf_kkt_ok:
                         noise_floor_streak += 1
                         if noise_floor_streak >= 5:
+                            conv_tag_e[0] = True
                             converged = True
                             final_quantities_current = bool(
                                 factor_is_current_weights
@@ -13957,6 +13971,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                     obj_cur=float(objective),
                                                 )
                                                 if tan_ok_lc:
+                                                    conv_tag_e[0] = True
                                                     converged = True
                                                     max_correction = min(max_correction, max(va_g_lc, all_g_lc, tan_dx_lc))
                                                     break
@@ -14046,6 +14061,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                         aa_accel.reset()
                                                         tr_ctrl.reset()
                                                         if conv_t_l:
+                                                            conv_tag_e[0] = True
                                                             converged = True
                                                             max_correction = min(max_correction, max(va_g_lc, dx_t_l))
                                                             break
@@ -14292,6 +14308,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     normal_solver._last_superlu_factor = None
                     ok_st, va_k_st, _all_k_st = _check_eg_stationary(x, residual, cdx_e)
                     if ok_st:
+                        conv_tag_e[0] = True
                         converged = True
                         max_correction = min(max_correction, max(va_k_st, cdx_e))
                         return True, True
@@ -14431,6 +14448,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 aat_solver.invalidate_cached_factor()
                             normal_solver._last_superlu_factor = None
                             if conv_t_e:
+                                conv_tag_e[0] = True
                                 converged = True
                                 max_correction = min(max_correction, dx_t_e)
                 if (not converged) and (not eg_tail_done) and (not _state_out_of_bounds(x)):
@@ -14637,6 +14655,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             obj_cur=float(objective),
                         )
                         if tan_ok_fin:
+                            conv_tag_e[0] = True
                             converged = True
                             max_correction = min(max_correction, max(va_g_chk, all_g_chk, tan_dx_fin))
 
@@ -15214,6 +15233,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
             aat_plan=aat_plan,
             normal_solver=normal_solver,
         )
+        if est_res_out is not None:
+            # 收敛质量分级：记录末次计算的 GN 修正量与容差（不受驻点判据改写 max_correction 影响）
+            est_res_out.final_step_rel = float(gn_step_raw)
+            est_res_out.convergence_tol = float(self.tol)
+            est_res_out.stall_accepted = conv_tag_e[0]
         if (
             not bool(getattr(self, "_in_ac_ghost_escape", False))
             and converged

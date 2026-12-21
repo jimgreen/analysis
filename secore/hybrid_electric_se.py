@@ -7063,6 +7063,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         converged = False
         objective = np.inf
         max_correction = np.inf
+        gn_step_raw = np.inf  # 末次计算的 GN 修正量（收敛质量分级用，不受驻点判据改写影响）
+        conv_tag_e = [None]  # 收敛判据分类：False=严格判据（修正量/统计驻点证书）接受，True=驻点/停滞判据接受
         residual_inf = np.inf
         H = None
         gain = None
@@ -7821,6 +7823,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     corr_wb = float(np.max(np.abs(dx_wb))) if dx_wb.size else 0.0
                     dx = dx_wb
                     max_correction = corr_wb
+                    gn_step_raw = max_correction
                     H = _woodbury_prev_H
                     wb_solver = wb_solver_cand
                     wb_steps = 1
@@ -7857,6 +7860,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if shrink_ok:
                         dx = dx_wb
                         max_correction = corr_wb
+                        gn_step_raw = max_correction
                         wb_steps += 1
                         if is_local_probe:
                             wb_local_shrunk = True
@@ -7911,6 +7915,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        gn_step_raw = max_correction
                         used_frozen_step = True
                         solved_via_aat = True
                         frozen_steps += 1
@@ -7942,6 +7947,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        gn_step_raw = max_correction
                         used_frozen_step = True
                         solved_via_aat = False
                         frozen_steps += 1
@@ -8253,6 +8259,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     final_quantities_current = False
                     break
                 max_correction = float(np.max(np.abs(dx))) if dx.size else 0.0
+                gn_step_raw = max_correction
                 last_factor_x_disp = max_correction
 
             last_solved_via_aat = solved_via_aat
@@ -8287,6 +8294,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     cur_rhs_inf = float(np.max(np.abs(rhs_kkt) / np.maximum(diag_g, 1.0)))
                 damped_kkt_ok = cur_rhs_inf <= max(1e-4, 100.0 * self.tol)
             if max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok):
+                conv_tag_e[0] = False
                 converged = True
                 # 只有刚在 x 处组装且尚未应用修正量的迭代，才能直接交付该线性化。
                 stopped_at_linearization = not used_frozen_step and factor_is_current_weights
@@ -8676,6 +8684,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if a_cols.size:
                             va_g_st = max(va_g_st, float(np.max(scaled_vec_st[a_cols])))
                         if va_g_st <= max(5e-4, 500.0 * self.tol):
+                            conv_tag_e[0] = True
                             converged = True
                 final_quantities_current = factor_is_current_weights
                 if verbose:
@@ -9196,6 +9205,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if verbose:
                 _print_iteration(iteration, objective, residual_inf, max_correction, accepted_step, False)
             if (max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok)) or practically_converged:
+                conv_tag_e[0] = not (max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok))
                 converged = True
                 if (
                     factor_is_current_weights
@@ -9368,6 +9378,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         and core_dx_p <= 5.0e-3
                         and not _hybrid_state_out_of_bounds(x)
                     ):
+                        conv_tag_e[0] = True
                         converged = True
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
                         break
@@ -9465,6 +9476,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if va_nf_ok:
                         noise_floor_streak += 1
                         if noise_floor_streak >= 5:
+                            conv_tag_e[0] = True
                             converged = True
                             final_quantities_current = bool(
                                 factor_is_current_weights
@@ -9541,6 +9553,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                                 obj_cur=float(objective),
                                             )
                                             if tan_ok_hlc:
+                                                conv_tag_e[0] = True
                                                 converged = True
                                                 max_correction = min(max_correction, max(va_g_hlc, core_g_hlc, tan_dx_hlc))
                                                 break
@@ -9699,6 +9712,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             obj_cur=float(objective),
                         )
                         if tan_ok_hfin:
+                            conv_tag_e[0] = True
                             converged = True
                             max_correction = min(max_correction, max(va_g_chk, all_g_chk, tan_dx_hfin))
         if (
@@ -9854,6 +9868,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 normal_solver._last_superlu_factor = None
                 ok_st, va_k_st = _check_hyb_eg_stationary(x, residual, cdx_e)
                 if ok_st:
+                    conv_tag_e[0] = True
                     converged = True
                     max_correction = min(max_correction, max(va_k_st, cdx_e))
                     break
@@ -9899,8 +9914,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
                                 normal_solver._last_superlu_factor = None
                             if eg_res_h.converged:
+                                conv_tag_e[0] = getattr(eg_res_h, "stall_accepted", None)
                                 converged = True
                                 max_correction = float(eg_res_h.max_correction)
+                                gn_step_raw = float(getattr(eg_res_h, "final_step_rel", gn_step_raw))
                                 break
                     finally:
                         self._in_hyb_endgame_polish = False
@@ -9955,6 +9972,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             aat_solver.invalidate_cached_factor()
                         normal_solver._last_superlu_factor = None
                         if conv_t_h:
+                            conv_tag_e[0] = True
                             converged = True
                             max_correction = min(max_correction, dx_t_h)
         # 交直流混联平启动伪局部极小值检测与 2 步 Huber-IRLS 交流凸直流相角 + 清洗实测电压热启逃逸：
@@ -10474,6 +10492,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             cholmod_cache_key_by_h=True,
             require_current_weights_for_snap=True,
         )
+        if est_res_out is not None:
+            # 收敛质量分级：记录末次计算的 GN 修正量与容差（不受驻点判据改写 max_correction 影响）
+            est_res_out.final_step_rel = float(gn_step_raw)
+            est_res_out.convergence_tol = float(self.tol)
+            est_res_out.stall_accepted = conv_tag_e[0]
         if (
             not bool(getattr(self, "_in_hyb_ghost_escape", False))
             and converged

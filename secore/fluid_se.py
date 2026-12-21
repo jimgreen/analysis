@@ -10050,6 +10050,9 @@ class FluidStateEstimator:
             self._cur_solve_iter = 99
             frozen_steps_f = 0
             frozen_fail_count_f = 0
+            # 末次计算的尺度归一 GN 修正量（收敛质量分级用，不随驻点判据改写 max_correction 而变化）
+            gn_step_rel_f = np.inf
+            conv_tag_f = [None]  # 收敛判据分类：False=严格判据（修正量/统计驻点证书）接受，True=驻点/停滞判据接受
             last_factor_x_disp_f = 0.0
             prev_step_clean_undamped_f = False
             prev_factor_clean_unscaled_f = False
@@ -10217,6 +10220,7 @@ class FluidStateEstimator:
                     rel_correction = (
                         float(np.max(np.abs(dx) / fixed_scale)) if dx.size else 0.0
                     )
+                    gn_step_rel_f = rel_correction
                     if self.verbose:
                         print(
                             f"Iter {iteration}: objective={objective:.6e}, "
@@ -10358,6 +10362,7 @@ class FluidStateEstimator:
                             _activate_tight_zi()
                             continue
                         stepped_end = _try_apply_final_dx()
+                        conv_tag_f[0] = False
                         converged = True
                         evaluated_at_final_x = (not stepped_end) and (not used_frozen_step_f)
                         break
@@ -10383,6 +10388,7 @@ class FluidStateEstimator:
                             core_rel_ok_f = bool(rel_correction <= max(5.0e-2, 5000.0 * tol_guard_f))
                         if core_rel_ok_f:
                             stepped_end = _try_apply_final_dx()
+                            conv_tag_f[0] = False
                             converged = True
                             evaluated_at_final_x = (not stepped_end) and (not used_frozen_step_f)
                             break
@@ -10409,6 +10415,7 @@ class FluidStateEstimator:
                             _activate_tight_zi()
                             continue
                         stepped_end = _try_apply_final_dx()
+                        conv_tag_f[0] = False
                         converged = True
                         evaluated_at_final_x = (not stepped_end) and (not used_frozen_step_f)
                         break
@@ -10696,6 +10703,7 @@ class FluidStateEstimator:
                                 # 连续停滞后尝试无阻尼脱困且投影步/KKT 已达驻点邻域，确认到达非光滑边界极小点
                                 if np.isfinite(pre_escape_max_correction):
                                     max_correction = min(max_correction, pre_escape_max_correction)
+                                conv_tag_f[0] = True
                                 converged = True
                                 evaluated_at_final_x = True
                                 break
@@ -10733,6 +10741,7 @@ class FluidStateEstimator:
                             _activate_tight_zi()
                             continue
                         if kkt_inf <= max(1e-3, 1000.0 * tol_guard_f) and rel_correction < 1e-3:
+                            conv_tag_f[0] = True
                             converged = True
                         evaluated_at_final_x = True
                         break
@@ -10987,6 +10996,7 @@ class FluidStateEstimator:
                         early_stationary = True
                         if not (zi_softened and iteration < eff_fluid_max_iter):
                             max_correction = min(float(max_correction), actual_abs_dx)
+                            conv_tag_f[0] = True
                             converged = True
                             break
                         _activate_tight_zi()
@@ -11245,6 +11255,7 @@ class FluidStateEstimator:
                             evaluated_at_final_x = False
                             break
                         max_correction = min(float(max_correction), actual_abs_dx)
+                        conv_tag_f[0] = True
                         converged = True
                         break
 
@@ -11379,7 +11390,9 @@ class FluidStateEstimator:
                 and tail_damp_ok
                 and (rel_corr_alm_f < self.tol or max_correction < self.tol)
             ):
+                conv_tag_f[0] = False
                 converged = True
+                gn_step_rel_f = min(float(gn_step_rel_f), float(rel_corr_alm_f))
             fluid_alm_ready = (
                 (not bdr_was_inexact)
                 and (not f_curv_was_exited)
@@ -11611,6 +11624,9 @@ class FluidStateEstimator:
                 measurements=self.active_measurements,
                 observability=obs,
                 measurement_table=active_table,
+                final_step_rel=float(gn_step_rel_f),
+                convergence_tol=float(self.tol),
+                stall_accepted=conv_tag_f[0],
             )
             result._final_lm_damping = float(lm_damping)
             result._state_base_scales = state_scales

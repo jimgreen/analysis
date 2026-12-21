@@ -7,10 +7,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
+from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+
+
+def _native_source_digest(path: Path) -> str:
+    """计算原生源码摘要（统一换行为 LF 后的 SHA-256 前 16 位），编译期注入扩展供运行期比对，防止过期二进制被误用。"""
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+_NATIVE_SRC = Path(__file__).resolve().parent / "secore" / "_native.cpp"
+_NATIVE_DIGEST = _native_source_digest(_NATIVE_SRC) if _NATIVE_SRC.exists() else "unknown"
 
 
 class _OptionalBuildExt(build_ext):
@@ -41,6 +53,8 @@ ext_modules = [
         sources=["secore/_native.cpp"],
         language="c++",
         optional=True,
+        # 以裸标识符传入、源码内字符串化，规避 MSVC / GCC 对带引号宏值的转义差异
+        define_macros=[("SE_NATIVE_SRC_SHA256", "h" + _NATIVE_DIGEST)],
     )
 ]
 

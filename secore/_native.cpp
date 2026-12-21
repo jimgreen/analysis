@@ -3346,5 +3346,18 @@ static struct PyModuleDef NativeModule = {
 }  // namespace
 
 PyMODINIT_FUNC PyInit__native(void) {
-    return PyModule_Create(&NativeModule);
+    PyObject* mod = PyModule_Create(&NativeModule);
+    if (mod == nullptr) {
+        return nullptr;
+    }
+    // 导出编译期源码摘要（setup.py 注入，形如 h<16位十六进制>），供 Python 侧比对以拒绝过期二进制
+#if defined(SE_NATIVE_SRC_SHA256)
+#define SE_NATIVE_STR_IMPL(x) #x
+#define SE_NATIVE_STR(x) SE_NATIVE_STR_IMPL(x)
+    if (PyModule_AddStringConstant(mod, "SOURCE_SHA256", SE_NATIVE_STR(SE_NATIVE_SRC_SHA256)) < 0) {
+        Py_DECREF(mod);
+        return nullptr;
+    }
+#endif
+    return mod;
 }

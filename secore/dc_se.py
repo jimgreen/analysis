@@ -6252,6 +6252,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
         weighted_residual = None if (weights_are_uniform or (active_measurement_run and not weight_masked)) else np.empty_like(weight)
         converged = False
         max_correction = np.inf
+        gn_step_raw = np.inf  # 末次计算的 GN 修正量（收敛质量分级用，不受驻点判据改写影响）
+        conv_tag_e = [None]  # 收敛判据分类：False=严格判据（修正量/统计驻点证书）接受，True=驻点/停滞判据接受
         objective = np.inf
         iteration = 0
         H = None
@@ -6556,6 +6558,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     corr_wb = float(np.max(np.abs(dx_wb))) if dx_wb.size else 0.0
                     dx = dx_wb
                     max_correction = corr_wb
+                    gn_step_raw = max_correction
                     H = _woodbury_prev_H
                     wb_solver = wb_solver_cand
                     wb_steps = 1
@@ -6593,6 +6596,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if shrink_ok:
                         dx = dx_wb
                         max_correction = corr_wb
+                        gn_step_raw = max_correction
                         wb_steps += 1
                         if is_local_probe:
                             wb_local_shrunk = True
@@ -6650,6 +6654,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        gn_step_raw = max_correction
                         used_frozen_step = True
                         frozen_steps += 1
                         last_factor_x_disp += corr_try
@@ -6681,6 +6686,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     if corr_try < self.tol or corr_try <= shrink_gate * prev_max_correction:
                         dx = dx_try
                         max_correction = corr_try
+                        gn_step_raw = max_correction
                         used_frozen_step = True
                         frozen_steps += 1
                         last_factor_x_disp += corr_try
@@ -7048,6 +7054,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         dx = refined
                         factor_is_current_weights = False
                 max_correction = float(np.max(np.abs(dx))) if dx.size else 0.0
+                gn_step_raw = max_correction
                 last_factor_x_disp = max_correction
 
             damped_kkt_ok = False
@@ -7076,6 +7083,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     cur_rhs_inf = float(np.max(np.abs(rhs_kkt) / np.maximum(diag_g, 1.0)))
                 damped_kkt_ok = cur_rhs_inf <= max(1e-4, 100.0 * self.tol)
             if max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok):
+                conv_tag_e[0] = False
                 converged = True
                 # 只有刚在 x 处组装且尚未应用修正量的迭代，才能直接交付该线性化。
                 stopped_at_linearization = not used_frozen_step and factor_is_current_weights
@@ -7309,6 +7317,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 x, rhs, normal_operand, gain, step_damping, step_tol_mul=500.0, obj_val=objective
                             )
                             if tan_ok_st:
+                                conv_tag_e[0] = True
                                 converged = True
                 final_quantities_current = factor_is_current_weights
                 break
@@ -7629,6 +7638,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 )
 
             if (max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok)) or practically_converged:
+                conv_tag_e[0] = not (max_correction < self.tol and (used_frozen_step or step_damping == 0.0 or damped_kkt_ok))
                 converged = True
                 if (
                     factor_is_current_weights
@@ -7782,6 +7792,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 obj_val=objective,
                             )
                             if tan_ok_fin:
+                                conv_tag_e[0] = True
                                 converged = True
                         finally:
                             if box_pin_cache.get("solver") is not None:
@@ -8037,6 +8048,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
             aat_plan=aat_plan,
             normal_solver=normal_solver,
         )
+        if est_res_out is not None:
+            # 收敛质量分级：记录末次计算的 GN 修正量与容差（不受驻点判据改写 max_correction 影响）
+            est_res_out.final_step_rel = float(gn_step_raw)
+            est_res_out.convergence_tol = float(self.tol)
+            est_res_out.stall_accepted = conv_tag_e[0]
         if (
             est_res_out.converged
             and not bool(_allow_bdr_coarse_stop)
