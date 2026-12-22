@@ -116,13 +116,19 @@ from secore.se_wls_solver import (
 )
 try:
     from secore.native_kernels import (
+        eval_fluid_classic_passive_flow_native as NATIVE_EVAL_FLUID_CLASSIC_PASSIVE,
         eval_fluid_pipe_law_native as NATIVE_EVAL_FLUID_PIPE_LAW,
+        eval_fluid_upwind_mix_full_native as NATIVE_EVAL_FLUID_UPWIND_MIX_FULL,
         eval_fluid_upwind_mix_native as NATIVE_EVAL_FLUID_UPWIND_MIX,
         is_native_kernels_available as NATIVE_IS_AVAILABLE,
+        jac_fluid_upwind_mix_native as NATIVE_JAC_FLUID_UPWIND_MIX,
     )
 except Exception:
+    NATIVE_EVAL_FLUID_CLASSIC_PASSIVE = None
     NATIVE_EVAL_FLUID_PIPE_LAW = None
+    NATIVE_EVAL_FLUID_UPWIND_MIX_FULL = None
     NATIVE_EVAL_FLUID_UPWIND_MIX = None
+    NATIVE_JAC_FLUID_UPWIND_MIX = None
     NATIVE_IS_AVAILABLE = None
 from secore.se_result import SEResult, build_seresult_full_from_table
 
@@ -457,9 +463,23 @@ class FluidStateEstimator:
         if not passive.size:
             return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
         pot = np.asarray(potential, dtype=np.float64)
-        delta = pot[net.edge_i[passive]] - pot[net.edge_j[passive]]
-        cond = np.asarray(net.edge_conductance[passive], dtype=np.float64)
-        if self._mixed_active():
+        # 缓存无源管段端节点与导纳静态连续切片，消除每步花式索引拷贝
+        pcache = getattr(self, "_passive_edge_slice_cache", None)
+        if pcache is None or pcache[0] is not passive:
+            p_ei = np.ascontiguousarray(net.edge_i[passive], dtype=np.int32)
+            p_ej = np.ascontiguousarray(net.edge_j[passive], dtype=np.int32)
+            p_cond = np.ascontiguousarray(net.edge_conductance[passive], dtype=np.float64)
+            pcache = (passive, p_ei, p_ej, p_cond)
+            self._passive_edge_slice_cache = pcache
+        _, p_ei, p_ej, cond = pcache
+        mixed_on = self._mixed_active()
+        if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE() and NATIVE_EVAL_FLUID_CLASSIC_PASSIVE is not None:
+            param_val = float(self._pipe_law_parameters()[1]) if mixed_on else float(self._smooth_potential_delta())
+            nat_res = NATIVE_EVAL_FLUID_CLASSIC_PASSIVE(pot, p_ei, p_ej, cond, param_val, mixed_on)
+            if nat_res is not None:
+                return nat_res
+        delta = pot[p_ei] - pot[p_ej]
+        if mixed_on:
             _pi_b, q_s = self._pipe_law_parameters()
             c = np.maximum(cond, 1e-12)
             c2 = c * c
@@ -4651,26 +4671,45 @@ class FluidStateEstimator:
         row_non_inj = tbal_plan.get("row_non_injector")
         use_stagnant = row_non_inj is not None and bool(np.any(row_non_inj))
 
-        base_res: Optional[np.ndarray] = None
-        if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE() and NATIVE_EVAL_FLUID_UPWIND_MIX is not None:
-            nat_tbal = NATIVE_EVAL_FLUID_UPWIND_MIX(
-                x,
-                flow,
-                he_k,
-                tbal_plan["he_edge"],
-                tbal_plan["he_inflow_sign"],
-                tbal_plan["self_col"],
-                tbal_plan["he_other_col"],
-                tbal_plan["he_loss"],
-                tbal_plan["he_amb"],
-                eps_q,
-                eps_gate,
-                m_reg,
-            )
-            if nat_tbal is not None:
-                if not use_stagnant:
+        if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE():
+            # 优先使用含非注入滞止闭合项的一体化单遍 C++17 内核，彻底避免滞止分支在 Python 侧重算一遍
+            if NATIVE_EVAL_FLUID_UPWIND_MIX_FULL is not None:
+                nat_full = NATIVE_EVAL_FLUID_UPWIND_MIX_FULL(
+                    x,
+                    flow,
+                    he_k,
+                    tbal_plan["he_edge"],
+                    tbal_plan["he_inflow_sign"],
+                    tbal_plan["self_col"],
+                    tbal_plan["he_other_col"],
+                    tbal_plan["he_loss"],
+                    tbal_plan["he_amb"],
+                    row_non_inj if use_stagnant else None,
+                    eps_q,
+                    eps_gate,
+                    m_reg,
+                )
+                if nat_full is not None:
+                    return nat_full
+            if NATIVE_EVAL_FLUID_UPWIND_MIX is not None and not use_stagnant:
+                nat_tbal = NATIVE_EVAL_FLUID_UPWIND_MIX(
+                    x,
+                    flow,
+                    he_k,
+                    tbal_plan["he_edge"],
+                    tbal_plan["he_inflow_sign"],
+                    tbal_plan["self_col"],
+                    tbal_plan["he_other_col"],
+                    tbal_plan["he_loss"],
+                    tbal_plan["he_amb"],
+                    eps_q,
+                    eps_gate,
+                    m_reg,
+                )
+                if nat_tbal is not None:
                     return nat_tbal
-                base_res = np.asarray(nat_tbal, dtype=np.float64)
+
+        base_res: Optional[np.ndarray] = None
 
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         t_q = np.clip(q_in / eps_q, 0.0, 1.0)
@@ -4750,6 +4789,70 @@ class FluidStateEstimator:
         eps_q = float(tbal_plan.get("eps_q", FluidStateEstimator.TBAL_EPS_Q))
         eps_gate = float(tbal_plan.get("eps_gate", FluidStateEstimator.TBAL_EPS_GATE))
         m_reg = float(FluidStateEstimator.TBAL_M_REG)
+        row_non_inj = tbal_plan.get("row_non_injector")
+        # 缓存静态拓扑索引切片，避免每步重复生成布尔掩码与花式索引数组
+        topo_cache = tbal_plan.get("_jac_topo_cache")
+        if topo_cache is None:
+            p_idx = tbal_plan["he_passive_idx"]
+            pm_idx = np.flatnonzero(p_idx >= 0)
+            p_pos = p_idx[pm_idx] if pm_idx.size else np.empty(0, dtype=np.int64)
+            r_p = he_row[pm_idx] if pm_idx.size else np.empty(0, dtype=he_row.dtype)
+            ei_p = tbal_plan["he_ei"][pm_idx] if pm_idx.size else np.empty(0, dtype=np.int32)
+            ej_p = tbal_plan["he_ej"][pm_idx] if pm_idx.size else np.empty(0, dtype=np.int32)
+            reg_c = tbal_plan["he_reg_col"]
+            rm_idx = np.flatnonzero(reg_c >= 0)
+            r_r = he_row[rm_idx] if rm_idx.size else np.empty(0, dtype=he_row.dtype)
+            reg_c_r = reg_c[rm_idx] if rm_idx.size else np.empty(0, dtype=reg_c.dtype)
+            has_stagnant = row_non_inj is not None and bool(np.any(row_non_inj))
+            topo_cache = (pm_idx, p_pos, r_p, ei_p, ej_p, rm_idx, r_r, reg_c_r, has_stagnant, {})
+            tbal_plan["_jac_topo_cache"] = topo_cache
+        pm_idx, p_pos, r_p, ei_p, ej_p, rm_idx, r_r, reg_c_r, use_stagnant, qcol_cache = topo_cache
+
+        nat_jac = None
+        if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE() and NATIVE_JAC_FLUID_UPWIND_MIX is not None:
+            nat_jac = NATIVE_JAC_FLUID_UPWIND_MIX(
+                x,
+                flow,
+                he_k,
+                tbal_plan["he_edge"],
+                tbal_plan["he_inflow_sign"],
+                tbal_plan["self_col"],
+                tbal_plan["he_other_col"],
+                tbal_plan["he_loss"],
+                tbal_plan["he_amb"],
+                row_non_inj if use_stagnant else None,
+                eps_q,
+                eps_gate,
+                m_reg,
+            )
+        if nat_jac is not None:
+            df_du_self, df_du_other, df_dq = nat_jac
+            r_parts: List[np.ndarray] = [rows_k, he_row]
+            c_parts: List[np.ndarray] = [tbal_plan["self_col"], tbal_plan["he_other_col"]]
+            d_parts: List[np.ndarray] = [df_du_self, df_du_other]
+            if passive_deriv is not None and pm_idx.size:
+                df_dq_p = df_dq[pm_idx]
+                dv = df_dq_p * passive_deriv[p_pos]
+                if passive_col_base is not None:
+                    base_i = int(passive_col_base)
+                    q_cols = qcol_cache.get(base_i)
+                    if q_cols is None:
+                        q_cols = (base_i + p_pos).astype(np.int32)
+                        qcol_cache[base_i] = q_cols
+                    q_dv = df_dq_p * (passive_q_deriv[p_pos] if passive_q_deriv is not None else 1.0)
+                    r_parts.extend((r_p, r_p, r_p))
+                    c_parts.extend((ei_p, ej_p, q_cols))
+                    d_parts.extend((dv, -dv, q_dv))
+                else:
+                    r_parts.extend((r_p, r_p))
+                    c_parts.extend((ei_p, ej_p))
+                    d_parts.extend((dv, -dv))
+            if rm_idx.size:
+                r_parts.append(r_r)
+                c_parts.append(reg_c_r)
+                d_parts.append(df_dq[rm_idx])
+            return r_parts, c_parts, d_parts
+
         q_in = flow[tbal_plan["he_edge"]] * tbal_plan["he_inflow_sign"]
         t_q = np.clip(q_in / eps_q, 0.0, 1.0)
         w_up = np.where(

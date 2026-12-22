@@ -81,11 +81,15 @@ try:
     from .native_kernels import (
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
+        row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
+        spearman_corr_fast_native as NATIVE_SPEARMAN_CORR_FAST,
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
     )
 except Exception:
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
+    NATIVE_ROW_SCALE_CSR_DATA = None
+    NATIVE_SPEARMAN_CORR_FAST = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
 
 try:
@@ -1951,14 +1955,29 @@ def _row_weighted_sparse_matrix(matrix, weight: np.ndarray):
     """Return W*H with the same CSR structure, avoiding scipy's broadcast multiply path."""
     matrix_csr = matrix if getattr(matrix, "format", None) == "csr" else matrix.tocsr()
     weight_raw = np.asarray(weight, dtype=np.float64)
-    weight_safe = np.where(np.isfinite(weight_raw) & (weight_raw > 0.0), weight_raw, 0.0)
     nnz_h = int(matrix_csr.indptr[-1]) if matrix_csr.indptr.size else 0
-    row_index = _csr_row_index_for_data(matrix_csr)
-    w_entries = weight_safe[row_index]
     weighted_data = np.empty(nnz_h, dtype=np.float64)
-    # 先屏蔽零权行数据再相乘，杜绝 0.0 * Inf = NaN 污染正规阵；按 indptr[-1] 切片防预分配过长缓冲
-    safe_data = np.where(w_entries > 0.0, matrix_csr.data[:nnz_h], 0.0)
-    np.multiply(safe_data, w_entries, out=weighted_data)
+    if (
+        nnz_h > 0
+        and NATIVE_ROW_SCALE_CSR_DATA is not None
+        and IS_NATIVE_KERNELS_AVAILABLE()
+        and NATIVE_ROW_SCALE_CSR_DATA(matrix_csr.indptr, matrix_csr.data[:nnz_h], weight_raw, weighted_data)
+    ):
+        return SP_CSR_MATRIX(
+            (weighted_data, matrix_csr.indices[:nnz_h], matrix_csr.indptr),
+            shape=matrix_csr.shape,
+            copy=False,
+        )
+    row_index = _csr_row_index_for_data(matrix_csr)
+    # 快速路径：全部行权重严格正且有限时，直接原地乘法，避免两次大数组 np.where 拷贝
+    if weight_raw.size and bool(np.all(weight_raw > 0.0)) and bool(np.all(np.isfinite(weight_raw))):
+        np.multiply(matrix_csr.data[:nnz_h], weight_raw[row_index], out=weighted_data)
+    else:
+        weight_safe = np.where(np.isfinite(weight_raw) & (weight_raw > 0.0), weight_raw, 0.0)
+        w_entries = weight_safe[row_index]
+        # 先屏蔽零权行数据再相乘，杜绝 0.0 * Inf = NaN 污染正规阵；按 indptr[-1] 切片防预分配过长缓冲
+        safe_data = np.where(w_entries > 0.0, matrix_csr.data[:nnz_h], 0.0)
+        np.multiply(safe_data, w_entries, out=weighted_data)
     return SP_CSR_MATRIX(
         (weighted_data, matrix_csr.indices[:nnz_h], matrix_csr.indptr),
         shape=matrix_csr.shape,
@@ -2029,6 +2048,20 @@ def refine_weighted_step(H, weight, residual, step, *, reject=None):
             return step
         a.data /= maxima[a.indices]
         small = step.size <= 128 and a.shape[0] * step.size <= 500_000
+        # 法方程正交性 O(nnz) 快速门控：若 Cholesky 解已使正规方程残差梯度 ||A^T e|| 达到机器级正交，
+        # 说明剩余 error 纯属垂直于列空间的量测噪声而非平方条件数丢失的弱方向，免除 384 步无效 LSMR 空转。
+        if not small:
+            g_err = np.asarray(a.T @ error, dtype=np.float64).ravel()
+            g_rhs = np.asarray(a.T @ b, dtype=np.float64).ravel()
+            g_err_norm = float(np.linalg.norm(g_err))
+            g_rhs_norm = float(np.linalg.norm(g_rhs))
+            a_frob = float(np.linalg.norm(a.data))
+            e_norm = float(np.linalg.norm(error))
+            if (
+                np.isfinite(g_err_norm)
+                and g_err_norm <= max(1.0e-11 * g_rhs_norm, 1.0e-10 * a_frob * e_norm)
+            ):
+                return step
         # Bound the extra sparse work on large networks. A second correction
         # uses the true residual if the Krylov residual lost weak directions.
         budget = min(384, max(48, 24_000_000 // a.nnz))
@@ -3410,11 +3443,13 @@ class CholmodAAtNormalEquationSolver:
         damping: float = 0.0,
         assume_failure: bool = False,
         content_key_override: Any = None,
+        extra_v_csc=None,
+        extra_v_row_scale: Optional[np.ndarray] = None,
     ):
         beta = float(damping)
         n_state = int(A_csc.shape[0])
         a_key = content_key_override if content_key_override is not None else self._aat_content_key(A_csc)
-        # 同一步迭代中若 A_csc 未重新装配、仅调整 LM 阻尼，直接原位更新对角元，免去整矩阵 A·A^T 重算
+        # 同一步迭代中若 A_csc（及可选曲率项 V_curv）未重新装配、仅调整 LM 阻尼，直接原位更新对角元，免去整矩阵 A·A^T 重算
         if (
             a_key is not None
             and a_key == self._pardiso_last_a_key
@@ -3422,7 +3457,7 @@ class CholmodAAtNormalEquationSolver:
             and self._pardiso_factor.can_update_damping_inplace()
         ):
             self._pardiso_factor.update_damping_and_factorize(beta, aat_operand=A_csc, assume_failure=assume_failure)
-            self._last_normal_operand = A_csc
+            self._last_normal_operand = A_csc if extra_v_csc is None else None
             self._active_backend = "pardiso"
             return self._pardiso_factor.solve(rhs), None
 
@@ -3431,11 +3466,14 @@ class CholmodAAtNormalEquationSolver:
             A_csc,
             damping=beta,
             cached_pattern=prev_pattern,
+            extra_v_csc=extra_v_csc,
+            extra_v_row_scale=extra_v_row_scale,
         )
         # 优先路径：若提供物理主配分隔提示且满足大规模低边界占比 BBD 条件，启用无冲突列打包精确舒尔补
-        # 多核分区并行求解器（支持分片级增量复用，局部电压钉住/坏数据重估时仅重算受影响分片）。
+        # 多核分区并行求解器（支持分片级增量复用；含动态二阶曲率列 extra_v_csc 时走主 PARDISO 原位句柄以保持与标准路径一致）。
         if (
-            not assume_failure
+            extra_v_csc is None
+            and not assume_failure
             and not self._partition_failed
             and self._partition_separator_hint is not None
             and ExactSchurPartitionSolver is not None
@@ -3507,7 +3545,7 @@ class CholmodAAtNormalEquationSolver:
             # 仅当新矩阵缓冲区已实际载入（非 NaN/Inf 提前拒绝）时记录 a_key，防非有限异常后误复用上一迭代旧矩阵
             if self._pardiso_factor is not None and getattr(self._pardiso_factor, "_a", None) is not None:
                 self._pardiso_last_a_key = a_key
-        self._last_normal_operand = A_csc
+        self._last_normal_operand = A_csc if extra_v_csc is None else None
         self._active_backend = "pardiso"
         return self._pardiso_factor.solve(rhs), None
 
@@ -3598,10 +3636,17 @@ class CholmodAAtNormalEquationSolver:
         allow_slow_fallback: bool = True,
         auto_scale: bool = True,
         constraint_col_mask: Optional[np.ndarray] = None,
+        extra_v_csc=None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if not is_sparse_matrix(A):
             raise TypeError("CholmodAAtNormalEquationSolver requires a sparse weighted transpose matrix")
         A_csc = A if getattr(A, "format", None) == "csc" else A.tocsc()
+        v_csc = None
+        if extra_v_csc is not None and int(getattr(extra_v_csc, "nnz", 0)) > 0:
+            v_csc = extra_v_csc if getattr(extra_v_csc, "format", None) == "csc" else extra_v_csc.tocsc()
+            if not getattr(v_csc, "has_canonical_format", True):
+                v_csc = v_csc.copy()
+                v_csc.sum_duplicates()
         # 高异构权重（法方程对角元跨度大）或存在高权等式约束行（如零注入）加阻尼时，
         # 自动切换尺度不变（且可选约束感知）的 Jacobi 列均衡 Marquardt 相对阻尼，
         # 避免高权等式行把阻尼对角放大数个数量级锁死切向步长，或对低权自由度过度压制导致慢爬。
@@ -3610,6 +3655,12 @@ class CholmodAAtNormalEquationSolver:
         rhs_solve = rhs
         A_solve = A_csc
         a_content_key = self._aat_content_key(A_csc)
+        if v_csc is not None:
+            a_content_key = (
+                ("vvt", a_content_key, id(v_csc), id(v_csc.data), int(v_csc.nnz))
+                if a_content_key is not None
+                else None
+            )
         scaled_pardiso_key = None
         use_pardiso_scaled_opt = pardiso_scaled_damp_enabled()
         self._last_factor_scaled = False
@@ -3660,6 +3711,16 @@ class CholmodAAtNormalEquationSolver:
                     weights=sq_data,
                     minlength=n_st,
                 )
+                diag_v = None
+                if v_csc is not None and v_csc.nnz > 0:
+                    v_nnz_c = int(v_csc.indptr[-1])
+                    v_d_s = v_csc.data[:v_nnz_c]
+                    diag_v = np.bincount(
+                        v_csc.indices[:v_nnz_c],
+                        weights=v_d_s * v_d_s,
+                        minlength=n_st,
+                    )
+                    diag_g = diag_g + diag_v
                 diag_metric = diag_g
                 use_constraint_aware = False
                 if cm is not None and np.any(cm) and not np.all(cm):
@@ -3715,6 +3776,8 @@ class CholmodAAtNormalEquationSolver:
                                 weights=sq_m,
                                 minlength=n_st,
                             )
+                            if diag_v is not None:
+                                diag_m = diag_m + diag_v
                             # 全尺度不变实测曲率中位数下界：既对实测节点 100% 剔除零注入 1e5 假刚度，
                             # 又防止纯零注入/弱伪量测填补的盲节点阻尼度量坍塌 1e5 倍而失去信赖域保护
                             pos_dm = diag_m[diag_m > 1.0e-2]
@@ -3771,6 +3834,7 @@ class CholmodAAtNormalEquationSolver:
                 try:
                     can_pardiso_inplace = (
                         p_fac_cur is not None
+                        and v_csc is None
                         and self._should_use_pardiso(int(A_csc.shape[0]), int(A_csc.nnz), A_csc)
                         and p_fac_cur.can_update_damping_inplace()
                         and self._pardiso_last_a_key is not None
@@ -3853,10 +3917,12 @@ class CholmodAAtNormalEquationSolver:
                     damping=damping,
                     assume_failure=predict_fail,
                     content_key_override=eff_pardiso_key,
+                    extra_v_csc=v_csc,
+                    extra_v_row_scale=col_scale,
                 )
                 if col_scale is not None:
                     sol = np.asarray(sol, dtype=np.float64) * col_scale
-                    self._last_normal_operand = A_csc
+                    self._last_normal_operand = A_csc if v_csc is None else None
                 if not np.all(np.isfinite(sol)):
                     raise RuntimeError("PARDISO produced non-finite solution")
                 if need_undamped_check:
@@ -3873,6 +3939,17 @@ class CholmodAAtNormalEquationSolver:
                 else:
                     self._reset_pardiso()
                     self._active_backend = None
+        # 若 PARDISO 未处理且存在独立曲率列 v_csc，在回退 CHOLMOD/SuperLU 前惰性拼合为增广 CSC
+        if v_csc is not None:
+            from scipy.sparse import hstack as _sp_hstack_fallback
+            v_fb = v_csc
+            if col_scale is not None:
+                v_fb = SP_CSC_MATRIX(
+                    (v_csc.data * col_scale[v_csc.indices], v_csc.indices, v_csc.indptr),
+                    shape=v_csc.shape,
+                    copy=False,
+                )
+            A_solve = _sp_hstack_fallback([A_solve, v_fb], format="csc")
         if has_cholmod_backend and predict_fail:
             # 预判失败：与 CHOLMOD 非正定失败路径状态一致（保留符号分析、不对外暴露因子）
             tried_spd_backend = True
@@ -5820,8 +5897,10 @@ def robust_half_normal_scale(values: np.ndarray, *, zero_floor: float = 1.0e-9) 
         return 1.0
     _HALF_NORM_MED = 0.6744897501960817  # Phi^-1(0.75)
     _HALF_NORM_Q60 = 0.8416212335729143  # Phi^-1(0.80)
-    med_s = float(np.median(work)) / _HALF_NORM_MED
-    q60_s = float(np.percentile(work, 60.0)) / _HALF_NORM_Q60
+    # 合并两次独立 partition 为单次多目标分位数计算，数学严格逐位等价且消除重复全量拷贝
+    q50_val, q60_val = np.percentile(work, (50.0, 60.0))
+    med_s = float(q50_val) / _HALF_NORM_MED
+    q60_s = float(q60_val) / _HALF_NORM_Q60
     # 严格保持尺度估计量正齐次性 sigma_hat(c * X) = |c| * sigma_hat(X)，禁止用常数 1.0 放宽小量纲数组的封顶
     return float(max(med_s, min(q60_s, 1.45 * med_s)))
 
@@ -6013,11 +6092,15 @@ def _average_ranks_1d(vec: np.ndarray) -> np.ndarray:
 
 
 def _spearman_corr_fast(x_vec: np.ndarray, y_vec: np.ndarray) -> float:
-    """纯 NumPy O(n log n) Spearman 秩相关系数（支持平均秩与常数/非有限防护），用于检验异方差单调递增可辨识性。"""
+    """高速 Spearman 秩相关系数（优先 C++17 原生核，回退纯 NumPy，支持平均秩与常数/非有限防护）。"""
     x_arr = np.asarray(x_vec, dtype=np.float64).ravel()
     y_arr = np.asarray(y_vec, dtype=np.float64).ravel()
     if x_arr.size != y_arr.size or x_arr.size < 8:
         return 0.0
+    if NATIVE_SPEARMAN_CORR_FAST is not None and IS_NATIVE_KERNELS_AVAILABLE():
+        nat_rho = NATIVE_SPEARMAN_CORR_FAST(x_arr, y_arr)
+        if nat_rho is not None:
+            return float(nat_rho)
     valid = np.isfinite(x_arr) & np.isfinite(y_arr)
     if int(np.count_nonzero(valid)) < 8:
         return 0.0
@@ -6786,14 +6869,21 @@ def compute_adaptive_bad_threshold(
             # 必然满足重载层方差显著高于轻载层，且幅值与残差正相关（阻断粗差均匀/反向淹没伪造乘性噪声）；
             # 对有名值势场（压力/温度/比焓），必须在物理空间检验物理幅值 mu 与物理绝对残差 |r| 的单调性，
             # 严禁将异构高权重表（如 w=1000 vs w=10）上的单个巨型粗差误判为随 sqrt(w)*mu 增长的 85% 比例噪声。
-            if is_pot_het and residual is not None and np.asarray(residual).size == norm_arr.size:
-                phys_r_stat = np.abs(np.asarray(residual, dtype=np.float64).ravel()[stat_c])
-                rho_het = _spearman_corr_fast(mu_c, phys_r_stat)
-            else:
-                sw_mu_stat = sqrt_w_all[stat_c] * mu_c
-                norm_stat = deatt_norm_arr[stat_c]
-                rho_het = _spearman_corr_fast(sw_mu_stat, norm_stat)
-            het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (rho_het > 0.15)
+            # 仅在重载层尺度或极重尾分支真正需要时才惰性计算一次 Spearman 秩相关，避免 95% 未达门槛桶的无效排序
+            _rho_het_cache: List[Optional[float]] = [None]
+
+            def _get_rho_het() -> float:
+                if _rho_het_cache[0] is None:
+                    if is_pot_het and residual is not None and np.asarray(residual).size == norm_arr.size:
+                        phys_r_stat = np.abs(np.asarray(residual, dtype=np.float64).ravel()[stat_c])
+                        _rho_het_cache[0] = _spearman_corr_fast(mu_c, phys_r_stat)
+                    else:
+                        sw_mu_stat = sqrt_w_all[stat_c] * mu_c
+                        norm_stat = deatt_norm_arr[stat_c]
+                        _rho_het_cache[0] = _spearman_corr_fast(sw_mu_stat, norm_stat)
+                return float(_rho_het_cache[0])
+
+            het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (_get_rho_het() > 0.15)
             alpha_cap_het = 0.15 if is_pot_het else 0.85
             ref_sw_mu_med = float(np.median(sw_mu_h))
             het_extreme_tail_only = False
@@ -6841,10 +6931,10 @@ def compute_adaptive_bad_threshold(
                             and s_light < 0.15
                             and s_heavy < 0.50
                             and ext_tail_hi_cnt >= 3
-                            and rho_het > 0.15
                             and s_tail > 1.5 * max(s_light, 1.0e-4)
                             and 0.0 < alpha_t <= 0.010
                             and alpha_t * max_sw_t > 1.5
+                            and _get_rho_het() > 0.15
                         )
                         if tail_med_trigger or tail_extreme_trigger:
                             het_identifiable = True
@@ -7088,18 +7178,26 @@ def compute_adaptive_bad_threshold(
             # 2) 非尾部孤簇情形下须满足无量纲灵敏度 sqrt(w)*nu 与残差单调正相关 (Spearman > 0.15)；
             # 3) 物理顶尖高灵敏层（sw*nu 最高的 Top-1/3，至少 4 点）必须同样呈超底噪残差，
             #    若最顶尖高灵敏支路残差接近 0，直接证伪全局状态微扰假设（防中段单点粗差伪造全网导纳异方差）。
-            rho_jac = _spearman_corr_fast(sw_nu_s, deatt_norm_arr[stat_j])
-            top_tier_ok = True
-            if norm_hj.size >= 6 and sw_nu_h.size == norm_hj.size:
-                k_top = max(4, norm_hj.size // 3)
-                top_pos = np.argsort(sw_nu_h)[-k_top:]
-                s_top_j = float(robust_half_normal_scale(norm_hj[top_pos]))
-                top_tier_ok = s_top_j > 1.15 * max(1.0, s_low_j)
-            jac_identifiable = (
-                (s_high_j > 1.25 * max(1.0, s_low_j))
-                and top_tier_ok
-                and (tail_cluster_only or rho_jac > 0.15)
-            )
+            _rho_jac_cache: List[Optional[float]] = [None]
+
+            def _get_rho_jac() -> float:
+                if _rho_jac_cache[0] is None:
+                    _rho_jac_cache[0] = _spearman_corr_fast(sw_nu_s, deatt_norm_arr[stat_j])
+                return float(_rho_jac_cache[0])
+
+            jac_identifiable = False
+            if s_high_j > 1.25 * max(1.0, s_low_j):
+                top_tier_ok = True
+                if norm_hj.size >= 6 and sw_nu_h.size == norm_hj.size:
+                    k_top = max(4, norm_hj.size // 3)
+                    if k_top < norm_hj.size:
+                        top_pos = np.argpartition(sw_nu_h, norm_hj.size - k_top)[-k_top:]
+                        s_top_j = float(robust_half_normal_scale(norm_hj[top_pos]))
+                    else:
+                        s_top_j = float(robust_half_normal_scale(norm_hj))
+                    top_tier_ok = s_top_j > 1.15 * max(1.0, s_low_j)
+                if top_tier_ok:
+                    jac_identifiable = bool(tail_cluster_only or _get_rho_jac() > 0.15)
             if jac_identifiable:
                 excess_hj = np.sqrt(np.maximum(0.0, norm_hj * norm_hj - s_low_j * s_low_j))
                 sigma_x_ind_cur = robust_half_normal_scale(
@@ -7134,7 +7232,7 @@ def compute_adaptive_bad_threshold(
                     if (
                         float(robust_half_normal_scale(norm_bj)) > 1.25 * max(1.0, s_low_bj)
                         and s_top_bj > 1.15 * max(1.0, s_low_bj)
-                        and rho_jac > 0.15
+                        and _get_rho_jac() > 0.15
                     ):
                         excess_bj = np.sqrt(np.maximum(0.0, norm_bj * norm_bj - s_low_bj * s_low_bj))
                         sigma_x_body_cur = robust_half_normal_scale(
@@ -7337,26 +7435,32 @@ def compute_adaptive_bad_threshold(
             if not is_rate_chan or n_e < 16:
                 return np.sqrt(sig_sq)
 
+            # 预切片 eff_m 局部子向量，避免对全表长度 M 重复执行全局布尔与与花式索引
+            deatt_e = deatt_norm_arr[eff_m]
+            sw_e = sqrt_w_all[eff_m]
+
             # 1) 同号双端下界乘性相对误差斜率 alpha_rel（对反接/归零/虚高粗差严格零掩蔽）
             if _mu_u is not None:
                 mu_e = _mu_u[eff_m]
-                q50_m = float(np.median(mu_e))
-                q85_m = float(np.percentile(mu_e, 85.0))
+                q50_m, q85_m = np.percentile(mu_e, (50.0, 85.0))
+                q50_m = float(q50_m)
+                q85_m = float(q85_m)
                 if q85_m > 1.0e-4 and q85_m >= 1.5 * max(q50_m, 1.0e-6):
-                    q45_m = float(np.percentile(mu_e, 45.0))
-                    q65_m = max(float(np.percentile(mu_e, 65.0)), 1.0e-4)
-                    lm = eff_m & (_mu_u <= q45_m)
-                    hm = eff_m & (_mu_u >= q65_m)
-                    if int(np.count_nonzero(lm)) >= 6 and int(np.count_nonzero(hm)) >= 6:
-                        s_l = float(robust_half_normal_scale(deatt_norm_arr[lm]))
-                        s_h = float(robust_half_normal_scale(deatt_norm_arr[hm]))
-                        sw_mu_e = sqrt_w_all[eff_m] * mu_e
-                        rho_m = _spearman_corr_fast(sw_mu_e, deatt_norm_arr[eff_m])
+                    q45_m, q65_m_raw = np.percentile(mu_e, (45.0, 65.0))
+                    q45_m = float(q45_m)
+                    q65_m = max(float(q65_m_raw), 1.0e-4)
+                    lm_e = mu_e <= q45_m
+                    hm_e = mu_e >= q65_m
+                    if int(np.count_nonzero(lm_e)) >= 6 and int(np.count_nonzero(hm_e)) >= 6:
+                        s_l = float(robust_half_normal_scale(deatt_e[lm_e]))
+                        s_h = float(robust_half_normal_scale(deatt_e[hm_e]))
+                        sw_mu_e = sw_e * mu_e
+                        # 仅当 s_h > 1.20 * s_l 时才需要计算 O(n log n) Spearman 秩相关，避免无效双 argsort
                         alpha_c = 0.0
-                        if s_h > 1.20 * max(s_l, 1.0e-6) and rho_m > 0.12:
+                        if s_h > 1.20 * max(s_l, 1.0e-6) and _spearman_corr_fast(sw_mu_e, deatt_e) > 0.12:
                             # 统计无偏二次方差分解：避免逐点截断 max(0, r^2 - s_l^2) 导致的 2~3 倍低估
-                            sw_mu_h = np.maximum(sqrt_w_all[hm] * _mu_u[hm], 1.0e-9)
-                            sig_ratio_h = float(robust_half_normal_scale(deatt_norm_arr[hm] / sw_mu_h))
+                            sw_mu_h = np.maximum(sw_mu_e[hm_e], 1.0e-9)
+                            sig_ratio_h = float(robust_half_normal_scale(deatt_e[hm_e] / sw_mu_h))
                             add_ratio_h = s_l / max(float(np.median(sw_mu_h)), 1.0e-9)
                             alpha_c = min(
                                 math.sqrt(max(0.0, sig_ratio_h * sig_ratio_h - add_ratio_h * add_ratio_h)),
@@ -7364,22 +7468,25 @@ def compute_adaptive_bad_threshold(
                             )
                         else:
                             # 重尾幂律潮流分布（如大直流/配网 85%~95% 为轻载支路、仅顶部 5%~15% 为主干重载）：
-                            # 依次在顶部 15% 与顶部 5% 重载层检验乘性噪声斜率，阻断重载主干正常 0.5% 噪声误删
-                            q95_m = float(np.percentile(mu_e, 95.0))
-                            q98_m = float(np.percentile(mu_e, 98.0))
-                            q99_m = float(np.percentile(mu_e, 99.0))
+                            # 合并单次批量分位数，依次在顶部 15% 与顶部 5% 重载层检验乘性噪声斜率
+                            q95_m, q98_m, q99_m = np.percentile(mu_e, (95.0, 98.0, 99.0))
+                            q95_m = float(q95_m)
+                            q98_m = float(q98_m)
+                            q99_m = float(q99_m)
                             for _cut_m, _min_n_t, _ratio_t, _gate_t in (
                                 (q85_m, 8, 2.0, 1.25),
                                 (q95_m, 12, 5.0, 1.25),
                                 (q98_m, 12, 10.0, 1.25),
                             ):
-                                _hm_t = eff_m & (_mu_u >= _cut_m)
                                 _q_ref_t = q95_m if _cut_m == q85_m else q99_m
-                                if _q_ref_t >= _ratio_t * max(q50_m, 1.0e-6) and int(np.count_nonzero(_hm_t)) >= _min_n_t:
-                                    _s_t = float(robust_half_normal_scale(deatt_norm_arr[_hm_t]))
+                                if _q_ref_t < _ratio_t * max(q50_m, 1.0e-6):
+                                    continue
+                                _hm_t = mu_e >= _cut_m
+                                if int(np.count_nonzero(_hm_t)) >= _min_n_t:
+                                    _s_t = float(robust_half_normal_scale(deatt_e[_hm_t]))
                                     if _s_t > _gate_t * max(s_l, 1.0e-6):
-                                        _sw_t = np.maximum(sqrt_w_all[_hm_t] * _mu_u[_hm_t], 1.0e-9)
-                                        _sig_rt = float(robust_half_normal_scale(deatt_norm_arr[_hm_t] / _sw_t))
+                                        _sw_t = np.maximum(sw_mu_e[_hm_t], 1.0e-9)
+                                        _sig_rt = float(robust_half_normal_scale(deatt_e[_hm_t] / _sw_t))
                                         _add_rt = s_l / max(float(np.median(_sw_t)), 1.0e-9)
                                         alpha_c = min(
                                             math.sqrt(max(0.0, _sig_rt * _sig_rt - _add_rt * _add_rt)),
@@ -7392,7 +7499,7 @@ def compute_adaptive_bad_threshold(
                             bucket_scale_memory,
                             am_key,
                             alpha_c,
-                            int(np.count_nonzero(eff_m)),
+                            n_e,
                             update_scale_memory=(update_scale_memory and commit_memory),
                             min_store_gate=1.0e-5,
                             max_store_val=0.15,
@@ -7406,27 +7513,30 @@ def compute_adaptive_bad_threshold(
             # 2) 雅可比状态微扰投影斜率 sigma_x（抑制低阻抗支路/变压器受电压噪声放大的轻载 FP）
             if _nu_u is not None:
                 nu_e = _nu_u[eff_m]
-                med_nu = float(np.median(nu_e))
+                # 合并 5 次分散分位数为单次批量计算（含 med_nu 与 q75/q88/q95/q98）
+                med_nu, q75_nu, q88_nu, q95_nu, q98_nu = np.percentile(nu_e, (50.0, 75.0, 88.0, 95.0, 98.0))
+                med_nu = float(med_nu)
+                q75_nu = float(q75_nu)
+                q88_nu = float(q88_nu)
+                q95_nu = float(q95_nu)
+                q98_nu = float(q98_nu)
                 if med_nu > 1.0e-12:
-                    nu_cap_all = np.minimum(_nu_u, 200.0 * med_nu)
-                    q88_nu = float(np.percentile(nu_e, 88.0))
-                    q95_nu = float(np.percentile(nu_e, 95.0))
-                    q98_nu = float(np.percentile(nu_e, 98.0))
                     if q88_nu >= 2.2 * med_nu or q95_nu >= 3.0 * med_nu or q98_nu >= 5.0 * med_nu:
-                        hi_cut = max(float(np.percentile(nu_e, 75.0)), 1.8 * med_nu)
-                        lo_cut = float(np.percentile(nu_e, 50.0))
-                        hj = eff_m & (_nu_u >= hi_cut)
-                        lj = eff_m & (_nu_u <= lo_cut)
-                        if int(np.count_nonzero(lj)) >= 6:
-                            s_lj = float(robust_half_normal_scale(deatt_norm_arr[lj]))
+                        hi_cut = max(q75_nu, 1.8 * med_nu)
+                        lo_cut = med_nu
+                        hj_e = nu_e >= hi_cut
+                        lj_e = nu_e <= lo_cut
+                        if int(np.count_nonzero(lj_e)) >= 6:
+                            nu_cap_e = np.minimum(nu_e, 200.0 * med_nu)
+                            sw_nu_e = sw_e * nu_cap_e
+                            s_lj = float(robust_half_normal_scale(deatt_e[lj_e]))
                             sx_c = 0.0
-                            if int(np.count_nonzero(hj)) >= 6:
-                                s_hj = float(robust_half_normal_scale(deatt_norm_arr[hj]))
-                                sw_nu_e = sqrt_w_all[eff_m] * nu_cap_all[eff_m]
-                                rho_j = _spearman_corr_fast(sw_nu_e, deatt_norm_arr[eff_m])
-                                if s_hj > 1.25 * max(s_lj, 1.0e-6) and rho_j > 0.12:
-                                    sw_nu_h = np.maximum(sqrt_w_all[hj] * nu_cap_all[hj], 1.0e-9)
-                                    sig_jac_h = float(robust_half_normal_scale(deatt_norm_arr[hj] / sw_nu_h))
+                            if int(np.count_nonzero(hj_e)) >= 6:
+                                s_hj = float(robust_half_normal_scale(deatt_e[hj_e]))
+                                # 同样延迟 Spearman 计算：仅 s_hj 达门槛时才算秩相关
+                                if s_hj > 1.25 * max(s_lj, 1.0e-6) and _spearman_corr_fast(sw_nu_e, deatt_e) > 0.12:
+                                    sw_nu_h = np.maximum(sw_nu_e[hj_e], 1.0e-9)
+                                    sig_jac_h = float(robust_half_normal_scale(deatt_e[hj_e] / sw_nu_h))
                                     add_jac_h = s_lj / max(float(np.median(sw_nu_h)), 1.0e-9)
                                     sx_c = min(
                                         math.sqrt(max(0.0, sig_jac_h * sig_jac_h - add_jac_h * add_jac_h)),
@@ -7440,12 +7550,14 @@ def compute_adaptive_bad_threshold(
                                     (q98_nu, 8, 5.0),
                                 ):
                                     _q_ref_nu = q95_nu if _cut_nu == q88_nu else q98_nu
-                                    _hj_t = eff_m & (_nu_u >= _cut_nu)
-                                    if _q_ref_nu >= _ratio_nu * med_nu and int(np.count_nonzero(_hj_t)) >= _min_nj:
-                                        _s_ht = float(robust_half_normal_scale(deatt_norm_arr[_hj_t]))
+                                    if _q_ref_nu < _ratio_nu * med_nu:
+                                        continue
+                                    _hj_t = nu_e >= _cut_nu
+                                    if int(np.count_nonzero(_hj_t)) >= _min_nj:
+                                        _s_ht = float(robust_half_normal_scale(deatt_e[_hj_t]))
                                         if _s_ht > 1.30 * max(s_lj, 1.0e-6):
-                                            _sw_nu_t = np.maximum(sqrt_w_all[_hj_t] * nu_cap_all[_hj_t], 1.0e-9)
-                                            _sig_jac_t = float(robust_half_normal_scale(deatt_norm_arr[_hj_t] / _sw_nu_t))
+                                            _sw_nu_t = np.maximum(sw_nu_e[_hj_t], 1.0e-9)
+                                            _sig_jac_t = float(robust_half_normal_scale(deatt_e[_hj_t] / _sw_nu_t))
                                             _add_jac_t = s_lj / max(float(np.median(_sw_nu_t)), 1.0e-9)
                                             sx_c = min(
                                                 math.sqrt(max(0.0, _sig_jac_t * _sig_jac_t - _add_jac_t * _add_jac_t)),
@@ -7458,7 +7570,7 @@ def compute_adaptive_bad_threshold(
                                 bucket_scale_memory,
                                 jm_key,
                                 sx_c,
-                                int(np.count_nonzero(eff_m)),
+                                n_e,
                                 update_scale_memory=(update_scale_memory and commit_memory),
                                 min_store_gate=1.0e-6,
                                 max_store_val=0.05,
@@ -7466,7 +7578,8 @@ def compute_adaptive_bad_threshold(
                                 falsify_ratio=0.20,
                             )
                             if sx_eff > 1.0e-6:
-                                j_term = sx_eff * sqrt_w_all[apply_m] * nu_cap_all[apply_m]
+                                nu_cap_apply = np.minimum(_nu_u[apply_m], 200.0 * med_nu)
+                                j_term = sx_eff * sqrt_w_all[apply_m] * nu_cap_apply
                                 sig_sq = sig_sq + j_term * j_term
 
             return np.sqrt(sig_sq)
@@ -7494,9 +7607,13 @@ def compute_adaptive_bad_threshold(
             n_t = int(vals_tail.size)
             if n_t < 16 or sig_50 <= 0.0:
                 return float(sig_50), False
-            q75_t = float(np.percentile(vals_tail, 75.0))
-            q85_t = float(np.percentile(vals_tail, 85.0))
-            q90_t = float(np.percentile(vals_tail, 90.0))
+            if n_t >= 60:
+                q75_t, q85_t, q90_t, q95_t = np.percentile(vals_tail, (75.0, 85.0, 90.0, 95.0))
+                q75_t, q85_t, q90_t, q95_t = float(q75_t), float(q85_t), float(q90_t), float(q95_t)
+            else:
+                q75_t, q85_t, q90_t = np.percentile(vals_tail, (75.0, 85.0, 90.0))
+                q75_t, q85_t, q90_t = float(q75_t), float(q85_t), float(q90_t)
+                q95_t = 0.0
             sig_tail = float(sig_50)
             c85 = q75_t > 0.0 and q85_t <= 3.5 * q75_t
             if c85:
@@ -7507,7 +7624,6 @@ def compute_adaptive_bad_threshold(
             if c90:
                 sig_tail = max(sig_tail, q90_t / 1.6448536269514722)
                 if n_t >= 60:
-                    q95_t = float(np.percentile(vals_tail, 95.0))
                     if q90_t > 0.0 and q95_t <= 2.5 * q90_t:
                         c95 = True
                         sig_95 = q95_t / 1.959963984540054
@@ -7528,26 +7644,29 @@ def compute_adaptive_bad_threshold(
             n_u_t = int(u_arr.size)
             if n_u_t < 24:
                 return 1.0
-            q75_u_t = float(np.percentile(u_arr, 75.0))
+            # 单次批量计算本样本量所需全部上尾分位数，消除循环内 6 次独立 partition 全量拷贝
+            tail_specs = [
+                (85.0, 1.4395314709422563),
+                (90.0, 1.6448536269514722),
+                (95.0, 1.959963984540054),
+                (98.0, 2.3263478740408408),
+                (99.0, 2.5758293035489004),
+            ]
+            min_n_list = (36, 50, 100, 250, 500)
+            active_specs = [sp for sp, mn in zip(tail_specs, min_n_list) if n_u_t >= mn]
+            pcts = [75.0] + [sp[0] for sp in active_specs]
+            qs = np.percentile(u_arr, pcts)
+            q75_u_t = float(qs[0])
             if q75_u_t <= 1.0e-12:
                 return 1.0
             prev_q = q75_u_t
             gamma_tail = 1.0
-            # (分位百分比, 标准半正态理论分位数 Phi_+^{-1}(p), 所需最小样本量以保证尾部至少 5 个点)
-            for pct_t, z_half_t, min_n_p in (
-                (85.0, 1.4395314709422563, 36),
-                (90.0, 1.6448536269514722, 50),
-                (95.0, 1.959963984540054, 100),
-                (98.0, 2.3263478740408408, 250),
-                (99.0, 2.5758293035489004, 500),
-            ):
-                if n_u_t < min_n_p:
-                    break
+            for idx_sp, (pct_t, z_half_t) in enumerate(active_specs):
                 # 前尾正态性门控：若直到 Q95 分布主体仍完全符合标准半正态（gamma_tail <= 1.65），
                 # 则顶部 1%~2% 的抬升系真实坏数据集群/邻域涂抹而非帕累托重尾，严禁继续外推 Q98/Q99 误放大门限。
                 if pct_t >= 98.0 and gamma_tail <= 1.65:
                     break
-                cur_q = float(np.percentile(u_arr, pct_t))
+                cur_q = float(qs[idx_sp + 1])
                 if cur_q <= 0.0 or cur_q > 2.5 * prev_q:
                     # 遇到真实坏数据断层时立刻截断递推，确保绝不被真粗差污染
                     break

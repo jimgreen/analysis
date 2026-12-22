@@ -210,6 +210,7 @@ def solve_aat_with_lm_guard(
     check_solved_before_guard: bool = False,
     auto_scale: bool = True,
     accept_undamped_fn: Optional[Callable[[np.ndarray], bool]] = None,
+    extra_v_csc: Any = None,
 ) -> Tuple[np.ndarray, Any, float, bool, bool, bool]:
     """统一约束感知 AAT 正规方程求解 + 无阻尼 SPD 状态检测 + 分级 LM 过冲护栏。
 
@@ -226,6 +227,7 @@ def solve_aat_with_lm_guard(
         allow_slow_fallback=not use_fast_lm_handoff,
         auto_scale=auto_scale,
         constraint_col_mask=eff_cm,
+        extra_v_csc=extra_v_csc,
     )
     solved_ok = bool(int(dx.size) == int(n_state) and (n_state == 0 or np.all(np.isfinite(dx))))
     undamped_spd_failed = False
@@ -260,6 +262,7 @@ def solve_aat_with_lm_guard(
                     allow_slow_fallback=(int(n_state) < 500 or float(beta_try) >= 10.0),
                     auto_scale=auto_scale,
                     constraint_col_mask=eff_cm,
+                    extra_v_csc=extra_v_csc,
                 )
                 if int(dx_lm.size) == int(n_state) and np.all(np.isfinite(dx_lm)):
                     dx = dx_lm

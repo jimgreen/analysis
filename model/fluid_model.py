@@ -25,25 +25,63 @@ CLOSED_CONTROL = "CLOSED"
 
 
 _MISSING_CELL_TOKENS = frozenset({"", "-", "--", "n/a", "na", "none", "null", "nan"})
+_CONTROL_TYPE_ALIASES = {
+    "P": PRESSURE_CONTROL,
+    "V": PRESSURE_CONTROL,
+    "PRESSURE": PRESSURE_CONTROL,
+    "SLACK": PRESSURE_CONTROL,
+    "Q": FLOW_CONTROL,
+    "M": FLOW_CONTROL,
+    "MASS": FLOW_CONTROL,
+    "FLOW": FLOW_CONTROL,
+    "FIXED_FLOW": FLOW_CONTROL,
+    "OPEN": PASSIVE_CONTROL,
+    "PASSIVE": PASSIVE_CONTROL,
+    "NONE": PASSIVE_CONTROL,
+    "RATIO": RATIO_CONTROL,
+    "GAIN": GAIN_CONTROL,
+    "BOOST": GAIN_CONTROL,
+    "CLOSED": CLOSED_CONTROL,
+    "OFF": CLOSED_CONTROL,
+}
 
 
 def _is_missing_cell(value) -> bool:
     if value is None:
         return True
+    t = type(value)
+    if t is float or t is int:
+        return False
+    if t is str:
+        return value.strip().lower() in _MISSING_CELL_TOKENS
     if isinstance(value, str):
         return value.strip().lower() in _MISSING_CELL_TOKENS
     return False
 
 
 def _float(row, name: str, default: float = 0.0) -> float:
-    value = getattr(row, name, default)
+    d = getattr(row, "__dict__", None)
+    value = d.get(name, default) if d is not None else getattr(row, name, default)
+    if value is None:
+        return float(default)
+    t = type(value)
+    if t is float:
+        return value
+    if t is int:
+        return float(value)
     if _is_missing_cell(value):
         return float(default)
     return float(value)
 
 
 def _int(row, name: str, default: int = 0) -> int:
-    value = getattr(row, name, default)
+    d = getattr(row, "__dict__", None)
+    value = d.get(name, default) if d is not None else getattr(row, name, default)
+    if value is None:
+        return int(default)
+    t = type(value)
+    if t is int:
+        return value
     if _is_missing_cell(value):
         return int(default)
     if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
@@ -58,7 +96,12 @@ def _int(row, name: str, default: int = 0) -> int:
 
 
 def _optional_int(row, name: str) -> Optional[int]:
-    value = getattr(row, name, None)
+    d = getattr(row, "__dict__", None)
+    value = d.get(name, None) if d is not None else getattr(row, name, None)
+    if value is None:
+        return None
+    if type(value) is int:
+        return value
     if _is_missing_cell(value):
         return None
     if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
@@ -73,6 +116,24 @@ def _optional_int(row, name: str) -> Optional[int]:
 
 
 def _optional_int_alias(row, *names: str) -> Optional[int]:
+    d = getattr(row, "__dict__", None)
+    if d is not None:
+        for name in names:
+            value = d.get(name)
+            if value is None:
+                continue
+            if type(value) is int:
+                return value
+            if not _is_missing_cell(value):
+                if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+                    return int(value)
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    num = float(value)
+                    if np.isfinite(num):
+                        return int(num)
+        return None
     for name in names:
         value = _optional_int(row, name)
         if value is not None:
@@ -92,6 +153,20 @@ def _model_rows(model, *table_names: str):
 
 
 def _optional_float_alias(row, *names: str, default: float = np.nan) -> float:
+    d = getattr(row, "__dict__", None)
+    if d is not None:
+        for name in names:
+            value = d.get(name)
+            if value is None:
+                continue
+            t = type(value)
+            if t is float:
+                return value
+            if t is int:
+                return float(value)
+            if not _is_missing_cell(value):
+                return float(value)
+        return float(default)
     for name in names:
         value = getattr(row, name, None)
         if not _is_missing_cell(value):
@@ -100,32 +175,16 @@ def _optional_float_alias(row, *names: str, default: float = np.nan) -> float:
 
 
 def _text(row, name: str, default: str = "") -> str:
-    value = getattr(row, name, default)
-    return str(default if value in (None, "") else value)
+    d = getattr(row, "__dict__", None)
+    value = d.get(name, default) if d is not None else getattr(row, name, default)
+    if value is None or value == "":
+        return str(default)
+    return value if type(value) is str else str(value)
 
 
 def normalize_control_type(value, default: str = PASSIVE_CONTROL) -> str:
     text = str(value or default).strip().upper()
-    aliases = {
-        "P": PRESSURE_CONTROL,
-        "V": PRESSURE_CONTROL,
-        "PRESSURE": PRESSURE_CONTROL,
-        "SLACK": PRESSURE_CONTROL,
-        "Q": FLOW_CONTROL,
-        "M": FLOW_CONTROL,
-        "MASS": FLOW_CONTROL,
-        "FLOW": FLOW_CONTROL,
-        "FIXED_FLOW": FLOW_CONTROL,
-        "OPEN": PASSIVE_CONTROL,
-        "PASSIVE": PASSIVE_CONTROL,
-        "NONE": PASSIVE_CONTROL,
-        "RATIO": RATIO_CONTROL,
-        "GAIN": GAIN_CONTROL,
-        "BOOST": GAIN_CONTROL,
-        "CLOSED": CLOSED_CONTROL,
-        "OFF": CLOSED_CONTROL,
-    }
-    return aliases.get(text, text)
+    return _CONTROL_TYPE_ALIASES.get(text, text)
 
 
 def _source_uses_explicit_return(item: "FluidSource") -> bool:
@@ -1439,13 +1498,48 @@ def _medium_from_model(model, prefix: str, thermal: bool, steam: bool = False) -
     )
 
 
+def _collect_present_keys(rows) -> Optional[frozenset]:
+    """一次性探测同表所有行对象的实际属性键并集（含 __dict__ 才启用快速跳过），彻底免去缺失限值列的上万次查询。"""
+    if not rows:
+        return frozenset()
+    key_set: set = set()
+    for r in rows:
+        d = getattr(r, "__dict__", None)
+        if d is None:
+            return None
+        key_set.update(d.keys())
+    return frozenset(key_set)
+
+
+def _opt_float_if_present(row, present_keys: Optional[frozenset], *names: str, default: float = np.nan) -> float:
+    if present_keys is not None and not any(n in present_keys for n in names):
+        return float(default)
+    return _optional_float_alias(row, *names, default=default)
+
+
 def _parse_nodes(model, prefix: str, thermal: bool) -> List[FluidNode]:
+    rows = list(_model_rows(model, *(f"{alias}Node" for alias in _prefix_aliases(prefix))))
+    if not rows:
+        return []
+    pkeys = _collect_present_keys(rows)
+    has_pmin = pkeys is None or ("pressure_min" in pkeys or "p_min" in pkeys)
+    has_pmax = pkeys is None or ("pressure_max" in pkeys or "p_max" in pkeys)
+    has_tmin = pkeys is None or ("temperature_min" in pkeys or "temp_min" in pkeys or "t_min" in pkeys)
+    has_tmax = pkeys is None or ("temperature_max" in pkeys or "temp_max" in pkeys or "t_max" in pkeys)
+    has_tsmin = pkeys is None or ("supply_temperature_min" in pkeys or "ts_min" in pkeys or "t_supply_min" in pkeys)
+    has_tsmax = pkeys is None or ("supply_temperature_max" in pkeys or "ts_max" in pkeys or "t_supply_max" in pkeys)
+    has_trmin = pkeys is None or ("return_temperature_min" in pkeys or "tr_min" in pkeys or "t_return_min" in pkeys)
+    has_trmax = pkeys is None or ("return_temperature_max" in pkeys or "tr_max" in pkeys or "t_return_max" in pkeys)
+    has_hmin = pkeys is None or ("enthalpy_min" in pkeys or "h_min" in pkeys)
+    has_hmax = pkeys is None or ("enthalpy_max" in pkeys or "h_max" in pkeys)
+    pref_l = prefix.lower()
     nodes = []
-    for row in _model_rows(model, *(f"{alias}Node" for alias in _prefix_aliases(prefix))):
+    for row in rows:
+        idx_v = _int(row, "idx")
         nodes.append(
             FluidNode(
-                idx=_int(row, "idx"),
-                name=_text(row, "name", f"{prefix.lower()}_node_{_int(row, 'idx')}"),
+                idx=idx_v,
+                name=_text(row, "name", f"{pref_l}_node_{idx_v}"),
                 pressure=_float(row, "pressure", _float(row, "p_set", 1.0)),
                 supply_temperature=_float(row, "supply_temperature", 80.0 if thermal else 20.0),
                 return_temperature=_float(row, "return_temperature", 50.0 if thermal else 20.0),
@@ -1456,16 +1550,16 @@ def _parse_nodes(model, prefix: str, thermal: bool) -> List[FluidNode]:
                     _float(row, "supply_temperature", 80.0) if thermal else 100.0,
                 ),
                 run_stat=_int(row, "run_stat", 1),
-                pressure_min=_optional_float_alias(row, "pressure_min", "p_min"),
-                pressure_max=_optional_float_alias(row, "pressure_max", "p_max"),
-                temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min"),
-                temperature_max=_optional_float_alias(row, "temperature_max", "temp_max", "t_max"),
-                supply_temperature_min=_optional_float_alias(row, "supply_temperature_min", "ts_min", "t_supply_min"),
-                supply_temperature_max=_optional_float_alias(row, "supply_temperature_max", "ts_max", "t_supply_max"),
-                return_temperature_min=_optional_float_alias(row, "return_temperature_min", "tr_min", "t_return_min"),
-                return_temperature_max=_optional_float_alias(row, "return_temperature_max", "tr_max", "t_return_max"),
-                enthalpy_min=_optional_float_alias(row, "enthalpy_min", "h_min"),
-                enthalpy_max=_optional_float_alias(row, "enthalpy_max", "h_max"),
+                pressure_min=_optional_float_alias(row, "pressure_min", "p_min") if has_pmin else np.nan,
+                pressure_max=_optional_float_alias(row, "pressure_max", "p_max") if has_pmax else np.nan,
+                temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min") if has_tmin else np.nan,
+                temperature_max=_optional_float_alias(row, "temperature_max", "temp_max", "t_max") if has_tmax else np.nan,
+                supply_temperature_min=_optional_float_alias(row, "supply_temperature_min", "ts_min", "t_supply_min") if has_tsmin else np.nan,
+                supply_temperature_max=_optional_float_alias(row, "supply_temperature_max", "ts_max", "t_supply_max") if has_tsmax else np.nan,
+                return_temperature_min=_optional_float_alias(row, "return_temperature_min", "tr_min", "t_return_min") if has_trmin else np.nan,
+                return_temperature_max=_optional_float_alias(row, "return_temperature_max", "tr_max", "t_return_max") if has_trmax else np.nan,
+                enthalpy_min=_optional_float_alias(row, "enthalpy_min", "h_min") if has_hmin else np.nan,
+                enthalpy_max=_optional_float_alias(row, "enthalpy_max", "h_max") if has_hmax else np.nan,
             )
         )
     return nodes
@@ -1613,15 +1707,35 @@ def _parse_storages(model, prefix: str, thermal: bool) -> List[FluidStorage]:
 
 
 def _parse_loads(model, prefix: str) -> List[FluidLoad]:
-    loads = []
     table_names = [f"{alias}Load" for alias in _prefix_aliases(prefix)]
     if prefix == "Heat":
         table_names.append("HeatLoad2")
-    for row in _model_rows(model, *table_names):
+    rows = list(_model_rows(model, *table_names))
+    if not rows:
+        return []
+    pkeys = _collect_present_keys(rows)
+    has_fmin = pkeys is None or ("flow_min" in pkeys)
+    has_fmax = pkeys is None or ("flow_max" in pkeys)
+    has_pmin = pkeys is None or ("pressure_min" in pkeys or "p_min" in pkeys)
+    has_pmax = pkeys is None or ("pressure_max" in pkeys or "p_max" in pkeys)
+    has_tmin = pkeys is None or ("temperature_min" in pkeys or "temp_min" in pkeys or "t_min" in pkeys)
+    has_tmax = pkeys is None or ("temperature_max" in pkeys or "temp_max" in pkeys or "t_max" in pkeys)
+    has_tsmin = pkeys is None or ("supply_temperature_min" in pkeys or "ts_min" in pkeys or "t_supply_min" in pkeys)
+    has_tsmax = pkeys is None or ("supply_temperature_max" in pkeys or "ts_max" in pkeys or "t_supply_max" in pkeys)
+    has_trmin = pkeys is None or ("return_temperature_min" in pkeys or "tr_min" in pkeys or "t_return_min" in pkeys)
+    has_trmax = pkeys is None or ("return_temperature_max" in pkeys or "tr_max" in pkeys or "t_return_max" in pkeys)
+    has_hmin = pkeys is None or ("enthalpy_min" in pkeys or "h_min" in pkeys)
+    has_hmax = pkeys is None or ("enthalpy_max" in pkeys or "h_max" in pkeys)
+    has_qmin = pkeys is None or ("heat_min" in pkeys or "heat_power_min" in pkeys)
+    has_qmax = pkeys is None or ("heat_max" in pkeys or "heat_power_max" in pkeys)
+    pref_l = prefix.lower()
+    loads = []
+    for row in rows:
+        idx_v = _int(row, "idx")
         loads.append(
             FluidLoad(
-                idx=_int(row, "idx"),
-                name=_text(row, "name", f"{prefix.lower()}_load_{_int(row, 'idx')}"),
+                idx=idx_v,
+                name=_text(row, "name", f"{pref_l}_load_{idx_v}"),
                 node=_optional_int(row, "node"),
                 flow_set=_float(row, "flow_set", _float(row, "mass_flow", 0.0)),
                 heat_power=_float(row, "heat_power", 0.0),
@@ -1629,36 +1743,52 @@ def _parse_loads(model, prefix: str) -> List[FluidLoad]:
                 run_stat=_int(row, "run_stat", 1),
                 supply_node=_optional_int_alias(row, "supply_node", "i_node"),
                 return_node=_optional_int_alias(row, "return_node", "j_node"),
-                flow_min=_optional_float_alias(row, "flow_min"),
-                flow_max=_optional_float_alias(row, "flow_max"),
-                pressure_min=_optional_float_alias(row, "pressure_min", "p_min"),
-                pressure_max=_optional_float_alias(row, "pressure_max", "p_max"),
-                temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min"),
-                temperature_max=_optional_float_alias(row, "temperature_max", "temp_max", "t_max"),
-                supply_temperature_min=_optional_float_alias(row, "supply_temperature_min", "ts_min", "t_supply_min"),
-                supply_temperature_max=_optional_float_alias(row, "supply_temperature_max", "ts_max", "t_supply_max"),
-                return_temperature_min=_optional_float_alias(row, "return_temperature_min", "tr_min", "t_return_min"),
-                return_temperature_max=_optional_float_alias(row, "return_temperature_max", "tr_max", "t_return_max"),
-                enthalpy_min=_optional_float_alias(row, "enthalpy_min", "h_min"),
-                enthalpy_max=_optional_float_alias(row, "enthalpy_max", "h_max"),
-                heat_min=_optional_float_alias(row, "heat_min", "heat_power_min"),
-                heat_max=_optional_float_alias(row, "heat_max", "heat_power_max"),
+                flow_min=_optional_float_alias(row, "flow_min") if has_fmin else np.nan,
+                flow_max=_optional_float_alias(row, "flow_max") if has_fmax else np.nan,
+                pressure_min=_optional_float_alias(row, "pressure_min", "p_min") if has_pmin else np.nan,
+                pressure_max=_optional_float_alias(row, "pressure_max", "p_max") if has_pmax else np.nan,
+                temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min") if has_tmin else np.nan,
+                temperature_max=_optional_float_alias(row, "temperature_max", "temp_max", "t_max") if has_tmax else np.nan,
+                supply_temperature_min=_optional_float_alias(row, "supply_temperature_min", "ts_min", "t_supply_min") if has_tsmin else np.nan,
+                supply_temperature_max=_optional_float_alias(row, "supply_temperature_max", "ts_max", "t_supply_max") if has_tsmax else np.nan,
+                return_temperature_min=_optional_float_alias(row, "return_temperature_min", "tr_min", "t_return_min") if has_trmin else np.nan,
+                return_temperature_max=_optional_float_alias(row, "return_temperature_max", "tr_max", "t_return_max") if has_trmax else np.nan,
+                enthalpy_min=_optional_float_alias(row, "enthalpy_min", "h_min") if has_hmin else np.nan,
+                enthalpy_max=_optional_float_alias(row, "enthalpy_max", "h_max") if has_hmax else np.nan,
+                heat_min=_optional_float_alias(row, "heat_min", "heat_power_min") if has_qmin else np.nan,
+                heat_max=_optional_float_alias(row, "heat_max", "heat_power_max") if has_qmax else np.nan,
             )
         )
     return loads
 
 
 def _parse_edges(model, prefix: str, block_suffix: str, kind: str, default_control: str) -> List[FluidEdge]:
+    rows = list(_model_rows(model, *(f"{alias}{block_suffix}" for alias in _prefix_aliases(prefix))))
+    if not rows:
+        return []
+    pkeys = _collect_present_keys(rows)
+    has_fmin = pkeys is None or ("flow_min" in pkeys)
+    has_fmax = pkeys is None or ("flow_max" in pkeys)
+    has_pmin = pkeys is None or ("pressure_min" in pkeys or "p_min" in pkeys)
+    has_pmax = pkeys is None or ("pressure_max" in pkeys or "p_max" in pkeys)
+    has_tmin = pkeys is None or ("temperature_min" in pkeys or "temp_min" in pkeys or "t_min" in pkeys)
+    has_tmax = pkeys is None or ("temperature_max" in pkeys or "temp_max" in pkeys or "t_max" in pkeys)
+    has_hmin = pkeys is None or ("enthalpy_min" in pkeys or "h_min" in pkeys)
+    has_hmax = pkeys is None or ("enthalpy_max" in pkeys or "h_max" in pkeys)
+    has_qmin = pkeys is None or ("heat_min" in pkeys or "heat_power_min" in pkeys)
+    has_qmax = pkeys is None or ("heat_max" in pkeys or "heat_power_max" in pkeys)
+    pref_l = prefix.lower()
     edges = []
-    for row in _model_rows(model, *(f"{alias}{block_suffix}" for alias in _prefix_aliases(prefix))):
+    for row in rows:
         i_node = _optional_int(row, "i_node")
         j_node = _optional_int(row, "j_node")
         if i_node is None or j_node is None:
             continue
+        idx_v = _int(row, "idx")
         edges.append(
             FluidEdge(
-                idx=_int(row, "idx"),
-                name=_text(row, "name", f"{prefix.lower()}_{kind}_{_int(row, 'idx')}"),
+                idx=idx_v,
+                name=_text(row, "name", f"{pref_l}_{kind}_{idx_v}"),
                 i_node=i_node,
                 j_node=j_node,
                 kind=kind,
@@ -1669,16 +1799,16 @@ def _parse_edges(model, prefix: str, block_suffix: str, kind: str, default_contr
                 pressure_gain=_float(row, "pressure_gain", _float(row, "gain", 0.0)),
                 heat_loss=_float(row, "heat_loss", 0.0),
                 run_stat=_int(row, "run_stat", 1),
-                flow_min=_optional_float_alias(row, "flow_min"),
-                flow_max=_optional_float_alias(row, "flow_max"),
-                pressure_min=_optional_float_alias(row, "pressure_min", "p_min"),
-                pressure_max=_optional_float_alias(row, "pressure_max", "p_max"),
-                temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min"),
-                temperature_max=_optional_float_alias(row, "temperature_max", "temp_max", "t_max"),
-                enthalpy_min=_optional_float_alias(row, "enthalpy_min", "h_min"),
-                enthalpy_max=_optional_float_alias(row, "enthalpy_max", "h_max"),
-                heat_min=_optional_float_alias(row, "heat_min", "heat_power_min"),
-                heat_max=_optional_float_alias(row, "heat_max", "heat_power_max"),
+                flow_min=_optional_float_alias(row, "flow_min") if has_fmin else np.nan,
+                flow_max=_optional_float_alias(row, "flow_max") if has_fmax else np.nan,
+                pressure_min=_optional_float_alias(row, "pressure_min", "p_min") if has_pmin else np.nan,
+                pressure_max=_optional_float_alias(row, "pressure_max", "p_max") if has_pmax else np.nan,
+                temperature_min=_optional_float_alias(row, "temperature_min", "temp_min", "t_min") if has_tmin else np.nan,
+                temperature_max=_optional_float_alias(row, "temperature_max", "temp_max", "t_max") if has_tmax else np.nan,
+                enthalpy_min=_optional_float_alias(row, "enthalpy_min", "h_min") if has_hmin else np.nan,
+                enthalpy_max=_optional_float_alias(row, "enthalpy_max", "h_max") if has_hmax else np.nan,
+                heat_min=_optional_float_alias(row, "heat_min", "heat_power_min") if has_qmin else np.nan,
+                heat_max=_optional_float_alias(row, "heat_max", "heat_power_max") if has_qmax else np.nan,
             )
         )
     return edges

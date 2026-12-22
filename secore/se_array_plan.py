@@ -50,15 +50,57 @@ class MeasurementPlanTable:
 def _merge_device_names_vocab(
     head: MeasurementTable,
     tail: MeasurementTable,
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    """合并两张量测表的 device_names 词典并重映射 tail 的 device_name_id 偏移，杜绝词典截断或串号。"""
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[Dict[str, int]]]:
+    """合并两张量测表的 device_names 词典并重映射 tail 的 device_name_id 偏移，杜绝词典截断或串号。
+
+    支持：
+    - 单侧空表零重映射直通；
+    - 两侧共享同一词典对象 O(1) 拼接；
+    - 复用 head 上缓存的词典反向索引表，实现连续拼接的 O(|tail_vocab|) 增量合并。
+    """
     h_vocab = getattr(head, "device_names", None)
     t_vocab = getattr(tail, "device_names", None)
     h_id = getattr(head, "device_name_id", None)
     t_id = getattr(tail, "device_name_id", None)
     if h_vocab is None and t_vocab is None:
-        return None, _concat_optional_int_field(head, tail, "device_name_id")
-    vocab_list = []
+        return None, _concat_optional_int_field(head, tail, "device_name_id"), None
+
+    n_h = int(head.idx.size)
+    n_t = int(tail.idx.size)
+
+    # 快速路径 1：同词典对象直接拼接（无需重建词典映射）
+    if (
+        h_vocab is not None
+        and h_vocab is t_vocab
+        and h_id is not None
+        and t_id is not None
+    ):
+        h_ids = np.asarray(h_id, dtype=np.int64)
+        t_ids = np.asarray(t_id, dtype=np.int64)
+        if h_ids.size == n_h and t_ids.size == n_t:
+            v_arr = np.asarray(h_vocab, dtype=object)
+            cached_map = getattr(head, "_device_names_vocab_map", None)
+            if not isinstance(cached_map, dict) or len(cached_map) != int(v_arr.size):
+                cached_map = None
+            return v_arr, np.concatenate((h_ids, t_ids)), cached_map
+
+    # 快速路径 2：一侧为空且另一侧已有合法词典与 id，直接透传
+    if n_h == 0 and t_vocab is not None and t_id is not None:
+        t_ids = np.asarray(t_id, dtype=np.int64)
+        t_v = np.asarray(t_vocab, dtype=object)
+        if t_ids.size == n_t and t_v.size > 0:
+            t_map = getattr(tail, "_device_names_vocab_map", None)
+            if isinstance(t_map, dict) and len(t_map) == int(t_v.size):
+                return t_v, t_ids.copy(), dict(t_map)
+    if n_t == 0 and h_vocab is not None and h_id is not None:
+        h_ids = np.asarray(h_id, dtype=np.int64)
+        h_v = np.asarray(h_vocab, dtype=object)
+        if h_ids.size == n_h and h_v.size > 0:
+            h_map = getattr(head, "_device_names_vocab_map", None)
+            if isinstance(h_map, dict) and len(h_map) == int(h_v.size):
+                return h_v, h_ids.copy(), dict(h_map)
+
+    vocab_list: list = []
     vocab_map: Dict[str, int] = {}
 
     def _intern(name_str: str) -> int:
@@ -69,30 +111,54 @@ def _merge_device_names_vocab(
             vocab_list.append(name_str)
         return idx_v
 
-    def _remap_side(tbl: MeasurementTable, vocab_arr, id_arr) -> np.ndarray:
+    def _remap_side(tbl: MeasurementTable, vocab_arr, id_arr, *, allow_prefix_reuse: bool = False) -> np.ndarray:
         n_s = int(tbl.idx.size)
-        out = np.full(n_s, -1, dtype=np.int64)
         if n_s == 0:
-            return out
+            return np.empty(0, dtype=np.int64)
         if vocab_arr is not None and id_arr is not None:
-            v_list = [str(x) for x in np.asarray(vocab_arr, dtype=object).tolist()]
             ids = np.asarray(id_arr, dtype=np.int64)
-            if ids.size == n_s and v_list:
-                remap = np.asarray([_intern(s) for s in v_list], dtype=np.int64)
-                ok = (ids >= 0) & (ids < remap.size)
+            v_arr = np.asarray(vocab_arr, dtype=object)
+            n_v = int(v_arr.size)
+            if ids.size == n_s and n_v > 0:
+                # 若 head 词典已有唯一映射缓存，直接作为前缀复用，跳过全表 _intern 与重映射
+                if allow_prefix_reuse and not vocab_list:
+                    h_cached = getattr(tbl, "_device_names_vocab_map", None)
+                    if isinstance(h_cached, dict) and len(h_cached) == n_v:
+                        vocab_list.extend(v_arr.tolist())
+                        vocab_map.update(h_cached)
+                        out = np.where((ids >= 0) & (ids < n_v), ids, -1)
+                        return out
+                v_raw = v_arr.tolist()
+                remap = np.empty(n_v, dtype=np.int64)
+                for i_v, raw_s in enumerate(v_raw):
+                    s = raw_s if type(raw_s) is str else str(raw_s)
+                    idx_v = vocab_map.get(s)
+                    if idx_v is None:
+                        idx_v = len(vocab_list)
+                        vocab_map[s] = idx_v
+                        vocab_list.append(s)
+                    remap[i_v] = idx_v
+                # 若恒等映射（0..n_v-1）且无需重排，省去一次大表 gather
+                if allow_prefix_reuse and len(vocab_list) == n_v:
+                    return np.where((ids >= 0) & (ids < n_v), ids, -1)
+                out = np.full(n_s, -1, dtype=np.int64)
+                ok = (ids >= 0) & (ids < n_v)
                 if np.any(ok):
                     out[ok] = remap[ids[ok]]
                 return out
+        out = np.full(n_s, -1, dtype=np.int64)
         dn_obj = np.asarray(getattr(tbl, "device_name", ()), dtype=object)
         if dn_obj.size == n_s:
             for k_i, val in enumerate(dn_obj.tolist()):
-                if val is not None and str(val) != "":
-                    out[k_i] = _intern(str(val))
+                if val is not None:
+                    s = val if type(val) is str else str(val)
+                    if s != "":
+                        out[k_i] = _intern(s)
         return out
 
-    h_out = _remap_side(head, h_vocab, h_id)
-    t_out = _remap_side(tail, t_vocab, t_id)
-    return np.asarray(vocab_list, dtype=object), np.concatenate((h_out, t_out))
+    h_out = _remap_side(head, h_vocab, h_id, allow_prefix_reuse=True)
+    t_out = _remap_side(tail, t_vocab, t_id, allow_prefix_reuse=False)
+    return np.asarray(vocab_list, dtype=object), np.concatenate((h_out, t_out)), vocab_map
 
 
 def _concat_prefilter_reason(head: MeasurementTable, tail: MeasurementTable) -> Optional[np.ndarray]:
@@ -132,7 +198,7 @@ def _concat_normalized_row_mask(head: MeasurementTable, tail: MeasurementTable) 
 
 
 def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) -> MeasurementTable:
-    merged_vocab, merged_dn_id = _merge_device_names_vocab(head, tail)
+    merged_vocab, merged_dn_id, merged_vocab_map = _merge_device_names_vocab(head, tail)
     h_dp = getattr(head, "device_pos", None)
     t_dp = getattr(tail, "device_pos", None)
     if h_dp is not None and t_dp is not None:
@@ -161,12 +227,161 @@ def concat_measurement_tables(head: MeasurementTable, tail: MeasurementTable) ->
         device_pos=merged_dp,
         device_names=merged_vocab,
     )
+    if merged_vocab_map is not None:
+        setattr(out, "_device_names_vocab_map", merged_vocab_map)
     merged_reason = _concat_prefilter_reason(head, tail)
     if merged_reason is not None:
         setattr(out, "prefilter_reason", merged_reason)
     merged_norm_mask = _concat_normalized_row_mask(head, tail)
     if merged_norm_mask is not None:
         setattr(out, "_normalized_row_mask", merged_norm_mask)
+    return out
+
+
+def concat_many_measurement_tables(tables: Sequence[MeasurementTable]) -> MeasurementTable:
+    """一次性批量拼接多张量测表，消除循环两两拼接带来的 O(K^2) 词典重建与数组重复拷贝。"""
+    non_empty = [t for t in tables if t is not None and int(t.idx.size) > 0]
+    if not non_empty:
+        return measurement_table_from_measurements(MeasurementList())
+    if len(non_empty) == 1:
+        # 保持与 concat_measurement_tables(empty, t) 一致的独立副本语义
+        return concat_measurement_tables(measurement_table_from_measurements(MeasurementList()), non_empty[0])
+
+    # 1) 一次性合并 device_names 词典与 device_name_id
+    any_vocab = any(getattr(t, "device_names", None) is not None for t in non_empty)
+    merged_vocab: Optional[np.ndarray] = None
+    merged_vocab_map: Optional[Dict[str, int]] = None
+    if any_vocab:
+        vocab_list: list = []
+        vocab_map: Dict[str, int] = {}
+        dn_id_chunks = []
+        for tbl in non_empty:
+            n_s = int(tbl.idx.size)
+            v_arr = getattr(tbl, "device_names", None)
+            id_arr = getattr(tbl, "device_name_id", None)
+            if v_arr is not None and id_arr is not None:
+                ids = np.asarray(id_arr, dtype=np.int64)
+                v_obj = np.asarray(v_arr, dtype=object)
+                n_v = int(v_obj.size)
+                if ids.size == n_s and n_v > 0:
+                    if not vocab_list:
+                        h_cached = getattr(tbl, "_device_names_vocab_map", None)
+                        if isinstance(h_cached, dict) and len(h_cached) == n_v:
+                            vocab_list.extend(v_obj.tolist())
+                            vocab_map.update(h_cached)
+                            dn_id_chunks.append(np.where((ids >= 0) & (ids < n_v), ids, -1))
+                            continue
+                    remap = np.empty(n_v, dtype=np.int64)
+                    for i_v, raw_s in enumerate(v_obj.tolist()):
+                        s = raw_s if type(raw_s) is str else str(raw_s)
+                        idx_v = vocab_map.get(s)
+                        if idx_v is None:
+                            idx_v = len(vocab_list)
+                            vocab_map[s] = idx_v
+                            vocab_list.append(s)
+                        remap[i_v] = idx_v
+                    out_ids = np.full(n_s, -1, dtype=np.int64)
+                    ok = (ids >= 0) & (ids < n_v)
+                    if np.any(ok):
+                        out_ids[ok] = remap[ids[ok]]
+                    dn_id_chunks.append(out_ids)
+                    continue
+            out_ids = np.full(n_s, -1, dtype=np.int64)
+            dn_obj = np.asarray(getattr(tbl, "device_name", ()), dtype=object)
+            if dn_obj.size == n_s:
+                for k_i, val in enumerate(dn_obj.tolist()):
+                    if val is not None:
+                        s = val if type(val) is str else str(val)
+                        if s != "":
+                            idx_v = vocab_map.get(s)
+                            if idx_v is None:
+                                idx_v = len(vocab_list)
+                                vocab_map[s] = idx_v
+                                vocab_list.append(s)
+                            out_ids[k_i] = idx_v
+            dn_id_chunks.append(out_ids)
+        merged_vocab = np.asarray(vocab_list, dtype=object)
+        merged_dn_id = np.concatenate(dn_id_chunks)
+        merged_vocab_map = vocab_map
+    else:
+        if all(
+            getattr(t, "device_name_id", None) is not None
+            and int(np.asarray(getattr(t, "device_name_id")).size) == int(t.idx.size)
+            for t in non_empty
+        ):
+            merged_dn_id = np.concatenate([np.asarray(t.device_name_id, dtype=np.int64) for t in non_empty])
+        else:
+            merged_dn_id = None
+
+    def _concat_many_opt_obj(field_name: str) -> np.ndarray:
+        from model.meas_model import _materialize_optional_object_field
+        arrs = [np.asarray(getattr(t, field_name), dtype=object) for t in non_empty]
+        if all(a.size == 0 for a in arrs):
+            return np.asarray([], dtype=object)
+        filled = [
+            a if a.size == int(t.idx.size) else _materialize_optional_object_field(t, field_name)
+            for t, a in zip(non_empty, arrs)
+        ]
+        return np.concatenate(filled)
+
+    def _concat_many_opt_int(field_name: str):
+        vals = [getattr(t, field_name, None) for t in non_empty]
+        if all(v is None for v in vals):
+            return None
+        if field_name == "device_pos":
+            # 与 concat_measurement_tables 一致：全部非空表都具备 device_pos 时才拼接，否则返回 None
+            if not all(v is not None for v in vals):
+                return None
+            return np.concatenate([np.asarray(v, dtype=np.int64) for v in vals])
+        fill_val = 0 if field_name == "meas_type_code" else -1
+        out_dtype = np.int16 if field_name == "meas_type_code" else np.int64
+        filled = [
+            np.full(int(t.idx.size), fill_val, dtype=out_dtype) if v is None else np.asarray(v, dtype=out_dtype)
+            for t, v in zip(non_empty, vals)
+        ]
+        return np.concatenate(filled)
+
+    out = MeasurementTable(
+        idx=np.concatenate([t.idx for t in non_empty]),
+        name=_concat_many_opt_obj("name"),
+        device_type=_concat_many_opt_obj("device_type"),
+        device_name=_concat_many_opt_obj("device_name"),
+        meas_type=_concat_many_opt_obj("meas_type"),
+        weight=np.concatenate([t.weight for t in non_empty]),
+        valid=np.concatenate([t.valid for t in non_empty]),
+        value=np.concatenate([t.value for t in non_empty]),
+        device_type_code=np.concatenate([t.device_type_code for t in non_empty]),
+        angle_mask=np.concatenate([t.angle_mask for t in non_empty]),
+        status_code=np.concatenate([measurement_table_status_code(t) for t in non_empty]),
+        rows_by_device_type_code=None,
+        device_name_id=merged_dn_id,
+        meas_type_code=_concat_many_opt_int("meas_type_code"),
+        device_pos=_concat_many_opt_int("device_pos"),
+        device_names=merged_vocab,
+    )
+    if merged_vocab_map is not None:
+        setattr(out, "_device_names_vocab_map", merged_vocab_map)
+    if any(getattr(t, "prefilter_reason", None) is not None for t in non_empty):
+        r_chunks = []
+        for t in non_empty:
+            r_raw = getattr(t, "prefilter_reason", None)
+            r_arr = np.asarray(r_raw, dtype=object) if r_raw is not None else np.full(int(t.idx.size), "", dtype=object)
+            if r_arr.size != int(t.idx.size):
+                r_arr = np.full(int(t.idx.size), "", dtype=object)
+            r_chunks.append(r_arr)
+        setattr(out, "prefilter_reason", np.concatenate(r_chunks))
+    if any(getattr(t, "_normalized_row_mask", None) is not None for t in non_empty):
+        m_chunks = []
+        for t in non_empty:
+            m_raw = getattr(t, "_normalized_row_mask", None)
+            if m_raw is not None:
+                m_arr = np.asarray(m_raw, dtype=bool)
+                if m_arr.size != int(t.idx.size):
+                    m_arr = np.full(int(t.idx.size), bool(getattr(t, "normalized", False)), dtype=bool)
+            else:
+                m_arr = np.full(int(t.idx.size), bool(getattr(t, "normalized", False)), dtype=bool)
+            m_chunks.append(m_arr)
+        setattr(out, "_normalized_row_mask", np.concatenate(m_chunks))
     return out
 
 

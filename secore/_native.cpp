@@ -3303,6 +3303,866 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
     Py_RETURN_TRUE;
 }
 
+// ============================================================================
+// 15. C++17 单侧 C^1 保正迎风热混合完整残差核（含非注入滞止闭合项）
+// ============================================================================
+static PyObject* py_eval_fluid_upwind_mix_full(PyObject*, PyObject* args) {
+    PyObject *obj_x = nullptr, *obj_flow = nullptr, *obj_he_k = nullptr, *obj_he_edge = nullptr;
+    PyObject *obj_he_sign = nullptr, *obj_self_col = nullptr, *obj_other_col = nullptr;
+    PyObject *obj_he_loss = nullptr, *obj_he_amb = nullptr, *obj_non_inj = nullptr, *obj_out = nullptr;
+    double eps_q = 1.0e-3, eps_gate = 1.0e-6, m_reg = 1.0e-3;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOOOOddd",
+            &obj_x, &obj_flow, &obj_he_k, &obj_he_edge, &obj_he_sign,
+            &obj_self_col, &obj_other_col, &obj_he_loss, &obj_he_amb, &obj_non_inj, &obj_out,
+            &eps_q, &eps_gate, &m_reg)) {
+        return nullptr;
+    }
+    if (!(eps_q > 0.0) || !(m_reg > 0.0) || !(eps_gate >= 0.0) ||
+        !std::isfinite(eps_q) || !std::isfinite(m_reg) || !std::isfinite(eps_gate)) {
+        PyErr_SetString(PyExc_ValueError, "eps_q and m_reg must be positive finite values");
+        return nullptr;
+    }
+    PyBufGuard g_x, g_fl, g_hk, g_he, g_hs, g_sc, g_oc, g_hl, g_ha, g_ni, g_out;
+    if (!g_x.acquire(obj_x, PyBUF_C_CONTIGUOUS) ||
+        !g_fl.acquire(obj_flow, PyBUF_C_CONTIGUOUS) ||
+        !g_hk.acquire(obj_he_k, PyBUF_C_CONTIGUOUS) ||
+        !g_he.acquire(obj_he_edge, PyBUF_C_CONTIGUOUS) ||
+        !g_hs.acquire(obj_he_sign, PyBUF_C_CONTIGUOUS) ||
+        !g_sc.acquire(obj_self_col, PyBUF_C_CONTIGUOUS) ||
+        !g_oc.acquire(obj_other_col, PyBUF_C_CONTIGUOUS) ||
+        !g_hl.acquire(obj_he_loss, PyBUF_C_CONTIGUOUS) ||
+        !g_ha.acquire(obj_he_amb, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool has_non_inj = (obj_non_inj != Py_None);
+    if (has_non_inj && !g_ni.acquire(obj_non_inj, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int32View he_k, he_edge, self_col, other_col;
+    if (!he_k.bind(g_hk.view, "he_k") ||
+        !he_edge.bind(g_he.view, "he_edge") ||
+        !self_col.bind(g_sc.view, "self_col") ||
+        !other_col.bind(g_oc.view, "other_col")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_x.view) || !buf_is_1d_float64(g_fl.view) || !buf_is_1d_float64(g_hs.view) ||
+        !buf_is_1d_float64(g_hl.view) || !buf_is_1d_float64(g_ha.view) || !buf_is_1d_float64(g_out.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_upwind_mix_full");
+        return nullptr;
+    }
+    if (has_non_inj && !buf_is_1d_bool_or_u8(g_ni.view)) {
+        PyErr_SetString(PyExc_ValueError, "row_non_injector must be 1D bool/uint8");
+        return nullptr;
+    }
+    const int64_t K = self_col.size;
+    const int64_t E = he_k.size;
+    const int64_t x_len = static_cast<int64_t>(g_x.view.len / 8);
+    const int64_t fl_len = static_cast<int64_t>(g_fl.view.len / 8);
+    if (he_edge.size != E || static_cast<int64_t>(g_hs.view.len / 8) != E || other_col.size != E ||
+        static_cast<int64_t>(g_hl.view.len / 8) != E || static_cast<int64_t>(g_ha.view.len / 8) != E ||
+        static_cast<int64_t>(g_out.view.len / 8) != K ||
+        (has_non_inj && static_cast<int64_t>(g_ni.view.len) != K)) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in eval_fluid_upwind_mix_full");
+        return nullptr;
+    }
+    const double* x = static_cast<const double*>(g_x.view.buf);
+    const double* flow = static_cast<const double*>(g_fl.view.buf);
+    const double* he_sign = static_cast<const double*>(g_hs.view.buf);
+    const double* he_loss = static_cast<const double*>(g_hl.view.buf);
+    const double* he_amb = static_cast<const double*>(g_ha.view.buf);
+    const uint8_t* non_inj = has_non_inj ? static_cast<const uint8_t*>(g_ni.view.buf) : nullptr;
+    double* out = static_cast<double*>(g_out.view.buf);
+
+    bool bounds_ok = true;
+    bool alloc_failed = false;
+    auto calc_w = [eps_q](double q) noexcept -> double {
+        if (q >= eps_q) return q;
+        const double t = q / eps_q;
+        return q * (t * t) * (3.0 - 2.0 * t);
+    };
+    auto calc_m_tilde = [m_reg](double q) noexcept -> double {
+        if (q >= m_reg) return q;
+        const double r = q / m_reg;
+        return 0.5 * m_reg * (1.0 + r * r);
+    };
+
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        for (int64_t k = 0; k < K; ++k) {
+            if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if (bounds_ok) {
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const int64_t k = he_k.ptr[idx];
+                const int64_t ed = he_edge.ptr[idx];
+                const int64_t oc = other_col.ptr[idx];
+                if (k < 0 || k >= K || ed < 0 || ed >= fl_len || oc < 0 || oc >= x_len) {
+                    bounds_ok = false;
+                    break;
+                }
+            }
+        }
+        if (bounds_ok) {
+            bool any_non_inj = false;
+            if (has_non_inj) {
+                for (int64_t k = 0; k < K; ++k) {
+                    if (non_inj[k] != 0) {
+                        any_non_inj = true;
+                        break;
+                    }
+                }
+            }
+            std::vector<double> w_up_sum(static_cast<size_t>(K), 0.0);
+            std::vector<double> num_up_sum(static_cast<size_t>(K), 0.0);
+            std::vector<double> w_out_sum;
+            std::vector<double> num_out_sum;
+            if (any_non_inj) {
+                w_out_sum.assign(static_cast<size_t>(K), 0.0);
+                num_out_sum.assign(static_cast<size_t>(K), 0.0);
+            }
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const size_t k = static_cast<size_t>(he_k.ptr[idx]);
+                const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
+                if (std::isnan(q_in)) {
+                    w_up_sum[k] = q_in;
+                    num_up_sum[k] = q_in;
+                    if (any_non_inj) {
+                        w_out_sum[k] = q_in;
+                        num_out_sum[k] = q_in;
+                    }
+                    continue;
+                }
+                if (q_in > 0.0) {
+                    const double w_up = calc_w(q_in);
+                    if (std::isnan(w_up) || w_up > 0.0) {
+                        const double u_self = x[self_col.ptr[k]];
+                        const double u_other = x[other_col.ptr[idx]];
+                        const double m_tilde = calc_m_tilde(q_in);
+                        const double em1 = std::expm1(-he_loss[idx] / m_tilde);
+                        const double delta = (u_self - u_other) - em1 * (u_other - he_amb[idx]);
+                        w_up_sum[k] += w_up;
+                        num_up_sum[k] += w_up * delta;
+                    }
+                } else if (any_non_inj && q_in < 0.0 && non_inj[k] != 0) {
+                    const double q_out = -q_in;
+                    const double w_out = calc_w(q_out);
+                    if (std::isnan(w_out) || w_out > 0.0) {
+                        const double u_self = x[self_col.ptr[k]];
+                        const double u_other = x[other_col.ptr[idx]];
+                        w_out_sum[k] += w_out;
+                        num_out_sum[k] += w_out * (u_self - u_other);
+                    }
+                }
+            }
+            for (int64_t k = 0; k < K; ++k) {
+                const size_t ks = static_cast<size_t>(k);
+                const double w_node = w_up_sum[ks] + eps_gate;
+                double base_r = 0.0;
+                if (std::isnan(w_node) || std::isnan(num_up_sum[ks])) {
+                    base_r = std::numeric_limits<double>::quiet_NaN();
+                } else if (w_node > 0.0) {
+                    base_r = num_up_sum[ks] / w_node;
+                }
+                if (any_non_inj && non_inj[k] != 0) {
+                    const double d_out = w_out_sum[ks] + eps_gate;
+                    double g_out = 0.0;
+                    if (std::isnan(d_out) || std::isnan(num_out_sum[ks])) {
+                        g_out = std::numeric_limits<double>::quiet_NaN();
+                    } else if (d_out > 0.0) {
+                        g_out = num_out_sum[ks] / d_out;
+                    }
+                    const double gamma = (w_node > 0.0) ? (eps_gate / w_node) : 0.0;
+                    out[k] = base_r + gamma * g_out;
+                } else {
+                    out[k] = base_r;
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
+    Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_fluid_upwind_mix_full");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 16. C++17 单侧 C^1 保正迎风热混合精确解析雅可比单遍核
+//     输出: df_du_self[K], df_du_other[E], df_dq[E]
+// ============================================================================
+static PyObject* py_jac_fluid_upwind_mix(PyObject*, PyObject* args) {
+    PyObject *obj_x = nullptr, *obj_flow = nullptr, *obj_he_k = nullptr, *obj_he_edge = nullptr;
+    PyObject *obj_he_sign = nullptr, *obj_self_col = nullptr, *obj_other_col = nullptr;
+    PyObject *obj_he_loss = nullptr, *obj_he_amb = nullptr, *obj_non_inj = nullptr;
+    PyObject *obj_df_self = nullptr, *obj_df_other = nullptr, *obj_df_dq = nullptr;
+    double eps_q = 1.0e-3, eps_gate = 1.0e-6, m_reg = 1.0e-3;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOOOOOOddd",
+            &obj_x, &obj_flow, &obj_he_k, &obj_he_edge, &obj_he_sign,
+            &obj_self_col, &obj_other_col, &obj_he_loss, &obj_he_amb, &obj_non_inj,
+            &obj_df_self, &obj_df_other, &obj_df_dq,
+            &eps_q, &eps_gate, &m_reg)) {
+        return nullptr;
+    }
+    if (!(eps_q > 0.0) || !(m_reg > 0.0) || !(eps_gate >= 0.0) ||
+        !std::isfinite(eps_q) || !std::isfinite(m_reg) || !std::isfinite(eps_gate)) {
+        PyErr_SetString(PyExc_ValueError, "eps_q and m_reg must be positive finite values");
+        return nullptr;
+    }
+    PyBufGuard g_x, g_fl, g_hk, g_he, g_hs, g_sc, g_oc, g_hl, g_ha, g_ni;
+    PyBufGuard g_ds, g_do, g_dq;
+    if (!g_x.acquire(obj_x, PyBUF_C_CONTIGUOUS) ||
+        !g_fl.acquire(obj_flow, PyBUF_C_CONTIGUOUS) ||
+        !g_hk.acquire(obj_he_k, PyBUF_C_CONTIGUOUS) ||
+        !g_he.acquire(obj_he_edge, PyBUF_C_CONTIGUOUS) ||
+        !g_hs.acquire(obj_he_sign, PyBUF_C_CONTIGUOUS) ||
+        !g_sc.acquire(obj_self_col, PyBUF_C_CONTIGUOUS) ||
+        !g_oc.acquire(obj_other_col, PyBUF_C_CONTIGUOUS) ||
+        !g_hl.acquire(obj_he_loss, PyBUF_C_CONTIGUOUS) ||
+        !g_ha.acquire(obj_he_amb, PyBUF_C_CONTIGUOUS) ||
+        !g_ds.acquire(obj_df_self, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_do.acquire(obj_df_other, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_dq.acquire(obj_df_dq, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool has_non_inj = (obj_non_inj != Py_None);
+    if (has_non_inj && !g_ni.acquire(obj_non_inj, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int32View he_k, he_edge, self_col, other_col;
+    if (!he_k.bind(g_hk.view, "he_k") ||
+        !he_edge.bind(g_he.view, "he_edge") ||
+        !self_col.bind(g_sc.view, "self_col") ||
+        !other_col.bind(g_oc.view, "other_col")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_x.view) || !buf_is_1d_float64(g_fl.view) || !buf_is_1d_float64(g_hs.view) ||
+        !buf_is_1d_float64(g_hl.view) || !buf_is_1d_float64(g_ha.view) ||
+        !buf_is_1d_float64(g_ds.view) || !buf_is_1d_float64(g_do.view) || !buf_is_1d_float64(g_dq.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in jac_fluid_upwind_mix");
+        return nullptr;
+    }
+    if (has_non_inj && !buf_is_1d_bool_or_u8(g_ni.view)) {
+        PyErr_SetString(PyExc_ValueError, "row_non_injector must be 1D bool/uint8");
+        return nullptr;
+    }
+    const int64_t K = self_col.size;
+    const int64_t E = he_k.size;
+    const int64_t x_len = static_cast<int64_t>(g_x.view.len / 8);
+    const int64_t fl_len = static_cast<int64_t>(g_fl.view.len / 8);
+    if (he_edge.size != E || static_cast<int64_t>(g_hs.view.len / 8) != E || other_col.size != E ||
+        static_cast<int64_t>(g_hl.view.len / 8) != E || static_cast<int64_t>(g_ha.view.len / 8) != E ||
+        static_cast<int64_t>(g_ds.view.len / 8) != K ||
+        static_cast<int64_t>(g_do.view.len / 8) != E ||
+        static_cast<int64_t>(g_dq.view.len / 8) != E ||
+        (has_non_inj && static_cast<int64_t>(g_ni.view.len) != K)) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in jac_fluid_upwind_mix");
+        return nullptr;
+    }
+    const double* x = static_cast<const double*>(g_x.view.buf);
+    const double* flow = static_cast<const double*>(g_fl.view.buf);
+    const double* he_sign = static_cast<const double*>(g_hs.view.buf);
+    const double* he_loss = static_cast<const double*>(g_hl.view.buf);
+    const double* he_amb = static_cast<const double*>(g_ha.view.buf);
+    const uint8_t* non_inj = has_non_inj ? static_cast<const uint8_t*>(g_ni.view.buf) : nullptr;
+    double* df_self = static_cast<double*>(g_ds.view.buf);
+    double* df_other = static_cast<double*>(g_do.view.buf);
+    double* df_dq = static_cast<double*>(g_dq.view.buf);
+
+    bool bounds_ok = true;
+    bool alloc_failed = false;
+
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        for (int64_t k = 0; k < K; ++k) {
+            if (self_col.ptr[k] < 0 || self_col.ptr[k] >= x_len) {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if (bounds_ok) {
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const int64_t k = he_k.ptr[idx];
+                const int64_t ed = he_edge.ptr[idx];
+                const int64_t oc = other_col.ptr[idx];
+                if (k < 0 || k >= K || ed < 0 || ed >= fl_len || oc < 0 || oc >= x_len) {
+                    bounds_ok = false;
+                    break;
+                }
+            }
+        }
+        if (bounds_ok) {
+            bool any_non_inj = false;
+            if (has_non_inj) {
+                for (int64_t k = 0; k < K; ++k) {
+                    if (non_inj[k] != 0) {
+                        any_non_inj = true;
+                        break;
+                    }
+                }
+            }
+            const size_t Ku = static_cast<size_t>(K);
+            const size_t Eu = static_cast<size_t>(E);
+            std::vector<double> W_up(Ku, 0.0);
+            std::vector<double> num_up(Ku, 0.0);
+            std::vector<double> W_out, num_out, g_out, gamma;
+            if (any_non_inj) {
+                W_out.assign(Ku, 0.0);
+                num_out.assign(Ku, 0.0);
+                g_out.assign(Ku, 0.0);
+                gamma.assign(Ku, 0.0);
+            }
+            // 缓存每条边的中间量（避免第二遍重算 expm1）
+            std::vector<double> edge_w_up(Eu, 0.0);
+            std::vector<double> edge_dw_up(Eu, 0.0);
+            std::vector<double> edge_alpha(Eu, 0.0);
+            std::vector<double> edge_delta(Eu, 0.0);
+            std::vector<double> edge_w_du_dqin(Eu, 0.0);
+            std::vector<double> edge_w_out;
+            std::vector<double> edge_dw_out;
+            if (any_non_inj) {
+                edge_w_out.assign(Eu, 0.0);
+                edge_dw_out.assign(Eu, 0.0);
+            }
+
+            // 第一遍：仅对活跃方向计算 expm1/权重，并按节点归约
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const size_t ei = static_cast<size_t>(idx);
+                const size_t k = static_cast<size_t>(he_k.ptr[idx]);
+                const double q_in = flow[he_edge.ptr[idx]] * he_sign[idx];
+                if (q_in > 0.0) {
+                    double w_up = q_in;
+                    double dw = 1.0;
+                    if (q_in < eps_q) {
+                        const double t = q_in / eps_q;
+                        const double t2 = t * t;
+                        w_up = q_in * t2 * (3.0 - 2.0 * t);
+                        dw = t2 * (9.0 - 8.0 * t);
+                    }
+                    if (w_up > 0.0) {
+                        double m_tilde = q_in;
+                        double dm = 1.0;
+                        if (q_in < m_reg) {
+                            const double r = q_in / m_reg;
+                            m_tilde = 0.5 * m_reg * (1.0 + r * r);
+                            dm = r;
+                        }
+                        const double u_self = x[self_col.ptr[k]];
+                        const double u_other = x[other_col.ptr[idx]];
+                        const double loss = he_loss[idx];
+                        const double em1 = std::expm1(-loss / m_tilde);
+                        const double alpha = 1.0 + em1;
+                        const double d_amb = u_other - he_amb[idx];
+                        const double delta = (u_self - u_other) - em1 * d_amb;
+                        edge_w_up[ei] = w_up;
+                        edge_dw_up[ei] = dw;
+                        edge_alpha[ei] = alpha;
+                        edge_delta[ei] = delta;
+                        edge_w_du_dqin[ei] = w_up * alpha * loss * (dm / (m_tilde * m_tilde)) * d_amb;
+                        W_up[k] += w_up;
+                        num_up[k] += w_up * delta;
+                    }
+                } else if (any_non_inj && q_in < 0.0) {
+                    const double q_out = -q_in;
+                    double w_o = q_out;
+                    double dw_o = 1.0;
+                    if (q_out < eps_q) {
+                        const double t = q_out / eps_q;
+                        const double t2 = t * t;
+                        w_o = q_out * t2 * (3.0 - 2.0 * t);
+                        dw_o = t2 * (9.0 - 8.0 * t);
+                    }
+                    if (w_o > 0.0) {
+                        edge_w_out[ei] = w_o;
+                        edge_dw_out[ei] = dw_o;
+                        W_out[k] += w_o;
+                        const double u_self = x[self_col.ptr[k]];
+                        const double u_other = x[other_col.ptr[idx]];
+                        num_out[k] += w_o * (u_self - u_other);
+                    }
+                }
+            }
+
+            std::vector<double> W_node(Ku, 0.0);
+            std::vector<double> f_total(Ku, 0.0);
+            for (int64_t k = 0; k < K; ++k) {
+                const size_t ks = static_cast<size_t>(k);
+                const double wn = W_up[ks] + eps_gate;
+                W_node[ks] = wn;
+                const double f_n = (wn > 0.0) ? (num_up[ks] / wn) : 0.0;
+                double ds_val = (wn > 0.0) ? (W_up[ks] / wn) : 0.0;
+                double ft = f_n;
+                if (any_non_inj && non_inj[k] != 0) {
+                    const double d_o = W_out[ks] + eps_gate;
+                    const double go = (d_o > 0.0) ? (num_out[ks] / d_o) : 0.0;
+                    const double gm = (wn > 0.0) ? (eps_gate / wn) : 0.0;
+                    g_out[ks] = go;
+                    gamma[ks] = gm;
+                    ft = f_n + gm * go;
+                    ds_val += gm * ((d_o > 0.0) ? (W_out[ks] / d_o) : 0.0);
+                }
+                f_total[ks] = ft;
+                df_self[k] = ds_val;
+            }
+
+            // 第二遍：写出 df_du_other 与 df_dq
+            for (int64_t idx = 0; idx < E; ++idx) {
+                const size_t ei = static_cast<size_t>(idx);
+                const size_t k = static_cast<size_t>(he_k.ptr[idx]);
+                const double wn = W_node[k];
+                const double w_up = edge_w_up[ei];
+                double d_other = 0.0;
+                double d_q = 0.0;
+                if (w_up > 0.0 && wn > 0.0) {
+                    d_other = -(w_up / wn) * edge_alpha[ei];
+                    d_q = he_sign[idx] * (edge_dw_up[ei] * (edge_delta[ei] - f_total[k]) - edge_w_du_dqin[ei]) / wn;
+                }
+                if (any_non_inj && non_inj[k] != 0) {
+                    const double gm = gamma[k];
+                    const double w_o = edge_w_out[ei];
+                    const double d_o = W_out[k] + eps_gate;
+                    if (gm > 0.0 && w_o > 0.0 && d_o > 0.0) {
+                        d_other -= gm * (w_o / d_o);
+                        const double delta_o = x[self_col.ptr[k]] - x[other_col.ptr[idx]];
+                        d_q -= he_sign[idx] * gm * edge_dw_out[ei] * (delta_o - g_out[k]) / d_o;
+                    }
+                }
+                df_other[idx] = d_other;
+                df_dq[idx] = d_q;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
+    Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in jac_fluid_upwind_mix");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 17. C++17 无源管段本构流量与解析导数单遍核
+//     mode=1: 混合光滑本构 q*sqrt(q^2+q_s^2) = c^2*delta
+//     mode=0: 经典势差光滑本构 cond*delta / sqrt(hypot(delta, delta_s))
+// ============================================================================
+static PyObject* py_eval_fluid_classic_passive_flow(PyObject*, PyObject* args) {
+    PyObject *obj_pot = nullptr, *obj_ei = nullptr, *obj_ej = nullptr, *obj_cond = nullptr;
+    PyObject *obj_q = nullptr, *obj_dq = nullptr;
+    double param = 0.0;
+    int mode = 1;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOdi",
+            &obj_pot, &obj_ei, &obj_ej, &obj_cond, &obj_q, &obj_dq, &param, &mode)) {
+        return nullptr;
+    }
+    PyBufGuard g_pot, g_ei, g_ej, g_c, g_q, g_dq;
+    if (!g_pot.acquire(obj_pot, PyBUF_C_CONTIGUOUS) ||
+        !g_ei.acquire(obj_ei, PyBUF_C_CONTIGUOUS) ||
+        !g_ej.acquire(obj_ej, PyBUF_C_CONTIGUOUS) ||
+        !g_c.acquire(obj_cond, PyBUF_C_CONTIGUOUS) ||
+        !g_q.acquire(obj_q, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_dq.acquire(obj_dq, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int32View ei, ej;
+    if (!ei.bind(g_ei.view, "ei") || !ej.bind(g_ej.view, "ej")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_pot.view) || !buf_is_1d_float64(g_c.view) ||
+        !buf_is_1d_float64(g_q.view) || !buf_is_1d_float64(g_dq.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_classic_passive_flow");
+        return nullptr;
+    }
+    const int64_t m = ei.size;
+    const int64_t n_pot = static_cast<int64_t>(g_pot.view.len / 8);
+    if (ej.size != m || static_cast<int64_t>(g_c.view.len / 8) != m ||
+        static_cast<int64_t>(g_q.view.len / 8) != m || static_cast<int64_t>(g_dq.view.len / 8) != m) {
+        PyErr_SetString(PyExc_ValueError, "mismatched lengths in eval_fluid_classic_passive_flow");
+        return nullptr;
+    }
+    const double* pot = static_cast<const double*>(g_pot.view.buf);
+    const double* cond = static_cast<const double*>(g_c.view.buf);
+    double* q_out = static_cast<double*>(g_q.view.buf);
+    double* dq_out = static_cast<double*>(g_dq.view.buf);
+    bool bounds_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        if (ei.ptr[k] < 0 || ei.ptr[k] >= n_pot || ej.ptr[k] < 0 || ej.ptr[k] >= n_pot) {
+            bounds_ok = false;
+            break;
+        }
+    }
+    if (bounds_ok) {
+        if (mode == 1) {
+            const double qs2 = param * param;
+            for (int64_t k = 0; k < m; ++k) {
+                const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
+                const double c_raw = cond[k];
+                const double c = (c_raw > 1.0e-12) ? c_raw : 1.0e-12;
+                const double c2 = c * c;
+                const double u = c2 * delta;
+                const double s_disc = std::hypot(qs2, 2.0 * u);
+                const double denom1 = (qs2 + s_disc > 1.0e-30) ? (qs2 + s_disc) : 1.0e-30;
+                const double q2 = (2.0 * u * u) / denom1;
+                const double sq = std::sqrt(q2);
+                q_out[k] = (u > 0.0) ? sq : ((u < 0.0) ? -sq : 0.0);
+                const double denom2 = (2.0 * q2 + qs2 > 1.0e-30) ? (2.0 * q2 + qs2) : 1.0e-30;
+                dq_out[k] = (c2 * std::sqrt(q2 + qs2)) / denom2;
+            }
+        } else {
+            const double delta_s = param;
+            for (int64_t k = 0; k < m; ++k) {
+                const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
+                const double r_h = std::hypot(delta, delta_s);
+                const double sqrt_r = std::sqrt(r_h);
+                const double vr = delta_s / r_h;
+                q_out[k] = cond[k] * (delta / sqrt_r);
+                dq_out[k] = cond[k] * (0.5 * (1.0 + vr * vr)) / sqrt_r;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in eval_fluid_classic_passive_flow");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 18. C++17 原位稀疏曲率项叠加核: a_out += upper_tri((D*V)*(D*V)^T)
+//     用于将动态二阶曲率列 V_curv 直接叠加到固定超集上三角 CSR (ia, ja, a_out)，
+//     彻底免除每步槽位映射、百万级 hstack 拷贝与重复转置映射构建；
+//     若遇到任一不在 (ia, ja) 超集内的非零耦合项立即返回 False 触发上层精确回退。
+// ============================================================================
+static PyObject* py_add_csc_vvt_to_upper_csr(PyObject*, PyObject* args) {
+    int n_int = 0;
+    PyObject *obj_vp = nullptr, *obj_vi = nullptr, *obj_vd = nullptr;
+    PyObject *obj_ia = nullptr, *obj_ja = nullptr, *obj_aout = nullptr;
+    PyObject *obj_rscale = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "iOOOOOOO",
+            &n_int, &obj_vp, &obj_vi, &obj_vd, &obj_ia, &obj_ja, &obj_aout, &obj_rscale)) {
+        return nullptr;
+    }
+    PyBufGuard g_vp, g_vi, g_vd, g_ia, g_ja, g_ao, g_rs;
+    if (!g_vp.acquire(obj_vp, PyBUF_C_CONTIGUOUS) ||
+        !g_vi.acquire(obj_vi, PyBUF_C_CONTIGUOUS) ||
+        !g_vd.acquire(obj_vd, PyBUF_C_CONTIGUOUS) ||
+        !g_ia.acquire(obj_ia, PyBUF_C_CONTIGUOUS) ||
+        !g_ja.acquire(obj_ja, PyBUF_C_CONTIGUOUS) ||
+        !g_ao.acquire(obj_aout, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool has_rscale = (obj_rscale != Py_None);
+    if (has_rscale && !g_rs.acquire(obj_rscale, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int64View vp;
+    Int32View vi, ia, ja;
+    if (!vp.bind(g_vp.view, "V_indptr") ||
+        !vi.bind(g_vi.view, "V_indices") ||
+        !ia.bind(g_ia.view, "ia") ||
+        !ja.bind(g_ja.view, "ja")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_vd.view) || !buf_is_1d_float64(g_ao.view) ||
+        (has_rscale && !buf_is_1d_float64(g_rs.view))) {
+        PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in add_csc_vvt_to_upper_csr");
+        return nullptr;
+    }
+    const int32_t n = static_cast<int32_t>(n_int);
+    if (n < 0 || ia.size != static_cast<Py_ssize_t>(n) + 1 || vp.size < 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid dimensions in add_csc_vvt_to_upper_csr");
+        return nullptr;
+    }
+    if (has_rscale && static_cast<int64_t>(g_rs.view.len / 8) != static_cast<int64_t>(n)) {
+        PyErr_SetString(PyExc_ValueError, "row_scale length mismatch in add_csc_vvt_to_upper_csr");
+        return nullptr;
+    }
+    const int64_t k_cols = vp.size - 1;
+    const int64_t v_nnz = vp.ptr[k_cols];
+    const int64_t g_nnz = ia.ptr[n];
+    if (v_nnz < 0 || v_nnz > vi.size || v_nnz > static_cast<int64_t>(g_vd.view.len / 8) ||
+        g_nnz < 0 || g_nnz > ja.size || g_nnz > static_cast<int64_t>(g_ao.view.len / 8)) {
+        PyErr_SetString(PyExc_ValueError, "nnz bounds mismatch in add_csc_vvt_to_upper_csr");
+        return nullptr;
+    }
+    const double* vd = static_cast<const double*>(g_vd.view.buf);
+    const double* rscale = has_rscale ? static_cast<const double*>(g_rs.view.buf) : nullptr;
+    double* a_out = static_cast<double*>(g_ao.view.buf);
+
+    bool bounds_ok = true;
+    bool pattern_miss = false;
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t col = 0; col < k_cols; ++col) {
+        const int64_t cs = vp.ptr[col];
+        const int64_t ce = vp.ptr[col + 1];
+        if (cs < 0 || ce < cs || ce > v_nnz) {
+            bounds_ok = false;
+            break;
+        }
+        for (int64_t p = cs; p < ce; ++p) {
+            const int32_t ri = vi.ptr[p];
+            if (ri < 0 || ri >= n) {
+                bounds_ok = false;
+                break;
+            }
+            const double val_i_raw = vd[p];
+            if (val_i_raw == 0.0) {
+                continue;
+            }
+            const double val_i = has_rscale ? (val_i_raw * rscale[ri]) : val_i_raw;
+            for (int64_t q = p; q < ce; ++q) {
+                const int32_t rj = vi.ptr[q];
+                if (rj < 0 || rj >= n) {
+                    bounds_ok = false;
+                    break;
+                }
+                const double val_j_raw = vd[q];
+                if (val_j_raw == 0.0) {
+                    continue;
+                }
+                const double val_j = has_rscale ? (val_j_raw * rscale[rj]) : val_j_raw;
+                const int32_t r_lo = (ri <= rj) ? ri : rj;
+                const int32_t r_hi = (ri <= rj) ? rj : ri;
+                const int32_t gs = ia.ptr[r_lo];
+                const int32_t ge = ia.ptr[r_lo + 1];
+                // ja[gs..ge) 为严格递增上三角列号：短行线性扫描避开二分分支误预测，长行二分查找
+                int32_t gp = -1;
+                if (ge - gs <= 16) {
+                    for (int32_t k_s = gs; k_s < ge; ++k_s) {
+                        const int32_t jk = ja.ptr[k_s];
+                        if (jk == r_hi) {
+                            gp = k_s;
+                            break;
+                        }
+                        if (jk > r_hi) {
+                            break;
+                        }
+                    }
+                } else {
+                    const int32_t* it = std::lower_bound(ja.ptr + gs, ja.ptr + ge, r_hi);
+                    if (it != ja.ptr + ge && *it == r_hi) {
+                        gp = static_cast<int32_t>(it - ja.ptr);
+                    }
+                }
+                if (gp < 0) {
+                    pattern_miss = true;
+                    break;
+                }
+                // 同列若出现 (p != q && ri == rj) 需加 2 倍交叉项；若规范 CSC 则仅对角 p==q 有 ri==rj
+                const double contrib = (p != q && ri == rj) ? (2.0 * val_i * val_j) : (val_i * val_j);
+                a_out[gp] += contrib;
+            }
+            if (!bounds_ok || pattern_miss) {
+                break;
+            }
+        }
+        if (!bounds_ok || pattern_miss) {
+            break;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in add_csc_vvt_to_upper_csr");
+        return nullptr;
+    }
+    if (pattern_miss) {
+        Py_RETURN_FALSE;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 19. C++17 单遍 CSR 行权重缩放核: out[p] = (w_i > 0 && finite(w_i)) ? data[p]*w_i : 0.0
+//     零 row_index 查表、零临时掩码数组、防 0*Inf=NaN，大矩阵启用 OpenMP 并行
+// ============================================================================
+static PyObject* py_row_scale_csr_data(PyObject*, PyObject* args) {
+    PyObject *obj_indptr = nullptr, *obj_data = nullptr, *obj_w = nullptr, *obj_out = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOO", &obj_indptr, &obj_data, &obj_w, &obj_out)) {
+        return nullptr;
+    }
+    PyBufGuard g_ip, g_d, g_w, g_o;
+    if (!g_ip.acquire(obj_indptr, PyBUF_C_CONTIGUOUS) ||
+        !g_d.acquire(obj_data, PyBUF_C_CONTIGUOUS) ||
+        !g_w.acquire(obj_w, PyBUF_C_CONTIGUOUS) ||
+        !g_o.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int64View ip;
+    if (!ip.bind(g_ip.view, "indptr")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_d.view) || !buf_is_1d_float64(g_w.view) || !buf_is_1d_float64(g_o.view)) {
+        PyErr_SetString(PyExc_ValueError, "data/weight/out must be 1D float64");
+        return nullptr;
+    }
+    const int64_t n_rows = ip.size - 1;
+    if (n_rows < 0 || static_cast<int64_t>(g_w.view.len / 8) != n_rows) {
+        PyErr_SetString(PyExc_ValueError, "indptr/weight length mismatch");
+        return nullptr;
+    }
+    const int64_t nnz = (n_rows > 0) ? ip.ptr[n_rows] : 0;
+    if (nnz < 0 || nnz > static_cast<int64_t>(g_d.view.len / 8) || nnz > static_cast<int64_t>(g_o.view.len / 8)) {
+        PyErr_SetString(PyExc_ValueError, "nnz out of bounds");
+        return nullptr;
+    }
+    const double* data = static_cast<const double*>(g_d.view.buf);
+    const double* w = static_cast<const double*>(g_w.view.buf);
+    double* out = static_cast<double*>(g_o.view.buf);
+    bool bounds_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t i = 0; i < n_rows; ++i) {
+        if (ip.ptr[i] < 0 || ip.ptr[i + 1] < ip.ptr[i] || ip.ptr[i + 1] > nnz) {
+            bounds_ok = false;
+            break;
+        }
+    }
+    if (bounds_ok) {
+#ifdef _OPENMP
+        const int n_threads = (nnz >= 65536) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(nnz >= 65536)
+#endif
+        for (int64_t i = 0; i < n_rows; ++i) {
+            const int64_t s = ip.ptr[i];
+            const int64_t e = ip.ptr[i + 1];
+            const double wi = w[i];
+            if (wi > 0.0 && std::isfinite(wi)) {
+                for (int64_t p = s; p < e; ++p) {
+                    out[p] = data[p] * wi;
+                }
+            } else {
+                for (int64_t p = s; p < e; ++p) {
+                    out[p] = 0.0;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "invalid CSR indptr in row_scale_csr_data");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 20. C++17 高速 Spearman 秩相关系数核（支持平均秩、非有限过滤与常数防护）
+// ============================================================================
+static PyObject* py_spearman_corr_fast(PyObject*, PyObject* args) {
+    PyObject *obj_x = nullptr, *obj_y = nullptr;
+    if (!PyArg_ParseTuple(args, "OO", &obj_x, &obj_y)) {
+        return nullptr;
+    }
+    PyBufGuard g_x, g_y;
+    if (!g_x.acquire(obj_x, PyBUF_C_CONTIGUOUS) || !g_y.acquire(obj_y, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_x.view) || !buf_is_1d_float64(g_y.view)) {
+        PyErr_SetString(PyExc_ValueError, "x and y must be 1D float64 arrays");
+        return nullptr;
+    }
+    const int64_t n_in = static_cast<int64_t>(g_x.view.len / 8);
+    if (static_cast<int64_t>(g_y.view.len / 8) != n_in) {
+        return PyFloat_FromDouble(0.0);
+    }
+    if (n_in < 8) {
+        return PyFloat_FromDouble(0.0);
+    }
+    const double* x = static_cast<const double*>(g_x.view.buf);
+    const double* y = static_cast<const double*>(g_y.view.buf);
+
+    double rho_out = 0.0;
+    bool alloc_failed = false;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        std::vector<std::pair<double, int32_t>> px;
+        std::vector<std::pair<double, int32_t>> py;
+        px.reserve(static_cast<size_t>(n_in));
+        py.reserve(static_cast<size_t>(n_in));
+        int32_t m = 0;
+        for (int64_t i = 0; i < n_in; ++i) {
+            const double xi = x[i];
+            const double yi = y[i];
+            if (std::isfinite(xi) && std::isfinite(yi)) {
+                px.emplace_back(xi, m);
+                py.emplace_back(yi, m);
+                ++m;
+            }
+        }
+        if (m >= 8) {
+            auto cmp = [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) noexcept {
+                return a.first < b.first;
+            };
+            std::sort(px.begin(), px.end(), cmp);
+            std::sort(py.begin(), py.end(), cmp);
+
+            std::vector<double> rx(static_cast<size_t>(m));
+            std::vector<double> ry(static_cast<size_t>(m));
+            auto fill_avg_ranks = [m](const std::vector<std::pair<double, int32_t>>& pairs, std::vector<double>& r_out) {
+                int32_t i = 0;
+                while (i < m) {
+                    int32_t j = i + 1;
+                    const double v = pairs[static_cast<size_t>(i)].first;
+                    while (j < m && pairs[static_cast<size_t>(j)].first == v) {
+                        ++j;
+                    }
+                    const double avg_r = 0.5 * static_cast<double>(i + j - 1);
+                    for (int32_t k = i; k < j; ++k) {
+                        r_out[static_cast<size_t>(pairs[static_cast<size_t>(k)].second)] = avg_r;
+                    }
+                    i = j;
+                }
+            };
+            fill_avg_ranks(px, rx);
+            fill_avg_ranks(py, ry);
+
+            const double mean_r = 0.5 * static_cast<double>(m - 1);
+            double sxx = 0.0, syy = 0.0, sxy = 0.0;
+            for (int32_t i = 0; i < m; ++i) {
+                const double dx = rx[static_cast<size_t>(i)] - mean_r;
+                const double dy = ry[static_cast<size_t>(i)] - mean_r;
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            if (sxx > 1.0e-12 && syy > 1.0e-12) {
+                const double denom = std::sqrt(sxx * syy);
+                if (denom > 1.0e-12) {
+                    double r = sxy / denom;
+                    if (r > 1.0) r = 1.0;
+                    if (r < -1.0) r = -1.0;
+                    rho_out = r;
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
+    Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    return PyFloat_FromDouble(rho_out);
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -3332,6 +4192,18 @@ static PyMethodDef NativeMethods[] = {
      "Single-pass C++17 fluid mixed-formulation pipe law residual evaluation."},
     {"eval_fluid_upwind_mix", py_eval_fluid_upwind_mix, METH_VARARGS,
      "Single-pass C++17 C1-positive upwind thermal/enthalpy balance reduction."},
+    {"eval_fluid_upwind_mix_full", py_eval_fluid_upwind_mix_full, METH_VARARGS,
+     "Single-pass C++17 C1-positive upwind thermal/enthalpy balance with stagnant closure."},
+    {"jac_fluid_upwind_mix", py_jac_fluid_upwind_mix, METH_VARARGS,
+     "Single-pass C++17 C1-positive upwind thermal/enthalpy exact analytical Jacobian."},
+    {"eval_fluid_classic_passive_flow", py_eval_fluid_classic_passive_flow, METH_VARARGS,
+     "Single-pass C++17 classic passive pipe flow and analytical derivative evaluation."},
+    {"add_csc_vvt_to_upper_csr", py_add_csc_vvt_to_upper_csr, METH_VARARGS,
+     "In-place C++17 accumulation of upper_tri((D*V)*(D*V)^T) onto fixed upper CSR."},
+    {"row_scale_csr_data", py_row_scale_csr_data, METH_VARARGS,
+     "Single-pass C++17/OpenMP CSR row weighting with NaN-safe zero masking."},
+    {"spearman_corr_fast", py_spearman_corr_fast, METH_VARARGS,
+     "Single-pass C++17 Spearman rank correlation with average tie ranks."},
     {nullptr, nullptr, 0, nullptr},
 };
 

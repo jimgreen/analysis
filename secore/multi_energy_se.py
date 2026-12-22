@@ -108,6 +108,7 @@ from secore.meas_prefilter import (
 from secore.steam_se import SteamStateEstimator
 from secore.water_se import WaterStateEstimator
 from secore.se_array_plan import (
+    concat_many_measurement_tables,
     concat_measurement_tables,
     measurement_table_take,
 )
@@ -1897,9 +1898,7 @@ class MultiEnergyEstimatorMixin:
         # 多能耦合内部合成行（ENERGY_BALANCE / T1_CONTROL / COUPLING_STATE_PRIOR）全部标记为内部受保护行
         internal_pseudo_chunks.append(np.ones(int(ctrl_tbl.idx.size), dtype=bool))
         tables.append(ctrl_tbl)
-        combined = _measurement_table_from_measurements(MeasurementList())
-        for table in tables:
-            combined = concat_measurement_tables(combined, table)
+        combined = concat_many_measurement_tables(tables)
         if getattr(combined, "device_pos", None) is None and any(getattr(t, "device_pos", None) is not None for t in tables):
             dp_chunks = [
                 np.asarray(t.device_pos, dtype=np.int64)

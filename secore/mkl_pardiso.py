@@ -44,11 +44,13 @@ except Exception:
 
 try:
     from .native_kernels import (
+        add_csc_vvt_to_upper_csr_native as NATIVE_ADD_CSC_VVT_TO_UPPER_CSR,
         assemble_aat_upper_csr_native as NATIVE_ASSEMBLE_AAT_UPPER_CSR,
         build_csc_transpose_map_native as NATIVE_BUILD_CSC_TRANSPOSE_MAP,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
     )
 except Exception:
+    NATIVE_ADD_CSC_VVT_TO_UPPER_CSR = None
     NATIVE_ASSEMBLE_AAT_UPPER_CSR = None
     NATIVE_BUILD_CSC_TRANSPOSE_MAP = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
@@ -758,8 +760,40 @@ def build_upper_csr_from_aat(
     *,
     damping: float = 0.0,
     cached_pattern: Optional[dict] = None,
+    extra_v_csc=None,
+    extra_v_row_scale: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
-    """构造 ``G = A A^T (+ beta I)`` 的 0-based 上三角 CSR；支持同模式快速抽取及删行子集复用超集符号模式。"""
+    """构造 ``G = A A^T (+ (D V)(D V)^T) (+ beta I)`` 的 0-based 上三角 CSR；支持同模式快速抽取及删行子集复用超集符号模式。"""
+    if extra_v_csc is not None and int(getattr(extra_v_csc, "nnz", 0)) > 0:
+        ia_b, ja_b, a_b, pat_b = build_upper_csr_from_aat(
+            A_csc,
+            damping=damping,
+            cached_pattern=cached_pattern,
+        )
+        if (
+            NATIVE_ADD_CSC_VVT_TO_UPPER_CSR is not None
+            and IS_NATIVE_KERNELS_AVAILABLE()
+            and NATIVE_ADD_CSC_VVT_TO_UPPER_CSR(
+                extra_v_csc,
+                ia_b,
+                ja_b,
+                a_b,
+                row_scale=extra_v_row_scale,
+            )
+        ):
+            return ia_b, ja_b, a_b, pat_b
+        # 罕见超集外曲率耦合位：自动拼接后走单调超集扩张，确保数学逐位精确
+        from scipy.sparse import hstack as _sp_hstack
+        v_use = extra_v_csc if getattr(extra_v_csc, "format", None) == "csc" else extra_v_csc.tocsc()
+        if extra_v_row_scale is not None:
+            rs = np.asarray(extra_v_row_scale, dtype=np.float64)
+            v_use = SP_CSC_MATRIX(
+                (v_use.data * rs[v_use.indices], v_use.indices, v_use.indptr),
+                shape=v_use.shape,
+                copy=False,
+            )
+        a_aug = _sp_hstack([A_csc, v_use], format="csc")
+        return build_upper_csr_from_aat(a_aug, damping=damping, cached_pattern=pat_b)
     beta = float(damping)
     if not np.isfinite(beta) or beta < 0.0:
         raise ValueError(f"build_upper_csr_from_aat requires finite non-negative damping, got {damping!r}")

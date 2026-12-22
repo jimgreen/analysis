@@ -688,3 +688,238 @@ def eval_fluid_upwind_mix_native(
     except Exception as exc:
         _record_native_fallback("eval_fluid_upwind_mix", exc)
         return None
+
+
+def eval_fluid_upwind_mix_full_native(
+    x: np.ndarray,
+    flow: np.ndarray,
+    he_k: np.ndarray,
+    he_edge: np.ndarray,
+    he_inflow_sign: np.ndarray,
+    self_col: np.ndarray,
+    he_other_col: np.ndarray,
+    he_loss: np.ndarray,
+    he_amb: np.ndarray,
+    row_non_injector: Optional[np.ndarray],
+    eps_q: float,
+    eps_gate: float,
+    m_reg: float,
+) -> Optional[np.ndarray]:
+    """调用 C++17 单遍核计算含非注入滞止闭合项的迎风热混合残差。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "eval_fluid_upwind_mix_full", None)
+    if fn is None:
+        return None
+    try:
+        sc_c = _as_contig_int_index(self_col)
+        out = np.empty(sc_c.size, dtype=np.float64)
+        ni_c = None if row_non_injector is None else np.ascontiguousarray(row_non_injector, dtype=np.bool_)
+        ok = bool(
+            fn(
+                np.ascontiguousarray(x, dtype=np.float64),
+                np.ascontiguousarray(flow, dtype=np.float64),
+                _as_contig_int_index(he_k),
+                _as_contig_int_index(he_edge),
+                np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
+                sc_c,
+                _as_contig_int_index(he_other_col),
+                np.ascontiguousarray(he_loss, dtype=np.float64),
+                np.ascontiguousarray(he_amb, dtype=np.float64),
+                ni_c,
+                out,
+                float(eps_q),
+                float(eps_gate),
+                float(m_reg),
+            )
+        )
+        if ok:
+            return out
+        _record_native_fallback("eval_fluid_upwind_mix_full", "returned_false")
+        return None
+    except Exception as exc:
+        _record_native_fallback("eval_fluid_upwind_mix_full", exc)
+        return None
+
+
+def jac_fluid_upwind_mix_native(
+    x: np.ndarray,
+    flow: np.ndarray,
+    he_k: np.ndarray,
+    he_edge: np.ndarray,
+    he_inflow_sign: np.ndarray,
+    self_col: np.ndarray,
+    he_other_col: np.ndarray,
+    he_loss: np.ndarray,
+    he_amb: np.ndarray,
+    row_non_injector: Optional[np.ndarray],
+    eps_q: float,
+    eps_gate: float,
+    m_reg: float,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """调用 C++17 单遍核计算迎风热混合精确解析雅可比三元组 ``(df_du_self, df_du_other, df_dq)``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "jac_fluid_upwind_mix", None)
+    if fn is None:
+        return None
+    try:
+        sc_c = _as_contig_int_index(self_col)
+        hk_c = _as_contig_int_index(he_k)
+        df_self = np.empty(sc_c.size, dtype=np.float64)
+        df_other = np.empty(hk_c.size, dtype=np.float64)
+        df_dq = np.empty(hk_c.size, dtype=np.float64)
+        ni_c = None if row_non_injector is None else np.ascontiguousarray(row_non_injector, dtype=np.bool_)
+        ok = bool(
+            fn(
+                np.ascontiguousarray(x, dtype=np.float64),
+                np.ascontiguousarray(flow, dtype=np.float64),
+                hk_c,
+                _as_contig_int_index(he_edge),
+                np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
+                sc_c,
+                _as_contig_int_index(he_other_col),
+                np.ascontiguousarray(he_loss, dtype=np.float64),
+                np.ascontiguousarray(he_amb, dtype=np.float64),
+                ni_c,
+                df_self,
+                df_other,
+                df_dq,
+                float(eps_q),
+                float(eps_gate),
+                float(m_reg),
+            )
+        )
+        if ok:
+            return df_self, df_other, df_dq
+        _record_native_fallback("jac_fluid_upwind_mix", "returned_false")
+        return None
+    except Exception as exc:
+        _record_native_fallback("jac_fluid_upwind_mix", exc)
+        return None
+
+
+def eval_fluid_classic_passive_flow_native(
+    potential: np.ndarray,
+    ei: np.ndarray,
+    ej: np.ndarray,
+    conductance: np.ndarray,
+    param: float,
+    mixed_mode: bool,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """调用 C++17 单遍核计算无源管段本构流量及解析导数 ``(q_val, dq_ddelta)``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "eval_fluid_classic_passive_flow", None)
+    if fn is None:
+        return None
+    try:
+        ei_c = _as_contig_int_index(ei)
+        ej_c = _as_contig_int_index(ej)
+        m = int(ei_c.size)
+        q_out = np.empty(m, dtype=np.float64)
+        dq_out = np.empty(m, dtype=np.float64)
+        ok = bool(
+            fn(
+                np.ascontiguousarray(potential, dtype=np.float64),
+                ei_c,
+                ej_c,
+                np.ascontiguousarray(conductance, dtype=np.float64),
+                q_out,
+                dq_out,
+                float(param),
+                1 if mixed_mode else 0,
+            )
+        )
+        if ok:
+            return q_out, dq_out
+        _record_native_fallback("eval_fluid_classic_passive_flow", "returned_false")
+        return None
+    except Exception as exc:
+        _record_native_fallback("eval_fluid_classic_passive_flow", exc)
+        return None
+
+
+def add_csc_vvt_to_upper_csr_native(
+    V_csc,
+    ia: np.ndarray,
+    ja: np.ndarray,
+    a_out: np.ndarray,
+    row_scale: Optional[np.ndarray] = None,
+) -> bool:
+    """原位将稀疏曲率矩阵 ``(D V)(D V)^T`` 的上三角贡献叠加到 ``a_out``；若任一项超出 ``(ia, ja)`` 超集返回 ``False``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "add_csc_vvt_to_upper_csr", None)
+    if fn is None:
+        return False
+    try:
+        if not _is_native_c_writable(a_out, np.float64):
+            return False
+        V_use = V_csc if getattr(V_csc, "format", None) == "csc" else V_csc.tocsc()
+        if not getattr(V_use, "has_canonical_format", True):
+            V_use = V_use.copy()
+            V_use.sum_duplicates()
+        n = int(V_use.shape[0])
+        if V_use.nnz == 0:
+            return True
+        rs_c = None if row_scale is None else np.ascontiguousarray(row_scale, dtype=np.float64)
+        return bool(
+            fn(
+                n,
+                np.ascontiguousarray(V_use.indptr, dtype=np.int64),
+                _as_contig_int_index(V_use.indices),
+                np.ascontiguousarray(V_use.data, dtype=np.float64),
+                _as_contig_int_index(ia),
+                _as_contig_int_index(ja),
+                a_out,
+                rs_c,
+            )
+        )
+    except Exception as exc:
+        _record_native_fallback("add_csc_vvt_to_upper_csr", exc)
+        return False
+
+
+def row_scale_csr_data_native(
+    indptr: np.ndarray,
+    data: np.ndarray,
+    row_weights: np.ndarray,
+    out_data: np.ndarray,
+) -> bool:
+    """调用 C++17/OpenMP 单遍核按行权重缩放 CSR 数值数组（非正/非有限权重安全置零）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "row_scale_csr_data", None)
+    if fn is None:
+        return False
+    try:
+        if not _is_native_c_writable(out_data, np.float64):
+            return False
+        return bool(
+            fn(
+                _as_contig_int_index(indptr),
+                np.ascontiguousarray(data, dtype=np.float64),
+                np.ascontiguousarray(row_weights, dtype=np.float64),
+                out_data,
+            )
+        )
+    except Exception as exc:
+        _record_native_fallback("row_scale_csr_data", exc)
+        return False
+
+
+def spearman_corr_fast_native(x_vec: np.ndarray, y_vec: np.ndarray) -> Optional[float]:
+    """调用 C++17 单遍核计算含平均秩的 Spearman 相关系数，失败返回 ``None`` 走纯 NumPy 回退。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "spearman_corr_fast", None)
+    if fn is None:
+        return None
+    try:
+        x_c = np.ascontiguousarray(x_vec, dtype=np.float64).ravel()
+        y_c = np.ascontiguousarray(y_vec, dtype=np.float64).ravel()
+        return float(fn(x_c, y_c))
+    except Exception as exc:
+        _record_native_fallback("spearman_corr_fast", exc)
+        return None

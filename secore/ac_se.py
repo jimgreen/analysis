@@ -12351,6 +12351,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if not used_box_pin_step:
                     if normal_operand is not None and aat_solver is not None:
                         solve_operand = normal_operand
+                        direct_v_curv = None
                         if has_ac_curv_specs:
                             V_curv, has_sw_curv = self._build_ac_current_curvature_matrix(
                                 ac_curv_specs,
@@ -12360,10 +12361,23 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 include_regular_ac_curv=allow_reg_ac_curv,
                             )
                             if has_sw_curv and V_curv is not None:
-                                solve_operand = sp_hstack(
-                                    [normal_operand, pad_curvature_columns_to_slots(V_curv, curv_slot_state) if curv_slots_on else V_curv],
-                                    format="csc",
+                                # PARDISO + C++17 原位叠加直通路径：免除槽位重排与百万级 hstack 拷贝；
+                                # 仍使用独立 curv_aat_solver 隔离无阻尼失败预判计数与分区句柄，确保不污染主 aat_solver 轨迹，
+                                # 同时因传入固定拓扑 normal_operand，curv_aat_solver 跨步 100% 命中静态转置映射与超集符号分析。
+                                can_direct_curv = bool(
+                                    aat_solver._should_use_pardiso(
+                                        int(normal_operand.shape[0]),
+                                        int(normal_operand.nnz),
+                                        normal_operand,
+                                    )
                                 )
+                                if can_direct_curv:
+                                    direct_v_curv = V_curv
+                                else:
+                                    solve_operand = sp_hstack(
+                                        [normal_operand, pad_curvature_columns_to_slots(V_curv, curv_slot_state) if curv_slots_on else V_curv],
+                                        format="csc",
+                                    )
                                 used_sw_curv = True
                         eff_aat_solver = aat_solver
                         if used_sw_curv:
@@ -12383,6 +12397,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             constraint_col_mask=ac_constraint_col_mask,
                             lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                             accept_undamped_fn=_accept_undamped_scaled_ac_step,
+                            extra_v_csc=direct_v_curv,
                         )
                         active_step_solver = eff_aat_solver
                         if _prev_damp_ac == 0.0:
@@ -12805,7 +12820,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         step_solver_lm = (
                             box_pin_cache.get("solver")
                             if used_box_pin_step
-                            else ((curv_aat_solver if used_sw_curv else aat_solver) if normal_operand is not None else normal_solver)
+                            else ((curv_aat_solver if (used_sw_curv and curv_aat_solver is not None) else aat_solver) if normal_operand is not None else normal_solver)
                         )
                         diag_reg_lm = (
                             (
@@ -13120,7 +13135,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 step_solver_lm = (
                     box_pin_cache.get("solver")
                     if used_box_pin_step
-                    else ((curv_aat_solver if used_sw_curv else aat_solver) if normal_operand is not None else normal_solver)
+                    else ((curv_aat_solver if (used_sw_curv and curv_aat_solver is not None) else aat_solver) if normal_operand is not None else normal_solver)
                 )
                 diag_reg_lm = (
                     (
