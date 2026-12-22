@@ -4654,6 +4654,288 @@ static PyObject* py_check_finite_and_extract_diag(PyObject*, PyObject* args) {
     return PyLong_FromLong(has_weak ? 2 : 1);
 }
 
+// ============================================================================
+// 23. C++17 单遍正规方程全对角与非约束对角同步累加核（严格升序与 np.bincount 逐位一致）
+// ============================================================================
+static PyObject* py_aat_diag_and_non_constraint_diag(PyObject*, PyObject* args) {
+    PyObject *obj_idx = nullptr, *obj_data = nullptr, *obj_cidx = nullptr;
+    PyObject *obj_dg = nullptr, *obj_dm = nullptr;
+    long long n_st_ll = 0;
+    if (!PyArg_ParseTuple(args, "OOOLOO", &obj_idx, &obj_data, &obj_cidx, &n_st_ll, &obj_dg, &obj_dm)) {
+        return nullptr;
+    }
+    const int64_t n_st = static_cast<int64_t>(n_st_ll);
+    if (n_st < 0) {
+        PyErr_SetString(PyExc_ValueError, "n_st must be non-negative");
+        return nullptr;
+    }
+    PyBufGuard g_idx, g_data, g_cidx, g_dg, g_dm;
+    if (!g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_data.acquire(obj_data, PyBUF_C_CONTIGUOUS) ||
+        !g_dg.acquire(obj_dg, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const int32_t* idx32 = nullptr;
+    const int64_t* idx64 = nullptr;
+    int64_t nnz = 0;
+    if (buf_is_1d_int32(g_idx.view)) {
+        idx32 = static_cast<const int32_t*>(g_idx.view.buf);
+        nnz = static_cast<int64_t>(g_idx.view.len / 4);
+    } else if (buf_is_1d_int64(g_idx.view)) {
+        idx64 = static_cast<const int64_t*>(g_idx.view.buf);
+        nnz = static_cast<int64_t>(g_idx.view.len / 8);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "a_indices must be 1D contiguous int32 or int64");
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_data.view) || !buf_is_1d_float64(g_dg.view)) {
+        PyErr_SetString(PyExc_ValueError, "a_data and diag_g_out must be 1D float64");
+        return nullptr;
+    }
+    if (static_cast<int64_t>(g_data.view.len / 8) != nnz || static_cast<int64_t>(g_dg.view.len / 8) != n_st) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in aat_diag_and_non_constraint_diag");
+        return nullptr;
+    }
+    const double* a_data = static_cast<const double*>(g_data.view.buf);
+    double* diag_g = static_cast<double*>(g_dg.view.buf);
+
+    const bool want_dm = (obj_dm != Py_None);
+    double* diag_m = nullptr;
+    const int32_t* cidx32 = nullptr;
+    const int64_t* cidx64 = nullptr;
+    int64_t c_len = 0;
+    if (want_dm) {
+        if (!g_dm.acquire(obj_dm, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+            return nullptr;
+        }
+        if (!buf_is_1d_float64(g_dm.view) || static_cast<int64_t>(g_dm.view.len / 8) != n_st) {
+            PyErr_SetString(PyExc_ValueError, "diag_m_out must be 1D float64 of length n_st");
+            return nullptr;
+        }
+        diag_m = static_cast<double*>(g_dm.view.buf);
+        if (obj_cidx != Py_None) {
+            if (!g_cidx.acquire(obj_cidx, PyBUF_C_CONTIGUOUS)) {
+                return nullptr;
+            }
+            if (buf_is_1d_int32(g_cidx.view)) {
+                cidx32 = static_cast<const int32_t*>(g_cidx.view.buf);
+                c_len = static_cast<int64_t>(g_cidx.view.len / 4);
+            } else if (buf_is_1d_int64(g_cidx.view)) {
+                cidx64 = static_cast<const int64_t*>(g_cidx.view.buf);
+                c_len = static_cast<int64_t>(g_cidx.view.len / 8);
+            } else {
+                PyErr_SetString(PyExc_ValueError, "c_idx must be 1D contiguous int32 or int64");
+                return nullptr;
+            }
+        }
+    }
+
+    bool bounds_ok = true;
+    bool cidx_sorted = true;
+    Py_BEGIN_ALLOW_THREADS
+    std::memset(diag_g, 0, static_cast<size_t>(n_st) * sizeof(double));
+    if (want_dm) {
+        std::memset(diag_m, 0, static_cast<size_t>(n_st) * sizeof(double));
+        int64_t prev_c = -1;
+        for (int64_t j = 0; j < c_len; ++j) {
+            const int64_t cj = (cidx32 != nullptr) ? static_cast<int64_t>(cidx32[j]) : cidx64[j];
+            if (cj < 0 || cj >= nnz) {
+                bounds_ok = false;
+                break;
+            }
+            if (cj <= prev_c) {
+                cidx_sorted = false;
+                break;
+            }
+            prev_c = cj;
+        }
+    }
+    if (bounds_ok) {
+        if (!want_dm) {
+            for (int64_t i = 0; i < nnz; ++i) {
+                const int64_t r = (idx32 != nullptr) ? static_cast<int64_t>(idx32[i]) : idx64[i];
+                if (r < 0 || r >= n_st) {
+                    bounds_ok = false;
+                    break;
+                }
+                const double v = a_data[i];
+                diag_g[r] += v * v;
+            }
+        } else if (cidx_sorted) {
+            int64_t cp = 0;
+            int64_t c_next = (c_len > 0) ? ((cidx32 != nullptr) ? static_cast<int64_t>(cidx32[0]) : cidx64[0]) : -1;
+            for (int64_t i = 0; i < nnz; ++i) {
+                const int64_t r = (idx32 != nullptr) ? static_cast<int64_t>(idx32[i]) : idx64[i];
+                if (r < 0 || r >= n_st) {
+                    bounds_ok = false;
+                    break;
+                }
+                const double v = a_data[i];
+                const double sq = v * v;
+                diag_g[r] += sq;
+                if (cp < c_len && i == c_next) {
+                    ++cp;
+                    c_next = (cp < c_len) ? ((cidx32 != nullptr) ? static_cast<int64_t>(cidx32[cp]) : cidx64[cp]) : -1;
+                } else {
+                    diag_m[r] += sq;
+                }
+            }
+        } else {
+            std::vector<uint8_t> is_c(static_cast<size_t>(nnz), 0);
+            for (int64_t j = 0; j < c_len; ++j) {
+                const int64_t cj = (cidx32 != nullptr) ? static_cast<int64_t>(cidx32[j]) : cidx64[j];
+                if (cj < 0 || cj >= nnz) {
+                    bounds_ok = false;
+                    break;
+                }
+                is_c[static_cast<size_t>(cj)] = 1;
+            }
+            if (bounds_ok) {
+                for (int64_t i = 0; i < nnz; ++i) {
+                    const int64_t r = (idx32 != nullptr) ? static_cast<int64_t>(idx32[i]) : idx64[i];
+                    if (r < 0 || r >= n_st) {
+                        bounds_ok = false;
+                        break;
+                    }
+                    const double v = a_data[i];
+                    const double sq = v * v;
+                    diag_g[r] += sq;
+                    if (!is_c[static_cast<size_t>(i)]) {
+                        diag_m[r] += sq;
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in aat_diag_and_non_constraint_diag");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 24. C++17 单遍零分配加权残差 Top-K 小顶堆核（供 _bdr_residual_plateau_stop 使用）
+// ============================================================================
+static PyObject* py_weighted_residual_topk(PyObject*, PyObject* args) {
+    PyObject *obj_vidx = nullptr, *obj_sw = nullptr, *obj_res = nullptr;
+    long long k_max_ll = 20;
+    if (!PyArg_ParseTuple(args, "OOOL", &obj_vidx, &obj_sw, &obj_res, &k_max_ll)) {
+        return nullptr;
+    }
+    if (k_max_ll <= 0) {
+        PyErr_SetString(PyExc_ValueError, "k_max must be positive");
+        return nullptr;
+    }
+    PyBufGuard g_vidx, g_sw, g_res;
+    if (!g_vidx.acquire(obj_vidx, PyBUF_C_CONTIGUOUS) ||
+        !g_sw.acquire(obj_sw, PyBUF_C_CONTIGUOUS) ||
+        !g_res.acquire(obj_res, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const int32_t* vidx32 = nullptr;
+    const int64_t* vidx64 = nullptr;
+    int64_t n_v = 0;
+    if (buf_is_1d_int32(g_vidx.view)) {
+        vidx32 = static_cast<const int32_t*>(g_vidx.view.buf);
+        n_v = static_cast<int64_t>(g_vidx.view.len / 4);
+    } else if (buf_is_1d_int64(g_vidx.view)) {
+        vidx64 = static_cast<const int64_t*>(g_vidx.view.buf);
+        n_v = static_cast<int64_t>(g_vidx.view.len / 8);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "valid_idx must be 1D contiguous int32 or int64");
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_sw.view) || !buf_is_1d_float64(g_res.view)) {
+        PyErr_SetString(PyExc_ValueError, "sqrt_w_valid and residual must be 1D float64");
+        return nullptr;
+    }
+    if (static_cast<int64_t>(g_sw.view.len / 8) != n_v) {
+        PyErr_SetString(PyExc_ValueError, "sqrt_w_valid length mismatch");
+        return nullptr;
+    }
+    const double* sw = static_cast<const double*>(g_sw.view.buf);
+    const double* res = static_cast<const double*>(g_res.view.buf);
+    const int64_t res_len = static_cast<int64_t>(g_res.view.len / 8);
+    const size_t k_cap = static_cast<size_t>(k_max_ll);
+
+    struct HeapItem {
+        double val;
+        int64_t row;
+    };
+    auto min_cmp = [](const HeapItem& a, const HeapItem& b) {
+        return a.val > b.val;  // std::push_heap / pop_heap 最小堆（堆顶为最小 val）
+    };
+
+    std::vector<HeapItem> heap;
+    heap.reserve(k_cap + 1);
+    int64_t n_fin = 0;
+    double max_u = 0.0;
+    bool bounds_ok = true;
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t i = 0; i < n_v; ++i) {
+        const int64_t row = (vidx32 != nullptr) ? static_cast<int64_t>(vidx32[i]) : vidx64[i];
+        if (row < 0 || row >= res_len) {
+            bounds_ok = false;
+            break;
+        }
+        const double rv = res[row];
+        if (!std::isfinite(rv)) {
+            continue;
+        }
+        ++n_fin;
+        const double u = sw[i] * std::abs(rv);
+        if (u > max_u) {
+            max_u = u;
+        }
+        if (heap.size() < k_cap) {
+            heap.push_back(HeapItem{u, row});
+            if (heap.size() == k_cap) {
+                std::make_heap(heap.begin(), heap.end(), min_cmp);
+            }
+        } else if (u > heap.front().val) {
+            std::pop_heap(heap.begin(), heap.end(), min_cmp);
+            heap.back() = HeapItem{u, row};
+            std::push_heap(heap.begin(), heap.end(), min_cmp);
+        }
+    }
+    // 降序排列堆中元素，便于按 n_fin 动态截断为 k_eff = min(k_cap, max(2, n_fin // 4))
+    std::sort(heap.begin(), heap.end(), [](const HeapItem& a, const HeapItem& b) {
+        return (a.val != b.val) ? (a.val > b.val) : (a.row < b.row);
+    });
+    Py_END_ALLOW_THREADS
+
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "valid_idx out of bounds in weighted_residual_topk");
+        return nullptr;
+    }
+    const int64_t k_eff = (n_fin < 12) ? 0 : std::min<int64_t>(static_cast<int64_t>(k_cap), std::max<int64_t>(2, n_fin / 4));
+    const size_t out_n = std::min<size_t>(heap.size(), static_cast<size_t>(k_eff));
+    PyObject* py_list = PyList_New(static_cast<Py_ssize_t>(out_n));
+    if (py_list == nullptr) {
+        return nullptr;
+    }
+    for (size_t j = 0; j < out_n; ++j) {
+        PyObject* item = PyLong_FromLongLong(static_cast<long long>(heap[j].row));
+        if (item == nullptr) {
+            Py_DECREF(py_list);
+            return nullptr;
+        }
+        PyList_SET_ITEM(py_list, static_cast<Py_ssize_t>(j), item);
+    }
+    PyObject* ret = PyTuple_New(3);
+    if (ret == nullptr) {
+        Py_DECREF(py_list);
+        return nullptr;
+    }
+    PyTuple_SET_ITEM(ret, 0, py_list);
+    PyTuple_SET_ITEM(ret, 1, PyFloat_FromDouble(max_u));
+    PyTuple_SET_ITEM(ret, 2, PyLong_FromLongLong(static_cast<long long>(n_fin)));
+    return ret;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -4703,6 +4985,10 @@ static PyMethodDef NativeMethods[] = {
      "Single-pass C++17/OpenMP masked scaling: out[i] = (sw[i] > 0) ? data[i]*sw[i] : 0.0."},
     {"check_finite_and_extract_diag", py_check_finite_and_extract_diag, METH_VARARGS,
      "Single-pass C++17/OpenMP finiteness check, diagonal extraction, and weak-diagonal detection."},
+    {"aat_diag_and_non_constraint_diag", py_aat_diag_and_non_constraint_diag, METH_VARARGS,
+     "Single-pass C++17 accumulation of full and non-constraint A*A^T diagonals."},
+    {"weighted_residual_topk", py_weighted_residual_topk, METH_VARARGS,
+     "Single-pass C++17 zero-allocation min-heap Top-K weighted residual selector."},
     {nullptr, nullptr, 0, nullptr},
 };
 

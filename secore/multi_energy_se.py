@@ -139,6 +139,7 @@ from secore.se_math import (
     build_canonical_csr_fast,
     build_converter_current_curvature_columns,
     build_normal_equations,
+    fast_csc_hstack_many,
     fast_csc_hstack_pair,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
@@ -3971,7 +3972,7 @@ class MultiEnergyEstimatorMixin:
                         parts.append(V_cv)
                 if not parts:
                     return None, None
-                V_mat = parts[0].copy() if len(parts) == 1 else sp_hstack(parts, format="csc")
+                V_mat = parts[0].copy() if len(parts) == 1 else fast_csc_hstack_many(parts)
                 if getattr(V_mat, "format", None) != "csc":
                     V_mat = V_mat.tocsc()
                 if V_mat.nnz == 0:
@@ -4121,15 +4122,15 @@ class MultiEnergyEstimatorMixin:
                         # 零流无源管段已被黎曼流形精确回拉接管，仅对其自身追加极小局部对角柱 (+1e-6) 保持因子正定，
                         # 严禁因此给全网健康电/水/气自由度误施 eff_me_damp=1e-4 全局阻尼导致蜗牛慢爬
                         _n_dpf = int(_deg_pf_cols.size)
-                        _E_dpf = csc_matrix(
-                            (
-                                np.full(_n_dpf, 1.0e-3, dtype=np.float64),
-                                _deg_pf_cols.astype(np.int32, copy=False),
-                                np.arange(_n_dpf + 1, dtype=np.int32),
-                            ),
-                            shape=(n_me_state, _n_dpf),
+                        _E_dpf = build_canonical_csc_fast(
+                            np.full(_n_dpf, 1.0e-3, dtype=np.float64),
+                            _deg_pf_cols.astype(np.int32, copy=False),
+                            np.arange(_n_dpf + 1, dtype=np.int32),
+                            (n_me_state, _n_dpf),
+                            has_sorted_indices=True,
+                            has_canonical_format=True,
                         )
-                        A_pu = sp_hstack([A_pu, _E_dpf], format="csc")
+                        A_pu = fast_csc_hstack_pair(A_pu, _E_dpf)
                         has_curv_cols = True
                     tag_aat_operand_version(A_pu)
                     if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (~me_pf_col_mask) & (diag_pu <= 1e-10))):
@@ -4138,8 +4139,14 @@ class MultiEnergyEstimatorMixin:
                     if eff_me_damp > 0.0:
                         zero_mask_me = (diag_pu <= 1e-12) | dead_th_mask
                         col_scale = np.where(zero_mask_me, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
-                        A_scaled = A_pu.copy()
-                        A_scaled.data = A_pu.data * col_scale[A_pu.indices]
+                        A_scaled = build_canonical_csc_fast(
+                            A_pu.data * col_scale[A_pu.indices],
+                            A_pu.indices,
+                            A_pu.indptr,
+                            A_pu.shape,
+                            has_sorted_indices=bool(getattr(A_pu, "has_sorted_indices", True)),
+                            has_canonical_format=bool(getattr(A_pu, "has_canonical_format", True)),
+                        )
                         tag_aat_operand_version(A_scaled)
                         rhs_scaled = np.where(zero_mask_me, 0.0, rhs_pu * col_scale)
                         if pinned_cols_me.size > 0:

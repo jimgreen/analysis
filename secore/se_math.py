@@ -79,6 +79,7 @@ except Exception:
 
 try:
     from .native_kernels import (
+        aat_diag_and_non_constraint_diag_native as NATIVE_AAT_DIAG_PAIR,
         bfs_active_alm_subspace_native as NATIVE_BFS_ACTIVE_ALM_SUBSPACE,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
@@ -86,8 +87,10 @@ try:
         scale_csr_data_masked_native as NATIVE_SCALE_CSR_DATA_MASKED,
         spearman_corr_fast_native as NATIVE_SPEARMAN_CORR_FAST,
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
+        weighted_residual_topk_native as NATIVE_WEIGHTED_RESIDUAL_TOPK,
     )
 except Exception:
+    NATIVE_AAT_DIAG_PAIR = None
     NATIVE_BFS_ACTIVE_ALM_SUBSPACE = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
@@ -95,6 +98,7 @@ except Exception:
     NATIVE_SCALE_CSR_DATA_MASKED = None
     NATIVE_SPEARMAN_CORR_FAST = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
+    NATIVE_WEIGHTED_RESIDUAL_TOPK = None
 
 try:
     from .se_partition_parallel import (
@@ -220,6 +224,59 @@ def fast_csc_hstack_pair(A_csc, B_csc) -> SP_CSC_MATRIX:
         has_canonical_format=bool(
             getattr(a_mat, "has_canonical_format", False) and getattr(b_mat, "has_canonical_format", False)
         ),
+    )
+
+
+def fast_csc_hstack_many(mats: Sequence[Any]) -> SP_CSC_MATRIX:
+    """零校验横向拼接多个同高 CSC 矩阵，避免 SciPy ``hstack`` 多次索引类型与格式校验开销。"""
+    if not mats:
+        raise ValueError("fast_csc_hstack_many requires at least one matrix")
+    if len(mats) == 1:
+        m0 = mats[0]
+        return m0 if getattr(m0, "format", None) == "csc" else m0.tocsc()
+    if len(mats) == 2:
+        return fast_csc_hstack_pair(mats[0], mats[1])
+    csc_list = [m if getattr(m, "format", None) == "csc" else m.tocsc() for m in mats]
+    n_rows = int(csc_list[0].shape[0])
+    tot_cols = 0
+    tot_nnz = 0
+    nnz_each = []
+    all_sorted = True
+    all_canon = True
+    for m in csc_list:
+        if int(m.shape[0]) != n_rows:
+            raise ValueError(f"fast_csc_hstack_many row mismatch: {n_rows} vs {m.shape[0]}")
+        tot_cols += int(m.shape[1])
+        ni = int(m.indptr[-1])
+        nnz_each.append(ni)
+        tot_nnz += ni
+        if not getattr(m, "has_sorted_indices", False):
+            all_sorted = False
+        if not getattr(m, "has_canonical_format", False):
+            all_canon = False
+    idx_dt = np.int32 if (tot_nnz <= np.iinfo(np.int32).max and n_rows <= np.iinfo(np.int32).max) else np.int64
+    out_data = np.empty(tot_nnz, dtype=np.float64)
+    out_indices = np.empty(tot_nnz, dtype=idx_dt)
+    out_indptr = np.empty(tot_cols + 1, dtype=idx_dt)
+    out_indptr[0] = 0
+    nnz_off = 0
+    col_off = 0
+    for m, ni in zip(csc_list, nnz_each):
+        nc = int(m.shape[1])
+        if ni:
+            out_data[nnz_off : nnz_off + ni] = np.asarray(m.data[:ni], dtype=np.float64)
+            out_indices[nnz_off : nnz_off + ni] = m.indices[:ni].astype(idx_dt, copy=False)
+        if nc:
+            out_indptr[col_off + 1 : col_off + 1 + nc] = m.indptr[1 : 1 + nc].astype(idx_dt, copy=False) + idx_dt(nnz_off)
+        nnz_off += ni
+        col_off += nc
+    return build_canonical_csc_fast(
+        out_data,
+        out_indices,
+        out_indptr,
+        (n_rows, tot_cols),
+        has_sorted_indices=all_sorted,
+        has_canonical_format=all_canon,
     )
 
 
@@ -3820,12 +3877,6 @@ class CholmodAAtNormalEquationSolver:
                 nnz_a = int(A_diag_src.indptr[-1])
                 a_data_s = A_diag_src.data[:nnz_a]
                 a_idx_s = A_diag_src.indices[:nnz_a]
-                sq_data = a_data_s * a_data_s
-                diag_g = np.bincount(
-                    a_idx_s,
-                    weights=sq_data,
-                    minlength=n_st,
-                )
                 diag_v = None
                 if v_csc is not None and v_csc.nnz > 0:
                     v_nnz_c = int(v_csc.indptr[-1])
@@ -3835,62 +3886,98 @@ class CholmodAAtNormalEquationSolver:
                         weights=v_d_s * v_d_s,
                         minlength=n_st,
                     )
+                has_cm_split = bool(cm is not None and np.any(cm) and not np.all(cm))
+                c_idx = None
+                if has_cm_split and use_pardiso_scaled_opt:
+                    indptr_crc = None
+                    if self.assume_fixed_pattern:
+                        ip_cache = self._indptr_crc_cache
+                        # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_diag_src)，
+                        # 同时比对 id(A_diag_src.indptr) 彻底消除死缓存与 ABA 风险
+                        if (
+                            ip_cache is not None
+                            and ip_cache[0] == id(A_diag_src.indptr)
+                            and ip_cache[1] == tuple(A_diag_src.shape)
+                            and ip_cache[2] == nnz_a
+                            and match_weakref_or_obj(ip_cache[3], A_diag_src)
+                        ):
+                            indptr_crc = ip_cache[4]
+                    if indptr_crc is None:
+                        indptr_crc = zlib.crc32(np.ascontiguousarray(A_diag_src.indptr))
+                        if self.assume_fixed_pattern:
+                            self._indptr_crc_cache = (
+                                id(A_diag_src.indptr),
+                                tuple(A_diag_src.shape),
+                                nnz_a,
+                                make_weakref_or_none(A_diag_src),
+                                indptr_crc,
+                            )
+                    indptr_sig = (
+                        tuple(A_diag_src.shape),
+                        nnz_a,
+                        indptr_crc,
+                        cm_crc,
+                    )
+                    if (
+                        self._cm_expand_cache is not None
+                        and self._cm_expand_cache[0] == indptr_sig
+                        and self._cm_expand_cache[2].shape == A_diag_src.indptr.shape
+                        and (
+                            (not A_diag_src.indptr.flags.writeable and self._cm_expand_cache[2] is A_diag_src.indptr)
+                            or bool(np.array_equal(self._cm_expand_cache[2], A_diag_src.indptr))
+                        )
+                        and self._cm_expand_cache[3].shape == cm.shape
+                        and (
+                            (not cm.flags.writeable and self._cm_expand_cache[3] is cm)
+                            or bool(np.array_equal(self._cm_expand_cache[3], cm))
+                        )
+                    ):
+                        c_idx = self._cm_expand_cache[1]
+                    else:
+                        c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_diag_src.indptr)))
+                        self._cm_expand_cache = (
+                            indptr_sig,
+                            c_idx,
+                            A_diag_src.indptr if not A_diag_src.indptr.flags.writeable else A_diag_src.indptr.copy(),
+                            cm if not cm.flags.writeable else cm.copy(),
+                        )
+                # 优先使用 C++17 单遍同步累加核（单遍同时产出 diag_g 与 diag_m，免 sq_data/sq_m 分配与两遍 bincount）
+                diag_g = None
+                diag_m = None
+                want_nat_dm = bool(has_cm_split and use_pardiso_scaled_opt and c_idx is not None and c_idx.size < nnz_a)
+                if NATIVE_AAT_DIAG_PAIR is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                    dg_buf = np.empty(n_st, dtype=np.float64)
+                    dm_buf = np.empty(n_st, dtype=np.float64) if want_nat_dm else None
+                    if NATIVE_AAT_DIAG_PAIR(a_idx_s, a_data_s, c_idx if want_nat_dm else None, n_st, dg_buf, dm_buf):
+                        diag_g = dg_buf
+                        diag_m = dm_buf
+                sq_data = None
+                if diag_g is None:
+                    sq_data = a_data_s * a_data_s
+                    diag_g = np.bincount(
+                        a_idx_s,
+                        weights=sq_data,
+                        minlength=n_st,
+                    )
+                if diag_v is not None:
                     diag_g = diag_g + diag_v
                 diag_metric = diag_g
                 use_constraint_aware = False
-                if cm is not None and np.any(cm) and not np.all(cm):
+                if has_cm_split:
                     if use_pardiso_scaled_opt:
-                        indptr_crc = None
-                        if self.assume_fixed_pattern:
-                            ip_cache = self._indptr_crc_cache
-                            # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_diag_src)，
-                            # 同时比对 id(A_diag_src.indptr) 彻底消除死缓存与 ABA 风险
-                            if (
-                                ip_cache is not None
-                                and ip_cache[0] == id(A_diag_src.indptr)
-                                and ip_cache[1] == tuple(A_diag_src.shape)
-                                and ip_cache[2] == nnz_a
-                                and match_weakref_or_obj(ip_cache[3], A_diag_src)
-                            ):
-                                indptr_crc = ip_cache[4]
-                        if indptr_crc is None:
-                            indptr_crc = zlib.crc32(np.ascontiguousarray(A_diag_src.indptr))
-                            if self.assume_fixed_pattern:
-                                self._indptr_crc_cache = (
-                                    id(A_diag_src.indptr),
-                                    tuple(A_diag_src.shape),
-                                    nnz_a,
-                                    make_weakref_or_none(A_diag_src),
-                                    indptr_crc,
+                        if c_idx is not None and c_idx.size < nnz_a:
+                            if diag_m is None:
+                                # 仅对约束非零元置零再求 bincount：既规避大数吃小数，又免除全量 indices/data 布尔拷贝
+                                if sq_data is None:
+                                    sq_data = a_data_s * a_data_s
+                                sq_m = sq_data.copy()
+                                if c_idx.size > 0:
+                                    sq_m[c_idx] = 0.0
+                                diag_m = np.bincount(
+                                    a_idx_s,
+                                    weights=sq_m,
+                                    minlength=n_st,
                                 )
-                        indptr_sig = (
-                            tuple(A_diag_src.shape),
-                            nnz_a,
-                            indptr_crc,
-                            cm_crc,
-                        )
-                        if (
-                            self._cm_expand_cache is not None
-                            and self._cm_expand_cache[0] == indptr_sig
-                            and self._cm_expand_cache[2].shape == A_diag_src.indptr.shape
-                            and bool(np.array_equal(self._cm_expand_cache[2], A_diag_src.indptr))
-                            and self._cm_expand_cache[3].shape == cm.shape
-                            and bool(np.array_equal(self._cm_expand_cache[3], cm))
-                        ):
-                            c_idx = self._cm_expand_cache[1]
-                        else:
-                            c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_diag_src.indptr)))
-                            self._cm_expand_cache = (indptr_sig, c_idx, A_diag_src.indptr.copy(), cm.copy())
-                        if c_idx.size < nnz_a:
-                            # 仅对约束非零元置零再求 bincount：既规避大数吃小数，又免除全量 indices/data 布尔拷贝
-                            sq_m = sq_data.copy()
-                            if c_idx.size > 0:
-                                sq_m[c_idx] = 0.0
-                            diag_m = np.bincount(
-                                a_idx_s,
-                                weights=sq_m,
-                                minlength=n_st,
-                            )
                             if diag_v is not None:
                                 diag_m = diag_m + diag_v
                             # 全尺度不变实测曲率中位数下界：既对实测节点 100% 剔除零注入 1e5 假刚度，
@@ -3906,6 +3993,8 @@ class CholmodAAtNormalEquationSolver:
                             if float(np.max(ratio_c)) > 1.0e3:
                                 use_constraint_aware = True
                     else:
+                        if sq_data is None:
+                            sq_data = a_data_s * a_data_s
                         col_of = np.repeat(np.arange(A_diag_src.shape[1], dtype=np.int64), np.diff(A_diag_src.indptr))
                         keep_m = ~cm[col_of]
                         if np.any(keep_m):
@@ -3984,13 +4073,14 @@ class CholmodAAtNormalEquationSolver:
                         self._scaled_metric_cache = self._scaled_metric_cache[:6] + (col_scale, self._scaled_metric_cache[7])
                 if use_pardiso_scaled_opt:
                     # 零拷贝共享 indptr/indices，仅重算缩放后的数值缓冲
-                    A_sc = SP_CSC_MATRIX(
-                        (A_csc.data * col_scale[A_csc.indices], A_csc.indices, A_csc.indptr),
-                        shape=A_csc.shape,
-                        copy=False,
+                    A_sc = build_canonical_csc_fast(
+                        A_csc.data * col_scale[A_csc.indices],
+                        A_csc.indices,
+                        A_csc.indptr,
+                        A_csc.shape,
+                        has_sorted_indices=bool(getattr(A_csc, "has_sorted_indices", True)),
+                        has_canonical_format=bool(getattr(A_csc, "has_canonical_format", True)),
                     )
-                    A_sc._has_canonical_format = bool(getattr(A_csc, "has_canonical_format", True))
-                    A_sc._has_sorted_indices = bool(getattr(A_csc, "has_sorted_indices", True))
                 else:
                     A_sc = A_csc.copy()
                     A_sc.data = A_csc.data * col_scale[A_csc.indices]
@@ -6475,6 +6565,40 @@ def compute_adaptive_bad_threshold(
         eta_c = np.sqrt(rel_red_c / np.maximum((1.0 - _gam_c) * rel_red_c + _gam_c, 1.0e-12))
         deatt_norm_arr = norm_arr / np.maximum(eta_c, 0.25)
 
+    def _eff_scale_idx(idx_in: np.ndarray, min_req: int = 6) -> np.ndarray:
+        """在桶内紧凑索引上筛选高冗余/非死区子集，避免在 20 万+ 全量布尔数组上按桶重复扫描。"""
+        cur_idx = idx_in
+        if high_redundant_mask is not None:
+            m_hi = high_redundant_mask[cur_idx]
+            if int(np.count_nonzero(m_hi)) >= min_req:
+                cur_idx = cur_idx[m_hi]
+            elif well_redundant_mask is not None:
+                m_we = well_redundant_mask[cur_idx]
+                if int(np.count_nonzero(m_we)) >= min_req:
+                    cur_idx = cur_idx[m_we]
+        elif well_redundant_mask is not None:
+            m_we = well_redundant_mask[cur_idx]
+            if int(np.count_nonzero(m_we)) >= min_req:
+                cur_idx = cur_idx[m_we]
+        n_cur_m = int(cur_idx.size)
+        if n_cur_m >= 24:
+            norm_cur = norm_arr[cur_idx]
+            m_pos_q = norm_cur > 2.5e-2
+            n_pos_q = int(np.count_nonzero(m_pos_q))
+            if (
+                (n_cur_m - n_pos_q) * 5 >= n_cur_m
+                and n_pos_q >= max(int(min_req), 16)
+                and float(np.median(norm_cur[m_pos_q])) >= 0.45
+            ):
+                return cur_idx[m_pos_q]
+        if n_cur_m >= 32:
+            norm_cur2 = norm_arr[cur_idx]
+            m_pos_dof = norm_cur2 > 1.0e-4
+            n_pos_dof = int(np.count_nonzero(m_pos_dof))
+            if (n_cur_m - n_pos_dof) * 4 >= n_cur_m and n_pos_dof >= max(int(min_req), 24):
+                return cur_idx[m_pos_dof]
+        return cur_idx
+
     def _eff_scale_mask(m_in: np.ndarray, min_req: int = 6) -> np.ndarray:
         cur_m = m_in
         if high_redundant_mask is not None and int(np.count_nonzero(cur_m & high_redundant_mask)) >= min_req:
@@ -6483,9 +6607,6 @@ def compute_adaptive_bad_threshold(
             cur_m = cur_m & well_redundant_mask
         n_cur_m = int(np.count_nonzero(cur_m))
         if n_cur_m >= 24:
-            # 准零自由度插值原子剥离（Quasi-Zero-DOF Atom Stripping）：
-            # 标准半正态落在 |Z| <= 0.025 的概率仅 2.0%；当桶内 >= 20% 样本挤压在 <= 0.025 死区且非死区主体中位数显著 (>= 0.45) 时，
-            # 确认为弱伪量测兜底/近似杠杆残余树枝插值点，予以剥离以保护真实背景尺度估计。
             m_pos_q = cur_m & (norm_arr > 2.5e-2)
             n_pos_q = int(np.count_nonzero(m_pos_q))
             if (
@@ -6516,14 +6637,10 @@ def compute_adaptive_bad_threshold(
             require_cur_le=1.05,
         )
 
-    def _bucket_threshold(mask_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[Any]:
-        eff_b = _eff_scale_mask(mask_b, min_req=max(4, min_b // 2))
-        vals_b = deatt_norm_arr[eff_b]
+    def _bucket_threshold_idx(idx_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[Any]:
+        eff_idx = _eff_scale_idx(idx_b, min_req=max(4, min_b // 2))
+        vals_b = deatt_norm_arr[eff_idx]
         scale_raw = robust_half_normal_scale(vals_b)
-        # 热网温度势变量桶（供/回温 group 3/6/33/36）中，树枝低流末端节点常呈准零冗余/零残差稀释，
-        # 导致全桶中位尺度被压至 <= inflate_gate 而漏校高流主干的真实高斯欠标定噪声；
-        # 仅在强冗余核心子集 (S_ii >= 0.35 且 n >= 24) 上检验连续光滑高噪（75% 崩溃点下四分位 s25 > 1.15，
-        # 严格排除少数孤立粗差尖峰），以强冗余核心无偏尺度校准背景。
         if (
             has_explicit_groups
             and g_code is not None
@@ -6531,53 +6648,52 @@ def compute_adaptive_bad_threshold(
             and rel_red_c is not None
             and vals_b.size >= 32
         ):
-            core_b = mask_b & (rel_red_c >= 0.35)
-            n_core_b = int(np.count_nonzero(core_b))
+            core_local = rel_red_c[idx_b] >= 0.35
+            n_core_b = int(np.count_nonzero(core_local))
             if n_core_b >= 24:
-                core_vals = deatt_norm_arr[core_b]
+                core_idx = idx_b[core_local]
+                core_vals = deatt_norm_arr[core_idx]
                 core_scale = robust_half_normal_scale(core_vals)
-                core_s25 = float(np.percentile(core_vals, 25.0)) / 0.31863936396437514
-                core_p50 = float(np.median(core_vals))
-                core_p75 = float(np.percentile(core_vals, 75.0))
+                core_p25, core_p50, core_p75 = np.percentile(core_vals, (25.0, 50.0, 75.0))
+                core_s25 = float(core_p25) / 0.31863936396437514
+                core_p50 = float(core_p50)
+                core_p75 = float(core_p75)
                 core_q75_50 = (core_p75 / core_p50) if core_p50 > 1.0e-6 else 99.0
                 if core_scale > max(scale_raw, inflate_gate) and core_s25 > 1.15 and core_q75_50 <= 3.5:
                     scale_raw = core_scale
-                    eff_b = core_b
+                    eff_idx = core_idx
                     vals_b = core_vals
                 elif core_scale > inflate_gate and core_s25 > 1.15 and 1.72 < core_q75_50 <= 4.5:
-                    # 强冗余核心子集呈真实连续异方差重尾（s25 > 1.15 证伪少数粗差涂抹）
                     scale_q75_c = core_p75 / 1.150349380376008
                     scale_raw = max(scale_raw, min(scale_q75_c, 2.2 * core_scale))
-                    eff_b = core_b
+                    eff_idx = core_idx
                     vals_b = core_vals
         sub_gauss_thr: Optional[float] = None
         sub_gauss_phys: Optional[float] = None
         phys_scale_b: Optional[float] = None
         is_pot_group = bool(has_explicit_groups and g_code is not None and int(g_code) in pot_groups)
-        _w_b_sub = w_arr[eff_b]
+        _w_b_sub = w_arr[eff_idx]
         _w_b_hetero_pot = bool(
             bdr_unconv_guard_enabled()
             and is_pot_group
             and _w_b_sub.size >= 32
             and float(np.max(_w_b_sub)) > 1.25 * max(float(np.min(_w_b_sub)), 1.0e-12)
         )
+        p25_b_cached: Optional[float] = None
+        p50_b_cached: Optional[float] = None
         if vals_b.size >= 32 and scale_raw > 1.55:
-            p50_b = float(np.median(vals_b))
+            p25_b_chk, p50_b, p75_b = np.percentile(vals_b, (25.0, 50.0, 75.0))
+            p25_b_chk = float(p25_b_chk)
+            p50_b = float(p50_b)
+            p75_b = float(p75_b)
+            p25_b_cached = p25_b_chk
+            p50_b_cached = p50_b
             if p50_b > 1.0e-6:
-                p75_b = float(np.percentile(vals_b, 75.0))
                 q75_50 = p75_b / p50_b
-                # 1) 单峰连续异方差重尾判据（严格仅对非势变量的率/支路通道生效）：
-                #    利用半正态 75% 崩溃点下四分位尺度 s25 = Q25 / 0.318639 区分“全桶真实重尾背景噪声”
-                #    与“洁净底噪遭少数粗差局部淹没引发的右偏假重尾”（后者 s25 <= 1.20，严禁按 Q75 放大）
-                p25_b_chk = float(np.percentile(vals_b, 25.0))
                 s25_b_chk = p25_b_chk / 0.31863936396437514
                 if (not is_pot_group) and 1.72 < q75_50 <= 6.0 and scale_raw > 1.6 and s25_b_chk > 1.20:
                     scale_q75 = p75_b / 1.150349380376008
                     scale_raw = max(scale_raw, min(scale_q75, 2.5 * scale_raw))
-                # 2) 高崩溃点幂等投影分解紧支集亚高斯包络判据：
-                #    利用均匀折叠分布低阶分位比恒等式 Q50/Q25 = Q60/Q30 = 2.0（崩溃点达 40%~50%，对 <=22% 强粗差完全免疫）；
-                #    当同桶内混合多档差异权重（如 w=100/200/400）时，先除 sqrt(w) 在物理残差空间估计紧支集半宽，再按逐行 sqrt(w_i) 精确还原，
-                #    既保留低/中权端高召回率，又根除桶内高权端被中位标量腰斩引发的假阳性爆发。
                 elif (
                     m_eff >= 500
                     and rel_red_c is not None
@@ -6587,23 +6703,30 @@ def compute_adaptive_bad_threshold(
                         sw_b_sub = np.sqrt(np.maximum(_w_b_sub, 1.0e-12))
                         probe_vals = vals_b / sw_b_sub
                         phys_scale_b = robust_half_normal_scale(probe_vals)
+                        p50_p, p75_p = np.percentile(probe_vals, (50.0, 75.0))
+                        p50_p = float(p50_p)
+                        p75_p = float(p75_p)
                     else:
                         probe_vals = vals_b
-                    p50_p = float(np.median(probe_vals))
+                        p50_p = p50_b
+                        p75_p = p75_b
                     m_half_est: Optional[float] = None
                     if p50_p > 1.0e-12:
-                        p75_p = float(np.percentile(probe_vals, 75.0))
                         q75_50_p = p75_p / p50_p
                         if 1.15 <= q75_50_p <= 1.60:
                             p80_p = float(np.percentile(probe_vals, 80.0))
                             if (p80_p / p50_p) <= 1.85:
                                 m_half_est = max(2.0 * p50_p, p75_p / 0.75)
                         elif 1.15 <= q75_50_p <= 2.35 and probe_vals.size >= 48:
-                            p25_p = float(np.percentile(probe_vals, 25.0))
-                            p30_p = float(np.percentile(probe_vals, 30.0))
-                            p60_p = float(np.percentile(probe_vals, 60.0))
-                            p65_p = float(np.percentile(probe_vals, 65.0))
-                            # 严格区分折叠均匀分布 (Q50/Q25=Q60/Q30=2.00, Q65/Q50=1.30) 与半正态高斯 (2.117, 2.184, 1.386)
+                            if not _w_b_hetero_pot:
+                                p25_p = p25_b_chk
+                                p30_p, p60_p, p65_p = np.percentile(probe_vals, (30.0, 60.0, 65.0))
+                            else:
+                                p25_p, p30_p, p60_p, p65_p = np.percentile(probe_vals, (25.0, 30.0, 60.0, 65.0))
+                            p25_p = float(p25_p)
+                            p30_p = float(p30_p)
+                            p60_p = float(p60_p)
+                            p65_p = float(p65_p)
                             _lo_u = 1.55 if bdr_unconv_guard_enabled() else 1.50
                             _hi_50_25 = 2.10 if bdr_unconv_guard_enabled() else 2.18
                             _hi_60_30 = 2.12 if bdr_unconv_guard_enabled() else 2.22
@@ -6618,7 +6741,7 @@ def compute_adaptive_bad_threshold(
                                 m_half_est = 2.0 * p50_p
                     if m_half_est is not None:
                         s_med_b = (
-                            float(np.clip(np.median(rel_red_c[eff_b]), 0.25, 0.92))
+                            float(np.clip(np.median(rel_red_c[eff_idx]), 0.25, 0.92))
                             if rel_red_c is not None
                             else 0.65
                         )
@@ -6640,9 +6763,9 @@ def compute_adaptive_bad_threshold(
         _scale_c_b = float(scale_raw)
         if (
             signed_norm is not None
-            and int(np.count_nonzero(eff_b)) >= 8
+            and int(eff_idx.size) >= 8
         ):
-            s_sub_c = signed_norm[eff_b]
+            s_sub_c = signed_norm[eff_idx]
             med_s_c = float(np.median(s_sub_c))
             _scale_c_b = float(robust_half_normal_scale(np.abs(s_sub_c - med_s_c), zero_floor=-1.0))
             if (
@@ -6651,34 +6774,32 @@ def compute_adaptive_bad_threshold(
                 and int(g_code) in pot_groups
                 and abs(med_s_c) > 2.5 * max(1.0, _scale_c_b)
             ):
-                # 共模平移不变上界：覆盖中小网（n >= 8）确属显著单侧共模偏移时消除 |med_s|/0.6745 的 ~5.2 倍病态膨胀
                 thr_cm = abs(med_s_c) + tau_scale * max(1.0, _scale_c_b * 1.25)
                 thr_val = max(tau_scale, min(thr_val, thr_cm))
-                # 若呈现极窄刚体平移平台（去中位随机底噪 <= 1.5σ 且 Q25/Q50 >= 0.72）且同物理组存在更高权超限孤点，
-                # 说明平移系同组高权粗差拖曳所致，防止刚体平移将伪高噪写入跨轮尺度记忆
-                q25_cm = float(np.percentile(vals_b, 25.0))
-                q50_cm = float(np.median(vals_b))
+                if p25_b_cached is not None and p50_b_cached is not None:
+                    q25_cm = p25_b_cached
+                    q50_cm = p50_b_cached
+                else:
+                    q25_cm, q50_cm = np.percentile(vals_b, (25.0, 50.0))
+                    q25_cm = float(q25_cm)
+                    q50_cm = float(q50_cm)
                 if (
                     _scale_c_b <= 1.5
                     and abs(med_s_c) > 3.0 * max(_scale_c_b, 0.25)
                     and q50_cm > 1.0e-12
                     and (q25_cm / q50_cm) >= 0.72
                 ):
-                    med_w_cm = float(np.median(w_arr[eff_b]))
+                    med_w_cm = float(np.median(_w_b_sub))
                     hi_driver = valid & (g_arr == int(g_code)) & (w_arr >= 5.0 * max(med_w_cm, 1.0e-12)) & (norm_arr > tau_scale)
                     if np.any(hi_driver) and bucket_scale_memory is not None and update_scale_memory and int(b_key) in bucket_scale_memory:
                         bucket_scale_memory[int(b_key)] = min(
                             float(bucket_scale_memory[int(b_key)]),
                             max(1.0, _scale_c_b * 1.25),
                         )
-        # 强粗差离散拖垮反掩蔽封顶：当生效尺度 eff_scale_b > 12（含被首轮巨型粗差写入记忆的次轮场景）
-        # 且去中心化离散度 _scale_c_b > 12 或生效门限已超过 0.40*max_norm_b，同时桶内存在远高于背景中位数的孤立极端粗差峰时，
-        # 严禁将阈值抬升至接近或超过顶峰粗差（原 0.85*max 会把顶峰相对显著性压死至 1.176 而漏检/排在好量测后）；
-        # 以不超过 0.40*max_norm_b 的稳健封顶确保顶峰粗差相对显著性 >= 2.5，稳居队首被第一时间精准剔除。
         anti_mask_cap: Optional[float] = None
         if eff_scale_b > 12.0 and vals_b.size > 0:
-            max_norm_b = float(np.max(norm_arr[mask_b]))
-            med_norm_b = float(np.median(vals_b))
+            max_norm_b = float(np.max(norm_arr[idx_b]))
+            med_norm_b = p50_b_cached if p50_b_cached is not None else float(np.median(vals_b))
             if (
                 (_scale_c_b > 12.0 or thr_val > 0.40 * max_norm_b)
                 and max_norm_b >= max(15.0 * tau_scale, 3.0 * med_norm_b)
@@ -6695,7 +6816,6 @@ def compute_adaptive_bad_threshold(
                             anti_mask_cap / max(tau_scale, 1.0e-9),
                         )
         if sub_gauss_phys is not None and _w_b_hetero_pot:
-            # 异权重势变量桶逐行物理去权还原亚高斯上界，并纳入截尾半正态证伪尺度记忆
             p_mem_k = int(b_key) + 2_000_000
             sub_gauss_phys = apply_falsifiable_scale_memory(
                 bucket_scale_memory,
@@ -6705,7 +6825,7 @@ def compute_adaptive_bad_threshold(
                 update_scale_memory=bool(update_scale_memory),
                 min_store_gate=0.0,
             )
-            sw_bm = np.sqrt(np.maximum(w_arr[mask_b], 1.0e-12))
+            sw_bm = np.sqrt(np.maximum(w_arr[idx_b], 1.0e-12))
             if phys_scale_b is not None and phys_scale_b > 0.0:
                 thr_upper = np.maximum(thr_val, tau_scale * phys_scale_b * sw_bm)
             else:
@@ -6719,7 +6839,7 @@ def compute_adaptive_bad_threshold(
     w_safe = np.where(np.isfinite(w_arr) & (w_arr > 0.0), w_arr, 1.0)
     w_buckets = np.clip(np.floor(np.log10(np.maximum(w_safe, 1e-12))).astype(np.int64), -32, 31)
     buckets = (g_arr * 64 + (w_buckets + 32)) if has_explicit_groups else w_buckets
-    valid_buckets = np.unique(buckets[valid])
+    valid_idx_all = np.flatnonzero(valid)
     per_row_thr: Optional[np.ndarray] = None
     min_b = (
         max(8, int(min_bucket_size))
@@ -6728,24 +6848,41 @@ def compute_adaptive_bad_threshold(
     )
     inflate_gate = 1.35 if has_explicit_groups else 1.15
     calibrated_mask = np.zeros(norm_arr.size, dtype=bool)
-    if allow_inflate_small:
-        for b_val in valid_buckets.tolist():
-            bm = valid & (buckets == int(b_val))
-            if int(np.count_nonzero(bm)) < min_b:
+    if valid_idx_all.size > 0:
+        # 一次性按桶键排序切片，将按桶遍历复杂度由 O(K * M) 降为 O(M)，严格保持与全量掩码逐位等价
+        b_valid_vals = buckets[valid_idx_all]
+        b_order = np.argsort(b_valid_vals, kind="mergesort")
+        b_sorted_idx = valid_idx_all[b_order]
+        b_sorted_keys = b_valid_vals[b_order]
+        uniq_b, b_starts = np.unique(b_sorted_keys, return_index=True)
+        valid_buckets = uniq_b
+    else:
+        b_sorted_idx = np.empty(0, dtype=np.intp)
+        b_starts = np.empty(0, dtype=np.intp)
+        uniq_b = np.empty(0, dtype=np.int64)
+        valid_buckets = uniq_b
+    if allow_inflate_small and uniq_b.size > 0:
+        n_uniq_b = int(uniq_b.size)
+        for bi in range(n_uniq_b):
+            s0 = int(b_starts[bi])
+            s1 = int(b_starts[bi + 1]) if (bi + 1 < n_uniq_b) else int(b_sorted_idx.size)
+            if (s1 - s0) < min_b:
                 continue
-            calibrated_mask |= bm
-            g_cur = int(g_arr[int(np.flatnonzero(bm)[0])]) if has_explicit_groups else None
-            thr_b = _bucket_threshold(bm, g_cur, int(b_val))
+            b_val = int(uniq_b[bi])
+            idx_b = b_sorted_idx[s0:s1]
+            calibrated_mask[idx_b] = True
+            g_cur = int(g_arr[int(idx_b[0])]) if has_explicit_groups else None
+            thr_b = _bucket_threshold_idx(idx_b, g_cur, b_val)
             if thr_b is not None:
                 if isinstance(thr_b, np.ndarray):
                     if np.any(thr_b > tau_scale):
                         if per_row_thr is None:
                             per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                        per_row_thr[bm] = np.maximum(tau_scale, thr_b)
+                        per_row_thr[idx_b] = np.maximum(tau_scale, thr_b)
                 elif float(thr_b) > tau_scale:
                     if per_row_thr is None:
                         per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                    per_row_thr[bm] = float(thr_b)
+                    per_row_thr[idx_b] = float(thr_b)
     # 对因异构权重跨越数个量级而样本不足 min_b 的稀疏子桶，按去权重的同物理量组残差尺度 norm/sqrt(w) 还原个体尺度，
     # 防止用低权主体中位数低估高权稀疏桶的正常背景噪声而造成高权正常测点批量误删；
     # 对样本数落在 [2, min_b) 的微网细分物理通道，采用下半顺序统计量无掩蔽尺度与全局背景先验的经验贝叶斯层级收缩校准，
@@ -17273,22 +17410,67 @@ def _bdr_residual_plateau_stop(
     同一迭代多次调用（多个调用点）时仅以最后一次记录为准。
     """
     w = np.asarray(weights, dtype=np.float64).ravel()
-    r = np.abs(np.asarray(residual, dtype=np.float64).ravel())
-    if w.size == 0 or w.size != r.size or not np.isfinite(current_obj):
+    r_raw = np.asarray(residual, dtype=np.float64).ravel()
+    if w.size == 0 or w.size != r_raw.size or not np.isfinite(current_obj):
         return False
-    valid = np.isfinite(w) & np.isfinite(r) & (w > 2.0e-3) & (w <= 1.0e9)
+    npm = None
     if non_protected_mask is not None and np.asarray(non_protected_mask).size == w.size:
-        valid &= np.asarray(non_protected_mask, dtype=bool).ravel()
-    n_valid = int(np.count_nonzero(valid))
-    if n_valid < 12:
+        npm = np.asarray(non_protected_mask, dtype=bool).ravel()
+
+    # 同一次 estimate() 内 weights / non_protected_mask 几乎不变，按内容签名缓存静态 valid_idx 与 sqrt_w_valid
+    w_c = np.ascontiguousarray(w, dtype=np.float64)
+    w_crc = zlib.crc32(w_c)
+    npm_crc = zlib.crc32(np.ascontiguousarray(npm)) if npm is not None else -1
+    w_cache = state.get("_w_cache")
+    if (
+        w_cache is not None
+        and w_cache[0] == w_c.size
+        and w_cache[1] == w_crc
+        and w_cache[2] == npm_crc
+        and (
+            (not w_c.flags.writeable and w_cache[3] is w_c)
+            or (w_cache[3] is w_c)
+        )
+    ):
+        valid_idx, sqrt_w_valid = w_cache[4], w_cache[5]
+    else:
+        valid_w = np.isfinite(w_c) & (w_c > 2.0e-3) & (w_c <= 1.0e9)
+        if npm is not None:
+            valid_w &= npm
+        valid_idx = np.flatnonzero(valid_w).astype(np.int32, copy=False)
+        sqrt_w_valid = np.sqrt(np.maximum(w_c[valid_idx], 0.0)) if valid_idx.size else np.empty(0, dtype=np.float64)
+        state["_w_cache"] = (w_c.size, w_crc, npm_crc, w_c, valid_idx, sqrt_w_valid)
+
+    if valid_idx.size < 12:
         return False
-    valid_idx = np.flatnonzero(valid)
-    u_valid = np.sqrt(np.maximum(w[valid_idx], 0.0)) * r[valid_idx]
-    k = min(_BDR_PLATEAU_TOPK, max(2, n_valid // 4))
-    top_local = np.argpartition(u_valid, -k)[-k:]
-    top_rows = valid_idx[top_local]
-    top_set = frozenset(int(i) for i in top_rows.tolist())
-    max_u = float(u_valid[top_local].max()) if top_local.size else 0.0
+
+    nat_topk = (
+        NATIVE_WEIGHTED_RESIDUAL_TOPK(valid_idx, sqrt_w_valid, r_raw, _BDR_PLATEAU_TOPK)
+        if (NATIVE_WEIGHTED_RESIDUAL_TOPK is not None and IS_NATIVE_KERNELS_AVAILABLE())
+        else None
+    )
+    if nat_topk is not None:
+        top_list, max_u, n_fin = nat_topk
+        if int(n_fin) < 12:
+            return False
+        top_set = frozenset(top_list)
+    else:
+        r_sub = r_raw[valid_idx]
+        fin_m = np.isfinite(r_sub)
+        n_fin = int(np.count_nonzero(fin_m))
+        if n_fin < 12:
+            return False
+        if n_fin == valid_idx.size:
+            vi_use = valid_idx
+            u_valid = sqrt_w_valid * np.abs(r_sub)
+        else:
+            vi_use = valid_idx[fin_m]
+            u_valid = sqrt_w_valid[fin_m] * np.abs(r_sub[fin_m])
+        k = min(_BDR_PLATEAU_TOPK, max(2, n_fin // 4))
+        top_local = np.argpartition(u_valid, -k)[-k:]
+        top_rows = vi_use[top_local]
+        top_set = frozenset(int(i) for i in top_rows.tolist())
+        max_u = float(u_valid[top_local].max()) if top_local.size else 0.0
 
     hist = state.setdefault("hist", [])  # [(iteration, objective, top_set)]
     if hist and hist[-1][0] == int(iteration):

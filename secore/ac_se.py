@@ -175,10 +175,13 @@ from secore.se_math import (
     sparse_row_sq_sum,
     apply_ac_jacobian_potential_to_flow_envelope,
     build_ac_branch_current_curvature_columns,
+    build_canonical_csc_fast,
     build_converter_current_curvature_columns,
     build_electric_measurement_group_ids,
     build_normal_equations,
     build_switch_current_curvature_columns,
+    fast_csc_hstack_many,
+    fast_csc_hstack_pair,
     make_weakref_or_none,
     obj_id_key,
     pad_curvature_columns_to_slots,
@@ -1814,7 +1817,24 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "generator": self._active_generator_measurement_plan,
                 "acac": self._active_acac_measurement_plan,
             }
-        return {
+        aux_cache = getattr(self, "_aux_vector_plans_cache", None)
+        if aux_cache is None:
+            aux_cache = {}
+            self._aux_vector_plans_cache = aux_cache
+        pt_sig = (
+            id(plan_tables.get("branch_transformer")),
+            id(plan_tables.get("zero_current")),
+            id(plan_tables.get("simple")),
+            id(plan_tables.get("balance")),
+            id(plan_tables.get("generator")),
+            id(plan_tables.get("acac")),
+            id(getattr(self, "_ac_node_plan_pos", None)),
+        )
+        pt_key = id(plan_tables)
+        hit = aux_cache.get(pt_key)
+        if hit is not None and hit[0] is plan_tables and hit[1] == pt_sig:
+            return hit[2]
+        built = {
             "branch_transformer": self._freeze_plan_readonly_arrays(
                 self._build_branch_transformer_vector_plan_from_table(
                     plan_tables["branch_transformer"]
@@ -1836,6 +1856,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 self._build_acac_measurement_plan_from_table(plan_tables["acac"])
             ),
         }
+        if len(aux_cache) >= 8:
+            aux_cache.clear()
+        aux_cache[pt_key] = (plan_tables, pt_sig, built)
+        return built
 
     def _invalidate_ac_angle_measurements_in_table(self, table: Optional[MeasurementTable]) -> None:
         """强制屏蔽交流系统全部相角量测，确保不进入种子、活跃量测或状态估计。"""
@@ -2062,15 +2086,20 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if previous_simple_plan is None:
             self._active_simple_jacobian_plan = self._simple_jacobian_plan(None)
         else:
-            self._active_simple_jacobian_plan = self._merge_active_plan_dict(
-                previous_simple_plan,
-                self._build_simple_jacobian_plan(appended_view),
-                row_offset=row_offset,
-                row_keys=(
-                    "scalar_rows",
-                    "value_voltage_rows",
-                    "load_rows",
-                ),
+            self._active_simple_jacobian_plan = self._freeze_plan_readonly_arrays(
+                self._merge_active_plan_dict(
+                    previous_simple_plan,
+                    self._build_simple_jacobian_plan(appended_view),
+                    row_offset=row_offset,
+                    row_keys=(
+                        "scalar_rows",
+                        "value_voltage_rows",
+                        "load_rows",
+                        "load_p_rows",
+                        "load_q_rows",
+                        "load_i_rows",
+                    ),
+                )
             )
         self._simple_jacobian_plan_cache[id(self.active_measurements)] = (
             self.active_measurements,
@@ -9220,6 +9249,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "load_pos": empty_i,
                 "load_index": empty_i,
                 "load_kind": empty_i,
+                "load_p_rows": empty_i,
+                "load_p_cols": empty_i,
+                "load_p_ones": empty_f,
+                "load_q_rows": empty_i,
+                "load_q_cols": empty_i,
+                "load_q_ones": empty_f,
+                "load_i_rows": empty_i,
+                "load_i_pos": empty_i,
+                "load_i_p_cols": empty_i,
+                "load_i_q_cols": empty_i,
+                "load_i_v_cols": empty_i,
             }
 
         node_rows = row[(code == DEVICE_TYPE_ACNode) & handled]
@@ -9243,8 +9283,27 @@ class ACStateEstimator(BaseElectricStateEstimator):
         scalar_rows = value_voltage_rows
         scalar_cols = self.voltage_col[value_voltage_pos]
         scalar_values = np.ones(value_voltage_rows.size, dtype=np.float64)
-        load_rows = load_rows_all[load_state]
+        load_rows = self._int_array(load_rows_all[load_state])
         load_device_pos = load_plan_pos[load_state]
+        load_pos = self._ac_load_plan_node_pos[load_device_pos]
+        load_index = self._ac_load_plan_index[load_device_pos]
+        load_kind = self._int_array(load_kind_all[load_state])
+        # 编译期预拆分负荷 P/Q/I 量测的静态只读行号与状态列号，消灭每步布尔掩码与 add_many 快照比对
+        p_m = load_kind == MEAS_TYPE_P_LOAD
+        q_m = load_kind == MEAS_TYPE_Q_LOAD
+        i_m = load_kind == MEAS_TYPE_I_LOAD
+        load_p_rows = self._int_array(load_rows[p_m])
+        load_p_cols = self._int_array(self.base_load_p + load_index[p_m])
+        load_p_ones = np.ones(load_p_rows.size, dtype=np.float64)
+        load_q_rows = self._int_array(load_rows[q_m])
+        load_q_cols = self._int_array(self.base_load_q + load_index[q_m])
+        load_q_ones = np.ones(load_q_rows.size, dtype=np.float64)
+        load_i_rows = self._int_array(load_rows[i_m])
+        load_i_pos = self._int_array(load_pos[i_m])
+        load_i_idx = load_index[i_m]
+        load_i_p_cols = self._int_array(self.base_load_p + load_i_idx)
+        load_i_q_cols = self._int_array(self.base_load_q + load_i_idx)
+        load_i_v_cols = self._int_array(self.voltage_col[load_i_pos]) if load_i_pos.size else np.array([], dtype=np.int64)
         return {
             "handled_mask": handled,
             "scalar_rows": scalar_rows,
@@ -9252,10 +9311,21 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "scalar_values": scalar_values,
             "value_voltage_rows": value_voltage_rows,
             "value_voltage_pos": value_voltage_pos,
-            "load_rows": self._int_array(load_rows),
-            "load_pos": self._ac_load_plan_node_pos[load_device_pos],
-            "load_index": self._ac_load_plan_index[load_device_pos],
-            "load_kind": self._int_array(load_kind_all[load_state]),
+            "load_rows": load_rows,
+            "load_pos": load_pos,
+            "load_index": load_index,
+            "load_kind": load_kind,
+            "load_p_rows": load_p_rows,
+            "load_p_cols": load_p_cols,
+            "load_p_ones": load_p_ones,
+            "load_q_rows": load_q_rows,
+            "load_q_cols": load_q_cols,
+            "load_q_ones": load_q_ones,
+            "load_i_rows": load_i_rows,
+            "load_i_pos": load_i_pos,
+            "load_i_p_cols": load_i_p_cols,
+            "load_i_q_cols": load_i_q_cols,
+            "load_i_v_cols": load_i_v_cols,
         }
 
     def _fill_simple_values_vectorized(
@@ -9270,6 +9340,25 @@ class ACStateEstimator(BaseElectricStateEstimator):
         rows = plan["value_voltage_rows"]
         if rows.size:
             values[rows] = voltage[plan["value_voltage_pos"]]
+
+        load_p_rows = plan.get("load_p_rows")
+        if load_p_rows is not None:
+            if load_p_rows.size:
+                values[load_p_rows] = x[plan["load_p_cols"]]
+            load_q_rows = plan["load_q_rows"]
+            if load_q_rows.size:
+                values[load_q_rows] = x[plan["load_q_cols"]]
+            load_i_rows = plan["load_i_rows"]
+            if load_i_rows.size:
+                vm_i = voltage[plan["load_i_pos"]]
+                p_i = x[plan["load_i_p_cols"]]
+                q_i = x[plan["load_i_q_cols"]]
+                valid = np.abs(vm_i) > self.min_current_voltage
+                i_vals = np.zeros(load_i_rows.size, dtype=np.float64)
+                if np.any(valid):
+                    i_vals[valid] = np.hypot(p_i[valid], q_i[valid]) / vm_i[valid]
+                values[load_i_rows] = i_vals
+            return plan["handled_mask"]
 
         rows = plan["load_rows"]
         if rows.size:
@@ -9305,6 +9394,41 @@ class ACStateEstimator(BaseElectricStateEstimator):
         """Batch-fill node/load/generator-voltage and pseudo constraint Jacobian rows."""
         if plan["scalar_rows"].size:
             self._add_indexed_values(H, plan["scalar_rows"], plan["scalar_cols"], plan["scalar_values"])
+
+        load_p_rows = plan.get("load_p_rows")
+        if load_p_rows is not None:
+            if load_p_rows.size:
+                self._add_indexed_values(H, load_p_rows, plan["load_p_cols"], plan["load_p_ones"])
+            load_q_rows = plan["load_q_rows"]
+            if load_q_rows.size:
+                self._add_indexed_values(H, load_q_rows, plan["load_q_cols"], plan["load_q_ones"])
+            load_i_rows = plan["load_i_rows"]
+            if load_i_rows.size:
+                p_i = np.asarray(x[plan["load_i_p_cols"]], dtype=np.float64)
+                q_i = np.asarray(x[plan["load_i_q_cols"]], dtype=np.float64)
+                vm_i = voltage[plan["load_i_pos"]]
+                s_abs = np.hypot(p_i, q_i)
+                s_smooth = np.hypot(s_abs, 1e-10)
+                valid = (s_abs > 1e-14) & (np.abs(vm_i) > self.min_current_voltage)
+                self._add_indexed_values(
+                    H,
+                    load_i_rows,
+                    plan["load_i_p_cols"],
+                    np.divide(p_i, s_smooth * vm_i, out=np.zeros_like(p_i), where=valid),
+                )
+                self._add_indexed_values(
+                    H,
+                    load_i_rows,
+                    plan["load_i_q_cols"],
+                    np.divide(q_i, s_smooth * vm_i, out=np.zeros_like(q_i), where=valid),
+                )
+                self._add_indexed_values(
+                    H,
+                    load_i_rows,
+                    plan["load_i_v_cols"],
+                    np.divide(-s_abs, vm_i * vm_i, out=np.zeros_like(s_abs), where=valid),
+                )
+            return plan["handled_mask"]
 
         rows = plan["load_rows"]
         if rows.size:
@@ -10961,7 +11085,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             return None, False
         if len(parts) == 1:
             return parts[0], True
-        return sp_hstack(parts, format="csc"), True
+        return fast_csc_hstack_many(parts), True
 
     def observability_analysis(
         self,
@@ -11939,7 +12063,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 ac_curv_specs, x_h, r_h, w_stage, include_regular_ac_curv=(st_i >= 3)
                             )
                             if okc_h and Vc_h is not None:
-                                A_h = sp_hstack([A_h, Vc_h], format="csc")
+                                A_h = fast_csc_hstack_pair(A_h, Vc_h)
                                 use_c_h = True
                         slv_h = hom_curv_solver if use_c_h else hom_solver
                         if lam_h > 0.0:
@@ -12461,7 +12585,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         )
                         if has_sw_curv and V_curv is not None:
                             if solve_operand is not None:
-                                solve_operand = sp_hstack([solve_operand, V_curv], format="csc")
+                                solve_operand = fast_csc_hstack_pair(solve_operand, V_curv)
                             elif solve_gain is not None:
                                 curv_term = V_curv @ V_curv.T
                                 solve_gain = (solve_gain + curv_term).tocsc() if issparse(solve_gain) else (solve_gain + curv_term.toarray())
@@ -12514,9 +12638,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 if can_direct_curv:
                                     direct_v_curv = V_curv
                                 else:
-                                    solve_operand = sp_hstack(
-                                        [normal_operand, pad_curvature_columns_to_slots(V_curv, curv_slot_state) if curv_slots_on else V_curv],
-                                        format="csc",
+                                    solve_operand = fast_csc_hstack_pair(
+                                        normal_operand,
+                                        pad_curvature_columns_to_slots(V_curv, curv_slot_state) if curv_slots_on else V_curv,
                                     )
                                 used_sw_curv = True
                         eff_aat_solver = aat_solver

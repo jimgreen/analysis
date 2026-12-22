@@ -1100,3 +1100,80 @@ def check_finite_and_extract_diag_native(
     except Exception as exc:
         _record_native_fallback("check_finite_and_extract_diag", exc)
         return None
+
+
+def aat_diag_and_non_constraint_diag_native(
+    a_indices: np.ndarray,
+    a_data: np.ndarray,
+    c_idx: Optional[np.ndarray],
+    n_st: int,
+    diag_g_out: np.ndarray,
+    diag_m_out: Optional[np.ndarray] = None,
+) -> bool:
+    """调用 C++17 单遍核同步累加正规方程全对角 ``diag_g`` 与非约束对角 ``diag_m``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "aat_diag_and_non_constraint_diag", None)
+    if fn is None:
+        return False
+    try:
+        if not _is_native_c_writable(diag_g_out, np.float64):
+            return False
+        if diag_m_out is not None and not _is_native_c_writable(diag_m_out, np.float64):
+            return False
+        idx_c = (
+            a_indices
+            if (isinstance(a_indices, np.ndarray) and a_indices.dtype in (np.int32, np.int64) and a_indices.flags.c_contiguous and a_indices.ndim == 1)
+            else _as_contig_int_index(a_indices)
+        )
+        dat_c = (
+            a_data
+            if (isinstance(a_data, np.ndarray) and a_data.dtype == np.float64 and a_data.flags.c_contiguous and a_data.ndim == 1)
+            else np.ascontiguousarray(a_data, dtype=np.float64).ravel()
+        )
+        c_c = None
+        if diag_m_out is not None and c_idx is not None:
+            c_c = (
+                c_idx
+                if (isinstance(c_idx, np.ndarray) and c_idx.dtype in (np.int32, np.int64) and c_idx.flags.c_contiguous and c_idx.ndim == 1)
+                else _as_contig_int_index(c_idx)
+            )
+        return bool(fn(idx_c, dat_c, c_c, int(n_st), diag_g_out, diag_m_out))
+    except Exception as exc:
+        _record_native_fallback("aat_diag_and_non_constraint_diag", exc)
+        return False
+
+
+def weighted_residual_topk_native(
+    valid_idx: np.ndarray,
+    sqrt_w_valid: np.ndarray,
+    residual: np.ndarray,
+    k_max: int = 20,
+) -> Optional[Tuple[list, float, int]]:
+    """调用 C++17 单遍零分配小顶堆核返回 ``(top_rows, max_u, n_fin)``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "weighted_residual_topk", None)
+    if fn is None:
+        return None
+    try:
+        vi_c = (
+            valid_idx
+            if (isinstance(valid_idx, np.ndarray) and valid_idx.dtype in (np.int32, np.int64) and valid_idx.flags.c_contiguous and valid_idx.ndim == 1)
+            else _as_contig_int_index(valid_idx)
+        )
+        sw_c = (
+            sqrt_w_valid
+            if (isinstance(sqrt_w_valid, np.ndarray) and sqrt_w_valid.dtype == np.float64 and sqrt_w_valid.flags.c_contiguous and sqrt_w_valid.ndim == 1)
+            else np.ascontiguousarray(sqrt_w_valid, dtype=np.float64).ravel()
+        )
+        r_c = (
+            residual
+            if (isinstance(residual, np.ndarray) and residual.dtype == np.float64 and residual.flags.c_contiguous and residual.ndim == 1)
+            else np.ascontiguousarray(residual, dtype=np.float64).ravel()
+        )
+        res_tup = fn(vi_c, sw_c, r_c, int(k_max))
+        return res_tup
+    except Exception as exc:
+        _record_native_fallback("weighted_residual_topk", exc)
+        return None
