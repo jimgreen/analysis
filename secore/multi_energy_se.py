@@ -107,6 +107,14 @@ from secore.meas_prefilter import (
 )
 from secore.steam_se import SteamStateEstimator
 from secore.water_se import WaterStateEstimator
+try:
+    from secore.native_kernels import (
+        aat_diag_and_non_constraint_diag_native as NATIVE_AAT_DIAG_PAIR,
+        is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
+    )
+except Exception:
+    NATIVE_AAT_DIAG_PAIR = None
+    IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
 from secore.se_array_plan import (
     concat_many_measurement_tables,
     concat_measurement_tables,
@@ -2009,7 +2017,16 @@ class MultiEnergyEstimatorMixin:
                         if provider == "electric"
                         else self.fluid_state_slices[provider]
                     )
-                    jacobians[provider] = csr_matrix((0, state_slice.stop - state_slice.start))
+                    width = int(state_slice.stop - state_slice.start)
+                    empty_cache = getattr(self, "_empty_csr_by_width", None)
+                    if empty_cache is None:
+                        empty_cache = {}
+                        self._empty_csr_by_width = empty_cache
+                    empty_mat = empty_cache.get(width)
+                    if empty_mat is None:
+                        empty_mat = csr_matrix((0, width), dtype=np.float64)
+                        empty_cache[width] = empty_mat
+                    jacobians[provider] = empty_mat
                 continue
             if provider == "electric":
                 local_x = x[self.electric_state_slice]
@@ -4035,8 +4052,16 @@ class MultiEnergyEstimatorMixin:
                             _has_hyd_cross,
                         )
                     if _has_hyd_cross:
-                        H_cur = H_csr_c.copy()
-                        H_cur.data[hyd_cross_me] = 0.0
+                        d_trunc = H_csr_c.data.copy()
+                        d_trunc[hyd_cross_me] = 0.0
+                        H_cur = build_canonical_csr_fast(
+                            d_trunc,
+                            H_csr_c.indices,
+                            H_csr_c.indptr,
+                            H_csr_c.shape,
+                            has_sorted_indices=bool(getattr(H_csr_c, "has_sorted_indices", True)),
+                            has_canonical_format=bool(getattr(H_csr_c, "has_canonical_format", True)),
+                        )
                         _me_solve_state["causal_truncated"] = True
                 if use_aat and aat_solver is not None and is_sparse_matrix(H_cur) and H_cur.nnz > 0:
                     H_csr = H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr()
@@ -4067,21 +4092,25 @@ class MultiEnergyEstimatorMixin:
                         has_sorted_indices=bool(getattr(A_csc, "has_sorted_indices", True)),
                         has_canonical_format=bool(getattr(A_csc, "has_canonical_format", True)),
                     )
-                    sq_pu = a_pu_data * a_pu_data
-                    diag_pu = np.bincount(
-                        A_pu.indices,
-                        weights=sq_pu,
-                        minlength=n_me_state,
-                    )
-                    # 全硬等式约束感知阻尼度量：排除本构 PIPE_LAW、高权零注入及耦合硬等式行，盲区列由分域中位量测曲率统一保底
+                    # 全硬等式约束感知阻尼度量：优先调用 C++17 单遍核同步产出 diag_pu 与 d_m_pu，
+                    # 消除每步 sq_pu / keep_m / 双遍 np.bincount 分配
                     me_hard_eq_cur = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
-                    if int(A_pu.shape[1]) == me_hard_eq_cur.size and bool(np.any(me_hard_eq_cur)):
+                    has_me_hard_eq = bool(
+                        int(A_pu.shape[1]) == me_hard_eq_cur.size and np.any(me_hard_eq_cur)
+                    )
+                    diag_pu = None
+                    d_m_pu = None
+                    c_idx_me = None
+                    if has_me_hard_eq:
                         _ac_cache = _me_solve_state.get("_a_col_of_cache")
                         if (
                             _ac_cache is not None
                             and _ac_cache[0] == A_pu.shape
                             and _ac_cache[1] == int(A_pu.nnz)
-                            and (_ac_cache[2] is A_pu.indptr or np.array_equal(_ac_cache[2], A_pu.indptr))
+                            and (
+                                (not A_pu.indptr.flags.writeable and _ac_cache[2] is A_pu.indptr)
+                                or np.array_equal(_ac_cache[2], A_pu.indptr)
+                            )
                         ):
                             col_of_m = _ac_cache[3]
                         else:
@@ -4092,12 +4121,42 @@ class MultiEnergyEstimatorMixin:
                                 A_pu.indptr if not A_pu.indptr.flags.writeable else A_pu.indptr.copy(),
                                 col_of_m,
                             )
-                        keep_m = ~me_hard_eq_cur[col_of_m]
-                        d_m_pu = np.bincount(
-                            A_pu.indices[keep_m],
-                            weights=sq_pu[keep_m],
+                        _ci_cache = _me_solve_state.get("_me_c_idx_cache")
+                        if (
+                            _ci_cache is not None
+                            and _ci_cache[0] is col_of_m
+                            and _ci_cache[1].shape == me_hard_eq_cur.shape
+                            and np.array_equal(_ci_cache[1], me_hard_eq_cur)
+                        ):
+                            c_idx_me = _ci_cache[2]
+                        else:
+                            c_idx_me = np.flatnonzero(me_hard_eq_cur[col_of_m]).astype(np.int32, copy=False)
+                            _me_solve_state["_me_c_idx_cache"] = (
+                                col_of_m,
+                                me_hard_eq_cur.copy(),
+                                c_idx_me,
+                            )
+                    if NATIVE_AAT_DIAG_PAIR is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                        dg_buf = np.empty(n_me_state, dtype=np.float64)
+                        dm_buf = np.empty(n_me_state, dtype=np.float64) if has_me_hard_eq else None
+                        if NATIVE_AAT_DIAG_PAIR(A_pu.indices, a_pu_data, c_idx_me if has_me_hard_eq else None, n_me_state, dg_buf, dm_buf):
+                            diag_pu = dg_buf
+                            d_m_pu = dm_buf
+                    if diag_pu is None:
+                        sq_pu = a_pu_data * a_pu_data
+                        diag_pu = np.bincount(
+                            A_pu.indices,
+                            weights=sq_pu,
                             minlength=n_me_state,
                         )
+                        if has_me_hard_eq:
+                            keep_m = ~me_hard_eq_cur[col_of_m]
+                            d_m_pu = np.bincount(
+                                A_pu.indices[keep_m],
+                                weights=sq_pu[keep_m],
+                                minlength=n_me_state,
+                            )
+                    if has_me_hard_eq and d_m_pu is not None:
                         if has_curv_cols:
                             diag_pu = diag_pu + curv_diag_pu
                             d_m_pu = d_m_pu + curv_diag_pu
@@ -4455,11 +4514,13 @@ class MultiEnergyEstimatorMixin:
                 rhs_sub = np.asarray(H_th_csc.T @ (weight * res_vec_in), dtype=np.float64).ravel()
                 if rhs_sub.size != n_th_sub or not np.all(np.isfinite(rhs_sub)):
                     return None
+                # 严格保持左乘权重顺序 (H_th^T W) H_th，杜绝 1e15 病态蒸汽子块因乘法结合律 1 ULP 差异引发 BDR 漂移
                 G_sub = (H_th_csc.T.multiply(weight) @ H_th_csc).tocsc()
                 dg_sub = np.asarray(G_sub.diagonal(), dtype=np.float64)
                 reg_sub = np.where(dg_sub <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(dg_sub, 1.0))
+                G_reg = G_sub + diags(reg_sub, 0, format="csc")
                 d_sub = np.atleast_1d(
-                    np.asarray(spsolve((G_sub + diags(reg_sub, 0, format="csc")).tocsc(), rhs_sub), dtype=np.float64)
+                    np.asarray(spsolve(G_reg if getattr(G_reg, "format", None) == "csc" else G_reg.tocsc(), rhs_sub), dtype=np.float64)
                 ).ravel()
                 if d_sub.size == n_th_sub and np.all(np.isfinite(d_sub)):
                     return d_sub

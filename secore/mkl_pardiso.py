@@ -1375,6 +1375,7 @@ class MKLPardisoFactor:
         aat_operand=None,
         damping: float = 0.0,
         assume_failure: bool = False,
+        exact_base_diag: Optional[np.ndarray] = None,
     ) -> None:
         """复用已缓存的符号分析与置换，原位执行多线程数值 Cholesky 分解（``phase=22``）。
 
@@ -1439,32 +1440,40 @@ class MKLPardisoFactor:
                             )
                         else:
                             need_exact_weak = False
-                    if self._last_damping != 0.0 and need_exact_weak and aat_operand is not None:
-                        # 防止大阻尼下 (G_ii + beta) - beta 发生灾难性有效数字相消，弱对角元直接从 A_csc 精确重算
-                        try:
-                            a_csc_op = (
-                                aat_operand
-                                if getattr(aat_operand, "format", None) == "csc"
-                                else aat_operand.tocsc()
-                            )
-                            if not getattr(a_csc_op, "has_canonical_format", True):
-                                a_csc_op = a_csc_op.copy()
-                                a_csc_op.sum_duplicates()
-                            if getattr(a_csc_op, "shape", (0,))[0] == self._n:
-                                nnz_op = int(a_csc_op.indptr[-1])
-                                if nnz_op > 0:
-                                    exact_d = np.bincount(
-                                        a_csc_op.indices[:nnz_op],
-                                        weights=np.square(
-                                            np.asarray(a_csc_op.data[:nnz_op], dtype=np.float64)
-                                        ),
-                                        minlength=self._n,
-                                    )
-                                else:
-                                    exact_d = np.zeros(self._n, dtype=np.float64)
-                                base_d = exact_d
-                        except Exception:
-                            pass
+                    if self._last_damping != 0.0 and need_exact_weak:
+                        # 防止大阻尼下 (G_ii + beta) - beta 发生灾难性有效数字相消：
+                        # 优先直接复用调用方已由 C++17 单遍核算出的精确对角 exact_base_diag，避免重扫整张百万级 A_csc
+                        used_passed_diag = False
+                        if exact_base_diag is not None:
+                            ed = np.asarray(exact_base_diag, dtype=np.float64).ravel()
+                            if ed.size == self._n and bool(np.all(np.isfinite(ed))):
+                                base_d = ed.copy()
+                                used_passed_diag = True
+                        if (not used_passed_diag) and aat_operand is not None:
+                            try:
+                                a_csc_op = (
+                                    aat_operand
+                                    if getattr(aat_operand, "format", None) == "csc"
+                                    else aat_operand.tocsc()
+                                )
+                                if not getattr(a_csc_op, "has_canonical_format", True):
+                                    a_csc_op = a_csc_op.copy()
+                                    a_csc_op.sum_duplicates()
+                                if getattr(a_csc_op, "shape", (0,))[0] == self._n:
+                                    nnz_op = int(a_csc_op.indptr[-1])
+                                    if nnz_op > 0:
+                                        exact_d = np.bincount(
+                                            a_csc_op.indices[:nnz_op],
+                                            weights=np.square(
+                                                np.asarray(a_csc_op.data[:nnz_op], dtype=np.float64)
+                                            ),
+                                            minlength=self._n,
+                                        )
+                                    else:
+                                        exact_d = np.zeros(self._n, dtype=np.float64)
+                                    base_d = exact_d
+                            except Exception:
+                                pass
                     self._base_diag = base_d
                 else:
                     self._base_diag = np.empty(0, dtype=np.float64)

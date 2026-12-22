@@ -4936,6 +4936,182 @@ static PyObject* py_weighted_residual_topk(PyObject*, PyObject* args) {
     return ret;
 }
 
+// ============================================================================
+// 26. C++17 单遍稀疏雅可比数值块散射写入/累加核（零切片分配，替代 np.add.at）
+// 支持两种模式：
+//   1) 全唯一槽直写：unique_pos=None, dup_pos=None, dup_slots=None，按 unique_slots 直写 target[unique_slots[i]] = values[i]
+//   2) 混合唯一+重复槽：依次执行 target[unique_slots[i]] = values[unique_pos[i]] 与 target[dup_slots[j]] += values[dup_pos[j]]
+//      重复槽严格按升序下标顺序累加，与 np.add.at 浮点舍入逐位一致。
+// ============================================================================
+static inline bool bind_1d_int_buf(
+    PyObject* obj,
+    PyBufGuard& guard,
+    const int32_t*& p32,
+    const int64_t*& p64,
+    int64_t& n_out
+) {
+    p32 = nullptr;
+    p64 = nullptr;
+    n_out = 0;
+    if (obj == nullptr || obj == Py_None) {
+        return true;
+    }
+    if (!guard.acquire(obj, PyBUF_C_CONTIGUOUS)) {
+        return false;
+    }
+    if (buf_is_1d_int32(guard.view)) {
+        p32 = static_cast<const int32_t*>(guard.view.buf);
+        n_out = static_cast<int64_t>(guard.view.len / 4);
+        return true;
+    }
+    if (buf_is_1d_int64(guard.view)) {
+        p64 = static_cast<const int64_t*>(guard.view.buf);
+        n_out = static_cast<int64_t>(guard.view.len / 8);
+        return true;
+    }
+    PyErr_SetString(PyExc_ValueError, "scatter_chunk_to_csr_data expects 1D contiguous int32/int64 index arrays");
+    return false;
+}
+
+static PyObject* py_scatter_chunk_to_csr_data(PyObject*, PyObject* args) {
+    PyObject *obj_target = nullptr, *obj_values = nullptr;
+    PyObject *obj_upos = nullptr, *obj_uslots = nullptr;
+    PyObject *obj_dpos = nullptr, *obj_dslots = nullptr;
+    if (!PyArg_ParseTuple(
+            args,
+            "OOOOOO",
+            &obj_target,
+            &obj_values,
+            &obj_upos,
+            &obj_uslots,
+            &obj_dpos,
+            &obj_dslots)) {
+        return nullptr;
+    }
+    PyBufGuard g_tgt, g_val, g_upos, g_uslots, g_dpos, g_dslots;
+    if (!g_tgt.acquire(obj_target, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_val.acquire(obj_values, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_tgt.view) || !buf_is_1d_float64(g_val.view)) {
+        PyErr_SetString(PyExc_ValueError, "target and values must be 1D float64 arrays");
+        return nullptr;
+    }
+    const int32_t *upos32 = nullptr, *uslots32 = nullptr, *dpos32 = nullptr, *dslots32 = nullptr;
+    const int64_t *upos64 = nullptr, *uslots64 = nullptr, *dpos64 = nullptr, *dslots64 = nullptr;
+    int64_t n_upos = 0, n_uslots = 0, n_dpos = 0, n_dslots = 0;
+    if (!bind_1d_int_buf(obj_upos, g_upos, upos32, upos64, n_upos) ||
+        !bind_1d_int_buf(obj_uslots, g_uslots, uslots32, uslots64, n_uslots) ||
+        !bind_1d_int_buf(obj_dpos, g_dpos, dpos32, dpos64, n_dpos) ||
+        !bind_1d_int_buf(obj_dslots, g_dslots, dslots32, dslots64, n_dslots)) {
+        return nullptr;
+    }
+    const bool has_upos = (obj_upos != Py_None);
+    const bool has_uslots = (obj_uslots != Py_None);
+    const bool has_dpos = (obj_dpos != Py_None);
+    const bool has_dslots = (obj_dslots != Py_None);
+    if (has_dpos != has_dslots || n_dpos != n_dslots) {
+        PyErr_SetString(PyExc_ValueError, "dup_pos and dup_slots must be paired with matching lengths");
+        return nullptr;
+    }
+    const int64_t tgt_len = static_cast<int64_t>(g_tgt.view.len / 8);
+    const int64_t val_len = static_cast<int64_t>(g_val.view.len / 8);
+    if (has_upos) {
+        if (!has_uslots || n_upos != n_uslots) {
+            PyErr_SetString(PyExc_ValueError, "unique_pos and unique_slots must match in length");
+            return nullptr;
+        }
+    } else if (has_uslots) {
+        if (n_uslots != val_len) {
+            PyErr_SetString(PyExc_ValueError, "direct unique_slots length must match values length");
+            return nullptr;
+        }
+    }
+
+    double* target = static_cast<double*>(g_tgt.view.buf);
+    const double* values = static_cast<const double*>(g_val.view.buf);
+    bool bounds_ok = true;
+
+    Py_BEGIN_ALLOW_THREADS
+    // 1) 直写模式：unique_pos 为空，直接 target[uslots[i]] = values[i]
+    if (!has_upos && has_uslots && n_uslots > 0) {
+        if (uslots32 != nullptr) {
+            for (int64_t i = 0; i < n_uslots; ++i) {
+                const int64_t sl = static_cast<int64_t>(uslots32[i]);
+                if (sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] = values[i];
+            }
+        } else {
+            for (int64_t i = 0; i < n_uslots; ++i) {
+                const int64_t sl = uslots64[i];
+                if (sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] = values[i];
+            }
+        }
+    }
+    // 2) 唯一槽索引模式：target[uslots[i]] = values[upos[i]]
+    if (bounds_ok && has_upos && n_upos > 0) {
+        if (upos32 != nullptr && uslots32 != nullptr) {
+            for (int64_t i = 0; i < n_upos; ++i) {
+                const int64_t pi = static_cast<int64_t>(upos32[i]);
+                const int64_t sl = static_cast<int64_t>(uslots32[i]);
+                if (pi < 0 || pi >= val_len || sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] = values[pi];
+            }
+        } else {
+            for (int64_t i = 0; i < n_upos; ++i) {
+                const int64_t pi = (upos32 != nullptr) ? static_cast<int64_t>(upos32[i]) : upos64[i];
+                const int64_t sl = (uslots32 != nullptr) ? static_cast<int64_t>(uslots32[i]) : uslots64[i];
+                if (pi < 0 || pi >= val_len || sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] = values[pi];
+            }
+        }
+    }
+    // 3) 重复槽顺序累加模式：target[dslots[j]] += values[dpos[j]]
+    if (bounds_ok && has_dpos && n_dpos > 0) {
+        if (dpos32 != nullptr && dslots32 != nullptr) {
+            for (int64_t j = 0; j < n_dpos; ++j) {
+                const int64_t pj = static_cast<int64_t>(dpos32[j]);
+                const int64_t sl = static_cast<int64_t>(dslots32[j]);
+                if (pj < 0 || pj >= val_len || sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] += values[pj];
+            }
+        } else {
+            for (int64_t j = 0; j < n_dpos; ++j) {
+                const int64_t pj = (dpos32 != nullptr) ? static_cast<int64_t>(dpos32[j]) : dpos64[j];
+                const int64_t sl = (dslots32 != nullptr) ? static_cast<int64_t>(dslots32[j]) : dslots64[j];
+                if (pj < 0 || pj >= val_len || sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] += values[pj];
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in scatter_chunk_to_csr_data");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -4989,6 +5165,8 @@ static PyMethodDef NativeMethods[] = {
      "Single-pass C++17 accumulation of full and non-constraint A*A^T diagonals."},
     {"weighted_residual_topk", py_weighted_residual_topk, METH_VARARGS,
      "Single-pass C++17 zero-allocation min-heap Top-K weighted residual selector."},
+    {"scatter_chunk_to_csr_data", py_scatter_chunk_to_csr_data, METH_VARARGS,
+     "Single-pass C++17 zero-copy CSR Jacobian chunk scatter/accumulate (replaces np.add.at)."},
     {nullptr, nullptr, 0, nullptr},
 };
 

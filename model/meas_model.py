@@ -1203,7 +1203,7 @@ def enrich_observability_transparency(
                         is_eq_t = is_eq_t | (mt_a_t == int(_cpl_mt_code_o))
                 is_ps = is_ps & (~is_eq_t)
             mt_n_t = getattr(measurement_table, "meas_type", None)
-            if mt_n_t is not None and int(np.asarray(mt_n_t).size) == act.size:
+            if mt_n_t is not None and int(np.asarray(mt_n_t).size) == act.size and bool(np.any(is_ps)):
                 _non_blind_names = {
                     "P_BALANCE",
                     "Q_BALANCE",
@@ -1218,13 +1218,16 @@ def enrich_observability_transparency(
                     "T1_CONTROL",
                     "COUPLING_STATE_PRIOR",
                 }
+                ps_idx = np.flatnonzero(is_ps)
                 mt_o_t = np.asarray(mt_n_t, dtype=object)
-                is_non_blind_str = np.fromiter(
-                    (str(x).strip().upper() in _non_blind_names for x in mt_o_t.tolist()),
+                is_non_blind_ps = np.fromiter(
+                    (str(x).strip().upper() in _non_blind_names for x in mt_o_t[ps_idx].tolist()),
                     dtype=bool,
-                    count=act.size,
+                    count=ps_idx.size,
                 )
-                is_ps = is_ps & (~is_non_blind_str)
+                if bool(np.any(is_non_blind_ps)):
+                    is_ps = is_ps.copy()
+                    is_ps[ps_idx[is_non_blind_ps]] = False
             n_pseudo_tbl = int(np.count_nonzero(is_ps))
             n_real_tbl = int(np.count_nonzero(act & (~is_ps)))
 

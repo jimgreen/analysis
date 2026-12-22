@@ -2740,11 +2740,14 @@ class FluidStateEstimator:
             else None
         )
         node_edge_balance = np.asarray(net.incidence @ flow, dtype=np.float64)
-        node_target_derivative = (
-            -(net.incidence @ flow_derivative).tocsr()
-            if (need_derivative and flow_derivative is not None)
-            else None
-        )
+        if need_derivative and flow_derivative is not None:
+            node_target_derivative = net.incidence @ flow_derivative
+            if getattr(node_target_derivative, "format", None) != "csr":
+                node_target_derivative = node_target_derivative.tocsr()
+            if node_target_derivative.data.size:
+                node_target_derivative.data *= -1.0
+        else:
+            node_target_derivative = None
         def _analytic_alloc_shares(
             pos_arr_g: np.ndarray,
             target_val: float,
@@ -2843,11 +2846,14 @@ class FluidStateEstimator:
             [None] * n_src if need_derivative else None
         )
         node_edge_balance = np.asarray(net.incidence @ flow, dtype=np.float64)
-        node_target_derivative = (
-            -(net.incidence @ flow_derivative).tocsr()
-            if (need_derivative and flow_derivative is not None)
-            else None
-        )
+        if need_derivative and flow_derivative is not None:
+            node_target_derivative = net.incidence @ flow_derivative
+            if getattr(node_target_derivative, "format", None) != "csr":
+                node_target_derivative = node_target_derivative.tocsr()
+            if node_target_derivative.data.size:
+                node_target_derivative.data *= -1.0
+        else:
+            node_target_derivative = None
 
         def _analytic_alloc_shares_sl(
             pos_arr_g: np.ndarray,
@@ -5332,11 +5338,18 @@ class FluidStateEstimator:
         if zi_rows.size:
             if flow_derivative is None:
                 flow_derivative = self._build_flow_derivative_csr(passive_deriv)
-            zi_jac = (plan["zi_incidence"] @ flow_derivative).tocoo()
+            zi_jac = plan["zi_incidence"] @ flow_derivative
             if zi_jac.nnz > 0:
-                row_parts.append(zi_rows[zi_jac.row].astype(np.int32, copy=False))
-                col_parts.append(zi_jac.col.astype(np.int32, copy=False))
-                data_parts.append(np.asarray(zi_jac.data, dtype=np.float64))
+                if getattr(zi_jac, "format", None) == "csr":
+                    zi_r_local = np.repeat(zi_rows, np.diff(zi_jac.indptr))
+                    row_parts.append(zi_r_local.astype(np.int32, copy=False))
+                    col_parts.append(zi_jac.indices.astype(np.int32, copy=False))
+                    data_parts.append(np.asarray(zi_jac.data, dtype=np.float64))
+                else:
+                    zi_coo = zi_jac.tocoo()
+                    row_parts.append(zi_rows[zi_coo.row].astype(np.int32, copy=False))
+                    col_parts.append(zi_coo.col.astype(np.int32, copy=False))
+                    data_parts.append(np.asarray(zi_coo.data, dtype=np.float64))
 
         tbal_plan = plan.get("tbal_plan")
         if tbal_plan is not None:

@@ -1177,3 +1177,67 @@ def weighted_residual_topk_native(
     except Exception as exc:
         _record_native_fallback("weighted_residual_topk", exc)
         return None
+
+
+def scatter_chunk_to_csr_data_native(
+    target: np.ndarray,
+    values: np.ndarray,
+    unique_pos: Optional[np.ndarray],
+    unique_slots: Optional[np.ndarray],
+    dup_pos: Optional[np.ndarray] = None,
+    dup_slots: Optional[np.ndarray] = None,
+) -> bool:
+    """调用 C++17 单遍核将雅可比块直接散射写入/累加到 CSR 数值缓冲，彻底替代 ``np.add.at``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "scatter_chunk_to_csr_data", None)
+    if fn is None:
+        return False
+    try:
+        if not _is_native_c_writable(target, np.float64):
+            return False
+        v_c = (
+            values
+            if (isinstance(values, np.ndarray) and values.dtype == np.float64 and values.flags.c_contiguous and values.ndim == 1)
+            else np.ascontiguousarray(values, dtype=np.float64).ravel()
+        )
+        up_c = (
+            None
+            if unique_pos is None
+            else (
+                unique_pos
+                if (isinstance(unique_pos, np.ndarray) and unique_pos.dtype in (np.int32, np.int64) and unique_pos.flags.c_contiguous and unique_pos.ndim == 1)
+                else _as_contig_int_index(unique_pos)
+            )
+        )
+        us_c = (
+            None
+            if unique_slots is None
+            else (
+                unique_slots
+                if (isinstance(unique_slots, np.ndarray) and unique_slots.dtype in (np.int32, np.int64) and unique_slots.flags.c_contiguous and unique_slots.ndim == 1)
+                else _as_contig_int_index(unique_slots)
+            )
+        )
+        dp_c = (
+            None
+            if dup_pos is None
+            else (
+                dup_pos
+                if (isinstance(dup_pos, np.ndarray) and dup_pos.dtype in (np.int32, np.int64) and dup_pos.flags.c_contiguous and dup_pos.ndim == 1)
+                else _as_contig_int_index(dup_pos)
+            )
+        )
+        ds_c = (
+            None
+            if dup_slots is None
+            else (
+                dup_slots
+                if (isinstance(dup_slots, np.ndarray) and dup_slots.dtype in (np.int32, np.int64) and dup_slots.flags.c_contiguous and dup_slots.ndim == 1)
+                else _as_contig_int_index(dup_slots)
+            )
+        )
+        return bool(fn(target, v_c, up_c, us_c, dp_c, ds_c))
+    except Exception as exc:
+        _record_native_fallback("scatter_chunk_to_csr_data", exc)
+        return False
