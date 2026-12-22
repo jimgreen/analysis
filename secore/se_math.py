@@ -79,6 +79,7 @@ except Exception:
 
 try:
     from .native_kernels import (
+        bfs_active_alm_subspace_native as NATIVE_BFS_ACTIVE_ALM_SUBSPACE,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
         row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
@@ -86,6 +87,7 @@ try:
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
     )
 except Exception:
+    NATIVE_BFS_ACTIVE_ALM_SUBSPACE = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_ROW_SCALE_CSR_DATA = None
@@ -5401,18 +5403,43 @@ def newton_lookahead_residual(
     g = np.asarray(H_w.T @ (sqrt_w_eff * safe_r), dtype=np.float64).ravel()
     du = None
     solver = factor
+    n_cols = int(H_csr.shape[1])
     if solver is None:
         G = gain_pu
-        if G is None:
-            G = (H_w.T @ H_w).tocsc()
-        solver = build_equilibrated_superlu_factor(G if is_sparse_matrix(G) else SP_CSC_MATRIX(np.asarray(G)))
-    if solver is None:
-        return _ret_none()
-    try:
-        du = np.asarray(solver(g), dtype=np.float64).ravel()
-    except Exception:
-        du = None
-    n_cols = int(H_csr.shape[1])
+        # 大规模正规方程优先走多核 MKL PARDISO / CHOLMOD（跳过单线程 SuperLU 3.7s 分解瓶颈），
+        # 无论上游是否预传 gain_pu，均直接从 H_w.T 走对称正定多核分解，仅非正定/奇异时回退至平衡 SuperLU。
+        if n_cols >= 400 and is_aat_normal_solver_available():
+            la_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+            try:
+                du_fast, _ = la_solver.solve(
+                    H_w.T.tocsc(),
+                    g,
+                    return_factor_diag=False,
+                    damping=0.0,
+                    allow_slow_fallback=False,
+                    auto_scale=False,
+                )
+                if du_fast.size == n_cols and np.all(np.isfinite(du_fast)):
+                    du = du_fast
+            except Exception:
+                du = None
+            finally:
+                if hasattr(la_solver, "_reset_pardiso"):
+                    try:
+                        la_solver._reset_pardiso()
+                    except Exception:
+                        pass
+        if du is None:
+            if G is None:
+                G = (H_w.T @ H_w).tocsc()
+            solver = build_equilibrated_superlu_factor(G if is_sparse_matrix(G) else SP_CSC_MATRIX(np.asarray(G)))
+    if du is None:
+        if solver is None:
+            return _ret_none()
+        try:
+            du = np.asarray(solver(g), dtype=np.float64).ravel()
+        except Exception:
+            du = None
     if du is None or du.size != n_cols or not np.all(np.isfinite(du)):
         return _ret_none()
     abs_du = np.abs(du)
@@ -5496,7 +5523,7 @@ def compute_electric_lookahead_conjunctive_residuals(
 
     la_fac = factor if callable(factor) else None
     la_gain = gain
-    if la_fac is None and la_gain is None:
+    if la_fac is None and la_gain is None and not (int(H.shape[1]) >= 400 and is_aat_normal_solver_available()):
         try:
             la_gain, _ = build_normal_equations(H, residual, weights)
         except Exception:
@@ -16010,9 +16037,14 @@ def _polish_electric_projection(
 ):
     """Polish nearly feasible equalities, then refit unconstrained electrical states."""
     active = weights > 0.0
+    all_active = bool(np.all(active))
+    w_act = weights if all_active else np.ascontiguousarray(weights[active], dtype=np.float64)
 
     def cost(r):
-        return float(0.5 * np.dot(weights[active] * r[active], r[active]))
+        if all_active:
+            return float(0.5 * np.dot(w_act * r, r))
+        ra = r[active]
+        return float(0.5 * np.dot(w_act * ra, ra))
 
     def eq_error(r):
         return float(np.max(np.abs(r[eq]) / scales))
@@ -16320,6 +16352,18 @@ def run_equilibrated_alm_manifold_projection(
         H_csr_r = H_ref if getattr(H_ref, "format", None) == "csr" else H_ref.tocsr()
         if int(H_csr_r.shape[0]) != n_meas or int(H_csr_r.shape[1]) != n_state:
             return
+        act_rows_m = (np.isfinite(w_proj_base) & (w_proj_base > 0.0)) | (~non_eq_mask)
+        if NATIVE_BFS_ACTIVE_ALM_SUBSPACE is not None and IS_NATIVE_KERNELS_AVAILABLE():
+            bfs_res = NATIVE_BFS_ACTIVE_ALM_SUBSPACE(H_csr_r, eq_idx, act_rows_m, n_state)
+            if bfs_res is not None:
+                direct_cols, visited_cols = bfs_res
+                eq_direct_col_mask = direct_cols
+                if not np.any(direct_cols):
+                    orthogonal_inactive_mask = np.ones(n_state, dtype=bool)
+                    return
+                inact = ~visited_cols
+                orthogonal_inactive_mask = inact if np.any(inact) else None
+                return
         # 仅保留非零元素构造精确数值耦合图（_jac_term_p 已将交叉微流导数置 0.0）
         H_nz = H_csr_r.copy()
         H_nz.eliminate_zeros()
@@ -16332,7 +16376,6 @@ def run_equilibrated_alm_manifold_projection(
             orthogonal_inactive_mask = np.ones(n_state, dtype=bool)
             return
         # 在有效非零权重行与全部目标等式行上执行稀疏二分图连通分量搜索，找出所有与 direct_cols 耦合的状态自由度
-        act_rows_m = (np.isfinite(w_proj_base) & (w_proj_base > 0.0)) | (~non_eq_mask)
         H_act = H_nz[act_rows_m]
         H_act_csc = H_act.tocsc()
         visited_cols = direct_cols.copy()

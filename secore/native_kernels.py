@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+import zlib
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -234,8 +236,13 @@ def leverage_from_selected_inv_native(
         return None
 
 
+_TRANSPOSE_MAP_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_TRANSPOSE_MAP_CACHE_LOCK = threading.Lock()
+_TRANSPOSE_MAP_CACHE_MAX = 8
+
+
 def build_csc_transpose_map_native(A_csc):
-    """一次性构建 ``A_csc`` 的静态行主序转置索引映射 ``(r_ptr, r_col, r_src, col_sorted)``。"""
+    """一次性构建 ``A_csc`` 的静态行主序转置索引映射 ``(r_ptr, r_col, r_src, col_sorted)``，并跨 BDR 轮次 LRU 复用同结构映射。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
     fn = getattr(_NATIVE_MOD, "build_csc_transpose_map", None)
@@ -246,14 +253,38 @@ def build_csc_transpose_map_native(A_csc):
             A_csc = A_csc.copy()
             A_csc.sum_duplicates()
         n = int(A_csc.shape[0])
+        m_cols = int(A_csc.shape[1])
         nnz = int(A_csc.nnz)
         ap = np.ascontiguousarray(A_csc.indptr, dtype=np.int64)
         ai = _as_contig_int_index(A_csc.indices)
+        cache_key = None
+        if nnz >= 8192:
+            cache_key = (
+                n,
+                m_cols,
+                nnz,
+                zlib.crc32(memoryview(ap)),
+                zlib.crc32(memoryview(ai)),
+            )
+            with _TRANSPOSE_MAP_CACHE_LOCK:
+                entry = _TRANSPOSE_MAP_CACHE.get(cache_key)
+                if entry is not None:
+                    c_ap, c_ai, c_res = entry
+                    if c_ap.shape == ap.shape and c_ai.shape == ai.shape and np.array_equal(c_ap, ap) and np.array_equal(c_ai, ai):
+                        _TRANSPOSE_MAP_CACHE.move_to_end(cache_key)
+                        return c_res
         r_ptr = np.empty(n + 1, dtype=np.int64)
         r_col = np.empty(nnz, dtype=np.int32)
         r_src = np.empty(nnz, dtype=np.int64)
         col_sorted = bool(fn(n, ap, ai, r_ptr, r_col, r_src))
-        return r_ptr, r_col, r_src, col_sorted
+        res = (r_ptr, r_col, r_src, col_sorted)
+        if cache_key is not None:
+            with _TRANSPOSE_MAP_CACHE_LOCK:
+                _TRANSPOSE_MAP_CACHE[cache_key] = (ap.copy(), ai.copy(), res)
+                _TRANSPOSE_MAP_CACHE.move_to_end(cache_key)
+                while len(_TRANSPOSE_MAP_CACHE) > _TRANSPOSE_MAP_CACHE_MAX:
+                    _TRANSPOSE_MAP_CACHE.popitem(last=False)
+        return res
     except Exception as exc:
         _record_native_fallback("build_csc_transpose_map", exc)
         return None
@@ -922,4 +953,99 @@ def spearman_corr_fast_native(x_vec: np.ndarray, y_vec: np.ndarray) -> Optional[
         return float(fn(x_c, y_c))
     except Exception as exc:
         _record_native_fallback("spearman_corr_fast", exc)
+        return None
+
+
+def fill_ac_branch_current_jacobian_native(
+    own: np.ndarray,
+    other: np.ndarray,
+    third: Optional[np.ndarray],
+    y_self: np.ndarray,
+    y_mutual: np.ndarray,
+    y_third: Optional[np.ndarray],
+    theta: np.ndarray,
+    voltage: np.ndarray,
+    voltage_complex: np.ndarray,
+    has_third: bool,
+    channels,
+) -> bool:
+    """调用 C++17 单遍核计算 AC 支路/变压器电流幅值雅可比（支持直接 CSR 原位 scatter）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "fill_ac_branch_current_jacobian", None)
+    if fn is None:
+        return False
+    try:
+        (d0, s0), (d1, s1), (d2, s2), (d3, s3), (d4, s4), (d5, s5) = channels
+        for arr in (d0, d1, d2, d3, d4, d5):
+            if not _is_native_c_writable(arr, np.float64):
+                _record_native_fallback("fill_ac_branch_current_jacobian", "non_native_or_non_writable_out")
+                return False
+        ok = bool(
+            fn(
+                np.ascontiguousarray(own, dtype=np.int64),
+                np.ascontiguousarray(other, dtype=np.int64),
+                None if (not has_third or third is None) else np.ascontiguousarray(third, dtype=np.int64),
+                np.ascontiguousarray(y_self, dtype=np.complex128),
+                np.ascontiguousarray(y_mutual, dtype=np.complex128),
+                None if (not has_third or y_third is None) else np.ascontiguousarray(y_third, dtype=np.complex128),
+                np.ascontiguousarray(theta, dtype=np.float64),
+                np.ascontiguousarray(voltage, dtype=np.float64),
+                np.ascontiguousarray(voltage_complex, dtype=np.complex128),
+                1 if has_third else 0,
+                d0,
+                _as_contig_slots(s0),
+                d1,
+                _as_contig_slots(s1),
+                d2,
+                _as_contig_slots(s2),
+                d3,
+                _as_contig_slots(s3),
+                d4,
+                _as_contig_slots(s4),
+                d5,
+                _as_contig_slots(s5),
+            )
+        )
+        if not ok:
+            _record_native_fallback("fill_ac_branch_current_jacobian", "returned_false")
+        return ok
+    except Exception as exc:
+        _record_native_fallback("fill_ac_branch_current_jacobian", exc)
+        return False
+
+
+def bfs_active_alm_subspace_native(
+    H_csr,
+    eq_idx: np.ndarray,
+    act_rows_mask: np.ndarray,
+    n_state: int,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """调用 C++17 单遍核执行 ALM 有效支撑子空间二分图 BFS，返回 ``(direct_cols, visited_cols)``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "bfs_active_alm_subspace", None)
+    if fn is None:
+        return None
+    try:
+        direct_cols = np.empty(int(n_state), dtype=np.bool_)
+        visited_cols = np.empty(int(n_state), dtype=np.bool_)
+        ok = bool(
+            fn(
+                int(n_state),
+                np.ascontiguousarray(H_csr.indptr, dtype=np.int64),
+                _as_contig_int_index(H_csr.indices),
+                np.ascontiguousarray(H_csr.data, dtype=np.float64),
+                np.ascontiguousarray(eq_idx, dtype=np.int64),
+                np.ascontiguousarray(act_rows_mask, dtype=np.bool_),
+                direct_cols,
+                visited_cols,
+            )
+        )
+        if ok:
+            return direct_cols, visited_cols
+        _record_native_fallback("bfs_active_alm_subspace", "returned_false")
+        return None
+    except Exception as exc:
+        _record_native_fallback("bfs_active_alm_subspace", exc)
         return None

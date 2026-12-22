@@ -4163,6 +4163,356 @@ static PyObject* py_spearman_corr_fast(PyObject*, PyObject* args) {
     return PyFloat_FromDouble(rho_out);
 }
 
+// ============================================================================
+// 21. C++17 AC 支路/变压器电流幅值雅可比计算（单遍融合 + 固定模式原位直写）
+//     严格对齐 ac_se._fill_branch_transformer_jacobian_vectorized 电流分支
+// ============================================================================
+static PyObject* py_fill_ac_branch_current_jacobian(PyObject*, PyObject* args) {
+    PyObject *obj_own = nullptr, *obj_other = nullptr, *obj_third = nullptr;
+    PyObject *obj_ys = nullptr, *obj_ym = nullptr, *obj_yt = nullptr;
+    PyObject *obj_th = nullptr, *obj_v = nullptr, *obj_vc = nullptr;
+    int has_third = 0;
+    PyObject *d0 = nullptr, *s0 = nullptr, *d1 = nullptr, *s1 = nullptr;
+    PyObject *d2 = nullptr, *s2 = nullptr, *d3 = nullptr, *s3 = nullptr;
+    PyObject *d4 = nullptr, *s4 = nullptr, *d5 = nullptr, *s5 = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOOiOOOOOOOOOOOO",
+            &obj_own, &obj_other, &obj_third,
+            &obj_ys, &obj_ym, &obj_yt, &obj_th, &obj_v, &obj_vc, &has_third,
+            &d0, &s0, &d1, &s1, &d2, &s2, &d3, &s3, &d4, &s4, &d5, &s5)) {
+        return nullptr;
+    }
+    PyBufGuard g_own, g_other, g_third, g_ys, g_ym, g_yt, g_th, g_v, g_vc;
+    if (!g_own.acquire(obj_own, PyBUF_C_CONTIGUOUS) ||
+        !g_other.acquire(obj_other, PyBUF_C_CONTIGUOUS) ||
+        !g_ys.acquire(obj_ys, PyBUF_C_CONTIGUOUS) ||
+        !g_ym.acquire(obj_ym, PyBUF_C_CONTIGUOUS) ||
+        !g_th.acquire(obj_th, PyBUF_C_CONTIGUOUS) ||
+        !g_v.acquire(obj_v, PyBUF_C_CONTIGUOUS) ||
+        !g_vc.acquire(obj_vc, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (has_third) {
+        if (!g_third.acquire(obj_third, PyBUF_C_CONTIGUOUS) ||
+            !g_yt.acquire(obj_yt, PyBUF_C_CONTIGUOUS)) {
+            return nullptr;
+        }
+    }
+    Int64View own, other, third;
+    if (!own.bind(g_own.view, "own") || !other.bind(g_other.view, "other")) {
+        return nullptr;
+    }
+    if (has_third && !third.bind(g_third.view, "third")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_complex128(g_ys.view) || !buf_is_1d_complex128(g_ym.view) ||
+        !buf_is_1d_float64(g_th.view) || !buf_is_1d_float64(g_v.view) || !buf_is_1d_complex128(g_vc.view) ||
+        (has_third && !buf_is_1d_complex128(g_yt.view))) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype in fill_ac_branch_current_jacobian");
+        return nullptr;
+    }
+    const int64_t m = own.size;
+    const int64_t n_bus = std::min(
+        static_cast<int64_t>(g_th.view.len / 8),
+        std::min(static_cast<int64_t>(g_v.view.len / 8), static_cast<int64_t>(g_vc.view.len / 16))
+    );
+    if (other.size != m ||
+        static_cast<int64_t>(g_ys.view.len / 16) != m ||
+        static_cast<int64_t>(g_ym.view.len / 16) != m ||
+        (has_third && (third.size != m || static_cast<int64_t>(g_yt.view.len / 16) != m))) {
+        PyErr_SetString(PyExc_ValueError, "array length mismatch in fill_ac_branch_current_jacobian");
+        return nullptr;
+    }
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t io = own.ptr[k];
+        const int64_t it = other.ptr[k];
+        if (io < 0 || io >= n_bus || it < 0 || it >= n_bus ||
+            (has_third && (third.ptr[k] < 0 || third.ptr[k] >= n_bus))) {
+            PyErr_SetString(PyExc_IndexError, "index out of bounds in fill_ac_branch_current_jacobian");
+            return nullptr;
+        }
+    }
+    PyBufGuard gd0, gs0, gd1, gs1, gd2, gs2, gd3, gs3, gd4, gs4, gd5, gs5;
+    ScatterChannel c0, c1, c2, c3, c4, c5;
+    if (!bind_scatter_channel(d0, s0, m, gd0, gs0, c0) ||
+        !bind_scatter_channel(d1, s1, m, gd1, gs1, c1) ||
+        !bind_scatter_channel(d2, s2, m, gd2, gs2, c2) ||
+        !bind_scatter_channel(d3, s3, m, gd3, gs3, c3) ||
+        !bind_scatter_channel(d4, s4, m, gd4, gs4, c4) ||
+        !bind_scatter_channel(d5, s5, m, gd5, gs5, c5)) {
+        return nullptr;
+    }
+
+    const double* ys = static_cast<const double*>(g_ys.view.buf);
+    const double* ym = static_cast<const double*>(g_ym.view.buf);
+    const double* yt = has_third ? static_cast<const double*>(g_yt.view.buf) : nullptr;
+    const double* theta = static_cast<const double*>(g_th.view.buf);
+    const double* voltage = static_cast<const double*>(g_v.view.buf);
+    const double* vc = static_cast<const double*>(g_vc.view.buf);
+
+    auto get_unit_phasor = [voltage, vc, theta](int64_t bus, double& er, double& ei) noexcept {
+        const double vm = voltage[bus];
+        if (vm > 1.0e-12) {
+            const double inv = 1.0 / vm;
+            er = vc[2 * bus] * inv;
+            ei = vc[2 * bus + 1] * inv;
+        } else {
+            const double th = theta[bus];
+            er = std::cos(th);
+            ei = std::sin(th);
+        }
+    };
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t io = own.ptr[k];
+        const int64_t it = other.ptr[k];
+        const double vo_r = vc[2 * io], vo_i = vc[2 * io + 1];
+        const double vt_r = vc[2 * it], vt_i = vc[2 * it + 1];
+        const double ys_r = ys[2 * k], ys_i = ys[2 * k + 1];
+        const double ym_r = ym[2 * k], ym_i = ym[2 * k + 1];
+
+        // term_own = y_self * v_own, term_other = y_mutual * v_other
+        const double to_r = ys_r * vo_r - ys_i * vo_i;
+        const double to_i = ys_r * vo_i + ys_i * vo_r;
+        const double tt_r = ym_r * vt_r - ym_i * vt_i;
+        const double tt_i = ym_r * vt_i + ym_i * vt_r;
+        double cur_r = to_r + tt_r;
+        double cur_i = to_i + tt_i;
+
+        double t3_r = 0.0, t3_i = 0.0;
+        double yt_r = 0.0, yt_i = 0.0;
+        int64_t i3 = 0;
+        if (has_third) {
+            i3 = third.ptr[k];
+            const double v3_r = vc[2 * i3], v3_i = vc[2 * i3 + 1];
+            yt_r = yt[2 * k];
+            yt_i = yt[2 * k + 1];
+            t3_r = yt_r * v3_r - yt_i * v3_i;
+            t3_i = yt_r * v3_i + yt_i * v3_r;
+            cur_r += t3_r;
+            cur_i += t3_i;
+        }
+
+        const double cur_abs = std::hypot(cur_r, cur_i);
+        if (!(cur_abs > 1.0e-14)) {
+            c0.write(k, 0.0);
+            c1.write(k, 0.0);
+            c3.write(k, 0.0);
+            c4.write(k, 0.0);
+            if (has_third) {
+                c2.write(k, 0.0);
+                c5.write(k, 0.0);
+            }
+            continue;
+        }
+        const double inv_denom = 1.0 / std::hypot(cur_abs, 1.0e-7);
+        const double uc_r = cur_r * inv_denom;
+        const double uc_i = -cur_i * inv_denom;
+
+        // Re(u_conj * (1j * term)) = uc_r * (-term_i) - uc_i * term_r
+        c0.write(k, -uc_r * to_i - uc_i * to_r);
+        c1.write(k, -uc_r * tt_i - uc_i * tt_r);
+
+        double eo_r = 0.0, eo_i = 0.0, et_r = 0.0, et_i = 0.0;
+        get_unit_phasor(io, eo_r, eo_i);
+        get_unit_phasor(it, et_r, et_i);
+        const double dvo_r = ys_r * eo_r - ys_i * eo_i;
+        const double dvo_i = ys_r * eo_i + ys_i * eo_r;
+        const double dvt_r = ym_r * et_r - ym_i * et_i;
+        const double dvt_i = ym_r * et_i + ym_i * et_r;
+        c3.write(k, uc_r * dvo_r - uc_i * dvo_i);
+        c4.write(k, uc_r * dvt_r - uc_i * dvt_i);
+
+        if (has_third) {
+            c2.write(k, -uc_r * t3_i - uc_i * t3_r);
+            double e3_r = 0.0, e3_i = 0.0;
+            get_unit_phasor(i3, e3_r, e3_i);
+            const double dv3_r = yt_r * e3_r - yt_i * e3_i;
+            const double dv3_i = yt_r * e3_i + yt_i * e3_r;
+            c5.write(k, uc_r * dv3_r - uc_i * dv3_i);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 22. C++17 ALM 有效支撑子空间二分图 BFS（零拷贝跳过 0 元素，免 eliminate_zeros 与 np.unique）
+// ============================================================================
+static PyObject* py_bfs_active_alm_subspace(PyObject*, PyObject* args) {
+    int n_state_int = 0;
+    PyObject *obj_ip = nullptr, *obj_idx = nullptr, *obj_data = nullptr;
+    PyObject *obj_eq = nullptr, *obj_act = nullptr;
+    PyObject *obj_direct = nullptr, *obj_visited = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "iOOOOOOO",
+            &n_state_int, &obj_ip, &obj_idx, &obj_data, &obj_eq, &obj_act, &obj_direct, &obj_visited)) {
+        return nullptr;
+    }
+    PyBufGuard g_ip, g_idx, g_d, g_eq, g_act, g_dir, g_vis;
+    if (!g_ip.acquire(obj_ip, PyBUF_C_CONTIGUOUS) ||
+        !g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_d.acquire(obj_data, PyBUF_C_CONTIGUOUS) ||
+        !g_eq.acquire(obj_eq, PyBUF_C_CONTIGUOUS) ||
+        !g_act.acquire(obj_act, PyBUF_C_CONTIGUOUS) ||
+        !g_dir.acquire(obj_direct, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_vis.acquire(obj_visited, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    Int64View ip, eq;
+    Int32View idx;
+    if (!ip.bind(g_ip.view, "indptr") || !idx.bind(g_idx.view, "indices") || !eq.bind(g_eq.view, "eq_idx")) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_d.view) || !buf_is_1d_bool_or_u8(g_act.view) ||
+        !buf_is_1d_bool_or_u8(g_dir.view) || !buf_is_1d_bool_or_u8(g_vis.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype in bfs_active_alm_subspace");
+        return nullptr;
+    }
+    const int32_t n_state = static_cast<int32_t>(n_state_int);
+    const int64_t n_meas = ip.size - 1;
+    if (n_state < 0 || n_meas < 0 ||
+        static_cast<int64_t>(g_act.view.len) != n_meas ||
+        static_cast<int64_t>(g_dir.view.len) != static_cast<int64_t>(n_state) ||
+        static_cast<int64_t>(g_vis.view.len) != static_cast<int64_t>(n_state)) {
+        PyErr_SetString(PyExc_ValueError, "shape mismatch in bfs_active_alm_subspace");
+        return nullptr;
+    }
+    const int64_t nnz = (n_meas > 0) ? ip.ptr[n_meas] : 0;
+    if (nnz < 0 || nnz > idx.size || nnz > static_cast<int64_t>(g_d.view.len / 8)) {
+        PyErr_SetString(PyExc_ValueError, "nnz out of bounds in bfs_active_alm_subspace");
+        return nullptr;
+    }
+    const double* data = static_cast<const double*>(g_d.view.buf);
+    const uint8_t* act_row = static_cast<const uint8_t*>(g_act.view.buf);
+    uint8_t* direct_col = static_cast<uint8_t*>(g_dir.view.buf);
+    uint8_t* visited_col = static_cast<uint8_t*>(g_vis.view.buf);
+
+    bool bounds_ok = true;
+    bool alloc_failed = false;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        std::fill(direct_col, direct_col + static_cast<size_t>(n_state), uint8_t(0));
+        std::fill(visited_col, visited_col + static_cast<size_t>(n_state), uint8_t(0));
+
+        // 1) 标记等式约束行直接耦合的列
+        std::vector<int32_t> col_q;
+        col_q.reserve(static_cast<size_t>(n_state) / 4 + 16);
+        for (int64_t k = 0; k < eq.size; ++k) {
+            const int64_t r = eq.ptr[k];
+            if (r < 0 || r >= n_meas) {
+                bounds_ok = false;
+                break;
+            }
+            const int64_t s = ip.ptr[r];
+            const int64_t e = ip.ptr[r + 1];
+            for (int64_t p = s; p < e; ++p) {
+                if (data[p] != 0.0) {
+                    const int32_t c = idx.ptr[p];
+                    if (c < 0 || c >= n_state) {
+                        bounds_ok = false;
+                        break;
+                    }
+                    if (!direct_col[c]) {
+                        direct_col[c] = 1;
+                        visited_col[c] = 1;
+                        col_q.push_back(c);
+                    }
+                }
+            }
+            if (!bounds_ok) break;
+        }
+
+        if (bounds_ok && !col_q.empty()) {
+            // 2) 仅对活跃行 (act_row[r] != 0) 的非零元构建紧凑列->行 CSC 邻接表
+            std::vector<int64_t> col_ptr(static_cast<size_t>(n_state) + 1, 0);
+            for (int64_t r = 0; r < n_meas && bounds_ok; ++r) {
+                if (!act_row[r]) continue;
+                const int64_t s = ip.ptr[r];
+                const int64_t e = ip.ptr[r + 1];
+                for (int64_t p = s; p < e; ++p) {
+                    if (data[p] != 0.0) {
+                        const int32_t c = idx.ptr[p];
+                        if (c < 0 || c >= n_state) {
+                            bounds_ok = false;
+                            break;
+                        }
+                        col_ptr[static_cast<size_t>(c) + 1] += 1;
+                    }
+                }
+            }
+            if (bounds_ok) {
+                for (int32_t c = 0; c < n_state; ++c) {
+                    col_ptr[static_cast<size_t>(c) + 1] += col_ptr[static_cast<size_t>(c)];
+                }
+                const int64_t act_nnz = col_ptr[static_cast<size_t>(n_state)];
+                std::vector<int32_t> col_rows(static_cast<size_t>(act_nnz));
+                std::vector<int64_t> cur = col_ptr;
+                for (int64_t r = 0; r < n_meas; ++r) {
+                    if (!act_row[r]) continue;
+                    const int64_t s = ip.ptr[r];
+                    const int64_t e = ip.ptr[r + 1];
+                    for (int64_t p = s; p < e; ++p) {
+                        if (data[p] != 0.0) {
+                            const int32_t c = idx.ptr[p];
+                            col_rows[static_cast<size_t>(cur[static_cast<size_t>(c)]++)] = static_cast<int32_t>(r);
+                        }
+                    }
+                }
+
+                // 3) O(nnz) 二分图 BFS
+                std::vector<uint8_t> visited_row(static_cast<size_t>(n_meas), 0);
+                std::vector<int32_t> row_q;
+                row_q.reserve(static_cast<size_t>(n_meas) / 4 + 16);
+                size_t col_head = 0;
+                size_t row_head = 0;
+                while (col_head < col_q.size()) {
+                    const size_t col_end = col_q.size();
+                    for (; col_head < col_end; ++col_head) {
+                        const int32_t c = col_q[col_head];
+                        const int64_t cs = col_ptr[static_cast<size_t>(c)];
+                        const int64_t ce = col_ptr[static_cast<size_t>(c) + 1];
+                        for (int64_t p = cs; p < ce; ++p) {
+                            const int32_t r = col_rows[static_cast<size_t>(p)];
+                            if (!visited_row[static_cast<size_t>(r)]) {
+                                visited_row[static_cast<size_t>(r)] = 1;
+                                row_q.push_back(r);
+                            }
+                        }
+                    }
+                    const size_t row_end = row_q.size();
+                    for (; row_head < row_end; ++row_head) {
+                        const int32_t r = row_q[row_head];
+                        const int64_t rs = ip.ptr[r];
+                        const int64_t re = ip.ptr[r + 1];
+                        for (int64_t p = rs; p < re; ++p) {
+                            if (data[p] != 0.0) {
+                                const int32_t c = idx.ptr[p];
+                                if (!visited_col[c]) {
+                                    visited_col[c] = 1;
+                                    col_q.push_back(c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
+    Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in bfs_active_alm_subspace");
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -4204,6 +4554,10 @@ static PyMethodDef NativeMethods[] = {
      "Single-pass C++17/OpenMP CSR row weighting with NaN-safe zero masking."},
     {"spearman_corr_fast", py_spearman_corr_fast, METH_VARARGS,
      "Single-pass C++17 Spearman rank correlation with average tie ranks."},
+    {"fill_ac_branch_current_jacobian", py_fill_ac_branch_current_jacobian, METH_VARARGS,
+     "Single-pass C++17 AC branch/transformer current magnitude Jacobian with optional direct CSR scatter."},
+    {"bfs_active_alm_subspace", py_bfs_active_alm_subspace, METH_VARARGS,
+     "Single-pass C++17 bipartite BFS for active ALM equality-connected state subspace."},
     {nullptr, nullptr, 0, nullptr},
 };
 

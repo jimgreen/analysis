@@ -764,6 +764,64 @@ def measurement_table_status_code(table: MeasurementTable) -> np.ndarray:
     return table.status_code
 
 
+_PROT_MT_STR_SET = frozenset(
+    {
+        "P_BALANCE",
+        "Q_BALANCE",
+        "FLOW_BALANCE",
+        "P_LOSS_BALANCE",
+        "TS_BALANCE",
+        "TR_BALANCE",
+        "H_BALANCE",
+        "PIPE_LAW",
+        "REG_LAW",
+        "ENERGY_BALANCE",
+        "T1_CONTROL",
+        "COUPLING_STATE_PRIOR",
+    }
+)
+_PROT_DT_STR_SET = frozenset(
+    {
+        "ACPowerBalance",
+        "DCPowerBalance",
+        "ACZeroBranchConstraint",
+        "ACSwitchConstraint",
+        "ACBreakConstraint",
+        "DCZeroBranchConstraint",
+        "DCSwitchConstraint",
+        "DCBreakConstraint",
+    }
+)
+_PROT_DT_CODE_TUPLE = (
+    int(DEVICE_TYPE_ACPowerBalance),
+    int(DEVICE_TYPE_DCPowerBalance),
+    int(DEVICE_TYPE_ACZeroBranchConstraint),
+    int(DEVICE_TYPE_ACSwitchConstraint),
+    int(DEVICE_TYPE_ACBreakConstraint),
+    int(DEVICE_TYPE_DCZeroBranchConstraint),
+    int(DEVICE_TYPE_DCSwitchConstraint),
+    int(DEVICE_TYPE_DCBreakConstraint),
+)
+_PROT_MT_CODE_TUPLE = tuple(
+    [
+        int(MEAS_TYPE_P_BALANCE),
+        int(MEAS_TYPE_Q_BALANCE),
+        int(MEAS_TYPE_FLOW_BALANCE),
+        int(MEAS_TYPE_P_LOSS_BALANCE),
+        int(MEAS_TYPE_TS_BALANCE),
+        int(MEAS_TYPE_TR_BALANCE),
+        int(MEAS_TYPE_H_BALANCE),
+        int(MEAS_TYPE_PIPE_LAW),
+        int(MEAS_TYPE_REG_LAW),
+    ]
+    + [
+        int(MEAS_TYPE_CODES[n])
+        for n in ("ENERGY_BALANCE", "T1_CONTROL", "COUPLING_STATE_PRIOR")
+        if MEAS_TYPE_CODES.get(n) is not None
+    ]
+)
+
+
 def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.ndarray:
     """返回坏数据辨识与剔除阶段不可删除的硬物理约束掩码（零注入/功率平衡量测及内部开关/零阻等式约束）。
 
@@ -772,8 +830,12 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
     """
     n_rows = int(np.asarray(table.idx).size)
     protected = np.zeros(n_rows, dtype=bool)
+    if n_rows == 0:
+        return protected
+
     dt_code = getattr(table, "device_type_code", None)
-    if dt_code is not None and int(np.asarray(dt_code).size) == protected.size:
+    dt_arr = None
+    if dt_code is not None and int(np.asarray(dt_code).size) == n_rows:
         dt_arr = np.asarray(dt_code, dtype=np.int16)
         constraint_mask = (
             (dt_arr == DEVICE_TYPE_ACPowerBalance)
@@ -786,71 +848,59 @@ def measurement_table_bad_data_protected_mask(table: MeasurementTable) -> np.nda
             | (dt_arr == DEVICE_TYPE_DCBreakConstraint)
         )
         if np.any(constraint_mask):
-            protected = protected | constraint_mask
+            protected |= constraint_mask
+
     mt_code = getattr(table, "meas_type_code", None)
-    if mt_code is not None and int(np.asarray(mt_code).size) == protected.size:
+    mt_arr = None
+    if mt_code is not None and int(np.asarray(mt_code).size) == n_rows:
         mt_arr = np.asarray(mt_code, dtype=np.int16)
-        balance_mt_mask = (
-            (mt_arr == MEAS_TYPE_P_BALANCE)
-            | (mt_arr == MEAS_TYPE_Q_BALANCE)
-            | (mt_arr == MEAS_TYPE_FLOW_BALANCE)
-            | (mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
-            | (mt_arr == MEAS_TYPE_TS_BALANCE)
-            | (mt_arr == MEAS_TYPE_TR_BALANCE)
-            | (mt_arr == MEAS_TYPE_H_BALANCE)
-            | (mt_arr == MEAS_TYPE_PIPE_LAW)
-            | (mt_arr == MEAS_TYPE_REG_LAW)
-        )
-        for _cpl_mt_name in ("ENERGY_BALANCE", "T1_CONTROL", "COUPLING_STATE_PRIOR"):
-            _cpl_mt_code = MEAS_TYPE_CODES.get(_cpl_mt_name)
-            if _cpl_mt_code is not None:
-                balance_mt_mask = balance_mt_mask | (mt_arr == int(_cpl_mt_code))
+        balance_mt_mask = np.zeros(n_rows, dtype=bool)
+        for _mc in _PROT_MT_CODE_TUPLE:
+            balance_mt_mask |= (mt_arr == _mc)
         if np.any(balance_mt_mask):
-            protected = protected | balance_mt_mask
+            protected |= balance_mt_mask
+
+    # 仅在缺少整数编码或存在未知编码（code == 0）的未保护行时才扫描字符串列，
+    # 彻底消除多能 BDR 阶段每轮数十万次纯 Python 字符串生成器扫描
     mt_names = getattr(table, "meas_type", None)
-    if mt_names is not None and int(np.asarray(mt_names).size) == protected.size:
-        _prot_mt_str_set = {
-            "P_BALANCE",
-            "Q_BALANCE",
-            "FLOW_BALANCE",
-            "P_LOSS_BALANCE",
-            "TS_BALANCE",
-            "TR_BALANCE",
-            "H_BALANCE",
-            "PIPE_LAW",
-            "REG_LAW",
-            "ENERGY_BALANCE",
-            "T1_CONTROL",
-            "COUPLING_STATE_PRIOR",
-        }
-        mt_obj = np.asarray(mt_names, dtype=object)
-        cpl_mt_str_mask = np.fromiter(
-            (str(x).strip().upper() in _prot_mt_str_set for x in mt_obj.tolist()),
-            dtype=bool,
-            count=protected.size,
-        )
-        if np.any(cpl_mt_str_mask):
-            protected = protected | cpl_mt_str_mask
+    if mt_names is not None and int(np.asarray(mt_names).size) == n_rows:
+        if mt_arr is None:
+            mt_obj = np.asarray(mt_names, dtype=object)
+            cpl_mt_str_mask = np.fromiter(
+                (str(x).strip().upper() in _PROT_MT_STR_SET for x in mt_obj.tolist()),
+                dtype=bool,
+                count=n_rows,
+            )
+            if np.any(cpl_mt_str_mask):
+                protected |= cpl_mt_str_mask
+        else:
+            unk_mt = np.flatnonzero((mt_arr == 0) & (~protected))
+            if unk_mt.size:
+                mt_obj = np.asarray(mt_names, dtype=object)
+                for idx_u in unk_mt.tolist():
+                    v = mt_obj[idx_u]
+                    if v is not None and str(v).strip().upper() in _PROT_MT_STR_SET:
+                        protected[idx_u] = True
+
     dt_names = getattr(table, "device_type", None)
-    if dt_names is not None and int(np.asarray(dt_names).size) == protected.size:
-        _prot_dt_str_set = {
-            "ACPowerBalance",
-            "DCPowerBalance",
-            "ACZeroBranchConstraint",
-            "ACSwitchConstraint",
-            "ACBreakConstraint",
-            "DCZeroBranchConstraint",
-            "DCSwitchConstraint",
-            "DCBreakConstraint",
-        }
-        dt_obj = np.asarray(dt_names, dtype=object)
-        dc_balance_mask = np.fromiter(
-            (str(x).strip() in _prot_dt_str_set for x in dt_obj.tolist()),
-            dtype=bool,
-            count=protected.size,
-        )
-        if np.any(dc_balance_mask):
-            protected = protected | dc_balance_mask
+    if dt_names is not None and int(np.asarray(dt_names).size) == n_rows:
+        if dt_arr is None:
+            dt_obj = np.asarray(dt_names, dtype=object)
+            dc_balance_mask = np.fromiter(
+                (str(x).strip() in _PROT_DT_STR_SET for x in dt_obj.tolist()),
+                dtype=bool,
+                count=n_rows,
+            )
+            if np.any(dc_balance_mask):
+                protected |= dc_balance_mask
+        else:
+            unk_dt = np.flatnonzero((dt_arr == 0) & (~protected))
+            if unk_dt.size:
+                dt_obj = np.asarray(dt_names, dtype=object)
+                for idx_u in unk_dt.tolist():
+                    v = dt_obj[idx_u]
+                    if v is not None and str(v).strip() in _PROT_DT_STR_SET:
+                        protected[idx_u] = True
     return protected
 
 

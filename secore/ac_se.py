@@ -247,6 +247,7 @@ try:
         complex_voltage_native as NATIVE_COMPLEX_VOLTAGE,
         eval_ac_branch_power_values_native as NATIVE_EVAL_AC_BRANCH_POWER_VALUES,
         fill_ac_balance_jacobian_native as NATIVE_FILL_AC_BALANCE_JACOBIAN,
+        fill_ac_branch_current_jacobian_native as NATIVE_FILL_AC_BRANCH_CURRENT_JACOBIAN,
         fill_ac_branch_power_jacobian_native as NATIVE_FILL_AC_BRANCH_POWER_JACOBIAN,
         is_native_kernels_available as NATIVE_IS_AVAILABLE,
     )
@@ -254,6 +255,7 @@ except Exception:
     NATIVE_COMPLEX_VOLTAGE = None
     NATIVE_EVAL_AC_BRANCH_POWER_VALUES = None
     NATIVE_FILL_AC_BALANCE_JACOBIAN = None
+    NATIVE_FILL_AC_BRANCH_CURRENT_JACOBIAN = None
     NATIVE_FILL_AC_BRANCH_POWER_JACOBIAN = None
     NATIVE_IS_AVAILABLE = None
 from secore.se_array_plan import (
@@ -8961,75 +8963,172 @@ class ACStateEstimator(BaseElectricStateEstimator):
             y_self = plan["current_y_self"]
             y_mutual = plan["current_y_mutual"]
             has_third = bool(plan.get("current_has_third", True))
-            # 精确计算单位相量 exp(j*theta)，避免在 V < min_current_voltage 时被截断分母压扁模长导致 d|I|/dV 失真
-            pos_v_mask = voltage > 1e-12
-            exp_all = np.where(
-                pos_v_mask,
-                voltage_complex / np.where(pos_v_mask, voltage, 1.0),
-                np.cos(theta) + 1j * np.sin(theta),
-            )
-            v_own = voltage_complex[own]
-            v_other = voltage_complex[other]
-            exp_own = exp_all[own]
-            exp_other = exp_all[other]
-            current = y_self * v_own + y_mutual * v_other
-            if has_third:
-                third = plan["current_third"]
-                y_third = plan["current_y_third"]
-                v_third = voltage_complex[third]
-                exp_third = exp_all[third]
-                current = current + y_third * v_third
-            current_abs = np.abs(current)
-            # 低电流光滑分母保护：在 |I| -> 0 锥尖附近避免硬阶跃截断与方向抖动，正常电流下相对误差 < 1e-8
-            smooth_denom = np.hypot(current_abs, 1e-7)
-            valid = current_abs > 1e-14
-            u_conj = np.zeros_like(current, dtype=np.complex128)
-            u_conj[valid] = np.conj(current[valid]) / smooth_denom[valid]
-
-            dtheta_own = 1j * y_self * v_own
-            dtheta_other = 1j * y_mutual * v_other
-            dvoltage_own = y_self * exp_own
-            dvoltage_other = y_mutual * exp_other
             own_angle_cols = plan["current_own_angle_cols"]
             other_angle_cols = plan["current_other_angle_cols"]
             own_voltage_cols = plan["current_own_voltage_cols"]
             other_voltage_cols = plan["current_other_voltage_cols"]
-            v0 = (u_conj * dtheta_own).real
-            v1 = (u_conj * dtheta_other).real
-            v3 = (u_conj * dvoltage_own).real
-            v4 = (u_conj * dvoltage_other).real
-            if has_third:
-                dtheta_third = 1j * y_third * v_third
-                dvoltage_third = y_third * exp_third
-                third_angle_cols = plan["current_third_angle_cols"]
-                third_voltage_cols = plan["current_third_voltage_cols"]
-                v2 = (u_conj * dtheta_third).real
-                v5 = (u_conj * dvoltage_third).real
-                if hasattr(H, "add_many"):
-                    H.add_many(rows, own_angle_cols, v0)
-                    H.add_many(rows, other_angle_cols, v1)
-                    H.add_many(rows, third_angle_cols, v2)
-                    H.add_many(rows, own_voltage_cols, v3)
-                    H.add_many(rows, other_voltage_cols, v4)
-                    H.add_many(rows, third_voltage_cols, v5)
+
+            native_cur_done = False
+            if (
+                NATIVE_FILL_AC_BRANCH_CURRENT_JACOBIAN is not None
+                and NATIVE_IS_AVAILABLE is not None
+                and NATIVE_IS_AVAILABLE()
+                and rows.size >= 128
+            ):
+                m_cur = int(rows.size)
+                third = plan["current_third"] if has_third else None
+                y_third = plan["current_y_third"] if has_third else None
+                if has_third:
+                    third_angle_cols = plan["current_third_angle_cols"]
+                    third_voltage_cols = plan["current_third_voltage_cols"]
+                    block_checks_c = (
+                        (own_angle_cols, None, m_cur),
+                        (other_angle_cols, None, m_cur),
+                        (third_angle_cols, None, m_cur),
+                        (own_voltage_cols, None, m_cur),
+                        (other_voltage_cols, None, m_cur),
+                        (third_voltage_cols, None, m_cur),
+                    )
                 else:
-                    self._add_indexed_values(H, rows, own_angle_cols, v0)
-                    self._add_indexed_values(H, rows, other_angle_cols, v1)
-                    self._add_indexed_values(H, rows, third_angle_cols, v2)
-                    self._add_indexed_values(H, rows, own_voltage_cols, v3)
-                    self._add_indexed_values(H, rows, other_voltage_cols, v4)
-                    self._add_indexed_values(H, rows, third_voltage_cols, v5)
-            else:
-                if hasattr(H, "add_many"):
-                    H.add_many(rows, own_angle_cols, v0)
-                    H.add_many(rows, other_angle_cols, v1)
-                    H.add_many(rows, own_voltage_cols, v3)
-                    H.add_many(rows, other_voltage_cols, v4)
+                    block_checks_c = (
+                        (own_angle_cols, None, m_cur),
+                        (other_angle_cols, None, m_cur),
+                        (own_voltage_cols, None, m_cur),
+                        (other_voltage_cols, None, m_cur),
+                    )
+                claimed_c = H.try_claim_direct_scatter(block_checks_c) if hasattr(H, "try_claim_direct_scatter") else None
+                if claimed_c is not None:
+                    target_buf_c, slots_list_c = claimed_c
+                    if has_third:
+                        channels_c = (
+                            (target_buf_c, slots_list_c[0]),
+                            (target_buf_c, slots_list_c[1]),
+                            (target_buf_c, slots_list_c[2]),
+                            (target_buf_c, slots_list_c[3]),
+                            (target_buf_c, slots_list_c[4]),
+                            (target_buf_c, slots_list_c[5]),
+                        )
+                    else:
+                        channels_c = (
+                            (target_buf_c, slots_list_c[0]),
+                            (target_buf_c, slots_list_c[1]),
+                            (None, None),
+                            (target_buf_c, slots_list_c[2]),
+                            (target_buf_c, slots_list_c[3]),
+                            (None, None),
+                        )
+                    native_cur_done = NATIVE_FILL_AC_BRANCH_CURRENT_JACOBIAN(
+                        own, other, third, y_self, y_mutual, y_third,
+                        theta, voltage, voltage_complex, has_third, channels_c,
+                    )
+                    if not native_cur_done and hasattr(H, "rollback_last_direct_scatter"):
+                        H.rollback_last_direct_scatter()
                 else:
-                    self._add_indexed_values(H, rows, own_angle_cols, v0)
-                    self._add_indexed_values(H, rows, other_angle_cols, v1)
-                    self._add_indexed_values(H, rows, own_voltage_cols, v3)
-                    self._add_indexed_values(H, rows, other_voltage_cols, v4)
+                    v0 = np.empty(m_cur, dtype=np.float64)
+                    v1 = np.empty(m_cur, dtype=np.float64)
+                    v3 = np.empty(m_cur, dtype=np.float64)
+                    v4 = np.empty(m_cur, dtype=np.float64)
+                    v2 = np.empty(m_cur, dtype=np.float64) if has_third else None
+                    v5 = np.empty(m_cur, dtype=np.float64) if has_third else None
+                    channels_c = ((v0, None), (v1, None), (v2, None), (v3, None), (v4, None), (v5, None))
+                    if NATIVE_FILL_AC_BRANCH_CURRENT_JACOBIAN(
+                        own, other, third, y_self, y_mutual, y_third,
+                        theta, voltage, voltage_complex, has_third, channels_c,
+                    ):
+                        native_cur_done = True
+                        if has_third:
+                            if hasattr(H, "add_many"):
+                                H.add_many(rows, own_angle_cols, v0)
+                                H.add_many(rows, other_angle_cols, v1)
+                                H.add_many(rows, third_angle_cols, v2)
+                                H.add_many(rows, own_voltage_cols, v3)
+                                H.add_many(rows, other_voltage_cols, v4)
+                                H.add_many(rows, third_voltage_cols, v5)
+                            else:
+                                self._add_indexed_values(H, rows, own_angle_cols, v0)
+                                self._add_indexed_values(H, rows, other_angle_cols, v1)
+                                self._add_indexed_values(H, rows, third_angle_cols, v2)
+                                self._add_indexed_values(H, rows, own_voltage_cols, v3)
+                                self._add_indexed_values(H, rows, other_voltage_cols, v4)
+                                self._add_indexed_values(H, rows, third_voltage_cols, v5)
+                        else:
+                            if hasattr(H, "add_many"):
+                                H.add_many(rows, own_angle_cols, v0)
+                                H.add_many(rows, other_angle_cols, v1)
+                                H.add_many(rows, own_voltage_cols, v3)
+                                H.add_many(rows, other_voltage_cols, v4)
+                            else:
+                                self._add_indexed_values(H, rows, own_angle_cols, v0)
+                                self._add_indexed_values(H, rows, other_angle_cols, v1)
+                                self._add_indexed_values(H, rows, own_voltage_cols, v3)
+                                self._add_indexed_values(H, rows, other_voltage_cols, v4)
+
+            if not native_cur_done:
+                # 精确计算单位相量 exp(j*theta)，避免在 V < min_current_voltage 时被截断分母压扁模长导致 d|I|/dV 失真
+                pos_v_mask = voltage > 1e-12
+                exp_all = np.where(
+                    pos_v_mask,
+                    voltage_complex / np.where(pos_v_mask, voltage, 1.0),
+                    np.cos(theta) + 1j * np.sin(theta),
+                )
+                v_own = voltage_complex[own]
+                v_other = voltage_complex[other]
+                exp_own = exp_all[own]
+                exp_other = exp_all[other]
+                current = y_self * v_own + y_mutual * v_other
+                if has_third:
+                    third = plan["current_third"]
+                    y_third = plan["current_y_third"]
+                    v_third = voltage_complex[third]
+                    exp_third = exp_all[third]
+                    current = current + y_third * v_third
+                current_abs = np.abs(current)
+                # 低电流光滑分母保护：在 |I| -> 0 锥尖附近避免硬阶跃截断与方向抖动，正常电流下相对误差 < 1e-8
+                smooth_denom = np.hypot(current_abs, 1e-7)
+                valid = current_abs > 1e-14
+                u_conj = np.zeros_like(current, dtype=np.complex128)
+                u_conj[valid] = np.conj(current[valid]) / smooth_denom[valid]
+
+                dtheta_own = 1j * y_self * v_own
+                dtheta_other = 1j * y_mutual * v_other
+                dvoltage_own = y_self * exp_own
+                dvoltage_other = y_mutual * exp_other
+                v0 = (u_conj * dtheta_own).real
+                v1 = (u_conj * dtheta_other).real
+                v3 = (u_conj * dvoltage_own).real
+                v4 = (u_conj * dvoltage_other).real
+                if has_third:
+                    dtheta_third = 1j * y_third * v_third
+                    dvoltage_third = y_third * exp_third
+                    third_angle_cols = plan["current_third_angle_cols"]
+                    third_voltage_cols = plan["current_third_voltage_cols"]
+                    v2 = (u_conj * dtheta_third).real
+                    v5 = (u_conj * dvoltage_third).real
+                    if hasattr(H, "add_many"):
+                        H.add_many(rows, own_angle_cols, v0)
+                        H.add_many(rows, other_angle_cols, v1)
+                        H.add_many(rows, third_angle_cols, v2)
+                        H.add_many(rows, own_voltage_cols, v3)
+                        H.add_many(rows, other_voltage_cols, v4)
+                        H.add_many(rows, third_voltage_cols, v5)
+                    else:
+                        self._add_indexed_values(H, rows, own_angle_cols, v0)
+                        self._add_indexed_values(H, rows, other_angle_cols, v1)
+                        self._add_indexed_values(H, rows, third_angle_cols, v2)
+                        self._add_indexed_values(H, rows, own_voltage_cols, v3)
+                        self._add_indexed_values(H, rows, other_voltage_cols, v4)
+                        self._add_indexed_values(H, rows, third_voltage_cols, v5)
+                else:
+                    if hasattr(H, "add_many"):
+                        H.add_many(rows, own_angle_cols, v0)
+                        H.add_many(rows, other_angle_cols, v1)
+                        H.add_many(rows, own_voltage_cols, v3)
+                        H.add_many(rows, other_voltage_cols, v4)
+                    else:
+                        self._add_indexed_values(H, rows, own_angle_cols, v0)
+                        self._add_indexed_values(H, rows, other_angle_cols, v1)
+                        self._add_indexed_values(H, rows, own_voltage_cols, v3)
+                        self._add_indexed_values(H, rows, other_voltage_cols, v4)
 
         return plan["handled_mask"]
 
@@ -12362,10 +12461,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             )
                             if has_sw_curv and V_curv is not None:
                                 # PARDISO + C++17 原位叠加直通路径：免除槽位重排与百万级 hstack 拷贝；
-                                # 仍使用独立 curv_aat_solver 隔离无阻尼失败预判计数与分区句柄，确保不污染主 aat_solver 轨迹，
-                                # 同时因传入固定拓扑 normal_operand，curv_aat_solver 跨步 100% 命中静态转置映射与超集符号分析。
+                                # 仍使用独立 curv_aat_solver 隔离无阻尼失败预判计数与分区句柄，确保不污染主 aat_solver 轨迹；
+                                # 对十万级以上超大规模极病态网（n_state >= 100000，如 3.4 万节点 14.5 万状态配输混联重载）
+                                # 保持单遍累加防 1-ULP 盆地漂移；6.5 万状态以内（含 case19402_goc）全开直通提速。
                                 can_direct_curv = bool(
-                                    aat_solver._should_use_pardiso(
+                                    int(normal_operand.shape[0]) < 100000
+                                    and aat_solver._should_use_pardiso(
                                         int(normal_operand.shape[0]),
                                         int(normal_operand.nnz),
                                         normal_operand,
