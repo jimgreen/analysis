@@ -189,8 +189,12 @@ def build_canonical_csc_fast(
     return mat
 
 
-def fast_csc_hstack_pair(A_csc, B_csc) -> SP_CSC_MATRIX:
-    """零校验横向拼接两个同高 CSC 矩阵 ``[A_csc, B_csc]``，绕过 SciPy ``hstack`` 多次索引类型扫描。"""
+def fast_csc_hstack_pair(A_csc, B_csc, *, cache: Optional[dict] = None) -> SP_CSC_MATRIX:
+    """零校验横向拼接两个同高 CSC 矩阵 ``[A_csc, B_csc]``，绕过 SciPy ``hstack`` 多次索引类型扫描。
+
+    可选传入 ``cache`` 字典：当两侧矩阵的只读稀疏拓扑 ``(indptr, indices)`` 与上一步身份一致时，
+    直接复用缓存的只读 ``(out_indptr, out_indices)``，免除百万级整型拼接与下游 ``np.array_equal`` 校验。
+    """
     a_mat = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
     b_mat = B_csc if getattr(B_csc, "format", None) == "csc" else B_csc.tocsc()
     n_rows = int(a_mat.shape[0])
@@ -203,23 +207,74 @@ def fast_csc_hstack_pair(A_csc, B_csc) -> SP_CSC_MATRIX:
     a_nnz = int(a_mat.indptr[-1])
     b_nnz = int(b_mat.indptr[-1])
     tot_nnz = a_nnz + b_nnz
-    idx_dt = np.int32 if (tot_nnz <= np.iinfo(np.int32).max and n_rows <= np.iinfo(np.int32).max) else np.int64
-    a_ip = a_mat.indptr.astype(idx_dt, copy=False)
-    b_ip = b_mat.indptr.astype(idx_dt, copy=False)
-    a_idx = a_mat.indices[:a_nnz].astype(idx_dt, copy=False)
-    b_idx = b_mat.indices[:b_nnz].astype(idx_dt, copy=False)
+    a_cols = int(a_mat.shape[1])
+    b_cols = int(b_mat.shape[1])
     a_dat = np.asarray(a_mat.data[:a_nnz], dtype=np.float64)
     b_dat = np.asarray(b_mat.data[:b_nnz], dtype=np.float64)
-    out_data = np.concatenate((a_dat, b_dat))
-    out_indices = np.concatenate((a_idx, b_idx))
-    out_indptr = np.empty(a_ip.size + b_ip.size - 1, dtype=idx_dt)
-    out_indptr[: a_ip.size] = a_ip
-    out_indptr[a_ip.size :] = b_ip[1:] + idx_dt(a_nnz)
+    out_data = np.empty(tot_nnz, dtype=np.float64)
+    if a_nnz > 0:
+        out_data[:a_nnz] = a_dat
+    if b_nnz > 0:
+        out_data[a_nnz:] = b_dat
+
+    a_ip_raw = a_mat.indptr
+    b_ip_raw = b_mat.indptr
+    a_idx_raw = a_mat.indices
+    b_idx_raw = b_mat.indices
+    can_reuse_topo = (
+        cache is not None
+        and not a_ip_raw.flags.writeable
+        and not a_idx_raw.flags.writeable
+        and not b_ip_raw.flags.writeable
+        and not b_idx_raw.flags.writeable
+    )
+    out_indptr = None
+    out_indices = None
+    if can_reuse_topo:
+        cached = cache.get("pair_topo")
+        if (
+            cached is not None
+            and cached[0] == (n_rows, a_cols, b_cols, a_nnz, b_nnz)
+            and cached[1] is a_ip_raw
+            and cached[2] is a_idx_raw
+            and cached[3] is b_ip_raw
+            and cached[4] is b_idx_raw
+        ):
+            out_indptr = cached[5]
+            out_indices = cached[6]
+
+    if out_indptr is None or out_indices is None:
+        idx_dt = np.int32 if (tot_nnz <= np.iinfo(np.int32).max and n_rows <= np.iinfo(np.int32).max) else np.int64
+        a_ip = a_ip_raw.astype(idx_dt, copy=False)
+        b_ip = b_ip_raw.astype(idx_dt, copy=False)
+        a_idx = a_idx_raw[:a_nnz].astype(idx_dt, copy=False)
+        b_idx = b_idx_raw[:b_nnz].astype(idx_dt, copy=False)
+        out_indices = np.empty(tot_nnz, dtype=idx_dt)
+        if a_nnz > 0:
+            out_indices[:a_nnz] = a_idx
+        if b_nnz > 0:
+            out_indices[a_nnz:] = b_idx
+        out_indptr = np.empty(a_ip.size + b_ip.size - 1, dtype=idx_dt)
+        out_indptr[: a_ip.size] = a_ip
+        out_indptr[a_ip.size :] = b_ip[1:] + idx_dt(a_nnz)
+        out_indptr.flags.writeable = False
+        out_indices.flags.writeable = False
+        if can_reuse_topo:
+            cache["pair_topo"] = (
+                (n_rows, a_cols, b_cols, a_nnz, b_nnz),
+                a_ip_raw,
+                a_idx_raw,
+                b_ip_raw,
+                b_idx_raw,
+                out_indptr,
+                out_indices,
+            )
+
     return build_canonical_csc_fast(
         out_data,
         out_indices,
         out_indptr,
-        (n_rows, int(a_mat.shape[1]) + int(b_mat.shape[1])),
+        (n_rows, a_cols + b_cols),
         has_sorted_indices=bool(
             getattr(a_mat, "has_sorted_indices", False) and getattr(b_mat, "has_sorted_indices", False)
         ),
@@ -2623,9 +2678,13 @@ class LowerNormalEquationCscPlan:
             H_csr.sort_indices()
         indptr = H_csr.indptr.astype(np.int32, copy=True)
         indices = H_csr.indices.astype(np.int32, copy=True)
+        indptr.flags.writeable = False
+        indices.flags.writeable = False
         counts = np.diff(indptr).astype(np.int32, copy=False)
         h_rows = np.repeat(np.arange(H_csr.shape[0], dtype=np.int32), counts)
         h_cols = indices.copy()
+        h_rows.flags.writeable = False
+        h_cols.flags.writeable = False
 
         pair_counts = (counts.astype(np.int64, copy=False) * (counts.astype(np.int64, copy=False) + 1)) // 2
         total_pairs = int(pair_counts.sum())
@@ -2904,9 +2963,13 @@ class CholmodAAtNormalEquationPlan:
             H_csr.sort_indices()
         indptr = H_csr.indptr.astype(np.int32, copy=True)
         indices = H_csr.indices.astype(np.int32, copy=True)
+        indptr.flags.writeable = False
+        indices.flags.writeable = False
         counts = np.diff(indptr).astype(np.int32, copy=False)
         h_rows = np.repeat(np.arange(H_csr.shape[0], dtype=np.int32), counts)
         h_cols = indices.copy()
+        h_rows.flags.writeable = False
+        h_cols.flags.writeable = False
         return cls(
             shape=H_csr.shape,
             h_indptr=indptr,
@@ -3427,16 +3490,53 @@ class CholmodAAtNormalEquationSolver:
         self._scaled_metric_cache = None
         self._cm_expand_cache = None
         self._indptr_crc_cache = None
+        self._pattern_crc_cache = None
 
-    @staticmethod
-    def _undamped_pattern_key(A_csc):
+    def clone_symbolic_pattern_only(self, *, assume_fixed_pattern: Optional[bool] = None) -> "CholmodAAtNormalEquationSolver":
+        """构造一个仅继承 PARDISO 上三角符号超集模式的隔离求解器副本。
+
+        新副本拥有完全独立的数值因子、无阻尼失败预判计数、缩放与转置子图缓存，
+        在后置回补试算 / 同伦延续 / 稳健热启动回滚时保证 100% 事务隔离零污染，
+        同时跳过重复的 ``A @ A^T`` 符号超集构建并命中全局 METIS 置换缓存。
+        """
+        clone = CholmodAAtNormalEquationSolver(
+            assume_fixed_pattern=self.assume_fixed_pattern if assume_fixed_pattern is None else bool(assume_fixed_pattern),
+            ordering_method=self.ordering_method,
+            multi_solve=self.multi_solve,
+            partition_separator_hint=self._partition_separator_hint,
+        )
+        pat = self._pardiso_upper_pattern
+        if isinstance(pat, dict) and pat.get("ia") is not None and pat.get("ja") is not None:
+            # 仅浅拷贝不可变符号超集字段，隔离可变子图缓存 last_sub_tmap / sub_tmaps 防止并发/回滚互扰
+            clone._pardiso_upper_pattern = {
+                k: v for k, v in pat.items() if k not in ("last_sub_tmap", "sub_tmaps")
+            }
+        return clone
+
+    def _undamped_pattern_key(self, A_csc):
         """无阻尼失败预判的稀疏模式键：仅对与上次失败完全同模式的操作数预判。"""
         try:
+            ip = A_csc.indptr
+            idx = A_csc.indices
+            shape_t = tuple(A_csc.shape)
+            nnz_i = int(A_csc.nnz)
+            if not ip.flags.writeable and not idx.flags.writeable:
+                pc = self._pattern_crc_cache
+                if pc is not None and pc[0] is ip and pc[1] is idx and pc[2] == shape_t and pc[3] == nnz_i:
+                    return pc[4]
+                key = (
+                    shape_t,
+                    nnz_i,
+                    zlib.crc32(np.ascontiguousarray(ip)),
+                    zlib.crc32(np.ascontiguousarray(idx)),
+                )
+                self._pattern_crc_cache = (ip, idx, shape_t, nnz_i, key)
+                return key
             return (
-                tuple(A_csc.shape),
-                int(A_csc.nnz),
-                zlib.crc32(np.ascontiguousarray(A_csc.indptr)),
-                zlib.crc32(np.ascontiguousarray(A_csc.indices)),
+                shape_t,
+                nnz_i,
+                zlib.crc32(np.ascontiguousarray(ip)),
+                zlib.crc32(np.ascontiguousarray(idx)),
             )
         except Exception:
             return None
@@ -3919,58 +4019,70 @@ class CholmodAAtNormalEquationSolver:
                 has_cm_split = bool(cm is not None and np.any(cm) and not np.all(cm))
                 c_idx = None
                 if has_cm_split and use_pardiso_scaled_opt:
-                    indptr_crc = None
-                    if self.assume_fixed_pattern:
-                        ip_cache = self._indptr_crc_cache
-                        # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_diag_src)，
-                        # 同时比对 id(A_diag_src.indptr) 彻底消除死缓存与 ABA 风险
-                        if (
-                            ip_cache is not None
-                            and ip_cache[0] == id(A_diag_src.indptr)
-                            and ip_cache[1] == tuple(A_diag_src.shape)
-                            and ip_cache[2] == nnz_a
-                            and match_weakref_or_obj(ip_cache[3], A_diag_src)
-                        ):
-                            indptr_crc = ip_cache[4]
-                    if indptr_crc is None:
-                        indptr_crc = zlib.crc32(np.ascontiguousarray(A_diag_src.indptr))
-                        if self.assume_fixed_pattern:
-                            self._indptr_crc_cache = (
-                                id(A_diag_src.indptr),
-                                tuple(A_diag_src.shape),
-                                nnz_a,
-                                make_weakref_or_none(A_diag_src),
-                                indptr_crc,
-                            )
-                    indptr_sig = (
-                        tuple(A_diag_src.shape),
-                        nnz_a,
-                        indptr_crc,
-                        cm_crc,
-                    )
+                    # 快速路径：若 indptr 与 cm 均已只读冻结且对象身份完全命中，直接跳过全部 CRC32 扫描
                     if (
                         self._cm_expand_cache is not None
-                        and self._cm_expand_cache[0] == indptr_sig
-                        and self._cm_expand_cache[2].shape == A_diag_src.indptr.shape
-                        and (
-                            (not A_diag_src.indptr.flags.writeable and self._cm_expand_cache[2] is A_diag_src.indptr)
-                            or bool(np.array_equal(self._cm_expand_cache[2], A_diag_src.indptr))
-                        )
-                        and self._cm_expand_cache[3].shape == cm.shape
-                        and (
-                            (not cm.flags.writeable and self._cm_expand_cache[3] is cm)
-                            or bool(np.array_equal(self._cm_expand_cache[3], cm))
-                        )
+                        and not A_diag_src.indptr.flags.writeable
+                        and self._cm_expand_cache[2] is A_diag_src.indptr
+                        and not cm.flags.writeable
+                        and self._cm_expand_cache[3] is cm
+                        and self._cm_expand_cache[0][0] == tuple(A_diag_src.shape)
+                        and self._cm_expand_cache[0][1] == nnz_a
                     ):
                         c_idx = self._cm_expand_cache[1]
                     else:
-                        c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_diag_src.indptr)))
-                        self._cm_expand_cache = (
-                            indptr_sig,
-                            c_idx,
-                            A_diag_src.indptr if not A_diag_src.indptr.flags.writeable else A_diag_src.indptr.copy(),
-                            cm if not cm.flags.writeable else cm.copy(),
+                        indptr_crc = None
+                        if self.assume_fixed_pattern or not A_diag_src.indptr.flags.writeable:
+                            ip_cache = self._indptr_crc_cache
+                            # np.ndarray 不支持弱引用，改为弱引用承载它的 scipy.sparse.csc_matrix (A_diag_src)，
+                            # 同时比对 id(A_diag_src.indptr) 彻底消除死缓存与 ABA 风险
+                            if (
+                                ip_cache is not None
+                                and ip_cache[0] == id(A_diag_src.indptr)
+                                and ip_cache[1] == tuple(A_diag_src.shape)
+                                and ip_cache[2] == nnz_a
+                                and match_weakref_or_obj(ip_cache[3], A_diag_src)
+                            ):
+                                indptr_crc = ip_cache[4]
+                        if indptr_crc is None:
+                            indptr_crc = zlib.crc32(np.ascontiguousarray(A_diag_src.indptr))
+                            if self.assume_fixed_pattern or not A_diag_src.indptr.flags.writeable:
+                                self._indptr_crc_cache = (
+                                    id(A_diag_src.indptr),
+                                    tuple(A_diag_src.shape),
+                                    nnz_a,
+                                    make_weakref_or_none(A_diag_src),
+                                    indptr_crc,
+                                )
+                        indptr_sig = (
+                            tuple(A_diag_src.shape),
+                            nnz_a,
+                            indptr_crc,
+                            cm_crc,
                         )
+                        if (
+                            self._cm_expand_cache is not None
+                            and self._cm_expand_cache[0] == indptr_sig
+                            and self._cm_expand_cache[2].shape == A_diag_src.indptr.shape
+                            and (
+                                (not A_diag_src.indptr.flags.writeable and self._cm_expand_cache[2] is A_diag_src.indptr)
+                                or bool(np.array_equal(self._cm_expand_cache[2], A_diag_src.indptr))
+                            )
+                            and self._cm_expand_cache[3].shape == cm.shape
+                            and (
+                                (not cm.flags.writeable and self._cm_expand_cache[3] is cm)
+                                or bool(np.array_equal(self._cm_expand_cache[3], cm))
+                            )
+                        ):
+                            c_idx = self._cm_expand_cache[1]
+                        else:
+                            c_idx = np.flatnonzero(np.repeat(cm, np.diff(A_diag_src.indptr)))
+                            self._cm_expand_cache = (
+                                indptr_sig,
+                                c_idx,
+                                A_diag_src.indptr if not A_diag_src.indptr.flags.writeable else A_diag_src.indptr.copy(),
+                                cm if not cm.flags.writeable else cm.copy(),
+                            )
                 # 优先使用 C++17 单遍同步累加核（单遍同时产出 diag_g 与 diag_m，免 sq_data/sq_m 分配与两遍 bincount）
                 diag_g = None
                 diag_m = None
@@ -14903,7 +15015,14 @@ def pad_curvature_columns_to_slots(V, slot_state: dict):
         data = np.zeros(int(t_indices.size), dtype=np.float64)
         if nnz_v > 0:
             data[last_hit[4]] = V.data
-        return SP_CSC_MATRIX((data, t_indices, t_indptr), shape=(n_rows, len(slot_rows)))
+        return build_canonical_csc_fast(
+            data,
+            t_indices,
+            t_indptr,
+            (n_rows, len(slot_rows)),
+            has_sorted_indices=bool(slot_state.get("tmpl_sorted", False)),
+            has_canonical_format=bool(slot_state.get("tmpl_canonical", False)),
+        )
 
     col_len = np.diff(indptr) if k > 0 else np.empty(0, dtype=indptr.dtype)
     max_col_len = int(col_len.max()) if k > 0 else 0
@@ -15009,16 +15128,35 @@ def pad_curvature_columns_to_slots(V, slot_state: dict):
         t_indptr = np.zeros(len(slot_rows) + 1, dtype=indptr.dtype)
         np.cumsum(lens, out=t_indptr[1:])
         t_indices = np.concatenate(slot_rows) if slot_rows else np.empty(0, dtype=indices.dtype)
+        t_indptr.flags.writeable = False
+        t_indices.flags.writeable = False
         tmpl = (t_indptr, t_indices)
         slot_state["tmpl"] = tmpl
+        # O(1) 增量维护有序/规范标记：绝不重扫全量 slot_rows（十万级网可达数万槽位）
+        prev_sorted = bool(slot_state.get("tmpl_sorted", True)) if slot_state.get("_tmpl_flags_init") else True
+        prev_canon = bool(slot_state.get("tmpl_canonical", True)) if slot_state.get("_tmpl_flags_init") else True
+        cur_sorted = bool(getattr(V, "has_sorted_indices", False))
+        cur_canon = bool(getattr(V, "has_canonical_format", False))
+        slot_state["tmpl_sorted"] = prev_sorted and cur_sorted
+        slot_state["tmpl_canonical"] = prev_canon and cur_canon
+        slot_state["_tmpl_flags_init"] = True
     t_indptr, t_indices = tmpl
     data = np.zeros(int(t_indices.size), dtype=np.float64)
     dst_pos = np.empty(0, dtype=np.int64)
     if k and nnz_v > 0:
         dst_pos = t_indptr[col_slot[col_of_nz]] + in_col_off
         data[dst_pos] = V.data
-    slot_state["_last_scatter"] = (k, nnz_v, indptr.copy(), indices.copy(), dst_pos)
-    return SP_CSC_MATRIX((data, t_indices, t_indptr), shape=(n_rows, len(slot_rows)))
+    ip_ref = indptr if not indptr.flags.writeable else indptr.copy()
+    idx_ref = indices if not indices.flags.writeable else indices.copy()
+    slot_state["_last_scatter"] = (k, nnz_v, ip_ref, idx_ref, dst_pos)
+    return build_canonical_csc_fast(
+        data,
+        t_indices,
+        t_indptr,
+        (n_rows, len(slot_rows)),
+        has_sorted_indices=bool(slot_state.get("tmpl_sorted", False)),
+        has_canonical_format=bool(slot_state.get("tmpl_canonical", False)),
+    )
 
 
 def build_switch_current_curvature_columns(

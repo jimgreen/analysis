@@ -844,22 +844,28 @@ def build_upper_csr_from_aat(
         and cached_pattern.get("shape") == (n_rows, n_rows)
         and (beta == 0.0 or bool(cached_pattern.get("has_full_diag", False)))
     ):
-        last_sub_tm = cached_pattern.get("last_sub_tmap")
-        if (
-            last_sub_tm is not None
-            and last_sub_tm[0] == A_csc_use.shape
-            and last_sub_tm[1] == int(A_csc_use.nnz)
-            and (
-                (not A_csc_use.indptr.flags.writeable and last_sub_tm[2] is A_csc_use.indptr)
-                or np.array_equal(last_sub_tm[3], A_csc_use.indptr)
-            )
-            and (
-                (not A_csc_use.indices.flags.writeable and last_sub_tm[4] is A_csc_use.indices)
-                or np.array_equal(last_sub_tm[5], A_csc_use.indices)
-            )
-        ):
-            t_map_cur = last_sub_tm[6]
-        else:
+        sub_tmaps = cached_pattern.get("sub_tmaps")
+        if not isinstance(sub_tmaps, list):
+            sub_tmaps = []
+        t_map_cur = None
+        hit_idx = -1
+        for i_tm, ent in enumerate(sub_tmaps):
+            if (
+                ent[0] == A_csc_use.shape
+                and ent[1] == int(A_csc_use.nnz)
+                and (
+                    (not A_csc_use.indptr.flags.writeable and ent[2] is A_csc_use.indptr)
+                    or np.array_equal(ent[3], A_csc_use.indptr)
+                )
+                and (
+                    (not A_csc_use.indices.flags.writeable and ent[4] is A_csc_use.indices)
+                    or np.array_equal(ent[5], A_csc_use.indices)
+                )
+            ):
+                t_map_cur = ent[6]
+                hit_idx = i_tm
+                break
+        if t_map_cur is None:
             t_map_cur = NATIVE_BUILD_CSC_TRANSPOSE_MAP(A_csc_use)
         if t_map_cur is not None:
             a_native = NATIVE_ASSEMBLE_AAT_UPPER_CSR(
@@ -870,16 +876,26 @@ def build_upper_csr_from_aat(
                 transpose_map=t_map_cur,
             )
             if a_native is not None:
-                if last_sub_tm is None or last_sub_tm[6] is not t_map_cur:
-                    cached_pattern["last_sub_tmap"] = (
-                        A_csc_use.shape,
-                        int(A_csc_use.nnz),
-                        A_csc_use.indptr,
-                        A_csc_use.indptr.copy(),
-                        A_csc_use.indices,
-                        A_csc_use.indices.copy(),
-                        t_map_cur,
+                if hit_idx > 0:
+                    sub_tmaps.insert(0, sub_tmaps.pop(hit_idx))
+                elif hit_idx < 0:
+                    ip_snap = A_csc_use.indptr if not A_csc_use.indptr.flags.writeable else A_csc_use.indptr.copy()
+                    idx_snap = A_csc_use.indices if not A_csc_use.indices.flags.writeable else A_csc_use.indices.copy()
+                    sub_tmaps.insert(
+                        0,
+                        (
+                            A_csc_use.shape,
+                            int(A_csc_use.nnz),
+                            A_csc_use.indptr,
+                            ip_snap,
+                            A_csc_use.indices,
+                            idx_snap,
+                            t_map_cur,
+                        ),
                     )
+                    if len(sub_tmaps) > 4:
+                        del sub_tmaps[4:]
+                    cached_pattern["sub_tmaps"] = sub_tmaps
                 return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
             native_superset_miss = True
 
@@ -1086,7 +1102,7 @@ class MKLPardisoFactorizationError(RuntimeError):
 # 每轮坏数据估计/钉住求解/试探求解新建同模式因子时直接经 iparm[4]=1 复用，免除重复重排且结果逐位一致
 _PERM_CACHE: "OrderedDict[Tuple[int, int, int, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]" = OrderedDict()
 _PERM_CACHE_LOCK = threading.Lock()
-_PERM_CACHE_MAX_ENTRIES = 8
+_PERM_CACHE_MAX_ENTRIES = 32
 
 
 def _perm_cache_key(n: int, ia: np.ndarray, ja: np.ndarray) -> Tuple[int, int, int, int, int]:

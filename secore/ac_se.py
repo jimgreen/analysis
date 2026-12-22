@@ -6758,6 +6758,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if angle_components.size:
             angle_col_by_component[angle_components.astype(np.intp, copy=False)] = np.arange(angle_components.size, dtype=np.int32)
         self.angle_col = angle_col_by_component[component_by_pos.astype(np.intp, copy=False)].astype(np.int32, copy=False)
+        self.angle_col.flags.writeable = False
         self.angle_state_pos = component_first_pos[angle_components.astype(np.intp, copy=False)].astype(np.int32, copy=False)
         self.angle_state_nodes = []
         self.n_angle = int(self.angle_state_pos.size)
@@ -6815,6 +6816,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self.voltage_col = voltage_col
         voltage_mask = self.voltage_col >= 0
         self.voltage_col[voltage_mask] = self.n_angle + self.voltage_col[voltage_mask]
+        self.voltage_col.flags.writeable = False
 
     def _build_y_matrix(self) -> np.ndarray:
         """Build the estimator admittance matrix with the same stamps as load flow."""
@@ -8307,7 +8309,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             tuple(plan["current_y_third"] for plan in plans),
             np.complex128,
         )
-        return {
+        _bt_plan = {
             "handled_mask": handled_mask,
             "voltage_rows": voltage_rows,
             "voltage_pos": voltage_pos,
@@ -8346,6 +8348,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "current_y_third": current_y_third,
             "current_has_third": bool(np.any(current_y_third != 0.0)),
         }
+        return self._freeze_plan_readonly_arrays(_bt_plan)
 
     def _fill_branch_transformer_values_vectorized(
         self,
@@ -8656,7 +8659,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     self._ac_transformer_plan_ysh_to,
                 )
             )
-        return {
+        return self._freeze_plan_readonly_arrays({
             "handled_mask": handled_mask,
             "voltage_rows": self._concat_plan_arrays(tuple(p["voltage_rows"] for p in plans), np.int64),
             "voltage_pos": self._concat_plan_arrays(tuple(p["voltage_pos"] for p in plans), np.int64),
@@ -8671,7 +8674,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "current_pos": self._concat_plan_arrays(tuple(p["current_pos"] for p in plans), np.int64),
             "current_sign": self._concat_plan_arrays(tuple(p["current_sign"] for p in plans), np.float64),
             "current_ysh": self._concat_plan_arrays(tuple(p["current_ysh"] for p in plans), np.complex128),
-        }
+        })
 
     def _fill_zero_current_values_vectorized(
         self,
@@ -9391,7 +9394,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         load_i_p_cols = self._int_array(self.base_load_p + load_i_idx)
         load_i_q_cols = self._int_array(self.base_load_q + load_i_idx)
         load_i_v_cols = self._int_array(self.voltage_col[load_i_pos]) if load_i_pos.size else np.array([], dtype=np.int64)
-        return {
+        return self._freeze_plan_readonly_arrays({
             "handled_mask": handled,
             "scalar_rows": scalar_rows,
             "scalar_cols": scalar_cols,
@@ -9413,7 +9416,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "load_i_p_cols": load_i_p_cols,
             "load_i_q_cols": load_i_q_cols,
             "load_i_v_cols": load_i_v_cols,
-        }
+        })
 
     def _fill_simple_values_vectorized(
         self,
@@ -9987,7 +9990,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "acac_q_to_cols": acac_q_to_cols,
             "dup_row_pairs": dup_row_pairs,
         }
-        return plan
+        return self._freeze_plan_readonly_arrays(plan)
 
     def _fill_balance_values_vectorized(
         self,
@@ -10371,13 +10374,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "value_index": empty_i,
             }
         device_pos = plan_table.device_pos[rows]
-        return {
+        return self._freeze_plan_readonly_arrays({
             "handled_mask": np.asarray(plan_table.handled, dtype=bool).copy(),
             "value_rows": self._int_array(rows),
             "value_kind": self._int_array(plan_table.meas_kind[rows]),
             "value_pos": self._ac_generator_plan_node_pos[device_pos],
             "value_index": self._ac_generator_plan_index[device_pos],
-        }
+        })
 
     def _fill_generator_values_vectorized(
         self,
@@ -10533,7 +10536,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "acac_pos": empty_i,
             }
         device_pos = plan_table.device_pos[rows]
-        return {
+        return self._freeze_plan_readonly_arrays({
             "handled_mask": np.asarray(plan_table.handled, dtype=bool).copy(),
             "value_rows": self._int_array(rows),
             "value_kind": self._int_array(plan_table.meas_kind[rows]),
@@ -10541,7 +10544,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             "to_pos": self._ac_acac_plan_j[device_pos],
             "value_index": self._ac_acac_plan_index[device_pos],
             "acac_pos": self._int_array(device_pos),
-        }
+        })
 
     def _fill_acac_values_vectorized(
         self,
@@ -11853,6 +11856,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     so2_gp_cooldown_until = 6
             return best_tuple
         curv_slot_state: Dict = self.__dict__.setdefault("_ac_curv_slot_state", {})  # 曲率列固定槽位（跨估计调用保留，维度变化自动重置）
+        curv_hstack_cache: Dict = {}  # 十万级曲率列拼装的只读稀疏拓扑缓存（仅复用 indptr/indices，数据每步独立填充）
         curv_slots_on = _ac_curv_slots_enabled()
         cur_tbl_nf = self._common_measurement_plan_table(measurement_plan_tables).table
         has_valid_tbl_nf = cur_tbl_nf is not None and int(cur_tbl_nf.idx.size) == n_meas
@@ -11892,6 +11896,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 & (weight >= 1.0e5)
             )
             if np.any(_cm_ac) and not np.all(_cm_ac):
+                _cm_ac.flags.writeable = False
                 ac_constraint_col_mask = _cm_ac
         boundary_proj_streak = 0
         lm_guard_streak = 0
@@ -12744,6 +12749,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                     solve_operand = fast_csc_hstack_pair(
                                         normal_operand,
                                         pad_curvature_columns_to_slots(V_curv, curv_slot_state) if curv_slots_on else V_curv,
+                                        cache=curv_hstack_cache,
                                     )
                                 used_sw_curv = True
                         eff_aat_solver = aat_solver
@@ -16546,7 +16552,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 x0=x_cont,
                 verbose=verbose,
                 observability=initial_obs,
-                _shared_aat_solver=None,
+                _shared_aat_solver=(
+                    hub_solver_ac.clone_symbolic_pattern_only()
+                    if (hub_solver_ac is not None and hasattr(hub_solver_ac, "clone_symbolic_pattern_only"))
+                    else None
+                ),
+                _shared_aat_plan=hub_plan_ac,
                 _coarse_bad_data_threshold=coarse_thr,
                 _skip_terminal_alm=True,
                 _max_iter_cap=init_profile.resolve_iter_cap(init_profile.bdr_rescue_iter_cap, int(self.max_iter)),
@@ -19301,7 +19312,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 _defer_observability=True,
                 _weight_override=w_t,
                 _value_override=v_t,
-                _shared_aat_solver=None,
+                _shared_aat_solver=(
+                    shared_aat_solver.clone_symbolic_pattern_only()
+                    if (shared_aat_solver is not None and hasattr(shared_aat_solver, "clone_symbolic_pattern_only"))
+                    else None
+                ),
                 _shared_aat_plan=shared_aat_plan,
                 _skip_terminal_alm=True,
                 _max_iter_cap=int(self.max_iter),
