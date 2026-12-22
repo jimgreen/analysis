@@ -1049,3 +1049,54 @@ def bfs_active_alm_subspace_native(
     except Exception as exc:
         _record_native_fallback("bfs_active_alm_subspace", exc)
         return None
+
+
+def scale_csr_data_masked_native(
+    data: np.ndarray,
+    sw: np.ndarray,
+    out: np.ndarray,
+) -> bool:
+    """调用 C++17/OpenMP 单遍核执行 ``out[i] = (sw[i] > 0) ? data[i]*sw[i] : 0.0``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "scale_csr_data_masked", None)
+    if fn is None:
+        return False
+    try:
+        if not _is_native_c_writable(out, np.float64):
+            return False
+        d_c = data if (isinstance(data, np.ndarray) and data.dtype == np.float64 and data.flags.c_contiguous and data.ndim == 1) else np.ascontiguousarray(data, dtype=np.float64).ravel()
+        w_c = sw if (isinstance(sw, np.ndarray) and sw.dtype == np.float64 and sw.flags.c_contiguous and sw.ndim == 1) else np.ascontiguousarray(sw, dtype=np.float64).ravel()
+        return bool(fn(d_c, w_c, out))
+    except Exception as exc:
+        _record_native_fallback("scale_csr_data_masked", exc)
+        return False
+
+
+def check_finite_and_extract_diag_native(
+    a: np.ndarray,
+    diag_idx: Optional[np.ndarray],
+    base_diag_out: Optional[np.ndarray],
+    damping: float = 0.0,
+    weak_factor: float = 1.0e4,
+) -> Optional[int]:
+    """调用 C++17/OpenMP 单遍核完成有限性检查与对角抽取。
+
+    返回 ``0`` (存在非有限值), ``1`` (全有限无弱对角), ``2`` (全有限有弱对角), 或 ``None`` (回退纯 NumPy)。
+    """
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "check_finite_and_extract_diag", None)
+    if fn is None:
+        return None
+    try:
+        a_c = a if (isinstance(a, np.ndarray) and a.dtype == np.float64 and a.flags.c_contiguous and a.ndim == 1) else np.ascontiguousarray(a, dtype=np.float64).ravel()
+        if diag_idx is not None and base_diag_out is not None:
+            if not _is_native_c_writable(base_diag_out, np.float64):
+                return None
+            di_c = diag_idx if (isinstance(diag_idx, np.ndarray) and diag_idx.dtype in (np.int32, np.int64) and diag_idx.flags.c_contiguous and diag_idx.ndim == 1) else _as_contig_int_index(diag_idx)
+            return int(fn(a_c, di_c, base_diag_out, float(damping), float(weak_factor)))
+        return int(fn(a_c, None, None, float(damping), float(weak_factor)))
+    except Exception as exc:
+        _record_native_fallback("check_finite_and_extract_diag", exc)
+        return None

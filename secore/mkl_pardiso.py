@@ -47,12 +47,14 @@ try:
         add_csc_vvt_to_upper_csr_native as NATIVE_ADD_CSC_VVT_TO_UPPER_CSR,
         assemble_aat_upper_csr_native as NATIVE_ASSEMBLE_AAT_UPPER_CSR,
         build_csc_transpose_map_native as NATIVE_BUILD_CSC_TRANSPOSE_MAP,
+        check_finite_and_extract_diag_native as NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
     )
 except Exception:
     NATIVE_ADD_CSC_VVT_TO_UPPER_CSR = None
     NATIVE_ASSEMBLE_AAT_UPPER_CSR = None
     NATIVE_BUILD_CSC_TRANSPOSE_MAP = None
+    NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
 
 
@@ -1393,7 +1395,18 @@ class MKLPardisoFactor:
                 )
             if a_c.size > req_nnz:
                 a_c = np.ascontiguousarray(a_c[:req_nnz], dtype=np.float64)
-            if a_c.size > 0 and not np.all(np.isfinite(a_c)):
+            # C++17 单遍融合：同步完成有限性校验 + 上三角对角抽取 + 弱对角检测，免分配百万级 bool 临时数组
+            nat_diag_code = None
+            nat_base_d = None
+            if NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                if self._diag_idx is not None and self._diag_idx.size > 0:
+                    nat_base_d = np.empty(self._diag_idx.size, dtype=np.float64)
+                    nat_diag_code = NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG(
+                        a_c, self._diag_idx, nat_base_d, beta, 1.0e4
+                    )
+                else:
+                    nat_diag_code = NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG(a_c, None, None, beta, 1.0e4)
+            if nat_diag_code == 0 or (nat_diag_code is None and a_c.size > 0 and not np.all(np.isfinite(a_c))):
                 self._factorized = False
                 self._cholmod_materialized = None
                 self._a = None
@@ -1414,37 +1427,44 @@ class MKLPardisoFactor:
             self._has_nonuniform_damping = False
             if self._diag_idx is not None:
                 if self._diag_idx.size > 0:
-                    base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
-                    if self._last_damping != 0.0:
-                        base_d -= self._last_damping
+                    if nat_diag_code is not None and nat_base_d is not None:
+                        base_d = nat_base_d
+                        need_exact_weak = bool(self._last_damping != 0.0 and nat_diag_code == 2)
+                    else:
+                        base_d = a_c[self._diag_idx].astype(np.float64, copy=True)
+                        if self._last_damping != 0.0:
+                            base_d -= self._last_damping
+                            need_exact_weak = bool(
+                                np.any(np.abs(a_c[self._diag_idx]) <= 1e4 * abs(self._last_damping))
+                            )
+                        else:
+                            need_exact_weak = False
+                    if self._last_damping != 0.0 and need_exact_weak and aat_operand is not None:
                         # 防止大阻尼下 (G_ii + beta) - beta 发生灾难性有效数字相消，弱对角元直接从 A_csc 精确重算
-                        if aat_operand is not None and np.any(
-                            np.abs(a_c[self._diag_idx]) <= 1e4 * abs(self._last_damping)
-                        ):
-                            try:
-                                a_csc_op = (
-                                    aat_operand
-                                    if getattr(aat_operand, "format", None) == "csc"
-                                    else aat_operand.tocsc()
-                                )
-                                if not getattr(a_csc_op, "has_canonical_format", True):
-                                    a_csc_op = a_csc_op.copy()
-                                    a_csc_op.sum_duplicates()
-                                if getattr(a_csc_op, "shape", (0,))[0] == self._n:
-                                    nnz_op = int(a_csc_op.indptr[-1])
-                                    if nnz_op > 0:
-                                        exact_d = np.bincount(
-                                            a_csc_op.indices[:nnz_op],
-                                            weights=np.square(
-                                                np.asarray(a_csc_op.data[:nnz_op], dtype=np.float64)
-                                            ),
-                                            minlength=self._n,
-                                        )
-                                    else:
-                                        exact_d = np.zeros(self._n, dtype=np.float64)
-                                    base_d = exact_d
-                            except Exception:
-                                pass
+                        try:
+                            a_csc_op = (
+                                aat_operand
+                                if getattr(aat_operand, "format", None) == "csc"
+                                else aat_operand.tocsc()
+                            )
+                            if not getattr(a_csc_op, "has_canonical_format", True):
+                                a_csc_op = a_csc_op.copy()
+                                a_csc_op.sum_duplicates()
+                            if getattr(a_csc_op, "shape", (0,))[0] == self._n:
+                                nnz_op = int(a_csc_op.indptr[-1])
+                                if nnz_op > 0:
+                                    exact_d = np.bincount(
+                                        a_csc_op.indices[:nnz_op],
+                                        weights=np.square(
+                                            np.asarray(a_csc_op.data[:nnz_op], dtype=np.float64)
+                                        ),
+                                        minlength=self._n,
+                                    )
+                                else:
+                                    exact_d = np.zeros(self._n, dtype=np.float64)
+                                base_d = exact_d
+                        except Exception:
+                            pass
                     self._base_diag = base_d
                 else:
                     self._base_diag = np.empty(0, dtype=np.float64)

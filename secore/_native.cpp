@@ -4513,6 +4513,147 @@ static PyObject* py_bfs_active_alm_subspace(PyObject*, PyObject* args) {
     Py_RETURN_TRUE;
 }
 
+// ============================================================================
+// 21. C++17/OpenMP 融合非零权重安全缩放核: out[i] = (sw[i] > 0) ? data[i]*sw[i] : 0.0
+// ============================================================================
+static PyObject* py_scale_csr_data_masked(PyObject*, PyObject* args) {
+    PyObject *obj_data = nullptr, *obj_sw = nullptr, *obj_out = nullptr;
+    if (!PyArg_ParseTuple(args, "OOO", &obj_data, &obj_sw, &obj_out)) {
+        return nullptr;
+    }
+    PyBufGuard g_data, g_sw, g_out;
+    if (!g_data.acquire(obj_data, PyBUF_C_CONTIGUOUS) ||
+        !g_sw.acquire(obj_sw, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_data.view) || !buf_is_1d_float64(g_sw.view) || !buf_is_1d_float64(g_out.view)) {
+        PyErr_SetString(PyExc_ValueError, "scale_csr_data_masked expects 1D float64 arrays");
+        return nullptr;
+    }
+    const int64_t n = static_cast<int64_t>(g_data.view.len / 8);
+    if (static_cast<int64_t>(g_sw.view.len / 8) != n || static_cast<int64_t>(g_out.view.len / 8) != n) {
+        PyErr_SetString(PyExc_ValueError, "mismatched array lengths in scale_csr_data_masked");
+        return nullptr;
+    }
+    const double* data = static_cast<const double*>(g_data.view.buf);
+    const double* sw = static_cast<const double*>(g_sw.view.buf);
+    double* out = static_cast<double*>(g_out.view.buf);
+    Py_BEGIN_ALLOW_THREADS
+    if (n > 0) {
+#ifdef _OPENMP
+        const int n_threads = (n >= 65536) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(n >= 65536)
+#endif
+        for (int64_t i = 0; i < n; ++i) {
+            const double w = sw[i];
+            out[i] = (w > 0.0) ? (data[i] * w) : 0.0;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 22. C++17/OpenMP 有限性校验 + 上三角对角抽取与弱对角检测单遍核
+// 返回值: 0=存在非有限值, 1=全有限且无弱对角, 2=全有限且存在弱对角(|a[d]|<=weak_factor*|damping|)
+// ============================================================================
+static PyObject* py_check_finite_and_extract_diag(PyObject*, PyObject* args) {
+    PyObject *obj_a = nullptr, *obj_didx = nullptr, *obj_out = nullptr;
+    double damping = 0.0;
+    double weak_factor = 1.0e4;
+    if (!PyArg_ParseTuple(args, "OOOdd", &obj_a, &obj_didx, &obj_out, &damping, &weak_factor)) {
+        return nullptr;
+    }
+    PyBufGuard g_a, g_didx, g_out;
+    if (!g_a.acquire(obj_a, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_a.view)) {
+        PyErr_SetString(PyExc_ValueError, "a must be 1D float64 array");
+        return nullptr;
+    }
+    const int64_t nnz = static_cast<int64_t>(g_a.view.len / 8);
+    const double* a = static_cast<const double*>(g_a.view.buf);
+
+    const bool has_diag = (obj_didx != Py_None && obj_out != Py_None);
+    const int32_t* didx32 = nullptr;
+    const int64_t* didx64 = nullptr;
+    double* out = nullptr;
+    int64_t n_diag = 0;
+    if (has_diag) {
+        if (!g_didx.acquire(obj_didx, PyBUF_C_CONTIGUOUS) ||
+            !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+            return nullptr;
+        }
+        if (buf_is_1d_int32(g_didx.view)) {
+            didx32 = static_cast<const int32_t*>(g_didx.view.buf);
+            n_diag = static_cast<int64_t>(g_didx.view.len / 4);
+        } else if (buf_is_1d_int64(g_didx.view)) {
+            didx64 = static_cast<const int64_t*>(g_didx.view.buf);
+            n_diag = static_cast<int64_t>(g_didx.view.len / 8);
+        } else {
+            PyErr_SetString(PyExc_ValueError, "diag_idx must be 1D contiguous int32 or int64 array");
+            return nullptr;
+        }
+        if (!buf_is_1d_float64(g_out.view)) {
+            PyErr_SetString(PyExc_ValueError, "base_diag_out must be 1D float64 array");
+            return nullptr;
+        }
+        if (static_cast<int64_t>(g_out.view.len / 8) != n_diag) {
+            PyErr_SetString(PyExc_ValueError, "mismatched diag_idx and base_diag_out length");
+            return nullptr;
+        }
+        out = static_cast<double*>(g_out.view.buf);
+    }
+
+    int all_finite = 1;
+    int bounds_ok = 1;
+    int has_weak = 0;
+    const double weak_thr = (damping != 0.0) ? (weak_factor * std::abs(damping)) : -1.0;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (nnz > 0) {
+#ifdef _OPENMP
+        const int n_threads = (nnz >= 65536) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) reduction(&:all_finite) if(nnz >= 65536)
+#endif
+        for (int64_t i = 0; i < nnz; ++i) {
+            if (!std::isfinite(a[i])) {
+                all_finite = 0;
+            }
+        }
+    }
+    if (all_finite && has_diag && n_diag > 0) {
+        for (int64_t i = 0; i < n_diag; ++i) {
+            const int64_t p = (didx32 != nullptr) ? static_cast<int64_t>(didx32[i]) : didx64[i];
+            if (p < 0 || p >= nnz) {
+                bounds_ok = 0;
+                break;
+            }
+            const double val = a[p];
+            if (damping != 0.0) {
+                out[i] = val - damping;
+                if (std::abs(val) <= weak_thr) {
+                    has_weak = 1;
+                }
+            } else {
+                out[i] = val;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "diag_idx out of bounds in check_finite_and_extract_diag");
+        return nullptr;
+    }
+    if (!all_finite) {
+        return PyLong_FromLong(0);
+    }
+    return PyLong_FromLong(has_weak ? 2 : 1);
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -4558,6 +4699,10 @@ static PyMethodDef NativeMethods[] = {
      "Single-pass C++17 AC branch/transformer current magnitude Jacobian with optional direct CSR scatter."},
     {"bfs_active_alm_subspace", py_bfs_active_alm_subspace, METH_VARARGS,
      "Single-pass C++17 bipartite BFS for active ALM equality-connected state subspace."},
+    {"scale_csr_data_masked", py_scale_csr_data_masked, METH_VARARGS,
+     "Single-pass C++17/OpenMP masked scaling: out[i] = (sw[i] > 0) ? data[i]*sw[i] : 0.0."},
+    {"check_finite_and_extract_diag", py_check_finite_and_extract_diag, METH_VARARGS,
+     "Single-pass C++17/OpenMP finiteness check, diagonal extraction, and weak-diagonal detection."},
     {nullptr, nullptr, 0, nullptr},
 };
 

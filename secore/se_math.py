@@ -83,6 +83,7 @@ try:
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
         row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
+        scale_csr_data_masked_native as NATIVE_SCALE_CSR_DATA_MASKED,
         spearman_corr_fast_native as NATIVE_SPEARMAN_CORR_FAST,
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
     )
@@ -91,6 +92,7 @@ except Exception:
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_ROW_SCALE_CSR_DATA = None
+    NATIVE_SCALE_CSR_DATA_MASKED = None
     NATIVE_SPEARMAN_CORR_FAST = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
 
@@ -154,6 +156,71 @@ def build_canonical_csr_fast(
     mat._has_sorted_indices = bool(has_sorted_indices)
     mat._has_canonical_format = bool(has_canonical_format)
     return mat
+
+
+def build_canonical_csc_fast(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: Tuple[int, int],
+    *,
+    has_sorted_indices: bool = True,
+    has_canonical_format: bool = True,
+) -> SP_CSC_MATRIX:
+    """在已知 (data, indices, indptr) 为合法规范 CSC 数组时零校验快速构造 csc_matrix。"""
+    if indices.dtype != indptr.dtype:
+        idx_dt = np.result_type(indices.dtype, indptr.dtype)
+        indices = np.asarray(indices, dtype=idx_dt)
+        indptr = np.asarray(indptr, dtype=idx_dt)
+    mat = SP_CSC_MATRIX.__new__(SP_CSC_MATRIX)
+    mat._shape = (int(shape[0]), int(shape[1]))
+    mat.maxprint = 50
+    mat.data = data
+    mat.indices = indices
+    mat.indptr = indptr
+    mat._has_sorted_indices = bool(has_sorted_indices)
+    mat._has_canonical_format = bool(has_canonical_format)
+    return mat
+
+
+def fast_csc_hstack_pair(A_csc, B_csc) -> SP_CSC_MATRIX:
+    """零校验横向拼接两个同高 CSC 矩阵 ``[A_csc, B_csc]``，绕过 SciPy ``hstack`` 多次索引类型扫描。"""
+    a_mat = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
+    b_mat = B_csc if getattr(B_csc, "format", None) == "csc" else B_csc.tocsc()
+    n_rows = int(a_mat.shape[0])
+    if n_rows != int(b_mat.shape[0]):
+        raise ValueError(f"fast_csc_hstack_pair row mismatch: {a_mat.shape} vs {b_mat.shape}")
+    if int(b_mat.shape[1]) == 0:
+        return a_mat
+    if int(a_mat.shape[1]) == 0:
+        return b_mat
+    a_nnz = int(a_mat.indptr[-1])
+    b_nnz = int(b_mat.indptr[-1])
+    tot_nnz = a_nnz + b_nnz
+    idx_dt = np.int32 if (tot_nnz <= np.iinfo(np.int32).max and n_rows <= np.iinfo(np.int32).max) else np.int64
+    a_ip = a_mat.indptr.astype(idx_dt, copy=False)
+    b_ip = b_mat.indptr.astype(idx_dt, copy=False)
+    a_idx = a_mat.indices[:a_nnz].astype(idx_dt, copy=False)
+    b_idx = b_mat.indices[:b_nnz].astype(idx_dt, copy=False)
+    a_dat = np.asarray(a_mat.data[:a_nnz], dtype=np.float64)
+    b_dat = np.asarray(b_mat.data[:b_nnz], dtype=np.float64)
+    out_data = np.concatenate((a_dat, b_dat))
+    out_indices = np.concatenate((a_idx, b_idx))
+    out_indptr = np.empty(a_ip.size + b_ip.size - 1, dtype=idx_dt)
+    out_indptr[: a_ip.size] = a_ip
+    out_indptr[a_ip.size :] = b_ip[1:] + idx_dt(a_nnz)
+    return build_canonical_csc_fast(
+        out_data,
+        out_indices,
+        out_indptr,
+        (n_rows, int(a_mat.shape[1]) + int(b_mat.shape[1])),
+        has_sorted_indices=bool(
+            getattr(a_mat, "has_sorted_indices", False) and getattr(b_mat, "has_sorted_indices", False)
+        ),
+        has_canonical_format=bool(
+            getattr(a_mat, "has_canonical_format", False) and getattr(b_mat, "has_canonical_format", False)
+        ),
+    )
 
 
 def tag_aat_operand_version(A_csc: Any):
@@ -738,6 +805,7 @@ class SparseJacobianBuilder:
         self._cached_chunk_slices: Optional[List[Tuple[int, int]]] = None
         self._cached_chunk_slot_plans: Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = None
         self._cached_direct_chunk_slots: Optional[List[Optional[np.ndarray]]] = None
+        self._cached_direct_chunk_slices: Optional[List[Optional[Tuple[int, int]]]] = None
         self._cached_expanded_direct_slots: Dict[int, np.ndarray] = {}
         self._cached_duplicate_dest_slots: Optional[np.ndarray] = None
         self._cached_slots_cover_pattern = False
@@ -751,6 +819,7 @@ class SparseJacobianBuilder:
         self._data_only_refresh_active = False
         self._data_only_direct_active = False
         self._data_only_direct_initialized = False
+        self._data_only_target_buf: Optional[np.ndarray] = None
         self._data_only_chunk_cursor = 0
         self._recorded_add_many_specs: List[Tuple[object, object, int, Optional[np.ndarray]]] = []
         self._cached_add_many_specs: Optional[List[Tuple[object, object, int, Optional[np.ndarray]]]] = None
@@ -817,11 +886,14 @@ class SparseJacobianBuilder:
             self._cached_pattern_linear is not None
             and np.count_nonzero(counts) == int(self._cached_pattern_linear.size)
         )
+        self._cached_direct_chunk_slots = []
+        self._cached_direct_chunk_slices = []
         for start, end in self._cached_chunk_slices:
             if start == end:
                 empty = np.array([], dtype=np.int64)
                 self._cached_chunk_slot_plans.append((empty, empty, empty, empty))
                 self._cached_direct_chunk_slots.append(empty)
+                self._cached_direct_chunk_slices.append((0, 0))
                 continue
             chunk_unique_mask = self._cached_unique_slot_mask[start:end]
             unique_pos = np.nonzero(chunk_unique_mask)[0].astype(np.int64, copy=False)
@@ -831,9 +903,18 @@ class SparseJacobianBuilder:
             duplicate_slots = chunk_slots[duplicate_pos].astype(np.int64, copy=False)
             self._cached_chunk_slot_plans.append((unique_pos, unique_slots, duplicate_pos, duplicate_slots))
             if duplicate_pos.size == 0 and unique_pos.size == chunk_slots.size:
-                self._cached_direct_chunk_slots.append(chunk_slots.astype(np.int64, copy=False))
+                cs_i64 = chunk_slots.astype(np.int64, copy=False)
+                self._cached_direct_chunk_slots.append(cs_i64)
+                # 检测槽位是否严格连续递增（s0, s0+1, ..., s0+k-1），命中时可直接切片赋值免花式索引
+                s0 = int(cs_i64[0])
+                k_sz = int(cs_i64.size)
+                if k_sz == 1 or (int(cs_i64[-1]) == s0 + k_sz - 1 and bool(np.all(np.diff(cs_i64) == 1))):
+                    self._cached_direct_chunk_slices.append((s0, s0 + k_sz))
+                else:
+                    self._cached_direct_chunk_slices.append(None)
             else:
                 self._cached_direct_chunk_slots.append(None)
+                self._cached_direct_chunk_slices.append(None)
 
     def _current_chunk_slices(self) -> List[Tuple[int, int]]:
         slices: List[Tuple[int, int]] = []
@@ -868,6 +949,7 @@ class SparseJacobianBuilder:
             self._cached_chunk_slices = None
             self._cached_chunk_slot_plans = None
             self._cached_direct_chunk_slots = None
+            self._cached_direct_chunk_slices = None
             self._cached_expanded_direct_slots = {}
             self._cached_csr_data = None
             self._cached_csr_matrix = None
@@ -890,6 +972,7 @@ class SparseJacobianBuilder:
         )
         self._data_only_direct_active = bool(self._data_only_refresh_active and first_chunk_starts_after_scalars)
         self._data_only_direct_initialized = False
+        self._data_only_target_buf = None
 
     def _initialize_data_only_direct_buffer(self) -> Optional[np.ndarray]:
         if not self._data_only_direct_active:
@@ -909,51 +992,62 @@ class SparseJacobianBuilder:
                 if duplicate_dest_slots is not None and duplicate_dest_slots.size:
                     values[duplicate_dest_slots] = 0.0
             self._data_only_direct_initialized = True
+        self._data_only_target_buf = values
         return values
 
     def _append_data_only_chunk(self, values: np.ndarray) -> bool:
         if not self._data_only_refresh_active:
             return False
         chunk_slices = self._cached_chunk_slices
-        if chunk_slices is None or self._data_only_chunk_cursor >= len(chunk_slices):
+        cur = self._data_only_chunk_cursor
+        if chunk_slices is None or cur >= len(chunk_slices):
             raise RuntimeError("SparseJacobianBuilder fixed CSR data refresh received too many chunks")
-        start, end = chunk_slices[self._data_only_chunk_cursor]
-        expected = int(end) - int(start)
-        if int(values.size) != expected:
+        start, end = chunk_slices[cur]
+        expected = end - start
+        if values.size != expected:
             raise RuntimeError(
                 "SparseJacobianBuilder fixed CSR data refresh pattern changed: "
                 f"expected chunk size {expected}, got {int(values.size)}"
             )
-        values = _as_array_dtype(values, np.float64)
-        target = self._initialize_data_only_direct_buffer()
+        if values.dtype != np.float64:
+            values = np.asarray(values, dtype=np.float64)
+        target = self._data_only_target_buf
+        if target is None and self._data_only_direct_active:
+            target = self._initialize_data_only_direct_buffer()
         if target is not None:
-            direct_slots = (
-                self._cached_direct_chunk_slots[self._data_only_chunk_cursor]
-                if self._cached_direct_chunk_slots is not None
-                and self._data_only_chunk_cursor < len(self._cached_direct_chunk_slots)
-                else None
-            )
-            chunk_plan = (
-                self._cached_chunk_slot_plans[self._data_only_chunk_cursor]
-                if self._cached_chunk_slot_plans is not None
-                and self._data_only_chunk_cursor < len(self._cached_chunk_slot_plans)
-                else None
-            )
-            if direct_slots is not None:
-                if direct_slots.size:
-                    target[direct_slots] = values
-            elif chunk_plan is not None:
-                unique_pos, unique_slots, duplicate_pos, duplicate_slots = chunk_plan
-                if unique_pos.size:
-                    target[unique_slots] = values[unique_pos]
-                if duplicate_pos.size:
-                    np.add.at(target, duplicate_slots, values[duplicate_pos])
-            else:
-                slot = self._cached_slot_positions[int(start) : int(end)]
-                np.add.at(target, slot, values)
+            if expected:
+                direct_slices = self._cached_direct_chunk_slices
+                d_slice = direct_slices[cur] if (direct_slices is not None and cur < len(direct_slices)) else None
+                if d_slice is not None:
+                    target[d_slice[0] : d_slice[1]] = values
+                else:
+                    direct_slots_all = self._cached_direct_chunk_slots
+                    direct_slots = (
+                        direct_slots_all[cur]
+                        if direct_slots_all is not None and cur < len(direct_slots_all)
+                        else None
+                    )
+                    if direct_slots is not None:
+                        target[direct_slots] = values
+                    else:
+                        chunk_plans = self._cached_chunk_slot_plans
+                        chunk_plan = (
+                            chunk_plans[cur]
+                            if chunk_plans is not None and cur < len(chunk_plans)
+                            else None
+                        )
+                        if chunk_plan is not None:
+                            unique_pos, unique_slots, duplicate_pos, duplicate_slots = chunk_plan
+                            if unique_pos.size:
+                                target[unique_slots] = values[unique_pos]
+                            if duplicate_pos.size:
+                                np.add.at(target, duplicate_slots, values[duplicate_pos])
+                        else:
+                            slot = self._cached_slot_positions[start:end]
+                            np.add.at(target, slot, values)
         else:
             self._data_chunks.append(values)
-        self._data_only_chunk_cursor += 1
+        self._data_only_chunk_cursor = cur + 1
         return True
 
     def _try_append_fixed_data_chunk(self, values) -> bool:
@@ -2683,8 +2777,11 @@ class CholmodAAtNormalEquationPlan:
         h_cols: np.ndarray,
     ):
         self.shape = tuple(int(item) for item in shape)
-        self.h_indptr = np.asarray(h_indptr, dtype=np.int32)
-        self.h_indices = np.asarray(h_indices, dtype=np.int32)
+        self.h_indptr = np.array(h_indptr, dtype=np.int32, copy=True)
+        self.h_indices = np.array(h_indices, dtype=np.int32, copy=True)
+        # 设为只读不可变，直接激活 mkl_pardiso._cached_a_pattern_matches O(1) 身份短路
+        self.h_indptr.flags.writeable = False
+        self.h_indices.flags.writeable = False
         self.h_rows = np.asarray(h_rows, dtype=np.int32)
         self.h_cols = np.asarray(h_cols, dtype=np.int32)
         self.a_indptr = self.h_indptr
@@ -2699,16 +2796,19 @@ class CholmodAAtNormalEquationPlan:
         self._dyn_weight_snapshot = None
         self._dyn_sqrt_row_weight = None
         self._dyn_sqrt_weight = None
-        self._last_h_data = None
+        self._last_h_data = np.empty(int(self.h_indices.size), dtype=np.float64)
         self._last_a_uniform_scale = None
         self._last_a_row_weight = None
         self._a_uses_fixed_weights = False
         self._fixed_weight_snapshot = None
         self._assembly_version = 0
-        self.A = SP_CSC_MATRIX(
-            (self.a_data, self.a_indices, self.a_indptr),
-            shape=self.a_shape,
-            copy=False,
+        self.A = build_canonical_csc_fast(
+            self.a_data,
+            self.a_indices,
+            self.a_indptr,
+            self.a_shape,
+            has_sorted_indices=True,
+            has_canonical_format=True,
         )
         self.A._aat_assembly_version = _next_aat_assembly_version()
 
@@ -2840,14 +2940,22 @@ class CholmodAAtNormalEquationPlan:
 
         if data.size:
             dyn_sqrt_row_w = None
-            self._last_h_data = data.copy()
+            if self._last_h_data is None or self._last_h_data.size != data.size:
+                self._last_h_data = data.copy()
+            else:
+                np.copyto(self._last_h_data, data)
             if row_weight is not None:
                 self._last_a_uniform_scale = None
                 if assume_fixed_weights:
                     if self._fixed_sqrt_weight is None or self._fixed_sqrt_weight.shape[0] != self.h_rows.size:
                         self.prepare_fixed_weights(row_weight)
                     sw_fix = self._fixed_sqrt_weight
-                    np.multiply(np.where(sw_fix > 0.0, data, 0.0), sw_fix, out=self.a_data)
+                    if not (
+                        NATIVE_SCALE_CSR_DATA_MASKED is not None
+                        and IS_NATIVE_KERNELS_AVAILABLE()
+                        and NATIVE_SCALE_CSR_DATA_MASKED(data, sw_fix, self.a_data)
+                    ):
+                        np.multiply(np.where(sw_fix > 0.0, data, 0.0), sw_fix, out=self.a_data)
                     self._last_a_row_weight = None
                     self._a_uses_fixed_weights = True
                 else:
@@ -2862,7 +2970,12 @@ class CholmodAAtNormalEquationPlan:
                         self._dyn_sqrt_weight = self._dyn_sqrt_row_weight[self.h_rows]
                     dyn_sqrt_row_w = self._dyn_sqrt_row_weight
                     sw_dyn = self._dyn_sqrt_weight
-                    np.multiply(np.where(sw_dyn > 0.0, data, 0.0), sw_dyn, out=self.a_data)
+                    if not (
+                        NATIVE_SCALE_CSR_DATA_MASKED is not None
+                        and IS_NATIVE_KERNELS_AVAILABLE()
+                        and NATIVE_SCALE_CSR_DATA_MASKED(data, sw_dyn, self.a_data)
+                    ):
+                        np.multiply(np.where(sw_dyn > 0.0, data, 0.0), sw_dyn, out=self.a_data)
                     self._last_a_row_weight = self._dyn_weight_snapshot
                     self._a_uses_fixed_weights = False
             elif sqrt_scale == 0.0:
@@ -16122,22 +16235,102 @@ def _polish_electric_projection(
         if (has_fast_spd and columns.size >= 800)
         else None
     )
+    col_pos_map = np.full(x.size, -1, dtype=np.int32)
+    if columns.size:
+        col_pos_map[columns] = np.arange(columns.size, dtype=np.int32)
+    sub_tpl = None
     max_steps = 64
     try:
         for attempt in range(max_steps + 1):
             if not columns.size:
                 break
-            mat = H[:, columns]
-            mat.eliminate_zeros()
-            rows = active & (np.diff(mat.indptr) > 0)
-            if not np.any(rows):
+            if not getattr(H, "has_canonical_format", True):
+                H = H.copy()
+                H.sum_duplicates()
+            if not getattr(H, "has_sorted_indices", True):
+                H = H.copy()
+                H.sort_indices()
+            h_ip = H.indptr
+            h_idx = H.indices
+            tpl_hit = (
+                sub_tpl is not None
+                and sub_tpl[0] == H.shape
+                and sub_tpl[1] == int(H.nnz)
+                and (
+                    (not h_ip.flags.writeable and sub_tpl[2] is h_ip)
+                    or np.array_equal(sub_tpl[4], h_ip)
+                )
+                and (
+                    (not h_idx.flags.writeable and sub_tpl[3] is h_idx)
+                    or np.array_equal(sub_tpl[5], h_idx)
+                )
+            )
+            if not tpl_hit:
+                n_m = int(H.shape[0])
+                h_row_len = np.diff(h_ip)
+                h_row_ids = np.repeat(np.arange(n_m, dtype=np.int32), h_row_len)
+                c_mapped = col_pos_map[h_idx]
+                keep_ent = active[h_row_ids] & (c_mapped >= 0)
+                sub_h_pos = np.flatnonzero(keep_ent).astype(np.intp, copy=False)
+                if sub_h_pos.size == 0:
+                    check.free_relative_drop = 0.0
+                    break
+                sub_r_orig = h_row_ids[sub_h_pos]
+                sub_c_new = np.array(c_mapped[sub_h_pos], dtype=np.int32, copy=True)
+                row_counts = np.bincount(sub_r_orig, minlength=n_m)
+                rows_idx = np.flatnonzero(active & (row_counts > 0))
+                if rows_idx.size == 0:
+                    check.free_relative_drop = 0.0
+                    break
+                a_counts = row_counts[rows_idx].astype(np.int32, copy=False)
+                a_indptr = np.empty(rows_idx.size + 1, dtype=np.int32)
+                a_indptr[0] = 0
+                np.cumsum(a_counts, out=a_indptr[1:])
+                a_indptr.flags.writeable = False
+                sub_c_new.flags.writeable = False
+                root_w = np.sqrt(weights[rows_idx])
+                sub_sqrt_w = np.sqrt(weights[sub_r_orig])
+                widths_upper = int(a_counts.astype(np.int64) @ a_counts.astype(np.int64))
+                sub_tpl = (
+                    H.shape,
+                    int(H.nnz),
+                    h_ip if not h_ip.flags.writeable else None,
+                    h_idx if not h_idx.flags.writeable else None,
+                    h_ip.copy(),
+                    h_idx.copy(),
+                    sub_h_pos,
+                    sub_c_new,
+                    a_indptr,
+                    rows_idx,
+                    root_w,
+                    sub_sqrt_w,
+                    widths_upper,
+                )
+            (
+                _, _, _, _, _, _,
+                sub_h_pos,
+                sub_c_new,
+                a_indptr,
+                rows_idx,
+                root_w,
+                sub_sqrt_w,
+                widths_upper,
+            ) = sub_tpl
+            a_data = H.data[sub_h_pos] * sub_sqrt_w
+            if not np.any(a_data != 0.0):
                 check.free_relative_drop = 0.0
                 break
-            root_w = np.sqrt(weights[rows])
-            A = mat[rows].multiply(root_w[:, None]).tocsr()
-            rhs = root_w * res[rows]
-            diag = np.asarray(A.power(2).sum(axis=0)).ravel()
-            grad = np.asarray(A.T @ rhs).ravel()
+            rhs = root_w * res[rows_idx]
+            diag = np.bincount(sub_c_new, weights=a_data * a_data, minlength=columns.size)
+            A = build_canonical_csr_fast(
+                a_data,
+                sub_c_new,
+                a_indptr,
+                (int(rows_idx.size), int(columns.size)),
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
+            grad = np.asarray(A.T @ rhs, dtype=np.float64).ravel()
             step = np.divide(grad, diag, out=np.zeros_like(grad), where=diag > 0)
             # The projected coordinate decrease accounts for active V/angle bounds.
             dx = np.zeros_like(x)
@@ -16154,26 +16347,34 @@ def _polish_electric_projection(
             # Avoid materializing the normal matrix for very dense local couplings.
             moving = (diag > 0) & ((step != 0) | (grad == 0))
             inv = 1.0 / np.sqrt(diag[moving])
-            B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
-            widths = np.diff(B.indptr).astype(np.int64)
-            if widths @ widths > 8_000_000:
+            B = None
+            use_lsmr = False
+            if widths_upper > 8_000_000:
+                B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
+                B.eliminate_zeros()
+                widths = np.diff(B.indptr).astype(np.int64)
+                use_lsmr = bool(widths @ widths > 8_000_000)
+            if use_lsmr:
                 du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
             else:
                 du = None
                 if polish_solver is not None and int(columns.size) >= 800:
                     try:
-                        # 保留 A.T 原始稀疏结构不变，仅按行原位乘以 inv_full（非 moving 行显式置 0），
-                        # 彻底避免 SP_DIAGS 消元导致每步稀疏模式变化而触发 PARDISO 重复符号分析
+                        # 保留只读固定稀疏结构 (sub_c_new, a_indptr) 不变，直接缩放数据并利用
+                        # rhs_full[moving] = grad[moving] * inv 跳过构造 B 矩阵，64 步全程 0 重分析且命中 O(1) 缓存
                         inv_full = np.zeros(columns.size, dtype=np.float64)
                         inv_full[moving] = inv
-                        AT_csc = A.T.tocsc()
-                        at_data = AT_csc.data.copy()
-                        at_data *= inv_full[AT_csc.indices]
-                        B_full_T = SP_CSC_MATRIX((at_data, AT_csc.indices, AT_csc.indptr), shape=AT_csc.shape, copy=False)
-                        B_full_T.has_sorted_indices = bool(getattr(AT_csc, "has_sorted_indices", False))
-                        B_full_T.has_canonical_format = bool(getattr(AT_csc, "has_canonical_format", False))
+                        at_data = a_data * inv_full[sub_c_new]
+                        B_full_T = build_canonical_csc_fast(
+                            at_data,
+                            sub_c_new,
+                            a_indptr,
+                            (int(columns.size), int(rows_idx.size)),
+                            has_sorted_indices=True,
+                            has_canonical_format=True,
+                        )
                         rhs_full = np.zeros(columns.size, dtype=np.float64)
-                        rhs_full[moving] = np.asarray(B.T @ rhs, dtype=np.float64).ravel()
+                        rhs_full[moving] = grad[moving] * inv
                         du_full, _ = polish_solver.solve(
                             B_full_T,
                             rhs_full,
@@ -16187,9 +16388,11 @@ def _polish_electric_projection(
                     except Exception:
                         du = None
                 if du is None:
+                    if B is None:
+                        B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
                     normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
                     try:
-                        du = SP_SPSOLVE(normal, B.T @ rhs, permc_spec="MMD_AT_PLUS_A")
+                        du = SP_SPSOLVE(normal, grad[moving] * inv, permc_spec="MMD_AT_PLUS_A")
                     except (RuntimeError, np.linalg.LinAlgError):
                         du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
             dx.fill(0)

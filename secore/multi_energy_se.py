@@ -135,9 +135,11 @@ from secore.se_math import (
     sparse_col_sq_sum,
     sparse_row_sq_sum,
     _normal_equation_structural_pattern,
+    build_canonical_csc_fast,
     build_canonical_csr_fast,
     build_converter_current_curvature_columns,
     build_normal_equations,
+    fast_csc_hstack_pair,
     check_inexact_bdr_newton_stop,
     check_residual_curvature_damping_stall,
     compute_active_column_degrees,
@@ -3732,10 +3734,12 @@ class MultiEnergyEstimatorMixin:
                 | np.isin(me_dt_slice, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance))
             )
 
-            # 按物理同质子块切分多能状态切片，用于约束感知阻尼度量的分域标幺量测中位曲率底线（杜绝 50% 盲区零注入列阻尼塌缩致千亿步长核爆）
-            me_damp_blocks: List[slice] = []
+            # 按物理同质子块切分多能状态切片，并预绑定所属流体子域键与被动管道区间，免去每步重复切片查找与双遍 np.median
+            me_damp_blocks: List[Tuple[slice, Optional[str]]] = []
+            me_fluid_pot_specs: List[Tuple[str, int, int]] = []
+            me_passive_flow_specs: List[Tuple[str, Any, int, int]] = []
             if int(self.electric_state_slice.stop) > int(self.electric_state_slice.start):
-                me_damp_blocks.append(self.electric_state_slice)
+                me_damp_blocks.append((self.electric_state_slice, None))
             for _fk_db, _fest_db in self.fluid_estimators.items():
                 _sl_db = self.fluid_state_slices.get(_fk_db)
                 if _sl_db is None:
@@ -3743,17 +3747,26 @@ class MultiEnergyEstimatorMixin:
                 _b0 = int(_sl_db.start)
                 _n_pot = int(_fest_db.n_potential)
                 if _n_pot > 0:
-                    me_damp_blocks.append(slice(_b0, _b0 + _n_pot))
+                    _p_end = min(n_me_state, _b0 + _n_pot)
+                    me_damp_blocks.append((slice(_b0, _b0 + _n_pot), _fk_db))
+                    if _p_end > _b0:
+                        me_fluid_pot_specs.append((_fk_db, _b0, _p_end))
                 _b_pf = int(getattr(_fest_db, "base_passive_flow", _n_pot))
                 _b_ts = int(getattr(_fest_db, "base_supply_temperature", _fest_db.state_count))
                 if _b_pf > _n_pot:
-                    me_damp_blocks.append(slice(_b0 + _n_pot, _b0 + _b_pf))
+                    me_damp_blocks.append((slice(_b0 + _n_pot, _b0 + _b_pf), _fk_db))
                 if _b_ts > _b_pf:
-                    me_damp_blocks.append(slice(_b0 + _b_pf, _b0 + _b_ts))
+                    me_damp_blocks.append((slice(_b0 + _b_pf, _b0 + _b_ts), _fk_db))
                 if int(_fest_db.state_count) > _b_ts:
-                    me_damp_blocks.append(slice(_b0 + _b_ts, int(_sl_db.stop)))
+                    me_damp_blocks.append((slice(_b0 + _b_ts, int(_sl_db.stop)), _fk_db))
+                _n_pf_spec = int(getattr(_fest_db, "n_passive_flow", 0))
+                if _n_pf_spec > 0:
+                    _c0_pf = _b0 + _b_pf
+                    _c1_pf = _b0 + _b_ts
+                    if _c1_pf <= n_me_state and (_c1_pf - _c0_pf) == _n_pf_spec:
+                        me_passive_flow_specs.append((_fk_db, _fest_db, _c0_pf, _c1_pf))
             if int(self.multi_energy_coupling_state_slice.stop) > int(self.multi_energy_coupling_state_slice.start):
-                me_damp_blocks.append(self.multi_energy_coupling_state_slice)
+                me_damp_blocks.append((self.multi_energy_coupling_state_slice, None))
 
             def _me_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
                 """约束感知分域一致阻尼度量：
@@ -3763,15 +3776,11 @@ class MultiEnergyEstimatorMixin:
                 """
                 out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
                 fluid_pot_ref: Dict[str, Optional[float]] = {}
-                for _fk_pr, _fest_pr in self.fluid_estimators.items():
-                    _sl_pr = self.fluid_state_slices.get(_fk_pr)
-                    _np_pr = int(getattr(_fest_pr, "n_potential", 0))
-                    if _sl_pr is None or _np_pr <= 0:
-                        continue
-                    _dm_p = d_m_in[int(_sl_pr.start) : min(n_me_state, int(_sl_pr.start) + _np_pr)]
+                for _fk_pr, _p0_pr, _p1_pr in me_fluid_pot_specs:
+                    _dm_p = d_m_in[_p0_pr:_p1_pr]
                     _pos_p = _dm_p > 1.0e-6
                     fluid_pot_ref[_fk_pr] = float(np.median(_dm_p[_pos_p])) if bool(np.any(_pos_p)) else None
-                for _sl_b in me_damp_blocks:
+                for _sl_b, _fk_owner in me_damp_blocks:
                     _dm_s = d_m_in[_sl_b]
                     _dg_s = diag_full_in[_sl_b]
                     if _dm_s.size == 0:
@@ -3789,50 +3798,51 @@ class MultiEnergyEstimatorMixin:
                         )
                         if bool(np.any(_blind)):
                             _d_flr = np.minimum(0.25 * _med_b, _dg_s)
-                            out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
+                            _out_s = out_d[_sl_b]
+                            out_d[_sl_b] = np.where(_blind, np.maximum(_out_s, _d_flr), _out_s)
                     else:
                         _blind = (_dm_s <= 1.0e-6) & (_dg_s > 1.0e-12)
                         if bool(np.any(_blind)):
-                            _ref_p_b: Optional[float] = None
-                            _b_st = int(_sl_b.start or 0)
-                            for _fk_pr, _sl_pr in self.fluid_state_slices.items():
-                                if int(_sl_pr.start) <= _b_st < int(_sl_pr.stop):
-                                    _ref_p_b = fluid_pot_ref.get(_fk_pr)
-                                    break
+                            _ref_p_b = fluid_pot_ref.get(_fk_owner) if _fk_owner is not None else None
+                            _out_s = out_d[_sl_b]
                             if _ref_p_b is not None:
                                 _d_flr = np.minimum(0.25 * _ref_p_b, _dg_s)
-                                out_d[_sl_b] = np.where(_blind, np.maximum(out_d[_sl_b], _d_flr), out_d[_sl_b])
+                                out_d[_sl_b] = np.where(_blind, np.maximum(_out_s, _d_flr), _out_s)
                             else:
-                                out_d[_sl_b] = np.where(_blind, _dg_s, out_d[_sl_b])
-                return _me_passive_flow_damp_floor(out_d, d_m_in)
+                                out_d[_sl_b] = np.where(_blind, _dg_s, _out_s)
+                return _me_passive_flow_damp_floor(out_d, d_m_in, fluid_pot_ref=fluid_pot_ref, inplace=True)
 
-            def _me_passive_flow_damp_floor(d_in: np.ndarray, d_m_ref: Optional[np.ndarray] = None) -> np.ndarray:
+            def _me_passive_flow_damp_floor(
+                d_in: np.ndarray,
+                d_m_ref: Optional[np.ndarray] = None,
+                *,
+                fluid_pot_ref: Optional[Dict[str, Optional[float]]] = None,
+                inplace: bool = False,
+            ) -> np.ndarray:
                 """零流奇异被动管道列物理信赖域底线（按同子域量测中位曲率封顶，杜绝非零流切向锁死）。"""
-                if not has_me_pipe_law:
+                if not has_me_pipe_law or not me_passive_flow_specs:
                     return d_in
-                out_d = d_in.copy()
-                for _fk_pf, _fest_pf in self.fluid_estimators.items():
-                    _sl_pf = self.fluid_state_slices.get(_fk_pf)
-                    _n_pf = int(getattr(_fest_pf, "n_passive_flow", 0))
-                    if _sl_pf is None or not _fest_pf._mixed_active() or _n_pf <= 0:
+                out_d = d_in if inplace else d_in.copy()
+                for _fk_pf, _fest_pf, _c0, _c1 in me_passive_flow_specs:
+                    if not _fest_pf._mixed_active():
                         continue
-                    _c0 = int(_sl_pf.start + _fest_pf.base_passive_flow)
-                    _c1 = int(_sl_pf.start + _fest_pf.base_supply_temperature)
-                    if _c1 > n_me_state or (_c1 - _c0) != _n_pf:
-                        continue
-                    _meas_ref_pf: Optional[float] = None
-                    if d_m_ref is not None and int(_fest_pf.n_potential) > 0:
-                        _p0 = int(_sl_pf.start)
-                        _p1 = min(n_me_state, _p0 + int(_fest_pf.n_potential))
-                        if _p1 > _p0:
-                            _dm_pot_me = d_m_ref[_p0:_p1]
-                            _pos_pot_me = _dm_pot_me > 1.0e-6
-                            if bool(np.any(_pos_pot_me)):
-                                _meas_ref_pf = float(np.median(_dm_pot_me[_pos_pot_me]))
-                    _q_cur = np.asarray(x[_c0:_c1], dtype=np.float64)
+                    if fluid_pot_ref is not None:
+                        _meas_ref_pf = fluid_pot_ref.get(_fk_pf)
+                    else:
+                        _meas_ref_pf = None
+                        if d_m_ref is not None and int(_fest_pf.n_potential) > 0:
+                            _sl_pf = self.fluid_state_slices[_fk_pf]
+                            _p0 = int(_sl_pf.start)
+                            _p1 = min(n_me_state, _p0 + int(_fest_pf.n_potential))
+                            if _p1 > _p0:
+                                _dm_pot_me = d_m_ref[_p0:_p1]
+                                _pos_pot_me = _dm_pot_me > 1.0e-6
+                                if bool(np.any(_pos_pot_me)):
+                                    _meas_ref_pf = float(np.median(_dm_pot_me[_pos_pot_me]))
+                    _q_cur = x[_c0:_c1]
                     _sc_q = me_state_scales[_c0:_c1]
                     _d_ref = _fest_pf.passive_flow_damping_floor(_q_cur, _sc_q, meas_ref_diag=_meas_ref_pf)
-                    out_d[_c0:_c1] = np.maximum(out_d[_c0:_c1], _d_ref)
+                    np.maximum(out_d[_c0:_c1], _d_ref, out=out_d[_c0:_c1])
                 return out_d
 
             _me_solve_state: Dict[str, Any] = {
@@ -4041,17 +4051,25 @@ class MultiEnergyEstimatorMixin:
                         copy_rhs=False,
                         assume_pattern_matches=True,
                     )
-                    # 统一标幺化：A_pu = D_x * A_csc，rhs_pu = D_x * rhs_vec（无阻尼步与阻尼步全程消除跨能域尺度差）
-                    A_pu = A_csc.copy()
-                    A_pu.data = A_csc.data * me_state_scales[A_csc.indices]
+                    # 统一标幺化：A_pu = D_x * A_csc，rhs_pu = D_x * rhs_vec（零拷贝共享只读 indices/indptr，消除每步深拷贝）
+                    a_pu_data = A_csc.data * me_state_scales[A_csc.indices]
                     rhs_pu = rhs_vec * me_state_scales
                     pinned_cols_me = np.flatnonzero(pinned_mask).astype(np.intp, copy=False) if has_pin else np.empty(0, dtype=np.intp)
                     if has_pin:
-                        A_pu.data[pinned_mask[A_pu.indices]] = 0.0
+                        a_pu_data[pinned_mask[A_csc.indices]] = 0.0
                         rhs_pu = np.where(pinned_mask, 0.0, rhs_pu)
+                    A_pu = build_canonical_csc_fast(
+                        a_pu_data,
+                        A_csc.indices,
+                        A_csc.indptr,
+                        A_csc.shape,
+                        has_sorted_indices=bool(getattr(A_csc, "has_sorted_indices", True)),
+                        has_canonical_format=bool(getattr(A_csc, "has_canonical_format", True)),
+                    )
+                    sq_pu = a_pu_data * a_pu_data
                     diag_pu = np.bincount(
                         A_pu.indices,
-                        weights=A_pu.data * A_pu.data,
+                        weights=sq_pu,
                         minlength=n_me_state,
                     )
                     # 全硬等式约束感知阻尼度量：排除本构 PIPE_LAW、高权零注入及耦合硬等式行，盲区列由分域中位量测曲率统一保底
@@ -4067,11 +4085,16 @@ class MultiEnergyEstimatorMixin:
                             col_of_m = _ac_cache[3]
                         else:
                             col_of_m = np.repeat(np.arange(int(A_pu.shape[1]), dtype=np.int64), np.diff(A_pu.indptr))
-                            _me_solve_state["_a_col_of_cache"] = (A_pu.shape, int(A_pu.nnz), A_pu.indptr.copy(), col_of_m)
+                            _me_solve_state["_a_col_of_cache"] = (
+                                A_pu.shape,
+                                int(A_pu.nnz),
+                                A_pu.indptr if not A_pu.indptr.flags.writeable else A_pu.indptr.copy(),
+                                col_of_m,
+                            )
                         keep_m = ~me_hard_eq_cur[col_of_m]
                         d_m_pu = np.bincount(
                             A_pu.indices[keep_m],
-                            weights=A_pu.data[keep_m] * A_pu.data[keep_m],
+                            weights=sq_pu[keep_m],
                             minlength=n_me_state,
                         )
                         if has_curv_cols:
@@ -4083,7 +4106,7 @@ class MultiEnergyEstimatorMixin:
                             diag_pu = diag_pu + curv_diag_pu
                         damp_diag_pu = diag_pu
                     if has_curv_cols:
-                        A_pu = sp_hstack([A_pu, V_curv_pu], format="csc")
+                        A_pu = fast_csc_hstack_pair(A_pu, V_curv_pu)
                     _me_sc2 = np.maximum(me_state_scales * me_state_scales, 1e-24)
                     _me_solve_state["diag_g_full"] = diag_pu / _me_sc2
                     diag_g = damp_diag_pu / _me_sc2
@@ -4411,6 +4434,29 @@ class MultiEnergyEstimatorMixin:
             shared_me_pin_cache = getattr(self, "_bdr_shared_pin_solver_cache", None)
             me_pin_cache_is_shared = isinstance(shared_me_pin_cache, dict)
             me_pin_solver_cache: Dict = shared_me_pin_cache if me_pin_cache_is_shared else {}
+
+            def _solve_me_thermal_subspace(H_full_mat, res_vec_in: np.ndarray, th_cols_idx: np.ndarray) -> Optional[np.ndarray]:
+                """求解热力/比焓子块正规方程 (H_th^T W H_th + diag(reg)) d_th = H_th^T W r。
+
+                近零流热力/比焓子块条件数可达 1e14-1e16，必须使用带部分选主元的 SuperLU (spsolve)
+                保证满精度，避免无选主元 Cholesky 舍入漂移拖慢 Golub-Pereyra 投影收敛。
+                """
+                n_th_sub = int(th_cols_idx.size)
+                if n_th_sub == 0:
+                    return None
+                H_th_csc = H_full_mat[:, th_cols_idx].tocsc()
+                rhs_sub = np.asarray(H_th_csc.T @ (weight * res_vec_in), dtype=np.float64).ravel()
+                if rhs_sub.size != n_th_sub or not np.all(np.isfinite(rhs_sub)):
+                    return None
+                G_sub = (H_th_csc.T.multiply(weight) @ H_th_csc).tocsc()
+                dg_sub = np.asarray(G_sub.diagonal(), dtype=np.float64)
+                reg_sub = np.where(dg_sub <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(dg_sub, 1.0))
+                d_sub = np.atleast_1d(
+                    np.asarray(spsolve((G_sub + diags(reg_sub, 0, format="csc")).tocsc(), rhs_sub), dtype=np.float64)
+                ).ravel()
+                if d_sub.size == n_th_sub and np.all(np.isfinite(d_sub)):
+                    return d_sub
+                return None
             if (
                 use_aat
                 and aat_solver is not None
@@ -5530,16 +5576,8 @@ class MultiEnergyEstimatorMixin:
                         th_cols_sync = np.flatnonzero(me_th_col_mask)
                         if th_cols_sync.size > 0:
                             H_sync_full = self._multi_energy_jacobian_sparse(cand_h_sync)[rows]
-                            H_th_sync = H_sync_full[:, th_cols_sync].tocsc()
-                            w_sync_diag = diags(weight, 0, format="csc")
-                            G_th = (H_th_sync.T @ (w_sync_diag @ H_th_sync)).tocsc()
-                            rhs_th = np.asarray(H_th_sync.T @ (weight * res_h_sync), dtype=np.float64).ravel()
-                            # 轻微对角正则护航零流死节点温度列，不改变活跃节点精度
-                            g_th_diag = np.asarray(G_th.diagonal(), dtype=np.float64)
-                            reg_th = np.where(g_th_diag <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(g_th_diag, 1.0))
-                            G_th_reg = (G_th + diags(reg_th, 0, format="csc")).tocsc()
-                            d_th = spsolve(G_th_reg, rhs_th)
-                            if np.all(np.isfinite(d_th)):
+                            d_th = _solve_me_thermal_subspace(H_sync_full, res_h_sync, th_cols_sync)
+                            if d_th is not None and np.all(np.isfinite(d_th)):
                                 # 严格限幅防近零流盲节点温度飞升
                                 d_th_cap = np.minimum(25.0, 0.25 * me_fixed_scale[th_cols_sync])
                                 d_th = np.clip(d_th, -d_th_cap, d_th_cap)
@@ -5604,17 +5642,8 @@ class MultiEnergyEstimatorMixin:
                             _r_gp0 = np.empty_like(candidate_residual)
                             self._multi_energy_measurement_residual(_z_gp0, measurement_rows=rows, out=_r_gp0)
                             _H_gp_me = self._multi_energy_jacobian_sparse(_cand_gp_me0)[rows]
-                            _H_th_gp = _H_gp_me[:, _th_gp_cols_me].tocsc()
-                            _rhs_th_gp = np.asarray(_H_th_gp.T @ (weight * _r_gp0), dtype=np.float64).ravel()
-                            if _rhs_th_gp.size != _th_gp_cols_me.size or not np.all(np.isfinite(_rhs_th_gp)):
-                                continue
-                            _G_th_gp = (_H_th_gp.T.multiply(weight) @ _H_th_gp).tocsc()
-                            _dg_th_gp = np.asarray(_G_th_gp.diagonal(), dtype=np.float64)
-                            _reg_th_gp = np.where(_dg_th_gp <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(_dg_th_gp, 1.0))
-                            _d_th_gp = np.atleast_1d(
-                                np.asarray(spsolve((_G_th_gp + diags(_reg_th_gp, 0, format="csc")).tocsc(), _rhs_th_gp), dtype=np.float64)
-                            ).ravel()
-                            if _d_th_gp.size != _th_gp_cols_me.size or not np.all(np.isfinite(_d_th_gp)):
+                            _d_th_gp = _solve_me_thermal_subspace(_H_gp_me, _r_gp0, _th_gp_cols_me)
+                            if _d_th_gp is None or _d_th_gp.size != _th_gp_cols_me.size or not np.all(np.isfinite(_d_th_gp)):
                                 continue
                             _cand_gp_me = _cand_gp_me0.copy()
                             _cand_gp_me[_th_gp_cols_me] = _cand_gp_me0[_th_gp_cols_me] + _d_th_gp
@@ -6037,14 +6066,8 @@ class MultiEnergyEstimatorMixin:
                     if _th_vp_cols.size > 0:
                         try:
                             _H_vp_all = self._multi_energy_jacobian_sparse(x)[rows]
-                            _H_vp = _H_vp_all[:, _th_vp_cols].tocsc()
-                            _rhs_vp = np.asarray(_H_vp.T @ (weight * residual), dtype=np.float64).ravel()
-                            if _rhs_vp.size == _th_vp_cols.size and np.all(np.isfinite(_rhs_vp)):
-                                _G_vp = (_H_vp.T.multiply(weight) @ _H_vp).tocsc()
-                                _dg_vp = np.asarray(_G_vp.diagonal(), dtype=np.float64)
-                                _reg_vp = np.where(_dg_vp <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(_dg_vp, 1.0))
-                                _d_vp = np.atleast_1d(np.asarray(spsolve((_G_vp + diags(_reg_vp, 0, format="csc")).tocsc(), _rhs_vp), dtype=np.float64)).ravel()
-                                if _d_vp.size == _th_vp_cols.size and np.all(np.isfinite(_d_vp)):
+                            _d_vp = _solve_me_thermal_subspace(_H_vp_all, residual, _th_vp_cols)
+                            if _d_vp is not None and _d_vp.size == _th_vp_cols.size and np.all(np.isfinite(_d_vp)):
                                     _vp_rel = float(np.max(np.abs(_d_vp) / me_fixed_scale[_th_vp_cols]))
                                     if _vp_rel > max(1.0e-5, 10.0 * self.tol):
                                         for _a_vp in (1.0, 0.5):

@@ -718,7 +718,7 @@ class FluidStateEstimator:
         net = self.network
         _pi_base, q_s = self._pipe_law_parameters()
         s_e = self._pipe_law_scale_for(pidx)
-        # 预缓存全量无源管段的连续拓扑与电导数组，全量求值时零花式索引拷贝
+        # 预缓存全量无源管段的连续拓扑、电导与序列索引数组，免去每步重复 np.arange 与花式索引拷贝
         cache_key = id(net.passive_edge_pos)
         cached_pl = getattr(self, "_pipe_law_contiguous_cache", None)
         if cached_pl is None or cached_pl[0] != cache_key:
@@ -726,13 +726,26 @@ class FluidStateEstimator:
             ei_all = np.ascontiguousarray(net.edge_i[pe_all], dtype=np.int64)
             ej_all = np.ascontiguousarray(net.edge_j[pe_all], dtype=np.int64)
             c_all = np.ascontiguousarray(np.maximum(np.asarray(net.edge_conductance[pe_all], dtype=np.float64), 1e-12), dtype=np.float64)
-            cached_pl = (cache_key, ei_all, ej_all, c_all, int(pe_all.size))
+            arange_all = np.arange(int(pe_all.size), dtype=np.int64)
+            arange_all.flags.writeable = False
+            cached_pl = [cache_key, ei_all, ej_all, c_all, int(pe_all.size), arange_all, None, False]
             self._pipe_law_contiguous_cache = cached_pl
-        _, ei_all, ej_all, c_all, n_pe = cached_pl
-        is_full_seq = (
-            int(pidx.size) == n_pe
-            and (n_pe == 0 or bool(np.array_equal(pidx, np.arange(n_pe, dtype=np.int64))))
-        )
+        _, ei_all, ej_all, c_all, n_pe, arange_all, last_pidx_ref, last_pidx_full = cached_pl
+        if int(pidx.size) != n_pe:
+            is_full_seq = False
+        elif n_pe == 0:
+            is_full_seq = True
+        elif not pidx.flags.writeable and pidx is last_pidx_ref:
+            is_full_seq = bool(last_pidx_full)
+        else:
+            is_full_seq = (
+                int(pidx[0]) == 0
+                and int(pidx[-1]) == n_pe - 1
+                and bool(np.array_equal(pidx, arange_all))
+            )
+            if not pidx.flags.writeable:
+                cached_pl[6] = pidx
+                cached_pl[7] = is_full_seq
         if is_full_seq:
             ei_use, ej_use, c_use = ei_all, ej_all, c_all
         else:
@@ -2955,17 +2968,28 @@ class FluidStateEstimator:
             e_fm = entry.get("frozen_mask")
             e_cg = entry.get("cliff_guard")
             e_ps = entry.get("pipe_scale")
-            fm_ok = (e_fm is None and frozen_mask is None) or (
-                e_fm is not None and frozen_mask is not None and e_fm.shape == frozen_mask.shape and bool(np.array_equal(e_fm, frozen_mask))
+            fm_ok = (e_fm is frozen_mask) or (
+                e_fm is not None
+                and frozen_mask is not None
+                and e_fm.shape == frozen_mask.shape
+                and bool(np.array_equal(e_fm, frozen_mask))
             )
             cg_ok = fm_ok and (
-                (e_cg is None and cliff_guard is None) or (
-                    e_cg is not None and cliff_guard is not None and e_cg.shape == cliff_guard.shape and bool(np.array_equal(e_cg, cliff_guard))
+                (e_cg is cliff_guard)
+                or (
+                    e_cg is not None
+                    and cliff_guard is not None
+                    and e_cg.shape == cliff_guard.shape
+                    and bool(np.array_equal(e_cg, cliff_guard))
                 )
             )
             ps_ok = cg_ok and (
-                (e_ps is None and pipe_scale is None) or (
-                    e_ps is not None and pipe_scale is not None and e_ps.shape == pipe_scale.shape and bool(np.array_equal(e_ps, pipe_scale))
+                (e_ps is pipe_scale)
+                or (
+                    e_ps is not None
+                    and pipe_scale is not None
+                    and e_ps.shape == pipe_scale.shape
+                    and bool(np.array_equal(e_ps, pipe_scale))
                 )
             )
             cache_hit = ps_ok
@@ -5060,8 +5084,14 @@ class FluidStateEstimator:
             cache is not None
             and cache["shape"] == shape_key
             and cache["n_ent"] == n_ent
-            and np.array_equal(r_all, cache["r_ref"])
-            and np.array_equal(c_all, cache["c_ref"])
+            and (
+                (not r_all.flags.writeable and r_all is cache["r_ref"])
+                or np.array_equal(r_all, cache["r_ref"])
+            )
+            and (
+                (not c_all.flags.writeable and c_all is cache["c_ref"])
+                or np.array_equal(c_all, cache["c_ref"])
+            )
         ):
             slot = cache.get("slot")
             if slot is None:

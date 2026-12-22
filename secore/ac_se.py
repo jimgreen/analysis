@@ -1750,34 +1750,61 @@ class ACStateEstimator(BaseElectricStateEstimator):
             )
         return result
 
+    @staticmethod
+    def _freeze_plan_readonly_arrays(plan: Dict[str, Any]) -> Dict[str, Any]:
+        """将编译后量测计划字典中的固定整数坐标/布尔掩码数组设为只读，解锁 SparseJacobianBuilder O(1) 身份短路。"""
+        if not isinstance(plan, dict):
+            return plan
+        for k, v in list(plan.items()):
+            if k == "handled_mask":
+                continue
+            if isinstance(v, np.ndarray) and v.dtype.kind in ("i", "u", "b") and v.flags.writeable:
+                if v.base is not None:
+                    v = np.array(v, copy=True)
+                    plan[k] = v
+                v.flags.writeable = False
+        return plan
+
     def _vector_plans_for_measurement_plan_tables(
         self,
         plan_tables: Dict[str, MeasurementPlanTable],
     ) -> Dict[str, Dict[str, np.ndarray]]:
         if self._measurement_plan_tables_are_active(plan_tables):
             if getattr(self, "_active_branch_transformer_vector_plan", None) is None:
-                self._active_branch_transformer_vector_plan = self._build_branch_transformer_vector_plan_from_table(
-                    plan_tables["branch_transformer"]
+                self._active_branch_transformer_vector_plan = self._freeze_plan_readonly_arrays(
+                    self._build_branch_transformer_vector_plan_from_table(
+                        plan_tables["branch_transformer"]
+                    )
                 )
             if getattr(self, "_active_zero_current_vector_plan", None) is None:
-                self._active_zero_current_vector_plan = self._build_zero_current_vector_plan_from_table(
-                    plan_tables["zero_current"]
+                self._active_zero_current_vector_plan = self._freeze_plan_readonly_arrays(
+                    self._build_zero_current_vector_plan_from_table(
+                        plan_tables["zero_current"]
+                    )
                 )
             if getattr(self, "_active_simple_jacobian_plan", None) is None:
-                self._active_simple_jacobian_plan = self._build_simple_jacobian_plan_from_table(
-                    plan_tables["simple"]
+                self._active_simple_jacobian_plan = self._freeze_plan_readonly_arrays(
+                    self._build_simple_jacobian_plan_from_table(
+                        plan_tables["simple"]
+                    )
                 )
             if getattr(self, "_active_balance_measurement_plan", None) is None:
-                self._active_balance_measurement_plan = self._build_balance_measurement_plan_from_table(
-                    plan_tables["balance"]
+                self._active_balance_measurement_plan = self._freeze_plan_readonly_arrays(
+                    self._build_balance_measurement_plan_from_table(
+                        plan_tables["balance"]
+                    )
                 )
             if getattr(self, "_active_generator_measurement_plan", None) is None:
-                self._active_generator_measurement_plan = self._build_generator_measurement_plan_from_table(
-                    plan_tables["generator"]
+                self._active_generator_measurement_plan = self._freeze_plan_readonly_arrays(
+                    self._build_generator_measurement_plan_from_table(
+                        plan_tables["generator"]
+                    )
                 )
             if getattr(self, "_active_acac_measurement_plan", None) is None:
-                self._active_acac_measurement_plan = self._build_acac_measurement_plan_from_table(
-                    plan_tables["acac"]
+                self._active_acac_measurement_plan = self._freeze_plan_readonly_arrays(
+                    self._build_acac_measurement_plan_from_table(
+                        plan_tables["acac"]
+                    )
                 )
             return {
                 "branch_transformer": self._active_branch_transformer_vector_plan,
@@ -1788,14 +1815,26 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "acac": self._active_acac_measurement_plan,
             }
         return {
-            "branch_transformer": self._build_branch_transformer_vector_plan_from_table(
-                plan_tables["branch_transformer"]
+            "branch_transformer": self._freeze_plan_readonly_arrays(
+                self._build_branch_transformer_vector_plan_from_table(
+                    plan_tables["branch_transformer"]
+                )
             ),
-            "zero_current": self._build_zero_current_vector_plan_from_table(plan_tables["zero_current"]),
-            "simple": self._build_simple_jacobian_plan_from_table(plan_tables["simple"]),
-            "balance": self._build_balance_measurement_plan_from_table(plan_tables["balance"]),
-            "generator": self._build_generator_measurement_plan_from_table(plan_tables["generator"]),
-            "acac": self._build_acac_measurement_plan_from_table(plan_tables["acac"]),
+            "zero_current": self._freeze_plan_readonly_arrays(
+                self._build_zero_current_vector_plan_from_table(plan_tables["zero_current"])
+            ),
+            "simple": self._freeze_plan_readonly_arrays(
+                self._build_simple_jacobian_plan_from_table(plan_tables["simple"])
+            ),
+            "balance": self._freeze_plan_readonly_arrays(
+                self._build_balance_measurement_plan_from_table(plan_tables["balance"])
+            ),
+            "generator": self._freeze_plan_readonly_arrays(
+                self._build_generator_measurement_plan_from_table(plan_tables["generator"])
+            ),
+            "acac": self._freeze_plan_readonly_arrays(
+                self._build_acac_measurement_plan_from_table(plan_tables["acac"])
+            ),
         }
 
     def _invalidate_ac_angle_measurements_in_table(self, table: Optional[MeasurementTable]) -> None:
