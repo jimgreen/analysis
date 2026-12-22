@@ -15535,6 +15535,8 @@ def compute_robust_outlier_norm_floor(
     w_arr = np.asarray(weight, dtype=np.float64).ravel()
     if r_arr.size == 0 or r_arr.size != w_arr.size:
         return fallback_floor
+    # 统计被排除的紧等式约束行（w > 1e6），在自由度折算中扣除已消元的状态维数，避免含守恒约束的管网虚抬门槛
+    n_eq = int(np.count_nonzero(np.isfinite(w_arr) & (w_arr > 1.0e6)))
     valid = np.isfinite(r_arr) & np.isfinite(w_arr) & (w_arr > 1e-3) & (w_arr <= 1.0e6)
     if protected_mask is not None:
         pm = np.asarray(protected_mask, dtype=bool).ravel()
@@ -15559,8 +15561,12 @@ def compute_robust_outlier_norm_floor(
     u_nz = u_all[nz]
     if u_nz.size < 6:
         return fallback_floor
+    # 若大量测点几乎零残差（主背景极度干净），禁止仅凭滤后少数被未删粗差连坐的行将门槛虚抬至崩溃
+    if u_nz.size < int(0.75 * u_all.size) and float(np.median(u_all)) < 0.1:
+        return float(max(5.5, 1.8 * thr))
     m_eff = float(u_nz.size)
-    dof_scale = float(np.sqrt(np.clip(1.0 - 0.85 * float(max(0, int(n_state))) / max(m_eff, 1.0), 0.30, 1.0)))
+    n_state_eff = max(0, int(n_state) - n_eq)
+    dof_scale = float(np.sqrt(np.clip(1.0 - 0.85 * float(n_state_eff) / max(m_eff, 1.0), 0.30, 1.0)))
     u_std = u_nz / dof_scale
     med_s = robust_half_normal_scale(u_std)
     sigma_bg = max(1.0, med_s)

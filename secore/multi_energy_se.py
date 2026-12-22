@@ -2914,17 +2914,18 @@ class MultiEnergyEstimatorMixin:
     ) -> np.ndarray:
         if self._multi_energy_voltage_cols.size:
             vc_b = self._multi_energy_voltage_cols
+            eff_v_floor = float(self._effective_voltage_min())
             if ref_x is not None and ref_x.size == x.size:
-                # 交流电压内点分数保正护栏：防止平启动首步将薄弱母线一步拍死到 voltage_floor (0.10) 引发死锁
+                # 交流电压内点分数保正护栏：防止平启动首步将薄弱母线一步拍死到有效电压下界引发死锁
                 v_ref = ref_x[vc_b]
-                v_ok_ref = np.isfinite(v_ref) & (v_ref >= self.voltage_floor) & (v_ref <= self.voltage_max)
+                v_ok_ref = np.isfinite(v_ref) & (v_ref >= eff_v_floor) & (v_ref <= self.voltage_max)
                 if bool(np.any(v_ok_ref)):
-                    v_lo_f = np.where(v_ok_ref, np.maximum(self.voltage_floor, 0.5 * v_ref), self.voltage_floor)
+                    v_lo_f = np.where(v_ok_ref, np.maximum(eff_v_floor, 0.5 * v_ref), eff_v_floor)
                     v_hi_f = np.where(v_ok_ref, np.minimum(self.voltage_max, 1.5 * v_ref), self.voltage_max)
                     x[vc_b] = np.clip(x[vc_b], v_lo_f, v_hi_f)
             x[vc_b] = np.clip(
                 x[vc_b],
-                self.voltage_floor,
+                eff_v_floor,
                 self.voltage_max,
             )
         me_ang_c = getattr(self, "_multi_energy_angle_cols", None)
@@ -3392,7 +3393,7 @@ class MultiEnergyEstimatorMixin:
 
             me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
             me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", np.asarray([], dtype=np.int64)), dtype=np.int64)
-            me_v_min = float(self.voltage_min)
+            me_v_min = float(self._effective_voltage_min())
             me_v_max = float(self.voltage_max)
             me_a_min = float(self.angle_min_rad)
             me_a_max = float(self.angle_max_rad)
@@ -3408,7 +3409,7 @@ class MultiEnergyEstimatorMixin:
             me_box_lo = np.full(n_me_state, -np.inf, dtype=np.float64)
             me_box_hi = np.full(n_me_state, np.inf, dtype=np.float64)
             if me_v_cols.size:
-                me_box_lo[me_v_cols] = float(self.voltage_floor)
+                me_box_lo[me_v_cols] = me_v_min
                 me_box_hi[me_v_cols] = float(self.voltage_max)
             me_ang_box = getattr(self, "_multi_energy_angle_cols", None)
             if me_ang_box is not None and me_ang_box.size:
@@ -4385,7 +4386,7 @@ class MultiEnergyEstimatorMixin:
                 return dx_raw, rhs_vec, diag_g
 
             tbal_causal_active = True
-            force_lm_damping = max(0.0, float(_hint_lm_damping))
+            force_lm_damping = min(1.0, max(0.0, float(_hint_lm_damping)))
             last_used_damping = 0.0
             backtrack_streak = 0
             fullstep_osc_streak = 0
@@ -6834,7 +6835,7 @@ class MultiEnergyEstimatorMixin:
                         rows,
                         v_cols=me_v_cols,
                         a_cols=me_a_cols,
-                        v_lo=float(self.voltage_floor),
+                        v_lo=me_v_min,
                         v_hi=me_v_max,
                         a_lo=float(self.angle_min_rad),
                         a_hi=float(self.angle_max_rad),
@@ -7842,7 +7843,7 @@ class MultiEnergyEstimatorMixin:
 
             me_v_cols = np.asarray(getattr(self, "_multi_energy_voltage_cols", ()), dtype=np.int64)
             me_a_cols = np.asarray(getattr(self, "_multi_energy_angle_cols", ()), dtype=np.int64)
-            v_lo, v_hi = float(self.voltage_floor), float(self.voltage_max)
+            v_lo, v_hi = float(self._effective_voltage_min()), float(self.voltage_max)
             a_lo, a_hi = float(self.angle_min_rad), float(self.angle_max_rad)
 
             # 冻结混合列式恢复掩码后必须按同一冻结模型重算基线 ze0，严禁复用旧掩码缓存导致 ALM 线搜索失配
@@ -9291,11 +9292,45 @@ class MultiEnergyEstimatorMixin:
                         self.multi_energy_estimate_result = _me_wrapped
                         result = _me_wrapped
             if result is None:
-                result = self._estimate_multi_energy(
-                    verbose=verbose,
-                    final_diagnostics=final_diagnostics or not skip_bad_data,
-                    observability=observability,
+                _fe_seed = locals().get("_fe_res")
+                _x0_fb = (
+                    np.asarray(_fe_seed.x, dtype=np.float64).copy()
+                    if (
+                        _fe_seed is not None
+                        and getattr(_fe_seed, "x", None) is not None
+                        and int(np.asarray(_fe_seed.x).size) == int(self.multi_energy_state_count)
+                        and np.all(np.isfinite(_fe_seed.x))
+                    )
+                    else None
                 )
+                if _x0_fb is not None:
+                    result = self._estimate_multi_energy(
+                        x0=_x0_fb,
+                        verbose=verbose,
+                        final_diagnostics=final_diagnostics or not skip_bad_data,
+                        observability=observability,
+                    )
+                    if result is None or not bool(getattr(result, "converged", False)):
+                        _res_flat_fb = self._estimate_multi_energy(
+                            x0=None,
+                            verbose=verbose,
+                            final_diagnostics=final_diagnostics or not skip_bad_data,
+                            observability=observability,
+                        )
+                        if _res_flat_fb is not None and (
+                            bool(getattr(_res_flat_fb, "converged", False))
+                            or (
+                                result is None
+                                or (np.isfinite(_res_flat_fb.objective) and _res_flat_fb.objective < result.objective)
+                            )
+                        ):
+                            result = _res_flat_fb
+                else:
+                    result = self._estimate_multi_energy(
+                        verbose=verbose,
+                        final_diagnostics=final_diagnostics or not skip_bad_data,
+                        observability=observability,
+                    )
                 # 兜底择优：原生单域未收敛而回退联合求解时，若联合结果并非严格收敛（驻点/停滞接受或未收敛）
                 # 且其目标函数（同一权重口径）劣于原生结果，则保留原生更优解并如实标注未收敛，杜绝"更差解被判收敛"。
                 _fe_nat = locals().get("_fe_res")
@@ -9414,12 +9449,16 @@ class MultiEnergyEstimatorMixin:
         )
         if me_real_count <= 0:
             me_real_count = ctrl_start
+        _me_total_ratio = getattr(self.params, "max_remove_ratio", None)
+        _me_round_ratio = getattr(self.params, "max_remove_per_round_ratio", None)
         remove_limit, per_round_limit = resolve_bad_data_limits(
             me_real_count,
             max_remove=max_remove,
             max_remove_per_round=max_remove_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=_me_total_ratio,
+            per_round_ratio=_me_round_ratio,
         )
         ext_remove_limit, ext_per_round_limit = resolve_adaptive_bad_data_caps(
             me_real_count,
@@ -9427,6 +9466,8 @@ class MultiEnergyEstimatorMixin:
             max_remove_per_round=max_remove_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=_me_total_ratio,
+            per_round_ratio=_me_round_ratio,
         )
         burst_remove_limit, burst_per_round_limit = resolve_severe_bad_data_burst_caps(
             me_real_count,
@@ -9434,6 +9475,8 @@ class MultiEnergyEstimatorMixin:
             max_remove_per_round=max_remove_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=_me_total_ratio,
+            per_round_ratio=_me_round_ratio,
         )
         ext_norm_floor = max(6.0, 2.0 * float(threshold))
         if getattr(self, "_multi_energy_coupling_prefilter_dropped", ()):
@@ -9843,7 +9886,7 @@ class MultiEnergyEstimatorMixin:
 
             _me_gnc_handoff = False
             for _gnc_me_pass in range(4):
-                if len(removed) >= int(remove_limit) or result.residual is None or int(result.residual.size) != int(rows.size):
+                if len(removed) >= int(ext_remove_limit) or result.residual is None or int(result.residual.size) != int(rows.size):
                     break
                 _w_me_gnc = np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
                 _z_me_gnc = np.asarray(self._multi_energy_z[rows], dtype=np.float64)
@@ -9906,7 +9949,7 @@ class MultiEnergyEstimatorMixin:
                     getattr(self.params, "max_remove_per_round", None) is not None
                 )
                 _gnc_round_lim_me = int(per_round_limit) if _explicit_mpr_me else 6
-                _lim_gm = min(_gnc_round_lim_me, int(remove_limit) - len(removed), 6)
+                _lim_gm = min(_gnc_round_lim_me, int(ext_remove_limit) - len(removed), 6)
                 _safe_gm: List[int] = []
                 for _cand_gm in _gnc_locs_me[: max(_lim_gm * 3, 12)]:
                     if len(_safe_gm) >= _lim_gm:
@@ -10197,7 +10240,7 @@ class MultiEnergyEstimatorMixin:
             ):
                 return False
             vx = result.x[v_cols_me]
-            v_lo_p = float(self.voltage_floor)
+            v_lo_p = float(self._effective_voltage_min())
             v_hi_p = float(self.voltage_max)
             ext_v_cols = v_cols_me[(vx <= v_lo_p + 0.02) | (vx >= v_hi_p - 0.02)]
             if not ext_v_cols.size:
@@ -11521,6 +11564,23 @@ class MultiEnergyEstimatorMixin:
                 )
                 if severe_burst_only_me:
                     cur_me_ext_floor = max(cur_me_ext_floor, 10.0, 2.5 * float(threshold))
+                elif extreme_only_me and result.residual is not None:
+                    _w_me_fl = np.asarray(self._multi_energy_weight[rows], dtype=np.float64)
+                    _r_me_fl = np.asarray(result.residual, dtype=np.float64).ravel()
+                    if _r_me_fl.size == _w_me_fl.size:
+                        _m_me_fl = (
+                            np.isfinite(_r_me_fl)
+                            & np.isfinite(_w_me_fl)
+                            & (_w_me_fl > 1e-3)
+                            & (_w_me_fl <= 1.0e6)
+                            & (~me_is_pseudo[rows])
+                        )
+                        if np.any(_m_me_fl):
+                            _u_me_fl = np.sqrt(_w_me_fl[_m_me_fl]) * np.abs(_r_me_fl[_m_me_fl])
+                            _dof_me_fl = max(1, int(rows.size) - int(self.multi_energy_state_count))
+                            _chi2_me_fl = float(np.dot(_u_me_fl, _u_me_fl))
+                            if _chi2_me_fl / float(_dof_me_fl) > 2.5 and float(np.median(_u_me_fl)) < 0.15:
+                                cur_me_ext_floor = min(cur_me_ext_floor, max(3.5, 1.25 * float(threshold)))
                 me_thr_pair_cur = getattr(self, "_last_adaptive_bad_threshold", None)
                 me_row_thr_cur = (
                     me_thr_pair_cur[2]

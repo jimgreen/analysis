@@ -11,14 +11,26 @@ ROOT_DIR = PROJECT_ROOT
 DEFAULT_LF_PARAMETER_FILE = LF_PARAMETER_DIR / "lf.para"
 DEFAULT_SE_PARAMETER_FILE = SE_PARAMETER_DIR / "se.para"
 
-DEFAULT_MAX_BAD_DATA_PER_ROUND_CAP = 20
-DEFAULT_MAX_BAD_DATA_PER_ROUND_RATIO = 0.001
-DEFAULT_MAX_BAD_DATA_TOTAL_CAP = 100
-DEFAULT_MAX_BAD_DATA_TOTAL_RATIO = 0.005
+DEFAULT_MAX_BAD_DATA_TOTAL_RATIO = 0.01
+DEFAULT_MAX_BAD_DATA_ROUND_SHARE = 0.20
+# 向后兼容别名：默认单轮等效占比（总比例 * 单轮占比 = 0.002）
+DEFAULT_MAX_BAD_DATA_PER_ROUND_RATIO = DEFAULT_MAX_BAD_DATA_TOTAL_RATIO * DEFAULT_MAX_BAD_DATA_ROUND_SHARE
 # 交/直流小阻抗支路归零阈值（标幺值）：交流支路 |r| 与 |x| 均小于该值、直流支路 |r| 小于该值时按零阻抗支路处理
 DEFAULT_ZERO_IMPEDANCE_THRESHOLD = 5e-4
 
 _UNSET = object()
+
+
+def _validate_bad_data_ratio(value: Optional[float], default: float, name: str) -> float:
+    """校验坏数据比例系数：必须为 (0, 1] 内的有限实数（拒绝布尔值）。"""
+    if value is None:
+        return float(default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为 (0, 1] 内的有限数，收到 {value!r}")
+    fval = float(value)
+    if not (math.isfinite(fval) and 0.0 < fval <= 1.0):
+        raise ValueError(f"{name} 必须为 (0, 1] 内的有限数，收到 {value!r}")
+    return fval
 
 
 def resolve_bad_data_limits(
@@ -28,25 +40,20 @@ def resolve_bad_data_limits(
     *,
     param_max_remove: Optional[int] = None,
     param_max_remove_per_round: Optional[int] = None,
+    total_ratio: Optional[float] = None,
+    per_round_ratio: Optional[float] = None,
 ) -> Tuple[int, int]:
-    """根据量测总数与用户覆盖参数，推导坏数据排除总数上限与每轮排除上限。
+    """根据有效量测数与比例系数/用户覆盖参数，推导坏数据排除总上限与单轮上限。
 
-    默认规则（当对应参数未显式指定正整数时生效）：
-    - 每轮最大排除数量：``max(1, min(20, int(N * 0.001)))``（``N == 0`` 时为 ``0``）；
-    - 总最大排除数量：``max(1, min(100, int(N * 0.005)))``（``N == 0`` 时为 ``0``）。
-    显式传入 ``max_remove=0`` 表示禁止排除坏数据。
+    默认比例规则（未显式指定正整数上限时生效，无固定硬封顶、随规模线性伸缩）：
+    - 总最大排除数量：``max(1, int(N * total_ratio))``（默认 ``total_ratio=0.01``，``N == 0`` 时为 ``0``）；
+    - 单轮最大排除数量：``max(1, int(eff_total * per_round_ratio))``（默认 ``per_round_ratio=0.20``，即总上限的 20%）。
+    显式传入 ``max_remove=0`` 表示禁止排除坏数据；传入负值表示恢复自动比例推导。
     """
+    eff_total_ratio = _validate_bad_data_ratio(total_ratio, DEFAULT_MAX_BAD_DATA_TOTAL_RATIO, "total_ratio")
+    eff_round_share = _validate_bad_data_ratio(per_round_ratio, DEFAULT_MAX_BAD_DATA_ROUND_SHARE, "per_round_ratio")
     n_meas = max(0, int(measurement_count))
-    default_total = (
-        max(1, min(DEFAULT_MAX_BAD_DATA_TOTAL_CAP, int(n_meas * DEFAULT_MAX_BAD_DATA_TOTAL_RATIO)))
-        if n_meas > 0
-        else 0
-    )
-    default_per_round = (
-        max(1, min(DEFAULT_MAX_BAD_DATA_PER_ROUND_CAP, int(n_meas * DEFAULT_MAX_BAD_DATA_PER_ROUND_RATIO)))
-        if n_meas > 0
-        else 0
-    )
+    default_total = max(1, int(n_meas * eff_total_ratio)) if n_meas > 0 else 0
 
     if max_remove is not None:
         raw_total = int(max_remove)
@@ -57,6 +64,11 @@ def resolve_bad_data_limits(
     else:
         eff_total = default_total
 
+    if eff_total <= 0:
+        return 0, 0
+
+    default_per_round = max(1, int(eff_total * eff_round_share))
+
     if max_remove_per_round is not None:
         raw_round = int(max_remove_per_round)
         eff_per_round = raw_round if raw_round > 0 else default_per_round
@@ -65,8 +77,6 @@ def resolve_bad_data_limits(
     else:
         eff_per_round = default_per_round
 
-    if eff_total <= 0:
-        return 0, 0
     return eff_total, min(eff_per_round, eff_total)
 
 
@@ -86,25 +96,34 @@ def resolve_auto_extreme_bad_data_caps(
     *,
     param_max_remove: Optional[int] = None,
     param_max_remove_per_round: Optional[int] = None,
+    total_ratio: Optional[float] = None,
+    per_round_ratio: Optional[float] = None,
 ) -> Tuple[int, int]:
-    """在未显式指定剔除上限的全自动模式下，为高显著性极端粗差（|r_N| >= max(15, 4*thr)）推导弹性保护上限。
+    """在未显式指定剔除上限的全自动模式下，为高显著性极端粗差（|r_N| >= max(15, 4*thr)）推导纯比例弹性保护上限。
 
     若调用者或参数文件显式指定了 ``max_remove`` 或 ``max_remove_per_round``，则严格服从显式配置不予突破。
     """
+    eff_round_share = _validate_bad_data_ratio(per_round_ratio, DEFAULT_MAX_BAD_DATA_ROUND_SHARE, "per_round_ratio")
     base_total, base_round = resolve_bad_data_limits(
         measurement_count,
         max_remove=max_remove,
         max_remove_per_round=max_remove_per_round,
         param_max_remove=param_max_remove,
         param_max_remove_per_round=param_max_remove_per_round,
+        total_ratio=total_ratio,
+        per_round_ratio=eff_round_share,
     )
     if base_total <= 0:
         return 0, 0
     n_meas = max(0, int(measurement_count))
     explicit_total = _has_explicit_cap(max_remove, param_max_remove, allow_zero=True)
     explicit_round = _has_explicit_cap(max_remove_per_round, param_max_remove_per_round, allow_zero=False)
-    ext_total = base_total if explicit_total else max(base_total, min(400, int(n_meas * 0.035)))
-    ext_round = base_round if explicit_round else max(base_round, min(40, int(n_meas * 0.004)))
+    ext_total = base_total if explicit_total else max(base_total, int(n_meas * 0.035))
+    ext_round = (
+        base_round
+        if explicit_round
+        else max(base_round, max(1, int(max(ext_total, int(n_meas * 0.035)) * eff_round_share)))
+    )
     return ext_total, min(ext_round, ext_total)
 
 
@@ -115,11 +134,13 @@ def resolve_adaptive_bad_data_caps(
     *,
     param_max_remove: Optional[int] = None,
     param_max_remove_per_round: Optional[int] = None,
+    total_ratio: Optional[float] = None,
+    per_round_ratio: Optional[float] = None,
 ) -> Tuple[int, int]:
     """在未显式指定剔除上限的全自动模式下，为经鲁棒 MAD 检出的高置信度粗差推导自适应弹性配额上限。
 
-    小中规模保持 ``12% / 1.5%`` 紧凑比例，超大规模（``n_meas > 4000``）随有效量测规模平滑伸缩，
-    消除固定小常数（500 / 50）在数万至十万节点高粗差断面下的硬截断；显式配置始终优先不予突破。
+    常规基线严格服从 ``resolve_bad_data_limits`` 的纯比例设定，高置信度坏数据风暴按有效量测规模平滑上浮
+    且不设固定硬封顶；显式配置 ``max_remove`` 或 ``max_remove_per_round`` 始终优先不予突破。
     """
     base_total, base_round = resolve_bad_data_limits(
         measurement_count,
@@ -127,6 +148,8 @@ def resolve_adaptive_bad_data_caps(
         max_remove_per_round=max_remove_per_round,
         param_max_remove=param_max_remove,
         param_max_remove_per_round=param_max_remove_per_round,
+        total_ratio=total_ratio,
+        per_round_ratio=per_round_ratio,
     )
     if base_total <= 0:
         return 0, 0
@@ -138,13 +161,13 @@ def resolve_adaptive_bad_data_caps(
     elif n_meas <= 4000:
         adapt_total = max(base_total, max(3, int(math.ceil(n_meas * 0.12))))
     else:
-        adapt_total = max(base_total, min(60000, max(500, int(math.ceil(n_meas * 0.22)))))
+        adapt_total = max(base_total, max(500, int(math.ceil(n_meas * 0.22))))
     if explicit_round:
         adapt_round = base_round
     elif n_meas <= 3300:
         adapt_round = max(base_round, max(2, int(math.ceil(n_meas * 0.015))))
     else:
-        adapt_round = max(base_round, min(8192, max(50, int(math.ceil(n_meas * 0.04)))))
+        adapt_round = max(base_round, max(50, int(math.ceil(n_meas * 0.04))))
     return adapt_total, min(adapt_round, adapt_total)
 
 
@@ -155,8 +178,10 @@ def resolve_severe_bad_data_burst_caps(
     *,
     param_max_remove: Optional[int] = None,
     param_max_remove_per_round: Optional[int] = None,
+    total_ratio: Optional[float] = None,
+    per_round_ratio: Optional[float] = None,
 ) -> Tuple[int, int]:
-    """当鲁棒 MAD 检出超高置信度残余大粗差时，消除中小规模 12%/1.5% 断层，平滑覆盖至 24%/5% 突发清扫配额。
+    """当鲁棒 MAD 检出超高置信度残余大粗差时，平滑覆盖至 24%/5% 突发清扫配额（无固定硬封顶）。
 
     显式配置 ``max_remove`` 或 ``max_remove_per_round`` 时严格服从用户设置不予突破。
     """
@@ -166,14 +191,16 @@ def resolve_severe_bad_data_burst_caps(
         max_remove_per_round=max_remove_per_round,
         param_max_remove=param_max_remove,
         param_max_remove_per_round=param_max_remove_per_round,
+        total_ratio=total_ratio,
+        per_round_ratio=per_round_ratio,
     )
     if adapt_total <= 0:
         return 0, 0
     n_meas = max(0, int(measurement_count))
     explicit_total = _has_explicit_cap(max_remove, param_max_remove, allow_zero=True)
     explicit_round = _has_explicit_cap(max_remove_per_round, param_max_remove_per_round, allow_zero=False)
-    burst_total = adapt_total if explicit_total else max(adapt_total, min(60000, max(4, int(math.ceil(n_meas * 0.24)))))
-    burst_round = adapt_round if explicit_round else max(adapt_round, min(8192, max(8, int(math.ceil(n_meas * 0.05)))))
+    burst_total = adapt_total if explicit_total else max(adapt_total, max(4, int(math.ceil(n_meas * 0.24))))
+    burst_round = adapt_round if explicit_round else max(adapt_round, max(8, int(math.ceil(n_meas * 0.05))))
     return burst_total, min(burst_round, burst_total)
 
 
@@ -327,6 +354,8 @@ class StateEstimationParameters:
     angle_min_deg: float = -270.0
     angle_max_deg: float = 270.0
     max_remove_per_round: Optional[int] = None
+    max_remove_ratio: float = DEFAULT_MAX_BAD_DATA_TOTAL_RATIO
+    max_remove_per_round_ratio: float = DEFAULT_MAX_BAD_DATA_ROUND_SHARE
     # 量测预过滤配置：所有上下限与容差均作为可配置输入参数，不在求解流程中写死
     enable_measurement_prefilter: bool = True
     enable_device_limit_prefilter: bool = True
@@ -392,6 +421,8 @@ class StateEstimationParameters:
             raise ValueError(
                 f"StateEstimationParameters.max_remove_per_round 必须为 None 或 >= 1 的整数，收到 {self.max_remove_per_round!r}"
             )
+        for name in ("max_remove_ratio", "max_remove_per_round_ratio"):
+            _validate_bad_data_ratio(getattr(self, name), DEFAULT_MAX_BAD_DATA_TOTAL_RATIO, f"StateEstimationParameters.{name}")
         if not (
             isinstance(self.targeted_pseudo_measurement_max, int)
             and not isinstance(self.targeted_pseudo_measurement_max, bool)
@@ -521,6 +552,8 @@ class StateEstimationParameters:
         angle_min_deg: Optional[float] = None,
         angle_max_deg: Optional[float] = None,
         max_remove_per_round: Any = _UNSET,
+        max_remove_ratio: Optional[float] = None,
+        max_remove_per_round_ratio: Optional[float] = None,
         enable_measurement_prefilter: Optional[bool] = None,
         enable_device_limit_prefilter: Optional[bool] = None,
         prefilter_device_limit_factor: Any = _UNSET,
@@ -632,6 +665,14 @@ class StateEstimationParameters:
             angle_min_deg=_to_non_bool_float(_override_value(self.angle_min_deg, angle_min_deg), "StateEstimationParameters.angle_min_deg"),
             angle_max_deg=_to_non_bool_float(_override_value(self.angle_max_deg, angle_max_deg), "StateEstimationParameters.angle_max_deg"),
             max_remove_per_round=resolved_per_round,
+            max_remove_ratio=_to_non_bool_float(
+                _override_value(self.max_remove_ratio, max_remove_ratio),
+                "StateEstimationParameters.max_remove_ratio",
+            ),
+            max_remove_per_round_ratio=_to_non_bool_float(
+                _override_value(self.max_remove_per_round_ratio, max_remove_per_round_ratio),
+                "StateEstimationParameters.max_remove_per_round_ratio",
+            ),
             enable_measurement_prefilter=_opt_bool(
                 self.enable_measurement_prefilter, enable_measurement_prefilter
             ),
@@ -759,6 +800,10 @@ def load_se_parameters(path: Optional[Path] = None) -> StateEstimationParameters
         angle_min_deg=float(values.get("angle_min_deg", "-270.0")),
         angle_max_deg=float(values.get("angle_max_deg", "270.0")),
         max_remove_per_round=parsed_max_remove_per_round,
+        max_remove_ratio=float(values.get("max_remove_ratio", str(DEFAULT_MAX_BAD_DATA_TOTAL_RATIO))),
+        max_remove_per_round_ratio=float(
+            values.get("max_remove_per_round_ratio", str(DEFAULT_MAX_BAD_DATA_ROUND_SHARE))
+        ),
         enable_measurement_prefilter=_to_bool(values.get("enable_measurement_prefilter", "true")),
         enable_device_limit_prefilter=_to_bool(values.get("enable_device_limit_prefilter", "true")),
         prefilter_device_limit_factor=_parse_opt_float("prefilter_device_limit_factor", 2.0),

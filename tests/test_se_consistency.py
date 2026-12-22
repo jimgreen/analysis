@@ -3356,10 +3356,10 @@ def test_bad_data_limits_per_round_total_and_zero_injection_protection(tmp_path)
         MEAS_TYPE_V,
     )
 
-    # 1. 验证默认公式：per_round = max(1, min(20, int(N*0.001))), total = max(1, min(100, int(N*0.005)))
-    assert algorithm_parameters.resolve_bad_data_limits(300) == (1, 1)
-    assert algorithm_parameters.resolve_bad_data_limits(10000) == (50, 10)
-    assert algorithm_parameters.resolve_bad_data_limits(250000) == (100, 20)
+    # 1. 验证纯比例默认公式（无固定硬封顶）：total = max(1, int(N*0.01)), per_round = max(1, int(total*0.20))
+    assert algorithm_parameters.resolve_bad_data_limits(300) == (3, 1)
+    assert algorithm_parameters.resolve_bad_data_limits(10000) == (100, 20)
+    assert algorithm_parameters.resolve_bad_data_limits(250000) == (2500, 500)
     assert algorithm_parameters.resolve_bad_data_limits(250000, max_remove=15, max_remove_per_round=4) == (15, 4)
     assert algorithm_parameters.resolve_bad_data_limits(250000, max_remove=0) == (0, 0)
     assert algorithm_parameters.resolve_bad_data_limits(0) == (0, 0)
@@ -7551,10 +7551,10 @@ def test_multi_energy_state_bounds_fixed_scale_and_bad_data_removal(tmp_path):
 
 def test_auto_extreme_bad_data_caps_vs_explicit_max_remove(tmp_path):
     """验证全自动模式下高显著性极端粗差弹性配额生效，且显式 max_remove 严格受控不突破。"""
-    # 1. 接口契约断言：200 测点常规上限为 (1, 1)，全自动极端粗差弹性上限为 (7, 1)；显式指定时完全不扩增
-    assert algorithm_parameters.resolve_bad_data_limits(200) == (1, 1)
+    # 1. 接口契约断言：200 测点常规纯比例上限为 (2, 1)，全自动极端粗差弹性上限为 (7, 1)；显式指定时完全不扩增
+    assert algorithm_parameters.resolve_bad_data_limits(200) == (2, 1)
     assert algorithm_parameters.resolve_auto_extreme_bad_data_caps(200) == (7, 1)
-    assert algorithm_parameters.resolve_auto_extreme_bad_data_caps(2000) == (70, 8)
+    assert algorithm_parameters.resolve_auto_extreme_bad_data_caps(2000) == (70, 14)
     assert algorithm_parameters.resolve_auto_extreme_bad_data_caps(2000, max_remove=4, max_remove_per_round=2) == (4, 2)
     assert algorithm_parameters.resolve_auto_extreme_bad_data_caps(2000, param_max_remove=5) == (5, 5)
 

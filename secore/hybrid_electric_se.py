@@ -12410,12 +12410,16 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             return cur_row_thr
         _raw_max_remove, _raw_max_per_round = max_remove, max_remove_per_round
         _meas_cap_base = n_real_meas if n_real_meas > 0 else n_base
+        _h_total_ratio = getattr(self.params, "max_remove_ratio", None)
+        _h_round_ratio = getattr(self.params, "max_remove_per_round_ratio", None)
         max_remove, max_remove_per_round = resolve_bad_data_limits(
             _meas_cap_base,
             max_remove=_raw_max_remove,
             max_remove_per_round=_raw_max_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=_h_total_ratio,
+            per_round_ratio=_h_round_ratio,
         )
         ext_max_remove, ext_max_per_round = resolve_adaptive_bad_data_caps(
             _meas_cap_base,
@@ -12423,6 +12427,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             max_remove_per_round=_raw_max_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=_h_total_ratio,
+            per_round_ratio=_h_round_ratio,
         )
         burst_max_remove, burst_max_per_round = resolve_severe_bad_data_burst_caps(
             _meas_cap_base,
@@ -12430,6 +12436,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             max_remove_per_round=_raw_max_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=_h_total_ratio,
+            per_round_ratio=_h_round_ratio,
         )
         ext_norm_floor = max(6.0, 2.0 * float(threshold))
         effective_base_weights = base_weights.copy()

@@ -3813,6 +3813,8 @@ def resolve_electric_bdr_caps(
     max_remove_per_round: Optional[int],
     param_max_remove: Optional[int],
     param_max_remove_per_round: Optional[int],
+    total_ratio: Optional[float] = None,
+    per_round_ratio: Optional[float] = None,
 ) -> Tuple[int, int, int, int, int, int]:
     """统一解析常规、自适应极端与严重突发三档 BDR 总删上限与单轮上限。"""
     mr, mpr = resolve_bad_data_limits(
@@ -3821,6 +3823,8 @@ def resolve_electric_bdr_caps(
         max_remove_per_round=max_remove_per_round,
         param_max_remove=param_max_remove,
         param_max_remove_per_round=param_max_remove_per_round,
+        total_ratio=total_ratio,
+        per_round_ratio=per_round_ratio,
     )
     ext_mr, ext_mpr = resolve_adaptive_bad_data_caps(
         meas_cap_base,
@@ -3828,6 +3832,8 @@ def resolve_electric_bdr_caps(
         max_remove_per_round=max_remove_per_round,
         param_max_remove=param_max_remove,
         param_max_remove_per_round=param_max_remove_per_round,
+        total_ratio=total_ratio,
+        per_round_ratio=per_round_ratio,
     )
     burst_mr, burst_mpr = resolve_severe_bad_data_burst_caps(
         meas_cap_base,
@@ -3835,6 +3841,8 @@ def resolve_electric_bdr_caps(
         max_remove_per_round=max_remove_per_round,
         param_max_remove=param_max_remove,
         param_max_remove_per_round=param_max_remove_per_round,
+        total_ratio=total_ratio,
+        per_round_ratio=per_round_ratio,
     )
     return int(mr), int(mpr), int(ext_mr), int(ext_mpr), int(burst_mr), int(burst_mpr)
 

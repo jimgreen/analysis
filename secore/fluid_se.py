@@ -9307,7 +9307,7 @@ class FluidStateEstimator:
             cached_residual = None
             cached_objective = None
             evaluated_at_final_x = False
-            lm_damping = max(0.0, float(_hint_lm_damping))
+            lm_damping = min(1.0, max(0.0, float(_hint_lm_damping)))
             backtrack_streak = 0
             stagnation_streak = 0
             high_damp_stagnation_streak = 0
@@ -10497,6 +10497,80 @@ class FluidStateEstimator:
                                 step *= 0.5
                         else:
                             step *= 0.5
+                    # 弯曲本构流形 Fletcher 二阶校正步（Second-Order Correction, SOC）：
+                    # 当混合列式同时受线性 FLOW_BALANCE (A*q=0, w=1e8) 与弯曲二次 PIPE_LAW (c^2*dp - phi(q)=0, w=1e8) 约束时，
+                    # 单纯切向步或单变量流量回拉会触发 10^8 二阶曲率 Maratos 壁垒；在适度切向步处用同一雅可比 H 回代一步二阶校正，
+                    # 同时保持线性流量守恒并消去二阶本构曲率残差。
+                    _soc_acc_drop = (float(objective) - float(cached_objective)) if (accepted and cached_objective is not None) else 0.0
+                    if (
+                        mixed_retract_ok
+                        and (not zi_softened)
+                        and (not _allow_bdr_inexact_stop)
+                        and ((not accepted) or (accepted_step < 0.05 and _soc_acc_drop < 1.0e-2 * (abs(objective) + 1.0)))
+                        and H is not None
+                        and dx is not None
+                        and dx.size == self.state_count
+                        and np.all(np.isfinite(dx))
+                    ):
+                        _ref_soc_obj = float(cached_objective) if (accepted and cached_objective is not None) else float(objective)
+                        _alpha_soc_base = min(1.0, 0.5 / max(float(rel_correction), 0.5))
+                        for _a_soc in (_alpha_soc_base, 0.25 * _alpha_soc_base):
+                            if _a_soc <= max(accepted_step, 1.0e-4):
+                                continue
+                            try:
+                                _raw_soc0 = np.clip(x_before_step + _a_soc * dx, state_lo, state_hi)
+                                if self.n_potential > 0:
+                                    _raw_soc0[: self.n_potential] = np.maximum(_raw_soc0[: self.n_potential], pot_floor)
+                                _cand_soc0 = self._apply_state_ties(_raw_soc0)
+                                _r_soc0 = z - self.evaluate(_cand_soc0)
+                                if not np.all(np.isfinite(_r_soc0)):
+                                    continue
+                                _dx_soc = None
+                                _used_cached_soc_fac = False
+                                if (
+                                    use_aat
+                                    and aat_solver is not None
+                                    and step_damping == 0.0
+                                    and bool(_solve_state_f.get("clean_unscaled", False))
+                                    and _solve_state_f.get("H_eff") is not None
+                                    and pinned_pot.size == 0
+                                ):
+                                    _rhs_soc = np.asarray(_solve_state_f["H_eff"].T @ (weight * _r_soc0), dtype=np.float64).ravel()
+                                    _dpu_soc = aat_solver.solve_with_cached_factor(_rhs_soc * state_scales)
+                                    if _dpu_soc is not None and _dpu_soc.size == self.state_count and np.all(np.isfinite(_dpu_soc)):
+                                        _dx_soc = _dpu_soc * state_scales
+                                        _used_cached_soc_fac = True
+                                if _dx_soc is None:
+                                    _dx_soc, _, _, _ = _solve_step(H, _r_soc0, max(float(step_damping), 1.0e-6))
+                                if _dx_soc is None or _dx_soc.size != self.state_count or (not np.all(np.isfinite(_dx_soc))):
+                                    continue
+                                for _b_soc in (1.0, 0.5):
+                                    _raw_soc1 = np.clip(_cand_soc0 + _b_soc * _dx_soc, state_lo, state_hi)
+                                    if self.n_potential > 0:
+                                        _raw_soc1[: self.n_potential] = np.maximum(_raw_soc1[: self.n_potential], pot_floor)
+                                    _cand_soc1 = self._apply_state_ties(_raw_soc1)
+                                    _z_soc1 = self.evaluate(_cand_soc1)
+                                    _r_soc1 = z - _z_soc1
+                                    _o_soc1 = self._weighted_objective(weight, _r_soc1)
+                                    if np.isfinite(_o_soc1) and _o_soc1 < _ref_soc_obj - max(obj_tol, 1.0e-6 * (abs(_ref_soc_obj) + 1.0)):
+                                        x = _cand_soc1
+                                        cached_z_est = _z_soc1
+                                        cached_residual = _r_soc1
+                                        cached_objective = _o_soc1
+                                        accepted_step = max(accepted_step, float(_a_soc))
+                                        accepted = True
+                                        _ref_soc_obj = float(_o_soc1)
+                                        if not _used_cached_soc_fac:
+                                            prev_factor_clean_unscaled_f = False
+                                            last_H_eff_frozen_f = None
+                                            _solve_state_f["clean_unscaled"] = False
+                                            _solve_state_f["H_eff"] = None
+                                        break
+                                if accepted and accepted_step >= float(_a_soc):
+                                    break
+                            except Exception as _soc_exc:
+                                warn_suppressed_exception("独立流体线搜索受阻Fletcher二阶校正", _soc_exc)
+                                continue
                     # 线搜索受阻/微步坍塌时的精确 Golub-Pereyra 热力/比焓变量投影排雷：
                     # 当跨零微流管道瞬间激活原本停滞在旧温度的死节点迎风门控 (q_in: 0- -> 0+) 时，
                     # 固定新水力状态对仿射线性的热力/比焓子块做 1 步稀疏 SPD 精确求解，瞬间消除迎风温差悬崖。
@@ -11036,11 +11110,16 @@ class FluidStateEstimator:
                             or undamped_escape_count >= 3
                         ):
                             # 仅当无量纲相对步长或仿射不变牛顿减量已接近驻点时才认证 early_stationary；
-                            # 避开带物理量纲的原始 kkt_inf，防止大水网/高压气网被量纲误杀
+                            # 严禁用脱困前高阻尼 (lm=100) 压扁步长 pre_escape_max_correction 无条件豁免无阻尼大梯度态
                             if (
                                 rel_correction <= max(2.0e-2, 2000.0 * tol_guard_f)
-                                or (np.isfinite(pre_escape_max_correction) and pre_escape_max_correction <= max(2.0e-2, 2000.0 * tol_guard_f))
                                 or (np.isfinite(pred_drop) and 0.0 <= pred_drop <= 1.0e-2)
+                                or (
+                                    undamped_escape_count >= 3
+                                    and np.isfinite(pre_escape_max_correction)
+                                    and pre_escape_max_correction <= max(2.0e-2, 2000.0 * tol_guard_f)
+                                    and (not np.isfinite(pred_drop) or pred_drop <= max(1.0, 1.0e-3 * (abs(cached_objective) + 1.0)))
+                                )
                             ):
                                 if np.isfinite(pre_escape_max_correction):
                                     max_correction = min(max_correction, pre_escape_max_correction)
@@ -11230,17 +11309,18 @@ class FluidStateEstimator:
                         if far_from_stationarity_es:
                             # 零流壁垒锁死、BDR 中间试算未达驻点、或无量纲一阶相对预测下降量仍远超驻点域时，
                             # 严禁谎报 converged=True；若仍有充足迭代预算且非零流锁死/非 BDR 中间试算，
-                            # 则重置阻尼重试一次而绝不提前 break 杀死主循环（消除 30~76 步中途冤杀）。
+                            # 则同步清零脱困标志并重置阻尼继续信赖域迭代，绝不按固定步数阈值半途腰斩主循环。
                             early_stationary = False
                             _es_retries = int(locals().get("_far_es_retries", 0))
                             if (
                                 (not is_zero_flow_locked_es)
                                 and (not _allow_bdr_inexact_stop)
-                                and _es_retries < 1
-                                and iteration < 55
+                                and _es_retries < 2
                                 and iteration + 12 < eff_fluid_max_iter
                             ):
                                 _far_es_retries = _es_retries + 1
+                                tried_undamped_escape = False
+                                pre_escape_max_correction = np.inf
                                 lm_damping = max(1.0e-3, min(1.0, float(lm_damping) * 0.25 if lm_damping > 0.0 else 1.0e-2))
                                 curvature_damping_active = True
                                 tr_ctrl.reset()
@@ -12842,28 +12922,40 @@ class FluidStateEstimator:
                     dtype=bool,
                 )
             n_real_valid = int(np.count_nonzero((base_weight > 0.0) & (~is_protected)))
-            eff_max_remove = self.params.max_remove if max_remove is None else max_remove
+            eff_max_remove = max_remove if max_remove is not None else self.params.max_remove
             eff_max_per_round = (
-                self.params.max_remove_per_round if max_remove_per_round is None else max_remove_per_round
+                max_remove_per_round
+                if max_remove_per_round is not None
+                else getattr(self.params, "max_remove_per_round", None)
             )
+            _f_total_ratio = getattr(self.params, "max_remove_ratio", None)
+            _f_round_ratio = getattr(self.params, "max_remove_per_round_ratio", None)
             total_cap, round_cap = resolve_bad_data_limits(
                 n_real_valid,
-                max_remove=eff_max_remove,
-                max_remove_per_round=eff_max_per_round,
+                max_remove=max_remove,
+                max_remove_per_round=max_remove_per_round,
+                param_max_remove=self.params.max_remove,
+                param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+                total_ratio=_f_total_ratio,
+                per_round_ratio=_f_round_ratio,
             )
             ext_total_cap, ext_round_cap = resolve_adaptive_bad_data_caps(
                 n_real_valid,
                 max_remove=max_remove,
                 max_remove_per_round=max_remove_per_round,
                 param_max_remove=self.params.max_remove,
-                param_max_remove_per_round=self.params.max_remove_per_round,
+                param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+                total_ratio=_f_total_ratio,
+                per_round_ratio=_f_round_ratio,
             )
             burst_total_cap, burst_round_cap = resolve_severe_bad_data_burst_caps(
                 n_real_valid,
                 max_remove=max_remove,
                 max_remove_per_round=max_remove_per_round,
                 param_max_remove=self.params.max_remove,
-                param_max_remove_per_round=self.params.max_remove_per_round,
+                param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+                total_ratio=_f_total_ratio,
+                per_round_ratio=_f_round_ratio,
             )
             ext_norm_floor = max(6.0, 2.0 * float(threshold_value))
 
@@ -12977,7 +13069,7 @@ class FluidStateEstimator:
                     return _viol_cnt_gnc_f(xv) == 0
 
                 for _gnc_f_pass in range(4):
-                    if len(removed_items) >= int(total_cap):
+                    if len(removed_items) >= int(ext_total_cap):
                         break
                     _dof_gnc_f = max(1, int(np.count_nonzero(active_mask & (cur_weight > 0.0))) - int(self.state_count))
                     _gnc_out_f = run_general_hetero_dominance_gnc_screen(
@@ -13018,7 +13110,7 @@ class FluidStateEstimator:
                     # GNC 成团红降已显影整簇互掩蔽真凶：仅当调用方显式指定 max_remove_per_round 时受其限制；
                     # 默认自动模式下放开至多 6 条保满秩事务剥离，杜绝中小网 0.001*N=1 强行拆散互掩蔽簇引发回滚或漏检。
                     _gnc_round_lim_f = int(round_cap) if eff_max_per_round is not None else 6
-                    _lim_gf = min(_gnc_round_lim_f, int(total_cap) - len(removed_items), 6)
+                    _lim_gf = min(_gnc_round_lim_f, int(ext_total_cap) - len(removed_items), 6)
                     _safe_gf: List[int] = []
                     for _cand_gf in _gnc_rows_f[: max(_lim_gf * 3, 12)]:
                         if len(_safe_gf) >= _lim_gf:
@@ -13961,6 +14053,27 @@ class FluidStateEstimator:
                 )
                 if severe_burst_only_f:
                     cur_fluid_ext_floor = max(cur_fluid_ext_floor, 10.0, 2.5 * float(threshold_value))
+                elif extreme_only and res.residual is not None:
+                    _r_f_fl = np.asarray(res.residual, dtype=np.float64).ravel()
+                    if _r_f_fl.size == cur_weight.size:
+                        _m_f_fl = (
+                            active_mask
+                            & (~is_protected)
+                            & np.isfinite(_r_f_fl)
+                            & np.isfinite(cur_weight)
+                            & (cur_weight > 1e-3)
+                            & (cur_weight <= 1.0e6)
+                        )
+                        if np.any(_m_f_fl):
+                            _u_f_fl = np.sqrt(cur_weight[_m_f_fl]) * np.abs(_r_f_fl[_m_f_fl])
+                            _dof_f_fl = max(
+                                1, int(np.count_nonzero(active_mask & (cur_weight > 0.0))) - int(self.state_count)
+                            )
+                            _chi2_f_fl = float(np.dot(_u_f_fl, _u_f_fl))
+                            if _chi2_f_fl / float(_dof_f_fl) > 2.5 and float(np.median(_u_f_fl)) < 0.15:
+                                cur_fluid_ext_floor = min(
+                                    cur_fluid_ext_floor, max(3.5, 1.25 * float(threshold_value))
+                                )
                 f_row_thr_pre = getattr(self, "_last_fluid_per_row_thr", None)
                 f_grp_pre = getattr(self, "_last_fluid_group_ids", None)
                 cand_rows = []

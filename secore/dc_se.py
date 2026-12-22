@@ -8677,6 +8677,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             max_remove_per_round=_raw_max_per_round,
             param_max_remove=self.params.max_remove,
             param_max_remove_per_round=getattr(self.params, "max_remove_per_round", None),
+            total_ratio=getattr(self.params, "max_remove_ratio", None),
+            per_round_ratio=getattr(self.params, "max_remove_per_round_ratio", None),
         )
         ext_norm_floor = max(6.0, 2.0 * float(threshold))
         active_mask = np.ones(n_base, dtype=bool)
