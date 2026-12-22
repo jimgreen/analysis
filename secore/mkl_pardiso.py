@@ -360,9 +360,9 @@ def _resolve_mkl_num_threads() -> int:
                     return _sanitize_mkl_threads(val)
             except ValueError:
                 pass
-    # 默认使用物理核估算值（逻辑核一半，钳位在 [2, 8]），并在 Windows 上自动避开 2 线程 PARDISO 缺陷
+    # 默认使用物理核估算值（逻辑核一半，钳位在 [2, 12]），并在 Windows 上自动避开 2 线程 PARDISO 缺陷
     logical = int(os.cpu_count() or 4)
-    return _sanitize_mkl_threads(max(2, min(8, logical // 2)))
+    return _sanitize_mkl_threads(max(2, min(12, logical // 2)))
 
 
 def _configure_mkl_threads(lib: ctypes.CDLL, n_threads: int) -> None:

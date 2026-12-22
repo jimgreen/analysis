@@ -227,6 +227,7 @@ from secore.se_math import (
     unanchored_voltage_island_state_indices,
     warn_suppressed_exception,
 )
+from secore.se_partition_parallel import build_electric_voltage_separator_hint
 from secore.se_wls_solver import (
     PreconditionedLBFGS,
     build_fast_full_rank_observability,
@@ -11324,7 +11325,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if self.base_switch_re > self.n_angle
             else np.empty(0, dtype=np.intp)
         )
-        box_pin_cache: Dict = {}
+        # 懒缓存全电压等级输配融合网的物理主配分隔边界提示（供大规模精确舒尔补分区并行与增量分片复用）
+        if not hasattr(self, "_voltage_bbd_separator_hint_ready"):
+            self._voltage_bbd_separator_hint = (
+                build_electric_voltage_separator_hint(self) if int(self.n_state) >= 20000 else None
+            )
+            self._voltage_bbd_separator_hint_ready = True
+        _part_sep_hint = self._voltage_bbd_separator_hint
+        box_pin_cache: Dict = (
+            {"partition_separator_hint": _part_sep_hint} if _part_sep_hint is not None else {}
+        )
         curv_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
         gp_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
         ac_pq_start = int(
@@ -17237,6 +17247,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
             has_zi_sec = bool(np.any(zi_sec_ac) and not np.all(zi_sec_ac))
 
             _has_flat_zi_backup = bool(has_zi_sec and (not c_seq) and (not prefer_flat_zi))
+            # 割线凸化多阶段共用独立局部 PARDISO/CHOLMOD/分区舒尔求解器与稀疏计划，免除每阶段重做 METIS 符号分析，
+            # 同时与外层 BDR 持久因子完全隔离，退出时立即释放。
+            if not hasattr(self, "_voltage_bbd_separator_hint_ready"):
+                self._voltage_bbd_separator_hint = (
+                    build_electric_voltage_separator_hint(self) if int(self.n_state) >= 20000 else None
+                )
+                self._voltage_bbd_separator_hint_ready = True
+            _sec_local_solver = (
+                CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=True,
+                    ordering_method="auto",
+                    partition_separator_hint=self._voltage_bbd_separator_hint,
+                )
+                if shared_aat_solver is not None
+                else None
+            )
 
             def _est_ac_sec(cx: np.ndarray, w_sec: np.ndarray, stg_i: int) -> EstimateResult:
                 return self.estimate(
@@ -17246,8 +17272,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=w_sec,
                     _value_override=masked_values,
-                    _shared_aat_solver=None,
-                    _shared_aat_plan=None,
+                    _shared_aat_solver=_sec_local_solver,
+                    _shared_aat_plan=shared_aat_plan,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
@@ -17282,8 +17308,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         _defer_observability=True,
                         _weight_override=w_sec,
                         _value_override=None,
-                        _shared_aat_solver=None,
-                        _shared_aat_plan=None,
+                        _shared_aat_solver=_sec_local_solver,
+                        _shared_aat_plan=shared_aat_plan,
                         _hint_lm_damping=0.0,
                         _skip_terminal_alm=True,
                         _max_iter_cap=(None if is_fin else min(int(self.max_iter), 25)),
@@ -17314,21 +17340,34 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ok_sec = False
             new_res = result
             clean_w_adopted: Optional[np.ndarray] = None
-            if prefer_flat_zi and has_zi_sec and not c_seq:
-                ok_sec, new_res, clean_w_adopted = _run_flat_zi_secant()
-            if not ok_sec:
-                ok_sec, new_res = run_electric_secant_convexification(
-                    self,
-                    result,
-                    masked_weights=masked_weights,
-                    real_mask=real_sec_ac,
-                    estimate_stage_fn=_est_ac_sec,
-                    c_mult_seq=seq_use,
-                    min_real_rows=6,
-                    min_bucket_size=4,
-                )
-            if (not ok_sec) and has_zi_sec and (not c_seq) and (not prefer_flat_zi):
-                ok_sec, new_res, clean_w_adopted = _run_flat_zi_secant()
+            # 若存在高权零注入且此前热启动求解已明确遭遇曲率流形卡死（_curv_stall_exited），
+            # 直接优先执行平启动+零注入同伦割线（避免在已卡死的弯曲流形上白跑 3 轮热启动割线），
+            # 未收敛时仍自动回退常规热启动割线，保障 100% 收敛覆盖。
+            _auto_prefer_flat_zi = bool(
+                prefer_flat_zi or (has_zi_sec and bool(getattr(result, "_curv_stall_exited", False)))
+            )
+            try:
+                if _auto_prefer_flat_zi and has_zi_sec and not c_seq:
+                    ok_sec, new_res, clean_w_adopted = _run_flat_zi_secant()
+                if not ok_sec:
+                    ok_sec, new_res = run_electric_secant_convexification(
+                        self,
+                        result,
+                        masked_weights=masked_weights,
+                        real_mask=real_sec_ac,
+                        estimate_stage_fn=_est_ac_sec,
+                        c_mult_seq=seq_use,
+                        min_real_rows=6,
+                        min_bucket_size=4,
+                    )
+                if (not ok_sec) and has_zi_sec and (not c_seq) and (not _auto_prefer_flat_zi):
+                    ok_sec, new_res, clean_w_adopted = _run_flat_zi_secant()
+            finally:
+                if _sec_local_solver is not None and hasattr(_sec_local_solver, "_reset_pardiso"):
+                    try:
+                        _sec_local_solver._reset_pardiso()
+                    except Exception:
+                        pass
             if not ok_sec:
                 return False
             if clean_w_adopted is not None:

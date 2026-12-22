@@ -88,6 +88,17 @@ except Exception:
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
 
+try:
+    from .se_partition_parallel import (
+        ExactSchurPartitionSolver,
+        discover_bbd_partition,
+        is_partition_parallel_available,
+    )
+except Exception:
+    ExactSchurPartitionSolver = None
+    discover_bbd_partition = None
+    is_partition_parallel_available = lambda: False  # noqa: E731
+
 # MKL PARDISO 符号分析存在固定初始化开销，仅在中大规模状态数上启用，小网保留 CHOLMOD/LAPACK 极速路径
 _PARDISO_MIN_STATE_COUNT = 2000
 
@@ -3156,6 +3167,7 @@ class CholmodAAtNormalEquationSolver:
         assume_fixed_pattern: bool = False,
         ordering_method: str = "auto",
         multi_solve: bool = False,
+        partition_separator_hint: Optional[np.ndarray] = None,
     ):
         self._cholmod_factor = None
         self._cholmod_pattern = None
@@ -3165,6 +3177,10 @@ class CholmodAAtNormalEquationSolver:
         self._pardiso_upper_pattern = None
         self._pardiso_last_a_key = None
         self._pardiso_disabled = False
+        self._partition_separator_hint = partition_separator_hint
+        self._partition_solver = None
+        self._partition_checked_pattern_id: int = -1
+        self._partition_failed: bool = False
         self._active_backend = None
         self._last_scaled_fallback_factor = None
         self._last_normal_operand = None
@@ -3252,6 +3268,13 @@ class CholmodAAtNormalEquationSolver:
         self._pardiso_factor = None
         self._pardiso_upper_pattern = None
         self._pardiso_last_a_key = None
+        if self._partition_solver is not None:
+            try:
+                self._partition_solver.close()
+            except Exception:
+                pass
+            self._partition_solver = None
+        self._partition_checked_pattern_id = -1
 
     def __del__(self) -> None:
         self._reset_pardiso()
@@ -3409,6 +3432,69 @@ class CholmodAAtNormalEquationSolver:
             damping=beta,
             cached_pattern=prev_pattern,
         )
+        # 优先路径：若提供物理主配分隔提示且满足大规模低边界占比 BBD 条件，启用无冲突列打包精确舒尔补
+        # 多核分区并行求解器（支持分片级增量复用，局部电压钉住/坏数据重估时仅重算受影响分片）。
+        if (
+            not assume_failure
+            and not self._partition_failed
+            and self._partition_separator_hint is not None
+            and ExactSchurPartitionSolver is not None
+            and discover_bbd_partition is not None
+            and is_partition_parallel_available()
+            and n_state >= 20000
+        ):
+            pat_id = id(new_pattern)
+            if self._partition_solver is None and self._partition_checked_pattern_id != pat_id:
+                self._partition_checked_pattern_id = pat_id
+                try:
+                    bbd_plan = discover_bbd_partition(
+                        n_state,
+                        ia,
+                        ja,
+                        separator_hint=self._partition_separator_hint,
+                    )
+                    if bbd_plan is not None:
+                        self._partition_solver = ExactSchurPartitionSolver(n_state, ia, ja, bbd_plan)
+                        self._pardiso_upper_pattern = new_pattern
+                except Exception:
+                    self._partition_solver = None
+                    self._partition_failed = True
+            elif self._partition_solver is not None and new_pattern is not prev_pattern:
+                # 稀疏超集扩展时同步重建分区模板
+                try:
+                    self._partition_solver.close()
+                except Exception:
+                    pass
+                self._partition_solver = None
+                self._partition_checked_pattern_id = pat_id
+                try:
+                    bbd_plan = discover_bbd_partition(
+                        n_state,
+                        ia,
+                        ja,
+                        separator_hint=self._partition_separator_hint,
+                    )
+                    if bbd_plan is not None:
+                        self._partition_solver = ExactSchurPartitionSolver(n_state, ia, ja, bbd_plan)
+                        self._pardiso_upper_pattern = new_pattern
+                except Exception:
+                    self._partition_solver = None
+                    self._partition_failed = True
+
+            if self._partition_solver is not None:
+                try:
+                    self._partition_solver.factorize_upper_csr(a)
+                    sol_p = self._partition_solver.solve(rhs)
+                    if sol_p.size == n_state and np.all(np.isfinite(sol_p)):
+                        self._pardiso_upper_pattern = new_pattern
+                        self._pardiso_last_a_key = None
+                        self._last_normal_operand = A_csc
+                        self._active_backend = "partition_schur"
+                        return sol_p, None
+                except Exception:
+                    # 局部子块非正定等数值异常：安全降级交由常规 MKL PARDISO / LM 阻尼处理
+                    pass
+
         need_new_factor = (self._pardiso_factor is None) or (new_pattern is not prev_pattern)
         if need_new_factor:
             self._reset_pardiso()
@@ -4041,6 +4127,11 @@ class CholmodAAtNormalEquationSolver:
         """直接复用当前 PARDISO、CHOLMOD 或 SuperLU 无缩放无阻尼数值因子执行稀疏前代/回代，不重新分解。"""
         if self._last_factor_scaled or self._last_factor_damped:
             return None
+        if self._active_backend == "partition_schur" and self._partition_solver is not None:
+            try:
+                return np.asarray(self._partition_solver.solve(rhs), dtype=np.float64)
+            except Exception:
+                return None
         if self._active_backend == "pardiso" and self._pardiso_factor is not None and not self._pardiso_disabled:
             try:
                 return np.asarray(self._pardiso_factor.solve(rhs), dtype=np.float64)
@@ -4080,7 +4171,12 @@ class CholmodAAtNormalEquationSolver:
         else:
             rhs_in = rhs_arr
         raw = None
-        if self._active_backend == "pardiso" and self._pardiso_factor is not None and not self._pardiso_disabled:
+        if self._active_backend == "partition_schur" and self._partition_solver is not None:
+            try:
+                raw = np.asarray(self._partition_solver.solve(rhs_in), dtype=np.float64).ravel()
+            except Exception:
+                return None
+        elif self._active_backend == "pardiso" and self._pardiso_factor is not None and not self._pardiso_disabled:
             try:
                 raw = np.asarray(self._pardiso_factor.solve(rhs_in), dtype=np.float64).ravel()
             except Exception:
@@ -14798,10 +14894,18 @@ def solve_box_pinned_normal_equations(
         # 仅在显式提供 constraint_col_mask 时，使用非约束自由列的对角中位数平方根作为钉住列量级，
         # 既防止 1.0 扭曲普通量测 diag_ratio，又避免未提供掩码时抹平高权约束列与普通列的自然比值
         pin_entry = 1.0
+        a_indptr_key = (id(A_csc.indptr), A_csc.shape, nnz_pin)
         if constraint_col_mask is not None and a_data.size > 0:
             cm_arr = np.asarray(constraint_col_mask, dtype=bool)
             if cm_arr.size == int(A_csc.shape[1]):
-                col_ids = np.repeat(np.arange(int(A_csc.shape[1]), dtype=np.intp), np.diff(A_csc.indptr))
+                col_ids = None
+                if solver_cache is not None and solver_cache.get("_col_ids_key") == a_indptr_key:
+                    col_ids = solver_cache.get("_col_ids_arr")
+                if col_ids is None:
+                    col_ids = np.repeat(np.arange(int(A_csc.shape[1]), dtype=np.int32), np.diff(A_csc.indptr))
+                    if solver_cache is not None:
+                        solver_cache["_col_ids_key"] = a_indptr_key
+                        solver_cache["_col_ids_arr"] = col_ids
                 non_c = ~cm_arr[col_ids]
                 if bool(np.any(non_c)):
                     free_diag = np.bincount(
@@ -14822,16 +14926,30 @@ def solve_box_pinned_normal_equations(
         if stable_pattern:
             e_diag = np.zeros(n_state, dtype=np.float64)
             e_diag[pinned_cols] = pin_entry
-            E_pin = SP_CSC_MATRIX(
-                (e_diag, np.arange(n_state, dtype=np.int32), np.arange(n_state + 1, dtype=np.int32)),
-                shape=(n_state, n_state),
-            )
+            # 缓存预拼装的 A_pin CSC 结构（indices / indptr），避免每次钉住集微变重复执行 SP_HSTACK
+            tpl_key = (id(A_csc.indptr), id(A_csc.indices), A_csc.shape, nnz_pin, n_state)
+            tpl = solver_cache.get("_a_pin_tpl") if solver_cache is not None else None
+            if tpl is not None and tpl[0] == tpl_key:
+                _, pin_indices, pin_indptr, pin_shape = tpl
+            else:
+                pin_indices = np.concatenate((a_indices_p.astype(np.int32, copy=False), np.arange(n_state, dtype=np.int32)))
+                a_ip32 = A_csc.indptr.astype(np.int32, copy=False)
+                pin_indptr = np.concatenate((a_ip32, (nnz_pin + np.arange(1, n_state + 1, dtype=np.int32))))
+                pin_shape = (n_state, int(A_csc.shape[1]) + n_state)
+                if solver_cache is not None:
+                    solver_cache["_a_pin_tpl"] = (tpl_key, pin_indices, pin_indptr, pin_shape)
+            pin_data = np.concatenate((a_data, e_diag))
+            A_pin = SP_CSC_MATRIX((pin_data, pin_indices, pin_indptr), shape=pin_shape, copy=False)
+            A_pin.has_sorted_indices = bool(getattr(A_csc, "has_sorted_indices", False))
+            A_pin.has_canonical_format = True
+            e_cols_pin = n_state
         else:
             e_cols = np.arange(k + 1, dtype=np.int32)
             e_rows = pinned_cols.astype(np.int32, copy=False)
             e_data = np.full(k, pin_entry, dtype=np.float64)
             E_pin = SP_CSC_MATRIX((e_data, e_rows, e_cols), shape=(n_state, k))
-        A_pin = SP_HSTACK([A_zero, E_pin], format="csc")
+            A_pin = SP_HSTACK([A_zero, E_pin], format="csc")
+            e_cols_pin = int(E_pin.shape[1])
 
         pinned_sig = tuple(int(c) for c in pinned_cols.tolist())
         use_superset_pin = bool(stable_pattern and pardiso_superset_reuse_enabled())
@@ -14864,6 +14982,7 @@ def solve_box_pinned_normal_equations(
                 pin_solver = CholmodAAtNormalEquationSolver(
                     assume_fixed_pattern=(not use_superset_pin),
                     ordering_method="amd",
+                    partition_separator_hint=solver_cache.get("partition_separator_hint"),
                 )
                 solver_cache["key"] = pin_key
                 solver_cache["solver"] = pin_solver
@@ -14877,8 +14996,7 @@ def solve_box_pinned_normal_equations(
         if auto_scale and constraint_col_mask is not None:
             cm_arr = np.asarray(constraint_col_mask, dtype=bool).ravel()
             n_a_cols = int(A_csc.shape[1])
-            # stable_pattern=True 时 E_pin 为全对角 (n_state 列)，必须按 E_pin.shape[1] 补零以严格匹配 A_pin 列数
-            e_cols_pin = int(E_pin.shape[1])
+            # stable_pattern=True 时 E_pin 为全对角 (n_state 列)，必须按 e_cols_pin 补零以严格匹配 A_pin 列数
             if cm_arr.size == n_a_cols:
                 eff_cm_pin = np.concatenate((cm_arr, np.zeros(e_cols_pin, dtype=bool)))
             elif cm_arr.size < n_a_cols:
@@ -15794,18 +15912,42 @@ def _polish_electric_projection(
     # A small row-equilibrated least-norm Newton correction is enough when the
     # last ALM update has stalled close to the target. Reject large state moves
     # and any material regression in the original (unsoftened) WLS objective.
+    has_fast_spd = is_aat_normal_solver_available()
     err = eq_error(res)
     if check.eq_tolerance < err <= 100 * check.eq_tolerance:
         J = SP_CSR_MATRIX(jacobian(x))[eq]
         row_norm = np.sqrt(np.asarray(J.power(2).sum(axis=1)).ravel())
         inv = 1.0 / np.maximum(row_norm, 1.0e-12)
         B = SP_DIAGS(inv) @ J
-        gram = (B @ B.T + 1.0e-10 * SP_EYE(len(eq))).tocsc()
-        try:
-            dual = SP_SPSOLVE(gram, res[eq] * inv, permc_spec="MMD_AT_PLUS_A")
-            dx = B.T @ dual
-        except (RuntimeError, np.linalg.LinAlgError):
-            dx = None
+        dx = None
+        if has_fast_spd and len(eq) >= 1000:
+            eq_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+            try:
+                dual, _ = eq_solver.solve(
+                    B.tocsc(),
+                    res[eq] * inv,
+                    return_factor_diag=False,
+                    damping=1.0e-10,
+                    allow_slow_fallback=True,
+                    auto_scale=False,
+                )
+                if np.all(np.isfinite(dual)):
+                    dx = B.T @ dual
+            except Exception:
+                dx = None
+            finally:
+                if hasattr(eq_solver, "_reset_pardiso"):
+                    try:
+                        eq_solver._reset_pardiso()
+                    except Exception:
+                        pass
+        if dx is None:
+            gram = (B @ B.T + 1.0e-10 * SP_EYE(len(eq))).tocsc()
+            try:
+                dual = SP_SPSOLVE(gram, res[eq] * inv, permc_spec="MMD_AT_PLUS_A")
+                dx = B.T @ dual
+            except (RuntimeError, np.linalg.LinAlgError):
+                dx = None
         if dx is not None and np.max(np.abs(dx)) <= 1.0e-2:
             candidate = trial(dx)
             before = cost(res)
@@ -15821,65 +15963,90 @@ def _polish_electric_projection(
     columns = np.flatnonzero(free)
     # Near voltage limits, current-magnitude rows can need several damped
     # steps. Leave the final pass for checking the actual returned state.
+    # 大规模场景复用多核 PARDISO / CHOLMOD 稀疏 SPD 求解器，避免多轮回退至单线程 SuperLU (spsolve)
+    # 固定按全部自由列 columns 维度求解（非 moving 列权重置 0、由 damping=1e-10 保 SPD），
+    # 保证 64 步精修全程仅执行 1 次 METIS 符号分析，避免每步因 moving 维数微变重建句柄。
+    polish_solver = (
+        CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+        if (has_fast_spd and columns.size >= 800)
+        else None
+    )
     max_steps = 64
-    for attempt in range(max_steps + 1):
-        if not columns.size:
-            break
-        mat = H[:, columns]
-        mat.eliminate_zeros()
-        rows = active & (np.diff(mat.indptr) > 0)
-        if not np.any(rows):
-            check.free_relative_drop = 0.0
-            break
-        root_w = np.sqrt(weights[rows])
-        A = mat[rows].multiply(root_w[:, None]).tocsr()
-        rhs = root_w * res[rows]
-        diag = np.asarray(A.power(2).sum(axis=0)).ravel()
-        grad = np.asarray(A.T @ rhs).ravel()
-        step = np.divide(grad, diag, out=np.zeros_like(grad), where=diag > 0)
-        # The projected coordinate decrease accounts for active V/angle bounds.
-        dx = np.zeros_like(x)
-        dx[columns] = step
-        if clip is not None:
-            step = (clip(x, x + dx) - x)[columns]
-        drops = (grad - 0.5 * diag * step) * step
-        before = cost(res)
-        check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
-        if check.free_relative_drop <= 1.0e-14 or attempt == max_steps:
-            break
-
-        # Solve a scaled Gauss-Newton step for all unpinned states together.
-        # Avoid materializing the normal matrix for very dense local couplings.
-        moving = (diag > 0) & ((step != 0) | (grad == 0))
-        inv = 1.0 / np.sqrt(diag[moving])
-        B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
-        widths = np.diff(B.indptr).astype(np.int64)
-        if widths @ widths > 8_000_000:
-            du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
-        else:
-            normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
-            try:
-                du = SP_SPSOLVE(normal, B.T @ rhs, permc_spec="MMD_AT_PLUS_A")
-            except (RuntimeError, np.linalg.LinAlgError):
-                du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
-        dx.fill(0)
-        dx[columns[moving]] = inv * du
-        # Backtrack against the actual nonlinear residual. On a poor joint
-        # direction, try the strongest feasible single coordinate with backtracking.
-        accepted_polish = False
-        for factor in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
-            candidate = trial(factor * dx)
-            if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
-                    and cost(candidate[2]) < before):
-                x, ze, res = candidate
-                H = SP_CSR_MATRIX(jacobian(x))
-                accepted_polish = True
+    try:
+        for attempt in range(max_steps + 1):
+            if not columns.size:
                 break
-        if not accepted_polish:
-            i = int(np.argmax(drops))
+            mat = H[:, columns]
+            mat.eliminate_zeros()
+            rows = active & (np.diff(mat.indptr) > 0)
+            if not np.any(rows):
+                check.free_relative_drop = 0.0
+                break
+            root_w = np.sqrt(weights[rows])
+            A = mat[rows].multiply(root_w[:, None]).tocsr()
+            rhs = root_w * res[rows]
+            diag = np.asarray(A.power(2).sum(axis=0)).ravel()
+            grad = np.asarray(A.T @ rhs).ravel()
+            step = np.divide(grad, diag, out=np.zeros_like(grad), where=diag > 0)
+            # The projected coordinate decrease accounts for active V/angle bounds.
+            dx = np.zeros_like(x)
+            dx[columns] = step
+            if clip is not None:
+                step = (clip(x, x + dx) - x)[columns]
+            drops = (grad - 0.5 * diag * step) * step
+            before = cost(res)
+            check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
+            if check.free_relative_drop <= 1.0e-14 or attempt == max_steps:
+                break
+
+            # Solve a scaled Gauss-Newton step for all unpinned states together.
+            # Avoid materializing the normal matrix for very dense local couplings.
+            moving = (diag > 0) & ((step != 0) | (grad == 0))
+            inv = 1.0 / np.sqrt(diag[moving])
+            B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
+            widths = np.diff(B.indptr).astype(np.int64)
+            if widths @ widths > 8_000_000:
+                du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
+            else:
+                du = None
+                if polish_solver is not None and int(columns.size) >= 800:
+                    try:
+                        # 保留 A.T 原始稀疏结构不变，仅按行原位乘以 inv_full（非 moving 行显式置 0），
+                        # 彻底避免 SP_DIAGS 消元导致每步稀疏模式变化而触发 PARDISO 重复符号分析
+                        inv_full = np.zeros(columns.size, dtype=np.float64)
+                        inv_full[moving] = inv
+                        AT_csc = A.T.tocsc()
+                        at_data = AT_csc.data.copy()
+                        at_data *= inv_full[AT_csc.indices]
+                        B_full_T = SP_CSC_MATRIX((at_data, AT_csc.indices, AT_csc.indptr), shape=AT_csc.shape, copy=False)
+                        B_full_T.has_sorted_indices = bool(getattr(AT_csc, "has_sorted_indices", False))
+                        B_full_T.has_canonical_format = bool(getattr(AT_csc, "has_canonical_format", False))
+                        rhs_full = np.zeros(columns.size, dtype=np.float64)
+                        rhs_full[moving] = np.asarray(B.T @ rhs, dtype=np.float64).ravel()
+                        du_full, _ = polish_solver.solve(
+                            B_full_T,
+                            rhs_full,
+                            return_factor_diag=False,
+                            damping=1.0e-10,
+                            allow_slow_fallback=False,
+                            auto_scale=False,
+                        )
+                        if du_full.size == int(columns.size) and np.all(np.isfinite(du_full)):
+                            du = du_full[moving]
+                    except Exception:
+                        du = None
+                if du is None:
+                    normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
+                    try:
+                        du = SP_SPSOLVE(normal, B.T @ rhs, permc_spec="MMD_AT_PLUS_A")
+                    except (RuntimeError, np.linalg.LinAlgError):
+                        du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
             dx.fill(0)
-            dx[columns[i]] = step[i]
-            for factor in (1.0, 0.5, 0.25, 0.125):
+            dx[columns[moving]] = inv * du
+            # Backtrack against the actual nonlinear residual. On a poor joint
+            # direction, try the strongest feasible single coordinate with backtracking.
+            accepted_polish = False
+            for factor in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
                 candidate = trial(factor * dx)
                 if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
                         and cost(candidate[2]) < before):
@@ -15887,8 +16054,26 @@ def _polish_electric_projection(
                     H = SP_CSR_MATRIX(jacobian(x))
                     accepted_polish = True
                     break
-        if not accepted_polish:
-            break
+            if not accepted_polish:
+                i = int(np.argmax(drops))
+                dx.fill(0)
+                dx[columns[i]] = step[i]
+                for factor in (1.0, 0.5, 0.25, 0.125):
+                    candidate = trial(factor * dx)
+                    if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
+                            and cost(candidate[2]) < before):
+                        x, ze, res = candidate
+                        H = SP_CSR_MATRIX(jacobian(x))
+                        accepted_polish = True
+                        break
+            if not accepted_polish:
+                break
+    finally:
+        if polish_solver is not None and hasattr(polish_solver, "_reset_pardiso"):
+            try:
+                polish_solver._reset_pardiso()
+            except Exception:
+                pass
     return x, ze, res, eq_error(res)
 
 
