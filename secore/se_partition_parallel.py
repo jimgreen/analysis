@@ -37,6 +37,28 @@ try:
 except Exception:
     CHOLMOD_ANALYZE = None
 
+try:
+    from .native_kernels import (
+        is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
+        scatter_chunk_to_csr_data_native as NATIVE_SCATTER_CHUNK_TO_CSR_DATA,
+    )
+except Exception:
+    IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
+    NATIVE_SCATTER_CHUNK_TO_CSR_DATA = None
+
+
+def _fast_canonical_csc(data: np.ndarray, indices: np.ndarray, indptr: np.ndarray, shape: Tuple[int, int]):
+    """零校验构造已排序规范 CSC 矩阵（跳过 scipy.sparse 慢路径 get_index_dtype）。"""
+    mat = SP_CSC_MATRIX.__new__(SP_CSC_MATRIX)
+    mat._shape = (int(shape[0]), int(shape[1]))
+    mat.maxprint = 50
+    mat.data = data
+    mat.indices = indices
+    mat.indptr = indptr
+    mat.has_sorted_indices = True
+    mat.has_canonical_format = True
+    return mat
+
 
 def get_partition_parallel_mode() -> str:
     """读取环境变量 ``SE_PARTITION_PARALLEL``，返回 ``auto`` / ``on`` / ``off``。"""
@@ -526,9 +548,7 @@ class ExactSchurPartitionSolver:
             if sh.crc == crc and sh.s_vals is not None and sh.vals_kb is not None:
                 return True
 
-            G = SP_CSC_MATRIX((vk, sh.kk_ind, sh.kk_ip), shape=(sh.n_s, sh.n_s), copy=False)
-            G.has_sorted_indices = True
-            G.has_canonical_format = True
+            G = _fast_canonical_csc(vk, sh.kk_ind, sh.kk_ip, (sh.n_s, sh.n_s))
             sh.fac.cholesky_inplace(G)
 
             kp = sh.k_pack
@@ -551,17 +571,19 @@ class ExactSchurPartitionSolver:
             self._reuse_shard_hits += hits
             self._total_shard_evals += len(self._shards)
 
-            # O(nnz) 原位散射累加稀疏舒尔补 S_csc.data（免除 COO->CSC 重排）
+            # O(nnz) 原位散射累加稀疏舒尔补 S_csc.data（优先 C++17 单遍核，免除 np.add.at 与 COO->CSC 重排）
             s_data = np.zeros(self._s_nnz, dtype=np.float64)
+            use_nat_scatter = NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None and IS_NATIVE_KERNELS_AVAILABLE()
             if self._bb_sym_src.size:
-                np.add.at(s_data, self._bb_scatter_pos, a64[self._bb_sym_src])
+                bb_vals = a64[self._bb_sym_src]
+                if not (use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(s_data, bb_vals, None, None, None, self._bb_scatter_pos)):
+                    np.add.at(s_data, self._bb_scatter_pos, bb_vals)
             for sh in self._shards:
                 if sh.s_vals is not None and sh.s_vals.size:
-                    np.add.at(s_data, sh.s_scatter_pos, sh.s_vals)
+                    if not (use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(s_data, sh.s_vals, None, None, None, sh.s_scatter_pos)):
+                        np.add.at(s_data, sh.s_scatter_pos, sh.s_vals)
             nb = self.plan.n_boundary
-            S_csc = SP_CSC_MATRIX((s_data, self._s_indices, self._s_indptr), shape=(nb, nb), copy=False)
-            S_csc.has_sorted_indices = True
-            S_csc.has_canonical_format = True
+            S_csc = _fast_canonical_csc(s_data, self._s_indices, self._s_indptr, (nb, nb))
             self._schur_sym.cholesky_inplace(S_csc)
             self._last_a_ref = a64
             self._factorized = True

@@ -2791,6 +2791,133 @@ class FluidStateEstimator:
         }
         return mat
 
+    def _spgemm_static_left_csr(self, slot_name: str, A_csr: csr_matrix, B_csr: csr_matrix) -> csr_matrix:
+        """静态左矩阵 A_csr 与固定拓扑只读右矩阵 B_csr 的两段式缓存乘法（绕开高频 SciPy SpGEMM 与 get_index_dtype）。"""
+        if A_csr.shape[0] == 0 or A_csr.nnz == 0 or B_csr.nnz == 0:
+            empty_ip = np.zeros(int(A_csr.shape[0]) + 1, dtype=np.int32)
+            empty_idx = np.empty(0, dtype=np.int32)
+            empty_dat = np.empty(0, dtype=np.float64)
+            empty_ip.flags.writeable = False
+            empty_idx.flags.writeable = False
+            return build_canonical_csr_fast(
+                empty_dat,
+                empty_idx,
+                empty_ip,
+                (int(A_csr.shape[0]), int(B_csr.shape[1])),
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
+        b_ip = B_csr.indptr
+        b_idx = B_csr.indices
+        b_ro = (not b_ip.flags.writeable) and (not b_idx.flags.writeable)
+        caches = getattr(self, "_spgemm_static_caches", None)
+        if caches is None:
+            caches = {}
+            self._spgemm_static_caches = caches
+        entry = caches.get(slot_name) if b_ro else None
+        if (
+            entry is not None
+            and entry["A_ref"] is A_csr
+            and entry["B_ip"] is b_ip
+            and entry["B_idx"] is b_idx
+            and entry["shape"] == (int(A_csr.shape[0]), int(B_csr.shape[1]))
+        ):
+            plan = entry.get("plan")
+            if plan is None:
+                # 第二次命中同固定拓扑：一次性展开 A(r, e) * B(e, c) 乘积映射表
+                a_ip = A_csr.indptr
+                a_idx = A_csr.indices
+                a_dat = A_csr.data
+                n_r = int(A_csr.shape[0])
+                n_c = int(B_csr.shape[1])
+                b_row_lens = np.diff(b_ip)
+                a_nnz = int(a_ip[-1])
+                a_rows = np.repeat(np.arange(n_r, dtype=np.int64), np.diff(a_ip))
+                e_ids = a_idx[:a_nnz]
+                mults = b_row_lens[e_ids]
+                total_prod = int(np.sum(mults))
+                if total_prod == 0:
+                    empty_ip = np.zeros(n_r + 1, dtype=np.int32)
+                    empty_idx = np.empty(0, dtype=np.int32)
+                    empty_ip.flags.writeable = False
+                    empty_idx.flags.writeable = False
+                    plan = (empty_ip, empty_idx, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp), False, 0)
+                else:
+                    # 展开每条 (a_pos, b_pos) 乘积对
+                    a_pos_nz = np.flatnonzero(mults > 0)
+                    m_nz = mults[a_pos_nz]
+                    prod_a_pos = np.repeat(a_pos_nz, m_nz)
+                    prod_r = a_rows[prod_a_pos]
+                    prod_e = e_ids[prod_a_pos]
+                    # 计算各 prod 在 B 第 e 行中的偏移
+                    starts_b = b_ip[prod_e]
+                    group_starts = np.repeat(np.cumsum(m_nz) - m_nz, m_nz)
+                    local_off = np.arange(total_prod, dtype=np.int64) - group_starts
+                    prod_b_pos = (starts_b + local_off).astype(np.intp, copy=False)
+                    prod_c = b_idx[prod_b_pos].astype(np.int64, copy=False)
+                    prod_a_vals = np.ascontiguousarray(a_dat[prod_a_pos], dtype=np.float64)
+                    out_indptr = entry["out_indptr"]
+                    out_indices = entry["out_indices"]
+                    out_nnz = int(out_indices.size)
+                    n_c64 = np.int64(n_c)
+                    pat_rows = np.repeat(np.arange(n_r, dtype=np.int64), np.diff(out_indptr))
+                    pat_lin = pat_rows * n_c64 + out_indices.astype(np.int64, copy=False)
+                    prod_lin = prod_r * n_c64 + prod_c
+                    # 若存在少量精确抵消被 SciPy 消除的位置，则跳过计划直接安全回退标准 SpGEMM
+                    slot = np.searchsorted(pat_lin, prod_lin)
+                    if out_nnz > 0 and int(slot.max()) < out_nnz and bool(np.array_equal(pat_lin[slot], prod_lin)):
+                        slot_p = slot.astype(np.intp, copy=False)
+                        has_dups = out_nnz < total_prod
+                        plan = (out_indptr, out_indices, prod_a_vals, prod_b_pos, slot_p, has_dups, out_nnz)
+                    else:
+                        plan = False
+                entry["plan"] = plan
+            if plan is not False:
+                out_indptr, out_indices, prod_a_vals, prod_b_pos, slot_p, has_dups, out_nnz = plan
+                if out_nnz == 0:
+                    out_data = np.empty(0, dtype=np.float64)
+                else:
+                    prods = prod_a_vals * B_csr.data[prod_b_pos]
+                    if has_dups:
+                        out_data = np.bincount(slot_p, weights=prods, minlength=out_nnz).astype(np.float64, copy=False)
+                    else:
+                        out_data = np.empty(out_nnz, dtype=np.float64)
+                        out_data[slot_p] = prods
+                return build_canonical_csr_fast(
+                    out_data,
+                    out_indices,
+                    out_indptr,
+                    entry["shape"],
+                    has_sorted_indices=True,
+                    has_canonical_format=True,
+                )
+
+        res = A_csr @ B_csr
+        if getattr(res, "format", None) != "csr":
+            res = res.tocsr()
+        if b_ro and not (
+            entry is not None
+            and entry["A_ref"] is A_csr
+            and entry["B_ip"] is b_ip
+            and entry["B_idx"] is b_idx
+            and entry.get("plan") is False
+        ):
+            res.sort_indices()
+            out_ip_ro = res.indptr.copy()
+            out_idx_ro = res.indices.copy()
+            out_ip_ro.flags.writeable = False
+            out_idx_ro.flags.writeable = False
+            caches[slot_name] = {
+                "A_ref": A_csr,
+                "B_ip": b_ip,
+                "B_idx": b_idx,
+                "shape": (int(A_csr.shape[0]), int(B_csr.shape[1])),
+                "out_indptr": out_ip_ro,
+                "out_indices": out_idx_ro,
+                "plan": None,
+            }
+        return res
+
     def _non_group_pressure_source_nodes(self):
         net = self.network
         cached = getattr(self, "_cached_non_group_pressure_sources", None)
@@ -2939,10 +3066,25 @@ class FluidStateEstimator:
             [None] * n_src if need_derivative else None
         )
         node_edge_balance = np.asarray(net.incidence @ flow, dtype=np.float64)
+        src_row_map: Optional[Dict[int, int]] = None
         if need_derivative and flow_derivative is not None:
-            node_target_derivative = net.incidence @ flow_derivative
-            if getattr(node_target_derivative, "format", None) != "csr":
-                node_target_derivative = node_target_derivative.tocsr()
+            # 仅对含压控源的少数节点切片预缓存紧凑关联矩阵 src_incidence，避免对整网全部节点执行 SpGEMM
+            src_inc_key = (id(net), id(non_group_nodes))
+            src_inc_cache = getattr(self, "_cached_pressure_src_incidence", None)
+            if src_inc_cache is None or src_inc_cache[0] != src_inc_key:
+                node_set = set()
+                for sp_g in net.pressure_source_groups:
+                    node_set.add(int(net.source_supply_node_pos[sp_g[0]]))
+                for np_ng, _ in non_group_nodes:
+                    node_set.add(int(np_ng))
+                src_nodes_sorted = sorted(node_set)
+                src_row_map = {n_pos: loc for loc, n_pos in enumerate(src_nodes_sorted)}
+                src_inc = net.incidence[np.asarray(src_nodes_sorted, dtype=np.int64)].tocsr()
+                src_inc.sort_indices()
+                src_inc_cache = (src_inc_key, src_inc, src_row_map)
+                self._cached_pressure_src_incidence = src_inc_cache
+            _, src_inc, src_row_map = src_inc_cache
+            node_target_derivative = self._spgemm_static_left_csr("pressure_src", src_inc, flow_derivative)
             if node_target_derivative.data.size:
                 node_target_derivative.data *= -1.0
         else:
@@ -3003,8 +3145,9 @@ class FluidStateEstimator:
                 alpha=net.source_alpha[source_positions],
             )
             source_flow[source_positions] = allocated
-            if need_derivative and indptr_nt is not None:
-                s0, s1 = int(indptr_nt[node_pos]), int(indptr_nt[node_pos + 1])
+            if need_derivative and indptr_nt is not None and src_row_map is not None:
+                r_loc = src_row_map[node_pos]
+                s0, s1 = int(indptr_nt[r_loc]), int(indptr_nt[r_loc + 1])
                 if s1 > s0:
                     shares = _analytic_alloc_shares_sl(source_positions, target, allocated)
                     row_c = indices_nt[s0:s1]
@@ -3023,8 +3166,9 @@ class FluidStateEstimator:
                 alpha=net.source_alpha[pressure_positions],
             )
             source_flow[pressure_positions] = allocated
-            if need_derivative and indptr_nt is not None:
-                s0, s1 = int(indptr_nt[node_pos]), int(indptr_nt[node_pos + 1])
+            if need_derivative and indptr_nt is not None and src_row_map is not None:
+                r_loc = src_row_map[node_pos]
+                s0, s1 = int(indptr_nt[r_loc]), int(indptr_nt[r_loc + 1])
                 if s1 > s0:
                     shares = _analytic_alloc_shares_sl(pressure_positions, target, allocated)
                     row_c = indices_nt[s0:s1]
@@ -5479,7 +5623,7 @@ class FluidStateEstimator:
         if zi_rows.size:
             if flow_derivative is None:
                 flow_derivative = self._build_flow_derivative_csr(passive_deriv)
-            zi_jac = plan["zi_incidence"] @ flow_derivative
+            zi_jac = self._spgemm_static_left_csr("zi_inc", plan["zi_incidence"], flow_derivative)
             if zi_jac.nnz > 0:
                 if getattr(zi_jac, "format", None) == "csr":
                     zi_r_local = np.repeat(zi_rows, np.diff(zi_jac.indptr))

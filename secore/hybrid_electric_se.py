@@ -7053,7 +7053,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         aat_solver = (
             _shared_aat_solver
             if (use_aat_normal_solver and _shared_aat_solver is not None and _shared_aat_solver.has_usable_backend())
-            else (CholmodAAtNormalEquationSolver(assume_fixed_pattern=active_measurement_run) if use_aat_normal_solver else None)
+            else (
+                CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=active_measurement_run,
+                    two_level_factorization=True,
+                )
+                if use_aat_normal_solver
+                else None
+            )
         )
         aat_plan = _shared_aat_plan if use_aat_normal_solver else None
         if aat_plan is not None:
@@ -7387,7 +7394,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if (has_valid_hyb_tbl and _allow_curvature_stall_handoff)
             else None
         )
-        box_pin_cache: Dict = {}
+        box_pin_cache: Dict = {"two_level_factorization": True}
         aat_factor_touched = False
         boundary_proj_streak = 0
         frozen_fail_count = 0
@@ -7496,7 +7503,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 n_pq_h = int(hyb_pq_cols.size)
                 rhs_pq_h = np.asarray(H_pq_h.T @ (w_pos_h * r_w), dtype=np.float64).ravel()
                 if hyb_gp_solver is None:
-                    hyb_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                    hyb_gp_solver = CholmodAAtNormalEquationSolver(
+                        assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
+                    )
                 sw_pos_h = np.sqrt(w_pos_h)
                 A_pq_h = H_pq_h.T.multiply(sw_pos_h[None, :]).tocsc()
                 dx_pq_h, _ = hyb_gp_solver.solve(
@@ -8062,7 +8071,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             eff_aat_solver = aat_solver
                             if used_sw_curv:
                                 if curv_aat_solver is None:
-                                    curv_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+                                    curv_aat_solver = CholmodAAtNormalEquationSolver(
+                                        assume_fixed_pattern=False, two_level_factorization=True
+                                    )
                                 eff_aat_solver = curv_aat_solver
                             _prev_damp_hyb = step_damping
                             if eff_aat_solver is aat_solver:
@@ -12521,7 +12532,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         init_profile = SEScaleProfile.for_problem(self.n_state, n_base, multi_solve=(max_remove > 0))
         coarse_thr = float(threshold) if (init_profile.bdr_coarse_screen_enabled and max_remove > 0) else None
         init_aat_solver = (
-            CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
+            CholmodAAtNormalEquationSolver(
+                assume_fixed_pattern=True,
+                ordering_method="auto",
+                multi_solve=True,
+                two_level_factorization=True,
+            )
             if (
                 init_profile.use_aat_normal_solver
                 and is_aat_normal_solver_available()

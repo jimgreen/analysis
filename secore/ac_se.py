@@ -11432,7 +11432,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
         aat_solver = (
             _shared_aat_solver
             if (use_aat_normal_solver and _shared_aat_solver is not None and _shared_aat_solver.has_usable_backend())
-            else (CholmodAAtNormalEquationSolver(assume_fixed_pattern=active_measurement_run) if use_aat_normal_solver else None)
+            else (
+                CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=active_measurement_run,
+                    two_level_factorization=True,
+                )
+                if use_aat_normal_solver
+                else None
+            )
         )
 
         if verbose:
@@ -11701,7 +11708,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             self._voltage_bbd_separator_hint_ready = True
         _part_sep_hint = self._voltage_bbd_separator_hint
         box_pin_cache: Dict = (
-            {"partition_separator_hint": _part_sep_hint} if _part_sep_hint is not None else {}
+            {"partition_separator_hint": _part_sep_hint, "two_level_factorization": True}
+            if _part_sep_hint is not None
+            else {"two_level_factorization": True}
         )
         curv_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
         gp_aat_solver: Optional[CholmodAAtNormalEquationSolver] = None
@@ -11820,7 +11829,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 n_pq = int(self.n_state - ac_pq_start)
                 rhs_pq = safe_weighted_normal_rhs(H_pq, w_pos, r_w)
                 if gp_aat_solver is None:
-                    gp_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                    gp_aat_solver = CholmodAAtNormalEquationSolver(
+                        assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
+                    )
                 sw_pos = np.sqrt(w_pos)
                 A_pq = _row_weighted_sparse_matrix(H_pq, sw_pos).T.tocsc()
                 dx_pq, _ = gp_aat_solver.solve(
@@ -12755,7 +12766,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         eff_aat_solver = aat_solver
                         if used_sw_curv:
                             if curv_aat_solver is None:
-                                curv_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False)
+                                curv_aat_solver = CholmodAAtNormalEquationSolver(
+                                    assume_fixed_pattern=False, two_level_factorization=True
+                                )
                             eff_aat_solver = curv_aat_solver
                         _prev_damp_ac = step_damping
                         if eff_aat_solver is aat_solver:
@@ -16361,7 +16374,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
         init_profile = SEScaleProfile.for_problem(self.n_state, n_base, multi_solve=(max_remove > 0))
         coarse_thr = float(threshold) if (init_profile.bdr_coarse_screen_enabled and max_remove > 0) else None
         init_aat_solver = (
-            CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
+            CholmodAAtNormalEquationSolver(
+                assume_fixed_pattern=True,
+                ordering_method="auto",
+                multi_solve=True,
+                two_level_factorization=True,
+            )
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )
@@ -17652,6 +17670,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     assume_fixed_pattern=True,
                     ordering_method="auto",
                     partition_separator_hint=self._voltage_bbd_separator_hint,
+                    two_level_factorization=True,
                 )
                 if shared_aat_solver is not None
                 else None

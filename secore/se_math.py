@@ -3530,6 +3530,7 @@ class CholmodAAtNormalEquationSolver:
         ordering_method: str = "auto",
         multi_solve: bool = False,
         partition_separator_hint: Optional[np.ndarray] = None,
+        two_level_factorization: bool = False,
     ):
         self._cholmod_factor = None
         self._cholmod_pattern = None
@@ -3555,6 +3556,7 @@ class CholmodAAtNormalEquationSolver:
         self.assume_fixed_pattern = bool(assume_fixed_pattern)
         self.ordering_method = str(ordering_method or "auto")
         self.multi_solve = bool(multi_solve)
+        self.two_level_factorization = bool(two_level_factorization)
         self._fallback_solver = NormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
         self._undamped_spd_fail_streak = 0
         self._undamped_spd_predict_count = 0
@@ -3562,6 +3564,7 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_predict_disabled = False
         self._scaled_metric_cache = None
         self._cm_expand_cache = None
+        self._cm_crc_cache = None
         self._indptr_crc_cache = None
         self._pattern_crc_cache = None
 
@@ -3577,6 +3580,7 @@ class CholmodAAtNormalEquationSolver:
             ordering_method=self.ordering_method,
             multi_solve=self.multi_solve,
             partition_separator_hint=self._partition_separator_hint,
+            two_level_factorization=self.two_level_factorization,
         )
         pat = self._pardiso_upper_pattern
         if isinstance(pat, dict) and pat.get("ia") is not None and pat.get("ja") is not None:
@@ -3797,7 +3801,13 @@ class CholmodAAtNormalEquationSolver:
                     return False
                 ia, ja, _a, pat = build_upper_csr_from_aat(A_csc, damping=1.0, cached_pattern=self._pardiso_upper_pattern)
             self._reset_pardiso()
-            self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=pat)
+            self._pardiso_factor = MKLPardisoFactor(
+                n_state,
+                ia,
+                ja,
+                upper_pattern=pat,
+                two_level_factorization=self.two_level_factorization,
+            )
             self._pardiso_upper_pattern = pat
             self._pardiso_last_a_key = None
             return True
@@ -3905,7 +3915,13 @@ class CholmodAAtNormalEquationSolver:
         need_new_factor = (self._pardiso_factor is None) or (new_pattern is not prev_pattern)
         if need_new_factor:
             self._reset_pardiso()
-            self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=new_pattern)
+            self._pardiso_factor = MKLPardisoFactor(
+                n_state,
+                ia,
+                ja,
+                upper_pattern=new_pattern,
+                two_level_factorization=self.two_level_factorization,
+            )
             self._pardiso_upper_pattern = new_pattern
         self._pardiso_last_a_key = None
         try:
@@ -4053,8 +4069,21 @@ class CholmodAAtNormalEquationSolver:
                 and int(A_csc.shape[1]) > 0
                 and np.asarray(constraint_col_mask).size == int(A_csc.shape[1])
             ):
-                cm = np.asarray(constraint_col_mask, dtype=bool).ravel()
-                cm_crc = zlib.crc32(np.ascontiguousarray(cm))
+                # 保留 1D 只读 bool 原对象身份（免 .ravel() 生成新视图破坏 _cm_expand_cache 的 is 短路）
+                if (
+                    isinstance(constraint_col_mask, np.ndarray)
+                    and constraint_col_mask.dtype == np.bool_
+                    and constraint_col_mask.ndim == 1
+                ):
+                    cm = constraint_col_mask
+                else:
+                    cm = np.asarray(constraint_col_mask, dtype=bool).ravel()
+                if not cm.flags.writeable and self._cm_crc_cache is not None and self._cm_crc_cache[0] is cm:
+                    cm_crc = self._cm_crc_cache[1]
+                else:
+                    cm_crc = zlib.crc32(np.ascontiguousarray(cm))
+                    if not cm.flags.writeable:
+                        self._cm_crc_cache = (cm, cm_crc)
             metric_hit = (
                 use_pardiso_scaled_opt
                 and a_content_key is not None
@@ -4534,7 +4563,13 @@ class CholmodAAtNormalEquationSolver:
                     need_new = (self._pardiso_factor is None) or (new_pattern is not prev_pattern)
                     if need_new:
                         self._reset_pardiso()
-                        self._pardiso_factor = MKLPardisoFactor(n_state, ia, ja, upper_pattern=new_pattern)
+                        self._pardiso_factor = MKLPardisoFactor(
+                            n_state,
+                            ia,
+                            ja,
+                            upper_pattern=new_pattern,
+                            two_level_factorization=self.two_level_factorization,
+                        )
                         self._pardiso_upper_pattern = new_pattern
                     self._pardiso_last_a_key = None
                     try:
@@ -15823,6 +15858,7 @@ def solve_box_pinned_normal_equations(
                     assume_fixed_pattern=(not use_superset_pin),
                     ordering_method="amd",
                     partition_separator_hint=solver_cache.get("partition_separator_hint"),
+                    two_level_factorization=bool(solver_cache.get("two_level_factorization", False)),
                 )
                 solver_cache["key"] = pin_key
                 solver_cache["solver"] = pin_solver
@@ -16781,7 +16817,9 @@ def _polish_electric_projection(
         B = SP_DIAGS(inv) @ J
         dx = None
         if has_fast_spd and len(eq) >= 1000:
-            eq_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+            eq_solver = CholmodAAtNormalEquationSolver(
+                assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
+            )
             try:
                 dual, _ = eq_solver.solve(
                     B.tocsc(),
@@ -16827,7 +16865,9 @@ def _polish_electric_projection(
     # 固定按全部自由列 columns 维度求解（非 moving 列权重置 0、由 damping=1e-10 保 SPD），
     # 保证 64 步精修全程仅执行 1 次 METIS 符号分析，避免每步因 moving 维数微变重建句柄。
     polish_solver = (
-        CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+        CholmodAAtNormalEquationSolver(
+            assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
+        )
         if (has_fast_spd and columns.size >= 800)
         else None
     )
@@ -17868,37 +17908,53 @@ def _bdr_residual_plateau_stop(
     且仍存在显著离群（最大 sqrt(w)|r| >= 2 倍检测阈值，保证外层必继续删除、绝不以未收敛解作终解）。
     同一迭代多次调用（多个调用点）时仅以最后一次记录为准。
     """
-    w = np.asarray(weights, dtype=np.float64).ravel()
-    r_raw = np.asarray(residual, dtype=np.float64).ravel()
+    w = weights if (isinstance(weights, np.ndarray) and weights.dtype == np.float64 and weights.ndim == 1) else np.asarray(weights, dtype=np.float64).ravel()
+    r_raw = residual if (isinstance(residual, np.ndarray) and residual.dtype == np.float64 and residual.ndim == 1) else np.asarray(residual, dtype=np.float64).ravel()
     if w.size == 0 or w.size != r_raw.size or not np.isfinite(current_obj):
         return False
     npm = None
     if non_protected_mask is not None and np.asarray(non_protected_mask).size == w.size:
-        npm = np.asarray(non_protected_mask, dtype=bool).ravel()
+        if (
+            isinstance(non_protected_mask, np.ndarray)
+            and non_protected_mask.dtype == np.bool_
+            and non_protected_mask.ndim == 1
+        ):
+            npm = non_protected_mask
+        else:
+            npm = np.asarray(non_protected_mask, dtype=bool).ravel()
 
-    # 同一次 estimate() 内 weights / non_protected_mask 几乎不变，按内容签名缓存静态 valid_idx 与 sqrt_w_valid
-    w_c = np.ascontiguousarray(w, dtype=np.float64)
-    w_crc = zlib.crc32(w_c)
-    npm_crc = zlib.crc32(np.ascontiguousarray(npm)) if npm is not None else -1
+    # 同一次 estimate() 内 weights / non_protected_mask 几乎不变：
+    # 若两者均已冻结为只读且对象身份命中，直接 O(1) 跳过全部大数组 zlib.crc32 扫描
     w_cache = state.get("_w_cache")
     if (
         w_cache is not None
-        and w_cache[0] == w_c.size
-        and w_cache[1] == w_crc
-        and w_cache[2] == npm_crc
+        and w_cache[0] == w.size
+        and (not w.flags.writeable and w_cache[3] is w)
         and (
-            (not w_c.flags.writeable and w_cache[3] is w_c)
-            or (w_cache[3] is w_c)
+            (npm is None and w_cache[6] is None)
+            or (npm is not None and (not npm.flags.writeable) and w_cache[6] is npm)
         )
     ):
         valid_idx, sqrt_w_valid = w_cache[4], w_cache[5]
     else:
-        valid_w = np.isfinite(w_c) & (w_c > 2.0e-3) & (w_c <= 1.0e9)
-        if npm is not None:
-            valid_w &= npm
-        valid_idx = np.flatnonzero(valid_w).astype(np.int32, copy=False)
-        sqrt_w_valid = np.sqrt(np.maximum(w_c[valid_idx], 0.0)) if valid_idx.size else np.empty(0, dtype=np.float64)
-        state["_w_cache"] = (w_c.size, w_crc, npm_crc, w_c, valid_idx, sqrt_w_valid)
+        w_c = np.ascontiguousarray(w, dtype=np.float64)
+        w_crc = zlib.crc32(w_c)
+        npm_crc = zlib.crc32(np.ascontiguousarray(npm)) if npm is not None else -1
+        if (
+            w_cache is not None
+            and w_cache[0] == w_c.size
+            and w_cache[1] == w_crc
+            and w_cache[2] == npm_crc
+            and (w_cache[3] is w_c)
+        ):
+            valid_idx, sqrt_w_valid = w_cache[4], w_cache[5]
+        else:
+            valid_w = np.isfinite(w_c) & (w_c > 2.0e-3) & (w_c <= 1.0e9)
+            if npm is not None:
+                valid_w &= npm
+            valid_idx = np.flatnonzero(valid_w).astype(np.int32, copy=False)
+            sqrt_w_valid = np.sqrt(np.maximum(w_c[valid_idx], 0.0)) if valid_idx.size else np.empty(0, dtype=np.float64)
+            state["_w_cache"] = (w_c.size, w_crc, npm_crc, w_c, valid_idx, sqrt_w_valid, npm)
 
     if valid_idx.size < 12:
         return False
