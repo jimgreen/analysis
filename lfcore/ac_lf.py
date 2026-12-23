@@ -441,6 +441,18 @@ class ACPowerFlowCalc:
     允许按平均 ``v_set`` 建立等效电压目标，并按既定能力系数分摊
     有功/无功失衡。SE 侧暂不强制复用这套硬聚合规则。
     """
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _defer_csc_pattern = False
+    _external_ac_bus_p_injection = None
+    _external_ac_bus_q_injection = None
+    _network_writeback = None
+    _ppc_node_row_lookup = None
+    _ppc_topology = None
+    _prepared_input_signature = None
+    _theta_pos_by_node = None
+    _zero_edge_idx_arr = None
+    result_mode = None
+    skip_lf_result = False
 
     def __init__(
         self,
@@ -931,7 +943,7 @@ class ACPowerFlowCalc:
                 else:
                     raise KeyError(int(node_ids[np.flatnonzero(bad)[0]]))
             return rows
-        lookup = getattr(self, "_ppc_node_row_lookup", None)
+        lookup = self._ppc_node_row_lookup
         if isinstance(lookup, np.ndarray) and lookup.size:
             rows = np.full(node_ids.shape, -1, dtype=np.int32)
             valid = (node_ids >= 0) & (node_ids < lookup.size)
@@ -955,7 +967,7 @@ class ACPowerFlowCalc:
 
     def _bind_ppc_nodes_to_network(self) -> None:
         """Use original ACNode objects for network-input array solves."""
-        network = getattr(self, "_network_writeback", None)
+        network = self._network_writeback
         if network is None or not self.keep_node_objects:
             return
         node_by_idx = {int(node.idx): node for node in getattr(network, "nodes", [])}
@@ -1093,7 +1105,7 @@ class ACPowerFlowCalc:
             # 若 ACAC 表非空但无有效在运设备，补齐标准/全量雅可比稀疏模式
             if self.N_phi > 0:
                 self._cache_full_jacobian_pattern()
-            elif not getattr(self, "_defer_csc_pattern", False):
+            elif not self._defer_csc_pattern:
                 self._ensure_standard_csc_pattern()
         if self.verbose:
             print(f"预处理完成：节点数 {self.N}, 变量数 {self.total_vars}, 方程数 {self.total_eq}")
@@ -2652,7 +2664,7 @@ class ACPowerFlowCalc:
                 build_csc
                 and self.N_phi == 0
                 and self.N_acac == 0
-                and not getattr(self, "_defer_csc_pattern", False)
+                and not self._defer_csc_pattern
             )
             # CSR 模式统一懒构建；混合耦合模式下 CSC 模式亦按需懒构建
             if cache_standard_csc:
@@ -2944,7 +2956,7 @@ class ACPowerFlowCalc:
         self._full_jac_raw_rows = raw_rows
         self._full_jac_raw_cols = raw_cols
         # 独立求解时预构建 CSC 模式；混合耦合模式（_defer_csc_pattern=True）直接向混合层输出 raw COO
-        if not getattr(self, "_defer_csc_pattern", False):
+        if not self._defer_csc_pattern:
             (
                 self.full_jac_csc_indices,
                 self.full_jac_csc_indptr,
@@ -2998,7 +3010,7 @@ class ACPowerFlowCalc:
 
     def _prepare_zero_branch_components(self):
         """基于稀疏连通分量分析与无环快路径建立零阻抗连通块、生成树约束和 phi 映射。"""
-        idx_arr = getattr(self, "_zero_edge_idx_arr", None)
+        idx_arr = self._zero_edge_idx_arr
         if idx_arr is None or (len(self.zero_edges) > 0 and idx_arr.size != len(self.zero_edges)):
             if self.zero_edges:
                 arr = np.asarray(self.zero_edges, dtype=np.int32)
@@ -3733,7 +3745,7 @@ class ACPowerFlowCalc:
         need_reprepare = False
         if result_mode is not None:
             new_mode = self._normalize_result_mode(result_mode)
-            if new_mode != getattr(self, "result_mode", None):
+            if new_mode != self.result_mode:
                 self.result_mode = new_mode
                 self._cache_csr_jacobian_pattern = False
                 self.keep_node_objects = False
@@ -3743,7 +3755,7 @@ class ACPowerFlowCalc:
         try:
             if (
                 need_reprepare or self.x.size == 0
-                or getattr(self, "_prepared_input_signature", None) != lf_input_signature(self.ppc)
+                or self._prepared_input_signature != lf_input_signature(self.ppc)
             ):
                 self.prepare()
             return self._run_newton_raphson()
@@ -3909,7 +3921,7 @@ class ACPowerFlowCalc:
             v_next[neg_mask] = -v_next[neg_mask]
             if self.n_theta > 0:
                 neg_nodes = self.V_unknown[neg_mask]
-                theta_pos_map = getattr(self, "_theta_pos_by_node", None)
+                theta_pos_map = self._theta_pos_by_node
                 if theta_pos_map is None or theta_pos_map.size != self.N:
                     theta_pos_map = np.full(self.N, -1, dtype=np.int32)
                     theta_pos_map[self.theta_unknown] = np.arange(self.n_theta, dtype=np.int32)
@@ -4103,7 +4115,7 @@ class ACPowerFlowCalc:
             return
         if self.result_mode != "array":
             self._write_ppc_result_to_network()
-        if self.result_mode != "array" and not getattr(self, "skip_lf_result", False):
+        if self.result_mode != "array" and not self.skip_lf_result:
             self.lf_result = self._build_lf_result()
         else:
             self.lf_result = None
@@ -4304,14 +4316,14 @@ class ACPowerFlowCalc:
     def write_array_result_to_network(self, network=None) -> None:
         """Copy array results to an AC network without rebuilding solver state."""
         if network is None:
-            network = getattr(self, "_network_writeback", None)
+            network = self._network_writeback
         if network is None or not self.result:
             return
         if getattr(network, "_lf_lightweight", False):
             network.result = self.result
             return
 
-        topology = getattr(self, "_ppc_topology", None)
+        topology = self._ppc_topology
 
         def alive_mask_for(table_name, topology_key, columns):
             source_rows = np.asarray(
@@ -5247,8 +5259,8 @@ class ACPowerFlowCalc:
             if np.any(okj):
                 np.add.at(s_net, jr[okj], -(acac[ar[okj], ACAC_COLS["j_p"]] + 1j * acac[ar[okj], ACAC_COLS["j_q"]]))
         # 计入已由外部混联换流器（如 DCAC）挂接在原始物理母线上的复功率
-        ext_bus_p = getattr(self, "_external_ac_bus_p_injection", None)
-        ext_bus_q = getattr(self, "_external_ac_bus_q_injection", None)
+        ext_bus_p = self._external_ac_bus_p_injection
+        ext_bus_q = self._external_ac_bus_q_injection
         if ext_bus_p is not None and ext_bus_q is not None:
             ep_arr = np.asarray(ext_bus_p, dtype=np.float64)
             eq_arr = np.asarray(ext_bus_q, dtype=np.float64)

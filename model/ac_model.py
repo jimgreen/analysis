@@ -748,6 +748,8 @@ def _coerce_ac_rows(rows, table_name):
 
 
 class ACPowerNetwork:
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _auto_slack_generators = ()
     def __init__(self):
         self.nodes = []
         self.branches = []
@@ -1586,7 +1588,7 @@ class ACPowerNetwork:
                 str(getattr(gen, "control_type", "")).upper() in ("V", "SLACK", "PH", "VTHETA")
                 for gen in getattr(node, "v_gens", [])
             )
-            if is_slack_member and not has_slack_gen and not getattr(self, "_auto_slack_generators", ()):
+            if is_slack_member and not has_slack_gen and not self._auto_slack_generators:
                 errors.append(f"平衡节点 {node.idx} {node.name} 未关联任何平衡发电机设备")
 
         return warns, errors

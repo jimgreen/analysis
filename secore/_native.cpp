@@ -5512,6 +5512,195 @@ static PyObject* py_mask_pin_csc_and_free_diag(PyObject*, PyObject* args) {
     return PyBool_FromLong(has_non_c ? 1L : 0L);
 }
 
+// ============================================================================
+// 26. C++17 无 GIL 舒尔补分片二维散射累加与加权行累加核（0-ULP 替代 np.add.at）
+// ============================================================================
+static inline bool buf_is_2d_float64_strided(const Py_buffer& buf) noexcept {
+    if (buf.ndim != 2 || buf.itemsize != 8 || buf.shape == nullptr || buf.strides == nullptr) {
+        return false;
+    }
+    if ((buf.strides[0] % 8) != 0 || (buf.strides[1] % 8) != 0) {
+        return false;
+    }
+    const char* f = strip_format_endian(buf.format);
+    return f[0] == 'd' && f[1] == '\0';
+}
+
+static PyObject* py_scatter_2d_f_add(PyObject*, PyObject* args) {
+    PyObject *obj_b = nullptr, *obj_r = nullptr, *obj_c = nullptr, *obj_v = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOO", &obj_b, &obj_r, &obj_c, &obj_v)) {
+        return nullptr;
+    }
+    PyBufGuard g_b, g_r, g_c, g_v;
+    if (!g_b.acquire(obj_b, PyBUF_WRITABLE | PyBUF_STRIDES) ||
+        !g_r.acquire(obj_r, PyBUF_C_CONTIGUOUS) ||
+        !g_c.acquire(obj_c, PyBUF_C_CONTIGUOUS) ||
+        !g_v.acquire(obj_v, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_2d_float64_strided(g_b.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_r.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_c.view) ||
+        !buf_is_1d_float64(g_v.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype/ndim in scatter_2d_f_add");
+        return nullptr;
+    }
+    const int64_t n_rows = static_cast<int64_t>(g_b.view.shape[0]);
+    const int64_t n_cols = static_cast<int64_t>(g_b.view.shape[1]);
+    const int64_t s0 = static_cast<int64_t>(g_b.view.strides[0] / 8);
+    const int64_t s1 = static_cast<int64_t>(g_b.view.strides[1] / 8);
+    const int64_t m = static_cast<int64_t>(g_v.view.len / 8);
+    const bool r_is32 = buf_is_1d_int32(g_r.view);
+    const bool c_is32 = buf_is_1d_int32(g_c.view);
+    const int64_t r_len = static_cast<int64_t>(g_r.view.len / (r_is32 ? 4 : 8));
+    const int64_t c_len = static_cast<int64_t>(g_c.view.len / (c_is32 ? 4 : 8));
+    if (r_len != m || c_len != m) {
+        PyErr_SetString(PyExc_ValueError, "length mismatch in scatter_2d_f_add");
+        return nullptr;
+    }
+    if (m == 0) {
+        Py_RETURN_TRUE;
+    }
+    const int32_t* r32 = r_is32 ? static_cast<const int32_t*>(g_r.view.buf) : nullptr;
+    const int64_t* r64 = r_is32 ? nullptr : static_cast<const int64_t*>(g_r.view.buf);
+    const int32_t* c32 = c_is32 ? static_cast<const int32_t*>(g_c.view.buf) : nullptr;
+    const int64_t* c64 = c_is32 ? nullptr : static_cast<const int64_t*>(g_c.view.buf);
+    auto get_r = [r32, r64](int64_t k) noexcept -> int64_t {
+        return (r32 != nullptr) ? static_cast<int64_t>(r32[k]) : r64[k];
+    };
+    auto get_c = [c32, c64](int64_t k) noexcept -> int64_t {
+        return (c32 != nullptr) ? static_cast<int64_t>(c32[k]) : c64[k];
+    };
+    double* b_ptr = static_cast<double*>(g_b.view.buf);
+    const double* v_ptr = static_cast<const double*>(g_v.view.buf);
+
+    // 预校验下标越界，确保出错时不污染 B_pack
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t r = get_r(k);
+        const int64_t c = get_c(k);
+        if (r < 0 || r >= n_rows || c < 0 || c >= n_cols) {
+            PyErr_SetString(PyExc_IndexError, "index out of bounds in scatter_2d_f_add");
+            return nullptr;
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t r = get_r(k);
+        const int64_t c = get_c(k);
+        b_ptr[r * s0 + c * s1] += v_ptr[k];
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_TRUE;
+}
+
+static PyObject* py_scatter_weighted_rows_add(PyObject*, PyObject* args) {
+    PyObject *obj_u = nullptr, *obj_y = nullptr;
+    PyObject *obj_dst = nullptr, *obj_src = nullptr, *obj_w = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOOO", &obj_u, &obj_y, &obj_dst, &obj_src, &obj_w)) {
+        return nullptr;
+    }
+    PyBufGuard g_u, g_y, g_dst, g_src, g_w;
+    if (!g_u.acquire(obj_u, PyBUF_WRITABLE | PyBUF_STRIDES) ||
+        !g_y.acquire(obj_y, PyBUF_STRIDES) ||
+        !g_dst.acquire(obj_dst, PyBUF_C_CONTIGUOUS) ||
+        !g_src.acquire(obj_src, PyBUF_C_CONTIGUOUS) ||
+        !g_w.acquire(obj_w, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_2d_float64_strided(g_u.view) ||
+        !buf_is_2d_float64_strided(g_y.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_dst.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_src.view) ||
+        !buf_is_1d_float64(g_w.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype/ndim in scatter_weighted_rows_add");
+        return nullptr;
+    }
+    const int64_t n_u = static_cast<int64_t>(g_u.view.shape[0]);
+    const int64_t kp = static_cast<int64_t>(g_u.view.shape[1]);
+    const int64_t n_s = static_cast<int64_t>(g_y.view.shape[0]);
+    if (static_cast<int64_t>(g_y.view.shape[1]) != kp) {
+        PyErr_SetString(PyExc_ValueError, "column count mismatch in scatter_weighted_rows_add");
+        return nullptr;
+    }
+    const int64_t m = static_cast<int64_t>(g_w.view.len / 8);
+    const bool dst_is32 = buf_is_1d_int32(g_dst.view);
+    const bool src_is32 = buf_is_1d_int32(g_src.view);
+    const int64_t dst_len = static_cast<int64_t>(g_dst.view.len / (dst_is32 ? 4 : 8));
+    const int64_t src_len = static_cast<int64_t>(g_src.view.len / (src_is32 ? 4 : 8));
+    if (dst_len != m || src_len != m) {
+        PyErr_SetString(PyExc_ValueError, "length mismatch in scatter_weighted_rows_add");
+        return nullptr;
+    }
+    if (m == 0 || kp == 0) {
+        Py_RETURN_TRUE;
+    }
+    const int32_t* d32 = dst_is32 ? static_cast<const int32_t*>(g_dst.view.buf) : nullptr;
+    const int64_t* d64 = dst_is32 ? nullptr : static_cast<const int64_t*>(g_dst.view.buf);
+    const int32_t* s32 = src_is32 ? static_cast<const int32_t*>(g_src.view.buf) : nullptr;
+    const int64_t* s64 = src_is32 ? nullptr : static_cast<const int64_t*>(g_src.view.buf);
+    auto get_dst = [d32, d64](int64_t k) noexcept -> int64_t {
+        return (d32 != nullptr) ? static_cast<int64_t>(d32[k]) : d64[k];
+    };
+    auto get_src = [s32, s64](int64_t k) noexcept -> int64_t {
+        return (s32 != nullptr) ? static_cast<int64_t>(s32[k]) : s64[k];
+    };
+
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t dr = get_dst(k);
+        const int64_t sr = get_src(k);
+        if (dr < 0 || dr >= n_u || sr < 0 || sr >= n_s) {
+            PyErr_SetString(PyExc_IndexError, "row index out of bounds in scatter_weighted_rows_add");
+            return nullptr;
+        }
+    }
+
+    double* u_ptr = static_cast<double*>(g_u.view.buf);
+    const double* y_ptr = static_cast<const double*>(g_y.view.buf);
+    const double* w_ptr = static_cast<const double*>(g_w.view.buf);
+    const int64_t u_s0 = static_cast<int64_t>(g_u.view.strides[0] / 8);
+    const int64_t u_s1 = static_cast<int64_t>(g_u.view.strides[1] / 8);
+    const int64_t y_s0 = static_cast<int64_t>(g_y.view.strides[0] / 8);
+    const int64_t y_s1 = static_cast<int64_t>(g_y.view.strides[1] / 8);
+
+    Py_BEGIN_ALLOW_THREADS
+    if (u_s1 == 1 && y_s1 == 1) {
+        // 两侧均行连续：按 k=0..m-1 顺序行累加，与 np.add.at 逐位等价
+        for (int64_t k = 0; k < m; ++k) {
+            const double w = w_ptr[k];
+            double* u_row = u_ptr + get_dst(k) * u_s0;
+            const double* y_row = y_ptr + get_src(k) * y_s0;
+            for (int64_t c = 0; c < kp; ++c) {
+                const double prod = w * y_row[c];
+                u_row[c] += prod;
+            }
+        }
+    } else if (u_s1 == 1) {
+        // U 行连续、Y 为 Fortran 列连续或任意步长
+        for (int64_t k = 0; k < m; ++k) {
+            const double w = w_ptr[k];
+            double* u_row = u_ptr + get_dst(k) * u_s0;
+            const double* y_row = y_ptr + get_src(k) * y_s0;
+            for (int64_t c = 0; c < kp; ++c) {
+                const double prod = w * y_row[c * y_s1];
+                u_row[c] += prod;
+            }
+        }
+    } else {
+        for (int64_t k = 0; k < m; ++k) {
+            const double w = w_ptr[k];
+            double* u_row = u_ptr + get_dst(k) * u_s0;
+            const double* y_row = y_ptr + get_src(k) * y_s0;
+            for (int64_t c = 0; c < kp; ++c) {
+                const double prod = w * y_row[c * y_s1];
+                u_row[c * u_s1] += prod;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -5571,6 +5760,10 @@ static PyMethodDef NativeMethods[] = {
      "Two-pass C++17 zero-allocation Schweppe-GM redundancy pre-whitening scale psi."},
     {"mask_pin_csc_and_free_diag", py_mask_pin_csc_and_free_diag, METH_VARARGS,
      "Single-pass C++17 CSC pinned-row zeroing and optional non-constraint free diagonal accumulation."},
+    {"scatter_2d_f_add", py_scatter_2d_f_add, METH_VARARGS,
+     "GIL-free C++17 ordered 2D scatter accumulation (0-ULP replacement for np.add.at on B_pack)."},
+    {"scatter_weighted_rows_add", py_scatter_weighted_rows_add, METH_VARARGS,
+     "GIL-free C++17 zero-alloc ordered weighted row accumulation (0-ULP replacement for np.add.at on U)."},
     {nullptr, nullptr, 0, nullptr},
 };
 

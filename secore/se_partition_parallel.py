@@ -40,11 +40,23 @@ except Exception:
 try:
     from .native_kernels import (
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
+        scatter_2d_f_add_native as NATIVE_SCATTER_2D_F_ADD,
         scatter_chunk_to_csr_data_native as NATIVE_SCATTER_CHUNK_TO_CSR_DATA,
+        scatter_weighted_rows_add_native as NATIVE_SCATTER_WEIGHTED_ROWS_ADD,
     )
 except Exception:
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
+    NATIVE_SCATTER_2D_F_ADD = None
     NATIVE_SCATTER_CHUNK_TO_CSR_DATA = None
+    NATIVE_SCATTER_WEIGHTED_ROWS_ADD = None
+
+_ENV_REF = os.environ
+_ENV_DATA = getattr(_ENV_REF, "_data", None)
+_ENV_PART_KEY = (
+    _ENV_REF.encodekey("SE_PARTITION_PARALLEL")
+    if (_ENV_DATA is not None and hasattr(_ENV_REF, "encodekey"))
+    else None
+)
 
 
 def _fast_canonical_csc(data: np.ndarray, indices: np.ndarray, indptr: np.ndarray, shape: Tuple[int, int]):
@@ -62,10 +74,15 @@ def _fast_canonical_csc(data: np.ndarray, indices: np.ndarray, indptr: np.ndarra
 
 def get_partition_parallel_mode() -> str:
     """读取环境变量 ``SE_PARTITION_PARALLEL``，返回 ``auto`` / ``on`` / ``off``。"""
-    raw = str(os.environ.get("SE_PARTITION_PARALLEL", "auto") or "auto").strip().lower()
-    if raw in ("on", "1", "true", "yes"):
+    if _ENV_PART_KEY is not None and os.environ is _ENV_REF and _ENV_PART_KEY not in _ENV_DATA:
+        return "auto"
+    raw = os.environ.get("SE_PARTITION_PARALLEL")
+    if not raw:
+        return "auto"
+    val = str(raw).strip().lower()
+    if val in ("on", "1", "true", "yes"):
         return "on"
-    if raw in ("off", "0", "false", "no"):
+    if val in ("off", "0", "false", "no"):
         return "off"
     return "auto"
 
@@ -541,6 +558,12 @@ class ExactSchurPartitionSolver:
         if self._closed:
             raise RuntimeError("ExactSchurPartitionSolver is closed")
 
+        use_nat_schur = bool(
+            IS_NATIVE_KERNELS_AVAILABLE()
+            and NATIVE_SCATTER_2D_F_ADD is not None
+            and NATIVE_SCATTER_WEIGHTED_ROWS_ADD is not None
+        )
+
         def _upd(sh: _ShardTemplate) -> bool:
             vk = a64[sh.kk_src]
             ve = a64[sh.se_src] if sh.se_src.size else np.empty(0, dtype=np.float64)
@@ -554,10 +577,12 @@ class ExactSchurPartitionSolver:
             kp = sh.k_pack
             if kp > 0 and ve.size > 0:
                 B_pack = np.zeros((sh.n_s, kp), dtype=np.float64, order="F")
-                np.add.at(B_pack, (sh.se_lr, sh.se_slot), ve)
+                if not (use_nat_schur and NATIVE_SCATTER_2D_F_ADD(B_pack, sh.se_lr, sh.se_slot, ve)):
+                    np.add.at(B_pack, (sh.se_lr, sh.se_slot), ve)
                 Y_pack = np.asarray(sh.fac.solve_A(B_pack), dtype=np.float64)
                 U = np.zeros((sh.n_u, kp), dtype=np.float64)
-                np.add.at(U, sh.se_uid, ve[:, None] * Y_pack[sh.se_lr])
+                if not (use_nat_schur and NATIVE_SCATTER_WEIGHTED_ROWS_ADD(U, Y_pack, sh.se_uid, sh.se_lr, ve)):
+                    np.add.at(U, sh.se_uid, ve[:, None] * Y_pack[sh.se_lr])
                 sh.s_vals = -U[sh.s_u1, sh.s_s2]
             else:
                 sh.s_vals = np.empty(0, dtype=np.float64)

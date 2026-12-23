@@ -436,6 +436,49 @@ def _build_dc_se_ppc_namespace(ppc: Dict) -> SimpleNamespace:
 
 
 class DCStateEstimator(BaseElectricStateEstimator):
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _active_measurement_code_pos_cache = None
+    _active_measurement_plan = None
+    _active_normal_assembly_plan = None
+    _bad_data_fast_final_verify = False
+    _bdr_bucket_scale_memory = None
+    _branch_names = ()
+    _break_i_pos = None
+    _break_j_pos = None
+    _break_names = ()
+    _dc_kcl_jac_csr = None
+    _dc_topology_arrays = None
+    _dc_voltage_prior_cache = None
+    _external_jacobian_builder_cache = None
+    _generator_names = ()
+    _generator_pos = None
+    _in_dc_ghost_escape = False
+    _last_adaptive_bad_threshold = None
+    _last_estimate_aat_runtime = None
+    _last_leverage_cache = None
+    _load_names = ()
+    _load_pos = None
+    _measurement_plan_lookup_cache_key = None
+    _node_name_by_pos = ()
+    _observability_matrix_cache = None
+    _power_flow_seed_rows = None
+    _raw_node_solver_pos_alive = None
+    _skip_post_bdr_factor_refresh = False
+    _suppress_dc_ghost_escape = False
+    _v_generator_local_pos = ()
+    _v_generator_names = ()
+    _voltage_state_nodes_cache = None
+    _zero_branch_i_pos = None
+    _zero_branch_j_pos = None
+    _zero_branch_names = ()
+    _zero_tie_components_cache = None
+    active_measurement_rows = None
+    active_measurements_are_vectorized = False
+    node_index_map = ()
+    targeted_observability_pseudo_count = 0
+    targeted_pseudo_measurement_redundancy_ratio = 0.0
+    targeted_pseudo_measurement_step = 10
+    voltage_max = 1.9
     _bdr_enable_scale_memory: bool = False
     _estimator_label: str = "DC SE"
     _node_id_lookup_attr_pair: Tuple[str, str] = ("_node_idx_lookup_ids", "_node_idx_lookup_pos")
@@ -990,7 +1033,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             meas_type_code[rows] = MEAS_TYPE_V
             cursor += count
 
-        zero_names = np.asarray(getattr(self, "_zero_branch_names", ()), dtype=object)
+        zero_names = np.asarray(self._zero_branch_names, dtype=object)
         count = int(zero_names.size)
         if count:
             rows = slice(cursor, cursor + count)
@@ -1004,7 +1047,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             meas_type_code[rows] = MEAS_TYPE_I_FROM
             cursor += count
 
-        break_names = np.asarray(getattr(self, "_break_names", ()), dtype=object)
+        break_names = np.asarray(self._break_names, dtype=object)
         count = int(break_names.size)
         if count:
             rows = slice(cursor, cursor + count)
@@ -1022,7 +1065,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         count = int(small_r_pos.size)
         if count:
             rows = slice(cursor, cursor + count)
-            branch_names_sub = np.asarray(getattr(self, "_branch_names", ()), dtype=object)[small_r_pos.astype(np.intp, copy=False)]
+            branch_names_sub = np.asarray(self._branch_names, dtype=object)[small_r_pos.astype(np.intp, copy=False)]
             kind[rows] = "branch_zero_current"
             device_type[rows] = "DCBranch"
             device_name[rows] = branch_names_sub
@@ -1050,8 +1093,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
             meas_type_code[rows] = np.tile(np.asarray([MEAS_TYPE_P_FROM, MEAS_TYPE_P_TO], dtype=np.int16), count)
             cursor += 2 * count
 
-        vgen_names = np.asarray(getattr(self, "_v_generator_names", ()), dtype=object)
-        vgen_device_pos = np.asarray(getattr(self, "_v_generator_local_pos", ()), dtype=np.int64)
+        vgen_names = np.asarray(self._v_generator_names, dtype=object)
+        vgen_device_pos = np.asarray(self._v_generator_local_pos, dtype=np.int64)
         count = int(vgen_names.size)
         if count:
             rows = slice(cursor, cursor + count)
@@ -1091,7 +1134,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     @property
     def zero_tie_components(self) -> Tuple[np.ndarray, ...]:
-        cache = getattr(self, "_zero_tie_components_cache", None)
+        cache = self._zero_tie_components_cache
         if cache is None:
             offsets = np.asarray(getattr(self, "zero_tie_component_offsets", ()), dtype=np.int64)
             indices = np.asarray(getattr(self, "zero_tie_component_indices", ()), dtype=np.int32)
@@ -1111,7 +1154,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     @property
     def voltage_state_nodes(self) -> Tuple[np.ndarray, ...]:
-        cache = getattr(self, "_voltage_state_nodes_cache", None)
+        cache = self._voltage_state_nodes_cache
         if cache is None:
             offsets = np.asarray(getattr(self, "voltage_state_node_offsets", ()), dtype=np.int64)
             indices = np.asarray(getattr(self, "voltage_state_node_indices", ()), dtype=np.int32)
@@ -1376,7 +1419,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             ),
             appended_view,
             source_row_start=source_row_start,
-            base_source_rows=getattr(self, "active_measurement_rows", None),
+            base_source_rows=self.active_measurement_rows,
             table_builder=_measurement_table_from_array_view,
             materialize_measurements=False,
         )
@@ -1671,12 +1714,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 _dc_sw_alive_names = _dc_sw_all[_dc_sw_mask]
         alive_by_code = {
             DEVICE_TYPE_DCNode: ("bus_name", getattr(self, "_raw_node_names_alive", ())),
-            DEVICE_TYPE_DCBranch: ("branch_name", getattr(self, "_branch_names", ())),
-            DEVICE_TYPE_DCBreak: ("break_name", getattr(self, "_break_names", ())),
+            DEVICE_TYPE_DCBranch: ("branch_name", self._branch_names),
+            DEVICE_TYPE_DCBreak: ("break_name", self._break_names),
             DEVICE_TYPE_DCSwitch: ("switch_name", _dc_sw_alive_names),
-            DEVICE_TYPE_DCZeroBranch: ("zero_branch_name", getattr(self, "_zero_branch_names", ())),
-            DEVICE_TYPE_DCGenerator: ("gen_name", getattr(self, "_generator_names", ())),
-            DEVICE_TYPE_DCLoad: ("load_name", getattr(self, "_load_names", ())),
+            DEVICE_TYPE_DCZeroBranch: ("zero_branch_name", self._zero_branch_names),
+            DEVICE_TYPE_DCGenerator: ("gen_name", self._generator_names),
+            DEVICE_TYPE_DCLoad: ("load_name", self._load_names),
             DEVICE_TYPE_DCDCConverter: ("dcdc_name", getattr(self, "_dcdc_names", ())),
         }
         dead_names: Dict[int, set] = {}
@@ -1740,21 +1783,21 @@ class DCStateEstimator(BaseElectricStateEstimator):
         requested = None if requested_codes is None else {int(code) for code in requested_codes}
         constraint_names = np.concatenate(
             (
-                np.asarray(getattr(self, "_zero_branch_names", ()), dtype=object),
-                np.asarray(getattr(self, "_break_names", ()), dtype=object),
+                np.asarray(self._zero_branch_names, dtype=object),
+                np.asarray(self._break_names, dtype=object),
             )
         )
         names = {
             DEVICE_TYPE_DCNode: np.asarray(getattr(self, "_raw_node_names_alive", ()), dtype=object),
-            DEVICE_TYPE_DCBranch: np.asarray(getattr(self, "_branch_names", ()), dtype=object),
-            DEVICE_TYPE_DCBreak: np.asarray(getattr(self, "_break_names", ()), dtype=object),
-            DEVICE_TYPE_DCZeroBranch: np.asarray(getattr(self, "_zero_branch_names", ()), dtype=object),
-            DEVICE_TYPE_DCGenerator: np.asarray(getattr(self, "_generator_names", ()), dtype=object),
-            DEVICE_TYPE_DCLoad: np.asarray(getattr(self, "_load_names", ()), dtype=object),
+            DEVICE_TYPE_DCBranch: np.asarray(self._branch_names, dtype=object),
+            DEVICE_TYPE_DCBreak: np.asarray(self._break_names, dtype=object),
+            DEVICE_TYPE_DCZeroBranch: np.asarray(self._zero_branch_names, dtype=object),
+            DEVICE_TYPE_DCGenerator: np.asarray(self._generator_names, dtype=object),
+            DEVICE_TYPE_DCLoad: np.asarray(self._load_names, dtype=object),
             DEVICE_TYPE_DCDCConverter: np.asarray(getattr(self, "_dcdc_names", ()), dtype=object),
             DEVICE_TYPE_DCZeroBranchConstraint: constraint_names,
             DEVICE_TYPE_DCBreakConstraint: constraint_names,
-            DEVICE_TYPE_DCPowerBalance: np.asarray(getattr(self, "_node_name_by_pos", ()), dtype=object),
+            DEVICE_TYPE_DCPowerBalance: np.asarray(self._node_name_by_pos, dtype=object),
         }
         if requested is None:
             return names
@@ -1762,7 +1805,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _vector_plans_for_measurement_plan_tables(self, plan_tables) -> Dict[str, Dict[str, np.ndarray]]:
         if self._measurement_plan_tables_are_active(plan_tables):
-            plan = getattr(self, "_active_measurement_plan", None)
+            plan = self._active_measurement_plan
             if plan is None:
                 plan = self._measurement_plan(plan_tables)
                 self._active_measurement_plan = plan
@@ -2214,7 +2257,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         # 同步暴露定压参考节点与 solver_pos -> island_pos 映射（供无压锚直流岛豁免与结构认证使用）
         self._voltage_ref_nodes = self._ref_voltage_pos.copy()
         dc_node_isl = np.full(int(self.n_nodes), -1, dtype=np.int64)
-        topo_arr = getattr(self, "_dc_topology_arrays", None)
+        topo_arr = self._dc_topology_arrays
         bus_sp = np.asarray(getattr(self, "_bus_solver_pos", ()), dtype=np.int64)
         if topo_arr is not None and bus_sp.size > 0:
             isl_alive = np.asarray(topo_arr.island_alive_mask, dtype=bool)
@@ -2244,7 +2287,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             return {}
 
         # 构建每个 DC 求解节点所属的活动拓扑岛编号数组
-        topology_arrays = getattr(self, "_dc_topology_arrays", None)
+        topology_arrays = self._dc_topology_arrays
         bus_solver_pos = np.asarray(getattr(self, "_bus_solver_pos", np.empty(0, dtype=np.int64)), dtype=np.int64)
         node_island_pos = np.full(n_nodes, -1, dtype=np.int64)
         island_alive = None
@@ -2271,7 +2314,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             node_degree=np.asarray(getattr(self, "_node_degree_by_pos", np.zeros(n_nodes, dtype=np.int64)), dtype=np.int64),
             node_ids=np.asarray(self._node_idx_by_pos, dtype=np.int64),
             voltage_min=float(self._effective_voltage_min()),
-            voltage_max=float(getattr(self, "voltage_max", 1.9)),
+            voltage_max=float(self.voltage_max),
         )
 
     @staticmethod
@@ -2458,7 +2501,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _build_measurement_plan_lookup_arrays(self) -> None:
         cache_key = self._measurement_plan_lookup_cache_signature()
-        if getattr(self, "_measurement_plan_lookup_cache_key", None) == cache_key:
+        if self._measurement_plan_lookup_cache_key == cache_key:
             return
         meas_kind_source = {
             DEVICE_TYPE_DCNode: _DC_NODE_MEAS_TYPE_CODES,
@@ -2486,21 +2529,21 @@ class DCStateEstimator(BaseElectricStateEstimator):
     def _measurement_name_arrays_by_type_code(self) -> Dict[int, np.ndarray]:
         constraint_names = np.concatenate(
             (
-                np.asarray(getattr(self, "_zero_branch_names", ()), dtype=object),
-                np.asarray(getattr(self, "_break_names", ()), dtype=object),
+                np.asarray(self._zero_branch_names, dtype=object),
+                np.asarray(self._break_names, dtype=object),
             )
         )
         return {
             DEVICE_TYPE_DCNode: np.asarray(getattr(self, "_raw_node_names_alive", ()), dtype=object),
-            DEVICE_TYPE_DCBranch: np.asarray(getattr(self, "_branch_names", ()), dtype=object),
-            DEVICE_TYPE_DCBreak: np.asarray(getattr(self, "_break_names", ()), dtype=object),
-            DEVICE_TYPE_DCZeroBranch: np.asarray(getattr(self, "_zero_branch_names", ()), dtype=object),
-            DEVICE_TYPE_DCGenerator: np.asarray(getattr(self, "_generator_names", ()), dtype=object),
-            DEVICE_TYPE_DCLoad: np.asarray(getattr(self, "_load_names", ()), dtype=object),
+            DEVICE_TYPE_DCBranch: np.asarray(self._branch_names, dtype=object),
+            DEVICE_TYPE_DCBreak: np.asarray(self._break_names, dtype=object),
+            DEVICE_TYPE_DCZeroBranch: np.asarray(self._zero_branch_names, dtype=object),
+            DEVICE_TYPE_DCGenerator: np.asarray(self._generator_names, dtype=object),
+            DEVICE_TYPE_DCLoad: np.asarray(self._load_names, dtype=object),
             DEVICE_TYPE_DCDCConverter: np.asarray(getattr(self, "_dcdc_names", ()), dtype=object),
             DEVICE_TYPE_DCZeroBranchConstraint: constraint_names,
             DEVICE_TYPE_DCBreakConstraint: constraint_names,
-            DEVICE_TYPE_DCPowerBalance: np.asarray(getattr(self, "_node_name_by_pos", ()), dtype=object),
+            DEVICE_TYPE_DCPowerBalance: np.asarray(self._node_name_by_pos, dtype=object),
         }
 
     def _attach_meas_ppc_device_pos(self) -> None:
@@ -2898,7 +2941,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _apply_measurement_seed_to_network(self) -> None:
         """Apply valid normalized measurements to network fields used by the LF seed."""
-        seed_rows = getattr(self, "_power_flow_seed_rows", None)
+        seed_rows = self._power_flow_seed_rows
         if seed_rows is None:
             seed_rows = {
                 "measurement_key": np.empty(0, dtype=np.int64),
@@ -3069,7 +3112,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             n_dc_nodes_b = int(
                 getattr(self, "n_nodes", 0)
                 or int(getattr(self, "_node_voltage_file_base_by_pos", np.empty(0)).size)
-                or len(getattr(self, "node_index_map", ()))
+                or len(self.node_index_map)
             )
             valid_b = (pos_b >= 0) & (pos_b < n_dc_nodes_b) & (meas_type_code[bal_rows_dc] == MEAS_TYPE_P_BALANCE)
             if np.any(valid_b):
@@ -3238,15 +3281,15 @@ class DCStateEstimator(BaseElectricStateEstimator):
     def _measurement_runtime_array_cache_key(self) -> Tuple[object, ...]:
         return (
             obj_id_key(self),
-            id(getattr(self, "_raw_node_solver_pos_alive", None)),
+            id(self._raw_node_solver_pos_alive),
             id(getattr(self, "_branch_i_pos", None)),
             id(getattr(self, "_branch_j_pos", None)),
-            id(getattr(self, "_zero_branch_i_pos", None)),
-            id(getattr(self, "_zero_branch_j_pos", None)),
-            id(getattr(self, "_break_i_pos", None)),
-            id(getattr(self, "_break_j_pos", None)),
-            id(getattr(self, "_generator_pos", None)),
-            id(getattr(self, "_load_pos", None)),
+            id(self._zero_branch_i_pos),
+            id(self._zero_branch_j_pos),
+            id(self._break_i_pos),
+            id(self._break_j_pos),
+            id(self._generator_pos),
+            id(self._load_pos),
             id(getattr(self, "_dcdc_i_pos", None)),
             id(getattr(self, "_dcdc_j_pos", None)),
             float(getattr(self, "p_base", 0.0)),
@@ -3509,7 +3552,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
 
     def _active_measurement_keys_ref(self) -> set:
         """Return active measurements as packed integer (device_type_code, device_pos, meas_type_code) keys."""
-        code_cache = getattr(self, "_active_measurement_code_pos_cache", None)
+        code_cache = self._active_measurement_code_pos_cache
         if code_cache is not None:
             self._active_measurement_keys = code_cache
             self._active_measurement_key_cache = code_cache
@@ -3947,7 +3990,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         edge_i = np.concatenate(ei_parts) if ei_parts else np.empty(0, dtype=np.int64)
         edge_j = np.concatenate(ej_parts) if ej_parts else np.empty(0, dtype=np.int64)
         v_lo = max(float(getattr(self, "voltage_min", self.voltage_floor)) + 0.05, 0.70)
-        v_hi = min(float(getattr(self, "voltage_max", 1.9)) - 0.05, 1.35)
+        v_hi = min(float(self.voltage_max) - 0.05, 1.35)
         return propagate_iqr_cleaned_voltage_prior(
             n_nodes,
             edge_i,
@@ -3963,7 +4006,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
     def _add_power_balance_constraint_measurements(self) -> None:
         """为纯联络零注入直流拓扑母线追加行均衡紧 KCL 电流守恒约束 (G_kcl @ V + A_sw @ I_sw = 0)。"""
         node_count = int(getattr(self, "n_nodes", 0))
-        jac_csr = getattr(self, "_dc_kcl_jac_csr", None)
+        jac_csr = self._dc_kcl_jac_csr
         if node_count <= 0 or jac_csr is None or jac_csr.shape[0] != node_count or jac_csr.nnz == 0:
             return
 
@@ -4141,10 +4184,10 @@ class DCStateEstimator(BaseElectricStateEstimator):
             int(getattr(self, "n_state", 0)),
             explicit_override=explicit_pmax,
         )
-        step = max(1, int(getattr(self, "targeted_pseudo_measurement_step", 10)))
+        step = max(1, int(self.targeted_pseudo_measurement_step))
         redundancy_target = targeted_redundancy_count(
             getattr(self, "n_state", 0),
-            getattr(self, "targeted_pseudo_measurement_redundancy_ratio", 0.0),
+            self.targeted_pseudo_measurement_redundancy_ratio,
         )
         observability = None
         while total_added < max_count:
@@ -4753,7 +4796,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if 0 <= node_pos < int(getattr(self, "n_nodes", 0)) and (
                 bool(getattr(self, "flat_start", False)) or abs(base_v - 1.0) <= 1.0e-6
             ):
-                prior = getattr(self, "_dc_voltage_prior_cache", None)
+                prior = self._dc_voltage_prior_cache
                 if prior is None or int(prior.size) != int(getattr(self, "n_nodes", 0)):
                     prior = self._build_dc_voltage_prior_by_pos(default_values=self._node_voltage_by_pos)
                     self._dc_voltage_prior_cache = prior
@@ -5367,7 +5410,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         n_meas = self._measurement_count(measurement_plan_tables)
         active_vectorized = (
             self._measurement_plan_tables_are_active(measurement_plan_tables)
-            and bool(getattr(self, "active_measurements_are_vectorized", False))
+            and bool(self.active_measurements_are_vectorized)
         )
         if out is None:
             values = np.empty(n_meas, dtype=np.float64) if active_vectorized else np.zeros(n_meas, dtype=np.float64)
@@ -5637,20 +5680,20 @@ class DCStateEstimator(BaseElectricStateEstimator):
         voltage, switch_current, dcdc_power, v_generator_power = self._unpack_state(x)
         n_meas = self._measurement_count(measurement_plan_tables)
         active_plan_run = self._measurement_plan_tables_are_active(measurement_plan_tables)
-        active_vectorized = active_plan_run and bool(getattr(self, "active_measurements_are_vectorized", False))
+        active_vectorized = active_plan_run and bool(self.active_measurements_are_vectorized)
         if sparse and active_plan_run:
             H = self._jacobian_builder
             H.shape = (n_meas, self.n_state)
             H.size = H.shape[0] * H.shape[1]
             H.reset()
-            obs_cache = getattr(self, "_observability_matrix_cache", None)
+            obs_cache = self._observability_matrix_cache
             if obs_cache is not None:
                 obs_cache["H"] = None
         elif sparse:
             # Cache a fixed-pattern builder per `id(measurements)` so repeated
             # calls (e.g. from a hybrid parent) reuse the CSR pattern instead
             # of rebuilding it each call.
-            cache = getattr(self, "_external_jacobian_builder_cache", None)
+            cache = self._external_jacobian_builder_cache
             if cache is None:
                 cache = {}
                 self._external_jacobian_builder_cache = cache
@@ -5661,7 +5704,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 H.shape = (n_meas, self.n_state)
                 H.size = H.shape[0] * H.shape[1]
                 H.reset()
-                obs_cache = getattr(self, "_observability_matrix_cache", None)
+                obs_cache = self._observability_matrix_cache
                 if obs_cache is not None and obs_cache.get("H") is getattr(H, "_cached_csr_matrix", None):
                     obs_cache["H"] = None
             else:
@@ -5985,7 +6028,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             and normal_factor_diag is None
             and self._initial_observability_cache is not None
         ):
-            cache = getattr(self, "_observability_matrix_cache", None)
+            cache = self._observability_matrix_cache
             if cache is not None and cache.get("result") is self._initial_observability_cache:
                 self._restore_active_lower_normal_plan_from_observability_cache(self._initial_observability_cache)
                 return self._initial_observability_cache
@@ -6005,7 +6048,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         else:
             src_tbl_for_obs = getattr(measurements, "table", None)
         pseudo_cnt_hint = (
-            int(getattr(self, "targeted_observability_pseudo_count", 0))
+            int(self.targeted_observability_pseudo_count)
             if measurements is None
             else None
         )
@@ -6282,7 +6325,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         normal_assembly_plan = (
             None
             if (active_measurement_run or use_aat_normal_solver)
-            else getattr(self, "_active_normal_assembly_plan", None)
+            else self._active_normal_assembly_plan
         )
         if (
             not active_measurement_run
@@ -8056,8 +8099,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
         if (
             est_res_out.converged
             and not bool(_allow_bdr_coarse_stop)
-            and not bool(getattr(self, "_in_dc_ghost_escape", False))
-            and not bool(getattr(self, "_suppress_dc_ghost_escape", False))
+            and not bool(self._in_dc_ghost_escape)
+            and not bool(self._suppress_dc_ghost_escape)
         ):
             est_res_out = self._try_dc_ghost_branch_escape(
                 est_res_out,
@@ -8087,7 +8130,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         if v_cur.size != int(self.n_nodes) or not np.all(np.isfinite(v_cur)):
             return None
         v_lo_box = float(self._effective_voltage_min())
-        v_hi_box = float(getattr(self, "voltage_max", 1.9))
+        v_hi_box = float(self.voltage_max)
         low_v_thr = max(v_lo_box + 0.12, 0.35)
         high_v_thr = min(v_hi_box - 0.12, 1.65)
         low_mask = v_cur <= low_v_thr
@@ -8499,7 +8542,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         dv_bg_scale = float(robust_half_normal_scale(norm_dv))
         sigma_v_dc = float(robust_half_normal_scale(np.abs(np.asarray(residual, dtype=np.float64)[dc_v_use])))
         n_dv_use = int(norm_dv.size)
-        bdr_mem = getattr(self, "_bdr_bucket_scale_memory", None)
+        bdr_mem = self._bdr_bucket_scale_memory
         dv_bg_scale = apply_falsifiable_scale_memory(
             bdr_mem,
             -51301,
@@ -8630,7 +8673,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     base_is_pseudo=base_is_pseudo,
                     group_ids=base_elec_groups,
                     z_values=None,
-                    bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                    bucket_scale_memory=self._bdr_bucket_scale_memory,
                 )
             )
             if r_thr is None:
@@ -8687,7 +8730,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         weight_boosted = False
         removed: List[BadDataItem] = []
         protected_keys: set = set()
-        fast_final_verify = bool(getattr(self, "_bad_data_fast_final_verify", False))
+        fast_final_verify = bool(self._bad_data_fast_final_verify)
         x0 = self.initial_state()
         initial_obs = (
             self.observability_result
@@ -8744,7 +8787,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             else:
                 restore_electric_bdr_runtime(self, _snap_fi_dc)
         huber_warmup_items: Optional[List[BadDataItem]] = None
-        init_rt_dc = getattr(self, "_last_estimate_aat_runtime", None)
+        init_rt_dc = self._last_estimate_aat_runtime
         hub_solver_dc = (
             init_rt_dc[0]
             if (isinstance(init_rt_dc, tuple) and len(init_rt_dc) == 2 and init_rt_dc[0] is not None)
@@ -8817,7 +8860,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             init_iter_cap=init_dc_iter_cap,
             estimator=self,
         )
-        shared_runtime = getattr(self, "_last_estimate_aat_runtime", None)
+        shared_runtime = self._last_estimate_aat_runtime
         shared_aat_solver = shared_runtime[0] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
         shared_aat_plan = shared_runtime[1] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
         rm_profile = SEScaleProfile.for_problem(
@@ -9680,12 +9723,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         normalized = full_norm_dc
                     else:
                         normalized = None
-                    lev_pair = getattr(self, "_last_leverage_cache", None)
+                    lev_pair = self._last_leverage_cache
                     if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(final_res) and lev_pair[1] is not None:
                         full_lev = np.zeros(n_base, dtype=np.float64)
                         full_lev[keep_rows_cur] = lev_pair[1]
                         cur_leverage = full_lev
-                    thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
+                    thr_pair = self._last_adaptive_bad_threshold
                     if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(final_res):
                         if thr_pair[2] is not None:
                             if cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
@@ -9865,7 +9908,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 last_dc_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
                     _new_rt = out_scr["cur_row_thr"]
-                    _thr_pair_d = getattr(self, "_last_adaptive_bad_threshold", None)
+                    _thr_pair_d = self._last_adaptive_bad_threshold
                     _eff_thr_d = (
                         float(_thr_pair_d[1])
                         if (isinstance(_thr_pair_d, tuple) and len(_thr_pair_d) >= 2 and np.isfinite(float(_thr_pair_d[1])))
@@ -10763,7 +10806,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 cur_factor = _extract_dc_factor(result)
             need_slice_finalize = True
             full_normalized_valid = False
-        if result.converged and not bool(getattr(self, "_in_dc_ghost_escape", False)):
+        if result.converged and not bool(self._in_dc_ghost_escape):
             _gh_dc_res = self._try_dc_ghost_branch_escape(
                 result,
                 measurement_plan_tables=base_plan_tables,
@@ -10777,7 +10820,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 cur_factor = None if bool(getattr(result, "_factor_deferred", False)) else _extract_dc_factor(result)
                 need_slice_finalize = True
                 full_normalized_valid = False
-        if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
+        if not full_normalized_valid and result.converged and not bool(self._skip_post_bdr_factor_refresh):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         cached_bad_items_dc = (

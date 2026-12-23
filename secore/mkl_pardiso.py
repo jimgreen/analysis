@@ -92,6 +92,24 @@ _MKL_INFO: dict = {
 }
 _DLL_DIR_HANDLES: Dict[str, object] = {}
 
+_ENV_REF = os.environ
+_ENV_DATA = getattr(_ENV_REF, "_data", None)
+_ENV_TWO_LEVEL_KEY = (
+    _ENV_REF.encodekey("SE_PARDISO_TWO_LEVEL")
+    if (_ENV_DATA is not None and hasattr(_ENV_REF, "encodekey"))
+    else None
+)
+_ENV_LINEAR_SOLVER_KEY = (
+    _ENV_REF.encodekey("SE_LINEAR_SOLVER")
+    if (_ENV_DATA is not None and hasattr(_ENV_REF, "encodekey"))
+    else None
+)
+_ENV_SUPERSET_KEY = (
+    _ENV_REF.encodekey("SE_PARDISO_SUPERSET_REUSE")
+    if (_ENV_DATA is not None and hasattr(_ENV_REF, "encodekey"))
+    else None
+)
+
 
 def get_pardiso_two_level_mode() -> str:
     """读取环境变量 ``SE_PARDISO_TWO_LEVEL``，返回 ``auto`` / ``on`` / ``off``。
@@ -100,10 +118,15 @@ def get_pardiso_two_level_mode() -> str:
     - ``on``：对所有 ``n >= 2000`` 的对称正定矩阵启用；
     - ``off``：强制关闭两级分解，回退传统 ``iparm[23]=0``。
     """
-    raw = str(os.environ.get("SE_PARDISO_TWO_LEVEL", "auto") or "auto").strip().lower()
-    if raw in ("on", "1", "true", "yes"):
+    if _ENV_TWO_LEVEL_KEY is not None and os.environ is _ENV_REF and _ENV_TWO_LEVEL_KEY not in _ENV_DATA:
+        return "auto"
+    raw = os.environ.get("SE_PARDISO_TWO_LEVEL")
+    if not raw:
+        return "auto"
+    val = str(raw).strip().lower()
+    if val in ("on", "1", "true", "yes"):
         return "on"
-    if raw in ("off", "0", "false", "no"):
+    if val in ("off", "0", "false", "no"):
         return "off"
     return "auto"
 
@@ -122,9 +145,14 @@ def _resolve_pardiso_two_level(n: int, requested: bool) -> bool:
 
 def get_linear_solver_preference() -> str:
     """读取环境变量 ``SE_LINEAR_SOLVER``，返回 ``auto`` / ``pardiso`` / ``cholmod`` / ``scipy``。"""
-    raw = str(os.environ.get("SE_LINEAR_SOLVER", "auto") or "auto").strip().lower()
-    if raw in ("auto", "pardiso", "mkl", "cholmod", "scipy"):
-        return "pardiso" if raw == "mkl" else raw
+    if _ENV_LINEAR_SOLVER_KEY is not None and os.environ is _ENV_REF and _ENV_LINEAR_SOLVER_KEY not in _ENV_DATA:
+        return "auto"
+    raw = os.environ.get("SE_LINEAR_SOLVER")
+    if not raw:
+        return "auto"
+    val = str(raw).strip().lower()
+    if val in ("auto", "pardiso", "mkl", "cholmod", "scipy"):
+        return "pardiso" if val == "mkl" else val
     return "auto"
 
 
@@ -781,7 +809,12 @@ def _assemble_aat_upper_from_map(a_data: np.ndarray, pmap: dict, diag_pos: Optio
 
 def pardiso_superset_reuse_enabled() -> bool:
     """MKL PARDISO 盒约束/流体稀疏微变单调超集复用与原生子集装配开关（环境变量 ``SE_PARDISO_SUPERSET_REUSE``，默认开启）。"""
-    return str(os.environ.get("SE_PARDISO_SUPERSET_REUSE", "1")).strip().lower() not in ("0", "false", "off", "no")
+    if _ENV_SUPERSET_KEY is not None and os.environ is _ENV_REF and _ENV_SUPERSET_KEY not in _ENV_DATA:
+        return True
+    raw = os.environ.get("SE_PARDISO_SUPERSET_REUSE")
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "off", "no")
 
 
 def build_upper_csr_from_aat(
@@ -1166,6 +1199,8 @@ def clear_pardiso_perm_cache() -> None:
 
 class MKLPardisoFactor:
     """封装 Intel oneMKL PARDISO 实对称正定（``mtype=2``）持久因子，兼容 CHOLMOD 因子调用协议。"""
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _lock = None
 
     is_mkl_pardiso_factor: bool = True
 
@@ -1437,7 +1472,7 @@ class MKLPardisoFactor:
             return int(err.value)
 
     def _get_lock(self) -> threading.RLock:
-        lock = getattr(self, "_lock", None)
+        lock = self._lock
         if lock is None:
             lock = threading.RLock()
             self._lock = lock

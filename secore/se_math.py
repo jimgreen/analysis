@@ -905,6 +905,9 @@ class SparseJacobianBuilder:
     row/column writes. This adapter lets those writes create sparse triplets
     directly instead of first allocating a mostly-zero dense measurement matrix.
     """
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _cached_pattern_shape = None
+    _last_direct_claim_cursors = None
 
     def __init__(self, shape: Tuple[int, int]):
         self.shape = tuple(int(item) for item in shape)
@@ -1054,7 +1057,7 @@ class SparseJacobianBuilder:
         self._recorded_add_many_specs = []
         self._add_many_call_cursor = 0
         # 维度变更校验：若调用方直接修改了 self.shape 导致与已缓存 CSR indptr 维度失配，强制清空旧模式缓存
-        cached_shape = getattr(self, "_cached_pattern_shape", None)
+        cached_shape = self._cached_pattern_shape
         if self._cached_pattern_indptr is not None and (
             int(self._cached_pattern_indptr.size) != int(self.shape[0]) + 1
             or (cached_shape is not None and tuple(cached_shape) != tuple(self.shape))
@@ -1780,7 +1783,7 @@ class SparseJacobianBuilder:
 
     def rollback_last_direct_scatter(self) -> None:
         """原生直写核失败回退时复原最近一次 try_claim_direct_scatter 推进的游标，防止后续 add_many 错位。"""
-        saved = getattr(self, "_last_direct_claim_cursors", None)
+        saved = self._last_direct_claim_cursors
         if saved is not None:
             self._add_many_call_cursor, self._data_only_chunk_cursor = saved
             self._last_direct_claim_cursors = None
@@ -3348,10 +3351,23 @@ class CholmodAAtNormalEquationPlan:
         return self.rhs.copy() if copy_rhs else self.rhs
 
 
+_SM_ENV_REF = os.environ
+_SM_ENV_DATA = getattr(_SM_ENV_REF, "_data", None)
+_SM_ENV_SCALED_DAMP_KEY = (
+    _SM_ENV_REF.encodekey("SE_PARDISO_SCALED_DAMP")
+    if (_SM_ENV_DATA is not None and hasattr(_SM_ENV_REF, "encodekey"))
+    else None
+)
+
+
 def pardiso_scaled_damp_enabled() -> bool:
     """返回是否允许列均衡/约束感知阻尼步复用 MKL PARDISO 句柄并启用阻尼度量缓存（SE_PARDISO_SCALED_DAMP，默认开启）。"""
-    raw = os.environ.get("SE_PARDISO_SCALED_DAMP", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    if _SM_ENV_SCALED_DAMP_KEY is not None and os.environ is _SM_ENV_REF and _SM_ENV_SCALED_DAMP_KEY not in _SM_ENV_DATA:
+        return True
+    raw = os.environ.get("SE_PARDISO_SCALED_DAMP")
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "off", "no")
 
 
 def bdr_unconv_guard_enabled() -> bool:
@@ -3517,6 +3533,13 @@ class VersionedCholmodFactor:
 
 class CholmodAAtNormalEquationSolver:
     """正规方程稀疏正定求解器：中大规模优先使用多线程 MKL PARDISO，小规模或无 MKL 自动回退 CHOLMOD ``A A.T`` / SciPy。"""
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _dense_col_cache_ref = None
+    _fallback_solver = None
+    _last_col_scale = None
+    _last_damping_metric = None
+    _last_scaled_fallback_factor = None
+    _pardiso_factor = None
 
     # 无阻尼 SPD 分解失败预判：同一求解器上一次无阻尼分解失败后，至多连续预判该次数，之后强制真实重试一次。
     # 预判仅以稀疏模式为键、不感知数值变化，可能误判（真实无阻尼分解本可成功）；故采用自修正：
@@ -3745,7 +3768,7 @@ class CholmodAAtNormalEquationSolver:
                     if self.assume_fixed_pattern
                     else (id(indptr), int(A_csc.shape[0]), int(A_csc.shape[1]), int(A_csc.nnz))
                 )
-                cache_ref_ok = self.assume_fixed_pattern or (getattr(self, "_dense_col_cache_ref", None) is indptr)
+                cache_ref_ok = self.assume_fixed_pattern or (self._dense_col_cache_ref is indptr)
                 if sig == self._dense_col_cache_sig and cache_ref_ok:
                     if self._dense_col_prefer_cholmod:
                         return False
@@ -4281,7 +4304,7 @@ class CholmodAAtNormalEquationSolver:
             if use_constraint_aware or diag_ratio > 5e7 or (diag_ratio > 5e5 and float(damping) >= 0.5):
                 # 优先快路径：若已持有同模式且支持原位阻尼更新的 MKL PARDISO 因子，直接解等价系统
                 # (G + beta * diag(diag_metric)) dx = g，零拷贝且 100% 保留多线程 PARDISO 与符号分析
-                p_fac_cur = getattr(self, "_pardiso_factor", None)
+                p_fac_cur = self._pardiso_factor
                 try:
                     can_pardiso_inplace = (
                         p_fac_cur is not None
@@ -4522,7 +4545,7 @@ class CholmodAAtNormalEquationSolver:
         self._last_damping_metric = None
         self._last_factor_scaled = False
         self._last_factor_damped = False
-        fb = getattr(self, "_fallback_solver", None)
+        fb = self._fallback_solver
         if fb is not None:
             if hasattr(fb, "_last_superlu_factor"):
                 fb._last_superlu_factor = None
@@ -4661,7 +4684,7 @@ class CholmodAAtNormalEquationSolver:
 
     def damping_metric_diagonal(self) -> Optional[np.ndarray]:
         """返回最近一次列均衡阻尼所使用的约束感知度量对角元 diag_metric，未启用时回退真实 diag(A·A^T)。"""
-        metric = getattr(self, "_last_damping_metric", None)
+        metric = self._last_damping_metric
         if self._last_factor_scaled and metric is not None:
             return metric
         return self.unregularized_diagonal()
@@ -4705,7 +4728,7 @@ class CholmodAAtNormalEquationSolver:
         if (not self._last_factor_scaled) and (not self._last_factor_damped):
             return self.solve_with_cached_factor(rhs)
         rhs_arr = np.asarray(rhs, dtype=np.float64).ravel()
-        cs = getattr(self, "_last_col_scale", None)
+        cs = self._last_col_scale
         if cs is not None:
             cs = np.asarray(cs, dtype=np.float64).ravel()
             if cs.size != rhs_arr.size:
@@ -4732,7 +4755,7 @@ class CholmodAAtNormalEquationSolver:
         elif self._active_backend == "fallback":
             fb_fac = self._fallback_solver.last_linear_factor
             if fb_fac is None:
-                fb_fac = getattr(self, "_last_scaled_fallback_factor", None)
+                fb_fac = self._last_scaled_fallback_factor
             if fb_fac is not None:
                 try:
                     raw = np.asarray(fb_fac(rhs_in), dtype=np.float64).ravel()
@@ -15556,15 +15579,16 @@ def build_ac_branch_current_curvature_columns(
     amp = np.sqrt(curv[sig_local])
     scale_u = amp * u_conj
 
-    inv_v = 1.0 / np.maximum(voltage, max(float(min_v), 1e-12))
+    v_floor_curv = max(float(min_v), 1e-12)
     own_sel = own[sel]
     other_sel = other[sel]
     v_own_sel = voltage_complex[own_sel]
     v_other_sel = voltage_complex[other_sel]
     ys_sel = y_self[sel]
     ym_sel = y_mutual[sel]
-    exp_own_sel = v_own_sel * inv_v[own_sel]
-    exp_other_sel = v_other_sel * inv_v[other_sel]
+    # 仅对激活曲率支路的端节点计算 1/max(V, v_floor)，免去每步对全网数万节点做无效倒数（0-ULP 逐位等价）
+    exp_own_sel = v_own_sel * (1.0 / np.maximum(voltage[own_sel], v_floor_curv))
+    exp_other_sel = v_other_sel * (1.0 / np.maximum(voltage[other_sel], v_floor_curv))
 
     gt_th_own = (scale_u * ys_sel * v_own_sel).real
     gt_th_other = (scale_u * ym_sel * v_other_sel).real
@@ -15582,7 +15606,7 @@ def build_ac_branch_current_curvature_columns(
         third_sel = third[sel]
         yt_sel = y_third[sel]
         v_third_sel = voltage_complex[third_sel]
-        exp_third_sel = v_third_sel * inv_v[third_sel]
+        exp_third_sel = v_third_sel * (1.0 / np.maximum(voltage[third_sel], v_floor_curv))
         gt_th_third = (scale_u * yt_sel * v_third_sel).real
         gt_v_third = (scale_u * yt_sel * exp_third_sel).imag
         c_th_third = third_angle_cols[sel]

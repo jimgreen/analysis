@@ -671,6 +671,80 @@ def _build_ac_se_ppc_namespace(ppc: Dict, source: Optional[Path] = None):
 
 
 class ACStateEstimator(BaseElectricStateEstimator):
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    Y = None
+    _ac_acac_plan_r1 = ()
+    _ac_acac_plan_r2 = ()
+    _ac_acac_power_i_pos = ()
+    _ac_acac_power_j_pos = ()
+    _ac_acac_power_names = ()
+    _ac_acac_power_rows = ()
+    _ac_branch_plan_rows = ()
+    _ac_first_node_row_by_solver_pos = ()
+    _ac_generator_power_names = ()
+    _ac_generator_power_node_pos = ()
+    _ac_generator_power_rows = ()
+    _ac_load_power_names = ()
+    _ac_load_power_node_pos = ()
+    _ac_load_power_rows = ()
+    _ac_measurement_custom_kind_code_cache = None
+    _ac_node_scale_by_pos_cache = None
+    _ac_safe_small_z_cache = None
+    _ac_shunt_device_names = ()
+    _ac_shunt_device_rows = ()
+    _ac_three_winding_transformer_plan_rows = ()
+    _ac_transformer_plan_rows = ()
+    _ac_voltage_control_shunt_names = ()
+    _ac_voltage_prior_cache = None
+    _ac_zero_current_i = ()
+    _ac_zero_current_kind_code = ()
+    _ac_zero_current_names = ()
+    _active_acac_measurement_plan = None
+    _active_balance_measurement_plan = None
+    _active_branch_transformer_vector_plan = None
+    _active_generator_measurement_plan = None
+    _active_measurement_code_pos_cache = None
+    _active_measurement_object_row_cache = None
+    _active_measurement_plan_tables_cache = None
+    _active_simple_jacobian_plan = None
+    _active_zero_current_vector_plan = None
+    _allow_nonflat_fast_observability_certificate = False
+    _array_only_runtime = False
+    _aux_vector_plans_cache = None
+    _bad_data_fast_final_verify = False
+    _bdr_bucket_scale_memory = None
+    _external_jacobian_builder_cache = None
+    _external_measurement_table_cache = None
+    _in_ac_ghost_escape = False
+    _in_ac_pseudo_homotopy = False
+    _in_dc_hot_escape = False
+    _in_endgame_polish = False
+    _in_lv_bifurcation_escape = False
+    _jacobian_builder = None
+    _last_adaptive_bad_threshold = None
+    _last_estimate_aat_runtime = None
+    _last_leverage_cache = None
+    _observability_matrix_cache = None
+    _power_flow_seed_rows = None
+    _skip_post_bdr_factor_refresh = False
+    _unpack_state_fast_plan = None
+    _y_data_conj = None
+    _y_row_nodes = None
+    active_measurement_rows = None
+    active_measurements_are_vectorized = False
+    angle_state_pos = ()
+    n_acac_power = 0
+    n_generator_power = 0
+    n_load_power = 0
+    n_shunt_q = 0
+    n_switch_current = 0
+    n_voltage = 0
+    ref_idx = ()
+    targeted_observability_pseudo_count = 0
+    targeted_pseudo_measurement_redundancy_ratio = 0.0
+    targeted_pseudo_measurement_step = 10
+    voltage_max = 1.9
+    zero_current_i = ()
     _estimator_label: str = "AC SE"
     _node_id_lookup_attr_pair: Tuple[str, str] = ("_ac_node_id_lookup_ids", "_ac_node_id_lookup_pos")
     _rank_restoring_node_device_type: int = DEVICE_TYPE_ACNode
@@ -1062,34 +1136,34 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         zero_plan_by_current_pos = inverse_plan_pos(
             getattr(self, "_ac_zero_branch_plan_current_pos", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_switch_current", 0)),
+            int(self.n_switch_current),
         )
         break_plan_by_current_pos = inverse_plan_pos(
             getattr(self, "_ac_break_plan_current_pos", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_switch_current", 0)),
+            int(self.n_switch_current),
         )
         branch_plan_by_current_pos = inverse_plan_pos(
             getattr(self, "_ac_branch_plan_current_pos", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_switch_current", 0)),
+            int(self.n_switch_current),
         )
         transformer_plan_by_current_pos = inverse_plan_pos(
             getattr(self, "_ac_transformer_plan_current_pos", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_switch_current", 0)),
+            int(self.n_switch_current),
         )
         gen_plan_by_state_idx = inverse_plan_pos(
             getattr(self, "_ac_generator_plan_index", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_generator_power", 0)),
+            int(self.n_generator_power),
         )
         load_plan_by_state_idx = inverse_plan_pos(
             getattr(self, "_ac_load_plan_index", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_load_power", 0)),
+            int(self.n_load_power),
         )
         acac_plan_by_state_idx = inverse_plan_pos(
             getattr(self, "_ac_acac_plan_index", np.asarray([], dtype=np.int64)),
-            int(getattr(self, "n_acac_power", 0)),
+            int(self.n_acac_power),
         )
 
-        angle_state_pos = np.asarray(getattr(self, "angle_state_pos", ()), dtype=np.int64)
+        angle_state_pos = np.asarray(self.angle_state_pos, dtype=np.int64)
         count = int(angle_state_pos.size)
         if count:
             rows = slice(cursor, cursor + count)
@@ -1119,8 +1193,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
             meas_type_code[rows] = MEAS_TYPE_V
             cursor += count
 
-        zero_current_names = np.asarray(getattr(self, "_ac_zero_current_names", ()), dtype=object)
-        zero_current_kind = np.asarray(getattr(self, "_ac_zero_current_kind_code", ()), dtype=np.int8)
+        zero_current_names = np.asarray(self._ac_zero_current_names, dtype=object)
+        zero_current_kind = np.asarray(self._ac_zero_current_kind_code, dtype=np.int8)
         current_count = int(zero_current_names.size)
         if current_count:
             current_pos = np.arange(current_count, dtype=np.int64)
@@ -1177,7 +1251,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 meas_type_code[rows] = MEAS_TYPE_I_FROM
                 cursor += current_count
 
-        gen_names = np.asarray(getattr(self, "_ac_generator_power_names", ()), dtype=object)
+        gen_names = np.asarray(self._ac_generator_power_names, dtype=object)
         gen_count = int(gen_names.size)
         if gen_count:
             gen_state_pos = np.arange(gen_count, dtype=np.int64)
@@ -1197,7 +1271,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 meas_type_code[rows] = meas_code
                 cursor += gen_count
 
-        load_names = np.asarray(getattr(self, "_ac_load_power_names", ()), dtype=object)
+        load_names = np.asarray(self._ac_load_power_names, dtype=object)
         load_count = int(load_names.size)
         if load_count:
             load_state_pos = np.arange(load_count, dtype=np.int64)
@@ -1217,7 +1291,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 meas_type_code[rows] = meas_code
                 cursor += load_count
 
-        shunt_q_names = np.asarray(getattr(self, "_ac_voltage_control_shunt_names", ()), dtype=object)
+        shunt_q_names = np.asarray(self._ac_voltage_control_shunt_names, dtype=object)
         shunt_count = int(shunt_q_names.size)
         if shunt_count:
             rows = slice(cursor, cursor + shunt_count)
@@ -1229,7 +1303,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             device_pos[rows] = np.arange(shunt_count, dtype=np.int64)
             cursor += shunt_count
 
-        acac_names = np.asarray(getattr(self, "_ac_acac_power_names", ()), dtype=object)
+        acac_names = np.asarray(self._ac_acac_power_names, dtype=object)
         acac_count = int(acac_names.size)
         if acac_count:
             acac_state_pos = np.arange(acac_count, dtype=np.int64)
@@ -1398,7 +1472,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             )
             v_mask = control_type == SHUNT_V
             voltage_control_rows = shunt_rows[v_mask]
-            voltage_control_names = np.asarray(getattr(self, "_ac_shunt_device_names", ()), dtype=object)[v_mask]
+            voltage_control_names = np.asarray(self._ac_shunt_device_names, dtype=object)[v_mask]
             shunt_node_pos = self._required_array_attr("_ac_shunt_device_node_pos", dtype=np.int32, context="finalize_prepare")
             q_mask = control_type == SHUNT_Q
             self.fixed_shunt_q_injection_array = np.bincount(
@@ -1482,7 +1556,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._record_profile_time("init.measurement_plan_lookup", time.perf_counter() - stage_start)
 
         stage_start = time.perf_counter()
-        if bool(getattr(self, "_array_only_runtime", False)):
+        if bool(self._array_only_runtime):
             self._state_meta_arrays = None
         else:
             self._state_meta_arrays = self._build_state_meta_arrays()
@@ -1804,37 +1878,37 @@ class ACStateEstimator(BaseElectricStateEstimator):
         plan_tables: Dict[str, MeasurementPlanTable],
     ) -> Dict[str, Dict[str, np.ndarray]]:
         if self._measurement_plan_tables_are_active(plan_tables):
-            if getattr(self, "_active_branch_transformer_vector_plan", None) is None:
+            if self._active_branch_transformer_vector_plan is None:
                 self._active_branch_transformer_vector_plan = self._freeze_plan_readonly_arrays(
                     self._build_branch_transformer_vector_plan_from_table(
                         plan_tables["branch_transformer"]
                     )
                 )
-            if getattr(self, "_active_zero_current_vector_plan", None) is None:
+            if self._active_zero_current_vector_plan is None:
                 self._active_zero_current_vector_plan = self._freeze_plan_readonly_arrays(
                     self._build_zero_current_vector_plan_from_table(
                         plan_tables["zero_current"]
                     )
                 )
-            if getattr(self, "_active_simple_jacobian_plan", None) is None:
+            if self._active_simple_jacobian_plan is None:
                 self._active_simple_jacobian_plan = self._freeze_plan_readonly_arrays(
                     self._build_simple_jacobian_plan_from_table(
                         plan_tables["simple"]
                     )
                 )
-            if getattr(self, "_active_balance_measurement_plan", None) is None:
+            if self._active_balance_measurement_plan is None:
                 self._active_balance_measurement_plan = self._freeze_plan_readonly_arrays(
                     self._build_balance_measurement_plan_from_table(
                         plan_tables["balance"]
                     )
                 )
-            if getattr(self, "_active_generator_measurement_plan", None) is None:
+            if self._active_generator_measurement_plan is None:
                 self._active_generator_measurement_plan = self._freeze_plan_readonly_arrays(
                     self._build_generator_measurement_plan_from_table(
                         plan_tables["generator"]
                     )
                 )
-            if getattr(self, "_active_acac_measurement_plan", None) is None:
+            if self._active_acac_measurement_plan is None:
                 self._active_acac_measurement_plan = self._freeze_plan_readonly_arrays(
                     self._build_acac_measurement_plan_from_table(
                         plan_tables["acac"]
@@ -1848,7 +1922,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "generator": self._active_generator_measurement_plan,
                 "acac": self._active_acac_measurement_plan,
             }
-        aux_cache = getattr(self, "_aux_vector_plans_cache", None)
+        aux_cache = self._aux_vector_plans_cache
         if aux_cache is None:
             aux_cache = {}
             self._aux_vector_plans_cache = aux_cache
@@ -2073,7 +2147,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             ),
             appended_view,
             source_row_start=source_row_start,
-            base_source_rows=getattr(self, "active_measurement_rows", None),
+            base_source_rows=self.active_measurement_rows,
             table_builder=_measurement_table_from_measurements,
             materialize_measurements=False,
         )
@@ -2089,12 +2163,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self._active_rows_by_device_type_code = active_view.rows_by_device_type_code
         self._active_measurement_plan_tables_cache = None
         row_offset = len(active_table.idx)
-        previous_branch_plan = getattr(self, "_active_branch_transformer_vector_plan", None)
-        previous_simple_plan = getattr(self, "_active_simple_jacobian_plan", None)
-        previous_zero_plan = getattr(self, "_active_zero_current_vector_plan", None)
-        previous_generator_plan = getattr(self, "_active_generator_measurement_plan", None)
-        previous_acac_plan = getattr(self, "_active_acac_measurement_plan", None)
-        previous_balance_plan = getattr(self, "_active_balance_measurement_plan", None)
+        previous_branch_plan = self._active_branch_transformer_vector_plan
+        previous_simple_plan = self._active_simple_jacobian_plan
+        previous_zero_plan = self._active_zero_current_vector_plan
+        previous_generator_plan = self._active_generator_measurement_plan
+        previous_acac_plan = self._active_acac_measurement_plan
+        previous_balance_plan = self._active_balance_measurement_plan
         self._branch_transformer_vector_plan_cache = {}
         self._simple_jacobian_plan_cache = {}
         self._zero_current_vector_plan_cache = {}
@@ -2281,7 +2355,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 and active_table is not None
                 and len(active_table.idx) == len(active)
             ):
-                cache = getattr(self, "_active_measurement_object_row_cache", None)
+                cache = self._active_measurement_object_row_cache
                 cache_key = (id(active), len(active))
                 if cache is None or cache[0] != cache_key:
                     cache = (cache_key, {id(meas): row for row, meas in enumerate(active)})
@@ -2663,7 +2737,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _apply_measurement_seed_to_network(self) -> None:
         """Apply valid normalized measurements to network fields used by the LF seed."""
-        seed_rows = getattr(self, "_power_flow_seed_rows", None)
+        seed_rows = self._power_flow_seed_rows
         if seed_rows is not None:
             setattr(self.network, "_se_power_flow_seed_rows", seed_rows)
             self._ac_ppc_dict()
@@ -2822,7 +2896,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             float(self.u_scale),
             float(self.i_scale),
         )
-        cached = getattr(self, "_ac_node_scale_by_pos_cache", None)
+        cached = self._ac_node_scale_by_pos_cache
         if cached is not None and cached[0] == cache_key:
             return cached[1]
         n_nodes = int(getattr(self, "n_nodes", 0))
@@ -3799,7 +3873,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _active_measurement_keys_ref(self) -> set:
         """Return active measurements as packed integer (device_type_code, device_pos, meas_type_code) keys."""
-        code_cache = getattr(self, "_active_measurement_code_pos_cache", None)
+        code_cache = self._active_measurement_code_pos_cache
         if code_cache is not None:
             self._active_measurement_keys = code_cache
             return code_cache
@@ -4182,7 +4256,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 int(np.asarray(ppc.get("gen", np.zeros((0, len(GEN_COLS)))), dtype=np.float64).shape[0])
                 + int(np.asarray(ppc.get("load", np.zeros((0, len(LOAD_COLS)))), dtype=np.float64).shape[0])
             )
-            + 6 * int(getattr(self, "n_acac_power", 0))
+            + 6 * int(self.n_acac_power)
             + int(getattr(self, "n_nodes", 0)),
             store_strings=store_strings,
         )
@@ -4314,9 +4388,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         mark_voltage_pseudo_covered(load_node_pos, load_v_missing)
 
-        acac_count = int(getattr(self, "n_acac_power", 0))
+        acac_count = int(self.n_acac_power)
         if acac_count:
-            acac_ppc_rows = np.asarray(getattr(self, "_ac_acac_power_rows", ()), dtype=np.int64)
+            acac_ppc_rows = np.asarray(self._ac_acac_power_rows, dtype=np.int64)
             acac_tbl = np.asarray(ppc.get("acac", np.zeros((0, 0))), dtype=np.float64)
             acac_plan_pos = (
                 self._plan_pos_for_ppc_rows(DEVICE_TYPE_ACACConverter, acac_ppc_rows, acac_tbl.shape[0])
@@ -4436,7 +4510,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         seed_val = v_parts[0] if len(v_parts) == 1 else np.concatenate(v_parts)
         ei_parts = []
         ej_parts = []
-        y_mat = getattr(self, "Y", None)
+        y_mat = self.Y
         if y_mat is not None and issparse(y_mat) and y_mat.shape == (n_nodes, n_nodes) and y_mat.nnz > 0:
             y_coo = y_mat.tocoo()
             off = y_coo.row < y_coo.col
@@ -4453,7 +4527,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         edge_i = np.concatenate(ei_parts) if ei_parts else np.empty(0, dtype=np.int64)
         edge_j = np.concatenate(ej_parts) if ej_parts else np.empty(0, dtype=np.int64)
         v_lo = max(float(getattr(self, "voltage_min", self.voltage_floor)) + 0.05, 0.70)
-        v_hi = min(float(getattr(self, "voltage_max", 1.9)) - 0.05, 1.35)
+        v_hi = min(float(self.voltage_max) - 0.05, 1.35)
         return propagate_iqr_cleaned_voltage_prior(
             n_nodes,
             edge_i,
@@ -4549,36 +4623,36 @@ class ACStateEstimator(BaseElectricStateEstimator):
     def _fast_active_observability_certificate(self) -> Optional[ObservabilityResult]:
         """Certify the generated flat-start AC vectorized active-measurement path."""
         if not bool(getattr(self, "flat_start", False)) and not bool(
-            getattr(self, "_allow_nonflat_fast_observability_certificate", False)
+            self._allow_nonflat_fast_observability_certificate
         ):
             return None
-        if not bool(getattr(self, "active_measurements_are_vectorized", False)):
+        if not bool(self.active_measurements_are_vectorized):
             return None
         n_state = int(getattr(self, "n_state", 0))
         if n_state <= 0:
             return None
         # 含 SHUNT_V 无功状态列或 ACACConverter 端口状态列时存在复杂列相关性/端口覆盖约束，回退数值秩检确保不漏补盲
-        if int(getattr(self, "n_shunt_q", 0)) > 0 or int(getattr(self, "n_acac_power", 0)) > 0:
+        if int(self.n_shunt_q) > 0 or int(self.n_acac_power) > 0:
             return None
         measurement_count = self._active_measurement_count()
         if measurement_count < n_state:
             return None
         redundancy_target = targeted_redundancy_count(
             n_state,
-            getattr(self, "targeted_pseudo_measurement_redundancy_ratio", 0.0),
+            self.targeted_pseudo_measurement_redundancy_ratio,
         )
         if redundancy_target > 0:
             return None
-        plan_tables = getattr(self, "_active_measurement_plan_tables_cache", None)
+        plan_tables = self._active_measurement_plan_tables_cache
         if not isinstance(plan_tables, dict) or not plan_tables:
             return None
         vector_plans = (
-            getattr(self, "_active_branch_transformer_vector_plan", None),
-            getattr(self, "_active_simple_jacobian_plan", None),
-            getattr(self, "_active_zero_current_vector_plan", None),
-            getattr(self, "_active_generator_measurement_plan", None),
-            getattr(self, "_active_acac_measurement_plan", None),
-            getattr(self, "_active_balance_measurement_plan", None),
+            self._active_branch_transformer_vector_plan,
+            self._active_simple_jacobian_plan,
+            self._active_zero_current_vector_plan,
+            self._active_generator_measurement_plan,
+            self._active_acac_measurement_plan,
+            self._active_balance_measurement_plan,
         )
         if any(plan is None for plan in vector_plans):
             return None
@@ -4596,7 +4670,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         reference_pos = np.asarray(getattr(self, "reference_pos", ()), dtype=np.int64)
         if alive_island_count and reference_pos.size < alive_island_count:
             return None
-        if int(getattr(self, "n_voltage", 0)) > 0:
+        if int(self.n_voltage) > 0:
             reference_voltage = getattr(self, "reference_voltage_by_pos", {})
             if not reference_voltage:
                 return None
@@ -4632,7 +4706,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             values = np.asarray(balance_plan.get(key, ()), dtype=np.int64)
             if values.size and np.any(values < 0):
                 return None
-        if int(getattr(self, "n_switch_current", 0)) > 0:
+        if int(self.n_switch_current) > 0:
             expected = 2 * int(self.n_switch_current)
             if (
                 np.asarray(balance_plan.get("switch_p_rows", ())).size != expected
@@ -4643,7 +4717,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         generator_plan = self._active_generator_measurement_plan
         gen_kind = np.asarray(generator_plan.get("value_kind", ()), dtype=np.int16)
         gen_index = np.asarray(generator_plan.get("value_index", ()), dtype=np.int64)
-        n_generator_power = int(getattr(self, "n_generator_power", 0))
+        n_generator_power = int(self.n_generator_power)
         if n_generator_power:
             if not self._covers_all_state_indices(gen_index[gen_kind == MEAS_TYPE_P_GEN], n_generator_power):
                 return None
@@ -4653,7 +4727,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         simple_plan = self._active_simple_jacobian_plan
         load_kind = np.asarray(simple_plan.get("load_kind", ()), dtype=np.int16)
         load_index = np.asarray(simple_plan.get("load_index", ()), dtype=np.int64)
-        n_load_power = int(getattr(self, "n_load_power", 0))
+        n_load_power = int(self.n_load_power)
         if n_load_power:
             if not self._covers_all_state_indices(load_index[load_kind == MEAS_TYPE_P_LOAD], n_load_power):
                 return None
@@ -4671,7 +4745,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 weak_states=[],
             ),
             measurement_table=getattr(self.active_measurements, "table", None),
-            pseudo_count=int(getattr(self, "targeted_observability_pseudo_count", 0)) or None,
+            pseudo_count=int(self.targeted_observability_pseudo_count) or None,
             pseudo_quota_max=self._effective_pseudo_quota_max(),
         )
 
@@ -4687,10 +4761,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
             int(getattr(self, "n_state", 0)),
             explicit_override=explicit_pmax,
         )
-        step = max(1, int(getattr(self, "targeted_pseudo_measurement_step", 10)))
+        step = max(1, int(self.targeted_pseudo_measurement_step))
         redundancy_target = targeted_redundancy_count(
             getattr(self, "n_state", 0),
-            getattr(self, "targeted_pseudo_measurement_redundancy_ratio", 0.0),
+            self.targeted_pseudo_measurement_redundancy_ratio,
         )
         observability = None
         while total_added < max_count:
@@ -4777,7 +4851,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if observability is None and total_added < max_count:
             observability = self.observability_analysis()
         # 纯功率无压锚交流孤岛检测：当某活动连通分量既无定电压参考母线又无任何电压量测时，补 1 条低权伪电压锚点消除尺度漂移
-        if total_added < max_count and int(getattr(self, "n_voltage", 0)) >= 2:
+        if total_added < max_count and int(self.n_voltage) >= 2:
             try:
                 # 复用已缓存的活跃量测计划（_active_measurement_plan_tables 需显式传入量测表）
                 plan_tables = self._active_measurement_plan_tables_ref()
@@ -4930,7 +5004,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ).shape[0]
             )
         if need_acac:
-            cap += 6 * int(getattr(self, "n_acac_power", 0))
+            cap += 6 * int(self.n_acac_power)
         candidate_rows = _PseudoMeasurementBuffer(cap, store_strings=store_strings)
 
         def add_batch_numeric(
@@ -5214,7 +5288,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if need_3w:
             add_three_terminal_candidates()
 
-        acac_rows = np.asarray(getattr(self, "_ac_acac_power_rows", ()), dtype=np.int64) if need_acac else np.empty(0, dtype=np.int64)
+        acac_rows = np.asarray(self._ac_acac_power_rows, dtype=np.int64) if need_acac else np.empty(0, dtype=np.int64)
         if acac_rows.size:
             acac_tbl_cand = np.asarray(ppc.get("acac", np.zeros((0, 0))), dtype=np.float64)
             acac_plan_pos = (
@@ -5223,7 +5297,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 else np.arange(acac_rows.size, dtype=np.int64)
             )
             acac_names = (
-                np.asarray(getattr(self, "_ac_acac_power_names", ()), dtype=object)
+                np.asarray(self._ac_acac_power_names, dtype=object)
                 if store_strings
                 else repeat("", int(acac_rows.size))
             )
@@ -5530,7 +5604,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if 0 <= node_pos < len(getattr(self, "file_voltage", ())):
                     base_v = float(self.file_voltage[node_pos] or 1.0)
                     if bool(getattr(self, "flat_start", False)) or abs(base_v - 1.0) <= 1.0e-6:
-                        prior = getattr(self, "_ac_voltage_prior_cache", None)
+                        prior = self._ac_voltage_prior_cache
                         if prior is None or int(prior.size) != int(getattr(self, "n_nodes", 0)):
                             prior = self._build_ac_voltage_prior_by_pos(default_values=self.file_voltage)
                             self._ac_voltage_prior_cache = prior
@@ -5632,7 +5706,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             }
             m_code, m_name, val_src = acac_map[meta_kind]
             ppc = self._ac_ppc_dict()
-            acac_ppc_rows = np.asarray(getattr(self, "_ac_acac_power_rows", ()), dtype=np.int64)
+            acac_ppc_rows = np.asarray(self._ac_acac_power_rows, dtype=np.int64)
             acac_tbl = np.asarray(ppc.get("acac", np.zeros((0, 0))), dtype=np.float64)
             plan_to_state = (
                 self._plan_pos_for_ppc_rows(DEVICE_TYPE_ACACConverter, acac_ppc_rows, acac_tbl.shape[0])
@@ -5655,7 +5729,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         此处分别在有功/无功通道对无直接观测的零阻抗边建并查集生成树，仅向闭环弦边补挂极弱 P_FROM/Q_FROM
         伪量测，彻底恢复正规方程满秩正定性且对有量测支路和树状零阻抗支路零干扰。
         """
-        if int(getattr(self, "n_switch_current", 0)) <= 1:
+        if int(self.n_switch_current) <= 1:
             return 0
         ppc = self._ac_ppc_dict()
         base_table = _measurement_table_from_measurements(self.measurements)
@@ -6194,7 +6268,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             sorted(int(v) for v in np.asarray(ppc.get("_external_voltage_control_node_ids", ()), dtype=np.int64).tolist())
         )
         cache_key = (id(ppc), id(topology), thr, int(bus_solver_pos.size), ext_ang_sig, ext_v_sig)
-        cached = getattr(self, "_ac_safe_small_z_cache", None)
+        cached = self._ac_safe_small_z_cache
         if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == cache_key:
             return cached[1], cached[2]
 
@@ -6435,7 +6509,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             node_degree=np.asarray(getattr(self, "node_degree_array", np.empty(0, dtype=np.int32)), dtype=np.int64),
             node_ids=np.asarray(getattr(self, "_ac_node_ids", np.empty(0, dtype=np.int64)), dtype=np.int64),
             voltage_min=float(self._effective_voltage_min()),
-            voltage_max=float(getattr(self, "voltage_max", 1.9)),
+            voltage_max=float(self.voltage_max),
         )
 
     def _unify_ac_angle_and_voltage_reference_components(
@@ -6455,7 +6529,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         island_alive = np.asarray(getattr(self, "_ac_island_alive_mask", np.empty(0, dtype=bool)), dtype=bool)
         orig_ref_set = {
             int(p)
-            for p in getattr(self, "ref_idx", ())
+            for p in self.ref_idx
             if 0 <= int(p) < n
         }
 
@@ -6524,7 +6598,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _build_zero_tie_state_layout(self) -> None:
         """Compress AC voltage/angle states across ideal switches and zero branches."""
-        if bool(getattr(self, "_array_only_runtime", False)):
+        if bool(self._array_only_runtime):
             self._build_zero_tie_state_layout_array_only()
             return
         n = int(getattr(self, "n_nodes", 0))
@@ -7055,21 +7129,114 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _unpack_state(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Restore full theta/V arrays from the compact WLS state vector."""
-        n = int(getattr(self, "n_nodes", 0))
-        theta = np.zeros(n, dtype=np.float64)
-        if self._angle_ref_nodes.size:
-            theta[self._angle_ref_nodes] = self._angle_ref_values
-        if self._angle_unpack_nodes.size:
-            theta[self._angle_unpack_nodes] = x[self._angle_unpack_cols]
+        n = int(self.n_nodes)
+        a_nodes = self._angle_unpack_nodes
+        a_cols = self._angle_unpack_cols
+        a_ref_n = self._angle_ref_nodes
+        a_ref_v = self._angle_ref_values
+        v_nodes = self._voltage_unpack_nodes
+        v_cols = self._voltage_unpack_cols
+        v_ref_n = self._voltage_ref_nodes
+        v_ref_v = self._voltage_ref_values
+
+        # 按解包索引数组身份懒缓存连续切片计划，常见电网（全节点或仅少量参考母线）走连续 memcpy 绕开花式索引
+        uplan_key = (n, id(a_nodes), id(a_cols), id(a_ref_n), id(v_nodes), id(v_cols), id(v_ref_n))
+        uplan = self._unpack_state_fast_plan
+        if uplan is None or uplan[0] != uplan_key:
+            # 相角计划：0=通用, 1=全连续(x[:n]), 2=单参考点分段([0:r],[r+1:n])
+            a_mode = 0
+            a_split = -1
+            if a_nodes.size == n and a_ref_n.size == 0 and n > 0:
+                if (
+                    int(a_nodes[0]) == 0
+                    and int(a_nodes[-1]) == n - 1
+                    and int(a_cols[0]) == 0
+                    and int(a_cols[-1]) == n - 1
+                    and bool(np.all(a_nodes[1:] - a_nodes[:-1] == 1))
+                    and bool(np.all(a_cols[1:] - a_cols[:-1] == 1))
+                ):
+                    a_mode = 1
+            elif a_nodes.size == n - 1 and a_ref_n.size == 1 and n > 1:
+                r = int(a_ref_n[0])
+                if (
+                    0 <= r < n
+                    and int(a_cols[0]) == 0
+                    and int(a_cols[-1]) == n - 2
+                    and (n <= 2 or bool(np.all(a_cols[1:] - a_cols[:-1] == 1)))
+                    and (r == 0 or (int(a_nodes[0]) == 0 and int(a_nodes[r - 1]) == r - 1 and (r <= 1 or bool(np.all(a_nodes[1:r] - a_nodes[: r - 1] == 1)))))
+                    and (r == n - 1 or (int(a_nodes[r]) == r + 1 and int(a_nodes[-1]) == n - 1 and (n - 1 - r <= 1 or bool(np.all(a_nodes[r + 1 :] - a_nodes[r:-1] == 1)))))
+                ):
+                    a_mode = 2
+                    a_split = r
+
+            # 电压计划：0=通用, 1=全连续(state_v[:n]), 2=单参考点分段([0:r],[r+1:n])
+            v_mode = 0
+            v_split = -1
+            if v_nodes.size == n and v_ref_n.size == 0 and n > 0:
+                if (
+                    int(v_nodes[0]) == 0
+                    and int(v_nodes[-1]) == n - 1
+                    and int(v_cols[0]) == 0
+                    and int(v_cols[-1]) == n - 1
+                    and bool(np.all(v_nodes[1:] - v_nodes[:-1] == 1))
+                    and bool(np.all(v_cols[1:] - v_cols[:-1] == 1))
+                ):
+                    v_mode = 1
+            elif v_nodes.size == n - 1 and v_ref_n.size == 1 and n > 1:
+                r = int(v_ref_n[0])
+                if (
+                    0 <= r < n
+                    and int(v_cols[0]) == 0
+                    and int(v_cols[-1]) == n - 2
+                    and (n <= 2 or bool(np.all(v_cols[1:] - v_cols[:-1] == 1)))
+                    and (r == 0 or (int(v_nodes[0]) == 0 and int(v_nodes[r - 1]) == r - 1 and (r <= 1 or bool(np.all(v_nodes[1:r] - v_nodes[: r - 1] == 1)))))
+                    and (r == n - 1 or (int(v_nodes[r]) == r + 1 and int(v_nodes[-1]) == n - 1 and (n - 1 - r <= 1 or bool(np.all(v_nodes[r + 1 :] - v_nodes[r:-1] == 1)))))
+                ):
+                    v_mode = 2
+                    v_split = r
+
+            uplan = (uplan_key, a_mode, a_split, v_mode, v_split)
+            self._unpack_state_fast_plan = uplan
+
+        _, a_mode, a_split, v_mode, v_split = uplan
+        if a_mode == 1:
+            theta = np.array(x[:n], dtype=np.float64, copy=True)
+        elif a_mode == 2:
+            theta = np.empty(n, dtype=np.float64)
+            if a_split > 0:
+                theta[:a_split] = x[:a_split]
+            theta[a_split] = a_ref_v[0]
+            if a_split + 1 < n:
+                theta[a_split + 1 :] = x[a_split : n - 1]
+        else:
+            theta = np.zeros(n, dtype=np.float64)
+            if a_ref_n.size:
+                theta[a_ref_n] = a_ref_v
+            if a_nodes.size:
+                theta[a_nodes] = x[a_cols]
 
         v_floor = self.voltage_floor
-        voltage = np.ones(n, dtype=np.float64)
-        if self._voltage_ref_nodes.size:
-            voltage[self._voltage_ref_nodes] = self._voltage_ref_values
-        if self._voltage_unpack_nodes.size:
+        if v_mode == 1:
+            voltage = np.maximum(x[self.n_angle : self.n_angle + n], v_floor)
+            if voltage.dtype != np.float64:
+                voltage = voltage.astype(np.float64, copy=False)
+        elif v_mode == 2:
             state_v = x[self.n_angle : self.base_switch_re]
-            voltage[self._voltage_unpack_nodes] = state_v[self._voltage_unpack_cols]
-        np.maximum(voltage, v_floor, out=voltage)
+            voltage = np.empty(n, dtype=np.float64)
+            if v_split > 0:
+                voltage[:v_split] = state_v[:v_split]
+            voltage[v_split] = v_ref_v[0]
+            if v_split + 1 < n:
+                voltage[v_split + 1 :] = state_v[v_split : n - 1]
+            np.maximum(voltage, v_floor, out=voltage)
+        else:
+            voltage = np.ones(n, dtype=np.float64)
+            if v_ref_n.size:
+                voltage[v_ref_n] = v_ref_v
+            if v_nodes.size:
+                state_v = x[self.n_angle : self.base_switch_re]
+                voltage[v_nodes] = state_v[v_cols]
+            np.maximum(voltage, v_floor, out=voltage)
         return theta, voltage
 
     def _switch_current_from_state(self, x: np.ndarray) -> np.ndarray:
@@ -7095,7 +7262,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _load_power_totals_from_state(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Compute node-level load totals from explicit P_LOAD/Q_LOAD states."""
-        load_node_pos = np.asarray(getattr(self, "_ac_load_power_node_pos", ()), dtype=np.int64)
+        load_node_pos = np.asarray(self._ac_load_power_node_pos, dtype=np.int64)
         if not load_node_pos.size:
             return np.zeros(self.n_nodes, dtype=np.float64), np.zeros(self.n_nodes, dtype=np.float64)
         return (
@@ -7115,7 +7282,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _generator_power_totals_from_state(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Compute node-level generator totals from explicit P_GEN/Q_GEN states."""
-        gen_node_pos = np.asarray(getattr(self, "_ac_generator_power_node_pos", ()), dtype=np.int64)
+        gen_node_pos = np.asarray(self._ac_generator_power_node_pos, dtype=np.int64)
         if not gen_node_pos.size:
             return np.zeros(self.n_nodes, dtype=np.float64), np.zeros(self.n_nodes, dtype=np.float64)
         return (
@@ -7125,10 +7292,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _acac_power_injections_from_state(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return ACAC converter terminal powers injected into their AC nodes."""
-        if not int(getattr(self, "n_acac_power", 0)):
+        if not int(self.n_acac_power):
             return np.zeros(self.n_nodes, dtype=np.float64), np.zeros(self.n_nodes, dtype=np.float64)
-        i_pos = np.asarray(getattr(self, "_ac_acac_power_i_pos", ()), dtype=np.int64)
-        j_pos = np.asarray(getattr(self, "_ac_acac_power_j_pos", ()), dtype=np.int64)
+        i_pos = np.asarray(self._ac_acac_power_i_pos, dtype=np.int64)
+        j_pos = np.asarray(self._ac_acac_power_j_pos, dtype=np.int64)
         if i_pos.size == 0 and j_pos.size == 0:
             return np.zeros(self.n_nodes, dtype=np.float64), np.zeros(self.n_nodes, dtype=np.float64)
         return (
@@ -7910,7 +8077,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         meas_kind_by_type_code: Dict[int, Dict[str, int]],
     ) -> Dict[int, np.ndarray]:
         key = tuple(sorted((int(code), id(values)) for code, values in meas_kind_by_type_code.items()))
-        cache = getattr(self, "_ac_measurement_custom_kind_code_cache", None)
+        cache = self._ac_measurement_custom_kind_code_cache
         if cache is not None and cache[0] == key:
             return cache[1]
         result = {
@@ -7949,7 +8116,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _measurement_table_for_indexed_plan(self, measurements: Sequence[Measurement]) -> MeasurementTable:
         key = (id(measurements), len(measurements))
-        cache = getattr(self, "_external_measurement_table_cache", None)
+        cache = self._external_measurement_table_cache
         if cache is not None and cache[0] == key and cache[1] is measurements:
             return cache[2]
         table = getattr(measurements, "table", None)
@@ -8040,7 +8207,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _branch_transformer_vector_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, np.ndarray]:
         if measurements is None:
-            active_plan = getattr(self, "_active_branch_transformer_vector_plan", None)
+            active_plan = self._active_branch_transformer_vector_plan
             if active_plan is not None:
                 return active_plan
             plan = self._freeze_plan_readonly_arrays(
@@ -8434,7 +8601,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         n_meas = self._measurement_count(measurement_plan_tables)
         active_vectorized = (
             self._measurement_plan_tables_are_active(measurement_plan_tables)
-            and bool(getattr(self, "active_measurements_are_vectorized", False))
+            and bool(self.active_measurements_are_vectorized)
         )
         if out is None:
             values = np.empty(n_meas, dtype=np.float64) if active_vectorized else np.zeros(n_meas, dtype=np.float64)
@@ -8504,7 +8671,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _zero_current_vector_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, np.ndarray]:
         if measurements is None:
-            active_plan = getattr(self, "_active_zero_current_vector_plan", None)
+            active_plan = self._active_zero_current_vector_plan
             if active_plan is not None:
                 return active_plan
             plan = self._freeze_plan_readonly_arrays(
@@ -9290,7 +9457,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _simple_jacobian_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, np.ndarray]:
         if measurements is None:
-            active_plan = getattr(self, "_active_simple_jacobian_plan", None)
+            active_plan = self._active_simple_jacobian_plan
             if active_plan is not None:
                 return active_plan
             plan = self._freeze_plan_readonly_arrays(
@@ -9577,7 +9744,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _balance_measurement_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, np.ndarray]:
         if measurements is None:
-            active_plan = getattr(self, "_active_balance_measurement_plan", None)
+            active_plan = self._active_balance_measurement_plan
             if active_plan is not None:
                 return active_plan
             plan = self._freeze_plan_readonly_arrays(
@@ -9607,7 +9774,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 np.array([], dtype=np.int64),
                 np.array([], dtype=np.complex128),
             )
-        if issparse(getattr(self, "Y", None)):
+        if issparse(self.Y):
             y_csr = self.Y.tocsr()
             indptr = y_csr.indptr
             if (
@@ -9637,10 +9804,10 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     y_nodes.astype(np.int64, copy=False),
                     np.conj(y_csr.data[start:end]).astype(np.complex128, copy=False),
                 )
-        if issparse(self.Y) and getattr(self, "_y_row_nodes", None) is None:
+        if issparse(self.Y) and self._y_row_nodes is None:
             y_indptr = self.Y.indptr
             y_indices = self.Y.indices
-            y_data_conj = getattr(self, "_y_data_conj", None)
+            y_data_conj = self._y_data_conj
             if y_data_conj is None:
                 y_data_conj = np.conj(self.Y.data).astype(np.complex128, copy=False)
                 self._y_data_conj = y_data_conj
@@ -9852,7 +10019,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 out[valid] = cols[positions[valid].astype(np.intp, copy=False)]
             return out
 
-        if int(getattr(self, "n_switch_current", 0)):
+        if int(self.n_switch_current):
             switch_end_pos = self.switch_balance_end_pos
             switch_end_current_idx = self.switch_balance_end_current_idx
             switch_p_rows = p_row_by_pos[switch_end_pos]
@@ -9865,7 +10032,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             switch_p_rows = switch_q_rows = np.asarray([], dtype=np.int32)
             switch_angle_cols = switch_voltage_cols = switch_re_cols = switch_im_cols = np.asarray([], dtype=np.int64)
 
-        if int(getattr(self, "n_generator_power", 0)):
+        if int(self.n_generator_power):
             gen_idx = self.generator_power_idx_array
             gen_node_pos = np.asarray(self._ac_generator_power_node_pos, dtype=np.int64)
             gen_p_rows = p_row_by_pos[gen_node_pos]
@@ -9876,7 +10043,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             gen_p_rows = gen_q_rows = np.asarray([], dtype=np.int32)
             gen_p_cols = gen_q_cols = np.asarray([], dtype=np.int64)
 
-        if int(getattr(self, "n_load_power", 0)):
+        if int(self.n_load_power):
             load_idx = self.load_power_idx_array
             load_node_pos = np.asarray(self._ac_load_power_node_pos, dtype=np.int64)
             load_p_rows = p_row_by_pos[load_node_pos]
@@ -9887,14 +10054,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             load_p_rows = load_q_rows = np.asarray([], dtype=np.int32)
             load_p_cols = load_q_cols = np.asarray([], dtype=np.int64)
 
-        if int(getattr(self, "n_shunt_q", 0)):
+        if int(self.n_shunt_q):
             shunt_q_rows = q_row_by_pos[self.shunt_q_pos_array]
             shunt_q_cols = (self.base_shunt_q + self.shunt_q_idx_array).astype(np.int64, copy=False)
         else:
             shunt_q_rows = np.asarray([], dtype=np.int32)
             shunt_q_cols = np.asarray([], dtype=np.int64)
 
-        if int(getattr(self, "n_acac_power", 0)):
+        if int(self.n_acac_power):
             acac_idx = self.acac_power_idx_array
             acac_i_pos = np.asarray(self._ac_acac_power_i_pos, dtype=np.int64)
             acac_j_pos = np.asarray(self._ac_acac_power_j_pos, dtype=np.int64)
@@ -10259,7 +10426,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ),
             )
 
-        if int(getattr(self, "n_switch_current", 0)):
+        if int(self.n_switch_current):
             end_pos = self.switch_balance_end_pos
             end_current_idx = self.switch_balance_end_current_idx
             sign = self.switch_balance_sign
@@ -10286,7 +10453,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ),
             )
 
-        if int(getattr(self, "n_generator_power", 0)):
+        if int(self.n_generator_power):
             self._add_indexed_value_blocks(
                 H,
                 (
@@ -10295,7 +10462,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ),
             )
 
-        if int(getattr(self, "n_load_power", 0)):
+        if int(self.n_load_power):
             self._add_indexed_value_blocks(
                 H,
                 (
@@ -10304,7 +10471,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ),
             )
 
-        if int(getattr(self, "n_shunt_q", 0)):
+        if int(self.n_shunt_q):
             self._add_indexed_value_blocks(
                 H,
                 (
@@ -10316,7 +10483,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ),
             )
 
-        if int(getattr(self, "n_acac_power", 0)):
+        if int(self.n_acac_power):
             self._add_indexed_value_blocks(
                 H,
                 (
@@ -10331,7 +10498,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _generator_measurement_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, object]:
         if measurements is None:
-            active_plan = getattr(self, "_active_generator_measurement_plan", None)
+            active_plan = self._active_generator_measurement_plan
             if active_plan is not None:
                 return active_plan
             plan = self._freeze_plan_readonly_arrays(
@@ -10490,7 +10657,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
     def _acac_measurement_plan(self, measurements: Optional[Sequence[Measurement]]) -> Dict[str, np.ndarray]:
         if measurements is None:
-            active_plan = getattr(self, "_active_acac_measurement_plan", None)
+            active_plan = self._active_acac_measurement_plan
             if active_plan is not None:
                 return active_plan
             plan = self._freeze_plan_readonly_arrays(
@@ -10594,8 +10761,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         loss_mask = kind == MEAS_TYPE_P_LOSS_BALANCE
         if np.any(loss_mask):
             acac_pos = plan.get("acac_pos")
-            r1_arr = np.asarray(getattr(self, "_ac_acac_plan_r1", ()), dtype=np.float64)
-            r2_arr = np.asarray(getattr(self, "_ac_acac_plan_r2", ()), dtype=np.float64)
+            r1_arr = np.asarray(self._ac_acac_plan_r1, dtype=np.float64)
+            r2_arr = np.asarray(self._ac_acac_plan_r2, dtype=np.float64)
             if acac_pos is not None and r1_arr.size > 0 and r2_arr.size > 0:
                 lp = acac_pos[loss_mask]
                 pf_l = p_from[loss_mask]
@@ -10723,8 +10890,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
             l_rows = rows[loss_mask]
             l_idx = idx[loss_mask]
             acac_pos = plan.get("acac_pos")
-            r1_arr = np.asarray(getattr(self, "_ac_acac_plan_r1", ()), dtype=np.float64)
-            r2_arr = np.asarray(getattr(self, "_ac_acac_plan_r2", ()), dtype=np.float64)
+            r1_arr = np.asarray(self._ac_acac_plan_r1, dtype=np.float64)
+            r2_arr = np.asarray(self._ac_acac_plan_r2, dtype=np.float64)
             dpf = np.ones(l_rows.size, dtype=np.float64)
             dpt = np.ones(l_rows.size, dtype=np.float64)
             dqf = np.zeros(l_rows.size, dtype=np.float64)
@@ -10776,20 +10943,20 @@ class ACStateEstimator(BaseElectricStateEstimator):
         voltage_complex = self._complex_voltage(theta, voltage)
         n_meas = self._measurement_count(measurement_plan_tables)
         active_plan_run = self._measurement_plan_tables_are_active(measurement_plan_tables)
-        active_vectorized = active_plan_run and bool(getattr(self, "active_measurements_are_vectorized", False))
+        active_vectorized = active_plan_run and bool(self.active_measurements_are_vectorized)
         if sparse and active_plan_run:
             H = self._jacobian_builder
             H.shape = (n_meas, self.n_state)
             H.size = H.shape[0] * H.shape[1]
             H.reset()
-            obs_cache = getattr(self, "_observability_matrix_cache", None)
+            obs_cache = self._observability_matrix_cache
             if obs_cache is not None:
                 obs_cache["H"] = None
         elif sparse:
             # Cache a fixed-pattern builder per `id(measurements)` so repeated
             # calls with the same measurements list (e.g. from a hybrid parent)
             # reuse the cached CSR pattern instead of rebuilding it each call.
-            cache = getattr(self, "_external_jacobian_builder_cache", None)
+            cache = self._external_jacobian_builder_cache
             if cache is None:
                 cache = {}
                 self._external_jacobian_builder_cache = cache
@@ -10800,7 +10967,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 H.shape = (n_meas, self.n_state)
                 H.size = H.shape[0] * H.shape[1]
                 H.reset()
-                obs_cache = getattr(self, "_observability_matrix_cache", None)
+                obs_cache = self._observability_matrix_cache
                 if obs_cache is not None and obs_cache.get("H") is getattr(H, "_cached_csr_matrix", None):
                     obs_cache["H"] = None
             else:
@@ -10994,7 +11161,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             return arr if rm is None else rm[arr]
 
         sw_spec = None
-        if int(getattr(self, "n_switch_current", 0)) > 0:
+        if int(self.n_switch_current) > 0:
             zc_plan = vector_plans.get("zero_current")
             if zc_plan is not None and zc_plan["current_rows"].size > 0:
                 sw_rows = np.asarray(zc_plan["current_rows"], dtype=np.int64)
@@ -11210,7 +11377,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             and normal_factor_diag is None
             and self._initial_observability_cache is not None
         ):
-            cache = getattr(self, "_observability_matrix_cache", None)
+            cache = self._observability_matrix_cache
             if cache is not None and cache.get("result") is self._initial_observability_cache:
                 self._restore_active_lower_normal_plan_from_observability_cache(self._initial_observability_cache)
                 return self._initial_observability_cache
@@ -11235,7 +11402,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             src_tbl_ac = self._common_measurement_plan_table(measurements).table
         else:
             src_tbl_ac = getattr(measurements, "table", None)
-        ps_hint_ac = int(getattr(self, "targeted_observability_pseudo_count", 0)) if measurements is None else None
+        ps_hint_ac = int(self.targeted_observability_pseudo_count) if measurements is None else None
         if matrix_is_empty(H):
             is_obs_empty = int(self.n_state) == 0
             return enrich_observability_transparency(
@@ -11470,7 +11637,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         wb_local_shrunk = False
         factor_is_current_weights = True
         self._last_factor_snapshot = None
-        force_lm_damping = 0.1 if bool(getattr(self, "_in_lv_bifurcation_escape", False)) else 0.0
+        force_lm_damping = 0.1 if bool(self._in_lv_bifurcation_escape) else 0.0
         prev_step_damping = 0.0
         micro_step_streak = 0
         backtrack_streak = 0
@@ -11722,11 +11889,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
             )
         )
         ac_has_pq_block = bool(self.n_state > ac_pq_start)
-        ac_n_sw = int(getattr(self, "n_switch_current", 0))
+        ac_n_sw = int(self.n_switch_current)
         ac_sw_re0 = int(self.base_switch_re)
         ac_sw_im0 = int(self.base_switch_im)
         ac_sw_i_pos = (
-            np.asarray(getattr(self, "zero_current_i", ()), dtype=np.int64)
+            np.asarray(self.zero_current_i, dtype=np.int64)
             if ac_n_sw > 0
             else np.empty(0, dtype=np.int64)
         )
@@ -11800,7 +11967,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 else None
             )
             try:
-                _jb_so2 = getattr(self, "_jacobian_builder", None)
+                _jb_so2 = self._jacobian_builder
                 _cached_csr_so2 = getattr(_jb_so2, "_cached_csr_matrix", None)
                 _saved_csr_data_so2 = (
                     _cached_csr_so2.data.copy()
@@ -11867,7 +12034,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     so2_gp_cooldown_until = 6
             return best_tuple
         curv_slot_state: Dict = self.__dict__.setdefault("_ac_curv_slot_state", {})  # 曲率列固定槽位（跨估计调用保留，维度变化自动重置）
-        curv_hstack_cache: Dict = {}  # 十万级曲率列拼装的只读稀疏拓扑缓存（仅复用 indptr/indices，数据每步独立填充）
+        curv_hstack_cache: Dict = self.__dict__.setdefault("_ac_curv_hstack_cache", {})  # 十万级曲率列拼装的只读稀疏拓扑缓存（跨估计调用保留，按只读 indptr/indices 身份匹配）
         curv_slots_on = _ac_curv_slots_enabled()
         cur_tbl_nf = self._common_measurement_plan_table(measurement_plan_tables).table
         has_valid_tbl_nf = cur_tbl_nf is not None and int(cur_tbl_nf.idx.size) == n_meas
@@ -11990,7 +12157,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             nonlocal weak_pseudo_homotopy_done
             if (
                 weak_pseudo_homotopy_done
-                or bool(getattr(self, "_in_ac_pseudo_homotopy", False))
+                or bool(self._in_ac_pseudo_homotopy)
                 or x0 is not None
                 or (not self.flat_start)
                 or _max_iter_cap is not None
@@ -12024,7 +12191,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             w_guide_ph[weak_p_mask & (~is_v_ph)] = np.maximum(w_guide_ph[weak_p_mask & (~is_v_ph)], 0.01)
 
             snap_ph = snapshot_electric_bdr_runtime(self)
-            _jb_ph = getattr(self, "_jacobian_builder", None)
+            _jb_ph = self._jacobian_builder
             _cached_csr_ph = getattr(_jb_ph, "_cached_csr_matrix", None) if _jb_ph is not None else None
             _saved_csr_data_ph = _cached_csr_ph.data.copy() if (_cached_csr_ph is not None and _cached_csr_ph.nnz > 0) else None
             accepted_ph = False
@@ -12108,7 +12275,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if homotopy_restart_done or ac_constraint_col_mask is None:
                 return None
             homotopy_restart_done = True
-            _jb_hm = getattr(self, "_jacobian_builder", None)
+            _jb_hm = self._jacobian_builder
             _cc_hm = getattr(_jb_hm, "_cached_csr_matrix", None)
             _sd_hm = _cc_hm.data.copy() if (_cc_hm is not None and hasattr(_cc_hm, "data")) else None
             accepted_hm = False
@@ -13312,7 +13479,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         return zt, rt, float(self._weighted_objective(weight, rt))
 
                     def _safe_jac_ac_pol_e(xv: np.ndarray):
-                        _jb = getattr(self, "_jacobian_builder", None)
+                        _jb = self._jacobian_builder
                         _cc = getattr(_jb, "_cached_csr_matrix", None)
                         _sd = _cc.data.copy() if (_cc is not None and hasattr(_cc, "data")) else None
                         try:
@@ -14140,7 +14307,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     return zt, rt, float(self._weighted_objective(weight, rt))
 
                 def _jac_ac_pol_safe(xv: np.ndarray):
-                    _jb_pa = getattr(self, "_jacobian_builder", None)
+                    _jb_pa = self._jacobian_builder
                     _cc_pa = getattr(_jb_pa, "_cached_csr_matrix", None)
                     _sd_pa = _cc_pa.data.copy() if (_cc_pa is not None and hasattr(_cc_pa, "data")) else None
                     try:
@@ -14330,7 +14497,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             # 终末阶段原位核验有界约束 KKT 一阶最优性与自由切空间牛顿步：
                             # 必须在当前 x 上重算 H(x)（禁止沿用旧状态 H(x_old) 混算新残差）并通过切空间核验
                             if weight.size == residual.size and not _state_out_of_bounds(x):
-                                _jb_lc = getattr(self, "_jacobian_builder", None)
+                                _jb_lc = self._jacobian_builder
                                 _cc_lc = getattr(_jb_lc, "_cached_csr_matrix", None)
                                 _sd_lc = _cc_lc.data.copy() if (_cc_lc is not None and hasattr(_cc_lc, "data")) else None
                                 try:
@@ -14393,8 +14560,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                 and _max_iter_cap is None
                                             ):
                                                 lc_tangent_polish_used = True
-                                                _sw_n_lc = int(getattr(self, "n_switch_current", 0))
-                                                _sw_ip_lc = np.asarray(getattr(self, "zero_current_i", ()), dtype=np.intp)
+                                                _sw_n_lc = int(self.n_switch_current)
+                                                _sw_ip_lc = np.asarray(self.zero_current_i, dtype=np.intp)
                                                 _sw_re_lc = int(getattr(self, "base_switch_re", x.size))
                                                 _sw_im_lc = int(getattr(self, "base_switch_im", x.size))
 
@@ -14406,7 +14573,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                     return zt_t, rt_t, float(self._weighted_objective(weight, rt_t))
 
                                                 def _jac_t_lc(xv_t: np.ndarray):
-                                                    _jb_t = getattr(self, "_jacobian_builder", None)
+                                                    _jb_t = self._jacobian_builder
                                                     _cc_t = getattr(_jb_t, "_cached_csr_matrix", None)
                                                     _sd_t = _cc_t.data.copy() if (_cc_t is not None and hasattr(_cc_t, "data")) else None
                                                     try:
@@ -14591,7 +14758,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
         if (
             not converged
-            and not getattr(self, "_in_endgame_polish", False)
+            and not self._in_endgame_polish
             and not coarse_stopped
             and not curv_stall_exited
             and not ac_bdr_coarse_allowed
@@ -14624,7 +14791,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     return zt, rt, float(self._weighted_objective(weight, rt))
 
                 def _safe_jac_eg(xv: np.ndarray):
-                    _jb_eg = getattr(self, "_jacobian_builder", None)
+                    _jb_eg = self._jacobian_builder
                     _cc_eg = getattr(_jb_eg, "_cached_csr_matrix", None)
                     _sd_eg = _cc_eg.data.copy() if (_cc_eg is not None and hasattr(_cc_eg, "data")) else None
                     try:
@@ -14800,8 +14967,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
                             normal_solver._last_superlu_factor = None
                 if not converged:
-                    _sw_n_eg = int(getattr(self, "n_switch_current", 0))
-                    _sw_ip_eg = np.asarray(getattr(self, "zero_current_i", ()), dtype=np.intp)
+                    _sw_n_eg = int(self.n_switch_current)
+                    _sw_ip_eg = np.asarray(self.zero_current_i, dtype=np.intp)
                     _sw_re_eg = int(getattr(self, "base_switch_re", x.size))
                     _sw_im_eg = int(getattr(self, "base_switch_im", x.size))
 
@@ -15077,7 +15244,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         # 利用 2 步抗粗差 Huber-IRLS 直流有功子块线性求解全局凸相角 + 清洗实测电压重启动一次，严格择低目标值采纳。
         if (
             (converged or coarse_stopped)
-            and not getattr(self, "_in_dc_hot_escape", False)
+            and not self._in_dc_hot_escape
             and self.flat_start
             and x0 is None
             and self.n_angle > 0
@@ -15354,7 +15521,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if (
             self.flat_start
             and x0 is None
-            and not getattr(self, "_in_lv_bifurcation_escape", False)
+            and not self._in_lv_bifurcation_escape
             and not coarse_stopped
             and _max_iter_cap is None
             and not bdr_inexact_stopped
@@ -15650,7 +15817,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             est_res_out.convergence_tol = float(self.tol)
             est_res_out.stall_accepted = conv_tag_e[0]
         if (
-            not bool(getattr(self, "_in_ac_ghost_escape", False))
+            not bool(self._in_ac_ghost_escape)
             and converged
             and (not coarse_stopped)
             and (not bdr_inexact_stopped)
@@ -15687,7 +15854,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             x_ac is None
             or int(x_ac.size) < int(self.n_state)
             or not np.all(np.isfinite(x_ac[: self.n_state]))
-            or getattr(self, "Y", None) is None
+            or self.Y is None
             or int(getattr(self, "n_nodes", 0)) <= 1
         ):
             return None
@@ -16202,7 +16369,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             z_values=np.asarray(z_values, dtype=np.float64),
             z_est=np.asarray(z_est, dtype=np.float64),
             leverage=leverage,
-            bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+            bucket_scale_memory=self._bdr_bucket_scale_memory,
             update_scale_memory=update_scale_memory,
             mem_key_base=-51100,
         )
@@ -16260,7 +16427,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     base_is_pseudo=base_is_pseudo,
                     group_ids=base_elec_groups,
                     z_values=None,
-                    bucket_scale_memory=getattr(self, "_bdr_bucket_scale_memory", None),
+                    bucket_scale_memory=self._bdr_bucket_scale_memory,
                 )
             )
             if r_thr is None:
@@ -16317,7 +16484,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         weight_boosted = False
         removed: List[BadDataItem] = []
         protected_keys: set = set()
-        fast_final_verify = bool(getattr(self, "_bad_data_fast_final_verify", False))
+        fast_final_verify = bool(self._bad_data_fast_final_verify)
         x0 = self.initial_state()
         # 前向零分解热启动净化：避免 estimate_with_bad_data_removal 显式传入严重污染热启动 x0
         # 绕过 estimate() 内置初值筛查，防止陷入畸变相角/电压盆地导致大批量误删健康测点
@@ -16492,7 +16659,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 if float(np.max(_dth_s1)) > (0.5 * np.pi):
                                     ac_severe_init_state = True
                                     break
-        init_rt_ac = getattr(self, "_last_estimate_aat_runtime", None)
+        init_rt_ac = self._last_estimate_aat_runtime
         hub_solver_ac = (
             init_rt_ac[0]
             if (isinstance(init_rt_ac, tuple) and len(init_rt_ac) == 2 and init_rt_ac[0] is not None)
@@ -16597,7 +16764,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         )
         if huber_warmup_items:
             result._coarse_stopped = False
-        shared_runtime = getattr(self, "_last_estimate_aat_runtime", None)
+        shared_runtime = self._last_estimate_aat_runtime
         shared_aat_solver = shared_runtime[0] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
         shared_aat_plan = shared_runtime[1] if isinstance(shared_runtime, tuple) and len(shared_runtime) == 2 else None
         rm_profile = SEScaleProfile.for_problem(
@@ -16785,7 +16952,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 rebind_estimator_caches
                 and cur_res is not None
                 and bool(cur_res.converged)
-                and not bool(getattr(self, "_in_ac_ghost_escape", False))
+                and not bool(self._in_ac_ghost_escape)
             ):
                 _gh_esc_res = self._try_ac_low_voltage_ghost_branch_escape(
                     cur_res,
@@ -17984,12 +18151,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         normalized = full_norm_ac
                     else:
                         normalized = None
-                    lev_pair = getattr(self, "_last_leverage_cache", None)
+                    lev_pair = self._last_leverage_cache
                     if isinstance(lev_pair, tuple) and len(lev_pair) == 3 and lev_pair[0] == id(final_res) and lev_pair[1] is not None:
                         full_lev = np.zeros(n_base, dtype=np.float64)
                         full_lev[keep_rows_cur] = lev_pair[1]
                         cur_leverage = full_lev
-                    thr_pair = getattr(self, "_last_adaptive_bad_threshold", None)
+                    thr_pair = self._last_adaptive_bad_threshold
                     if isinstance(thr_pair, tuple) and len(thr_pair) == 3 and thr_pair[0] == id(final_res):
                         if thr_pair[2] is not None:
                             if cur_row_thr is not None and int(np.asarray(cur_row_thr).size) == n_base:
@@ -18190,7 +18357,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 last_ext_exact_checked_len = out_scr["last_exact_checked_len"]
                 if bdr_unconv_guard_enabled() and out_scr.get("has_row_thr"):
                     _new_rt = out_scr["cur_row_thr"]
-                    _thr_pair_s = getattr(self, "_last_adaptive_bad_threshold", None)
+                    _thr_pair_s = self._last_adaptive_bad_threshold
                     _eff_thr_s = (
                         float(_thr_pair_s[1])
                         if (isinstance(_thr_pair_s, tuple) and len(_thr_pair_s) >= 2 and np.isfinite(float(_thr_pair_s[1])))
@@ -19364,7 +19531,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             need_slice_finalize = True
             # 严禁以加权残差下界 sqrt(w)*|r| 冒充精确归一化残差（高杠杆测点放大 1/sqrt(1-h_ii)），统一交终轮精确认证
             full_normalized_valid = False
-        if not full_normalized_valid and result.converged and not bool(getattr(self, "_skip_post_bdr_factor_refresh", False)):
+        if not full_normalized_valid and result.converged and not bool(self._skip_post_bdr_factor_refresh):
             _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         cached_bad_items_ac = (
@@ -19393,7 +19560,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         ppc = self._ac_ppc_dict()
         bus = np.asarray(ppc["bus"], dtype=np.float64)
         topology = ppc.get("_topology_arrays")
-        first_rows = np.asarray(getattr(self, "_ac_first_node_row_by_solver_pos", ()), dtype=np.int32)
+        first_rows = np.asarray(self._ac_first_node_row_by_solver_pos, dtype=np.int32)
         for solver_pos, row in enumerate(first_rows):
             row_int = int(row)
             if 0 <= row_int < bus.shape[0]:
@@ -19406,7 +19573,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 solver = node_solver_pos[rows.astype(np.intp, copy=False)].astype(np.intp, copy=False)
                 bus[rows.astype(np.intp, copy=False), BUS_COLS["angle"]] = theta[solver]
                 bus[rows.astype(np.intp, copy=False), BUS_COLS["voltage"]] = voltage[solver]
-        gen_rows = np.asarray(getattr(self, "_ac_generator_power_rows", ()), dtype=np.int64)
+        gen_rows = np.asarray(self._ac_generator_power_rows, dtype=np.int64)
         if gen_rows.size:
             gen = np.asarray(ppc["gen"], dtype=np.float64)
             g_idx = gen_rows.astype(np.intp, copy=False)
@@ -19414,13 +19581,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
             g_q = x[self.base_gen_q : self.base_load_p]
             gen[g_idx, GEN_COLS["p"]] = g_p
             gen[g_idx, GEN_COLS["q"]] = g_q
-            g_npos = np.asarray(getattr(self, "_ac_generator_power_node_pos", ()), dtype=np.intp)
+            g_npos = np.asarray(self._ac_generator_power_node_pos, dtype=np.intp)
             if g_npos.size == g_idx.size:
                 g_vm = voltage[g_npos]
                 gen[g_idx, GEN_COLS["current"]] = np.divide(
                     np.hypot(g_p, g_q), g_vm, out=np.zeros_like(g_p), where=np.abs(g_vm) > 1e-12
                 )
-        load_rows = np.asarray(getattr(self, "_ac_load_power_rows", ()), dtype=np.int64)
+        load_rows = np.asarray(self._ac_load_power_rows, dtype=np.int64)
         if load_rows.size:
             load = np.asarray(ppc["load"], dtype=np.float64)
             l_idx = load_rows.astype(np.intp, copy=False)
@@ -19428,13 +19595,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
             l_q = x[self.base_load_q : self.base_shunt_q]
             load[l_idx, LOAD_COLS["p"]] = l_p
             load[l_idx, LOAD_COLS["q"]] = l_q
-            l_npos = np.asarray(getattr(self, "_ac_load_power_node_pos", ()), dtype=np.intp)
+            l_npos = np.asarray(self._ac_load_power_node_pos, dtype=np.intp)
             if l_npos.size == l_idx.size:
                 l_vm = voltage[l_npos]
                 load[l_idx, LOAD_COLS["current"]] = np.divide(
                     np.hypot(l_p, l_q), l_vm, out=np.zeros_like(l_p), where=np.abs(l_vm) > 1e-12
                 )
-        shunt_rows = np.asarray(getattr(self, "_ac_shunt_device_rows", ()), dtype=np.int64)
+        shunt_rows = np.asarray(self._ac_shunt_device_rows, dtype=np.int64)
         if shunt_rows.size:
             shunt = np.asarray(ppc["shunt"], dtype=np.float64)
             row_idx = shunt_rows.astype(np.intp, copy=False)
@@ -19472,7 +19639,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             shunt[row_idx, SHUNT_COLS["p"]] = result_p
             shunt[row_idx, SHUNT_COLS["q"]] = result_q
             shunt[row_idx, SHUNT_COLS["current"]] = result_current
-        acac_rows = np.asarray(getattr(self, "_ac_acac_power_rows", ()), dtype=np.int64)
+        acac_rows = np.asarray(self._ac_acac_power_rows, dtype=np.int64)
         if acac_rows.size and self.n_acac_power:
             acac = ppc.get("acac")
             if isinstance(acac, np.ndarray) and acac.size:
@@ -19485,8 +19652,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 acac[acac_idx, ACAC_COLS["i_q"]] = ac_iq
                 acac[acac_idx, ACAC_COLS["j_p"]] = ac_jp
                 acac[acac_idx, ACAC_COLS["j_q"]] = ac_jq
-                ac_ipos = np.asarray(getattr(self, "_ac_acac_power_i_pos", ()), dtype=np.intp)
-                ac_jpos = np.asarray(getattr(self, "_ac_acac_power_j_pos", ()), dtype=np.intp)
+                ac_ipos = np.asarray(self._ac_acac_power_i_pos, dtype=np.intp)
+                ac_jpos = np.asarray(self._ac_acac_power_j_pos, dtype=np.intp)
                 if ac_ipos.size == acac_idx.size and "i_i" in ACAC_COLS:
                     vi_ac = voltage[ac_ipos]
                     acac[acac_idx, ACAC_COLS["i_i"]] = np.divide(
@@ -19499,9 +19666,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     )
 
         voltage_complex = voltage * np.exp(1j * theta)
-        if int(getattr(self, "n_switch_current", 0)) > 0:
+        if int(self.n_switch_current) > 0:
             switch_current = self._switch_current_from_state(x)
-            zero_i_all = np.asarray(getattr(self, "_ac_zero_current_i", ()), dtype=np.intp)
+            zero_i_all = np.asarray(self._ac_zero_current_i, dtype=np.intp)
             zb_pos = np.asarray(getattr(self, "_ac_zero_branch_current_pos_by_ppc_row", ()), dtype=np.int64)
             zb_arr = ppc.get("zero_branch")
             if isinstance(zb_arr, np.ndarray) and zb_arr.size and zb_pos.size == zb_arr.shape[0]:
@@ -19525,7 +19692,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     bk_arr[bk_rows, BREAK_COLS["q"]] = s_bk.imag
                     bk_arr[bk_rows, BREAK_COLS["current"]] = np.abs(cur_bk)
 
-        br_rows = np.asarray(getattr(self, "_ac_branch_plan_rows", ()), dtype=np.intp)
+        br_rows = np.asarray(self._ac_branch_plan_rows, dtype=np.intp)
         br_arr = ppc.get("branch")
         if isinstance(br_arr, np.ndarray) and br_arr.size and br_rows.size:
             vi = voltage_complex[self._ac_branch_plan_i]
@@ -19533,7 +19700,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             i_from = self._ac_branch_plan_yff * vi + self._ac_branch_plan_yft * vj
             i_to = self._ac_branch_plan_ytf * vi + self._ac_branch_plan_ytt * vj
             br_cpos = np.asarray(getattr(self, "_ac_branch_plan_current_pos", ()), dtype=np.int64)
-            if int(getattr(self, "n_switch_current", 0)) > 0 and br_cpos.size == br_rows.size:
+            if int(self.n_switch_current) > 0 and br_cpos.size == br_rows.size:
                 sz_mask = (br_cpos >= 0) & (br_cpos < switch_current.size)
                 if np.any(sz_mask):
                     i_ser = switch_current[br_cpos[sz_mask].astype(np.intp, copy=False)]
@@ -19550,7 +19717,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             br_arr[br_rows, BRANCH_COLS["j_q"]] = s_to.imag
             br_arr[br_rows, BRANCH_COLS["j_c"]] = np.abs(i_to)
 
-        tr_rows = np.asarray(getattr(self, "_ac_transformer_plan_rows", ()), dtype=np.intp)
+        tr_rows = np.asarray(self._ac_transformer_plan_rows, dtype=np.intp)
         tr_arr = ppc.get("transformer")
         if isinstance(tr_arr, np.ndarray) and tr_arr.size and tr_rows.size:
             vi = voltage_complex[self._ac_transformer_plan_i]
@@ -19558,7 +19725,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             i_from = self._ac_transformer_plan_yff * vi + self._ac_transformer_plan_yft * vj
             i_to = self._ac_transformer_plan_ytf * vi + self._ac_transformer_plan_ytt * vj
             tr_cpos = np.asarray(getattr(self, "_ac_transformer_plan_current_pos", ()), dtype=np.int64)
-            if int(getattr(self, "n_switch_current", 0)) > 0 and tr_cpos.size == tr_rows.size:
+            if int(self.n_switch_current) > 0 and tr_cpos.size == tr_rows.size:
                 sz_mask = (tr_cpos >= 0) & (tr_cpos < switch_current.size)
                 if np.any(sz_mask):
                     i_ser = switch_current[tr_cpos[sz_mask].astype(np.intp, copy=False)]
@@ -19575,7 +19742,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             tr_arr[tr_rows, TRANSFORMER_COLS["j_q"]] = s_to.imag
             tr_arr[tr_rows, TRANSFORMER_COLS["j_c"]] = np.abs(i_to)
 
-        t3_rows = np.asarray(getattr(self, "_ac_three_winding_transformer_plan_rows", ()), dtype=np.intp)
+        t3_rows = np.asarray(self._ac_three_winding_transformer_plan_rows, dtype=np.intp)
         t3_arr = ppc.get("three_winding_transformer")
         if isinstance(t3_arr, np.ndarray) and t3_arr.size and t3_rows.size:
             vi3 = voltage_complex[self._ac_three_winding_transformer_plan_i]

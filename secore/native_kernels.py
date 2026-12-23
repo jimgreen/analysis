@@ -27,6 +27,16 @@ _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
 _NATIVE_STALE_REASON: list = [""]  # 过期二进制被拒绝时的原因（单元素列表便于原地更新）
 
+# 高频环境变量零分配快路径：直查底层 _data dict，避免 Windows 上 os.environ.get 每次 upper()+encode()+KeyError；
+# 同时校验 os.environ is _ENV_REF，100% 兼容 pytest monkeypatch.setenv / delenv / setattr(os, "environ", ...)
+_ENV_REF = os.environ
+_ENV_DATA = getattr(_ENV_REF, "_data", None)
+_ENV_NATIVE_KEY = (
+    _ENV_REF.encodekey("SE_NATIVE_KERNELS")
+    if (_ENV_DATA is not None and hasattr(_ENV_REF, "encodekey"))
+    else None
+)
+
 
 def _record_native_fallback(kernel_name: str, exc: Optional[object] = None) -> None:
     """记录原生微内核回退至纯 Python 路径的次数与最近异常信息，避免问题被完全静默掩盖。"""
@@ -53,12 +63,16 @@ def get_native_fallback_stats() -> Dict[str, Dict[str, object]]:
 
 def get_native_kernels_preference() -> str:
     """读取环境变量 ``SE_NATIVE_KERNELS``，支持 ``auto`` / ``on`` / ``off``。"""
-    raw = str(os.environ.get("SE_NATIVE_KERNELS", "auto") or "auto").strip().lower()
-    if raw in ("auto", "on", "off", "1", "0", "true", "false"):
-        if raw in ("on", "1", "true"):
-            return "on"
-        if raw in ("off", "0", "false"):
-            return "off"
+    if _ENV_NATIVE_KEY is not None and os.environ is _ENV_REF and _ENV_NATIVE_KEY not in _ENV_DATA:
+        return "auto"
+    raw = os.environ.get("SE_NATIVE_KERNELS")
+    if not raw:
+        return "auto"
+    val = str(raw).strip().lower()
+    if val in ("on", "1", "true"):
+        return "on"
+    if val in ("off", "0", "false"):
+        return "off"
     return "auto"
 
 
@@ -135,6 +149,8 @@ def _init_native_module() -> bool:
 
 def is_native_kernels_available() -> bool:
     """判断当前环境与环境变量配置下是否启用原生 C++17/OpenMP 微内核。"""
+    if _ENV_NATIVE_KEY is not None and os.environ is _ENV_REF and _ENV_NATIVE_KEY not in _ENV_DATA:
+        return _NATIVE_READY if _NATIVE_INIT_DONE else _init_native_module()
     pref = get_native_kernels_preference()
     if pref == "off":
         return False
@@ -1371,3 +1387,98 @@ def mask_pin_csc_and_free_diag_native(
     except Exception as exc:
         _record_native_fallback("mask_pin_csc_and_free_diag", exc)
         return None
+
+
+def scatter_2d_f_add_native(
+    b_pack: np.ndarray,
+    row_idx: np.ndarray,
+    col_idx: np.ndarray,
+    vals: np.ndarray,
+) -> bool:
+    """调用无 GIL C++17 核按序累加 ``b_pack[row_idx, col_idx] += vals``（0-ULP 替代 ``np.add.at``）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "scatter_2d_f_add", None)
+    if fn is None:
+        return False
+    try:
+        if (
+            not isinstance(b_pack, np.ndarray)
+            or b_pack.ndim != 2
+            or b_pack.dtype != np.float64
+            or b_pack.dtype.byteorder not in ("=", "|", "<" if np.little_endian else ">")
+            or not b_pack.flags.writeable
+        ):
+            return False
+        r_c = (
+            row_idx
+            if (isinstance(row_idx, np.ndarray) and row_idx.dtype in (np.int32, np.int64) and row_idx.flags.c_contiguous and row_idx.ndim == 1)
+            else _as_contig_int_index(row_idx)
+        )
+        c_c = (
+            col_idx
+            if (isinstance(col_idx, np.ndarray) and col_idx.dtype in (np.int32, np.int64) and col_idx.flags.c_contiguous and col_idx.ndim == 1)
+            else _as_contig_int_index(col_idx)
+        )
+        v_c = (
+            vals
+            if (isinstance(vals, np.ndarray) and vals.dtype == np.float64 and vals.flags.c_contiguous and vals.ndim == 1)
+            else np.ascontiguousarray(vals, dtype=np.float64).ravel()
+        )
+        return bool(fn(b_pack, r_c, c_c, v_c))
+    except Exception as exc:
+        _record_native_fallback("scatter_2d_f_add", exc)
+        return False
+
+
+def scatter_weighted_rows_add_native(
+    u_out: np.ndarray,
+    y_pack: np.ndarray,
+    dst_row: np.ndarray,
+    src_row: np.ndarray,
+    weights: np.ndarray,
+) -> bool:
+    """调用无 GIL C++17 核零分配按序累加 ``u_out[dst_row] += weights[:, None] * y_pack[src_row]``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "scatter_weighted_rows_add", None)
+    if fn is None:
+        return False
+    try:
+        native_bo = ("=", "|", "<" if np.little_endian else ">")
+        if (
+            not isinstance(u_out, np.ndarray)
+            or u_out.ndim != 2
+            or u_out.dtype != np.float64
+            or u_out.dtype.byteorder not in native_bo
+            or not u_out.flags.writeable
+        ):
+            return False
+        if (
+            not isinstance(y_pack, np.ndarray)
+            or y_pack.ndim != 2
+            or y_pack.dtype != np.float64
+            or y_pack.dtype.byteorder not in native_bo
+        ):
+            y_use = np.ascontiguousarray(y_pack, dtype=np.float64)
+        else:
+            y_use = y_pack
+        d_c = (
+            dst_row
+            if (isinstance(dst_row, np.ndarray) and dst_row.dtype in (np.int32, np.int64) and dst_row.flags.c_contiguous and dst_row.ndim == 1)
+            else _as_contig_int_index(dst_row)
+        )
+        s_c = (
+            src_row
+            if (isinstance(src_row, np.ndarray) and src_row.dtype in (np.int32, np.int64) and src_row.flags.c_contiguous and src_row.ndim == 1)
+            else _as_contig_int_index(src_row)
+        )
+        w_c = (
+            weights
+            if (isinstance(weights, np.ndarray) and weights.dtype == np.float64 and weights.flags.c_contiguous and weights.ndim == 1)
+            else np.ascontiguousarray(weights, dtype=np.float64).ravel()
+        )
+        return bool(fn(u_out, y_use, d_c, s_c, w_c))
+    except Exception as exc:
+        _record_native_fallback("scatter_weighted_rows_add", exc)
+        return False

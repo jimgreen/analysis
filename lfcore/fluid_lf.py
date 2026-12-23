@@ -69,6 +69,10 @@ class FluidLFResult:
 
 class FluidPowerFlowCalc:
     """Solve pressure, mass flow, and optional heat transport in one network."""
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _hydraulic_jac_plan_net_ref = None
+    heat_temperature_state = None
+    power_controlled_thermal_sources = None
 
     result_class = FluidLFResult
 
@@ -820,7 +824,7 @@ class FluidPowerFlowCalc:
             grp_sig,
         )
         key = (id(net), int(n_balance), int(n_reg), int(residual_size), int(self.hydraulic_state_count), edge_sig)
-        cached_ref = getattr(self, "_hydraulic_jac_plan_net_ref", None)
+        cached_ref = self._hydraulic_jac_plan_net_ref
         if (
             self._hydraulic_jac_plan_key == key
             and self._hydraulic_jac_plan is not None
@@ -2095,7 +2099,7 @@ class FluidPowerFlowCalc:
                         saved_sf = self.source_flow
                         saved_h = getattr(self, "enthalpy", None)
                         saved_t = getattr(self, "temperature", None)
-                        saved_hts = getattr(self, "heat_temperature_state", None)
+                        saved_hts = self.heat_temperature_state
                         saved_ts = getattr(self, "supply_temperature", None)
                         saved_tr = getattr(self, "return_temperature", None)
                         try:
@@ -2527,7 +2531,7 @@ class FluidPowerFlowCalc:
             return
 
         # 1b. 正向供热源出力为负（回水温度高于供水设定，热源实际在冷却）：常见于负荷不耗热、热量只能由热源吸收的非物理工况
-        power_controlled_set = set(int(p) for p in (getattr(self, "power_controlled_thermal_sources", None) or ()))
+        power_controlled_set = set(int(p) for p in (self.power_controlled_thermal_sources or ()))
         cp_med = float(net.medium.heat_capacity)
         for source_pos in np.flatnonzero(source_flow > rev_tol).tolist():
             if bool(net.source_is_storage[source_pos]) or int(source_pos) in power_controlled_set:
@@ -2566,7 +2570,7 @@ class FluidPowerFlowCalc:
             ):
                 receives[int(net.supply_temperature_state_by_node[net.exchanger_secondary_supply[exchanger_pos]])] = True
                 receives[int(net.return_temperature_state_by_node[net.exchanger_primary_return[exchanger_pos]])] = True
-        power_controlled = set(int(p) for p in (getattr(self, "power_controlled_thermal_sources", None) or ()))
+        power_controlled = set(int(p) for p in (self.power_controlled_thermal_sources or ()))
         anchor_states = set()
         for source_pos, flow in enumerate(source_flow.tolist()):
             injection = self._thermal_source_injection(source_pos, flow)

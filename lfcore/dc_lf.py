@@ -241,6 +241,28 @@ class DCPowerFlowCalc:
     母线电压按平均 ``v_set`` 确定，功率不平衡按规则分摊。SE 侧当前仍
     保持逐设备显式状态，不强制采用相同的硬分组结构。
     """
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _alive_node_lookup = None
+    _bus_pos_to_solver_pos = None
+    _collapsed_zero_branch_rows = None
+    _dcdc_loss_warning_tags = None
+    _defer_csc_pattern = False
+    _external_dc_bus_p_injection = None
+    _initial_flat_x = None
+    _network_writeback = None
+    _ppc_topology = None
+    _prepared_input_signature = None
+    _slack_nodes_cache = None
+    alive_node_dict = None
+    alive_nodes = None
+    dcdc_ctrl_j_share_dyn_idx = None
+    dcdc_eliminate_pj = False
+    dcdc_loss_denominator_eps = 1e-12
+    dcdc_loss_discriminant_eps = 1e-10
+    result_mode = None
+    skip_lf_result = False
+    slack_node_arr = None
+    slack_value_arr = None
 
     def __init__(
         self,
@@ -349,7 +371,7 @@ class DCPowerFlowCalc:
 
     def _alive_node_lookup_array(self):
         """Return a dense node-id to active solver-position lookup when possible."""
-        cached = getattr(self, "_alive_node_lookup", None)
+        cached = self._alive_node_lookup
         if cached is not None:
             return cached
         if self.alive_node_ids.size == 0:
@@ -375,7 +397,7 @@ class DCPowerFlowCalc:
             valid = (node_ids >= 0) & (node_ids < lookup.size)
             mapped[valid] = lookup[node_ids[valid]]
             return mapped
-        alive_dict = getattr(self, "alive_node_dict", None)
+        alive_dict = self.alive_node_dict
         if alive_dict:
             flat = mapped.ravel()
             for i_n, nid in enumerate(node_ids.ravel().tolist()):
@@ -385,9 +407,9 @@ class DCPowerFlowCalc:
     def _topology_terminal_solver_positions(self, key: str, count: int, *, require_distinct_solver: bool = False):
         if self.keep_node_objects:
             return None
-        topology = getattr(self, "_ppc_topology", None)
+        topology = self._ppc_topology
         device_topology = getattr(topology, "devices", {}).get(key) if topology is not None else None
-        solver_lookup = getattr(self, "_bus_pos_to_solver_pos", None)
+        solver_lookup = self._bus_pos_to_solver_pos
         if device_topology is None or solver_lookup is None or solver_lookup.size == 0:
             return None
         alive = np.asarray(getattr(device_topology, "alive_mask", np.zeros(int(count), dtype=bool)), dtype=bool)
@@ -414,9 +436,9 @@ class DCPowerFlowCalc:
     def _topology_single_solver_positions(self, key: str, count: int):
         if self.keep_node_objects:
             return None
-        topology = getattr(self, "_ppc_topology", None)
+        topology = self._ppc_topology
         device_topology = getattr(topology, "devices", {}).get(key) if topology is not None else None
-        solver_lookup = getattr(self, "_bus_pos_to_solver_pos", None)
+        solver_lookup = self._bus_pos_to_solver_pos
         if device_topology is None or solver_lookup is None or solver_lookup.size == 0:
             return None
         alive = np.asarray(getattr(device_topology, "alive_mask", np.zeros(int(count), dtype=bool)), dtype=bool)
@@ -445,7 +467,7 @@ class DCPowerFlowCalc:
     def _warn_dcdc_loss_condition(self, tag: str, count: int, detail_value: float) -> None:
         if count <= 0:
             return
-        warning_tags = getattr(self, "_dcdc_loss_warning_tags", None)
+        warning_tags = self._dcdc_loss_warning_tags
         if warning_tags is None:
             warning_tags = set()
             self._dcdc_loss_warning_tags = warning_tags
@@ -476,8 +498,8 @@ class DCPowerFlowCalc:
         b = vi2 * vj2
         c = vj2 * pi * (vi2 - self.dcdc_r1 * pi)
         raw_disc = b * b + 4.0 * a * c
-        disc_eps = float(getattr(self, "dcdc_loss_discriminant_eps", 1e-10))
-        denom_eps = float(getattr(self, "dcdc_loss_denominator_eps", 1e-12))
+        disc_eps = float(self.dcdc_loss_discriminant_eps)
+        denom_eps = float(self.dcdc_loss_denominator_eps)
         quad_mask = np.abs(a) > 1e-12
         infeasible_mask = quad_mask & (raw_disc < -disc_eps)
         self.last_dcdc_loss_discriminant = raw_disc
@@ -694,10 +716,10 @@ class DCPowerFlowCalc:
     @property
     def slack_nodes(self) -> Dict[int, float]:
         """按需返回松弛节点电压设定字典（兼容历史访问，热路径免分配）。"""
-        cached = getattr(self, "_slack_nodes_cache", None)
+        cached = self._slack_nodes_cache
         if cached is None:
-            node_arr = getattr(self, "slack_node_arr", None)
-            val_arr = getattr(self, "slack_value_arr", None)
+            node_arr = self.slack_node_arr
+            val_arr = self.slack_value_arr
             if node_arr is not None and val_arr is not None and len(node_arr):
                 cached = dict(zip(node_arr.tolist(), val_arr.tolist()))
             else:
@@ -1749,7 +1771,7 @@ class DCPowerFlowCalc:
         raw = self._dc_jac_raw_data
         if self._slice_len(self._dc_jac_dcdc_i_slice):
             raw[self._dc_jac_dcdc_i_slice] = self.dcdc_i_eq_data_jac
-        if self._slice_len(self._dc_jac_dcdc_j_slice) and not getattr(self, "dcdc_eliminate_pj", False):
+        if self._slice_len(self._dc_jac_dcdc_j_slice) and not self.dcdc_eliminate_pj:
             raw[self._dc_jac_dcdc_j_slice] = self.dcdc_j_eq_data_jac
         if self._slice_len(self._dc_jac_known_slice):
             raw[self._dc_jac_known_slice] = self.known_data_jac
@@ -1770,7 +1792,7 @@ class DCPowerFlowCalc:
         self._dc_jac_csr_indptr = np.zeros(self.total_eq + 1, dtype=np.int32)
         self._dc_jac_csr_data = np.array([], dtype=np.float64)
         self._dc_jac_csr_sum_plan = build_raw_sum_plan(self._dc_jac_raw_to_csr_pos, 0)
-        if getattr(self, "_defer_csc_pattern", False):
+        if self._defer_csc_pattern:
             self._dc_jac_raw_to_csc_pos = np.array([], dtype=np.intp)
             self._dc_jac_csc_indices = np.array([], dtype=np.int32)
             self._dc_jac_csc_indptr = np.zeros(self.total_vars + 1, dtype=np.int32)
@@ -1849,7 +1871,7 @@ class DCPowerFlowCalc:
 
         if self.N_dcdc:
             part_slice = self._dc_jac_dcdc_j_slice
-            if self._slice_len(part_slice) and getattr(self, "dcdc_eliminate_pj", False):
+            if self._slice_len(part_slice) and self.dcdc_eliminate_pj:
                 idx = self.dcdc_j_unknown_idx
                 data = raw[part_slice]
                 data[0::3] = terms["dcdc_dpj_dpi"][idx]
@@ -1877,7 +1899,7 @@ class DCPowerFlowCalc:
                 data[4::6] = -terms["dcdc_dpj_dvi"][s_ref]
                 data[5::6] = -terms["dcdc_dpj_dvj"][s_ref]
 
-            if not getattr(self, "dcdc_eliminate_pj", False):
+            if not self.dcdc_eliminate_pj:
                 vi = terms["dcdc_vi"]
                 vj = terms["dcdc_vj"]
                 pi = terms["dcdc_pi"]
@@ -1936,7 +1958,7 @@ class DCPowerFlowCalc:
         V = x[:self.N]
         phi = x[self.N:self.N + self.N_phi]
         if self.N_dcdc > 0:
-            dcdc_width = self.N_dcdc if getattr(self, "dcdc_eliminate_pj", False) else self.N_dcdc * 2
+            dcdc_width = self.N_dcdc if self.dcdc_eliminate_pj else self.N_dcdc * 2
             Pdc = x[self.N + self.N_phi:self.N + self.N_phi + dcdc_width]
         else:
             Pdc = np.array([])
@@ -1954,7 +1976,7 @@ class DCPowerFlowCalc:
         if self.N_dcdc:
             vi = V[self.dcdc_i]
             vj = V[self.dcdc_j]
-            if getattr(self, "dcdc_eliminate_pj", False):
+            if self.dcdc_eliminate_pj:
                 pi = Pdc
                 pj, dpj_dpi, dpj_dvi, dpj_dvj = self._dcdc_j_power_from_loss(pi, vi, vj)
             else:
@@ -2033,7 +2055,7 @@ class DCPowerFlowCalc:
             if self.dcdc_j_unknown_idx.size:
                 rows_parts.append(self.dcdc_j_eq_rows_jac)
                 cols_parts.append(self.dcdc_j_eq_cols_jac)
-                if getattr(self, "dcdc_eliminate_pj", False):
+                if self.dcdc_eliminate_pj:
                     idx = self.dcdc_j_unknown_idx
                     data = np.empty(3 * idx.size, dtype=np.float64)
                     data[0::3] = terms["dcdc_dpj_dpi"][idx]
@@ -2079,7 +2101,7 @@ class DCPowerFlowCalc:
                 rows_parts.append(self.dcdc_ctrl_j_dynamic_rows_jac)
                 cols_parts.append(self.dcdc_ctrl_j_dynamic_cols_jac)
                 data_parts.append(data)
-            if getattr(self, "dcdc_ctrl_j_share_dyn_idx", None) is not None and self.dcdc_ctrl_j_share_dyn_idx.size:
+            if self.dcdc_ctrl_j_share_dyn_idx is not None and self.dcdc_ctrl_j_share_dyn_idx.size:
                 s_idx = self.dcdc_ctrl_j_share_dyn_idx
                 s_ref = self.dcdc_ctrl_j_share_dyn_ref
                 s_data = np.empty(6 * s_idx.size, dtype=np.float64)
@@ -2093,7 +2115,7 @@ class DCPowerFlowCalc:
                 cols_parts.append(self.dcdc_ctrl_j_share_dyn_cols_jac)
                 data_parts.append(s_data)
 
-            if not getattr(self, "dcdc_eliminate_pj", False):
+            if not self.dcdc_eliminate_pj:
                 vi = terms["dcdc_vi"]
                 vj = terms["dcdc_vj"]
                 pi = terms["dcdc_pi"]
@@ -2194,7 +2216,7 @@ class DCPowerFlowCalc:
             )
             F[self.dcdc_eq_ctrl] = ctrl_values
 
-            if not getattr(self, "dcdc_eliminate_pj", False):
+            if not self.dcdc_eliminate_pj:
                 vi2 = terms["dcdc_vi2"]
                 vj2 = terms["dcdc_vj2"]
                 # 第二条方程保证两端端口功率与 r1/r2 损耗模型一致。
@@ -2234,7 +2256,7 @@ class DCPowerFlowCalc:
         V_final = x[:self.N]
         phi_final = x[self.N:self.N + self.N_phi] if self.N_phi > 0 else np.array([])
         if self.N_dcdc > 0:
-            dcdc_width = self.N_dcdc if getattr(self, "dcdc_eliminate_pj", False) else self.N_dcdc * 2
+            dcdc_width = self.N_dcdc if self.dcdc_eliminate_pj else self.N_dcdc * 2
             Pdc_final = x[self.N + self.N_phi:self.N + self.N_phi + dcdc_width]
         else:
             Pdc_final = np.array([])
@@ -2362,7 +2384,7 @@ class DCPowerFlowCalc:
         if self.N_dcdc:
             dcdc_vi = V_final[self.dcdc_i]
             dcdc_vj = V_final[self.dcdc_j]
-            if getattr(self, "dcdc_eliminate_pj", False):
+            if self.dcdc_eliminate_pj:
                 dcdc_i_p = Pdc_final
                 dcdc_j_p = self._dcdc_j_power_from_loss(dcdc_i_p, dcdc_vi, dcdc_vj)[0]
             else:
@@ -2513,7 +2535,7 @@ class DCPowerFlowCalc:
                 miss_v.append(v_r)
         # 纳入两端缩并至同超级母线的零/小电阻直流线路，与并联闭合开关联合分流
         collapsed_br_set: set[int] = set()
-        col_br_rows = getattr(self, "_collapsed_zero_branch_rows", None)
+        col_br_rows = self._collapsed_zero_branch_rows
         if col_br_rows is not None and len(col_br_rows) > 0 and branch.size:
             bi_all = _map_bus_rows(branch[:, DC_BRANCH_COLS["i_node"]])
             bj_all = _map_bus_rows(branch[:, DC_BRANCH_COLS["j_node"]])
@@ -2595,7 +2617,7 @@ class DCPowerFlowCalc:
                     np.add.at(p_net, ir[oki], -dcdc[dr[oki], DC_DCDC_COLS["i_p"]])
                 if np.any(okj):
                     np.add.at(p_net, jr[okj], -dcdc[dr[okj], DC_DCDC_COLS["j_p"]])
-        ext_bus_p = getattr(self, "_external_dc_bus_p_injection", None)
+        ext_bus_p = self._external_dc_bus_p_injection
         if ext_bus_p is not None:
             ep_arr = np.asarray(ext_bus_p, dtype=np.float64)
             if ep_arr.size == n_bus:
@@ -2648,7 +2670,7 @@ class DCPowerFlowCalc:
                 branch[r_idx, DC_BRANCH_COLS["current"]] = float(i_flows[k_idx])
     def _write_ppc_result_to_network(self) -> None:
         """Copy ppc results back to an optional DCPowerNetwork object."""
-        network = getattr(self, "_network_writeback", None)
+        network = self._network_writeback
         if network is None or not self.result:
             return
 
@@ -2709,7 +2731,7 @@ class DCPowerFlowCalc:
                 return
             if not dev_list:
                 return
-            topo = getattr(self, "_ppc_topology", None)
+            topo = self._ppc_topology
             topo_devs = getattr(topo, "devices", None) if topo is not None else None
             topo_rec = topo_devs.get(key) if isinstance(topo_devs, dict) else None
             topo_alive_arr = (
@@ -3022,7 +3044,7 @@ class DCPowerFlowCalc:
             node_id = int(node_id)
             if 0 <= pos < self.N and (node_ids[pos] < 0 or node_id < node_ids[pos]):
                 node_ids[pos] = node_id
-        if np.any(node_ids < 0) and getattr(self, "alive_nodes", None):
+        if np.any(node_ids < 0) and self.alive_nodes:
             for pos, node in enumerate(self.alive_nodes[: self.N]):
                 if node_ids[pos] < 0:
                     node_ids[pos] = int(getattr(node, "idx", pos))
@@ -3057,7 +3079,7 @@ class DCPowerFlowCalc:
         # 这是 array 模式能省下 0.4-0.5s 的关键: 30k 节点逐设备 setattr 循环被跳过。
         if self.result_mode != "array":
             self._write_ppc_result_to_network()
-        if self.result_mode != "array" and not getattr(self, "skip_lf_result", False):
+        if self.result_mode != "array" and not self.skip_lf_result:
             self.lf_result = self._build_lf_result()
         else:
             self.lf_result = None
@@ -3066,13 +3088,13 @@ class DCPowerFlowCalc:
     def write_array_result_to_network(self, network=None) -> None:
         """Copy array results to a DC network without rebuilding solver state."""
         if network is None:
-            network = getattr(self, "_network_writeback", None)
+            network = self._network_writeback
         if network is None or not self.result:
             return
         if getattr(network, "_lf_lightweight", False):
             network.result = self.result
             return
-        previous = getattr(self, "_network_writeback", None)
+        previous = self._network_writeback
         self._network_writeback = network
         try:
             self._write_ppc_result_to_network()
@@ -3100,7 +3122,7 @@ class DCPowerFlowCalc:
         need_reprepare = False
         if result_mode is not None:
             new_mode = self._normalize_result_mode(result_mode)
-            if new_mode != getattr(self, "result_mode", None):
+            if new_mode != self.result_mode:
                 need_reprepare = True
                 self.result_mode = new_mode
                 self._cache_csr_jacobian_pattern = False
@@ -3109,7 +3131,7 @@ class DCPowerFlowCalc:
         try:
             if (
                 need_reprepare or self.x.size == 0 or self.G is None
-                or getattr(self, "_prepared_input_signature", None) != lf_input_signature(self.ppc)
+                or self._prepared_input_signature != lf_input_signature(self.ppc)
             ):
                 self.prepare()
             return self._run_newton_raphson()
@@ -3152,7 +3174,7 @@ class DCPowerFlowCalc:
             v_idx = np.asarray(self.unknown_nodes, dtype=np.int64) if hasattr(self, "unknown_nodes") else np.arange(self.N, dtype=np.int64)
             lm_starts = [x_start]
             # 优先复用 prepare() 生成的完整标准高电压初值（保留平衡机零阻抗等电位传播与 DCDC 功率初值）
-            init_flat = getattr(self, "_initial_flat_x", None)
+            init_flat = self._initial_flat_x
             if isinstance(init_flat, np.ndarray) and init_flat.size == x_start.size:
                 x_flat = init_flat.copy()
             else:

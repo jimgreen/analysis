@@ -1109,6 +1109,17 @@ class HybridPowerFlowCalc:
     每次迭代只做一次联合线性求解。仅当耦合表给出能量换算因子时才增加
     跨域控制状态和能量平衡方程，否则保留为已校验的端点关联。
     """
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _dcac_result_table = None
+    _fixed_fluid_endpoint_targets = None
+    _global_jac_ac_uses_raw = False
+    _global_jac_dc_uses_raw = False
+    _last_row_fp_floor = None
+    _last_row_inv_scale = None
+    _saved_fluid_endpoint_values = None
+    base_mva = 100.0
+    dcac_devices = ()
+    skip_lf_result = False
 
     def __init__(
         self,
@@ -1594,7 +1605,7 @@ class HybridPowerFlowCalc:
 
     def _restore_fixed_fluid_endpoint_values(self) -> None:
         """恢复多能耦合准备阶段覆写过的流体固定端点初值，防止重复准备或二次求解污染原网络。"""
-        saved = getattr(self, "_saved_fluid_endpoint_values", None)
+        saved = self._saved_fluid_endpoint_values
         if not saved:
             return
         for (domain, kind, device_pos), (solver_pos, orig_val) in list(saved.items()):
@@ -1616,7 +1627,7 @@ class HybridPowerFlowCalc:
 
     def _reapply_fixed_fluid_endpoint_values(self) -> None:
         """在同实例二次 run() 时重施准备阶段记录的固定流体端点目标值，确保复跑一致性。"""
-        targets = getattr(self, "_fixed_fluid_endpoint_targets", None)
+        targets = self._fixed_fluid_endpoint_targets
         if not targets:
             return
         for endpoint, target_val in targets.values():
@@ -1625,13 +1636,13 @@ class HybridPowerFlowCalc:
     def _set_fixed_fluid_endpoint_value(self, endpoint, value: float, *, record_target: bool = True) -> None:
         network = self.fluid_calcs[endpoint.domain].network
         value = float(value)
-        saved = getattr(self, "_saved_fluid_endpoint_values", None)
+        saved = self._saved_fluid_endpoint_values
         if saved is None:
             saved = {}
             self._saved_fluid_endpoint_values = saved
         snap_key = (str(endpoint.domain), str(endpoint.kind), int(endpoint.device_pos))
         if record_target:
-            targets = getattr(self, "_fixed_fluid_endpoint_targets", None)
+            targets = self._fixed_fluid_endpoint_targets
             if targets is None:
                 targets = {}
                 self._fixed_fluid_endpoint_targets = targets
@@ -4121,11 +4132,11 @@ class HybridPowerFlowCalc:
 
     def _sub_jacobian_cached_values(self, calc, is_dc=False):
         """Return values aligned with the raw/CSC pattern selected above."""
-        if is_dc and getattr(self, "_global_jac_dc_uses_raw", False):
+        if is_dc and self._global_jac_dc_uses_raw:
             data = getattr(calc, "_dc_jac_raw_data", None)
             if data is not None and np.asarray(data).size:
                 return np.asarray(data, dtype=np.float64)
-        if (not is_dc) and getattr(self, "_global_jac_ac_uses_raw", False):
+        if (not is_dc) and self._global_jac_ac_uses_raw:
             full_data = getattr(calc, "full_jac_raw_data", None)
             if full_data is not None and np.asarray(full_data).size:
                 return np.asarray(full_data, dtype=np.float64)
@@ -4573,7 +4584,7 @@ class HybridPowerFlowCalc:
         dc_f = dc_j = None
         if self.ac_calc is not None:
             if return_jacobian:
-                ac_sub_fmt = "raw" if getattr(self, "_global_jac_ac_uses_raw", False) else "csc"
+                ac_sub_fmt = "raw" if self._global_jac_ac_uses_raw else "csc"
                 ac_f, ac_j = self.ac_calc._build_newton_system(
                     ac_x,
                     return_jacobian=False,
@@ -4593,7 +4604,7 @@ class HybridPowerFlowCalc:
                 ac_j = self.ac_calc._get_jacobi_work(ac_x)
         if self.dc_calc is not None:
             if return_jacobian:
-                dc_sub_fmt = "raw" if getattr(self, "_global_jac_dc_uses_raw", False) else "csc"
+                dc_sub_fmt = "raw" if self._global_jac_dc_uses_raw else "csc"
                 dc_f, dc_j = self.dc_calc._build_newton_system(
                     dc_x,
                     return_jacobian=False,
@@ -4673,7 +4684,7 @@ class HybridPowerFlowCalc:
         if self.ac_calc is not None:
             ac = self.ac_calc
             need_matrix = self.global_jac_raw_data.size == 0
-            ac_sub_fmt = "raw" if (not need_matrix and getattr(self, "_global_jac_ac_uses_raw", False)) else "csc"
+            ac_sub_fmt = "raw" if (not need_matrix and self._global_jac_ac_uses_raw) else "csc"
             theta, V, phi_re, phi_im = ac._extract_state_vars(ac_x, update_cache=False)
             ac_j = ac._get_jacobi_from_cached_state(
                 theta,
@@ -4691,7 +4702,7 @@ class HybridPowerFlowCalc:
         if self.dc_calc is not None:
             dc = self.dc_calc
             need_matrix = self.global_jac_raw_data.size == 0
-            dc_sub_fmt = "raw" if (not need_matrix and getattr(self, "_global_jac_dc_uses_raw", False)) else "csc"
+            dc_sub_fmt = "raw" if (not need_matrix and self._global_jac_dc_uses_raw) else "csc"
             terms = getattr(dc, "_last_terms", None)
             if terms is None:
                 terms = dc._eval_newton_terms(dc.G, dc_x)
@@ -4965,7 +4976,7 @@ class HybridPowerFlowCalc:
         if self.result_mode == "full":
             self._set_array_result(ac_result, dc_result)
             self.lf_result = (
-                None if getattr(self, "skip_lf_result", False) else self._build_lf_result()
+                None if self.skip_lf_result else self._build_lf_result()
             )
         elif self.result_mode == "array":
             self._set_array_result(ac_result, dc_result)
@@ -6274,7 +6285,7 @@ class HybridPowerFlowCalc:
         if self.dc_calc is not None and dc_net is not None and self.dc_calc.result:
             self.dc_calc.write_array_result_to_network(dc_net)
         # 同步回写 DCAC 换流器潮流解（同时覆盖 PPC 轻量化容器与对象列表双路径）
-        dcac_res_tbl = getattr(self, "_dcac_result_table", None)
+        dcac_res_tbl = self._dcac_result_table
         dcac_target = getattr(target, "dcac_converters", None)
         if dcac_res_tbl is not None and dcac_target is not None:
             if hasattr(dcac_target, "ppc") and isinstance(dcac_target.ppc, dict):
@@ -6487,9 +6498,9 @@ class HybridPowerFlowCalc:
                                     self.normF = new_glob_inf
             except (RuntimeError, ValueError, ArithmeticError):
                 pass
-        fp_fl_wb = getattr(self, "_last_row_fp_floor", None)
-        row_inv_wb = getattr(self, "_last_row_inv_scale", None)
-        kw_to_pu_wb = float(getattr(self, "_last_kw_to_pu_scale", 1.0 / (max(float(getattr(self, "base_mva", 100.0)), 1.0) * 1000.0)))
+        fp_fl_wb = self._last_row_fp_floor
+        row_inv_wb = self._last_row_inv_scale
+        kw_to_pu_wb = float(getattr(self, "_last_kw_to_pu_scale", 1.0 / (max(float(self.base_mva), 1.0) * 1000.0)))
         for name, calc in self.fluid_calcs.items():
             state = x[self.fluid_state_slices[name]]
             eq_sl_wb = self.fluid_eq_slices[name]
@@ -6669,7 +6680,7 @@ class HybridPowerFlowCalc:
             return
 
         self._set_array_result(ac_result, dc_result, dcac_result)
-        skip_lf_result = getattr(self, "skip_lf_result", False)
+        skip_lf_result = self.skip_lf_result
         if self.ac_calc is not None:
             self._write_ac_ppc_result_to_network()
         if self.dc_calc is not None:
@@ -6725,7 +6736,7 @@ class HybridPowerFlowCalc:
             ac_node_ids_arr = None
             if self._converter_ppc_mode and dcac_tbl is not None and dcac_tbl.size and self.dcac_row_pos.size == self.N_dcac:
                 ac_node_ids_arr = dcac_tbl[self.dcac_row_pos, DCAC_COLS["ac_node"]]
-            elif not self._converter_ppc_mode and len(getattr(self, "dcac_devices", ())) == self.N_dcac:
+            elif not self._converter_ppc_mode and len(self.dcac_devices) == self.N_dcac:
                 ac_node_ids_arr = np.asarray([int(c.ac_node) for c in self.dcac_devices], dtype=np.int64)
             if ac_node_ids_arr is not None:
                 ac_node_rows = self.ac_calc._ppc_node_rows(ac_node_ids_arr, allow_missing=True)
@@ -6766,7 +6777,7 @@ class HybridPowerFlowCalc:
             dc_nids = None
             if self._converter_ppc_mode and dcac_tbl is not None and dcac_tbl.size and self.dcac_row_pos.size == self.N_dcac:
                 dc_nids = dcac_tbl[self.dcac_row_pos, DCAC_COLS["dc_node"]].astype(np.int64, copy=False).tolist()
-            elif not self._converter_ppc_mode and len(getattr(self, "dcac_devices", ())) == self.N_dcac:
+            elif not self._converter_ppc_mode and len(self.dcac_devices) == self.N_dcac:
                 dc_nids = [int(c.dc_node) for c in self.dcac_devices]
             if dc_nids is not None:
                 id_to_r = {int(bid): r for r, bid in enumerate(dc_bus_tbl[:, DC_BUS_COLS["idx"]].astype(np.int64, copy=False).tolist())}
@@ -6796,7 +6807,7 @@ class HybridPowerFlowCalc:
             ac_x, dc_x, _dcac_x = self._split_x(self.x)
             _theta, ac_V, dc_V = self._cached_state_values(ac_x, dc_x)
 
-        dcac_table = getattr(self, "_dcac_result_table", None)
+        dcac_table = self._dcac_result_table
         if dcac_table is None:
             dcac_table = ppc.get("dcac")
         if dcac_table is not None and dcac_table.size:

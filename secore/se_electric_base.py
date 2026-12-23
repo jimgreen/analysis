@@ -152,12 +152,43 @@ class _PackedMeasurementKeyCache:
 
 class BaseElectricStateEstimator:
     """AC / DC / Hybrid 电侧状态估计器公共生命周期基类。"""
+    # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
+    _ac_sub_estimator = None
+    _active_lower_normal_plan = None
+    _active_measurement_code_pos_cache = None
+    _active_measurement_key_set_cache = None
+    _active_measurement_key_sorted_array_cache = None
+    _active_measurement_plan_tables_cache = None
+    _array_only_estimate_result = False
+    _array_only_runtime = False
+    _bad_data_fast_final_verify = False
+    _bdr_bucket_scale_memory = None
+    _bdr_iter_accum = None
+    _bdr_update_scale_memory = False
+    _dc_sub_estimator = None
+    _dual_tie_voltage_src_pos = ()
+    _effective_pseudo_pq_weight_cache = None
+    _excluded_reference_idx = None
+    _last_bad_data_cache = None
+    _last_estimate_aat_runtime = None
+    _observability_matrix_cache = None
+    _prepared = False
+    _raw_input_max_idx = 0
+    _real_voltage_observation_pos_mask_cache = None
+    _real_voltage_observed_solver_pos_mask_cache = None
+    _skip_post_bdr_factor_refresh = False
+    _state_meta_arrays = None
+    _weak_direction_candidate_jacobian_cache = None
+    active_measurement_rows = None
+    params = None
+    pseudo_measurement_weight_pq = 0.01
+    voltage_floor = 0.0
 
     _bdr_enable_scale_memory: bool = True
     _estimator_label: str = "Electric SE"
 
     def _state_meta_arrays_ref(self) -> Dict[str, np.ndarray]:
-        arrays = getattr(self, "_state_meta_arrays", None)
+        arrays = self._state_meta_arrays
         if arrays is None:
             arrays = self._build_state_meta_arrays()
             self._state_meta_arrays = arrays
@@ -245,14 +276,14 @@ class BaseElectricStateEstimator:
         return self._active_measurement_plan_tables_ref()[plan_name]
 
     def _active_measurement_plan_tables_ref(self) -> Dict[str, MeasurementPlanTable]:
-        plan_tables = getattr(self, "_active_measurement_plan_tables_cache", None)
+        plan_tables = self._active_measurement_plan_tables_cache
         if plan_tables is None:
             plan_tables = self._active_measurement_plan_tables(self._active_measurement_table_ref())
             self._active_measurement_plan_tables_cache = plan_tables
         return plan_tables
 
     def _measurement_plan_tables_are_active(self, plan_tables: Dict[str, MeasurementPlanTable]) -> bool:
-        return plan_tables is getattr(self, "_active_measurement_plan_tables_cache", None)
+        return plan_tables is self._active_measurement_plan_tables_cache
 
     @classmethod
     def _common_measurement_plan_table(cls, plan_tables) -> MeasurementPlanTable:
@@ -315,8 +346,8 @@ class BaseElectricStateEstimator:
         if int(getattr(self, "n_state", 0)) < _AAT_NORMAL_SOLVER_MIN_STATE:
             return False
         return bool(
-            getattr(self, "_array_only_runtime", False)
-            or getattr(self, "_array_only_estimate_result", False)
+            self._array_only_runtime
+            or self._array_only_estimate_result
         )
 
     def _observability_matrix_cache_for(
@@ -325,7 +356,7 @@ class BaseElectricStateEstimator:
         measurements: Sequence[Measurement],
         x: np.ndarray,
     ):
-        cache = getattr(self, "_observability_matrix_cache", None)
+        cache = self._observability_matrix_cache
         if cache is None or cache.get("result") is not result:
             return None
         if cache.get("measurements") is not measurements:
@@ -340,7 +371,7 @@ class BaseElectricStateEstimator:
         self,
         result: Optional[ObservabilityResult],
     ) -> None:
-        cache = getattr(self, "_observability_matrix_cache", None)
+        cache = self._observability_matrix_cache
         if cache is None or cache.get("result") is not result:
             return
         lower_normal_plan = cache.get("lower_normal_plan")
@@ -531,7 +562,7 @@ class BaseElectricStateEstimator:
 
     def _active_measurement_key_array_ref(self) -> np.ndarray:
         """Return active measurement keys as an int64 array for vectorized membership checks."""
-        code_cache = getattr(self, "_active_measurement_code_pos_cache", None)
+        code_cache = self._active_measurement_code_pos_cache
         if code_cache is not None and code_cache is not getattr(self, "_active_measurement_keys", None):
             key_array = self._measurement_key_array_from_cache(code_cache)
             self._active_measurement_key_array_cache = key_array
@@ -551,7 +582,7 @@ class BaseElectricStateEstimator:
     def _active_measurement_key_sorted_array_ref(self) -> np.ndarray:
         """Return active measurement keys sorted once for repeated vector membership probes."""
         key_array = self._active_measurement_key_array_ref()
-        sorted_cache = getattr(self, "_active_measurement_key_sorted_array_cache", None)
+        sorted_cache = self._active_measurement_key_sorted_array_cache
         if (
             isinstance(sorted_cache, tuple)
             and len(sorted_cache) == 2
@@ -566,7 +597,7 @@ class BaseElectricStateEstimator:
     def _active_measurement_key_set_ref(self) -> set:
         """Return active measurement keys as a Python set for O(1) single-key membership probes."""
         key_array = self._active_measurement_key_array_ref()
-        cached = getattr(self, "_active_measurement_key_set_cache", None)
+        cached = self._active_measurement_key_set_cache
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is key_array:
             return cached[1]
         keys = np.asarray(key_array, dtype=np.int64).reshape(-1)
@@ -748,7 +779,7 @@ class BaseElectricStateEstimator:
             and cholmod_lower_csc_available()
             and not self._aat_normal_solver_enabled()
         ):
-            lower_normal_plan = getattr(self, "_active_lower_normal_plan", None)
+            lower_normal_plan = self._active_lower_normal_plan
             if lower_normal_plan is not None and not lower_normal_plan.matches(H):
                 lower_normal_plan = None
             if lower_normal_plan is None:
@@ -757,7 +788,7 @@ class BaseElectricStateEstimator:
                 if start is not None:
                     profile_key = (
                         "solve.lower_normal_plan_build"
-                        if bool(getattr(self, "_prepared", False))
+                        if bool(self._prepared)
                         else "init.lower_normal_plan_build"
                     )
                     self._record_profile_time(profile_key, time.perf_counter() - start)
@@ -828,7 +859,7 @@ class BaseElectricStateEstimator:
         direction = observability_weak_direction(H, self.n_state, observability.weak_states)
         if direction.size != self.n_state or not np.any(direction):
             return np.arange(min(int(max_add), candidate_count), dtype=np.int64)
-        cache = getattr(self, "_weak_direction_candidate_jacobian_cache", None)
+        cache = self._weak_direction_candidate_jacobian_cache
         table = getattr(candidates, "table", None)
         cache_key = (id(candidates), id(table), len(candidates), self.n_state)
         candidate_h = None
@@ -915,14 +946,14 @@ class BaseElectricStateEstimator:
 
     def _reference_sample_mask(self, table: MeasurementTable, valid: np.ndarray) -> np.ndarray:
         """只排除参考选择的样本，保留原始量测和预筛统计。"""
-        excluded = getattr(self, "_excluded_reference_idx", None)
+        excluded = self._excluded_reference_idx
         if excluded is None:
             return valid
         return valid & ~np.isin(table.idx, excluded)
 
     def _restore_reference_inputs(self) -> bool:
         # 上一次剔除后的状态布局供结果回代使用。新一轮求解从原始输入开始。
-        if getattr(self, "_excluded_reference_idx", None) is None:
+        if self._excluded_reference_idx is None:
             return False
         self.prepare(network=self.network, measurements=copy_meas_ppc(self.meas_ppc))
         return True
@@ -930,7 +961,7 @@ class BaseElectricStateEstimator:
     def _fixed_voltage_references(self):
         return tuple(
             getattr(side, "ref_voltages", {})
-            for side in (self, getattr(self, "_ac_sub_estimator", None), getattr(self, "_dc_sub_estimator", None))
+            for side in (self, self._ac_sub_estimator, self._dc_sub_estimator)
         )
 
     def _refit_after_reference_removal(self, result, removed, verbose):
@@ -953,7 +984,7 @@ class BaseElectricStateEstimator:
         replacement.prepare()
         if replacement._fixed_voltage_references() == self._fixed_voltage_references():
             return result
-        replacement._array_only_estimate_result = getattr(self, "_array_only_estimate_result", False)
+        replacement._array_only_estimate_result = self._array_only_estimate_result
         retained = TableBackedMeasurementList(result.measurement_table, normalized=True)
         refit = replacement.estimate(measurements=retained, verbose=verbose)
         if (
@@ -986,9 +1017,9 @@ class BaseElectricStateEstimator:
         verbose: bool = False,
     ) -> Tuple[EstimateResult, List[BadDataItem]]:
         self._restore_reference_inputs()
-        prev_acc = getattr(self, "_bdr_iter_accum", None)
-        prev_mem = getattr(self, "_bdr_bucket_scale_memory", None)
-        prev_upd = getattr(self, "_bdr_update_scale_memory", False)
+        prev_acc = self._bdr_iter_accum
+        prev_mem = self._bdr_bucket_scale_memory
+        prev_upd = self._bdr_update_scale_memory
         acc = [0, 0]
         self._bdr_iter_accum = acc
         self._bdr_bucket_scale_memory = new_bdr_scale_memory()
@@ -1019,7 +1050,7 @@ class BaseElectricStateEstimator:
         """返回硬物理约束及估计器内部自动合成伪量测的不可删保护掩码（保留外部输入伪量测的可辨识性）。"""
         del is_multi_energy
         prot = measurement_table_bad_data_protected_mask(table)
-        max_raw = int(getattr(self, "_raw_input_max_idx", 0))
+        max_raw = int(self._raw_input_max_idx)
         idx_arr = np.asarray(table.idx, dtype=np.int64)
         if idx_arr.size == prot.size:
             st_arr = measurement_table_status_code(table)
@@ -1055,7 +1086,7 @@ class BaseElectricStateEstimator:
                 result,
                 bad_items=bad_items,
                 all_measurement_table=all_table,
-                active_source_rows=getattr(self, "active_measurement_rows", None),
+                active_source_rows=self.active_measurement_rows,
                 prefilter_reasons=prefilter_reasons,
             )
             return self.se_result
@@ -1064,7 +1095,7 @@ class BaseElectricStateEstimator:
             bad_items=bad_items,
             normalized_residual=normalized_residual,
             all_measurement_table=all_table,
-            active_source_rows=getattr(self, "active_measurement_rows", None),
+            active_source_rows=self.active_measurement_rows,
             prefilter_reasons=prefilter_reasons,
         )
         return self.se_result
@@ -1123,9 +1154,9 @@ class BaseElectricStateEstimator:
             observability = self.observability_analysis()
         self.observability_result = observability
         removed: List[BadDataItem] = []
-        previous_array_only = bool(getattr(self, "_array_only_estimate_result", False))
-        previous_fast_verify = bool(getattr(self, "_bad_data_fast_final_verify", False))
-        previous_skip_post_refresh = bool(getattr(self, "_skip_post_bdr_factor_refresh", False))
+        previous_array_only = bool(self._array_only_estimate_result)
+        previous_fast_verify = bool(self._bad_data_fast_final_verify)
+        previous_skip_post_refresh = bool(self._skip_post_bdr_factor_refresh)
         self._array_only_estimate_result = bool(array_only_estimate_result)
         self._bad_data_fast_final_verify = mode in ("array", "none")
         self._skip_post_bdr_factor_refresh = bool(skip_bad_data)
@@ -1155,7 +1186,7 @@ class BaseElectricStateEstimator:
             bad_items: List[BadDataItem] = []
             normalized = np.array([], dtype=np.float64)
         else:
-            cached_bad = getattr(self, "_last_bad_data_cache", None)
+            cached_bad = self._last_bad_data_cache
             if (
                 isinstance(cached_bad, tuple)
                 and len(cached_bad) >= 4
@@ -1185,7 +1216,7 @@ class BaseElectricStateEstimator:
                 parts.append((pos, getattr(self, prefix + "_val"), getattr(self, prefix + "_weight")))
 
         # 同一拓扑母线只计一次，跨母线时对端沿用原量测权重。
-        src = np.asarray(getattr(self, "_dual_tie_voltage_src_pos", ()), dtype=np.int64)
+        src = np.asarray(self._dual_tie_voltage_src_pos, dtype=np.int64)
         if src.size:
             other = self._dual_tie_voltage_oth_pos
             comp = np.asarray(component_by_pos, dtype=np.int64)
@@ -1202,13 +1233,13 @@ class BaseElectricStateEstimator:
 
     def _effective_voltage_min(self) -> float:
         """统一有效电压盒下界（取 voltage_floor 与 voltage_min 的较大者，防止活跃集、KKT 与 ALM 口径分裂）。"""
-        v_floor = float(getattr(self, "voltage_floor", 0.0) or 0.0)
+        v_floor = float(self.voltage_floor or 0.0)
         v_min = float(getattr(self, "voltage_min", v_floor) or v_floor)
         return max(v_floor, v_min)
 
     def _effective_pseudo_quota_max(self) -> Optional[int]:
         """统一读取估计器的伪量测配额上限（优先尊重实例覆写，其次 params 配置；<=0 返回 None）。"""
-        params = getattr(self, "params", None)
+        params = self.params
         p_val = getattr(params, "targeted_pseudo_measurement_max", None) if params is not None else None
         inst_val = getattr(self, "targeted_pseudo_measurement_max", None)
         raw = inst_val if inst_val is not None else p_val
@@ -1226,7 +1257,7 @@ class BaseElectricStateEstimator:
         self._last_adaptive_bad_threshold = None
         self._last_bad_data_cache = None
         self._last_unmasked_pseudo_rows = set()
-        rt = getattr(self, "_last_estimate_aat_runtime", None)
+        rt = self._last_estimate_aat_runtime
         if isinstance(rt, tuple) and len(rt) >= 1 and rt[0] is not None and hasattr(rt[0], "invalidate_cached_factor"):
             rt[0].invalidate_cached_factor()
 
@@ -1236,13 +1267,13 @@ class BaseElectricStateEstimator:
 
     def _real_voltage_observed_solver_pos_mask(self) -> np.ndarray:
         """返回被真实电压量测直接或经零阻抗连通分量覆盖的求解器节点位置掩码（AC / DC 共享）。"""
-        observed_pos_mask = getattr(self, "_real_voltage_observation_pos_mask_cache", None)
+        observed_pos_mask = self._real_voltage_observation_pos_mask_cache
         n_nodes = int(getattr(self, "n_nodes", 0))
         comp_by_pos_ref = getattr(self, "zero_tie_component_by_pos", None)
         comp_offsets_ref = getattr(self, "zero_tie_component_offsets", None)
         can_cache = isinstance(observed_pos_mask, np.ndarray) and int(observed_pos_mask.size) == n_nodes
         if can_cache:
-            cache = getattr(self, "_real_voltage_observed_solver_pos_mask_cache", None)
+            cache = self._real_voltage_observed_solver_pos_mask_cache
             if (
                 isinstance(cache, tuple)
                 and len(cache) == 5
@@ -1472,7 +1503,7 @@ class BaseElectricStateEstimator:
 
     def _effective_pseudo_pq_weight(self) -> float:
         """按当前实测有效功率量级计算无量纲归零功率伪量测安全弱权重，防止重载系统中 z=0 伪量测产生 >10σ 假拉力。"""
-        base_w = float(getattr(self, "pseudo_measurement_weight_pq", 0.01))
+        base_w = float(self.pseudo_measurement_weight_pq)
         if not np.isfinite(base_w) or base_w <= 1.0e-6:
             return base_w
         base_table = None
@@ -1486,7 +1517,7 @@ class BaseElectricStateEstimator:
         if base_table is None or getattr(base_table, "idx", None) is None or int(base_table.idx.size) == 0:
             return base_w
         cache_key = (obj_id_key(base_table), int(base_table.idx.size), base_w)
-        cached = getattr(self, "_effective_pseudo_pq_weight_cache", None)
+        cached = self._effective_pseudo_pq_weight_cache
         if (
             isinstance(cached, tuple)
             and len(cached) == 3
