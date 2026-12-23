@@ -5701,6 +5701,503 @@ static PyObject* py_scatter_weighted_rows_add(PyObject*, PyObject* args) {
     Py_RETURN_TRUE;
 }
 
+// ============================================================================
+// 27. C++17 无 GIL 多能分域一致阻尼度量单遍核（0-ULP 替代 Python 分块循环与万次 np.median）
+// ============================================================================
+static inline bool positive_median_gt_1e6(
+    const double* arr,
+    int64_t s,
+    int64_t e,
+    std::vector<double>& scratch,
+    double& med_out
+) {
+    scratch.clear();
+    for (int64_t i = s; i < e; ++i) {
+        const double v = arr[i];
+        if (v > 1.0e-6) {
+            scratch.push_back(v);
+        }
+    }
+    const size_t m = scratch.size();
+    if (m == 0) {
+        med_out = 0.0;
+        return false;
+    }
+    const size_t mid = m / 2;
+    std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid), scratch.end());
+    const double hi = scratch[mid];
+    if ((m & 1U) != 0U) {
+        med_out = hi;
+    } else {
+        double lo = scratch[0];
+        for (size_t i = 1; i < mid; ++i) {
+            if (scratch[i] > lo) {
+                lo = scratch[i];
+            }
+        }
+        med_out = 0.5 * (lo + hi);
+    }
+    return true;
+}
+
+static PyObject* py_me_domain_consistent_damp_diag(PyObject*, PyObject* args) {
+    PyObject *obj_dm = nullptr, *obj_dg = nullptr;
+    PyObject *obj_ps = nullptr, *obj_pe = nullptr;
+    PyObject *obj_bs = nullptr, *obj_be = nullptr;
+    PyObject *obj_bo = nullptr, *obj_bp = nullptr;
+    PyObject *obj_out = nullptr, *obj_pm = nullptr, *obj_ph = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOOOO",
+            &obj_dm, &obj_dg,
+            &obj_ps, &obj_pe,
+            &obj_bs, &obj_be, &obj_bo, &obj_bp,
+            &obj_out, &obj_pm, &obj_ph)) {
+        return nullptr;
+    }
+    PyBufGuard g_dm, g_dg, g_ps, g_pe, g_bs, g_be, g_bo, g_bp, g_out, g_pm, g_ph;
+    if (!g_dm.acquire(obj_dm, PyBUF_C_CONTIGUOUS) ||
+        !g_dg.acquire(obj_dg, PyBUF_C_CONTIGUOUS) ||
+        !g_ps.acquire(obj_ps, PyBUF_C_CONTIGUOUS) ||
+        !g_pe.acquire(obj_pe, PyBUF_C_CONTIGUOUS) ||
+        !g_bs.acquire(obj_bs, PyBUF_C_CONTIGUOUS) ||
+        !g_be.acquire(obj_be, PyBUF_C_CONTIGUOUS) ||
+        !g_bo.acquire(obj_bo, PyBUF_C_CONTIGUOUS) ||
+        !g_bp.acquire(obj_bp, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_pm.acquire(obj_pm, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_ph.acquire(obj_ph, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_dm.view) || !buf_is_1d_float64(g_dg.view) ||
+        !buf_is_1d_float64(g_out.view) || !buf_is_1d_float64(g_pm.view) ||
+        !buf_is_1d_int32(g_ps.view) || !buf_is_1d_int32(g_pe.view) ||
+        !buf_is_1d_int32(g_bs.view) || !buf_is_1d_int32(g_be.view) ||
+        !buf_is_1d_int32(g_bo.view) || !buf_is_1d_int32(g_bp.view) ||
+        !buf_is_1d_bool_or_u8(g_ph.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype in me_domain_consistent_damp_diag");
+        return nullptr;
+    }
+    const int64_t n = static_cast<int64_t>(g_dm.view.len / 8);
+    const int64_t n_pot = static_cast<int64_t>(g_ps.view.len / 4);
+    const int64_t n_blk = static_cast<int64_t>(g_bs.view.len / 4);
+    if (static_cast<int64_t>(g_dg.view.len / 8) != n ||
+        static_cast<int64_t>(g_out.view.len / 8) != n ||
+        static_cast<int64_t>(g_pe.view.len / 4) != n_pot ||
+        static_cast<int64_t>(g_pm.view.len / 8) != n_pot ||
+        static_cast<int64_t>(g_ph.view.len) != n_pot ||
+        static_cast<int64_t>(g_be.view.len / 4) != n_blk ||
+        static_cast<int64_t>(g_bo.view.len / 4) != n_blk ||
+        static_cast<int64_t>(g_bp.view.len / 4) != n_blk) {
+        PyErr_SetString(PyExc_ValueError, "length mismatch in me_domain_consistent_damp_diag");
+        return nullptr;
+    }
+
+    const double* dm = static_cast<const double*>(g_dm.view.buf);
+    const double* dg = static_cast<const double*>(g_dg.view.buf);
+    const int32_t* ps = static_cast<const int32_t*>(g_ps.view.buf);
+    const int32_t* pe = static_cast<const int32_t*>(g_pe.view.buf);
+    const int32_t* bs = static_cast<const int32_t*>(g_bs.view.buf);
+    const int32_t* be = static_cast<const int32_t*>(g_be.view.buf);
+    const int32_t* bo = static_cast<const int32_t*>(g_bo.view.buf);
+    const int32_t* bp = static_cast<const int32_t*>(g_bp.view.buf);
+    double* out = static_cast<double*>(g_out.view.buf);
+    double* pot_med = static_cast<double*>(g_pm.view.buf);
+    uint8_t* pot_has = static_cast<uint8_t*>(g_ph.view.buf);
+
+    for (int64_t p = 0; p < n_pot; ++p) {
+        if (ps[p] < 0 || pe[p] < ps[p] || pe[p] > n) {
+            PyErr_SetString(PyExc_IndexError, "pot slice out of bounds in me_domain_consistent_damp_diag");
+            return nullptr;
+        }
+    }
+    for (int64_t b = 0; b < n_blk; ++b) {
+        if (bs[b] < 0 || be[b] < bs[b] || be[b] > n ||
+            bo[b] < -1 || bo[b] >= n_pot || bp[b] < -1 || bp[b] >= n_pot) {
+            PyErr_SetString(PyExc_IndexError, "block slice/owner out of bounds in me_domain_consistent_damp_diag");
+            return nullptr;
+        }
+    }
+
+    bool alloc_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        for (int64_t i = 0; i < n; ++i) {
+            const double a = dm[i];
+            const double b = 1.0e-8 * dg[i];
+            out[i] = (std::isnan(a) || std::isnan(b)) ? (a + b) : ((a >= b) ? a : b);
+        }
+        std::vector<double> scratch;
+        int64_t max_span = 0;
+        for (int64_t p = 0; p < n_pot; ++p) {
+            const int64_t sp = static_cast<int64_t>(pe[p]) - static_cast<int64_t>(ps[p]);
+            if (sp > max_span) max_span = sp;
+        }
+        for (int64_t b = 0; b < n_blk; ++b) {
+            const int64_t sp = static_cast<int64_t>(be[b]) - static_cast<int64_t>(bs[b]);
+            if (sp > max_span) max_span = sp;
+        }
+        scratch.reserve(static_cast<size_t>(max_span));
+
+        for (int64_t p = 0; p < n_pot; ++p) {
+            double mv = 0.0;
+            const bool hp = positive_median_gt_1e6(dm, ps[p], pe[p], scratch, mv);
+            pot_med[p] = mv;
+            pot_has[p] = hp ? 1U : 0U;
+        }
+
+        for (int64_t b = 0; b < n_blk; ++b) {
+            const int64_t s = bs[b];
+            const int64_t e = be[b];
+            if (e <= s) continue;
+            const int32_t self_p = bp[b];
+            double med_b = 0.0;
+            bool has_pos = false;
+            if (self_p >= 0) {
+                has_pos = (pot_has[self_p] != 0U);
+                med_b = pot_med[self_p];
+            } else {
+                has_pos = positive_median_gt_1e6(dm, s, e, scratch, med_b);
+            }
+            if (has_pos) {
+                const double rel_thr = (1.0e-3 * med_b > 1.0e-6) ? (1.0e-3 * med_b) : 1.0e-6;
+                const double flr_cap = 0.25 * med_b;
+                for (int64_t i = s; i < e; ++i) {
+                    const double dmi = dm[i];
+                    const double dgi = dg[i];
+                    if (!(dgi > 1.0e-12)) continue;
+                    bool is_blind = (dmi <= 1.0e-6);
+                    if (!is_blind && dmi < rel_thr) {
+                        const double dm_c = (dmi > 1.0e-15) ? dmi : 1.0e-15;
+                        if (dgi > 10.0 * dm_c) {
+                            is_blind = true;
+                        }
+                    }
+                    if (is_blind) {
+                        const double d_flr = (flr_cap < dgi) ? flr_cap : dgi;
+                        const double cur = out[i];
+                        out[i] = (std::isnan(cur) || std::isnan(d_flr)) ? (cur + d_flr) : ((d_flr > cur) ? d_flr : cur);
+                    }
+                }
+            } else {
+                const int32_t own_p = bo[b];
+                const bool has_ref = (own_p >= 0 && pot_has[own_p] != 0U);
+                const double ref_cap = has_ref ? (0.25 * pot_med[own_p]) : 0.0;
+                for (int64_t i = s; i < e; ++i) {
+                    const double dmi = dm[i];
+                    const double dgi = dg[i];
+                    if (dmi <= 1.0e-6 && dgi > 1.0e-12) {
+                        if (has_ref) {
+                            const double d_flr = (ref_cap < dgi) ? ref_cap : dgi;
+                            const double cur = out[i];
+                            out[i] = (std::isnan(cur) || std::isnan(d_flr)) ? (cur + d_flr) : ((d_flr > cur) ? d_flr : cur);
+                        } else {
+                            out[i] = dgi;
+                        }
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_ok = false;
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        return nullptr;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 28. C++17 单遍无分配流体本构流形精确回拉核（含可选盒约束原位钳位）
+// ============================================================================
+static PyObject* py_retract_pipe_flows_exact(PyObject*, PyObject* args) {
+    PyObject *obj_pot = nullptr, *obj_ei = nullptr, *obj_ej = nullptr, *obj_c2 = nullptr;
+    double q_s = 0.0;
+    PyObject *obj_lo = nullptr, *obj_hi = nullptr, *obj_out = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOOdOOO",
+            &obj_pot, &obj_ei, &obj_ej, &obj_c2, &q_s, &obj_lo, &obj_hi, &obj_out)) {
+        return nullptr;
+    }
+    PyBufGuard g_pot, g_ei, g_ej, g_c2, g_lo, g_hi, g_out;
+    const bool has_bounds = (obj_lo != Py_None && obj_hi != Py_None);
+    if (!g_pot.acquire(obj_pot, PyBUF_C_CONTIGUOUS) ||
+        !g_ei.acquire(obj_ei, PyBUF_C_CONTIGUOUS) ||
+        !g_ej.acquire(obj_ej, PyBUF_C_CONTIGUOUS) ||
+        !g_c2.acquire(obj_c2, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        (has_bounds && (!g_lo.acquire(obj_lo, PyBUF_C_CONTIGUOUS) || !g_hi.acquire(obj_hi, PyBUF_C_CONTIGUOUS)))) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_pot.view) || !buf_is_1d_float64(g_c2.view) || !buf_is_1d_float64(g_out.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_ei.view) || !buf_is_1d_signed_int_32_or_64(g_ej.view) ||
+        (has_bounds && (!buf_is_1d_float64(g_lo.view) || !buf_is_1d_float64(g_hi.view)))) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype in retract_pipe_flows_exact");
+        return nullptr;
+    }
+    const int64_t n_pot = static_cast<int64_t>(g_pot.view.len / 8);
+    const int64_t m = static_cast<int64_t>(g_c2.view.len / 8);
+    const bool ei32_flag = buf_is_1d_int32(g_ei.view);
+    const bool ej32_flag = buf_is_1d_int32(g_ej.view);
+    const int64_t ei_len = static_cast<int64_t>(g_ei.view.len / (ei32_flag ? 4 : 8));
+    const int64_t ej_len = static_cast<int64_t>(g_ej.view.len / (ej32_flag ? 4 : 8));
+    if (ei_len != m || ej_len != m || static_cast<int64_t>(g_out.view.len / 8) != m ||
+        (has_bounds && (static_cast<int64_t>(g_lo.view.len / 8) != m || static_cast<int64_t>(g_hi.view.len / 8) != m))) {
+        PyErr_SetString(PyExc_ValueError, "length mismatch in retract_pipe_flows_exact");
+        return nullptr;
+    }
+    const int32_t* ei32 = ei32_flag ? static_cast<const int32_t*>(g_ei.view.buf) : nullptr;
+    const int64_t* ei64 = ei32_flag ? nullptr : static_cast<const int64_t*>(g_ei.view.buf);
+    const int32_t* ej32 = ej32_flag ? static_cast<const int32_t*>(g_ej.view.buf) : nullptr;
+    const int64_t* ej64 = ej32_flag ? nullptr : static_cast<const int64_t*>(g_ej.view.buf);
+    auto get_ei = [ei32, ei64](int64_t k) noexcept -> int64_t {
+        return (ei32 != nullptr) ? static_cast<int64_t>(ei32[k]) : ei64[k];
+    };
+    auto get_ej = [ej32, ej64](int64_t k) noexcept -> int64_t {
+        return (ej32 != nullptr) ? static_cast<int64_t>(ej32[k]) : ej64[k];
+    };
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t i = get_ei(k);
+        const int64_t j = get_ej(k);
+        if (i < 0 || i >= n_pot || j < 0 || j >= n_pot) {
+            PyErr_SetString(PyExc_IndexError, "node index out of bounds in retract_pipe_flows_exact");
+            return nullptr;
+        }
+    }
+    const double* pot = static_cast<const double*>(g_pot.view.buf);
+    const double* c2 = static_cast<const double*>(g_c2.view.buf);
+    const double* lo = has_bounds ? static_cast<const double*>(g_lo.view.buf) : nullptr;
+    const double* hi = has_bounds ? static_cast<const double*>(g_hi.view.buf) : nullptr;
+    double* out = static_cast<double*>(g_out.view.buf);
+    const double qs2 = q_s * q_s;
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        const double u = c2[k] * (pot[get_ei(k)] - pot[get_ej(k)]);
+        const double hyp = std::hypot(qs2, 2.0 * u);
+        const double den_raw = qs2 + hyp;
+        const double denom = (den_raw > 1.0e-300) ? den_raw : 1.0e-300;
+        const double q_sq = (2.0 * u * u) / denom;
+        const double q_mag = std::sqrt((q_sq > 0.0) ? q_sq : 0.0);
+        double qv = std::isnan(u) ? u : ((u > 0.0) ? q_mag : ((u < 0.0) ? -q_mag : 0.0));
+        if (has_bounds) {
+            const double lv = lo[k];
+            const double hv = hi[k];
+            if (std::isnan(qv) || std::isnan(lv) || std::isnan(hv)) {
+                qv = std::numeric_limits<double>::quiet_NaN();
+            } else {
+                if (qv < lv) qv = lv;
+                if (qv > hv) qv = hv;
+            }
+        }
+        out[k] = qv;
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 29. C++17 单遍无分配 AC 支路/变压器复电流评估核（0-ULP，交由 np.abs 取模）
+// ============================================================================
+static PyObject* py_eval_ac_branch_current_complex(PyObject*, PyObject* args) {
+    PyObject *obj_own = nullptr, *obj_other = nullptr, *obj_third = nullptr;
+    PyObject *obj_ys = nullptr, *obj_ym = nullptr, *obj_yt = nullptr;
+    PyObject *obj_vc = nullptr, *obj_out = nullptr;
+    int has_third_int = 0;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOi",
+            &obj_own, &obj_other, &obj_third,
+            &obj_ys, &obj_ym, &obj_yt,
+            &obj_vc, &obj_out, &has_third_int)) {
+        return nullptr;
+    }
+    const bool has_third = (has_third_int != 0 && obj_third != Py_None && obj_yt != Py_None);
+    PyBufGuard g_own, g_other, g_third, g_ys, g_ym, g_yt, g_vc, g_out;
+    if (!g_own.acquire(obj_own, PyBUF_C_CONTIGUOUS) ||
+        !g_other.acquire(obj_other, PyBUF_C_CONTIGUOUS) ||
+        !g_ys.acquire(obj_ys, PyBUF_C_CONTIGUOUS) ||
+        !g_ym.acquire(obj_ym, PyBUF_C_CONTIGUOUS) ||
+        !g_vc.acquire(obj_vc, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        (has_third && (!g_third.acquire(obj_third, PyBUF_C_CONTIGUOUS) || !g_yt.acquire(obj_yt, PyBUF_C_CONTIGUOUS)))) {
+        return nullptr;
+    }
+    Int64View own, other, third;
+    if (!own.bind(g_own.view, "own") || !other.bind(g_other.view, "other") ||
+        (has_third && !third.bind(g_third.view, "third"))) {
+        return nullptr;
+    }
+    if (!buf_is_1d_complex128(g_ys.view) || !buf_is_1d_complex128(g_ym.view) ||
+        !buf_is_1d_complex128(g_vc.view) || !buf_is_1d_complex128(g_out.view) ||
+        (has_third && !buf_is_1d_complex128(g_yt.view))) {
+        PyErr_SetString(PyExc_ValueError, "invalid dtype in eval_ac_branch_current_complex");
+        return nullptr;
+    }
+    const int64_t m = own.size;
+    const int64_t n_bus = static_cast<int64_t>(g_vc.view.len / 16);
+    if (other.size != m ||
+        static_cast<int64_t>(g_ys.view.len / 16) != m ||
+        static_cast<int64_t>(g_ym.view.len / 16) != m ||
+        static_cast<int64_t>(g_out.view.len / 16) != m ||
+        (has_third && (third.size != m || static_cast<int64_t>(g_yt.view.len / 16) != m))) {
+        PyErr_SetString(PyExc_ValueError, "length mismatch in eval_ac_branch_current_complex");
+        return nullptr;
+    }
+    for (int64_t k = 0; k < m; ++k) {
+        if (own.ptr[k] < 0 || own.ptr[k] >= n_bus || other.ptr[k] < 0 || other.ptr[k] >= n_bus ||
+            (has_third && (third.ptr[k] < 0 || third.ptr[k] >= n_bus))) {
+            PyErr_SetString(PyExc_IndexError, "bus index out of bounds in eval_ac_branch_current_complex");
+            return nullptr;
+        }
+    }
+    const double* ys = static_cast<const double*>(g_ys.view.buf);
+    const double* ym = static_cast<const double*>(g_ym.view.buf);
+    const double* yt = has_third ? static_cast<const double*>(g_yt.view.buf) : nullptr;
+    const double* vc = static_cast<const double*>(g_vc.view.buf);
+    double* out = static_cast<double*>(g_out.view.buf);
+
+    Py_BEGIN_ALLOW_THREADS
+    for (int64_t k = 0; k < m; ++k) {
+        const int64_t io = own.ptr[k];
+        const int64_t it = other.ptr[k];
+        const double vo_r = vc[2 * io], vo_i = vc[2 * io + 1];
+        const double vt_r = vc[2 * it], vt_i = vc[2 * it + 1];
+        const double ys_r = ys[2 * k], ys_i = ys[2 * k + 1];
+        const double ym_r = ym[2 * k], ym_i = ym[2 * k + 1];
+        double re = (ys_r * vo_r - ys_i * vo_i) + (ym_r * vt_r - ym_i * vt_i);
+        double im = (ys_r * vo_i + ys_i * vo_r) + (ym_r * vt_i + ym_i * vt_r);
+        if (has_third) {
+            const int64_t i3 = third.ptr[k];
+            const double v3_r = vc[2 * i3], v3_i = vc[2 * i3 + 1];
+            const double yt_r = yt[2 * k], yt_i = yt[2 * k + 1];
+            re += (yt_r * v3_r - yt_i * v3_i);
+            im += (yt_r * v3_i + yt_i * v3_r);
+        }
+        out[2 * k] = re;
+        out[2 * k + 1] = im;
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 30. C++17 固定宽度（4/6 元）曲率列栈上排序直写规范 CSC 核（0-ULP 替代 column_stack+argsort）
+// ============================================================================
+static PyObject* py_pack_fixed_width_cols_to_csc(PyObject*, PyObject* args) {
+    PyObject *obj_rows_tup = nullptr, *obj_vals_tup = nullptr;
+    PyObject *obj_indptr = nullptr, *obj_indices = nullptr, *obj_data = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOOO",
+            &obj_rows_tup, &obj_vals_tup, &obj_indptr, &obj_indices, &obj_data)) {
+        return nullptr;
+    }
+    if (!PyTuple_Check(obj_rows_tup) || !PyTuple_Check(obj_vals_tup)) {
+        PyErr_SetString(PyExc_TypeError, "rows and vals must be tuples in pack_fixed_width_cols_to_csc");
+        return nullptr;
+    }
+    const Py_ssize_t width = PyTuple_GET_SIZE(obj_rows_tup);
+    if (width < 1 || width > 6 || PyTuple_GET_SIZE(obj_vals_tup) != width) {
+        PyErr_SetString(PyExc_ValueError, "width must be in [1, 6] and match in pack_fixed_width_cols_to_csc");
+        return nullptr;
+    }
+    PyBufGuard g_r[6], g_v[6], g_ip, g_idx, g_dat;
+    if (!g_ip.acquire(obj_indptr, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_idx.acquire(obj_indices, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_dat.acquire(obj_data, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_int32(g_ip.view) || !buf_is_1d_int32(g_idx.view) || !buf_is_1d_float64(g_dat.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid output dtype in pack_fixed_width_cols_to_csc");
+        return nullptr;
+    }
+    int64_t m = -1;
+    const int32_t* r32[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const int64_t* r64[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const double* vp[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    for (Py_ssize_t w = 0; w < width; ++w) {
+        if (!g_r[w].acquire(PyTuple_GET_ITEM(obj_rows_tup, w), PyBUF_C_CONTIGUOUS) ||
+            !g_v[w].acquire(PyTuple_GET_ITEM(obj_vals_tup, w), PyBUF_C_CONTIGUOUS)) {
+            return nullptr;
+        }
+        if (!buf_is_1d_signed_int_32_or_64(g_r[w].view) || !buf_is_1d_float64(g_v[w].view)) {
+            PyErr_SetString(PyExc_ValueError, "invalid column dtype in pack_fixed_width_cols_to_csc");
+            return nullptr;
+        }
+        const bool is32 = buf_is_1d_int32(g_r[w].view);
+        const int64_t rl = static_cast<int64_t>(g_r[w].view.len / (is32 ? 4 : 8));
+        const int64_t vl = static_cast<int64_t>(g_v[w].view.len / 8);
+        if (rl != vl || (m >= 0 && rl != m)) {
+            PyErr_SetString(PyExc_ValueError, "column length mismatch in pack_fixed_width_cols_to_csc");
+            return nullptr;
+        }
+        m = rl;
+        r32[w] = is32 ? static_cast<const int32_t*>(g_r[w].view.buf) : nullptr;
+        r64[w] = is32 ? nullptr : static_cast<const int64_t*>(g_r[w].view.buf);
+        vp[w] = static_cast<const double*>(g_v[w].view.buf);
+    }
+    const int64_t max_nnz = m * static_cast<int64_t>(width);
+    if (static_cast<int64_t>(g_ip.view.len / 4) < m + 1 ||
+        static_cast<int64_t>(g_idx.view.len / 4) < max_nnz ||
+        static_cast<int64_t>(g_dat.view.len / 8) < max_nnz) {
+        PyErr_SetString(PyExc_ValueError, "output buffer too small in pack_fixed_width_cols_to_csc");
+        return nullptr;
+    }
+
+    int32_t* out_ip = static_cast<int32_t*>(g_ip.view.buf);
+    int32_t* out_idx = static_cast<int32_t*>(g_idx.view.buf);
+    double* out_dat = static_cast<double*>(g_dat.view.buf);
+    int64_t nnz_out = 0;
+    bool has_dup = false;
+
+    Py_BEGIN_ALLOW_THREADS
+    out_ip[0] = 0;
+    int32_t lr[6];
+    double lv[6];
+    for (int64_t j = 0; j < m; ++j) {
+        int cnt = 0;
+        for (Py_ssize_t w = 0; w < width; ++w) {
+            const int64_t rv = (r32[w] != nullptr) ? static_cast<int64_t>(r32[w][j]) : r64[w][j];
+            const double vv = vp[w][j];
+            if (rv >= 0 && std::isfinite(vv) && vv != 0.0) {
+                const int32_t rv32 = static_cast<int32_t>(rv);
+                // 栈上插入排序（至多 6 个元素）
+                int pos = cnt;
+                while (pos > 0 && lr[pos - 1] > rv32) {
+                    lr[pos] = lr[pos - 1];
+                    lv[pos] = lv[pos - 1];
+                    --pos;
+                }
+                lr[pos] = rv32;
+                lv[pos] = vv;
+                ++cnt;
+            }
+        }
+        for (int p = 1; p < cnt; ++p) {
+            if (lr[p] == lr[p - 1]) {
+                has_dup = true;
+                break;
+            }
+        }
+        if (has_dup) {
+            break;
+        }
+        for (int p = 0; p < cnt; ++p) {
+            out_idx[nnz_out] = lr[p];
+            out_dat[nnz_out] = lv[p];
+            ++nnz_out;
+        }
+        out_ip[j + 1] = static_cast<int32_t>(nnz_out);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (has_dup) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    return PyLong_FromLongLong(static_cast<long long>(nnz_out));
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -5764,6 +6261,14 @@ static PyMethodDef NativeMethods[] = {
      "GIL-free C++17 ordered 2D scatter accumulation (0-ULP replacement for np.add.at on B_pack)."},
     {"scatter_weighted_rows_add", py_scatter_weighted_rows_add, METH_VARARGS,
      "GIL-free C++17 zero-alloc ordered weighted row accumulation (0-ULP replacement for np.add.at on U)."},
+    {"me_domain_consistent_damp_diag", py_me_domain_consistent_damp_diag, METH_VARARGS,
+     "GIL-free C++17 single-pass multi-energy block-median consistent damping metric."},
+    {"retract_pipe_flows_exact", py_retract_pipe_flows_exact, METH_VARARGS,
+     "GIL-free C++17 single-pass exact smooth pipe-law flow manifold retraction with optional clipping."},
+    {"eval_ac_branch_current_complex", py_eval_ac_branch_current_complex, METH_VARARGS,
+     "GIL-free C++17 single-pass complex branch/transformer current evaluation (zero temp arrays)."},
+    {"pack_fixed_width_cols_to_csc", py_pack_fixed_width_cols_to_csc, METH_VARARGS,
+     "GIL-free C++17 stack-sorted 4/6-element column packer to canonical CSC."},
     {nullptr, nullptr, 0, nullptr},
 };
 

@@ -122,6 +122,7 @@ try:
         eval_fluid_upwind_mix_native as NATIVE_EVAL_FLUID_UPWIND_MIX,
         is_native_kernels_available as NATIVE_IS_AVAILABLE,
         jac_fluid_upwind_mix_native as NATIVE_JAC_FLUID_UPWIND_MIX,
+        retract_pipe_flows_exact_native as NATIVE_RETRACT_PIPE_FLOWS_EXACT,
     )
 except Exception:
     NATIVE_EVAL_FLUID_CLASSIC_PASSIVE = None
@@ -129,6 +130,7 @@ except Exception:
     NATIVE_EVAL_FLUID_UPWIND_MIX_FULL = None
     NATIVE_EVAL_FLUID_UPWIND_MIX = None
     NATIVE_JAC_FLUID_UPWIND_MIX = None
+    NATIVE_RETRACT_PIPE_FLOWS_EXACT = None
     NATIVE_IS_AVAILABLE = None
 from secore.se_result import SEResult, build_seresult_full_from_table
 
@@ -275,6 +277,7 @@ class FluidStateEstimator:
     _cached_pipe_flow_base = None
     _cached_pipe_law_params = None
     _cached_restore_scalars = None
+    _pipe_law_jac_cache = None
 
     def __init__(
         self,
@@ -875,13 +878,35 @@ class FluidStateEstimator:
         net = self.network
         _pi_base, q_s = self._pipe_law_parameters()
         s_e = self._pipe_law_scale_for(pidx)
-        e = net.passive_edge_pos[pidx]
-        c = np.maximum(np.asarray(net.edge_conductance[e], dtype=np.float64), 1e-12)
-        q = np.asarray(x[self.base_passive_flow + pidx], dtype=np.float64)
-        sq = np.sqrt(q * q + q_s * q_s)
-        slope_num = (2.0 * q * q + q_s * q_s) / sq
+        bpf = int(self.base_passive_flow)
+        jcache = self._pipe_law_jac_cache
+        pidx_ro = not pidx.flags.writeable
+        if (
+            jcache is not None
+            and jcache[0] == id(net)
+            and jcache[1] == bpf
+            and (
+                (pidx_ro and jcache[2] is pidx)
+                or (jcache[3].shape == pidx.shape and np.array_equal(jcache[3], pidx))
+            )
+        ):
+            _, _, _, _, e, c, c2, ei32, ej32, qcol32 = jcache
+        else:
+            e = net.passive_edge_pos[pidx]
+            c = np.maximum(np.asarray(net.edge_conductance[e], dtype=np.float64), 1e-12)
+            c2 = c * c
+            ei32 = np.ascontiguousarray(net.edge_i[e], dtype=np.int32)
+            ej32 = np.ascontiguousarray(net.edge_j[e], dtype=np.int32)
+            qcol32 = np.ascontiguousarray(bpf + pidx, dtype=np.int32)
+            pidx_snap = pidx if pidx_ro else pidx.copy()
+            self._pipe_law_jac_cache = (id(net), bpf, pidx if pidx_ro else None, pidx_snap, e, c, c2, ei32, ej32, qcol32)
+        q = np.asarray(x[qcol32], dtype=np.float64)
+        q2 = q * q
+        qs2 = float(q_s) * float(q_s)
+        sq = np.sqrt(q2 + qs2)
+        slope_num = (2.0 * q2 + qs2) / sq
         sec_q = self._pipe_law_secant_q
-        use_sec = np.zeros(pidx.size, dtype=bool)
+        use_sec = None
         if sec_q is not None and int(np.asarray(sec_q).size) == int(net.passive_edge_pos.size):
             # 双向精确二次割线覆写：sec_q > 0 的失配管段（近零起跳 sec>tan 与跨零反转 sec<tan）采用精确割线斜率，
             # 其余管段 (<= 0) 100% 保留精确解析导数，绝不干扰正常流动管段的二阶收敛。
@@ -896,15 +921,15 @@ class FluidStateEstimator:
             # 仅作用于未被显式双向割线覆写的管段 (~use_sec)，避免早期同伦下界强行顶回跨零反转的向下割线修正。
             f_typ = q_s / max(float(self.PIPE_LAW_FLOW_SMOOTH_RATIO), 1e-12)
             q_boot = (0.25 * f_typ * (0.30 ** (it_k - 1))) if it_k <= 8 else 0.0
-            q_from_d = c * np.sqrt(np.abs(x[net.edge_i[e]] - x[net.edge_j[e]]))
+            q_from_d = c * np.sqrt(np.abs(x[ei32] - x[ej32]))
             slope_hom = np.maximum(slope_num, np.maximum(q_from_d, q_boot))
-            slope_num = np.where(use_sec, slope_num, slope_hom)
-        dq = -slope_num / (c * c) * s_e
+            slope_num = slope_hom if use_sec is None else np.where(use_sec, slope_num, slope_hom)
+        dq = -slope_num / c2 * s_e
         inv = s_e
         r = rows.astype(np.int32, copy=False)
         return (
             [r, r, r],
-            [net.edge_i[e].astype(np.int32), net.edge_j[e].astype(np.int32), (self.base_passive_flow + pidx).astype(np.int32)],
+            [ei32, ej32, qcol32],
             [inv, -inv, dq],
         )
 
@@ -2582,15 +2607,31 @@ class FluidStateEstimator:
             rcache = (cache_key, ei_r, ej_r, c2_r)
             self._retract_pipe_cache = rcache
         _, ei_r, ej_r, c2_r = rcache
-        u = c2_r * (xr[ei_r] - xr[ej_r])
-        qs2 = float(q_s) * float(q_s)
-        q_sq = (2.0 * u * u) / np.maximum(qs2 + np.hypot(qs2, 2.0 * u), 1.0e-300)
-        q_mag = np.sqrt(np.maximum(0.0, q_sq))
-        q_exact = np.sign(u) * q_mag
         s0, s1 = int(self.base_passive_flow), int(self.base_supply_temperature)
-        if state_lo is not None and state_hi is not None and state_lo.size >= s1 and state_hi.size >= s1:
-            q_exact = np.clip(q_exact, state_lo[s0:s1], state_hi[s0:s1])
-        xr[s0:s1] = q_exact
+        has_b = state_lo is not None and state_hi is not None and state_lo.size >= s1 and state_hi.size >= s1
+        if not (
+            NATIVE_RETRACT_PIPE_FLOWS_EXACT is not None
+            and NATIVE_IS_AVAILABLE is not None
+            and NATIVE_IS_AVAILABLE()
+            and NATIVE_RETRACT_PIPE_FLOWS_EXACT(
+                xr,
+                ei_r,
+                ej_r,
+                c2_r,
+                float(q_s),
+                xr[s0:s1],
+                state_lo[s0:s1] if has_b else None,
+                state_hi[s0:s1] if has_b else None,
+            )
+        ):
+            u = c2_r * (xr[ei_r] - xr[ej_r])
+            qs2 = float(q_s) * float(q_s)
+            q_sq = (2.0 * u * u) / np.maximum(qs2 + np.hypot(qs2, 2.0 * u), 1.0e-300)
+            q_mag = np.sqrt(np.maximum(0.0, q_sq))
+            q_exact = np.sign(u) * q_mag
+            if has_b:
+                q_exact = np.clip(q_exact, state_lo[s0:s1], state_hi[s0:s1])
+            xr[s0:s1] = q_exact
         _leaves, _anchors, de_edges = self._dead_end_zero_injection_ties()
         if de_edges.size:
             xr[self.passive_state_by_edge[de_edges]] = 0.0
@@ -3169,25 +3210,24 @@ class FluidStateEstimator:
         source_deriv_slices: Optional[List[Optional[Tuple[np.ndarray, np.ndarray]]]] = (
             [None] * n_src if need_derivative else None
         )
-        node_edge_balance = np.asarray(net.incidence @ flow, dtype=np.float64)
-        src_row_map: Optional[Dict[int, int]] = None
+        # 仅对含压控源的少数节点切片预缓存紧凑关联矩阵 src_incidence，既免除整网 SpGEMM 又免除整网 incidence @ flow SpMV
+        src_inc_key = (id(net), id(non_group_nodes))
+        src_inc_cache = self._cached_pressure_src_incidence
+        if src_inc_cache is None or src_inc_cache[0] != src_inc_key:
+            node_set = set()
+            for sp_g in net.pressure_source_groups:
+                node_set.add(int(net.source_supply_node_pos[sp_g[0]]))
+            for np_ng, _ in non_group_nodes:
+                node_set.add(int(np_ng))
+            src_nodes_sorted = sorted(node_set)
+            src_row_map = {n_pos: loc for loc, n_pos in enumerate(src_nodes_sorted)}
+            src_inc = net.incidence[np.asarray(src_nodes_sorted, dtype=np.int64)].tocsr()
+            src_inc.sort_indices()
+            src_inc_cache = (src_inc_key, src_inc, src_row_map)
+            self._cached_pressure_src_incidence = src_inc_cache
+        _, src_inc, src_row_map = src_inc_cache
+        src_edge_balance = np.asarray(src_inc @ flow, dtype=np.float64)
         if need_derivative and flow_derivative is not None:
-            # 仅对含压控源的少数节点切片预缓存紧凑关联矩阵 src_incidence，避免对整网全部节点执行 SpGEMM
-            src_inc_key = (id(net), id(non_group_nodes))
-            src_inc_cache = self._cached_pressure_src_incidence
-            if src_inc_cache is None or src_inc_cache[0] != src_inc_key:
-                node_set = set()
-                for sp_g in net.pressure_source_groups:
-                    node_set.add(int(net.source_supply_node_pos[sp_g[0]]))
-                for np_ng, _ in non_group_nodes:
-                    node_set.add(int(np_ng))
-                src_nodes_sorted = sorted(node_set)
-                src_row_map = {n_pos: loc for loc, n_pos in enumerate(src_nodes_sorted)}
-                src_inc = net.incidence[np.asarray(src_nodes_sorted, dtype=np.int64)].tocsr()
-                src_inc.sort_indices()
-                src_inc_cache = (src_inc_key, src_inc, src_row_map)
-                self._cached_pressure_src_incidence = src_inc_cache
-            _, src_inc, src_row_map = src_inc_cache
             node_target_derivative = self._spgemm_static_left_csr("pressure_src", src_inc, flow_derivative)
             if node_target_derivative.data.size:
                 node_target_derivative.data *= -1.0
@@ -3236,10 +3276,11 @@ class FluidStateEstimator:
 
         for source_positions in net.pressure_source_groups:
             node_pos = int(net.source_supply_node_pos[source_positions[0]])
+            r_loc = src_row_map[node_pos]
             target = float(
                 net.demand[node_pos]
                 - net.fixed_injection[node_pos]
-                - node_edge_balance[node_pos]
+                - src_edge_balance[r_loc]
             )
             allocated = allocate_limited_residual(
                 net.source_flow_set[source_positions],
@@ -3249,8 +3290,7 @@ class FluidStateEstimator:
                 alpha=net.source_alpha[source_positions],
             )
             source_flow[source_positions] = allocated
-            if need_derivative and indptr_nt is not None and src_row_map is not None:
-                r_loc = src_row_map[node_pos]
+            if need_derivative and indptr_nt is not None:
                 s0, s1 = int(indptr_nt[r_loc]), int(indptr_nt[r_loc + 1])
                 if s1 > s0:
                     shares = _analytic_alloc_shares_sl(source_positions, target, allocated)
@@ -3261,7 +3301,8 @@ class FluidStateEstimator:
                         if sh_l != 0.0:
                             source_deriv_slices[source_pos] = (row_c, row_d * sh_l)
         for node_pos, pressure_positions in non_group_nodes:
-            target = float(net.demand[node_pos] - node_edge_balance[node_pos] - net.fixed_injection[node_pos])
+            r_loc = src_row_map[node_pos]
+            target = float(net.demand[node_pos] - src_edge_balance[r_loc] - net.fixed_injection[node_pos])
             allocated = allocate_limited_residual(
                 net.source_flow_set[pressure_positions],
                 target,
@@ -3270,8 +3311,7 @@ class FluidStateEstimator:
                 alpha=net.source_alpha[pressure_positions],
             )
             source_flow[pressure_positions] = allocated
-            if need_derivative and indptr_nt is not None and src_row_map is not None:
-                r_loc = src_row_map[node_pos]
+            if need_derivative and indptr_nt is not None:
                 s0, s1 = int(indptr_nt[r_loc]), int(indptr_nt[r_loc + 1])
                 if s1 > s0:
                     shares = _analytic_alloc_shares_sl(pressure_positions, target, allocated)
@@ -3310,7 +3350,13 @@ class FluidStateEstimator:
             entry is not None
             and entry["meta"] == meta_key
             and entry["x"].shape == x_arr.shape
-            and (entry["x"] is x_arr or np.array_equal(entry["x"], x_arr))
+            and (
+                entry["x"] is x_arr
+                or (
+                    (x_arr.size == 0 or (entry["x"][0] == x_arr[0] and entry["x"][-1] == x_arr[-1]))
+                    and np.array_equal(entry["x"], x_arr)
+                )
+            )
         ):
             e_fm = entry.get("frozen_mask")
             e_cg = entry.get("cliff_guard")

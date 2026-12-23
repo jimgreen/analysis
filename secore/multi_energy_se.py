@@ -111,10 +111,12 @@ try:
     from secore.native_kernels import (
         aat_diag_and_non_constraint_diag_native as NATIVE_AAT_DIAG_PAIR,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
+        me_domain_consistent_damp_diag_native as NATIVE_ME_DAMP_DIAG,
     )
 except Exception:
     NATIVE_AAT_DIAG_PAIR = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
+    NATIVE_ME_DAMP_DIAG = None
 from secore.se_array_plan import (
     concat_many_measurement_tables,
     concat_measurement_tables,
@@ -326,6 +328,7 @@ class MultiEnergyEstimatorMixin:
     _in_me_ac_ghost_escape = False
     _in_me_decoupled_escape = False
     _initial_observability_cache = None
+    _me_active_z_rows_cache = None
     _last_adaptive_bad_groups = None
     _last_adaptive_bad_threshold = None
     _last_decoupled_thermal_bad_rows = None
@@ -3124,8 +3127,12 @@ class MultiEnergyEstimatorMixin:
         measurement_rows: Optional[np.ndarray] = None,
         out: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        rows = None if measurement_rows is None else np.asarray(measurement_rows, dtype=np.int64)
-        z = self._multi_energy_z if rows is None else self._multi_energy_z[rows]
+        zc = self._me_active_z_rows_cache
+        if zc is not None and measurement_rows is zc[0]:
+            z = zc[1]
+        else:
+            rows = None if measurement_rows is None else np.asarray(measurement_rows, dtype=np.int64)
+            z = self._multi_energy_z if rows is None else self._multi_energy_z[rows]
         if out is None:
             return z - z_est
         return np.subtract(z, z_est, out=out)
@@ -3372,6 +3379,7 @@ class MultiEnergyEstimatorMixin:
             for fk_e, fest_e in getattr(self, "fluid_estimators", {}).items()
             if hasattr(fest_e, "snapshot_runtime_state")
         }
+        _prev_me_z_rows_cache = self._me_active_z_rows_cache
         try:
             self._prepare_multi_energy_se_layout()
             x = self._multi_energy_initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
@@ -3388,6 +3396,8 @@ class MultiEnergyEstimatorMixin:
                     rows = np.arange(self.multi_energy_measurement_count, dtype=np.int64)
             else:
                 rows = np.asarray(measurement_rows, dtype=np.int64)
+            # 在单次 _estimate_multi_energy 内部作用域缓存活跃行量测值切片，免去上千次全长花式索引拷贝（finally 自动还原）
+            self._me_active_z_rows_cache = (rows, np.ascontiguousarray(self._multi_energy_z[rows], dtype=np.float64))
             observability = observability or self._multi_energy_observability_analysis(
                 x,
                 measurement_rows=rows,
@@ -3910,12 +3920,60 @@ class MultiEnergyEstimatorMixin:
             if int(self.multi_energy_coupling_state_slice.stop) > int(self.multi_energy_coupling_state_slice.start):
                 me_damp_blocks.append((self.multi_energy_coupling_state_slice, None))
 
+            # 预编译静态分块元数据供 C++17 单遍无分配阻尼度量核使用（免每步 15+ 次 Python np.median）
+            _me_pot_keys: List[str] = [fk for fk, _, _ in me_fluid_pot_specs]
+            _me_pot_key_to_idx: Dict[str, int] = {fk: idx for idx, fk in enumerate(_me_pot_keys)}
+            _me_pot_span_to_idx: Dict[Tuple[int, int], int] = {
+                (p0, p1): idx for idx, (_, p0, p1) in enumerate(me_fluid_pot_specs)
+            }
+            _me_pot_starts = np.array([p0 for _, p0, _ in me_fluid_pot_specs], dtype=np.int32)
+            _me_pot_stops = np.array([p1 for _, _, p1 in me_fluid_pot_specs], dtype=np.int32)
+            _me_blk_starts = np.array([int(sl.start) for sl, _ in me_damp_blocks], dtype=np.int32)
+            _me_blk_stops = np.array([int(sl.stop) for sl, _ in me_damp_blocks], dtype=np.int32)
+            _me_blk_owner_pot = np.array(
+                [_me_pot_key_to_idx.get(fk, -1) if fk is not None else -1 for _, fk in me_damp_blocks],
+                dtype=np.int32,
+            )
+            _me_blk_pot_idx = np.array(
+                [
+                    _me_pot_span_to_idx.get((int(sl.start), int(sl.stop)), -1)
+                    if (isinstance(sl, slice) and sl.step is None)
+                    else -1
+                    for sl, _ in me_damp_blocks
+                ],
+                dtype=np.int32,
+            )
+            _me_pot_med_buf = np.empty(len(_me_pot_keys), dtype=np.float64)
+            _me_pot_has_buf = np.empty(len(_me_pot_keys), dtype=np.uint8)
+
             def _me_domain_consistent_damp_diag(d_m_in: np.ndarray, diag_full_in: np.ndarray) -> np.ndarray:
                 """约束感知分域一致阻尼度量：
                 1) 有真实量测或伪量测支撑的列（d_m > 1e-6）严格保留其真实量测曲率 d_m，绝不被硬约束罚权放大锁喉，也不抬升伪量测；
                 2) 完全无量测覆盖的纯硬约束盲区列（d_m <= 1e-6 且活跃）按同物理子块受测列的中位量测曲率施加统一标幺信赖域底线
                    （若整块纯盲则优先参考所属流体子域势能块的中位量测曲率），彻底杜绝盲区近奇异节点/管道因阻尼塌缩或硬罚权锁喉。
                 """
+                if NATIVE_ME_DAMP_DIAG is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                    out_nat = np.empty(int(d_m_in.size), dtype=np.float64)
+                    if NATIVE_ME_DAMP_DIAG(
+                        d_m_in,
+                        diag_full_in,
+                        _me_pot_starts,
+                        _me_pot_stops,
+                        _me_blk_starts,
+                        _me_blk_stops,
+                        _me_blk_owner_pot,
+                        _me_blk_pot_idx,
+                        out_nat,
+                        _me_pot_med_buf,
+                        _me_pot_has_buf,
+                    ):
+                        fluid_pot_ref_nat: Dict[str, Optional[float]] = {
+                            _me_pot_keys[i]: (float(_me_pot_med_buf[i]) if _me_pot_has_buf[i] else None)
+                            for i in range(len(_me_pot_keys))
+                        }
+                        return _me_passive_flow_damp_floor(
+                            out_nat, d_m_in, fluid_pot_ref=fluid_pot_ref_nat, inplace=True
+                        )
                 out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
                 fluid_pot_ref: Dict[str, Optional[float]] = {}
                 pot_slice_ref: Dict[Tuple[int, int], Optional[float]] = {}
@@ -7646,6 +7704,7 @@ class MultiEnergyEstimatorMixin:
                     fest_e.restore_runtime_state(snap_e)
             raise
         finally:
+            self._me_active_z_rows_cache = _prev_me_z_rows_cache
             for _fest_fin in self.fluid_estimators.values():
                 _fest_fin._cur_solve_iter = 99
 

@@ -1482,3 +1482,194 @@ def scatter_weighted_rows_add_native(
     except Exception as exc:
         _record_native_fallback("scatter_weighted_rows_add", exc)
         return False
+
+
+def me_domain_consistent_damp_diag_native(
+    d_m: np.ndarray,
+    diag_full: np.ndarray,
+    pot_starts: np.ndarray,
+    pot_stops: np.ndarray,
+    blk_starts: np.ndarray,
+    blk_stops: np.ndarray,
+    blk_owner_pot: np.ndarray,
+    blk_pot_idx: np.ndarray,
+    out_d: np.ndarray,
+    out_pot_medians: np.ndarray,
+    out_pot_has_pos: np.ndarray,
+) -> bool:
+    """调用无 GIL C++17 单遍核计算多能分域一致阻尼度量与各流体势能块中位数（0-ULP 替代万次 np.median）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "me_domain_consistent_damp_diag", None)
+    if fn is None:
+        return False
+    try:
+        if (
+            not _is_native_c_writable(out_d, np.float64)
+            or not _is_native_c_writable(out_pot_medians, np.float64)
+            or not _is_native_c_writable(out_pot_has_pos, np.uint8)
+        ):
+            return False
+        dm_c = (
+            d_m
+            if (isinstance(d_m, np.ndarray) and d_m.dtype == np.float64 and d_m.flags.c_contiguous and d_m.ndim == 1)
+            else np.ascontiguousarray(d_m, dtype=np.float64).ravel()
+        )
+        dg_c = (
+            diag_full
+            if (isinstance(diag_full, np.ndarray) and diag_full.dtype == np.float64 and diag_full.flags.c_contiguous and diag_full.ndim == 1)
+            else np.ascontiguousarray(diag_full, dtype=np.float64).ravel()
+        )
+        return bool(
+            fn(
+                dm_c,
+                dg_c,
+                pot_starts,
+                pot_stops,
+                blk_starts,
+                blk_stops,
+                blk_owner_pot,
+                blk_pot_idx,
+                out_d,
+                out_pot_medians,
+                out_pot_has_pos,
+            )
+        )
+    except Exception as exc:
+        _record_native_fallback("me_domain_consistent_damp_diag", exc)
+        return False
+
+
+def retract_pipe_flows_exact_native(
+    pot: np.ndarray,
+    ei: np.ndarray,
+    ej: np.ndarray,
+    c2: np.ndarray,
+    q_s: float,
+    out_q: np.ndarray,
+    lo: Optional[np.ndarray] = None,
+    hi: Optional[np.ndarray] = None,
+) -> bool:
+    """调用无 GIL C++17 单遍核执行无源管段光滑本构精确流形回拉（含可选盒约束原位钳位）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return False
+    fn = getattr(_NATIVE_MOD, "retract_pipe_flows_exact", None)
+    if fn is None:
+        return False
+    try:
+        if not _is_native_c_writable(out_q, np.float64):
+            return False
+        pot_c = (
+            pot
+            if (isinstance(pot, np.ndarray) and pot.dtype == np.float64 and pot.flags.c_contiguous and pot.ndim == 1)
+            else np.ascontiguousarray(pot, dtype=np.float64).ravel()
+        )
+        c2_c = (
+            c2
+            if (isinstance(c2, np.ndarray) and c2.dtype == np.float64 and c2.flags.c_contiguous and c2.ndim == 1)
+            else np.ascontiguousarray(c2, dtype=np.float64).ravel()
+        )
+        ei_c = (
+            ei
+            if (isinstance(ei, np.ndarray) and ei.dtype in (np.int32, np.int64) and ei.flags.c_contiguous and ei.ndim == 1)
+            else _as_contig_int_index(ei)
+        )
+        ej_c = (
+            ej
+            if (isinstance(ej, np.ndarray) and ej.dtype in (np.int32, np.int64) and ej.flags.c_contiguous and ej.ndim == 1)
+            else _as_contig_int_index(ej)
+        )
+        lo_c = None
+        hi_c = None
+        if lo is not None and hi is not None:
+            lo_c = (
+                lo
+                if (isinstance(lo, np.ndarray) and lo.dtype == np.float64 and lo.flags.c_contiguous and lo.ndim == 1)
+                else np.ascontiguousarray(lo, dtype=np.float64).ravel()
+            )
+            hi_c = (
+                hi
+                if (isinstance(hi, np.ndarray) and hi.dtype == np.float64 and hi.flags.c_contiguous and hi.ndim == 1)
+                else np.ascontiguousarray(hi, dtype=np.float64).ravel()
+            )
+        return bool(fn(pot_c, ei_c, ej_c, c2_c, float(q_s), lo_c, hi_c, out_q))
+    except Exception as exc:
+        _record_native_fallback("retract_pipe_flows_exact", exc)
+        return False
+
+
+def eval_ac_branch_current_complex_native(
+    own: np.ndarray,
+    other: np.ndarray,
+    third: Optional[np.ndarray],
+    y_self: np.ndarray,
+    y_mutual: np.ndarray,
+    y_third: Optional[np.ndarray],
+    voltage_complex: np.ndarray,
+    has_third: bool,
+) -> Optional[np.ndarray]:
+    """调用无 GIL C++17 单遍核计算 AC 支路/变压器复电流，消除 5-6 次巨型复数花式索引临时数组分配。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "eval_ac_branch_current_complex", None)
+    if fn is None:
+        return None
+    try:
+        own_c = np.ascontiguousarray(own, dtype=np.int64)
+        other_c = np.ascontiguousarray(other, dtype=np.int64)
+        ys_c = np.ascontiguousarray(y_self, dtype=np.complex128)
+        ym_c = np.ascontiguousarray(y_mutual, dtype=np.complex128)
+        vc_c = (
+            voltage_complex
+            if (isinstance(voltage_complex, np.ndarray) and voltage_complex.dtype == np.complex128 and voltage_complex.flags.c_contiguous and voltage_complex.ndim == 1)
+            else np.ascontiguousarray(voltage_complex, dtype=np.complex128).ravel()
+        )
+        third_c = np.ascontiguousarray(third, dtype=np.int64) if (has_third and third is not None) else None
+        yt_c = np.ascontiguousarray(y_third, dtype=np.complex128) if (has_third and y_third is not None) else None
+        out = np.empty(int(own_c.size), dtype=np.complex128)
+        if fn(own_c, other_c, third_c, ys_c, ym_c, yt_c, vc_c, out, 1 if (has_third and third_c is not None and yt_c is not None) else 0):
+            return out
+        return None
+    except Exception as exc:
+        _record_native_fallback("eval_ac_branch_current_complex", exc)
+        return None
+
+
+def pack_fixed_width_cols_to_csc_native(
+    rows_tuple: Tuple[np.ndarray, ...],
+    vals_tuple: Tuple[np.ndarray, ...],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """调用无 GIL C++17 栈上插入排序核将 1-6 元固定宽度列直接打包为规范有序 CSC 三数组。
+
+    若任意列存在重复行号返回 ``None``（供调用方回退标准 COO+sum_duplicates）；空矩阵返回零长三数组。
+    """
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "pack_fixed_width_cols_to_csc", None)
+    if fn is None:
+        return None
+    try:
+        w = len(rows_tuple)
+        if w < 1 or w > 6 or len(vals_tuple) != w:
+            return None
+        r_contig = tuple(
+            r if (isinstance(r, np.ndarray) and r.dtype in (np.int32, np.int64) and r.flags.c_contiguous and r.ndim == 1)
+            else _as_contig_int_index(r)
+            for r in rows_tuple
+        )
+        v_contig = tuple(
+            v if (isinstance(v, np.ndarray) and v.dtype == np.float64 and v.flags.c_contiguous and v.ndim == 1)
+            else np.ascontiguousarray(v, dtype=np.float64).ravel()
+            for v in vals_tuple
+        )
+        m = int(r_contig[0].size)
+        indptr = np.empty(m + 1, dtype=np.int32)
+        indices = np.empty(m * w, dtype=np.int32)
+        data = np.empty(m * w, dtype=np.float64)
+        nnz = int(fn(r_contig, v_contig, indptr, indices, data))
+        if nnz < 0:
+            return None
+        return data[:nnz], indices[:nnz], indptr
+    except Exception as exc:
+        _record_native_fallback("pack_fixed_width_cols_to_csc", exc)
+        return None

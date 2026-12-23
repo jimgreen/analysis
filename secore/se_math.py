@@ -84,6 +84,7 @@ try:
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
         mask_pin_csc_and_free_diag_native as NATIVE_MASK_PIN_CSC_AND_FREE_DIAG,
+        pack_fixed_width_cols_to_csc_native as NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC,
         row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
         scale_csr_data_masked_native as NATIVE_SCALE_CSR_DATA_MASKED,
         scatter_chunk_to_csr_data_native as NATIVE_SCATTER_CHUNK_TO_CSR_DATA,
@@ -98,6 +99,7 @@ except Exception:
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_MASK_PIN_CSC_AND_FREE_DIAG = None
+    NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC = None
     NATIVE_ROW_SCALE_CSR_DATA = None
     NATIVE_SCALE_CSR_DATA_MASKED = None
     NATIVE_SCATTER_CHUNK_TO_CSR_DATA = None
@@ -15611,11 +15613,51 @@ def build_ac_branch_current_curvature_columns(
         gt_v_third = (scale_u * yt_sel * exp_third_sel).imag
         c_th_third = third_angle_cols[sel]
         c_v_third = third_voltage_cols[sel]
+        if NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC is not None and IS_NATIVE_KERNELS_AVAILABLE():
+            nat_csc = NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC(
+                (c_th_own, c_th_other, c_th_third, c_v_own, c_v_other, c_v_third),
+                (gt_th_own, gt_th_other, gt_th_third, gt_v_own, gt_v_other, gt_v_third),
+            )
+            if nat_csc is not None:
+                csc_data, csc_indices, csc_indptr = nat_csc
+                if csc_indices.size <= 0:
+                    return None, False
+                return (
+                    build_canonical_csc_fast(
+                        csc_data,
+                        csc_indices,
+                        csc_indptr,
+                        (n_st, m_sel),
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
+                    ),
+                    True,
+                )
         rows_2d = np.column_stack((c_th_own, c_th_other, c_th_third, c_v_own, c_v_other, c_v_third)).astype(
             np.int32, copy=False
         )
         vals_2d = np.column_stack((gt_th_own, gt_th_other, gt_th_third, gt_v_own, gt_v_other, gt_v_third))
     else:
+        if NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC is not None and IS_NATIVE_KERNELS_AVAILABLE():
+            nat_csc = NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC(
+                (c_th_own, c_th_other, c_v_own, c_v_other),
+                (gt_th_own, gt_th_other, gt_v_own, gt_v_other),
+            )
+            if nat_csc is not None:
+                csc_data, csc_indices, csc_indptr = nat_csc
+                if csc_indices.size <= 0:
+                    return None, False
+                return (
+                    build_canonical_csc_fast(
+                        csc_data,
+                        csc_indices,
+                        csc_indptr,
+                        (n_st, m_sel),
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
+                    ),
+                    True,
+                )
         rows_2d = np.column_stack((c_th_own, c_th_other, c_v_own, c_v_other)).astype(np.int32, copy=False)
         vals_2d = np.column_stack((gt_th_own, gt_th_other, gt_v_own, gt_v_other))
 
@@ -16809,6 +16851,9 @@ def _polish_electric_projection(
     all_active = bool(np.all(active))
     w_act = weights if all_active else np.ascontiguousarray(weights[active], dtype=np.float64)
 
+    def _as_csr_nocopy(mat):
+        return mat if getattr(mat, "format", None) == "csr" else SP_CSR_MATRIX(mat)
+
     def cost(r):
         if all_active:
             return float(0.5 * np.dot(w_act * r, r))
@@ -16825,7 +16870,10 @@ def _polish_electric_projection(
         if not np.all(np.isfinite(candidate)) or (valid is not None and not valid(candidate)):
             return None
         z_new, r_new = evaluate(candidate)
-        if not np.all(np.isfinite(r_new[active])):
+        if all_active:
+            if not np.all(np.isfinite(r_new)):
+                return None
+        elif not np.all(np.isfinite(r_new[active])):
             return None
         return candidate, z_new, r_new
 
@@ -16835,7 +16883,7 @@ def _polish_electric_projection(
     has_fast_spd = is_aat_normal_solver_available()
     err = eq_error(res)
     if check.eq_tolerance < err <= 100 * check.eq_tolerance:
-        J = SP_CSR_MATRIX(jacobian(x))[eq]
+        J = _as_csr_nocopy(jacobian(x))[eq]
         row_norm = np.sqrt(np.asarray(J.power(2).sum(axis=1)).ravel())
         inv = 1.0 / np.maximum(row_norm, 1.0e-12)
         B = SP_DIAGS(inv) @ J
@@ -16879,7 +16927,7 @@ def _polish_electric_projection(
 
     # Only change columns outside the hard rows' structural support. Even
     # derivatives that vanish at a flat start may reappear after a voltage step.
-    H = SP_CSR_MATRIX(jacobian(x))
+    H = _as_csr_nocopy(jacobian(x))
     free = np.ones(x.size, dtype=bool)
     free[H[eq].indices] = False
     columns = np.flatnonzero(free)
@@ -16981,7 +17029,13 @@ def _polish_electric_projection(
                 check.free_relative_drop = 0.0
                 break
             rhs = root_w * res[rows_idx]
-            diag = np.bincount(sub_c_new, weights=a_data * a_data, minlength=columns.size)
+            diag = None
+            if NATIVE_AAT_DIAG_PAIR is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                diag_buf = np.empty(columns.size, dtype=np.float64)
+                if NATIVE_AAT_DIAG_PAIR(sub_c_new, a_data, None, int(columns.size), diag_buf, None):
+                    diag = diag_buf
+            if diag is None:
+                diag = np.bincount(sub_c_new, weights=a_data * a_data, minlength=columns.size)
             A = build_canonical_csr_fast(
                 a_data,
                 sub_c_new,
@@ -17060,12 +17114,13 @@ def _polish_electric_projection(
             # Backtrack against the actual nonlinear residual. On a poor joint
             # direction, try the strongest feasible single coordinate with backtracking.
             accepted_polish = False
+            res_eq_cur = res[eq]
             for factor in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
                 candidate = trial(factor * dx)
-                if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
+                if (candidate is not None and np.array_equal(candidate[2][eq], res_eq_cur)
                         and cost(candidate[2]) < before):
                     x, ze, res = candidate
-                    H = SP_CSR_MATRIX(jacobian(x))
+                    H = _as_csr_nocopy(jacobian(x))
                     accepted_polish = True
                     break
             if not accepted_polish:
@@ -17074,10 +17129,10 @@ def _polish_electric_projection(
                 dx[columns[i]] = step[i]
                 for factor in (1.0, 0.5, 0.25, 0.125):
                     candidate = trial(factor * dx)
-                    if (candidate is not None and np.array_equal(candidate[2][eq], res[eq])
+                    if (candidate is not None and np.array_equal(candidate[2][eq], res_eq_cur)
                             and cost(candidate[2]) < before):
                         x, ze, res = candidate
-                        H = SP_CSR_MATRIX(jacobian(x))
+                        H = _as_csr_nocopy(jacobian(x))
                         accepted_polish = True
                         break
             if not accepted_polish:
