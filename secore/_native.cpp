@@ -5010,12 +5010,19 @@ static PyObject* py_scatter_chunk_to_csr_data(PyObject*, PyObject* args) {
     const bool has_uslots = (obj_uslots != Py_None);
     const bool has_dpos = (obj_dpos != Py_None);
     const bool has_dslots = (obj_dslots != Py_None);
-    if (has_dpos != has_dslots || n_dpos != n_dslots) {
-        PyErr_SetString(PyExc_ValueError, "dup_pos and dup_slots must be paired with matching lengths");
-        return nullptr;
-    }
     const int64_t tgt_len = static_cast<int64_t>(g_tgt.view.len / 8);
     const int64_t val_len = static_cast<int64_t>(g_val.view.len / 8);
+    if (has_dpos) {
+        if (!has_dslots || n_dpos != n_dslots) {
+            PyErr_SetString(PyExc_ValueError, "dup_pos and dup_slots must match in length");
+            return nullptr;
+        }
+    } else if (has_dslots) {
+        if (n_dslots != val_len) {
+            PyErr_SetString(PyExc_ValueError, "direct dup_slots length must match values length");
+            return nullptr;
+        }
+    }
     if (has_upos) {
         if (!has_uslots || n_upos != n_uslots) {
             PyErr_SetString(PyExc_ValueError, "unique_pos and unique_slots must match in length");
@@ -5079,7 +5086,29 @@ static PyObject* py_scatter_chunk_to_csr_data(PyObject*, PyObject* args) {
             }
         }
     }
-    // 3) 重复槽顺序累加模式：target[dslots[j]] += values[dpos[j]]
+    // 3a) 直接顺序累加模式：dup_pos 为空，直接 target[dslots[j]] += values[j]
+    if (bounds_ok && !has_dpos && has_dslots && n_dslots > 0) {
+        if (dslots32 != nullptr) {
+            for (int64_t j = 0; j < n_dslots; ++j) {
+                const int64_t sl = static_cast<int64_t>(dslots32[j]);
+                if (sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] += values[j];
+            }
+        } else {
+            for (int64_t j = 0; j < n_dslots; ++j) {
+                const int64_t sl = dslots64[j];
+                if (sl < 0 || sl >= tgt_len) {
+                    bounds_ok = false;
+                    break;
+                }
+                target[sl] += values[j];
+            }
+        }
+    }
+    // 3b) 重复槽索引顺序累加模式：target[dslots[j]] += values[dpos[j]]
     if (bounds_ok && has_dpos && n_dpos > 0) {
         if (dpos32 != nullptr && dslots32 != nullptr) {
             for (int64_t j = 0; j < n_dpos; ++j) {
@@ -5110,6 +5139,377 @@ static PyObject* py_scatter_chunk_to_csr_data(PyObject*, PyObject* args) {
         return nullptr;
     }
     Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 28. C++17 两遍零冗余 Schweppe-GM 预白化准备核（0-ULP 逐位等价于 np.add.reduceat）
+// ============================================================================
+static PyObject* py_schweppe_gm_psi(PyObject*, PyObject* args) {
+    PyObject *obj_ip = nullptr, *obj_idx = nullptr, *obj_dat = nullptr;
+    PyObject *obj_wlev = nullptr, *obj_real = nullptr;
+    PyObject *obj_safe_rows = nullptr, *obj_starts = nullptr, *obj_vals = nullptr;
+    long long n_cols_ll = 0;
+    double min_ext_gate = 0.0;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOLd",
+            &obj_ip, &obj_idx, &obj_dat, &obj_wlev, &obj_real,
+            &obj_safe_rows, &obj_starts, &obj_vals, &n_cols_ll, &min_ext_gate)) {
+        return nullptr;
+    }
+    if (n_cols_ll < 0) {
+        PyErr_SetString(PyExc_ValueError, "n_cols must be non-negative in schweppe_gm_psi");
+        return nullptr;
+    }
+    PyBufGuard g_ip, g_idx, g_dat, g_wlev, g_real, g_srows, g_starts, g_vals;
+    if (!g_ip.acquire(obj_ip, PyBUF_C_CONTIGUOUS) ||
+        !g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_dat.acquire(obj_dat, PyBUF_C_CONTIGUOUS) ||
+        !g_wlev.acquire(obj_wlev, PyBUF_C_CONTIGUOUS) ||
+        !g_real.acquire(obj_real, PyBUF_C_CONTIGUOUS) ||
+        !g_srows.acquire(obj_safe_rows, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_starts.acquire(obj_starts, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_vals.acquire(obj_vals, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const int32_t* ip32 = nullptr;
+    const int64_t* ip64 = nullptr;
+    int64_t ip_len = 0;
+    if (buf_is_1d_int32(g_ip.view)) {
+        ip32 = static_cast<const int32_t*>(g_ip.view.buf);
+        ip_len = static_cast<int64_t>(g_ip.view.len / 4);
+    } else if (buf_is_1d_int64(g_ip.view)) {
+        ip64 = static_cast<const int64_t*>(g_ip.view.buf);
+        ip_len = static_cast<int64_t>(g_ip.view.len / 8);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "h_indptr must be 1D int32/int64");
+        return nullptr;
+    }
+    const int32_t* idx32 = nullptr;
+    const int64_t* idx64 = nullptr;
+    int64_t idx_len = 0;
+    if (buf_is_1d_int32(g_idx.view)) {
+        idx32 = static_cast<const int32_t*>(g_idx.view.buf);
+        idx_len = static_cast<int64_t>(g_idx.view.len / 4);
+    } else if (buf_is_1d_int64(g_idx.view)) {
+        idx64 = static_cast<const int64_t*>(g_idx.view.buf);
+        idx_len = static_cast<int64_t>(g_idx.view.len / 8);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "h_indices must be 1D int32/int64");
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_dat.view) || !buf_is_1d_float64(g_wlev.view) ||
+        !buf_is_1d_bool_or_u8(g_real.view) || !buf_is_1d_int64(g_srows.view) ||
+        !buf_is_1d_int64(g_starts.view) || !buf_is_1d_float64(g_vals.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid array dtypes in schweppe_gm_psi");
+        return nullptr;
+    }
+    if (ip_len < 1) {
+        PyErr_SetString(PyExc_ValueError, "h_indptr must have length >= 1");
+        return nullptr;
+    }
+    const int64_t m = ip_len - 1;
+    const int64_t n_cols = static_cast<int64_t>(n_cols_ll);
+    const int64_t dat_len = static_cast<int64_t>(g_dat.view.len / 8);
+    const int64_t srows_cap = static_cast<int64_t>(g_srows.view.len / 8);
+    const int64_t starts_cap = static_cast<int64_t>(g_starts.view.len / 8);
+    const int64_t vals_cap = static_cast<int64_t>(g_vals.view.len / 8);
+    if (static_cast<int64_t>(g_wlev.view.len / 8) != m ||
+        static_cast<int64_t>(g_real.view.len) != m ||
+        srows_cap < m || starts_cap < m) {
+        PyErr_SetString(PyExc_ValueError, "output buffer capacity too small in schweppe_gm_psi");
+        return nullptr;
+    }
+    const double* h_dat = static_cast<const double*>(g_dat.view.buf);
+    const double* w_lev = static_cast<const double*>(g_wlev.view.buf);
+    const uint8_t* real_m = static_cast<const uint8_t*>(g_real.view.buf);
+    int64_t* safe_rows_out = static_cast<int64_t*>(g_srows.view.buf);
+    int64_t* starts_out = static_cast<int64_t*>(g_starts.view.buf);
+    double* vals_out = static_cast<double*>(g_vals.view.buf);
+
+    auto get_ip = [ip32, ip64](int64_t i) noexcept -> int64_t {
+        return (ip32 != nullptr) ? static_cast<int64_t>(ip32[i]) : ip64[i];
+    };
+    auto get_idx = [idx32, idx64](int64_t k) noexcept -> int64_t {
+        return (idx32 != nullptr) ? static_cast<int64_t>(idx32[k]) : idx64[k];
+    };
+
+    bool bounds_ok = true;
+    bool alloc_failed = false;
+    int64_t n_safe_rows = 0;
+    int64_t n_safe_vals = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        std::vector<double> col_e(static_cast<size_t>(n_cols), 0.0);
+        // Pass 1：按行-非零元顺序累加各列加权能量（与 np.bincount(idx_nnz, weights=wh_sq_e) 0-ULP 逐位一致）
+        for (int64_t i = 0; i < m; ++i) {
+            const int64_t s = get_ip(i);
+            const int64_t e = get_ip(i + 1);
+            if (s < 0 || e < s || e > idx_len || e > dat_len) {
+                bounds_ok = false;
+                break;
+            }
+            const double wi = w_lev[i];
+            if (wi > 0.0) {
+                for (int64_t k = s; k < e; ++k) {
+                    const int64_t col = get_idx(k);
+                    if (col < 0 || col >= n_cols) {
+                        bounds_ok = false;
+                        break;
+                    }
+                    const double v = h_dat[k];
+                    const double wh2 = wi * (v * v);
+                    if (std::isfinite(wh2) && wh2 > 0.0) {
+                        col_e[static_cast<size_t>(col)] += wh2;
+                    }
+                }
+                if (!bounds_ok) {
+                    break;
+                }
+            } else {
+                for (int64_t k = s; k < e; ++k) {
+                    const int64_t col = get_idx(k);
+                    if (col < 0 || col >= n_cols) {
+                        bounds_ok = false;
+                        break;
+                    }
+                }
+                if (!bounds_ok) {
+                    break;
+                }
+            }
+        }
+        if (bounds_ok) {
+            std::vector<double> inv_col_e(static_cast<size_t>(n_cols), 0.0);
+            for (int64_t c = 0; c < n_cols; ++c) {
+                const double ce = col_e[static_cast<size_t>(c)];
+                if (ce > 1.0e-15 && std::isfinite(ce)) {
+                    inv_col_e[static_cast<size_t>(c)] = 1.0 / ce;
+                }
+            }
+            // Pass 2：单遍筛选安全行并将每行 (safe_v * safe_v) * inv_c 紧致打包输出，交由 np.add.reduceat 完成 0-ULP 求和
+            for (int64_t i = 0; i < m; ++i) {
+                if (real_m[i] == 0) {
+                    continue;
+                }
+                const int64_t s = get_ip(i);
+                const int64_t e = get_ip(i + 1);
+                const int64_t rlen = e - s;
+                if (rlen < 2) {
+                    continue;
+                }
+                const double wi = w_lev[i];
+                bool bad_bridge = false;
+                for (int64_t k = s; k < e; ++k) {
+                    const int64_t col = get_idx(k);
+                    double wh2 = 0.0;
+                    if (wi > 0.0) {
+                        const double v_raw = h_dat[k];
+                        const double tmp = wi * (v_raw * v_raw);
+                        if (std::isfinite(tmp) && tmp > 0.0) {
+                            wh2 = tmp;
+                        }
+                    }
+                    const double ext = col_e[static_cast<size_t>(col)] - wh2;
+                    if (!std::isfinite(ext) || ext < min_ext_gate) {
+                        bad_bridge = true;
+                        break;
+                    }
+                }
+                if (bad_bridge) {
+                    continue;
+                }
+                if (n_safe_vals + rlen > vals_cap) {
+                    bounds_ok = false;
+                    break;
+                }
+                safe_rows_out[n_safe_rows] = i;
+                starts_out[n_safe_rows] = n_safe_vals;
+                ++n_safe_rows;
+                for (int64_t k = s; k < e; ++k) {
+                    const int64_t col = get_idx(k);
+                    const double inv_c = inv_col_e[static_cast<size_t>(col)];
+                    if (inv_c > 0.0) {
+                        const double v_raw = h_dat[k];
+                        vals_out[n_safe_vals++] = (v_raw * v_raw) * inv_c;
+                    } else {
+                        vals_out[n_safe_vals++] = 0.0;
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
+    Py_END_ALLOW_THREADS
+
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "index out of bounds in schweppe_gm_psi");
+        return nullptr;
+    }
+    return Py_BuildValue("(LL)", static_cast<long long>(n_safe_rows), static_cast<long long>(n_safe_vals));
+}
+
+// ============================================================================
+// 29. C++17 单遍盒约束钉住行清零与非约束自由列对角累加核
+// ============================================================================
+static PyObject* py_mask_pin_csc_and_free_diag(PyObject*, PyObject* args) {
+    PyObject *obj_ip = nullptr, *obj_idx = nullptr, *obj_dat = nullptr;
+    PyObject *obj_pin = nullptr, *obj_cm = nullptr, *obj_out = nullptr, *obj_fdiag = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOO",
+            &obj_ip, &obj_idx, &obj_dat, &obj_pin, &obj_cm, &obj_out, &obj_fdiag)) {
+        return nullptr;
+    }
+    PyBufGuard g_ip, g_idx, g_dat, g_pin, g_cm, g_out, g_fdiag;
+    if (!g_ip.acquire(obj_ip, PyBUF_C_CONTIGUOUS) ||
+        !g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_dat.acquire(obj_dat, PyBUF_C_CONTIGUOUS) ||
+        !g_pin.acquire(obj_pin, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool want_diag = (obj_cm != Py_None && obj_fdiag != Py_None);
+    if (want_diag) {
+        if (!g_cm.acquire(obj_cm, PyBUF_C_CONTIGUOUS) ||
+            !g_fdiag.acquire(obj_fdiag, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+            return nullptr;
+        }
+    }
+    const int32_t* ip32 = nullptr;
+    const int64_t* ip64 = nullptr;
+    int64_t ip_len = 0;
+    if (buf_is_1d_int32(g_ip.view)) {
+        ip32 = static_cast<const int32_t*>(g_ip.view.buf);
+        ip_len = static_cast<int64_t>(g_ip.view.len / 4);
+    } else if (buf_is_1d_int64(g_ip.view)) {
+        ip64 = static_cast<const int64_t*>(g_ip.view.buf);
+        ip_len = static_cast<int64_t>(g_ip.view.len / 8);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "a_indptr must be 1D int32/int64");
+        return nullptr;
+    }
+    const int32_t* idx32 = nullptr;
+    const int64_t* idx64 = nullptr;
+    int64_t idx_len = 0;
+    if (buf_is_1d_int32(g_idx.view)) {
+        idx32 = static_cast<const int32_t*>(g_idx.view.buf);
+        idx_len = static_cast<int64_t>(g_idx.view.len / 4);
+    } else if (buf_is_1d_int64(g_idx.view)) {
+        idx64 = static_cast<const int64_t*>(g_idx.view.buf);
+        idx_len = static_cast<int64_t>(g_idx.view.len / 8);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "a_indices must be 1D int32/int64");
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_dat.view) || !buf_is_1d_bool_or_u8(g_pin.view) ||
+        !buf_is_1d_float64(g_out.view)) {
+        PyErr_SetString(PyExc_ValueError, "invalid array dtypes in mask_pin_csc_and_free_diag");
+        return nullptr;
+    }
+    if (ip_len < 1) {
+        PyErr_SetString(PyExc_ValueError, "a_indptr must have length >= 1");
+        return nullptr;
+    }
+    const int64_t n_cols = ip_len - 1;
+    const int64_t n_state = static_cast<int64_t>(g_pin.view.len);
+    const int64_t dat_len = static_cast<int64_t>(g_dat.view.len / 8);
+    const int64_t out_len = static_cast<int64_t>(g_out.view.len / 8);
+    const double* a_dat = static_cast<const double*>(g_dat.view.buf);
+    const uint8_t* pin_mask = static_cast<const uint8_t*>(g_pin.view.buf);
+    double* out_dat = static_cast<double*>(g_out.view.buf);
+
+    const uint8_t* cm_mask = nullptr;
+    double* fdiag = nullptr;
+    if (want_diag) {
+        if (!buf_is_1d_bool_or_u8(g_cm.view) || !buf_is_1d_float64(g_fdiag.view)) {
+            PyErr_SetString(PyExc_ValueError, "invalid cm_mask/free_diag dtype");
+            return nullptr;
+        }
+        if (static_cast<int64_t>(g_cm.view.len) != n_cols ||
+            static_cast<int64_t>(g_fdiag.view.len / 8) != n_state) {
+            PyErr_SetString(PyExc_ValueError, "cm_mask or free_diag length mismatch");
+            return nullptr;
+        }
+        cm_mask = static_cast<const uint8_t*>(g_cm.view.buf);
+        fdiag = static_cast<double*>(g_fdiag.view.buf);
+    }
+
+    auto get_ip = [ip32, ip64](int64_t i) noexcept -> int64_t {
+        return (ip32 != nullptr) ? static_cast<int64_t>(ip32[i]) : ip64[i];
+    };
+    auto get_idx = [idx32, idx64](int64_t k) noexcept -> int64_t {
+        return (idx32 != nullptr) ? static_cast<int64_t>(idx32[k]) : idx64[k];
+    };
+
+    const int64_t nnz_total = get_ip(n_cols);
+    if (nnz_total < 0 || nnz_total > idx_len || nnz_total > dat_len || nnz_total > out_len) {
+        PyErr_SetString(PyExc_IndexError, "nnz out of bounds in mask_pin_csc_and_free_diag");
+        return nullptr;
+    }
+
+    bool bounds_ok = true;
+    bool has_non_c = false;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (want_diag) {
+        std::fill_n(fdiag, static_cast<size_t>(n_state), 0.0);
+        for (int64_t c = 0; c < n_cols; ++c) {
+            const int64_t s = get_ip(c);
+            const int64_t e = get_ip(c + 1);
+            if (s < 0 || e < s || e > nnz_total) {
+                bounds_ok = false;
+                break;
+            }
+            const bool is_non_c = (cm_mask[c] == 0);
+            if (is_non_c) {
+                if (e > s) {
+                    has_non_c = true;
+                }
+                for (int64_t k = s; k < e; ++k) {
+                    const int64_t r = get_idx(k);
+                    if (r < 0 || r >= n_state) {
+                        bounds_ok = false;
+                        break;
+                    }
+                    const double v = (pin_mask[r] != 0) ? 0.0 : a_dat[k];
+                    out_dat[k] = v;
+                    fdiag[r] += v * v;
+                }
+            } else {
+                for (int64_t k = s; k < e; ++k) {
+                    const int64_t r = get_idx(k);
+                    if (r < 0 || r >= n_state) {
+                        bounds_ok = false;
+                        break;
+                    }
+                    out_dat[k] = (pin_mask[r] != 0) ? 0.0 : a_dat[k];
+                }
+            }
+            if (!bounds_ok) {
+                break;
+            }
+        }
+    } else {
+        for (int64_t k = 0; k < nnz_total; ++k) {
+            const int64_t r = get_idx(k);
+            if (r < 0 || r >= n_state) {
+                bounds_ok = false;
+                break;
+            }
+            out_dat[k] = (pin_mask[r] != 0) ? 0.0 : a_dat[k];
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!bounds_ok) {
+        PyErr_SetString(PyExc_IndexError, "row index out of bounds in mask_pin_csc_and_free_diag");
+        return nullptr;
+    }
+    return PyBool_FromLong(has_non_c ? 1L : 0L);
 }
 
 static PyMethodDef NativeMethods[] = {
@@ -5167,6 +5567,10 @@ static PyMethodDef NativeMethods[] = {
      "Single-pass C++17 zero-allocation min-heap Top-K weighted residual selector."},
     {"scatter_chunk_to_csr_data", py_scatter_chunk_to_csr_data, METH_VARARGS,
      "Single-pass C++17 zero-copy CSR Jacobian chunk scatter/accumulate (replaces np.add.at)."},
+    {"schweppe_gm_psi", py_schweppe_gm_psi, METH_VARARGS,
+     "Two-pass C++17 zero-allocation Schweppe-GM redundancy pre-whitening scale psi."},
+    {"mask_pin_csc_and_free_diag", py_mask_pin_csc_and_free_diag, METH_VARARGS,
+     "Single-pass C++17 CSC pinned-row zeroing and optional non-constraint free diagonal accumulation."},
     {nullptr, nullptr, 0, nullptr},
 };
 

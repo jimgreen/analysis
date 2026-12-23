@@ -83,9 +83,11 @@ try:
         bfs_active_alm_subspace_native as NATIVE_BFS_ACTIVE_ALM_SUBSPACE,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
+        mask_pin_csc_and_free_diag_native as NATIVE_MASK_PIN_CSC_AND_FREE_DIAG,
         row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
         scale_csr_data_masked_native as NATIVE_SCALE_CSR_DATA_MASKED,
         scatter_chunk_to_csr_data_native as NATIVE_SCATTER_CHUNK_TO_CSR_DATA,
+        schweppe_gm_psi_native as NATIVE_SCHWEPPE_GM_PSI,
         spearman_corr_fast_native as NATIVE_SPEARMAN_CORR_FAST,
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
         weighted_residual_topk_native as NATIVE_WEIGHTED_RESIDUAL_TOPK,
@@ -95,9 +97,11 @@ except Exception:
     NATIVE_BFS_ACTIVE_ALM_SUBSPACE = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
+    NATIVE_MASK_PIN_CSC_AND_FREE_DIAG = None
     NATIVE_ROW_SCALE_CSR_DATA = None
     NATIVE_SCALE_CSR_DATA_MASKED = None
     NATIVE_SCATTER_CHUNK_TO_CSR_DATA = None
+    NATIVE_SCHWEPPE_GM_PSI = None
     NATIVE_SPEARMAN_CORR_FAST = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
     NATIVE_WEIGHTED_RESIDUAL_TOPK = None
@@ -1376,7 +1380,27 @@ class SparseJacobianBuilder:
                 )
             unique_mask = self._cached_unique_slot_mask
             if unique_mask is None or unique_mask.size != self._cached_slot_positions.size:
-                np.add.at(values, self._cached_slot_positions, data)
+                if not (
+                    NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
+                    and IS_NATIVE_KERNELS_AVAILABLE()
+                    and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
+                        values, data, None, None, None, self._cached_slot_positions
+                    )
+                ):
+                    np.add.at(values, self._cached_slot_positions, data)
+                return
+            if (
+                NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
+                and IS_NATIVE_KERNELS_AVAILABLE()
+                and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
+                    values,
+                    data,
+                    self._cached_unique_data_positions if self._cached_has_unique_slots else None,
+                    self._cached_unique_slots if self._cached_has_unique_slots else None,
+                    self._cached_duplicate_data_positions if self._cached_has_duplicate_slots else None,
+                    self._cached_duplicate_slots if self._cached_has_duplicate_slots else None,
+                )
+            ):
                 return
             if self._cached_has_unique_slots:
                 values[self._cached_unique_slots] = data[self._cached_unique_data_positions]
@@ -1400,7 +1424,14 @@ class SparseJacobianBuilder:
             if not np.array_equal(cur_scalar_linear, ref_scalar_linear):
                 raise RuntimeError("SparseJacobianBuilder fixed CSR data refresh scalar pattern changed")
             scalar_values = np.asarray(self.data, dtype=np.float64)
-            np.add.at(values, self._cached_slot_positions[:scalar_count], scalar_values)
+            sc_slots = self._cached_slot_positions[:scalar_count]
+            if not (
+                NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
+                and IS_NATIVE_KERNELS_AVAILABLE()
+                and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(values, scalar_values, None, None, None, sc_slots)
+            ):
+                np.add.at(values, sc_slots, scalar_values)
+        use_nat_scatter = NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None and IS_NATIVE_KERNELS_AVAILABLE()
         if chunk_slot_plans is not None and len(chunk_slot_plans) == len(self._data_chunks):
             direct_chunk_slots = self._cached_direct_chunk_slots
             if direct_chunk_slots is not None and len(direct_chunk_slots) == len(self._data_chunks):
@@ -1413,6 +1444,15 @@ class SparseJacobianBuilder:
                         if direct_slots.size:
                             values[direct_slots] = chunk
                         continue
+                    if use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
+                        values,
+                        chunk,
+                        unique_pos if unique_pos.size else None,
+                        unique_slots if unique_pos.size else None,
+                        duplicate_pos if duplicate_pos.size else None,
+                        duplicate_slots if duplicate_pos.size else None,
+                    ):
+                        continue
                     if unique_pos.size:
                         values[unique_slots] = chunk[unique_pos]
                     if duplicate_pos.size:
@@ -1422,6 +1462,15 @@ class SparseJacobianBuilder:
                 self._data_chunks,
                 chunk_slot_plans,
             ):
+                if use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
+                    values,
+                    chunk,
+                    unique_pos if unique_pos.size else None,
+                    unique_slots if unique_pos.size else None,
+                    duplicate_pos if duplicate_pos.size else None,
+                    duplicate_slots if duplicate_pos.size else None,
+                ):
+                    continue
                 if unique_pos.size:
                     values[unique_slots] = chunk[unique_pos]
                 if duplicate_pos.size:
@@ -1430,7 +1479,9 @@ class SparseJacobianBuilder:
         for chunk, (start, end) in zip(self._data_chunks, chunk_slices):
             if start == end:
                 continue
-            np.add.at(values, self._cached_slot_positions[start:end], chunk)
+            ch_slots = self._cached_slot_positions[start:end]
+            if not (use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(values, chunk, None, None, None, ch_slots)):
+                np.add.at(values, ch_slots, chunk)
 
     def __getitem__(self, key):
         row_key, col_key = key
@@ -1756,14 +1807,25 @@ class SparseJacobianBuilder:
                             and np.array_equal(self._cached_pattern_linear[slot], linear)
                         ):
                             # 本轮所有向量块已完整覆写或经全零初始化，直接累加标量贡献，严禁先清零抹除同槽向量块数值
-                            np.add.at(self._cached_csr_data, slot, np.asarray(self.data, dtype=np.float64))
+                            sc_arr = np.asarray(self.data, dtype=np.float64)
+                            if not (
+                                NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
+                                and IS_NATIVE_KERNELS_AVAILABLE()
+                                and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
+                                    self._cached_csr_data, sc_arr, None, None, None, slot
+                                )
+                            ):
+                                np.add.at(self._cached_csr_data, slot, sc_arr)
                         elif slot.size:
                             raise RuntimeError("SparseJacobianBuilder fixed CSR data refresh scalar pattern changed")
                     if self._cached_csr_matrix is None:
-                        self._cached_csr_matrix = SP_CSR_MATRIX(
-                            (self._cached_csr_data, self._cached_pattern_indices, self._cached_pattern_indptr),
-                            shape=self.shape,
-                            copy=False,
+                        self._cached_csr_matrix = build_canonical_csr_fast(
+                            self._cached_csr_data,
+                            self._cached_pattern_indices,
+                            self._cached_pattern_indptr,
+                            self.shape,
+                            has_sorted_indices=True,
+                            has_canonical_format=True,
                         )
                     return self._cached_csr_matrix
             if self._cached_csr_data is None or self._cached_csr_data.size != self._cached_pattern_linear.size:
@@ -1772,10 +1834,13 @@ class SparseJacobianBuilder:
             values = self._cached_csr_data
             self._refresh_fixed_pattern_values(values)
             if self._cached_csr_matrix is None:
-                self._cached_csr_matrix = SP_CSR_MATRIX(
-                    (values, self._cached_pattern_indices, self._cached_pattern_indptr),
-                    shape=self.shape,
-                    copy=False,
+                self._cached_csr_matrix = build_canonical_csr_fast(
+                    values,
+                    self._cached_pattern_indices,
+                    self._cached_pattern_indptr,
+                    self.shape,
+                    has_sorted_indices=True,
+                    has_canonical_format=True,
                 )
             return self._cached_csr_matrix
         rows, cols, data = self._coo_arrays()
@@ -1789,11 +1854,19 @@ class SparseJacobianBuilder:
             ):
                 self._set_cached_slot_positions(slot)
                 values = np.zeros(self._cached_pattern_linear.size, dtype=np.float64)
-                np.add.at(values, slot, data)
-                return SP_CSR_MATRIX(
-                    (values, self._cached_pattern_indices, self._cached_pattern_indptr),
-                    shape=self.shape,
-                    copy=False,
+                if not (
+                    NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
+                    and IS_NATIVE_KERNELS_AVAILABLE()
+                    and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(values, data, None, None, None, slot)
+                ):
+                    np.add.at(values, slot, data)
+                return build_canonical_csr_fast(
+                    values,
+                    self._cached_pattern_indices,
+                    self._cached_pattern_indptr,
+                    self.shape,
+                    has_sorted_indices=True,
+                    has_canonical_format=True,
                 )
         n_rows = int(self.shape[0])
         n_cols = int(self.shape[1])
@@ -3579,14 +3652,16 @@ class CholmodAAtNormalEquationSolver:
         self._undamped_spd_predict_count = 0
 
     def reset_undamped_prediction_state(self) -> None:
-        """清空无阻尼失败预判的全部状态（复用求解器求解语义不同的新问题时调用，等价于新建求解器）。"""
+        """清空无阻尼失败预判的全部状态（复用求解器求解语义不同的新问题时调用，等价于新建求解器）。
+
+        仅依赖静态稀疏拓扑与只读掩码键的 ``_cm_expand_cache`` / ``_indptr_crc_cache`` 自带完整键校验，
+        在此保留以避免活跃钉住集微变 1 个节点时反复重算百万级 ``np.repeat``。
+        """
         self._undamped_spd_fail_streak = 0
         self._undamped_spd_predict_count = 0
         self._undamped_spd_fail_key = None
         self._undamped_spd_predict_disabled = False
         self._scaled_metric_cache = None
-        self._cm_expand_cache = None
-        self._indptr_crc_cache = None
 
     def _reset_pardiso(self) -> None:
         # 仅解除当前求解器对因子的引用，避免提前 close() 销毁外部（如 prev_cholmod_factor / WoodburyRemovalSolver）
@@ -14025,32 +14100,48 @@ def compute_schweppe_gm_weights(
                 real_pos_w = w_pos[real_m & (w_pos > 0.0)]
                 med_w = float(np.median(real_pos_w)) if real_pos_w.size > 0 else 1.0
                 w_lev = np.minimum(w_pos, max(20.0 * med_w, 1.0))
-                nnz_used = int(H_csr.indptr[-1])
-                row_ids_nnz = np.repeat(np.arange(w_base.size, dtype=np.intp), row_nnz)
-                w_lev_e = w_lev[row_ids_nnz]
-                safe_h_dat = np.where(w_lev_e > 0.0, np.asarray(H_csr.data[:nnz_used], dtype=np.float64), 0.0)
-                wh_sq_e = w_lev_e * (safe_h_dat * safe_h_dat)
-                wh_sq_e = np.where(np.isfinite(wh_sq_e) & (wh_sq_e > 0.0), wh_sq_e, 0.0)
-                idx_nnz = H_csr.indices[:nnz_used]
-                col_e = np.asarray(
-                    np.bincount(idx_nnz, weights=wh_sq_e, minlength=int(H_csr.shape[1])),
-                    dtype=np.float64,
-                )
-                inv_col_e = np.where(col_e > 1.0e-15, 1.0 / np.maximum(col_e, 1.0e-15), 0.0)
                 min_ext_gate = 0.05 * med_w
-                # 向量化校验每行非零元所在列的外部支撑能量 col_e[col] - w_lev[row] * H_ij^2 >= min_ext_gate
-                ext_nnz = col_e[idx_nnz] - wh_sq_e
-                bad_bridge_rows = np.zeros(w_base.size, dtype=bool)
-                bad_nnz = (~np.isfinite(ext_nnz)) | (ext_nnz < min_ext_gate)
-                if np.any(bad_nnz):
-                    bad_bridge_rows[row_ids_nnz[bad_nnz]] = True
-                safe_gm_mask = multi_col_mask & (~bad_bridge_rows)
-                if np.any(safe_gm_mask):
-                    row_sq_w = sparse_row_sq_sum(H_csr, inv_col_e)
-                    safe_row_sq_w = np.where((w_lev > 0.0) & np.isfinite(row_sq_w), row_sq_w, 0.0)
-                    h_tilde = np.clip(safe_row_sq_w * w_lev, 0.0, 0.85)
-                    h_tilde = np.where(np.isfinite(h_tilde), h_tilde, 0.0)
-                    psi[safe_gm_mask] = np.sqrt(1.0 - h_tilde[safe_gm_mask])
+                psi_nat = (
+                    NATIVE_SCHWEPPE_GM_PSI(
+                        H_csr.indptr,
+                        H_csr.indices,
+                        H_csr.data,
+                        w_lev,
+                        real_m,
+                        int(H_csr.shape[1]),
+                        min_ext_gate,
+                    )
+                    if (NATIVE_SCHWEPPE_GM_PSI is not None and IS_NATIVE_KERNELS_AVAILABLE())
+                    else None
+                )
+                if psi_nat is not None:
+                    psi = psi_nat
+                else:
+                    nnz_used = int(H_csr.indptr[-1])
+                    row_ids_nnz = np.repeat(np.arange(w_base.size, dtype=np.intp), row_nnz)
+                    w_lev_e = w_lev[row_ids_nnz]
+                    safe_h_dat = np.where(w_lev_e > 0.0, np.asarray(H_csr.data[:nnz_used], dtype=np.float64), 0.0)
+                    wh_sq_e = w_lev_e * (safe_h_dat * safe_h_dat)
+                    wh_sq_e = np.where(np.isfinite(wh_sq_e) & (wh_sq_e > 0.0), wh_sq_e, 0.0)
+                    idx_nnz = H_csr.indices[:nnz_used]
+                    col_e = np.asarray(
+                        np.bincount(idx_nnz, weights=wh_sq_e, minlength=int(H_csr.shape[1])),
+                        dtype=np.float64,
+                    )
+                    inv_col_e = np.where(col_e > 1.0e-15, 1.0 / np.maximum(col_e, 1.0e-15), 0.0)
+                    # 向量化校验每行非零元所在列的外部支撑能量 col_e[col] - w_lev[row] * H_ij^2 >= min_ext_gate
+                    ext_nnz = col_e[idx_nnz] - wh_sq_e
+                    bad_bridge_rows = np.zeros(w_base.size, dtype=bool)
+                    bad_nnz = (~np.isfinite(ext_nnz)) | (ext_nnz < min_ext_gate)
+                    if np.any(bad_nnz):
+                        bad_bridge_rows[row_ids_nnz[bad_nnz]] = True
+                    safe_gm_mask = multi_col_mask & (~bad_bridge_rows)
+                    if np.any(safe_gm_mask):
+                        row_sq_w = sparse_row_sq_sum(H_csr, inv_col_e)
+                        safe_row_sq_w = np.where((w_lev > 0.0) & np.isfinite(row_sq_w), row_sq_w, 0.0)
+                        h_tilde = np.clip(safe_row_sq_w * w_lev, 0.0, 0.85)
+                        h_tilde = np.where(np.isfinite(h_tilde), h_tilde, 0.0)
+                        psi[safe_gm_mask] = np.sqrt(1.0 - h_tilde[safe_gm_mask])
         except Exception:
             psi = np.ones(w_base.size, dtype=np.float64)
 
@@ -15300,7 +15391,17 @@ def build_converter_current_curvature_columns(
         data[0::2] = np.where(swap, vq_sel, vp_sel)
         data[1::2] = np.where(swap, vp_sel, vq_sel)
         indptr = np.arange(0, 2 * n_sel + 1, 2, dtype=np.int32)
-        return SP_CSC_MATRIX((data, indices, indptr), shape=(int(n_state), n_sel)), True
+        return (
+            build_canonical_csc_fast(
+                data,
+                indices,
+                indptr,
+                (int(n_state), n_sel),
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            ),
+            True,
+        )
 
     indices_list: List[int] = []
     data_list: List[float] = []
@@ -15441,7 +15542,7 @@ def build_ac_branch_current_curvature_columns(
     c_v_other = other_voltage_cols[sel]
 
     m_sel = int(sel.size)
-    col_ids_base = np.arange(m_sel, dtype=np.int32)
+    n_st = int(n_state)
     if has_third:
         third_sel = third[sel]
         yt_sel = y_third[sel]
@@ -15451,20 +15552,52 @@ def build_ac_branch_current_curvature_columns(
         gt_v_third = (scale_u * yt_sel * exp_third_sel).imag
         c_th_third = third_angle_cols[sel]
         c_v_third = third_voltage_cols[sel]
-        row_stack = np.concatenate((c_th_own, c_th_other, c_th_third, c_v_own, c_v_other, c_v_third)).astype(np.int32, copy=False)
-        val_stack = np.concatenate((gt_th_own, gt_th_other, gt_th_third, gt_v_own, gt_v_other, gt_v_third))
-        col_stack = np.tile(col_ids_base, 6)
+        rows_2d = np.column_stack((c_th_own, c_th_other, c_th_third, c_v_own, c_v_other, c_v_third)).astype(
+            np.int32, copy=False
+        )
+        vals_2d = np.column_stack((gt_th_own, gt_th_other, gt_th_third, gt_v_own, gt_v_other, gt_v_third))
     else:
-        row_stack = np.concatenate((c_th_own, c_th_other, c_v_own, c_v_other)).astype(np.int32, copy=False)
-        val_stack = np.concatenate((gt_th_own, gt_th_other, gt_v_own, gt_v_other))
-        col_stack = np.tile(col_ids_base, 4)
+        rows_2d = np.column_stack((c_th_own, c_th_other, c_v_own, c_v_other)).astype(np.int32, copy=False)
+        vals_2d = np.column_stack((gt_th_own, gt_th_other, gt_v_own, gt_v_other))
 
-    keep = (row_stack >= 0) & np.isfinite(val_stack) & (val_stack != 0.0)
-    if not np.any(keep):
+    keep_2d = (rows_2d >= 0) & np.isfinite(vals_2d) & (vals_2d != 0.0)
+    if not np.any(keep_2d):
         return None, False
+
+    # 每列最多 4 或 6 个元素：按列内升序直接打包规范 CSC，绕开 SP_CSC_MATRIX COO->CSC 排序与 get_index_dtype 开销
+    r_key = np.where(keep_2d, rows_2d, np.int32(n_st))
+    order = np.argsort(r_key, axis=1, kind="mergesort")
+    r_sorted = np.take_along_axis(r_key, order, axis=1)
+    has_col_dup = bool(np.any((r_sorted[:, 1:] == r_sorted[:, :-1]) & (r_sorted[:, 1:] < n_st)))
+    if not has_col_dup:
+        v_sorted = np.take_along_axis(vals_2d, order, axis=1)
+        valid_sorted = r_sorted < n_st
+        col_counts = np.sum(valid_sorted, axis=1, dtype=np.int32)
+        csc_indptr = np.empty(m_sel + 1, dtype=np.int32)
+        csc_indptr[0] = 0
+        np.cumsum(col_counts, out=csc_indptr[1:])
+        csc_indices = np.ascontiguousarray(r_sorted[valid_sorted], dtype=np.int32)
+        csc_data = np.ascontiguousarray(v_sorted[valid_sorted], dtype=np.float64)
+        if csc_indices.size <= 0:
+            return None, False
+        V_mat = build_canonical_csc_fast(
+            csc_data,
+            csc_indices,
+            csc_indptr,
+            (n_st, m_sel),
+            has_sorted_indices=True,
+            has_canonical_format=True,
+        )
+        return V_mat, True
+
+    # 极罕见自环/同端重复列：回退至标准 COO->CSC + sum_duplicates 确保逐位一致
+    row_flat = rows_2d.ravel(order="F")
+    val_flat = vals_2d.ravel(order="F")
+    col_flat = np.tile(np.arange(m_sel, dtype=np.int32), rows_2d.shape[1])
+    keep_flat = (row_flat >= 0) & np.isfinite(val_flat) & (val_flat != 0.0)
     V_mat = SP_CSC_MATRIX(
-        (val_stack[keep], (row_stack[keep], col_stack[keep])),
-        shape=(int(n_state), m_sel),
+        (val_flat[keep_flat], (row_flat[keep_flat], col_flat[keep_flat])),
+        shape=(n_st, m_sel),
     )
     V_mat.sum_duplicates()
     if V_mat.nnz <= 0:
@@ -15529,29 +15662,72 @@ def solve_box_pinned_normal_equations(
             A_csc.sum_duplicates()
         nnz_pin = int(A_csc.indptr[-1])
         a_indices_p = A_csc.indices[:nnz_pin]
-        a_data = A_csc.data[:nnz_pin].copy()
-        a_data[pin_mask[a_indices_p]] = 0.0
-        A_zero = SP_CSC_MATRIX((a_data, a_indices_p, A_csc.indptr), shape=A_csc.shape, copy=False)
+        stable_pattern = n_state >= 3000
         # 仅在显式提供 constraint_col_mask 时，使用非约束自由列的对角中位数平方根作为钉住列量级，
         # 既防止 1.0 扭曲普通量测 diag_ratio，又避免未提供掩码时抹平高权约束列与普通列的自然比值
         pin_entry = 1.0
-        a_indptr_key = (id(A_csc.indptr), A_csc.shape, nnz_pin)
-        if constraint_col_mask is not None and a_data.size > 0:
-            cm_arr = np.asarray(constraint_col_mask, dtype=bool)
-            if cm_arr.size == int(A_csc.shape[1]):
+        n_a_cols = int(A_csc.shape[1])
+        cm_arr_valid = None
+        if constraint_col_mask is not None and nnz_pin > 0:
+            cm_cand = np.asarray(constraint_col_mask, dtype=bool).ravel()
+            if cm_cand.size == n_a_cols:
+                cm_arr_valid = cm_cand
+
+        # 单遍 C++17 核直接向预分配 pin_data[:nnz_pin] 清零钉住行并同步累加非约束自由列对角 free_diag，
+        # 省去百万级二次拷贝（copy + concatenate）与花式掩码切片
+        pin_data = None
+        a_data = None
+        nat_has_non_c = None
+        free_diag_buf = None
+        if stable_pattern:
+            pin_data = np.empty(nnz_pin + n_state, dtype=np.float64)
+            target_a_out = pin_data[:nnz_pin]
+        else:
+            a_data = np.empty(nnz_pin, dtype=np.float64)
+            target_a_out = a_data
+
+        if NATIVE_MASK_PIN_CSC_AND_FREE_DIAG is not None and IS_NATIVE_KERNELS_AVAILABLE():
+            if cm_arr_valid is not None:
+                free_diag_buf = np.empty(n_state, dtype=np.float64)
+            nat_has_non_c = NATIVE_MASK_PIN_CSC_AND_FREE_DIAG(
+                A_csc.indptr,
+                a_indices_p,
+                A_csc.data[:nnz_pin],
+                pin_mask,
+                target_a_out,
+                cm_arr_valid,
+                free_diag_buf,
+            )
+
+        if nat_has_non_c is not None:
+            if cm_arr_valid is not None and nat_has_non_c and free_diag_buf is not None:
+                free_pos = free_diag_buf[(~pin_mask) & (free_diag_buf > 0.0) & np.isfinite(free_diag_buf)]
+                if free_pos.size > 0:
+                    pin_entry = float(np.sqrt(np.median(free_pos)))
+                    if not np.isfinite(pin_entry) or pin_entry <= 0.0:
+                        pin_entry = 1.0
+        else:
+            a_data_tmp = A_csc.data[:nnz_pin].copy()
+            a_data_tmp[pin_mask[a_indices_p]] = 0.0
+            if stable_pattern:
+                pin_data[:nnz_pin] = a_data_tmp
+            else:
+                a_data = a_data_tmp
+            if cm_arr_valid is not None and a_data_tmp.size > 0:
+                a_indptr_key = (id(A_csc.indptr), A_csc.shape, nnz_pin)
                 col_ids = None
                 if solver_cache is not None and solver_cache.get("_col_ids_key") == a_indptr_key:
                     col_ids = solver_cache.get("_col_ids_arr")
                 if col_ids is None:
-                    col_ids = np.repeat(np.arange(int(A_csc.shape[1]), dtype=np.int32), np.diff(A_csc.indptr))
+                    col_ids = np.repeat(np.arange(n_a_cols, dtype=np.int32), np.diff(A_csc.indptr))
                     if solver_cache is not None:
                         solver_cache["_col_ids_key"] = a_indptr_key
                         solver_cache["_col_ids_arr"] = col_ids
-                non_c = ~cm_arr[col_ids]
+                non_c = ~cm_arr_valid[col_ids]
                 if bool(np.any(non_c)):
                     free_diag = np.bincount(
                         a_indices_p[non_c],
-                        weights=a_data[non_c] * a_data[non_c],
+                        weights=a_data_tmp[non_c] * a_data_tmp[non_c],
                         minlength=n_state,
                     )
                     free_pos = free_diag[(~pin_mask) & (free_diag > 0.0) & np.isfinite(free_diag)]
@@ -15559,15 +15735,17 @@ def solve_box_pinned_normal_equations(
                         pin_entry = float(np.sqrt(np.median(free_pos)))
                         if not np.isfinite(pin_entry) or pin_entry <= 0.0:
                             pin_entry = 1.0
+
         # 钉住增广块取全对角 diag(e)（钉住状态 e=pin_entry，其余为显式 0）：A_pin 稀疏拓扑与钉住集合无关，
         # 跨不同活跃集复用同一求解器、乘积项映射与 PARDISO 符号分析。A·A^T 超集模式本已含单位对角，
         # 非钉住对角仅追加 +0.0，正规方程数值与仅增广钉住列时逐位一致。
         # 小规模（n < 3000）沿用仅增广钉住列：避免显式零抬高 nnz/n 影响 CHOLMOD/PARDISO 后端选择阈值。
-        stable_pattern = n_state >= 3000
         if stable_pattern:
-            e_diag = np.zeros(n_state, dtype=np.float64)
-            e_diag[pinned_cols] = pin_entry
-            # 缓存预拼装的 A_pin CSC 结构（indices / indptr），避免每次钉住集微变重复执行 SP_HSTACK
+            # 直接在 pin_data 尾部写入对角块，零二次拼接拷贝
+            e_tail = pin_data[nnz_pin:]
+            e_tail.fill(0.0)
+            e_tail[pinned_cols] = pin_entry
+            # 缓存并冻结预拼装的 A_pin CSC 结构（只读 indices / indptr），打通下游 pin_solver.solve 的 O(1) 指针短路
             tpl_key = (id(A_csc.indptr), id(A_csc.indices), A_csc.shape, nnz_pin, n_state)
             tpl = solver_cache.get("_a_pin_tpl") if solver_cache is not None else None
             if tpl is not None and tpl[0] == tpl_key:
@@ -15576,19 +15754,40 @@ def solve_box_pinned_normal_equations(
                 pin_indices = np.concatenate((a_indices_p.astype(np.int32, copy=False), np.arange(n_state, dtype=np.int32)))
                 a_ip32 = A_csc.indptr.astype(np.int32, copy=False)
                 pin_indptr = np.concatenate((a_ip32, (nnz_pin + np.arange(1, n_state + 1, dtype=np.int32))))
-                pin_shape = (n_state, int(A_csc.shape[1]) + n_state)
+                pin_indices.flags.writeable = False
+                pin_indptr.flags.writeable = False
+                pin_shape = (n_state, n_a_cols + n_state)
                 if solver_cache is not None:
                     solver_cache["_a_pin_tpl"] = (tpl_key, pin_indices, pin_indptr, pin_shape)
-            pin_data = np.concatenate((a_data, e_diag))
-            A_pin = SP_CSC_MATRIX((pin_data, pin_indices, pin_indptr), shape=pin_shape, copy=False)
-            A_pin.has_sorted_indices = bool(getattr(A_csc, "has_sorted_indices", False))
-            A_pin.has_canonical_format = True
+            A_pin = build_canonical_csc_fast(
+                pin_data,
+                pin_indices,
+                pin_indptr,
+                pin_shape,
+                has_sorted_indices=bool(getattr(A_csc, "has_sorted_indices", False)),
+                has_canonical_format=True,
+            )
             e_cols_pin = n_state
         else:
+            A_zero = build_canonical_csc_fast(
+                a_data,
+                a_indices_p,
+                A_csc.indptr,
+                A_csc.shape,
+                has_sorted_indices=bool(getattr(A_csc, "has_sorted_indices", False)),
+                has_canonical_format=True,
+            )
             e_cols = np.arange(k + 1, dtype=np.int32)
             e_rows = pinned_cols.astype(np.int32, copy=False)
             e_data = np.full(k, pin_entry, dtype=np.float64)
-            E_pin = SP_CSC_MATRIX((e_data, e_rows, e_cols), shape=(n_state, k))
+            E_pin = build_canonical_csc_fast(
+                e_data,
+                e_rows,
+                e_cols,
+                (n_state, k),
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
             A_pin = SP_HSTACK([A_zero, E_pin], format="csc")
             e_cols_pin = int(E_pin.shape[1])
 
@@ -15635,13 +15834,28 @@ def solve_box_pinned_normal_equations(
         has_cholmod_pin = is_aat_normal_solver_available()
         eff_cm_pin = None
         if auto_scale and constraint_col_mask is not None:
-            cm_arr = np.asarray(constraint_col_mask, dtype=bool).ravel()
-            n_a_cols = int(A_csc.shape[1])
+            cm_raw = constraint_col_mask
+            if isinstance(cm_raw, np.ndarray) and cm_raw.dtype == np.bool_ and cm_raw.ndim == 1:
+                cm_arr = cm_raw
+            else:
+                cm_arr = np.asarray(cm_raw, dtype=bool).ravel()
             # stable_pattern=True 时 E_pin 为全对角 (n_state 列)，必须按 e_cols_pin 补零以严格匹配 A_pin 列数
-            if cm_arr.size == n_a_cols:
-                eff_cm_pin = np.concatenate((cm_arr, np.zeros(e_cols_pin, dtype=bool)))
-            elif cm_arr.size < n_a_cols:
-                eff_cm_pin = np.concatenate((cm_arr, np.zeros(n_a_cols - cm_arr.size + e_cols_pin, dtype=bool)))
+            if cm_arr.size <= n_a_cols:
+                cm_ro = not cm_arr.flags.writeable
+                cm_cache_entry = solver_cache.get("_eff_cm_pin_cache") if (solver_cache is not None and cm_ro) else None
+                if (
+                    cm_cache_entry is not None
+                    and cm_cache_entry[0] is cm_arr
+                    and cm_cache_entry[1] == n_a_cols
+                    and cm_cache_entry[2] == e_cols_pin
+                ):
+                    eff_cm_pin = cm_cache_entry[3]
+                else:
+                    pad_len = (n_a_cols - cm_arr.size) + e_cols_pin
+                    eff_cm_pin = np.concatenate((cm_arr, np.zeros(pad_len, dtype=bool)))
+                    eff_cm_pin.flags.writeable = False
+                    if solver_cache is not None and cm_ro:
+                        solver_cache["_eff_cm_pin_cache"] = (cm_arr, n_a_cols, e_cols_pin, eff_cm_pin)
         try:
             dx, _ = pin_solver.solve(
                 A_pin,

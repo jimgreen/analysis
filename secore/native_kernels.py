@@ -1241,3 +1241,133 @@ def scatter_chunk_to_csr_data_native(
     except Exception as exc:
         _record_native_fallback("scatter_chunk_to_csr_data", exc)
         return False
+
+
+def schweppe_gm_psi_native(
+    h_indptr: np.ndarray,
+    h_indices: np.ndarray,
+    h_data: np.ndarray,
+    w_lev: np.ndarray,
+    real_m: np.ndarray,
+    n_cols: int,
+    min_ext_gate: float,
+) -> Optional[np.ndarray]:
+    """调用两遍 C++17 零分配原生核计算 Schweppe-GM 预白化尺度 ``psi``，严格逐位等价于纯 NumPy 路径。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "schweppe_gm_psi", None)
+    if fn is None:
+        return None
+    try:
+        ip_c = (
+            h_indptr
+            if (isinstance(h_indptr, np.ndarray) and h_indptr.dtype in (np.int32, np.int64) and h_indptr.flags.c_contiguous and h_indptr.ndim == 1)
+            else _as_contig_int_index(h_indptr)
+        )
+        idx_c = (
+            h_indices
+            if (isinstance(h_indices, np.ndarray) and h_indices.dtype in (np.int32, np.int64) and h_indices.flags.c_contiguous and h_indices.ndim == 1)
+            else _as_contig_int_index(h_indices)
+        )
+        dat_c = (
+            h_data
+            if (isinstance(h_data, np.ndarray) and h_data.dtype == np.float64 and h_data.flags.c_contiguous and h_data.ndim == 1)
+            else np.ascontiguousarray(h_data, dtype=np.float64).ravel()
+        )
+        wl_c = (
+            w_lev
+            if (isinstance(w_lev, np.ndarray) and w_lev.dtype == np.float64 and w_lev.flags.c_contiguous and w_lev.ndim == 1)
+            else np.ascontiguousarray(w_lev, dtype=np.float64).ravel()
+        )
+        rm_c = (
+            real_m
+            if (isinstance(real_m, np.ndarray) and real_m.dtype == np.bool_ and real_m.flags.c_contiguous and real_m.ndim == 1)
+            else np.ascontiguousarray(real_m, dtype=np.bool_).ravel()
+        )
+        m = int(wl_c.size)
+        nnz_used = int(ip_c[-1]) if ip_c.size > 0 else 0
+        safe_rows_buf = np.empty(m, dtype=np.int64)
+        starts_buf = np.empty(m, dtype=np.int64)
+        vals_buf = np.empty(max(nnz_used, 1), dtype=np.float64)
+        n_safe_rows, n_safe_vals = fn(
+            ip_c,
+            idx_c,
+            dat_c,
+            wl_c,
+            rm_c,
+            safe_rows_buf,
+            starts_buf,
+            vals_buf,
+            int(n_cols),
+            float(min_ext_gate),
+        )
+        psi_out = np.ones(m, dtype=np.float64)
+        if n_safe_rows > 0 and n_safe_vals > 0:
+            s_rows = safe_rows_buf[:n_safe_rows]
+            row_sq_w = np.add.reduceat(vals_buf[:n_safe_vals], starts_buf[:n_safe_rows])
+            wl_s = wl_c[s_rows]
+            safe_rsw = np.where((wl_s > 0.0) & np.isfinite(row_sq_w), row_sq_w, 0.0)
+            h_tilde = np.clip(safe_rsw * wl_s, 0.0, 0.85)
+            h_tilde = np.where(np.isfinite(h_tilde), h_tilde, 0.0)
+            psi_out[s_rows] = np.sqrt(1.0 - h_tilde)
+        return psi_out
+    except Exception as exc:
+        _record_native_fallback("schweppe_gm_psi", exc)
+        return None
+
+
+def mask_pin_csc_and_free_diag_native(
+    a_indptr: np.ndarray,
+    a_indices: np.ndarray,
+    a_data: np.ndarray,
+    pin_mask: np.ndarray,
+    out_data: np.ndarray,
+    cm_mask: Optional[np.ndarray] = None,
+    free_diag: Optional[np.ndarray] = None,
+) -> Optional[bool]:
+    """调用单遍 C++17 核清零 CSC 钉住行并写出 ``out_data[:nnz]``，可选同步累加非约束自由列对角 ``free_diag``。
+
+    成功时返回 ``has_non_c``（布尔值）；不可用或出错时返回 ``None`` 回退纯 NumPy 路径。
+    """
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = getattr(_NATIVE_MOD, "mask_pin_csc_and_free_diag", None)
+    if fn is None:
+        return None
+    try:
+        if not _is_native_c_writable(out_data, np.float64):
+            return None
+        if free_diag is not None and not _is_native_c_writable(free_diag, np.float64):
+            return None
+        ip_c = (
+            a_indptr
+            if (isinstance(a_indptr, np.ndarray) and a_indptr.dtype in (np.int32, np.int64) and a_indptr.flags.c_contiguous and a_indptr.ndim == 1)
+            else _as_contig_int_index(a_indptr)
+        )
+        idx_c = (
+            a_indices
+            if (isinstance(a_indices, np.ndarray) and a_indices.dtype in (np.int32, np.int64) and a_indices.flags.c_contiguous and a_indices.ndim == 1)
+            else _as_contig_int_index(a_indices)
+        )
+        dat_c = (
+            a_data
+            if (isinstance(a_data, np.ndarray) and a_data.dtype == np.float64 and a_data.flags.c_contiguous and a_data.ndim == 1)
+            else np.ascontiguousarray(a_data, dtype=np.float64).ravel()
+        )
+        pm_c = (
+            pin_mask
+            if (isinstance(pin_mask, np.ndarray) and pin_mask.dtype == np.bool_ and pin_mask.flags.c_contiguous and pin_mask.ndim == 1)
+            else np.ascontiguousarray(pin_mask, dtype=np.bool_).ravel()
+        )
+        cm_c = None
+        if cm_mask is not None and free_diag is not None:
+            cm_c = (
+                cm_mask
+                if (isinstance(cm_mask, np.ndarray) and cm_mask.dtype == np.bool_ and cm_mask.flags.c_contiguous and cm_mask.ndim == 1)
+                else np.ascontiguousarray(cm_mask, dtype=np.bool_).ravel()
+            )
+        has_non_c = bool(fn(ip_c, idx_c, dat_c, pm_c, cm_c, out_data, free_diag if cm_c is not None else None))
+        return has_non_c
+    except Exception as exc:
+        _record_native_fallback("mask_pin_csc_and_free_diag", exc)
+        return None

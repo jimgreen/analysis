@@ -2407,10 +2407,14 @@ class MultiEnergyEstimatorMixin:
             "sorted": all_sorted,
             "canonical": all_canonical,
         }
-        mat = csr_matrix((out_data, indices, indptr), shape=(total_rows, int(total_cols)), copy=False)
-        mat.has_sorted_indices = all_sorted
-        mat.has_canonical_format = all_canonical
-        return mat
+        return build_canonical_csr_fast(
+            out_data,
+            indices,
+            indptr,
+            (total_rows, int(total_cols)),
+            has_sorted_indices=all_sorted,
+            has_canonical_format=all_canonical,
+        )
 
     def _build_multi_energy_superset_jacobian(self, x: np.ndarray) -> csr_matrix:
         """构造全正（+1.0）多能结构超集雅可比，覆盖电侧零导数结构位、混合列式流体动态恢复/对流换向及全部耦合行。"""
@@ -2886,15 +2890,85 @@ class MultiEnergyEstimatorMixin:
         n_coup_rows = int(self.multi_energy_measurement_count - added_row_offset)
         if n_coup_rows <= 0:
             return local_jacobian
-        coupling_jacobian = coo_matrix(
-            (
-                np.asarray(data, dtype=np.float64),
-                (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
-            ),
-            shape=(n_coup_rows, self.multi_energy_state_count),
-        ).tocsr()
-        if coupling_jacobian.nnz > 0 and np.any(coupling_jacobian.data == 0.0):
-            coupling_jacobian.eliminate_zeros()
+        c_rows_arr = np.asarray(rows, dtype=np.int32)
+        c_cols_arr = np.asarray(cols, dtype=np.int32)
+        c_data_arr = np.asarray(data, dtype=np.float64)
+        c_shape = (n_coup_rows, self.multi_energy_state_count)
+        n_c_ent = int(c_rows_arr.size)
+        coupling_jacobian = None
+        if n_c_ent == 0:
+            empty_ip = np.zeros(n_coup_rows + 1, dtype=np.int32)
+            empty_idx = np.empty(0, dtype=np.int32)
+            empty_dat = np.empty(0, dtype=np.float64)
+            coupling_jacobian = build_canonical_csr_fast(
+                empty_dat,
+                empty_idx,
+                empty_ip,
+                c_shape,
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
+        else:
+            cc = getattr(self, "_me_coupling_jac_csr_cache", None)
+            if (
+                cc is not None
+                and cc["shape"] == c_shape
+                and cc["n_ent"] == n_c_ent
+                and np.array_equal(c_rows_arr, cc["r_ref"])
+                and np.array_equal(c_cols_arr, cc["c_ref"])
+            ):
+                slot = cc.get("slot")
+                if slot is None:
+                    c_ip = cc["indptr"]
+                    c_idx = cc["indices"]
+                    c_nnz = int(c_idx.size)
+                    n_c64 = np.int64(self.multi_energy_state_count)
+                    pat_rows = np.repeat(np.arange(n_coup_rows, dtype=np.int64), np.diff(c_ip))
+                    pat_lin = pat_rows * n_c64 + c_idx.astype(np.int64, copy=False)
+                    lin = c_rows_arr.astype(np.int64, copy=False) * n_c64 + c_cols_arr.astype(np.int64, copy=False)
+                    slot = np.searchsorted(pat_lin, lin).astype(np.intp, copy=False)
+                    cc["slot"] = slot
+                    cc["nnz"] = c_nnz
+                    cc["has_dups"] = c_nnz < n_c_ent
+                c_nnz = cc["nnz"]
+                if cc["has_dups"]:
+                    c_csr_data = np.bincount(slot, weights=c_data_arr, minlength=c_nnz).astype(np.float64, copy=False)
+                else:
+                    c_csr_data = np.empty(c_nnz, dtype=np.float64)
+                    c_csr_data[slot] = c_data_arr
+                if c_nnz == 0 or not np.any(c_csr_data == 0.0):
+                    coupling_jacobian = build_canonical_csr_fast(
+                        c_csr_data,
+                        cc["indices"],
+                        cc["indptr"],
+                        c_shape,
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
+                    )
+            if coupling_jacobian is None:
+                coupling_jacobian = coo_matrix(
+                    (c_data_arr, (c_rows_arr, c_cols_arr)),
+                    shape=c_shape,
+                ).tocsr()
+                coupling_jacobian.sort_indices()
+                if coupling_jacobian.nnz > 0 and np.any(coupling_jacobian.data == 0.0):
+                    coupling_jacobian.eliminate_zeros()
+                else:
+                    c_ip_ro = coupling_jacobian.indptr.copy()
+                    c_idx_ro = coupling_jacobian.indices.copy()
+                    c_ip_ro.flags.writeable = False
+                    c_idx_ro.flags.writeable = False
+                    self._me_coupling_jac_csr_cache = {
+                        "shape": c_shape,
+                        "n_ent": n_c_ent,
+                        "r_ref": c_rows_arr.copy(),
+                        "c_ref": c_cols_arr.copy(),
+                        "indptr": c_ip_ro,
+                        "indices": c_idx_ro,
+                        "slot": None,
+                        "nnz": int(c_idx_ro.size),
+                        "has_dups": int(c_idx_ro.size) < n_c_ent,
+                    }
         n_l_rows = int(local_jacobian.shape[0])
         n_l_nnz = int(local_jacobian.nnz)
         n_c_nnz = int(coupling_jacobian.nnz)
@@ -2909,20 +2983,20 @@ class MultiEnergyEstimatorMixin:
         if n_c_nnz > 0:
             out_indices[n_l_nnz:] = coupling_jacobian.indices
             out_data[n_l_nnz:] = coupling_jacobian.data
-        out_jac = csr_matrix(
-            (out_data, out_indices, out_indptr),
-            shape=(n_l_rows + n_coup_rows, self.multi_energy_state_count),
-            copy=False,
+        return build_canonical_csr_fast(
+            out_data,
+            out_indices,
+            out_indptr,
+            (n_l_rows + n_coup_rows, self.multi_energy_state_count),
+            has_sorted_indices=bool(
+                getattr(local_jacobian, "has_sorted_indices", False)
+                and getattr(coupling_jacobian, "has_sorted_indices", False)
+            ),
+            has_canonical_format=bool(
+                getattr(local_jacobian, "has_canonical_format", False)
+                and getattr(coupling_jacobian, "has_canonical_format", False)
+            ),
         )
-        out_jac.has_sorted_indices = bool(
-            getattr(local_jacobian, "has_sorted_indices", False)
-            and getattr(coupling_jacobian, "has_sorted_indices", False)
-        )
-        out_jac.has_canonical_format = bool(
-            getattr(local_jacobian, "has_canonical_format", False)
-            and getattr(coupling_jacobian, "has_canonical_format", False)
-        )
-        return out_jac
 
     def _apply_multi_energy_state_bounds(
         self,
@@ -3794,18 +3868,28 @@ class MultiEnergyEstimatorMixin:
                 """
                 out_d = np.maximum(d_m_in, 1.0e-8 * diag_full_in)
                 fluid_pot_ref: Dict[str, Optional[float]] = {}
+                pot_slice_ref: Dict[Tuple[int, int], Optional[float]] = {}
                 for _fk_pr, _p0_pr, _p1_pr in me_fluid_pot_specs:
                     _dm_p = d_m_in[_p0_pr:_p1_pr]
                     _pos_p = _dm_p > 1.0e-6
-                    fluid_pot_ref[_fk_pr] = float(np.median(_dm_p[_pos_p])) if bool(np.any(_pos_p)) else None
+                    _med_pr = float(np.median(_dm_p[_pos_p])) if bool(np.any(_pos_p)) else None
+                    fluid_pot_ref[_fk_pr] = _med_pr
+                    pot_slice_ref[(_p0_pr, _p1_pr)] = _med_pr
                 for _sl_b, _fk_owner in me_damp_blocks:
                     _dm_s = d_m_in[_sl_b]
                     _dg_s = diag_full_in[_sl_b]
                     if _dm_s.size == 0:
                         continue
-                    _pos = _dm_s > 1.0e-6
-                    if bool(np.any(_pos)):
-                        _med_b = float(np.median(_dm_s[_pos]))
+                    _sl_key = (int(_sl_b.start), int(_sl_b.stop)) if isinstance(_sl_b, slice) and _sl_b.step is None else None
+                    if _sl_key is not None and _sl_key in pot_slice_ref:
+                        _med_cached = pot_slice_ref[_sl_key]
+                        _has_pos = _med_cached is not None
+                    else:
+                        _pos = _dm_s > 1.0e-6
+                        _has_pos = bool(np.any(_pos))
+                        _med_cached = float(np.median(_dm_s[_pos])) if _has_pos else None
+                    if _has_pos:
+                        _med_b = float(_med_cached)
                         # 尺度不变相对信息盲区判据：受硬等式强耦合（diag_full > 10·d_m）但仅具微弱交叉敏度
                         # （d_m < max(1e-6, 1e-3·d_med)）的伪满秩列统一施加受 diag_full 封顶的分块一致信赖域底线，
                         # 既绝不抬升无硬约束的弱伪量测列，又根除热/汽/水盲区管段阻尼塌缩诱发天文爆步

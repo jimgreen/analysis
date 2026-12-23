@@ -557,7 +557,11 @@ class FluidStateEstimator:
         else:
             new_guard = (~raw) & unclosed
             changed = bool(np.any(new_guard))
-        self._pipe_law_cliff_guard = new_guard if bool(np.any(new_guard)) else None
+        if bool(np.any(new_guard)):
+            new_guard.flags.writeable = False
+            self._pipe_law_cliff_guard = new_guard
+        else:
+            self._pipe_law_cliff_guard = None
         if changed:
             self._invalidate_phys_eval_cache()
         return changed
@@ -591,7 +595,9 @@ class FluidStateEstimator:
         new_mask = (raw & (~guard)) if (guard is not None and int(guard.size) == int(raw.size)) else raw
         ref_mask = prev if (prev is not None and int(prev.size) == int(new_mask.size)) else raw_before_freeze
         changed = not bool(np.array_equal(ref_mask, new_mask))
-        self._frozen_restore_mask = new_mask.copy()
+        frozen_copy = new_mask.copy()
+        frozen_copy.flags.writeable = False
+        self._frozen_restore_mask = frozen_copy
         self._invalidate_phys_eval_cache()
         return changed
 
@@ -657,7 +663,9 @@ class FluidStateEstimator:
         net = self.network
         n_pf = int(net.passive_edge_pos.size)
         if n_pf == 0:
-            self._pipe_law_scale = np.empty(0, dtype=np.float64)
+            empty_sc = np.empty(0, dtype=np.float64)
+            empty_sc.flags.writeable = False
+            self._pipe_law_scale = empty_sc
             return
         pi_base, q_s = self._pipe_law_parameters()
         floor = float(self.PIPE_LAW_POTENTIAL_FLOOR_REL) * pi_base
@@ -671,7 +679,9 @@ class FluidStateEstimator:
                 c = np.maximum(np.asarray(net.edge_conductance[e], dtype=np.float64), 1e-12)
                 d_ref = np.minimum(d_ref, np.abs(q * np.sqrt(q * q + q_s * q_s)) / (c * c))  # 取较小者：任一侧被粗差掰大都不会放松本构
         sigma = float(self.PIPE_LAW_CONDUCTANCE_REL_UNC) * d_ref + floor
-        self._pipe_law_scale = 1.0 / (sigma * np.sqrt(float(self.PIPE_LAW_WEIGHT)))
+        sc_new = 1.0 / (sigma * np.sqrt(float(self.PIPE_LAW_WEIGHT)))
+        sc_new.flags.writeable = False
+        self._pipe_law_scale = sc_new
 
     def _pipe_law_scale_for(self, pidx: np.ndarray) -> np.ndarray:
         """取逐支路本构行缩放（未刷新时按不确定度下限）。"""
@@ -1124,8 +1134,12 @@ class FluidStateEstimator:
             rows_reg = np.asarray([p[0] for p in pairs_r], dtype=np.int64)
             pos_reg = np.asarray([p[1] for p in pairs_r], dtype=np.int64)
         if rows_pipe.size == 0 and rows_reg.size == 0:
-            plan["law_rows"] = np.empty(0, dtype=np.int32)
-            plan["law_pidx"] = np.empty(0, dtype=np.int64)
+            empty_lr = np.empty(0, dtype=np.int32)
+            empty_lp = np.empty(0, dtype=np.int64)
+            empty_lr.flags.writeable = False
+            empty_lp.flags.writeable = False
+            plan["law_rows"] = empty_lr
+            plan["law_pidx"] = empty_lp
             plan["reg_law_rows"] = np.empty(0, dtype=np.int32)
             plan["reg_law_i"] = np.empty(0, dtype=np.int32)
             plan["reg_law_j"] = np.empty(0, dtype=np.int32)
@@ -1145,8 +1159,12 @@ class FluidStateEstimator:
         pidx = np.full(rows_pipe.size, -1, dtype=np.int64)
         pidx[valid_p] = lookup[pos_pipe[valid_p]]
         keep = pidx >= 0
-        plan["law_rows"] = rows_pipe[keep].astype(np.int32)
-        plan["law_pidx"] = pidx[keep]
+        law_rows_arr = rows_pipe[keep].astype(np.int32)
+        law_pidx_arr = np.ascontiguousarray(pidx[keep], dtype=np.int64)
+        law_rows_arr.flags.writeable = False
+        law_pidx_arr.flags.writeable = False
+        plan["law_rows"] = law_rows_arr
+        plan["law_pidx"] = law_pidx_arr
         reg_rows_parts = []
         reg_pos_parts = []
         if rows_reg.size > 0:
@@ -2452,8 +2470,18 @@ class FluidStateEstimator:
             return x
         _pi_base, q_s = self._pipe_law_parameters()
         xr = x.copy()
-        c = np.maximum(np.asarray(net.edge_conductance[pe], dtype=np.float64), 1e-12)
-        u = (c * c) * (xr[net.edge_i[pe]] - xr[net.edge_j[pe]])
+        # 复用预缓存的连续拓扑与电导平方数组，免每步 3 次花式索引与 c*c 重算（100% 逐位一致）
+        cache_key = id(pe)
+        rcache = getattr(self, "_retract_pipe_cache", None)
+        if rcache is None or rcache[0] != cache_key:
+            ei_r = np.ascontiguousarray(net.edge_i[pe], dtype=np.int64)
+            ej_r = np.ascontiguousarray(net.edge_j[pe], dtype=np.int64)
+            c_r = np.maximum(np.asarray(net.edge_conductance[pe], dtype=np.float64), 1e-12)
+            c2_r = np.ascontiguousarray(c_r * c_r, dtype=np.float64)
+            rcache = (cache_key, ei_r, ej_r, c2_r)
+            self._retract_pipe_cache = rcache
+        _, ei_r, ej_r, c2_r = rcache
+        u = c2_r * (xr[ei_r] - xr[ej_r])
         qs2 = float(q_s) * float(q_s)
         q_sq = (2.0 * u * u) / np.maximum(qs2 + np.hypot(qs2, 2.0 * u), 1.0e-300)
         q_mag = np.sqrt(np.maximum(0.0, q_sq))
@@ -2691,12 +2719,77 @@ class FluidStateEstimator:
             row_parts.append(regulated.astype(np.int32, copy=False))
             col_parts.append(self.regulated_state_by_edge[regulated].astype(np.int32, copy=False))
             data_parts.append(np.ones(regulated.size, dtype=np.float64))
+        n_edges = len(net.edges)
+        shape_fd = (n_edges, self.state_count)
         if not row_parts:
-            return csr_matrix((len(net.edges), self.state_count), dtype=np.float64)
-        return coo_matrix(
-            (np.concatenate(data_parts), (np.concatenate(row_parts), np.concatenate(col_parts))),
-            shape=(len(net.edges), self.state_count),
-        ).tocsr()
+            empty_ip = np.zeros(n_edges + 1, dtype=np.int32)
+            empty_idx = np.empty(0, dtype=np.int32)
+            empty_dat = np.empty(0, dtype=np.float64)
+            empty_ip.flags.writeable = False
+            empty_idx.flags.writeable = False
+            return build_canonical_csr_fast(
+                empty_dat,
+                empty_idx,
+                empty_ip,
+                shape_fd,
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
+        r_all = row_parts[0] if len(row_parts) == 1 else np.concatenate(row_parts)
+        c_all = col_parts[0] if len(col_parts) == 1 else np.concatenate(col_parts)
+        d_all = data_parts[0] if len(data_parts) == 1 else np.concatenate(data_parts)
+        n_ent = int(r_all.size)
+        fd_cache = getattr(self, "_flow_deriv_csr_cache", None)
+        if (
+            fd_cache is not None
+            and fd_cache["shape"] == shape_fd
+            and fd_cache["n_ent"] == n_ent
+            and np.array_equal(r_all, fd_cache["r_ref"])
+            and np.array_equal(c_all, fd_cache["c_ref"])
+        ):
+            slot = fd_cache.get("slot")
+            if slot is None:
+                indptr = fd_cache["indptr"]
+                indices = fd_cache["indices"]
+                nnz = int(indices.size)
+                n_c64 = np.int64(self.state_count)
+                pat_rows = np.repeat(np.arange(n_edges, dtype=np.int64), np.diff(indptr))
+                pat_lin = pat_rows * n_c64 + indices.astype(np.int64, copy=False)
+                lin = r_all.astype(np.int64, copy=False) * n_c64 + c_all.astype(np.int64, copy=False)
+                slot = np.searchsorted(pat_lin, lin).astype(np.intp, copy=False)
+                fd_cache["slot"] = slot
+                fd_cache["nnz"] = nnz
+                fd_cache["has_dups"] = nnz < n_ent
+            nnz = fd_cache["nnz"]
+            if fd_cache["has_dups"]:
+                csr_data = np.bincount(slot, weights=d_all, minlength=nnz).astype(np.float64, copy=False)
+            else:
+                csr_data = np.empty(nnz, dtype=np.float64)
+                csr_data[slot] = d_all
+            return build_canonical_csr_fast(
+                csr_data,
+                fd_cache["indices"],
+                fd_cache["indptr"],
+                shape_fd,
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
+        mat = coo_matrix((d_all, (r_all, c_all)), shape=shape_fd, dtype=np.float64).tocsr()
+        mat.sort_indices()
+        mat.indptr.setflags(write=False)
+        mat.indices.setflags(write=False)
+        self._flow_deriv_csr_cache = {
+            "shape": shape_fd,
+            "n_ent": n_ent,
+            "r_ref": r_all.copy(),
+            "c_ref": c_all.copy(),
+            "indptr": mat.indptr,
+            "indices": mat.indices,
+            "slot": None,
+            "nnz": int(mat.nnz),
+            "has_dups": int(mat.nnz) < n_ent,
+        }
+        return mat
 
     def _non_group_pressure_source_nodes(self):
         net = self.network
@@ -3010,9 +3103,33 @@ class FluidStateEstimator:
             entry = {
                 "meta": meta_key,
                 "x": x_arr.copy(),
-                "frozen_mask": None if frozen_mask is None else np.asarray(frozen_mask, dtype=bool).copy(),
-                "cliff_guard": None if cliff_guard is None else np.asarray(cliff_guard, dtype=bool).copy(),
-                "pipe_scale": None if pipe_scale is None else np.asarray(pipe_scale, dtype=np.float64).copy(),
+                "frozen_mask": (
+                    None
+                    if frozen_mask is None
+                    else (
+                        frozen_mask
+                        if (isinstance(frozen_mask, np.ndarray) and not frozen_mask.flags.writeable)
+                        else np.asarray(frozen_mask, dtype=bool).copy()
+                    )
+                ),
+                "cliff_guard": (
+                    None
+                    if cliff_guard is None
+                    else (
+                        cliff_guard
+                        if (isinstance(cliff_guard, np.ndarray) and not cliff_guard.flags.writeable)
+                        else np.asarray(cliff_guard, dtype=bool).copy()
+                    )
+                ),
+                "pipe_scale": (
+                    None
+                    if pipe_scale is None
+                    else (
+                        pipe_scale
+                        if (isinstance(pipe_scale, np.ndarray) and not pipe_scale.flags.writeable)
+                        else np.asarray(pipe_scale, dtype=np.float64).copy()
+                    )
+                ),
                 "potential": pot,
                 "flow": flw,
                 "has_deriv": need_d,
@@ -5073,13 +5190,37 @@ class FluidStateEstimator:
         2) 当相邻迭代稀疏模式连续稳定一致时，基于既有 CSR (indptr, indices) 建一次槽位映射并切入 O(nnz) 原地 data 刷写。
         """
         if not row_parts:
-            return csr_matrix((n_rows, n_cols), dtype=np.float64)
+            empty_ip = np.zeros(n_rows + 1, dtype=np.int32)
+            empty_idx = np.empty(0, dtype=np.int32)
+            empty_dat = np.empty(0, dtype=np.float64)
+            empty_ip.flags.writeable = False
+            empty_idx.flags.writeable = False
+            return build_canonical_csr_fast(
+                empty_dat,
+                empty_idx,
+                empty_ip,
+                (n_rows, n_cols),
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
         r_all = row_parts[0] if len(row_parts) == 1 else np.concatenate(row_parts)
         c_all = col_parts[0] if len(col_parts) == 1 else np.concatenate(col_parts)
         d_all = data_parts[0] if len(data_parts) == 1 else np.concatenate(data_parts)
         n_ent = int(r_all.size)
         if n_ent == 0:
-            return csr_matrix((n_rows, n_cols), dtype=np.float64)
+            empty_ip = np.zeros(n_rows + 1, dtype=np.int32)
+            empty_idx = np.empty(0, dtype=np.int32)
+            empty_dat = np.empty(0, dtype=np.float64)
+            empty_ip.flags.writeable = False
+            empty_idx.flags.writeable = False
+            return build_canonical_csr_fast(
+                empty_dat,
+                empty_idx,
+                empty_ip,
+                (n_rows, n_cols),
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
         caches = getattr(self, "_fluid_jac_csr_caches", None)
         if caches is None:
             caches = {}
