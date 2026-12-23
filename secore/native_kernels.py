@@ -22,6 +22,10 @@ _NATIVE_MOD = None
 _NATIVE_READY = False
 _NATIVE_INIT_DONE = False
 _NATIVE_INIT_LOCK = threading.Lock()
+_FN_BOUND_MOD = None
+_FN_SCATTER_CHUNK = None
+_FN_COMPLEX_VOLTAGE = None
+_FN_UPPER_CSR_TO_SYM_CSC_MAP = None
 _NATIVE_STATS_LOCK = threading.Lock()
 _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
@@ -107,12 +111,18 @@ def check_native_source_match(native_mod, expected: Optional[str] = None) -> Tup
 
 def _init_native_module() -> bool:
     global _NATIVE_MOD, _NATIVE_READY, _NATIVE_INIT_DONE
+    global _FN_BOUND_MOD, _FN_SCATTER_CHUNK, _FN_COMPLEX_VOLTAGE, _FN_UPPER_CSR_TO_SYM_CSC_MAP
     if _NATIVE_INIT_DONE:
         return _NATIVE_READY
     with _NATIVE_INIT_LOCK:
         if _NATIVE_INIT_DONE:
             return _NATIVE_READY
         try:
+            # 在首次加载静态链接 GNU libgomp 的原生扩展前设置被动等待策略，
+            # 避免 libgomp 默认 300000 轮忙等自旋与 Intel MKL libiomp5md 抢核造成数十倍抖动。
+            os.environ.setdefault("GOMP_SPINCOUNT", "0")
+            os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
             from scipy.linalg import cython_blas as cb
             from scipy.linalg import cython_lapack as cl
 
@@ -123,6 +133,10 @@ def _init_native_module() -> bool:
                 # 过期二进制：拒绝启用并记录原因，自动回退纯 Python 实现（保证与源码数值一致）
                 _NATIVE_MOD = None
                 _NATIVE_READY = False
+                _FN_BOUND_MOD = None
+                _FN_SCATTER_CHUNK = None
+                _FN_COMPLEX_VOLTAGE = None
+                _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
                 _NATIVE_STALE_REASON[0] = src_reason
                 _record_native_fallback("_init_native_module", src_reason)
                 return False
@@ -135,12 +149,24 @@ def _init_native_module() -> bool:
             if ok:
                 _NATIVE_MOD = native_mod
                 _NATIVE_READY = True
+                _FN_BOUND_MOD = native_mod
+                _FN_SCATTER_CHUNK = getattr(native_mod, "scatter_chunk_to_csr_data", None)
+                _FN_COMPLEX_VOLTAGE = getattr(native_mod, "complex_voltage", None)
+                _FN_UPPER_CSR_TO_SYM_CSC_MAP = getattr(native_mod, "upper_csr_to_sym_csc_map", None)
             else:
                 _NATIVE_MOD = None
                 _NATIVE_READY = False
+                _FN_BOUND_MOD = None
+                _FN_SCATTER_CHUNK = None
+                _FN_COMPLEX_VOLTAGE = None
+                _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
         except Exception as exc:
             _NATIVE_MOD = None
             _NATIVE_READY = False
+            _FN_BOUND_MOD = None
+            _FN_SCATTER_CHUNK = None
+            _FN_COMPLEX_VOLTAGE = None
+            _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
             _record_native_fallback("_init_native_module", exc)
         finally:
             _NATIVE_INIT_DONE = True
@@ -371,12 +397,20 @@ def complex_voltage_native(theta: np.ndarray, voltage: np.ndarray) -> Optional[n
     """调用 OpenMP 并行原生核计算复电压 ``voltage * exp(1j * theta)``。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "complex_voltage", None)
+    fn = _FN_COMPLEX_VOLTAGE if (_NATIVE_MOD is _FN_BOUND_MOD) else getattr(_NATIVE_MOD, "complex_voltage", None)
     if fn is None:
         return None
     try:
-        th = np.ascontiguousarray(theta, dtype=np.float64)
-        v = np.ascontiguousarray(voltage, dtype=np.float64)
+        th = (
+            theta
+            if (isinstance(theta, np.ndarray) and theta.dtype == np.float64 and theta.flags.c_contiguous and theta.ndim == 1)
+            else np.ascontiguousarray(theta, dtype=np.float64)
+        )
+        v = (
+            voltage
+            if (isinstance(voltage, np.ndarray) and voltage.dtype == np.float64 and voltage.flags.c_contiguous and voltage.ndim == 1)
+            else np.ascontiguousarray(voltage, dtype=np.float64)
+        )
         out = np.empty(th.shape[0], dtype=np.complex128)
         if fn(th, v, out):
             return out
@@ -1195,6 +1229,13 @@ def weighted_residual_topk_native(
         return None
 
 
+def get_native_scatter_chunk_fn():
+    """在原生核启用时直接返回预绑定的 ``scatter_chunk_to_csr_data`` C 函数指针，供热循环零包装直调。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    return _FN_SCATTER_CHUNK if (_NATIVE_MOD is _FN_BOUND_MOD) else getattr(_NATIVE_MOD, "scatter_chunk_to_csr_data", None)
+
+
 def scatter_chunk_to_csr_data_native(
     target: np.ndarray,
     values: np.ndarray,
@@ -1206,7 +1247,7 @@ def scatter_chunk_to_csr_data_native(
     """调用 C++17 单遍核将雅可比块直接散射写入/累加到 CSR 数值缓冲，彻底替代 ``np.add.at``。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return False
-    fn = getattr(_NATIVE_MOD, "scatter_chunk_to_csr_data", None)
+    fn = _FN_SCATTER_CHUNK if (_NATIVE_MOD is _FN_BOUND_MOD) else getattr(_NATIVE_MOD, "scatter_chunk_to_csr_data", None)
     if fn is None:
         return False
     try:
@@ -1672,4 +1713,58 @@ def pack_fixed_width_cols_to_csc_native(
         return data[:nnz], indices[:nnz], indptr
     except Exception as exc:
         _record_native_fallback("pack_fixed_width_cols_to_csc", exc)
+        return None
+
+
+def upper_csr_to_sym_csc_map_native(
+    n: int,
+    ia: np.ndarray,
+    ja: np.ndarray,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """调用无 GIL C++17 两遍核构建上三角 CSR 到规范对称 CSC 的固定索引映射 ``(sym_indptr, sym_indices, sym_src_pos)``。
+
+    映射结果每列行号天然严格升序且无重复；后续仅需 ``a[sym_src_pos]`` 即可 0-ULP 零转置还原对称 CSC。
+    """
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = (
+        _FN_UPPER_CSR_TO_SYM_CSC_MAP
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "upper_csr_to_sym_csc_map", None)
+    )
+    if fn is None:
+        return None
+    try:
+        n_int = int(n)
+        if n_int < 0:
+            return None
+        ia_c = (
+            ia
+            if (isinstance(ia, np.ndarray) and ia.dtype in (np.int32, np.int64) and ia.flags.c_contiguous and ia.ndim == 1)
+            else _as_contig_int_index(ia)
+        )
+        ja_c = (
+            ja
+            if (isinstance(ja, np.ndarray) and ja.dtype in (np.int32, np.int64) and ja.flags.c_contiguous and ja.ndim == 1)
+            else _as_contig_int_index(ja)
+        )
+        if ia_c.size < n_int + 1:
+            return None
+        upper_nnz = int(ia_c[n_int])
+        if upper_nnz < 0 or upper_nnz > int(ja_c.size) or upper_nnz * 2 > 2147483647:
+            return None
+        max_sym_nnz = upper_nnz * 2
+        sym_indptr = np.empty(n_int + 1, dtype=np.int32)
+        sym_indices = np.empty(max_sym_nnz, dtype=np.int32)
+        sym_src_pos = np.empty(max_sym_nnz, dtype=np.int64)
+        total_nnz = int(fn(n_int, ia_c, ja_c, sym_indptr, sym_indices, sym_src_pos))
+        if total_nnz < 0:
+            return None
+        return (
+            sym_indptr,
+            np.ascontiguousarray(sym_indices[:total_nnz]),
+            np.ascontiguousarray(sym_src_pos[:total_nnz]),
+        )
+    except Exception as exc:
+        _record_native_fallback("upper_csr_to_sym_csc_map", exc)
         return None

@@ -81,6 +81,7 @@ try:
     from .native_kernels import (
         aat_diag_and_non_constraint_diag_native as NATIVE_AAT_DIAG_PAIR,
         bfs_active_alm_subspace_native as NATIVE_BFS_ACTIVE_ALM_SUBSPACE,
+        get_native_scatter_chunk_fn as NATIVE_GET_SCATTER_CHUNK_FN,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
         mask_pin_csc_and_free_diag_native as NATIVE_MASK_PIN_CSC_AND_FREE_DIAG,
@@ -96,6 +97,7 @@ try:
 except Exception:
     NATIVE_AAT_DIAG_PAIR = None
     NATIVE_BFS_ACTIVE_ALM_SUBSPACE = None
+    NATIVE_GET_SCATTER_CHUNK_FN = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_MASK_PIN_CSC_AND_FREE_DIAG = None
@@ -910,6 +912,7 @@ class SparseJacobianBuilder:
     # R101: 不可变默认类属性（替代高频 getattr(self, ...) 反射开销，兼容 __new__ 半初始化实例）
     _cached_pattern_shape = None
     _last_direct_claim_cursors = None
+    _data_only_c_scatter_fn = None
 
     def __init__(self, shape: Tuple[int, int]):
         self.shape = tuple(int(item) for item in shape)
@@ -1096,6 +1099,7 @@ class SparseJacobianBuilder:
         self._data_only_direct_active = bool(self._data_only_refresh_active and first_chunk_starts_after_scalars)
         self._data_only_direct_initialized = False
         self._data_only_target_buf = None
+        self._data_only_c_scatter_fn = None
 
     def _initialize_data_only_direct_buffer(self) -> Optional[np.ndarray]:
         if not self._data_only_direct_active:
@@ -1116,6 +1120,18 @@ class SparseJacobianBuilder:
                     values[duplicate_dest_slots] = 0.0
             self._data_only_direct_initialized = True
         self._data_only_target_buf = values
+        self._data_only_c_scatter_fn = (
+            NATIVE_GET_SCATTER_CHUNK_FN()
+            if (
+                NATIVE_GET_SCATTER_CHUNK_FN is not None
+                and values.dtype == np.float64
+                and values.dtype.isnative
+                and values.flags.c_contiguous
+                and values.flags.writeable
+                and values.ndim == 1
+            )
+            else None
+        )
         return values
 
     def _append_data_only_chunk(self, values: np.ndarray) -> bool:
@@ -1144,6 +1160,13 @@ class SparseJacobianBuilder:
                 if d_slice is not None:
                     target[d_slice[0] : d_slice[1]] = values
                 else:
+                    c_fn = self._data_only_c_scatter_fn
+                    val_fast = (
+                        c_fn is not None
+                        and values.dtype == np.float64
+                        and values.flags.c_contiguous
+                        and values.ndim == 1
+                    )
                     direct_slots_all = self._cached_direct_chunk_slots
                     direct_slots = (
                         direct_slots_all[cur]
@@ -1151,7 +1174,13 @@ class SparseJacobianBuilder:
                         else None
                     )
                     if direct_slots is not None:
-                        if not (
+                        did_scatter = False
+                        if val_fast and direct_slots.flags.c_contiguous:
+                            try:
+                                did_scatter = bool(c_fn(target, values, None, direct_slots, None, None))
+                            except Exception:
+                                did_scatter = False
+                        if not did_scatter and not (
                             NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
                             and IS_NATIVE_KERNELS_AVAILABLE()
                             and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(target, values, None, direct_slots, None, None)
@@ -1168,16 +1197,26 @@ class SparseJacobianBuilder:
                             unique_pos, unique_slots, duplicate_pos, duplicate_slots = chunk_plan
                             u_ok = unique_pos.size > 0
                             d_ok = duplicate_pos.size > 0
-                            if not (
+                            up_arg = unique_pos if u_ok else None
+                            us_arg = unique_slots if u_ok else None
+                            dp_arg = duplicate_pos if d_ok else None
+                            ds_arg = duplicate_slots if d_ok else None
+                            did_scatter = False
+                            if val_fast:
+                                try:
+                                    did_scatter = bool(c_fn(target, values, up_arg, us_arg, dp_arg, ds_arg))
+                                except Exception:
+                                    did_scatter = False
+                            if not did_scatter and not (
                                 NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None
                                 and IS_NATIVE_KERNELS_AVAILABLE()
                                 and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
                                     target,
                                     values,
-                                    unique_pos if u_ok else None,
-                                    unique_slots if u_ok else None,
-                                    duplicate_pos if d_ok else None,
-                                    duplicate_slots if d_ok else None,
+                                    up_arg,
+                                    us_arg,
+                                    dp_arg,
+                                    ds_arg,
                                 )
                             ):
                                 if u_ok:
@@ -1437,6 +1476,20 @@ class SparseJacobianBuilder:
             ):
                 np.add.at(values, sc_slots, scalar_values)
         use_nat_scatter = NATIVE_SCATTER_CHUNK_TO_CSR_DATA is not None and IS_NATIVE_KERNELS_AVAILABLE()
+        c_scatter_fn = (
+            NATIVE_GET_SCATTER_CHUNK_FN()
+            if (
+                use_nat_scatter
+                and NATIVE_GET_SCATTER_CHUNK_FN is not None
+                and isinstance(values, np.ndarray)
+                and values.dtype == np.float64
+                and values.dtype.isnative
+                and values.flags.c_contiguous
+                and values.flags.writeable
+                and values.ndim == 1
+            )
+            else None
+        )
         if chunk_slot_plans is not None and len(chunk_slot_plans) == len(self._data_chunks):
             direct_chunk_slots = self._cached_direct_chunk_slots
             if direct_chunk_slots is not None and len(direct_chunk_slots) == len(self._data_chunks):
@@ -1447,15 +1500,44 @@ class SparseJacobianBuilder:
                 ):
                     if direct_slots is not None:
                         if direct_slots.size:
+                            if (
+                                c_scatter_fn is not None
+                                and isinstance(chunk, np.ndarray)
+                                and chunk.dtype == np.float64
+                                and chunk.flags.c_contiguous
+                                and chunk.ndim == 1
+                                and direct_slots.flags.c_contiguous
+                            ):
+                                try:
+                                    if c_scatter_fn(values, chunk, None, direct_slots, None, None):
+                                        continue
+                                except Exception:
+                                    pass
                             values[direct_slots] = chunk
                         continue
+                    up_arg = unique_pos if unique_pos.size else None
+                    us_arg = unique_slots if unique_pos.size else None
+                    dp_arg = duplicate_pos if duplicate_pos.size else None
+                    ds_arg = duplicate_slots if duplicate_pos.size else None
+                    if (
+                        c_scatter_fn is not None
+                        and isinstance(chunk, np.ndarray)
+                        and chunk.dtype == np.float64
+                        and chunk.flags.c_contiguous
+                        and chunk.ndim == 1
+                    ):
+                        try:
+                            if c_scatter_fn(values, chunk, up_arg, us_arg, dp_arg, ds_arg):
+                                continue
+                        except Exception:
+                            pass
                     if use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
                         values,
                         chunk,
-                        unique_pos if unique_pos.size else None,
-                        unique_slots if unique_pos.size else None,
-                        duplicate_pos if duplicate_pos.size else None,
-                        duplicate_slots if duplicate_pos.size else None,
+                        up_arg,
+                        us_arg,
+                        dp_arg,
+                        ds_arg,
                     ):
                         continue
                     if unique_pos.size:
@@ -1467,13 +1549,29 @@ class SparseJacobianBuilder:
                 self._data_chunks,
                 chunk_slot_plans,
             ):
+                up_arg = unique_pos if unique_pos.size else None
+                us_arg = unique_slots if unique_pos.size else None
+                dp_arg = duplicate_pos if duplicate_pos.size else None
+                ds_arg = duplicate_slots if duplicate_pos.size else None
+                if (
+                    c_scatter_fn is not None
+                    and isinstance(chunk, np.ndarray)
+                    and chunk.dtype == np.float64
+                    and chunk.flags.c_contiguous
+                    and chunk.ndim == 1
+                ):
+                    try:
+                        if c_scatter_fn(values, chunk, up_arg, us_arg, dp_arg, ds_arg):
+                            continue
+                    except Exception:
+                        pass
                 if use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(
                     values,
                     chunk,
-                    unique_pos if unique_pos.size else None,
-                    unique_slots if unique_pos.size else None,
-                    duplicate_pos if duplicate_pos.size else None,
-                    duplicate_slots if duplicate_pos.size else None,
+                    up_arg,
+                    us_arg,
+                    dp_arg,
+                    ds_arg,
                 ):
                     continue
                 if unique_pos.size:
@@ -1485,6 +1583,19 @@ class SparseJacobianBuilder:
             if start == end:
                 continue
             ch_slots = self._cached_slot_positions[start:end]
+            if (
+                c_scatter_fn is not None
+                and isinstance(chunk, np.ndarray)
+                and chunk.dtype == np.float64
+                and chunk.flags.c_contiguous
+                and chunk.ndim == 1
+                and ch_slots.flags.c_contiguous
+            ):
+                try:
+                    if c_scatter_fn(values, chunk, None, None, None, ch_slots):
+                        continue
+                except Exception:
+                    pass
             if not (use_nat_scatter and NATIVE_SCATTER_CHUNK_TO_CSR_DATA(values, chunk, None, None, None, ch_slots)):
                 np.add.at(values, ch_slots, chunk)
 
@@ -17332,8 +17443,14 @@ def run_equilibrated_alm_manifold_projection(
     # 同一次投影内各求解路径上次采纳的阻尼档位（相邻外迭代最终档位高度一致，免除逐档重复数值分解）
     beta_ladder_memory: Dict[str, int] = {}
 
-    def _solve_pu_linear(H_pu_csc: SP_CSC_MATRIX, res_shifted: np.ndarray, pinned_mask: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
-        """在有效支撑子空间与 Jacobi 列对角均衡空间求解椭球信赖域受控牛顿步。"""
+    def _solve_pu_linear(
+        H_pu_csr: SP_CSR_MATRIX,
+        res_shifted: np.ndarray,
+        pinned_mask: Optional[np.ndarray] = None,
+        *,
+        csc_cache: Optional[List[Optional[SP_CSC_MATRIX]]] = None,
+    ) -> Optional[np.ndarray]:
+        """在有效支撑子空间与 Jacobi 列对角均衡空间求解椭球信赖域受控牛顿步（CSR 零转置直通）。"""
         nonlocal _alm_a_ver
         eff_pin = orthogonal_inactive_mask.copy() if orthogonal_inactive_mask is not None else None
         if pinned_mask is not None and np.any(pinned_mask):
@@ -17346,6 +17463,12 @@ def run_equilibrated_alm_manifold_projection(
             if sub_aat_solver is not None and n_pin_c * 5 >= n_state and (n_state - n_pin_c) >= 64:
                 free_cols = np.flatnonzero(~eff_pin)
                 n_free = int(free_cols.size)
+                if csc_cache is not None and csc_cache[0] is not None:
+                    H_pu_csc = csc_cache[0]
+                else:
+                    H_pu_csc = H_pu_csr.tocsc()
+                    if csc_cache is not None:
+                        csc_cache[0] = H_pu_csc
                 H_sub = H_pu_csc[:, free_cols].tocsc()
                 safe_res_sub = np.where(w_alm > 0.0, res_shifted, 0.0)
                 H_sub_sw = _row_weighted_sparse_matrix(H_sub, sqrt_w_alm)
@@ -17381,11 +17504,13 @@ def run_equilibrated_alm_manifold_projection(
                     zc_s = np.flatnonzero(z_sub)
                     if zc_s.size > 0:
                         kz_s = int(zc_s.size)
-                        Ez_s = SP_CSC_MATRIX(
-                            (np.ones(kz_s, dtype=np.float64), zc_s.astype(np.int32), np.arange(kz_s + 1, dtype=np.int32)),
-                            shape=(n_free, kz_s),
+                        Ez_s = build_canonical_csc_fast(
+                            np.ones(kz_s, dtype=np.float64),
+                            zc_s.astype(np.int32),
+                            np.arange(kz_s + 1, dtype=np.int32),
+                            (n_free, kz_s),
                         )
-                        A_s_csc = SP_HSTACK([A_s_csc, Ez_s], format="csc")
+                        A_s_csc = fast_csc_hstack_pair(A_s_csc, Ez_s)
                     _alm_a_ver = _next_aat_assembly_version()
                     try:
                         A_s_csc._aat_assembly_version = _alm_a_ver
@@ -17428,22 +17553,36 @@ def run_equilibrated_alm_manifold_projection(
                     out_full = np.zeros(n_state, dtype=np.float64)
                     out_full[free_cols] = du_s_fin
                     return out_full
-        H_work = H_pu_csc
+        H_work = H_pu_csr
         pin_cols = None
         if eff_pin is not None and np.any(eff_pin):
             pin_cols = np.flatnonzero(eff_pin)
             if pin_cols.size >= n_state:
                 return None
-            H_work = H_pu_csc.copy()
-            for c_p in pin_cols.tolist():
-                H_work.data[H_work.indptr[c_p] : H_work.indptr[c_p + 1]] = 0.0
+            if H_pu_csr.nnz > 0:
+                H_work = build_canonical_csr_fast(
+                    np.where(eff_pin[H_pu_csr.indices], 0.0, H_pu_csr.data),
+                    H_pu_csr.indices,
+                    H_pu_csr.indptr,
+                    H_pu_csr.shape,
+                    has_sorted_indices=bool(getattr(H_pu_csr, "has_sorted_indices", True)),
+                    has_canonical_format=bool(getattr(H_pu_csr, "has_canonical_format", True)),
+                )
         safe_res_alm = np.where(w_alm > 0.0, res_shifted, 0.0)
         H_work_sw = _row_weighted_sparse_matrix(H_work, sqrt_w_alm)
         rhs_pu = np.asarray(H_work_sw.T @ (sqrt_w_alm * safe_res_alm), dtype=np.float64).ravel()
         if pin_cols is not None:
             rhs_pu[pin_cols] = 0.0
 
-        diag_pu = sparse_col_sq_sum(H_work, w_alm)
+        if csc_cache is not None and csc_cache[0] is not None:
+            H_pu_csc_for_diag = csc_cache[0]
+        else:
+            H_pu_csc_for_diag = H_pu_csr.tocsc()
+            if csc_cache is not None:
+                csc_cache[0] = H_pu_csc_for_diag
+        diag_pu = sparse_col_sq_sum(H_pu_csc_for_diag, w_alm)
+        if pin_cols is not None:
+            diag_pu[pin_cols] = 0.0
         diag_floor = 1.0e-12
         if eq_direct_col_mask is not None and np.any(eq_direct_col_mask):
             eq_d_vals = diag_pu[eq_direct_col_mask & (diag_pu > 1.0e-12)]
@@ -17483,24 +17622,35 @@ def run_equilibrated_alm_manifold_projection(
             return raw_du * scale_tr
 
         if aat_solver is not None:
-            A_csr = H_work.T.tocsr(copy=True)
-            if A_csr.nnz > 0:
-                row_lens = np.diff(A_csr.indptr)
-                _r_ids_a = np.repeat(np.arange(n_state, dtype=np.intp), row_lens)
-                _sw_a = sqrt_w_alm[A_csr.indices]
+            # 零转置恒等式：规范 CSR (n_meas, n_state) 的转置天然为规范 CSC (n_state, n_meas)，
+            # 直接在 H_work.data 上按完全相同的 IEEE-754 乘法顺序施加权重与列均衡，彻底省去两次全网转置
+            if H_work.nnz > 0:
+                _sw_a = np.repeat(sqrt_w_alm, np.diff(H_work.indptr))
+                _c_ids_a = H_work.indices
                 # 先清零冻结非有限列与零权行底层数据，防止 Inf/NaN * 0.0 = NaN 击穿 aat_solver
-                A_csr.data = np.where(zero_col[_r_ids_a] | (_sw_a <= 0.0), 0.0, A_csr.data)
-                A_csr.data *= _sw_a
-                A_csr.data *= col_scale[_r_ids_a]
-            A_csc = A_csr.tocsc()
+                a_data = np.where(zero_col[_c_ids_a] | (_sw_a <= 0.0), 0.0, H_work.data)
+                a_data *= _sw_a
+                a_data *= col_scale[_c_ids_a]
+            else:
+                a_data = np.empty(0, dtype=np.float64)
+            A_csc = build_canonical_csc_fast(
+                a_data,
+                H_work.indices,
+                H_work.indptr,
+                (n_state, n_meas),
+                has_sorted_indices=bool(getattr(H_work, "has_sorted_indices", True)),
+                has_canonical_format=bool(getattr(H_work, "has_canonical_format", True)),
+            )
             z_cols = np.flatnonzero(zero_col)
             if z_cols.size > 0:
                 k_z = int(z_cols.size)
-                E_z = SP_CSC_MATRIX(
-                    (np.ones(k_z, dtype=np.float64), z_cols.astype(np.int32), np.arange(k_z + 1, dtype=np.int32)),
-                    shape=(n_state, k_z),
+                E_z = build_canonical_csc_fast(
+                    np.ones(k_z, dtype=np.float64),
+                    z_cols.astype(np.int32),
+                    np.arange(k_z + 1, dtype=np.int32),
+                    (n_state, k_z),
                 )
-                A_csc = SP_HSTACK([A_csc, E_z], format="csc")
+                A_csc = fast_csc_hstack_pair(A_csc, E_z)
             _alm_a_ver = _next_aat_assembly_version()
             try:
                 A_csc._aat_assembly_version = _alm_a_ver
@@ -17533,9 +17683,14 @@ def run_equilibrated_alm_manifold_projection(
         z_cols = np.flatnonzero(zero_col)
         H_work_ne = H_work
         if z_cols.size > 0 and H_work_ne.nnz > 0:
-            H_work_ne = H_work.copy()
-            for c_z in z_cols.tolist():
-                H_work_ne.data[H_work_ne.indptr[c_z] : H_work_ne.indptr[c_z + 1]] = 0.0
+            H_work_ne = build_canonical_csr_fast(
+                np.where(zero_col[H_work_ne.indices], 0.0, H_work_ne.data),
+                H_work_ne.indices,
+                H_work_ne.indptr,
+                H_work_ne.shape,
+                has_sorted_indices=bool(getattr(H_work_ne, "has_sorted_indices", True)),
+                has_canonical_format=bool(getattr(H_work_ne, "has_canonical_format", True)),
+            )
         D_col = SP_CSC_MATRIX((col_scale, (np.arange(n_state), np.arange(n_state))), shape=(n_state, n_state))
         H_jac = H_work_ne @ D_col
         G_jac, _ = build_normal_equations(H_jac, res_shifted, w_alm)
@@ -17621,6 +17776,7 @@ def run_equilibrated_alm_manifold_projection(
         prev_outer_res_eq = res_cur[eq_idx].copy()
         last_outer_tr_clipped = False
         prev_alm_pat_sig = None
+        prev_alm_full_nz_refs = None
         for outer_k in range(eff_max_outer):
             cur_eq_err = float(np.max(np.abs(res_cur[eq_idx]) / s_eq))
             if not np.isfinite(cur_eq_err) or cur_eq_err <= float(tol_eq):
@@ -17631,16 +17787,39 @@ def run_equilibrated_alm_manifold_projection(
             # 同时签名总非零数、有效列索引及每行有效非零计数，杜绝跨行非零迁移撞键致正交冻结子空间陈旧
             if hasattr(H_outer, "data") and hasattr(H_outer, "indices") and hasattr(H_outer, "indptr"):
                 nz_pos_m = H_outer.data != 0.0
-                row_nz_u32 = np.diff(
-                    np.concatenate(([0], np.cumsum(nz_pos_m, dtype=np.int64)))[H_outer.indptr]
-                ).astype(np.int32, copy=False)
-                cur_alm_pat_sig = (
-                    int(np.count_nonzero(nz_pos_m)),
-                    int(zlib.crc32(H_outer.indices[nz_pos_m].view(np.uint8))),
-                    int(zlib.crc32(row_nz_u32.view(np.uint8))),
-                )
+                n_nz_cur = int(np.count_nonzero(nz_pos_m))
+                all_nz = n_nz_cur == int(H_outer.data.size)
+                if (
+                    all_nz
+                    and prev_alm_full_nz_refs is not None
+                    and prev_alm_pat_sig is not None
+                    and H_outer.indptr is prev_alm_full_nz_refs[0]
+                    and H_outer.indices is prev_alm_full_nz_refs[1]
+                    and not H_outer.indptr.flags.writeable
+                    and not H_outer.indices.flags.writeable
+                ):
+                    cur_alm_pat_sig = prev_alm_pat_sig
+                elif all_nz:
+                    row_nz_u32 = np.diff(H_outer.indptr).astype(np.int32, copy=False)
+                    cur_alm_pat_sig = (
+                        n_nz_cur,
+                        int(zlib.crc32(H_outer.indices.view(np.uint8))),
+                        int(zlib.crc32(row_nz_u32.view(np.uint8))),
+                    )
+                    prev_alm_full_nz_refs = (H_outer.indptr, H_outer.indices)
+                else:
+                    row_nz_u32 = np.diff(
+                        np.concatenate(([0], np.cumsum(nz_pos_m, dtype=np.int64)))[H_outer.indptr]
+                    ).astype(np.int32, copy=False)
+                    cur_alm_pat_sig = (
+                        n_nz_cur,
+                        int(zlib.crc32(H_outer.indices[nz_pos_m].view(np.uint8))),
+                        int(zlib.crc32(row_nz_u32.view(np.uint8))),
+                    )
+                    prev_alm_full_nz_refs = None
             else:
                 cur_alm_pat_sig = None
+                prev_alm_full_nz_refs = None
             if outer_k == 0 or (cur_alm_pat_sig is not None and cur_alm_pat_sig != prev_alm_pat_sig):
                 _build_active_alm_subspace(H_outer)
                 prev_alm_pat_sig = cur_alm_pat_sig
@@ -17693,20 +17872,31 @@ def run_equilibrated_alm_manifold_projection(
                 H_cur = H_outer if _inner_k == 0 else jacobian_fn(x_cur)
                 if H_cur is None:
                     break
-                H_csc = (
-                    (H_cur if getattr(H_cur, "format", None) == "csc" else H_cur.tocsc())
+                H_csr = (
+                    (H_cur if getattr(H_cur, "format", None) == "csr" else H_cur.tocsr())
                     if is_sparse_matrix(H_cur)
-                    else SP_CSC_MATRIX(np.asarray(H_cur, dtype=np.float64))
+                    else SP_CSR_MATRIX(np.asarray(H_cur, dtype=np.float64))
                 )
-                if use_state_scale:
-                    H_pu_csc = H_csc.copy()
-                    if H_pu_csc.nnz > 0:
-                        col_idx_csc = np.repeat(np.arange(n_state, dtype=np.intp), np.diff(H_pu_csc.indptr))
-                        H_pu_csc.data = H_csc.data * s_x[col_idx_csc]
+                if not getattr(H_csr, "has_canonical_format", True):
+                    H_csr = H_csr.copy()
+                    H_csr.sum_duplicates()
+                if not getattr(H_csr, "has_sorted_indices", True):
+                    H_csr = H_csr.copy()
+                    H_csr.sort_indices()
+                if use_state_scale and H_csr.nnz > 0:
+                    H_pu_csr = build_canonical_csr_fast(
+                        H_csr.data * s_x[H_csr.indices],
+                        H_csr.indices,
+                        H_csr.indptr,
+                        H_csr.shape,
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
+                    )
                 else:
-                    H_pu_csc = H_csc
+                    H_pu_csr = H_csr
+                H_pu_csc_box: List[Optional[SP_CSC_MATRIX]] = [None]
 
-                du = _solve_pu_linear(H_pu_csc, res_s, None)
+                du = _solve_pu_linear(H_pu_csr, res_s, None, csc_cache=H_pu_csc_box)
                 if du is None:
                     break
                 dx = du * s_x if use_state_scale else du
@@ -17733,7 +17923,7 @@ def run_equilibrated_alm_manifold_projection(
                         pinned_mask |= new_hits
                         if int(np.count_nonzero(pinned_mask)) >= n_state:
                             break
-                        du_pin = _solve_pu_linear(H_pu_csc, res_s, pinned_mask)
+                        du_pin = _solve_pu_linear(H_pu_csr, res_s, pinned_mask, csc_cache=H_pu_csc_box)
                         if du_pin is None:
                             break
                         dx = du_pin * s_x if use_state_scale else du_pin

@@ -49,6 +49,7 @@ try:
         build_csc_transpose_map_native as NATIVE_BUILD_CSC_TRANSPOSE_MAP,
         check_finite_and_extract_diag_native as NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
+        upper_csr_to_sym_csc_map_native as NATIVE_UPPER_CSR_TO_SYM_CSC_MAP,
     )
 except Exception:
     NATIVE_ADD_CSC_VVT_TO_UPPER_CSR = None
@@ -56,6 +57,25 @@ except Exception:
     NATIVE_BUILD_CSC_TRANSPOSE_MAP = None
     NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
+    NATIVE_UPPER_CSR_TO_SYM_CSC_MAP = None
+
+
+def _build_canonical_csc_local(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    n: int,
+) -> SP_CSC_MATRIX:
+    """已知 (data, indices, indptr) 为规范有序对称 CSC 时零校验快速构造 csc_matrix。"""
+    mat = SP_CSC_MATRIX.__new__(SP_CSC_MATRIX)
+    mat._shape = (int(n), int(n))
+    mat.maxprint = 50
+    mat.data = data
+    mat.indices = indices
+    mat.indptr = indptr
+    mat._has_sorted_indices = True
+    mat._has_canonical_format = True
+    return mat
 
 
 _C_INT32_P = ctypes.POINTER(ctypes.c_int32)
@@ -78,8 +98,12 @@ class _MKLVersion(ctypes.Structure):
 _MKL_PROBE_DONE = False
 _MKL_PROBE_PREF: Optional[str] = None
 _MKL_PROBE_LOCK = threading.RLock()
+_MKL_TLS = threading.local()
 _MKL_LIB = None
 _MKL_PARDISO_FN = None
+_MKL_SET_THREADS_LOCAL_FN = None
+_MKL_BASE_THREADS = 1
+_MKL_CLASSIC_THREADS = 1
 _MKL_INFO: dict = {
     "available": False,
     "reason": "unprobed",
@@ -424,6 +448,30 @@ def _resolve_mkl_num_threads() -> int:
     return _sanitize_mkl_threads(max(2, min(12, logical // 2)))
 
 
+def _resolve_mkl_classic_threads(base_threads: int) -> int:
+    """解析传统模式（iparm[23]=0）PARDISO 的线程数：未显式指定 MKL 线程时收敛至 4 个高频 P-core。"""
+    for env_key in ("SE_MKL_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+        raw = os.environ.get(env_key)
+        if raw is not None and str(raw).strip():
+            return _sanitize_mkl_threads(base_threads)
+    return _sanitize_mkl_threads(min(4, max(1, int(base_threads))))
+
+
+def _ensure_mkl_local_threads(n_threads: int) -> None:
+    """按当前线程缓存的局部 MKL 线程数按需切换，仅在模式变更时调用一次 C API（热路径零开销）。"""
+    fn = _MKL_SET_THREADS_LOCAL_FN
+    if fn is None:
+        return
+    target = int(n_threads)
+    if getattr(_MKL_TLS, "last_threads", None) == target:
+        return
+    try:
+        fn(target)
+        _MKL_TLS.last_threads = target
+    except Exception:
+        pass
+
+
 def _configure_mkl_threads(lib: ctypes.CDLL, n_threads: int) -> None:
     """设置 MKL 线程数（仅调用 C ABI 值传递接口，避免误按值传递调用 Fortran 指针接口）。"""
     safe_threads = _sanitize_mkl_threads(n_threads)
@@ -561,6 +609,7 @@ _MKL_CNR_CONFIGURED = False
 def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
     """探测并初始化 MKL PARDISO 后端（进程级缓存，线程安全回退，兼容动态偏好切换）。"""
     global _MKL_PROBE_DONE, _MKL_PROBE_PREF, _MKL_LIB, _MKL_PARDISO_FN, _MKL_INFO, _MKL_CNR_CONFIGURED
+    global _MKL_SET_THREADS_LOCAL_FN, _MKL_BASE_THREADS, _MKL_CLASSIC_THREADS
     pref = get_linear_solver_preference()
     if pref in ("cholmod", "scipy"):
         with _MKL_PROBE_LOCK:
@@ -598,6 +647,9 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
             _MKL_PROBE_DONE = True
             return dict(info)
 
+        # 在首次加载 Intel MKL 动态库前设置被动等待策略，消除 libiomp5md 默认 200ms 忙等自旋与 GNU libgomp 互抢
+        os.environ.setdefault("KMP_BLOCKTIME", "0")
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         lib = _MKL_LIB
         lib_path = _MKL_INFO.get("library_path") if lib is not None else None
         is_first_load = lib is None
@@ -638,6 +690,19 @@ def probe_mkl_pardiso(*, force_reprobe: bool = False) -> dict:
 
         n_threads = _resolve_mkl_num_threads()
         _configure_mkl_threads(lib, n_threads)
+        _MKL_BASE_THREADS = int(n_threads)
+        _MKL_CLASSIC_THREADS = _resolve_mkl_classic_threads(n_threads)
+        fn_local = getattr(lib, "MKL_Set_Num_Threads_Local", None)
+        if fn_local is not None:
+            try:
+                fn_local.argtypes = [ctypes.c_int]
+                fn_local.restype = ctypes.c_int
+                _MKL_SET_THREADS_LOCAL_FN = fn_local
+                _MKL_TLS.last_threads = _MKL_BASE_THREADS
+            except Exception:
+                _MKL_SET_THREADS_LOCAL_FN = None
+        else:
+            _MKL_SET_THREADS_LOCAL_FN = None
         pardiso_fn = lib.pardiso
         pardiso_fn.argtypes = [
             _C_VOID_P,
@@ -1294,6 +1359,7 @@ class MKLPardisoFactor:
         self._cholmod_materialized = None
         self._cholmod_symbolic_factor = None
         self._cholmod_symbolic_ordering: Optional[str] = None
+        self._cholmod_sym_csc_map = None
         self._diag_idx: Optional[np.ndarray] = None
         self._refresh_diag_index()
         self._closed = False
@@ -1445,6 +1511,9 @@ class MKLPardisoFactor:
         with self._get_lock():
             if self._closed:
                 raise RuntimeError("MKLPardisoFactor has already been closed")
+            # 传统模式（iparm[23]=0，覆盖流体/多能/中小电网）收敛至 4 个高频 P-core 避免 E-core 拖尾；
+            # 两级模式（iparm[23]=10，覆盖电侧大网）维持基准线程数确保 0-ULP 严格可复现
+            _ensure_mkl_local_threads(_MKL_BASE_THREADS if self._two_level_active else _MKL_CLASSIC_THREADS)
             a_use = self._a if a_arr is None else a_arr
             if a_use is None:
                 a_use = self._dummy
@@ -1853,23 +1922,55 @@ class MKLPardisoFactor:
             try:
                 # 优先直接利用缓存的上三角 CSR 还原对称 CSC 矩阵（包含均匀与非均匀对角阻尼）
                 if self._a is not None:
-                    ja_idx = self._ja.astype(np.intp, copy=False)
-                    ia_idx = self._ia.astype(np.intp, copy=False)
-                    Gu = SP_CSR_MATRIX(
-                        (self._a, ja_idx, ia_idx),
-                        shape=(self._n, self._n),
-                    )
-                    # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
-                    G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
+                    sym_map = self._cholmod_sym_csc_map
+                    if (
+                        sym_map is None
+                        and NATIVE_UPPER_CSR_TO_SYM_CSC_MAP is not None
+                        and IS_NATIVE_KERNELS_AVAILABLE()
+                    ):
+                        sym_map = NATIVE_UPPER_CSR_TO_SYM_CSC_MAP(self._n, self._ia, self._ja)
+                        if sym_map is not None:
+                            self._cholmod_sym_csc_map = sym_map
+                    if sym_map is not None:
+                        sym_ip, sym_idx, sym_src = sym_map
+                        G_full = _build_canonical_csc_local(
+                            np.ascontiguousarray(self._a[sym_src], dtype=np.float64),
+                            sym_idx,
+                            sym_ip,
+                            self._n,
+                        )
+                    else:
+                        ja_idx = self._ja.astype(np.intp, copy=False)
+                        ia_idx = self._ia.astype(np.intp, copy=False)
+                        Gu = SP_CSR_MATRIX(
+                            (self._a, ja_idx, ia_idx),
+                            shape=(self._n, self._n),
+                        )
+                        # 对称化：G = Gu + strict_upper(Gu).T，避免 setdiag 改写稀疏非零结构
+                        G_full = (Gu + SP_TRIU(Gu, k=1).T).tocsc()
+
+                    def _build_sym_pattern_csc():
+                        if sym_map is not None:
+                            s_ip, s_idx, _ = sym_map
+                            return _build_canonical_csc_local(
+                                np.ones(s_idx.size, dtype=np.float64),
+                                s_idx,
+                                s_ip,
+                                self._n,
+                            )
+                        ja_p = self._ja.astype(np.intp, copy=False)
+                        ia_p = self._ia.astype(np.intp, copy=False)
+                        Gu_pat = SP_CSR_MATRIX(
+                            (np.ones(self._a.size, dtype=np.float64), ja_p, ia_p),
+                            shape=(self._n, self._n),
+                        )
+                        return (Gu_pat + SP_TRIU(Gu_pat, k=1).T).tocsc()
+
                     if CHOLMOD_ANALYZE is not None:
                         sym_fac = self._cholmod_symbolic_factor
                         if sym_fac is None or self._cholmod_symbolic_ordering != ordering_method:
                             # 基于全一超集结构矩阵做符号分析，防止首轮显式零被 Gu+Gu.T 消零导致后续原零位变非零时 cholesky_inplace 失配
-                            Gu_pat = SP_CSR_MATRIX(
-                                (np.ones(self._a.size, dtype=np.float64), ja_idx, ia_idx),
-                                shape=(self._n, self._n),
-                            )
-                            G_pat = (Gu_pat + SP_TRIU(Gu_pat, k=1).T).tocsc()
+                            G_pat = _build_sym_pattern_csc()
                             try:
                                 sym_fac = CHOLMOD_ANALYZE(G_pat, ordering_method=ordering_method)
                             except Exception:
@@ -1885,11 +1986,7 @@ class MKLPardisoFactor:
                             if "positive definite" in str(exc).lower() or type(exc).__name__ == "CholmodNotPositiveDefiniteError":
                                 return None
                             # 仅在外部结构不兼容时基于全一超集 G_pat 重建符号因子并重试一次
-                            Gu_pat = SP_CSR_MATRIX(
-                                (np.ones(self._a.size, dtype=np.float64), ja_idx, ia_idx),
-                                shape=(self._n, self._n),
-                            )
-                            G_pat = (Gu_pat + SP_TRIU(Gu_pat, k=1).T).tocsc()
+                            G_pat = _build_sym_pattern_csc()
                             try:
                                 sym_fac = CHOLMOD_ANALYZE(G_pat, ordering_method=ordering_method)
                             except Exception:
@@ -1939,6 +2036,7 @@ class MKLPardisoFactor:
                 self._cholmod_materialized = None
                 self._cholmod_symbolic_factor = None
                 self._cholmod_symbolic_ordering = None
+                self._cholmod_sym_csc_map = None
                 self._upper_pattern = None
                 self._last_aat_operand = None
 

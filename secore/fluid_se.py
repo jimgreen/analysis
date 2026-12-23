@@ -4521,7 +4521,14 @@ class FluidStateEstimator:
             phys_ev = self._get_cached_phys_state(x, need_derivative=False, need_source=need_src_ev)
         potential = phys_ev["potential"]
         flow = phys_ev["flow"]
-        pressure = np.maximum(potential, 1e-12) ** (1.0 / self.network.potential_power)
+        pot_pos = np.maximum(potential, 1e-12)
+        p_pow = self.network.potential_power
+        if p_pow == 1 or p_pow == 1.0:
+            pressure = pot_pos
+        elif p_pow == 2 or p_pow == 2.0:
+            pressure = np.sqrt(pot_pos)
+        else:
+            pressure = pot_pos ** (1.0 / p_pow)
         values = np.zeros(len(active), dtype=np.float64)
 
         p_rows = plan["p_rows"]
@@ -6669,7 +6676,7 @@ class FluidStateEstimator:
                     # 蒸汽流量 t/h、比焓 kJ/kg、热功率 kW：h_sup = h_cond + 3.6 * Q / m_dot
                     h_v_p.append(hc_s + 3.6 * val_a[m_lq][valid_lf] / lf_s[valid_lf])
             if h_n_p:
-                lo_b, hi_b = self.state_bounds()
+                lo_b, hi_b = self.state_bounds(readonly=True)
                 h_lo = float(lo_b[self.base_enthalpy]) if self.state_count > self.base_enthalpy else 100.0
                 h_hi = float(hi_b[self.base_enthalpy]) if self.state_count > self.base_enthalpy else 1.0e4
                 orig_h_pr = self._orig_node_enthalpy
@@ -8380,8 +8387,11 @@ class FluidStateEstimator:
         out_s[self.base_passive_flow : self.base_supply_temperature] = np.maximum(fp_base, q_char)
         return out_s
 
-    def state_bounds(self) -> Tuple[np.ndarray, np.ndarray]:
-        """构造流体状态向量的物理合理防发散上下界 (lo, hi)，同步供单能域与多能联合求解器复用。"""
+    def state_bounds(self, *, readonly: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+        """构造流体状态向量的物理合理防发散上下界 (lo, hi)，同步供单能域与多能联合求解器复用。
+
+        当 ``readonly=True`` 时直接返回只读缓存视图以消除高频迭代裁剪中的重复拷贝。
+        """
         cached = self._cached_state_bounds
         net = self.network
         cpl_t_u_raw = self._coupling_temperature_upper
@@ -8418,6 +8428,8 @@ class FluidStateEstimator:
             has_cpl_inj,
         )
         if cached is not None and cached[0] == cache_key:
+            if readonly:
+                return cached[1][0], cached[1][1]
             return cached[1][0].copy(), cached[1][1].copy()
 
         lo = np.full(_n_st_sb, -np.inf, dtype=np.float64)
@@ -8426,7 +8438,7 @@ class FluidStateEstimator:
             lo.flags.writeable = False
             hi.flags.writeable = False
             self._cached_state_bounds = (cache_key, (lo, hi))
-            return lo.copy(), hi.copy()
+            return (lo, hi) if readonly else (lo.copy(), hi.copy())
 
         scales = self.state_base_scales()
         # 1. 节点压力势能防发散上下界（采用 IQR 鲁棒分位数抑制单点粗差将全网压力顶升数十倍）
@@ -8622,6 +8634,11 @@ class FluidStateEstimator:
         if np.any(bad_iv):
             hi[bad_iv] = np.maximum(hi[bad_iv], lo[bad_iv] + 1.0e-9)
 
+        if readonly:
+            lo.flags.writeable = False
+            hi.flags.writeable = False
+            self._cached_state_bounds = (cache_key, (lo, hi))
+            return lo, hi
         lo_c = lo.copy()
         hi_c = hi.copy()
         lo_c.flags.writeable = False
@@ -9121,7 +9138,7 @@ class FluidStateEstimator:
                     q_slice = x_harm[self.base_passive_flow : self.base_supply_temperature]
                     q_slice[touch_v] = q_cl_h[touch_v]
 
-        lo_b, hi_b = self.state_bounds()
+        lo_b, hi_b = self.state_bounds(readonly=True)
         x_harm = np.clip(x_harm, lo_b, hi_b)
         return x_harm, void_nodes_mask, float(max_p_shift)
 
@@ -9260,7 +9277,7 @@ class FluidStateEstimator:
                 adj[u_e].append(v_e)
                 adj[v_e].append(u_e)
 
-        lo_b, hi_b = self.state_bounds()
+        lo_b, hi_b = self.state_bounds(readonly=True)
         out_cands: List[Tuple[int, float, float, int, int, bool]] = []
         for nd_i in inv_nodes.tolist():
             ts_i = float(ts_all[nd_i])
@@ -9561,7 +9578,7 @@ class FluidStateEstimator:
             u_new = np.asarray(_spsolve_th(G_th, rhs_th), dtype=np.float64)
             if u_new.size != n_th or not np.all(np.isfinite(u_new)):
                 return None
-            state_lo, state_hi = self.state_bounds()
+            state_lo, state_hi = self.state_bounds(readonly=True)
             x_cand = x_arr.copy()
             # 仅裁剪热力切片边界，严禁对水力切片调用 restore_pipe_law 覆盖 ALM 刚刚闭合的无源管流量状态
             x_cand[base_th:] = np.clip(u_new, state_lo[base_th:], state_hi[base_th:])
@@ -9712,7 +9729,7 @@ class FluidStateEstimator:
         sig_min = 10.0 if is_steam else 0.5
         abs_bad_gate = 80.0 if is_steam else 4.0
         abs_quiet_gate = 15.0 if is_steam else 0.8
-        state_lo, state_hi = self.state_bounds()
+        state_lo, state_hi = self.state_bounds(readonly=True)
         th_lo = state_lo[base_th:]
         th_hi = state_hi[base_th:]
         # 节点线性实测的状态物理值（先消除明显超物理界限的 10x/归零粗差对第 0 步初值的拉扯）
@@ -9915,7 +9932,7 @@ class FluidStateEstimator:
             self._last_factor_snapshot = None
             target_weight = weight.copy()
             state_scales = self.state_base_scales()
-            state_lo, state_hi = self.state_bounds()
+            state_lo, state_hi = self.state_bounds(readonly=True)
             # 双边积极集判定容差：与各状态物理基准同阶的相对容差（避免浮点边界抖动反复进出积极集）
             box_tol_lo = 1.0e-9 + 1.0e-7 * np.maximum(np.abs(state_lo), np.maximum(state_scales, 1.0))
             box_tol_hi = 1.0e-9 + 1.0e-7 * np.maximum(np.abs(state_hi), np.maximum(state_scales, 1.0))
@@ -12570,7 +12587,7 @@ class FluidStateEstimator:
             state_scales = getattr(res, "_state_base_scales", None)
             if state_scales is None or np.asarray(state_scales).size != self.state_count:
                 state_scales = self.state_base_scales()
-            state_lo, state_hi = self.state_bounds()
+            state_lo, state_hi = self.state_bounds(readonly=True)
             minimum = 1.0e-12
             # 冻结混合列式恢复掩码后按当前冻结模型重算基线 ze0，确保与 ALM 评估函数严格自洽
             ze0 = (
@@ -13255,7 +13272,7 @@ class FluidStateEstimator:
                 de_edges |= ~np.asarray(edge_act, dtype=bool)[pe]
             if np.any(de_edges):
                 cleaned[self.base_passive_flow : self.base_supply_temperature][de_edges] = 0.0
-        sb_lo, sb_hi = self.state_bounds()
+        sb_lo, sb_hi = self.state_bounds(readonly=True)
         if sb_lo.size == cleaned.size and sb_hi.size == cleaned.size:
             cleaned = np.clip(cleaned, sb_lo, sb_hi)
             if self.n_potential > 0:
@@ -13564,7 +13581,7 @@ class FluidStateEstimator:
             init_was_capped = bool(getattr(res, "_iter_capped", False))
             need_basin_check = (not res.converged) and (not init_was_capped)
             if (not need_basin_check) and (not self.params.flat_start) and self.n_potential > 0 and np.all(np.isfinite(res.x)):
-                state_lo_init, state_hi_init = self.state_bounds()
+                state_lo_init, state_hi_init = self.state_bounds(readonly=True)
                 pot_init = res.x[: self.n_potential]
                 hi_pot_init = state_hi_init[: self.n_potential]
                 finite_hi_m = np.isfinite(hi_pot_init) & (hi_pot_init > 0.0)
@@ -13638,7 +13655,7 @@ class FluidStateEstimator:
                         return 10**9
                     cnt_v = 0
                     if self.n_potential > 0:
-                        lo_h, hi_h = self.state_bounds()
+                        lo_h, hi_h = self.state_bounds(readonly=True)
                         pot_v = xv[: self.n_potential]
                         cnt_v += int(np.count_nonzero(pot_v <= np.maximum(lo_h[: self.n_potential], 0.0) + 1.0e-10))
                         fin_hi = np.isfinite(hi_h[: self.n_potential])
@@ -14079,7 +14096,7 @@ class FluidStateEstimator:
                     return False
                 cm_pair = self._last_fluid_critical_mask
                 crit_c = cm_pair[1] if (isinstance(cm_pair, tuple) and len(cm_pair) == 2 and cm_pair[0] == id(res)) else None
-                lo_c, hi_c = self.state_bounds()
+                lo_c, hi_c = self.state_bounds(readonly=True)
                 lo_eff = np.asarray(lo_c, dtype=np.float64).copy()
                 if self.n_potential > 0:
                     # 物理塌陷判据：势能低于其物理基准的 CERT_COLLAPSE_RATIO 倍（绝对压力趋零）即视为贴住正性硬边界
@@ -15012,7 +15029,7 @@ class FluidStateEstimator:
                             wb_sc_f = getattr(res, "_state_base_scales", None)
                             if wb_sc_f is None or np.asarray(wb_sc_f).size != self.state_count:
                                 wb_sc_f = self.state_base_scales()
-                            lo_wb_f, hi_wb_f = self.state_bounds()
+                            lo_wb_f, hi_wb_f = self.state_bounds(readonly=True)
                             z_meas_wb = (
                                 np.asarray(table.value, dtype=np.float64)
                                 if (table is not None and int(table.value.size) == n_meas)

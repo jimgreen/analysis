@@ -6198,6 +6198,166 @@ static PyObject* py_pack_fixed_width_cols_to_csc(PyObject*, PyObject* args) {
     return PyLong_FromLongLong(static_cast<long long>(nnz_out));
 }
 
+// ============================================================================
+// 35. 上三角 CSR 到规范对称 CSC 的两遍无排序索引映射核（0-ULP 逐位等价于 Gu + triu(Gu, 1).T）
+// ============================================================================
+static PyObject* py_upper_csr_to_sym_csc_map(PyObject*, PyObject* args) {
+    Py_ssize_t n_in = 0;
+    PyObject *obj_ia = nullptr, *obj_ja = nullptr;
+    PyObject *obj_sym_ip = nullptr, *obj_sym_idx = nullptr, *obj_sym_src = nullptr;
+    if (!PyArg_ParseTuple(
+            args,
+            "nOOOOO",
+            &n_in,
+            &obj_ia,
+            &obj_ja,
+            &obj_sym_ip,
+            &obj_sym_idx,
+            &obj_sym_src)) {
+        return nullptr;
+    }
+    if (n_in < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be non-negative");
+        return nullptr;
+    }
+    const int64_t n = static_cast<int64_t>(n_in);
+    PyBufGuard g_ia, g_ja, g_sip, g_sidx, g_ssrc;
+    const int32_t *ia32 = nullptr, *ja32 = nullptr;
+    const int64_t *ia64 = nullptr, *ja64 = nullptr;
+    int64_t n_ia = 0, n_ja = 0;
+    if (!bind_1d_int_buf(obj_ia, g_ia, ia32, ia64, n_ia) ||
+        !bind_1d_int_buf(obj_ja, g_ja, ja32, ja64, n_ja)) {
+        return nullptr;
+    }
+    if (obj_ia == Py_None || obj_ja == Py_None || n_ia < n + 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid ia/ja buffers for upper_csr_to_sym_csc_map");
+        return nullptr;
+    }
+    if (!g_sip.acquire(obj_sym_ip, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_sidx.acquire(obj_sym_idx, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_ssrc.acquire(obj_sym_src, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool sip_ok = (g_sip.view.ndim == 1 && g_sip.view.itemsize == 4 &&
+                         (g_sip.view.format == nullptr || g_sip.view.format[0] == 'i' || g_sip.view.format[0] == 'l'));
+    const bool sidx_ok = (g_sidx.view.ndim == 1 && g_sidx.view.itemsize == 4 &&
+                          (g_sidx.view.format == nullptr || g_sidx.view.format[0] == 'i' || g_sidx.view.format[0] == 'l'));
+    const bool ssrc_ok = (g_ssrc.view.ndim == 1 && g_ssrc.view.itemsize == 8 &&
+                          (g_ssrc.view.format == nullptr || g_ssrc.view.format[0] == 'q' || g_ssrc.view.format[0] == 'l'));
+    if (!sip_ok || !sidx_ok || !ssrc_ok) {
+        PyErr_SetString(PyExc_ValueError, "output buffers must be 1D contiguous int32/int32/int64");
+        return nullptr;
+    }
+    const int64_t sip_cap = static_cast<int64_t>(g_sip.view.len / 4);
+    const int64_t sidx_cap = static_cast<int64_t>(g_sidx.view.len / 4);
+    const int64_t ssrc_cap = static_cast<int64_t>(g_ssrc.view.len / 8);
+    if (sip_cap < n + 1) {
+        PyErr_SetString(PyExc_ValueError, "sym_indptr buffer too small");
+        return nullptr;
+    }
+    int32_t* sym_ip = static_cast<int32_t*>(g_sip.view.buf);
+    int32_t* sym_idx = static_cast<int32_t*>(g_sidx.view.buf);
+    int64_t* sym_src = static_cast<int64_t*>(g_ssrc.view.buf);
+
+    int64_t total_nnz = 0;
+    bool valid = true;
+
+    Py_BEGIN_ALLOW_THREADS
+    auto get_ia = [&](int64_t idx) -> int64_t {
+        return (ia32 != nullptr) ? static_cast<int64_t>(ia32[idx]) : ia64[idx];
+    };
+    auto get_ja = [&](int64_t idx) -> int64_t {
+        return (ja32 != nullptr) ? static_cast<int64_t>(ja32[idx]) : ja64[idx];
+    };
+
+    if (n == 0) {
+        sym_ip[0] = 0;
+        total_nnz = 0;
+    } else if (get_ia(0) != 0 || get_ia(n) < 0 || get_ia(n) > n_ja) {
+        valid = false;
+    } else {
+        std::vector<int64_t> col_cnt(static_cast<size_t>(n), 0);
+        // 第一遍：校验上三角严格递增规范性并统计对称 CSC 每列非零数
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t p0 = get_ia(i);
+            const int64_t p1 = get_ia(i + 1);
+            if (p1 < p0) {
+                valid = false;
+                break;
+            }
+            int64_t prev_j = -1;
+            for (int64_t p = p0; p < p1; ++p) {
+                const int64_t j = get_ja(p);
+                if (j < i || j >= n || j <= prev_j) {
+                    valid = false;
+                    break;
+                }
+                prev_j = j;
+                col_cnt[static_cast<size_t>(j)] += 1;
+                if (j > i) {
+                    col_cnt[static_cast<size_t>(i)] += 1;
+                }
+            }
+            if (!valid) {
+                break;
+            }
+        }
+        if (valid) {
+            std::vector<int64_t> write_ptr(static_cast<size_t>(n), 0);
+            int64_t acc = 0;
+            for (int64_t c = 0; c < n; ++c) {
+                if (acc > 2147483647LL) {
+                    valid = false;
+                    break;
+                }
+                sym_ip[c] = static_cast<int32_t>(acc);
+                write_ptr[static_cast<size_t>(c)] = acc;
+                acc += col_cnt[static_cast<size_t>(c)];
+            }
+            if (valid && (acc > 2147483647LL || acc > sidx_cap || acc > ssrc_cap)) {
+                valid = false;
+            }
+            if (valid) {
+                sym_ip[n] = static_cast<int32_t>(acc);
+                total_nnz = acc;
+                // 第二遍 A：按行 i 升序填入所有上三角元素 (i <= j) 至列 j，列内行号天然严格升序且 <= j
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t p0 = get_ia(i);
+                    const int64_t p1 = get_ia(i + 1);
+                    const int32_t i32 = static_cast<int32_t>(i);
+                    for (int64_t p = p0; p < p1; ++p) {
+                        const int64_t j = get_ja(p);
+                        const int64_t dst = write_ptr[static_cast<size_t>(j)]++;
+                        sym_idx[dst] = i32;
+                        sym_src[dst] = p;
+                    }
+                }
+                // 第二遍 B：按行 i 填入严格下三角镜像元素 (j > i) 至列 i，紧接在 <= i 之后天然严格升序
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t p0 = get_ia(i);
+                    const int64_t p1 = get_ia(i + 1);
+                    int64_t dst = write_ptr[static_cast<size_t>(i)];
+                    for (int64_t p = p0; p < p1; ++p) {
+                        const int64_t j = get_ja(p);
+                        if (j > i) {
+                            sym_idx[dst] = static_cast<int32_t>(j);
+                            sym_src[dst] = p;
+                            ++dst;
+                        }
+                    }
+                    write_ptr[static_cast<size_t>(i)] = dst;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!valid) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    return PyLong_FromLongLong(static_cast<long long>(total_nnz));
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -6269,6 +6429,8 @@ static PyMethodDef NativeMethods[] = {
      "GIL-free C++17 single-pass complex branch/transformer current evaluation (zero temp arrays)."},
     {"pack_fixed_width_cols_to_csc", py_pack_fixed_width_cols_to_csc, METH_VARARGS,
      "GIL-free C++17 stack-sorted 4/6-element column packer to canonical CSC."},
+    {"upper_csr_to_sym_csc_map", py_upper_csr_to_sym_csc_map, METH_VARARGS,
+     "GIL-free C++17 two-pass zero-sort upper CSR to canonical symmetric CSC index map."},
     {nullptr, nullptr, 0, nullptr},
 };
 
@@ -6283,6 +6445,17 @@ static struct PyModuleDef NativeModule = {
 }  // namespace
 
 PyMODINIT_FUNC PyInit__native(void) {
+#ifdef _OPENMP
+    // 若用户未显式指定 OMP_NUM_THREADS，将 GNU libgomp 默认并行线程上限收敛至 4 核，
+    // 防止静态链接的 20 线程 libgomp 与 Intel MKL libiomp5md 在多核/大小核主机上发生自旋互抢。
+    const char* env_omp = std::getenv("OMP_NUM_THREADS");
+    if (env_omp == nullptr || env_omp[0] == '\0') {
+        const int max_t = omp_get_max_threads();
+        if (max_t > 4) {
+            omp_set_num_threads(4);
+        }
+    }
+#endif
     PyObject* mod = PyModule_Create(&NativeModule);
     if (mod == nullptr) {
         return nullptr;

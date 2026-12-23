@@ -7253,7 +7253,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             NATIVE_IS_AVAILABLE is not None
             and NATIVE_IS_AVAILABLE()
             and NATIVE_COMPLEX_VOLTAGE is not None
-            and theta.size >= 1024
+            and theta.size >= 64
         ):
             res = NATIVE_COMPLEX_VOLTAGE(theta, voltage)
             if res is not None:

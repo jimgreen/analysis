@@ -329,6 +329,7 @@ class MultiEnergyEstimatorMixin:
     _in_me_decoupled_escape = False
     _initial_observability_cache = None
     _me_active_z_rows_cache = None
+    _me_fluid_bounds_cache = None
     _last_adaptive_bad_groups = None
     _last_adaptive_bad_threshold = None
     _last_decoupled_thermal_bad_rows = None
@@ -3107,17 +3108,28 @@ class MultiEnergyEstimatorMixin:
                 x[comp_cols],
                 np.maximum(1.0e-12, 0.25 * ref_x[comp_cols]),
             )
-        for fname, estimator in self.fluid_estimators.items():
-            sl = self.fluid_state_slices.get(fname)
-            bounds_fn = getattr(estimator, "state_bounds", None)
-            if sl is not None and callable(bounds_fn):
-                lo_f, hi_f = bounds_fn()
-                if lo_f.size == (sl.stop - sl.start):
-                    x[sl] = np.clip(x[sl], lo_f, hi_f)
-                    # 先完成势能保正截断再施加零注入悬空子树绑定与本构恢复，保证流量与最终势能严格一致
-                    tie_fn = getattr(estimator, "_apply_state_ties", None)
-                    if callable(tie_fn):
-                        x[sl] = tie_fn(x[sl], restore_pipe_law=restore_pipe_law)
+        fb_cache = self._me_fluid_bounds_cache
+        if fb_cache is not None:
+            for sl, lo_f, hi_f, tie_fn in fb_cache:
+                x[sl] = np.clip(x[sl], lo_f, hi_f)
+                # 先完成势能保正截断再施加零注入悬空子树绑定与本构恢复，保证流量与最终势能严格一致
+                if tie_fn is not None:
+                    x[sl] = tie_fn(x[sl], restore_pipe_law=restore_pipe_law)
+        else:
+            for fname, estimator in self.fluid_estimators.items():
+                sl = self.fluid_state_slices.get(fname)
+                bounds_fn = getattr(estimator, "state_bounds", None)
+                if sl is not None and callable(bounds_fn):
+                    try:
+                        lo_f, hi_f = bounds_fn(readonly=True)
+                    except TypeError:
+                        lo_f, hi_f = bounds_fn()
+                    if lo_f.size == (sl.stop - sl.start):
+                        x[sl] = np.clip(x[sl], lo_f, hi_f)
+                        # 先完成势能保正截断再施加零注入悬空子树绑定与本构恢复，保证流量与最终势能严格一致
+                        tie_fn = getattr(estimator, "_apply_state_ties", None)
+                        if callable(tie_fn):
+                            x[sl] = tie_fn(x[sl], restore_pipe_law=restore_pipe_law)
         return x
 
     def _multi_energy_measurement_residual(
@@ -3380,8 +3392,24 @@ class MultiEnergyEstimatorMixin:
             if hasattr(fest_e, "snapshot_runtime_state")
         }
         _prev_me_z_rows_cache = self._me_active_z_rows_cache
+        _prev_me_fluid_bounds_cache = self._me_fluid_bounds_cache
         try:
             self._prepare_multi_energy_se_layout()
+            # 在单次 _estimate_multi_energy 作用域内预建只读流体状态边界与绑定函数缓存（finally 自动还原），
+            # 消除 _apply_multi_energy_state_bounds 每步重复键扫描与数万次数组拷贝
+            _fb_items = []
+            for _fn_b, _est_b in self.fluid_estimators.items():
+                _sl_b = self.fluid_state_slices.get(_fn_b)
+                _bfn_b = getattr(_est_b, "state_bounds", None)
+                if _sl_b is not None and callable(_bfn_b):
+                    try:
+                        _lo_b, _hi_b = _bfn_b(readonly=True)
+                    except TypeError:
+                        _lo_b, _hi_b = _bfn_b()
+                    if _lo_b.size == (_sl_b.stop - _sl_b.start):
+                        _tfn_b = getattr(_est_b, "_apply_state_ties", None)
+                        _fb_items.append((_sl_b, _lo_b, _hi_b, _tfn_b if callable(_tfn_b) else None))
+            self._me_fluid_bounds_cache = tuple(_fb_items)
             x = self._multi_energy_initial_state() if x0 is None else np.asarray(x0, dtype=np.float64).copy()
             if x.size != self.multi_energy_state_count:
                 raise ValueError(
@@ -7705,6 +7733,7 @@ class MultiEnergyEstimatorMixin:
             raise
         finally:
             self._me_active_z_rows_cache = _prev_me_z_rows_cache
+            self._me_fluid_bounds_cache = _prev_me_fluid_bounds_cache
             for _fest_fin in self.fluid_estimators.values():
                 _fest_fin._cur_solve_iter = 99
 
