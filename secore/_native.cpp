@@ -3772,12 +3772,13 @@ static PyObject* py_eval_fluid_classic_passive_flow(PyObject*, PyObject* args) {
         return nullptr;
     }
     PyBufGuard g_pot, g_ei, g_ej, g_c, g_q, g_dq;
+    const bool need_deriv = (obj_dq != Py_None);
     if (!g_pot.acquire(obj_pot, PyBUF_C_CONTIGUOUS) ||
         !g_ei.acquire(obj_ei, PyBUF_C_CONTIGUOUS) ||
         !g_ej.acquire(obj_ej, PyBUF_C_CONTIGUOUS) ||
         !g_c.acquire(obj_cond, PyBUF_C_CONTIGUOUS) ||
         !g_q.acquire(obj_q, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
-        !g_dq.acquire(obj_dq, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        (need_deriv && !g_dq.acquire(obj_dq, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS))) {
         return nullptr;
     }
     Int32View ei, ej;
@@ -3785,21 +3786,22 @@ static PyObject* py_eval_fluid_classic_passive_flow(PyObject*, PyObject* args) {
         return nullptr;
     }
     if (!buf_is_1d_float64(g_pot.view) || !buf_is_1d_float64(g_c.view) ||
-        !buf_is_1d_float64(g_q.view) || !buf_is_1d_float64(g_dq.view)) {
+        !buf_is_1d_float64(g_q.view) || (need_deriv && !buf_is_1d_float64(g_dq.view))) {
         PyErr_SetString(PyExc_ValueError, "invalid float64 dtype in eval_fluid_classic_passive_flow");
         return nullptr;
     }
     const int64_t m = ei.size;
     const int64_t n_pot = static_cast<int64_t>(g_pot.view.len / 8);
     if (ej.size != m || static_cast<int64_t>(g_c.view.len / 8) != m ||
-        static_cast<int64_t>(g_q.view.len / 8) != m || static_cast<int64_t>(g_dq.view.len / 8) != m) {
+        static_cast<int64_t>(g_q.view.len / 8) != m ||
+        (need_deriv && static_cast<int64_t>(g_dq.view.len / 8) != m)) {
         PyErr_SetString(PyExc_ValueError, "mismatched lengths in eval_fluid_classic_passive_flow");
         return nullptr;
     }
     const double* pot = static_cast<const double*>(g_pot.view.buf);
     const double* cond = static_cast<const double*>(g_c.view.buf);
     double* q_out = static_cast<double*>(g_q.view.buf);
-    double* dq_out = static_cast<double*>(g_dq.view.buf);
+    double* dq_out = need_deriv ? static_cast<double*>(g_dq.view.buf) : nullptr;
     bool bounds_ok = true;
     Py_BEGIN_ALLOW_THREADS
     for (int64_t k = 0; k < m; ++k) {
@@ -3811,29 +3813,65 @@ static PyObject* py_eval_fluid_classic_passive_flow(PyObject*, PyObject* args) {
     if (bounds_ok) {
         if (mode == 1) {
             const double qs2 = param * param;
-            for (int64_t k = 0; k < m; ++k) {
-                const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
-                const double c_raw = cond[k];
-                const double c = (c_raw > 1.0e-12) ? c_raw : 1.0e-12;
-                const double c2 = c * c;
-                const double u = c2 * delta;
-                const double s_disc = std::hypot(qs2, 2.0 * u);
-                const double denom1 = (qs2 + s_disc > 1.0e-30) ? (qs2 + s_disc) : 1.0e-30;
-                const double q2 = (2.0 * u * u) / denom1;
-                const double sq = std::sqrt(q2);
-                q_out[k] = (u > 0.0) ? sq : ((u < 0.0) ? -sq : 0.0);
-                const double denom2 = (2.0 * q2 + qs2 > 1.0e-30) ? (2.0 * q2 + qs2) : 1.0e-30;
-                dq_out[k] = (c2 * std::sqrt(q2 + qs2)) / denom2;
+            if (need_deriv) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m >= 65536)
+#endif
+                for (int64_t k = 0; k < m; ++k) {
+                    const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
+                    const double c_raw = cond[k];
+                    const double c = (c_raw > 1.0e-12) ? c_raw : 1.0e-12;
+                    const double c2 = c * c;
+                    const double u = c2 * delta;
+                    const double s_disc = std::hypot(qs2, 2.0 * u);
+                    const double denom1 = (qs2 + s_disc > 1.0e-30) ? (qs2 + s_disc) : 1.0e-30;
+                    const double q2 = (2.0 * u * u) / denom1;
+                    const double sq = std::sqrt(q2);
+                    q_out[k] = (u > 0.0) ? sq : ((u < 0.0) ? -sq : 0.0);
+                    const double denom2 = (2.0 * q2 + qs2 > 1.0e-30) ? (2.0 * q2 + qs2) : 1.0e-30;
+                    dq_out[k] = (c2 * std::sqrt(q2 + qs2)) / denom2;
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m >= 65536)
+#endif
+                for (int64_t k = 0; k < m; ++k) {
+                    const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
+                    const double c_raw = cond[k];
+                    const double c = (c_raw > 1.0e-12) ? c_raw : 1.0e-12;
+                    const double c2 = c * c;
+                    const double u = c2 * delta;
+                    const double s_disc = std::hypot(qs2, 2.0 * u);
+                    const double denom1 = (qs2 + s_disc > 1.0e-30) ? (qs2 + s_disc) : 1.0e-30;
+                    const double q2 = (2.0 * u * u) / denom1;
+                    const double sq = std::sqrt(q2);
+                    q_out[k] = (u > 0.0) ? sq : ((u < 0.0) ? -sq : 0.0);
+                }
             }
         } else {
             const double delta_s = param;
-            for (int64_t k = 0; k < m; ++k) {
-                const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
-                const double r_h = std::hypot(delta, delta_s);
-                const double sqrt_r = std::sqrt(r_h);
-                const double vr = delta_s / r_h;
-                q_out[k] = cond[k] * (delta / sqrt_r);
-                dq_out[k] = cond[k] * (0.5 * (1.0 + vr * vr)) / sqrt_r;
+            if (need_deriv) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m >= 65536)
+#endif
+                for (int64_t k = 0; k < m; ++k) {
+                    const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
+                    const double r_h = std::hypot(delta, delta_s);
+                    const double sqrt_r = std::sqrt(r_h);
+                    const double vr = delta_s / r_h;
+                    q_out[k] = cond[k] * (delta / sqrt_r);
+                    dq_out[k] = cond[k] * (0.5 * (1.0 + vr * vr)) / sqrt_r;
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m >= 65536)
+#endif
+                for (int64_t k = 0; k < m; ++k) {
+                    const double delta = pot[ei.ptr[k]] - pot[ej.ptr[k]];
+                    const double r_h = std::hypot(delta, delta_s);
+                    const double sqrt_r = std::sqrt(r_h);
+                    q_out[k] = cond[k] * (delta / sqrt_r);
+                }
             }
         }
     }
@@ -6174,16 +6212,19 @@ static PyObject* py_pack_fixed_width_cols_to_csc(PyObject*, PyObject* args) {
                 ++cnt;
             }
         }
-        for (int p = 1; p < cnt; ++p) {
-            if (lr[p] == lr[p - 1]) {
-                has_dup = true;
-                break;
+        // 同列重复行号按原序原位累加合并（与 SciPy COO sum_duplicates 严格 0-ULP 逐位一致），
+        // 避免自环/同端支路导致整批退回 Python argsort + coo_tocsr 慢路径
+        int w_out = 0;
+        for (int p = 0; p < cnt; ++p) {
+            if (w_out > 0 && lr[p] == lr[w_out - 1]) {
+                lv[w_out - 1] += lv[p];
+            } else {
+                lr[w_out] = lr[p];
+                lv[w_out] = lv[p];
+                ++w_out;
             }
         }
-        if (has_dup) {
-            break;
-        }
-        for (int p = 0; p < cnt; ++p) {
+        for (int p = 0; p < w_out; ++p) {
             out_idx[nnz_out] = lr[p];
             out_dat[nnz_out] = lv[p];
             ++nnz_out;
@@ -6192,9 +6233,7 @@ static PyObject* py_pack_fixed_width_cols_to_csc(PyObject*, PyObject* args) {
     }
     Py_END_ALLOW_THREADS
 
-    if (has_dup) {
-        return PyLong_FromLongLong(-1LL);
-    }
+    (void)has_dup;
     return PyLong_FromLongLong(static_cast<long long>(nnz_out));
 }
 

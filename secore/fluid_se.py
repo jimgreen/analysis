@@ -534,8 +534,13 @@ class FluidStateEstimator:
         out[self.base_supply_temperature :] = x[self.end_regulated_flow :]
         return out
 
-    def _classic_passive_flow_and_deriv(self, potential: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """无源管段经典本构流量 f(Δπ) 及其对 Δπ 的解析导数。
+    def _classic_passive_flow_and_deriv(
+        self,
+        potential: np.ndarray,
+        *,
+        need_derivative: bool = True,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """无源管段经典本构流量 f(Δπ) 及其可选对 Δπ 的解析导数。
 
         当混合列式启用时，严格采用与 ``_pipe_law_values`` 及 ``_retract_all_pipe_flows_exact``
         代数互逆的同一光滑本构 ``q * sqrt(q^2 + q_s^2) = c^2 * Δπ``（数值无相消形式），
@@ -545,7 +550,7 @@ class FluidStateEstimator:
         net = self.network
         passive = net.passive_edge_pos
         if not passive.size:
-            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+            return np.empty(0, dtype=np.float64), (np.empty(0, dtype=np.float64) if need_derivative else None)
         pot = (
             potential
             if (isinstance(potential, np.ndarray) and potential.dtype == np.float64 and potential.ndim == 1)
@@ -563,7 +568,9 @@ class FluidStateEstimator:
         mixed_on = self._mixed_active()
         if NATIVE_EVAL_FLUID_CLASSIC_PASSIVE is not None and NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE():
             param_val = float(self._pipe_law_parameters()[1]) if mixed_on else float(self._smooth_potential_delta())
-            nat_res = NATIVE_EVAL_FLUID_CLASSIC_PASSIVE(pot, p_ei, p_ej, cond, param_val, mixed_on)
+            nat_res = NATIVE_EVAL_FLUID_CLASSIC_PASSIVE(
+                pot, p_ei, p_ej, cond, param_val, mixed_on, need_derivative=need_derivative
+            )
             if nat_res is not None:
                 return nat_res
         delta = pot[p_ei] - pot[p_ej]
@@ -577,13 +584,18 @@ class FluidStateEstimator:
             # 数值无相消恒等式：q^2 = (-qs^2 + sqrt(qs^4 + 4u^2))/2 = 2u^2 / (qs^2 + sqrt(qs^4 + 4u^2))
             q2 = (2.0 * u * u) / np.maximum(qs2 + s_disc, 1.0e-30)
             q_val = np.sign(u) * np.sqrt(q2)
+            if not need_derivative:
+                return q_val, None
             dq_ddelta = (c2 * np.sqrt(q2 + qs2)) / np.maximum(2.0 * q2 + qs2, 1.0e-30)
             return q_val, dq_ddelta
         delta_s = self._smooth_potential_delta()
         r_h = np.hypot(delta, delta_s)
         sqrt_r = np.sqrt(r_h)
+        q_val = cond * (delta / sqrt_r)
+        if not need_derivative:
+            return q_val, None
         v_ratio = delta_s / r_h
-        return cond * (delta / sqrt_r), cond * (0.5 * (1.0 + v_ratio * v_ratio)) / sqrt_r
+        return q_val, cond * (0.5 * (1.0 + v_ratio * v_ratio)) / sqrt_r
 
     def _pipe_law_restore_threshold(self) -> float:
         """自适应恢复阈值 = PIPE_LAW_RESTORE_RATIO × 特征流量。"""
@@ -2435,8 +2447,11 @@ class FluidStateEstimator:
             # 自适应混合列式：|f(π)| ≥ 阈值的支路取经典本构流量（对 π 求导，刚度 ≤ c²/(2·阈值)），
             # 近零流量支路取独立流量状态 q（对 q 求导，消除 c/(2√Δπ) 奇点）
             q_state = np.asarray(x[self.base_passive_flow : self.base_supply_temperature], dtype=np.float64)
-            q_cl, d_cl = self._classic_passive_flow_and_deriv(potential)
-            restored = self._pipe_law_restore_mask(q_cl, d_cl)
+            frozen_rm = self._frozen_restore_mask
+            has_frozen_rm = frozen_rm is not None and int(frozen_rm.size) == int(passive.size)
+            need_cl_deriv = bool(need_derivative or not has_frozen_rm)
+            q_cl, d_cl = self._classic_passive_flow_and_deriv(potential, need_derivative=need_cl_deriv)
+            restored = frozen_rm if has_frozen_rm else self._pipe_law_restore_mask(q_cl, d_cl)
             flow[passive] = np.where(restored, q_cl, q_state)
             if need_derivative:
                 passive_deriv = np.where(restored, d_cl, 0.0)
@@ -2886,6 +2901,10 @@ class FluidStateEstimator:
             fd_cache is not None
             and fd_cache["shape"] == shape_fd
             and fd_cache["n_ent"] == n_ent
+            and (
+                (n_ent == 0 or (r_all[0] == fd_cache["r_ref"][0] and r_all[-1] == fd_cache["r_ref"][-1]))
+                and (n_ent == 0 or (c_all[0] == fd_cache["c_ref"][0] and c_all[-1] == fd_cache["c_ref"][-1]))
+            )
             and np.array_equal(r_all, fd_cache["r_ref"])
             and np.array_equal(c_all, fd_cache["c_ref"])
         ):
@@ -4513,7 +4532,14 @@ class FluidStateEstimator:
             _phys_state is not None
             and self._pipe_law_secant_q is None
             and _phys_state.get("x") is not None
-            and (_phys_state["x"] is x or np.array_equal(_phys_state["x"], x))
+            and (
+                _phys_state["x"] is x
+                or (
+                    _phys_state["x"].shape == x.shape
+                    and (x.size == 0 or (_phys_state["x"][0] == x[0] and _phys_state["x"][-1] == x[-1]))
+                    and np.array_equal(_phys_state["x"], x)
+                )
+            )
             and ((not need_src_ev) or _phys_state.get("source_flow") is not None)
         ):
             phys_ev = _phys_state
@@ -5534,11 +5560,17 @@ class FluidStateEstimator:
             and cache["n_ent"] == n_ent
             and (
                 (not r_all.flags.writeable and r_all is cache["r_ref"])
-                or np.array_equal(r_all, cache["r_ref"])
+                or (
+                    (r_all[0] == cache["r_ref"][0] and r_all[-1] == cache["r_ref"][-1])
+                    and np.array_equal(r_all, cache["r_ref"])
+                )
             )
             and (
                 (not c_all.flags.writeable and c_all is cache["c_ref"])
-                or np.array_equal(c_all, cache["c_ref"])
+                or (
+                    (c_all[0] == cache["c_ref"][0] and c_all[-1] == cache["c_ref"][-1])
+                    and np.array_equal(c_all, cache["c_ref"])
+                )
             )
         ):
             slot = cache.get("slot")

@@ -2639,73 +2639,206 @@ class MultiEnergyEstimatorMixin:
             self._me_jac_coupling_static_cache = st_cache
 
         if st_cache["has_any_clear"]:
-            lj_indptr = local_jacobian.indptr
-            lj_data = local_jacobian.data
-            for ri in st_cache["clear_rows"]:
-                s_ptr = int(lj_indptr[ri])
-                e_ptr = int(lj_indptr[ri + 1])
-                if e_ptr > s_ptr:
-                    lj_data[s_ptr:e_ptr] = 0.0
             hp_plans_t = st_cache["hp_plans"]
-            if not hp_plans_t:
-                if st_cache["st_ov_csr"] is not None:
-                    local_jacobian = (local_jacobian + st_cache["st_ov_csr"]).tocsr()
-            else:
-                ov_rows = list(st_cache["st_ov_r"])
-                ov_cols = list(st_cache["st_ov_c"])
-                ov_data = list(st_cache["st_ov_d"])
-                for plan, owned_hp_rows in hp_plans_t:
-                    source_flow = float(
-                        endpoint_values[plan.heat_flow.provider][plan.heat_flow.row]
+            st_ov_csr_c = st_cache["st_ov_csr"]
+            did_fast_fuse = False
+            if (not hp_plans_t) and (st_ov_csr_c is not None):
+                lj_ip = local_jacobian.indptr
+                lj_idx = local_jacobian.indices
+                lj_dat = local_jacobian.data
+                lj_nnz = int(lj_idx.size)
+                ftpl = st_cache.get("fused_tpl")
+                ftpl_hit = (
+                    ftpl is not None
+                    and ftpl[0] == lj_shape
+                    and ftpl[1] == lj_nnz
+                    and (
+                        (not lj_ip.flags.writeable and ftpl[2] is lj_ip)
+                        or (
+                            (lj_ip.size == 0 or (lj_ip[0] == ftpl[4][0] and lj_ip[-1] == ftpl[4][-1]))
+                            and np.array_equal(lj_ip, ftpl[4])
+                        )
                     )
-                    t_ret_hp, use_fixed_ret = self._effective_heat_source_return_temperature(plan, state, source_flow)
-                    variable_outlet = (
-                        plan.electric_heat and str(plan.coupling.control_type or "").strip().upper() == "P"
-                    ) or (
-                        plan.gas_heat and str(plan.coupling.control_type or "").strip().upper() == "FLOW"
+                    and (
+                        (not lj_idx.flags.writeable and ftpl[3] is lj_idx)
+                        or (
+                            (lj_idx.size == 0 or (lj_idx[0] == ftpl[5][0] and lj_idx[-1] == ftpl[5][-1]))
+                            and np.array_equal(lj_idx, ftpl[5])
+                        )
                     )
-                    t_out = (
-                        float(state[plan.control_col])
-                        if variable_outlet
-                        else plan.supply_temperature_set
+                )
+                if ftpl_hit:
+                    _, _, _, _, _, _, out_ip, out_idx, lj_src_pos, lj_dst_pos, ov_dst_pos, ov_vals = ftpl
+                    out_dat = np.empty(out_idx.size, dtype=np.float64)
+                    if lj_src_pos.size:
+                        out_dat[lj_dst_pos] = lj_dat[lj_src_pos]
+                    if ov_dst_pos.size:
+                        out_dat[ov_dst_pos] = ov_vals
+                    local_jacobian = build_canonical_csr_fast(
+                        out_dat,
+                        out_idx,
+                        out_ip,
+                        lj_shape,
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
                     )
-                    ep_jac = endpoint_jacobians[plan.heat_flow.provider]
-                    ep_r = int(plan.heat_flow.row)
-                    flow_start, flow_stop = int(ep_jac.indptr[ep_r]), int(ep_jac.indptr[ep_r + 1])
-                    flow_slice = self.fluid_state_slices[plan.heat_flow.provider]
-                    flow_cols = (
-                        flow_slice.start + ep_jac.indices[flow_start:flow_stop]
-                    ).tolist()
-                    flow_data = (
-                        plan.heat_capacity
-                        * (t_out - t_ret_hp)
-                        * ep_jac.data[flow_start:flow_stop]
-                    ).tolist()
-                    extra_terms = (0 if use_fixed_ret else 1) + (1 if variable_outlet else 0)
-                    for row in owned_hp_rows:
-                        r_int = int(row)
-                        ov_rows.extend([r_int] * (len(flow_cols) + extra_terms))
-                        ov_cols.extend(flow_cols)
-                        ov_data.extend(flow_data)
-                        if not use_fixed_ret:
-                            ov_cols.append(int(plan.return_temperature_col))
-                            ov_data.append(-source_flow * plan.heat_capacity)
-                        if variable_outlet:
-                            ov_cols.append(int(plan.control_col))
-                            ov_data.append(source_flow * plan.heat_capacity)
-                if ov_rows:
-                    ov_csr = coo_matrix(
-                        (
-                            np.asarray(ov_data, dtype=np.float64),
-                            (np.asarray(ov_rows, dtype=np.int32), np.asarray(ov_cols, dtype=np.int32)),
-                        ),
-                        shape=lj_shape,
-                    ).tocsr()
-                    local_jacobian = (local_jacobian + ov_csr).tocsr()
-            if local_jacobian.nnz > 0 and np.any(local_jacobian.data == 0.0):
-                # 拷贝后再消除显式零，避免原地修改 _me_local_block_csr_cache 中的共享 indptr/indices
-                local_jacobian = local_jacobian.copy()
-                local_jacobian.eliminate_zeros()
+                    if local_jacobian.nnz > 0 and np.any(out_dat == 0.0):
+                        local_jacobian = local_jacobian.copy()
+                        local_jacobian.eliminate_zeros()
+                    did_fast_fuse = True
+                else:
+                    # 首次遇此稀疏结构：在独立副本上按原逻辑融合，同时编译供后续步 O(nnz) 零加法直写的槽位模板
+                    lj_work_dat = lj_dat.copy()
+                    clr_mask_rows = np.zeros(n_lj_rows, dtype=bool)
+                    for ri in st_cache["clear_rows"]:
+                        clr_mask_rows[ri] = True
+                        s_ptr = int(lj_ip[ri])
+                        e_ptr = int(lj_ip[ri + 1])
+                        if e_ptr > s_ptr:
+                            lj_work_dat[s_ptr:e_ptr] = 0.0
+                    # 用全一掩码构造保留结构 + 覆写结构超集，确保即使某步个别数据偶发为 0 模板仍覆盖完整拓扑
+                    lj_keep_rows = np.repeat(np.arange(n_lj_rows, dtype=np.int32), np.diff(lj_ip))
+                    lj_keep_pos = np.flatnonzero(~clr_mask_rows[lj_keep_rows]).astype(np.intp, copy=False)
+                    lj_sup_dat = np.zeros(lj_nnz, dtype=np.float64)
+                    if lj_keep_pos.size:
+                        lj_sup_dat[lj_keep_pos] = 1.0
+                    lj_sup = build_canonical_csr_fast(
+                        lj_sup_dat,
+                        lj_idx,
+                        lj_ip,
+                        lj_shape,
+                        has_sorted_indices=bool(getattr(local_jacobian, "has_sorted_indices", True)),
+                        has_canonical_format=bool(getattr(local_jacobian, "has_canonical_format", True)),
+                    )
+                    ov_sup = build_canonical_csr_fast(
+                        np.ones(st_ov_csr_c.indices.size, dtype=np.float64),
+                        st_ov_csr_c.indices,
+                        st_ov_csr_c.indptr,
+                        lj_shape,
+                        has_sorted_indices=bool(getattr(st_ov_csr_c, "has_sorted_indices", True)),
+                        has_canonical_format=bool(getattr(st_ov_csr_c, "has_canonical_format", True)),
+                    )
+                    fused_sup = (lj_sup + ov_sup).tocsr()
+                    fused_sup.eliminate_zeros()
+                    fused_sup.sort_indices()
+                    out_ip = fused_sup.indptr.astype(np.int32, copy=True)
+                    out_idx = fused_sup.indices.astype(np.int32, copy=True)
+                    out_ip.flags.writeable = False
+                    out_idx.flags.writeable = False
+                    n_c64 = np.int64(lj_shape[1])
+                    out_rows = np.repeat(np.arange(n_lj_rows, dtype=np.int64), np.diff(out_ip))
+                    out_lin = out_rows * n_c64 + out_idx.astype(np.int64, copy=False)
+                    if lj_keep_pos.size:
+                        lj_lin = lj_keep_rows[lj_keep_pos].astype(np.int64) * n_c64 + lj_idx[lj_keep_pos].astype(np.int64)
+                        lj_dst_pos = np.searchsorted(out_lin, lj_lin).astype(np.intp, copy=False)
+                    else:
+                        lj_dst_pos = np.empty(0, dtype=np.intp)
+                    ov_rows_arr = np.repeat(np.arange(n_lj_rows, dtype=np.int64), np.diff(st_ov_csr_c.indptr))
+                    if ov_rows_arr.size:
+                        ov_lin = ov_rows_arr * n_c64 + st_ov_csr_c.indices.astype(np.int64, copy=False)
+                        ov_dst_pos = np.searchsorted(out_lin, ov_lin).astype(np.intp, copy=False)
+                        ov_vals = np.ascontiguousarray(st_ov_csr_c.data, dtype=np.float64)
+                    else:
+                        ov_dst_pos = np.empty(0, dtype=np.intp)
+                        ov_vals = np.empty(0, dtype=np.float64)
+                    st_cache["fused_tpl"] = (
+                        lj_shape,
+                        lj_nnz,
+                        lj_ip if not lj_ip.flags.writeable else None,
+                        lj_idx if not lj_idx.flags.writeable else None,
+                        lj_ip.copy(),
+                        lj_idx.copy(),
+                        out_ip,
+                        out_idx,
+                        lj_keep_pos,
+                        lj_dst_pos,
+                        ov_dst_pos,
+                        ov_vals,
+                    )
+                    out_dat = np.empty(out_idx.size, dtype=np.float64)
+                    if lj_keep_pos.size:
+                        out_dat[lj_dst_pos] = lj_dat[lj_keep_pos]
+                    if ov_dst_pos.size:
+                        out_dat[ov_dst_pos] = ov_vals
+                    local_jacobian = build_canonical_csr_fast(
+                        out_dat,
+                        out_idx,
+                        out_ip,
+                        lj_shape,
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
+                    )
+                    if local_jacobian.nnz > 0 and np.any(out_dat == 0.0):
+                        local_jacobian = local_jacobian.copy()
+                        local_jacobian.eliminate_zeros()
+                    did_fast_fuse = True
+            if not did_fast_fuse:
+                lj_indptr = local_jacobian.indptr
+                lj_data = local_jacobian.data
+                for ri in st_cache["clear_rows"]:
+                    s_ptr = int(lj_indptr[ri])
+                    e_ptr = int(lj_indptr[ri + 1])
+                    if e_ptr > s_ptr:
+                        lj_data[s_ptr:e_ptr] = 0.0
+                if not hp_plans_t:
+                    if st_ov_csr_c is not None:
+                        local_jacobian = (local_jacobian + st_ov_csr_c).tocsr()
+                else:
+                    ov_rows = list(st_cache["st_ov_r"])
+                    ov_cols = list(st_cache["st_ov_c"])
+                    ov_data = list(st_cache["st_ov_d"])
+                    for plan, owned_hp_rows in hp_plans_t:
+                        source_flow = float(
+                            endpoint_values[plan.heat_flow.provider][plan.heat_flow.row]
+                        )
+                        t_ret_hp, use_fixed_ret = self._effective_heat_source_return_temperature(plan, state, source_flow)
+                        variable_outlet = (
+                            plan.electric_heat and str(plan.coupling.control_type or "").strip().upper() == "P"
+                        ) or (
+                            plan.gas_heat and str(plan.coupling.control_type or "").strip().upper() == "FLOW"
+                        )
+                        t_out = (
+                            float(state[plan.control_col])
+                            if variable_outlet
+                            else plan.supply_temperature_set
+                        )
+                        ep_jac = endpoint_jacobians[plan.heat_flow.provider]
+                        ep_r = int(plan.heat_flow.row)
+                        flow_start, flow_stop = int(ep_jac.indptr[ep_r]), int(ep_jac.indptr[ep_r + 1])
+                        flow_slice = self.fluid_state_slices[plan.heat_flow.provider]
+                        flow_cols = (
+                            flow_slice.start + ep_jac.indices[flow_start:flow_stop]
+                        ).tolist()
+                        flow_data = (
+                            plan.heat_capacity
+                            * (t_out - t_ret_hp)
+                            * ep_jac.data[flow_start:flow_stop]
+                        ).tolist()
+                        extra_terms = (0 if use_fixed_ret else 1) + (1 if variable_outlet else 0)
+                        for row in owned_hp_rows:
+                            r_int = int(row)
+                            ov_rows.extend([r_int] * (len(flow_cols) + extra_terms))
+                            ov_cols.extend(flow_cols)
+                            ov_data.extend(flow_data)
+                            if not use_fixed_ret:
+                                ov_cols.append(int(plan.return_temperature_col))
+                                ov_data.append(-source_flow * plan.heat_capacity)
+                            if variable_outlet:
+                                ov_cols.append(int(plan.control_col))
+                                ov_data.append(source_flow * plan.heat_capacity)
+                    if ov_rows:
+                        ov_csr = coo_matrix(
+                            (
+                                np.asarray(ov_data, dtype=np.float64),
+                                (np.asarray(ov_rows, dtype=np.int32), np.asarray(ov_cols, dtype=np.int32)),
+                            ),
+                            shape=lj_shape,
+                        ).tocsr()
+                        local_jacobian = (local_jacobian + ov_csr).tocsr()
+                if local_jacobian.nnz > 0 and np.any(local_jacobian.data == 0.0):
+                    # 拷贝后再消除显式零，避免原地修改 _me_local_block_csr_cache 中的共享 indptr/indices
+                    local_jacobian = local_jacobian.copy()
+                    local_jacobian.eliminate_zeros()
         rows: List[int] = []
         cols: List[int] = []
         data: List[float] = []
@@ -3426,6 +3559,102 @@ class MultiEnergyEstimatorMixin:
                 rows = np.asarray(measurement_rows, dtype=np.int64)
             # 在单次 _estimate_multi_energy 内部作用域缓存活跃行量测值切片，免去上千次全长花式索引拷贝（finally 自动还原）
             self._me_active_z_rows_cache = (rows, np.ascontiguousarray(self._multi_energy_z[rows], dtype=np.float64))
+            _n_me_meas_total = int(self.multi_energy_measurement_count)
+            _rows_is_full_identity = bool(
+                rows.size == _n_me_meas_total
+                and (
+                    _n_me_meas_total == 0
+                    or (
+                        int(rows[0]) == 0
+                        and int(rows[-1]) == _n_me_meas_total - 1
+                        and np.array_equal(rows, np.arange(_n_me_meas_total, dtype=np.int64))
+                    )
+                )
+            )
+            _me_row_slice_cache = [None]
+
+            def _jac_rows_fast(x_vec: np.ndarray) -> csr_matrix:
+                """零冗余行抽取多能雅可比：全行恒等零拷贝，子集行按固定稀疏模式复用抽取映射。"""
+                H_full = self._multi_energy_jacobian_sparse(x_vec)
+                if _rows_is_full_identity and int(H_full.shape[0]) == _n_me_meas_total:
+                    return H_full
+                if getattr(H_full, "format", None) != "csr":
+                    return H_full[rows]
+                h_ip = H_full.indptr
+                h_idx = H_full.indices
+                h_nnz = int(h_idx.size)
+                h_shape = H_full.shape
+                rc = _me_row_slice_cache[0]
+                if (
+                    rc is not None
+                    and rc[0] == h_shape
+                    and rc[1] == h_nnz
+                    and (
+                        (not h_ip.flags.writeable and rc[2] is h_ip)
+                        or (
+                            (h_ip.size == 0 or (h_ip[0] == rc[4][0] and h_ip[-1] == rc[4][-1]))
+                            and np.array_equal(h_ip, rc[4])
+                        )
+                    )
+                    and (
+                        (not h_idx.flags.writeable and rc[3] is h_idx)
+                        or (
+                            (h_idx.size == 0 or (h_idx[0] == rc[5][0] and h_idx[-1] == rc[5][-1]))
+                            and np.array_equal(h_idx, rc[5])
+                        )
+                    )
+                ):
+                    _, _, _, _, _, _, sub_ip, sub_idx, src_pos, h_sorted, h_canon = rc
+                    sub_dat = H_full.data[src_pos] if src_pos.size else np.empty(0, dtype=np.float64)
+                    return build_canonical_csr_fast(
+                        sub_dat,
+                        sub_idx,
+                        sub_ip,
+                        (int(rows.size), int(h_shape[1])),
+                        has_sorted_indices=h_sorted,
+                        has_canonical_format=h_canon,
+                    )
+                # 首次构建此稀疏模式的向量化行抽取索引映射 src_pos
+                r_starts = h_ip[rows]
+                r_lens = h_ip[rows + 1] - r_starts
+                sub_ip = np.empty(int(rows.size) + 1, dtype=np.int32)
+                sub_ip[0] = 0
+                np.cumsum(r_lens, out=sub_ip[1:])
+                tot_sub = int(sub_ip[-1])
+                if tot_sub > 0:
+                    nz_r = r_lens > 0
+                    src_pos = np.repeat(r_starts[nz_r] - sub_ip[:-1][nz_r], r_lens[nz_r]) + np.arange(tot_sub, dtype=np.intp)
+                    sub_idx = np.ascontiguousarray(h_idx[src_pos], dtype=np.int32)
+                    sub_dat = np.ascontiguousarray(H_full.data[src_pos], dtype=np.float64)
+                else:
+                    src_pos = np.empty(0, dtype=np.intp)
+                    sub_idx = np.empty(0, dtype=np.int32)
+                    sub_dat = np.empty(0, dtype=np.float64)
+                sub_ip.flags.writeable = False
+                sub_idx.flags.writeable = False
+                h_sorted = bool(getattr(H_full, "has_sorted_indices", True))
+                h_canon = bool(getattr(H_full, "has_canonical_format", True))
+                _me_row_slice_cache[0] = (
+                    h_shape,
+                    h_nnz,
+                    h_ip if not h_ip.flags.writeable else None,
+                    h_idx if not h_idx.flags.writeable else None,
+                    h_ip.copy(),
+                    h_idx.copy(),
+                    sub_ip,
+                    sub_idx,
+                    src_pos,
+                    h_sorted,
+                    h_canon,
+                )
+                return build_canonical_csr_fast(
+                    sub_dat,
+                    sub_idx,
+                    sub_ip,
+                    (int(rows.size), int(h_shape[1])),
+                    has_sorted_indices=h_sorted,
+                    has_canonical_format=h_canon,
+                )
             observability = observability or self._multi_energy_observability_analysis(
                 x,
                 measurement_rows=rows,
@@ -3817,7 +4046,7 @@ class MultiEnergyEstimatorMixin:
             # 辅助护栏与倍增驻点门限基准容差：防止用户放宽 tol（如 1e-5）时被 10x~5000x 倍率线性放大引发粗态伪收敛或早退
             tol_guard = min(float(self.tol), 1.0e-7)
             if me_zi_softened or me_elec_zi_local.size > 0:
-                H_me_init = cached_H if cached_H is not None else self._multi_energy_jacobian_sparse(x)[rows]
+                H_me_init = cached_H if cached_H is not None else _jac_rows_fast(x)
                 H_me_csr = H_me_init if getattr(H_me_init, "format", None) == "csr" else H_me_init.tocsr()
                 H_me_pu = H_me_csr.copy()
                 if H_me_pu.nnz > 0:
@@ -4880,7 +5109,7 @@ class MultiEnergyEstimatorMixin:
                 obj_w = self._weighted_objective(weight, r_w)
                 best_t = (x_w, z_w, r_w, obj_w) if (np.isfinite(obj_w) and obj_w < cur_obj) else None
                 try:
-                    H_new = self._multi_energy_jacobian_sparse(x_w)[rows]
+                    H_new = _jac_rows_fast(x_w)
                     if not is_sparse_matrix(H_new) or int(H_new.shape[1]) != n_me_state:
                         if best_t is None or best_t[3] > cur_obj * 0.995:
                             me_so2_gp_fail_streak += 1
@@ -5149,7 +5378,7 @@ class MultiEnergyEstimatorMixin:
                             H = cached_H
                             cached_H = None
                         else:
-                            H = self._multi_energy_jacobian_sparse(x)[rows]
+                            H = _jac_rows_fast(x)
                         H_mgm = H
                         if is_sparse_matrix(H) and H.nnz > 0 and me_state_scales.size == int(H.shape[1]):
                             H_csr_m = H if getattr(H, "format", None) == "csr" else H.tocsr()
@@ -5231,7 +5460,7 @@ class MultiEnergyEstimatorMixin:
                             H = cached_H
                             cached_H = None
                         else:
-                            H = self._multi_energy_jacobian_sparse(x)[rows]
+                            H = _jac_rows_fast(x)
                     try:
                         _me_solve_state["fallback_damping"] = 0.0
                         dx, rhs, diag_g = _solve_me_step(H, residual, step_damping)
@@ -5934,7 +6163,7 @@ class MultiEnergyEstimatorMixin:
                         cand_h_sync, step_h_sync, res_h_sync = best_core_cand
                         th_cols_sync = np.flatnonzero(me_th_col_mask)
                         if th_cols_sync.size > 0:
-                            H_sync_full = self._multi_energy_jacobian_sparse(cand_h_sync)[rows]
+                            H_sync_full = _jac_rows_fast(cand_h_sync)
                             d_th = _solve_me_thermal_subspace(H_sync_full, res_h_sync, th_cols_sync)
                             if d_th is not None and np.all(np.isfinite(d_th)):
                                 # 严格限幅防近零流盲节点温度飞升
@@ -6000,7 +6229,7 @@ class MultiEnergyEstimatorMixin:
                             _z_gp0 = self._evaluate_multi_energy(_cand_gp_me0)[rows]
                             _r_gp0 = np.empty_like(candidate_residual)
                             self._multi_energy_measurement_residual(_z_gp0, measurement_rows=rows, out=_r_gp0)
-                            _H_gp_me = self._multi_energy_jacobian_sparse(_cand_gp_me0)[rows]
+                            _H_gp_me = _jac_rows_fast(_cand_gp_me0)
                             _d_th_gp = _solve_me_thermal_subspace(_H_gp_me, _r_gp0, _th_gp_cols_me)
                             if _d_th_gp is None or _d_th_gp.size != _th_gp_cols_me.size or not np.all(np.isfinite(_d_th_gp)):
                                 continue
@@ -6083,7 +6312,7 @@ class MultiEnergyEstimatorMixin:
                             _sec_me_set.append(_fest_pc)
                     if _sec_me_set:
                         try:
-                            _H_sec_me = self._multi_energy_jacobian_sparse(_x_pc_base)[rows]
+                            _H_sec_me = _jac_rows_fast(_x_pc_base)
                             _r_pc_base = residual if (not accepted) else (
                                 self._multi_energy_measurement_residual(
                                     self._evaluate_multi_energy(_x_pc_base)[rows], measurement_rows=rows
@@ -6424,7 +6653,7 @@ class MultiEnergyEstimatorMixin:
                     _th_vp_cols = np.flatnonzero(me_th_col_mask)
                     if _th_vp_cols.size > 0:
                         try:
-                            _H_vp_all = self._multi_energy_jacobian_sparse(x)[rows]
+                            _H_vp_all = _jac_rows_fast(x)
                             _d_vp = _solve_me_thermal_subspace(_H_vp_all, residual, _th_vp_cols)
                             if _d_vp is not None and _d_vp.size == _th_vp_cols.size and np.all(np.isfinite(_d_vp)):
                                     _vp_rel = float(np.max(np.abs(_d_vp) / me_fixed_scale[_th_vp_cols]))
@@ -7560,7 +7789,7 @@ class MultiEnergyEstimatorMixin:
             # 若未在最终点求雅可比且需要诊断，则在最终点补求 H 与 gain（无阻尼收敛时直接复用 aat 因子）
             if not evaluated_at_final_x:
                 if final_diagnostics or H is None:
-                    H = self._multi_energy_jacobian_sparse(x)[rows]
+                    H = _jac_rows_fast(x)
                     gain = None
             _me_fac_exact_full_h = bool(
                 _huber_irls_k is None

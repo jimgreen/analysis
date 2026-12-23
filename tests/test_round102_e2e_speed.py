@@ -177,10 +177,13 @@ def test_pack_fixed_width_cols_to_csc_0ulp_and_dup_fallback(monkeypatch):
     dat, idx, ip = res
     mat_nat = build_canonical_csc_fast(dat, idx, ip, (120, m), has_sorted_indices=True, has_canonical_format=True)
 
-    # 2) 同列重复行号必须返回 None 触发标准 COO+sum_duplicates 回退
+    # 2) R104 起同列重复行号由原生核按原序原位累加合并，与标准 COO+sum_duplicates 逐位一致
     r_dup = r0.copy()
     r_dup[7] = r1[7]
-    assert pack_fixed_width_cols_to_csc_native((r0, r_dup, r2, r3), (v0, v1, v2, v3)) is None
+    res_dup = pack_fixed_width_cols_to_csc_native((r0, r_dup, r2, r3), (v0, v1, v2, v3))
+    assert res_dup is not None
+    mat_dup = build_canonical_csc_fast(*res_dup, (120, m), has_sorted_indices=True, has_canonical_format=True)
+    assert np.isclose(mat_dup[int(r0[0]), 0], v0[0] + v1[0], rtol=0.0, atol=0.0) or (v1[0] == 0.0 and mat_dup[int(r0[0]), 0] == v0[0])
 
     # 3) 端到端对比 build_ac_branch_current_curvature_columns 原生 vs 纯 Python（SE_NATIVE_KERNELS=off）
     n_bus = 36

@@ -2381,10 +2381,13 @@ def _row_weighted_sparse_matrix(matrix, weight: np.ndarray):
         and IS_NATIVE_KERNELS_AVAILABLE()
         and NATIVE_ROW_SCALE_CSR_DATA(matrix_csr.indptr, matrix_csr.data[:nnz_h], weight_raw, weighted_data)
     ):
-        return SP_CSR_MATRIX(
-            (weighted_data, matrix_csr.indices[:nnz_h], matrix_csr.indptr),
-            shape=matrix_csr.shape,
-            copy=False,
+        return build_canonical_csr_fast(
+            weighted_data,
+            matrix_csr.indices[:nnz_h],
+            matrix_csr.indptr,
+            matrix_csr.shape,
+            has_sorted_indices=bool(getattr(matrix_csr, "has_sorted_indices", True)),
+            has_canonical_format=bool(getattr(matrix_csr, "has_canonical_format", True)),
         )
     row_index = _csr_row_index_for_data(matrix_csr)
     # 快速路径：全部行权重严格正且有限时，直接原地乘法，避免两次大数组 np.where 拷贝
@@ -2396,10 +2399,13 @@ def _row_weighted_sparse_matrix(matrix, weight: np.ndarray):
         # 先屏蔽零权行数据再相乘，杜绝 0.0 * Inf = NaN 污染正规阵；按 indptr[-1] 切片防预分配过长缓冲
         safe_data = np.where(w_entries > 0.0, matrix_csr.data[:nnz_h], 0.0)
         np.multiply(safe_data, w_entries, out=weighted_data)
-    return SP_CSR_MATRIX(
-        (weighted_data, matrix_csr.indices[:nnz_h], matrix_csr.indptr),
-        shape=matrix_csr.shape,
-        copy=False,
+    return build_canonical_csr_fast(
+        weighted_data,
+        matrix_csr.indices[:nnz_h],
+        matrix_csr.indptr,
+        matrix_csr.shape,
+        has_sorted_indices=bool(getattr(matrix_csr, "has_sorted_indices", True)),
+        has_canonical_format=bool(getattr(matrix_csr, "has_canonical_format", True)),
     )
 
 
@@ -16961,15 +16967,18 @@ def _polish_electric_projection(
     active = weights > 0.0
     all_active = bool(np.all(active))
     w_act = weights if all_active else np.ascontiguousarray(weights[active], dtype=np.float64)
+    cost_buf = np.empty(w_act.size, dtype=np.float64)
 
     def _as_csr_nocopy(mat):
         return mat if getattr(mat, "format", None) == "csr" else SP_CSR_MATRIX(mat)
 
     def cost(r):
         if all_active:
-            return float(0.5 * np.dot(w_act * r, r))
+            np.multiply(w_act, r, out=cost_buf)
+            return float(0.5 * np.dot(cost_buf, r))
         ra = r[active]
-        return float(0.5 * np.dot(w_act * ra, ra))
+        np.multiply(w_act, ra, out=cost_buf)
+        return float(0.5 * np.dot(cost_buf, ra))
 
     def eq_error(r):
         return float(np.max(np.abs(r[eq]) / scales))
@@ -17049,7 +17058,7 @@ def _polish_electric_projection(
     # 保证 64 步精修全程仅执行 1 次 METIS 符号分析，避免每步因 moving 维数微变重建句柄。
     polish_solver = (
         CholmodAAtNormalEquationSolver(
-            assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
+            assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
         )
         if (has_fast_spd and columns.size >= 800)
         else None
@@ -17059,6 +17068,14 @@ def _polish_electric_projection(
         col_pos_map[columns] = np.arange(columns.size, dtype=np.int32)
     sub_tpl = None
     max_steps = 64
+    dx = np.zeros_like(x)
+    diag_buf_p = np.empty(columns.size, dtype=np.float64) if columns.size else None
+    inv_full_p = np.empty(columns.size, dtype=np.float64) if columns.size else None
+    rhs_full_p = np.empty(columns.size, dtype=np.float64) if columns.size else None
+    cur_cost: Optional[float] = None
+    eq_n = int(eq.size)
+    eq_first = int(eq[0]) if eq_n > 0 else -1
+    eq_last = int(eq[-1]) if eq_n > 0 else -1
     try:
         for attempt in range(max_steps + 1):
             if not columns.size:
@@ -17077,11 +17094,17 @@ def _polish_electric_projection(
                 and sub_tpl[1] == int(H.nnz)
                 and (
                     (not h_ip.flags.writeable and sub_tpl[2] is h_ip)
-                    or np.array_equal(sub_tpl[4], h_ip)
+                    or (
+                        (h_ip.size == 0 or (h_ip[0] == sub_tpl[4][0] and h_ip[-1] == sub_tpl[4][-1]))
+                        and np.array_equal(sub_tpl[4], h_ip)
+                    )
                 )
                 and (
                     (not h_idx.flags.writeable and sub_tpl[3] is h_idx)
-                    or np.array_equal(sub_tpl[5], h_idx)
+                    or (
+                        (h_idx.size == 0 or (h_idx[0] == sub_tpl[5][0] and h_idx[-1] == sub_tpl[5][-1]))
+                        and np.array_equal(sub_tpl[5], h_idx)
+                    )
                 )
             )
             if not tpl_hit:
@@ -17142,9 +17165,8 @@ def _polish_electric_projection(
             rhs = root_w * res[rows_idx]
             diag = None
             if NATIVE_AAT_DIAG_PAIR is not None and IS_NATIVE_KERNELS_AVAILABLE():
-                diag_buf = np.empty(columns.size, dtype=np.float64)
-                if NATIVE_AAT_DIAG_PAIR(sub_c_new, a_data, None, int(columns.size), diag_buf, None):
-                    diag = diag_buf
+                if NATIVE_AAT_DIAG_PAIR(sub_c_new, a_data, None, int(columns.size), diag_buf_p, None):
+                    diag = diag_buf_p
             if diag is None:
                 diag = np.bincount(sub_c_new, weights=a_data * a_data, minlength=columns.size)
             A = build_canonical_csr_fast(
@@ -17158,12 +17180,13 @@ def _polish_electric_projection(
             grad = np.asarray(A.T @ rhs, dtype=np.float64).ravel()
             step = np.divide(grad, diag, out=np.zeros_like(grad), where=diag > 0)
             # The projected coordinate decrease accounts for active V/angle bounds.
-            dx = np.zeros_like(x)
+            dx.fill(0.0)
             dx[columns] = step
             if clip is not None:
                 step = (clip(x, x + dx) - x)[columns]
             drops = (grad - 0.5 * diag * step) * step
-            before = cost(res)
+            before = cost(res) if cur_cost is None else cur_cost
+            cur_cost = before
             check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
             if check.free_relative_drop <= 1.0e-14 or attempt == max_steps:
                 break
@@ -17187,9 +17210,9 @@ def _polish_electric_projection(
                     try:
                         # 保留只读固定稀疏结构 (sub_c_new, a_indptr) 不变，直接缩放数据并利用
                         # rhs_full[moving] = grad[moving] * inv 跳过构造 B 矩阵，64 步全程 0 重分析且命中 O(1) 缓存
-                        inv_full = np.zeros(columns.size, dtype=np.float64)
-                        inv_full[moving] = inv
-                        at_data = a_data * inv_full[sub_c_new]
+                        inv_full_p.fill(0.0)
+                        inv_full_p[moving] = inv
+                        at_data = a_data * inv_full_p[sub_c_new]
                         B_full_T = build_canonical_csc_fast(
                             at_data,
                             sub_c_new,
@@ -17198,11 +17221,12 @@ def _polish_electric_projection(
                             has_sorted_indices=True,
                             has_canonical_format=True,
                         )
-                        rhs_full = np.zeros(columns.size, dtype=np.float64)
-                        rhs_full[moving] = grad[moving] * inv
+                        B_full_T._aat_assembly_version = _next_aat_assembly_version()
+                        rhs_full_p.fill(0.0)
+                        rhs_full_p[moving] = grad[moving] * inv
                         du_full, _ = polish_solver.solve(
                             B_full_T,
-                            rhs_full,
+                            rhs_full_p,
                             return_factor_diag=False,
                             damping=1.0e-10,
                             allow_slow_fallback=False,
@@ -17226,26 +17250,50 @@ def _polish_electric_projection(
             # direction, try the strongest feasible single coordinate with backtracking.
             accepted_polish = False
             res_eq_cur = res[eq]
+            eq_v0 = res_eq_cur[0] if eq_n > 0 else 0.0
+            eq_v1 = res_eq_cur[-1] if eq_n > 0 else 0.0
             for factor in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
                 candidate = trial(factor * dx)
-                if (candidate is not None and np.array_equal(candidate[2][eq], res_eq_cur)
-                        and cost(candidate[2]) < before):
-                    x, ze, res = candidate
-                    H = _as_csr_nocopy(jacobian(x))
-                    accepted_polish = True
-                    break
+                if candidate is not None:
+                    r_cand = candidate[2]
+                    if (
+                        eq_n == 0
+                        or (
+                            r_cand[eq_first] == eq_v0
+                            and r_cand[eq_last] == eq_v1
+                            and np.array_equal(r_cand[eq], res_eq_cur)
+                        )
+                    ):
+                        cand_cost = cost(r_cand)
+                        if cand_cost < before:
+                            x, ze, res = candidate
+                            cur_cost = cand_cost
+                            H = _as_csr_nocopy(jacobian(x))
+                            accepted_polish = True
+                            break
             if not accepted_polish:
                 i = int(np.argmax(drops))
                 dx.fill(0)
                 dx[columns[i]] = step[i]
                 for factor in (1.0, 0.5, 0.25, 0.125):
                     candidate = trial(factor * dx)
-                    if (candidate is not None and np.array_equal(candidate[2][eq], res_eq_cur)
-                            and cost(candidate[2]) < before):
-                        x, ze, res = candidate
-                        H = _as_csr_nocopy(jacobian(x))
-                        accepted_polish = True
-                        break
+                    if candidate is not None:
+                        r_cand = candidate[2]
+                        if (
+                            eq_n == 0
+                            or (
+                                r_cand[eq_first] == eq_v0
+                                and r_cand[eq_last] == eq_v1
+                                and np.array_equal(r_cand[eq], res_eq_cur)
+                            )
+                        ):
+                            cand_cost = cost(r_cand)
+                            if cand_cost < before:
+                                x, ze, res = candidate
+                                cur_cost = cand_cost
+                                H = _as_csr_nocopy(jacobian(x))
+                                accepted_polish = True
+                                break
             if not accepted_polish:
                 break
     finally:

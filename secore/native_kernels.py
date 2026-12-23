@@ -26,6 +26,8 @@ _FN_BOUND_MOD = None
 _FN_SCATTER_CHUNK = None
 _FN_COMPLEX_VOLTAGE = None
 _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
+_FN_EVAL_FLUID_CLASSIC_PASSIVE = None
+_FN_PACK_FIXED_WIDTH_COLS = None
 _NATIVE_STATS_LOCK = threading.Lock()
 _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
@@ -112,6 +114,7 @@ def check_native_source_match(native_mod, expected: Optional[str] = None) -> Tup
 def _init_native_module() -> bool:
     global _NATIVE_MOD, _NATIVE_READY, _NATIVE_INIT_DONE
     global _FN_BOUND_MOD, _FN_SCATTER_CHUNK, _FN_COMPLEX_VOLTAGE, _FN_UPPER_CSR_TO_SYM_CSC_MAP
+    global _FN_EVAL_FLUID_CLASSIC_PASSIVE, _FN_PACK_FIXED_WIDTH_COLS
     if _NATIVE_INIT_DONE:
         return _NATIVE_READY
     with _NATIVE_INIT_LOCK:
@@ -153,6 +156,8 @@ def _init_native_module() -> bool:
                 _FN_SCATTER_CHUNK = getattr(native_mod, "scatter_chunk_to_csr_data", None)
                 _FN_COMPLEX_VOLTAGE = getattr(native_mod, "complex_voltage", None)
                 _FN_UPPER_CSR_TO_SYM_CSC_MAP = getattr(native_mod, "upper_csr_to_sym_csc_map", None)
+                _FN_EVAL_FLUID_CLASSIC_PASSIVE = getattr(native_mod, "eval_fluid_classic_passive_flow", None)
+                _FN_PACK_FIXED_WIDTH_COLS = getattr(native_mod, "pack_fixed_width_cols_to_csc", None)
             else:
                 _NATIVE_MOD = None
                 _NATIVE_READY = False
@@ -160,6 +165,8 @@ def _init_native_module() -> bool:
                 _FN_SCATTER_CHUNK = None
                 _FN_COMPLEX_VOLTAGE = None
                 _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
+                _FN_EVAL_FLUID_CLASSIC_PASSIVE = None
+                _FN_PACK_FIXED_WIDTH_COLS = None
         except Exception as exc:
             _NATIVE_MOD = None
             _NATIVE_READY = False
@@ -167,6 +174,8 @@ def _init_native_module() -> bool:
             _FN_SCATTER_CHUNK = None
             _FN_COMPLEX_VOLTAGE = None
             _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
+            _FN_EVAL_FLUID_CLASSIC_PASSIVE = None
+            _FN_PACK_FIXED_WIDTH_COLS = None
             _record_native_fallback("_init_native_module", exc)
         finally:
             _NATIVE_INIT_DONE = True
@@ -887,25 +896,49 @@ def eval_fluid_classic_passive_flow_native(
     conductance: np.ndarray,
     param: float,
     mixed_mode: bool,
-) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """调用 C++17 单遍核计算无源管段本构流量及解析导数 ``(q_val, dq_ddelta)``。"""
+    *,
+    need_derivative: bool = True,
+) -> Optional[Tuple[np.ndarray, Optional[np.ndarray]]]:
+    """调用 C++17/OpenMP 核计算无源管段本构流量及可选解析导数 ``(q_val, dq_ddelta)``。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "eval_fluid_classic_passive_flow", None)
+    fn = (
+        _FN_EVAL_FLUID_CLASSIC_PASSIVE
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "eval_fluid_classic_passive_flow", None)
+    )
     if fn is None:
         return None
     try:
-        ei_c = _as_contig_int_index(ei)
-        ej_c = _as_contig_int_index(ej)
+        ei_c = (
+            ei
+            if (isinstance(ei, np.ndarray) and ei.dtype == np.int32 and ei.flags.c_contiguous and ei.ndim == 1)
+            else _as_contig_int_index(ei)
+        )
+        ej_c = (
+            ej
+            if (isinstance(ej, np.ndarray) and ej.dtype == np.int32 and ej.flags.c_contiguous and ej.ndim == 1)
+            else _as_contig_int_index(ej)
+        )
+        pot_c = (
+            potential
+            if (isinstance(potential, np.ndarray) and potential.dtype == np.float64 and potential.flags.c_contiguous and potential.ndim == 1)
+            else np.ascontiguousarray(potential, dtype=np.float64)
+        )
+        cond_c = (
+            conductance
+            if (isinstance(conductance, np.ndarray) and conductance.dtype == np.float64 and conductance.flags.c_contiguous and conductance.ndim == 1)
+            else np.ascontiguousarray(conductance, dtype=np.float64)
+        )
         m = int(ei_c.size)
         q_out = np.empty(m, dtype=np.float64)
-        dq_out = np.empty(m, dtype=np.float64)
+        dq_out = np.empty(m, dtype=np.float64) if need_derivative else None
         ok = bool(
             fn(
-                np.ascontiguousarray(potential, dtype=np.float64),
+                pot_c,
                 ei_c,
                 ej_c,
-                np.ascontiguousarray(conductance, dtype=np.float64),
+                cond_c,
                 q_out,
                 dq_out,
                 float(param),
@@ -1680,13 +1713,14 @@ def pack_fixed_width_cols_to_csc_native(
     rows_tuple: Tuple[np.ndarray, ...],
     vals_tuple: Tuple[np.ndarray, ...],
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """调用无 GIL C++17 栈上插入排序核将 1-6 元固定宽度列直接打包为规范有序 CSC 三数组。
-
-    若任意列存在重复行号返回 ``None``（供调用方回退标准 COO+sum_duplicates）；空矩阵返回零长三数组。
-    """
+    """调用无 GIL C++17 栈上插入排序核将 1-6 元固定宽度列直接打包为规范有序 CSC 三数组（原位累加合并重复行号）。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "pack_fixed_width_cols_to_csc", None)
+    fn = (
+        _FN_PACK_FIXED_WIDTH_COLS
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "pack_fixed_width_cols_to_csc", None)
+    )
     if fn is None:
         return None
     try:
