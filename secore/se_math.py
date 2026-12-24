@@ -3828,9 +3828,17 @@ class CholmodAAtNormalEquationSolver:
         self._scaled_metric_cache = None
 
     def _reset_pardiso(self) -> None:
-        # 仅解除当前求解器对因子的引用，避免提前 close() 销毁外部（如 prev_cholmod_factor / WoodburyRemovalSolver）
-        # 仍在复用的有效句柄；当引用计数归零时由 MKLPardisoFactor.__del__ 自动调用 phase=-1 释放内存。
+        # 仅当无外部对象（如 prev_cholmod_factor / WoodburyRemovalSolver）持有该因子时，
+        # 立即将其符号核归还进程级 LRU 池供下个求解器秒借复用；否则仅解除本实例引用，待外部释放时由 __del__ 归池。
+        fac = self._pardiso_factor
         self._pardiso_factor = None
+        if fac is not None and hasattr(fac, "release_to_pool"):
+            try:
+                # 仅 fac 局部变量与 getrefcount 参数两处引用时，确认已无任何外部存活持有者
+                if sys.getrefcount(fac) <= 2:
+                    fac.release_to_pool()
+            except Exception:
+                pass
         self._pardiso_upper_pattern = None
         self._pardiso_last_a_key = None
         if self._partition_solver is not None:
@@ -6048,7 +6056,11 @@ def newton_lookahead_residual(
         # 大规模正规方程优先走多核 MKL PARDISO / CHOLMOD（跳过单线程 SuperLU 3.7s 分解瓶颈），
         # 无论上游是否预传 gain_pu，均直接从 H_w.T 走对称正定多核分解，仅非正定/奇异时回退至平衡 SuperLU。
         if n_cols >= 400 and is_aat_normal_solver_available():
-            la_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+            la_solver = CholmodAAtNormalEquationSolver(
+                assume_fixed_pattern=False,
+                ordering_method="auto",
+                two_level_factorization=True,
+            )
             try:
                 du_fast, _ = la_solver.solve(
                     H_w.T.tocsc(),
@@ -17138,6 +17150,12 @@ def _polish_electric_projection(
     eq_n = int(eq.size)
     eq_first = int(eq[0]) if eq_n > 0 else -1
     eq_last = int(eq[-1]) if eq_n > 0 else -1
+    polish_stall_streak = 0
+    best_polish_drop = float("inf")
+    chord_ready = False
+    chord_frozen_steps = 0
+    chord_prev_moving: Optional[np.ndarray] = None
+    chord_inv: Optional[np.ndarray] = None
     try:
         for attempt in range(max_steps + 1):
             if not columns.size:
@@ -17250,8 +17268,14 @@ def _polish_electric_projection(
             before = cost(res) if cur_cost is None else cur_cost
             cur_cost = before
             check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
-            if check.free_relative_drop <= 1.0e-14 or attempt == max_steps:
+            if check.free_relative_drop <= 1.0e-12 or attempt == max_steps:
                 break
+            if polish_stall_streak >= 2 and check.free_relative_drop <= 1.0e-8:
+                # 已领先工程验收红线 (1e-6) 两数量级以上，且连续出现边界锯齿/回溯停滞或微幅平台，优雅终止
+                break
+            prev_best_drop = best_polish_drop
+            if check.free_relative_drop < best_polish_drop:
+                best_polish_drop = check.free_relative_drop
 
             # Solve a scaled Gauss-Newton step for all unpinned states together.
             # Avoid materializing the normal matrix for very dense local couplings.
@@ -17264,14 +17288,40 @@ def _polish_electric_projection(
                 B.eliminate_zeros()
                 widths = np.diff(B.indptr).astype(np.int64)
                 use_lsmr = bool(widths @ widths > 8_000_000)
+            used_chord_step = False
             if use_lsmr:
+                chord_ready = False
                 du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
             else:
                 du = None
-                if polish_solver is not None and int(columns.size) >= 800:
+                if (
+                    chord_ready
+                    and polish_solver is not None
+                    and int(columns.size) >= 800
+                    and chord_frozen_steps < 3
+                    and check.free_relative_drop <= 1.0e-5
+                    and chord_prev_moving is not None
+                    and chord_inv is not None
+                    and np.array_equal(moving, chord_prev_moving)
+                ):
+                    # Chord-Newton 冻结因子纯回代：近解处直接复用上步已分解 PARDISO 因子做 phase=33 纯回代
+                    try:
+                        rhs_full_p.fill(0.0)
+                        rhs_full_p[moving] = grad[moving] * chord_inv
+                        du_c = polish_solver.solve_with_cached_factor(rhs_full_p)
+                        if du_c is not None and du_c.size == int(columns.size) and np.all(np.isfinite(du_c)):
+                            du_try = du_c[moving]
+                            # 严格下降性校验：grad^T (inv * du) > 0
+                            if float(np.dot(grad[moving], chord_inv * du_try)) > 0.0:
+                                du = du_try
+                                used_chord_step = True
+                    except Exception:
+                        du = None
+                        chord_ready = False
+                if du is None and polish_solver is not None and int(columns.size) >= 800:
                     try:
                         # 保留只读固定稀疏结构 (sub_c_new, a_indptr) 不变，直接缩放数据并利用
-                        # rhs_full[moving] = grad[moving] * inv 跳过构造 B 矩阵，64 步全程 0 重分析且命中 O(1) 缓存
+                        # rhs_full[moving] = grad[moving] * inv 跳过构造 B 矩阵，全程 0 重分析且命中 O(1) 缓存
                         inv_full_p.fill(0.0)
                         inv_full_p[moving] = inv
                         at_data = (
@@ -17302,9 +17352,15 @@ def _polish_electric_projection(
                         )
                         if du_full.size == int(columns.size) and np.all(np.isfinite(du_full)):
                             du = du_full[moving]
+                            chord_ready = True
+                            chord_frozen_steps = 0
+                            chord_prev_moving = moving.copy()
+                            chord_inv = inv.copy()
                     except Exception:
                         du = None
+                        chord_ready = False
                 if du is None:
+                    chord_ready = False
                     if B is None:
                         B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
                     normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
@@ -17313,10 +17369,11 @@ def _polish_electric_projection(
                     except (RuntimeError, np.linalg.LinAlgError):
                         du = SP_LSMR(B, rhs, damp=1e-5, atol=1e-12, btol=1e-12, maxiter=100)[0]
             dx.fill(0)
-            dx[columns[moving]] = inv * du
+            dx[columns[moving]] = (chord_inv if used_chord_step else inv) * du
             # Backtrack against the actual nonlinear residual. On a poor joint
             # direction, try the strongest feasible single coordinate with backtracking.
             accepted_polish = False
+            accepted_factor_p = 0.0
             res_eq_cur = res[eq]
             eq_v0 = res_eq_cur[0] if eq_n > 0 else 0.0
             eq_v1 = res_eq_cur[-1] if eq_n > 0 else 0.0
@@ -17338,8 +17395,85 @@ def _polish_electric_projection(
                             cur_cost = cand_cost
                             H = _as_csr_nocopy(jacobian(x))
                             accepted_polish = True
+                            accepted_factor_p = factor
                             break
+            if (not accepted_polish) and used_chord_step and polish_solver is not None:
+                # 冻结回代方向未能下降：立即失效冻结因子并当轮重做精确分解，确保不因 Chord 近似早退
+                chord_ready = False
+                chord_frozen_steps = 0
+                try:
+                    inv_full_p.fill(0.0)
+                    inv_full_p[moving] = inv
+                    at_data = (
+                        NATIVE_SCALE_DATA_BY_INDICES(sub_c_new, a_data, inv_full_p)
+                        if (NATIVE_SCALE_DATA_BY_INDICES is not None and IS_NATIVE_KERNELS_AVAILABLE())
+                        else None
+                    )
+                    if at_data is None:
+                        at_data = a_data * inv_full_p[sub_c_new]
+                    B_full_T = build_canonical_csc_fast(
+                        at_data,
+                        sub_c_new,
+                        a_indptr,
+                        (int(columns.size), int(rows_idx.size)),
+                        has_sorted_indices=True,
+                        has_canonical_format=True,
+                    )
+                    B_full_T._aat_assembly_version = _next_aat_assembly_version()
+                    rhs_full_p.fill(0.0)
+                    rhs_full_p[moving] = grad[moving] * inv
+                    du_full, _ = polish_solver.solve(
+                        B_full_T,
+                        rhs_full_p,
+                        return_factor_diag=False,
+                        damping=1.0e-10,
+                        allow_slow_fallback=False,
+                        auto_scale=False,
+                    )
+                    if du_full.size == int(columns.size) and np.all(np.isfinite(du_full)):
+                        dx.fill(0)
+                        dx[columns[moving]] = inv * du_full[moving]
+                        for factor in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
+                            candidate = trial(factor * dx)
+                            if candidate is not None:
+                                r_cand = candidate[2]
+                                if (
+                                    eq_n == 0
+                                    or (
+                                        r_cand[eq_first] == eq_v0
+                                        and r_cand[eq_last] == eq_v1
+                                        and np.array_equal(r_cand[eq], res_eq_cur)
+                                    )
+                                ):
+                                    cand_cost = cost(r_cand)
+                                    if cand_cost < before:
+                                        x, ze, res = candidate
+                                        cur_cost = cand_cost
+                                        H = _as_csr_nocopy(jacobian(x))
+                                        accepted_polish = True
+                                        accepted_factor_p = factor
+                                        break
+                except Exception:
+                    pass
+            if accepted_polish:
+                if used_chord_step:
+                    if accepted_factor_p >= 0.5:
+                        chord_frozen_steps += 1
+                    else:
+                        chord_ready = False
+                elif accepted_factor_p < 1.0:
+                    chord_ready = False
+                step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
+                if check.free_relative_drop <= 1.0e-8 and (
+                    step_rel_drop_p <= 1.0e-9
+                    or (accepted_factor_p < 1.0 and step_rel_drop_p <= 1.0e-7)
+                    or (attempt >= 1 and check.free_relative_drop > 0.8 * prev_best_drop and step_rel_drop_p <= 1.0e-7)
+                ):
+                    polish_stall_streak += 1
+                else:
+                    polish_stall_streak = 0
             if not accepted_polish:
+                chord_ready = False
                 i = int(np.argmax(drops))
                 dx.fill(0)
                 dx[columns[i]] = step[i]
@@ -17361,6 +17495,11 @@ def _polish_electric_projection(
                                 cur_cost = cand_cost
                                 H = _as_csr_nocopy(jacobian(x))
                                 accepted_polish = True
+                                step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
+                                if check.free_relative_drop <= 1.0e-8 and step_rel_drop_p <= 1.0e-7:
+                                    polish_stall_streak += 1
+                                else:
+                                    polish_stall_streak = 0
                                 break
             if not accepted_polish:
                 break
@@ -17483,7 +17622,15 @@ def run_equilibrated_alm_manifold_projection(
         or CHOLMOD_CHOLESKY_AAT is not None
         or is_mkl_pardiso_available()
     ) and n_state >= 64
-    aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd") if use_aat else None
+    aat_solver = (
+        CholmodAAtNormalEquationSolver(
+            assume_fixed_pattern=False,
+            ordering_method="amd",
+            two_level_factorization=True,
+        )
+        if use_aat
+        else None
+    )
     ne_solver = NormalEquationSolver(assume_fixed_pattern=False)
     _alm_a_ver = 0
     orthogonal_inactive_mask: Optional[np.ndarray] = None
@@ -17555,7 +17702,15 @@ def run_equilibrated_alm_manifold_projection(
         inact = ~visited_cols
         orthogonal_inactive_mask = inact if np.any(inact) else None
 
-    sub_aat_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="amd") if use_aat else None
+    sub_aat_solver = (
+        CholmodAAtNormalEquationSolver(
+            assume_fixed_pattern=False,
+            ordering_method="amd",
+            two_level_factorization=True,
+        )
+        if use_aat
+        else None
+    )
     # 同一次投影内各求解路径上次采纳的阻尼档位（相邻外迭代最终档位高度一致，免除逐档重复数值分解）
     beta_ladder_memory: Dict[str, int] = {}
 
@@ -18230,15 +18385,14 @@ def run_equilibrated_alm_manifold_projection(
         for _s_tmp in (aat_solver, sub_aat_solver, ne_solver):
             if _s_tmp is None:
                 continue
-            _pf_tmp = getattr(_s_tmp, "_pardiso_factor", None)
-            if _pf_tmp is not None and hasattr(_pf_tmp, "close"):
-                try:
-                    _pf_tmp.close()
-                except Exception:
-                    pass
             if hasattr(_s_tmp, "_reset_pardiso"):
                 try:
                     _s_tmp._reset_pardiso()
+                except Exception:
+                    pass
+            elif getattr(_s_tmp, "_pardiso_factor", None) is not None and hasattr(_s_tmp._pardiso_factor, "close"):
+                try:
+                    _s_tmp._pardiso_factor.close()
                 except Exception:
                     pass
 

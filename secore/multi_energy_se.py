@@ -2058,7 +2058,13 @@ class MultiEnergyEstimatorMixin:
             parts.append(coupling_initial.copy())
         return np.concatenate(parts) if parts else np.asarray([], dtype=np.float64)
 
-    def _multi_energy_endpoint_runtime(self, x: np.ndarray, *, with_jacobian: bool):
+    def _multi_energy_endpoint_runtime(
+        self,
+        x: np.ndarray,
+        *,
+        with_jacobian: bool,
+        fluid_local_x: Optional[Dict[str, np.ndarray]] = None,
+    ):
         values = {}
         jacobians = {}
         fluid_phys_states = self._active_fluid_phys_states
@@ -2092,8 +2098,13 @@ class MultiEnergyEstimatorMixin:
                     jacobians[provider] = self.jacobian_sparse(local_x, el_ep_input)
             else:
                 estimator = self.fluid_estimators[provider]
-                local_x = x[self.fluid_state_slices[provider]]
+                local_x = (
+                    fluid_local_x[provider]
+                    if (fluid_local_x is not None and provider in fluid_local_x)
+                    else x[self.fluid_state_slices[provider]]
+                )
                 ps_in = fluid_phys_states.get(provider) if fluid_phys_states is not None else None
+                trusted_ps = bool(ps_in is not None and fluid_local_x is not None and provider in fluid_local_x)
                 ep_cache = getattr(self, "_me_fluid_endpoint_plan_cache", None)
                 if ep_cache is None:
                     ep_cache = {}
@@ -2111,10 +2122,20 @@ class MultiEnergyEstimatorMixin:
                     ep_plan = estimator._get_compiled_meas_plan(measurements)
                     ep_cache[provider] = (ep_key, measurements, ep_plan)
                 values[provider] = estimator.evaluate(
-                    local_x, measurements, _phys_state=ps_in, _compiled_plan=ep_plan
+                    local_x,
+                    measurements,
+                    _phys_state=ps_in,
+                    _compiled_plan=ep_plan,
+                    _trusted_phys=trusted_ps,
                 )
                 if with_jacobian:
-                    jacobians[provider] = estimator.jacobian_sparse(local_x, measurements, _phys_state=ps_in)
+                    jacobians[provider] = estimator.jacobian_sparse(
+                        local_x,
+                        measurements,
+                        _phys_state=ps_in,
+                        _compiled_plan=ep_plan,
+                        _trusted_phys=trusted_ps,
+                    )
         return values, jacobians
 
     @staticmethod
@@ -2212,20 +2233,24 @@ class MultiEnergyEstimatorMixin:
                 state[self.electric_state_slice],
                 self.active_measurements,
             )
-        fluid_phys_ev = {} if self._multi_energy_endpoint_measurements else None
+        has_ep_me = bool(self._multi_energy_endpoint_measurements)
+        fluid_phys_ev = {} if has_ep_me else None
+        fluid_lx_ev = {} if has_ep_me else None
         for name, estimator in self.fluid_estimators.items():
-            values[self.fluid_measurement_slices[name]] = estimator.evaluate(
-                state[self.fluid_state_slices[name]],
-            )
-            if fluid_phys_ev is not None and getattr(estimator, "_pipe_law_secant_q", None) is None:
-                _ps_e = getattr(estimator, "_fluid_phys_eval_cache", None)
-                if _ps_e is not None:
-                    fluid_phys_ev[name] = _ps_e
+            lx_ev = state[self.fluid_state_slices[name]]
+            values[self.fluid_measurement_slices[name]] = estimator.evaluate(lx_ev)
+            if fluid_phys_ev is not None:
+                fluid_lx_ev[name] = lx_ev
+                if getattr(estimator, "_pipe_law_secant_q", None) is None:
+                    _ps_e = getattr(estimator, "_fluid_phys_eval_cache", None)
+                    if _ps_e is not None:
+                        fluid_phys_ev[name] = _ps_e
         self._active_fluid_phys_states = fluid_phys_ev
         try:
             endpoint_values, _endpoint_jacobians = self._multi_energy_endpoint_runtime(
                 state,
                 with_jacobian=False,
+                fluid_local_x=fluid_lx_ev,
             )
         finally:
             self._active_fluid_phys_states = None
@@ -2540,13 +2565,18 @@ class MultiEnergyEstimatorMixin:
             local_blocks.append(
                 self.jacobian_sparse(state[self.electric_state_slice], self.active_measurements)
             )
-        fluid_phys_j = {} if self._multi_energy_endpoint_measurements else None
+        has_ep_j = bool(self._multi_energy_endpoint_measurements)
+        fluid_phys_j = {} if has_ep_j else None
+        fluid_lx_j = {} if has_ep_j else None
         for name, estimator in self.fluid_estimators.items():
-            local_blocks.append(estimator.jacobian_sparse(state[self.fluid_state_slices[name]]))
-            if fluid_phys_j is not None and getattr(estimator, "_pipe_law_secant_q", None) is None:
-                _ps_j = getattr(estimator, "_fluid_phys_eval_cache", None)
-                if _ps_j is not None:
-                    fluid_phys_j[name] = _ps_j
+            lx_j = state[self.fluid_state_slices[name]]
+            local_blocks.append(estimator.jacobian_sparse(lx_j))
+            if fluid_phys_j is not None:
+                fluid_lx_j[name] = lx_j
+                if getattr(estimator, "_pipe_law_secant_q", None) is None:
+                    _ps_j = getattr(estimator, "_fluid_phys_eval_cache", None)
+                    if _ps_j is not None:
+                        fluid_phys_j[name] = _ps_j
         local_jacobian = self._assemble_fast_block_diag_csr(
             local_blocks, self.multi_energy_state_count
         )
@@ -2555,6 +2585,7 @@ class MultiEnergyEstimatorMixin:
             endpoint_values, endpoint_jacobians = self._multi_energy_endpoint_runtime(
                 state,
                 with_jacobian=True,
+                fluid_local_x=fluid_lx_j,
             )
         finally:
             self._active_fluid_phys_states = None
@@ -3248,24 +3279,25 @@ class MultiEnergyEstimatorMixin:
             cpl_t_lo, cpl_t_hi = self._multi_energy_coupling_temp_bounds
             x[cpl_t_cols] = np.clip(x[cpl_t_cols], cpl_t_lo, cpl_t_hi)
         if self._multi_energy_fluid_potential_cols.size:
-            x[self._multi_energy_fluid_potential_cols] = np.maximum(
-                x[self._multi_energy_fluid_potential_cols],
-                1.0e-12,
-            )
+            pot_cols_me = self._multi_energy_fluid_potential_cols
+            pot_vals_me = x[pot_cols_me]
+            if (pot_vals_me < 1.0e-12).any():
+                x[pot_cols_me] = np.maximum(pot_vals_me, 1.0e-12)
         comp_cols = self._multi_energy_fluid_compressible_potential_cols
         if ref_x is not None and comp_cols is not None and comp_cols.size:
             # 可压缩流体（Steam/Gas, u = P^2）防穿零逐分量保正下界，避免多压级节点首步跌入 1e-12 真空奇点
-            x[comp_cols] = np.maximum(
-                x[comp_cols],
-                np.maximum(1.0e-12, 0.25 * ref_x[comp_cols]),
-            )
+            comp_vals = x[comp_cols]
+            comp_floor = np.maximum(1.0e-12, 0.25 * ref_x[comp_cols])
+            if (comp_vals < comp_floor).any():
+                x[comp_cols] = np.maximum(comp_vals, comp_floor)
         fb_cache = self._me_fluid_bounds_cache
         if fb_cache is not None:
             for sl, lo_f, hi_f, tie_fn in fb_cache:
-                x[sl] = np.clip(x[sl], lo_f, hi_f)
+                sub_x = x[sl]
+                np.clip(sub_x, lo_f, hi_f, out=sub_x)
                 # 先完成势能保正截断再施加零注入悬空子树绑定与本构恢复，保证流量与最终势能严格一致
                 if tie_fn is not None:
-                    x[sl] = tie_fn(x[sl], restore_pipe_law=restore_pipe_law)
+                    x[sl] = tie_fn(sub_x, restore_pipe_law=restore_pipe_law)
         else:
             for fname, estimator in self.fluid_estimators.items():
                 sl = self.fluid_state_slices.get(fname)

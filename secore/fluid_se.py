@@ -3316,12 +3316,12 @@ class FluidStateEstimator:
                 np.nan_to_num(np.asarray(net.source_alpha[pos_arr_g], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0),
                 0.0,
             )
-            al_eff = al_g if np.any(al_g > 0.0) else np.ones(n_g, dtype=np.float64)
-            if not np.any(np.isfinite(lo_g) | np.isfinite(hi_g)):
+            al_eff = al_g if (al_g > 0.0).any() else np.ones(n_g, dtype=np.float64)
+            if not (np.isfinite(lo_g) | np.isfinite(hi_g)).any():
                 return al_eff / float(np.sum(al_eff))
             tol_b = 1.0e-12 * np.maximum(np.abs(alloc_val), 1.0)
-            all_over_hi = np.all(np.isfinite(hi_g) & (alloc_val > hi_g + tol_b))
-            all_under_lo = np.all(np.isfinite(lo_g) & (alloc_val < lo_g - tol_b))
+            all_over_hi = bool((np.isfinite(hi_g) & (alloc_val > hi_g + tol_b)).all())
+            all_under_lo = bool((np.isfinite(lo_g) & (alloc_val < lo_g - tol_b)).all())
             if all_over_hi or all_under_lo:
                 return al_eff / float(np.sum(al_eff))
             step_g = max(1e-7, abs(target_val) * 1e-7)
@@ -4575,6 +4575,7 @@ class FluidStateEstimator:
         *,
         _phys_state: Optional[Dict[str, Any]] = None,
         _compiled_plan: Optional[Dict[str, Any]] = None,
+        _trusted_phys: bool = False,
     ) -> np.ndarray:
         if not self.prepared:
             self.prepare()
@@ -4584,13 +4585,18 @@ class FluidStateEstimator:
         if (
             _phys_state is not None
             and self._pipe_law_secant_q is None
-            and _phys_state.get("x") is not None
             and (
-                _phys_state["x"] is x
+                _trusted_phys
                 or (
-                    _phys_state["x"].shape == x.shape
-                    and (x.size == 0 or (_phys_state["x"][0] == x[0] and _phys_state["x"][-1] == x[-1]))
-                    and np.array_equal(_phys_state["x"], x)
+                    _phys_state.get("x") is not None
+                    and (
+                        _phys_state["x"] is x
+                        or (
+                            _phys_state["x"].shape == x.shape
+                            and (x.size == 0 or (_phys_state["x"][0] == x[0] and _phys_state["x"][-1] == x[-1]))
+                            and np.array_equal(_phys_state["x"], x)
+                        )
+                    )
                 )
             )
         ):
@@ -5167,7 +5173,7 @@ class FluidStateEstimator:
         he_active = w_up > 0.0
 
         row_non_inj = tbal_plan.get("row_non_injector")
-        if row_non_inj is not None and bool(np.any(row_non_inj)):
+        if row_non_inj is not None and bool(row_non_inj.any()):
             q_out = -q_in
             t_qo = np.clip(q_out / eps_q, 0.0, 1.0)
             w_out = np.where(
@@ -5184,7 +5190,7 @@ class FluidStateEstimator:
             D_sub = D_out[he_k]
             safe_D_sub = np.where(D_sub > 0.0, D_sub, 1.0)
             out_ok = (gamma_he > 0.0) & (w_out > 0.0) & (D_sub > 0.0)
-            if bool(np.any(out_ok)):
+            if bool(out_ok.any()):
                 other_coeff = np.where(out_ok, other_coeff - gamma_he * (w_out / safe_D_sub), other_coeff)
                 he_active = he_active | out_ok
             active_w = np.maximum(active_w, np.where(row_non_inj, gamma * W_out, 0.0))
@@ -5369,7 +5375,7 @@ class FluidStateEstimator:
             rm_idx = np.flatnonzero(reg_c >= 0)
             r_r = he_row[rm_idx] if rm_idx.size else np.empty(0, dtype=he_row.dtype)
             reg_c_r = reg_c[rm_idx] if rm_idx.size else np.empty(0, dtype=reg_c.dtype)
-            has_stagnant = row_non_inj is not None and bool(np.any(row_non_inj))
+            has_stagnant = row_non_inj is not None and bool(row_non_inj.any())
             topo_cache = (pm_idx, p_pos, r_p, ei_p, ej_p, rm_idx, r_r, reg_c_r, has_stagnant, {})
             tbal_plan["_jac_topo_cache"] = topo_cache
         pm_idx, p_pos, r_p, ei_p, ej_p, rm_idx, r_r, reg_c_r, use_stagnant, qcol_cache = topo_cache
@@ -5531,7 +5537,7 @@ class FluidStateEstimator:
         if passive_deriv is not None:
             p_idx = tbal_plan["he_passive_idx"]
             pm = p_idx >= 0
-            if np.any(pm):
+            if pm.any():
                 dv = df_dq[pm] * passive_deriv[p_idx[pm]]
                 r_p = he_row[pm]
                 if passive_col_base is not None:
@@ -5548,7 +5554,7 @@ class FluidStateEstimator:
                     d_parts.extend((dv, -dv))
         reg_c = tbal_plan["he_reg_col"]
         rm = reg_c >= 0
-        if np.any(rm):
+        if rm.any():
             r_parts.append(he_row[rm])
             c_parts.append(reg_c[rm])
             d_parts.append(df_dq[rm])
@@ -5725,9 +5731,11 @@ class FluidStateEstimator:
         measurements: Optional[Sequence[Measurement]] = None,
         *,
         _phys_state: Optional[Dict[str, Any]] = None,
+        _compiled_plan: Optional[Dict[str, Any]] = None,
+        _trusted_phys: bool = False,
     ) -> csr_matrix:
         active = self.active_measurements if measurements is None else measurements
-        plan = self._get_compiled_meas_plan(active)
+        plan = _compiled_plan if _compiled_plan is not None else self._get_compiled_meas_plan(active)
         net = self.network
         has_fb_j = bool(plan["fallback_items"])
         need_fd_j = bool(plan["zi_rows"].size) or (has_fb_j and bool(plan["fallback_needs_flow_deriv"]))
@@ -5735,9 +5743,21 @@ class FluidStateEstimator:
         if (
             _phys_state is not None
             and self._pipe_law_secant_q is None
-            and _phys_state.get("x") is not None
-            and np.array_equal(_phys_state["x"], x)
             and bool(_phys_state.get("has_deriv", False))
+            and (
+                _trusted_phys
+                or (
+                    _phys_state.get("x") is not None
+                    and (
+                        _phys_state["x"] is x
+                        or (
+                            _phys_state["x"].shape == x.shape
+                            and (x.size == 0 or (_phys_state["x"][0] == x[0] and _phys_state["x"][-1] == x[-1]))
+                            and np.array_equal(_phys_state["x"], x)
+                        )
+                    )
+                )
+            )
             and ((not need_fd_j) or _phys_state.get("flow_derivative") is not None)
             and ((not need_sd_j) or _phys_state.get("source_deriv_slices") is not None)
         ):

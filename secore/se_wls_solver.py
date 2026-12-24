@@ -1095,7 +1095,11 @@ def verify_tangent_kkt_converged(
                         break
                 elif local_norm_op is not None:
                     if tmp_slv is None:
-                        tmp_slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+                        tmp_slv = CholmodAAtNormalEquationSolver(
+                            assume_fixed_pattern=False,
+                            ordering_method="auto",
+                            two_level_factorization=True,
+                        )
                     dx_a, _ = tmp_slv.solve(
                         local_norm_op,
                         rhs,

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import os
 import platform
@@ -60,6 +61,163 @@ except Exception:
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_UPPER_CSR_FROM_SYM_CSR = None
     NATIVE_UPPER_CSR_TO_SYM_CSC_MAP = None
+
+
+_PARDISO_SYMBOLIC_POOL_LOCK = threading.Lock()
+_PARDISO_SYMBOLIC_POOL: "OrderedDict[Tuple[int, int, bool, int, int], List[dict]]" = OrderedDict()
+_PARDISO_SYMBOLIC_POOL_MAX_TOTAL = 8
+_PARDISO_SYMBOLIC_POOL_MIN_N = 1000
+_PARDISO_SYMBOLIC_POOL_TOTAL = 0
+_PARDISO_SYMBOLIC_POOL_STATS: Dict[str, int] = {"hits": 0, "puts": 0, "evicts": 0}
+
+
+def _symbolic_pool_key(n: int, ia: np.ndarray, ja: np.ndarray, two_level_active: bool) -> Tuple[int, int, bool, int, int]:
+    """基于 (n, nnz, two_level, crc32(ia), crc32(ja)) 构造高速无碰撞粗键（取出前仍经 array_equal 严格验证）。"""
+    return (
+        int(n),
+        int(ja.size),
+        bool(two_level_active),
+        zlib.crc32(memoryview(ia)) & 0xFFFFFFFF,
+        zlib.crc32(memoryview(ja)) & 0xFFFFFFFF,
+    )
+
+
+def _destroy_symbolic_payload(payload: dict) -> int:
+    """安全调用 MKL PARDISO phase=-1 释放被淘汰或进程退出时的符号句柄内存；返回 MKL 错误码（0 表示成功）。"""
+    pardiso_fn = payload.get("pardiso")
+    pt = payload.get("pt")
+    iparm = payload.get("iparm")
+    ia = payload.get("ia")
+    ja = payload.get("ja")
+    perm = payload.get("perm")
+    n = int(payload.get("n", 0))
+    if pardiso_fn is None or pt is None or iparm is None or ia is None or ja is None or perm is None or n <= 0:
+        return 0
+    try:
+        dummy = np.zeros(1, dtype=np.float64)
+        maxfct = ctypes.c_int32(1)
+        mnum = ctypes.c_int32(1)
+        mtype = ctypes.c_int32(2)
+        phase = ctypes.c_int32(-1)
+        n_c = ctypes.c_int32(n)
+        nrhs_c = ctypes.c_int32(1)
+        msglvl = ctypes.c_int32(0)
+        err = ctypes.c_int32(0)
+        pardiso_fn(
+            pt.ctypes.data_as(_C_VOID_P),
+            ctypes.byref(maxfct),
+            ctypes.byref(mnum),
+            ctypes.byref(mtype),
+            ctypes.byref(phase),
+            ctypes.byref(n_c),
+            dummy.ctypes.data_as(_C_DBL_P),
+            ia.ctypes.data_as(_C_INT32_P),
+            ja.ctypes.data_as(_C_INT32_P),
+            perm.ctypes.data_as(_C_INT32_P),
+            ctypes.byref(nrhs_c),
+            iparm.ctypes.data_as(_C_INT32_P),
+            ctypes.byref(msglvl),
+            dummy.ctypes.data_as(_C_DBL_P),
+            dummy.ctypes.data_as(_C_DBL_P),
+            ctypes.byref(err),
+        )
+        pt.fill(0)
+        payload["cholmod_symbolic_factor"] = None
+        return int(err.value)
+    except Exception:
+        return -999
+
+
+def _acquire_pardiso_symbolic_payload(
+    n: int,
+    ia: np.ndarray,
+    ja: np.ndarray,
+    two_level_active: bool,
+) -> Optional[dict]:
+    """从进程级 LRU 空闲句柄池原子借出严格匹配 (n, ia, ja, two_level_active) 的已分析符号句柄。"""
+    global _PARDISO_SYMBOLIC_POOL_TOTAL
+    if n < _PARDISO_SYMBOLIC_POOL_MIN_N or sys.is_finalizing():
+        return None
+    key = _symbolic_pool_key(n, ia, ja, two_level_active)
+    with _PARDISO_SYMBOLIC_POOL_LOCK:
+        bucket = _PARDISO_SYMBOLIC_POOL.get(key)
+        if not bucket:
+            return None
+        for idx in range(len(bucket) - 1, -1, -1):
+            cand = bucket[idx]
+            if (
+                cand["n"] == n
+                and cand["two_level_active"] == two_level_active
+                and np.array_equal(cand["ia"], ia)
+                and np.array_equal(cand["ja"], ja)
+            ):
+                payload = bucket.pop(idx)
+                _PARDISO_SYMBOLIC_POOL_TOTAL -= 1
+                _PARDISO_SYMBOLIC_POOL_STATS["hits"] += 1
+                if not bucket:
+                    _PARDISO_SYMBOLIC_POOL.pop(key, None)
+                else:
+                    _PARDISO_SYMBOLIC_POOL.move_to_end(key)
+                return payload
+    return None
+
+
+def _release_pardiso_symbolic_payload(payload: dict) -> bool:
+    """将洁净无外部引用的 PARDISO 符号分析句柄归还进程级 LRU 池；超限时淘汰最旧条目并销毁。"""
+    global _PARDISO_SYMBOLIC_POOL_TOTAL
+    if sys.is_finalizing() or int(payload.get("n", 0)) < _PARDISO_SYMBOLIC_POOL_MIN_N:
+        return False
+    key = _symbolic_pool_key(
+        int(payload["n"]),
+        payload["ia"],
+        payload["ja"],
+        bool(payload["two_level_active"]),
+    )
+    evicted: List[dict] = []
+    with _PARDISO_SYMBOLIC_POOL_LOCK:
+        while _PARDISO_SYMBOLIC_POOL_TOTAL >= _PARDISO_SYMBOLIC_POOL_MAX_TOTAL and _PARDISO_SYMBOLIC_POOL:
+            old_key, old_bucket = next(iter(_PARDISO_SYMBOLIC_POOL.items()))
+            if old_bucket:
+                evicted.append(old_bucket.pop(0))
+                _PARDISO_SYMBOLIC_POOL_TOTAL -= 1
+                _PARDISO_SYMBOLIC_POOL_STATS["evicts"] += 1
+            if not old_bucket:
+                _PARDISO_SYMBOLIC_POOL.pop(old_key, None)
+        bucket = _PARDISO_SYMBOLIC_POOL.get(key)
+        if bucket is None:
+            _PARDISO_SYMBOLIC_POOL[key] = [payload]
+        else:
+            bucket.append(payload)
+            _PARDISO_SYMBOLIC_POOL.move_to_end(key)
+        _PARDISO_SYMBOLIC_POOL_TOTAL += 1
+        _PARDISO_SYMBOLIC_POOL_STATS["puts"] += 1
+    for ev in evicted:
+        _destroy_symbolic_payload(ev)
+    return True
+
+
+def clear_pardiso_symbolic_pool() -> None:
+    """清空进程级 PARDISO 符号句柄池并释放全部底层 C 内存。"""
+    global _PARDISO_SYMBOLIC_POOL_TOTAL
+    to_free: List[dict] = []
+    with _PARDISO_SYMBOLIC_POOL_LOCK:
+        for bucket in _PARDISO_SYMBOLIC_POOL.values():
+            to_free.extend(bucket)
+        _PARDISO_SYMBOLIC_POOL.clear()
+        _PARDISO_SYMBOLIC_POOL_TOTAL = 0
+    for payload in to_free:
+        _destroy_symbolic_payload(payload)
+
+
+def get_pardiso_symbolic_pool_stats() -> Dict[str, int]:
+    """返回进程级 PARDISO 符号句柄池的命中/归还/淘汰与当前驻留计数。"""
+    with _PARDISO_SYMBOLIC_POOL_LOCK:
+        out = dict(_PARDISO_SYMBOLIC_POOL_STATS)
+        out["size"] = int(_PARDISO_SYMBOLIC_POOL_TOTAL)
+        return out
+
+
+atexit.register(clear_pardiso_symbolic_pool)
 
 
 def _build_canonical_csc_local(
@@ -1371,6 +1529,21 @@ class MKLPardisoFactor:
         self._cholmod_symbolic_ordering: Optional[str] = None
         self._cholmod_sym_csc_map = None
         self._diag_idx: Optional[np.ndarray] = None
+        # 优先从进程级 LRU 符号句柄池借出严格同结构句柄，直接跳过昂贵的串行 METIS + phase=11 符号分析（0-ULP 等价）
+        pooled = _acquire_pardiso_symbolic_payload(self._n, self._ia, self._ja, self._two_level_active)
+        if pooled is not None:
+            self._pt = pooled["pt"]
+            self._iparm = pooled["iparm"]
+            self._perm = pooled["perm"]
+            self._perm_valid = bool(pooled["perm_valid"])
+            self._diag_idx = pooled["diag_idx"]
+            self._cholmod_symbolic_factor = pooled["cholmod_symbolic_factor"]
+            self._cholmod_symbolic_ordering = pooled["cholmod_symbolic_ordering"]
+            self._cholmod_sym_csc_map = pooled["cholmod_sym_csc_map"]
+            self._closed = False
+            self._pt_dirty = False
+            return
+
         self._refresh_diag_index()
         self._closed = False
 
@@ -2028,6 +2201,52 @@ class MKLPardisoFactor:
                 return None
             return None
 
+    def release_to_pool(self) -> bool:
+        """若本句柄状态洁净且规模达标，将其符号分析核归还进程级 LRU 池复用；否则直接 close() 释放。"""
+        with self._get_lock():
+            if self._closed:
+                return False
+            can_pool = (
+                not self._pt_dirty
+                and self._pardiso is not None
+                and self._n >= _PARDISO_SYMBOLIC_POOL_MIN_N
+                and not sys.is_finalizing()
+            )
+            if can_pool:
+                payload = {
+                    "n": self._n,
+                    "ia": self._ia,
+                    "ja": self._ja,
+                    "two_level_active": self._two_level_active,
+                    "pt": self._pt,
+                    "iparm": self._iparm,
+                    "perm": self._perm,
+                    "perm_valid": self._perm_valid,
+                    "diag_idx": self._diag_idx,
+                    "cholmod_symbolic_factor": self._cholmod_symbolic_factor,
+                    "cholmod_symbolic_ordering": self._cholmod_symbolic_ordering,
+                    "cholmod_sym_csc_map": self._cholmod_sym_csc_map,
+                    "pardiso": self._pardiso,
+                }
+                if _release_pardiso_symbolic_payload(payload):
+                    # 句柄所有权已移交池管理，置 _closed=True 并清空本地引用避免重复释放
+                    self._closed = True
+                    self._pt_dirty = False
+                    self._factorized = False
+                    self._numeric_version += 1
+                    self._a = None
+                    self._a_owned = False
+                    self._base_diag = None
+                    self._cholmod_materialized = None
+                    self._cholmod_symbolic_factor = None
+                    self._cholmod_symbolic_ordering = None
+                    self._cholmod_sym_csc_map = None
+                    self._upper_pattern = None
+                    self._last_aat_operand = None
+                    return True
+        self.close()
+        return False
+
     def close(self) -> None:
         with self._get_lock():
             if not self._closed:
@@ -2054,6 +2273,7 @@ class MKLPardisoFactor:
         if sys.is_finalizing():
             return
         try:
-            self.close()
+            # 引用计数归零时外部已无任何存活持有者，优先将洁净符号核安全归还进程级 LRU 池复用
+            self.release_to_pool()
         except Exception:
             pass
