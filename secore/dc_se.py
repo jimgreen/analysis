@@ -6341,7 +6341,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
         aat_solver = (
             _shared_aat_solver
             if (use_aat_normal_solver and _shared_aat_solver is not None and _shared_aat_solver.has_usable_backend())
-            else (CholmodAAtNormalEquationSolver(assume_fixed_pattern=active_measurement_run) if use_aat_normal_solver else None)
+            else (
+                CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=active_measurement_run,
+                    two_level_factorization=True,
+                )
+                if use_aat_normal_solver
+                else None
+            )
         )
 
         if verbose:
@@ -8742,7 +8749,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
             else None
         )
         init_aat_solver = (
-            CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
+            CholmodAAtNormalEquationSolver(
+                assume_fixed_pattern=True,
+                ordering_method="auto",
+                multi_solve=True,
+                two_level_factorization=True,
+            )
             if (self._aat_normal_solver_enabled() and max_remove > 0)
             else None
         )

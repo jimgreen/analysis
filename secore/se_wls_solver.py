@@ -30,6 +30,7 @@ from secore.se_math import (
     projected_box_kkt_residual,
     scale_csr_transpose_to_csc_safe,
     solve_box_pinned_normal_equations,
+    sparse_col_sq_sum,
     sparse_row_sq_sum,
 )
 
@@ -1291,7 +1292,9 @@ def run_tangent_box_newton_polish(
                         return None
                     if free_solver is None:
                         free_solver = CholmodAAtNormalEquationSolver(
-                            assume_fixed_pattern=False, ordering_method="auto"
+                            assume_fixed_pattern=False,
+                            ordering_method="auto",
+                            two_level_factorization=True,
                         )
                     dx_a, _ = free_solver.solve(
                         op,
@@ -1470,6 +1473,7 @@ def run_frozen_h0_plbfgs_polish(
     retract_fn: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
     constraint_col_mask: Optional[np.ndarray] = None,
     gp_fn: Optional[Callable[[np.ndarray, float], Any]] = None,
+    grad_fn: Optional[Callable[[np.ndarray, np.ndarray, bool], Optional[Tuple[np.ndarray, Optional[np.ndarray]]]]] = None,
     beta: float = 1.0e-2,
     max_steps: int = 40,
     max_extend_steps: int = 120,
@@ -1530,18 +1534,14 @@ def run_frozen_h0_plbfgs_polish(
     def _weighted_jac_diag(H_csr: Any, w_pos: np.ndarray, n_st: int) -> np.ndarray:
         if H_csr.nnz == 0:
             return np.zeros(n_st, dtype=np.float64)
-        H_use = H_csr
-        if not getattr(H_use, "has_canonical_format", True):
-            H_use = H_use.copy()
-            H_use.sum_duplicates()
-        nnz_h = int(H_use.indptr[-1])
-        if nnz_h == 0:
-            return np.zeros(n_st, dtype=np.float64)
-        row_w = np.repeat(w_pos, np.diff(H_use.indptr))
-        h_d = H_use.data[:nnz_h]
-        h_i = H_use.indices[:nnz_h]
-        safe_sq = np.where(row_w > 0.0, h_d * h_d, 0.0)
-        return np.bincount(h_i, weights=safe_sq * row_w, minlength=n_st)
+        dg = sparse_col_sq_sum(H_csr, w_pos)
+        if dg.size == n_st:
+            return dg
+        out_dg = np.zeros(n_st, dtype=np.float64)
+        k_cpy = min(int(dg.size), int(n_st))
+        if k_cpy > 0:
+            out_dg[:k_cpy] = dg[:k_cpy]
+        return out_dg
 
     def _single_h0_polish(
         x_in: np.ndarray,
@@ -1554,6 +1554,8 @@ def run_frozen_h0_plbfgs_polish(
             return None
         w_raw = np.asarray(weight, dtype=np.float64).ravel()
         w_pos = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
+        w_active = w_pos > 0.0
+        w_all_active = bool(np.all(w_active))
         sw = np.sqrt(w_pos)
         x_c = x_in.copy()
         z_c, r_c, o_c = eval_zr_fn(x_c)
@@ -1563,8 +1565,8 @@ def run_frozen_h0_plbfgs_polish(
         if not is_sparse_matrix(H0) or int(H0.shape[1]) != n_st or int(H0.shape[0]) != w_pos.size:
             return None
         H0_csr = H0 if getattr(H0, "format", None) == "csr" else H0.tocsr()
-        H0_safe = mask_inactive_csr_rows(H0_csr, w_pos > 0.0)
-        safe_r0 = np.where(w_pos > 0.0, r_c, 0.0)
+        H0_safe = H0_csr if w_all_active else mask_inactive_csr_rows(H0_csr, w_active)
+        safe_r0 = r_c if w_all_active else np.where(w_active, r_c, 0.0)
         rhs0 = np.asarray(H0_safe.T @ (w_pos * safe_r0), dtype=np.float64).ravel()
         dg0 = _weighted_jac_diag(H0_safe, w_pos, n_st)
         free = _active_box_free_mask(x_c, rhs0, n_st)
@@ -1582,7 +1584,11 @@ def run_frozen_h0_plbfgs_polish(
             A0 = _hstack([A0_z, E_p], format="csc")
             if cm0 is not None:
                 cm0 = np.concatenate((np.asarray(cm0, dtype=bool).ravel(), np.zeros(int(pin_idx.size), dtype=bool)))
-        slv = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
+        slv = CholmodAAtNormalEquationSolver(
+            assume_fixed_pattern=False,
+            ordering_method="auto",
+            two_level_factorization=True,
+        )
         try:
             try:
                 dx0, _ = slv.solve(
@@ -1615,7 +1621,31 @@ def run_frozen_h0_plbfgs_polish(
             hard_steps = max(base_steps, int(max_extend_steps))
             obj_hist: List[float] = [float(o_c)]
             kkt_hist: List[float] = []
-            cached_grad: Optional[Tuple[Any, np.ndarray, np.ndarray]] = (H0_csr, rhs0, dg0)
+            dg_cur: np.ndarray = dg0
+            dg_fresh: bool = True
+            cached_grad: Optional[Tuple[np.ndarray, np.ndarray, bool]] = (rhs0, dg0, True)
+
+            def _eval_grad_step(xv: np.ndarray, rv: np.ndarray, need_diag: bool) -> Optional[Tuple[np.ndarray, np.ndarray, bool]]:
+                if grad_fn is not None:
+                    res_g = grad_fn(xv, rv, need_diag)
+                    if res_g is None:
+                        return None
+                    rhs_g, dg_g = res_g
+                    if rhs_g is None or int(rhs_g.size) != n_st:
+                        return None
+                    if need_diag and dg_g is not None and int(dg_g.size) == n_st:
+                        return rhs_g, dg_g, True
+                    return rhs_g, dg_cur, False
+                Hk = jac_fn(xv)
+                if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
+                    return None
+                Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
+                Hk_safe = Hk_csr if w_all_active else mask_inactive_csr_rows(Hk_csr, w_active)
+                safe_rk = rv if w_all_active else np.where(w_active, rv, 0.0)
+                rhsk_l = np.asarray(Hk_safe.T @ (w_pos * safe_rk), dtype=np.float64).ravel()
+                if need_diag:
+                    return rhsk_l, _weighted_jac_diag(Hk_safe, w_pos, n_st), True
+                return rhsk_l, dg_cur, False
 
             def _try_polish_step(d_vec: np.ndarray, al_p: float) -> Tuple[bool, float]:
                 nonlocal x_c, z_c, r_c, o_c, improved, cached_grad
@@ -1661,17 +1691,16 @@ def run_frozen_h0_plbfgs_polish(
                     if not (still_dropping or kkt_sprinting):
                         break
                 if cached_grad is None:
-                    Hk = jac_fn(x_c)
-                    if not is_sparse_matrix(Hk) or int(Hk.shape[1]) != n_st:
+                    need_dg_step = (_step == 0) or ((_step % 8) == 0)
+                    ev_g = _eval_grad_step(x_c, r_c, need_dg_step)
+                    if ev_g is None:
                         break
-                    Hk_csr = Hk if getattr(Hk, "format", None) == "csr" else Hk.tocsr()
-                    Hk_safe = mask_inactive_csr_rows(Hk_csr, w_pos > 0.0)
-                    safe_rk = np.where(w_pos > 0.0, r_c, 0.0)
-                    rhsk = np.asarray(Hk_safe.T @ (w_pos * safe_rk), dtype=np.float64).ravel()
-                    dgk = _weighted_jac_diag(Hk_safe, w_pos, n_st)
-                    cached_grad = (Hk_safe, rhsk, dgk)
+                    rhsk, dgk, dg_fresh = ev_g
+                    if dg_fresh:
+                        dg_cur = dgk
+                    cached_grad = (rhsk, dgk, dg_fresh)
                 else:
-                    Hk_csr, rhsk, dgk = cached_grad
+                    rhsk, dgk, dg_fresh = cached_grad
                 gk = -rhsk
                 # 动态刷新活跃盒约束掩码（与 H_0 初始自由集交集保证冻结预条件器子空间相容，新贴边时清空旧割线）
                 free_step = free & _active_box_free_mask(x_c, rhsk, n_st)
@@ -1705,6 +1734,18 @@ def run_frozen_h0_plbfgs_polish(
                 ma = float(np.max(np.abs(d_dir[a_cols]))) if a_cols.size else 0.0
                 last_core_dx = max(mv, ma)
                 if endgame_mode or (last_kkt <= float(kkt_tol) and last_core_dx <= 5.0e-4):
+                    # 仅在进入早停/终局复核门控时精确刷新对角线，保障与每步现算对角线 100% 等价的 KKT 验收精度
+                    if (not dg_fresh) and (
+                        (last_kkt <= 2.0 * max(float(kkt_tol), all_kkt_lim))
+                        or (last_va_kkt <= 2.0 * va_kkt_lim)
+                    ):
+                        ev_exact = _eval_grad_step(x_c, r_c, True)
+                        if ev_exact is not None:
+                            rhsk, dgk, dg_fresh = ev_exact
+                            dg_cur = dgk
+                            cached_grad = (rhsk, dgk, True)
+                            last_va_kkt, last_kkt = _compute_va_all_kkt(rhsk, dgk, free)
+                            kkt_hist[-1] = float(last_kkt)
                     # 贴墙变量在投影步后可能需释放，早停前必须按完整活跃盒集复验 KKT；
                     # 若 full_free 相比当前收缩集 free 新增了待出墙释放变量，严禁误标 endgame_hit=True 中断外层重锚定
                     full_free = _active_box_free_mask(x_c, rhsk, n_st)
@@ -1789,17 +1830,12 @@ def run_frozen_h0_plbfgs_polish(
                 pass
         if not improved and not endgame_hit and o_c >= obj_in:
             return None
-        if cached_grad is None:
-            Hf = jac_fn(x_c)
-            if is_sparse_matrix(Hf) and int(Hf.shape[1]) == n_st:
-                Hf_csr = Hf if getattr(Hf, "format", None) == "csr" else Hf.tocsr()
-                Hf_safe = mask_inactive_csr_rows(Hf_csr, w_pos > 0.0)
-                safe_rf = np.where(w_pos > 0.0, r_c, 0.0)
-                rhsf = np.asarray(Hf_safe.T @ (w_pos * safe_rf), dtype=np.float64).ravel()
-                dgf = _weighted_jac_diag(Hf_safe, w_pos, n_st)
-                cached_grad = (Hf_safe, rhsf, dgf)
+        if cached_grad is None or (not cached_grad[2]):
+            ev_fin = _eval_grad_step(x_c, r_c, True)
+            if ev_fin is not None:
+                cached_grad = ev_fin
         if cached_grad is not None:
-            _, rhsf, dgf = cached_grad
+            rhsf, dgf, _ = cached_grad
             free_f = _active_box_free_mask(x_c, rhsf, n_st)
             last_va_kkt, last_kkt = _compute_va_all_kkt(rhsf, dgf, free_f)
             endgame_hit = bool(

@@ -7667,6 +7667,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             _cc_hm = getattr(_jb_hm, "_cached_csr_matrix", None)
             _sd_hm = _cc_hm.data.copy() if (_cc_hm is not None and hasattr(_cc_hm, "data")) else None
             accepted_hm = False
+            hom_solver = None
+            hom_curv_solver = None
+            hom_gp_solver = None
             try:
                 x_h = self.initial_state(flat=True)
                 if _hybrid_state_out_of_bounds(x_h):
@@ -7675,13 +7678,25 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 r_h = np.empty_like(residual)
                 w_base_pos = np.maximum(weight, 0.0)
                 w_meas_only_h = np.where(hyb_constraint_col_mask, 0.0, w_base_pos)
-                hom_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
-                hom_curv_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
-                hom_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                hom_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
+                )
+                hom_curv_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
+                )
+                hom_gp_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
+                )
                 n_st_h = int(self.n_state)
+                hom_gp_miss_streak = 0
+                hom_gp_cooldown = 0
 
-                def _hom_gp_h(xv: np.ndarray, w_c: np.ndarray, o_c: float):
+                def _hom_gp_h(xv: np.ndarray, w_c: np.ndarray, o_c: float, *, force: bool = False):
+                    nonlocal hom_gp_miss_streak, hom_gp_cooldown
                     if hyb_pq_cols.size == 0:
+                        return xv, None, None, o_c
+                    if (not force) and hom_gp_cooldown > 0:
+                        hom_gp_cooldown -= 1
                         return xv, None, None, o_c
                     zt = np.empty_like(z_est)
                     rt = np.empty_like(residual)
@@ -7705,17 +7720,28 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             self._measurement_residual(z, zt, measurements, out=rt)
                             op = self._weighted_objective(w_c, rt)
                             if np.isfinite(op) and op < o_c:
+                                if op <= 0.995 * o_c:
+                                    hom_gp_miss_streak = 0
+                                else:
+                                    hom_gp_miss_streak += 1
+                                    if hom_gp_miss_streak >= 3:
+                                        hom_gp_cooldown = 4
                                 return xp, zt, rt, op
+                    hom_gp_miss_streak += 1
+                    if hom_gp_miss_streak >= 3:
+                        hom_gp_cooldown = 4
                     return xv, zt, rt, o_c
 
                 for zi_cap, st_budget, st_tol_h in ((20.0, 16, 1.0e-2), (1.0e3, 16, 2.0e-3)):
+                    hom_gp_miss_streak = 0
+                    hom_gp_cooldown = 0
                     w_stage = np.where(hyb_constraint_col_mask, np.minimum(w_base_pos, zi_cap), w_base_pos)
                     sw_stage = np.sqrt(w_stage)
                     self.evaluate(x_h, measurements, out=z_h)
                     self._measurement_residual(z, z_h, measurements, out=r_h)
                     o_h = self._weighted_objective(w_stage, r_h)
                     if hyb_pq_cols.size > 0:
-                        x_g, z_g, r_g, o_g = _hom_gp_h(x_h, w_stage, o_h)
+                        x_g, z_g, r_g, o_g = _hom_gp_h(x_h, w_stage, o_h, force=True)
                         if z_g is not None and o_g < o_h:
                             x_h, z_h, r_h, o_h = x_g, z_g, r_g, o_g
                     lam_h = 0.0
@@ -7727,27 +7753,57 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         A_h = _row_weighted_sparse_matrix(H_h, sw_stage).T.tocsc()
                         rhs_h = safe_weighted_normal_rhs(H_h, w_stage, r_h)
                         use_c_h = False
+                        direct_vc_h = None
                         if has_ac_curv_specs and ac_sub is not None:
                             Vc_h, okc_h = ac_sub._build_ac_current_curvature_matrix(
                                 ac_curv_specs, x_h, r_h, w_stage, n_state=n_st_h, include_regular_ac_curv=(st_i >= 3)
                             )
                             if okc_h and Vc_h is not None:
-                                A_h = hstack([A_h, Vc_h], format="csc")
+                                can_direct_ch = bool(
+                                    n_st_h < 100000
+                                    and hom_curv_solver._should_use_pardiso(n_st_h, int(A_h.nnz), A_h)
+                                )
+                                if can_direct_ch:
+                                    direct_vc_h = Vc_h
+                                else:
+                                    A_h = hstack([A_h, Vc_h], format="csc")
                                 use_c_h = True
                         slv_h = hom_curv_solver if use_c_h else hom_solver
                         if lam_h > 0.0:
                             dm_h = sparse_col_sq_sum(H_h, w_meas_only_h)
                             df_h = np.bincount(A_h.indices, weights=A_h.data * A_h.data, minlength=n_st_h)
+                            if direct_vc_h is not None and int(direct_vc_h.nnz) > 0:
+                                df_h = df_h + np.bincount(
+                                    direct_vc_h.indices, weights=direct_vc_h.data * direct_vc_h.data, minlength=n_st_h
+                                )
                             pos_dm_h = dm_h[dm_h > 1.0e-6]
                             flr_h = 0.1 * float(np.median(pos_dm_h)) if pos_dm_h.size else 1.0
                             deff_h = np.where((dm_h <= 1.0e-6) & (df_h > 1.0e-12), np.maximum(dm_h, flr_h), np.maximum(dm_h, 1.0e-8 * df_h))
                             cs_h = np.where(df_h <= 1.0e-12, 1.0, 1.0 / np.sqrt(np.maximum(deff_h, 1.0e-12)))
                             A_sc_h = A_h.copy()
                             A_sc_h.data = A_h.data * cs_h[A_h.indices]
-                            dx_sc_h, _ = slv_h.solve(A_sc_h, rhs_h * cs_h, return_factor_diag=False, damping=lam_h, auto_scale=False)
+                            vc_sc_h = None
+                            if direct_vc_h is not None:
+                                vc_sc_h = direct_vc_h.copy()
+                                vc_sc_h.data = direct_vc_h.data * cs_h[direct_vc_h.indices]
+                            dx_sc_h, _ = slv_h.solve(
+                                A_sc_h,
+                                rhs_h * cs_h,
+                                return_factor_diag=False,
+                                damping=lam_h,
+                                auto_scale=False,
+                                extra_v_csc=vc_sc_h,
+                            )
                             dx_h = np.asarray(dx_sc_h, dtype=np.float64) * cs_h
                         else:
-                            dx_h, _ = slv_h.solve(A_h, rhs_h, return_factor_diag=False, damping=0.0, auto_scale=False)
+                            dx_h, _ = slv_h.solve(
+                                A_h,
+                                rhs_h,
+                                return_factor_diag=False,
+                                damping=0.0,
+                                auto_scale=False,
+                                extra_v_csc=direct_vc_h,
+                            )
                             dx_h = np.asarray(dx_h, dtype=np.float64)
                         if dx_h.size != n_st_h or not np.all(np.isfinite(dx_h)):
                             lam_h = min(100.0, max(lam_h * 10.0, 1.0e-3))
@@ -7823,6 +7879,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             except Exception:
                 return None
             finally:
+                for _hs_hyb in (hom_solver, hom_curv_solver, hom_gp_solver):
+                    if _hs_hyb is not None and hasattr(_hs_hyb, "_reset_pardiso"):
+                        try:
+                            _hs_hyb._reset_pardiso()
+                        except Exception:
+                            pass
                 if (
                     (not accepted_hm)
                     and _cc_hm is not None
@@ -9368,6 +9430,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         except Exception:
                             pass
                     box_pin_cache.clear()
+                    box_pin_cache["two_level_factorization"] = True
                     backtrack_streak = 0
                     micro_step_streak = 0
                     slow_micro_streak = 0
@@ -9423,35 +9486,47 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             xn[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = br * sr_p + bi * cr_p
 
                 def _safe_jac_hyb_pol(xv: np.ndarray):
-                    _jb = self._jacobian_builder
-                    _cc = getattr(_jb, "_cached_csr_matrix", None)
-                    _sd = _cc.data.copy() if (_cc is not None and hasattr(_cc, "data")) else None
-                    try:
-                        hp = self.jacobian_sparse(xv, measurements)
-                        return clone_csr_data_shallow(hp) if is_sparse_matrix(hp) else hp
-                    finally:
-                        if _cc is not None and _sd is not None and _cc.data.shape == _sd.shape:
-                            _cc.data[:] = _sd
+                    hp = self._jacobian_sparse_work(xv, measurements)
+                    return clone_csr_data_shallow(hp) if is_sparse_matrix(hp) else hp
 
-                pol_res_h = run_frozen_h0_plbfgs_polish(
-                    x,
-                    objective,
-                    weight,
-                    eval_zr_fn=_eval_zr_hyb_pol,
-                    jac_fn=_safe_jac_hyb_pol,
-                    v_cols=v_cols.astype(np.int64, copy=False),
-                    a_cols=a_cols.astype(np.int64, copy=False),
-                    v_min=v_min_bound,
-                    v_max=v_max_bound,
-                    oob_fn=_hybrid_state_out_of_bounds,
-                    wrap_angles_fn=_wrap_hyb_angles_s1,
-                    retract_fn=_retract_sw_hyb_pol if hyb_n_sw > 0 else None,
-                    constraint_col_mask=hyb_constraint_col_mask,
-                    gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_hyb(xv, xv, oc, rotate_sw=False)) if hyb_pq_cols.size > 0 else None,
-                    beta=1.0e-2,
-                    max_steps=60,
-                    memory=14,
-                )
+                _w_hp_pos = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+                _n_hp_st = int(self.n_state)
+
+                def _grad_hyb_pol(xv: np.ndarray, rv: np.ndarray, need_diag: bool):
+                    Hg = self._jacobian_sparse_work(xv, measurements)
+                    if not is_sparse_matrix(Hg) or int(Hg.shape[1]) != _n_hp_st:
+                        return None
+                    Hg_csr = Hg if getattr(Hg, "format", None) == "csr" else Hg.tocsr()
+                    rhs_g = safe_weighted_normal_rhs(Hg_csr, _w_hp_pos, rv)
+                    dg_g = sparse_col_sq_sum(Hg_csr, _w_hp_pos) if need_diag else None
+                    return rhs_g, dg_g
+
+                _cc_hp = getattr(self._jacobian_builder, "_cached_csr_matrix", None)
+                _sd_hp = _cc_hp.data.copy() if (_cc_hp is not None and hasattr(_cc_hp, "data")) else None
+                try:
+                    pol_res_h = run_frozen_h0_plbfgs_polish(
+                        x,
+                        objective,
+                        weight,
+                        eval_zr_fn=_eval_zr_hyb_pol,
+                        jac_fn=_safe_jac_hyb_pol,
+                        grad_fn=_grad_hyb_pol,
+                        v_cols=v_cols.astype(np.int64, copy=False),
+                        a_cols=a_cols.astype(np.int64, copy=False),
+                        v_min=v_min_bound,
+                        v_max=v_max_bound,
+                        oob_fn=_hybrid_state_out_of_bounds,
+                        wrap_angles_fn=_wrap_hyb_angles_s1,
+                        retract_fn=_retract_sw_hyb_pol if hyb_n_sw > 0 else None,
+                        constraint_col_mask=hyb_constraint_col_mask,
+                        gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_hyb(xv, xv, oc, rotate_sw=False)) if hyb_pq_cols.size > 0 else None,
+                        beta=1.0e-2,
+                        max_steps=60,
+                        memory=14,
+                    )
+                finally:
+                    if _cc_hp is not None and _sd_hp is not None and _cc_hp.data.shape == _sd_hp.shape:
+                        _cc_hp.data[:] = _sd_hp
                 pol_updated_x_hyb = False
                 if pol_res_h is not None:
                     x_p, z_p, r_p, o_p, kkt_p, core_dx_p = pol_res_h
@@ -9923,31 +9998,50 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 return ok_st, va_k
 
             hyb_core_eg = np.concatenate((v_cols, a_cols)).astype(np.intp, copy=False) if (v_cols.size or a_cols.size) else None
+            _w_heg_pos = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+            _n_heg_st = int(self.n_state)
+
+            def _grad_hyb_eg(xv: np.ndarray, rv: np.ndarray, need_diag: bool):
+                Hg = self._jacobian_sparse_work(xv, measurements)
+                if not is_sparse_matrix(Hg) or int(Hg.shape[1]) != _n_heg_st:
+                    return None
+                Hg_csr = Hg if getattr(Hg, "format", None) == "csr" else Hg.tocsr()
+                rhs_g = safe_weighted_normal_rhs(Hg_csr, _w_heg_pos, rv)
+                dg_g = sparse_col_sq_sum(Hg_csr, _w_heg_pos) if need_diag else None
+                return rhs_g, dg_g
+
             for _eg_reanchors in (9, 15):
-                pol_eg = run_frozen_h0_plbfgs_polish(
-                    x,
-                    float(objective),
-                    weight,
-                    eval_zr_fn=_eval_zr_hyb_eg,
-                    jac_fn=_safe_jac_hyb_eg,
-                    v_cols=v_cols.astype(np.int64, copy=False),
-                    a_cols=a_cols.astype(np.int64, copy=False),
-                    v_min=v_min_bound,
-                    v_max=v_max_bound,
-                    oob_fn=_hybrid_state_out_of_bounds,
-                    wrap_angles_fn=_wrap_hyb_angles_s1,
-                    retract_fn=_retract_sw_hyb_eg if hyb_n_sw > 0 else None,
-                    constraint_col_mask=None,
-                    gp_fn=None,
-                    beta=2.0e-2,
-                    max_steps=100,
-                    max_extend_steps=100,
-                    max_reanchors=int(_eg_reanchors),
-                    memory=20,
-                    core_cols=hyb_core_eg,
-                    endgame_mode=True,
-                    tol=self.tol,
-                )
+                _cc_heg = getattr(self._jacobian_builder, "_cached_csr_matrix", None)
+                _sd_heg = _cc_heg.data.copy() if (_cc_heg is not None and hasattr(_cc_heg, "data")) else None
+                try:
+                    pol_eg = run_frozen_h0_plbfgs_polish(
+                        x,
+                        float(objective),
+                        weight,
+                        eval_zr_fn=_eval_zr_hyb_eg,
+                        jac_fn=_safe_jac_hyb_eg,
+                        grad_fn=_grad_hyb_eg,
+                        v_cols=v_cols.astype(np.int64, copy=False),
+                        a_cols=a_cols.astype(np.int64, copy=False),
+                        v_min=v_min_bound,
+                        v_max=v_max_bound,
+                        oob_fn=_hybrid_state_out_of_bounds,
+                        wrap_angles_fn=_wrap_hyb_angles_s1,
+                        retract_fn=_retract_sw_hyb_eg if hyb_n_sw > 0 else None,
+                        constraint_col_mask=None,
+                        gp_fn=None,
+                        beta=2.0e-2,
+                        max_steps=100,
+                        max_extend_steps=100,
+                        max_reanchors=int(_eg_reanchors),
+                        memory=20,
+                        core_cols=hyb_core_eg,
+                        endgame_mode=True,
+                        tol=self.tol,
+                    )
+                finally:
+                    if _cc_heg is not None and _sd_heg is not None and _cc_heg.data.shape == _sd_heg.shape:
+                        _cc_heg.data[:] = _sd_heg
                 if pol_eg is None:
                     break
                 x_e, z_e, r_e, o_e, _k_e, cdx_e = pol_eg

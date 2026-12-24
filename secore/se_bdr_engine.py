@@ -143,7 +143,10 @@ def ensure_usable_aat_solver(
         need_rebuild = True
     if not need_rebuild:
         return solver
-    new_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=assume_fixed_pattern)
+    new_solver = CholmodAAtNormalEquationSolver(
+        assume_fixed_pattern=assume_fixed_pattern,
+        two_level_factorization=bool(getattr(solver, "two_level_factorization", False)),
+    )
     if estimator is not None:
         cur_rt = getattr(estimator, "_last_estimate_aat_runtime", None)
         plan_use = plan
@@ -1038,7 +1041,12 @@ def run_initial_robust_warmup_stage(
         # 进入 GNC 前拍摄完整电侧运行时事务快照，finally 强制恢复 _last_estimate_aat_runtime，杜绝已释放的局部句柄污染外层 BDR。
         _dom_rt_snap = snapshot_electric_bdr_runtime(estimator) if estimator is not None else None
         _dom_aat_solver = (
-            CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto", multi_solve=True)
+            CholmodAAtNormalEquationSolver(
+                assume_fixed_pattern=True,
+                ordering_method="auto",
+                multi_solve=True,
+                two_level_factorization=True,
+            )
             if shared_aat_solver is not None
             else None
         )

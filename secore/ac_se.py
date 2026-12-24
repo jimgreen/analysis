@@ -12118,6 +12118,38 @@ class ACStateEstimator(BaseElectricStateEstimator):
         frozen_polish_count = 0
         last_polish_iter = -100
 
+        def _reset_box_pin_cache() -> None:
+            """释放贴墙求解器句柄回池并清空活跃集缓存，同时完整保留两级分解与分区提示配置。"""
+            if box_pin_cache.get("solver") is not None:
+                try:
+                    box_pin_cache["solver"]._reset_pardiso()
+                except Exception:
+                    pass
+            box_pin_cache.clear()
+            box_pin_cache["two_level_factorization"] = True
+            if _part_sep_hint is not None:
+                box_pin_cache["partition_separator_hint"] = _part_sep_hint
+
+        def _make_ac_polish_grad_fn(w_raw: np.ndarray):
+            """构建冻结 H_0 P-LBFGS 抛光专用的零拷贝梯度与惰性对角回调（外层统一保护一次 CSR 缓冲）。"""
+            w_p = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
+            w_all = bool(np.all(w_p > 0.0))
+            n_st_g = int(self.n_state)
+
+            def _grad_fn(xv: np.ndarray, rv: np.ndarray, need_diag: bool):
+                Hg = self._jacobian_sparse_work(xv, measurement_plan_tables)
+                if not issparse(Hg) or int(Hg.shape[1]) != n_st_g:
+                    return None
+                Hg_csr = Hg if getattr(Hg, "format", None) == "csr" else Hg.tocsr()
+                if w_all:
+                    rhs_g = np.asarray(Hg_csr.T @ (w_p * rv), dtype=np.float64).ravel()
+                else:
+                    rhs_g = safe_weighted_normal_rhs(Hg_csr, w_p, rv)
+                dg_g = sparse_col_sq_sum(Hg_csr, w_p) if need_diag else None
+                return rhs_g, dg_g
+
+            return _grad_fn
+
         def _release_ac_local_pardiso() -> None:
             nonlocal curv_aat_solver, gp_aat_solver
             if box_pin_cache.get("solver") is not None:
@@ -12279,6 +12311,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
             _cc_hm = getattr(_jb_hm, "_cached_csr_matrix", None)
             _sd_hm = _cc_hm.data.copy() if (_cc_hm is not None and hasattr(_cc_hm, "data")) else None
             accepted_hm = False
+            hom_solver = None
+            hom_curv_solver = None
+            hom_gp_solver = None
             try:
                 x_h = self.initial_state(flat=True)
                 if _state_out_of_bounds(x_h):
@@ -12287,14 +12322,26 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 r_h = np.empty_like(residual)
                 w_base_pos = np.maximum(weight, 0.0)
                 w_meas_only_h = np.where(ac_constraint_col_mask, 0.0, w_base_pos)
-                hom_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
-                hom_curv_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=False, ordering_method="auto")
-                hom_gp_solver = CholmodAAtNormalEquationSolver(assume_fixed_pattern=True, ordering_method="auto")
+                hom_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
+                )
+                hom_curv_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
+                )
+                hom_gp_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
+                )
                 a_cols_h = np.arange(0, self.n_angle, dtype=np.int64)
                 n_st_h = int(self.n_state)
+                hom_gp_miss_streak = 0
+                hom_gp_cooldown = 0
 
-                def _hom_gp(xv: np.ndarray, w_c: np.ndarray, o_c: float):
+                def _hom_gp(xv: np.ndarray, w_c: np.ndarray, o_c: float, *, force: bool = False):
+                    nonlocal hom_gp_miss_streak, hom_gp_cooldown
                     if not ac_has_pq_block:
+                        return xv, None, None, o_c
+                    if (not force) and hom_gp_cooldown > 0:
+                        hom_gp_cooldown -= 1
                         return xv, None, None, o_c
                     zt = np.empty_like(z_est)
                     rt = np.empty_like(residual)
@@ -12318,10 +12365,21 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             self._measurement_residual(z, zt, measurement_plan_tables, out=rt)
                             op = self._weighted_objective(w_c, rt)
                             if np.isfinite(op) and op < o_c:
+                                if op <= 0.995 * o_c:
+                                    hom_gp_miss_streak = 0
+                                else:
+                                    hom_gp_miss_streak += 1
+                                    if hom_gp_miss_streak >= 3:
+                                        hom_gp_cooldown = 4
                                 return xp, zt, rt, op
+                    hom_gp_miss_streak += 1
+                    if hom_gp_miss_streak >= 3:
+                        hom_gp_cooldown = 4
                     return xv, zt, rt, o_c
 
                 for zi_cap, st_budget, st_tol_h in ((20.0, 25, 1.0e-2), (1.0e3, 25, 2.0e-3), (None, 5, 1.0e-4)):
+                    hom_gp_miss_streak = 0
+                    hom_gp_cooldown = 0
                     w_stage = (
                         np.where(ac_constraint_col_mask, np.minimum(w_base_pos, float(zi_cap)), w_base_pos)
                         if zi_cap is not None
@@ -12332,7 +12390,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     self._measurement_residual(z, z_h, measurement_plan_tables, out=r_h)
                     o_h = self._weighted_objective(w_stage, r_h)
                     if ac_has_pq_block:
-                        x_g, z_g, r_g, o_g = _hom_gp(x_h, w_stage, o_h)
+                        x_g, z_g, r_g, o_g = _hom_gp(x_h, w_stage, o_h, force=True)
                         if z_g is not None and o_g < o_h:
                             x_h, z_h, r_h, o_h = x_g, z_g, r_g, o_g
                     lam_h = 0.0
@@ -12344,27 +12402,57 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         A_h = _row_weighted_sparse_matrix(H_h, sw_stage).T.tocsc()
                         rhs_h = safe_weighted_normal_rhs(H_h, w_stage, r_h)
                         use_c_h = False
+                        direct_vc_h = None
                         if has_ac_curv_specs:
                             Vc_h, okc_h = self._build_ac_current_curvature_matrix(
                                 ac_curv_specs, x_h, r_h, w_stage, include_regular_ac_curv=(st_i >= 3)
                             )
                             if okc_h and Vc_h is not None:
-                                A_h = fast_csc_hstack_pair(A_h, Vc_h)
+                                can_direct_ch = bool(
+                                    n_st_h < 100000
+                                    and hom_curv_solver._should_use_pardiso(n_st_h, int(A_h.nnz), A_h)
+                                )
+                                if can_direct_ch:
+                                    direct_vc_h = Vc_h
+                                else:
+                                    A_h = fast_csc_hstack_pair(A_h, Vc_h)
                                 use_c_h = True
                         slv_h = hom_curv_solver if use_c_h else hom_solver
                         if lam_h > 0.0:
                             dm_h = sparse_col_sq_sum(H_h, w_meas_only_h)
                             df_h = np.bincount(A_h.indices, weights=A_h.data * A_h.data, minlength=n_st_h)
+                            if direct_vc_h is not None and int(direct_vc_h.nnz) > 0:
+                                df_h = df_h + np.bincount(
+                                    direct_vc_h.indices, weights=direct_vc_h.data * direct_vc_h.data, minlength=n_st_h
+                                )
                             pos_dm_h = dm_h[dm_h > 1.0e-6]
                             flr_h = 0.1 * float(np.median(pos_dm_h)) if pos_dm_h.size else 1.0
                             deff_h = np.where((dm_h <= 1.0e-6) & (df_h > 1.0e-12), np.maximum(dm_h, flr_h), np.maximum(dm_h, 1.0e-8 * df_h))
                             cs_h = np.where(df_h <= 1.0e-12, 1.0, 1.0 / np.sqrt(np.maximum(deff_h, 1.0e-12)))
                             A_sc_h = A_h.copy()
                             A_sc_h.data = A_h.data * cs_h[A_h.indices]
-                            dx_sc_h, _ = slv_h.solve(A_sc_h, rhs_h * cs_h, return_factor_diag=False, damping=lam_h, auto_scale=False)
+                            vc_sc_h = None
+                            if direct_vc_h is not None:
+                                vc_sc_h = direct_vc_h.copy()
+                                vc_sc_h.data = direct_vc_h.data * cs_h[direct_vc_h.indices]
+                            dx_sc_h, _ = slv_h.solve(
+                                A_sc_h,
+                                rhs_h * cs_h,
+                                return_factor_diag=False,
+                                damping=lam_h,
+                                auto_scale=False,
+                                extra_v_csc=vc_sc_h,
+                            )
                             dx_h = np.asarray(dx_sc_h, dtype=np.float64) * cs_h
                         else:
-                            dx_h, _ = slv_h.solve(A_h, rhs_h, return_factor_diag=False, damping=0.0, auto_scale=False)
+                            dx_h, _ = slv_h.solve(
+                                A_h,
+                                rhs_h,
+                                return_factor_diag=False,
+                                damping=0.0,
+                                auto_scale=False,
+                                extra_v_csc=direct_vc_h,
+                            )
                             dx_h = np.asarray(dx_h, dtype=np.float64)
                         if dx_h.size != n_st_h or not np.all(np.isfinite(dx_h)):
                             lam_h = min(100.0, max(lam_h * 10.0, 1.0e-3))
@@ -12441,6 +12529,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
             except Exception:
                 return None
             finally:
+                for _hs_ac in (hom_solver, hom_curv_solver, hom_gp_solver):
+                    if _hs_ac is not None and hasattr(_hs_ac, "_reset_pardiso"):
+                        try:
+                            _hs_ac._reset_pardiso()
+                        except Exception:
+                            pass
                 if (
                     (not accepted_hm)
                     and _cc_hm is not None
@@ -13430,12 +13524,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         tr_ctrl.reset()
                         aa_accel.reset()
                         ac_plbfgs.reset()
-                        if box_pin_cache.get("solver") is not None:
-                            try:
-                                box_pin_cache["solver"]._reset_pardiso()
-                            except Exception:
-                                pass
-                        box_pin_cache.clear()
+                        _reset_box_pin_cache()
                         backtrack_streak = 0
                         micro_step_streak = 0
                         fullstep_osc_streak = 0
@@ -13479,35 +13568,35 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         return zt, rt, float(self._weighted_objective(weight, rt))
 
                     def _safe_jac_ac_pol_e(xv: np.ndarray):
-                        _jb = self._jacobian_builder
-                        _cc = getattr(_jb, "_cached_csr_matrix", None)
-                        _sd = _cc.data.copy() if (_cc is not None and hasattr(_cc, "data")) else None
-                        try:
-                            hp = self.jacobian_sparse(xv, measurement_plan_tables)
-                            return clone_csr_data_shallow(hp) if issparse(hp) else hp
-                        finally:
-                            if _cc is not None and _sd is not None and _cc.data.shape == _sd.shape:
-                                _cc.data[:] = _sd
+                        hp = self._jacobian_sparse_work(xv, measurement_plan_tables)
+                        return clone_csr_data_shallow(hp) if issparse(hp) else hp
 
-                    pol_esc = run_frozen_h0_plbfgs_polish(
-                        x,
-                        objective,
-                        weight,
-                        eval_zr_fn=_eval_zr_ac_pol_e,
-                        jac_fn=_safe_jac_ac_pol_e,
-                        v_cols=v_cols_box.astype(np.int64, copy=False),
-                        a_cols=a_cols_pol_e,
-                        v_min=v_min_bound,
-                        v_max=v_max_bound,
-                        oob_fn=_state_out_of_bounds,
-                        wrap_angles_fn=_wrap_ac_angles_s1,
-                        retract_fn=ac_sw_retract_fn,
-                        constraint_col_mask=ac_constraint_col_mask,
-                        gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
-                        beta=_esc_beta,
-                        max_steps=40,
-                        memory=12,
-                    )
+                    _cc_pe = getattr(self._jacobian_builder, "_cached_csr_matrix", None)
+                    _sd_pe = _cc_pe.data.copy() if (_cc_pe is not None and hasattr(_cc_pe, "data")) else None
+                    try:
+                        pol_esc = run_frozen_h0_plbfgs_polish(
+                            x,
+                            objective,
+                            weight,
+                            eval_zr_fn=_eval_zr_ac_pol_e,
+                            jac_fn=_safe_jac_ac_pol_e,
+                            grad_fn=_make_ac_polish_grad_fn(weight),
+                            v_cols=v_cols_box.astype(np.int64, copy=False),
+                            a_cols=a_cols_pol_e,
+                            v_min=v_min_bound,
+                            v_max=v_max_bound,
+                            oob_fn=_state_out_of_bounds,
+                            wrap_angles_fn=_wrap_ac_angles_s1,
+                            retract_fn=ac_sw_retract_fn,
+                            constraint_col_mask=ac_constraint_col_mask,
+                            gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
+                            beta=_esc_beta,
+                            max_steps=40,
+                            memory=12,
+                        )
+                    finally:
+                        if _cc_pe is not None and _sd_pe is not None and _cc_pe.data.shape == _sd_pe.shape:
+                            _cc_pe.data[:] = _sd_pe
                     if pol_esc is not None:
                         x_pe, z_pe, r_pe, o_pe, kkt_pe, core_dx_pe = pol_esc
                         x = x_pe
@@ -14216,12 +14305,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     tr_ctrl.reset()
                     aa_accel.reset()
                     ac_plbfgs.reset()
-                    if box_pin_cache.get("solver") is not None:
-                        try:
-                            box_pin_cache["solver"]._reset_pardiso()
-                        except Exception:
-                            pass
-                    box_pin_cache.clear()
+                    _reset_box_pin_cache()
                     backtrack_streak = 0
                     micro_step_streak = 0
                     fullstep_osc_streak = 0
@@ -14307,35 +14391,35 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     return zt, rt, float(self._weighted_objective(weight, rt))
 
                 def _jac_ac_pol_safe(xv: np.ndarray):
-                    _jb_pa = self._jacobian_builder
-                    _cc_pa = getattr(_jb_pa, "_cached_csr_matrix", None)
-                    _sd_pa = _cc_pa.data.copy() if (_cc_pa is not None and hasattr(_cc_pa, "data")) else None
-                    try:
-                        H_pol_a = self.jacobian_sparse(xv, measurement_plan_tables)
-                        return clone_csr_data_shallow(H_pol_a) if issparse(H_pol_a) else H_pol_a
-                    finally:
-                        if _cc_pa is not None and _sd_pa is not None and _cc_pa.data.shape == _sd_pa.shape:
-                            _cc_pa.data[:] = _sd_pa
+                    H_pol_a = self._jacobian_sparse_work(xv, measurement_plan_tables)
+                    return clone_csr_data_shallow(H_pol_a) if issparse(H_pol_a) else H_pol_a
 
-                pol_res = run_frozen_h0_plbfgs_polish(
-                    x,
-                    objective,
-                    weight,
-                    eval_zr_fn=_eval_zr_ac_pol,
-                    jac_fn=_jac_ac_pol_safe,
-                    v_cols=v_cols_box.astype(np.int64, copy=False),
-                    a_cols=a_cols_pol,
-                    v_min=v_min_bound,
-                    v_max=v_max_bound,
-                    oob_fn=_state_out_of_bounds,
-                    wrap_angles_fn=_wrap_ac_angles_s1,
-                    retract_fn=ac_sw_retract_fn,
-                    constraint_col_mask=ac_constraint_col_mask,
-                    gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
-                    beta=_pol_beta,
-                    max_steps=45,
-                    memory=12,
-                )
+                _cc_pa = getattr(self._jacobian_builder, "_cached_csr_matrix", None)
+                _sd_pa = _cc_pa.data.copy() if (_cc_pa is not None and hasattr(_cc_pa, "data")) else None
+                try:
+                    pol_res = run_frozen_h0_plbfgs_polish(
+                        x,
+                        objective,
+                        weight,
+                        eval_zr_fn=_eval_zr_ac_pol,
+                        jac_fn=_jac_ac_pol_safe,
+                        grad_fn=_make_ac_polish_grad_fn(weight),
+                        v_cols=v_cols_box.astype(np.int64, copy=False),
+                        a_cols=a_cols_pol,
+                        v_min=v_min_bound,
+                        v_max=v_max_bound,
+                        oob_fn=_state_out_of_bounds,
+                        wrap_angles_fn=_wrap_ac_angles_s1,
+                        retract_fn=ac_sw_retract_fn,
+                        constraint_col_mask=ac_constraint_col_mask,
+                        gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
+                        beta=_pol_beta,
+                        max_steps=45,
+                        memory=12,
+                    )
+                finally:
+                    if _cc_pa is not None and _sd_pa is not None and _cc_pa.data.shape == _sd_pa.shape:
+                        _cc_pa.data[:] = _sd_pa
                 pol_updated_x_ac = False
                 if pol_res is not None:
                     x_p, z_p, r_p, o_p, kkt_p, core_dx_p = pol_res
@@ -14843,30 +14927,37 @@ class ACStateEstimator(BaseElectricStateEstimator):
 
                 def _run_eg_polish(reanchors: int) -> Tuple[bool, bool]:
                     nonlocal x, objective, final_quantities_current, converged, max_correction, factor_is_current_weights, wb_solver, gain, last_factor_x_disp
-                    pol = run_frozen_h0_plbfgs_polish(
-                        x,
-                        float(objective),
-                        weight,
-                        eval_zr_fn=_eval_zr_eg,
-                        jac_fn=_safe_jac_eg,
-                        v_cols=v_cols_box.astype(np.int64, copy=False),
-                        a_cols=a_cols_eg,
-                        v_min=v_min_bound,
-                        v_max=v_max_bound,
-                        oob_fn=_state_out_of_bounds,
-                        wrap_angles_fn=_wrap_ac_angles_s1,
-                        retract_fn=ac_sw_retract_fn,
-                        constraint_col_mask=None,
-                        gp_fn=None,
-                        beta=2.0e-2,
-                        max_steps=40,
-                        max_extend_steps=60,
-                        max_reanchors=int(reanchors),
-                        memory=16,
-                        va_end=va_end_eg,
-                        endgame_mode=True,
-                        tol=self.tol,
-                    )
+                    _cc_eg_p = getattr(self._jacobian_builder, "_cached_csr_matrix", None)
+                    _sd_eg_p = _cc_eg_p.data.copy() if (_cc_eg_p is not None and hasattr(_cc_eg_p, "data")) else None
+                    try:
+                        pol = run_frozen_h0_plbfgs_polish(
+                            x,
+                            float(objective),
+                            weight,
+                            eval_zr_fn=_eval_zr_eg,
+                            jac_fn=_safe_jac_eg,
+                            grad_fn=_make_ac_polish_grad_fn(weight),
+                            v_cols=v_cols_box.astype(np.int64, copy=False),
+                            a_cols=a_cols_eg,
+                            v_min=v_min_bound,
+                            v_max=v_max_bound,
+                            oob_fn=_state_out_of_bounds,
+                            wrap_angles_fn=_wrap_ac_angles_s1,
+                            retract_fn=ac_sw_retract_fn,
+                            constraint_col_mask=None,
+                            gp_fn=None,
+                            beta=2.0e-2,
+                            max_steps=40,
+                            max_extend_steps=60,
+                            max_reanchors=int(reanchors),
+                            memory=16,
+                            va_end=va_end_eg,
+                            endgame_mode=True,
+                            tol=self.tol,
+                        )
+                    finally:
+                        if _cc_eg_p is not None and _sd_eg_p is not None and _cc_eg_p.data.shape == _sd_eg_p.shape:
+                            _cc_eg_p.data[:] = _sd_eg_p
                     if pol is None:
                         return False, False
                     x_e, z_e, r_e, o_e, _k_e, cdx_e = pol
