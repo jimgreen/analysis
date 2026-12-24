@@ -2094,7 +2094,25 @@ class MultiEnergyEstimatorMixin:
                 estimator = self.fluid_estimators[provider]
                 local_x = x[self.fluid_state_slices[provider]]
                 ps_in = fluid_phys_states.get(provider) if fluid_phys_states is not None else None
-                values[provider] = estimator.evaluate(local_x, measurements, _phys_state=ps_in)
+                ep_cache = getattr(self, "_me_fluid_endpoint_plan_cache", None)
+                if ep_cache is None:
+                    ep_cache = {}
+                    self._me_fluid_endpoint_plan_cache = ep_cache
+                ep_key = (
+                    id(measurements),
+                    len(measurements),
+                    id(estimator.network),
+                    bool(estimator._layout_mixed),
+                )
+                ep_entry = ep_cache.get(provider)
+                if ep_entry is not None and ep_entry[0] == ep_key and ep_entry[1] is measurements:
+                    ep_plan = ep_entry[2]
+                else:
+                    ep_plan = estimator._get_compiled_meas_plan(measurements)
+                    ep_cache[provider] = (ep_key, measurements, ep_plan)
+                values[provider] = estimator.evaluate(
+                    local_x, measurements, _phys_state=ps_in, _compiled_plan=ep_plan
+                )
                 if with_jacobian:
                     jacobians[provider] = estimator.jacobian_sparse(local_x, measurements, _phys_state=ps_in)
         return values, jacobians
@@ -3518,6 +3536,7 @@ class MultiEnergyEstimatorMixin:
         _skip_terminal_alm: bool = False,
         _allow_bdr_inexact_stop: bool = False,
         _allow_curvature_stall_handoff: bool = False,
+        _trial_target_obj: Optional[float] = None,
     ) -> EstimateResult:
         _saved_fl_snaps = {
             fk_e: fest_e.snapshot_runtime_state()
@@ -3526,6 +3545,9 @@ class MultiEnergyEstimatorMixin:
         }
         _prev_me_z_rows_cache = self._me_active_z_rows_cache
         _prev_me_fluid_bounds_cache = self._me_fluid_bounds_cache
+        me_pin_cache_is_shared = True
+        me_pin_solver_cache: Dict = {}
+        aat_solver = None
         try:
             self._prepare_multi_energy_se_layout()
             # 在单次 _estimate_multi_energy 作用域内预建只读流体状态边界与绑定函数缓存（finally 自动还原），
@@ -4961,6 +4983,15 @@ class MultiEnergyEstimatorMixin:
             cycle_slow_streak = 0
             healthy_fullstep_streak = 0
             me_clamp_mono_streak = 0
+            tbal_high_damp_stall_streak = 0
+            max_damp_dead_streak = 0
+            used_me_frozen_step = False
+            x_iter_start = x
+            me_bdr_inexact_streak = 0
+            me_bdr_inexact_stopped = False
+            me_el_zi_capped = False
+            scaled_correction = np.inf
+            me_alm_skipped = False
             me_aa = AndersonAccelerator(m=5)
             me_tr_ctrl = NielsenTrustRegionController()
             shared_me_pin_cache = self._bdr_shared_pin_solver_cache
@@ -5895,7 +5926,7 @@ class MultiEnergyEstimatorMixin:
                     me_zi_softened
                     or me_mixed_refreshed
                     or _me_in_homotopy_lb
-                    or bool(locals().get("used_me_frozen_step", False))
+                    or bool(used_me_frozen_step)
                     or (me_huber_base_w is not None and not me_irls_frozen)
                     or bool(_me_solve_state.get("causal_truncated", False))
                 ):
@@ -6471,7 +6502,7 @@ class MultiEnergyEstimatorMixin:
                         ):
                             conv_tag_me[0] = True
                             converged = True
-                            last_acc_dx = locals().get("last_accepted_max_correction", None)
+                            last_acc_dx = last_accepted_max_correction
                             if last_acc_dx is not None and np.isfinite(last_acc_dx):
                                 max_correction = float(last_acc_dx)
                             elif proj_probe_me is not None and x.size > 0:
@@ -6587,7 +6618,7 @@ class MultiEnergyEstimatorMixin:
                             residual, candidate_residual = candidate_residual, residual
                             residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                             obj_change = abs(previous_objective - objective)
-                            _x_ref_post = x_iter_start if "x_iter_start" in locals() else x
+                            _x_ref_post = x_iter_start
                             if x.size:
                                 actual_abs_dx = float(np.max(np.abs(x - _x_ref_post)))
                                 actual_scaled_dx = float(np.max(np.abs(x - _x_ref_post) / np.maximum(np.abs(_x_ref_post), 1.0)))
@@ -6641,7 +6672,7 @@ class MultiEnergyEstimatorMixin:
                                     objective = _cm_obj
                                     residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                                     obj_change = abs(previous_objective - objective)
-                                    _x_ref_cm = x_iter_start if "x_iter_start" in locals() else x
+                                    _x_ref_cm = x_iter_start
                                     if x.size:
                                         actual_abs_dx = float(np.max(np.abs(x - _x_ref_cm)))
                                         actual_scaled_dx = float(np.max(np.abs(x - _x_ref_cm) / np.maximum(np.abs(_x_ref_cm), 1.0)))
@@ -6693,7 +6724,7 @@ class MultiEnergyEstimatorMixin:
                                                 objective = _vp_obj
                                                 residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
                                                 obj_change = abs(previous_objective - objective)
-                                                _x_ref_vp = x_iter_start if "x_iter_start" in locals() else x
+                                                _x_ref_vp = x_iter_start
                                                 if x.size:
                                                     actual_abs_dx = float(np.max(np.abs(x - _x_ref_vp)))
                                                     actual_scaled_dx = float(np.max(np.abs(x - _x_ref_vp) / np.maximum(np.abs(_x_ref_vp), 1.0)))
@@ -6801,6 +6832,19 @@ class MultiEnergyEstimatorMixin:
                                 healthy_fullstep_streak = 0
                                 if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
                                     min_cycle_damping = 0.0
+                            elif (
+                                min_cycle_damping >= 0.5
+                                and min_cycle_damping > singular_wall_floor
+                                and healthy_fullstep_streak >= 6
+                            ):
+                                # 过阻尼信任域平滑松弛：仅当锁死在真正高阻尼 (>=0.5) 且连续 6 步健康满步单调下降无回溯时，
+                                # 以温和几何倍率 (0.5x) 逐步下探真实曲率安全边界 λ*，打破高阻尼上百步线性龟爬，
+                                # 同时避免低阻尼 (<0.5) 精细谷底过早松弛引发重复触崖。
+                                min_cycle_damping = max(singular_wall_floor, min_cycle_damping * 0.5)
+                                force_lm_damping = min(force_lm_damping, max(min_cycle_damping * 1.5, singular_wall_floor))
+                                healthy_fullstep_streak = 0
+                                if singular_wall_floor <= 0.0 and min_cycle_damping < 1e-7:
+                                    min_cycle_damping = 0.0
                         else:
                             healthy_fullstep_streak = 0
                         if step_scale >= 0.5 or used_cross_zero_halving or (not ls_backtracked and objective < previous_objective):
@@ -6902,6 +6946,51 @@ class MultiEnergyEstimatorMixin:
                     and not used_cross_zero_halving
                     and me_prev_factor_clean_unscaled
                 )
+
+                # 单向因果截断 (tbal_causal_active) 热-水力梯度冲突早释放：
+                # 仅在单向因果截断下连续 5 步深陷高阻尼微步停滞 (damp>=50, step<1e-3) 且热平衡显著不自洽时，
+                # 提前切回完整解析雅可比，避免轻度阻尼过渡阶段过早破坏因果平滑路径。
+                if (
+                    has_tbal_causal
+                    and tbal_causal_active
+                    and step_damping >= 50.0
+                    and step_scale < 1.0e-3
+                    and obj_change <= max(1e-10, 1.0e-3 * (abs(previous_objective) + 1.0))
+                ):
+                    tbal_high_damp_stall_streak += 1
+                    if tbal_high_damp_stall_streak >= 5 and _release_tbal_causal_if_inconsistent(iteration):
+                        tbal_high_damp_stall_streak = 0
+                        continue
+                else:
+                    tbal_high_damp_stall_streak = 0
+
+                # 顶限阻尼 (5e3-1e4) 零进展平台早收敛/早切离：
+                # 仅在无截断终轮已完成 3 次无阻尼脱困试探后，若连续 12 步顶着天花板阻尼微步死停（相对目标变化 <= 1e-7），
+                # 避免原地空转数十步，按低位移认证非光滑驻点或交由外层精算/重启脱困。
+                if (
+                    _max_iter_cap is None
+                    and (not me_zi_softened)
+                    and (_huber_irls_k is None or me_irls_frozen)
+                    and step_damping >= 5.0e3
+                    and step_scale < 5.0e-4
+                    and undamped_escape_cycles >= 3
+                    and obj_change <= max(1e-12, 1.0e-7 * (abs(previous_objective) + 1.0))
+                ):
+                    max_damp_dead_streak += 1
+                    if max_damp_dead_streak >= 12 and len(me_obj_window) >= 13:
+                        _ref_md12 = float(me_obj_window[-13])
+                        _win_md12 = abs(_ref_md12 - float(objective)) / max(abs(_ref_md12), 1.0)
+                        if _win_md12 <= 1.0e-6:
+                            if (
+                                (not _allow_bdr_inexact_stop)
+                                and actual_scaled_dx <= max(1.0e-3, 1000.0 * tol_guard)
+                                and kkt_inf <= max(5.0e-2, 5000.0 * tol_guard)
+                            ):
+                                stationary = True
+                            else:
+                                break
+                else:
+                    max_damp_dead_streak = 0
 
                 # 带阻尼稳态停滞、平底谷与高阻尼非光滑脊线脱困检测（与单域流体求解器保持一致）
                 rel_obj_tol_high_damp = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
@@ -7230,7 +7319,7 @@ class MultiEnergyEstimatorMixin:
                         stationary = False
                         break
                     if step_scale < 1.0:
-                        last_acc_dx_s = locals().get("last_accepted_max_correction", None)
+                        last_acc_dx_s = last_accepted_max_correction
                         if last_acc_dx_s is not None and np.isfinite(last_acc_dx_s):
                             max_correction = float(last_acc_dx_s)
                     conv_tag_me[0] = True
@@ -7243,6 +7332,24 @@ class MultiEnergyEstimatorMixin:
 
                 if np.isfinite(objective):
                     me_obj_window.append(float(objective))
+
+                # GNC 试删目标停滞早停：仅在显式提供基准参考目标 _trial_target_obj (= _ref_obj_gm) 时启用。
+                # 严格物理死卡判据：仅当基准本身已处高粗差场 (>1000)、运行 >= 16 步、近 8 步目标几乎纹丝不动 (降幅 <= 0.1%)、
+                # 当前目标仍 >= 0.95x 基准（远未达到 0.88x 验收线）且状态仍远未收敛 (scaled_correction > 0.05) 时早退，
+                # 彻底斩断 seu_hs1_35 / dhn_3g_mm_221 / steam_gaslib135 连续 4-5 次死卡 1e5-1e9 空跑 40 步，同时零误杀。
+                if (
+                    _trial_target_obj is not None
+                    and float(_trial_target_obj) > 1000.0
+                    and (not me_zi_softened)
+                    and np.isfinite(objective)
+                    and iteration >= 16
+                    and len(me_obj_window) >= 9
+                    and float(objective) >= 0.95 * float(_trial_target_obj)
+                    and scaled_correction > 5.0e-2
+                ):
+                    _ref_tr8 = float(me_obj_window[-9])
+                    if np.isfinite(_ref_tr8) and (_ref_tr8 - float(objective)) <= 1.0e-3 * max(abs(_ref_tr8), 1.0):
+                        break
 
                 if (
                     _allow_bdr_inexact_stop
@@ -7278,7 +7385,7 @@ class MultiEnergyEstimatorMixin:
                         min_iter=12,
                         plateau_state=_bdr_plateau_state,
                     ):
-                        me_bdr_inexact_streak = locals().get("me_bdr_inexact_streak", 0) + 1
+                        me_bdr_inexact_streak += 1
                         if me_bdr_inexact_streak >= 2:
                             me_bdr_inexact_stopped = True
                             break
@@ -7392,7 +7499,7 @@ class MultiEnergyEstimatorMixin:
                 )
                 objective = self._weighted_objective(weight, residual)
                 residual_inf = float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0
-            me_bdr_was_inexact = bool(locals().get("me_bdr_inexact_stopped", False))
+            me_bdr_was_inexact = bool(me_bdr_inexact_stopped)
             if (
                 (not me_bdr_was_inexact)
                 and (not me_curv_stall_exited)
@@ -7873,7 +7980,7 @@ class MultiEnergyEstimatorMixin:
             # 若求解期启用了电侧条件数封顶，则使 gain/因子与 me_res_table.weight 严格保持同口径
             eff_res_weight = (
                 np.asarray(target_me_weight, dtype=np.float64).copy()
-                if (locals().get("me_el_zi_capped", False) and _huber_irls_k is None)
+                if (me_el_zi_capped and _huber_irls_k is None)
                 else np.asarray(self._multi_energy_weight[rows], dtype=np.float64).copy()
             )
             me_res_table.weight = eff_res_weight
@@ -7905,13 +8012,13 @@ class MultiEnergyEstimatorMixin:
                 observability=observability,
                 measurement_table=me_res_table,
                 # 收敛质量分级：联合迭代末次计算的尺度归一 GN 修正量（与主/尾部严格判据同口径）
-                final_step_rel=float(locals().get("scaled_correction", np.inf)),
+                final_step_rel=float(scaled_correction),
                 convergence_tol=float(self.tol),
                 stall_accepted=conv_tag_me[0],
             )
             result._is_multi_energy = True
             result._solver_converged = bool(converged)
-            if locals().get("me_alm_skipped", False):
+            if me_alm_skipped:
                 result._alm_skipped = True
             if me_bdr_was_inexact or (
                 _max_iter_cap is not None and not converged and iteration >= min(int(self.max_iter), max(1, int(_max_iter_cap)))
@@ -7954,15 +8061,15 @@ class MultiEnergyEstimatorMixin:
             return result
 
         except BaseException:
-            if not locals().get("me_pin_cache_is_shared", True):
-                _me_pin_exc = locals().get("me_pin_solver_cache", {}).get("solver")
+            if not me_pin_cache_is_shared:
+                _me_pin_exc = me_pin_solver_cache.get("solver")
                 if _me_pin_exc is not None and hasattr(_me_pin_exc, "_reset_pardiso"):
                     try:
                         _me_pin_exc._reset_pardiso()
                     except Exception:
                         pass
-                locals().get("me_pin_solver_cache", {}).clear()
-            _aat_exc = locals().get("aat_solver", None)
+                me_pin_solver_cache.clear()
+            _aat_exc = aat_solver
             if _aat_exc is not None and hasattr(_aat_exc, "invalidate_cached_factor"):
                 try:
                     _aat_exc.invalidate_cached_factor()
@@ -10615,6 +10722,13 @@ class MultiEnergyEstimatorMixin:
                         if (result.residual is not None and result.residual.size == rows.size)
                         else float(result.objective)
                     )
+                    # 整批试删 (_tb_gm 多条) 可能在 16-30 步才越过非光滑悬崖实现目标断崖暴降，绝不按 0.95x 提前截断；
+                    # 仅对单条备选试删 (len(_tb_gm) == 1) 传入 _ref_obj_gm 开启高粗差死卡早停，斩断重复 40 步撞墙。
+                    _trial_tgt_gm = (
+                        float(_ref_obj_gm)
+                        if (np.isfinite(_ref_obj_gm) and len(_tb_gm) == 1)
+                        else None
+                    )
                     try:
                         _tr_gm = self._estimate_multi_energy(
                             x0=_x_dom_me.copy(),
@@ -10626,6 +10740,7 @@ class MultiEnergyEstimatorMixin:
                             _max_iter_cap=min(int(self.max_iter), max(40, int(init_me_cap or 40))),
                             _skip_terminal_alm=True,
                             _allow_bdr_inexact_stop=False,
+                            _trial_target_obj=_trial_tgt_gm,
                         )
                     except BaseException:
                         _restore_me_fluid_states(_snap_gm)

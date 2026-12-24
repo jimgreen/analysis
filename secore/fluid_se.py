@@ -115,11 +115,18 @@ from secore.se_wls_solver import (
     try_anderson_extrapolation_step,
 )
 try:
+    from scipy.sparse import _sparsetools as _FLUID_SPARSETOOLS
+except Exception:
+    _FLUID_SPARSETOOLS = None
+
+try:
     from secore.native_kernels import (
         eval_fluid_classic_passive_flow_native as NATIVE_EVAL_FLUID_CLASSIC_PASSIVE,
         eval_fluid_pipe_law_native as NATIVE_EVAL_FLUID_PIPE_LAW,
         eval_fluid_upwind_mix_full_native as NATIVE_EVAL_FLUID_UPWIND_MIX_FULL,
         eval_fluid_upwind_mix_native as NATIVE_EVAL_FLUID_UPWIND_MIX,
+        get_native_eval_fluid_classic_passive_fn as NATIVE_GET_FLUID_CLASSIC_PASSIVE_FN,
+        get_native_eval_fluid_upwind_mix_full_fn as NATIVE_GET_FLUID_UPWIND_MIX_FULL_FN,
         is_native_kernels_available as NATIVE_IS_AVAILABLE,
         jac_fluid_upwind_mix_native as NATIVE_JAC_FLUID_UPWIND_MIX,
         retract_pipe_flows_exact_native as NATIVE_RETRACT_PIPE_FLOWS_EXACT,
@@ -129,9 +136,27 @@ except Exception:
     NATIVE_EVAL_FLUID_PIPE_LAW = None
     NATIVE_EVAL_FLUID_UPWIND_MIX_FULL = None
     NATIVE_EVAL_FLUID_UPWIND_MIX = None
+    NATIVE_GET_FLUID_CLASSIC_PASSIVE_FN = None
+    NATIVE_GET_FLUID_UPWIND_MIX_FULL_FN = None
     NATIVE_JAC_FLUID_UPWIND_MIX = None
     NATIVE_RETRACT_PIPE_FLOWS_EXACT = None
     NATIVE_IS_AVAILABLE = None
+
+_C_FLUID_CLASSIC_PASSIVE_FN = None
+_C_FLUID_UPWIND_MIX_FULL_FN = None
+_C_FLUID_DIRECT_INIT_DONE = False
+
+
+def _csr_matvec_fast(mat: csr_matrix, vec: np.ndarray) -> np.ndarray:
+    """直调 SciPy C++ `_sparsetools.csr_matvec`，跳过每步数万次稀疏矩阵乘法 Python 派发。"""
+    if _FLUID_SPARSETOOLS is not None and getattr(mat, "format", None) == "csr":
+        nrow, ncol = mat.shape
+        out = np.zeros(nrow, dtype=np.float64)
+        if nrow > 0 and mat.nnz > 0:
+            v = vec if (vec.dtype == np.float64 and vec.flags.c_contiguous and vec.ndim == 1) else np.ascontiguousarray(vec, dtype=np.float64)
+            _FLUID_SPARSETOOLS.csr_matvec(nrow, ncol, mat.indptr, mat.indices, mat.data, v, out)
+        return out
+    return np.asarray(mat @ vec, dtype=np.float64)
 from secore.se_result import SEResult, build_seresult_full_from_table
 
 
@@ -567,7 +592,23 @@ class FluidStateEstimator:
         _, p_ei, p_ej, cond = pcache
         mixed_on = self._mixed_active()
         if NATIVE_EVAL_FLUID_CLASSIC_PASSIVE is not None and NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE():
+            global _C_FLUID_CLASSIC_PASSIVE_FN, _C_FLUID_UPWIND_MIX_FULL_FN, _C_FLUID_DIRECT_INIT_DONE
+            if not _C_FLUID_DIRECT_INIT_DONE:
+                _C_FLUID_CLASSIC_PASSIVE_FN = (
+                    NATIVE_GET_FLUID_CLASSIC_PASSIVE_FN() if NATIVE_GET_FLUID_CLASSIC_PASSIVE_FN is not None else None
+                )
+                _C_FLUID_UPWIND_MIX_FULL_FN = (
+                    NATIVE_GET_FLUID_UPWIND_MIX_FULL_FN() if NATIVE_GET_FLUID_UPWIND_MIX_FULL_FN is not None else None
+                )
+                _C_FLUID_DIRECT_INIT_DONE = True
             param_val = float(self._pipe_law_parameters()[1]) if mixed_on else float(self._smooth_potential_delta())
+            c_fn = _C_FLUID_CLASSIC_PASSIVE_FN
+            if c_fn is not None and pot.flags.c_contiguous and p_ei.dtype == np.int32 and p_ej.dtype == np.int32:
+                m_p = int(p_ei.size)
+                q_out = np.empty(m_p, dtype=np.float64)
+                dq_out = np.empty(m_p, dtype=np.float64) if need_derivative else None
+                if c_fn(pot, p_ei, p_ej, cond, q_out, dq_out, param_val, 1 if mixed_on else 0):
+                    return q_out, dq_out
             nat_res = NATIVE_EVAL_FLUID_CLASSIC_PASSIVE(
                 pot, p_ei, p_ej, cond, param_val, mixed_on, need_derivative=need_derivative
             )
@@ -3249,7 +3290,7 @@ class FluidStateEstimator:
             src_inc_cache = (src_inc_key, src_inc, src_row_map)
             self._cached_pressure_src_incidence = src_inc_cache
         _, src_inc, src_row_map = src_inc_cache
-        src_edge_balance = np.asarray(src_inc @ flow, dtype=np.float64)
+        src_edge_balance = _csr_matvec_fast(src_inc, flow)
         if need_derivative and flow_derivative is not None:
             node_target_derivative = self._spgemm_static_left_csr("pressure_src", src_inc, flow_derivative)
             if node_target_derivative.data.size:
@@ -3505,20 +3546,24 @@ class FluidStateEstimator:
             if self._compiled_meas_plan_key == key and self._compiled_meas_plan is not None:
                 return self._compiled_meas_plan
         elif use_aux_cache:
-            mid_i = n_act // 2
-            ends_key = (
-                (
-                    id(active[0]),
-                    int(getattr(active[0], "idx", -1)),
-                    id(active[mid_i]),
-                    int(getattr(active[mid_i], "idx", -1)),
-                    id(active[-1]),
-                    int(getattr(active[-1], "idx", -1)),
+            if isinstance(active, tuple):
+                # 不可变元组（如多能端点量测元组）对象身份不变即元素不可变，免去逐次构造 6 元组与 getattr
+                aux_key = (id(active), id(aux_tbl), n_act, id(self.network), bool(self._layout_mixed))
+            else:
+                mid_i = n_act // 2
+                ends_key = (
+                    (
+                        id(active[0]),
+                        int(getattr(active[0], "idx", -1)),
+                        id(active[mid_i]),
+                        int(getattr(active[mid_i], "idx", -1)),
+                        id(active[-1]),
+                        int(getattr(active[-1], "idx", -1)),
+                    )
+                    if n_act > 0
+                    else ()
                 )
-                if n_act > 0
-                else ()
-            )
-            aux_key = (id(active), id(aux_tbl), n_act, ends_key, id(self.network), bool(self._layout_mixed))
+                aux_key = (id(active), id(aux_tbl), n_act, ends_key, id(self.network), bool(self._layout_mixed))
             if (
                 self._aux_compiled_meas_plan_ref is active
                 and self._aux_compiled_meas_plan_key == aux_key
@@ -4529,11 +4574,12 @@ class FluidStateEstimator:
         measurements: Optional[Sequence[Measurement]] = None,
         *,
         _phys_state: Optional[Dict[str, Any]] = None,
+        _compiled_plan: Optional[Dict[str, Any]] = None,
     ) -> np.ndarray:
         if not self.prepared:
             self.prepare()
         active = self.active_measurements if measurements is None else measurements
-        plan = self._get_compiled_meas_plan(active)
+        plan = _compiled_plan if _compiled_plan is not None else self._get_compiled_meas_plan(active)
         need_src_ev = bool(plan["fallback_items"]) and bool(plan["has_source_meas"])
         if (
             _phys_state is not None
@@ -4547,24 +4593,33 @@ class FluidStateEstimator:
                     and np.array_equal(_phys_state["x"], x)
                 )
             )
-            and ((not need_src_ev) or _phys_state.get("source_flow") is not None)
         ):
             phys_ev = _phys_state
+            if need_src_ev and phys_ev.get("source_flow") is None:
+                # 主评价已算完势能与管流，端点评价仅缺 source_flow 时就地补算写回缓存，避免重算全网物理状态
+                src_fl_add, _ = self._compute_source_flows_and_derivative_slices(
+                    x, phys_ev["flow"], None, need_derivative=False
+                )
+                phys_ev["source_flow"] = src_fl_add
         else:
             phys_ev = self._get_cached_phys_state(x, need_derivative=False, need_source=need_src_ev)
         potential = phys_ev["potential"]
         flow = phys_ev["flow"]
-        pot_pos = np.maximum(potential, 1e-12)
-        p_pow = self.network.potential_power
-        if p_pow == 1 or p_pow == 1.0:
-            pressure = pot_pos
-        elif p_pow == 2 or p_pow == 2.0:
-            pressure = np.sqrt(pot_pos)
-        else:
-            pressure = pot_pos ** (1.0 / p_pow)
+        p_rows = plan["p_rows"]
+        reg_law_rows = plan.get("reg_law_rows")
+        fallback_items = plan["fallback_items"]
+        pressure = None
+        if p_rows.size or (reg_law_rows is not None and reg_law_rows.size) or fallback_items:
+            pot_pos = np.maximum(potential, 1e-12)
+            p_pow = self.network.potential_power
+            if p_pow == 1 or p_pow == 1.0:
+                pressure = pot_pos
+            elif p_pow == 2 or p_pow == 2.0:
+                pressure = np.sqrt(pot_pos)
+            else:
+                pressure = pot_pos ** (1.0 / p_pow)
         values = np.zeros(len(active), dtype=np.float64)
 
-        p_rows = plan["p_rows"]
         if p_rows.size:
             values[p_rows] = pressure[plan["p_nodes"]]
         edge_flow_rows = plan["edge_flow_rows"]
@@ -4585,11 +4640,10 @@ class FluidStateEstimator:
             values[const_rows] = plan["const_vals"]
         zi_rows = plan["zi_rows"]
         if zi_rows.size:
-            values[zi_rows] = np.asarray(plan["zi_incidence"] @ flow, dtype=np.float64)
+            values[zi_rows] = _csr_matvec_fast(plan["zi_incidence"], flow)
         law_rows = plan.get("law_rows")
         if law_rows is not None and law_rows.size:
             values[law_rows] = self._pipe_law_values(x, plan["law_pidx"]) if self._mixed_active() else 0.0
-        reg_law_rows = plan.get("reg_law_rows")
         if reg_law_rows is not None and reg_law_rows.size:
             rl_i = plan["reg_law_i"]
             rl_j = plan["reg_law_j"]
@@ -5153,7 +5207,38 @@ class FluidStateEstimator:
         use_stagnant = row_non_inj is not None and bool(row_non_inj.any())
 
         if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE():
-            # 优先使用含非注入滞止闭合项的一体化单遍 C++17 内核，彻底避免滞止分支在 Python 侧重算一遍
+            # 优先使用含非注入滞止闭合项的一体化单遍 C++17 内核（零 wrapper C 函数指针直调）
+            global _C_FLUID_CLASSIC_PASSIVE_FN, _C_FLUID_UPWIND_MIX_FULL_FN, _C_FLUID_DIRECT_INIT_DONE
+            if not _C_FLUID_DIRECT_INIT_DONE:
+                _C_FLUID_CLASSIC_PASSIVE_FN = (
+                    NATIVE_GET_FLUID_CLASSIC_PASSIVE_FN() if NATIVE_GET_FLUID_CLASSIC_PASSIVE_FN is not None else None
+                )
+                _C_FLUID_UPWIND_MIX_FULL_FN = (
+                    NATIVE_GET_FLUID_UPWIND_MIX_FULL_FN() if NATIVE_GET_FLUID_UPWIND_MIX_FULL_FN is not None else None
+                )
+                _C_FLUID_DIRECT_INIT_DONE = True
+            c_upw_fn = _C_FLUID_UPWIND_MIX_FULL_FN
+            if c_upw_fn is not None:
+                c_pack = tbal_plan.get("_c_upw_pack")
+                if c_pack is None:
+                    c_pack = (
+                        np.ascontiguousarray(he_k, dtype=np.int32),
+                        np.ascontiguousarray(tbal_plan["he_edge"], dtype=np.int32),
+                        np.ascontiguousarray(tbal_plan["he_inflow_sign"], dtype=np.float64),
+                        np.ascontiguousarray(tbal_plan["self_col"], dtype=np.int32),
+                        np.ascontiguousarray(tbal_plan["he_other_col"], dtype=np.int32),
+                        np.ascontiguousarray(tbal_plan["he_loss"], dtype=np.float64),
+                        np.ascontiguousarray(tbal_plan["he_amb"], dtype=np.float64),
+                        (np.ascontiguousarray(row_non_inj, dtype=np.bool_) if use_stagnant else None),
+                    )
+                    tbal_plan["_c_upw_pack"] = c_pack
+                if x.dtype == np.float64 and x.flags.c_contiguous and flow.dtype == np.float64 and flow.flags.c_contiguous:
+                    out_upw = np.empty(K, dtype=np.float64)
+                    if c_upw_fn(
+                        x, flow, c_pack[0], c_pack[1], c_pack[2], c_pack[3], c_pack[4], c_pack[5], c_pack[6],
+                        c_pack[7], out_upw, eps_q, eps_gate, m_reg,
+                    ):
+                        return out_upw
             if NATIVE_EVAL_FLUID_UPWIND_MIX_FULL is not None:
                 nat_full = NATIVE_EVAL_FLUID_UPWIND_MIX_FULL(
                     x,
@@ -10700,6 +10785,15 @@ class FluidStateEstimator:
             # 辅助护栏与倍增驻点门限基准容差：防止放宽 tol（如 1e-5）时被 10x~5000x 放大引发粗态伪收敛
             tol_guard_f = min(float(self.tol), 1.0e-7)
             last_loop_iter_f = 99
+            _far_es_retries = 0
+            _fluid_obj_window: List[float] = []
+            bdr_inexact_streak = 0
+            bdr_inexact_stopped = False
+            f_curv_streak = 0
+            fluid_curv_stall_exited = False
+            dx: Optional[np.ndarray] = None
+            kkt_inf = np.inf
+            cm_pot_balanced_ok = False
             try:
                 for iteration in range(1, eff_fluid_max_iter + 1):
                     self._cur_solve_iter = iteration
@@ -11948,7 +12042,7 @@ class FluidStateEstimator:
                             # 严禁谎报 converged=True；若仍有充足迭代预算且非零流锁死/非 BDR 中间试算，
                             # 则同步清零脱困标志并重置阻尼继续信赖域迭代，绝不按固定步数阈值半途腰斩主循环。
                             early_stationary = False
-                            _es_retries = int(locals().get("_far_es_retries", 0))
+                            _es_retries = int(_far_es_retries)
                             if (
                                 (not is_zero_flow_locked_es)
                                 and (not _allow_bdr_inexact_stop)
@@ -11977,11 +12071,7 @@ class FluidStateEstimator:
                         break
 
                     if cached_objective is not None and np.isfinite(cached_objective):
-                        f_obj_win = locals().get("_fluid_obj_window", None)
-                        if f_obj_win is None:
-                            _fluid_obj_window = [float(cached_objective)]
-                        else:
-                            _fluid_obj_window.append(float(cached_objective))
+                        _fluid_obj_window.append(float(cached_objective))
 
                     # Eisenstat-Walker 非精确牛顿-BDR 动态强迫项早停：仅在显式开启的外层 BDR 中间轮次免除尾部磨步，绝不误截断终轮精算
                     if (
@@ -12014,7 +12104,7 @@ class FluidStateEstimator:
                             min_iter=12,
                             plateau_state=_bdr_plateau_state,
                         ):
-                            bdr_inexact_streak = locals().get("bdr_inexact_streak", 0) + 1
+                            bdr_inexact_streak += 1
                             if bdr_inexact_streak >= 2:
                                 bdr_inexact_stopped = True
                                 break
@@ -12030,10 +12120,10 @@ class FluidStateEstimator:
                     ):
                         f_rel_chg = abs(float(obj_change)) / max(abs(float(cached_objective)), 1.0)
                         if f_rel_chg <= 1.0e-2:
-                            f_curv_streak = locals().get("f_curv_streak", 0) + 1
+                            f_curv_streak += 1
                         else:
                             f_curv_streak = 0
-                        f_win_list = locals().get("_fluid_obj_window", [float(cached_objective)])
+                        f_win_list = _fluid_obj_window if _fluid_obj_window else [float(cached_objective)]
                         ref_f_w = f_win_list[-11] if len(f_win_list) >= 11 else f_win_list[0]
                         f_win_drop = abs(ref_f_w - float(cached_objective)) / max(abs(ref_f_w), 1.0)
                         f_tight_m = np.zeros(target_weight.size, dtype=bool)
@@ -12084,15 +12174,15 @@ class FluidStateEstimator:
                 self._cur_solve_iter = 99
             # 逐行局部列刚度均衡增广拉格朗日守恒流形投影：保持主迭代良态的同时跨任意管导/权重量级闭合纯零注入守恒
             fluid_alm_skipped = False
-            bdr_was_inexact = bool(locals().get("bdr_inexact_stopped", False))
-            f_curv_was_exited = bool(locals().get("fluid_curv_stall_exited", False))
+            bdr_was_inexact = bool(bdr_inexact_stopped)
+            f_curv_was_exited = bool(fluid_curv_stall_exited)
             rel_corr_alm_f = (
                 float(np.max(np.abs(dx) / np.maximum(state_scales, 1.0)))
-                if ("dx" in locals() and dx is not None and dx.size == self.state_count and np.all(np.isfinite(dx)))
+                if (dx is not None and dx.size == self.state_count and np.all(np.isfinite(dx)))
                 else np.inf
             )
-            tail_kkt_f = float(locals().get("kkt_inf", np.inf))
-            tail_cm_ok = bool(locals().get("cm_pot_balanced_ok", False))
+            tail_kkt_f = float(kkt_inf)
+            tail_cm_ok = bool(cm_pot_balanced_ok)
             tail_causal_ok = (not tbal_causal_active) or (not bool(_solve_state_f.get("causal_truncated", False)))
             tail_damp_ok = (
                 (last_used_damping == 0.0 and tail_kkt_f <= max(5e-3, 5000.0 * self.tol))

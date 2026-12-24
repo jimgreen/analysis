@@ -6645,6 +6645,17 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         )
         parent_rows = block.rows[sub_rows].astype(np.int32, copy=False)
         parent_cols = (indices.astype(np.int32, copy=False) + np.int32(col_offset))
+        # 冻结子雅可比静态坐标索引为只读，使 SparseJacobianBuilder.add_many 走 O(1) 身份短路
+        if parent_rows.base is None or parent_rows.flags.owndata:
+            parent_rows.flags.writeable = False
+        else:
+            parent_rows = parent_rows.copy()
+            parent_rows.flags.writeable = False
+        if parent_cols.base is None or parent_cols.flags.owndata:
+            parent_cols.flags.writeable = False
+        else:
+            parent_cols = parent_cols.copy()
+            parent_cols.flags.writeable = False
         target.add_many(parent_rows, parent_cols, sub_csr.data)
         if cache_store is not None:
             cache_store[cache_key] = {
@@ -7509,6 +7520,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else np.empty(0, dtype=np.int64)
         )
 
+        hyb_so2_gp_miss_streak = 0
+        hyb_so2_gp_cooldown_until = 0
+
         def _try_so2_and_exact_gp_hyb(
             x_old: np.ndarray,
             cand_base: np.ndarray,
@@ -7517,8 +7531,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             rotate_sw: bool = True,
         ):
             """交直流混联 SO(2) 开关电流协变旋转 + 新状态精确 H_pq(x_new) Golub-Pereyra 变分投影。"""
-            nonlocal hyb_gp_solver
+            nonlocal hyb_gp_solver, hyb_so2_gp_miss_streak, hyb_so2_gp_cooldown_until
             if hyb_pq_cols.size == 0:
+                return None
+            # 自适应连败退避冷却：不设硬上限以防误杀高频受益算例，仅在连续 >= 6 次完全无改善空跑后渐进冷却
+            if hyb_so2_gp_cooldown_until > 0:
+                hyb_so2_gp_cooldown_until -= 1
                 return None
             x_work = cand_base.copy()
             if rotate_sw and ac_sub is not None and hyb_n_sw > 0 and hyb_sw_i_pos.size == hyb_n_sw:
@@ -7533,6 +7551,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     x_work[hyb_sw_re0 : hyb_sw_re0 + hyb_n_sw] = ire0 * c_r - iim0 * s_r
                     x_work[hyb_sw_im0 : hyb_sw_im0 + hyb_n_sw] = ire0 * s_r + iim0 * c_r
             if _hybrid_state_out_of_bounds(x_work):
+                hyb_so2_gp_miss_streak += 1
+                if hyb_so2_gp_miss_streak >= 6:
+                    hyb_so2_gp_cooldown_until = min(12, 2 * (hyb_so2_gp_miss_streak - 5))
                 return None
             z_w = np.empty_like(z_est)
             r_w = np.empty_like(residual)
@@ -7551,6 +7572,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 try:
                     H_new = self.jacobian_sparse(x_work, measurements)
                     if not is_sparse_matrix(H_new) or int(H_new.shape[1]) != int(self.n_state):
+                        if best_tuple is not None:
+                            hyb_so2_gp_miss_streak = 0
+                            hyb_so2_gp_cooldown_until = 0
+                        else:
+                            hyb_so2_gp_miss_streak += 1
+                            if hyb_so2_gp_miss_streak >= 6:
+                                hyb_so2_gp_cooldown_until = min(12, 2 * (hyb_so2_gp_miss_streak - 5))
                         return best_tuple
                     H_pq_h = H_new.tocsc()[:, hyb_pq_cols]
                 finally:
@@ -7564,7 +7592,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         assume_fixed_pattern=True, ordering_method="auto", two_level_factorization=True
                     )
                 sw_pos_h = np.sqrt(w_pos_h)
-                A_pq_h = H_pq_h.T.multiply(sw_pos_h[None, :]).tocsc()
+                A_pq_h = _row_weighted_sparse_matrix(H_pq_h, sw_pos_h).T.tocsc()
                 dx_pq_h, _ = hyb_gp_solver.solve(
                     A_pq_h,
                     rhs_pq_h,
@@ -7588,6 +7616,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             break
             except Exception:
                 pass
+            if best_tuple is not None:
+                hyb_so2_gp_miss_streak = 0
+                hyb_so2_gp_cooldown_until = 0
+            else:
+                hyb_so2_gp_miss_streak += 1
+                if hyb_so2_gp_miss_streak >= 6:
+                    hyb_so2_gp_cooldown_until = min(12, 2 * (hyb_so2_gp_miss_streak - 5))
             return best_tuple
 
         # 交直流混联中交流非参考母线的复电压 (e, f) 流形唯一配对索引
@@ -7616,6 +7651,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         hyb_homotopy_restart_done = False
         hyb_frozen_polish_count = 0
         hyb_last_polish_iter = -100
+        hyb_micro_damp_streak = 0
+        hyb_micro_damp_resets = 0
 
         def _try_hyb_zi_homotopy_restart(cur_full_obj: float):
             """交直流按需两阶段零注入权重同伦续拓逃逸（w_zi: 20 -> 1e3 -> full）：
@@ -8907,8 +8944,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         or (force_lm_damping <= 2.0 and core_dx_lm <= 2.5e-2)
                     )
                 ):
-                    hyb_micro_damp_streak = locals().get("hyb_micro_damp_streak", 0) + 1
-                    hyb_micro_damp_resets = locals().get("hyb_micro_damp_resets", 0)
+                    hyb_micro_damp_streak += 1
                     need_h_md = 4 if (force_lm_damping > 1.0e-3 and core_dx_lm <= 2.5e-2) else 6
                     if hyb_micro_damp_streak >= need_h_md and hyb_micro_damp_resets < 6:
                         if force_lm_damping <= 1.0e-5:
@@ -11292,6 +11328,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else None
         )
         me_scales = getattr(result, "_state_base_scales", None)
+        H_lev = None
         use_pu_lev = (
             is_multi_energy_result
             and me_scales is not None
@@ -11482,7 +11519,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             else None
         )
         unmasked_pp = unmask_pseudo_paired_gross_errors(
-            H_lev if locals().get("H_lev") is not None else result.H,
+            H_lev if H_lev is not None else result.H,
             result.residual,
             weights,
             leverage,

@@ -833,6 +833,20 @@ def eval_fluid_upwind_mix_native(
         return None
 
 
+def get_native_eval_fluid_upwind_mix_full_fn():
+    """返回已预绑定的 C++17 `eval_fluid_upwind_mix_full` 函数对象（零 wrapper 直调用），未就绪时返回 None。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    return _FN_EVAL_FLUID_UPWIND_MIX_FULL if (_NATIVE_MOD is _FN_BOUND_MOD) else getattr(_NATIVE_MOD, "eval_fluid_upwind_mix_full", None)
+
+
+def get_native_eval_fluid_classic_passive_fn():
+    """返回已预绑定的 C++17 `eval_fluid_classic_passive_flow` 函数对象（零 wrapper 直调用），未就绪时返回 None。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    return _FN_EVAL_FLUID_CLASSIC_PASSIVE if (_NATIVE_MOD is _FN_BOUND_MOD) else getattr(_NATIVE_MOD, "eval_fluid_classic_passive_flow", None)
+
+
 def eval_fluid_upwind_mix_full_native(
     x: np.ndarray,
     flow: np.ndarray,
