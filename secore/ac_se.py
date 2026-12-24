@@ -1873,6 +1873,34 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 plan[k] = nv
         return plan
 
+    @staticmethod
+    def _build_vector_plans_meta(plans: Dict[str, Dict[str, np.ndarray]]) -> Dict[str, bool]:
+        """预计算六类向量计划的非空与依赖标志，供 evaluate/_assemble_jacobian 空块短路与惰性复电压求值。"""
+        m_bt = plans["branch_transformer"]["handled_mask"]
+        m_zc = plans["zero_current"]["handled_mask"]
+        m_si = plans["simple"]["handled_mask"]
+        m_ge = plans["generator"]["handled_mask"]
+        m_ac = plans["acac"]["handled_mask"]
+        m_ba = plans["balance"]["handled_mask"]
+        has_bt = bool(m_bt.size and np.any(m_bt))
+        has_zc = bool(m_zc.size and np.any(m_zc))
+        has_si = bool(m_si.size and np.any(m_si))
+        has_ge = bool(m_ge.size and np.any(m_ge))
+        has_ac = bool(m_ac.size and np.any(m_ac))
+        has_ba = bool(m_ba.size and np.any(m_ba))
+        all_vec = bool(np.all(m_bt | m_zc | m_si | m_ge | m_ac | m_ba)) if m_bt.size else True
+        return {
+            "has_bt": has_bt,
+            "has_zc": has_zc,
+            "has_si": has_si,
+            "has_ge": has_ge,
+            "has_ac": has_ac,
+            "has_ba": has_ba,
+            "needs_complex_v": has_bt or has_zc or has_ba,
+            "needs_switch_i": has_zc or has_ba,
+            "all_vectorized": all_vec,
+        }
+
     def _vector_plans_for_measurement_plan_tables(
         self,
         plan_tables: Dict[str, MeasurementPlanTable],
@@ -1914,7 +1942,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         plan_tables["acac"]
                     )
                 )
-            return {
+            active_plans = {
                 "branch_transformer": self._active_branch_transformer_vector_plan,
                 "zero_current": self._active_zero_current_vector_plan,
                 "simple": self._active_simple_jacobian_plan,
@@ -1922,6 +1950,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 "generator": self._active_generator_measurement_plan,
                 "acac": self._active_acac_measurement_plan,
             }
+            active_sig = (
+                id(self._active_branch_transformer_vector_plan),
+                id(self._active_zero_current_vector_plan),
+                id(self._active_simple_jacobian_plan),
+                id(self._active_balance_measurement_plan),
+                id(self._active_generator_measurement_plan),
+                id(self._active_acac_measurement_plan),
+            )
+            meta_cache = getattr(self, "_active_vector_plans_meta_cache", None)
+            if meta_cache is not None and meta_cache[0] == active_sig:
+                active_plans["_meta"] = meta_cache[1]
+            else:
+                meta = self._build_vector_plans_meta(active_plans)
+                self._active_vector_plans_meta_cache = (active_sig, meta)
+                active_plans["_meta"] = meta
+            return active_plans
         aux_cache = self._aux_vector_plans_cache
         if aux_cache is None:
             aux_cache = {}
@@ -1961,6 +2005,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 self._build_acac_measurement_plan_from_table(plan_tables["acac"])
             ),
         }
+        built["_meta"] = self._build_vector_plans_meta(built)
         if len(aux_cache) >= 8:
             aux_cache.clear()
         aux_cache[pt_key] = (plan_tables, pt_sig, built)
@@ -8595,61 +8640,86 @@ class ACStateEstimator(BaseElectricStateEstimator):
             measurement_plan_tables = measurements
         measurement_plan_tables = self._measurement_plan_tables_for(measurement_plan_tables)
         vector_plans = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables)
+        vp_meta = vector_plans["_meta"]
         theta, voltage = self._unpack_state(x)
-        switch_current = self._switch_current_from_state(x)
-        voltage_complex = self._complex_voltage(theta, voltage)
+        switch_current = self._switch_current_from_state(x) if vp_meta["needs_switch_i"] else None
+        voltage_complex = self._complex_voltage(theta, voltage) if vp_meta["needs_complex_v"] else None
         n_meas = self._measurement_count(measurement_plan_tables)
-        active_vectorized = (
-            self._measurement_plan_tables_are_active(measurement_plan_tables)
-            and bool(self.active_measurements_are_vectorized)
+        all_vec = (
+            (self._measurement_plan_tables_are_active(measurement_plan_tables) and bool(self.active_measurements_are_vectorized))
+            or vp_meta["all_vectorized"]
         )
         if out is None:
-            values = np.empty(n_meas, dtype=np.float64) if active_vectorized else np.zeros(n_meas, dtype=np.float64)
+            values = np.empty(n_meas, dtype=np.float64) if all_vec else np.zeros(n_meas, dtype=np.float64)
         else:
             values = out
-            if not active_vectorized:
+            if not all_vec:
                 values.fill(0.0)
-        vectorized_branch_rows = self._fill_branch_transformer_values_vectorized(
-            values,
-            vector_plans["branch_transformer"],
-            voltage,
-            voltage_complex,
+        vectorized_branch_rows = (
+            self._fill_branch_transformer_values_vectorized(
+                values,
+                vector_plans["branch_transformer"],
+                voltage,
+                voltage_complex,
+            )
+            if vp_meta["has_bt"]
+            else vector_plans["branch_transformer"]["handled_mask"]
         )
-        vectorized_zero_rows = self._fill_zero_current_values_vectorized(
-            values,
-            vector_plans["zero_current"],
-            theta,
-            voltage,
-            voltage_complex,
-            switch_current,
+        vectorized_zero_rows = (
+            self._fill_zero_current_values_vectorized(
+                values,
+                vector_plans["zero_current"],
+                theta,
+                voltage,
+                voltage_complex,
+                switch_current,
+            )
+            if vp_meta["has_zc"]
+            else vector_plans["zero_current"]["handled_mask"]
         )
-        vectorized_simple_rows = self._fill_simple_values_vectorized(
-            values,
-            vector_plans["simple"],
-            x,
-            theta,
-            voltage,
+        vectorized_simple_rows = (
+            self._fill_simple_values_vectorized(
+                values,
+                vector_plans["simple"],
+                x,
+                theta,
+                voltage,
+            )
+            if vp_meta["has_si"]
+            else vector_plans["simple"]["handled_mask"]
         )
-        vectorized_generator_rows = self._fill_generator_values_vectorized(
-            values,
-            vector_plans["generator"],
-            x,
-            voltage,
+        vectorized_generator_rows = (
+            self._fill_generator_values_vectorized(
+                values,
+                vector_plans["generator"],
+                x,
+                voltage,
+            )
+            if vp_meta["has_ge"]
+            else vector_plans["generator"]["handled_mask"]
         )
-        vectorized_acac_rows = self._fill_acac_values_vectorized(
-            values,
-            vector_plans["acac"],
-            x,
-            voltage,
+        vectorized_acac_rows = (
+            self._fill_acac_values_vectorized(
+                values,
+                vector_plans["acac"],
+                x,
+                voltage,
+            )
+            if vp_meta["has_ac"]
+            else vector_plans["acac"]["handled_mask"]
         )
-        vectorized_balance_rows = self._fill_balance_values_vectorized(
-            values,
-            vector_plans["balance"],
-            x,
-            voltage_complex,
-            switch_current,
+        vectorized_balance_rows = (
+            self._fill_balance_values_vectorized(
+                values,
+                vector_plans["balance"],
+                x,
+                voltage_complex,
+                switch_current,
+            )
+            if vp_meta["has_ba"]
+            else vector_plans["balance"]["handled_mask"]
         )
-        if active_vectorized:
+        if all_vec:
             return values
         vectorized_rows = (
             vectorized_branch_rows
@@ -10938,12 +11008,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
         """Assemble the WLS measurement Jacobian H = dh(x)/dx."""
         measurement_plan_tables = self._measurement_plan_tables_for(measurement_plan_tables)
         vector_plans = self._vector_plans_for_measurement_plan_tables(measurement_plan_tables)
+        vp_meta = vector_plans["_meta"]
         theta, voltage = self._unpack_state(x)
-        switch_current = self._switch_current_from_state(x)
-        voltage_complex = self._complex_voltage(theta, voltage)
+        switch_current = self._switch_current_from_state(x) if vp_meta["needs_switch_i"] else None
+        voltage_complex = self._complex_voltage(theta, voltage) if vp_meta["needs_complex_v"] else None
         n_meas = self._measurement_count(measurement_plan_tables)
         active_plan_run = self._measurement_plan_tables_are_active(measurement_plan_tables)
-        active_vectorized = active_plan_run and bool(self.active_measurements_are_vectorized)
+        active_vectorized = (active_plan_run and bool(self.active_measurements_are_vectorized)) or vp_meta["all_vectorized"]
         if sparse and active_plan_run:
             H = self._jacobian_builder
             H.shape = (n_meas, self.n_state)
@@ -10982,45 +11053,69 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 cache[key] = (measurement_plan_tables, H)
         else:
             H = np.zeros((n_meas, self.n_state), dtype=np.float64)
-        vectorized_branch_rows = self._fill_branch_transformer_jacobian_vectorized(
-            H,
-            vector_plans["branch_transformer"],
-            theta,
-            voltage,
-            voltage_complex,
+        vectorized_branch_rows = (
+            self._fill_branch_transformer_jacobian_vectorized(
+                H,
+                vector_plans["branch_transformer"],
+                theta,
+                voltage,
+                voltage_complex,
+            )
+            if vp_meta["has_bt"]
+            else vector_plans["branch_transformer"]["handled_mask"]
         )
-        vectorized_simple_rows = self._fill_simple_jacobian_vectorized(
-            H,
-            vector_plans["simple"],
-            x,
-            voltage,
+        vectorized_simple_rows = (
+            self._fill_simple_jacobian_vectorized(
+                H,
+                vector_plans["simple"],
+                x,
+                voltage,
+            )
+            if vp_meta["has_si"]
+            else vector_plans["simple"]["handled_mask"]
         )
-        vectorized_zero_rows = self._fill_zero_current_jacobian_vectorized(
-            H,
-            vector_plans["zero_current"],
-            voltage,
-            voltage_complex,
-            switch_current,
+        vectorized_zero_rows = (
+            self._fill_zero_current_jacobian_vectorized(
+                H,
+                vector_plans["zero_current"],
+                voltage,
+                voltage_complex,
+                switch_current,
+            )
+            if vp_meta["has_zc"]
+            else vector_plans["zero_current"]["handled_mask"]
         )
-        vectorized_generator_rows = self._fill_generator_jacobian_sparse(
-            H,
-            vector_plans["generator"],
-            x,
-            voltage,
+        vectorized_generator_rows = (
+            self._fill_generator_jacobian_sparse(
+                H,
+                vector_plans["generator"],
+                x,
+                voltage,
+            )
+            if vp_meta["has_ge"]
+            else vector_plans["generator"]["handled_mask"]
         )
-        vectorized_acac_rows = self._fill_acac_jacobian_sparse(
-            H,
-            vector_plans["acac"],
-            x,
-            voltage,
+        vectorized_acac_rows = (
+            self._fill_acac_jacobian_sparse(
+                H,
+                vector_plans["acac"],
+                x,
+                voltage,
+            )
+            if vp_meta["has_ac"]
+            else vector_plans["acac"]["handled_mask"]
         )
-        vectorized_balance_rows = self._fill_balance_jacobian_vectorized(
-            H,
-            vector_plans["balance"],
-            theta,
-            voltage,
-            voltage_complex,
-            switch_current,
+        vectorized_balance_rows = (
+            self._fill_balance_jacobian_vectorized(
+                H,
+                vector_plans["balance"],
+                theta,
+                voltage,
+                voltage_complex,
+                switch_current,
+            )
+            if vp_meta["has_ba"]
+            else vector_plans["balance"]["handled_mask"]
         )
         dup_bal_pairs = vector_plans["balance"].get("dup_row_pairs")
 

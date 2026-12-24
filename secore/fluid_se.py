@@ -9910,10 +9910,6 @@ class FluidStateEstimator:
             shape=(n_eq_tb, n_th),
         ).tocsr()
         b_tb = z_vec[tb_rows[act_idx]] + amb_rhs_k_scaled
-        A_lin = coo_matrix(
-            (np.ones(n_lin, dtype=np.float64), (np.arange(n_lin, dtype=np.int64), l_cols)),
-            shape=(n_lin, n_th),
-        ).tocsr()
 
         # 消除高权单点霸权（含大流量 SteamLoad:HEAT 折算刚度）：IRLS 初始上限封顶至非受保护状态空间中位权重的 4 倍
         non_prot_w = l_w_state[~l_prot]
@@ -9951,9 +9947,28 @@ class FluidStateEstimator:
                     w_lin_base / (1.0 + (r0_med / max(span_init, 1.0e-6)) ** 2),
                 )
 
+            # A_lin 为纯节点单列指示阵：A_lin^T diag(w) A_lin 严格等于对角阵 diag(bincount(l_cols, w))；
+            # 预先构造带满对角的固定稀疏结构 G_base，6 轮 IRLS 仅原位刷新对角元（免去每轮稀疏乘法与加法，0-ULP 等价）
+            G_base = (G_tb_hard + reg_eye).tocsc()
+            if not getattr(G_base, "has_canonical_format", False):
+                G_base.sum_duplicates()
+            if not getattr(G_base, "has_sorted_indices", False):
+                G_base.sort_indices()
+            gb_ip = G_base.indptr
+            gb_nnz = int(gb_ip[-1]) if gb_ip.size else 0
+            gb_cols = np.repeat(np.arange(n_th, dtype=G_base.indices.dtype), np.diff(gb_ip))
+            gb_diag_pos = np.flatnonzero(G_base.indices[:gb_nnz] == gb_cols)
+            gb_base_diag = G_base.data[gb_diag_pos].copy() if gb_diag_pos.size == n_th else None
+            rhs_base_const = rhs_tb_hard + 1.0e-6 * u_anchor
+
             for _it_dec in range(6):
-                G_cur = G_tb_hard + (A_lin.T @ (diags(w_irls) @ A_lin)).tocsc() + reg_eye
-                rhs_cur = rhs_tb_hard + np.asarray(A_lin.T @ (w_irls * u_meas), dtype=np.float64) + 1.0e-6 * u_anchor
+                diag_w = np.bincount(l_cols, weights=w_irls, minlength=n_th)
+                rhs_cur = rhs_base_const + np.bincount(l_cols, weights=w_irls * u_meas, minlength=n_th)
+                if gb_base_diag is not None:
+                    G_base.data[gb_diag_pos] = gb_base_diag + diag_w
+                    G_cur = G_base
+                else:
+                    G_cur = (G_base + diags(diag_w, 0, format="csc")).tocsc()
                 u_next = np.asarray(_spsolve_dec(G_cur, rhs_cur), dtype=np.float64)
                 if u_next.size != n_th or not np.all(np.isfinite(u_next)):
                     return {}, set()

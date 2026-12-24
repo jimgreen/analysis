@@ -120,11 +120,13 @@ try:
     from .se_partition_parallel import (
         ExactSchurPartitionSolver,
         discover_bbd_partition,
+        get_partition_parallel_mode,
         is_partition_parallel_available,
     )
 except Exception:
     ExactSchurPartitionSolver = None
     discover_bbd_partition = None
+    get_partition_parallel_mode = lambda: "off"  # noqa: E731
     is_partition_parallel_available = lambda: False  # noqa: E731
 
 # MKL PARDISO 符号分析存在固定初始化开销，仅在中大规模状态数上启用，小网保留 CHOLMOD/LAPACK 极速路径
@@ -4026,6 +4028,7 @@ class CholmodAAtNormalEquationSolver:
             and ExactSchurPartitionSolver is not None
             and discover_bbd_partition is not None
             and is_partition_parallel_available()
+            and ((not self.two_level_factorization) or get_partition_parallel_mode() == "on")
             and n_state >= 20000
         ):
             pat_id = id(new_pattern)
