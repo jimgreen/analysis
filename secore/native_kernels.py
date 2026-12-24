@@ -409,7 +409,10 @@ def assemble_aat_upper_csr_native(
         eff_nnz = int(ia_c[n]) if n > 0 else 0
         if eff_nnz < 0 or eff_nnz > int(ja_c.size):
             return None
-        a_out = np.zeros(int(ja_c.size), dtype=np.float64)
+        if eff_nnz == int(ja_c.size):
+            a_out = np.empty(int(ja_c.size), dtype=np.float64)
+        else:
+            a_out = np.zeros(int(ja_c.size), dtype=np.float64)
         cached_fn = (
             _FN_ASSEMBLE_AAT_UPPER_CSR_CACHED
             if (_NATIVE_MOD is _FN_BOUND_MOD)
@@ -435,12 +438,17 @@ def assemble_aat_upper_csr_native(
                     1 if col_sorted else 0,
                 )
             )
-            if ok and np.all(np.isfinite(a_out[:eff_nnz])):
+            if ok:
                 return a_out
-            # 缓存核返回 False 或出现非有限值时返回 None 触发上层重建超集模式，严禁跌落不做超集检测的旧核
-            _record_native_fallback("assemble_aat_upper_csr_cached", "pattern_miss" if not ok else "nonfinite_output")
+            # 缓存核返回 False（超集越界或输出溢出现象）时返回 None 触发上层重建超集模式，严禁跌落不做超集检测的旧核
+            _record_native_fallback("assemble_aat_upper_csr_cached", "pattern_miss")
             return None
         _record_native_fallback("assemble_aat_upper_csr", "missing_cached_kernel")
+        return None
+    except ValueError as exc:
+        if "non-finite" in str(exc):
+            raise
+        _record_native_fallback("assemble_aat_upper_csr", exc)
         return None
     except Exception as exc:
         _record_native_fallback("assemble_aat_upper_csr", exc)

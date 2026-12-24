@@ -7360,25 +7360,60 @@ def compute_adaptive_bad_threshold(
                     if per_row_thr is None:
                         per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
                     per_row_thr[idx_b] = float(thr_b)
+    # 一次性按显式物理组构建紧凑升序索引映射，彻底消除后续 _apply_sparse_fallback /
+    # _calibrate_rate_hetero / _calibrate_jacobian_induced_hetero 在 20 万+ 全量布尔数组上的重复 O(G*M) 扫描
+    g_idx_map: Optional[Dict[int, np.ndarray]] = None
+    g_uniq_order: Optional[List[int]] = None
+    if has_explicit_groups and valid_idx_all.size > 0:
+        g_valid_vals = g_arr[valid_idx_all]
+        nat_gp = (
+            NATIVE_STABLE_BUCKET_PARTITION(valid_idx_all, g_valid_vals)
+            if (NATIVE_STABLE_BUCKET_PARTITION is not None and IS_NATIVE_KERNELS_AVAILABLE())
+            else None
+        )
+        if nat_gp is not None:
+            g_sorted_idx, g_uniq_arr, g_starts = nat_gp
+        else:
+            g_order = np.argsort(g_valid_vals, kind="mergesort")
+            g_sorted_idx = valid_idx_all[g_order]
+            g_sorted_keys = g_valid_vals[g_order]
+            g_uniq_arr, g_starts = np.unique(g_sorted_keys, return_index=True)
+        g_idx_map = {}
+        g_uniq_order = []
+        n_gu = int(g_uniq_arr.size)
+        for gi_p in range(n_gu):
+            gs0 = int(g_starts[gi_p])
+            gs1 = int(g_starts[gi_p + 1]) if (gi_p + 1 < n_gu) else int(g_sorted_idx.size)
+            gv_i = int(g_uniq_arr[gi_p])
+            g_uniq_order.append(gv_i)
+            g_idx_map[gv_i] = g_sorted_idx[gs0:gs1]
+
     # 对因异构权重跨越数个量级而样本不足 min_b 的稀疏子桶，按去权重的同物理量组残差尺度 norm/sqrt(w) 还原个体尺度，
     # 防止用低权主体中位数低估高权稀疏桶的正常背景噪声而造成高权正常测点批量误删；
     # 对样本数落在 [2, min_b) 的微网细分物理通道，采用下半顺序统计量无掩蔽尺度与全局背景先验的经验贝叶斯层级收缩校准，
     # 消除多能微网 3~7 测点通道跌落裸标幺阈值 3.0 的校准真空，同时对低噪声标准算例严格保持零改动退化。
-    uncalibrated_valid = valid & (~calibrated_mask)
-    sqrt_w_all = np.sqrt(np.maximum(w_safe, 1e-12))
-    if allow_inflate_small and np.any(uncalibrated_valid):
+    uncalibrated_idx_all = valid_idx_all[~calibrated_mask[valid_idx_all]] if valid_idx_all.size > 0 else np.empty(0, dtype=np.intp)
+    _sqrt_w_cache: List[Optional[np.ndarray]] = [None]
 
-        def _apply_sparse_fallback(ref_mask: np.ndarray, sparse_mask: np.ndarray, g_code: Optional[int]) -> None:
+    def _get_sqrt_w_all() -> np.ndarray:
+        if _sqrt_w_cache[0] is None:
+            _sqrt_w_cache[0] = np.sqrt(np.maximum(w_safe, 1e-12))
+        return _sqrt_w_cache[0]
+
+    if allow_inflate_small and uncalibrated_idx_all.size > 0:
+        sqrt_w_all = _get_sqrt_w_all()
+
+        def _apply_sparse_fallback_idx(ref_idx: np.ndarray, sparse_idx: np.ndarray, g_code: Optional[int]) -> None:
             nonlocal per_row_thr
-            if not np.any(sparse_mask):
+            if sparse_idx.size == 0:
                 return
-            n_ref_tot = int(np.count_nonzero(ref_mask))
+            n_ref_tot = int(ref_idx.size)
             if n_ref_tot < min_b:
                 if not (has_explicit_groups and n_ref_tot >= 2):
                     return
-                sm_real = ref_mask & (w_arr > 0.5)
-                sm_use = sm_real if int(np.count_nonzero(sm_real)) >= 2 else ref_mask
-                n_s = int(np.count_nonzero(sm_use))
+                sm_real = ref_idx[w_arr[ref_idx] > 0.5]
+                sm_use = sm_real if sm_real.size >= 2 else ref_idx
+                n_s = int(sm_use.size)
                 if n_s < 2:
                     return
                 u_norm_s = np.sort(deatt_norm_arr[sm_use])
@@ -7404,27 +7439,23 @@ def compute_adaptive_bad_threshold(
                     update_scale_memory=False,
                     min_store_gate=0.0,
                 )
-                # 采用异能域留一独立先验 (Cross-Domain Leave-One-Domain-Out Prior)：
-                # 仅从物理状态解耦的异能域通道 (og_v // 10 != g_code // 10) 或大样本稳定通道 (>= max(min_b, 16)) 提取背景先验，
-                # 严格杜绝同能域小网络内单点强粗差跨势-流耦合同时涂抹本域两个小桶产生自举掩蔽。
+                # 采用异能域留一独立先验 (Cross-Domain Leave-One-Domain-Out Prior)
                 other_bg_prior = 0.0
-                if g_code is not None and int(g_code) >= 10:
+                if g_code is not None and int(g_code) >= 10 and g_idx_map is not None and g_uniq_order is not None:
                     cur_dom = int(g_code) // 10
-                    for og_v in np.unique(g_arr[valid]).tolist():
-                        og_i = int(og_v)
+                    for og_i in g_uniq_order:
                         if og_i == int(g_code):
                             continue
-                        og_m = valid & (g_arr == og_i) & (w_arr > 0.5)
-                        if int(np.count_nonzero(og_m)) < 3:
-                            og_m = valid & (g_arr == og_i)
-                        n_og = int(np.count_nonzero(og_m))
+                        og_all_idx = g_idx_map[og_i]
+                        og_hi = og_all_idx[w_arr[og_all_idx] > 0.5]
+                        og_idx_u = og_hi if og_hi.size >= 3 else og_all_idx
+                        n_og = int(og_idx_u.size)
                         if (og_i // 10 != cur_dom and n_og >= 3) or n_og >= max(min_b, 16):
-                            og_sc = robust_half_normal_scale(deatt_norm_arr[og_m])
+                            og_sc = robust_half_normal_scale(deatt_norm_arr[og_idx_u])
                             if og_sc > other_bg_prior:
                                 other_bg_prior = og_sc
                 if other_bg_prior <= inflate_gate or loc_norm_scale <= inflate_gate:
                     if bucket_scale_memory is not None and update_scale_memory:
-                        # 独立背景已回落标称水平时，若历史记忆存在则按截尾证伪刷新
                         apply_falsifiable_scale_memory(
                             bucket_scale_memory,
                             sm_mem_key,
@@ -7445,7 +7476,7 @@ def compute_adaptive_bad_threshold(
                     )
                 lam_eb = float(n_s - 1) / float(n_s + 3)
                 kappa_t = 1.0 + 1.5 / float(n_s + 1)
-                sp_sw = sqrt_w_all[sparse_mask]
+                sp_sw = sqrt_w_all[sparse_idx]
                 loc_vec = loc_phys_scale * sp_sw
                 eb_scale = kappa_t * (
                     lam_eb * loc_vec + (1.0 - lam_eb) * np.maximum(other_bg_prior, 0.65 * loc_vec)
@@ -7454,16 +7485,18 @@ def compute_adaptive_bad_threshold(
                     eb_scale = np.maximum(eb_scale, kappa_t * loc_vec)
                 thr_eb = np.maximum(tau_scale, tau_scale * eb_scale)
                 need_eb = (eb_scale > inflate_gate) & (thr_eb > tau_scale)
-                if np.any(need_eb):
+                if need_eb.any():
                     if per_row_thr is None:
                         per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                    sp_idx_s = np.flatnonzero(sparse_mask)
-                    per_row_thr[sp_idx_s[need_eb]] = np.maximum(per_row_thr[sp_idx_s[need_eb]], thr_eb[need_eb])
+                    per_row_thr[sparse_idx[need_eb]] = np.maximum(per_row_thr[sparse_idx[need_eb]], thr_eb[need_eb])
                 return
             # 排除极低权伪量测(w<=0.5)与准临界零残差稀释点干扰物理残差本底估计
-            real_ref = _eff_scale_mask(ref_mask & (w_arr > 0.5), min_req=max(4, min_b // 2))
-            use_ref = real_ref if int(np.count_nonzero(real_ref)) >= max(4, min_b // 2) else _eff_scale_mask(ref_mask, min_req=4)
-            phys_abs = deatt_norm_arr[use_ref] / sqrt_w_all[use_ref]
+            real_ref_cand = ref_idx[w_arr[ref_idx] > 0.5]
+            real_ref_idx = _eff_scale_idx(real_ref_cand, min_req=max(4, min_b // 2)) if real_ref_cand.size > 0 else np.empty(0, dtype=np.intp)
+            use_ref_idx = real_ref_idx if real_ref_idx.size >= max(4, min_b // 2) else _eff_scale_idx(ref_idx, min_req=4)
+            deatt_use_ref = deatt_norm_arr[use_ref_idx]
+            sw_use_ref = sqrt_w_all[use_ref_idx]
+            phys_abs = deatt_use_ref / sw_use_ref
             phys_scale = robust_half_normal_scale(phys_abs)
             sp_mem_key = -10000 - int(g_code if g_code is not None else 0)
             phys_scale = apply_falsifiable_scale_memory(
@@ -7474,38 +7507,29 @@ def compute_adaptive_bad_threshold(
                 update_scale_memory=bool(update_scale_memory),
                 min_store_gate=0.0,
             )
-            sp_sqrt_w = sqrt_w_all[sparse_mask]
+            sp_sqrt_w = sqrt_w_all[sparse_idx]
             sp_scale = phys_scale * sp_sqrt_w
-            # 外部低权参考桶拖曳伪膨胀证伪约束：真正的均匀高物理噪声必然同时在高权稀疏子桶自身呈现相近的中位离散度；
-            # 若高权稀疏子桶样本数 >= 3 且外部外推尺度远高于其自身抗粗差经验尺度 s_self，
-            # 说明低权参考桶正受高权粗差大面积拖偏，必须以高权子桶自身经验尺度构造物理上界约束，防止外推百倍掩蔽罪魁粗差。
-            sp_deatt_vals = deatt_norm_arr[sparse_mask]
-            sp_norm_vals = norm_arr[sparse_mask]
+            sp_deatt_vals = deatt_norm_arr[sparse_idx]
+            sp_norm_vals = norm_arr[sparse_idx]
             if sp_deatt_vals.size >= 3:
                 s_self_sp = float(robust_half_normal_scale(sp_deatt_vals))
                 self_cap_scale = max(12.0, 2.5 * max(s_self_sp, 1.0))
                 if float(np.max(sp_scale)) > self_cap_scale:
                     sp_scale = np.minimum(sp_scale, self_cap_scale)
-            # 防止低权参考桶受粗差涂抹后的物理残差按 sqrt(w_hi/w_ref) 病态外推反掩蔽高权稀疏桶内的罪魁粗差：
-            # 1) 先检验低权参考桶是否存在单侧刚体平移（样本门槛 n_ref >= 8）：
-            #    - 对与参考桶同权或低权的受害稀疏点，沿用共模平移上界保护平移带内健康测点；
-            #    - 对极稀疏高权孤点（n_sp <= 4 且 w_sp >= 5 * med_w_ref），严禁把受害桶刚体平移 |med_p| 外推放大
-            #      给施暴者发放天价免死金牌，改为仅按去中位真实随机离散度 sc_p 定标。
-            # 2) 对高权稀疏子桶同步施加对称反掩蔽封顶，覆盖 2.5*tau ~ 15*tau 区间的高权孤峰（杜绝 4000+ 自指假门限）。
             thr_sp = np.maximum(tau_scale, tau_scale * sp_scale)
             n_sp_cnt = int(sp_norm_vals.size)
-            med_w_ref = float(np.median(w_arr[use_ref])) if np.any(use_ref) else 1.0
-            is_hi_w_sp = w_arr[sparse_mask] >= 5.0 * max(med_w_ref, 1.0e-12)
-            has_hi_w_isolated = bool(n_sp_cnt <= 4 and np.any(is_hi_w_sp))
+            med_w_ref = float(np.median(w_arr[use_ref_idx])) if use_ref_idx.size > 0 else 1.0
+            is_hi_w_sp = w_arr[sparse_idx] >= 5.0 * max(med_w_ref, 1.0e-12)
+            has_hi_w_isolated = bool(n_sp_cnt <= 4 and is_hi_w_sp.any())
             sc_p_ref: Optional[float] = None
             if (
                 signed_norm is not None
                 and has_explicit_groups
                 and g_code is not None
                 and int(g_code) in pot_groups
-                and int(np.count_nonzero(use_ref)) >= 8
+                and use_ref_idx.size >= 8
             ):
-                s_phys = signed_norm[use_ref] / sqrt_w_all[use_ref]
+                s_phys = signed_norm[use_ref_idx] / sw_use_ref
                 med_p = float(np.median(s_phys))
                 sc_p = float(robust_half_normal_scale(np.abs(s_phys - med_p), zero_floor=-1.0))
                 sc_p_ref = sc_p
@@ -7522,7 +7546,7 @@ def compute_adaptive_bad_threshold(
                         thr_sp = np.maximum(tau_scale, np.minimum(thr_sp, thr_cm_sp))
             if sp_norm_vals.size > 0:
                 max_norm_sp = float(np.max(sp_norm_vals))
-                ref_norm_med = float(np.median(deatt_norm_arr[use_ref])) if np.any(use_ref) else 0.0
+                ref_norm_med = float(np.median(deatt_use_ref)) if deatt_use_ref.size > 0 else 0.0
                 sp_med_self = float(np.median(sp_deatt_vals)) if sp_deatt_vals.size >= 3 else ref_norm_med
                 bg_med_sp = min(ref_norm_med, sp_med_self) if sp_deatt_vals.size >= 3 else ref_norm_med
                 if (
@@ -7538,10 +7562,8 @@ def compute_adaptive_bad_threshold(
                 elif (
                     has_hi_w_isolated
                     and max_norm_sp >= 2.5 * tau_scale
-                    and bool(np.any(is_hi_w_sp & (thr_sp > 0.60 * max_norm_sp)))
+                    and bool((is_hi_w_sp & (thr_sp > 0.60 * max_norm_sp)).any())
                 ):
-                    # 极稀疏高权孤点（w_sp >= 5*med_w_ref）遭受低权参考桶拖曳跨权外推反掩蔽（如 prt=4150 掩蔽 nr=15.7）：
-                    # 仅对跨权倍增后门限失真压过孤峰的极稀疏高权行施以 0.40*max_norm_sp 封顶，保证高权罪魁粗差可被检出
                     hi_cap_vec = np.full(n_sp_cnt, max(tau_scale, 0.40 * max_norm_sp), dtype=np.float64)
                     if sc_p_ref is not None and sc_p_ref > 0.0:
                         hi_cap_vec = np.minimum(
@@ -7552,89 +7574,89 @@ def compute_adaptive_bad_threshold(
                     thr_sp = np.where(is_hi_w_sp, np.minimum(thr_sp, hi_cap_vec), thr_sp)
                     sp_scale = np.minimum(sp_scale, thr_sp / max(tau_scale, 1.0e-9))
             need_up = (sp_scale > inflate_gate) & (thr_sp > tau_scale)
-            if np.any(need_up):
+            if need_up.any():
                 if per_row_thr is None:
                     per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                sp_idx = np.flatnonzero(sparse_mask)
-                per_row_thr[sp_idx[need_up]] = np.maximum(per_row_thr[sp_idx[need_up]], thr_sp[need_up])
+                per_row_thr[sparse_idx[need_up]] = np.maximum(per_row_thr[sparse_idx[need_up]], thr_sp[need_up])
 
-        if has_explicit_groups:
-            for g_val in np.unique(g_arr[uncalibrated_valid]).tolist():
-                _apply_sparse_fallback(
-                    valid & (g_arr == int(g_val)),
-                    uncalibrated_valid & (g_arr == int(g_val)),
-                    int(g_val),
-                )
+        if has_explicit_groups and g_idx_map is not None and g_uniq_order is not None:
+            for g_i in g_uniq_order:
+                ref_g_idx = g_idx_map[g_i]
+                sp_g_idx = ref_g_idx[~calibrated_mask[ref_g_idx]]
+                if sp_g_idx.size > 0:
+                    _apply_sparse_fallback_idx(ref_g_idx, sp_g_idx, g_i)
         else:
-            _apply_sparse_fallback(valid, uncalibrated_valid, None)
+            _apply_sparse_fallback_idx(valid_idx_all, uncalibrated_idx_all, None)
 
     # 双端下界异方差学生化校准（Bi-Bounded Heteroscedastic Studentization）：
-    # 针对功率/电流/流量等率通道跨 3~4 个数量级且叠加比例随机偏差的场景，构建同号双端下界真实幅值代理
-    #   mu_i = min(|z_i|, |z_est_i|) * 1_{z_i * z_est_i > 0}，
-    # 对虚高、掉零及反号粗差均严格零膨胀（零掩蔽），对正常重载主干支路自动补偿乘性噪声包络根除批量误删。
+    # 全流程在紧凑索引切片上运算并合并多重分位数查询，严格 0-ULP 等价且免除 20 万全长数组扫描。
     if allow_inflate_small and has_bi_mag:
+        sqrt_w_all = _get_sqrt_w_all()
         zv_arr = np.asarray(z_values, dtype=np.float64).ravel()
         ze_arr = np.asarray(z_est, dtype=np.float64).ravel()
         same_sign = np.isfinite(zv_arr) & np.isfinite(ze_arr) & ((zv_arr * ze_arr) > 0.0)
         mu_arr = np.where(same_sign, np.minimum(np.abs(zv_arr), np.abs(ze_arr)), 0.0)
         rate_set = {int(g) for g in rate_group_ids} if rate_group_ids else set()
 
-        def _calibrate_rate_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
+        def _calibrate_rate_hetero_idx(chan_idx: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
-            apply_c = chan_mask & (w_arr > 0.0)
-            if int(np.count_nonzero(apply_c)) < 16:
+            if chan_idx.size < 16:
                 return
-            hw_c = apply_c & (w_arr > 0.5)
-            stat_base_c = hw_c if int(np.count_nonzero(hw_c)) >= 16 else apply_c
-            stat_c = _eff_scale_mask(stat_base_c, min_req=16)
-            n_stat_c = int(np.count_nonzero(stat_c))
+            w_ch = w_arr[chan_idx]
+            apply_idx = chan_idx if bool((w_ch > 0.0).all()) else chan_idx[w_ch > 0.0]
+            if apply_idx.size < 16:
+                return
+            w_ap = w_arr[apply_idx]
+            hw_idx = apply_idx[w_ap > 0.5]
+            stat_base_idx = hw_idx if hw_idx.size >= 16 else apply_idx
+            stat_idx = _eff_scale_idx(stat_base_idx, min_req=16)
+            n_stat_c = int(stat_idx.size)
             if n_stat_c < 16:
                 return
-            mu_c = mu_arr[stat_c]
-            q50_mu = float(np.median(mu_c))
-            q88_mu = float(np.percentile(mu_c, 88.0))
+            mu_c = mu_arr[stat_idx]
+            q50_mu, q88_mu = np.percentile(mu_c, (50.0, 88.0))
+            q50_mu = float(q50_mu)
+            q88_mu = float(q88_mu)
             if q88_mu <= 1.0e-4 or q88_mu < 1.6 * max(q50_mu, 1.0e-6):
                 return
-            q45_mu = float(np.percentile(mu_c, 45.0))
-            q65_mu = max(float(np.percentile(mu_c, 65.0)), 1.0e-4)
-            light_m = stat_c & (mu_arr <= q45_mu)
-            heavy_m = stat_c & (mu_arr >= q65_mu)
-            if int(np.count_nonzero(heavy_m)) < 6 or int(np.count_nonzero(light_m)) < 6:
+            q45_mu, q65_mu_raw = np.percentile(mu_c, (45.0, 65.0))
+            q45_mu = float(q45_mu)
+            q65_mu = max(float(q65_mu_raw), 1.0e-4)
+            light_local = mu_c <= q45_mu
+            heavy_local = mu_c >= q65_mu
+            if int(np.count_nonzero(heavy_local)) < 6 or int(np.count_nonzero(light_local)) < 6:
                 return
 
-            sw_mu_h = sqrt_w_all[heavy_m] * mu_arr[heavy_m]
-            norm_h = deatt_norm_arr[heavy_m]
-            norm_l = deatt_norm_arr[light_m]
-            # 仅当重载集存在显著超标残差（P80 > 1.8）且混入大量准零自由度插值点时剥离零点稀释
+            sw_stat = sqrt_w_all[stat_idx]
+            deatt_stat = deatt_norm_arr[stat_idx]
+            sw_mu_h = sw_stat[heavy_local] * mu_c[heavy_local]
+            norm_h = deatt_stat[heavy_local]
+            norm_l = deatt_stat[light_local]
             if norm_h.size >= 16 and float(np.percentile(norm_h, 80.0)) > 1.8:
                 pos_h_m = norm_h > 2.0e-2
-                if int(np.count_nonzero(~pos_h_m)) * 4 >= norm_h.size and int(np.count_nonzero(pos_h_m)) >= 8:
+                n_pos_h = int(np.count_nonzero(pos_h_m))
+                if (norm_h.size - n_pos_h) * 4 >= norm_h.size and n_pos_h >= 8:
                     norm_h = norm_h[pos_h_m]
                     sw_mu_h = sw_mu_h[pos_h_m]
             if norm_l.size >= 16 and float(np.percentile(norm_l, 80.0)) > 1.8:
                 pos_l_m = norm_l > 2.0e-2
-                if int(np.count_nonzero(~pos_l_m)) * 4 >= norm_l.size and int(np.count_nonzero(pos_l_m)) >= 8:
+                n_pos_l = int(np.count_nonzero(pos_l_m))
+                if (norm_l.size - n_pos_l) * 4 >= norm_l.size and n_pos_l >= 8:
                     norm_l = norm_l[pos_l_m]
 
             s_light = float(robust_half_normal_scale(norm_l))
             s_heavy = float(robust_half_normal_scale(norm_h))
             is_pot_het = bool(has_explicit_groups and int(g_key) in pot_groups)
-            # 异方差单调可辨识检验：乘性模型 Var(r_tilde) = s0^2 + (alpha * sqrt(w) * mu)^2
-            # 必然满足重载层方差显著高于轻载层，且幅值与残差正相关（阻断粗差均匀/反向淹没伪造乘性噪声）；
-            # 对有名值势场（压力/温度/比焓），必须在物理空间检验物理幅值 mu 与物理绝对残差 |r| 的单调性，
-            # 严禁将异构高权重表（如 w=1000 vs w=10）上的单个巨型粗差误判为随 sqrt(w)*mu 增长的 85% 比例噪声。
-            # 仅在重载层尺度或极重尾分支真正需要时才惰性计算一次 Spearman 秩相关，避免 95% 未达门槛桶的无效排序
             _rho_het_cache: List[Optional[float]] = [None]
 
             def _get_rho_het() -> float:
                 if _rho_het_cache[0] is None:
-                    if is_pot_het and residual is not None and np.asarray(residual).size == norm_arr.size:
-                        phys_r_stat = np.abs(np.asarray(residual, dtype=np.float64).ravel()[stat_c])
+                    if is_pot_het and res_vec_safe is not None:
+                        phys_r_stat = np.abs(res_vec_safe[stat_idx])
                         _rho_het_cache[0] = _spearman_corr_fast(mu_c, phys_r_stat)
                     else:
-                        sw_mu_stat = sqrt_w_all[stat_c] * mu_c
-                        norm_stat = deatt_norm_arr[stat_c]
-                        _rho_het_cache[0] = _spearman_corr_fast(sw_mu_stat, norm_stat)
+                        sw_mu_stat = sw_stat * mu_c
+                        _rho_het_cache[0] = _spearman_corr_fast(sw_mu_stat, deatt_stat)
                 return float(_rho_het_cache[0])
 
             het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (_get_rho_het() > 0.15)
@@ -7642,42 +7664,31 @@ def compute_adaptive_bad_threshold(
             ref_sw_mu_med = float(np.median(sw_mu_h))
             het_extreme_tail_only = False
             if het_identifiable:
-                # 扣除轻载加性底噪 s_light，求净乘性增量 sqrt(max(0, norm_h^2 - s_light^2)) / (sqrt(w)*mu)
-                # 严禁剔除无超额正常点产生的精确 0.0（zero_floor=-1.0），避免零值截断选择偏差
                 excess_h = np.sqrt(np.maximum(0.0, norm_h * norm_h - s_light * s_light))
                 rel_h = excess_h / np.maximum(sw_mu_h, 1.0e-9)
                 alpha_cur = min(robust_half_normal_scale(rel_h, zero_floor=-1.0), alpha_cap_het)
             else:
                 alpha_cur = 0.0
-                # 长尾超重载尺度不变异方差检验（Long-Tail Heavy-Rate Heteroscedasticity）：
-                # 当率通道跨 2~3 个数量级（如大网 99% 支路在 0.5~5 p.u. 而顶部 <1% 特高压/大机组达 500~1100 p.u.）
-                # 且标称底噪远大于轻中载真实误差（s_light, s_heavy << 1.0）时，Q65 层级无法触及 1.25，
-                # 但长尾区同号双端下界 mu >= max(20, 10*Q65) 上 0.5%~1.5% 的正常仪表比例噪声会在顶部爆出 5~20σ 假峰；
-                # 仅在 >= 6 条长尾测点呈现一致 <=3% 级 50% 崩溃点比例噪声且主导极尾残差时激活，对虚高/归零/反号粗差严格零膨胀。
                 if not is_pot_het:
                     tail_mu_cut = max(20.0, 10.0 * q65_mu)
-                    tail_m = stat_c & (mu_arr >= tail_mu_cut)
-                    if int(np.count_nonzero(tail_m)) >= 6:
-                        norm_t = deatt_norm_arr[tail_m]
+                    tail_local = mu_c >= tail_mu_cut
+                    if int(np.count_nonzero(tail_local)) >= 6:
+                        norm_t = deatt_stat[tail_local]
+                        mu_t = mu_c[tail_local]
                         s_tail = float(robust_half_normal_scale(norm_t))
-                        sw_mu_t = sqrt_w_all[tail_m] * mu_arr[tail_m]
+                        sw_mu_t = sw_stat[tail_local] * mu_t
                         excess_t = np.sqrt(np.maximum(0.0, norm_t * norm_t - s_light * s_light))
                         rel_t = excess_t / np.maximum(sw_mu_t, 1.0e-9)
                         alpha_t = float(robust_half_normal_scale(rel_t, zero_floor=-1.0))
                         med_sw_t = float(np.median(sw_mu_t))
                         max_sw_t = float(np.max(sw_mu_t))
-                        max_mu_t = float(np.max(mu_arr[tail_m]))
                         tail_med_trigger = (
                             s_tail > 1.35 * max(1.0, s_light)
                             and 0.0 < alpha_t <= 0.03
                             and alpha_t * med_sw_t > 1.35
                         )
-                        # 极重尾分支：仅针对大电网中标称底噪远大于轻中载真实误差的静音率通道（n >= 100, s_light < 0.15, s_heavy < 0.50），
-                        # 当长尾内至少 3 条特高压/大机组测点达 >= 300 p.u. 且其 <=1.0% 级正常比例噪声显著超过加性底噪
-                        # （alpha_t * sw_mu_t > 1.5）并满足通道单调正相关与跨尺度递增时激活；
-                        # 且包络严格限定作用于极重尾测点自身（mu >= 250 p.u.），对中低载（含高权 w=200）与中小网绝对零影响。
                         ext_tail_hi_cnt = int(
-                            np.count_nonzero((mu_arr[tail_m] >= 300.0) & (alpha_t * sw_mu_t > 1.5))
+                            np.count_nonzero((mu_t >= 300.0) & (alpha_t * sw_mu_t > 1.5))
                         )
                         tail_extreme_trigger = (
                             (not tail_med_trigger)
@@ -7709,7 +7720,6 @@ def compute_adaptive_bad_threshold(
                     rho_tr_h = _half_normal_quantile(0.5 * (1.0 - frac_h)) / 0.6744897501960817
                 else:
                     rho_tr_h = 1.0
-                # 删坏/回流后若净乘性系数骤降超截尾理论下界（或单调性被证伪），释放污染记忆（与 apply_falsifiable_scale_memory 对齐）
                 if (
                     n_ref_h > 0
                     and n_stat_c > 0
@@ -7732,7 +7742,6 @@ def compute_adaptive_bad_threshold(
                     alpha_eff = max(alpha_cur, 0.92 * mem_a)
                     if mem_ext_only and (alpha_cur <= 0.0 or het_extreme_tail_only):
                         het_extreme_tail_only = True
-            # 仅当重载集确实表现出显著超加性比例噪声（> 1.35）时激活异方差包络，保证纯高斯加性小噪声算例 100% 退化回原阈值
             if alpha_eff * ref_sw_mu_med <= 1.35:
                 return
             if bucket_scale_memory is not None and update_scale_memory:
@@ -7741,10 +7750,7 @@ def compute_adaptive_bad_threshold(
                     bucket_scale_memory[het_mem_key] = alpha_eff
                     bucket_scale_memory[het_n_key] = n_stat_c
                     bucket_scale_memory[het_ext_key] = bool(het_extreme_tail_only)
-            # 统计估计优先采用高权子集，但包络补偿覆盖率通道内全部真实有效测点（含异构权重 w <= 0.5 的真实重载测点）；
-            # 若仅由极重尾分支激活，则严格只作用于极重尾测点自身（mu >= 250 p.u.），避免误膨胀中低载高权（w=200）测点。
-            apply_eff_c = (apply_c & (mu_arr >= 250.0)) if het_extreme_tail_only else apply_c
-            idx_c = np.flatnonzero(apply_eff_c)
+            idx_c = apply_idx[mu_arr[apply_idx] >= 250.0] if het_extreme_tail_only else apply_idx
             if idx_c.size == 0:
                 return
             base_add = (
@@ -7757,100 +7763,96 @@ def compute_adaptive_bad_threshold(
             het_scale = np.sqrt(base_add * base_add + mult_term * mult_term)
             thr_het = tau_scale * het_scale
             need_het = (het_scale > inflate_gate) & (thr_het > tau_scale)
-            if np.any(need_het):
+            if need_het.any():
                 if per_row_thr is None:
                     per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
                 per_row_thr[idx_c[need_het]] = np.maximum(per_row_thr[idx_c[need_het]], thr_het[need_het])
 
-        if has_explicit_groups:
+        if has_explicit_groups and g_idx_map is not None and g_uniq_order is not None:
             pot_sig_rel_map: Dict[int, float] = {}
-            for g_val in np.unique(g_arr[valid]).tolist():
-                g_int = int(g_val)
+            for g_int in g_uniq_order:
+                g_idx = g_idx_map[g_int]
                 if g_int in rate_set:
-                    _calibrate_rate_hetero(valid & (g_arr == g_int), g_int)
-                elif g_int in pot_groups and residual is not None and np.asarray(residual).size == norm_arr.size:
-                    # 正定有名值势场（压力/供回水温度/蒸汽比焓，med >= 5.0，严格排除标幺电压 ~1.0）异方差与稀释校准：
-                    # 1) 跨压级分区势场（q88/q50 >= 1.8）：按同号双端下界留一代理 mu_i 实施异方差学生化校准，
-                    #    对虚高/掉零/反号粗差严格零掩蔽；
-                    # 2) 同量级势场（热网温度 ~60-110°C、蒸汽比焓 ~3000 kJ/kg、中压蒸汽/燃气压力 ~5-15 bar）：
-                    #    在核心稳健区估计本底相对不确定度，并在窄带 [0.70, 1.30] * med_pot 内应用相对新息，
-                    #    既免受未收敛轮次 ze_arr 偏低塌陷干扰，又对掉零/反号/大幅倍增粗差严格保持零掩蔽；
-                    #    对单向树状回水温度 (grp 6/36) 在严重零残差稀释下引入同网供水温度 (grp 3/33) 0.65x 保守先验下界。
-                    pm_c = valid & (g_arr == g_int) & (w_arr > 0.0) & np.isfinite(zv_arr)
-                    if int(np.count_nonzero(pm_c)) >= 24:
-                        hw_pm = pm_c & (w_arr > 0.5)
-                        stat_pm = hw_pm if int(np.count_nonzero(hw_pm)) >= 16 else pm_c
-                        pos_zv = zv_arr[stat_pm]
-                        pos_zv = pos_zv[pos_zv > 0.0]
-                        if pos_zv.size >= 16 and float(np.median(pos_zv)) >= 5.0:
+                    _calibrate_rate_hetero_idx(g_idx, g_int)
+                elif g_int in pot_groups and res_vec_safe is not None:
+                    zv_g = zv_arr[g_idx]
+                    pm_idx = g_idx[np.isfinite(zv_g)]
+                    if pm_idx.size >= 24:
+                        hw_pm_idx = pm_idx[w_arr[pm_idx] > 0.5]
+                        stat_pm_idx = hw_pm_idx if hw_pm_idx.size >= 16 else pm_idx
+                        zv_stat_pm = zv_arr[stat_pm_idx]
+                        pos_zv = zv_stat_pm[zv_stat_pm > 0.0]
+                        if pos_zv.size >= 16:
                             med_pot = float(np.median(pos_zv))
-                            mu_pm = mu_arr[stat_pm]
-                            q50_mu_p = float(np.median(mu_pm))
-                            q88_mu_p = float(np.percentile(mu_pm, 88.0))
-                            is_multizone_pot = (
-                                q88_mu_p > 1.0e-4 and q88_mu_p >= 1.8 * max(q50_mu_p, 1.0e-6)
-                            )
-                            if is_multizone_pot:
-                                _calibrate_rate_hetero(pm_c, g_int)
-                            else:
-                                res_abs_all_p = np.abs(np.asarray(residual, dtype=np.float64).ravel())
-                                core_band_p = pm_c & (zv_arr >= 0.65 * med_pot) & (zv_arr <= 1.35 * med_pot)
-                                apply_band_p = pm_c & (zv_arr >= 0.70 * med_pot) & (zv_arr <= 1.30 * med_pot)
-                                mu_pot = np.where(apply_band_p, np.minimum(np.abs(zv_arr), 1.30 * med_pot), 0.0)
-                                core_stat_p = stat_pm & core_band_p
-                                n_core_stat_p = int(np.count_nonzero(core_stat_p))
-                                anc_m = core_stat_p & (res_abs_all_p > 2.0e-3 * med_pot)
-                                n_anc_p = int(np.count_nonzero(anc_m))
-                                sig_rel_p = 0.0
-                                # 仅当核心带内确有主体比例（>=40%）测点呈宏观连续不确定度时才按非零子集估计相对噪声；
-                                # 严禁过滤掉 60%+ 低残差正常点后仅拿少数粗差拖偏点算 MAD（否则把粗差本身抬成正常背景噪声掩蔽真粗差）
-                                if n_anc_p >= 12 and n_core_stat_p > 0 and n_anc_p >= int(0.40 * n_core_stat_p):
-                                    rel_err_anc = res_abs_all_p[anc_m] / max(med_pot, 1.0)
-                                    sig_rel_p = min(robust_half_normal_scale(rel_err_anc), 0.25)
-                                if g_int in (6, 36):
-                                    sup_sig = float(pot_sig_rel_map.get(g_int - 3, 0.0))
-                                    if sup_sig >= 0.015:
-                                        sig_rel_p = max(sig_rel_p, 0.65 * sup_sig)
-                                p_mem_key = -25000 - g_int
-                                sig_rel_p = apply_falsifiable_scale_memory(
-                                    bucket_scale_memory,
-                                    p_mem_key,
-                                    sig_rel_p,
-                                    int(np.count_nonzero(stat_pm)),
-                                    update_scale_memory=bool(update_scale_memory),
-                                    min_store_gate=0.015,
-                                    max_store_val=0.25,
+                            if med_pot >= 5.0:
+                                mu_pm = mu_arr[stat_pm_idx]
+                                q50_mu_p, q88_mu_p = np.percentile(mu_pm, (50.0, 88.0))
+                                q50_mu_p = float(q50_mu_p)
+                                q88_mu_p = float(q88_mu_p)
+                                is_multizone_pot = (
+                                    q88_mu_p > 1.0e-4 and q88_mu_p >= 1.8 * max(q50_mu_p, 1.0e-6)
                                 )
-                                if sig_rel_p >= 0.015:
-                                    pot_sig_rel_map[g_int] = sig_rel_p
-                                    idx_pm = np.flatnonzero(apply_band_p)
-                                    gam_p = float(_gam_c)
-                                    s_pm = rel_red_c[idx_pm] if rel_red_c is not None else np.full(idx_pm.size, 0.5)
-                                    proj_gain_pm = 1.0 / np.sqrt(np.maximum((1.0 - gam_p) * s_pm + gam_p, max(gam_p, 1.0e-12)))
-                                    rel_ind_scale = sig_rel_p * sqrt_w_all[idx_pm] * mu_pot[idx_pm] * proj_gain_pm
-                                    base_pm = (
-                                        (per_row_thr[idx_pm] / max(tau_scale, 1.0e-9))
-                                        if per_row_thr is not None
-                                        else np.ones(idx_pm.size, dtype=np.float64)
+                                if is_multizone_pot:
+                                    _calibrate_rate_hetero_idx(pm_idx, g_int)
+                                else:
+                                    zv_pm = zv_arr[pm_idx]
+                                    apply_band_local = (zv_pm >= 0.70 * med_pot) & (zv_pm <= 1.30 * med_pot)
+                                    core_stat_local = (zv_stat_pm >= 0.65 * med_pot) & (zv_stat_pm <= 1.35 * med_pot)
+                                    core_stat_idx = stat_pm_idx[core_stat_local]
+                                    n_core_stat_p = int(core_stat_idx.size)
+                                    res_abs_core = np.abs(res_vec_safe[core_stat_idx])
+                                    anc_local = res_abs_core > 2.0e-3 * med_pot
+                                    n_anc_p = int(np.count_nonzero(anc_local))
+                                    sig_rel_p = 0.0
+                                    if n_anc_p >= 12 and n_core_stat_p > 0 and n_anc_p >= int(0.40 * n_core_stat_p):
+                                        rel_err_anc = res_abs_core[anc_local] / max(med_pot, 1.0)
+                                        sig_rel_p = min(robust_half_normal_scale(rel_err_anc), 0.25)
+                                    if g_int in (6, 36):
+                                        sup_sig = float(pot_sig_rel_map.get(g_int - 3, 0.0))
+                                        if sup_sig >= 0.015:
+                                            sig_rel_p = max(sig_rel_p, 0.65 * sup_sig)
+                                    p_mem_key = -25000 - g_int
+                                    sig_rel_p = apply_falsifiable_scale_memory(
+                                        bucket_scale_memory,
+                                        p_mem_key,
+                                        sig_rel_p,
+                                        int(stat_pm_idx.size),
+                                        update_scale_memory=bool(update_scale_memory),
+                                        min_store_gate=0.015,
+                                        max_store_val=0.25,
                                     )
-                                    comb_pm = np.sqrt(np.maximum(base_pm, 1.0) ** 2 + rel_ind_scale ** 2)
-                                    thr_pm = tau_scale * comb_pm
-                                    need_pm = (comb_pm > inflate_gate) & (thr_pm > tau_scale)
-                                    if np.any(need_pm):
-                                        if per_row_thr is None:
-                                            per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
-                                        per_row_thr[idx_pm[need_pm]] = np.maximum(per_row_thr[idx_pm[need_pm]], thr_pm[need_pm])
+                                    if sig_rel_p >= 0.015:
+                                        pot_sig_rel_map[g_int] = sig_rel_p
+                                        idx_pm = pm_idx[apply_band_local]
+                                        if idx_pm.size > 0:
+                                            mu_pot_sub = np.minimum(np.abs(zv_arr[idx_pm]), 1.30 * med_pot)
+                                            gam_p = float(_gam_c)
+                                            s_pm = rel_red_c[idx_pm] if rel_red_c is not None else np.full(idx_pm.size, 0.5)
+                                            proj_gain_pm = 1.0 / np.sqrt(np.maximum((1.0 - gam_p) * s_pm + gam_p, max(gam_p, 1.0e-12)))
+                                            rel_ind_scale = sig_rel_p * sqrt_w_all[idx_pm] * mu_pot_sub * proj_gain_pm
+                                            base_pm = (
+                                                (per_row_thr[idx_pm] / max(tau_scale, 1.0e-9))
+                                                if per_row_thr is not None
+                                                else np.ones(idx_pm.size, dtype=np.float64)
+                                            )
+                                            comb_pm = np.sqrt(np.maximum(base_pm, 1.0) ** 2 + rel_ind_scale ** 2)
+                                            thr_pm = tau_scale * comb_pm
+                                            need_pm = (comb_pm > inflate_gate) & (thr_pm > tau_scale)
+                                            if need_pm.any():
+                                                if per_row_thr is None:
+                                                    per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
+                                                per_row_thr[idx_pm[need_pm]] = np.maximum(per_row_thr[idx_pm[need_pm]], thr_pm[need_pm])
         else:
-            _calibrate_rate_hetero(valid, 0)
+            _calibrate_rate_hetero_idx(valid_idx_all, 0)
             if per_row_thr is None:
-                real_w_m2 = valid & (w_arr > 0.5)
-                bg_m2 = real_w_m2 if int(np.count_nonzero(real_w_m2)) >= 10 else valid
-                bg_all2 = robust_half_normal_scale(deatt_norm_arr[bg_m2])
+                real_w_idx2 = valid_idx_all[w_arr[valid_idx_all] > 0.5]
+                bg_idx2 = real_w_idx2 if real_w_idx2.size >= 10 else valid_idx_all
+                bg_all2 = robust_half_normal_scale(deatt_norm_arr[bg_idx2])
                 bg_all2 = apply_falsifiable_scale_memory(
                     bucket_scale_memory,
                     -99998,
                     bg_all2,
-                    int(np.count_nonzero(bg_m2)),
+                    int(bg_idx2.size),
                     update_scale_memory=bool(update_scale_memory),
                     min_store_gate=1.35,
                     max_store_val=25.0,
@@ -7859,84 +7861,81 @@ def compute_adaptive_bad_threshold(
                 if bg_all2 > 1.35:
                     return float(tau_scale * bg_all2), None
 
-    # 雅可比状态微扰诱导异方差正交包络（Jacobian-Induced State-Noise Studentization）：
-    # 在含超低阻支路/闭合开关/异构高导纳短管与微压差奇异导数的网络中，同一率通道内不同支路的标幺雅可比行范数
-    #   nu_i = ||h_i D_x||_2 跨越 10 ~ 10^4 倍；当节点势变量存在超加性随机偏差时，正常状态估计抖动投影至高导纳轻载支路
-    # 会诱导出正比于 sqrt(w_i)*nu_i 的表观残差（而其自身流幅值 mu_i ~ 0 无法被幅值包络覆盖）。
-    # 仅在通道内导纳灵敏度确实显著异构 (Q88/Q50 >= 2.5) 且高灵敏集诱导残差实质超标时正交补偿，同构或小高斯算例严格零改动。
+    # 雅可比状态微扰诱导异方差正交包络（全紧凑索引 + 合并分位数，严格 0-ULP 等价）
     has_jac_norms = (
         jacobian_row_norms is not None
         and int(np.asarray(jacobian_row_norms).size) == norm_arr.size
     )
     if allow_inflate_small and has_jac_norms:
+        sqrt_w_all = _get_sqrt_w_all()
         nu_raw = np.maximum(np.asarray(jacobian_row_norms, dtype=np.float64).ravel(), 0.0)
         rate_set_j = {int(g) for g in rate_group_ids} if rate_group_ids else set()
 
-        def _calibrate_jacobian_induced_hetero(chan_mask: np.ndarray, g_key: int = 0) -> None:
+        def _calibrate_jacobian_induced_hetero_idx(chan_idx: np.ndarray, g_key: int = 0) -> None:
             nonlocal per_row_thr
-            apply_j = chan_mask & (w_arr > 0.0) & np.isfinite(nu_raw) & (nu_raw > 1.0e-12)
-            if int(np.count_nonzero(apply_j)) < 16:
+            if chan_idx.size < 16:
                 return
-            hw_j = apply_j & (w_arr > 0.5)
-            stat_base_j = hw_j if int(np.count_nonzero(hw_j)) >= 16 else apply_j
-            stat_j = _eff_scale_mask(stat_base_j, min_req=12)
-            nu_s = nu_raw[stat_j]
+            nu_ch = nu_raw[chan_idx]
+            apply_mask_ch = (w_arr[chan_idx] > 0.0) & np.isfinite(nu_ch) & (nu_ch > 1.0e-12)
+            apply_idx = chan_idx[apply_mask_ch]
+            if apply_idx.size < 16:
+                return
+            hw_idx_j = apply_idx[w_arr[apply_idx] > 0.5]
+            stat_base_j = hw_idx_j if hw_idx_j.size >= 16 else apply_idx
+            stat_idx_j = _eff_scale_idx(stat_base_j, min_req=12)
+            nu_s = nu_raw[stat_idx_j]
             if nu_s.size < 12:
                 return
-            med_nu = float(np.median(nu_s))
+            med_nu, q88_nu, q95_nu = np.percentile(nu_s, (50.0, 88.0, 95.0))
+            med_nu = float(med_nu)
+            q88_nu = float(q88_nu)
+            q95_nu = float(q95_nu)
             if med_nu <= 1.0e-12:
                 return
-            # 限制单点奇异导数极端放大比，防止微压差零点单点自掩蔽
-            nu_capped_all = np.minimum(nu_raw, 500.0 * med_nu)
-            sw_nu_s = sqrt_w_all[stat_j] * nu_capped_all[stat_j]
-            med_sw_nu = float(np.median(sw_nu_s)) if sw_nu_s.size else 0.0
-            q88_sw_nu = float(np.percentile(sw_nu_s, 88.0)) if sw_nu_s.size else 0.0
-            q88_nu = float(np.percentile(nu_s, 88.0))
-            q95_nu = float(np.percentile(nu_s, 95.0))
+            cap_hi_nu = 500.0 * med_nu
+            nu_cap_s = np.minimum(nu_s, cap_hi_nu)
+            sw_nu_s = sqrt_w_all[stat_idx_j] * nu_cap_s
+            med_sw_nu, q88_sw_nu = np.percentile(sw_nu_s, (50.0, 88.0))
+            med_sw_nu = float(med_sw_nu)
+            q88_sw_nu = float(q88_sw_nu)
             tail_cluster_only = False
-            high_j: Optional[np.ndarray] = None
+            high_local: Optional[np.ndarray] = None
+            deatt_stat_j = deatt_norm_arr[stat_idx_j]
             if q88_nu >= 2.5 * med_nu:
                 high_cut = max(float(np.percentile(nu_s, 75.0)), 2.0 * med_nu)
-                high_j = stat_j & (nu_raw >= high_cut)
+                high_local = nu_s >= high_cut
             else:
-                # 异构权重 × 导纳乘积状态噪声判据：当权重跨度大导致无量纲诱导灵敏度 sqrt(w)*nu 显著异构 (>=3.0x)，
-                # 且高灵敏度子集 50% 崩溃点中位数残差已实质超标 (>2.5) 时，确认为全局状态噪声投影而非尾部微压差孤簇
                 if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 3.0 * med_sw_nu:
                     sw_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
-                    cand_hj = stat_j & ((sqrt_w_all * nu_capped_all) >= sw_cut)
-                    if int(np.count_nonzero(cand_hj)) >= 12 and float(np.median(deatt_norm_arr[cand_hj])) > 2.5:
-                        high_j = cand_hj
-                if high_j is None and nu_s.size >= 40 and q95_nu >= 4.0 * med_nu:
-                    # 大规模辐射/多级减压管网中局部高导纳微压差支路簇占比约 5%~10%（落在 Q90~Q96）
+                    cand_local = sw_nu_s >= sw_cut
+                    if int(np.count_nonzero(cand_local)) >= 12 and float(np.median(deatt_stat_j[cand_local])) > 2.5:
+                        high_local = cand_local
+                if high_local is None and nu_s.size >= 40 and q95_nu >= 4.0 * med_nu:
                     tail_cluster_only = True
                     high_cut = max(float(np.percentile(nu_s, 90.0)), 3.0 * med_nu)
-                    high_j = stat_j & (nu_raw >= high_cut)
-            if high_j is None or int(np.count_nonzero(high_j)) < 6:
+                    high_local = nu_s >= high_cut
+            if high_local is None or int(np.count_nonzero(high_local)) < 6:
                 return
-            low_j = stat_j & (~high_j)
+            low_local = ~high_local
             s_low_j = (
-                float(robust_half_normal_scale(deatt_norm_arr[low_j]))
-                if int(np.count_nonzero(low_j)) >= 6
+                float(robust_half_normal_scale(deatt_stat_j[low_local]))
+                if int(np.count_nonzero(low_local)) >= 6
                 else 0.0
             )
-            sw_nu_h = sqrt_w_all[high_j] * nu_capped_all[high_j]
-            norm_hj = deatt_norm_arr[high_j]
+            sw_nu_h = sw_nu_s[high_local]
+            norm_hj = deatt_stat_j[high_local]
             if norm_hj.size >= 12 and float(np.percentile(norm_hj, 80.0)) > 1.8:
                 pos_hj = norm_hj > 2.0e-2
-                if int(np.count_nonzero(~pos_hj)) * 4 >= norm_hj.size and int(np.count_nonzero(pos_hj)) >= 6:
+                n_pos_hj = int(np.count_nonzero(pos_hj))
+                if (norm_hj.size - n_pos_hj) * 4 >= norm_hj.size and n_pos_hj >= 6:
                     norm_hj = norm_hj[pos_hj]
                     sw_nu_h = sw_nu_h[pos_hj]
             s_high_j = float(robust_half_normal_scale(norm_hj))
-            # 状态微扰诱导异方差可辨识检验：
-            # 1) 高灵敏层残差尺度须显著高于低灵敏层；
-            # 2) 非尾部孤簇情形下须满足无量纲灵敏度 sqrt(w)*nu 与残差单调正相关 (Spearman > 0.15)；
-            # 3) 物理顶尖高灵敏层（sw*nu 最高的 Top-1/3，至少 4 点）必须同样呈超底噪残差，
-            #    若最顶尖高灵敏支路残差接近 0，直接证伪全局状态微扰假设（防中段单点粗差伪造全网导纳异方差）。
             _rho_jac_cache: List[Optional[float]] = [None]
 
             def _get_rho_jac() -> float:
                 if _rho_jac_cache[0] is None:
-                    _rho_jac_cache[0] = _spearman_corr_fast(sw_nu_s, deatt_norm_arr[stat_j])
+                    _rho_jac_cache[0] = _spearman_corr_fast(sw_nu_s, deatt_stat_j)
                 return float(_rho_jac_cache[0])
 
             jac_identifiable = False
@@ -7962,27 +7961,25 @@ def compute_adaptive_bad_threshold(
                 sigma_x_ind_cur = 0.0
 
             sigma_x_body_cur = 0.0
-            n_body_j = 0
             if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 2.5 * med_sw_nu:
                 sw_body_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
-                body_j = (
-                    stat_j
-                    & (nu_raw >= 0.4 * med_nu)
-                    & (nu_raw <= 4.0 * med_nu)
-                    & ((sqrt_w_all * nu_capped_all) >= sw_body_cut)
-                )
-                n_body_j = int(np.count_nonzero(body_j))
-                if n_body_j >= 12 and float(np.median(deatt_norm_arr[body_j])) > 2.5:
-                    low_bj = stat_j & (~body_j)
+                body_local = (nu_s >= 0.4 * med_nu) & (nu_s <= 4.0 * med_nu) & (sw_nu_s >= sw_body_cut)
+                n_body_j = int(np.count_nonzero(body_local))
+                if n_body_j >= 12 and float(np.median(deatt_stat_j[body_local])) > 2.5:
+                    low_b_local = ~body_local
                     s_low_bj = (
-                        float(robust_half_normal_scale(deatt_norm_arr[low_bj]))
-                        if int(np.count_nonzero(low_bj)) >= 6
+                        float(robust_half_normal_scale(deatt_stat_j[low_b_local]))
+                        if int(np.count_nonzero(low_b_local)) >= 6
                         else 0.0
                     )
-                    norm_bj = deatt_norm_arr[body_j]
-                    sw_nu_b = sqrt_w_all[body_j] * nu_capped_all[body_j]
+                    norm_bj = deatt_stat_j[body_local]
+                    sw_nu_b = sw_nu_s[body_local]
                     k_top_b = max(4, norm_bj.size // 3)
-                    s_top_bj = float(robust_half_normal_scale(norm_bj[np.argsort(sw_nu_b)[-k_top_b:]]))
+                    if k_top_b < norm_bj.size:
+                        top_b_pos = np.argpartition(sw_nu_b, norm_bj.size - k_top_b)[-k_top_b:]
+                        s_top_bj = float(robust_half_normal_scale(norm_bj[top_b_pos]))
+                    else:
+                        s_top_bj = float(robust_half_normal_scale(norm_bj))
                     if (
                         float(robust_half_normal_scale(norm_bj)) > 1.25 * max(1.0, s_low_bj)
                         and s_top_bj > 1.15 * max(1.0, s_low_bj)
@@ -8041,7 +8038,9 @@ def compute_adaptive_bad_threshold(
                 if has_body_eff and sigma_x_body >= float(bucket_scale_memory.get(body_mem_key, 0.0)):
                     bucket_scale_memory[body_mem_key] = sigma_x_body
                     bucket_scale_memory[("__n__", body_mem_key)] = n_stat_j
-            idx_j = np.flatnonzero(apply_j)
+            idx_j = apply_idx
+            nu_apply_j = nu_raw[idx_j]
+            sw_apply_j = sqrt_w_all[idx_j]
             base_cur = (
                 (per_row_thr[idx_j] / max(tau_scale, 1.0e-9))
                 if per_row_thr is not None
@@ -8049,30 +8048,29 @@ def compute_adaptive_bad_threshold(
             )
             base_cur = np.maximum(base_cur, 1.0)
             ind_term = (
-                sigma_x_ind * sqrt_w_all[idx_j] * nu_capped_all[idx_j]
+                sigma_x_ind * sw_apply_j * np.minimum(nu_apply_j, cap_hi_nu)
                 if has_ind_eff
                 else np.zeros(idx_j.size, dtype=np.float64)
             )
             if tail_cluster_only:
-                ind_term = np.where(nu_raw[idx_j] >= 2.5 * med_nu, ind_term, 0.0)
+                ind_term = np.where(nu_apply_j >= 2.5 * med_nu, ind_term, 0.0)
             if has_body_eff:
-                # 对主体常规导纳状态抖动项按 6*med_nu 去奇点封顶，既无偏覆盖普通高权轻载支路又不放大微压差奇点
-                nu_body_cap = np.minimum(nu_raw[idx_j], 6.0 * med_nu)
-                ind_term = np.maximum(ind_term, sigma_x_body * sqrt_w_all[idx_j] * nu_body_cap)
+                nu_body_cap = np.minimum(nu_apply_j, 6.0 * med_nu)
+                ind_term = np.maximum(ind_term, sigma_x_body * sw_apply_j * nu_body_cap)
             comb_scale = np.sqrt(base_cur * base_cur + ind_term * ind_term)
             thr_ind = tau_scale * comb_scale
             need_ind = (comb_scale > inflate_gate) & (thr_ind > tau_scale)
-            if np.any(need_ind):
+            if need_ind.any():
                 if per_row_thr is None:
                     per_row_thr = np.full(norm_arr.size, tau_scale, dtype=np.float64)
                 per_row_thr[idx_j[need_ind]] = np.maximum(per_row_thr[idx_j[need_ind]], thr_ind[need_ind])
 
-        if has_explicit_groups:
-            for g_val in np.unique(g_arr[valid]).tolist():
-                if int(g_val) in rate_set_j:
-                    _calibrate_jacobian_induced_hetero(valid & (g_arr == int(g_val)), int(g_val))
+        if has_explicit_groups and g_idx_map is not None and g_uniq_order is not None:
+            for g_i in g_uniq_order:
+                if g_i in rate_set_j:
+                    _calibrate_jacobian_induced_hetero_idx(g_idx_map[g_i], g_i)
         else:
-            _calibrate_jacobian_induced_hetero(valid, 0)
+            _calibrate_jacobian_induced_hetero_idx(valid_idx_all, 0)
 
     # 相对权重标尺欠标定学生化校准（Under-Scaled Relative-Weight Heteroscedastic Studentization）：
     # 当用户提供的权重矩阵为无量纲相对权重 W = c * Sigma^{-1} (c << 1) 时，标称归一化残差整体缩小 sqrt(c) 倍，
@@ -8154,6 +8152,7 @@ def compute_adaptive_bad_threshold(
             _g_sig_u = float(robust_half_normal_scale(deatt_norm_arr[_g_all_u]))
             _allow_under_calib = 1.0e-4 <= _g_sig_u <= 0.35
     if _allow_under_calib:
+        sqrt_w_all = _get_sqrt_w_all()
         _under_fwer = math.sqrt(
             max(tau_base, 4.2) ** 2 + 2.0 * math.log(max(float(m_eff), 200.0) / 10.0)
         )

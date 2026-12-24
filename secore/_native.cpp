@@ -1752,21 +1752,30 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
     std::atomic<bool> pattern_miss{false};
     std::atomic<bool> bounds_failed{false};
     std::atomic<bool> alloc_failed{false};
+    std::atomic<bool> nonfinite_found{false};
+    std::atomic<bool> nonfinite_out{false};
     Py_BEGIN_ALLOW_THREADS
     const int n_threads = (n >= 2048) ? resolve_openmp_threads() : 1;
     #pragma omp parallel num_threads(n_threads)
     {
-        std::vector<int32_t> slot;
+        // 线程局部复用 slot 缓冲，消除每轮调用 n_threads * n * 4B 反复 malloc / memset(-1) / free
+        static thread_local std::vector<int32_t> slot;
         bool thread_ok = true;
-        try {
-            slot.assign(static_cast<size_t>(n), -1);
-        } catch (const std::bad_alloc&) {
-            alloc_failed.store(true, std::memory_order_relaxed);
-            thread_ok = false;
+        if (static_cast<int64_t>(slot.size()) < static_cast<int64_t>(n)) {
+            try {
+                slot.assign(static_cast<size_t>(n), -1);
+            } catch (const std::bad_alloc&) {
+                alloc_failed.store(true, std::memory_order_relaxed);
+                thread_ok = false;
+            }
         }
         #pragma omp for schedule(dynamic, 128)
         for (int32_t i = 0; i < n; ++i) {
-            if (!thread_ok || bounds_failed.load(std::memory_order_relaxed) || alloc_failed.load(std::memory_order_relaxed)) {
+            if (
+                !thread_ok
+                || bounds_failed.load(std::memory_order_relaxed)
+                || alloc_failed.load(std::memory_order_relaxed)
+            ) {
                 continue;
             }
             const int32_t gs = ia.ptr[i];
@@ -1778,6 +1787,7 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
             bool row_bad = false;
             bool has_diag = false;
             int32_t prev_j = i - 1;
+            int32_t filled_end = gs;
             for (int32_t gp = gs; gp < ge; ++gp) {
                 const int32_t j = ja.ptr[gp];
                 if (j <= prev_j || j >= n || slot[j] >= 0) {
@@ -1792,6 +1802,7 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                     a_out[gp] = 0.0;
                 }
                 slot[j] = gp;
+                filled_end = gp + 1;
             }
             if (!row_bad && damping != 0.0 && !has_diag) {
                 pattern_miss.store(true, std::memory_order_relaxed);
@@ -1800,7 +1811,7 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
             const int64_t re = rptr.ptr[i + 1];
             if (row_bad || rs < 0 || re < rs || re > rcol.size || re > rsrc.size) {
                 bounds_failed.store(true, std::memory_order_relaxed);
-                for (int32_t gp = gs; gp < ge; ++gp) {
+                for (int32_t gp = gs; gp < filled_end; ++gp) {
                     const int32_t j = ja.ptr[gp];
                     if (j >= 0 && j < n) slot[j] = -1;
                 }
@@ -1815,6 +1826,10 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                         break;
                     }
                     const double vi = ad[p0];
+                    if (!std::isfinite(vi)) {
+                        nonfinite_found.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
                     if (vi == 0.0) {
                         continue;
                     }
@@ -1852,6 +1867,10 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
                         break;
                     }
                     const double vi = ad[p0];
+                    if (!std::isfinite(vi)) {
+                        nonfinite_found.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
                     if (vi == 0.0) {
                         continue;
                     }
@@ -1883,6 +1902,9 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
             }
             for (int32_t gp = gs; gp < ge; ++gp) {
                 slot[ja.ptr[gp]] = -1;
+                if (!std::isfinite(a_out[gp])) {
+                    nonfinite_out.store(true, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -1891,12 +1913,16 @@ static PyObject* py_assemble_aat_upper_csr_cached(PyObject*, PyObject* args) {
         PyErr_NoMemory();
         return nullptr;
     }
+    if (nonfinite_found.load(std::memory_order_relaxed)) {
+        PyErr_SetString(PyExc_ValueError, "non-finite entries in A_csc.data in assemble_aat_upper_csr_cached");
+        return nullptr;
+    }
     if (bounds_failed.load(std::memory_order_relaxed)) {
         PyErr_SetString(PyExc_IndexError, "index out of bounds in assemble_aat_upper_csr_cached");
         return nullptr;
     }
 
-    if (pattern_miss.load(std::memory_order_relaxed)) {
+    if (pattern_miss.load(std::memory_order_relaxed) || nonfinite_out.load(std::memory_order_relaxed)) {
         Py_RETURN_FALSE;
     }
     Py_RETURN_TRUE;

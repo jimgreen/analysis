@@ -5029,13 +5029,26 @@ class MultiEnergyEstimatorMixin:
             shared_me_pin_cache = self._bdr_shared_pin_solver_cache
             me_pin_cache_is_shared = isinstance(shared_me_pin_cache, dict)
             me_pin_solver_cache: Dict = shared_me_pin_cache if me_pin_cache_is_shared else {}
+            _me_th_col_cache: Optional[Tuple[int, np.ndarray, np.ndarray]] = None
+            _me_th_indef_solver: Optional[Any] = None
+            from secore.mkl_pardiso import (
+                MKLPardisoSymIndefFactor as _ME_MKLPardisoSymIndefFactor,
+                is_mkl_pardiso_available as _me_mkl_indef_avail,
+            )
+            from secore.native_kernels import (
+                is_native_kernels_available as _me_nat_avail,
+                upper_csr_from_symmetric_csr_native as _me_nat_upper_csr,
+            )
+            from scipy.sparse import triu as _sp_triu_me
 
             def _solve_me_thermal_subspace(H_full_mat, res_vec_in: np.ndarray, th_cols_idx: np.ndarray) -> Optional[np.ndarray]:
                 """求解热力/比焓子块正规方程 (H_th^T W H_th + diag(reg)) d_th = H_th^T W r。
 
-                近零流热力/比焓子块条件数可达 1e14-1e16，必须使用带部分选主元的 SuperLU (spsolve)
-                保证满精度，避免无选主元 Cholesky 舍入漂移拖慢 Golub-Pereyra 投影收敛。
+                近零流热力/比焓子块条件数可达 1e14-1e16：对 n_th >= 120 优先复用选主元对称不定
+                MKL PARDISO (mtype=-2, 缩放+加权匹配+2步迭代精化) 跳过每步重复 SuperLU COLAMD 符号重排，
+                并经 SpMV 相对残差护栏校验，失败或小维无缝回退 SuperLU (spsolve) 保障满精度。
                 """
+                nonlocal _me_th_col_cache, _me_th_indef_solver
                 n_th_sub = int(th_cols_idx.size)
                 if n_th_sub == 0:
                     return None
@@ -5043,16 +5056,30 @@ class MultiEnergyEstimatorMixin:
                 n_rows_h, n_cols_h = int(H_full_mat.shape[0]), int(H_full_mat.shape[1])
                 H_th_csc = None
                 if h_fmt == "csr" and n_cols_h > 0:
-                    # 快速 CSR 列筛选：当 th_cols_idx 严格升序且合法时直接掩码抽取，绕开 SciPy H @ P 乘法与多余 get_index_dtype
-                    th_i = np.asarray(th_cols_idx, dtype=np.intp)
+                    # 复用固定 th_cols_idx 的列映射表，免去每步重分配 np.full(n_cols_h, -1) 与单调校验
+                    col_map = None
                     if (
-                        th_i.ndim == 1
-                        and int(th_i[0]) >= 0
-                        and int(th_i[-1]) < n_cols_h
-                        and (n_th_sub == 1 or bool((th_i[1:] > th_i[:-1]).all()))
+                        _me_th_col_cache is not None
+                        and _me_th_col_cache[0] == n_cols_h
+                        and _me_th_col_cache[1].size == n_th_sub
+                        and (
+                            th_cols_idx is _me_th_col_cache[1]
+                            or np.array_equal(th_cols_idx, _me_th_col_cache[1])
+                        )
                     ):
-                        col_map = np.full(n_cols_h, -1, dtype=np.int32)
-                        col_map[th_i] = np.arange(n_th_sub, dtype=np.int32)
+                        col_map = _me_th_col_cache[2]
+                    else:
+                        th_i = np.asarray(th_cols_idx, dtype=np.intp)
+                        if (
+                            th_i.ndim == 1
+                            and int(th_i[0]) >= 0
+                            and int(th_i[-1]) < n_cols_h
+                            and (n_th_sub == 1 or bool((th_i[1:] > th_i[:-1]).all()))
+                        ):
+                            col_map = np.full(n_cols_h, -1, dtype=np.int32)
+                            col_map[th_i] = np.arange(n_th_sub, dtype=np.int32)
+                            _me_th_col_cache = (n_cols_h, th_i.copy(), col_map)
+                    if col_map is not None:
                         h_ip = H_full_mat.indptr
                         h_nnz_full = int(h_ip[-1]) if h_ip.size else 0
                         mapped = col_map[H_full_mat.indices[:h_nnz_full]]
@@ -5119,6 +5146,35 @@ class MultiEnergyEstimatorMixin:
                     dg_sub = np.asarray(G_sub.diagonal(), dtype=np.float64)
                     reg_sub = np.where(dg_sub <= 1.0e-10, 1.0e-6, 1.0e-12 * np.maximum(dg_sub, 1.0))
                     G_reg = G_sub + diags(reg_sub, 0, format="csc")
+                if n_th_sub >= 120 and _me_mkl_indef_avail():
+                    try:
+                        # G_reg 对称：利用其 CSR 视图直接抽取上三角 CSR 喂给选主元对称不定 PARDISO (mtype=-2)
+                        G_csr_u = G_reg if getattr(G_reg, "format", None) == "csr" else G_reg.tocsr()
+                        if not getattr(G_csr_u, "has_sorted_indices", False):
+                            G_csr_u.sort_indices()
+                        nat_u = _me_nat_upper_csr(G_csr_u) if _me_nat_avail() else None
+                        if nat_u is not None:
+                            u_ia, u_ja, u_a = nat_u[0], nat_u[1], nat_u[2]
+                        else:
+                            Gu_sp = _sp_triu_me(G_csr_u, format="csr")
+                            if not Gu_sp.has_sorted_indices:
+                                Gu_sp.sort_indices()
+                            u_ia = np.ascontiguousarray(Gu_sp.indptr, dtype=np.int32)
+                            u_ja = np.ascontiguousarray(Gu_sp.indices, dtype=np.int32)
+                            u_a = np.ascontiguousarray(Gu_sp.data, dtype=np.float64)
+                        if _me_th_indef_solver is None or not _me_th_indef_solver.matches_pattern(n_th_sub, u_ia, u_ja):
+                            if _me_th_indef_solver is not None:
+                                _me_th_indef_solver.close()
+                                _me_th_indef_solver = None
+                            _me_th_indef_solver = _ME_MKLPardisoSymIndefFactor(n_th_sub, u_ia, u_ja, a_init=u_a)
+                        d_p = _me_th_indef_solver.factorize_and_solve(u_a, rhs_sub)
+                        if d_p is not None and d_p.size == n_th_sub:
+                            rhs_inf = float(np.max(np.abs(rhs_sub))) if rhs_sub.size else 1.0
+                            res_inf_p = float(np.max(np.abs(G_csr_u @ d_p - rhs_sub))) if rhs_sub.size else 0.0
+                            if np.isfinite(res_inf_p) and res_inf_p <= 1.0e-7 * max(1.0, rhs_inf):
+                                return d_p
+                    except Exception:
+                        pass
                 d_sub = np.atleast_1d(
                     np.asarray(spsolve(G_reg if getattr(G_reg, "format", None) == "csc" else G_reg.tocsc(), rhs_sub), dtype=np.float64)
                 ).ravel()
@@ -8117,6 +8173,12 @@ class MultiEnergyEstimatorMixin:
                     fest_e.restore_runtime_state(snap_e)
             raise
         finally:
+            if "_me_th_indef_solver" in locals() and _me_th_indef_solver is not None:
+                try:
+                    _me_th_indef_solver.close()
+                except Exception:
+                    pass
+                _me_th_indef_solver = None
             self._me_active_z_rows_cache = _prev_me_z_rows_cache
             self._me_fluid_bounds_cache = _prev_me_fluid_bounds_cache
             for _fest_fin in self.fluid_estimators.values():

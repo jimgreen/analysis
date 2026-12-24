@@ -678,7 +678,7 @@ class FluidStateEstimator:
                 self._invalidate_phys_eval_cache()
             return changed
         xv = np.asarray(x, dtype=np.float64)
-        if xv.size < int(self.base_supply_temperature) or not np.all(np.isfinite(xv[: self.base_supply_temperature])):
+        if xv.size < int(self.base_supply_temperature) or not np.isfinite(xv[: self.base_supply_temperature]).all():
             return False
         q_cl, d_cl = self._classic_passive_flow_and_deriv(xv[: self.n_potential])
         if q_cl.size == 0:
@@ -697,8 +697,8 @@ class FluidStateEstimator:
             changed = not bool(np.array_equal(prev, new_guard))
         else:
             new_guard = (~raw) & unclosed
-            changed = bool(np.any(new_guard))
-        if bool(np.any(new_guard)):
+            changed = bool(new_guard.any())
+        if bool(new_guard.any()):
             new_guard.flags.writeable = False
             self._pipe_law_cliff_guard = new_guard
         else:
@@ -2888,12 +2888,13 @@ class FluidStateEstimator:
         col_parts = []
         data_parts = []
         passive = net.passive_edge_pos
+        is_static_classic_layout = False
         if passive.size and passive_deriv is not None and self._mixed_active():
             q_d = np.asarray(self._mixed_q_deriv, dtype=np.float64)
             p_r = passive.astype(np.int32, copy=False)
             pdv = np.asarray(passive_deriv, dtype=np.float64)
             nz_p = pdv != 0.0
-            if np.any(nz_p):
+            if nz_p.any():
                 p_r_nz = p_r[nz_p]
                 pdv_nz = pdv[nz_p]
                 row_parts.extend((p_r_nz, p_r_nz))
@@ -2905,25 +2906,43 @@ class FluidStateEstimator:
                 )
                 data_parts.extend((pdv_nz, -pdv_nz))
             nz_q = q_d != 0.0
-            if np.any(nz_q):
+            if nz_q.any():
                 row_parts.append(p_r[nz_q])
                 col_parts.append(self.passive_state_by_edge[passive[nz_q]].astype(np.int32, copy=False))
                 data_parts.append(q_d[nz_q])
         elif passive.size and passive_deriv is not None:
-            p_rows = np.concatenate((passive, passive)).astype(np.int32, copy=False)
-            p_cols = np.concatenate((net.edge_i[passive], net.edge_j[passive])).astype(np.int32, copy=False)
-            p_data = np.concatenate((passive_deriv, -passive_deriv))
-            row_parts.append(p_rows)
-            col_parts.append(p_cols)
-            data_parts.append(p_data)
-        regulated = net.regulated_edge_pos
-        if regulated.size:
-            row_parts.append(regulated.astype(np.int32, copy=False))
-            col_parts.append(self.regulated_state_by_edge[regulated].astype(np.int32, copy=False))
-            data_parts.append(np.ones(regulated.size, dtype=np.float64))
+            is_static_classic_layout = True
+            st_tpl = getattr(self, "_flow_deriv_static_classic_rc", None)
+            if st_tpl is None or st_tpl[0] is not net:
+                p_rows_s = np.concatenate((passive, passive)).astype(np.int32, copy=False)
+                p_cols_s = np.concatenate((net.edge_i[passive], net.edge_j[passive])).astype(np.int32, copy=False)
+                regulated_s = net.regulated_edge_pos
+                if regulated_s.size:
+                    r_all_s = np.concatenate((p_rows_s, regulated_s.astype(np.int32, copy=False)))
+                    c_all_s = np.concatenate((p_cols_s, self.regulated_state_by_edge[regulated_s].astype(np.int32, copy=False)))
+                    reg_ones_s = np.ones(regulated_s.size, dtype=np.float64)
+                else:
+                    r_all_s = p_rows_s
+                    c_all_s = p_cols_s
+                    reg_ones_s = None
+                r_all_s.flags.writeable = False
+                c_all_s.flags.writeable = False
+                st_tpl = (net, r_all_s, c_all_s, reg_ones_s)
+                self._flow_deriv_static_classic_rc = st_tpl
+            _, r_all, c_all, reg_ones_s = st_tpl
+            if reg_ones_s is not None:
+                d_all = np.concatenate((passive_deriv, -passive_deriv, reg_ones_s))
+            else:
+                d_all = np.concatenate((passive_deriv, -passive_deriv))
+        if not is_static_classic_layout:
+            regulated = net.regulated_edge_pos
+            if regulated.size:
+                row_parts.append(regulated.astype(np.int32, copy=False))
+                col_parts.append(self.regulated_state_by_edge[regulated].astype(np.int32, copy=False))
+                data_parts.append(np.ones(regulated.size, dtype=np.float64))
         n_edges = len(net.edges)
         shape_fd = (n_edges, self.state_count)
-        if not row_parts:
+        if not is_static_classic_layout and not row_parts:
             empty_ip = np.zeros(n_edges + 1, dtype=np.int32)
             empty_idx = np.empty(0, dtype=np.int32)
             empty_dat = np.empty(0, dtype=np.float64)
@@ -2937,9 +2956,10 @@ class FluidStateEstimator:
                 has_sorted_indices=True,
                 has_canonical_format=True,
             )
-        r_all = row_parts[0] if len(row_parts) == 1 else np.concatenate(row_parts)
-        c_all = col_parts[0] if len(col_parts) == 1 else np.concatenate(col_parts)
-        d_all = data_parts[0] if len(data_parts) == 1 else np.concatenate(data_parts)
+        if not is_static_classic_layout:
+            r_all = row_parts[0] if len(row_parts) == 1 else np.concatenate(row_parts)
+            c_all = col_parts[0] if len(col_parts) == 1 else np.concatenate(col_parts)
+            d_all = data_parts[0] if len(data_parts) == 1 else np.concatenate(data_parts)
         n_ent = int(r_all.size)
         fd_cache = self._flow_deriv_csr_cache
         if (
@@ -2947,11 +2967,14 @@ class FluidStateEstimator:
             and fd_cache["shape"] == shape_fd
             and fd_cache["n_ent"] == n_ent
             and (
-                (n_ent == 0 or (r_all[0] == fd_cache["r_ref"][0] and r_all[-1] == fd_cache["r_ref"][-1]))
-                and (n_ent == 0 or (c_all[0] == fd_cache["c_ref"][0] and c_all[-1] == fd_cache["c_ref"][-1]))
+                (is_static_classic_layout and fd_cache.get("r_ro_ref") is r_all and fd_cache.get("c_ro_ref") is c_all)
+                or (
+                    (n_ent == 0 or (r_all[0] == fd_cache["r_ref"][0] and r_all[-1] == fd_cache["r_ref"][-1]))
+                    and (n_ent == 0 or (c_all[0] == fd_cache["c_ref"][0] and c_all[-1] == fd_cache["c_ref"][-1]))
+                    and np.array_equal(r_all, fd_cache["r_ref"])
+                    and np.array_equal(c_all, fd_cache["c_ref"])
+                )
             )
-            and np.array_equal(r_all, fd_cache["r_ref"])
-            and np.array_equal(c_all, fd_cache["c_ref"])
         ):
             slot = fd_cache.get("slot")
             if slot is None:
@@ -2989,6 +3012,8 @@ class FluidStateEstimator:
             "n_ent": n_ent,
             "r_ref": r_all.copy(),
             "c_ref": c_all.copy(),
+            "r_ro_ref": r_all if is_static_classic_layout else None,
+            "c_ro_ref": c_all if is_static_classic_layout else None,
             "indptr": mat.indptr,
             "indices": mat.indices,
             "slot": None,
@@ -5628,8 +5653,41 @@ class FluidStateEstimator:
                 has_sorted_indices=True,
                 has_canonical_format=True,
             )
-        r_all = row_parts[0] if len(row_parts) == 1 else np.concatenate(row_parts)
-        c_all = col_parts[0] if len(col_parts) == 1 else np.concatenate(col_parts)
+        caches = self._fluid_jac_csr_caches if hasattr(self, "_fluid_jac_csr_caches") else None
+        if caches is None:
+            caches = {}
+            self._fluid_jac_csr_caches = caches
+        shape_key = (n_rows, n_cols)
+        cache = caches.get(shape_key)
+        n_parts_rp = len(row_parts)
+        all_parts_ro = (n_parts_rp > 0) and all(
+            (not rp.flags.writeable) and (not cp.flags.writeable) for rp, cp in zip(row_parts, col_parts)
+        )
+        parts_sig = tuple((id(rp), id(cp)) for rp, cp in zip(row_parts, col_parts)) if all_parts_ro else None
+        if (
+            cache is not None
+            and parts_sig is not None
+            and cache.get("parts_sig") == parts_sig
+            and cache.get("slot") is not None
+        ):
+            d_all = data_parts[0] if len(data_parts) == 1 else np.concatenate(data_parts)
+            slot = cache["slot"]
+            nnz = cache["nnz"]
+            if cache["has_dups"]:
+                csr_data = np.bincount(slot, weights=d_all, minlength=nnz).astype(np.float64, copy=False)
+            else:
+                csr_data = np.empty(nnz, dtype=np.float64)
+                csr_data[slot] = d_all
+            return build_canonical_csr_fast(
+                csr_data,
+                cache["indices"],
+                cache["indptr"],
+                shape_key,
+                has_sorted_indices=True,
+                has_canonical_format=True,
+            )
+        r_all = row_parts[0] if n_parts_rp == 1 else np.concatenate(row_parts)
+        c_all = col_parts[0] if n_parts_rp == 1 else np.concatenate(col_parts)
         d_all = data_parts[0] if len(data_parts) == 1 else np.concatenate(data_parts)
         n_ent = int(r_all.size)
         if n_ent == 0:
@@ -5646,12 +5704,6 @@ class FluidStateEstimator:
                 has_sorted_indices=True,
                 has_canonical_format=True,
             )
-        caches = getattr(self, "_fluid_jac_csr_caches", None)
-        if caches is None:
-            caches = {}
-            self._fluid_jac_csr_caches = caches
-        shape_key = (n_rows, n_cols)
-        cache = caches.get(shape_key)
         if (
             cache is not None
             and cache["shape"] == shape_key
@@ -5671,6 +5723,9 @@ class FluidStateEstimator:
                 )
             )
         ):
+            if parts_sig is not None and cache.get("parts_sig") is None:
+                cache["parts_sig"] = parts_sig
+                cache["parts_keepalive"] = (tuple(row_parts), tuple(col_parts))
             slot = cache.get("slot")
             if slot is None:
                 # 连续两次命中同一稀疏模式：借助已排序 CSR 结构一次性编译槽位映射（免 np.unique 全排序）

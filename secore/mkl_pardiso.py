@@ -65,8 +65,8 @@ except Exception:
 
 _PARDISO_SYMBOLIC_POOL_LOCK = threading.Lock()
 _PARDISO_SYMBOLIC_POOL: "OrderedDict[Tuple[int, int, bool, int, int], List[dict]]" = OrderedDict()
-_PARDISO_SYMBOLIC_POOL_MAX_TOTAL = 8
-_PARDISO_SYMBOLIC_POOL_MIN_N = 1000
+_PARDISO_SYMBOLIC_POOL_MAX_TOTAL = 12
+_PARDISO_SYMBOLIC_POOL_MIN_N = 500
 _PARDISO_SYMBOLIC_POOL_TOTAL = 0
 _PARDISO_SYMBOLIC_POOL_STATS: Dict[str, int] = {"hits": 0, "puts": 0, "evicts": 0}
 
@@ -1093,9 +1093,6 @@ def build_upper_csr_from_aat(
     if not np.isfinite(beta) or beta < 0.0:
         raise ValueError(f"build_upper_csr_from_aat requires finite non-negative damping, got {damping!r}")
     A_csc_use = A_csc if getattr(A_csc, "format", None) == "csc" else A_csc.tocsc()
-    if A_csc_use.data.size and not bool(np.all(np.isfinite(A_csc_use.data))):
-        # 非有限数值入口直接报错，防止原生核因 NaN 返回 None 被误判为稀疏超集越界而销毁旧 PARDISO 句柄并构造大字典
-        raise ValueError("build_upper_csr_from_aat received non-finite entries in A_csc.data")
     if not getattr(A_csc_use, "has_canonical_format", True):
         A_csc_use = A_csc_use.copy()
         A_csc_use.sum_duplicates()
@@ -1107,8 +1104,8 @@ def build_upper_csr_from_aat(
     superset_reuse = pardiso_superset_reuse_enabled()
     native_ready = bool(NATIVE_ASSEMBLE_AAT_UPPER_CSR is not None and IS_NATIVE_KERNELS_AVAILABLE())
     a_pattern_same = _cached_a_pattern_matches(cached_pattern, A_csc_use, beta)
-    # 超快路径 0（OpenMP 原生 Gustavson 内核）：当 A_csc 稀疏拓扑与初始超集一致（覆盖全部同轮 WLS 迭代
-    # 及 masked-weight 删行），直接跳过 A.tocsr()、A@A.T 与 searchsorted，按固定超集 (ia, ja) 并行装配
+    # 超快路径 0（OpenMP 原生 Gustavson/L1 归并内核）：已融合 OpenMP 有限性校验，免除 Python 侧全数组扫描；
+    # 若存在 NaN/Inf 原生核直接抛 ValueError，避免误判超集越界。
     if native_ready and a_pattern_same:
         t_map = cached_pattern.get("a_transpose_map")
         if t_map is None and NATIVE_BUILD_CSC_TRANSPOSE_MAP is not None:
@@ -1124,9 +1121,7 @@ def build_upper_csr_from_aat(
         if a_native is not None:
             return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
 
-    # 超快路径 0A（原生 C++ 子集超集检测装配）：A_csc 因零导数消元或少量迎风翻转发生微变时，
-    # 直接调用带严格越界检测的原生核尝试按已有 (ia, ja) 超集装配；命中子集则免除 A@A.T、searchsorted 与 phase=11，
-    # 越界则严格返回 None 进入下方单调超集并集重建，数学结果与原正规方程完全一致。
+    # 超快路径 0A（原生 C++ 子集超集检测装配）：同样融合 OpenMP 有限性校验，命中子集则免除 A@A.T 与 phase=11。
     native_superset_miss = False
     if (
         superset_reuse
@@ -1191,6 +1186,10 @@ def build_upper_csr_from_aat(
                     cached_pattern["sub_tmaps"] = sub_tmaps
                 return cached_pattern["ia"], cached_pattern["ja"], a_native, cached_pattern
             native_superset_miss = True
+
+    if A_csc_use.data.size and not bool(np.isfinite(A_csc_use.data).all()):
+        # 非原生路径或首次建超集入口仍执行严格非有限值守卫
+        raise ValueError("build_upper_csr_from_aat received non-finite entries in A_csc.data")
 
     # 快速路径 0B（纯 NumPy；原生内核未编译或返回 None 时到达此处）：A 拓扑不变时按预计算乘积项映射装配，
     # 结果与下方 A @ A.T 路径逐位一致；映射在该模式首次被复用时才构建，一次性模式不额外付出构建开销
@@ -2275,5 +2274,122 @@ class MKLPardisoFactor:
         try:
             # 引用计数归零时外部已无任何存活持有者，优先将洁净符号核安全归还进程级 LRU 池复用
             self.release_to_pool()
+        except Exception:
+            pass
+
+
+class MKLPardisoSymIndefFactor:
+    """轻量对称不定选主元 MKL PARDISO 求解器（``mtype=-2``，支持 1e14–1e16 病态热力/比焓子块同结构符号复用）。
+
+    采用 Bunch-Kaufman 1×1/2×2 选主元 + 缩放与加权匹配（``iparm[10]=1, iparm[12]=1``）+ 2 步迭代精化（``iparm[7]=2``），
+    中小矩阵（``n < 2048``）使用单线程消除 OpenMP 同步开销，精度不低于 SuperLU 且同稀疏结构仅执行一次 ``phase=11`` 符号分析。
+    """
+
+    def __init__(self, n: int, ia: np.ndarray, ja: np.ndarray, a_init: Optional[np.ndarray] = None):
+        self._closed = True
+        self._pardiso = None
+        self._n = int(n)
+        self._ia = np.ascontiguousarray(ia, dtype=np.int32)
+        self._ja = np.ascontiguousarray(ja, dtype=np.int32)
+        self._pt = np.zeros(64, dtype=np.int64)
+        self._iparm = np.zeros(64, dtype=np.int32)
+        self._perm = np.zeros(self._n, dtype=np.int32)
+        self._dummy = np.zeros(1, dtype=np.float64)
+        with _MKL_PROBE_LOCK:
+            if not is_mkl_pardiso_available() or _MKL_PARDISO_FN is None:
+                raise RuntimeError("MKL PARDISO is not available")
+            self._pardiso = _MKL_PARDISO_FN
+        self._iparm[0] = 1   # 非默认参数
+        self._iparm[1] = 2   # METIS 填充最小重排
+        self._iparm[7] = 2   # 最多 2 步迭代精化保障 1e15 病态精度
+        self._iparm[9] = 8   # 对称不定小主元扰动门限 1e-8
+        self._iparm[10] = 1  # 启用矩阵缩放
+        self._iparm[12] = 1  # 启用加权匹配改善极端病态对角占优
+        self._iparm[34] = 1  # 0-based CSR 索引
+        self._closed = False
+        a_sym = (
+            np.ascontiguousarray(a_init, dtype=np.float64)
+            if (a_init is not None and int(np.asarray(a_init).size) == int(self._ja.size))
+            else np.ones(self._ja.size, dtype=np.float64)
+        )
+        err = self._call(11, a_sym, self._dummy, self._dummy)
+        if err != 0:
+            self.close()
+            raise RuntimeError(f"MKL PARDISO mtype=-2 phase=11 failed with error={err}")
+
+    def _call(self, phase_val: int, a_arr: np.ndarray, b_arr: np.ndarray, x_arr: np.ndarray) -> int:
+        if self._closed or self._pardiso is None:
+            return -1
+        _ensure_mkl_local_threads(1 if self._n < 2048 else _MKL_CLASSIC_THREADS)
+        maxfct = ctypes.c_int32(1)
+        mnum = ctypes.c_int32(1)
+        mtype = ctypes.c_int32(-2)
+        ph = ctypes.c_int32(phase_val)
+        n_c = ctypes.c_int32(self._n)
+        nrhs = ctypes.c_int32(1)
+        msglvl = ctypes.c_int32(0)
+        err = ctypes.c_int32(0)
+        self._pardiso(
+            self._pt.ctypes.data_as(_C_VOID_P),
+            ctypes.byref(maxfct),
+            ctypes.byref(mnum),
+            ctypes.byref(mtype),
+            ctypes.byref(ph),
+            ctypes.byref(n_c),
+            a_arr.ctypes.data_as(_C_DBL_P),
+            self._ia.ctypes.data_as(_C_INT32_P),
+            self._ja.ctypes.data_as(_C_INT32_P),
+            self._perm.ctypes.data_as(_C_INT32_P),
+            ctypes.byref(nrhs),
+            self._iparm.ctypes.data_as(_C_INT32_P),
+            ctypes.byref(msglvl),
+            b_arr.ctypes.data_as(_C_DBL_P),
+            x_arr.ctypes.data_as(_C_DBL_P),
+            ctypes.byref(err),
+        )
+        return int(err.value)
+
+    def matches_pattern(self, n: int, ia: np.ndarray, ja: np.ndarray) -> bool:
+        """检查上三角 CSR 结构是否与当前已分析符号句柄逐位一致。"""
+        if self._closed or int(n) != self._n:
+            return False
+        if int(ia.size) != int(self._ia.size) or int(ja.size) != int(self._ja.size):
+            return False
+        if ia is self._ia and ja is self._ja:
+            return True
+        return bool(np.array_equal(ia, self._ia) and np.array_equal(ja, self._ja))
+
+    def factorize_and_solve(self, a: np.ndarray, rhs: np.ndarray) -> Optional[np.ndarray]:
+        """复用已缓存符号句柄执行 phase=23 联合数值分解与选主元回代；失败返回 None。"""
+        if self._closed:
+            return None
+        a_c = np.ascontiguousarray(a, dtype=np.float64)
+        b_c = np.ascontiguousarray(rhs, dtype=np.float64)
+        if a_c.size != self._ja.size or b_c.size != self._n:
+            return None
+        x_out = np.empty(self._n, dtype=np.float64)
+        err = self._call(23, a_c, b_c, x_out)
+        if err != 0 or not bool(np.isfinite(x_out).all()):
+            return None
+        return x_out
+
+    def close(self) -> int:
+        """调用 phase=-1 释放底层 C 内存并清零句柄指针 pt，返回 MKL 错误码。"""
+        if self._closed or self._pardiso is None:
+            return 0
+        rc = 0
+        try:
+            rc = self._call(-1, self._dummy, self._dummy, self._dummy)
+        except Exception:
+            rc = -999
+        self._pt.fill(0)
+        self._closed = True
+        return rc
+
+    def __del__(self) -> None:
+        if sys.is_finalizing():
+            return
+        try:
+            self.close()
         except Exception:
             pass
