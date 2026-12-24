@@ -614,7 +614,7 @@ class FluidStateEstimator:
             return frozen
         raw = self._pipe_law_restore_mask_raw(q_cl, d_cl)
         guard = self._pipe_law_cliff_guard
-        if guard is not None and int(guard.size) == int(raw.size) and bool(np.any(guard)):
+        if guard is not None and int(guard.size) == int(raw.size) and guard.any():
             return raw & (~guard)
         return raw
 
@@ -707,21 +707,25 @@ class FluidStateEstimator:
             return np.zeros(0, dtype=bool)
         net_id = id(self.network)
         # 按网络实例及类/实例阈值参数缓存无量纲标量，消除高频重复调用 _pipe_law_parameters/_pipe_flow_base
-        r_ratio = float(self.PIPE_LAW_RESTORE_RATIO)
-        s_ratio = float(self.PIPE_LAW_FLOW_SMOOTH_RATIO)
-        max_stiff = float(self.PIPE_LAW_RESTORE_MAX_STIFFNESS_PU)
+        r_ratio = self.PIPE_LAW_RESTORE_RATIO
+        s_ratio = self.PIPE_LAW_FLOW_SMOOTH_RATIO
+        max_stiff = self.PIPE_LAW_RESTORE_MAX_STIFFNESS_PU
         sc = self._cached_restore_scalars
         if sc is None or sc[0] != net_id or sc[1] != r_ratio or sc[2] != s_ratio or sc[3] != max_stiff:
+            r_f = float(r_ratio)
+            s_f = float(s_ratio)
+            ms_f = float(max_stiff)
             pi_base, q_s = self._pipe_law_parameters()
             f_base = self._pipe_flow_base()
             pi_over_f = pi_base / max(f_base, 1e-12)
-            thr = r_ratio * (q_s / max(s_ratio, 1e-12))
-            sc = (net_id, r_ratio, s_ratio, max_stiff, pi_over_f, thr)
+            thr = r_f * (q_s / max(s_f, 1e-12))
+            sc = (net_id, r_ratio, s_ratio, max_stiff, pi_over_f, thr, ms_f)
             self._cached_restore_scalars = sc
         pi_over_f = sc[4]
         thr = sc[5]
+        ms_f = sc[6]
         d_arr = d_cl if (isinstance(d_cl, np.ndarray) and d_cl.dtype == np.float64) else np.asarray(d_cl, dtype=np.float64)
-        return (np.abs(q_cl) >= thr) & ((d_arr * pi_over_f) <= max_stiff)
+        return (np.abs(q_cl) >= thr) & ((d_arr * pi_over_f) <= ms_f)
 
     def _classic_passive_flows(self, potential: np.ndarray) -> np.ndarray:
         """按经典平方根本构由节点势能计算无源支路流量（严格复用 _classic_passive_flow_and_deriv 确保同源）。"""
@@ -2469,12 +2473,12 @@ class FluidStateEstimator:
                 v_ratio = delta_s / r_hypot
                 passive_deriv = conductance * (0.5 * (1.0 + v_ratio * v_ratio)) / sqrt_r
                 de_mask, de_slope = self._dead_end_passive_linearization()
-                if de_mask is not None and de_mask.size == passive_deriv.size and bool(np.any(de_mask)):
+                if de_mask is not None and de_mask.size == passive_deriv.size and de_mask.any():
                     # 零注入悬空支路在约化模型中恒有 Δ ≡ 0、q ≡ 0（由 _apply_state_ties 精确保持），
                     # 其奇点切线斜率 c/sqrt(δ) 不承载任何物理信息，代之以全尺度割线斜率维持叶子绑定行良态；
                     # 仅在支路确处于绑定态（|Δ| <= 10δ）时替换，未绑定的任意试探点保持解析导数严格自洽
                     tied_now = de_mask & (np.abs(delta) <= 10.0 * delta_s)
-                    if bool(np.any(tied_now)):
+                    if tied_now.any():
                         passive_deriv = passive_deriv.copy()
                         passive_deriv[tied_now] = de_slope[tied_now[de_mask]]
         regulated = net.regulated_edge_pos
@@ -3384,6 +3388,7 @@ class FluidStateEstimator:
                 e_fm is not None
                 and frozen_mask is not None
                 and e_fm.shape == frozen_mask.shape
+                and (frozen_mask.size == 0 or (e_fm[0] == frozen_mask[0] and e_fm[-1] == frozen_mask[-1]))
                 and bool(np.array_equal(e_fm, frozen_mask))
             )
             cg_ok = fm_ok and (
@@ -3392,6 +3397,7 @@ class FluidStateEstimator:
                     e_cg is not None
                     and cliff_guard is not None
                     and e_cg.shape == cliff_guard.shape
+                    and (cliff_guard.size == 0 or (e_cg[0] == cliff_guard[0] and e_cg[-1] == cliff_guard[-1]))
                     and bool(np.array_equal(e_cg, cliff_guard))
                 )
             )
@@ -3401,6 +3407,7 @@ class FluidStateEstimator:
                     e_ps is not None
                     and pipe_scale is not None
                     and e_ps.shape == pipe_scale.shape
+                    and (pipe_scale.size == 0 or (e_ps[0] == pipe_scale[0] and e_ps[-1] == pipe_scale[-1]))
                     and bool(np.array_equal(e_ps, pipe_scale))
                 )
             )
@@ -5143,7 +5150,7 @@ class FluidStateEstimator:
         eps_gate = float(tbal_plan.get("eps_gate", FluidStateEstimator.TBAL_EPS_GATE))
         m_reg = float(FluidStateEstimator.TBAL_M_REG)
         row_non_inj = tbal_plan.get("row_non_injector")
-        use_stagnant = row_non_inj is not None and bool(np.any(row_non_inj))
+        use_stagnant = row_non_inj is not None and bool(row_non_inj.any())
 
         if NATIVE_IS_AVAILABLE is not None and NATIVE_IS_AVAILABLE():
             # 优先使用含非注入滞止闭合项的一体化单遍 C++17 内核，彻底避免滞止分支在 Python 侧重算一遍
@@ -5376,7 +5383,7 @@ class FluidStateEstimator:
         df_du_other = np.where((w_up > 0.0) & (W_sub > 0.0), -(w_up / safe_W_sub) * alpha, 0.0)
 
         row_non_inj = tbal_plan.get("row_non_injector")
-        use_stagnant = row_non_inj is not None and bool(np.any(row_non_inj))
+        use_stagnant = row_non_inj is not None and bool(row_non_inj.any())
         f_total = f_node
         df_dq_out_term = np.zeros_like(q_in)
         if use_stagnant:
@@ -5688,14 +5695,14 @@ class FluidStateEstimator:
             if mixed_now:
                 q_d_e = np.asarray(self._mixed_q_deriv, dtype=np.float64)[plan["edge_flow_passive_idx"]] * plan["edge_flow_passive_sign"]
                 nz_p = dvals != 0.0
-                if np.any(nz_p):
+                if nz_p.any():
                     r_p = efp_rows[nz_p]
                     dv_p = dvals[nz_p]
                     row_parts.extend((r_p, r_p))
                     col_parts.extend((plan["edge_flow_passive_i"][nz_p], plan["edge_flow_passive_j"][nz_p]))
                     data_parts.extend((dv_p, -dv_p))
                 nz_q = q_d_e != 0.0
-                if np.any(nz_q):
+                if nz_q.any():
                     row_parts.append(efp_rows[nz_q])
                     col_parts.append((self.base_passive_flow + plan["edge_flow_passive_idx"][nz_q]).astype(np.int32))
                     data_parts.append(q_d_e[nz_q])
@@ -5723,12 +5730,12 @@ class FluidStateEstimator:
             s1_l2 = plan["lin2_s1"]
             s2_l2 = plan["lin2_s2"]
             nz1 = s1_l2 != 0.0
-            if np.any(nz1):
+            if nz1.any():
                 row_parts.append(lin2_rows[nz1])
                 col_parts.append(plan["lin2_c1"][nz1])
                 data_parts.append(s1_l2[nz1])
             nz2 = s2_l2 != 0.0
-            if np.any(nz2):
+            if nz2.any():
                 row_parts.append(lin2_rows[nz2])
                 col_parts.append(plan["lin2_c2"][nz2])
                 data_parts.append(s2_l2[nz2])
@@ -5755,7 +5762,7 @@ class FluidStateEstimator:
 
             # 下游端且存在热损时向量化写入对流量的精确 C^1 链式偏导（覆盖 |f| > m_adv_floor 及 (1e-9, m_adv_floor) 平滑过渡区）
             dn_mask = (~is_up_end) & (loss > 0.0) & (abs_f > 1.0e-9)
-            if np.any(dn_mask):
+            if dn_mask.any():
                 dn_idx = np.flatnonzero(dn_mask)
                 f_dn = f_val[dn_idx]
                 abs_dn = abs_f[dn_idx]
@@ -5775,21 +5782,21 @@ class FluidStateEstimator:
                 p_idx_dn = plan["adv_passive_idx"][dn_idx]
                 if passive_deriv is not None:
                     pm = p_idx_dn >= 0
-                    if np.any(pm):
+                    if pm.any():
                         pi_sel = dn_idx[pm]
                         r_p = adv_rows[pi_sel]
                         dv_p = flow_scale[pm] * passive_deriv[p_idx_dn[pm]]
                         if mixed_now:
                             dv_q = flow_scale[pm] * np.asarray(self._mixed_q_deriv, dtype=np.float64)[p_idx_dn[pm]]
                             nz_p = dv_p != 0.0
-                            if np.any(nz_p):
+                            if nz_p.any():
                                 r_pn = r_p[nz_p]
                                 dv_pn = dv_p[nz_p]
                                 row_parts.extend((r_pn, r_pn))
                                 col_parts.extend((plan["adv_i"][pi_sel[nz_p]], plan["adv_j"][pi_sel[nz_p]]))
                                 data_parts.extend((dv_pn, -dv_pn))
                             nz_q = dv_q != 0.0
-                            if np.any(nz_q):
+                            if nz_q.any():
                                 row_parts.append(r_p[nz_q])
                                 col_parts.append((self.base_passive_flow + p_idx_dn[pm][nz_q]).astype(np.int32))
                                 data_parts.append(dv_q[nz_q])
@@ -5802,7 +5809,7 @@ class FluidStateEstimator:
                             data_parts.append(-dv_p)
                 reg_dn = plan["adv_reg_col"][dn_idx]
                 rm = reg_dn >= 0
-                if np.any(rm):
+                if rm.any():
                     row_parts.append(adv_rows[dn_idx[rm]])
                     col_parts.append(reg_dn[rm])
                     data_parts.append(flow_scale[rm])

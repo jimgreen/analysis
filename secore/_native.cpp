@@ -2998,8 +2998,8 @@ static PyObject* py_eval_dc_branch_power_values(PyObject*, PyObject* args) {
     }
     if (bounds_ok) {
 #ifdef _OPENMP
-        const int n_threads = (m >= 4096 && rows_strictly_inc) ? resolve_openmp_threads() : 1;
-#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 4096 && rows_strictly_inc)
+        const int n_threads = (m >= 65536 && rows_strictly_inc) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 65536 && rows_strictly_inc)
 #endif
         for (int64_t k = 0; k < m; ++k) {
             const double vi = v[bi.ptr[k]];
@@ -3091,8 +3091,8 @@ static PyObject* py_eval_fluid_pipe_law(PyObject*, PyObject* args) {
     }
     if (bounds_ok) {
 #ifdef _OPENMP
-        const int n_threads = (m >= 4096) ? resolve_openmp_threads() : 1;
-#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 4096)
+        const int n_threads = (m >= 65536) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(m >= 65536)
 #endif
         for (int64_t k = 0; k < m; ++k) {
             const double d = x[ei.ptr[k]] - x[ej.ptr[k]];
@@ -3216,7 +3216,7 @@ static PyObject* py_eval_fluid_upwind_mix(PyObject*, PyObject* args) {
             }
         }
         if (bounds_ok) {
-            if (E >= 8192) {
+            if (E >= 65536) {
                 std::vector<double> he_w_buf(static_cast<size_t>(E), 0.0);
                 std::vector<double> he_num_buf(static_cast<size_t>(E), 0.0);
 #ifdef _OPENMP
@@ -6397,6 +6397,493 @@ static PyObject* py_upper_csr_to_sym_csc_map(PyObject*, PyObject* args) {
     return PyLong_FromLongLong(static_cast<long long>(total_nnz));
 }
 
+// ============================================================================
+// 36. C++17 对称 CSR 单遍提取上三角 CSR 核 (upper_csr_from_symmetric_csr)
+// ============================================================================
+// 利用对称 CSR 升序列号通过 std::lower_bound 跳过下三角扫描，直出 (ia, ja, a)
+// 及按需可选的 (upper_mask, sup_keys)，严格 0-ULP 逐位等价。
+static PyObject* py_upper_csr_from_symmetric_csr(PyObject*, PyObject* args) {
+    long long n_ll = 0;
+    int sorted_rows = 0;
+    PyObject *obj_ip = nullptr, *obj_idx = nullptr, *obj_dat = nullptr;
+    PyObject *obj_ia = nullptr, *obj_ja = nullptr, *obj_a = nullptr;
+    PyObject *obj_mask = nullptr, *obj_keys = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "LOOOOOOOOi",
+            &n_ll, &obj_ip, &obj_idx, &obj_dat,
+            &obj_ia, &obj_ja, &obj_a, &obj_mask, &obj_keys, &sorted_rows)) {
+        return nullptr;
+    }
+    if (n_ll < 0) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    const int64_t n = static_cast<int64_t>(n_ll);
+    PyBufGuard g_ip, g_idx, g_dat, g_ia, g_ja, g_a, g_mask, g_keys;
+    if (!g_ip.acquire(obj_ip, PyBUF_C_CONTIGUOUS) ||
+        !g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_dat.acquire(obj_dat, PyBUF_C_CONTIGUOUS) ||
+        !g_ia.acquire(obj_ia, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_ja.acquire(obj_ja, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_a.acquire(obj_a, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool want_mask = (obj_mask != nullptr && obj_mask != Py_None);
+    const bool want_keys = (obj_keys != nullptr && obj_keys != Py_None);
+    if (want_mask && !g_mask.acquire(obj_mask, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (want_keys && !g_keys.acquire(obj_keys, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_signed_int_32_or_64(g_ip.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_idx.view) ||
+        !buf_is_1d_float64(g_dat.view) ||
+        !buf_is_1d_int32(g_ia.view) ||
+        !buf_is_1d_int32(g_ja.view) ||
+        !buf_is_1d_float64(g_a.view)) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    if (want_mask && !buf_is_1d_bool_or_u8(g_mask.view)) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    if (want_keys && !buf_is_1d_int64(g_keys.view)) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    const int64_t ip_len = static_cast<int64_t>(g_ip.view.shape[0]);
+    const int64_t idx_len = static_cast<int64_t>(g_idx.view.shape[0]);
+    const int64_t dat_len = static_cast<int64_t>(g_dat.view.shape[0]);
+    const int64_t ia_len = static_cast<int64_t>(g_ia.view.shape[0]);
+    const int64_t ja_len = static_cast<int64_t>(g_ja.view.shape[0]);
+    const int64_t a_len = static_cast<int64_t>(g_a.view.shape[0]);
+    if (ip_len < n + 1 || ia_len < n + 1) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    const bool ip32 = (g_ip.view.itemsize == 4);
+    const bool idx32 = (g_idx.view.itemsize == 4);
+    const int32_t* ip_i32 = ip32 ? static_cast<const int32_t*>(g_ip.view.buf) : nullptr;
+    const int64_t* ip_i64 = ip32 ? nullptr : static_cast<const int64_t*>(g_ip.view.buf);
+    const int32_t* idx_i32 = idx32 ? static_cast<const int32_t*>(g_idx.view.buf) : nullptr;
+    const int64_t* idx_i64 = idx32 ? nullptr : static_cast<const int64_t*>(g_idx.view.buf);
+    auto get_ip = [ip32, ip_i32, ip_i64](int64_t k) noexcept -> int64_t {
+        return ip32 ? static_cast<int64_t>(ip_i32[k]) : ip_i64[k];
+    };
+    auto get_idx = [idx32, idx_i32, idx_i64](int64_t k) noexcept -> int64_t {
+        return idx32 ? static_cast<int64_t>(idx_i32[k]) : idx_i64[k];
+    };
+    const int64_t nnz = (n > 0) ? get_ip(n) : 0;
+    if (nnz < 0 || nnz > idx_len || nnz > dat_len) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    if (want_mask && static_cast<int64_t>(g_mask.view.shape[0]) < nnz) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    const double* dat_ptr = static_cast<const double*>(g_dat.view.buf);
+    int32_t* out_ia = static_cast<int32_t*>(g_ia.view.buf);
+    int32_t* out_ja = static_cast<int32_t*>(g_ja.view.buf);
+    double* out_a = static_cast<double*>(g_a.view.buf);
+    uint8_t* out_mask = want_mask ? static_cast<uint8_t*>(g_mask.view.buf) : nullptr;
+    int64_t* out_keys = want_keys ? static_cast<int64_t*>(g_keys.view.buf) : nullptr;
+    const int64_t keys_len = want_keys ? static_cast<int64_t>(g_keys.view.shape[0]) : 0;
+
+    bool valid = true;
+    int64_t u_nnz = 0;
+    Py_BEGIN_ALLOW_THREADS
+    out_ia[0] = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t p0 = get_ip(i);
+        const int64_t p1 = get_ip(i + 1);
+        if (p0 < 0 || p1 < p0 || p1 > nnz) {
+            valid = false;
+            break;
+        }
+        int64_t p_start = p0;
+        if (sorted_rows && p1 > p0) {
+            if (idx32) {
+                const int32_t* lo = std::lower_bound(idx_i32 + p0, idx_i32 + p1, static_cast<int32_t>(i));
+                p_start = static_cast<int64_t>(lo - idx_i32);
+            } else {
+                const int64_t* lo = std::lower_bound(idx_i64 + p0, idx_i64 + p1, i);
+                p_start = static_cast<int64_t>(lo - idx_i64);
+            }
+            if (want_mask) {
+                if (p_start > p0) {
+                    std::memset(out_mask + p0, 0, static_cast<size_t>(p_start - p0));
+                }
+                if (p1 > p_start) {
+                    std::memset(out_mask + p_start, 1, static_cast<size_t>(p1 - p_start));
+                }
+            }
+            const int64_t row_u = p1 - p_start;
+            if (u_nnz + row_u > ja_len || u_nnz + row_u > a_len ||
+                (want_keys && u_nnz + row_u > keys_len) ||
+                u_nnz + row_u > static_cast<int64_t>(INT32_MAX)) {
+                valid = false;
+                break;
+            }
+            const int64_t row_base = i * n;
+            for (int64_t p = p_start; p < p1; ++p) {
+                const int64_t c = get_idx(p);
+                if (c < i || c > static_cast<int64_t>(INT32_MAX)) {
+                    valid = false;
+                    break;
+                }
+                out_ja[u_nnz] = static_cast<int32_t>(c);
+                out_a[u_nnz] = dat_ptr[p];
+                if (want_keys) {
+                    out_keys[u_nnz] = row_base + c;
+                }
+                ++u_nnz;
+            }
+            if (!valid) {
+                break;
+            }
+        } else {
+            const int64_t row_base = i * n;
+            for (int64_t p = p0; p < p1; ++p) {
+                const int64_t c = get_idx(p);
+                if (c >= i) {
+                    if (want_mask) {
+                        out_mask[p] = 1;
+                    }
+                    if (u_nnz >= ja_len || u_nnz >= a_len ||
+                        (want_keys && u_nnz >= keys_len) ||
+                        c > static_cast<int64_t>(INT32_MAX) ||
+                        u_nnz >= static_cast<int64_t>(INT32_MAX)) {
+                        valid = false;
+                        break;
+                    }
+                    out_ja[u_nnz] = static_cast<int32_t>(c);
+                    out_a[u_nnz] = dat_ptr[p];
+                    if (want_keys) {
+                        out_keys[u_nnz] = row_base + c;
+                    }
+                    ++u_nnz;
+                } else if (want_mask) {
+                    out_mask[p] = 0;
+                }
+            }
+            if (!valid) {
+                break;
+            }
+        }
+        out_ia[i + 1] = static_cast<int32_t>(u_nnz);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!valid) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    return PyLong_FromLongLong(static_cast<long long>(u_nnz));
+}
+
+// ============================================================================
+// 37. C++17 CSR 逐列（可选行加权）平方和单遍核 (csr_col_sq_sum)
+// ============================================================================
+// 按行升序标量累加，与原 np.bincount(idx, weights=(v*v)*w_r) 累加顺序逐位一致（严格 0-ULP），
+// 彻底免除 np.repeat 及多个 nnz 级临时大数组分配。
+static PyObject* py_csr_col_sq_sum(PyObject*, PyObject* args) {
+    long long n_rows_ll = 0, n_cols_ll = 0;
+    PyObject *obj_ip = nullptr, *obj_idx = nullptr, *obj_dat = nullptr;
+    PyObject *obj_rw = nullptr, *obj_out = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "LLOOOOO",
+            &n_rows_ll, &n_cols_ll, &obj_ip, &obj_idx, &obj_dat, &obj_rw, &obj_out)) {
+        return nullptr;
+    }
+    if (n_rows_ll < 0 || n_cols_ll < 0) {
+        Py_RETURN_FALSE;
+    }
+    const int64_t n_rows = static_cast<int64_t>(n_rows_ll);
+    const int64_t n_cols = static_cast<int64_t>(n_cols_ll);
+    PyBufGuard g_ip, g_idx, g_dat, g_rw, g_out;
+    if (!g_ip.acquire(obj_ip, PyBUF_C_CONTIGUOUS) ||
+        !g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_dat.acquire(obj_dat, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    const bool has_rw = (obj_rw != nullptr && obj_rw != Py_None);
+    if (has_rw && !g_rw.acquire(obj_rw, PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_signed_int_32_or_64(g_ip.view) ||
+        !buf_is_1d_signed_int_32_or_64(g_idx.view) ||
+        !buf_is_1d_float64(g_dat.view) ||
+        !buf_is_1d_float64(g_out.view)) {
+        Py_RETURN_FALSE;
+    }
+    if (has_rw && !buf_is_1d_float64(g_rw.view)) {
+        Py_RETURN_FALSE;
+    }
+    if (static_cast<int64_t>(g_ip.view.shape[0]) < n_rows + 1 ||
+        static_cast<int64_t>(g_out.view.shape[0]) < n_cols ||
+        (has_rw && static_cast<int64_t>(g_rw.view.shape[0]) < n_rows)) {
+        Py_RETURN_FALSE;
+    }
+    const bool ip32 = (g_ip.view.itemsize == 4);
+    const bool idx32 = (g_idx.view.itemsize == 4);
+    const int32_t* ip_i32 = ip32 ? static_cast<const int32_t*>(g_ip.view.buf) : nullptr;
+    const int64_t* ip_i64 = ip32 ? nullptr : static_cast<const int64_t*>(g_ip.view.buf);
+    const int32_t* idx_i32 = idx32 ? static_cast<const int32_t*>(g_idx.view.buf) : nullptr;
+    const int64_t* idx_i64 = idx32 ? nullptr : static_cast<const int64_t*>(g_idx.view.buf);
+    auto get_ip = [ip32, ip_i32, ip_i64](int64_t k) noexcept -> int64_t {
+        return ip32 ? static_cast<int64_t>(ip_i32[k]) : ip_i64[k];
+    };
+    auto get_idx = [idx32, idx_i32, idx_i64](int64_t k) noexcept -> int64_t {
+        return idx32 ? static_cast<int64_t>(idx_i32[k]) : idx_i64[k];
+    };
+    const int64_t nnz = (n_rows > 0) ? get_ip(n_rows) : 0;
+    if (nnz < 0 || nnz > static_cast<int64_t>(g_idx.view.shape[0]) ||
+        nnz > static_cast<int64_t>(g_dat.view.shape[0])) {
+        Py_RETURN_FALSE;
+    }
+    const double* dat_ptr = static_cast<const double*>(g_dat.view.buf);
+    const double* rw_ptr = has_rw ? static_cast<const double*>(g_rw.view.buf) : nullptr;
+    double* out_ptr = static_cast<double*>(g_out.view.buf);
+
+    bool ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    std::fill(out_ptr, out_ptr + n_cols, 0.0);
+    if (!has_rw) {
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const int64_t p0 = get_ip(r);
+            const int64_t p1 = get_ip(r + 1);
+            if (p0 < 0 || p1 < p0 || p1 > nnz) {
+                ok = false;
+                break;
+            }
+            for (int64_t p = p0; p < p1; ++p) {
+                const int64_t c = get_idx(p);
+                if (c < 0 || c >= n_cols) {
+                    ok = false;
+                    break;
+                }
+                const double v = dat_ptr[p];
+                out_ptr[c] += v * v;
+            }
+            if (!ok) {
+                break;
+            }
+        }
+    } else {
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const int64_t p0 = get_ip(r);
+            const int64_t p1 = get_ip(r + 1);
+            if (p0 < 0 || p1 < p0 || p1 > nnz) {
+                ok = false;
+                break;
+            }
+            const double w_r = rw_ptr[r];
+            if (!(std::isfinite(w_r) && w_r > 0.0)) {
+                continue;
+            }
+            for (int64_t p = p0; p < p1; ++p) {
+                const int64_t c = get_idx(p);
+                if (c < 0 || c >= n_cols) {
+                    ok = false;
+                    break;
+                }
+                const double v = dat_ptr[p];
+                out_ptr[c] += (v * v) * w_r;
+            }
+            if (!ok) {
+                break;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        Py_RETURN_FALSE;
+    }
+    Py_RETURN_TRUE;
+}
+
+// ============================================================================
+// 38. C++17 O(M + K) 稳定计数分桶核 (stable_bucket_partition)
+// ============================================================================
+// 替代 np.argsort(keys, kind="mergesort") + np.unique(return_index=True)：
+// 当键跨度 <= max_span 时单次线性计数分桶，严格保持同桶下标先后顺序逐位一致。
+static PyObject* py_stable_bucket_partition(PyObject*, PyObject* args) {
+    PyObject *obj_idx = nullptr, *obj_keys = nullptr;
+    PyObject *obj_out_idx = nullptr, *obj_out_uniq = nullptr, *obj_out_starts = nullptr;
+    long long max_span_ll = 65536;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOL",
+            &obj_idx, &obj_keys, &obj_out_idx, &obj_out_uniq, &obj_out_starts, &max_span_ll)) {
+        return nullptr;
+    }
+    if (max_span_ll <= 0) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    PyBufGuard g_idx, g_keys, g_oi, g_ou, g_os;
+    if (!g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_keys.acquire(obj_keys, PyBUF_C_CONTIGUOUS) ||
+        !g_oi.acquire(obj_out_idx, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_ou.acquire(obj_out_uniq, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) ||
+        !g_os.acquire(obj_out_starts, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_signed_int_32_or_64(g_idx.view) ||
+        !buf_is_1d_int64(g_keys.view) ||
+        !buf_is_1d_int64(g_oi.view) ||
+        !buf_is_1d_int64(g_ou.view) ||
+        !buf_is_1d_int64(g_os.view)) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    const int64_t m = static_cast<int64_t>(g_keys.view.shape[0]);
+    if (static_cast<int64_t>(g_idx.view.shape[0]) != m ||
+        static_cast<int64_t>(g_oi.view.shape[0]) < m) {
+        return PyLong_FromLongLong(-1LL);
+    }
+    if (m == 0) {
+        return PyLong_FromLongLong(0LL);
+    }
+    const int64_t out_cap = std::min(
+        static_cast<int64_t>(g_ou.view.shape[0]),
+        static_cast<int64_t>(g_os.view.shape[0]));
+    const bool idx32 = (g_idx.view.itemsize == 4);
+    const int32_t* idx_i32 = idx32 ? static_cast<const int32_t*>(g_idx.view.buf) : nullptr;
+    const int64_t* idx_i64 = idx32 ? nullptr : static_cast<const int64_t*>(g_idx.view.buf);
+    const int64_t* keys_ptr = static_cast<const int64_t*>(g_keys.view.buf);
+    int64_t* out_idx = static_cast<int64_t*>(g_oi.view.buf);
+    int64_t* out_uniq = static_cast<int64_t*>(g_ou.view.buf);
+    int64_t* out_starts = static_cast<int64_t*>(g_os.view.buf);
+
+    int64_t n_uniq = -1;
+    Py_BEGIN_ALLOW_THREADS
+    int64_t min_k = keys_ptr[0];
+    int64_t max_k = keys_ptr[0];
+    for (int64_t i = 1; i < m; ++i) {
+        const int64_t kv = keys_ptr[i];
+        if (kv < min_k) min_k = kv;
+        if (kv > max_k) max_k = kv;
+    }
+    const uint64_t diff_u = static_cast<uint64_t>(max_k) - static_cast<uint64_t>(min_k);
+    if (diff_u < static_cast<uint64_t>(max_span_ll)) {
+        const size_t span = static_cast<size_t>(diff_u + 1ULL);
+        try {
+            std::vector<int64_t> counts(span, 0);
+            for (int64_t i = 0; i < m; ++i) {
+                ++counts[static_cast<size_t>(keys_ptr[i] - min_k)];
+            }
+            int64_t acc = 0;
+            int64_t u = 0;
+            bool cap_ok = true;
+            for (size_t b = 0; b < span; ++b) {
+                const int64_t c = counts[b];
+                if (c > 0) {
+                    if (u >= out_cap) {
+                        cap_ok = false;
+                        break;
+                    }
+                    out_uniq[u] = min_k + static_cast<int64_t>(b);
+                    out_starts[u] = acc;
+                    counts[b] = acc;
+                    acc += c;
+                    ++u;
+                }
+            }
+            if (cap_ok) {
+                if (idx32) {
+                    for (int64_t i = 0; i < m; ++i) {
+                        const size_t b = static_cast<size_t>(keys_ptr[i] - min_k);
+                        out_idx[counts[b]++] = static_cast<int64_t>(idx_i32[i]);
+                    }
+                } else {
+                    for (int64_t i = 0; i < m; ++i) {
+                        const size_t b = static_cast<size_t>(keys_ptr[i] - min_k);
+                        out_idx[counts[b]++] = idx_i64[i];
+                    }
+                }
+                n_uniq = u;
+            }
+        } catch (const std::bad_alloc&) {
+            n_uniq = -1;
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    return PyLong_FromLongLong(static_cast<long long>(n_uniq));
+}
+
+// ============================================================================
+// 39. C++17 按索引单遍缩放核 (scale_data_by_indices): out[k] = data[k] * scale[indices[k]]
+// ============================================================================
+static PyObject* py_scale_data_by_indices(PyObject*, PyObject* args) {
+    PyObject *obj_idx = nullptr, *obj_dat = nullptr, *obj_scale = nullptr, *obj_out = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOO", &obj_idx, &obj_dat, &obj_scale, &obj_out)) {
+        return nullptr;
+    }
+    PyBufGuard g_idx, g_dat, g_sc, g_out;
+    if (!g_idx.acquire(obj_idx, PyBUF_C_CONTIGUOUS) ||
+        !g_dat.acquire(obj_dat, PyBUF_C_CONTIGUOUS) ||
+        !g_sc.acquire(obj_scale, PyBUF_C_CONTIGUOUS) ||
+        !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)) {
+        return nullptr;
+    }
+    if (!buf_is_1d_signed_int_32_or_64(g_idx.view) ||
+        !buf_is_1d_float64(g_dat.view) ||
+        !buf_is_1d_float64(g_sc.view) ||
+        !buf_is_1d_float64(g_out.view)) {
+        Py_RETURN_FALSE;
+    }
+    const int64_t nnz = static_cast<int64_t>(g_idx.view.shape[0]);
+    const int64_t n_sc = static_cast<int64_t>(g_sc.view.shape[0]);
+    if (static_cast<int64_t>(g_dat.view.shape[0]) < nnz ||
+        static_cast<int64_t>(g_out.view.shape[0]) < nnz) {
+        Py_RETURN_FALSE;
+    }
+    const bool idx32 = (g_idx.view.itemsize == 4);
+    const int32_t* idx_i32 = idx32 ? static_cast<const int32_t*>(g_idx.view.buf) : nullptr;
+    const int64_t* idx_i64 = idx32 ? nullptr : static_cast<const int64_t*>(g_idx.view.buf);
+    const double* dat_ptr = static_cast<const double*>(g_dat.view.buf);
+    const double* sc_ptr = static_cast<const double*>(g_sc.view.buf);
+    double* out_ptr = static_cast<double*>(g_out.view.buf);
+
+    bool bounds_ok = true;
+    Py_BEGIN_ALLOW_THREADS
+    if (idx32) {
+        for (int64_t k = 0; k < nnz; ++k) {
+            const int32_t ix = idx_i32[k];
+            if (ix < 0 || static_cast<int64_t>(ix) >= n_sc) {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if (bounds_ok) {
+#ifdef _OPENMP
+            const int n_threads = (nnz >= 65536) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(nnz >= 65536)
+#endif
+            for (int64_t k = 0; k < nnz; ++k) {
+                out_ptr[k] = dat_ptr[k] * sc_ptr[idx_i32[k]];
+            }
+        }
+    } else {
+        for (int64_t k = 0; k < nnz; ++k) {
+            const int64_t ix = idx_i64[k];
+            if (ix < 0 || ix >= n_sc) {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if (bounds_ok) {
+#ifdef _OPENMP
+            const int n_threads = (nnz >= 65536) ? resolve_openmp_threads() : 1;
+#pragma omp parallel for num_threads(n_threads) schedule(static) if(nnz >= 65536)
+#endif
+            for (int64_t k = 0; k < nnz; ++k) {
+                out_ptr[k] = dat_ptr[k] * sc_ptr[idx_i64[k]];
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!bounds_ok) {
+        Py_RETURN_FALSE;
+    }
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"register_blas_capsules", py_register_blas_capsules, METH_VARARGS,
      "Register SciPy cython_blas/cython_lapack PyCapsule function pointers."},
@@ -6470,6 +6957,14 @@ static PyMethodDef NativeMethods[] = {
      "GIL-free C++17 stack-sorted 4/6-element column packer to canonical CSC."},
     {"upper_csr_to_sym_csc_map", py_upper_csr_to_sym_csc_map, METH_VARARGS,
      "GIL-free C++17 two-pass zero-sort upper CSR to canonical symmetric CSC index map."},
+    {"upper_csr_from_symmetric_csr", py_upper_csr_from_symmetric_csr, METH_VARARGS,
+     "GIL-free C++17 single-pass upper CSR extraction from symmetric CSR using lower_bound."},
+    {"csr_col_sq_sum", py_csr_col_sq_sum, METH_VARARGS,
+     "GIL-free C++17 row-ordered CSR column squared-sum (0-ULP bincount replacement)."},
+    {"stable_bucket_partition", py_stable_bucket_partition, METH_VARARGS,
+     "GIL-free C++17 O(M+K) stable counting bucket partition (0-ULP mergesort+unique replacement)."},
+    {"scale_data_by_indices", py_scale_data_by_indices, METH_VARARGS,
+     "GIL-free C++17 single-pass out[k] = data[k] * scale[indices[k]] (zero fancy-index temp)."},
     {nullptr, nullptr, 0, nullptr},
 };
 

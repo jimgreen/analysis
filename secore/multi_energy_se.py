@@ -3123,7 +3123,7 @@ class MultiEnergyEstimatorMixin:
                 else:
                     c_csr_data = np.empty(c_nnz, dtype=np.float64)
                     c_csr_data[slot] = c_data_arr
-                if c_nnz == 0 or not np.any(c_csr_data == 0.0):
+                if c_nnz == 0 or not (c_csr_data == 0.0).any():
                     coupling_jacobian = build_canonical_csr_fast(
                         c_csr_data,
                         cc["indices"],
@@ -3138,7 +3138,7 @@ class MultiEnergyEstimatorMixin:
                     shape=c_shape,
                 ).tocsr()
                 coupling_jacobian.sort_indices()
-                if coupling_jacobian.nnz > 0 and np.any(coupling_jacobian.data == 0.0):
+                if coupling_jacobian.nnz > 0 and (coupling_jacobian.data == 0.0).any():
                     coupling_jacobian.eliminate_zeros()
                 else:
                     c_ip_ro = coupling_jacobian.indptr.copy()
@@ -3199,7 +3199,7 @@ class MultiEnergyEstimatorMixin:
                 # 交流电压内点分数保正护栏：防止平启动首步将薄弱母线一步拍死到有效电压下界引发死锁
                 v_ref = ref_x[vc_b]
                 v_ok_ref = np.isfinite(v_ref) & (v_ref >= eff_v_floor) & (v_ref <= self.voltage_max)
-                if bool(np.any(v_ok_ref)):
+                if v_ok_ref.any():
                     v_lo_f = np.where(v_ok_ref, np.maximum(eff_v_floor, 0.5 * v_ref), eff_v_floor)
                     v_hi_f = np.where(v_ok_ref, np.minimum(self.voltage_max, 1.5 * v_ref), self.voltage_max)
                     x[vc_b] = np.clip(x[vc_b], v_lo_f, v_hi_f)
@@ -3219,7 +3219,7 @@ class MultiEnergyEstimatorMixin:
                 wrap_lo = max(a_lo + 1.0e-6, -1.25 * np.pi)
                 wrap_hi = min(a_hi - 1.0e-6, 1.25 * np.pi)
                 over_s1 = np.isfinite(a_vals) & ((a_vals < wrap_lo) | (a_vals > wrap_hi))
-                if bool(np.any(over_s1)):
+                if over_s1.any():
                     a_vals = a_vals.copy()
                     a_vals[over_s1] = np.remainder(a_vals[over_s1] + np.pi, 2.0 * np.pi) - np.pi
                     x[me_ang_c] = a_vals
@@ -4462,7 +4462,7 @@ class MultiEnergyEstimatorMixin:
                 _me_solve_state["causal_truncated"] = False
                 _me_solve_state["h0_scale"] = None
                 _me_solve_state["fallback_damping"] = 0.0
-                has_pin = pinned_mask is not None and bool(np.any(pinned_mask))
+                has_pin = pinned_mask is not None and bool(pinned_mask.any())
                 V_curv_pu, curv_diag_pu = _build_me_ac_curvature_pu(x, res_cur, damping_val, pinned_mask)
                 has_curv_cols = V_curv_pu is not None and curv_diag_pu is not None
                 _me_solve_state["diag_g_full"] = None
@@ -4484,19 +4484,25 @@ class MultiEnergyEstimatorMixin:
                         _hc_cache is not None
                         and _hc_cache[0] == H_csr_c.shape
                         and _hc_cache[1] == int(H_csr_c.nnz)
-                        and (_hc_cache[2] is H_csr_c.indptr or np.array_equal(_hc_cache[2], H_csr_c.indptr))
-                        and (_hc_cache[3] is H_csr_c.indices or np.array_equal(_hc_cache[3], H_csr_c.indices))
+                        and (
+                            (not H_csr_c.indptr.flags.writeable and _hc_cache[2] is H_csr_c.indptr)
+                            or np.array_equal(_hc_cache[2], H_csr_c.indptr)
+                        )
+                        and (
+                            (not H_csr_c.indices.flags.writeable and _hc_cache[3] is H_csr_c.indices)
+                            or np.array_equal(_hc_cache[3], H_csr_c.indices)
+                        )
                     ):
                         hyd_cross_me, _has_hyd_cross = _hc_cache[4], _hc_cache[5]
                     else:
                         row_ids_me = np.repeat(np.arange(int(H_csr_c.shape[0]), dtype=np.intp), np.diff(H_csr_c.indptr))
                         hyd_cross_me = me_tbal_row_mask[row_ids_me] & hyd_c_me[H_csr_c.indices]
-                        _has_hyd_cross = bool(np.any(hyd_cross_me))
+                        _has_hyd_cross = bool(hyd_cross_me.any())
                         _me_solve_state["_hyd_cross_cache"] = (
                             H_csr_c.shape,
                             int(H_csr_c.nnz),
-                            H_csr_c.indptr.copy(),
-                            H_csr_c.indices.copy(),
+                            H_csr_c.indptr if not H_csr_c.indptr.flags.writeable else H_csr_c.indptr.copy(),
+                            H_csr_c.indices if not H_csr_c.indices.flags.writeable else H_csr_c.indices.copy(),
                             hyd_cross_me,
                             _has_hyd_cross,
                         )
@@ -4545,7 +4551,7 @@ class MultiEnergyEstimatorMixin:
                     # 消除每步 sq_pu / keep_m / 双遍 np.bincount 分配
                     me_hard_eq_cur = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
                     has_me_hard_eq = bool(
-                        int(A_pu.shape[1]) == me_hard_eq_cur.size and np.any(me_hard_eq_cur)
+                        int(A_pu.shape[1]) == me_hard_eq_cur.size and me_hard_eq_cur.any()
                     )
                     diag_pu = None
                     d_m_pu = None
@@ -4641,7 +4647,7 @@ class MultiEnergyEstimatorMixin:
                         A_pu = fast_csc_hstack_pair(A_pu, _E_dpf)
                         has_curv_cols = True
                     tag_aat_operand_version(A_pu)
-                    if not has_pin and eff_me_damp <= 0.0 and bool(np.any((~dead_th_mask) & (~me_pf_col_mask) & (diag_pu <= 1e-10))):
+                    if not has_pin and eff_me_damp <= 0.0 and ((~dead_th_mask) & (~me_pf_col_mask) & (diag_pu <= 1e-10)).any():
                         eff_me_damp = 1e-4
                         _me_solve_state["fallback_damping"] = float(eff_me_damp)
                     if eff_me_damp > 0.0:
@@ -4686,12 +4692,12 @@ class MultiEnergyEstimatorMixin:
                         dx_pu = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
                         if pinned_cols_me.size == 0:
                             _me_solve_state["h0_scale"] = np.where(zero_mask_me, 0.0, me_state_scales * col_scale)
-                        if bool(np.any(weak_th_mask & (~zero_mask_me))):
-                            wth = weak_th_mask & (~zero_mask_me)
-                            sh_w = diag_pu[wth] / (diag_pu[wth] + 1.0e-2)
-                            dx_pu[wth] *= sh_w
+                        wth_d = weak_th_mask & (~zero_mask_me)
+                        if wth_d.any():
+                            sh_w = diag_pu[wth_d] / (diag_pu[wth_d] + 1.0e-2)
+                            dx_pu[wth_d] *= sh_w
                             rhs_vec = rhs_vec.copy()
-                            rhs_vec[wth] *= sh_w
+                            rhs_vec[wth_d] *= sh_w
                     else:
                         if pinned_cols_me.size > 0:
                             dx_raw, ok_pin_me = solve_box_pinned_normal_equations(
@@ -4719,33 +4725,37 @@ class MultiEnergyEstimatorMixin:
                                 allow_slow_fallback=allow_slow_undamped,
                             )
                             _me_solve_state["h0_scale"] = me_state_scales
+                            has_weak_th_u = bool(weak_th_mask.any())
+                            has_dead_th_u = bool(dead_th_mask.any())
                             if (
                                 (not has_pin)
                                 and (not has_curv_cols)
-                                and (not bool(np.any(weak_th_mask)))
-                                and (not bool(np.any(dead_th_mask)))
+                                and (not has_weak_th_u)
+                                and (not has_dead_th_u)
                             ):
                                 _me_solve_state["clean_unscaled"] = True
                                 _me_solve_state["H_eff"] = H_csr
                         dx_pu = np.asarray(dx_raw, dtype=np.float64)
-                        if dx_pu.size and bool(np.any(weak_th_mask)):
+                        if dx_pu.size and weak_th_mask.any():
                             dx_pu = dx_pu.copy()
                             dx_pu[dead_th_mask] = 0.0
                             wth = weak_th_mask & (~dead_th_mask)
-                            if bool(np.any(wth)):
+                            has_wth_u = bool(wth.any())
+                            if has_wth_u:
                                 sh_w = diag_pu[wth] / (diag_pu[wth] + 1.0e-2)
                                 dx_pu[wth] *= sh_w
                             rhs_vec = rhs_vec.copy()
                             rhs_vec[dead_th_mask] = 0.0
-                            if bool(np.any(wth)):
+                            if has_wth_u:
                                 rhs_vec[wth] *= sh_w
                         # 仅对确已由本构恢复 (_restore_pipe_law) 覆写接管的无源管段或零列退化管段放宽检查；
                         # 严禁将环状微流未恢复管段的奇异爆冲暴力 clip 成 ±24 kg/s 虚假环流，此类爆冲必须进入微阻尼重算安全方向
                         _deg_pf_mask = np.zeros(n_me_state, dtype=bool)
-                        if _deg_pf_cols.size > 0:
+                        has_deg_pf_m = _deg_pf_cols.size > 0
+                        if has_deg_pf_m:
                             _deg_pf_mask[_deg_pf_cols] = True
                         _restored_pf_mask = np.zeros(n_me_state, dtype=bool)
-                        if bool(np.any(me_pf_col_mask)):
+                        if me_pf_col_mask.any():
                             for _fk_rm, _fest_rm in self.fluid_estimators.items():
                                 _sl_rm = self.fluid_state_slices.get(_fk_rm)
                                 if _sl_rm is None or not _fest_rm._mixed_active():
@@ -4753,29 +4763,36 @@ class MultiEnergyEstimatorMixin:
                                 _c0_rm = int(_sl_rm.start + _fest_rm.base_passive_flow)
                                 _c1_rm = int(_sl_rm.start + _fest_rm.base_supply_temperature)
                                 if _c1_rm <= n_me_state and _c1_rm > _c0_rm:
-                                    _q_cl_rm, _d_cl_rm = _fest_rm._classic_passive_flow_and_deriv(
-                                        x[int(_sl_rm.start) : int(_sl_rm.start) + int(_fest_rm.n_potential)]
-                                    )
-                                    _rm_vec = _fest_rm._pipe_law_restore_mask(_q_cl_rm, _d_cl_rm)
-                                    if _rm_vec.size == (_c1_rm - _c0_rm):
-                                        _restored_pf_mask[_c0_rm:_c1_rm] = _rm_vec
+                                    _frz_rm = _fest_rm._frozen_restore_mask
+                                    if _frz_rm is not None and int(_frz_rm.size) == (_c1_rm - _c0_rm):
+                                        _restored_pf_mask[_c0_rm:_c1_rm] = _frz_rm
+                                    else:
+                                        _q_cl_rm, _d_cl_rm = _fest_rm._classic_passive_flow_and_deriv(
+                                            x[int(_sl_rm.start) : int(_sl_rm.start) + int(_fest_rm.n_potential)]
+                                        )
+                                        _rm_vec = _fest_rm._pipe_law_restore_mask(_q_cl_rm, _d_cl_rm)
+                                        if _rm_vec.size == (_c1_rm - _c0_rm):
+                                            _restored_pf_mask[_c0_rm:_c1_rm] = _rm_vec
+                        has_rest_pf_m = bool(_restored_pf_mask.any())
                         _skip_pf_chk = _deg_pf_mask | _restored_pf_mask
-                        _has_skip_pf = bool(np.any(_skip_pf_chk))
+                        _has_skip_pf = has_deg_pf_m or has_rest_pf_m
                         _chk_m = ~_skip_pf_chk if _has_skip_pf else slice(None)
-                        if dx_pu.size and _has_skip_pf and np.all(np.isfinite(dx_pu[_chk_m])):
-                            if bool(np.any(_deg_pf_mask)):
-                                if not np.all(np.isfinite(dx_pu[_deg_pf_mask])) or bool(np.any(np.abs(dx_pu[_deg_pf_mask]) > 10.0)):
+                        if dx_pu.size and _has_skip_pf and np.isfinite(dx_pu[_chk_m]).all():
+                            if has_deg_pf_m:
+                                dx_deg = dx_pu[_deg_pf_mask]
+                                if not np.isfinite(dx_deg).all() or (np.abs(dx_deg) > 10.0).any():
                                     dx_pu = dx_pu.copy()
                                     dx_pu[_deg_pf_mask] = 0.0
-                            if bool(np.any(_restored_pf_mask)):
+                            if has_rest_pf_m:
                                 _pf_cap_pu = np.maximum(
                                     10.0,
                                     2.0 * me_flow_step_floor[_restored_pf_mask] / np.maximum(me_state_scales[_restored_pf_mask], 1.0e-12),
                                 )
-                                if not np.all(np.isfinite(dx_pu[_restored_pf_mask])) or bool(np.any(np.abs(dx_pu[_restored_pf_mask]) > _pf_cap_pu)):
+                                dx_rest = dx_pu[_restored_pf_mask]
+                                if not np.isfinite(dx_rest).all() or (np.abs(dx_rest) > _pf_cap_pu).any():
                                     dx_pu = dx_pu.copy()
                                     dx_pu[_restored_pf_mask] = np.clip(
-                                        np.where(np.isfinite(dx_pu[_restored_pf_mask]), dx_pu[_restored_pf_mask], 0.0),
+                                        np.where(np.isfinite(dx_rest), dx_rest, 0.0),
                                         -_pf_cap_pu,
                                         _pf_cap_pu,
                                     )
@@ -4783,7 +4800,7 @@ class MultiEnergyEstimatorMixin:
                         _core_blowup = bool(
                             dx_pu.size
                             and (
-                                (not np.all(np.isfinite(dx_pu[_chk_m])))
+                                (not np.isfinite(dx_pu[_chk_m]).all())
                                 or float(np.max(np.abs(dx_pu[_chk_m]) / _dyn_den[_chk_m])) > 200.0
                             )
                         )
@@ -4806,7 +4823,7 @@ class MultiEnergyEstimatorMixin:
                                     auto_scale=False,
                                 )
                                 dx_pu_fb = np.where(zero_mask_me, 0.0, np.asarray(dx_scaled, dtype=np.float64) * col_scale)
-                                if np.all(np.isfinite(dx_pu_fb)) and (
+                                if np.isfinite(dx_pu_fb).all() and (
                                     _fb_d >= 1.0e-3 or float(np.max(np.abs(dx_pu_fb[_chk_m]) / _dyn_den[_chk_m])) <= 200.0
                                 ):
                                     dx_pu = dx_pu_fb
@@ -4817,7 +4834,7 @@ class MultiEnergyEstimatorMixin:
                                     )
                                     _me_solve_state["fallback_damping"] = float(_fb_d)
                                     break
-                    if bool(np.any(dead_th_mask)):
+                    if dead_th_mask.any():
                         rhs_vec = np.where(dead_th_mask, 0.0, rhs_vec)
                     dx_out = dx_pu * me_state_scales
                     return dx_out, rhs_vec, diag_g
@@ -4848,7 +4865,7 @@ class MultiEnergyEstimatorMixin:
                 gain = None
                 d_m_pu_s: Optional[np.ndarray] = None
                 me_hard_eq_cur_s = (weight > 1.0e6) | (me_hard_eq_base & (weight > 1.0e4))
-                if int(H_pu.shape[0]) == me_hard_eq_cur_s.size and bool(np.any(me_hard_eq_cur_s)):
+                if int(H_pu.shape[0]) == me_hard_eq_cur_s.size and me_hard_eq_cur_s.any():
                     w_m_sub = np.where(me_hard_eq_cur_s, 0.0, weight)
                     if is_sparse_matrix(H_pu):
                         d_m_pu_s = sparse_col_sq_sum(H_pu, w_m_sub)
@@ -4873,10 +4890,10 @@ class MultiEnergyEstimatorMixin:
                     _me_solve_state["diag_g_full"] = diag_pu / _me_sc2_s
                     diag_g = damp_diag_pu / _me_sc2_s
                     dead_th_s = me_th_col_mask & (diag_pu <= 1.0e-6)
-                    if bool(np.any(dead_th_s)):
+                    if dead_th_s.any():
                         rhs_vec = np.where(dead_th_s, 0.0, rhs_vec)
                     zero_diag_mask = (diag_pu <= 1e-12) | dead_th_s | (pinned_mask if has_pin else False)
-                    if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
+                    if damping_val > 0.0 or zero_diag_mask.any():
                         col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
                         g_csc = gain_pu if getattr(gain_pu, "format", None) == "csc" else gain_pu.tocsc()
                         scaled_g = g_csc.copy()
@@ -4904,10 +4921,10 @@ class MultiEnergyEstimatorMixin:
                     _me_solve_state["diag_g_full"] = diag_pu / _me_sc2_s
                     diag_g = damp_diag_pu / _me_sc2_s
                     dead_th_s = me_th_col_mask & (diag_pu <= 1.0e-6)
-                    if bool(np.any(dead_th_s)):
+                    if dead_th_s.any():
                         rhs_vec = np.where(dead_th_s, 0.0, rhs_vec)
                     zero_diag_mask = (diag_pu <= 1e-12) | dead_th_s | (pinned_mask if has_pin else False)
-                    if damping_val > 0.0 or bool(np.any(zero_diag_mask)):
+                    if damping_val > 0.0 or zero_diag_mask.any():
                         col_scale = np.where(zero_diag_mask, 1.0, 1.0 / np.sqrt(np.maximum(damp_diag_pu, 1.0e-12)))
                         scaled_g = np.asarray(gain_pu, dtype=np.float64) * col_scale[:, None] * col_scale[None, :]
                         eff_damp = float(damping_val) if damping_val > 0.0 else 0.0
@@ -4969,7 +4986,7 @@ class MultiEnergyEstimatorMixin:
                         th_i.ndim == 1
                         and int(th_i[0]) >= 0
                         and int(th_i[-1]) < n_cols_h
-                        and (n_th_sub == 1 or bool(np.all(th_i[1:] > th_i[:-1])))
+                        and (n_th_sub == 1 or bool((th_i[1:] > th_i[:-1]).all()))
                     ):
                         col_map = np.full(n_cols_h, -1, dtype=np.int32)
                         col_map[th_i] = np.arange(n_th_sub, dtype=np.int32)
@@ -5003,7 +5020,7 @@ class MultiEnergyEstimatorMixin:
                     H_th_csc = H_th_csc.copy()
                     H_th_csc.sum_duplicates()
                 rhs_sub = np.asarray(H_th_csc.T @ (weight * res_vec_in), dtype=np.float64).ravel()
-                if rhs_sub.size != n_th_sub or not np.all(np.isfinite(rhs_sub)):
+                if rhs_sub.size != n_th_sub or not np.isfinite(rhs_sub).all():
                     return None
                 # 严格保持左乘权重顺序 (H_th^T W) H_th，杜绝 1e15 病态蒸汽子块因乘法结合律 1 ULP 差异引发 BDR 漂移；
                 # 通过零拷贝转置视图直接构造加权 CSR，跳过 SciPy .multiply(weight) 的广播构造与 get_index_dtype 扫描
@@ -5042,7 +5059,7 @@ class MultiEnergyEstimatorMixin:
                 d_sub = np.atleast_1d(
                     np.asarray(spsolve(G_reg if getattr(G_reg, "format", None) == "csc" else G_reg.tocsc(), rhs_sub), dtype=np.float64)
                 ).ravel()
-                if d_sub.size == n_th_sub and np.all(np.isfinite(d_sub)):
+                if d_sub.size == n_th_sub and np.isfinite(d_sub).all():
                     return d_sub
                 return None
             if (

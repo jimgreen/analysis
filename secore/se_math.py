@@ -81,6 +81,7 @@ try:
     from .native_kernels import (
         aat_diag_and_non_constraint_diag_native as NATIVE_AAT_DIAG_PAIR,
         bfs_active_alm_subspace_native as NATIVE_BFS_ACTIVE_ALM_SUBSPACE,
+        csr_col_sq_sum_native as NATIVE_CSR_COL_SQ_SUM,
         get_native_scatter_chunk_fn as NATIVE_GET_SCATTER_CHUNK_FN,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
@@ -88,15 +89,18 @@ try:
         pack_fixed_width_cols_to_csc_native as NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC,
         row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
         scale_csr_data_masked_native as NATIVE_SCALE_CSR_DATA_MASKED,
+        scale_data_by_indices_native as NATIVE_SCALE_DATA_BY_INDICES,
         scatter_chunk_to_csr_data_native as NATIVE_SCATTER_CHUNK_TO_CSR_DATA,
         schweppe_gm_psi_native as NATIVE_SCHWEPPE_GM_PSI,
         spearman_corr_fast_native as NATIVE_SPEARMAN_CORR_FAST,
+        stable_bucket_partition_native as NATIVE_STABLE_BUCKET_PARTITION,
         supernodal_selected_inverse_native as NATIVE_SUPERNODAL_SELECTED_INVERSE,
         weighted_residual_topk_native as NATIVE_WEIGHTED_RESIDUAL_TOPK,
     )
 except Exception:
     NATIVE_AAT_DIAG_PAIR = None
     NATIVE_BFS_ACTIVE_ALM_SUBSPACE = None
+    NATIVE_CSR_COL_SQ_SUM = None
     NATIVE_GET_SCATTER_CHUNK_FN = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
@@ -104,9 +108,11 @@ except Exception:
     NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC = None
     NATIVE_ROW_SCALE_CSR_DATA = None
     NATIVE_SCALE_CSR_DATA_MASKED = None
+    NATIVE_SCALE_DATA_BY_INDICES = None
     NATIVE_SCATTER_CHUNK_TO_CSR_DATA = None
     NATIVE_SCHWEPPE_GM_PSI = None
     NATIVE_SPEARMAN_CORR_FAST = None
+    NATIVE_STABLE_BUCKET_PARTITION = None
     NATIVE_SUPERNODAL_SELECTED_INVERSE = None
     NATIVE_WEIGHTED_RESIDUAL_TOPK = None
 
@@ -553,6 +559,10 @@ def sparse_col_sq_sum(
             nnz_used = int(M.indptr[-1])
             vals = np.asarray(M.data[:nnz_used], dtype=np.float64)
             idx_used = M.indices[:nnz_used]
+            if NATIVE_CSR_COL_SQ_SUM is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                nat_out = NATIVE_CSR_COL_SQ_SUM(n_rows, n_cols, M.indptr, idx_used, vals, rw)
+                if nat_out is not None:
+                    return nat_out
             if rw_safe is not None:
                 row_ids = np.repeat(np.arange(n_rows, dtype=np.intp), np.diff(M.indptr))
                 w_e = rw_safe[row_ids]
@@ -3296,12 +3306,20 @@ class CholmodAAtNormalEquationPlan:
                     self._a_uses_fixed_weights = True
                 else:
                     # 同一次 estimate() 多轮迭代期间动态权重向量不变，缓存 sqrt(w)[h_rows] 免去每步百万次开方与花式索引
-                    if (
-                        self._dyn_weight_snapshot is None
-                        or self._dyn_weight_snapshot.shape != row_weight.shape
-                        or not np.array_equal(self._dyn_weight_snapshot, row_weight)
-                    ):
-                        self._dyn_weight_snapshot = row_weight.copy()
+                    snap_dw = self._dyn_weight_snapshot
+                    dw_hit = (
+                        snap_dw is not None
+                        and snap_dw.shape == row_weight.shape
+                        and (
+                            (not row_weight.flags.writeable and snap_dw is row_weight)
+                            or (
+                                (row_weight.size == 0 or (snap_dw[0] == row_weight[0] and snap_dw[-1] == row_weight[-1]))
+                                and np.array_equal(snap_dw, row_weight)
+                            )
+                        )
+                    )
+                    if not dw_hit:
+                        self._dyn_weight_snapshot = row_weight if not row_weight.flags.writeable else row_weight.copy()
                         self._dyn_sqrt_row_weight = np.sqrt(row_weight)
                         self._dyn_sqrt_weight = self._dyn_sqrt_row_weight[self.h_rows]
                     dyn_sqrt_row_w = self._dyn_sqrt_row_weight
@@ -4206,6 +4224,7 @@ class CholmodAAtNormalEquationSolver:
             n_st = int(A_csc.shape[0])
             cm = None
             cm_crc = None
+            cm_split_cached: Optional[bool] = None
             if (
                 constraint_col_mask is not None
                 and int(A_csc.shape[1]) > 0
@@ -4222,10 +4241,12 @@ class CholmodAAtNormalEquationSolver:
                     cm = np.asarray(constraint_col_mask, dtype=bool).ravel()
                 if not cm.flags.writeable and self._cm_crc_cache is not None and self._cm_crc_cache[0] is cm:
                     cm_crc = self._cm_crc_cache[1]
+                    cm_split_cached = self._cm_crc_cache[2]
                 else:
                     cm_crc = zlib.crc32(np.ascontiguousarray(cm))
                     if not cm.flags.writeable:
-                        self._cm_crc_cache = (cm, cm_crc)
+                        cm_split_cached = bool(cm.any() and not cm.all())
+                        self._cm_crc_cache = (cm, cm_crc, cm_split_cached)
             metric_hit = (
                 use_pardiso_scaled_opt
                 and a_content_key is not None
@@ -4238,7 +4259,10 @@ class CholmodAAtNormalEquationSolver:
                         cm is not None
                         and self._scaled_metric_cache[7] is not None
                         and cm.shape == self._scaled_metric_cache[7].shape
-                        and bool(np.array_equal(cm, self._scaled_metric_cache[7]))
+                        and (
+                            (not cm.flags.writeable and self._scaled_metric_cache[7] is cm)
+                            or bool(np.array_equal(cm, self._scaled_metric_cache[7]))
+                        )
                     )
                 )
             )
@@ -4262,7 +4286,11 @@ class CholmodAAtNormalEquationSolver:
                         weights=v_d_s * v_d_s,
                         minlength=n_st,
                     )
-                has_cm_split = bool(cm is not None and np.any(cm) and not np.all(cm))
+                has_cm_split = (
+                    cm_split_cached
+                    if cm_split_cached is not None
+                    else bool(cm is not None and cm.any() and not cm.all())
+                )
                 c_idx = None
                 if has_cm_split and use_pardiso_scaled_opt:
                     # 快速路径：若 indptr 与 cm 均已只读冻结且对象身份完全命中，直接跳过全部 CRC32 扫描
@@ -4416,7 +4444,7 @@ class CholmodAAtNormalEquationSolver:
                         diag_ratio,
                         use_constraint_aware,
                         None,
-                        None if cm is None else cm.copy(),
+                        None if cm is None else (cm if not cm.flags.writeable else cm.copy()),
                     )
             # 仅在约束刚度主导对角元、真正极端异构权重（跨度 > 5e7）或重阻尼慢爬（跨度 > 5e5 且 damping >= 0.5）时
             # 切入 Jacobi 列均衡 Marquardt；启用 SE_PARDISO_SCALED_DAMP 时复用同一 PARDISO 句柄并严格隔离缩放键
@@ -4461,9 +4489,14 @@ class CholmodAAtNormalEquationSolver:
                     if use_pardiso_scaled_opt and a_content_key is not None and self._scaled_metric_cache is not None:
                         self._scaled_metric_cache = self._scaled_metric_cache[:6] + (col_scale, self._scaled_metric_cache[7])
                 if use_pardiso_scaled_opt:
-                    # 零拷贝共享 indptr/indices，仅重算缩放后的数值缓冲
+                    # 零拷贝共享 indptr/indices，优先走 C++17 单遍核免去 nnz 级花式索引临时数组
+                    scaled_data = None
+                    if NATIVE_SCALE_DATA_BY_INDICES is not None and IS_NATIVE_KERNELS_AVAILABLE():
+                        scaled_data = NATIVE_SCALE_DATA_BY_INDICES(A_csc.indices, A_csc.data, col_scale)
+                    if scaled_data is None:
+                        scaled_data = A_csc.data * col_scale[A_csc.indices]
                     A_sc = build_canonical_csc_fast(
-                        A_csc.data * col_scale[A_csc.indices],
+                        scaled_data,
                         A_csc.indices,
                         A_csc.indptr,
                         A_csc.shape,
@@ -6510,20 +6543,39 @@ def is_critical_leverage_row(
     return (1.0 - w_i * lev_i) <= float(critical_ratio)
 
 
-def robust_half_normal_scale(values: np.ndarray, *, zero_floor: float = 1.0e-9) -> float:
+def robust_half_normal_scale(
+    values: np.ndarray,
+    *,
+    zero_floor: float = 1.0e-9,
+    assume_finite: bool = False,
+    assume_nonneg: bool = False,
+) -> float:
     """基于 50% 最高统计崩溃点（Rousseeuw Median Scale）估计半正态绝对残差背景尺度。
 
     对 |Z| ~ sigma * |N(0, 1)|，中位数无偏估计为 median(|Z|) / Phi^-1(0.75)（崩溃点 50%）；
     辅以受 1.45 * median 封顶的 60% 分位数修正，既兼容 5%~30% 均匀随机偏差平顶分布防正常点误报，
     又在 15%~20% 强粗差叠加稀疏邻域涂抹（总受污率 35%~45%）下彻底阻断阈值自掩蔽虚高。
     """
-    arr = np.abs(np.asarray(values, dtype=np.float64).ravel())
-    arr = arr[np.isfinite(arr)]
+    raw = (
+        values
+        if (isinstance(values, np.ndarray) and values.dtype == np.float64 and values.ndim == 1)
+        else np.asarray(values, dtype=np.float64).ravel()
+    )
+    arr = raw if assume_nonneg else np.abs(raw)
+    if not assume_finite:
+        arr = arr[np.isfinite(arr)]
     if arr.size == 0:
         return 1.0
-    if float(zero_floor) >= 0.0:
-        pos = arr[arr > float(zero_floor)]
-        work = pos if pos.size >= max(4, arr.size // 4) else arr
+    zf = float(zero_floor)
+    if zf >= 0.0:
+        pos_mask = arr > zf
+        n_pos = int(np.count_nonzero(pos_mask))
+        if n_pos == arr.size:
+            work = arr
+        elif n_pos >= max(4, arr.size // 4):
+            work = arr[pos_mask]
+        else:
+            work = arr
     else:
         work = arr
     if work.size == 0:
@@ -7043,7 +7095,7 @@ def compute_adaptive_bad_threshold(
     def _bucket_threshold_idx(idx_b: np.ndarray, g_code: Optional[int], b_key: int) -> Optional[Any]:
         eff_idx = _eff_scale_idx(idx_b, min_req=max(4, min_b // 2))
         vals_b = deatt_norm_arr[eff_idx]
-        scale_raw = robust_half_normal_scale(vals_b)
+        scale_raw = robust_half_normal_scale(vals_b, assume_finite=True, assume_nonneg=norm_valid_nonneg)
         if (
             has_explicit_groups
             and g_code is not None
@@ -7056,7 +7108,7 @@ def compute_adaptive_bad_threshold(
             if n_core_b >= 24:
                 core_idx = idx_b[core_local]
                 core_vals = deatt_norm_arr[core_idx]
-                core_scale = robust_half_normal_scale(core_vals)
+                core_scale = robust_half_normal_scale(core_vals, assume_finite=True, assume_nonneg=norm_valid_nonneg)
                 core_p25, core_p50, core_p75 = np.percentile(core_vals, (25.0, 50.0, 75.0))
                 core_s25 = float(core_p25) / 0.31863936396437514
                 core_p50 = float(core_p50)
@@ -7243,6 +7295,7 @@ def compute_adaptive_bad_threshold(
     w_buckets = np.clip(np.floor(np.log10(np.maximum(w_safe, 1e-12))).astype(np.int64), -32, 31)
     buckets = (g_arr * 64 + (w_buckets + 32)) if has_explicit_groups else w_buckets
     valid_idx_all = np.flatnonzero(valid)
+    norm_valid_nonneg = bool(valid_idx_all.size == 0 or float(norm_arr[valid_idx_all].min()) >= 0.0)
     per_row_thr: Optional[np.ndarray] = None
     min_b = (
         max(8, int(min_bucket_size))
@@ -7252,13 +7305,22 @@ def compute_adaptive_bad_threshold(
     inflate_gate = 1.35 if has_explicit_groups else 1.15
     calibrated_mask = np.zeros(norm_arr.size, dtype=bool)
     if valid_idx_all.size > 0:
-        # 一次性按桶键排序切片，将按桶遍历复杂度由 O(K * M) 降为 O(M)，严格保持与全量掩码逐位等价
+        # 优先使用 C++17 O(M+K) 稳定计数分桶核替代 O(M log M) mergesort + 二次 np.unique，严格保持桶内先后顺序逐位等价
         b_valid_vals = buckets[valid_idx_all]
-        b_order = np.argsort(b_valid_vals, kind="mergesort")
-        b_sorted_idx = valid_idx_all[b_order]
-        b_sorted_keys = b_valid_vals[b_order]
-        uniq_b, b_starts = np.unique(b_sorted_keys, return_index=True)
-        valid_buckets = uniq_b
+        nat_bp = (
+            NATIVE_STABLE_BUCKET_PARTITION(valid_idx_all, b_valid_vals)
+            if (NATIVE_STABLE_BUCKET_PARTITION is not None and IS_NATIVE_KERNELS_AVAILABLE())
+            else None
+        )
+        if nat_bp is not None:
+            b_sorted_idx, uniq_b, b_starts = nat_bp
+            valid_buckets = uniq_b
+        else:
+            b_order = np.argsort(b_valid_vals, kind="mergesort")
+            b_sorted_idx = valid_idx_all[b_order]
+            b_sorted_keys = b_valid_vals[b_order]
+            uniq_b, b_starts = np.unique(b_sorted_keys, return_index=True)
+            valid_buckets = uniq_b
     else:
         b_sorted_idx = np.empty(0, dtype=np.intp)
         b_starts = np.empty(0, dtype=np.intp)
@@ -12294,7 +12356,7 @@ def _normal_observability_rank(
                     g_eq_csr.sum_duplicates()
                 if not g_eq_csr.has_sorted_indices:
                     g_eq_csr.sort_indices()
-                ia_pd, ja_pd, a_pd, _, _ = _upper_csr_from_symmetric_csr(g_eq_csr)
+                ia_pd, ja_pd, a_pd, _, _ = _upper_csr_from_symmetric_csr(g_eq_csr, return_aux=False)
                 pd_fac = MKLPardisoFactor(state_count, ia_pd, ja_pd)
                 try:
                     pd_fac.factorize_inplace(a_pd, damping=0.0)
@@ -12506,7 +12568,7 @@ def _normal_observability_rank(
                                             _a_ns_csr.sum_duplicates()
                                         if not _a_ns_csr.has_sorted_indices:
                                             _a_ns_csr.sort_indices()
-                                        _ia_ns, _ja_ns, _a_ns, _, _ = _upper_csr_from_symmetric_csr(_a_ns_csr)
+                                        _ia_ns, _ja_ns, _a_ns, _, _ = _upper_csr_from_symmetric_csr(_a_ns_csr, return_aux=False)
                                         _cand_pd = MKLPardisoFactor(state_count, _ia_ns, _ja_ns)
                                         _cand_pd.factorize_inplace(_a_ns, damping=0.0)
                                         _pd_ns_fac = _cand_pd
@@ -17212,7 +17274,13 @@ def _polish_electric_projection(
                         # rhs_full[moving] = grad[moving] * inv 跳过构造 B 矩阵，64 步全程 0 重分析且命中 O(1) 缓存
                         inv_full_p.fill(0.0)
                         inv_full_p[moving] = inv
-                        at_data = a_data * inv_full_p[sub_c_new]
+                        at_data = (
+                            NATIVE_SCALE_DATA_BY_INDICES(sub_c_new, a_data, inv_full_p)
+                            if (NATIVE_SCALE_DATA_BY_INDICES is not None and IS_NATIVE_KERNELS_AVAILABLE())
+                            else None
+                        )
+                        if at_data is None:
+                            at_data = a_data * inv_full_p[sub_c_new]
                         B_full_T = build_canonical_csc_fast(
                             at_data,
                             sub_c_new,

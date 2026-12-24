@@ -28,6 +28,20 @@ _FN_COMPLEX_VOLTAGE = None
 _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
 _FN_EVAL_FLUID_CLASSIC_PASSIVE = None
 _FN_PACK_FIXED_WIDTH_COLS = None
+_FN_EVAL_FLUID_PIPE_LAW = None
+_FN_EVAL_FLUID_UPWIND_MIX = None
+_FN_EVAL_FLUID_UPWIND_MIX_FULL = None
+_FN_JAC_FLUID_UPWIND_MIX = None
+_FN_AAT_DIAG_PAIR = None
+_FN_SCALE_CSR_DATA_MASKED = None
+_FN_ROW_SCALE_CSR_DATA = None
+_FN_ASSEMBLE_AAT_UPPER_CSR_CACHED = None
+_FN_RETRACT_PIPE_FLOWS_EXACT = None
+_FN_ME_DOMAIN_CONSISTENT_DAMP_DIAG = None
+_FN_UPPER_CSR_FROM_SYM_CSR = None
+_FN_CSR_COL_SQ_SUM = None
+_FN_STABLE_BUCKET_PARTITION = None
+_FN_SCALE_DATA_BY_INDICES = None
 _NATIVE_STATS_LOCK = threading.Lock()
 _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
@@ -115,6 +129,11 @@ def _init_native_module() -> bool:
     global _NATIVE_MOD, _NATIVE_READY, _NATIVE_INIT_DONE
     global _FN_BOUND_MOD, _FN_SCATTER_CHUNK, _FN_COMPLEX_VOLTAGE, _FN_UPPER_CSR_TO_SYM_CSC_MAP
     global _FN_EVAL_FLUID_CLASSIC_PASSIVE, _FN_PACK_FIXED_WIDTH_COLS
+    global _FN_EVAL_FLUID_PIPE_LAW, _FN_EVAL_FLUID_UPWIND_MIX, _FN_EVAL_FLUID_UPWIND_MIX_FULL
+    global _FN_JAC_FLUID_UPWIND_MIX, _FN_AAT_DIAG_PAIR, _FN_SCALE_CSR_DATA_MASKED
+    global _FN_ROW_SCALE_CSR_DATA, _FN_ASSEMBLE_AAT_UPPER_CSR_CACHED
+    global _FN_RETRACT_PIPE_FLOWS_EXACT, _FN_ME_DOMAIN_CONSISTENT_DAMP_DIAG
+    global _FN_UPPER_CSR_FROM_SYM_CSR, _FN_CSR_COL_SQ_SUM, _FN_STABLE_BUCKET_PARTITION, _FN_SCALE_DATA_BY_INDICES
     if _NATIVE_INIT_DONE:
         return _NATIVE_READY
     with _NATIVE_INIT_LOCK:
@@ -137,9 +156,6 @@ def _init_native_module() -> bool:
                 _NATIVE_MOD = None
                 _NATIVE_READY = False
                 _FN_BOUND_MOD = None
-                _FN_SCATTER_CHUNK = None
-                _FN_COMPLEX_VOLTAGE = None
-                _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
                 _NATIVE_STALE_REASON[0] = src_reason
                 _record_native_fallback("_init_native_module", src_reason)
                 return False
@@ -158,24 +174,28 @@ def _init_native_module() -> bool:
                 _FN_UPPER_CSR_TO_SYM_CSC_MAP = getattr(native_mod, "upper_csr_to_sym_csc_map", None)
                 _FN_EVAL_FLUID_CLASSIC_PASSIVE = getattr(native_mod, "eval_fluid_classic_passive_flow", None)
                 _FN_PACK_FIXED_WIDTH_COLS = getattr(native_mod, "pack_fixed_width_cols_to_csc", None)
+                _FN_EVAL_FLUID_PIPE_LAW = getattr(native_mod, "eval_fluid_pipe_law", None)
+                _FN_EVAL_FLUID_UPWIND_MIX = getattr(native_mod, "eval_fluid_upwind_mix", None)
+                _FN_EVAL_FLUID_UPWIND_MIX_FULL = getattr(native_mod, "eval_fluid_upwind_mix_full", None)
+                _FN_JAC_FLUID_UPWIND_MIX = getattr(native_mod, "jac_fluid_upwind_mix", None)
+                _FN_AAT_DIAG_PAIR = getattr(native_mod, "aat_diag_and_non_constraint_diag", None)
+                _FN_SCALE_CSR_DATA_MASKED = getattr(native_mod, "scale_csr_data_masked", None)
+                _FN_ROW_SCALE_CSR_DATA = getattr(native_mod, "row_scale_csr_data", None)
+                _FN_ASSEMBLE_AAT_UPPER_CSR_CACHED = getattr(native_mod, "assemble_aat_upper_csr_cached", None)
+                _FN_RETRACT_PIPE_FLOWS_EXACT = getattr(native_mod, "retract_pipe_flows_exact", None)
+                _FN_ME_DOMAIN_CONSISTENT_DAMP_DIAG = getattr(native_mod, "me_domain_consistent_damp_diag", None)
+                _FN_UPPER_CSR_FROM_SYM_CSR = getattr(native_mod, "upper_csr_from_symmetric_csr", None)
+                _FN_CSR_COL_SQ_SUM = getattr(native_mod, "csr_col_sq_sum", None)
+                _FN_STABLE_BUCKET_PARTITION = getattr(native_mod, "stable_bucket_partition", None)
+                _FN_SCALE_DATA_BY_INDICES = getattr(native_mod, "scale_data_by_indices", None)
             else:
                 _NATIVE_MOD = None
                 _NATIVE_READY = False
                 _FN_BOUND_MOD = None
-                _FN_SCATTER_CHUNK = None
-                _FN_COMPLEX_VOLTAGE = None
-                _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
-                _FN_EVAL_FLUID_CLASSIC_PASSIVE = None
-                _FN_PACK_FIXED_WIDTH_COLS = None
         except Exception as exc:
             _NATIVE_MOD = None
             _NATIVE_READY = False
             _FN_BOUND_MOD = None
-            _FN_SCATTER_CHUNK = None
-            _FN_COMPLEX_VOLTAGE = None
-            _FN_UPPER_CSR_TO_SYM_CSC_MAP = None
-            _FN_EVAL_FLUID_CLASSIC_PASSIVE = None
-            _FN_PACK_FIXED_WIDTH_COLS = None
             _record_native_fallback("_init_native_module", exc)
         finally:
             _NATIVE_INIT_DONE = True
@@ -198,11 +218,32 @@ def is_native_kernels_available() -> bool:
 
 def _as_contig_int_index(arr) -> np.ndarray:
     """保留 int32/int64 原位宽并强制转为本机字节序连续数组，交由 C++ Int32View 检查溢出而非静默截断。"""
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.ndim == 1
+        and arr.flags.c_contiguous
+        and (arr.dtype == np.int32 or arr.dtype == np.int64)
+        and arr.dtype.isnative
+    ):
+        return arr
     a = np.asarray(arr)
     if a.dtype.kind == "i" and a.dtype.itemsize in (4, 8):
         native_dt = np.dtype(np.int32 if a.dtype.itemsize == 4 else np.int64)
         return np.ascontiguousarray(a, dtype=native_dt)
     return np.ascontiguousarray(a, dtype=np.int64)
+
+
+def _as_contig_f64(arr) -> np.ndarray:
+    """已是 1D C 连续 float64 时零开销原样返回，否则转为连续 float64。"""
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.ndim == 1
+        and arr.dtype == np.float64
+        and arr.flags.c_contiguous
+        and arr.dtype.isnative
+    ):
+        return arr
+    return np.ascontiguousarray(arr, dtype=np.float64).ravel()
 
 
 def _is_native_c_writable(arr, expected_dtype) -> bool:
@@ -360,7 +401,7 @@ def assemble_aat_upper_csr_native(
         n = int(A_csc.shape[0])
         ap = _as_contig_int_index(A_csc.indptr)
         ai = _as_contig_int_index(A_csc.indices)
-        ad = np.ascontiguousarray(A_csc.data, dtype=np.float64)
+        ad = _as_contig_f64(A_csc.data)
         ia_c = _as_contig_int_index(ia)
         ja_c = _as_contig_int_index(ja)
         if ia_c.size != n + 1 or (n > 0 and int(ia_c[0]) != 0):
@@ -369,7 +410,11 @@ def assemble_aat_upper_csr_native(
         if eff_nnz < 0 or eff_nnz > int(ja_c.size):
             return None
         a_out = np.zeros(int(ja_c.size), dtype=np.float64)
-        cached_fn = getattr(_NATIVE_MOD, "assemble_aat_upper_csr_cached", None)
+        cached_fn = (
+            _FN_ASSEMBLE_AAT_UPPER_CSR_CACHED
+            if (_NATIVE_MOD is _FN_BOUND_MOD)
+            else getattr(_NATIVE_MOD, "assemble_aat_upper_csr_cached", None)
+        )
         if transpose_map is None and cached_fn is not None:
             transpose_map = build_csc_transpose_map_native(A_csc)
         if transpose_map is not None and cached_fn is not None:
@@ -703,20 +748,24 @@ def eval_fluid_pipe_law_native(
     """调用 C++17 单遍核计算流体混合列式无源管段本构残差。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "eval_fluid_pipe_law", None)
+    fn = (
+        _FN_EVAL_FLUID_PIPE_LAW
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "eval_fluid_pipe_law", None)
+    )
     if fn is None:
         return None
     try:
-        pidx_c = np.ascontiguousarray(pidx, dtype=np.int64)
+        pidx_c = _as_contig_int_index(pidx)
         out = np.empty(pidx_c.size, dtype=np.float64)
         ok = bool(
             fn(
-                np.ascontiguousarray(x, dtype=np.float64),
-                np.ascontiguousarray(ei, dtype=np.int64),
-                np.ascontiguousarray(ej, dtype=np.int64),
-                np.ascontiguousarray(conductance, dtype=np.float64),
+                _as_contig_f64(x),
+                _as_contig_int_index(ei),
+                _as_contig_int_index(ej),
+                _as_contig_f64(conductance),
                 pidx_c,
-                np.ascontiguousarray(scale_e, dtype=np.float64),
+                _as_contig_f64(scale_e),
                 out,
                 int(base_passive_flow),
                 float(q_s),
@@ -748,7 +797,11 @@ def eval_fluid_upwind_mix_native(
     """调用 C++17 单遍核计算单侧 C^1 保正迎风热混合/比焓守恒残差。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "eval_fluid_upwind_mix", None)
+    fn = (
+        _FN_EVAL_FLUID_UPWIND_MIX
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "eval_fluid_upwind_mix", None)
+    )
     if fn is None:
         return None
     try:
@@ -756,15 +809,15 @@ def eval_fluid_upwind_mix_native(
         out = np.empty(sc_c.size, dtype=np.float64)
         ok = bool(
             fn(
-                np.ascontiguousarray(x, dtype=np.float64),
-                np.ascontiguousarray(flow, dtype=np.float64),
+                _as_contig_f64(x),
+                _as_contig_f64(flow),
                 _as_contig_int_index(he_k),
                 _as_contig_int_index(he_edge),
-                np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
+                _as_contig_f64(he_inflow_sign),
                 sc_c,
                 _as_contig_int_index(he_other_col),
-                np.ascontiguousarray(he_loss, dtype=np.float64),
-                np.ascontiguousarray(he_amb, dtype=np.float64),
+                _as_contig_f64(he_loss),
+                _as_contig_f64(he_amb),
                 out,
                 float(eps_q),
                 float(eps_gate),
@@ -798,24 +851,41 @@ def eval_fluid_upwind_mix_full_native(
     """调用 C++17 单遍核计算含非注入滞止闭合项的迎风热混合残差。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "eval_fluid_upwind_mix_full", None)
+    fn = (
+        _FN_EVAL_FLUID_UPWIND_MIX_FULL
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "eval_fluid_upwind_mix_full", None)
+    )
     if fn is None:
         return None
     try:
         sc_c = _as_contig_int_index(self_col)
         out = np.empty(sc_c.size, dtype=np.float64)
-        ni_c = None if row_non_injector is None else np.ascontiguousarray(row_non_injector, dtype=np.bool_)
+        ni_c = (
+            None
+            if row_non_injector is None
+            else (
+                row_non_injector
+                if (
+                    isinstance(row_non_injector, np.ndarray)
+                    and row_non_injector.dtype == np.bool_
+                    and row_non_injector.flags.c_contiguous
+                    and row_non_injector.ndim == 1
+                )
+                else np.ascontiguousarray(row_non_injector, dtype=np.bool_)
+            )
+        )
         ok = bool(
             fn(
-                np.ascontiguousarray(x, dtype=np.float64),
-                np.ascontiguousarray(flow, dtype=np.float64),
+                _as_contig_f64(x),
+                _as_contig_f64(flow),
                 _as_contig_int_index(he_k),
                 _as_contig_int_index(he_edge),
-                np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
+                _as_contig_f64(he_inflow_sign),
                 sc_c,
                 _as_contig_int_index(he_other_col),
-                np.ascontiguousarray(he_loss, dtype=np.float64),
-                np.ascontiguousarray(he_amb, dtype=np.float64),
+                _as_contig_f64(he_loss),
+                _as_contig_f64(he_amb),
                 ni_c,
                 out,
                 float(eps_q),
@@ -850,7 +920,11 @@ def jac_fluid_upwind_mix_native(
     """调用 C++17 单遍核计算迎风热混合精确解析雅可比三元组 ``(df_du_self, df_du_other, df_dq)``。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "jac_fluid_upwind_mix", None)
+    fn = (
+        _FN_JAC_FLUID_UPWIND_MIX
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "jac_fluid_upwind_mix", None)
+    )
     if fn is None:
         return None
     try:
@@ -859,18 +933,31 @@ def jac_fluid_upwind_mix_native(
         df_self = np.empty(sc_c.size, dtype=np.float64)
         df_other = np.empty(hk_c.size, dtype=np.float64)
         df_dq = np.empty(hk_c.size, dtype=np.float64)
-        ni_c = None if row_non_injector is None else np.ascontiguousarray(row_non_injector, dtype=np.bool_)
+        ni_c = (
+            None
+            if row_non_injector is None
+            else (
+                row_non_injector
+                if (
+                    isinstance(row_non_injector, np.ndarray)
+                    and row_non_injector.dtype == np.bool_
+                    and row_non_injector.flags.c_contiguous
+                    and row_non_injector.ndim == 1
+                )
+                else np.ascontiguousarray(row_non_injector, dtype=np.bool_)
+            )
+        )
         ok = bool(
             fn(
-                np.ascontiguousarray(x, dtype=np.float64),
-                np.ascontiguousarray(flow, dtype=np.float64),
+                _as_contig_f64(x),
+                _as_contig_f64(flow),
                 hk_c,
                 _as_contig_int_index(he_edge),
-                np.ascontiguousarray(he_inflow_sign, dtype=np.float64),
+                _as_contig_f64(he_inflow_sign),
                 sc_c,
                 _as_contig_int_index(he_other_col),
-                np.ascontiguousarray(he_loss, dtype=np.float64),
-                np.ascontiguousarray(he_amb, dtype=np.float64),
+                _as_contig_f64(he_loss),
+                _as_contig_f64(he_amb),
                 ni_c,
                 df_self,
                 df_other,
@@ -1004,7 +1091,11 @@ def row_scale_csr_data_native(
     """调用 C++17/OpenMP 单遍核按行权重缩放 CSR 数值数组（非正/非有限权重安全置零）。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return False
-    fn = getattr(_NATIVE_MOD, "row_scale_csr_data", None)
+    fn = (
+        _FN_ROW_SCALE_CSR_DATA
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "row_scale_csr_data", None)
+    )
     if fn is None:
         return False
     try:
@@ -1013,8 +1104,8 @@ def row_scale_csr_data_native(
         return bool(
             fn(
                 _as_contig_int_index(indptr),
-                np.ascontiguousarray(data, dtype=np.float64),
-                np.ascontiguousarray(row_weights, dtype=np.float64),
+                _as_contig_f64(data),
+                _as_contig_f64(row_weights),
                 out_data,
             )
         )
@@ -1142,15 +1233,17 @@ def scale_csr_data_masked_native(
     """调用 C++17/OpenMP 单遍核执行 ``out[i] = (sw[i] > 0) ? data[i]*sw[i] : 0.0``。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return False
-    fn = getattr(_NATIVE_MOD, "scale_csr_data_masked", None)
+    fn = (
+        _FN_SCALE_CSR_DATA_MASKED
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "scale_csr_data_masked", None)
+    )
     if fn is None:
         return False
     try:
         if not _is_native_c_writable(out, np.float64):
             return False
-        d_c = data if (isinstance(data, np.ndarray) and data.dtype == np.float64 and data.flags.c_contiguous and data.ndim == 1) else np.ascontiguousarray(data, dtype=np.float64).ravel()
-        w_c = sw if (isinstance(sw, np.ndarray) and sw.dtype == np.float64 and sw.flags.c_contiguous and sw.ndim == 1) else np.ascontiguousarray(sw, dtype=np.float64).ravel()
-        return bool(fn(d_c, w_c, out))
+        return bool(fn(_as_contig_f64(data), _as_contig_f64(sw), out))
     except Exception as exc:
         _record_native_fallback("scale_csr_data_masked", exc)
         return False
@@ -1196,7 +1289,11 @@ def aat_diag_and_non_constraint_diag_native(
     """调用 C++17 单遍核同步累加正规方程全对角 ``diag_g`` 与非约束对角 ``diag_m``。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return False
-    fn = getattr(_NATIVE_MOD, "aat_diag_and_non_constraint_diag", None)
+    fn = (
+        _FN_AAT_DIAG_PAIR
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "aat_diag_and_non_constraint_diag", None)
+    )
     if fn is None:
         return False
     try:
@@ -1204,24 +1301,8 @@ def aat_diag_and_non_constraint_diag_native(
             return False
         if diag_m_out is not None and not _is_native_c_writable(diag_m_out, np.float64):
             return False
-        idx_c = (
-            a_indices
-            if (isinstance(a_indices, np.ndarray) and a_indices.dtype in (np.int32, np.int64) and a_indices.flags.c_contiguous and a_indices.ndim == 1)
-            else _as_contig_int_index(a_indices)
-        )
-        dat_c = (
-            a_data
-            if (isinstance(a_data, np.ndarray) and a_data.dtype == np.float64 and a_data.flags.c_contiguous and a_data.ndim == 1)
-            else np.ascontiguousarray(a_data, dtype=np.float64).ravel()
-        )
-        c_c = None
-        if diag_m_out is not None and c_idx is not None:
-            c_c = (
-                c_idx
-                if (isinstance(c_idx, np.ndarray) and c_idx.dtype in (np.int32, np.int64) and c_idx.flags.c_contiguous and c_idx.ndim == 1)
-                else _as_contig_int_index(c_idx)
-            )
-        return bool(fn(idx_c, dat_c, c_c, int(n_st), diag_g_out, diag_m_out))
+        c_c = _as_contig_int_index(c_idx) if (diag_m_out is not None and c_idx is not None) else None
+        return bool(fn(_as_contig_int_index(a_indices), _as_contig_f64(a_data), c_c, int(n_st), diag_g_out, diag_m_out))
     except Exception as exc:
         _record_native_fallback("aat_diag_and_non_constraint_diag", exc)
         return False
@@ -1574,7 +1655,11 @@ def me_domain_consistent_damp_diag_native(
     """调用无 GIL C++17 单遍核计算多能分域一致阻尼度量与各流体势能块中位数（0-ULP 替代万次 np.median）。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return False
-    fn = getattr(_NATIVE_MOD, "me_domain_consistent_damp_diag", None)
+    fn = (
+        _FN_ME_DOMAIN_CONSISTENT_DAMP_DIAG
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "me_domain_consistent_damp_diag", None)
+    )
     if fn is None:
         return False
     try:
@@ -1627,7 +1712,11 @@ def retract_pipe_flows_exact_native(
     """调用无 GIL C++17 单遍核执行无源管段光滑本构精确流形回拉（含可选盒约束原位钳位）。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return False
-    fn = getattr(_NATIVE_MOD, "retract_pipe_flows_exact", None)
+    fn = (
+        _FN_RETRACT_PIPE_FLOWS_EXACT
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "retract_pipe_flows_exact", None)
+    )
     if fn is None:
         return False
     try:
@@ -1801,4 +1890,180 @@ def upper_csr_to_sym_csc_map_native(
         )
     except Exception as exc:
         _record_native_fallback("upper_csr_to_sym_csc_map", exc)
+        return None
+
+
+def upper_csr_from_symmetric_csr_native(
+    n: int,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    *,
+    sorted_rows: bool = True,
+    return_aux: bool = True,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]]:
+    """调用无 GIL C++17 单遍核从对称 CSR 直接抽取上三角 CSR ``(ia, ja, a, upper_mask, sup_keys)``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = (
+        _FN_UPPER_CSR_FROM_SYM_CSR
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "upper_csr_from_symmetric_csr", None)
+    )
+    if fn is None:
+        return None
+    try:
+        n_int = int(n)
+        if n_int < 0:
+            return None
+        ip_c = _as_contig_int_index(indptr)
+        idx_c = _as_contig_int_index(indices)
+        dat_c = _as_contig_f64(data)
+        if ip_c.size < n_int + 1:
+            return None
+        nnz = int(ip_c[n_int]) if n_int > 0 else 0
+        if nnz < 0 or nnz > idx_c.size or nnz > dat_c.size:
+            return None
+        # 上三角非零数最多为 nnz（当全对角或仅上三角时），直接按上限分配后按 u_nnz 视图切片
+        max_u = nnz
+        out_ia = np.empty(n_int + 1, dtype=np.int32)
+        out_ja = np.empty(max_u, dtype=np.int32)
+        out_a = np.empty(max_u, dtype=np.float64)
+        out_mask = np.empty(nnz, dtype=np.bool_) if return_aux else None
+        out_keys = np.empty(max_u, dtype=np.int64) if return_aux else None
+        u_nnz = int(
+            fn(
+                n_int,
+                ip_c,
+                idx_c,
+                dat_c,
+                out_ia,
+                out_ja,
+                out_a,
+                out_mask,
+                out_keys,
+                1 if sorted_rows else 0,
+            )
+        )
+        if u_nnz < 0:
+            return None
+        ja_res = out_ja[:u_nnz] if u_nnz == max_u else np.ascontiguousarray(out_ja[:u_nnz])
+        a_res = out_a[:u_nnz] if u_nnz == max_u else np.ascontiguousarray(out_a[:u_nnz])
+        if return_aux:
+            keys_res = out_keys[:u_nnz] if u_nnz == max_u else np.ascontiguousarray(out_keys[:u_nnz])
+            return out_ia, ja_res, a_res, out_mask, keys_res
+        return out_ia, ja_res, a_res, None, None
+    except Exception as exc:
+        _record_native_fallback("upper_csr_from_symmetric_csr", exc)
+        return None
+
+
+def csr_col_sq_sum_native(
+    n_rows: int,
+    n_cols: int,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    row_weights: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """调用无 GIL C++17 单遍核按行升序计算 CSR 逐列（可选行加权）平方和，严格 0-ULP。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = (
+        _FN_CSR_COL_SQ_SUM
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "csr_col_sq_sum", None)
+    )
+    if fn is None:
+        return None
+    try:
+        nr = int(n_rows)
+        nc = int(n_cols)
+        if nr < 0 or nc < 0:
+            return None
+        out = np.empty(nc, dtype=np.float64)
+        rw_c = None if row_weights is None else _as_contig_f64(row_weights)
+        if fn(nr, nc, _as_contig_int_index(indptr), _as_contig_int_index(indices), _as_contig_f64(data), rw_c, out):
+            return out
+        return None
+    except Exception as exc:
+        _record_native_fallback("csr_col_sq_sum", exc)
+        return None
+
+
+def stable_bucket_partition_native(
+    valid_idx: np.ndarray,
+    keys: np.ndarray,
+    *,
+    max_span: int = 65536,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """调用无 GIL C++17 O(M+K) 稳定计数分桶核，返回 ``(b_sorted_idx, uniq_b, b_starts)``。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = (
+        _FN_STABLE_BUCKET_PARTITION
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "stable_bucket_partition", None)
+    )
+    if fn is None:
+        return None
+    try:
+        idx_c = _as_contig_int_index(valid_idx)
+        k_c = (
+            keys
+            if (isinstance(keys, np.ndarray) and keys.ndim == 1 and keys.dtype == np.int64 and keys.flags.c_contiguous and keys.dtype.isnative)
+            else np.ascontiguousarray(keys, dtype=np.int64).ravel()
+        )
+        m = int(k_c.size)
+        if idx_c.size != m:
+            return None
+        if m == 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        cap = min(m, int(max_span))
+        out_idx = np.empty(m, dtype=np.int64)
+        out_uniq = np.empty(cap, dtype=np.int64)
+        out_starts = np.empty(cap, dtype=np.int64)
+        n_uniq = int(fn(idx_c, k_c, out_idx, out_uniq, out_starts, int(max_span)))
+        if n_uniq < 0:
+            return None
+        return out_idx, out_uniq[:n_uniq].copy(), out_starts[:n_uniq].copy()
+    except Exception as exc:
+        _record_native_fallback("stable_bucket_partition", exc)
+        return None
+
+
+def scale_data_by_indices_native(
+    indices: np.ndarray,
+    data: np.ndarray,
+    scale: np.ndarray,
+    out: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """调用无 GIL C++17 单遍核执行 ``out[k] = data[k] * scale[indices[k]]``，免花式索引临时数组。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = (
+        _FN_SCALE_DATA_BY_INDICES
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "scale_data_by_indices", None)
+    )
+    if fn is None:
+        return None
+    try:
+        idx_c = _as_contig_int_index(indices)
+        dat_c = _as_contig_f64(data)
+        sc_c = _as_contig_f64(scale)
+        nnz = int(idx_c.size)
+        if dat_c.size < nnz:
+            return None
+        if out is None:
+            out_arr = np.empty(nnz, dtype=np.float64)
+        else:
+            if not _is_native_c_writable(out, np.float64) or out.size < nnz:
+                return None
+            out_arr = out
+        if fn(idx_c, dat_c, sc_c, out_arr):
+            return out_arr
+        return None
+    except Exception as exc:
+        _record_native_fallback("scale_data_by_indices", exc)
         return None

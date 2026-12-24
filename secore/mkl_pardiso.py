@@ -49,6 +49,7 @@ try:
         build_csc_transpose_map_native as NATIVE_BUILD_CSC_TRANSPOSE_MAP,
         check_finite_and_extract_diag_native as NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG,
         is_native_kernels_available as IS_NATIVE_KERNELS_AVAILABLE,
+        upper_csr_from_symmetric_csr_native as NATIVE_UPPER_CSR_FROM_SYM_CSR,
         upper_csr_to_sym_csc_map_native as NATIVE_UPPER_CSR_TO_SYM_CSC_MAP,
     )
 except Exception:
@@ -57,6 +58,7 @@ except Exception:
     NATIVE_BUILD_CSC_TRANSPOSE_MAP = None
     NATIVE_CHECK_FINITE_AND_EXTRACT_DIAG = None
     IS_NATIVE_KERNELS_AVAILABLE = lambda: False  # noqa: E731
+    NATIVE_UPPER_CSR_FROM_SYM_CSR = None
     NATIVE_UPPER_CSR_TO_SYM_CSC_MAP = None
 
 
@@ -753,8 +755,10 @@ def is_mkl_pardiso_available() -> bool:
 
 def _upper_csr_from_symmetric_csr(
     G_csr: SP_CSR_MATRIX,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """从对称 CSR 矩阵向量化提取 0-based 上三角 CSR（ia, ja, a, upper_mask, sup_keys），免走 COO 重排。"""
+    *,
+    return_aux: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """从对称 CSR 矩阵提取 0-based 上三角 CSR（ia, ja, a, upper_mask, sup_keys），优先走 C++17 单遍核。"""
     n = int(G_csr.shape[0])
     if not G_csr.has_sorted_indices:
         G_csr.sort_indices()
@@ -762,6 +766,12 @@ def _upper_csr_from_symmetric_csr(
     nnz = int(indptr[-1]) if indptr.size else 0
     indices = G_csr.indices[:nnz]
     data = G_csr.data[:nnz]
+    if NATIVE_UPPER_CSR_FROM_SYM_CSR is not None and IS_NATIVE_KERNELS_AVAILABLE():
+        nat = NATIVE_UPPER_CSR_FROM_SYM_CSR(
+            n, indptr, indices, data, sorted_rows=True, return_aux=bool(return_aux)
+        )
+        if nat is not None:
+            return nat
     row_nnz = np.diff(indptr)
     row_idx = np.repeat(np.arange(n, dtype=indices.dtype), row_nnz)
     upper_mask = indices >= row_idx
@@ -769,7 +779,7 @@ def _upper_csr_from_symmetric_csr(
     u_cols = indices[upper_mask]
     ja = np.ascontiguousarray(u_cols, dtype=np.int32)
     a = np.ascontiguousarray(data[upper_mask], dtype=np.float64)
-    sup_keys = u_rows.astype(np.int64) * np.int64(n) + u_cols.astype(np.int64)
+    sup_keys = (u_rows.astype(np.int64) * np.int64(n) + u_cols.astype(np.int64)) if return_aux else None
     ia = np.empty(n + 1, dtype=np.int32)
     ia[0] = 0
     if upper_mask.size:
@@ -783,7 +793,7 @@ def _upper_csr_from_symmetric_csr(
         ia[1:] = ia64.astype(np.int32, copy=False)
     else:
         ia[1:] = 0
-    return ia, ja, a, upper_mask, sup_keys
+    return ia, ja, a, (upper_mask if return_aux else None), sup_keys
 
 
 def _cached_a_pattern_matches(cached_pattern: Optional[dict], A_csc_use, beta: float) -> bool:
