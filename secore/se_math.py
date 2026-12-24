@@ -15931,6 +15931,7 @@ def solve_box_pinned_normal_equations(
     solver_cache: Optional[Dict] = None,
     auto_scale: bool = True,
     constraint_col_mask: Optional[np.ndarray] = None,
+    extra_v_csc=None,
 ) -> Tuple[np.ndarray, bool]:
     """在活跃盒约束集合 A 上施加精确等式约束 dx[A] = 0，求解自由子空间约化牛顿步。
 
@@ -16151,6 +16152,28 @@ def solve_box_pinned_normal_equations(
                     eff_cm_pin.flags.writeable = False
                     if solver_cache is not None and cm_ro:
                         solver_cache["_eff_cm_pin_cache"] = (cm_arr, n_a_cols, e_cols_pin, eff_cm_pin)
+        v_pin_extra = None
+        if extra_v_csc is not None and SP_ISSPARSE(extra_v_csc) and int(getattr(extra_v_csc, "nnz", 0)) > 0:
+            # 盒约束钉住路径的曲率列 V_curv 清零钉住行，直通 PARDISO 原位叠加通道以保持主矩阵 A_pin 稀疏拓扑与转置映射缓存恒定
+            v_csc_raw = extra_v_csc if getattr(extra_v_csc, "format", None) == "csc" else extra_v_csc.tocsc()
+            v_nnz = int(v_csc_raw.indptr[-1])
+            v_idx = v_csc_raw.indices[:v_nnz]
+            v_dat = np.array(v_csc_raw.data[:v_nnz], dtype=np.float64, copy=True)
+            v_dat[pin_mask[v_idx]] = 0.0
+            v_pin_csc = build_canonical_csc_fast(
+                v_dat,
+                v_idx,
+                v_csc_raw.indptr,
+                v_csc_raw.shape,
+                has_sorted_indices=bool(getattr(v_csc_raw, "has_sorted_indices", False)),
+                has_canonical_format=bool(getattr(v_csc_raw, "has_canonical_format", False)),
+            )
+            if pin_solver._should_use_pardiso(n_state, int(A_pin.nnz), A_pin):
+                v_pin_extra = v_pin_csc
+            else:
+                A_pin = fast_csc_hstack_pair(A_pin, v_pin_csc)
+                if eff_cm_pin is not None:
+                    eff_cm_pin = np.concatenate((eff_cm_pin, np.zeros(int(v_pin_csc.shape[1]), dtype=bool)))
         try:
             dx, _ = pin_solver.solve(
                 A_pin,
@@ -16160,6 +16183,7 @@ def solve_box_pinned_normal_equations(
                 allow_slow_fallback=((not has_cholmod_pin) or n_state < 500 or beta >= 10.0),
                 auto_scale=auto_scale,
                 constraint_col_mask=eff_cm_pin,
+                extra_v_csc=v_pin_extra,
             )
         finally:
             if own_pin_solver and hasattr(pin_solver, "_reset_pardiso"):

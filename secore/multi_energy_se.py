@@ -5689,6 +5689,8 @@ class MultiEnergyEstimatorMixin:
             me_last_H_frozen = None
             me_last_H_eff_frozen = None
             me_last_diag_g_frozen: Optional[np.ndarray] = None
+            me_vp_cached_H = None
+            me_vp_cached_x: Optional[np.ndarray] = None
             _bdr_plateau_state: dict = {"domain": "multi_energy"}  # BDR 中间轮次残差空间平台早停状态（每次估计调用独立）
             for iteration in range(1, eff_hyb_max_iter + 1):
                 if me_so2_gp_cooldown > 0:
@@ -5711,6 +5713,8 @@ class MultiEnergyEstimatorMixin:
                     me_lbfgs_y.clear()
                     me_lbfgs_prev_x = None
                     me_lbfgs_prev_g = None
+                    me_vp_cached_H = None
+                    me_vp_cached_x = None
                 H = None
                 if not z_est_valid:
                     z_est[:] = self._evaluate_multi_energy(x)[rows]
@@ -5814,8 +5818,19 @@ class MultiEnergyEstimatorMixin:
                         if iteration == 1 and cached_H is not None:
                             H = cached_H
                             cached_H = None
+                        elif (
+                            me_vp_cached_H is not None
+                            and me_vp_cached_x is not None
+                            and (not me_zi_softened)
+                            and x.shape == me_vp_cached_x.shape
+                            and np.array_equal(x, me_vp_cached_x)
+                        ):
+                            # 0-ULP 复用上轮热力变量投影未采纳时已装配的完整稀疏雅可比
+                            H = me_vp_cached_H
                         else:
                             H = _jac_rows_fast(x)
+                    me_vp_cached_H = None
+                    me_vp_cached_x = None
                     try:
                         _me_solve_state["fallback_damping"] = 0.0
                         dx, rhs, diag_g = _solve_me_step(H, residual, step_damping)
@@ -7009,6 +7024,7 @@ class MultiEnergyEstimatorMixin:
                     if _th_vp_cols.size > 0:
                         try:
                             _H_vp_all = _jac_rows_fast(x)
+                            _vp_accepted = False
                             _d_vp = _solve_me_thermal_subspace(_H_vp_all, residual, _th_vp_cols)
                             if _d_vp is not None and _d_vp.size == _th_vp_cols.size and np.all(np.isfinite(_d_vp)):
                                     _vp_rel = float(np.max(np.abs(_d_vp) / me_fixed_scale[_th_vp_cols]))
@@ -7045,7 +7061,15 @@ class MultiEnergyEstimatorMixin:
                                                 _me_solve_state["clean_unscaled"] = False
                                                 _me_solve_state["H_eff"] = None
                                                 me_extrapolated_this_iter = True
+                                                _vp_accepted = True
                                                 break
+                            if (
+                                not _vp_accepted
+                                and iteration >= 12
+                                and (me_huber_base_w is None or me_irls_frozen)
+                            ):
+                                me_vp_cached_H = _H_vp_all
+                                me_vp_cached_x = x.copy()
                         except Exception:
                             pass
 

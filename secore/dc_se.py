@@ -8035,15 +8035,27 @@ class DCStateEstimator(BaseElectricStateEstimator):
             if start is not None:
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
         if observability is None:
-            if (converged and final_quantities_current and not factor_deferred
-                    and aat_solver is not None and aat_solver.last_cholmod_factor is not None):
+            # 精确因子收敛或 Woodbury 低秩延迟分解收敛均严格保满秩，直接构造零成本满秩证书；
+            # 中间 BDR 试算显式传 _defer_observability=True 时跳过全量 SVD，由下游与终轮封装兜底。
+            if (
+                converged
+                and (
+                    (
+                        final_quantities_current
+                        and not factor_deferred
+                        and aat_solver is not None
+                        and aat_solver.last_cholmod_factor is not None
+                    )
+                    or (factor_deferred and wb_solver is not None)
+                )
+            ):
                 observability = build_fast_full_rank_observability(
                     self,
                     effective_n_meas=effective_n_meas,
                     measurement_table=self._common_measurement_plan_table(measurement_plan_tables).table,
                     use_targeted_pseudo_count=(measurements is None),
                 )
-            else:
+            elif not _defer_observability:
                 start = time.perf_counter() if self.profile_enabled else None
                 obs_tables = (
                     self._slice_measurement_plan_tables(measurement_plan_tables, np.flatnonzero(active_weight_mask))
@@ -8930,7 +8942,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 base_plan_tables,
                 x0=result.x,
                 verbose=verbose,
-                _defer_observability=need_slice_finalize,
+                observability=(None if need_slice_finalize else initial_obs),
+                _defer_observability=True,
                 _weight_override=masked_weights if need_slice_finalize else None,
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
@@ -10739,7 +10752,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     base_plan_tables,
                     x0=x_hb,
                     verbose=verbose,
-                    _defer_observability=need_slice_finalize,
+                    observability=(None if need_slice_finalize else initial_obs),
+                    _defer_observability=True,
                     _weight_override=w_hb,
                     _value_override=masked_values,
                     _shared_aat_solver=None,

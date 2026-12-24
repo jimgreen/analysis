@@ -3046,6 +3046,16 @@ def finalize_masked_electric_result(
             alm_updated = True
         cur_res, cur_fac = new_res, new_fac
     if not need_slice_finalize:
+        if cur_res.observability is None:
+            # 延迟可观测性终轮兜底：未删测时优先复用初始缓存，否则按终态补算确保 API 契约非空
+            cached_obs_init = getattr(estimator, "observability_result", None)
+            if (
+                cached_obs_init is not None
+                and int(getattr(cached_obs_init, "measurement_count", -1)) == int(n_base)
+            ):
+                cur_res.observability = cached_obs_init
+            else:
+                cur_res.observability = estimator.observability_analysis(cur_res.x)
         return cur_res, (None if alm_updated else norm_arr)
 
     keep_rows = np.flatnonzero(active_mask).astype(np.int64, copy=False)
@@ -3072,6 +3082,9 @@ def finalize_masked_electric_result(
     sliced_res_vec = cur_res.residual[keep_rows].copy()
     sliced_z_est = cur_res.z_est[keep_rows].copy()
     obs = cur_res.observability
+    if obs is None:
+        obs_arg = sliced_plan_tables if sliced_plan_tables is not None else sliced_measurements
+        obs = estimator.observability_analysis(cur_res.x, obs_arg)
     if obs is not None and obs.measurement_count != int(keep_rows.size):
         _q_max_fin = resolve_estimator_pseudo_quota_max(estimator)
         obs = enrich_observability_transparency(

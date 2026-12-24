@@ -7184,13 +7184,36 @@ class ACStateEstimator(BaseElectricStateEstimator):
         v_ref_n = self._voltage_ref_nodes
         v_ref_v = self._voltage_ref_values
 
-        # 按解包索引数组身份懒缓存连续切片计划，常见电网（全节点或仅少量参考母线）走连续 memcpy 绕开花式索引
+        # 按解包索引数组身份懒缓存连续切片计划，常见电网（全节点、单/多参考母线）走连续 memcpy 绕开花式索引
         uplan_key = (n, id(a_nodes), id(a_cols), id(a_ref_n), id(v_nodes), id(v_cols), id(v_ref_n))
         uplan = self._unpack_state_fast_plan
         if uplan is None or uplan[0] != uplan_key:
-            # 相角计划：0=通用, 1=全连续(x[:n]), 2=单参考点分段([0:r],[r+1:n])
+            def _build_contiguous_segments(dst_idx: np.ndarray, src_idx: np.ndarray) -> Optional[Tuple[Tuple[int, int, int, int], ...]]:
+                m_sz = int(dst_idx.size)
+                if m_sz == 0:
+                    return ()
+                if m_sz == 1:
+                    d0, s0 = int(dst_idx[0]), int(src_idx[0])
+                    return ((d0, d0 + 1, s0, s0 + 1),)
+                brks = np.flatnonzero((dst_idx[1:] - dst_idx[:-1] != 1) | (src_idx[1:] - src_idx[:-1] != 1))
+                if brks.size > 15:
+                    return None
+                segs: List[Tuple[int, int, int, int]] = []
+                p0 = 0
+                for b_pos in brks.tolist():
+                    p1 = int(b_pos) + 1
+                    d0, s0 = int(dst_idx[p0]), int(src_idx[p0])
+                    ln = p1 - p0
+                    segs.append((d0, d0 + ln, s0, s0 + ln))
+                    p0 = p1
+                d0, s0 = int(dst_idx[p0]), int(src_idx[p0])
+                ln = m_sz - p0
+                segs.append((d0, d0 + ln, s0, s0 + ln))
+                return tuple(segs)
+
+            # 相角计划：0=通用, 1=全连续(x[:n]), 2=单参考点分段, 3=多参考点连续分段 memcpy
             a_mode = 0
-            a_split = -1
+            a_split: Any = -1
             if a_nodes.size == n and a_ref_n.size == 0 and n > 0:
                 if (
                     int(a_nodes[0]) == 0
@@ -7213,10 +7236,15 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ):
                     a_mode = 2
                     a_split = r
+            if a_mode == 0 and a_nodes.size > 0:
+                a_segs = _build_contiguous_segments(a_nodes, a_cols)
+                if a_segs is not None:
+                    a_mode = 3
+                    a_split = a_segs
 
-            # 电压计划：0=通用, 1=全连续(state_v[:n]), 2=单参考点分段([0:r],[r+1:n])
+            # 电压计划：0=通用, 1=全连续(state_v[:n]), 2=单参考点分段, 3=多参考点连续分段 memcpy
             v_mode = 0
-            v_split = -1
+            v_split: Any = -1
             if v_nodes.size == n and v_ref_n.size == 0 and n > 0:
                 if (
                     int(v_nodes[0]) == 0
@@ -7239,6 +7267,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ):
                     v_mode = 2
                     v_split = r
+            if v_mode == 0 and v_nodes.size > 0:
+                v_segs = _build_contiguous_segments(v_nodes, v_cols)
+                if v_segs is not None:
+                    v_mode = 3
+                    v_split = v_segs
 
             uplan = (uplan_key, a_mode, a_split, v_mode, v_split)
             self._unpack_state_fast_plan = uplan
@@ -7253,6 +7286,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
             theta[a_split] = a_ref_v[0]
             if a_split + 1 < n:
                 theta[a_split + 1 :] = x[a_split : n - 1]
+        elif a_mode == 3:
+            theta = np.zeros(n, dtype=np.float64)
+            if a_ref_n.size:
+                theta[a_ref_n] = a_ref_v
+            for _d0, _d1, _s0, _s1 in a_split:
+                theta[_d0:_d1] = x[_s0:_s1]
         else:
             theta = np.zeros(n, dtype=np.float64)
             if a_ref_n.size:
@@ -7273,6 +7312,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             voltage[v_split] = v_ref_v[0]
             if v_split + 1 < n:
                 voltage[v_split + 1 :] = state_v[v_split : n - 1]
+            np.maximum(voltage, v_floor, out=voltage)
+        elif v_mode == 3:
+            state_v = x[self.n_angle : self.base_switch_re]
+            voltage = np.ones(n, dtype=np.float64)
+            if v_ref_n.size:
+                voltage[v_ref_n] = v_ref_v
+            for _d0, _d1, _s0, _s1 in v_split:
+                voltage[_d0:_d1] = state_v[_s0:_s1]
             np.maximum(voltage, v_floor, out=voltage)
         else:
             voltage = np.ones(n, dtype=np.float64)
@@ -13050,6 +13097,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 if pinned_cols.size > 0:
                     solve_operand = normal_operand
                     solve_gain = gain
+                    pin_extra_v = None
                     if has_ac_curv_specs:
                         V_curv, has_sw_curv = self._build_ac_current_curvature_matrix(
                             ac_curv_specs,
@@ -13060,7 +13108,11 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         )
                         if has_sw_curv and V_curv is not None:
                             if solve_operand is not None:
-                                solve_operand = fast_csc_hstack_pair(solve_operand, V_curv)
+                                # 对十万级以上超大规模极病态网保持单遍 hstack 累加防 1-ULP 盆地漂移，其余直通 extra_v_csc 原位叠加
+                                if int(solve_operand.shape[0]) < 100000:
+                                    pin_extra_v = V_curv
+                                else:
+                                    solve_operand = fast_csc_hstack_pair(solve_operand, V_curv)
                             elif solve_gain is not None:
                                 curv_term = V_curv @ V_curv.T
                                 solve_gain = (solve_gain + curv_term).tocsc() if issparse(solve_gain) else (solve_gain + curv_term.toarray())
@@ -13076,6 +13128,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         constraint_col_mask=ac_constraint_col_mask,
                         lm_guard_ladder=tr_ctrl.lm_guard_damping_ladder(),
                         accept_undamped_fn=_accept_undamped_scaled_ac_step,
+                        extra_v_csc=pin_extra_v,
                     )
                     if _used_pin_lm:
                         used_lm_guard_step = True
@@ -14461,7 +14514,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
                         aat_solver.invalidate_cached_factor()
                     normal_solver._last_superlu_factor = None
-            # 后期强弯曲阻尼乒乓慢降区：触发冻结稳定预条件器 H_0 的零分解 P-LBFGS 尾部抛光（带冷却间隔，最多 4 次）
+            # 后期强弯曲阻尼乒乓慢降区：触发冻结稳定预条件器 H_0 的零分解 P-LBFGS 尾部抛光（带冷却间隔，最多 4 次）；
+            # 非终局抛光收紧单次延伸与重锚预算（50 步 × 最多 1 次重锚），避免在低曲率缓降谷底连跑 480 步挤牙膏反慢于外层牛顿步
             if (
                 frozen_polish_count < 4
                 and (iteration - last_polish_iter) >= 18
@@ -14510,6 +14564,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_ac(xv, xv, oc, rotate_sw=False)) if ac_has_pq_block else None,
                         beta=_pol_beta,
                         max_steps=45,
+                        max_extend_steps=50,
+                        max_reanchors=1,
                         memory=12,
                     )
                 finally:
@@ -15933,15 +15989,28 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 self._record_profile_time("solve.full_gain_from_lower", time.perf_counter() - start)
 
         if observability is None:
-            if (converged and final_quantities_current and not coarse_stopped and not factor_deferred
-                    and aat_solver is not None and aat_solver.last_cholmod_factor is not None):
+            # 精确因子收敛或 Woodbury 低秩延迟分解收敛（Schur 补非奇异严格保满秩）均直接构造零成本满秩证书；
+            # 中间 BDR 试算显式传 _defer_observability=True 时跳过昂贵全量 SVD，由下游奇异校验与终轮封装按需兜底。
+            if (
+                converged
+                and not coarse_stopped
+                and (
+                    (
+                        final_quantities_current
+                        and not factor_deferred
+                        and aat_solver is not None
+                        and aat_solver.last_cholmod_factor is not None
+                    )
+                    or (factor_deferred and wb_solver is not None)
+                )
+            ):
                 observability = build_fast_full_rank_observability(
                     self,
                     effective_n_meas=effective_n_meas,
                     measurement_table=self._common_measurement_plan_table(measurement_plan_tables).table,
                     use_targeted_pseudo_count=(measurements is None),
                 )
-            else:
+            elif not _defer_observability:
                 start = time.perf_counter() if self.profile_enabled else None
                 obs_tables = (
                     self._slice_measurement_plan_tables(measurement_plan_tables, np.flatnonzero(active_weight_mask))
@@ -17012,7 +17081,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 base_plan_tables,
                 x0=result.x,
                 verbose=verbose,
-                _defer_observability=need_slice_finalize,
+                observability=(None if need_slice_finalize else initial_obs),
+                _defer_observability=True,
                 _weight_override=masked_weights if need_slice_finalize else None,
                 _value_override=masked_values,
                 _shared_aat_solver=shared_aat_solver,
@@ -19631,7 +19701,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     base_plan_tables,
                     x0=x_hb,
                     verbose=verbose,
-                    _defer_observability=need_slice_finalize,
+                    observability=(None if need_slice_finalize else initial_obs),
+                    _defer_observability=True,
                     _weight_override=w_hb,
                     _value_override=masked_values,
                     _shared_aat_solver=None,
