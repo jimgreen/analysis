@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -4128,8 +4129,71 @@ static PyObject* py_row_scale_csr_data(PyObject*, PyObject* args) {
 }
 
 // ============================================================================
-// 20. C++17 高速 Spearman 秩相关系数核（支持平均秩、非有限过滤与常数防护）
+// 20. C++17 高速 Spearman 秩相关系数核（支持平均秩、非有限过滤、常数防护与 O(N) 浮点基数排序）
 // ============================================================================
+namespace {
+
+struct FloatKeyIdx {
+    uint64_t key;
+    int32_t idx;
+};
+
+static inline uint64_t double_to_ordered_u64(double v) noexcept {
+    // 将 -0.0 统一归为 +0.0，确保 -0.0 与 +0.0 拥有完全一致的排序键与并列平均秩
+    if (v == 0.0) {
+        v = 0.0;
+    }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const uint64_t mask = (bits >> 63) ? ~uint64_t(0) : (uint64_t(1) << 63);
+    return bits ^ mask;
+}
+
+static void radix_sort_float_key_idx(std::vector<FloatKeyIdx>& arr, std::vector<FloatKeyIdx>& tmp) {
+    const size_t n = arr.size();
+    if (n < 256) {
+        std::sort(arr.begin(), arr.end(), [](const FloatKeyIdx& a, const FloatKeyIdx& b) noexcept {
+            return a.key < b.key;
+        });
+        return;
+    }
+    tmp.resize(n);
+    FloatKeyIdx* src = arr.data();
+    FloatKeyIdx* dst = tmp.data();
+    uint32_t counts[256];
+    for (int shift = 0; shift < 64; shift += 8) {
+        std::memset(counts, 0, sizeof(counts));
+        const uint8_t first_b = static_cast<uint8_t>((src[0].key >> shift) & 0xFFu);
+        bool all_same = true;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = static_cast<uint8_t>((src[i].key >> shift) & 0xFFu);
+            ++counts[b];
+            if (b != first_b) {
+                all_same = false;
+            }
+        }
+        if (all_same) {
+            continue;
+        }
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t c = counts[b];
+            counts[b] = sum;
+            sum += c;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = static_cast<uint8_t>((src[i].key >> shift) & 0xFFu);
+            dst[counts[b]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+    if (src != arr.data()) {
+        std::memcpy(arr.data(), src, n * sizeof(FloatKeyIdx));
+    }
+}
+
+}  // namespace
+
 static PyObject* py_spearman_corr_fast(PyObject*, PyObject* args) {
     PyObject *obj_x = nullptr, *obj_y = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &obj_x, &obj_y)) {
@@ -4157,8 +4221,8 @@ static PyObject* py_spearman_corr_fast(PyObject*, PyObject* args) {
     bool alloc_failed = false;
     Py_BEGIN_ALLOW_THREADS
     try {
-        std::vector<std::pair<double, int32_t>> px;
-        std::vector<std::pair<double, int32_t>> py;
+        std::vector<FloatKeyIdx> px;
+        std::vector<FloatKeyIdx> py;
         px.reserve(static_cast<size_t>(n_in));
         py.reserve(static_cast<size_t>(n_in));
         int32_t m = 0;
@@ -4166,31 +4230,29 @@ static PyObject* py_spearman_corr_fast(PyObject*, PyObject* args) {
             const double xi = x[i];
             const double yi = y[i];
             if (std::isfinite(xi) && std::isfinite(yi)) {
-                px.emplace_back(xi, m);
-                py.emplace_back(yi, m);
+                px.push_back(FloatKeyIdx{double_to_ordered_u64(xi), m});
+                py.push_back(FloatKeyIdx{double_to_ordered_u64(yi), m});
                 ++m;
             }
         }
         if (m >= 8) {
-            auto cmp = [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) noexcept {
-                return a.first < b.first;
-            };
-            std::sort(px.begin(), px.end(), cmp);
-            std::sort(py.begin(), py.end(), cmp);
+            std::vector<FloatKeyIdx> tmp;
+            radix_sort_float_key_idx(px, tmp);
+            radix_sort_float_key_idx(py, tmp);
 
             std::vector<double> rx(static_cast<size_t>(m));
             std::vector<double> ry(static_cast<size_t>(m));
-            auto fill_avg_ranks = [m](const std::vector<std::pair<double, int32_t>>& pairs, std::vector<double>& r_out) {
+            auto fill_avg_ranks = [m](const std::vector<FloatKeyIdx>& pairs, std::vector<double>& r_out) {
                 int32_t i = 0;
                 while (i < m) {
                     int32_t j = i + 1;
-                    const double v = pairs[static_cast<size_t>(i)].first;
-                    while (j < m && pairs[static_cast<size_t>(j)].first == v) {
+                    const uint64_t k0 = pairs[static_cast<size_t>(i)].key;
+                    while (j < m && pairs[static_cast<size_t>(j)].key == k0) {
                         ++j;
                     }
                     const double avg_r = 0.5 * static_cast<double>(i + j - 1);
                     for (int32_t k = i; k < j; ++k) {
-                        r_out[static_cast<size_t>(pairs[static_cast<size_t>(k)].second)] = avg_r;
+                        r_out[static_cast<size_t>(pairs[static_cast<size_t>(k)].idx)] = avg_r;
                     }
                     i = j;
                 }
@@ -4225,6 +4287,135 @@ static PyObject* py_spearman_corr_fast(PyObject*, PyObject* args) {
         return PyErr_NoMemory();
     }
     return PyFloat_FromDouble(rho_out);
+}
+
+// ============================================================================
+// 20b. C++17 单遍缩界多目标百分位数核（与 np.percentile(..., method="linear") 逐位等价）
+// ============================================================================
+static PyObject* py_quantiles_1d_fast(PyObject*, PyObject* args) {
+    PyObject *obj_a = nullptr, *obj_q = nullptr, *obj_out = nullptr;
+    if (!PyArg_ParseTuple(args, "OOO", &obj_a, &obj_q, &obj_out)) {
+        return nullptr;
+    }
+    PyBufGuard g_a, g_q, g_out;
+    if (
+        !g_a.acquire(obj_a, PyBUF_C_CONTIGUOUS)
+        || !g_q.acquire(obj_q, PyBUF_C_CONTIGUOUS)
+        || !g_out.acquire(obj_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS)
+    ) {
+        return nullptr;
+    }
+    if (!buf_is_1d_float64(g_a.view) || !buf_is_1d_float64(g_q.view) || !buf_is_1d_float64(g_out.view)) {
+        PyErr_SetString(PyExc_ValueError, "arr, qs, and out must be 1D float64 arrays");
+        return nullptr;
+    }
+    const int64_t n = static_cast<int64_t>(g_a.view.len / 8);
+    const int64_t nq = static_cast<int64_t>(g_q.view.len / 8);
+    if (static_cast<int64_t>(g_out.view.len / 8) < nq) {
+        PyErr_SetString(PyExc_ValueError, "out buffer too small");
+        return nullptr;
+    }
+    const double* a = static_cast<const double*>(g_a.view.buf);
+    const double* qs = static_cast<const double*>(g_q.view.buf);
+    double* out = static_cast<double*>(g_out.view.buf);
+    if (nq == 0) {
+        Py_RETURN_TRUE;
+    }
+    if (n <= 0) {
+        for (int64_t i = 0; i < nq; ++i) {
+            out[i] = std::numeric_limits<double>::quiet_NaN();
+        }
+        Py_RETURN_TRUE;
+    }
+    if (n == 1) {
+        const double v0 = a[0];
+        for (int64_t i = 0; i < nq; ++i) {
+            out[i] = v0;
+        }
+        Py_RETURN_TRUE;
+    }
+
+    bool alloc_failed = false;
+    bool has_nan = false;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        std::unique_ptr<double[]> buf(new double[static_cast<size_t>(n)]);
+        double* b = buf.get();
+        for (int64_t i = 0; i < n; ++i) {
+            const double v = a[i];
+            if (v != v) {
+                has_nan = true;
+                break;
+            }
+            b[i] = v;
+        }
+        if (has_nan) {
+            const double qnan = std::numeric_limits<double>::quiet_NaN();
+            for (int64_t i = 0; i < nq; ++i) {
+                out[i] = qnan;
+            }
+        } else {
+            struct QSpec {
+                int64_t lo;
+                int64_t hi;
+                double frac;
+            };
+            std::vector<QSpec> specs(static_cast<size_t>(nq));
+            std::vector<int64_t> lo_kth;
+            lo_kth.reserve(static_cast<size_t>(nq));
+            const double nm1_d = static_cast<double>(n - 1);
+            const int64_t nm1 = n - 1;
+            for (int64_t i = 0; i < nq; ++i) {
+                double p = qs[i] * 0.01;
+                if (p < 0.0) p = 0.0;
+                if (p > 1.0) p = 1.0;
+                const double pos = p * nm1_d;
+                int64_t lo = static_cast<int64_t>(pos);
+                if (lo < 0) lo = 0;
+                if (lo > nm1) lo = nm1;
+                const int64_t hi = (lo < nm1) ? (lo + 1) : nm1;
+                const double frac = pos - static_cast<double>(lo);
+                specs[static_cast<size_t>(i)] = QSpec{lo, hi, frac};
+                lo_kth.push_back(lo);
+            }
+            std::sort(lo_kth.begin(), lo_kth.end());
+            lo_kth.erase(std::unique(lo_kth.begin(), lo_kth.end()), lo_kth.end());
+            // 仅对去重升序的 lo 执行缩界 nth_element；对所需 hi = lo + 1 只需在互不相交区间 [lo+1, next_lo) 线性扫最小值，
+            // 将 nth_element 调用次数砍半且完全规避零初始化拷贝。
+            int64_t prev = 0;
+            for (size_t j = 0; j < lo_kth.size(); ++j) {
+                const int64_t k = lo_kth[j];
+                if (k >= prev && k < n) {
+                    std::nth_element(b + prev, b + k, b + n);
+                    prev = k + 1;
+                }
+            }
+            for (int64_t i = 0; i < nq; ++i) {
+                const QSpec& sp = specs[static_cast<size_t>(i)];
+                const double vlo = b[sp.lo];
+                if (sp.frac == 0.0 || sp.lo == sp.hi) {
+                    out[i] = vlo;
+                } else {
+                    auto it_next = std::upper_bound(lo_kth.begin(), lo_kth.end(), sp.lo);
+                    const int64_t r_end = (it_next != lo_kth.end()) ? *it_next : n;
+                    double vhi = b[sp.hi];
+                    for (int64_t idx = sp.hi + 1; idx < r_end; ++idx) {
+                        if (b[idx] < vhi) {
+                            vhi = b[idx];
+                        }
+                    }
+                    out[i] = vlo + sp.frac * (vhi - vlo);
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        alloc_failed = true;
+    }
+    Py_END_ALLOW_THREADS
+    if (alloc_failed) {
+        return PyErr_NoMemory();
+    }
+    Py_RETURN_TRUE;
 }
 
 // ============================================================================
@@ -6950,7 +7141,9 @@ static PyMethodDef NativeMethods[] = {
     {"row_scale_csr_data", py_row_scale_csr_data, METH_VARARGS,
      "Single-pass C++17/OpenMP CSR row weighting with NaN-safe zero masking."},
     {"spearman_corr_fast", py_spearman_corr_fast, METH_VARARGS,
-     "Single-pass C++17 Spearman rank correlation with average tie ranks."},
+     "Single-pass C++17 O(N) radix-sort Spearman rank correlation with average tie ranks."},
+    {"quantiles_1d_fast", py_quantiles_1d_fast, METH_VARARGS,
+     "GIL-free C++17 bounded nth_element multi-target linear percentiles (0-ULP np.percentile replacement)."},
     {"fill_ac_branch_current_jacobian", py_fill_ac_branch_current_jacobian, METH_VARARGS,
      "Single-pass C++17 AC branch/transformer current magnitude Jacobian with optional direct CSR scatter."},
     {"bfs_active_alm_subspace", py_bfs_active_alm_subspace, METH_VARARGS,

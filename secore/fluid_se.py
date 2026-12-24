@@ -1328,7 +1328,7 @@ class FluidStateEstimator:
             plan["reg_law_gain"] = np.empty(0, dtype=np.float64)
             plan["reg_law_u_scale"] = 1.0
             plan["reg_law_p_scale"] = 1.0
-            return plan
+            return self._finalize_compiled_meas_plan_flags(plan, active)
         lookup = np.full(len(net.edges), -1, dtype=np.int64)
         if net.passive_edge_pos.size:
             lookup[net.passive_edge_pos] = np.arange(net.passive_edge_pos.size, dtype=np.int64)
@@ -1395,6 +1395,49 @@ class FluidStateEstimator:
         if plan.get("fallback_items"):
             law_set = set(int(r) for r in plan["law_rows"].tolist()) | set(int(r) for r in plan["reg_law_rows"].tolist())
             plan["fallback_items"] = [(r, m) for r, m in plan["fallback_items"] if int(r) not in law_set]
+        return self._finalize_compiled_meas_plan_flags(plan, active)
+
+    def _finalize_compiled_meas_plan_flags(self, plan: dict, active) -> dict:
+        """统一挂载压力按需标志与纯常量端点计划（覆盖无 PIPE_LAW/REG_LAW 的多能耦合端点早返回路径）。"""
+        _non_p_fb_mt = (
+            "FLOW", "FLOW_FROM", "FLOW_TO",
+            "HEAT", "TEMPERATURE", "T_SUPPLY", "T_RETURN", "ENTHALPY",
+            "TS_FROM", "TS_TO", "TR_FROM", "TR_TO", "T_FROM", "T_TO", "H_FROM", "H_TO",
+        )
+        fb_cur = plan.get("fallback_items") or ()
+        fb_needs_p = False
+        for _, _fb_m in fb_cur:
+            if str(_fb_m.meas_type) not in _non_p_fb_mt:
+                fb_needs_p = True
+                break
+        plan["fallback_needs_pressure"] = fb_needs_p
+        rl_rows_cur = plan["reg_law_rows"]
+        plan["reg_law_needs_pressure"] = bool(
+            rl_rows_cur.size > 0 and not bool(np.all(plan["reg_law_is_ratio"]))
+        )
+        n_act_p = len(active)
+        c_rows_p = plan["const_rows"]
+        lin2_rows_p = plan.get("lin2_rows")
+        is_pure_const = bool(
+            n_act_p > 0
+            and int(c_rows_p.size) == n_act_p
+            and not fb_cur
+            and int(plan["p_rows"].size) == 0
+            and int(plan["edge_flow_rows"].size) == 0
+            and int(plan["lin_rows"].size) == 0
+            and (lin2_rows_p is None or int(lin2_rows_p.size) == 0)
+            and int(plan["adv_rows"].size) == 0
+            and int(plan["zi_rows"].size) == 0
+            and int(plan["law_rows"].size) == 0
+            and int(rl_rows_cur.size) == 0
+            and plan.get("tbal_plan") is None
+        )
+        plan["is_pure_const"] = is_pure_const
+        if is_pure_const:
+            c_full = np.zeros(n_act_p, dtype=np.float64)
+            c_full[c_rows_p] = plan["const_vals"]
+            plan["const_full_values"] = c_full
+            plan["const_zero_jac"] = csr_matrix((n_act_p, int(self.state_count)), dtype=np.float64)
         return plan
 
     def _ensure_regulated_edge_constraints(self) -> None:
@@ -4606,6 +4649,8 @@ class FluidStateEstimator:
             self.prepare()
         active = self.active_measurements if measurements is None else measurements
         plan = _compiled_plan if _compiled_plan is not None else self._get_compiled_meas_plan(active)
+        if plan.get("is_pure_const", False):
+            return plan["const_full_values"].copy()
         need_src_ev = bool(plan["fallback_items"]) and bool(plan["has_source_meas"])
         if (
             _phys_state is not None
@@ -4640,7 +4685,11 @@ class FluidStateEstimator:
         reg_law_rows = plan.get("reg_law_rows")
         fallback_items = plan["fallback_items"]
         pressure = None
-        if p_rows.size or (reg_law_rows is not None and reg_law_rows.size) or fallback_items:
+        if (
+            p_rows.size
+            or plan.get("reg_law_needs_pressure", bool(reg_law_rows is not None and reg_law_rows.size))
+            or plan.get("fallback_needs_pressure", bool(fallback_items))
+        ):
             pot_pos = np.maximum(potential, 1e-12)
             p_pow = self.network.potential_power
             if p_pow == 1 or p_pow == 1.0:
@@ -4680,8 +4729,11 @@ class FluidStateEstimator:
             rl_j = plan["reg_law_j"]
             # RATIO_CONTROL 在势能变量 u = P^k 上严格线性无曲率: (u_j - r^k * u_i) / pi_base = 0
             u_res = (potential[rl_j] - plan["reg_law_ratio_pow"] * potential[rl_i]) * float(plan["reg_law_u_scale"])
-            p_res = (pressure[rl_j] - pressure[rl_i] - plan["reg_law_gain"]) * float(plan["reg_law_p_scale"])
-            values[reg_law_rows] = np.where(plan["reg_law_is_ratio"], u_res, p_res)
+            if plan.get("reg_law_needs_pressure", True):
+                p_res = (pressure[rl_j] - pressure[rl_i] - plan["reg_law_gain"]) * float(plan["reg_law_p_scale"])
+                values[reg_law_rows] = np.where(plan["reg_law_is_ratio"], u_res, p_res)
+            else:
+                values[reg_law_rows] = u_res
         tbal_plan = plan.get("tbal_plan")
         if tbal_plan is not None:
             values[tbal_plan["rows"]] = self._eval_thermal_balance_plan(x, flow, tbal_plan)
@@ -5791,6 +5843,8 @@ class FluidStateEstimator:
     ) -> csr_matrix:
         active = self.active_measurements if measurements is None else measurements
         plan = _compiled_plan if _compiled_plan is not None else self._get_compiled_meas_plan(active)
+        if plan.get("is_pure_const", False):
+            return plan["const_zero_jac"]
         net = self.network
         has_fb_j = bool(plan["fallback_items"])
         need_fd_j = bool(plan["zi_rows"].size) or (has_fb_j and bool(plan["fallback_needs_flow_deriv"]))
@@ -5829,19 +5883,28 @@ class FluidStateEstimator:
         potential = phys_j["potential"]
         flow = phys_j["flow"]
         passive_deriv = phys_j["passive_deriv"]
-        pressure_derivative = np.where(
-            potential > 1e-12,
-            (1.0 / net.potential_power) * np.maximum(potential, 1e-12) ** (
-                1.0 / net.potential_power - 1.0
-            ),
-            0.0,
+        p_rows = plan["p_rows"]
+        reg_law_rows_chk = plan.get("reg_law_rows")
+        need_p_deriv = bool(
+            p_rows.size
+            or plan.get("reg_law_needs_pressure", bool(reg_law_rows_chk is not None and reg_law_rows_chk.size))
+            or plan.get("fallback_needs_pressure", has_fb_j)
         )
+        if need_p_deriv:
+            pressure_derivative = np.where(
+                potential > 1e-12,
+                (1.0 / net.potential_power) * np.maximum(potential, 1e-12) ** (
+                    1.0 / net.potential_power - 1.0
+                ),
+                0.0,
+            )
+        else:
+            pressure_derivative = None
 
         row_parts = []
         col_parts = []
         data_parts = []
 
-        p_rows = plan["p_rows"]
         if p_rows.size:
             p_nodes = plan["p_nodes"]
             row_parts.append(p_rows)
@@ -6018,8 +6081,12 @@ class FluidStateEstimator:
             is_r_rl = plan["reg_law_is_ratio"]
             u_sc = float(plan["reg_law_u_scale"])
             p_sc = float(plan["reg_law_p_scale"])
-            rl_ci = np.where(is_r_rl, -plan["reg_law_ratio_pow"] * u_sc, -pressure_derivative[rl_i] * p_sc)
-            rl_cj = np.where(is_r_rl, u_sc, pressure_derivative[rl_j] * p_sc)
+            if plan.get("reg_law_needs_pressure", True):
+                rl_ci = np.where(is_r_rl, -plan["reg_law_ratio_pow"] * u_sc, -pressure_derivative[rl_i] * p_sc)
+                rl_cj = np.where(is_r_rl, u_sc, pressure_derivative[rl_j] * p_sc)
+            else:
+                rl_ci = -plan["reg_law_ratio_pow"] * u_sc
+                rl_cj = np.full(rl_i.size, u_sc, dtype=np.float64)
             row_parts.extend((reg_law_rows, reg_law_rows))
             col_parts.extend((rl_i, rl_j))
             data_parts.extend((rl_ci, rl_cj))

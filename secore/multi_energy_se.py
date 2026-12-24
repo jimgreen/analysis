@@ -18,6 +18,10 @@ from scipy.sparse import (
     diags,
 )
 from scipy.sparse.linalg import spsolve
+try:
+    from scipy.sparse import _sparsetools as _sp_tools
+except Exception:
+    _sp_tools = None
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -345,6 +349,8 @@ class MultiEnergyEstimatorMixin:
     _me_jac_coupling_static_cache = None
     _me_local_block_csr_cache = None
     _me_last_endpoint_val_cache = None
+    _me_fluid_endpoint_plan_cache = None
+    _me_el_ep_direct_cache = None
     _multi_energy_coupling_prefilter_dropped = ()
     _multi_energy_coupling_temp_bounds = (-40.0, 280.0)
     _multi_energy_electric_endpoint_plan = None
@@ -1196,10 +1202,59 @@ class MultiEnergyEstimatorMixin:
         self._multi_energy_se_layout_ready = True
 
         initial_state = self._multi_energy_initial_state()
+        self._me_el_ep_direct_cache = None
         endpoint_values, endpoint_jacobians = self._multi_energy_endpoint_runtime(
             initial_state,
             with_jacobian=True,
         )
+        # 预编译电侧纯直接状态列端点快路径（如 ACGenerator/ACLoad/DCGenerator/DCLoad 的 P/Q 功率量测）：
+        # 当全部电侧耦合端点均为恒等状态投影 h_i(x) = x[c_i] 时，运行期 O(1) 直读并复用只读单位 CSR，0-ULP 跳过完整电侧评价与雅可比装配。
+        if el_ep_meas and "electric" in endpoint_values and "electric" in endpoint_jacobians:
+            _el_ep_j0 = endpoint_jacobians["electric"]
+            _el_ep_v0 = endpoint_values["electric"]
+            _el_x0_loc = initial_state[self.electric_state_slice]
+            _el_width = int(self.electric_state_slice.stop - self.electric_state_slice.start)
+            _el_direct_dt = ("ACGenerator", "ACLoad", "DCGenerator", "DCLoad")
+            _el_direct_mt = ("P_GEN", "Q_GEN", "P_LOAD", "Q_LOAD")
+            _el_cols: List[int] = []
+            _el_all_direct = len(el_ep_meas) > 0 and int(_el_ep_j0.shape[0]) == len(el_ep_meas)
+            if _el_all_direct:
+                _j_csr = _el_ep_j0.tocsr()
+                _j_ip = _j_csr.indptr
+                _j_idx = _j_csr.indices
+                _j_dat = _j_csr.data
+                for _ri, _em in enumerate(el_ep_meas):
+                    if str(_em.device_type) not in _el_direct_dt or str(_em.meas_type) not in _el_direct_mt:
+                        _el_all_direct = False
+                        break
+                    _s0 = int(_j_ip[_ri])
+                    _s1 = int(_j_ip[_ri + 1])
+                    if (_s1 - _s0) != 1 or float(_j_dat[_s0]) != 1.0:
+                        _el_all_direct = False
+                        break
+                    _col = int(_j_idx[_s0])
+                    if not (0 <= _col < _el_width) or float(_el_ep_v0[_ri]) != float(_el_x0_loc[_col]):
+                        _el_all_direct = False
+                        break
+                    _el_cols.append(_col)
+            if _el_all_direct:
+                _n_ep = len(_el_cols)
+                _cols_i32 = np.asarray(_el_cols, dtype=np.int32)
+                _cols_idx = np.asarray(_el_cols, dtype=np.intp)
+                _ep_jac_const = build_canonical_csr_fast(
+                    np.ones(_n_ep, dtype=np.float64),
+                    _cols_i32,
+                    np.arange(_n_ep + 1, dtype=np.int32),
+                    (_n_ep, _el_width),
+                    has_sorted_indices=True,
+                    has_canonical_format=True,
+                )
+                self._me_el_ep_direct_cache = (
+                    (id(el_ep_meas), _n_ep, _el_width),
+                    el_ep_meas,
+                    _cols_idx,
+                    _ep_jac_const,
+                )
 
         def direct_endpoint_state_col(endpoint: _MultiEnergySEEndpoint) -> int:
             """Return the existing state column for an identity endpoint row."""
@@ -2106,15 +2161,28 @@ class MultiEnergyEstimatorMixin:
                 continue
             if provider == "electric":
                 local_x = x[self.electric_state_slice]
-                el_ep_input = self._multi_energy_electric_endpoint_plan
-                if el_ep_input is None:
-                    el_ep_input = measurements
-                if reuse_vals is not None and provider in reuse_vals:
-                    values[provider] = reuse_vals[provider]
+                el_dir = self._me_el_ep_direct_cache
+                if (
+                    el_dir is not None
+                    and el_dir[1] is measurements
+                    and el_dir[0] == (id(measurements), len(measurements), int(local_x.size))
+                ):
+                    if reuse_vals is not None and provider in reuse_vals:
+                        values[provider] = reuse_vals[provider]
+                    else:
+                        values[provider] = np.asarray(local_x[el_dir[2]], dtype=np.float64).copy()
+                    if with_jacobian:
+                        jacobians[provider] = el_dir[3]
                 else:
-                    values[provider] = self.evaluate(local_x, el_ep_input)
-                if with_jacobian:
-                    jacobians[provider] = self.jacobian_sparse(local_x, el_ep_input)
+                    el_ep_input = self._multi_energy_electric_endpoint_plan
+                    if el_ep_input is None:
+                        el_ep_input = measurements
+                    if reuse_vals is not None and provider in reuse_vals:
+                        values[provider] = reuse_vals[provider]
+                    else:
+                        values[provider] = self.evaluate(local_x, el_ep_input)
+                    if with_jacobian:
+                        jacobians[provider] = self.jacobian_sparse(local_x, el_ep_input)
             else:
                 estimator = self.fluid_estimators[provider]
                 local_x = (
@@ -2124,7 +2192,7 @@ class MultiEnergyEstimatorMixin:
                 )
                 ps_in = fluid_phys_states.get(provider) if fluid_phys_states is not None else None
                 trusted_ps = bool(ps_in is not None and fluid_local_x is not None and provider in fluid_local_x)
-                ep_cache = getattr(self, "_me_fluid_endpoint_plan_cache", None)
+                ep_cache = self._me_fluid_endpoint_plan_cache
                 if ep_cache is None:
                     ep_cache = {}
                     self._me_fluid_endpoint_plan_cache = ep_cache
@@ -2265,8 +2333,8 @@ class MultiEnergyEstimatorMixin:
             values[self.fluid_measurement_slices[name]] = estimator.evaluate(lx_ev)
             if fluid_phys_ev is not None:
                 fluid_lx_ev[name] = lx_ev
-                if getattr(estimator, "_pipe_law_secant_q", None) is None:
-                    _ps_e = getattr(estimator, "_fluid_phys_eval_cache", None)
+                if estimator._pipe_law_secant_q is None:
+                    _ps_e = estimator._fluid_phys_eval_cache
                     if _ps_e is not None:
                         fluid_phys_ev[name] = _ps_e
         self._active_fluid_phys_states = fluid_phys_ev
@@ -2597,8 +2665,8 @@ class MultiEnergyEstimatorMixin:
             local_blocks.append(estimator.jacobian_sparse(lx_j))
             if fluid_phys_j is not None:
                 fluid_lx_j[name] = lx_j
-                if getattr(estimator, "_pipe_law_secant_q", None) is None:
-                    _ps_j = getattr(estimator, "_fluid_phys_eval_cache", None)
+                if estimator._pipe_law_secant_q is None:
+                    _ps_j = estimator._fluid_phys_eval_cache
                     if _ps_j is not None:
                         fluid_phys_j[name] = _ps_j
         local_jacobian = self._assemble_fast_block_diag_csr(
@@ -5079,7 +5147,7 @@ class MultiEnergyEstimatorMixin:
             me_clamp_mono_streak = 0
             tbal_high_damp_stall_streak = 0
 
-            def _try_block_decoupled_reanchor():
+            def _try_block_decoupled_reanchor(max_obj_ratio: Optional[float] = None):
                 """分域解耦热重锚（Block-Decoupled Domain Warm Re-Anchor）：分别独立求解电域与未删测流体域
                 投影至各自物理吸引域，再执行 1 次全耦合联合精算并严格按收敛与目标门槛单调验收。"""
                 try:
@@ -5210,11 +5278,14 @@ class MultiEnergyEstimatorMixin:
                                 observability=observability,
                             )
                             # 当前主求解未收敛而解耦逃逸已严格收敛时，允许其目标处于同量级可行邻域内 (<= 1.50 * obj + 10.0)
-                            # 即予以采纳，防止未收敛半成品否决严格收敛的物理可行解（同时拒绝劣化局部极小值）
-                            _esc_obj_cap = max(
-                                objective + max(1.0e-8, 1.0e-6 * (abs(objective) + 1.0)),
-                                1.50 * float(objective) + 10.0,
-                            )
+                            # 即予以采纳；若为迭代中途高阻尼死锁提前试探，则按严苛比例门槛 max_obj_ratio（如 0.5）验收。
+                            if max_obj_ratio is not None:
+                                _esc_obj_cap = float(max_obj_ratio) * float(objective)
+                            else:
+                                _esc_obj_cap = max(
+                                    objective + max(1.0e-8, 1.0e-6 * (abs(objective) + 1.0)),
+                                    1.50 * float(objective) + 10.0,
+                                )
                             if (
                                 esc_me is not None
                                 and esc_me.converged
@@ -5263,6 +5334,8 @@ class MultiEnergyEstimatorMixin:
                     warn_suppressed_exception("MultiEnergyStateEstimator.decoupled_escape", exc)
                 return None
             max_damp_dead_streak = 0
+            me_heavy_damp_reanchor_streak = 0
+            me_early_decoupled_tried = False
             used_me_frozen_step = False
             x_iter_start = x
             me_bdr_inexact_streak = 0
@@ -5349,21 +5422,51 @@ class MultiEnergyEstimatorMixin:
                             has_sorted_indices=bool(getattr(H_full_mat, "has_sorted_indices", False)),
                             has_canonical_format=bool(getattr(H_full_mat, "has_canonical_format", False)),
                         )
-                        H_th_csc = H_th_csr.tocsc()
+                        if _sp_tools is not None:
+                            _nnz_th = int(sub_ip[-1])
+                            _csc_ip = np.empty(n_th_sub + 1, dtype=np.int32)
+                            _csc_idx = np.empty(_nnz_th, dtype=np.int32)
+                            _csc_dat = np.empty(_nnz_th, dtype=np.float64)
+                            _sp_tools.csr_tocsc(
+                                n_rows_h,
+                                n_th_sub,
+                                sub_ip,
+                                sub_cols,
+                                sub_data,
+                                _csc_ip,
+                                _csc_idx,
+                                _csc_dat,
+                            )
+                            H_th_csc = build_canonical_csc_fast(
+                                _csc_dat,
+                                _csc_idx,
+                                _csc_ip,
+                                (n_rows_h, n_th_sub),
+                                has_sorted_indices=True,
+                                has_canonical_format=bool(getattr(H_full_mat, "has_canonical_format", False)),
+                            )
+                        else:
+                            H_th_csc = H_th_csr.tocsc()
                 if H_th_csc is None:
                     H_th_csc = H_full_mat[:, th_cols_idx].tocsc()
+                    H_th_csr = None
                 if not getattr(H_th_csc, "has_canonical_format", True):
                     H_th_csc = H_th_csc.copy()
                     H_th_csc.sum_duplicates()
-                rhs_sub = np.asarray(H_th_csc.T @ (weight * res_vec_in), dtype=np.float64).ravel()
-                if rhs_sub.size != n_th_sub or not np.isfinite(rhs_sub).all():
-                    return None
-                # 严格保持左乘权重顺序 (H_th^T W) H_th，杜绝 1e15 病态蒸汽子块因乘法结合律 1 ULP 差异引发 BDR 漂移；
-                # 通过零拷贝转置视图直接构造加权 CSR，跳过 SciPy .multiply(weight) 的广播构造与 get_index_dtype 扫描
+                    H_th_csr = None
                 ht_ip = H_th_csc.indptr
                 ht_nnz = int(ht_ip[-1]) if ht_ip.size else 0
                 ht_idx = H_th_csc.indices[:ht_nnz]
                 ht_dat = np.asarray(H_th_csc.data[:ht_nnz], dtype=np.float64)
+                if _sp_tools is not None and ht_ip.dtype == np.int32 and ht_idx.dtype == np.int32:
+                    rhs_sub = np.zeros(n_th_sub, dtype=np.float64)
+                    _sp_tools.csr_matvec(n_th_sub, n_rows_h, ht_ip, ht_idx, ht_dat, weight * res_vec_in, rhs_sub)
+                else:
+                    rhs_sub = np.asarray(H_th_csc.T @ (weight * res_vec_in), dtype=np.float64).ravel()
+                if rhs_sub.size != n_th_sub or not np.isfinite(rhs_sub).all():
+                    return None
+                # 严格保持左乘权重顺序 (H_th^T W) H_th，杜绝 1e15 病态蒸汽子块因乘法结合律 1 ULP 差异引发 BDR 漂移；
+                # 通过零拷贝转置视图直接构造加权 CSR，跳过 SciPy .multiply(weight) 的广播构造与 get_index_dtype 扫描
                 H_th_w_csr = build_canonical_csr_fast(
                     ht_dat * weight[ht_idx],
                     ht_idx,
@@ -5372,7 +5475,32 @@ class MultiEnergyEstimatorMixin:
                     has_sorted_indices=bool(getattr(H_th_csc, "has_sorted_indices", False)),
                     has_canonical_format=True,
                 )
-                G_sub = (H_th_w_csr @ H_th_csc).tocsc()
+                G_sub_raw = (H_th_w_csr @ H_th_csr) if (H_th_csr is not None) else (H_th_w_csr @ H_th_csc)
+                if _sp_tools is not None and G_sub_raw.format == "csr" and G_sub_raw.indptr.dtype == np.int32:
+                    _g_nnz_r = int(G_sub_raw.indptr[-1])
+                    _gc_ip = np.empty(n_th_sub + 1, dtype=np.int32)
+                    _gc_idx = np.empty(_g_nnz_r, dtype=np.int32)
+                    _gc_dat = np.empty(_g_nnz_r, dtype=np.float64)
+                    _sp_tools.csr_tocsc(
+                        n_th_sub,
+                        n_th_sub,
+                        G_sub_raw.indptr,
+                        G_sub_raw.indices,
+                        G_sub_raw.data,
+                        _gc_ip,
+                        _gc_idx,
+                        _gc_dat,
+                    )
+                    G_sub = build_canonical_csc_fast(
+                        _gc_dat,
+                        _gc_idx,
+                        _gc_ip,
+                        (n_th_sub, n_th_sub),
+                        has_sorted_indices=True,
+                        has_canonical_format=bool(getattr(G_sub_raw, "has_canonical_format", True)),
+                    )
+                else:
+                    G_sub = G_sub_raw.tocsc()
                 g_ip = G_sub.indptr
                 g_nnz = int(g_ip[-1]) if g_ip.size else 0
                 g_idx = G_sub.indices[:g_nnz]
@@ -7663,6 +7791,41 @@ class MultiEnergyEstimatorMixin:
 
                 if np.isfinite(objective):
                     me_obj_window.append(float(objective))
+
+                # 完整无截断精算下的高阻尼真死锁提前脱困：当电-流耦合主循环连续 >= 25 步困在重阻尼 (step_damping >= 50.0)
+                # 且近 25 步目标总降幅 < 15%、目标仍高 (>100.0) 时，提前试探 1 次分域解耦热重锚；
+                # 严格要求返回收敛且目标腰斩 (<0.5x) 才采纳，否则原子回滚继续原迭代（正常低阻尼算例零触发）。
+                if step_damping >= 50.0:
+                    me_heavy_damp_reanchor_streak += 1
+                else:
+                    me_heavy_damp_reanchor_streak = 0
+                if (
+                    (not me_early_decoupled_tried)
+                    and me_heavy_damp_reanchor_streak >= 25
+                    and iteration >= 65
+                    and (not self._in_me_decoupled_escape)
+                    and (not self._fluid_only)
+                    and bool(self.fluid_estimators)
+                    and (_max_iter_cap is None)
+                    and (_huber_irls_k is None)
+                    and (not _allow_bdr_inexact_stop)
+                    and (not _allow_curvature_stall_handoff)
+                    and (not _skip_terminal_alm)
+                    and (not me_zi_softened)
+                    and np.isfinite(objective)
+                    and float(objective) > 100.0
+                    and len(me_obj_window) >= 26
+                ):
+                    _ref_hd25 = float(me_obj_window[-26])
+                    if np.isfinite(_ref_hd25) and (_ref_hd25 - float(objective)) < 0.15 * max(abs(_ref_hd25), 1.0):
+                        me_early_decoupled_tried = True
+                        _esc_early_me = _try_block_decoupled_reanchor(max_obj_ratio=0.5)
+                        if _esc_early_me is not None:
+                            return _esc_early_me
+                        me_prev_factor_clean_unscaled = False
+                        me_last_H_frozen = None
+                        me_last_H_eff_frozen = None
+                        me_frozen_steps = 0
 
                 # GNC 试删目标停滞早停：仅在显式提供基准参考目标 _trial_target_obj (= _ref_obj_gm) 时启用。
                 # 严格物理死卡判据：仅当基准本身已处高粗差场 (>1000)、运行 >= 16 步、近 8 步目标几乎纹丝不动 (降幅 <= 0.1%)、

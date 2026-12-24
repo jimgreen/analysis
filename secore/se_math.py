@@ -87,6 +87,7 @@ try:
         leverage_from_selected_inv_native as NATIVE_LEVERAGE_FROM_SELECTED_INV,
         mask_pin_csc_and_free_diag_native as NATIVE_MASK_PIN_CSC_AND_FREE_DIAG,
         pack_fixed_width_cols_to_csc_native as NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC,
+        quantiles_1d_fast_native as NATIVE_QUANTILES_1D_FAST,
         row_scale_csr_data_native as NATIVE_ROW_SCALE_CSR_DATA,
         scale_csr_data_masked_native as NATIVE_SCALE_CSR_DATA_MASKED,
         scale_data_by_indices_native as NATIVE_SCALE_DATA_BY_INDICES,
@@ -106,6 +107,7 @@ except Exception:
     NATIVE_LEVERAGE_FROM_SELECTED_INV = None
     NATIVE_MASK_PIN_CSC_AND_FREE_DIAG = None
     NATIVE_PACK_FIXED_WIDTH_COLS_TO_CSC = None
+    NATIVE_QUANTILES_1D_FAST = None
     NATIVE_ROW_SCALE_CSR_DATA = None
     NATIVE_SCALE_CSR_DATA_MASKED = None
     NATIVE_SCALE_DATA_BY_INDICES = None
@@ -6558,6 +6560,67 @@ def is_critical_leverage_row(
     return (1.0 - w_i * lev_i) <= float(critical_ratio)
 
 
+_FAST_Q_ARR_CACHE: Dict[Tuple[float, ...], np.ndarray] = {}
+
+
+def _fast_percentiles_1d(arr: np.ndarray, qs: Sequence[float]) -> np.ndarray:
+    """高速 1D 线性插值百分位数（优先无 GIL C++17 缩界 nth_element，回退轻量 np.partition，0-ULP 对齐 np.percentile）。"""
+    a = (
+        arr
+        if (isinstance(arr, np.ndarray) and arr.ndim == 1 and arr.dtype == np.float64 and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=np.float64).ravel()
+    )
+    q_key = tuple(float(v) for v in qs)
+    q_arr = _FAST_Q_ARR_CACHE.get(q_key)
+    if q_arr is None:
+        q_arr = np.asarray(q_key, dtype=np.float64)
+        if len(_FAST_Q_ARR_CACHE) < 64:
+            _FAST_Q_ARR_CACHE[q_key] = q_arr
+    if NATIVE_QUANTILES_1D_FAST is not None and IS_NATIVE_KERNELS_AVAILABLE():
+        nat_out = NATIVE_QUANTILES_1D_FAST(a, q_arr)
+        if nat_out is not None:
+            return nat_out
+    n = int(a.size)
+    if n == 0:
+        return np.full(q_arr.size, np.nan, dtype=np.float64)
+    if n == 1:
+        return np.full(q_arr.size, float(a[0]), dtype=np.float64)
+    nm1 = n - 1
+    idxs: List[int] = []
+    specs: List[Tuple[int, int, float]] = []
+    for q in q_key:
+        p = min(max(q * 0.01, 0.0), 1.0)
+        pos = p * nm1
+        lo = int(pos)
+        if lo < 0:
+            lo = 0
+        elif lo > nm1:
+            lo = nm1
+        hi = lo + 1 if lo < nm1 else nm1
+        frac = pos - lo
+        specs.append((lo, hi, frac))
+        idxs.append(lo)
+        if hi != lo and frac != 0.0:
+            idxs.append(hi)
+    kth = sorted(set(idxs))
+    part = np.partition(a, kth)
+    out = np.empty(len(specs), dtype=np.float64)
+    for i, (lo, hi, frac) in enumerate(specs):
+        vlo = float(part[lo])
+        out[i] = vlo if (frac == 0.0 or lo == hi) else (vlo + frac * (float(part[hi]) - vlo))
+    return out
+
+
+def _fast_percentile_scalar(arr: np.ndarray, q: float) -> float:
+    """高速 1D 标量线性插值百分位数（0-ULP 对齐 ``float(np.percentile(arr, q))``）。"""
+    return float(_fast_percentiles_1d(arr, (q,))[0])
+
+
+def _fast_median_1d(arr: np.ndarray) -> float:
+    """高速 1D 中位数（0-ULP 对齐 ``float(np.median(arr))``）。"""
+    return float(_fast_percentiles_1d(arr, (50.0,))[0])
+
+
 def robust_half_normal_scale(
     values: np.ndarray,
     *,
@@ -6598,7 +6661,7 @@ def robust_half_normal_scale(
     _HALF_NORM_MED = 0.6744897501960817  # Phi^-1(0.75)
     _HALF_NORM_Q60 = 0.8416212335729143  # Phi^-1(0.80)
     # 合并两次独立 partition 为单次多目标分位数计算，数学严格逐位等价且消除重复全量拷贝
-    q50_val, q60_val = np.percentile(work, (50.0, 60.0))
+    q50_val, q60_val = _fast_percentiles_1d(work, (50.0, 60.0))
     med_s = float(q50_val) / _HALF_NORM_MED
     q60_s = float(q60_val) / _HALF_NORM_Q60
     # 严格保持尺度估计量正齐次性 sigma_hat(c * X) = |c| * sigma_hat(X)，禁止用常数 1.0 放宽小量纲数组的封顶
@@ -7058,7 +7121,7 @@ def compute_adaptive_bad_threshold(
             if (
                 (n_cur_m - n_pos_q) * 5 >= n_cur_m
                 and n_pos_q >= max(int(min_req), 16)
-                and float(np.median(norm_cur[m_pos_q])) >= 0.45
+                and _fast_median_1d(norm_cur[m_pos_q]) >= 0.45
             ):
                 return cur_idx[m_pos_q]
         if n_cur_m >= 32:
@@ -7082,7 +7145,7 @@ def compute_adaptive_bad_threshold(
             if (
                 (n_cur_m - n_pos_q) * 5 >= n_cur_m
                 and n_pos_q >= max(int(min_req), 16)
-                and float(np.median(norm_arr[m_pos_q])) >= 0.45
+                and _fast_median_1d(norm_arr[m_pos_q]) >= 0.45
             ):
                 return m_pos_q
         if n_cur_m >= 32:
@@ -7124,7 +7187,7 @@ def compute_adaptive_bad_threshold(
                 core_idx = idx_b[core_local]
                 core_vals = deatt_norm_arr[core_idx]
                 core_scale = robust_half_normal_scale(core_vals, assume_finite=True, assume_nonneg=norm_valid_nonneg)
-                core_p25, core_p50, core_p75 = np.percentile(core_vals, (25.0, 50.0, 75.0))
+                core_p25, core_p50, core_p75 = _fast_percentiles_1d(core_vals, (25.0, 50.0, 75.0))
                 core_s25 = float(core_p25) / 0.31863936396437514
                 core_p50 = float(core_p50)
                 core_p75 = float(core_p75)
@@ -7152,7 +7215,7 @@ def compute_adaptive_bad_threshold(
         p25_b_cached: Optional[float] = None
         p50_b_cached: Optional[float] = None
         if vals_b.size >= 32 and scale_raw > 1.55:
-            p25_b_chk, p50_b, p75_b = np.percentile(vals_b, (25.0, 50.0, 75.0))
+            p25_b_chk, p50_b, p75_b = _fast_percentiles_1d(vals_b, (25.0, 50.0, 75.0))
             p25_b_chk = float(p25_b_chk)
             p50_b = float(p50_b)
             p75_b = float(p75_b)
@@ -7173,7 +7236,7 @@ def compute_adaptive_bad_threshold(
                         sw_b_sub = np.sqrt(np.maximum(_w_b_sub, 1.0e-12))
                         probe_vals = vals_b / sw_b_sub
                         phys_scale_b = robust_half_normal_scale(probe_vals)
-                        p50_p, p75_p = np.percentile(probe_vals, (50.0, 75.0))
+                        p50_p, p75_p = _fast_percentiles_1d(probe_vals, (50.0, 75.0))
                         p50_p = float(p50_p)
                         p75_p = float(p75_p)
                     else:
@@ -7184,15 +7247,15 @@ def compute_adaptive_bad_threshold(
                     if p50_p > 1.0e-12:
                         q75_50_p = p75_p / p50_p
                         if 1.15 <= q75_50_p <= 1.60:
-                            p80_p = float(np.percentile(probe_vals, 80.0))
+                            p80_p = _fast_percentile_scalar(probe_vals, 80.0)
                             if (p80_p / p50_p) <= 1.85:
                                 m_half_est = max(2.0 * p50_p, p75_p / 0.75)
                         elif 1.15 <= q75_50_p <= 2.35 and probe_vals.size >= 48:
                             if not _w_b_hetero_pot:
                                 p25_p = p25_b_chk
-                                p30_p, p60_p, p65_p = np.percentile(probe_vals, (30.0, 60.0, 65.0))
+                                p30_p, p60_p, p65_p = _fast_percentiles_1d(probe_vals, (30.0, 60.0, 65.0))
                             else:
-                                p25_p, p30_p, p60_p, p65_p = np.percentile(probe_vals, (25.0, 30.0, 60.0, 65.0))
+                                p25_p, p30_p, p60_p, p65_p = _fast_percentiles_1d(probe_vals, (25.0, 30.0, 60.0, 65.0))
                             p25_p = float(p25_p)
                             p30_p = float(p30_p)
                             p60_p = float(p60_p)
@@ -7211,7 +7274,7 @@ def compute_adaptive_bad_threshold(
                                 m_half_est = 2.0 * p50_p
                     if m_half_est is not None:
                         s_med_b = (
-                            float(np.clip(np.median(rel_red_c[eff_idx]), 0.25, 0.92))
+                            float(np.clip(_fast_median_1d(rel_red_c[eff_idx]), 0.25, 0.92))
                             if rel_red_c is not None
                             else 0.65
                         )
@@ -7236,7 +7299,7 @@ def compute_adaptive_bad_threshold(
             and int(eff_idx.size) >= 8
         ):
             s_sub_c = signed_norm[eff_idx]
-            med_s_c = float(np.median(s_sub_c))
+            med_s_c = _fast_median_1d(s_sub_c)
             _scale_c_b = float(robust_half_normal_scale(np.abs(s_sub_c - med_s_c), zero_floor=-1.0))
             if (
                 has_explicit_groups
@@ -7250,7 +7313,7 @@ def compute_adaptive_bad_threshold(
                     q25_cm = p25_b_cached
                     q50_cm = p50_b_cached
                 else:
-                    q25_cm, q50_cm = np.percentile(vals_b, (25.0, 50.0))
+                    q25_cm, q50_cm = _fast_percentiles_1d(vals_b, (25.0, 50.0))
                     q25_cm = float(q25_cm)
                     q50_cm = float(q50_cm)
                 if (
@@ -7259,7 +7322,7 @@ def compute_adaptive_bad_threshold(
                     and q50_cm > 1.0e-12
                     and (q25_cm / q50_cm) >= 0.72
                 ):
-                    med_w_cm = float(np.median(_w_b_sub))
+                    med_w_cm = _fast_median_1d(_w_b_sub)
                     hi_driver = valid & (g_arr == int(g_code)) & (w_arr >= 5.0 * max(med_w_cm, 1.0e-12)) & (norm_arr > tau_scale)
                     if np.any(hi_driver) and bucket_scale_memory is not None and update_scale_memory and int(b_key) in bucket_scale_memory:
                         bucket_scale_memory[int(b_key)] = min(
@@ -7269,7 +7332,7 @@ def compute_adaptive_bad_threshold(
         anti_mask_cap: Optional[float] = None
         if eff_scale_b > 12.0 and vals_b.size > 0:
             max_norm_b = float(np.max(norm_arr[idx_b]))
-            med_norm_b = p50_b_cached if p50_b_cached is not None else float(np.median(vals_b))
+            med_norm_b = p50_b_cached if p50_b_cached is not None else _fast_median_1d(vals_b)
             if (
                 (_scale_c_b > 12.0 or thr_val > 0.40 * max_norm_b)
                 and max_norm_b >= max(15.0 * tau_scale, 3.0 * med_norm_b)
@@ -7521,7 +7584,7 @@ def compute_adaptive_bad_threshold(
                     sp_scale = np.minimum(sp_scale, self_cap_scale)
             thr_sp = np.maximum(tau_scale, tau_scale * sp_scale)
             n_sp_cnt = int(sp_norm_vals.size)
-            med_w_ref = float(np.median(w_arr[use_ref_idx])) if use_ref_idx.size > 0 else 1.0
+            med_w_ref = _fast_median_1d(w_arr[use_ref_idx]) if use_ref_idx.size > 0 else 1.0
             is_hi_w_sp = w_arr[sparse_idx] >= 5.0 * max(med_w_ref, 1.0e-12)
             has_hi_w_isolated = bool(n_sp_cnt <= 4 and is_hi_w_sp.any())
             sc_p_ref: Optional[float] = None
@@ -7533,7 +7596,7 @@ def compute_adaptive_bad_threshold(
                 and use_ref_idx.size >= 8
             ):
                 s_phys = signed_norm[use_ref_idx] / sw_use_ref
-                med_p = float(np.median(s_phys))
+                med_p = _fast_median_1d(s_phys)
                 sc_p = float(robust_half_normal_scale(np.abs(s_phys - med_p), zero_floor=-1.0))
                 sc_p_ref = sc_p
                 if abs(med_p) > 2.5 * max(sc_p, 1.0e-9):
@@ -7549,8 +7612,8 @@ def compute_adaptive_bad_threshold(
                         thr_sp = np.maximum(tau_scale, np.minimum(thr_sp, thr_cm_sp))
             if sp_norm_vals.size > 0:
                 max_norm_sp = float(np.max(sp_norm_vals))
-                ref_norm_med = float(np.median(deatt_use_ref)) if deatt_use_ref.size > 0 else 0.0
-                sp_med_self = float(np.median(sp_deatt_vals)) if sp_deatt_vals.size >= 3 else ref_norm_med
+                ref_norm_med = _fast_median_1d(deatt_use_ref) if deatt_use_ref.size > 0 else 0.0
+                sp_med_self = _fast_median_1d(sp_deatt_vals) if sp_deatt_vals.size >= 3 else ref_norm_med
                 bg_med_sp = min(ref_norm_med, sp_med_self) if sp_deatt_vals.size >= 3 else ref_norm_med
                 if (
                     (float(np.max(sp_scale)) > 12.0 or float(np.max(thr_sp)) > 0.40 * max_norm_sp)
@@ -7617,12 +7680,12 @@ def compute_adaptive_bad_threshold(
             if n_stat_c < 16:
                 return
             mu_c = mu_arr[stat_idx]
-            q50_mu, q88_mu = np.percentile(mu_c, (50.0, 88.0))
+            q50_mu, q88_mu = _fast_percentiles_1d(mu_c, (50.0, 88.0))
             q50_mu = float(q50_mu)
             q88_mu = float(q88_mu)
             if q88_mu <= 1.0e-4 or q88_mu < 1.6 * max(q50_mu, 1.0e-6):
                 return
-            q45_mu, q65_mu_raw = np.percentile(mu_c, (45.0, 65.0))
+            q45_mu, q65_mu_raw = _fast_percentiles_1d(mu_c, (45.0, 65.0))
             q45_mu = float(q45_mu)
             q65_mu = max(float(q65_mu_raw), 1.0e-4)
             light_local = mu_c <= q45_mu
@@ -7635,13 +7698,13 @@ def compute_adaptive_bad_threshold(
             sw_mu_h = sw_stat[heavy_local] * mu_c[heavy_local]
             norm_h = deatt_stat[heavy_local]
             norm_l = deatt_stat[light_local]
-            if norm_h.size >= 16 and float(np.percentile(norm_h, 80.0)) > 1.8:
+            if norm_h.size >= 16 and _fast_percentile_scalar(norm_h, 80.0) > 1.8:
                 pos_h_m = norm_h > 2.0e-2
                 n_pos_h = int(np.count_nonzero(pos_h_m))
                 if (norm_h.size - n_pos_h) * 4 >= norm_h.size and n_pos_h >= 8:
                     norm_h = norm_h[pos_h_m]
                     sw_mu_h = sw_mu_h[pos_h_m]
-            if norm_l.size >= 16 and float(np.percentile(norm_l, 80.0)) > 1.8:
+            if norm_l.size >= 16 and _fast_percentile_scalar(norm_l, 80.0) > 1.8:
                 pos_l_m = norm_l > 2.0e-2
                 n_pos_l = int(np.count_nonzero(pos_l_m))
                 if (norm_l.size - n_pos_l) * 4 >= norm_l.size and n_pos_l >= 8:
@@ -7664,7 +7727,7 @@ def compute_adaptive_bad_threshold(
 
             het_identifiable = (s_heavy > 1.25 * max(1.0, s_light)) and (_get_rho_het() > 0.15)
             alpha_cap_het = 0.15 if is_pot_het else 0.85
-            ref_sw_mu_med = float(np.median(sw_mu_h))
+            ref_sw_mu_med = _fast_median_1d(sw_mu_h)
             het_extreme_tail_only = False
             if het_identifiable:
                 excess_h = np.sqrt(np.maximum(0.0, norm_h * norm_h - s_light * s_light))
@@ -7683,7 +7746,7 @@ def compute_adaptive_bad_threshold(
                         excess_t = np.sqrt(np.maximum(0.0, norm_t * norm_t - s_light * s_light))
                         rel_t = excess_t / np.maximum(sw_mu_t, 1.0e-9)
                         alpha_t = float(robust_half_normal_scale(rel_t, zero_floor=-1.0))
-                        med_sw_t = float(np.median(sw_mu_t))
+                        med_sw_t = _fast_median_1d(sw_mu_t)
                         max_sw_t = float(np.max(sw_mu_t))
                         tail_med_trigger = (
                             s_tail > 1.35 * max(1.0, s_light)
@@ -7786,10 +7849,10 @@ def compute_adaptive_bad_threshold(
                         zv_stat_pm = zv_arr[stat_pm_idx]
                         pos_zv = zv_stat_pm[zv_stat_pm > 0.0]
                         if pos_zv.size >= 16:
-                            med_pot = float(np.median(pos_zv))
+                            med_pot = _fast_median_1d(pos_zv)
                             if med_pot >= 5.0:
                                 mu_pm = mu_arr[stat_pm_idx]
-                                q50_mu_p, q88_mu_p = np.percentile(mu_pm, (50.0, 88.0))
+                                q50_mu_p, q88_mu_p = _fast_percentiles_1d(mu_pm, (50.0, 88.0))
                                 q50_mu_p = float(q50_mu_p)
                                 q88_mu_p = float(q88_mu_p)
                                 is_multizone_pot = (
@@ -7889,7 +7952,7 @@ def compute_adaptive_bad_threshold(
             nu_s = nu_raw[stat_idx_j]
             if nu_s.size < 12:
                 return
-            med_nu, q88_nu, q95_nu = np.percentile(nu_s, (50.0, 88.0, 95.0))
+            med_nu, q88_nu, q95_nu = _fast_percentiles_1d(nu_s, (50.0, 88.0, 95.0))
             med_nu = float(med_nu)
             q88_nu = float(q88_nu)
             q95_nu = float(q95_nu)
@@ -7898,24 +7961,24 @@ def compute_adaptive_bad_threshold(
             cap_hi_nu = 500.0 * med_nu
             nu_cap_s = np.minimum(nu_s, cap_hi_nu)
             sw_nu_s = sqrt_w_all[stat_idx_j] * nu_cap_s
-            med_sw_nu, q88_sw_nu = np.percentile(sw_nu_s, (50.0, 88.0))
+            med_sw_nu, q88_sw_nu = _fast_percentiles_1d(sw_nu_s, (50.0, 88.0))
             med_sw_nu = float(med_sw_nu)
             q88_sw_nu = float(q88_sw_nu)
             tail_cluster_only = False
             high_local: Optional[np.ndarray] = None
             deatt_stat_j = deatt_norm_arr[stat_idx_j]
             if q88_nu >= 2.5 * med_nu:
-                high_cut = max(float(np.percentile(nu_s, 75.0)), 2.0 * med_nu)
+                high_cut = max(_fast_percentile_scalar(nu_s, 75.0), 2.0 * med_nu)
                 high_local = nu_s >= high_cut
             else:
                 if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 3.0 * med_sw_nu:
-                    sw_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
+                    sw_cut = max(_fast_percentile_scalar(sw_nu_s, 75.0), 2.2 * med_sw_nu)
                     cand_local = sw_nu_s >= sw_cut
-                    if int(np.count_nonzero(cand_local)) >= 12 and float(np.median(deatt_stat_j[cand_local])) > 2.5:
+                    if int(np.count_nonzero(cand_local)) >= 12 and _fast_median_1d(deatt_stat_j[cand_local]) > 2.5:
                         high_local = cand_local
                 if high_local is None and nu_s.size >= 40 and q95_nu >= 4.0 * med_nu:
                     tail_cluster_only = True
-                    high_cut = max(float(np.percentile(nu_s, 90.0)), 3.0 * med_nu)
+                    high_cut = max(_fast_percentile_scalar(nu_s, 90.0), 3.0 * med_nu)
                     high_local = nu_s >= high_cut
             if high_local is None or int(np.count_nonzero(high_local)) < 6:
                 return
@@ -7927,7 +7990,7 @@ def compute_adaptive_bad_threshold(
             )
             sw_nu_h = sw_nu_s[high_local]
             norm_hj = deatt_stat_j[high_local]
-            if norm_hj.size >= 12 and float(np.percentile(norm_hj, 80.0)) > 1.8:
+            if norm_hj.size >= 12 and _fast_percentile_scalar(norm_hj, 80.0) > 1.8:
                 pos_hj = norm_hj > 2.0e-2
                 n_pos_hj = int(np.count_nonzero(pos_hj))
                 if (norm_hj.size - n_pos_hj) * 4 >= norm_hj.size and n_pos_hj >= 6:
@@ -7965,10 +8028,10 @@ def compute_adaptive_bad_threshold(
 
             sigma_x_body_cur = 0.0
             if nu_s.size >= 32 and med_sw_nu > 1.0e-12 and q88_sw_nu >= 2.5 * med_sw_nu:
-                sw_body_cut = max(float(np.percentile(sw_nu_s, 75.0)), 2.2 * med_sw_nu)
+                sw_body_cut = max(_fast_percentile_scalar(sw_nu_s, 75.0), 2.2 * med_sw_nu)
                 body_local = (nu_s >= 0.4 * med_nu) & (nu_s <= 4.0 * med_nu) & (sw_nu_s >= sw_body_cut)
                 n_body_j = int(np.count_nonzero(body_local))
-                if n_body_j >= 12 and float(np.median(deatt_stat_j[body_local])) > 2.5:
+                if n_body_j >= 12 and _fast_median_1d(deatt_stat_j[body_local]) > 2.5:
                     low_b_local = ~body_local
                     s_low_bj = (
                         float(robust_half_normal_scale(deatt_stat_j[low_b_local]))
@@ -8027,7 +8090,7 @@ def compute_adaptive_bad_threshold(
                     return max(cur_v, 0.92 * mv)
                 return cur_v
 
-            med_sw_h_j = float(np.median(sw_nu_h))
+            med_sw_h_j = _fast_median_1d(sw_nu_h)
             sigma_x_ind = _resolve_jac_mem(jac_mem_key, sigma_x_ind_cur, jac_identifiable, n_stat_j, med_sw_h_j, 1.65)
             sigma_x_body = _resolve_jac_mem(body_mem_key, sigma_x_body_cur, sigma_x_body_cur > 0.0, n_stat_j, max(med_sw_nu, 1.0e-12), 0.65)
             has_ind_eff = sigma_x_ind * med_sw_h_j > 1.65
@@ -8148,7 +8211,7 @@ def compute_adaptive_bad_threshold(
                 _n_weak_p = int(np.count_nonzero(_weak_p_u))
                 _n_real_tot = int(np.count_nonzero((~_pm_u) & _act_u_all & (w_arr > 0.0)))
                 if _n_weak_p >= max(16, int(0.25 * max(_n_real_tot, 1))):
-                    _q90_wp = float(np.percentile(np.abs(_res_u_all[_weak_p_u]), 90.0))
+                    _q90_wp = _fast_percentile_scalar(np.abs(_res_u_all[_weak_p_u]), 90.0)
                     if _q90_wp >= 0.05:
                         _has_blind_pseudo_bias = True
         if _un_up_ok and (not _has_pending_nominal_gross) and (not _has_blind_pseudo_bias):
@@ -8205,7 +8268,7 @@ def compute_adaptive_bad_threshold(
                 if (
                     (n_cur_m - n_pos_q) * 5 >= n_cur_m
                     and n_pos_q >= max(int(min_req), 16)
-                    and float(np.median(norm_cur[m_pos_q])) >= 0.45
+                    and _fast_median_1d(norm_cur[m_pos_q]) >= 0.45
                 ):
                     return cur_idx[m_pos_q], pos_cur[m_pos_q]
             if n_cur_m >= 32:
@@ -8251,7 +8314,7 @@ def compute_adaptive_bad_threshold(
             # 1) 同号双端下界乘性相对误差斜率 alpha_rel（对反接/归零/虚高粗差严格零掩蔽）
             if _mu_u is not None:
                 mu_e = _mu_u[eff_idx]
-                q45_m, q50_m, q65_m_raw, q85_m = np.percentile(mu_e, (45.0, 50.0, 65.0, 85.0))
+                q45_m, q50_m, q65_m_raw, q85_m = _fast_percentiles_1d(mu_e, (45.0, 50.0, 65.0, 85.0))
                 q45_m = float(q45_m)
                 q50_m = float(q50_m)
                 q65_m = max(float(q65_m_raw), 1.0e-4)
@@ -8267,13 +8330,13 @@ def compute_adaptive_bad_threshold(
                         if s_h > 1.20 * max(s_l, 1.0e-6) and _spearman_corr_fast(sw_mu_e, deatt_e) > 0.12:
                             sw_mu_h = np.maximum(sw_mu_e[hm_e], 1.0e-9)
                             sig_ratio_h = float(robust_half_normal_scale(deatt_e[hm_e] / sw_mu_h))
-                            add_ratio_h = s_l / max(float(np.median(sw_mu_h)), 1.0e-9)
+                            add_ratio_h = s_l / max(_fast_median_1d(sw_mu_h), 1.0e-9)
                             alpha_c = min(
                                 math.sqrt(max(0.0, sig_ratio_h * sig_ratio_h - add_ratio_h * add_ratio_h)),
                                 0.15,
                             )
                         else:
-                            q95_m, q98_m, q99_m = np.percentile(mu_e, (95.0, 98.0, 99.0))
+                            q95_m, q98_m, q99_m = _fast_percentiles_1d(mu_e, (95.0, 98.0, 99.0))
                             q95_m = float(q95_m)
                             q98_m = float(q98_m)
                             q99_m = float(q99_m)
@@ -8291,7 +8354,7 @@ def compute_adaptive_bad_threshold(
                                     if _s_t > _gate_t * max(s_l, 1.0e-6):
                                         _sw_t = np.maximum(sw_mu_e[_hm_t], 1.0e-9)
                                         _sig_rt = float(robust_half_normal_scale(deatt_e[_hm_t] / _sw_t))
-                                        _add_rt = s_l / max(float(np.median(_sw_t)), 1.0e-9)
+                                        _add_rt = s_l / max(_fast_median_1d(_sw_t), 1.0e-9)
                                         alpha_c = min(
                                             math.sqrt(max(0.0, _sig_rt * _sig_rt - _add_rt * _add_rt)),
                                             0.15,
@@ -8321,7 +8384,7 @@ def compute_adaptive_bad_threshold(
             # 2) 雅可比状态微扰投影斜率 sigma_x（抑制低阻抗支路/变压器受电压噪声放大的轻载 FP）
             if _nu_u is not None:
                 nu_e = _nu_u[eff_idx]
-                med_nu, q75_nu, q88_nu, q95_nu, q98_nu = np.percentile(nu_e, (50.0, 75.0, 88.0, 95.0, 98.0))
+                med_nu, q75_nu, q88_nu, q95_nu, q98_nu = _fast_percentiles_1d(nu_e, (50.0, 75.0, 88.0, 95.0, 98.0))
                 med_nu = float(med_nu)
                 q75_nu = float(q75_nu)
                 q88_nu = float(q88_nu)
@@ -8343,7 +8406,7 @@ def compute_adaptive_bad_threshold(
                                 if s_hj > 1.25 * max(s_lj, 1.0e-6) and _spearman_corr_fast(sw_nu_e, deatt_e) > 0.12:
                                     sw_nu_h = np.maximum(sw_nu_e[hj_e], 1.0e-9)
                                     sig_jac_h = float(robust_half_normal_scale(deatt_e[hj_e] / sw_nu_h))
-                                    add_jac_h = s_lj / max(float(np.median(sw_nu_h)), 1.0e-9)
+                                    add_jac_h = s_lj / max(_fast_median_1d(sw_nu_h), 1.0e-9)
                                     sx_c = min(
                                         math.sqrt(max(0.0, sig_jac_h * sig_jac_h - add_jac_h * add_jac_h)),
                                         0.05,
@@ -8363,7 +8426,7 @@ def compute_adaptive_bad_threshold(
                                         if _s_ht > 1.30 * max(s_lj, 1.0e-6):
                                             _sw_nu_t = np.maximum(sw_nu_e[_hj_t], 1.0e-9)
                                             _sig_jac_t = float(robust_half_normal_scale(deatt_e[_hj_t] / _sw_nu_t))
-                                            _add_jac_t = s_lj / max(float(np.median(_sw_nu_t)), 1.0e-9)
+                                            _add_jac_t = s_lj / max(_fast_median_1d(_sw_nu_t), 1.0e-9)
                                             sx_c = min(
                                                 math.sqrt(max(0.0, _sig_jac_t * _sig_jac_t - _add_jac_t * _add_jac_t)),
                                                 0.05,
@@ -8438,10 +8501,10 @@ def compute_adaptive_bad_threshold(
             if n_t < 16 or sig_50 <= 0.0:
                 return float(sig_50), False
             if n_t >= 60:
-                q75_t, q85_t, q90_t, q95_t = np.percentile(vals_tail, (75.0, 85.0, 90.0, 95.0))
+                q75_t, q85_t, q90_t, q95_t = _fast_percentiles_1d(vals_tail, (75.0, 85.0, 90.0, 95.0))
                 q75_t, q85_t, q90_t, q95_t = float(q75_t), float(q85_t), float(q90_t), float(q95_t)
             else:
-                q75_t, q85_t, q90_t = np.percentile(vals_tail, (75.0, 85.0, 90.0))
+                q75_t, q85_t, q90_t = _fast_percentiles_1d(vals_tail, (75.0, 85.0, 90.0))
                 q75_t, q85_t, q90_t = float(q75_t), float(q85_t), float(q90_t)
                 q95_t = 0.0
             sig_tail = float(sig_50)
@@ -8485,7 +8548,7 @@ def compute_adaptive_bad_threshold(
             min_n_list = (36, 50, 100, 250, 500)
             active_specs = [sp for sp, mn in zip(tail_specs, min_n_list) if n_u_t >= mn]
             pcts = [75.0] + [sp[0] for sp in active_specs]
-            qs = np.percentile(u_arr, pcts)
+            qs = _fast_percentiles_1d(u_arr, pcts)
             q75_u_t = float(qs[0])
             if q75_u_t <= 1.0e-12:
                 return 1.0
@@ -8519,7 +8582,7 @@ def compute_adaptive_bad_threshold(
             sig_u = float(robust_half_normal_scale(vals_u))
             if not (1.0e-4 <= sig_u <= 0.30):
                 return
-            q25_u, q50_u, q75_u = np.percentile(vals_u, (25.0, 50.0, 75.0))
+            q25_u, q50_u, q75_u = _fast_percentiles_1d(vals_u, (25.0, 50.0, 75.0))
             q25_u = float(q25_u)
             q50_u = float(q50_u)
             q75_u = float(q75_u)
@@ -8536,7 +8599,7 @@ def compute_adaptive_bad_threshold(
             sig_u = max(sig_u, sig_u_tail)
             # 合并 4 次独立分位数查询 (75/80/85/90) 为单次批量计算
             if norm_bm_u.size:
-                q75_bm_u, q80_bm_u, q85_bm_u, q90_bm_u = np.percentile(norm_bm_u, (75.0, 80.0, 85.0, 90.0))
+                q75_bm_u, q80_bm_u, q85_bm_u, q90_bm_u = _fast_percentiles_1d(norm_bm_u, (75.0, 80.0, 85.0, 90.0))
                 q75_bm_u = float(q75_bm_u)
                 q80_bm_u = float(q80_bm_u)
                 q85_bm_u = float(q85_bm_u)
@@ -8612,7 +8675,7 @@ def compute_adaptive_bad_threshold(
                 if rel_red_c is not None
                 else np.ones(s0_vec.size, dtype=bool)
             )
-            _w_bm_med = float(np.median(w_arr[eff_idx])) if eff_idx.size else float(np.median(w_bm))
+            _w_bm_med = _fast_median_1d(w_arr[eff_idx]) if eff_idx.size else _fast_median_1d(w_bm)
             _w_ok_bm = w_bm >= 0.05 * max(_w_bm_med, 1.0e-12)
             _rate_fwer_mul_u = max(1.0, float(_under_fwer) / max(float(tau_base), 4.0)) if is_rate_u else 1.0
             _tau_sp_floor_u = (

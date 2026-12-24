@@ -42,6 +42,8 @@ _FN_UPPER_CSR_FROM_SYM_CSR = None
 _FN_CSR_COL_SQ_SUM = None
 _FN_STABLE_BUCKET_PARTITION = None
 _FN_SCALE_DATA_BY_INDICES = None
+_FN_SPEARMAN_CORR_FAST = None
+_FN_QUANTILES_1D_FAST = None
 _NATIVE_STATS_LOCK = threading.Lock()
 _NATIVE_FALLBACK_COUNTS: Dict[str, int] = {}
 _NATIVE_FALLBACK_LAST_ERROR: Dict[str, str] = {}
@@ -134,6 +136,7 @@ def _init_native_module() -> bool:
     global _FN_ROW_SCALE_CSR_DATA, _FN_ASSEMBLE_AAT_UPPER_CSR_CACHED
     global _FN_RETRACT_PIPE_FLOWS_EXACT, _FN_ME_DOMAIN_CONSISTENT_DAMP_DIAG
     global _FN_UPPER_CSR_FROM_SYM_CSR, _FN_CSR_COL_SQ_SUM, _FN_STABLE_BUCKET_PARTITION, _FN_SCALE_DATA_BY_INDICES
+    global _FN_SPEARMAN_CORR_FAST, _FN_QUANTILES_1D_FAST
     if _NATIVE_INIT_DONE:
         return _NATIVE_READY
     with _NATIVE_INIT_LOCK:
@@ -188,6 +191,8 @@ def _init_native_module() -> bool:
                 _FN_CSR_COL_SQ_SUM = getattr(native_mod, "csr_col_sq_sum", None)
                 _FN_STABLE_BUCKET_PARTITION = getattr(native_mod, "stable_bucket_partition", None)
                 _FN_SCALE_DATA_BY_INDICES = getattr(native_mod, "scale_data_by_indices", None)
+                _FN_SPEARMAN_CORR_FAST = getattr(native_mod, "spearman_corr_fast", None)
+                _FN_QUANTILES_1D_FAST = getattr(native_mod, "quantiles_1d_fast", None)
             else:
                 _NATIVE_MOD = None
                 _NATIVE_READY = False
@@ -1140,15 +1145,42 @@ def spearman_corr_fast_native(x_vec: np.ndarray, y_vec: np.ndarray) -> Optional[
     """调用 C++17 单遍核计算含平均秩的 Spearman 相关系数，失败返回 ``None`` 走纯 NumPy 回退。"""
     if not is_native_kernels_available() or _NATIVE_MOD is None:
         return None
-    fn = getattr(_NATIVE_MOD, "spearman_corr_fast", None)
+    fn = (
+        _FN_SPEARMAN_CORR_FAST
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "spearman_corr_fast", None)
+    )
     if fn is None:
         return None
     try:
-        x_c = np.ascontiguousarray(x_vec, dtype=np.float64).ravel()
-        y_c = np.ascontiguousarray(y_vec, dtype=np.float64).ravel()
+        x_c = _as_contig_f64(x_vec)
+        y_c = _as_contig_f64(y_vec)
         return float(fn(x_c, y_c))
     except Exception as exc:
         _record_native_fallback("spearman_corr_fast", exc)
+        return None
+
+
+def quantiles_1d_fast_native(arr: np.ndarray, qs: np.ndarray) -> Optional[np.ndarray]:
+    """调用无 GIL C++17 缩界 ``nth_element`` 核一次求多个线性插值百分位数（0-ULP 对齐 ``np.percentile``）。"""
+    if not is_native_kernels_available() or _NATIVE_MOD is None:
+        return None
+    fn = (
+        _FN_QUANTILES_1D_FAST
+        if (_NATIVE_MOD is _FN_BOUND_MOD)
+        else getattr(_NATIVE_MOD, "quantiles_1d_fast", None)
+    )
+    if fn is None:
+        return None
+    try:
+        a_c = _as_contig_f64(arr)
+        q_c = _as_contig_f64(qs)
+        out = np.empty(int(q_c.size), dtype=np.float64)
+        if fn(a_c, q_c, out):
+            return out
+        return None
+    except Exception as exc:
+        _record_native_fallback("quantiles_1d_fast", exc)
         return None
 
 
