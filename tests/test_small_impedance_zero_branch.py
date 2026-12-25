@@ -646,3 +646,38 @@ def test_solve_aat_with_lm_guard_accept_undamped_override():
     )
     assert solved_lm and used_lm2 and damp_lm > 0.0
     assert float(np.max(np.abs(dx_lm))) < float(np.max(np.abs(rhs)))
+
+
+def test_default_zero_impedance_threshold_is_1e5(tmp_path: Path):
+    """验证 LF/SE 标幺化零阻抗默认阈值为 1e-5：1e-4 支路保持普通支路，5e-6 支路归为零阻抗支路。"""
+    from lfcore.common import ac_small_impedance_branch_mask, dc_small_impedance_branch_mask
+
+    assert DEFAULT_ZERO_IMPEDANCE_THRESHOLD == 1e-5
+    lf_p = _make_lf_params()
+    se_p = _make_se_params()
+    assert lf_p.zero_impedance_threshold == 1e-5
+    assert se_p.zero_impedance_threshold == 1e-5
+
+    # 校验交/直流小阻抗判据在默认阈值 1e-5 下的边界行为
+    ac_m = ac_small_impedance_branch_mask(
+        np.array([5e-6, 1e-4, 0.0], dtype=np.float64),
+        np.array([8e-6, 2e-4, 1e-5], dtype=np.float64),
+        DEFAULT_ZERO_IMPEDANCE_THRESHOLD,
+    )
+    assert ac_m.tolist() == [True, False, False]
+
+    dc_m = dc_small_impedance_branch_mask(
+        np.array([5e-6, 1e-5, 1e-4, 0.0], dtype=np.float64),
+        DEFAULT_ZERO_IMPEDANCE_THRESHOLD,
+    )
+    assert dc_m.tolist() == [True, False, False, True]
+
+    # 校验默认参数下 _write_ac_small_z_case 中 r=1e-4,x=2e-4 线路不被归零（n_switch_current == 0）
+    e_path = _write_ac_small_z_case(tmp_path)
+    ppc = build_ac_ppc_from_e_file(e_path)
+    calc = ACPowerFlowCalc(ppc, parameters=lf_p)
+    assert calc.zero_impedance_threshold == 1e-5
+    assert calc.run() == 0
+    assert calc.converged
+    assert int(getattr(calc, "n_zero_branch_eff", len(getattr(calc, "zero_branch_edges", ())))) == 0
+

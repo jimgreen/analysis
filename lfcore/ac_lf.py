@@ -36,7 +36,12 @@ except ImportError:  # pragma: no cover - package import path
         build_compressed_pattern_from_raw_coords,
         build_raw_sum_plan,
     )
-from algorithm_parameters import DEFAULT_LF_PARAMETER_FILE, PowerFlowParameters, load_lf_parameters
+from algorithm_parameters import (
+    DEFAULT_LF_PARAMETER_FILE,
+    DEFAULT_ZERO_IMPEDANCE_THRESHOLD,
+    PowerFlowParameters,
+    load_lf_parameters,
+)
 from paths import model_file
 from ac_array_model import (
     ACAC_COLS,
@@ -495,7 +500,7 @@ class ACPowerFlowCalc:
         self.tol = self.params.tol
         self.max_iter = self.params.max_iter
         self.min_voltage = self.params.min_voltage
-        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
         self._small_z_branch_rows = np.empty(0, dtype=np.int32)
         self._small_z_branch_a = np.empty(0, dtype=np.int32)
         self._small_z_branch_b = np.empty(0, dtype=np.int32)

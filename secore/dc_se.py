@@ -95,6 +95,7 @@ from model.meas_model import (
 )
 from algorithm_parameters import (
     DEFAULT_SE_PARAMETER_FILE,
+    DEFAULT_ZERO_IMPEDANCE_THRESHOLD,
     StateEstimationParameters,
     load_se_parameters,
     resolve_effective_pseudo_cap,
@@ -549,7 +550,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
         )
         self.targeted_pseudo_measurement_step = self.params.targeted_pseudo_measurement_step
         self.voltage_floor = self.params.voltage_floor
-        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
         self.voltage_min = float(self.params.voltage_min)
         self.voltage_max = float(self.params.voltage_max)
         self.angle_min_deg = float(self.params.angle_min_deg)
@@ -2696,7 +2697,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             max_iter=int(params.power_flow_max_iter),
             min_voltage=float(params.power_flow_min_voltage),
             divergence_threshold=1e6,
-            zero_impedance_threshold=float(getattr(params, "zero_impedance_threshold", 5e-4)),
+            zero_impedance_threshold=float(getattr(params, "zero_impedance_threshold", DEFAULT_ZERO_IMPEDANCE_THRESHOLD)),
         )
         calc = DCPowerFlowCalc(
             ppc,

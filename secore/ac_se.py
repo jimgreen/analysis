@@ -110,6 +110,7 @@ from model.meas_type import (
 )
 from algorithm_parameters import (
     DEFAULT_SE_PARAMETER_FILE,
+    DEFAULT_ZERO_IMPEDANCE_THRESHOLD,
     StateEstimationParameters,
     load_se_parameters,
     resolve_effective_pseudo_cap,
@@ -821,7 +822,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
         self.angle_min_rad = float(np.deg2rad(self.angle_min_deg))
         self.angle_max_rad = float(np.deg2rad(self.angle_max_deg))
         self.min_current_voltage = self.params.min_current_voltage
-        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
 
         self._prepared = False
         self._prepare_network = network
@@ -2450,7 +2451,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             max_iter=int(params.power_flow_max_iter),
             min_voltage=float(params.power_flow_min_voltage),
             divergence_threshold=1e6,
-            zero_impedance_threshold=float(getattr(params, "zero_impedance_threshold", 5e-4)),
+            zero_impedance_threshold=float(getattr(params, "zero_impedance_threshold", DEFAULT_ZERO_IMPEDANCE_THRESHOLD)),
         )
         calc = ACPowerFlowCalc(
             ppc,

@@ -72,7 +72,12 @@ except ImportError:  # pragma: no cover - package import path
         build_compressed_pattern_from_raw_coords,
         build_raw_sum_plan,
     )
-from algorithm_parameters import DEFAULT_LF_PARAMETER_FILE, PowerFlowParameters, load_lf_parameters
+from algorithm_parameters import (
+    DEFAULT_LF_PARAMETER_FILE,
+    DEFAULT_ZERO_IMPEDANCE_THRESHOLD,
+    PowerFlowParameters,
+    load_lf_parameters,
+)
 from paths import model_file
 from model import topology as network_topology
 from model.dc_array_model import (
@@ -301,7 +306,7 @@ class DCPowerFlowCalc:
         self.tol = self.params.tol
         self.max_iter = self.params.max_iter
         self.min_voltage = self.params.min_voltage
-        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", 5e-4))
+        self.zero_impedance_threshold = float(getattr(self.params, "zero_impedance_threshold", DEFAULT_ZERO_IMPEDANCE_THRESHOLD))
         self.target_island = island
         # 用户传入的求解器名原样保留，便于上层日志/测试断言；实际 callable
         # 由 _resolve_linear_solver 决定，未安装时回退 SuperLU。
