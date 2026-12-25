@@ -196,15 +196,134 @@ def _release_pardiso_symbolic_payload(payload: dict) -> bool:
     return True
 
 
+_CHOLMOD_SYMBOLIC_CACHE_LOCK = threading.RLock()
+_CHOLMOD_SYMBOLIC_CACHE: "OrderedDict[Tuple[int, int, str, int, int], List[dict]]" = OrderedDict()
+_CHOLMOD_SYMBOLIC_CACHE_MAX = 16
+_CHOLMOD_SYMBOLIC_CACHE_TOTAL = 0
+_CHOLMOD_SYMBOLIC_CACHE_STATS: Dict[str, int] = {"hits": 0, "puts": 0, "evicts": 0}
+
+
+def _cholmod_symbolic_cache_key(
+    n: int,
+    ia: np.ndarray,
+    ja: np.ndarray,
+    ordering_method: str,
+) -> Tuple[int, int, str, int, int]:
+    """生成进程级只读 CHOLMOD 符号分析缓存指纹键（实际命中仍以 ia/ja array_equal 严格校验）。"""
+    return (
+        int(n),
+        int(ia[-1]) if ia.size else 0,
+        str(ordering_method),
+        zlib.crc32(memoryview(ia)) & 0xFFFFFFFF,
+        zlib.crc32(memoryview(ja)) & 0xFFFFFFFF,
+    )
+
+
+def _lookup_cholmod_symbolic_cache(
+    n: int,
+    ia: np.ndarray,
+    ja: np.ndarray,
+    ordering_method: str,
+) -> Tuple[Any, Any]:
+    """按严格 (n, ia, ja, ordering_method) 匹配查找进程级只读 CHOLMOD 符号因子与对称 CSC 映射。"""
+    if n <= 0 or sys.is_finalizing():
+        return None, None
+    key = _cholmod_symbolic_cache_key(n, ia, ja, ordering_method)
+    with _CHOLMOD_SYMBOLIC_CACHE_LOCK:
+        bucket = _CHOLMOD_SYMBOLIC_CACHE.get(key)
+        if not bucket:
+            return None, None
+        for entry in bucket:
+            if (
+                entry["n"] == n
+                and entry["ordering"] == str(ordering_method)
+                and np.array_equal(entry["ia"], ia)
+                and np.array_equal(entry["ja"], ja)
+            ):
+                _CHOLMOD_SYMBOLIC_CACHE.move_to_end(key)
+                _CHOLMOD_SYMBOLIC_CACHE_STATS["hits"] += 1
+                return entry["sym_fac"], entry["sym_csc_map"]
+    return None, None
+
+
+def _store_cholmod_symbolic_cache(
+    n: int,
+    ia: np.ndarray,
+    ja: np.ndarray,
+    ordering_method: str,
+    sym_fac: Any,
+    sym_csc_map: Any,
+) -> None:
+    """将支持独立 copy() 的只读 CHOLMOD 符号因子与对称 CSC 映射存入进程级 LRU 缓存（严禁存入不可拷贝因子）。"""
+    global _CHOLMOD_SYMBOLIC_CACHE_TOTAL
+    if n <= 0 or sym_fac is None or sys.is_finalizing() or not hasattr(sym_fac, "copy"):
+        return
+    ord_s = str(ordering_method)
+    key = _cholmod_symbolic_cache_key(n, ia, ja, ord_s)
+    ia_snap = np.array(ia, dtype=np.int32, copy=True)
+    ja_snap = np.array(ja, dtype=np.int32, copy=True)
+    ia_snap.setflags(write=False)
+    ja_snap.setflags(write=False)
+    with _CHOLMOD_SYMBOLIC_CACHE_LOCK:
+        bucket = _CHOLMOD_SYMBOLIC_CACHE.get(key)
+        if bucket is not None:
+            for entry in bucket:
+                if (
+                    entry["n"] == n
+                    and entry["ordering"] == ord_s
+                    and np.array_equal(entry["ia"], ia_snap)
+                    and np.array_equal(entry["ja"], ja_snap)
+                ):
+                    entry["sym_fac"] = sym_fac
+                    if sym_csc_map is not None:
+                        entry["sym_csc_map"] = sym_csc_map
+                    _CHOLMOD_SYMBOLIC_CACHE.move_to_end(key)
+                    return
+        while _CHOLMOD_SYMBOLIC_CACHE_TOTAL >= _CHOLMOD_SYMBOLIC_CACHE_MAX and _CHOLMOD_SYMBOLIC_CACHE:
+            old_key, old_bucket = next(iter(_CHOLMOD_SYMBOLIC_CACHE.items()))
+            if old_bucket:
+                old_bucket.pop(0)
+                _CHOLMOD_SYMBOLIC_CACHE_TOTAL -= 1
+                _CHOLMOD_SYMBOLIC_CACHE_STATS["evicts"] += 1
+            if not old_bucket:
+                _CHOLMOD_SYMBOLIC_CACHE.pop(old_key, None)
+        entry_new = {
+            "n": int(n),
+            "ordering": ord_s,
+            "ia": ia_snap,
+            "ja": ja_snap,
+            "sym_fac": sym_fac,
+            "sym_csc_map": sym_csc_map,
+        }
+        if bucket is None:
+            _CHOLMOD_SYMBOLIC_CACHE[key] = [entry_new]
+        else:
+            bucket.append(entry_new)
+            _CHOLMOD_SYMBOLIC_CACHE.move_to_end(key)
+        _CHOLMOD_SYMBOLIC_CACHE_TOTAL += 1
+        _CHOLMOD_SYMBOLIC_CACHE_STATS["puts"] += 1
+
+
+def get_cholmod_symbolic_cache_stats() -> Dict[str, int]:
+    """返回进程级只读 CHOLMOD 符号缓存的命中/存入/淘汰与当前驻留条目数。"""
+    with _CHOLMOD_SYMBOLIC_CACHE_LOCK:
+        out = dict(_CHOLMOD_SYMBOLIC_CACHE_STATS)
+        out["size"] = int(_CHOLMOD_SYMBOLIC_CACHE_TOTAL)
+        return out
+
+
 def clear_pardiso_symbolic_pool() -> None:
-    """清空进程级 PARDISO 符号句柄池并释放全部底层 C 内存。"""
-    global _PARDISO_SYMBOLIC_POOL_TOTAL
+    """清空进程级 PARDISO 符号句柄池及只读 CHOLMOD 符号缓存，释放全部底层 C 内存。"""
+    global _PARDISO_SYMBOLIC_POOL_TOTAL, _CHOLMOD_SYMBOLIC_CACHE_TOTAL
     to_free: List[dict] = []
     with _PARDISO_SYMBOLIC_POOL_LOCK:
         for bucket in _PARDISO_SYMBOLIC_POOL.values():
             to_free.extend(bucket)
         _PARDISO_SYMBOLIC_POOL.clear()
         _PARDISO_SYMBOLIC_POOL_TOTAL = 0
+    with _CHOLMOD_SYMBOLIC_CACHE_LOCK:
+        _CHOLMOD_SYMBOLIC_CACHE.clear()
+        _CHOLMOD_SYMBOLIC_CACHE_TOTAL = 0
     for payload in to_free:
         _destroy_symbolic_payload(payload)
 
@@ -2104,6 +2223,24 @@ class MKLPardisoFactor:
             try:
                 # 优先直接利用缓存的上三角 CSR 还原对称 CSC 矩阵（包含均匀与非均匀对角阻尼）
                 if self._a is not None:
+                    # 跨实例复用进程级只读 CHOLMOD 符号因子与对称 CSC 映射（0-ULP 数学等价，取出后始终 copy 隔离分解）
+                    if (
+                        self._cholmod_symbolic_factor is None
+                        or self._cholmod_symbolic_ordering != ordering_method
+                        or self._cholmod_sym_csc_map is None
+                    ):
+                        cached_sym_fac, cached_sym_map = _lookup_cholmod_symbolic_cache(
+                            self._n, self._ia, self._ja, ordering_method
+                        )
+                        if cached_sym_fac is not None and (
+                            self._cholmod_symbolic_factor is None
+                            or self._cholmod_symbolic_ordering != ordering_method
+                        ):
+                            self._cholmod_symbolic_factor = cached_sym_fac
+                            self._cholmod_symbolic_ordering = ordering_method
+                        if cached_sym_map is not None and self._cholmod_sym_csc_map is None:
+                            self._cholmod_sym_csc_map = cached_sym_map
+
                     sym_map = self._cholmod_sym_csc_map
                     if (
                         sym_map is None
@@ -2159,6 +2296,9 @@ class MKLPardisoFactor:
                                 sym_fac = CHOLMOD_ANALYZE(G_pat)
                             self._cholmod_symbolic_factor = sym_fac
                             self._cholmod_symbolic_ordering = ordering_method
+                            _store_cholmod_symbolic_cache(
+                                self._n, self._ia, self._ja, ordering_method, sym_fac, sym_map
+                            )
                         # 每次物化先拷贝独立 CHOLMOD 因子再原位分解，严禁直接暴露共享 _cholmod_symbolic_factor 句柄被后续轮次静默覆写
                         fac = sym_fac.copy() if hasattr(sym_fac, "copy") else sym_fac
                         try:
@@ -2175,6 +2315,9 @@ class MKLPardisoFactor:
                                 sym_fac = CHOLMOD_ANALYZE(G_pat)
                             self._cholmod_symbolic_factor = sym_fac
                             self._cholmod_symbolic_ordering = ordering_method
+                            _store_cholmod_symbolic_cache(
+                                self._n, self._ia, self._ja, ordering_method, sym_fac, sym_map
+                            )
                             fac = sym_fac.copy() if hasattr(sym_fac, "copy") else sym_fac
                             fac.cholesky_inplace(G_full)
                     else:

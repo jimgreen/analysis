@@ -16833,6 +16833,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
             )
         ):
             _snap_fi_ac = snapshot_electric_bdr_runtime(self)
+            _fi_rt_ac = self._last_estimate_aat_runtime
+            _fi_solver_base = (
+                _fi_rt_ac[0]
+                if (isinstance(_fi_rt_ac, tuple) and len(_fi_rt_ac) == 2 and _fi_rt_ac[0] is not None)
+                else init_aat_solver
+            )
+            _fi_plan_base = _fi_rt_ac[1] if (isinstance(_fi_rt_ac, tuple) and len(_fi_rt_ac) == 2) else None
             x_flat_init = self.initial_state(flat=True)
             try:
                 flat_init_res = self.estimate(
@@ -16840,7 +16847,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     x0=x_flat_init,
                     verbose=verbose,
                     observability=initial_obs,
-                    _shared_aat_solver=None,
+                    _shared_aat_solver=(
+                        _fi_solver_base.clone_symbolic_pattern_only()
+                        if (_fi_solver_base is not None and hasattr(_fi_solver_base, "clone_symbolic_pattern_only"))
+                        else None
+                    ),
+                    _shared_aat_plan=_fi_plan_base,
                     _coarse_bad_data_threshold=coarse_thr,
                     _skip_terminal_alm=(max_remove > 0),
                     _max_iter_cap=init_iter_cap,
@@ -16936,7 +16948,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 verbose=verbose,
                 observability=initial_obs,
                 _weight_override=w_s,
-                _shared_aat_solver=None,
+                _shared_aat_solver=(
+                    hub_solver_ac.clone_symbolic_pattern_only()
+                    if (hub_solver_ac is not None and hasattr(hub_solver_ac, "clone_symbolic_pattern_only"))
+                    else None
+                ),
+                _shared_aat_plan=hub_plan_ac,
                 _skip_terminal_alm=True,
                 _max_iter_cap=(int(cap_s) if cap_s is not None else init_iter_cap),
             ),
@@ -16953,7 +16970,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 x0=x_seed,
                 verbose=verbose,
                 observability=initial_obs,
-                _shared_aat_solver=None,
+                _shared_aat_solver=(
+                    hub_solver_ac.clone_symbolic_pattern_only()
+                    if (hub_solver_ac is not None and hasattr(hub_solver_ac, "clone_symbolic_pattern_only"))
+                    else None
+                ),
+                _shared_aat_plan=hub_plan_ac,
                 _coarse_bad_data_threshold=coarse_thr,
                 _skip_terminal_alm=True,
                 _max_iter_cap=init_iter_cap,
@@ -19640,8 +19662,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         _defer_observability=True,
                         _weight_override=masked_weights,
                         _value_override=masked_values,
-                        _shared_aat_solver=None,
-                        _shared_aat_plan=None,
+                        _shared_aat_solver=(
+                            shared_aat_solver.clone_symbolic_pattern_only()
+                            if (shared_aat_solver is not None and hasattr(shared_aat_solver, "clone_symbolic_pattern_only"))
+                            else None
+                        ),
+                        _shared_aat_plan=shared_aat_plan,
                         _skip_terminal_alm=True,
                         _max_iter_cap=28,
                     ),
@@ -19705,8 +19731,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     _defer_observability=True,
                     _weight_override=w_hb,
                     _value_override=masked_values,
-                    _shared_aat_solver=None,
-                    _shared_aat_plan=None,
+                    _shared_aat_solver=(
+                        shared_aat_solver.clone_symbolic_pattern_only()
+                        if (shared_aat_solver is not None and hasattr(shared_aat_solver, "clone_symbolic_pattern_only"))
+                        else None
+                    ),
+                    _shared_aat_plan=shared_aat_plan,
                     _hint_lm_damping=0.0,
                     _skip_terminal_alm=True,
                     _max_iter_cap=None,
@@ -19725,8 +19755,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 max_iter=int(self.max_iter),
                 huber_k=4.5,
                 objective_scale=0.5,
-                shared_aat_solver=None,
-                shared_aat_plan=None,
+                shared_aat_solver=(
+                    shared_aat_solver.clone_symbolic_pattern_only()
+                    if (shared_aat_solver is not None and hasattr(shared_aat_solver, "clone_symbolic_pattern_only"))
+                    else None
+                ),
+                shared_aat_plan=shared_aat_plan,
                 estimator=self,
             )
             if hb_ac_ok:
