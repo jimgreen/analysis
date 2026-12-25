@@ -2413,6 +2413,8 @@ def test_woodbury_incremental_u_col_cache_and_zero_backsolve_leverage():
     col_counts = []
 
     class _CountingFactor:
+        _numeric_version = 1
+
         def __call__(self, rhs):
             arr = np.asarray(rhs)
             col_counts.append(1 if arr.ndim == 1 else int(arr.shape[1]))

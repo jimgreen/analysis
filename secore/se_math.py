@@ -8667,6 +8667,11 @@ def compute_adaptive_bad_threshold(
                 if _has_mu_u
                 else np.zeros(s0_vec.size, dtype=np.float64)
             )
+            _ze_abs_bm = (
+                np.where(np.isfinite(_ze_u[bm_idx]), np.abs(_ze_u[bm_idx]), 0.0)
+                if _has_mu_u
+                else np.zeros(s0_vec.size, dtype=np.float64)
+            )
             # 率变量（如配网支路 P/Q/I）在 100 MVA 系统基准下正常幅值可低至 1e-4~0.05 p.u.，
             # 采用同桶 75% 实测幅值作为自适应参考底尺（高压大网 >=1.0 时自动退化为 1.0 零扰动），
             # 避免硬编码 1.0 p.u. 将低压/中压配网 20σ 坏数据相对偏差稀释至 < 0.08 导致漏检。
@@ -8769,12 +8774,17 @@ def compute_adaptive_bad_threshold(
                         _deep_thr_gate,
                         np.maximum(_deep_thr_gate, 10.0 * np.maximum(sig_row_u, 1.0e-9)),
                     )
+                _deep_ref_mag = (
+                    np.maximum(np.maximum(_ze_abs_bm, _z_abs_bm), rate_ref_floor_u if is_rate_u else 1.0)
+                    if _has_mu_u
+                    else ref_mag_bm
+                )
                 deep_under_spike_u = (
                     (norm_bm_u >= _deep_thr_gate)
                     & (norm_bm_u >= floor_norm_u)
                     & (norm_bm_u >= 4.0 * max(q85_bm_u, 1.0e-12))
                     & (_deep_eff_r >= _deep_phys_min)
-                    & ((_deep_eff_r / ref_mag_bm) >= _deep_rel_gate)
+                    & ((_deep_eff_r / _deep_ref_mag) >= _deep_rel_gate)
                     & _deep_red_ok
                     & _w_ok_bm
                 )
