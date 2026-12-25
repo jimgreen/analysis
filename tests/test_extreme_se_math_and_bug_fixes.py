@@ -60,7 +60,7 @@ def _make_se_params() -> StateEstimationParameters:
 
 
 def test_dc_fast_observability_certificate_checks_small_r_branch_zero_current(tmp_path: Path) -> None:
-    """缺测小阻抗直流支路（|r|<1e-5）生成 branch_zero_current 状态位时，0ms 快检不得虚假放行，
+    """缺测小阻抗直流支路（|r|<1e-4）生成 branch_zero_current 状态位时，0ms 快检不得虚假放行，
     须交由精确秩分析定向补盲，确保随后 BDR 正常识别并剔除远端强粗差。"""
     e_text = """<Model>
 @ p_base u_unit p_unit i_unit

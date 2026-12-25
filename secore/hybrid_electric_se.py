@@ -10179,7 +10179,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         # 利用 2 步抗粗差 Huber-IRLS 直流线性化求解全局凸相角 + 清洗实测交直流电压重启动一次，严格择优采纳。
         hyb_tbl_esc = getattr(measurements, "table", None)
         if (
-            (converged or coarse_stopped)
+            (converged or coarse_stopped or (_max_iter_cap is None))
             and not self._in_hyb_dc_hot_escape
             and self.flat_start
             and x0 is None
@@ -10212,7 +10212,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 and _he_max_u > 8.0
                 and int(np.count_nonzero(_he_u_real > 3.5)) >= 6
             )
-            if _he_burst or _he_v_collapse or ((_he_low_v or _he_big_a) and _he_res_anom):
+            if (not converged) or _he_burst or _he_v_collapse or ((_he_low_v or _he_big_a) and _he_res_anom):
                 try:
                     if H is not None and is_sparse_matrix(H):
                         H = clone_csr_data_shallow(H)
@@ -10287,7 +10287,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                             for _ik_h in range(2):
                                                 G_th_h = (H_th_h.T @ (diags(w_ph) @ H_th_h)).tocsc()
                                                 dg_th_h = np.maximum(np.asarray(G_th_h.diagonal(), dtype=np.float64), 1.0)
-                                                G_th_h = G_th_h + diags(1.0e-4 * dg_th_h, format="csc")
+                                                G_th_h = G_th_h + diags(1.0e-6 * dg_th_h, format="csc")
                                                 rhs_th_h = np.asarray(H_th_h.T @ (w_ph * r_ph), dtype=np.float64).ravel()
                                                 dth_try_h, _ = _th_h_solver.solve(G_th_h, rhs_th_h, return_factor_diag=False)
                                                 if dth_try_h is None or dth_try_h.size != a_cols.size or not np.all(np.isfinite(dth_try_h)):

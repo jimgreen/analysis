@@ -1268,8 +1268,29 @@ def run_tangent_box_newton_polish(
     last_core_dx = float("inf")
     hit_conv = False
     ridge_lam = 0.0
+    base_max_steps = max(1, int(max_steps))
+    ext_max_steps = max(base_max_steps, min(140, base_max_steps * 5))
+    best_obj_tpol = obj_cur
+    last_check_obj_tpol = obj_cur
+    last_check_dx_tpol = float("inf")
     try:
-        for _step in range(max(1, int(max_steps))):
+        for _step in range(ext_max_steps):
+            if _step >= base_max_steps:
+                # 超出基础步数后仅在目标函数持续实质性下降或步长仍在收拢（含谷底平坦收尾）时续推，零增加停滞耗时
+                if (_step - base_max_steps) % 8 == 0:
+                    rel_prog = (last_check_obj_tpol - obj_cur) / max(abs(last_check_obj_tpol), 1.0)
+                    dx_shrinking = last_core_dx < 0.85 * last_check_dx_tpol
+                    last_check_obj_tpol = obj_cur
+                    last_check_dx_tpol = last_core_dx
+                    if (
+                        _step > base_max_steps
+                        and rel_prog < 2.0e-6
+                        and (not dx_shrinking)
+                        and last_core_dx > 10.0 * dx_tol
+                    ):
+                        break
+                    if _step == base_max_steps and (best_obj_tpol - obj_cur) / max(abs(best_obj_tpol), 1.0) < 1.0e-4:
+                        break
             H_raw = jac_fn(x_cur)
             if H_raw is None or not is_sparse_matrix(H_raw) or int(H_raw.shape[1]) != n_st or int(H_raw.shape[0]) != r_cur.size:
                 break
@@ -1368,11 +1389,32 @@ def run_tangent_box_newton_polish(
                             quasi_island_p = bool(np.isfinite(g_proj_c) and g_proj_c <= max(2.0e-4, 200.0 * float(tol)))
             drop_ok = bool(
                 ((step_guard_p and grad_guard_p) or quasi_island_p)
-                and (not used_ridge or ridge_lam <= 1.0e-2)
+                and (not used_ridge or ridge_lam <= 1.0)
                 and obj_cur > 0.0
                 and np.isfinite(pred_drop)
                 and (-1.0e-9 <= pred_drop <= drop_tol_p)
             )
+            if (
+                not drop_ok
+                and used_ridge
+                and obj_cur > 0.0
+                and (steps_done >= 8 or _step >= base_max_steps)
+                and core_dx <= max(20.0 * dx_tol, 5.0e-2)
+                and (aux_ok or aux_dx <= max(20.0 * aux_tol, 0.5))
+            ):
+                # 大残差非线性信赖域岭收敛复核：以真实未阻尼投影 KKT 梯度严格校验是否已抵达真驻点
+                diag_op_r = sparse_row_sq_sum(op)
+                if diag_op_r.size == n_st:
+                    g_va_r, g_all_r = projected_box_kkt_residual(
+                        x_cur, rhs, diag_op_r, vc, float(v_min), float(v_max), core_cols=c_idx
+                    )
+                    if (
+                        np.isfinite(g_va_r)
+                        and np.isfinite(g_all_r)
+                        and g_va_r <= max(1.0e-4, 100.0 * float(tol))
+                        and g_all_r <= max(5.0e-3, 5000.0 * float(tol))
+                    ):
+                        drop_ok = True
             if ((not used_ridge) and core_dx <= dx_tol and aux_ok) or drop_ok:
                 hit_conv = True
                 if drop_ok and not ((not used_ridge) and core_dx <= dx_tol and aux_ok):
@@ -1400,15 +1442,18 @@ def run_tangent_box_newton_polish(
 
             ls_best = _try_line_search_tpol(dx_u, max_bt=12 if used_ridge else 18)
             chosen_ridge = ridge_lam if used_ridge else 0.0
-            # 当无阻尼切空间步命中准孤岛刚体相角近零空间鬼步（core_dx > 0.35 且回溯失败或 alpha <= 0.125），
-            # 或当前微量岭步仍受阻时，自适应抬升标幺微量岭滤除近零空间平移并记忆岭值避免每步重复 3 次分解
-            if ((not used_ridge) and core_dx > 0.35 and (ls_best is None or ls_best[4] <= 0.125)) or (
-                used_ridge and (ls_best is None or ls_best[4] <= 0.125) and ridge_lam < 1.0e-2
-            ):
+            chosen_pred = pred_drop
+            # Marquardt-Nielsen 自适应信赖域岭：无论 core_dx 大小，只要无阻尼/小岭步回溯失败或步长受挫
+            # (alpha <= 0.125，典型如 5σ 大残差二阶曲率过冲或准孤岛近零空间鬼步)，均按阶梯抬升标幺岭阻尼（上限 10.0）择优。
+            if (ls_best is None or ls_best[4] <= 0.125) and chosen_ridge < 10.0:
                 ridge_cands = (
-                    (min(1.0e-2, max(ridge_lam * 4.0, 1.0e-5)), min(1.0e-2, max(ridge_lam * 16.0, 1.0e-3)))
+                    (
+                        min(10.0, max(ridge_lam * 4.0, 1.0e-4)),
+                        min(10.0, max(ridge_lam * 16.0, 1.0e-2)),
+                        min(10.0, max(ridge_lam * 64.0, 1.0e-1)),
+                    )
                     if used_ridge
-                    else (1.0e-5, 1.0e-3)
+                    else (1.0e-4, 1.0e-2, 1.0e-1, 1.0)
                 )
                 for ridge_try in ridge_cands:
                     if used_ridge and ridge_try <= ridge_lam * 1.01:
@@ -1416,22 +1461,32 @@ def run_tangent_box_newton_polish(
                     dx_r = _solve_tangent_step(ridge_try, True)
                     if dx_r is None:
                         continue
-                    ls_r = _try_line_search_tpol(dx_r, max_bt=10)
+                    ls_r = _try_line_search_tpol(dx_r, max_bt=8)
                     if ls_r is not None and (ls_best is None or ls_r[3] < ls_best[3]):
                         ls_best = ls_r
                         chosen_ridge = float(ridge_try)
+                        if pin_c.size > 0:
+                            free_m_r = np.ones(n_st, dtype=bool)
+                            free_m_r[pin_c] = False
+                            chosen_pred = 0.5 * float(np.dot(rhs[free_m_r], dx_r[free_m_r])) if np.any(free_m_r) else 0.0
+                        else:
+                            chosen_pred = 0.5 * float(np.dot(rhs, dx_r))
                         if ls_r[4] >= 0.5:
                             break
             if ls_best is not None:
+                prev_obj_tpol = obj_cur
                 x_cur, z_cur, r_cur, obj_cur, alpha_acc = ls_best
                 steps_done += 1
                 if chosen_ridge > 0.0:
-                    if alpha_acc >= 0.5:
-                        ridge_lam = chosen_ridge * 0.5
+                    rho_tpol = (prev_obj_tpol - obj_cur) / max(chosen_pred * alpha_acc, 1.0e-12)
+                    if alpha_acc >= 0.99 and rho_tpol >= 0.75:
+                        ridge_lam = chosen_ridge * 0.4
                         if ridge_lam < 1.0e-8:
                             ridge_lam = 0.0
+                    elif alpha_acc >= 0.5 and rho_tpol >= 0.25:
+                        ridge_lam = chosen_ridge * 0.75
                     else:
-                        ridge_lam = min(1.0e-2, chosen_ridge * 2.0)
+                        ridge_lam = min(10.0, max(chosen_ridge * 2.5, 1.0e-4))
                 else:
                     ridge_lam = 0.0
             else:

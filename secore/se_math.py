@@ -21,6 +21,7 @@ from scipy.linalg.lapack import dposv as DPOSV
 from scipy.linalg.lapack import dpotrf as DPOTRF
 from scipy.linalg.lapack import dpotri as DPOTRI
 from scipy.linalg.lapack import dtrtri as DTRTRI
+from scipy.sparse import bmat as SP_BMAT
 from scipy.sparse import coo_matrix as SP_COO_MATRIX
 from scipy.sparse import csc_matrix as SP_CSC_MATRIX
 from scipy.sparse import csr_matrix as SP_CSR_MATRIX
@@ -17297,53 +17298,115 @@ def _polish_electric_projection(
             return None
         return candidate, z_new, r_new
 
-    # A small row-equilibrated least-norm Newton correction is enough when the
-    # last ALM update has stalled close to the target. Reject large state moves
-    # and any material regression in the original (unsoftened) WLS objective.
+    # 逐行均衡最小范数序列牛顿精修（最多 3 轮）：当主 ALM 停留在 tol_eq 附近时，
+    # 优先使用高速正规方程 B B^T；若检测到高条件数平方失真（线性化残差未有效收缩），
+    # 自动切换至条件数不平方的 Hachtel 增广鞍点系统 [I, B^T; B, -delta I]，杜绝低压配网大 R/X 数值崩溃。
     has_fast_spd = is_aat_normal_solver_available()
     err = eq_error(res)
-    if check.eq_tolerance < err <= 100 * check.eq_tolerance:
-        J = _as_csr_nocopy(jacobian(x))[eq]
-        row_norm = np.sqrt(np.asarray(J.power(2).sum(axis=1)).ravel())
-        inv = 1.0 / np.maximum(row_norm, 1.0e-12)
-        B = SP_DIAGS(inv) @ J
-        dx = None
-        if has_fast_spd and len(eq) >= 1000:
-            eq_solver = CholmodAAtNormalEquationSolver(
-                assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
-            )
-            try:
-                dual, _ = eq_solver.solve(
-                    B.tocsc(),
-                    res[eq] * inv,
-                    return_factor_diag=False,
-                    damping=1.0e-10,
-                    allow_slow_fallback=True,
-                    auto_scale=False,
+    if check.eq_tolerance < err <= 1000.0 * check.eq_tolerance:
+        n_eq_p = int(len(eq))
+        n_x_p = int(x.size)
+        for _eq_pass in range(3):
+            if err <= check.eq_tolerance or err > 1000.0 * check.eq_tolerance:
+                break
+            J = _as_csr_nocopy(jacobian(x))[eq]
+            row_norm = np.sqrt(np.asarray(J.power(2).sum(axis=1)).ravel())
+            inv = 1.0 / np.maximum(row_norm, 1.0e-12)
+            B = SP_DIAGS(inv) @ J
+            rhs_b = res[eq] * inv
+            dx = None
+            if has_fast_spd and n_eq_p >= 1000:
+                eq_solver = CholmodAAtNormalEquationSolver(
+                    assume_fixed_pattern=False, ordering_method="auto", two_level_factorization=True
                 )
-                if np.all(np.isfinite(dual)):
-                    dx = B.T @ dual
-            except Exception:
-                dx = None
-            finally:
-                if hasattr(eq_solver, "_reset_pardiso"):
-                    try:
-                        eq_solver._reset_pardiso()
-                    except Exception:
-                        pass
-        if dx is None:
-            gram = (B @ B.T + 1.0e-10 * SP_EYE(len(eq))).tocsc()
-            try:
-                dual = SP_SPSOLVE(gram, res[eq] * inv, permc_spec="MMD_AT_PLUS_A")
-                dx = B.T @ dual
-            except (RuntimeError, np.linalg.LinAlgError):
-                dx = None
-        if dx is not None and np.max(np.abs(dx)) <= 1.0e-2:
-            candidate = trial(dx)
+                try:
+                    dual, _ = eq_solver.solve(
+                        B.tocsc(),
+                        rhs_b,
+                        return_factor_diag=False,
+                        damping=1.0e-10,
+                        allow_slow_fallback=True,
+                        auto_scale=False,
+                    )
+                    if np.all(np.isfinite(dual)):
+                        dx = B.T @ dual
+                except Exception:
+                    dx = None
+                finally:
+                    if hasattr(eq_solver, "_reset_pardiso"):
+                        try:
+                            eq_solver._reset_pardiso()
+                        except Exception:
+                            pass
+            if dx is None:
+                gram = (B @ B.T + 1.0e-10 * SP_EYE(n_eq_p)).tocsc()
+                try:
+                    dual = SP_SPSOLVE(gram, rhs_b, permc_spec="MMD_AT_PLUS_A")
+                    if np.all(np.isfinite(dual)):
+                        dx = B.T @ dual
+                except (RuntimeError, np.linalg.LinAlgError):
+                    dx = None
+            # 校验线性化等式闭合度 ||r_eq - J dx||_inf：若正规方程因条件数平方导致解失真，切换 Hachtel 增广鞍点系统
+            lin_err = float("inf")
+            if dx is not None and np.all(np.isfinite(dx)):
+                lin_err = float(np.max(np.abs((res[eq] - (J @ dx)) / scales)))
+            if (dx is None) or (not np.isfinite(lin_err)) or (lin_err > 0.25 * err):
+                try:
+                    B_csc = B.tocsc()
+                    K_aug = SP_BMAT(
+                        [
+                            [SP_EYE(n_x_p, format="csc"), B_csc.T],
+                            [B_csc, -1.0e-14 * SP_EYE(n_eq_p, format="csc")],
+                        ],
+                        format="csc",
+                    )
+                    rhs_aug = np.zeros(n_x_p + n_eq_p, dtype=np.float64)
+                    rhs_aug[n_x_p:] = rhs_b
+                    sol_aug = SP_SPSOLVE(K_aug, rhs_aug, permc_spec="MMD_AT_PLUS_A")
+                    if sol_aug is not None and sol_aug.size == (n_x_p + n_eq_p) and np.all(np.isfinite(sol_aug[:n_x_p])):
+                        dx_aug = sol_aug[:n_x_p]
+                        lin_err_aug = float(np.max(np.abs((res[eq] - (J @ dx_aug)) / scales)))
+                        if np.isfinite(lin_err_aug) and (dx is None or lin_err_aug < lin_err):
+                            dx = dx_aug
+                            lin_err = lin_err_aug
+                except Exception:
+                    pass
+            if dx is None or not np.all(np.isfinite(dx)):
+                break
+            dx_inf = float(np.max(np.abs(dx)))
+            if dx_inf <= 0.0 or dx_inf > 2.0e-2:
+                break
             before = cost(res)
-            if (candidate is not None and eq_error(candidate[2]) < err
-                    and cost(candidate[2]) <= before + 1.0e-6 * max(1.0, before)):
-                x, ze, res = candidate
+            accepted_eq_step = False
+            for alpha_eq in (1.0, 0.5, 0.25):
+                step_eq = alpha_eq * dx
+                step_eq_inf = float(np.max(np.abs(step_eq)))
+                if step_eq_inf > 2.0e-2:
+                    continue
+                candidate = trial(step_eq)
+                if candidate is None:
+                    continue
+                cand_err = eq_error(candidate[2])
+                if not (np.isfinite(cand_err) and cand_err < err):
+                    continue
+                cand_cost = cost(candidate[2])
+                # 满足硬约束 c(x)=0 存在合法一阶拉格朗日代价 lambda^T c：
+                # 当状态微移 (<= 2e-3) 且等式闭合入容差或单步显著收缩 (<= 0.5*err) 时，
+                # 允许 1e-3 相对目标微调预算（超低噪声小目标下按每活跃量测 <= 1e-4、封顶 0.25 兜底），避免误拒精确闭合步。
+                if step_eq_inf <= 2.0e-3 and (cand_err <= check.eq_tolerance or cand_err <= 0.5 * err):
+                    n_act_p = int(w_act.size)
+                    cost_budget = max(1.0e-3 * max(1.0, before), min(0.25, 1.0e-4 * float(max(n_act_p, 1))))
+                elif step_eq_inf <= 1.0e-2 and cand_err <= check.eq_tolerance:
+                    cost_budget = 1.0e-4 * max(1.0, before)
+                else:
+                    cost_budget = 1.0e-6 * max(1.0, before)
+                if cand_cost <= before + cost_budget:
+                    x, ze, res = candidate
+                    err = cand_err
+                    accepted_eq_step = True
+                    break
+            if not accepted_eq_step:
+                break
 
     # Only change columns outside the hard rows' structural support. Even
     # derivatives that vanish at a flat start may reappear after a voltage step.
@@ -17368,6 +17431,7 @@ def _polish_electric_projection(
         col_pos_map[columns] = np.arange(columns.size, dtype=np.int32)
     sub_tpl = None
     max_steps = 64
+    max_ext_steps = 128
     dx = np.zeros_like(x)
     diag_buf_p = np.empty(columns.size, dtype=np.float64) if columns.size else None
     inv_full_p = np.empty(columns.size, dtype=np.float64) if columns.size else None
@@ -17378,12 +17442,13 @@ def _polish_electric_projection(
     eq_last = int(eq[-1]) if eq_n > 0 else -1
     polish_stall_streak = 0
     best_polish_drop = float("inf")
+    init_polish_drop: Optional[float] = None
     chord_ready = False
     chord_frozen_steps = 0
     chord_prev_moving: Optional[np.ndarray] = None
     chord_inv: Optional[np.ndarray] = None
     try:
-        for attempt in range(max_steps + 1):
+        for attempt in range(max_ext_steps + 1):
             if not columns.size:
                 break
             if not getattr(H, "has_canonical_format", True):
@@ -17494,7 +17559,15 @@ def _polish_electric_projection(
             before = cost(res) if cur_cost is None else cur_cost
             cur_cost = before
             check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
-            if check.free_relative_drop <= 1.0e-12 or attempt == max_steps:
+            if init_polish_drop is None:
+                init_polish_drop = check.free_relative_drop
+            if check.free_relative_drop <= 1.0e-12 or attempt == max_ext_steps:
+                break
+            if attempt >= max_steps and (
+                check.free_relative_drop <= 1.0e-6
+                or check.free_relative_drop > 1.0e-3
+                or (init_polish_drop > 0.0 and check.free_relative_drop >= 0.95 * init_polish_drop)
+            ):
                 break
             if polish_stall_streak >= 2 and check.free_relative_drop <= 1.0e-8:
                 # 已领先工程验收红线 (1e-6) 两数量级以上，且连续出现边界锯齿/回溯停滞或微幅平台，优雅终止
@@ -17700,10 +17773,86 @@ def _polish_electric_projection(
                     polish_stall_streak = 0
             if not accepted_polish:
                 chord_ready = False
-                i = int(np.argmax(drops))
-                dx.fill(0)
-                dx[columns[i]] = step[i]
-                for factor in (1.0, 0.5, 0.25, 0.125):
+                # 无阻尼联合步（damping=1e-10）回溯失败时，优先尝试 LM 阻尼联合步与全维对角梯度联合步，
+                # 防止弱耦合/近贴墙非线性导致退化为万维单坐标爬行。
+                for lm_damp_p in (1.0e-3, 1.0e-1):
+                    du_lm_p = None
+                    if polish_solver is not None and int(columns.size) >= 800 and not use_lsmr:
+                        try:
+                            inv_full_p.fill(0.0)
+                            inv_full_p[moving] = inv
+                            at_data_lm = (
+                                NATIVE_SCALE_DATA_BY_INDICES(sub_c_new, a_data, inv_full_p)
+                                if (NATIVE_SCALE_DATA_BY_INDICES is not None and IS_NATIVE_KERNELS_AVAILABLE())
+                                else None
+                            )
+                            if at_data_lm is None:
+                                at_data_lm = a_data * inv_full_p[sub_c_new]
+                            B_lm_T = build_canonical_csc_fast(
+                                at_data_lm,
+                                sub_c_new,
+                                a_indptr,
+                                (int(columns.size), int(rows_idx.size)),
+                                has_sorted_indices=True,
+                                has_canonical_format=True,
+                            )
+                            B_lm_T._aat_assembly_version = _next_aat_assembly_version()
+                            rhs_full_p.fill(0.0)
+                            rhs_full_p[moving] = grad[moving] * inv
+                            du_full_lm, _ = polish_solver.solve(
+                                B_lm_T,
+                                rhs_full_p,
+                                return_factor_diag=False,
+                                damping=lm_damp_p,
+                                allow_slow_fallback=False,
+                                auto_scale=False,
+                            )
+                            if du_full_lm.size == int(columns.size) and np.all(np.isfinite(du_full_lm)):
+                                du_lm_p = du_full_lm[moving]
+                        except Exception:
+                            du_lm_p = None
+                    if du_lm_p is None and not use_lsmr:
+                        try:
+                            if B is None:
+                                B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
+                            normal_lm = (B.T @ B + lm_damp_p * SP_EYE(B.shape[1])).tocsc()
+                            du_lm_p = SP_SPSOLVE(normal_lm, grad[moving] * inv, permc_spec="MMD_AT_PLUS_A")
+                        except Exception:
+                            du_lm_p = None
+                    if du_lm_p is not None and np.all(np.isfinite(du_lm_p)):
+                        dx.fill(0.0)
+                        dx[columns[moving]] = inv * du_lm_p
+                        for factor in (1.0, 0.5, 0.25):
+                            candidate = trial(factor * dx)
+                            if candidate is not None:
+                                r_cand = candidate[2]
+                                if (
+                                    eq_n == 0
+                                    or (
+                                        r_cand[eq_first] == eq_v0
+                                        and r_cand[eq_last] == eq_v1
+                                        and np.array_equal(r_cand[eq], res_eq_cur)
+                                    )
+                                ):
+                                    cand_cost = cost(r_cand)
+                                    if cand_cost < before:
+                                        x, ze, res = candidate
+                                        cur_cost = cand_cost
+                                        H = _as_csr_nocopy(jacobian(x))
+                                        accepted_polish = True
+                                        step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
+                                        if check.free_relative_drop <= 1.0e-8 and step_rel_drop_p <= 1.0e-7:
+                                            polish_stall_streak += 1
+                                        else:
+                                            polish_stall_streak = 0
+                                        break
+                        if accepted_polish:
+                            break
+            if not accepted_polish:
+                # 全维对角预条件联合步（零分解开销），同步推进所有活动自由列
+                dx.fill(0.0)
+                dx[columns] = step
+                for factor in (0.5, 0.25, 0.125, 0.0625):
                     candidate = trial(factor * dx)
                     if candidate is not None:
                         r_cand = candidate[2]
@@ -17727,6 +17876,61 @@ def _polish_electric_projection(
                                 else:
                                     polish_stall_streak = 0
                                 break
+            if not accepted_polish:
+                i = int(np.argmax(drops))
+                dx.fill(0)
+                dx[columns[i]] = step[i]
+                best_1d_cand = None
+                best_1d_cost = before
+                # 细粒度单坐标回溯至 5e-4，兼容大残差二阶非线性曲率远大于 GN 对角近似时的微小精确步
+                for factor in (1.0, 0.5, 0.25, 0.125, 0.03125, 0.0078125, 0.001953125, 5.0e-4):
+                    candidate = trial(factor * dx)
+                    if candidate is not None:
+                        r_cand = candidate[2]
+                        if (
+                            eq_n == 0
+                            or (
+                                r_cand[eq_first] == eq_v0
+                                and r_cand[eq_last] == eq_v1
+                                and np.array_equal(r_cand[eq], res_eq_cur)
+                            )
+                        ):
+                            cand_cost = cost(r_cand)
+                            if cand_cost < best_1d_cost:
+                                best_1d_cost = cand_cost
+                                best_1d_cand = candidate
+                                if factor >= 0.125:
+                                    break
+                if best_1d_cand is not None:
+                    x, ze, res = best_1d_cand
+                    cur_cost = best_1d_cost
+                    H = _as_csr_nocopy(jacobian(x))
+                    accepted_polish = True
+                    step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
+                    if check.free_relative_drop <= 1.0e-8 and step_rel_drop_p <= 1.0e-7:
+                        polish_stall_streak += 1
+                    else:
+                        polish_stall_streak = 0
+                elif check.free_relative_drop > 1.0e-6 and abs(float(step[i])) > 0.0:
+                    # 强非线性二阶曲率检验：即使缩至 5e-4 步仍无下降，用真实割线二阶导修正该坐标真实可降幅
+                    probe_f = 1.0e-3
+                    cand_p = trial(probe_f * dx)
+                    if cand_p is not None:
+                        delta_i = float(probe_f * step[i])
+                        dc_i = cost(cand_p[2]) - before
+                        g_i = float(grad[i])
+                        # J(x + d) - J(x) = -g_i * d + 0.5 * H_ii_true * d^2  =>  H_ii_true = 2*(dc + g_i*d)/d^2
+                        h_true = 2.0 * (dc_i + g_i * delta_i) / max(delta_i * delta_i, 1.0e-30)
+                        if np.isfinite(h_true) and h_true > max(float(diag[i]), 1.0e-12):
+                            true_drop_i = (0.5 * g_i * g_i / h_true) / max(1.0, before)
+                            if true_drop_i < check.free_relative_drop:
+                                # 用真实曲率重算当前最大可降幅，仅替换受非线性高曲率主导的坐标估计
+                                other_drops = drops.copy()
+                                other_drops[i] = 0.0
+                                check.free_relative_drop = max(
+                                    float(true_drop_i),
+                                    float(np.max(other_drops, initial=0.0) / max(1.0, before)),
+                                )
             if not accepted_polish:
                 break
     finally:

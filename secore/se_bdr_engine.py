@@ -3118,10 +3118,14 @@ def finalize_masked_electric_result(
         "measurements": sliced_measurements,
         "observability": obs,
         "measurement_table": sliced_table,
-        # 透传收敛质量分级信息（末步修正量、容差与接受判据标签）
+        # 透传收敛质量分级信息（末步修正量、容差、接受判据标签及终端流形投影诊断）
         "final_step_rel": float(getattr(cur_res, "final_step_rel", float("nan"))),
         "convergence_tol": float(getattr(cur_res, "convergence_tol", float("nan"))),
         "stall_accepted": getattr(cur_res, "stall_accepted", None),
+        "projection_max_correction": float(getattr(cur_res, "projection_max_correction", 0.0) or 0.0),
+        "projection_eq_error": getattr(cur_res, "projection_eq_error", None),
+        "projection_eq_tolerance": getattr(cur_res, "projection_eq_tolerance", None),
+        "projection_free_relative_drop": float(getattr(cur_res, "projection_free_relative_drop", 0.0) or 0.0),
     }
     if sliced_plan_tables is not None:
         res_kwargs["measurement_plan_tables"] = sliced_plan_tables

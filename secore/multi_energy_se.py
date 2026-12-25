@@ -11091,12 +11091,24 @@ class MultiEnergyEstimatorMixin:
                             _post_max_v_gm = float(np.max(_tr_gm.x[v_cols_me]))
                             if _dom_max_v_gm <= 1.25 and _post_max_v_gm >= 1.45:
                                 _v_collapse_gm = True
+                    _pre_obs_ok_gm = bool(
+                        result is not None
+                        and result.observability is not None
+                        and bool(result.observability.observable)
+                    )
+                    _tr_obs_ok_gm = (
+                        (not _pre_obs_ok_gm)
+                        or _tr_gm is None
+                        or _tr_gm.observability is None
+                        or bool(_tr_gm.observability.observable)
+                    )
                     _ok_gm = (
                         _tr_gm is not None
                         and _tr_gm.x is not None
                         and np.all(np.isfinite(_tr_gm.x))
                         and np.isfinite(_tr_obj_gm)
                         and (not _v_collapse_gm)
+                        and _tr_obs_ok_gm
                         and (
                             (not np.isfinite(_ref_obj_gm))
                             or _tr_obj_gm < 0.88 * _ref_obj_gm

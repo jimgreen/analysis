@@ -14182,8 +14182,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 and max_correction < 1e-3
                 and cur_rhs_inf > damped_kkt_tol
             ):
-                if cur_rhs_inf < 0.85 * curv_stagnation_best_g:
-                    curv_stagnation_best_g = cur_rhs_inf
+                _curv_obj_rel = abs(float(objective_change)) / max(abs(float(previous_objective)), 1.0)
+                if cur_rhs_inf < 0.85 * curv_stagnation_best_g or _curv_obj_rel >= 1.0e-4:
+                    curv_stagnation_best_g = min(curv_stagnation_best_g, cur_rhs_inf)
                     curv_stagnation_streak = 0
                 else:
                     curv_stagnation_streak += 1
