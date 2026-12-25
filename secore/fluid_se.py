@@ -4673,7 +4673,7 @@ class FluidStateEstimator:
             phys_ev = _phys_state
             if need_src_ev and phys_ev.get("source_flow") is None:
                 # 主评价已算完势能与管流，端点评价仅缺 source_flow 时就地补算写回缓存，避免重算全网物理状态
-                src_fl_add, _ = self._compute_source_flows_and_derivative_slices(
+                src_fl_add, _ = self._source_flow_and_derivative_slices(
                     x, phys_ev["flow"], None, need_derivative=False
                 )
                 phys_ev["source_flow"] = src_fl_add

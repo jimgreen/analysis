@@ -7615,6 +7615,12 @@ def compute_adaptive_bad_threshold(
                 ref_norm_med = _fast_median_1d(deatt_use_ref) if deatt_use_ref.size > 0 else 0.0
                 sp_med_self = _fast_median_1d(sp_deatt_vals) if sp_deatt_vals.size >= 3 else ref_norm_med
                 bg_med_sp = min(ref_norm_med, sp_med_self) if sp_deatt_vals.size >= 3 else ref_norm_med
+                # 泛化高权稀疏桶断层反掩蔽：当稀疏高权桶样本数略超 4（如 5~20 条）但最大值显著高于桶自身中位数
+                # 及同组基准中位数（明确存在单/少数高权霸主坏表，而非整桶普遍高噪）时，防止低权残差放大将元凶吞没。
+                has_hi_w_outlier_gap = bool(
+                    is_hi_w_sp.any()
+                    and max_norm_sp >= max(2.5 * tau_scale, 3.5 * max(sp_med_self, 1.0), 3.5 * max(ref_norm_med, 1.0))
+                )
                 if (
                     (float(np.max(sp_scale)) > 12.0 or float(np.max(thr_sp)) > 0.40 * max_norm_sp)
                     and max_norm_sp >= max(15.0 * tau_scale, 2.5 * max(bg_med_sp, 1.0))
@@ -7626,15 +7632,23 @@ def compute_adaptive_bad_threshold(
                     thr_sp = np.minimum(thr_sp, anti_mask_sp)
                     sp_scale = np.minimum(sp_scale, anti_mask_sp / max(tau_scale, 1.0e-9))
                 elif (
-                    has_hi_w_isolated
+                    (has_hi_w_isolated or has_hi_w_outlier_gap)
                     and max_norm_sp >= 2.5 * tau_scale
                     and bool((is_hi_w_sp & (thr_sp > 0.60 * max_norm_sp)).any())
                 ):
-                    hi_cap_vec = np.full(n_sp_cnt, max(tau_scale, 0.40 * max_norm_sp), dtype=np.float64)
+                    hi_floor_sp = (
+                        max(tau_scale, 0.45 * max_norm_sp, 2.5 * sp_med_self)
+                        if (has_hi_w_outlier_gap and not has_hi_w_isolated)
+                        else max(tau_scale, 0.40 * max_norm_sp)
+                    )
+                    hi_cap_vec = np.full(n_sp_cnt, hi_floor_sp, dtype=np.float64)
                     if sc_p_ref is not None and sc_p_ref > 0.0:
                         hi_cap_vec = np.minimum(
                             hi_cap_vec,
-                            np.maximum(tau_scale, tau_scale * np.maximum(1.0, sc_p_ref * sp_sqrt_w * 1.5)),
+                            np.maximum(
+                                max(tau_scale, 2.5 * sp_med_self) if (has_hi_w_outlier_gap and not has_hi_w_isolated) else tau_scale,
+                                tau_scale * np.maximum(1.0, sc_p_ref * sp_sqrt_w * 1.5),
+                            ),
                         )
                     hi_cap_vec = np.maximum(tau_scale, hi_cap_vec)
                     thr_sp = np.where(is_hi_w_sp, np.minimum(thr_sp, hi_cap_vec), thr_sp)
@@ -8648,27 +8662,38 @@ def compute_adaptive_bad_threshold(
                 else np.full(s0_vec.size, 0.5, dtype=np.float64)
             )
             mu_bm = _mu_u[bm_idx] if _mu_u is not None else None
-            phys_floor_u = (
-                np.maximum(1.0e-3, 1.0e-3 * mu_bm)
-                if mu_bm is not None
-                else np.full(s0_vec.size, 1.0e-3, dtype=np.float64)
+            _z_abs_bm = (
+                np.where(np.isfinite(_zv_u[bm_idx]), np.abs(_zv_u[bm_idx]), 0.0)
+                if _has_mu_u
+                else np.zeros(s0_vec.size, dtype=np.float64)
             )
+            # 率变量（如配网支路 P/Q/I）在 100 MVA 系统基准下正常幅值可低至 1e-4~0.05 p.u.，
+            # 采用同桶 75% 实测幅值作为自适应参考底尺（高压大网 >=1.0 时自动退化为 1.0 零扰动），
+            # 避免硬编码 1.0 p.u. 将低压/中压配网 20σ 坏数据相对偏差稀释至 < 0.08 导致漏检。
+            rate_ref_floor_u = 1.0
+            if is_rate_u and mu_bm is not None and mu_bm.size > 0:
+                mag_bm_all = np.maximum(mu_bm, _z_abs_bm)
+                q75_mag_u = _fast_percentile_scalar(mag_bm_all, 75.0)
+                rate_ref_floor_u = min(1.0, max(q75_mag_u, 1.0e-3))
+            ref_mag_bm = (
+                np.maximum(np.maximum(mu_bm, _z_abs_bm), rate_ref_floor_u if is_rate_u else 1.0)
+                if mu_bm is not None
+                else np.ones(s0_vec.size, dtype=np.float64)
+            )
+            if is_rate_u and rate_ref_floor_u < 0.5 and mu_bm is not None:
+                phys_floor_u = np.maximum(1.5e-3 * rate_ref_floor_u, np.maximum(1.0e-4, 5.0e-3 * mu_bm))
+            else:
+                phys_floor_u = (
+                    np.maximum(1.0e-3, 1.0e-3 * mu_bm)
+                    if mu_bm is not None
+                    else np.full(s0_vec.size, 1.0e-3, dtype=np.float64)
+                )
             floor_norm_u = (phys_floor_u * sw_bm) / np.sqrt(s_bm)
             tau_nom_floor_u = max(0.45, 0.15 * tau_base)
             raw_r_bm = (
                 np.abs(res_vec_safe[bm_idx])
                 if res_vec_safe is not None
                 else (norm_bm_u / np.maximum(sw_bm, 1.0e-12))
-            )
-            _z_abs_bm = (
-                np.where(np.isfinite(_zv_u[bm_idx]), np.abs(_zv_u[bm_idx]), 0.0)
-                if _has_mu_u
-                else np.zeros(s0_vec.size, dtype=np.float64)
-            )
-            ref_mag_bm = (
-                np.maximum(np.maximum(mu_bm, _z_abs_bm), 1.0)
-                if mu_bm is not None
-                else np.ones(s0_vec.size, dtype=np.float64)
             )
             _red_ok_bm = (
                 (rel_red_c[bm_idx] >= 0.35)
@@ -8696,6 +8721,63 @@ def compute_adaptive_bad_threshold(
                 & _w_ok_bm
                 & _weak_gap_ok_u
             )
+            # 深欠标定配网强离群峰（标称权重比真实方差小 400x+，即 eff_sig_u <= 0.05）：
+            # 正常背景残差仅 ~0.001~0.03，注入 10σ~30σ 坏数据虽远超严格 FWER 学生化门限 thr_stu，
+            # 但绝对 norm 落在 [0.015, 0.45) 被 0.45 死地板截杀。在满足高冗余、显著相对物理偏差及
+            # >= max(1.15*thr_stu, 7.5*sig_row_u) 与 >= 4*q85 断层护栏下解除 0.45 死地板精准检出。
+            _deep_rel_gate = 0.30 if is_rate_u else 0.05
+            _deep_phys_min = (
+                np.maximum(1.5e-3 * rate_ref_floor_u, 1.0e-4)
+                if is_rate_u
+                else 0.04
+            )
+            deep_under_spike_u = np.zeros(s0_vec.size, dtype=bool)
+            # 率变量仅在低标幺幅值配网桶 (rate_ref_floor_u < 0.25) 且深欠标定 (eff_sig_u <= 0.05) 时解除 0.45 硬地板，
+            # 高压输电网 (rate_ref_floor_u >= 0.25) 严格保持原 FWER 孤峰地板零扰动；势变量在深欠标定 (eff_sig_u <= 0.05) 时生效。
+            # 分层剥离护栏：若本桶或全网仍存在标称级大粗差涂抹 (max_norm >= 0.75 * tau_base)，优先在标称/常规欠标定层剥离大粗差，
+            # 严禁过早压低深欠标定门限引发连带涂抹误删。
+            _no_large_smear_u = bool(
+                (not np.any(valid)) or (float(np.max(norm_arr[valid])) < 0.75 * tau_base)
+            )
+            _allow_deep_under = (
+                (rel_red_c is not None)
+                and _no_large_smear_u
+                and (eff_sig_u <= 0.05)
+                and ((not is_rate_u) or (rate_ref_floor_u < 0.25))
+            )
+            _deep_thr_gate = np.maximum(
+                (1.30 if is_rate_u else 1.15) * thr_stu,
+                (9.0 if is_rate_u else 7.5) * np.maximum(sig_row_u, 1.0e-9),
+            )
+            if _allow_deep_under:
+                if is_rate_u:
+                    _deep_red_ok = _red_ok_bm
+                    _deep_eff_r = raw_r_bm
+                else:
+                    # 低压高阻配网中电压表权重远高于单条电缆导纳，真实非关键坏电压的灵敏度 S_ii 常落在 [0.02, 0.35)，
+                    # 原始残差 |r_i| = S_ii * |Δz| 被严重压缩。改用留一法反推物理偏差 |r_i| / S_ii 精准还原真实电压粗差，
+                    # 同时对高杠杆行 (S_ii < 0.35) 要求更严格统计断层 (>= 10σ) 防止支路涂抹误触发。
+                    _s_raw_pot = (
+                        np.clip(rel_red_c[bm_idx], 0.0, 1.0)
+                        if rel_red_c is not None
+                        else np.full(s0_vec.size, 0.5, dtype=np.float64)
+                    )
+                    _deep_red_ok = _s_raw_pot >= 0.02
+                    _deep_eff_r = raw_r_bm / np.maximum(_s_raw_pot, 0.02)
+                    _deep_thr_gate = np.where(
+                        _s_raw_pot >= 0.35,
+                        _deep_thr_gate,
+                        np.maximum(_deep_thr_gate, 10.0 * np.maximum(sig_row_u, 1.0e-9)),
+                    )
+                deep_under_spike_u = (
+                    (norm_bm_u >= _deep_thr_gate)
+                    & (norm_bm_u >= floor_norm_u)
+                    & (norm_bm_u >= 4.0 * max(q85_bm_u, 1.0e-12))
+                    & (_deep_eff_r >= _deep_phys_min)
+                    & ((_deep_eff_r / ref_mag_bm) >= _deep_rel_gate)
+                    & _deep_red_ok
+                    & _w_ok_bm
+                )
             n_sp_u = int(np.count_nonzero(extreme_spike_u))
             cap_sp_u = max(3, int(0.05 * s0_vec.size))
             if n_sp_u > cap_sp_u:
@@ -8722,16 +8804,21 @@ def compute_adaptive_bad_threshold(
             eff_floor_u = np.where(
                 extreme_spike_u,
                 np.maximum(floor_norm_u, 0.95 * _tau_sp_floor_u),
-                np.maximum(floor_norm_u, non_sp_floor_u),
+                np.where(
+                    deep_under_spike_u,
+                    np.maximum(floor_norm_u, 0.98 * _deep_thr_gate),
+                    np.maximum(floor_norm_u, non_sp_floor_u),
+                ),
             )
             thr_row_u = np.minimum(tau_scale, np.maximum(thr_stu, eff_floor_u))
             thr_row_u = np.where(_w_ok_bm, thr_row_u, tau_scale)
             above_u_mask = norm_bm_u > thr_row_u
             n_above_u = int(np.count_nonzero(above_u_mask))
+            has_any_spike_u = bool(np.any(extreme_spike_u) or np.any(deep_under_spike_u))
             _sub_cluster_smear_u = (
                 is_rate_u
                 and n_above_u >= 6
-                and (not bool(np.any(extreme_spike_u)))
+                and (not has_any_spike_u)
                 and max_bm_u < 0.65 * tau_base
             )
             if (
@@ -8740,7 +8827,7 @@ def compute_adaptive_bad_threshold(
                     is_rate_u
                     and (
                         n_above_u >= 6
-                        or (n_above_u >= 1 and (not bool(np.any(extreme_spike_u))) and max_bm_u < 0.75 * tau_base)
+                        or (n_above_u >= 1 and (not has_any_spike_u) and max_bm_u < 0.75 * tau_base)
                     )
                     and max_bm_u < tau_base
                     and max_bm_u <= 3.0 * max(q75_bm_u, 1.0e-12)
@@ -9291,8 +9378,18 @@ def apply_ac_jacobian_potential_to_flow_envelope(
     if int(np.count_nonzero(ac_v_mask)) < 8:
         return per_row_thr
 
+    # 仅当非零残差测点占主体（>=25%）且中位数达标称级（>=0.45）时才过滤零残差死区，
+    # 严禁在欠标定配网中把 98% 正常低残差电压表剔除而误用 2% 坏电压表估算电压本底噪声 sigma_v_ac。
+    n_av_all = int(np.count_nonzero(ac_v_mask))
     ac_v_pos = ac_v_mask & (normalized > 2.5e-2)
-    ac_v_use = ac_v_pos if int(np.count_nonzero(ac_v_pos)) >= 8 else ac_v_mask
+    n_av_pos = int(np.count_nonzero(ac_v_pos))
+    if (
+        n_av_pos >= max(8, (n_av_all + 3) // 4)
+        and _fast_median_1d(np.asarray(normalized[ac_v_pos], dtype=np.float64)) >= 0.45
+    ):
+        ac_v_use = ac_v_pos
+    else:
+        ac_v_use = ac_v_mask
     norm_av = np.asarray(normalized[ac_v_use], dtype=np.float64)
     if leverage is not None and int(np.asarray(leverage).size) == n_rows:
         s_av = np.clip(
@@ -9366,16 +9463,46 @@ def apply_ac_jacobian_potential_to_flow_envelope(
                 gam_v = float(DEFAULT_RESIDUAL_SHRINKAGE_GAMMA)
                 eta_v_all = np.sqrt(s_v_all / np.maximum((1.0 - gam_v) * s_v_all + gam_v, 1.0e-12))
                 norm_v_deatt = norm_v_all / np.maximum(eta_v_all, 0.25)
+                s_v_bg = float(robust_half_normal_scale(norm_v_deatt))
+                # 在高阻配网中低 S_vv 电压表残差与低噪率变量凸组合混叠会低估真实电压本底尺度 s_V，
+                # 取高冗余电压子集 (S_vv >= 0.50, n >= 24) 无偏还原电压通道真实本底噪声。
+                _hi_sv = s_v_all >= 0.50
+                if int(np.count_nonzero(_hi_sv)) >= 24:
+                    _s_v_hi = float(robust_half_normal_scale(norm_v_deatt[_hi_sv]))
+                    if np.isfinite(_s_v_hi) and _s_v_hi > s_v_bg:
+                        s_v_bg = _s_v_hi
             else:
                 norm_v_deatt = norm_v_all
-            s_v_bg = float(robust_half_normal_scale(norm_v_deatt))
+                s_v_bg = float(robust_half_normal_scale(norm_v_deatt))
             v_thr_vals = np.asarray(out_thr[ac_v_mask], dtype=np.float64)
             v_thr_fin = v_thr_vals[np.isfinite(v_thr_vals) & (v_thr_vals > 0.0) & (v_thr_vals < float(eff_threshold) - 1.0e-9)]
-            # eff_threshold 已由上层经 FWER 校正，直接复用其下界避免二次叠加 2*log(n/10) 导致中等粗差漏检
-            fwer_u = max(float(eff_threshold), 4.2)
-            tau_pot_v = float(s_v_bg * fwer_u) if (np.isfinite(s_v_bg) and s_v_bg > 1.0e-5) else 0.0
-            if v_thr_fin.size > 0:
-                tau_pot_v = max(tau_pot_v, float(np.median(v_thr_fin)))
+            # eff_threshold 已由上层经 FWER 校正，直接复用其下界避免二次叠加 2*log(n/10) 导致中等粗差漏检；
+            # 当电压本底处于深欠标定态 (s_v_bg < 0.08) 时严格以真实本底学生化界 s_v_bg * fwer_u 传播，
+            # 严禁将电压行人为名义地板 (0.45) 误作真实电压方差传播进支路潮流导致配网 20σ 粗差大面积漏检。
+            _deep_clean_v = (
+                np.isfinite(s_v_bg)
+                and s_v_bg < 0.05
+                and float(np.max(norm_v_all)) < 0.75 * float(eff_threshold)
+                and float(np.max(np.asarray(normalized[r_idx], dtype=np.float64))) < 0.75 * float(eff_threshold)
+            )
+            # 若本轮电压通道已检出待剥离的坏电压元凶，则先剥离坏电压，暂停本轮压低率变量名义地板，
+            # 防止坏电压向周边多条正常低阻抗/配网支路涂抹引发连坐误删。
+            _has_active_v_bad = bool(
+                np.any(
+                    np.isfinite(v_thr_vals)
+                    & (v_thr_vals > 0.0)
+                    & (norm_v_all > v_thr_vals)
+                )
+            )
+            if _deep_clean_v and (not _has_active_v_bad):
+                _n_rate_fwer = math.sqrt(2.0 * math.log(max(float(r_idx.size), 100.0) / 0.01))
+                fwer_u = max(float(eff_threshold), 4.2, _n_rate_fwer)
+                tau_pot_v = float(s_v_bg * fwer_u) if (np.isfinite(s_v_bg) and s_v_bg > 1.0e-5) else 0.0
+            else:
+                fwer_u = max(float(eff_threshold), 4.2)
+                tau_pot_v = float(s_v_bg * fwer_u) if (np.isfinite(s_v_bg) and s_v_bg > 1.0e-5) else 0.0
+                if v_thr_fin.size > 0:
+                    tau_pot_v = max(tau_pot_v, float(np.median(v_thr_fin)))
             tau_pot_v = min(float(eff_threshold), tau_pot_v)
             r_u = r_idx[under_r_mask]
             cur_u = np.asarray(out_thr[r_u], dtype=np.float64)

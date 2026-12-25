@@ -6609,7 +6609,7 @@ class HybridPowerFlowCalc:
                     switch=dc_result["switch"],
                     breaker=dc_result["break"],
                     dcdc=dc_result["dcdc"],
-                    node_lookup=self.dc_calc._build_node_lookup(),
+                    node_lookup=self.dc_calc._alive_node_lookup_array(),
                 )
 
         self._write_skipped_results_to_network()

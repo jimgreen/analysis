@@ -835,7 +835,32 @@ def prefilter_electric_measurements(
 
             if np.any(ac_curr) and (i_ac_min is not None or i_max is not None):
                 rows_ac = np.flatnonzero(ac_curr)
-                bad_ac = _check_bounds_violation(value[rows_ac], i_ac_min, i_max)
+                vals_ac = value[rows_ac]
+                # 轻载交流馈线电流幅值接近 0 时，正常零点加性高斯噪声会产生微弱负读数（如 -0.002 p.u.）。
+                # 当使用默认非负下界 (i_ac_min == 0.0) 且表内交流电流整体处于轻载零点分布
+                # （中位幅值 <= 0.05 p.u. 且至少 20% 存在 [0, 0.02] p.u. 正常极轻载电流）时，
+                # 对 [-0.02, 0.0) 内的微弱零点负噪声原位钳位至 0.0 保留参与 WLS，仅拦截 < -0.02 p.u. 负电流粗差；
+                # 对重载高压网的孤立负电流仍严格按 < 0.0 拦截。
+                eff_i_ac_min = i_ac_min
+                if i_ac_min is not None and i_ac_min == 0.0:
+                    fin_ac = vals_ac[np.isfinite(vals_ac)]
+                    if (
+                        fin_ac.size > 0
+                        and float(np.median(np.abs(fin_ac))) <= 0.05
+                        and int(np.count_nonzero((fin_ac >= 0.0) & (fin_ac <= 0.02))) >= max(1, int(0.20 * fin_ac.size))
+                    ):
+                        eff_i_ac_min = -0.02
+                        tiny_neg = np.isfinite(vals_ac) & (vals_ac < 0.0) & (vals_ac >= eff_i_ac_min)
+                        if np.any(tiny_neg):
+                            tiny_rows = rows_ac[tiny_neg]
+                            if value.flags.writeable:
+                                value[tiny_rows] = 0.0
+                            else:
+                                table.value = np.array(value, dtype=np.float64, copy=True)
+                                value = table.value
+                                value[tiny_rows] = 0.0
+                            vals_ac = value[rows_ac]
+                bad_ac = _check_bounds_violation(vals_ac, eff_i_ac_min, i_max)
                 if np.any(bad_ac):
                     bad_rows = rows_ac[bad_ac]
                     valid[bad_rows] = False

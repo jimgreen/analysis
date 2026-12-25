@@ -18519,8 +18519,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if (cur_row_thr is not None and 0 <= rp_a < cur_row_thr.size)
                         else float(threshold)
                     )
-                    eff_rn_a = rn_a * (float(threshold) / rt_a) if rt_a > float(threshold) else rn_a
-                    floor_a_use = min(cur_ext_floor, ext_norm_floor) if rt_a > float(threshold) else cur_ext_floor
+                    if rt_a > float(threshold):
+                        eff_rn_a = rn_a * (float(threshold) / rt_a)
+                        floor_a_use = min(cur_ext_floor, ext_norm_floor)
+                    elif 0.0 < rt_a < float(threshold) - 1.0e-9 and (not _is_critical_leverage_row(rp_a)):
+                        # 欠标定下调桶：按等效学生化倍率折算回标称 z-score 尺度，使配网坏数据风暴可一致触发弹性上限扩展
+                        eff_rn_a = rn_a * (float(threshold) / rt_a)
+                        floor_a_use = max(cur_ext_floor, ext_norm_floor, 1.5 * float(threshold))
+                    else:
+                        eff_rn_a = rn_a
+                        floor_a_use = cur_ext_floor
                     if eff_rn_a >= floor_a_use:
                         return True
                     return bool(
