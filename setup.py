@@ -1,6 +1,6 @@
 """支持可选跨平台 C++17/OpenMP 原生微内核（``secore._native``）的打包脚本。
 
-- Windows（MSVC）：使用 ``/O2 /std:c++17 /openmp``（通用 x86_64 指令集，兼容 Intel / AMD）；
+- Windows（MSVC）：使用 ``/O2 /std:c++17 /openmp /utf-8``（通用 x86_64 指令集，兼容 Intel / AMD 及中文 Windows 代码页 936）；
 - Linux / macOS（GCC / Clang）：使用 ``-O3 -std=c++17 -fopenmp``（兼容 x86_64 / ARM64）；
 - 扩展标记为 ``optional=True``，无编译器的目标环境仍可顺利完成安装并自动回退纯 Python 实现。
 """
@@ -32,7 +32,8 @@ class _OptionalBuildExt(build_ext):
         ctype = self.compiler.compiler_type
         for ext in self.extensions:
             if ctype == "msvc":
-                ext.extra_compile_args = ["/O2", "/std:c++17", "/openmp"]
+                # 强制 /utf-8：避免中文 Windows（代码页 936）下将 UTF-8 中文注释误解码并吞掉后续换行符引发 C4819 / 语法错误
+                ext.extra_compile_args = ["/O2", "/std:c++17", "/openmp", "/utf-8"]
             elif ctype == "mingw32":
                 # Windows 便携 MinGW-w64 GCC：编译选项与 Linux GCC 完全一致；
                 # 链接时 -static 静态并入 libgomp/libstdc++/libgcc/libwinpthread，

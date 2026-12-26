@@ -39,3 +39,10 @@ def test_loaded_native_module_matches_source_when_enabled() -> None:
     if nk.is_native_kernels_available():
         ok, reason = nk.check_native_source_match(nk._NATIVE_MOD)
         assert ok, reason
+
+
+def test_setup_msvc_enables_utf8_source_charset() -> None:
+    """setup.py 的 MSVC 分支必须显式传入 /utf-8，防止中文 Windows（代码页 936）编译 UTF-8 源码报错。"""
+    setup_path = Path(nk.__file__).resolve().parent.parent / "setup.py"
+    src = setup_path.read_text(encoding="utf-8")
+    assert '"/utf-8"' in src or "'/utf-8'" in src

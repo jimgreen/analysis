@@ -59,7 +59,7 @@ pip install -e .
 python setup.py build_ext --inplace          # 自动使用 -O3 -std=c++17 -fopenmp
 
 # Windows，MSVC Build Tools（需管理员安装）
-python setup.py build_ext --inplace          # /O2 /std:c++17 /openmp
+python setup.py build_ext --inplace          # /O2 /std:c++17 /openmp /utf-8
 
 # Windows，免管理员便携 GCC（与 Linux 相同的编译选项，静态链接运行时，无需随包 DLL）
 # 1) 下载并解压 WinLibs UCRT 版（例如 winlibs-x86_64-posix-seh-gcc-*-mingw-w64ucrt-*.zip）
