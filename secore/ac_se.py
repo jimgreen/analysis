@@ -16333,7 +16333,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
         if (
             est_res is None
             or not bool(est_res.converged)
+            or bool(getattr(est_res, "_robust_reweighted_converged", False))
             or est_res.x is None
+            or not np.all(np.isfinite(est_res.x))
             or not np.isfinite(float(est_res.objective))
         ):
             return est_res
@@ -16364,7 +16366,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 value_override=value_override,
                 anom_mode="low_only",
             )
-            if built_low is not None:
+            if built_low is not None and not np.array_equal(built_low[1], built[1]):
                 candidates.append(built_low)
 
         snap_gh = snapshot_electric_bdr_runtime(self)
@@ -16421,6 +16423,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             flip_res.observability = est_res.observability
                         accepted_gh = True
                         return flip_res
+                if (
+                    cand_i == 0
+                    and (
+                        flip_res is None
+                        or (
+                            not bool(flip_res.converged)
+                            and float(getattr(flip_res, "max_correction", float("inf"))) > 0.5
+                        )
+                    )
+                ):
+                    break
             return est_res
         finally:
             self._in_ac_ghost_escape = False
@@ -18081,6 +18094,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
         def _prioritize_unconverged_candidates(cands: List[BadDataItem]) -> List[BadDataItem]:
             return prioritize_electric_bdr_candidates(cands, result, masked_weights, n_base, threshold, cur_row_thr)
 
+        failed_flat_zi_mask_sigs: set = set()
+
         def _try_ac_secant_convexification(
             *,
             for_bdr_recovery: bool = False,
@@ -18141,6 +18156,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 )
 
             def _run_flat_zi_secant() -> Tuple[bool, EstimateResult, Optional[np.ndarray]]:
+                # 纯平启动 + 原始 base_weights 的割线+零注入同伦仅依赖 active_mask；
+                # 同一 active_mask 下已证失败时直接幂等跳过，避免终段温/平重启后机械重跑数百步。
+                import hashlib
+
+                _mask_sig_fz = (
+                    int(np.count_nonzero(active_mask)),
+                    hashlib.blake2b(np.ascontiguousarray(active_mask, dtype=np.bool_).tobytes(), digest_size=8).digest(),
+                )
+                if _mask_sig_fz in failed_flat_zi_mask_sigs:
+                    return False, result, None
                 # 从纯净平启动执行割线+零注入同伦时，屏蔽贴墙自救阶段可能产生的伪量测误提权/电压改值，
                 # 防止高压重载区真实高电压节点被强提权至 w=10 的 V=1.0 伪量测锁死不收敛
                 w_clean_zi = np.where(active_mask, base_weights, 0.0)
@@ -18194,6 +18219,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 )
                 if ok_fz:
                     res_fz._flat_restarted_secant = True
+                else:
+                    failed_flat_zi_mask_sigs.add(_mask_sig_fz)
                 return ok_fz, res_fz, (w_clean_zi if ok_fz else None)
 
             ok_sec = False
@@ -19806,7 +19833,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 ),
                 _shared_aat_plan=shared_aat_plan,
                 _skip_terminal_alm=True,
-                _max_iter_cap=int(self.max_iter),
+                _max_iter_cap=min(int(self.max_iter), 80),
                 _allow_bdr_coarse_stop=False,
             ),
             snapshot_fn=_snap_ac_ra,

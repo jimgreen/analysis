@@ -7651,8 +7651,229 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         hyb_homotopy_restart_done = False
         hyb_frozen_polish_count = 0
         hyb_last_polish_iter = -100
+        hyb_polish_stall_count = 0
+        hyb_dc_hot_tried = False
         hyb_micro_damp_streak = 0
         hyb_micro_damp_resets = 0
+
+        def _try_hyb_dc_hot_escape(
+            *,
+            cur_converged: bool,
+            require_strict_converged: bool = False,
+        ) -> Optional[EstimateResult]:
+            """交直流混联平启动伪局部极小值检测与 2 步 Huber-IRLS 交流凸相角 + 清洗实测电压热启逃逸。
+
+            支持在首次平启动高残差深度停滞时于主循环中段提前尝试一次（严格要求收敛且目标大幅下降才采纳），
+            或在主循环结束后执行兜底逃逸；全程带幂等标志 ``hyb_dc_hot_tried``，失败时原子回滚运行时快照。
+            """
+            nonlocal hyb_dc_hot_tried, H, final_quantities_current, factor_is_current_weights
+            nonlocal last_factor_x_disp, wb_solver
+            hyb_tbl_esc = getattr(measurements, "table", None)
+            if (
+                hyb_dc_hot_tried
+                or self._in_hyb_dc_hot_escape
+                or not self.flat_start
+                or x0 is not None
+                or a_cols.size < 20
+                or not np.isfinite(objective)
+                or float(objective) <= 1.0
+                or hyb_tbl_esc is None
+                or int(hyb_tbl_esc.idx.size) != n_meas
+            ):
+                return None
+            _he_dt = np.asarray(hyb_tbl_esc.device_type_code, dtype=np.int16)
+            _he_mt = np.asarray(hyb_tbl_esc.meas_type_code, dtype=np.int16)
+            _he_st = measurement_table_status_code(hyb_tbl_esc)
+            _he_real = (
+                (weight > 0.5)
+                & (_he_st != MEAS_STATUS_PSEUDO)
+                & (~np.isin(_he_dt, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+            )
+            _n_he_real = int(np.count_nonzero(_he_real))
+            _v_he_cur = x[v_cols] if v_cols.size else np.empty(0)
+            _he_low_v = bool(_v_he_cur.size and float(np.min(_v_he_cur)) < 0.78)
+            _he_big_a = bool(a_cols.size and float(np.max(np.abs(x[a_cols]))) > 1.15)
+            _he_u_real = np.sqrt(weight[_he_real]) * np.abs(residual[_he_real]) if _n_he_real > 0 else np.empty(0)
+            _he_max_u = float(np.max(_he_u_real)) if _he_u_real.size else 0.0
+            _he_dof = max(1, int(np.count_nonzero(weight > 0.0)) - int(self.n_state))
+            _he_jdof = (2.0 * float(objective)) / float(_he_dof)
+            _he_res_anom = bool(_he_max_u > 3.5 or _he_jdof > 0.05)
+            _he_v_collapse = bool(_v_he_cur.size and float(np.min(_v_he_cur)) < 0.60)
+            _he_burst = bool(
+                _he_u_real.size >= 50
+                and _he_max_u > 8.0
+                and int(np.count_nonzero(_he_u_real > 3.5)) >= 6
+            )
+            if require_strict_converged:
+                if not (_he_burst or _he_v_collapse or _he_jdof > 0.05 or ((_he_low_v or _he_big_a) and _he_res_anom)):
+                    return None
+            else:
+                if not ((not cur_converged) or _he_burst or _he_v_collapse or ((_he_low_v or _he_big_a) and _he_res_anom)):
+                    return None
+            hyb_dc_hot_tried = True
+            try:
+                if H is not None and is_sparse_matrix(H):
+                    H = clone_csr_data_shallow(H)
+                _hyb_esc_snap = snapshot_electric_bdr_runtime(self)
+                _hyb_esc_adopted = False
+                try:
+                    x_hyb_hot = self.initial_state(flat=True)
+                    z_h0 = np.empty_like(z_est)
+                    self.evaluate(x_hyb_hot, measurements, out=z_h0)
+                    H_h0 = self.jacobian_sparse(x_hyb_hot, measurements)
+                    if is_sparse_matrix(H_h0):
+                        H_h0_csr = H_h0.tocsr()
+                        # 1) 基于雅可比结构直接定位交直流节点电压测点对应的唯一电压状态列，中位数清洗注入
+                        v_col_set = set(int(c) for c in v_cols.tolist())
+                        v_lo_hyb = max(0.80, float(v_min_bound))
+                        v_hi_hyb = min(1.25, float(v_max_bound))
+                        v_rows_h = np.flatnonzero(
+                            np.isin(_he_mt, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
+                            & (_he_st != MEAS_STATUS_PSEUDO)
+                            & (weight > 0.5)
+                            & np.isfinite(z)
+                            & (z >= v_lo_hyb)
+                            & (z <= v_hi_hyb)
+                        )
+                        if v_rows_h.size > 0 and v_col_set:
+                            _vh_buckets: Dict[int, List[float]] = {}
+                            _ip_h = H_h0_csr.indptr
+                            _ic_h = H_h0_csr.indices
+                            for _vr in v_rows_h.tolist():
+                                _cs = _ic_h[_ip_h[_vr] : _ip_h[_vr + 1]]
+                                if _cs.size == 1:
+                                    _c0 = int(_cs[0])
+                                    if _c0 in v_col_set:
+                                        _vh_buckets.setdefault(_c0, []).append(float(z[_vr]))
+                            for _vc, _vlist in _vh_buckets.items():
+                                x_hyb_hot[_vc] = float(np.median(_vlist))
+                        # 2) 2 步抗粗差 Huber-IRLS 交流有功子块凸相角初始化（仅保留对 AC 相角列非零的有效 AC 有功行，过滤 DC 功率残差污染）
+                        p_mt_h = tuple(
+                            int(c)
+                            for c in (
+                                MEAS_TYPE_CODES.get("P_FROM"),
+                                MEAS_TYPE_CODES.get("P_TO"),
+                                MEAS_TYPE_CODES.get("P_THIRD"),
+                                MEAS_TYPE_CODES.get("P_GEN"),
+                                MEAS_TYPE_CODES.get("P_LOAD"),
+                                MEAS_TYPE_CODES.get("P_BALANCE"),
+                            )
+                            if c is not None
+                        )
+                        p_rows_h = np.flatnonzero(
+                            np.isin(_he_mt, p_mt_h)
+                            & (_he_st != MEAS_STATUS_PSEUDO)
+                            & (weight > 0.0)
+                            & np.isfinite(z)
+                        )
+                        if p_rows_h.size >= int(a_cols.size):
+                            self.evaluate(x_hyb_hot, measurements, out=z_h0)
+                            r_h0 = z - z_h0
+                            H_h1 = self.jacobian_sparse(x_hyb_hot, measurements)
+                            if is_sparse_matrix(H_h1):
+                                H_th_raw = H_h1.tocsr()[p_rows_h][:, a_cols]
+                                ac_nz_mask = np.diff(H_th_raw.indptr) > 0
+                                if int(np.count_nonzero(ac_nz_mask)) >= int(a_cols.size):
+                                    p_rows_ac = p_rows_h[ac_nz_mask]
+                                    H_th_h = H_th_raw[ac_nz_mask].tocsc()
+                                    w_ph_base = np.minimum(weight[p_rows_ac], 1.0e4)
+                                    r_ph = np.asarray(r_h0[p_rows_ac], dtype=np.float64)
+                                    w_ph = w_ph_base.copy()
+                                    dth_h = None
+                                    _th_h_solver = NormalEquationSolver(assume_fixed_pattern=True)
+                                    try:
+                                        for _ik_h in range(2):
+                                            G_th_h = (H_th_h.T @ (diags(w_ph) @ H_th_h)).tocsc()
+                                            dg_th_h = np.maximum(np.asarray(G_th_h.diagonal(), dtype=np.float64), 1.0)
+                                            G_th_h = G_th_h + diags(1.0e-6 * dg_th_h, format="csc")
+                                            rhs_th_h = np.asarray(H_th_h.T @ (w_ph * r_ph), dtype=np.float64).ravel()
+                                            dth_try_h, _ = _th_h_solver.solve(G_th_h, rhs_th_h, return_factor_diag=False)
+                                            if dth_try_h is None or dth_try_h.size != a_cols.size or not np.all(np.isfinite(dth_try_h)):
+                                                break
+                                            dth_h = dth_try_h
+                                            if _ik_h == 0:
+                                                res_lin_h = r_ph - np.asarray(H_th_h @ dth_h, dtype=np.float64).ravel()
+                                                u_lin_h = np.sqrt(np.maximum(w_ph_base, 1.0e-12)) * np.abs(res_lin_h)
+                                                mad_lin_h = max(1.4826 * float(np.median(u_lin_h)), 1.0)
+                                                k_hub_h = 2.5 * mad_lin_h
+                                                w_ph = np.where(u_lin_h > k_hub_h, w_ph_base * (k_hub_h / np.maximum(u_lin_h, 1.0e-12)), w_ph_base)
+                                    finally:
+                                        if hasattr(_th_h_solver, "_reset_pardiso"):
+                                            _th_h_solver._reset_pardiso()
+                                    if dth_h is not None and dth_h.size == a_cols.size and np.all(np.isfinite(dth_h)):
+                                        x_hyb_hot[a_cols] = np.clip(
+                                            x_hyb_hot[a_cols] + dth_h,
+                                            float(a_min_bound),
+                                            float(a_max_bound),
+                                        )
+                    if not _hybrid_state_out_of_bounds(x_hyb_hot):
+                        self._in_hyb_dc_hot_escape = True
+                        try:
+                            hyb_esc_res = self.estimate(
+                                measurements,
+                                x0=x_hyb_hot,
+                                verbose=verbose,
+                                final_diagnostics=final_diagnostics,
+                                observability=observability,
+                                _defer_observability=_defer_observability,
+                                _weight_override=_weight_override,
+                                _value_override=_value_override,
+                                _skip_terminal_alm=_skip_terminal_alm,
+                                _max_iter_cap=_max_iter_cap,
+                                _coarse_bad_data_threshold=_coarse_bad_data_threshold,
+                            )
+                        finally:
+                            self._in_hyb_dc_hot_escape = False
+                        if require_strict_converged:
+                            _esc_ok = bool(
+                                hyb_esc_res.converged
+                                and np.isfinite(hyb_esc_res.objective)
+                                and float(hyb_esc_res.objective) < 0.85 * float(objective)
+                            )
+                        else:
+                            _esc_ok = bool(
+                                np.isfinite(hyb_esc_res.objective)
+                                and (
+                                    (
+                                        (
+                                            hyb_esc_res.converged
+                                            or ((not cur_converged) and getattr(hyb_esc_res, "_coarse_stopped", False))
+                                            or (not cur_converged)
+                                        )
+                                        and float(hyb_esc_res.objective) < float(objective) - 1.0e-4 * (abs(float(objective)) + 1.0)
+                                    )
+                                    or (
+                                        hyb_esc_res.converged
+                                        and (not cur_converged)
+                                        and float(hyb_esc_res.objective) <= 1.02 * float(objective)
+                                    )
+                                )
+                            )
+                        if _esc_ok:
+                            _hyb_esc_adopted = True
+                            if solve_profile_start is not None:
+                                self._record_profile_time("solve.total", time.perf_counter() - solve_profile_start)
+                            return hyb_esc_res
+                finally:
+                    if not _hyb_esc_adopted:
+                        restore_electric_bdr_runtime(self, _hyb_esc_snap, invalidate_factors=True)
+                        final_quantities_current = False
+                        factor_is_current_weights = False
+                        last_factor_x_disp = float("inf")
+                        wb_solver = None
+                        if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
+                            aat_solver.invalidate_cached_factor()
+                        if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
+                            normal_solver._last_superlu_factor = None
+                    else:
+                        _pin_h_esc = box_pin_cache.get("solver") if isinstance(box_pin_cache, dict) else None
+                        if _pin_h_esc is not None and hasattr(_pin_h_esc, "_reset_pardiso"):
+                            _pin_h_esc._reset_pardiso()
+                        if curv_aat_solver is not None and hasattr(curv_aat_solver, "_reset_pardiso"):
+                            curv_aat_solver._reset_pardiso()
+            except Exception as _he_exc:
+                warn_suppressed_exception("HybridStateEstimator.dc_hot_escape", _he_exc)
+            return None
 
         def _try_hyb_zi_homotopy_restart(cur_full_obj: float):
             """交直流按需两阶段零注入权重同伦续拓逃逸（w_zi: 20 -> 1e3 -> full）：
@@ -9445,20 +9666,22 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     micro_damp_resets = 0
                     prev_step_accepted = False
                     continue
-            # 后期强弯曲阻尼乒乓慢降区：触发冻结稳定预条件器 H_0 的零分解 P-LBFGS 尾部抛光（带冷却间隔）
+            # 后期强弯曲阻尼乒乓慢降区：触发冻结稳定预条件器 H_0 的零分解 P-LBFGS 尾部抛光（对齐 ac_se 预算，最多 4 次，带冷却退避）
             if (
-                hyb_frozen_polish_count < 10
-                and (iteration - hyb_last_polish_iter) >= 12
+                hyb_frozen_polish_count < 4
+                and (iteration - hyb_last_polish_iter) >= 18
                 and not in_hyb_coarse_phase
-                and iteration >= 35
+                and iteration >= 65
                 and len(hyb_obj_window) >= 12
                 and np.isfinite(objective)
                 and objective > 0.985 * hyb_obj_window[-11]
                 and max_correction > self.tol
                 and not _hybrid_state_out_of_bounds(x)
             ):
+                _pol_beta_h = (1.0e-2, 5.0e-2, 1.0e-1, 2.0e-1)[min(hyb_frozen_polish_count, 3)]
                 hyb_frozen_polish_count += 1
                 hyb_last_polish_iter = iteration
+                _obj_before_hpol = float(objective)
 
                 def _eval_zr_hyb_pol(xv: np.ndarray):
                     zt = np.empty_like(z_est)
@@ -9520,9 +9743,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         retract_fn=_retract_sw_hyb_pol if hyb_n_sw > 0 else None,
                         constraint_col_mask=hyb_constraint_col_mask,
                         gp_fn=(lambda xv, oc: _try_so2_and_exact_gp_hyb(xv, xv, oc, rotate_sw=False)) if hyb_pq_cols.size > 0 else None,
-                        beta=1.0e-2,
-                        max_steps=60,
-                        memory=14,
+                        beta=_pol_beta_h,
+                        max_steps=45,
+                        max_extend_steps=50,
+                        max_reanchors=1,
+                        memory=12,
                     )
                 finally:
                     if _cc_hp is not None and _sd_hp is not None and _cc_hp.data.shape == _sd_hp.shape:
@@ -9534,6 +9759,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     z_est[:] = z_p
                     residual[:] = r_p
                     objective = o_p
+                    if abs(_obj_before_hpol - float(o_p)) <= 5.0e-4 * max(abs(_obj_before_hpol), 1.0):
+                        hyb_polish_stall_count += 1
+                        hyb_last_polish_iter = iteration + 18
+                    else:
+                        hyb_polish_stall_count = 0
                     if active_weight_mask is not None:
                         residual_inf = float(np.linalg.norm(residual[active_weight_mask], np.inf)) if effective_n_meas else 0.0
                     else:
@@ -9561,6 +9791,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         converged = True
                         max_correction = min(max_correction, max(kkt_p, core_dx_p))
                         break
+                else:
+                    hyb_polish_stall_count += 1
+                    hyb_last_polish_iter = iteration + 18
             else:
                 pol_updated_x_hyb = False
             if (
@@ -9739,6 +9972,28 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 hyb_limit_cycle_streak = 4
                     else:
                         hyb_limit_cycle_streak = 0
+                # 首次无界平启动陷入高残差伪谷深度停滞（连续 20 步几乎无降幅且已触发限幅环或中段抛光停滞）：
+                # 就地提前尝试一次 2 步 Huber-IRLS 直流凸相角热启逃逸；仅当逃逸严格收敛且目标大幅改善才采纳返回，
+                # 否则原子回滚并继续完成后续迭代与终局抛光，确保零收敛退化。
+                if (
+                    not hyb_dc_hot_tried
+                    and not in_hyb_coarse_phase
+                    and _max_iter_cap is None
+                    and self.flat_start
+                    and x0 is None
+                    and not self._in_hyb_dc_hot_escape
+                    and iteration >= 65
+                    and len(hyb_obj_window) >= 21
+                    and np.isfinite(objective)
+                    and abs(hyb_obj_window[-21] - float(objective)) <= 5.0e-3 * max(abs(hyb_obj_window[-21]), 1.0)
+                    and (hyb_limit_cycle_streak >= 8 or hyb_polish_stall_count >= 1)
+                ):
+                    _early_hyb_esc = _try_hyb_dc_hot_escape(
+                        cur_converged=False,
+                        require_strict_converged=True,
+                    )
+                    if _early_hyb_esc is not None:
+                        return _early_hyb_esc
                 if _allow_curvature_stall_handoff:
                     if rel_obj_chg <= 1.0e-2:
                         hyb_curv_stall_streak += 1
@@ -10173,200 +10428,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             conv_tag_e[0] = True
                             converged = True
                             max_correction = min(max_correction, dx_t_h)
-        # 交直流混联平启动伪局部极小值检测与 2 步 Huber-IRLS 交流凸直流相角 + 清洗实测电压热启逃逸：
-        # 针对 nem_2000bus_hvdc / case588_sdet_acdc 等大型交直流混联电网在平启动下掉入非凸相角伪局部极小值导致
-        # BDR 大批误删健康支路的问题，首次平启动求解（含 BDR 首轮粗筛态）检测到低电压、大相角或局部残差集群爆发时，
-        # 利用 2 步抗粗差 Huber-IRLS 直流线性化求解全局凸相角 + 清洗实测交直流电压重启动一次，严格择优采纳。
-        hyb_tbl_esc = getattr(measurements, "table", None)
-        if (
-            (converged or coarse_stopped or (_max_iter_cap is None))
-            and not self._in_hyb_dc_hot_escape
-            and self.flat_start
-            and x0 is None
-            and a_cols.size >= 20
-            and np.isfinite(objective)
-            and float(objective) > 1.0
-            and hyb_tbl_esc is not None
-            and int(hyb_tbl_esc.idx.size) == n_meas
-        ):
-            _he_dt = np.asarray(hyb_tbl_esc.device_type_code, dtype=np.int16)
-            _he_mt = np.asarray(hyb_tbl_esc.meas_type_code, dtype=np.int16)
-            _he_st = measurement_table_status_code(hyb_tbl_esc)
-            _he_real = (
-                (weight > 0.5)
-                & (_he_st != MEAS_STATUS_PSEUDO)
-                & (~np.isin(_he_dt, (DEVICE_TYPE_ACPowerBalance, DEVICE_TYPE_DCPowerBalance)))
+        # 交直流混联平启动伪局部极小值检测与 2 步 Huber-IRLS 交流凸直流相角 + 清洗实测电压热启逃逸（幂等调用封装闭包）
+        if converged or coarse_stopped or (_max_iter_cap is None):
+            _post_hyb_esc = _try_hyb_dc_hot_escape(
+                cur_converged=bool(converged),
+                require_strict_converged=False,
             )
-            _n_he_real = int(np.count_nonzero(_he_real))
-            _v_he_cur = x[v_cols] if v_cols.size else np.empty(0)
-            _he_low_v = bool(_v_he_cur.size and float(np.min(_v_he_cur)) < 0.78)
-            _he_big_a = bool(a_cols.size and float(np.max(np.abs(x[a_cols]))) > 1.15)
-            _he_u_real = np.sqrt(weight[_he_real]) * np.abs(residual[_he_real]) if _n_he_real > 0 else np.empty(0)
-            _he_max_u = float(np.max(_he_u_real)) if _he_u_real.size else 0.0
-            _he_dof = max(1, int(np.count_nonzero(weight > 0.0)) - int(self.n_state))
-            _he_jdof = (2.0 * float(objective)) / float(_he_dof)
-            _he_res_anom = bool(_he_max_u > 3.5 or _he_jdof > 0.05)
-            _he_v_collapse = bool(_v_he_cur.size and float(np.min(_v_he_cur)) < 0.60)
-            _he_burst = bool(
-                _he_u_real.size >= 50
-                and _he_max_u > 8.0
-                and int(np.count_nonzero(_he_u_real > 3.5)) >= 6
-            )
-            if (not converged) or _he_burst or _he_v_collapse or ((_he_low_v or _he_big_a) and _he_res_anom):
-                try:
-                    if H is not None and is_sparse_matrix(H):
-                        H = clone_csr_data_shallow(H)
-                    _hyb_esc_snap = snapshot_electric_bdr_runtime(self)
-                    _hyb_esc_adopted = False
-                    try:
-                        x_hyb_hot = self.initial_state(flat=True)
-                        z_h0 = np.empty_like(z_est)
-                        self.evaluate(x_hyb_hot, measurements, out=z_h0)
-                        H_h0 = self.jacobian_sparse(x_hyb_hot, measurements)
-                        if is_sparse_matrix(H_h0):
-                            H_h0_csr = H_h0.tocsr()
-                            # 1) 基于雅可比结构直接定位交直流节点电压测点对应的唯一电压状态列，中位数清洗注入
-                            v_col_set = set(int(c) for c in v_cols.tolist())
-                            v_lo_hyb = max(0.80, float(v_min_bound))
-                            v_hi_hyb = min(1.25, float(v_max_bound))
-                            v_rows_h = np.flatnonzero(
-                                np.isin(_he_mt, VOLTAGE_PSEUDO_MEAS_TYPE_CODES)
-                                & (_he_st != MEAS_STATUS_PSEUDO)
-                                & (weight > 0.5)
-                                & np.isfinite(z)
-                                & (z >= v_lo_hyb)
-                                & (z <= v_hi_hyb)
-                            )
-                            if v_rows_h.size > 0 and v_col_set:
-                                _vh_buckets: Dict[int, List[float]] = {}
-                                _ip_h = H_h0_csr.indptr
-                                _ic_h = H_h0_csr.indices
-                                for _vr in v_rows_h.tolist():
-                                    _cs = _ic_h[_ip_h[_vr] : _ip_h[_vr + 1]]
-                                    if _cs.size == 1:
-                                        _c0 = int(_cs[0])
-                                        if _c0 in v_col_set:
-                                            _vh_buckets.setdefault(_c0, []).append(float(z[_vr]))
-                                for _vc, _vlist in _vh_buckets.items():
-                                    x_hyb_hot[_vc] = float(np.median(_vlist))
-                            # 2) 2 步抗粗差 Huber-IRLS 交流有功子块凸相角初始化（仅保留对 AC 相角列非零的有效 AC 有功行，过滤 DC 功率残差污染）
-                            p_mt_h = tuple(
-                                int(c)
-                                for c in (
-                                    MEAS_TYPE_CODES.get("P_FROM"),
-                                    MEAS_TYPE_CODES.get("P_TO"),
-                                    MEAS_TYPE_CODES.get("P_THIRD"),
-                                    MEAS_TYPE_CODES.get("P_GEN"),
-                                    MEAS_TYPE_CODES.get("P_LOAD"),
-                                    MEAS_TYPE_CODES.get("P_BALANCE"),
-                                )
-                                if c is not None
-                            )
-                            p_rows_h = np.flatnonzero(
-                                np.isin(_he_mt, p_mt_h)
-                                & (_he_st != MEAS_STATUS_PSEUDO)
-                                & (weight > 0.0)
-                                & np.isfinite(z)
-                            )
-                            if p_rows_h.size >= int(a_cols.size):
-                                self.evaluate(x_hyb_hot, measurements, out=z_h0)
-                                r_h0 = z - z_h0
-                                H_h1 = self.jacobian_sparse(x_hyb_hot, measurements)
-                                if is_sparse_matrix(H_h1):
-                                    H_th_raw = H_h1.tocsr()[p_rows_h][:, a_cols]
-                                    ac_nz_mask = np.diff(H_th_raw.indptr) > 0
-                                    if int(np.count_nonzero(ac_nz_mask)) >= int(a_cols.size):
-                                        p_rows_ac = p_rows_h[ac_nz_mask]
-                                        H_th_h = H_th_raw[ac_nz_mask].tocsc()
-                                        w_ph_base = np.minimum(weight[p_rows_ac], 1.0e4)
-                                        r_ph = np.asarray(r_h0[p_rows_ac], dtype=np.float64)
-                                        w_ph = w_ph_base.copy()
-                                        dth_h = None
-                                        _th_h_solver = NormalEquationSolver(assume_fixed_pattern=True)
-                                        try:
-                                            for _ik_h in range(2):
-                                                G_th_h = (H_th_h.T @ (diags(w_ph) @ H_th_h)).tocsc()
-                                                dg_th_h = np.maximum(np.asarray(G_th_h.diagonal(), dtype=np.float64), 1.0)
-                                                G_th_h = G_th_h + diags(1.0e-6 * dg_th_h, format="csc")
-                                                rhs_th_h = np.asarray(H_th_h.T @ (w_ph * r_ph), dtype=np.float64).ravel()
-                                                dth_try_h, _ = _th_h_solver.solve(G_th_h, rhs_th_h, return_factor_diag=False)
-                                                if dth_try_h is None or dth_try_h.size != a_cols.size or not np.all(np.isfinite(dth_try_h)):
-                                                    break
-                                                dth_h = dth_try_h
-                                                if _ik_h == 0:
-                                                    res_lin_h = r_ph - np.asarray(H_th_h @ dth_h, dtype=np.float64).ravel()
-                                                    u_lin_h = np.sqrt(np.maximum(w_ph_base, 1.0e-12)) * np.abs(res_lin_h)
-                                                    mad_lin_h = max(1.4826 * float(np.median(u_lin_h)), 1.0)
-                                                    k_hub_h = 2.5 * mad_lin_h
-                                                    w_ph = np.where(u_lin_h > k_hub_h, w_ph_base * (k_hub_h / np.maximum(u_lin_h, 1.0e-12)), w_ph_base)
-                                        finally:
-                                            if hasattr(_th_h_solver, "_reset_pardiso"):
-                                                _th_h_solver._reset_pardiso()
-                                        if dth_h is not None and dth_h.size == a_cols.size and np.all(np.isfinite(dth_h)):
-                                            x_hyb_hot[a_cols] = np.clip(
-                                                x_hyb_hot[a_cols] + dth_h,
-                                                float(a_min_bound),
-                                                float(a_max_bound),
-                                            )
-                        if not _hybrid_state_out_of_bounds(x_hyb_hot):
-                            self._in_hyb_dc_hot_escape = True
-                            try:
-                                hyb_esc_res = self.estimate(
-                                    measurements,
-                                    x0=x_hyb_hot,
-                                    verbose=verbose,
-                                    final_diagnostics=final_diagnostics,
-                                    observability=observability,
-                                    _defer_observability=_defer_observability,
-                                    _weight_override=_weight_override,
-                                    _value_override=_value_override,
-                                    _skip_terminal_alm=_skip_terminal_alm,
-                                    _max_iter_cap=_max_iter_cap,
-                                    _coarse_bad_data_threshold=_coarse_bad_data_threshold,
-                                )
-                            finally:
-                                self._in_hyb_dc_hot_escape = False
-                            if (
-                                np.isfinite(hyb_esc_res.objective)
-                                and (
-                                    (
-                                        (
-                                            hyb_esc_res.converged
-                                            or ((not converged) and getattr(hyb_esc_res, "_coarse_stopped", False))
-                                            or (not converged)
-                                        )
-                                        and float(hyb_esc_res.objective) < float(objective) - 1.0e-4 * (abs(float(objective)) + 1.0)
-                                    )
-                                    or (
-                                        hyb_esc_res.converged
-                                        and (not converged)
-                                        and float(hyb_esc_res.objective) <= 1.02 * float(objective)
-                                    )
-                                )
-                            ):
-                                _hyb_esc_adopted = True
-                                if solve_profile_start is not None:
-                                    self._record_profile_time("solve.total", time.perf_counter() - solve_profile_start)
-                                return hyb_esc_res
-                    finally:
-                        if not _hyb_esc_adopted:
-                            restore_electric_bdr_runtime(self, _hyb_esc_snap, invalidate_factors=True)
-                            final_quantities_current = False
-                            factor_is_current_weights = False
-                            last_factor_x_disp = float("inf")
-                            wb_solver = None
-                            if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
-                                aat_solver.invalidate_cached_factor()
-                            if normal_solver is not None and hasattr(normal_solver, "_last_superlu_factor"):
-                                normal_solver._last_superlu_factor = None
-                        else:
-                            _pin_h_esc = box_pin_cache.get("solver") if isinstance(box_pin_cache, dict) else None
-                            if _pin_h_esc is not None and hasattr(_pin_h_esc, "_reset_pardiso"):
-                                _pin_h_esc._reset_pardiso()
-                            if curv_aat_solver is not None and hasattr(curv_aat_solver, "_reset_pardiso"):
-                                curv_aat_solver._reset_pardiso()
-                except Exception as _he_exc:
-                    warn_suppressed_exception("HybridStateEstimator.dc_hot_escape", _he_exc)
+            if _post_hyb_esc is not None:
+                return _post_hyb_esc
 
         alm_was_skipped = False
         alm_did_update_x = False
@@ -15657,7 +15726,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     _shared_aat_solver=None,
                     _shared_aat_plan=shared_aat_plan,
                     _skip_terminal_alm=True,
-                    _max_iter_cap=int(self.max_iter),
+                    _max_iter_cap=min(int(self.max_iter), 80),
                     _allow_bdr_coarse_stop=False,
                 ),
                 snapshot_fn=_snap_hy_ra,
