@@ -15169,7 +15169,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             _weight_override=_weight_override,
                             _value_override=_value_override,
                             _skip_terminal_alm=_skip_terminal_alm,
-                            _max_iter_cap=80,
+                            _max_iter_cap=min(int(self.max_iter), 160),
                         )
                         eg_total_iters += int(eg_gn_res.iterations)
                         if eg_gn_res.converged:
@@ -15482,12 +15482,27 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             max_correction = min(max_correction, max(va_g_chk, all_g_chk, tan_dx_fin))
 
         # 平启动伪局部极小值检测与抗粗差 2 步 Huber-IRLS 直流线性化相角 + 清洗实测电压凸热启逃逸：
-        # 在重载/大相角/强边界漂移（如 case2869/case7336/case9241/sc4_boundary_shift）下，
-        # 平启动 (V=1, θ=0) 可能掉入非凸伪局部驻点（哪怕相对权值下 obj 仅 10~150，局部也会爆发数十条假残差）；
-        # 在首次平启动求解（含 BDR 首轮粗筛态）检测到低电压、大相角、高 J/dof 或局部残差集群爆发时，
+        # 在重载/大相角/强边界漂移（如 case2869/case7336/case9241/case6468/case_activsg25k/sc4_boundary_shift）下，
+        # 平启动 (V=1, θ=0) 可能掉入非凸伪局部驻点或陷入未收敛泥潭（甚至在 BDR 首轮触发大面积相位失配假残差）；
+        # 在首次平启动求解（含未收敛主求解与 BDR 首轮粗筛态）检测到低电压、大相角、高 J/dof 或局部残差集群爆发时，
         # 利用 2 步抗粗差 Huber-IRLS 直流有功子块线性求解全局凸相角 + 清洗实测电压重启动一次，严格择低目标值采纳。
         if (
-            (converged or coarse_stopped)
+            (
+                converged
+                or coarse_stopped
+                or (
+                    _max_iter_cap is None
+                    and not _allow_curvature_stall_handoff
+                    and not self._in_endgame_polish
+                )
+                or (
+                    _coarse_bad_data_threshold is not None
+                    and not converged
+                    and not _allow_curvature_stall_handoff
+                    and not self._in_endgame_polish
+                    and float(objective) > 1.0e4
+                )
+            )
             and not self._in_dc_hot_escape
             and self.flat_start
             and x0 is None
@@ -15672,11 +15687,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                     if (not np.isfinite(_obj_dch)) or _obj_dch > max(1.0e5 * (float(objective) + 1.0), 1.0e7):
                                         _dc_hot_viable = False
                                 if _dc_hot_viable:
-                                    _esc_cap = (
-                                        min(int(_max_iter_cap), 40)
-                                        if _max_iter_cap is not None
-                                        else min(int(self.max_iter), 40)
-                                    )
+                                    _is_bdr_coarse_dc_esc = _coarse_bad_data_threshold is not None
+                                    if not converged and not coarse_stopped and not _is_bdr_coarse_dc_esc:
+                                        _esc_cap = _max_iter_cap
+                                    else:
+                                        _esc_budget = 60 if (not converged and not coarse_stopped) else 40
+                                        _esc_cap = (
+                                            min(int(_max_iter_cap), _esc_budget)
+                                            if (_max_iter_cap is not None and not (_is_bdr_coarse_dc_esc and not converged))
+                                            else min(int(self.max_iter), _esc_budget)
+                                        )
                                     self._in_dc_hot_escape = True
                                     try:
                                         dc_esc_res = self.estimate(
@@ -15689,6 +15709,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                             _weight_override=_weight_override,
                                             _value_override=_value_override,
                                             _skip_terminal_alm=True,
+                                            _allow_bdr_coarse_stop=bool(_is_bdr_coarse_dc_esc),
                                             _max_iter_cap=_esc_cap,
                                             _coarse_bad_data_threshold=_coarse_bad_data_threshold,
                                         )
@@ -15821,14 +15842,26 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 _skip_terminal_alm=_skip_terminal_alm,
                                 _max_iter_cap=_max_iter_cap,
                             )
-                            if (
+                            _lv_esc_better = (
                                 _esc_res is not None
-                                and (_esc_res.converged or (not converged))
-                                and np.isfinite(float(_esc_res.objective))
-                                and float(_esc_res.objective) < 0.5 * float(objective)
                                 and _esc_res.x is not None
+                                and np.isfinite(float(_esc_res.objective))
                                 and not _state_out_of_bounds(_esc_res.x)
-                            ):
+                                and (
+                                    (
+                                        bool(_esc_res.converged)
+                                        and (
+                                            (not converged and float(_esc_res.objective) <= 1.02 * float(objective))
+                                            or float(_esc_res.objective) < 0.5 * float(objective)
+                                        )
+                                    )
+                                    or (
+                                        (not converged)
+                                        and float(_esc_res.objective) < 0.70 * float(objective)
+                                    )
+                                )
+                            )
+                            if _lv_esc_better:
                                 _esc_adopted = True
                                 return _esc_res
                         finally:
@@ -16030,6 +16063,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if active_weight_mask is not None and effective_n_meas
             else (float(np.linalg.norm(residual, np.inf)) if residual.size else 0.0)
         )
+        pre_proj_converged = bool(converged)
         est_res_out = finalize_electric_estimate_result(
             self,
             converged=converged,
@@ -16073,9 +16107,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             est_res_out.final_step_rel = float(gn_step_raw)
             est_res_out.convergence_tol = float(self.tol)
             est_res_out.stall_accepted = conv_tag_e[0]
+        _proj_vetoed_ac = bool(
+            est_res_out is not None
+            and pre_proj_converged
+            and not bool(est_res_out.converged)
+        )
         if (
             not bool(self._in_ac_ghost_escape)
-            and converged
+            and (bool(est_res_out is not None and est_res_out.converged) or _proj_vetoed_ac)
             and (not coarse_stopped)
             and (not bdr_inexact_stopped)
             and (_max_iter_cap is None)
@@ -16088,6 +16127,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 result_table=result_table,
                 verbose=verbose,
                 final_diagnostics=final_diagnostics,
+                allow_proj_vetoed=_proj_vetoed_ac,
             )
         return est_res_out
 
@@ -16323,16 +16363,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
         final_diagnostics: bool = True,
         weight_override: Optional[np.ndarray] = None,
         value_override: Optional[np.ndarray] = None,
+        allow_proj_vetoed: bool = False,
     ) -> EstimateResult:
         """AC 低压/高压贴盒界幽灵分岔上分支相量翻转逃逸。
 
-        当常规 WLS（含 BDR 终轮）收敛解中存在极少数节点掉入二次潮流贴盒下界或贴盒上界伪根且邻接正常电压母线、
-        无强电压实测压制时，将其相量投影回正常电压邻接母线的导纳加权平均相量并执行快速精修；
-        严格仅当翻转后解同样收敛、全部翻转节点回归安全电压带且全局 WLS 目标函数严格下降时才采纳。
+        当常规 WLS（含 BDR 终轮）收敛解（或因贴盒界幽灵分岔卡住终末零注入投影被否决的驻点解）中
+        存在极少数节点掉入二次潮流贴盒下界或贴盒上界伪根且邻接正常电压母线、无强电压实测压制时，
+        将其相量投影回正常电压邻接母线的导纳加权平均相量并执行快速精修；
+        严格仅当翻转后解完全收敛、全部翻转节点回归安全电压带且全局 WLS 目标函数严格下降（或投影否决解恢复收敛且目标不恶化）时才采纳。
         """
         if (
             est_res is None
-            or not bool(est_res.converged)
+            or (not bool(est_res.converged) and not bool(allow_proj_vetoed))
             or bool(getattr(est_res, "_robust_reweighted_converged", False))
             or est_res.x is None
             or not np.all(np.isfinite(est_res.x))
@@ -16414,8 +16456,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         and float(np.min(vf_sel)) >= 0.75
                         and float(np.max(vf_sel)) <= 1.25
                     )
+                    proj_veto_recovered = bool(
+                        allow_proj_vetoed
+                        and (not bool(est_res.converged))
+                        and flip_obj <= old_obj + max(1.0e-3, 1.0e-2 * abs(old_obj))
+                    )
                     if (
-                        (strictly_better or iso_upper_equiv)
+                        (strictly_better or iso_upper_equiv or proj_veto_recovered)
                         and float(np.min(vf_sel)) > max(low_v_thr + 0.20, 0.72)
                         and float(np.max(vf_sel)) < high_v_thr - 0.20
                     ):
@@ -16835,6 +16882,60 @@ class ACStateEstimator(BaseElectricStateEstimator):
             _skip_terminal_alm=(max_remove > 0),
             _max_iter_cap=init_iter_cap,
         )
+        # 超大规模重载平启动首轮撞 init_iter_cap 截断且仍处自由落体大步长未收敛态时，
+        # 先无删测从当前点续跑一程滑出相位撕裂区，防止在半山腰把海量未收敛残差当作坏数据风暴批量误删。
+        if (
+            self.flat_start
+            and max_remove > 0
+            and int(self.n_nodes) >= 2000
+            and (not result.converged)
+            and (not bool(getattr(result, "_coarse_stopped", False)))
+            and bool(getattr(result, "_iter_capped", False))
+            and result.x is not None
+            and np.all(np.isfinite(result.x))
+            and np.isfinite(float(result.objective))
+            and float(result.objective) > 1.0e5
+            and float(getattr(result, "max_correction", 0.0)) > 1.0
+        ):
+            _snap_cont_ac = snapshot_electric_bdr_runtime(self)
+            _cont_rt_ac = self._last_estimate_aat_runtime
+            _cont_slv_ac = (
+                _cont_rt_ac[0]
+                if (isinstance(_cont_rt_ac, tuple) and len(_cont_rt_ac) == 2 and _cont_rt_ac[0] is not None)
+                else init_aat_solver
+            )
+            _cont_plan_ac = _cont_rt_ac[1] if (isinstance(_cont_rt_ac, tuple) and len(_cont_rt_ac) == 2) else None
+            try:
+                _cont_res_ac = self.estimate(
+                    base_plan_tables,
+                    x0=result.x.copy(),
+                    verbose=verbose,
+                    observability=initial_obs,
+                    _shared_aat_solver=(
+                        _cont_slv_ac.clone_symbolic_pattern_only()
+                        if (_cont_slv_ac is not None and hasattr(_cont_slv_ac, "clone_symbolic_pattern_only"))
+                        else None
+                    ),
+                    _shared_aat_plan=_cont_plan_ac,
+                    _coarse_bad_data_threshold=coarse_thr,
+                    _skip_terminal_alm=True,
+                    _max_iter_cap=min(int(self.max_iter), 120),
+                )
+            except BaseException:
+                restore_electric_bdr_runtime(self, _snap_cont_ac, invalidate_factors=True)
+                raise
+            _prev_obj_c = float(result.objective)
+            _cont_obj_c = float(_cont_res_ac.objective) if np.isfinite(_cont_res_ac.objective) else float("inf")
+            if (
+                _cont_res_ac.converged
+                or bool(getattr(_cont_res_ac, "_coarse_stopped", False))
+                or (np.isfinite(_cont_obj_c) and _cont_obj_c < 0.5 * _prev_obj_c)
+            ):
+                result = _cont_res_ac
+                if result.x is not None and np.all(np.isfinite(result.x)):
+                    x0 = result.x.copy()
+            else:
+                restore_electric_bdr_runtime(self, _snap_cont_ac)
         # 严重污染热启动（flat_start=False）首轮未收敛时，若当前尚无大批已显影的强坏数据，
         # 立即在原始全量测集上试探 1 次平启动，避免陷入错误局部盆地后在 BDR 中耗尽配额误删健康量测
         if (
@@ -18751,14 +18852,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if reordered_ac:
                             candidates = _prioritize_unconverged_candidates(reordered_ac)
             _n_strong_ac = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
+            _severe_unconv_flood_ac = bool(
+                (not result.converged)
+                and (not bool(getattr(result, "_coarse_stopped", False)))
+                and float(getattr(result, "max_correction", 0.0)) > 1.0
+                and len(candidates) >= 200
+            )
             auto_burst_mode = (
                 (_raw_max_remove is None and self.params.max_remove is None)
+                and (not _severe_unconv_flood_ac)
                 and _meas_cap_base >= 300
                 and burst_max_per_round > max_remove_per_round
                 and _n_strong_ac > max_remove_per_round
             )
             auto_round_burst_ac = (
                 (_raw_max_per_round is None and getattr(self.params, "max_remove_per_round", None) is None)
+                and (not _severe_unconv_flood_ac)
                 and (not auto_burst_mode)
                 and _meas_cap_base >= 80
                 and _n_strong_ac >= max(int(max_remove_per_round) + 1, 4)
@@ -19114,11 +19223,21 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                             if _bw >= 5.0 * _med_w_b and (_br / _bref) < 0.05:
                                                 _batch_has_hw_micro = True
                                                 break
-                            _unconv_batch_impr = (
-                                (np.isfinite(cur_obj) and np.isfinite(prev_kept_obj) and cur_obj < 0.95 * prev_kept_obj)
-                                if _batch_has_hw_micro
-                                else _unconv_obj_improved(prev_obj, cur_obj)
-                            )
+                            # 未收敛态批量删测必须对同保留子集基准目标 prev_kept_obj 实现真实显著改善，
+                            # 严禁拿含被删行自身残差平方的 prev_obj 对比，杜绝在未收敛自由落体态靠“删好测点降总分”伪造改善。
+                            if _batch_has_hw_micro:
+                                _unconv_batch_impr = bool(
+                                    np.isfinite(cur_obj) and np.isfinite(prev_kept_obj) and cur_obj < 0.95 * prev_kept_obj
+                                )
+                            else:
+                                _unconv_batch_impr = bool(
+                                    np.isfinite(cur_obj)
+                                    and np.isfinite(prev_kept_obj)
+                                    and (
+                                        (_unconv_obj_improved(prev_kept_obj, cur_obj) and cur_obj < 0.92 * prev_kept_obj)
+                                        or (prev_kept_obj <= min_unconv_obj_drop and cur_obj <= 0.5 * prev_kept_obj + 1.0e-6)
+                                    )
+                                )
                             trial_conv_rejected = (
                                 (not trial_result.converged and not trial_coarse_stopped and not trial_capped_ok)
                                 if result.converged

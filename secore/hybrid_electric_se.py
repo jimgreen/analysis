@@ -5273,10 +5273,21 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         start = int(getattr(self, "hybrid_state_start", 0))
         stop = start + hybrid_n
         covered = np.zeros(hybrid_n, dtype=bool)
+        # 1) 一对一直接量测桶：每条量测唯一固定 1 个换流器状态列，保证独立满秩
+        for bucket in (plan.dcac_p_dc, plan.dcac_p_ac, plan.dcac_q_ac):
+            if bucket is None:
+                continue
+            cols = np.asarray(bucket.jcol_p, dtype=np.int64)
+            valid = (cols >= start) & (cols < stop)
+            if np.any(valid):
+                covered[(cols[valid] - start).astype(np.intp, copy=False)] = True
+        if bool(np.all(covered)):
+            return True
+        # 2) 母线耦合 KCL 平衡方程桶：单条母线方程 (row) 至多提供 1 个独立自由度；
+        #    仅当该方程上尚未被直接量测覆盖的独立换流器状态列恰好为 1 个时才可标记为覆盖。
+        #    若 >= 2 台并联换流器共享同一母线平衡方程且均缺乏直接量测，严禁签发虚假满秩证书，
+        #    必须回退真实 observability_analysis() 精准检出并联分配差零空间并定向补盲。
         for bucket in (
-            plan.dcac_p_dc,
-            plan.dcac_p_ac,
-            plan.dcac_q_ac,
             getattr(plan, "coupled_dc_i_bal", None),
             getattr(plan, "coupled_ac_p_bal", None),
             getattr(plan, "coupled_ac_q_bal", None),
@@ -5284,9 +5295,25 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if bucket is None:
                 continue
             cols = np.asarray(bucket.jcol_p, dtype=np.int64)
+            rows = np.asarray(getattr(bucket, "rows", ()), dtype=np.int64)
+            if cols.size == 0 or rows.size != cols.size:
+                continue
             valid = (cols >= start) & (cols < stop)
-            if np.any(valid):
-                covered[(cols[valid] - start).astype(np.intp, copy=False)] = True
+            if not np.any(valid):
+                continue
+            v_rows = rows[valid]
+            v_lcols = (cols[valid] - start).astype(np.int64, copy=False)
+            uncov_by_row: Dict[int, set] = {}
+            for r_i, lc_i in zip(v_rows.tolist(), v_lcols.tolist()):
+                if not covered[lc_i]:
+                    s_r = uncov_by_row.get(r_i)
+                    if s_r is None:
+                        uncov_by_row[r_i] = {lc_i}
+                    else:
+                        s_r.add(lc_i)
+            for s_r in uncov_by_row.values():
+                if len(s_r) == 1:
+                    covered[next(iter(s_r))] = True
         return bool(np.all(covered))
 
     def _sub_block_observable_fast_certificate(
@@ -10730,6 +10757,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if (residual.size and np.any(act_w_mask_ret))
             else 0.0
         )
+        pre_proj_converged_hyb = bool(converged)
         est_res_out = finalize_electric_estimate_result(
             self,
             converged=converged,
@@ -10777,9 +10805,14 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             est_res_out.final_step_rel = float(gn_step_raw)
             est_res_out.convergence_tol = float(self.tol)
             est_res_out.stall_accepted = conv_tag_e[0]
+        _proj_vetoed_hyb = bool(
+            est_res_out is not None
+            and pre_proj_converged_hyb
+            and not bool(est_res_out.converged)
+        )
         if (
             not bool(self._in_hyb_ghost_escape)
-            and converged
+            and (bool(est_res_out is not None and est_res_out.converged) or _proj_vetoed_hyb)
             and (not coarse_stopped)
             and (not hyb_bdr_inexact_stopped)
             and (_max_iter_cap is None)
@@ -10791,6 +10824,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 measurements=measurements,
                 verbose=verbose,
                 final_diagnostics=final_diagnostics,
+                allow_proj_vetoed=_proj_vetoed_hyb,
             )
         return est_res_out
 
@@ -10803,6 +10837,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         final_diagnostics: bool = True,
         weight_override: Optional[np.ndarray] = None,
         value_override: Optional[np.ndarray] = None,
+        allow_proj_vetoed: bool = False,
     ) -> EstimateResult:
         """交直流混联交流与直流子网双侧贴盒界幽灵分岔上分支翻转逃逸（AC 与 DC 联合/独立对齐）。"""
         ac_sub = self._ac_sub_estimator
@@ -10810,7 +10845,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
         if (
             (ac_sub is None and dc_sub is None)
             or est_res is None
-            or not bool(est_res.converged)
+            or (not bool(est_res.converged) and not bool(allow_proj_vetoed))
             or est_res.x is None
             or not np.isfinite(float(est_res.objective))
         ):
@@ -10985,7 +11020,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         and flip_obj <= old_obj + max(1.0e-4, 1.0e-4 * abs(old_obj))
                         and all_new_iso_band
                     )
-                    if (strictly_better or iso_upper_equiv) and all_new_safe:
+                    proj_veto_recovered_h = bool(
+                        allow_proj_vetoed
+                        and (not bool(est_res.converged))
+                        and flip_obj <= old_obj + max(1.0e-3, 1.0e-2 * abs(old_obj))
+                    )
+                    if (strictly_better or iso_upper_equiv or proj_veto_recovered_h) and all_new_safe:
                         if flip_res.observability is None:
                             flip_res.observability = est_res.observability
                         accepted_gh = True
@@ -13284,6 +13324,141 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     cur_leverage = prev_cur_lev
                     anchor_state.reset(result, None, None, weights_arr=masked_weights)
 
+        def _col_degrees_without_temp_conv_reg(H_mat_deg) -> Optional[np.ndarray]:
+            """计算有效列度：BDR 粗筛期若挂载了临时换流器零锚尾行 (n_orig_base:)，对真实量测已覆盖的列
+            严格排除临时零锚计数，杜绝借助临时零锚掩护偷删换流器临界量测并在终局卸载后暴露亏秩。"""
+            if H_mat_deg is None:
+                return None
+            deg_all = compute_active_column_degrees(H_mat_deg, active_mask, masked_weights)
+            if deg_all is None or n_conv_reg <= 0 or conv_reg_unloaded or n_orig_base <= 0:
+                return deg_all
+            act_no_reg = active_mask.copy()
+            act_no_reg[n_orig_base:] = False
+            deg_real = compute_active_column_degrees(H_mat_deg, act_no_reg, masked_weights)
+            if deg_real is None or deg_real.shape != deg_all.shape:
+                return deg_all
+            return np.where(deg_real > 0, deg_real, deg_all)
+
+        def _restore_removed_rows_for_unloaded_rank(cur_res_r: EstimateResult) -> Tuple[EstimateResult, bool]:
+            """终局卸载临时换流器零锚后若真实量测出现结构/数值亏秩（如临界对或耦合临界组被联删），
+            从 removed 中逆序精准回滚与亏秩状态列关联的最小已删量测集并重解，确保交付结果严格满秩。"""
+            nonlocal need_slice_finalize, full_normalized_valid, cur_factor, cur_leverage, x0
+            if cur_res_r is None or not removed:
+                return cur_res_r, False
+            act_real_chk = active_mask.copy()
+            if n_conv_reg > 0:
+                act_real_chk[n_orig_base:] = False
+            keep_idx_chk = np.flatnonzero(act_real_chk)
+            if keep_idx_chk.size < self.n_state:
+                return cur_res_r, False
+            try:
+                obs_chk = self.observability_analysis(
+                    cur_res_r.x if (cur_res_r.x is not None and np.all(np.isfinite(cur_res_r.x))) else None,
+                    take_measurement_view(base_measurements, keep_idx_chk),
+                )
+            except Exception:
+                return cur_res_r, False
+            if obs_chk is None or bool(getattr(obs_chk, "observable", True)):
+                return cur_res_r, False
+            H_ref_r = cur_res_r.H if (cur_res_r.H is not None and is_sparse_matrix(cur_res_r.H)) else None
+            if H_ref_r is None or int(H_ref_r.shape[0]) != n_base:
+                try:
+                    H_ref_r = self.jacobian_sparse(cur_res_r.x, base_measurements)
+                except Exception:
+                    H_ref_r = None
+            if H_ref_r is None or not is_sparse_matrix(H_ref_r) or int(H_ref_r.shape[0]) != n_base:
+                return cur_res_r, False
+            H_ref_csr = H_ref_r if getattr(H_ref_r, "format", None) == "csr" else H_ref_r.tocsr()
+            restored_any = False
+            for _rb_pass in range(min(len(removed), 16)):
+                weak_cols = {int(c) for c, _ in (getattr(obs_chk, "weak_states", None) or []) if 0 <= int(c) < self.n_state}
+                # 定位所有在亏秩弱方向列（或其邻接 1 跳状态列）上有非零雅可比元的已删行，逆序优先恢复（越晚删越易是低残差临界行）
+                picked_pos: Optional[int] = None
+                if weak_cols:
+                    for rem_i in range(len(removed) - 1, -1, -1):
+                        rp_i = int(getattr(removed[rem_i], "row_pos", -1))
+                        if not (0 <= rp_i < n_orig_base) or active_mask[rp_i]:
+                            continue
+                        row_cols = H_ref_csr.indices[H_ref_csr.indptr[rp_i] : H_ref_csr.indptr[rp_i + 1]]
+                        if any(int(c) in weak_cols for c in row_cols.tolist()):
+                            picked_pos = rem_i
+                            break
+                    if picked_pos is None:
+                        # 换流器 Q_ac/P_ac/P_dc 通过交流母线功率平衡与周边支路/负荷耦合：向 1 跳邻接行扩展查找
+                        H_ref_csc = H_ref_csr.tocsc()
+                        adj_cols = set(weak_cols)
+                        for wc in list(weak_cols):
+                            c_rows = H_ref_csc.indices[H_ref_csc.indptr[wc] : H_ref_csc.indptr[wc + 1]]
+                            for cr in c_rows.tolist():
+                                if cr < n_orig_base:
+                                    for c2 in H_ref_csr.indices[H_ref_csr.indptr[cr] : H_ref_csr.indptr[cr + 1]].tolist():
+                                        adj_cols.add(int(c2))
+                        for rem_i in range(len(removed) - 1, -1, -1):
+                            rp_i = int(getattr(removed[rem_i], "row_pos", -1))
+                            if not (0 <= rp_i < n_orig_base) or active_mask[rp_i]:
+                                continue
+                            row_cols = H_ref_csr.indices[H_ref_csr.indptr[rp_i] : H_ref_csr.indptr[rp_i + 1]]
+                            if any(int(c) in adj_cols for c in row_cols.tolist()):
+                                picked_pos = rem_i
+                                break
+                if picked_pos is None:
+                    # 保底逆序恢复最近删除的原始行
+                    for rem_i in range(len(removed) - 1, -1, -1):
+                        rp_i = int(getattr(removed[rem_i], "row_pos", -1))
+                        if 0 <= rp_i < n_orig_base and not active_mask[rp_i]:
+                            picked_pos = rem_i
+                            break
+                if picked_pos is None:
+                    break
+                rp_restore = int(removed[picked_pos].row_pos)
+                active_mask[rp_restore] = True
+                masked_weights[rp_restore] = effective_base_weights[rp_restore]
+                removed.pop(picked_pos)
+                restored_any = True
+                act_real_chk[rp_restore] = True
+                keep_idx_chk = np.flatnonzero(act_real_chk)
+                try:
+                    obs_chk = self.observability_analysis(
+                        cur_res_r.x if (cur_res_r.x is not None and np.all(np.isfinite(cur_res_r.x))) else None,
+                        take_measurement_view(base_measurements, keep_idx_chk),
+                    )
+                except Exception:
+                    break
+                if obs_chk is not None and bool(getattr(obs_chk, "observable", False)):
+                    break
+            if not restored_any:
+                return cur_res_r, False
+            if n_conv_reg > 0:
+                active_mask[n_orig_base:] = False
+                masked_weights[n_orig_base:] = 0.0
+                effective_base_weights[n_orig_base:] = 0.0
+            need_slice_finalize = True
+            full_normalized_valid = False
+            cur_factor = None
+            cur_leverage = None
+            self._invalidate_estimate_factor_caches()
+            try:
+                rb_res = self.estimate(
+                    measurements=base_measurements,
+                    x0=cur_res_r.x.copy() if (cur_res_r.x is not None and np.all(np.isfinite(cur_res_r.x))) else x0,
+                    verbose=verbose,
+                    _defer_observability=True,
+                    _weight_override=masked_weights,
+                    _value_override=masked_values,
+                    _shared_aat_solver=None,
+                    _shared_aat_plan=shared_aat_plan,
+                    _skip_terminal_alm=True,
+                    _max_iter_cap=min(int(self.max_iter), 60),
+                    _allow_bdr_coarse_stop=False,
+                )
+            except Exception:
+                rb_res = None
+            if rb_res is not None and rb_res.x is not None and np.all(np.isfinite(rb_res.x)) and np.isfinite(rb_res.objective):
+                x0 = rb_res.x.copy()
+                cur_factor = _extract_hyb_factor(rb_res)
+                return rb_res, True
+            return cur_res_r, True
+
         def _finalize_masked_result(
             cur_res: EstimateResult,
             cur_fac,
@@ -13292,6 +13467,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             run_terminal_alm: bool = True,
             rebind_estimator_caches: bool = True,
         ):
+            nonlocal result, cur_factor, conv_reg_unloaded
             orig_is_main = cur_res is result
             if rebind_estimator_caches and n_conv_reg > 0 and not conv_reg_unloaded:
                 _unload_bdr_conv_reg(polish_exact=bool(orig_is_main and cur_res is not None and cur_res.converged))
@@ -13302,6 +13478,25 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 else:
                     # _unload_bdr_conv_reg 已失效共享因子缓存，即便未替换 result 也严禁将僵尸句柄 cur_fac 重新写回缓存
                     cur_fac = None
+            if rebind_estimator_caches and n_conv_reg > 0 and cur_res is not None and removed:
+                # 终局切片剥离临时换流器零锚尾行前，若卸载失败（conv_reg_unloaded=False）、无阻尼 SPD 失败，
+                # 或卸载后仅靠 LM 阻尼/驻点收敛（可能掩盖被联删的组合临界组亏秩），必须核验真实满秩并
+                # 逆序回滚最小关联已删测点保满秩，严禁直接硬砍尾行对外交付 def > 0 的残缺解。
+                _need_unload_rank_chk = bool(
+                    (not conv_reg_unloaded)
+                    or bool(getattr(cur_res, "_undamped_spd_failed", False))
+                    or str(getattr(cur_res, "convergence_mode", "") or "") != "strict"
+                )
+                if _need_unload_rank_chk:
+                    rb_cur, did_rb = _restore_removed_rows_for_unloaded_rank(cur_res)
+                    if did_rb:
+                        cur_res = rb_cur
+                        cur_fac = _extract_hyb_factor(cur_res)
+                        norm_arr = None
+                        if orig_is_main:
+                            result = cur_res
+                            cur_factor = cur_fac
+                        conv_reg_unloaded = True
             if (
                 rebind_estimator_caches
                 and cur_res is not None
@@ -13670,7 +13865,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if prev_b is None or best_local[0] > prev_b[0]:
                             per_bus_top[best_local[1]] = best_local
                 if all_cand_map:
-                    col_deg_rescue = compute_active_column_degrees(H_csr, active_mask, masked_weights)
+                    col_deg_rescue = _col_degrees_without_temp_conv_reg(H_csr)
                     prev_obj = float(result.objective) if np.isfinite(result.objective) else float("inf")
                     rem_quota = min(eff_rescue_round, eff_rescue_cap - len(removed))
                     batch_cands = sorted(per_bus_top.values(), key=lambda item: item[0], reverse=True)[:rem_quota]
@@ -14694,14 +14889,22 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         if reordered_hyb:
                             candidates = _prioritize_unconverged_candidates(reordered_hyb)
             _n_strong_hyb = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
+            _severe_unconv_flood_hyb = bool(
+                (not result.converged)
+                and (not bool(getattr(result, "_coarse_stopped", False)))
+                and float(getattr(result, "max_correction", 0.0)) > 1.0
+                and len(candidates) >= 200
+            )
             auto_burst_hyb = (
                 (_raw_max_remove is None and self.params.max_remove is None)
+                and (not _severe_unconv_flood_hyb)
                 and _meas_cap_base >= 300
                 and burst_max_per_round > max_remove_per_round
                 and _n_strong_hyb > max_remove_per_round
             )
             auto_round_burst_hyb = (
                 (_raw_max_per_round is None and getattr(self.params, "max_remove_per_round", None) is None)
+                and (not _severe_unconv_flood_hyb)
                 and (not auto_burst_hyb)
                 and _meas_cap_base >= 80
                 and _n_strong_hyb >= max(int(max_remove_per_round) + 1, 4)
@@ -14727,7 +14930,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 else None
             )
             cur_col_degrees = (
-                compute_active_column_degrees(cur_H_csr, active_mask, masked_weights)
+                _col_degrees_without_temp_conv_reg(cur_H_csr)
                 if cur_H_csr is not None
                 else None
             )
@@ -15049,11 +15252,21 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                             if _bw_h >= 5.0 * _med_w_h and (_br_h / _bref_h) < 0.05:
                                                 _batch_has_hw_micro_h = True
                                                 break
-                            _unconv_batch_impr_h = (
-                                (np.isfinite(cur_obj) and np.isfinite(prev_kept_obj) and cur_obj < 0.95 * prev_kept_obj)
-                                if _batch_has_hw_micro_h
-                                else _unconv_obj_improved(prev_obj, cur_obj)
-                            )
+                            # 未收敛态批量删测必须对同保留子集基准目标 prev_kept_obj 实现真实显著改善，
+                            # 严禁拿含被删行自身残差平方的 prev_obj 对比伪造改善。
+                            if _batch_has_hw_micro_h:
+                                _unconv_batch_impr_h = bool(
+                                    np.isfinite(cur_obj) and np.isfinite(prev_kept_obj) and cur_obj < 0.95 * prev_kept_obj
+                                )
+                            else:
+                                _unconv_batch_impr_h = bool(
+                                    np.isfinite(cur_obj)
+                                    and np.isfinite(prev_kept_obj)
+                                    and (
+                                        (_unconv_obj_improved(prev_kept_obj, cur_obj) and cur_obj < 0.92 * prev_kept_obj)
+                                        or (prev_kept_obj <= min_unconv_obj_drop and cur_obj <= 0.5 * prev_kept_obj + 1.0e-6)
+                                    )
+                                )
                             trial_conv_rejected = (
                                 (not trial_result.converged and not trial_coarse_stopped and not trial_capped_ok)
                                 if result.converged

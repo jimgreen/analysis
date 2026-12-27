@@ -8582,6 +8582,39 @@ def compute_adaptive_bad_threshold(
                 prev_q = cur_q
             return float(gamma_tail)
 
+        # 预计算各率变量物理量纲组的全局标幺幅值尺度与主流权重中位数：
+        # 防止高压输电网中某个轻载/低权子桶（如 Q_LOAD 或 w=0.01~0.02 粗表计）因单桶 q75_mag < 0.25
+        # 被误判为 100 MVA 低压配网而解除 0.45 安全底板，导致高压低阻抗耦合残差引发大面积连环误删。
+        _grp_rate_stats: Dict[Optional[int], Tuple[float, float, float, float]] = {}
+        if _has_mu_u and valid_idx_all.size > 0:
+            _mag_all_valid = np.maximum(
+                _mu_u[valid_idx_all],
+                np.where(np.isfinite(_zv_u[valid_idx_all]), np.abs(_zv_u[valid_idx_all]), 0.0),
+            )
+            _w_all_valid = w_arr[valid_idx_all]
+            if has_explicit_groups:
+                _gv_rate = g_arr[valid_idx_all]
+                for _gr_k in np.unique(_gv_rate):
+                    _gr_int = int(_gr_k)
+                    if _gr_int not in _rate_set_u:
+                        continue
+                    _gm_loc = _gv_rate == _gr_int
+                    _gw_loc = _w_all_valid[_gm_loc]
+                    _gmag_loc = _mag_all_valid[_gm_loc]
+                    _gmag_fin = _gmag_loc[np.isfinite(_gmag_loc)]
+                    if _gmag_fin.size >= 16:
+                        _gq75, _gq95, _gq99 = _fast_percentiles_1d(_gmag_fin, (75.0, 95.0, 99.0))
+                        _gw_real = _gw_loc[_gw_loc > 0.5]
+                        _gw_med = _fast_median_1d(_gw_real) if _gw_real.size >= 14 else _fast_median_1d(_gw_loc)
+                        _grp_rate_stats[_gr_int] = (float(_gq75), float(_gq95), float(_gq99), float(_gw_med))
+            else:
+                _gmag_fin = _mag_all_valid[np.isfinite(_mag_all_valid)]
+                if _gmag_fin.size >= 16:
+                    _gq75, _gq95, _gq99 = _fast_percentiles_1d(_gmag_fin, (75.0, 95.0, 99.0))
+                    _gw_real = _w_all_valid[_w_all_valid > 0.5]
+                    _gw_med = _fast_median_1d(_gw_real) if _gw_real.size >= 14 else _fast_median_1d(_w_all_valid)
+                    _grp_rate_stats[None] = (float(_gq75), float(_gq95), float(_gq99), float(_gw_med))
+
         def _try_underscaled_bucket_idx(bm_idx: np.ndarray, g_u: Optional[int], b_key_u: int) -> None:
             nonlocal per_row_thr
             if per_row_thr is not None and bool(np.any(per_row_thr[bm_idx] > tau_scale + 1.0e-12)):
@@ -8738,18 +8771,34 @@ def compute_adaptive_bad_threshold(
                 else 0.04
             )
             deep_under_spike_u = np.zeros(s0_vec.size, dtype=bool)
-            # 率变量仅在低标幺幅值配网桶 (rate_ref_floor_u < 0.25) 且深欠标定 (eff_sig_u <= 0.05) 时解除 0.45 硬地板，
-            # 高压输电网 (rate_ref_floor_u >= 0.25) 严格保持原 FWER 孤峰地板零扰动；势变量在深欠标定 (eff_sig_u <= 0.05) 时生效。
+            # 率变量仅在全组真正处于低标幺幅值配网态（单桶 rate_ref_floor_u < 0.25 且全组 q75 < 0.12、q95 < 0.50）、
+            # 非远低于同组主流权重的粗糙低权子桶（_w_bm_med >= 0.05 * grp_w_med）且深欠标定（eff_sig_u <= 0.05）时
+            # 才允许解除 0.45 硬地板；高压输电网（全组 q95 >= 0.50 或低权子桶）严格保持 FWER 孤峰地板零误杀；
+            # 势变量在深欠标定（eff_sig_u <= 0.05）时生效。
             # 分层剥离护栏：若本桶或全网仍存在标称级大粗差涂抹 (max_norm >= 0.75 * tau_base)，优先在标称/常规欠标定层剥离大粗差，
             # 严禁过早压低深欠标定门限引发连带涂抹误删。
             _no_large_smear_u = bool(
                 (not np.any(valid)) or (float(np.max(norm_arr[valid])) < 0.75 * tau_base)
             )
+            _deep_rate_scale_ok = True
+            if is_rate_u:
+                _gr_stat_u = _grp_rate_stats.get(int(g_u) if (has_explicit_groups and g_u is not None) else None)
+                if _gr_stat_u is not None:
+                    _gr_q75_u, _gr_q95_u, _gr_q99_u, _gr_wmed_u = _gr_stat_u
+                    _deep_rate_scale_ok = bool(
+                        (rate_ref_floor_u < 0.25)
+                        and (_gr_q75_u < 0.12)
+                        and (_gr_q95_u < 0.50)
+                        and (_gr_q99_u < 1.00)
+                        and (_w_bm_med >= 0.05 * max(_gr_wmed_u, 1.0e-12))
+                    )
+                else:
+                    _deep_rate_scale_ok = bool(rate_ref_floor_u < 0.25)
             _allow_deep_under = (
                 (rel_red_c is not None)
                 and _no_large_smear_u
                 and (eff_sig_u <= 0.05)
-                and ((not is_rate_u) or (rate_ref_floor_u < 0.25))
+                and ((not is_rate_u) or _deep_rate_scale_ok)
             )
             _deep_thr_gate = np.maximum(
                 (1.30 if is_rate_u else 1.15) * thr_stu,
@@ -8789,6 +8838,58 @@ def compute_adaptive_bad_threshold(
                     & _deep_red_ok
                     & _w_ok_bm
                 )
+                # 深欠标定孤峰稀疏性与反“香肠切片机”自然离散断崖识别：
+                # 仅允许离散孤峰或具明确悬崖边界的真实多点粗差平台解除 0.45 地板；
+                # 若同桶命中超过上限 cap_deep_u，在自然窗口 [1, max_cliff_k] 内搜索最大相邻断崖位置 k_cliff：
+                # - k_cliff <= cap_deep_u：仅放行崖顶前 k_cliff 条（严禁越过断崖误切下方平滑尾）；
+                # - cap_deep_u < k_cliff <= max_cliff_k：需强断崖 (>= 2.0x) 证实多点粗差平台，本轮放行 top cap_deep_u 条，
+                #   后续轮次持续剥离直至到达断崖下方自动停机；
+                # - 窗口内无有效自然断崖：判定为平滑连续重尾（香肠切片温床），整桶取消深欠标定解封。
+                n_deep_u = int(np.count_nonzero(deep_under_spike_u))
+                cap_deep_u = max(3, min(12, int(0.03 * s0_vec.size)))
+                if n_deep_u > cap_deep_u:
+                    dp_all_idx = np.flatnonzero(deep_under_spike_u)
+                    dp_all_sorted = dp_all_idx[np.argsort(norm_bm_u[dp_all_idx])[::-1]]
+                    dp_vals = norm_bm_u[dp_all_sorted]
+                    _sig_bcast_dp = np.broadcast_to(np.maximum(sig_row_u, 1.0e-9), norm_bm_u.shape)
+                    _bg_mask_dp = _w_ok_bm & (~deep_under_spike_u) & np.isfinite(norm_bm_u)
+                    _bg_top_dp = float(np.max(norm_bm_u[_bg_mask_dp])) if bool(np.any(_bg_mask_dp)) else 0.0
+                    _max_cliff_k = min(64, max(cap_deep_u, int(0.03 * s0_vec.size)))
+                    _search_k_max = min(n_deep_u, _max_cliff_k)
+                    _best_cliff_k = 0
+                    _best_cliff_ratio = 0.0
+                    if (
+                        n_deep_u <= max(6, int(0.08 * s0_vec.size))
+                        and max_bm_u >= max(8.0 * q85_bm_u, 0.10)
+                    ):
+                        for _k_dp in range(1, _search_k_max + 1):
+                            _hi_dp = float(dp_vals[_k_dp - 1])
+                            _lo_dp = float(dp_vals[_k_dp]) if _k_dp < n_deep_u else _bg_top_dp
+                            _ratio_dp = _hi_dp / max(_lo_dp, 1.0e-12)
+                            _sig_k_dp = float(_sig_bcast_dp[int(dp_all_sorted[_k_dp - 1])])
+                            if _k_dp <= cap_deep_u:
+                                _ok_cliff = (
+                                    _ratio_dp >= 1.5
+                                    and _hi_dp >= max(15.0 * _sig_k_dp, 8.0 * q85_bm_u, 0.10)
+                                )
+                            else:
+                                _ok_cliff = (
+                                    _ratio_dp >= 2.0
+                                    and _hi_dp >= max(15.0 * _sig_k_dp, 8.0 * q85_bm_u, 0.05)
+                                )
+                            if _ok_cliff and _ratio_dp > _best_cliff_ratio:
+                                _best_cliff_ratio = _ratio_dp
+                                _best_cliff_k = _k_dp
+                    if _best_cliff_k > 0:
+                        _n_release_dp = min(_best_cliff_k, cap_deep_u)
+                        _cand_dp = dp_all_sorted[:_n_release_dp]
+                        _cand_dp = _cand_dp[norm_bm_u[_cand_dp] >= 15.0 * _sig_bcast_dp[_cand_dp]]
+                        keep_dp_u = np.zeros(s0_vec.size, dtype=bool)
+                        if _cand_dp.size > 0:
+                            keep_dp_u[_cand_dp] = True
+                        deep_under_spike_u = keep_dp_u
+                    else:
+                        deep_under_spike_u = np.zeros(s0_vec.size, dtype=bool)
             n_sp_u = int(np.count_nonzero(extreme_spike_u))
             cap_sp_u = max(3, int(0.05 * s0_vec.size))
             if n_sp_u > cap_sp_u:
@@ -8823,6 +8924,18 @@ def compute_adaptive_bad_threshold(
             )
             thr_row_u = np.minimum(tau_scale, np.maximum(thr_stu, eff_floor_u))
             thr_row_u = np.where(_w_ok_bm, thr_row_u, tau_scale)
+            # 高压输电网亚 1σ 低幅残差涂抹集群局部防护：当桶内同时出现 >= 8 条亚标称极低幅超限行
+            # （norm < min(0.35 * tau_base, 1.05)，排除合法低标幺配网深欠标定孤峰）时，
+            # 说明存在高压低阻抗邻域涂抹或盲区估计漂移，将这些亚 1σ 低幅行保护回 tau_scale，
+            # 同时 100% 保留 rn >= 1.05（含 1.8~3.0 次级真粗差集群）与合法配网孤峰的检出能力。
+            if is_rate_u:
+                _low_non_sp_smear = (
+                    (norm_bm_u > thr_row_u)
+                    & (~deep_under_spike_u)
+                    & (norm_bm_u < min(0.35 * tau_base, 1.05))
+                )
+                if int(np.count_nonzero(_low_non_sp_smear)) >= 8:
+                    thr_row_u = np.where(_low_non_sp_smear, tau_scale, thr_row_u)
             above_u_mask = norm_bm_u > thr_row_u
             n_above_u = int(np.count_nonzero(above_u_mask))
             has_any_spike_u = bool(np.any(extreme_spike_u) or np.any(deep_under_spike_u))
