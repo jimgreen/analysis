@@ -198,6 +198,7 @@ from secore.se_math import (
     compute_robust_outlier_norm_floor,
     decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
+    filter_batch_preserving_collinear_voltage_anchors,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
@@ -19088,6 +19089,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             cur_col_degrees,
                         )
                         batch_local = [batch_local[p] for p in safe_pos]
+                    if len(batch_local) >= 2 and cur_H_csr is not None:
+                        safe_vpos, _ = filter_batch_preserving_collinear_voltage_anchors(
+                            cur_H_csr,
+                            [int(valid_cands[i].row_pos) for i in batch_local],
+                            active_mask,
+                            masked_weights,
+                            np.asarray(base_table.meas_type_code, dtype=np.int16),
+                            VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+                            z_values=(masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)),
+                        )
+                        batch_local = [batch_local[p] for p in safe_vpos]
                     if len(batch_local) >= 2 and cur_H_csr is not None:
                         rank_safe_p, perm_crit_p = filter_batch_preserving_structural_rank(
                             cur_H_csr,

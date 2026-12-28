@@ -1,0 +1,541 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,bm,mathtools}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+
+\graphicspath{{figures/}}
+\hyphenation{observ-ability multi-energy hydro-thermal thermo-hydraulic}
+
+\begin{document}
+
+\title{Unified State Estimation for Large-Scale Multi-Energy Pipe and Power Networks}
+
+\author{Author~One,~\IEEEmembership{Member,~IEEE,}
+        Author~Two,~\IEEEmembership{Senior~Member,~IEEE,}
+        and~Author~Three,~\IEEEmembership{Fellow,~IEEE}%
+\thanks{Manuscript prepared for submission to \emph{IEEE Transactions on Smart Grid}.}%
+\thanks{The authors are with the Department of Electrical Engineering (e-mail: author.one@institution.edu).}}
+
+\maketitle
+
+\begin{abstract}
+Unified static state estimation (SE) across large-scale pipe networks (natural gas, 3G--5G heating, hydrogen, industrial steam, and water) and electricity-coupled multi-energy systems remains difficult under cold flat starts and sparse telemetry due to zero-flow pipe singularities, thermal flow-reversal jumps, multi-decade cross-carrier stiffness disparities, and cross-unit bad data masking. This paper proposes a single sparse estimator that handles all fluid, thermal, and coupled electrical carriers without carrier-specific rules. First, passive pipes are formulated as a smooth inverse flow-potential law with closed-form flow retraction, combined with $C^1$ Hermite upwind thermal/enthalpy mixing, constraint-aware damping, and column-equilibrated observability restoration for unanchored fluid islands. Second, after bad data rejection (BDR), physical-scale conservation equalities are closed by softening residual outliers per weight decade, freezing uncoupled thermal/enthalpy states via sparse breadth-first search (BFS), and solving row-scaled symmetric positive-definite augmented Lagrangian (SPD-ALM) filter steps with active-set bound pinning. Third, cross-carrier bad data identification groups telemetry by physical quantity and weight decade, supported by group-equalized Cauchy pre-screening and single-pass bipartite-matching rank protection. Across 231 public systems (5,082 flat-start runs up to 28,900 nodes and 86,360 states), the solver reaches 100.00\% convergence and observability, closes conservation residuals below $5\times 10^{-6}$, attains 94.17\% precision at 106.5~ms median runtime, and outperforms nodal WLS+$3\sigma$, warm-started Huber, warm-started Schweppe-GM, and sequential decoupled baselines.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Integrated multi-energy systems, pipe networks, state estimation, flat-start convergence, natural gas, district heating, hydrogen pipelines, industrial steam, municipal water networks, bad data identification.
+\end{IEEEkeywords}
+
+\section*{Nomenclature}
+\addcontentsline{toc}{section}{Nomenclature}
+\begin{IEEEdescription}[\IEEEusemathlabelsep\IEEEsetlabelwidth{$w_{\mathrm{up}}(q_{\mathrm{in}}),\,\tilde{m}$}]
+\item[$p_{f,i},\,\Pi_{f,i}$] Nodal pressure and generalized potential $\Pi_{f,i}=p_{f,i}^{\alpha_f}$ ($\alpha_f=1$ for water/heat; $\alpha_f=2$ for gas/$\text{H}_2$/steam).
+\item[$q_{ij},\,K_{ij}$] Passive pipe mass/volume flow state and hydraulic/pneumatic conductance parameter.
+\item[$q_s,\,f_{\mathrm{typ}}$] Inverse pipe-law flow smoothing scale and network typical flow magnitude ($q_s / f_{\mathrm{typ}} = 10^{-6}$).
+\item[$T_s,\,T_r,\,h_{\mathrm{st}}$] District heating supply/return temperatures ($^\circ$C) and steam nodal specific enthalpy (kJ/kg).
+\item[$w_{\mathrm{up}}(q_{\mathrm{in}}),\,\tilde{m}$] $C^1$ smooth upwind inflow weight ($\varepsilon_q = 10^{-4}$) and regularized heat-loss denominator ($m_{\mathrm{reg}}=10^{-6}$).
+\item[$\bm{c}(\bm{x}),\,\mathcal{S}$] Nodal mass, thermal, and multi-energy conversion balance residuals and their equality-connected active state subspace.
+\item[$\mathcal{B}_{(g,k)}$] Two-dimensional calibration bin for physical quantity group $g$ and weight decade $k=\lfloor\log_{10} w_i\rfloor$.
+\end{IEEEdescription}
+
+\section{Introduction}
+\IEEEPARstart{D}{ecarbonization} of urban and industrial energy supply increasingly integrates power grids into multi-energy systems \cite{mancarella2014mes,sun2015energy} spanning natural gas networks, 3G--5G district heating loops \cite{liu2016combined,buffa20195gdhc}, green hydrogen pipelines \cite{pan2020p2h}, industrial steam headers \cite{yang2023steam}, and municipal water systems \cite{wang2020water_power}. Coordinating combined heat and power (CHP) units, electrolyzers, electric boilers, heat pumps, and variable-speed pumping stations requires a physically consistent view of pressures, mass flows, temperatures, enthalpies, and bus voltages across all domains \cite{zhao2025ies_tf}. Static state estimation (SE) reconstructs this operating state from noisy SCADA telemetry, pressure gauges, flow meters, and temperature sensors \cite{abur2004power}.
+
+Multi-energy SE has attracted substantial research over the past decade. Early coupled estimators targeted electricity--gas \cite{du2017egse} and electricity--heat \cite{dong2019state} systems via sequential or unified Gauss--Newton solvers. Subsequent studies developed gaseous circuit formulations \cite{yin2023gaseous}, asynchronous adaptive filtering \cite{zang2023async}, decentralized dynamic--static robust estimators \cite{liang2024coupled}, second-order cone programming (SOCP) relaxations \cite{chen2021socp_eh}, partitional decoupled heat--power solvers \cite{zhang2022partitional}, dynamic interval bounds \cite{jiang2025interval_eh}, decentralized three-carrier Gauss--Newton schemes \cite{zheng2022distributed_egh}, variational Bayesian primal--dual decomposition \cite{feng2024primal}, and multi-time-scale electric--gas--hydrogen tracking \cite{jiang2025ieghs}. In parallel, probabilistic and graph-based estimators have been explored for water distribution networks \cite{wang2022water_prob,xing2022gnn_water}, while robust M-estimators \cite{huber1981robust}, least-absolute-value (LAV) \cite{gol2014lav}, maximum exponential absolute value \cite{chen2017meav}, and projection-statistics GM formulations \cite{mili1996projection} address gross measurement errors. Public libraries including GasLib \cite{schmidt2017gaslib}, Pandapipes \cite{lohmeier2020pandapipes}, and WNTR \cite{klise2017wntr} further provide realistic large pipe topologies for benchmarking.
+
+Despite these advances, deploying a single flat-start SE solver across fluid, thermal, and electricity-coupled networks encounters three coupled numerical bottlenecks. First, under standard nodal pressure formulations, passive pipe flow follows $q_{ij} \propto \mathrm{sign}(\Delta\Pi_{ij})|\Delta\Pi_{ij}|^{1/2}$ \cite{banda2006gas,lohmeier2020pandapipes}, whose derivative diverges at uniform flat starts ($\Delta\Pi_{ij}=0$); meanwhile, flow reversals in bidirectional 3G--5G heating and steam loops trigger discontinuous upwind jumps, and multi-decade Jacobian ratios or zero-row-sum fluid islands defeat standard rank checks. Second, combining per-unit voltages, bar-scale pressures, temperatures, and kilojoule-per-kilogram steam enthalpies spans $10^8$--$10^{11}$ in squared weighted stiffness: enforcing hard equalities during bad data rejection (BDR) spreads gross errors across pipes, whereas unsoftened post-BDR projections leave substantial mass and energy balance drift. Third, when meter weights span multiple decades across incompatible physical units, global $3\sigma$ tests miss low-weight fluid faults or delete healthy sensors, while soft Huber/GM estimators leave large thermal and enthalpy bias under clustered outliers.
+
+To overcome these bottlenecks without carrier-specific rules, this paper develops a unified sparse SE framework applicable across single-carrier pipe networks and electricity-coupled multi-energy systems. The main contributions are threefold:
+\begin{enumerate}
+    \item \emph{Smooth mixed flow-potential physics and observability restoration:} Passive pipes are recast in the inverse form $\Delta\Pi_{ij} = q_{ij}\sqrt{q_{ij}^2 + q_s^2}/K_{ij}^2$ with bounded pressure derivatives ($\pm 1$) and closed-form flow retraction. Paired with $C^1$ Hermite upwind thermal/enthalpy mixing, constraint-aware damping, and column-equilibrated observability restoration for unanchored fluid and thermal islands, this eliminates zero-flow singularities, reversal jumps, and hidden rank deficits from flat starts.
+    \item \emph{Outlier-decoupled subspace conservation projection:} After BDR ends, balance equalities are enforced via weight-decade Cauchy outlier softening, thermal-to-hydraulic decoupling, and sparse BFS extraction of the equality-connected subspace so uncoupled thermal or enthalpy states are frozen with zero drift. Row-scaled SPD augmented Lagrangian (SPD-ALM) filter steps with active-set bound pinning tightly close conservation residuals ($\mathrm{tol}_{\mathrm{eq}} = 5\times 10^{-6}$) while preserving sparse SPD efficiency.
+    \item \emph{Cross-carrier 2-D BDR with group-equalized GNC and rank protection:} Telemetry is calibrated across six fluid/thermal physical groups plus electrical/coupling groups crossed with weight decades $\lfloor\log_{10} w_i\rfloor$, supported by group-equalized Cauchy pre-screening and single-pass $O(\mathrm{nnz})$ bipartite-matching rank protection to isolate cross-domain gross errors while guaranteeing full observability.
+\end{enumerate}
+
+Fig.~\ref{fig:tsg_arch} outlines the three-layer architecture. The remainder of this paper is organized as follows. Section~II formulates the smooth mixed flow-potential, thermal/enthalpy, and conversion models. Section~III presents flat-start stabilization, observability restoration, and subspace conservation projection. Section~IV details cross-carrier 2-D bad data identification and sparse execution. Section~V reports extensive validation across public pipe and multi-energy benchmarks, and Section~VI concludes the paper.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig1_tsg_imes_framework.pdf}
+\caption{Three-layer unified state estimation workflow across natural gas, 3G--5G district heating, green hydrogen, industrial steam, municipal water, and electricity-coupled multi-energy networks.}
+\label{fig:tsg_arch}
+\end{figure*}
+
+\section{Unified Multi-Carrier Pipe and Conversion Modeling}
+
+To avoid the zero-flow pipe singularity and thermal reversal jumps described in Section~I, we formulate all fluid, thermal, and coupled conversion equations in a single sparse state space. Passive pipes use an inverse flow-potential relation with exact retraction, heating and steam loops use $C^1$ upwind mixing, and conversion stations connect domains through sparse balance rows.
+
+\subsection{Generalized Potentials and Adaptive Mixed Flow-Potential Pipe Law}
+In steady-state hydraulic and pneumatic networks $f \in \{\mathrm{gas}, \mathrm{heat}, \mathrm{h_2}, \mathrm{st}, \mathrm{wt}\}$, friction head loss across a passive pipe $(i,j)$ follows Darcy--Weisbach, Hazen--Williams, or isothermal Weymouth laws \cite{banda2006gas,lohmeier2020pandapipes}. Expressing nodal pressures through the generalized potential
+\begin{equation}
+\Pi_{f,i} = p_{f,i}^{\alpha_f}, \quad \alpha_f = \begin{cases}
+1, & f \in \{\mathrm{wt}, \mathrm{heat}\} \;\; (\text{incompressible}), \\
+2, & f \in \{\mathrm{gas}, \mathrm{h_2}, \mathrm{st}\} \;\; (\text{compressible}),
+\end{cases}
+\label{eq:gen_pot}
+\end{equation}
+places all five pipe carriers under a common quadratic resistance relationship $K_{ij}^2 \Delta\Pi_{ij} = q_{ij}|q_{ij}|$, where $\Delta\Pi_{ij} = \Pi_{f,i} - \Pi_{f,j} - \Delta\Pi_{ij}^{\mathrm{elev}}$ includes hydrostatic elevation head where present and $K_{ij}>0$ is the pipe conductance. For incompressible water and heating pipes, $\Delta\Pi_{ij}^{\mathrm{elev}} = \rho g (z_j - z_i)$ is the exact static elevation head, whereas for compressible gas, hydrogen, and steam pipes it captures the linearized elevation correction (vanishing on level headers). For industrial steam loops, $K_{ij}$ is evaluated at nominal density $\rho_{\mathrm{nom}}(p_{\mathrm{nom}}, h_{\mathrm{nom}})$. Since superheated steam density scales roughly as $\rho \propto p/T$ and $K_{ij} \propto \sqrt{\rho}$, a relative density shift $\Delta\rho/\rho$ causes a conductance change of $\Delta K_{ij}/K_{ij} \approx \frac{1}{2}\Delta\rho/\rho$. Under typical $<5\%$ header pressure drops, this keeps resistance error below $2.5\%$ while decoupling hydraulic conductance from enthalpy iterations. Two-phase flashing or high-pressure-drop lines would require iterative IAPWS-IF97 density updates.
+
+In a pure nodal potential formulation, eliminating $q_{ij}$ yields $q_{ij} = K_{ij}\,\mathrm{sign}(\Delta\Pi_{ij})|\Delta\Pi_{ij}|^{1/2}$, whose Jacobian derivative $K_{ij}/(2|\Delta\Pi_{ij}|^{1/2})$ diverges at flat start ($\Delta\Pi_{ij}=0$). Rather than accepting severe stiffness near stagnant pipes, we retain passive pipe flows $q_{ij}$ as explicit states alongside $\Pi_{f,i}$ and write the pipe constitutive law in the smooth inverse form:
+\begin{equation}
+c_{\mathrm{pipe},ij}(\bm{x}) = \Delta\Pi_{ij} - \frac{q_{ij}\sqrt{q_{ij}^2 + q_s^2}}{K_{ij}^2} = 0,
+\label{eq:mixed_pipe_law}
+\end{equation}
+where $q_s = \gamma_s \max(f_{\mathrm{typ}}, 10^{-6})$ with default smoothing ratio $\gamma_s = 10^{-6}$ relative to the network's median demand/supply flow $f_{\mathrm{typ}}$. Physically, \eqref{eq:mixed_pipe_law} is $C^\infty$-smooth everywhere with two practical advantages: (i) its potential derivatives are identically $\pm 1$ while its flow derivative $\partial c_{\mathrm{pipe},ij}/\partial q_{ij} = -(2q_{ij}^2 + q_s^2)/(K_{ij}^2\sqrt{q_{ij}^2+q_s^2}) \le -q_s/K_{ij}^2 < 0$ stays strictly negative and bounded, removing the zero-flow singularity; and (ii) nodal mass-balance equations and flow telemetry become strictly linear in $q_{ij}$. For normal operating flows ($|q_{ij}| \gg q_s$), \eqref{eq:mixed_pipe_law} matches exact quadratic friction to $O((q_s/q_{ij})^2) \sim 10^{-12}$.
+
+Squaring $q_{ij}\sqrt{q_{ij}^2+q_s^2}=u_{ij}$ gives the biquadratic $q_{ij}^4 + q_s^2 q_{ij}^2 - u_{ij}^2 = 0$, whose unique positive root is $q_{ij}^2 = \frac{1}{2}(-q_s^2 + \sqrt{q_s^4+4u_{ij}^2})$. Multiplying numerator and denominator by the conjugate $(q_s^2 + \sqrt{q_s^4+4u_{ij}^2})$ avoids subtractive cancellation as $u_{ij}\to 0$ and gives a closed-form retraction back onto the smooth pipe-flow manifold:
+\begin{equation}
+q_{ij}^{\mathrm{ret}}(\Delta\Pi_{ij}) = \frac{u_{ij}}{\sqrt{\frac{1}{2}\!\left(q_s^2 + \sqrt{q_s^4 + 4 u_{ij}^2}\right)}}, \quad u_{ij} = K_{ij}^2 \Delta\Pi_{ij}.
+\label{eq:exact_retract}
+\end{equation}
+Applying \eqref{eq:exact_retract} during line-search backtracking keeps passive flows consistent with updated potentials without inducing artificial quartic penalty barriers from high-weight constitutive rows, preserving rapid quadratic tail convergence.
+
+Active regulated fluid branches (compressors, circulation pumps, and pressure-reducing or flow-control valves) keep independent flow states $q_{\mathrm{reg},b}$. These flows enter nodal mass balances linearly and link to electrical drive power in conversion blocks. Instead of artificial high-conductance pipes, ratio-controlled compressors/reducers (ratio $r_b$), lift-controlled pumps/regulators (gain $\Delta p_{\mathrm{set},b}$, with $p_{f,i}=\Pi_{f,i}^{1/\alpha_f}$ smooth on $p_{f,i}>0$), and flow-controlled valves (setpoint $q_{\mathrm{set},b}$) enforce
+\begin{equation}
+c_{\mathrm{ratio},b} = \frac{\Pi_{f,j} - r_b^{\alpha_f}\Pi_{f,i}}{\Pi_{\mathrm{base}}} = 0,\;
+c_{\mathrm{gain},b} = \frac{p_{f,j} - p_{f,i} - \Delta p_{\mathrm{set},b}}{p_{\mathrm{base}}} = 0,\;
+c_{\mathrm{flow},b} = \frac{q_{\mathrm{reg},b} - q_{\mathrm{set},b}}{f_{\mathrm{typ}}} = 0,
+\label{eq:active_ctrl}
+\end{equation}
+where $\Pi_{\mathrm{base}}$, $p_{\mathrm{base}}$, and $f_{\mathrm{typ}}$ normalize each control law in \eqref{eq:active_ctrl} to the carrier's nominal scale.
+
+\subsection{$C^1$ Smooth Upwind Thermal and Steam Enthalpy Mixing}
+In 3G high-temperature, 4G low-temperature, and 5G bidirectional ambient-loop district heating grids \cite{liu2016combined,buffa20195gdhc}, supply and return temperatures $(T_{s,i}, T_{r,i})$ propagate downstream along active mass flows. Standard upwind mixing switches discontinuously when a pipe flow $q_{ij}$ crosses zero during flat-start iterations, causing non-smooth Jacobian jumps and trapping 5G loops in oscillations.
+
+To keep thermal derivatives continuous across flow reversals while remaining exact under normal flows, let $q_{\mathrm{in},e}$ denote the signed mass flow entering node $i$ along incident pipe $e$. We weight each incoming branch by a cubic Hermite smoothstep over transition band $\varepsilon_q$ (default $10^{-4}$):
+\begin{equation}
+w_{\mathrm{up}}(q_{\mathrm{in}}) = \begin{cases}
+0, & q_{\mathrm{in}} \le 0, \\
+q_{\mathrm{in}}\, t^2(3 - 2t), & 0 < q_{\mathrm{in}} < \varepsilon_q,\;\; t = q_{\mathrm{in}}/\varepsilon_q, \\
+q_{\mathrm{in}}, & q_{\mathrm{in}} \ge \varepsilon_q.
+\end{cases}
+\label{eq:hermite_upwind}
+\end{equation}
+Along each pipe, Sukhov exponential temperature decay divides thermal loss $\lambda_e L_e / c_p$ by positive mass flow. To avoid $0/0$ blow-up at stagnant pipes while keeping exact agreement with standard power flow for $q_+ \ge m_{\mathrm{reg}}$ ($m_{\mathrm{reg}} = 10^{-6}$), we regularize the positive flow denominator with a $C^1$ quadratic floor:
+\begin{equation}
+\tilde{m}(q_+) = \begin{cases}
+\frac{1}{2} m_{\mathrm{reg}}\!\left(1 + (q_+/m_{\mathrm{reg}})^2\right), & q_+ < m_{\mathrm{reg}}, \\
+q_+, & q_+ \ge m_{\mathrm{reg}},
+\end{cases}
+\label{eq:m_tilde}
+\end{equation}
+yielding pipe outlet temperature $T_e^{\mathrm{out}} = T_{\mathrm{amb}} + (T_{\mathrm{up}(e)} - T_{\mathrm{amb}})\exp(-\lambda_e L_e / (c_p \tilde{m}(q_{\mathrm{in},e}^+)))$ via \eqref{eq:m_tilde}. Let $W_{\mathrm{up},i} = \sum_{e\in\mathcal{E}(i)} w_{\mathrm{up}}(q_{\mathrm{in},e}) + w_{\mathrm{src},i}$ sum incoming pipe weights plus any external thermal-source weight $w_{\mathrm{src},i}$ (at source temperature $T_{\mathrm{src},i}$), and let $W_{\mathrm{out},i} = \sum_{e\in\mathcal{E}(i)} w_{\mathrm{up}}(-q_{\mathrm{in},e})$ sum smooth outflow weights. The complete $C^1$ nodal energy mixing balance is
+\begin{equation}
+\begin{aligned}
+&\frac{\sum_{e\in\mathcal{E}(i)} w_{\mathrm{up}}(q_{\mathrm{in},e})\,T_e^{\mathrm{out}} + w_{\mathrm{src},i}T_{\mathrm{src},i} + \varepsilon_{\mathrm{gate}}\,T_i}{W_{\mathrm{up},i} + \varepsilon_{\mathrm{gate}}} - T_i \\
+&\quad + \mathbb{I}_{\mathrm{non\text{-}inj}}(i)\,\frac{\varepsilon_{\mathrm{gate}}}{W_{\mathrm{up},i} + \varepsilon_{\mathrm{gate}}}\,\frac{\sum_{e\in\mathcal{E}(i)} w_{\mathrm{up}}(-q_{\mathrm{in},e})\,(T_i - T_{\mathrm{other}(e)})}{W_{\mathrm{out},i} + \varepsilon_{\mathrm{gate}}} = 0,
+\end{aligned}
+\label{eq:smooth_tbal}
+\end{equation}
+with $\varepsilon_{\mathrm{gate}} = 10^{-5}$. Under normal inflow ($W_{\mathrm{up},i} \gg \varepsilon_{\mathrm{gate}}$), the second term vanishes smoothly. At non-injection transit nodes ($\mathbb{I}_{\mathrm{non\text{-}inj}}(i)=1$) experiencing transient stagnation ($W_{\mathrm{up},i} \to 0$ with $W_{\mathrm{out},i}>0$), the ratio $\varepsilon_{\mathrm{gate}}/(W_{\mathrm{up},i}+\varepsilon_{\mathrm{gate}})\to 1$ activates a $C^1$ zero-gradient outflow closure. This anchors $T_i$ to its downstream neighbor average and prevents unphysical temperatures below $0^\circ$C.
+
+Industrial steam networks \cite{yang2023steam} obey the analogous upwind advection structure in nodal specific enthalpy $h_{\mathrm{st},i}$ (kJ/kg) with pipe thermal dissipation $\Delta h_e^{\mathrm{loss}}$ and load heat extraction $\Phi_{\mathrm{load},i} = m_{\mathrm{load},i}(h_{\mathrm{st},i} - h_{\mathrm{cond},i})$, where $h_{\mathrm{cond},i}$ is the condensate return enthalpy. Although $h_{\mathrm{st},i} \sim 2{,}700\text{--}3{,}400$~kJ/kg differs from per-unit electrical states by three to four orders of magnitude (and $10^8\text{--}10^{11}$ in squared weighted terms), isolating enthalpy states in both physical grouping and subspace projection prevents numerical cross-contamination.
+
+\subsection{Cross-Carrier Conversion Balances and Unified WLS Problem}
+Coupling stations connect electrical buses to fluid and thermal nodes through sparse balance equations evaluated via pre-cached endpoint state indices. For CHP units and gas turbines, gas mass inflow $m_{\mathrm{gas}}$ couples directly to electrical output $P_{\mathrm{el}}$ and thermal power $\Phi_{\mathrm{ht}} = c_p m_{\mathrm{ht}}(T_s - T_r)$ via fuel lower heating value $\mathrm{LHV}_{\mathrm{gas}}$ and efficiencies $(\eta_e, \eta_h)$:
+\begin{equation}
+P_{\mathrm{el}} - \eta_e m_{\mathrm{gas}}\mathrm{LHV}_{\mathrm{gas}} = 0, \quad \Phi_{\mathrm{ht}} - \eta_h m_{\mathrm{gas}}\mathrm{LHV}_{\mathrm{gas}} = 0.
+\label{eq:chp_bal}
+\end{equation}
+Analogous sparse cross-domain rows to \eqref{eq:chp_bal} link power-to-hydrogen electrolyzers and fuel cells ($m_{\mathrm{h_2}} = \eta_{\mathrm{p2h}} P_{\mathrm{p2h}} / \mathrm{LHV}_{\mathrm{h_2}}$ and $P_{\mathrm{hfc}} = \eta_{\mathrm{hfc}} m_{\mathrm{h_2}} \mathrm{LHV}_{\mathrm{h_2}}$ \cite{pan2020p2h}), electric boilers, heat pumps, and variable-speed water pumps ($\Phi_{\mathrm{hp/eb}} = \mathrm{COP}\cdot P_{\mathrm{el}}$ and $P_{\mathrm{pump}} = g\,m_{\mathrm{wt}}\Delta H / (\eta_{\mathrm{pump}}\rho_{\mathrm{wt}})$ \cite{wang2020water_power}), as well as primary-to-secondary heat exchangers ($(1 - \zeta_{\mathrm{loss}}) m_{\mathrm{pri}}(T_{s,\mathrm{pri}} - T_{r,\mathrm{pri}}) = m_{\mathrm{sec}}(T_{s,\mathrm{sec}} - T_{r,\mathrm{sec}})$).
+
+Concatenating all active domain states into $\bm{x} = [\bm{x}_e^\top, \bm{x}_{\mathrm{gas}}^\top, \bm{x}_{\mathrm{heat}}^\top, \bm{x}_{\mathrm{h_2}}^\top, \bm{x}_{\mathrm{st}}^\top, \bm{x}_{\mathrm{wt}}^\top]^\top \in \mathcal{X} \subseteq \mathbb{R}^n$, static multi-energy SE minimizes the active weighted least-squares objective
+\begin{equation}
+\min_{\bm{x}\in\mathcal{X}} \; J(\bm{x};\mathcal{A}) = \frac{1}{2}\sum_{i\in\mathcal{A}} w_i \left(z_i - h_i(\bm{x})\right)^2 \quad \text{s.t.}\;\; \bm{c}(\bm{x}) = \bm{0},
+\label{eq:me_wls}
+\end{equation}
+where $\mathcal{X}$ enforces carrier physical bounds (strictly positive pressures, physical temperature and enthalpy intervals, and voltage floors), and $\bm{c}(\bm{x})=\bm{0}$ collects zero-injection mass balances, nodal mixing balances, and cross-carrier conversion equalities.
+
+\section{Flat-Start Stabilization and Conservation Manifold Projection}
+
+Section~II removed local derivative singularities from individual pipe and thermal laws. Solving \eqref{eq:me_wls} reliably from flat starts under blind zones and gross errors requires two complementary stages that directly govern the ablation gains verified in Section~V-D and Section~V-E: (i) constraint-aware damping and column-equilibrated observability restoration during primary WLS/LM, and (ii) outlier-decoupled subspace SPD-ALM projection to close conservation balances after BDR finishes.
+
+\subsection{Constraint-Aware Damping and Observability Restoration}
+During Gauss--Newton / Levenberg--Marquardt iterations on mixed fluid-thermal systems, pipe constitutive rows carry high nominal stiffness ($w_{\mathrm{law}} = 10^8$ scaled by conductance uncertainty $\sigma_e = \epsilon_{\mathrm{rel}}|\Delta\Pi_{\mathrm{ref}}| + \epsilon_\pi \Pi_{\mathrm{base}}$). If standard diagonal Marquardt damping uses the full normal-matrix diagonal $\mathrm{diag}(\bm{H}^\top \bm{W} \bm{H})$, those $10^8$-weighted rows inflate damping by six to eight orders of magnitude and stall pressure updates. We therefore construct the damping metric $\bm{D}_{\mathrm{meas}}$ strictly from real telemetry rows (excluding virtual constraint rows) while keeping full Jacobians in $\bm{H}^\top \bm{W}_{\mathcal{A}} \bm{H}$:
+\begin{equation}
+\left(\bm{H}^\top \bm{W}_{\mathcal{A}} \bm{H} + \mu \bm{D}_{\mathrm{meas}}\right)\Delta\bm{x} = \bm{H}^\top \bm{W}_{\mathcal{A}} \bm{r}.
+\label{eq:ca_damping}
+\end{equation}
+At each line-search trial $\bm{x}_{\mathrm{try}} = \mathrm{clip}_{\mathcal{X}}(\bm{x} + \alpha \Delta\bm{x})$, passive pipe flows are retracted via \eqref{eq:exact_retract} before re-evaluating residuals so every accepted iterate stays on the smooth hydraulic manifold.
+
+Under regional telemetry outages and blind zones, standard structural matching \cite{pothen1990computing} misses two rank issues. First, flow and pressure Jacobian entries can span many orders of magnitude across mixed pipe laws and units, causing unscaled normal-matrix tests to misclassify valid pressure columns as singular. Second, a hydraulic component $\mathcal{C}$ containing only pressure-difference, flow, and zero-injection rows satisfies $|\sum_{j\in\mathcal{C}} H_{ij}|\approx 0$ on every incident row. The constant shift $\bm{1}_{\mathcal{C}}$ then lies in the nullspace even when maximum bipartite matching reports full structural rank.
+
+We resolve both issues in $O(\mathrm{nnz})$ time before solving. First, rank is verified on the unit-diagonal column-scaled correlation matrix $\bm{G}_{\mathrm{eq}} = \bm{D}_c (\bm{H}^\top \bm{H})\bm{D}_c$, with three steps of randomized inverse iteration checking $\sigma_{\min}$. Second, single-degree passive pipe rows ($\mathrm{col\_nnz}=1$) are dropped to avoid false bridging, and one graph pass finds all zero-row-sum pressure islands and places one weak pressure anchor ($w=10^{-4}$) per island. Third, on heating and steam grids, weak thermal-row derivatives on pressure columns are masked during hydraulic matching so flow-reversal terms cannot hide unanchored islands, and steam enthalpy nodes lacking direction-independent thermal meters are pre-anchored. Combined with batch bipartite matching for unmatched columns, this keeps every run full rank with minimal perturbation.
+
+\subsection{Subspace-Reduced Row-Scaled SPD-ALM Projection}
+Enforcing zero-injection mass and conversion balances with high penalties during BDR spreads gross measurement errors into neighboring rows. We therefore keep moderate row-energy weights during BDR and execute a terminal conservation projection once BDR converges \cite{nocedal2006numerical}. Two practical obstacles arise across multi-carrier networks: residual unrejected outliers (e.g., low-leverage meters below $3\sigma$ or box-pinned pipe rows) pull against the equality manifold, and thousands of decoupled temperature or enthalpy states do not enter hydraulic mass balances.
+
+To eliminate outlier distortion before projection, active non-equality telemetry rows are grouped by weight decade $k=\lfloor\log_{10} w_i\rfloor$. Within each decade having at least 10 rows, a 50\%-breakdown half-normal background scale $\hat{\sigma}_k$ over weighted residuals $u_i = \sqrt{w_i}|r_i|$ defines threshold $c_k = 3.8 \max(1.0, \hat{\sigma}_k)$, and any residual outlier ($u_i > c_k$)—as well as any box-pinned high-weight constitutive row ($w_i > 10^7, |r_i|>0.1$)—is softened via a Cauchy secant weight:
+\begin{equation}
+w_i^{\mathrm{proj}} = w_i \cdot \max\!\left(\frac{1}{1 + (u_i/c_k)^2},\, 10^{-7}\right).
+\label{eq:cauchy_soften}
+\end{equation}
+Next, weak cross-derivatives of thermal mixing rows with respect to hydraulic columns are zeroed and conversion rows are normalized to physical kW or flow units. Starting from columns incident to target equalities $\mathcal{E}_{\mathrm{eq}}$, a compiled sparse BFS extracts the equality-connected state subspace $\mathcal{S} \subseteq \{1,\dots,n\}$ and freezes all uncoupled states $\mathcal{S}^c$ ($\Delta\bm{x}_{\mathcal{S}^c} = \bm{0}$), cutting factorization dimension and preventing numerical drift in unaffected thermal or enthalpy blocks.
+
+On the reduced subspace $\mathcal{S}$ with state scaling $\bm{s}_x$ and $\tilde{\bm{H}} = \bm{H}\mathrm{diag}(\bm{s}_x)$, let $d_k^{\mathrm{real}} = \sum_{i\notin\mathcal{E}_{\mathrm{eq}}} w_i^{\mathrm{proj}} \tilde{H}_{ik}^2$ be the local measurement stiffness of state $k$, $d_{\mathrm{loc},j} \triangleq \max_{k:\tilde{H}_{jk}\neq 0} d_k^{\mathrm{real}}$ be the peak incident stiffness of equality row $j$, and $E_{\mathrm{med}} = \mathrm{median}_{i\notin\mathcal{E}_{\mathrm{eq}}}(w_i^{\mathrm{proj}}\|\tilde{\bm{h}}_i\|_2^2)$ be the median real-row stiffness. Each equality row $j \in \mathcal{E}_{\mathrm{eq}}$ receives a row-scaled penalty weight
+\begin{equation}
+\rho_j^{(t)} = \mathrm{clip}\!\left(\frac{\gamma_t \max\!\left(d_{\mathrm{loc},j},\, E_{\mathrm{med}},\, 1\right)}{\|\tilde{\bm{h}}_j\|_2^2},\; \rho_{\min},\; \rho_{\max}\right),
+\label{eq:alm_rho}
+\end{equation}
+with $\gamma_t = 5\times 10^3 \cdot 5^{\min(t,5)}$, $\rho_{\min}=10^2$, and $\rho_{\max}=5\times 10^9$. At outer step $t$, minimizing $\mathcal{L}_{\bm{\rho}^{(t)}}(\bm{x}_{\mathcal{S}}, \bm{\lambda}^{(t)}) = \frac{1}{2}\sum_{i\notin\mathcal{E}_{\mathrm{eq}}} w_i^{\mathrm{proj}} r_i^2 + \sum_{j\in\mathcal{E}_{\mathrm{eq}}}\!\left(\lambda_j^{(t)} c_j + \frac{1}{2}\rho_j^{(t)} c_j^2\right)$ via Jacobi-scaled SPD Gauss--Newton steps inside a scaled trust region ($r_{\mathrm{tr}}=0.35$, with up to four active-set passes pinning outward-moving bound variables) keeps normal-matrix conditioning bounded across $10^8$--$10^{11}$ unit scales. Anti-windup dual updates follow:
+\begin{equation}
+\lambda_j^{(t+1)} = \begin{cases}
+0, & c_j^{(t+1)} c_j^{(t)} < 0, \\
+\frac{1}{2}\lambda_j^{(t)}, & \text{trust-region clipped}, \\
+\lambda_j^{(t)} + \rho_j^{(t)} c_j^{(t+1)}, & \text{otherwise},
+\end{cases}
+\label{eq:alm_dual}
+\end{equation}
+and candidate steps are accepted under a Fletcher--Leyffer filter \cite{fletcher2002filter} balancing normalized equality violation $\max_{j\in\mathcal{E}_{\mathrm{eq}}} |c_j(\bm{x})|/s_{\mathrm{eq},j}$ ($s_{\mathrm{eq},j} = \max(1.0, |c_j^{\mathrm{scale}}|)$) and the measurement objective until the maximum conservation error drops below $\mathrm{tol}_{\mathrm{eq}} = 5\times 10^{-6}$.
+
+\emph{Remark (Subspace Decoupling and Conditioning Bounds):} Because bipartite BFS collects the full connected component $\mathcal{S}$ reachable from $\mathcal{E}_{\mathrm{eq}}$ in the active sparsity graph of $\bm{H}(\bm{x})$, no equality or active measurement row links $\mathcal{S}$ and $\mathcal{S}^c$. The normal matrix splits into $\bm{G} = \mathrm{blkdiag}(\bm{G}_{\mathcal{S}\mathcal{S}}, \bm{G}_{\mathcal{S}^c\mathcal{S}^c})$ with zero equality forcing on $\mathcal{S}^c$, making $\Delta\bm{x}_{\mathcal{S}^c} = \bm{0}$ exact. Meanwhile, \eqref{eq:alm_rho} bounds the diagonal stiffness contribution of any equality row $j$ on incident column $k$ by $\rho_j^{(t)}\tilde{H}_{jk}^2 \le \gamma_t \max(d_{\mathrm{loc},j}, E_{\mathrm{med}}, 1)$, keeping condition-number growth $O(\gamma_t)$ across arbitrary physical units. Sign-flip resetting in \eqref{eq:alm_dual} suppresses multiplier windup under the increasing $\gamma_t$ schedule and filter acceptance. When dense thermal power meters ($\Phi_i = c_p m_i(T_{s,i}-T_{r,i})$) link hydraulic and thermal blocks, $\mathcal{S}$ expands accordingly ($1 - |\mathcal{S}|/n \to 0$) and the method reduces smoothly to exact full-space SPD-ALM.
+
+\section{Cross-Carrier 2-D Bad Data Identification and Sparse Execution}
+
+Given flat-start convergence and conservation closure from Section~III, we next address gross telemetry errors across incompatible physical units and multi-decade weight ratios. This section presents the 2-D physical-group BDR method, sparse implementation, and complete solver in Algorithm~\ref{alg:tsg_me_se}.
+
+\subsection{2-D Physical-Group Calibration and Hetero-Weight GNC Screening}
+Because a single multi-energy snapshot mixes nodal pressures, pipe mass flows, supply/return temperatures, thermal powers, steam enthalpies, and electrical voltages/flows, normalized residuals from different domains exhibit distinct variance distributions even when all meters are healthy. We partition active real measurements into 2-D bins $\mathcal{B}_{(g,k)}$ indexed by physical quantity group $g$ and weight decade $k = \lfloor\log_{10} w_i\rfloor$. For fluid and thermal carriers, measurements are explicitly grouped into six physically homogeneous classes:
+\begin{equation}
+g \in \{\text{Pressure},\; \text{Mass Flow},\; T_{\mathrm{sup}},\; T_{\mathrm{ret}},\; \Phi_{\mathrm{heat}},\; h_{\mathrm{st}}\},
+\label{eq:fluid_groups}
+\end{equation}
+while electrical voltage, power, and coupling-station measurements occupy separate groups so $3{,}000$~kJ/kg steam enthalpy readings never share a residual scale with $1.0$~p.u. bus voltages or $5$~bar water pressures.
+
+Within each bin $\mathcal{B}_{(g,k)}$, let $\bm{r}_N$ denote normalized residuals $r_{N,i} = |r_i|/\sqrt{\Omega_{ii}}$, where $\Omega_{ii}$ is computed via sparse leverage propagation. Instead of a fixed $3\sigma$ cutoff across tens of thousands of meters, we scale $\tau_{\mathrm{base}}=3.0$ using the Gaussian extreme-value family-wise error rate (FWER) law anchored at $m_{\mathrm{ref}}=200$ effective meters ($\alpha_{\mathrm{ref}} = 2\Phi(-3.0)\approx 2.7\times 10^{-3}$). We then combine this threshold with the $Q_{50}\text{--}Q_{60}$ half-normal background scale $\hat{\sigma}_{(g,k)}$ inside $\mathcal{B}_{(g,k)}$:
+\begin{equation}
+\tau_{\mathrm{scale}} = \sqrt{\tau_{\mathrm{base}}^2 + 2\ln\!\left(\max(m_{\mathrm{eff}}, m_{\mathrm{ref}})/m_{\mathrm{ref}}\right)}, \quad
+\tau_{(g,k)} = \tau_{\mathrm{scale}} \cdot \max\!\left(1.0,\; \hat{\sigma}_{(g,k)}\right).
+\label{eq:fwer_2d}
+\end{equation}
+Under extreme heterogeneous weights (e.g., multi-decade meter-weight spreads across heterogeneous sensors), a high-weight leverage gross error can absorb most of the WLS fit and shrink its own normalized residual below $\tau_{(g,k)}$ while inflating surrounding low-weight residuals. Whenever heterogeneous weight dominance is detected across active groups, a two-stage group-equalized graduated non-convexity (GNC) warmup runs in an isolated snapshot before hard deletion. Stage~1 initializes with group-equalized median weights $w_{\mathrm{eq},i}$ so high-weight leverage faults do not steer the flat start into a biased basin. Stage~2 (up to 4 outer reweighting rounds) then applies redescending Cauchy weights scaled by each group's robust half-normal residual scale $\hat{\sigma}_g = \max(0.5, \mathrm{median}_{i\in g}(\sqrt{w_{\mathrm{eq},i}}|r_i|)/\Phi^{-1}(0.75))$:
+\begin{equation}
+w_i^{\mathrm{gnc}} = \frac{w_{\mathrm{eq},i}}{1 + \left(\sqrt{w_{\mathrm{eq},i}}\,|r_i| / (c_{\mathrm{gnc}}\,\hat{\sigma}_g)\right)^2}, \quad c_{\mathrm{gnc}} = 2.5,
+\label{eq:gnc_cauchy}
+\end{equation}
+exposing masked high-weight leverage outliers before returning to unweighted WLS on the remaining valid telemetry. Before removing any priority-ordered candidate batch $\mathcal{C}$, a single-pass $O(\mathrm{nnz})$ bipartite-matching filter checks maximum matching on $\mathcal{A}\setminus\mathcal{C}$ and restores minimal lowest-priority rows via reverse-priority augmenting paths whenever a rank deficit occurs, keeping sparse fluid branches observable without blocking high-residual removals. If a single-degree critical pressure gauge is retained by this rank guard despite exhibiting a large normalized residual, a post-solve neighborhood-consistency alarm compares its reading against adjacent connected pressure estimates and optionally applies local soft downweighting without removing the measurement from the basis.
+
+\subsection{Sparse Factorization and Multi-Energy Endpoint Caching}
+To keep flat-start multi-energy BDR and terminal subspace projection fast on large pipe and electricity-coupled networks (verified in Section~V-E), three sparse execution mechanisms operate without numerical approximation. First, all cross-carrier conversion equations pre-resolve exact state column offsets once at initialization for contiguous array evaluation. Second, multi-threaded Intel MKL PARDISO handle pooling \cite{schenk2004pardiso} and process-wide read-only CHOLMOD symbolic caches \cite{chen2008cholmod} amortize fill-reducing orderings across Newton, BDR, and SPD-ALM solves. Third, anchored low-rank Woodbury updates with online leverage propagation accelerate BDR trial deletions, while fixed-CSR Jacobian scattering, upper-triangular normal-matrix assembly, sparse BFS extraction, and bin quantile calibration run in compiled C++17 kernels.
+
+All default parameters in Sections~II--IV are grounded in physical or statistical bounds and kept fixed across all networks without carrier- or case-specific tuning (Table~\ref{tab:tsg_params}); Section~V-D verifies low sensitivity across four to five orders of magnitude.
+
+\begin{table}[!t]
+\centering
+\caption{Fixed Default Parameters Grounded in Physical and Statistical Bounds}
+\label{tab:tsg_params}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Category} & \textbf{Key Constants} & \textbf{Physical / Statistical Basis} \\
+\midrule
+Pipe law \eqref{eq:mixed_pipe_law} & $\gamma_s=q_s/f_{\mathrm{typ}}=10^{-6}$ & $O(10^{-12})$ friction match, smooth zero flow \\
+Upwind \eqref{eq:hermite_upwind}--\eqref{eq:smooth_tbal} & $\varepsilon_q=10^{-4}$, $m_{\mathrm{reg}}=10^{-6}$, $\varepsilon_{\mathrm{gate}}=10^{-5}$ & $C^1$ reversal \& stagnation closure \\
+2-D BDR \eqref{eq:fwer_2d}--\eqref{eq:gnc_cauchy} & $\tau_{\mathrm{base}}=3.0$, $m_{\mathrm{ref}}=200$, $c_{\mathrm{gnc}}=2.5$ & Gaussian FWER \& Cauchy GNC \\
+SPD-ALM \eqref{eq:cauchy_soften}--\eqref{eq:alm_rho} & $c_k=3.8$, $r_{\mathrm{tr}}=0.35$, $\mathrm{tol}_{\mathrm{eq}}=5\times 10^{-6}$ & Half-normal softening \& conservation \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Algorithm~\ref{alg:tsg_me_se} summarizes the complete multi-energy SE workflow.
+
+\begin{algorithm}[!t]
+\caption{Unified State Estimation for Large-Scale Multi-Energy Pipe and Power Networks}
+\label{alg:tsg_me_se}
+\begin{algorithmic}[1]
+\Require Multi-energy network model, telemetry $(\bm{z}, \bm{W})$, flat start $\bm{x}^{(0)}$, tolerance $\mathrm{tol}=10^{-6}$, max iterations $K_{\max}=500$, BDR threshold $\tau_{\mathrm{base}}=3.0$.
+\State Build generalized potentials \eqref{eq:gen_pot}, mixed pipe laws \eqref{eq:mixed_pipe_law}, $C^1$ upwind mixing plans \eqref{eq:hermite_upwind}--\eqref{eq:smooth_tbal}, and pre-cached coupling endpoint indices.
+\State Run equipment-rating prefilter and column-equilibrated $O(\mathrm{nnz})$ observability restoration (zero-row-sum pressure islands, thermal-derivative masking, and steam pre-anchors; $w=10^{-4}$).
+\State Solve initial WLS/LM from $\bm{x}^{(0)}$ using constraint-aware damping \eqref{eq:ca_damping} and closed-form pipe-flow retraction \eqref{eq:exact_retract} at every line-search step.
+\If{BDR active and hetero-weight dominance detected}
+    \State Execute group-equalized GNC screening across physical groups \eqref{eq:fluid_groups} to expose masked high-weight leverage outliers.
+\EndIf
+\While{BDR active and candidate pool non-empty}
+    \State Partition active real rows into 2-D bins $\mathcal{B}_{(g,k)}$ and compute FWER half-normal thresholds \eqref{eq:fwer_2d}.
+    \State Filter candidate batch via single-pass $O(\mathrm{nnz})$ bipartite-matching rank check; trial-solve safe batch via Woodbury/PARDISO with flow retraction \eqref{eq:exact_retract} and check objective drop.
+\EndWhile
+\State Apply weight-decade Cauchy outlier softening \eqref{eq:cauchy_soften}, extract equality-connected active subspace $\mathcal{S}$ via sparse BFS, and run row-scaled SPD-ALM filter projection until $\|\bm{c}(\hat{\bm{x}})\|_\infty < 5\times 10^{-6}$.
+\State Perform final observability audit; \Return $\hat{\bm{x}}$.
+\end{algorithmic}
+\end{algorithm}
+
+\section{Validation Across 231 Multi-Energy and Pipe Networks}
+
+We next evaluate Algorithm~\ref{alg:tsg_me_se} on 231 public non-electric and electricity-coupled networks (5,082 strict flat-start runs). Results cover overall performance across eight network classes and five operating regimes, comparisons with four external baselines, module ablation, conservation projection methods, and scaling up to 86,360 states.
+
+\subsection{231-Model Benchmark Suite and Telemetry Protocol}
+The benchmark covers 231 public models across eight classes (5,082 flat-start runs):
+\begin{itemize}
+    \item \emph{Single-carrier fluid and thermal networks (198 models, 4,356 runs):} 36 natural gas grids (4--4,643 nodes, up to 10,200 states, including GasLib-4197 \cite{schmidt2017gaslib} and SciGRID\_gas EU), 38 district heating networks (3--931 nodes, 3G/4G/5G loops, OpenDHN Verbier, and G\"orlitz \cite{lohmeier2020pandapipes}), 14 hydrogen grids (11--4,643 nodes, including the European Hydrogen Backbone), 11 industrial steam networks (12--931 nodes), and 99 water networks (3--28,900 nodes, up to 86,360 states, including BWSN2, L-Town, and WNTR cases \cite{klise2017wntr}).
+    \item \emph{Coupled multi-energy systems (33 models, 726 runs):} 13 electricity--gas--heat systems (\texttt{ies\_egh}, 44--2,013 nodes, up to 6,443 states), 14 electricity--heat--hydrogen and five-carrier systems (\texttt{ies\_eh\_ehh}, 25--1,321 nodes, up to 4,704 states), and 6 electricity--water systems (\texttt{ies\_water}, 25--1,464 nodes, up to 3,613 states).
+\end{itemize}
+
+Each model is tested under six base telemetry setups (M1--M6) and four stressed regimes (heavy load SC1, light/reverse flow SC2, $N{-}1$ outage SC3, and boundary shift SC4) paired with four stressed setups (E1--E4), giving 5,082 independent flat-start runs. Table~\ref{tab:tsg_protocol} lists all 10 setups and their outcomes. Ground-truth states are generated directly from the public GasLib, Pandapipes, WNTR, and coupled benchmark topologies; noise-free runs (M1) verify zero modeling discrepancy ($0.00000$~bar and $0.000^\circ$C median error). All runs share the same settings ($\mathrm{tol}=10^{-6}$, $K_{\max}=500$, $\tau_{\mathrm{base}}=3.0$, $w_{\mathrm{pseudo}}=10^{-4}$, strict flat start) and run serially on an Intel Core i9-13900H workstation (20 threads, 64~GB RAM, Windows~10, Python~3.11.6, NumPy~2.2.6, SciPy~1.17.1, Intel MKL PARDISO, and C++17 kernels). Benchmark scripts will be released upon publication.
+
+\begin{table*}[!t]
+\centering
+\caption{Multi-Energy Measurement Protocol and Per-Configuration Outcomes (231 Public Models, 5,082 Strict Flat-Start Runs)}
+\label{tab:tsg_protocol}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+\textbf{ID} & \textbf{Telemetry \& Bad-Data Specification} & \textbf{BDR} & \textbf{Runs} & \textbf{Conv. / Obs.} & \textbf{$J/\mathrm{dof}{>}2$} & \textbf{Med (ms)} & \textbf{Med $p$ MAE} & \textbf{Med $T_s$ MAE} & \textbf{GT Bad} & \textbf{BDR TP : FP (Prec.)} \\
+\midrule
+M1 & Full noise-free flow truth (reference check) & Off & 231 & 231 / 231 & 0 & 28.7 & 0.00000~bar & 0.000$^\circ$C & 0 & --- \\
+M2 & Full telemetry + $1\sigma$ Gaussian noise & Off & 231 & 231 / 231 & 0 & 47.4 & 0.00108~bar & 0.138$^\circ$C & 0 & --- \\
+M3 & Typical engineering redundancy ($\sim 70\%$) + $1\sigma$ & Off & 231 & 231 / 231 & 0 & 64.4 & 0.00283~bar & 0.139$^\circ$C & 0 & --- \\
+M4 & Low redundancy / sparse ($\sim 40\%$) + $1\sigma$ & Off & 231 & 231 / 231 & 0 & 90.9 & 0.00552~bar & 0.169$^\circ$C & 0 & --- \\
+M5 & $\sim 70\%$ redundancy + 3\% bad ($10\sigma$--$20\sigma$, cap 60) & On & 231 & 231 / 231 & 0 & 156.1 & 0.00734~bar & 0.140$^\circ$C & 5,074 & 1,529 : 28 (\textbf{98.20\%}) \\
+M6 & $100\times$ weights + 5\% blind + 2.5\% bad ($12$--$25\sigma$) & On & 231 & 231 / 231 & 0 & 252.3 & 0.00438~bar & 0.130$^\circ$C & 3,832 & 1,451 : 72 (\textbf{95.27\%}) \\
+\midrule
+E1 & Stressed SC1--SC4 + full $1\sigma$ Gaussian noise & Off & 924 & 924 / 924 & 0 & 47.5 & 0.00127~bar & 0.143$^\circ$C & 0 & --- \\
+E2 & Stressed SC1--SC4 + $\sim 25\%$ sparse + 12\% blind zone & Off & 924 & 924 / 924 & 0 & 101.4 & 0.00704~bar & 0.186$^\circ$C & 0 & --- \\
+E3 & Stressed SC1--SC4 + $4\sigma$ heavy-tail + 15\% bias drift & Off & 924 & 924 / 924 & 7$^\dagger$ & 105.9 & 0.08417~bar & 1.209$^\circ$C & 0 & --- \\
+E4 & Stressed SC1--SC4 + $10{,}000\times$ weights + 8\% compound bad & On & 924 & 924 / 924 & 0 & 583.0 & 0.00560~bar & 0.130$^\circ$C & 31,188 & 12,841 : 879 (\textbf{93.59\%}) \\
+\bottomrule
+\multicolumn{11}{@{}l}{\footnotesize $^\dagger$E3 deliberately injects unrejected $+3\%$--$+8\%$ positive bias drift on 15\% of meters without BDR; all 4,158 non-drift snapshots have zero $J/\mathrm{dof}>2.0$. Note: Med $p$ MAE aggregates bar-domain fluid networks (gas, heat, $\text{H}_2$, water, and coupled IES); MPa-domain steam networks are reported separately in Section~V-B.}
+\end{tabular}
+\end{table*}
+
+\subsection{Results Across Eight Network Classes and Five Regimes}
+Table~\ref{tab:tsg_8cat} summarizes results across all eight classes, and Table~\ref{tab:tsg_scenarios} groups them by operating regime.
+
+\begin{table*}[!t]
+\centering
+\caption{Serial Benchmark Across Eight Non-Electric and Coupled Multi-Energy Network Classes (231 Models, 5,082 Runs)}
+\label{tab:tsg_8cat}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+\textbf{Network Class} & \textbf{Models / Runs} & \textbf{Node Range} & \textbf{Max States} & \textbf{Conv. / Obs.} & \textbf{Med / P95 (ms)} & \textbf{Sum Solve (s)} & \textbf{GT Bad} & \textbf{BDR TP : FP} & \textbf{Prec. / Rec. (\%)} & \textbf{F1 (\%)} \\
+\midrule
+\texttt{gas\_net}      & 36 / 792   & 4--4,643   & 10,200 & 792 / 792   & 47.0 / 541.5   & 119.4  & 3,590  & 1,436 : 39  & \textbf{97.36} / 40.00 & 56.70 \\
+\texttt{heat\_net}     & 38 / 836   & 3--931     & 3,737  & 836 / 836   & 207.8 / 3,322.2 & 488.2  & 5,425  & 3,515 : 208 & \textbf{94.41} / 64.79 & 76.85 \\
+\texttt{hydrogen\_net} & 14 / 308   & 11--4,643  & 10,200 & 308 / 308   & 69.1 / 758.7   & 70.9   & 2,370  & 1,005 : 42  & \textbf{95.99} / 42.41 & 58.82 \\
+\texttt{steam\_net}    & 11 / 242   & 12--931    & 2,806  & 242 / 242   & 326.5 / 3,015.4 & 172.8  & 1,747  & 837 : 146   & 85.15 / 47.91          & 61.32 \\
+\texttt{water\_net}    & 99 / 2,178 & 3--28,900  & 86,360 & 2,178 / 2,178 & 76.1 / 1,865.6 & 1,010.9 & 18,333 & 6,322 : 253 & \textbf{96.15} / 34.48 & 50.76 \\
+\texttt{ies\_egh}      & 13 / 286   & 44--2,013  & 6,443  & 286 / 286   & 213.2 / 4,766.8 & 281.4  & 3,375  & 1,103 : 107 & \textbf{91.16} / 32.68 & 48.11 \\
+\texttt{ies\_eh\_ehh}  & 14 / 308   & 25--1,321  & 4,704  & 308 / 308   & 405.9 / 7,421.8 & 457.2  & 3,767  & 1,308 : 158 & 89.22 / 34.72          & 49.99 \\
+\texttt{ies\_water}    & 6 / 132    & 25--1,464  & 3,613  & 132 / 132   & 92.9 / 2,787.2 & 78.5   & 1,487  & 295 : 26    & \textbf{91.90} / 19.84 & 32.63 \\
+\midrule
+\textbf{All 8 Classes} & \textbf{231 / 5,082} & \textbf{3--28,900} & \textbf{86,360} & \textbf{5,082 (100\%)} & \textbf{106.5 / 2,299.5} & \textbf{2,679.3} & \textbf{40,094} & \textbf{15,821 : 979} & \textbf{94.17 / 39.46} & \textbf{55.62} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[!t]
+\centering
+\caption{Robustness Across Base and Four Stressed Multi-Energy Regimes (5,082 Runs)}
+\label{tab:tsg_scenarios}
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Scenario} & \textbf{Runs} & \textbf{Conv. / Obs.} & \textbf{Med (ms)} & \textbf{BDR TP : FP} & \textbf{Prec. (\%)} & \textbf{Rec. (\%)} \\
+\midrule
+Base & 1,386 & 1,386 / 1,386 & 73.7 & 2,980 : 100 & \textbf{96.75} & 33.46 \\
+SC1 Heavy & 924 & 924 / 924 & 124.0 & 3,210 : 219 & \textbf{93.61} & 41.15 \\
+SC2 Light & 924 & 924 / 924 & 128.1 & 3,273 : 212 & \textbf{93.92} & 41.95 \\
+SC3 $N{-}1$ & 924 & 924 / 924 & 125.7 & 3,186 : 223 & \textbf{93.46} & 40.91 \\
+SC4 Shift & 924 & 924 / 924 & 122.4 & 3,172 : 225 & \textbf{93.38} & 40.69 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across all 5,082 flat-start runs (Fig.~\ref{fig:tsg_8cat} and Fig.~\ref{fig:tsg_acc}), convergence and full-rank observability both reach 100.00\% with zero exceptions. Outside the biased no-BDR E3 set (where 7 of 924 runs exceed 2.0), no run exceeds $J/\mathrm{dof}>2.0$. Overall BDR precision is 94.17\% (15,821 TP vs. 979 FP; only 1 of 5,082 runs has $\mathrm{FP}\ge 20$), reaching 97.36\% on gas, 96.15\% on water, 95.99\% on hydrogen, and 94.41\% on heating grids.
+
+Grouping the 40,094 injected faults by weighted deviation $z_\sigma$ shows 1,464 sub-$3\sigma$ perturbations and 5,214 $100\times$-downweighted meters. Across the 38,630 statistically detectable ($z_\sigma \ge 3$) entries, detectable recall is 40.96\% and F1 is 57.08\% (65.63\% / 77.43\% on heating and 49.12\% / 62.30\% on steam). On \texttt{ies\_water}, all 2,177 metered water devices in \texttt{ew\_activsg500\_ky4\_1464} have degree-1 coverage, so rank protection preserves observability while removing high-leverage faults cuts water pressure MAE in half ($0.0176 \to 0.00898$~bar). Median physical MAEs stay low across every carrier: 0.00478~bar for gas ($n=1{,}232$), 0.00492~bar and $0.155^\circ$C for heating ($n=1{,}276$), 0.00298~bar for hydrogen ($n=616$), 0.00528~MPa and 5.77~kJ/kg for steam ($n=308$), 0.00591~bar for water ($n=2{,}420$), and 0.00221~p.u. / $0.058^\circ$ for coupled electrical states ($n=726$). Median solve time is under 0.41~s for every class (106.5~ms overall; 73.7--128.1~ms across Base and SC1--SC4).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig2_tsg_8cat_benchmark.pdf}
+\caption{Results across eight non-electric and coupled multi-energy classes (231 models, 5,082 flat-start runs): (a) BDR precision and detectable ($z_\sigma \ge 3$) F1 score by class; (b) median and P95 solve times on a log scale.}
+\label{fig:tsg_8cat}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig3_tsg_multidomain_accuracy.pdf}
+\caption{Multi-carrier physical estimation accuracy and operating-regime robustness across 5,082 flat-start runs: (a) median and P95 nodal pressure/voltage MAEs across all six potential domains (with supply temperature, steam enthalpy, and coupled electric angle medians inset); (b) cumulative BDR true/false positives and precision across Base and four extreme scenarios.}
+\label{fig:tsg_acc}
+\end{figure*}
+
+\subsection{External Baselines and Sequential Decoupling Comparison}
+Table~\ref{tab:tsg_external} and Fig.~\ref{fig:tsg_base}(a) compare the proposed estimator (M5) with four external methods on 10 stressed bad-data systems (\texttt{ext\_meas\_4}) spanning all eight classes. All methods share identical network models, flat starts, and sparse linear solvers (internal ablation stages appear separately in Table~\ref{tab:tsg_ablation}):
+\begin{itemize}
+    \item \emph{M1 (Classical Nodal Pure-Potential WLS + Global $3\sigma$ LNR \cite{abur2004power,banda2006gas,lohmeier2020pandapipes}):} Standard nodal pressure model without explicit pipe-flow states, flow retraction, or subspace SPD-ALM projection, using a fixed $3\sigma$ residual cutoff.
+    \item \emph{M2 (Warm-Started IRLS-Huber \cite{huber1981robust}, $c=1.345$):} Four-stage in-memory Huber estimator without deletion on the same smooth mixed-physics model. Each outer stage warm-starts from $\bm{x}^{(t)}$ and reuses cached models and symbolic factors with zero disk I/O.
+    \item \emph{M3 (Warm-Started Scaled Schweppe-Huber GM \cite{mili1996projection}):} Five-stage in-memory robust baseline combining per-$(\text{meas\_type}, \lfloor\log_{10} w_i\rfloor)$ MAD scaling, leverage weights $\omega_i=\min(1,(w_{\mathrm{med}}/w_i)^{1/4})$, and Cauchy-Huber reweighting ($c=1.5$) without deletion.
+    \item \emph{M4 (Sequential Decoupled IES SE \cite{zhang2022partitional}):} Two-pass alternating electrical--fluid solver on the three coupled systems (\texttt{egh}, \texttt{ies\_4c}, \texttt{ew\_1464}), decoupling all cross-carrier conversion blocks across alternating solves.
+    \item \emph{M5 (Proposed Unified SE):} Complete solver in Algorithm~\ref{alg:tsg_me_se}.
+\end{itemize}
+
+\begin{table*}[!t]
+\centering
+\caption{Comparison Against External Baselines Across 10 Representative Cross-Carrier Systems (Strict Flat Start, \texttt{ext\_meas\_4})}
+\label{tab:tsg_external}
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{@{}lc@{\hspace{4pt}}ccc@{\hspace{4pt}}cc@{\hspace{4pt}}cc@{\hspace{4pt}}cccc@{}}
+\toprule
+\textbf{Case ID (Class / Primary; Hyd. $p$)} & \textbf{GT} & \multicolumn{3}{c}{\textbf{M1: Classical Nodal+$3\sigma$}} & \multicolumn{2}{c}{\textbf{M2: Warm Huber}} & \multicolumn{2}{c}{\textbf{M3: Warm GM}} & \multicolumn{4}{c}{\textbf{M5: Proposed Unified SE}} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-13}
+ & & \textbf{Pri. MAE} & \textbf{Hyd. $p$} & \textbf{Time} & \textbf{Pri. MAE} & \textbf{Time} & \textbf{Pri. MAE} & \textbf{Time} & \textbf{TP:FP} & \textbf{Pri. MAE} & \textbf{Hyd. $p$} & \textbf{Time} \\
+\midrule
+\texttt{gaslib\_4197} (Gas, $p$ bar)              & 70 & 0.00269 & 0.00269 & 2.99  & \textbf{0.00007} & 1.42 & 0.00011 & 1.90 & \textbf{37:2}  & 0.00228$^\star$ & 0.00228$^\star$ & 4.35 \\
+\texttt{dhn\_3g\_ml\_931} (3G, $T_s\,^\circ$C; bar)& 70 & 0.1443  & 0.3497  & 5.41  & 1.6204  & 3.26 & 0.8289  & 5.46 & \textbf{54:3}  & \textbf{0.1282} & \textbf{0.00079} & 4.43 \\
+\texttt{dhn\_5g\_mm\_221} (5G, $T_s\,^\circ$C; bar)$^\dagger$ & 52 & \textbf{0.3068} & 0.2338 & 2.37 & 4.7096 & 1.91 & 3.1347 & 2.43 & 34:12 & 1.4175$^\ddagger$ & \textbf{0.00804} & 3.51 \\
+\texttt{h2\_gaslib4197} ($\text{H}_2$, $p$ bar)   & 70 & 0.00114 & 0.00114 & 2.62  & 0.00103 & 2.31 & 0.00080 & 3.01 & \textbf{42:0}  & \textbf{0.00078} & \textbf{0.00078} & 3.85 \\
+\texttt{steam\_dhn\_931} (Stm, $h$ kJ/kg; MPa)    & 70 & \textbf{9.05} & 0.00075 & 1.57 & 58.45 & 2.05 & 47.32 & 3.12 & \textbf{29:3}  & 9.29    & \textbf{0.00074} & 3.54 \\
+\texttt{steam\_gaslib582} (Stm, $h$ kJ/kg; MPa)   & 70 & 8.03    & 0.1053  & 4.96  & 122.26  & 2.56 & 116.23  & 3.06 & \textbf{41:12} & \textbf{6.14} & \textbf{0.00027} & 4.68 \\
+\texttt{w\_57460} (Water 28.9k, $p$ bar)          & 70 & 0.00025 & 0.00025 & 24.10 & 0.00013 & 7.26 & \textbf{0.00010} & 7.81 & \textbf{26:0}  & 0.00011 & 0.00011 & \textbf{6.83} \\
+\texttt{egh\_e500\_g582\_h931} (EGH, $T_s$; $p_h$) & 70 & 0.1329  & 0.02424 & 12.17 & 0.4165  & 11.95 & 0.2721 & 17.64 & \textbf{28:0}  & \textbf{0.1192} & \textbf{0.00069} & \textbf{6.00} \\
+\texttt{ies\_e118\_g\_h2\_h} (4C, $T_s$; $p_g$)   & 70 & 0.1256  & 0.03543 & 8.24  & 0.1419  & 12.63 & 0.2004 & 10.46 & \textbf{33:7}  & \textbf{0.1205} & \textbf{0.00132} & \textbf{9.74} \\
+\texttt{ew\_activsg500\_ky4} (EW, $p_w$ bar)      & 70 & 0.01783 & 0.01783 & 2.82  & 0.04400 & 5.41 & 0.01752 & 7.49 & \textbf{25:1}  & \textbf{0.00898} & \textbf{0.00898} & \textbf{3.72} \\
+\midrule
+\textbf{10-Case Aggregate} & \textbf{682} & 1.28$\times$ & 93.9$\times$ & 67.2 & 5.43$\times$ & 50.8 & 4.06$\times$ & 62.4 & \textbf{349:40} & \textbf{1.00$\times$} & \textbf{1.00$\times$} & \textbf{50.6} \\
+\bottomrule
+\multicolumn{13}{@{}l}{\footnotesize Time in seconds. M1 detects 298:242 TP:FP (55.2\% prec.) with worst conservation residual $\max\|\bm{c}\|_\infty = 8.49\times 10^{-2}$ vs. M5's 349:40 (89.7\% prec.) and $9.40\times 10^{-7}$. M2 and M3 apply soft IRLS reweighting without terminal SPD-ALM projection, leaving hard conservation equalities unprojected.}\\
+\multicolumn{13}{@{}l}{\footnotesize Aggregate ratios report arithmetic means relative to M5 (geom. / median ratios: M1 primary $1.11\times$/$1.15\times$, M1 hyd. $p$ $11.5\times$/$14.6\times$, M2 $2.36\times$/$3.41\times$, M3 $1.85\times$/$2.08\times$).}\\
+\multicolumn{13}{@{}l}{\footnotesize On the three coupled IES networks, external M4 (Sequential Decoupled) requires 47.5~s total (14.83 / 23.83 / 8.88~s) vs. 19.9~s for unified M5 ($2.34\times$--$2.42\times$ faster).}\\
+\multicolumn{13}{@{}l}{\footnotesize $^\star$Median / P95 nodal $p$ error on \texttt{gaslib\_4197} is $0.000105$ / $0.000106$~bar (94.0\% of arithmetic MAE stems from one degree-1 critical pressure gauge protected against rank loss). $^\dagger$SC3 $N{-}1$; $^\ddagger$median $T_s$ error $0.118^\circ$C (P90 $0.514^\circ$C).}
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:tsg_external} shows clear gains over all four baselines. First, relative to classical nodal WLS+$3\sigma$ (M1), omitting mixed flow-potential states and subspace SPD-ALM causes hydraulic distortion, loose conservation, and high false alarms. Across the 10 cases, M1's hydraulic pressure MAE averages $93.9\times$ higher than M5 (geometric mean $11.5\times$, median $14.6\times$). The largest gaps occur on 3G heating \texttt{dhn\_3g\_ml\_931} ($442.6\times$: $0.3497$ vs. $0.00079$~bar) and steam \texttt{steam\_gaslib582} ($397.5\times$: $0.1053$ vs. $0.00027$~MPa), with $26.8\times$--$35.2\times$ higher pressure error on 5G heating and coupled IES. On \texttt{ew\_activsg500\_ky4}, M1 also gives $2.83\times$ higher AC voltage MAE ($40\times$ higher max angle error). In addition, M1 leaves conservation residuals up to $8.49\times 10^{-2}$ (five orders looser than M5's $9.40\times 10^{-7}$), produces $6.05\times$ more false deletions (242 vs. 40 FP), and runs 32.8\% slower overall (67.2 vs. 50.6~s, including $3.53\times$ slower on 28,900-node \texttt{w\_57460}).
+
+Second, warm-started M-estimators (M2, M3) on the same smooth physics model show the limits of soft reweighting. M5 achieves the lowest total runtime across the 10 cases (50.6~s vs. 50.8~s for M2 and 62.4~s for M3) and runs $1.07\times$--$2.94\times$ faster than both on all three coupled IES grids. In accuracy, arithmetic/geometric/median primary MAE ratios are $5.43\times$/$2.36\times$/$3.41\times$ for M2 and $4.06\times$/$1.85\times$/$2.08\times$ for M3. On $3{,}000$~kJ/kg steam loops and 3G/5G heating grids, soft downweighting leaves large bias ($47.32$--$122.26$~kJ/kg vs. $6.14$--$9.29$~kJ/kg for M5, or $5.1\times$--$19.9\times$ worse). Across all three coupled IES cases, M5 lowers primary MAE by $1.18\times$--$4.90\times$ while keeping conservation residuals within $9.4\times 10^{-7}$.
+
+Two individual cases in Table~\ref{tab:tsg_external} merit closer inspection. On \texttt{gaslib\_4197}, 95\% of M5 nodes reach sub-0.11~mbar error (median $0.000105$~bar, P95 $0.000106$~bar vs. M3's $0.00011$~bar), while 94.0\% of its arithmetic MAE stems from one degree-1 critical pressure gauge (\texttt{gas\_n995}) retained by rank protection. Because hard deletion cannot drop a critical bridge meter without losing rank, flagging high-residual critical meters for local neighborhood-consistency downweighting directly resolves this trade-off: testing this alarm on \texttt{gaslib\_4197} and \texttt{h2\_gaslib4197} cuts pressure MAE by $16.6\times$ ($0.00228 \to 0.000138$~bar) and $10.5\times$ ($0.000778 \to 0.000074$~bar), respectively. On \texttt{dhn\_5g\_mm\_221} (SC3 $N{-}1$), M5 keeps 90\% of nodes within $0.51^\circ$C (median $0.118^\circ$C), while 80.1\% of its arithmetic $T_s$ MAE ($1.136^\circ$C of $1.4175^\circ$C) arises from four serial dead-end nodes (\texttt{heat\_n192}--\texttt{heat\_n195}) where a high-weight bad sensor induced two false deletions (\texttt{heat\_n193}, \texttt{heat\_n195}) and pulled that isolated lateral to $27.23^\circ$C (vs. $89.99^\circ$C). Although M1 happens to keep those two sensors, M1 suffers $29.1\times$ worse hydraulic pressure MAE ($0.2338$ vs. $0.00804$~bar) and fails to converge on all 8 related 3G/4G/5G heating cases.
+
+Third, Table~\ref{tab:tsg_decoupled} compares unified M5 against sequential decoupled estimation (M4) on the three coupled systems (\texttt{egh\_e500\_g582\_h931}, abbreviated \texttt{egh\_2013}; \texttt{ies\_e118\_g\_h2\_h}, abbreviated \texttt{ies\_4c}; and \texttt{ew\_activsg500\_ky4}, abbreviated \texttt{ew\_1464}). Unified M5 runs $2.34\times$--$2.42\times$ faster across all three grids (19.9~s vs. 47.5~s total), cuts \texttt{ew\_1464} AC voltage MAE by 31.8\% ($0.00066 \to 0.00045$~p.u.), and closes cross-carrier balances without outer alternating lag; because M4 decouples cross-carrier conversion equations across subproblems in two alternating passes, adding extra passes to further tighten cross-carrier balance consistency would scale its $2.34\times$--$2.42\times$ runtime overhead proportionally. On \texttt{egh\_2013}, unified M5 has slightly higher mean AC $|V|$ MAE than decoupled M4 ($0.00062$ vs. $0.00028$~p.u., median $0.00035$~p.u.) because the joint 12,932-row snapshot yields a slightly higher FWER cutoff $\tau_{\mathrm{scale}}$ than a standalone electrical solve, leaving a few mild AC perturbations while maintaining zero false positives (28:0 TP:FP) and a $2.36\times$ speedup. Unlike convex SOCP electricity--heat relaxations \cite{chen2021socp_eh} (which assume fixed flow directions on small radial grids) or partitional decoupled schemes \cite{zhang2022partitional}, the unified sparse solver scales to 28,900-node loops and handles bidirectional 5G reversals directly. Across eight related 3G/4G/5G heating cases (\texttt{dhn\_3g/4g/5g}, \texttt{dhs\_goerlitz\_300b}, and \texttt{opendhn\_verbier\_1352}), nodal M1 fails to converge on all 8 cases ($T_s$ MAE $7.55$--$7.57^\circ$C), whereas M5 converges on 8/8 cases with median $T_s$ error within $0.082$--$0.159^\circ$C.
+
+\begin{table}[!t]
+\centering
+\caption{Unified Sparse SE (M5) vs. Sequential Decoupled IES SE (M4) on Three Coupled Multi-Energy Systems (\texttt{ext\_meas\_4})}
+\label{tab:tsg_decoupled}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Coupled IES} & \multicolumn{2}{c}{\textbf{M4: Seq. Decoupled}} & \multicolumn{2}{c}{\textbf{M5: Unified SE}} & \textbf{Speedup} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & $|V|$ / Fluid MAE & Time (s) & $|V|$ / Fluid MAE & Time (s) & \\
+\midrule
+\texttt{egh\_2013} (EGH)   & 0.00028 / 0.1192$^\circ$C & 14.83 & 0.00062 / \textbf{0.1192}$^\circ$C & \textbf{6.29} & \textbf{2.36$\times$} \\
+\texttt{ies\_4c} (4C)      & 0.00101 / 0.1200$^\circ$C & 23.83 & 0.00104 / 0.1205$^\circ$C          & \textbf{9.84} & \textbf{2.42$\times$} \\
+\texttt{ew\_1464} (EW)     & 0.00066 / 0.00909~bar     & 8.88  & \textbf{0.00045} / \textbf{0.00898}~bar & \textbf{3.79} & \textbf{2.34$\times$} \\
+\midrule
+\textbf{3-System Total}    & ---                       & 47.54 & ---                                 & \textbf{19.92} & \textbf{2.39$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig4_tsg_baselines_and_scalability.pdf}
+\caption{External baseline multi-physics accuracy and large-scale scalability: (a) baseline-to-Proposed MAE ratios across 10 representative cross-carrier systems showing classical pure-potential M1 hydraulic pressure distortion ($1.0\times$--$442.6\times$) alongside warm-started IRLS-Huber (M2) and Scaled Schweppe-GM (M3) primary state error ratios relative to Proposed M5 ($1.0\times$); (b) median BDR solve time (\texttt{ext\_meas\_4}) versus unified state dimension $n$ across all 231 non-electric and coupled multi-energy models up to 86,360 states.}
+\label{fig:tsg_base}
+\end{figure*}
+
+\subsection{Four-Stage Ablation, Parameter Sensitivity, and 20-Seed Monte Carlo}
+Table~\ref{tab:tsg_ablation} and Fig.~\ref{fig:tsg_ablation}(a) trace a four-stage incremental ablation across the same 10 cross-carrier stress cases: A0 (nodal pure-potential WLS + global $3\sigma$ LNR, terminal SPD-ALM disabled), A1 (+ adaptive mixed flow-potential law \eqref{eq:mixed_pipe_law} and closed-form retraction \eqref{eq:exact_retract}), A2 (+ outlier-decoupled subspace SPD-ALM projection \eqref{eq:cauchy_soften}--\eqref{eq:alm_dual}), and A3 (+ cross-carrier 2-D physical-group FWER-BDR \eqref{eq:fwer_2d} and GNC \eqref{eq:gnc_cauchy}, full Algorithm~\ref{alg:tsg_me_se}).
+
+\begin{table}[!t]
+\centering
+\caption{Four-Stage Incremental Ablation Across 10 Cross-Carrier Stress Systems}
+\label{tab:tsg_ablation}
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Ablation Stage} & \textbf{TP : FP} & \textbf{Prec. (\%)} & \textbf{Time (s)} & \textbf{$\max\|\bm{c}\|_\infty$} & \textbf{Med $\|\bm{c}\|_\infty$} \\
+\midrule
+A0: Nodal + $3\sigma$ (No ALM) & 298 : 242 & 55.19 & 67.2 & $8.49\times 10^{-2}$ & $1.68\times 10^{-2}$ \\
+A1: + Mixed Manifold           & 335 : 43  & 88.62 & \textbf{33.4} & $3.88\times 10^{-2}$ & $2.62\times 10^{-4}$ \\
+A2: + Subspace SPD-ALM         & 337 : 43  & 88.68 & 37.0 & $7.16\times 10^{-6}$ & $\mathbf{1.30\times 10^{-7}}$ \\
+A3: + 2-D BDR (Full)           & \textbf{349 : 40} & \textbf{89.72} & 50.6 & $\mathbf{9.40\times 10^{-7}}$ & $\mathbf{1.30\times 10^{-7}}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Adding mixed flow-potential modeling with closed-form retraction (A0 $\to$ A1, \eqref{eq:mixed_pipe_law}--\eqref{eq:exact_retract}) removes zero-flow hydraulic stiffness, cutting false positives by 82.2\% (242 to 43), lifting precision by 33.4 percentage points, and halving solve time (67.2~s to 33.4~s, $-50.3\%$). Adding outlier-decoupled subspace SPD-ALM projection (A1 $\to$ A2) reduces worst-case mass and energy conservation residuals by 3.7 orders of magnitude ($3.88\times 10^{-2} \to 7.16\times 10^{-6}$, median $1.30\times 10^{-7}$) at a 3.6~s overhead across all 10 networks. Enabling cross-carrier 2-D BDR and GNC screening (A2 $\to$ A3) recovers 12 additional true bad measurements across coupled grids while lowering FP to 40 (89.72\% precision) and bringing every network's maximum conservation residual below $10^{-6}$ ($9.40\times 10^{-7}$).
+
+Fig.~\ref{fig:tsg_ablation}(b) tests sensitivity to the two physical regularization parameters. Sweeping the pipe smoothing ratio $q_s/f_{\mathrm{typ}}$ across five orders of magnitude ($10^{-8}$ to $10^{-3}$) on \texttt{gaslib\_4197}, \texttt{dhn\_3g\_ml\_931}, \texttt{steam\_dhn\_931}, and \texttt{egh\_e500\_g582\_h931} keeps convergence at 4/4, TP at 148, total Newton iterations at 267, and FP within 6--8 (precision 94.9\%--96.1\%). Likewise, sweeping the thermal upwind band $\varepsilon_q$ across four orders of magnitude ($10^{-6}$ to $10^{-2}$) on 3G heating, 5G heating, and steam keeps 3/3 convergence, 117--118 TP, and 10.9--12.0~s total runtime, showing low parameter sensitivity.
+
+To check repeatability under random noise and bad data, we ran 20 independent Monte Carlo seeds (2.5\% randomly placed $12\sigma$--$20\sigma$ faults, 80 flat-start runs total) across four carriers. All 80 runs reached convergence and full rank with consistent errors: \texttt{gaslib\_4197} ($p$ MAE $= 0.00036 \pm 0.00020$~bar, $0.56 \pm 0.05$~s), \texttt{dhn\_3g\_ml\_931} ($T_s$ MAE $= 0.137 \pm 0.005^\circ$C, BDR precision $92.06 \pm 8.13\%$, $0.54 \pm 0.09$~s), \texttt{steam\_dhn\_931} ($h$ MAE $= 5.07 \pm 0.43$~kJ/kg, precision $93.32 \pm 9.23\%$, $2.17 \pm 0.55$~s), and 3-carrier \texttt{egh\_e500\_g582\_h931} ($T_s$ MAE $= 0.137 \pm 0.004^\circ$C, precision $93.45 \pm 9.16\%$, $0.93 \pm 0.16$~s).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig5_tsg_ablation_and_sensitivity.pdf}
+\caption{Ablation and physical-parameter sensitivity verification: (a) four-stage incremental ablation across 10 cross-carrier stress cases quantifying FP drop, runtime reduction, and five-decade equality-residual closure; (b) sensitivity sweeps across five decades of pipe smoothing ratio $q_s/f_{\mathrm{typ}}$ and four decades of thermal upwind band $\varepsilon_q$.}
+\label{fig:tsg_ablation}
+\end{figure*}
+
+\subsection{BFS Subspace Reduction, Conservation Comparison, and Sparse Complexity}
+Table~\ref{tab:tsg_sparse} and Fig.~\ref{fig:tsg_base}(b) combine sparse matrix structure, BFS equality-subspace reduction ($1 - |\mathcal{S}|/n$), profiling times, and physical state accuracy across nine representative large fluid, thermal, and coupled systems up to 86,360 states under \texttt{ext\_meas\_4} (additionally, 1,352-node \texttt{opendhn\_verbier\_1352} achieves 51:0 TP:FP with $p_{\mathrm{ht}} = 0.00051$~bar and $T_s = 0.141^\circ$C MAE in 4.32~s).
+
+\begin{table*}[!t]
+\centering
+\caption{Sparse Matrix Density, BFS Subspace Reduction, Profiling Breakdown, and Physical Accuracy on Large Multi-Energy Systems (\texttt{ext\_meas\_4})}
+\label{tab:tsg_sparse}
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lrrrrrrrl@{}}
+\toprule
+\textbf{System (Class)} & \textbf{States $n$} & \textbf{Meas. $m$} & \textbf{$\mathrm{nnz}(\bm{H})$} & \textbf{$\mathrm{nnz}(\bm{G}_{\mathrm{up}})$} & \textbf{BFS (\%)} & \textbf{ALM (ms)} & \textbf{Solve (s)$^\ddagger$} & \textbf{Physical State MAE (TP:FP)} \\
+\midrule
+\texttt{w\_57460} (Water)       & 86,360 & 140,372 & 234.5k & 258.7k & 0.0$^\dagger$ & 0.0$^\dagger$   & 7.64  & $p_{\mathrm{wt}} = 0.00011$~bar (26:0) \\
+\texttt{bwsn\_net2} (Water)     & 26,845 & 43,456  & 66.8k  & 72.8k  & 0.0$^\dagger$ & 0.0$^\dagger$   & 19.53 & $p_{\mathrm{wt}} = 0.00282$~bar (27:0) \\
+\texttt{scigrid\_eu} (Gas)      & 10,200 & 17,071  & 33.5k  & 39.0k  & 0.0           & 380.5 & 3.20  & $p_{\mathrm{gas}} = 0.00018$~bar (34:0) \\
+\texttt{h2\_scigrid} ($\text{H}_2$) & 10,200 & 17,125 & 33.5k & 39.0k  & 0.0$^\dagger$ & 0.0$^\dagger$   & 1.81  & $p_{\mathrm{h_2}} = 0.00010$~bar (28:1) \\
+\texttt{egh\_2013} (IES-EGH)    & 6,443  & 12,932  & 42.3k  & 38.7k  & \textbf{28.9} & 324.6 & 5.99  & $|V|=0.00062$, $p_g=0.00015$, $T_s=0.119^\circ$C (28:0) \\
+\texttt{ies\_4c} (IES-EHH)      & 4,704  & 8,680   & 22.5k  & 27.3k  & \textbf{37.0} & 289.9 & 9.79  & $|V|=0.00058$, $p_g=0.00024$, $T_s=0.120^\circ$C (33:7) \\
+\texttt{ew\_1464} (IES-EW)      & 3,613  & 7,868   & 23.0k  & 18.2k  & 0.0           & 659.1 & 3.79  & $|V|=0.00045$, $p_{\mathrm{wt}}=0.00898$~bar (25:1) \\
+\texttt{dhn\_931} (3G Heat)     & 3,737  & 6,541   & 18.9k  & 14.3k  & \textbf{49.8} & 163.7 & 4.52  & $p_{\mathrm{ht}}=0.00079$~bar, $T_s=0.128^\circ$C (54:3) \\
+\texttt{steam\_931} (Steam)     & 2,806  & 4,924   & 14.1k  & 10.1k  & \textbf{33.2} & 146.5 & 3.59  & $p_{\mathrm{st}}=0.00074$~MPa, $h=9.29$~kJ/kg (29:3) \\
+\bottomrule
+\multicolumn{9}{@{}l}{\footnotesize $^\dagger$Already satisfies $\|\bm{c}\|_\infty < 5\times 10^{-6}$ upon BDR termination; ALM skipped ($0.0$~ms). Init time ranges from 0.09~s (\texttt{steam\_931}) to 2.17~s (\texttt{w\_57460}). $^\ddagger$Standalone profiling pass ($<5\%$ wall-clock variance vs. Table~\ref{tab:tsg_external}). Units: $|V|$ in p.u., $p_g$ in bar.}
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:tsg_sparse} explains why the mixed flow-potential model and BFS subspace projection scale efficiently. Nodal mass balances are linear in pipe flows, and each pipe equation links only three states $(\Pi_i, \Pi_j, q_{ij})$. As a result, the upper-triangular normal matrix stays sparse: 2.71--3.82 nonzeros per state on large water, gas, and hydrogen grids, and 5.04--6.00 per state on coupled IES. During terminal SPD-ALM projection, sparse BFS freezes 49.8\%--49.9\% of temperature states on 3G/4G heating grids, 33.2\% of enthalpy states on \texttt{steam\_dhn\_931}, and 28.9\%--37.0\% of uncoupled states on 3- and 4-carrier IES. Table~\ref{tab:tsg_eq_comp} compares three conservation-handling approaches across four thermal and coupled grids. Uniform $10^8$ penalties without outlier softening or ALM fail to converge on 3 of 4 systems and leave conservation errors up to $1.41\times 10^{-3}$. By contrast, the proposed Cauchy-softened BFS subspace SPD-ALM reaches 4/4 convergence with residuals between $2.3\times 10^{-9}$ and $3.9\times 10^{-7}$. Because ALM accounts for only a small fraction of end-to-end solve time (146--325~ms), the main benefit of sparse BFS is freezing 28.9\%--49.9\% of uncoupled thermal or enthalpy states against numerical drift while also trimming ALM projection time by 17\%--31\% relative to full-space SPD-ALM. Across all 231 models ($n \ge 200$), median stressed BDR runtime scales as $O(n^{0.56})$ (Fig.~\ref{fig:tsg_base}(b)), solving 86,360-state \texttt{w\_57460} in 7.64~s and 6,443-state \texttt{egh\_e500\_g582\_h931\_2013} in 5.99~s (minor $<5\%$ timing differences across Tables~\ref{tab:tsg_external}--\ref{tab:tsg_sparse} reflect separate profiling sessions).
+
+\begin{table}[!t]
+\centering
+\caption{Comparison of Conservation Projection Methods on Four Thermal and Coupled Systems (\texttt{ext\_meas\_4})}
+\label{tab:tsg_eq_comp}
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{System} & \multicolumn{2}{c}{\textbf{Uniform $10^8$ (No ALM)}} & \textbf{Full ALM} & \multicolumn{3}{c}{\textbf{Proposed (BFS ALM)}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){5-7}
+ & Conv. & $\max\|\bm{c}\|_\infty$ & ALM (ms) & Frozen & ALM (ms) & $\max\|\bm{c}\|_\infty$ \\
+\midrule
+\texttt{dhn\_931}      & No  & $6.39\times 10^{-6}$ & 237.8 & \textbf{49.8\%} & \textbf{163.7} & $\mathbf{1.04\times 10^{-7}}$ \\
+\texttt{verbier\_1352} & No  & $8.47\times 10^{-5}$ & 266.8 & \textbf{49.9\%} & \textbf{220.6} & $\mathbf{2.28\times 10^{-7}}$ \\
+\texttt{steam\_931}    & No  & $1.41\times 10^{-3}$ & 203.3 & \textbf{33.2\%} & \textbf{146.5} & $\mathbf{2.28\times 10^{-9}}$ \\
+\texttt{egh\_2013}     & Yes & $1.10\times 10^{-5}$ & 339.3 & \textbf{28.9\%} & \textbf{324.6} & $\mathbf{3.87\times 10^{-7}}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three practical limitations should be noted:
+\begin{enumerate}
+    \item \emph{Steady-state model mismatch, warm-start operation, and synthetic telemetry:} Cold flat starts match EMS restarts, cold commissioning, and major topology changes. In routine intraday cycles started from prior states (\texttt{E1}), warm starting cuts solve time by $1.27\times$--$3.40\times$ (\texttt{egh\_2013}: $0.269 \to 0.203$~s; \texttt{ies\_4c}: $0.236 \to 0.185$~s; 86,360-state \texttt{w\_57460}: $1.416 \to 0.417$~s). To test whether mild steady-state modeling errors (e.g., linepack or thermal transport lag) trigger false BDR alarms, we perturbed all pipe conductances and heat-loss coefficients by $\pm 3\%$ and $\pm 5\%$ while adding small flow/temperature shifts ($\pm 0.5\%$--$0.8\%$ flow, $\pm 0.25$--$0.42^\circ$C temperature) on noise-only \texttt{M2} snapshots with BDR enabled. Because the $Q_{50}$--$Q_{60}$ background scale $\hat{\sigma}_{(g,k)}$ adapts automatically, false deletions stayed at 0/9,673 (0.000\%) on \texttt{gaslib\_4197} ($p$ MAE unchanged at $0.00012$~bar), 0/4,138 (0.000\%) on \texttt{dhn\_3g\_ml\_931} ($T_s$ MAE shifting smoothly from $0.140^\circ$C to $0.155/0.178^\circ$C), and 1/10,058 (0.010\%) on \texttt{egh\_2013} ($T_s$ MAE from $0.135^\circ$C to $0.156/0.180^\circ$C, gas $p$ unchanged at $0.00011$~bar). Capturing fast transient linepack and multi-minute transport delays \cite{dong2019state,yin2023gaseous} still requires moving-horizon extensions, and validation on municipal utility SCADA records remains a practical next step.
+    \item \emph{Five-carrier simultaneous compound faults:} The single run among 5,082 with $\mathrm{FP}\ge 20$ is the five-carrier system \texttt{ies5\_e300\_g135\_h225\_h2\_134\_w272} under SC1/E4 (28 FP across 3,197 states). Heavy concurrent outliers across all five carriers introduce cross-domain angle distortion ($11.5^\circ$ MAE).
+    \item \emph{Zero-redundancy critical meters and starved 5G laterals:} Under $N{-}1$ pipe outages on ambient 5G loops (\texttt{dhn\_5g\_mm\_221}), dead-end branches near zero flow have limited thermal redundancy (median $T_s$ error stays $0.118^\circ$C despite local lateral drift). Similarly, single-degree critical pressure gauges retained for observability (e.g., on \texttt{gaslib\_4197}) cannot be removed by single-snapshot residual tests alone. Adding return-temperature sensors on ring headers or using multi-snapshot checks addresses these redundancy limits.
+\end{enumerate}
+
+\section{Conclusion}
+This paper developed a unified sparse static state estimator for large-scale pipe networks (gas, 3G--5G heating, hydrogen, steam, and water) and electricity-coupled multi-energy systems. Recasting passive pipes into a smooth inverse flow-potential law with closed-form retraction, together with $C^1$ Hermite upwind mixing and column-equilibrated observability restoration, removes zero-flow singularities, flow-reversal jumps, and hidden rank deficits from flat starts. Pairing 2-D physical-group BDR, group-equalized Cauchy pre-screening, and bipartite-matching rank protection with outlier-decoupled BFS subspace SPD-ALM projection isolates cross-carrier gross errors while closing mass and energy balances below $5\times 10^{-6}$ without numerical drift in uncoupled thermal states. Across 231 public systems (5,082 flat-start runs up to 86,360 states), the solver achieves 100.00\% convergence and observability with 94.17\% precision at 106.5~ms median runtime, outperforming classical nodal WLS+$3\sigma$, warm-started Huber, warm-started Schweppe-GM, and sequential decoupled baselines.
+
+Future work will extend the mixed flow-potential formulation to moving-horizon estimation for gas linepack and thermal transport delays, incorporate non-isothermal compressibility and variable hydrogen-blend molar mass for $\text{CH}_4/\text{H}_2$ networks, and develop decentralized primal--dual coordination across separate electricity, gas, and district heating control centers.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references_tsg}
+
+\end{document}

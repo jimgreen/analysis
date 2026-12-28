@@ -156,6 +156,7 @@ from secore.se_math import (
     compute_robust_outlier_norm_floor,
     decorrelate_bad_data_candidates_one_step,
     detect_active_box_pinned_cols,
+    filter_batch_preserving_collinear_voltage_anchors,
     filter_batch_preserving_column_coverage,
     filter_batch_preserving_structural_rank,
     full_normal_equation_from_lower,
@@ -9071,6 +9072,111 @@ class DCStateEstimator(BaseElectricStateEstimator):
             )
 
         last_dc_exact_checked_len = -1
+        # 一次性构建固定参考电压母线（ref_voltages）的直接电压行分量映射：
+        # 挂载在 ref_voltages 上的多条共线电压表计（如 DCNode V + DCDCConverter V_TO）在雅可比中为零行，
+        # 若一好一坏导致对称残差被跨轮/同批双双删光，离开 BDR 后 _refit_after_reference_removal 会丢失参考电压致亏秩。
+        ref_v_groups_dc = np.full(n_base, -1, dtype=np.int64)
+        if getattr(self, "ref_voltages", None):
+            _dc_act_tbl = self._common_measurement_plan_table(base_plan_tables)
+            _dc_dp_a = np.asarray(getattr(_dc_act_tbl, "device_pos", ()), dtype=np.int64)
+            _dc_dt_a = np.asarray(base_table.device_type_code, dtype=np.int16)
+            _dc_mt_a = np.asarray(base_table.meas_type_code, dtype=np.int16)
+            _dc_comp_by_pos = np.asarray(getattr(self, "zero_tie_component_by_pos", ()), dtype=np.int64)
+            _dc_v_state = np.asarray(getattr(self, "node_voltage_state", ()), dtype=np.int64)
+            if (
+                _dc_dp_a.size == n_base
+                and _dc_dt_a.size == n_base
+                and _dc_mt_a.size == n_base
+                and _dc_comp_by_pos.size == int(self.n_nodes)
+                and _dc_v_state.size == int(self.n_nodes)
+            ):
+                _dc_v_node = np.full(n_base, -1, dtype=np.int64)
+                _dc_ok_dp = _dc_dp_a >= 0
+
+                def _assign_dc_v_nodes(mask_arr: np.ndarray, pos_map: np.ndarray) -> None:
+                    if pos_map.size == 0 or not np.any(mask_arr):
+                        return
+                    idx_r = np.flatnonzero(mask_arr)
+                    dp_r = _dc_dp_a[idx_r]
+                    in_b = dp_r < pos_map.size
+                    if np.any(in_b):
+                        _dc_v_node[idx_r[in_b]] = pos_map[dp_r[in_b]]
+
+                _assign_dc_v_nodes(
+                    _dc_ok_dp & (_dc_dt_a == DEVICE_TYPE_DCNode) & (_dc_mt_a == MEAS_TYPE_V),
+                    np.asarray(getattr(self, "_node_plan_node_pos", ()), dtype=np.int64),
+                )
+                _assign_dc_v_nodes(
+                    _dc_ok_dp & (_dc_dt_a == DEVICE_TYPE_DCBranch) & (_dc_mt_a == MEAS_TYPE_V_FROM),
+                    np.asarray(getattr(self, "_branch_i_pos", ()), dtype=np.int64),
+                )
+                _assign_dc_v_nodes(
+                    _dc_ok_dp & (_dc_dt_a == DEVICE_TYPE_DCBranch) & (_dc_mt_a == MEAS_TYPE_V_TO),
+                    np.asarray(getattr(self, "_branch_j_pos", ()), dtype=np.int64),
+                )
+                _assign_dc_v_nodes(
+                    _dc_ok_dp & (_dc_dt_a == DEVICE_TYPE_DCGenerator) & (_dc_mt_a == MEAS_TYPE_V_GEN),
+                    np.asarray(getattr(self, "_generator_pos", ()), dtype=np.int64),
+                )
+                _assign_dc_v_nodes(
+                    _dc_ok_dp & (_dc_dt_a == DEVICE_TYPE_DCLoad) & (_dc_mt_a == MEAS_TYPE_V_LOAD),
+                    np.asarray(getattr(self, "_load_pos", ()), dtype=np.int64),
+                )
+                for _dt_t, _ia_t, _ja_t in (
+                    (DEVICE_TYPE_DCZeroBranch, getattr(self, "_zero_branch_i_pos", ()), getattr(self, "_zero_branch_j_pos", ())),
+                    (DEVICE_TYPE_DCBreak, getattr(self, "_break_i_pos", ()), getattr(self, "_break_j_pos", ())),
+                    (DEVICE_TYPE_DCDCConverter, getattr(self, "_dcdc_i_pos", ()), getattr(self, "_dcdc_j_pos", ())),
+                ):
+                    _assign_dc_v_nodes(
+                        _dc_ok_dp & (_dc_dt_a == _dt_t) & (_dc_mt_a == MEAS_TYPE_V_FROM),
+                        np.asarray(_ia_t, dtype=np.int64),
+                    )
+                    _assign_dc_v_nodes(
+                        _dc_ok_dp & (_dc_dt_a == _dt_t) & (_dc_mt_a == MEAS_TYPE_V_TO),
+                        np.asarray(_ja_t, dtype=np.int64),
+                    )
+                _has_n = (_dc_v_node >= 0) & (_dc_v_node < int(self.n_nodes))
+                if np.any(_has_n):
+                    _r_idx = np.flatnonzero(_has_n)
+                    _n_idx = _dc_v_node[_r_idx]
+                    _is_ref_n = _dc_v_state[_n_idx] < 0
+                    if np.any(_is_ref_n):
+                        ref_v_groups_dc[_r_idx[_is_ref_n]] = _dc_comp_by_pos[_n_idx[_is_ref_n]]
+        _has_ref_v_groups_dc = bool(np.any(ref_v_groups_dc >= 0))
+
+        def _dc_ref_v_active_count(ref_comp_id: int) -> int:
+            if ref_comp_id < 0 or not _has_ref_v_groups_dc:
+                return 0
+            return int(np.count_nonzero(active_mask & (masked_weights > 0.0) & (ref_v_groups_dc == ref_comp_id)))
+
+        def _break_dc_ref_voltage_ties(cand_list: List[BadDataItem]) -> List[BadDataItem]:
+            """对同一固定参考电压母线上残差几乎相等的对称候选（如好表+坏表均分参考电压），优先把偏离标称 1.0 p.u. 更大的坏表排在前面。"""
+            if not _has_ref_v_groups_dc or len(cand_list) < 2:
+                return cand_list
+            z_cur_dc = masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)
+            # 先按固定参考分量聚合同残差水平（相对差 <= 1e-3）的共线候选并按 |z - 1.0| 降序重排其槽位
+            by_grp: Dict[int, List[int]] = {}
+            for pos_i, it_c in enumerate(cand_list):
+                rp_c = int(getattr(it_c, "row_pos", -1))
+                if 0 <= rp_c < n_base and int(ref_v_groups_dc[rp_c]) >= 0:
+                    by_grp.setdefault(int(ref_v_groups_dc[rp_c]), []).append(pos_i)
+            out_list = list(cand_list)
+            for grp_id, slot_indices in by_grp.items():
+                if len(slot_indices) < 2:
+                    continue
+                items_g = [out_list[s] for s in slot_indices]
+                rn_max_g = max(float(it.normalized_residual) for it in items_g)
+                rn_min_g = min(float(it.normalized_residual) for it in items_g)
+                if (rn_max_g - rn_min_g) <= max(1.0e-4, 1.0e-3 * max(abs(rn_max_g), 1.0)):
+                    def _badness_key(it_k: BadDataItem) -> Tuple[float, float]:
+                        rp_k = int(getattr(it_k, "row_pos", -1))
+                        zv_k = float(z_cur_dc[rp_k]) if (0 <= rp_k < z_cur_dc.size and np.isfinite(z_cur_dc[rp_k])) else 1.0
+                        return (-abs(zv_k - 1.0), -float(it_k.normalized_residual))
+
+                    items_g.sort(key=_badness_key)
+                    for s_i, it_sorted in zip(slot_indices, items_g):
+                        out_list[s_i] = it_sorted
+            return out_list
 
         round_idx = 0
         dynamic_batch_cap: Optional[int] = None
@@ -10012,6 +10118,23 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 )
                         if reordered_dc:
                             candidates = _prioritize_unconverged_candidates(reordered_dc)
+            if _has_ref_v_groups_dc and candidates:
+                candidates = _break_dc_ref_voltage_ties(candidates)
+                _kept_ref_cands: List[BadDataItem] = []
+                for _it_rc in candidates:
+                    _rp_rc = int(getattr(_it_rc, "row_pos", -1))
+                    if (
+                        0 <= _rp_rc < n_base
+                        and int(ref_v_groups_dc[_rp_rc]) >= 0
+                        and _dc_ref_v_active_count(int(ref_v_groups_dc[_rp_rc])) <= 1
+                    ):
+                        # 固定参考电压母线仅剩最后 1 条活跃直接电压表计时禁止删除（留待外层 _refit_after_reference_removal 用此表更新参考电压）
+                        protected_keys.add((int(_it_rc.measurement.idx), str(_it_rc.measurement.name)))
+                        continue
+                    _kept_ref_cands.append(_it_rc)
+                candidates = _kept_ref_cands
+                if not candidates:
+                    break
             _n_strong_dc = sum(1 for it in candidates if float(it.normalized_residual) >= ext_norm_floor)
             auto_burst_dc = (
                 (_raw_max_remove is None and self.params.max_remove is None)
@@ -10191,6 +10314,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             cur_col_degrees,
                         )
                         batch_local = [batch_local[p] for p in safe_pos]
+                    if len(batch_local) >= 1 and cur_H_csr is not None:
+                        safe_vpos, blocked_vpos = filter_batch_preserving_collinear_voltage_anchors(
+                            cur_H_csr,
+                            [int(valid_cands[i].row_pos) for i in batch_local],
+                            active_mask,
+                            masked_weights,
+                            np.asarray(base_table.meas_type_code, dtype=np.int16),
+                            VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
+                            z_values=(masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)),
+                            ref_voltage_groups=(ref_v_groups_dc if _has_ref_v_groups_dc else None),
+                        )
+                        batch_local = [batch_local[p] for p in safe_vpos]
                     if len(batch_local) >= 2 and cur_H_csr is not None:
                         rank_safe_d, perm_crit_d = filter_batch_preserving_structural_rank(
                             cur_H_csr,
@@ -10436,6 +10571,9 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     populate_bad_data_device_names(removed, self.measurement_device_names)
                     return final_res, removed
                 if int(np.count_nonzero(active_mask)) - 1 < self.n_state or _is_critical_leverage_row(remove_pos):
+                    protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
+                    continue
+                if _has_ref_v_groups_dc and int(ref_v_groups_dc[remove_pos]) >= 0 and _dc_ref_v_active_count(int(ref_v_groups_dc[remove_pos])) <= 1:
                     protected_keys.add((int(worst.measurement.idx), str(worst.measurement.name)))
                     continue
                 if cur_H_csr is not None and cur_col_degrees is not None:
@@ -10849,6 +10987,83 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 full_normalized_valid = False
         if not full_normalized_valid and result.converged and not bool(self._skip_post_bdr_factor_refresh):
             _refresh_exact_factor_for_current()
+        # 终局满秩审计与最小关联回滚：防止跨轮删光变流器副边共线电压表计后因零潮流数值偏导退化导致终局亏秩
+        if removed:
+            try:
+                _keep_chk0 = np.flatnonzero(active_mask)
+                _chk_plan0 = self._slice_measurement_plan_tables(base_plan_tables, _keep_chk0)
+                obs_rb = self.observability_analysis(result.x, _chk_plan0)
+            except Exception:
+                obs_rb = None
+            if (
+                obs_rb is not None
+                and not bool(getattr(obs_rb, "observable", True))
+                and int(getattr(obs_rb, "deficiency", 0) or 0) > 0
+            ):
+                # 必须以完整未屏蔽的 base_plan_tables 计算全量雅可比，才能获取已删行的列连接关系（result.H 中已删行可能为空行）
+                try:
+                    H_rb = self.jacobian_sparse(result.x, base_plan_tables)
+                except Exception:
+                    H_rb = None
+                if H_rb is not None and is_sparse_matrix(H_rb) and int(H_rb.shape[0]) == n_base:
+                    H_rb_csr = H_rb if getattr(H_rb, "format", None) == "csr" else H_rb.tocsr()
+                    z_rb_arr = masked_values if masked_values is not None else np.asarray(base_table.value, dtype=np.float64)
+                    restored_dc_any = False
+                    for _rb_i in range(min(len(removed), 16)):
+                        weak_cols_dc = {
+                            int(c)
+                            for c, _ in (getattr(obs_rb, "weak_states", None) or [])
+                            if 0 <= int(c) < self.n_state
+                        }
+                        cands_rb: List[Tuple[float, int]] = []
+                        for rem_idx in range(len(removed) - 1, -1, -1):
+                            rp_i = int(getattr(removed[rem_idx], "row_pos", -1))
+                            if not (0 <= rp_i < n_base) or active_mask[rp_i]:
+                                continue
+                            r_cols = H_rb_csr.indices[H_rb_csr.indptr[rp_i] : H_rb_csr.indptr[rp_i + 1]]
+                            if weak_cols_dc and any(int(c) in weak_cols_dc for c in r_cols.tolist()):
+                                # 同一弱电压节点被删掉多条共线电压表计时，优先恢复最接近标称电压 1.0 p.u. 的健康表计
+                                mt_r = int(base_table.meas_type_code[rp_i])
+                                dev_nom = (
+                                    abs(float(z_rb_arr[rp_i]) - 1.0)
+                                    if (mt_r in VOLTAGE_PSEUDO_MEAS_TYPE_CODES and np.isfinite(z_rb_arr[rp_i]))
+                                    else 10.0 + float(len(removed) - rem_idx)
+                                )
+                                cands_rb.append((dev_nom, rem_idx))
+                        if not cands_rb:
+                            break
+                        _, pick_rem_idx = min(cands_rb, key=lambda t: t[0])
+                        rp_res = int(removed[pick_rem_idx].row_pos)
+                        active_mask[rp_res] = True
+                        masked_weights[rp_res] = effective_base_weights[rp_res]
+                        removed.pop(pick_rem_idx)
+                        restored_dc_any = True
+                        keep_chk = np.flatnonzero(active_mask)
+                        try:
+                            chk_plan = self._slice_measurement_plan_tables(base_plan_tables, keep_chk)
+                            obs_rb = self.observability_analysis(result.x, chk_plan)
+                        except Exception:
+                            break
+                        if obs_rb is not None and bool(getattr(obs_rb, "observable", False)):
+                            break
+                    if restored_dc_any:
+                        need_slice_finalize = True
+                        full_normalized_valid = False
+                        result = self.estimate(
+                            base_plan_tables,
+                            x0=(result.x if (result.x is not None and np.all(np.isfinite(result.x))) else x0),
+                            verbose=verbose,
+                            _defer_observability=True,
+                            _weight_override=masked_weights,
+                            _value_override=masked_values,
+                            _shared_aat_solver=None,
+                            _shared_aat_plan=shared_aat_plan,
+                            _skip_terminal_alm=True,
+                            _allow_bdr_coarse_stop=False,
+                        )
+                        cur_factor = None if bool(getattr(result, "_factor_deferred", False)) else _extract_dc_factor(result)
+                        if result.converged and not bool(self._skip_post_bdr_factor_refresh):
+                            _refresh_exact_factor_for_current()
         final_res, final_norm = _finalize_masked_result(result, cur_factor, normalized)
         cached_bad_items_dc = (
             remap_bad_items_for_sliced_result(bad_items, active_mask, n_base)

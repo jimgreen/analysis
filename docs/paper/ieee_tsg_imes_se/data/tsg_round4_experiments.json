@@ -1,0 +1,142 @@
+{
+  "part1_warm_baselines": [
+    {
+      "case_id": "gaslib_4197",
+      "metric": "gas_p_mae",
+      "huber_conv": true,
+      "huber_mae": 7e-05,
+      "huber_time_s": 1.42,
+      "gm_conv": true,
+      "gm_mae": 0.00011,
+      "gm_time_s": 1.9
+    },
+    {
+      "case_id": "dhn_3g_ml_931",
+      "metric": "heat_ts_mae_c",
+      "huber_conv": true,
+      "huber_mae": 1.62037,
+      "huber_time_s": 3.26,
+      "gm_conv": true,
+      "gm_mae": 0.82889,
+      "gm_time_s": 5.46
+    },
+    {
+      "case_id": "dhn_5g_mm_221",
+      "metric": "heat_ts_mae_c",
+      "huber_conv": true,
+      "huber_mae": 4.70961,
+      "huber_time_s": 1.91,
+      "gm_conv": true,
+      "gm_mae": 3.13469,
+      "gm_time_s": 2.43
+    },
+    {
+      "case_id": "h2_gaslib4197_4197",
+      "metric": "hydro_p_mae",
+      "huber_conv": true,
+      "huber_mae": 0.00103,
+      "huber_time_s": 2.31,
+      "gm_conv": true,
+      "gm_mae": 0.0008,
+      "gm_time_s": 3.01
+    },
+    {
+      "case_id": "steam_dhn_931",
+      "metric": "steam_h_mae",
+      "huber_conv": true,
+      "huber_mae": 58.44519,
+      "huber_time_s": 2.05,
+      "gm_conv": true,
+      "gm_mae": 47.3182,
+      "gm_time_s": 3.12
+    },
+    {
+      "case_id": "steam_gaslib582",
+      "metric": "steam_h_mae",
+      "huber_conv": true,
+      "huber_mae": 122.26406,
+      "huber_time_s": 2.56,
+      "gm_conv": true,
+      "gm_mae": 116.23009,
+      "gm_time_s": 3.06
+    },
+    {
+      "case_id": "w_57460",
+      "metric": "water_p_mae",
+      "huber_conv": true,
+      "huber_mae": 0.00013,
+      "huber_time_s": 7.26,
+      "gm_conv": true,
+      "gm_mae": 0.0001,
+      "gm_time_s": 7.81
+    },
+    {
+      "case_id": "egh_e500_g582_h931_2013",
+      "metric": "heat_ts_mae_c",
+      "huber_conv": true,
+      "huber_mae": 0.41651,
+      "huber_time_s": 11.95,
+      "gm_conv": true,
+      "gm_mae": 0.27208,
+      "gm_time_s": 17.64
+    },
+    {
+      "case_id": "ies_ieee118_g134_h2kernnetz_dhs300",
+      "metric": "heat_ts_mae_c",
+      "huber_conv": true,
+      "huber_mae": 0.14194,
+      "huber_time_s": 12.63,
+      "gm_conv": true,
+      "gm_mae": 0.20036,
+      "gm_time_s": 10.46
+    },
+    {
+      "case_id": "ew_activsg500_ky4_1464",
+      "metric": "water_p_mae",
+      "huber_conv": true,
+      "huber_mae": 0.044,
+      "huber_time_s": 5.41,
+      "gm_conv": true,
+      "gm_mae": 0.01752,
+      "gm_time_s": 7.49
+    }
+  ],
+  "part2_critical_alarm_demo": [
+    {
+      "case_id": "gaslib_4197",
+      "target_critical_node": "gas_n995",
+      "n_flagged": 1,
+      "flagged_nodes": [
+        [
+          "gas_n995",
+          1.0,
+          9.9943,
+          9.9998,
+          45.0
+        ]
+      ],
+      "target_detected": true,
+      "mae_before_bar": 0.002281,
+      "mae_after_bar": 0.000138,
+      "mae_reduction_x": 16.6
+    },
+    {
+      "case_id": "h2_gaslib4197_4197",
+      "target_critical_node": "hydro_n554",
+      "n_flagged": 1,
+      "flagged_nodes": [
+        [
+          "hydro_n554",
+          13.0,
+          10.0431,
+          9.9998,
+          14.7
+        ]
+      ],
+      "target_detected": true,
+      "mae_before_bar": 0.000778,
+      "mae_after_bar": 7.4e-05,
+      "mae_reduction_x": 10.5
+    }
+  ]
+}

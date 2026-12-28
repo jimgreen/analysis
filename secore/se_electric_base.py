@@ -1003,6 +1003,71 @@ class BaseElectricStateEstimator:
             ):
                 refit_warm.iterations = int(refit.iterations) + int(refit_warm.iterations)
                 refit = refit_warm
+        # 防御性兜底：若原解满秩但参考电压量测全部被剔导致某个参考节点丢失并引发终局亏秩，
+        # 按与标称 1.0 p.u. 偏离度逐条恢复最健康电压表计并重建参考基准直至恢复满秩。
+        orig_obs = getattr(result, "observability", None)
+        refit_obs = getattr(refit, "observability", None)
+        if (
+            orig_obs is not None
+            and bool(getattr(orig_obs, "observable", False))
+            and refit_obs is not None
+            and (not bool(getattr(refit_obs, "observable", True)))
+            and int(getattr(refit_obs, "deficiency", 0) or 0) > 0
+        ):
+            orig_ref_keys = [set(d.keys()) for d in self._fixed_voltage_references()]
+            new_ref_keys = [set(d.keys()) for d in replacement._fixed_voltage_references()]
+            if any(o_k - n_k for o_k, n_k in zip(orig_ref_keys, new_ref_keys)):
+                v_rem_cands = [
+                    (
+                        abs(float(item.measurement.value) - 1.0)
+                        if np.isfinite(float(item.measurement.value))
+                        else float("inf"),
+                        pos_i,
+                    )
+                    for pos_i, item in enumerate(removed)
+                    if item.measurement.meas_type in voltage_types
+                ]
+                v_rem_cands.sort(key=lambda t: t[0])
+                restored_idx_set: set[int] = set()
+                cur_excluded = list(excluded)
+                for _, rem_pos_i in v_rem_cands[:16]:
+                    cand_idx = int(removed[rem_pos_i].measurement.idx)
+                    if cand_idx not in cur_excluded:
+                        continue
+                    trial_excluded = [ix for ix in cur_excluded if ix != cand_idx]
+                    trial_rep = type(self)(
+                        e_file=self.e_file, meas_file=self.meas_file, parameters=self.params,
+                        profile=self.profile_enabled, matrix_dump_dir=self.matrix_dump_dir,
+                        power_flow_linear_solver=self.power_flow_linear_solver, auto_prepare=False,
+                        network=self.network, measurements=copy_meas_ppc(self.meas_ppc),
+                    )
+                    trial_rep._excluded_reference_idx = np.asarray(trial_excluded, dtype=np.int64) if trial_excluded else None
+                    trial_rep.prepare()
+                    trial_ref_keys = [set(d.keys()) for d in trial_rep._fixed_voltage_references()]
+                    prev_lost_cnt = sum(len(o_k - n_k) for o_k, n_k in zip(orig_ref_keys, new_ref_keys))
+                    trial_lost_cnt = sum(len(o_k - t_k) for o_k, t_k in zip(orig_ref_keys, trial_ref_keys))
+                    if trial_lost_cnt >= prev_lost_cnt:
+                        continue
+                    cur_excluded = trial_excluded
+                    restored_idx_set.add(cand_idx)
+                    replacement = trial_rep
+                    new_ref_keys = trial_ref_keys
+                    if trial_lost_cnt == 0:
+                        break
+                if restored_idx_set:
+                    kept_idx = set(np.asarray(result.measurement_table.idx, dtype=np.int64).tolist()) | restored_idx_set
+                    all_tbl = getattr(replacement.measurements, "table", None)
+                    if all_tbl is not None and hasattr(all_tbl, "idx"):
+                        keep_rows_rb = np.flatnonzero(np.isin(np.asarray(all_tbl.idx, dtype=np.int64), list(kept_idx)))
+                        retained_rb = TableBackedMeasurementList(all_tbl.take(keep_rows_rb), normalized=True)
+                    else:
+                        retained_rb = retained
+                    replacement._array_only_estimate_result = self._array_only_estimate_result
+                    refit_rb = replacement.estimate(measurements=retained_rb, verbose=verbose)
+                    if refit_rb is not None and bool(getattr(getattr(refit_rb, "observability", None), "observable", False)):
+                        refit = refit_rb
+                        # 原地同步剔除列表，确保调用方拿到的 removed 与保留量测集完全一致
+                        removed[:] = [it for it in removed if int(it.measurement.idx) not in restored_idx_set]
         refit.total_iterations = result.total_iterations + refit.iterations
         refit.bdr_rounds = result.bdr_rounds
         self.__dict__.clear()

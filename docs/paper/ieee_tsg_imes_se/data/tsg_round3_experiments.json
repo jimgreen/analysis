@@ -1,0 +1,240 @@
+{
+  "part1_gas_h2_and_geomean": {
+    "case_diags": {
+      "gaslib_4197": {
+        "n_nodes": 4197,
+        "mae": 0.002281,
+        "median": 0.000105,
+        "p90": 0.000106,
+        "p95": 0.000106,
+        "p99": 0.001213,
+        "max": 8.999796,
+        "top1pct_share_of_mae_pct": 95.0,
+        "tp": 37,
+        "fp": 2,
+        "missed_gt_analysis": {
+          "total_missed": 33,
+          "by_type": {
+            "PRESSURE": 1,
+            "FLOW_FROM": 27,
+            "FLOW": 5
+          },
+          "low_w_le_1": 3,
+          "hi_w_ge_100": 4,
+          "sub3_post_r": 33,
+          "top5_missed": [
+            [
+              8.999795065499999,
+              706,
+              "PRESSURE",
+              "gas_n995",
+              10.0,
+              8.9998,
+              0.0,
+              0.0
+            ],
+            [
+              1.2514880576,
+              4757,
+              "FLOW_FROM",
+              "gas_pipe_2368_3188_764",
+              5.0,
+              1.25149,
+              0.0,
+              0.0
+            ],
+            [
+              0.7357810360000001,
+              3236,
+              "FLOW_FROM",
+              "gas_pipe_286_1257_73",
+              5.0,
+              0.73578,
+              0.00768,
+              0.02
+            ],
+            [
+              0.7089947713,
+              4771,
+              "FLOW_FROM",
+              "gas_pipe_2388_3196_3195",
+              5.0,
+              0.70899,
+              0.0,
+              0.0
+            ],
+            [
+              0.6426313418,
+              4821,
+              "FLOW_FROM",
+              "gas_pipe_2461_3242_3241",
+              0.05,
+              0.64263,
+              0.64216,
+              0.14
+            ]
+          ]
+        }
+      },
+      "h2_gaslib4197_4197": {
+        "n_nodes": 4197,
+        "mae": 0.000778,
+        "median": 6.4e-05,
+        "p90": 6.4e-05,
+        "p95": 6.4e-05,
+        "p99": 6.4e-05,
+        "max": 3.000231,
+        "top1pct_share_of_mae_pct": 91.9,
+        "tp": 42,
+        "fp": 0,
+        "missed_gt_analysis": {
+          "total_missed": 28,
+          "by_type": {
+            "PRESSURE": 1,
+            "FLOW_FROM": 23,
+            "FLOW": 4
+          },
+          "low_w_le_1": 9,
+          "hi_w_ge_100": 1,
+          "sub3_post_r": 27,
+          "top5_missed": [
+            [
+              89.997923916,
+              378,
+              "PRESSURE",
+              "hydro_n554",
+              10.0,
+              89.99792,
+              86.99769,
+              275.11
+            ],
+            [
+              0.9032408349,
+              5527,
+              "FLOW_FROM",
+              "hydro_pipe_3496_4063_4062",
+              0.05,
+              0.90324,
+              0.9016,
+              0.2
+            ],
+            [
+              0.2100537692,
+              4897,
+              "FLOW_FROM",
+              "hydro_pipe_2654_3375_3370",
+              5.0,
+              0.21005,
+              0.20824,
+              0.47
+            ],
+            [
+              0.1978499844,
+              3403,
+              "FLOW_FROM",
+              "hydro_pipe_582_1538_1537",
+              5.0,
+              0.19785,
+              0.14618,
+              0.33
+            ],
+            [
+              0.10255649139,
+              4518,
+              "FLOW_FROM",
+              "hydro_pipe_2154_689_685",
+              5.0,
+              0.10256,
+              0.0,
+              0.0
+            ]
+          ]
+        }
+      }
+    },
+    "table4_aggregate_ratios": {
+      "M1": {
+        "arith_mean_x": 1.24,
+        "geom_mean_x": 1.02,
+        "median_x": 1.14
+      },
+      "M2": {
+        "arith_mean_x": 3.82,
+        "geom_mean_x": 1.66,
+        "median_x": 2.1
+      },
+      "M3": {
+        "arith_mean_x": 1.96,
+        "geom_mean_x": 0.81,
+        "median_x": 1.01
+      },
+      "M4": {
+        "arith_mean_x": 1.09,
+        "geom_mean_x": 1.06,
+        "median_x": 1.0
+      },
+      "M5": {
+        "arith_mean_x": 1.0,
+        "geom_mean_x": 1.0,
+        "median_x": 1.0
+      }
+    }
+  },
+  "part2_bfs_missing_and_ies_water": {
+    "bfs_missing_check": {
+      "bwsn_net2_12527": {
+        "converged": true,
+        "solve_s": 14.41,
+        "alm_calls": 0,
+        "alm_total_ms": 0,
+        "bfs_calls": 4,
+        "bfs_frozen_pct": 100.0
+      },
+      "h2_scigrid_eu_ehb": {
+        "converged": true,
+        "solve_s": 1.93,
+        "alm_calls": 0,
+        "alm_total_ms": 0,
+        "bfs_calls": 2,
+        "bfs_frozen_pct": 100.0
+      }
+    },
+    "ies_water_deg1_device_pct": 100.0,
+    "ies_water_measured_devices": 2177
+  },
+  "part3_warm_start": [
+    {
+      "case_id": "egh_e500_g582_h931_2013",
+      "n_states": 6443,
+      "cold_conv": true,
+      "cold_iter": 10,
+      "cold_time_s": 0.269,
+      "warm_conv": true,
+      "warm_iter": 9,
+      "warm_time_s": 0.203,
+      "speedup_x": 1.32
+    },
+    {
+      "case_id": "ies_ieee118_g134_h2kernnetz_dhs300",
+      "n_states": 4704,
+      "cold_conv": true,
+      "cold_iter": 7,
+      "cold_time_s": 0.236,
+      "warm_conv": true,
+      "warm_iter": 7,
+      "warm_time_s": 0.185,
+      "speedup_x": 1.27
+    },
+    {
+      "case_id": "w_57460",
+      "n_states": 86360,
+      "cold_conv": true,
+      "cold_iter": 3,
+      "cold_time_s": 1.416,
+      "warm_conv": true,
+      "warm_iter": 3,
+      "warm_time_s": 0.417,
+      "speedup_x": 3.4
+    }
+  ]
+}

@@ -15170,6 +15170,116 @@ def filter_batch_preserving_column_coverage(
     return safe_idx, blocked_idx
 
 
+def filter_batch_preserving_collinear_voltage_anchors(
+    H_csr,
+    candidate_rows: Sequence[int],
+    active_mask: np.ndarray,
+    masked_weights: np.ndarray,
+    meas_type_codes: np.ndarray,
+    voltage_meas_codes: Sequence[int],
+    z_values: Optional[np.ndarray] = None,
+    ref_voltage_groups: Optional[np.ndarray] = None,
+) -> Tuple[List[int], List[int]]:
+    """防止同一节点上的多条共线直接电压表计（如 DCNode V 与 DCDCConverter V_TO）在同批次内被全部删光。
+
+    同时覆盖两类直接电压锚点：
+    1. 属于待求电压状态列的单列直接电压行（按雅可比列号分组）；
+    2. 挂载在固定参考电压母线（ref_voltages，在雅可比中为零行）上的直接电压行（按 ref_voltage_groups 分组）。
+    若某电压锚点当前活跃直接电压表计计数 >= 1 且候选批试图将其一次性清空，则按与标称电压 1.0 p.u.
+    的偏离度保留最接近 1.0 p.u. 的一条作为锚点，仅放行偏离更大的候选行。
+    """
+    n_cand = len(candidate_rows)
+    if n_cand == 0 or H_csr is None:
+        return list(range(n_cand)), []
+    v_code_set = {int(c) for c in voltage_meas_codes}
+    indptr = H_csr.indptr
+    indices = H_csr.indices
+    h_data = H_csr.data
+    n_rows = int(H_csr.shape[0])
+    ref_g_arr = (
+        np.asarray(ref_voltage_groups, dtype=np.int64)
+        if (ref_voltage_groups is not None and int(np.asarray(ref_voltage_groups).size) == n_rows)
+        else None
+    )
+
+    # 识别候选批中的单列直接电压量测行（非负组号=状态列号，负组号=-(1+ref_comp) 固定参考母线）
+    cand_v_by_group: Dict[int, List[Tuple[int, int]]] = {}
+    for local_i, raw_row in enumerate(candidate_rows):
+        r = int(raw_row)
+        if not (0 <= r < n_rows):
+            continue
+        if int(meas_type_codes[r]) not in v_code_set:
+            continue
+        if ref_g_arr is not None and int(ref_g_arr[r]) >= 0:
+            cand_v_by_group.setdefault(-(1 + int(ref_g_arr[r])), []).append((local_i, r))
+            continue
+        rs, re = int(indptr[r]), int(indptr[r + 1])
+        cols = indices[rs:re]
+        vals = h_data[rs:re]
+        if cols.size and np.any(vals == 0.0):
+            cols = cols[vals != 0.0]
+        uniq_c = cols if cols.size <= 1 else np.unique(cols)
+        if uniq_c.size == 1:
+            cand_v_by_group.setdefault(int(uniq_c[0]), []).append((local_i, r))
+
+    # 状态列仅需关注候选中出现 >= 2 次的组；固定参考母线即使仅 1 条候选也必须防删光最后 1 条
+    target_groups = {
+        g for g, lst in cand_v_by_group.items()
+        if (g < 0) or (len(lst) >= 2)
+    }
+    if not target_groups:
+        return list(range(n_cand)), []
+
+    active_v_rows = np.flatnonzero(
+        np.asarray(active_mask, dtype=bool)
+        & (np.asarray(masked_weights, dtype=np.float64) > 0.0)
+        & np.isin(meas_type_codes, list(v_code_set))
+    )
+    v_group_deg: Dict[int, int] = {g: 0 for g in target_groups}
+    for r_act in active_v_rows.tolist():
+        if not (0 <= r_act < n_rows):
+            continue
+        if ref_g_arr is not None and int(ref_g_arr[r_act]) >= 0:
+            g0 = -(1 + int(ref_g_arr[r_act]))
+            if g0 in v_group_deg:
+                v_group_deg[g0] += 1
+            continue
+        rs, re = int(indptr[r_act]), int(indptr[r_act + 1])
+        cols = indices[rs:re]
+        vals = h_data[rs:re]
+        if cols.size and np.any(vals == 0.0):
+            cols = cols[vals != 0.0]
+        uniq_c = cols if cols.size <= 1 else np.unique(cols)
+        if uniq_c.size == 1:
+            c0 = int(uniq_c[0])
+            if c0 in v_group_deg:
+                v_group_deg[c0] += 1
+
+    blocked_local: set[int] = set()
+    z_arr = np.asarray(z_values, dtype=np.float64) if z_values is not None else None
+    for g, lst in cand_v_by_group.items():
+        if g not in target_groups:
+            continue
+        tot_v = v_group_deg.get(g, 0)
+        min_tot = 1 if g < 0 else 2
+        if tot_v >= min_tot and len(lst) >= tot_v:
+            # 试图删光该节点全部直接电压表计：保留最接近标称电压 1.0 p.u. 的那一条
+            def _dev_from_nom(item: Tuple[int, int]) -> Tuple[float, int]:
+                loc_i, r_idx = item
+                if z_arr is not None and 0 <= r_idx < z_arr.size and np.isfinite(z_arr[r_idx]):
+                    return (abs(float(z_arr[r_idx]) - 1.0), -loc_i)
+                return (float("inf"), -loc_i)
+
+            keep_item = min(lst, key=_dev_from_nom)
+            blocked_local.add(keep_item[0])
+
+    if not blocked_local:
+        return list(range(n_cand)), []
+    safe_idx = [i for i in range(n_cand) if i not in blocked_local]
+    blocked_idx = sorted(blocked_local)
+    return safe_idx, blocked_idx
+
+
 def partition_single_degree_critical_rows(
     H_csr,
     candidate_rows: Sequence[int],
