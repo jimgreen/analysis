@@ -1,0 +1,791 @@
+{
+  "exact_pseudo": [
+    {
+      "case_id": "gaslib_4197",
+      "label": "Gas (4.2k)",
+      "states": 8663,
+      "total_raw_def": 111,
+      "exact_pseudo_added": 111,
+      "exact_pseudo_pct": 1.28,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "gas": {
+          "before_eq": 10520,
+          "after": 10631,
+          "delta": 111,
+          "raw_def": 111,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "dhn_3g_ml_931",
+      "label": "3G Heat (931)",
+      "states": 3737,
+      "total_raw_def": 1382,
+      "exact_pseudo_added": 1382,
+      "exact_pseudo_pct": 36.98,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "heat": {
+          "before_eq": 4134,
+          "after": 5516,
+          "delta": 1382,
+          "raw_def": 1382,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "h2_gaslib4197_4197",
+      "label": "H2 (4.2k)",
+      "states": 8663,
+      "total_raw_def": 95,
+      "exact_pseudo_added": 95,
+      "exact_pseudo_pct": 1.1,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "hydro": {
+          "before_eq": 10529,
+          "after": 10624,
+          "delta": 95,
+          "raw_def": 95,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "steam_dhn_931",
+      "label": "Steam (931)",
+      "states": 2806,
+      "total_raw_def": 719,
+      "exact_pseudo_added": 719,
+      "exact_pseudo_pct": 25.62,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "steam": {
+          "before_eq": 3294,
+          "after": 4013,
+          "delta": 719,
+          "raw_def": 719,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "w_57460",
+      "label": "Water (28.9k)",
+      "states": 86360,
+      "total_raw_def": 5204,
+      "exact_pseudo_added": 5217,
+      "exact_pseudo_pct": 6.04,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "water": {
+          "before_eq": 91037,
+          "after": 96254,
+          "delta": 5217,
+          "raw_def": 5204,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "egh_e500_g582_h931_2013",
+      "label": "IES-EGH (2.0k)",
+      "states": 6443,
+      "total_raw_def": 1393,
+      "exact_pseudo_added": 1393,
+      "exact_pseudo_pct": 21.62,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "heat": {
+          "before_eq": 4096,
+          "after": 5483,
+          "delta": 1387,
+          "raw_def": 1387,
+          "obs_attrs": {}
+        },
+        "gas": {
+          "before_eq": 1469,
+          "after": 1475,
+          "delta": 6,
+          "raw_def": 6,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "ies5_e300_g135_h225_h2_134_w272",
+      "label": "IES-5C (1.1k)",
+      "states": 3197,
+      "total_raw_def": 550,
+      "exact_pseudo_added": 550,
+      "exact_pseudo_pct": 17.2,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "heat": {
+          "before_eq": 738,
+          "after": 1167,
+          "delta": 429,
+          "raw_def": 429,
+          "obs_attrs": {}
+        },
+        "gas": {
+          "before_eq": 305,
+          "after": 336,
+          "delta": 31,
+          "raw_def": 31,
+          "obs_attrs": {}
+        },
+        "hydro": {
+          "before_eq": 300,
+          "after": 305,
+          "delta": 5,
+          "raw_def": 5,
+          "obs_attrs": {}
+        },
+        "water": {
+          "before_eq": 567,
+          "after": 652,
+          "delta": 85,
+          "raw_def": 85,
+          "obs_attrs": {}
+        }
+      }
+    },
+    {
+      "case_id": "ew_activsg500_ky4_1464",
+      "label": "IES-EW (1.5k)",
+      "states": 3613,
+      "total_raw_def": 350,
+      "exact_pseudo_added": 351,
+      "exact_pseudo_pct": 9.71,
+      "me_obs_pseudo_count": null,
+      "sub_info": {
+        "water": {
+          "before_eq": 1970,
+          "after": 2321,
+          "delta": 351,
+          "raw_def": 350,
+          "obs_attrs": {}
+        }
+      }
+    }
+  ],
+  "traps": {
+    "heat_parasitic_cases": [
+      {
+        "cat": "heat_net",
+        "case": "dhn_3g_ls_22",
+        "n_nodes": 22,
+        "killed_entries": 106,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_3g_ls_50_alt",
+        "n_nodes": 40,
+        "killed_entries": 137,
+        "unm_diff": 1,
+        "isl_full": 4,
+        "isl_hyd": 4
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_3g_ml_931",
+        "n_nodes": 931,
+        "killed_entries": 4834,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_3g_mm_221",
+        "n_nodes": 221,
+        "killed_entries": 1134,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_3g_ms_27",
+        "n_nodes": 27,
+        "killed_entries": 156,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_3g_rs_22",
+        "n_nodes": 22,
+        "killed_entries": 102,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_4g_mm_223",
+        "n_nodes": 223,
+        "killed_entries": 1134,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhn_5g_mm_221",
+        "n_nodes": 221,
+        "killed_entries": 1114,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_100b",
+        "n_nodes": 349,
+        "killed_entries": 1886,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_150b",
+        "n_nodes": 487,
+        "killed_entries": 2606,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_200b",
+        "n_nodes": 627,
+        "killed_entries": 3354,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_250b",
+        "n_nodes": 713,
+        "killed_entries": 3766,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_25b",
+        "n_nodes": 136,
+        "killed_entries": 754,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_300b",
+        "n_nodes": 871,
+        "killed_entries": 4618,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_50b",
+        "n_nodes": 196,
+        "killed_entries": 1068,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_75b",
+        "n_nodes": 280,
+        "killed_entries": 1522,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_variante1",
+        "n_nodes": 29,
+        "killed_entries": 150,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_goerlitz_variante2",
+        "n_nodes": 51,
+        "killed_entries": 276,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "dhs_osmnx_steiner",
+        "n_nodes": 179,
+        "killed_entries": 920,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "opendhn_verbier_1352",
+        "n_nodes": 676,
+        "killed_entries": 3760,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "pandapipes_heat_delta",
+        "n_nodes": 3,
+        "killed_entries": 6,
+        "unm_diff": 0,
+        "isl_full": 1,
+        "isl_hyd": 1
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_cross_3ext",
+        "n_nodes": 5,
+        "killed_entries": 16,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_mixed_net",
+        "n_nodes": 6,
+        "killed_entries": 19,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_one_valve_stanet",
+        "n_nodes": 9,
+        "killed_entries": 47,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_strand_net",
+        "n_nodes": 9,
+        "killed_entries": 22,
+        "unm_diff": 1,
+        "isl_full": 1,
+        "isl_hyd": 1
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_two_pumps",
+        "n_nodes": 6,
+        "killed_entries": 14,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_two_valves",
+        "n_nodes": 4,
+        "killed_entries": 8,
+        "unm_diff": 1,
+        "isl_full": 1,
+        "isl_hyd": 1
+      },
+      {
+        "cat": "heat_net",
+        "case": "pps_versatility",
+        "n_nodes": 10,
+        "killed_entries": 22,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "pydhn_destest_ce0",
+        "n_nodes": 25,
+        "killed_entries": 71,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "real61_nhs64",
+        "n_nodes": 32,
+        "killed_entries": 132,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "seu_hs1_35",
+        "n_nodes": 35,
+        "killed_entries": 103,
+        "unm_diff": 1,
+        "isl_full": 2,
+        "isl_hyd": 2
+      },
+      {
+        "cat": "heat_net",
+        "case": "seu_hs2_51",
+        "n_nodes": 51,
+        "killed_entries": 149,
+        "unm_diff": 0,
+        "isl_full": 2,
+        "isl_hyd": 2
+      },
+      {
+        "cat": "heat_net",
+        "case": "seu_hs3_225",
+        "n_nodes": 225,
+        "killed_entries": 671,
+        "unm_diff": 0,
+        "isl_full": 24,
+        "isl_hyd": 24
+      },
+      {
+        "cat": "heat_net",
+        "case": "sw_heat_488",
+        "n_nodes": 223,
+        "killed_entries": 1107,
+        "unm_diff": 1,
+        "isl_full": 3,
+        "isl_hyd": 3
+      },
+      {
+        "cat": "heat_net",
+        "case": "ues_e15",
+        "n_nodes": 13,
+        "killed_entries": 62,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "ues_ibpsa",
+        "n_nodes": 6,
+        "killed_entries": 22,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "ues_pinola",
+        "n_nodes": 8,
+        "killed_entries": 34,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "heat_net",
+        "case": "ues_transurban_seestadt",
+        "n_nodes": 13,
+        "killed_entries": 62,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "lanl_steam_12",
+        "n_nodes": 12,
+        "killed_entries": 23,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_dhn_931",
+        "n_nodes": 931,
+        "killed_entries": 2817,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_gaslib135_135",
+        "n_nodes": 135,
+        "killed_entries": 384,
+        "unm_diff": 3,
+        "isl_full": 7,
+        "isl_hyd": 7
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_gaslib40_40",
+        "n_nodes": 40,
+        "killed_entries": 114,
+        "unm_diff": 0,
+        "isl_full": 1,
+        "isl_hyd": 1
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_gaslib582",
+        "n_nodes": 582,
+        "killed_entries": 1660,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_ind_header_120",
+        "n_nodes": 120,
+        "killed_entries": 359,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_ind_header_40",
+        "n_nodes": 40,
+        "killed_entries": 119,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_real61_nhs64",
+        "n_nodes": 32,
+        "killed_entries": 92,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_scigrid_de",
+        "n_nodes": 618,
+        "killed_entries": 1994,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_seu_hs1_35",
+        "n_nodes": 35,
+        "killed_entries": 103,
+        "unm_diff": 0,
+        "isl_full": 2,
+        "isl_hyd": 2
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_seu_hs3_225",
+        "n_nodes": 225,
+        "killed_entries": 671,
+        "unm_diff": 0,
+        "isl_full": 19,
+        "isl_hyd": 19
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_e300_g135_h225_660",
+        "n_nodes": 225,
+        "killed_entries": 667,
+        "unm_diff": 0,
+        "isl_full": 18,
+        "isl_hyd": 18
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_e500_g582_h931_2013",
+        "n_nodes": 931,
+        "killed_entries": 4828,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_ieee14_g20_h22_56",
+        "n_nodes": 22,
+        "killed_entries": 98,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_ieee30_g24_h35_89",
+        "n_nodes": 35,
+        "killed_entries": 98,
+        "unm_diff": 1,
+        "isl_full": 3,
+        "isl_hyd": 3
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_real61_ngs40_nhs64",
+        "n_nodes": 32,
+        "killed_entries": 122,
+        "unm_diff": 1,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_sb_mv_semiurb_gaslib134_dhs300",
+        "n_nodes": 871,
+        "killed_entries": 4612,
+        "unm_diff": 3,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egh_seu_ies_476",
+        "n_nodes": 225,
+        "killed_entries": 667,
+        "unm_diff": 0,
+        "isl_full": 22,
+        "isl_hyd": 22
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egs_ieee118_g135_s120",
+        "n_nodes": 120,
+        "killed_entries": 356,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egs_ieee39_g40_s40",
+        "n_nodes": 40,
+        "killed_entries": 116,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      },
+      {
+        "cat": "ies_egh",
+        "case": "eh_sb_lv_urban6_dhs50",
+        "n_nodes": 196,
+        "killed_entries": 1062,
+        "unm_diff": 0,
+        "isl_full": 0,
+        "isl_hyd": 0
+      }
+    ],
+    "steam_upwind_cases": [
+      {
+        "cat": "steam_net",
+        "case": "lanl_steam_12",
+        "n_nodes": 12,
+        "fragile_upwind_h_cols": 9
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_dhn_931",
+        "n_nodes": 931,
+        "fragile_upwind_h_cols": 696
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_gaslib135_135",
+        "n_nodes": 135,
+        "fragile_upwind_h_cols": 98
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_gaslib40_40",
+        "n_nodes": 40,
+        "fragile_upwind_h_cols": 30
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_gaslib582",
+        "n_nodes": 582,
+        "fragile_upwind_h_cols": 437
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_ind_header_120",
+        "n_nodes": 120,
+        "fragile_upwind_h_cols": 91
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_ind_header_40",
+        "n_nodes": 40,
+        "fragile_upwind_h_cols": 30
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_real61_nhs64",
+        "n_nodes": 32,
+        "fragile_upwind_h_cols": 29
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_scigrid_de",
+        "n_nodes": 618,
+        "fragile_upwind_h_cols": 455
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_seu_hs1_35",
+        "n_nodes": 35,
+        "fragile_upwind_h_cols": 22
+      },
+      {
+        "cat": "steam_net",
+        "case": "steam_seu_hs3_225",
+        "n_nodes": 225,
+        "fragile_upwind_h_cols": 162
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egs_ieee118_g135_s120",
+        "n_nodes": 120,
+        "fragile_upwind_h_cols": 95
+      },
+      {
+        "cat": "ies_egh",
+        "case": "egs_ieee39_g40_s40",
+        "n_nodes": 40,
+        "fragile_upwind_h_cols": 30
+      }
+    ]
+  }
+}

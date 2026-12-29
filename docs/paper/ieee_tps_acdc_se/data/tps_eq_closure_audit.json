@@ -1,0 +1,30 @@
+[
+  {
+    "case": "ieee300",
+    "n_eq": 0,
+    "max_eq_res": null,
+    "extra": {},
+    "alm_events": []
+  },
+  {
+    "case": "pp_ieee_european_lv_off_peak_1",
+    "n_eq": 0,
+    "max_eq_res": null,
+    "extra": {},
+    "alm_events": []
+  },
+  {
+    "case": "pypsa_eur_gridkit_acdc",
+    "n_eq": 0,
+    "max_eq_res": null,
+    "extra": {},
+    "alm_events": []
+  },
+  {
+    "case": "pglib_case9591_goc",
+    "n_eq": 0,
+    "max_eq_res": null,
+    "extra": {},
+    "alm_events": []
+  }
+]

@@ -66,7 +66,7 @@ def save_fig(fig: plt.Figure, stem: str) -> None:
 
 
 def make_fig1_imes_framework() -> None:
-    """Fig. 1: 统一多能状态估计架构图（Section I 首次引用）。"""
+    """Fig. 1: 统一多能状态估计三模块架构图（严格对应 II/III/IV 章）。"""
     fig, ax = plt.subplots(figsize=(7.16, 3.15))
     ax.set_xlim(0, 1.0)
     ax.set_ylim(0, 1.0)
@@ -91,28 +91,28 @@ def make_fig1_imes_framework() -> None:
                     arrowprops=dict(arrowstyle="-|>,head_width=0.14,head_length=0.24", lw=0.85, color=ec))
 
     layers = [
-        (0.222, 0.665, 0.516, 0.255, "Layer 1: Smooth Flow-Potential Physics & Observability",
-         "• Inverse pipe law dPi = q*sqrt(q^2+q_s^2)/K^2 + exact closed-form retraction\n"
-         "• C1 smooth Hermite upwind mixing (T_sup, T_ret, h_st) & IES balances\n"
-         "• Column-equilibrated rank check + pressure-island restoration",
-         "#F4F6F7", C_NAVY),
-        (0.222, 0.358, 0.516, 0.255, "Layer 2: Cross-Carrier 2-D BDR, GNC & Rank Guard",
-         "• 2-D (physical quantity group g, floor(log10 w_i)) FWER half-normal calibration\n"
-         "• Group-equalized Cauchy GNC exposes masked high-weight leverage outliers\n"
-         "• Bipartite-matching O(nnz) batch rank guard preserves full observability",
-         "#E8F8F5", C_TEAL),
-        (0.222, 0.050, 0.516, 0.255, "Layer 3: Subspace SPD-ALM Closure & Sparse Kernels",
-         "• Cross-carrier physical scaling + weight-decade Cauchy outlier softening\n"
-         "• Thermal-hydraulic decoupling + sparse BFS freezes uncoupled thermal states\n"
-         "• Row-scaled filter SPD-ALM closes ||c(x)||_inf < tol_eq (PARDISO/C++17)",
+        (0.222, 0.665, 0.516, 0.255, "Module 1 (Sec. II): Singularity-Free Multi-Energy Modeling",
+         "• Inverse pipe law dPi = q*sqrt(q^2+q_s^2)/K^2 + closed-form flow correction\n"
+         "• C1 Hermite upwind transport (T_sup, T_ret, h_st) for 3G-5G loops & steam\n"
+         "• Sparse CHP, P2H, heat-pump, pump & heat-exchanger conversion balances",
+         "#EBF5FB", C_NAVY),
+        (0.222, 0.358, 0.516, 0.255, "Module 2 (Sec. III): Fast Observability & Pseudo-Meas. Repair",
+         "• 0 ms constructive certificate (diagonal coverage & block-diagonal full rank)\n"
+         "• Cross-domain scaling (D_row^-1 H D_x) eliminates 3,000 kJ/kg vs. 1 p.u. rank skew\n"
+         "• Traps caught: unanchored islands, parasitic thermal links & upwind reversal",
          "#FEF5E7", C_ORANGE),
+        (0.222, 0.050, 0.516, 0.255, "Module 3 (Sec. IV): Hydro-Thermal Decoupled Solving",
+         "• Real-measurement damping & per-step flow correction stabilize flat starts\n"
+         "• Sparse BFS freezes 29%-50% thermal states for zero-drift conservation closure\n"
+         "• Physical-unit residual isolation & Cauchy pre-screening guard stiff meters",
+         "#E8F8F5", C_TEAL),
     ]
     for x, y, w, h, title, body, fc, ec in layers:
         b = FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.006,rounding_size=0.014",
                            facecolor=fc, edgecolor=ec, lw=1.05)
         ax.add_patch(b)
         ax.text(x + 0.012, y + h - 0.022, title, ha="left", va="top", fontsize=6.55, fontweight="bold", color=ec)
-        ax.text(x + 0.012, y + h - 0.072, body, ha="left", va="top", fontsize=5.65, color="#222222", linespacing=1.32)
+        ax.text(x + 0.012, y + h - 0.072, body, ha="left", va="top", fontsize=5.62, color="#222222", linespacing=1.32)
 
     ax.annotate("", xy=(0.48, 0.618), xytext=(0.48, 0.659),
                 arrowprops=dict(arrowstyle="-|>,head_width=0.17,head_length=0.27", lw=1.05, color="#34495E"))
@@ -125,21 +125,20 @@ def make_fig1_imes_framework() -> None:
     ax.text(0.882, 0.896, "Unified Solver\nGuarantees", ha="center", va="top",
             fontsize=7.3, fontweight="bold", color="#0B5345")
     metrics_txt = (
-        "Single Sparse State Space:\n"
-        "  All Fluid, Thermal & Power\n\n"
-        "Flat-Start Stability:\n"
+        "Singularity-Free Model:\n"
         "  Bounded Pipe Derivatives\n"
-        "  Exact Flow Retraction\n\n"
-        "Observability & BDR:\n"
-        "  Full-Rank Certified\n"
-        "  Cross-Unit 2-D Screening\n\n"
-        "Conservation Closure:\n"
-        "  Zero Drift on Frozen S^c\n"
-        "  ||c(x_hat)||_inf < tol_eq\n\n"
-        "Sparse Execution:\n"
-        "  Woodbury + PARDISO Reuse"
+        "  Smooth 5G Flow Reversal\n\n"
+        "Blind-Zone Resilience:\n"
+        "  0 ms Full-Coverage Cert.\n"
+        "  Minimal Prior Anchoring\n\n"
+        "Hydro-Thermal Closure:\n"
+        "  29%-50% Thermal Frozen\n"
+        "  ||c(x_hat)||_inf < 5e-6\n\n"
+        "Unit-Isolated Robustness:\n"
+        "  6 Fluid/Thermal Groups\n"
+        "  Temporal Critical Alarm"
     )
-    ax.text(0.784, 0.775, metrics_txt, ha="left", va="top", fontsize=6.05, color="#1C2833", linespacing=1.22)
+    ax.text(0.784, 0.770, metrics_txt, ha="left", va="top", fontsize=6.05, color="#1C2833", linespacing=1.28)
     for yy in (0.78, 0.48, 0.18):
         ax.annotate("", xy=(0.768, yy), xytext=(0.742, yy),
                     arrowprops=dict(arrowstyle="-|>,head_width=0.15,head_length=0.25", lw=0.95, color=C_TEAL))
@@ -329,10 +328,10 @@ def make_fig4_baselines_and_scalability(exp: dict, r2: dict) -> None:
 
     x = np.arange(len(lbls))
     w = 0.27
-    ax1.bar(x - w, r_m1_hyd, w, color=C_BLUE, alpha=0.88, edgecolor=C_NAVY, lw=0.45, label=r"M1: Classical Nodal+$3\sigma$ ($p$ MAE)")
-    ax1.bar(x, r_m2, w, color=C_RED, alpha=0.82, edgecolor="#78281F", lw=0.45, label="M2: Warm IRLS-Huber (Primary)")
-    ax1.bar(x + w, r_m3, w, color=C_ORANGE, alpha=0.84, edgecolor="#9C4200", lw=0.45, label="M3: Warm Scaled-GM (Primary)")
-    ax1.axhline(1.0, color=C_TEAL, ls="--", lw=1.2, label="M5: Proposed (1.0x ref.)")
+    ax1.bar(x - w, r_m1_hyd, w, color=C_BLUE, alpha=0.88, edgecolor=C_NAVY, lw=0.45, label=r"B1: Classical Nodal+$3\sigma$ ($p$ MAE)")
+    ax1.bar(x, r_m2, w, color=C_RED, alpha=0.82, edgecolor="#78281F", lw=0.45, label="B2: Warm IRLS-Huber (Primary)")
+    ax1.bar(x + w, r_m3, w, color=C_ORANGE, alpha=0.84, edgecolor="#9C4200", lw=0.45, label="B3: Warm Scaled-GM (Primary)")
+    ax1.axhline(1.0, color=C_TEAL, ls="--", lw=1.2, label="Proposed (1.0x ref.)")
     ax1.set_yscale("log")
     ax1.set_ylim(0.02, 4800.0)
     ax1.set_xticks(x)
@@ -400,7 +399,7 @@ def make_fig5_ablation_and_sensitivity(exp: dict) -> None:
     ab = exp["part3_ablation_4stage"]
     stages = [
         ("A0_Nodal_3Sigma_NoALM", "A0\nNodal+3σ\n(No ALM)"),
-        ("A1_Plus_MixedManifold", "A1\n+Mixed\nManifold"),
+        ("A1_Plus_MixedManifold", "A1\n+Inverse\nPipe Law"),
         ("A2_Plus_EquilSPD_ALM", "A2\n+Subspace\nSPD-ALM"),
         ("A3_Plus_2D_FWER_Full", "A3\n+2D BDR\n(Full)"),
     ]

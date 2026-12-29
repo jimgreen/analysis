@@ -1,10 +1,10 @@
 # 大规模交直流混联电力系统的高可靠可扩展状态估计
 
-> 拟投期刊：*IEEE Transactions on Power Systems*（中文完整对照版，与 [main_ieee_tps_en.tex](file:///d:/codex/analysis/docs/paper/ieee_tps_acdc_se/main_ieee_tps_en.tex) 严格逐节、逐段、逐式、逐表、逐图、逐算法、逐文献编号对应）
+> 拟投期刊：*IEEE Transactions on Power Systems*（中文完整对照版，与 [main_ieee_tps_en.tex](file:///d:/codex/analysis/docs/paper/ieee_tps_acdc_se/main_ieee_tps_en.tex) 严格逐节、逐段、逐式、逐表、逐图、逐文献编号对应）
 
 ## 摘要
 
-大规模交直流混联电力系统（含纯交流与纯直流网）在冷平启动和高应力工况下的静态状态估计（SE）面临三类相互耦合的数值难题：下支电压跌落与宽相角未收敛期的坏数据剔除（BDR）偏置、多量级权重下的跨电压尺度混淆与批删亏秩，以及硬等式约束引发的矩阵病态与重复稀疏分解。本文提出一种在不放宽收敛容差且无算例特调前提下的统一稀疏状态估计方法。首先，结合直流相角热启、可行域拒绝后的上支电压重置、宽相角无删除续跑及保留子集目标核验（$J_{\mathrm{kept}}$），恢复平启动收敛并消除被删行残差偏置。其次，跨尺度 BDR 结合基准容量无关的 MVA 潮流分档、排序残差跳变检验与单次 $O(\mathrm{nnz})$ 二分图保秩筛选，在保持全秩可观测的同时区分成簇低压粗差与高压平滑重尾。最后，将零注入、闭合开关与二次损耗电压源换流器（VSC）的紧等式闭合延迟至 BDR 结束后，通过逐行定标对称正定增广拉格朗日法（SPD-ALM）与病态 Hachtel 鞍点回退求解，并辅以 Block Woodbury 更新与符号分解复用。在 210 个公开电网（4,616 个平启动工况，最高 82,000 节点）上的测试表明：收敛率与满秩率均达 100.00%，误删减少 79.2%（精准度由 53.91% 升至 82.17%），耗时按 $O(N^{0.94})\text{--}O(N^{0.98})$ 扩展，并在 10 网精度与速度上优于暖启 Huber 与 Schweppe-GM 基线（快 $2.17\times\text{--}2.26\times$）。
+大规模交直流混联电力系统（含纯交流与纯直流网）在重载和冷平启动工况下的静态状态估计（SE）面临三类数值问题。低阻抗开关和非光滑零流换流器损耗模型易引起矩阵病态。零注入与换流器硬等式容易将粗差扩散到邻近支路并恶化条件数。多量级权重跨度还会导致跨电压误删和不可观测。本文提出一种采用固定默认参数的三模块稀疏状态估计方法。首先，在同一稀疏状态空间内建模交流/直流母线、显式闭合零阻抗开关与正则化二次损耗电压源换流器（VSC），无需内部控制模式切换。其次，分两阶段处理零注入、开关与换流器等式。主求解与坏数据剔除（BDR）阶段采用导纳定权与真实量测阻尼，限制病态与粗差扩散。BDR 结束后经逐行定标对称正定增广拉格朗日法（SPD-ALM）与自适应 Hachtel 精修，在保持稀疏 SPD 结构的前提下将等式残差闭合至 $10^{-7}\text{--}10^{-5}\text{ p.u.}$（目标 $\mathrm{tol}_{\mathrm{eq}}=5\times 10^{-6}$）。最后，跨电压递归 BDR 将 MVA 潮流门控与排序残差跳变检验、二分图保秩筛选、Block Woodbury 试删及保留子集（$J_{\mathrm{kept}}$）验收结合起来。在 210 个公开电网（4,616 次平启动，最高 82,000 节点）上的测试达到 100.00% 收敛与满秩。误删减少 79.2%（精准度由 53.91% 升至 82.17%），耗时按 $O(N^{0.94})\text{--}O(N^{0.98})$ 扩展，求解速度较暖启 Huber 与 Schweppe-GM 基线快 $2.11\times\text{--}2.15\times$ 且电压误差更低。
 
 **关键词**：电力系统状态估计；交直流混联电力系统；稳健状态估计；平启动收敛；电压源换流器；坏数据辨识；增广拉格朗日法；稀疏矩阵分解。
 
@@ -12,228 +12,230 @@
 
 | 符号 | 物理与数学含义 |
 |---|---|
-| $\bm{x}\in\mathcal{X}\subseteq\mathbb{R}^n$ | 物理可行盒域 $\mathcal{X}$ 内的统一状态向量，包含交流相角 $\bm{\theta}_{\mathrm{ac}}$、交直流电压 $\bm{V}_{\mathrm{ac}}, \bm{V}_{\mathrm{dc}}$、显式闭合开关潮流 $\bm{\xi}_{\mathrm{sw}}$ 与 VSC 端口功率 $\bm{P}_{\mathrm{dc}}, \bm{P}_{\mathrm{ac}}, \bm{Q}_{\mathrm{ac}}$ |
+| $\bm{x}\in\mathcal{X}\subseteq\mathbb{R}^n$ | 可行盒域 $\mathcal{X}$ 内的状态向量，含交流相角 $\bm{\theta}_{\mathrm{ac}}$、交直流电压 $\bm{V}_{\mathrm{ac}}, \bm{V}_{\mathrm{dc}}$、闭合开关潮流 $\bm{\xi}_{\mathrm{sw}}$ 与 VSC 端口功率 $\bm{P}_{\mathrm{dc}}, \bm{P}_{\mathrm{ac}}, \bm{Q}_{\mathrm{ac}}$ |
 | $\bm{z},\,\bm{h}(\bm{x}),\,\bm{W}$ | 量测向量（$\mathbb{R}^m$）、非线性量测函数与对角权重阵 $\mathrm{diag}(w_1,\dots,w_m)$ |
 | $\bm{r},\,\bm{r}_N$ | 残差向量 $\bm{z}-\bm{h}(\bm{x})$ 与归一化残差 $r_{N,i} = |r_i|/\sqrt{\Omega_{ii}}$ |
 | $\bm{H}(\bm{x})$ | 稀疏量测雅可比矩阵 $\partial\bm{h}/\partial\bm{x}\in\mathbb{R}^{m\times n}$ |
 | $\mathcal{A},\,\mathcal{R}$ | 活跃保留量测索引集与 BDR 剔除量测集 |
 | $J(\bm{x};\mathcal{A})$ | 加权最小二乘目标 $\frac{1}{2}\sum_{i\in\mathcal{A}} w_i r_i(\bm{x})^2$ |
-| $J_{\mathrm{kept}}$ | 剔除候选批 $\mathcal{S}$ 前严格在保留子集 $\mathcal{A}\setminus\mathcal{S}$ 上计算的基准目标 |
+| $J_{\mathrm{kept}}$ | 剔除候选批 $\mathcal{S}$ 前在保留子集 $\mathcal{A}\setminus\mathcal{S}$ 上计算的基准目标 |
 | $\mathcal{B}_{(g,k)},\,\tau_{\mathrm{scale}}$ | 物理类型组 $g$ 与权重量级 $k=\lfloor\log_{10} w_i\rfloor$ 构成的二维标定分组及全网 FWER 基准门槛 |
-| $q_{75}^{(g)},q_{95}^{(g)},q_{99}^{(g)}$ | 功率与电流量测的全组标幺幅值分位数，组参考幅值 $\bar{z}_{\mathrm{ref}}^{(g,k)} = \min(1.0, \max(q_{75}^{(g,k)}, 10^{-3}))$ |
+| $q_{75}^{(g)},q_{95}^{(g)},q_{99}^{(g)}$ | 功率与电流量测的全组标幺幅值分位数，参考幅值 $\bar{z}_{\mathrm{ref}}^{(g,k)} = \min(1.0, \max(q_{75}^{(g,k)}, 10^{-3}))$ |
 | $c_{\mathrm{deep}},\,k_{\mathrm{gap}}$ | 低尺度分组单轮候选上限与检出的排序残差跳变位置索引 |
 | $\rho_j,\,K_{\mathrm{loc},j}$ | 等式行 $j$ 的逐行定标增广拉格朗日罚权及其局部实测列刚度 |
+| $\bm{\lambda},\,\bm{J}_{\mathrm{eq}}$ | 第二阶段守恒闭合的对偶乘子向量与活跃等式雅可比 $\partial\bm{c}/\partial\bm{x}$ |
 
 ---
 
 ## 一、引言
 
-静态状态估计（SE）为能量管理系统（EMS）的安全分析、最优潮流和校正控制提供实时运行断面 [1], [2]，与动态及多断面跟踪估计形成互补 [3]。现代互联输电网已发展至数万节点规模 [4], [5]，主动配电网接入高比例分布式资源 [6], [7]，多端电压源换流器高压直流（VSC-HVDC）走廊跨区联系异步交流系统 [8], [9]。在 EMS 重启或重大拓扑切换后，状态估计器必须能从冷平启动可靠恢复，在多电压等级、大权重跨度下准确剔除坏数据，并在紧凑在线周期内闭合精细开关与换流站等式。
+静态状态估计（SE）为能量管理系统（EMS）的安全分析、最优潮流与校正控制提供实时运行状态 [1], [2]。它与动态及多断面跟踪估计互为补充 [3]。现代互联输电网已发展至数万节点规模 [4], [5]。主动配电网接入大量分布式资源 [6], [7]，多端电压源换流器高压直流（VSC-HVDC）联络线跨区连接异步交流电网 [8], [9]。在 EMS 重启或重大拓扑切换后，状态估计器需要能从冷平启动恢复，在多电压等级电网中剔除坏数据，并在在线周期内满足开关与换流站等式。
 
-已有研究在电力系统 SE 建模、可观测性与约束处理方面取得重要进展。显式开关潮流状态变量消除了低阻抗母线合并引起的病态 [10], [11]；统一 AC/VSC-MTDC 模型刻画了换流器二次损耗、电流注入与端口平衡 [12]–[16]；基于三角分解 [17]、二分图匹配 [18] 与因子图 [19] 的可观测性分析方法可用于定位不可观测孤岛；零注入与物理等式约束通常通过 Hachtel 增广矩阵 [20]、约束双线性列式 [21] 或增广拉格朗日法 [22] 处理。近年研究还提出了面向主动配电网的虚拟参考、分布式与变分贝叶斯滤波估计器 [23]–[26]，以及面向 PMU 辅助电网的非迭代全纯嵌入 [27] 与拓扑感知图神经网络 [28] 估计器。然而，在大规模高应力电网上从严格平启动求解时，弱母线仍易跌落至 $P\text{--}V$ 下支并触发可行域拒绝从而阻断恢复；同时，统一高权等式罚项会恶化法阵条件数，而全局鞍点分解会破坏稀疏 Cholesky [29] 与并行直接求解器 [30] 所依赖的对称正定（SPD）结构。
+已有研究在电力系统 SE 建模、可观测性分析与约束处理方面取得较多进展。显式开关潮流状态变量消除了低阻抗母线合并引起的病态 [10], [11]。统一 AC/VSC-MTDC 模型计及了换流器二次损耗、电流注入与端口功率平衡 [12]–[16]。基于三角分解 [17]、二分图匹配 [18] 与因子图 [19] 的可观测性分析方法可用于定位不可观测孤岛。零注入与物理等式通常通过 Hachtel 增广矩阵 [20]、约束双线性列式 [21] 或增广拉格朗日法 [22] 处理。近年配电网研究也提出了虚拟参考、分布式与变分贝叶斯估计器 [23]–[26]。面向 PMU 辅助电网，非迭代全纯嵌入 [27] 与图神经网络 [28] 估计器亦有所探索。然而，在大规模重载电网的冷平启动求解中，弱母线仍可能跌落至 $P\text{--}V$ 下支并触发可行域拒绝。统一高权等式罚项会扩散粗差并恶化法阵条件数。全局鞍点分解则会破坏稀疏 Cholesky [29] 与并行直接求解器 [30] 所依赖的对称正定（SPD）结构。
 
-坏数据辨识方面也取得长足进步。基于最小绝对值（LAV）[31]、电流注入混合 WLAV [32]、复变量最小模 [33]、Huber 类 M 估计 [34], [35]、Schweppe-Huber 与投影统计 GM 估计 [36]–[38]、分解式抗攻击稳健估计 [39] 以及大规模归一化或删失残差检验 [40], [41] 的方法增强了抗杠杆与抗交互坏数据能力。但在面向大规模多电压交直流系统的冷平启动求解中，仍存在三项突出空白：（1）在宽相角未收敛态启动 BDR 时，将删点后目标与含被删行的原目标直接比较会引入非负偏置，导致正常测点连环误删；（2）低压馈线与高压线路共用同一标幺 MVA 基准且权重跨越多量级时，全局 $3\sigma$ 检验易漏检低压故障，而无差别放宽门槛又会在平滑重尾上引发大面积误删，且批量删点易切毁关键桥测点破坏可观测性；（3）软降权 M 估计在高权杠杆粗差下残留明显电压偏差，且在宽相角大网上多轮非线性重解耗时高昂。
+坏数据辨识研究也已较为成熟。最小绝对值（LAV）[31]、电流注入混合 WLAV [32] 与复变量最小模 [33] 列式降低了对粗差的敏感性。Huber 类 M 估计 [34], [35]、Schweppe-Huber 与投影统计 GM 估计 [36]–[38]、分解式稳健方案 [39] 以及归一化或删失残差检验 [40], [41] 进一步处理了杠杆点与交互坏数据。即便如此，将统一 SE 推广至大规模多电压交直流混联系统仍存在三类实际问题。第一，低阻抗断路器与非光滑 VSC 损耗项在平启动下易引发病态与零流梯度奇异。第二，零注入、开关与换流器等式在迭代求解和坏数据剔除（BDR）间存在矛盾。BDR 期间施加统一 $10^8\text{--}10^{12}$ 罚权会沿平衡行扩散坏数据并恶化条件数，而全局鞍点 LU 会丧失稀疏 SPD 速度。第三，在共用 100 MVA 基准和大权重跨度下，全局 $3\sigma$ 检验容易漏检低压故障，无差别放宽门槛又会误删平滑输电重尾或关键桥测点。未收敛迭代上的试删还会引入被删行偏置，而软降权 M 估计在高权杠杆粗差下残留电压偏差且非线性重解耗时较高。
 
-为在不放宽收敛容差（$\mathrm{tol}=10^{-6}$）且不设算例特判的前提下弥补上述空白，本文提出一套围绕三条紧密耦合机制构建的统一稀疏状态估计方法：
+为在不放宽收敛容差（$\mathrm{tol}=10^{-6}$）且不做算例特调的前提下解决上述问题，本文将稀疏状态估计器划分为三个功能模块：
 
-1. **平启动收敛恢复与未收敛期无偏 BDR 核验**：结合直流相角热启、可行域拒绝后的上支电压重置与宽相角续跑，将滞留或下支跌落迭代带回物理可行域；未收敛期 BDR 试删严格在保留量测集（$J_{\mathrm{kept}}$）上评估目标改善，使被删行无法虚增降幅。
-2. **跨尺度残差跳变 BDR 与二分图保秩批删筛选**：在二维 $(\text{物理组}, \lfloor\log_{10} w_i\rfloor)$ FWER 框架内，以基准容量无关的 MVA 潮流分档与排序残差跳变检验区分成簇低压粗差与高压平滑重尾，并辅以单次 $O(\mathrm{nnz})$ 二分图逆优先级增广路保秩，在不阻塞高残差坏数据剔除的前提下保证每次批删全程满秩。
-3. **延迟逐行定标等式闭合与稀疏复用加速**：BDR 期间零注入按母线导纳行能量反比定权，紧等式投影延迟至 BDR 结束后经逐行定标 SPD-ALM（含病态 Hachtel 鞍点自动回退与自由状态 KKT 精修）执行，配合 Block Woodbury 试删、PARDISO/CHOLMOD 符号缓存与 C++17 编译内核实现近线性稀疏扩展。
+1. **计及显式开关与换流器损耗的交直流建模**：在同一稀疏状态空间内组织交流/直流母线、闭合开关潮流与正则化二次损耗 VSC 平衡，无需内部控制模式切换，并配合 $O(\mathrm{nnz})$ 零空间预处理。
+2. **面向零注入与换流器等式约束的两阶段稀疏求解**：将等式处理拆分到求解与 BDR 两个阶段。主求解与 BDR 期间采用导纳行能量定权与真实量测阻尼，防止病态与粗差扩散。BDR 结束后经逐行定标 SPD 增广拉格朗日（SPD-ALM，条件数增幅受控于 $O(\gamma)$）、高 $R/X$ 馈线自适应 Hachtel 精修与自由状态 KKT 校验闭合守恒。
+3. **跨电压等级坏数据递归辨识**：在二维 $(\text{物理组}, \lfloor\log_{10} w_i\rfloor)$ FWER 框架内，由基准无关 MVA 潮流门控与排序残差跳变检验分离低压成簇故障与平滑重尾。单次 $O(\mathrm{nnz})$ 二分图匹配筛选、Block Woodbury 试删与保留子集（$J_{\mathrm{kept}}$）验收共同保证批删过程不亏秩且无验收偏置。
 
-全文其余部分安排如下：第二章建立统一交直流状态空间模型并剖析三类大规模失效机理；第三章提出平启动恢复与无偏 $J_{\mathrm{kept}}$ 核验；第四章阐述跨尺度 BDR、保秩筛选、延迟等式闭合与稀疏实现；第五章在公开大电网基准上开展全面验证；第六章总结全文。
+全文安排如下：第二章建立计及开关与换流器损耗的交直流模型；第三章给出两阶段稀疏等式求解策略；第四章介绍两项跨电压坏数据辨识机制；第五章在 210 个公开电网上开展算例验证；第六章总结全文。
 
 ---
 
-## 二、交直流混联建模与大规模求解难点
+## 二、计及显式开关与换流器损耗的交直流统一估计模型
 
-当交流输配网、多端直流走廊和变电站断路器在同一估计器中联合求解时，节点功率平衡、换流器二次损耗与多电压标幺定标共同耦合在同一稀疏法方程内。本章给出统一模型并阐明常规平启动 WLS-BDR 在大规模压力电网上的三类失效原因。
+本章在同一稀疏状态空间内给出交流输配网、多端直流联络线、变电站断路器与二次损耗 VSC 换流站的状态向量和约束 WLS 问题。
 
-### 2.1 交直流统一状态空间模型
+### 2.1 交直流网络与换流站耦合模型
 
-考虑包含交流输配网、直流馈线或多端直流走廊、闭合零阻抗开关及双向 VSC 换流站的通用电力网络。定义统一状态向量为：
+考虑包含交流电网、直流馈线或多端高压直流走廊、闭合零阻抗变电站断路器与双向 VSC 换流站的电力网络。定义状态向量为：
 
 $$\bm{x} = \begin{bmatrix} \bm{\theta}_{\mathrm{ac}}^\top & \bm{V}_{\mathrm{ac}}^\top & \bm{\xi}_{\mathrm{sw,ac}}^\top & \bm{V}_{\mathrm{dc}}^\top & \bm{\xi}_{\mathrm{sw,dc}}^\top & \bm{x}_{\mathrm{vsc}}^\top \end{bmatrix}^\top \in \mathcal{X} \subseteq \mathbb{R}^n \tag{1}$$
 
-其中 $\bm{\theta}_{\mathrm{ac}}$ 与 $\bm{V}_{\mathrm{ac}}$ 为交流母线相角与幅值，$\bm{V}_{\mathrm{dc}}$ 为直流母线电压，$\bm{\xi}_{\mathrm{sw,ac}}$ 与 $\bm{\xi}_{\mathrm{sw,dc}}$ 为闭合零阻抗开关的显式有功/无功与电流状态 [10]，$\bm{x}_{\mathrm{vsc}} = [\dots, P_{\mathrm{dc},k}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k}, \dots]^\top$ 为各活跃 VSC 换流站 $k\in\mathcal{K}_{\mathrm{vsc}}$ 的端口功率状态。统一状态 (1) 的物理可行盒域为 $\mathcal{X} = \{\bm{x}\in\mathbb{R}^n : V_{\mathrm{ac},i} \ge V_{\mathrm{floor}},\, V_{\mathrm{dc},d} \ge V_{\mathrm{floor}}\}$，电压下限 $V_{\mathrm{floor}} = 0.1\text{ p.u.}$。
+其中 $\bm{\theta}_{\mathrm{ac}}$ 与 $\bm{V}_{\mathrm{ac}}$ 为交流母线相角和电压幅值，$\bm{V}_{\mathrm{dc}}$ 为直流母线电压向量。$\bm{\xi}_{\mathrm{sw,ac}} = [\dots, P_{\mathrm{sw},\ell}, Q_{\mathrm{sw},\ell}, \dots]^\top$ 与 $\bm{\xi}_{\mathrm{sw,dc}} = [\dots, I_{\mathrm{sw},s}, \dots]^\top$ 表示闭合零阻抗开关的显式功率与电流 [10]。$\bm{x}_{\mathrm{vsc}} = [\dots, P_{\mathrm{dc},k}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k}, \dots]^\top$ 为各活跃 VSC 换流站 $k\in\mathcal{K}_{\mathrm{vsc}}$ 的端口功率。式 (1) 的可行盒域为 $\mathcal{X} = \{\bm{x}\in\mathbb{R}^n : V_{\mathrm{ac},i} \ge V_{\mathrm{floor}},\, V_{\mathrm{dc},d} \ge V_{\mathrm{floor}}\}$，取 $V_{\mathrm{floor}} = 0.1\text{ p.u.}$。
 
-连接交流母线 $i$ 与直流母线 $d$ 的 VSC 换流站 $k$ 满足稳态二次损耗平衡方程 [8]：
+引入显式开关潮流变量，可避免用极小虚拟电抗（$x_{\mathrm{art}}\sim 10^{-6}\text{ p.u.}$）合并母线时在 $\bm{H}^\top\bm{W}\bm{H}$ 中加入 $O(10^{12})$ 对角元而破坏条件数。每条闭合交流开关 $\ell=(i,j)$ 与闭合直流开关 $s=(d,l)$ 引入线性等电位方程，其潮流变量线性进入两端节点平衡：
 
-$$c_{\mathrm{loss},k}(\bm{x}) = P_{\mathrm{ac},k} + P_{\mathrm{dc},k} - \left(a_k + b_k I_{\mathrm{ac},k} + c_k I_{\mathrm{ac},k}^2\right) = 0 \tag{2}$$
+$$\theta_{\mathrm{ac},i} - \theta_{\mathrm{ac},j} = 0, \quad V_{\mathrm{ac},i} - V_{\mathrm{ac},j} = 0, \quad V_{\mathrm{dc},d} - V_{\mathrm{dc},l} = 0 \tag{2}$$
 
-其中交流侧换流器电流幅值在零潮流附近作光滑正则化：
+该建模保留了节点–断路器级拓扑，可直接接入开关功率或电流量测，并保持雅可比元素在 $O(1)$ 量级。
 
-$$I_{\mathrm{ac},k} = \frac{\sqrt{P_{\mathrm{ac},k}^2 + Q_{\mathrm{ac},k}^2 + \epsilon_I^2}}{\max(V_{\mathrm{ac},i}, V_{\min})} \tag{3}$$
+连接交流母线 $i$ 与直流母线 $d$ 的 VSC 换流站 $k$ 满足稳态二次损耗平衡 [8]：
 
-取 $\epsilon_I = 10^{-8}\text{ p.u.}$、$V_{\min} = 10^{-3}\text{ p.u.}$，可保证平启动零功率初值处梯度有限。换流站端口功率进入交流母线 $i$ 与直流母线 $d$ 的基尔霍夫功率/电流守恒方程：
+$$c_{\mathrm{loss},k}(\bm{x}) = P_{\mathrm{ac},k} + P_{\mathrm{dc},k} - \left(a_k + b_k I_{\mathrm{ac},k} + c_k I_{\mathrm{ac},k}^2\right) = 0 \tag{3}$$
 
-$$\sum_{j\in\mathcal{N}(i)} P_{ij}(\bm{\theta},\bm{V}) + \sum_{k\in\mathcal{K}(i)} P_{\mathrm{ac},k} - P_{\mathrm{inj},i} = 0 \tag{4}$$
+其中交流侧电流幅值在零流附近作光滑正则化：
 
-$$\sum_{j\in\mathcal{N}(i)} Q_{ij}(\bm{\theta},\bm{V}) + \sum_{k\in\mathcal{K}(i)} Q_{\mathrm{ac},k} - Q_{\mathrm{inj},i} = 0 \tag{5}$$
+$$I_{\mathrm{ac},k} = \frac{\sqrt{P_{\mathrm{ac},k}^2 + Q_{\mathrm{ac},k}^2 + \epsilon_I^2}}{\max(V_{\mathrm{ac},i}, V_{\min})} \tag{4}$$
 
-$$\sum_{l\in\mathcal{N}(d)} I_{dl}(\bm{V}_{\mathrm{dc}}) + \sum_{k\in\mathcal{K}(d)} \frac{P_{\mathrm{dc},k}}{V_{\mathrm{dc},d}} - I_{\mathrm{inj},d} = 0 \tag{6}$$
+取 $\epsilon_I = 10^{-8}\text{ p.u.}$、$V_{\min} = 10^{-3}\text{ p.u.}$。对 (3)–(4) 求导可得解析偏导 $\partial I_{\mathrm{ac},k}/\partial P_{\mathrm{ac},k} = P_{\mathrm{ac},k}/(V_{\mathrm{ac},i}\sqrt{P_{\mathrm{ac},k}^2 + Q_{\mathrm{ac},k}^2 + \epsilon_I^2})$（$Q_{\mathrm{ac},k}$ 同理）以及当 $V_{\mathrm{ac},i} > V_{\min}$ 时 $\partial I_{\mathrm{ac},k}/\partial V_{\mathrm{ac},i} = -I_{\mathrm{ac},k}/V_{\mathrm{ac},i}$。在冷平启动（$\bm{x}_{\mathrm{vsc}}=\bm{0}$）处梯度为零且有限。正常负荷（$S_{\mathrm{ac},k}\ge 0.05\text{ p.u.}$）下，正则项 $\epsilon_I^2/(2S_{\mathrm{ac},k}) < 10^{-15}\text{ p.u.}$，引入的建模误差可忽略。换流站端口功率与开关潮流进入交流母线 $i$ 和直流母线 $d$ 的节点基尔霍夫平衡：
 
-其中 $\mathcal{K}(i)$ 为接入母线 $i$ 的 VSC 集合。由于静态 SE 直接由实时端口电压、电流与功率量测估计 $(P_{\mathrm{dc},k}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k})$，常见 VSC 控制模式（$P\text{--}Q$、$V_{\mathrm{dc}}\text{--}Q$、$V_{\mathrm{dc}}\text{--}P$ 垂降或无功限幅）无需在估计器内做控制模式切换，已知定值或垂降关系可直接作为可选等式/量测行接入；扩展至电网换相换流器（LCC-HVDC）时仅需将 (2)–(3) 替换为标准触发/熄弧角有功无功方程，稀疏求解与 BDR 逻辑保持不变。上述换流器损耗 (2) 与节点平衡 (4)–(6) 共同构成等式约束 $\bm{c}(\bm{x})=\bm{0}$。给定活跃量测集 $\mathcal{A}\subseteq\{1,\dots,m\}$ 与权重 $w_i>0$，静态 SE 最小化加权最小二乘目标：
+$$\sum_{j\in\mathcal{N}(i)} P_{ij}(\bm{\theta},\bm{V}) + \sum_{\ell\in\mathcal{L}(i)} \sigma_{i\ell} P_{\mathrm{sw},\ell} + \sum_{k\in\mathcal{K}(i)} P_{\mathrm{ac},k} - P_{\mathrm{inj},i} = 0 \tag{5}$$
 
-$$\min_{\bm{x}\in\mathcal{X}} \; J(\bm{x};\mathcal{A}) = \frac{1}{2} \sum_{i\in\mathcal{A}} w_i \left(z_i - h_i(\bm{x})\right)^2 \tag{7}$$
+$$\sum_{j\in\mathcal{N}(i)} Q_{ij}(\bm{\theta},\bm{V}) + \sum_{\ell\in\mathcal{L}(i)} \sigma_{i\ell} Q_{\mathrm{sw},\ell} + \sum_{k\in\mathcal{K}(i)} Q_{\mathrm{ac},k} - Q_{\mathrm{inj},i} = 0 \tag{6}$$
 
-并受等式约束 $\bm{c}(\bm{x})=\bm{0}$（零注入、闭合开关等电位与换流器损耗平衡）约束。主求解与 BDR 期间，纯零注入母线按导纳行能量 $\|Y_{i,:}\|_2^2$ 反比自适应定权，避免短低阻线路恶化法阵条件数；紧等式投影延迟至 BDR 结束后统一经第 4.2 节 SPD-ALM 与 Hachtel 步骤闭合，防止坏数据沿高权等式扩散。
+$$\sum_{l\in\mathcal{N}(d)} I_{dl}(\bm{V}_{\mathrm{dc}}) + \sum_{s\in\mathcal{S}(d)} \sigma_{ds} I_{\mathrm{sw},s} + \sum_{k\in\mathcal{K}(d)} \frac{P_{\mathrm{dc},k}}{V_{\mathrm{dc},d}} - I_{\mathrm{inj},d} = 0 \tag{7}$$
 
-求解前执行两项 $O(\mathrm{nnz})$ 图检查以消除结构零空间：其一，对无直接量测的闭合零阻抗开关用并查集生成树仅在闭合环路弦边补极弱伪量测（$w=10^{-4}$）固定环流；其二，对缺少电压表计的纯功率孤岛每岛补 1 条弱电压锚点。每步 Gauss–Newton / Levenberg–Marquardt（LM）迭代求解稀疏法方程：
+其中 $\mathcal{K}(i)$ 为接入母线 $i$ 的 VSC 集合，$\mathcal{L}(i)$ 与 $\mathcal{S}(d)$ 为关联闭合交直流开关集合，$\sigma_{i\ell}, \sigma_{ds}\in\{+1,-1\}$ 表示支路方向。由于静态 SE 直接由端口电压、电流与功率量测估计 $(P_{\mathrm{dc},k}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k})$，常见 VSC 控制模式（$P\text{--}Q$、$V_{\mathrm{dc}}\text{--}Q$、$V_{\mathrm{dc}}\text{--}P$ 垂降或无功限幅）无需内部模式切换。已知定值或垂降关系可作为可选量测行加入。扩展至电网换相换流器（LCC-HVDC）时，只需将 (3)–(4) 替换为触发/熄弧角方程，稀疏求解与 BDR 模块不变。
 
-$$\left(\bm{H}^\top \bm{W}_{\mathcal{A}} \bm{H} + \mu \bm{D}\right)\Delta\bm{x} = \bm{H}^\top \bm{W}_{\mathcal{A}} \bm{r} \tag{8}$$
+### 2.2 约束加权最小二乘列式与零空间预处理
 
-其中阻尼阵 $\bm{D} = \mathrm{diag}(\max(d_{jj}^{\mathrm{meas}}, 10^{-6}))$ 严格由活跃真实量测法阵对角线构造（排除虚拟等式刚度），并采用连续 Nielsen 信赖域阻尼 $\mu\ge 0$ [42]。
+开关等电位 (2)、换流器损耗 (3) 与交直流节点平衡 (5)、(6)、(7) 共同组成物理等式集合 $\bm{c}(\bm{x})=\bm{0}$。给定活跃量测集 $\mathcal{A}\subseteq\{1,\dots,m\}$ 与权重 $w_i>0$，静态 SE 求解：
 
-### 2.2 大规模电网上的三类实际失效模式
+$$\min_{\bm{x}\in\mathcal{X}} \; J(\bm{x};\mathcal{A}) = \frac{1}{2} \sum_{i\in\mathcal{A}} w_i \left(z_i - h_i(\bm{x})\right)^2 \quad \text{s.t.}\;\; \bm{c}(\bm{x}) = \bm{0} \tag{8}$$
 
-在大规模高应力电网上从平启动（$\bm{\theta}=\bm{0}, \bm{V}=\bm{1}, \bm{x}_{\mathrm{vsc}}=\bm{0}$）求解 (7)–(8)，面对重载、轻载逆流、$N{-}1$ 断线与边界漂移工况时，会反复暴露三类数值失效机理：
+非线性迭代开始前，两项 $O(\mathrm{nnz})$ 图检查用于消除结构零空间而不偏置可观测潮流。第一，无直接开关潮流遥测的闭合开关环路会在 (5)–(7) 的零空间中产生环流。在闭合开关子图上构造生成森林即可识别基本弦边，仅对无量测弦边补入弱零潮流伪量测（$w=10^{-4}$）。第二，无电压幅值量测的连通交流或直流孤岛存在整体电压尺度模糊，每座孤岛补入 1 条弱额定电压锚点（$w=10^{-4}$）。两类锚点权重比真实量测（$w\sim 1\text{--}10^4$）低数个量级，存在真实表计时影响可忽略。图 1 展示了第三、四章用于求解 (8) 的整体流程。
 
-1. **下支电压跌落与未收敛目标偏置**：重载或剧烈边界漂移下，弱母线易在平启动牛顿步中跌落至 $P\text{--}V$ 下支，贴近 $V_{\mathrm{floor}}=0.10\text{ p.u.}$ 且相邻相角反相（$\Delta\theta_{ij}\approx 180^\circ$）。求解后可行域检查会拒绝此类状态，从而阻断依赖收敛标志的下游恢复流程。缺乏全精度直流热启精修的宽相角网络也会滞留于高目标处。更严重的是，若在首轮迭代上限处的宽相角未收敛态直接进入 BDR，比较 $J(\bm{x}^{\mathrm{trial}};\mathcal{A}\setminus\mathcal{S})$ 与 $J(\bm{x}^{\mathrm{prev}};\mathcal{A})$ 会把被删行自身的残差平方 $\frac{1}{2}\sum_{i\in\mathcal{S}} w_i r_i^2$ 算作拟合改善，诱发对正常量测的连环误删。
-2. **跨电压尺度混淆、平滑重尾与批删亏秩**：共用 100 MVA 基准与多量级权重跨度下，低压馈线标幺潮流极小（$|z|\sim 10^{-4}\text{--}10^{-2}\text{ p.u.}$），归一化残差偏低（$\hat{\sigma}_{\mathrm{eff}}\le 0.05$）。全局 $3\sigma$ 检验易漏检大多数低压粗差，但若无差别放宽 $0.45\,\tau_{\mathrm{base}}$ 地板，轻载或低权高压输电分组会将正常噪声误判为坏数据；对平滑重尾仅设单轮截断上限 $c_{\mathrm{deep}}$ 仍会在多轮迭代中持续误切健康测点。此外，稀疏或混联网批量删点易切毁关键桥测点破坏可观测性，而简单前缀折半既增加重复匹配开销又会阻挡高残差真粗差。
-3. **等式病态与重复稀疏分解开销**：在大规模多电压网络中同时纳入零注入、闭合零阻抗开关与全端 VSC/DC-DC 变流器，会在硬等式与实测行之间形成悬殊刚度差。统一 $10^8\text{--}10^{12}$ 罚权平方化法方程敏感度、推高条件数至浮点极限并劣化高 $R/X$ 馈线投影；每轮 BDR 试删重做稀疏符号排序与全量 Cholesky 分解更会带来严重计算瓶颈。
-
-图 1 概括了连接上述三类失效模式与第三、四章方法的整体架构。
-
-![图1：大规模交直流混联电力系统高可靠可扩展状态估计整体流程：（1）平启动收敛恢复与保留子集（$J_{\mathrm{kept}}$）验收；（2）带排序残差跳变检验与二分图保秩的跨尺度BDR；（3）延迟逐行定标SPD-ALM/Hachtel等式闭合与稀疏分解复用](figures/fig1_tps_architecture.png)
+![图1：大规模交直流混联电力系统状态估计模块化流程：统一开关与换流器建模（第二章）、面向零注入与换流器等式的两阶段稀疏求解（第三章）与跨电压等级坏数据递归辨识（第四章）](figures/fig1_tps_architecture.png)
 
 ---
 
-## 三、平启动收敛恢复与未收敛期无偏 BDR 核验
+## 三、面向零注入与换流器等式约束的两阶段稀疏求解
 
-可靠大规模 SE 的首要前提，是确保坏数据辨识仅在物理可行状态上启动，并在未收敛态以无偏基准核验删点收益（与第 5.4、5.5 节收敛恢复及防连环误删实测前后呼应）。收敛层遵循统一物理原则：先将状态恢复至上支物理可行域，再对未收敛期 BDR 试删严格隔离保留量测集上的真实残差降幅。
+在大规模混联电网上求解 (8) 时，处理物理等式 $\bm{c}(\bm{x})=\bm{0}$（零注入平衡 (5)–(7)、闭合开关等电位 (2) 及 VSC 二次损耗平衡 (3)）是主要数值瓶颈。常见方法或在 WLS 和 BDR 全程施加统一 $10^8\text{--}10^{12}$ 罚权，或在每步分解全局 $3\times 3$ Hachtel 鞍点矩阵 [20]。第 5.3 节算例表明，统一高罚权会因短低阻线路和换流站恶化法阵条件数，并将粗差扩散到邻近健康支路。全局鞍点 LU 避免了罚权病态，但破坏了稀疏 Cholesky 求解器依赖的 SPD 结构。本章将抗扩散的第一阶段求解与第二阶段守恒闭合分离，同时全程保持稀疏 SPD 分解。
 
-### 3.1 上支电压恢复与宽相角续跑
+### 3.1 第一阶段：主求解与 BDR 期间的导纳定权与约束感知阻尼
 
-当主平启动 Newton/LM 迭代 (8) 滞留于高目标或未收敛时，求解器先计算线性直流近似相角作为热启初值，再接力阻尼交流/LM 精修（当 BDR 关闭时禁用早停，确保收敛至 $\mathrm{tol}=10^{-6}$）。
+在主迭代与递归 BDR 期间，每步 Gauss–Newton / Levenberg–Marquardt（LM）迭代求解稀疏 SPD 法方程：
 
-针对牛顿迭代数值收敛至 $P\text{--}V$ 下支而被求解后可行域检查 $\mathcal{F}_{\mathrm{proj}}$（检查电压边界、极端相角跳变与等式残差）拒绝的情形，定义可行域拒绝标志：
+$$\left(\bm{H}^\top \bm{W}_{\mathcal{A}} \bm{H} + \mu \bm{D}\right)\Delta\bm{x} = \bm{H}^\top \bm{W}_{\mathcal{A}} \bm{r} \tag{9}$$
 
-$$\mathbb{I}_{\mathrm{veto}} = \mathbb{I}\!\left(\text{conv}_{\mathrm{pre}} = 1 \;\wedge\; \text{conv}_{\mathrm{post}} = 0\right) \tag{9}$$
+其中阻尼因子 $\mu\ge 0$ 由连续 Nielsen 信赖域策略更新 [42]。阻尼阵 $\bm{D} = \mathrm{diag}(\max(d_{jj}^{\mathrm{meas}}, 10^{-6}))$ 仅由活跃真实量测法阵对角元 $d_{jj}^{\mathrm{meas}} = \sum_{i\notin\mathcal{E}_{\mathrm{eq}}} w_i H_{ij}^2$ 构造，不包含虚拟等式行 $\mathcal{E}_{\mathrm{eq}}$。若按常规 Marquardt 阻尼取 $\bm{D}=\mathrm{diag}(\bm{H}^\top\bm{W}\bm{H})$，高刚度零注入或 VSC 行会将关联母线对角元放大 $10^4\text{--}10^8$ 倍，导致早期相角与电压更新停滞。将 $\bm{D}$ 与 $\mathcal{E}_{\mathrm{eq}}$ 分离后，步长定标由真实量测主导，同时 $\bm{H}^\top\bm{W}_{\mathcal{A}}\bm{H}$ 保留完整等式曲率。此外，若重载冷平启动停滞于高目标或使孤立弱母线跌落至 $P\text{--}V$ 下支（$V_i \le V_{\mathrm{floor}}+0.05\text{ p.u.}$ 且 $|\Delta\theta_{ij}|>120^\circ$），第一阶段在进入 BDR 前先执行线性直流相角热启，并将贴底母线复位回上支（$V_i \leftarrow \max(0.95, \bar{V}_{\mathcal{N}(i)})$、$\theta_i \leftarrow \mathrm{median}_{j\in\mathcal{N}(i)}(\theta_j)$）。该恢复机制对应第 5.4 节中的消融阶段 `A1`。
 
-其中 $\text{conv}_{\mathrm{pre}}$ 与 $\text{conv}_{\mathrm{post}}$ 分别为可行域校验前后的收敛标志。只要 $\mathbb{I}_{\mathrm{veto}}=1$ 或收敛解中存在贴盒底孤立母线（$V_i \le V_{\mathrm{floor}} + 0.05$ 且相邻相角差 $|\Delta\theta_{ij}| > 120^\circ$），即将各贴底母线重置回上支（$V_i \leftarrow \max(0.95, \bar{V}_{\mathcal{N}(i)})$、$\theta_i \leftarrow \mathrm{median}_{j\in\mathcal{N}(i)}(\theta_j)$）并重新求解。若所有贴底母线均脱离低压带，且目标下降或被拒状态在容差内恢复收敛：
+为防止短低阻线路、变压器与换流母线在 BDR 结束前破坏 (9) 的条件数并扩散坏数据，第一阶段按母线导纳行能量反比对零注入母线 $i$ 定权：
 
-$$J(\bm{x}^{\mathrm{flip}}) \le J(\bm{x}^{\mathrm{old}}) + \max\!\left(10^{-3},\; 10^{-2}\,|J(\bm{x}^{\mathrm{old}})|\right) \tag{10}$$
+$$w_{\mathrm{zi},i} = \frac{w_{\mathrm{zi},0}}{\max\!\left(\|\bm{Y}_{i,:}\|_2^2,\; 1.0\right)} \tag{10}$$
 
-则采纳重置解 $\bm{x}^{\mathrm{flip}}$。最后，在大规模网络（$N\ge 2{,}000$）上，首轮 28–40 步上限使常规断面可尽早进入 BDR；若触及该上限时迭代仍处于急降未收敛态（无粗停、$J(\bm{x}) > 10^5$、$\|\Delta\bm{x}\|_\infty > 1.0$），残差主要源于宽相角线性化误差而非粗差，因此先执行一次上限 $\min(K_{\max}, 120)$ 的无删除续跑，仅当收敛或目标降幅超 50% 时采纳。
+对每条 VSC 损耗平衡 (3) 与闭合开关等电位 (2) 采用同构的行能量归一化适中权重：
 
-### 3.2 未收敛期保留子集基准目标（$J_{\mathrm{kept}}$）核验
+$$w_{\mathrm{eq},j}^{(1)} = \frac{w_{\mathrm{eq},0}}{\max\!\left(\|\bm{h}_{\mathrm{eq},j}\|_2^2,\; 1.0\right)}, \qquad j\in\mathcal{E}_{\mathrm{eq}} \tag{11}$$
 
-若 BDR 仍须从未收敛态 $\bm{x}^{\mathrm{prev}}$ 检验候选批 $\mathcal{S}$，当 $\|\Delta\bm{x}\|_\infty > 1.0$ 且候选数超过 200 时先禁用自动批扩容，并从原目标中减去候选批自身的旧残差贡献，严格在保留子集 $\mathcal{A}\setminus\mathcal{S}$ 上构造基准目标：
+物理上，交流零注入行的雅可比范数与 $\|\bm{Y}_{i,:}\|_2$ 成正比。该范数在短城网电缆（$|y_{ij}|\sim 10^3\text{ p.u.}$）与长农网线路（$|y_{ij}|\sim 1\text{ p.u.}$）间跨越 3–4 个数量级。采用统一权重 $w_{\mathrm{eq}}=10^8$ 时，刚度贡献 $w_{\mathrm{eq}}\|\bm{h}_{\mathrm{zi},i}\|_2^2$ 可达 $10^{14}$，远高于真实支路量测（$w_i\sim 1\text{--}10^3$）。单条坏支路量测就会迫使零注入行通过拉偏母线 $i$ 上的健康支路来抵消不平衡。同理，BDR 前过度加权 (3) 会将交流侧换流器表计故障传至健康直流母线电压。经 (10)–(11) 均衡行能量后，每条等式行在第一阶段的法阵刚度均稳定在 $O(w_{\mathrm{zi},0})$ 或 $O(w_{\mathrm{eq},0})$。物理耦合在残差计算中保持有效，同时跨支路与交直流粗差扩散被阻断。
 
-$$J_{\mathrm{kept}} = \max\!\left(0,\; J(\bm{x}^{\mathrm{prev}};\mathcal{A}) - \frac{1}{2}\sum_{i\in\mathcal{S}} w_i r_i(\bm{x}^{\mathrm{prev}})^2\right) \tag{11}$$
+### 3.2 第二阶段：BDR 后的逐行定标 SPD-ALM 紧闭合与条件数分析
 
-记 $\Delta J_{\min} = \max(4.0, 0.5\,\tau_{\mathrm{base}}^2)$ 与 $\Delta J_{\mathrm{impr}}(J_{\mathrm{kept}}, J_{\mathrm{trial}}) \triangleq (J_{\mathrm{kept}} - J_{\mathrm{trial}} \ge \Delta J_{\min})$，仅当试探目标 $J_{\mathrm{trial}} = J(\bm{x}^{\mathrm{trial}};\mathcal{A}\setminus\mathcal{S})$ 相对 $J_{\mathrm{kept}}$ 显著下降时才接受删点：
+递归 BDR（第四章）剔除粗差后，第二阶段在保留量测集 $\mathcal{A}$ 上采用保持 SPD 结构的增广拉格朗日法闭合守恒（目标 $\mathrm{tol}_{\mathrm{eq}} = 5\times 10^{-6}$）[22]：
 
-$$\big(\Delta J_{\mathrm{impr}}(J_{\mathrm{kept}}, J_{\mathrm{trial}}) \;\wedge\; J_{\mathrm{trial}} < 0.92\,J_{\mathrm{kept}}\big) \;\vee\; \big(J_{\mathrm{kept}} \le \Delta J_{\min} \;\wedge\; J_{\mathrm{trial}} \le 0.5\,J_{\mathrm{kept}} + 10^{-6}\big) \tag{12}$$
+$$\mathcal{L}_{\bm{\rho}}(\bm{x},\bm{\lambda}) = J(\bm{x};\mathcal{A}) + \bm{\lambda}^\top \bm{c}(\bm{x}) + \frac{1}{2}\sum_{j\in\mathcal{E}_{\mathrm{eq}}} \rho_j c_j(\bm{x})^2 \tag{12}$$
 
-将 (7) 按 $\mathcal{A} = (\mathcal{A}\setminus\mathcal{S})\cup\mathcal{S}$ 分解可得：
+其中 $\bm{c}(\bm{x})$ 汇总活跃零注入平衡 (5)–(7)、开关等电位 (2) 与 VSC 二次损耗约束 (3)。单一标量罚系数 $\rho$ 仍受导纳和换流器尺度差异影响。为此，第二阶段在列定标雅可比空间 $\tilde{\bm{H}} = \bm{H}\mathrm{diag}(\bm{s}_x)$ 上，按每条等式行邻接状态列的峰值局部实测刚度逐行定标罚权：
 
-$$J(\bm{x}^{\mathrm{prev}};\mathcal{A}) - J_{\mathrm{trial}} = \underbrace{\frac{1}{2}\sum_{i\in\mathcal{S}} w_i r_i(\bm{x}^{\mathrm{prev}})^2}_{\text{被删行偏置 }\ge 0} + \underbrace{\left(J_{\mathrm{kept}} - J_{\mathrm{trial}}\right)}_{\mathcal{A}\setminus\mathcal{S}\text{ 真实改善}} \tag{13}$$
+$$\rho_j = \mathrm{clip}\!\left(\frac{\gamma \max\!\left(K_{\mathrm{loc},j},\, E_{\mathrm{med}},\, 1\right)}{\|\tilde{\bm{h}}_j\|_2^2},\; \rho_{\min},\; \rho_{\max}\right), \quad K_{\mathrm{loc},j} = \max_{k:\tilde{H}_{jk}\neq 0}\sum_{i\notin\mathcal{E}_{\mathrm{eq}}} w_i \tilde{H}_{ik}^2 \tag{13}$$
 
-采用 (12) 精确剥离了 (13) 中的非负第一项，确保仅当剔除候选批切实降低保留健康量测残差时才予以接受。
+其中 $E_{\mathrm{med}} = \mathrm{median}_{i\notin\mathcal{E}_{\mathrm{eq}}}(w_i \|\tilde{\bm{h}}_i\|_2^2)$ 保护零量测邻域，$\gamma\ge 10^3$ 为目标刚度比。外层第 $t$ 步极小化 $\mathcal{L}_{\bm{\rho}}(\bm{x},\bm{\lambda}^{(t)})$ 保持与 (9) 相同的稀疏 SPD 结构，可直接复用已缓存的 Cholesky 或 PARDISO 重排。对偶乘子按如下公式更新：
+
+$$\lambda_j^{(t+1)} = \lambda_j^{(t)} + \rho_j c_j(\bm{x}^{(t+1)}), \qquad j\in\mathcal{E}_{\mathrm{eq}} \tag{14}$$
+
+对等式行 $j$ 支撑内的任意状态变量 $k$，其在增广法阵中增加的对角刚度满足：
+
+$$\rho_j \tilde{H}_{jk}^2 \le \gamma \max\!\left(K_{\mathrm{loc},j},\, E_{\mathrm{med}},\, 1\right) \frac{\tilde{H}_{jk}^2}{\|\tilde{\bm{h}}_j\|_2^2} \le \gamma \max\!\left(K_{\mathrm{loc},j},\, E_{\mathrm{med}},\, 1\right) \tag{15}$$
+
+由于 $\tilde{H}_{jk}^2/\|\tilde{\bm{h}}_j\|_2^2 \le 1$，无论行 $j$ 对应电缆零注入、闭合开关还是 VSC 损耗平衡，相对无约束问题的条件数增幅均受控于 $O(\gamma)$。每步对偶更新 (14) 还可将一阶等式残差至少收缩 $1/(1+\gamma)$。线性开关等式与非线性 VSC 平衡在 2–4 个 SPD 外步内即可闭合，无需施加 $10^{12}$ 巨罚权。
+
+### 3.3 病态高 $R/X$ 馈线的自适应 Hachtel 鞍点精修与 KKT 认证
+
+在重载高 $R/X$ 配电馈线或强耦合 VSC 母线上，若等式行高度相关，在法方程中形成 $\bm{J}_{\mathrm{eq}}\bm{J}_{\mathrm{eq}}^\top$ 会使约束条件数平方（$\kappa(\bm{J}_{\mathrm{eq}}\bm{J}_{\mathrm{eq}}^\top)=\kappa(\bm{J}_{\mathrm{eq}})^2$）。浮点舍入可能使残差停留在略高于 $\mathrm{tol}_{\mathrm{eq}}=5\times 10^{-6}$ 的位置。为避免每步承担不定鞍点分解开销，求解器仅在 SPD-ALM 之后仍有 $\|\bm{c}(\bm{x})\|_\infty > \mathrm{tol}_{\mathrm{eq}}$ 时才启动局部终局精修。
+
+记 $\bm{r}_{\mathrm{eq}}=-\bm{c}(\bm{x})$、$\bm{D}_r=\mathrm{diag}(\|\bm{J}_{\mathrm{eq},j,:}\|_2)$ 与逐行归一化等式雅可比 $\bm{B}=\bm{D}_r^{-1}\bm{J}_{\mathrm{eq}}$。精修先由小规模 SPD 系统 $\bm{B}\bm{B}^\top\bm{\nu}=\bm{D}_r^{-1}\bm{r}_{\mathrm{eq}}$ 与 $\Delta\bm{x}=\bm{B}^\top\bm{\nu}$ 求最小范数牛顿修正。仅当法方程舍入使 $\|\bm{r}_{\mathrm{eq}}-\bm{J}_{\mathrm{eq}}\Delta\bm{x}\|_\infty > 0.25\,e_{\mathrm{eq}}$（$e_{\mathrm{eq}}=\|\bm{r}_{\mathrm{eq}}\|_\infty$）时，才局部切换至 Hachtel 鞍点系统 [20]：
+
+$$\begin{bmatrix} \bm{I} & \bm{B}^\top \\ \bm{B} & -\delta \bm{I} \end{bmatrix} \begin{bmatrix} \Delta\bm{x} \\ \bm{\nu} \end{bmatrix} = \begin{bmatrix} \bm{0} \\ \bm{D}_r^{-1}\bm{r}_{\mathrm{eq}} \end{bmatrix}, \qquad \delta = 10^{-14} \tag{16}$$
+
+该系统条件数随 $\kappa(\bm{B})$ 线性增长而不平方。每步精修均受保护性预算约束（状态微移 $\le 2\times 10^{-3}$ 且实测目标相对增幅 $\le 10^{-3}$），确保收紧 $10^{-5}\text{ p.u.}$ 级残差时不拉偏真实量测。最后冻结 $\bm{J}_{\mathrm{eq}}$ 支撑内的全部状态列，复用符号排序对剩余自由状态 $\bm{x}_{\mathrm{free}}$ 执行一次无约束 SPD WLS 精修，同时核验守恒闭合与一阶 KKT 最优性（自由状态相对目标降幅 $\le 10^{-6}$）。
 
 ---
 
-## 四、跨尺度坏数据辨识、延迟等式闭合与稀疏加速
+## 四、跨电压等级坏数据递归辨识
 
-将平启动迭代稳定于上支物理域后，仍需解决两项核心数值问题：在保持全秩的前提下分离低压成簇粗差与高压平滑重尾（第 5.2–5.5 节验证），以及在不破坏稀疏 SPD 效率的前提下紧闭合硬网络等式（第 5.3、5.6 节验证）。
+第一阶段导纳定权 (10)–(11) 阻断了等式引起的粗差扩散。在大规模多电压电网上辨识坏表计仍需解决两类问题：在多量级权重跨度下区分低压成簇粗差与高压平滑重尾，以及在保持可观测且无偏置的条件下执行批量剔除（第 5.4 节验证）。
 
-### 4.1 跨尺度 BDR、排序残差跳变检验与二分图保秩筛选
+### 4.1 潮流尺度门控与排序残差跳变分离
 
-活跃量测按物理类型 $g$ 与权重量级 $k=\lfloor\log_{10} w_i\rfloor$ 划分至二维分组 $\mathcal{B}_{(g,k)}$。在 $m_{\mathrm{eff}}$ 条活跃行上，以 $m_{\mathrm{ref}}=200$、$\tau_{\mathrm{base}}=3.0$ 为基准的 FWER 门槛为 $\tau_{\mathrm{scale}} = \sqrt{\tau_{\mathrm{base}}^2 + 2\ln(\max(m_{\mathrm{eff}}, m_{\mathrm{ref}})/m_{\mathrm{ref}})}$，组内局部半正态尺度为 $\hat{\sigma}_{\mathrm{eff}} = \mathrm{median}_{i\in\mathcal{B}_{(g,k)}}(|r_{N,i}|)/\Phi^{-1}(0.75)$，给出学生化门槛 $\tau_{\mathrm{stu},i} = \tau_{\mathrm{scale}}\hat{\sigma}_{\mathrm{eff}}$。
+在迭代点 $\hat{\bm{x}}$ 与法阵 $\bm{G} = \bm{H}^\top \bm{W}_{\mathcal{A}} \bm{H}$ 处，残差协方差灵敏度阵和归一化残差定义为 [2]：
 
-为防止跨电压误报同时保留低压召回，低于 $0.45\,\tau_{\mathrm{base}}$ 的低尺度放宽（当 $\hat{\sigma}_{\mathrm{eff}}\le 0.05$ 触发）须通过两道嵌套物理门控。首先，计算功率/电流全组幅值分位数 $(q_{75}^{(g)}, q_{95}^{(g)}, q_{99}^{(g)})$（取自 $\max(|z_i|, |\hat{z}_i|)$）、组参考幅值 $\bar{z}_{\mathrm{ref}}^{(g,k)} = \min(1.0, \max(q_{75}^{(g,k)}, 10^{-3}))$ 与组权重中位 $w_{\mathrm{med}}^{(g)}$，并引入基准无关因子 $\beta_S = S_{\mathrm{ref}}/S_{\mathrm{base}}$（$S_{\mathrm{ref}}=100\text{ MVA}$），仅当满足下式时才对真正配电馈线开启低尺度放宽：
+$$\bm{\Omega} = \bm{W}_{\mathcal{A}}^{-1} - \bm{H}\bm{G}^{-1}\bm{H}^\top, \qquad r_{N,i} = \frac{|r_i|}{\sqrt{\max(\Omega_{ii}, \epsilon_\Omega)}} \tag{17}$$
 
-$$\mathbb{I}_{\mathrm{deep}}^{(g,k)} = \mathbb{I}\!\left(\bar{z}_{\mathrm{ref}}^{(g,k)} < 0.25\,\beta_S \;\wedge\; q_{75}^{(g)} < 0.12\,\beta_S \;\wedge\; q_{95}^{(g)} < 0.50\,\beta_S \;\wedge\; q_{99}^{(g)} < 1.00\,\beta_S \;\wedge\; w_{\mathrm{med}}^{(g,k)} \ge 0.05\,w_{\mathrm{med}}^{(g)}\right) \tag{14}$$
+对角杠杆 $h_{ii} = w_i (\bm{H}\bm{G}^{-1}\bm{H}^\top)_{ii}$ 通过稀疏三角回代计算，无需构造稠密 $\bm{G}^{-1}$。活跃真实量测按物理类型 $g$ 与权重量级 $k=\lfloor\log_{10} w_i\rfloor$ 分入二维组 $\mathcal{B}_{(g,k)}$。在 $m_{\mathrm{eff}}$ 条活跃行上，以 $m_{\mathrm{ref}}=200$（$\tau_{\mathrm{base}}=3.0$）为锚的高斯极值族错误率（FWER）门槛为 $\tau_{\mathrm{scale}} = \sqrt{\tau_{\mathrm{base}}^2 + 2\ln(\max(m_{\mathrm{eff}}, m_{\mathrm{ref}})/m_{\mathrm{ref}})}$。该定标避免期望误报数随电网规模线性增加。将其与 50% 崩溃点半正态尺度 $\hat{\sigma}_{\mathrm{eff}} = \mathrm{median}_{i\in\mathcal{B}_{(g,k)}}(|r_{N,i}|)/\Phi^{-1}(0.75)$ 结合，可得学生化门槛 $\tau_{\mathrm{stu},i} = \tau_{\mathrm{scale}}\hat{\sigma}_{\mathrm{eff}}$。
 
-换算为物理容量即 75/95/99 分位分别低于 12/50/100 MVA（参考幅值低于 25 MVA），自动排除轻载高压输电网与低权粗表计；对于非低尺度功率/电流分组，若有至少 8 条低残差超限行满足 $|r_{N,i}| < \min(0.35\,\tau_{\mathrm{base}}, 1.05)$，同样将其恢复至 $\tau_{\mathrm{scale}}$。其次，当 $\mathbb{I}_{\mathrm{deep}}^{(g,k)}=1$ 且候选数 $n_d=|\mathcal{D}|$ 介于 $c_{\mathrm{deep}}=\max(3, \min(12, \lfloor 0.03|\mathcal{B}|\rfloor))$ 与 $\max(6, \lfloor 0.08|\mathcal{B}|\rfloor)$ 之间时，将候选残差降序排为 $s_1 \ge \dots \ge s_{n_d}$ 并接最大背景残差 $s_{n_d+1}=\max_{i\in\mathcal{B}\setminus\mathcal{D}}|r_{N,i}|$，在 $k\in\{1,\dots,\min(n_d, k_{\max})\}$（$k_{\max}=\min(64, \max(c_{\mathrm{deep}}, \lfloor 0.03|\mathcal{B}|\rfloor))$）内搜索最大相邻跳变比 $\rho_k = s_k/\max(s_{k+1}, 10^{-12})$：
+共用 100 MVA 基准时，低压（LV）馈线标幺潮流较小（$|z|\sim 10^{-4}\text{--}10^{-2}\text{ p.u.}$）且残差离散度极低（$\hat{\sigma}_{\mathrm{eff}}\le 0.05$）。全局 $3\sigma$ 检验容易漏检此类低压故障，而盲目放宽门槛又会在轻载高压线路和平滑重尾上引发误报。为避免逐案经验调参，低尺度放宽（$\tau_{\mathrm{stu},i} < 0.45\,\tau_{\mathrm{base}}$）由两条物理与统计准则共同约束。
+
+首先，基于 100 MVA 基准无关容量门控区分常规配电馈线与高压输电走廊。利用功率/电流全组幅值分位数 $(q_{75}^{(g)}, q_{95}^{(g)}, q_{99}^{(g)})$（取自 $\max(|z_i|, |\hat{z}_i|)$）、组参考幅值 $\bar{z}_{\mathrm{ref}}^{(g,k)} = \min(1.0, \max(q_{75}^{(g,k)}, 10^{-3}))$、组权重中位 $w_{\mathrm{med}}^{(g)}$ 及基准因子 $\beta_S = S_{\mathrm{ref}}/S_{\mathrm{base}}$（$S_{\mathrm{ref}}=100\text{ MVA}$），仅对满足下式的配电组开启低尺度放宽：
+
+$$\mathbb{I}_{\mathrm{deep}}^{(g,k)} = \mathbb{I}\!\left(\bar{z}_{\mathrm{ref}}^{(g,k)} < 0.25\,\beta_S \;\wedge\; q_{75}^{(g)} < 0.12\,\beta_S \;\wedge\; q_{95}^{(g)} < 0.50\,\beta_S \;\wedge\; q_{99}^{(g)} < 1.00\,\beta_S \;\wedge\; w_{\mathrm{med}}^{(g,k)} \ge 0.05\,w_{\mathrm{med}}^{(g)}\right) \tag{18}$$
+
+物理上，式 (18) 要求 75/95/99 分位分别低于 12/50/100 MVA（参考幅值低于 25 MVA）并排除低权粗表计，从而自然区分 0.4–20 kV 配电馈线与 $\ge 110\text{ kV}$ 输电网；若遇超界的高负荷 35 kV 工业配网，自动退回 $\tau_{\mathrm{scale}}$ 而不会引起误报级联。
+
+其次，在满足式 (18)（$\mathbb{I}_{\mathrm{deep}}^{(g,k)}=1$）且候选数超过每轮剔除上限 $c_{\mathrm{deep}}$ 的配电组内，采用排序残差跳变检验区分成簇粗差与平滑重尾。将候选残差降序排为 $s_1 \ge \dots \ge s_{n_d}$ 并追加最大背景残差 $s_{n_d+1}=\max_{i\in\mathcal{B}\setminus\mathcal{D}}|r_{N,i}|$，在有界前沿窗口 $k\in\{1,\dots,\min(n_d, k_{\max})\}$ 内寻找满足下式的最大相邻跳变比 $\rho_k = s_k/\max(s_{k+1}, 10^{-12})$：
 
 $$\begin{cases}
 \rho_k \ge 1.5 \;\wedge\; s_k \ge \max(15\hat{\sigma}_k,\, 8 q_{85},\, 0.10), & 1 \le k \le c_{\mathrm{deep}}, \\
 \rho_k \ge 2.0 \;\wedge\; s_k \ge \max(15\hat{\sigma}_k,\, 8 q_{85},\, 0.05), & c_{\mathrm{deep}} < k \le k_{\max},
-\end{cases} \tag{15}$$
+\end{cases} \tag{19}$$
 
-其中 $\hat{\sigma}_k$ 为行级有效尺度，$q_{85}$ 为组内 85 分位数。若无满足 (15) 的索引（$k_{\mathrm{gap}}=0$），说明残差呈平滑重尾，自动退回标准 FWER 门槛 $\tau_{\mathrm{scale}}$；否则确认存在与背景噪声明显分离的成簇粗差群，每轮剔除至多 $c_{\mathrm{deep}}$ 条直至跳变边缘。
+其中 $\hat{\sigma}_k$ 为行级有效尺度，$q_{85}$ 为组内 85 分位数；默认安全边界将 $c_{\mathrm{deep}}$ 与 $k_{\max}$ 按组规模比例设置（标称 3% 上限）。下界 $\max(15\hat{\sigma}_k, 8 q_{85})$ 要求被接受的低尺度粗差群明显高于背景噪声水平。若无索引满足 (19)（$k_{\mathrm{gap}}=0$），说明组内为平滑重尾并退回 $\tau_{\mathrm{scale}}$；否则每轮剔除 $k_{\mathrm{gap}}$ 以上至多 $c_{\mathrm{deep}}$ 条粗差直至跳变边缘。第 5.4 节敏感性测试证实这两条准则在宽参数范围内保持稳定。
 
-每次试删优先级排序后的候选批 $\mathcal{C}=(r_1,\dots,r_b)$ 前，运行单次 $O(\mathrm{nnz})$ 二分图匹配保秩筛选 [18] 校验剩余行 $\mathcal{A}\setminus\mathcal{C}$ 的结构秩。若出现秩亏 $d = r_{\mathrm{base}} - r_{\mathrm{kept}} > 0$，则按逆优先级（$r_b \to r_1$）沿交替增广路（带死集记忆化剪枝）恢复恰好 $d$ 条低残差候选补满秩，既保证头部高残差粗差可删，又永久标记关键桥测点。
+### 4.2 保秩批量筛选与保留子集无偏低秩试删
 
-### 4.2 延迟逐行定标 SPD-ALM、Hachtel 回退与稀疏执行
+第 4.1 节选出按 $|r_N|$ 降序排列的候选批 $\mathcal{C}=(r_1,\dots,r_b)$ 后，安全执行批删需要完成两件事：保护关键桥测点避免亏秩，以及在不引入被删行偏置的条件下快速检验试删。
 
-为避免 BDR 期间粗差沿硬守恒行扩散并维持 SPD 稀疏分解速度，硬守恒行 $\mathcal{E}_{\mathrm{eq}}$ 与弱软平衡按权重断层分离，并延迟至 BDR 结束后经增广拉格朗日函数 $\mathcal{L}_{\bm{\rho}}(\bm{x},\bm{\lambda}) = J(\bm{x};\mathcal{A}) + \bm{\lambda}^\top\bm{c}(\bm{x}) + \frac{1}{2}\sum_{j\in\mathcal{E}_{\mathrm{eq}}}\rho_j c_j(\bm{x})^2$ [22] 统一投影。在状态定标雅可比空间 $\tilde{\bm{H}} = \bm{H}\mathrm{diag}(\bm{s}_x)$ 上，各等式行 $j$ 按其局部实测列刚度逐行定标罚权：
+第一，在量测–状态二分图 $\mathcal{G}=(\mathcal{A}\cup\mathcal{V}_x,\mathcal{E})$ 上，基数为 $r_{\mathrm{base}}=n$ 的最大匹配可认证结构可观测性 [18]。直接删除 $\mathcal{C}$ 可能删掉唯一的 VSC 端口功率表或联络线表计。传统前缀折半需要 $O(\log b)$ 次匹配，且会挡住排在低优先级关键行之后的高残差粗差。为此，本文用单次 $O(\mathrm{nnz})$ 最大匹配计算 $\mathcal{A}\setminus\mathcal{C}$ 的结构秩 $r_{\mathrm{kept}}$。若出现秩亏 $d = r_{\mathrm{base}} - r_{\mathrm{kept}} > 0$，则按逆优先级（$r_b \to r_1$）扫描 $\mathcal{C}$，从未匹配状态顶点出发搜索交替增广路，将 $d$ 条残差最低的行恢复回 $\mathcal{A}$。这样既得到满秩安全批 $\mathcal{S}\subseteq\mathcal{C}$，又保证头部高残差粗差可删并标记出关键桥测点。
 
-$$\rho_j = \mathrm{clip}\!\left(\frac{\gamma \max\!\left(K_{\mathrm{loc},j},\, E_{\mathrm{med}},\, 1\right)}{\|\tilde{\bm{h}}_j\|_2^2},\; \rho_{\min},\; \rho_{\max}\right), \quad K_{\mathrm{loc},j} = \max_{k:\tilde{H}_{jk}\neq 0}\sum_{i\notin\mathcal{E}_{\mathrm{eq}}} w_i \tilde{H}_{ik}^2 \tag{16}$$
+第二，多线程 Intel MKL PARDISO 句柄池与进程级只读 CHOLMOD 符号缓存 [29], [30] 在牛顿、BDR 与第二阶段 SPD-ALM 步间复用一次消元排序。CSR 雅可比散射、上三角组装与分组分位数由 C++17 内核执行。在已收敛分解 $\bm{G}=\bm{L}\bm{L}^\top$ 附近，小安全批（$|\mathcal{S}|\ll n$）的试探状态增量由 Block Woodbury 恒等式求得：
 
-其中 $E_{\mathrm{med}} = \mathrm{median}_{i\notin\mathcal{E}_{\mathrm{eq}}}(w_i \|\tilde{\bm{h}}_i\|_2^2)$，$\gamma\ge 10^3$。该定权维持法阵 SPD，将条件数增长限制在 $O(\gamma)$，且每外步使等式残差收缩 $\le 1/(1+\gamma)$ 而与支路阻抗无关。若病态高 $R/X$ 馈线在 SPD-ALM 后仍略高于 $\mathrm{tol}_{\mathrm{eq}}=5\times 10^{-6}$，终局精修先通过 SPD $\bm{B}\bm{B}^\top$ 求逐行归一化最小范数牛顿步（$\bm{B}=\bm{D}_r^{-1}\bm{J}_{\mathrm{eq}}$），仅当法方程舍入导致线性残差超过 $0.25\,e_{\mathrm{eq}}$ 时自动切换至不平方条件数的 Hachtel 增广鞍点系统 [20]：
+$$\Delta\bm{x}_{\mathcal{S}} = \bm{G}^{-1}\bm{H}_{\mathcal{S}}^\top \left(\bm{W}_{\mathcal{S}}^{-1} - \bm{H}_{\mathcal{S}}\bm{G}^{-1}\bm{H}_{\mathcal{S}}^\top\right)^{-1} \bm{r}_{\mathcal{S}} \tag{20}$$
 
-$$\begin{bmatrix} \bm{I} & \bm{B}^\top \\ \bm{B} & -\delta \bm{I} \end{bmatrix} \begin{bmatrix} \Delta\bm{x} \\ \bm{\nu} \end{bmatrix} = \begin{bmatrix} \bm{0} \\ \bm{D}_r^{-1}\bm{r}_{\mathrm{eq}} \end{bmatrix}, \qquad \delta = 10^{-14} \tag{17}$$
+计算式 (20) 只需 $|\mathcal{S}|$ 次稀疏三角回代与一个 $|\mathcal{S}|\times|\mathcal{S}|$ 稠密求解，无需重分解 $\bm{G}$ 即可更新 (17) 中的 $\Omega_{ii}$。
 
-随后冻结等式支撑列，仅对支撑外自由状态执行一次无约束 WLS 精修，同时认证等式闭合（$\|\bm{c}(\hat{\bm{x}})\|_\infty \le \mathrm{tol}_{\mathrm{eq}}$）与一阶 KKT 最优（自由状态相对降幅 $\le 10^{-6}$）。
+最后，当 BDR 在未收敛宽相角迭代点 $\bm{x}^{\mathrm{prev}}$ 检验 $\mathcal{S}$ 时，直接拿 $J(\bm{x}^{\mathrm{trial}};\mathcal{A}\setminus\mathcal{S})$ 与 $J(\bm{x}^{\mathrm{prev}};\mathcal{A})$ 比较，会把被删行自身的旧残差算作目标下降，从而诱发连环误删。在未收敛态下，若 $\|\Delta\bm{x}\|_\infty > 1.0$ 且候选超 200 则禁用批扩容，并在保留子集 $\mathcal{A}\setminus\mathcal{S}$ 上定义基准目标：
 
-全流程通过三项零近似稀疏技术实现近线性扩展：多线程 Intel MKL PARDISO 句柄池与进程级只读 CHOLMOD 符号缓存 [29], [30] 跨迭代复用填充减少排序；锚定 Block Woodbury 更新与在线杠杆递推免除单点/小批 BDR 试删的全量重分解；固定 CSR 雅可比散射、上三角法阵组装与分组分位数统计均由 C++17 编译内核执行。第三、四章全部默认参数均源自物理或统计边界并在所有网络上保持固定，不做算例特调（表 1）；第 5.4 节验证其宽范围低敏感性。
+$$J_{\mathrm{kept}} = \max\!\left(0,\; J(\bm{x}^{\mathrm{prev}};\mathcal{A}) - \frac{1}{2}\sum_{i\in\mathcal{S}} w_i r_i(\bm{x}^{\mathrm{prev}})^2\right) \tag{21}$$
 
-**表 1：基于物理与统计边界的固定默认参数**
+记 $\Delta J_{\min} = \max(4.0, 0.5\,\tau_{\mathrm{base}}^2)$ 与 $\Delta J_{\mathrm{impr}}(J_{\mathrm{kept}}, J_{\mathrm{trial}}) \triangleq (J_{\mathrm{kept}} - J_{\mathrm{trial}} \ge \Delta J_{\min})$。未收敛试删批仅当 $J_{\mathrm{trial}} = J(\bm{x}^{\mathrm{trial}};\mathcal{A}\setminus\mathcal{S})$ 满足下式时才予接受：
 
-| 参数类别 | 核心默认值 | 物理 / 统计依据 |
-|---|---|---|
-| 物理边界 | $V_{\mathrm{floor}}=0.10\text{ p.u.}$, $\Delta\theta>120^\circ$ | 识别下支电压跌落 |
-| 潮流尺度判据 (14) | $q_{75/95/99}<12/50/100\text{ MVA}$ | 区分低压馈线与高压输电 |
-| 坏数据统计 (15) | $\tau_{\mathrm{base}}=3.0$, $m_{\mathrm{ref}}=200$, $\rho_k\ge 1.5/2.0$ | 高斯 FWER 与排序跳变比 |
-| 续跑与等式 | $J>10^5$, $\mathrm{tol}_{\mathrm{eq}}=5\times 10^{-6}$, $\gamma\ge 10^3$ | 未收敛续跑与 $O(\gamma)$ 条件数界 |
+$$\big(\Delta J_{\mathrm{impr}}(J_{\mathrm{kept}}, J_{\mathrm{trial}}) \;\wedge\; J_{\mathrm{trial}} < 0.92\,J_{\mathrm{kept}}\big) \;\vee\; \big(J_{\mathrm{kept}} \le \Delta J_{\min} \;\wedge\; J_{\mathrm{trial}} \le 0.5\,J_{\mathrm{kept}} + 10^{-6}\big) \tag{22}$$
 
-*注：辅助护栏（低残差恢复门槛 $0.35\,\tau_{\mathrm{base}}$ 与单轮上限 $c_{\mathrm{deep}}$）随 $\tau_{\mathrm{base}}$ 及分组规模 $|\mathcal{B}|$ 自动定标。*
+其中系数 $0.92$ 要求保留量测目标至少净降 8%，以过滤正常迭代抖动。将 (8) 按 $\mathcal{A} = (\mathcal{A}\setminus\mathcal{S})\cup\mathcal{S}$ 展开可得：
 
-> **算法 1：大规模交直流混联电力系统高可靠可扩展状态估计**
->
-> **输入**：网络模型、量测 $(\bm{z}, \bm{W})$、初值 $\bm{x}^{(0)}$（平启动或暖启动）、容差 $\mathrm{tol}=10^{-6}$、迭代上限 $K_{\max}=500$、基准门槛 $\tau_{\mathrm{base}}=3.0$。
->
-> 1. 运行设备限值预过滤、导纳定标零注入赋权及 $O(\mathrm{nnz})$ 可观测性检查（闭合零阻抗环路与无压锚孤岛）。
-> 2. 从 $\bm{x}^{(0)}$ 求解初始 WLS/LM，BDR 期间延迟紧等式投影。
-> 3. **若** $N\ge 2{,}000$、未收敛、触及首轮上限、$J>10^5$ 且 $\|\Delta\bm{x}\|_\infty>1.0$：
-> 4. 　　执行无删除续跑（上限 $\min(K_{\max}, 120)$）；若收敛或 $J_{\mathrm{cont}} < 0.5\,J_{\mathrm{prev}}$ 则采纳。
-> 5. **若**未收敛或 $\mathbb{I}_{\mathrm{veto}}=1$ (9)：
-> 6. 　　执行两阶段直流相角热启（纯估计关闭粗停）及/或上支电压重置 (10)。
-> 7. **循环**：当 BDR 启用且候选池非空时：
-> 8. 　　计算分组分位数 $(q_{75}^{(g)}, q_{95}^{(g)}, q_{99}^{(g)}, w_{\mathrm{med}}^{(g)})$、式 (14) 门控、低残差保护与排序跳变检验 (15)。
-> 9. 　　通过单次 $O(\mathrm{nnz})$ 二分图逆优先级增广筛选候选批 $\mathcal{C}$ 以维持结构满秩。
-> 10. 　　对大规模未收敛候选集关闭批扩容；经 Woodbury/PARDISO 试解安全批 $\mathcal{S}$ 并按收敛或 $J_{\mathrm{kept}}$ 增益 (11)–(12) 验收。
-> 11. 运行终局逐行定标 SPD-ALM 投影 (16)（病态自动回退 Hachtel 鞍点步 (17)）、自由状态 KKT 精修与最终可观测性核验；**返回** $\hat{\bm{x}}$。
+$$J(\bm{x}^{\mathrm{prev}};\mathcal{A}) - J_{\mathrm{trial}} = \underbrace{\frac{1}{2}\sum_{i\in\mathcal{S}} w_i r_i(\bm{x}^{\mathrm{prev}})^2}_{\text{被删行偏置 }\ge 0} + \underbrace{\left(J_{\mathrm{kept}} - J_{\mathrm{trial}}\right)}_{\mathcal{A}\setminus\mathcal{S}\text{ 真实改善}} \tag{23}$$
+
+式 (23) 表明，式 (22) 扣除了非负被删行偏置，仅在保留健康量测残差确实下降时接受删点。BDR 循环终止于空候选池后，程序转入第二阶段 SPD-ALM 闭合 (12)–(16) 与最终可观测性校验。
 
 ---
 
-## 五、210 个公开电力算例（4,616 平启动工况）验证
+## 五、算例验证
 
-本章在 210 个公开交流、直流及交直流混联电网上开展 4,616 次严格平启动测试（最高 82,000 节点，全部变流站配置端口电压、电流与功率量测），系统评估 10 种量测协议整体表现、外部稳健与等式处理基线对比、四级消融与敏感性、典型极端算例以及稀疏扩展规律。
+本章在 210 个公开交流、直流及交直流混联电网上开展 4,616 次严格平启动测试，最高规模达 82,000 节点。所有变流站均配置端口电压、电流与功率量测。对应第二至四章，测试围绕三方面展开：收敛可靠性与大规模计算用时（第 5.2 节）、零注入与变流器等式约束满足情况（第 5.3 节）及跨电压坏数据辨识与消融（第 5.4 节）。
 
-### 5.1 基准集、量测协议与硬件环境
+### 5.1 测试算例与参数设置
 
-测试集包含 210 个公开电网：157 个交流网（MATPOWER、PGLib-OPF [5]、法国 RTE、波兰电网、SimBench [6]、Pandapower LV/MV [7]、Texas ACTIVSg2k/25k/70k [4] 及 82,000 节点 `case_syntheticusa`）、31 个交直流混联网（含 6,401 节点 `pypsa_eur_osm_acdc` 与 6,913 节点 `pypsa_eur_gridkit_acdc` [9]）及 22 个直流网（最高 2,869 节点）。
+测试集包含 210 个公开电网：157 个交流网（MATPOWER、PGLib-OPF [5]、法国 RTE、波兰电网、SimBench [6]、Pandapower LV/MV [7]、Texas ACTIVSg2k/25k/70k [4] 与 82,000 节点 `case_syntheticusa`）、31 个交直流混联网（含 6,401 节点 `pypsa_eur_osm_acdc` 与 6,913 节点 `pypsa_eur_gridkit_acdc` [9]）及 22 个直流网（最高 2,869 节点）。每个电网在最多 5 类工况下测试：基准工况（`Base`）配 6 种量测配置（`C1`–`C6`），加上重载（`SC1`）、轻载逆流（`SC2`）、$N{-}1$ 断线（`SC3`）与边界漂移（`SC4`）配 4 种配置（`E1`–`E4`）。全部测试合计 4,616 次平启动（交流 3,450、交直流混联 682、直流 484；表 1）。`C5`、`C6`、`E4` 中非失效标识的注入粗差记为真值坏数据（GT）。`E3` 在关闭 BDR 时向 15% 表计加入 $4\sigma$ 重尾和 $+3\%\text{--}+8\%$ 偏置以检验估计稳定性，仅 2/839 断面超过 $J/\mathrm{dof}>2.0$，全部 3,777 个非漂移断面无异常。
 
-每个电网在最多 5 类运行工况下测试：基准工况（`Base`）配 6 种量测配置（`M1`–`M6`），4 类压力工况（重载 `SC1`、轻载逆流 `SC2`、$N{-}1$ 断线 `SC3`、边界漂移 `SC4`）配 4 种压力配置（`E1`–`E4`），共 4,616 个独立平启动工况（交流 3,450、交直流混联 682、直流 484；结果见表 2）。`M5`、`M6`、`E4` 中全部非失效标识的注入坏数据记为真值粗差（GT）：`M5` 注入 $10\sigma\text{--}20\sigma$ 粗差（单断面限 60 条），`M6` 在 $100\times$ 权重下注入 $12\sigma\text{--}25\sigma$ 粗差，`E4` 注入 8% 复合粗差（跳变、冻结、反号及 $10\times/0.1\times$ 漂移）及 4% 入口筛除的失效标识行。`E3` 在关闭 BDR 下叠加 $4\sigma$ 重尾与 15% 正偏置漂移（$+3\%\text{--}+8\%$）以检验纯估计稳定性，仅 2/839 断面超过 $J/\mathrm{dof}>2.0$，全部 3,777 个非漂移断面零异常。
+全部算例采用固定默认参数，不做算例特调（敏感性见第 5.4 节）：平启动（$\bm{\theta}=\bm{0}, \bm{V}=\bm{1}, \bm{x}_{\mathrm{vsc}}=\bm{0}$）、$\mathrm{tol}=10^{-6}$、$K_{\max}=500$、$V_{\mathrm{floor}}=0.10\text{ p.u.}$、$\tau_{\mathrm{base}}=3.0$、$m_{\mathrm{ref}}=200$、$q_{75/95/99}<12/50/100\text{ MVA}$、$\rho_k\ge 1.5/2.0$、$\mathrm{tol}_{\mathrm{eq}}=5\times 10^{-6}$、$\gamma\ge 10^3$、比例 BDR 上限（常规 1%、高污损 3.5%）、伪量测权 $w=10^{-4}$ 及设备限值预过滤。换流站沿用公开二次损耗系数 $(a_k, b_k, c_k)$ 与 $1\sigma$ 端口遥测。无噪声基准 `C1` 中位误差为 0.00000 p.u.，确认无建模偏差。实验在 Intel Core i9-13900H 工作站（20 线程、64 GB 内存、Windows 10、Python 3.11.6、NumPy 2.2.6、SciPy 1.17.1）上串行运行。跨剖析表 $\le 10\%$ 的耗时差异属正常缓存与系统调度波动。基准脚本将于录用后公开。
 
-全部测试采用统一参数：严格平启动（$\bm{\theta}=\bm{0}, \bm{V}=\bm{1}, \bm{x}_{\mathrm{vsc}}=\bm{0}$）、$\mathrm{tol}=10^{-6}$、$K_{\max}=500$、$\tau_{\mathrm{base}}=3.0$、比例 BDR 上限（常规 1%、高污损 3.5%）、伪量测权 $w_V=w_{PQ}=10^{-4}$ 与设备限值预过滤。所有 VSC 与 DC/DC 变流站沿用公开二次损耗系数 $(a_k, b_k, c_k)$ 并配置同口径 $1\sigma$ 高斯噪声的交直流端口电压、电流与功率量测。无噪声真值基准 `M1` 证实零建模偏差（中位误差 0.00000 p.u.）。实验在 Intel Core i9-13900H 工作站（20 线程、64 GB 内存、Windows 10、Python 3.11.6、NumPy 2.2.6、SciPy 1.17.1、Intel MKL PARDISO 与 C++17 内核）上串行执行，基准脚本将于录用后公开。
-
-**表 2：量测与坏数据注入协议及分配置结果（210 电网，4,616 严格平启动工况）**
+**表 1：量测与坏数据注入协议及分配置结果（210 电网，4,616 严格平启动工况）**
 
 | ID | 量测与坏数据协议 | BDR | 工况数 | 收敛 / 满秩 | $J/\mathrm{dof}>2$ | 中位耗时 (ms) | 中位 $|V|$ MAE | GT 坏数 | BDR TP : FP | 精准度 (%) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| M1 | 全量测无噪声潮流真值（模型校验） | 关 | 210 | 210 / 210 | 0 | 20.4 | 0.00000 | 0 | — | — |
-| M2 | 全量测 + $1\sigma$ 标准高斯噪声 | 关 | 210 | 210 / 210 | 0 | 35.7 | 0.00062 | 0 | — | — |
-| M3 | 典型工程冗余（$\sim 70\%$）+ $1\sigma$ 噪声 | 关 | 210 | 210 / 210 | 0 | 38.4 | 0.00072 | 0 | — | — |
-| M4 | 低冗余稀疏（$\sim 40\%$）+ $1\sigma$ 噪声 | 关 | 210 | 210 / 210 | 0 | 46.0 | 0.00092 | 0 | — | — |
-| M5 | $\sim 70\%$ 冗余 + 3% 粗差（$10\sigma\text{--}20\sigma$，上限 60） | 开 | 210 | 210 / 210 | 0 | 93.9 | 0.00078 | 7,012 | 831 : 40 | **95.41** |
-| M6 | $100\times$ 异构权重 + 5% 盲区 + 2.5% 粗差（$12\text{--}25\sigma$） | 开 | 210 | 210 / 210 | 0 | 114.3 | 0.00080 | 5,114 | 737 : 106 | **87.43** |
+| C1 | 全量测无噪声潮流真值（模型校验） | 关 | 210 | 210 / 210 | 0 | 20.4 | 0.00000 | 0 | — | — |
+| C2 | 全量测 + $1\sigma$ 标准高斯噪声 | 关 | 210 | 210 / 210 | 0 | 35.7 | 0.00062 | 0 | — | — |
+| C3 | 典型工程冗余（$\sim 70\%$）+ $1\sigma$ 噪声 | 关 | 210 | 210 / 210 | 0 | 38.4 | 0.00072 | 0 | — | — |
+| C4 | 低冗余稀疏（$\sim 40\%$）+ $1\sigma$ 噪声 | 关 | 210 | 210 / 210 | 0 | 46.0 | 0.00092 | 0 | — | — |
+| C5 | $\sim 70\%$ 冗余 + 3% 粗差（$10\sigma\text{--}20\sigma$，上限 60） | 开 | 210 | 210 / 210 | 0 | 93.9 | 0.00078 | 7,012 | 831 : 40 | **95.41** |
+| C6 | $100\times$ 异构权重 + 5% 盲区 + 2.5% 粗差（$12\text{--}25\sigma$） | 开 | 210 | 210 / 210 | 0 | 114.3 | 0.00080 | 5,114 | 737 : 106 | **87.43** |
 | E1 | 压力 SC1–SC4 + 全量 $1\sigma$ 高斯噪声 | 关 | 839 | 839 / 839 | 0 | 36.4 | 0.00074 | 0 | — | — |
 | E2 | 压力 SC1–SC4 + $\sim 25\%$ 稀疏 + 12% 区域盲区 | 关 | 839 | **839** / 839 | 0 | 54.9 | 0.00173 | 0 | — | — |
 | E3 | 压力 SC1–SC4 + $4\sigma$ 重尾 + 15% 正偏置漂移（$+3\%\text{--}+8\%$） | 关 | 839 | **839** / 839 | $2^\dagger$ | 40.8 | 0.00550 | 0 | — | — |
 | E4 | 压力 SC1–SC4 + $10{,}000\times$ 权重 + 8% 复合坏数据（4% 失效） | 开 | 839 | 839 / **839** | 0 | 297.6 | 0.00138 | $39{,}467^\ddagger$ | 7,277 : 1,773 | **80.41** |
 
-*注：$^\dagger$E3 在关闭 BDR 下人为施加 15% 表计 $+3\%\text{--}+8\%$ 系统正偏漂移，仅 2/839 断面超过 $J/\mathrm{dof}=2.0$。$^\ddagger$E4 中另有 4,405 条超量程粗差在 BDR 前由设备限值预过滤拦截，失效标识行已在入口筛除。E1–E4 为 839 而非 $210\times 4=840$ 是因 13,659 节点 `case13659_pegase` 在重载 SC1 下公开基准无可行参考潮流。*
+*注：$^\dagger$E3 在关闭 BDR 下对 15% 表计施加 $+3\%\text{--}+8\%$ 系统正偏漂移。$^\ddagger$E4 中另有 4,405 条超量程故障由预过滤拦截，失效行已在入口筛除。E1–E4 为 839 是因 13,659 节点 `case13659_pegase` 无可行 SC1 参考潮流。*
 
-### 5.2 4,616 平启动工况整体结果与召回分析
+### 5.2 计算收敛性与大规模计算用时
 
-表 3 将本文方法与内部基线（`Prior 2D-BDR`，共用相同 PARDISO/CHOLMOD 求解器、C++17 内核与二维 FWER 框架，但缺少第三、四章收敛恢复、保秩筛选、残差跳变规则与延迟 SPD-ALM/Hachtel 投影）对比；外部经典与稳健基线见第 5.3 节，规模分档见第 5.6 节。
+表 2 在全部 4,616 个工况上将**本文**与内部基线（`Prior 2D-BDR`）对比。两者共用稀疏求解器与二维 FWER 标定，但 `Prior 2D-BDR` 未包含第三、四章的等式与 BDR 模块。本文实现了 4,616/4,616 收敛与满秩，并使基线的全部 3 例不收敛大网恢复收敛：6,468 节点 `case6468rte`（SC1/E2，55.40 s）、25,000 节点 `case_activsg25k`（SC1/E2，126.21 s，MAE 0.02426 p.u.）及 82,000 节点 `case_syntheticusa`（SC4/E3，46.02 s）。总牛顿迭代数减少 11.8%（130,971 降至 115,505），串行累计求解耗时减少 1,013.6 s（$-14.7\%$），其中交直流混联减少 55.8%、直流网减少 22.3%。
 
-**表 3：210 公开电网端到端对比（4,616 严格平启动工况，串行执行）**
+**表 2：210 公开电网端到端对比（4,616 严格平启动工况，串行执行）**
 
 | 电网大类 | 算例 / 工况 | 方法 | 收敛 | 满秩 | 总迭代数 | 累计求解 (s) | 中位 / P95 (ms) | GT 坏数 | BDR TP : FP | 精准 / 召回 (%) | F1 (%) | FP$\ge$20 |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -248,126 +250,11 @@ $$\begin{bmatrix} \bm{I} & \bm{B}^\top \\ \bm{B} & -\delta \bm{I} \end{bmatrix} 
 
 *注：预过滤+BDR 联合真阳性合计 13,678 条，对应 44,273 条统计可检出（$z_\sigma\ge 3$）样本（联合可检出召回率 30.89%；7,320 条原始注入加权后低于 $3\sigma$，4,833 条在预过滤拦截）。*
 
-表 3 表明：第一，基线全部不收敛（位于 5k–19.9k 与 $\ge 20\text{k}$ 档）及亏秩彻底消除，实现 4,616/4,616（100.00%）收敛与满秩。第二，总误删下降 79.2%（9,214 降至 1,919），BDR 精准度由 53.91% 升至 82.17%；按节点规模分档，精准度分别由 92.1% 升至 92.2%（$<100$ 节点）、84.6% 升至 87.1%（100–999）、59.7% 升至 83.4%（1k–4.9k，FP $-78.4\%$）、33.5% 升至 78.7%（5k–19.9k，FP $-90.3\%$、耗时 $-30.8\%$）及 13.4% 升至 41.0%（$\ge 20\text{k}$，FP $-80.8\%$、耗时 $-7.5\%$）；$\mathrm{FP}\ge 20$ 断面减少 85.5%（69 降至 10），最差单断面误删下降 90.7%（1,002 降至 93）。
+图 2(a) 给出最高 82,000 节点的中位求解耗时。对 $N\ge 300$ 做双对数回归，有噪平启动（C2）呈 $O(N^{0.98})$，极端 BDR（E4）呈 $O(N^{0.94})$。图 2(b) 汇总了三类电网的误删、耗时与迭代降幅。表 3 给出 5 个大规模电网（30k–255k 状态）的矩阵稀疏度与冷启动用时。在 82,000 节点 `case_syntheticusa`（254,988 状态、772,372 量测）上，上三角法阵含 2.04M 非零元（7.99/状态），初始化 2.53 s、冷平启动求解 45.86 s。在常规 EMS 暖启动（$\pm 1\%$ 扰动历史状态，`E1`）下，耗时缩短 $1.57\times\text{--}2.76\times$：`case19402_goc` 由 2.87 降至 1.58 s、`activsg25k` 由 8.97 降至 3.25 s、`case_syntheticusa` 由 12.69 降至 8.09 s，满足 10–60 s 在线周期要求。
 
-第三，按加权偏差 $z_\sigma = (|z_i - z_i^{\mathrm{true}}|/\sigma_{\mathrm{base},i})\sqrt{w_i/w_{\mathrm{base},i}}$ 拆解 51,593 条注入粗差可见：7,320 条（14.2%）加权后低于 $3\sigma$，余下 44,273 条统计可检出（$z_\sigma\ge 3$）样本（其中 6,576 条位于 $100\times$ 降权表计 $w_i\le 0.1\,w_{\mathrm{base},i}$）中，4,833 条超量程故障由预过滤拦截，给出 30.89% 联合可检出召回率（13,678/44,273）；在进入 WLS-BDR 的 39,440 条可检出候选中，BDR 召回率为 22.43%（8,845/39,440）、有效 F1 为 35.24%。`E4` 注入 8% 粗差并设 3.5% 删点上限以保护可观测性，1,259 次 BDR 运行中仅 18 次触及该上限。
+![图2：计算可扩展性与综合收益：（a）最高82,000节点（254,988状态）的有噪平启动与压力BDR近线性标度律；（b）交流、交直流混联与直流大类的FP、总耗时与迭代次数降幅](figures/fig6_tps_scalability_and_speedup.png)
 
-在 7 个 2.9k–25k 节点大网上与删光全部 GT 的 100% Oracle 对照证实，本文全部未删 GT 均低于大网 FWER 门槛（$\tau_{\mathrm{FWER}} = 4.23\text{--}4.76$）。2.9k–20.8k 电网电压 MAE 与 Oracle 差值仅在 $-0.00005$ 至 $+0.00010\text{ p.u.}$ 之间；6,913 节点 `pypsa_eur_gridkit_acdc`（SC2/E4）上本文交直流电压 MAE 为 0.000119 / 0.000975 p.u.（Oracle 为 0.000172 / 0.000975 p.u.）；25,000 节点 `case_activsg25k`（SC1/E4）删光全部 70 条 GT 反而削弱局域锚定使 Oracle 劣化至 0.02034 p.u.（独立 Oracle 组本文为 0.00065 p.u.，全量串行扫描表 4 为 0.00039 p.u.）。各物理域精度全面提升：交流电压中位 MAE 由 0.00137 降至 0.00132 p.u.（P95 $0.01336 \to 0.01269\text{ p.u.}$），交流相角中位由 $0.0363^\circ$ 降至 $0.0352^\circ$，直流电压中位降 38.6%（$0.00207 \to 0.00127\text{ p.u.}$）、P95 降 80.7%（$0.05333 \to 0.01029\text{ p.u.}$）。停止无效 BDR 循环使全库累计耗时减少 1,013.6 s（$-14.7\%$），其中交直流混联耗时降 55.8%（$838.4 \to 370.3\text{ s}$，迭代 $-33.4\%$），直流网降 22.3%（$15.4 \to 12.0\text{ s}$），5k–19.9k 档提速 30.8%。
-
-### 5.3 外部基线与等式处理方法对比
-
-表 4 在 10 个公开电网（118 至 25,000 节点）上将本文方法（M4）与三类外部基线在完全相同的网络模型、平启动与稀疏求解器下对比（内部 `Prior 2D-BDR` 另见表 3 与表 7）：
-
-- **M1（经典 WLS + 全局 $3\sigma$ LNR [2]）**：固定全局门槛 $\tau=3.0$（$<5\text{k}$ 节点逐条删，$\ge 5\text{k}$ 节点全局 $3\sigma$ 批删）。
-- **M2（暖启 IRLS-Huber [34], [35]）**：4 轮内存暖启 Huber（$c=1.345$，$w_i^{(t+1)}=w_i\min(1, c/(\sqrt{w_i}|r_i^{(t)}|))$），不删点、复用缓存模型与符号因子、零磁盘 I/O。
-- **M3（暖启 Schweppe-Huber GM [36]–[38]）**：5 轮内存暖启杠杆加权 GM（投影权重 $\omega_i=\min(1, (w_{\mathrm{med}}/w_i)^{1/4})$，MAD 定标 $c=1.5$），不删点。
-- **M4（本文）**：算法 1 完整求解器。
-
-**表 4：10 个公开电网上的外部经典与稳健基线对比（严格平启动）**
-
-| 算例（场景/配置） | 节点数 | GT | M1: WLS+$3\sigma$ ($|V|$ MAE / 耗时) | M2: 暖启 Huber ($|V|$ MAE / 耗时) | M3: 暖启 GM ($|V|$ MAE / 耗时) | M4: 本文 (TP:FP / $|V|$ MAE / 耗时) |
-|---|---:|---:|---|---|---|---|
-| `ieee118` (Base/M5) | 118 | 32 | 0.00143 / 0.05 | 0.00143 / 0.06 | 0.00121 / 0.06 | **2 : 0 / 0.00101** / 0.06 |
-| `ieee300` (SC1/E4) | 300 | 69 | 0.00331 / 0.34 | 0.00907 / 0.36 | 0.00322 / 0.34 | **22 : 0 / 0.00232** / 0.42 |
-| `pp_ieee_eu_lv` (SC1/E4) | 907 | 70 | 0.00046 / 0.29 | 0.00046 / 0.29 | **0.00032** / 0.23 | **47 : 0** / 0.00040 / 0.44 |
-| `pp_lv_schutter.` (SC2/E4) | 2,940 | 69 | 0.00071 / 0.29 | 0.00068 / 0.56 | 0.00077 / 0.63 | **4 : 3 / 0.00067** / 0.73 |
-| `pypsa_gridkit` (SC2/E4) | 6,913 | 70 | 0.00018 / 3.31 | 0.00020 / 7.35 | 0.00020 / 8.99 | **11 : 9 / 0.00012** / 11.15 |
-| `pglib_9591_goc` (SC2/E4) | 9,591 | 66 | 0.00016 / 2.14 | 0.00014 / 7.70 | 0.00013 / 7.06 | **10 : 0 / 0.00010** / 5.24 |
-| `sb_mvlv_urban` (SC1/E4) | 10,464 | 67 | 0.00030 / 2.01 | 0.00032 / 2.94 | 0.00031 / 3.39 | **9 : 1 / 0.00028** / 5.24 |
-| `case19402_goc` (SC1/E4) | 19,402 | 70 | 0.00045 / 15.44 | 0.00048 / 14.15 | 0.00040 / 18.25 | **3 : 1 / 0.00039** / 21.69 |
-| `pglib_20758_epi` (SC1/E4) | 20,758 | 65 | 0.00028 / 10.02 | 0.00029 / 10.58 | **0.00022** / 14.16 | **10 : 4** / 0.00025 / 21.25 |
-| `activsg25k` (SC1/E4) | 25,000 | 70 | 0.00270 / 120.96 | 0.00147 / 316.16 | 0.00062 / 292.93 | **12 : 50 / 0.00039 / 93.05** |
-| **10 算例汇总** | **118–25k** | **647** | 0.00100 / 154.8 | 0.00145 / 360.2 | 0.00074 / 346.0 | **130 : 68 / 0.00059 / 159.2** |
-
-*注：耗时单位为秒。M2、M3 采用复用缓存模型与符号因子的内存暖启 IRLS。M1 检出 25 TP、误删 217 FP。汇总 $|V|$ MAE 为 10 算例算术均值（相对 M4 的几何/中位误差比：M1 $1.50\times/1.28\times$、M2 $1.57\times/1.32\times$、M3 $1.18\times/1.17\times$；M4 中位 $|V|$ MAE 为 0.00039 p.u.）。*
-
-表 4 显示，M1 漏检大部分低压与异构权故障（IEEE 欧洲低压网仅 1/70，总计 25/647）并误删 217 条，在 25k 网上误差高出本文 $6.9\times$。M2 与 M3 虽均收敛且在若干中等规模算例上较快，但因保留万倍杠杆粗差，M3 均值误差仍比本文高 $1.25\times$（`pypsa_gridkit` 高 $1.67\times$、`activsg25k` 高 $1.59\times$、`ieee300` 高 $1.39\times$），且 25k 大相角（$294.6^\circ$）网的多轮非线性重解使两者累计耗时高达 360.2 s 与 346.0 s（慢 $2.26\times$ 与 $2.17\times$）。总体上 M4 在算术均值（0.00059 p.u.，低 $1.25\times\text{--}2.46\times$）、几何比（低 $1.18\times\text{--}1.57\times$）与中位比（低 $1.17\times\text{--}1.32\times$）上全面最优，且 TP 为 M1 的 $5.2\times$、耗时持平（159.2 vs. 154.8 s）。补充验证第 2 个大型混联电网 6,401 节点 `pypsa_eur_osm_acdc`（SC2/E4，68 GT）：M4 交流 $|V|$ MAE 降至 0.00006 p.u.（13:9 TP:FP，9.38 s），分别优于 M1（0.00025 p.u.，1:0，2.93 s）$4.1\times$、M2（0.00030 p.u.，1.81 s）$4.8\times$ 及 M3（0.00014 p.u.，9.45 s）$2.3\times$，同时保持 0.00130 p.u. 直流精度。
-
-表 5 进一步与 6 轮内存 IRLS-L1（LAV [31]）及多轮归一化删失残差 / Tukey（NDR [41]）对比：M4 在 3/4 算例上电压误差最低；`pypsa_gridkit` 上 IRLS-L1 交流 MAE 为 0.00008 p.u.（本文 0.00012 p.u.），而本文隔离 11 条真粗差（NDR 仅 3:6）并保持 0.000975 p.u. 直流精度；NDR 在 `pp_ieee_eu_lv` 上仅检出 1/70。
-
-**表 5：四个代表拓扑上与 IRLS-L1（LAV）和 NDR 的补充对比**
-
-| 算例（场景/配置） | IRLS-L1 (LAV) ($|V|$ MAE / 耗时) | NDR [41] ($|V|$ MAE, TP:FP / 耗时) | M4: 本文 ($|V|$ MAE, TP:FP / 耗时) |
-|---|---|---|---|
-| `ieee118` (Base/M5) | 0.00143 / 0.45 | 0.00143 (0:0) / 0.05 | **0.00101 (2:0)** / 0.06 |
-| `ieee300` (SC1/E4) | 0.00651 / 0.74 | 0.01145 (7:5) / 2.39 | **0.00232 (22:0)** / **0.42** |
-| `pp_ieee_eu_lv` (SC1/E4) | 0.00046 / 0.96 | 0.00046 (1:0) / 0.38 | **0.00040 (47:0)** / 0.44 |
-| `pypsa_gridkit` (SC2/E4) | **0.00008** / 10.56 | 0.00018 (3:6) / 7.08 | 0.00012 (**11:9**) / 11.15 |
-
-表 6 对比三种等式处理方法（`ext_meas_4`）：统一罚权（$w_{\mathrm{eq}}=10^8$，无延迟 ALM）、相同雅可比上的全局 $3\times 3$ Hachtel 鞍点法 [20]（稀疏 LU）与本文延迟逐行定标 SPD-ALM + Hachtel 回退。统一 $10^8$ 罚权在 BDR 期间扩散粗差，使 `ieee300` TP 由 22 降至 13、三网电压误差增 15.3%–33.1%、输电网耗时增 $1.83\times\text{--}1.93\times$；全局 Hachtel 破坏 SPD 结构，中小网单步慢 $22.5\times\text{--}30.4\times$，30k–33k 状态大网单步超 20 s（慢 $>267\times\text{--}364\times$）。
-
-**表 6：四个代表电网上的等式约束处理方法对比（`ext_meas_4`）**
-
-| 算例（等式数 $n_{\mathrm{eq}}$） | 统一 $10^8$ ($|V|$ MAE, TP / 耗时) | 全局 Hachtel$^\dagger$ (单步 ms / 相对 SPD) | 本文 ($|V|$ MAE, TP / 耗时) |
-|---|---|---|---|
-| `ieee300` (130) | 0.00309 (13) / 0.98s | 104.5 / $30.4\times$ | **0.00232 (22) / 0.51s** |
-| `pp_eu_lv` (1,812) | 0.00046 (47) / 0.25s | 146.9 / $22.5\times$ | **0.00040 (47)** / 0.45s |
-| `pypsa_6.9k` (80) | 0.00012 (12) / 9.75s | $>20{,}000$ / $>364\times$ | **0.00012** (11) / 12.59s |
-| `pglib_9.6k` (5,534) | 0.00012 (10) / 11.01s | $>20{,}000$ / $>267\times$ | **0.00010 (10) / 6.01s** |
-
-*注：$^\dagger$$3\times 3$ 全局 Hachtel 鞍点矩阵（4.2k–143.8k 维）单步稀疏 LU 耗时与单次 SPD 求解（3.4–74.9 ms）之比，上限 20 s；与表 4 微小耗时差异来自独立剖析批次。*
-
-### 5.4 四级增量消融与超参数敏感性
-
-表 7 与图 2(a) 在 14 个核心压力算例上逐级剥离各模块：A0（Prior 2D-BDR）、A1（+ 收敛恢复）、A2（+ $J_{\mathrm{kept}}$ 核验与二分图保秩）、A3（+ MVA 门控与残差跳变检验，完整本文）。
-
-**表 7：14 个极端压力算例上的四级增量消融**
-
-| 消融阶段 | 收敛 | 满秩 | TP : FP | 精准度 (%) | 耗时 (s) | $\Delta$FP |
-|---|---:|---:|---:|---:|---:|---:|
-| A0: Prior 2D-BDR | 11/14 | 12/14 | 261 : 2,628 | 9.03 | 692.5 | — |
-| A1: + 收敛恢复 | **14/14** | 12/14 | 261 : 2,628 | 9.03 | 695.0 | 0.0% |
-| A2: + $J_{\mathrm{kept}}$ 与二分图保秩 | 14/14 | **14/14** | 223 : **629** | 26.17 | 497.7 | -76.1% |
-| A3: + MVA 门控与跳变检验（完整） | **14/14** | **14/14** | 143 : **99** | **59.09** | **424.3** | **-96.2%** |
-
-A1 恢复全部 3 例不收敛（11/14 $\to$ 14/14）；A2 恢复两例混联亏秩（12/14 $\to$ 14/14）并阻断未收敛误删，FP 降 76.1%（2,628 降至 629）且省时 197.3 s；A3 拦截输电误触发与平滑重尾误删，再降残余 FP 84.3%（629 降至 99，总降 96.2%），精准度升至 59.09%，总耗时较 A0 缩减 38.7%。
-
-图 2(b) 在 4 网上测试敏感性：跳变比对 $(\rho_k^{\mathrm{low}}, \rho_k^{\mathrm{high}})$ 从 $(1.20, 1.60)$ 扫至 $(2.00, 2.60)$ 时 TP 恒为 70（IEEE 欧洲低压网 47:0）、FP 稳定在 4–6（精准度 92.11%–94.59%）；幅值门槛全组缩放 $\alpha\in[0.4, 4.0]$ 呈平坦高原（TP=70、FP=4、精准度 94.59%）；$\tau_{\mathrm{base}}\in\{2.0, 2.5, 3.0, 3.5, 4.0\}$ 扫描（274 GT）表明 $\tau_{\mathrm{base}}=3.0$ 在精准度（92.47%）、联合召回（47.08%）与电压 MAE（0.000740 p.u.）间取得最优平衡。4 个代表电网 20 种子 Monte Carlo（80 次平启动）全部 80/80 收敛满秩：`ieee300`（$|V|$ MAE $0.00074\pm 0.00029\text{ p.u.}$，$0.10\pm 0.02\text{ s}$）、`pp_ieee_eu_lv`（$0.00074\pm 0.00049\text{ p.u.}$，精准度 $100.0\pm 0.0\%$，$0.18\pm 0.01\text{ s}$）、6,913 节点 `pypsa_eur_gridkit_acdc`（$|V|_{\mathrm{ac}}$ MAE $0.000058\pm 0.000003\text{ p.u.}$，$|V|_{\mathrm{dc}}$ MAE $0.00122\text{ p.u.}$，精准度 $100.0\pm 0.0\%$，$3.13\pm 1.08\text{ s}$）与 9,591 节点 `pglib_case9591_goc`（$0.00016\pm 0.00006\text{ p.u.}$，$1.36\pm 0.14\text{ s}$）。
-
-![图2：消融与敏感性结果：（a）14个压力算例上的四级增量消融；（b）对排序残差跳变比对（$\rho_k^{\mathrm{low}}/\rho_k^{\mathrm{high}}$）及10×幅值门槛缩放因子 $\alpha\in[0.4, 4.0]$ 的敏感性](figures/fig2_tps_ablation_and_sensitivity.png)
-
-### 5.5 典型极端算例分析与残差曲线
-
-表 8 给出 14 算例消融集中 9 个代表算例的详细对比（涵盖平启动恢复 Group A、交直流混联保秩 Group B、大输电网降误杀 Group C 与配网召回保护 Group D；其余 5 例趋势一致且已在表 4 列出）。
-
-**表 8：九个代表极端交流、交直流混联与配电断面的详细对比**
-
-| 算例 ID | 场景 / 配置 | 节点数 | 状态数 | Prior 2D-BDR（收敛/亏秩 \| TP:FP \| 耗时/$|V|$ MAE） | 本文（收敛/亏秩 \| TP:FP \| 耗时/$|V|$ MAE） |
-|---|---|---:|---:|---|---|
-| *Group A：平启动收敛恢复（3 例基线不收敛）* | | | | | |
-| `case6468rte` | SC1 / E2 | 6,468 | 20,944 | No / 0 \| — \| 65.61 / 0.02718 | **Yes** / 0 \| — \| **55.40** / 0.02785 |
-| `case_activsg25k` | SC1 / E2 | 25,000 | 71,696 | No / 0 \| — \| 119.37 / 0.02522 | **Yes** / 0 \| — \| 126.21 / **0.02426** |
-| `case_syntheticusa` | SC4 / E3 | 82,000 | 254,988 | No / 0 \| — \| 40.19 / 0.00282 | **Yes** / 0 \| — \| 46.02 / 0.00322 |
-| *Group B：交直流混联耦合、等式闭合与保秩* | | | | | |
-| `pypsa_eur_gridkit_acdc` | Base / M5 | 6,913 | 30,482 | Yes / 0 \| 0 : 11 \| 11.21 / $0.00310^\dagger$ | **Yes / 0** \| **7 : 0** \| **2.18 / $0.00071^\dagger$** |
-| `pypsa_eur_gridkit_acdc` | SC2 / E4 | 6,913 | 30,482 | Yes / **4** \| 31 : 107 \| 29.18 / $0.00327^\dagger$ | **Yes / 0** \| **11 : 9** \| **12.93 / $0.00098^\dagger$** |
-| `pypsa_eur_gridkit_acdc` | SC3 / E4 | 6,913 | 30,482 | Yes / **4** \| 32 : 40 \| 17.74 / $0.00655^\dagger$ | **Yes / 0** \| **20 : 3** \| **10.72 / $0.00088^\dagger$** |
-| *Group C & D：大输电网降误杀与配网召回保护* | | | | | |
-| `case_activsg25k` | SC1 / E4 | 25,000 | 71,696 | Yes / 0 \| 5 : 1,002 \| 169.39 / 0.02707 | Yes / 0 \| **12 : 50** \| **93.05 / 0.00039** |
-| `pglib_case30000_goc_bal` | SC2 / E4 | 30,000 | 85,850 | Yes / 0 \| 18 : 151 \| 47.09 / 0.00052 | Yes / 0 \| **10 : 28** \| **23.22 / 0.00050** |
-| `pp_ieee_european_lv` | SC1 / E4 | 907 | 1,814 | Yes / 0 \| 47 : 0 \| 0.42 / 0.00040 | Yes / 0 \| **47 : 0** \| 0.44 / 0.00040 |
-
-*注：$^\dagger$Group B 报告直流母线电压 MAE（$|V|_{\mathrm{dc}}$ MAE）；`pypsa_eur_gridkit_acdc` 交流 $|V|$ MAE 保持在 0.00008–0.00015 p.u.。*
-
-Group A 实测轨迹见图 3：6,468 节点 `case6468rte` 平启动滞留于 $J=2.16\times 10^4$（$V_{\min}=0.100\text{ p.u.}$），直流相角热启先移至松弛解（$J=253.0$，$V_{\min}=0.224\text{ p.u.}$），第 8 阶段恢复全约束后以 $\mathrm{tol}=10^{-6}$ 收敛于 $J=362.2$，耗时由 65.61 s 降至 55.40 s；82,000 节点 `case_syntheticusa` 在 $V_{\min}=0.100\text{ p.u.}$ 处被可行域拒绝（$J=1{,}106.9$），上支电压重置将 $V_{\min}$ 拉升至 0.351 p.u.（`bus_7099` 由 0.868 恢复至 1.065 p.u.）并仅用 7 步牛顿迭代收敛（$J=842.1$）。
-
-Group B（图 4(b)）中，`pypsa_eur_gridkit_acdc` 在三类配置下全面改善：Base/M5 提速 $5.15\times$（$11.21\to 2.18\text{ s}$）、7:0 TP:FP、直流电压 MAE 降 $4.36\times$（$0.00310\to 0.00071\text{ p.u.}$）；SC2/E4 消除 $\mathrm{def}=4$ 亏秩、FP 降 91.6%（$107\to 9$）、提速 $2.26\times$（$29.18\to 12.93\text{ s}$）、直流 MAE 降 $3.35\times$（$0.00327\to 0.00098\text{ p.u.}$）；SC3/E4 亦消除 $\mathrm{def}=4$、FP 降 92.5%（$40\to 3$）、直流 MAE 降 $7.47\times$（$0.00655\to 0.00088\text{ p.u.}$）。
-
-Group C 中，续跑与 $J_{\mathrm{kept}}$ 核验 (12)–(13) 将 `case_activsg25k`（SC1/E4）FP 降 95.0%（1,002 降至 50）、TP 翻倍（5 增至 12）、耗时由 169.39 s 降至 93.05 s、交流电压 MAE 降 $69\times$（$0.02707\to 0.00039\text{ p.u.}$）；`case19402_goc` 与 `pglib_case20758_epigrids` 经潮流门控 (14) 将 FP 分别由 522 降至 1、536 降至 4 并提速 $3.9\times\text{--}4.0\times$，`pglib_case9591_goc` 由 121 降至 0 FP（5.24 s）。Group D（图 4(a)）绘制三配网实测 Top-50 排序归一化残差：907 节点 `pp_ieee_european_lv` 在 $k=38$ 处存在 $9.43\times$ 跳变（$0.094\to 0.010$），跳变检验 (15) 检出 $k_{\mathrm{gap}}=38$ 并保留 47:0 召回；而 10,464 节点 `sb_mvlv_urban_all` 与 2,940 节点 `pp_lv_schutterwald` 最大相邻比仅 $1.09\times$ 与 $1.47\times$（$<1.50\times$），放宽被抑制后 FP 分别由 84 降至 1（$-98.8\%$）与 54 降至 3（$-94.4\%$）。
-
-![图3：实测平启动恢复轨迹：（a）6,468节点 case6468rte（SC1/E2）直流相角热启脱离高目标滞留；（b）82,000节点 case_syntheticusa（SC4/E3）上支电压重置将 $V_{\min}$ 由0.10 p.u.拉升至0.351 p.u.并7步收敛](figures/fig3_tps_escape_trajectories.png)
-
-![图4：残差跳变检验与交直流混联收益：（a）IEEE欧洲低压网k=38处9.43×跳变与SimBench MV/LV、Schutterwald LV平滑重尾（1.09×、1.47×）的实测Top-50排序残差对比；（b）pypsa_eur_gridkit_acdc求解提速、降误删与3.4×–7.5×直流电压MAE降幅](figures/fig4_tps_cliff_and_parallel_vsc.png)
-
-### 5.6 高误杀分布、扩展性与稀疏复杂度剖析
-
-图 5(a) 对比基线全部 69 例 $\mathrm{FP}\ge 20$ 断面：59 例降至 $\mathrm{FP}<20$，多数下降 1–2 个数量级。图 6(a) 给出最高 82,000 节点的中位求解耗时标度律：对 $N\ge 300$ 做双对数回归，有噪平启动估计（M2）为 $O(N^{0.98})$，极端 BDR（E4）为 $O(N^{0.94})$；图 6(b) 汇总交流、交直流混联与直流三大类别的 FP、耗时与迭代降幅。
-
-![图5：210电网降误删统计：（a）基线全部69例FP≥20断面逐例对比；（b）五级规模分档的累计FP与BDR精准度](figures/fig5_tps_fp_suppression.png)
-
-表 9 列出五个大电网的雅可比非零元 $\mathrm{nnz}(\bm{H})$、上三角法阵非零元 $\mathrm{nnz}(\bm{G}_{\mathrm{up}})$、初始化与求解耗时。在 254,988 状态与 772,372 量测规模下，上三角法阵仅 2.04M 非零元（7.99 个/状态），初始化仅 2.53 s、冷平启动求解 45.86 s。
-
-**表 9：大规模电网稀疏矩阵结构与耗时剖析（单算例独立剖析）**
+**表 3：大规模电网稀疏矩阵结构与耗时剖析（单算例独立剖析）**
 
 | 电网（场景/配置） | 状态数 $n$ | 量测数 $m$ | $\mathrm{nnz}(\bm{H})$ | $\mathrm{nnz}(\bm{G}_{\mathrm{up}})$ | 初始化 (s) | 求解 (s)$^\dagger$ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -377,22 +264,72 @@ Group C 中，续跑与 $J_{\mathrm{kept}}$ 核验 (12)–(13) 将 `case_activsg
 | GOC 30k (SC2/E4) | 85,850 | 262,812 | 1,071k | 704k | 0.84 | 23.96 |
 | USA 82k (SC4/E3) | 254,988 | 772,372 | 3,118k | 2,038k | 2.53 | 45.86 |
 
-*注：$^\dagger$单算例独立剖析（热 CPU/BLAS 缓存），与表 8 存在微小耗时差异。*
+*注：$^\dagger$单算例独立剖析（热 CPU/BLAS 缓存），与批量测试存在 $\le 10\%$ 微小耗时差异。*
 
-![图6：计算可扩展性与综合收益：（a）最高82,000节点（254,988状态）的有噪平启动与压力BDR近线性标度律；（b）交流、交直流混联与直流大类的FP、总耗时与迭代次数降幅](figures/fig6_tps_scalability_and_speedup.png)
+### 5.3 零注入与变流器等式约束满足情况
 
-### 5.7 局限性与工程边界
+表 4 在含 80 至 5,534 条零注入与 VSC 损耗等式的四个压力电网（`E4`）上检验第三章两阶段等式策略。由于 210 个公开基准采用母线-支路表示而不含显式零阻抗断路器，开关等电位方程 (2) 作为面向节点-断路器建模的通用扩展保留，本章重点实测零注入与换流器损耗等式的闭合精度。对比方法包括统一 $10^8$ 罚权（无第二阶段 ALM）、全局 $3\times 3$ Hachtel 鞍点稀疏 LU [20] 与本文第一阶段定权 (10)–(11) 加第二阶段 SPD-ALM (12)–(15) 及自适应精修 (16)。统一 $10^8$ 罚权在 BDR 期间将等式残差压至 $10^{-9}\text{--}10^{-7}\text{ p.u.}$，但把支路粗差扩散到健康邻支路。这导致 `ieee300` TP 由 22 降至 13，三网 $|V|$ MAE 上升 15.3%–33.1%，输电网求解变慢 $1.83\times\text{--}1.93\times$。相比之下，每步分解全局 $3\times 3$ Hachtel 矩阵破坏了 SPD 结构。中小网单步 LU 慢 $22.5\times\text{--}30.4\times$，30k–33k 状态大网单步超过 20 s（慢 $>267\times\text{--}364\times$）。本文两阶段方法仅用稀疏 SPD 求解即将四网等式残差控制在 $2.1\times 10^{-7}\text{--}1.1\times 10^{-5}\text{ p.u.}$（低于额定基准 0.001%，其中 `pypsa_eur_gridkit_acdc` 为 $2.09\times 10^{-7}\text{ p.u.}$、`pypsa_eur_osm_acdc` 为 $2.52\times 10^{-7}\text{ p.u.}$）。表 4 中三个纯交流电网略高于 $5\times 10^{-6}\text{ p.u.}$（$7.76\times 10^{-6}\text{--}1.11\times 10^{-5}\text{ p.u.}$，100 MVA 基准下约 1 kVA），是因交流 SPD-ALM 容差设为 $10^{-5}\text{ p.u.}$ 且终端精修保护预算（第 3.3 节）拒绝会劣化实测拟合的额外微移。自适应 Hachtel 回退 (16) 仅作为严重病态馈线的备用通道。在 `pypsa_6.9k` 上，80 条等式以 VSC 损耗平衡为主而非短电缆零注入，因此统一 $10^8$ 罚权在该单断面未引发支路扩散（$|V|$ MAE 持平，耗时 9.75 vs. 12.59 s，本文多出的 2.8 s 来自第二阶段 ALM 与保秩 BDR）。但在表 2 全部交直流混联算例上，两阶段求解将累计耗时降低了 55.8%。
 
-三项工程边界值得说明：
+**表 4：四个代表电网上的等式约束处理方法对比（`E4`）**
 
-1. **极端相角应力下的残余高误杀**：4,616 工况中仍有 10 例 $\mathrm{FP}\ge 20$（最高 93 例位于 82k 网 SC4/E4、50 例位于 25k 网 SC1/E4，构成 $\ge 20\text{k}$ 档精准度偏低主因）。由于全部候选批均通过二分图保秩筛选，上述误删零亏秩（满秩率 100.00%）且占比不足 25k–82k 活跃测点的 0.03%；引入 PMU 相角锚点或多断面跟踪可进一步压降。
-2. **抑误杀与弱粗差召回权衡**：收紧尺度判据 (14) 与跳变门槛 (15) 净减少 7,295 条误删的同时将原始 BDR TP 由 10,778 调至 8,845（多为低权或微弱扰动），但表 3 与表 4 证实各物理域电压与相角精度全面改善。
-3. **冷平启动、暖启 EMS 周期与合成量测**：20k–82k 节点 BDR 的 21–93 s 均为无历史初值的冷平启动。从 $\pm 1\%$ 扰动历史状态暖启（E1）可提速 $1.57\times\text{--}2.76\times$：19.4k 网 `case19402_goc` 由 2.87 降至 1.58 s，25k 网 `case_activsg25k` 由 8.97 降至 3.25 s（21 降至 10 步），82k 网 `case_syntheticusa` 由 12.69 降至 8.09 s（17 降至 14 步），满足 10–60 s 级 EMS 周期。后续将在实用调度 SCADA/PMU 档案上继续验证。
+| 算例（等式数 $n_{\mathrm{eq}}$） | 统一 $10^8$（无第二阶段 ALM）($|V|$ MAE, TP / $\max\|\bm{c}\|_\infty$ / 耗时) | 全局 Hachtel$^\dagger$ (单步 ms / 相对 SPD) | 本文两阶段 SPD-ALM ($|V|$ MAE, TP / $\max\|\bm{c}\|_\infty$ / 耗时) |
+|---|---|---|---|
+| `ieee300` (130) | 0.00309 (13) / $8.98\times 10^{-7}$ / 0.98s | 104.5 / $30.4\times$ | **0.00232 (22)** / $1.11\times 10^{-5}$ / **0.51s** |
+| `pp_eu_lv` (1,812) | 0.00046 (47) / $1.73\times 10^{-7}$ / 0.25s | 146.9 / $22.5\times$ | **0.00040 (47)** / $9.84\times 10^{-6}$ / 0.45s |
+| `pypsa_6.9k` (80) | 0.00012 (12) / $7.77\times 10^{-9}$ / 9.75s | $>20{,}000$ / $>364\times$ | **0.00012** (11) / **$2.09\times 10^{-7}$** / 12.59s |
+| `pglib_9.6k` (5,534) | 0.00012 (10) / $2.12\times 10^{-8}$ / 11.01s | $>20{,}000$ / $>267\times$ | **0.00010 (10)** / $7.76\times 10^{-6}$ / **6.01s** |
+
+*注：$^\dagger$$3\times 3$ 全局 Hachtel 鞍点矩阵（4.2k–143.8k 维）单步稀疏 LU 耗时与单次 SPD 求解（3.4–74.9 ms）之比，上限 20 s。*
+
+在大型交直流混联主网上，配合第一阶段 VSC 行能量定权 (11)、二分图保秩筛选与第二阶段 SPD-ALM 损耗闭合 (13)–(15) 可同时改善精度和速度（图 3(b)）。在 6,913 节点 `pypsa_eur_gridkit_acdc`（30,482 状态）的三个压力工况上，本文消除了 `Prior 2D-BDR` 的两例 $\mathrm{def}=4$ 亏秩，并将 FP 减少 91.6%–92.5%（Base/C5 由 11 降至 0、SC2/E4 由 107 降至 9、SC3/E4 由 40 降至 3）。求解提速 $2.26\times\text{--}5.15\times$（$11.21\to 2.18\text{ s}$、$29.18\to 12.93\text{ s}$、$17.74\to 10.72\text{ s}$），直流电压 MAE 降低 $3.35\times\text{--}7.47\times$（$0.00310\to 0.00071$、$0.00327\to 0.00098$、$0.00655\to 0.00088\text{ p.u.}$），交流电压 MAE 保持在 0.00008–0.00015 p.u.。在表 2 全部 682 个混联工况上，直流中位 MAE 降低 38.6%（$0.00207\to 0.00127\text{ p.u.}$）、P95 降低 80.7%（$0.05333\to 0.01029\text{ p.u.}$）。在 6,401 节点 `pypsa_eur_osm_acdc`（表 5）上，BDR 后闭合换流器平衡使交流 MAE 降至 0.00006 p.u.（较 B1–B3 低 $2.33\times\text{--}5.00\times$），直流 MAE 为 0.00130 p.u.。
+
+![图3：交直流混联等式闭合收益与残差跳变分离：（a）IEEE欧洲低压网k=38处9.43×跳变与SimBench MV/LV、Schutterwald LV平滑重尾（1.09×、1.47×）的实测Top-50排序残差对比；（b）pypsa_eur_gridkit_acdc求解提速、降误删与3.4×–7.5×直流电压MAE降幅](figures/fig4_tps_cliff_and_parallel_vsc.png)
+
+### 5.4 跨电压坏数据辨识效果与消融
+
+在全部 4,616 工况上（表 2），误删减少 79.2%（9,214 降至 1,919；精准度 $53.91\% \to 82.17\%$）。$\mathrm{FP}\ge 20$ 断面减少 85.5%（69 降至 10），最差单断面误删减少 90.7%（1,002 降至 93）。各节点规模档精准度均有提升：$<100$（$92.1\%\to 92.2\%$）、100–999（$84.6\%\to 87.1\%$）、1k–4.9k（$59.7\%\to 83.4\%$）、5k–19.9k（$33.5\%\to 78.7\%$，耗时 $-30.8\%$）及 $\ge 20\text{k}$（$13.4\%\to 41.0\%$，FP $-80.8\%$）。按加权偏差 $z_\sigma = (|z_i - z_i^{\mathrm{true}}|/\sigma_{\mathrm{base},i})\sqrt{w_i/w_{\mathrm{base},i}}$ 对 51,593 条注入粗差分组，7,320 条（14.2%）加权后低于 $3\sigma$。在 44,273 条可检出样本中，4,833 条被预过滤拦截（联合可检出召回率 30.89%；其余 39,440 条的 BDR 召回率为 22.43%、F1 为 35.24%，仅 18/1,259 次触及 3.5% 上限）。在 7 个 2.9k–25k 节点大网上与 100% Oracle 对照，未删 GT 均低于 $\tau_{\mathrm{FWER}}=4.23\text{--}4.76$。2.9k–20.8k 电压 MAE 与 Oracle 差值在 $-0.00005$ 至 $+0.00010\text{ p.u.}$ 之间。在 25,000 节点 `case_activsg25k`（SC1/E4）上，删去全部 70 条 GT 削弱了局域锚定，使 Oracle 恶化至 0.02034 p.u.，而本文为 0.00065 p.u.（表 5 为 0.00039 p.u.）。全库交流电压中位 MAE（$0.00137\to 0.00132\text{ p.u.}$）与相角 MAE（$0.0363^\circ\to 0.0352^\circ$）同样改善。在表 2 直流网上，超过半数原始注入（1,504/2,944）加权后低于 $3\sigma$。保留这些弱微扰使原始直流 TP 由 842 降至 449，而消除 86.0% 误删（321 降至 45）使直流中位与 P95 电压 MAE 分别降低 38.6% 和 80.7%，直流耗时减少 22.3%。
+
+表 5 在 11 个公开电网（118–25,000 节点）上以相同模型、平启动与稀疏求解器将**本文**与三类外部基线对比：**B1**（经典 WLS + 全局 $3\sigma$ LNR [2]，$<5\text{k}$ 逐条删、$\ge 5\text{k}$ 全局 $3\sigma$ 批删）、**B2**（4 轮内存暖启 IRLS-Huber [34], [35]，$c=1.345$，复用缓存模型与符号因子且不删点）与 **B3**（5 轮内存暖启 Schweppe-Huber GM [36]–[38]，$\omega_i=\min(1,(w_{\mathrm{med}}/w_i)^{1/4})$，$c=1.5$，不删点）。B1 漏检大部分低压、混联与异构权故障（总计 26/716 TP，`pp_ieee_eu_lv` 仅 1/70、`pypsa_osm_acdc` 仅 1/68）。它还产生 217 条误删（25k 网占 214 条），在 25k 网上误差高出本文 $6.9\times$。B2 与 B3 在全部 11 网上收敛，但保留万倍杠杆粗差使 B3 均值误差高出本文 $1.26\times$（`pypsa_osm_acdc` 高 $2.33\times$、`pypsa_gridkit` 高 $1.67\times$、`activsg25k` 高 $1.59\times$）。$294.6^\circ$ 25k 网上的多轮重解使累计耗时升至 362.0 s（B2）与 355.5 s（B3）。整体上，本文在算术（0.00054 p.u.，低 $1.26\times\text{--}2.48\times$）、几何（$1.26\times\text{--}1.75\times$）与中位（$1.20\times\text{--}1.42\times$）误差指标均最低，TP 为 B1 的 $5.50\times$（耗时 168.7 vs. 157.8 s）。在其余 10 个中小电网（剔除 `activsg25k`）上，本文累计耗时 75.6 s（B2 45.8 s、B3 62.6 s）；而在 25,000 节点宽相角 `activsg25k` 上本文提速 $3.15\times\text{--}3.40\times$（93.05 vs. 316.16/292.93 s），从而使 11 网合计快 $2.11\times\text{--}2.15\times$。四拓扑补充对比 6 轮 IRLS-L1（LAV [31]）与多轮删失残差 / Tukey（NDR [41]）结果一致。本文在 `ieee118`（0.00101 vs. 0.00143/0.00143 p.u.）、`ieee300`（0.00232 vs. 0.00651/0.01145 p.u.，22:0 vs. NDR 7:5）与 `pp_ieee_eu_lv`（0.00040 vs. 0.00046/0.00046 p.u.，47:0 vs. NDR 1:0）误差低于二者；在 `pypsa_gridkit` 上交流 MAE 差值在 0.00004 p.u. 内（11:9 vs. NDR 3:6），直流 MAE 保持 0.000975 p.u.。
+
+**表 5：11 个公开交流与交直流混联电网上的外部经典与稳健基线对比（严格平启动）**
+
+| 算例（场景/配置） | 节点数 | GT | B1: WLS+$3\sigma$ (TP:FP / $|V|$ MAE / 耗时) | B2: 暖启 Huber ($|V|$ MAE / 耗时) | B3: 暖启 GM ($|V|$ MAE / 耗时) | 本文 (TP:FP / $|V|$ MAE / 耗时) |
+|---|---:|---:|---|---|---|---|
+| `ieee118` (Base/C5) | 118 | 32 | 0:0 / 0.00143 / 0.05 | 0.00143 / 0.06 | 0.00121 / 0.06 | **2 : 0 / 0.00101** / 0.06 |
+| `ieee300` (SC1/E4) | 300 | 69 | 10:0 / 0.00331 / 0.34 | 0.00907 / 0.36 | 0.00322 / 0.34 | **22 : 0 / 0.00232** / 0.42 |
+| `pp_ieee_eu_lv` (SC1/E4) | 907 | 70 | 1:0 / 0.00046 / 0.29 | 0.00046 / 0.29 | **0.00032** / 0.23 | **47 : 0** / 0.00040 / 0.44 |
+| `pp_lv_schutter.` (SC2/E4) | 2,940 | 69 | 0:0 / 0.00071 / 0.29 | 0.00068 / 0.56 | 0.00077 / 0.63 | **4 : 3 / 0.00067** / 0.73 |
+| `pypsa_osm_acdc` (SC2/E4) | 6,401 | 68 | 1:0 / 0.00025 / 2.93 | 0.00030 / 1.81 | 0.00014 / 9.45 | **13 : 9 / 0.00006** / 9.38 |
+| `pypsa_gridkit` (SC2/E4) | 6,913 | 70 | 1:1 / 0.00018 / 3.31 | 0.00020 / 7.35 | 0.00020 / 8.99 | **11 : 9 / 0.00012** / 11.15 |
+| `pglib_9591_goc` (SC2/E4) | 9,591 | 66 | 1:0 / 0.00016 / 2.14 | 0.00014 / 7.70 | 0.00013 / 7.06 | **10 : 0 / 0.00010** / 5.24 |
+| `sb_mvlv_urban` (SC1/E4) | 10,464 | 67 | 1:0 / 0.00030 / 2.01 | 0.00032 / 2.94 | 0.00031 / 3.39 | **9 : 1 / 0.00028** / 5.24 |
+| `case19402_goc` (SC1/E4) | 19,402 | 70 | 1:2 / 0.00045 / 15.44 | 0.00048 / 14.15 | 0.00040 / 18.25 | **3 : 1 / 0.00039** / 21.69 |
+| `pglib_20758_epi` (SC1/E4) | 20,758 | 65 | 2:0 / 0.00028 / 10.02 | 0.00029 / 10.58 | **0.00022** / 14.16 | **10 : 4** / 0.00025 / 21.25 |
+| `activsg25k` (SC1/E4) | 25,000 | 70 | 8:214 / 0.00270 / 120.96 | 0.00147 / 316.16 | 0.00062 / 292.93 | **12 : 50 / 0.00039 / 93.05** |
+| **11 算例汇总** | **118–25k** | **716** | 26:217 / 0.00093 / 157.8 | 0.00135 / 362.0 | 0.00069 / 355.5 | **143 : 77 / 0.00054 / 168.7** |
+
+*注：耗时单位为秒。B2、B3 采用复用缓存模型与符号因子的内存暖启 IRLS。两座 PyPSA 交直流混联主网均保持 0.00098–0.00130 p.u. 直流电压精度。汇总 $|V|$ MAE 为 11 算例算术均值（相对本文的几何/中位比：B1 $1.64\times/1.42\times$、B2 $1.75\times/1.40\times$、B3 $1.26\times/1.20\times$；本文中位 0.00039 p.u.）。*
+
+表 6 与图 4(a) 在 14 个压力算例上按五级拆分各 BDR 模块的贡献。A1 恢复了全部 3 例不收敛（11/14 $\to$ 14/14）。A2a（二分图保秩筛选）消除了两例混联亏秩（12/14 $\to$ 14/14）并减少 144 条误删。A2b（保留子集 $J_{\mathrm{kept}}$ 无偏核验 (21)–(23)）将 FP 减少 74.7%（2,484 降至 629；`activsg25k` FP 由 1,002 降至 50、MAE 降 $69\times$）并省时 170.1 s。A3（MVA 门控 (18) 与跳变检验 (19)）消除了输电误触发（`case19402_goc` 522$\to$1、`pglib_20758` 536$\to$4、`pglib_9591_goc` 121$\to$0）。它检出了 `pp_ieee_european_lv` 在 $k=38$ 处的 $9.43\times$ 跳变（47:0 召回），同时拒删了平滑重尾（`sb_mvlv_urban_all` $1.09\times$、FP $84\to 1$；`pp_lv_schutterwald` $1.47\times$、FP $54\to 3$；图 3(a)）。最终总 FP 减少 96.2%（2,628 降至 99），耗时减少 38.7%。
+
+**表 6：14 个极端压力算例上的五级增量消融**
+
+| 消融阶段 | 收敛 | 满秩 | TP : FP | 精准度 (%) | 耗时 (s) | $\Delta$FP |
+|---|---:|---:|---:|---:|---:|---:|
+| A0: Prior 2D-BDR | 11/14 | 12/14 | 261 : 2,628 | 9.03 | 692.5 | — |
+| A1: + 收敛恢复 | **14/14** | 12/14 | 261 : 2,628 | 9.03 | 695.0 | 0.0% |
+| A2a: + 二分图保秩 | 14/14 | **14/14** | 227 : 2,484 | 8.37 | 667.8 | -5.5% |
+| A2b: + $J_{\mathrm{kept}}$ 核验 | 14/14 | **14/14** | 223 : **629** | 26.17 | 497.7 | -76.1% |
+| A3: + MVA 门控与跳变检验（完整） | **14/14** | **14/14** | 143 : **99** | **59.09** | **424.3** | **-96.2%** |
+
+图 4(b) 给出了四网参数敏感性。$(\rho_k^{\mathrm{low}}, \rho_k^{\mathrm{high}})$ 从 $(1.20, 1.60)$ 扫至 $(2.00, 2.60)$ 时，TP 保持 70（`pp_ieee_eu_lv` 47:0），FP 保持在 4–6（精准度 92.11%–94.59%）。$(q_{75}^{(g)}, q_{95}^{(g)}, q_{99}^{(g)})$ 跨 $10\times$ 缩放 $\alpha\in[0.4, 4.0]$ 结果恒为 70:4（94.59%）。$\tau_{\mathrm{base}}\in\{2.0\text{--}4.0\}$（274 GT）表明 $\tau_{\mathrm{base}}=3.0$ 在精准度（92.47%）、联合召回（47.08%）与 MAE（0.000740 p.u.）间最均衡。4 网 20 种子 Monte Carlo（80 次平启动）全部 80/80 收敛满秩：`ieee300`（$0.00074\pm 0.00029\text{ p.u.}$）、`pp_ieee_eu_lv`（精准度 100.0%）、`pypsa_eur_gridkit_acdc`（交流 $0.000058\pm 0.000003\text{ p.u.}$ / 直流 0.00122 p.u.，精准度 100.0%）与 `pglib_case9591_goc`（$0.00016\pm 0.00006\text{ p.u.}$）。当前主要局限出现在冷平启动加万倍权重差的极端大相角输电断面上（4,616 工况中有 10 例 $\mathrm{FP}\ge 20$，最高 93 例位于 82k 网 `case_syntheticusa`、50 例位于 $294.6^\circ$ `activsg25k`）。残余误删仅出现在相角敏感的有功与支路电流通道（占活跃测点 $<0.03\%$，电压幅值零误删，保持满秩，MAE 0.00039 p.u.）。虽然常规暖启动可将干净 EMS 求解提速 $1.57\times\text{--}2.76\times$（第 5.2 节），但在 $10{,}000\times$ 权重跨度与 $294.6^\circ$ 宽相角下进一步压低相角敏感通道残留 FP，仍需结合 PMU 相角锚定与电网实测 SCADA 档案验证。
+
+![图4：消融与敏感性结果：（a）14个压力算例上的五级增量消融（拆分保秩A2a与$J_{\mathrm{kept}}$核验A2b）；（b）对排序残差跳变比对（$\rho_k^{\mathrm{low}}/\rho_k^{\mathrm{high}}$）及10×幅值门槛缩放因子 $\alpha\in[0.4, 4.0]$ 的敏感性](figures/fig2_tps_ablation_and_sensitivity.png)
 
 ---
 
 ## 六、结论
 
-本文提出了一套面向大规模交流、直流及交直流混联电力系统的统一稀疏静态状态估计方法。通过将上支电压恢复与无偏保留子集（$J_{\mathrm{kept}}$）核验相结合、以基准容量无关 MVA 潮流分档与排序残差跳变检验和单次二分图保秩筛选规范跨电压坏数据剔除，并将紧等式闭合延迟至逐行定标 SPD-ALM（辅以 Hachtel 鞍点回退与稀疏符号/Woodbury 复用），框架在不放宽求解容差的前提下系统解决了下支跌落、重尾误删与等式病态问题。在 210 个公开电网（4,616 次平启动，最高 82,000 节点）上的串行验证达到 100.00% 收敛与满秩，误删降 79.2%，耗时按 $O(N^{0.94})\text{--}O(N^{0.98})$ 扩展，并在电压精度与速度上优于暖启 Huber 与 Schweppe-GM 基线。
+本文提出了一种面向大规模交流、直流与交直流混联电力系统的三模块稀疏静态状态估计方法。将交直流母线、显式闭合零阻抗开关与正则化二次损耗 VSC 平衡置于同一状态空间，避免了低阻抗并点病态和内部控制模式切换。将零注入、开关与换流器等式分为两阶段求解，把第一阶段导纳定权与真实量测阻尼同第二阶段逐行定标 SPD-ALM 闭合、自适应 Hachtel 精修及自由状态 KKT 检验分开执行。该策略将物理守恒闭合至 $10^{-7}\text{--}10^{-5}\text{ p.u.}$，同时避免了粗差扩散并保持 SPD 分解速度。在跨电压 BDR 方面，MVA 潮流门控与排序残差跳变检验配合单次二分图保秩筛选、Block Woodbury 试删及保留子集（$J_{\mathrm{kept}}$）验收，在抑制误删的同时保持了可观测性。在 210 个公开电网（4,616 次平启动，最高 82,000 节点）上，本方法实现了 100.00% 收敛与满秩，误删减少 79.2%，耗时按 $O(N^{0.94})\text{--}O(N^{0.98})$ 扩展，并在电压精度和速度上优于暖启 Huber 与 Schweppe-GM 基线。
 
-后续研究将把延迟 SPD-ALM / Hachtel 闭合拓展至异步交直流多区域分布式状态估计，将潮流分档与残差跳变判据推广至三相不平衡配电网，并在常规 EMS 滚动周期中融合 PMU 相角锚点与在线方差跟踪。
+后续工作将把两阶段 SPD-ALM 与 Hachtel 等式闭合拓展至异步交直流多区域分布式状态估计。同时将潮流分档与残差跳变判据推广至三相四线不平衡配电网，并在在线 EMS 周期中引入 PMU 相角锚点。

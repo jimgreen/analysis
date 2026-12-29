@@ -53,10 +53,10 @@ def save_fig(fig: plt.Figure, stem: str) -> None:
 
 
 def make_fig1_architecture() -> None:
-    """Fig. 1: 超大规模交直流平启动高可靠状态估计闭环架构图。"""
-    fig, ax = plt.subplots(figsize=(7.16, 3.05))
+    """Fig. 1: 计及显式开关与换流器损耗的大规模交直流三模块状态估计架构图（严格对应 II/III/IV 章）。"""
+    fig, ax = plt.subplots(figsize=(7.16, 3.08))
     ax.set_xlim(0, 100)
-    ax.set_ylim(0, 44)
+    ax.set_ylim(0, 44.5)
     ax.axis("off")
 
     def draw_box(x, y, w, h, title, body, fc, ec, title_c="#111111"):
@@ -66,56 +66,56 @@ def make_fig1_architecture() -> None:
             facecolor=fc, edgecolor=ec, linewidth=1.05,
         )
         ax.add_patch(box)
-        ax.text(x + w / 2, y + h - 2.3, title, ha="center", va="top",
-                fontsize=7.25, fontweight="bold", color=title_c)
-        ax.text(x + w / 2, y + h - 5.3, body, ha="center", va="top",
-                fontsize=6.6, color="#222222", linespacing=1.32)
+        ax.text(x + w / 2, y + h - 2.1, title, ha="center", va="top",
+                fontsize=7.0, fontweight="bold", color=title_c)
+        ax.text(x + w / 2, y + h - 5.2, body, ha="center", va="top",
+                fontsize=6.35, color="#222222", linespacing=1.34)
 
-    top = FancyBboxPatch((2, 36.2), 96, 6.4, boxstyle="round,pad=0.25,rounding_size=0.9",
+    top = FancyBboxPatch((2, 36.6), 96, 6.4, boxstyle="round,pad=0.25,rounding_size=0.9",
                          facecolor="#F4F6F7", edgecolor=C_NAVY, linewidth=1.0)
     ax.add_patch(top)
-    ax.text(50, 40.7, "High-Reliability Scalable State Estimation: AC / DC / Hybrid AC-DC Power Systems",
-            ha="center", va="center", fontsize=7.6, fontweight="bold", color=C_NAVY)
-    ax.text(50, 38.0, "Strict Flat-Start & Warm-Start Modes  |  Explicit Zero-Z Switches & Full-Terminal VSCs  |  Admittance-Scaled Zero Injections",
-            ha="center", va="center", fontsize=6.6, color="#333333")
+    ax.text(50, 41.1, "Large-Scale AC, DC, and Hybrid AC/DC Power Systems (Flat-Start & Warm-Start Modes)",
+            ha="center", va="center", fontsize=7.5, fontweight="bold", color=C_NAVY)
+    ax.text(50, 38.4, "Network Topology  |  Multi-Voltage Telemetry & Hetero. Weights  |  Equipment-Rating Prefilter",
+            ha="center", va="center", fontsize=6.5, color="#333333")
 
     draw_box(
-        2.0, 13.8, 30.2, 19.2,
-        "1. Convergence Recovery & J_kept",
-        "Two-stage DC-angle warm start\n+ Full-precision Nielsen LM\n+ Upper-branch voltage reset\n(lower P-V branch escape)\n+ Wide-angle continuation\n& unbiased J_kept acceptance",
+        2.0, 14.0, 30.2, 19.4,
+        "Module 1 (Sec. II): Unified Model",
+        "AC/DC bus & explicit closed\nzero-impedance switch states\n+ Regularized quadratic-loss\nVSC balances (no mode switch)\n+ Nodal Kirchhoff equalities\n& O(nnz) nullspace check",
+        "#EBF5FB", C_BLUE, C_NAVY,
+    )
+    draw_box(
+        34.9, 14.0, 30.2, 19.4,
+        "Module 2 (Sec. III): Equality Solving",
+        "Stage 1 (WLS/BDR): Admittance\n& VSC row-energy weighting\n+ Real-meas. Nielsen damping\nStage 2 (Post-BDR): Row-scaled\nSPD-ALM (O(gamma) cond. bound)\n+ Adaptive Hachtel & KKT check",
         "#FEF5E7", C_ORANGE, "#9C4200",
     )
     draw_box(
-        34.9, 13.8, 30.2, 19.2,
-        "2. Cross-Scale BDR & Rank Guard",
-        "2D (group, log10 w) FWER scaling\n+ Base-invariant 12/50/100 MVA\nfull-group & low-residual guards\n+ Ordered-residual gap detector\n(keeps LV bursts, blocks heavy tails)\n+ Bipartite-matching O(nnz) rank guard",
+        67.8, 14.0, 30.2, 19.4,
+        "Module 3 (Sec. IV): Cross-Voltage BDR",
+        "1) 2-D FWER + 12/50/100 MVA\nflow gating & ordered-residual\ngap test (LV vs. heavy tails)\n2) O(nnz) bipartite rank guard\n+ Block Woodbury trial solve\n& unbiased J_kept acceptance",
         "#E8F8F5", C_TEAL, "#0E6251",
     )
-    draw_box(
-        67.8, 13.8, 30.2, 19.2,
-        "3. Deferred Closure & Sparse Core",
-        "Deferred row-scaled SPD-ALM\n(O(gamma) bound, <5e-6 closure)\n+ Fallback Hachtel saddle step\n& free-state KKT polish\n+ Block Woodbury, persistent PARDISO\n/ CHOLMOD reuse & C++17 kernels",
-        "#EBF5FB", C_BLUE, C_NAVY,
-    )
 
-    bot = FancyBboxPatch((2, 1.4), 96, 7.6, boxstyle="round,pad=0.25,rounding_size=0.9",
+    bot = FancyBboxPatch((2, 1.4), 96, 7.2, boxstyle="round,pad=0.25,rounding_size=0.9",
                          facecolor="#E8F6F3", edgecolor=C_TEAL, linewidth=1.0)
     ax.add_patch(bot)
-    ax.text(50, 6.7, "Certified Output:  Converged Physical State  |  Full-Rank Observability  |  Tight Equality Closure (||c||_inf <= tol_eq)",
-            ha="center", va="center", fontsize=6.75, fontweight="bold", color="#0E6251")
-    ax.text(50, 3.6, "Unbiased Unconverged BDR  |  Cross-Scale Outlier vs. Heavy-Tail Separation  |  SPD Sparse Factorization Reuse",
-            ha="center", va="center", fontsize=6.75, color="#1B4F72")
+    ax.text(50, 6.4, "Certified Output:  Converged Physical State  |  Full-Rank Observability  |  Tight Equality Closure (||c||_inf <= 5e-6)",
+            ha="center", va="center", fontsize=6.65, fontweight="bold", color="#0E6251")
+    ax.text(50, 3.4, "100% Flat-Start Convergence  |  Zero-Diffusion Two-Stage Equalities  |  Cross-Voltage Outlier vs. Heavy-Tail Separation",
+            ha="center", va="center", fontsize=6.5, color="#1B4F72")
 
     arrow_kw = dict(arrowstyle="-|>", lw=1.15, color="#34495E", mutation_scale=10)
-    ax.annotate("", xy=(17.1, 33.2), xytext=(17.1, 36.1), arrowprops=arrow_kw)
-    ax.annotate("", xy=(34.7, 23.4), xytext=(32.4, 23.4), arrowprops=arrow_kw)
-    ax.annotate("", xy=(67.6, 23.4), xytext=(65.3, 23.4), arrowprops=arrow_kw)
-    ax.annotate("", xy=(82.9, 9.2), xytext=(82.9, 13.6), arrowprops=arrow_kw)
-    ax.annotate("", xy=(17.1, 13.6), xytext=(50.0, 13.6),
+    ax.annotate("", xy=(17.1, 33.6), xytext=(17.1, 36.5), arrowprops=arrow_kw)
+    ax.annotate("", xy=(34.7, 23.7), xytext=(32.4, 23.7), arrowprops=arrow_kw)
+    ax.annotate("", xy=(67.6, 23.7), xytext=(65.3, 23.7), arrowprops=arrow_kw)
+    ax.annotate("", xy=(50.0, 8.8), xytext=(50.0, 13.8), arrowprops=arrow_kw)
+    ax.annotate("", xy=(54.5, 13.8), xytext=(82.9, 13.8),
                 arrowprops=dict(arrowstyle="-|>", lw=0.95, color=C_TEAL, ls="--",
-                                connectionstyle="arc3,rad=-0.11", mutation_scale=9))
-    ax.text(33.5, 10.2, "Outer BDR loop (Block Woodbury / symbolic reuse)",
-            ha="center", va="center", fontsize=6.4, style="italic", color="#0E6251")
+                                connectionstyle="arc3,rad=-0.12", mutation_scale=9))
+    ax.text(72.0, 10.1, "Recursive BDR loop -> Stage-2 closure",
+            ha="center", va="center", fontsize=6.25, style="italic", color="#0E6251")
 
     save_fig(fig, "fig1_tps_architecture")
 
@@ -125,46 +125,48 @@ def make_fig2_ablation_and_sensitivity(rev: dict) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.16, 2.80), gridspec_kw={"width_ratios": [1.15, 1.0]})
 
     abl = rev["ablation_4stage_clean"]
-    stages = [
-        ("A0_Prior_2D", "A0\nPrior 2D"),
-        ("A1_Plus_Basin_Escape", "A1\n+Conv.\nRecovery"),
-        ("A2_Plus_Jkept_And_Matroid", "A2\n+J_kept &\nRank Guard"),
-        ("A3_Full_Proposed", "A3\n+MVA & Gap\n(Full)"),
+    abl5 = rev["ablation_14"]
+    stage_rows = [
+        ("A0\nPrior 2D", abl["A0_Prior_2D"]),
+        ("A1\n+Conv.\nRecov.", abl["A1_Plus_Basin_Escape"]),
+        ("A2a\n+Rank\nGuard", abl5["A2_Plus_DoF_VSC_Rollback"]),
+        ("A2b\n+J_kept\nCheck", abl["A2_Plus_Jkept_And_Matroid"]),
+        ("A3\n+MVA&\nGap", abl["A3_Full_Proposed"]),
     ]
-    xs = np.arange(len(stages))
-    fps = [abl[k]["fp"] for k, _ in stages]
-    precs = [abl[k]["prec_pct"] for k, _ in stages]
-    times = [abl[k]["sum_solve_s"] for k, _ in stages]
+    xs = np.arange(len(stage_rows))
+    fps = [r["fp"] for _, r in stage_rows]
+    precs = [r["prec_pct"] for _, r in stage_rows]
+    times = [r["sum_solve_s"] for _, r in stage_rows]
 
     w = 0.36
     b1 = ax1.bar(xs - w / 2, fps, w, color=C_RED, alpha=0.82, edgecolor="#7B241C", lw=0.6, label="Total FP (count)")
     b2 = ax1.bar(xs + w / 2, times, w, color=C_BLUE, alpha=0.84, edgecolor=C_NAVY, lw=0.6, label="Cumul. Solve Time (s)")
     for i, (fpv, tv) in enumerate(zip(fps, times)):
-        ax1.text(xs[i] - w / 2, fpv + 45, f"{fpv}", ha="center", va="bottom", fontsize=6.2, color="#7B241C", fontweight="bold")
-        ax1.text(xs[i] + w / 2, tv + 45, f"{tv:.0f}s", ha="center", va="bottom", fontsize=6.0, color=C_NAVY)
+        ax1.text(xs[i] - w / 2, fpv + 45, f"{fpv}", ha="center", va="bottom", fontsize=5.8, color="#7B241C", fontweight="bold")
+        ax1.text(xs[i] + w / 2, tv + 45, f"{tv:.0f}s", ha="center", va="bottom", fontsize=5.6, color=C_NAVY)
 
     ax1.set_xticks(xs)
-    ax1.set_xticklabels([lbl for _, lbl in stages], fontsize=6.7)
-    ax1.set_ylim(0, 3350)
+    ax1.set_xticklabels([lbl for lbl, _ in stage_rows], fontsize=6.2)
+    ax1.set_ylim(0, 3580)
     ax1.set_ylabel("Total FP / Cumul. Time (s)")
     ax1.grid(True, axis="y")
 
     ax1r = ax1.twinx()
-    l1 = ax1r.plot(xs, precs, "-o", color=C_TEAL, ms=5.0, lw=1.6, label="BDR Precision (%)")
+    l1 = ax1r.plot(xs, precs, "-o", color=C_TEAL, ms=4.8, lw=1.6, label="BDR Precision (%)")
     ax1r.set_ylabel("BDR Precision (%)", color=C_TEAL)
-    ax1r.set_ylim(0, 82)
+    ax1r.set_ylim(0, 96)
     for i, pr in enumerate(precs):
-        if i == 3:
-            ax1r.text(xs[i] - 0.14, pr - 6.0, f"{pr:.1f}%", ha="right", va="top", fontsize=6.4, color="#0E6251", fontweight="bold")
+        if i == 4:
+            ax1r.text(xs[i], pr + 3.2, f"{pr:.1f}%", ha="center", va="bottom", fontsize=6.1, color="#0E6251", fontweight="bold")
         else:
-            ax1r.text(xs[i], pr + 3.2, f"{pr:.1f}%", ha="center", va="bottom", fontsize=6.2, color="#0E6251", fontweight="bold")
+            ax1r.text(xs[i], pr + 3.2, f"{pr:.1f}%", ha="center", va="bottom", fontsize=5.8, color="#0E6251", fontweight="bold")
 
-    ax1.text(0.02, 0.96, "Conv / Obs: A0(11/12) -> A1(14/12) -> A2-A3(14/14)",
-             transform=ax1.transAxes, ha="left", va="top", fontsize=5.9, color="#1C2833",
-             bbox=dict(boxstyle="round,pad=0.16", fc="#F4F6F7", ec="#BDC3C7", lw=0.5))
-    ax1.set_title("(a) 4-Stage Incremental Ablation (14 Extreme Cases)")
+    ax1.text(0.02, 0.96, "Conv / Obs: A0(11/12)->A1(14/12)->A2a-A3(14/14)",
+             transform=ax1.transAxes, ha="left", va="top", fontsize=5.4, color="#1C2833",
+             bbox=dict(boxstyle="round,pad=0.14", fc="#F4F6F7", ec="#BDC3C7", lw=0.5))
+    ax1.set_title("(a) 5-Stage Incremental Ablation (14 Extreme Cases)")
     hs = [b1, b2, l1[0]]
-    ax1.legend(hs, [h.get_label() for h in hs], loc="upper center", bbox_to_anchor=(0.56, 0.87), frameon=True, framealpha=0.94, fontsize=5.8)
+    ax1.legend(hs, [h.get_label() for h in hs], loc="upper right", bbox_to_anchor=(0.99, 0.97), frameon=True, framealpha=0.95, fontsize=5.4)
 
     rho_sw = rev["sensitivity"]["rho_sweep"]
     scl_sw = rev["sensitivity"]["scale_multiplier_sweep"]
@@ -331,7 +333,7 @@ def make_fig4_cliff_and_parallel_vsc(data: dict, rev: dict) -> None:
 
     spot_map = {s["key"]: s for s in data["spotlights"]}
     gk_keys = [
-        ("acdc_grid/pypsa_eur_gridkit_acdc[base/base_meas_5]", "Base\nM5"),
+        ("acdc_grid/pypsa_eur_gridkit_acdc[base/base_meas_5]", "Base\nC5"),
         ("acdc_grid/pypsa_eur_gridkit_acdc[sc2_light_reverse/ext_meas_4]", "SC2\nE4"),
         ("acdc_grid/pypsa_eur_gridkit_acdc[sc3_n1_contingency/ext_meas_4]", "SC3\nE4"),
     ]
@@ -464,7 +466,7 @@ def make_fig6_scalability(data: dict) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.16, 2.85), gridspec_kw={"width_ratios": [1.15, 1.0]})
 
     cfg_specs = [
-        ("base_meas_2", C_TEAL, "o", "M2 (Noisy, no BDR)"),
+        ("base_meas_2", C_TEAL, "o", "C2 (Noisy, no BDR)"),
         ("ext_meas_2", C_BLUE, "^", "E2 (Sparse blind, no BDR)"),
         ("ext_meas_4", C_ORANGE, "s", "E4 (10k-weight + 8% compound BDR)"),
     ]

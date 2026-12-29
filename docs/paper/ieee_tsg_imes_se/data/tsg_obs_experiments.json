@@ -1,0 +1,318 @@
+{
+  "e2_blind_zone": [
+    {
+      "case_id": "gaslib_4197",
+      "label": "Gas (4.2k)",
+      "states": 8663,
+      "unanch_islands": 8,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 111,
+      "obs_ms": 10.3,
+      "pseudo_added": 111,
+      "pseudo_pct": 1.28,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 0.495,
+      "acc_no": {
+        "gas_p_mae": 0.18621,
+        "gas_p_max": 0.29977
+      },
+      "acc_ok": {
+        "gas_p_mae": 0.00022,
+        "gas_p_max": 0.00022
+      }
+    },
+    {
+      "case_id": "dhn_3g_ml_931",
+      "label": "3G Heat (931)",
+      "states": 3737,
+      "unanch_islands": 0,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 1382,
+      "obs_ms": 5.8,
+      "pseudo_added": 1382,
+      "pseudo_pct": 36.98,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 1.061,
+      "acc_no": {
+        "heat_p_mae": 0.08777,
+        "heat_p_max": 0.19707,
+        "heat_ts_mae_c": 0.00936,
+        "heat_ts_max_c": 0.03074
+      },
+      "acc_ok": {
+        "heat_p_mae": 0.00081,
+        "heat_p_max": 0.014,
+        "heat_ts_mae_c": 0.17991,
+        "heat_ts_max_c": 1.60641
+      }
+    },
+    {
+      "case_id": "h2_gaslib4197_4197",
+      "label": "H2 (4.2k)",
+      "states": 8663,
+      "unanch_islands": 7,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 95,
+      "obs_ms": 9.6,
+      "pseudo_added": 95,
+      "pseudo_pct": 1.1,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 0.679,
+      "acc_no": {
+        "hydro_p_mae": 0.18621,
+        "hydro_p_max": 0.29977
+      },
+      "acc_ok": {
+        "hydro_p_mae": 0.00086,
+        "hydro_p_max": 0.00089
+      }
+    },
+    {
+      "case_id": "steam_dhn_931",
+      "label": "Steam (931)",
+      "states": 2806,
+      "unanch_islands": 0,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 719,
+      "obs_ms": 4.5,
+      "pseudo_added": 23,
+      "pseudo_pct": 0.82,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 1.064,
+      "acc_no": {
+        "steam_p_mae": 0.11321,
+        "steam_p_max": 0.17831,
+        "steam_h_mae": 0.69031,
+        "steam_h_max": 2.2662
+      },
+      "acc_ok": {
+        "steam_p_mae": 0.00784,
+        "steam_p_max": 0.09584,
+        "steam_h_mae": 10.31766,
+        "steam_h_max": 473.6523
+      }
+    },
+    {
+      "case_id": "w_57460",
+      "label": "Water (28.9k)",
+      "states": 86360,
+      "unanch_islands": 1344,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 5217,
+      "obs_ms": 61.0,
+      "pseudo_added": 5217,
+      "pseudo_pct": 6.04,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 2.876,
+      "acc_no": {
+        "water_p_mae": 0.12498,
+        "water_p_max": 0.24998
+      },
+      "acc_ok": {
+        "water_p_mae": 4e-05,
+        "water_p_max": 4e-05
+      }
+    },
+    {
+      "case_id": "egh_e500_g582_h931_2013",
+      "label": "IES-EGH (2.0k)",
+      "states": 6443,
+      "unanch_islands": 0,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 162,
+      "obs_ms": 11.5,
+      "pseudo_added": 2059,
+      "pseudo_pct": 31.96,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 0.711,
+      "acc_no": {
+        "ac_v_mae_pu": 0.01569,
+        "ac_v_max_pu": 0.0875,
+        "ac_ang_mae_deg": 4.66618,
+        "ac_ang_max_deg": 14.66463,
+        "gas_p_mae": 0.17106,
+        "gas_p_max": 0.29653,
+        "heat_p_mae": 0.08778,
+        "heat_p_max": 0.19708,
+        "heat_ts_mae_c": 0.01115,
+        "heat_ts_max_c": 0.03252
+      },
+      "acc_ok": {
+        "ac_v_mae_pu": 0.00486,
+        "ac_v_max_pu": 0.04071,
+        "ac_ang_mae_deg": 0.61133,
+        "ac_ang_max_deg": 5.46658,
+        "gas_p_mae": 0.00268,
+        "gas_p_max": 0.00969,
+        "heat_p_mae": 0.00465,
+        "heat_p_max": 0.03546,
+        "heat_ts_mae_c": 0.19809,
+        "heat_ts_max_c": 11.60433
+      }
+    },
+    {
+      "case_id": "ies5_e300_g135_h225_h2_134_w272",
+      "label": "IES-5C (1.1k)",
+      "states": 3197,
+      "unanch_islands": 48,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 332,
+      "obs_ms": 10.0,
+      "pseudo_added": 1124,
+      "pseudo_pct": 35.16,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 2.704,
+      "acc_no": {
+        "ac_v_mae_pu": 0.03795,
+        "ac_v_max_pu": 0.31324,
+        "ac_ang_mae_deg": 6.23572,
+        "ac_ang_max_deg": 58.33285,
+        "water_p_mae": 0.12189,
+        "water_p_max": 0.24902,
+        "gas_p_mae": 0.18447,
+        "gas_p_max": 0.42964,
+        "heat_p_mae": 0.1228,
+        "heat_p_max": 0.24572,
+        "heat_ts_mae_c": 0.01112,
+        "heat_ts_max_c": 0.02042,
+        "hydro_p_mae": 0.22161,
+        "hydro_p_max": 0.36856
+      },
+      "acc_ok": {
+        "ac_v_mae_pu": 0.03678,
+        "ac_v_max_pu": 0.3068,
+        "ac_ang_mae_deg": 6.07888,
+        "ac_ang_max_deg": 58.67998,
+        "water_p_mae": 0.01207,
+        "water_p_max": 0.05161,
+        "gas_p_mae": 0.01124,
+        "gas_p_max": 0.04083,
+        "heat_p_mae": 0.01434,
+        "heat_p_max": 0.06294,
+        "heat_ts_mae_c": 0.18478,
+        "heat_ts_max_c": 1.62955,
+        "hydro_p_mae": 0.00784,
+        "hydro_p_max": 0.07698
+      }
+    },
+    {
+      "case_id": "ew_activsg500_ky4_1464",
+      "label": "IES-EW (1.5k)",
+      "states": 3613,
+      "unanch_islands": 89,
+      "no_pseudo_conv": false,
+      "no_pseudo_obs": false,
+      "no_pseudo_def": 351,
+      "obs_ms": 2.7,
+      "pseudo_added": 1059,
+      "pseudo_pct": 29.31,
+      "ok_conv": true,
+      "ok_obs": true,
+      "ok_solve_s": 0.999,
+      "acc_no": {
+        "ac_v_mae_pu": 0.00287,
+        "ac_v_max_pu": 0.01373,
+        "ac_ang_mae_deg": 0.17648,
+        "ac_ang_max_deg": 0.97468,
+        "water_p_mae": 0.168,
+        "water_p_max": 0.30228
+      },
+      "acc_ok": {
+        "ac_v_mae_pu": 0.00287,
+        "ac_v_max_pu": 0.01373,
+        "ac_ang_mae_deg": 0.17648,
+        "ac_ang_max_deg": 0.97468,
+        "water_p_mae": 0.00898,
+        "water_p_max": 0.07333
+      }
+    }
+  ],
+  "c2_fast_cert": [
+    {
+      "case_id": "gaslib_4197",
+      "label": "Gas (4.2k)",
+      "states": 8663,
+      "me_cert_hit": true,
+      "cert_ms": 0.36,
+      "full_match_ms": 4.04,
+      "speedup_x": 11.2
+    },
+    {
+      "case_id": "dhn_3g_ml_931",
+      "label": "3G Heat (931)",
+      "states": 3737,
+      "me_cert_hit": true,
+      "cert_ms": 0.351,
+      "full_match_ms": 3.15,
+      "speedup_x": 9.0
+    },
+    {
+      "case_id": "h2_gaslib4197_4197",
+      "label": "H2 (4.2k)",
+      "states": 8663,
+      "me_cert_hit": true,
+      "cert_ms": 0.356,
+      "full_match_ms": 4.48,
+      "speedup_x": 12.6
+    },
+    {
+      "case_id": "steam_dhn_931",
+      "label": "Steam (931)",
+      "states": 2806,
+      "me_cert_hit": true,
+      "cert_ms": 0.237,
+      "full_match_ms": 2.15,
+      "speedup_x": 9.1
+    },
+    {
+      "case_id": "w_57460",
+      "label": "Water (28.9k)",
+      "states": 86360,
+      "me_cert_hit": true,
+      "cert_ms": 2.405,
+      "full_match_ms": 33.58,
+      "speedup_x": 14.0
+    },
+    {
+      "case_id": "egh_e500_g582_h931_2013",
+      "label": "IES-EGH (2.0k)",
+      "states": 6443,
+      "me_cert_hit": false,
+      "cert_ms": 10.617,
+      "full_match_ms": 2.28,
+      "speedup_x": 0.2
+    },
+    {
+      "case_id": "ies5_e300_g135_h225_h2_134_w272",
+      "label": "IES-5C (1.1k)",
+      "states": 3197,
+      "me_cert_hit": false,
+      "cert_ms": 9.153,
+      "full_match_ms": 2.42,
+      "speedup_x": 0.3
+    },
+    {
+      "case_id": "ew_activsg500_ky4_1464",
+      "label": "IES-EW (1.5k)",
+      "states": 3613,
+      "me_cert_hit": true,
+      "cert_ms": 0.408,
+      "full_match_ms": 2.4,
+      "speedup_x": 5.9
+    }
+  ]
+}

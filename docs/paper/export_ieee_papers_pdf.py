@@ -555,15 +555,26 @@ def parse_latex_table(tbl_tex: str, tbl_num: int, cite_map: Dict[str, int], labe
             col_cursor += colspan
         html_rows.append(f"<tr{row_cls}>" + "".join(tds) + "</tr>")
 
-    # 切分 thead 与 tbody
+    # 切分 thead 与 tbody，并将表注 tr.tbl-note 抽离到 </table> 外，避免多栏印刷把注脚拆到下一栏并重复印出孤立表头
     thead_rows = [r for r in html_rows if "<th" in r]
-    tbody_rows = [r for r in html_rows if "<th" not in r]
+    note_rows = [r for r in html_rows if 'class="tbl-note"' in r]
+    tbody_rows = [r for r in html_rows if "<th" not in r and 'class="tbl-note"' not in r]
+    note_html = ""
+    if note_rows:
+        note_txts = []
+        for nr in note_rows:
+            m_nt = re.search(r"<td[^>]*>(.*?)</td>", nr, flags=re.S)
+            if m_nt:
+                note_txts.append(m_nt.group(1))
+        if note_txts:
+            note_html = f'<div class="tbl-note-box">{" ".join(note_txts)}</div>'
     cls = "ieee-table span-all" if wide else "ieee-table"
     roman = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV"][tbl_num - 1]
     return (
         f'<div class="{cls}">'
         f'<div class="tbl-cap"><span class="tbl-lbl">TABLE {roman}</span><br>{cap_html}</div>'
         f'<table><thead>{"".join(thead_rows)}</thead><tbody>{"".join(tbody_rows)}</tbody></table>'
+        f'{note_html}'
         f"</div>"
     )
 
@@ -993,6 +1004,21 @@ code {{
 .ieee-table {{
   margin: 6pt 0 8pt 0;
   break-inside: avoid;
+  page-break-inside: avoid;
+}}
+.ieee-table:not(.span-all) {{
+  display: inline-block;
+  width: 100%;
+}}
+.ieee-table:not(.span-all) thead {{
+  display: table-row-group;
+}}
+.tbl-note-box {{
+  margin-top: 2.5pt;
+  text-align: left;
+  font-size: 7.0pt;
+  line-height: 1.24;
+  color: #222222;
 }}
 .tbl-cap {{
   text-align: center;
@@ -1304,6 +1330,43 @@ def build_chinese_pdf(
         body_html,
     )
 
+    # 拆出通栏题头（<h1> + 紧随的首个注记 <blockquote>），其余正文进入双栏容器
+    front_parts: List[str] = []
+    m_h1 = re.match(r"\s*(<h1>.*?</h1>)\s*(<blockquote>.*?</blockquote>)?\s*", body_html, flags=re.S)
+    if m_h1:
+        front_parts.append(m_h1.group(1))
+        if m_h1.group(2):
+            front_parts.append(m_h1.group(2).replace("<blockquote>", '<div class="zh-meta-note">', 1).replace("</blockquote>", "</div>", 1))
+        body_html = body_html[m_h1.end():]
+    front_html = "\n".join(front_parts)
+
+    # 将每个中文数据表（表题 + table + 可选紧随的表注）整体打包防拆栏，宽表（>=4列）自动跨双栏
+    def _wrap_zh_table(m: re.Match) -> str:
+        cap_html = m.group(1)
+        tbl_html = m.group(2)
+        note_html = m.group(3) or ""
+        m_head = re.search(r"<thead>(.*?)</thead>", tbl_html, flags=re.S)
+        n_cols = len(re.findall(r"<th\b", m_head.group(1))) if m_head else 0
+        span_cls = " zh-span-all" if n_cols >= 4 else ""
+        note_wrapped = f'<div class="zh-tbl-note">{note_html}</div>' if note_html else ""
+        return f'<div class="zh-tbl-wrap{span_cls}">{cap_html}{tbl_html}{note_wrapped}</div>'
+
+    body_html = re.sub(
+        r'(<p class="zh-tbl-cap">.*?</p>)\s*(<table>.*?</table>)(?:\s*<p>(<em>注[：:].*?</em>)</p>)?',
+        _wrap_zh_table,
+        body_html,
+        flags=re.S,
+    )
+    # 符号说明表（独立 <table>，2 列）附加专用紧凑单栏类
+    body_html = re.sub(
+        r'(<h2>符号说明</h2>\s*)<table>',
+        r'\1<table class="zh-nom-tbl">',
+        body_html,
+        count=1,
+    )
+    # 剩余 <blockquote>（算法 1 伪代码框）赋予学术三线算法框类
+    body_html = body_html.replace("<blockquote>", '<div class="zh-alg-box">').replace("</blockquote>", "</div>")
+
     # 附加与英文投稿版一一对应的完整参考文献列表
     tex_src = (paper_dir / tex_name).read_text(encoding="utf-8")
     bib = parse_bib(paper_dir / bib_name)
@@ -1321,7 +1384,7 @@ def build_chinese_pdf(
         ref_txt = format_ieee_ref(entry) if entry else html.escape(k)
         ref_lis.append(f'<li><span class="zh-ref-no">[{idx_r}]</span><span class="zh-ref-txt">{ref_txt}</span></li>')
     refs_section = (
-        '<h2>参考文献（与英文投稿版一致）</h2>'
+        '<h2 class="zh-ref-hdr">参考文献（与英文投稿版一致）</h2>'
         f'<ul class="zh-refs">{"".join(ref_lis)}</ul>'
     )
 
@@ -1333,105 +1396,138 @@ def build_chinese_pdf(
 <style>
 @page {{
   size: A4;
-  margin: 18mm 16mm 18mm 16mm;
+  margin: 15mm 13mm 15mm 13mm;
 }}
 body {{
   font-family: "Times New Roman", "SimSun", "Songti SC", "Microsoft YaHei", serif;
-  font-size: 10.0pt;
-  line-height: 1.56;
+  font-size: 8.6pt;
+  line-height: 1.44;
   color: #111827;
   margin: 0;
   text-align: justify;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }}
 .zh-banner {{
   display: flex;
   justify-content: space-between;
   font-family: "Microsoft YaHei", "SimHei", sans-serif;
-  font-size: 8.0pt;
+  font-size: 7.4pt;
   color: #475569;
-  border-bottom: 0.7pt solid #94a3b8;
-  padding-bottom: 3pt;
-  margin-bottom: 10pt;
+  border-bottom: 0.65pt solid #64748b;
+  padding-bottom: 2.5pt;
+  margin-bottom: 8pt;
 }}
-h1 {{
+.zh-frontmatter {{
+  margin-bottom: 8pt;
+}}
+.zh-frontmatter h1 {{
   font-family: "Times New Roman", "SimHei", "Microsoft YaHei", sans-serif;
-  font-size: 15.0pt;
-  line-height: 1.32;
+  font-size: 15.2pt;
+  line-height: 1.28;
   text-align: center;
   color: #0f172a;
-  margin: 0 0 8pt 0;
+  margin: 0 0 5pt 0;
   font-weight: 700;
 }}
-blockquote {{
-  margin: 4pt 0 10pt 0;
-  padding: 6pt 10pt;
+.zh-meta-note {{
+  margin: 0 auto 2pt auto;
+  padding: 4pt 8pt;
   background: #f8fafc;
-  border-left: 2.5pt solid #1b4f72;
-  font-size: 8.8pt;
-  line-height: 1.46;
-  color: #1e293b;
+  border-left: 2.2pt solid #1b4f72;
+  font-size: 7.6pt;
+  line-height: 1.38;
+  color: #334155;
+  text-align: left;
+}}
+.zh-meta-note p {{
+  margin: 0;
+  text-indent: 0;
+}}
+.zh-twocol {{
+  column-count: 2;
+  column-gap: 5.5mm;
+  column-fill: balance;
+}}
+.zh-span-all {{
+  column-span: all;
   break-inside: avoid;
 }}
-blockquote p {{
-  margin: 0 0 3pt 0;
+.zh-alg-box {{
+  margin: 6pt 0 7pt 0;
+  padding: 4.5pt 5pt;
+  background: #f8fafc;
+  border-top: 1.1pt solid #0f172a;
+  border-bottom: 1.1pt solid #0f172a;
+  font-size: 7.6pt;
+  line-height: 1.34;
+  color: #111827;
+  break-inside: avoid;
 }}
-blockquote p:last-child {{
-  margin-bottom: 0;
+.zh-alg-box p {{
+  margin: 0 0 2.5pt 0;
+  text-indent: 0;
 }}
-blockquote ol {{
-  margin: 2pt 0 0 16pt;
+.zh-alg-box p:first-child {{
+  border-bottom: 0.6pt solid #475569;
+  padding-bottom: 2.5pt;
+  margin-bottom: 3pt;
+}}
+.zh-alg-box ol {{
+  margin: 2pt 0 0 13pt;
   padding: 0;
 }}
-blockquote li {{
-  margin-bottom: 1.8pt;
-}}
-.zh-tbl-cap {{
-  margin: 8pt 0 2.5pt 0;
-  break-after: avoid;
-  page-break-after: avoid;
+.zh-alg-box li {{
+  margin-bottom: 1.4pt;
 }}
 h2 {{
   font-family: "Times New Roman", "SimHei", "Microsoft YaHei", sans-serif;
-  font-size: 11.6pt;
+  font-size: 9.8pt;
   color: #0f172a;
-  border-bottom: 0.75pt solid #cbd5e1;
-  padding-bottom: 2pt;
-  margin: 13pt 0 5pt 0;
+  border-bottom: 0.65pt solid #94a3b8;
+  padding-bottom: 1.5pt;
+  margin: 9pt 0 4pt 0;
   break-after: avoid;
+  page-break-after: avoid;
+}}
+.zh-twocol > h2:first-child {{
+  margin-top: 0;
 }}
 h3 {{
   font-family: "Times New Roman", "SimHei", "Microsoft YaHei", sans-serif;
-  font-size: 10.3pt;
+  font-size: 8.9pt;
   color: #1e293b;
-  margin: 9pt 0 3.5pt 0;
+  margin: 6.5pt 0 2.5pt 0;
   break-after: avoid;
+  page-break-after: avoid;
 }}
 p {{
-  margin: 0 0 6pt 0;
+  margin: 0 0 4.5pt 0;
+  text-indent: 1.75em;
   orphans: 3;
   widows: 3;
 }}
 ul, ol {{
-  margin: 3pt 0 7pt 18pt;
+  margin: 2pt 0 5pt 14pt;
   padding: 0;
 }}
 li {{
-  margin-bottom: 3pt;
+  margin-bottom: 2pt;
 }}
 hr {{
-  border: none;
-  border-top: 0.5pt solid #e2e8f0;
-  margin: 8pt 0;
+  display: none;
 }}
 code {{
   font-family: "Consolas", "Courier New", monospace;
-  font-size: 8.6pt;
+  font-size: 7.5pt;
   background: #f1f5f9;
-  padding: 0.5pt 2.5pt;
-  border-radius: 2pt;
+  padding: 0.3pt 2pt;
+  border-radius: 1.5pt;
+  overflow-wrap: anywhere;
 }}
 .zh-fig {{
-  margin: 9pt auto;
+  column-span: all;
+  margin: 7pt auto 8pt auto;
   text-align: center;
   break-inside: avoid;
 }}
@@ -1439,34 +1535,75 @@ code {{
   max-width: 97%;
   height: auto;
   display: block;
-  margin: 0 auto 4pt auto;
+  margin: 0 auto 3.5pt auto;
 }}
 .zh-fig figcaption {{
   font-family: "Microsoft YaHei", "SimHei", sans-serif;
-  font-size: 8.6pt;
+  font-size: 7.8pt;
+  line-height: 1.32;
   color: #334155;
   text-align: center;
+}}
+.zh-tbl-wrap {{
+  margin: 6pt 0 7.5pt 0;
+  break-inside: avoid;
+}}
+.zh-tbl-cap {{
+  margin: 0 0 2.5pt 0;
+  text-indent: 0;
+  text-align: center;
+  font-family: "Times New Roman", "SimHei", "Microsoft YaHei", sans-serif;
+  font-size: 8.0pt;
+  line-height: 1.3;
+  color: #0f172a;
+  break-after: avoid;
+  page-break-after: avoid;
+}}
+.zh-tbl-note {{
+  margin-top: 2.5pt;
+  font-size: 7.1pt;
+  line-height: 1.32;
+  color: #334155;
+  text-align: justify;
 }}
 table {{
   width: 100%;
   border-collapse: collapse;
-  border-top: 1.3pt solid #0f172a;
-  border-bottom: 1.3pt solid #0f172a;
-  margin: 7pt 0 9pt 0;
-  font-size: 7.8pt;
-  line-height: 1.32;
+  border-top: 1.15pt solid #0f172a;
+  border-bottom: 1.15pt solid #0f172a;
+  margin: 0;
+  font-size: 7.3pt;
+  line-height: 1.26;
   break-inside: avoid;
 }}
+.zh-tbl-wrap:not(.zh-span-all) table {{
+  font-size: 7.0pt;
+  line-height: 1.24;
+}}
+.zh-nom-tbl {{
+  margin: 2pt 0 6pt 0;
+  font-size: 7.2pt;
+  line-height: 1.26;
+  break-inside: auto;
+}}
+.zh-nom-tbl tr {{
+  break-inside: avoid;
+}}
+.zh-nom-tbl td:first-child, .zh-nom-tbl th:first-child {{
+  width: 30%;
+  white-space: nowrap;
+  padding-right: 4pt;
+}}
 thead th {{
-  border-bottom: 0.8pt solid #334155;
+  border-bottom: 0.75pt solid #334155;
   background: #f8fafc;
-  padding: 3.5pt 3pt;
+  padding: 2.8pt 2.5pt;
   font-weight: 700;
   vertical-align: middle;
 }}
 tbody td {{
-  padding: 2.8pt 3pt;
-  border-bottom: 0.3pt solid #e2e8f0;
+  padding: 2.2pt 2.5pt;
+  border-bottom: 0.25pt solid #e2e8f0;
   vertical-align: middle;
 }}
 tbody tr:last-child td {{
@@ -1481,47 +1618,53 @@ tbody tr:last-child td {{
 .math .mcal {{ font-family: "Cambria Math", Georgia, serif; font-style: italic; }}
 .mfrac {{
   display: inline-flex; flex-direction: column; vertical-align: middle;
-  text-align: center; font-size: 0.88em; line-height: 1.08; margin: 0 2pt;
+  text-align: center; font-size: 0.85em; line-height: 1.05; margin: 0 1.2pt;
 }}
-.mnum {{ border-bottom: 0.55pt solid #111; padding: 0 2pt 1pt 2pt; }}
-.mden {{ padding: 1pt 2pt 0 2pt; }}
+.mnum {{ border-bottom: 0.5pt solid #111; padding: 0 1.5pt 0.7pt 1.5pt; }}
+.mden {{ padding: 0.7pt 1.5pt 0 1.5pt; }}
 .msqrt {{ white-space: nowrap; }}
-.mrad {{ border-top: 0.55pt solid #111; padding: 0 1.5pt; }}
+.mrad {{ border-top: 0.5pt solid #111; padding: 0 1.2pt; }}
 .mcases {{ display: inline-flex; align-items: center; vertical-align: middle; }}
-.mbrace {{ font-size: 2.1em; font-style: normal; font-weight: 300; line-height: 0.9; margin-right: 3pt; }}
-.cases-tbl {{ display: inline-table !important; border: none !important; width: auto !important; margin: 0 !important; border-collapse: collapse; }}
-.cases-tbl td {{ border: none !important; text-align: left !important; padding: 1pt 5pt 1pt 1pt !important; }}
-.mbmat {{ display: inline-flex; align-items: stretch; vertical-align: middle; margin: 0 2pt; }}
-.mbmat-l {{ width: 3.2pt; border-left: 0.85pt solid #111; border-top: 0.85pt solid #111; border-bottom: 0.85pt solid #111; margin-right: 1pt; }}
-.mbmat-r {{ width: 3.2pt; border-right: 0.85pt solid #111; border-top: 0.85pt solid #111; border-bottom: 0.85pt solid #111; margin-left: 1pt; }}
-.bmat-tbl {{ display: inline-table !important; width: auto !important; margin: 0 !important; border: none !important; border-collapse: collapse; font-size: 0.94em; }}
-.bmat-tbl td {{ border: none !important; text-align: center !important; vertical-align: middle !important; padding: 1pt 4pt !important; white-space: nowrap; }}
+.mbrace {{ font-size: 2.0em; font-style: normal; font-weight: 300; line-height: 0.9; margin-right: 2pt; }}
+.cases-tbl {{ display: inline-table !important; border: none !important; width: auto !important; margin: 0 !important; border-collapse: collapse; font-size: 0.90em; }}
+.cases-tbl td {{ border: none !important; text-align: left !important; padding: 0.8pt 3.5pt 0.8pt 1pt !important; }}
+.mbmat {{ display: inline-flex; align-items: stretch; vertical-align: middle; margin: 0 1.5pt; }}
+.mbmat-l {{ width: 3pt; border-left: 0.8pt solid #111; border-top: 0.8pt solid #111; border-bottom: 0.8pt solid #111; margin-right: 1pt; }}
+.mbmat-r {{ width: 3pt; border-right: 0.8pt solid #111; border-top: 0.8pt solid #111; border-bottom: 0.8pt solid #111; margin-left: 1pt; }}
+.bmat-tbl {{ display: inline-table !important; width: auto !important; margin: 0 !important; border: none !important; border-collapse: collapse; font-size: 0.90em; }}
+.bmat-tbl td {{ border: none !important; text-align: center !important; vertical-align: middle !important; padding: 0.8pt 3.5pt !important; white-space: nowrap; }}
 .math sup, .math sub {{ white-space: nowrap; }}
-.case-cond {{ font-style: normal; padding-left: 8pt !important; }}
+.case-cond {{ font-style: normal; padding-left: 6pt !important; }}
 .eq-block {{
   display: flex; align-items: center; justify-content: space-between;
-  margin: 6pt 0; break-inside: avoid;
+  margin: 4.5pt 0; break-inside: avoid; max-width: 100%;
 }}
-.eq-body {{ flex: 1; text-align: center; padding-left: 26pt; font-size: 9.6pt; }}
-.eq-num {{ flex: 0 0 26pt; text-align: right; font-family: "Times New Roman", serif; font-size: 9.4pt; color: #111827; }}
-.eq-line {{ margin: 2pt 0; }}
+.eq-body {{
+  flex: 1; min-width: 0; text-align: center; font-size: 8.1pt; line-height: 1.28;
+  overflow-wrap: break-word;
+}}
+.eq-num {{
+  flex: 0 0 auto; margin-left: 5pt; text-align: right;
+  font-family: "Times New Roman", serif; font-size: 8.0pt; color: #111827; white-space: nowrap;
+}}
+.eq-line {{ margin: 1.5pt 0; }}
 .zh-refs {{
   list-style: none;
   margin: 3pt 0 0 0;
   padding: 0;
   font-family: "Times New Roman", Times, serif;
-  font-size: 7.9pt;
-  line-height: 1.26;
+  font-size: 7.3pt;
+  line-height: 1.24;
 }}
 .zh-refs li {{
   display: flex;
   align-items: baseline;
-  gap: 4pt;
-  margin-bottom: 1.6pt;
+  gap: 3pt;
+  margin-bottom: 1.8pt;
   break-inside: avoid;
 }}
 .zh-ref-no {{
-  flex: 0 0 20pt;
+  flex: 0 0 17pt;
   text-align: right;
   color: #334155;
 }}
@@ -1532,11 +1675,16 @@ tbody tr:last-child td {{
 </head>
 <body>
   <div class="zh-banner">
-    <span><strong>{html.escape(journal_zh)}</strong> — 中文对照审校版</span>
+    <span><strong>{html.escape(journal_zh)}</strong> — 中文双栏审校版</span>
     <span>{html.escape(header_note)}</span>
   </div>
-  {body_html}
-  {refs_section}
+  <div class="zh-frontmatter">
+    {front_html}
+  </div>
+  <div class="zh-twocol">
+    {body_html}
+    {refs_section}
+  </div>
 </body>
 </html>
 """
