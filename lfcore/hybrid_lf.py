@@ -70,6 +70,11 @@ try:
         resolve_linear_solver as _resolve_linear_solver,
         run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
+    from lfcore.ill_conditioned_solver import (
+        ESPRConfig as _ESPRConfig,
+        ESPRDiagnostics as _ESPRDiagnostics,
+        run_espr_newton_hybrid as _run_espr_newton_hybrid,
+    )
 except ImportError:  # pragma: no cover - direct script import path
     from solver_common import (
         AdaptiveNewtonFactor as _AdaptiveNewtonFactor,
@@ -79,6 +84,11 @@ except ImportError:  # pragma: no cover - direct script import path
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
         run_sparse_lm_fallback as _run_sparse_lm_fallback,
+    )
+    from ill_conditioned_solver import (
+        ESPRConfig as _ESPRConfig,
+        ESPRDiagnostics as _ESPRDiagnostics,
+        run_espr_newton_hybrid as _run_espr_newton_hybrid,
     )
 from scipy.sparse.linalg import spsolve as _scipy_spsolve
 try:
@@ -1134,6 +1144,8 @@ class HybridPowerFlowCalc:
         linear_solver: str = "pyklu",
         result_mode: str = "full",
         verbose: bool = False,
+        solver_mode: str = "auto",
+        espr_config: Optional[_ESPRConfig] = None,
     ):
         self.network = network
         self.island = island
@@ -1147,6 +1159,9 @@ class HybridPowerFlowCalc:
         self.max_iter = self.params.max_iter
         self.min_voltage = self.params.min_voltage
         self.verbose = bool(verbose)
+        self.solver_mode = str(solver_mode or "auto").strip().lower()
+        self.espr_config = espr_config
+        self.espr_diagnostics: Optional[_ESPRDiagnostics] = None
         self.result_mode = self._normalize_result_mode(result_mode)
         self.keep_node_objects = False
         hybrid_ppc = getattr(network, "ppc", None)
@@ -1277,6 +1292,8 @@ class HybridPowerFlowCalc:
         linear_solver: Optional[str] = None,
         result_mode: str = "array",
         verbose: bool = False,
+        solver_mode: str = "auto",
+        espr_config: Optional[_ESPRConfig] = None,
     ) -> "HybridPowerFlowCalc":
         """Build a lightweight PPC-backed hybrid solver directly from file.
 
@@ -1302,6 +1319,8 @@ class HybridPowerFlowCalc:
             linear_solver=linear_solver,
             result_mode=result_mode,
             verbose=verbose,
+            solver_mode=solver_mode,
+            espr_config=espr_config,
         )
 
     @staticmethod
@@ -1319,6 +1338,8 @@ class HybridPowerFlowCalc:
             linear_solver=self.linear_solver,
             result_mode="array",
             verbose=self.verbose,
+            solver_mode=self.solver_mode,
+            espr_config=self.espr_config,
         )
         calc._network_writeback = self.network.ac
         return calc
@@ -5464,8 +5485,60 @@ class HybridPowerFlowCalc:
         self.converged = False
         self.iterations = 0
         self.failure_reason = ""
+        self.espr_diagnostics = None
         x_start = self.x.copy()
         x = self.x.copy()
+
+        # 显式 ESPR-Newton 高可靠模式（交直流走 ESPR-Newton，含流体多能流走 ME-ESPR-Newton）
+        if (
+            self.solver_mode == "espr"
+            and self.total_vars > 0
+            and self.total_vars == self.total_eq
+        ):
+            if not self.fluid_calcs:
+                ok_e, x_e, F_e, nf_e, diag_e = _run_espr_newton_hybrid(
+                    self,
+                    x_start,
+                    tol=float(self.tol),
+                    config=self.espr_config,
+                )
+            else:
+                from lfcore.multi_energy_ill_solver import MEESPRConfig, run_me_espr_newton
+
+                me_cfg = self.espr_config if isinstance(self.espr_config, MEESPRConfig) else None
+                ok_e, x_e, F_e, nf_e, diag_e = run_me_espr_newton(
+                    self,
+                    x_start,
+                    tol=float(self.tol),
+                    config=me_cfg,
+                )
+            self.espr_diagnostics = diag_e
+            self.iterations = int(diag_e.iterations)
+            self.normF = float(nf_e)
+            self.x = x_e
+            if ok_e:
+                self.converged = True
+                self.failure_reason = ""
+                if self.ac_calc is not None and F_e.size >= self.ac_eq:
+                    self.ac_calc.iterations = self.iterations
+                    self.ac_calc.normF = float(np.linalg.norm(F_e[:self.ac_eq], np.inf)) if self.ac_eq else 0.0
+                if self.dc_calc is not None and F_e.size >= self.ac_eq + self.dc_eq:
+                    self.dc_calc.iterations = self.iterations
+                    self.dc_calc.normF = (
+                        float(np.linalg.norm(F_e[self.ac_eq:self.ac_eq + self.dc_eq], np.inf))
+                        if self.dc_eq
+                        else 0.0
+                    )
+                for fn_name, f_calc in self.fluid_calcs.items():
+                    f_sl = self.fluid_eq_slices[fn_name]
+                    f_calc.iterations = self.iterations
+                    f_calc.normF = float(np.linalg.norm(F_e[f_sl], np.inf)) if (f_sl.stop <= F_e.size and f_sl.stop > f_sl.start) else 0.0
+                self._write_back()
+                return 0
+            self.converged = False
+            self.failure_reason = diag_e.failure_reason
+            self._write_back()
+            return -1
         resolved_name = self._linear_solver_resolved
         solver_fn = self._linear_solver_fn
         reusable_factorizer = None
@@ -6090,9 +6163,45 @@ class HybridPowerFlowCalc:
         is_converged_fn=None,
         on_jacobian_fn=None,
     ) -> bool:
-        """在常规全局牛顿发散或线搜索停滞时，调用稀疏行均衡 LM 信赖域回退求解。"""
+        """在常规全局牛顿发散或线搜索停滞时，优先路由至交直流 ESPR-Newton 高可靠引擎，必要时再回退稀疏 LM。"""
         if x_init.size == 0 or int(self.total_vars) != int(self.total_eq):
             return False
+
+        # auto 模式下，纯交直流优先启用 ESPR-Newton，含流体多能流优先启用 ME-ESPR-Newton
+        if self.solver_mode == "auto":
+            if not self.fluid_calcs:
+                ok_e, x_e, F_e, nf_e, diag_e = _run_espr_newton_hybrid(
+                    self,
+                    x_init,
+                    tol=float(self.tol),
+                    config=self.espr_config,
+                )
+            else:
+                from lfcore.multi_energy_ill_solver import MEESPRConfig, run_me_espr_newton
+
+                me_cfg = self.espr_config if isinstance(self.espr_config, MEESPRConfig) else None
+                ok_e, x_e, F_e, nf_e, diag_e = run_me_espr_newton(
+                    self,
+                    x_init,
+                    tol=float(self.tol),
+                    config=me_cfg,
+                )
+            self.espr_diagnostics = diag_e
+            if ok_e:
+                self.converged = True
+                self.x = x_e
+                self.normF = float(nf_e)
+                self.iterations = int(self.iterations + diag_e.iterations)
+                self.failure_reason = ""
+                if sync_sub_norms is not None:
+                    sync_sub_norms(F_e)
+                self._write_back()
+                return True
+            if diag_e.homotopy_status in ("unsolvable_snb", "unsolvable_limit"):
+                self.converged = False
+                self.iterations = int(self.iterations + diag_e.iterations)
+                self.failure_reason = diag_e.failure_reason
+                return False
         v_parts = []
         a_parts = []
         if self.ac_calc is not None and self.ac_size > 0:

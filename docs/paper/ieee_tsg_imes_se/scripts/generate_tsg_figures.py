@@ -92,19 +92,19 @@ def make_fig1_imes_framework() -> None:
 
     layers = [
         (0.222, 0.665, 0.516, 0.255, "Module 1 (Sec. II): Singularity-Free Multi-Energy Modeling",
-         "• Inverse pipe law dPi = q*sqrt(q^2+q_s^2)/K^2 + closed-form flow correction\n"
+         "• Inverse pipe law dPi = q*sqrt(q^2+q_s^2)/K^2 + explicit flow correction\n"
          "• C1 Hermite upwind transport (T_sup, T_ret, h_st) for 3G-5G loops & steam\n"
          "• Sparse CHP, P2H, heat-pump, pump & heat-exchanger conversion balances",
          "#EBF5FB", C_NAVY),
         (0.222, 0.358, 0.516, 0.255, "Module 2 (Sec. III): Fast Observability & Pseudo-Meas. Repair",
-         "• 0 ms constructive certificate (diagonal coverage & block-diagonal full rank)\n"
-         "• Cross-domain scaling (D_row^-1 H D_x) eliminates 3,000 kJ/kg vs. 1 p.u. rank skew\n"
-         "• Traps caught: unanchored islands, parasitic thermal links & upwind reversal",
+         "• Fast direct observability criteria (diagonal coverage & block-diagonal rank)\n"
+         "• Cross-domain scaling (D_row^-1 H D_x) removes 3,000 kJ/kg vs. 1 p.u. skew\n"
+         "• Traps caught: unanchored islands, weak thermal cross-derivs. & reversals",
          "#FEF5E7", C_ORANGE),
         (0.222, 0.050, 0.516, 0.255, "Module 3 (Sec. IV): Hydro-Thermal Decoupled Solving",
          "• Real-measurement damping & per-step flow correction stabilize flat starts\n"
-         "• Sparse BFS freezes 29%-50% thermal states for zero-drift conservation closure\n"
-         "• Physical-unit residual isolation & Cauchy pre-screening guard stiff meters",
+         "• Sparse BFS freezes 29%-50% thermal states for low-drift balance solving\n"
+         "• Physical-unit outlier screening & Cauchy pre-screening guard stiff meters",
          "#E8F8F5", C_TEAL),
     ]
     for x, y, w, h, title, body, fc, ec in layers:
@@ -122,19 +122,19 @@ def make_fig1_imes_framework() -> None:
     rb = FancyBboxPatch((0.772, 0.050), 0.220, 0.870, boxstyle="round,pad=0.006,rounding_size=0.014",
                         facecolor="#EAFAF1", edgecolor=C_TEAL, lw=1.05)
     ax.add_patch(rb)
-    ax.text(0.882, 0.896, "Unified Solver\nGuarantees", ha="center", va="top",
+    ax.text(0.882, 0.896, "Key Solver\nProperties", ha="center", va="top",
             fontsize=7.3, fontweight="bold", color="#0B5345")
     metrics_txt = (
         "Singularity-Free Model:\n"
         "  Bounded Pipe Derivatives\n"
         "  Smooth 5G Flow Reversal\n\n"
-        "Blind-Zone Resilience:\n"
-        "  0 ms Full-Coverage Cert.\n"
+        "Observability Repair:\n"
+        "  Fast Direct Rank Check\n"
         "  Minimal Prior Anchoring\n\n"
-        "Hydro-Thermal Closure:\n"
+        "Hydro-Thermal Decoupling:\n"
         "  29%-50% Thermal Frozen\n"
         "  ||c(x_hat)||_inf < 5e-6\n\n"
-        "Unit-Isolated Robustness:\n"
+        "Unit-Isolated Screening:\n"
         "  6 Fluid/Thermal Groups\n"
         "  Temporal Critical Alarm"
     )

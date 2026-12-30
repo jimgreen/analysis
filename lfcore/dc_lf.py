@@ -282,6 +282,8 @@ class DCPowerFlowCalc:
         linear_solver: str = "pyklu",
         result_mode: str = "full",
         verbose: bool = False,
+        solver_mode: str = "auto",
+        espr_config=None,
     ):
         self._network_writeback = None
         if isinstance(network, dict) and network.get("format") == "dc_ppc_v1":
@@ -324,6 +326,9 @@ class DCPowerFlowCalc:
         self.normF = np.inf
         self.failure_reason = ""
         self.verbose = bool(verbose)
+        self.solver_mode = str(solver_mode or "auto").strip().lower()
+        self.espr_config = espr_config
+        self.espr_diagnostics = None
         self.result: Dict = {}
         self.lf_result = None
         self.G = None
@@ -348,6 +353,8 @@ class DCPowerFlowCalc:
         linear_solver: Optional[str] = None,
         result_mode: str = "array",
         verbose: bool = False,
+        solver_mode: str = "auto",
+        espr_config=None,
     ) -> "DCPowerFlowCalc":
         """Build a PPC-backed DC solver directly from file.
 
@@ -368,6 +375,8 @@ class DCPowerFlowCalc:
             linear_solver=linear_solver,
             result_mode=result_mode,
             verbose=verbose,
+            solver_mode=solver_mode,
+            espr_config=espr_config,
         )
 
     @staticmethod

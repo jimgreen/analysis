@@ -1690,17 +1690,24 @@ def try_current_magnitude_homotopy_escape(
     homotopy_scale: float = 1.0e-4,
     pre_max_iter: int = 20,
     min_obj_ratio: float = 0.5,
+    min_obj_floor: float = 1.0,
+    q_min_abs: float = 1.0e-2,
+    q_rel_flip_ratio: float = 1.2,
 ) -> Tuple[Any, np.ndarray, bool]:
-    """偶对称电流幅值镜像伪根同伦逃逸（AC / 交直流混合通用）。
+    """偶对称电流幅值镜像伪根同伦逃逸（AC / 交直流微电网与混联大网通用）。
 
     物理与数学原理：
-    交流支路电流幅值量测 I = sqrt(P^2 + Q^2) / V 关于 (V_i - V_j, theta_i - theta_j)
+    交流支路/开关/换流器电流幅值量测 I = sqrt(P^2 + Q^2) / V 关于 (V_i - V_j, theta_i - theta_j)
     呈偶对称，在平启动 (V=1, theta=0) 附近高权 I 会形成圆环状非凸势阱，
     易将邻近低权 V/Q 节点锁入电压倒挂的无功反相镜像伪根，随后触发邻域好量测连环误杀。
 
-    零开销精确指印触发：
-    1) 网络存在活跃高权重电流幅值量测 (w_I >= 50) 且存在 >= 2 条无功量测大额反号超阈值
-       (z_Q * z_est_Q < -0.5 且 |r_Q| * sqrt(w_Q) > max(threshold, 3.0))；
+    零开销基准无关精确指印触发：
+    1) 网络存在活跃高权重交流电流幅值量测 (w_I >= 50) 且存在 >= 2 条无功量测发生显著相对反号并超阈值：
+       z_Q * z_est_Q < 0，min(|z_Q|, |z_est_Q|) > q_min_abs，
+       |z_Q - z_est_Q| / max(|z_Q|, |z_est_Q|, q_min_abs) > q_rel_flip_ratio，
+       且 |r_Q| * sqrt(w_Q) > max(threshold, 3.0)；
+       该无量纲判据对 100 MVA 输电网与 1~10 MVA 小容量微电网均具备标幺尺度不变性，
+       同时通过 q_min_abs 屏蔽近零无功随机噪声过零。
     2) 仅当先将电流幅值降权至 1e-4 定出正确物理符号后再恢复原始全权重精算，
        且原始全权重目标函数严格下降超过 50% (obj_hom < 0.5 * obj_cur) 并收敛时才采纳。
     """
@@ -1717,15 +1724,17 @@ def try_current_magnitude_homotopy_escape(
     if n_m == 0 or mt_arr.size != n_m or z_arr.size != n_m or int(np.asarray(z_est).size) != n_m or int(np.asarray(res_vec).size) != n_m:
         return result, x0, False
     obj_cur = float(getattr(result, "objective", np.nan))
-    if not np.isfinite(obj_cur) or obj_cur <= 10.0:
+    if not np.isfinite(obj_cur) or obj_cur <= float(min_obj_floor):
         return result, x0, False
 
     from model.meas_type import (
+        MEAS_TYPE_I_AC,
         MEAS_TYPE_I_FROM,
         MEAS_TYPE_I_GEN,
         MEAS_TYPE_I_LOAD,
         MEAS_TYPE_I_THIRD,
         MEAS_TYPE_I_TO,
+        MEAS_TYPE_Q_AC,
         MEAS_TYPE_Q_FROM,
         MEAS_TYPE_Q_GEN,
         MEAS_TYPE_Q_LOAD,
@@ -1738,6 +1747,7 @@ def try_current_magnitude_homotopy_escape(
         | (mt_arr == MEAS_TYPE_I_THIRD)
         | (mt_arr == MEAS_TYPE_I_GEN)
         | (mt_arr == MEAS_TYPE_I_LOAD)
+        | (mt_arr == MEAS_TYPE_I_AC)
     ) & np.isfinite(w_arr) & (w_arr > 0.0)
     if not np.any(i_mask & (w_arr >= float(i_weight_floor))):
         return result, x0, False
@@ -1749,11 +1759,22 @@ def try_current_magnitude_homotopy_escape(
         | (mt_arr == MEAS_TYPE_Q_TO)
         | (mt_arr == MEAS_TYPE_Q_GEN)
         | (mt_arr == MEAS_TYPE_Q_LOAD)
+        | (mt_arr == MEAS_TYPE_Q_AC)
     ) & np.isfinite(w_arr) & (w_arr > 0.0) & np.isfinite(z_arr) & np.isfinite(ze_arr) & np.isfinite(r_arr)
     if not np.any(q_mask):
         return result, x0, False
     q_thr = max(float(threshold), 3.0)
-    q_flip = q_mask & ((z_arr * ze_arr) < -0.5) & ((np.abs(r_arr) * np.sqrt(np.maximum(w_arr, 0.0))) > q_thr)
+    abs_z = np.abs(z_arr)
+    abs_ze = np.abs(ze_arr)
+    q_floor = max(float(q_min_abs), 1.0e-6)
+    rel_flip = np.abs(z_arr - ze_arr) / np.maximum(np.maximum(abs_z, abs_ze), q_floor)
+    q_flip = (
+        q_mask
+        & ((z_arr * ze_arr) < 0.0)
+        & (np.minimum(abs_z, abs_ze) > q_floor)
+        & (rel_flip > float(q_rel_flip_ratio))
+        & ((np.abs(r_arr) * np.sqrt(np.maximum(w_arr, 0.0))) > q_thr)
+    )
     if int(np.count_nonzero(q_flip)) < 2:
         return result, x0, False
 

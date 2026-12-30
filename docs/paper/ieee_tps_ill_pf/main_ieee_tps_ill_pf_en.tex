@@ -1,0 +1,552 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,bm,mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{url}
+
+\graphicspath{{figures/}}
+\newtheorem{proposition}{Proposition}
+\hyphenation{solv-ability refactor-ization bifur-cation con-vergence equi-libration}
+
+\begin{document}
+
+\title{Solvability Screening, Equilibrated SQD Solving, and Minimum-Cost Restoration for Ill-Conditioned Hybrid AC/DC Power Flow}
+
+\author{Author~One,~\IEEEmembership{Member,~IEEE,}
+        Author~Two,~\IEEEmembership{Senior~Member,~IEEE,}
+        and~Author~Three,~\IEEEmembership{Fellow,~IEEE}%
+\thanks{Manuscript prepared for submission to \emph{IEEE Transactions on Power Systems}.}%
+\thanks{The authors are with the Department of Electrical Engineering (e-mail: author.one@institution.edu).}}
+
+\maketitle
+
+\begin{abstract}
+Hybrid AC/DC power flow often diverges under high-$R/X$ feeders, extreme impedance ratios, in-service zero-impedance switches, negative reactances, large phase-shifter angles, generator reactive limits, poor initial states, and loading near saddle-node or limit-induced bifurcation (SNB/LIB). This paper develops a three-stage method for ill-conditioned hybrid AC/DC power flow that handles standalone pure-AC and pure-DC grids without structural changes. First, a two-tier check selects a start via linear loading indices and verifies solvability through a Ruiz-scaled Newton probe, an augmented symmetric quasidefinite (SQD) boundary test, and a local Kantorovich check; Proposition~1 proves zero theoretical false positives under active reactive limits, while unsolvable cases export the boundary state and outward normal. Second, an equilibrated solver combines deferred/memoryless AC/DC initialization, adaptive Ruiz scaling, nonmonotone steps with local Shamanskii LU reuse, $2n\times 2n$ SQD Levenberg--Marquardt with reused-factor second-order correction, and bidirectional PV--PQ switching with LIB detection. Third, sparse SQD-KKT restoration coordinates converter controls and smooth-$\ell_1$ load shedding with optional square active-set voltage bounds. Across 105 (and 125 extended) solvable hybrid cases, convergence reaches 100.00\% (6.12~ms mean, 5.01 factorizations), with 20/20 PV--PQ convergence, 10/10 LIB detection, 100.00\% screening accuracy on 150 cases ($\mathrm{FP}=0$, 8.76~ms median), and 25/25 restoration (42.08\% lower shedding; $2.76\times$ faster than \texttt{SLSQP}). Pure-AC and pure-DC tests also reach 100.00\% across all tasks, while 300--8,000-bus grids run $1.46\times$--$8.46\times$ faster than standard NR (0.52~s at 8,000 buses; $O(N^{1.27})$).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Hybrid AC/DC power flow, ill-conditioned power systems, PV--PQ reactive-limit switching, solvability criterion, symmetric quasidefinite system, Ruiz scaling, feasibility restoration.
+\end{IEEEkeywords}
+
+\section*{Nomenclature}
+\addcontentsline{toc}{section}{Nomenclature}
+\begin{IEEEdescription}[\IEEEusemathlabelsep\IEEEsetlabelwidth{$\bm{D}_r,\,\bm{D}_c,\,\tilde{\bm{J}}$}]
+\item[$\bm{x}\in\mathbb{R}^n$] Unified hybrid AC/DC state vector: AC bus angles $\bm{\theta}_{\mathrm{ac}}$, AC voltages $\bm{V}_{\mathrm{ac}}$, zero-impedance switch flows $\bm{\xi}_{\mathrm{sw}}$, DC voltages $\bm{V}_{\mathrm{dc}}$, and VSC terminal powers $\bm{x}_{\mathrm{vsc}}$.
+\item[$\bm{F}(\bm{x}),\,\bm{J}(\bm{x})$] Unified hybrid AC/DC mismatch vector ($\mathbb{R}^n$) and exact sparse Jacobian $\partial\bm{F}/\partial\bm{x}\in\mathbb{R}^{n\times n}$.
+\item[$\bm{D}_r,\,\bm{D}_c,\,\tilde{\bm{J}}$] Ruiz diagonal row/column scaling matrices and scaled Jacobian $\tilde{\bm{J}}=\bm{D}_r\bm{J}\bm{D}_c$.
+\item[$\mathcal{K}(\delta)$] Augmented $2n\times 2n$ symmetric quasidefinite (SQD) matrix avoiding explicit $\bm{J}^\top\bm{J}$.
+\item[$\eta_{\mathrm{ac}},\,\eta_{\mathrm{dc}},\,\rho_{\mathrm{fp}}$] Coupled AC/DC loading indices used in Tier~1.
+\item[$\gamma_{\mathrm{stat}},\,\bm{w}^*$] Scaled boundary stationarity ratio and outward boundary normal $\bm{w}^*=\bm{D}_r^2\bm{F}(\bm{x}^*)$.
+\item[$\lambda,\,\lambda_{\max}$] Uniform AC/DC loading factor and calibrated static saddle-node bifurcation (SNB) limit.
+\item[$\bm{u},\,\bm{B}_u,\,\bm{w}_u$] Control vector ($\Delta Q_{\mathrm{vsc}}, \Delta P_{\mathrm{vsc}}$, and AC/DC load shedding $\Delta\bm{P}_L$), control Jacobian $\partial\bm{F}/\partial\bm{u}$, and cost weights.
+\item[$\mu_k,\,\delta_k,\,\delta_{\mathrm{eq},k}$] LM damping parameter ($\delta_k=\sqrt{\mu_k}$) and restoration equality-penalty inverse ($\delta_{\mathrm{eq},k}$).
+\end{IEEEdescription}
+
+\section{Introduction}
+\IEEEPARstart{S}{teady-state} power flow calculation underpins contingency screening, dispatch, and voltage stability assessment in energy management systems (EMS) \cite{stott1974review}. Modern grids increasingly integrate multi-terminal voltage-source converter high-voltage direct-current (VSC-MTDC) links alongside standalone AC and DC subsystems \cite{beerten2012generalized,chai2016unified,fernandez2022linear}. Under stressed conditions, power flow becomes ill-conditioned due to high-$R/X$ feeders, extreme branch impedance ratios, in-service zero-impedance switches \cite{monticelli1993modeling}, series-compensated negative reactances, large phase-shifter angles, generator reactive-power limits triggering PV--PQ switching and limit-induced bifurcation (LIB) \cite{vancutsem1998voltage,zimmerman2011matpower}, poor voltage starts, and loading near or beyond static saddle-node bifurcation (SNB) \cite{ajjarapu1992continuation,simpson2016voltage}.
+
+When standard Newton--Raphson (NR) diverges, operators must answer three coupled questions: (1) whether a physical high-voltage solution exists; (2) if solvable, how to converge quickly on large sparse grids; and (3) if unsolvable, how to adjust VSC controls and loads at minimal cost so standard EMS power flow converges.
+
+Existing methods address these issues separately (Table~\ref{tab:lit_comp}). Optimal multiplier damping \cite{iwamoto1981load} slows near singular points and omits non-quadratic VSC losses. Continuous Newton \cite{milano2009continuous}, high-order \cite{tostado2019high}, and S-iteration schemes \cite{tostado2020siteration} enlarge the convergence region but require multiple sparse factorizations per step. Standard Levenberg--Marquardt (LM) \cite{pourbagher2018nonmonotone} solves normal equations $(\bm{J}^\top\bm{J}+\mu\bm{I})\Delta\bm{x}=-\bm{J}^\top\bm{F}$, squaring the condition number to $\kappa(\bm{J})^2$ and more than doubling fill-in \cite{vanderbei1995symmetric}. Holomorphic embedding (HELM) \cite{rao2016holomorphic} targets pure AC grids and suffers Pad\'e sensitivity on high-$R/X$ feeders, while continuation and homotopy \cite{ajjarapu1992continuation,chiang2018homotopy} are costly for every snapshot. Meanwhile, analytical fixed-point bounds \cite{bolognani2016existence,simpson2016voltage} reject most solvable meshed grids, circuit-based feasibility checks \cite{jereminov2020feasibility} and LMI/OPF models \cite{abolpour2022lmi} remain heavy for fast unified AC/DC loops, and boundary-normal shedding \cite{overbye1994power,overbye1995computation} under-sheds nonlinear hybrid grids without coordinating VSC controls.
+
+\begin{table*}[!t]
+\centering
+\caption{Comparison of Representative Ill-Conditioned Power Flow, Solvability Screening, and Restoration Methods}
+\label{tab:lit_comp}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & Unified AC/DC + VSC & Condition Scaling & Factorizations & Solvability Check & Min-Cost Restoration & Main Limitation \\
+\midrule
+NR-Std \cite{stott1974review,chai2016unified} & Yes & $O(\kappa)$ & Low (4--7) & No & No & Diverges on poor init / neg-$X$ / SNB \\
+NR-Iwamoto \cite{iwamoto1981load} & Partial & $O(\kappa)$ & Low (5--8) & No & No & Stalls near SNB; non-quadratic VSC \\
+CN-RK4 \cite{milano2009continuous,tostado2019high} & Yes & $O(\kappa)$ & Very High (40--80) & No & No & 4 LU solves/step; slow at large $N$ \\
+LM-Normal / HO \cite{pourbagher2018nonmonotone,nocedal2006numerical} & Yes & $O(\kappa^2)$ & Medium (12--25) & No & No & Squares $\kappa(\bm{J})$; $2.1\times$ $\mathrm{nnz}$ fill \\
+Pad\'e-HELM \cite{rao2016holomorphic} & AC mainly & Pad\'e sensitive & High order & Partial & No & Slow/stalls on high-$R/X$; no full MTDC \\
+CPF / Homotopy \cite{ajjarapu1992continuation,chiang2018homotopy} & Yes & $O(\kappa)$ & High (25--50) & Accurate but slow & No & Too costly to run on every snapshot \\
+Analytic Bound \cite{bolognani2016existence,simpson2016voltage} & AC mainly & N/A & Zero & Very conservative & No & High false-unsolvable rate ($>75\%$) \\
+Overbye Sens. \cite{overbye1994power,overbye1995computation} & AC mainly & $O(\kappa^2)$ & Medium & Boundary point & Linear shed only & Under-sheds nonlinear AC/DC; no VSC \\
+\textbf{Proposed Method} & \textbf{Yes (+Zero-$Z$)} & \textbf{Ruiz + SQD $O(\kappa)$} & \textbf{Low (3--5)} & \textbf{Two-tier (100\%)} & \textbf{VSC + Shed KKT} & \textbf{Static model; single-thread LU} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Fast convergence on ill-conditioned grids relies on obtaining a sound physical start, taking well-scaled steps far from the solution, and reusing LU factors near convergence. Accordingly, this paper develops a three-stage method:
+\begin{enumerate}
+    \item \emph{Two-tier solvability check (Section~III):} Linear loading indices select a start, followed by a Ruiz-scaled Newton probe, an augmented SQD boundary test, a local Kantorovich check, and rare homotopy fallback. Proposition~\ref{prop:hybrid_existence} proves zero theoretical false positives under active reactive limits, while unsolvable cases return the boundary point and outward normal.
+    \item \emph{Equilibrated SQD Newton solver with PV--PQ switching (Section~IV):} Combines deferred/memoryless AC/DC initialization, adaptive Ruiz scaling, Zhang--Hager nonmonotone steps with local Shamanskii LU reuse, $2n\times 2n$ SQD-LM with reused-factor SOC, and an outer bidirectional PV--PQ loop with LIB detection.
+    \item \emph{Sparse SQD-KKT restoration (Section~V):} Uses the boundary normal to prioritize VSC controls over smooth-$\ell_1$ load shedding with optional square active-set voltage bounds, a $1.04\times$ interior margin, and standard NR verification.
+\end{enumerate}
+
+\section{Unified Hybrid AC/DC Power Flow Model and Causes of Non-Convergence}
+
+\subsection{Unified Network, Zero-Impedance Switch, and VSC Equations}
+Consider a general electric power network consisting of AC buses $\mathcal{N}_{\mathrm{ac}}$ (Slack, PV, and PQ), DC buses $\mathcal{N}_{\mathrm{dc}}$ (voltage-controlled and load), AC lines and phase-shifting transformers, DC resistive branches, in-service zero-impedance switches $\mathcal{S}_{\mathrm{ac}}, \mathcal{S}_{\mathrm{dc}}$, and $n_{\mathrm{vsc}}$ VSC stations $\mathcal{K}_{\mathrm{vsc}}$. Combining all variables into one state vector covers three grid types within the same formulation and avoids sequential AC/DC divergence under heavy loading \cite{beerten2012generalized,chai2016unified}:
+\begin{equation}
+\bm{x} = \begin{bmatrix} \bm{\theta}_{\mathrm{ac}}^\top & \bm{V}_{\mathrm{ac}}^\top & \bm{\xi}_{\mathrm{sw,ac}}^\top & \bm{V}_{\mathrm{dc}}^\top & \bm{\xi}_{\mathrm{sw,dc}}^\top & \bm{x}_{\mathrm{vsc}}^\top \end{bmatrix}^\top \in \mathbb{R}^n,
+\label{eq:hybrid_state}
+\end{equation}
+where $\bm{\xi}_{\mathrm{sw,ac}}$ and $\bm{\xi}_{\mathrm{sw,dc}}$ are explicit power and current flows across in-service zero-impedance switches \cite{monticelli1993modeling}, and $\bm{x}_{\mathrm{vsc}} = [\dots, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k}, P_{\mathrm{dc},k}, \dots]^\top$ collects converter terminal powers. Pure AC grids are the natural special case $\mathcal{N}_{\mathrm{dc}} = \emptyset, \mathcal{K}_{\mathrm{vsc}} = \emptyset$ ($\bm{x} = [\bm{\theta}_{\mathrm{ac}}^\top, \bm{V}_{\mathrm{ac}}^\top, \bm{\xi}_{\mathrm{sw,ac}}^\top]^\top$); pure DC grids are the special case $\mathcal{N}_{\mathrm{ac}} = \emptyset, \mathcal{K}_{\mathrm{vsc}} = \emptyset$ ($\bm{x} = [\bm{V}_{\mathrm{dc}}^\top, \bm{\xi}_{\mathrm{sw,dc}}^\top]^\top$); hybrid AC/DC grids have all blocks active. All screening, solving, and restoration stages operate directly on the active blocks of \eqref{eq:hybrid_state} without algorithmic changes (for standalone AC or DC grids, VSC controls are empty and restoration optimizes nodal load shedding directly).
+
+In-service substation breakers satisfy linear equipotential equations:
+\begin{equation}
+\theta_{\mathrm{ac},i} - \theta_{\mathrm{ac},j} = 0, \quad V_{\mathrm{ac},i} - V_{\mathrm{ac},j} = 0, \quad V_{\mathrm{dc},d} - V_{\mathrm{dc},l} = 0.
+\label{eq:switch_equipot}
+\end{equation}
+This formulation avoids inserting $O(10^6)$ artificial admittances into the bus admittance matrix. Each VSC station $k\in\mathcal{K}_{\mathrm{vsc}}$ between AC bus $i$ and DC bus $d$ obeys the current-loss balance $P_{\mathrm{ac},k} + P_{\mathrm{dc},k} = r_{1,k}(P_{\mathrm{dc},k}/V_{\mathrm{dc},d})^2 + r_{2,k}(P_{\mathrm{ac},k}^2 + Q_{\mathrm{ac},k}^2)/V_{\mathrm{ac},i}^2$. Multiplying both sides by $V_{\mathrm{ac},i}^2 V_{\mathrm{dc},d}^2$ gives a smooth polynomial loss equation:
+\begin{equation}
+F_{\mathrm{loss},k}(\bm{x}) = (P_{\mathrm{ac},k} + P_{\mathrm{dc},k}) V_{\mathrm{ac},i}^2 V_{\mathrm{dc},d}^2 - r_{1,k} P_{\mathrm{dc},k}^2 V_{\mathrm{ac},i}^2 - r_{2,k}\left(P_{\mathrm{ac},k}^2 + Q_{\mathrm{ac},k}^2\right) V_{\mathrm{dc},d}^2 = 0.
+\label{eq:vsc_loss_pf}
+\end{equation}
+Equation \eqref{eq:vsc_loss_pf} retains the dominant quadratic conduction losses (omitting no-load and non-differentiable linear switching terms \cite{beerten2012generalized} at zero power) so it stays $C^\infty$ everywhere; the voltage floor $V_{\mathrm{fl}}=0.05$~p.u. excludes spurious roots at $V_{\mathrm{ac},i}=0$ or $V_{\mathrm{dc},d}=0$. Combining AC and DC nodal balances with two control-mode equations per converter ($P$--$Q$, $P$--$V$, $V_{\mathrm{dc}}$--$Q$, $P_{\mathrm{dc}}$--$Q$, or droop) yields the square system
+\begin{equation}
+\bm{F}(\bm{x}) = \begin{bmatrix} \Delta\bm{P}_{\mathrm{ac}}(\bm{x})^\top & \Delta\bm{Q}_{\mathrm{ac}}(\bm{x})^\top & \Delta\bm{E}_{\mathrm{sw}}(\bm{x})^\top & \Delta\bm{P}_{\mathrm{dc}}(\bm{x})^\top & \Delta\bm{C}_{\mathrm{vsc}}(\bm{x})^\top \end{bmatrix}^\top = \bm{0},
+\label{eq:unified_pf}
+\end{equation}
+with exact analytical sparse Jacobian $\bm{J}(\bm{x}) = \partial\bm{F}/\partial\bm{x} \in \mathbb{R}^{n\times n}$. A state $\bm{x}^*$ is accepted as a valid physical solution only if $\max(\|\bm{F}(\bm{x}^*)\|_\infty, \|\bm{D}_r\bm{F}(\bm{x}^*)\|_\infty) < \varepsilon_{\mathrm{tol}} = 10^{-8}$ and $\min(\bm{V}_{\mathrm{ac}}^*, \bm{V}_{\mathrm{dc}}^*) > V_{\mathrm{fl}} = 0.05$~p.u.
+
+\emph{Generator Reactive Limits and Bidirectional PV--PQ Switching:} Each online non-slack PV generator $g\in\mathcal{G}_{\mathrm{pv}}$ must obey its reactive capability limits:
+\begin{equation}
+Q_{\min,g} \le Q_g(\bm{x}) \le Q_{\max,g},
+\label{eq:q_limits}
+\end{equation}
+where $Q_g(\bm{x})$ is computed from the AC nodal reactive balance including VSC AC-side injections $Q_{\mathrm{ac},k}$. After an inner power-flow pass converges, any PV generator violating \eqref{eq:q_limits} switches to PQ mode with reactive output fixed at $Q_{\max,g}$ ($s_g=+1$) or $Q_{\min,g}$ ($s_g=-1$). Conversely, a clamped PQ generator returns to PV mode if later switches push its bus voltage past the original setpoint in the opposite direction: $s_g(V_i - V_{\mathrm{set},g}) > \varepsilon_V$ \cite{vancutsem1998voltage,zimmerman2011matpower}. Active limit sets are recorded across passes to prevent switching cycles. If a batch update would repeat an earlier limit set, only the single most violated generator is switched. Between passes, the previous converged solution is mapped directly onto the updated state vector as a warm start, keeping DC, VSC, and unaffected AC variables unchanged. When switching a saturated PV bus to PQ eliminates all real solutions, the grid reaches a limit-induced bifurcation (LIB) \cite{vancutsem1998voltage}.
+
+\subsection{Physical and Numerical Causes of Non-Convergence}
+Standard unified NR diverges on \eqref{eq:unified_pf} mainly for four physical and numerical reasons:
+\begin{enumerate}
+    \item \emph{Jacobian scaling imbalance:} Short cables ($z\sim 10^{-4}$~p.u.), long feeders ($z\sim 1$~p.u.), $O(1)$ switch rows \eqref{eq:switch_equipot}, and VSC equations sit in the same matrix $\bm{J}(\bm{x})$. Row and column norms span $10^5$--$10^8$, which degrades unscaled LU pivoting and step damping.
+    \item \emph{Loss of diagonal dominance and poor initial guesses:} High-$R/X$ feeders strengthen $P$--$V$ and $Q$--$\theta$ coupling. Negative series reactances ($x < 0$) and large phase-shifter angles ($\pm 30^\circ$--$45^\circ$) reverse off-diagonal admittance signs and shrink the NR convergence region. Starting from low voltages ($0.42$--$0.65$~p.u.) or large angle errors ($\pm 60^\circ$), full Newton steps often diverge or land on low-voltage solutions.
+    \item \emph{Condition-number squaring in normal-equation LM:} Near the SNB limit ($\lambda \to \lambda_{\max}$), $\sigma_{\min}(\bm{J}) \to 0$ and $\kappa(\bm{J})$ reaches $10^6$--$10^{10}$. Normal-equation LM forms $\bm{J}^\top\bm{J} + \mu\bm{I}$, squaring the condition number to $\kappa^2 \ge 10^{12}$--$10^{20}$. In double precision ($\epsilon_{\mathrm{mach}}\approx 2.2\times 10^{-16}$), this destroys step accuracy and more than doubles sparse fill-in.
+    \item \emph{Unsolvable snapshots without control guidance:} Beyond $\lambda_{\max}$ or an LIB point, \eqref{eq:unified_pf} has no real solution. Standard solvers stop at the iteration cap without separating numerical failure from physical infeasibility or indicating effective controls.
+\end{enumerate}
+
+Fig.~\ref{fig:triad_arch} summarizes the three-stage procedure addressing these four mechanisms.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig1_triad_architecture.pdf}
+\caption{Three-stage procedure for ill-conditioned hybrid AC/DC power flow (covering standalone AC and DC grids as special cases): Stage~I two-tier solvability check, Stage~II equilibrated SQD-Newton solver with bidirectional PV--PQ switching, and Stage~III sparse SQD-KKT feasibility restoration.}
+\label{fig:triad_arch}
+\end{figure*}
+
+\section{Two-Tier Solvability Criterion}
+
+Online EMS security assessment needs a solvability test that is fast on normal snapshots and accurate on stressed cases, without running full continuation every time. Because analytic fixed-point bounds \cite{bolognani2016existence,simpson2016voltage} are conservative on meshed grids, we combine a linear initial check with numerical verification.
+
+\subsection{Tier 1: Coupled AC/DC Loading Indices and Initial Estimate}
+Linearizing AC nodal equations around the open-circuit voltage $\bm{V}_{\mathrm{ac}}^{(0)} = -\bm{Y}_{LL}^{-1}\bm{Y}_{LS}\bm{V}_S$ ($L$ and $S$ denote non-slack and slack buses) and the DC resistive network around $\bm{V}_{\mathrm{dc}}^{(0)} = -\bm{G}_{LL}^{-1}\bm{G}_{LS}\bm{V}_{\mathrm{dc},S}$ gives two dimensionless loading indices:
+\begin{align}
+\eta_{\mathrm{ac}} &= \left\| \mathrm{diag}\!\left(\bm{V}_{\mathrm{ac}}^{(0)}\right)^{-1} \bm{Y}_{LL}^{-1} \, \mathrm{diag}\!\left(\bm{V}_{\mathrm{ac}}^{(0)}\right)^{-1} \bm{S}_{\mathrm{eff,ac}}^* \right\|_\infty, \label{eq:eta_ac}\\
+\eta_{\mathrm{dc}} &= \left\| \mathrm{diag}\!\left(\bm{V}_{\mathrm{dc}}^{(0)}\right)^{-1} \bm{G}_{LL}^{-1} \, \mathrm{diag}\!\left(\bm{V}_{\mathrm{dc}}^{(0)}\right)^{-1} \bm{P}_{\mathrm{eff,dc}} \right\|_\infty, \label{eq:eta_dc}
+\end{align}
+where $\bm{S}_{\mathrm{eff,ac}}$ and $\bm{P}_{\mathrm{eff,dc}}$ include scheduled VSC injections. Classical contraction bounds \cite{bolognani2016existence} assume pure PQ networks without PV reactive coupling or converter losses. Therefore, Tier~1 never declares a hybrid grid \texttt{SOLVABLE} directly from \eqref{eq:eta_ac}--\eqref{eq:eta_dc}; instead, it runs in $<1.5$~ms to evaluate stress ($\rho_{\mathrm{fp}} = 4\max(\eta_{\mathrm{ac}}, \eta_{\mathrm{dc}})$), build $\bm{x}^{(0)}$, and pass the initial point to Tier~2.
+
+\subsection{Tier 2: Equilibrated Probe, SQD Boundary Test, and Regularity Check}
+Every hybrid snapshot enters Tier~2 for explicit residual and regularity verification:
+\begin{enumerate}
+    \item \emph{Tier 2A (Equilibrated Newton probe):} Starting from $\bm{x}^{(0)}$ (or the given state when $n \ge 400$ or when its initial residual is smaller on non-degraded starts), the solver runs up to $K_{\mathrm{probe}} = 10$ Ruiz-scaled nonmonotone Newton iterations with Shamanskii factor reuse (Section~IV). Any iterate satisfying $\|\bm{F}(\hat{\bm{x}})\|_\infty < \varepsilon_{\mathrm{tol}}$, $\hat{\bm{x}} \in \Omega_{\mathrm{phys}}$, and active reactive limits undergoes a local regularity check. Reusing the already-factored Ruiz-scaled LU of $\tilde{\bm{J}}(\hat{\bm{x}}) = \bm{D}_r\bm{J}(\hat{\bm{x}})\bm{D}_c$, we compute one scaled Newton step $\Delta\tilde{\bm{x}}_0 = -\tilde{\bm{J}}(\hat{\bm{x}})^{-1}\tilde{\bm{F}}(\hat{\bm{x}})$ and one chord step $\Delta\tilde{\bm{x}}_1 = -\tilde{\bm{J}}(\hat{\bm{x}})^{-1}\tilde{\bm{F}}(\hat{\bm{x}} + \bm{D}_c\Delta\tilde{\bm{x}}_0)$, verifying nonsingularity and the empirical local curvature ratio $h_{\mathrm{est}} = \|\Delta\tilde{\bm{x}}_1\|_\infty / \max(2\|\Delta\tilde{\bm{x}}_0\|_\infty, 10^{-16}) < 1/2$ before returning \texttt{SOLVABLE}.
+    \item \emph{Tier 2B (SQD boundary-stationarity test):} If Tier~2A stalls with $\|\bm{F}(\bm{x}_k)\|_\infty \ge 10^{-4}$, the algorithm runs the augmented SQD-LM stage (Section~IV-C) to minimize $\tilde{\Phi}(\bm{x}) = \frac{1}{2}\|\bm{D}_r\bm{F}(\bm{x})\|_2^2$. At the nearest point $\bm{x}^*$ on the solvability boundary, the first-order condition $\tilde{\bm{J}}(\bm{x}^*)^\top \tilde{\bm{F}}(\bm{x}^*) = \bm{0}$ holds while $\|\tilde{\bm{F}}(\bm{x}^*)\|_2 > 0$ \cite{overbye1994power}. We evaluate the dimensionless stationarity ratio
+    \begin{equation}
+    \gamma_{\mathrm{stat}}(\bm{x}^*) = \frac{\left\|\tilde{\bm{J}}(\bm{x}^*)^\top \tilde{\bm{F}}(\bm{x}^*)\right\|_2}{\max\!\left(\left\|\tilde{\bm{J}}(\bm{x}^*)\right\|_F \|\tilde{\bm{F}}(\bm{x}^*)\|_2 / \sqrt{n},\, \|\tilde{\bm{F}}(\bm{x}^*)\|_2,\, 10^{-12}\right)}.
+    \label{eq:gamma_stat}
+    \end{equation}
+    If the objective stagnates over at least two accepted steps ($\Delta\tilde{\Phi}/\tilde{\Phi} < 10^{-4}$) with $\gamma_{\mathrm{stat}} < 5\times 10^{-3}$ and $\|\bm{F}(\bm{x}^*)\|_\infty > 10^{-4}$, Tier~2B classifies the operating point as \texttt{UNSOLVABLE}. It exports $\bm{x}^*$ and the outward boundary normal
+    \begin{equation}
+    \bm{w}^* = \bm{D}_r^2 \bm{F}(\bm{x}^*) \in \mathbb{R}^n,
+    \label{eq:boundary_normal}
+    \end{equation}
+    which Section~V uses directly via \eqref{eq:boundary_normal} with no extra factorization.
+\end{enumerate}
+
+If Tier~2B neither converges nor reaches a stationary boundary point, an adaptive homotopy check traces $\lambda\in[0,1]$ to determine $\lambda_{\max}$. In Section~VI-C, this fallback is needed on only 2 of 150 cases (1.3\%).
+
+\subsection{Theoretical Analysis: Zero False Positives}
+In EMS operation, misclassifying an unsolvable state as solvable (a false positive) is much more harmful than a conservative rejection. Because Tier~1 never bypasses nonlinear verification, every \texttt{SOLVABLE} verdict is backed by an explicit state $\hat{\bm{x}}$ and a local regularity check.
+
+\begin{proposition}[Existence of a Physically Admissible Solution]
+\label{prop:hybrid_existence}
+Let $\Omega_{\mathrm{phys}} = \{\bm{x}\in\mathbb{R}^n : V_{\mathrm{ac},i} > V_{\mathrm{fl}},\, V_{\mathrm{dc},j} > V_{\mathrm{fl}}\}$ denote the admissible positive-voltage domain for the active generator reactive-limit set. Whenever the two-tier criterion of Section~III-B returns \texttt{SOLVABLE} at a locally regular candidate $\hat{\bm{x}}\in\Omega_{\mathrm{phys}}$ satisfying $h_K = \beta^2 L_J \varepsilon_{\mathrm{tol}} < 1/2$ and $\mathcal{B}_{\bm{D}_c}(\hat{\bm{x}}, r^*) \subset \Omega_{\mathrm{phys}}$ with $r^* = (1 - \sqrt{1 - 2h_K})/(\beta L_J)$, there exists a unique physically admissible power-flow solution $\bm{x}^* \in \Omega_{\mathrm{phys}}$ satisfying $\bm{F}(\bm{x}^*) = \bm{0}$. Under these regularity conditions, the theoretical false-positive rate is zero ($\mathrm{FP}=0$).
+\end{proposition}
+\begin{IEEEproof}
+We establish the result in four steps.
+
+\emph{Step 1 (Smoothness and local Lipschitz Jacobian):} On $\Omega_{\mathrm{phys}}$, AC nodal balances are trigonometric polynomials in $(\bm{\theta}_{\mathrm{ac}}, \bm{V}_{\mathrm{ac}})$, DC balances and switch constraints \eqref{eq:switch_equipot} are polynomial, and \eqref{eq:vsc_loss_pf} is a degree-six polynomial in $(\bm{V}_{\mathrm{ac}}, \bm{V}_{\mathrm{dc}}, \bm{x}_{\mathrm{vsc}})$. Thus $\bm{F}$ is $C^\infty$ on $\Omega_{\mathrm{phys}}$, and $\bm{J}(\bm{x})$ is locally Lipschitz around every interior point.
+
+\emph{Step 2 (Constructive candidate and scaled first step):} Because Tier~1 only selects a start, every \texttt{SOLVABLE} output comes from Tier~2A, Tier~2B, or homotopy fallback and yields an explicit candidate $\hat{\bm{x}} \in \Omega_{\mathrm{phys}}$ with $\max(\|\bm{F}(\hat{\bm{x}})\|_\infty, \|\bm{D}_r\bm{F}(\hat{\bm{x}})\|_\infty) < \varepsilon_{\mathrm{tol}}$ and nonsingular $\tilde{\bm{J}}(\hat{\bm{x}}) = \bm{D}_r\bm{J}(\hat{\bm{x}})\bm{D}_c$. In scaled coordinates $\tilde{\bm{x}} = \bm{D}_c^{-1}\bm{x}$ and $\tilde{\bm{F}}(\tilde{\bm{x}}) = \bm{D}_r\bm{F}(\bm{D}_c\tilde{\bm{x}})$ at $\tilde{\bm{x}}_0 = \bm{D}_c^{-1}\hat{\bm{x}}$, let $\beta = \|\tilde{\bm{J}}(\hat{\bm{x}})^{-1}\|_\infty < \infty$ and let $L_J < \infty$ be the local Lipschitz constant of $\tilde{\bm{J}}$. The first scaled Newton step obeys $\|\Delta\tilde{\bm{x}}_0\|_\infty = \|\tilde{\bm{J}}(\hat{\bm{x}})^{-1}\tilde{\bm{F}}(\tilde{\bm{x}}_0)\|_\infty \le \beta \varepsilon_{\mathrm{tol}}$.
+
+\emph{Step 3 (Existence, uniqueness, and quadratic convergence):} Since $h_K = \beta^2 L_J \varepsilon_{\mathrm{tol}} < 1/2$, Step~2 gives $\beta L_J \|\Delta\tilde{\bm{x}}_0\|_\infty \le h_K < 1/2$. By the Newton--Kantorovich theorem \cite{nocedal2006numerical}, the undamped scaled Newton sequence from $\tilde{\bm{x}}_0$ stays inside the closed ball $\mathcal{B}(\tilde{\bm{x}}_0, r^*)$ of radius $r^* = (1 - \sqrt{1 - 2h_K})/(\beta L_J) \approx \beta\varepsilon_{\mathrm{tol}}$ and converges quadratically to a unique zero $\tilde{\bm{x}}^*$ of $\tilde{\bm{F}}$.
+
+\emph{Step 4 (Physical admissibility, limit consistency, and $\mathrm{FP}=0$):} Mapping back gives $\bm{x}^* = \bm{D}_c\tilde{\bm{x}}^* \in \mathcal{B}_{\bm{D}_c}(\hat{\bm{x}}, r^*) \subset \Omega_{\mathrm{phys}}$ with $\bm{F}(\bm{x}^*) = \bm{D}_r^{-1}\tilde{\bm{F}}(\tilde{\bm{x}}^*) = \bm{0}$, since $\bm{D}_r$ is positive diagonal. When reactive limits \eqref{eq:q_limits} are enforced, the outer loop accepts \texttt{SOLVABLE} only when all PV units satisfy \eqref{eq:q_limits} and all clamped PQ units satisfy $s_g(V_i - V_{\mathrm{set},g}) \le \varepsilon_V$. Since an unsolvable operating point admits no such $\bm{x}^*$, it cannot output \texttt{SOLVABLE}, giving $\mathrm{FP}=0$.
+\end{IEEEproof}
+Because exact global $L_J$ bounds are costly online, Tier~2A verifies regularity via the chord-to-step proxy $h_{\mathrm{est}} < 1/2$ (which asymptotically equals $h_K/2$ as $\|\Delta\tilde{\bm{x}}_0\|_\infty \to 0$). Proposition~\ref{prop:hybrid_existence} guarantees local existence in $\Omega_{\mathrm{phys}}$, while high-voltage branch selection is guided by Section~IV-A and verified against unloaded homotopy across all 105 cases in Section~VI-B.
+
+\section{Equilibrated SQD Newton Power Flow Solver}
+
+To converge reliably and quickly on ill-conditioned hybrid grids, the solver first builds a linear physical voltage estimate, then takes well-scaled nonmonotone steps with sparse LU reuse, and finishes with two undamped Newton steps near the solution.
+
+\subsection{Coupled AC/DC Linear Initialization}
+Flat starts or degraded EMS states ($V_{\mathrm{ac}}\approx 0.5$~p.u., $|\theta|\approx 60^\circ$) lie far from the high-voltage operating point. Before forming the nonlinear Jacobian, the solver builds an initial estimate $\bm{x}^{(0)}$ via two decoupled linear solves (three fixed-point sweeps each):
+\begin{enumerate}
+    \item \emph{AC complex admittance sweep:} High-admittance tie couplings represent in-service AC switches during initialization. The reduced AC network solves $\bm{Y}_{LL}\bm{V}_L^{(m+1)} = \bm{I}_L(\bm{V}_L^{(m)}) - \bm{Y}_{LS}\bm{V}_S$, where $I_{L,i}^{(m)} = (S_{\mathrm{inj},i} + S_{\mathrm{vsc},i})^* / (V_{L,i}^{(m)})^*$ and PV voltage magnitudes are reset to $V_{\mathrm{set},i}$ after each sweep ($m=0,1,2$). One sparse LU factorization of $\bm{Y}_{LL}$ is reused across all sweeps.
+    \item \emph{DC conductance sweep and VSC alignment:} Solving the symmetric positive definite DC system $\bm{G}_{LL}\bm{V}_{\mathrm{dc},L}^{(m+1)} = \bm{I}_{\mathrm{dc},L}(\bm{V}_{\mathrm{dc},L}^{(m)}) - \bm{G}_{LS}\bm{V}_{\mathrm{dc},S}$ updates DC voltages. Converter powers $\bm{x}_{\mathrm{vsc}}^{(0)}$ are initialized from scheduled setpoints and \eqref{eq:vsc_loss_pf}, and switch flows start at zero.
+\end{enumerate}
+Initial voltages are clamped to $[0.50, 1.35]$~p.u. to avoid low-voltage undershoot. Initialization is scheduled by start quality and grid size: on normal starts ($|V-1| \le 0.18$~p.u. and $|\theta|\le 0.25$~rad), linear initialization is deferred on large grids ($n \ge 400$) or low-mismatch starts (with automatic high-voltage verification if $\min V < 0.62$~p.u.), while small-to-medium high-mismatch cases ($n < 400$, $\|\bm{F}(\bm{x}_{\mathrm{init}})\|_\infty > 1.2$) compare $\|\bm{F}(\bm{x}^{(0)})\|_\infty$ against $\|\bm{F}(\bm{x}_{\mathrm{init}})\|_\infty$. On degraded starts, the solver builds both $\bm{x}^{(0)}$ and a clean flat start $\bm{x}_{\mathrm{flat}}$ and orders them by initial residual, ensuring both high-voltage branch locking on stressed small grids and fast convergence on large degraded grids.
+
+\subsection{Adaptive Ruiz Scaling, Nonmonotone Steps, and Local Factor Reuse}
+At iteration $k$, the solver checks the row--column infinity-norm spread of $\bm{J}_k$: when the spread exceeds $20$, three sweeps of Ruiz $\ell_\infty$ row--column scaling \cite{ruiz2001scaling} balance short cables, switch constraints, and converter rows:
+\begin{equation}
+\tilde{\bm{J}}_k = \bm{D}_r \bm{J}_k \bm{D}_c, \qquad \tilde{\bm{F}}_k = \bm{D}_r \bm{F}_k.
+\label{eq:ruiz}
+\end{equation}
+Otherwise $\bm{J}_k$ is factored directly without copying. Solving $\tilde{\bm{J}}_k \Delta\tilde{\bm{x}}_k = -\tilde{\bm{F}}_k$ by sparse COLAMD LU yields $\Delta\bm{x}_k = \bm{D}_c \Delta\tilde{\bm{x}}_k$.
+
+Depending on $\|\bm{F}_k\|_\infty$, the iteration uses two regimes:
+\begin{enumerate}
+    \item \emph{Far from the solution ($\|\bm{F}_k\|_\infty \ge 0.08$):} A step limit keeps all AC and DC voltages above $V_{\mathrm{fl}} = 0.05$~p.u. and restricts angle changes to $\Delta\theta_{\max} = 0.65$~rad. The first full-step trial assembles $(\bm{F}, \bm{J})$ jointly to avoid redundant assembly on the next step; upon overshoot, quadratic interpolation backtracking is combined with the Zhang--Hager nonmonotone line search \cite{zhang2004nonmonotone}:
+    \begin{equation}
+    C_k = \frac{\eta_{\mathrm{zh}} Q_{k-1} C_{k-1} + \Phi(\bm{x}_k)}{Q_k}, \quad Q_k = \eta_{\mathrm{zh}} Q_{k-1} + 1,
+    \label{eq:zhang_hager}
+    \end{equation}
+    with $\Phi(\bm{x}) = \frac{1}{2}\|\bm{F}(\bm{x})\|_2^2$ and $\eta_{\mathrm{zh}} = 0.85$.
+    \item \emph{Near the solution ($\|\bm{F}_k\|_\infty < 0.08$):} Once inside the local basin, line-search damping is disabled for a full Newton update, followed by up to four Shamanskii chord sub-steps reusing the already-factored LU of $\tilde{\bm{J}}_k$ while $\|\bm{F}\|_\infty$ contracts by $r_{\mathrm{sub}} < 0.30$, driving $\|\bm{F}\|_\infty$ to $10^{-11}$--$10^{-14}$ without extra factorizations.
+\end{enumerate}
+
+\subsection{Augmented SQD Levenberg--Marquardt and Second-Order Correction}
+If Stage~1 hits a singular pivot, voltage floor, or five stalled steps, the solver switches to a regularized LM stage. Rather than forming normal equations $(\tilde{\bm{J}}^\top\tilde{\bm{J}} + \mu\bm{I})\Delta\tilde{\bm{x}} = -\tilde{\bm{J}}^\top\tilde{\bm{F}}$, we introduce $\bm{r} = \delta^{-1}(\tilde{\bm{F}} + \tilde{\bm{J}}\Delta\tilde{\bm{x}})$ with $\delta = \sqrt{\mu} > 0$ and solve the equivalent $2n\times 2n$ symmetric quasidefinite (SQD) system \cite{vanderbei1995symmetric}:
+\begin{equation}
+\underbrace{\begin{bmatrix} \delta \bm{I}_n & \tilde{\bm{J}}_k \\ \tilde{\bm{J}}_k^\top & -\delta \bm{I}_n \end{bmatrix}}_{\mathcal{K}_k(\delta)}
+\begin{bmatrix} \bm{r}_k \\ \Delta\tilde{\bm{x}}_k \end{bmatrix}
+=
+\begin{bmatrix} -\tilde{\bm{F}}_k \\ \bm{0} \end{bmatrix}.
+\label{eq:sqd_system}
+\end{equation}
+Using \eqref{eq:sqd_system} gives three numerical advantages:
+\begin{enumerate}
+    \item \emph{No condition-number squaring:} From the SVD $\tilde{\bm{J}}_k = \bm{U}\bm{\Sigma}\bm{V}^\top$, transforming $\mathcal{K}_k(\delta)$ by $\mathrm{diag}(\bm{U}, \bm{V})$ yields $n$ symmetric $2\times 2$ blocks with eigenvalues $\pm\sqrt{\sigma_i^2 + \delta^2}$. Hence $\kappa_2(\mathcal{K}_k(\delta)) = \sqrt{\sigma_1^2+\delta^2}/\sqrt{\sigma_n^2+\delta^2}$, which is the square root of the normal-equation condition number.
+    \item \emph{Preserved sparsity and single symbolic ordering:} The upper triangle of $\mathcal{K}_k(\delta)$ has $\mathrm{nnz}(\tilde{\bm{J}}_k) + 2n$ nonzeros (less than half of $\mathrm{nnz}(\bm{J}^\top\bm{J})$), and its sparsity pattern stays fixed across iterations and damping updates. With Intel MKL PARDISO (\texttt{mtype=-2}) \cite{schenk2004pardiso} (or sparse LU fallback), symbolic ordering runs only once per grid.
+    \item \emph{Second-order correction (SOC) reusing the factored matrix:} On curved high-$R/X$ or near-SNB paths, a trial step $\bm{x}_k + \Delta\bm{x}_k$ can overshoot. Before shrinking the damping radius and re-factoring, we evaluate $\tilde{\bm{F}}_{\mathrm{soc}} = \bm{D}_r\bm{F}(\bm{x}_k + \Delta\bm{x}_k)$ and perform one extra back-substitution with the already-factored $\mathcal{K}_k(\delta)$:
+    \begin{equation}
+    \mathcal{K}_k(\delta) \begin{bmatrix} \bm{r}_{\mathrm{soc}} \\ \Delta\tilde{\bm{x}}_{\mathrm{soc}} \end{bmatrix} = \begin{bmatrix} -\tilde{\bm{F}}_{\mathrm{soc}} \\ \bm{0} \end{bmatrix},
+    \label{eq:sqd_soc}
+    \end{equation}
+    giving $\Delta\bm{x}_k^{\mathrm{tot}} = \Delta\bm{x}_k + \bm{D}_c\Delta\tilde{\bm{x}}_{\mathrm{soc}}$. The damping parameter $\mu_k$ follows Nielsen's update \cite{nielsen1999damping}:
+    \begin{equation}
+    \rho_k = \frac{\tilde{\Phi}(\bm{x}_k) - \tilde{\Phi}(\bm{x}_k + \Delta\bm{x})}{\frac{1}{2}\Delta\tilde{\bm{x}}^\top(\mu_k\Delta\tilde{\bm{x}} - \tilde{\bm{J}}_k^\top\tilde{\bm{F}}_k)},
+    \label{eq:nielsen_rho}
+    \end{equation}
+    with $\mu_{k+1} = \mu_k\max(\frac{1}{3}, 1 - (2\rho_k - 1)^3)$ when $\rho_k > 0$. Once $\|\bm{F}\|_\infty < 10^{-2}$, control returns to two undamped Newton steps.
+\end{enumerate}
+
+If SQD-LM stalls at a nonzero residual, an adaptive homotopy $\bm{H}(\bm{x}, t) = \bm{F}(\bm{x}; t) = \bm{0}$ scales AC/DC loads and VSC powers from $t=0$ to $t=1$, either converging at $t=1$ or returning $\lambda_{\max}$. Differentiating $\tilde{\Phi}(\bm{x}) = \frac{1}{2}\bm{F}(\bm{x})^\top\bm{D}_r^2\bm{F}(\bm{x})$ at any nonzero stationary point $\bm{x}^*$ also verifies $\bm{J}(\bm{x}^*)^\top\bm{w}^* = \bm{0}$ for $\bm{w}^* = \bm{D}_r^2\bm{F}(\bm{x}^*)$. Algorithm~\ref{alg:espr} summarizes the procedure.
+
+\begin{algorithm}[!t]
+\caption{Equilibrated SQD Newton Hybrid AC/DC Power Flow Solver}
+\label{alg:espr}
+\begin{algorithmic}[1]
+\Require Hybrid network $\bm{F}(\bm{x})$, initial state $\bm{x}_{\mathrm{init}}$, tolerance $\varepsilon_{\mathrm{tol}}=10^{-8}$.
+\State Build AC/DC linear estimate $\bm{x}^{(0)}$ (deferred on normal starts with $n \ge 400$ or low mismatch; on degraded starts order $\bm{x}^{(0)}$ and clean flat start by residual).
+\State \textbf{Stage 1 (Adaptive Ruiz Nonmonotone NR + Local Shamanskii):} Set $k \leftarrow 0$.
+\While{$k \le K_{\mathrm{nr}}$}
+    \State Evaluate $\bm{F}_k, \bm{J}_k$; if $\max(\|\bm{F}_k\|_\infty, \|\bm{D}_r\bm{F}_k\|_\infty) < \varepsilon_{\mathrm{tol}}$ and $\min V > V_{\mathrm{fl}}$, \Return $\bm{x}_k$.
+    \State If norm spread $>20$, apply 3-sweep Ruiz scaling \eqref{eq:ruiz}; factorize $\tilde{\bm{J}}_k$ (COLAMD LU) and solve $\Delta\bm{x}_k=\bm{D}_c\Delta\tilde{\bm{x}}_k$.
+    \If{$\|\bm{F}_k\|_\infty \le 0.08$ and full step is voltage-safe}
+        \State Take full undamped step $\bm{x}_{k+1}\leftarrow\bm{x}_k+\Delta\bm{x}_k$; if $\|\bm{F}\|_\infty$ drops by $>45\%$, run up to 4 Shamanskii sub-steps reusing LU while $r_{\mathrm{sub}}<0.30$.
+    \Else
+        \State Apply voltage/angle limits, joint $(\bm{F},\bm{J})$ full-step trial, and quadratic backtracking with Zhang--Hager search \eqref{eq:zhang_hager}.
+    \EndIf
+    \State Switch to Stage 2 on singular pivot or 5-step stall; set $k \leftarrow k+1$.
+\EndWhile
+\State \textbf{Stage 2 (Augmented SQD-LM + SOC):} Run one symbolic analysis of $\mathcal{K}(\delta)$ \eqref{eq:sqd_system}; iterate SQD solves with SOC \eqref{eq:sqd_soc} and Nielsen damping \eqref{eq:nielsen_rho} until $\|\bm{F}\|_\infty<10^{-2}$ (then run undamped steps) or \eqref{eq:gamma_stat} triggers.
+\State \textbf{Stage 3 (Adaptive Homotopy):} If unresolved, trace loading $t:0\to 1$ to converge or output $\lambda_{\max}$.
+\State \textbf{Outer PV--PQ Loop (when reactive limits active):} Check \eqref{eq:q_limits} and release $s_g(V_i - V_{\mathrm{set},g}) > \varepsilon_V$; warm-map converged state and repeat until limit-consistent or LIB detected.
+\end{algorithmic}
+\end{algorithm}
+
+\section{Minimum-Cost Feasibility Restoration}
+
+When the solvability check identifies an unsolvable operating point ($\lambda > \lambda_{\max}$), operators need a low-cost corrective adjustment that moves the grid back inside the solvable region with sufficient margin.
+
+\subsection{Tiered Control Cost Model}
+Unlike AC-only load shedding \cite{overbye1995computation}, hybrid AC/DC grids can adjust VSC setpoints before curtailing loads. Define the bounded control vector:
+\begin{equation}
+\bm{u} = \begin{bmatrix} \Delta\bm{Q}_{\mathrm{vsc}}^\top & \Delta\bm{P}_{\mathrm{vsc}}^\top & \Delta\bm{P}_{L,\mathrm{ac}}^\top & \Delta\bm{P}_{L,\mathrm{dc}}^\top \end{bmatrix}^\top \in [\bm{u}_{\min}, \bm{u}_{\max}],
+\label{eq:ctrl_vec}
+\end{equation}
+where $\Delta Q_{\mathrm{vsc},k}$ and $\Delta P_{\mathrm{vsc},k}$ adjust converter reactive and active setpoints within station ratings, while $\Delta P_{L,\mathrm{ac},i} \ge 0$ (constant power factor $\Delta Q_{L,i} = \frac{Q_{L,i}}{P_{L,i}}\Delta P_{L,i}$) and $\Delta P_{L,\mathrm{dc},d} \ge 0$ represent AC and DC load shedding.
+
+Control priorities use diagonal weights $\bm{w}_u$: $w_Q = 0.25$ for VSC reactive support, $w_P = 1.0$ for VSC active redispatch, and $w_{\mathrm{shed}} = 10.0$ for load shedding. To focus curtailment on a few sensitive buses rather than spreading it across the network, we combine quadratic converter costs with a smooth-$\ell_1$ (pseudo-Huber) load-shedding penalty:
+\begin{equation}
+\min_{\bm{x},\,\bm{u}} \; \Psi(\bm{u}) = \frac{1}{2}\sum_{j\in\mathcal{U}_{\mathrm{vsc}}} w_j u_j^2 + \sum_{j\in\mathcal{U}_{\mathrm{shed}}} w_j \tau_s \left(\sqrt{1 + \left(\frac{u_j}{\tau_s}\right)^2} - 1\right),
+\label{eq:rest_obj}
+\end{equation}
+subject to power-flow equalities and operating limits:
+\begin{equation}
+\bm{F}(\bm{x}, \bm{u}) = \bm{0}, \qquad \bm{u}_{\min} \le \bm{u} \le \bm{u}_{\max}, \qquad V_{\mathrm{ac}}, V_{\mathrm{dc}} \ge V_{\mathrm{safe}}.
+\label{eq:rest_con}
+\end{equation}
+Setting $\tau_s = 0.12$~p.u. bounds the iteratively reweighted stiffness $w_j^{\mathrm{eff}}(u_j) = w_j / \sqrt{(u_j/\tau_s)^2 + 1} \le w_j$ at $u_j=0$, avoiding singular weights while keeping load shedding sparse.
+
+\subsection{Sensitivity Initialization and Sparse SQD-KKT Solution}
+The restoration problem \eqref{eq:rest_obj}--\eqref{eq:rest_con} is solved in two steps:
+\begin{enumerate}
+    \item \emph{Boundary-normal sensitivity initialization:} Using $\bm{x}^*$ and $\bm{w}^* = \bm{D}_r^2\bm{F}(\bm{x}^*)$ from Section~III, the first-order sensitivity of $\tilde{\Phi}(\bm{x}^*)$ to control $u_j$ is
+    \begin{equation}
+    s_j = \left(\bm{B}_u^\top \bm{w}^*\right)_j = \left(\frac{\partial \bm{F}(\bm{x}^*, \bm{0})}{\partial u_j}\right)^\top \bm{w}^*.
+    \label{eq:sens_vec}
+    \end{equation}
+    Ranking $s_j / w_j$ from \eqref{eq:sens_vec} identifies the most effective VSC controls and load buses in \eqref{eq:ctrl_vec}. The initial guess $\bm{u}^{(0)}$ moves along the cost-weighted negative sensitivity direction and is capped at $25\%$ of local shedding bounds.
+    \item \emph{Sparse SQD-KKT iteration and verification:} Let $\bm{H}_{u,k} = \mathrm{diag}(\bm{w}_u^{\mathrm{eff}}(\bm{u}_k))$ be the smooth-$\ell_1$ diagonal Hessian on $\bm{u}$. Minimizing the regularized Gauss--Newton subproblem $\frac{1}{2\delta_{\mathrm{eq},k}}\|\bm{D}_r(\bm{F}_k+\bm{J}_k\Delta\bm{x}+\bm{B}_{u,k}\Delta\bm{u})\|_2^2 + \frac{\delta_x^2}{2}\|\Delta\bm{x}\|_2^2 + \nabla_{\bm{u}}\Psi(\bm{u}_k)^\top\Delta\bm{u} + \frac{1}{2}\Delta\bm{u}^\top\bm{H}_{u,k}\Delta\bm{u}$ (omitting second-order constraint Hessians) via auxiliary multiplier $\bm{\nu}_k = -\delta_{\mathrm{eq},k}^{-1}\bm{D}_r(\bm{F}_k+\bm{J}_k\Delta\bm{x}_k+\bm{B}_{u,k}\Delta\bm{u}_k)$ yields one sparse $(2n+m_u)\times(2n+m_u)$ SQD-KKT system per iteration:
+    \begin{equation}
+    \begin{bmatrix}
+    \delta_{\mathrm{eq},k} \bm{I}_n & \bm{D}_r \bm{J}_k & \bm{D}_r \bm{B}_{u,k} \\
+    \bm{J}_k^\top \bm{D}_r & -\delta_x^2 \bm{I}_n & \bm{0} \\
+    \bm{B}_{u,k}^\top \bm{D}_r & \bm{0} & -\bm{H}_{u,k}
+    \end{bmatrix}
+    \begin{bmatrix} \bm{\nu}_k \\ \Delta\bm{x}_k \\ \Delta\bm{u}_k \end{bmatrix}
+    =
+    \begin{bmatrix} -\bm{D}_r \bm{F}_k \\ \bm{0} \\ \nabla_{\bm{u}}\Psi(\bm{u}_k) \end{bmatrix},
+    \label{eq:sqd_kkt}
+    \end{equation}
+    followed by box projection onto $[\bm{u}_{\min}, \bm{u}_{\max}]$. When an explicit lower voltage limit $V_{\mathrm{safe}} > 0$ in \eqref{eq:rest_con} is enabled and $m_v$ buses violate $V_i < V_{\mathrm{safe}}$, we append $m_v$ auxiliary voltage-penalty multipliers $\bm{\nu}_v$ with diagonal block $\delta_v \bm{I}_{m_v}$ ($\delta_v = 1/w_v$) and coupling rows $\bm{E}_v \Delta\bm{x}_k = \bm{V}_{\mathrm{safe}} - \bm{V}_{\mathrm{viol},k}$ to the top block of \eqref{eq:sqd_kkt}, preserving a square $(2n+m_u+m_v)\times(2n+m_u+m_v)$ SQD system. Because operating right on the SNB boundary ($\lambda = \lambda_{\max}$) leaves standard NR ill-conditioned, the final control vector is scaled by $1.04\times$ to step inside the solvable region, and post-restoration convergence is checked with both plain standard NR and the proposed solver.
+\end{enumerate}
+
+\section{Case Studies}
+
+\subsection{Test Systems and Experimental Setup}
+All tests run in Python~3.11.6 (NumPy~2.2.6, SciPy~1.17.1, Intel MKL~2.9.0 PARDISO) on a 20-core Windows~10 workstation, sharing identical $\bm{F}(\bm{x})$, $\bm{J}(\bm{x})$, and stopping criteria ($\|\bm{F}(\bm{x}^*)\|_\infty < 10^{-8}$, $\min(\bm{V}_{\mathrm{ac}}^*, \bm{V}_{\mathrm{dc}}^*) > 0.05$~p.u.). Five hybrid benchmarks are calibrated by homotopy and 7-step bisection: \texttt{H-IEEE14-MTDC4} (14 AC + 4 DC, 3 VSCs, $\lambda_{\max}=3.69727$), \texttt{H-IEEE30-MTDC6} (30+6, 4 VSCs, $3.20064$), \texttt{H-IEEE33-DC8} (33 radial high-$R/X$ AC + 8 DC, 3 VSCs, $2.93976$), \texttt{H-IEEE57-MTDC8} (57+8, 5 VSCs, $1.10155$), and \texttt{H-IEEE118-MTDC12} (118+12, 6 VSCs with explicit switches, $1.25314$). From these grids we build \textbf{105 solvable cases} across Cat0 Normal (5), Cat1 High-$R/X$ up to $6\times$ (20), Cat2 $10^4$ impedance ratio with switches (15), Cat3 negative reactance and $\pm 35^\circ$ phase shifters (15), Cat4 near-SNB $0.90\text{--}0.985\,\lambda_{\max}$ (20), Cat5 poor starts $V\in[0.42,0.65]$~p.u., $\theta\in[-62^\circ,62^\circ]$ (15), and Cat6 compound stress (15), plus \textbf{45 unsolvable cases} ($1.04\text{--}1.30\,\lambda_{\max}$) and synthetic grids from 300 to 8,000 buses (558--14,606 states). Seven unified solvers are compared: \texttt{NR-Std} \cite{stott1974review,chai2016unified}, \texttt{NR-Iwamoto} \cite{iwamoto1981load}, \texttt{CN-RK4} \cite{milano2009continuous}, \texttt{LM-Normal} \cite{nocedal2006numerical}, \texttt{LM-NM-HO} \cite{pourbagher2018nonmonotone}, \texttt{CPF-Unified} \cite{ajjarapu1992continuation}, and the proposed solver.
+
+\subsection{Experiment 1 \& 2: Solver Comparison and Five-Stage Ablation}
+Table~\ref{tab:exp1_main} and Fig.~\ref{fig:exp1_comp} summarize the 105-case comparison (wall-clock times measured after warm-up). \texttt{NR-Std} fails on 13 cases (87.62\%, dropping to 53.3\% on Cat3 and 60.0\% on Cat6), \texttt{NR-Iwamoto} stalls at 60.0\% on Cat6, \texttt{CN-RK4} needs 68.3 factorizations, \texttt{LM-Normal} needs 14.2 factorizations (16.22~ms median), \texttt{LM-NM-HO} overshoots on switch/VSC rows (80.95\%), and \texttt{CPF-Unified} misses 9 hard cases (34.26~ms median). The proposed solver achieves \textbf{105/105 (100.00\%)} in \textbf{6.12~ms mean / 5.22~ms median} using only \textbf{5.01 factorizations} (lower mean time and fewer factorizations than \texttt{NR-Std}; $3.11\times$--$6.90\times$ faster in median time than \texttt{LM-Normal}, \texttt{CPF-Unified}, and \texttt{CN-RK4}). On small grids (Tables~\ref{tab:exp1_main} and \ref{tab:exp_qlim}), median wall-clock time slightly exceeds \texttt{NR-Std} (5.22 vs. 3.89~ms; 13.76 vs. 10.76~ms) due to Python-level scaling/check overhead, which vanishes on large grids where fewer factorizations dominate (Table~\ref{tab:exp6_scale}). Against unloaded homotopy ($t:0\to 1$), 93 of 96 homotopy-converged cases match within $10^{-4}$~p.u., two $10^4$-ratio cases match within $1.1\times 10^{-3}$~p.u. ($V_{\min}\ge 0.905$~p.u.), and on base \texttt{H-IEEE118-MTDC12} continuation slips to $V_{\min}=0.358$~p.u. whereas our solver holds $V_{\min}=0.943$~p.u.
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 1: Performance of Seven Unified Hybrid AC/DC Solvers Across 105 Ill-Conditioned Solvable Cases}
+\label{tab:exp1_main}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lccccccccccccc@{}}
+\toprule
+Solver & Cat0 (5) & Cat1 (20) & Cat2 (15) & Cat3 (15) & Cat4 (20) & Cat5 (15) & Cat6 (15) & Overall (\%) & Avg (ms) & Med (ms) & Avg Iter & Avg Fac \\
+\midrule
+NR-Std \cite{stott1974review} & 100.0 & 100.0 & 100.0 & 53.3 & 100.0 & 100.0 & 60.0 & 87.62 (92/105) & 7.07 & 3.89 & 6.6 & 5.6 \\
+NR-Iwamoto \cite{iwamoto1981load} & 100.0 & 100.0 & 100.0 & 73.3 & 100.0 & 100.0 & 60.0 & 90.48 (95/105) & 10.37 & 6.82 & 6.7 & 5.7 \\
+CN-RK4 \cite{milano2009continuous} & 100.0 & 100.0 & 100.0 & 73.3 & 100.0 & 100.0 & 66.7 & 91.43 (96/105) & 48.36 & 36.04 & 17.1 & 68.3 \\
+LM-Normal \cite{nocedal2006numerical} & 100.0 & 100.0 & 100.0 & 93.3 & 100.0 & 100.0 & 100.0 & 99.05 (104/105) & 18.70 & 16.22 & 14.2 & 14.2 \\
+LM-NM-HO \cite{pourbagher2018nonmonotone} & 80.0 & 80.0 & 66.7 & 93.3 & 80.0 & 80.0 & 86.7 & 80.95 (85/105) & 20.58 & 19.29 & 12.2 & 12.2 \\
+CPF-Unified \cite{ajjarapu1992continuation} & 100.0 & 100.0 & 93.3 & 86.7 & 80.0 & 100.0 & 86.7 & 91.43 (96/105) & 48.62 & 34.26 & 27.3 & 37.9 \\
+\textbf{Proposed} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.00 (105/105)} & \textbf{6.12} & \textbf{5.22} & \textbf{5.5} & \textbf{5.0} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig2_7solver_comparison.pdf}
+\caption{Experiment 1 across 105 solvable ill-conditioned hybrid AC/DC cases: (a) convergence rate across seven test categories; (b) overall convergence rate versus median runtime.}
+\label{fig:exp1_comp}
+\end{figure*}
+
+Table~\ref{tab:exp2_ablation} details the five-stage ablation on the 105 cases (matching an extended 125-case set adding 20 near-SNB cases at $0.985\text{--}0.995\,\lambda_{\max}$). Linear initialization (\texttt{A1}) lifts convergence from 92.38\% (91.20\% on 125 cases) to 100.00\%; adding adaptive Ruiz scaling, nonmonotone search, and local Shamanskii reuse (\texttt{A2}) cuts factorizations by 24.9\% to \textbf{5.01} (5.15 on 125 cases, 5.77~ms mean). Without warm starts, Stage~2 SQD-LM + SOC independently rescues +6 cases (91.43\% to \textbf{97.14\%}) at unchanged median time. Giving the same warm start to baselines on 125 cases yields only 64.0\% for \texttt{NR-Std (+Warm)} and 92.8\% (15.05 fac) for \texttt{LM-Normal (+Warm+Ruiz)}.
+
+\begin{table}[!t]
+\centering
+\caption{Experiment 2: Five-Stage Ablation on 105 Solvable Hybrid Cases}
+\label{tab:exp2_ablation}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Ablation Configuration & Conv. & Rate (\%) & Avg (ms) & Avg Fac \\
+\midrule
+A0: Monotone Damped NR & 97/105 & 92.38 & 4.54 & 5.96 \\
+A1: + AC/DC Linear Warm Start & 105/105 & 100.00 & 5.09 & 6.67 \\
+A2: + Ruiz + Nonmon. + Shamanskii & 105/105 & 100.00 & 6.04 & \textbf{5.01} \\
+A3: + Augmented SQD-LM \& SOC & 105/105 & 100.00 & 5.93 & \textbf{5.01} \\
+A4: Full Proposed (+ Homotopy) & \textbf{105/105} & \textbf{100.00} & \textbf{6.09} & \textbf{5.01} \\
+\midrule
+No-Warm Stage~1 Only (105 cases) & 96/105 & 91.43 & 3.94$^*$ & -- \\
+No-Warm + SQD-LM \& SOC (105 cases) & \textbf{102/105} & \textbf{97.14} & \textbf{3.89$^*$} & -- \\
+\bottomrule
+\multicolumn{5}{@{}l}{\footnotesize $^*$Median solve time (ms) in the warm-start-disabled Stage-2 rescue test.}
+\end{tabular}
+\end{table}
+
+\subsection{Experiment 3: Solvability Screening Accuracy and Runtime}
+Table~\ref{tab:exp3_screen} and Fig.~\ref{fig:exp3_screen} evaluate all 150 cases (105 solvable, 45 unsolvable). The analytic contraction bound \cite{bolognani2016existence} rejects 79.0\% of solvable cases (42.00\% accuracy, 4 false positives), while full continuation misses 9 hard solvable cases (94.00\%, 36.87~ms median). Both proposed modes achieve \textbf{100.00\% accuracy ($\mathrm{FP}=0$)} in \textbf{8.76~ms} (8.64~ms SQD-only; 8.80~ms in standalone regularity-checked runs), $4.21\times$ faster than continuation: Tier~2A resolves 104 solvable cases (69.3\%), Tier~2B detects 44 unsolvable cases (29.3\%) with outward normals, and only 2 cases (1.3\%) invoke homotopy, with $\max h_{\mathrm{est}} = 6.19\times 10^{-4} \ll 0.5$.
+
+\begin{table}[!t]
+\centering
+\caption{Experiment 3: Solvability Screening on 150 Hybrid Cases (105 Solvable + 45 Unsolvable)}
+\label{tab:exp3_screen}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Screening Method & Acc (\%) & Solv. Rec & Unsolv. Rec & FP & F1 (\%) & Med / Avg (ms) \\
+\midrule
+Analytic Contraction \cite{bolognani2016existence} & 42.00 & 20.95 & 91.11 & 4 & 48.52 & 1.28 / 1.36 \\
+Full Continuation \cite{ajjarapu1992continuation} & 94.00 & 91.43 & 100.00 & 0 & 90.91 & 36.87 / 52.25 \\
+Two-Tier (SQD Only) & 100.00 & 100.00 & 100.00 & \textbf{0} & 100.00 & 8.64 / 15.85 \\
+\textbf{Two-Tier Full (Proposed)} & \textbf{100.00} & \textbf{100.00} & \textbf{100.00} & \textbf{0} & \textbf{100.00} & \textbf{8.76 / 17.08} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig3_solvability_screening.pdf}
+\caption{Experiment 3 on 150 hybrid AC/DC cases: (a) classification accuracy, solvable recall, and unsolvable recall; (b) mean and median runtime per case with decision-tier counts.}
+\label{fig:exp3_screen}
+\end{figure*}
+
+\subsection{Experiment 3B: Reactive-Power Limits, Bidirectional PV--PQ Switching, and LIB Detection}
+Enforcing $[Q_{\min}, Q_{\max}]$ on all non-slack PV generators across the four PV-equipped benchmarks lowers $\lambda_{\max}$ by \textbf{5.3\%--52.6\%} due to LIB (3.6973 to 1.7539 on \texttt{H-IEEE14-MTDC4}, 3.2006 to 1.5274 on \texttt{H-IEEE30-MTDC6}, 1.1016 to 1.0436 on \texttt{H-IEEE57-MTDC8}, and 1.2531 to 1.0474 on \texttt{H-IEEE118-MTDC12}). Across 20 stressed solvable cases (Table~\ref{tab:exp_qlim}, averaging 2.30 passes, 3.55 PV$\to$PQ clamps, and 0.20 PQ$\to$PV releases), the proposed solver achieves \textbf{20/20} convergence using only \textbf{6.55 factorizations} ($34.8\%$ fewer than \texttt{NR-Std} and $78.3\%$ fewer than \texttt{LM-Normal}). On 10 verified LIB overloads, it detects \textbf{10/10 ($\mathrm{FP}=0$)} in 300.6~ms median time and exports post-switch boundary normals.
+
+\begin{table}[!t]
+\centering
+\caption{Reactive-Limit Bidirectional PV--PQ Switching on 20 Stressed Hybrid Cases (4 PV Benchmarks)}
+\label{tab:exp_qlim}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Solver (with PV--PQ Loop) & Conv. & Pass & PV$\to$PQ & PQ$\to$PV & Avg Fac & Med (ms) \\
+\midrule
+NR-Std + QLim & 20/20 & 2.30 & 3.55 & 0.20 & 10.05 & 10.76 \\
+LM-Normal + QLim & 20/20 & 2.30 & 3.55 & 0.20 & 30.25 & 35.11 \\
+\textbf{Proposed + QLim} & \textbf{20/20} & \textbf{2.30} & \textbf{3.55} & \textbf{0.20} & \textbf{6.55} & \textbf{13.76} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experiment 4: Minimum-Cost Feasibility Restoration}
+On 25 unsolvable hybrid cases (Table~\ref{tab:exp4_rest}, Fig.~\ref{fig:exp4_rest}), single-step linear sensitivity shedding \cite{overbye1995computation} restores \textbf{0/25} due to nonlinear under-shedding, while uniform bisection sheds \textbf{107.44~MW} on average. SQD-KKT restores \textbf{25/25 (100.0\%)} with lower shedding on every case, cutting mean curtailment by \textbf{42.08\%} to \textbf{61.97~MW} (up to 71.3\% on \texttt{H-IEEE57-MTDC8}) via 14.76~MW VSC active and 10.73~Mvar reactive support ($\bar{V}_{\mathrm{ac},\min}=0.717$~p.u., $\bar{V}_{\mathrm{dc},\min}=0.986$~p.u.). Plain standard NR converges on \textbf{24/25 (96.0\%)} restored grids in 8.9 iterations (only one compound radial \texttt{H-IEEE33-DC8} case also fails plain NR under uniform shedding, while our solver converges on 25/25). Against analytical-Jacobian \texttt{SciPy SLSQP} across 25 overloads (103\%--140\%), SQD-KKT achieves \textbf{25/25} in 194.6~ms vs. \texttt{SLSQP}'s \textbf{20/25} in 536.6~ms (\textbf{$2.76\times$ faster}); on the 20 mutually restored cases, SQD-KKT averages 96.97~MW (124.9~ms) vs. 71.00~MW (187.3~ms) for \texttt{SLSQP}, reflecting both the $1.04\times$ interior safety margin retained for standard NR convergence and the local Gauss--Newton penalty approximation without post-restoration bisection pullback. Enabling $V_{\mathrm{safe}}=0.80$~p.u. on all five radial \texttt{H-IEEE33-DC8} cases lifts $V_{\min}$ from $0.440\text{--}0.481$~p.u. to \textbf{$0.805\text{--}0.806$~p.u.} (3.35--7.50~MW shedding).
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 4: Minimum-Cost Feasibility Restoration Across 25 Unsolvable Hybrid AC/DC Cases}
+\label{tab:exp4_rest}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+Benchmark System (5 cases each) & Unif. Shed (MW) & Proposed Shed (MW) & AC+DC Shed (MW) & Shed Red. (\%) & VSC $\Delta P$ (MW) & VSC $\Delta Q$ (Mvar) & Post-NR Conv. (Iter) & Time (ms) \\
+\midrule
+H-IEEE14-MTDC4 & 156.53 & \textbf{102.12} & 50.75 + 51.37 & 32.4 (max 50.3) & 25.99 & 26.53 & 5/5 (9.2) & 122.3 \\
+H-IEEE30-MTDC6 & 155.73 & \textbf{105.43} & 49.11 + 56.31 & 31.7 (max 44.1) & 27.66 & 16.84 & 5/5 (8.8) & 223.1 \\
+H-IEEE33-DC8 & 2.30 & \textbf{1.52} & 0.85 + 0.67 & 33.5 (max 45.6) & 0.15 & 0.13 & 4/5 (8.5) & 97.4 \\
+H-IEEE57-MTDC8 & 101.35 & \textbf{35.85} & 26.26 + 9.59 & \textbf{64.9 (max 71.3)} & 7.52 & 8.06 & 5/5 (8.6) & 109.8 \\
+H-IEEE118-MTDC12 & 121.31 & \textbf{64.96} & 37.37 + 27.58 & 48.0 (max 55.7) & 12.47 & 2.10 & 5/5 (9.2) & 486.4 \\
+\midrule
+\textbf{Overall (25 cases)} & \textbf{107.44} & \textbf{61.97} & \textbf{32.87 + 29.11} & \textbf{42.08\%} & \textbf{14.76} & \textbf{10.73} & \textbf{24/25 (8.9)} & \textbf{207.8} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig4_min_cost_restoration.pdf}
+\caption{Experiment 4 on 25 unsolvable hybrid AC/DC cases: (a) mean load shedding ratio across five benchmarks (single-step linear sensitivity restores 0/25); (b) case-wise shedding reduction and post-restoration standard NR iteration counts.}
+\label{fig:exp4_rest}
+\end{figure*}
+
+\subsection{Experiment 5: Condition-Number Behavior and Pure-AC HELM Comparison}
+Across $\kappa(\bm{J}) \in [10^3, 10^{10}]$ (Fig.~\ref{fig:exp5_cond_helm}(a)), normal-equation LM error grows quadratically to $8.42\times 10^{-2}$ at $\kappa=10^6$ and $6.74\times 10^{-1}$ at $\kappa=10^{10}$, whereas Ruiz-scaled SQD keeps accuracy at $4.99\times 10^{-13}$--\textbf{$6.82\times 10^{-13}$}. On nine pure-AC IEEE 14-, 30-, and 33-bus regimes (Table~\ref{tab:exp5_helm}, Fig.~\ref{fig:exp5_cond_helm}(b)), our solver converges on \textbf{9/9} cases in \textbf{1.35--3.58~ms} ($1.72\times$--$21.74\times$ faster than \texttt{Pad\'e-HELM} \cite{rao2016holomorphic} on every regime), while \texttt{Pad\'e-HELM} stalls at order 36 on IEEE~30 high-$R/X$ (77.88~ms vs. 3.58~ms).
+
+\begin{table}[!t]
+\centering
+\caption{Experiment 5: Pure-AC Comparison Between Proposed Solver and Pad\'e-HELM (9 Regimes)}
+\label{tab:exp5_helm}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+Grid & Regime & Prop. (ms) & Prop. Res. & HELM (ms, Ord.) & HELM Res. \\
+\midrule
+IEEE14 & Normal & \textbf{1.35} & $4.7\times 10^{-12}$ & 3.12 (10) & $1.3\times 10^{-10}$ \\
+IEEE14 & High-$R/X$ ($4\times$) & \textbf{1.73} & $9.4\times 10^{-15}$ & 20.80 (28) & $7.5\times 10^{-9}$ \\
+IEEE14 & Stressed ($2.2\times$) & \textbf{1.99} & $5.7\times 10^{-10}$ & 6.40 (16) & $7.0\times 10^{-10}$ \\
+IEEE30 & Normal & \textbf{1.86} & $3.1\times 10^{-9}$ & 4.72 (10) & $1.0\times 10^{-9}$ \\
+IEEE30 & High-$R/X$ ($4\times$) & \textbf{3.58} & $6.7\times 10^{-15}$ & 77.88 (36, Fail) & $3.2\times 10^{-3}$ \\
+IEEE30 & Stressed ($2.2\times$) & \textbf{2.83} & $7.7\times 10^{-9}$ & 18.90 (20) & $4.2\times 10^{-9}$ \\
+IEEE33 & Normal & \textbf{1.69} & $6.5\times 10^{-11}$ & 3.66 (8) & $8.9\times 10^{-11}$ \\
+IEEE33 & High-$R/X$ ($2.5\times$) & \textbf{2.83} & $1.2\times 10^{-14}$ & 4.88 (10) & $5.6\times 10^{-10}$ \\
+IEEE33 & Stressed ($2.6\times$) & \textbf{2.13} & $1.6\times 10^{-10}$ & 8.75 (14) & $4.7\times 10^{-9}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig5_conditioning_and_helm.pdf}
+\caption{Experiment 5: (a) relative linear-step error of normal-equation LM versus Ruiz-scaled augmented SQD across $\kappa(\bm{J})\in[10^3,10^{10}]$; (b) pure-AC runtime comparison with Pad\'e-HELM.}
+\label{fig:exp5_cond_helm}
+\end{figure*}
+
+\subsection{Experiment 6: Scalability up to 8,000 Hybrid Buses}
+Table~\ref{tab:exp6_scale} and Fig.~\ref{fig:exp6_scale} evaluate stressed hybrid grids ($3.5\times$ $R/X$, $10^4$ impedance ratios, negative reactances, $22^\circ$ phase shifters, and switches) from 300 to 8,000 buses (558--14,606 states). Across all sizes, $\mathcal{K}_{\mathrm{up}}$ stores $2.05\times$--$2.13\times$ fewer nonzeros than $\bm{J}^\top\bm{J}$, single sparse LU scales as \textbf{$O(n^{1.20})$} (1.62--82.10~ms), and total solve time scales as \textbf{$O(N^{1.27})$} (vs. $O(N^{1.50})$ for \texttt{LM-Normal}). Keeping factorizations at 3--5 via deferred warm starts, adaptive Ruiz scaling, COLAMD, and local LU reuse yields $1.46\times$--\textbf{$8.46\times$} speedups over \texttt{NR-Std} and $6.08\times$--\textbf{$16.58\times$} over \texttt{LM-Normal}, solving 8,000 buses in \textbf{518.5~ms} (screening in 465.3~ms). Under severe poor starts ($V\in[0.45,0.65]$~p.u., $\theta\in[-0.80,0.80]$~rad) on 1,000-, 2,500-, and 5,000-bus grids, \texttt{NR-Std} fails \textbf{0/3} (358.7--2,602.5~ms), whereas our solver converges \textbf{3/3} in \textbf{29.4, 99.6, and 235.4~ms} (3--4 factorizations). On four public large transmission systems (\texttt{case1354pegase}, \texttt{case2383wp}, \texttt{case2869pegase}, and \texttt{case9241pegase}; 2,447--17,036 states), our solver converges \textbf{4/4} from normal starts (23.5--395.2~ms, 4--8 factorizations) and \textbf{4/4} from the same severe poor starts in \textbf{27.4, 52.0, 75.0, and 457.0~ms}, whereas \texttt{NR-Std} fails \textbf{0/4}.
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 6: Large-Scale Ill-Conditioned Hybrid AC/DC Scalability (300 to 8,000 Buses)}
+\label{tab:exp6_scale}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}ccccccccc@{}}
+\toprule
+Total Buses (AC+DC, VSC) & State Dim $n$ & $\frac{\mathrm{nnz}(\bm{J}^\top\bm{J})}{\mathrm{nnz}(\mathcal{K}_{\mathrm{up}})}$ & Screen (ms) & NR-Std ms (Fac) & Iwamoto ms (Fac) & LM-Normal ms (Fac) & \textbf{Proposed ms (Fac)} & Speedup vs NR / LM \\
+\midrule
+300 (250+50, 6) & 558 & $2.05\times$ & 27.2 & 11.7 (4) & 14.4 (4) & 48.6 (14) & \textbf{8.0 (3)} & \textbf{$1.46\times$ / $6.08\times$} \\
+1,000 (850+150, 12) & 1,846 & $2.10\times$ & 21.4 & 52.7 (5) & 61.6 (5) & 179.8 (16) & \textbf{25.3 (3)} & $2.08\times$ / $7.10\times$ \\
+2,500 (2100+400, 18) & 4,559 & $2.11\times$ & 58.4 & 471.5 (5) & 495.4 (5) & 704.7 (17) & \textbf{89.3 (4)} & $5.28\times$ / $7.89\times$ \\
+5,000 (4200+800, 28) & 9,092 & $2.12\times$ & 133.5 & 896.0 (5) & 898.6 (5) & 1,714.1 (19) & \textbf{215.6 (4)} & $4.16\times$ / $7.95\times$ \\
+8,000 (6800+1200, 36) & 14,606 & $2.13\times$ & 465.3 & 4,387.8 (6) & 5,143.6 (7) & 8,594.7 (21) & \textbf{518.5 (5)} & \textbf{$8.46\times$ / $16.58\times$} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig6_scalability_ablation.pdf}
+\caption{Experiment 6 and Experiment 2 summary: (a) solve time across 300 to 8,000 hybrid AC/DC buses ($1.46\times$--$8.46\times$ faster than NR-Std; $O(N^{1.27})$ total and $O(n^{1.20})$ single-LU scaling); (b) five-stage ablation convergence rates and average sparse LU factorizations.}
+\label{fig:exp6_scale}
+\end{figure*}
+
+\subsection{Experiment 7: Unified Validation on Standalone Pure-AC and Pure-DC Grids}
+To confirm direct applicability when $\mathcal{N}_{\mathrm{dc}}=\mathcal{K}_{\mathrm{vsc}}=\emptyset$ or $\mathcal{N}_{\mathrm{ac}}=\mathcal{K}_{\mathrm{vsc}}=\emptyset$, Table~\ref{tab:pure_ac_dc} tests five pure-AC grids (IEEE~14, 30, 33, 57, 118 with switches; 30 solvable, 10 unsolvable, 10 PV--PQ cases) and three pure-DC grids (16, 32, 64 buses with switches; 24 solvable, 9 unsolvable cases) under the same stress categories. Without code changes, the proposed method attains \textbf{100.00\%} convergence, \textbf{100.00\% ($\mathrm{FP}=0$)} screening, \textbf{10/10} AC PV--PQ convergence (2.40 passes, 4.20 clamps, 6.00 fac), and \textbf{100.00\%} restoration (100\% post-restoration standard NR convergence) with fewer factorizations than \texttt{NR-Std} and \texttt{LM-Normal} and \textbf{50.50\%} (AC) / \textbf{57.41\%} (DC) lower load shedding than uniform shedding.
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 7: Unified Validation on Standalone Pure-AC (5 Grids) and Pure-DC (3 Grids) Benchmarks}
+\label{tab:pure_ac_dc}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Grid Type & Solvable Conv. (NR / LM / Prop.) & Prop. Med (ms) & Avg Fac (NR / LM / Prop.) & Screen Acc / FP (Med ms) & PV--PQ QLim & Restor. / Post-NR & Shed Red. vs Unif. \\
+\midrule
+Pure AC (5 grids) & 28/30 / 30/30 / \textbf{30/30} & \textbf{4.21} & 5.00 / 11.37 / \textbf{4.67} & \textbf{100.0\% (40/40) / 0} (8.63) & \textbf{10/10} (14.5~ms) & \textbf{10/10} / \textbf{10/10} & \textbf{50.50\%} (77.4~ms) \\
+Pure DC (3 grids) & 24/24 / 24/24 / \textbf{24/24} & \textbf{2.13} & 4.83 / 12.00 / \textbf{3.46} & \textbf{100.0\% (33/33) / 0} (1.78) & N/A & \textbf{9/9} / \textbf{9/9} & \textbf{57.41\%} (55.5~ms) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Limitations and Scope}
+Three practical limits remain: (1) only steady-state algebraic AC/DC power flow is solved (with \eqref{eq:vsc_loss_pf} omitting light-load no-load/switching terms), so restored states still require dynamic checks and optional branch thermal or VSC apparent-power circle limits; (2) Stage-1 LU currently uses single-threaded SuperLU, and multi-threaded PARDISO/KLU can further accelerate grids above 10,000 buses; and (3) converter modulation-index limits, PV--PQ batch-vs.-sequential order sensitivity, and post-restoration shedding pullback can be integrated into the same outer loop in future work.
+
+\section{Conclusion}
+This paper presented a three-stage method for ill-conditioned hybrid AC/DC power flow---covering two-tier zero-false-positive solvability screening (Proposition~\ref{prop:hybrid_existence}), equilibrated SQD Newton solving with bidirectional PV--PQ switching, and sparse SQD-KKT restoration---that handles standalone pure-AC and pure-DC grids without modification. Across 150 hybrid cases, screening reaches 100.00\% accuracy ($\mathrm{FP}=0$, 8.76~ms median, $\max h_{\mathrm{est}}=6.19\times 10^{-4}$). On 105 (and 125 extended) solvable cases, the solver achieves 100.00\% convergence (6.12~ms mean, 5.01 factorizations), maintains $6.82\times 10^{-13}$ accuracy at $\kappa=10^{10}$, beats \texttt{Pad\'e-HELM} on 9/9 AC regimes, solves 20/20 hybrid PV--PQ cases (6.55 factorizations) with 10/10 LIB detection, and restores 25/25 unsolvable cases (42.08\% lower shedding; $2.76\times$ faster than \texttt{SLSQP}). Standalone pure-AC and pure-DC tests also achieve 100.00\% convergence, screening, and restoration (50.50\% / 57.41\% lower shedding), while 300--8,000-bus grids scale as $O(N^{1.27})$ ($O(n^{1.20})$ single-LU), outperforming \texttt{NR-Std} by $1.46\times$--$8.46\times$ (0.52~s at 8,000 buses) and converging 3/3 under poor starts.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references_ill_pf}
+
+\end{document}

@@ -609,6 +609,68 @@ class TestRound67DeepAuditFixes(unittest.TestCase):
         self.assertEqual(inv_flag, [1])
         self.assertAlmostEqual(float(out_x2[0]), 1.08, places=6)
 
+        # 3) 小容量微电网标幺无功反号（|z_Q|=0.25 p.u.，z_Q*z_est_Q=-0.06 > -0.5）：
+        #    无量纲相对反号判据应准确触发并逃逸，而近零噪声过零 (|z_Q|=0.005 < q_min_abs) 不误触发。
+        from model.meas_type import MEAS_TYPE_I_AC, MEAS_TYPE_Q_AC
+        mt_mg = np.array([MEAS_TYPE_I_AC, MEAS_TYPE_Q_AC, MEAS_TYPE_Q_FROM], dtype=np.int16)
+        w_mg = np.array([500.0, 100.0, 100.0], dtype=np.float64)
+        z_mg = np.array([0.35, 0.25, -0.25], dtype=np.float64)
+        res_mg_mirror = SimpleNamespace(
+            converged=True,
+            x=np.array([0.96, 1.03]),
+            z_est=np.array([0.35, -0.23, 0.23]),
+            residual=np.array([0.0, 0.48, -0.48]),
+            objective=23.04,
+        )
+        res_mg_true = SimpleNamespace(
+            converged=True,
+            x=np.array([1.02, 0.97]),
+            z_est=np.array([0.35, 0.25, -0.25]),
+            residual=np.array([0.0, 0.0, 0.0]),
+            objective=0.02,
+        )
+        mg_calls = []
+
+        def _fake_mg_est(xs, ws, cap):
+            mg_calls.append(cap)
+            if cap is not None:
+                return SimpleNamespace(converged=True, x=np.array([1.01, 0.97]), objective=0.1)
+            return res_mg_true
+
+        out_mg, _, esc_mg = try_current_magnitude_homotopy_escape(
+            res_mg_mirror,
+            x0,
+            meas_type_codes=mt_mg,
+            base_weights=w_mg,
+            base_z=z_mg,
+            threshold=3.0,
+            estimate_with_weights_fn=_fake_mg_est,
+        )
+        self.assertTrue(esc_mg)
+        self.assertIs(out_mg, res_mg_true)
+
+        # 近零无功随机过零不应误触发
+        z_tiny = np.array([0.35, 0.005, -0.005], dtype=np.float64)
+        res_tiny = SimpleNamespace(
+            converged=True,
+            x=np.array([1.0, 1.0]),
+            z_est=np.array([0.35, -0.005, 0.005]),
+            residual=np.array([0.0, 0.01, -0.01]),
+            objective=12.0,
+        )
+        tiny_calls = []
+        _, _, esc_tiny = try_current_magnitude_homotopy_escape(
+            res_tiny,
+            x0,
+            meas_type_codes=mt_mg,
+            base_weights=np.array([500.0, 2.0e5, 2.0e5], dtype=np.float64),
+            base_z=z_tiny,
+            threshold=3.0,
+            estimate_with_weights_fn=lambda xs, ws, cap: tiny_calls.append(cap),
+        )
+        self.assertFalse(esc_tiny)
+        self.assertEqual(len(tiny_calls), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

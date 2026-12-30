@@ -5,7 +5,7 @@ import sys
 import time
 import warnings
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -220,6 +220,31 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         v_x_index: np.ndarray    # int32,   filtered (len == v_use_x.sum()), index into x
         v_jcol: np.ndarray       # int32,   len == rows.size, voltage jacobian col (only valid where v_use_x)
         v_any_x: bool            # True iff v_use_x has any True entries
+        rows_v: np.ndarray = field(init=False)
+        v_jcol_v: np.ndarray = field(init=False)
+
+        def __post_init__(self) -> None:
+            def _ro(a: np.ndarray) -> np.ndarray:
+                if a.flags.writeable:
+                    if not (a.base is None or a.flags.owndata):
+                        a = a.copy()
+                    a.flags.writeable = False
+                return a
+
+            rows_ro = _ro(self.rows)
+            v_jcol_ro = _ro(self.v_jcol)
+            object.__setattr__(self, "rows", rows_ro)
+            object.__setattr__(self, "jcol_p", _ro(self.jcol_p))
+            object.__setattr__(self, "jcol_q", _ro(self.jcol_q))
+            object.__setattr__(self, "v_jcol", v_jcol_ro)
+            if self.v_any_x:
+                object.__setattr__(self, "rows_v", _ro(rows_ro[self.v_use_x]))
+                object.__setattr__(self, "v_jcol_v", _ro(v_jcol_ro[self.v_use_x]))
+            else:
+                empty_i32 = np.array([], dtype=np.int32)
+                empty_i32.flags.writeable = False
+                object.__setattr__(self, "rows_v", empty_i32)
+                object.__setattr__(self, "v_jcol_v", empty_i32)
 
     @dataclass(frozen=True)
     class _HybridLossBucket:
@@ -242,6 +267,42 @@ class HybridStateEstimator(MultiEnergyEstimatorMixin, HybridElectricEstimatorMix
         ac_v_x_index: np.ndarray
         ac_v_jcol: np.ndarray
         ac_v_any_x: bool
+        rows_dc: np.ndarray = field(init=False)
+        dc_v_jcol_v: np.ndarray = field(init=False)
+        rows_ac: np.ndarray = field(init=False)
+        ac_v_jcol_v: np.ndarray = field(init=False)
+
+        def __post_init__(self) -> None:
+            def _ro(a: np.ndarray) -> np.ndarray:
+                if a.flags.writeable:
+                    if not (a.base is None or a.flags.owndata):
+                        a = a.copy()
+                    a.flags.writeable = False
+                return a
+
+            rows_ro = _ro(self.rows)
+            dc_jc_ro = _ro(self.dc_v_jcol)
+            ac_jc_ro = _ro(self.ac_v_jcol)
+            object.__setattr__(self, "rows", rows_ro)
+            object.__setattr__(self, "jcol_p_dc", _ro(self.jcol_p_dc))
+            object.__setattr__(self, "jcol_p_ac", _ro(self.jcol_p_ac))
+            object.__setattr__(self, "jcol_q_ac", _ro(self.jcol_q_ac))
+            object.__setattr__(self, "dc_v_jcol", dc_jc_ro)
+            object.__setattr__(self, "ac_v_jcol", ac_jc_ro)
+            empty_i32 = np.array([], dtype=np.int32)
+            empty_i32.flags.writeable = False
+            if self.dc_v_any_x:
+                object.__setattr__(self, "rows_dc", _ro(rows_ro[self.dc_v_use_x]))
+                object.__setattr__(self, "dc_v_jcol_v", _ro(dc_jc_ro[self.dc_v_use_x]))
+            else:
+                object.__setattr__(self, "rows_dc", empty_i32)
+                object.__setattr__(self, "dc_v_jcol_v", empty_i32)
+            if self.ac_v_any_x:
+                object.__setattr__(self, "rows_ac", _ro(rows_ro[self.ac_v_use_x]))
+                object.__setattr__(self, "ac_v_jcol_v", _ro(ac_jc_ro[self.ac_v_use_x]))
+            else:
+                object.__setattr__(self, "rows_ac", empty_i32)
+                object.__setattr__(self, "ac_v_jcol_v", empty_i32)
 
     @dataclass(frozen=True)
     class _HybridMeasurementPlan:

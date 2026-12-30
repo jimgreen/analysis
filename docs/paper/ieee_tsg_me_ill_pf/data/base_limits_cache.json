@@ -1,0 +1,100 @@
+{
+  "EG-34": {
+    "domains": "ac+gas",
+    "state_dim": 57,
+    "n_ac": 14,
+    "fluid_nodes": {
+      "gas": 20
+    },
+    "n_couplings": 2,
+    "lambda_all": 4.059375,
+    "lambda_elec": 4.059375,
+    "lambda_fluids": {
+      "gas": 16.828125
+    }
+  },
+  "EGH-56": {
+    "domains": "ac+gas+heat",
+    "state_dim": 122,
+    "n_ac": 14,
+    "fluid_nodes": {
+      "heat": 22,
+      "gas": 20
+    },
+    "n_couplings": 2,
+    "lambda_all": 4.059375,
+    "lambda_elec": 4.059375,
+    "lambda_fluids": {
+      "heat": 14.0625,
+      "gas": 16.828125
+    }
+  },
+  "EW-65": {
+    "domains": "ac+water",
+    "state_dim": 96,
+    "n_ac": 33,
+    "fluid_nodes": {
+      "water": 32
+    },
+    "n_couplings": 1,
+    "lambda_all": 3.61640625,
+    "lambda_elec": 3.61875,
+    "lambda_fluids": {
+      "water": 15.65625
+    }
+  },
+  "EGS-119": {
+    "domains": "ac+gas+steam",
+    "state_dim": 195,
+    "n_ac": 39,
+    "fluid_nodes": {
+      "gas": 40,
+      "steam": 40
+    },
+    "n_couplings": 2,
+    "lambda_all": 2.135546875,
+    "lambda_elec": 2.135546875,
+    "lambda_fluids": {
+      "gas": 35.0,
+      "steam": 14.3125
+    }
+  },
+  "IES6-168": {
+    "domains": "all-6-domains",
+    "state_dim": 309,
+    "n_ac": 30,
+    "fluid_nodes": {
+      "heat": 22,
+      "gas": 20,
+      "hydro": 24,
+      "steam": 40,
+      "water": 32
+    },
+    "n_couplings": 5,
+    "lambda_all": 1.5921875,
+    "lambda_elec": 5.476171875,
+    "lambda_fluids": {
+      "heat": 35.0,
+      "gas": 11.783203125,
+      "hydro": 15.78125,
+      "steam": 14.3125,
+      "water": 35.0
+    }
+  },
+  "EGH-476": {
+    "domains": "ac+gas+heat",
+    "state_dim": 988,
+    "n_ac": 118,
+    "fluid_nodes": {
+      "heat": 224,
+      "gas": 134
+    },
+    "n_couplings": 2,
+    "lambda_all": 3.18515625,
+    "lambda_elec": 3.18515625,
+    "lambda_fluids": {
+      "heat": 35.0,
+      "gas": 18.328125
+    }
+  }
+}

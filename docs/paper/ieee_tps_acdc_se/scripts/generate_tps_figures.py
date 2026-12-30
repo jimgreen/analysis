@@ -82,28 +82,28 @@ def make_fig1_architecture() -> None:
     draw_box(
         2.0, 14.0, 30.2, 19.4,
         "Module 1 (Sec. II): Unified Model",
-        "AC/DC bus & explicit closed\nzero-impedance switch states\n+ Regularized quadratic-loss\nVSC balances (no mode switch)\n+ Nodal Kirchhoff equalities\n& O(nnz) nullspace check",
+        "AC/DC bus states + regularized\nquadratic-loss VSC balances\n(no internal mode switching)\n+ Nodal Kirchhoff equalities\n+ Closed zero-Z switches\n(node-breaker ext.) & nullspace",
         "#EBF5FB", C_BLUE, C_NAVY,
     )
     draw_box(
         34.9, 14.0, 30.2, 19.4,
         "Module 2 (Sec. III): Equality Solving",
-        "Stage 1 (WLS/BDR): Admittance\n& VSC row-energy weighting\n+ Real-meas. Nielsen damping\nStage 2 (Post-BDR): Row-scaled\nSPD-ALM (O(gamma) cond. bound)\n+ Adaptive Hachtel & KKT check",
+        "Stage 1 (WLS/BDR): Admittance\n& VSC row-norm weighting\n+ Real-meas. Nielsen damping\nStage 2 (Post-BDR): Row-scaled\nSPD-ALM (O(gamma) cond. bound)\n+ Hachtel fallback & KKT check",
         "#FEF5E7", C_ORANGE, "#9C4200",
     )
     draw_box(
         67.8, 14.0, 30.2, 19.4,
         "Module 3 (Sec. IV): Cross-Voltage BDR",
-        "1) 2-D FWER + 12/50/100 MVA\nflow gating & ordered-residual\ngap test (LV vs. heavy tails)\n2) O(nnz) bipartite rank guard\n+ Block Woodbury trial solve\n& unbiased J_kept acceptance",
+        "1) 2-D FWER + 12/50/100 MVA\ncapacity screening & ordered-\nresidual gap test (LV vs. tails)\n2) O(nnz) bipartite rank guard\n+ Block Woodbury trial solve\n& unbiased J_kept acceptance",
         "#E8F8F5", C_TEAL, "#0E6251",
     )
 
     bot = FancyBboxPatch((2, 1.4), 96, 7.2, boxstyle="round,pad=0.25,rounding_size=0.9",
                          facecolor="#E8F6F3", edgecolor=C_TEAL, linewidth=1.0)
     ax.add_patch(bot)
-    ax.text(50, 6.4, "Certified Output:  Converged Physical State  |  Full-Rank Observability  |  Tight Equality Closure (||c||_inf <= 5e-6)",
+    ax.text(50, 6.4, "Verified Output:  Converged Physical State  |  Full-Rank Observability  |  Equality Residuals <= 5e-6 p.u.",
             ha="center", va="center", fontsize=6.65, fontweight="bold", color="#0E6251")
-    ax.text(50, 3.4, "100% Flat-Start Convergence  |  Zero-Diffusion Two-Stage Equalities  |  Cross-Voltage Outlier vs. Heavy-Tail Separation",
+    ax.text(50, 3.4, "100% Flat-Start Convergence  |  Low-Diffusion Two-Stage Equalities  |  Cross-Voltage Outlier vs. Heavy-Tail Separation",
             ha="center", va="center", fontsize=6.5, color="#1B4F72")
 
     arrow_kw = dict(arrowstyle="-|>", lw=1.15, color="#34495E", mutation_scale=10)
@@ -114,7 +114,7 @@ def make_fig1_architecture() -> None:
     ax.annotate("", xy=(54.5, 13.8), xytext=(82.9, 13.8),
                 arrowprops=dict(arrowstyle="-|>", lw=0.95, color=C_TEAL, ls="--",
                                 connectionstyle="arc3,rad=-0.12", mutation_scale=9))
-    ax.text(72.0, 10.1, "Recursive BDR loop -> Stage-2 closure",
+    ax.text(72.0, 10.1, "Recursive BDR loop -> Stage-2 ALM",
             ha="center", va="center", fontsize=6.25, style="italic", color="#0E6251")
 
     save_fig(fig, "fig1_tps_architecture")

@@ -139,6 +139,11 @@ try:
         resolve_linear_solver as _resolve_linear_solver,
         run_sparse_lm_fallback as _run_sparse_lm_fallback,
     )
+    from lfcore.ill_conditioned_solver import (
+        ESPRConfig as _ESPRConfig,
+        ESPRDiagnostics as _ESPRDiagnostics,
+        run_espr_newton_ac as _run_espr_newton_ac,
+    )
 except ImportError:  # pragma: no cover - direct script import path
     from solver_common import (
         AdaptiveNewtonFactor as _AdaptiveNewtonFactor,
@@ -148,6 +153,11 @@ except ImportError:  # pragma: no cover - direct script import path
         make_reusable_factorizer as _make_reusable_factorizer,
         resolve_linear_solver as _resolve_linear_solver,
         run_sparse_lm_fallback as _run_sparse_lm_fallback,
+    )
+    from ill_conditioned_solver import (
+        ESPRConfig as _ESPRConfig,
+        ESPRDiagnostics as _ESPRDiagnostics,
+        run_espr_newton_ac as _run_espr_newton_ac,
     )
 
 
@@ -472,6 +482,8 @@ class ACPowerFlowCalc:
         linear_solver: str = "pyklu",
         result_mode: str = "full",
         verbose: bool = False,
+        solver_mode: str = "auto",
+        espr_config: Optional[_ESPRConfig] = None,
     ):
         self.params = (parameters or load_lf_parameters(parameter_file)).with_overrides(
             tol=tol,
@@ -514,6 +526,9 @@ class ACPowerFlowCalc:
         # 实例级可选求解器黑名单: 失败时只在本实例回退 scipy, 不污染模块缓存。
         self._instance_solver_blacklist: set = set()
         self.verbose = bool(verbose)
+        self.solver_mode = str(solver_mode or "auto").strip().lower()
+        self.espr_config = espr_config
+        self.espr_diagnostics: Optional[_ESPRDiagnostics] = None
         self.target_island = island
         self.skipped_islands: List = []
         self.calc_islands: List = []
@@ -772,6 +787,8 @@ class ACPowerFlowCalc:
         linear_solver: Optional[str] = None,
         result_mode: str = "array",
         verbose: bool = False,
+        solver_mode: str = "auto",
+        espr_config: Optional[_ESPRConfig] = None,
     ) -> "ACPowerFlowCalc":
         """Build an AC PPC-backed solver directly from file.
 
@@ -797,6 +814,8 @@ class ACPowerFlowCalc:
             linear_solver=linear_solver,
             result_mode=result_mode,
             verbose=verbose,
+            solver_mode=solver_mode,
+            espr_config=espr_config,
         )
 
     @staticmethod
@@ -3770,8 +3789,32 @@ class ACPowerFlowCalc:
             raise
 
     def _run_newton_raphson(self) -> int:
-        """执行牛顿-拉夫逊迭代求解（平直启动失败时依次尝试热启动与稀疏 LM 信赖域回退）。"""
+        """执行牛顿-拉夫逊迭代求解（常规算例走极速原生 NR，畸形算例自动路由至 ESPR-Newton 高可靠引擎）。"""
         x_start = self.x.copy()
+        self.espr_diagnostics = None
+
+        # 显式 ESPR-Newton 模式：先做 1 次极速平启动检测，否则直接执行完整 ESPR-Newton 求解链
+        if self.solver_mode == "espr" and self.total_vars > 0 and self.total_vars == self.total_eq:
+            ok_e, x_e, nf_e, diag_e = _run_espr_newton_ac(
+                self,
+                x_start,
+                tol=float(self.tol),
+                config=self.espr_config,
+            )
+            self.espr_diagnostics = diag_e
+            self.iterations = int(diag_e.iterations)
+            self.normF = float(nf_e)
+            self.x = x_e
+            if ok_e:
+                self.converged = True
+                self.failure_reason = ""
+                self._write_back()
+                return 0
+            self.converged = False
+            self.failure_reason = diag_e.failure_reason
+            self._write_back()
+            return -1
+
         rc = self._run_newton_raphson_core()
         if rc == 0:
             return 0
@@ -3820,7 +3863,7 @@ class ACPowerFlowCalc:
                     self.failure_reason = saved_reason
                     self._write_back()
                 elif self.iterations > 1 or (np.isfinite(self.normF) and self.normF <= float(self.params.divergence_threshold)):
-                    # 热启动已实质推进多步或残差回归发散门槛内，放行后续稀疏 LM 信赖域回退
+                    # 热启动已实质推进多步或残差回归发散门槛内，放行后续高可靠回退
                     flat_initial_diverged = False
             else:
                 flat_initial_diverged = (
@@ -3835,9 +3878,42 @@ class ACPowerFlowCalc:
                 and self.normF > float(self.params.divergence_threshold)
             )
 
-        # 稀疏行均衡 Levenberg-Marquardt 信赖域回退：解决大移相器/非标变比/极小阻抗与零阻抗支路耦合下
-        # 无阻尼牛顿一步电压穿零发散问题（仅在常规牛顿失败时触发，常规算例零开销）。
-        # 严格尊重调用方显式极小 max_iter 预算与平启动首步初始残差超 divergence_threshold 的提前终止契约。
+        # 高可靠 ESPR-Newton 畸形潮流回退通道（默认 auto 模式启用；仅在常规牛顿失败时触发，常规算例零开销）
+        if (
+            self.solver_mode == "auto"
+            and int(self.max_iter) >= 3
+            and (not flat_initial_diverged)
+            and self.total_vars > 0
+            and self.total_vars == self.total_eq
+        ):
+            ok_e, x_e, nf_e, diag_e = _run_espr_newton_ac(
+                self,
+                x_start,
+                tol=float(self.tol),
+                config=self.espr_config,
+                x_warm_hint=x_warm,
+            )
+            self.espr_diagnostics = diag_e
+            if ok_e:
+                self.converged = True
+                self.x = x_e
+                self.normF = float(nf_e)
+                self.iterations = total_nr_iterations + int(diag_e.iterations)
+                self.failure_reason = ""
+                self._write_back()
+                return 0
+            # 若物理同伦已证实超越 SNB 崩溃极限，直接返回精准不可解证书，避免冗余 LM 空转
+            if diag_e.homotopy_status == "unsolvable_snb":
+                self.converged = False
+                self.iterations = total_nr_iterations + int(diag_e.iterations)
+                if np.isfinite(nf_e) and (not np.isfinite(self.normF) or nf_e < self.normF):
+                    self.x = x_e
+                    self.normF = float(nf_e)
+                self.failure_reason = diag_e.failure_reason
+                self._write_back()
+                return -1
+
+        # 原有稀疏行均衡 Levenberg-Marquardt 信赖域回退（standard 模式或特殊拓扑兜底）
         if int(self.max_iter) >= 3 and (not flat_initial_diverged) and self.total_vars > 0 and self.total_vars == self.total_eq:
             saved_x = self.x.copy()
             saved_iter = total_nr_iterations

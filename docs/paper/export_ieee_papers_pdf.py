@@ -34,15 +34,19 @@ GREEK_MAP = {
 }
 SYM_MAP = {
     r"\le": "≤", r"\leq": "≤", r"\ge": "≥", r"\geq": "≥", r"\ne": "≠", r"\neq": "≠",
-    r"\ll": "≪", r"\gg": "≫", r"\triangleq": "≜",
+    r"\ll": "≪", r"\gg": "≫", r"\lesssim": "≲", r"\gtrsim": "≳", r"\triangleq": "≜",
+    r"\succeq": "⪰", r"\succ": "≻", r"\preceq": "⪯", r"\prec": "≺",
     r"\approx": "≈", r"\sim": "~", r"\equiv": "≡", r"\propto": "∝",
-    r"\times": "×", r"\cdot": "·", r"\pm": "±", r"\mp": "∓",
+    r"\times": "×", r"\cdot": "·", r"\odot": "⊙", r"\oplus": "⊕", r"\otimes": "⊗",
+    r"\pm": "±", r"\mp": "∓", r"\ell": "ℓ",
     r"\to": "→", r"\rightarrow": "→", r"\leftarrow": "←", r"\Rightarrow": "⇒",
+    r"\iff": "⇔", r"\Leftrightarrow": "⇔", r"\mapsto": "↦",
     r"\in": "∈", r"\notin": "∉", r"\subseteq": "⊆", r"\subset": "⊂", r"\setminus": "∖",
     r"\cup": "∪", r"\cap": "∩", r"\emptyset": "∅", r"\varnothing": "∅",
-    r"\wedge": "∧", r"\vee": "∨", r"\neg": "¬", r"\forall": "∀", r"\exists": "∃",
+    r"\wedge": "∧", r"\land": "∧", r"\vee": "∨", r"\lor": "∨", r"\neg": "¬", r"\forall": "∀", r"\exists": "∃",
     r"\infty": "∞", r"\partial": "∂", r"\nabla": "∇", r"\dots": "…", r"\ldots": "…",
-    r"\cdots": "⋯", r"\top": "⊤", r"\dagger": "†", r"\ddagger": "‡", r"\star": "*", r"\circ": "°", r"\sum": "∑",
+    r"\cdots": "⋯", r"\top": "⊤", r"\perp": "⊥", r"\parallel": "∥", r"\angle": "∠",
+    r"\dagger": "†", r"\ddagger": "‡", r"\star": "*", r"\circ": "°", r"\sum": "∑",
     r"\prod": "∏", r"\int": "∫", r"\lfloor": "⌊", r"\rfloor": "⌋",
     r"\lceil": "⌈", r"\rceil": "⌉", r"\|": "‖", r"\mid": "|", r"\langle": "⟨", r"\rangle": "⟩",
     r"\quad": "&emsp;", r"\qquad": "&emsp;&emsp;", r"\;": "&thinsp;", r"\,": "&thinsp;",
@@ -179,7 +183,7 @@ def render_inline_math(expr: str) -> str:
             break
 
     # 常见正体算子（用 (?![A-Za-z]) 避免 \min_ / \log_ 失效）
-    for op in ("max", "min", "exp", "log", "ln", "sin", "cos", "tan", "arg", "sup", "inf", "median", "sign", "diag", "floor", "ceil", "dim", "ker", "blkdiag", "clip"):
+    for op in ("max", "min", "exp", "log", "ln", "sin", "cos", "tan", "arg", "sup", "inf", "median", "sign", "diag", "floor", "ceil", "dim", "ker", "blkdiag", "clip", "rank", "tr", "span", "argmin", "argmax", "Re", "Im"):
         s = re.sub(rf"\\{op}(?![A-Za-z])", f'<span class="mrm">{op}</span>', s)
 
     # 希腊字母与数学符号（按长到短替换防前缀冲突）
@@ -379,7 +383,9 @@ def format_ieee_ref(e: Dict[str, str]) -> str:
             fmt_auths.append(html.escape(a))
     if len(fmt_auths) > 6:
         auth_html = ", ".join(fmt_auths[:3]) + ", <em>et al.</em>"
-    elif len(fmt_auths) > 1:
+    elif len(fmt_auths) == 2:
+        auth_html = fmt_auths[0] + " and " + fmt_auths[1]
+    elif len(fmt_auths) > 2:
         auth_html = ", ".join(fmt_auths[:-1]) + ", and " + fmt_auths[-1]
     else:
         auth_html = fmt_auths[0] if fmt_auths else ""
@@ -456,6 +462,7 @@ def tex_inline_to_html(text: str, cite_map: Dict[str, int], label_map: Dict[str,
         s = _replace_cmd_1arg(s, r"\emph", lambda a: f"<em>{a}</em>")
         s = _replace_cmd_1arg(s, r"\textit", lambda a: f"<em>{a}</em>")
         s = _replace_cmd_1arg(s, r"\texttt", lambda a: f"<code>{a}</code>")
+        s = _replace_cmd_1arg(s, r"\url", lambda a: f'<a href="{a}" style="color:#1b4f72;text-decoration:none;font-family:monospace;font-size:0.92em;">{a}</a>')
 
     # 常见 LaTeX 标点、变音符与转义
     s = s.replace(r"\%", "%").replace(r"\_", "_").replace(r"\&", "&amp;")
@@ -593,31 +600,60 @@ def parse_latex_algorithm(alg_tex: str, alg_num: int, cite_map: Dict[str, int], 
         ln = raw.strip()
         if not ln:
             continue
-        if ln.startswith(r"\Require"):
-            c = ln[len(r"\Require"):].strip()
-            lines_out.append(f'<div class="alg-req"><strong>Input:</strong> {tex_inline_to_html(c, cite_map, label_map)}</div>')
-        elif ln.startswith(r"\If"):
+        cmd_m = re.match(r"^\\([A-Za-z]+)\b(.*)$", ln)
+        if not cmd_m:
+            continue
+        cmd = cmd_m.group(1).lower()
+        rest = cmd_m.group(2).strip()
+        if cmd == "require":
+            lines_out.append(f'<div class="alg-req"><strong>Input:</strong> {tex_inline_to_html(rest, cite_map, label_map)}</div>')
+        elif cmd == "ensure":
+            lines_out.append(f'<div class="alg-req"><strong>Output:</strong> {tex_inline_to_html(rest, cite_map, label_map)}</div>')
+        elif cmd == "for":
             step_no += 1
-            c, _ = _extract_braced(ln, ln.find("{"))
-            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*12}pt"><span class="alg-no">{step_no}:</span> <strong>if</strong> {tex_inline_to_html(c, cite_map, label_map)} <strong>then</strong></div>')
+            c = _extract_braced(rest, 0)[0] if rest.startswith("{") else rest
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>for</strong> {tex_inline_to_html(c, cite_map, label_map)} <strong>do</strong></div>')
             indent += 1
-        elif ln.startswith(r"\EndIf"):
+        elif cmd == "endfor":
             indent = max(0, indent - 1)
             step_no += 1
-            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*12}pt"><span class="alg-no">{step_no}:</span> <strong>end if</strong></div>')
-        elif ln.startswith(r"\While"):
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>end for</strong></div>')
+        elif cmd == "if":
             step_no += 1
-            c, _ = _extract_braced(ln, ln.find("{"))
-            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*12}pt"><span class="alg-no">{step_no}:</span> <strong>while</strong> {tex_inline_to_html(c, cite_map, label_map)} <strong>do</strong></div>')
+            c = _extract_braced(rest, 0)[0] if rest.startswith("{") else rest
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>if</strong> {tex_inline_to_html(c, cite_map, label_map)} <strong>then</strong></div>')
             indent += 1
-        elif ln.startswith(r"\EndWhile"):
+        elif cmd == "elsif":
             indent = max(0, indent - 1)
             step_no += 1
-            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*12}pt"><span class="alg-no">{step_no}:</span> <strong>end while</strong></div>')
-        elif ln.startswith(r"\State"):
+            c = _extract_braced(rest, 0)[0] if rest.startswith("{") else rest
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>else if</strong> {tex_inline_to_html(c, cite_map, label_map)} <strong>then</strong></div>')
+            indent += 1
+        elif cmd == "else":
+            indent = max(0, indent - 1)
             step_no += 1
-            c = ln[len(r"\State"):].strip().replace(r"\Return", r"\textbf{return}")
-            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*12}pt"><span class="alg-no">{step_no}:</span> {tex_inline_to_html(c, cite_map, label_map)}</div>')
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>else</strong></div>')
+            indent += 1
+        elif cmd == "endif":
+            indent = max(0, indent - 1)
+            step_no += 1
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>end if</strong></div>')
+        elif cmd == "while":
+            step_no += 1
+            c = _extract_braced(rest, 0)[0] if rest.startswith("{") else rest
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>while</strong> {tex_inline_to_html(c, cite_map, label_map)} <strong>do</strong></div>')
+            indent += 1
+        elif cmd == "endwhile":
+            indent = max(0, indent - 1)
+            step_no += 1
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>end while</strong></div>')
+        elif cmd == "return":
+            step_no += 1
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> <strong>return</strong> {tex_inline_to_html(rest, cite_map, label_map)}</div>')
+        elif cmd == "state":
+            step_no += 1
+            c = rest.replace(r"\Return", r"\textbf{return}").replace(r"\RETURN", r"\textbf{return}")
+            lines_out.append(f'<div class="alg-ln" style="padding-left:{indent*10}pt"><span class="alg-no">{step_no}:</span> {tex_inline_to_html(c, cite_map, label_map)}</div>')
     return (
         f'<div class="alg-box">'
         f'<div class="alg-hdr"><strong>Algorithm {alg_num}</strong> &nbsp;{tex_inline_to_html(cap_txt, cite_map, label_map)}</div>'
@@ -921,15 +957,15 @@ body {{
   column-fill: balance;
 }}
 .abstract-p {{
-  font-size: 8.6pt;
-  line-height: 1.28;
+  font-size: 8.5pt;
+  line-height: 1.24;
   font-weight: 600;
-  margin: 0 0 5pt 0;
+  margin: 0 0 4pt 0;
 }}
 .kw-p {{
-  font-size: 8.4pt;
-  line-height: 1.28;
-  margin: 0 0 8pt 0;
+  font-size: 8.3pt;
+  line-height: 1.24;
+  margin: 0 0 5pt 0;
 }}
 .sec-hdr {{
   font-size: 9.8pt;
@@ -981,34 +1017,43 @@ code {{
 }}
 .span-all {{
   column-span: all;
-  margin: 7pt 0 8pt 0;
+  margin: 5pt 0 6pt 0;
   break-inside: avoid;
 }}
 .ieee-fig {{
-  margin: 6pt 0 7pt 0;
+  margin: 3.5pt 0 4.5pt 0;
   text-align: center;
   break-inside: avoid;
 }}
 .ieee-fig img {{
-  max-width: 98%;
+  max-width: 97%;
+  max-height: 74mm;
+  object-fit: contain;
   height: auto;
   display: block;
-  margin: 0 auto 3pt auto;
+  margin: 0 auto 2.0pt auto;
 }}
 .ieee-fig figcaption {{
-  font-size: 7.9pt;
-  line-height: 1.25;
+  font-size: 7.5pt;
+  line-height: 1.18;
   text-align: justify;
   color: #222222;
 }}
 .ieee-table {{
-  margin: 6pt 0 8pt 0;
+  margin: 4pt 0 4.5pt 0;
   break-inside: avoid;
   page-break-inside: avoid;
 }}
 .ieee-table:not(.span-all) {{
   display: inline-block;
   width: 100%;
+}}
+.ieee-table:not(.span-all) table {{
+  font-size: 6.8pt;
+  line-height: 1.18;
+}}
+.ieee-table:not(.span-all) th, .ieee-table:not(.span-all) td {{
+  padding: 1.8pt 1.8pt;
 }}
 .ieee-table:not(.span-all) thead {{
   display: table-row-group;
@@ -1035,20 +1080,23 @@ code {{
   border-collapse: collapse;
   border-top: 1.2pt solid #111111;
   border-bottom: 1.2pt solid #111111;
-  font-size: 7.3pt;
-  line-height: 1.24;
+  font-size: 7.0pt;
+  line-height: 1.18;
 }}
 .ieee-table th {{
   border-bottom: 0.7pt solid #222222;
-  padding: 2.8pt 2.5pt;
+  padding: 2.2pt 2.0pt;
   text-align: center;
   font-weight: 700;
   vertical-align: middle;
 }}
 .ieee-table td {{
-  padding: 2.2pt 2.5pt;
+  padding: 1.55pt 1.8pt;
   text-align: center;
   vertical-align: middle;
+}}
+.ieee-table.tbl-wide td:nth-child(n+3) {{
+  white-space: nowrap;
 }}
 .ieee-table td:first-child, .ieee-table th:first-child {{
   text-align: left;
@@ -1060,24 +1108,25 @@ code {{
   border-top: 0.5pt solid #888888;
   text-align: left;
   font-size: 7.0pt;
-  padding-top: 3pt;
+  padding-top: 2.5pt;
+  white-space: normal;
 }}
 .nom-tbl {{
   width: 100%;
   border-collapse: collapse;
-  font-size: 8.0pt;
-  line-height: 1.24;
-  margin: 2pt 0 6pt 0;
+  font-size: 7.3pt;
+  line-height: 1.12;
+  margin: 1pt 0 2pt 0;
 }}
 .nom-tbl td {{
-  padding: 1.4pt 2pt;
+  padding: 0.65pt 1.5pt;
   vertical-align: top;
 }}
 .nom-sym {{
-  width: 28%;
+  width: 23%;
   font-weight: 600;
   white-space: nowrap;
-  padding-right: 5pt;
+  padding-right: 4pt;
 }}
 .alg-box {{
   border-top: 1.1pt solid #111111;
@@ -1233,14 +1282,14 @@ code {{
   list-style: none;
   margin: 3pt 0 0 0;
   padding: 0;
-  font-size: 7.5pt;
-  line-height: 1.24;
+  font-size: 7.3pt;
+  line-height: 1.18;
 }}
 .refs li {{
   display: flex;
   align-items: baseline;
   gap: 3pt;
-  margin-bottom: 2.2pt;
+  margin-bottom: 1.5pt;
   break-inside: avoid;
 }}
 .ref-no {{
@@ -1323,11 +1372,18 @@ def build_chinese_pdf(
     )
     for tok, h in tokens.items():
         body_html = body_html.replace(f"<p>{tok}</p>", h).replace(tok, h)
-    # 表题防跨页孤行（兼容表题内含 <code> / <span class="math">）
+    # 表题防跨页孤行（兼容 <p><strong>表X：...</strong></p> 与 <h4>表X：...</h4>）
     body_html = re.sub(
         r'<p>(<strong>表\s*\d+[：:].*?</strong>)</p>',
         r'<p class="zh-tbl-cap">\1</p>',
         body_html,
+        flags=re.S,
+    )
+    body_html = re.sub(
+        r'<h4>(表\s*\d+[：:].*?)</h4>',
+        r'<p class="zh-tbl-cap"><strong>\1</strong></p>',
+        body_html,
+        flags=re.S,
     )
 
     # 拆出通栏题头（<h1> + 紧随的首个注记 <blockquote>），其余正文进入双栏容器
@@ -1347,7 +1403,10 @@ def build_chinese_pdf(
         note_html = m.group(3) or ""
         m_head = re.search(r"<thead>(.*?)</thead>", tbl_html, flags=re.S)
         n_cols = len(re.findall(r"<th\b", m_head.group(1))) if m_head else 0
+        n_rows = len(re.findall(r"<tr\b", tbl_html))
         span_cls = " zh-span-all" if n_cols >= 4 else ""
+        if n_cols >= 9 or n_rows >= 18:
+            span_cls += " zh-wide-tbl"
         note_wrapped = f'<div class="zh-tbl-note">{note_html}</div>' if note_html else ""
         return f'<div class="zh-tbl-wrap{span_cls}">{cap_html}{tbl_html}{note_wrapped}</div>'
 
@@ -1367,26 +1426,36 @@ def build_chinese_pdf(
     # 剩余 <blockquote>（算法 1 伪代码框）赋予学术三线算法框类
     body_html = body_html.replace("<blockquote>", '<div class="zh-alg-box">').replace("</blockquote>", "</div>")
 
-    # 附加与英文投稿版一一对应的完整参考文献列表
-    tex_src = (paper_dir / tex_name).read_text(encoding="utf-8")
-    bib = parse_bib(paper_dir / bib_name)
-    cite_order: List[str] = []
-    seen_c = set()
-    for m in re.finditer(r"\\cite\{([^}]+)\}", tex_src):
-        for k in m.group(1).split(","):
-            k = k.strip()
-            if k and k not in seen_c:
-                seen_c.add(k)
-                cite_order.append(k)
-    ref_lis = []
-    for idx_r, k in enumerate(cite_order, 1):
-        entry = bib.get(k)
-        ref_txt = format_ieee_ref(entry) if entry else html.escape(k)
-        ref_lis.append(f'<li><span class="zh-ref-no">[{idx_r}]</span><span class="zh-ref-txt">{ref_txt}</span></li>')
-    refs_section = (
-        '<h2 class="zh-ref-hdr">参考文献（与英文投稿版一致）</h2>'
-        f'<ul class="zh-refs">{"".join(ref_lis)}</ul>'
-    )
+    # 若正文尚未自带参考文献节，则附加与英文投稿版一一对应的完整参考文献列表；若已自带则直接套用紧凑文献样式
+    if re.search(r"<h2>参考文献", body_html):
+        body_html = re.sub(
+            r'(<h2>参考文献.*?</h2>\s*)<ol>',
+            r'\1<ol class="zh-refs-ol">',
+            body_html,
+            count=1,
+            flags=re.S,
+        )
+        refs_section = ""
+    else:
+        tex_src = (paper_dir / tex_name).read_text(encoding="utf-8")
+        bib = parse_bib(paper_dir / bib_name)
+        cite_order: List[str] = []
+        seen_c = set()
+        for m in re.finditer(r"\\cite\{([^}]+)\}", tex_src):
+            for k in m.group(1).split(","):
+                k = k.strip()
+                if k and k not in seen_c:
+                    seen_c.add(k)
+                    cite_order.append(k)
+        ref_lis = []
+        for idx_r, k in enumerate(cite_order, 1):
+            entry = bib.get(k)
+            ref_txt = format_ieee_ref(entry) if entry else html.escape(k)
+            ref_lis.append(f'<li><span class="zh-ref-no">[{idx_r}]</span><span class="zh-ref-txt">{ref_txt}</span></li>')
+        refs_section = (
+            '<h2 class="zh-ref-hdr">参考文献（与英文投稿版一致）</h2>'
+            f'<ul class="zh-refs">{"".join(ref_lis)}</ul>'
+        )
 
     full_html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1580,6 +1649,34 @@ table {{
   font-size: 7.0pt;
   line-height: 1.24;
 }}
+.zh-wide-tbl {{
+  break-inside: auto !important;
+}}
+.zh-wide-tbl table {{
+  font-size: 6.4pt;
+  line-height: 1.15;
+  break-inside: auto;
+}}
+.zh-wide-tbl thead th {{
+  padding: 2.0pt 1.8pt;
+}}
+.zh-wide-tbl tbody td {{
+  padding: 1.4pt 1.8pt;
+}}
+.zh-wide-tbl tbody tr {{
+  break-inside: avoid;
+}}
+.zh-refs-ol {{
+  margin: 3pt 0 0 15pt;
+  padding: 0;
+  font-family: "Times New Roman", Times, serif;
+  font-size: 7.2pt;
+  line-height: 1.18;
+}}
+.zh-refs-ol li {{
+  margin-bottom: 1.5pt;
+  break-inside: avoid;
+}}
 .zh-nom-tbl {{
   margin: 2pt 0 6pt 0;
   font-size: 7.2pt;
@@ -1723,7 +1820,7 @@ def main() -> None:
         tps_dir, "main_ieee_tps_zh.md", "paper_ieee_tps_zh.pdf",
         "IEEE Transactions on Power Systems (拟投)",
         "main_ieee_tps_en.tex", "references_tps.bib",
-        header_note="大规模交直流混联电力系统状态估计",
+        header_note="大规模交直流混联电力系统等式约束稀疏状态估计与不良数据辨识",
     )
 
     print("Exporting IEEE TSG English & Chinese PDFs...")
@@ -1735,7 +1832,7 @@ def main() -> None:
         tsg_dir, "main_ieee_tsg_zh.md", "paper_ieee_tsg_zh.pdf",
         "IEEE Transactions on Smart Grid (拟投)",
         "main_ieee_tsg_en.tex", "references_tsg.bib",
-        header_note="大规模多能管网与电耦合系统统一状态估计",
+        header_note="大规模多能管网与电耦合系统统一稀疏状态估计与可观测性补齐",
     )
     print("All 4 PDFs exported successfully.")
 

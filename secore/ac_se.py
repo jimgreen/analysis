@@ -220,6 +220,9 @@ from secore.se_math import (
     bdr_defer_unconv_enabled,
     bdr_final_restart_enabled,
     filter_robust_state_gross_candidates,
+    adaptive_hard_equality_weight,
+    build_measurement_device_ids,
+    scaled_chi2_anomaly_threshold,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     select_tight_equality_rows,
@@ -11417,23 +11420,22 @@ class ACStateEstimator(BaseElectricStateEstimator):
         sw_spec = specs.get("switch")
         if sw_spec is not None:
             sw_rows, col_re, col_im = sw_spec
-            V_sw, has_sw = build_switch_current_curvature_columns(
-                target_n_state,
-                sw_rows,
-                col_re,
-                col_im,
-                state_vec,
-                residual,
-                weight,
-            )
-            if has_sw and V_sw is not None:
-                parts.append(V_sw)
+            if np.any((weight[sw_rows] > 0.0) & (residual[sw_rows] < 0.0)):
+                V_sw, has_sw = build_switch_current_curvature_columns(
+                    target_n_state,
+                    sw_rows,
+                    col_re,
+                    col_im,
+                    state_vec,
+                    residual,
+                    weight,
+                )
+                if has_sw and V_sw is not None:
+                    parts.append(V_sw)
 
-        # 两级无量纲锥尖门控：前 3 步无回溯/阻尼时仅拦截极端高权强锥尖 (rho>=0.85 且 curv>10) 以保首步零重分解；
-        # 进入常规曲率补全后，数学上所有负残差 r<0 的 ||I|| 二阶曲率 -w*r*∇²||I|| = w|r|/||I||*u_⊥u_⊥^T 恒严格半正定，
-        # 全量启用（不再以 0.50 截断丢弃）以彻底消除稀疏盲区 50x~160x 曲率失配。
+        # 前 3 步无阻尼仅拦截极端强锥尖 (rho>=0.85 且 curv>10)；常规阶段对有效负残差启用精确秩 1 半正定二阶曲率
         reg_min_rel = 0.0 if include_regular_ac_curv else 0.85
-        reg_min_curv = 1e-8 if include_regular_ac_curv else 10.0
+        reg_min_curv = 1e-4 if include_regular_ac_curv else 10.0
         reg_light_gate = 0.0
         bt_spec = specs.get("branch")
         pq_spec = specs.get("pq_current")
@@ -12699,7 +12701,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             self.evaluate(x, measurement_plan_tables, out=z_est)
             self._measurement_residual(z, z_est, measurement_plan_tables, out=residual)
             init_obj_gp = self._weighted_objective(weight, residual)
-            if np.isfinite(init_obj_gp) and init_obj_gp > 1.0e1:
+            if np.isfinite(init_obj_gp) and init_obj_gp > 1.0e7:
                 gp_seed = _try_so2_and_exact_gp_ac(x, x, init_obj_gp, rotate_sw=False)
                 if gp_seed is not None and gp_seed[3] < 0.95 * init_obj_gp:
                     x, z_gp0, r_gp0, objective = gp_seed
@@ -13318,7 +13320,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         step_damping > 0.0
                         or backtrack_streak > 0
                         or fullstep_osc_streak > 0
-                        or (np.isfinite(prev_max_correction) and prev_max_correction > 5.0e-3 and max_correction >= 0.75 * prev_max_correction)
+                        or (np.isfinite(prev_max_correction) and prev_max_correction > 5.0e-6 and max_correction >= 0.70 * prev_max_correction)
                     )
                 ):
                     dx_plbfgs_ac = ac_plbfgs.compute_direction(
@@ -13482,7 +13484,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         or (
                             _ls_i == 0
                             and (
-                                (iteration == 1 and objective > 1.0e2)
+                                (iteration == 1 and objective > 1.0e2 and candidate_objective > 0.25 * objective)
                                 or (max_correction >= 0.05 and candidate_objective > 0.85 * objective and objective > 1.0e-2)
                             )
                         )
@@ -13534,7 +13536,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             self.evaluate(c_lb, measurement_plan_tables, out=z_lb_t)
                             self._measurement_residual(z, z_lb_t, measurement_plan_tables, out=r_lb_t)
                             o_lb = self._weighted_objective(weight, r_lb_t)
-                            if np.isfinite(o_lb) and o_lb < best_lb_o - max(1.0e-12, 1.0e-6 * (abs(objective) + 1.0)):
+                            if np.isfinite(o_lb) and o_lb < best_lb_o - max(1.0e-12, 1.0e-10 * (abs(objective) + 1.0)):
                                 best_lb_o = o_lb
                                 best_lb_ac = (c_lb, z_lb_t.copy(), r_lb_t.copy(), o_lb, w_lb)
                                 break
@@ -13654,13 +13656,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     prev_step_accepted = False
                     continue
                 _n_act_hom_e = max(int(effective_n_meas) if effective_n_meas else int(weight.size), 1)
+                _ac_hom_thr_e = scaled_chi2_anomaly_threshold(weight)
                 if (
                     not homotopy_restart_done
                     and self.flat_start
                     and x0 is None
                     and ac_constraint_col_mask is not None
                     and np.isfinite(objective)
-                    and (2.0 * objective / float(_n_act_hom_e)) > 0.05
+                    and (2.0 * objective / float(_n_act_hom_e)) > _ac_hom_thr_e
                 ):
                     hom_res_esc = _try_ac_zi_homotopy_restart(objective)
                     if hom_res_esc is not None:
@@ -13767,11 +13770,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                         if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
                             aat_solver.invalidate_cached_factor()
                         normal_solver._last_superlu_factor = None
+                        _ac_esc_dx_lim = 2.0e-5 if (iteration < max(eff_iter_limit - 8, 12) and pinned_cols.size == 0) else 5.0e-3
                         if (
                             np.isfinite(kkt_pe)
                             and kkt_pe <= max(5.0e-5, 50.0 * self.tol)
                             and np.isfinite(core_dx_pe)
-                            and core_dx_pe <= 5.0e-3
+                            and core_dx_pe <= _ac_esc_dx_lim
                             and not _state_out_of_bounds(x)
                         ):
                             conv_tag_e[0] = True
@@ -14171,16 +14175,18 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     force_lm_damping = 0.0
             damped_kkt_tol = max(5e-4, 500.0 * self.tol)
             damped_obj_tol = max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
+            _ac_has_budget = iteration < max(eff_iter_limit - 8, 12)
+            _ac_curv_step_lim = 2.0e-5 if (_ac_has_budget and pinned_cols.size == 0) else 1e-3
             damped_kkt_stagnation_ok = (
                 curvature_damping_active
                 and step_damping > 0.0
                 and cur_rhs_inf <= damped_kkt_tol
-                and max_correction < 1e-3
+                and max_correction < _ac_curv_step_lim
                 and objective_change <= damped_obj_tol
             )
             if (
                 curvature_damping_active
-                and max_correction < 1e-3
+                and max_correction < _ac_curv_step_lim
                 and cur_rhs_inf > damped_kkt_tol
             ):
                 _curv_obj_rel = abs(float(objective_change)) / max(abs(float(previous_objective)), 1.0)
@@ -14192,14 +14198,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if (
                         curv_stagnation_streak >= 12
                         and cur_rhs_inf <= max(1e-3, 1000.0 * self.tol)
-                        and max_correction < 1e-3
+                        and max_correction < _ac_curv_step_lim
                         and objective_change <= damped_obj_tol
                     ):
                         damped_kkt_stagnation_ok = True
-                    elif curv_stagnation_streak >= (12 if cur_rhs_inf > 2e-3 else 40):
+                    elif curv_stagnation_streak >= (12 if cur_rhs_inf > 2e-3 else 40) and (
+                        not _ac_has_budget or max_correction < _ac_curv_step_lim
+                    ):
                         final_quantities_current = factor_is_current_weights
                         break
-            elif max_correction >= 1e-3:
+            elif max_correction >= _ac_curv_step_lim:
                 curv_stagnation_streak = 0
                 curv_stagnation_best_g = np.inf
             # 极高盲区平底谷驻点检测
@@ -14268,9 +14276,14 @@ class ACStateEstimator(BaseElectricStateEstimator):
             va_end_bk = min(int(self.base_switch_re), int(dx.size))
             va_max_dx_bk = float(np.max(np.abs(dx[:va_end_bk]))) if va_end_bk > 0 else max_correction
             box_kkt_obj_tol = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
+            _ac_free_healthy = (pinned_cols.size == 0) and (step_damping == 0.0) and (accepted_step >= 0.5)
+            _ac_allow_early_box_kkt = (not _ac_free_healthy or max_correction <= 2.0 * self.tol) and (
+                (not _ac_has_budget) or pinned_cols.size > 0 or max_correction <= 2.0e-5
+            )
             if (
                 not damped_kkt_stagnation_ok
                 and not used_frozen_step
+                and _ac_allow_early_box_kkt
                 and va_max_dx_bk <= 2e-2
                 and max_correction <= 0.1
                 and objective_change <= box_kkt_obj_tol
@@ -14331,7 +14344,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 box_kkt_stagnation_streak = 0
             practically_converged = (
                 (used_frozen_step or step_damping == 0.0 or damped_kkt_ok)
-                and max_correction < 10.0 * self.tol
+                and max_correction < 2.0 * self.tol
                 and objective_change <= stagnation_tol
             ) or damped_kkt_stagnation_ok
 
@@ -14401,7 +14414,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
             if np.isfinite(objective):
                 obj_window_ac.append(float(objective))
             _n_act_hom = max(int(effective_n_meas) if effective_n_meas else int(weight.size), 1)
-            _hom_obj_high = bool(np.isfinite(objective) and (2.0 * objective / float(_n_act_hom)) > 0.05)
+            _ac_hom_thr = scaled_chi2_anomaly_threshold(weight)
+            _hom_obj_high = bool(np.isfinite(objective) and (2.0 * objective / float(_n_act_hom)) > _ac_hom_thr)
             _hom_local_maratos = False
             if (
                 (not _hom_obj_high)
@@ -14425,7 +14439,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             _hom_coarse_deadlock = bool(
                 in_bdr_coarse_phase
                 and np.isfinite(objective)
-                and (2.0 * objective / float(_n_act_hom)) > 0.05
+                and (2.0 * objective / float(_n_act_hom)) > _ac_hom_thr
                 and (pinned_cols.size > 0 or step_damping >= 1.0e-2 or max_correction > 5.0e-3)
             )
             if (
@@ -14598,11 +14612,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
                         aat_solver.invalidate_cached_factor()
                     normal_solver._last_superlu_factor = None
+                    _ac_pol_dx_lim = 2.0e-5 if (iteration < max(eff_iter_limit - 8, 12) and pinned_cols.size == 0) else 5.0e-3
                     if (
                         np.isfinite(kkt_p)
                         and kkt_p <= max(5.0e-5, 50.0 * self.tol)
                         and np.isfinite(core_dx_p)
-                        and core_dx_p <= 5.0e-3
+                        and core_dx_p <= _ac_pol_dx_lim
                         and not _state_out_of_bounds(x)
                     ):
                         conv_tag_e[0] = True
@@ -14704,7 +14719,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             )
                     if nf_kkt_ok:
                         noise_floor_streak += 1
-                        if noise_floor_streak >= 5:
+                        _ac_nf_has_budget = iteration < max(eff_iter_limit - 12, 12)
+                        _ac_nf_can_stop = (
+                            (not _ac_nf_has_budget)
+                            or pinned_cols.size > 0
+                            or max_correction <= max(2.0e-5, 20.0 * self.tol)
+                        )
+                        if noise_floor_streak >= 5 and _ac_nf_can_stop:
                             conv_tag_e[0] = True
                             converged = True
                             final_quantities_current = bool(
@@ -14715,6 +14736,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 and last_factor_x_disp <= 5e-2
                             )
                             break
+                        if noise_floor_streak >= 5 and not _ac_nf_can_stop:
+                            noise_floor_streak = 0
                     else:
                         noise_floor_streak = 0
                 else:
@@ -14786,10 +14809,16 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                     box_pin_cache=box_pin_cache,
                                                     obj_cur=float(objective),
                                                 )
-                                                if tan_ok_lc:
+                                                _ac_lc_step_est = max(va_g_lc, all_g_lc, tan_dx_lc)
+                                                _ac_lc_can_stop = (
+                                                    (not _ac_has_budget)
+                                                    or pinned_cols.size > 0
+                                                    or min(max_correction, _ac_lc_step_est) <= 2.0e-5
+                                                )
+                                                if tan_ok_lc and _ac_lc_can_stop:
                                                     conv_tag_e[0] = True
                                                     converged = True
-                                                    max_correction = min(max_correction, max(va_g_lc, all_g_lc, tan_dx_lc))
+                                                    max_correction = min(max_correction, _ac_lc_step_est)
                                                     break
                                             if (
                                                 not lc_tangent_polish_used
@@ -15332,10 +15361,17 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 (ac_dt_alm == DEVICE_TYPE_ACPowerBalance)
                 | ((ac_dt_alm == DEVICE_TYPE_ACACConverter) & (ac_mt_alm == MEAS_TYPE_P_LOSS_BALANCE))
             )
+            _ac_hard_w = adaptive_hard_equality_weight(
+                weight,
+                ac_cons_mask,
+                ac_val_alm,
+                min_floor=1.0e4,
+                meas_ratio=5.0,
+            )
             ac_zi_rows = select_tight_equality_rows(
                 ac_cons_mask & ac_val_alm,
                 weight,
-                min_hard_weight=1.0e4,
+                min_hard_weight=_ac_hard_w,
             )
             if ac_zi_rows.size <= 0:
                 return
@@ -16508,14 +16544,20 @@ class ACStateEstimator(BaseElectricStateEstimator):
             dtype=np.int16,
         )
         val_arr = np.asarray(tbl.valid, dtype=bool)
-        eq_rows = select_tight_equality_rows(
-            (
-                (dt_arr == DEVICE_TYPE_ACPowerBalance)
-                | ((dt_arr == DEVICE_TYPE_ACACConverter) & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE))
-            )
-            & val_arr,
+        _ac_def_cons = (dt_arr == DEVICE_TYPE_ACPowerBalance) | (
+            (dt_arr == DEVICE_TYPE_ACACConverter) & (mt_arr == MEAS_TYPE_P_LOSS_BALANCE)
+        )
+        _ac_def_hard_w = adaptive_hard_equality_weight(
             weight_vec,
-            min_hard_weight=1.0e4,
+            _ac_def_cons,
+            val_arr,
+            min_floor=1.0e4,
+            meas_ratio=5.0,
+        )
+        eq_rows = select_tight_equality_rows(
+            _ac_def_cons & val_arr,
+            weight_vec,
+            min_hard_weight=_ac_def_hard_w,
         )
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
@@ -16713,6 +16755,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
             min_rows=1,
         )
+        base_elec_device_ids = build_measurement_device_ids(base_table)
         threshold, _ = compute_adaptive_bad_threshold(
             base_threshold,
             n_real_meas if n_real_meas > 0 else n_base,
@@ -19077,6 +19120,7 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             allow_quantile_gate=bool(result.converged),
                             row_thresholds=cur_row_thr,
                             group_ids=base_elec_groups,
+                            device_ids=base_elec_device_ids,
                         )
                         if batch_max >= 2
                         else []

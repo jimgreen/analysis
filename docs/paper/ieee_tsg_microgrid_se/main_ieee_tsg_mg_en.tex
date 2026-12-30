@@ -1,0 +1,525 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,bm,mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\graphicspath{{figures/}}
+\hyphenation{micro-grid micro-grids observ-ability zero-impedance homo-topy}
+
+\begin{document}
+
+\title{Sparse State Estimation for Hybrid AC/DC Microgrids With Zero-Impedance Switch Branches and AC RMS Current Measurements}
+
+\author{Author~One,~\IEEEmembership{Member,~IEEE,}
+        Author~Two,~\IEEEmembership{Senior~Member,~IEEE,}
+        and~Author~Three,~\IEEEmembership{Fellow,~IEEE}%
+\thanks{Manuscript prepared for submission to \emph{IEEE Transactions on Smart Grid}.}%
+\thanks{The authors are with the Department of Electrical Engineering (e-mail: author.one@institution.edu).}}
+
+\maketitle
+
+\begin{abstract}
+Static state estimation (SE) in hybrid AC/DC microgrids faces two metering issues. First, many meters sit on closed breakers and short busbars. Artificial small impedances inflate gain-matrix condition numbers by 4--7 orders of magnitude, while dropping breaker readings degrades angle and current accuracy. Second, distribution AC feeders rely on unsigned RMS currents ($|I|\ge 0$). Near zero flow during standby or light load, $|I|$ loses differentiability, Gauss--Newton omits a positive-semidefinite (PSD) rank-1 tangential curvature term under negative residuals, and even symmetry ($|{-I}|=|I|$) creates mirror roots. This paper presents a sparse SE solver with fixed defaults for hybrid AC/DC microgrids that also applies directly to pure-AC and pure-DC grids. A two-pass union-find screen converts short cables into explicit current switches only when each group holds at most one voltage source, preserving shunts; spanning-forest chords remove switch-loop nullspaces. For AC currents, negative readings are dropped, derivatives use hyperbolic smoothing, and rank-1 PSD tangential curvature columns are appended without extra Cholesky fill-in. A relative reactive sign-reversal test triggers two-step current-weight homotopy, followed by per-breaker bad data screening and two-stage SPD augmented Lagrangian updates. Across 26--312 bus hybrid, pure-AC, and pure-DC grids under $w_k=1/\sigma_k^2$ and identical CHOLMOD backends, the solver reaches 100.0\% flat-start convergence on every benchmark (24/24 diurnal hours), cuts voltage RMSE by 31\%--60\% over artificial impedances and branch current RMSE by $2.4\times$--$7.3\times$ over dropping currents, solves 312-bus grids in 215~ms (24-bus DC in 2.6~ms), and limits false removals to 0.05--0.10.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Hybrid AC/DC microgrid, state estimation, zero-impedance branch, circuit breaker telemetry, AC current magnitude measurement, second-order tangential curvature, homotopy continuation, sparse Cholesky factorization.
+\end{IEEEkeywords}
+
+\section*{Nomenclature}
+\addcontentsline{toc}{section}{Nomenclature}
+\begin{IEEEdescription}[\IEEEusemathlabelsep\IEEEsetlabelwidth{$\bm{V}_{\mathrm{curv}},\,\rho_k$}]
+\item[$\bm{x}\in\mathcal{X}\subseteq\mathbb{R}^n$] State vector comprising AC bus angles $\bm{\theta}_{\mathrm{ac}}$, AC/DC bus voltage magnitudes $\bm{V}_{\mathrm{ac}}, \bm{V}_{\mathrm{dc}}$ (complex phasor $\bar{V}_i=V_i e^{j\theta_i}$), AC switch complex currents $\bm{I}_{\mathrm{sw,re}}, \bm{I}_{\mathrm{sw,im}}$, DC switch currents $\bm{I}_{\mathrm{sw,dc}}$, and VSC port powers $\bm{x}_{\mathrm{vsc}}$.
+\item[$z_{\mathrm{th}},\,b_{\mathrm{sh}}$] Short-impedance threshold ($5\times 10^{-4}$~p.u.) and preserved shunt or magnetizing admittance.
+\item[$\bm{z},\,\bm{h}(\bm{x}),\,\bm{W}$] Measurement vector, measurement model, and diagonal weight matrix $\mathrm{diag}(w_1,\dots,w_m)$ with $w_k = 1/\sigma_k^2$.
+\item[$\bm{H}(\bm{x}),\,\bm{r}$] Sparse measurement Jacobian $\partial\bm{h}/\partial\bm{x}$ and residual vector $\bm{r} = \bm{z} - \bm{h}(\bm{x})$.
+\item[$\epsilon_I,\,\epsilon_c$] Hyperbolic zero-current smoothing constant ($10^{-10}$~p.u. for switches, $10^{-7}$~p.u. for branches/converters) and curvature floor ($10^{-4}$~p.u.).
+\item[$\bm{V}_{\mathrm{curv}},\,\rho_k$] Sparse rank-1 PSD tangential curvature column matrix and dimensionless negative-residual ratio $\rho_k = (-r_k)/|I_k|$.
+\item[$\bm{g}_{t,k},\,\kappa_k$] Tangential derivative vector of $|I_k|$ and non-negative curvature factor $w_k(-r_k)/\max(|I_k|,\epsilon_c)$.
+\item[$q_{\min},\,\rho_{\mathrm{flip}},\,\tau$] Reactive sign-reversal noise floor ($10^{-2}$~p.u.), relative reversal threshold ($1.2$), and BDR normalized-residual threshold (default $3.5$).
+\item[$\bm{c}(\bm{x}),\,\bm{\lambda},\,\bm{\gamma}$] Physical equality residuals (switch ties, zero injections, VSC losses), dual multipliers, and row-scaled penalty weights.
+\end{IEEEdescription}
+
+\section{Introduction}
+\IEEEPARstart{H}{ybrid} AC/DC microgrids connect AC feeders, DC photovoltaic (PV)--storage--charging subgrids, and bidirectional voltage-source converters (VSCs), reducing directly to pure-AC or pure-DC grids when no VSCs are present \cite{dehmorad2020hybrid_mg,lambrichts2023linear}. Static state estimation (SE) computes bus voltages, switch currents, and converter flows for control and protection \cite{abur2004power,primadianto2017review}. Recent hybrid AC/DC estimators address converter control-input errors \cite{fang2022robust_acdc} or rely on dense synchronized phasors \cite{lambrichts2023linear}, whereas most field microgrids still rely on limited non-synchronized SCADA/RTU meters \cite{dejongh2025limited}, where two physical features degrade standard weighted least-squares (WLS) solvers from flat starts.
+
+First, accurate meters often sit inside switchgear cabinets on closed circuit breakers, bus-tie switches, and short busbars ($|r|, |x| < 5\times 10^{-4}$~p.u.). Merging closed switches discards breaker readings, whereas small artificial reactances ($x_{\mathrm{art}} \sim 10^{-4}$--$10^{-6}$~p.u.) inject $O(10^8\text{--}10^{12})$ entries into $\bm{G} = \bm{H}^\top \bm{W} \bm{H}$ and cause severe ill-conditioning \cite{monticelli1991zero,monticelli1993modeling}. Generalized state estimation (GSE) \cite{alsac1998generalized}, circuit-based node-breaker models \cite{li2022circuit_gse,li2024convex_gse}, and topology-error methods \cite{soltani2023simultaneous} retain explicit switch states. Yet classical power-based GSE couples breaker current $I_{\mathrm{sw}} = \sqrt{P_{\mathrm{sw}}^2+Q_{\mathrm{sw}}^2}/V_i$ to bus voltage; converting every short link indiscriminately can short two voltage-controlled sources; and unmeasured parallel breaker loops create exact Jacobian nullspaces missed by diagonal checks.
+
+Second, sparse power transducers on distribution AC feeders make SE rely heavily on unsigned AC RMS current magnitudes ($|I| \ge 0$, without phase angle) \cite{primadianto2017review}, which introduce flat-start singularities and multiple solutions \cite{abur1997multiple,abur2004power}. Branch-current SE (BCSE) \cite{baran1995branch,pau2013efficient} helps radial AC feeders but does not cover meshed AC/DC switch loops or remove the cone tip of $|I|$ at $I = 0$. Squaring to $I^2$ yields vanishing gradients $\nabla(I^2)\to \bm{0}$ and exploding weights $w_{I^2} \propto 1/I^2$ near zero flow, while conic relaxations \cite{zhang2018conic}, general constrained solvers \cite{vanin2022constrained}, and learned statistical estimators \cite{habib2024deep} incur high per-step cost or offline training overhead under switching events. During nighttime PV standby or light load, negative current residuals ($r = z - |I| < 0$) produce a rank-1 positive-semidefinite (PSD) tangential curvature term of $O(1/|I|)$ that Gauss--Newton omits, causing tangential overshoot even with Armijo line search (GN-LS), while diagonal Levenberg--Marquardt (LM) damping \cite{nielsen1999damping} slows radial convergence and often stalls. Moreover, even symmetry ($|{-I}|=|I|$) creates mirror local minima under weak reactive telemetry that bulk-grid absolute checks ($z_Q\hat{z}_Q < -0.5$~p.u.) miss on small microgrids ($Q \sim 0.05$--$0.50$~p.u.).
+
+This paper resolves both issues in a sparse WLS solver with fixed defaults applicable to hybrid, pure-AC, and pure-DC microgrids:
+\begin{enumerate}
+    \item \emph{Safe short-impedance conversion and loop regularization:} A two-pass union-find screen converts short cables and unit-tap transformers into explicit AC complex / DC switch currents only when each merged group holds at most one voltage source, preserving shunts; spanning-forest chords remove unmeasured switch-loop nullspaces (Section~II).
+    \item \emph{Zero-fill-in rank-1 PSD tangential curvature:} After rejecting $z_I < 0$ and smoothing $|I|$ hyperbolically, negative-residual AC current meters across all device types append sparse rank-1 PSD columns $\bm{V}_{\mathrm{curv}}$ inside the first-order Jacobian support, adding zero extra Cholesky fill-in (Section~III).
+    \item \emph{Relative reactive-reversal homotopy and two-stage SPD-ALM:} A dimensionless reactive sign-reversal test triggers two-step current-weight homotopy accepted only on $>50\%$ objective drop, followed by per-device bad data screening and two-stage SPD augmented Lagrangian (SPD-ALM) updates (Section~IV).
+\end{enumerate}
+Section~V verifies the solver across 26--312 bus hybrid, IEEE 33/69, pure-AC/DC, islanded, topology-error, and 24-hour benchmarks under one CHOLMOD backend; Section~VI concludes.
+
+\section{Switch and Short-Impedance Modeling for Hybrid AC/DC Microgrids}
+
+\subsection{State Vector With Explicit Switch Currents and Single-Domain Reduction}
+Consider a microgrid with AC buses, DC buses, high-$R/X$ AC cables or low-resistance DC feeders, closed AC and DC switches (circuit breakers, disconnectors, and zero-impedance busbars), and bidirectional VSCs \cite{beerten2012generalized}. Instead of using switch powers $(P_{\mathrm{sw}}, Q_{\mathrm{sw}})$, we place explicit AC complex switch currents $\bm{I}_{\mathrm{sw,ac}} = \bm{I}_{\mathrm{sw,re}} + j\bm{I}_{\mathrm{sw,im}}$ and DC switch currents $\bm{I}_{\mathrm{sw,dc}}$ directly in the state vector:
+\begin{equation}
+\bm{x} = \begin{bmatrix}
+\bm{\theta}_{\mathrm{ac}}^\top & \bm{V}_{\mathrm{ac}}^\top & \bm{I}_{\mathrm{sw,re}}^\top & \bm{I}_{\mathrm{sw,im}}^\top & \bm{V}_{\mathrm{dc}}^\top & \bm{I}_{\mathrm{sw,dc}}^\top & \bm{x}_{\mathrm{vsc}}^\top
+\end{bmatrix}^\top \in \mathcal{X},
+\label{eq:state_vec}
+\end{equation}
+where $\bm{x}_{\mathrm{vsc}} = [\dots, P_{\mathrm{dc},k}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k}, \dots]^\top$ collects the port powers of active VSCs $k \in \mathcal{K}_{\mathrm{vsc}}$. The box $\mathcal{X}$ keeps $V_{\mathrm{ac},i} \ge V_{\mathrm{floor}}$ and $V_{\mathrm{dc},d} \ge V_{\mathrm{floor}}$ with $V_{\mathrm{floor}} = 0.1$~p.u. Because \eqref{eq:state_vec} groups states by electrical domain, the same solver handles pure-AC and pure-DC microgrids without code changes. When $\mathcal{K}_{\mathrm{vsc}} = \emptyset$ and no DC buses exist, \eqref{eq:state_vec} reduces to $[\bm{\theta}_{\mathrm{ac}}^\top, \bm{V}_{\mathrm{ac}}^\top, \bm{I}_{\mathrm{sw,re}}^\top, \bm{I}_{\mathrm{sw,im}}^\top]^\top$ with the AC switch and current curvature updates active. When $\mathcal{K}_{\mathrm{vsc}} = \emptyset$ and no AC buses exist, it reduces to $[\bm{V}_{\mathrm{dc}}^\top, \bm{I}_{\mathrm{sw,dc}}^\top]^\top$ with short-busbar conversion, explicit DC breaker currents, loop chord regularization, and SPD-ALM updates active.
+
+Representing each closed AC switch $\ell=(i,j)$ by $(I_{\mathrm{sw,re},\ell}, I_{\mathrm{sw,im},\ell})$ brings three practical benefits over power-based GSE:
+\begin{enumerate}
+    \item \emph{Voltage-decoupled breaker current equation:} The RMS current across breaker $\ell$ depends only on its own current variables:
+    \begin{equation}
+    h_{I,\ell}(\bm{x}) = \sqrt{I_{\mathrm{sw,re},\ell}^2 + I_{\mathrm{sw,im},\ell}^2}.
+    \label{eq:sw_imag}
+    \end{equation}
+    Equation~\eqref{eq:sw_imag} eliminates the $1/V_i$ denominator coupling under low bus voltages and yields an exact closed-form second-order tangential curvature near $I=0$.
+    \item \emph{Bilinear switch power and $O(1)$ tie equations:} Switch complex power leaving bus $i$ is $S_{\mathrm{sw},\ell,i} = \bar{V}_i I_{\mathrm{sw},\ell}^* = V_i e^{j\theta_i}(I_{\mathrm{sw,re},\ell} - j I_{\mathrm{sw,im},\ell})$ (with complex voltage phasor $\bar{V}_i = V_i e^{j\theta_i}$), entering nodal KCL bilinearly. Closed-switch equipotential constraints are linear with unit Jacobian entries:
+    \begin{equation}
+    \theta_{\mathrm{ac},i} - \theta_{\mathrm{ac},j} = 0,\quad V_{\mathrm{ac},i} - V_{\mathrm{ac},j} = 0,\quad V_{\mathrm{dc},d} - V_{\mathrm{dc},l} = 0.
+    \label{eq:sw_tie}
+    \end{equation}
+    \item \emph{Mode-independent converter balance:} Taking $P_{\mathrm{ac},k}$ and $P_{\mathrm{dc},k}$ positive into converter $k$, each VSC $k$ linking AC bus $i$ and DC bus $d$ obeys the regularized loss balance \cite{beerten2012generalized}:
+    \begin{equation}
+    c_{\mathrm{loss},k}(\bm{x}) = P_{\mathrm{ac},k} + P_{\mathrm{dc},k} - \left(a_{\mathrm{v},k} + b_{\mathrm{v},k} I_{\mathrm{ac},k} + c_{\mathrm{v},k} I_{\mathrm{ac},k}^2\right) = 0,
+    \label{eq:vsc_loss}
+    \end{equation}
+    where $(a_{\mathrm{v},k}, b_{\mathrm{v},k}, c_{\mathrm{v},k})$ are converter loss coefficients ($P_{\mathrm{ac},k}+P_{\mathrm{dc},k}=P_{\mathrm{loss},k}\ge 0$) and $I_{\mathrm{ac},k} = \sqrt{P_{\mathrm{ac},k}^2 + Q_{\mathrm{ac},k}^2 + \epsilon_{\mathrm{vsc}}^2} / \max(V_{\mathrm{ac},i}, V_{\min})$ ($\epsilon_{\mathrm{vsc}}=10^{-8}$~p.u., $V_{\min}=10^{-3}$~p.u.). Since \eqref{eq:vsc_loss} involves only port quantities, the estimator runs unchanged in both grid-connected and master--slave islanded grid-forming (GFM) modes, as long as each VSC's three port states $(P_{\mathrm{dc},k}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k})$ are observable from \eqref{eq:vsc_loss} and at least two independent port or adjacent power/current readings.
+\end{enumerate}
+
+\subsection{Short-Impedance Classification With Shunt Preservation}
+Distribution-level (medium-/low-voltage) microgrids contain short busbars and jumper cables with $|r| < z_{\mathrm{th}}$ and $|x| < z_{\mathrm{th}}$ (or $|r| < z_{\mathrm{th}}$ on DC links, default $z_{\mathrm{th}} = 5\times 10^{-4}$~p.u.), as well as unit-tap zero-shift short-impedance transformers. Keeping these links in $\bm{Y}_{\mathrm{bus}}$ creates series admittances above $2\times 10^3$~p.u. and inflates $\kappa(\bm{G})$. Yet turning every short link into an ideal tie can short two independent voltage-controlled sources (such as a utility PCC and a parallel V/f inverter), yielding inconsistent equality equations.
+
+We handle this with a two-pass union-find screen on the physical node graph:
+\begin{itemize}
+    \item \emph{Pass 1 (Physical breakers):} Merge all closed breakers and explicit zero-impedance branches, counting the number $n_{\mathrm{ctrl}}(\mathcal{C})$ of voltage-controlled sources in each connected component $\mathcal{C}$.
+    \item \emph{Pass 2 (Short-impedance links):} Convert a short cable or unit-tap zero-shift transformer $(u,v)$ into an explicit zero-impedance current branch if and only if $n_{\mathrm{ctrl}}(\mathcal{C}(u) \cup \mathcal{C}(v)) \le 1$. Non-unit-tap transformers retain their standard tap equations.
+    \item \emph{Shunt preservation:} For each converted AC cable with charging susceptance $b_{\mathrm{sh}}$ (or transformer with magnetizing admittance $g_t + j b_t$), we move $j b_{\mathrm{sh}}/2$ (or $g_t + j b_t$) to the endpoint bus shunts. Terminal powers $S_{ij} = \bar{V}_i I_{\mathrm{sw}}^* - j\frac{b_{\mathrm{sh}}}{2}V_i^2$ and currents $I_{ij} = I_{\mathrm{sw}} + j\frac{b_{\mathrm{sh}}}{2}\bar{V}_i$ restore that shunt term, preserving nodal KCL and matching finite-difference Jacobians within $10^{-6}$.
+\end{itemize}
+
+\subsection{Spanning-Forest Regularization for Parallel Switch Loops}
+Double-busbar substations with two parallel bus-tie breakers form closed zero-impedance loops. If neither breaker carries a direct active (or reactive) flow meter, nodal KCL determines only the sum of parallel currents. The circulating difference current lies in the Jacobian nullspace. Because each switch column keeps an $O(1)$ diagonal entry from KCL rows, diagonal weak-state checks fail to detect this rank loss.
+
+Before iteration, we scan active zero-impedance edges separately for AC active ($P$), AC reactive ($Q$), and DC current ($I$) channels. Restricting the graph to edges without direct channel meters, we build a union-find spanning forest. Whenever an unmeasured zero-impedance edge closes a loop, we attach a weak zero-flow pseudo-measurement to that chord edge only. Its weight is $w_{\mathrm{loop}} = 10^{-2}$ under unit weighting, and scales as $w_{\mathrm{loop}} = \max(10^{-2}, 10^{-3}\,\mathrm{median}(w_{\mathrm{real}}))$ when $\mathrm{median}(w_{\mathrm{real}}) \ge 10^3$ under $w_k = 1/\sigma_k^2$. Staying at least three orders of magnitude below real weights avoids estimation bias while limiting the condition-number spread in $\bm{G}$. Radial and metered switches are left untouched. The scan runs in $O(|E_{\mathrm{zero}}|\alpha(|V|))$ time, and when bus-merging post-processing is requested on collapsed zero-impedance islands, parallel sharing is recovered via the minimum-$\ell_2$-norm graph Laplacian KCL solution. Fig.~\ref{fig:arch} outlines the three stages of the estimator.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig1_mg_architecture}
+\caption{Three-stage sparse state estimation workflow for hybrid AC/DC microgrids (reducing directly to pure-AC and pure-DC networks): Stage~1 models zero- and short-impedance switches and removes loop nullspaces (Section~II); Stage~2 solves non-negative AC RMS currents with rank-1 PSD tangential curvature (Section~III); Stage~3 runs relative reactive-reversal homotopy, bad data screening, and two-stage SPD-ALM equality updates (Section~IV).}
+\label{fig:arch}
+\end{figure}
+
+\section{Non-Negative RMS Current Singularity and Rank-1 PSD Curvature Solving}
+
+\subsection{Three Numerical Issues Near $I = 0$}
+Unsigned AC RMS current meters sit on five device types in microgrids: zero-impedance switches ($|I_{\mathrm{sw}}|$), AC lines and transformers ($|I_{\mathrm{br}}|$), VSC AC ports ($|I_{\mathrm{ac}}|$), loads, and generators ($|I_{\mathrm{inj}}|=\sqrt{P^2+Q^2}/V$). When nighttime PV inverters, idle batteries, or backup feeders carry near-zero current, three numerical issues appear:
+
+\begin{enumerate}
+    \item \emph{Non-differentiability at $I=0$ and squared-current degeneracy:} On the $(I_{\mathrm{re}}, I_{\mathrm{im}})$ plane, $h(I) = \sqrt{I_{\mathrm{re}}^2 + I_{\mathrm{im}}^2} \ge 0$ forms a cone tip at the origin where $\nabla h$ does not exist. Hard thresholding creates discontinuous gradient jumps. Squaring to $I^2$ removes the square root, but $\nabla(I^2) = 2 I \nabla I \to \bm{0}$ as $I \to 0$ eliminates Jacobian sensitivity, while variance propagation $w_{I^2} = w_I / (4 \max(z_I^2, \epsilon^2))$ inflates light-load weights by orders of magnitude.
+    \item \emph{Omitted rank-1 PSD tangential curvature under negative residuals:} For one current reading, let $f_k(\bm{x}) = \frac{1}{2} w_k r_k(\bm{x})^2$ with $r_k = z_k - |I_k(\bm{x})|$. Its exact Hessian is
+    \begin{equation}
+    \nabla^2 f_k = w_k (\nabla |I_k|)(\nabla |I_k|)^\top - w_k r_k \nabla^2 |I_k|.
+    \label{eq:exact_hess}
+    \end{equation}
+    With respect to $(I_{\mathrm{re}}, I_{\mathrm{im}})^\top$, the norm Hessian is rank-1 positive semidefinite:
+    \begin{equation}
+    \nabla^2_{(I_{\mathrm{re}}, I_{\mathrm{im}})} |I_k| = \frac{1}{|I_k|} \bm{t}_k \bm{t}_k^\top \succeq \bm{0}, \qquad \bm{t}_k = \frac{1}{|I_k|} \begin{bmatrix} -I_{\mathrm{im},k} \\ I_{\mathrm{re},k} \end{bmatrix}.
+    \label{eq:norm_hess}
+    \end{equation}
+    When the residual is negative ($r_k = z_k - |I_k| < 0$, which occurs often near zero flow whenever $|I_k|$ exceeds a small or zero reading $z_k \ge 0$), the second term in \eqref{eq:exact_hess}, $-w_k r_k \nabla^2 |I_k| = \frac{w_k(-r_k)}{|I_k|}\bm{t}_k\bm{t}_k^\top$, is positive semidefinite and diverges as $O(1/|I_k|)$. Gauss--Newton retains only the radial term $w_k (\nabla |I_k|)(\nabla |I_k|)^\top$, causing tangential overshoot around the origin even with Armijo backtracking. Diagonal LM damping adds $\mu \bm{D}$ to all coordinates equally, slowing radial convergence without matching the rank-1 tangential term.
+    \item \emph{Even-symmetric local mirror roots:} Because $|{-I}| = |I|$, high-weight current meters paired with weak reactive or voltage meters can trap iterations in a voltage-inverted, reactive-reversed local minimum with $\|\Delta\bm{x}\|_\infty < 10^{-6}$ but $3\%$--$6\%$ bus voltage error.
+\end{enumerate}
+
+\subsection{Non-Negative Prefilter and Hyperbolic Smoothing}
+Before matrix assembly, a physical domain check inspects all AC RMS current readings. Any negative value ($z_I < 0$) is physically invalid and rejected immediately. Exact zero readings ($z_I = 0$) from idle inverters or open-end feeders are retained.
+
+To avoid $0/0$ derivative jumps without biasing normal-load estimates, analytical derivatives replace $|I_k|$ in the denominator with the hyperbolic norm:
+\begin{equation}
+\tilde{I}_k = \sqrt{|I_k|^2 + \epsilon_I^2}, \qquad \frac{\partial |I_k|}{\partial \bm{x}} \approx \frac{1}{\tilde{I}_k}\,\mathrm{Re}\!\left(I_k^* \frac{\partial I_k}{\partial \bm{x}}\right),
+\label{eq:hyp_smooth}
+\end{equation}
+using $\epsilon_I = 10^{-10}$~p.u. for explicit switch currents and $\epsilon_I = 10^{-7}$~p.u. for AC branches, transformers, loads, generators, and VSC ports. For normal currents ($|I_k| \ge 0.01$~p.u.), the relative derivative bias $\epsilon_I^2/(2|I_k|^2)$ stays below $5\times 10^{-11}$, while at $I_k = 0$ the derivative varies smoothly.
+
+\subsection{Two-Phase Rank-1 PSD Tangential Curvature Augmentation}
+A full Newton Hessian can become indefinite and break sparse Cholesky factorization \cite{chen2008cholmod}. When $r_k > 0$, $-w_k r_k \nabla^2 |I_k|$ in \eqref{eq:exact_hess} is negative semidefinite, so we omit it to keep the normal matrix SPD (slow positive-residual tails are handled by aligned secant extrapolation in Section~IV-B). Whenever $r_k = z_k - |I_k| < 0$, we project the PSD norm Hessian \eqref{eq:norm_hess} through the first-order complex-current Jacobian $\bm{J}_{I,k} = \partial(I_{\mathrm{re},k}, I_{\mathrm{im},k})/\partial\bm{x}$:
+\begin{equation}
+\Delta\bm{G}_k = \kappa_k\,\bm{g}_{t,k}\bm{g}_{t,k}^\top = \bm{v}_k \bm{v}_k^\top \succeq \bm{0}, \qquad \kappa_k = \frac{w_k (-r_k)}{\max(|I_k|, \epsilon_c)},
+\label{eq:rank1_curv}
+\end{equation}
+where $\epsilon_c = 10^{-4}$~p.u. caps the curvature weight at $I_k = 0$ ($\epsilon_c \gg \epsilon_I$ limits the upper bound of $\kappa_k$ so a single zero-flow meter cannot inflate $\kappa(\bm{G})$, whereas $\epsilon_I$ only smooths first derivatives) and $\bm{v}_k = \sqrt{\kappa_k}\,\bm{g}_{t,k}$. The three AC device classes give closed-form sparse vectors $\bm{g}_{t,k}$:
+\begin{itemize}
+    \item \emph{Zero-impedance switches (exact second-order Hessian):} Because $I_{\mathrm{sw},\ell}$ enters $\bm{x}$ linearly, \eqref{eq:rank1_curv} gives the exact residual Hessian with two nonzeros on $(I_{\mathrm{sw,re},\ell}, I_{\mathrm{sw,im},\ell})$, using $\tilde{I}_{\mathrm{sw},\ell} = \sqrt{|I_{\mathrm{sw},\ell}|^2 + \epsilon_I^2}$:
+    \begin{equation}
+    \bm{g}_{t,\ell}^{\mathrm{sw}} = \frac{1}{\tilde{I}_{\mathrm{sw},\ell}}\begin{bmatrix}-I_{\mathrm{sw,im},\ell} \\ I_{\mathrm{sw,re},\ell}\end{bmatrix}.
+    \label{eq:gt_sw}
+    \end{equation}
+    \item \emph{AC lines and two-/three-winding transformers (chain-rule PSD curvature):} For terminal current $I_k = Y_{\mathrm{self}}\bar{V}_{\mathrm{own}} + Y_{\mathrm{mut}}\bar{V}_{\mathrm{other}} (+ Y_{\mathrm{third}}\bar{V}_{\mathrm{third}})$, setting $u_k^* = I_k^* / \tilde{I}_k$ with $\tilde{I}_k = \sqrt{|I_k|^2 + \epsilon_I^2}$ yields
+    \begin{equation}
+    \bm{g}_{t,k}^{\mathrm{br}} = \mathrm{Im}\!\left(u_k^* \frac{\partial I_k}{\partial \bm{x}}\right),
+    \label{eq:gt_br}
+    \end{equation}
+    with 2--6 nonzeros on the endpoint $(\theta, V)$ columns: $\mathrm{Re}(u_k^* Y_m \bar{V}_m)$ for $\theta_m$ and $\mathrm{Im}(u_k^* Y_m e^{j\theta_m})$ for $V_m$. Keeping $\bm{J}_{I,k}^\top (\nabla^2 |I_k|) \bm{J}_{I,k}$ captures the dominant $O(1/|I_k|)$ cone curvature while dropping indefinite polar trigonometric second derivatives so $\Delta\bm{G}_k \succeq \bm{0}$ always holds.
+    \item \emph{VSC, load, and generator ports (exact $(P,Q)$-subspace PSD block):} With $I_k = S_k / \tilde{V}_i$, $\tilde{V}_i = \max(V_i, V_{\min})$, and $\tilde{S}_k = \sqrt{P_k^2 + Q_k^2 + \epsilon_I^2}$, the $(P_k, Q_k)$ tangential vector is
+    \begin{equation}
+    \bm{g}_{t,k}^{\mathrm{pq}} = \frac{1}{\tilde{V}_i \tilde{S}_k}\begin{bmatrix}-Q_k \\ P_k\end{bmatrix},
+    \label{eq:gt_pq}
+    \end{equation}
+    which captures the $O(1/S_k)$ cone curvature while dropping indefinite $V_i$ cross-second derivatives to keep the matrix PSD. For VSC ports, \eqref{eq:gt_pq} acts directly on the explicit $(P_{\mathrm{ac},k}, Q_{\mathrm{ac},k})$ states; for load and generator injections, it maps into $\bm{x}$ via the injection gradient $\bm{g}_{t,k}^{\mathrm{inj}} = [\nabla P_k,\,\nabla Q_k]\,\bm{g}_{t,k}^{\mathrm{pq}}$, whose nonzero support likewise stays inside $\mathrm{supp}(\bm{H}_{k,:}^\top)$.
+\end{itemize}
+
+Stacking the active columns from \eqref{eq:rank1_curv}--\eqref{eq:gt_pq} into $\bm{V}_{\mathrm{curv}} = [\bm{v}_{k_1}, \dots, \bm{v}_{k_p}]$ and forming $\bm{A} = [\bm{H}^\top \bm{W}^{1/2},\; \bm{V}_{\mathrm{curv}}]$ gives the SPD normal equation:
+\begin{equation}
+\left(\bm{A}\bm{A}^\top + \mu\bm{D}\right)\Delta\bm{x} = \left(\bm{H}^\top\bm{W}\bm{H} + \bm{V}_{\mathrm{curv}}\bm{V}_{\mathrm{curv}}^\top + \mu\bm{D}\right)\Delta\bm{x} = \bm{H}^\top\bm{W}\bm{r},
+\label{eq:curv_normal}
+\end{equation}
+where $\mu \ge 0$ follows continuous Nielsen trust-region damping \cite{nielsen1999damping} and $\bm{D}$ uses only real-measurement diagonals (excluding virtual equality rows).
+
+To keep early iterations fast on well-behaved snapshots while covering light-load cone tips completely, branch and converter curvature columns follow a two-phase rule based on $\rho_k = (-r_k)/|I_k|$:
+\begin{equation}
+\text{include } k \iff
+\begin{cases}
+r_k < 0 \;\land\; \rho_k \ge 0.85 \;\land\; \kappa_k > 10, & t < 3 \text{ and no backtrack}, \\
+r_k < 0 \;\land\; \kappa_k > 10^{-4}, & \text{after backtrack or } t \ge 3.
+\end{cases}
+\label{eq:cone_gate}
+\end{equation}
+Under $w_k = 1/\sigma_k^2$ (practical CTs have $\sigma_I \le 0.05$~p.u., so $w_I \ge 400$), for $|I_k| \ge \epsilon_c$, $\rho_k \ge 0.85$ automatically gives $\kappa_k = w_k\rho_k \ge 340 > 10$, while $\kappa_k > 10$ blocks noisy low-weight pseudo-measurements in the first three steps. Switch curvature columns reserve fixed two-nonzero slots so CHOLMOD reuses one symbolic analysis across iterations.
+
+\emph{Sparsity Preservation and Near-Zero Local Convergence:} Comparing \eqref{eq:hyp_smooth} with \eqref{eq:gt_sw}--\eqref{eq:gt_pq} shows that $\mathrm{supp}(\bm{v}_k) \subseteq \mathrm{supp}(\bm{H}_{k,:}^\top)$ for every active current meter $k$. Each nonzero entry $(p,q)$ of $\bm{v}_k \bm{v}_k^\top$ already exists in $w_k \bm{H}_{k,:}^\top \bm{H}_{k,:}$, so $\mathcal{S}(\bm{H}^\top \bm{W} \bm{H} + \bm{V}_{\mathrm{curv}}\bm{V}_{\mathrm{curv}}^\top) = \mathcal{S}(\bm{H}^\top \bm{W} \bm{H})$. Because $\bm{V}_{\mathrm{curv}}\bm{V}_{\mathrm{curv}}^\top \succeq \bm{0}$, \eqref{eq:curv_normal} stays strictly SPD whenever $\bm{H}^\top\bm{W}\bm{H} + \mu\bm{D} \succ \bm{0}$ and adds zero extra Cholesky fill-in \cite{chen2008cholmod}, costing only $O(n_{\mathrm{curv}})$ column assembly. Near a stationary point with $r_k < 0$, the dropped polar trigonometric and $V_i$-cross second derivatives plus the floor $\epsilon_c = 10^{-4}$~p.u. leave a small bounded Hessian gap on active near-zero lines. Thus, while Gauss--Newton oscillates tangentially (steps $\sim 10^{-4}$--$10^{-3}$), \eqref{eq:curv_normal} reaches the 7-digit objective plateau quickly and contracts linearly to $\|\Delta\bm{x}\|_\infty \sim 10^{-6}$--$10^{-5}$, two to three orders below meter noise ($\sigma \sim 10^{-3}$--$10^{-2}$~p.u.).
+
+\section{Homotopy Escape, Two-Stage SPD-ALM, and Complete Algorithm}
+
+\subsection{Relative Reactive Sign-Reversal Check and Homotopy Escape}
+When high-weight AC current meters ($w_I \ge 50$, i.e., $\sigma_I \le 0.14$~p.u. under $w_k = 1/\sigma_k^2$) coexist with weak reactive and voltage telemetry, iterations can settle at a mirror root with inverted downstream voltages and reversed reactive flows. Earlier transmission-grid checks tested $z_Q \hat{z}_Q < -0.5$ and $J > 10$. On small microgrids (1--10~MVA base), feeder reactive power is typically $0.05$--$0.50$~p.u., so even a full sign reversal gives $z_Q \hat{z}_Q \in [-0.25, -0.0025] > -0.5$ and passes undetected.
+
+We replace the absolute product with a relative sign-reversal test over branch, load, generator, and VSC reactive meters ($Q_{\mathrm{from}}, Q_{\mathrm{to}}, Q_{\mathrm{load}}, Q_{\mathrm{gen}}, Q_{\mathrm{ac}}$) whenever AC current meters are present:
+\begin{equation}
+\begin{aligned}
+z_{Q,i}\,\hat{z}_{Q,i} < 0, &\quad \min(|z_{Q,i}|, |\hat{z}_{Q,i}|) > q_{\min}, \\
+\frac{|z_{Q,i} - \hat{z}_{Q,i}|}{\max(|z_{Q,i}|, |\hat{z}_{Q,i}|, q_{\min})} > \rho_{\mathrm{flip}}, &\quad \frac{|r_{Q,i}|}{\sigma_{Q,i}} = |r_{Q,i}|\sqrt{w_{Q,i}} > \max(\tau, 3.0),
+\end{aligned}
+\label{eq:scale_free_flip}
+\end{equation}
+where $q_{\min} = 10^{-2}$~p.u. suppresses noise zero-crossings near unity power factor, $\rho_{\mathrm{flip}} = 1.2$, and $\tau$ is the BDR normalized-residual threshold (default $\tau = 3.5$, so $\max(\tau, 3.0)$ stays at least $3\sigma$). Because $z_{Q,i}\hat{z}_{Q,i}<0$ implies $|z_{Q,i}-\hat{z}_{Q,i}| = |z_{Q,i}| + |\hat{z}_{Q,i}|$, setting $\rho_{\mathrm{flip}} = 1.2$ requires the smaller side to exceed $20\%$ of the larger side, separating genuine sign reversals from minor zero-crossing noise. Under $w_k = 1/\sigma_k^2$, the last inequality is directly a normalized-residual significance check, and $J(\bm{x}) > 1.0$ matches $\chi^2 > 2.0$. If at least two reactive meters satisfy \eqref{eq:scale_free_flip} and $J(\bm{x}) > 1.0$, the solver executes two-step current-weight homotopy:
+\begin{enumerate}
+    \item \emph{Direction-locking step:} Reduce active AC current weights to $\tilde{w}_I = 10^{-4} w_I$ and run up to 20 iterations from $\bm{x}^{(0)}$ so voltage and power meters lock the physical voltage-drop and reactive-flow directions.
+    \item \emph{Full-weight restart:} Restart from the direction-locked state with the original weights $\bm{w}$. Accept $\bm{x}_{\mathrm{hom}}$ only if it converges and reduces the full-weight objective by more than 50\% ($J(\bm{x}_{\mathrm{hom}}) < 0.5\,J(\bm{x})$).
+\end{enumerate}
+Normal physical solutions never trigger \eqref{eq:scale_free_flip}, adding zero overhead on regular snapshots, and the objective check prevents regression; on ultra-sparse feeders with fewer than two reactive meters, standard load power-factor pseudo-measurements provide the required directional reference.
+
+\subsection{Two-Stage SPD-ALM Equality Updates and Complete Algorithm}
+Hard physical equalities $\bm{c}(\bm{x}) = \bm{0}$—closed switch ties \eqref{eq:sw_tie}, true zero injections, and VSC losses \eqref{eq:vsc_loss}—are enforced in two stages instead of one indefinite Hachtel augmented system \cite{nocedal2006numerical,gjelsvik1985hachtel}. Keeping the main solver SPD lets the loop reuse one CHOLMOD $LL^\top$ symbolic ordering and stops unremoved gross errors from spreading across neighboring meters through hard equalities during bad data rejection (BDR). During main WLS iteration and BDR, equality rows use moderate row-norm-scaled weights and stay out of $\bm{D}$. If positive-residual light-load currents ($r_k = z_k - |I_k| > 0$) cause slow monotone contraction in the tail, an aligned secant extrapolation $\bm{x}_{\mathrm{ext}} = \bm{x}^{(t)} + \alpha_{\mathrm{ext}}(\bm{x}^{(t)} - \bm{x}^{(t-1)})$ is tried with step halving whenever consecutive steps align ($\cos(\Delta\bm{x}^{(t)}, \Delta\bm{x}^{(t-1)}) \ge 0.80$) and accepted only upon strict full-weight objective decrease. The main loop stops upon strict contraction ($\|\Delta\bm{x}^{(t)}\|_\infty < \mathrm{tol} = 10^{-6}$) or a stationary KKT plateau ($\Delta J/\max(J,1)\le 10^{-7}$, scaled KKT gradient $\max_j |[\bm{H}^\top\bm{W}\bm{r}]_j|/\max(G_{jj},1) \le 5\times 10^{-5}$, and $\|\Delta\bm{x}^{(t)}\|_\infty \le 5\times 10^{-5}$).
+
+Gross errors are screened via largest normalized residuals (LNR) \cite{handschin1975bad} with rank checks and post-removal objective verification. Because active power, reactive power, and current channels on the same zero-impedance breaker strongly smear residuals onto one another, batch BDR removes at most one channel per physical breaker or branch in each round before re-estimating. On microgrids with fewer than 300 states, aggressive 1-hop batch relaxation is disabled to prevent coupled false removals while retaining multi-device batching on larger grids.
+
+After BDR ends, a second-stage row-scaled SPD-ALM loop updates $\bm{\lambda} \leftarrow \bm{\lambda} + \bm{\gamma} \odot \bm{c}(\bm{x})$ until hard equality residuals drop below $5\times 10^{-6}$~p.u., falling back to a Hachtel equality step only if normal-equation squaring slows equality contraction on high-$R/X$ links. To work consistently under both unit weights and $w_k = 1/\sigma_k^2$, hard constraints must have weights above both a base floor and $5\times$ the median real-measurement weight. This prevents soft nodal balance rows on metered load buses from being projected as hard zero injections. For networks under 256 states, Stage-2 uses direct sparse LU to factor the same SPD system without repeated CHOLMOD setup overhead. In the subsequent free-column update, any unconstrained coordinate $j$ whose nonlinear curvature exceeds its Gauss--Newton diagonal $G_{jj}$ receives a positive diagonal secant term $d_j^{\mathrm{sec}} = \max(0,\, -\Delta g_j / \Delta x_j - G_{jj})$, cutting Stage-2 refinement from tens of backtracking passes to a few steps while halting once the free-column relative drop falls below $10^{-6}$ with negligible step movement.
+
+Algorithm~\ref{alg:mg_se} summarizes the complete procedure. Because $\bm{V}_{\mathrm{curv}}$ adds no extra fill-in, each main-loop iteration has the same sparse Cholesky cost as standard WLS ($O(\mathrm{nnz}(\bm{L}))$ per numerical factorization) plus $O(n_{\mathrm{curv}})$ vector assembly.
+
+\begin{algorithm}[!t]
+\caption{Sparse State Estimation for Hybrid AC/DC Microgrids}
+\label{alg:mg_se}
+\begin{algorithmic}[1]
+\STATE \textbf{Input:} Hybrid AC/DC (or pure-AC/pure-DC) microgrid model, measurements $\bm{z}$, weights $w_k = 1/\sigma_k^2$, defaults $z_{\mathrm{th}}=5\times 10^{-4}$, $\epsilon_c=10^{-4}$, $\mathrm{tol}=10^{-6}$, $t_{\max}=80$.
+\STATE \textbf{Prefilter:} Drop invalid AC current readings $z_I < 0$; keep $z_I = 0$.
+\STATE \textbf{Short-$Z$ Screen:} Run two-pass union-find ($n_{\mathrm{ctrl}}\le 1$) to turn short cables and unit-tap transformers into explicit current switches \eqref{eq:state_vec}--\eqref{eq:sw_tie}; move shunts $b_{\mathrm{sh}}$ to endpoint buses.
+\STATE \textbf{Loop Regularization:} Build spanning forests on unmeasured zero-impedance edges ($P, Q, I$ channels); add weak chord pseudo-measurements ($w_{\mathrm{loop}}$) on cycle-closing chords.
+\STATE Initialize flat start $\bm{x}^{(0)}$, $\mu \leftarrow 0$, $\mathrm{backtracked}\leftarrow \mathrm{false}$.
+\FOR{$t = 0, 1, \dots, t_{\max}-1$}
+    \STATE Evaluate $\bm{r}^{(t)}$, hyperbolic Jacobian $\bm{H}^{(t)}$ \eqref{eq:hyp_smooth}, and two-phase $\bm{V}_{\mathrm{curv}}^{(t)}$ \eqref{eq:rank1_curv}--\eqref{eq:cone_gate} (for AC/hybrid grids).
+    \STATE Solve SPD normal equation \eqref{eq:curv_normal} via CHOLMOD with Nielsen damping $\mu$ to obtain $\Delta\bm{x}^{(t)}$ and update $\bm{x}^{(t+1)}$ (with aligned secant extrapolation on monotone tails).
+    \IF{$\|\Delta\bm{x}^{(t)}\|_\infty < \mathrm{tol}$ \textbf{or} KKT plateau (Section~IV-B) reached}
+        \STATE \textbf{break}
+    \ENDIF
+\ENDFOR
+\IF{AC currents present \textbf{and} $\ge 2$ reactive meters satisfy \eqref{eq:scale_free_flip} \textbf{and} $J(\bm{x}) > 1.0$}
+    \STATE Run direction-locking ($\tilde{w}_I = 10^{-4}w_I$, $\le 20$ iters) and full-weight restart to get $\bm{x}_{\mathrm{hom}}$; accept if converged and $J(\bm{x}_{\mathrm{hom}}) < 0.5 J(\bm{x})$.
+\ENDIF
+\IF{BDR enabled}
+    \STATE Screen largest normalized residuals with rank check (at most one channel per breaker per round); re-solve Steps 6--12 if gross errors are removed.
+\ENDIF
+\STATE \textbf{Stage-2 SPD-ALM:} Select hard equalities ($w_c \ge 5\,\mathrm{median}(w_{\mathrm{real}})$) and update $\bm{\lambda} \leftarrow \bm{\lambda} + \bm{\gamma} \odot \bm{c}(\bm{x})$ with secant-curvature free-column updates until $\|\bm{c}(\hat{\bm{x}})\|_\infty < 5\times 10^{-6}$~p.u.
+\STATE \textbf{Output:} State estimate $\hat{\bm{x}}$, switch currents $\hat{\bm{I}}_{\mathrm{sw}}$, diagnostics.
+\end{algorithmic}
+\end{algorithm}
+
+\section{Case Studies and Comparative Verification}
+
+\subsection{Test Systems, Statistical Weighting, and Fair Baselines}
+All tests run in Python~3.11.6 with SciPy and CHOLMOD on an Intel Core i9-13900H workstation (14 cores / 20 threads, 2.60~GHz base, 64~GB RAM, Windows~11). Fixed defaults are used throughout ($\mathrm{tol}=10^{-6}$, $t_{\max}=80$, flat start $V=1.0$~p.u., $\theta=0^\circ$, $z_{\mathrm{th}}=5\times 10^{-4}$~p.u.). Warm-up solves precede timing to remove cold-cache jitter. Reported solve time covers the core estimation loop only, excluding file I/O and diagnostic SVD.
+
+Every real measurement carries zero-mean Gaussian noise with per-unit standard deviation $\sigma_k$. AC current magnitudes are physically truncated at zero ($z_I = \max(0, I_{\mathrm{true}} + \varepsilon_I)$, $\varepsilon_I \sim \mathcal{N}(0,\sigma_I^2)$), introducing only physical non-negativity when $I_{\mathrm{true}} \lesssim \sigma_I$ with no artificial offset (note that zero truncation adds a mild $O(\sigma_I/\sqrt{2\pi})$ positive bias at $I_{\mathrm{true}}\approx 0$, captured in $I_{\mathrm{light}}^{\max}$). Default standard deviations are $\sigma_V = 0.004$ (bus voltages), $\sigma_{P,Q}^{\mathrm{sw}} = 0.004$ (switchgear meters), $\sigma_{P,Q}^{\mathrm{br}} = 0.012$ (feeder/VSC powers), $\sigma_{P,Q}^{\mathrm{ld}} = 0.030$ (load powers), and $\sigma_I = 0.005$ (CT current magnitudes). Weights follow exact inverse variance $w_k = 1 / \sigma_k^2$ ($w_V=6.25\times 10^4$, $w_{\mathrm{sw}}=6.25\times 10^4$, $w_{\mathrm{br}}=6.94\times 10^3$, $w_{\mathrm{ld}}=1.11\times 10^3$, $w_I=4.0\times 10^4$), so the chi-square statistic equals $\chi^2 = \sum_{k \in \mathcal{M}_{\mathrm{real}}} (r_k/\sigma_k)^2 = 2 J_{\mathrm{real}}(\bm{x})$ without extra scaling.
+
+We test five modular hybrid AC/DC microgrids scaling from 26 to 312 buses (Table~\ref{tab:systems}). Each 26-bus zone ($S_{\mathrm{base}} = 10$~MVA) holds an 18-bus 10~kV AC subgrid ($R/X \in [1.1, 1.4]$, 6 closed breakers including two parallel bus-tie breakers, 2 short busbars with $r,x\sim 10^{-4}$~p.u., PV, and 5 loads), an 8-bus 1.5~kV DC subgrid (3 closed DC breakers, 1 short busbar $r=1.5\times 10^{-4}$~p.u., battery storage, DC PV, and EV loads), and 2 VSCs using standard constant-plus-linear loss coefficients $a_{\mathrm{v},k}=0.008$~p.u., $b_{\mathrm{v},k}=0.006$~p.u., $c_{\mathrm{v},k}=0$ (while \eqref{eq:vsc_loss} retains $c_{\mathrm{v},k}$ for general high-current VSC models). (Benchmark scripts and modified IEEE 33/69 datasets will be released upon publication.)
+
+\begin{table}[!t]
+\centering
+\caption{Hybrid AC/DC Microgrid Benchmark Systems (26--312 Buses)}
+\label{tab:systems}
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{lccccccc}
+\toprule
+System & AC/DC Bus & States $n$ & Meas. $m$ & AC/DC Bk. & Short-$Z$ & VSCs & Z-Loops \\
+\midrule
+MG-26  & 18 / 8   & 64  & 162  & 6 / 3   & 3  & 2  & 1 \\
+MG-52  & 36 / 16  & 128 & 327  & 12 / 6  & 6  & 4  & 2 \\
+MG-104 & 72 / 32  & 256 & 657  & 24 / 12 & 12 & 8  & 4 \\
+MG-156 & 108 / 48 & 384 & 987  & 36 / 18 & 18 & 12 & 6 \\
+MG-312 & 216 / 96 & 768 & 1977 & 72 / 36 & 36 & 24 & 12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For fair comparison, \emph{all six methods share the same CHOLMOD AAT sparse SPD backend and the symmetric stopping rule of Section~IV-B} within $t_{\max}=80$ iterations, verified against $\|\Delta\bm{x}\|_\infty \le 5\times 10^{-5}$ with median terminal steps reported; RMSE averages all 30 terminated runs, and bold marks the best full-measurement result among methods with $\ge 90\%$ convergence.
+
+The five representative baselines isolate solver ablation, modeling treatments, and conventional WLS solving: \texttt{w/o}~$V_{\mathrm{curv}}$ runs the exact same engine as \texttt{Proposed} (identical switch model, Nielsen damping, aligned secant extrapolation, and Stage-2 SPD-ALM) with only $\bm{V}_{\mathrm{curv}}$ disabled; to isolate modeling choices alone, \texttt{ArtSmallX} ($x=10^{-5}$~p.u. replacing breakers, short-$Z$ screen off), \texttt{DropZIBMeas} (discards breaker readings, mimicking bus merging), and \texttt{DropACCurr} (drops AC RMS currents) all run on the same $\bm{V}_{\mathrm{curv}}$-enabled engine; and \texttt{GN-LS} is conventional polar Gauss--Newton WLS with Armijo line search on the same switch model.
+
+\subsection{Comparison Against Existing Treatments, Same-Engine Ablation, and Conventional Solvers}
+Table~\ref{tab:mc} reports 30-trial Monte Carlo flat-start results on MG-26 (\texttt{S1}: normal load; \texttt{S2}: light-load standby backup feeder and auxiliary VSC near $I\approx 0$; \texttt{S3}: higher voltage/power noise $\sigma_V=0.010, \sigma_{\mathrm{br}}=0.025, \sigma_{\mathrm{ld}}=0.045$ with accurate CTs $\sigma_I=0.004$) and MG-52 (\texttt{MG52-S2}). It also lists the light-load maximum current error $I_{\mathrm{light}}^{\max}$ (over lines with $|I_{\mathrm{true}}|<0.03$~p.u.) and median terminal step $\|\Delta\bm{x}\|_\infty$.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig2_mg_existing_handling}
+\caption{Comparison against existing modeling treatments under inverse-variance weights ($w_k=1/\sigma_k^2$, same $\bm{V}_{\mathrm{curv}}$ engine): (a) normalized RMSE ratios on IEEE69-S1 and IEEE33-S2 (where \texttt{ArtSmallX}'s apparent $I_{\mathrm{sw}}$ ratio $<1$ reflects its equal-reactance 50/50 split assumption on symmetric truth); (b) gain-matrix condition number $\kappa(\bm{G})$ on 26--312 bus microgrids.}
+\label{fig:existing}
+\end{figure}
+
+Four key trends emerge from Table~\ref{tab:mc} and Fig.~\ref{fig:existing}:
+\begin{enumerate}
+    \item \emph{Zero-impedance treatment and parallel ties:} \texttt{ArtSmallX} ($x_{\mathrm{art}}=10^{-5}$~p.u.) inflates $\kappa(\bm{G})$ by nearly five orders ($3.4\text{--}4.7\times 10^8 \to 2.4\text{--}3.8\times 10^{13}$), raising AC voltage RMSE up to $2.24\times$ and DC voltage RMSE up to $1.51\times$. Its lower apparent $I_{\mathrm{sw}}$ RMSE on symmetric benchmarks stems solely from assuming identical contact reactances (50/50 split) that halves single-sided noise; in our free-current model, metering the second tie cuts $I_{\mathrm{sw}}$ RMSE from $0.00237$ to $0.00198$~p.u. and $I_{\mathrm{br}}$ from $0.00243$ to $0.00229$~p.u. (20 trials). Conversely, when parallel ties carry a realistic asymmetric 65/35 current split (20 trials on MG-26 with true tie impedances $3.5\times 10^{-5}$ vs. $6.5\times 10^{-5}$~p.u., identical measurements), \texttt{Proposed} tracks the split without bias ($I_{\mathrm{sw}}$ RMSE $0.00276$/$0.00224$~p.u. for single-/dual-metered ties, tie-only $0.00354$/$0.00281$~p.u.), whereas \texttt{ArtSmallX}'s forced 50/50 split inflates $I_{\mathrm{sw}}$ RMSE by $12.5\times$--$14.8\times$ ($0.03463$/$0.03324$~p.u., tie-only $0.05893$/$0.05751$~p.u., $16.6\times$--$20.5\times$ worse). \texttt{DropZIBMeas} inflates $\theta_{\mathrm{ac}}$ RMSE by $1.69\times$--$3.23\times$ and $I_{\mathrm{sw}}$ RMSE up to $2.43\times$.
+    \item \emph{Value of AC RMS currents:} \texttt{DropACCurr} finishes in 4 steps but degrades $I_{\mathrm{br}}$ RMSE by $4.01\times$--$7.31\times$, $I_{\mathrm{sw}}$ RMSE by $1.32\times$--$1.88\times$, and $I_{\mathrm{light}}^{\max}$ by $4.62\times$--$7.57\times$ (up to $0.0342$~p.u.).
+    \item \emph{Effect of $\bm{V}_{\mathrm{curv}}$ and Stage-2 overhead:} On small smooth snapshots (\texttt{MG26-S1}/\texttt{S3}), \texttt{Proposed} achieves sub-$10^{-6}$ steps; its 17--22~ms margin over \texttt{GN-LS} reflects Stage-2 SPD-ALM and diagnostics. Direct timing shows Stage-2 takes 5.4~ms on \texttt{MG26-S1} (21.7~ms on \texttt{IEEE69-S2}) and drives $\|\bm{c}(\hat{\bm{x}})\|_\infty$ to $1.46\times 10^{-7}$ ($1.54\times 10^{-6}$)~p.u., versus $3.23\times 10^{-4}$ ($1.28\times 10^{-3}$)~p.u. for single-stage \texttt{GN-LS} ($830\times$--$2200\times$ looser). Under light load (\texttt{MG26-S2}, \texttt{MG52-S2}), disabling $\bm{V}_{\mathrm{curv}}$ slows same-engine solve time by $2.07\times$ (114.9 vs. 55.5~ms) and $1.94\times$ (150.2 vs. 77.6~ms), inflates median steps $10\times$--$13\times$, and drops MG52-S2 convergence to 93.3\%.
+    \item \emph{Conventional solvers under light load:} On \texttt{MG26-S2} and \texttt{MG52-S2}, \texttt{GN-LS} drops to 93.3\% and 66.7\% convergence (160.5 and 193.9~ms, $2.50\times$--$2.89\times$ slower). Under the same CHOLMOD backend (30 trials), squared-current $I^2$-WLS and diagonal Marquardt LM degrade further—43.3\% (69.2 iters, 228.8~ms) and 3.3\% (79.6 iters, 167.7~ms) on \texttt{MG52-S2}, both dropping to 0.0\% on \texttt{IEEE69-S2} (250.9 and 186.3~ms). A single-stage indefinite Hachtel sparse-LU solver (10 trials) reaches 90.0\% on \texttt{MG26-S1} (34.8~ms, $\|\bm{c}\|_\infty=1.68\times 10^{-14}$) but falls to 0.0\% on \texttt{IEEE69-S2} (391.3~ms, $3.12\times$ slower than \texttt{Proposed} due to missing tangential curvature and per-step indefinite LU). Fig.~\ref{fig:cone} summarizes IEEE69-S2 solver behavior and the $1.29\times$--$3.14\times$ same-engine $\bm{V}_{\mathrm{curv}}$ speedup across six light-load grids.
+\end{enumerate}
+
+\begin{table*}[!t]
+\centering
+\caption{Monte Carlo Flat-Start Comparison Across Four Microgrid Scenarios and Six Representative Methods (30 Trials, $w_k=1/\sigma_k^2$, Same CHOLMOD Backend \& Acceptance Threshold $\|\Delta\bm{x}\|_\infty \le 5\times 10^{-5}$; Bold Marks Best Full-Measurement Result Among $\ge 90\%$ Converged Methods)}
+\label{tab:mc}
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{llcccccccccc}
+\toprule
+Scenario & Method & Conv. (\%) & Iter. (Mean$\pm$SD) & Med. (ms) & Med. Step & $V_{\mathrm{ac}}$ RMSE & $\theta_{\mathrm{ac}}$ ($^\circ$) & $V_{\mathrm{dc}}$ RMSE & $I_{\mathrm{br}}$ RMSE & $I_{\mathrm{sw}}$ RMSE & $I_{\mathrm{light}}^{\max}$ \\
+\midrule
+\multirow{6}{*}{MG26-S1 (Std.)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{14.4$\pm$2.2}  & 42.0  & $\mathbf{5.3\times 10^{-7}}$ & \textbf{0.00186} & \textbf{0.0194} & \textbf{0.00253} & \textbf{0.00248} & 0.00242 & \textbf{0.00528} \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & \textbf{100.0} & 15.1$\pm$3.2 & 37.4 & $7.3\times 10^{-7}$ & \textbf{0.00186} & \textbf{0.0194} & \textbf{0.00253} & \textbf{0.00248} & 0.00242 & \textbf{0.00528} \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 25.3$\pm$5.9  & 72.8  & $6.3\times 10^{-7}$ & 0.00313 & 0.0213 & 0.00293 & 0.00261 & \textbf{0.00179} & 0.00547 \\
+ & DropZIBMeas             & 100.0 & 17.0$\pm$2.3  & 46.9  & $6.6\times 10^{-7}$ & 0.00186 & 0.0359 & 0.00252 & 0.00294 & 0.00401 & 0.00617 \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 13.8  & $5.8\times 10^{-8}$ & 0.00187 & 0.0214 & 0.00253 & 0.00995 & 0.00333 & 0.02439 \\
+ & GN-LS                   & \textbf{100.0} & 15.0$\pm$10.7 & \textbf{24.6}  & $1.9\times 10^{-5}$ & \textbf{0.00186} & \textbf{0.0194} & \textbf{0.00253} & \textbf{0.00248} & 0.00242 & \textbf{0.00528} \\
+\midrule
+\multirow{6}{*}{MG26-S2 (Light)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{16.1$\pm$4.8} & \textbf{55.5}  & $\mathbf{7.7\times 10^{-7}}$ & \textbf{0.00200} & \textbf{0.0112} & \textbf{0.00158} & \textbf{0.00243} & 0.00242 & 0.00335 \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & \textbf{100.0} & 28.7$\pm$6.6 & 114.9 & $8.0\times 10^{-6}$ & \textbf{0.00200} & \textbf{0.0112} & \textbf{0.00158} & \textbf{0.00243} & 0.00242 & 0.00335 \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 27.0$\pm$7.7  & 77.1  & $7.8\times 10^{-7}$ & 0.00291 & 0.0127 & 0.00229 & 0.00251 & \textbf{0.00192} & 0.00343 \\
+ & DropZIBMeas             & 100.0 & 21.1$\pm$9.2  & 64.2  & $7.2\times 10^{-7}$ & 0.00201 & 0.0219 & 0.00157 & 0.00252 & 0.00232 & 0.00336 \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 13.7  & $6.6\times 10^{-8}$ & 0.00205 & 0.0196 & 0.00158 & 0.01030 & 0.00396 & 0.02357 \\
+ & GN-LS                   & 93.3  & 55.3$\pm$15.3 & 160.5 & $1.3\times 10^{-5}$ & \textbf{0.00200} & 0.0122 & \textbf{0.00158} & \textbf{0.00243} & 0.00242 & \textbf{0.00334} \\
+\midrule
+\multirow{6}{*}{MG26-S3 (Low-$Q$)}
+ & \textbf{Proposed}       & \textbf{100.0} & 13.4$\pm$1.7  & 41.4  & $4.6\times 10^{-7}$ & \textbf{0.00408} & \textbf{0.0197} & \textbf{0.00638} & \textbf{0.00215} & 0.00236 & \textbf{0.00442} \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & \textbf{100.0} & \textbf{13.0$\pm$2.0} & 35.3 & $6.8\times 10^{-7}$ & \textbf{0.00408} & \textbf{0.0197} & \textbf{0.00638} & \textbf{0.00215} & 0.00236 & \textbf{0.00442} \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 25.9$\pm$4.9  & 84.3  & $\mathbf{4.3\times 10^{-7}}$ & 0.00898 & 0.0305 & 0.00963 & 0.00228 & \textbf{0.00212} & 0.00453 \\
+ & DropZIBMeas             & 100.0 & 19.2$\pm$3.2  & 58.2  & $6.5\times 10^{-7}$ & 0.00409 & 0.0636 & 0.00639 & 0.00246 & 0.00574 & 0.00486 \\
+ & DropACCurr              & 100.0 & 4.1$\pm$0.3   & 13.6  & $1.7\times 10^{-7}$ & 0.00420 & 0.0358 & 0.00639 & 0.01571 & 0.00443 & 0.03346 \\
+ & GN-LS                   & \textbf{100.0} & 13.4$\pm$11.6 & \textbf{19.6}  & $2.3\times 10^{-5}$ & \textbf{0.00408} & \textbf{0.0197} & \textbf{0.00638} & \textbf{0.00215} & 0.00236 & \textbf{0.00442} \\
+\midrule
+\multirow{6}{*}{MG52-S2 (Light)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{23.4$\pm$9.3} & \textbf{77.6}  & $\mathbf{8.5\times 10^{-7}}$ & \textbf{0.00170} & \textbf{0.0127} & \textbf{0.00273} & \textbf{0.00251} & 0.00278 & \textbf{0.00455} \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & 93.3 & 39.5$\pm$10.9 & 150.2 & $1.1\times 10^{-5}$ & \textbf{0.00170} & \textbf{0.0127} & \textbf{0.00273} & \textbf{0.00251} & 0.00278 & \textbf{0.00455} \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 29.5$\pm$5.9  & 103.7 & $9.2\times 10^{-7}$ & 0.00381 & 0.0131 & 0.00340 & 0.00261 & \textbf{0.00201} & 0.00478 \\
+ & DropZIBMeas             & 100.0 & 30.0$\pm$9.0  & 97.6  & $1.4\times 10^{-6}$ & 0.00170 & 0.0215 & 0.00272 & 0.00282 & 0.00289 & 0.00539 \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 17.0  & $8.0\times 10^{-9}$ & 0.00179 & 0.0237 & 0.00273 & 0.01179 & 0.00368 & 0.03423 \\
+ & GN-LS                   & 66.7  & 68.4$\pm$12.5 & 193.9 & $1.4\times 10^{-5}$ & 0.00170 & 0.0127 & 0.00273 & 0.00251 & 0.00278 & 0.00455 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig3_mg_cone_and_solvers}
+\caption{Solver comparison and single-factor curvature ablation under $w_k=1/\sigma_k^2$ and the same CHOLMOD backend: (a) flat-start convergence rate and median solve time on IEEE69-S2 (30 trials); (b) same-engine CHOLMOD ablation of $\bm{V}_{\mathrm{curv}}$ across six light-load cases ($1.29\times$--$3.14\times$ speedup).}
+\label{fig:cone}
+\end{figure}
+
+\subsection{24-Hour Diurnal PV--Storage Cycle}
+Fig.~\ref{fig:24h} evaluates MG-52 across a fixed-seed 24-hour cycle covering nighttime PV standby (hours 0--5, 22--23), midday reverse flow (10--15), and evening peak (18--20) (repeated seeds confirm 100\% nighttime convergence for \texttt{Proposed}). \texttt{Proposed} converges on \textbf{24/24} hours (18.6 mean iterations, \textbf{56.1~ms} median, mean $I_{\mathrm{br}}$ RMSE $2.39\times 10^{-3}$~p.u.), using fewer iterations than \texttt{w/o}~$V_{\mathrm{curv}}$ (24/24, 22.4 iterations, 56.6~ms) and outperforming \texttt{GN-LS} (19/24 hours, 40.2 iterations, 61.8~ms), while \texttt{DropACCurr} incurs $4.45\times$ higher daily $I_{\mathrm{br}}$ RMSE ($10.63\times 10^{-3}$~p.u.).
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig4_mg_24h_profile}
+\caption{MG-52 24-hour diurnal PV--storage cycle under $w_k=1/\sigma_k^2$ (shaded bands mark nighttime standby with near-zero currents): (a) flat-start iterations under the same CHOLMOD stopping rule; (b) hourly branch current RMSE comparing the proposed method against dropping AC current meters.}
+\label{fig:24h}
+\end{figure}
+
+\subsection{Breaker-Loop, Mirror-Root, and Microgrid Operating Tests}
+On an unmeasured dual-busbar parallel breaker loop ($n=12$ states), omitting spanning-forest chord terms makes the weighted Jacobian rank-deficient (rank 10/12, nullity 2, $\sigma_{\min} = 3.40\times 10^{-13}$, $\kappa(\bm{W}^{1/2}\bm{H}) = 4.22\times 10^{16}$, singular); adding chord pseudo-measurements restores full rank (12/12, nullity 0), raises $\sigma_{\min}$ to $0.102$, cuts $\kappa$ to $1.41\times 10^5$, and converges in 3 iterations.
+
+Table~\ref{tab:mirror} and Fig.~\ref{fig:scale}(a) test mirror-root escape across $Q \in \{0.20, 0.35, 0.50, 0.85\}$~p.u. ($w_I = 10^4$, $w_Q = 25$--$120$, noiseless, perturbed start $[1.02, 1.15, 1.28]$~p.u.). At $Q=0.20$~p.u., direct iteration finds the physical root and \eqref{eq:scale_free_flip} stays inactive. At $Q=0.35$ and $0.50$~p.u., direct solving traps at mirror roots (RMSE $0.0428$--$0.0486$~p.u., $J=40.4$--$44.5$); because $|z_Q\hat{z}_Q|<0.5$, the legacy absolute rule misses both microgrid cases, whereas \eqref{eq:scale_free_flip} recovers the physical root ($7.8\times 10^{-8}$--$8.6\times 10^{-8}$~p.u.) and remains consistent at $Q=0.85$~p.u.
+
+\begin{table}[!t]
+\centering
+\caption{Mirror-Root Homotopy Escape Across Per-Unit Reactive Scales (Perturbed Start $[1.02, 1.15, 1.28]$~p.u.)}
+\label{tab:mirror}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+Case ($Q$ Scale) & No-Hom. RMSE & Obj. $J$ & Legacy Rule & Proposed Rule & Escaped RMSE \\
+\midrule
+0.20~p.u. (Small)  & $6.87\times 10^{-8}$ & 0.001 & No (OK) & No (OK) & $6.87\times 10^{-8}$ \\
+0.35~p.u. (Med.)   & 0.04282 & 44.54 & \textbf{Miss} & \textbf{Escape} & $\mathbf{7.78\times 10^{-8}}$ \\
+0.50~p.u. (Heavy)  & 0.04864 & 40.40 & \textbf{Miss} & \textbf{Escape} & $\mathbf{8.64\times 10^{-8}}$ \\
+0.85~p.u. (Grid)   & 0.05447 & 119.58 & Escape & \textbf{Escape} & $\mathbf{7.94\times 10^{-8}}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Five additional field-oriented checks under $w_k = 1/\sigma_k^2$ verify operating robustness:
+\begin{enumerate}
+    \item \emph{Master--slave islanded GFM (20 trials):} Opening the MG-26 PCC breaker transfers AC reference to \texttt{VSC1} backed by the DC battery. \texttt{Proposed} achieves 100.0\% convergence ($19.9\pm 7.6$ iterations, median 64.3~ms, step $8.2\times 10^{-7}$) with active-bus RMSE $0.00208$~p.u. ($V_{\mathrm{ac}}$), $0.0153^\circ$ ($\theta_{\mathrm{ac}}$), $0.00288$~p.u. ($V_{\mathrm{dc}}$), $0.00253$~p.u. ($I_{\mathrm{br}}$), and $0.00213$~p.u. ($I_{\mathrm{sw}}$).
+    \item \emph{Unmetered breaker status errors (10 trials each):} On \texttt{IEEE33-ACDC} ($\nu = 160$) with no meters on \texttt{ac\_bk\_tie\_12\_22} \cite{soltani2023simultaneous}, a false-closed report raises mean $\chi^2$ from $111.0$ to $138.7$ ($V_{\mathrm{ac}}$ RMSE $0.00209 \to 0.00522$~p.u.); opening-test screening ranks \texttt{ac\_bk\_tie\_12\_22} first on \textbf{10/10} trials (e.g., $\chi^2 = 128.3$ vs. $146.5$--$152.2$ for other ties) and cuts $V_{\mathrm{ac}}$ RMSE by $2.50\times$. Conversely, a false-open report on this low-flow tie shifts mean $\chi^2$ only from $108.7$ to $109.0$ ($V_{\mathrm{ac}}$ RMSE $0.00184 \to 0.00196$~p.u.), delineating the physical $\chi^2$ detectability boundary.
+    \item \emph{Complex switch current vs. power-based GSE (30 trials):} On a 3-bus low-voltage feeder ($V_3=0.831$~p.u., $I_{\mathrm{sw}}=0.754$~p.u.), both reach identical accuracy ($V_3$ $0.00351$, $I_{\mathrm{sw}}$ $0.00277$~p.u.) while explicit $(I_{\mathrm{sw,re}},I_{\mathrm{sw,im}})$ trims iterations from 8.5 to 7.5. On a 5-bus dual-breaker bay ($V_1=0.88$~p.u., $I_{\mathrm{bk1}}=0.683$, standby $I_{\mathrm{bk2}}=0.0025$~p.u.), \texttt{Complex-I} with exact curvature \eqref{eq:gt_sw} achieves \textbf{100.0\%} convergence in \textbf{7.4} iterations versus 76.7\% in 46.6 and 44.1 iterations ($6.3\times$ more) for \texttt{Power-GSE} and unaugmented \texttt{Complex-I}.
+    \item \emph{Threshold sensitivity (10 trials, MG26-S2):} Sweeping $z_{\mathrm{th}} \in \{10^{-4}, 5\times 10^{-4}, 10^{-3}\}$~p.u. and $\epsilon_c \in \{10^{-5}, 10^{-4}, 10^{-3}\}$~p.u. all yield 100.0\% convergence (15.5--19.3 iterations, $V_{\mathrm{ac}}$ RMSE $0.00148$--$0.00149$~p.u.).
+    \item \emph{Bad data rejection and per-device ablation (20 trials, MG-26):} Clean data incur zero false removals. With concurrent branch-current $-0.05$~kA (\texttt{ac\_ln\_5\_6}), breaker active-power $+4.5$~MW ($+112.5\sigma$, \texttt{ac\_bk\_f1}), and branch RMS-current $+0.85$~p.u. ($+170\sigma$, \texttt{ac\_ln\_8\_9}) errors, prefiltering drops the negative reading and batch LNR detects both gross errors on \textbf{20/20} trials with only \textbf{0.10} false removals/trial (0.06\%), cutting $\theta_{\mathrm{ac}}$ RMSE $0.0521^\circ \to 0.0182^\circ$, $I_{\mathrm{sw}}$ RMSE $0.01462 \to 0.00250$~p.u. ($5.85\times$), and $I_{\mathrm{br}}$ RMSE $0.00904 \to 0.00289$~p.u. Removing per-device single-round exclusion inflates false removals to \textbf{4.10}/trial ($41\times$ higher) via breaker-channel residual smearing.
+\end{enumerate}
+
+\subsection{Multi-Scale Microgrid Cluster Scalability}
+Table~\ref{tab:scale} and Fig.~\ref{fig:scale}(b) report 10-trial light-load scalability across 26--312 buses (up to 108 breakers, 24 VSCs, 768 states). \texttt{Proposed} holds \textbf{100\%} convergence (50/50 runs) with solve time scaling smoothly from 53.3~ms to \textbf{214.7~ms} ($\kappa(\bm{G}) \le 4.66\times 10^{8}$, steps $5.7\times 10^{-7}$--$9.5\times 10^{-6}$). At 312 buses, \texttt{w/o}~$V_{\mathrm{curv}}$ (276.9~ms, step $2.7\times 10^{-4}$) and \texttt{GN-LS} both drop to 0\%, while \texttt{Proposed} runs \textbf{1.45$\times$ faster} than ill-conditioned \texttt{ArtSmallX} ($\kappa = 3.75\times 10^{13}$, 310.5~ms) and \textbf{1.29$\times$ faster} than \texttt{w/o}~$V_{\mathrm{curv}}$. On MG-104/156, \texttt{ArtSmallX} is slightly faster only by skipping explicit tie constraints and Stage-2 projection at $10^5\times$ worse $\kappa(\bm{G})$ and up to $2\times$ higher $V_{\mathrm{ac}}$ RMSE.
+
+\begin{table}[!t]
+\centering
+\caption{10-Trial Scalability Across 26--312 Bus Clusters (Light-Load, $w_k=1/\sigma_k^2$, Same CHOLMOD; Bold Marks Best Among $\ge 90\%$ Converged Methods)}
+\label{tab:scale}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{lccccccc}
+\toprule
+\multirow{2}{*}{Grid} & \multicolumn{3}{c}{\textbf{Proposed}} & w/o $V_{\mathrm{curv}}$ & \multicolumn{2}{c}{ArtSmallX ($10^{-5}$)} & GN-LS \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-5}\cmidrule(lr){6-7}\cmidrule(lr){8-8}
+ & ms & It.(Conv.) & $V_{\mathrm{ac}}$ & ms (Conv.) & ms & $V_{\mathrm{ac}}$ & Conv. \\
+\midrule
+MG-26  & \textbf{53.3}  & 17.8 (\textbf{100\%}) & \textbf{0.00212} & 114.3 (100\%) & 85.8  & 0.00305 & 90\% \\
+MG-52  & \textbf{82.7}  & 28.3 (\textbf{100\%}) & \textbf{0.00215} & 142.8 (90\%)  & 108.4 & 0.00262 & 60\% \\
+MG-104 & 129.2          & 33.6 (\textbf{100\%}) & 0.00220          & 200.7 (90\%)  & \textbf{120.6} & \textbf{0.00195} & 30\% \\
+MG-156 & 151.3          & 34.5 (\textbf{100\%}) & \textbf{0.00152} & 227.3 (40\%)  & \textbf{122.4} & 0.00300 & 20\% \\
+MG-312 & \textbf{214.7} & 39.6 (\textbf{100\%}) & \textbf{0.00235} & 276.9 (0\%)   & 310.5 & 0.00260 & 0\%  \\
+\bottomrule
+\multicolumn{8}{l}{\footnotesize Proposed median terminal steps remain $5.7\times 10^{-7}$--$9.5\times 10^{-6}$ across all five sizes.}
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig5_mg_ablation_and_scalability}
+\caption{Mirror-root test and 10-trial cluster scalability: (a) voltage RMSE under perturbed-start mirror-root stress across per-unit reactive scales; (b) median solve time across 26--312 bus clusters under the same CHOLMOD backend.}
+\label{fig:scale}
+\end{figure}
+
+\subsection{Modified IEEE 33-Bus and IEEE 69-Bus Hybrid Microgrids}
+We adapt the 12.66~kV IEEE 33-bus \cite{baran1989network} and IEEE 69-bus \cite{baran1989optimal} feeders (matching base AC power flow losses of 202.68 and 224.96~kW; IEEE 69 has eight native short segments down to $3.1\times 10^{-5}$~p.u. and 1.0~kW laterals) by adding a substation dual-busbar breaker ring, closed tie switches (12--22, 8--21 on IEEE~33; 11--43, 15--46, 50--59, 27--65 on IEEE~69), an 8-/12-bus 1.5~kV DC subgrid, and 2--3 VSCs, yielding 44-bus \texttt{IEEE33-ACDC} (2 small-$Z$ links, $n=156$, $m=328$) and 84-bus \texttt{IEEE69-ACDC} (11 small-$Z$ links, $n=267$, $m=571$).
+
+In Table~\ref{tab:ieee33_69} (30 trials, $w_k=1/\sigma_k^2$), \texttt{Proposed} achieves \textbf{100.0\%} convergence across all four real-feeder benchmarks (120/120 runs, sub-$10^{-6}$ steps) and the fastest full-measurement runtime throughout: \textbf{64.7}/\textbf{99.1~ms} on \texttt{IEEE33-S1}/\texttt{S2} (\textbf{3.14$\times$--4.05$\times$} faster than \texttt{w/o}~$V_{\mathrm{curv}}$, \textbf{2.29$\times$--2.31$\times$} faster than \texttt{GN-LS}, \textbf{1.20$\times$--1.60$\times$} faster than \texttt{ArtSmallX}) and \textbf{138.8}/\textbf{143.6~ms} on \texttt{IEEE69-S1}/\texttt{S2} (\textbf{2.20$\times$--2.61$\times$} faster than \texttt{w/o}~$V_{\mathrm{curv}}$ at 315.7--361.8~ms, \textbf{1.70$\times$--1.76$\times$} faster than \texttt{GN-LS} at 6.7\%/0.0\% convergence, and faster than \texttt{ArtSmallX} while cutting $\kappa(\bm{G})$ by $>10^4\times$). Accuracy-wise, \texttt{Proposed} cuts AC voltage RMSE by 40\%--60\% over \texttt{ArtSmallX} (DC by 38\%--43\% on IEEE~69), $I_{\mathrm{sw}}$ RMSE by $2.85\times$--$3.95\times$ over \texttt{DropZIBMeas}, and $I_{\mathrm{br}}$ RMSE by $5.59\times$--$6.87\times$ ($I_{\mathrm{light}}^{\max}$ by $5.94\times$--$8.07\times$, e.g., $0.06495 \to 0.00851$~p.u. on \texttt{IEEE69-S2}) over \texttt{DropACCurr}.
+
+\begin{table*}[!t]
+\centering
+\caption{Monte Carlo Flat-Start Comparison on Modified IEEE 33-Bus (44-Bus AC/DC, $n=156$) and IEEE 69-Bus (84-Bus AC/DC, $n=267$) Microgrids (30 Trials, $w_k=1/\sigma_k^2$, Same CHOLMOD Backend \& Criterion $\|\Delta\bm{x}\|_\infty \le 5\times 10^{-5}$; Bold Marks Best Full-Measurement Result Among $\ge 90\%$ Converged Methods)}
+\label{tab:ieee33_69}
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{llccccccccccc}
+\toprule
+System / Case & Method & Conv. (\%) & Iter. (Mean$\pm$SD) & Med. (ms) & Med. Step & $V_{\mathrm{ac}}$ RMSE & $\theta_{\mathrm{ac}}$ ($^\circ$) & $V_{\mathrm{dc}}$ RMSE & $I_{\mathrm{br}}$ RMSE & $I_{\mathrm{sw}}$ RMSE & $I_{\mathrm{light}}^{\max}$ & $\kappa(\bm{G})$ \\
+\midrule
+\multirow{6}{*}{IEEE33-S1 (Std.)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{22.9$\pm$6.9} & \textbf{64.7}  & $\mathbf{7.6\times 10^{-7}}$ & \textbf{0.00190} & 0.1441 & \textbf{0.00239} & \textbf{0.00397} & 0.00293 & 0.00843 & $\mathbf{3.8\times 10^{8}}$ \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & 96.7 & 62.5$\pm$9.6 & 262.2 & $1.1\times 10^{-5}$ & \textbf{0.00190} & \textbf{0.1438} & \textbf{0.00239} & \textbf{0.00397} & 0.00293 & \textbf{0.00842} & $\mathbf{3.8\times 10^{8}}$ \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 35.6$\pm$10.1 & 103.7 & $8.0\times 10^{-7}$ & 0.00331 & 0.1581 & 0.00307 & 0.00401 & \textbf{0.00244} & 0.00859 & $2.8\times 10^{13}$ \\
+ & DropZIBMeas             & 100.0 & 22.6$\pm$7.9  & 65.8  & $7.7\times 10^{-7}$ & 0.00196 & 0.1452 & 0.00240 & 0.00402 & 0.00836 & 0.00854 & $3.8\times 10^{8}$ \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 13.4  & $6.5\times 10^{-8}$ & 0.00291 & 0.1693 & 0.00239 & 0.02221 & 0.00395 & 0.05005 & $3.8\times 10^{8}$ \\
+ & GN-LS                   & 86.7  & 56.1$\pm$17.0 & 149.3 & $2.2\times 10^{-5}$ & 0.00190 & 0.1426 & 0.00239 & 0.00397 & 0.00295 & 0.00843 & $3.8\times 10^{8}$ \\
+\midrule
+\multirow{6}{*}{IEEE33-S2 (Light)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{27.2$\pm$6.3} & \textbf{99.1} & $9.4\times 10^{-7}$ & \textbf{0.00191} & 0.1065 & \textbf{0.00272} & 0.00401 & 0.00310 & \textbf{0.00832} & $\mathbf{3.8\times 10^{8}}$ \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & 80.0 & 66.8$\pm$5.8 & 310.6 & $1.3\times 10^{-5}$ & 0.00192 & 0.1060 & 0.00272 & 0.00402 & 0.00310 & 0.00836 & $3.8\times 10^{8}$ \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 35.6$\pm$8.0  & 118.5 & $\mathbf{9.2\times 10^{-7}}$ & 0.00319 & \textbf{0.0972} & 0.00290 & \textbf{0.00400} & \textbf{0.00259} & 0.00837 & $2.8\times 10^{13}$ \\
+ & DropZIBMeas             & 100.0 & 25.7$\pm$9.6  & 83.8  & $9.2\times 10^{-7}$ & 0.00184 & 0.1086 & 0.00272 & 0.00404 & 0.00944 & 0.00837 & $3.8\times 10^{8}$ \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 13.5  & $4.2\times 10^{-8}$ & 0.00284 & 0.1989 & 0.00273 & 0.02479 & 0.00423 & 0.06116 & $3.8\times 10^{8}$ \\
+ & GN-LS                   & 40.0  & 75.6$\pm$10.2 & 226.8 & $1.6\times 10^{-5}$ & 0.00192 & 0.1075 & 0.00272 & 0.00402 & 0.00314 & 0.00835 & $3.8\times 10^{8}$ \\
+\midrule
+\multirow{6}{*}{IEEE69-S1 (Std.)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{32.2$\pm$6.0} & \textbf{138.8} & $\mathbf{8.1\times 10^{-7}}$ & \textbf{0.00137} & \textbf{0.0386} & \textbf{0.00164} & \textbf{0.00321} & 0.00271 & \textbf{0.00818} & $\mathbf{2.1\times 10^{9}}$ \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & 60.0 & 66.9$\pm$8.0 & 361.8 & $3.3\times 10^{-5}$ & 0.00137 & 0.0392 & 0.00164 & 0.00321 & 0.00271 & 0.00820 & $2.1\times 10^{9}$ \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 32.8$\pm$5.9  & 142.2 & $1.1\times 10^{-6}$ & 0.00320 & 0.0431 & 0.00265 & 0.00323 & \textbf{0.00255} & 0.00827 & $2.6\times 10^{13}$ \\
+ & DropZIBMeas             & 100.0 & 33.4$\pm$7.1  & 146.4 & $8.8\times 10^{-7}$ & 0.00138 & 0.0429 & 0.00164 & 0.00325 & 0.01070 & 0.00824 & $2.1\times 10^{9}$ \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 16.2  & $3.1\times 10^{-8}$ & 0.00155 & 0.0677 & 0.00164 & 0.02204 & 0.00377 & 0.06600 & $2.1\times 10^{9}$ \\
+ & GN-LS                   & 6.7   & 79.6$\pm$1.6  & 244.4 & $6.0\times 10^{-5}$ & 0.00137 & 0.0391 & 0.00164 & 0.00321 & 0.00271 & 0.00815 & $2.1\times 10^{9}$ \\
+\midrule
+\multirow{6}{*}{IEEE69-S2 (Light)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{31.6$\pm$6.0} & \textbf{143.6} & $\mathbf{9.7\times 10^{-7}}$ & \textbf{0.00125} & \textbf{0.0393} & \textbf{0.00186} & \textbf{0.00328} & 0.00293 & \textbf{0.00851} & $\mathbf{2.0\times 10^{9}}$ \\
+ & w/o $V_{\mathrm{curv}}$ (Same Eng.) & 33.3 & 61.8$\pm$11.9 & 315.7 & $7.8\times 10^{-5}$ & 0.00125 & 0.0394 & 0.00186 & 0.00328 & 0.00294 & 0.00853 & $2.0\times 10^{9}$ \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 34.7$\pm$6.8  & 159.5 & $1.4\times 10^{-6}$ & 0.00313 & 0.0412 & 0.00324 & 0.00329 & \textbf{0.00262} & 0.00864 & $2.6\times 10^{13}$ \\
+ & DropZIBMeas             & 100.0 & 31.5$\pm$5.1  & 139.9 & $9.7\times 10^{-7}$ & 0.00126 & 0.0387 & 0.00186 & 0.00330 & 0.01032 & 0.00860 & $2.0\times 10^{9}$ \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 16.1  & $2.9\times 10^{-8}$ & 0.00156 & 0.0683 & 0.00186 & 0.02212 & 0.00387 & 0.06495 & $2.0\times 10^{9}$ \\
+ & GN-LS                   & 0.0   & 80.0$\pm$0.0  & 243.7 & $4.6\times 10^{-5}$ & 0.00125 & 0.0394 & 0.00186 & 0.00328 & 0.00294 & 0.00853 & $2.0\times 10^{9}$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Applicability to Pure-AC and Pure-DC Microgrids}
+With $\mathcal{K}_{\mathrm{vsc}} = \emptyset$, we test two light-load pure-AC grids (\texttt{PureAC-IEEE33-S2}: 36 buses, 6 breakers, 1 short busbar; \texttt{PureAC-IEEE69-S2}: 72 buses, 8 breakers, 9 short segments) and a 24-bus 1.5~kV pure-DC microgrid (\texttt{PureDC-24bus}: 8 DC breakers, 2 short busbars $r=1.2\text{--}1.5\times 10^{-4}$~p.u., 5 sources, 8 loads) over 30 trials under $w_k=1/\sigma_k^2$ (Table~\ref{tab:pure_ac_dc}). On \texttt{PureAC-IEEE33}/\texttt{69-S2}, \texttt{Proposed} reaches \textbf{100.0\%} convergence in \textbf{31.3}/\textbf{46.6~ms}, running \textbf{1.91$\times$--2.03$\times$} faster than \texttt{w/o}~$V_{\mathrm{curv}}$ and \textbf{2.92$\times$--3.82$\times$} faster than \texttt{GN-LS} (56.7\% convergence), while cutting $\kappa(\bm{G})$ by $4.3$--$7.0$ orders, $V$ RMSE by 39\%--53\% over \texttt{ArtSmallX} (which skips Stage-2 tie projection on IEEE~69 at $2.11\times$ higher $V$ RMSE), $I_{\mathrm{sw}}$ RMSE by $2.28\times$--$2.46\times$ over \texttt{DropZIBMeas}, and $I_{\mathrm{br}}$ RMSE by $2.39\times$--$2.57\times$ ($I_{\mathrm{light}}^{\max}$ $2.78\times$--$2.86\times$) over \texttt{DropACCurr}. On \texttt{PureDC-24bus}, \texttt{Proposed} solves in 3.0 iterations and \textbf{2.6~ms} (\textbf{2.23$\times$} faster than \texttt{ArtSmallR}), lowers raw $\kappa(\bm{G})$ by 4.8 orders (diagonal equilibration to $2.68\times 10^4$ vs. $3.42\times 10^8$), cuts $V_{\mathrm{dc}}$ RMSE by \textbf{58\%} ($0.00350 \to 0.00146$~p.u.) over \texttt{ArtSmallR} and $I_{\mathrm{sw}}$ RMSE by \textbf{2.35$\times$} over \texttt{DropZIBMeas}, and achieves \textbf{100.0\%} DC BDR detection with \textbf{0.05} false removals/trial across 20 concurrent gross-error trials (\texttt{dc\_bk\_f1} $+16.7\sigma$, \texttt{dc\_ev\_11} $+15\sigma$).
+
+\begin{table*}[!t]
+\centering
+\caption{Monte Carlo Flat-Start Comparison on Pure-AC (IEEE 33/69) and Pure-DC (24-Bus) Microgrids ($\mathcal{K}_{\mathrm{vsc}}=\emptyset$, 30 Trials, $w_k=1/\sigma_k^2$, Same CHOLMOD Backend; Bold Marks Best Full-Measurement Result Among $\ge 90\%$ Converged Methods)}
+\label{tab:pure_ac_dc}
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{llccccccccc}
+\toprule
+System ($\mathcal{K}_{\mathrm{vsc}}=\emptyset$) & Method & Conv. (\%) & Iter. (Mean$\pm$SD) & Med. (ms) & Med. Step & $V$ RMSE & $\theta_{\mathrm{ac}}$ ($^\circ$) & $I_{\mathrm{br}}$ RMSE & $I_{\mathrm{sw}}$ RMSE & $\kappa(\bm{G})$ \\
+\midrule
+\multirow{6}{*}{PureAC-IEEE33 (36-Bus, S2)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{12.8$\pm$2.8} & \textbf{31.3} & $\mathbf{5.4\times 10^{-7}}$ & \textbf{0.00167} & 0.0909 & \textbf{0.00802} & 0.00603 & $\mathbf{1.9\times 10^{7}}$ \\
+ & w/o $V_{\mathrm{curv}}$ & \textbf{100.0} & 29.7$\pm$7.2  & 63.4  & $4.8\times 10^{-6}$ & \textbf{0.00167} & 0.0909 & \textbf{0.00802} & 0.00603 & $\mathbf{1.9\times 10^{7}}$ \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 14.2$\pm$3.9  & 32.5  & $5.9\times 10^{-7}$ & 0.00272 & \textbf{0.0891} & 0.00820 & \textbf{0.00464} & $1.7\times 10^{14}$ \\
+ & DropZIBMeas             & 100.0 & 12.3$\pm$2.1  & 22.9  & $4.2\times 10^{-7}$ & 0.00169 & 0.0902 & 0.00819 & 0.01482 & $1.9\times 10^{7}$ \\
+ & DropACCurr              & 100.0 & 3.4$\pm$0.5   & 9.4   & $5.7\times 10^{-7}$ & 0.00191 & 0.1332 & 0.02060 & 0.01137 & $1.9\times 10^{7}$ \\
+ & GN-LS                   & 56.7  & 68.1$\pm$14.6 & 119.6 & $1.3\times 10^{-6}$ & 0.00167 & 0.0909 & 0.00802 & 0.00603 & $1.9\times 10^{7}$ \\
+\midrule
+\multirow{6}{*}{PureAC-IEEE69 (72-Bus, S2)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{16.8$\pm$5.4} & 46.6 & $6.4\times 10^{-7}$ & \textbf{0.00128} & \textbf{0.0421} & \textbf{0.00707} & 0.00668 & $\mathbf{4.3\times 10^{9}}$ \\
+ & w/o $V_{\mathrm{curv}}$ & 93.3  & 37.0$\pm$8.2  & 88.8  & $1.2\times 10^{-5}$ & \textbf{0.00128} & 0.0422 & \textbf{0.00707} & 0.00668 & $\mathbf{4.3\times 10^{9}}$ \\
+ & ArtSmallX ($10^{-5}$)   & \textbf{100.0} & 19.4$\pm$5.6  & \textbf{42.4} & $\mathbf{5.2\times 10^{-7}}$ & 0.00270 & 0.0493 & 0.00717 & \textbf{0.00611} & $8.7\times 10^{13}$ \\
+ & DropZIBMeas             & 100.0 & 15.8$\pm$3.7  & 42.2  & $5.5\times 10^{-7}$ & 0.00128 & 0.0449 & 0.00713 & 0.01525 & $4.3\times 10^{9}$ \\
+ & DropACCurr              & 100.0 & 4.0$\pm$0.0   & 21.0  & $9.5\times 10^{-9}$ & 0.00133 & 0.0592 & 0.01693 & 0.01130 & $4.3\times 10^{9}$ \\
+ & GN-LS                   & 56.7  & 72.8$\pm$9.1  & 136.2 & $3.7\times 10^{-6}$ & 0.00128 & 0.0422 & 0.00707 & 0.00668 & $4.3\times 10^{9}$ \\
+\midrule
+\multirow{4}{*}{PureDC-24bus (1.5~kV DC)}
+ & \textbf{Proposed}       & \textbf{100.0} & \textbf{3.0$\pm$0.0} & 2.6 & $3.4\times 10^{-8}$ & \textbf{0.00146} & --- & \textbf{0.00707} & 0.00543 & $\mathbf{7.1\times 10^{10}}$ \\
+ & ArtSmallR ($10^{-5}$)   & \textbf{100.0} & \textbf{3.0$\pm$0.0} & 5.8   & $\mathbf{2.0\times 10^{-9}}$ & 0.00350 & --- & 0.00710 & \textbf{0.00459} & $4.8\times 10^{15}$ \\
+ & DropZIBMeas             & 100.0 & 3.0$\pm$0.0   & 2.7   & $5.4\times 10^{-8}$ & 0.00147 & --- & 0.00750 & 0.01275 & $7.1\times 10^{10}$ \\
+ & GN-LS                   & \textbf{100.0} & \textbf{3.0$\pm$0.0} & \textbf{2.4} & $3.4\times 10^{-8}$ & \textbf{0.00146} & --- & \textbf{0.00707} & 0.00543 & $\mathbf{7.1\times 10^{10}}$ \\
+\bottomrule
+\multicolumn{11}{l}{\footnotesize On PureDC-24bus, diagonal equilibration further lowers $\kappa(\bm{D}_G^{-1/2}\bm{G}\bm{D}_G^{-1/2})$ to $2.68\times 10^4$ for Proposed vs. $3.42\times 10^8$ for ArtSmallR.}
+\end{tabular}
+\end{table*}
+
+\subsection{Limitations and Scope}
+This method targets static and quasi-steady snapshots (not electromagnetic transients or dynamic Kalman filtering) using a positive-sequence AC model suited to balanced 10/12.66~kV distribution microgrids. Extending to unbalanced three-phase four-wire low-voltage feeders introduces mutual impedances ($Y_{ab}, Y_{ac}, Y_{an}$), so $\bm{g}_{t,k}^{\mathrm{br}}$ in \eqref{eq:gt_br} still stays inside its three-phase Jacobian row support (zero extra Cholesky fill-in) with 12--16 nonzeros per column, which we leave to future work. Islanded tests assume master--slave GFM control (droop multi-GFM requires frequency as a state), WLS near $I_{\mathrm{true}}=0$ retains the small positive truncation bias of $|I|\ge 0$ (addressable via truncated/Rice maximum likelihood in future work), and Stage-2 SPD-ALM adds 17--22~ms on small smooth grids, well within sub-second EMS cycles.
+
+\section{Conclusion}
+This paper presented a sparse static state estimator for hybrid AC/DC microgrids (applicable unchanged to pure-AC and pure-DC grids) that addresses zero-/short-impedance switch telemetry and non-negative AC RMS current meters near zero flow. Two-pass union-find conversion, explicit switch currents, and spanning-forest chord terms retain all breaker readings without shorting independent voltage sources, cutting $\kappa(\bm{G})$ by 4.3--7.0 orders, voltage RMSE by 31\%--60\% over artificial impedances, and ranking unmetered false-closed tie breakers first on 100\% of trials.
+
+Pairing hyperbolic smoothing with zero-fill-in rank-1 PSD tangential curvature columns, relative reactive-reversal homotopy, per-device BDR, and two-stage SPD-ALM yields \textbf{100.0\%} flat-start convergence across every benchmark under $w_k=1/\sigma_k^2$ and one CHOLMOD backend—including 26--312 bus clusters (50/50), modified IEEE 33/69 hybrid and pure-AC feeders (180/180), a 24-bus pure-DC grid (30/30), islanded GFM (20/20), and a 24-hour cycle (24/24), whereas conventional solvers drop to 0\%--56.7\% on light-load feeders. Branch current RMSE falls by $2.4\times$--$7.3\times$ over dropping AC currents, concurrent gross errors reach 100\% detection with 0.05--0.10 false removals, and median runtime is 214.7~ms on 312-bus hybrid grids, 31.3--46.6~ms on pure-AC IEEE 33/69 grids, and 2.6~ms on the 24-bus pure-DC grid.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references_mg}
+
+\end{document}

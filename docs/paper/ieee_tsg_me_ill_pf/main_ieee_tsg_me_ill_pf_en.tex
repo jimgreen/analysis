@@ -1,0 +1,496 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,bm,mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{url}
+
+\graphicspath{{figures/}}
+\newtheorem{proposition}{Proposition}
+\hyphenation{solv-ability refactor-ization bifur-cation con-vergence equi-libration multi-energy}
+
+\begin{document}
+
+\title{Equilibrated Multi-Energy Flow Computation: Cross-Scale Solvability Screening, Thermal Variable Projection, and Minimum-Cost Restoration}
+
+\author{Author~One,~\IEEEmembership{Member,~IEEE,}
+        Author~Two,~\IEEEmembership{Senior~Member,~IEEE,}
+        and~Author~Three,~\IEEEmembership{Fellow,~IEEE}%
+\thanks{Manuscript prepared for submission to \emph{IEEE Transactions on Smart Grid}.}%
+\thanks{The authors are with the School of Electrical and Energy Engineering (e-mail: author.one@institution.edu).}}
+
+\maketitle
+
+\begin{abstract}
+Steady-state multi-energy flow (MEF) across electricity, gas, heating, hydrogen, steam, and water networks often diverges due to $10^8$ Jacobian scale spreads, zero-flow pipe singularities, hydraulic--thermal bilinearity, and coupled collapse limits tighter than any single carrier. This paper presents a three-stage method covering solvability screening, equilibrated solving, and minimum-cost restoration. First, a two-tier check selects a start via linear loading and pressure margins, followed by a Ruiz-scaled Newton probe, an augmented symmetric quasidefinite (SQD) boundary test, an online regularity check, and homotopy fallback. A weighted Newton--Kantorovich proof establishes zero theoretical false positives ($\mathrm{FP}=0$) on the no-reversal neighborhood, while orthogonal boundary-normal shares identify the bottleneck carrier. Second, an equilibrated SQD Newton solver combines memoryless multi-domain initialization, M-matrix Golub--Pereyra thermal/steam projection, adaptive Ruiz scaling, bounded nonmonotone steps with Shamanskii LU reuse, asynchronous fluid-subdomain correction, local undamped steps, and $2n\times 2n$ SQD Levenberg--Marquardt with reused-factor second-order correction. Third, sparse SQD-KKT restoration dispatches flexible controls, AC redispatch, and coupling shifts before smooth-$\ell_1$ shedding with bisection pullback and optional square voltage/potential bounds. Across 114 stressed cases, convergence reaches 100.00\% (61.80~ms mean, 40.23~ms median, 7.52 factorizations), beating raw and fair baselines. Across 162 cases, screening achieves 100.00\% accuracy ($\mathrm{FP}=0$, 83.01~ms median, 80.0\% bottleneck attribution). On 24 unsolvable cases, restoration reaches 95.8\% (56.3\% lower shedding, 100\% post-restoration NR convergence; 12/12 vs. 3/12 for \texttt{SLSQP}). Across 29 public systems (58 runs), convergence reaches 100.0\%, scaling to 2,013 nodes (4,317 states) in 0.81~s ($O(n^{0.99})$).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Integrated multi-energy systems, multi-energy flow, ill-conditioned nonlinear equations, solvability criterion, zero false positives, Ruiz scaling, symmetric quasidefinite system, variable projection, feasibility restoration.
+\end{IEEEkeywords}
+
+\section*{Nomenclature}
+\begin{IEEEdescription}[\IEEEusemathlabelsep\IEEEsetlabelwidth{$\bm{x}_{\mathrm{ME}},\,\bm{F}_{\mathrm{ME}}$}]
+\item[$\mathcal{D}$] Active physical domains: $\mathrm{ac}, \mathrm{dc}, \mathrm{gas}, \mathrm{heat}, \mathrm{hydro}, \mathrm{steam}, \mathrm{water}$.
+\item[$\bm{x}_{\mathrm{ME}},\,\bm{F}_{\mathrm{ME}}$] Unified multi-energy state vector and mismatch vector in $\mathbb{R}^n$.
+\item[$\Omega_{\mathrm{ME}}$] Admissible physical domain ($V>V_{\mathrm{fl}}$, $\Pi>\Pi_{\min}$, $T\in[T_{\min},T_{\max}]$, $h\in[h_{\min},h_{\max}]$).
+\item[$\bm{D}_{\mathrm{row}}$] Row-wise $\ell_2$ matrix $\mathrm{diag}(1/\max(\|\bm{J}_{i,:}\|_2, 1))$ for convergence checks and nonmonotone energy $\Phi_k$.
+\item[$\bm{D}_r,\,\bm{D}_c$] Ruiz $\ell_\infty$ matrices (2 sweeps in Stage~1 when spread $>10^3$; 3 sweeps in Stage~2/checks): $\tilde{\bm{J}} = \bm{D}_r\bm{J}_{\mathrm{ME}}\bm{D}_c$, $\tilde{\bm{F}} = \bm{D}_r\bm{F}_{\mathrm{ME}}$.
+\item[$\mathcal{K}_k(\delta)$] Augmented $2n\times 2n$ SQD matrix with damping $\delta=\sqrt{\mu_k}$.
+\item[$\gamma_{\mathrm{stat}},\,\kappa_{\mathrm{est}}$] Dimensionless SQD boundary-stationarity ratio and online Kantorovich curvature ratio.
+\item[$\bm{w}^*,\,\beta_d$] Outward boundary normal $\bm{D}_r^2\bm{F}_{\mathrm{ME}}(\bm{x}^*)$ and orthogonal residual energy share of domain $d\in\mathcal{D}$.
+\item[$\bm{u},\,\bm{B}_u$] Tiered multi-energy control vector and sparse control Jacobian $\partial\bm{F}_{\mathrm{ME}}/\partial\bm{u}$.
+\end{IEEEdescription}
+
+\section{Introduction}
+
+\IEEEPARstart{I}{ntegrated} multi-energy systems (IMES) link electric power grids with natural gas, district heating, hydrogen, steam, and water networks via combined heat and power (CHP) units, gas turbines, electric boilers, heat pumps, power-to-gas/hydrogen (P2G/P2H) electrolyzers, compressors, and electric pumps \cite{mancarella2014mes,pan2020p2h,yang2023steam,zhou2024hydrogen}. Steady-state multi-energy flow (MEF) calculation underpins security assessment, dispatch, and corrective control in multi-energy management systems (MEMS).
+
+Existing MEF solvers fall into sequential decoupled iteration \cite{liu2016combined,pan2016interactions} and unified Newton--Raphson (NR) formulations \cite{martinez2012unified,shabanpour2016integrated}. Under heavy loading or poor initialization, unified NR faces four coupled numerical and physical difficulties:
+\begin{enumerate}
+    \item \emph{Cross-domain scaling differences:} Per-unit electric balances ($O(10^0)$), squared-pressure gas/hydrogen drops ($O(10^2\text{--}10^4)$), kW-scale heating equations ($O(10^3\text{--}10^5)$), and steam enthalpy equations share one Jacobian $\bm{J}_{\mathrm{ME}}$ with up to $10^8$ scale spread. Normal-equation Levenberg--Marquardt (LM) \cite{nocedal2006numerical} forms $\bm{J}_{\mathrm{ME}}^\top\bm{J}_{\mathrm{ME}}+\mu\bm{I}$, squaring the condition number to $\kappa^2\sim 10^{16}$ and losing double-precision accuracy.
+    \item \emph{Zero-flow pipe singularities and poor starts:} Fluid friction laws $q_{ij} = K_{ij}\,\mathrm{sign}(\Delta\Pi_{ij})\,|\Delta\Pi_{ij}|^{1/\alpha_d}$ ($\alpha_d\in\{1.852, 2\}$) have unbounded derivatives as $\Delta\Pi_{ij}\to 0$ \cite{banda2006gas,rossman2000epanet}. From flat or degraded starts, full-step NR easily enters negative pressures or oscillates across zero-flow reversals.
+    \item \emph{Bilinear hydraulic--thermal overshoots:} Unknown mass flows $q$ multiply unknown temperatures $T$ or enthalpies $h$ \cite{liu2016combined,yang2023steam}; early flow reversals cause temperature overshoots that stall monotone line searches.
+    \item \emph{Coupled collapse inside single-domain limits:} Cross-carrier feedback can pull the joint limit far below every isolated carrier limit (on \texttt{IES6-168} in Section~VI, $\lambda_e=5.476$ and $\lambda_{\mathrm{gas}}=11.783$, yet $\lambda_{\mathrm{all}}=1.592$). Checking single-domain analytic bounds \cite{simpson2016voltage} separately therefore causes false-solvable verdicts.
+\end{enumerate}
+
+Table~\ref{tab:lit_me} summarizes prior approaches. Continuous Newton \cite{milano2009continuous} requires four LU factorizations per step; multi-energy continuation \cite{ajjarapu1992continuation} is costly for every snapshot; generalized phasor heating models \cite{chen2021phasor} target quasi-dynamic dispatch; electricity--gas solvability optimization \cite{chen2017solvability} omits heat, hydrogen, steam, and water; and electric boundary-normal \cite{overbye1994power,overbye1995computation} or hydrogen distribution self-healing schemes \cite{zhao2023hydrogen} do not provide a fast six-domain steady-state solver and restoration loop. Addressing all four difficulties in one procedure, this paper develops a three-stage multi-energy method (Fig.~\ref{fig:arch}):
+\begin{enumerate}
+    \item \emph{Two-tier solvability check and bottleneck attribution (Section~III):} Tier~1 selects a start via linear margins; Tier~2 runs a Ruiz-scaled Newton probe, an SQD boundary test, an online regularity check, and homotopy fallback. Proposition~\ref{prop:me_zero_fp} proves $\mathrm{FP}=0$ on the no-reversal neighborhood, while orthogonal shares $\beta_d$ identify the bottleneck carrier.
+    \item \emph{Equilibrated SQD multi-energy solver (Section~IV):} Combines memoryless multi-domain initialization (electric sweeps, smoothed hydraulic potentials with local steps, and single-step M-matrix Golub--Pereyra thermal/steam projection), row-normalized stopping criteria, adaptive Ruiz scaling, bounded Zhang--Hager steps with Shamanskii LU reuse, asynchronous fluid-subdomain correction, local undamped steps, and SQD-LM with reused-factor SOC.
+    \item \emph{Sparse SQD-KKT restoration (Section~V):} Uses $\bm{w}^*$ to dispatch flexible controls, AC redispatch, and coupling shifts before smooth-$\ell_1$ shedding with bisection pullback, optional square voltage/potential bounds, a $1.04\times$ margin, and standard damped NR verification.
+\end{enumerate}
+
+\begin{table*}[!t]
+\centering
+\caption{Comparison of Existing Multi-Energy Flow, Solvability Screening, and Restoration Methods}
+\label{tab:lit_me}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Method / Reference & Coupled Domains & Cross-Scale Cond. & Zero-FP Check & Bottleneck ID & Thermal VP & Min-Cost Restor. & Main Limitation \\
+\midrule
+Unified NR \cite{martinez2012unified,shabanpour2016integrated} & E+G / E+G+H & Raw $\bm{J}_{\mathrm{ME}}$ & None & None & No & None & Overshoots on flat/poor start \& zero-flow pipes \\
+Seq. Decoupled \cite{liu2016combined,pan2016interactions} & E+H / E+G+H & Block-wise & None & None & Sequential & None & Slow outer convergence; fails on strong coupling \\
+Continuous NR \cite{milano2009continuous} & Electric focus & Unscaled $\bm{J}$ & None & None & No & None & 4 LU factors per RK4 step; high cost on large IMES \\
+Normal-Eq. LM \cite{nocedal2006numerical} & General & $\kappa^2$ squaring & None & None & No & None & Precision loss when $\kappa(\bm{J}_{\mathrm{ME}})\ge 10^8$ \\
+ME Continuation \cite{ajjarapu1992continuation} & Multi-energy & Unscaled $\bm{J}$ & Full sweep & None & No & None & Expensive to run on every normal snapshot \\
+EG Solvability OPF \cite{chen2017solvability} & E+G only & NLP/SOCP & Optimization & Partial & No & E+G shed & Omits heat/H$_2$/steam/water; no fast unified solver \\
+\textbf{Proposed Method} & \textbf{6 Domains} & \textbf{Ruiz + SQD ($\kappa$)} & \textbf{Two-Tier (FP=0)} & \textbf{Yes ($\beta_d$)} & \textbf{Exact GP-VP} & \textbf{SQD-KKT} & \textbf{Steady-state; linepack/delay left to future work} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig1_me_triad_architecture.pdf}
+\caption{Three-stage procedure for ill-conditioned multi-energy flow: Stage~I two-tier solvability check and dominant-domain identification ($\beta_d$), Stage~II equilibrated SQD-Newton solver, and Stage~III sparse SQD-KKT minimum-cost restoration.}
+\label{fig:arch}
+\end{figure*}
+
+\section{Unified Six-Domain Multi-Energy Flow Model}
+
+\subsection{Unified Six-Domain Residual Equations}
+Consider an integrated multi-energy system covering up to six physical carriers $\mathcal{D} = \{\mathrm{ac}, \mathrm{dc}, \mathrm{gas}, \mathrm{heat}, \mathrm{hydro}, \mathrm{steam}, \mathrm{water}\}$ connected by coupling devices $\mathcal{C}$. Stacking all state variables into $\bm{x}_{\mathrm{ME}} = [\bm{x}_{\mathrm{elec}}^\top,\, \bm{x}_{\mathrm{gas}}^\top,\, \bm{x}_{\mathrm{heat}}^\top,\, \bm{x}_{\mathrm{hydro}}^\top,\, \bm{x}_{\mathrm{steam}}^\top,\, \bm{x}_{\mathrm{water}}^\top,\, \bm{x}_{\mathrm{cpl}}^\top]^\top \in \mathbb{R}^n$, the steady-state MEF problem solves
+\begin{equation}
+\bm{F}_{\mathrm{ME}}(\bm{x}_{\mathrm{ME}}) = \bm{0}, \qquad \bm{x}_{\mathrm{ME}} \in \Omega_{\mathrm{ME}}.
+\label{eq:mef_sys}
+\end{equation}
+Table~\ref{tab:six_domain_eqs} summarizes the governing equations of each domain and coupling unit, organized into four blocks:
+\begin{enumerate}
+    \item \emph{Hybrid AC/DC electric equations ($\bm{F}_{\mathrm{elec}}$):} AC nodal active and reactive power balances (with constant-power/ZIP loads, in-service zero-impedance switches, and PV/PQ buses), DC nodal power balances, and smooth cleared-denominator VSC loss balances $(P_{\mathrm{ac},k}+P_{\mathrm{dc},k})V_{\mathrm{ac},i}^2 V_{\mathrm{dc},d}^2 - r_{1,k}P_{\mathrm{dc},k}^2 V_{\mathrm{ac},i}^2 - r_{2,k}(P_{\mathrm{ac},k}^2+Q_{\mathrm{ac},k}^2)V_{\mathrm{dc},d}^2 = 0$ without artificial current regularization.
+    \item \emph{Hydraulic equations ($\bm{F}_{\mathrm{hyd},d}$, $d\in\{\mathrm{gas},\mathrm{heat},\mathrm{hydro},\mathrm{steam},\mathrm{water}\}$):} Let $\Pi_i$ be the nodal hydraulic potential ($p_i^2$ for compressible gas, hydrogen, and steam \cite{banda2006gas,schmidt2017gaslib,yang2023steam}; hydraulic head $H_i$ for water and district heating \cite{rossman2000epanet,liu2016combined}). Hydrogen pipelines share the compressible Weymouth form with hydrogen-specific density, a fixed working-pressure compressibility factor $Z_{\mathrm{H_2}}$ embedded in pipe conductance $K_{ij}$ (applicable to moderate pressure-drop regional loops without gas-blending composition dynamics), and lower heating value ($\mathrm{LHV}_{\mathrm{H_2}} = 120$~MJ/kg vs. $\mathrm{LHV}_{\mathrm{gas}} = 38$~MJ/Nm$^3$). Each passive pipe $(i,j)$ obeys a $C^1$ Hermite-smoothed friction law with transition radius $\delta_0 = 10^{-10}$ (exact power law for $|\Delta\Pi_{ij}| \ge \delta_0$, odd cubic polynomial for $|\Delta\Pi_{ij}| < \delta_0$):
+    \begin{equation}
+    q_{ij} = \begin{cases}
+    K_{ij}\,\mathrm{sign}(\Delta\Pi_{ij})\,|\Delta\Pi_{ij}|^{1/\alpha_d}, & |\Delta\Pi_{ij}| \ge \delta_0, \\
+    K_{ij}\,\frac{\Delta\Pi_{ij}}{\delta_0^{1-1/\alpha_d}}\!\left(1 + \frac{\alpha_d-1}{2\alpha_d}\!\left(1 - \frac{\Delta\Pi_{ij}^2}{\delta_0^2}\right)\right), & |\Delta\Pi_{ij}| < \delta_0,
+    \end{cases}
+    \label{eq:fluid_pipe}
+    \end{equation}
+    where $\Delta\Pi_{ij} = \Pi_i - \Pi_j$, $\alpha_d = 2$ for Weymouth/Darcy--Weisbach networks, and $\alpha_d = 1.852$ for Hazen--Williams water grids. Equation \eqref{eq:fluid_pipe} is $C^1$ at $\Delta\Pi_{ij} = 0$, introduces zero error whenever $|\Delta\Pi_{ij}|\ge 10^{-10}$, and has a worst-case absolute deviation below $0.25 K_{ij}\sqrt{\delta_0} = 2.5\times 10^{-6}K_{ij}$ (for $\alpha_d=2$). Compressors, pressure-reducing valves, and water pumps add branch-flow states with ratio or head-boost constraints, and free nodes satisfy $\sum_{j} q_{ij} = q_{\mathrm{inj},i} - q_{\mathrm{dem},i} + q_{\mathrm{cpl},i}$.
+    \item \emph{Heating and steam thermal equations ($\bm{F}_{\mathrm{th},d}$):} Given pipe mass flows $q_{ij}$, supply/return temperatures $T_i$ and steam enthalpies $h_i$ (mapped to single-phase superheated steam temperature via the linearized isobaric relation $T_{\mathrm{st}}(h_i) = T_{\mathrm{ref}} + (h_i - h_{\mathrm{ref}})/c_{p,\mathrm{st}}$, valid for small pressure drops away from saturation, with pressure--flow coupling governed by \eqref{eq:fluid_pipe} \cite{yang2023steam}) satisfy upstream advection with heat-loss factor $\psi_{ij}(q_{ij}) = \exp(-U_{ij} L_{ij} / (c_p |q_{ij}|))$ ($U_{ij}$ is the pipe heat-transfer coefficient) and nodal mixing \cite{liu2016combined,yang2023steam}:
+    \begin{equation}
+    \sum_{k \in \mathcal{N}_{\mathrm{in}}(i)} |q_{ki}| \left( T_k^{\mathrm{out}} - T_i \right) = 0, \quad T_k^{\mathrm{out}} = T_{\mathrm{amb}} + \psi_{ki}(T_k - T_{\mathrm{amb}}),
+    \label{eq:thermal_mix}
+    \end{equation}
+    along with load heat extraction $Q_{L,i} = c_p q_{L,i}(T_{s,i} - T_{r,i})$ (or $Q_{L,i} = q_{L,i}(h_i - h_{\mathrm{cond}})$ for steam loads).
+    \item \emph{Coupling equations ($\bm{F}_{\mathrm{cpl}}$):} Conversion units (CHP, gas turbines, electric boilers, heat pumps, P2G/P2H electrolyzers, electric compressors, and water pumps) enforce energy conversion $\eta_c P_{\mathrm{in},c} = E_{\mathrm{out},c}$ and setpoint tracking.
+\end{enumerate}
+
+The admissible physical domain $\Omega_{\mathrm{ME}}$ requires $V_i > V_{\mathrm{fl}} = 0.05$~p.u., $\Pi_i > \Pi_{\min,d} > 0$, $T_i \in [T_{\min}, T_{\max}]$, and $h_i \in [h_{\min}, h_{\max}]$.
+
+\begin{table*}[!t]
+\centering
+\caption{Summary of Six-Domain Steady-State Governing Equations and Cross-Carrier Coupling Models}
+\label{tab:six_domain_eqs}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Carrier / Device & State Variables & Hydraulic / Flow Balance & Thermal / Energy Conversion Relation \\
+\midrule
+Hybrid AC/DC Electric & $\theta_i, V_i, V_{\mathrm{dc},d}, P_{\mathrm{ac},k}, Q_{\mathrm{ac},k}, P_{\mathrm{dc},k}$ & AC $P, Q$ nodal balances; DC $P$ balance & Cleared-denominator polynomial VSC loss \\
+Natural Gas & $\Pi_i = p_i^2$, active branch $q_b$ & Smoothed Weymouth \eqref{eq:fluid_pipe} ($\alpha=2$) & Compressor ratio $p_j = r_c p_i$; $\mathrm{LHV}_{\mathrm{gas}}=38$~MJ/Nm$^3$ \\
+Hydrogen ($\mathrm{H}_2$) & $\Pi_i = p_i^2$, active branch $q_b$ & Smoothed Weymouth \eqref{eq:fluid_pipe} ($\alpha=2$, $\mathrm{H}_2$ $K_{ij}$) & Compressor ratio $p_j = r_c p_i$; $\mathrm{LHV}_{\mathrm{H_2}}=120$~MJ/kg \\
+District Heating & $H_i, q_{ij}, T_{s,i}, T_{r,i}$ & Darcy--Weisbach \eqref{eq:fluid_pipe} ($\alpha=2$) + pump head & Upstream decay \& mixing \eqref{eq:thermal_mix}; $Q_L = c_p q_L(T_s - T_r)$ \\
+Steam Network & $\Pi_i = p_i^2, q_{ij}, h_i$ & Compressible pipe flow \eqref{eq:fluid_pipe} ($\alpha=2$) & Enthalpy advection/loss \eqref{eq:thermal_mix} + $T_{\mathrm{st}}(h_i)$ isobaric law \\
+Water Distribution & $H_i$, active pump/valve $q_b$ & Hazen--Williams \eqref{eq:fluid_pipe} ($\alpha=1.852$) & Pump head curve $H_j - H_i = a_0 - a_1 q_b^{a_2}$ \\
+Coupling Units ($\mathcal{C}$) & Interface flows / powers $\bm{x}_{\mathrm{cpl}}$ & Mass/power injection into host domains & CHP ($P_e = \eta_e q_g \mathrm{LHV}$, $Q_h = \eta_h q_g \mathrm{LHV}$), EB/HP, P2G/P2H, elec. pump/comp. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Cross-Scale Convergence Criteria}
+Because row norms in $\bm{J}_{\mathrm{ME}}$ span $O(1)$ to $O(10^8)$, raw infinity-norm checks are inconsistent across carriers. Define the row-wise $\ell_2$ normalization matrix
+\begin{equation}
+\bm{D}_{\mathrm{row}}(\bm{x}) = \mathrm{diag}\!\left(\frac{1}{\max(\|\bm{J}_{\mathrm{ME},i,:}(\bm{x})\|_2,\, 1)}\right),
+\label{eq:d_row_def}
+\end{equation}
+which is distinct from the Ruiz $\ell_\infty$ matrices $(\bm{D}_r, \bm{D}_c)$ used for linear-system equilibration (two zero-copy sweeps in Stage~1 when spread $>10^3$; three sweeps in Stage~2 SQD-LM and regularity checks). A converged solution must satisfy four conditions simultaneously: (i) every non-thermal row obeys $|F_i| < \max(\varepsilon_{\mathrm{tol}}, \varepsilon_{\mathrm{fp},i})$, where $\varepsilon_{\mathrm{fp},i} = 16\epsilon_{\mathrm{mach}}\sum_j |J_{ij}|\max(|x_j|,1)$ accounts for floating-point roundoff on high-conductance pipes; (ii) thermal power rows satisfy $|F_i|\cdot s_{\mathrm{kW\to pu}} < \varepsilon_{\mathrm{tol}}$; (iii) the row-scaled mismatch obeys $\|\bm{D}_{\mathrm{row}}\bm{F}_{\mathrm{ME}}\|_\infty < \varepsilon_{\mathrm{tol}}$ ($\varepsilon_{\mathrm{tol}} = 10^{-8}$); and (iv) $\bm{x}_{\mathrm{ME}} \in \Omega_{\mathrm{ME}}$.
+
+\section{Two-Tier Multi-Energy Solvability Criterion}
+
+\subsection{Limitation of Single-Domain Analytic Bounds}
+In online MEMS operation, declaring an unsolvable multi-energy state solvable (a false positive, $\mathrm{FP}$) causes downstream divergence or invalid dispatch decisions. Single-domain bounds---checking electrical contraction ratios $\rho_{\mathrm{fp},e}$ \cite{simpson2016voltage} separately from fluid pressure margins $m_{\mathrm{fl}}$---cannot capture cross-carrier feedback. Even when every isolated carrier lies well within its single-domain margin ($\lambda < \lambda_d$ for all $d$), coupling can reduce the joint limit sharply (on \texttt{IES6-168}, $\lambda_{\mathrm{all}}=1.592 \ll \min_d\lambda_d = 5.476$). Therefore, Tier~1 is never allowed to return \texttt{SOLVABLE} directly.
+
+\subsection{Two-Tier Screening Procedure and Bottleneck Identification}
+To balance speed, accuracy, and zero false positives, the criterion proceeds in four steps:
+\begin{enumerate}
+    \item \emph{Tier 1 (Initial stress estimate and start selection):} Compute the AC loading index $\rho_{\mathrm{fp},e} = 4\eta_{\mathrm{ac}}$ and worst fluid pressure margin $m_{\mathrm{fl}} = \min_{d,i} (\Pi_i^{(0)} - \Pi_{\min,d})/\Pi_{\mathrm{ref},d}$ via one linear solve per carrier ($<6$~ms). These indices rank stress and choose whether Tier~2A starts from $\bm{x}_{\mathrm{warm}}$ or $\bm{x}_{\mathrm{init}}$.
+    \item \emph{Tier 2A (Equilibrated Newton probe and regularity check):} Run up to $K_{\mathrm{probe}} = 12$ Ruiz-scaled Newton iterations with thermal variable projection and Shamanskii LU reuse (Section~IV-B). If the candidate $\hat{\bm{x}}\in\Omega_{\mathrm{ME}}$ meets the convergence criteria and passes an online local regularity check—reusing the factored $\tilde{\bm{J}}(\hat{\bm{x}})$ for two back-substitutions to verify $\kappa_{\mathrm{est}} = \|\Delta\tilde{\bm{x}}_1\|_\infty / \max(2\|\Delta\tilde{\bm{x}}_0\|_\infty, \tau_{\mathrm{fp}}) < 1/2$ (where $\tau_{\mathrm{fp}} = 10^{-10}$ when $\|\Delta\tilde{\bm{x}}_0\|_\infty \le 10^{-11}$ prevents double-precision roundoff noise at $10^{-14}$ solutions from inflating the ratio)—return \texttt{SOLVABLE} with $\hat{\bm{x}}$.
+    \item \emph{Tier 2B (SQD boundary-stationarity test and bottleneck identification):} If Tier~2A stalls, run augmented SQD-LM (Section~IV-C, budget $K_{\mathrm{sqd}}=24$) to minimize $\tilde{\Phi}(\bm{x}) = \frac{1}{2}\|\bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x})\|_2^2$. If it converges in $\Omega_{\mathrm{ME}}$ and passes the local regularity check, return \texttt{SOLVABLE}. If it stagnates with
+    \begin{equation}
+    \gamma_{\mathrm{stat}}(\bm{x}^*) = \frac{\|\tilde{\bm{J}}(\bm{x}^*)^\top \tilde{\bm{F}}(\bm{x}^*)\|_2}{\max\!\left(\|\tilde{\bm{J}}(\bm{x}^*)\|_F \|\tilde{\bm{F}}(\bm{x}^*)\|_2 / \sqrt{n},\, \|\tilde{\bm{F}}(\bm{x}^*)\|_2,\, 10^{-12}\right)}
+    \label{eq:me_gamma_stat}
+    \end{equation}
+    below $2.5\times 10^{-2}$ in \eqref{eq:me_gamma_stat} and $\|\bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x}^*)\|_\infty > 10^{-3}$, return \texttt{UNSOLVABLE}, export $\bm{x}^*$ and the outward normal $\bm{w}^* = \bm{D}_r^2\bm{F}_{\mathrm{ME}}(\bm{x}^*)$, and compute each carrier's orthogonal residual energy share:
+    \begin{equation}
+    \beta_d = \frac{\|\bm{D}_{r,d}\bm{F}_d(\bm{x}^*)\|_2^2}{\|\bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x}^*)\|_2^2}, \qquad \sum_{d\in\mathcal{D}} \beta_d = 1.
+    \label{eq:bottleneck_share}
+    \end{equation}
+    The domain $d_{\mathrm{bot}} = \arg\max_{d\in\mathcal{D}} \beta_d$ is identified as the primary bottleneck carrier.
+    \item \emph{Tier 2C (Homotopy fallback):} Only unresolved snapshots (neither converged nor stationary) run synchronous multi-energy homotopy $t: 0.15\to 1.0$. Reaching $t=1.0$ with regularity verified returns \texttt{SOLVABLE}; stopping at $t_{\max} < 1.0$ returns \texttt{UNSOLVABLE} with $t_{\max}$ and $\bm{w}^*$ at $\bm{x}(t_{\max})$.
+\end{enumerate}
+
+\subsection{Theoretical Analysis: Zero-False-Positive Existence}
+The following proposition proves that whenever the criterion outputs \texttt{SOLVABLE}, a physically valid MEF solution exists.
+
+\begin{proposition}[Existence of a Physical Multi-Energy Solution]
+\label{prop:me_zero_fp}
+Consider the $C^1$-smoothed multi-energy flow map $\bm{F}_{\mathrm{ME}}:\Omega_{\mathrm{ME}}\to\mathbb{R}^n$ in \eqref{eq:mef_sys}--\eqref{eq:thermal_mix} with $\delta_0 = 10^{-10}$, and let $\tilde{\varepsilon} = \max(\varepsilon_{\mathrm{tol}}, \|\bm{D}_r\bm{\varepsilon}_{\mathrm{fp}}\|_\infty)$ denote the scaled residual tolerance including the roundoff floor. Whenever the two-tier criterion of Section~III-B returns \texttt{SOLVABLE} at a locally regular candidate $\hat{\bm{x}}\in\Omega_{\mathrm{reg}}(\hat{\bm{x}})\subset\Omega_{\mathrm{ME}}$ (with $\min_{(i,j)\in\mathcal{E}_{\mathrm{th}}} |q_{ij}| > q_{\min} > 0$) satisfying $\kappa_K = M_J^2 L_{\mathrm{eq}}\tilde{\varepsilon} < 1/2$ and $\mathcal{B}_{\bm{D}_c}(\hat{\bm{x}}, r^*)\subset\Omega_{\mathrm{reg}}(\hat{\bm{x}})$ for $r^* = (1-\sqrt{1-2\kappa_K})/(M_J L_{\mathrm{eq}})$, there exists a unique physically valid solution $\bm{x}^* \in \Omega_{\mathrm{ME}}$ satisfying $\bm{F}_{\mathrm{ME}}(\bm{x}^*) = \bm{0}$. Under these regularity conditions, the theoretical false-positive rate is zero ($\mathrm{FP}=0$).
+\end{proposition}
+\begin{IEEEproof}
+We establish the result in four steps.
+
+\emph{Step 1 (Local smoothness on the no-reversal sub-domain):} In $\bm{F}_{\mathrm{elec}}$, $V_i > V_{\mathrm{fl}} > 0$ and the VSC loss equations are smooth polynomials, so $\bm{F}_{\mathrm{elec}}$ is $C^\infty$ on $\Omega_{\mathrm{ME}}$. In \eqref{eq:fluid_pipe}, the Hermite transition across $|\Delta\Pi_{ij}|<\delta_0$ matches both value and derivative at $|\Delta\Pi_{ij}|=\delta_0$ and keeps the derivative bounded at $\Delta\Pi_{ij}=0$, making $\bm{F}_{\mathrm{hyd},d}$ $C^1$ with locally Lipschitz derivative. In \eqref{eq:thermal_mix}, the upwind inlet sets $\mathcal{N}_{\mathrm{in}}(i)$ change only when a pipe flow crosses zero; on the open neighborhood $\Omega_{\mathrm{reg}}(\hat{\bm{x}}) \subset \Omega_{\mathrm{ME}}$ where $\min_{(i,j)\in\mathcal{E}_{\mathrm{th}}}|q_{ij}| > q_{\min} > 0$, all upwind sets remain fixed and $\psi_{ij}(q_{ij})$ is $C^\infty$. Together with smooth coupling balances, $\bm{F}_{\mathrm{ME}}$ is $C^1$ with a locally Lipschitz Jacobian $\bm{J}_{\mathrm{ME}}$ on $\Omega_{\mathrm{reg}}(\hat{\bm{x}})$.
+
+\emph{Step 2 (Constructive candidate and scaled first step):} Tier~1 never outputs \texttt{SOLVABLE} directly in either the full two-tier or homotopy-free SQD-only mode. Every \texttt{SOLVABLE} verdict comes from Tier~2A, 2B, or 2C and yields an explicit candidate $\hat{\bm{x}} \in \Omega_{\mathrm{reg}}(\hat{\bm{x}})$ satisfying Section~II-B, so $\|\bm{D}_r\bm{F}_{\mathrm{ME}}(\hat{\bm{x}})\|_\infty < \tilde{\varepsilon}$ within all physical bounds. In scaled coordinates $\tilde{\bm{x}} = \bm{D}_c^{-1}\bm{x}$ and $\tilde{\bm{F}}(\tilde{\bm{x}}) = \bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{D}_c\tilde{\bm{x}})$ at $\tilde{\bm{x}}_0 = \bm{D}_c^{-1}\hat{\bm{x}}$, the Jacobian $\tilde{\bm{J}}(\hat{\bm{x}}) = \bm{D}_r\bm{J}_{\mathrm{ME}}(\hat{\bm{x}})\bm{D}_c$ is nonsingular with $M_J = \|\tilde{\bm{J}}(\hat{\bm{x}})^{-1}\|_\infty < \infty$ and Lipschitz constant $L_{\mathrm{eq}} < \infty$ on $\Omega_{\mathrm{reg}}(\hat{\bm{x}})$, giving $\|\Delta\tilde{\bm{x}}_0\|_\infty \le M_J \|\tilde{\bm{F}}(\tilde{\bm{x}}_0)\|_\infty < M_J \tilde{\varepsilon}$.
+
+\emph{Step 3 (Existence, uniqueness, and quadratic convergence):} Since $\kappa_K = M_J^2 L_{\mathrm{eq}} \tilde{\varepsilon} < 1/2$, Step~2 gives $M_J L_{\mathrm{eq}} \|\Delta\tilde{\bm{x}}_0\|_\infty < \kappa_K < 1/2$. By the Banach-space Newton--Kantorovich theorem \cite{nocedal2006numerical}, the undamped scaled Newton sequence stays inside $\mathcal{B}(\tilde{\bm{x}}_0, r^*)$ of radius $r^* = (1 - \sqrt{1 - 2\kappa_K})/(M_J L_{\mathrm{eq}}) \approx M_J \tilde{\varepsilon}$ and converges quadratically to a unique zero $\tilde{\bm{x}}^*$ of $\tilde{\bm{F}}$.
+
+\emph{Step 4 (Physical admissibility and zero false positives):} Mapping back yields $\bm{x}^* = \bm{D}_c\tilde{\bm{x}}^* \in \mathcal{B}_{\bm{D}_c}(\hat{\bm{x}}, r^*) \subset \Omega_{\mathrm{reg}}(\hat{\bm{x}}) \subset \Omega_{\mathrm{ME}}$, which satisfies $\bm{F}_{\mathrm{ME}}(\bm{x}^*) = \bm{D}_r^{-1}\tilde{\bm{F}}(\tilde{\bm{x}}^*) = \bm{0}$ because $\bm{D}_r$ is positive diagonal. Since an unsolvable operating point admits no such $\bm{x}^*$, it cannot return \texttt{SOLVABLE}, giving $\mathrm{FP} = 0$.
+\end{IEEEproof}
+
+Online, Tier~2A checks regularity via the chord-to-step proxy $\kappa_{\mathrm{est}} < 1/2$ (with roundoff floor $\tau_{\mathrm{fp}}=10^{-10}$ when $\|\Delta\tilde{\bm{x}}_0\|_\infty\le 10^{-11}$) instead of computing exact global $L_{\mathrm{eq}}$. If a thermal pipe sits exactly at $q_{ij}=0$ (a zero-measure boundary), $\bm{F}_{\mathrm{ME}}$ is piecewise smooth; candidates are still verified directly against all residuals and physical bounds, and unresolved borderline cases in SQD-only mode are conservatively rejected.
+
+\section{Equilibrated SQD Multi-Energy Flow Solver}
+
+\subsection{Memoryless Multi-Domain Linear Initialization and Thermal Variable Projection}
+To prevent corrupted initial guesses from polluting compressor-flow and coupling variables while avoiding redundant linear solves under normal starts, initialization is applied on demand. When $\bm{x}_{\mathrm{init}}$ lies inside normal physical bounds, Stage~1 starts directly from $\bm{x}_{\mathrm{init}}$ and computes $\bm{x}_{\mathrm{warm}}$ only if stalled. When a degraded start is detected (large voltage deviations or near-zero fluid potentials), the solver resets from a clean physical base state and builds $\bm{x}_{\mathrm{warm}}$ in three decoupled steps:
+\begin{enumerate}
+    \item \emph{Electric best-of-three start:} Evaluate the given AC state (omitted under corrupted starts), a flat start ($\theta=0, V=1.0$), and a three-sweep complex admittance estimate $\bm{Y}_{LL}\bm{V}_L^{(m+1)} = \bm{I}_L(\bm{V}_L^{(m)}) - \bm{Y}_{LS}\bm{V}_S$, selecting the one with the smallest AC mismatch.
+    \item \emph{Smoothed hydraulic conductance potential and local hydraulic steps:} For each fluid carrier $d$, linearize passive pipes \eqref{eq:fluid_pipe} via $G_{\mathrm{eff},ij}^{(m)} = K_{ij} / \sqrt{\max(|\Delta\Pi_{ij}^{(m)}|, \Delta_{\mathrm{sc}})}$ and run two damped Laplacian solves $\bm{L}_{\mathrm{ff}}\bm{\Pi}_f = \bm{q}_{\mathrm{inj},f} - \bm{L}_{\mathrm{fs}}\bm{\Pi}_s$ (clamped to $[0.08\Pi_{\mathrm{ref}}, 2.2\Pi_{\mathrm{ref}}]$) to establish pressure gradients and flow directions. Next, up to three local damped hydraulic Newton iterations on each single-carrier subproblem (including compressors, valves, and pumps, $<1$~ms) cut initial hydraulic mismatches by two to three orders of magnitude.
+    \item \emph{Single-step Golub--Pereyra thermal/steam projection:} With electric states and mass flows $\bm{q}$ fixed, \eqref{eq:thermal_mix} forms a sparse linear system $\bm{A}_{\mathrm{th}}(\bm{q})\bm{x}_{\mathrm{th}} = \bm{b}_{\mathrm{th}}(\bm{q})$ \cite{golub2003separable}. Each free node has positive diagonal $a_{ii} = \sum_{k\in\mathcal{N}_{\mathrm{in}}(i)} |q_{ki}| + q_{\mathrm{src},i}$ and nonpositive off-diagonals $a_{ik} = -|q_{ki}|\psi_{ki}$ with $\psi_{ki}\in(0,1]$. When every free node has a directed positive-flow path from a specified temperature or enthalpy source, $\bm{A}_{\mathrm{th}}(\bm{q})$ is irreducibly diagonally dominant and hence a nonsingular M-matrix ($\bm{A}_{\mathrm{th}}(\bm{q})^{-1}\ge\bm{0}$). If an isolated or zero-inflow node occurs during intermediate iterates, a small diagonal regularization ($10^{-12}$) prevents zero rows. One linear solve clears the thermal/steam residual to machine precision while keeping temperatures inside $[\min(T_{\mathrm{amb}}, T_{\mathrm{src}}^{\min}),\, T_{\mathrm{src}}^{\max}]$.
+\end{enumerate}
+
+\subsection{Adaptive Ruiz Scaling, Asynchronous Fluid Correction, and Local Undamped Steps}
+At iteration $k$, the solver checks the row--column infinity-norm spread of $\bm{J}_{\mathrm{ME}}$: when the spread exceeds $10^3$, two sweeps of zero-copy Ruiz $\ell_\infty$ scaling \cite{ruiz2001scaling} compute $\tilde{\bm{J}}_k = \bm{D}_r\bm{J}_{\mathrm{ME}}(\bm{x}_k)\bm{D}_c$ and $\tilde{\bm{F}}_k = \bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x}_k)$ in $O(\mathrm{nnz}(\bm{J}_{\mathrm{ME}}))$ time; otherwise $\bm{J}_{\mathrm{ME}}$ is factored directly without copying.
+
+When applying Zhang--Hager nonmonotone line search \cite{zhang2004nonmonotone} to multi-energy flow, changes in pipe pressure drops alter the row-scaling matrix $\bm{D}_{\mathrm{row}}^{(k)}$ in \eqref{eq:d_row_def} across iterations. An unbounded historical reference $C_{k-1}$ can sit far above the current scaled objective $\Phi_k = \frac{1}{2}\|\bm{D}_{\mathrm{row}}^{(k)}\bm{F}_k\|_2^2$ and allow oscillatory steps. We avoid this by bounding the reference relative to the current objective:
+\begin{equation}
+C_k^{\mathrm{bnd}} = \mathrm{clip}\!\left(\frac{\eta_{\mathrm{zh}} Q_{k-1} C_{k-1}^{\mathrm{bnd}} + \Phi_k}{Q_k},\, \Phi_k,\, 1.45\,\Phi_k\right).
+\label{eq:anchored_zh}
+\end{equation}
+A tighter bound $\min(C_k^{\mathrm{bnd}}, 1.05\Phi_k)$ is used on the first two trial lengths ($\ell_{\mathrm{ls}} \le 1$) to limit fluid square-root rebound, relaxing to $C_k^{\mathrm{bnd}}$ only on deeper backtracking ($\ell_{\mathrm{ls}} \ge 2$). Far from the solution ($\|\bm{D}_{\mathrm{row}}\bm{F}_k\|_\infty \ge 10^{-2}$), a single Golub--Pereyra thermal projection is triggered only when deeper backtracking ($\ell_{\mathrm{ls}}\in\{2,3\}$) stalls on thermal or steam overshoot, and is accepted only when it strictly lowers $\Phi$. Whenever a full step cuts the scaled mismatch by $\ge 20\%$, up to two Shamanskii chord sub-steps reuse the current LU factors.
+
+On large multi-energy grids, electric and heating subsystems often converge below $10^{-9}$ within five to six iterations while a single non-thermal fluid carrier (gas, hydrogen, or water) needs six to eight extra iterations due to localized near-zero-flow pipe nonlinearity. To avoid repeatedly reassembling the full electric and thermal Jacobians, the solver applies \emph{asynchronous fluid-subdomain hydraulic correction}: once $10^{-8} < \|\bm{D}_{\mathrm{row}}\bm{F}_k\|_\infty < 2\times 10^{-3}$ and one non-thermal fluid carrier $d^*$ dominates the mismatch (all other domains below $5\%$ of its scaled residual), the current cross-carrier coupling offset $\Delta_{\mathrm{cpl},d^*} = \bm{F}_{d^*}(\bm{x}_k) - \bm{F}_{d^*}^{\mathrm{iso}}(\bm{x}_{d^*,k})$ is frozen and up to five low-dimensional damped hydraulic Newton steps solve $\bm{F}_{d^*}^{\mathrm{iso}}(\bm{x}_{d^*}) + \Delta_{\mathrm{cpl},d^*} = \bm{0}$ locally on domain $d^*$. Finally, once $\|\bm{D}_{\mathrm{row}}\bm{F}_k\|_\infty < 10^{-2}$, damping is turned off and up to two undamped full Newton steps drive the full-system residual below $10^{-11}$.
+
+\subsection{Augmented SQD-LM, Reused-Factor SOC, and Homotopy Fallback}
+If Stage~1 stalls or hits a near-singular Jacobian, Stage~2 introduces $\bm{r}_k = \delta^{-1}(\tilde{\bm{F}}_k + \tilde{\bm{J}}_k\Delta\tilde{\bm{x}}_k)$ and solves the equivalent $2n\times 2n$ augmented SQD system \cite{vanderbei1995symmetric}:
+\begin{equation}
+\underbrace{\begin{bmatrix} \delta \bm{I}_n & \tilde{\bm{J}}_k \\ \tilde{\bm{J}}_k^\top & -\delta \bm{I}_n \end{bmatrix}}_{\mathcal{K}_k(\delta)}
+\begin{bmatrix} \bm{r}_k \\ \Delta\tilde{\bm{x}}_k \end{bmatrix}
+=
+\begin{bmatrix} -\tilde{\bm{F}}_k \\ \bm{0} \end{bmatrix}, \qquad \delta = \sqrt{\mu_k} > 0,
+\label{eq:me_sqd}
+\end{equation}
+which keeps $\kappa_2(\mathcal{K}_k(\delta)) = \sqrt{\kappa_2(\tilde{\bm{J}}_k^\top\tilde{\bm{J}}_k + \delta^2\bm{I}_n)}$ without squaring the cross-carrier condition number. The system is solved with Intel MKL PARDISO (\texttt{mtype=-2}) \cite{schenk2004pardiso} using one symbolic ordering per grid (with sparse LU fallback). When a trial step overshoots ($\Phi_{\mathrm{cand}} \ge 0.92\Phi_k$), one SOC back-substitution reuses the already-factored $\mathcal{K}_k(\delta)$ with right-hand side $[-\bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x}_k+\Delta\bm{x}_k);\, \bm{0}]$, paired with Nielsen's damping update \cite{nielsen1999damping}. If SQD-LM still fails, Stage~3 invokes synchronous multi-energy homotopy ($t:0.15\to 1.0$). Algorithm~\ref{alg:me_espr} summarizes the solver.
+
+\begin{algorithm}[!t]
+\caption{Equilibrated SQD Newton Multi-Energy Flow Solver}
+\label{alg:me_espr}
+\begin{algorithmic}[1]
+\Require Multi-energy system $\bm{F}_{\mathrm{ME}}(\bm{x})$, initial state $\bm{x}_{\mathrm{init}}$, tolerance $\varepsilon_{\mathrm{tol}}=10^{-8}$.
+\State Under normal starts enter Stage~1 directly; under degraded starts (or if Stage~1 stalls) build memoryless $\bm{x}_{\mathrm{warm}}$ (electric + smoothed hydraulic + 3 local hydraulic steps + 1-step thermal/steam VP).
+\State \textbf{Stage 1 (Adaptive Ruiz Nonmonotone NR + On-Demand Thermal VP + Async Fluid Refine):} Set $k \leftarrow 0$.
+\While{$k \le K_{\mathrm{nr}}$}
+    \State Evaluate $\bm{F}_k, \bm{J}_k$ and row scales $\bm{D}_{\mathrm{row}}$ \eqref{eq:d_row_def}; if convergence criteria and $\bm{x}_k\in\Omega_{\mathrm{ME}}$ hold, \Return $\bm{x}_k$.
+    \State If one non-thermal fluid carrier dominates in $10^{-8} < \|\bm{D}_{\mathrm{row}}\bm{F}_k\|_\infty < 2\times 10^{-3}$, run up to 5 local hydraulic steps with frozen coupling offset $\Delta_{\mathrm{cpl}}$.
+    \State Apply adaptive Ruiz scaling (when spread $>10^3$), factorize $\tilde{\bm{J}}_k$, solve $\Delta\bm{x}_k = \bm{D}_c\Delta\tilde{\bm{x}}_k$.
+    \If{$\|\bm{D}_{\mathrm{row}}\bm{F}_k\|_\infty < 10^{-2}$}
+        \State Run undamped Newton step $\bm{x}_{k+1}\leftarrow\Pi_{\Omega}(\bm{x}_k+\Delta\bm{x}_k)$ (up to 2 steps).
+    \EndIf
+    \If{$\|\bm{D}_{\mathrm{row}}\bm{F}_k\|_\infty \ge 10^{-2}$}
+        \State Apply physical step limits and bounded Zhang--Hager line search \eqref{eq:anchored_zh}; on stalled backtracking with thermal/steam overshoot, apply strict-descent Golub--Pereyra projection.
+        \State If full step contracts residual by $\ge 20\%$, run up to 2 Shamanskii sub-steps reusing LU factors.
+    \EndIf
+    \State Switch to Stage~2 on singular pivot or 5-step stall; set $k\leftarrow k+1$.
+\EndWhile
+\State \textbf{Stage 2 (Augmented SQD-LM + SOC):} Factorize $\mathcal{K}_k(\delta)$ \eqref{eq:me_sqd} with one symbolic ordering; apply SOC reusing the factored matrix and Nielsen damping; run local undamped steps once $\|\bm{D}_{\mathrm{row}}\bm{F}\|_\infty < 10^{-2}$.
+\State \textbf{Stage 3 (Homotopy Fallback):} If unresolved, trace synchronous loading $t:0.15\to 1.0$ to converge or return $t_{\max} < 1$.
+\end{algorithmic}
+\end{algorithm}
+
+\section{Minimum-Cost Multi-Energy Feasibility Restoration}
+
+\subsection{Boundary-Normal Sensitivity and Tiered Controls}
+At a nonzero boundary stationary point $\bm{x}^*$ from Section~III, $\nabla\tilde{\Phi}(\bm{x}^*) = \bm{J}_{\mathrm{ME}}(\bm{x}^*)^\top\bm{w}^* = \bm{0}$ holds for $\bm{w}^* = \bm{D}_r^2\bm{F}_{\mathrm{ME}}(\bm{x}^*)$. Differentiating the infeasibility distance $d(\bm{u}) = \|\bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x}^*(\bm{u}); \bm{u})\|_2$ along $\bm{x}^*(\bm{u})$ cancels the implicit state derivative $\bm{J}_{\mathrm{ME}}^\top\bm{w}^* = \bm{0}$, yielding the first-order sensitivity
+\begin{equation}
+\Delta d(\bm{u}) = \frac{(\bm{w}^*)^\top \bm{B}_u \Delta\bm{u}}{\|\bm{D}_r\bm{F}_{\mathrm{ME}}(\bm{x}^*)\|_2} + O(\|\Delta\bm{u}\|^2).
+\label{eq:me_sens}
+\end{equation}
+Because $\bm{D}_r$ is diagonal and carrier indices partition $\{1,\dots,n\}$, $d^2$ decomposes orthogonally as $d^2 = \sum_{d\in\mathcal{D}} \|\bm{D}_{r,d}\bm{F}_d(\bm{x}^*)\|_2^2$, directly giving $\beta_d$ in \eqref{eq:bottleneck_share}.
+
+To exploit multi-carrier flexibility before curtailing customer demands, controls $\bm{u} \in [\bm{u}_{\min}, \bm{u}_{\max}] \subset \mathbb{R}^m$ are grouped into three cost tiers:
+\begin{itemize}
+    \item \emph{Tier 1 (Flexible controls, $w_j \in [0.25, 0.40]$):} VSC reactive/voltage setpoints, PV bus voltage adjustments ($\pm 0.05$~p.u.), gas/hydrogen compressor pressure ratios, and district-heating supply source temperatures.
+    \item \emph{Tier 2 (Active redispatch and cross-energy coupling shift, $w_j = 1.0$):} Non-slack AC generator active-power redispatch and setpoint adjustments of CHP, electric boilers, heat pumps, and P2G/P2H converters to relieve the bottleneck carrier $d_{\mathrm{bot}}$.
+    \item \emph{Tier 3 (Targeted smooth-$\ell_1$ load shedding, $w_j = 10.0$):} Constant-power-factor electric load shedding and fluid demand curtailment, capped at $85\%$ per node.
+\end{itemize}
+
+To compare curtailment uniformly across carriers in MW, we compute total equivalent load shedding
+\begin{equation}
+P_{\mathrm{shed,eq}} = \sum_{i\in\mathcal{N}_{\mathrm{elec}}} \Delta P_{L,i} + \sum_{d\in\{\mathrm{gas},\mathrm{hydro},\mathrm{heat},\mathrm{steam},\mathrm{water}\}} c_d \sum_{j\in\mathcal{N}_d} \Delta q_{L,d,j},
+\label{eq:equiv_mw}
+\end{equation}
+with physical energy conversion factors $c_{\mathrm{gas}} = 38.0$~MJ/Nm$^3$ (MW/(Nm$^3$/s)), $c_{\mathrm{hydro}} = 120.0$~MJ/kg, $c_{\mathrm{heat}} = 0.16$~MW/(kg/s) ($c_p\Delta T \approx 4.186\times 38$~kW/(kg/s)), $c_{\mathrm{steam}} = 0.65$~MW/(t/h) (latent heat $2340/3600$), and $c_{\mathrm{water}} = 0.05$~MW/(L/s) (equivalent pumping/service weight).
+
+\subsection{Sparse SQD-KKT Optimization and Verification}
+Initialized from the sensitivity-ranked control vector via \eqref{eq:me_sens}, the restoration step solves
+\begin{equation}
+\min_{\bm{x}\in\Omega_{\mathrm{ME}},\, \bm{u}\in[\bm{u}_{\min},\bm{u}_{\max}]} \; \sum_{j \in \mathcal{U}_{\mathrm{flex}}} \frac{w_j}{2} u_j^2 + \sum_{j \in \mathcal{U}_{\mathrm{shed}}} w_j \sqrt{u_j^2 + \epsilon_{\ell_1}^2} \quad \text{s.t.}\; \bm{F}_{\mathrm{ME}}(\bm{x}, \bm{u}) = \bm{0},
+\label{eq:me_mcfr}
+\end{equation}
+with $\epsilon_{\ell_1} = 10^{-3}$ in \eqref{eq:me_mcfr} concentrating curtailment on sensitive nodes. Each outer iteration solves one sparse augmented SQD-KKT system over $(\Delta\bm{x}, \Delta\bm{u})$ using the sparse control Jacobian $\bm{B}_u$ (with linear nodal load-shedding columns cached across iterations). When operational security requires an explicit minimum bus voltage floor $V_{\mathrm{safe}} > 0$ (or fluid potential floor $\Pi_{\mathrm{safe}}$), $m_v$ auxiliary dual variables with diagonal block $\rho_v^{-1}\bm{I}_{m_v}$ ($\rho_v = w_v$) and active-set rows $\bm{E}_v\Delta\bm{x}_k = \bm{V}_{\mathrm{safe}} - \bm{V}_{\mathrm{viol},k}$ are appended to preserve a square SQD-KKT matrix. Once feasibility is restored, Tier-1 and Tier-2 adjustments are held fixed while Tier-3 load shedding undergoes global and per-carrier bisection pullback to remove excess curtailment before applying a $1.04\times$ safety margin. An unmodified standard damped NR solver then verifies convergence from the original initial state to $\|\bm{F}_{\mathrm{ME}}\|_\infty < 10^{-8}$.
+
+\section{Case Studies}
+
+\subsection{Public Benchmark Repository and Test Setup}
+All experiments run in single-threaded Python~3.11 (NumPy, SciPy, Intel MKL PARDISO) with tolerance $\varepsilon_{\mathrm{tol}} = 10^{-8}$ on \textbf{29 public multi-energy systems} (25 to 2,013 nodes, up to 4,317 states) assembled in plain-text tabular format from open-access IEEE electric, Belgian-20 and GasLib-40/134/582 gas \cite{schmidt2017gaslib}, Barry Island/SEU-224/931-node heating, hydrogen/steam, and Hanoi/Modena/KY4 water datasets \cite{rossman2000epanet}. Six networks form the core stress suite (Table~\ref{tab:base_sys}), where \texttt{IES6-168} shows severe coupling shrinkage ($\lambda_{\mathrm{all}}=1.592$ vs. isolated $\lambda_e=5.476$, $\lambda_{\mathrm{gas}}=11.783$, $\lambda_{\mathrm{steam}}=14.312$). We construct \textbf{114 solvable ill-conditioned cases} (M0 Base: 6; M1 High-$R/X$ + $80\times$ stiff pipes: 18; M2 Near-zero-flow reversals: 18; M3 Near-collapse $85\%\text{--}95\%\,\lambda_{\mathrm{all}}$: 18; M4 Poor starts: 18; M5 Strong thermal/steam bilinearity: 18; M6 Compound stress: 18) and \textbf{48 unsolvable cases} (18 joint, 18 electric-dominant, 12 fluid-dominant/mixed; \textbf{162 total}), comparing \texttt{NR-Unified} \cite{martinez2012unified}, \texttt{Seq-Decoupled} \cite{liu2016combined}, \texttt{NR-Damped}, \texttt{CN-RK4} \cite{milano2009continuous}, \texttt{LM-Normal} \cite{nocedal2006numerical}, \texttt{CPF-ME} \cite{ajjarapu1992continuation}, and the proposed solver.
+
+\begin{table}[!t]
+\centering
+\caption{Six Core Public Multi-Energy Benchmarks and Calibrated Static Collapse Limits}
+\label{tab:base_sys}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+System & Domains & Dim $n$ & Coup. & $\lambda_{\mathrm{all}}$ & $\lambda_e$ / Min $\lambda_{\mathrm{fluid}}$ \\
+\midrule
+\texttt{EG-34} & AC+Gas & 57 & 2 & 4.059 & 4.059 / 16.828 (gas) \\
+\texttt{EGH-56} & AC+Gas+Heat & 122 & 2 & 4.059 & 4.059 / 14.062 (heat) \\
+\texttt{EW-65} & AC+Water & 96 & 1 & 3.616 & 3.619 / 15.656 (water) \\
+\texttt{EGS-119} & AC+Gas+Steam & 195 & 2 & 2.136 & 2.136 / 14.312 (steam) \\
+\texttt{IES6-168} & All 6 Domains & 309 & 5 & \textbf{1.592} & 5.476 / 11.783 (gas) \\
+\texttt{EGH-476} & AC+Gas+Heat & 988 & 2 & 3.185 & 3.185 / 18.328 (gas) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experiment 1 \& 2: Solver Comparison, Fair Baselines, and Unified Eight-Stage Ablation}
+Table~\ref{tab:exp1_me} and Fig.~\ref{fig:exp1_me} compare all solvers across the 114 solvable cases. Raw \texttt{NR-Unified} fails on all cases (0.00\%) because undamped steps from flat fluid starts cross into negative pressure or zero-flow derivative spikes; raw \texttt{LM-Normal} reaches 2.63\% due to $\kappa^2$ squaring; \texttt{CN-RK4} reaches 28.95\% (85.8 factorizations); and raw \texttt{NR-Damped} (56.14\%) and \texttt{Seq-Decoupled} (60.53\%) fail on all M4/M6 cases. With the clean physical anchor, \texttt{CPF-ME} reaches 100.00\% but requires 120.42~ms mean time. Equipping baselines with our identical warm start (\texttt{+PhysWarm}) and Ruiz scaling (\texttt{+Ruiz}) still leaves 16 failures for \texttt{NR-Damped (+PhysWarm)} (85.96\%, 80.55~ms mean) and 83 failures for \texttt{LM-Normal (+PhysWarm+Ruiz)} (27.19\%), confirming that normal equations remain ill-conditioned near singular fluid/thermal iterates. The proposed solver converges on all \textbf{114/114 (100.00\%)} cases in \textbf{61.80~ms mean} and \textbf{40.23~ms median} time ($1.95\times$ faster than \texttt{CPF-ME}, $2.72\times$ faster than \texttt{NR-Damped}, $5.71\times$ faster than \texttt{Seq-Decoupled}, and faster in mean time than \texttt{NR-Damped (+PhysWarm)} at 80.55~ms, whose lower median of 36.38~ms reflects omitting cross-scale checks while failing 16 cases) with only \textbf{7.52 average factorizations}---the lowest among all tested methods. Across all 2,046 passive pipes in the 18 converged M2 near-zero-flow cases, only 12 dead-end pipes fall inside $|\Delta\Pi_{ij}| < \delta_0 = 10^{-10}$, yielding exact zero flow deviation ($0.00$) relative to the unsmoothed friction law. In the identically seeded ablation batch (Table~\ref{tab:exp2_me}), runtime stays compact (P50 = 42.80~ms, P75 = 69.36~ms, P90 = 133.53~ms, P95 = 165.16~ms, Max = 649.50~ms; 95\% within 0.17~s).
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 1: Performance of Multi-Energy Flow Solvers (Raw and Fair-Initialized Baselines) Across 114 Solvable Cases}
+\label{tab:exp1_me}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}lccccccccccc@{}}
+\toprule
+Solver & M0 & M1 & M2 & M3 & M4 & M5 & M6 & Overall (\%) & Med$^*$ (ms) & Avg$^*$ (ms) & Avg Fac$^\dagger$ \\
+\midrule
+NR-Unified (Raw) \cite{martinez2012unified} & 0.0 & 0.0 & 0.0 & 0.0 & 0.0 & 0.0 & 0.0 & 0.00 (0/114) & 109.27 & 135.70 & -- \\
+LM-Normal (Raw) \cite{nocedal2006numerical} & 0.0 & 0.0 & 0.0 & 16.7 & 0.0 & 0.0 & 0.0 & 2.63 (3/114) & 208.11 & 288.77 & 39.7 \\
+CN-RK4 \cite{milano2009continuous} & 50.0 & 16.7 & 77.8 & 50.0 & 0.0 & 22.2 & 0.0 & 28.95 (33/114) & 268.99 & 289.38 & 85.8 \\
+NR-Damped (Raw) & 83.3 & 100.0 & 66.7 & 100.0 & 0.0 & 61.1 & 0.0 & 56.14 (64/114) & 68.28 & 167.82 & 14.4 \\
+Seq-Decoupled \cite{liu2016combined} & 100.0 & 100.0 & 88.9 & 100.0 & 0.0 & 61.1 & 0.0 & 60.53 (69/114) & 145.19 & 352.68 & 28.7 \\
+CPF-ME \cite{ajjarapu1992continuation} & 100.0 & 100.0 & 100.0 & 100.0 & 100.0 & 100.0 & 100.0 & 100.00 (114/114) & 74.33 & 120.42 & 13.3 \\
+\midrule
+LM-Normal (+Ruiz) & 0.0 & 0.0 & 0.0 & 5.6 & 0.0 & 0.0 & 0.0 & 0.88 (1/114) & 7.73 & 17.60 & 48.0 \\
+LM-Normal (+PhysWarm+Ruiz) & 33.3 & 5.6 & 27.8 & 44.4 & 16.7 & 27.8 & 38.9 & 27.19 (31/114) & 22.89 & 53.38 & 19.2 \\
+NR-Unified (+PhysWarm) & 83.3 & 66.7 & 44.4 & 38.9 & 83.3 & 72.2 & 50.0 & 60.53 (69/114) & 101.66 & 98.13 & 15.6 \\
+NR-Damped (+PhysWarm) & 50.0 & 88.9 & 88.9 & 100.0 & 83.3 & 72.2 & 94.4 & 85.96 (98/114) & 36.38 & 80.55 & 10.4 \\
+\midrule
+\textbf{Proposed} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.00 (114/114)} & \textbf{40.23} & \textbf{61.80} & \textbf{7.52} \\
+\bottomrule
+\multicolumn{12}{@{}l}{\footnotesize $^*$All 114 runs including early singular exits (e.g., \texttt{LM-Normal (+Ruiz)} fails 113/114 early). $^\dagger$Mean factorizations over converged cases only.}
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig2_me_7solver_comparison.pdf}
+\caption{Experiment 1 across 114 solvable ill-conditioned multi-energy cases: (a) convergence rate across categories M0--M6; (b) overall convergence rate versus median runtime.}
+\label{fig:exp1_me}
+\end{figure*}
+
+Table~\ref{tab:exp2_me} and Fig.~\ref{fig:exp6_me}(b) show the identically seeded eight-stage ablation (\texttt{A0}--\texttt{A5}). Memoryless linear initialization (\texttt{A1}) lifts convergence from 54.39\% to 90.35\%; Ruiz scaling (\texttt{A2}) and bounded nonmonotone search (\texttt{A3a}) stabilize conditioning and reach 91.23\%; Golub--Pereyra thermal/steam projection (\texttt{A3b}) resolves the remaining 10 bilinear/compound cases to reach \textbf{114/114 (100.00\%)} while cutting mean runtime to \textbf{70.65~ms}; Shamanskii reuse and asynchronous fluid correction (\texttt{A3c}) cut average factorizations by 38.7\% from 12.26 to \textbf{7.52} (M5 from 12.00 to \textbf{6.78}) and median runtime to \textbf{41.73~ms}; and SQD-LM/SOC (\texttt{A4}) plus homotopy (\texttt{A5}) match Table~\ref{tab:exp1_me} exactly at \textbf{7.52 factorizations} with zero overhead on solvable cases.
+
+\begin{table}[!t]
+\centering
+\caption{Experiment 2: Unified Single-Batch Eight-Stage Ablation on 114 Multi-Energy Cases}
+\label{tab:exp2_me}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Ablation Configuration & Conv. & Rate (\%) & Med / Avg (ms) & Avg Fac \\
+\midrule
+A0: Base Damped NR & 62/114 & 54.39 & 64.84 / 109.73 & 13.84 \\
+A1: + Memoryless Linear Start & 103/114 & 90.35 & 53.27 / 101.86 & 13.51 \\
+A2: + Adaptive Ruiz Scaling & 103/114 & 90.35 & 56.13 / 105.08 & 13.51 \\
+A3a: + Bounded Nonmon. Search & 104/114 & 91.23 & 57.19 / 109.23 & 13.62 \\
+A3b: + Golub--Pereyra Thermal VP & 114/114 & 100.00 & 53.61 / 70.65 & 12.26 \\
+A3c: + Shamanskii \& Async Fluid & 114/114 & 100.00 & \textbf{41.73 / 62.29} & \textbf{7.52} \\
+A4: + Augmented SQD-LM \& SOC & 114/114 & 100.00 & 43.27 / 62.70 & \textbf{7.52} \\
+\textbf{A5: Full Proposed (+ Homotopy)} & \textbf{114/114} & \textbf{100.00} & \textbf{42.80 / 62.54} & \textbf{7.52} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experiment 3: Solvability Screening and Bottleneck Identification}
+Table~\ref{tab:exp3_me} and Fig.~\ref{fig:exp3_me} compare four checks on all 162 cases. Single-domain analytic bounds reach only 61.73\% accuracy with \textbf{24 false positives}, while full continuation requires 116.74~ms median time. Confirming Proposition~\ref{prop:me_zero_fp}, both proposed modes achieve \textbf{100.00\% accuracy (162/162, $\mathrm{FP}=0$, $\mathrm{FN}=0$)}, with full two-tier screening finishing in \textbf{83.01~ms median} ($1.41\times$ faster than continuation; SQD-only: 83.77~ms). All 114/114 solvable verdicts pass online Kantorovich verification ($\max \kappa_{\mathrm{est}}=0.0363\ll 0.5$, median $7.68\times 10^{-4}$), and \textbf{84.0\% (136/162)} resolve before homotopy (66 Tier~2A fast linear-start probe, 25 Tier~2A NR probe, 23 Tier~2B SQD solvable, 22 Tier~2B SQD unsolvable; only 26 in Tier~2C). On the 30 single-carrier bottleneck cases, $\beta_d$ in \eqref{eq:bottleneck_share} identifies the bottleneck carrier in \textbf{24/30 cases (80.0\%)}. All 6 misattributions occur at Tier-2C homotopy termination (4 on \texttt{IES6-168} assigned to coupling equations; 2 gas overloads on \texttt{EGH-476} assigned to electricity), where tightly coupled converters shift residual energy across interfaces and $\bm{D}_r$-scaled shares lose scale invariance (combining $\beta_d$ with normalized sensitivity $\max_{j\in d}|s_j|/w_j$ is a promising refinement).
+
+\begin{table}[!t]
+\centering
+\caption{Experiment 3: Multi-Energy Solvability Screening on 162 Cases (114 Solvable + 48 Unsolvable)}
+\label{tab:exp3_me}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Screening Method & Acc (\%) & Solv. Rec & Unsolv. Rec & FP & F1 (\%) & Med (ms) \\
+\midrule
+Analytic Bound & 61.73 & 66.67 & 50.00 & 24 & 43.64 & 3.52 \\
+Full Continuation & 100.00 & 100.00 & 100.00 & 0 & 100.00 & 116.74 \\
+Two-Tier (SQD Only) & 100.00 & 100.00 & 100.00 & \textbf{0} & 100.00 & 83.77 \\
+\textbf{Two-Tier Full (Prop.)} & \textbf{100.00} & \textbf{100.00} & \textbf{100.00} & \textbf{0} & \textbf{100.00} & \textbf{83.01} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig3_me_solvability_bottleneck.pdf}
+\caption{Experiment 3 on 162 multi-energy cases: (a) accuracy, unsolvable recall, F1 score, false positives, and median runtime; (b) decision-tier counts (84.0\% without homotopy) and bottleneck-domain identification accuracy (80.0\%).}
+\label{fig:exp3_me}
+\end{figure*}
+
+\subsection{Experiment 4: Minimum-Cost Multi-Energy Restoration}
+Table~\ref{tab:exp4_me} and Fig.~\ref{fig:exp4_me} evaluate 24 unsolvable snapshots (4 per benchmark: 2 joint, 1 electric-dominant, 1 fluid-dominant). Single-step sensitivity projection \cite{overbye1995computation} succeeds on 7/24 (29.2\%) and uniform shedding on 14/24 (58.3\%, 27.86~MW mean via \eqref{eq:equiv_mw}). With Tier-2 AC generator redispatch and bisection pullback, SQD-KKT restores \textbf{23/24 cases (95.8\%)} at \textbf{15.32~MW} mean shedding (14.51~s mean), achieving strictly positive savings on all six benchmarks across mutually restored cases (\textbf{56.3\%} average, up to \textbf{93.4\%}; on \texttt{EGH-476}, cutting the uniform-solvable case from 186.39 to 180.57~MW, +3.1\%, while restoring all three remaining cases at 6.52--15.07~MW; on \texttt{EGS-119}, restoring 3/4 where uniform fails 0/4). Standard damped NR converges on all \textbf{23/23 restored cases (100.0\%, 13.4 iterations)}, leaving only \texttt{U\_ALL\_EGS-119\_2}, where strong electric--steam nonconvexity stalls outer SQD-KKT steps at residual $1.36$ before reaching feasibility.
+
+On the 12 small-to-medium cases (\texttt{EG-34}, \texttt{EGH-56}, \texttt{EW-65}), SQD-KKT restores \textbf{12/12 (100.0\%, 4.48~s mean)} versus \textbf{3/12 (25.0\%)} for \texttt{SciPy SLSQP}, which fails on all \texttt{EG-34}, \texttt{EGH-56}, and fluid-overload snapshots due to cross-scale ill-conditioning. Unconstrained restored states keep $\Pi/\Pi_{\mathrm{ref}}\ge 0.0146 > 0$ and $V_{\min}=0.4693$~p.u. Enabling the square active-set floor $V_{\mathrm{safe}}=0.85$~p.u. on all 6 low-voltage cases in \texttt{EG-34} and \texttt{EGH-56} restores \textbf{6/6 cases}, lifting $V_{\min}$ from $0.687\text{--}0.739$ to \textbf{$0.851\text{--}0.855$~p.u.} (6/6 standard NR convergence, +0.29--0.86~MW shedding); similarly, enforcing a gas potential floor $\Pi_{\mathrm{safe}}=0.60\,\Pi_{\mathrm{ref}}$ on the \texttt{EG-34} gas overload lifts $\min(\Pi/\Pi_{\mathrm{ref}})$ from $0.0201$ to \textbf{$0.6323$} with standard NR convergence. On radial \texttt{EW-65} ($3.6\times$ load), $V_{\min}\ge 0.85$~p.u. is physically unattainable within the 85\% shedding cap without reactive compensation.
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 4: Minimum-Cost Multi-Energy Feasibility Restoration Across 24 Unsolvable Cases}
+\label{tab:exp4_me}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Benchmark & Single-Sens. & Uniform & Uniform Shed & Proposed & Proposed Shed & Shed Red. Avg / Max & Post-NR Conv. & Avg Time \\
+ & Rest. & Rest. & (MW) & Rest. & (MW) & (\%) & (Iters) & (s) \\
+\midrule
+\texttt{EG-34} & 0/4 & 4/4 & 27.39 & \textbf{4/4} & \textbf{14.60} & 69.0 / 91.5 & 4/4 (11.8) & 1.86 \\
+\texttt{EGH-56} & 1/4 & 4/4 & 11.11 & \textbf{4/4} & \textbf{1.22} & 86.2 / 93.4 & 4/4 (12.0) & 8.38 \\
+\texttt{EW-65} & 2/4 & 4/4 & 0.31 & \textbf{4/4} & \textbf{0.20} & 33.7 / 51.1 & 4/4 (11.0) & 2.20 \\
+\texttt{EGS-119} & 2/4 & 0/4 & -- & \textbf{3/4} & \textbf{11.51} & -- & 3/3 (16.3) & 9.58 \\
+\texttt{IES6-168} & 0/4 & 1/4 & 48.33 & \textbf{4/4} & \textbf{9.12} & 29.4 / 29.4 & 4/4 (16.5) & 13.01 \\
+\texttt{EGH-476} & 2/4 & 1/4 & 186.39 & \textbf{4/4} & \textbf{54.29} & 3.1 / 3.1 & 4/4 (13.5) & 52.01 \\
+\midrule
+\textbf{Overall (24 Cases)} & 7/24 (29.2\%) & 14/24 (58.3\%) & 27.86 & \textbf{23/24 (95.8\%)} & \textbf{15.32} & \textbf{56.3 / 93.4} & \textbf{23/23 (100\%, 13.4)} & \textbf{14.51} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig4_me_min_cost_restoration.pdf}
+\caption{Experiment 4 on 24 unsolvable multi-energy cases: (a) restoration success rate across six benchmarks; (b) mean equivalent load shedding (log scale) and post-restoration standard NR convergence.}
+\label{fig:exp4_me}
+\end{figure*}
+
+\subsection{Experiment 5: Conditioning Test and 29-Benchmark Generalization}
+Fig.~\ref{fig:exp5_me}(a) sweeps $\kappa_2(\bm{J})\in[10^3, 10^{10}]$ on \texttt{IES6-168}: normal-equation error grows as $O(\epsilon_{\mathrm{mach}}\kappa^2)$ ($2.15\times 10^{-7}$ at $10^6$, 9.73 at $10^{10}$), whereas Ruiz-scaled SQD holds \textbf{$1.04\times 10^{-14}$} at $\kappa=10^{10}$. In Fig.~\ref{fig:exp5_me}(b), across \textbf{all 29 public systems} under normal and degraded starts (58 runs), \texttt{NR-Damped} converges on 25/29 normal and 0/29 poor starts (43.1\% overall, 107.37~ms median, 18.96 fac), while the proposed solver converges on \textbf{58/58 (100.0\%)} in \textbf{58.16~ms median} ($1.85\times$ faster) with \textbf{9.21 average factorizations} ($-51.4\%$).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig5_me_conditioning_public29.pdf}
+\caption{Experiment 5: (a) linear-step relative error across $\kappa_2(\bm{J})\in[10^3,10^{10}]$ on the six-domain Jacobian; (b) convergence across all 29 public multi-energy networks (58 runs).}
+\label{fig:exp5_me}
+\end{figure*}
+
+\subsection{Experiment 6: Large-Scale Public IMES Scalability}
+Table~\ref{tab:exp6_me} and Fig.~\ref{fig:exp6_me}(a) test ten stressed public networks (44--2,013 nodes, 57--4,317 states; $1.8\times$ $R/X$ and $10\times$ pipe conductance spread). \texttt{LM-Normal} fails 0/10 and \texttt{NR-Damped} diverges on \texttt{EW-1464} (9/10), whereas the proposed solver converges \textbf{10/10 (100.0\%)} and beats \texttt{NR-Damped} on 8 of 10 grids---finishing 4,317-state \texttt{EGH-2013} in \textbf{812.4~ms} (12 fac, \textbf{$1.45\times$ faster}) with \textbf{$O(n^{0.99})$} total scaling and $1.39\times\text{--}1.90\times$ fewer upper-triangle nonzeros in $\mathcal{K}(\delta)$ than $\bm{J}_{\mathrm{ME}}^\top\bm{J}_{\mathrm{ME}}$. On \texttt{IES5-1066}, alternating multi-fluid step clamps trigger two extra factorizations (16 vs. 14), explaining its higher solve time (280.8 vs. 202.4~ms). Isolated single-factorization timings across 57--988 states (\texttt{EG-34}, \texttt{IES6-168}, \texttt{EW-390}, \texttt{EGH-476}) scale as \textbf{$O(n^{0.93})$} for sparse LU (0.055--0.697~ms) and \textbf{$O(n^{0.89})$} for $2n\times 2n$ SQD (0.217--2.693~ms).
+
+\begin{table*}[!t]
+\centering
+\caption{Experiment 6: Large-Scale Public Multi-Energy Scalability (44--2,013 Nodes, Stressed Condition)}
+\label{tab:exp6_me}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Public IMES & Nodes & Dim $n$ & $\frac{\mathrm{nnz}(\bm{J}^\top\bm{J})}{\mathrm{nnz}(\mathcal{K}_{\mathrm{up}})}$ & NR-D (ms / Fac) & Proposed (ms / Fac) & Screen (ms) \\
+\midrule
+\texttt{EG-34} & 44 & 57 & 1.39 & 14.3 / 12 & \textbf{9.9 / 7} & 12.7 \\
+\texttt{EGH-89} & 89 & 184 & 1.88 & 39.4 / 9 & \textbf{32.8 / 6} & 95.1 \\
+\texttt{IES6-168} & 168 & 309 & 1.70 & 103.0 / 15 & \textbf{75.6 / 9} & 112.3 \\
+\texttt{EW-390} & 390 & 453 & 1.62 & 42.7 / 22 & \textbf{27.0 / 10} & 31.8 \\
+\texttt{EGH-476} & 476 & 988 & 1.75 & \textbf{124.9} / 10 & 126.1 / \textbf{8} & 93.8 \\
+\texttt{IES5-627} & 627 & 1,138 & 1.65 & 367.2 / 21 & \textbf{227.0 / 11} & 735.5 \\
+\texttt{EGH-660} & 660 & 1,345 & 1.90 & 184.5 / 14 & \textbf{132.5 / 8} & 671.3 \\
+\texttt{IES5-1066} & 1,066 & 1,753 & 1.78 & 202.4 / 14 & 280.8 / 16 & 418.2 \\
+\texttt{EW-1464} & 1,464 & 1,908 & 1.78 & Fail & \textbf{347.6 / 33} & 209.2 \\
+\texttt{EGH-2013} & 2,013 & 4,317 & 1.72 & 1,175.1 / 19 & \textbf{812.4 / 12} & 1,243.1 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig6_me_scalability_ablation.pdf}
+\caption{Experiment 6 and Experiment 2 summary: (a) runtime across ten public multi-energy networks up to 2,013 nodes (4,317 states), following $O(n^{0.99})$ total scaling ($O(n^{0.93})$ single-LU); (b) unified eight-stage ablation of convergence rate and mean sparse LU factorizations across 114 ill-conditioned cases.}
+\label{fig:exp6_me}
+\end{figure*}
+
+\subsection{Limitations and Practical Scope}
+Three limits apply: (i) steady-state algebraic MEF (single-phase isobaric steam, constant-$Z_{\mathrm{H_2}}$ hydrogen) leaves linepack, heating delays \cite{pan2016interactions,chen2021phasor}, and reactive-limit switching to post-restoration checks; (ii) severe nonconvex overloads (\texttt{U\_ALL\_EGS-119\_2}) or strict radial voltage floors (\texttt{EW-65}) need reactive compensation or reconfiguration, with weights $(w_j, c_d)$ calibrated to local carrier prices; and (iii) \texttt{EGH-476} profiling shows 41.2\% in bisection pullback and 80.8\% of total CPU time in Python-loop thermal Jacobian assembly (not sparse factorization), so compiled C++/Cython assembly will cut restoration latency by an order of magnitude.
+
+\section{Conclusion}
+This paper developed a three-stage method for ill-conditioned six-domain MEF covering zero-false-positive screening (Proposition~\ref{prop:me_zero_fp}), bottleneck attribution, equilibrated SQD Newton solving with Golub--Pereyra thermal projection and asynchronous fluid correction, and sparse SQD-KKT restoration. Across 162 core cases, 29 public systems, and grids up to 2,013 nodes (4,317 states), it achieves 100.00\% solvable convergence (61.80~ms mean, 40.23~ms median, 7.52 factorizations, beating raw and fair baselines), 100.00\% screening accuracy ($\mathrm{FP}=0$, $\max\kappa_{\mathrm{est}}=0.0363$, 83.01~ms median) with 80.0\% bottleneck attribution, 95.8\% (23/24) restoration (56.3\% lower shedding, 100\% post-restoration NR convergence; 12/12 vs. 3/12 for \texttt{SLSQP}; 6/6 lifted to $V_{\min}\ge 0.85$~p.u.), 100.0\% (58/58) generalization across 29 public systems, and $O(n^{0.99})$ scaling (0.81~s at 4,317 states).
+
+\bibliographystyle{IEEEtran}
+\bibliography{references_me_ill_pf}
+
+\end{document}

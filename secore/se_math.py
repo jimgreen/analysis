@@ -823,6 +823,104 @@ def select_tight_equality_rows(
             return tight_rows.astype(np.int64, copy=False)
     return eq_rows.astype(np.int64, copy=False)
 
+
+def adaptive_hard_equality_weight(
+    weight_vec: np.ndarray,
+    cons_mask: np.ndarray,
+    valid_mask: Optional[np.ndarray] = None,
+    *,
+    min_floor: float = 10.0,
+    meas_ratio: float = 5.0,
+) -> float:
+    """尺度无关的硬守恒约束权重门槛计算器（兼容旧单位权体系与标准统计权重 ``w_k = 1/sigma_k^2``）。
+
+    物理含义：硬零注入/换流器损耗等式约束的权重不仅应不低于 ``min_floor``，还必须显著高于常规非守恒
+    实测权重的典型中位数（默认 ``meas_ratio * median(w_meas)``）。在旧单位权体系（``w_meas ~ 1``）下
+    自动退化为 ``min_floor``；在标准统计权重体系（``w_meas ~ 1e3..1e5``）下自动抬升门槛，严禁将权重
+    低于常规实测的带噪负荷软平衡行（如 ``w=500``）误当硬零注入等式投影归零。
+    """
+    w = np.asarray(weight_vec, dtype=np.float64).ravel()
+    cm = np.asarray(cons_mask, dtype=bool).ravel()
+    floor_v = max(float(min_floor), 0.0)
+    if w.size == 0 or cm.size != w.size:
+        return floor_v
+    non_cons = (~cm) & np.isfinite(w) & (w > 0.0)
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool).ravel()
+        if vm.size == w.size:
+            non_cons = non_cons & vm
+    if not np.any(non_cons):
+        return floor_v
+    w_med = float(np.median(w[non_cons]))
+    if not np.isfinite(w_med) or w_med <= 0.0:
+        return floor_v
+    return max(floor_v, float(meas_ratio) * w_med)
+
+
+def scaled_chi2_anomaly_threshold(
+    weight_vec: np.ndarray,
+    non_cons_mask: Optional[np.ndarray] = None,
+    *,
+    base_threshold: float = 0.05,
+    stat_threshold: float = 4.0,
+    stat_weight_cutoff: float = 50.0,
+) -> float:
+    """按量测权重标度自适应的归一化目标函数 ``2J/dof`` 异常判据门槛。
+
+    在旧单位权体系（实测中位权重 ``<= 50``）下正常残差满足 ``2J/dof << 0.05``，保持 ``base_threshold``；
+    在标准统计权重 ``w_k = 1/sigma_k^2`` 体系（实测中位权重 ``> 50``）下正常 ``2J/dof = chi2/dof`` 期望
+    恒为 ``1.0``，自动切换为 ``stat_threshold``（默认 ``4.0``），避免正常高斯噪声下 100% 误触发二次重算。
+    """
+    w = np.asarray(weight_vec, dtype=np.float64).ravel()
+    if w.size == 0:
+        return float(base_threshold)
+    sel = np.isfinite(w) & (w > 0.0)
+    if non_cons_mask is not None:
+        nm = np.asarray(non_cons_mask, dtype=bool).ravel()
+        if nm.size == w.size:
+            sel = sel & nm
+    if not np.any(sel):
+        return float(base_threshold)
+    # 过滤极高权零注入/硬约束尾部（取下半 80% 内的中位数），稳健反映真实量测权重标度
+    w_sel = w[sel]
+    w_med = float(np.median(w_sel))
+    if np.isfinite(w_med) and w_med > float(stat_weight_cutoff):
+        return float(stat_threshold)
+    return float(base_threshold)
+
+
+def build_measurement_device_ids(measurement_table) -> Optional[np.ndarray]:
+    """为量测表每行构造唯一整型物理设备 ID（用于 BDR 批删同物理设备/同零阻抗开关单轮互斥）。"""
+    if measurement_table is None:
+        return None
+    dt_raw = getattr(measurement_table, "device_type_code", None)
+    if dt_raw is None:
+        return None
+    dt = np.asarray(dt_raw, dtype=np.int64).ravel()
+    n = int(dt.size)
+    if n == 0:
+        return None
+    dev_ids = np.full(n, -1, dtype=np.int64)
+    pos_raw = getattr(measurement_table, "device_pos", None)
+    if pos_raw is not None:
+        pos = np.asarray(pos_raw, dtype=np.int64).ravel()
+        if pos.size == n:
+            ok_pos = pos >= 0
+            if np.any(ok_pos):
+                dev_ids[ok_pos] = ((dt[ok_pos] & 0x7FFFFFFF) << 32) | (pos[ok_pos] & 0x7FFFFFFF)
+    nid_raw = getattr(measurement_table, "device_name_id", None)
+    if nid_raw is not None:
+        nid = np.asarray(nid_raw, dtype=np.int64).ravel()
+        if nid.size == n:
+            need_nid = (dev_ids < 0) & (nid >= 0)
+            if np.any(need_nid):
+                dev_ids[need_nid] = (
+                    ((dt[need_nid] & 0x7FFFFFFF) << 32)
+                    | np.int64(1 << 31)
+                    | (nid[need_nid] & 0x7FFFFFFF)
+                )
+    return dev_ids if bool(np.any(dev_ids >= 0)) else None
+
 def targeted_redundancy_count(state_count: int, ratio: float) -> int:
     """Return the configured pseudo-measurement redundancy target as a row count."""
     return max(0, int(math.ceil(max(0.0, float(ratio)) * max(0, int(state_count)))))
@@ -10676,6 +10774,7 @@ def select_independent_bad_data_batch(
     allow_quantile_gate: bool = True,
     row_thresholds: Optional[np.ndarray] = None,
     group_ids: Optional[np.ndarray] = None,
+    device_ids: Optional[np.ndarray] = None,
 ) -> List[int]:
     """基于雅可比稀疏二分图与无量纲显著度分层轮转选择拓扑隔离（>= min_hops 跳）的高置信度坏数据批次。
 
@@ -10812,9 +10911,13 @@ def select_independent_bad_data_batch(
             return np.empty(0, dtype=indices_arr.dtype)
         return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
+    has_device_ids = device_ids is not None and int(np.asarray(device_ids).size) == n_rows
+    dev_id_arr = np.asarray(device_ids, dtype=np.int64).ravel() if has_device_ids else None
+
     def _select_with_block_hops(cur_block_hops: int) -> List[int]:
         blocked_cols = np.zeros(n_cols, dtype=bool)
         blocked_super_rows = np.zeros(n_rows, dtype=bool) if has_super_hub else None
+        blocked_devices: Set[int] = set()
         sel_out: List[int] = []
 
         def _block_n_hop(row_idx: int) -> None:
@@ -10866,20 +10969,26 @@ def select_independent_bad_data_batch(
                 continue
             if blocked_super_rows is not None and blocked_super_rows[r_pos]:
                 continue
+            dev_id_cur = int(dev_id_arr[r_pos]) if dev_id_arr is not None else -1
+            if sel_out and dev_id_cur >= 0 and dev_id_cur in blocked_devices:
+                continue
             rs = int(csr_indptr[r_pos])
             re = int(csr_indptr[r_pos + 1])
             row_cols = csr_indices[rs:re]
             if sel_out and row_cols.size and np.any(blocked_cols[row_cols]):
                 continue
             sel_out.append(idx)
+            if dev_id_cur >= 0:
+                blocked_devices.add(dev_id_cur)
             _block_n_hop(r_pos)
         return sel_out
 
     selected = _select_with_block_hops(block_hops)
-    # 局部拥挤簇自适应 1-Hop 松弛：当高置信候选密集聚集于同一辐射/弱联分区导致 >=2-Hop 仅选出极少微批时，
-    # 自动放宽为 1-Hop 列互斥独立集（后续由列覆盖与横截拟阵结构满秩过滤器严格兜底可观测性）
+    # 局部拥挤簇自适应 1-Hop 松弛：仅在中大型网络（n_cols >= 300）且高置信候选密集聚集导致 >=2-Hop 仅选出极少微批时，
+    # 放宽为 1-Hop 列互斥独立集；小型微电网（n_cols < 300）严格保持原跳数与同设备互斥，避免零阻抗开关残差涂抹连带误剔
     if (
-        block_hops >= 1
+        n_cols >= 300
+        and block_hops >= 1
         and int(max_batch) >= 8
         and int(np.count_nonzero(per_cand_pass)) >= 12
         and len(selected) <= min(3, int(max_batch) // 4)
@@ -15987,7 +16096,17 @@ def build_switch_current_curvature_columns(
     data[0::2] = val0
     data[1::2] = val1
     indptr = np.arange(0, 2 * k + 1, 2, dtype=np.int32)
-    return SP_CSC_MATRIX((data, indices, indptr), shape=(int(n_state), k)), True
+    return (
+        build_canonical_csc_fast(
+            data,
+            indices,
+            indptr,
+            (int(n_state), k),
+            has_sorted_indices=True,
+            has_canonical_format=True,
+        ),
+        True,
+    )
 
 
 def build_converter_current_curvature_columns(
@@ -16668,7 +16787,7 @@ class AndersonAccelerator:
         m: int = 4,
         reg: float = 1e-4,
         max_gamma_norm: float = 1e6,
-        min_slow_streak: int = 3,
+        min_slow_streak: int = 2,
     ) -> None:
         self.m = max(2, int(m))
         self.reg = float(reg)
@@ -16731,6 +16850,7 @@ class AndersonAccelerator:
         if not np.all(np.isfinite(f_cur)):
             self.reset()
             return None
+        prev_f_ref = self._last_f
         if self._last_x is not None and self._last_f is not None:
             dx_pair = np.asarray(x_prev - self._last_x, dtype=np.float64)
             df_pair = np.asarray(f_cur - self._last_f, dtype=np.float64)
@@ -16743,23 +16863,55 @@ class AndersonAccelerator:
         self._last_x = np.asarray(x_prev, dtype=np.float64).copy()
         self._last_f = f_cur
 
-        if allow_propose and (0.55 <= float(step_ratio) <= 1.05):
+        sr = float(step_ratio)
+        if allow_propose and (0.40 <= sr <= 1.35):
             self._slow_streak += 1
         else:
             self._slow_streak = 0
             return None
 
-        k = len(self._df_hist)
-        if self._slow_streak < self.min_slow_streak or k < 2:
+        # 计算连续两步方向余弦，用于识别同向慢线性爬行与正残差浅凹鞍点逃逸
+        collinear_cos = 0.0
+        if prev_f_ref is not None and prev_f_ref.size == f_cur.size:
+            nf_cur = float(np.linalg.norm(f_cur))
+            nf_prev = float(np.linalg.norm(prev_f_ref))
+            if nf_cur > 1e-15 and nf_prev > 1e-15:
+                collinear_cos = float(np.dot(f_cur, prev_f_ref)) / (nf_cur * nf_prev)
+
+        def _forward_overrelax(ratio_val: float) -> Optional[np.ndarray]:
+            if collinear_cos < 0.80:
+                return None
+            if ratio_val >= 0.96:
+                alpha_fwd = 24.0
+            else:
+                alpha_fwd = min(16.0, max(1.0, (1.0 / max(1.0 - ratio_val, 0.06)) - 1.0))
+            disp_fwd = alpha_fwd * f_cur
+            if not np.all(np.isfinite(disp_fwd)):
+                return None
+            return np.asarray(x_next, dtype=np.float64) + disp_fwd
+
+        # 浅凹鞍点加速滑出期（step_ratio > 0.995）：经典 Anderson 不动点公式 1/(1-rho)<0 会反向拉回鞍点，
+        # 改为沿当前已验证下降方向作正向超松弛外推（外层仍受严格目标下降检验保护）。
+        if sr > 0.995:
+            if self._slow_streak >= 1 and collinear_cos >= 0.85:
+                return _forward_overrelax(sr)
             return None
+
+        k = len(self._df_hist)
+        if self._slow_streak < self.min_slow_streak:
+            if self._slow_streak >= 1 and collinear_cos >= 0.92 and 0.45 <= sr <= 0.98:
+                return _forward_overrelax(sr)
+            return None
+        if k < 2:
+            return _forward_overrelax(sr)
 
         dF = np.column_stack(self._df_hist)
         col_norms = np.linalg.norm(dF, axis=0)
         if not np.all(np.isfinite(col_norms)) or float(np.max(col_norms)) <= 1e-15:
-            return None
+            return _forward_overrelax(sr)
         valid_cols = col_norms > max(1e-15, 1e-12 * float(np.max(col_norms)))
         if not np.any(valid_cols):
-            return None
+            return _forward_overrelax(sr)
         dF_v = dF[:, valid_cols]
         norms_v = col_norms[valid_cols]
         dF_scaled = dF_v / norms_v[None, :]
@@ -16767,17 +16919,21 @@ class AndersonAccelerator:
             Q, R = np.linalg.qr(dF_scaled, mode="reduced")
             gamma_s, *_ = np.linalg.lstsq(R, Q.T @ f_cur, rcond=max(self.reg, 1e-6))
         except np.linalg.LinAlgError:
-            return None
+            return _forward_overrelax(sr)
         gamma = gamma_s / norms_v
         f_norm = max(float(np.linalg.norm(f_cur)), 1e-30)
         if (not np.all(np.isfinite(gamma))) or float(np.linalg.norm(gamma_s)) > self.max_gamma_norm * f_norm:
-            return None
+            return _forward_overrelax(sr)
 
         dX = np.column_stack(self._dx_hist)[:, valid_cols]
         extrap_disp = -((dX + dF_v) @ gamma)
         f_inf = float(np.max(np.abs(f_cur)))
-        if (not np.all(np.isfinite(extrap_disp))) or float(np.max(np.abs(extrap_disp))) > max(2.0, 2000.0 * f_inf):
-            return None
+        if (
+            (not np.all(np.isfinite(extrap_disp)))
+            or float(np.max(np.abs(extrap_disp))) > max(2.0, 2000.0 * f_inf)
+            or float(np.dot(extrap_disp, f_cur)) <= 0.0
+        ):
+            return _forward_overrelax(sr)
         x_aa = np.asarray(x_next, dtype=np.float64) + extrap_disp
         if not np.all(np.isfinite(x_aa)):
             return None
@@ -17670,6 +17826,9 @@ def _polish_electric_projection(
     chord_frozen_steps = 0
     chord_prev_moving: Optional[np.ndarray] = None
     chord_inv: Optional[np.ndarray] = None
+    prev_x_pol: Optional[np.ndarray] = None
+    prev_grad_pol: Optional[np.ndarray] = None
+    secant_curv = np.zeros(columns.size, dtype=np.float64) if columns.size else np.empty(0, dtype=np.float64)
     try:
         for attempt in range(max_ext_steps + 1):
             if not columns.size:
@@ -17772,19 +17931,41 @@ def _polish_electric_projection(
                 has_canonical_format=True,
             )
             grad = np.asarray(A.T @ rhs, dtype=np.float64).ravel()
-            step = np.divide(grad, diag, out=np.zeros_like(grad), where=diag > 0)
+            if prev_x_pol is not None and prev_grad_pol is not None and columns.size:
+                # 利用真实非线性梯度差计算逐列割线二阶正曲率补项（精准捕获近零交流电流锥尖缺失的二阶曲率，
+                # 消除纯 GN 在锥尖两侧 60+ 步锯齿震荡；光滑列 secant_curv 自动衰减归零保持二次收敛）
+                s_pol = x[columns] - prev_x_pol
+                y_pol = grad - prev_grad_pol
+                abs_s_pol = np.abs(s_pol)
+                valid_s = abs_s_pol > 1.0e-12
+                secant_curv *= 0.5
+                if np.any(valid_s):
+                    h_sec = np.zeros_like(diag)
+                    h_sec[valid_s] = -y_pol[valid_s] / s_pol[valid_s]
+                    # 仅对真实二阶正曲率显著超出 GN 对角近似的列（如近零电流幅值）叠加正曲率补项
+                    excess = h_sec - diag
+                    hi_curv = valid_s & np.isfinite(h_sec) & (h_sec > 1.5 * np.maximum(diag, 1.0e-12)) & (excess > 0.0)
+                    if np.any(hi_curv):
+                        cap_c = 1.0e4 * np.maximum(diag[hi_curv], 1.0)
+                        add_c = np.minimum(excess[hi_curv], cap_c)
+                        secant_curv[hi_curv] = np.maximum(secant_curv[hi_curv], add_c)
+                secant_curv[secant_curv < 1.0e-6 * np.maximum(diag, 1.0)] = 0.0
+            prev_x_pol = x[columns].copy() if columns.size else None
+            prev_grad_pol = grad.copy() if columns.size else None
+            diag_eff = diag + secant_curv if secant_curv.size else diag
+            step = np.divide(grad, diag_eff, out=np.zeros_like(grad), where=diag_eff > 0)
             # The projected coordinate decrease accounts for active V/angle bounds.
             dx.fill(0.0)
             dx[columns] = step
             if clip is not None:
                 step = (clip(x, x + dx) - x)[columns]
-            drops = (grad - 0.5 * diag * step) * step
+            drops = (grad - 0.5 * diag_eff * step) * step
             before = cost(res) if cur_cost is None else cur_cost
             cur_cost = before
             check.free_relative_drop = float(np.max(drops, initial=0.0) / max(1.0, before))
             if init_polish_drop is None:
                 init_polish_drop = check.free_relative_drop
-            if check.free_relative_drop <= 1.0e-12 or attempt == max_ext_steps:
+            if check.free_relative_drop <= 1.0e-10 or attempt == max_ext_steps:
                 break
             if attempt >= max_steps and (
                 check.free_relative_drop <= 1.0e-6
@@ -17792,8 +17973,8 @@ def _polish_electric_projection(
                 or (init_polish_drop > 0.0 and check.free_relative_drop >= 0.95 * init_polish_drop)
             ):
                 break
-            if polish_stall_streak >= 2 and check.free_relative_drop <= 1.0e-8:
-                # 已领先工程验收红线 (1e-6) 两数量级以上，且连续出现边界锯齿/回溯停滞或微幅平台，优雅终止
+            if polish_stall_streak >= 1 and check.free_relative_drop <= 1.0e-6:
+                # 已满足工程验收红线 (1e-6) 且单步相对降幅极微、位移已压入 <= 1e-5，直接终止避免锥尖空转
                 break
             prev_best_drop = best_polish_drop
             if check.free_relative_drop < best_polish_drop:
@@ -17885,7 +18066,11 @@ def _polish_electric_projection(
                     chord_ready = False
                     if B is None:
                         B = (A[:, moving] @ SP_DIAGS(inv)).tocsr()
-                    normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
+                    if secant_curv.size and bool(np.any(secant_curv[moving] > 0.0)):
+                        reg_diag = 1.0e-10 + secant_curv[moving] * (inv * inv)
+                        normal = (B.T @ B + SP_DIAGS(reg_diag)).tocsc()
+                    else:
+                        normal = (B.T @ B + 1.0e-10 * SP_EYE(B.shape[1])).tocsc()
                     try:
                         du = SP_SPSOLVE(normal, grad[moving] * inv, permc_spec="MMD_AT_PLUS_A")
                     except (RuntimeError, np.linalg.LinAlgError):
@@ -17986,10 +18171,12 @@ def _polish_electric_projection(
                 elif accepted_factor_p < 1.0:
                     chord_ready = False
                 step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
-                if check.free_relative_drop <= 1.0e-8 and (
-                    step_rel_drop_p <= 1.0e-9
-                    or (accepted_factor_p < 1.0 and step_rel_drop_p <= 1.0e-7)
-                    or (attempt >= 1 and check.free_relative_drop > 0.8 * prev_best_drop and step_rel_drop_p <= 1.0e-7)
+                step_dx_inf_p = float(np.max(np.abs(accepted_factor_p * dx))) if dx.size else 0.0
+                if check.free_relative_drop <= 1.0e-6 and (
+                    step_rel_drop_p <= 1.0e-8
+                    or (step_dx_inf_p <= 1.0e-5 and step_rel_drop_p <= 1.0e-6)
+                    or (accepted_factor_p < 1.0 and step_rel_drop_p <= 1.0e-6)
+                    or (attempt >= 1 and check.free_relative_drop > 0.8 * prev_best_drop and step_rel_drop_p <= 1.0e-6)
                 ):
                     polish_stall_streak += 1
                 else:
@@ -18064,7 +18251,7 @@ def _polish_electric_projection(
                                         H = _as_csr_nocopy(jacobian(x))
                                         accepted_polish = True
                                         step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
-                                        if check.free_relative_drop <= 1.0e-8 and step_rel_drop_p <= 1.0e-7:
+                                        if check.free_relative_drop <= 1.0e-6 and step_rel_drop_p <= 1.0e-6:
                                             polish_stall_streak += 1
                                         else:
                                             polish_stall_streak = 0
@@ -18094,7 +18281,7 @@ def _polish_electric_projection(
                                 H = _as_csr_nocopy(jacobian(x))
                                 accepted_polish = True
                                 step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
-                                if check.free_relative_drop <= 1.0e-8 and step_rel_drop_p <= 1.0e-7:
+                                if check.free_relative_drop <= 1.0e-6 and step_rel_drop_p <= 1.0e-6:
                                     polish_stall_streak += 1
                                 else:
                                     polish_stall_streak = 0
@@ -18130,7 +18317,7 @@ def _polish_electric_projection(
                     H = _as_csr_nocopy(jacobian(x))
                     accepted_polish = True
                     step_rel_drop_p = (before - cur_cost) / max(1.0, abs(before))
-                    if check.free_relative_drop <= 1.0e-8 and step_rel_drop_p <= 1.0e-7:
+                    if check.free_relative_drop <= 1.0e-6 and step_rel_drop_p <= 1.0e-6:
                         polish_stall_streak += 1
                     else:
                         polish_stall_streak = 0
@@ -18274,7 +18461,7 @@ def run_equilibrated_alm_manifold_projection(
         CHOLMOD_ANALYZE_AAT is not None
         or CHOLMOD_CHOLESKY_AAT is not None
         or is_mkl_pardiso_available()
-    ) and n_state >= 64
+    ) and n_state >= 256
     aat_solver = (
         CholmodAAtNormalEquationSolver(
             assume_fixed_pattern=False,
@@ -18932,6 +19119,8 @@ def run_equilibrated_alm_manifold_projection(
                     # 仅当本轮外迭代尚未接受任何内步（未到达当前 λ 子问题驻点）时才标记截断，防止已驻点停止误扣对偶乘子
                     if not any_inner_accepted:
                         last_outer_tr_clipped = True
+                    break
+                if float(np.max(np.abs(res_cur[eq_idx]) / s_eq)) <= float(tol_eq):
                     break
 
             new_row_err = np.abs(res_cur[eq_idx]) / s_eq

@@ -1,0 +1,346 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,amsthm,bm,mathtools}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\hyphenation{observ-ability multi-energy regular-ized sub-bucket}
+
+\begin{document}
+
+\title{High-Reliability Ultra-Large-Scale State Estimation for Integrated AC-DC-Hydrogen-Heat-Water-Steam Energy Systems Under Severe Measurement Unavailability and Heterogeneous Gross Errors}
+
+\author{Author~1,~\IEEEmembership{Member,~IEEE,}
+        Author~2,~\IEEEmembership{Senior~Member,~IEEE,}
+        and~Author~3,~\IEEEmembership{Fellow,~IEEE}%
+\thanks{Manuscript prepared for submission to \emph{IEEE Transactions on Power Systems} / \emph{IEEE Transactions on Smart Grid}.}}
+
+\maketitle
+
+\begin{abstract}
+Modern energy infrastructures are rapidly evolving into tightly coupled six-domain integrated multi-energy systems (IMES) encompassing alternating-current (AC), direct-current (DC), hydrogen ($\text{H}_2$), district heating, industrial water, and high-parameter steam networks. However, operational state estimation (SE) in practical IMES simultaneously confronts four severe challenges: 1) structural unobservability induced by regional communication blackouts ($\ge 50\%$ measurement unavailability); 2) wide-band background noise ($5\%\text{--}30\%$) compounded with high-proportion gross errors ($1\%\text{--}20\%$); 3) weight heterogeneity spanning $8\text{--}11$ orders of magnitude across per-unit electrical and dimensional thermo-hydraulic quantities; and 4) computational bottlenecks at tens of thousands of nodes. To address these challenges from mathematical first principles, this paper proposes a unified, high-reliability ultra-large-scale IMES state estimation framework. First, a unified state-space formulation is established by integrating explicit zero-impedance switch states, generalized power-law pressure potentials ($\Pi = p^\alpha$ with $\alpha=1$ for water/heat and $\alpha=2$ for hydrogen/steam) equipped with a $C^1$-regularized square-root flow kernel, and upwind thermal/enthalpy transport equations. Second, a vectorized multi-prior prefilter and a Hopcroft-Karp bipartite matching observability restorer are developed alongside a zero-factorization quantile warm-start sanitizer and shared-symbolic-factor Huber-IRLS warmup. Third, a two-dimensional $(\text{physical group}, \lfloor\log_{10} w_i\rfloor)$ calibrated-subbucket isolation law is proved to eliminate cross-scale gross-error masking, paired with $O(\mathrm{nnz})$ column-coverage singularity prevention, persistent-anchor Block Woodbury updates, and inexact Newton step capping. Fourth, an equilibrated augmented Lagrangian method (ALM) terminal manifold projector with cancellation-free difference-of-squares line search is derived to suppress zero-injection mismatches without degrading gain-matrix conditioning, even under $10^{11}$-scale steam enthalpy objectives. Extensive validations on a 91-node six-domain campus system, a 100-case ($1,000\text{--}5,000$ nodes) statistical benchmark, and a 10-case ($10,000\text{--}50,000$ nodes, up to $132,594$ states) stress suite demonstrate $100\%$ observability recovery and $100\%$ convergence, reducing false-positive removals by $48.9\%$, bounding all single-round iterations within $72$ steps ($157.0\text{ s}$ total for the $50,000$-node AC grid), and driving electrical zero-injection residuals down to $10^{-7}\text{--}10^{-5}\text{ p.u.}$
+\end{abstract}
+
+\begin{IEEEkeywords}
+Integrated multi-energy systems, AC-DC-hydrogen-heat-water-steam coupling, state estimation, observability restoration, bad data identification, augmented Lagrangian manifold projection, ultra-large-scale sparse solver.
+\end{IEEEkeywords}
+
+\section*{Nomenclature}
+\addcontentsline{toc}{section}{Nomenclature}
+\begin{IEEEdescription}[\IEEEusemathlabelsep\IEEEsetlabelwidth{$\mathcal{B}_{(g,k)}, \tau_i$}]
+\item[$\mathcal{D}$] Set of six coupled energy domains $\{\mathrm{ac}, \mathrm{dc}, \mathrm{h_2}, \mathrm{ht}, \mathrm{wt}, \mathrm{st}\}$.
+\item[$\bm{x} \in \mathbb{R}^n$] Unified multi-energy state vector, $n = \sum_{d \in \mathcal{D}} n_d$.
+\item[$\bm{\theta}_{\mathrm{ac}}, \bm{V}_{\mathrm{ac}}$] Nodal voltage angles and magnitudes in the AC grid.
+\item[$\bm{V}_{\mathrm{dc}}$] Pole bus voltages in the DC grid.
+\item[$\bm{\xi}_{\mathrm{sw}}$] Explicit active/reactive power and current states on closed zero-impedance AC/DC circuit breakers and switches.
+\item[$\bm{p}_f, \bm{\Pi}_f$] Nodal pressures and generalized potentials $\Pi_{f,i} = p_{f,i}^{\alpha_f}$ in fluid domain $f$, with $\alpha_f = 1$ (water/heat) and $\alpha_f = 2$ (hydrogen/steam).
+\item[$\bm{m}_{\mathrm{reg},f}$] Explicit mass flow states of regulated fluid branches (compressors, booster pumps, pressure reducers, control valves).
+\item[$\bm{T}_{\mathrm{sup}}, \bm{T}_{\mathrm{ret}}$] Nodal supply and return temperatures in heating networks.
+\item[$\bm{h}_{\mathrm{st}}$] Nodal specific enthalpies in industrial steam networks.
+\item[$\bm{z}, \bm{h}(\bm{x}), \bm{W}$] Measurement vector ($\mathbb{R}^m$), nonlinear measurement function, and diagonal weight matrix $\mathrm{diag}(w_1,\dots,w_m)$.
+\item[$\bm{c}(\bm{x}) = \bm{0}$] Equality manifold constraints (zero injections, switch equipotentials, and cross-domain conversion balances).
+\item[$\bm{H}(\bm{x}), \bm{C}(\bm{x})$] Sparse Jacobians $\partial \bm{h}/\partial \bm{x}$ and $\partial \bm{c}/\partial \bm{x}$.
+\item[$\phi_\varepsilon(\Delta \Pi)$] $C^1$-regularized flow kernel with smoothing parameter $\varepsilon > 0$.
+\item[$\mathcal{B}_{(g,k)}, \tau_i$] Composite calibration subbucket for physical group $g$ and log-weight decade $k=\lfloor \log_{10} w_i \rfloor$, and adaptive bad-data threshold for row $i$.
+\item[$\bm{\lambda}, \bm{D}_c, \rho_{\mathrm{alm}}$] Lagrange multipliers, row-equilibration diagonal matrix, and moderate augmented penalty scalar.
+\end{IEEEdescription}
+
+\section{Introduction}
+\IEEEPARstart{D}{eep} decarbonization of power systems and industrial parks is driving the convergence of heterogeneous energy carriers into unified integrated multi-energy systems (IMES) that interlink alternating-current (AC) transmission/distribution, flexible direct-current (DC) grids, green hydrogen ($\text{H}_2$) pipelines, district heating networks, municipal/industrial water supply networks, and high-parameter steam networks \cite{mancarella2014mes, sun2015energy, pan2020p2h, liu2016combined}. Bidirectional conversion units---including voltage-source converters (VSCs), proton-exchange-membrane electrolyzers (power-to-hydrogen, P2H), hydrogen fuel cells (HFCs), electrode boilers/heat pumps, variable-frequency feedwater pumps, and combined heat and power (CHP) back-pressure steam turbines---tightly couple nodal potentials, mass flows, and thermal states across all six domains.
+
+Accurate real-time state estimation (SE) serves as the foundational digital twin for security assessment and optimal dispatch in integrated energy management systems (IEMS) \cite{abur2004psse, monticelli2000se}. Nevertheless, field deployments of IMES state estimators face a harsh operational regime that violates classical textbook assumptions:
+\begin{enumerate}
+    \item \emph{Severe Regional Unavailability ($\ge 50\%$):} Remote terminal unit (RTU) communication outages, fiber cuts, and inherently sparse instrumentation in buried fluid/thermal pipelines routinely leave $50\%\text{--}77\%$ of potential measurements unavailable, creating structurally unobservable multi-domain blind zones.
+    \item \emph{Wide-Band Noise ($5\%\text{--}30\%$) With Heavy Gross Errors ($1\%\text{--}20\%$):} Vortex flowmeter pulsations, resistance-thermometer drift, current-transformer polarity reversals (sign flips), sensor zero-sticking, and clustered telemetry corruption inject dense outliers atop high ambient noise.
+    \item \emph{Cross-Domain Weight Heterogeneity ($8\text{--}11$ Decades):} Per-unitized high-voltage bus/branch weights ($10^5\text{--}2.5\times 10^7$) coexist with unscaled steam specific enthalpy ($2500\text{--}3500\text{ kJ/kg}$) and micro-flow heating pipe weights ($10^{-3}\text{--}10^5$), accompanied by severe mismatches between nominal SCADA weights and actual noise variances.
+    \item \emph{Ultra-Large-Scale Real-Time Tractability:} Utility-scale provincial and metropolitan IMES models encompass $10,000\text{--}50,000$ nodes (exceeding $1.3\times 10^5$ state variables), demanding reliable observability repair, dozens of bad-data removal (BDR) rounds, and exact conservation satisfaction within minutes.
+\end{enumerate}
+
+\begin{table*}[!t]
+\centering
+\caption{Comprehensive Comparison Between Existing State Estimation Approaches and the Proposed Six-Domain IMES Framework}
+\label{tab:lit_comp}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Comparison Dimension} & \textbf{Classical WLS + LNR \cite{abur2004psse, aschmoneit1977zi}} & \textbf{Dual-Domain MESE \cite{du2017egse, chen2021robust_eh, zhang2022partitional, zheng2022distributed_egh}} & \textbf{LAV / LP Robust SE \cite{gol2014lav, jabr2004wlav}} & \textbf{Proposed Six-Domain Framework} \\
+\midrule
+Coupled Energy Domains & AC or AC/DC only & Elec.-Gas or Elec.-Heat (2--3) & Primarily single-domain AC & \textbf{AC-DC-$\text{H}_2$-Heat-Water-Steam (All 6)} \\
+Zero-Impedance Breakers & Bus-merging approximation & Omitted / aggregated & Rarely explicit at branch level & \textbf{Explicit switch states \& VSC loss model} \\
+$\ge 50\%$ Missingness & Matrix singularity failure & Manual anchor specification & LP infeasibility / non-uniqueness & \textbf{Bipartite matching minimal pseudo-repair} \\
+8-Decade Weight Mismatch & Global $\chi^2$/LNR breakdown & Group-level masking contamination & Sensitive to high-leverage scale & \textbf{2D $(\text{group}, \log_{10} w)$ subbucket isolation} \\
+Ultra-Scale BDR Complexity & Refactorization $O(N_{\text{bad}} n^2)$ & Repeated full factorizations & Prohibitive LP/SOCP above $5\text{k}$ & \textbf{Col-cover batch + Block Woodbury + step cap} \\
+Zero-Injection Accuracy & Ill-conditioned huge weights & Soft penalty drift ($10^{-2}\text{--}10^0$) & Interior-point barrier dependent & \textbf{SPD Equilibrated ALM + cancellation-free $\Delta\mathcal{L}$} \\
+Maximum Validated Scale & $10^3\text{--}10^4$ buses & $10^1\text{--}10^3$ nodes & $10^2\text{--}3\times 10^3$ buses & \textbf{$50,000$ nodes ($132,594$ state variables)} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Existing multi-energy SE (MESE) literature (summarized in Table~\ref{tab:lit_comp}) has primarily investigated bilateral electricity-gas \cite{du2017egse} or electricity-heat \cite{sheng2017ehse, chen2021robust_eh, zhang2022partitional} systems, or decentralized Gauss-Newton / ADMM schemes for three-domain networks of tens to hundreds of nodes \cite{zheng2022distributed_egh, zheng2017decentralized}. Extending these methods to six-domain ultra-large-scale IMES exposes four fundamental mathematical and algorithmic bottlenecks. First, conventional Darcy-Weisbach and Weymouth pipe flow equations exhibit unbounded derivatives $|\Delta \Pi|^{-1/2} \to \infty$ at flow-reversal points \cite{banda2006gas}, while steam pressure-enthalpy upwind advection introduces discontinuous Jacobian switching under dirty warm starts. Second, numerical QR/SVD observability analyses \cite{clements1983obs} scale as $O(n^3)$ and break down under extreme weight scaling, whereas naive warm starts in $60\%$-missing grids trap Gauss-Newton iterates in non-physical voltage/pressure basins. Third, classical largest normalized residual (LNR) tests \cite{abur2004psse}, projection-statistics GM-estimators \cite{mili1996gm, zhao2017robust}, and least-absolute-value (LAV) linear programs \cite{gol2014lav, jabr2004wlav} either suffer from severe computational overhead at $n > 10^4$ or succumb to \emph{cross-subbucket threshold contamination}---where high-weight micro-flow branches inflate group-wide residual dispersion and mask thousands of main-trunk gross errors. Fourth, enforcing zero-injection conservation via giant penalty weights ($10^7\text{--}10^8$) \cite{aschmoneit1977zi} destroys symmetric positive definiteness (SPD) conditioning, Hachtel's augmented saddle-point formulation \cite{gjelsvik1985hachtel, korres2011zi} doubles matrix dimension into an indefinite system, and standard augmented Lagrangian methods (ALM) \cite{nocedal2006opt} suffer from a previously unrecognized IEEE-754 floating-point failure: when unscaled steam enthalpy residuals raise the background objective to $\sim 5\times 10^{11}$ ($\mathrm{ulp} \approx 6\times 10^{-5}$), total-objective line searches suffer catastrophic cancellation and reject valid $10^{-6}$-scale zero-injection refinements.
+
+To bridge these gaps, this paper establishes a unified mathematical and algorithmic framework with four key contributions:
+\begin{enumerate}
+    \item \emph{Unified Six-Domain Smooth Differential-Algebraic Formulation:} We unify incompressible water/heating ($\alpha=1$) and compressible hydrogen/steam ($\alpha=2$) networks via generalized power-law potentials $\Pi = p^\alpha$ and a globally $C^1$-regularized flow kernel, coupled with explicit zero-impedance AC/DC switch states, heating supply/return temperatures, steam upwind specific enthalpies, and bidirectional conversion interfaces.
+    \item \emph{Graph-Theoretic Observability Self-Healing and Two-Stage Warm-Start Sanitization:} Combining zero-boxing columnar prefiltering with Hopcroft-Karp bipartite matching \cite{pothen1990btf}, we restore structural full rank with minimal weak pseudo-measurements in sub-second time. A zero-factorization quantile/trimmed-mean forward sanitizer and shared-CHOLMOD-plan Huber-IRLS warmup \cite{chen2008cholmod} with Nielsen trust-region damping \cite{nielsen1999damping} prevent basin-of-attraction divergence.
+    \item \emph{Subbucket-Isolated Anti-Masking Criterion and Persistent-Anchor Fast Batch BDR:} We prove a calibrated-subbucket isolation law over $(\text{group}, \lfloor\log_{10} w_i\rfloor)$ cells that eliminates high-weight micro-flow threshold contamination, and design a fast BDR loop integrating $O(\mathrm{nnz})$ column-coverage singularity guards, $d$-hop independent batch deletion, persistent-anchor Block Woodbury updates, and ultra-scale inexact Newton iteration caps.
+    \item \emph{Cancellation-Free Equilibrated ALM Manifold Projection:} We construct an SPD-preserving row-equilibrated terminal ALM projector driven by an exact algebraic difference-of-squares merit increment $\Delta \mathcal{L}_{\mathrm{ALM}}$, guaranteeing full 53-bit mantissa precision regardless of background objective magnitude.
+\end{enumerate}
+
+\section{Unified Smooth Modeling of Six-Domain IMES}
+Consider a coupled six-domain IMES indexed by $\mathcal{D} = \{\mathrm{ac}, \mathrm{dc}, \mathrm{h_2}, \mathrm{wt}, \mathrm{ht}, \mathrm{st}\}$. The composite state vector is partitioned as
+\begin{equation}
+\bm{x} = \begin{bmatrix} \bm{x}_{\mathrm{ac}}^\top & \bm{x}_{\mathrm{dc}}^\top & \bm{x}_{\mathrm{h_2}}^\top & \bm{x}_{\mathrm{wt}}^\top & \bm{x}_{\mathrm{ht}}^\top & \bm{x}_{\mathrm{st}}^\top \end{bmatrix}^\top \in \mathbb{R}^n.
+\end{equation}
+
+\subsection{Hybrid AC/DC Grids With Explicit Zero-Impedance Switches}
+To preserve substation breaker/disconnector observability and isolate switch-level telemetry gross errors without bus-merging approximations, closed zero-impedance branches carry explicit flow states $\bm{p}_{\mathrm{sw,ac}}, \bm{q}_{\mathrm{sw,ac}}$ in AC ($\bm{x}_{\mathrm{ac}} = [\bm{\theta}_{\mathrm{ac}}^\top, \bm{V}_{\mathrm{ac}}^\top, \bm{p}_{\mathrm{sw,ac}}^\top, \bm{q}_{\mathrm{sw,ac}}^\top, \bm{\xi}_{\mathrm{aux,ac}}^\top]^\top$) and $\bm{i}_{\mathrm{sw,dc}}$ in DC ($\bm{x}_{\mathrm{dc}} = [\bm{V}_{\mathrm{dc}}^\top, \bm{i}_{\mathrm{sw,dc}}^\top, \bm{\xi}_{\mathrm{aux,dc}}^\top]^\top$). Standard AC series/transformer branches $(i,j)$ obey
+\begin{align}
+P_{ij}(\bm{x}_{\mathrm{ac}}) &= V_i^2 (g_{ij} + g_{si}) - V_i V_j (g_{ij}\cos\theta_{ij} + b_{ij}\sin\theta_{ij}), \\
+Q_{ij}(\bm{x}_{\mathrm{ac}}) &= -V_i^2 (b_{ij} + b_{si}) - V_i V_j (g_{ij}\sin\theta_{ij} - b_{ij}\cos\theta_{ij}),
+\end{align}
+where $\theta_{ij} = \theta_i - \theta_j - \varphi_{ij}$, while closed switches enforce exact equipotential constraints $V_i - V_j = 0$ and $\theta_i - \theta_j = 0$. DC resistive branches satisfy $P_{\mathrm{dc},km} = V_{\mathrm{dc},k}(V_{\mathrm{dc},k}-V_{\mathrm{dc},m})/r_{km}$, and AC/DC VSC stations impose quadratic-loss active power coupling:
+\begin{equation}
+c_{\mathrm{conv},u}(\bm{x}_{\mathrm{ac}}, \bm{x}_{\mathrm{dc}}) = P_{\mathrm{ac},u} + P_{\mathrm{dc},u} + \bigl(a_u + b_u I_{\mathrm{ac},u} + c_u I_{\mathrm{ac},u}^2\bigr) = 0.
+\end{equation}
+
+\subsection{Generalized Power-Law Potentials and Smooth Thermo-Fluid Transport}
+Let $\Pi_{f,i} = p_{f,i}^{\alpha_f}$ denote the generalized nodal pressure potential in fluid domain $f \in \{\mathrm{h_2}, \mathrm{wt}, \mathrm{ht}, \mathrm{st}\}$, where incompressible water and district heating networks take $\alpha_{\mathrm{wt}} = \alpha_{\mathrm{ht}} = 1$, and compressible low-molar-mass hydrogen ($M_{\mathrm{H_2}} = 2.016\times 10^{-3}\text{ kg/mol}$) and steam networks take $\alpha_{\mathrm{h_2}} = \alpha_{\mathrm{st}} = 2$. Across passive pipe $e=(i,j)$ with potential drop $\Delta \Pi_e = \Pi_{f,i} - \Pi_{f,j}$, the unregularized law $m_e = G_e \operatorname{sgn}(\Delta \Pi_e)\sqrt{|\Delta \Pi_e|}$ suffers from $\partial m_e / \partial \Delta \Pi_e \to +\infty$ as $\Delta \Pi_e \to 0$. We introduce the globally $C^1$-smooth kernel:
+\begin{equation}
+m_e(\Delta \Pi_e) = G_e \phi_\varepsilon(\Delta \Pi_e), \quad \phi_\varepsilon(u) = \frac{u}{\bigl(u^2 + \varepsilon^2\bigr)^{1/4}},
+\label{eq:smooth_flow}
+\end{equation}
+whose derivative is strictly positive, continuous, and uniformly bounded over $u \in \mathbb{R}$:
+\begin{equation}
+\frac{\partial m_e}{\partial \Delta \Pi_e} = G_e \frac{\tfrac{1}{2} u^2 + \varepsilon^2}{\bigl(u^2 + \varepsilon^2\bigr)^{5/4}} \in \bigl(0, \, G_e \varepsilon^{-1/2}\bigr].
+\end{equation}
+For $|\Delta \Pi_e| \gg \varepsilon$ ($\varepsilon = 10^{-6}$), \eqref{eq:smooth_flow} recovers the exact physical law up to $O(\varepsilon^2 / \Delta \Pi_e^2)$, while smoothly transitioning to linear conductance $G_e \varepsilon^{-1/2}\Delta \Pi_e$ across zero-flow reversals. Active regulators (hydrogen compressors, water booster pumps, steam pressure-reducing valves) introduce explicit mass-flow states $\bm{m}_{\mathrm{reg},f}$ and boost/pressure-setpoint equations.
+
+In district heating ($\bm{x}_{\mathrm{ht}} = [\bm{\Pi}_{\mathrm{ht}}^\top, \bm{m}_{\mathrm{reg,ht}}^\top, \bm{T}_{\mathrm{sup}}^\top, \bm{T}_{\mathrm{ret}}^\top]^\top$), pipe outlet temperature follows Sukhov's exponential decay $T_{\mathrm{out},e} = T_{\mathrm{amb}} + (T_{\mathrm{in},e} - T_{\mathrm{amb}})\exp(-\lambda_e L_e / (c_p \max(|m_e|, m_{\min})))$ with nodal thermal mixing conservation. In industrial steam networks ($\bm{x}_{\mathrm{st}} = [\bm{\Pi}_{\mathrm{st}}^\top, \bm{m}_{\mathrm{reg,st}}^\top, \bm{h}_{\mathrm{st}}^\top]^\top$), compressible mass balance is strongly coupled with upwind specific-enthalpy transport:
+\begin{equation}
+c_{\mathrm{st,enth},i}(\bm{x}_{\mathrm{st}}) = \sum_{e \in \mathcal{E}_i^{\mathrm{in}}(m)} |m_e| \bigl(h_i - h_{\mathrm{out},e}\bigr) + m_{\mathrm{src},i}^+ \bigl(h_i - h_{\mathrm{src},i}\bigr) = 0,
+\end{equation}
+where $h_{\mathrm{out},e} = h_{\mathrm{amb}} + (h_{\mathrm{in},e} - h_{\mathrm{amb}})\exp(-\beta_e / \max(|m_e|, m_{\min}))$ and $h_{\mathrm{in},e}$ selects the upstream nodal enthalpy according to $\operatorname{sgn}(m_e)$.
+
+\subsection{Cross-Domain Bidirectional Conversion Interfaces}
+Inter-domain coupling units $\ell = 1,\dots,N_{\mathrm{cpl}}$ enforce dimensional energy/mass conversion balances across terminal ports:
+\begin{subequations}
+\label{eq:couplings}
+\begin{align}
+\text{P2H / HFC:}\quad & c_{\mathrm{e2h},\ell} = m_{\mathrm{h_2},\ell} - \kappa_{\mathrm{e2h},\ell}\eta_{\mathrm{e2h},\ell} P_{\mathrm{e},\ell} = 0, \\
+\text{Elec.-Heat:}\quad & c_{\mathrm{e2ht},\ell} = \Phi_{\mathrm{ht},\ell}(\bm{m}_{\mathrm{ht}}, \bm{T}_{\mathrm{sup}}, \bm{T}_{\mathrm{ret}}) - \mathrm{COP}_\ell P_{\mathrm{e},\ell} = 0, \\
+\text{Elec.-Water:}\quad & c_{\mathrm{e2wt},\ell} = \frac{\Delta p_{\mathrm{wt},\ell}\, m_{\mathrm{wt},\ell}}{\rho_{\mathrm{wt}} \eta_{\mathrm{pump},\ell}} - P_{\mathrm{e},\ell} = 0, \\
+\text{Steam-Elec.:}\quad & c_{\mathrm{s2e},\ell} = P_{\mathrm{e},\ell} - \eta_{\mathrm{turb},\ell} m_{\mathrm{st},\ell}(h_{\mathrm{st,in},\ell} - h_{\mathrm{fw},\ell}) = 0.
+\end{align}
+\end{subequations}
+Combining all real/pseudo measurements $\bm{z} \in \mathbb{R}^m$ and zero-injection/coupling manifold equations $\bm{c}(\bm{x}) = \bm{0} \in \mathbb{R}^p$ yields the box-constrained equality-constrained WLS problem:
+\begin{equation}
+\min_{\bm{x} \in \mathbb{R}^n} \; J(\bm{x}) = \tfrac{1}{2} \bm{r}(\bm{x})^\top \bm{W} \bm{r}(\bm{x}) \quad \text{s.t.} \quad \bm{c}(\bm{x}) = \bm{0}, \;\; \bm{x}_{\min} \le \bm{x} \le \bm{x}_{\max},
+\label{eq:main_wls}
+\end{equation}
+where $\bm{r}(\bm{x}) = \bm{z} - \bm{h}(\bm{x})$.
+
+\section{High-Reliability Ultra-Large-Scale State Estimation Methodology}
+
+\subsection{Vectorized Prefiltering and Graph-Theoretic Minimal Pseudo-Measurement Repair}
+Prior to matrix assembly, an $O(m)$ zero-object-boxing columnar prefilter screens out: 1) abnormal telemetry status ($\mathrm{status} \neq 0$); 2) non-finite values ($\mathrm{NaN}/\mathrm{Inf}$); 3) nonzero readings on de-energized dead islands; 4) global physical domain violations (e.g., negative absolute pressures or voltages); and 5) device nameplate limit breaches exceeding safety margin $\gamma_{\mathrm{dev}}$.
+
+Under $\ge 50\%$ measurement unavailability, the surviving real Jacobian $\bm{H}_{\mathrm{real}} \in \mathbb{R}^{m_{\mathrm{real}} \times n}$ has structural rank deficiency $\delta = n - \mathrm{sprank}(\bm{H}_{\mathrm{real}}) > 0$. Constructing the bipartite graph $\mathcal{G}_{\mathrm{bip}} = (\mathcal{U}_{\mathrm{row}}, \mathcal{V}_{\mathrm{col}}, \mathcal{E}_{\mathrm{nz}})$, we compute a maximum matching $\mathcal{M}^*$ via the Hopcroft-Karp algorithm in $O(|\mathcal{E}_{\mathrm{nz}}|\sqrt{n})$ time.
+
+\begin{proposition}[Minimal Topology-Aware Structural Full-Rank Restoration]
+\label{prop:obs}
+Let $\mathcal{V}_{\mathrm{un}} = \mathcal{V}_{\mathrm{col}} \setminus V(\mathcal{M}^*)$ be the unmatched state columns partitioned into connected unobservable subnetwork components $\{\mathcal{C}_q\}_{q=1}^Q$. Injecting nominal potential/thermal prior pseudo-measurements (weight $w_{\mathrm{ps}} \in [10^{-6}, 10^{-4}]$) on unmatched reference states in each $\mathcal{C}_q$ and prior balance pseudo-rows on unmeasured explicit auxiliary states yields $\mathrm{sprank}([\bm{H}_{\mathrm{real}}^\top, \bm{H}_{\mathrm{ps}}^\top]^\top) = n$. Moreover, on the observable subspace $\mathrm{row}(\bm{H}_{\mathrm{real}})$, the asymptotic bias induced by $\bm{H}_{\mathrm{ps}}$ is bounded by $O(w_{\mathrm{ps}} / \min_{i \in \mathcal{I}_{\mathrm{real}}} w_i)$.
+\end{proposition}
+
+\subsection{Zero-Factorization Warm-Start Sanitization and Shared-Factor Huber-IRLS Warmup}
+Corrupted historical states $\bm{x}_{\mathrm{warm}}^{(0)}$ (e.g., torn phase angles $|\theta_i| > 0.4\text{ rad}$ or depressed pressures) trap standard Newton iterations in spurious local minima. Using the exact table-level protection mask $\mathcal{I}_{\mathrm{real}} = \{i \mid \neg \mathrm{prot}_i \wedge w_i > 0\}$---which seamlessly retains per-unitized high-voltage measurements ($w_i \in [10^5, 2.5\times 10^7]$) without legacy hard weight cutoffs---we evaluate weighted forward residuals $\xi_i(\bm{x}) = \sqrt{w_i}|z_i - h_i(\bm{x})|$ at $\bm{x}_{\mathrm{warm}}^{(0)}$ and flat start $\bm{x}_{\mathrm{flat}}^{(0)}$ with zero matrix factorizations. Whenever $\bm{\xi}(\bm{x}_{\mathrm{warm}}^{(0)})$ contains non-finite entries or violates joint quantile/trimmed-mean bounds ($Q_{50}, Q_{85}$, and $85\%$ trimmed mean square $\mathrm{TMS}_{85}$, preventing unaffected thermal rows from diluting hydraulic shock residuals), $\bm{x}^{(0)}$ is immediately reset to $\bm{x}_{\mathrm{flat}}^{(0)}$.
+
+If the initial Newton pass remains un-converged with severe non-flat state distortion, we reuse the symbolic factorization plan of the CHOLMOD $\bm{A}\bm{A}^\top$ solver \cite{chen2008cholmod} to execute a lightweight Huber-IRLS warmup:
+\begin{equation}
+w_i^{\mathrm{hub}}(\bm{x}^{(k)}) = w_i \min\!\left(1, \, \frac{\kappa_{\mathrm{hub}}}{\max\bigl(\sqrt{w_i}|r_i(\bm{x}^{(k)})|, \, \epsilon\bigr)}\right), \quad i \in \mathcal{I}_{\mathrm{real}}.
+\end{equation}
+Inner normal equations $(\bm{G}^{(k)} + \mu_k \bm{D}_G)\Delta \bm{x}^{(k)} = \bm{g}^{(k)}$ are stabilized via Nielsen's continuous trust-region damping $\mu_{k+1} = \mu_k \max(\tfrac{1}{3}, 1 - (2\rho_k - 1)^3)$ \cite{nielsen1999damping} and active-set box-pinned re-solves on $[\bm{x}_{\min}, \bm{x}_{\max}]$.
+
+\subsection{Subbucket-Isolated Anti-Masking BDR and Persistent-Anchor Fast Batch Deletion}
+Let $r_{\mathrm{N},i} = |r_i| / \sqrt{w_i^{-1} - H_{ii}}$ denote the leverage-normalized residual, where $H_{ii} = \bm{h}_i^\top \bm{G}^{-1}\bm{h}_i$. Under $8$-decade heterogeneous weights and $5\%\text{--}30\%$ noise, fixed $\chi^2$/Gaussian thresholds ($\tau_0 = 3.0$) incur massive false positives in high-weight buckets, whereas group-wide dispersion scaling suffers from masking. We partition active real measurements into 2D composite subbuckets $\mathcal{B}_{(g,k)} = \{i \in \mathcal{I}_{\mathrm{act}} \mid g_i = g, \, k_i = \lfloor \log_{10} w_i \rfloor\}$. For every well-populated subbucket ($|\mathcal{B}_{(g,k)}| \ge N_{\min}$), the local robust scale and threshold are calibrated via median absolute deviation (MAD):
+\begin{align}
+\hat{\sigma}_{(g,k)} &= \max\!\left(\operatorname{med}_{i \in \mathcal{B}_{(g,k)}} |r_{\mathrm{N},i}|, \; 1.4826\,\mathrm{MAD}_{i \in \mathcal{B}_{(g,k)}}(r_{\mathrm{N},i})\right), \\
+\tau_{(g,k)} &= \max\bigl(\tau_{\mathrm{base}}, \; c_\sigma \hat{\sigma}_{(g,k)}\bigr).
+\end{align}
+
+\begin{theorem}[Calibrated-Subbucket Isolation Against Cross-Decade Masking]
+\label{thm:isolation}
+Define the calibrated index set $\mathcal{M}_{\mathrm{cal}} = \bigcup_{|\mathcal{B}_{(g,k)}| \ge N_{\min}} \mathcal{B}_{(g,k)}$. Suppose a physical group $g$ contains a high-weight micro-flow subbucket $\mathcal{B}_{(g, k_{\mathrm{hi}})}$ whose nominal weight mismatch inflates its normalized residuals to $\hat{\sigma}_{(g,k_{\mathrm{hi}})} \gg \hat{\sigma}_{(g,k_{\mathrm{mid}})}$. If the group-level fallback threshold $\tau_g^{\mathrm{grp}}$ is restricted strictly to the uncalibrated complement $\mathcal{B}_g \setminus \mathcal{M}_{\mathrm{cal}}$:
+\begin{equation}
+\tau_i = \begin{cases}
+\tau_{(g_i, k_i)}, & i \in \mathcal{M}_{\mathrm{cal}}, \\
+\max\bigl(\tau_i^{\mathrm{init}}, \, \tau_{g_i}^{\mathrm{grp}}\bigr), & i \notin \mathcal{M}_{\mathrm{cal}},
+\end{cases}
+\label{eq:subbucket_iso}
+\end{equation}
+then for any calibrated main-trunk subbucket $\mathcal{B}_{(g, k_{\mathrm{mid}})} \subset \mathcal{M}_{\mathrm{cal}}$ with outlier fraction $\epsilon_{\mathrm{bad}} < 0.5$, $\tau_{(g,k_{\mathrm{mid}})}$ has a $50\%$ breakdown point with respect to gross errors in $\mathcal{B}_{(g,k_{\mathrm{mid}})}$ and is strictly invariant ($\partial \tau_{(g,k_{\mathrm{mid}})} / \partial r_{\mathrm{N},j} \equiv 0$) to arbitrary residual inflation in $\mathcal{B}_{(g,k_{\mathrm{hi}})}$.
+\end{theorem}
+
+\begin{proof}
+Because $\mathcal{B}_{(g,k_{\mathrm{mid}})} \cap \mathcal{B}_{(g,k_{\mathrm{hi}})} = \emptyset$ for $k_{\mathrm{mid}} \neq k_{\mathrm{hi}}$ and $\mathcal{B}_{(g,k_{\mathrm{mid}})} \subset \mathcal{M}_{\mathrm{cal}}$, rule~\eqref{eq:subbucket_iso} bypasses the group fallback $\tau_g^{\mathrm{grp}}$ on $\mathcal{M}_{\mathrm{cal}}$. Hence $\tau_i$ for $i \in \mathcal{B}_{(g,k_{\mathrm{mid}})}$ depends exclusively on order statistics within $\mathcal{B}_{(g,k_{\mathrm{mid}})}$, whose median and MAD remain bounded whenever clean measurements exceed $\lceil |\mathcal{B}_{(g,k_{\mathrm{mid}})}|/2 \rceil$.
+\end{proof}
+
+\begin{algorithm}[!t]
+\caption{High-Reliability Six-Domain IMES State Estimation}
+\label{alg:imes_se}
+\begin{algorithmic}[1]
+\Require Raw columnar measurements $\mathcal{T}_{\mathrm{raw}}$, coupled six-domain model $\mathcal{M}_{\mathrm{IMES}}$, base threshold $\tau_{\mathrm{base}}$.
+\Ensure Conservation-consistent state estimate $\bm{x}^*$, removed bad-data set $\mathcal{R}_{\mathrm{bad}}$.
+\State \textbf{Stage 1 (Prefilter \& Observability):} Apply vectorized status/NaN/dead-island/device-limit masks on $\mathcal{T}_{\mathrm{raw}} \to \mathcal{T}_{\mathrm{act}}$.
+\State Run Hopcroft-Karp matching on $\bm{H}_{\mathrm{real}}$; inject minimal weak pseudo-measurements ($w_{\mathrm{ps}}$) per Proposition~\ref{prop:obs}.
+\State \textbf{Stage 2 (Sanitization \& Warmup):} Evaluate $\bm{\xi}(\bm{x}_{\mathrm{warm}}^{(0)})$ and $\bm{\xi}(\bm{x}_{\mathrm{flat}}^{(0)})$ over $\mathcal{I}_{\mathrm{real}}$; switch $\bm{x}^{(0)} \leftarrow \bm{x}_{\mathrm{flat}}^{(0)}$ if $Q_{85}/\mathrm{TMS}_{85}$ criteria trigger.
+\State Solve initial WLS with CHOLMOD symbolic plan and cap $K_{\mathrm{init}}=28$; if non-flat severe distortion persists, run shared-plan Huber-IRLS warmup.
+\State \textbf{Stage 3 (Fast Anti-Masking BDR Loop):} Initialize $\mathcal{R}_{\mathrm{bad}} \leftarrow \emptyset$, persistent anchor $(\bm{L}_0, \bm{H}_0, \bm{x}_0)$.
+\While{outlier candidates $\mathcal{C} = \{i \in \mathcal{I}_{\mathrm{real}} \mid r_{\mathrm{N},i} > \tau_i \text{ in \eqref{eq:subbucket_iso}}\} \neq \emptyset$ and quota remains}
+    \State Extract $d$-hop independent batch $\mathcal{S} \subset \mathcal{C}$ on $\bm{H}\bm{H}^\top$.
+    \State Filter $\mathcal{S}$ via $O(\mathrm{nnz})$ column-degree guard $d_{\mathrm{col}}(j) \ge 1$ and bipartite full-rank check ($n < 80,000$).
+    \State Re-solve WLS using persistent-anchor Block Woodbury (if $|\mathcal{S}_{\mathrm{cum}}| \le r_{\max}$ and $\|\Delta\bm{x}\|_\infty \le 0.05$) with inexact Newton stop ($w_i \le 10^9$) and ultra-scale trial cap $K_{\mathrm{cap}} \in [32, 36]$.
+    \State Accept $\mathcal{S}$ (or bisected sub-batch / single-row fallback) if non-singular and merit improves; update $\mathcal{R}_{\mathrm{bad}}$.
+\EndWhile
+\State Execute exact-tolerance WLS refinement if last accepted iterate was coarse-stopped or step-capped.
+\State \textbf{Stage 4 (Terminal Manifold Projection):} Run Equilibrated ALM with incremental line search~\eqref{eq:inc_alm} for $\nu = 1,\dots,\nu_{\max}$ to enforce $\bm{c}(\bm{x}^*) \approx \bm{0}$.
+\State \Return $\bm{x}^*, \mathcal{R}_{\mathrm{bad}}$.
+\end{algorithmic}
+\end{algorithm}
+
+To achieve near-linear scalability at $n \sim 1.3\times 10^5$, Stage~3 of Algorithm~\ref{alg:imes_se} combines four sparse acceleration mechanisms: 1) $d$-hop ($d \in \{1,2,3\}$) topological independent batch selection on $\bm{H}\bm{H}^\top$; 2) $O(\mathrm{nnz})$ active column-coverage filtering plus pre-deletion bipartite full-rank verification ($n < 80,000$), eliminating dozens of singular step-halving rollbacks; 3) persistent-anchor Block Woodbury solves via the $p \times p$ capacitance matrix $\bm{K} = \bm{W}_{\mathcal{S}}^{-1} - \bm{H}_{\mathcal{S}}\bm{G}_0^{-1}\bm{H}_{\mathcal{S}}^\top$ for $p \le r_{\max}$; and 4) inexact Newton early stopping (accommodating per-unit weights up to $10^9$) and intermediate trial iteration caps $K_{\mathrm{cap}} \in [32, 36]$, followed by exact terminal certification.
+
+\subsection{Cancellation-Free Equilibrated ALM Zero-Injection Manifold Projection}
+Once BDR converges on the clean measurement set, we project the state onto the conservation manifold $\bm{c}(\bm{x}) = \bm{0}$ without introducing ill-conditioned $10^8$ weights during BDR. Let $s_{c,l} = \|\bm{C}_{l,:}\|_2$ and $\bar{s}_{\mathrm{real}} = \operatorname{med}_{i \in \mathcal{I}_{\mathrm{real}}}(\sqrt{w_i}\|\bm{H}_{s,i,:}\|_2)$. Defining row-equilibrated constraints $\tilde{\bm{c}}(\bm{x}) = \bm{D}_c \bm{c}(\bm{x})$ with $\bm{D}_c = \mathrm{diag}(s_{c,1}^{-1},\dots,s_{c,p}^{-1})$ and moderate penalty $\rho_{\mathrm{alm}} = \beta_{\mathrm{alm}}\bar{s}_{\mathrm{real}}^2$ ($\beta_{\mathrm{alm}} \in [10^2, 10^3]$), each multiplier step $\nu = 1,\dots,\nu_{\max}$ ($\nu_{\max} \le 4$) solves the SPD system sharing the exact sparsity pattern of $\bm{G}_s$:
+\begin{equation}
+\bigl(\bm{H}_s^\top \bm{W}_s \bm{H}_s + \rho_{\mathrm{alm}}\tilde{\bm{C}}^\top \tilde{\bm{C}}\bigr)\Delta \bm{x}^{(\nu)} = \bm{H}_s^\top \bm{W}_s \bm{r}_s(\bm{x}^{(\nu)}) - \tilde{\bm{C}}^\top\bigl(\bm{\lambda}^{(\nu)} + \rho_{\mathrm{alm}}\tilde{\bm{c}}(\bm{x}^{(\nu)})\bigr),
+\end{equation}
+followed by $\bm{\lambda}^{(\nu+1)} = \bm{\lambda}^{(\nu)} + \rho_{\mathrm{alm}}\tilde{\bm{c}}(\bm{x}^{(\nu+1)})$.
+
+\begin{proposition}[Cancellation-Free Incremental ALM Line Search]
+\label{prop:inc_alm}
+Suppose the background objective $\Phi_{\mathrm{bg}}(\bm{x}) = \tfrac{1}{2}\bm{r}_s^\top \bm{W}_s \bm{r}_s$ satisfies $\Phi_{\mathrm{bg}} \sim 10^{11}$ while a manifold step yields true reduction $|\Delta \mathcal{L}| < \tfrac{1}{2}\mathrm{ulp}(\Phi_{\mathrm{bg}})$. Direct IEEE-754 subtraction $\mathrm{fl}(\mathcal{L}_{\mathrm{cand}}) - \mathrm{fl}(\mathcal{L}_{\mathrm{cur}})$ loses all significant digits of $\Delta \mathcal{L}$. Evaluating the factored algebraic increment
+\begin{align}
+\Delta \mathcal{L}_{\mathrm{ALM}}(\bm{x}_{\mathrm{cand}}; \bm{x}_{\mathrm{cur}}, \bm{\lambda}) &= \tfrac{1}{2}\sum_{i=1}^{m_s} w_{s,i}\bigl(r_{s,i}^{\mathrm{cand}} - r_{s,i}^{\mathrm{cur}}\bigr)\bigl(r_{s,i}^{\mathrm{cand}} + r_{s,i}^{\mathrm{cur}}\bigr) \nonumber \\
+&+ \sum_{l=1}^{p} \lambda_l \bigl(\tilde{c}_l^{\mathrm{cand}} - \tilde{c}_l^{\mathrm{cur}}\bigr) + \tfrac{\rho_{\mathrm{alm}}}{2}\sum_{l=1}^{p}\bigl(\tilde{c}_l^{\mathrm{cand}} - \tilde{c}_l^{\mathrm{cur}}\bigr)\bigl(\tilde{c}_l^{\mathrm{cand}} + \tilde{c}_l^{\mathrm{cur}}\bigr)
+\label{eq:inc_alm}
+\end{align}
+eliminates the $O(\Phi_{\mathrm{bg}})$ constant prior to summation, preserving relative accuracy $O(\epsilon_{\mathrm{mach}})$ for arbitrarily small $\|\Delta \bm{x}\|$.
+\end{proposition}
+
+\section{Case Studies}
+All algorithms were implemented in Python~3.11 with a C++17 columnar E-file parser and SuiteSparse/CHOLMOD \cite{chen2008cholmod} normal-equation kernels. Three hierarchical test suites are evaluated: 1) a transparent 91-node six-domain coupled campus system; 2) a 100-case ($1,000\text{--}5,000$ nodes) multi-scenario benchmark; and 3) a 10-case ($10,000\text{--}50,000$ nodes) ultra-large-scale stress suite.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig1_campus_6domain_tracking.pdf}
+\caption{Nodal state tracking comparison on the 91-node six-domain AC-DC-$\text{H}_2$-Heat-Water-Steam campus system under $>50\%$ regional measurement unavailability (shaded blind zones), dirty warm start, and $12.5\%$ multi-mode gross errors.}
+\label{fig:campus_tracking}
+\end{figure*}
+
+\subsection{Case Study A: 91-Node Six-Domain Coupled Campus System}
+The campus IMES integrates a 20-bus dual-voltage AC ring grid, an 11-bus $\pm 10\text{ kV}$ DC grid (interlinked via VSCs), a 16-node $18.5\text{ bar}$ hydrogen network (coupled via a P2H electrolyzer), a 16-node district heating network (coupled via an electrode boiler), a 14-node $5.8\text{ bar}$ industrial feedwater network (coupled via a variable-frequency electric booster pump), and a 14-node $14.8\text{ bar}$ superheated steam network (coupled via a back-pressure CHP turbine). Over $50\%$ of real measurements are disabled (including a $92\%$ regional RTU blackout across nodes 6--9), $1\%\text{--}3\%$ ambient sensor noise is added, dirty warm-start states are injected, and $12.5\%$ of surviving measurements are corrupted by severe gross errors.
+
+Fig.~\ref{fig:campus_tracking} compares the ground-truth load-flow states, traditional WLS baseline (without prefiltering, subbucket-isolated BDR, or terminal ALM), and the proposed framework across all six domains. While baseline estimates suffer severe excursions across corrupted and blind zones, the proposed estimator accurately reconstructs the physical profile in every domain: nodal RMSEs are reduced from $0.06336 \to \mathbf{0.00834}\text{ p.u.}$ ($-86.8\%$) in AC voltage, $0.10195 \to \mathbf{0.01021}\text{ p.u.}$ ($-90.0\%$) in DC voltage, $0.9156 \to \mathbf{0.0686}\text{ bar}$ ($-92.5\%$) in $\text{H}_2$ pressure, $40.82 \to \mathbf{5.05}\,^\circ\text{C}$ ($-87.6\%$) in heating supply temperature, $30.16 \to \mathbf{0.1144}\text{ bar}$ ($-99.6\%$) in water pressure, and $216.83 \to \mathbf{44.05}\text{ kJ/kg}$ ($-79.7\%$) in steam specific enthalpy.
+
+\begin{table*}[!t]
+\centering
+\caption{Statistical Performance on the 100-Case Multi-Domain Benchmark ($1,000\text{--}5,000$ Nodes, $50.3\%\text{--}76.7\%$ Unavailability)}
+\label{tab:r8_100}
+\renewcommand{\arraystretch}{1.10}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{System Category (Cases)} & \textbf{Raw Unobs. $\to$ Repaired} & \textbf{Conv. Rate} & \textbf{Final Iters ($P_{50}/P_{90}$)} & \textbf{$\|\bm{c}_{\mathrm{zi}}\|_\infty$ p.u. ($P_{50}/P_{90}$)} & \textbf{$\mathrm{RMS}(\bm{c}_{\mathrm{zi}})$ p.u. ($P_{50}/P_{90}$)} & \textbf{State RMSE ($P_{50}/P_{90}$)} & \textbf{Median Time} \\
+\midrule
+AC Grids (25) & $25/25 \to 25/25$ & \textbf{100\%} & $9.0 \,/\, 27.0$ & $3.50\times 10^{-6} \,/\, 2.86\times 10^{-5}$ & $1.00\times 10^{-7} \,/\, 1.06\times 10^{-6}$ & $0.0425 \,/\, 0.1181$ & $6.98\text{ s}$ \\
+DC Grids (20) & $20/20 \to 20/20$ & \textbf{100\%} & $4.0 \,/\, 24.3$ & $1.15\times 10^{-6} \,/\, 1.72\times 10^{-5}$ & $5.00\times 10^{-8} \,/\, 1.06\times 10^{-6}$ & $0.1005 \,/\, 0.1838$ & $2.62\text{ s}$ \\
+Hybrid AC/DC (20) & $20/20 \to 20/20$ & \textbf{100\%} & $20.5 \,/\, 74.4$ & $4.50\times 10^{-7} \,/\, 3.62\times 10^{-6}$ & $0.00 \,/\, 2.00\times 10^{-7}$ & $0.0594 \,/\, 0.1090$ & $15.73\text{ s}$ \\
+Fluid $\text{H}_2$/Heat/Water/Steam (20) & $20/20 \to 20/20$ & \textbf{100\%} & $52.0 \,/\, 66.4$ & $8.08\times 10^{-3} \,/\, 9.62\times 10^{-1}$ & $4.01\times 10^{-4} \,/\, 4.16\times 10^{-2}$ & $0.2478 \,/\, 2.0270$ & $16.91\text{ s}$ \\
+Coupled Multi-Energy IMES (15) & $15/15 \to 15/15$ & \textbf{100\%} & $44.0 \,/\, 74.2$ & Elec. $7.13\times 10^{-5}$ ($P_{50}$) & $3.93\times 10^{-3} \,/\, 5.56\times 10^{-2}$ & $0.0156 \,/\, 0.0428$ & $42.67\text{ s}$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.99\columnwidth]{figures/fig4_r8_100cases_distributions.pdf}
+\caption{Statistical evaluation across 100 harsh benchmark cases ($1,000\text{--}5,000$ nodes): (a) $\log_{10}\|\bm{c}_{\mathrm{zi}}\|_\infty$ reduction via Equilibrated ALM projection; (b) empirical CDF of state RMSE under $50\%\text{--}77\%$ measurement missingness.}
+\label{fig:r8_dist}
+\end{figure}
+
+\subsection{Case Study B: 100-Case Benchmark ($1,000\text{--}5,000$ Nodes)}
+To evaluate statistical robustness, 100 randomized models ($N \in [1000, 5000]$, median $2,500$) are generated across five parameter regimes and three weighting schemes (`calibrated_pct`, `fixed_scada`, and 8-decade `extreme_hetero`), subject to $50.3\%\text{--}76.7\%$ measurement unavailability, $5\%\text{--}30\%$ uniform random noise on all measurements, and $1.05\%\text{--}19.90\%$ gross errors.
+
+As shown in Table~\ref{tab:r8_100} and Fig.~\ref{fig:r8_dist}, the vectorized prefilter intercepts $9,577 / 9,655$ ($99.19\%$) extreme/out-of-bounds outliers and $55,639 / 55,686$ ($99.92\%$) abnormal-status rows. Although $100/100$ cases are structurally unobservable in raw telemetry (deficiency up to $6,841$), Proposition~\ref{prop:obs} restores $100\%$ observability and achieves a $100\%$ convergence rate. Compared with unprojected WLS, Equilibrated ALM lowers the $90$th-percentile AC zero-injection maximum residual by $151\times$ ($4.32\times 10^{-3} \to 2.86\times 10^{-5}\text{ p.u.}$) and Hybrid AC/DC $P_{90}$ residual by $42.7\times$ ($1.55\times 10^{-4} \to 3.62\times 10^{-6}\text{ p.u.}$).
+
+\begin{table*}[!t]
+\centering
+\caption{Ultra-Large-Scale Stress Test Results Across 10 Cases ($10,000\text{--}50,000$ Nodes, State Dimension $16,201\text{--}132,594$)}
+\label{tab:r9_50k}
+\renewcommand{\arraystretch}{1.10}
+\begin{tabular}{@{}clcccccccc@{}}
+\toprule
+\textbf{ID} & \textbf{Domain \& Nodes $N$} & \textbf{States $n$} & \textbf{Unavail / Bad} & \textbf{Defic. $\delta \to$ Pseudo} & \textbf{Iters $\mathrm{it}$ ($r_{\max}$, Tot/Rnd)} & \textbf{$\|\bm{c}_{\mathrm{zi}}\|_\infty$ (p.u.)} & \textbf{$\mathrm{RMS}(\bm{c}_{\mathrm{zi}})$} & \textbf{State RMSE} & \textbf{Prep / Solve (s)} \\
+\midrule
+\#01 & Heat ($10,000$) & $25,089$ & $60.1\% \,/\, 15.4\%$ & $13,324 \to 11,006$ & $42$ ($72$, $786/27\text{r}$) & $1.83\times 10^{-1}$ ($P_{95}\!=\!7.9\text{e-}5$) & $4.93\times 10^{-3}$ & $\mathrm{WRMS}\!=\!1.81$ & $0.09 \,/\, 42.8$ \\
+\#02 & Hybrid VSC ($12,000$) & $22,090$ & $54.1\% \,/\, 17.9\%$ & $448 \to 12,908$ & $32$ ($34$, $233/12\text{r}$) & $\mathbf{6.90\times 10^{-6}}$ & $\mathbf{1.00\times 10^{-7}}$ & $0.1854$ & $0.02 \,/\, 35.4$ \\
+\#03 & AC Breaker ($14,000$) & $34,438$ & $67.2\% \,/\, 9.7\%$ & $455 \to 24,457$ & $5$ ($36$, $412/23\text{r}$) & $\mathbf{1.70\times 10^{-6}}$ & $\mathbf{0.00}$ & $0.0465$ & $0.05 \,/\, 95.7$ \\
+\#04 & DC Breaker ($18,000$) & $16,201$ & $60.8\% \,/\, 12.0\%$ & $424 \to 33,787$ & $3$ ($26$, $46/7\text{r}$) & $\mathbf{0.00}$ & $\mathbf{0.00}$ & $0.1497$ & $0.02 \,/\, 2.6$ \\
+\#05 & Steam ($22,000$) & $44,012$ & $53.0\% \,/\, 1.9\%$ & $12,375 \to 12,130$ & $30$ ($30$, $65/3\text{r}$) & $5.58$ ($P_{95}\!=\!1.89\text{e-}2$) & $7.90\times 10^{-2}$ & $0.8555$ & $0.32 \,/\, 39.4$ \\
+\#06 & Coupled IMES ($30,000$) & $46,221$ & $65.1\% \,/\, 10.5\%$ & $3,885 \to 27,353$ & $56$ ($56$, $142/6\text{r}$) & Elec. $1.45\times 10^{-4}$ & $7.78\times 10^{-4}$ & $\mathbf{0.0125}$ & $0.05 \,/\, 184.0$ \\
+\#07 & Hybrid MTDC ($35,000$) & $72,751$ & $67.2\% \,/\, 6.2\%$ & $3,621 \to 59,942$ & $7$ ($36$, $155/15\text{r}$) & $\mathbf{4.50\times 10^{-6}}$ & $\mathbf{1.00\times 10^{-7}}$ & $\mathbf{0.0213}$ & $0.11 \,/\, 106.5$ \\
+\#08 & Gas/$\text{H}_2$ ($40,000$) & $40,012$ & $74.0\% \,/\, 8.3\%$ & $17,062 \to 6,462$ & $71$ ($71$, $377/20\text{r}$) & $5.42\times 10^{-2}$ ($P_{95}\!=\!1.5\text{e-}4$) & $5.51\times 10^{-4}$ & $\mathbf{0.0384}$ & $0.43 \,/\, 109.9$ \\
+\#09 & DC Grid ($45,000$) & $45,502$ & $70.3\% \,/\, 3.5\%$ & $520 \to 37,335$ & $2$ ($27$, $269/53\text{r}$) & $\mathbf{2.60\times 10^{-6}}$ & $\mathbf{1.00\times 10^{-7}}$ & $\mathbf{0.0364}$ & $0.10 \,/\, 74.4$ \\
+\#10 & AC Meshed ($50,000$) & $\mathbf{132,594}$ & $59.0\% \,/\, 14.3\%$ & $2,108 \to 71,585$ & $32$ ($36$, $212/11\text{r}$) & $\mathbf{7.73\times 10^{-5}}$ ($P_{95}\!=\!4.0\text{e-}7$) & $\mathbf{7.00\times 10^{-7}}$ & $0.3855$ & $0.14 \,/\, 157.0$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.99\columnwidth]{figures/fig2_subbucket_antimasking.pdf}
+\caption{Anti-masking mechanism and ultra-scale ablation: (a) 2D subbucket-isolated threshold envelope $\tau_i$ across 8 weight decades versus unisolated group masking and fixed $\tau_0=3.0$; (b) true-positive (TP) recall jump and false-positive (FP) suppression on $10\text{k}\text{--}40\text{k}$ fluid networks.}
+\label{fig:subbucket}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.99\columnwidth]{figures/fig3_alm_and_bdr_convergence.pdf}
+\caption{Convergence dynamics on ultra-large-scale cases: (a) cumulative WLS iterations across BDR rounds on Heat $10\text{k}$ and AC $50\text{k}$ ($n=132,594$); (b) terminal zero-injection reduction via cancellation-free incremental ALM under a $5.6\times 10^{11}$ steam enthalpy background objective.}
+\label{fig:alm_conv}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.99\columnwidth]{figures/fig5_r9_ultrascale_scalability.pdf}
+\caption{Ultra-large-scale scalability ($10,000\text{--}50,000$ nodes): (a) per-step and full multi-round execution times versus state dimension $n$; (b) complete elimination of $>80$-iteration slow rounds across all 10 cases.}
+\label{fig:scalability}
+\end{figure}
+
+\subsection{Case Study C: Ultra-Large-Scale Stress Test ($10,000\text{--}50,000$ Nodes) and Ablation Analysis}
+Table~\ref{tab:r9_50k} reports detailed telemetry for the 10 ultra-large-scale cases ($n \in [16,201, 132,594]$). Across all 10 cases, the prefilter achieves $99.87\%$ extreme-outlier hit rate ($9,962/9,975$), $100\%$ abnormal-status hit rate ($55,081/55,081$), and \textbf{zero false positives} over $464,313$ noisy clean measurements. Every case is restored from severe structural rank deficiency ($\delta$ up to $17,062$) to full observability in $\le 0.43\text{ s}$ and converges with \textbf{zero cases exceeding 80 iterations} in either final or intermediate BDR rounds (global $\max r_{\max} = 72$).
+
+Figs.~\ref{fig:subbucket}--\ref{fig:scalability} highlight three key ablation findings:
+\begin{enumerate}
+    \item \emph{Elimination of Cross-Decade Masking \& Swamping (Fig.~\ref{fig:subbucket}):} On `#01 Heat 10k`, isolating calibrated subbuckets per Theorem~\ref{thm:isolation} boosts true gross-error detections from $3$ to $\mathbf{543}$ ($181\times$), slashing real-measurement WRMS from $21.36$ to $\mathbf{1.81}$ (objective reduced $142\times$) and cutting BDR rounds from $131$ to $27$. On `#05 Steam 22k`, clean false positives plummet by $12.1\times$ ($6,590 \to \mathbf{544}$, FPR $15.01\% \to 1.24\%$), reducing overall suite FPR by $48.9\%$ ($3.55\% \to 1.81\%$).
+    \item \emph{Cancellation-Free ALM Under $10^{11}$ Background Objectives (Fig.~\ref{fig:alm_conv}b):} In `#05 Steam 22k` ($\Phi_{\mathrm{bg}} \approx 5.6\times 10^{11}$), total-objective line search stalls completely due to floating-point cancellation ($\mathrm{RMS} = 0.1951$), whereas Proposition~\ref{prop:inc_alm} reduces zero-injection $\mathrm{RMS}$ by $59.5\%$ ($0.1951 \to \mathbf{0.0790}$) and $P_{95}$ mismatch by $74.2\%$ ($0.0731 \to \mathbf{0.0189}$).
+    \item \emph{Sub-Quadratic Scalability up to $132,594$ States (Fig.~\ref{fig:alm_conv}a \& Fig.~\ref{fig:scalability}):} Pre-deletion bipartite full-rank screening cuts `#08 Gas/H2 40k` BDR rounds from $73$ ($256.6\text{ s}$) to $\mathbf{20}$ ($\mathbf{109.9\text{ s}}$, $2.33\times$ speedup). On the flagship `#10 AC 50k` grid ($50,000$ buses, $132,594$ states, $219,019$ active+pseudo rows), forward warm-start sanitization and intermediate trial step capping reduce $r_{\max}$ from $150$ to $\mathbf{36}$ and total solve time from $550.8\text{ s}$ to $\mathbf{157.0\text{ s}}$ ($3.51\times$ speedup, $\sim 0.74\text{ s}$ per linearized WLS step), achieving $\|\bm{c}_{\mathrm{zi}}\|_\infty = 7.73\times 10^{-5}\text{ p.u.}$ and $\mathrm{RMS}(\bm{c}_{\mathrm{zi}}) = 7.0\times 10^{-7}\text{ p.u.}$
+\end{enumerate}
+
+\section{Conclusion}
+This paper presented a mathematically rigorous, ultra-large-scale state estimation framework for six-domain integrated AC-DC-hydrogen-heat-water-steam energy systems operating under severe measurement missingness ($\ge 50\%$), wide-band noise, $8$-decade weight heterogeneity, and dense gross errors. By unifying generalized power-law thermo-fluid potentials with a $C^1$-regularized flow kernel, Hopcroft-Karp minimal pseudo-measurement repair, zero-factorization warm-start sanitization, 2D subbucket-isolated anti-masking BDR with persistent-anchor Block Woodbury updates, and cancellation-free Equilibrated ALM manifold projection, the proposed solver achieved $100\%$ observability restoration and $100\%$ convergence across all $111$ test cases up to $50,000$ nodes ($132,594$ states). Future work will incorporate pipeline linepack and thermal inertia dynamics for quasi-dynamic multi-energy state estimation with online hydrogen-blending ratio tracking.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

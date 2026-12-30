@@ -564,7 +564,7 @@ def try_anderson_extrapolation_step(
     disp_aa = x_prop - x_cur
     # 阻尼 Anderson 折半试探（Walker & Ni 2011）：满步外推在弯曲谷过冲时追加 0.5 / 0.25 阻尼外推，
     # 严格受投影、边界与目标单调下降检验保护，避免一步过冲即清空全部 Krylov 切空间窗口
-    for beta_aa in (1.0, 0.5, 0.25):
+    for beta_aa in (1.0, 0.5, 0.25, 0.125):
         prop_try = x_prop if beta_aa == 1.0 else (x_cur + beta_aa * disp_aa)
         cand = project_fn(prop_try) if project_fn is not None else prop_try
         if cand is None or not np.all(np.isfinite(cand)):

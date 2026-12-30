@@ -179,6 +179,8 @@ from secore.se_math import (
     bdr_defer_unconv_enabled,
     bdr_final_restart_enabled,
     filter_robust_state_gross_candidates,
+    adaptive_hard_equality_weight,
+    build_measurement_device_ids,
     select_independent_bad_data_batch,
     select_island_fixed_voltage_reference_buses,
     select_tight_equality_rows,
@@ -1659,6 +1661,22 @@ class DCStateEstimator(BaseElectricStateEstimator):
             slices["dcdc"] = d_entries
 
         plan["_kind_slices"] = slices
+
+        # 冻结 DC 量测计划中的所有静态索引数组为只读，使 SparseJacobianBuilder.add_many 命中 O(1) 快路径
+        def _freeze_plan_obj(obj) -> None:
+            if isinstance(obj, np.ndarray):
+                if obj.flags.writeable and (obj.base is None or obj.flags.owndata):
+                    obj.flags.writeable = False
+            elif isinstance(obj, dict):
+                for _v in obj.values():
+                    _freeze_plan_obj(_v)
+            elif isinstance(obj, (tuple, list)):
+                for _v in obj:
+                    _freeze_plan_obj(_v)
+
+        for _pk, _pv in plan.items():
+            if _pk != "handled_mask":
+                _freeze_plan_obj(_pv)
 
     def _normalize_measurements(self, measurements: Optional[object]):
         if measurements is None:
@@ -3636,9 +3654,34 @@ class DCStateEstimator(BaseElectricStateEstimator):
             self._real_voltage_observation_pos_mask_cache = np.zeros(int(getattr(self, "n_nodes", 0)), dtype=bool)
             self._real_voltage_observed_solver_pos_mask_cache = None
 
+    def _scaled_pseudo_pq_weight(self) -> float:
+        """在高统计权重体系 (w=1/sigma^2, median >= 1e3) 下按 1e-3*median 标定弱功率伪量测权重。
+
+        既对真实可观潮流保持 3 个数量级以上的松弛（零精度偏置），又避免原始法阵条件数跨度过大；
+        旧单位权或常规百级权测试体系下自动维持原 pseudo_measurement_weight_pq 零回归。
+        """
+        base_w = float(self.pseudo_measurement_weight_pq)
+        tbl = getattr(self.measurements, "table", None)
+        if tbl is None or len(tbl.idx) == 0:
+            return base_w
+        w_arr = np.asarray(tbl.weight, dtype=np.float64)
+        v_arr = np.asarray(tbl.valid, dtype=bool)
+        st_arr = measurement_table_status_code(tbl)
+        non_pseudo = (
+            (np.asarray(st_arr, dtype=np.int16) != MEAS_STATUS_PSEUDO)
+            if (st_arr is not None and np.asarray(st_arr).size == w_arr.size)
+            else np.ones(w_arr.size, dtype=bool)
+        )
+        rw = w_arr[v_arr & non_pseudo & np.isfinite(w_arr) & (w_arr > 0.0) & (w_arr <= 1.0e6)]
+        if rw.size > 0:
+            med_w = float(np.median(rw))
+            if med_w >= 1.0e3:
+                return max(base_w, 1.0e-3 * med_w)
+        return base_w
+
     def _add_pseudo_topology_measurements(self, next_idx: int) -> Tuple[int, set]:
         """Add weak P/V priors for unmeasured DC topology-device states."""
-        topology_weight = float(self.pseudo_measurement_weight_pq)
+        topology_weight = self._scaled_pseudo_pq_weight()
         store_strings = False
         capacity = 2 * (self._zero_branch_names.size + self._break_names.size)
         pseudo_names = np.empty(capacity, dtype=object) if store_strings else np.asarray([], dtype=object)
@@ -3939,6 +3982,12 @@ class DCStateEstimator(BaseElectricStateEstimator):
                         if np.any(ok_sp):
                             rep_vals[ok_sp] = dc_v_prior[rep_sp[ok_sp].astype(np.intp, copy=False)]
                         append_rows(DEVICE_TYPE_DCNode, rep_dev, MEAS_TYPE_V, rep_vals)
+        scaled_pq_w = self._scaled_pseudo_pq_weight()
+        pseudo_w_arg = (
+            np.full(pseudo_count, scaled_pq_w, dtype=np.float64)
+            if scaled_pq_w > float(self.pseudo_measurement_weight_pq)
+            else None
+        )
         next_idx = self._append_pseudo_measurement_rows(
             next_idx,
             pseudo_names[:pseudo_count] if store_strings else np.asarray([], dtype=object),
@@ -3946,6 +3995,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             pseudo_device_names[:pseudo_count] if store_strings else np.asarray([], dtype=object),
             pseudo_meas_types[:pseudo_count] if store_strings else np.asarray([], dtype=object),
             pseudo_values[:pseudo_count],
+            weights=pseudo_w_arg,
             device_type_codes=pseudo_device_type_codes[:pseudo_count],
             meas_type_codes=pseudo_meas_type_codes[:pseudo_count],
             device_positions=pseudo_device_positions[:pseudo_count],
@@ -4670,13 +4720,14 @@ class DCStateEstimator(BaseElectricStateEstimator):
                     add(DEVICE_TYPE_DCDCConverter, device_pos, MEAS_TYPE_P_FROM, float(dcdc_table[row, DC_DCDC_COLS["i_p"]]))
                     add(DEVICE_TYPE_DCDCConverter, device_pos, MEAS_TYPE_P_TO, float(dcdc_table[row, DC_DCDC_COLS["j_p"]]))
 
+        _cand_topo_w = self._scaled_pseudo_pq_weight()
         candidate_table = self._pseudo_measurement_table(
             names[:count] if store_strings else np.asarray([], dtype=object),
             device_types[:count] if store_strings else np.asarray([], dtype=object),
             device_names[:count] if store_strings else np.asarray([], dtype=object),
             meas_types[:count] if store_strings else np.asarray([], dtype=object),
             values[:count],
-            self.pseudo_measurement_weight_pq,
+            _cand_topo_w,
             device_type_codes=device_type_codes[:count],
             meas_type_codes=meas_type_codes[:count],
             device_positions=device_positions[:count],
@@ -7670,7 +7721,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 box_kkt_stagnation_streak = 0
             practically_converged = (
                 (used_frozen_step or step_damping == 0.0 or damped_kkt_ok)
-                and max_correction < 10.0 * self.tol
+                and max_correction < 2.0 * self.tol
                 and objective_change <= stagnation_tol
             ) or damped_kkt_stagnation_ok
 
@@ -7869,10 +7920,17 @@ class DCStateEstimator(BaseElectricStateEstimator):
                 dc_cons_alm = (dc_dt_alm == DEVICE_TYPE_DCPowerBalance) | (
                     (dc_dt_alm == DEVICE_TYPE_DCDCConverter) & (dc_mt_alm == MEAS_TYPE_P_LOSS_BALANCE)
                 )
+                _dc_hard_w = adaptive_hard_equality_weight(
+                    weight,
+                    dc_cons_alm,
+                    dc_val_alm,
+                    min_floor=1.0e4,
+                    meas_ratio=5.0,
+                )
                 dc_zi_rows = select_tight_equality_rows(
                     dc_cons_alm & dc_val_alm,
                     weight,
-                    min_hard_weight=1.0e4,
+                    min_hard_weight=_dc_hard_w,
                 )
                 if dc_zi_rows.size > 0:
                     best_dc_zi = float(np.max(np.abs(residual[dc_zi_rows])))
@@ -7896,8 +7954,11 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 self._measurement_residual(z, ze_d, measurement_plan_tables, out=res_d)
                                 return ze_d, res_d
 
+                            _dc_alm_jac_called = [False]
+
                             def _jac_dc_alm(xv: np.ndarray):
                                 # 隔离共享 CSR 缓冲 data，避免 ALM 内部试算未采纳时覆写外层复用 H.data
+                                _dc_alm_jac_called[0] = True
                                 H_alm_d = self.jacobian_sparse(xv, measurement_plan_tables)
                                 return clone_csr_data_shallow(H_alm_d) if is_sparse_matrix(H_alm_d) else H_alm_d
 
@@ -7927,8 +7988,8 @@ class DCStateEstimator(BaseElectricStateEstimator):
                                 final_quantities_current = False
                                 alm_did_update_x = True
                                 wb_solver = None
-                            else:
-                                # ALM 内部曾调用 _jacobian_builder，无论是否接受均强制终末刷新防止共享 CSR 污染
+                            elif _dc_alm_jac_called[0]:
+                                # 仅在 ALM 实际调用过 _jacobian_builder 时才强制终末刷新防止共享 CSR 污染
                                 final_quantities_current = False
         factor_deferred = False
         inplace_factor_modified = bool(aat_factor_touched or factor_is_current_weights)
@@ -8424,10 +8485,18 @@ class DCStateEstimator(BaseElectricStateEstimator):
         dt_arr = np.asarray(tbl.device_type_code, dtype=np.int16)
         mt_arr_alm = np.asarray(tbl.meas_type_code, dtype=np.int16)
         val_arr = np.asarray(tbl.valid, dtype=bool)
-        eq_rows = select_tight_equality_rows(
-            ((dt_arr == DEVICE_TYPE_DCPowerBalance) | (mt_arr_alm == MEAS_TYPE_P_LOSS_BALANCE)) & val_arr,
+        _dc_def_cons = (dt_arr == DEVICE_TYPE_DCPowerBalance) | (mt_arr_alm == MEAS_TYPE_P_LOSS_BALANCE)
+        _dc_def_hard_w = adaptive_hard_equality_weight(
             weight_vec,
-            min_hard_weight=1.0e4,
+            _dc_def_cons,
+            val_arr,
+            min_floor=1.0e4,
+            meas_ratio=5.0,
+        )
+        eq_rows = select_tight_equality_rows(
+            _dc_def_cons & val_arr,
+            weight_vec,
+            min_hard_weight=_dc_def_hard_w,
         )
         if eq_rows.size == 0:
             cur_res._alm_skipped = False
@@ -8661,6 +8730,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
             VOLTAGE_PSEUDO_MEAS_TYPE_CODES,
             min_rows=1,
         )
+        base_elec_device_ids = build_measurement_device_ids(base_table)
         threshold, _ = compute_adaptive_bad_threshold(
             base_threshold,
             n_real_meas if n_real_meas > 0 else n_base,
@@ -10303,6 +10373,7 @@ class DCStateEstimator(BaseElectricStateEstimator):
                             allow_quantile_gate=bool(result.converged),
                             row_thresholds=cur_row_thr,
                             group_ids=base_elec_groups,
+                            device_ids=base_elec_device_ids,
                         )
                         if batch_max >= 2
                         else []
