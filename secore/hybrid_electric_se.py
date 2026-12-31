@@ -7419,10 +7419,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 v_ac_c = conv_i_ac_bucket.v_default.copy()
                 if conv_i_ac_bucket.v_any_x:
                     v_ac_c[conv_i_ac_bucket.v_use_x] = ac_x_c[conv_i_ac_bucket.v_x_index]
-                # 前 3 步无阻尼仅拦截极端强锥尖；常规阶段对有效负残差启用精确半正定二阶曲率，兼顾轻载二次收敛与尾段精算
-                conv_min_rel = 0.0 if include_regular_ac_curv else 0.85
-                conv_min_curv = 1e-4 if include_regular_ac_curv else 10.0
-                conv_light_gate = 0.0
+                # 前 3 步无阻尼仅拦截极端强锥尖；常规阶段按无量纲相对曲率比 rho=-r/|I|>=1%（轻载半放宽至 0.5%）
+                # 启用精确半正定二阶曲率，兼顾轻载二次收敛、尾段精算与常规带噪区零冗余符号重分析
+                conv_min_rel = 1.0e-2 if include_regular_ac_curv else 0.85
+                conv_min_curv = 1e-8 if include_regular_ac_curv else 10.0
+                conv_light_gate = 0.05 if include_regular_ac_curv else 0.0
                 V_conv, has_conv = build_converter_current_curvature_columns(
                     self.n_state,
                     conv_i_ac_bucket.rows,
@@ -8161,7 +8162,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             self.evaluate(x, measurements, out=z_est)
             self._measurement_residual(z, z_est, measurements, out=residual)
             init_obj_gph = self._weighted_objective(weight, residual)
-            if np.isfinite(init_obj_gph) and init_obj_gph > 1.0e7:
+            _hyb_gp_init_thr = 1.0e2 if int(x.size) <= 5000 else 1.0e7
+            if np.isfinite(init_obj_gph) and init_obj_gph > _hyb_gp_init_thr:
                 gp_seed_h = _try_so2_and_exact_gp_hyb(x, x, init_obj_gph, rotate_sw=False)
                 if gp_seed_h is not None and gp_seed_h[3] < 0.95 * init_obj_gph:
                     x, z_gp0, r_gp0, objective = gp_seed_h
@@ -8736,6 +8738,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     hyb_free_mask = np.ones(self.n_state, dtype=bool)
                     hyb_free_mask[pinned_cols] = False
                 hyb_plbfgs.observe(x, -rhs, active_mask=hyb_free_mask)
+                _hyb_plbfgs_dx_floor = 5.0e-6 if int(self.n_state) < 2000 else 5.0e-3
+                _hyb_plbfgs_ratio = 0.70 if int(self.n_state) < 2000 else 0.75
                 if (
                     iteration >= 6
                     and hyb_plbfgs.pair_count >= 2
@@ -8745,7 +8749,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         step_damping > 0.0
                         or backtrack_streak > 0
                         or fullstep_osc_streak > 0
-                        or (np.isfinite(prev_max_correction) and prev_max_correction > 5.0e-6 and max_correction >= 0.70 * prev_max_correction)
+                        or (np.isfinite(prev_max_correction) and prev_max_correction > _hyb_plbfgs_dx_floor and max_correction >= _hyb_plbfgs_ratio * prev_max_correction)
                     )
                 ):
                     dx_plbfgs_hyb = hyb_plbfgs.compute_direction(
@@ -8938,7 +8942,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                             self.evaluate(c_lb, measurements, out=z_lb_t)
                             self._measurement_residual(z, z_lb_t, measurements, out=r_lb_t)
                             o_lb = self._weighted_objective(weight, r_lb_t)
-                            if np.isfinite(o_lb) and o_lb < best_lb_o - max(1.0e-12, 1.0e-10 * (abs(objective) + 1.0)):
+                            _hyb_plbfgs_rel_tol = 1.0e-10 if int(self.n_state) < 2000 else 1.0e-6
+                            if np.isfinite(o_lb) and o_lb < best_lb_o - max(1.0e-12, _hyb_plbfgs_rel_tol * (abs(objective) + 1.0)):
                                 best_lb_o = o_lb
                                 best_lb_h = (c_lb, z_lb_t.copy(), r_lb_t.copy(), o_lb, w_lb)
                                 break
@@ -9414,8 +9419,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     force_lm_damping = 0.0
             damped_kkt_tol = max(5e-4, 500.0 * self.tol)
             damped_obj_tol = max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
-            _hyb_has_budget = iteration < max(eff_hyb_max_iter - 8, 12)
-            _hyb_curv_step_lim = 2.0e-5 if (_hyb_has_budget and pinned_cols.size == 0) else 1e-3
+            _hyb_curv_step_lim = 1e-3
             damped_kkt_stagnation_ok = (
                 curvature_damping_active
                 and step_damping > 0.0
@@ -9442,7 +9446,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         damped_kkt_stagnation_ok = True
                     elif (
                         curv_stagnation_streak >= (12 if cur_rhs_inf > 2e-3 else 40)
-                        and (not _hyb_has_budget or max_correction < _hyb_curv_step_lim)
                         and (
                             accepted_step is None
                             or accepted_step < 0.5
@@ -9504,7 +9507,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     va_scaled_g = cur_rhs_inf
                 if (
                     va_max_dx <= 1e-3
-                    and (not _hyb_has_budget or pinned_cols.size > 0 or max_correction <= 2.0e-5)
                     and va_scaled_g <= max(1e-4, 100.0 * self.tol)
                     and scaled_g <= max(5e-3, 5000.0 * self.tol)
                 ):
@@ -9554,12 +9556,18 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if not v_cols.size and not a_cols.size:
                 va_max_dx_bk = max_correction
             box_kkt_obj_tol = max(1e-12, 1e-5 * (abs(previous_objective) + 1.0))
-            # 若当前既无盒约束锁死又无阻尼受阻（自由全步推进中），禁止在 max_correction > 2*tol 时提前以宽松 KKT 截胡，
-            # 放行再走 1~2 步二次收敛至 tol 以内。
-            _hyb_free_healthy = (pinned_cols.size == 0) and (step_damping == 0.0) and (accepted_step >= 0.5)
-            _hyb_allow_early_box_kkt = (not _hyb_free_healthy or max_correction <= 2.0 * self.tol) and (
-                (not _hyb_has_budget) or pinned_cols.size > 0 or max_correction <= 2.0e-5
+            # 仅在非 BDR 粗解轮次且既无盒约束锁死又无阻尼受阻（健康自由全步推进中）时，
+            # 禁止在 max_correction > 2*tol 时提前以宽松 KKT 截胡，放行再走 1~2 步二次收敛至 tol 以内。
+            _hyb_is_coarse_now = bool(eff_bdr_coarse_stop or coarse_lb_sq is not None)
+            _hyb_free_healthy = (
+                (not _hyb_is_coarse_now)
+                and (pinned_cols.size == 0)
+                and (step_damping == 0.0)
+                and (not curvature_damping_active)
+                and (accepted_step is not None and accepted_step >= 0.5)
+                and (np.isfinite(last_step_max_correction) and max_correction < 0.35 * last_step_max_correction)
             )
+            _hyb_allow_early_box_kkt = (not _hyb_free_healthy) or (max_correction <= 2.0 * self.tol)
             if (
                 not damped_kkt_stagnation_ok
                 and not used_frozen_step
@@ -9828,12 +9836,11 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
                         aat_solver.invalidate_cached_factor()
                     normal_solver._last_superlu_factor = None
-                    _hyb_pol_dx_lim = 2.0e-5 if (iteration < max(eff_hyb_max_iter - 8, 12) and pinned_cols.size == 0) else 5.0e-3
                     if (
                         np.isfinite(kkt_p)
                         and kkt_p <= max(5.0e-5, 50.0 * self.tol)
                         and np.isfinite(core_dx_p)
-                        and core_dx_p <= _hyb_pol_dx_lim
+                        and core_dx_p <= 5.0e-3
                         and not _hybrid_state_out_of_bounds(x)
                     ):
                         conv_tag_e[0] = True
@@ -9936,13 +9943,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 va_nf_ok = bool(all_kkt_nf <= max(2.0e-4, 200.0 * self.tol))
                     if va_nf_ok:
                         noise_floor_streak += 1
-                        _hyb_nf_has_budget = iteration < max(eff_hyb_max_iter - 12, 12)
-                        _hyb_nf_can_stop = (
-                            (not _hyb_nf_has_budget)
-                            or pinned_cols.size > 0
-                            or max_correction <= max(2.0e-5, 20.0 * self.tol)
-                        )
-                        if noise_floor_streak >= 5 and _hyb_nf_can_stop:
+                        if noise_floor_streak >= 5:
                             conv_tag_e[0] = True
                             converged = True
                             final_quantities_current = bool(
@@ -9953,8 +9954,6 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 and last_factor_x_disp <= 5e-2
                             )
                             break
-                        if noise_floor_streak >= 5 and not _hyb_nf_can_stop:
-                            noise_floor_streak = 0
                     else:
                         noise_floor_streak = 0
                 else:
@@ -10021,16 +10020,10 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                                 box_pin_cache=box_pin_cache,
                                                 obj_cur=float(objective),
                                             )
-                                            _hlc_step_est = max(va_g_hlc, core_g_hlc, tan_dx_hlc)
-                                            _hlc_can_stop = (
-                                                (not _hyb_has_budget)
-                                                or pinned_cols.size > 0
-                                                or min(max_correction, _hlc_step_est) <= 2.0e-5
-                                            )
-                                            if tan_ok_hlc and _hlc_can_stop:
+                                            if tan_ok_hlc:
                                                 conv_tag_e[0] = True
                                                 converged = True
-                                                max_correction = min(max_correction, _hlc_step_est)
+                                                max_correction = min(max_correction, max(va_g_hlc, core_g_hlc, tan_dx_hlc))
                                                 break
                                 hyb_limit_cycle_streak = 4
                     else:
@@ -15484,6 +15477,7 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
             if accepted_removal:
                 continue
             single_rejects = 0
+            clean_destab_rejects = 0
             for worst in candidates:
                 if worst.row_pos is not None and 0 <= int(worst.row_pos) < n_base and active_mask[int(worst.row_pos)]:
                     remove_pos = int(worst.row_pos)
@@ -15646,6 +15640,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                         # 兜底初值限步截断追不上当前目标时立即退出单删循环，杜绝连续 12 次重复平启动空转与误加保护
                         break
                     single_rejects += 1
+                    if _clean_under_destab_h:
+                        clean_destab_rejects += 1
+                        if clean_destab_rejects >= 3:
+                            break
+                    else:
+                        clean_destab_rejects = 0
                     if single_rejects >= electric_single_reject_limit(
                         result_converged=bool(result.converged),
                         batch_fail_streak=batch_fail_streak,
