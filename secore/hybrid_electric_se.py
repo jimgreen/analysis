@@ -9419,7 +9419,13 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     force_lm_damping = 0.0
             damped_kkt_tol = max(5e-4, 500.0 * self.tol)
             damped_obj_tol = max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
-            _hyb_curv_step_lim = 1e-3
+            _hyb_small_free = (
+                int(self.n_state) < 2000
+                and iteration < max(eff_hyb_max_iter - 8, 12)
+                and pinned_cols.size == 0
+                and not bool(eff_bdr_coarse_stop or coarse_lb_sq is not None)
+            )
+            _hyb_curv_step_lim = 4.0e-5 if _hyb_small_free else 1e-3
             damped_kkt_stagnation_ok = (
                 curvature_damping_active
                 and step_damping > 0.0
@@ -9567,7 +9573,9 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                 and (accepted_step is not None and accepted_step >= 0.5)
                 and (np.isfinite(last_step_max_correction) and max_correction < 0.35 * last_step_max_correction)
             )
-            _hyb_allow_early_box_kkt = (not _hyb_free_healthy) or (max_correction <= 2.0 * self.tol)
+            _hyb_allow_early_box_kkt = (
+                (not _hyb_free_healthy) or (max_correction <= 2.0 * self.tol)
+            ) and ((not _hyb_small_free) or (max_correction <= max(4.0e-5, 40.0 * self.tol)))
             if (
                 not damped_kkt_stagnation_ok
                 and not used_frozen_step
@@ -9836,11 +9844,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                     if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
                         aat_solver.invalidate_cached_factor()
                     normal_solver._last_superlu_factor = None
+                    _hyb_pol_dx_lim = 4.0e-5 if _hyb_small_free else 5.0e-3
                     if (
                         np.isfinite(kkt_p)
                         and kkt_p <= max(5.0e-5, 50.0 * self.tol)
                         and np.isfinite(core_dx_p)
-                        and core_dx_p <= 5.0e-3
+                        and core_dx_p <= _hyb_pol_dx_lim
                         and not _hybrid_state_out_of_bounds(x)
                     ):
                         conv_tag_e[0] = True
@@ -9943,7 +9952,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 va_nf_ok = bool(all_kkt_nf <= max(2.0e-4, 200.0 * self.tol))
                     if va_nf_ok:
                         noise_floor_streak += 1
-                        if noise_floor_streak >= 5:
+                        _hyb_nf_can_stop = (not _hyb_small_free) or (max_correction <= max(4.0e-5, 40.0 * self.tol))
+                        if noise_floor_streak >= 5 and _hyb_nf_can_stop:
                             conv_tag_e[0] = True
                             converged = True
                             final_quantities_current = bool(
@@ -9954,6 +9964,8 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                 and last_factor_x_disp <= 5e-2
                             )
                             break
+                        if noise_floor_streak >= 5 and not _hyb_nf_can_stop:
+                            noise_floor_streak = 0
                     else:
                         noise_floor_streak = 0
                 else:
@@ -10020,10 +10032,12 @@ class HybridElectricEstimatorMixin(BaseElectricStateEstimator):
                                                 box_pin_cache=box_pin_cache,
                                                 obj_cur=float(objective),
                                             )
-                                            if tan_ok_hlc:
+                                            _hlc_step_est = max(va_g_hlc, core_g_hlc, tan_dx_hlc)
+                                            _hlc_can_stop = (not _hyb_small_free) or (min(max_correction, _hlc_step_est) <= max(4.0e-5, 40.0 * self.tol))
+                                            if tan_ok_hlc and _hlc_can_stop:
                                                 conv_tag_e[0] = True
                                                 converged = True
-                                                max_correction = min(max_correction, max(va_g_hlc, core_g_hlc, tan_dx_hlc))
+                                                max_correction = min(max_correction, _hlc_step_est)
                                                 break
                                 hyb_limit_cycle_streak = 4
                     else:

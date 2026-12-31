@@ -14179,7 +14179,13 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     force_lm_damping = 0.0
             damped_kkt_tol = max(5e-4, 500.0 * self.tol)
             damped_obj_tol = max(1e-12, 1e-7 * (abs(previous_objective) + 1.0))
-            _ac_curv_step_lim = 1e-3
+            _ac_small_free = (
+                int(self.n_state) < 2000
+                and iteration < max(eff_iter_limit - 8, 12)
+                and pinned_cols.size == 0
+                and not ac_bdr_coarse_allowed
+            )
+            _ac_curv_step_lim = 4.0e-5 if _ac_small_free else 1e-3
             damped_kkt_stagnation_ok = (
                 curvature_damping_active
                 and step_damping > 0.0
@@ -14285,7 +14291,9 @@ class ACStateEstimator(BaseElectricStateEstimator):
                 and (accepted_step is not None and accepted_step >= 0.5)
                 and (np.isfinite(last_step_max_correction) and max_correction < 0.35 * last_step_max_correction)
             )
-            _ac_allow_early_box_kkt = (not _ac_free_healthy) or (max_correction <= 2.0 * self.tol)
+            _ac_allow_early_box_kkt = (
+                (not _ac_free_healthy) or (max_correction <= 2.0 * self.tol)
+            ) and ((not _ac_small_free) or (max_correction <= max(4.0e-5, 40.0 * self.tol)))
             if (
                 not damped_kkt_stagnation_ok
                 and not used_frozen_step
@@ -14618,11 +14626,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                     if aat_solver is not None and hasattr(aat_solver, "invalidate_cached_factor"):
                         aat_solver.invalidate_cached_factor()
                     normal_solver._last_superlu_factor = None
+                    _ac_pol_dx_lim = 4.0e-5 if _ac_small_free else 5.0e-3
                     if (
                         np.isfinite(kkt_p)
                         and kkt_p <= max(5.0e-5, 50.0 * self.tol)
                         and np.isfinite(core_dx_p)
-                        and core_dx_p <= 5.0e-3
+                        and core_dx_p <= _ac_pol_dx_lim
                         and not _state_out_of_bounds(x)
                     ):
                         conv_tag_e[0] = True
@@ -14724,7 +14733,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                             )
                     if nf_kkt_ok:
                         noise_floor_streak += 1
-                        if noise_floor_streak >= 5:
+                        _ac_nf_can_stop = (not _ac_small_free) or (max_correction <= max(4.0e-5, 40.0 * self.tol))
+                        if noise_floor_streak >= 5 and _ac_nf_can_stop:
                             conv_tag_e[0] = True
                             converged = True
                             final_quantities_current = bool(
@@ -14735,6 +14745,8 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                 and last_factor_x_disp <= 5e-2
                             )
                             break
+                        if noise_floor_streak >= 5 and not _ac_nf_can_stop:
+                            noise_floor_streak = 0
                     else:
                         noise_floor_streak = 0
                 else:
@@ -14806,10 +14818,12 @@ class ACStateEstimator(BaseElectricStateEstimator):
                                                     box_pin_cache=box_pin_cache,
                                                     obj_cur=float(objective),
                                                 )
-                                                if tan_ok_lc:
+                                                _ac_lc_step_est = max(va_g_lc, all_g_lc, tan_dx_lc)
+                                                _ac_lc_can_stop = (not _ac_small_free) or (min(max_correction, _ac_lc_step_est) <= max(4.0e-5, 40.0 * self.tol))
+                                                if tan_ok_lc and _ac_lc_can_stop:
                                                     conv_tag_e[0] = True
                                                     converged = True
-                                                    max_correction = min(max_correction, max(va_g_lc, all_g_lc, tan_dx_lc))
+                                                    max_correction = min(max_correction, _ac_lc_step_est)
                                                     break
                                             if (
                                                 not lc_tangent_polish_used

@@ -23,6 +23,7 @@ import math
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -859,7 +860,7 @@ def run_exp2_mc_and_ablation(tmp: Path, *, n_trials: int = 30) -> dict:
         per_m = {m: [] for m in methods}
         cond_cache = {}
         for tr in range(n_trials):
-            seed = 4000 + tr * 61 + abs(hash(sc_key)) % 997
+            seed = 4000 + tr * 61 + (zlib.crc32(sc_key.encode("utf-8")) % 997)
             m_full = write_meas(tmp / f"{sc_key}_{tr}_full.meas", generate_unbiased_mg_meas(hc, np.random.default_rng(seed), scenario=sc_code))
             m_art = write_meas(tmp / f"{sc_key}_{tr}_art.meas", generate_unbiased_mg_meas(hc_art, np.random.default_rng(seed), scenario=sc_code, artificial_small_x=True))
             m_noz = write_meas(tmp / f"{sc_key}_{tr}_noz.meas", generate_unbiased_mg_meas(hc, np.random.default_rng(seed), scenario=sc_code, include_zib_meas=False))
@@ -935,7 +936,7 @@ def run_exp3_ieee33_69_unbiased(tmp: Path, *, n_trials: int = 30) -> dict:
             per_m = {m: [] for m in methods}
             cond_cache = {}
             for tr in range(n_trials):
-                seed = 8000 + tr * 67 + abs(hash(key)) % 991
+                seed = 8000 + tr * 67 + (zlib.crc32(key.encode("utf-8")) % 991)
                 m_full = write_meas(tmp / f"{key}_{tr}_full.meas", generate_unbiased_ieee_meas(hc, meta, np.random.default_rng(seed)))
                 m_art = write_meas(tmp / f"{key}_{tr}_art.meas", generate_unbiased_ieee_meas(hc_art, meta, np.random.default_rng(seed), artificial_small_x=True))
                 m_noz = write_meas(tmp / f"{key}_{tr}_noz.meas", generate_unbiased_ieee_meas(hc, meta, np.random.default_rng(seed), include_zib_meas=False))
