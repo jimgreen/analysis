@@ -399,7 +399,7 @@ def make_fig5_fp_suppression(data: dict) -> None:
     ax1.text(300, 23.5, "FP = 20", fontsize=6.6, color="#5D6D7E")
 
     annots = [
-        ("case_activsg25k", "ACTIVSg25k\n(1002 -> 50)", (320, 150)),
+        ("case_activsg25k", "ACTIVSg25k\n(1002 -> 49)", (320, 150)),
         ("pglib_case20758_epigrids_bal", "PGLib 20.7k\n(536 -> 4)", (165, 10.5)),
         ("case19402_goc", "GOC 19.4k\n(522 -> 1)", (220, 0.72)),
         ("pglib_case9591_goc", "GOC 9.6k\n(121 -> 0)", (75, 1.35)),
@@ -519,11 +519,15 @@ def make_fig6_scalability(data: dict) -> None:
     for bars in (r1, r2, r3):
         for b in bars:
             hv = b.get_height()
-            ax2.text(b.get_x() + b.get_width() / 2, hv + 1.6, f"{hv:.1f}%", ha="center", va="bottom", fontsize=6.4)
+            if hv >= 0:
+                ax2.text(b.get_x() + b.get_width() / 2, hv + 1.6, f"{hv:.1f}%", ha="center", va="bottom", fontsize=6.4)
+            else:
+                ax2.text(b.get_x() + b.get_width() / 2, hv - 1.6, f"{hv:.1f}%", ha="center", va="top", fontsize=6.2)
 
+    ax2.axhline(0.0, color="#34495E", lw=0.7)
     ax2.set_xticks(x)
     ax2.set_xticklabels(clabels)
-    ax2.set_ylim(0, 128)
+    ax2.set_ylim(-14, 128)
     ax2.set_ylabel("Improvement over Prior 2D-BDR (%)")
     ax2.set_title("(b) End-to-End Gains by Electric Network Class")
     ax2.grid(True, axis="y")

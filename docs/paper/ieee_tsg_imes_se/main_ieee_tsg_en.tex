@@ -25,7 +25,7 @@
 \maketitle
 
 \begin{abstract}
-Unified sparse state estimation (SE) and observability repair across large-scale pipe networks (natural gas, 3G--5G heating, hydrogen, steam, and water) and electricity-coupled systems face zero-flow pipe singularities, flow-reversal jumps, pipe-specific blind zones, and wide cross-carrier stiffness spans under flat starts and sparse telemetry. This paper presents a unified sparse SE and observability repair method with fixed default parameters. First, passive pipes use a regularized inverse flow-potential form with explicit flow correction, paired with $C^1$ Hermite upwind thermal/enthalpy transport to remove zero-flow singularities and reversal jumps. Second, a fast observability and minimal pseudo-measurement repair routine combines block-diagonal direct observability criteria, dimension-balanced rank equilibration, and screening for three pipe-network traps: unanchored hydraulic potential islands, weak thermal-to-pressure cross-derivatives hiding hydraulic blind zones, and upwind-vulnerable enthalpy nodes. Deficient states are repaired via topology-propagated priors and optional temporal re-anchoring for degree-1 critical gauges. Third, hydro-thermal decoupled solving pairs real-measurement damping and sparse breadth-first search (BFS) freezing of unaffected thermal states with reset-damped augmented Lagrangian balance enforcement and physical-unit outlier isolation. Across 231 public systems (5,082 flat-start runs: pipe grids up to 28,900 nodes / 86,360 states and coupled IES up to 2,013 nodes / 6,443 states), the solver attains 100.00\% convergence and observability, restores 8/8 blind-zone networks in 2.7--61.0~ms while reducing hydraulic pressure error by $14.4\times$--$3{,}124\times$, drives balance residuals below $5\times 10^{-6}$, reaches 94.17\% precision at 106.5~ms median runtime, and improves upon nodal, Huber/GM, and sequential decoupled baselines.
+Unified sparse state estimation (SE) and observability repair across large-scale pipe networks (natural gas, 3G--5G heating, hydrogen, steam, and water) and electricity-coupled systems face zero-flow pipe singularities, flow-reversal jumps, pipe-specific blind zones, and wide cross-carrier stiffness spans under flat starts and sparse telemetry. This paper presents a unified sparse SE and observability repair method with fixed default parameters. First, passive pipes use a regularized inverse flow-potential form with explicit flow correction, paired with $C^1$ Hermite upwind thermal/enthalpy transport to remove zero-flow singularities and reversal jumps. Second, a fast observability and minimal pseudo-measurement repair routine combines block-diagonal direct observability criteria, dimension-balanced rank equilibration, and screening for three pipe-network traps: unanchored hydraulic potential islands, weak thermal-to-pressure cross-derivatives hiding hydraulic blind zones, and upwind-vulnerable enthalpy nodes. Deficient states are repaired via topology-propagated priors and optional temporal re-anchoring for degree-1 critical gauges. Third, hydro-thermal decoupled solving pairs real-measurement damping and sparse breadth-first search (BFS) freezing of unaffected thermal states with reset-damped augmented Lagrangian balance enforcement and physical-unit outlier isolation. Across 231 public systems (5,082 flat-start runs: pipe grids up to 28,900 nodes / 86,360 states and coupled IES up to 2,013 nodes / 6,443 states), the solver attains 100.00\% convergence and observability, restores 8/8 blind-zone networks in 2.7--61.0~ms while reducing hydraulic pressure error by $14.4\times$--$3{,}124\times$, drives balance residuals below $5\times 10^{-6}$, reaches 94.34\% precision at 100.6~ms median runtime, and improves upon nodal, Huber/GM, and sequential decoupled baselines.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -257,24 +257,24 @@ All parameters remain fixed across every model without carrier- or case-specific
 \toprule
 \textbf{ID} & \textbf{Telemetry \& Bad-Data Specification} & \textbf{BDR} & \textbf{Runs} & \textbf{Conv. / Obs.} & \textbf{$J/\mathrm{dof}{>}2$} & \textbf{Med (ms)} & \textbf{Med $p$ MAE} & \textbf{Med $T_s$ MAE} & \textbf{GT Bad} & \textbf{BDR TP : FP (Prec.)} \\
 \midrule
-C1 & Full noise-free flow truth (reference check) & Off & 231 & 231 / 231 & 0 & 28.7 & 0.00000~bar & 0.000$^\circ$C & 0 & --- \\
-C2 & Full telemetry + $1\sigma$ Gaussian noise & Off & 231 & 231 / 231 & 0 & 47.4 & 0.00108~bar & 0.138$^\circ$C & 0 & --- \\
-C3 & Typical engineering redundancy ($\sim 70\%$) + $1\sigma$ & Off & 231 & 231 / 231 & 0 & 64.4 & 0.00283~bar & 0.139$^\circ$C & 0 & --- \\
-C4 & Low redundancy / sparse ($\sim 40\%$) + $1\sigma$ & Off & 231 & \textbf{231 / 231} & 0 & 90.9 & 0.00552~bar & 0.169$^\circ$C & 0 & --- \\
-C5 & $\sim 70\%$ redundancy + 3\% bad ($10\sigma$--$20\sigma$, cap 60) & On & 231 & 231 / 231 & 0 & 156.1 & 0.00734~bar & 0.140$^\circ$C & 5,074 & 1,529 : 28 (\textbf{98.20\%}) \\
-C6 & $100\times$ weights + 5\% blind + 2.5\% bad ($12$--$25\sigma$) & On & 231 & 231 / 231 & 0 & 252.3 & 0.00438~bar & 0.130$^\circ$C & 3,832 & 1,451 : 72 (\textbf{95.27\%}) \\
+C1 & Full noise-free flow truth (reference check) & Off & 231 & 231 / 231 & 0 & 25.2 & 0.00000~bar & 0.000$^\circ$C & 0 & --- \\
+C2 & Full telemetry + $1\sigma$ Gaussian noise & Off & 231 & 231 / 231 & 0 & 38.4 & 0.00108~bar & 0.138$^\circ$C & 0 & --- \\
+C3 & Typical engineering redundancy ($\sim 70\%$) + $1\sigma$ & Off & 231 & 231 / 231 & 0 & 63.3 & 0.00282~bar & 0.139$^\circ$C & 0 & --- \\
+C4 & Low redundancy / sparse ($\sim 40\%$) + $1\sigma$ & Off & 231 & \textbf{231 / 231} & 0 & 86.4 & 0.00555~bar & 0.167$^\circ$C & 0 & --- \\
+C5 & $\sim 70\%$ redundancy + 3\% bad ($10\sigma$--$20\sigma$, cap 60) & On & 231 & 231 / 231 & 0 & 150.4 & 0.00727~bar & 0.140$^\circ$C & 5,074 & 1,531 : 28 (\textbf{98.20\%}) \\
+C6 & $100\times$ weights + 5\% blind + 2.5\% bad ($12$--$25\sigma$) & On & 231 & 231 / 231 & 0 & 258.8 & 0.00457~bar & 0.129$^\circ$C & 3,832 & 1,456 : 68 (\textbf{95.54\%}) \\
 \midrule
-E1 & Severe SC1--SC4 + full $1\sigma$ Gaussian noise & Off & 924 & 924 / 924 & 0 & 47.5 & 0.00127~bar & 0.143$^\circ$C & 0 & --- \\
-E2 & Severe SC1--SC4 + $\sim 25\%$ sparse + 12\% blind zone & Off & 924 & \textbf{924 / 924} & 0 & 101.4 & 0.00704~bar & 0.186$^\circ$C & 0 & --- \\
-E3 & Severe SC1--SC4 + $4\sigma$ heavy-tail + 15\% bias drift & Off & 924 & 924 / 924 & 7$^\dagger$ & 105.9 & 0.08417~bar & 1.209$^\circ$C & 0 & --- \\
-E4 & Severe SC1--SC4 + $10{,}000\times$ weights + 8\% compound bad & On & 924 & 924 / 924 & 0 & 583.0 & 0.00560~bar & 0.130$^\circ$C & 31,188 & 12,841 : 879 (\textbf{93.59\%}) \\
+E1 & Severe SC1--SC4 + full $1\sigma$ Gaussian noise & Off & 924 & 924 / 924 & 0 & 40.4 & 0.00126~bar & 0.143$^\circ$C & 0 & --- \\
+E2 & Severe SC1--SC4 + $\sim 25\%$ sparse + 12\% blind zone & Off & 924 & \textbf{924 / 924} & 0 & 98.7 & 0.00695~bar & 0.187$^\circ$C & 0 & --- \\
+E3 & Severe SC1--SC4 + $4\sigma$ heavy-tail + 15\% bias drift & Off & 924 & 924 / 924 & 7$^\dagger$ & 95.2 & 0.08417~bar & 1.212$^\circ$C & 0 & --- \\
+E4 & Severe SC1--SC4 + $10{,}000\times$ weights + 8\% compound bad & On & 924 & 924 / 924 & 0 & 588.2 & 0.00572~bar & 0.130$^\circ$C & 31,188 & 12,819 : 853 (\textbf{93.76\%}) \\
 \bottomrule
 \multicolumn{11}{@{}l}{\footnotesize $^\dagger$E3 injects unrejected $+3\%$--$+8\%$ positive bias drift on 15\% of meters without BDR; all 4,158 non-drift runs have zero $J/\mathrm{dof}>2.0$. Med $p$ MAE aggregates bar-domain networks; MPa-domain steam is reported in Section~V-B.}
 \end{tabular}
 \end{table*}
 
 \subsection{Overall Performance Across Eight Network Classes}
-Table~\ref{tab:tsg_8cat} and Fig.~\ref{fig:tsg_acc} report results across all eight classes and five regimes. All 5,082 flat-start runs achieve 100.00\% convergence and full-rank observability, with zero non-drift $J/\mathrm{dof}>2.0$ anomalies and 106.5~ms overall median runtime (every class median is under 0.41~s). Across regimes (Fig.~\ref{fig:tsg_acc}(b)), Base (1,386 runs) attains 96.75\% precision (2,980:100 TP:FP, 73.7~ms median), and all four severe regimes (924 runs each) maintain 100\% convergence and 93.38\%--93.92\% precision at 122.4--128.1~ms median runtime. Overall precision is 94.17\% (15,821:979 TP:FP), with 40.96\% detectable recall and 57.08\% F1 across the 38,630 $z_\sigma \ge 3$ faults; only 1/5,082 run has $\mathrm{FP}\ge 20$. Recall is lower on \texttt{water\_net} (34.48\%, where 892 of 18,333 GT faults fall below $3\sigma$ and 2,379 are low-weight coarse meters) and \texttt{ies\_water} (19.84\%, with 56 $<3\sigma$ and 173 low-weight rows among 1,487 GT) because radial low-redundancy laterals are protected by rank filtering; retaining those weak perturbations still keeps water pressure median MAE at 0.00591~bar. Median physical MAEs stay low across every carrier (Fig.~\ref{fig:tsg_acc}(a)): 0.00478~bar gas ($n=1{,}232$), 0.00492~bar / $0.155^\circ$C heating ($n=1{,}276$), 0.00298~bar $\text{H}_2$ ($n=616$), 0.00528~MPa / 5.77~kJ/kg steam ($n=308$), 0.00591~bar water ($n=2{,}420$), and 0.00221~p.u. / $0.058^\circ$ coupled electricity ($n=726$).
+Table~\ref{tab:tsg_8cat} and Fig.~\ref{fig:tsg_acc} report results across all eight classes and five regimes. All 5,082 flat-start runs achieve 100.00\% convergence and full-rank observability, with zero non-drift $J/\mathrm{dof}>2.0$ anomalies and 100.6~ms overall median runtime (every class median is under 0.38~s). Across regimes (Fig.~\ref{fig:tsg_acc}(b)), Base (1,386 runs) attains 96.89\% precision (2,987:96 TP:FP, 67.9~ms median), and all four severe regimes (924 runs each) maintain 100\% convergence and 93.62\%--94.14\% precision at 114.4--115.5~ms median runtime. Overall precision is 94.34\% (15,806:949 TP:FP), with 40.92\% detectable recall and 57.08\% F1 across the 38,630 $z_\sigma \ge 3$ faults; only 1/5,082 run has $\mathrm{FP}\ge 20$. Recall is lower on \texttt{water\_net} (34.50\%, where 892 of 18,333 GT faults fall below $3\sigma$ and 2,379 are low-weight coarse meters) and \texttt{ies\_water} (19.10\%, with 56 $<3\sigma$ and 173 low-weight rows among 1,487 GT) because radial low-redundancy laterals are protected by rank filtering; retaining those weak perturbations still keeps water pressure median MAE at 0.00591~bar. Median physical MAEs stay low across every carrier (Fig.~\ref{fig:tsg_acc}(a)): 0.00479~bar gas ($n=1{,}232$), 0.00496~bar / $0.155^\circ$C heating ($n=1{,}276$), 0.00298~bar $\text{H}_2$ ($n=616$), 0.00526~MPa / 5.76~kJ/kg steam ($n=308$), 0.00591~bar water ($n=2{,}420$), and 0.00221~p.u. / $0.058^\circ$ coupled electricity ($n=726$).
 
 \begin{table*}[!t]
 \centering
@@ -285,16 +285,16 @@ Table~\ref{tab:tsg_8cat} and Fig.~\ref{fig:tsg_acc} report results across all ei
 \toprule
 \textbf{Network Class} & \textbf{Models / Runs} & \textbf{Node Range} & \textbf{Max States} & \textbf{Conv. / Obs.} & \textbf{Med / P95 (ms)} & \textbf{Sum Solve (s)} & \textbf{GT Bad} & \textbf{BDR TP : FP} & \textbf{Prec. / Rec. (\%)} & \textbf{F1 (\%)} \\
 \midrule
-\texttt{gas\_net}      & 36 / 792   & 4--4,643   & 10,200 & 792 / 792   & 47.0 / 541.5   & 119.4  & 3,590  & 1,436 : 39  & \textbf{97.36} / 40.00 & 56.70 \\
-\texttt{heat\_net}     & 38 / 836   & 3--931     & 3,737  & 836 / 836   & 207.8 / 3,322.2 & 488.2  & 5,425  & 3,515 : 208 & \textbf{94.41} / 64.79 & 76.85 \\
-\texttt{hydrogen\_net} & 14 / 308   & 11--4,643  & 10,200 & 308 / 308   & 69.1 / 758.7   & 70.9   & 2,370  & 1,005 : 42  & \textbf{95.99} / 42.41 & 58.82 \\
-\texttt{steam\_net}    & 11 / 242   & 12--931    & 2,806  & 242 / 242   & 326.5 / 3,015.4 & 172.8  & 1,747  & 837 : 146   & 85.15 / 47.91          & 61.32 \\
-\texttt{water\_net}    & 99 / 2,178 & 3--28,900  & 86,360 & 2,178 / 2,178 & 76.1 / 1,865.6 & 1,010.9 & 18,333 & 6,322 : 253 & \textbf{96.15} / 34.48 & 50.76 \\
-\texttt{ies\_egh}      & 13 / 286   & 44--2,013  & 6,443  & 286 / 286   & 213.2 / 4,766.8 & 281.4  & 3,375  & 1,103 : 107 & \textbf{91.16} / 32.68 & 48.11 \\
-\texttt{ies\_eh\_ehh}  & 14 / 308   & 25--1,321  & 4,704  & 308 / 308   & 405.9 / 7,421.8 & 457.2  & 3,767  & 1,308 : 158 & 89.22 / 34.72          & 49.99 \\
-\texttt{ies\_water}    & 6 / 132    & 25--1,464  & 3,613  & 132 / 132   & 92.9 / 2,787.2  & 78.5   & 1,487  & 295 : 26    & \textbf{91.90} / 19.84 & 32.63 \\
+\texttt{gas\_net}      & 36 / 792   & 4--4,643   & 10,200 & 792 / 792   & 43.4 / 528.6   & 118.8  & 3,590  & 1,425 : 37  & \textbf{97.47} / 39.69 & 56.41 \\
+\texttt{heat\_net}     & 38 / 836   & 3--931     & 3,737  & 836 / 836   & 203.9 / 3,234.4 & 487.0  & 5,425  & 3,512 : 204 & \textbf{94.51} / 64.74 & 76.84 \\
+\texttt{hydrogen\_net} & 14 / 308   & 11--4,643  & 10,200 & 308 / 308   & 57.0 / 711.2   & 66.2   & 2,370  & 1,004 : 44  & \textbf{95.80} / 42.36 & 58.75 \\
+\texttt{steam\_net}    & 11 / 242   & 12--931    & 2,806  & 242 / 242   & 312.5 / 3,070.2 & 169.8  & 1,747  & 837 : 150   & 84.80 / 47.91          & 61.23 \\
+\texttt{water\_net}    & 99 / 2,178 & 3--28,900  & 86,360 & 2,178 / 2,178 & 63.4 / 1,815.9 & 959.5 & 18,333 & 6,325 : 241 & \textbf{96.33} / 34.50 & 50.81 \\
+\texttt{ies\_egh}      & 13 / 286   & 44--2,013  & 6,443  & 286 / 286   & 200.3 / 4,724.9 & 273.8  & 3,375  & 1,110 : 95  & \textbf{92.12} / 32.89 & 48.47 \\
+\texttt{ies\_eh\_ehh}  & 14 / 308   & 25--1,321  & 4,704  & 308 / 308   & 378.1 / 7,266.8 & 436.3  & 3,767  & 1,309 : 147 & 89.90 / 34.75          & 50.12 \\
+\texttt{ies\_water}    & 6 / 132    & 25--1,464  & 3,613  & 132 / 132   & 92.8 / 2,759.0  & 72.5   & 1,487  & 284 : 31    & \textbf{90.16} / 19.10 & 31.52 \\
 \midrule
-\textbf{All 8 Classes} & \textbf{231 / 5,082} & \textbf{3--28,900} & \textbf{86,360} & \textbf{5,082 (100\%)} & \textbf{106.5 / 2,299.5} & \textbf{2,679.3} & \textbf{40,094} & \textbf{15,821 : 979} & \textbf{94.17 / 39.46} & \textbf{55.62} \\
+\textbf{All 8 Classes} & \textbf{231 / 5,082} & \textbf{3--28,900} & \textbf{86,360} & \textbf{5,082 (100\%)} & \textbf{100.6 / 2,288.6} & \textbf{2,584.0} & \textbf{40,094} & \textbf{15,806 : 949} & \textbf{94.34 / 39.42} & \textbf{55.61} \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -322,14 +322,14 @@ Activating Section~III completes dimension-balanced rank equilibration \eqref{eq
 \cmidrule(lr){4-5}\cmidrule(lr){6-11}
  & & & \textbf{Conv. / Def. $d$} & \textbf{Hyd. $p$ MAE} & \textbf{Obs. (ms)} & \textbf{Added (\%)} & \textbf{Conv. / Obs.} & \textbf{Hyd. $p$ MAE} & \textbf{Error Drop} & \textbf{Solve (s)} \\
 \midrule
-\texttt{gaslib\_4197} (Gas)          & 8,663  & 8     & No / 111   & 0.18621~bar & \textbf{10.3} & 111 (1.3\%)    & \textbf{Yes / Full} & \textbf{0.00022~bar} & $\mathbf{846\times}$   & 0.49 \\
-\texttt{dhn\_3g\_ml\_931} (3G Heat)  & 3,737  & 0     & No / 1,382 & 0.08777~bar & \textbf{5.8}  & 1,382 (37.0\%) & \textbf{Yes / Full} & \textbf{0.00081~bar} & $\mathbf{108\times}$   & 1.06 \\
-\texttt{h2\_gaslib4197} ($\text{H}_2$)& 8,663  & 7     & No / 95    & 0.18621~bar & \textbf{9.6}  & 95 (1.1\%)     & \textbf{Yes / Full} & \textbf{0.00086~bar} & $\mathbf{216\times}$   & 0.68 \\
-\texttt{steam\_dhn\_931} (Steam)$^\star$& 2,806  & 0     & No / 719   & 0.11321~MPa & \textbf{4.5}  & 719 (25.6\%)   & \textbf{Yes / Full} & \textbf{0.00784~MPa} & $\mathbf{14.4\times}$  & 1.06 \\
-\texttt{w\_57460} (Water 28.9k)      & 86,360 & 1,344 & No / 5,204 & 0.12498~bar & \textbf{61.0} & 5,217 (6.0\%)  & \textbf{Yes / Full} & \textbf{0.00004~bar} & $\mathbf{3{,}124\times}$ & 2.88 \\
-\texttt{egh\_2013} (IES-EGH)$^\dagger$ & 6,443  & 0     & No / 1,393 & 0.17106~bar & \textbf{11.5} & 1,393 (21.6\%) & \textbf{Yes / Full} & \textbf{0.00268~bar} & $\mathbf{63.8\times}$  & 0.71 \\
-\texttt{ies5\_1066} (IES-5C)$^\ddagger$& 3,197  & 48    & No / 550   & 0.22161~bar & \textbf{10.0} & 550 (17.2\%)   & \textbf{Yes / Full} & \textbf{0.00784~bar} & $\mathbf{28.3\times}$  & 2.70 \\
-\texttt{ew\_1464} (IES-EW)           & 3,613  & 89    & No / 350   & 0.16800~bar & \textbf{2.7}  & 351 (9.7\%)    & \textbf{Yes / Full} & \textbf{0.00898~bar} & $\mathbf{18.7\times}$  & 1.00 \\
+\texttt{gaslib\_4197} (Gas)          & 8,663  & 8     & No / 111   & 0.18621~bar & \textbf{10.3} & 111 (1.3\%)    & \textbf{Yes / Full} & \textbf{0.00022~bar} & $\mathbf{846\times}$   & 0.58 \\
+\texttt{dhn\_3g\_ml\_931} (3G Heat)  & 3,737  & 0     & No / 1,382 & 0.08777~bar & \textbf{5.8}  & 1,382 (37.0\%) & \textbf{Yes / Full} & \textbf{0.00081~bar} & $\mathbf{108\times}$   & 0.83 \\
+\texttt{h2\_gaslib4197} ($\text{H}_2$)& 8,663  & 7     & No / 95    & 0.18621~bar & \textbf{9.6}  & 95 (1.1\%)     & \textbf{Yes / Full} & \textbf{0.00086~bar} & $\mathbf{216\times}$   & 0.57 \\
+\texttt{steam\_dhn\_931} (Steam)$^\star$& 2,806  & 0     & No / 719   & 0.11321~MPa & \textbf{4.5}  & 719 (25.6\%)   & \textbf{Yes / Full} & \textbf{0.00784~MPa} & $\mathbf{14.4\times}$  & 0.97 \\
+\texttt{w\_57460} (Water 28.9k)      & 86,360 & 1,344 & No / 5,204 & 0.12498~bar & \textbf{61.0} & 5,217 (6.0\%)  & \textbf{Yes / Full} & \textbf{0.00004~bar} & $\mathbf{3{,}124\times}$ & 2.95 \\
+\texttt{egh\_2013} (IES-EGH)$^\dagger$ & 6,443  & 0     & No / 1,393 & 0.17106~bar & \textbf{11.5} & 1,393 (21.6\%) & \textbf{Yes / Full} & \textbf{0.00268~bar} & $\mathbf{63.8\times}$  & 0.70 \\
+\texttt{ies5\_1066} (IES-5C)$^\ddagger$& 3,197  & 48    & No / 550   & 0.22161~bar & \textbf{10.0} & 550 (17.2\%)   & \textbf{Yes / Full} & \textbf{0.00779~bar} & $\mathbf{28.4\times}$  & 2.12 \\
+\texttt{ew\_1464} (IES-EW)           & 3,613  & 89    & No / 350   & 0.16800~bar & \textbf{2.7}  & 351 (9.7\%)    & \textbf{Yes / Full} & \textbf{0.00899~bar} & $\mathbf{18.7\times}$  & 0.82 \\
 \bottomrule
 \multicolumn{11}{@{}l}{\footnotesize $^\dagger$\texttt{egh\_2013}: gas $p$ MAE shown (heat $p$ $0.08778 \to 0.00465$~bar, $T_s$ $0.198^\circ$C, AC $|V|$ $0.01569 \to 0.00486$~p.u., angle $4.67^\circ \to 0.61^\circ$). $^\ddagger$\texttt{ies5\_1066} (\texttt{ies5\_e300\_g135\_h225\_h2\_134\_w272}): $\text{H}_2$ $p$ shown (water/gas/heat $p$ drop $8.6\times$--$16.4\times$ to $0.011$--$0.014$~bar). $^\star$\texttt{steam\_dhn\_931}: 696 upwind-fragile enthalpy + 23 hydraulic anchors; enthalpy MAE $10.3$~kJ/kg (0.34\% relative). On \texttt{dhn\_3g\_ml\_931}, $T_s$ MAE is $0.180^\circ$C.}
 \end{tabular}
@@ -353,26 +353,26 @@ Table~\ref{tab:tsg_external} and Fig.~\ref{fig:tsg_base}(a) compare \textbf{Prop
 \cmidrule(lr){3-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-13}
  & & \textbf{Pri. MAE} & \textbf{Hyd. $p$} & \textbf{Time} & \textbf{Pri. MAE} & \textbf{Time} & \textbf{Pri. MAE} & \textbf{Time} & \textbf{TP:FP} & \textbf{Pri. MAE} & \textbf{Hyd. $p$} & \textbf{Time} \\
 \midrule
-\texttt{gaslib\_4197} (Gas, $p$ bar)              & 70 & 0.00269 & 0.00269 & 2.99  & \textbf{0.00007} & 1.42 & 0.00011 & 1.90 & \textbf{37:2}  & 0.00228$^\star$ & 0.00228$^\star$ & 4.35 \\
-\texttt{dhn\_3g\_ml\_931} (3G, $T_s\,^\circ$C; bar)& 70 & 0.1443  & 0.3497  & 5.41  & 1.6204  & 3.26 & 0.8289  & 5.46 & \textbf{54:3}  & \textbf{0.1282} & \textbf{0.00079} & 4.43 \\
-\texttt{dhn\_5g\_mm\_221} (5G, $T_s\,^\circ$C; bar)$^\dagger$ & 52 & \textbf{0.3068} & 0.2338 & 2.37 & 4.7096 & 1.91 & 3.1347 & 2.43 & 34:12 & 1.4175$^\ddagger$ & \textbf{0.00804} & 3.51 \\
-\texttt{h2\_gaslib4197} ($\text{H}_2$, $p$ bar)   & 70 & 0.00114 & 0.00114 & 2.62  & 0.00103 & 2.31 & 0.00080 & 3.01 & \textbf{42:0}  & \textbf{0.00078}$^\star$ & \textbf{0.00078}$^\star$ & 3.85 \\
-\texttt{steam\_dhn\_931} (Stm, $h$ kJ/kg; MPa)    & 70 & \textbf{9.05} & 0.00075 & 1.57 & 58.45 & 2.05 & 47.32 & 3.12 & \textbf{29:3}  & 9.29    & \textbf{0.00074} & 3.54 \\
-\texttt{steam\_gaslib582} (Stm, $h$ kJ/kg; MPa)   & 70 & 8.03    & 0.1053  & 4.96  & 122.26  & 2.56 & 116.23  & 3.06 & \textbf{41:12} & \textbf{6.14} & \textbf{0.00027} & 4.68 \\
-\texttt{w\_57460} (Water 28.9k, $p$ bar)          & 70 & 0.00025 & 0.00025 & 24.10 & 0.00013 & 7.26 & \textbf{0.00010} & 7.81 & \textbf{26:0}  & 0.00011 & 0.00011 & \textbf{6.83} \\
-\texttt{egh\_e500\_g582\_h931} (EGH, $T_s$; $p_h$) & 70 & 0.1329  & 0.02424 & 12.17 & 0.4165  & 11.95 & 0.2721 & 17.64 & \textbf{28:0}  & \textbf{0.1192} & \textbf{0.00069} & \textbf{6.00} \\
-\texttt{ies\_e118\_g\_h2\_h} (4C, $T_s$; $p_g$)   & 70 & 0.1256  & 0.03543 & 8.24  & 0.1419  & 12.63 & 0.2004 & 10.46 & \textbf{33:7}  & \textbf{0.1205} & \textbf{0.00132} & \textbf{9.74} \\
-\texttt{ew\_activsg500\_ky4} (EW, $p_w$ bar)      & 70 & 0.01783 & 0.01783 & 2.82  & 0.04400 & 5.41 & 0.01752 & 7.49 & \textbf{25:1}  & \textbf{0.00898} & \textbf{0.00898} & \textbf{3.72} \\
+\texttt{gaslib\_4197} (Gas, $p$ bar)              & 70 & 0.00269 & 0.00269 & 2.99  & \textbf{0.00007} & 1.42 & 0.00011 & 1.90 & \textbf{38:1}  & 0.00228$^\star$ & 0.00228$^\star$ & 4.44 \\
+\texttt{dhn\_3g\_ml\_931} (3G, $T_s\,^\circ$C; bar)& 70 & 0.1443  & 0.3497  & 5.41  & 1.6204  & 3.26 & 0.8289  & 5.46 & \textbf{54:3}  & \textbf{0.1282} & \textbf{0.00079} & 4.56 \\
+\texttt{dhn\_5g\_mm\_221} (5G, $T_s\,^\circ$C; bar)$^\dagger$ & 52 & \textbf{0.3068} & 0.2338 & 2.37 & 4.7096 & 1.91 & 3.1347 & 2.43 & 34:12 & 1.4175$^\ddagger$ & \textbf{0.00804} & 3.47 \\
+\texttt{h2\_gaslib4197} ($\text{H}_2$, $p$ bar)   & 70 & 0.00114 & 0.00114 & 2.62  & 0.00103 & 2.31 & 0.00080 & 3.01 & \textbf{42:0}  & \textbf{0.00078}$^\star$ & \textbf{0.00078}$^\star$ & 3.99 \\
+\texttt{steam\_dhn\_931} (Stm, $h$ kJ/kg; MPa)    & 70 & \textbf{9.05} & 0.00075 & 1.57 & 58.45 & 2.05 & 47.32 & 3.12 & \textbf{29:3}  & 9.29    & \textbf{0.00074} & 3.57 \\
+\texttt{steam\_gaslib582} (Stm, $h$ kJ/kg; MPa)   & 70 & 8.03    & 0.1053  & 4.96  & 122.26  & 2.56 & 116.23  & 3.06 & \textbf{41:12} & \textbf{6.14} & \textbf{0.00026} & 4.48 \\
+\texttt{w\_57460} (Water 28.9k, $p$ bar)          & 70 & 0.00025 & 0.00025 & 24.10 & 0.00013 & 7.26 & \textbf{0.00010} & 7.81 & \textbf{26:0}  & 0.00011 & 0.00011 & \textbf{7.21} \\
+\texttt{egh\_e500\_g582\_h931} (EGH, $T_s$; $p_h$) & 70 & 0.1329  & 0.02424 & 12.17 & 0.4165  & 11.95 & 0.2721 & 17.64 & \textbf{28:0}  & \textbf{0.1192} & \textbf{0.00069} & \textbf{6.12} \\
+\texttt{ies\_e118\_g\_h2\_h} (4C, $T_s$; $p_g$)   & 70 & 0.1256  & 0.03543 & 8.24  & 0.1419  & 12.63 & 0.2004 & 10.46 & \textbf{33:7}  & \textbf{0.1205} & \textbf{0.00132} & \textbf{9.98} \\
+\texttt{ew\_activsg500\_ky4} (EW, $p_w$ bar)      & 70 & 0.01783 & 0.01783 & 2.82  & 0.04400 & 5.41 & 0.01752 & 7.49 & \textbf{25:1}  & \textbf{0.00879} & \textbf{0.00879} & \textbf{3.22} \\
 \midrule
-\textbf{10-Case Aggregate} & \textbf{682} & 1.28$\times$ & 93.9$\times$ & 67.2 & 5.43$\times$ & 50.8 & 4.06$\times$ & 62.4 & \textbf{349:40} & \textbf{1.00$\times$} & \textbf{1.00$\times$} & \textbf{50.6} \\
+\textbf{10-Case Aggregate} & \textbf{682} & 1.27$\times$ & 94.7$\times$ & 67.2 & 5.44$\times$ & 50.8 & 4.06$\times$ & 62.4 & \textbf{350:39} & \textbf{1.00$\times$} & \textbf{1.00$\times$} & \textbf{51.0} \\
 \bottomrule
-\multicolumn{13}{@{}l}{\footnotesize Time in s. B1 yields 298:242 TP:FP (55.2\%) and $\max\|\bm{c}\|_\infty = 8.49\times 10^{-2}$ vs. Proposed 349:40 (89.7\%) and $9.40\times 10^{-7}$. Retaining high-leverage outliers under soft reweighting leaves B2/B3 with $\max\|\bm{c}\|_\infty$ up to $7.81\times 10^{-3}$ / $5.55\times 10^{-3}$ on 4/3 of the 10 systems. Ratios are arithmetic means vs. Proposed (geom./med.: B1 pri. $1.11\times$/$1.15\times$, hyd. $11.5\times$/$14.6\times$; B2 $2.36\times$/$3.41\times$; B3 $1.85\times$/$2.08\times$). $^\star$Sub-0.11~mbar median/P95; temporal re-anchor \eqref{eq:crit_alarm} cuts MAE to $0.000138$/$0.000074$~bar. $^\dagger$SC3 $N{-}1$; $^\ddagger$median $T_s$ error $0.118^\circ$C (P90 $0.514^\circ$C).}
+\multicolumn{13}{@{}l}{\footnotesize Time in s. B1 yields 298:242 TP:FP (55.2\%) and $\max\|\bm{c}\|_\infty = 8.49\times 10^{-2}$ vs. Proposed 350:39 (90.0\%) and $7.27\times 10^{-7}$. Retaining high-leverage outliers under soft reweighting leaves B2/B3 with $\max\|\bm{c}\|_\infty$ up to $7.81\times 10^{-3}$ / $5.55\times 10^{-3}$ on 4/3 of the 10 systems. Ratios are arithmetic means vs. Proposed (geom./med.: B1 pri. $1.11\times$/$1.15\times$, hyd. $11.5\times$/$14.6\times$; B2 $2.35\times$/$3.41\times$; B3 $1.85\times$/$2.10\times$). $^\star$Sub-0.11~mbar median/P95; temporal re-anchor \eqref{eq:crit_alarm} cuts MAE to $0.000138$/$0.000074$~bar. $^\dagger$SC3 $N{-}1$; $^\ddagger$median $T_s$ error $0.118^\circ$C (P90 $0.514^\circ$C).}
 \end{tabular}
 \end{table*}
 
-Relative to nodal B1, Proposed reduces mean hydraulic pressure MAE by $93.9\times$ (geom. $11.5\times$, med. $14.6\times$), including $442.6\times$ on \texttt{dhn\_3g\_ml\_931}, $397.5\times$ on \texttt{steam\_gaslib582}, and $26.8\times$--$35.2\times$ on 5G heating and coupled IES. Balance residuals drop by five orders of magnitude ($8.49\times 10^{-2} \to 9.40\times 10^{-7}$), FP falls by $6.05\times$ (242 vs. 40), and total runtime drops by 32.8\% ($3.53\times$ faster on 28.9k \texttt{w\_57460}). On \texttt{dhn\_5g\_mm\_221} (SC3 $N{-}1$), the pipe outage leaves four terminal branches nearly stagnant with minimal local temperature redundancy; two healthy supply-temperature gauges among those four dead-end nodes (\texttt{heat\_n192}--\texttt{heat\_n195}) are falsely deleted during stagnant-flow reversal (2 of the 12 FPs), pulling those four nodes to $27.23^\circ$C and causing 80.1\% of arithmetic MAE while 90\% of nodes stay within $0.51^\circ$C (median $0.118^\circ$C). In the same case, B1 omits hydraulic balance enforcement and does not delete those two local probes, keeping $T_s$ near local readings ($0.3068^\circ$C), yet B1 suffers $29.1\times$ higher pressure MAE ($0.2338$ vs. $0.00804$~bar) and fails to converge on all 8 related 3G/4G/5G heating grids ($T_s$ MAE $7.55$--$7.57^\circ$C vs. Proposed 8/8 convergence at $0.082$--$0.159^\circ$C median).
+Relative to nodal B1, Proposed reduces mean hydraulic pressure MAE by $94.7\times$ (geom. $11.5\times$, med. $14.6\times$), including $442.6\times$ on \texttt{dhn\_3g\_ml\_931}, $405.0\times$ on \texttt{steam\_gaslib582}, and $26.8\times$--$35.2\times$ on 5G heating and coupled IES. Balance residuals drop by five orders of magnitude ($8.49\times 10^{-2} \to 7.27\times 10^{-7}$), FP falls by $6.21\times$ (242 vs. 39), and total runtime drops by 24.1\% ($3.34\times$ faster on 28.9k \texttt{w\_57460}). On \texttt{dhn\_5g\_mm\_221} (SC3 $N{-}1$), the pipe outage leaves four terminal branches nearly stagnant with minimal local temperature redundancy; two healthy supply-temperature gauges among those four dead-end nodes (\texttt{heat\_n192}--\texttt{heat\_n195}) are falsely deleted during stagnant-flow reversal (2 of the 12 FPs), pulling those four nodes to $27.23^\circ$C and causing 80.1\% of arithmetic MAE while 90\% of nodes stay within $0.51^\circ$C (median $0.118^\circ$C). In the same case, B1 omits hydraulic balance enforcement and does not delete those two local probes, keeping $T_s$ near local readings ($0.3068^\circ$C), yet B1 suffers $29.1\times$ higher pressure MAE ($0.2338$ vs. $0.00804$~bar) and fails to converge on all 8 related 3G/4G/5G heating grids ($T_s$ MAE $7.55$--$7.57^\circ$C vs. Proposed 8/8 convergence at $0.082$--$0.159^\circ$C median).
 
-Relative to warm-started B2 and B3, Proposed yields the lowest total runtime (50.6 vs. 50.8/62.4~s) and runs $1.07\times$--$2.94\times$ faster on all three coupled IES. Its primary state error is lower across arithmetic, geometric, and median ratios ($5.43\times$/$2.36\times$/$3.41\times$ for B2; $4.06\times$/$1.85\times$/$2.08\times$ for B3), with $5.1\times$--$19.9\times$ lower errors on steam and heating and $1.18\times$--$4.90\times$ lower errors on coupled IES. In addition, because soft reweighting retains corrupted high-leverage meters that pull against nodal and conversion equalities, B2 still leaves $\max\|\bm{c}\|_\infty$ up to $7.81\times 10^{-3}$ on 4/10 systems (\texttt{dhn\_3g\_ml\_931}, \texttt{steam\_dhn\_931}, \texttt{dhn\_5g\_mm\_221}, \texttt{egh\_2013}) and B3 leaves up to $5.55\times 10^{-3}$ on 3/10 systems, whereas Proposed satisfies $\max\|\bm{c}\|_\infty \le 9.40\times 10^{-7}$ across all 10 systems. On \texttt{gaslib\_4197}, B2 and B3 achieve lower raw arithmetic MAE ($0.00007$--$0.00011$ vs. $0.00228$~bar) because soft M-estimators can assign a tiny positive weight to the corrupted degree-1 critical gauge \texttt{gas\_n995} without losing rank, whereas hard rank-preserving deletion cannot remove it; enabling optional temporal re-anchoring \eqref{eq:crit_alarm} addresses this trade-off and lowers Proposed MAE to $0.000138$~bar. In Table~\ref{tab:tsg_decoupled}, Proposed runs $2.34\times$--$2.42\times$ faster than sequential decoupled B4 across the three coupled IES (19.92 vs. 47.54~s), lowers \texttt{ew\_1464} AC $|V|$ MAE by 31.8\%, and enforces cross-carrier balances directly without alternating lag or fixed-direction radial SOCP limits \cite{chen2021socp_eh,zhang2022partitional}. On \texttt{egh\_2013}, pooling all carriers into one joint $m_{\mathrm{eff}}$ raises $\tau_{\mathrm{scale}}$ slightly and leaves mean AC $|V|$ MAE at $0.00062$ vs. $0.00028$~p.u. (median $0.00035$~p.u.), while achieving 28:0 zero-FP screening and a $2.36\times$ speedup; computing $m_{\mathrm{eff}}$ per energy carrier is a direct alternative when electrical precision is prioritized over joint FWER control.
+Relative to warm-started B2 and B3, Proposed matches B2 and beats B3 in total runtime (51.0 vs. 50.8/62.4~s) and runs $1.05\times$--$2.88\times$ faster on all three coupled IES. Its primary state error is lower across arithmetic, geometric, and median ratios ($5.44\times$/$2.35\times$/$3.41\times$ for B2; $4.06\times$/$1.85\times$/$2.10\times$ for B3), with $5.1\times$--$19.9\times$ lower errors on steam and heating and $1.18\times$--$5.01\times$ lower errors on coupled IES. In addition, because soft reweighting retains corrupted high-leverage meters that pull against nodal and conversion equalities, B2 still leaves $\max\|\bm{c}\|_\infty$ up to $7.81\times 10^{-3}$ on 4/10 systems (\texttt{dhn\_3g\_ml\_931}, \texttt{steam\_dhn\_931}, \texttt{dhn\_5g\_mm\_221}, \texttt{egh\_2013}) and B3 leaves up to $5.55\times 10^{-3}$ on 3/10 systems, whereas Proposed satisfies $\max\|\bm{c}\|_\infty \le 7.27\times 10^{-7}$ across all 10 systems. On \texttt{gaslib\_4197}, B2 and B3 achieve lower raw arithmetic MAE ($0.00007$--$0.00011$ vs. $0.00228$~bar) because soft M-estimators can assign a tiny positive weight to the corrupted degree-1 critical gauge \texttt{gas\_n995} without losing rank, whereas hard rank-preserving deletion cannot remove it; enabling optional temporal re-anchoring \eqref{eq:crit_alarm} addresses this trade-off and lowers Proposed MAE to $0.000138$~bar. In Table~\ref{tab:tsg_decoupled}, Proposed runs $2.39\times$--$2.76\times$ faster than sequential decoupled B4 across the three coupled IES (19.32 vs. 47.54~s), lowers \texttt{ew\_1464} AC $|V|$ MAE by 28.8\%, and enforces cross-carrier balances directly without alternating lag or fixed-direction radial SOCP limits \cite{chen2021socp_eh,zhang2022partitional}. On \texttt{egh\_2013}, pooling all carriers into one joint $m_{\mathrm{eff}}$ raises $\tau_{\mathrm{scale}}$ slightly and leaves mean AC $|V|$ MAE at $0.00062$ vs. $0.00028$~p.u. (median $0.00035$~p.u.), while achieving 28:0 zero-FP screening and a $2.42\times$ speedup; computing $m_{\mathrm{eff}}$ per energy carrier is a direct alternative when electrical precision is prioritized over joint FWER control.
 
 \begin{table}[!t]
 \centering
@@ -385,11 +385,11 @@ Relative to warm-started B2 and B3, Proposed yields the lowest total runtime (50
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
  & $|V|$ / Fluid MAE & Time (s) & $|V|$ / Fluid MAE & Time (s) & \\
 \midrule
-\texttt{egh\_2013} (EGH)   & 0.00028 / 0.1192$^\circ$C & 14.83 & 0.00062 / \textbf{0.1192}$^\circ$C & \textbf{6.29} & \textbf{2.36$\times$} \\
-\texttt{ies\_4c} (4C)      & 0.00101 / 0.1200$^\circ$C & 23.83 & 0.00104 / 0.1205$^\circ$C          & \textbf{9.84} & \textbf{2.42$\times$} \\
-\texttt{ew\_1464} (EW)     & 0.00066 / 0.00909~bar     & 8.88  & \textbf{0.00045} / \textbf{0.00898}~bar & \textbf{3.79} & \textbf{2.34$\times$} \\
+\texttt{egh\_2013} (EGH)   & 0.00028 / 0.1192$^\circ$C & 14.83 & 0.00062 / \textbf{0.1192}$^\circ$C & \textbf{6.12} & \textbf{2.42$\times$} \\
+\texttt{ies\_4c} (4C)      & 0.00101 / 0.1200$^\circ$C & 23.83 & 0.00103 / 0.1205$^\circ$C          & \textbf{9.98} & \textbf{2.39$\times$} \\
+\texttt{ew\_1464} (EW)     & 0.00066 / 0.00909~bar     & 8.88  & \textbf{0.00047} / \textbf{0.00879}~bar & \textbf{3.22} & \textbf{2.76$\times$} \\
 \midrule
-\textbf{3-System Total}    & ---                       & 47.54 & ---                                 & \textbf{19.92} & \textbf{2.39$\times$} \\
+\textbf{3-System Total}    & ---                       & 47.54 & ---                                 & \textbf{19.32} & \textbf{2.46$\times$} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -402,7 +402,7 @@ Relative to warm-started B2 and B3, Proposed yields the lowest total runtime (50
 \end{figure*}
 
 \subsection{Ablation, Hydro-Thermal Decoupling Gains, and Scalability}
-Table~\ref{tab:tsg_ablation} and Fig.~\ref{fig:tsg_ablation}(a) evaluate four incremental stages across the 10 severe test cases. Replacing nodal potentials with the inverse pipe equation \eqref{eq:mixed_pipe_law}--\eqref{eq:exact_retract} (A0 $\to$ A1) cuts FP by 82.2\% (242 to 43) and halves runtime ($67.2 \to 33.4$~s, $-50.3\%$). Adding BFS hydro-thermal equality enforcement \eqref{eq:cauchy_soften}--\eqref{eq:alm_dual} (A1 $\to$ A2) lowers worst balance residual by 3.7 orders of magnitude ($3.88\times 10^{-2} \to 7.16\times 10^{-6}$, median $1.30\times 10^{-7}$) at 3.6~s overhead. Adding physical-unit outlier screening \eqref{eq:gnc_cauchy} (A2 $\to$ A3) detects 12 more cross-carrier faults (89.72\% precision) and drives residuals on all 10 networks below $10^{-6}$ ($9.40\times 10^{-7}$).
+Table~\ref{tab:tsg_ablation} and Fig.~\ref{fig:tsg_ablation}(a) evaluate four incremental stages across the 10 severe test cases. Replacing nodal potentials with the inverse pipe equation \eqref{eq:mixed_pipe_law}--\eqref{eq:exact_retract} (A0 $\to$ A1) cuts FP by 82.2\% (242 to 43) and halves runtime ($67.2 \to 33.4$~s, $-50.3\%$). Adding BFS hydro-thermal equality enforcement \eqref{eq:cauchy_soften}--\eqref{eq:alm_dual} (A1 $\to$ A2) lowers worst balance residual by 3.7 orders of magnitude ($3.88\times 10^{-2} \to 7.16\times 10^{-6}$, median $1.30\times 10^{-7}$) at 3.6~s overhead. Adding physical-unit outlier screening \eqref{eq:gnc_cauchy} (A2 $\to$ A3) detects 13 more cross-carrier faults (89.97\% precision) and drives residuals on all 10 networks below $10^{-6}$ ($7.27\times 10^{-7}$).
 
 Fig.~\ref{fig:tsg_ablation}(b) reports parameter sensitivity. Sweeping $q_s/f_{\mathrm{typ}}$ across five decades ($10^{-8}$--$10^{-3}$) holds 4/4 convergence and 148 TP (94.9\%--96.1\% precision), and sweeping $\varepsilon_q$ across four decades ($10^{-6}$--$10^{-2}$) keeps 3/3 convergence and 117--118 TP. Across 20 Monte Carlo seeds on four carriers (80 flat-start runs), all 80 converge with full rank (\texttt{gaslib\_4197} $0.00036 \pm 0.00020$~bar; \texttt{dhn\_3g\_ml\_931} $0.137 \pm 0.005^\circ$C; \texttt{steam\_dhn\_931} $5.07 \pm 0.43$~kJ/kg; \texttt{egh\_2013} $0.137 \pm 0.004^\circ$C).
 
@@ -418,7 +418,7 @@ Fig.~\ref{fig:tsg_ablation}(b) reports parameter sensitivity. Sweeping $q_s/f_{\
 A0: Nodal + $3\sigma$ (No ALM) & 298 : 242 & 55.19 & 67.2 & $8.49\times 10^{-2}$ & $1.68\times 10^{-2}$ \\
 A1: + Inverse Pipe Law         & 335 : 43  & 88.62 & \textbf{33.4} & $3.88\times 10^{-2}$ & $2.62\times 10^{-4}$ \\
 A2: + BFS Balance ALM          & 337 : 43  & 88.68 & 37.0 & $7.16\times 10^{-6}$ & $\mathbf{1.30\times 10^{-7}}$ \\
-A3: + Unit Isolation (Full)    & \textbf{349 : 40} & \textbf{89.72} & 50.6 & $\mathbf{9.40\times 10^{-7}}$ & $\mathbf{1.30\times 10^{-7}}$ \\
+A3: + Unit Isolation (Full)    & \textbf{350 : 39} & \textbf{89.97} & 51.0 & $\mathbf{7.27\times 10^{-7}}$ & $\mathbf{1.44\times 10^{-7}}$ \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -430,7 +430,7 @@ A3: + Unit Isolation (Full)    & \textbf{349 : 40} & \textbf{89.72} & 50.6 & $\m
 \label{fig:tsg_ablation}
 \end{figure*}
 
-Table~\ref{tab:tsg_sparse} and Table~\ref{tab:tsg_eq_comp} report sparse matrix density, BFS freezing ($1 - |\mathcal{S}|/n$), and scaling up to 86,360 states under \texttt{E4} (1,352-node \texttt{opendhn\_verbier\_1352} also reaches 51:0 TP:FP, $0.00051$~bar, and $0.141^\circ$C in 4.32~s). Upper-triangular normal matrices hold 2.71--3.82 nonzeros/state on large fluid networks and 5.04--6.00/state on coupled IES. Across all 231 models, median solve time scales as $O(n^{0.56})$ (Fig.~\ref{fig:tsg_base}(b)): 86,360-state \texttt{w\_57460} solves in 7.64~s and 6,443-state \texttt{egh\_2013} in 5.99~s. Sparse BFS freezes 49.8\%--49.9\% of temperature states on 3G/4G heating, 33.2\% of enthalpy states on \texttt{steam\_931}, and 28.9\%--37.0\% on 3-/4-carrier IES. In Table~\ref{tab:tsg_eq_comp}, uniform $10^8$ penalties fail on 3/4 systems (residual up to $1.41\times 10^{-3}$). Cauchy-softened BFS projection reaches 4/4 convergence ($2.3\times 10^{-9}$--$3.9\times 10^{-7}$), prevents thermal drift, and trims ALM time by 17\%--31\% relative to full-space ALM.
+Table~\ref{tab:tsg_sparse} and Table~\ref{tab:tsg_eq_comp} report sparse matrix density, BFS freezing ($1 - |\mathcal{S}|/n$), and scaling up to 86,360 states under \texttt{E4} (1,352-node \texttt{opendhn\_verbier\_1352} also reaches 51:0 TP:FP, $0.00013$~bar, and $0.119^\circ$C in 4.27~s). Upper-triangular normal matrices hold 2.71--3.82 nonzeros/state on large fluid networks and 5.04--6.00/state on coupled IES. Across all 231 models, median solve time scales as $O(n^{0.55})$ (Fig.~\ref{fig:tsg_base}(b)): 86,360-state \texttt{w\_57460} solves in 7.21~s and 6,443-state \texttt{egh\_2013} in 6.12~s. Sparse BFS freezes 49.8\%--49.9\% of temperature states on 3G/4G heating, 33.2\% of enthalpy states on \texttt{steam\_931}, and 28.9\%--37.0\% on 3-/4-carrier IES. In Table~\ref{tab:tsg_eq_comp}, uniform $10^8$ penalties fail on 3/4 systems (residual up to $1.41\times 10^{-3}$). Cauchy-softened BFS projection reaches 4/4 convergence ($1.0\times 10^{-7}$--$2.5\times 10^{-7}$), prevents thermal drift, and trims ALM time by 20\%--49\% relative to full-space ALM.
 
 \begin{table*}[!t]
 \centering
@@ -441,17 +441,17 @@ Table~\ref{tab:tsg_sparse} and Table~\ref{tab:tsg_eq_comp} report sparse matrix 
 \toprule
 \textbf{System (Class)} & \textbf{States $n$} & \textbf{Meas. $m$} & \textbf{$\mathrm{nnz}(\bm{H})$} & \textbf{$\mathrm{nnz}(\bm{G}_{\mathrm{up}})$} & \textbf{BFS (\%)} & \textbf{ALM (ms)} & \textbf{Solve (s)$^\ddagger$} & \textbf{Physical State MAE (TP:FP)} \\
 \midrule
-\texttt{w\_57460} (Water)       & 86,360 & 140,372 & 234.5k & 258.7k & 0.0$^\dagger$ & 0.0$^\dagger$   & 7.64  & $p_{\mathrm{wt}} = 0.00011$~bar (26:0) \\
-\texttt{bwsn\_net2} (Water)     & 26,845 & 43,456  & 66.8k  & 72.8k  & 0.0$^\dagger$ & 0.0$^\dagger$   & 19.53 & $p_{\mathrm{wt}} = 0.00282$~bar (27:0) \\
-\texttt{scigrid\_eu} (Gas)      & 10,200 & 17,071  & 33.5k  & 39.0k  & 0.0           & 380.5 & 3.20  & $p_{\mathrm{gas}} = 0.00018$~bar (34:0) \\
-\texttt{h2\_scigrid} ($\text{H}_2$) & 10,200 & 17,125 & 33.5k & 39.0k  & 0.0$^\dagger$ & 0.0$^\dagger$   & 1.81  & $p_{\mathrm{h_2}} = 0.00010$~bar (28:1) \\
-\texttt{egh\_2013} (IES-EGH)    & 6,443  & 12,932  & 42.3k  & 38.7k  & \textbf{28.9} & 324.6 & 5.99  & $|V|=0.00062$, $p_g=0.00015$, $T_s=0.119^\circ$C (28:0) \\
-\texttt{ies\_4c} (IES-EHH)      & 4,704  & 8,680   & 22.5k  & 27.3k  & \textbf{37.0} & 289.9 & 9.79  & $|V|=0.00058$, $p_g=0.00024$, $T_s=0.120^\circ$C (33:7) \\
-\texttt{ew\_1464} (IES-EW)      & 3,613  & 7,868   & 23.0k  & 18.2k  & 0.0           & 659.1 & 3.79  & $|V|=0.00045$, $p_{\mathrm{wt}}=0.00898$~bar (25:1) \\
-\texttt{dhn\_931} (3G Heat)     & 3,737  & 6,541   & 18.9k  & 14.3k  & \textbf{49.8} & 163.7 & 4.52  & $p_{\mathrm{ht}}=0.00079$~bar, $T_s=0.128^\circ$C (54:3) \\
-\texttt{steam\_931} (Steam)     & 2,806  & 4,924   & 14.1k  & 10.1k  & \textbf{33.2} & 146.5 & 3.59  & $p_{\mathrm{st}}=0.00074$~MPa, $h=9.29$~kJ/kg (29:3) \\
+\texttt{w\_57460} (Water)       & 86,360 & 140,372 & 234.5k & 258.7k & 0.0$^\dagger$ & 0.0$^\dagger$   & 7.21  & $p_{\mathrm{wt}} = 0.00011$~bar (26:0) \\
+\texttt{bwsn\_net2} (Water)     & 26,845 & 43,456  & 66.8k  & 72.8k  & 0.0           & 1,929.2         & 14.70 & $p_{\mathrm{wt}} = 0.00274$~bar (26:0) \\
+\texttt{scigrid\_eu} (Gas)      & 10,200 & 17,071  & 33.5k  & 39.0k  & 0.0           & 340.9 & 3.22  & $p_{\mathrm{gas}} = 0.00012$~bar (34:0) \\
+\texttt{h2\_scigrid} ($\text{H}_2$) & 10,200 & 17,125 & 33.5k & 39.0k  & 0.0           & 254.0           & 1.86  & $p_{\mathrm{h_2}} = 0.00010$~bar (28:1) \\
+\texttt{egh\_2013} (IES-EGH)    & 6,443  & 12,932  & 42.3k  & 38.7k  & \textbf{28.9} & 272.5 & 6.12  & $|V|=0.00062$, $p_g=0.00015$, $T_s=0.119^\circ$C (28:0) \\
+\texttt{ies\_4c} (IES-EHH)      & 4,704  & 8,680   & 22.5k  & 27.3k  & \textbf{37.0} & 187.5 & 9.98  & $|V|=0.00103$, $p_g=0.00132$, $T_s=0.121^\circ$C (33:7) \\
+\texttt{ew\_1464} (IES-EW)      & 3,613  & 7,868   & 23.0k  & 18.2k  & 0.0           & 325.4 & 3.22  & $|V|=0.00047$, $p_{\mathrm{wt}}=0.00879$~bar (25:1) \\
+\texttt{dhn\_931} (3G Heat)     & 3,737  & 6,541   & 18.9k  & 14.3k  & \textbf{49.8} & 132.6 & 4.56  & $p_{\mathrm{ht}}=0.00079$~bar, $T_s=0.128^\circ$C (54:3) \\
+\texttt{steam\_931} (Steam)     & 2,806  & 4,924   & 14.1k  & 10.1k  & \textbf{33.2} & 102.8 & 3.57  & $p_{\mathrm{st}}=0.00074$~MPa, $h=9.29$~kJ/kg (29:3) \\
 \bottomrule
-\multicolumn{9}{@{}l}{\footnotesize $^\dagger$Already satisfies $\|\bm{c}\|_\infty < 5\times 10^{-6}$ after primary solve; ALM skipped ($0.0$~ms). Init time: 0.09--2.17~s. $^\ddagger$Standalone profiling pass ($<5\%$ variance vs. Table~\ref{tab:tsg_external}). Units: $|V|$ in p.u., $p_g$ in bar.}
+\multicolumn{9}{@{}l}{\footnotesize $^\dagger$Already satisfies $\|\bm{c}\|_\infty < 5\times 10^{-6}$ after primary solve; ALM skipped ($0.0$~ms). Init time: 0.09--2.19~s. $^\ddagger$Standalone profiling pass ($<5\%$ variance vs. Table~\ref{tab:tsg_external}). Units: $|V|$ in p.u., $p_g$ in bar.}
 \end{tabular}
 \end{table*}
 
@@ -466,10 +466,10 @@ Table~\ref{tab:tsg_sparse} and Table~\ref{tab:tsg_eq_comp} report sparse matrix 
 \cmidrule(lr){2-3}\cmidrule(lr){5-7}
  & Conv. & $\max\|\bm{c}\|_\infty$ & ALM (ms) & Frozen & ALM (ms) & $\max\|\bm{c}\|_\infty$ \\
 \midrule
-\texttt{dhn\_931}      & No  & $6.39\times 10^{-6}$ & 237.8 & \textbf{49.8\%} & \textbf{163.7} & $\mathbf{1.04\times 10^{-7}}$ \\
-\texttt{verbier\_1352} & No  & $8.47\times 10^{-5}$ & 266.8 & \textbf{49.9\%} & \textbf{220.6} & $\mathbf{2.28\times 10^{-7}}$ \\
-\texttt{steam\_931}    & No  & $1.41\times 10^{-3}$ & 203.3 & \textbf{33.2\%} & \textbf{146.5} & $\mathbf{2.28\times 10^{-9}}$ \\
-\texttt{egh\_2013}     & Yes & $1.10\times 10^{-5}$ & 339.3 & \textbf{28.9\%} & \textbf{324.6} & $\mathbf{3.87\times 10^{-7}}$ \\
+\texttt{dhn\_931}      & No  & $6.39\times 10^{-6}$ & 237.8 & \textbf{49.8\%} & \textbf{132.6} & $\mathbf{1.08\times 10^{-7}}$ \\
+\texttt{verbier\_1352} & No  & $8.47\times 10^{-5}$ & 266.8 & \textbf{49.9\%} & \textbf{183.3} & $\mathbf{1.01\times 10^{-7}}$ \\
+\texttt{steam\_931}    & No  & $1.41\times 10^{-3}$ & 203.3 & \textbf{33.2\%} & \textbf{102.8} & $\mathbf{2.49\times 10^{-7}}$ \\
+\texttt{egh\_2013}     & Yes & $1.10\times 10^{-5}$ & 339.3 & \textbf{28.9\%} & \textbf{272.5} & $\mathbf{1.44\times 10^{-7}}$ \\
 \bottomrule
 \end{tabular}
 \end{table}

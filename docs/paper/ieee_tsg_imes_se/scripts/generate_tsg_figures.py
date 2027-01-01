@@ -19,7 +19,7 @@ R2_PATH = BASE_DIR / "data" / "tsg_round2_experiments.json"
 FIG_DIR = BASE_DIR / "figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 SCRATCH = Path(r"C:\Users\ems\.gemini\antigravity\brain\864319bc-4f43-41ea-a79d-67f58e1a2607\scratch")
-RAW_JSONL = SCRATCH / "results_model_441_serial_r118_final.jsonl"
+RAW_JSONL = SCRATCH / "results_model_441_serial_ff14fbe_merged.jsonl"
 
 plt.rcParams.update({
     "font.family": "serif",
@@ -160,8 +160,9 @@ def make_fig2_8cat_benchmark(exp: dict, r2: dict) -> None:
     w = 0.36
     ax1.bar(x - w / 2, prec, w, color=C_TEAL, edgecolor="#0E6251", lw=0.55, label="BDR Precision (%)")
     ax1.bar(x + w / 2, f1, w, color=C_BLUE, alpha=0.84, edgecolor=C_NAVY, lw=0.55, label="Detectable BDR F1 (%)")
-    ax1.axhline(94.17, color="#0B5345", ls="--", lw=0.8, alpha=0.75)
-    ax1.text(7.4, 104.0, "Overall Mean: 94.2%", ha="right", va="bottom", fontsize=6.1, color="#0B5345", fontweight="bold",
+    ov_prec = exp["part1_231_summary"]["overall"]["prec_pct"]
+    ax1.axhline(ov_prec, color="#0B5345", ls="--", lw=0.8, alpha=0.75)
+    ax1.text(7.4, 104.0, f"Overall Mean: {ov_prec:.1f}%", ha="right", va="bottom", fontsize=6.1, color="#0B5345", fontweight="bold",
              bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="#BDC3C7", alpha=0.90, lw=0.45))
     for i, pv in enumerate(prec):
         ax1.text(x[i] - w / 2, pv + 1.0, f"{pv:.1f}", ha="center", va="bottom", fontsize=5.8, color="#0B5345", fontweight="bold")
@@ -369,8 +370,8 @@ def make_fig4_baselines_and_scalability(exp: dict, r2: dict) -> None:
     ax2.plot(xf, yf, "--", color="#2C3E50", lw=1.1, label=f"Trend $O(n^{{{slope:.2f}}})$")
 
     tags = [
-        ("Water 28.9k\n(86.4k st, 7.6s)", 86360, 7.62, (-64, -28)),
-        ("Gas EU\n(10.2k st, 3.2s)", 10200, 3.15, (-52, -28)),
+        ("Water 28.9k\n(86.4k st, 7.2s)", 86360, 7.21, (-64, -28)),
+        ("Gas EU\n(10.2k st, 3.2s)", 10200, 3.22, (-52, -28)),
         ("IES-EGH\n(6.4k st, 6.1s)", 6443, 6.12, (-50, 18)),
     ]
     for txt, tx, ty, ofs in tags:
