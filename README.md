@@ -18,7 +18,7 @@
 ## 环境与安装
 
 - **Python 版本要求**：`>= 3.11`（已在 Python 3.11 与 Python 3.14 双环境全量验证）
-- **核心依赖**：`numpy>=1.24`、`scipy>=1.11`、`mcp>=1.12.0`
+- **核心依赖**：`numpy>=1.24`、`scipy>=1.11`、`mcp>=2.4.1,<3`
 
 ```bash
 pip install -e .
@@ -84,8 +84,9 @@ python setup.py build_ext --inplace --compiler=mingw32
 # 1) stdio 模式（默认，适配 Antigravity / Claude Desktop / Cursor 等本地 AI 客户端）
 python -m mcpcore --transport stdio
 
-# 2) streamable-http 模式（现代 HTTP MCP 端点，默认 /mcp）
+# 2) streamable-http 模式（现代无状态 HTTP MCP 端点，同时开放 /mcp、/api/mcp 与 /health）
 python -m mcpcore --transport streamable-http --host 127.0.0.1 --port 8000
+# 或使用 PowerShell 后台启动脚本：.\start_mcp.ps1 -Port 8000
 
 # 3) SSE 模式（兼容旧版 SSE MCP 客户端，默认 /sse）
 python -m mcpcore --transport sse --host 127.0.0.1 --port 8000
@@ -105,15 +106,17 @@ python -m mcpcore --transport sse --host 127.0.0.1 --port 8000
 }
 ```
 
-### 3. 已暴露的 MCP Tools（10 个）与 Resources（3 个）
+### 3. 已暴露的 MCP Tools（12 个）与 Resources（3 个，协议 `2026-07-28`）
 
 | 名称 | 类型 | 功能说明 |
 | :--- | :---: | :--- |
-| `get_system_capabilities` | Tool | 获取 Python 版本、原生/MKL/CHOLMOD 加速状态、支持能域与默认数据路径 |
+| `get_system_capabilities` | Tool | 获取 Python/MCP 版本、原生/MKL/CHOLMOD 加速状态、支持能域与默认数据路径 |
 | `list_project_data_files` | Tool | 扫描项目或指定目录下的 `.e` / `.meas` / `.para` / `.calmt` 数据文件 |
 | `inspect_efile` | Tool | 解析 E-file 文件或内联文本的表清单、表头、行数与预览 |
 | `get_algorithm_parameters` | Tool | 读取潮流（`lf`）或状态估计（`se`）算法参数（缺省文件时自动返回内置默认值） |
-| `run_power_flow` | Tool | 执行交直流及气/热/氢/水/蒸汽多能统一潮流计算（支持文件路径或内联文本） |
+| `run_power_flow` | Tool | 执行交直流及气/热/氢/水/蒸汽多能统一潮流计算（支持 `auto`/`standard`/`espr` 模式与无功限值 PV–PQ 切换） |
+| `screen_power_flow_solvability` | Tool | 执行交直流混联或六域多能流两层零假阳性可解性判别与瓶颈能域归因 |
+| `restore_power_flow_feasibility` | Tool | 执行不可解/病态交直流或六域多能流最小代价可行性恢复及恢复后潮流校核 |
 | `run_state_estimation` | Tool | 执行完整状态估计、坏数据辨识（BDR）并可选导出标准结果 E-file |
 | `analyze_observability_and_prefilter` | Tool | 快速执行量测预过滤诊断与网络可观测性秩分析 |
 | `run_contingency_analysis` | Tool | 执行交直流 N-0 基态越限校核与 N-1 预想故障开断扫描 |

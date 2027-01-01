@@ -3,7 +3,7 @@
 将仓库内的核心分析能力封装为结构化 JSON 字典接口，供 MCP Server 与外部调用方复用：
 - 环境能力与数据文件发现（``get_system_capabilities``、``list_project_data_files``）
 - E-file 结构检视与算法参数读取（``inspect_efile``、``get_algorithm_parameters``）
-- 交直流及气/热/氢/水/蒸汽多能统一潮流计算（``run_power_flow``）
+- 交直流及气/热/氢/水/蒸汽多能统一潮流计算与病态潮流三阶段求解/可解性判别/最小代价恢复（``run_power_flow``、``screen_power_flow_solvability``、``restore_power_flow_feasibility``）
 - 多能/交直流状态估计、坏数据辨识与预过滤/可观测性诊断（``run_state_estimation``、``analyze_observability_and_prefilter``）
 - N-0 越限与 N-1 预想故障开断静态安全分析（``run_contingency_analysis``）
 - 多柴发与构网型储能一次调频时域仿真（``simulate_frequency_response``）
@@ -462,11 +462,20 @@ def get_system_capabilities() -> Dict[str, Any]:
     except Exception:
         cholmod_ok = False
 
+    import importlib.metadata as _meta
+
+    try:
+        mcp_sdk_ver = _meta.version("mcp")
+    except Exception:
+        mcp_sdk_ver = "unknown"
+
     return _clean_json(
         {
             "service_name": "hybrid-energy-analysis",
             "python_version": platform.python_version(),
             "python_requirement": ">=3.11",
+            "mcp_sdk_version": mcp_sdk_ver,
+            "mcp_protocol_version": "2026-07-28",
             "platform": platform.platform(),
             "project_root": str(PROJECT_ROOT),
             "accelerators": {
@@ -487,6 +496,8 @@ def get_system_capabilities() -> Dict[str, Any]:
             ],
             "capabilities": [
                 "power_flow",
+                "ill_conditioned_power_flow",
+                "solvability_screening_and_restoration",
                 "state_estimation",
                 "observability_analysis",
                 "measurement_prefilter",
@@ -716,10 +727,12 @@ def run_power_flow(
     max_iter: Optional[int] = None,
     min_voltage: Optional[float] = None,
     linear_solver: Optional[str] = None,
+    solver_mode: str = "auto",
+    enforce_q_limits: bool = False,
     result_mode: str = "full",
     max_rows: int = 100,
 ) -> Dict[str, Any]:
-    """执行交直流及气/热/氢/水/蒸汽多能统一潮流计算，返回收敛状态、功率汇总与分域明细。"""
+    """执行交直流及气/热/氢/水/蒸汽多能统一潮流计算，支持标准 NR / ESPR 病态求解与无功限值 PV–PQ 切换。"""
     from lfcore.hybrid_lf import HybridPowerFlowCalc, _read_lf_network_from_file
 
     t0 = time.perf_counter()
@@ -727,6 +740,9 @@ def run_power_flow(
     mode = str(result_mode or "full").strip().lower()
     if mode not in {"full", "array", "summary", "none"}:
         raise ValueError(f"不支持的 result_mode: {result_mode!r}")
+    s_mode = str(solver_mode or "auto").strip().lower()
+    if s_mode not in {"auto", "standard", "espr"}:
+        raise ValueError(f"不支持的 solver_mode: {solver_mode!r}，可选 'auto' / 'standard' / 'espr'")
 
     lf_params, para_src = _resolve_lf_parameters(
         parameter_file,
@@ -746,20 +762,49 @@ def run_power_flow(
             linear_solver=linear_solver,
             result_mode=mode,
             verbose=False,
+            solver_mode=s_mode,
         )
-        rc = calc.run()
+        q_limit_summary: Optional[Dict[str, Any]] = None
+        if enforce_q_limits:
+            calc.prepare()
+            has_fluid = bool(getattr(calc, "fluid_calcs", None))
+            if has_fluid:
+                from lfcore.multi_energy_ill_solver import solve_me_with_q_limits
+
+                ql_res = solve_me_with_q_limits(calc, tol=lf_params.tol)
+            else:
+                from lfcore.ill_conditioned_solver import solve_hybrid_with_q_limits
+
+                ql_res = solve_hybrid_with_q_limits(calc, tol=lf_params.tol)
+            rc = 0 if bool(getattr(ql_res, "converged", False)) else 1
+            calc.converged = bool(getattr(ql_res, "converged", False))
+            q_limit_summary = {
+                "converged": bool(getattr(ql_res, "converged", False)),
+                "passes": int(getattr(ql_res, "passes", 0)),
+                "switched_to_pq": _clean_json(getattr(ql_res, "switched_to_pq", [])),
+                "reverted_to_pv": _clean_json(getattr(ql_res, "reverted_to_pv", [])),
+                "lib_detected": bool(getattr(ql_res, "lib_detected", False)),
+                "failure_reason": getattr(ql_res, "failure_reason", None),
+            }
+        else:
+            rc = calc.run()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         res = getattr(calc, "lf_result", None)
+        espr_diag = getattr(calc, "espr_diagnostics", None)
 
         summary: Dict[str, Any] = {
             "source": str(path) if model_file else "<inline>",
             "parameter_source": para_src,
+            "solver_mode": s_mode,
+            "enforce_q_limits": bool(enforce_q_limits),
             "return_code": int(rc),
             "converged": bool(calc.converged),
             "iterations": int(calc.iterations),
             "norm_f": float(calc.normF),
             "failure_reason": getattr(calc, "failure_reason", None),
             "elapsed_ms": round(elapsed_ms, 2),
+            "espr_diagnostics": _clean_json(espr_diag) if espr_diag is not None else None,
+            "q_limits": q_limit_summary,
             "subsystems": {},
         }
 
@@ -1629,3 +1674,194 @@ def render_station_svg(
                 "svg_content": svg_text if include_svg_content else None,
             }
         )
+
+
+def screen_power_flow_solvability(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    parameter_file: Optional[str] = None,
+    tol: float = 1e-8,
+    enable_homotopy_verify: bool = True,
+) -> Dict[str, Any]:
+    """对交直流混联（含纯 AC/DC）或六域多能流模型执行两层零假阳性可解性判别与瓶颈能域归因。"""
+    from lfcore.hybrid_lf import HybridPowerFlowCalc, _read_lf_network_from_file
+
+    t0 = time.perf_counter()
+    lf_params, para_src = _resolve_lf_parameters(parameter_file, tol=tol)
+    with _materialize_input_file(model_file, model_text, suffix=".e", label="潮流模型文件") as path:
+        network = _read_lf_network_from_file(path)
+        calc = HybridPowerFlowCalc(
+            network,
+            parameters=lf_params,
+            tol=float(tol),
+            max_iter=lf_params.max_iter,
+            min_voltage=lf_params.min_voltage,
+            result_mode="summary",
+            verbose=False,
+            solver_mode="standard",
+        )
+        calc.prepare()
+        has_fluid = bool(getattr(calc, "fluid_calcs", None))
+        if has_fluid:
+            from lfcore.multi_energy_ill_solver import screen_multi_energy_solvability
+
+            sr = screen_multi_energy_solvability(
+                calc,
+                tol=float(tol),
+                enable_homotopy_verify=bool(enable_homotopy_verify),
+            )
+            payload = {
+                "source": str(path) if model_file else "<inline>",
+                "parameter_source": para_src,
+                "engine": "multi_energy",
+                "verdict": sr.verdict,
+                "tier_decided": sr.tier_decided,
+                "confidence": sr.confidence,
+                "bottleneck_domain": sr.bottleneck_domain,
+                "domain_normal_shares": sr.domain_normal_shares,
+                "elec_rho_fp": sr.elec_rho_fp,
+                "min_fluid_pressure_margin": sr.min_fluid_pressure_margin,
+                "stationarity_ratio": sr.stationarity_ratio,
+                "residual_inf": sr.residual_inf,
+                "eq_residual_inf": sr.eq_residual_inf,
+                "homotopy_max_loading": sr.homotopy_max_loading,
+                "local_regularity_ok": sr.local_regularity_ok,
+                "kantorovich_h_est": sr.kantorovich_h_est,
+                "message": sr.message,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        else:
+            from lfcore.ill_conditioned_solver import screen_hybrid_solvability
+
+            sr = screen_hybrid_solvability(
+                calc,
+                tol=float(tol),
+                enable_homotopy_verify=bool(enable_homotopy_verify),
+            )
+            payload = {
+                "source": str(path) if model_file else "<inline>",
+                "parameter_source": para_src,
+                "engine": "hybrid_electric",
+                "verdict": sr.verdict,
+                "tier_decided": sr.tier_decided,
+                "eta_ac": sr.eta_ac,
+                "eta_dc": sr.eta_dc,
+                "fp_contraction_ratio": sr.fp_contraction_ratio,
+                "min_v_est": sr.min_v_est,
+                "stationary_orthogonality": sr.stationary_orthogonality,
+                "boundary_residual_norm": sr.boundary_residual_norm,
+                "estimated_snb_loading": sr.estimated_snb_loading,
+                "factorizations": sr.factorizations,
+                "local_regularity_ok": sr.local_regularity_ok,
+                "est_kantorovich_h": sr.est_kantorovich_h,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        return _clean_json(payload)
+
+
+def restore_power_flow_feasibility(
+    *,
+    model_file: Optional[str] = None,
+    model_text: Optional[str] = None,
+    parameter_file: Optional[str] = None,
+    tol: float = 1e-8,
+    safety_margin: float = 1.04,
+    v_safe: float = 0.0,
+    pot_safe_ratio: float = 0.0,
+    max_rows: int = 100,
+) -> Dict[str, Any]:
+    """对不可解或病态交直流/多能流断面执行最小代价可行性恢复，返回控制动作与恢复后潮流验证结果。"""
+    from lfcore.hybrid_lf import HybridPowerFlowCalc, _read_lf_network_from_file
+
+    t0 = time.perf_counter()
+    limit = _clamp_max_rows(max_rows, default=100, upper=2000)
+    lf_params, para_src = _resolve_lf_parameters(parameter_file, tol=tol)
+    with _materialize_input_file(model_file, model_text, suffix=".e", label="潮流模型文件") as path:
+        network = _read_lf_network_from_file(path)
+        calc = HybridPowerFlowCalc(
+            network,
+            parameters=lf_params,
+            tol=float(tol),
+            max_iter=lf_params.max_iter,
+            min_voltage=lf_params.min_voltage,
+            result_mode="summary",
+            verbose=False,
+            solver_mode="standard",
+        )
+        calc.prepare()
+        has_fluid = bool(getattr(calc, "fluid_calcs", None))
+        if has_fluid:
+            from lfcore.multi_energy_ill_solver import restore_multi_energy_feasibility_min_cost
+
+            rr = restore_multi_energy_feasibility_min_cost(
+                calc,
+                security_margin=float(safety_margin),
+                tol=float(tol),
+                v_safe=float(v_safe),
+                pot_safe_ratio=float(pot_safe_ratio),
+                apply_to_calc=False,
+            )
+            actions = list(rr.actions or [])
+            payload = {
+                "source": str(path) if model_file else "<inline>",
+                "parameter_source": para_src,
+                "engine": "multi_energy",
+                "restored": rr.restored,
+                "weighted_cost": rr.weighted_cost,
+                "bottleneck_domain": rr.bottleneck_domain,
+                "total_elec_shed_mw": rr.total_elec_shed_mw,
+                "total_fluid_shed_by_domain": rr.total_fluid_shed_by_domain,
+                "total_equivalent_shed_mw": rr.total_equivalent_shed_mw,
+                "total_coupling_shift_mw": rr.total_coupling_shift_mw,
+                "total_flex_adj_score": rr.total_flex_adj_score,
+                "post_nr_converged": rr.post_nr_converged,
+                "post_nr_iterations": rr.post_nr_iterations,
+                "post_espr_converged": rr.post_espr_converged,
+                "post_residual_inf": rr.post_residual_inf,
+                "restored_min_v_ac": rr.restored_min_v_ac,
+                "restored_min_fluid_pot_ratio": rr.restored_min_fluid_pot_ratio,
+                "restored_temp_min": rr.restored_temp_min,
+                "restored_temp_max": rr.restored_temp_max,
+                "actions_total": len(actions),
+                "actions_truncated": len(actions) > limit,
+                "actions": actions[:limit],
+                "message": rr.message,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        else:
+            from lfcore.ill_conditioned_solver import restore_hybrid_feasibility_min_cost
+
+            rr = restore_hybrid_feasibility_min_cost(
+                calc,
+                safety_margin=float(safety_margin),
+                v_safe=float(v_safe),
+                tol=float(tol),
+                apply_in_place=False,
+            )
+            actions = list(rr.actions or [])
+            payload = {
+                "source": str(path) if model_file else "<inline>",
+                "parameter_source": para_src,
+                "engine": "hybrid_electric",
+                "restored": rr.restored,
+                "method": rr.method,
+                "weighted_cost": rr.weighted_cost,
+                "total_ac_load_shed_mw": rr.total_ac_load_shed_mw,
+                "total_dc_load_shed_mw": rr.total_dc_load_shed_mw,
+                "total_load_shed_mw": rr.total_load_shed_mw,
+                "total_vsc_p_adj_mw": rr.total_vsc_p_adj_mw,
+                "total_vsc_q_adj_mvar": rr.total_vsc_q_adj_mvar,
+                "restored_residual_norm": rr.restored_residual_norm,
+                "restored_min_v_ac": rr.restored_min_v_ac,
+                "restored_min_v_dc": rr.restored_min_v_dc,
+                "post_nr_converged": rr.post_nr_converged,
+                "post_nr_iterations": rr.post_nr_iterations,
+                "post_espr_converged": rr.post_espr_converged,
+                "actions_total": len(actions),
+                "actions_truncated": len(actions) > limit,
+                "actions": actions[:limit],
+                "failure_reason": rr.failure_reason,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        return _clean_json(payload)
